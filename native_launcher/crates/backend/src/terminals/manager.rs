@@ -22,6 +22,8 @@ const MAX_CHAT_SHELLS: usize = 6;
 /// ponytail: Python closes at 60 s once its chat stops; whether a chat runs is Python's
 /// to say, so here only its stale limit applies.
 const AGENT_STALE_CLOSE_S: f64 = 600.0;
+/// A chat's terminal whose command printed this recently stays when its team is closed.
+const AGENT_IDLE_CLOSE_S: f64 = 60.0;
 const REAP_EVERY: Duration = Duration::from_secs(5);
 
 /// An approve or a reject: (approved, why not).
@@ -94,6 +96,18 @@ fn running_under(procs: &crate::proc::Table, pid: u32) -> bool {
 
 async fn table() -> crate::proc::Table {
     tokio::task::spawn_blocking(crate::proc::table).await.unwrap_or_default()
+}
+
+/// Whether `close_chat_terminals` closes a terminal (Python's rule): one waiting on an Allow
+/// card stays; `force` closes the rest; otherwise one whose background command still runs
+/// stays, and so does one running a command that printed in the last minute.
+/// ponytail: a background command is anything under a shell that ran one; Python also skips
+/// processes that were there before and PowerShell's in-shell jobs (no such tracking here).
+pub fn closes_for_team(asked: bool, force: bool, ran_background: bool, children: bool, busy: bool, quiet: f64) -> bool {
+    if asked {
+        return false;
+    }
+    force || !((ran_background && children) || (quiet < AGENT_IDLE_CLOSE_S && (busy || children)))
 }
 
 impl Manager {
@@ -508,6 +522,31 @@ impl Manager {
         closed
     }
 
+    /// Close every terminal these chats opened (team stop, archive, plan done), what runs in
+    /// it and all, as Python's `close_chat_terminals`; each close sends terminal_close. The
+    /// person's own terminals (no chat) are never touched. The ids closed.
+    pub async fn close_chat_terminals(&self, api: &Api, chat_ids: &[String], at: f64, force: bool) -> Vec<String> {
+        let ids: HashSet<&str> = chat_ids.iter().map(String::as_str).filter(|id| !id.is_empty()).collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mine: Vec<Arc<Session>> = locked(&self.sessions).iter().filter(|e| ids.contains(e.chat.as_str())).map(|e| Arc::clone(&e.session)).collect();
+        if mine.is_empty() {
+            return Vec::new();
+        }
+        let asked = self.asked_sessions();
+        let procs = table().await;
+        let mut closed = Vec::new();
+        for session in mine {
+            let children = session.is_alive() && running_under(&procs, session.pid);
+            let closes = closes_for_team(asked.contains(&session.id), force, session.ran_background(), children, session.is_busy(), at - session.last_activity());
+            if closes && self.kill(api, &session.id, true)["ok"] == true {
+                closed.push(session.id.clone());
+            }
+        }
+        closed
+    }
+
     /// Every terminal ends with the backend.
     pub fn shutdown_all(&self, api: &Api) {
         let requests: Vec<String> = locked(&self.pending).iter().map(|p| p.request_id.clone()).collect();
@@ -517,6 +556,30 @@ impl Manager {
         let ids: Vec<String> = locked(&self.sessions).iter().map(|entry| entry.session.id.clone()).collect();
         for id in ids {
             self.kill(api, &id, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closes_for_team;
+
+    #[test]
+    fn a_team_close_keeps_allow_cards_live_background_jobs_and_printing_commands() {
+        // (asked, force, ran_background, children, busy, quiet) -> closes
+        let rows = [
+            ((false, false, false, false, false, 0.0), true),    // idle, just used: closes
+            ((false, false, false, true, false, 300.0), true),   // a hung child, quiet: closes
+            ((false, false, false, true, false, 5.0), false),    // still printing
+            ((false, false, false, false, true, 5.0), false),    // an agent command printing
+            ((false, false, false, false, true, 61.0), true),    // an agent command gone quiet
+            ((false, false, true, true, false, 3600.0), false),  // its background job still runs
+            ((false, false, true, false, false, 61.0), true),    // the job ended
+            ((true, true, false, false, false, 600.0), false),   // an Allow card waits, even forced
+            ((false, true, true, true, true, 0.0), true),        // forced: everything else closes
+        ];
+        for ((asked, force, ran, kids, busy, quiet), closes) in rows {
+            assert_eq!(closes_for_team(asked, force, ran, kids, busy, quiet), closes, "{asked} {force} {ran} {kids} {busy} {quiet}");
         }
     }
 }

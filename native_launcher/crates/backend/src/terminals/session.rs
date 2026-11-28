@@ -89,6 +89,8 @@ struct State {
     /// The end of the last output: a done marker can be split across two reads.
     scan: String,
     last_activity: f64,
+    /// An agent's background command was typed here: what still runs under the shell is its.
+    ran_background: bool,
 }
 
 pub struct Session {
@@ -174,6 +176,10 @@ impl Session {
         self.state().last_activity
     }
 
+    pub fn ran_background(&self) -> bool {
+        self.state().ran_background
+    }
+
     pub fn tail(&self, max_chars: usize) -> String {
         self.state().ring.tail(max_chars)
     }
@@ -241,6 +247,7 @@ impl Session {
                 state.done = None;
                 state.scan.clear();
             }
+            state.ran_background |= background;
             let tag = if background { hex_id(8) } else { state.run_tag.clone() };
             wrap(&self.shell, command, &tag, background)
         };

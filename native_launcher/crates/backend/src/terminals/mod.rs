@@ -193,6 +193,10 @@ pub async fn probe(what: &str, body: &Value) -> Value {
         "agent_output" => json!(output::agent_command_output(&field("text"), &field("tag"))),
         "hides_output" => json!(tools::hides_output(&field("command"))),
         "early_return_hint" => tools::early_return_hint(body["result"].clone()),
+        "closes_for_team" => {
+            let flag = |name: &str| body[name].as_bool().unwrap_or_default();
+            json!(manager::closes_for_team(flag("asked"), flag("force"), flag("ran_background"), flag("children"), flag("busy"), body["quiet"].as_f64().unwrap_or_default()))
+        }
         "auto_approved" => {
             use crate::workflows::grants::{hold, Grant, IDENTITY_KEY};
             let grant = body["grant"].as_object().map(|g| {

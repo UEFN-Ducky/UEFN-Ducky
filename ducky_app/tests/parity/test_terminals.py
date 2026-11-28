@@ -124,6 +124,36 @@ def test_a_workflows_typed_command_needs_no_card_and_nothing_else_does(rust_stor
 _IGNORE = ("session_id", "tab_id", "ws_url", "request_id", "cwd", "created_at")
 
 
+def _python_closes_for_team(asked: bool, force: bool, ran_background: bool, children: bool, busy: bool, quiet: float) -> bool:
+    """Python's close_chat_terminals on one made-up terminal of one made-up chat."""
+    import threading
+    from types import SimpleNamespace
+
+    from frontend.ui_web.terminal.manager import TerminalManager
+
+    session = SimpleNamespace(
+        id="t-1", last_activity=1000.0 - quiet,
+        background_alive=lambda snapshot=None: ran_background and children,
+        has_running_command=lambda snapshot=None: busy or children,
+    )
+    killed: list[str] = []
+    fake = SimpleNamespace(
+        _lock=threading.Lock(), _sessions={"t-1": SimpleNamespace(session=session, chat="parity-team-seat")},
+        _pending={"r-1": SimpleNamespace(session_id="t-1")} if asked else {},
+        kill=lambda sid: killed.append(sid) or {"ok": True},
+    )
+    return TerminalManager.close_chat_terminals(fake, ["parity-team-seat"], now=1000.0, force=force) == ["t-1"] == killed
+
+
+def test_closing_a_teams_terminals_keeps_the_same_ones(rust_store) -> None:
+    import itertools
+
+    for asked, force, ran, kids, busy in itertools.product((False, True), repeat=5):
+        for quiet in (0.0, 5.0, 59.9, 60.0, 61.0, 3600.0):
+            row = dict(asked=asked, force=force, ran_background=ran, children=kids, busy=busy, quiet=quiet)
+            assert _probe(rust_store, "closes_for_team", **row) == _python_closes_for_team(**row), row
+
+
 def _same_shape(value: Any) -> Any:
     """A result without the ids and folders that differ by nature."""
     if isinstance(value, dict):
