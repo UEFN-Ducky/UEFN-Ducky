@@ -23,6 +23,7 @@ pub mod run;
 pub mod state;
 pub mod toolsets;
 pub mod toon;
+pub mod usage;
 pub mod video;
 
 use std::collections::{HashMap, VecDeque};
@@ -243,6 +244,23 @@ pub async fn probe(what: &str, body: &Value) -> Value {
             .await
             .unwrap_or_else(|e| json!({"error": e.to_string()}));
             json!({"limits": limits, "mimes": mimes, "budget": per_message, "disk": disk})
+        }
+        "usage" => {
+            let mut log = usage::normalize(&body["stored"]);
+            for c in body["calls"].as_array().into_iter().flatten() {
+                let n = |k: &str| c[k].as_i64().unwrap_or(0);
+                let call = usage::Call {
+                    input_tokens: n("input_tokens"), output_tokens: n("output_tokens"), step: n("step"),
+                    cache_read_tokens: n("cache_read_tokens"), cache_write_tokens: n("cache_write_tokens"),
+                    provider: text(&c["provider"]), model: text(&c["model"]), cost_usd: c["cost_usd"].as_f64(),
+                };
+                log = usage::record_api_call(&log, &call, body["ts"].as_f64().unwrap_or(0.0));
+            }
+            let messages = body["messages"].as_array().cloned().unwrap_or_default();
+            let report = usage::report(&log, &messages);
+            let p = &body["push"];
+            let event = usage::usage_event(&text(&body["conv_id"]), &report, p[0].as_i64().unwrap_or(0), p[1].as_i64().unwrap_or(0), p[2].as_i64().unwrap_or(0), &p[3]);
+            json!({"normalized": usage::normalize(&body["stored"]), "log": log, "report": report, "event": event})
         }
         "toolsets" => {
             let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
