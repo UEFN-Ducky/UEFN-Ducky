@@ -1,0 +1,784 @@
+"""The panel methods of the Store, plugin data, scopes, spaces, team copies and live editing
+that need the plugin host's own state (loaded plugins, scope claims, the spaces provider, the
+sync scheduler, live groups). The Rust backend sends them here as the sidecar's
+``panel_method`` op: ``{"method", "args"}``, ``args`` by the parameter names below.
+
+They are the app's ``PanelApiStoreMixin`` methods as they were, minus ``self``: a push to
+the windows is :func:`emit` (the sidecar sends it as an event line).
+"""
+
+from __future__ import annotations
+
+import threading
+from typing import Any, Callable
+
+from frontend.ui_web.reply_etag import encode_reply as _encode_reply
+from frontend.ui_web.reply_etag import reply_etag
+
+
+def _no_push(_event: dict[str, Any]) -> None:
+    pass
+
+
+# The sidecar sets this to its event line at start; tests read what was pushed.
+emit: Callable[[dict[str, Any]], None] = _no_push
+
+
+def _push(event: dict[str, Any]) -> None:
+    emit(event)
+
+
+def _scope_synced(result: dict[str, Any]) -> None:
+    from backend.uefn_plugins.sync_scheduler import synced_event
+
+    _push(synced_event(result))
+
+
+# --- the Store: install, update, remove, enable
+
+def duckyos_store_download(slug: str, version: str = "", is_update: bool = False) -> dict[str, Any]:
+    from frontend.duckyos_account import DuckyOSAccountError, store_download_and_install
+
+    try:
+        result = store_download_and_install(
+            str(slug or ""),
+            version=str(version or "").strip() or None,
+            replace=True,
+            is_update=bool(is_update),
+            replace_old=True,  # the person clicked Install/Update
+        )
+        if result.get("ok") and result.get("kind") == "plugin":
+            _push({"type": "uefn_plugins_changed"})
+        return result
+    except DuckyOSAccountError as exc:
+        return {"ok": False, "error": exc.message, "code": exc.code}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "code": "error"}
+
+
+EMPTY_CONTRIBUTIONS: dict[str, Any] = {
+    "settings_tabs": [],
+    "settings_sections": [],
+    "dock_panels": [],
+    "editor_kinds": [],
+    "header_buttons": [],
+    "header_menus": [],
+    "ui_panels": [],
+    "chat_references": [],
+    "sounds": [],
+    "hooks": [],
+    "automations_nodes": [],
+    "automations_triggers": [],
+    "agent_tools": {},
+    "enabled_ids": [],
+}
+
+
+def get_uefn_plugin_contributions() -> dict[str, Any]:
+    try:
+        from backend.uefn_plugins.plugin_host.boot import ensure_plugins_loaded_async, plugins_ready, plugins_ui_ready
+        from backend.uefn_plugins.plugin_host.ui_registry import get_contributions, get_ui_contributions
+
+        # Never wait here. UI contributions (plugin.json) land before the slow register().
+        if plugins_ready():
+            return {"ok": True, **get_contributions()}
+        ensure_plugins_loaded_async(on_done=lambda: _push({"type": "uefn_plugins_changed"}))
+        if plugins_ui_ready():
+            return {"ok": True, **get_ui_contributions()}
+        return {"ok": False, "error": "plugins_loading", **EMPTY_CONTRIBUTIONS}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), **EMPTY_CONTRIBUTIONS}
+
+
+def set_uefn_plugin_enabled(plugin_id: str, enabled: bool, trust_local: bool = False) -> dict[str, Any]:
+    try:
+        from backend.uefn_plugins.store import set_uefn_plugin_enabled as set_enabled
+
+        result = set_enabled(str(plugin_id or ""), bool(enabled), trust_local=bool(trust_local))
+        if result.get("ok") and enabled:
+            try:  # it joins the copy the app is on (scopes.active_scope)
+                from backend.uefn_plugins.scopes import active_scope
+
+                active_scope(str(plugin_id or ""))
+            except Exception:  # noqa: BLE001 — its first data call does it too
+                pass
+        _push({"type": "uefn_plugins_changed"})
+        return result
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def get_uefn_plugin_secret_labels(plugin_id: str) -> dict[str, Any]:
+    try:
+        from backend.uefn_plugins.store import get_uefn_plugin_secret_labels as labels
+
+        return labels(str(plugin_id or ""))
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "labels": [], "secret_keys": []}
+
+
+def uninstall_uefn_plugin(plugin_id: str, erase_data: bool = False) -> dict[str, Any]:
+    try:
+        from backend.uefn_plugins.store import uninstall_uefn_plugin as uninstall
+
+        result = uninstall(str(plugin_id or ""), erase_data=bool(erase_data))
+        _push({"type": "uefn_plugins_changed"})
+        return result
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def install_uefn_plugin_bytes(b64: str, source: str = "local") -> dict[str, Any]:
+    """Sideload or Store-install a plugin zip (base64). Never contains secrets."""
+    import base64
+
+    try:
+        from backend.uefn_plugins.store import import_plugin_from_bytes
+
+        raw = base64.b64decode(str(b64 or ""))
+        result = import_plugin_from_bytes(raw, source=str(source or "local"), replace=True)
+        if result.get("ok"):
+            _push({"type": "uefn_plugins_changed"})
+        return result
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def reload_uefn_plugin(plugin_id: str) -> dict[str, Any]:
+    """The agents' tool server installed a new copy of a plugin: load it here too."""
+    from backend.uefn_plugins.plugin_host.lifecycle import reload_single_plugin
+
+    try:
+        reload_single_plugin(str(plugin_id or ""))
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True}
+
+
+# --- a plugin's cache, prefs and data service
+
+def plugin_cache_get(plugin_id: str, key: str) -> dict[str, Any]:
+    from frontend.ui_web.plugin_host_api import cache_get
+
+    try:
+        return {"ok": True, "data": cache_get(str(plugin_id or ""), str(key or ""))}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "data": {}}
+
+
+def plugin_cache_set(plugin_id: str, key: str, data: dict | None = None) -> dict[str, Any]:
+    from frontend.ui_web.plugin_host_api import cache_set
+
+    try:
+        cache_set(str(plugin_id or ""), str(key or ""), dict(data or {}))
+        return {"ok": True}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def plugin_cache_clear(plugin_id: str, key: str = "") -> dict[str, Any]:
+    from frontend.ui_web.plugin_host_api import cache_clear
+
+    try:
+        return cache_clear(str(plugin_id or ""), str(key or ""))
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def plugin_prefs_get_all() -> dict[str, Any]:
+    from frontend.ui_web.plugin_host_api import prefs_all_get
+
+    try:
+        return {"ok": True, "prefs": prefs_all_get()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "prefs": {}}
+
+
+def plugin_prefs_set(plugin_id: str, prefs: dict | None = None) -> dict[str, Any]:
+    from frontend.ui_web.plugin_host_api import prefs_plugin_set
+
+    try:
+        return prefs_plugin_set(str(plugin_id or ""), dict(prefs or {}))
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def plugin_data(plugin_id: str, op: str, params: dict | None = None) -> dict[str, Any]:
+    from backend.uefn_plugins.scopes import LockedOut, ReadOnlyScope, panel_call
+
+    try:
+        return panel_call(str(plugin_id or ""), str(op or ""), dict(params or {}))
+    except LockedOut as exc:
+        return {"ok": False, "error": str(exc), "code": "locked", "lock": dict(exc.lock)}
+    except ReadOnlyScope as exc:
+        return {"ok": False, "error": str(exc), "code": "read_only"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+# --- live editing on a team copy (backend.uefn_plugins.live)
+
+def plugin_live_join(plugin_id: str, room: str = "") -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    pid, room = str(plugin_id or ""), str(room or "")
+    out = live.join(pid, room)
+    team = live.team_of(pid)
+    if out.get("ok") and team is not None and (not room or room.startswith(live.HOST_PREFIX)):
+        live.remember_team(*team, room or live.START)
+    return out
+
+
+def plugin_live_leave(plugin_id: str) -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    return live.leave_live(str(plugin_id or ""))
+
+
+def live_overview() -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    try:
+        return live.overview()
+    except Exception as exc:
+        return {"ok": False, "on": False, "teams": [], "error": str(exc)}
+
+
+def live_team_join(account: str = "", space: str = "", room: str = "") -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    account, space, room = str(account or ""), str(space or ""), str(room or "")
+    out = live.join_team(account, space, room)
+    if out.get("ok"):
+        live.remember_team(account, space, room or live.START)
+    return out
+
+
+def live_team_invite(account: str = "", space: str = "", device: str = "") -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    try:
+        return live.invite(str(account or ""), str(space or ""), str(device or ""))
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def live_team_leave(account: str = "", space: str = "") -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    return live.leave_team(str(account or ""), str(space or ""))
+
+
+def plugin_live_send(plugin_id: str, topic: str, data: object = None, to: str = "", fast: bool = False) -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    return live.send(str(plugin_id or ""), str(topic or ""), data, to=str(to or ""), fast=bool(fast))
+
+
+def plugin_live_hold(plugin_id: str, anchor: str, on: bool = True, t: float = 0.0, view: str = "") -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    return live.hold(str(plugin_id or ""), str(anchor or ""), bool(on), t, str(view or ""))
+
+
+def plugin_live_holds(plugin_id: str) -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    return {"ok": True, "holds": live.holds_now(str(plugin_id or ""))}
+
+
+def plugin_live_set_my_state(plugin_id: str, state: object = None) -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    return live.set_my_state(str(plugin_id or ""), state)
+
+
+def plugin_live_share(plugin_id: str, key: str, value: object = None) -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    return live.share(str(plugin_id or ""), str(key or ""), value)
+
+
+def plugin_live_shared(plugin_id: str) -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    return {"ok": True, "values": live.shared(str(plugin_id or ""))}
+
+
+def plugin_live_member_states(plugin_id: str) -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    return {"ok": True, "states": live.member_states(str(plugin_id or ""))}
+
+
+def plugin_live_status(plugin_id: str) -> dict[str, Any]:
+    from backend.uefn_plugins import live
+
+    return live.status(str(plugin_id or ""))
+
+
+# --- scopes and spaces: the scope bar, the Team modal, the drawer
+
+# How long a scope switch waits for the round that sends the old space's queued changes.
+SWITCH_SEND_TIMEOUT_S = 30.0
+
+# Retry and Drop my change wait while a space's data is reset on the server.
+RESET_FIRST = "This space's data was reset on the server. Choose Upload my copy or Clear my copy first."
+
+
+def _folder_offer(plugin: str, space: str) -> bool:
+    try:
+        from backend.uefn_plugins import team_folders
+
+        return any(o["space"] == space for o in team_folders.offers(plugin))
+    except Exception:  # noqa: BLE001 — no offer then
+        return False
+
+
+def _send_before_leaving(plugin: str, leaving: dict[str, Any], target: str) -> int | None:
+    """A switch away from a shared space sends that copy's queued changes first, up to
+    :data:`SWITCH_SEND_TIMEOUT_S`. Returns how many are still queued there; None when there
+    was nothing to send or nothing could send it."""
+    from backend.store.repos import plugin_data as repo
+    from backend.uefn_plugins.spaces import has_provider
+    from backend.uefn_plugins.sync_scheduler import SLOW_STATES, run_round
+
+    account, space = leaving["account"], leaving["id"]
+    if leaving["kind"] != "shared" or space == target or leaving["state"] in SLOW_STATES or not has_provider():
+        return None
+    if not repo.count_dirty(account, space, plugin):
+        return None
+    worker = threading.Thread(target=run_round, args=(account, space), kwargs={"force": True},
+                              name="plugin-scope-send", daemon=True)
+    worker.start()
+    worker.join(SWITCH_SEND_TIMEOUT_S)
+    return repo.count_dirty(account, space, plugin)
+
+
+def _shared_scope_of(plugin: str) -> dict[str, Any]:
+    from backend.store.repos import plugin_data as repo
+    from backend.uefn_plugins.scopes import active_scope
+
+    scope = active_scope(plugin)
+    if scope["kind"] != "shared":
+        raise ValueError("This plugin's data isn't shared.")
+    if repo.sync_get(scope["account"], scope["id"])["state"] == "reset":
+        raise ValueError(RESET_FIRST)
+    return scope
+
+
+def _retry_held(plugin: str, key: str) -> dict[str, Any]:
+    """Refused and blocked changes go back in the queue: all of them, blocked folder units
+    too; or only ``key``'s, with the rows blocked in the same write group, or the blocked
+    folder unit ``key`` names (``<folder>/<unit>``)."""
+    from backend.store.repos import folder_files
+    from backend.store.repos import plugin_data as repo
+    from backend.store.repos import space_vcs
+
+    scope = _shared_scope_of(plugin)
+    account, space = scope["account"], scope["id"]
+
+    def group_of(row: dict[str, Any]) -> str:
+        r = space_vcs.row(None, account, space, plugin, row["kind"], row["key"])
+        return str(r["group_id"] or "") if r and row["sync_state"] == "blocked" else ""
+
+    held = [row for row in repo.state_items(account, space, plugin, limit=10_000)
+            if row["sync_state"] in ("refused", "blocked")]
+    groups = {group_of(row) for row in held if row["key"] == key} - {""} if key else set()
+    retried = 0
+    for row in held:
+        if not key or row["key"] == key or (groups and group_of(row) in groups):
+            retried += repo.set_state(account, space, plugin, row["kind"], row["key"], "")
+    if not key:
+        retried += folder_files.requeue_blocked(account, space, plugin)
+    elif not retried and "/" in key:
+        folder_id, unit = key.split("/", 1)
+        retried = folder_files.requeue_blocked(account, space, plugin, folder_id, unit)
+    if key and not retried:
+        return {"ok": False, "error": "That change isn't waiting to be sent again."}
+    return {"ok": True, "retried": retried}
+
+
+def _drop_change(plugin: str, kind: str, key: str) -> dict[str, Any]:
+    from backend.store.repos import plugin_data as repo
+    from backend.uefn_plugins import scopes
+
+    scope = _shared_scope_of(plugin)
+    account, space = scope["account"], scope["id"]
+    if kind not in ("doc", "asset"):
+        raise ValueError("invalid item kind")
+    row = repo.get(account, space, plugin, kind, key)
+    gone = {"ok": False, "error": "That change was already sent or dropped."}
+    if not row or not row["dirty"] or row["sync_state"] not in ("refused", "blocked"):
+        return gone
+    target = scopes.asset_file(scope, plugin, key) if kind == "asset" else None
+    if not repo.drop_held(account, space, plugin, kind, key, expect=row, target_path=target):
+        return gone
+    return {"ok": True, "dropped": 1}
+
+
+def plugin_scope_status(plugin_id: str) -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import scope_status
+
+    try:
+        return scope_status(str(plugin_id or ""))
+    except Exception as exc:
+        return {"ok": False, "visible": False, "error": str(exc)}
+
+
+def plugin_scope_choices() -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import scope_choices
+
+    try:
+        return scope_choices("data")
+    except Exception as exc:
+        return {"ok": False, "choices": [], "error": str(exc)}
+
+
+def plugin_team_overview(space: str = "", etag: str = "") -> dict[str, Any]:
+    """The Team modal: one team copy and every plugin on it; ``etag`` as ``plugin_call``'s."""
+    from backend.uefn_plugins.spaces import team_overview
+
+    try:
+        out = team_overview(str(space or ""))
+    except Exception as exc:
+        return {"ok": False, "current": "personal", "label": "Local", "plugins": [], "error": str(exc)}
+    if not isinstance(out, dict) or out.get("ok") is False:
+        return out
+    encoded = _encode_reply(out)
+    if not encoded:
+        return out
+    tag = reply_etag(encoded)
+    if etag and str(etag) == tag:
+        return {"ok": True, "unchanged": True, "etag": tag}
+    return {**out, "etag": tag}
+
+
+def plugin_scope_set_all(scope_id: str) -> dict[str, Any]:
+    out, _each = _switch_everything(str(scope_id or ""))
+    return out
+
+
+def _switch_everything(target: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    from backend.store.repos import folder_files
+    from backend.store.repos import plugin_data as repo
+    from backend.uefn_plugins import scopes
+    from backend.uefn_plugins.store import get_enabled_plugin_ids
+    from backend.uefn_plugins.team_folders import plugin_folders
+
+    if not target:
+        return {"ok": False, "error": "Pick Local or a team."}, {}
+    account = scopes.account_id()
+    if account == scopes.LOCAL and target != scopes.PERSONAL:
+        return {"ok": False, "error": "Sign in to share a plugin's data"}, {}
+    scopes.set_app_copy(target)  # first: what the plugins read meanwhile follows it
+    linked = repo.links(account) if account != scopes.LOCAL else {}
+    candidates = sorted(set(get_enabled_plugin_ids()) | set(scopes.CORE_DATA) | set(linked))
+    switched: list[str] = []
+    pending: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    each: dict[str, dict[str, Any]] = {}
+    for pid in candidates:
+        try:
+            if repo.link_get(account, pid) == target:
+                continue
+            if target != scopes.PERSONAL and not scopes.sharing_allowed(pid):
+                continue
+        except Exception:  # noqa: BLE001 — a plugin that can't say is left alone
+            continue
+        out = each[pid] = _scope_set_one(pid, target, None)
+        if out.get("needs") == "first_share":
+            pending.append({"plugin": pid, **{k: out[k] for k in ("units", "note", "team") if k in out}})
+            for folder in plugin_folders(pid):  # its bar offers "Copy Local into <team>"
+                folder_files.copy_put(account, target, pid, folder.id, "", offer=1)
+        elif out.get("ok") is False:
+            errors.append({"plugin": pid, "error": str(out.get("error") or "")})
+        else:
+            switched.append(pid)
+    return {"ok": not errors, "switched": switched, "pending": pending, "errors": errors}, each
+
+
+def plugin_scope_set(plugin_id: str, scope_id: str, options: dict | None = None) -> dict[str, Any]:
+    """Keep a plugin's data in Local or one shared space (the app's ``plugin_scope_set``:
+    a pick of another copy than the app's is the app-wide switch)."""
+    from backend.uefn_plugins import scopes
+    from backend.uefn_plugins.spaces import scope_status
+
+    pid = str(plugin_id or "")
+    target = str(scope_id or "")
+    if target and target != scopes.app_copy() and scopes.account_id() != scopes.LOCAL:
+        summary, each = _switch_everything(target)
+        if summary.get("error"):
+            return summary
+        own = each.get(pid) or {**scope_status(pid), "ok": True}
+        return {**own, "switchedAll": summary.get("switched", []), "pendingAll": summary.get("pending", [])}
+    return _scope_set_one(pid, target, options)
+
+
+def _scope_set_one(pid: str, target: str, options: dict | None) -> dict[str, Any]:
+    from backend.uefn_plugins.scopes import active_scope
+    from backend.uefn_plugins.spaces import link_scope, switch_folders, sync_active
+
+    opts = dict(options or {}) if isinstance(options, dict) else {}
+    first_share = opts.get("firstShare") if isinstance(opts.get("firstShare"), dict) else None
+    if first_share is None and any(k in opts for k in ("units", "start_empty", "startEmpty", "pick")):
+        first_share = opts
+    try:
+        leaving = active_scope(pid)
+        before = leaving["id"]
+        unsent = _send_before_leaving(pid, leaving, target)
+        folders = switch_folders(pid, target, first_share=first_share) \
+            if before != target or first_share or _folder_offer(pid, target) else None
+        if folders is not None and not folders.get("ok"):
+            return {**folders, "ok": False}
+        out = link_scope(pid, target)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        from backend.uefn_plugins import live
+
+        live.scope_switched(pid)  # out of the old team's live group now
+    except Exception:  # noqa: BLE001 — its next status read leaves it
+        pass
+    if unsent is not None:
+        out = {**out, "unsent": unsent, "unsentLabel": str(leaving["label"])}
+    _push({"type": "plugin_scope_changed", "plugins": [pid], "status": True})
+    sync_active(pid, force=True, on_done=_scope_synced)
+    if out.get("scope", {}).get("spaceId", "") == ("" if before == "personal" else before) and not (
+            folders and folders.get("changed")):
+        return out  # same copy as before: nothing to restart
+
+    def _restart() -> None:
+        # Backend state belongs to the old copy: unload and register again.
+        try:
+            from backend.uefn_plugins.plugin_host.lifecycle import reload_single_plugin
+
+            reload_single_plugin(pid)
+        except Exception:
+            pass
+        _push({"type": "plugin_scope_changed", "plugins": [pid], "switched": True})
+
+    threading.Thread(target=_restart, name="plugin-scope-restart", daemon=True).start()
+    return out
+
+
+def plugin_scope_sync(plugin_id: str, force: bool = False) -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import sync_active
+
+    try:
+        return sync_active(str(plugin_id or ""), force=bool(force), on_done=_scope_synced)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def plugin_scope_retry(plugin_id: str, key: str = "") -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import sync_active
+
+    pid = str(plugin_id or "")
+    try:
+        out = _retry_held(pid, str(key or ""))
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if out.get("ok"):
+        _push({"type": "plugin_scope_changed", "plugins": [pid], "status": True})
+        sync_active(pid, force=True, on_done=_scope_synced)
+    return out
+
+
+def plugin_scope_drop(plugin_id: str, kind: str, key: str) -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import sync_active
+
+    pid = str(plugin_id or "")
+    try:
+        out = _drop_change(pid, str(kind or ""), str(key or ""))
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if not out.get("ok"):
+        return out
+    _push({"type": "plugin_scope_changed", "plugins": [pid]})
+    sync_active(pid, force=True, on_done=_scope_synced)
+    return out
+
+
+def space_reset_settle(space_id: str, action: str) -> dict[str, Any]:
+    """Upload my copy (``upload``) or Clear my copy (``clear``) of a space reset on the
+    server, then a round; after a clear its plugins restart on the copy pulled again."""
+    from backend.uefn_plugins.scopes import account_id
+    from backend.uefn_plugins.spaces import WORKFLOW_DOCS, settle_reset, sync_space
+
+    space = str(space_id or "")
+    try:
+        out = settle_reset(space, str(action or ""))
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if not out.get("ok"):
+        return out
+    plugins = sorted(out.pop("plugins", []))
+    _push({"type": "plugin_scope_changed", "plugins": plugins})
+    if WORKFLOW_DOCS in plugins:
+        _push({"type": "graphs_changed"})
+    sync_space(account_id(), space, force=True, on_done=_scope_synced)
+    if "cleared" not in out:
+        return out
+
+    def _restart() -> None:
+        from backend.store.repos import plugin_data as repo
+
+        linked = sorted(p for p, s in repo.links(account_id()).items() if s == space)
+        for pid in linked:
+            try:
+                from backend.uefn_plugins.plugin_host.lifecycle import reload_single_plugin
+
+                reload_single_plugin(pid)
+            except Exception:
+                pass
+        _push({"type": "plugin_scope_changed", "plugins": linked, "switched": True})
+
+    threading.Thread(target=_restart, name="space-reset-restart", daemon=True).start()
+    return out
+
+
+def plugin_scope_activity(plugin_id: str) -> dict[str, Any]:
+    from backend.uefn_plugins.scopes import active_scope
+    from backend.uefn_plugins.spaces import scope_status
+    from backend.uefn_plugins.sync_scheduler import wake
+
+    pid = str(plugin_id or "")
+    try:
+        scope = active_scope(pid)
+        if scope["kind"] == "shared":
+            wake(scope["account"], scope["id"])
+        return scope_status(pid)
+    except Exception as exc:
+        return {"ok": False, "visible": False, "error": str(exc)}
+
+
+def _team_call(plugin_id: str, fn: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    pid = str(plugin_id or "")
+    try:
+        out = fn(pid, *args, **kwargs)
+    except (ValueError, PermissionError) as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    out = dict(out or {})
+    out.setdefault("ok", not out.get("error"))
+    return out
+
+
+def plugin_scope_lock(plugin_id: str, unit: str, name: str = "") -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import team_lock
+
+    return _team_call(plugin_id, team_lock, str(unit or ""), "acquire", name=str(name or ""))
+
+
+def plugin_scope_unlock(plugin_id: str, unit: str) -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import team_lock
+
+    return _team_call(plugin_id, team_lock, str(unit or ""), "release")
+
+
+def plugin_scope_break(plugin_id: str, unit: str) -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import team_lock
+
+    return _team_call(plugin_id, team_lock, str(unit or ""), "break")
+
+
+def plugin_scope_ask(plugin_id: str, unit: str) -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import team_lock
+
+    return _team_call(plugin_id, team_lock, str(unit or ""), "ask")
+
+
+def plugin_scope_resolve(plugin_id: str, kind: str, key: str, choice: str) -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import team_resolve
+
+    return _team_call(plugin_id, team_resolve, str(kind or ""), str(key or ""), str(choice or ""))
+
+
+def plugin_scope_restore(plugin_id: str, request: dict | None = None) -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import team_restore
+
+    req = dict(request or {})
+    to_seq = req.get("toSeq")
+    return _team_call(plugin_id, team_restore, items=list(req.get("items") or []) or None,
+                      to_seq=int(to_seq) if to_seq is not None else None,
+                      undo_seq=int(req.get("undoSeq") or 0) or None, message=str(req.get("message") or ""))
+
+
+def plugin_scope_history(plugin_id: str, request: dict | None = None) -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import team_history
+
+    req = dict(request or {})
+    return _team_call(plugin_id, team_history, kind=str(req.get("kind") or ""), key=str(req.get("key") or ""),
+                      before=int(req.get("before") or 0) or None, limit=int(req.get("limit") or 50))
+
+
+def plugin_scope_mode(plugin_id: str, mode: str) -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import team_mode
+
+    out = _team_call(plugin_id, team_mode, str(mode or ""))
+    if out.get("ok"):
+        _push({"type": "plugin_scope_changed", "plugins": [str(plugin_id or "")], "status": True})
+    return out
+
+
+def plugin_scope_push(plugin_id: str, message: str = "") -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import team_sync
+
+    return _team_call(plugin_id, team_sync, push=True, message=str(message or ""), on_done=_scope_synced)
+
+
+def plugin_scope_pull(plugin_id: str, kind: str = "", key: str = "") -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import team_sync
+
+    return _team_call(plugin_id, team_sync, pull=True, kind=str(kind or ""), key=str(key or ""),
+                      on_done=_scope_synced)
+
+
+def plugin_scope_save_unsent(plugin_id: str, action: str = "save") -> dict[str, Any]:
+    from backend.uefn_plugins.spaces import save_unsent
+
+    return _team_call(plugin_id, save_unsent, str(action or "save"))
+
+
+def plugin_data_copy_to_space(plugin_id: str, space_id: str) -> dict[str, Any]:
+    from backend.uefn_plugins.scopes import ReadOnlyScope, copy_local_into
+    from backend.uefn_plugins.spaces import sync_active
+
+    pid = str(plugin_id or "")
+    try:
+        out = copy_local_into(pid, str(space_id or ""))
+    except (ReadOnlyScope, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
+    _push({"type": "plugin_scope_changed", "plugins": [pid]})
+    sync_active(pid, force=True, on_done=_scope_synced)
+    return out
+
+
+def plugin_data_open_web(plugin_id: str) -> dict[str, Any]:
+    from backend.uefn_plugins.scopes import active_scope
+    from backend.uefn_plugins.spaces import provider
+
+    pid = str(plugin_id or "")
+    scope = active_scope(pid)
+    if scope["kind"] != "shared":
+        return {"ok": False, "error": "This plugin's data isn't shared."}
+    return provider().open_web(space_id=scope["id"], plugin=pid, page="plugins")
+
+
+METHODS: dict[str, Callable[..., dict[str, Any]]] = {
+    name: fn for name, fn in globals().items()
+    if callable(fn) and not name.startswith("_") and getattr(fn, "__module__", "") == __name__
+    and name not in ("emit", "call")
+}
+
+
+def call(req: dict[str, Any]) -> dict[str, Any]:
+    """The sidecar's ``panel_method`` op: ``METHODS[method](**args)``."""
+    name = str(req.get("method") or "")
+    fn = METHODS.get(name)
+    if fn is None:
+        raise ValueError(f"unknown panel method: {name!r}")
+    args = req.get("args") if isinstance(req.get("args"), dict) else {}
+    return fn(**args)

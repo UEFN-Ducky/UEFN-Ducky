@@ -17,6 +17,8 @@ Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
 - ``reload``: ``reload_plugins()``
 - ``store_catalog_fields``: ``{"items", "payload", "plugins"}`` -> ``{"has_provider", "items",
   "extras", "tool_plugins"}``: what the spaces provider and the tool registry add to the catalog
+- ``panel_method``: ``{"method", "args"}`` -> a Store, plugin data, scope, team or live panel
+  method (``panel_methods.METHODS``), its pushes as event lines
 
 Each request runs on its own thread, so a slow tool never holds the next call. The plugin
 API (``register(api)``, ``api.tool()``, panel RPC, data scopes) is unchanged: plugins run
@@ -143,6 +145,12 @@ def _store_catalog_fields(req: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _panel_method(req: dict[str, Any]) -> Any:
+    from backend.uefn_plugins.plugin_host import panel_methods
+
+    return panel_methods.call(req)
+
+
 def _reload(_req: dict[str, Any]) -> dict[str, bool]:
     from backend.uefn_plugins.plugin_host.boot import reload_plugins
 
@@ -201,6 +209,7 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "account_changed": _account_changed,
         "reload": _reload,
         "store_catalog_fields": _store_catalog_fields,
+        "panel_method": _panel_method,
     }
 
 
@@ -222,6 +231,9 @@ def main(argv: list[str] | None = None) -> int:
     if only or skip:
         _only_these(only, skip)
     host = Host(out, handlers(only, skip))
+    from backend.uefn_plugins.plugin_host import panel_methods
+
+    panel_methods.emit = lambda event: host.send({"t": "event", "event": event})
     try:
         from frontend.ui_web.agent_turns import push
 

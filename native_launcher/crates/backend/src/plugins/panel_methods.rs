@@ -1,0 +1,175 @@
+//! The Store, plugin data, scope, team and live panel methods that need the plugin host's
+//! own state (loaded plugins, scope claims, the spaces provider, the sync scheduler, live
+//! groups). Each is the sidecar's `panel_method` op (`plugin_host/panel_methods.py`), sent to
+//! the host that runs its plugin; its pushes come back as the host's event lines.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde_json::{json, Map, Value};
+
+use super::{pool, PANEL_LIMIT};
+use crate::api::{Api, Method, Reach};
+
+/// Which host answers a method.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Route {
+    /// The host running `args.plugin_id` (an isolated plugin's own, else the shared one).
+    Plugin,
+    /// The shared host: app-wide calls (Store installs, the scope switch, live teams).
+    Shared,
+    /// Every host, answers merged: each knows only its own plugins.
+    Every,
+}
+
+macro_rules! forwarded {
+    ($($name:literal => $route:ident $(, $reach:ident)?;)*) => {
+        /// Every forwarded method, its route and who may call it.
+        pub const TABLE: &[(&str, Route, Reach)] = &[$(($name, Route::$route, forwarded!(@reach $($reach)?))),*];
+
+        pub fn methods() -> HashMap<&'static str, Method> {
+            HashMap::from([$(
+                ($name, Method {
+                    run: |api, args| Box::pin(forward(api, $name, Route::$route, args)),
+                    reach: forwarded!(@reach $($reach)?),
+                }),
+            )*])
+        }
+    };
+    (@reach) => { Reach::Anyone };
+    (@reach $reach:ident) => { Reach::$reach };
+}
+
+forwarded! {
+    // The Store: install, update, remove, enable.
+    "duckyos_store_download" => Shared;
+    "install_uefn_plugin_bytes" => Shared;
+    "get_uefn_plugin_contributions" => Every;
+    "set_uefn_plugin_enabled" => Plugin;
+    "get_uefn_plugin_secret_labels" => Plugin;
+    "uninstall_uefn_plugin" => Plugin;
+    "reload_uefn_plugin" => Plugin, ThisPc;
+    // A plugin's cache, prefs and data service.
+    "plugin_cache_get" => Plugin;
+    "plugin_cache_set" => Plugin;
+    "plugin_cache_clear" => Plugin;
+    "plugin_prefs_get_all" => Shared;
+    "plugin_prefs_set" => Plugin;
+    "plugin_data" => Plugin;
+    // Live editing on a team copy.
+    "plugin_live_join" => Plugin;
+    "plugin_live_leave" => Plugin;
+    "plugin_live_send" => Plugin;
+    "plugin_live_hold" => Plugin;
+    "plugin_live_holds" => Plugin;
+    "plugin_live_set_my_state" => Plugin;
+    "plugin_live_share" => Plugin;
+    "plugin_live_shared" => Plugin;
+    "plugin_live_member_states" => Plugin;
+    "plugin_live_status" => Plugin;
+    "live_overview" => Shared;
+    "live_team_join" => Shared;
+    "live_team_invite" => Shared;
+    "live_team_leave" => Shared;
+    // Scopes, spaces and team copies.
+    "plugin_scope_status" => Plugin;
+    "plugin_scope_choices" => Shared;
+    "plugin_team_overview" => Shared;
+    // ponytail: the app-wide switch runs in the shared host, so an isolated plugin restarts
+    // on its next call, not at once; broadcast it if an isolated plugin keeps data.
+    "plugin_scope_set_all" => Shared;
+    "plugin_scope_set" => Plugin;
+    "plugin_scope_sync" => Plugin;
+    "plugin_scope_retry" => Plugin;
+    "plugin_scope_drop" => Plugin;
+    "space_reset_settle" => Shared;
+    "plugin_scope_activity" => Plugin;
+    "plugin_scope_lock" => Plugin;
+    "plugin_scope_unlock" => Plugin;
+    "plugin_scope_break" => Plugin;
+    "plugin_scope_ask" => Plugin;
+    "plugin_scope_resolve" => Plugin;
+    "plugin_scope_restore" => Plugin;
+    "plugin_scope_history" => Plugin;
+    "plugin_scope_mode" => Plugin;
+    "plugin_scope_push" => Plugin;
+    "plugin_scope_pull" => Plugin;
+    "plugin_scope_save_unsent" => Plugin;
+    "plugin_data_copy_to_space" => Plugin;
+    "plugin_data_open_web" => Plugin;
+}
+
+const NOT_RUNNING: &str = "the plugin host is not running";
+
+/// One forwarded call. A host that fails or stopped answers `{ok: false, error}`.
+pub async fn forward(_api: Arc<Api>, method: &str, route: Route, args: Map<String, Value>) -> Result<Value, String> {
+    let Some(pool) = pool() else { return Ok(json!({"ok": false, "error": NOT_RUNNING})) };
+    let plugin_id = args.get("plugin_id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let fields = json!({"method": method, "args": args});
+    let answer = match route {
+        Route::Plugin => pool.for_plugin(&plugin_id).call("panel_method", fields, PANEL_LIMIT).await,
+        Route::Shared => pool.shared.call("panel_method", fields, PANEL_LIMIT).await,
+        Route::Every => Ok(merge_contributions(pool.broadcast("panel_method", fields, PANEL_LIMIT).await)),
+    };
+    Ok(answer.unwrap_or_else(|error| json!({"ok": false, "error": error})))
+}
+
+/// `get_uefn_plugin_contributions` of every host: the shared host's answer (first), with
+/// each other host's lists and maps added when both are ok.
+pub fn merge_contributions(answers: Vec<Result<Value, String>>) -> Value {
+    let mut answers = answers.into_iter();
+    let mut out = match answers.next() {
+        Some(Ok(Value::Object(first))) => first,
+        Some(Err(error)) => return json!({"ok": false, "error": error}),
+        _ => return json!({"ok": false, "error": NOT_RUNNING}),
+    };
+    if out.get("ok") != Some(&Value::Bool(true)) {
+        return Value::Object(out);
+    }
+    for answer in answers {
+        let Ok(Value::Object(more)) = answer else { continue };
+        if more.get("ok") != Some(&Value::Bool(true)) {
+            continue;
+        }
+        for (key, value) in more {
+            match (out.get_mut(&key), value) {
+                (Some(Value::Array(have)), Value::Array(add)) => {
+                    for row in add {
+                        if key != "enabled_ids" || !have.contains(&row) {
+                            have.push(row);
+                        }
+                    }
+                }
+                (Some(Value::Object(have)), Value::Object(add)) => have.extend(add),
+                (None, value) => drop(out.insert(key, value)),
+                _ => {}
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_method_is_listed_once_and_reload_stays_on_this_pc() {
+        let names: std::collections::HashSet<_> = TABLE.iter().map(|(name, ..)| *name).collect();
+        assert_eq!(names.len(), TABLE.len());
+        assert_eq!(methods().len(), TABLE.len());
+        assert_eq!(methods()["reload_uefn_plugin"].reach, Reach::ThisPc);
+        assert_eq!(methods()["plugin_scope_set"].reach, Reach::Anyone);
+    }
+
+    #[test]
+    fn contributions_add_up_across_hosts() {
+        let shared = json!({"ok": true, "dock_panels": [{"id": "a"}], "agent_tools": {"a": 1}, "enabled_ids": ["a", "b"]});
+        let own = json!({"ok": true, "dock_panels": [{"id": "b"}], "agent_tools": {"b": 2}, "enabled_ids": ["b"], "sounds": []});
+        let merged = merge_contributions(vec![Ok(shared.clone()), Ok(own), Ok(json!({"ok": false, "error": "plugins_loading"})), Err("stopped".into())]);
+        assert_eq!(merged, json!({"ok": true, "dock_panels": [{"id": "a"}, {"id": "b"}], "agent_tools": {"a": 1, "b": 2}, "enabled_ids": ["a", "b"], "sounds": []}));
+        let loading = json!({"ok": false, "error": "plugins_loading"});
+        assert_eq!(merge_contributions(vec![Ok(loading.clone()), Ok(shared)]), loading);
+        assert_eq!(merge_contributions(vec![Err("stopped".into())]), json!({"ok": false, "error": "stopped"}));
+    }
+}

@@ -5,6 +5,7 @@
 //! plugins. [`start`] starts the sidecars (after the window is drawn).
 
 pub mod ledger;
+pub mod panel_methods;
 pub mod scopes;
 pub mod sidecar;
 pub mod spaces;
@@ -25,7 +26,7 @@ use crate::api::{Api, Method, Reach};
 use crate::store::pyjson::float_repr;
 
 /// A panel call waits this long for its plugin (Python never limited it).
-const PANEL_LIMIT: Duration = Duration::from_secs(120);
+pub(crate) const PANEL_LIMIT: Duration = Duration::from_secs(120);
 /// An account change a plugin's listener holds is dropped after this, never the sign-in.
 pub const LISTENER_LIMIT: Duration = Duration::from_secs(10);
 
@@ -174,7 +175,9 @@ fn with_etag(out: Value, since: Option<Value>) -> Value {
 
 /// The panel calls this area answers.
 pub fn methods() -> HashMap<&'static str, Method> {
-    HashMap::from([("plugin_call", Method { run: |api, args| Box::pin(plugin_call(api, args)), reach: Reach::Anyone })])
+    let mut out = panel_methods::methods();
+    out.insert("plugin_call", Method { run: |api, args| Box::pin(plugin_call(api, args)), reach: Reach::Anyone });
+    out
 }
 
 /// Under the parity tests only: the sidecar's ops, as the app's agents call them.
@@ -184,6 +187,15 @@ pub fn routes(api: Arc<Api>) -> Router {
         let answer = match op.as_str() {
             "list_tools" => Ok(Value::Array(pool.list_tools().await)),
             "call_tool" => pool.call_tool(body["name"].as_str().unwrap_or_default(), body["arguments"].clone(), PANEL_LIMIT).await,
+            "panel_method" => {
+                let name = body["method"].as_str().unwrap_or_default().to_string();
+                let route = panel_methods::TABLE.iter().find(|(known, ..)| *known == name).map(|(_, route, _)| *route);
+                let args = body["args"].as_object().cloned().unwrap_or_default();
+                match route {
+                    Some(route) => panel_methods::forward(Arc::clone(&_api), &name, route, args).await,
+                    None => Err(format!("unknown panel method: {name}")),
+                }
+            }
             "account_changed" => Ok(Value::Array(pool.broadcast("account_changed", body, LISTENER_LIMIT).await.into_iter().map(|one| one.unwrap_or_else(Value::String)).collect())),
             _ => Err(format!("unknown op: {op}")),
         };
