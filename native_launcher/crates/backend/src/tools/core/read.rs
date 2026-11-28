@@ -1,9 +1,10 @@
 //! `workspace_read_file` (`tools/core/system.py`) and `workspace_read_files`
 //! (`tools/core/workspace_code.py`): lines of text files, under the AI ignore rules.
 //!
-//! ponytail: Python's read also notes the read for the writer's concurrent-edit check
-//! (`get_writer().note_read`) and shows it in the editor (`agent_sync`); both move with the
-//! write tools, which own that base.
+//! `workspace_read_file` notes what an agent run read for the writer's concurrent-edit
+//! check (`get_writer().note_read`).
+//! ponytail: Python also shows the read in the editor (`agent_sync`); that moves with the
+//! editor sync observer.
 
 use std::path::{Path, PathBuf};
 
@@ -135,7 +136,8 @@ fn not_a_file(access: &Access, full: &Path) -> String {
     format!("Not a file: {}. {hint}", full.to_string_lossy())
 }
 
-fn read_one(access: &Access, args: &Value) -> Result<String, String> {
+/// `note(rel, text)` gets each project file read in full (not a chat attachment).
+fn read_one(access: &Access, args: &Value, note: &dyn Fn(&str, &str)) -> Result<String, String> {
     let rel_in = file_arg(&arg_str(args, "relative_path"), &arg_str(args, "path"));
     if rel_in.is_empty() {
         return Err("relative_path is required (path= also accepted)".into());
@@ -165,16 +167,42 @@ fn read_one(access: &Access, args: &Value) -> Result<String, String> {
     if !full.is_file() {
         return Err(not_a_file(access, &full));
     }
-    let part = read_lines(&read_text(&full).map_err(|e| e.to_string())?, start, end, numbers);
-    Ok(shown(&rel_in.replace('\\', "/"), &full, part))
+    let text = read_text(&full).map_err(|e| e.to_string())?;
+    let rel = rel_in.replace('\\', "/");
+    note(rel.trim(), &text);
+    Ok(shown(&rel, &full, read_lines(&text, start, end, numbers)))
 }
 
 pub async fn workspace_read_file(args: Value, identity: Value) -> Value {
     let out = match Access::of(&identity).await {
-        Ok(access) => tokio::task::spawn_blocking(move || read_one(&access, &args)).await.unwrap_or_else(|e| Err(e.to_string())),
+        Ok(access) => {
+            let noting = noting_writer(&access, &identity).await;
+            let read = move || {
+                let note = |rel: &str, text: &str| {
+                    if let Some((writer, ctx)) = &noting {
+                        writer.note_read(rel, text, Some(ctx));
+                    }
+                };
+                read_one(&access, &args, &note)
+            };
+            tokio::task::spawn_blocking(read).await.unwrap_or_else(|e| Err(e.to_string()))
+        }
         Err(err) => Err(err),
     };
     answer("workspace_read_file", out)
+}
+
+/// The writer with its journal and the run's ctx, for an agent run with the journal on.
+async fn noting_writer(access: &Access, identity: &Value) -> Option<(crate::files::writer::Writer, crate::files::writer::Ctx)> {
+    use crate::store::pyjson::truthy;
+    let (conv_id, run_id) = (arg_str(identity, "conv_id").trim().to_string(), arg_str(identity, "run_id").trim().to_string());
+    if run_id.is_empty() || !access.settings.get("changeset_journal_enabled").is_none_or(truthy) {
+        return None;
+    }
+    let store = super::REPOS.store().await.ok()?.clone();
+    let mut writer = access.writer.clone();
+    writer.journal = Some(crate::files::journal::Ledger::new(store, tokio::runtime::Handle::current()));
+    Some((writer, crate::files::writer::Ctx { run_id, ..crate::files::writer::Ctx::agent(&conv_id) }))
 }
 
 /// `_require_file`.

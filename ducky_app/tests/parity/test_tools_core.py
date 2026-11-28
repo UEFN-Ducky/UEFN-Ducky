@@ -414,6 +414,18 @@ def test_changeset_revert_and_export_pass_through(project, rust_store) -> None:
         assert _as(rust_store, project, name, {"run_id": "r"}) == {"error": f"{name} is not a Rust tool"}
 
 
+def test_an_agent_read_is_noted_for_its_run(project, rust_store) -> None:
+    from backend.workspace.journal import FileChangeJournal
+    from frontend.ui_web.workspace_bootstrap import _changesets_storage
+
+    agent = {"conv_id": "c-read-1", "run_id": "run-read"}
+    _as(rust_store, project, "workspace_write_file", {"relative_path": "seen.txt", "content": "one\n"}, **agent)
+    (project / "seen.txt").write_text("two\n")
+    _as(rust_store, project, "workspace_read_file", {"relative_path": "seen.txt"}, **agent)
+    run = FileChangeJournal(_changesets_storage).get_run("run-read", project_root=str(project))
+    assert "seen.txt" in run.get("seen", {})
+
+
 def test_allow_everything_overrides_ask_before_changes(project, rust_store) -> None:
     from backend.store.repos import kv
 
