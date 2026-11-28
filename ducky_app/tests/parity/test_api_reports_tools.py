@@ -58,6 +58,40 @@ def test_per_process_numbers_match(rows) -> None:
     assert [p["role"] for p in ours["processes"]] == ["gone", "gone"]
 
 
+SUMMARY_KEYS = ["ok", "session_id", "generated_at", "generated_at_iso", "ring_size", "paths", "kinds",
+                "ui_stall_count", "slowest", "hints"]
+
+
+def test_clear_empties_the_ring_on_both(rust_store) -> None:
+    ours = text_of(rust_call(rust_store, "ducky_perf_report", {"clear": True}))
+    theirs = text_of(python_call("ducky_perf_report", {"clear": True}))
+    for report in (ours, theirs):
+        assert list(report)[:len(SUMMARY_KEYS)] == SUMMARY_KEYS
+    # Python's own store writes may trace into its ring during the call; Rust's records nothing yet.
+    assert ours["ring_size"] == 0 and ours["kinds"] == {} and ours["slowest"] == [] and ours["hints"] == []
+    assert list(ours["paths"]) == list(theirs["paths"])
+
+
+def test_pythons_ring_gives_the_numbers_rusts_unit_test_pins(rust_store) -> None:
+    """The same made-up calls as reports_perf.rs `the_summary_has_pythons_shape_and_numbers`."""
+    from frontend import perf_trace
+
+    perf_trace.clear()
+    perf_trace.trace("ui_js", "a", 10.0, js_bytes=40_000, source="get_chats")
+    perf_trace.trace("ui_js", "b", 90.0)
+    perf_trace.trace("conv_save", "c", 120.0)
+    out = perf_trace.summary()
+    perf_trace.clear()
+    assert list(out) == SUMMARY_KEYS
+    assert out["kinds"]["ui_js"] == {"count": 2, "p50_ms": 50.0, "p95_ms": 86.0, "max_ms": 90.0, "mean_ms": 50.0}
+    assert out["slowest"][0]["name"] == "c"
+    assert out["hints"] == [
+        "ui_js p95 is high — WebView2 evaluate_js is stalling (UI thread busy or huge payloads).",
+        "Large payload on ui_js/a (get_chats): 40000 bytes.",
+        "conv_save is slow — large chat JSON writes on disk.",
+    ]
+
+
 def test_memory_report_names_the_same_process_fields(rust_store) -> None:
     ours = text_of(rust_call(rust_store, "ducky_memory_report", {}))
     from frontend.memory_report import report

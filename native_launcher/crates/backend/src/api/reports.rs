@@ -28,6 +28,8 @@ use crate::store::{account, events, now};
 pub mod boot;
 #[path = "reports_minidump.rs"]
 pub mod minidump;
+#[path = "reports_perf.rs"]
+pub mod perf;
 #[path = "reports_tools.rs"]
 pub mod tools;
 

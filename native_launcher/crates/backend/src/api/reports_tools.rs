@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
+use super::perf::{self, num, percentile};
 use super::{events, now, scrub, settle_log, text as as_text, Api, ERRORS};
 use crate::store::pyjson::{pystr, repr, truthy};
 use crate::tools::core::{arg_bool, text, tool_json};
@@ -42,16 +43,6 @@ fn answer(value: Value, args: &Value) -> Value {
 
 fn app() -> Option<&'static Arc<Api>> {
     crate::bridge::island_host::app()
-}
-
-/// `float(value or 0)`.
-fn num(value: &Value) -> f64 {
-    match value {
-        Value::Number(n) => n.as_f64().unwrap_or(0.0),
-        Value::Bool(b) => f64::from(u8::from(*b)),
-        Value::String(raw) => raw.trim().parse().unwrap_or(0.0),
-        _ => 0.0,
-    }
 }
 
 /// `round(value, places)`.
@@ -156,24 +147,6 @@ pub async fn ducky_get_errors(args: Value, _who: Value) -> Value {
 }
 
 // --------------------------------------------------------------------------- perf
-
-/// `_percentile`: linear between the two nearest of the sorted values.
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    match sorted {
-        [] => 0.0,
-        [one] => *one,
-        _ => {
-            let k = (sorted.len() - 1) as f64 * (p / 100.0);
-            let f = k as usize;
-            let c = (f + 1).min(sorted.len() - 1);
-            if f == c {
-                sorted[f]
-            } else {
-                sorted[f] + (sorted[c] - sorted[f]) * (k - f as f64)
-            }
-        }
-    }
-}
 
 /// `_p`: the percentile of unsorted values, to one place.
 fn p(values: &[f64], at: f64) -> f64 {
@@ -413,18 +386,21 @@ fn editor_timings(report: &mut Map<String, Value>, health: &Value) {
 }
 
 pub async fn ducky_perf_report(args: Value, _who: Value) -> Value {
+    let clear = arg_bool(&args, "clear");
+    if clear {
+        perf::clear();
+    }
     let store = match app() {
         Some(api) => api.repos.store().await.ok(),
         None => None,
     };
-    // ponytail: the window's last saved report; this process keeps no trace ring of its
-    // own, so `clear` has nothing to reset here.
-    let mut report = match store {
-        Some(store) => crate::store::kv::get_doc(store, "cache_docs", "perf_report_latest".into()).await.ok().flatten(),
-        None => None,
-    }
-    .and_then(|doc| doc.as_object().cloned())
-    .unwrap_or_default();
+    // ponytail: Python then reads the latest saved report back when the ring is empty, but
+    // write_report has just saved this one as the latest, so that read is always this report.
+    let report = match store {
+        Some(store) => perf::write_report(store).await,
+        None => perf::summary(),
+    };
+    let mut report = report.as_object().cloned().unwrap_or_default();
     if let Some(health) = crate::bridge::listener::listener().health(0.5).await {
         editor_timings(&mut report, &health);
     }
