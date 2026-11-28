@@ -70,6 +70,8 @@ fn change_from(body: &Value) -> writer::Change {
         "rename" => writer::Op::Rename { from },
         "move" => writer::Op::Move { from },
         "copy" => writer::Op::Copy { from },
+        "import" => writer::Op::Import { from: PathBuf::from(from) },
+        "import_over" => writer::Op::ImportOver { from: PathBuf::from(from) },
         _ => writer::Op::Write { content, expected_hash: body["expected_hash"].as_str().map(str::to_string) },
     };
     writer::Change { op, path: text(body, "path"), tool: text(body, "tool"), ctx: ctx_from(body), writer: Default::default() }
@@ -208,8 +210,9 @@ mod tests {
         concat!(".write_", "all("),
     ];
 
-    /// The one sanctioned writer.
-    const SANCTIONED: &str = "files/writer.rs";
+    /// The one sanctioned writer, and the template store, which writes only its own JSON
+    /// files in app data, never a project file.
+    const SANCTIONED: [&str; 2] = ["files/writer.rs", "files/verse_templates.rs"];
 
     fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
@@ -242,7 +245,7 @@ mod tests {
         let mut found = Vec::new();
         for file in files.iter().filter(|f| f.exists()) {
             let rel = file.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
-            if rel == SANCTIONED {
+            if SANCTIONED.contains(&rel.as_str()) {
                 continue;
             }
             for (line, call) in hits(&std::fs::read_to_string(file).unwrap()) {

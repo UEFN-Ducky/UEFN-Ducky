@@ -129,6 +129,9 @@ pub enum Op {
     Move { from: String },
     Copy { from: String },
     Import { from: PathBuf },
+    /// An import of one file that replaces the file already there (`ducky_storage_get
+    /// save_to`), journaled as `import` as Python does; [`Op::Import`] refuses it.
+    ImportOver { from: PathBuf },
     Restore { from: PathBuf },
     /// `to_trash`: where the entry is moved so it can be brought back; None removes it.
     Delete { to_trash: Option<PathBuf>, trash_token: String },
@@ -142,7 +145,7 @@ impl Op {
             Op::Rename { .. } => "rename",
             Op::Move { .. } => "move",
             Op::Copy { .. } => "copy",
-            Op::Import { .. } => "import",
+            Op::Import { .. } | Op::ImportOver { .. } => "import",
             Op::Restore { .. } => "restore",
             Op::Delete { .. } => "delete",
         }
@@ -544,7 +547,7 @@ impl Writer {
                 ignore::require_ai_path_operation(&self.ignore, &self.protected, &full, None)?;
             }
             // Stricter than Python: what an import brings in is read, so it is checked too.
-            if let Op::Import { from } = &change.op {
+            if let Op::Import { from } | Op::ImportOver { from } = &change.op {
                 self.ignore.require(from)?;
             }
         }
@@ -680,6 +683,15 @@ impl Writer {
                 fresh(full)?;
                 copy_tree(from, full)?;
             }
+            Op::ImportOver { from } => {
+                if full.is_dir() || from.is_dir() {
+                    return Err(WriteError::Refused(format!("Only a file can be saved over a file: {}", full.display())));
+                }
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                Self::replace_with(from, full)?;
+            }
             Op::Restore { from } => {
                 fresh(full)?;
                 by_files(from, full)?;
@@ -712,6 +724,28 @@ impl Writer {
             Op::Write { .. } | Op::Create { .. } => {}
         }
         Ok((String::new(), ""))
+    }
+
+    /// `from`'s bytes copied to a temp file beside `full`, then renamed over it.
+    #[allow(clippy::disallowed_methods)]
+    fn replace_with(from: &Path, full: &Path) -> Result<(), WriteError> {
+        let parent = full.parent().unwrap_or(Path::new(""));
+        let name = full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let tmp = parent.join(format!(".{name}.{}.tmp", crate::api::uuid4().replace('-', "")));
+        let replaced = fs::copy(from, &tmp).and_then(|_| {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                match fs::rename(&tmp, full) {
+                    Ok(()) => return Ok(()),
+                    Err(err) if cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32 | 33)) && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                    Err(err) => return Err(err),
+                }
+            }
+        });
+        replaced.map_err(|err| {
+            let _ = fs::remove_file(&tmp);
+            Self::denied_hint(err, full, super::access::blocks)
+        })
     }
 
     /// Temp file beside the target, then a rename over it.
@@ -1071,6 +1105,31 @@ mod tests {
         let gone = Change { op: Op::Delete { to_trash: None, trash_token: String::new() }, ..write("Content/Verse", "") };
         w.apply_now(gone).unwrap();
         assert!(!root.join("Content/Verse").exists());
+    }
+
+    #[test]
+    fn an_import_over_a_file_replaces_it_only_when_asked() {
+        let root = project("importover");
+        let journal = Arc::new(Recording::default());
+        let w = Writer { journal: Some(journal.clone()), ..writer(&root) };
+        w.apply_now(write("Content/cover.png", "old")).unwrap();
+        let staged = root.with_extension("stage");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("cover.png"), b"\x89PNG new").unwrap();
+        let import = |op: Op| Change { op, ..write("Content/cover.png", "") };
+        let refused = w.apply_now(import(Op::Import { from: staged.join("cover.png") })).unwrap_err();
+        assert!(refused.to_string().starts_with("Already exists"));
+        let done = w.apply_now(import(Op::ImportOver { from: staged.join("cover.png") })).unwrap();
+        assert_eq!((done.op.as_str(), done.path.as_str()), ("import", "Content/cover.png"));
+        assert_eq!(fs::read(root.join("Content/cover.png")).unwrap(), b"\x89PNG new");
+        // Journaled as Python's path_op journals it: an import onto a path that existed.
+        let last = journal.0.lock().unwrap().last().cloned().unwrap();
+        assert_eq!((last.op.as_str(), last.existed_before, last.before.as_str(), last.before_hash.as_str()), ("import", true, "", ""));
+        assert!(fs::read_dir(root.join("Content")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        // A new path works too, and a folder is never saved over.
+        w.apply_now(Change { op: Op::ImportOver { from: staged.join("cover.png") }, ..write("Content/New/c.png", "") }).unwrap();
+        assert!(root.join("Content/New/c.png").is_file());
+        assert!(w.apply_now(Change { op: Op::ImportOver { from: staged.join("cover.png") }, ..write("Content/New", "") }).is_err());
     }
 
     #[test]
