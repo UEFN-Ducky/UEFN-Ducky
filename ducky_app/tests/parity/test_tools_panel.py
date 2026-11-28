@@ -45,10 +45,11 @@ def _stored() -> dict[str, Any]:
 
 
 def _scrub(value: Any, known: set[str]) -> Any:
-    """New step ids read "new"; nudge and save times are dropped."""
+    """New step, plan and template ids read "new"; nudge and save times are dropped."""
     if isinstance(value, dict):
-        return {k: ("new" if k == "id" and isinstance(v, str) and v not in known else _scrub(v, known))
-                for k, v in value.items() if k not in ("nudged_at", "updated_at", "team_reports")}
+        return {k: ("new" if k in ("id", "plan_id", "template_id") and isinstance(v, str) and v not in known
+                    else _scrub(v, known))
+                for k, v in value.items() if k not in ("nudged_at", "updated_at", "created_at", "team_reports")}
     if isinstance(value, list):
         return [_scrub(v, known) for v in value]
     if isinstance(value, str):
@@ -59,11 +60,11 @@ def _scrub(value: Any, known: set[str]) -> Any:
     return value
 
 
-KNOWN = {"plan7c1f3", CHAT, "s1", "a1", "a2", "v1"}
+KNOWN = {"plan7c1f3", CHAT, "s1", "a1", "a2", "v1", "demo-getting-started", "verify-loop"}
 
 
-def _both(rust: Any, root: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
-    args = {"chat_id": CHAT, **args}
+def _both(rust: Any, root: Any, name: str, args: dict[str, Any], chat: bool = True) -> dict[str, Any]:
+    args = {"chat_id": CHAT, **args} if chat else args
     _reset()
     theirs = json.loads(first_text(python_call(name, args)))
     their_plan = _stored()
@@ -122,6 +123,64 @@ def test_plan_delete_node(project, rust_store, args) -> None:
 ])
 def test_plan_move_node(project, rust_store, args) -> None:
     _both(rust_store, project, "ducky_plan_move_node", args)
+
+
+NEW_NODES = [
+    {"content": "Build", "body_markdown": "**Files:** `a.py`.", "children": [{"content": "Parse", "body_markdown": "Do: parse."}]},
+    {"content": "Ship it"},
+]
+
+
+@pytest.mark.parametrize("args", [
+    {"title": "New plan", "nodes": NEW_NODES},
+    {"overview": "Make the  thing\nwork well."},
+    {"nodes": NEW_NODES, "full": True},
+    {"todos": [{"content": "t1"}, {"content": "t2", "status": "completed"}]},
+])
+def test_create_plan(project, rust_store, args) -> None:
+    _both(rust_store, project, "ducky_create_plan", args)
+
+
+@pytest.mark.parametrize("args", [
+    {"title": "Renamed"},
+    {"status": "finished", "reason": "no longer needed"},
+    {"nodes": NEW_NODES},
+    {"todos": [{"id": "a2", "status": "completed"}]},
+    {"full": True, "body_markdown": "More words."},
+    {"nodes": []},
+])
+def test_update_plan(project, rust_store, args) -> None:
+    _both(rust_store, project, "ducky_update_plan", args)
+
+
+@pytest.mark.parametrize("name,args", [
+    ("ducky_list_plan_templates", {}),
+    ("ducky_get_plan_template", {"template_id": "verify-loop"}),
+    ("ducky_get_plan_template", {"template_id": "nope"}),
+    ("ducky_create_plan_template", {"title": "Reusable", "nodes": NEW_NODES}),
+    ("ducky_create_plan_template", {"title": ""}),
+    ("ducky_update_plan_template", {"template_id": "demo-getting-started", "overview": "Short demo."}),
+    ("ducky_update_plan_template", {"template_id": "nope", "title": "x"}),
+])
+def test_plan_templates(project, rust_store, name, args) -> None:
+    _both(rust_store, project, name, args, chat=False)
+
+
+@pytest.mark.parametrize("args", [{"template_id": "verify-loop"}, {"template_id": "nope"}])
+def test_instantiate_plan_template(project, rust_store, args) -> None:
+    _both(rust_store, project, "ducky_instantiate_plan_template", args)
+
+
+def test_list_plans(project, rust_store) -> None:
+    _both(rust_store, project, "ducky_list_plans", {}, chat=False)
+
+
+def test_a_big_new_plan_goes_to_python(project, rust_store) -> None:
+    sections = [{"content": f"S{i}", "children": [{"content": "x"}]} for i in range(3)]
+    status, reply = rust_store.request("/__rs/tools/call/ducky_create_plan", {
+        "args": {"chat_id": CHAT, "nodes": sections}, "identity": {"project_root": str(project)},
+    })
+    assert status == 200 and reply == {"error": "ducky_create_plan is not a Rust tool"}
 
 
 def test_a_group_members_completed_tick_goes_to_python(project, rust_store) -> None:

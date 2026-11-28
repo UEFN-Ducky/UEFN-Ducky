@@ -1,5 +1,6 @@
-//! The plan step tools an agent calls (`ducky_panel_plans.py`): read its plan, and add,
-//! update, delete or move steps, on `agent::plans` (its `save_plan` runs `after_save`).
+//! The plan tools an agent calls (`ducky_panel_plans.py`, the plan and template tools of
+//! `ducky_panel.py`): read, create or update its plan, add, update, delete or move steps,
+//! and the plan templates, on `agent::plans` (its `save_plan` runs `after_save`).
 //!
 //! ponytail: review advice (files near their size cap, `Read first:` memory names) is off,
 //! as in `agent::plans` (`NoAdvice`). A completed tick from a group member goes to Python
@@ -31,12 +32,44 @@ pub fn tools() -> HashMap<&'static str, Run> {
         ("ducky_plan_update_node", |args, who| Box::pin(ducky_plan_update_node(args, who))),
         ("ducky_plan_delete_node", |args, who| Box::pin(ducky_plan_delete_node(args, who))),
         ("ducky_plan_move_node", |args, who| Box::pin(ducky_plan_move_node(args, who))),
+        ("ducky_create_plan", |args, who| Box::pin(ducky_create_plan(args, who))),
+        ("ducky_update_plan", |args, who| Box::pin(ducky_update_plan(args, who))),
+        ("ducky_list_plans", |args, _| Box::pin(ducky_list_plans(args))),
+        ("ducky_list_plan_templates", |args, _| Box::pin(ducky_list_plan_templates(args))),
+        ("ducky_get_plan_template", |args, _| Box::pin(ducky_get_plan_template(args))),
+        ("ducky_create_plan_template", |args, _| Box::pin(ducky_create_plan_template(args))),
+        ("ducky_update_plan_template", |args, _| Box::pin(ducky_update_plan_template(args))),
+        ("ducky_instantiate_plan_template", |args, who| Box::pin(ducky_instantiate_plan_template(args, who))),
     ])
 }
 
-/// False for a call Python still answers: a group member completing a step (its tick gate).
+/// False for a call Python still answers: a group member completing a step (its tick gate),
+/// and a new plan big enough for a swarm suggestion (`suggest_swarm` reads swarm routing).
 pub fn runs_here(name: &str, args: &Value, who: &Value) -> bool {
-    !(name == "ducky_plan_update_node" && arg_str(args, "status") == "completed" && !s(&who["group_id"]).trim().is_empty())
+    match name {
+        "ducky_plan_update_node" => !(arg_str(args, "status") == "completed" && !s(&who["group_id"]).trim().is_empty()),
+        "ducky_create_plan" => !may_suggest_swarm(args),
+        _ => true,
+    }
+}
+
+/// `suggest_swarm`'s size test (3+ sections or 10+ steps), on the nodes as sent. Nodes pasted
+/// into the overview are recovered by the store, so such a call goes to Python too.
+fn may_suggest_swarm(args: &Value) -> bool {
+    fn leaves(node: &Value) -> usize {
+        match node["children"].as_array().filter(|kids| !kids.is_empty()) {
+            Some(kids) => kids.iter().filter(|k| k.is_object()).map(leaves).sum(),
+            None => 1,
+        }
+    }
+    let Some(nodes) = args.get("nodes").and_then(Value::as_array) else {
+        let overview = arg_str(args, "overview");
+        return overview.contains('{') || overview.contains('<');
+    };
+    let nodes: Vec<&Value> = nodes.iter().filter(|n| n.is_object()).collect();
+    let sections = nodes.iter().filter(|n| n["children"].as_array().is_some_and(|k| !k.is_empty())).count();
+    let steps: usize = nodes.iter().map(|n| leaves(n)).sum();
+    sections > 0 && (sections >= 3 || steps >= 10)
 }
 
 fn reply(args: &Value, out: &Value) -> Value {
@@ -409,9 +442,218 @@ async fn ducky_plan_move_node(args: Value, who: Value) -> Value {
     reply(&args, &out)
 }
 
+// --------------------------------------------------------------------------- whole plans
+
+/// `_plan_head`: the whole plan only on `full` (a 50-step plan echoed 78k chars back).
+fn plan_head(plan: &Value, full: bool) -> Value {
+    if full { plan.clone() } else { head(plan, &["id", "chat_id", "title", "status"], false) }
+}
+
+/// `{n, id, content[, status]}` per step, in tree order.
+fn numbered(plan: &Value, with_status: bool) -> Value {
+    let rows = tree::outline_numbers(tree::nodes_of(plan)).into_iter().map(|(n, node)| {
+        let mut row = json!({"n": n, "id": node["id"], "content": node["content"]});
+        if with_status {
+            row["status"] = node["status"].clone();
+        }
+        row
+    });
+    Value::Array(rows.collect())
+}
+
+fn list_arg(args: &Value, name: &str) -> Option<Value> {
+    args.get(name).filter(|v| !v.is_null()).cloned()
+}
+
+fn whole_plan_reply(plan: &Value, full: bool) -> Value {
+    json!({"ok": true, "plan": plan_head(plan, full), "progress": tree::progress(plan), "outline": numbered(plan, true)})
+}
+
+const NO_CHAT: &str = "chat_id required (no active conversation)";
+
+async fn ducky_create_plan(args: Value, who: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let cid = plan_chat(&args, &who);
+    if cid.is_empty() {
+        return reply(&args, &json!({"ok": false, "error": NO_CHAT}));
+    }
+    let overview = arg_str(&args, "overview");
+    // A lead sent overview without title twice and got a validation error each time.
+    let mut title = arg_str(&args, "title").trim().to_string();
+    if title.is_empty() {
+        let words: String = overview.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+        title = words.trim_end_matches([' ', '.', ',', ';', ':']).to_string();
+    }
+    if title.is_empty() {
+        title = "Plan".into();
+    }
+    let new = store::NewPlan {
+        title,
+        overview,
+        body_markdown: arg_str(&args, "body_markdown"),
+        nodes: list_arg(&args, "nodes"),
+        todos: list_arg(&args, "todos"),
+        template_id: None,
+    };
+    let root = project_root(api).await;
+    let plan = match store::create_plan(api, &cid, new, &root, true).await {
+        Ok(plan) => plan,
+        Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
+    };
+    store::push_plan_updated(api, &plan);
+    let plan = Value::Object(plan);
+    let mut out = whole_plan_reply(&plan, arg_bool(&args, "full"));
+    if out["progress"]["total"].as_i64().unwrap_or(0) == 0 {
+        out["warning"] = json!("plan has 0 steps — pass nodes=[{id, content, children}] as a JSON array argument (not inside overview). UI Steps stay empty until nodes are set.");
+    }
+    let out = with_tick(api, out, &plan, &cid).await;
+    reply(&args, &with_plan_review(out, &plan, &NoAdvice))
+}
+
+async fn ducky_update_plan(args: Value, who: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let cid = plan_chat(&args, &who);
+    if cid.is_empty() {
+        return reply(&args, &json!({"ok": false, "error": NO_CHAT}));
+    }
+    let nodes = list_arg(&args, "nodes");
+    let edit = rules::PlanEdit {
+        title: given(&args, "title"),
+        overview: given(&args, "overview"),
+        body_markdown: given(&args, "body_markdown"),
+        nodes: nodes.clone(),
+        todos: list_arg(&args, "todos"),
+        merge: args.get("merge").is_none_or(truthy),
+        status: given(&args, "status"),
+        reason: arg_str(&args, "reason").trim().to_string(),
+    };
+    let root = project_root(api).await;
+    let plan = match store::update_plan(api, &cid, edit, &root).await {
+        Ok(plan) => plan,
+        Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
+    };
+    store::push_plan_updated(api, &plan);
+    let plan = Value::Object(plan);
+    let mut out = whole_plan_reply(&plan, arg_bool(&args, "full"));
+    if out["progress"]["total"].as_i64().unwrap_or(0) == 0 && (nodes.is_some() || !arg_str(&args, "overview").is_empty()) {
+        out["warning"] = json!("plan still has 0 steps — pass nodes as a JSON array argument, not pasted into overview text.");
+    }
+    let mut out = with_tick(api, out, &plan, &cid).await;
+    if nodes.is_some() {
+        out = with_plan_review(out, &plan, &NoAdvice);
+    }
+    reply(&args, &out)
+}
+
+async fn ducky_list_plans(args: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let root = project_root(api).await;
+    let out = match store::list_plans(api, &root).await {
+        Ok(plans) => json!({"ok": true, "plans": plans}),
+        Err(err) => json!({"ok": false, "error": err}),
+    };
+    reply(&args, &out)
+}
+
+async fn ducky_list_plan_templates(args: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let out = match store::list_templates(api).await {
+        Ok(templates) => json!({"ok": true, "templates": templates}),
+        Err(err) => json!({"ok": false, "error": err}),
+    };
+    reply(&args, &out)
+}
+
+fn template_reply(saved: Result<Doc, String>) -> Value {
+    match saved {
+        Ok(doc) => {
+            let doc = Value::Object(doc);
+            let outline = numbered(&doc, false);
+            json!({"ok": true, "template": doc, "outline": outline})
+        }
+        Err(err) => json!({"ok": false, "error": err}),
+    }
+}
+
+async fn ducky_get_plan_template(args: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let out = match store::load_template(api, &arg_str(&args, "template_id")).await {
+        Ok(Some(doc)) => template_reply(Ok(doc)),
+        Ok(None) => json!({"ok": false, "error": "template not found"}),
+        Err(err) => json!({"ok": false, "error": err}),
+    };
+    reply(&args, &out)
+}
+
+async fn ducky_create_plan_template(args: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let nodes = list_arg(&args, "nodes");
+    let saved = store::create_template(api, &arg_str(&args, "title"), &arg_str(&args, "overview"), &arg_str(&args, "body_markdown"), nodes.as_ref(), None).await;
+    reply(&args, &template_reply(saved))
+}
+
+async fn ducky_update_plan_template(args: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let nodes = list_arg(&args, "nodes");
+    let saved = store::update_template(api, &arg_str(&args, "template_id"), given(&args, "title"), given(&args, "overview"), given(&args, "body_markdown"), nodes.as_ref()).await;
+    reply(&args, &template_reply(saved))
+}
+
+async fn ducky_instantiate_plan_template(args: Value, who: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let cid = plan_chat(&args, &who);
+    if cid.is_empty() {
+        return reply(&args, &json!({"ok": false, "error": NO_CHAT}));
+    }
+    let root = project_root(api).await;
+    let out = match store::instantiate_template(api, &arg_str(&args, "template_id"), &cid, &root).await {
+        Ok(plan) => {
+            store::push_plan_updated(api, &plan);
+            whole_plan_reply(&Value::Object(plan), true)
+        }
+        Err(err) => json!({"ok": false, "error": err}),
+    };
+    reply(&args, &out)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn a_big_new_plan_goes_to_python_for_its_swarm_suggestion() {
+        let step = |i: usize| json!({"id": format!("s{i}"), "content": "x"});
+        let section = |n: usize| json!({"content": "sec", "children": (0..n).map(step).collect::<Vec<_>>()});
+        assert!(super::runs_here("ducky_create_plan", &json!({"nodes": [section(2), section(2)]}), &json!({})));
+        assert!(!super::runs_here("ducky_create_plan", &json!({"nodes": [section(1), section(1), section(1)]}), &json!({})));
+        assert!(!super::runs_here("ducky_create_plan", &json!({"nodes": [section(10)]}), &json!({})));
+        assert!(super::runs_here("ducky_create_plan", &json!({"nodes": (0..12).map(step).collect::<Vec<_>>()}), &json!({})));
+        assert!(!super::runs_here("ducky_create_plan", &json!({"overview": "[{\"content\": \"a\"}]"}), &json!({})));
+    }
 
     #[test]
     fn a_section_is_found_by_id_number_or_one_title() {
