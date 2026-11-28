@@ -37,9 +37,66 @@ pub static CONTRACT: LazyLock<Map<String, Value>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../../../ducky_app/backend/tools/tool_contract.json")).expect("tool_contract.json")
 });
 
-/// The tools that run here: a tool joins once its parity test passes on Rust.
+/// The tools that run here, merged from every area's table ([`tables`]).
 pub fn table() -> HashMap<&'static str, Run> {
-    let mut table = HashMap::from([
+    let mut table = HashMap::new();
+    for (_, part) in tables() {
+        table.extend(part);
+    }
+    // Its run, refused while a release workflow holds a release script's plugin.
+    table.insert("ducky_terminal_run", |args, who| Box::pin(panel::release::ducky_terminal_run(args, who)));
+    // Joined once Integration declares their modules in lib.rs (each is one more row below):
+    //   web tools:                       ("tools_web", crate::tools_web::table()),
+    //   UEFN, world, VFX, listener tools: ("tools_uefn", crate::tools_uefn::table()),
+    //   window, popup, clipboard tools:   ("tools_window", crate::tools_window::table()),
+    //   and a Show me on a window:        panel::ui::set_window_prepare(crate::tools_window::spotlight::prepare_window_show);
+    table
+}
+
+/// Each area's tools by the area's name: a name in two of them is a bug ([`tests`]).
+pub fn tables() -> Vec<(&'static str, HashMap<&'static str, Run>)> {
+    vec![
+        ("core", core_tools()),
+        // workspace_move_file, workspace_delete_file, changeset_revert, changeset_export, Verse templates.
+        ("files", crate::files::tools::tools()),
+        ("sandbox", crate::sandbox::tools::tools()),
+        // Skills, project memory, skills studio and uefn_skill.
+        ("skills", crate::skills::tools()),
+        ("terminals", crate::terminals::tools::tools()),
+        ("plans", panel::plans::tools()),
+        // ducky_ask_user and ducky_permission_prompt, on the question broker.
+        ("ask", panel::ask::tools()),
+        // ducky_ui_*, ducky_walkthrough_run, ducky_i18n_*.
+        ("ui", panel::ui::tools()),
+        ("tasks", panel::tasks::tools()),
+        ("settings", panel::settings_schema::tools()),
+        // Verse digests.
+        ("search", crate::search::tools()),
+        // Group rosters, lanes, agent mail, team status, spawn / send / recycle / swarm / finish.
+        ("teams", crate::agent::teams::tools::tools()),
+        // Chat context and ducky_rename_self.
+        ("chat_tools", crate::agent::turn::chat_tools::tools()),
+        // Chats, the Archive and the known projects.
+        ("chats", crate::api::chats::tools::tools()),
+        // Store, ducky_plugin_*, ducky_mcp_*, ducky_storage_*, ducky_find, ducky_generate_image.
+        ("plugins", crate::plugins::tools::tools()),
+        // ducky_get_tools, ducky_call_tool.
+        ("mcp", crate::mcp::dispatch::tools()),
+        ("workflows", crate::workflows::tools::tools()),
+        // Appearance, ducky profiles.
+        ("account", crate::api::account::tools::tools()),
+        // Errors, perf and memory reports.
+        ("reports", crate::api::reports::tools::tools()),
+        // Status, project pick / sync, the UEFN process.
+        ("editor", crate::panel_rest::editor_tools::tools()),
+        // Verse build and diagnostics.
+        ("verse", crate::api::verse::tools()),
+        ("voice", crate::voice::tools::tools()),
+    ]
+}
+
+fn core_tools() -> HashMap<&'static str, Run> {
+    HashMap::from([
         ("workspace_read_file", (|args, who| Box::pin(core::read::workspace_read_file(args, who))) as Run),
         ("workspace_read_files", |args, who| Box::pin(core::read::workspace_read_files(args, who))),
         ("workspace_git", |args, who| Box::pin(core::git::workspace_git(args, who))),
@@ -68,43 +125,7 @@ pub fn table() -> HashMap<&'static str, Run> {
         ("code_open_file", |args, who| Box::pin(core::code::code_open_file(args, who))),
         ("ducky_token_audit", |args, who| Box::pin(core::token_audit::ducky_token_audit(args, who))),
         ("ducky_read_tool_spill", |args, who| Box::pin(core::spill::ducky_read_tool_spill(args, who))),
-    ]);
-    // workspace_move_file, workspace_delete_file, changeset_revert, changeset_export.
-    table.extend(crate::files::tools::tools());
-    // sandbox_*.
-    table.extend(crate::sandbox::tools::tools());
-    // Skills, project memory and the Verse digests.
-    table.extend(crate::skills::tools());
-    // ducky_terminal_*.
-    table.extend(crate::terminals::tools::tools());
-    // Its run, refused while a release workflow holds a release script's plugin.
-    table.insert("ducky_terminal_run", |args, who| Box::pin(panel::release::ducky_terminal_run(args, who)));
-    // ducky_get_plan and the plan step tools.
-    table.extend(panel::plans::tools());
-    // ducky_ask_user and ducky_permission_prompt, on the question broker.
-    table.extend(panel::ask::tools());
-    // ducky_ui_navigate, ducky_ui_list_targets, ducky_i18n_*.
-    table.extend(panel::ui::tools());
-    // ducky_list_tasks, ducky_create_task, ducky_add_task_phase, ducky_task_handoff, ducky_verify_task.
-    table.extend(panel::tasks::tools());
-    // ducky_settings_schema, ducky_settings_get, ducky_settings_set.
-    table.extend(panel::settings_schema::tools());
-    // Verse digests.
-    table.extend(crate::search::tools());
-    // Group rosters, lanes, agent mail and team status.
-    table.extend(crate::agent::teams::tools::tools());
-    // Chats, the Archive and the known projects.
-    table.extend(crate::api::chats::tools::tools());
-    // Store, ducky_plugin_* and ducky_mcp_*.
-    table.extend(crate::plugins::tools::tools());
-    // Workflows.
-    table.extend(crate::workflows::tools::tools());
-    // Joined once Integration declares their modules in lib.rs:
-    //   web tools:                       table.extend(crate::tools_web::table());
-    //   UEFN, world, VFX, listener tools: table.extend(crate::tools_uefn::table());
-    //   window, popup, clipboard tools:   table.extend(crate::tools_window::table());
-    //   and a Show me on a window:        panel::ui::set_window_prepare(crate::tools_window::spotlight::prepare_window_show);
-    table
+    ])
 }
 
 static TABLE: LazyLock<HashMap<&'static str, Run>> = LazyLock::new(table);
@@ -124,17 +145,29 @@ pub fn catalog() -> Vec<Value> {
     names.into_iter().filter_map(listing).collect()
 }
 
+/// Whether this call runs here. Each gate names its Hand-off where it is written:
+/// - `ducky_health`, `ducky_self_care`, `code_open_file`: the app's windows are not in this
+///   process (a bare tool server); `uefn_window_list` / `uefn_wait_window` off Windows until
+///   `tools_window` (its X11 / macOS paths) is joined.
+/// - skills: a memory call naming a project by name, a pack set for one chat.
+/// - plans: a group member's completed tick (the tick gate), a plan big enough for a swarm
+///   suggestion (`agent::teams::swarm_routing` is not public to it).
+/// - ask: a group member's card (the member hub's ids and author badge).
+/// - ui: a plugin's panel (the plugin host's `ui_panels`), a window Show me until joined.
+pub fn runs_here(name: &str, args: &Value, identity: &Value) -> bool {
+    core::self_care::runs_here(name)
+        && core::window::runs_here(name)
+        && core::code::runs_here(name)
+        && crate::skills::tools::runs_here(name, args)
+        && panel::plans::runs_here(name, args, identity)
+        && panel::ask::runs_here(name, identity)
+        && panel::ui::runs_here(name, args)
+}
+
 /// One call of a tool that runs here; `None` passes it through.
 pub fn run(name: &str, args: &Value, identity: &Value) -> Option<Called> {
     let args = if args.is_object() { args.clone() } else { json!({}) };
-    let here = core::self_care::runs_here(name)
-        && core::window::runs_here(name)
-        && core::code::runs_here(name)
-        && crate::skills::tools::runs_here(name, &args)
-        && panel::plans::runs_here(name, &args, identity)
-        && panel::ask::runs_here(name, identity)
-        && panel::ui::runs_here(name, &args);
-    if !here {
+    if !runs_here(name, &args, identity) {
         return None;
     }
     TABLE.get(name).map(|run| run(args, identity.clone()))
@@ -165,6 +198,45 @@ pub fn routes(_api: Arc<Api>) -> Router {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use serde_json::json;
+
+    /// Where the tables Integration has yet to join list their names (lib.rs declares no
+    /// module for them, so their `table()` can't be called here).
+    const NOT_JOINED: [(&str, &str); 4] = [
+        ("tools_web", include_str!("../tools_web/mod.rs")),
+        ("tools_uefn", include_str!("../tools_uefn/mod.rs")),
+        ("tools_uefn", include_str!("../tools_uefn/simple.rs")),
+        ("tools_window", include_str!("../tools_window/mod.rs")),
+    ];
+
+    #[test]
+    fn every_contract_tool_is_in_exactly_one_table() {
+        let mut seen: HashMap<&str, &str> = HashMap::new();
+        let mut twice = Vec::new();
+        for (area, part) in super::tables() {
+            for name in part.keys() {
+                if let Some(first) = seen.insert(*name, area) {
+                    twice.push(format!("{name}: {first} and {area}"));
+                }
+            }
+        }
+        assert!(twice.is_empty(), "in two tables: {twice:?}");
+        let waiting = |name: &str| NOT_JOINED.iter().find(|(_, src)| src.contains(&format!("\"{name}\""))).map(|(area, _)| *area);
+        let mut missing: Vec<&str> = super::CONTRACT.keys().map(String::as_str).filter(|n| !seen.contains_key(*n) && waiting(n).is_none()).collect();
+        missing.sort_unstable();
+        assert!(missing.is_empty(), "contract tools in no table: {missing:?}");
+    }
+
+    #[test]
+    fn every_tool_runs_here_with_plain_arguments() {
+        // Only the app-in-this-process and off-Windows gates may hold a plain call back.
+        let by_system = ["ducky_health", "ducky_self_care", "code_open_file", "uefn_window_list", "uefn_wait_window"];
+        let held: Vec<&str> = super::table().into_keys().filter(|n| !super::runs_here(n, &json!({}), &json!({})) && !by_system.contains(n)).collect();
+        assert!(held.is_empty(), "sent to Python: {held:?}");
+    }
+
     #[test]
     fn every_rust_tool_is_in_the_contract() {
         assert!(super::CONTRACT.contains_key("workspace_read_file"));
