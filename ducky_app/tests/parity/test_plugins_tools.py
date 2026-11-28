@@ -327,7 +327,34 @@ def test_storage_get_answers_as_the_python_tool_and_hands_rust_the_bytes(storage
     assert by_name == pm.general_storage_get(id="f1")["item"]
     rust = (BACKEND / "plugins/general_tools.rs").read_text(encoding="utf-8")
     assert '"That file hasn\'t reached this PC yet. Try again after a sync."' in rust
-    assert 'Op::Import { from: staged }' in rust and 'tool: "ducky_storage_get".into()' in rust
+    assert 'Op::ImportOver { from: staged }' in rust and 'tool: "ducky_storage_get".into()' in rust
+
+
+def test_storage_get_save_to_replaces_an_existing_file_as_the_python_tool(storage, tmp_path, monkeypatch):
+    """Python saves over the file through the writer's ``import`` path op; Rust imports over
+    it (``Op::ImportOver``): the same bytes on disk and the same answer, ``saved`` added."""
+    from backend.tools.panel import panel_general_storage as tool
+    from backend.uefn_plugins.plugin_host import panel_methods as pm
+    from backend.workspace import runtime
+
+    ops: list[tuple] = []
+
+    class Writer:
+        def path_op(self, op, path, tool="", perform=None):
+            ops.append((op, path, tool))
+            perform()
+
+    monkeypatch.setattr(runtime, "get_writer", lambda: Writer())
+    dest = tmp_path / "a.png"
+    dest.write_bytes(b"old bytes")
+    python = _tool(tool.ducky_storage_get, id="f1", save_to=str(tmp_path) + "/")
+    assert dest.read_bytes() == b"\x89PNG bytes" and ops == [("import", str(dest), "ducky_storage_get")]
+    sidecar = pm.general_storage_get(id="f1", with_data=True)
+    sidecar["item"].pop("data_b64")
+    sidecar["item"]["saved"] = str(dest)  # what read_or_save adds after the import
+    assert sidecar == python
+    rust = (BACKEND / "plugins/general_tools.rs").read_text(encoding="utf-8")
+    assert 'found["item"]["saved"] = json!(dest.to_string_lossy());' in rust and "Op::Import {" not in rust
 
 
 def test_storage_put_answers_as_the_python_tool(storage, tmp_path):

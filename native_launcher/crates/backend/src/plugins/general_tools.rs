@@ -139,8 +139,7 @@ pub fn destination(save_to: &str, name: &str) -> PathBuf {
 }
 
 /// The bytes land in OS temp, then the writer imports them: policy, lanes, locks and the
-/// journal as for any agent write. ponytail: the writer's import refuses a file that is
-/// already there (Python's overwrote it); an overwrite is the writer's to add.
+/// journal as for any agent write. A file already there is replaced, as Python's was.
 async fn save(who: &Value, dest: &Path, bytes: Vec<u8>) -> Result<(), String> {
     let writing = Writing::of(who).await?;
     let file_name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "file".into());
@@ -151,7 +150,7 @@ async fn save(who: &Value, dest: &Path, bytes: Vec<u8>) -> Result<(), String> {
     let written = tokio::task::spawn_blocking(move || stage_bytes(&dir, &file, &bytes)).await;
     let done = match written {
         Ok(Ok(())) => {
-            let change = Change { op: Op::Import { from: staged }, path: dest.to_string_lossy().into_owned(), tool: "ducky_storage_get".into(), ctx: writing.ctx.clone(), writer: Map::new() };
+            let change = Change { op: Op::ImportOver { from: staged }, path: dest.to_string_lossy().into_owned(), tool: "ducky_storage_get".into(), ctx: writing.ctx.clone(), writer: Map::new() };
             apply(writing.writer.clone(), change).await.map(|_| ()).map_err(|e| e.to_string())
         }
         Ok(Err(e)) => Err(e.to_string()),
