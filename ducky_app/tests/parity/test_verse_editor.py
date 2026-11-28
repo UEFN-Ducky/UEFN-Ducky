@@ -1174,3 +1174,142 @@ def test_island_watch_tells_news_from_another_pc_once_and_keeps_the_locks(revisi
     for_agents, others, locks, dead = their_seen
     assert (for_agents["behind"], for_agents["new_changes"], "hint" in for_agents) == (False, 0, False)
     assert list(others.values()) == ["Lee Roy"] and locks["count"] == 1 and dead is None
+
+
+def _py_agent_sync(what: str, **body: Any) -> Any:
+    """What ``/__rs/agent_sync/<what>`` answers, from the Python modules."""
+    from types import SimpleNamespace
+
+    from frontend.ui_web.verse_editor import agent_sync, io
+    from frontend.ui_web.verse_editor import editor_state_registry as states
+
+    tool, path, args, result, conv = body.get("tool", ""), body.get("path", ""), body.get("args", {}), body.get("result", {}), body.get("conv_id", "")
+    if what == "editor_batch":
+        batch = agent_sync.build_editor_batch(conv, tool, args, result)
+        return batch.to_dict() if batch else None
+    if what == "editor_events":
+        pushed: list[dict] = []
+        agent_sync.emit_editor_events(pushed.append, conv, SimpleNamespace(name=tool, arguments=args, result=result))
+        return pushed
+    if what == "fill":
+        for n in range(body["count"]):
+            io.seed_cache(f"{body['prefix']}{n}", "x" * body["size"] + str(n))
+        return None
+    if what == "clear":
+        io._cache.clear()
+        return states.clear_state()
+    calls = {
+        "normalize": lambda: agent_sync.normalize_workspace_tool_name(tool),
+        "is_write_tool": lambda: agent_sync.is_write_tool(tool),
+        "project_path": lambda: agent_sync.project_path_from_args(args),
+        "line_diff": lambda: [action.to_dict() for action in agent_sync._line_diff_actions(path, body["old"], body["new"])],
+        "file_edit_meta": lambda: agent_sync.build_file_edit_meta(tool, args, result),
+        "for_stream": lambda: agent_sync.file_edit_meta_for_stream(tool, args, body.get("text", "")),
+        "cached": lambda: io.get_cached(path),
+        "seed": lambda: io.seed_cache(path, body["content"]),
+        "report_state": lambda: states.report_state(path, body["state"]),
+        "get_state": lambda: states.get_state(path),
+        "clear_state": lambda: states.clear_state(body.get("path")),
+    }  # fmt: skip
+    return calls[what]()
+
+
+def test_agent_sync_shows_an_agents_write_in_the_editor_and_its_file_edit(editor):
+    """The same editor actions, file edits, cached texts and editor states from both
+    backends for the same tool calls on the same files and history."""
+    island = editor.island
+    outside = island.parent / "Elsewhere" / "x.txt"
+    names = ["mcp__uefn__workspace_write_file", "workspace_read_file", "edit", "apply_patch", "file_change", "mcp__uefn__apply_patch", "Search_Replace", "x/Write", "a__b__Read", "command_execution", " Write ", ""]
+    five = "1\n2\n3\n4\n5\n"
+    diffs = [
+        (five, five.replace("3\n", "three\n")), ("", "new\n"), (five, "1\n5\n"), (five, "0\n" + five + "6\n"), ("a\r\nb", "a\nb\r\n"), (five, five),
+        ("".join(f"{n}\n" for n in range(40)), "".join(f"{n}\n" if n % 3 else f"x{n}\n" for n in range(40))),  # more than 12 places
+        ("x\n" * 250, "x\n" * 249 + "y\n"),  # difflib's junk rule
+    ]  # fmt: skip
+    actor = "Content/__ExternalActors__/x.verse"
+
+    def story(sync: Any, backend: Any) -> dict[str, Any]:
+        _sql("DELETE FROM file_versions")
+        _sql("DELETE FROM blobs")
+        _write(island, _VERSE)
+        editor.open(island)
+        sync("clear")
+        told: dict[str, Any] = {"names": [(sync("normalize", tool=name), sync("is_write_tool", tool=name)) for name in names]}
+        given = ({"relative_path": "Content\\a.verse"}, {"path": "/Content/a.verse", "file_path": "x"}, {"relative_path": "", "file_path": str(island / "Content" / "a.verse")}, {"file_path": str(outside)}, {"path": str(island)}, {}, {"path": 7})
+        told["paths"] = [sync("project_path", args=args) for args in given]
+        told["diffs"] = [sync("line_diff", path="Content/a.verse", old=old, new=new) for old, new in diffs]
+        # A read opens no tab: it only warms the cache (and only for a .verse file).
+        told["read"] = [sync("editor_batch", conv_id="c1", tool="workspace_read_file", args={"relative_path": "Content/a.verse"}), sync("cached", path="Content/a.verse")]
+        told["read other"] = [sync("editor_batch", conv_id="c1", tool="Read", args={"path": "Content/notes.txt"}), sync("cached", path="Content/notes.txt")]
+        write = {"relative_path": "Content/a.verse", "content": "a := 1\n# after\n"}
+        told["write"] = [sync("editor_batch", conv_id="c1", tool="mcp__uefn__workspace_write_file", args=write, result={"data": {"before_content": "a := 1\n", "lines_added": 1}}), sync("cached", path="Content/a.verse")]
+        told["unchanged"] = sync("editor_batch", conv_id="c1", tool="workspace_write_file", args={"relative_path": "Content/a.verse", "content": "same\n"}, result={"data": {"before_content": "same\n"}})
+        told["not verse"] = sync("editor_batch", tool="Write", args={"path": "Content/notes.txt", "content": "x"})
+        # An edit that landed on disk is undone on the disk's text.
+        (island / "Content/Sub/B.verse").write_text("b := 22\n", encoding="utf-8", newline="")
+        landed = {"file_path": str(island / "Content" / "Sub" / "B.verse"), "old_string": "b := 2\n", "new_string": "b := 22\n"}
+        told["landed"] = sync("editor_events", conv_id="c2", tool="Edit", args=landed)
+        told["landed meta"] = sync("file_edit_meta", tool="edit", args={"path": "Content/Sub/B.verse", "old_string": "b := 2", "new_string": "b := 22"})
+        # One that did not land starts from the newest version in the history.
+        assert backend.call("snapshot_file_history", actor, "x := 3\n# kept\n")[0] == 200
+        told["from history"] = sync("file_edit_meta", tool="StrReplace", args={"path": actor, "old_string": "x := 3", "new_string": "x := 4"})
+        # A path-only edit starts from the cache.
+        sync("seed", path="Content/a.verse", content="before line\n")
+        told["from cache"] = [sync("file_edit_meta", tool="Edit", args={"path": "Content/a.verse"}), sync("cached", path="Content/a.verse")]
+        told["created"] = sync("file_edit_meta", tool="Write", args={"file_path": "Content/New.verse", "content": "n := 1\n"})
+        told["not a write"] = sync("file_edit_meta", tool="Read", args={"path": "Content/a.verse"})
+        told["streamed"] = [
+            sync("for_stream", tool="mcp__uefn__workspace_write_file", args={"relative_path": "Content/a.verse", "content": "new\n"}, text='{"before_content":"old\\n","lines_added":1,"lines_removed":1}'),
+            sync("for_stream", tool="file_change", args={"path": "src/example.py"}, text=json.dumps({"path": "src/example.py", "before_content": "old\n", "content": "new\n"})),
+            sync("for_stream", tool="command_execution", args={}, text="ok"),
+        ]  # fmt: skip
+        # The cache keeps 256 files and 32 MB, least recently used dropped first.
+        sync("seed", path="Content/Verse/first.verse", content="first")
+        sync("fill", prefix="Content/Generated/file", count=300, size=10)
+        told["cache"] = [sync("cached", path=path) for path in ("Content/Verse/first.verse", "Content/Generated/file43", "Content/Generated/file44", "Content\\Generated\\file299")]
+        sync("fill", prefix="big", count=3, size=12_000_000)
+        told["cache"] += [sync("cached", path="big0"), len(sync("cached", path="big2") or ""), sync("cached", path="Content/Generated/file299")]
+        sync("report_state", path="Content\\A.verse", state={"line": 3})
+        sync("report_state", path="empty", state={})
+        sync("report_state", path=" ", state={"line": 1})
+        told["states"] = [sync("get_state", path=" content/a.verse "), sync("get_state", path="empty"), sync("get_state", path=" ")]
+        sync("clear_state", path="CONTENT/A.VERSE")
+        told["states"].append(sync("get_state", path="content/a.verse"))
+        settings.replace_all({"uefn_project_root": str(island), "verse_editor_enabled": False}, {})
+        told["editor off"] = sync("editor_batch", tool="workspace_write_file", args=write)
+        sync("clear")
+        return plain(told)
+
+    def rust(what: str, **body: Any) -> Any:
+        status, told = editor.rust.request(f"/__rs/agent_sync/{what}", body)
+        assert status == 200, told
+        return told
+
+    theirs, ours = story(_py_agent_sync, editor.python), story(rust, editor.rust)
+    for key, yours in theirs.items():
+        assert ours[key] == yours, f"{key}:\n rust   {ours[key]}\n python {yours}"
+    assert ours == theirs
+
+    assert theirs["names"] == plain([
+        ("workspace_write_file", True), ("workspace_read_file", False), ("Edit", True), ("ApplyPatch", True), ("ApplyPatch", True), ("ApplyPatch", True),
+        ("StrReplace", True), ("Write", True), ("Read", False), ("command_execution", False), ("Write", True), ("", False),
+    ])  # fmt: skip
+    paths = theirs["paths"]
+    assert paths[:3] == ["Content/a.verse"] * 3 and paths[3].startswith("abs:") and paths[3].endswith("/Elsewhere/x.txt") and paths[4:] == [".", "", "7"]
+    line_three = theirs["diffs"][0]
+    assert [action["type"] for action in line_three] == ["scroll_to", "highlight", "delete_preview", "insert_preview", "apply_content", "clear_decorations"]
+    assert line_three[1]["range"] == {"startLine": 3, "startCol": 1, "endLine": 3, "endCol": 1} and line_three[3]["text"] == "three\n"
+    assert sum(action["type"] == "scroll_to" for action in theirs["diffs"][6]) == 12
+    assert theirs["read"] == [None, "a := 1\n"] and theirs["read other"] == [None, None]
+    batch, seeded = theirs["write"]
+    assert batch["conv_id"] == "c1" and batch["actions"][0] == {"type": "open_file", "path": "Content/a.verse", "activate": False} and seeded == write["content"]
+    assert theirs["unchanged"]["actions"] == [{"type": "apply_content", "path": "Content/a.verse", "text": "same\n"}] and theirs["not verse"] is None
+    assert [event["type"] for event in theirs["landed"]] == ["editor_batch", "file_sync"] and theirs["landed"][1]["path"] == "Content/Sub/B.verse"
+    assert (theirs["landed meta"]["before"], theirs["landed meta"]["after"]) == ("b := 2\n", "b := 22\n")
+    assert (theirs["from history"]["before"], theirs["from history"]["after"]) == ("x := 3\n# kept\n", "x := 4\n# kept\n")
+    assert theirs["from cache"] == [{"path": "Content/a.verse", "before": "before line\n", "after": "a := 1\n", "linesAdded": 1, "linesRemoved": 1, "kind": "write"}, "a := 1\n"]
+    assert (theirs["created"]["kind"], theirs["created"]["linesAdded"]) == ("create", 1) and theirs["not a write"] is None
+    assert theirs["streamed"][1] == {"path": "src/example.py", "before": "old\n", "after": "new\n", "linesAdded": 1, "linesRemoved": 1, "kind": "write"}
+    assert theirs["streamed"][0]["kind"] == "write" and theirs["streamed"][2] is None
+    assert theirs["cache"] == [None, None, "x" * 10 + "44", "x" * 10 + "299", None, 12_000_001, None]
+    assert theirs["states"] == [{"line": 3}, None, None, None] and theirs["editor off"] is None

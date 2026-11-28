@@ -1,6 +1,7 @@
 //! What the Verse editor needs from the backend (`frontend/ui_web/verse_editor/`).
 //! Its panel methods are `api::verse`.
 
+pub mod agent_sync;
 pub mod diagnostics;
 pub mod island_watch;
 pub mod lore;
