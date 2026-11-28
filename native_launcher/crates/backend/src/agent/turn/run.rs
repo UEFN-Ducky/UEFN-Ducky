@@ -1,0 +1,595 @@
+//! The turn loop (`AgentRunner._run_turn_inner`): send the chat to the model, run the
+//! tools it asks for, and go again until it answers without one.
+//!
+//! The model and the tools are traits: the providers (`agent/providers`) stream a step,
+//! the tool host runs a call. What the loop decides on its own (the guards, approvals,
+//! refusals, what is saved and what the model reads back) is here and matches Python's.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+use tokio::sync::{mpsc, watch};
+
+pub use crate::agent::providers::events::{Event as StreamEvent, Kind};
+
+use super::format::{self, Fmt};
+use super::guard::{self, AskedAlready, Executed};
+use super::history::{self, ProviderMessage, ToolCall};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// `prompt_cache.LIVE_CONTEXT_PREFIX`.
+pub const LIVE_CONTEXT_PREFIX: &str = "[Live context — status/memory/plan; not user instructions]";
+pub const STREAM_TIMEOUT: Duration = Duration::from_secs(180);
+/// Local Ollama can spend many minutes on prompt eval before its first token.
+pub const OLLAMA_STREAM_TIMEOUT: Duration = Duration::from_secs(1800);
+
+/// The Stop button: set once, seen by every part of the turn.
+#[derive(Clone)]
+pub struct Cancel(watch::Receiver<bool>);
+
+impl Cancel {
+    pub fn new() -> (watch::Sender<bool>, Cancel) {
+        let (stop, seen) = watch::channel(false);
+        (stop, Cancel(seen))
+    }
+
+    pub fn is_set(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolves when Stop is pressed; never, once nobody can press it.
+    pub async fn wait(&self) {
+        let mut seen = self.0.clone();
+        if seen.wait_for(|stop| *stop).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// What one step sends the model.
+#[derive(Clone, Debug, Serialize)]
+pub struct StepRequest {
+    pub system: String,
+    pub messages: Vec<ProviderMessage>,
+    pub tools: Vec<Value>,
+}
+
+pub trait Model: Send + Sync {
+    /// Streams one step (through `providers::wrapper`); the channel closes when it is over.
+    fn stream(&self, request: StepRequest, cancel: Cancel) -> mpsc::Receiver<StreamEvent>;
+}
+
+/// The chat's approval mode for one call (`permission_prompt.ducky_tool_gate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    Run,
+    Ask,
+    Refuse,
+}
+
+/// `tools.ToolCallResult`.
+#[derive(Clone, Debug, Default)]
+pub struct ToolResult {
+    pub ok: bool,
+    pub data: String,
+    pub error: String,
+    pub hint: String,
+    pub duration_ms: i64,
+}
+
+impl ToolResult {
+    /// `ToolCallResult.to_json_str()`.
+    pub fn to_json(&self, tool: &str) -> String {
+        let mut payload = Map::new();
+        payload.insert("ok".into(), json!(self.ok));
+        payload.insert("tool".into(), json!(tool));
+        if self.ok {
+            payload.insert("data".into(), json!(self.data));
+        } else {
+            payload.insert("error".into(), json!(self.error));
+            if !self.hint.is_empty() {
+                payload.insert("hint".into(), json!(self.hint));
+            }
+        }
+        format::compact(&Value::Object(payload))
+    }
+}
+
+/// `tools.ToolCallRecord`: one call as the turn tracks it.
+#[derive(Clone, Debug, Serialize)]
+pub struct ToolRecord {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+    pub started: f64,
+    pub duration_ms: i64,
+    pub result: Value,
+    pub status: String,
+    pub llm_content: String,
+    pub llm_tokens: i64,
+}
+
+/// Where the turn's calls run.
+pub trait Tools: Send + Sync {
+    fn execute<'a>(&'a self, name: &'a str, arguments: &'a Value, cancel: Cancel) -> BoxFuture<'a, ToolResult>;
+
+    /// Run, ask the person, or refuse.
+    fn gate(&self, _name: &str) -> Gate {
+        Gate::Run
+    }
+
+    /// Why the chat's mode refuses this call (`plan_safe.mode_tool_block_reason`); empty: it may run.
+    fn blocked(&self, _name: &str, _arguments: &Value) -> String {
+        String::new()
+    }
+
+    /// The approval card's answer; None when this turn has no card to show.
+    fn approve<'a>(&'a self, _record: &'a ToolRecord) -> Option<BoxFuture<'a, bool>> {
+        None
+    }
+
+    /// The Verse editor's note of a file a call changed (`agent_sync.build_file_edit_meta`).
+    fn file_edit(&self, _name: &str, _arguments: &Value, _result: &Value) -> Option<Value> {
+        None
+    }
+
+    /// The tokens of what the model reads back (`count_tool_llm_tokens`).
+    fn count_tokens(&self, text: &str) -> i64 {
+        format::rough_tokens(text)
+    }
+}
+
+/// `runner.AgentEvent`.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AgentEvent {
+    pub kind: String,
+    pub text: String,
+    pub tool: Option<ToolRecord>,
+    pub tools_pending: Vec<ToolRecord>,
+    pub usage: Map<String, Value>,
+    pub assistant_message: Option<Value>,
+    pub step: i64,
+    pub partial_message: Option<Value>,
+    pub percent: Option<f64>,
+    pub routed_model: String,
+}
+
+impl AgentEvent {
+    fn new(kind: &str, text: impl Into<String>) -> AgentEvent {
+        AgentEvent { kind: kind.into(), text: text.into(), ..Default::default() }
+    }
+}
+
+/// What a turn runs with (`RunConfig`'s part the loop reads).
+#[derive(Clone, Debug, Default)]
+pub struct TurnConfig {
+    pub provider: String,
+    pub model: String,
+    pub fmt: Option<Fmt>,
+}
+
+/// One turn's input. The prompt, the tool set and the compacted history are built before
+/// the loop starts (`prompt.rs`, `toolsets/`).
+#[derive(Clone, Debug, Default)]
+pub struct TurnInput {
+    pub user_text: String,
+    pub user_attachments: Vec<Value>,
+    /// The chat so far, compacted.
+    pub history: Vec<Value>,
+    pub system: String,
+    /// The live part of the prompt (memory, plan, status), sent after the history.
+    pub dynamic: String,
+    /// "Name this Ducky first" while the chat has its placeholder name.
+    pub naming_rule: String,
+    pub tools: Vec<Value>,
+    /// Tools whose text is already in the system prompt.
+    pub stub_tools: Vec<String>,
+    /// Go on from the saved chat instead of a new message.
+    pub resume: bool,
+}
+
+fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+fn zero_usage() -> Map<String, Value> {
+    ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"].iter().map(|k| (k.to_string(), json!(0))).collect()
+}
+
+/// `_accumulate_usage`: the four counts, never below zero.
+fn usage_of(usage: &Map<String, Value>) -> Map<String, Value> {
+    zero_usage().into_iter().map(|(k, _)| (k.clone(), json!(usage.get(&k).map_or(0, crate::store::pyjson::int).max(0)))).collect()
+}
+
+fn count(usage: &Map<String, Value>, key: &str) -> i64 {
+    usage.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// `with_user_request`: the live tail, with the person's request as its last line.
+pub fn with_user_request(tail: &str, user_text: &str) -> String {
+    let tail = tail.trim();
+    let request = user_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if tail.is_empty() || request.is_empty() {
+        return tail.to_string();
+    }
+    format!("{tail}\n\nReply to the user's request: {request}")
+}
+
+fn with_naming_rule(tail: &str, rule: &str) -> String {
+    let rule = rule.trim();
+    if rule.is_empty() {
+        return tail.to_string();
+    }
+    let tail = tail.trim();
+    if tail.is_empty() { rule.to_string() } else { format!("{rule}\n\n{tail}") }
+}
+
+/// What streamed so far, kept when a turn stops or fails (`_partial_assistant_message`).
+fn partial(content: &str, thinking: &str, blocks: &[Value], usage: &Map<String, Value>, error: &str) -> Option<Value> {
+    if content.trim().is_empty() && thinking.trim().is_empty() && blocks.is_empty() {
+        return None;
+    }
+    let mut msg = json!({"role": "assistant", "content": content, "blocks": blocks, "ts": now(), "usage": usage, "incomplete": true, "error": error});
+    if !thinking.trim().is_empty() {
+        msg["thinking"] = json!(thinking);
+    }
+    Some(msg)
+}
+
+fn stalled(timeout: Duration, got_event: bool) -> String {
+    let secs = timeout.as_secs();
+    if got_event {
+        format!("LLM stream stalled: no data for {secs}s after it had started answering. Click Stop and send again.")
+    } else {
+        format!(
+            "LLM request timed out after {secs}s (still waiting on the first token — local prompt eval can take a while). \
+Click Stop and try again, or use a smaller context / more GPU layers."
+        )
+    }
+}
+
+/// The next event of a step; the deadline is idle time, moved by every event.
+async fn next_event(events: &mut mpsc::Receiver<StreamEvent>, cancel: &Cancel, timeout: Duration, got_event: bool) -> Option<StreamEvent> {
+    tokio::select! {
+        biased;
+        _ = cancel.wait() => Some(StreamEvent::error("Cancelled")),
+        event = events.recv() => event,
+        _ = tokio::time::sleep(timeout) => Some(StreamEvent::error(&stalled(timeout, got_event))),
+    }
+}
+
+struct Turn<'a> {
+    cfg: &'a TurnConfig,
+    tools: &'a dyn Tools,
+    out: &'a mpsc::Sender<AgentEvent>,
+    cancel: &'a Cancel,
+    fmt: Fmt,
+    blocks: Vec<Value>,
+    assistant_text: String,
+    turn_text: String,
+    turn_thinking: String,
+    total: Map<String, Value>,
+    messages: Vec<ProviderMessage>,
+}
+
+impl Turn<'_> {
+    fn stopped(&self) -> bool {
+        self.cancel.is_set() || self.out.is_closed()
+    }
+
+    async fn emit(&self, event: AgentEvent) {
+        let _ = self.out.send(event).await;
+    }
+
+    /// `_cancelled_event`.
+    async fn cancelled(&self) {
+        let content = format!("{}{}", self.assistant_text, self.turn_text);
+        let partial_message = partial(&content, &self.turn_thinking, &self.blocks, &self.total, "Stopped");
+        self.emit(AgentEvent { partial_message, ..AgentEvent::new("error", "Cancelled") }).await;
+    }
+
+    fn block_of(&self, rec: &ToolRecord) -> Value {
+        let display_name = guard::effective_name(&rec.name, &rec.arguments);
+        let display_args = match (rec.name.as_str(), rec.arguments.get("arguments")) {
+            ("ducky_call_tool", Some(nested @ Value::Object(_))) => nested.clone(),
+            _ => rec.arguments.clone(),
+        };
+        let mut block = json!({
+            "type": "tool_call", "id": rec.id, "name": display_name, "arguments": display_args, "started": rec.started,
+            "duration_ms": rec.duration_ms, "result": rec.result, "status": rec.status,
+        });
+        if !rec.llm_content.is_empty() {
+            block["llm_content"] = json!(rec.llm_content);
+        }
+        if rec.llm_tokens != 0 {
+            block["llm_tokens"] = json!(rec.llm_tokens);
+        }
+        let args = if display_args.is_object() { display_args } else { json!({}) };
+        if let Some(file_edit) = self.tools.file_edit(&display_name, &args, &rec.result).filter(crate::store::pyjson::truthy) {
+            block["file_edit"] = file_edit;
+        }
+        block
+    }
+
+    /// Keep what the model reads back, save the block and send it as the call's answer.
+    async fn finish(&mut self, mut rec: ToolRecord, llm_content: String) {
+        rec.llm_tokens = self.tools.count_tokens(&llm_content);
+        rec.llm_content = llm_content.clone();
+        self.blocks.push(self.block_of(&rec));
+        self.messages.push(ProviderMessage::tool(&rec.id, llm_content));
+        self.emit(AgentEvent { tool: Some(rec), ..AgentEvent::new("tool_end", "") }).await;
+    }
+
+    /// `_refuse`: a call that does not run. `payload` None: the person said no.
+    async fn refuse(&mut self, mut rec: ToolRecord, payload: Option<String>, error: &str, hint: &str) {
+        let llm_content = match payload {
+            None => format::rejected(self.fmt),
+            Some(payload) => {
+                rec.status = "error".into();
+                rec.duration_ms = 0;
+                rec.result = json!({"ok": false, "data": error, "hint": hint});
+                format::tool_result(&rec.name, &payload, self.fmt)
+            }
+        };
+        self.finish(rec, llm_content).await;
+    }
+}
+
+/// One turn, its events sent to `out` as they happen; it ends with a `done` or an `error`.
+pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, tools: &dyn Tools, cancel: Cancel, out: mpsc::Sender<AgentEvent>) {
+    let fmt = cfg.fmt.unwrap_or(Fmt::Toon);
+    let mut t = Turn {
+        cfg,
+        tools,
+        out: &out,
+        cancel: &cancel,
+        fmt,
+        blocks: Vec::new(),
+        assistant_text: String::new(),
+        turn_text: String::new(),
+        turn_thinking: String::new(),
+        total: zero_usage(),
+        messages: Vec::new(),
+    };
+    if t.cfg.model.trim().is_empty() {
+        return t.emit(AgentEvent::new("error", "No model selected. Test your API key in Settings to load models from the provider.")).await;
+    }
+    let tail = with_user_request(&input.dynamic, &input.user_text);
+    let mut history = input.history;
+    if !input.resume {
+        history.push(json!({"role": "user", "content": input.user_text, "attachments": input.user_attachments, "ts": now()}));
+    } else if history.last().and_then(|m| m.get("role")).and_then(Value::as_str) == Some("assistant") {
+        // ponytail: providers reject a trailing assistant; not persisted
+        history.push(json!({"role": "user", "content": "Continue.", "ts": now()}));
+    }
+    if t.stopped() {
+        return t.cancelled().await;
+    }
+    let stub_tools: Vec<&str> = input.stub_tools.iter().map(String::as_str).collect();
+    t.messages = history::to_provider(&history, &stub_tools, fmt);
+    let timeout = if t.cfg.provider.trim().eq_ignore_ascii_case("ollama") { OLLAMA_STREAM_TIMEOUT } else { STREAM_TIMEOUT };
+
+    let mut executed = Executed::default();
+    let mut asked = AskedAlready::default();
+    let mut step: i64 = 0;
+    let mut blocked_steps = 0;
+    loop {
+        if t.stopped() {
+            return t.cancelled().await;
+        }
+        t.emit(AgentEvent::new("status", format!("Thinking… step {}", step + 1))).await;
+        t.turn_text.clear();
+        t.turn_thinking.clear();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut thinking_blocks: Vec<Value> = Vec::new();
+        let mut step_usage = zero_usage();
+
+        let mut messages = t.messages.clone();
+        let live = with_naming_rule(&tail, &input.naming_rule);
+        if !live.is_empty() {
+            messages.push(ProviderMessage::new("user", format!("{LIVE_CONTEXT_PREFIX}\n{live}")));
+        }
+        let request = StepRequest { system: input.system.clone(), messages, tools: input.tools.clone() };
+        let mut events = model.stream(request, cancel.clone());
+        let mut got_event = false;
+        while let Some(event) = next_event(&mut events, &cancel, timeout, got_event).await {
+            got_event = true;
+            if t.stopped() {
+                return t.cancelled().await;
+            }
+            match event.kind {
+                Kind::Error => {
+                    let error = if event.error.is_empty() { "LLM error".to_string() } else { event.error };
+                    let content = format!("{}{}", t.assistant_text, t.turn_text);
+                    let partial_message = partial(&content, &t.turn_thinking, &t.blocks, &t.total, &error);
+                    return t.emit(AgentEvent { partial_message, ..AgentEvent::new("error", error) }).await;
+                }
+                Kind::Status => {
+                    t.emit(AgentEvent { percent: event.percent, routed_model: event.routed_model, ..AgentEvent::new("status", event.text) }).await;
+                    continue;
+                }
+                Kind::TextDelta => {
+                    t.turn_text.push_str(&event.text);
+                    t.emit(AgentEvent::new("text_delta", event.text)).await;
+                }
+                Kind::Thinking => {
+                    t.turn_thinking.push_str(&event.text);
+                    t.emit(AgentEvent::new("thinking", event.text)).await;
+                }
+                Kind::ToolCalls => {
+                    calls = event.tool_calls.into_iter().map(|c| ToolCall { id: c.id, name: c.name, arguments: Value::Object(c.arguments) }).collect();
+                }
+                Kind::Done => {
+                    if !event.text.is_empty() && t.turn_text.is_empty() {
+                        t.turn_text = event.text;
+                    }
+                }
+            }
+            if matches!(event.kind, Kind::ToolCalls | Kind::Done) {
+                if !event.thinking_blocks.is_empty() {
+                    thinking_blocks = event.thinking_blocks;
+                }
+                if !event.usage.is_empty() {
+                    step_usage = usage_of(&event.usage);
+                }
+            }
+        }
+
+        if count(&step_usage, "input_tokens") != 0 || count(&step_usage, "output_tokens") != 0 {
+            for (key, value) in t.total.iter_mut() {
+                *value = json!(value.as_i64().unwrap_or(0) + count(&step_usage, key));
+            }
+            t.emit(AgentEvent { usage: step_usage.clone(), step: step + 1, ..AgentEvent::new("usage_step", "") }).await;
+        }
+        let turn_text = t.turn_text.clone();
+        t.assistant_text.push_str(&turn_text);
+
+        if calls.is_empty() {
+            let mut msg = json!({"role": "assistant", "content": t.assistant_text, "blocks": t.blocks, "ts": now(), "usage": t.total});
+            if !t.turn_thinking.trim().is_empty() {
+                msg["thinking"] = json!(t.turn_thinking);
+            }
+            return t.emit(AgentEvent { assistant_message: Some(msg), usage: t.total.clone(), ..AgentEvent::new("done", "") }).await;
+        }
+
+        if !t.turn_thinking.trim().is_empty() {
+            t.blocks.push(json!({"type": "thinking", "text": t.turn_thinking}));
+        }
+        if !t.turn_text.trim().is_empty() {
+            t.blocks.push(json!({"type": "text", "text": t.turn_text}));
+        }
+
+        // One record per call; a refused call's arguments that are no object go as {}.
+        let mut pending: Vec<(ToolRecord, String, String)> = Vec::new();
+        for call in calls.iter_mut() {
+            let reason = tools.blocked(&call.name, &call.arguments);
+            if !reason.is_empty() && !call.arguments.is_object() {
+                call.arguments = json!({});
+            }
+            let id = if call.id.is_empty() { crate::api::uuid4() } else { call.id.clone() };
+            let rec = ToolRecord {
+                id,
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+                started: 0.0,
+                duration_ms: 0,
+                result: json!({}),
+                status: "pending".into(),
+                llm_content: String::new(),
+                llm_tokens: 0,
+            };
+            let effective = guard::effective_name(&rec.name, &rec.arguments);
+            pending.push((rec, effective, reason));
+        }
+        // The chat's approval mode: a card per call where it asks, a refusal where it can't.
+        for (rec, effective, reason) in pending.iter_mut() {
+            if !reason.is_empty() {
+                continue;
+            }
+            let gate = tools.gate(effective);
+            if gate == Gate::Run {
+                continue;
+            }
+            let mut approved = false;
+            if gate == Gate::Ask {
+                if let Some(answer) = tools.approve(rec) {
+                    t.emit(AgentEvent { tools_pending: vec![rec.clone()], ..AgentEvent::new("approval_needed", "Approve this tool call?") }).await;
+                    let answer = tokio::select! {
+                        biased;
+                        _ = cancel.wait() => None,
+                        ok = answer => Some(ok),
+                    };
+                    match answer {
+                        Some(ok) => approved = ok,
+                        None => return t.cancelled().await,
+                    }
+                }
+            }
+            if !approved {
+                rec.status = "rejected".into();
+            }
+        }
+
+        t.messages.push(ProviderMessage {
+            tool_calls: calls.clone(),
+            thinking: t.turn_thinking.clone(),
+            thinking_blocks,
+            ..ProviderMessage::new("assistant", t.turn_text.clone())
+        });
+
+        let mut heavy_executed = 0;
+        let mut guarded: Vec<String> = Vec::new();
+        let total_calls = pending.len();
+        // The rename unblocks the other task tools of the same turn.
+        pending.sort_by_key(|(_, effective, _)| effective != "ducky_rename_self");
+        for (mut rec, call_name, reason) in pending {
+            if t.stopped() {
+                return t.cancelled().await;
+            }
+            if !reason.is_empty() {
+                let payload = ToolResult { ok: false, error: reason.clone(), ..Default::default() }.to_json(&rec.name);
+                t.refuse(rec, Some(payload), &reason, "").await;
+                continue;
+            }
+            if rec.status == "rejected" {
+                t.refuse(rec, None, "", "").await;
+                continue;
+            }
+            let call_args = match (rec.name.as_str(), rec.arguments.get("arguments")) {
+                ("ducky_call_tool", Some(nested @ Value::Object(_))) => nested.clone(),
+                _ => rec.arguments.clone(),
+            };
+            let sig = guard::call_signature(&call_name, &call_args);
+            let (repeated, prior) = executed.blocks(&sig);
+            let asked_again = asked.blocks(&call_name);
+            if repeated || asked_again {
+                let (nudge, hint) = if asked_again { (asked.message(), "asked already") } else { (guard::repeat_message(&call_name, prior), "repeat-call guard") };
+                guarded.push(call_name);
+                let payload = crate::store::pyjson::dumps(&json!({"ok": false, "tool": rec.name, "error": nudge}));
+                t.refuse(rec, Some(payload), &nudge, hint).await;
+                continue;
+            }
+            if guard::is_heavy(&call_name) {
+                if heavy_executed >= guard::MAX_HEAVY_TOOLS_PER_STEP {
+                    let nudge = format!("Skipped — only one heavy editor tool per step ({call_name}). {}", guard::BUSY_HINT);
+                    let payload = crate::store::pyjson::dumps(&json!({"ok": false, "tool": rec.name, "error": nudge}));
+                    t.refuse(rec, Some(payload), &nudge, "one-heavy-per-step").await;
+                    continue;
+                }
+                heavy_executed += 1;
+            }
+
+            t.emit(AgentEvent { tool: Some(rec.clone()), ..AgentEvent::new("tool_start", "") }).await;
+            rec.started = now();
+            let result = tools.execute(&rec.name, &rec.arguments, cancel.clone()).await;
+            rec.duration_ms = result.duration_ms;
+            let data = if result.ok { &result.data } else { &result.error };
+            rec.result = json!({"ok": result.ok, "data": data, "hint": result.hint});
+            rec.status = if result.ok { "success" } else { "error" }.into();
+            let llm_content = format::tool_result(&rec.name, &result.to_json(&rec.name), fmt);
+            executed.note(&sig, &llm_content, result.ok, guard::is_readonly(&call_name));
+            asked.note(&call_name, result.ok, &llm_content);
+            t.finish(rec, llm_content).await;
+            if call_name == "ducky_ask_user" && !result.ok {
+                // No answer: stop the run instead of asking the model to guess.
+                return t.cancelled().await;
+            }
+            // ponytail: a capture tool's picture rides to the next step in Python
+            // (capture_vision); here it waits for the attachment port (R5.6).
+        }
+
+        blocked_steps = if guarded.len() == total_calls { blocked_steps + 1 } else { 0 };
+        if blocked_steps >= guard::MAX_BLOCKED_STEPS {
+            let stop = guard::looping_stop_message(guarded.last().map_or("", String::as_str));
+            t.blocks.push(json!({"type": "text", "text": stop}));
+            let msg = json!({"role": "assistant", "content": stop, "blocks": t.blocks, "ts": now(), "usage": t.total});
+            return t.emit(AgentEvent { assistant_message: Some(msg), usage: t.total.clone(), ..AgentEvent::new("done", "") }).await;
+        }
+        t.assistant_text.clear();
+        step += 1;
+    }
+}

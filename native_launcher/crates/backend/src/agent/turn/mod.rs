@@ -1,0 +1,300 @@
+//! The agent's turn: the loop, what it sends the model and what it saves.
+//!
+//! `run` is the loop, `history` replays a saved chat for a provider, `format` and `toon`
+//! are what the model reads of a tool result, `guard` stops a looping model.
+//!
+//! ponytail: the per-chat runner switch (setting `agent_runner`, default "python") is read
+//! by the launcher once the turn methods route here; until then no panel method runs a
+//! turn in Rust, and Python's runner answers every chat.
+
+pub mod format;
+pub mod guard;
+pub mod history;
+pub mod run;
+pub mod toon;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::Path;
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{json, Map, Value};
+use tokio::sync::mpsc;
+
+use crate::api::{Api, Method};
+use format::Fmt;
+use run::{BoxFuture, Cancel, Gate, Model, StepRequest, StreamEvent, ToolRecord, ToolResult, Tools, TurnConfig, TurnInput};
+
+/// The turn's panel methods: none yet (see the switch above).
+pub fn methods() -> HashMap<&'static str, Method> {
+    HashMap::new()
+}
+
+/// The parity tests' probe (`/__rs/agent/turn/{what}`), only under the tests.
+pub fn routes(_api: Arc<Api>) -> Router {
+    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
+        return Router::new();
+    }
+    let probe = |Path(what): Path<String>, Json(body): Json<Value>| async move { Json(probe(&what, &body).await) };
+    Router::new().route("/__rs/agent/turn/{what}", post(probe))
+}
+
+fn fmt_of(body: &Value) -> Fmt {
+    Fmt::parse(body["fmt"].as_str().unwrap_or("toon"))
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_string()
+}
+
+/// One probe: `format`, `block`, `history` or `run`.
+pub async fn probe(what: &str, body: &Value) -> Value {
+    match what {
+        "format" => json!({"text": format::tool_result(&text(&body["tool"]), &text(&body["payload"]), fmt_of(body))}),
+        "block" => json!({"text": format::tool_block(&body["block"], fmt_of(body))}),
+        "history" => {
+            let messages = body["messages"].as_array().cloned().unwrap_or_default();
+            let stubs: Vec<String> = body["stub_tools"].as_array().map(|s| s.iter().map(text).collect()).unwrap_or_default();
+            let stubs: Vec<&str> = stubs.iter().map(String::as_str).collect();
+            json!({"messages": history::to_provider(&messages, &stubs, fmt_of(body))})
+        }
+        "run" => scripted_turn(body).await,
+        _ => json!({"error": format!("no probe {what}")}),
+    }
+}
+
+/// A model that streams the steps it was given, in order, and keeps what it was sent.
+pub struct ScriptedModel {
+    steps: Mutex<VecDeque<Vec<StreamEvent>>>,
+    pub requests: Mutex<Vec<StepRequest>>,
+}
+
+impl ScriptedModel {
+    pub fn new(steps: Vec<Vec<StreamEvent>>) -> ScriptedModel {
+        ScriptedModel { steps: Mutex::new(steps.into()), requests: Mutex::new(Vec::new()) }
+    }
+
+    /// Steps as lists of `StreamEvent`s in their Python JSON form (short forms allowed:
+    /// `{"kind": "text_delta", "text": "hi"}`); one that does not read is an empty `done`.
+    pub fn from_json(steps: &Value) -> ScriptedModel {
+        let event = |e: &Value| serde_json::from_value(e.clone()).unwrap_or_else(|_| StreamEvent::new(run::Kind::Done));
+        let steps = steps.as_array().map(|steps| steps.iter().map(|s| s.as_array().map(|s| s.iter().map(event).collect()).unwrap_or_default()).collect());
+        ScriptedModel::new(steps.unwrap_or_default())
+    }
+}
+
+impl Model for ScriptedModel {
+    fn stream(&self, request: StepRequest, _cancel: Cancel) -> mpsc::Receiver<StreamEvent> {
+        self.requests.lock().unwrap_or_else(|e| e.into_inner()).push(request);
+        let step = self.steps.lock().unwrap_or_else(|e| e.into_inner()).pop_front().unwrap_or_default();
+        let (send, events) = mpsc::channel(step.len() + 1);
+        for event in step {
+            let _ = send.try_send(event);
+        }
+        events
+    }
+}
+
+/// Tools that answer from a script: each name's results in turn (ok with no data once
+/// they run out), its gate, and the person's answers to the approval cards.
+#[derive(Default)]
+pub struct ScriptedTools {
+    results: Mutex<HashMap<String, VecDeque<ToolResult>>>,
+    gates: HashMap<String, Gate>,
+    blocked: HashMap<String, String>,
+    approvals: Option<Mutex<VecDeque<bool>>>,
+    pub ran: Mutex<Vec<(String, Value)>>,
+}
+
+impl ScriptedTools {
+    pub fn from_json(body: &Value) -> ScriptedTools {
+        let result = |r: &Value| ToolResult {
+            ok: r["ok"].as_bool().unwrap_or(true),
+            data: text(&r["data"]),
+            error: text(&r["error"]),
+            hint: text(&r["hint"]),
+            duration_ms: r["duration_ms"].as_i64().unwrap_or(0),
+        };
+        let map = |v: &Value| v.as_object().cloned().unwrap_or_default();
+        ScriptedTools {
+            results: Mutex::new(map(&body["results"]).iter().map(|(k, v)| (k.clone(), v.as_array().map(|r| r.iter().map(result).collect()).unwrap_or_default())).collect()),
+            gates: map(&body["gates"])
+                .iter()
+                .map(|(k, v)| (k.clone(), match v.as_str() { Some("ask") => Gate::Ask, Some("refuse") => Gate::Refuse, _ => Gate::Run }))
+                .collect(),
+            blocked: map(&body["blocked"]).iter().map(|(k, v)| (k.clone(), text(v))).collect(),
+            approvals: body["approvals"].as_array().map(|a| Mutex::new(a.iter().map(|v| v.as_bool().unwrap_or(false)).collect())),
+            ran: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Tools for ScriptedTools {
+    fn execute<'a>(&'a self, name: &'a str, arguments: &'a Value, _cancel: Cancel) -> BoxFuture<'a, ToolResult> {
+        self.ran.lock().unwrap_or_else(|e| e.into_inner()).push((name.to_string(), arguments.clone()));
+        let next = self.results.lock().unwrap_or_else(|e| e.into_inner()).get_mut(name).and_then(VecDeque::pop_front);
+        let result = next.unwrap_or(ToolResult { ok: true, ..Default::default() });
+        Box::pin(async move { result })
+    }
+
+    fn gate(&self, name: &str) -> Gate {
+        self.gates.get(name).copied().unwrap_or(Gate::Run)
+    }
+
+    fn blocked(&self, name: &str, _arguments: &Value) -> String {
+        self.blocked.get(name).cloned().unwrap_or_default()
+    }
+
+    fn approve<'a>(&'a self, _record: &'a ToolRecord) -> Option<BoxFuture<'a, bool>> {
+        let answers = self.approvals.as_ref()?;
+        let ok = answers.lock().unwrap_or_else(|e| e.into_inner()).pop_front().unwrap_or(false);
+        Some(Box::pin(async move { ok }))
+    }
+}
+
+fn input_of(body: &Value) -> TurnInput {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    TurnInput {
+        user_text: text(&body["user_text"]),
+        user_attachments: list(&body["user_attachments"]),
+        history: list(&body["history"]),
+        system: text(&body["system"]),
+        dynamic: text(&body["dynamic"]),
+        naming_rule: text(&body["naming_rule"]),
+        tools: list(&body["tools"]),
+        stub_tools: list(&body["stub_tools"]).iter().map(text).collect(),
+        resume: body["resume"].as_bool().unwrap_or(false),
+    }
+}
+
+/// A whole turn on the scripted model and tools: its events and what each step sent.
+async fn scripted_turn(body: &Value) -> Value {
+    let cfg = TurnConfig { provider: text(&body["provider"]), model: text(&body["model"]), fmt: Some(fmt_of(body)) };
+    let model = ScriptedModel::from_json(&body["steps"]);
+    let tools = ScriptedTools::from_json(body);
+    let (events, ran) = turn_events(&cfg, input_of(body), &model, &tools).await;
+    let requests = model.requests.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    json!({"events": events, "requests": requests, "ran": ran.into_iter().map(|(name, args)| json!([name, args])).collect::<Vec<_>>()})
+}
+
+async fn turn_events(cfg: &TurnConfig, input: TurnInput, model: &ScriptedModel, tools: &ScriptedTools) -> (Vec<Value>, Vec<(String, Value)>) {
+    let (out, mut events) = mpsc::channel(64);
+    let (_stop, cancel) = Cancel::new();
+    let mut seen = Vec::new();
+    let turn = run::run_turn(cfg, input, model, tools, cancel, out);
+    let collect = async {
+        while let Some(event) = events.recv().await {
+            seen.push(serde_json::to_value(&event).unwrap_or_default());
+        }
+    };
+    tokio::join!(turn, collect);
+    let ran = std::mem::take(&mut *tools.ran.lock().unwrap_or_else(|e| e.into_inner()));
+    (seen, ran)
+}
+
+/// The fields of an event the tests compare (the times differ by run).
+pub fn plain(event: &Value) -> Value {
+    fn strip(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(map.iter().filter(|(k, _)| !matches!(k.as_str(), "ts" | "started")).map(|(k, v)| (k.clone(), strip(v))).collect::<Map<_, _>>()),
+            Value::Array(items) => Value::Array(items.iter().map(strip).collect()),
+            other => other.clone(),
+        }
+    }
+    strip(event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(id: &str, name: &str, args: Value) -> Value {
+        json!({"id": id, "name": name, "arguments": args})
+    }
+
+    async fn turn(body: Value) -> (Vec<Value>, Value) {
+        let out = scripted_turn(&body).await;
+        let events = out["events"].as_array().cloned().unwrap_or_default();
+        (events.iter().map(plain).collect(), out)
+    }
+
+    #[tokio::test]
+    async fn a_turn_runs_its_tools_and_saves_them_in_order() {
+        let body = json!({
+            "model": "m", "fmt": "json", "user_text": "hi", "system": "SYS",
+            "steps": [
+                [{"kind": "thinking", "text": "plan"}, {"kind": "text_delta", "text": "Looking."},
+                 {"kind": "tool_calls", "tool_calls": [call("a", "ping", json!({})), call("b", "spawn_actor", json!({"n": 1})), call("c", "spawn_actor", json!({"n": 2}))],
+                  "usage": {"input_tokens": 10, "output_tokens": 2}}],
+                [{"kind": "text_delta", "text": "Done."}, {"kind": "done", "usage": {"input_tokens": 5, "output_tokens": 1}}],
+            ],
+            "results": {"ping": [{"ok": true, "data": "{\"online\": true}", "duration_ms": 3}]},
+        });
+        let (events, out) = turn(body).await;
+        let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap_or_default()).collect();
+        assert_eq!(kinds, ["status", "thinking", "text_delta", "usage_step", "tool_start", "tool_end", "tool_start", "tool_end", "tool_end", "status", "text_delta", "usage_step", "done"]);
+        let done = &events[12]["assistant_message"];
+        assert_eq!(done["content"], "Done.");
+        assert_eq!(done["usage"], json!({"input_tokens": 15, "output_tokens": 3, "cache_read_tokens": 0, "cache_write_tokens": 0}));
+        let blocks = done["blocks"].as_array().cloned().unwrap_or_default();
+        assert_eq!(blocks[0], json!({"type": "thinking", "text": "plan"}));
+        assert_eq!(blocks[2]["llm_content"], r#"{"ok":true,"tool":"ping","data":"{\"online\":true}"}"#);
+        assert_eq!(blocks[2]["result"], json!({"ok": true, "data": "{\"online\": true}", "hint": ""}));
+        // One heavy editor tool a step: the second spawn is refused.
+        assert_eq!(blocks[4]["status"], "error");
+        assert!(blocks[4]["result"]["data"].as_str().unwrap_or_default().starts_with("Skipped — only one heavy editor tool per step (spawn_actor)."));
+        // The second step sent the calls and their answers back.
+        let second = &out["requests"][1]["messages"];
+        assert_eq!(second.as_array().map(Vec::len), Some(5));
+        assert_eq!(second[1]["tool_calls"].as_array().map(Vec::len), Some(3));
+        assert_eq!(second[2]["tool_call_id"], "a");
+    }
+
+    #[tokio::test]
+    async fn the_same_call_with_the_same_answer_is_blocked_then_the_turn_stops() {
+        let step = || json!([{"kind": "tool_calls", "tool_calls": [call("x", "ducky_get_status", json!({}))]}]);
+        let body = json!({"model": "m", "fmt": "json", "user_text": "go", "steps": [step(), step(), step(), step(), step()]});
+        let (events, out) = turn(body).await;
+        assert_eq!(out["ran"].as_array().map(Vec::len), Some(2));
+        let done = events.last().cloned().unwrap_or_default();
+        assert_eq!(done["kind"], "done");
+        assert!(done["assistant_message"]["content"].as_str().unwrap_or_default().starts_with("I stopped here: I kept repeating `ducky_get_status`"));
+    }
+
+    #[tokio::test]
+    async fn a_call_the_person_rejects_is_answered_as_rejected() {
+        let body = json!({
+            "model": "m", "fmt": "json", "user_text": "go", "gates": {"delete_asset": "ask", "rm": "refuse"}, "approvals": [false],
+            "steps": [[{"kind": "tool_calls", "tool_calls": [call("d", "delete_asset", json!({})), call("r", "rm", json!({}))]}], [{"kind": "done", "text": "ok"}]],
+        });
+        let (events, out) = turn(body).await;
+        assert!(events.iter().any(|e| e["kind"] == "approval_needed"));
+        assert_eq!(out["ran"], json!([]));
+        let blocks = events.last().map(|e| e["assistant_message"]["blocks"].clone()).unwrap_or_default();
+        assert_eq!(blocks[0]["status"], "rejected");
+        assert_eq!(blocks[0]["llm_content"], r#"{"ok":false,"error":"User rejected destructive action"}"#);
+        assert_eq!(blocks[1]["status"], "rejected");
+    }
+
+    #[tokio::test]
+    async fn a_provider_error_keeps_what_streamed() {
+        let body = json!({"model": "m", "user_text": "go", "steps": [[{"kind": "text_delta", "text": "half"}, {"kind": "error", "error": "boom"}]]});
+        let (events, _out) = turn(body).await;
+        let last = events.last().cloned().unwrap_or_default();
+        assert_eq!((last["kind"].as_str(), last["text"].as_str()), (Some("error"), Some("boom")));
+        assert_eq!(last["partial_message"]["content"], "half");
+        assert_eq!(last["partial_message"]["incomplete"], true);
+        let (events, _out) = turn(json!({"user_text": "go"})).await;
+        assert_eq!(events[0]["text"], "No model selected. Test your API key in Settings to load models from the provider.");
+    }
+
+    #[tokio::test]
+    async fn the_live_tail_rides_after_the_history() {
+        let body = json!({"model": "m", "user_text": "make  it\nblue", "dynamic": "Plan: x", "naming_rule": "Name this Ducky first.", "steps": [[{"kind": "done", "text": "ok"}]]});
+        let (_events, out) = turn(body).await;
+        let sent = &out["requests"][0]["messages"];
+        assert_eq!(sent[0]["content"], "make  it\nblue");
+        assert_eq!(sent[1]["content"], format!("{}\nName this Ducky first.\n\nPlan: x\n\nReply to the user's request: make it blue", run::LIVE_CONTEXT_PREFIX));
+    }
+}
