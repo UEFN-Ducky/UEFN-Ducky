@@ -13,6 +13,7 @@
 
 pub mod core;
 pub mod panel;
+pub mod verse;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -130,6 +131,15 @@ fn core_tools() -> HashMap<&'static str, Run> {
 
 static TABLE: LazyLock<HashMap<&'static str, Run>> = LazyLock::new(table);
 
+/// The `uefn` plugin's tools ported here (`@plugin_mcp_tool("uefn")`): listed and gated as
+/// that plugin's tools, so in neither `tool_contract.json` nor [`table`].
+/// Register: `tools_uefn::table()` extends itself with these once lib.rs joins it.
+pub fn uefn_tools() -> HashMap<&'static str, Run> {
+    verse::tools()
+}
+
+static UEFN_TOOLS: LazyLock<HashMap<&'static str, Run>> = LazyLock::new(uefn_tools);
+
 /// A tool as `tools/list` shows it, from the contract.
 pub fn listing(name: &str) -> Option<Value> {
     let tool = CONTRACT.get(name)?;
@@ -176,7 +186,9 @@ pub fn routes(_api: Arc<Api>) -> Router {
     }
     let call = |Path(name): Path<String>, Json(body): Json<Value>| async move {
         let identity = body.get("identity").cloned().unwrap_or(json!({}));
-        Json(match run(&name, &body["args"], &identity) {
+        let args = if body["args"].is_object() { body["args"].clone() } else { json!({}) };
+        let called = run(&name, &args, &identity).or_else(|| UEFN_TOOLS.get(name.as_str()).map(|run| run(args, identity.clone())));
+        Json(match called {
             Some(called) => called.await,
             None => json!({"error": format!("{name} is not a Rust tool")}),
         })
@@ -184,6 +196,7 @@ pub fn routes(_api: Arc<Api>) -> Router {
     Router::new()
         .route("/__rs/tools/list", get(|| async { Json(json!({"tools": catalog()})) }))
         .route("/__rs/tools/call/{name}", post(call))
+        .route("/__rs/tools/verse/probe", post(|Json(body): Json<Value>| async move { Json(verse::probe(&body)) }))
 }
 
 #[cfg(test)]
@@ -238,6 +251,15 @@ mod tests {
             ("ducky_skills_set_pack", json!({"pack_id": "verse", "enabled": false, "scope": "chat", "chat_id": "c"})),
         ] {
             assert!(super::runs_here(name, &args, &member), "{name} still goes to Python");
+        }
+    }
+
+    #[test]
+    fn the_uefn_plugin_tools_are_in_no_other_table() {
+        let table = super::table();
+        for name in super::uefn_tools().keys() {
+            assert!(!table.contains_key(name) && !super::CONTRACT.contains_key(*name), "{name}");
+            assert!(!NOT_JOINED.iter().any(|(_, src)| src.contains(&format!("\"{name}\""))), "{name} is ported twice");
         }
     }
 

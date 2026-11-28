@@ -1,0 +1,74 @@
+"""The Verse helpers of ``backend/tools/verse/`` on both backends: Python's real functions
+against Rust's probe (``/__rs/tools/verse/probe``) on made-up compiler output."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from .test_tools_core import first_text, project, rust_call  # noqa: F401 - project is a fixture
+
+MESSAGE = "\n".join([
+    "C:\\P\\Content\\Verse\\Pack\\a.verse(3,1, 3,9) : Script error 3506: Unknown identifier `x`.",
+    "  C:/P/Content/Verse/Pack/a.verse(9,2, 9,4) : Script warning 2010: unused " + "w" * 400,
+    "C:/P/Content/Verse/other.verse(1,1, 1,2) : Script error 3512: no_rollback",
+    "Script error 3506: again", "Script error 9999: odd", "noise line",
+])
+WRITTEN = {"c:/p/content/verse/pack/a.verse": "t1:Pack/a.verse"}
+
+
+def _probe(rust: Any, body: dict[str, Any]) -> Any:
+    status, reply = rust.request("/__rs/tools/verse/probe", body)
+    assert status == 200, reply
+    return reply
+
+
+@pytest.mark.parametrize("message", [MESSAGE, "", "Script error 3100: a\r\nScript error 3100: b\u2028Script error 0042: c"])
+def test_compile_hints_are_pythons(rust_store, message) -> None:
+    from backend.tools.verse.compile_hints import hints_for
+
+    assert _probe(rust_store, {"fn": "hints_for", "message": message}) == hints_for(message)
+
+
+@pytest.mark.parametrize("message", [MESSAGE, "", "x.verse(1,1, 1,1) : Script error 1: y"])
+def test_compile_lines_map_to_templates_as_python(rust_store, message) -> None:
+    from backend.tools.verse.template_verify import parse_compile_message
+
+    per_file, other = parse_compile_message(message, WRITTEN)
+    assert _probe(rust_store, {"fn": "parse_compile_message", "message": message, "written": WRITTEN}) == [per_file, other]
+
+
+@pytest.mark.parametrize("row", [
+    {"id": "t", "files": [{"path": "a/b.verse", "content": "x"}, {"content": "no path"}, "junk"]},
+    {"id": "t", "file": "packs\\one.verse", "content": "y"},
+    {"id": "t"}, {"files": []}, {"id": "t", "files": [{"path": "p.verse", "content": None}]},
+])
+def test_template_files_are_pythons(rust_store, row) -> None:
+    from backend.tools.verse.template_verify import _files_for
+
+    assert _probe(rust_store, {"fn": "files_for", "row": row}) == [list(pair) for pair in _files_for(row)]
+
+
+def test_the_build_report_is_pythons(rust_store) -> None:
+    from backend.tools.verse.template_verify import parse_compile_message
+
+    per_file, other = parse_compile_message(MESSAGE, WRITTEN)
+    failing = {k: v for k, v in per_file.items() if any(e["kind"] == "error" for e in v)}
+    expected = {"ok": False, "numErrors": 2, "numWarnings": 1, "failing_templates": sorted({k.split(":", 1)[0] for k in failing}),
+                "per_file": per_file, "errors_outside_templates": other,
+                "next": ("Fix the listed template files in the plugin source (skill_read_subskill('verse','compile_errors') "
+                         "explains each code), rebuild the plugin, re-run verse_template_verify.")}
+    got = _probe(rust_store, {"fn": "report", "message": "", "written": WRITTEN,
+                              "compiled": {"message": MESSAGE, "numErrors": 2, "numWarnings": "1"}})
+    assert got == expected and list(got) == list(expected)
+
+
+def test_no_templates_answers_as_python(project, rust_store, monkeypatch) -> None:
+    from backend.tools.verse import template_verify
+
+    monkeypatch.setattr(template_verify, "_templates", lambda ids: [])  # no plugin host in the test
+    args = {"template_ids": "no-such-template"}
+    ours = rust_call(rust_store, project, "verse_template_verify", args)
+    assert json.loads(first_text(ours)) == json.loads(template_verify.verse_template_verify(**args))
