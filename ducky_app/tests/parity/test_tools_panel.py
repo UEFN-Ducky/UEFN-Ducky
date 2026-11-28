@@ -2,12 +2,17 @@
 
 Each call starts from one saved plan, run by Python, then saved again and run by Rust; the
 replies and the plans they leave are compared (new step ids and nudge times aside).
+
+Questions and approval cards: a fake window answers through the Rust broker's probe on
+127.0.0.1; a stop or a non-answer is never an answer and never allows.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -189,3 +194,114 @@ def test_a_group_members_completed_tick_goes_to_python(project, rust_store) -> N
         "identity": {"project_root": str(project), "conv_id": "m1", "group_id": "g1"},
     })
     assert status == 200 and reply == {"error": "ducky_plan_update_node is not a Rust tool"}
+
+
+# ---------------------------------------------------------------- questions and approvals
+
+ASK = [{"id": "go", "prompt": "Ship it?", "options": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}]}]
+
+
+@pytest.mark.parametrize("questions", [
+    [], [{"prompt": "x"}], [{"id": "a"}], [{"id": "a", "prompt": "p"}, {"id": "a", "prompt": "p"}],
+    [{"id": "a", "prompt": "p", "options": "x"}], [{"id": "a", "prompt": "p", "options": [{"id": "o"}]}],
+    [{"id": "a", "prompt": "p", "options": [{"id": "o", "label": "O"}, {"id": "o", "label": "P"}]}],
+    [{"id": str(n), "prompt": "p"} for n in range(9)],
+])
+def test_a_question_that_cannot_be_shown_gets_the_same_error(project, rust_store, questions) -> None:
+    args = {"questions": questions}
+    theirs = python_call("ducky_ask_user", args)
+    ours = rust_call(rust_store, project, "ducky_ask_user", args)
+    assert ours == theirs
+
+
+def _in_thread(rust: Any, name: str, args: dict[str, Any], conv: str) -> tuple[threading.Thread, dict[str, Any]]:
+    got: dict[str, Any] = {}
+
+    def call() -> None:
+        _, reply = rust.request(f"/__rs/tools/call/{name}", {"args": args, "identity": {"conv_id": conv}})
+        got["reply"] = reply
+
+    worker = threading.Thread(target=call, daemon=True)
+    worker.start()
+    return worker, got
+
+
+def _asked(rust: Any, conv: str) -> str:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        _, reply = rust.request("/__rs/ui_rpc/pending_question", {"conv_id": conv})
+        rid = (reply.get("result") or {}).get("request_id", "")
+        if rid:
+            return rid
+        time.sleep(0.05)
+    raise AssertionError(f"no question in {conv}")
+
+
+def _respond(rust: Any, rid: str, payload: dict[str, Any], free_text: str = "") -> bool:
+    _, reply = rust.request("/__rs/ui_rpc/respond", {"request_id": rid, "payload": payload, "free_text": free_text})
+    return reply["result"]
+
+
+def _reply(worker: threading.Thread, got: dict[str, Any]) -> Any:
+    worker.join(timeout=20)
+    assert not worker.is_alive(), "the call did not end"
+    return json.loads(first_text(got["reply"]))
+
+
+def test_ask_user_waits_for_a_real_answer(rust_store) -> None:
+    worker, got = _in_thread(rust_store, "ducky_ask_user", {"questions": ASK, "title": "Release"}, "c-ask-1")
+    rid = _asked(rust_store, "c-ask-1")
+    # A closing window or an empty reply is no answer: the question stays open.
+    assert _respond(rust_store, rid, {"ok": False}) is False
+    assert _respond(rust_store, rid, {"ok": True, "answers": {}}) is False
+    time.sleep(0.2)
+    assert worker.is_alive() and _asked(rust_store, "c-ask-1") == rid
+    assert _respond(rust_store, rid, {"ok": True, "answers": {"go": {"selected": ["yes"]}}}) is True
+    out = _reply(worker, got)
+    assert out["ok"] is True and out["answers"]["go"]["selected"] == ["yes"]
+    assert out["questions"][0]["options"][0] == {"id": "yes", "label": "Yes", "description": ""}
+
+
+def test_ask_user_takes_a_typed_reply(rust_store) -> None:
+    worker, got = _in_thread(rust_store, "ducky_ask_user", {"questions": ASK}, "c-ask-2")
+    rid = _asked(rust_store, "c-ask-2")
+    assert _respond(rust_store, rid, {}, free_text="ship it friday") is True
+    out = _reply(worker, got)
+    assert out["answers"]["go"]["text"] == "ship it friday" and out["free_text"] == "ship it friday"
+
+
+def test_a_stopped_question_is_no_answer(rust_store) -> None:
+    worker, got = _in_thread(rust_store, "ducky_ask_user", {"questions": ASK}, "c-ask-3")
+    _asked(rust_store, "c-ask-3")
+    rust_store.request("/__rs/ui_rpc/drop_for_conv", {"conv_id": "c-ask-3"})
+    out = _reply(worker, got)
+    assert out["ok"] is False and out["stopped"] is True and "answers" not in out
+
+
+BASH = {"tool_name": "Bash", "input": {"command": "rm -rf build"}}
+
+
+@pytest.mark.parametrize("picked,behavior", [(["once"], "allow"), (["deny"], "deny")])
+def test_the_approval_card_allows_only_on_an_allow(rust_store, picked, behavior) -> None:
+    worker, got = _in_thread(rust_store, "ducky_permission_prompt", BASH, "c-perm-1")
+    rid = _asked(rust_store, "c-perm-1")
+    assert _respond(rust_store, rid, {"ok": True, "answers": {"agent_permission": {"selected": picked}}}) is True
+    out = _reply(worker, got)
+    assert out["behavior"] == behavior
+    if behavior == "allow":
+        assert out["updatedInput"] == BASH["input"]
+
+
+def test_a_stopped_approval_card_denies(rust_store) -> None:
+    worker, got = _in_thread(rust_store, "ducky_permission_prompt", BASH, "c-perm-2")
+    _asked(rust_store, "c-perm-2")
+    rust_store.request("/__rs/ui_rpc/drop_for_conv", {"conv_id": "c-perm-2"})
+    out = _reply(worker, got)
+    assert out == {"behavior": "deny", "message": "No approval: Stopped by the person."}
+
+
+def test_a_group_members_question_goes_to_python(rust_store) -> None:
+    status, reply = rust_store.request("/__rs/tools/call/ducky_ask_user", {
+        "args": {"questions": ASK}, "identity": {"conv_id": "m1", "group_id": "g1"},
+    })
+    assert status == 200 and reply == {"error": "ducky_ask_user is not a Rust tool"}

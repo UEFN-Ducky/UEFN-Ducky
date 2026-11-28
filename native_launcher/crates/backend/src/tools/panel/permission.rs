@@ -6,8 +6,8 @@
 //! that can't be read is no rule (so the card shows), a chat that can't be found passes
 //! nothing down.
 //!
-//! ponytail: `ducky_permission_prompt` itself still runs in Python: its card goes through
-//! the windows' question broker, which moves with `ducky_ask_user`. The per-agent mode list
+//! `ducky_permission_prompt` itself (its card on the question broker) is in `panel::ask`.
+//! ponytail: the per-agent mode list
 //! (`chat_permissions`, `update_agent_plugin`) reads Python plugin registrations and stays
 //! there too.
 #![allow(dead_code)]
