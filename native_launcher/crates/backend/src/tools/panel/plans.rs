@@ -3,8 +3,11 @@
 //! and the plan templates, on `agent::plans` (its `save_plan` runs `after_save`).
 //!
 //! ponytail: review advice (files near their size cap, `Read first:` memory names) is off,
-//! as in `agent::plans` (`NoAdvice`). A completed tick from a group member goes to Python
-//! for P2's tick gate (`tick_gate.check_tick`, the lane's plugin lint): [`runs_here`].
+//! as in `agent::plans` (`NoAdvice`). Two calls still go to Python ([`runs_here`]):
+//! - a group member's completed tick: Hand-off: files/tick_gate — `check_tick`, the lane's
+//!   plugin lint (`lane_plugin_issues`);
+//! - a new plan that gets a swarm suggestion: Hand-off: agent/teams — `swarm_routing.route`
+//!   (a job's kind, profile and model) for `suggest_swarm`.
 //! The window's active chat (`get_active_conv_id`) is not a caller here: a call names its
 //! chat or carries its identity.
 
@@ -53,9 +56,17 @@ pub fn runs_here(name: &str, args: &Value, who: &Value) -> bool {
     }
 }
 
-/// `suggest_swarm`'s size test (3+ sections or 10+ steps), on the nodes as sent. Nodes pasted
-/// into the overview are recovered by the store, so such a call goes to Python too.
+/// `suggest_swarm`'s tests before it routes: 3+ sections or 10+ steps, and no two sections
+/// naming the same file in their `Files:` line, on the nodes as sent. Nodes pasted into the
+/// overview are recovered by the store, so such a call goes to Python too.
 fn may_suggest_swarm(args: &Value) -> bool {
+    static FILES: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?im)^\s*(?:\*\*)?files(?:\*\*)?\s*:(?:\*\*)?\s*(.+)$").expect("files pattern"));
+    fn files(node: &Value) -> Vec<String> {
+        let body = if truthy(&node["body_markdown"]) { s(&node["body_markdown"]) } else { String::new() };
+        let Some(line) = FILES.captures(&body).and_then(|m| m.get(1)) else { return Vec::new() };
+        line.as_str().split([',', ';']).map(|p| p.trim_matches([' ', '`', '.']).to_string()).filter(|p| !p.is_empty()).collect()
+    }
     fn leaves(node: &Value) -> usize {
         match node["children"].as_array().filter(|kids| !kids.is_empty()) {
             Some(kids) => kids.iter().filter(|k| k.is_object()).map(leaves).sum(),
@@ -67,9 +78,18 @@ fn may_suggest_swarm(args: &Value) -> bool {
         return overview.contains('{') || overview.contains('<');
     };
     let nodes: Vec<&Value> = nodes.iter().filter(|n| n.is_object()).collect();
-    let sections = nodes.iter().filter(|n| n["children"].as_array().is_some_and(|k| !k.is_empty())).count();
+    let sections: Vec<&&Value> = nodes.iter().filter(|n| n["children"].as_array().is_some_and(|k| !k.is_empty())).collect();
     let steps: usize = nodes.iter().map(|n| leaves(n)).sum();
-    sections > 0 && (sections >= 3 || steps >= 10)
+    if sections.is_empty() || (sections.len() < 3 && steps < 10) {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::new();
+    sections.iter().all(|sec| {
+        let mine: std::collections::HashSet<String> = files(sec).into_iter().collect();
+        let apart = mine.is_disjoint(&seen);
+        seen.extend(mine);
+        apart
+    })
 }
 
 fn reply(args: &Value, out: &Value) -> Value {

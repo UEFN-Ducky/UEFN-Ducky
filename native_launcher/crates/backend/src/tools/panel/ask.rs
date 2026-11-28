@@ -7,8 +7,9 @@
 //! call or a restart leaves it open. A card that can't be shown, a stop or a stale question
 //! is never an answer: an approval is then a deny.
 //!
-//! ponytail: a group member's card goes to Python ([`runs_here`]): its hub ids and author
-//! badge (`lookup_member_hub`) live with Python's group run. The window's active chat
+//! A group member's card goes to Python ([`runs_here`]): Hand-off: agent/teams — a member
+//! hub registry (`lookup_member_hub`: the card's group ids and author badge, kept while the
+//! member runs). The window's active chat
 //! (`get_active_conv_id`) is not a caller here: a call carries its identity.
 
 use std::collections::HashMap;

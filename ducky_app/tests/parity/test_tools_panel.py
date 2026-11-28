@@ -188,6 +188,12 @@ def test_a_big_new_plan_goes_to_python(project, rust_store) -> None:
     assert status == 200 and reply == {"error": "ducky_create_plan is not a Rust tool"}
 
 
+def test_a_big_plan_whose_sections_share_files_runs_in_rust(project, rust_store) -> None:
+    sections = [{"content": f"S{i}", "body_markdown": "**Files:** `src/a.py`.", "children": [{"content": "x"}]} for i in range(3)]
+    out = _both(rust_store, project, "ducky_create_plan", {"title": "Shared", "nodes": sections})
+    assert "swarm_suggestion" not in out
+
+
 def test_a_group_members_completed_tick_goes_to_python(project, rust_store) -> None:
     status, reply = rust_store.request("/__rs/tools/call/ducky_plan_update_node", {
         "args": {"chat_id": CHAT, "node_id": "a2", "status": "completed"},

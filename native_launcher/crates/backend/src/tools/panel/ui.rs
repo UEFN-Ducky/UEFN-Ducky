@@ -1,8 +1,8 @@
 //! Panel UI tools that ask the windows through the question broker (`panel_ui.py`,
 //! `panel_i18n.py`): `ducky_ui_navigate`, `ducky_ui_list_targets` and the language pair.
 //!
-//! ponytail: `ducky_ui_navigate` to a `plugin_panel` goes to Python ([`runs_here`]): the
-//! plugins' panels are registered with Python's plugin host (`ui_registry`).
+//! `ducky_ui_navigate` to a `plugin_panel` goes to Python ([`runs_here`]): Hand-off: plugins —
+//! the panels plugins register (`ui_registry.get_contributions()["ui_panels"]`).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
