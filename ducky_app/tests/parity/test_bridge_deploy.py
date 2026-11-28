@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from backend.mcp_plugins.epic import ensure_editor_auto_start as _real_auto_start  # the fixture stubs the module's
+
 from .test_bridge import _rust_backend
 
 _TOOLSET = Path("Engine", "Plugins", "Experimental", "Toolsets", "EditorToolset", "Content", "Python")
@@ -35,6 +37,8 @@ def _world(base: Path, user_init: str | None) -> dict[str, Path]:
 def _use(monkeypatch, world: dict[str, Path]) -> None:
     for var in ("USERPROFILE", "HOME"):
         monkeypatch.setenv(var, str(world["home"]))
+    # Rust's project list finds islands under Documents/Fortnite Projects: the temp one.
+    monkeypatch.setenv("UEFN_DUCKY_DOCUMENTS_DIR", str(world["home"] / "Documents"))
     for var in ("ProgramFiles", "ProgramFiles(x86)"):
         monkeypatch.setenv(var, str(world["base"] / "no-program-files"))
     monkeypatch.setenv("UEFN_DUCKY_FORTNITE_ROOT", str(world["fortnite"]))
@@ -53,14 +57,21 @@ def _lines(lines: list[str], world: dict[str, Path]) -> list[str]:
 def both(monkeypatch, tmp_path):
     from frontend import deploy
 
-    def make(user_init: str | None = None):
+    def make(user_init: str | None = None, other_island: bool = False):
         rs_world = _world(tmp_path / "rs", user_init)
         py_world = _world(tmp_path / "py", user_init)
+        known: list[str] = []
+        if other_island:
+            for world in (rs_world, py_world):
+                other = world["home"] / "Documents" / "Fortnite Projects" / "Other"
+                other.mkdir(parents=True)
+                (other / "Other.uefnproject").write_text("{}", encoding="utf-8")
+            known.append(str(py_world["home"] / "Documents" / "Fortnite Projects" / "Other"))
         _use(monkeypatch, rs_world)
         backend = _rust_backend(monkeypatch, tmp_path / "rs-appdata")
         _use(monkeypatch, py_world)
         monkeypatch.setattr(deploy, "_shared_deploy_done", False)
-        monkeypatch.setattr("frontend.ui_web.known_projects.known_project_roots", lambda: [])
+        monkeypatch.setattr("frontend.ui_web.known_projects.known_project_roots", lambda: known)
         monkeypatch.setattr("frontend.skill_deploy.sync_skill_on_mcp_update", lambda: [])
         monkeypatch.setattr("backend.mcp_plugins.epic.ensure_editor_auto_start", lambda: False)
 
@@ -92,6 +103,7 @@ def test_a_fresh_island_gets_the_same_files_and_lines(both) -> None:
     py, rs = run()
     assert rs == py
     _same_files(rs_world, py_world)
+    assert not (rs_world["base"].parent / "rs-appdata" / "UnrealEditorFortnite").exists()  # no Editor.ini made
     data = json.loads((rs_world["island"] / "Island.uefnproject").read_text(encoding="utf-8"))
     assert data["dataSets"]["experimental"]["pythonExperimental"]["bEnablePythonForProject"] is True
     assert ".ducky" in (rs_world["island"] / ".urcignore").read_text(encoding="utf-8")
@@ -106,6 +118,29 @@ def test_a_users_own_documents_init_keeps_its_text(both) -> None:
     py, rs = run()
     assert rs == py and any("Hooked UEFN-Ducky into existing" in ln for ln in rs)
     _same_files(rs_world, py_world)
+
+
+def test_every_known_island_gets_its_init(both) -> None:
+    run, rs_world, py_world, _rust = both(other_island=True)
+    py, rs = run()
+    assert rs == py and any("Other" in ln and "init_unreal.py" in ln for ln in rs)
+    _same_files(rs_world, py_world)
+
+
+def test_epic_auto_start_is_turned_on_in_editor_ini(both, tmp_path) -> None:
+    """Rust's Editor.ini is under its temp LOCALAPPDATA; Python's is the same text in a temp file."""
+    _run, rs_world, _py_world, rust = both()
+    ini_rel = Path("UnrealEditorFortnite", "Saved", "Config", "WindowsEditor", "Editor.ini")
+    for text in ("[A]\nx=1\nbAutoStartServer = false\n", "[A]\nx=1"):
+        rs_ini = tmp_path / "rs-appdata" / ini_rel
+        py_ini = tmp_path / "py-ini" / "Editor.ini"
+        for ini in (rs_ini, py_ini):
+            ini.parent.mkdir(parents=True, exist_ok=True)
+            ini.write_text(text, encoding="utf-8")
+        assert "Enabled Epic MCP Auto Start in UEFN Editor.ini" in rust(rs_world["island"])
+        assert _real_auto_start(py_ini) is True
+        assert rs_ini.read_bytes() == py_ini.read_bytes()
+    assert "Enabled Epic MCP Auto Start in UEFN Editor.ini" not in rust(rs_world["island"])  # already on
 
 
 def test_content_picks_the_island(both) -> None:

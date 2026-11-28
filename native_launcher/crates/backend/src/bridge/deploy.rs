@@ -126,8 +126,9 @@ fn dumps_tabs(value: &Value) -> String {
     spaced.split('\n').map(line).collect::<Vec<_>>().join("\n")
 }
 
-/// `enable_uefn_project_python`: Beta Access Python on in the island's `.uefnproject`.
-pub fn enable_project_python(root: &Path) -> Option<String> {
+/// The `.uefnproject` with Python turned on: `(file, its new text, its name)`; None when it
+/// is missing, unreadable or already on.
+fn python_flag_on(root: &Path) -> Option<(PathBuf, String, String)> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "uefnproject")).collect();
     files.sort();
     let path = files.into_iter().next()?;
@@ -140,8 +141,16 @@ pub fn enable_project_python(root: &Path) -> Option<String> {
         return None;
     }
     py.insert("bEnablePythonForProject".into(), Value::Bool(true));
-    write_text(&path, &format!("{}\n", dumps_tabs(&data))).ok()?;
-    Some(format!("Enabled Python Editor Scripting in {}", path.file_name()?.to_string_lossy()))
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    Some((path, format!("{}\n", dumps_tabs(&data)), name))
+}
+
+/// `enable_uefn_project_python`: Beta Access Python on in the island's `.uefnproject`. A
+/// failed write is an `Err`, as Python raises there.
+pub fn enable_project_python(root: &Path) -> std::io::Result<Option<String>> {
+    let Some((path, text, name)) = python_flag_on(root) else { return Ok(None) };
+    write_text(&path, &text)?;
+    Ok(Some(format!("Enabled Python Editor Scripting in {name}")))
 }
 
 fn home() -> PathBuf {
@@ -251,13 +260,19 @@ pub fn install_toolset_boot() -> std::io::Result<String> {
     Ok(format!("Hooked UEFN-Ducky into EditorToolset init_unreal.py (+ {BOOT_MODULE}.py)"))
 }
 
-/// `refresh_inits`: Ducky's init on the island, in Documents and in the Engine hook.
-/// ponytail: Python also refreshes every known island; that sweep comes with the project list.
-pub fn refresh_inits(root: &Path) -> Vec<String> {
-    let mut logs = match ensure_project_init(root) {
-        Ok(logs) => logs,
-        Err(e) => vec![format!("init refresh failed for {}: {e}", shown(root))],
-    };
+/// `refresh_inits`: Ducky's init on the island and every other known island (`known`,
+/// `known_project_roots`), in Documents and in the Engine hook.
+pub fn refresh_inits(root: &Path, known: &[String]) -> Vec<String> {
+    let key = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut seen = std::collections::HashSet::new();
+    let roots = std::iter::once(root.to_path_buf()).chain(known.iter().map(PathBuf::from)).filter(|p| seen.insert(key(p)));
+    let mut logs = Vec::new();
+    for island in roots.collect::<Vec<_>>() {
+        match ensure_project_init(&island) {
+            Ok(lines) => logs.extend(lines),
+            Err(e) => logs.push(format!("init refresh failed for {}: {e}", shown(&island))),
+        }
+    }
     match install_user_init() {
         Ok(msg) => logs.extend(msg),
         Err(e) => logs.push(format!("Documents init failed: {e}")),
@@ -269,18 +284,49 @@ pub fn refresh_inits(root: &Path) -> Vec<String> {
     logs
 }
 
+/// UEFN's own Editor.ini (Epic MCP's settings live there).
+fn editor_ini() -> PathBuf {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+    local.join("UnrealEditorFortnite").join("Saved").join("Config").join("WindowsEditor").join("Editor.ini")
+}
+
+static AUTO_START_OFF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)bAutoStartServer\s*=\s*False").expect("auto start"));
+
+/// `ensure_editor_auto_start`: Epic MCP's Auto Start on in UEFN's Editor.ini. True when the
+/// file was written; a missing Editor.ini is left alone.
+pub fn ensure_editor_auto_start(ini: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(ini) else { return false };
+    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+    if AUTO_START_OFF.is_match(&text) {
+        return write_text(ini, &AUTO_START_OFF.replace_all(&text, "bAutoStartServer=True")).is_ok();
+    }
+    if text.contains("bAutoStartServer=True") || text.contains("bAutoStartServer = True") {
+        return false;
+    }
+    let sep = if text.ends_with('\n') { "" } else { "\n" };
+    write_text(ini, &format!("{text}{sep}\n[/Script/ModelContextProtocolEditor.ModelContextProtocolEditorSettings]\nbAutoStartServer=True\n")).is_ok()
+}
+
+/// `_refused`: Windows refused a write (Controlled folder access, or folder permissions).
+fn refused(line: &str) -> bool {
+    let low = line.to_lowercase();
+    ["access is denied", "permissionerror", "permission denied", "winerror 5]", "errno 13]", "os error 5)", "os error 13)"].iter().any(|w| low.contains(w))
+}
+
 /// `deploy_listener`: the island's stub and its Python flag; the first shared call in a
-/// process also refreshes Documents and the Engine hook and adds the listener hint.
-pub fn deploy_listener(root: &Path, port: u16, shared: bool) -> Vec<String> {
+/// process also refreshes every known island, Documents and the Engine hook and adds the
+/// listener hint. An `Err` is where Python raises (the `.uefnproject` could not be written).
+pub fn deploy_listener(root: &Path, port: u16, shared: bool, known: &[String]) -> std::io::Result<Vec<String>> {
     let do_shared = shared && !SHARED_DONE.swap(true, Ordering::SeqCst);
     let mut logs = if do_shared {
-        refresh_inits(root)
+        refresh_inits(root, known)
     } else {
         ensure_project_init(root).unwrap_or_else(|e| vec![format!("init refresh failed for {}: {e}", shown(root))])
     };
-    logs.extend(enable_project_python(root));
-    // ponytail: Epic's Editor.ini Auto Start, the skill sync and the Controlled folder access
-    // hint come with the Epic probe, skills and folder access ports.
+    logs.extend(enable_project_python(root)?);
+    if ensure_editor_auto_start(&editor_ini()) {
+        logs.push("Enabled Epic MCP Auto Start in UEFN Editor.ini".into());
+    }
     if do_shared {
         logs.push(format!("Listener port fixed at {port}"));
         logs.push(
@@ -288,8 +334,51 @@ pub fn deploy_listener(root: &Path, port: u16, shared: bool) -> Vec<String> {
              (ducky_listener_boot). Restart UEFN after Deploy, or Tools → Execute Python Script → %LOCALAPPDATA%/UEFN-Ducky/listener/launch_listener.py"
                 .into(),
         );
+        // ponytail: Python also copies the skill packs into each IDE's folder here
+        // (`skill_deploy.sync_skill_on_mcp_update`); that copy has no Rust port yet.
     }
-    logs
+    if logs.iter().any(|line| refused(line)) {
+        let hint = crate::files::access::refusal_hint(&root.join("Content").join("Python"), crate::files::access::blocks);
+        if !hint.is_empty() {
+            logs.push(hint.into());
+        }
+    }
+    Ok(logs)
+}
+
+/// Island → the failure last reported for it: one that keeps failing the same way is
+/// reported once (`project_deploy._reported`); a deploy that works clears it.
+static REPORTED: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+/// `report_deploy_failure` (no alert: the panel shows it). True when it is new.
+fn first_report(island: &str, err: &std::io::Error) -> bool {
+    let key = format!("{:?}:{}", err.kind(), err.raw_os_error().map_or_else(|| err.to_string(), |c| c.to_string()));
+    let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    reported.get_or_insert_with(Default::default).insert(island.to_string(), key.clone()) != Some(key)
+}
+
+/// `deploy_worked`: the island's next failure is reported again.
+fn deploy_worked(island: &str) {
+    if let Some(reported) = REPORTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        reported.remove(island);
+    }
+}
+
+/// The opened and removed projects, then every island found on disk (`known_project_roots`).
+pub(crate) async fn known_roots(api: &Api) -> Vec<String> {
+    let Ok(store) = api.repos.store().await else { return Vec::new() };
+    let opened = crate::store::projects::opened_rows(store).await.unwrap_or_default().into_iter().map(|(path, _)| path).collect();
+    let removed = crate::store::projects::removed_paths(store).await.unwrap_or_default();
+    let known = crate::api::project_paths::Known { opened, removed, documents: crate::api::project_paths::documents_dir(), ..Default::default() };
+    tokio::task::spawn_blocking(move || known.roots()).await.unwrap_or_default()
+}
+
+/// `add_recent_project(root, kind="uefn")`.
+async fn add_recent(api: &Api, root: &Path) {
+    let norm = crate::api::project_paths::normalize(&shown(root));
+    let Ok(store) = api.repos.store().await else { return };
+    let open = crate::store::projects::Open { slug: crate::api::project_paths::project_slug(&norm), path: norm, name: String::new(), when: None, kind: "uefn".into() };
+    let _ = crate::store::projects::touch(store, open).await;
 }
 
 /// The panel's Deploy: `project_path`, else the selected project.
@@ -315,10 +404,25 @@ async fn deploy(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String
         Err(e) => return Ok(json!([format!("Invalid project: {e}")])),
     };
     let port = super::listener::listener().port();
-    let lines = tokio::task::spawn_blocking(move || deploy_listener(&root, port, true)).await.map_err(|e| e.to_string())?;
-    // ponytail: the deploy-worked note, the recent-projects row and the failure report come
-    // with the project registry's port.
-    Ok(json!(lines))
+    let known = known_roots(&api).await;
+    let island = root.clone();
+    let done = tokio::task::spawn_blocking(move || deploy_listener(&island, port, true, &known)).await.map_err(|e| e.to_string())?;
+    let island = shown(&root);
+    match done {
+        Ok(lines) => {
+            deploy_worked(&island);
+            add_recent(&api, &root).await;
+            // ponytail: Python also writes each line to the panel's log window, which has no
+            // Rust port; the page shows the lines it gets back.
+            Ok(json!(lines))
+        }
+        Err(e) => {
+            if first_report(&island, &e) {
+                crate::api::reports::record_error(&api, "deploy", &format!("Deploy failed for {island}: {e}")).await;
+            }
+            Ok(json!([format!("Deploy failed: {e}")]))
+        }
+    }
 }
 
 pub fn methods() -> Vec<(&'static str, Method)> {
@@ -333,6 +437,19 @@ mod tests {
     fn tabs_indent_like_python() {
         let out = dumps_tabs(&json!({"a": {"b": [1, "é"]}, "c": {}}));
         assert_eq!(out, "{\n\t\"a\": {\n\t\t\"b\": [\n\t\t\t1,\n\t\t\t\"\\u00e9\"\n\t\t]\n\t},\n\t\"c\": {}\n}");
+    }
+
+    #[test]
+    fn auto_start_is_flipped_once_and_a_refusal_is_seen() {
+        let dir = std::env::temp_dir().join(format!("ducky-ini-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("Editor.ini");
+        assert!(!ensure_editor_auto_start(&ini)); // no Editor.ini: left alone
+        std::fs::write(&ini, "[A]\nbAutoStartServer = FALSE\n").unwrap();
+        assert!(ensure_editor_auto_start(&ini));
+        assert!(read_text(&ini).unwrap().contains("bAutoStartServer=True") && !ensure_editor_auto_start(&ini));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(refused("init refresh failed for C:\\x: Access is denied. (os error 5)") && !refused("Installed init_unreal.py"));
     }
 
     #[test]

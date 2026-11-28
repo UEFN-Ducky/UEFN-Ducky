@@ -118,7 +118,7 @@ fn project_from_health(health: &Value, selected_root: &str) -> (String, String, 
 
 /// `fetch_listener_status`. `epic_url`: the Epic MCP whose port says "MCP online".
 /// ponytail: the Epic probe is a TCP connect (no `epic_mcp_enabled`, port owner or setup
-/// steps); UEFN beta access, the island mount, the init refresh sweep and the plugin rows
+/// steps); UEFN beta access, the island mount and the plugin rows
 /// are not read here.
 pub async fn fetch(selected_root: &str, epic_url: &str) -> Value {
     let client = listener();
@@ -206,6 +206,7 @@ pub fn refresh(api: Arc<Api>, epic_url: &'static str) {
         loop {
             let root = settings_root(&api).await;
             let mut result = fetch(&root, epic_url).await;
+            sweep_inits(&api, &root).await;
             // ponytail: plugin rows (Blender, Adobe…) come with the plugin host's port.
             result["plugin_connections"] = json!([]);
             crate::panel_rest::presence::note_listener_online(result["online"] == true);
@@ -222,6 +223,29 @@ pub fn refresh(api: Arc<Api>, epic_url: &'static str) {
             }
         }
     });
+}
+
+/// When each island was last swept: once a minute per island, for the whole process.
+static SWEPT: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+
+/// The status's island sweep: Ducky's init put back on the selected island and every known
+/// one (a Fortnite update or a refused write is healed), at most once a minute.
+async fn sweep_inits(api: &Api, root: &str) {
+    let Ok(island) = super::deploy::resolve_root(Path::new(root.trim())) else { return };
+    if root.trim().is_empty() || !has_uefnproject(&island) {
+        return;
+    }
+    let key = island.to_string_lossy().to_lowercase();
+    {
+        let mut swept = SWEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if swept.iter().any(|(k, at)| *k == key && at.elapsed().as_secs_f64() < 60.0) {
+            return;
+        }
+        swept.retain(|(k, _)| *k != key);
+        swept.push((key, std::time::Instant::now()));
+    }
+    let known = super::deploy::known_roots(api).await;
+    let _ = tokio::task::spawn_blocking(move || super::deploy::refresh_inits(&island, &known)).await;
 }
 
 async fn settings_root(api: &Api) -> String {
