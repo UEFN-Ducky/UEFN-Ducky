@@ -3,6 +3,7 @@
 
 pub mod remote;
 pub mod remote_trust;
+pub mod workspace;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,6 +27,14 @@ pub fn methods() -> HashMap<&'static str, Method> {
         remote::remote_devices_list => Window,
         remote::remote_device_remove => Window,
         remote::remote_pair_decide => Window,
+        workspace::get_workspace_dock => Anyone,
+        workspace::save_workspace_dock => Anyone,
+        workspace::get_header_visibility => Anyone,
+        workspace::save_header_visibility => Anyone,
+        workspace::get_editor_workspace => Anyone,
+        workspace::save_editor_workspace => Anyone,
+        workspace::report_editor_state => Anyone,
+        workspace::remote_deny_methods => Anyone,
     }
 }
 
