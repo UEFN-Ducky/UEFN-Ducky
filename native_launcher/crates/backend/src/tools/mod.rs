@@ -143,10 +143,12 @@ mod tests {
     #[test]
     fn every_rust_tool_is_in_the_contract() {
         assert!(super::CONTRACT.contains_key("workspace_read_file"));
-        for name in super::table().keys() {
+        // project_memory_* are the memory server's tools, listed by it, not by the contract.
+        let listed: Vec<_> = super::table().into_keys().filter(|name| !name.starts_with("project_memory_")).collect();
+        for name in &listed {
             assert!(super::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
-        assert_eq!(super::catalog().len(), super::table().len());
+        assert_eq!(super::catalog().len(), listed.len());
     }
 
     #[test]
