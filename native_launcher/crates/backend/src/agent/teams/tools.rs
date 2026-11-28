@@ -452,16 +452,37 @@ async fn store_context_limit(api: &Api, conv_id: &str, value: &str) -> Result<()
     save_doc(api, doc, None).await
 }
 
+/// `_resolve_ducky_profile`: by profile id, else by its unique case-insensitive name.
+/// Duplicate names are refused: never guess which of two same-named duckies.
+async fn resolve_ducky_profile(api: &Api, ducky: &str) -> Result<Option<Value>, String> {
+    let key = ducky.trim();
+    if key.is_empty() {
+        return Ok(None);
+    }
+    if let Some(profile) = crate::api::chats::for_teams::agent_profile(api, key).await?.filter(truthy) {
+        return Ok(Some(profile));
+    }
+    let low = key.to_lowercase();
+    let mut matches: Vec<Value> = crate::api::chats::for_teams::list_agent_profiles_available(api).await?;
+    matches.retain(|p| field(p, "name").to_lowercase() == low);
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.pop()),
+        _ => {
+            let ids: Vec<String> = matches.iter().map(|m| repr(&json!(pystr(&m["id"])))).collect();
+            Err(format!(
+                "Multiple duckies named {} (ids: {}). Pass the profile id from ducky_list_duckies — names are not unique.",
+                repr(&json!(ducky)),
+                ids.join(", ")
+            ))
+        }
+    }
+}
+
 async fn group_invite(args: &Value, who: &Value) -> Out {
     let api = app()?;
     let ducky = arg_str(args, "ducky");
-    // ponytail: by profile id only (`get_agent_profile`); a unique name needs the available
-    // profiles list. Hand-off: api/chats/for_teams.rs — `list_agent_profiles_available`.
-    let found = match ducky.trim() {
-        "" => None,
-        key => crate::api::chats::for_teams::agent_profile(&api, key).await?,
-    };
-    let Some(profile) = found else {
+    let Some(profile) = resolve_ducky_profile(&api, &ducky).await? else {
         return Err(format!("No ducky named {}. Call ducky_list_duckies to see available duckies.", repr(&json!(ducky))));
     };
     let pid = Some(field(&profile, "id")).filter(|id| !id.is_empty()).unwrap_or_else(|| ducky.trim().to_string());
@@ -595,10 +616,14 @@ async fn agent_stop(args: &Value, _who: &Value) -> Out {
     if cascade {
         targets.extend(RUNS.children_of(&target));
     }
-    // Nothing to stop in an idle chat: marking it stopped blocked its automatic wakes.
-    // ponytail: the broker's `on_agent_cancelled_by_user` (close the threads it owed, tell
-    // their senders) is the runner's. Hand-off: agent/turn — the cancelled-by-user notice.
-    let stopped: Vec<String> = targets.into_iter().filter(|cid| RUNS.is_running(cid) && RUNS.cancel(cid, true)).collect();
+    // Nothing to stop in an idle chat: marking it stopped blocked its automatic wakes. A
+    // stopped one's owed threads close and their senders get a receiver-cancelled notice.
+    let mut stopped: Vec<String> = Vec::new();
+    for cid in targets {
+        if agents::stop_agent(&api, &cid, true).await {
+            stopped.push(cid);
+        }
+    }
     Ok(json!({"stopped": stopped, "cascade": cascade}))
 }
 

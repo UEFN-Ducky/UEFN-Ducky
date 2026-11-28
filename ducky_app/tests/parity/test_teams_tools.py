@@ -153,6 +153,20 @@ def test_each_team_tool_answers_the_same(team, rust_store, call) -> None:
     assert ours == theirs, f"{name}{args}: rust {ours} != python {theirs}"
 
 
+def test_a_ducky_is_invited_by_its_unique_name(team, rust_store) -> None:
+    """A shipped ducky's name (any case) finds it: the group then answers, not the name lookup."""
+    from frontend.agent_profiles import list_agent_profiles_available
+
+    names = [str(p.get("name") or "").strip() for p in list_agent_profiles_available()]
+    name = next(n for n in names if n and names.count(n) == 1)
+    args = {"group_id": "loner", "ducky": name.upper()}
+    theirs = plain(_shown(python_call("ducky_group_invite", dict(args))))
+    team()
+    ours = plain(_shown(_rust(rust_store, "ducky_group_invite", dict(args))))
+    assert ours == theirs, f"rust {ours} != python {theirs}"
+    assert "No ducky named" not in json.dumps(ours), ours
+
+
 def test_the_refusals_are_pythons_words(team, rust_store) -> None:
     from backend.tools.panel import ducky_panel
 
