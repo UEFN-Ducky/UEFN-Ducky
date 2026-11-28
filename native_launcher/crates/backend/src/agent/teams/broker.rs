@@ -1,0 +1,670 @@
+//! Agent-to-agent mail (`backend/agent/a2a_broker.py`): per-chat inboxes, reply
+//! threads, repeats and bursts held back, FYIs bundled.
+//!
+//! Unlike Python's RAM-only broker, every change is written to a journal first
+//! (`<data>/a2a/journal.jsonl`), so a restart resumes with the same mail and the same ids.
+//! Delivery is at-least-once: [`Broker::pending`] hands mail out until it is
+//! [`Broker::ack`]ed. A send that carries the id of one already taken (a retry) is not
+//! queued again; its first answer comes back.
+//!
+//! ponytail: waking the receiver (`_kick_delivery`, cooldowns, `on_agent_stopped` notices,
+//! report redelivery) is the agent runner's; it reads [`Broker::pending`] and
+//! [`Broker::fyi_wait`].
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock};
+
+use serde_json::{json, Map, Value};
+use tokio::sync::Mutex;
+
+use super::orchestrator::Teams;
+use crate::agent::plans::tree::new_id;
+
+pub const RING_MAX: usize = 20;
+const REPEAT_WINDOW_S: f64 = 15.0 * 60.0;
+const REPEAT_SIMILARITY: f64 = 0.9;
+const REPEAT_MIN_CHARS: usize = 160;
+const MEMBER_BURST: usize = 4;
+const MEMBER_BURST_S: f64 = 5.0 * 60.0;
+const SENT_LOG_MAX: usize = 64;
+const CLOSED_UNANSWERED_KEEP_S: f64 = 24.0 * 3600.0;
+pub const FYI_BUNDLE_S: f64 = 90.0;
+pub const FYI_MAX_WAIT_S: f64 = 300.0;
+/// ponytail: the newest ids are remembered for retries; a retry older than this many
+/// sends is queued again.
+const IDS_MAX: usize = 10_000;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Envelope {
+    pub id: String,
+    pub sender_conv_id: String,
+    pub receiver_conv_id: String,
+    pub body: String,
+    pub response_id: String,
+    pub is_notice: bool,
+    pub enqueued_at: f64,
+    pub is_report: bool,
+    /// Asks for no reply, answers none and is not from the receiver's lead.
+    pub fyi: bool,
+}
+
+fn s(v: &Value) -> String {
+    v.as_str().unwrap_or_default().to_string()
+}
+
+impl Thread {
+    /// `asdict(Thread)`.
+    pub fn to_json(&self) -> Value {
+        json!({"response_id": self.response_id, "sender_conv_id": self.sender_conv_id, "receiver_conv_id": self.receiver_conv_id, "created_at": self.created_at, "noticed": false, "deliver_result": self.deliver_result})
+    }
+}
+
+impl Envelope {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id, "sender_conv_id": self.sender_conv_id, "receiver_conv_id": self.receiver_conv_id,
+            "body": self.body, "response_id": self.response_id, "is_notice": self.is_notice,
+            "enqueued_at": self.enqueued_at, "is_report": self.is_report, "fyi": self.fyi,
+        })
+    }
+
+    fn from_json(v: &Value) -> Envelope {
+        Envelope {
+            id: s(&v["id"]),
+            sender_conv_id: s(&v["sender_conv_id"]),
+            receiver_conv_id: s(&v["receiver_conv_id"]),
+            body: s(&v["body"]),
+            response_id: s(&v["response_id"]),
+            is_notice: v["is_notice"] == true,
+            enqueued_at: v["enqueued_at"].as_f64().unwrap_or_default(),
+            is_report: v["is_report"] == true,
+            fyi: v["fyi"] == true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Thread {
+    pub response_id: String,
+    pub sender_conv_id: String,
+    pub receiver_conv_id: String,
+    pub created_at: f64,
+    /// Spawn threads: the receiver's last answer goes back to the sender when its turn ends.
+    pub deliver_result: bool,
+}
+
+#[derive(Default)]
+struct State {
+    inbox: HashMap<String, Vec<Envelope>>,
+    ring: HashMap<String, VecDeque<Envelope>>,
+    threads: Vec<Thread>,
+    /// Requests that closed unanswered: response id → (sender, receiver, closed at).
+    closed: HashMap<String, (String, String, f64)>,
+    /// sender → (time, receiver, text key).
+    sent: HashMap<String, VecDeque<(f64, String, String)>>,
+    /// Message id → the answer its send gave, newest last.
+    ids: HashMap<String, Value>,
+    id_order: VecDeque<String>,
+}
+
+impl State {
+    /// One journal line. Live changes and a replay both come through here.
+    fn apply(&mut self, event: &Value) {
+        match event["op"].as_str().unwrap_or_default() {
+            "enqueue" => {
+                let e = Envelope::from_json(&event["e"]);
+                if !event["out"].is_null() {
+                    self.remember(&e.id, event["out"].clone());
+                }
+                self.inbox.entry(e.receiver_conv_id.clone()).or_default().push(e);
+            }
+            "ring" => self.to_ring(Envelope::from_json(&event["e"])),
+            "id" => self.remember(&s(&event["id"]), event["out"].clone()),
+            "ack" => {
+                let receiver = s(&event["receiver"]);
+                let ids: Vec<String> = event["ids"].as_array().into_iter().flatten().map(s).collect();
+                let queue = self.inbox.entry(receiver).or_default();
+                let (done, kept): (Vec<_>, Vec<_>) = std::mem::take(queue).into_iter().partition(|e| ids.contains(&e.id));
+                *queue = kept;
+                done.into_iter().for_each(|e| self.to_ring(e));
+            }
+            "open" => self.threads.push(Thread {
+                response_id: s(&event["rid"]),
+                sender_conv_id: s(&event["sender"]),
+                receiver_conv_id: s(&event["receiver"]),
+                created_at: event["at"].as_f64().unwrap_or_default(),
+                deliver_result: event["deliver_result"] == true,
+            }),
+            "result" => self.threads.iter_mut().filter(|t| t.response_id == s(&event["rid"])).for_each(|t| t.deliver_result = true),
+            "close" => {
+                let (rid, at) = (s(&event["rid"]), event["at"].as_f64().unwrap_or_default());
+                if let Some(pos) = self.threads.iter().position(|t| t.response_id == rid) {
+                    let t = self.threads.remove(pos);
+                    if event["unanswered"] == true {
+                        self.closed.retain(|_, row| at - row.2 <= CLOSED_UNANSWERED_KEEP_S);
+                        self.closed.insert(rid, (t.sender_conv_id, t.receiver_conv_id, at));
+                    }
+                }
+            }
+            "closed" => {
+                self.closed.insert(s(&event["rid"]), (s(&event["sender"]), s(&event["receiver"]), event["at"].as_f64().unwrap_or_default()));
+            }
+            "late" => {
+                self.closed.remove(&s(&event["rid"]));
+            }
+            "sent" => {
+                let log = self.sent.entry(s(&event["sender"])).or_default();
+                log.push_back((event["at"].as_f64().unwrap_or_default(), s(&event["receiver"]), s(&event["key"])));
+                if log.len() > SENT_LOG_MAX {
+                    log.pop_front();
+                }
+            }
+            _ => {} // a torn or unknown line: skipped
+        }
+    }
+
+    fn to_ring(&mut self, e: Envelope) {
+        let ring = self.ring.entry(e.receiver_conv_id.clone()).or_default();
+        ring.push_back(e);
+        if ring.len() > RING_MAX {
+            ring.pop_front();
+        }
+    }
+
+    fn remember(&mut self, id: &str, out: Value) {
+        if id.is_empty() || self.ids.insert(id.to_string(), out).is_some() {
+            return;
+        }
+        self.id_order.push_back(id.to_string());
+        if self.id_order.len() > IDS_MAX {
+            let old = self.id_order.pop_front().unwrap_or_default();
+            self.ids.remove(&old);
+        }
+    }
+
+    /// The journal lines that rebuild this state: what a restart writes back.
+    fn snapshot(&self) -> Vec<Value> {
+        let mut lines: Vec<Value> = self.threads.iter().map(|t| json!({"op": "open", "rid": t.response_id, "sender": t.sender_conv_id, "receiver": t.receiver_conv_id, "at": t.created_at, "deliver_result": t.deliver_result})).collect();
+        lines.extend(self.closed.iter().map(|(rid, (sender, receiver, at))| json!({"op": "closed", "rid": rid, "sender": sender, "receiver": receiver, "at": at})));
+        for (sender, log) in &self.sent {
+            lines.extend(log.iter().map(|(at, receiver, key)| json!({"op": "sent", "sender": sender, "at": at, "receiver": receiver, "key": key})));
+        }
+        lines.extend(self.id_order.iter().map(|id| json!({"op": "id", "id": id, "out": self.ids[id]})));
+        lines.extend(self.ring.values().flatten().map(|e| json!({"op": "ring", "e": e.to_json()})));
+        lines.extend(self.inbox.values().flatten().map(|e| json!({"op": "enqueue", "e": e.to_json(), "out": null})));
+        lines
+    }
+
+    /// `open_thread`: one open request per sender → receiver pair.
+    fn find_thread(&self, sender: &str, receiver: &str) -> Option<&Thread> {
+        self.threads.iter().find(|t| t.sender_conv_id == sender && t.receiver_conv_id == receiver)
+    }
+
+    /// `_held_back`: why this message is not sent (a repeat, or a member over its burst).
+    fn held_back(&self, sender: &str, receiver: &str, body: &str, capped: bool, now: f64) -> Option<Value> {
+        let key = text_key(body);
+        let empty = VecDeque::new();
+        let log = self.sent.get(sender).unwrap_or(&empty);
+        for (at, to, earlier) in log.iter().rev() {
+            let similar = || earlier.chars().count().min(key.chars().count()) >= REPEAT_MIN_CHARS && ratio(earlier, &key) >= REPEAT_SIMILARITY;
+            if to == receiver && now - at <= REPEAT_WINDOW_S && (*earlier == key || similar()) {
+                let minutes = ((now - at) / 60.0).floor() as i64;
+                let note = format!("Not sent: you sent this to them {minutes} min ago and it was delivered. Don't send it again; send only what is new.");
+                return Some(json!({"response_id": "", "queued_for": "", "not_sent": "repeat", "note": note}));
+            }
+        }
+        if !capped {
+            return None;
+        }
+        let recent = log.iter().filter(|(at, _, _)| now - at <= MEMBER_BURST_S).count();
+        (recent >= MEMBER_BURST).then(|| {
+            let note = format!("Not sent: you already sent {recent} messages in the last {} minutes. Put this in your final reply instead (your lead reads it), and send teammates only finished results or a real blocker.", (MEMBER_BURST_S / 60.0) as i64);
+            json!({"response_id": "", "queued_for": "", "not_sent": "too_many", "note": note})
+        })
+    }
+}
+
+/// `_text_key`: white space collapsed, lower case, at most 1200 characters.
+fn text_key(body: &str) -> String {
+    body.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase().chars().take(1200).collect()
+}
+
+/// `difflib.SequenceMatcher(None, a, b).ratio()`, autojunk included.
+fn ratio(a: &str, b: &str) -> f64 {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let mut b2j: HashMap<char, Vec<usize>> = HashMap::new();
+    for (j, ch) in b.iter().enumerate() {
+        b2j.entry(*ch).or_default().push(j);
+    }
+    if b.len() >= 200 {
+        let ntest = b.len() / 100 + 1;
+        b2j.retain(|_, idxs| idxs.len() <= ntest);
+    }
+    let longest = |alo: usize, ahi: usize, blo: usize, bhi: usize| {
+        let (mut bi, mut bj, mut size) = (alo, blo, 0usize);
+        let mut j2len: HashMap<usize, usize> = HashMap::new();
+        for i in alo..ahi {
+            let mut next = HashMap::new();
+            for &j in b2j.get(&a[i]).into_iter().flatten() {
+                if j < blo {
+                    continue;
+                }
+                if j >= bhi {
+                    break;
+                }
+                let k = j.checked_sub(1).and_then(|p| j2len.get(&p)).copied().unwrap_or(0) + 1;
+                next.insert(j, k);
+                if k > size {
+                    (bi, bj, size) = (i + 1 - k, j + 1 - k, k);
+                }
+            }
+            j2len = next;
+        }
+        // No junk: the popular characters left out of b2j still extend a match.
+        while bi > alo && bj > blo && a[bi - 1] == b[bj - 1] {
+            (bi, bj, size) = (bi - 1, bj - 1, size + 1);
+        }
+        while bi + size < ahi && bj + size < bhi && a[bi + size] == b[bj + size] {
+            size += 1;
+        }
+        (bi, bj, size)
+    };
+    let (mut matched, mut queue) = (0usize, vec![(0, a.len(), 0, b.len())]);
+    while let Some((alo, ahi, blo, bhi)) = queue.pop() {
+        let (i, j, k) = longest(alo, ahi, blo, bhi);
+        if k > 0 {
+            matched += k;
+            if alo < i && blo < j {
+                queue.push((alo, i, blo, j));
+            }
+            if i + k < ahi && j + k < bhi {
+                queue.push((i + k, ahi, j + k, bhi));
+            }
+        }
+    }
+    2.0 * matched as f64 / (a.len() + b.len()) as f64
+}
+
+/// One send, as the panel and the agents' tool pass it.
+pub struct Send<'a> {
+    pub sender: &'a str,
+    pub receiver: &'a str,
+    pub body: &'a str,
+    pub expect_reply: bool,
+    pub response_id: &'a str,
+    /// The message's id: a retry passes the first try's; empty mints one.
+    pub id: &'a str,
+}
+
+pub struct Broker {
+    path: PathBuf,
+    state: Mutex<State>,
+}
+
+#[allow(clippy::disallowed_methods)] // on a blocking thread
+fn append(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_data()
+}
+
+/// Reads the journal and writes it back as one line per thing it still holds.
+#[allow(clippy::disallowed_methods)] // on a blocking thread
+fn replay(path: &std::path::Path) -> std::io::Result<State> {
+    let mut state = State::default();
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).for_each(|event| state.apply(&event)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(state),
+        Err(err) => return Err(err),
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    std::fs::write(&tmp, lines(&state.snapshot()))?;
+    std::fs::rename(&tmp, path)?;
+    Ok(state)
+}
+
+fn lines(events: &[Value]) -> String {
+    events.iter().map(|e| format!("{e}\n")).collect()
+}
+
+fn failed(err: impl std::fmt::Display) -> String {
+    format!("a2a journal: {err}")
+}
+
+impl Broker {
+    /// The broker whose journal is in `dir`, with everything it held before.
+    pub async fn open(dir: PathBuf) -> Result<Broker, String> {
+        let path = dir.join("journal.jsonl");
+        let read = path.clone();
+        let state = tokio::task::spawn_blocking(move || replay(&read)).await.map_err(failed)?.map_err(failed)?;
+        Ok(Broker { path, state: Mutex::new(state) })
+    }
+
+    /// Journal first, then the change: a failed write changes nothing.
+    async fn commit(&self, state: &mut State, events: Vec<Value>) -> Result<(), String> {
+        let (path, text) = (self.path.clone(), lines(&events));
+        tokio::task::spawn_blocking(move || append(&path, &text)).await.map_err(failed)?.map_err(failed)?;
+        events.iter().for_each(|e| state.apply(e));
+        Ok(())
+    }
+
+    /// `send`. Err is the refusal the sender reads.
+    pub async fn send(&self, teams: &Teams, msg: Send<'_>, now: f64) -> Result<Value, String> {
+        let Send { sender, receiver, body, expect_reply, response_id, id } = msg;
+        if expect_reply && !response_id.is_empty() {
+            return Err("pass either expect_reply=true OR response_id (a reply), not both".into());
+        }
+        let mut state = self.state.lock().await;
+        if let Some(first) = state.ids.get(id).filter(|_| !id.is_empty()) {
+            return Ok(first.clone());
+        }
+        let needs_action = !response_id.is_empty() && teams.answer_needs_action(sender, receiver);
+        let leads = teams.leads_receiver(sender, receiver);
+        let fyi = !expect_reply && response_id.is_empty() && !leads;
+        if response_id.is_empty() {
+            if let Some(held) = state.held_back(sender, receiver, body, !leads && teams.teammates(sender, receiver), now) {
+                return Ok(held);
+            }
+        }
+        let mut events = Vec::new();
+        let (mut reply_to, mut late, mut closing) = (response_id.to_string(), false, false);
+        // ponytail: `_reports` (a member's report re-delivered to a lead that did not act)
+        // is the runner's; its late answer is refused here until that moves.
+        if !reply_to.is_empty() {
+            match state.threads.iter().find(|t| t.response_id == reply_to) {
+                None if state.closed.get(&reply_to).is_some_and(|(s, r, _)| s == receiver && r == sender) => {
+                    events.push(json!({"op": "late", "rid": reply_to}));
+                    reply_to.clear();
+                    late = true;
+                }
+                None => return Err("response_id is not open; reply was not delivered".into()),
+                Some(t) if (sender, receiver) == (t.receiver_conv_id.as_str(), t.sender_conv_id.as_str()) => {
+                    events.push(json!({"op": "close", "rid": reply_to, "unanswered": false, "at": now}));
+                    closing = true;
+                }
+                Some(t) if (sender, receiver) != (t.sender_conv_id.as_str(), t.receiver_conv_id.as_str()) => {
+                    return Err("response_id participants do not match; message was not delivered".into());
+                }
+                Some(_) => {}
+            }
+        }
+        let rid = if !expect_reply {
+            String::new()
+        } else if let Some(open) = state.find_thread(sender, receiver) {
+            open.response_id.clone()
+        } else {
+            let rid = new_id(12);
+            events.push(json!({"op": "open", "rid": rid, "sender": sender, "receiver": receiver, "at": now, "deliver_result": false}));
+            rid
+        };
+        let mut out = json!({"response_id": rid, "closed_thread": closing, "queued_for": receiver});
+        if late {
+            out["note"] = json!("That request had already closed; your answer was delivered as a plain message.");
+        }
+        let id = if id.is_empty() { new_id(12) } else { id.to_string() };
+        let e = Envelope {
+            id,
+            sender_conv_id: sender.into(),
+            receiver_conv_id: receiver.into(),
+            body: body.into(),
+            response_id: if expect_reply { rid } else { reply_to },
+            is_notice: false,
+            enqueued_at: now,
+            is_report: closing && needs_action,
+            fyi,
+        };
+        events.push(json!({"op": "enqueue", "e": e.to_json(), "out": out}));
+        events.push(json!({"op": "sent", "sender": sender, "at": now, "receiver": receiver, "key": text_key(body)}));
+        self.commit(&mut state, events).await?;
+        Ok(out)
+    }
+
+    /// `send_notice`: a note from Ducky itself, never held back.
+    pub async fn notice(&self, sender: &str, receiver: &str, body: &str, now: f64) -> Result<String, String> {
+        let e = Envelope { id: new_id(12), sender_conv_id: sender.into(), receiver_conv_id: receiver.into(), body: body.into(), response_id: String::new(), is_notice: true, enqueued_at: now, is_report: false, fyi: false };
+        let id = e.id.clone();
+        let mut state = self.state.lock().await;
+        self.commit(&mut state, vec![json!({"op": "enqueue", "e": e.to_json(), "out": null})]).await?;
+        Ok(id)
+    }
+
+    /// `open_thread`: idempotent per sender → receiver pair; `response_id` names a new one.
+    pub async fn open_thread(&self, sender: &str, receiver: &str, response_id: &str, deliver_result: bool, now: f64) -> Result<String, String> {
+        let mut state = self.state.lock().await;
+        if let Some(open) = state.find_thread(sender, receiver).cloned() {
+            if deliver_result && !open.deliver_result {
+                self.commit(&mut state, vec![json!({"op": "result", "rid": open.response_id})]).await?;
+            }
+            return Ok(open.response_id);
+        }
+        let rid = if response_id.is_empty() { new_id(12) } else { response_id.to_string() };
+        self.commit(&mut state, vec![json!({"op": "open", "rid": rid, "sender": sender, "receiver": receiver, "at": now, "deliver_result": deliver_result})]).await?;
+        Ok(rid)
+    }
+
+    /// `close_thread`: an unanswered one still takes its late answer, once, for a day.
+    pub async fn close_thread(&self, response_id: &str, unanswered: bool, now: f64) -> Result<Option<Thread>, String> {
+        let mut state = self.state.lock().await;
+        let Some(thread) = state.threads.iter().find(|t| t.response_id == response_id).cloned() else { return Ok(None) };
+        self.commit(&mut state, vec![json!({"op": "close", "rid": response_id, "unanswered": unanswered, "at": now})]).await?;
+        Ok(Some(thread))
+    }
+
+    pub async fn open_threads_for(&self, receiver: &str) -> Vec<Thread> {
+        self.state.lock().await.threads.iter().filter(|t| t.receiver_conv_id == receiver).cloned().collect()
+    }
+
+    /// The receiver's mail not yet acknowledged, oldest first.
+    pub async fn pending(&self, receiver: &str) -> Vec<Envelope> {
+        self.state.lock().await.inbox.get(receiver).cloned().unwrap_or_default()
+    }
+
+    /// The receiver has the mail: it leaves the inbox for the re-readable ring. Unknown
+    /// or already acknowledged ids change nothing.
+    pub async fn ack(&self, receiver: &str, ids: &[String]) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        let known: Vec<&String> = ids.iter().filter(|id| state.inbox.get(receiver).is_some_and(|q| q.iter().any(|e| &e.id == *id))).collect();
+        if known.is_empty() {
+            return Ok(());
+        }
+        let event = json!({"op": "ack", "receiver": receiver, "ids": known});
+        self.commit(&mut state, vec![event]).await
+    }
+
+    /// `read_inbox`: the recent mail, delivered and waiting.
+    pub async fn read_inbox(&self, conv_id: &str) -> Vec<Value> {
+        let state = self.state.lock().await;
+        let ring = state.ring.get(conv_id).into_iter().flatten();
+        let row = |e: &Envelope| json!({"from": e.sender_conv_id, "response_id": e.response_id, "is_notice": e.is_notice, "enqueued_at": e.enqueued_at, "body": e.body, "status": "received"});
+        ring.chain(state.inbox.get(conv_id).into_iter().flatten()).map(row).collect()
+    }
+
+    /// `_fyi_wait`: seconds an inbox of nothing but FYIs still waits for more (0 = now).
+    pub async fn fyi_wait(&self, conv_id: &str, now: f64) -> f64 {
+        let state = self.state.lock().await;
+        let queue = state.inbox.get(conv_id).map(Vec::as_slice).unwrap_or_default();
+        if queue.is_empty() || !queue.iter().all(|e| e.fyi) {
+            return 0.0;
+        }
+        let newest = queue.iter().map(|e| e.enqueued_at).fold(f64::MIN, f64::max);
+        let oldest = queue.iter().map(|e| e.enqueued_at).fold(f64::MAX, f64::min);
+        ((newest + FYI_BUNDLE_S).min(oldest + FYI_MAX_WAIT_S) - now).max(0.0)
+    }
+}
+
+static BROKERS: LazyLock<Mutex<HashMap<PathBuf, Arc<Broker>>>> = LazyLock::new(Default::default);
+
+/// The account's broker, opened once per data folder.
+pub async fn shared(api: &crate::api::Api) -> Result<Arc<Broker>, String> {
+    let dir = api.repos.data_dir().join("a2a");
+    let mut open = BROKERS.lock().await;
+    if let Some(broker) = open.get(&dir) {
+        return Ok(Arc::clone(broker));
+    }
+    let broker = Arc::new(Broker::open(dir.clone()).await?);
+    open.insert(dir, Arc::clone(&broker));
+    Ok(broker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn temp() -> PathBuf {
+        std::env::temp_dir().join(format!("ducky-a2a-{}", crate::api::uuid4()))
+    }
+
+    fn msg<'a>(sender: &'a str, receiver: &'a str, body: &'a str) -> Send<'a> {
+        Send { sender, receiver, body, expect_reply: false, response_id: "", id: "" }
+    }
+
+    #[tokio::test]
+    async fn twenty_agents_and_a_thousand_messages_lose_none_and_repeat_none() {
+        let broker = Arc::new(Broker::open(temp()).await.unwrap());
+        let agents: Vec<String> = (0..20).map(|i| format!("agent-{i}")).collect();
+        let mut tasks = Vec::new();
+        for (i, me) in agents.iter().enumerate() {
+            let (broker, agents, me) = (Arc::clone(&broker), agents.clone(), me.clone());
+            tasks.push(tokio::spawn(async move {
+                let mut got = Vec::new();
+                for k in 0..50 {
+                    let to = &agents[(i + 1 + k % 19) % 20];
+                    let body = format!("{me} message {k}");
+                    let out = broker.send(&Teams::default(), msg(&me, to, &body), 1000.0 + k as f64).await.unwrap();
+                    assert_eq!(out["queued_for"], json!(to));
+                    // Drain while others still send; an ack that races a new message keeps it.
+                    let mine = broker.pending(&me).await;
+                    let ids: Vec<String> = mine.iter().map(|e| e.id.clone()).collect();
+                    broker.ack(&me, &ids).await.unwrap();
+                    got.extend(ids);
+                }
+                (me, got)
+            }));
+        }
+        let mut seen = HashSet::new();
+        let mut total = 0;
+        let mut drained = Vec::new();
+        for task in tasks {
+            drained.push(task.await.unwrap());
+        }
+        for (me, mut got) in drained {
+            let rest: Vec<String> = broker.pending(&me).await.into_iter().map(|e| e.id).collect();
+            broker.ack(&me, &rest).await.unwrap();
+            got.extend(rest);
+            total += got.len();
+            seen.extend(got);
+        }
+        assert_eq!((total, seen.len()), (1000, 1000));
+        for me in &agents {
+            assert!(broker.pending(me).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_unacknowledged_mail_threads_and_ids() {
+        let dir = temp();
+        let broker = Broker::open(dir.clone()).await.unwrap();
+        let teams = Teams::default();
+        for k in 0..10 {
+            broker.send(&teams, msg("a", "b", &format!("note {k}")), 1.0).await.unwrap();
+        }
+        let ask = broker.send(&teams, Send { expect_reply: true, id: "retry-1", ..msg("a", "b", "question?") }, 2.0).await.unwrap();
+        let rid = ask["response_id"].as_str().unwrap().to_string();
+        assert_eq!(rid.len(), 12);
+        let first: Vec<String> = broker.pending("b").await.iter().take(4).map(|e| e.id.clone()).collect();
+        broker.ack("b", &first).await.unwrap();
+        let before = broker.pending("b").await;
+        drop(broker);
+        // A torn last line from a crash mid-write is skipped.
+        append(&dir.join("journal.jsonl"), "{\"op\": \"enq").unwrap();
+
+        let broker = Broker::open(dir.clone()).await.unwrap();
+        assert_eq!(broker.pending("b").await, before);
+        assert_eq!(broker.read_inbox("b").await.len(), 11);
+        // The retry gives the first answer and queues nothing.
+        let again = broker.send(&teams, Send { expect_reply: true, id: "retry-1", ..msg("a", "b", "question?") }, 3.0).await.unwrap();
+        assert_eq!((again, broker.pending("b").await.len()), (ask, 7));
+        // The thread opened before the restart takes its answer and closes.
+        let reply = broker.send(&teams, Send { response_id: &rid, ..msg("b", "a", "answer") }, 4.0).await.unwrap();
+        assert_eq!(reply["closed_thread"], true);
+        assert_eq!(broker.pending("a").await[0].response_id, rid);
+        assert!(broker.open_threads_for("b").await.is_empty());
+        drop(broker);
+        let broker = Broker::open(dir).await.unwrap();
+        assert_eq!(broker.pending("a").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn replies_repeats_and_bursts_are_refused_as_python_does() {
+        let broker = Broker::open(temp()).await.unwrap();
+        let none = Teams::default();
+        let both = Send { expect_reply: true, response_id: "x", ..msg("a", "b", "hi") };
+        assert_eq!(broker.send(&none, both, 0.0).await.unwrap_err(), "pass either expect_reply=true OR response_id (a reply), not both");
+        let unknown = Send { response_id: "nope", ..msg("a", "b", "hi") };
+        assert_eq!(broker.send(&none, unknown, 0.0).await.unwrap_err(), "response_id is not open; reply was not delivered");
+        let rid = broker.send(&none, Send { expect_reply: true, ..msg("a", "b", "q1") }, 0.0).await.unwrap()["response_id"].as_str().unwrap().to_string();
+        // Idempotent per pair.
+        let same = broker.send(&none, Send { expect_reply: true, ..msg("a", "b", "q2") }, 0.0).await.unwrap();
+        assert_eq!(same["response_id"], json!(rid));
+        let stranger = Send { response_id: &rid, ..msg("c", "b", "hi") };
+        assert_eq!(broker.send(&none, stranger, 0.0).await.unwrap_err(), "response_id participants do not match; message was not delivered");
+        // A follow-up the same way keeps it open; the answer closes it.
+        let follow = broker.send(&none, Send { response_id: &rid, ..msg("a", "b", "more") }, 0.0).await.unwrap();
+        assert_eq!(follow["closed_thread"], false);
+        // Closed unanswered: the late answer is delivered once, plainly.
+        broker.close_thread(&rid, true, 10.0).await.unwrap();
+        let late = broker.send(&none, Send { response_id: &rid, ..msg("b", "a", "done") }, 11.0).await.unwrap();
+        assert_eq!(late["note"], "That request had already closed; your answer was delivered as a plain message.");
+        assert_eq!(broker.pending("a").await[0].response_id, "");
+        let twice = Send { response_id: &rid, ..msg("b", "a", "done again") };
+        assert_eq!(broker.send(&none, twice, 12.0).await.unwrap_err(), "response_id is not open; reply was not delivered");
+
+        let repeat = broker.send(&none, msg("a", "b", "  Q1  "), 130.0).await.unwrap();
+        assert_eq!(repeat, json!({"response_id": "", "queued_for": "", "not_sent": "repeat", "note": "Not sent: you sent this to them 2 min ago and it was delivered. Don't send it again; send only what is new."}));
+        assert!(broker.send(&none, msg("a", "b", "q1"), 0.0 + REPEAT_WINDOW_S + 1.0).await.unwrap()["queued_for"] == "b");
+
+        let team = Teams::from_chats(&[json!({"id": "g", "is_group": true, "leader_conv_id": "lead", "group_members": [{"member_conv_id": "m1"}, {"member_conv_id": "m2"}]})]);
+        for k in 0..4 {
+            broker.send(&team, msg("m1", "m2", &format!("step {k}")), 100.0).await.unwrap();
+        }
+        let burst = broker.send(&team, msg("m1", "m2", "step 4"), 101.0).await.unwrap();
+        assert_eq!(burst["not_sent"], "too_many");
+        assert_eq!(burst["note"], "Not sent: you already sent 4 messages in the last 5 minutes. Put this in your final reply instead (your lead reads it), and send teammates only finished results or a real blocker.");
+        for k in 0..6 {
+            broker.send(&team, msg("lead", "m1", &format!("task {k}")), 100.0).await.unwrap();
+        }
+        assert!(broker.pending("m1").await.iter().all(|e| !e.fyi));
+        assert!(broker.pending("m2").await.iter().all(|e| e.fyi));
+    }
+
+    #[tokio::test]
+    async fn fyis_wait_to_be_bundled() {
+        let broker = Broker::open(temp()).await.unwrap();
+        broker.send(&Teams::default(), msg("a", "b", "fyi one"), 0.0).await.unwrap();
+        broker.send(&Teams::default(), msg("a", "b", "fyi two"), 60.0).await.unwrap();
+        assert_eq!(broker.fyi_wait("b", 70.0).await, 80.0);
+        assert_eq!(broker.fyi_wait("b", 400.0).await, 0.0);
+        broker.send(&Teams::default(), Send { expect_reply: true, ..msg("c", "b", "q") }, 70.0).await.unwrap();
+        assert_eq!(broker.fyi_wait("b", 70.0).await, 0.0);
+    }
+
+    #[test]
+    fn similarity_is_difflibs() {
+        assert_eq!(ratio("abcd", "bcde"), 0.75);
+        assert_eq!(ratio("", ""), 1.0);
+        // Under 200 characters nothing is junk; from 200 on, the frequent characters are
+        // (difflib's autojunk), so long near-copies can score low, as in Python.
+        let long = "the quick brown fox jumps over the lazy dog ".repeat(4);
+        assert_eq!(ratio(&long, &long.replacen("lazy", "lazy!", 1)), 352.0 / 353.0);
+        assert_eq!(text_key("  A\n\tB  "), "a b");
+    }
+}
