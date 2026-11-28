@@ -14,6 +14,7 @@ pub mod lane_git;
 pub mod lanes;
 pub mod paths;
 pub mod project_ops;
+pub mod session_files;
 pub mod tick_gate;
 pub mod tool_record;
 pub mod tools;
@@ -141,6 +142,12 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
             None => json!({"ok": false, "error": "no such tool"}),
         },
         "diff" => json!(diff::line_delta_async(text(body, "before"), text(body, "after")).await),
+        // `session_files`: `{messages}` answers each message's stats, the chat's and its files.
+        "session_files" => {
+            let messages = body["messages"].as_array().cloned().unwrap_or_default();
+            let per: Vec<Value> = messages.iter().map(|m| json!(session_files::message_stats(m))).collect();
+            json!({"per": per, "stats": session_files::session_stats(&messages), "files": session_files::session_files(&messages)})
+        }
         // `tool_record`: `{name, args, text, run_id, program}` answers `{command, params, sidecar}` or null.
         "tool_record" => match tool_record::plan(&text(body, "name"), &body["args"], &text(body, "text"), &text(body, "run_id"), &text(body, "program")) {
             Some((command, params, sidecar)) => json!({"command": command, "params": params, "sidecar": sidecar}),
