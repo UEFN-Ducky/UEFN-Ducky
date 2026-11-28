@@ -42,6 +42,8 @@ pub fn table() -> HashMap<&'static str, Run> {
         ("workspace_read_file", (|args, who| Box::pin(core::read::workspace_read_file(args, who))) as Run),
         ("workspace_read_files", |args, who| Box::pin(core::read::workspace_read_files(args, who))),
         ("workspace_git", |args, who| Box::pin(core::git::workspace_git(args, who))),
+        ("workspace_list_dir", |args, who| Box::pin(core::listing::workspace_list_dir(args, who))),
+        ("workspace_file_outline", |args, who| Box::pin(core::listing::workspace_file_outline(args, who))),
     ])
 }
 

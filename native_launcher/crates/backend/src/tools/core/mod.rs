@@ -5,6 +5,7 @@
 //! shapes FastMCP gives a `str` tool and a raised error.
 
 pub mod git;
+pub mod listing;
 pub mod read;
 pub mod spill;
 

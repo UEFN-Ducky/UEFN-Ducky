@@ -178,7 +178,7 @@ pub async fn workspace_read_file(args: Value, identity: Value) -> Value {
 }
 
 /// `_require_file`.
-fn require_file(access: &Access, path: &str) -> Result<PathBuf, String> {
+pub fn require_file(access: &Access, path: &str) -> Result<PathBuf, String> {
     let full = access.resolve(path)?;
     if !full.is_file() {
         return Err(format!("Not a file: {path}. Find it with workspace_find."));

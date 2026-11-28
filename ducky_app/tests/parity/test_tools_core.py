@@ -18,7 +18,7 @@ import pytest
 
 from .test_tools_contract import contract
 
-RUST_TOOLS = ("workspace_read_file", "workspace_read_files", "workspace_git")
+RUST_TOOLS = ("workspace_read_file", "workspace_read_files", "workspace_git", "workspace_list_dir", "workspace_file_outline")
 
 
 @pytest.fixture
@@ -122,6 +122,39 @@ def test_workspace_read_files(project, rust_store, args) -> None:
             Path(json.loads(first_text(theirs))["path"]).read_text(encoding="utf-8")
         return
     assert ours == theirs
+
+
+@pytest.mark.parametrize("args", [
+    {},
+    {"relative_path": "src"},
+    {"path": "src"},
+    {"relative_path": "not/yet"},
+    {"relative_path": "src/a.py"},
+    {"relative_path": "..", "pretty": True},
+], ids=lambda args: json.dumps(args))
+def test_workspace_list_dir(project, rust_store, args) -> None:
+    (project / "Saved").mkdir()
+    (project / "Map.umap").write_bytes(b"\0")
+    same(rust_store, project, "workspace_list_dir", args)
+
+
+OUTLINED = {
+    "src/m.py": "class A:\n    def f(self):\n        pass\n\n\ndef g():\n    return 1\n",
+    "src/m.ts": "export class Box {\n  open(): void {\n    if (x) {\n    }\n  }\n}\nexport const run = async () => 1;\n",
+    "src/m.rs": "pub struct S;\nimpl S {\n    pub fn new() -> Self { S }\n}\nmod tests {}\n",
+    "src/m.verse": "my_device := class(creative_device):\n    OnBegin<override>()<suspends>:void=\n        Print(\"hi\")\n",
+    "src/m.md": "# Title\n\n## Part ##\ntext\n",
+    "src/m.go": "func main() {}\ntype T struct{}\n",
+    "src/m.txt": "plain\n",
+    "src/bin.py": "x = 1\0\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(OUTLINED) + ["src/missing.py"])
+def test_workspace_file_outline(project, rust_store, name) -> None:
+    for rel, text in OUTLINED.items():
+        (project / rel).write_text(text, encoding="utf-8", newline="")
+    same(rust_store, project, "workspace_file_outline", {"path": name})
 
 
 @pytest.fixture
