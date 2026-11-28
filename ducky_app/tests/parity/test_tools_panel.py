@@ -350,6 +350,117 @@ def test_ui_list_targets_answers_with_the_windows_list(project, rust_store) -> N
     assert _reply(worker, got) == targets
 
 
+def _python_asks(monkeypatch, name: str, args: dict[str, Any], answer: dict[str, Any]) -> tuple[Any, list[Any]]:
+    """Python's reply when the windows answer ``answer``, and the (method, params, timeout) it sent."""
+    from backend.tools.panel import panel_ui
+
+    sent: list[Any] = []
+
+    def fake_rpc(method: str, params: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
+        sent.append((method, params, timeout))
+        return dict(answer)
+
+    monkeypatch.setattr(panel_ui, "panel_rpc", fake_rpc)
+    return json.loads(first_text(python_call(name, args))), sent
+
+
+def _rust_asks(rust: Any, name: str, args: dict[str, Any], method: str, key: str, value: Any, answer: dict[str, Any]) -> tuple[Any, Any]:
+    """Rust's reply when the windows answer ``answer``, and the params of the request they got."""
+    worker, got = _in_thread(rust, name, args, "")
+    rid = _request_for(rust, method, key, value)
+    _, page = rust.request("/__panel_events?since=0")
+    params = next(e["params"] for e in page["events"] if e.get("request_id") == rid)
+    _, answered = rust.request("/__rs/ui_rpc/respond", {"request_id": rid, "payload": answer})
+    assert answered == {"ok": True, "result": True}
+    return _reply(worker, got), {k: v for k, v in params.items() if k != "_for_client"}
+
+
+@pytest.mark.parametrize("args,answer", [
+    ({"target": "Save", "role": "button", "within": "workflows.details", "title": "Show-7c1f3-a", "navigate": "workflows",
+      "item_id": " w1 ", "action": "workflows.add_menu", "action_args": {"query": "if"}, "also": ["b", " "], "click": True},
+     {"ok": True, "shown": True, "missing": False}),
+    ({"target": "settings.tab.store", "body": "Show-7c1f3-b install plugins here", "wait": True}, {"shown": False}),
+    ({"target": "x", "title": "Show-7c1f3-c"}, {"ok": False, "shown": False, "note": "route did not open"}),
+])
+def test_ui_show_sends_and_answers_as_python(monkeypatch, project, rust_store, args, answer) -> None:
+    theirs, sent = _python_asks(monkeypatch, "ducky_ui_show", args, answer)
+    [(method, params, timeout)] = sent
+    assert method == "show" and timeout == (900.0 if args.get("wait") else 30.0)
+    ours, got = _rust_asks(rust_store, "ducky_ui_show", args, "show", "title", params["title"], answer)
+    assert got == params and ours == theirs
+
+
+def test_ui_show_steps_send_one_plan(monkeypatch, project, rust_store) -> None:
+    args = {"steps": [{"target": "a", "title": "Step-7c1f3"}, {"target": {"role": "tab", "name": "Store"}, "body": "then here", "click": True}]}
+    theirs, [(_, params, _)] = _python_asks(monkeypatch, "ducky_ui_show", args, {"ok": True, "shown": True})
+    ours, got = _rust_asks(rust_store, "ducky_ui_show", args, "show", "steps", params["steps"], {"ok": True, "shown": True})
+    assert got == params and ours == theirs and ours["steps"] == 2
+
+
+@pytest.mark.parametrize("args", [
+    {}, {"target": "x"}, {"role": "button", "title": "t"}, {"target": "x", "title": "t", "navigate": "nowhere"},
+    {"steps": [{"target": "x"}]}, {"steps": [{"target": "x", "title": "t", "navigate": "nope"}]},
+])
+def test_ui_show_refuses_as_python(project, rust_store, args) -> None:
+    assert rust_call(rust_store, project, "ducky_ui_show", args) == python_call("ducky_ui_show", args)
+
+
+def test_a_show_on_another_window_goes_to_python(rust_store) -> None:
+    for args in ({"window": "uefn", "box": {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}, "title": "t"},
+                 {"steps": [{"box": {"x": 0, "y": 0, "w": 1, "h": 1}, "title": "t"}]}):
+        status, reply = rust_store.request("/__rs/tools/call/ducky_ui_show", {"args": args})
+        assert status == 200 and reply == {"error": "ducky_ui_show is not a Rust tool"}
+
+
+WALK = [{"target": "settings.tab.store", "title": "Walk-7c1f3", "navigate": "settings.store", "item_id": " meshy ", "mode": "CIRCLE"},
+        {"target": {"name": "Install", "nth": 0}, "label": "Press it", "require_click": True, "action": {"id": "store.search", "args": 1}}]
+
+
+@pytest.mark.parametrize("answer", [{"ok": True, "completed": True, "skipped": False}, {"error": "timeout", "timed_out": True}])
+def test_walkthrough_sends_and_answers_as_python(monkeypatch, project, rust_store, answer) -> None:
+    theirs, [(method, params, timeout)] = _python_asks(monkeypatch, "ducky_walkthrough_run", {"steps": WALK}, answer)
+    assert method == "walkthrough_run" and timeout == 300.0
+    ours, got = _rust_asks(rust_store, "ducky_walkthrough_run", {"steps": WALK}, "walkthrough_run", "steps", params["steps"], answer)
+    assert got == params and ours == theirs
+
+
+@pytest.mark.parametrize("steps", [[], [{"title": "no target"}], [{"target": {"nth": 2}}], [{"target": "  "}]])
+def test_walkthrough_refuses_as_python(project, rust_store, steps) -> None:
+    args = {"steps": steps}
+    assert rust_call(rust_store, project, "ducky_walkthrough_run", args) == python_call("ducky_walkthrough_run", args)
+
+
+def _page_port(tmp_path: Any, port: int) -> None:
+    """The page server Rust finds: one below the listener port in ``panel_port.json``."""
+    (tmp_path / "UEFN-Ducky").mkdir(exist_ok=True)
+    (tmp_path / "UEFN-Ducky" / "panel_port.json").write_text(json.dumps({"port": port + 1}), encoding="utf-8")
+
+
+def test_queue_file_pick_goes_to_the_window(tmp_path, fake, project, rust_store) -> None:
+    picked = str(tmp_path / "a.png")
+    queued = {"ok": True, "next_pick": [picked], "expires_in_s": 120}
+    fake.says({"ok": True, "result": queued})
+    _page_port(tmp_path, fake.server.server_address[1])
+    out = json.loads(first_text(rust_call(rust_store, project, "ducky_ui_queue_file_pick", {"paths": [picked]})))
+    assert out == queued
+    assert fake.calls[-1]["path"] == "/__panel_api/queue_file_pick" and fake.calls[-1]["body"] == {"args": [[picked], False]}
+    fake.says({"ok": True, "result": {"ok": False, "error": "pass the files to pick, or cancel=true"}})
+    out = json.loads(first_text(rust_call(rust_store, project, "ducky_ui_queue_file_pick", {})))
+    assert out == {"ok": False, "error": "pass the files to pick, or cancel=true"}
+    assert fake.calls[-1]["body"] == {"args": [[], False]}
+
+
+def test_queue_file_pick_without_a_window_says_so(tmp_path, project, rust_store) -> None:
+    import socket
+
+    with socket.socket() as probe:  # a port nothing listens on
+        probe.bind(("127.0.0.1", 0))
+        closed = probe.getsockname()[1]
+    _page_port(tmp_path, closed)
+    out = json.loads(first_text(rust_call(rust_store, project, "ducky_ui_queue_file_pick", {"cancel": True})))
+    assert out["ok"] is False and out["error"].startswith("Ducky's window did not answer: ")
+
+
 # ---------------------------------------------------------------- tool spills
 
 
