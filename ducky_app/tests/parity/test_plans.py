@@ -75,7 +75,7 @@ _EDITS = [
     ("delete_plan", "other", ""),
 ]
 
-_STAMPS = ("updated_at", "nudged_at", "created_at")
+_STAMPS = ("updated_at", "nudged_at", "created_at", "lane_set_at", "enqueued_at")
 _RANDOM_ID = re.compile(r'"[0-9a-f]{10}(?:[0-9a-f]{2})?"')
 
 
@@ -163,6 +163,56 @@ def test_a_plan_saved_by_one_backend_is_read_and_edited_by_the_other(seeded, pyt
     assert [n["content"] for n in same("get_plan", "lead", "")["plan"]["nodes"][0]["children"]] == ["First", "Second", "Python's"]
     panel_api_plan_progress._cache.clear()
     same("plan_progress", ["lead", "m1"], "")
+
+
+def test_a_finished_section_tells_its_lead_and_hands_over_the_same(seeded, python, rust_store, tmp_path, monkeypatch) -> None:
+    """m1 ticks its last step: the lead hears of it, the section's files move to m2's lane,
+    and a hand-over to a chat in no group becomes a point for the lead."""
+    from backend.agent import a2a_broker as broker
+    from backend.agent.coding_agents import plans
+    from frontend.settings import PanelSettings
+
+    monkeypatch.setattr(broker, "_kick_delivery", lambda conv_id: None)
+    monkeypatch.setattr(broker, "_show_in_group_chat", lambda *a: None)
+    island = tmp_path / "isle"
+    (island / ".ducky" / "swarms" / "x").mkdir(parents=True)
+    (island / ".ducky" / "swarms" / "x" / "swarm.json").write_text(json.dumps({"plan_id": "p1", "waiting": [], "handovers": [
+        {"from_section": "s", "to_section": "t", "paths": ["Content/Shared/**"]},
+        {"from_section": "a1", "to_section": "v", "paths": ["Content/Gone/**"]},  # v's owner is in no group
+    ]}))
+    settings = PanelSettings.load()
+    settings.uefn_project_root = str(island)
+    settings.save()
+    roster = [
+        {"member_conv_id": "lead"},
+        {"member_conv_id": "m1", "write_allowed": ["Content/A/**", "Content/Shared/**"], "lane_set_by": "user"},
+        {"member_conv_id": "m2", "write_allowed": ["Content/B/**"], "lane_set_by": "user"},
+    ]
+    team = [_chat("hub", is_group=True, leader_conv_id="lead", group_members=roster), _chat("m2", parent_conv_id="hub")]
+    plan = {**_PLAN, "nodes": [
+        _PLAN["nodes"][0],
+        {"id": "t", "content": "Next", "status": "pending", "kind": "subplan", "body_markdown": "", "assignee": "m2", "children": [_step("b1", "Then")]},
+        _step("v", "Verify", assignee="other"),
+    ]}
+
+    seen = []
+    for backend in (python, rust_store):
+        for name in ("_inbox", "_ring", "_threads", "_sent_log", "_closed_unanswered", "_held", "_reports"):
+            getattr(broker, name).clear()
+        for doc in team:
+            chats.conv_save(_LIST, dict(doc), messages=None)
+        seeded()
+        repo.plan_put(_LIST, "lead", "project", json.loads(json.dumps(plan)))
+        answer = backend.call("plan_update_node", "m1", "a1", "", "completed", "")
+        plans.drain_after_save()
+        lanes = backend.call("group_get_lanes", "hub")
+        inbox = plain(backend.call("agent_broker_call", "read_inbox", ["lead"]))
+        seen.append(_scrub([answer, _rows(), lanes, inbox]))
+    theirs, ours = seen
+    assert ours == theirs, f"rust {ours} != python {theirs}"
+    points = [n["content"] for n in theirs[1][0][1]["nodes"]]
+    assert "Move lane by hand: Content/Gone/** from m1 to other" in points, points
+    assert theirs[3][1]["result"]["value"], "the lead heard nothing"
 
 
 def test_templates_are_the_same(seeded, python, rust_store) -> None:

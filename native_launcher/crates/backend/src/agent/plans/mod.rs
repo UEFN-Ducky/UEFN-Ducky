@@ -4,6 +4,7 @@
 //! ponytail: `plan_launch` and `plan_set_planned_assignee` seat agents; they stay on
 //! Python until the team broker runs here.
 
+pub mod after;
 pub mod hooks;
 pub mod review;
 pub mod rules;

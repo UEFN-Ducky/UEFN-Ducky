@@ -90,6 +90,42 @@ async fn set_lane(api: &Api, group_id: &str, mid: &str, lane: &Value, set_by: &s
     Ok(json!({"ok": true, "group_members": saved, "warnings": warnings, "lanes": view}))
 }
 
+/// `plan_hooks._move_lane`: `paths` leave the giver's lane and join the receiver's, giver
+/// first so the receiver's wider lane never overlaps it. An unrestricted lane stays so.
+/// ponytail: set as the person (`set_by="user"`), as Python's hook thread has no caller.
+pub(crate) async fn move_lane(api: &Api, giver: &str, receiver: &str, paths: &[String]) -> Result<(), String> {
+    if let Some(given) = lane_of(api, giver).await? {
+        put_lane(api, giver, given.into_iter().filter(|p| !paths.contains(p)).collect()).await?;
+    }
+    if let Some(mut taken) = lane_of(api, receiver).await? {
+        let new: Vec<String> = paths.iter().filter(|p| !taken.contains(p)).cloned().collect();
+        taken.extend(new);
+        put_lane(api, receiver, taken).await?;
+    }
+    Ok(())
+}
+
+/// `_group_of`: the group a member is filed in.
+async fn group_of(api: &Api, conv_id: &str) -> Result<String, String> {
+    let parent = chat(api, conv_id).await.map(|c| field(&c, "parent_conv_id")).unwrap_or_default();
+    if parent.is_empty() { Err(format!("{conv_id} is in no group")) } else { Ok(parent) }
+}
+
+/// `_lane`: the member's lane (None = unrestricted).
+async fn lane_of(api: &Api, conv_id: &str) -> Result<Option<Vec<String>>, String> {
+    let gid = group_of(api, conv_id).await?;
+    let Some(g) = group(api, &gid).await else { return Err("Not a group chat".into()) };
+    let env = env(api).await?;
+    let view = lanes::lane_set_view(&gid, &members(&g, &env.roots));
+    let row = view["lanes"].get(conv_id).ok_or_else(|| format!("{conv_id} is not a member of its group"))?;
+    Ok(row["write_allowed"].as_array().map(|lane| lane.iter().map(pystr).collect()))
+}
+
+async fn put_lane(api: &Api, conv_id: &str, lane: Vec<String>) -> Result<(), String> {
+    let set = set_lane(api, &group_of(api, conv_id).await?, conv_id, &json!(lane), "user", false).await?;
+    if set["ok"] == true { Ok(()) } else { Err(or(text(set.get("error")), "group_set_member_lane failed")) }
+}
+
 /// `group_lane_authorities`: the group's leader, then the leader of each group it is in.
 /// ponytail: climbs group folders only (`hub_chain`); Python also climbs through a plain
 /// folder between two groups. Walk the folders here if teams are ever filed that way.

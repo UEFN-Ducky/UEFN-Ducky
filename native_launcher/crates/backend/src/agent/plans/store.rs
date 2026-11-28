@@ -247,14 +247,21 @@ pub async fn save_plan(api: &Api, plan: Doc, root: &str, caller: &Caller) -> Res
     let was: HashMap<String, String> = flatten(nodes_of(&previous)).into_iter().map(|n| (id(n), status(n))).collect();
     let started = flatten(nodes_of(&after)).into_iter().any(|n| status(n) == "in_progress" && was.get(&id(n)).map(String::as_str) != Some("in_progress"));
     let mut team_reports = if started { Vec::new() } else { previous["team_reports"].as_array().cloned().unwrap_or_default() };
-    team_reports.extend(reports);
+    team_reports.extend(reports.iter().cloned());
     let skip = team_reports.len().saturating_sub(20);
     team_reports.drain(..skip);
     plan.insert("team_reports".into(), Value::Array(team_reports));
-    repo::plan_put(db(api).await?, ONE_LIST_PROJECT.into(), key, "project".into(), Value::Object(plan.clone())).await.map_err(failed)?;
+    repo::plan_put(db(api).await?, ONE_LIST_PROJECT.into(), key.clone(), "project".into(), Value::Object(plan.clone())).await.map_err(failed)?;
+    let points = super::after::after_save(api, &previous, &Value::Object(plan.clone()), &reports).await;
+    if !points.is_empty() {
+        // `_lead_point`: Python adds each with `plans.add_node`; this call holds the plan's lock.
+        if let Some(nodes) = nodes_mut(&mut plan) {
+            nodes.extend(points.iter().filter_map(|(content, body)| super::after::lead_point(content, body)));
+        }
+        plan.insert("updated_at".into(), json!(crate::store::now()));
+        repo::plan_put(db(api).await?, ONE_LIST_PROJECT.into(), key, "project".into(), Value::Object(plan.clone())).await.map_err(failed)?;
+    }
     tell_owners(api, &previous, &Value::Object(plan.clone())).await;
-    // ponytail: `plan_hooks.after_save` (the lead's notice, hand-overs, start-later seats)
-    // goes out through the team broker; until it does, the reports wait on the plan.
     Ok(plan)
 }
 
