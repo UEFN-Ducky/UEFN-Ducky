@@ -52,6 +52,55 @@ pub async fn start(api: &Arc<Api>, python: PathBuf, app_dir: PathBuf) {
     }
 }
 
+/// One account change for the plugin hosts: `(before, after)` account keys.
+type Change = (String, String);
+
+/// The changes, told to every host in the order they happened, each under
+/// [`LISTENER_LIMIT`], off the caller: a listener that fails or hangs never holds a sign-in.
+pub struct AccountQueue {
+    tell: tokio::sync::mpsc::UnboundedSender<Change>,
+}
+
+impl AccountQueue {
+    pub fn new<F, Fut>(limit: Duration, deliver: F) -> AccountQueue
+    where
+        F: Fn(Change) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let (tell, mut changes) = tokio::sync::mpsc::unbounded_channel::<Change>();
+        tokio::spawn(async move {
+            while let Some(change) = changes.recv().await {
+                let _ = tokio::time::timeout(limit, deliver(change)).await;
+            }
+        });
+        AccountQueue { tell }
+    }
+
+    pub fn tell(&self, before: &str, after: &str) {
+        let _ = self.tell.send((before.to_string(), after.to_string()));
+    }
+}
+
+static ACCOUNT: OnceLock<AccountQueue> = OnceLock::new();
+
+/// `_note_login_change`'s plugin part, from `api/account.rs`: on a sign-in, sign-out,
+/// expiry or unpair (`before != after`), and on Account → Refresh (the same key twice:
+/// "this account, ask again"). Each host's listeners hear it, its scope claims are
+/// dropped and, on a switch, its spaces switch account (`sidecar.py::_account_changed`).
+pub fn account_changed(before: &str, after: &str) {
+    if pool().is_none() {
+        return; // no host yet: it reads the account itself when it starts
+    }
+    let queue = ACCOUNT.get_or_init(|| {
+        AccountQueue::new(LISTENER_LIMIT * 2, |(before, after): Change| async move {
+            if let Some(pool) = pool() {
+                pool.broadcast("account_changed", json!({"before": before, "after": after}), LISTENER_LIMIT).await;
+            }
+        })
+    });
+    queue.tell(before, after);
+}
+
 /// `json.dumps(reply, ensure_ascii=False, separators=(",", ":"), sort_keys=True)`
 /// (`reply_etag.encode_reply`).
 pub fn encode_reply(reply: &Value) -> String {
@@ -165,6 +214,26 @@ pub fn routes(api: Arc<Api>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn account_changes_arrive_in_order_and_a_hung_listener_is_left_behind() {
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&heard);
+        let queue = AccountQueue::new(Duration::from_millis(100), move |(before, after): Change| {
+            let log = Arc::clone(&log);
+            async move {
+                if after == "hang" {
+                    std::future::pending::<()>().await;
+                }
+                log.lock().unwrap().push(format!("{before}>{after}"));
+            }
+        });
+        for (before, after) in [("", "a"), ("a", "a"), ("a", "hang"), ("hang", "")] {
+            queue.tell(before, after); // returns at once: the sign-in never waits
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(*heard.lock().unwrap(), vec![">a", "a>a", "hang>"]);
+    }
 
     #[test]
     fn the_etag_is_pythons() {
