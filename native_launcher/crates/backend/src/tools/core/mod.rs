@@ -12,6 +12,7 @@ pub mod listener;
 pub mod listing;
 pub mod read;
 pub mod search;
+pub mod self_care;
 pub mod spill;
 
 use std::path::{Path, PathBuf};

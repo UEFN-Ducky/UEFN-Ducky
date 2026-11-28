@@ -21,7 +21,8 @@ from .test_tools_contract import contract
 RUST_TOOLS = ("workspace_read_file", "workspace_read_files", "workspace_git", "workspace_list_dir", "workspace_file_outline",
               "workspace_search", "workspace_find", "workspace_tree", "workspace_write_file", "workspace_edit_file",
               "workspace_multi_edit", "workspace_replace_lines", "changeset_list", "changeset_contents", "changeset_archive",
-              "uefn_editor_python_hints", "ping", "get_log", "get_editor_log")
+              "uefn_editor_python_hints", "ping", "get_log", "get_editor_log",
+              "ducky_health", "ducky_self_care")
 
 
 @pytest.fixture
@@ -358,6 +359,11 @@ def test_changesets_read_and_archive_an_agent_run(project, rust_store) -> None:
 @pytest.mark.parametrize("args", [{}, {"topic": "all"}, {"topic": " PCG "}, {"topic": ""}, {"topic": "  "}, {"topic": "widgets"}, {"topic": "nope"}])
 def test_editor_python_hints(project, rust_store, args) -> None:
     assert rust_call(rust_store, project, "uefn_editor_python_hints", args) == python_call("uefn_editor_python_hints", args)
+
+
+def test_ducky_health_runs_in_the_app_or_passes_through(project, rust_store) -> None:
+    reply = _as(rust_store, project, "ducky_health", {})
+    assert reply == {"error": "ducky_health is not a Rust tool"} or "findings" in reply, reply
 
 
 def test_changeset_calls_needing_nested_groups_pass_through(project, rust_store) -> None:
