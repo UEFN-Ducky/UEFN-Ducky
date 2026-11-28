@@ -1,0 +1,442 @@
+//! The plan step tools an agent calls (`ducky_panel_plans.py`): read its plan, and add,
+//! update, delete or move steps, on `agent::plans` (its `save_plan` runs `after_save`).
+//!
+//! ponytail: review advice (files near their size cap, `Read first:` memory names) is off,
+//! as in `agent::plans` (`NoAdvice`). A completed tick from a group member goes to Python
+//! for P2's tick gate (`tick_gate.check_tick`, the lane's plugin lint): [`runs_here`].
+//! The window's active chat (`get_active_conv_id`) is not a caller here: a call names its
+//! chat or carries its identity.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde_json::{json, Map, Value};
+
+use crate::agent::plans::review::{with_plan_review, NoAdvice};
+use crate::agent::plans::rules::{self, Actor, NodeEdit};
+use crate::agent::plans::tree::{self, s, Doc};
+use crate::agent::plans::{store, team, ticks};
+use crate::api::Api;
+use crate::store::pyjson::{repr, truthy};
+use crate::tools::core::{arg_bool, arg_int, arg_str, text, tool_json};
+use crate::tools::Run;
+
+const NOTES_IN_REPLY: usize = 240;
+
+/// The tools here, in `tools::table()`'s shape.
+pub fn tools() -> HashMap<&'static str, Run> {
+    HashMap::from([
+        ("ducky_get_plan", (|args, who| Box::pin(ducky_get_plan(args, who))) as Run),
+        ("ducky_plan_add_node", |args, who| Box::pin(ducky_plan_add_node(args, who))),
+        ("ducky_plan_update_node", |args, who| Box::pin(ducky_plan_update_node(args, who))),
+        ("ducky_plan_delete_node", |args, who| Box::pin(ducky_plan_delete_node(args, who))),
+        ("ducky_plan_move_node", |args, who| Box::pin(ducky_plan_move_node(args, who))),
+    ])
+}
+
+/// False for a call Python still answers: a group member completing a step (its tick gate).
+pub fn runs_here(name: &str, args: &Value, who: &Value) -> bool {
+    !(name == "ducky_plan_update_node" && arg_str(args, "status") == "completed" && !s(&who["group_id"]).trim().is_empty())
+}
+
+fn reply(args: &Value, out: &Value) -> Value {
+    text(tool_json(out, arg_bool(args, "pretty")))
+}
+
+fn app() -> Result<&'static std::sync::Arc<Api>, Value> {
+    crate::bridge::island_host::app().ok_or_else(|| json!({"ok": false, "error": "plans unavailable: this is not the app process"}))
+}
+
+/// `_resolve_plan_chat_id`: the chat named, else the calling chat, else `DUCKY_CONV_ID`.
+fn plan_chat(args: &Value, who: &Value) -> String {
+    let named = arg_str(args, "chat_id").trim().to_string();
+    if !named.is_empty() {
+        return named;
+    }
+    let bound = s(&who["conv_id"]).trim().to_string();
+    if !bound.is_empty() {
+        return bound;
+    }
+    std::env::var("DUCKY_CONV_ID").map(|v| v.trim().to_string()).unwrap_or_default()
+}
+
+/// The chat whose turn runs the call (`resolve_context().conv_id`).
+fn context(who: &Value) -> String {
+    s(&who["conv_id"]).trim().to_string()
+}
+
+/// `_project_root`: the selected project in Settings.
+async fn project_root(api: &Api) -> String {
+    match crate::api::settings::load(api).await {
+        Ok(settings) => s(settings.get("uefn_project_root")).trim().to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+/// A string argument that was sent (None when missing or null).
+fn sent(args: &Value, name: &str) -> Option<String> {
+    args.get(name).filter(|v| !v.is_null()).map(s)
+}
+
+/// `x if x else None`.
+fn given(args: &Value, name: &str) -> Option<String> {
+    Some(arg_str(args, name)).filter(|v| !v.is_empty())
+}
+
+fn template_id(args: &Value) -> String {
+    arg_str(args, "template_id").trim().to_string()
+}
+
+fn is_template(plan: &Value) -> bool {
+    plan["kind"] == "template"
+}
+
+/// `_other_root_with_plan`: another known project where `cid` has a plan ('' when none).
+async fn other_root_with_plan(api: &Api, cid: &str, root: &str) -> String {
+    let here = norm(root);
+    for other in crate::bridge::deploy::known_roots(api).await {
+        if other.is_empty() || norm(&other) == here {
+            continue;
+        }
+        if matches!(team::load_plan_view(api, cid, &other).await, Ok(Some(_))) {
+            return other;
+        }
+    }
+    String::new()
+}
+
+fn norm(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let full = std::path::absolute(Path::new(path)).unwrap_or_else(|_| path.into()).display().to_string();
+    if cfg!(windows) { full.replace('/', "\\").to_lowercase() } else { full }
+}
+
+/// The caller's own next step on a plan reply (`attach_next_tick`).
+async fn with_tick(api: &Api, payload: Value, plan: &Value, caller: &str) -> Value {
+    let ids = team::chat_and_group_ids(api, caller).await;
+    ticks::attach_next_tick(payload, plan, caller, &ids)
+}
+
+fn head(plan: &Value, keys: &[&str], only_set: bool) -> Value {
+    let mut out = Map::new();
+    for key in keys {
+        let value = plan.get(*key).cloned().unwrap_or(Value::Null);
+        if !only_set || truthy(&value) {
+            out.insert((*key).into(), value);
+        }
+    }
+    Value::Object(out)
+}
+
+/// `_outline_rows`: `{n, id, content, status, owner?}` in tree order.
+fn outline_rows(plan: &Value) -> Value {
+    let rows = tree::outline_numbers(tree::nodes_of(plan)).into_iter().map(|(n, node)| {
+        let mut row = json!({"n": n, "id": node["id"], "content": node["content"], "status": node["status"]});
+        if truthy(&node["assignee"]) {
+            row["owner"] = node["assignee"].clone();
+        }
+        row
+    });
+    Value::Array(rows.collect())
+}
+
+/// `_find_section`: by id, outline number, exact title, or the start of exactly one title.
+fn find_section<'a>(pairs: &[(String, &'a Value)], want: &str) -> Option<(String, &'a Value)> {
+    if let Some((label, node)) = pairs.iter().find(|(_, n)| n.get("id").is_some_and(|i| i == want)) {
+        return Some((label.clone(), *node));
+    }
+    let numbered = want.trim_end_matches('.');
+    if let Some((label, node)) = pairs.iter().find(|(label, _)| label == numbered) {
+        return Some((label.clone(), *node));
+    }
+    let low = want.to_lowercase();
+    let title = |n: &Value| s(&n["content"]).trim().to_lowercase();
+    let titled: Vec<_> = pairs.iter().filter(|(_, n)| title(n) == low).collect();
+    if titled.len() == 1 {
+        return Some((titled[0].0.clone(), titled[0].1));
+    }
+    let starts: Vec<_> = pairs.iter().filter(|(_, n)| title(n).starts_with(&low)).collect();
+    (starts.len() == 1 && titled.is_empty()).then(|| (starts[0].0.clone(), starts[0].1))
+}
+
+/// `_plan_edit_result`: the changed step (notes cut) and the progress, never the whole plan.
+fn edit_result(plan: &Value, node: Option<&Value>) -> Value {
+    let mut slim = node.and_then(Value::as_object).cloned().unwrap_or_default();
+    slim.shift_remove("children");
+    let notes = slim.get("body_markdown").map(s).unwrap_or_default();
+    if notes.chars().count() > NOTES_IN_REPLY {
+        slim.insert("body_markdown".into(), json!(format!("{}… (ducky_get_plan(section=…) has the rest)", tree::cut(&notes, NOTES_IN_REPLY))));
+    }
+    json!({
+        "ok": true,
+        "plan": head(plan, &["id", "chat_id", "title", "status", "kind"], false),
+        "node": slim,
+        "progress": if is_template(plan) { Value::Null } else { tree::progress(plan) },
+    })
+}
+
+fn find<'a>(plan: &'a Value, node_id: &str) -> Option<&'a Value> {
+    tree::flatten(tree::nodes_of(plan)).into_iter().find(|n| n.get("id").is_some_and(|i| i == node_id))
+}
+
+/// `_sections_closed_by`: the finished sections above `node_id`, innermost first.
+fn sections_closed_by<'a>(plan: &'a Value, node_id: &str) -> Vec<&'a Value> {
+    let trail = tree::path_to(tree::nodes_of(plan), node_id);
+    let above = &trail[..trail.len().saturating_sub(1)];
+    above.iter().rev().copied().filter(|n| n["status"] == "completed").collect()
+}
+
+/// The saved plan pushed to the windows (not a template), its reply ticked for the caller.
+async fn finish(api: &Api, plan: Doc, payload: impl FnOnce(&Value) -> Value, caller: &str) -> Value {
+    let doc = Value::Object(plan);
+    if !is_template(&doc) {
+        store::push_plan_updated(api, doc.as_object().expect("a plan is an object"));
+    }
+    let out = payload(&doc);
+    with_tick(api, out, if is_template(&doc) { &Value::Null } else { &doc }, caller).await
+}
+
+/// A check passed this turn (`has_evidence`). ponytail: the offline Verse scan never counts
+/// here (`verse_build_available` is taken as true), so a Verify tick may get the note.
+async fn ran_a_check(who: &Value) -> bool {
+    let scope = (context(who), s(&who["run_id"]).trim().to_string());
+    !scope.0.is_empty() && crate::agent::turn::evidence::has_evidence(&crate::app_data_dir(), &scope, async { true }).await
+}
+
+async fn ducky_get_plan(args: Value, who: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let cid = plan_chat(&args, &who);
+    if cid.is_empty() {
+        return reply(&args, &json!({"ok": false, "error": "chat_id required (no active conversation)"}));
+    }
+    let root = project_root(api).await;
+    let mut plan = match team::load_plan_view(api, &cid, &root).await {
+        Ok(plan) => plan,
+        Err(err) => return reply(&args, &json!({"ok": false, "plan": null, "error": err})),
+    };
+    if plan.is_none() {
+        let other = other_root_with_plan(api, &cid, &root).await;
+        if !other.is_empty() {
+            plan = team::load_plan_view(api, &cid, &other).await.ok().flatten();
+        }
+    }
+    let Some(plan) = plan.filter(truthy) else {
+        return reply(&args, &json!({"ok": true, "plan": null, "progress": tree::progress(&Value::Null), "outline": []}));
+    };
+    let top = head(&plan, &["id", "chat_id", "title", "status", "kind", "assigned_from"], true);
+    let want = arg_str(&args, "section").trim().to_string();
+    if !want.is_empty() {
+        let pairs = tree::outline_numbers(tree::nodes_of(&plan));
+        let Some((label, found)) = find_section(&pairs, &want) else {
+            let error = format!("no step {} in this plan: pass a step's id or its n from outline", repr(&json!(want)));
+            return reply(&args, &json!({"ok": false, "plan": top, "error": error, "outline": outline_rows(&plan)}));
+        };
+        let payload = json!({"ok": true, "plan": top, "n": label, "section": found, "progress": tree::progress(&json!({"nodes": [found]}))});
+        return reply(&args, &with_tick(api, payload, &plan, &cid).await);
+    }
+    let payload = if arg_bool(&args, "outline") {
+        json!({"ok": true, "plan": top, "progress": tree::progress(&plan), "outline": outline_rows(&plan)})
+    } else {
+        json!({"ok": true, "plan": plan, "progress": tree::progress(&plan), "outline": tree::outline(tree::nodes_of(&plan), true)})
+    };
+    reply(&args, &with_tick(api, payload, &plan, &cid).await)
+}
+
+async fn ducky_plan_add_node(args: Value, who: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let tid = template_id(&args);
+    let cid = if tid.is_empty() { plan_chat(&args, &who) } else { String::new() };
+    let root = if tid.is_empty() { project_root(api).await } else { String::new() };
+    let content = arg_str(&args, "content");
+    let raw = json!({"id": tree::new_id(10), "content": content, "status": "pending", "kind": arg_str(&args, "kind"), "body_markdown": arg_str(&args, "body_markdown"), "children": [], "assignee": arg_str(&args, "assignee")});
+    let Some(node) = tree::normalize_node(&raw, None) else { return reply(&args, &json!({"ok": false, "error": "content required"})) };
+    let index = arg_int(&args, "index").unwrap_or(-1);
+    let index = (index >= 0 && args.get("index").is_some_and(|v| !v.is_null())).then_some(index);
+    let after = args.get("after").filter(|v| !v.is_null()).cloned();
+    let parent = arg_str(&args, "parent_id");
+    let (ctx, root2, parent2) = (context(&who), root.clone(), parent.clone());
+    let added = store::edit_step(api, &cid, &parent, &tid, &root, move |mut doc: Doc, actor: Actor| async move {
+        let mut node = node;
+        node["body_markdown"] = json!(store::cap_notes(api, &doc, &tree::id(&node), &s(&node["body_markdown"]), &root2).await?);
+        let actor = Actor { context: ctx, ..actor };
+        rules::add_node(&mut doc, node, &parent2, index, after.as_ref(), &actor, crate::store::now())?;
+        Ok(doc)
+    })
+    .await;
+    let plan = match added {
+        Ok(plan) => plan,
+        Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
+    };
+    let out = finish(api, plan, |plan| {
+        let added = tree::flatten(tree::nodes_of(plan)).into_iter().rev().find(|n| n["content"] == json!(content));
+        with_plan_review(edit_result(plan, added), plan, &NoAdvice)
+    }, &cid)
+    .await;
+    reply(&args, &out)
+}
+
+/// One `update_node` on the plan under `root`.
+async fn update_in(api: &'static Api, args: &Value, who: &Value, cid: &str, tid: &str, root: &str) -> Result<Doc, String> {
+    let node_id = arg_str(args, "node_id");
+    let edit = NodeEdit {
+        content: given(args, "content"),
+        status: given(args, "status"),
+        kind: given(args, "kind"),
+        body_markdown: given(args, "body_markdown"),
+        assignee: sent(args, "assignee"),
+        after: args.get("after").filter(|v| !v.is_null()).cloned(),
+        planned_assignee: sent(args, "planned_assignee"),
+    };
+    let ctx = context(who);
+    let checked = edit.status.as_deref() == Some("completed") && ran_a_check(who).await;
+    let ctx_ids = if ctx.is_empty() { Vec::new() } else { team::chat_and_group_ids(api, &ctx).await };
+    let (root2, id2, cid2) = (root.to_string(), node_id.clone(), cid.to_string());
+    store::edit_step(api, cid, &node_id, tid, root, move |mut doc: Doc, actor: Actor| async move {
+        let mut edit = edit;
+        let plan = Value::Object(doc.clone());
+        if tree::index_path(tree::nodes_of(&plan), &id2).is_none() {
+            return Err("node not found".to_string());
+        }
+        if let Some(body) = edit.body_markdown.take() {
+            edit.body_markdown = Some(store::cap_notes(api, &doc, &id2, &body, &root2).await?);
+        }
+        // `has_evidence(chat_id)` holds for the calling chat only; an owner ticks with its own.
+        let owners = tree::owners_of(tree::nodes_of(&plan), &id2);
+        let owner_evidence = checked && owners.iter().any(|o| ctx_ids.contains(o));
+        let actor = Actor { evidence: checked && cid2 == ctx, context: ctx, ..actor };
+        rules::update_node(&mut doc, &id2, &edit, &actor, owner_evidence, crate::store::now())?;
+        Ok(doc)
+    })
+    .await
+}
+
+async fn ducky_plan_update_node(args: Value, who: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let tid = template_id(&args);
+    let cid = if tid.is_empty() { plan_chat(&args, &who) } else { String::new() };
+    let root = if tid.is_empty() { project_root(api).await } else { String::new() };
+    let mut updated = update_in(api, &args, &who, &cid, &tid, &root).await;
+    if let Err(err) = &updated {
+        // The team's plan may live under another project root.
+        if tid.is_empty() && err.contains("not found") {
+            let other = other_root_with_plan(api, &cid, &root).await;
+            if !other.is_empty() {
+                updated = update_in(api, &args, &who, &cid, &tid, &other).await;
+            }
+        }
+    }
+    let plan = match updated {
+        Ok(plan) => plan,
+        Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
+    };
+    let node_id = arg_str(&args, "node_id");
+    let status = arg_str(&args, "status");
+    let reviewed = given(&args, "content").is_some() || given(&args, "kind").is_some() || sent(&args, "after").is_some() || sent(&args, "assignee").is_some();
+    let out = finish(api, plan, |plan| {
+        let mut result = edit_result(plan, find(plan, &node_id));
+        if reviewed {
+            result = with_plan_review(result, plan, &NoAdvice);
+        }
+        let closed = if status == "completed" || status == "cancelled" { sections_closed_by(plan, &node_id) } else { Vec::new() };
+        if !closed.is_empty() {
+            // Members then tried to tick or annotate their finished section and were refused.
+            let names: Vec<String> = closed.iter().map(|n| format!("{} ({})", crate::store::pyjson::pystr(&n["content"]), crate::store::pyjson::pystr(&n["id"]))).collect();
+            result["sections_completed"] = Value::Array(closed.iter().map(|n| n["id"].clone()).collect());
+            result["note"] = json!(format!("{} completed itself with this step. The note on this step is its record: do not tick or annotate the section.", names.join(", ")));
+        }
+        result
+    }, &cid)
+    .await;
+    reply(&args, &out)
+}
+
+async fn ducky_plan_delete_node(args: Value, who: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let tid = template_id(&args);
+    let cid = if tid.is_empty() { plan_chat(&args, &who) } else { String::new() };
+    let root = if tid.is_empty() { project_root(api).await } else { String::new() };
+    let node_id = arg_str(&args, "node_id");
+    let id2 = node_id.clone();
+    let deleted = store::edit_step(api, &cid, &node_id, &tid, &root, move |mut doc: Doc, actor: Actor| async move {
+        rules::delete_node(&mut doc, &id2, &actor)?;
+        Ok(doc)
+    })
+    .await;
+    let out = match deleted {
+        Ok(plan) => finish(api, plan, |plan| edit_result(plan, Some(&json!({"id": node_id, "deleted": true}))), &cid).await,
+        Err(err) => json!({"ok": false, "error": err}),
+    };
+    reply(&args, &out)
+}
+
+async fn ducky_plan_move_node(args: Value, who: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let tid = template_id(&args);
+    let cid = if tid.is_empty() { plan_chat(&args, &who) } else { String::new() };
+    let root = if tid.is_empty() { project_root(api).await } else { String::new() };
+    let node_id = arg_str(&args, "node_id");
+    let index = match arg_int(&args, "index") {
+        Ok(index) => index,
+        Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
+    };
+    let (id2, parent) = (node_id.clone(), arg_str(&args, "parent_id"));
+    let moved = store::edit_step(api, &cid, &node_id, &tid, &root, move |mut doc: Doc, actor: Actor| async move {
+        rules::move_node(&mut doc, &id2, &parent, index, &actor)?;
+        Ok(doc)
+    })
+    .await;
+    let out = match moved {
+        Ok(plan) => finish(api, plan, |plan| edit_result(plan, find(plan, &node_id)), &cid).await,
+        Err(err) => json!({"ok": false, "error": err}),
+    };
+    reply(&args, &out)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_section_is_found_by_id_number_or_one_title() {
+        let plan = json!({"nodes": [
+            {"id": "a1", "content": "Build the thing", "children": [{"id": "b1", "content": "Build tests", "children": []}]},
+            {"id": "c1", "content": "Ship", "children": []},
+        ]});
+        let pairs = super::tree::outline_numbers(super::tree::nodes_of(&plan));
+        assert_eq!(super::find_section(&pairs, "b1").map(|(n, _)| n), Some("1.1".into()));
+        assert_eq!(super::find_section(&pairs, "2.").map(|(n, _)| n), Some("2".into()));
+        assert_eq!(super::find_section(&pairs, "ship").map(|(n, _)| n), Some("2".into()));
+        assert!(super::find_section(&pairs, "build").is_none()); // two titles start so
+        assert_eq!(super::find_section(&pairs, "build t").map(|(n, _)| n), Some("1.1".into()));
+    }
+
+    #[test]
+    fn an_edit_reply_cuts_long_notes_and_names_closed_sections() {
+        let plan = json!({"id": "p", "chat_id": "c", "title": "T", "status": "open", "kind": "project", "nodes": [
+            {"id": "s1", "content": "Sec", "status": "completed", "children": [{"id": "x", "content": "X", "status": "completed", "body_markdown": "n".repeat(300), "children": []}]},
+        ]});
+        let out = super::edit_result(&plan, super::find(&plan, "x"));
+        assert!(out["node"]["body_markdown"].as_str().unwrap().ends_with("… (ducky_get_plan(section=…) has the rest)"));
+        assert!(out["node"].get("children").is_none());
+        assert_eq!(super::sections_closed_by(&plan, "x").len(), 1);
+        assert!(!super::runs_here("ducky_plan_update_node", &json!({"status": "completed"}), &json!({"group_id": "g"})));
+        assert!(super::runs_here("ducky_plan_update_node", &json!({"status": "completed"}), &json!({})));
+    }
+}

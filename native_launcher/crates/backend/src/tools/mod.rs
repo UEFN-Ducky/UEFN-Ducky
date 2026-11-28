@@ -78,6 +78,8 @@ pub fn table() -> HashMap<&'static str, Run> {
     table.extend(crate::terminals::tools::tools());
     // Its run, refused while a release workflow holds a release script's plugin.
     table.insert("ducky_terminal_run", |args, who| Box::pin(panel::release::ducky_terminal_run(args, who)));
+    // ducky_get_plan and the plan step tools.
+    table.extend(panel::plans::tools());
     // Joined once Integration declares their modules in lib.rs:
     //   web tools:                       table.extend(crate::tools_web::table());
     //   UEFN, world, VFX, listener tools: table.extend(crate::tools_uefn::table());
@@ -109,7 +111,8 @@ pub fn run(name: &str, args: &Value, identity: &Value) -> Option<Called> {
     let here = core::self_care::runs_here(name)
         && core::window::runs_here(name)
         && core::code::runs_here(name)
-        && crate::skills::tools::runs_here(name, &args);
+        && crate::skills::tools::runs_here(name, &args)
+        && panel::plans::runs_here(name, &args, identity);
     if !here {
         return None;
     }
