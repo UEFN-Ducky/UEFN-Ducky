@@ -1,0 +1,239 @@
+//! Core tools (`backend/tools/core/`): file reads and read-only git so far.
+//!
+//! What every one shares: the caller's [`Access`] (its project, the person's other
+//! projects and the AI ignore rules, resolved by R3's `files` code), and the result
+//! shapes FastMCP gives a `str` tool and a raised error.
+
+pub mod git;
+pub mod read;
+pub mod spill;
+
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use serde_json::{json, Map, Value};
+
+use crate::api::project_paths::{documents_dir, Known};
+use crate::files::ignore::IgnorePolicy;
+use crate::files::paths::real_path;
+use crate::files::writer::Writer;
+use crate::store::http::Repos;
+use crate::store::projects;
+use crate::store::pyjson::{pystr, truthy};
+
+/// The store this process's tools read settings and projects from.
+static REPOS: LazyLock<Repos> = LazyLock::new(|| Repos::new(crate::app_data_dir()));
+
+/// A `str` tool's answer.
+pub fn text(text: impl Into<String>) -> Value {
+    json!({"content": [{"type": "text", "text": text.into()}], "isError": false})
+}
+
+/// A tool that raised: FastMCP's `ToolError` text, which the server sends as an error result.
+pub fn error(tool: &str, message: impl std::fmt::Display) -> Value {
+    json!({"content": [{"type": "text", "text": format!("Error executing tool {tool}: {message}")}], "isError": true})
+}
+
+/// One tool's answer from its work: text, or the error it raised.
+pub fn answer(tool: &str, out: Result<String, String>) -> Value {
+    match out {
+        Ok(out) => text(out),
+        Err(message) => error(tool, message),
+    }
+}
+
+/// `tool_json`: `json.dumps(obj, separators=(",", ":"), ensure_ascii=False, indent=2 if pretty)`.
+pub fn tool_json(value: &Value, pretty: bool) -> String {
+    if !pretty {
+        return value.to_string();
+    }
+    let mut out = Vec::new();
+    let mut ser = serde_json::Serializer::with_formatter(&mut out, PyIndent(serde_json::ser::PrettyFormatter::with_indent(b"  ")));
+    serde::Serialize::serialize(value, &mut ser).expect("a JSON value serializes");
+    String::from_utf8(out).expect("serde_json writes UTF-8")
+}
+
+/// Python's indent with `separators=(",", ":")`: no space after a key's colon.
+struct PyIndent<'a>(serde_json::ser::PrettyFormatter<'a>);
+
+impl serde_json::ser::Formatter for PyIndent<'_> {
+    fn begin_array<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        self.0.begin_array(w)
+    }
+    fn end_array<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        self.0.end_array(w)
+    }
+    fn begin_array_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+        self.0.begin_array_value(w, first)
+    }
+    fn end_array_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        self.0.end_array_value(w)
+    }
+    fn begin_object<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        self.0.begin_object(w)
+    }
+    fn end_object<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        self.0.end_object(w)
+    }
+    fn begin_object_key<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+        self.0.begin_object_key(w, first)
+    }
+    fn begin_object_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        w.write_all(b":")
+    }
+    fn end_object_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        self.0.end_object_value(w)
+    }
+}
+
+/// `str(args.get(name) or "")`.
+pub fn arg_str(args: &Value, name: &str) -> String {
+    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
+}
+
+/// An `int` argument as pydantic takes it: a number, a bool, or a number's text.
+pub fn arg_int(args: &Value, name: &str) -> Result<i64, String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Bool(b)) => Ok(*b as i64),
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64)).ok_or_else(|| format!("{name}: not an integer")),
+        Some(Value::String(s)) => s.trim().parse().map_err(|_| format!("{name}: not an integer")),
+        Some(_) => Err(format!("{name}: not an integer")),
+    }
+}
+
+/// A `bool` argument as pydantic takes it.
+pub fn arg_bool(args: &Value, name: &str) -> bool {
+    match args.get(name) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(s)) => matches!(s.trim().to_lowercase().as_str(), "true" | "1" | "yes" | "on" | "y" | "t"),
+        _ => false,
+    }
+}
+
+/// What a caller's file tools reach (`bridge.client.workspace_roots` + `known_project_roots`
+/// + `ai_ignore.current_policy`), resolved through R3's write pipeline rules.
+pub struct Access {
+    pub writer: Writer,
+}
+
+/// `workspace_roots`: the identity's workspace folders, then its project root, then the
+/// panel's open project.
+fn workspace_roots(identity: &Value, settings: &Map<String, Value>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(Value::Array(folders)) = identity["workspace_folders"].as_str().and_then(|raw| serde_json::from_str(raw).ok()) {
+        roots.extend(folders.iter().filter(|f| truthy(f)).map(|f| real_path(Path::new(&pystr(f)))));
+    }
+    if let Some(root) = identity["project_root"].as_str().map(str::trim).filter(|r| !r.is_empty()) {
+        roots.push(real_path(Path::new(root)));
+    }
+    if roots.is_empty() {
+        let panel = settings.get("uefn_project_root").map(pystr).unwrap_or_default();
+        if !panel.trim().is_empty() {
+            roots.push(real_path(Path::new(panel.trim())));
+        }
+    }
+    let mut unique = Vec::new();
+    for root in roots {
+        if !unique.contains(&root) {
+            unique.push(root);
+        }
+    }
+    unique
+}
+
+impl Access {
+    /// The caller's access, or the error every file tool answers when the rules can't be
+    /// read (the ignore rules fail closed).
+    pub async fn of(identity: &Value) -> Result<Access, String> {
+        let failed = |err: crate::store::Error| format!("AI file protection is unavailable: {err}");
+        let settings = REPOS.settings().await.map_err(failed)?.load_fields().await.map_err(failed)?;
+        let store = REPOS.store().await.map_err(failed)?;
+        let opened = projects::opened_rows(store).await.map_err(failed)?.into_iter().map(|(path, _)| path).collect();
+        let removed = projects::removed_paths(store).await.map_err(failed)?;
+        let roots = workspace_roots(identity, &settings);
+        tokio::task::spawn_blocking(move || {
+            let known = Known { opened, removed, documents: documents_dir(), ..Known::default() };
+            let mut others: Vec<PathBuf> = roots.iter().skip(1).cloned().collect();
+            others.extend(known.roots().iter().map(|root| real_path(Path::new(root))));
+            let root = roots.first().cloned().unwrap_or_default();
+            let all: Vec<PathBuf> = roots.iter().chain(&others).cloned().collect();
+            let ignore = IgnorePolicy::from_settings(&settings, all)?;
+            let writer = Writer { other_roots: others, ignore, ..if root.as_os_str().is_empty() { Writer::default() } else { Writer::for_root(&root) } };
+            Ok(Access { writer })
+        })
+        .await
+        .map_err(|stopped| stopped.to_string())?
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.writer.root
+    }
+
+    pub fn strict(&self) -> bool {
+        self.writer.ignore.strict
+    }
+
+    /// `resolve_workspace_path`: the full path, confined to a project and never a file the
+    /// ignore rules name. "." (or nothing) is the open project itself.
+    pub fn resolve(&self, path: &str) -> Result<PathBuf, String> {
+        let p = path.trim();
+        if matches!(p, "" | "." | "./" | ".\\") {
+            if self.root().as_os_str().is_empty() {
+                return Err("No project is selected, so a relative path has nowhere to go. Pass a full path (ducky_list_projects gives every project's folder).".into());
+            }
+            self.writer.ignore.require(self.root())?;
+            return Ok(self.root().to_path_buf());
+        }
+        let (_, full, _) = self.writer.resolve(p)?;
+        self.writer.ignore.require(&full)?;
+        Ok(full)
+    }
+
+    /// `chat_file_path`: a file saved in a chat (attachments, screenshots) under Ducky's
+    /// data folder, outside every project; reads only. `None` when `raw` is not one.
+    pub fn chat_file(&self, raw: &str) -> Result<Option<PathBuf>, String> {
+        if raw.is_empty() || !Path::new(raw).is_absolute() {
+            return Ok(None);
+        }
+        let full = real_path(Path::new(raw));
+        let chats = real_path(&crate::app_data_dir().join("chats"));
+        if crate::files::paths::rel_from_root(&full, &chats).is_none() {
+            return Ok(None);
+        }
+        self.writer.ignore.require(&full)?;
+        Ok(Some(full))
+    }
+
+    /// `_rel`: relative inside the open project, else the full path, with / separators.
+    pub fn shown(&self, full: &Path) -> String {
+        match crate::files::paths::rel_from_root(full, self.root()).filter(|_| !self.root().as_os_str().is_empty()) {
+            Some(rel) => rel,
+            None => full.to_string_lossy().replace('\\', "/"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn pretty_json_has_no_space_after_a_colon() {
+        let value = json!({"a": [1, {"b": "é"}], "c": {}});
+        assert_eq!(super::tool_json(&value, false), r#"{"a":[1,{"b":"é"}],"c":{}}"#);
+        assert_eq!(super::tool_json(&value, true), "{\n  \"a\":[\n    1,\n    {\n      \"b\":\"é\"\n    }\n  ],\n  \"c\":{}\n}");
+    }
+
+    #[test]
+    fn arguments_are_coerced_as_pydantic_does() {
+        let args = json!({"n": "12", "f": 3.0, "b": "true", "s": 5});
+        assert_eq!(super::arg_int(&args, "n"), Ok(12));
+        assert_eq!(super::arg_int(&args, "f"), Ok(3));
+        assert_eq!(super::arg_int(&args, "missing"), Ok(0));
+        assert!(super::arg_int(&json!({"n": "x"}), "n").is_err());
+        assert!(super::arg_bool(&args, "b"));
+        assert_eq!(super::arg_str(&args, "s"), "5");
+    }
+}

@@ -1,49 +1,51 @@
 //! The built-in MCP tools the Rust backend runs itself.
 //!
-//! [`table`] is what the MCP server (`crate::mcp`) reads: a tool in it runs here, every
-//! other built-in tool still passes through to Python. A tool's name, description and
-//! input schema are never written here: they come from `tool_contract.json`, the snapshot
-//! of the Python registry (`tests/parity/test_tools_contract.py` keeps it current), so
-//! both backends list the same tools.
+//! The MCP server (`crate::mcp`) reads two things here, the shape agreed with it:
+//! [`catalog`] (the `tools/list` rows of the tools that run here) and [`run`] (one call's
+//! `CallToolResult` body, or `None`: not a Rust tool, so it passes through to Python).
+//! A tool's name, description and input schema are never written here: they come from
+//! `tool_contract.json`, the snapshot of the Python registry
+//! (`tests/parity/test_tools_contract.py` keeps it current), so both backends list the same.
+//!
+//! The MCP server applies a call's gates before [`run`] (the chat's mode, strict
+//! protection's safe tools, the open-question wait, the first-tool name): the tools here
+//! only do the tool's own work.
+
+pub mod core;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 
-use crate::api::router::Answer;
 use crate::api::{Api, Method};
 
-/// Who is calling: bound by the MCP server from the session, never from tool arguments.
-#[derive(Clone, Debug, Default)]
-pub struct Ctx {
-    /// The calling chat, empty for a client with no chat.
-    pub conv_id: String,
-    /// The chat's open project, when it has one.
-    pub project_root: Option<PathBuf>,
-}
-
-/// A tool's run: its arguments by name. `Ok(Value::String)` is the tool's text, any
-/// other value its structured result; `Err` is the tool's error text.
-pub type Run = fn(Arc<Api>, Ctx, Map<String, Value>) -> Answer;
-
-pub struct Tool {
-    pub run: Run,
-}
+/// A call's `CallToolResult` body.
+pub type Called = Pin<Box<dyn Future<Output = Value> + Send>>;
+/// A tool's run: its arguments object and the caller's identity (`passthrough::IDENTITY_ENV`
+/// fields: `conv_id`, `project_root`, `workspace_folders`, ...).
+pub type Run = fn(Value, Value) -> Called;
 
 /// `{name: {description, input}}` of every built-in tool, Python's and Rust's alike.
 pub static CONTRACT: LazyLock<Map<String, Value>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../../../ducky_app/backend/tools/tool_contract.json")).expect("tool_contract.json")
 });
 
-/// The tools that run here. Empty until a tool's parity test passes on Rust.
-pub fn table() -> HashMap<&'static str, Tool> {
-    HashMap::new()
+/// The tools that run here: a tool joins once its parity test passes on Rust.
+pub fn table() -> HashMap<&'static str, Run> {
+    HashMap::from([
+        ("workspace_read_file", (|args, who| Box::pin(core::read::workspace_read_file(args, who))) as Run),
+        ("workspace_read_files", |args, who| Box::pin(core::read::workspace_read_files(args, who))),
+        ("workspace_git", |args, who| Box::pin(core::git::workspace_git(args, who))),
+    ])
 }
+
+static TABLE: LazyLock<HashMap<&'static str, Run>> = LazyLock::new(table);
 
 /// A tool as `tools/list` shows it, from the contract.
 pub fn listing(name: &str) -> Option<Value> {
@@ -51,13 +53,20 @@ pub fn listing(name: &str) -> Option<Value> {
     Some(json!({"name": name, "description": tool["description"], "inputSchema": tool["input"]}))
 }
 
-/// Run one tool of [`table`]; `None` when it is not here (the caller passes it through).
-pub async fn call(api: Arc<Api>, ctx: Ctx, name: &str, args: Map<String, Value>) -> Option<Result<Value, String>> {
-    let run = TABLE.get(name)?.run;
-    Some(run(api, ctx, args).await)
+/// The `tools/list` rows of the tools that run here, by name.
+/// ponytail: full contract schemas; the lean list (`plugin_gate.lean_schema`) is the MCP
+/// server's to shape, as it is Python's today.
+pub fn catalog() -> Vec<Value> {
+    let mut names: Vec<&str> = TABLE.keys().copied().collect();
+    names.sort_unstable();
+    names.into_iter().filter_map(listing).collect()
 }
 
-static TABLE: LazyLock<HashMap<&'static str, Tool>> = LazyLock::new(table);
+/// One call of a tool that runs here; `None` passes it through.
+pub fn run(name: &str, args: &Value, identity: &Value) -> Option<Called> {
+    let args = if args.is_object() { args.clone() } else { json!({}) };
+    TABLE.get(name).map(|run| run(args, identity.clone()))
+}
 
 /// The tools' panel methods: none, they are reached through MCP.
 pub fn methods() -> HashMap<&'static str, Method> {
@@ -65,29 +74,21 @@ pub fn methods() -> HashMap<&'static str, Method> {
 }
 
 /// Parity test routes: `GET /__rs/tools/list`, and `POST /__rs/tools/call/{name}` with
-/// `{"args": {...}, "conv_id": "", "project_root": ""}`.
-pub fn routes(api: Arc<Api>) -> Router {
+/// `{"args": {...}, "identity": {...}}` answering the `CallToolResult` body.
+pub fn routes(_api: Arc<Api>) -> Router {
+    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
+        return Router::new();
+    }
+    let call = |Path(name): Path<String>, Json(body): Json<Value>| async move {
+        let identity = body.get("identity").cloned().unwrap_or(json!({}));
+        Json(match run(&name, &body["args"], &identity) {
+            Some(called) => called.await,
+            None => json!({"error": format!("{name} is not a Rust tool")}),
+        })
+    };
     Router::new()
-        .route("/__rs/tools/list", get(list))
-        .route("/__rs/tools/call/{name}", post(test_call))
-        .with_state(api)
-}
-
-async fn list() -> Json<Value> {
-    let mut names: Vec<&str> = TABLE.keys().copied().collect();
-    names.sort_unstable();
-    Json(json!({"ok": true, "tools": names.into_iter().filter_map(listing).collect::<Vec<_>>()}))
-}
-
-async fn test_call(State(api): State<Arc<Api>>, Path(name): Path<String>, Json(body): Json<Value>) -> Json<Value> {
-    let args = body["args"].as_object().cloned().unwrap_or_default();
-    let root = body["project_root"].as_str().filter(|root| !root.is_empty()).map(PathBuf::from);
-    let ctx = Ctx { conv_id: body["conv_id"].as_str().unwrap_or_default().to_string(), project_root: root };
-    Json(match call(api, ctx, &name, args).await {
-        None => json!({"ok": false, "error": format!("{name} is not a Rust tool")}),
-        Some(Ok(result)) => json!({"ok": true, "result": result}),
-        Some(Err(error)) => json!({"ok": false, "error": error}),
-    })
+        .route("/__rs/tools/list", get(|| async { Json(json!({"tools": catalog()})) }))
+        .route("/__rs/tools/call/{name}", post(call))
 }
 
 #[cfg(test)]
@@ -98,6 +99,7 @@ mod tests {
         for name in super::table().keys() {
             assert!(super::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
+        assert_eq!(super::catalog().len(), super::table().len());
     }
 
     #[test]
@@ -106,5 +108,6 @@ mod tests {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert!(tool["description"].as_str().is_some_and(|text| !text.is_empty()));
         assert!(super::listing("no_such_tool").is_none());
+        assert!(super::run("no_such_tool", &serde_json::json!({}), &serde_json::json!({})).is_none());
     }
 }
