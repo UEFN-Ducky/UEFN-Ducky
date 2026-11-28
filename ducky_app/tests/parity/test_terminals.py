@@ -1,0 +1,144 @@
+"""Terminals: the command card's rule, the commit guard, the agent runs' memory split and
+what an agent reads of a terminal give the same answers from both backends; a terminal
+opened, run in, read and closed answers the same. Shells run in a temp folder with no
+window; nothing touches the person's own terminals or repos."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from .parity_harness import plain
+
+_SHELL = "powershell" if sys.platform == "win32" else "bash"
+_COMMANDS = (
+    "", "git status", "git -C repo status --short", "npm run test -- --watch", "C:/Tools/Python.EXE -m pytest", "py -3 tools/x.py",
+    'echo "hi there" more', "git status && git push", "ls | grep x", "echo $(whoami)", "git push origin HEAD:main", "git -C ../r push",
+    "git -c core.x=1 reset --hard", "git clean -fdx", "git commit -m x --amend", "rm -rf build", "Remove-Item x", "npm publish",
+    "py release/publish_app.py", "gh pr create", "taskkill /F /IM x.exe", "cargo build --force", "echo x > file", "git 'commit",
+    "GIT STATUS", "cargo check -p backend",
+)  # fmt: skip
+
+
+def _probe(rust_store: Any, what: str, **body: Any) -> Any:
+    status, answer = rust_store.request(f"/__rs/terminals/{what}", body)
+    assert status == 200, answer
+    return answer
+
+
+def test_the_cards_rule_and_its_risk_are_pythons(rust_store) -> None:
+    from backend.tools.panel import permission_prompt, terminal_approval
+
+    for command in _COMMANDS:
+        assert _probe(rust_store, "rule_label", command=command) == terminal_approval.describe_command(command)["rule_label"], command
+        assert _probe(rust_store, "risk", command=command) == permission_prompt._risk(command), command
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+@pytest.fixture
+def repo(tmp_path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "start")
+    for rel in ("ducky_app/backend/a/x.py", "ducky_app/frontend/ui_web/y.py", "ducky_app/backend/tools/z.py", "ducky_app/tests/t.py",
+                "ducky_app/frontend/x.py", "notes.md", "sub/deep/n.txt"):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("x\n", encoding="utf-8")
+    _git(repo, "add", "notes.md")
+    return repo
+
+
+def test_the_commit_guard_sees_the_same_files_and_warns_the_same(rust_store, repo) -> None:
+    from frontend.ui_web.terminal import commit_guard
+
+    commands = (
+        "git status", "git commit -m 'Fix the login retry'", "git add ducky_app && git commit -m 'General fixes and improvements'",
+        "git add -A; git commit -m wip", "git add sub/deep && git commit -m 'Add notes'", "cd sub && git add deep/*.txt && git commit -m x",
+        'git commit -am "one" --message=two -mfour', "git -C . commit -a -m 'Tidy up'",
+    )  # fmt: skip
+    for command in commands:
+        top, files = commit_guard.to_commit(command, str(repo))
+        ours = _probe(rust_store, "to_commit", command=command, cwd=str(repo))
+        assert ours[1] == files, command
+        assert (Path(ours[0]).resolve() if ours[0] else "") == (Path(top).resolve() if top else ""), command
+        assert _probe(rust_store, "warn", command=command, cwd=str(repo), conv_id="chat-1") == commit_guard.warn(command, str(repo), "chat-1"), command
+        assert _probe(rust_store, "messages", command=command) == commit_guard._messages(command), command
+    files = commit_guard.to_commit("git add -A && git commit -m x", str(repo))[1]
+    assert _probe(rust_store, "packages", files=files) == commit_guard.packages(files)
+
+
+def test_the_memory_split_and_heavy_runs_are_pythons(rust_store) -> None:
+    from frontend.ui_web.terminal import resource_guard as guard
+
+    for numbers in ([40_000, 20_000, 5_000, 32_768, 0], [40_000, 20_000, 5_000, 65_536, 12_000], [1_000, 20_000, 0, 16_384, 0], [0, 0, 0, 0, 1]):
+        limit, used, agents, ram, uefn = numbers
+        expected = guard.budget_mb(commit_limit_mb=limit, commit_used_mb=used, agent_used_mb=agents, ram_mb=ram, uefn_mb=uefn)
+        assert _probe(rust_store, "budget", numbers=numbers) == expected, numbers
+    for budget, used in ((20_000, [10, 10, 10, 10, 10, 10, 10, 6000]), (0, [5, 5]), (100, []), (9_999, [3000, 1, 7000]), (5_000, [-4, 0])):
+        assert _probe(rust_store, "fill", budget=budget, used=used) == guard.fill_mb(budget, used), (budget, used)
+    for command in ("py -3 -m pytest -q", "CARGO build", "pnpm build", "pnpm run build", "git status", "npm run lint"):
+        assert _probe(rust_store, "heavy", command=command) == guard.is_heavy(command), command
+
+
+def test_an_agent_reads_the_same_text_of_a_terminal(rust_store) -> None:
+    from frontend.ui_web.terminal.session import agent_command_output, plain_terminal_text
+
+    raw = "$ x\r\n__DUCKY_BEGIN_ab12__\r\n\x1b[32mok\x1b[0m\r\nprogress 10%\rprogress 99%\r\n__DUCKY_DONE_ab12__0__\r\n$ \x1b]0;title\x07é\ufffd"
+    for text, tag in ((raw, "ab12"), (raw, ""), (raw, "zz"), ("__DUCKY_BEGIN_aa__\nfirst\n__DUCKY_DONE_bb__1__\nmore", "aa"),
+                      ("plain\n__DUCKY_DONE_cc__-1__\n", ""), ("a\tb  \r\nc\x07d\x1bM", ""), ("x" * 9000, "")):
+        assert _probe(rust_store, "plain", text=text) == plain_terminal_text(text)
+        assert _probe(rust_store, "agent_output", text=text, tag=tag) == agent_command_output(text, tag), (text[:40], tag)
+
+
+_IGNORE = ("session_id", "tab_id", "ws_url", "request_id", "cwd", "created_at")
+
+
+def _same_shape(value: Any) -> Any:
+    """A result without the ids and folders that differ by nature."""
+    if isinstance(value, dict):
+        return {key: _same_shape(item) for key, item in value.items() if key not in _IGNORE}
+    if isinstance(value, list):
+        return [_same_shape(item) for item in value]
+    return value
+
+
+def test_a_terminal_opens_runs_reads_and_closes_the_same(rust_store, python, tmp_path, monkeypatch) -> None:
+    from frontend.ui_web.terminal import manager
+
+    monkeypatch.setattr(manager, "_alert_command", lambda *args, **kwargs: None)  # no desktop alert from a test
+    seen = []
+    for backend in (python, rust_store):
+        def call(method: str, *args: Any, backend: Any = backend) -> Any:
+            status, reply = plain(backend.call(method, *args))
+            assert status == 200 and reply["ok"] is True, f"{backend.name} {method}{args}: {reply}"
+            return reply["result"]
+
+        opened = call("terminal_spawn", _SHELL, str(tmp_path), "Parity")
+        sid = opened["session_id"]
+        assert Path(opened["cwd"]).resolve() == tmp_path.resolve()
+        listed = [row for row in call("terminal_list")["sessions"] if row["session_id"] == sid]
+        ran = call("terminal_request_command", sid, "echo parity-ok", "test", "", True, True, False, 30.0, 60.0, True)
+        failed = call("terminal_request_command", sid, "git --no-such-flag-xyz", "test", "", True, True, False, 30.0, 60.0, True)
+        read = call("terminal_read_output", sid, 200000)
+        busy = call("terminal_busy_many", [sid, sid, " "])
+        card = call("terminal_request_command", sid, "git status", "test", "chat-x")
+        cards = [row for row in call("terminal_pending_commands") if row["session_id"] == sid]
+        rejected = call("terminal_reject_command", card["request_id"], "")
+        again = call("terminal_reject_command", card["request_id"], "")
+        closed, gone = call("terminal_kill", sid), call("terminal_kill", sid)
+        nothing = (call("terminal_read_output", sid), call("terminal_request_command", sid, "echo x", "", "", True, True, False, 5.0, 5.0, True),
+                   call("terminal_request_command", "nope", "  "), call("terminal_resize", sid, 80, 24), call("terminal_busy", sid))
+        assert "parity-ok" in read["output"], backend.name
+        seen.append(_same_shape([opened, listed, ran, failed["ok"], failed["fail"], failed["exit_code"] != 0, read["busy"], read["alive"],
+                                 len(busy["states"]), cards, rejected, again, closed, gone, nothing]))
+    theirs, ours = seen
+    assert ours == theirs, f"\n rust   {ours}\n python {theirs}"

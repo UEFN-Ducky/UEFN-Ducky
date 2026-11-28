@@ -1,0 +1,376 @@
+//! One terminal: a shell, its output kept in a capped ring, and the agent command it runs
+//! (`frontend/ui_web/terminal/session.py`).
+//!
+//! The shell is a tokio child; its output is read as it comes by two tasks and kept in the
+//! ring, so a command printing 100 MB holds at most the ring's cap and no caller waits on it.
+//! An agent command is typed wrapped in begin and done markers carrying the run's tag; the
+//! done marker gives its exit code.
+//!
+//! ponytail: pipes, not a pty (`Needs: portable-pty` for ConPTY, resize and the window's
+//! websocket stream): until then these terminal paths stay on Python.
+
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin};
+use tokio::sync::{oneshot, Notify};
+
+use super::output::{agent_command_output, Decoder, Ring, DONE, RING_CHARS};
+
+/// An agent's command never waits on a pager or an editor (Oct 22 2026).
+const AGENT_ENV: [(&str, &str); 4] = [("GIT_PAGER", "cat"), ("GH_PAGER", "cat"), ("GIT_EDITOR", "true"), ("GH_PROMPT_DISABLED", "1")];
+
+pub fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs_f64()).unwrap_or_default()
+}
+
+/// Eight hex characters, as Python's `uuid4().hex[:8]`.
+pub fn hex_id(n: usize) -> String {
+    crate::api::uuid4().replace('-', "")[..n].to_string()
+}
+
+/// PowerShell's single-quoted string; the curly quotes count as quotes too.
+fn ps_literal(text: &str) -> String {
+    let mut out = String::from("'");
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+/// `shlex.quote`.
+fn sh_quote(text: &str) -> String {
+    if !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c)) {
+        return text.to_string();
+    }
+    format!("'{}'", text.replace('\'', "'\"'\"'"))
+}
+
+/// The line typed for an agent's command: its output between a begin and a done marker that
+/// carry `tag`. The typed line only spells the markers as format strings, so its echo never
+/// matches.
+pub fn wrap(shell: &str, command: &str, tag: &str, background: bool) -> String {
+    let cmd = command.trim_end_matches(['\r', '\n']);
+    if shell == "powershell" {
+        let set = AGENT_ENV.iter().map(|(k, v)| format!("$env:{k} = '{v}';")).collect::<Vec<_>>().join(" ");
+        if background {
+            return format!("{set} Invoke-Expression {}; Write-Output (\"__DUCKY_{{0}}__\" -f \"BGDONE_{tag}\")\n", ps_literal(cmd));
+        }
+        let run = format!("$__duckyOk = $false; Invoke-Expression ({} + \"`n`$__duckyOk = `$?\")", ps_literal(cmd));
+        return format!(
+            "Write-Output (\"__DUCKY_{{0}}__\" -f \"BEGIN_{tag}\"); {set} $global:LASTEXITCODE = 0; {run}; \
+             Write-Output (\"__DUCKY_DONE_{tag}__{{0}}__\" -f $(if ($LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($__duckyOk) {{ 0 }} else {{ 1 }}))\n"
+        );
+    }
+    let env = AGENT_ENV.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+    let run = format!("{env} eval {}", sh_quote(cmd));
+    if background {
+        return format!("({run}) &\n");
+    }
+    format!("printf '__DUCKY_%s__\\n' BEGIN_{tag}; {run}; echo __DUCKY_DONE_{tag}__$?__\n")
+}
+
+#[derive(Default)]
+struct State {
+    ring: Ring,
+    busy: bool,
+    alive: bool,
+    exit_code: Option<i64>,
+    run_tag: String,
+    /// The current run's exit code once its done marker showed up.
+    done: Option<i64>,
+    /// The end of the last output: a done marker can be split across two reads.
+    scan: String,
+    last_activity: f64,
+}
+
+pub struct Session {
+    pub id: String,
+    pub shell: String,
+    pub cwd: String,
+    pub title: String,
+    pub hidden: bool,
+    pub agent: bool,
+    pub owner: String,
+    pub pid: u32,
+    state: Mutex<State>,
+    changed: Notify,
+    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    stop: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl Session {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Start `argv` in `cwd`. The shell ends with the backend (`kill_on_drop`).
+    pub fn spawn(argv: &[String], shell: &str, cwd: &str, title: &str, agent: bool, hidden: bool) -> Result<Arc<Session>, String> {
+        let (program, args) = argv.split_first().ok_or("no shell to start")?;
+        let mut command = tokio::process::Command::new(program);
+        command.args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: a terminal never opens a window
+        let mut child = command.spawn().map_err(|error| error.to_string())?;
+        let title: String = if title.trim().is_empty() { shell.to_string() } else { title.trim().chars().take(80).collect() };
+        let (stop, stopped) = oneshot::channel();
+        let session = Arc::new(Session {
+            id: hex_id(12),
+            shell: shell.to_string(),
+            cwd: cwd.to_string(),
+            title,
+            hidden,
+            agent,
+            owner: String::new(),
+            pid: child.id().unwrap_or_default(),
+            state: Mutex::new(State { alive: true, last_activity: now(), ..State::default() }),
+            changed: Notify::new(),
+            stdin: tokio::sync::Mutex::new(child.stdin.take()),
+            stop: Mutex::new(Some(stop)),
+        });
+        if let Some(out) = child.stdout.take() {
+            tokio::spawn(read(Arc::clone(&session), out));
+        }
+        if let Some(err) = child.stderr.take() {
+            tokio::spawn(read(Arc::clone(&session), err));
+        }
+        tokio::spawn(watch(Arc::clone(&session), child, stopped));
+        Ok(session)
+    }
+
+    /// Output arrived: kept, and a done marker for the current run noted.
+    fn keep(&self, text: &str) {
+        let mut state = self.state();
+        state.ring.keep(text);
+        state.last_activity = now();
+        let scan = format!("{}{text}", state.scan);
+        if state.busy && state.done.is_none() {
+            let tag = state.run_tag.clone();
+            state.done = DONE.captures_iter(&scan).find(|m| m[1] == tag).and_then(|m| m[2].parse().ok());
+        }
+        state.scan = super::output::tail_chars(&scan, 128).to_string();
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.state().alive
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.state().busy
+    }
+
+    pub fn last_activity(&self) -> f64 {
+        self.state().last_activity
+    }
+
+    pub fn tail(&self, max_chars: usize) -> String {
+        self.state().ring.tail(max_chars)
+    }
+
+    pub fn run_tag(&self) -> String {
+        self.state().run_tag.clone()
+    }
+
+    pub async fn write(&self, data: &str) -> Result<(), String> {
+        let mut stdin = self.stdin.lock().await;
+        let pipe = stdin.as_mut().ok_or("the terminal's shell has ended")?;
+        pipe.write_all(data.as_bytes()).await.map_err(|error| error.to_string())?;
+        pipe.flush().await.map_err(|error| error.to_string())?;
+        self.state().last_activity = now();
+        Ok(())
+    }
+
+    /// End the shell and everything it started.
+    pub fn kill(&self) {
+        if let Some(stop) = self.stop.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
+            let _ = stop.send(());
+        }
+    }
+
+    pub fn to_dict(&self) -> Value {
+        let state = self.state();
+        json!({
+            "session_id": self.id, "shell": self.shell, "cwd": self.cwd, "title": self.title, "ws_url": "",
+            "busy": state.busy, "alive": state.alive, "exit_code": state.exit_code, "hidden": self.hidden, "owner": self.owner,
+        })
+    }
+
+    /// Type an agent command and, unless `background`, wait for its done marker.
+    /// `timeout_s <= 0`: wait until the shell says done.
+    pub async fn run_command(&self, command: &str, background: bool, timeout_s: f64) -> Value {
+        let wrapped = {
+            let mut state = self.state();
+            if state.busy && !background {
+                return json!({"ok": false, "error": "session busy", "hint": "Wait for the current command or open another terminal."});
+            }
+            if !background {
+                state.run_tag = hex_id(8);
+                state.busy = true;
+                state.done = None;
+                state.scan.clear();
+            }
+            let tag = if background { hex_id(8) } else { state.run_tag.clone() };
+            wrap(&self.shell, command, &tag, background)
+        };
+        if let Err(error) = self.write(&wrapped).await {
+            self.state().busy = false;
+            return json!({"ok": false, "error": error});
+        }
+        if background {
+            return json!({"ok": true, "status": "running"});
+        }
+        let limit = (timeout_s > 0.0).then(|| Duration::from_secs_f64(timeout_s.max(1.0)));
+        let finished = match limit {
+            Some(limit) => tokio::time::timeout(limit, self.until_done()).await.ok(),
+            None => Some(self.until_done().await),
+        };
+        let output = || agent_command_output(&self.tail(RING_CHARS), &self.run_tag());
+        self.state().busy = false;
+        match finished {
+            None => json!({"ok": false, "error": "command timed out", "output_tail": output()}),
+            Some(None) => json!({"ok": false, "error": "The terminal's shell ended before the command finished.", "output_tail": output()}),
+            Some(Some(code)) => json!({"ok": true, "exit_code": code, "output_tail": output()}),
+        }
+    }
+
+    /// The run's exit code, or `None` when the shell ended first.
+    async fn until_done(&self) -> Option<i64> {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let state = self.state();
+                if state.done.is_some() || !state.alive {
+                    return state.done;
+                }
+            }
+            changed.await;
+        }
+    }
+}
+
+/// Read one of the shell's pipes into the ring until it closes. Each read is 64 KB at most,
+/// so a fast writer is held back by the pipe itself, never by memory.
+async fn read(session: Arc<Session>, mut pipe: impl AsyncRead + Unpin) {
+    let (mut decoder, mut buffer) = (Decoder::default(), vec![0u8; 64 * 1024]);
+    loop {
+        match pipe.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let text = decoder.push(&buffer[..n]);
+                session.keep(&text);
+            }
+        }
+    }
+}
+
+/// Wait for the shell to end, or end it (and its tree) when asked.
+async fn watch(session: Arc<Session>, mut child: Child, stop: oneshot::Receiver<()>) {
+    let ended = tokio::select! {
+        ended = child.wait() => Some(ended),
+        _ = stop => None,
+    };
+    let code = match ended {
+        Some(ended) => ended.ok().and_then(|status| status.code()),
+        None => {
+            let pid = i64::from(session.pid);
+            // The shell's children first: a test run it started must not outlive it.
+            let _ = tokio::task::spawn_blocking(move || {
+                let procs = crate::proc::table();
+                if let Some(name) = procs.get(&pid).map(|proc| proc.name.clone()) {
+                    crate::proc::terminate_tree(pid, &name);
+                }
+            })
+            .await;
+            let _ = child.start_kill();
+            child.wait().await.ok().and_then(|status| status.code())
+        }
+    };
+    *session.stdin.lock().await = None;
+    {
+        let mut state = session.state();
+        state.alive = false;
+        state.busy = false;
+        state.exit_code = code.map(i64::from);
+    }
+    session.changed.notify_waiters();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_typed_line_spells_its_markers_so_its_echo_never_matches() {
+        let line = wrap("bash", "echo 'hi' # note", "ab12cd34", false);
+        assert_eq!(
+            line,
+            "printf '__DUCKY_%s__\\n' BEGIN_ab12cd34; GIT_PAGER=cat GH_PAGER=cat GIT_EDITOR=true GH_PROMPT_DISABLED=1 eval 'echo '\"'\"'hi'\"'\"' # note'; echo __DUCKY_DONE_ab12cd34__$?__\n"
+        );
+        assert!(!DONE.is_match(&line));
+        let ps = wrap("powershell", "Write-Host ‘x’", "ab", false);
+        assert!(ps.contains("'Write-Host ‘‘x’’'") && ps.contains("-f \"BEGIN_ab\"") && !ps.contains("__DUCKY_BEGIN_ab__"));
+        assert_eq!(wrap("bash", "sleep 5", "t", true), "(GIT_PAGER=cat GH_PAGER=cat GIT_EDITOR=true GH_PROMPT_DISABLED=1 eval 'sleep 5') &\n");
+        assert_eq!(sh_quote("plain-word_1.txt"), "plain-word_1.txt");
+    }
+
+    fn shell() -> (Vec<String>, &'static str) {
+        if cfg!(windows) {
+            let ps = super::super::shells::resolve_shell("powershell", true).expect("PowerShell");
+            (ps, "powershell")
+        } else {
+            (vec!["sh".into()], "bash")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_reports_its_exit_code_and_its_own_output() {
+        let (argv, label) = shell();
+        let session = Session::spawn(&argv, label, ".", "", true, true).unwrap();
+        let ran = session.run_command("echo first", false, 60.0).await;
+        assert_eq!((ran["ok"].clone(), ran["exit_code"].clone()), (json!(true), json!(0)), "{ran}");
+        assert_eq!(ran["output_tail"], "first");
+        let failed = session.run_command(if label == "powershell" { "cmd /c exit 3" } else { "sh -c 'exit 3'" }, false, 60.0).await;
+        assert_eq!(failed["exit_code"], 3, "{failed}");
+        session.kill();
+        for _ in 0..100 {
+            if !session.is_alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!session.is_alive());
+        assert_eq!(session.write("x\n").await, Err("the terminal's shell has ended".into()));
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_output_stays_under_the_cap_and_other_work_goes_on() {
+        let (argv, label) = shell();
+        let session = Session::spawn(&argv, label, ".", "", true, true).unwrap();
+        // ~100 MB of output.
+        let flood = if label == "powershell" {
+            "$l = 'x' * 1000; foreach ($i in 1..100000) { [Console]::Out.WriteLine($l) }"
+        } else {
+            "i=0; l=$(printf '%01000d' 0); while [ $i -lt 100000 ]; do echo $l; i=$((i+1)); done"
+        };
+        let run = { let session = Arc::clone(&session); tokio::spawn(async move { session.run_command(flood, false, 600.0).await }) };
+        // Meanwhile a timer keeps its time: nothing here blocks the runtime.
+        let started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let ran = run.await.unwrap();
+        assert_eq!(ran["exit_code"], 0, "{}", ran["error"]);
+        assert!(session.state().ring.chars() <= RING_CHARS);
+        session.kill();
+    }
+}
