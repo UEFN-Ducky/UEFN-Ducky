@@ -22,7 +22,7 @@ pub const INLINE_RESULT_CHARS: usize = 30_000;
 
 /// Python's text-mode read: UTF-8 with replacement, universal newlines.
 #[allow(clippy::disallowed_methods)] // only ever called inside spawn_blocking
-fn read_text(full: &Path) -> std::io::Result<String> {
+pub fn read_text(full: &Path) -> std::io::Result<String> {
     let raw = std::fs::read(full)?;
     Ok(String::from_utf8_lossy(&raw).replace("\r\n", "\n").replace('\r', "\n"))
 }

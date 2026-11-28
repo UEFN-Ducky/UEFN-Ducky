@@ -19,7 +19,8 @@ import pytest
 from .test_tools_contract import contract
 
 RUST_TOOLS = ("workspace_read_file", "workspace_read_files", "workspace_git", "workspace_list_dir", "workspace_file_outline",
-              "workspace_search", "workspace_find", "workspace_tree")
+              "workspace_search", "workspace_find", "workspace_tree", "workspace_write_file", "workspace_edit_file",
+              "workspace_multi_edit", "workspace_replace_lines")
 
 
 @pytest.fixture
@@ -263,3 +264,67 @@ def test_workspace_find_with_git_ls_files(repo, rust_store, args) -> None:
 def test_workspace_tree(project, rust_store, args) -> None:
     _search_tree(project)
     same(rust_store, project, "workspace_tree", args)
+
+
+WRITES = [
+    ("workspace_write_file", {"relative_path": "new/w.txt", "content": "hi\n"}),
+    ("workspace_write_file", {"path": "notes.md", "content": "# Title\n\nbody é\nmore\n", "pretty": True}),
+    ("workspace_write_file", {"relative_path": "../out.txt", "content": "x"}),
+    ("workspace_write_file", {"relative_path": ".env", "content": "x"}),
+    ("workspace_write_file", {"content": "x"}),
+    ("workspace_write_file", {"relative_path": "big.txt", "content": "".join(f"row {n}\n" for n in range(3000)).replace("row 7\n", "row seven\n")}),
+    ("workspace_edit_file", {"relative_path": "src/a.py", "old_text": "second", "new_text": "2nd"}),
+    ("workspace_edit_file", {"relative_path": "src/a.py", "old_text": "missing", "new_text": "x"}),
+    ("workspace_edit_file", {"relative_path": "src/a.py", "old_text": "first\nsecond", "new_text": "one\r\ntwo"}),
+    ("workspace_edit_file", {"relative_path": "src/b.txt", "old_text": "line 1", "new_text": "LINE", "replace_all": True}),
+    ("workspace_edit_file", {"relative_path": "src/b.txt", "old_text": "line 1", "new_text": "LINE"}),
+    ("workspace_edit_file", {"relative_path": "src/new.py", "old_text": "", "new_text": "made\n"}),
+    ("workspace_edit_file", {"relative_path": "empty.txt", "old_text": "", "new_text": "filled\n"}),
+    ("workspace_edit_file", {"relative_path": "notes.md", "old_text": "", "new_text": "x"}),
+    ("workspace_edit_file", {"relative_path": "src", "path": "a.py", "old_text": "third", "new_text": "3"}),
+    ("workspace_edit_file", {"relative_path": "notes.md", "old_text": "body", "new_text": "body"}),
+    ("workspace_multi_edit", {"relative_path": "notes.md", "edits": [{"old_text": "Title", "new_text": "Head"}, {"old_string": "body", "new_string": "text"}]}),
+    ("workspace_multi_edit", {"relative_path": "notes.md", "edits": [{"old_text": "Title", "new_text": "Head"}, {"old_text": "nope", "new_text": "x"}]}),
+    ("workspace_multi_edit", {"relative_path": "notes.md", "edits": []}),
+    ("workspace_multi_edit", {"relative_path": "notes.md", "edits": ["junk"]}),
+    ("workspace_replace_lines", {"relative_path": "src/a.py", "start_line": 2, "end_line": 2, "new_text": "middle"}),
+    ("workspace_replace_lines", {"relative_path": "src/a.py", "start_line": 4, "end_line": 3, "new_text": "fourth"}),
+    ("workspace_replace_lines", {"relative_path": "src/a.py", "start_line": 1, "end_line": 0, "new_text": "zero\n"}),
+    ("workspace_replace_lines", {"relative_path": "src/a.py", "start_line": 1, "end_line": 3, "new_text": ""}),
+    ("workspace_replace_lines", {"relative_path": "noeol.txt", "start_line": 2, "end_line": 1, "new_text": "tail"}),
+    ("workspace_replace_lines", {"relative_path": "src/a.py", "start_line": 9, "end_line": 9, "new_text": "x"}),
+]
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _reset(root: Path, state: dict[str, bytes]) -> None:
+    shutil.rmtree(root)
+    for rel, data in state.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(data)
+
+
+@pytest.mark.parametrize("name,args", WRITES, ids=lambda v: v if isinstance(v, str) else json.dumps(v)[:70])
+def test_write_tools(project, rust_store, name, args) -> None:
+    (project / "empty.txt").write_text("", encoding="utf-8")
+    (project / "noeol.txt").write_text("only", encoding="utf-8")
+    (project / "big.txt").write_text("".join(f"row {n}\n" for n in range(3000)), encoding="utf-8")
+    start = _files(project)
+    theirs = python_call(name, args)
+    python_disk = _files(project)
+    _reset(project, start)
+    ours = rust_call(rust_store, project, name, args)
+    # Only Rust's writer journals here (the Python one runs without the panel's adapters).
+    drop = lambda r: {**r, "content": [{**b, "text": json.dumps({k: v for k, v in json.loads(b["text"]).items() if k != "changeset"}, ensure_ascii=False)} if not r["isError"] else b for b in r["content"]]}  # noqa: E731
+    assert drop(ours) == drop(theirs)
+    assert _files(project) == python_disk
+
+
+def test_a_verse_write_passes_through_to_python(project, rust_store) -> None:
+    status, reply = rust_store.request("/__rs/tools/call/workspace_write_file",
+                                       {"args": {"relative_path": "a.verse", "content": "x"}, "identity": {"project_root": str(project)}})
+    assert status == 200 and reply == {"error": "workspace_write_file is not a Rust tool"}
+    assert not (project / "a.verse").exists()

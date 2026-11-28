@@ -4,6 +4,7 @@
 //! projects and the AI ignore rules, resolved by R3's `files` code), and the result
 //! shapes FastMCP gives a `str` tool and a raised error.
 
+pub mod edit;
 pub mod git;
 pub mod listing;
 pub mod read;
@@ -118,6 +119,8 @@ pub fn arg_bool(args: &Value, name: &str) -> bool {
 /// + `ai_ignore.current_policy`), resolved through R3's write pipeline rules.
 pub struct Access {
     pub writer: Writer,
+    /// The person's settings, as read for this call.
+    pub settings: Map<String, Value>,
 }
 
 /// `workspace_roots`: the identity's workspace folders, then its project root, then the
@@ -163,7 +166,7 @@ impl Access {
             let all: Vec<PathBuf> = roots.iter().chain(&others).cloned().collect();
             let ignore = IgnorePolicy::from_settings(&settings, all)?;
             let writer = Writer { other_roots: others, ignore, ..if root.as_os_str().is_empty() { Writer::default() } else { Writer::for_root(&root) } };
-            Ok(Access { writer })
+            Ok(Access { writer, settings })
         })
         .await
         .map_err(|stopped| stopped.to_string())?

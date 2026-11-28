@@ -47,6 +47,10 @@ pub fn table() -> HashMap<&'static str, Run> {
         ("workspace_search", |args, who| Box::pin(core::search::workspace_search(args, who))),
         ("workspace_find", |args, who| Box::pin(core::search::workspace_find(args, who))),
         ("workspace_tree", |args, who| Box::pin(core::search::workspace_tree(args, who))),
+        ("workspace_write_file", |args, who| Box::pin(core::edit::workspace_write_file(args, who))),
+        ("workspace_edit_file", |args, who| Box::pin(core::edit::workspace_edit_file(args, who))),
+        ("workspace_multi_edit", |args, who| Box::pin(core::edit::workspace_multi_edit(args, who))),
+        ("workspace_replace_lines", |args, who| Box::pin(core::edit::workspace_replace_lines(args, who))),
     ])
 }
 
@@ -70,6 +74,9 @@ pub fn catalog() -> Vec<Value> {
 /// One call of a tool that runs here; `None` passes it through.
 pub fn run(name: &str, args: &Value, identity: &Value) -> Option<Called> {
     let args = if args.is_object() { args.clone() } else { json!({}) };
+    if name == "workspace_write_file" && !core::edit::writes_here(&args) {
+        return None;
+    }
     TABLE.get(name).map(|run| run(args, identity.clone()))
 }
 
