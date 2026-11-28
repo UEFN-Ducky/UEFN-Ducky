@@ -267,6 +267,29 @@ pub fn check_lane_set(env: &Env, lanes: &[(String, Option<Vec<String>>)]) -> Res
     Ok((errors, warnings))
 }
 
+/// `group_check_lane` on a group's roster: the lane editor's dry run, as the panel gets it.
+pub fn check_answer(env: &Env, members: &[Map<String, Value>], member_conv_id: &str, write_allowed: &Value) -> Value {
+    let refused = |err: String| json!({"ok": false, "errors": [err], "warnings": [], "normalized": null});
+    let lane = match normalize_lane(env, write_allowed) {
+        Ok(lane) => lane,
+        Err(err) => return refused(err),
+    };
+    // Python's dict: a later row of the same member replaces the earlier, in first place.
+    let mut proposed: Vec<(String, Option<Vec<String>>)> = Vec::new();
+    let mut put = |id: String, lane: Option<Vec<String>>| match proposed.iter_mut().find(|(at, _)| *at == id) {
+        Some(slot) => slot.1 = lane,
+        None => proposed.push((id, lane)),
+    };
+    for member in members {
+        put(member.get("member_conv_id").and_then(Value::as_str).unwrap_or_default().to_string(), stored_lane(member.get("write_allowed")));
+    }
+    put(member_conv_id.trim().to_string(), lane.clone());
+    match check_lane_set(env, &proposed) {
+        Ok((errors, warnings)) => json!({"ok": errors.is_empty(), "normalized": lane, "errors": errors, "warnings": warnings}),
+        Err(err) => refused(err),
+    }
+}
+
 /// `lane_set_view`: schema `lane_set/1` for a roster.
 pub fn lane_set_view(group_id: &str, members: &[Map<String, Value>]) -> Value {
     let mut lanes = Map::new();
@@ -643,6 +666,19 @@ mod tests {
         assert_eq!(rows[1]["write_allowed"], json!(["Content/B/**"]));
         assert_eq!(rows[1]["lane_root"], json!("C:/Proj"));
         assert_eq!(set_member_lane(&e, &members, "z", &Value::Null, "lead", 5.0, false).unwrap_err(), "Member not in this group");
+    }
+
+    #[test]
+    fn the_lane_editors_dry_run_names_overlaps() {
+        let e = env();
+        let members: Vec<Map<String, Value>> = vec![
+            json!({"member_conv_id": "a", "write_allowed": ["Content/A/**"]}).as_object().unwrap().clone(),
+            json!({"member_conv_id": "b", "write_allowed": null}).as_object().unwrap().clone(),
+        ];
+        let clash = check_answer(&e, &members, " b ", &json!(["Content"]));
+        assert_eq!(clash, json!({"ok": false, "normalized": ["Content/**"], "errors": ["a: Content/A/** overlaps b: Content/** (contains)"], "warnings": []}));
+        assert_eq!(check_answer(&e, &members, "b", &json!(["Content/B"]))["ok"], json!(true));
+        assert_eq!(check_answer(&e, &members, "b", &json!(["../x"]))["normalized"], Value::Null);
     }
 
     #[test]
