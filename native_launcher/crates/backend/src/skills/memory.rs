@@ -102,8 +102,20 @@ fn stamp_at(secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rest / 3600, rest % 3600 / 60)
 }
 
+fn now_secs() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
 fn now_stamp() -> String {
-    stamp_at(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64))
+    stamp_at(now_secs())
+}
+
+/// `%Y-%m-%dT%H:%M:%SZ` now.
+pub fn iso_now() -> String {
+    let secs = now_secs();
+    let (y, m, d) = civil(secs.div_euclid(86_400));
+    let rest = secs.rem_euclid(86_400);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest % 3600 / 60, rest % 60)
 }
 
 /// The first non-empty line without its `#`/`-` marks, cut to a description.
@@ -259,9 +271,130 @@ pub async fn delete_entry(store: &Store, name: &str, project_root: &str) -> Resu
     Ok(repo::delete(store, project_id(project_root), slug, with_subs).await.map_err(|e| e.0)? > 0)
 }
 
+/// Entries whose names start with these lead the index, in this order.
+pub const CORE_PREFIXES: [&str; 6] = ["team-workflow", "decision", "architecture", "bug", "git", "testing"];
+const STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "from", "that", "this", "into", "when", "then", "than", "what", "your", "you", "are", "was", "were", "has", "have",
+    "not", "but", "all", "any", "its", "his", "her", "our", "out", "use", "one", "two", "can", "will", "via", "per",
+];
+
+/// `_words`: the lowercase words of 3+ letters that are not stop words, a plural `s` dropped.
+fn words(text: &str) -> std::collections::HashSet<String> {
+    let lower = text.to_lowercase();
+    lower
+        .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
+        .filter(|w| w.len() >= 3 && !STOPWORDS.contains(w))
+        .map(|w| if w.len() > 4 && w.ends_with('s') && !w.ends_with("ss") { w[..w.len() - 1].to_string() } else { w.to_string() })
+        .collect()
+}
+
+fn score(task: &std::collections::HashSet<String>, name: &str, description: &str) -> usize {
+    if task.is_empty() {
+        return 0;
+    }
+    task.intersection(&words(&format!("{} {description}", name.replace('/', " ")))).count()
+}
+
+fn core_rank(name: &str) -> Option<usize> {
+    let top = name.split('/').next().unwrap_or_default();
+    CORE_PREFIXES.iter().position(|p| top == *p || top.starts_with(&format!("{p}-")))
+}
+
+fn s(v: &Value) -> String {
+    v.as_str().unwrap_or_default().to_string()
+}
+
+/// `index_markdown`: one line per entry (subs indented beneath), never bodies. Private
+/// entries show only to their author (`private_author`). Core prefixes first, then
+/// entries matching `task`, then the rest newest first.
+pub fn index_markdown(entries: &[Value], max_entries: usize, max_chars: usize, task: &str, private_author: &str) -> String {
+    let me = private_author.trim().to_lowercase();
+    let visible = |item: &Value| item.get("private") != Some(&Value::Bool(true)) || (!me.is_empty() && s(&item["author"]).trim().to_lowercase() == me);
+    let task_words = words(task);
+    let mut ranked: Vec<((u8, i64, usize, usize), &Value, Vec<&Value>)> = Vec::new();
+    for (pos, e) in entries.iter().filter(|e| visible(e)).enumerate() {
+        let mut subs: Vec<(usize, &Value)> = e["subs"].as_array().into_iter().flatten().filter(|s| visible(s)).map(|sub| (score(&task_words, &s(&sub["name"]), &s(&sub["description"])), sub)).collect();
+        subs.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+        let best = subs.iter().map(|(n, _)| *n).chain([score(&task_words, &s(&e["name"]), &s(&e["description"]))]).max().unwrap_or(0) as i64;
+        let key = match core_rank(&s(&e["name"])) {
+            Some(core) => (0, -best, core, pos),
+            None if best > 0 => (1, -best, 0, pos),
+            None => (2, 0, 0, pos),
+        };
+        ranked.push((key, e, subs.into_iter().map(|(_, sub)| sub).collect()));
+    }
+    ranked.sort_by_key(|(key, _, _)| *key);
+    let total: usize = ranked.iter().map(|(_, _, subs)| 1 + subs.len()).sum();
+    // Room for the trailer line, so the whole index stays within max_chars.
+    let budget = max_chars.saturating_sub(70);
+    let (mut lines, mut used, mut shown) = (Vec::new(), 0usize, 0usize);
+    'entries: for (_, e, subs) in ranked.iter().take(max_entries) {
+        let mut own = vec![format!("- {} — {}", s(&e["name"]), s(&e["description"]))];
+        own.extend(subs.iter().map(|sub| format!("  - {} — {}", s(&sub["name"]), s(&sub["description"]))));
+        for line in own {
+            if used + chars(&line) > budget {
+                break 'entries;
+            }
+            used += chars(&line) + 1;
+            lines.push(line);
+            shown += 1;
+        }
+    }
+    if shown < total {
+        lines.push(format!("- …{} more entries left out — project_memory_list has them all", total - shown));
+    }
+    lines.join("\n")
+}
+
+/// `suggest_entries`: the names (subs too) whose name and description share the most of
+/// `text`'s words, two at least (one when the text has only one).
+pub fn suggest_entries(entries: &[Value], text: &str, limit: usize) -> Vec<String> {
+    let task = words(text);
+    if task.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let need = task.len().min(2);
+    let mut scored: Vec<(std::cmp::Reverse<usize>, usize, String)> = Vec::new();
+    let mut pos = 0;
+    for e in entries.iter().filter(|e| e.get("private") != Some(&Value::Bool(true))) {
+        for item in std::iter::once(e).chain(e["subs"].as_array().into_iter().flatten()) {
+            if item.get("private") == Some(&Value::Bool(true)) {
+                continue;
+            }
+            let n = score(&task, &s(&item["name"]), &s(&item["description"]));
+            if n >= need {
+                scored.push((std::cmp::Reverse(n), pos, s(&item["name"])));
+            }
+            pos += 1;
+        }
+    }
+    scored.sort();
+    scored.into_iter().take(limit).map(|(_, _, name)| name).collect()
+}
+
+/// `estimate_tokens`: about four characters a token.
+pub fn estimate_tokens(text: &str) -> usize {
+    (chars(text) + 3) / 4
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_ranks_core_then_task() {
+        let entries = vec![
+            json!({"name": "misc", "description": "Shop prices", "private": false, "author": "", "subs": []}),
+            json!({"name": "bug", "description": "Bugs", "private": false, "author": "", "subs": [{"name": "bug/stat", "description": "stat loop"}]}),
+            json!({"name": "mine", "description": "secret", "private": true, "author": "Ann", "subs": []}),
+            json!({"name": "spawns", "description": "Spawn pads and teams", "private": false, "author": "", "subs": []}),
+        ];
+        assert_eq!(index_markdown(&entries, 60, 3000, "spawn pads", ""), "- bug — Bugs\n  - bug/stat — stat loop\n- spawns — Spawn pads and teams\n- misc — Shop prices");
+        assert!(index_markdown(&entries, 60, 3000, "", "ann").contains("- mine — secret"));
+        assert_eq!(index_markdown(&entries, 60, 90, "", ""), "- bug — Bugs\n- …3 more entries left out — project_memory_list has them all");
+        assert_eq!(suggest_entries(&entries, "spawn pads please", 3), vec!["spawns"]);
+        assert_eq!(words("Spawns the class glass"), ["spawn", "class", "glass"].map(String::from).into_iter().collect());
+    }
 
     #[test]
     fn slugs_like_python() {

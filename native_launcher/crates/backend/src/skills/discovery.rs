@@ -86,6 +86,12 @@ pub fn enabled_plugins(appdata: &Path, setting: Option<&Value>) -> HashSet<Strin
 /// The shipped packs: next to the app (`_internal/frontend/skill_packs` in a frozen
 /// build), or the source checkout's.
 pub fn bundled_dir() -> Option<PathBuf> {
+    // The parity tests point both backends at one fixture tree.
+    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() {
+        if let Some(dir) = std::env::var_os("DUCKY_TESTS_BUNDLED_SKILL_PACKS") {
+            return Some(resolved(Path::new(&dir)));
+        }
+    }
     let mut candidates = Vec::new();
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
         candidates.push(exe_dir.join("_internal").join("frontend").join(SKILL_PACKS_DIR));
@@ -241,9 +247,9 @@ pub fn is_md(path: &Path) -> bool {
     md && path.is_file()
 }
 
-/// `skill_version`: a bare number stays a number; a semantic version stays text.
-pub fn skill_version(raw: Option<&Value>) -> Value {
-    fn parse_version(raw: &Value) -> (i64, i64, i64) {
+/// `skill_version_key` (`parse_plugin_version`): `(major, minor, patch)`, a bare number
+/// being a patch.
+pub fn version_key(raw: &Value) -> (i64, i64, i64) {
         match raw {
             Value::Null | Value::Bool(_) => (0, 0, 0),
             Value::Number(n) => (0, 0, n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64).max(0)),
@@ -267,7 +273,21 @@ pub fn skill_version(raw: Option<&Value>) -> Value {
                 (nums[0], nums[1], nums[2])
             }
         }
+}
+
+/// `next_skill_version`: a number counts up; `a.b.c` bumps its patch.
+pub fn next_version(raw: Option<&Value>) -> Value {
+    let value = skill_version(raw);
+    if let Some(n) = value.as_i64() {
+        return json!(n + 1);
     }
+    let (a, b, c) = version_key(&value);
+    json!(format!("{a}.{b}.{}", c + 1))
+}
+
+/// `skill_version`: a bare number stays a number; a semantic version stays text.
+pub fn skill_version(raw: Option<&Value>) -> Value {
+    let parse_version = version_key;
     let raw = raw.cloned().unwrap_or(Value::Null);
     if let Value::String(s) = &raw {
         let s = strip(s);

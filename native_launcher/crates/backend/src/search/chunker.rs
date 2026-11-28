@@ -25,8 +25,8 @@ pub const SUBSKILL_INTRO: usize = 600;
 pub const SNIPPET_MAX: usize = 240;
 pub const SEP: &str = " > ";
 
-static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(#{2,3})\s+(.+?)\s*#*\s*$").expect("heading"));
-static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(```|~~~)").expect("fence"));
+pub static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(#{2,3})\s+(.+?)\s*#*\s*$").expect("heading"));
+pub static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(```|~~~)").expect("fence"));
 static SLUG_DROP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9]+").expect("slug"));
 static FENCE_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"```[a-zA-Z0-9]*").expect("tag"));
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("spaces"));

@@ -1,16 +1,19 @@
 //! Skill packs (`backend/skills/`) and project memory (`backend/memory/project.py`).
 //!
-//! Panel methods: `get_skill_pack_files`, `get_skill_pack_graph` and the project memory
-//! calls `list_memory_entries`, `get_memory_entry`, `save_memory_entry`,
-//! `delete_memory_entry`.
-//! ponytail: skill authoring, archives and seeding (create/delete/save/import/export,
-//! `get_skill_info`, which seeds first) stay with the Python sidecar; port them here
-//! when the sidecar goes.
+//! Panel methods: the Skills studio's ([`panel`]), `get_skill_pack_files`,
+//! `get_skill_pack_graph` and the project memory calls `list_memory_entries`,
+//! `get_memory_entry`, `save_memory_entry`, `delete_memory_entry`, `get_memory_settings`.
 
+pub mod archive;
+pub mod authoring;
 pub mod catalog;
 pub mod discovery;
 pub mod frontmatter;
 pub mod memory;
+pub mod panel;
+pub mod seeding;
+pub mod selection;
+pub mod skill_index;
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -23,20 +26,33 @@ use serde_json::{json, Map, Value};
 
 use crate::api::{Api, Method, Reach};
 use crate::search::indexer;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{int, pystr, truthy};
 use crate::store::Store;
 
 type Fields = Map<String, Value>;
 
 pub fn methods() -> HashMap<&'static str, Method> {
-    HashMap::from([
+    let mut all = panel::methods();
+    all.extend([
         ("get_skill_pack_files", Method { run: |api, args| Box::pin(get_skill_pack_files(api, args)), reach: Reach::Anyone }),
         ("get_skill_pack_graph", Method { run: |api, args| Box::pin(get_skill_pack_graph(api, args)), reach: Reach::Anyone }),
         ("list_memory_entries", Method { run: |api, args| Box::pin(list_memory_entries(api, args)), reach: Reach::Anyone }),
         ("get_memory_entry", Method { run: |api, args| Box::pin(get_memory_entry(api, args)), reach: Reach::Anyone }),
         ("save_memory_entry", Method { run: |api, args| Box::pin(save_memory_entry(api, args)), reach: Reach::Anyone }),
         ("delete_memory_entry", Method { run: |api, args| Box::pin(delete_memory_entry(api, args)), reach: Reach::Anyone }),
-    ])
+        ("get_memory_settings", Method { run: |api, args| Box::pin(get_memory_settings(api, args)), reach: Reach::Anyone }),
+    ]);
+    all
+}
+
+pub(crate) fn text_arg(args: &Fields, name: &str) -> String {
+    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
+}
+
+/// Run `work` off the async workers on one skills pass (one plugin-tree walk).
+pub(crate) async fn on_pass<T: Send + 'static>(api: &Api, work: impl FnOnce(&discovery::Pass) -> T + Send + 'static) -> Result<T, String> {
+    let pass = indexer::pass(&api.repos).await;
+    tokio::task::spawn_blocking(move || work(&pass)).await.map_err(|_| "skills pass panicked".to_string())
 }
 
 fn text_arg(args: &Fields, name: &str) -> String {
@@ -120,7 +136,31 @@ pub async fn delete_memory_entry(api: Arc<Api>, args: Fields) -> Result<Value, S
     })
 }
 
-/// Test-only `/__rs/skills/<what>`: the catalog on this PC's packs and memory appends.
+/// The memory part of the Agent settings, and what the index costs in a prompt.
+/// ponytail: `set_memory_settings` (Python: `save_agent_settings` + this) waits for
+/// `save_agent_settings` in `api/settings.rs`.
+pub async fn get_memory_settings(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    let s = crate::api::settings::load(&api).await?;
+    let or = |key: &str, default: i64| if truthy(s.get(key)) { int(s.get(key)) } else { default };
+    let root = if truthy(s.get("uefn_project_root")) { pystr(s.get("uefn_project_root")) } else { String::new() };
+    let entries = memory::list_entries(store(&api).await?, &root).await?;
+    let index = memory::index_markdown(&entries, 60, or("memory_index_max_chars", 8_000).max(0) as usize, "", "");
+    Ok(json!({
+        "ok": true,
+        "memory_auto_compress": truthy(s.get("memory_auto_compress")),
+        "prompt_dedupe_exact_blocks": truthy(s.get("prompt_dedupe_exact_blocks")),
+        "memory_keep_last_messages": or("memory_keep_last_messages", 20),
+        "memory_compress_messages": or("memory_compress_messages", 40),
+        "memory_compress_tokens": or("memory_compress_tokens", 80_000),
+        "memory_index_max_chars": or("memory_index_max_chars", 8_000),
+        "memory_summary_model": if truthy(s.get("memory_summary_model")) { pystr(s.get("memory_summary_model")) } else { String::new() },
+        "index_est_tokens": memory::estimate_tokens(&index),
+        "index_chars": index.chars().count(),
+    }))
+}
+
+/// Test-only `/__rs/skills/<what>`: the catalog, seeding, the skill index, selections and
+/// project memory's appends and index on what a test gives them.
 pub fn routes(api: Arc<Api>) -> Router {
     Router::new().route("/__rs/skills/{what}", post(probe)).with_state(api)
 }
@@ -143,6 +183,57 @@ async fn probe(State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body)
             "append_memory" => {
                 let [name, text, author, description, root] = ["name", "text", "author", "description", "project_root"].map(|k| pystr(&body[k]));
                 memory::append_entry(store(&api).await?, &name, &text, &author, &description, &root).await
+            }
+            "index_markdown" => {
+                let entries = memory::list_entries(store(&api).await?, &pystr(&body["project_root"])).await?;
+                let n = |k: &str, d: i64| (if body[k].is_null() { d } else { int(&body[k]) }).max(0) as usize;
+                Ok(memory::index_markdown(&entries, n("max_entries", 60), n("max_chars", 3_000), &pystr(&body["task"]), &pystr(&body["private_author"])).into())
+            }
+            "suggest_entries" => {
+                let entries = memory::list_entries(store(&api).await?, &pystr(&body["project_root"])).await?;
+                let limit = if body["limit"].is_null() { 3 } else { int(&body["limit"]).max(0) as usize };
+                Ok(memory::suggest_entries(&entries, &pystr(&body["text"]), limit).into())
+            }
+            // A seed, and how many plugin-tree walks it took.
+            "seed" => {
+                let (force, version) = (truthy(&body["force"]), pystr(&body["app_version"]));
+                let before = discovery::TREE_WALKS.load(Ordering::Relaxed);
+                let (logs, changed) = on_pass(&api, move |pass| seeding::seed_skill_packs(pass, force, &version)).await?;
+                Ok(json!({"logs": logs, "changed": changed, "tree_walks": discovery::TREE_WALKS.load(Ordering::Relaxed) - before}))
+            }
+            "skill_prompt" => {
+                let b = body.clone();
+                on_pass(&api, move |pass| {
+                    let installed = pass.list_pack_ids();
+                    let sel = selection::merge(b.get("enabled_packs"), b.get("enabled_subskills"), b.get("disabled_packs"), &installed);
+                    let allow = b.get("allow").filter(|v| v.is_object()).map(|v| selection::normalize_subskills(Some(v)));
+                    skill_index::build_skill_prompt(pass, &sel, &allow, truthy(&b["compact"]))
+                })
+                .await
+                .map(Value::from)
+            }
+            "skill_read_subskill" => {
+                let b = body.clone();
+                on_pass(&api, move |pass| {
+                    let denied: Vec<String> = b["denied"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default();
+                    let allow = b.get("allow").filter(|v| v.is_object()).map(|v| selection::normalize_subskills(Some(v)));
+                    let text = |k: &str| b[k].as_str().unwrap_or_default().to_string();
+                    skill_index::skill_read_subskill(pass, &text("pack_id"), &text("subskill_id"), &text("section"), &denied, &allow)
+                })
+                .await?
+                .map(Value::from)
+            }
+            "selection" => {
+                let b = body.clone();
+                on_pass(&api, move |pass| {
+                    let installed = pass.list_pack_ids();
+                    let sel = match (b["conv"].as_object(), b["settings"].as_object()) {
+                        (Some(conv), Some(settings)) => selection::for_conversation(conv, settings, &installed),
+                        _ => selection::merge(b.get("enabled_packs"), b.get("enabled_subskills"), b.get("disabled_packs"), &installed),
+                    };
+                    sel.to_value(&installed)
+                })
+                .await
             }
             "save_memory" => {
                 let [name, content, description, author, root] = ["name", "content", "description", "author", "project_root"].map(|k| pystr(&body[k]));

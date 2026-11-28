@@ -133,9 +133,102 @@ pub fn serialize(meta: &Map<String, Value>, body: &str) -> String {
     format!("{}\n\n{}\n", lines.join("\n"), strip(body))
 }
 
+/// `Path.write_text(text, encoding="utf-8")`: on Windows each `\n` is written as `\r\n`,
+/// as Python writes it. Blocks.
+#[allow(clippy::disallowed_methods)]
+pub fn write_text(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let text = if cfg!(windows) { text.replace('\n', "\r\n") } else { text.to_string() };
+    std::fs::write(path, text)
+}
+
+/// `metadata:` as a map to edit, made (or replaced when it is not a map) as Python's
+/// `meta.setdefault("metadata", {})` + its isinstance check do.
+pub fn metadata_mut(meta: &mut Map<String, Value>) -> &mut Map<String, Value> {
+    if !meta.get("metadata").is_some_and(Value::is_object) {
+        meta.insert("metadata".into(), json!({}));
+    }
+    meta.get_mut("metadata").and_then(Value::as_object_mut).expect("just made")
+}
+
+pub const ORIGIN_USER: &str = "user";
+pub const ORIGIN_STORE: &str = "store";
+pub const ORIGIN_SHIPPED: &str = "shipped";
+
+/// `_origin_from_meta`: the file's `metadata.origin`, lowercased.
+pub fn origin_of(meta: &Map<String, Value>) -> String {
+    strip(&text_or_empty(meta_map(meta).get("origin"))).to_lowercase()
+}
+
+/// `_is_user_origin_file`: a markdown file stamped `metadata.origin: user`.
+pub fn is_user_origin_file(path: &std::path::Path) -> bool {
+    path.is_file() && origin_of(&parse(&read(path).unwrap_or_default()).0) == ORIGIN_USER
+}
+
+/// `_stamp_ref_origin`: the text with `metadata.origin` set.
+pub fn stamp_ref_origin(text: &str, origin: &str) -> String {
+    let (mut meta, body) = parse(text);
+    metadata_mut(&mut meta).insert("origin".into(), json!(origin));
+    serialize(&meta, &body)
+}
+
+/// `_license_text_for_pack`: LICENSE.txt for a pack's manifest.
+pub fn license_text(manifest: &Map<String, Value>) -> String {
+    let get = |key: &str| strip(&text_or_empty(manifest.get(key))).to_string();
+    let license = Some(get("license")).filter(|l| !l.is_empty()).unwrap_or_else(|| super::discovery::DEFAULT_COMMERCIAL_LICENSE.into());
+    let (author, copyright, homepage, contact) = (get("author"), get("copyright"), get("homepage"), get("contact"));
+    let allow = manifest.get("allow_redistribute").is_some_and(crate::store::pyjson::truthy);
+    let label = [manifest.get("label"), manifest.get("id")].into_iter().flatten().find(|v| crate::store::pyjson::truthy(v)).map(pystr).unwrap_or_else(|| "this skill pack".into());
+    let mut lines: Vec<String> = vec![format!("License: {license}"), String::new()];
+    if !copyright.is_empty() {
+        lines.extend([copyright, String::new()]);
+    } else if !author.is_empty() {
+        lines.extend([format!("Copyright (c) {author}"), String::new()]);
+    }
+    for (name, value) in [("Author", &author), ("Homepage", &homepage), ("Contact", &contact)] {
+        if !value.is_empty() {
+            lines.extend([format!("{name}: {value}"), String::new()]);
+        }
+    }
+    if !allow || license == super::discovery::DEFAULT_COMMERCIAL_LICENSE {
+        lines.push(format!("\"{label}\" is licensed for personal use by the purchaser only."));
+        lines.extend(
+            [
+                "You may not redistribute, resell, share, sublicense, or publicly host",
+                "this skill pack (including the .ducky-skill-pack / .zip archive) without",
+                "prior written permission from the copyright holder.",
+                "",
+                "All rights reserved unless a different license is stated above.",
+            ]
+            .map(String::from),
+        );
+    } else if license.to_uppercase() == "MIT" {
+        lines.extend(
+            [
+                "Permission is hereby granted, free of charge, to any person obtaining a copy",
+                "of this software and associated documentation files (the \"Software\"), to deal",
+                "in the Software without restriction, including without limitation the rights",
+                "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell",
+                "copies of the Software, subject to the MIT license terms.",
+            ]
+            .map(String::from),
+        );
+    } else {
+        lines.push("See the license named above and the pack author's terms for permitted use.".into());
+    }
+    format!("{}\n", lines.join("\n").trim_end_matches(is_space))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stamps_and_licenses() {
+        assert_eq!(stamp_ref_origin("body", "shipped"), "---\nmetadata:\n  origin: shipped\n---\n\nbody\n");
+        let text = license_text(&json!({"id": "p", "license": "MIT", "allow_redistribute": true, "author": "Ann"}).as_object().unwrap().clone());
+        assert!(text.starts_with("License: MIT\n\nCopyright (c) Ann\n\nAuthor: Ann\n\nPermission"));
+        assert!(license_text(&Map::new()).contains("\"this skill pack\" is licensed"));
+    }
 
     #[test]
     fn parses_pythons_subset() {
