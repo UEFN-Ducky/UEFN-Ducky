@@ -18,6 +18,7 @@ use crate::store::duckies::Who;
 use crate::store::now;
 use crate::store::pyjson::{float, int, pystr, truthy};
 
+pub(crate) mod for_teams;
 mod groups;
 mod layout;
 mod local;

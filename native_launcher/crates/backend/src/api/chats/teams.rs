@@ -76,7 +76,7 @@ fn lane(raw: &Value, roots: &[String]) -> Value {
 
 /// `normalize_member`: one roster row with every field it has. `roots`: the folders a
 /// full-path lane may be in (`Sidebar::lane_roots`).
-pub(super) fn member(raw: &Value, index: usize, roots: &[String]) -> Value {
+pub(crate) fn member(raw: &Value, index: usize, roots: &[String]) -> Value {
     let number = |name: &str| raw.get(name).filter(|value| truthy(value)).and_then(float).unwrap_or(0.0);
     let or = |value: String, fallback: &str| if value.is_empty() { fallback.to_string() } else { value };
     json!({

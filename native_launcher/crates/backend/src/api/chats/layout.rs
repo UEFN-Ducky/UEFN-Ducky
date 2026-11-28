@@ -179,7 +179,7 @@ impl Sidebar<'_> {
     /// and the groups nested in it, its leader first.
     /// ponytail: no roster chat is fetched from another project first
     /// (`_rehome_group_roster`): there is one list.
-    async fn rebuild_roster(&self, group: Fields) -> Result<(), String> {
+    pub(super) async fn rebuild_roster(&self, group: Fields) -> Result<(), String> {
         let group_id = text(&group["id"]);
         // The folders as stored: this read never adds Archive or numbers anything.
         let stored = self.chats.folders_get(self.who.clone(), ONE_LIST.into()).await.map_err(failed)?;
