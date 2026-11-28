@@ -177,6 +177,37 @@ pub fn merge_contributions(answers: Vec<Result<Value, String>>) -> Value {
     Value::Object(out)
 }
 
+/// `panel_ui._plugin_panel` for `ducky_ui_navigate` to a `plugin_panel`: `item_id` is
+/// `<plugin_id>` or `<plugin_id>:<panel_id>`; the answer is `{plugin_id, panel_id, title}`
+/// or `{error}`. The panels are every host's `ui_panels` (enabled plugins only, as the
+/// hosts list them). ponytail: while the hosts still load, no panel is listed yet and the
+/// answer is the refusal; Python's waited for the load.
+pub async fn plugin_panel(item_id: &str) -> Value {
+    let contrib = match pool() {
+        Some(pool) => {
+            let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
+            merge_contributions(pool.broadcast("panel_method", asked, std::time::Duration::from_secs(10)).await)
+        }
+        None => json!({}),
+    };
+    pick_panel(&contrib, item_id)
+}
+
+/// The lookup itself: the plugin's panel by id, else its first one.
+pub fn pick_panel(contrib: &Value, item_id: &str) -> Value {
+    let (plugin_id, panel_id) = item_id.split_once(':').unwrap_or((item_id, ""));
+    let plugin_id = plugin_id.trim().to_lowercase();
+    let rows = contrib.get("ui_panels").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let panels: Vec<&Map<String, Value>> = rows.iter().filter_map(Value::as_object).filter(|r| r.get("plugin_id").and_then(Value::as_str) == Some(plugin_id.as_str())).collect();
+    let Some(first) = panels.first() else {
+        return json!({"error": format!("plugin {} has no panel", crate::files::paths::pyrepr(&plugin_id))});
+    };
+    let panel = panels.iter().find(|r| r.get("id").and_then(Value::as_str) == Some(panel_id.trim())).unwrap_or(first);
+    let text = |key: &str| panel.get(key).filter(|v| crate::store::pyjson::truthy(v)).map(crate::store::pyjson::pystr);
+    json!({"plugin_id": plugin_id, "panel_id": text("id").unwrap_or_default(),
+           "title": text("title").or_else(|| text("id")).unwrap_or_default()})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +230,13 @@ mod tests {
         let loading = json!({"ok": false, "error": "plugins_loading"});
         assert_eq!(merge_contributions(vec![Ok(loading.clone()), Ok(shared)]), loading);
         assert_eq!(merge_contributions(vec![Err("stopped".into())]), json!({"ok": false, "error": "stopped"}));
+    }
+
+    #[test]
+    fn a_plugin_panel_is_found_by_id_else_its_first() {
+        let contrib = json!({"ui_panels": [{"plugin_id": "kit", "id": "main", "title": "Kit"}, {"plugin_id": "kit", "id": "side"}, "junk"]});
+        assert_eq!(pick_panel(&contrib, " KIT :side"), json!({"plugin_id": "kit", "panel_id": "side", "title": "side"}));
+        assert_eq!(pick_panel(&contrib, "kit:nope"), json!({"plugin_id": "kit", "panel_id": "main", "title": "Kit"}));
+        assert_eq!(pick_panel(&contrib, "gone"), json!({"error": "plugin 'gone' has no panel"}));
     }
 }

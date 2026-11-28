@@ -465,3 +465,22 @@ def test_generate_image_answers_and_refuses_as_the_python_tool(makers):
     assert pm.generate_image("  ") == _python_image(prompt="  ")
     rust = (BACKEND / "plugins/general_tools.rs").read_text(encoding="utf-8")
     assert '"Say what the picture shows (prompt)."' in rust and '("conv_id", json!(pystr(&who["conv_id"]).trim()))' in rust
+
+
+def test_a_plugin_panel_is_looked_up_as_ducky_ui_navigate_does(monkeypatch):
+    """``plugins::panel_methods::plugin_panel`` / ``pick_panel`` against ``panel_ui._plugin_panel``
+    (a fake plugin's panels): the rows and answers of the Rust unit test."""
+    from backend.tools.panel import panel_ui
+    from backend.uefn_plugins.plugin_host import ui_registry
+
+    panels = [{"plugin_id": "kit", "id": "main", "title": "Kit"}, {"plugin_id": "kit", "id": "side"}, "junk"]
+    monkeypatch.setattr(ui_registry, "get_contributions", lambda: {"ui_panels": panels})
+    assert panel_ui._plugin_panel(" KIT :side") == {"plugin_id": "kit", "panel_id": "side", "title": "side"}
+    assert panel_ui._plugin_panel("kit:nope") == {"plugin_id": "kit", "panel_id": "main", "title": "Kit"}
+    assert panel_ui._plugin_panel("gone") == {"error": "plugin 'gone' has no panel"}
+    rust = (BACKEND / "plugins/panel_methods.rs").read_text(encoding="utf-8")
+    for line in ('pick_panel(&contrib, " KIT :side"), json!({"plugin_id": "kit", "panel_id": "side", "title": "side"})',
+                 'pick_panel(&contrib, "kit:nope"), json!({"plugin_id": "kit", "panel_id": "main", "title": "Kit"})',
+                 'pick_panel(&contrib, "gone"), json!({"error": "plugin \'gone\' has no panel"})',
+                 '"get_uefn_plugin_contributions"', "pub async fn plugin_panel(item_id: &str) -> Value"):
+        assert line in rust
