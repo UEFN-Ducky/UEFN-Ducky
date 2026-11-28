@@ -4,10 +4,12 @@
 //! [`methods`] are the panel calls answered here; [`routes`] the backend's own paths for
 //! plugins. [`start`] starts the sidecars (after the window is drawn).
 
+pub mod ledger;
 pub mod scopes;
 pub mod sidecar;
 pub mod spaces;
 pub mod store;
+pub mod team;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -211,8 +213,15 @@ pub fn routes(api: Arc<Api>) -> Router {
             Err(error) => Json(json!({"ok": false, "error": error.to_string()})),
         }
     };
+    let team = |State(api): State<Arc<Api>>, Path(function): Path<String>, Json(body): Json<Value>| async move {
+        match api.repos.store().await {
+            Ok(store) => Json(team::probe(store, &function, &body).await),
+            Err(error) => Json(json!({"ok": false, "error": error.to_string()})),
+        }
+    };
     Router::new()
         .route("/__rs/plugins/scopes/{function}", post(scopes))
+        .route("/__rs/plugins/team/{function}", post(team))
         .route("/__rs/plugins/spaces/{function}", post(spaces))
         .route("/__rs/plugins/store/install", post(install))
         .route("/__rs/plugins/{op}", post(call))
