@@ -17,6 +17,22 @@ pub mod proc;
 pub mod store;
 pub mod verse_editor;
 
+// The areas: each folder gives `methods()` (merged by `api::methods`) and
+// `routes(Arc<api::Api>) -> Router` (its test routes, merged under the parity tests).
+pub mod agent;
+pub mod bridge;
+pub mod files;
+pub mod mcp;
+pub mod panel_rest;
+pub mod plugins;
+pub mod sandbox;
+pub mod search;
+pub mod skills;
+pub mod terminals;
+pub mod tools;
+pub mod voice;
+pub mod workflows;
+
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -92,6 +108,25 @@ fn routes(api: Arc<api::Api>) -> Router {
         // One round of the island watch on the island a test names, and what agents read of it.
         let watch = |State(api): State<Arc<api::Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(verse_editor::island_watch::probe(&api, &what, &body).await) };
         routes = routes.merge(Router::new().route("/__rs/island_watch/{what}", post(watch)).with_state(Arc::clone(&api)));
+        // Each area's own test routes.
+        let areas: [fn(Arc<api::Api>) -> Router; 13] = [
+            files::routes,
+            search::routes,
+            skills::routes,
+            mcp::routes,
+            bridge::routes,
+            tools::routes,
+            agent::routes,
+            workflows::routes,
+            terminals::routes,
+            sandbox::routes,
+            voice::routes,
+            plugins::routes,
+            panel_rest::routes,
+        ];
+        for area in areas {
+            routes = routes.merge(area(Arc::clone(&api)));
+        }
     }
     // A window's poll waits 20 s by design, a sign-in waits for the person to approve its
     // code, and a Verse build or push takes UEFN up to two minutes: each sets its own

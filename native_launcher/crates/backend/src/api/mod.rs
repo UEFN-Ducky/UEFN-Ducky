@@ -40,8 +40,38 @@ pub(crate) fn uuid4() -> String {
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
-/// Every method this backend answers, by its name in `api_contract.json`.
+/// Every method this backend answers, by its name in `api_contract.json`: this table,
+/// then each area's own `methods()`. A name two tables give panics at start.
 pub fn methods() -> HashMap<&'static str, Method> {
+    let mut all = own_methods();
+    let areas: [(&str, fn() -> HashMap<&'static str, Method>); 13] = [
+        ("files", crate::files::methods),
+        ("search", crate::search::methods),
+        ("skills", crate::skills::methods),
+        ("mcp", crate::mcp::methods),
+        ("bridge", crate::bridge::methods),
+        ("tools", crate::tools::methods),
+        ("agent", crate::agent::methods),
+        ("workflows", crate::workflows::methods),
+        ("terminals", crate::terminals::methods),
+        ("sandbox", crate::sandbox::methods),
+        ("voice", crate::voice::methods),
+        ("plugins", crate::plugins::methods),
+        ("panel_rest", crate::panel_rest::methods),
+    ];
+    let mut owner: HashMap<&'static str, &str> = all.keys().map(|name| (*name, "api")).collect();
+    for (area, area_methods) in areas {
+        for (name, method) in area_methods() {
+            if let Some(first) = owner.insert(name, area) {
+                panic!("method {name} is given by both {first} and {area}");
+            }
+            all.insert(name, method);
+        }
+    }
+    all
+}
+
+fn own_methods() -> HashMap<&'static str, Method> {
     macro_rules! table {
         ($($module:ident :: $name:ident => $reach:ident,)*) => {
             HashMap::from([$((stringify!($name), Method { run: |api, args| Box::pin($module::$name(api, args)), reach: Reach::$reach }),)*])
