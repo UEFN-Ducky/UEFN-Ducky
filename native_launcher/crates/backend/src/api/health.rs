@@ -22,6 +22,8 @@
 //! Python plugin pool) are empty until those are answered here; `free_uefn_memory` (the
 //! editor gateway) answers that it is not here.
 
+#[path = "health_admission.rs"]
+pub mod admission;
 mod findings;
 
 use std::collections::{HashMap, HashSet, VecDeque};
