@@ -15,6 +15,7 @@ pub mod format;
 pub mod guard;
 pub mod guards;
 pub mod history;
+pub mod keeper;
 pub mod prompt;
 pub mod prompt_text;
 pub mod push;
@@ -107,6 +108,7 @@ pub async fn probe(what: &str, body: &Value) -> Value {
                    "last_user": history::last_user_payload(&messages)})
         }
         "run" => scripted_turn(body).await,
+        "keeper" => keeper::probe(body),
         "guards" => {
             let message = &body["message"];
             let strings = |key: &str| -> Vec<String> { body[key].as_array().map(|a| a.iter().map(text).collect()).unwrap_or_default() };
