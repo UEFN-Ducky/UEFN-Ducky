@@ -1041,3 +1041,136 @@ def test_a_lore_changelist_drop_takes_pending_adds_only(revisions, monkeypatch):
     assert both("after_asset_gone", asset_path="/Isle/Other/C") == {"ok": True, "dropped": [], "note": "no_pending_add"}
     rels = [both("content_rel", asset_path=path) for path in ("/Isle/Characters/Foo", " Content\\Foo.uasset ", "content/Foo", "Foo.UASSET", "/Foo", "")]
     assert rels == ["Content/Characters/Foo.uasset", "Content/Foo.uasset", "content/Foo.uasset", "Content/Foo.UASSET", "Content//Foo.uasset", "Content/.uasset"]
+
+
+_DEAD_PID = 999_999_999  # no process has it
+
+
+@_NO_WINE
+def test_island_watch_tells_news_from_another_pc_once_and_keeps_the_locks(revisions, monkeypatch):
+    """The same rounds on each backend from empty docs: per round the same delay, alerts,
+    events, lore calls and ``workspace_state`` docs (without ``pid`` and ``checked_at``)."""
+    from backend.store.repos import kv
+    from frontend.ui_web.agent_turns import push
+    from frontend.ui_web.verse_editor.urc import island_watch as watch
+
+    island, plain_folder, rust = str(revisions.island), revisions.island.parent / "Plain", revisions.rust
+    plain_folder.mkdir()
+    files = ("Content/a.verse", "Content/b.verse", "Content/New/n.uasset", "Content/New/sub/m.uasset", "Content/Their/c.uasset")
+    _put(revisions.island, dict.fromkeys(files, "x"))
+    pushed: list[dict] = []
+    alerts: list[list[str]] = []
+    at: dict[str, Any] = {"island": "", "away": False}
+    monkeypatch.setattr(push, "_panel_push", pushed.append)  # never the live app's panel
+    monkeypatch.setattr(watch, "_open_island", lambda: at["island"])
+    monkeypatch.setattr(watch, "_person_away", lambda: at["away"])
+    monkeypatch.setattr(watch, "_alert", lambda *told: alerts.append(list(told)))
+    cursor = [0]
+
+    def rust_events() -> list[dict]:
+        # A marker ends the page, so a round that pushed nothing does not wait out a poll.
+        assert rust.call("push_appearance_live", _MARK) == (200, {"ok": True, "result": None})
+        _, page = rust.request(f"/__panel_events?since={cursor[0]}")
+        cursor[0] = page["cursor"]
+        return [event for event in page["events"] if event != page["events"][-1]]
+
+    def docs() -> dict[str, Any]:
+        found = {key: kv.get_doc("workspace_state", key) for key in (watch.KEY, watch.LOCKS_KEY)}
+        return {key: doc and {k: v for k, v in doc.items() if k not in ("pid", "checked_at")} for key, doc in found.items()}
+
+    def py_tick(where: str, away: bool) -> tuple:
+        at.update(island=where, away=away)
+        alerts.clear()
+        pushed.clear()
+        return watch.tick(), list(alerts), list(pushed)
+
+    def rs_tick(where: str, away: bool) -> tuple:
+        status, told = rust.request("/__rs/island_watch/tick", {"island": where, "away": away})
+        assert status == 200, told
+        return told["delay"], told["alerts"], rust_events()
+
+    def py_probe(what: str) -> Any:
+        calls = {"reset": watch.reset_for_tests, "for_agents": watch.for_agents, "others_locks": lambda: watch.others_locks(island), "locks_for_agents": watch.locks_for_agents}
+        return calls[what]()
+
+    def rs_probe(what: str) -> Any:
+        status, told = rust.request(f"/__rs/island_watch/{what}", {"island": island})
+        assert status == 200, told
+        return told
+
+    edited = _LORE["status"].replace("M Content/a.verse\n", "M Content/a.verse\nM Content/Their/c.uasset\n")
+    newer = {
+        **_LORE,
+        "status": edited,
+        "--remote|history|1|--branch|main": "Revision  : 16\nSignature : a16\n",
+        "--remote|history|200|--branch|main": "Revision  : 16\nSignature : a16\nCreator   : Kim\n    Cube painted\n\n" + _LORE["--remote|history|200|--branch|main"],
+        "revision|diff|a11|--target|a16": _LORE["revision|diff|a11|--target|a15"],
+    }
+    pulled = {
+        **newer,
+        "status": edited.replace("revision 12 -> a12\nRemote revision 12 -> a12", "revision 16 -> a16\nRemote revision 16 -> a16"),
+        "history|200|--revision|a16": "Revision  : 16\nSignature : a16\n\nRevision  : 15\nSignature : a15\n\nRevision  : 11\nSignature : a11\n",
+    }
+
+    def story(tick: Any, probe: Any) -> tuple:
+        rounds: list[tuple] = []
+
+        def round_(name: str, where: str = island, away: bool = False, script: dict | None = None) -> None:
+            if script is not None:
+                revisions.says(script)
+            delay, told, events = tick(where, away)
+            rounds.append((name, delay, told, events, revisions.asked(), docs()))
+
+        round_("news", script=_LORE)
+        round_("quiet")
+        probe("reset")
+        round_("restart does not retell")
+        round_("changed here too", script={**_LORE, "status": edited})
+        round_("a newer push", script=newer)
+        round_("away", away=True)
+        round_("pulled", script=pulled)
+        round_("lore fails", script={**pulled, "--remote|history|1|--branch|main": {"code": 1, "err": "offline"}})
+        round_("lore fails again")
+        round_("the lock query fails", script={**pulled, "lock|query|--branch|main": {"code": 1, "err": "no server"}})
+        seen = [probe(what) for what in ("for_agents", "others_locks", "locks_for_agents")]
+        kv.set_doc("workspace_state", watch.KEY, {**kv.get_doc("workspace_state", watch.KEY), "pid": _DEAD_PID})
+        seen.append(probe("for_agents"))
+        round_("no .lore folder", where=str(plain_folder))
+        round_("no island", where="")
+        for told in seen:
+            if isinstance(told, dict):
+                told.pop("checked_at", None)
+        return rounds, seen
+
+    results = []
+    for tick, probe in ((py_tick, py_probe), (rs_tick, rs_probe)):
+        for key in (watch.KEY, watch.LOCKS_KEY):
+            kv.delete_doc("workspace_state", key)
+        probe("reset")
+        revisions.asked()
+        if tick is rs_tick:
+            rust_events()  # what the Rust backend pushed before this story
+        results.append(plain(story(tick, probe)))
+    (theirs, their_seen), (ours, our_seen) = results
+    for mine, yours in zip(ours, theirs, strict=True):
+        assert mine == yours, f"{yours[0]}:\n rust   {mine}\n python {yours}"
+    assert our_seen == their_seen
+
+    by = {row[0]: row for row in theirs}
+    assert [row[1] for row in theirs] == [10.0, 10.0, 10.0, 10.0, 10.0, 60.0, 10.0, 20.0, 40.0, 10.0, 120.0, 15.0]
+    assert [[alert[1] for alert in row[2]] for row in theirs][:5] == [["1 new change to pull."], [], [], ["Changed on both PCs."], ["2 new changes to pull."]]
+    assert not any(row[2] for row in theirs[5:])
+    news = by["news"]
+    assert [(event["behind"], event["count"]) for event in news[3]] == [(True, 1)] and "3 files changed on both PCs" in news[3][0]["detail"]
+    assert news[5][watch.KEY]["both_changed"] == ["Content/a.verse", "Content/b.verse", "content/new/N.uasset"]
+    assert news[5][watch.LOCKS_KEY]["others"] == ["Content/a.verse"]
+    assert by["changed here too"][3][0]["detail"].startswith("Content/Their/c.uasset was also changed on this PC")
+    assert by["a newer push"][5][watch.KEY]["new_changes"] == 2 and by["a newer push"][5][watch.KEY]["authors"] == ["Kim", "Lee Roy"]
+    assert by["pulled"][3] == [{"type": "island_updates", "island": island, "name": "Isle", "behind": False, "count": 0, "detail": "Isle is up to date."}]
+    assert by["lore fails"][4] == ["--remote|history|1|--branch|main"] and by["lore fails"][5] == by["pulled"][5]
+    assert by["the lock query fails"][5] == by["pulled"][5]  # a failed lock query keeps the last list
+    assert by["no .lore folder"][4] == [] and by["no .lore folder"][5][watch.LOCKS_KEY] is None and by["no .lore folder"][5][watch.KEY]
+    assert by["no island"][5] == {watch.KEY: None, watch.LOCKS_KEY: None}
+    for_agents, others, locks, dead = their_seen
+    assert (for_agents["behind"], for_agents["new_changes"], "hint" in for_agents) == (False, 0, False)
+    assert list(others.values()) == ["Lee Roy"] and locks["count"] == 1 and dead is None
