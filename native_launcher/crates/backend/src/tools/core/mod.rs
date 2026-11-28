@@ -14,6 +14,7 @@ pub mod read;
 pub mod search;
 pub mod self_care;
 pub mod spill;
+pub mod window;
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;

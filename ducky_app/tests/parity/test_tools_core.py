@@ -22,7 +22,7 @@ RUST_TOOLS = ("workspace_read_file", "workspace_read_files", "workspace_git", "w
               "workspace_search", "workspace_find", "workspace_tree", "workspace_write_file", "workspace_edit_file",
               "workspace_multi_edit", "workspace_replace_lines", "changeset_list", "changeset_contents", "changeset_archive",
               "uefn_editor_python_hints", "ping", "get_log", "get_editor_log",
-              "ducky_health", "ducky_self_care")
+              "ducky_health", "ducky_self_care", "uefn_window_list", "uefn_wait_window")
 
 
 @pytest.fixture
@@ -359,6 +359,21 @@ def test_changesets_read_and_archive_an_agent_run(project, rust_store) -> None:
 @pytest.mark.parametrize("args", [{}, {"topic": "all"}, {"topic": " PCG "}, {"topic": ""}, {"topic": "  "}, {"topic": "widgets"}, {"topic": "nope"}])
 def test_editor_python_hints(project, rust_store, args) -> None:
     assert rust_call(rust_store, project, "uefn_editor_python_hints", args) == python_call("uefn_editor_python_hints", args)
+
+
+# Titles no window has: the person's own windows are never listed or touched.
+@pytest.mark.parametrize("name,args", [
+    ("uefn_window_list", {"title_regex": "^no window is titled 7c1f3$"}),
+    ("uefn_wait_window", {"title_regex": ""}),
+    ("uefn_wait_window", {"title_regex": "^no window is titled 7c1f3$", "timeout": 1}),
+])
+def test_window_tools(project, rust_store, name, args) -> None:
+    import sys
+
+    if sys.platform != "win32":
+        assert _as(rust_store, project, name, args) == {"error": f"{name} is not a Rust tool"}
+        return
+    assert rust_call(rust_store, project, name, args) == python_call(name, args)
 
 
 def test_ducky_health_runs_in_the_app_or_passes_through(project, rust_store) -> None:
