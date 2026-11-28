@@ -65,6 +65,87 @@ def test_pure_parts_match(rust_store, monkeypatch, max_chars) -> None:
     assert ours["yes"] == said
 
 
+_NOTICES = [
+    ["c1", "Coder", "ducky", "r1", "receiver-cancelled", ""],
+    ["c2", "  ", "codex", "r2", "timed-out", "  crashed  "],
+    ["c3", "Lead", "", "r3", "quiet", ""],
+    ["c4", "X", "cursor", "r4", "something-else", "why"],
+] + [["c5", "T", "ducky", "r5", reason, ""] for reason in ("turn-ended", "exited", "user-stopped", "errored", "awaiting-input")]
+_RUNS = [["m1", "Do the thing", "agent", "lead-1"], ["m2", "x", "", ""]]
+
+
+def test_notices_and_run_requests_match(rust_store, monkeypatch) -> None:
+    from backend.agent.a2a_format import format_agent_notice
+    from frontend.ui_web.agent_turns import routing
+
+    status, ours = rust_store.request("/__rs/agent/turn/agents", {"notices": _NOTICES, "run_requests": _RUNS})
+    assert status == 200, ours
+    keys = ("receiver_conv_id", "receiver_title", "receiver_coding_agent", "response_id", "reason", "detail")
+    assert ours["notices"] == [format_agent_notice(**dict(zip(keys, case))) for case in _NOTICES]
+    posted = []
+    monkeypatch.setattr(routing, "_in_bridge_process", lambda: True)
+    monkeypatch.setattr(routing, "_post_panel_run", lambda payload, http_timeout: posted.append(payload) or {"status": "done"})
+    for conv, text, mode, parent in _RUNS:
+        routing.run_message_and_wait(conv, text, mode or "agent", timeout_sec=0, cancel_on_timeout=False, parent=parent, queue_if_busy=True)
+    assert ours["run_requests"] == posted
+
+
+@pytest.fixture
+def fake_page(tmp_path):
+    """The page's `/__panel_run` and `/__panel_api/cancel_agent` on 127.0.0.1, named in
+    `panel_port.json` (the listener's port, one above the page's)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen: list = []
+    delay = {"run": 0.2}
+
+    class Page(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            seen.append([self.path, body])
+            if self.path == "/__panel_run":
+                threading.Event().wait(delay["run"])
+            out = json.dumps({"status": "done"} if self.path == "/__panel_run" else {"result": True}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    data = tmp_path / "UEFN-Ducky"
+    data.mkdir(parents=True, exist_ok=True)
+    (data / "panel_port.json").write_text(json.dumps({"port": server.server_address[1] + 1}), encoding="utf-8")
+    yield seen, delay
+    server.shutdown()
+
+
+def test_chat_turn_runs_on_the_panels_send(rust_store, fake_page) -> None:
+    seen, _delay = fake_page
+    status, ours = rust_store.request("/__rs/agent/turn/chat_turn", {"conv_id": "m1", "text": "Do the thing", "parent": "lead-1"})
+    assert status == 200, ours
+    assert ours == {"outcome": {"status": "done", "conv_id": "m1"}, "running": False, "parent": "lead-1"}
+    assert seen == [["/__panel_run", {"conv_id": "m1", "text": "Do the thing", "mode": "agent", "model": "", "wait": True,
+                                      "queue_if_busy": True, "timeout_sec": 0.0, "cancel_on_timeout": False,
+                                      "parent_conv_id": "lead-1", "attachments": None}]]
+
+
+def test_a_stop_of_the_run_stops_the_panels_turn(rust_store, fake_page) -> None:
+    seen, delay = fake_page
+    delay["run"] = 5.0
+    status, ours = rust_store.request("/__rs/agent/turn/chat_turn", {"conv_id": "m2", "text": "long", "stop_ms": 300})
+    assert status == 200, ours
+    assert ours["running"] is False
+    assert [path for path, _ in seen] == ["/__panel_run", "/__panel_api/cancel_agent"]
+    assert seen[1][1] == {"args": {"conv_id": "m2"}}
+
+
 @pytest.mark.parametrize(("body", "yes"), [
     ({"payload": {"ok": True, "answers": {"ok": {"selected": ["yes"]}}}}, True),
     ({"payload": {"ok": True, "answers": {"ok": {"selected": ["no"]}}}}, False),

@@ -199,6 +199,137 @@ where
     json!({"status": "timeout", "conv_id": conv_id, "error": format!("No reply within {}s", float_repr(timeout_sec))})
 }
 
+/// The page's address, one port below the listener's (`panel_bind.panel_port`:
+/// `UEFN_DUCKY_PANEL_PORT`, else the pair in `panel_port.json`, else 4200).
+#[allow(clippy::disallowed_methods)] // one small file, read when a chat's turn starts
+fn panel_base() -> String {
+    let pinned = std::env::var("UEFN_DUCKY_PANEL_PORT").ok().and_then(|p| p.trim().parse::<i64>().ok()).filter(|p| *p != 0);
+    let saved = || {
+        let file: Value = std::fs::read(crate::app_data_dir().join("panel_port.json")).ok().and_then(|b| serde_json::from_slice(&b).ok())?;
+        file["port"].as_i64().filter(|p| (1026..65535).contains(p))
+    };
+    format!("http://127.0.0.1:{}", pinned.or_else(saved).unwrap_or(4200) - 1)
+}
+
+/// What `run_message_and_wait(..., queue_if_busy=True)` posts to `/__panel_run` from outside
+/// the panel: no wall clock (the run ends when the chat's turn does), no cancel on timeout.
+pub fn run_request(conv_id: &str, text: &str, mode: &str, parent: &str) -> Value {
+    json!({
+        "conv_id": conv_id, "text": text, "mode": if mode.is_empty() { "agent" } else { mode }, "model": "", "wait": true,
+        "queue_if_busy": true, "timeout_sec": 0.0, "cancel_on_timeout": false, "parent_conv_id": parent, "attachments": null,
+    })
+}
+
+/// The chat's own runner, for [`start_message`]: the panel's send (`/__panel_run`) runs the
+/// first message on the chat's saved profile, provider and model, and this run lasts as long
+/// as that turn. A Stop of this run stops that turn (`cancel_agent`).
+/// ponytail: the turn itself still runs in Python's runner; when the `agent_runner` switch
+/// routes chats here, this closure builds `run_turn` from the chat instead, same signature.
+pub fn chat_turn(conv_id: &str, parent: &str, mode: &str) -> impl FnOnce(String, Cancel) -> super::run::BoxFuture<'static, ()> + Send + 'static {
+    let (conv_id, parent, mode) = (conv_id.to_string(), parent.to_string(), mode.to_string());
+    move |text: String, cancel: Cancel| -> super::run::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let base = panel_base();
+            let client = reqwest::Client::new();
+            let body = run_request(&conv_id, &text, &mode, &parent).to_string();
+            let run = async {
+                let reply = client.post(format!("{base}/__panel_run")).header("Content-Type", "application/json").body(body).send().await?;
+                reply.text().await
+            };
+            tokio::select! {
+                _ = run => {}
+                _ = cancel.wait() => {
+                    let stop = json!({"args": {"conv_id": conv_id}}).to_string();
+                    let _ = client.post(format!("{base}/__panel_api/cancel_agent")).header("Content-Type", "application/json").body(stop).timeout(Duration::from_secs(10)).send().await;
+                }
+            }
+        })
+    }
+}
+
+/// `run_message(conv_id, text, parent=…, queue_if_busy=True)` on the chat's own runner.
+pub fn start_chat(conv_id: &str, text: &str, parent: &str) -> &'static str {
+    start_message(conv_id, text, parent, chat_turn(conv_id, parent, "agent"))
+}
+
+/// `run_message_and_wait(..., queue_if_busy=True)` on the chat's own runner.
+pub async fn start_chat_and_wait(conv_id: &str, text: &str, parent: &str, timeout_sec: f64, cancel_on_timeout: bool) -> Value {
+    start_and_wait(conv_id, text, parent, timeout_sec, cancel_on_timeout, chat_turn(conv_id, parent, "agent")).await
+}
+
+// ---- a Stop --------------------------------------------------------------------------
+
+fn sender_label(conv_id: &str, title: &str, coding_agent: &str) -> String {
+    let name = if title.trim().is_empty() { format!("chat {conv_id}") } else { format!("{title} (chat {conv_id})") };
+    let agent = coding_agent.trim();
+    if !agent.is_empty() && coding_agent != "ducky" { format!("{name} [{coding_agent}]") } else { name }
+}
+
+/// `format_agent_notice`: why a sender gets no reply (never asks for one).
+pub fn format_agent_notice(receiver: &str, title: &str, coding_agent: &str, response_id: &str, reason: &str, detail: &str) -> String {
+    let who = sender_label(receiver, title, coding_agent);
+    let mut headline = match reason {
+        "turn-ended" => format!("{who} finished its turn without replying"),
+        "exited" => format!("{who} exited without replying"),
+        "quiet" => format!("{who} has been quiet for a while without replying — it may still be working"),
+        "timed-out" => format!("{who} TIMED OUT / crashed before finishing its reply — the run was interrupted; it is NOT still working"),
+        "user-stopped" => format!("{who} was stopped by the user before it could reply"),
+        "errored" => format!("{who} ran into an error before replying"),
+        "awaiting-input" => format!("{who} is blocked waiting on a human and will not reply until someone responds"),
+        "receiver-cancelled" => format!("{who} was stopped by the user — your message could not be delivered and this request is now closed"),
+        _ => format!("{who} did not reply"),
+    };
+    if !detail.trim().is_empty() {
+        headline = format!("{headline}: {}", detail.trim());
+    }
+    let last = match reason {
+        "receiver-cancelled" => "[ducky:agent-notice] informational only — do NOT re-send the message or spawn a replacement; wait for the user's next instruction.".to_string(),
+        "timed-out" => format!("[ducky:agent-notice] ACTION REQUIRED: treat this as a failed handoff. Read the transcript, then either re-task the same ducky, spawn a replacement, or finish the work yourself. Follow up with: ducky_agent_send(to=\"{receiver}\", response_id=\"{response_id}\", message=\"<follow-up>\") or close the request after you decide."),
+        _ => format!("[ducky:agent-notice] the request is still open; follow up with: ducky_agent_send(to=\"{receiver}\", response_id=\"{response_id}\", message=\"<follow-up>\") — or decide yourself how to proceed (read transcript, spawn another ducky, answer without it)."),
+    };
+    [format!("[ducky:agent-notice] {headline} (response_id {response_id})"), format!("[ducky:agent-notice] inspect it with: ducky_agent_transcript(conv_id=\"{receiver}\")"), last].join("\n")
+}
+
+/// The broker's `on_agent_cancelled_by_user`: the person stopped this chat outright. Its
+/// undelivered mail is dropped (acknowledged), the requests it owed close unanswered and each
+/// sender gets a receiver-cancelled notice.
+pub async fn on_agent_cancelled_by_user(api: &crate::api::Api, conv_id: &str) -> std::result::Result<(), String> {
+    let broker = crate::agent::teams::broker::shared(api).await?;
+    let ids: Vec<String> = broker.pending(conv_id).await.into_iter().map(|e| e.id).collect();
+    broker.ack(conv_id, &ids).await?;
+    let (title, agent) = chat_meta(api, conv_id).await;
+    for thread in broker.open_threads_for(conv_id).await {
+        broker.close_thread(&thread.response_id, true, now()).await?;
+        let body = format_agent_notice(conv_id, &title, &agent, &thread.response_id, "receiver-cancelled", "");
+        broker.notice(conv_id, &thread.sender_conv_id, &body, now()).await?;
+    }
+    Ok(())
+}
+
+/// `_conv_meta`: the chat's title and coding agent ("" when it is gone).
+async fn chat_meta(api: &crate::api::Api, conv_id: &str) -> (String, String) {
+    let conv = async {
+        let repo = api.repos.chats().await.ok()?;
+        let who = api.repos.who().await.ok()?;
+        repo.conv_get(who, conv_id.to_string(), None, false).await.ok().flatten()
+    };
+    let field = |c: &Value, k: &str| if truthy(&c[k]) { pystr(&c[k]) } else { String::new() };
+    conv.await.map_or_else(Default::default, |c| (field(&c, "title"), field(&c, "coding_agent")))
+}
+
+/// `ducky_agent_stop`'s stop of one chat: false when it runs nothing (marking an idle chat
+/// stopped would block its automatic wakes). A person's Stop (`by_user`) tells the broker.
+pub async fn stop_agent(api: &crate::api::Api, conv_id: &str, by_user: bool) -> bool {
+    if !RUNS.is_running(conv_id) || !RUNS.cancel(conv_id, by_user) {
+        return false;
+    }
+    if by_user {
+        // A notice that fails never fails the Stop.
+        let _ = on_agent_cancelled_by_user(api, conv_id).await;
+    }
+    true
+}
+
 /// What is left of one tool call's `TOOL_BUDGET_S` (`team_waits.Budget`).
 pub struct Budget {
     until: Instant,
@@ -331,7 +462,27 @@ pub fn probe(body: &Value) -> Value {
         "yes": list("answers").iter().map(|a| said_yes(Some(a))).collect::<Vec<_>>(),
         "budget": {let b = Budget::default(); [b.handoff(180.0), b.handoff(10.0), b.reply(180.0), b.reply(1.0)]},
         "active": active_work_rows(&list("rows"), body["me"].as_str().unwrap_or(""), body["now"].as_f64().unwrap_or(0.0)),
+        "notices": list("notices").iter().map(|c| {
+            let a = |i: usize| c[i].as_str().unwrap_or("").to_string();
+            format_agent_notice(&a(0), &a(1), &a(2), &a(3), &a(4), &a(5))
+        }).collect::<Vec<_>>(),
+        "run_requests": list("run_requests").iter().map(|c| run_request(c[0].as_str().unwrap_or(""), c[1].as_str().unwrap_or(""), c[2].as_str().unwrap_or(""), c[3].as_str().unwrap_or(""))).collect::<Vec<_>>(),
     })
+}
+
+/// The runner probe: one `start_chat_and_wait` against the page at `panel_port.json`, stopped
+/// by a person after `stop_ms` when given; then whether the chat still runs.
+pub async fn chat_probe(body: &Value) -> Value {
+    let (conv_id, text, parent) = (pystr(&body["conv_id"]), pystr(&body["text"]), pystr(&body["parent"]));
+    if let Some(ms) = body["stop_ms"].as_u64() {
+        let target = conv_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            RUNS.cancel(&target, true);
+        });
+    }
+    let outcome = start_chat_and_wait(&conv_id, &text, &parent, body["timeout_sec"].as_f64().unwrap_or(10.0), false).await;
+    json!({"outcome": outcome, "running": RUNS.is_running(&conv_id), "parent": RUNS.parent_of(&conv_id)})
 }
 
 #[cfg(test)]
