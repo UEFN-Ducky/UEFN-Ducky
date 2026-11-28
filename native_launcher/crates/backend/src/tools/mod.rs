@@ -44,6 +44,9 @@ pub fn table() -> HashMap<&'static str, Run> {
         ("workspace_git", |args, who| Box::pin(core::git::workspace_git(args, who))),
         ("workspace_list_dir", |args, who| Box::pin(core::listing::workspace_list_dir(args, who))),
         ("workspace_file_outline", |args, who| Box::pin(core::listing::workspace_file_outline(args, who))),
+        ("workspace_search", |args, who| Box::pin(core::search::workspace_search(args, who))),
+        ("workspace_find", |args, who| Box::pin(core::search::workspace_find(args, who))),
+        ("workspace_tree", |args, who| Box::pin(core::search::workspace_tree(args, who))),
     ])
 }
 

@@ -7,6 +7,7 @@
 pub mod git;
 pub mod listing;
 pub mod read;
+pub mod search;
 pub mod spill;
 
 use std::path::{Path, PathBuf};

@@ -18,7 +18,8 @@ import pytest
 
 from .test_tools_contract import contract
 
-RUST_TOOLS = ("workspace_read_file", "workspace_read_files", "workspace_git", "workspace_list_dir", "workspace_file_outline")
+RUST_TOOLS = ("workspace_read_file", "workspace_read_files", "workspace_git", "workspace_list_dir", "workspace_file_outline",
+              "workspace_search", "workspace_find", "workspace_tree")
 
 
 @pytest.fixture
@@ -189,3 +190,76 @@ def repo(project) -> Path:
 ], ids=lambda args: json.dumps(args))
 def test_workspace_git(repo, rust_store, args) -> None:
     same(rust_store, repo, "workspace_git", args)
+
+
+def _search_tree(root: Path) -> None:
+    (root / "src" / "deep").mkdir()
+    (root / "src" / "deep" / "c.py").write_text("def second():\n    return 'Second'\n", encoding="utf-8")
+    (root / "src" / "img.png").write_bytes(b"second\0")
+    (root / "node_modules").mkdir()
+    (root / "node_modules" / "x.js").write_text("second\n", encoding="utf-8")
+    (root / "ignored").mkdir()
+    (root / "ignored" / "y.txt").write_text("second\n", encoding="utf-8")
+    (root / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+
+
+SEARCHES = [
+    {"pattern": "second"},
+    {"pattern": "second", "case_sensitive": True},
+    {"pattern": "sec.nd", "regex": True, "context": 1},
+    {"pattern": "second", "glob": "*.py", "output_mode": "files"},
+    {"pattern": "second", "glob": "src/**/*.py", "output_mode": "count"},
+    {"pattern": "line 20", "path": "src/b.txt", "max_results": 3},
+    {"pattern": "second", "format": "json", "context": 1},
+    {"pattern": "second", "path": "src", "output_mode": "files", "format": "json", "pretty": True},
+    {"pattern": " "},
+    {"pattern": "x", "output_mode": "lines"},
+    {"pattern": "SECRET", "path": ".env"},
+]
+FINDS = [
+    {},
+    {"pattern": "*.py"},
+    {"pattern": "src/**/*.py", "pretty": True},
+    {"pattern": "deep"},
+    {"pattern": "*", "max_results": 2},
+    {"pattern": "*.py", "path": "src/deep"},
+]
+TREES = [{}, {"depth": 1}, {"path": "src", "depth": 2, "pretty": True}, {"max_entries": 10}, {"path": "notes.md"}]
+
+
+@pytest.mark.parametrize("args", SEARCHES, ids=lambda args: json.dumps(args))
+def test_workspace_search_walking_the_folder(project, rust_store, args) -> None:
+    _search_tree(project)
+    same(rust_store, project, "workspace_search", args)
+
+
+@pytest.mark.parametrize("args", SEARCHES, ids=lambda args: json.dumps(args))
+def test_workspace_search_with_git_grep(repo, rust_store, args) -> None:
+    _search_tree(repo)
+    same(rust_store, repo, "workspace_search", args)
+
+
+def test_workspace_search_refuses_a_broken_regex(project, rust_store) -> None:
+    # The regex engines word the reason differently; both refuse it the same way.
+    args = {"pattern": "(", "regex": True}
+    theirs, ours = python_call("workspace_search", args), rust_call(rust_store, project, "workspace_search", args)
+    assert theirs["isError"] and ours["isError"]
+    assert first_text(ours).startswith("Error executing tool workspace_search: Not a valid regular expression: ")
+
+
+@pytest.mark.parametrize("args", FINDS, ids=lambda args: json.dumps(args))
+def test_workspace_find_walking_the_folder(project, rust_store, args) -> None:
+    _search_tree(project)
+    same(rust_store, project, "workspace_find", args)
+
+
+@pytest.mark.parametrize("args", FINDS, ids=lambda args: json.dumps(args))
+def test_workspace_find_with_git_ls_files(repo, rust_store, args) -> None:
+    _search_tree(repo)
+    same(rust_store, repo, "workspace_find", args)
+
+
+@pytest.mark.parametrize("args", TREES, ids=lambda args: json.dumps(args))
+def test_workspace_tree(project, rust_store, args) -> None:
+    _search_tree(project)
+    same(rust_store, project, "workspace_tree", args)
