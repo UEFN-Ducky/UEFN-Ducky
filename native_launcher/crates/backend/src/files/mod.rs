@@ -90,7 +90,7 @@ fn answer(done: Result<writer::WriteResult, writer::WriteError>) -> Value {
 /// "calls": [{"method", "args"}]}` answers each panel call (a `trash_token` of `$last`
 /// is the one the latest delete answered). `tool`: `{"name", "args", "identity"}` runs one
 /// of [`tools::tools`] and answers its result.
-pub async fn probe(api: &Api, what: &str, body: &Value) -> Value {
+pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
     match what {
         "apply" => apply_probe(body).await,
         "ops" => ops_probe(body.clone()).await,
@@ -104,11 +104,12 @@ pub async fn probe(api: &Api, what: &str, body: &Value) -> Value {
     }
 }
 
-async fn journal_probe(api: &Api, body: &Value) -> Result<Value, String> {
+async fn journal_probe(api: &Arc<Api>, body: &Value) -> Result<Value, String> {
     let store = api.repos.store().await.map_err(|err| err.to_string())?.clone();
     let root = paths::real_path(&PathBuf::from(text(body, "root")));
     let ledger = journal::Ledger::new(store, tokio::runtime::Handle::current());
-    let writer = Arc::new(writer::Writer { journal: Some(ledger.clone()), ..writer::Writer::for_root(&root) });
+    // The app's Verse builds go to the workflow server the test runs on 127.0.0.1.
+    let writer = Arc::new(writer::Writer { journal: Some(ledger.clone()), app: Some(api.clone()), ..writer::Writer::for_root(&root) });
     let mut steps = Vec::new();
     for step in body["steps"].as_array().into_iter().flatten() {
         steps.push(answer(writer::apply(writer.clone(), change_from(step)).await));

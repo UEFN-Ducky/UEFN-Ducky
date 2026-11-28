@@ -308,6 +308,8 @@ pub struct Writer {
     pub locks_dir: PathBuf,
     /// UEFN, for `.verse` moves and deletes on the island it has open; None is UEFN closed.
     pub editor: Option<Arc<dyn Editor>>,
+    /// The app whose Verse workflow server builds after a revert; None builds nothing.
+    pub app: Option<Arc<crate::api::Api>>,
 }
 
 /// Apply one change. Blocking work runs off the async workers.

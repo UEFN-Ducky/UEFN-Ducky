@@ -48,7 +48,8 @@ impl Call {
         let writing = Writing::of(identity).await?;
         let conv = writing.ctx.as_ref().map(|ctx| ctx.conv_id.clone()).unwrap_or_default();
         let editor = Uefn::current(&conv).map(|uefn| Arc::new(uefn) as Arc<dyn Editor>);
-        let writer = Arc::new(Writer { editor, ..(*writing.writer).clone() });
+        let app = crate::bridge::island_host::app().cloned();
+        let writer = Arc::new(Writer { editor, app, ..(*writing.writer).clone() });
         let meta = current_writer(&writing, identity, tool);
         Ok(Call { writing, writer, meta })
     }

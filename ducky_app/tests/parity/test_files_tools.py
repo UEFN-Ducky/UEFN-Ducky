@@ -14,6 +14,7 @@ import pytest
 
 from .test_files_journal import _drop_ledger, _norm
 from .test_tools_core import _files, _reset, project, python_call  # noqa: F401 - project is a fixture
+from .test_verse_editor_revert import rust, server  # noqa: F401 - fixtures: the stand-in workflow server
 
 _AGENT = {"conv_id": "c1", "run_id": "run-1"}
 
@@ -94,6 +95,23 @@ def test_changeset_revert_and_export(journaled, rust_store, name, args) -> None:
     ours = rust_tool(rust_store, root, name, args)
     assert _payload(ours) == _payload(theirs), f"\nrust   {ours}\npython {theirs}"
     assert _files(root) == python_disk
+
+
+def test_a_verse_revert_builds_once_on_the_workflow_server(tmp_path, server, rust) -> None:  # noqa: F811 - fixtures
+    """A revert that touched `.verse` kicks one build, sent to the stand-in on 127.0.0.1."""
+    import time
+
+    root = tmp_path / "Isle"
+    (root / "Content" / "Verse").mkdir(parents=True)
+    step = {"path": "Content/Verse/a.verse", "op": "create", "content": "x := 1\n", "ctx": _AGENT}
+    status, reply = rust.request("/__rs/files/journal", {"root": str(root), "steps": [step], "then": [{"what": "revert_run", "run_id": "run-1"}]})
+    assert status == 200 and reply["then"][0]["reverted"] == [1], reply
+    assert not (root / "Content" / "Verse" / "a.verse").exists()
+    deadline = time.monotonic() + 10
+    while not server.asked and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.3)  # a second build would land by now
+    assert server.asked == [("compileProject", {})]
 
 
 def test_only_the_runs_chat_reverts_it(journaled, rust_store) -> None:

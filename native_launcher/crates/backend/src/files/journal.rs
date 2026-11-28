@@ -12,10 +12,13 @@
 //! Editor entries (`uefn://…`, `blender://…`) undo through the writer's editor
 //! ([`super::editor_revert`]); with the program closed nothing is reverted.
 //!
+//! A revert that touched `.verse` starts a Verse build, a redo builds before it re-creates
+//! devices, and a deleted `.verse` file's device is dropped in UEFN
+//! ([`crate::verse_editor::revert`]).
+//!
 //! ponytail: a redo of a fully reverted run with editor entries answers
-//! [`EDITOR_ENTRIES`]. The events Python emits (changeset rows, files reverted, conflict guards), the Verse
-//! compile kick and the UEFN clean-up of a deleted `.verse` file also stay Python's
-//! until the event push and the editor bridge move. `end_run`, retention and
+//! [`EDITOR_ENTRIES`]. The events Python emits (changeset rows, files reverted, conflict
+//! guards) stay Python's until the event push moves. `end_run`, retention and
 //! `delete_entries` stay Python's: agent runs still start and end there.
 
 use std::collections::HashMap;
@@ -109,6 +112,10 @@ fn path_aliases(path: &str) -> Vec<String> {
 
 pub fn revert_key(entry: &Value) -> String {
     super::editor_revert::entry_revert_key(entry)
+}
+
+fn is_verse(path: &str) -> bool {
+    path.to_lowercase().ends_with(".verse")
 }
 
 fn is_editor(entry: &Value) -> bool {
@@ -622,6 +629,7 @@ impl Ledger {
             // A redo puts files back first, then what was created, then the rest.
             by_path.sort_by_key(|(_, g)| if !is_editor(&g[0]) { 0 } else if super::editor_revert::is_creation(&g[g.len() - 1]) { 1 } else { 2 });
         }
+        let (redo, mut built) = (s(&run["source"]) == SOURCE_REVERT, false);
         let mut remap = HashMap::new();
         for (key, group) in &by_path {
             let (newest, earliest) = (&group[0], &group[group.len() - 1]);
@@ -635,6 +643,14 @@ impl Ledger {
             }
             if is_editor(earliest) {
                 let name = Some(s(&newest["path"])).filter(|p| !p.is_empty()).unwrap_or_else(|| key.clone());
+                // A redo re-creates devices whose class a restored file defines: build first.
+                if redo && !built && super::editor_revert::is_creation(earliest) && touched.iter().any(|p| is_verse(p)) {
+                    built = true;
+                    if let Err(err) = self.build_verse(writer) {
+                        errors.push(format!("{name}: {err}"));
+                        continue;
+                    }
+                }
                 let Some(editor) = writer.editor.as_deref() else {
                     errors.push(format!("{name}: {}", super::editor::UEFN_CLOSED));
                     break;
@@ -669,8 +685,15 @@ impl Ledger {
                         continue;
                     }
                     reverted.extend(group.iter().map(|e| int(&e["seq"])));
+                    self.drop_deleted_verse(writer, &rel, newest);
                     touched.push(rel);
                 }
+            }
+        }
+        if touched.iter().any(|p| is_verse(p)) {
+            if let Some(api) = &writer.app {
+                let _inside = self.rt.enter();
+                crate::verse_editor::revert::kick_verse_compile(api);
             }
         }
         if !reverted.is_empty() {
@@ -762,6 +785,22 @@ impl Ledger {
             "copy" | "import" | "restore" => unlink(),
             other => Err(format!("unknown op {}", pyrepr(other))),
         }
+    }
+
+    /// `_compile_verse_now`: the build a redo waits for.
+    fn build_verse(&self, writer: &Writer) -> Result<(), String> {
+        let api = writer.app.as_ref().ok_or("Verse Workflow Server not connected")?;
+        self.rt.block_on(crate::verse_editor::revert::compile_verse_now(api)).map(drop)
+    }
+
+    /// A revert that deleted a `.verse` file drops the class and device UEFN built from it.
+    fn drop_deleted_verse(&self, writer: &Writer, rel: &str, newest: &Value) {
+        let Some(editor) = writer.editor.as_deref() else { return };
+        if !is_verse(rel) || writer.resolve(rel).is_ok_and(|(_, full, _)| full.exists()) {
+            return;
+        }
+        let source = self.read_blob(&newest["after_blob"]).unwrap_or_default();
+        crate::verse_editor::revert::revert_uefn_for_deleted_verse(editor, rel, &source, &writer.root);
     }
 
     fn confirm_file_restored(writer: &Writer, path: &str, earliest: &Value) -> Result<(), String> {
@@ -1324,6 +1363,25 @@ mod tests {
         assert_eq!((export["format"].clone(), export["files"].clone()), (json!("ducky.changeset/1"), json!([])));
         assert_eq!((export["editor"][0]["label"].clone(), export["editor"][0]["reverted"].clone()), (json!("Cube"), json!(true)));
         assert_eq!((export["editor"][1]["revertable"].clone(), export["author"]["id"].clone()), (json!("manual"), json!("c1")));
+    }
+
+    #[test]
+    fn undoing_a_new_verse_file_drops_its_device_in_uefn() {
+        use crate::files::editor::tests::StandIn;
+        let fx = fixture("verse");
+        let root = fx.root();
+        let stand_in = Arc::new(StandIn::default());
+        let w = Writer { editor: Some(stand_in.clone()), ..fx.writer() };
+        let (ledger, r) = (fx.ledger.clone(), root.clone());
+        let undone = fx.blocking(move || {
+            w.apply_now(Change { op: Op::Create { content: "class a_device:\n".into() }, ..write("Content/Verse/a.verse", "", "c1", "r1") }).unwrap();
+            ledger.revert_run(&w, &r, "r1", false, &Map::new(), "").unwrap()
+        });
+        assert_eq!(undone["reverted"], json!([1]), "{undone}");
+        assert!(!root.join("Content/Verse/a.verse").exists());
+        let calls = stand_in.calls.lock().unwrap().clone();
+        assert_eq!(calls[0], "ducky_revert_creation {\"kind\":\"asset\",\"id\":\"/Isle/Verse/a_device\",\"guid\":\"\"}", "{calls:?}");
+        assert_eq!(calls.len(), 3);
     }
 
     #[test]
