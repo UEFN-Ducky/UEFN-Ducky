@@ -51,6 +51,12 @@ def _cases(outside: Path) -> list[list[dict[str, Any]]]:
          _c("write_external_file", encoded=f"{ext}/pic.png", content="x"),
          _c("write_external_file", encoded="Content/a.txt", content="x"),
          _c("create_project_folder", parent_relative=f"abs:{outside.as_posix()}", name="x")],
+        # The editor's save: a project file through the pipeline, an ext: file in place.
+        [_c("write_project_file", relative_path="Content/a.txt", content="saved\n"),
+         _c("write_project_file", relative_path="Content/New/n.verse", content="x := 1\n"),
+         _c("write_project_file", relative_path=f"{ext}/drop.txt", content="ext\n"),
+         _c("write_project_file", relative_path="Content/p.png", content="x"),
+         _c("write_project_file", relative_path=f"abs:{outside.as_posix()}/drop.txt", content="x")],
     ]
 
 
@@ -74,7 +80,7 @@ def _disk(*bases: Path) -> dict[str, str]:
 
 def _norm(value: Any) -> Any:
     if isinstance(value, dict):
-        return {k: ("*" if k == "trash_token" else _norm(v)) for k, v in value.items()}
+        return {k: ("*" if k in ("trash_token", "mtime_ns") else _norm(v)) for k, v in value.items()}
     if isinstance(value, list):
         return [_norm(v) for v in value]
     return value
@@ -102,6 +108,13 @@ def _python(calls: list[dict[str, Any]], root: Path, monkeypatch: Any) -> list[A
     from backend.workspace import runtime
     from backend.workspace.writer import ProjectWriter
     from frontend.ui_web import project_files as pf
+    from frontend.ui_web.verse_editor import io
+
+    def write_project_file(relative_path: str, content: str) -> dict[str, object]:
+        # PanelApi.write_project_file, without the panel object.
+        if relative_path.strip().replace("\\", "/").lower().startswith(pf.EXT_PATH_PREFIX):
+            return pf.write_external_file(relative_path, content)
+        return io.write_file(relative_path, content)
 
     writer = ProjectWriter(root_resolver=lambda: str(root), path_resolver=resolve_workspace_path)
     monkeypatch.setattr(runtime, "get_writer", lambda: writer)
@@ -111,7 +124,8 @@ def _python(calls: list[dict[str, Any]], root: Path, monkeypatch: Any) -> list[A
         if args.get("trash_token") == "$last":
             args["trash_token"] = last
         try:
-            done = getattr(pf, call["method"])(**args)
+            method = write_project_file if call["method"] == "write_project_file" else getattr(pf, call["method"])
+            done = method(**args)
         except Exception as exc:  # noqa: BLE001 - the refusal is the answer
             done = {"error": str(exc)}
         last = done.get("trash_token", last)
@@ -119,7 +133,7 @@ def _python(calls: list[dict[str, Any]], root: Path, monkeypatch: Any) -> list[A
     return out
 
 
-@pytest.mark.parametrize("index", range(5))
+@pytest.mark.parametrize("index", range(6))
 def test_a_panel_file_change_answers_and_lands_the_same(project, monkeypatch, index) -> None:
     root, outside, rust = project
     calls = _cases(outside)[index]

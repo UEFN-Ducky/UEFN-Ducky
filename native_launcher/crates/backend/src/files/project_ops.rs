@@ -145,6 +145,7 @@ impl<'a> Ops<'a> {
             "delete_project_entry" => self.delete(&a("relative_path")),
             "restore_trashed_entry" => self.restore(&a("trash_token")),
             "write_external_file" => self.write_external(&a("encoded"), &a("content")),
+            "write_project_file" => self.write_project_file(&a("relative_path"), &a("content")),
             other => Err(format!("no method {other}")),
         }
     }
@@ -457,6 +458,30 @@ impl<'a> Ops<'a> {
         Writer::remove_scratch(&self.trash_root());
     }
 
+    /// `write_project_file`: the editor's save; an `ext:` file is saved where it is.
+    pub fn write_project_file(&self, rel: &str, content: &str) -> Answer {
+        if starts(rel, "ext:") { self.write_external(rel, content) } else { self.save(rel, content) }
+    }
+
+    /// `verse_editor.io.write_file`: the panel's rules, then one pipeline write. The
+    /// `mtime_ns` / `size` let the editor's watcher know its own save.
+    /// ponytail: the follow-code diff's content cache stays the caller's to seed.
+    pub fn save(&self, rel: &str, content: &str) -> Answer {
+        let target = self.writable(rel)?;
+        if !self.editable(rel) {
+            return Err(format!("File type cannot be saved in panel: {rel}"));
+        }
+        let change = Change { op: Op::Write { content: content.into(), expected_hash: None }, path: target.to_string_lossy().into_owned(), tool: "panel_save".into(), ctx: self.ctx.clone(), writer: Map::new() };
+        let done = self.writer.apply_now(change).map_err(|err| err.to_string())?;
+        let mut out = json!({"path": self.rel_of(&target), "bytes_written": done.bytes_written});
+        if let Ok(meta) = target.metadata() {
+            let ns = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
+            out["mtime_ns"] = json!(ns);
+            out["size"] = json!(meta.len());
+        }
+        Ok(out)
+    }
+
     /// `write_external_file`: a file the person dragged in (`ext:`), saved where it is.
     /// The drop is the permission; it is not a project file, so nothing is journaled.
     pub fn write_external(&self, encoded: &str, content: &str) -> Answer {
@@ -529,6 +554,19 @@ mod tests {
         assert_eq!(ops.delete("Content/Map.umap").unwrap_err(), UEFN_ASSETS);
         assert!(ops.create_folder("abs:C:/Elsewhere", "x").unwrap_err().starts_with("Outside the open project"));
         assert_eq!(ops.create_file("Content", "../../x", "", false).unwrap_err(), "Invalid name: '../../x'");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_editors_save_goes_through_the_pipeline_with_its_stamp() {
+        let root = island("save");
+        let w = writer(&root);
+        let ops = Ops::new(&w, false, None);
+        let saved = ops.write_project_file("Content/Verse/a.verse", "x := 1\n").unwrap();
+        assert_eq!((saved["path"].as_str(), saved["bytes_written"].as_u64(), saved["size"].as_u64()), (Some("Content/Verse/a.verse"), Some(7), Some(7)));
+        assert!(saved["mtime_ns"].as_u64().unwrap() > 0);
+        assert_eq!(ops.save("Content/p.png", "x").unwrap_err(), "File type cannot be saved in panel: Content/p.png");
+        assert!(ops.save("abs:C:/Elsewhere/a.txt", "x").unwrap_err().starts_with("Outside the open project"));
         let _ = fs::remove_dir_all(&root);
     }
 
