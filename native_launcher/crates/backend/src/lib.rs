@@ -38,10 +38,11 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -131,7 +132,7 @@ fn routes(api: Arc<api::Api>) -> Router {
     // A window's poll waits 20 s by design, a sign-in waits for the person to approve its
     // code, and a Verse build or push takes UEFN up to two minutes: each sets its own
     // limit, and is no slow call.
-    let mut waits = Router::new().route("/__panel_events", get(api::router::events));
+    let mut waits = Router::new().route("/__panel_events", get(api::router::events)).route("/__panel_rpc", post(panel_rpc).get(panel_rpc_leg));
     for method in ["duckyos_login", "compile_verse_project", "push_verse_changes"] {
         let call = move |api: State<Arc<api::Api>>, headers: HeaderMap, body: Bytes| own_limit(api, method, headers, body);
         waits = waits.route(&format!("/__panel_api/{method}"), post(call));
@@ -141,6 +142,99 @@ fn routes(api: Arc<api::Api>) -> Router {
 
 async fn own_limit(api: State<Arc<api::Api>>, method: &str, headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
     api::router::call(api, Path(method.to_string()), headers, body).await
+}
+
+/// How long one `/__panel_rpc` leg waits before answering `{pending}` (the caller, in
+/// `backend/panel/rpc.py`, asks again with `GET ?id=`).
+const RPC_LEG: Duration = Duration::from_secs(20);
+/// The window the person last used takes a Show me within this, else any window may.
+const RPC_ACK: Duration = Duration::from_millis(2500);
+/// `/__panel_rpc` methods the launcher keeps on the Python backend (`server::PYTHON_RPC`):
+/// the held messages, the workflow runs and the agent runs live there, and a desktop
+/// spotlight is drawn by its Tk window.
+const PYTHON_RPC: [&str; 6] = ["steer_take", "steer_ack", "steer_pending", "workflow_start", "agent_runs", "window_show"];
+
+/// `panel_httpd.host_is_local`: only a caller on this PC reaches the broker.
+fn from_this_pc(headers: &HeaderMap) -> bool {
+    let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or_default();
+    let host = host.split('/').next().unwrap_or_default().trim().to_lowercase();
+    let name = if host.starts_with('[') {
+        format!("{}]", host.split(']').next().unwrap_or_default())
+    } else if host.matches(':').count() == 1 {
+        host.split(':').next().unwrap_or_default().to_string()
+    } else {
+        host
+    };
+    ["127.0.0.1", "localhost", "::1", "[::1]"].contains(&name.as_str())
+}
+
+fn rpc_reply(status: StatusCode, body: Value) -> (StatusCode, Json<Value>) {
+    (status, Json(body))
+}
+
+/// One leg's answer: the result, or `{pending, request_id}` while nobody has answered.
+fn rpc_leg(request_id: &str, result: Option<Value>) -> (StatusCode, Json<Value>) {
+    match result {
+        Some(result) => rpc_reply(StatusCode::OK, json!({"result": result})),
+        None => rpc_reply(StatusCode::OK, json!({"pending": true, "request_id": request_id})),
+    }
+}
+
+/// `POST /__panel_rpc` (`panel_httpd.py`): a tool asks the windows something (a question,
+/// a Show me, a list of targets). The request goes out as a `ui_rpc_request` event; a
+/// window answers through `ui_rpc_respond`, which wakes this leg.
+/// ponytail: Python also raises a desktop alert for a question (`_alert_question`); the
+/// alerts stay with Python's tray until notifications move.
+async fn panel_rpc(State(api): State<Arc<api::Api>>, headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
+    use panel_rest::ui_rpc;
+    if !from_this_pc(&headers) {
+        return rpc_reply(StatusCode::FORBIDDEN, json!({"error": "forbidden"}));
+    }
+    let payload: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let method = payload["method"].as_str().unwrap_or_default().trim().to_string();
+    let Some(params) = payload["params"].as_object().cloned().filter(|_| !method.is_empty()) else {
+        return rpc_reply(StatusCode::BAD_REQUEST, json!({"error": "method and params required"}));
+    };
+    if PYTHON_RPC.contains(&method.as_str()) {
+        return rpc_reply(StatusCode::NOT_FOUND, json!({"error": format!("{method} is answered by the Python backend")}));
+    }
+    let failed = |error: String| rpc_reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": error}));
+    if method == "question_gate" {
+        let conv_id = params.get("conv_id").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+        return match ui_rpc::question_gate(&api, &conv_id, RPC_LEG).await {
+            Ok(blocked) => rpc_reply(StatusCode::OK, json!({"result": {"blocked": blocked}})),
+            Err(error) => failed(error),
+        };
+    }
+    let window = ui_rpc::window_for(&method).await;
+    let mut sent = params.clone();
+    if !window.is_empty() {
+        sent.insert("_for_client".into(), window.clone().into());
+    }
+    let (request_id, event) = match ui_rpc::submit(&api, &method, &sent).await {
+        Ok(submitted) => submitted,
+        Err(error) => return failed(error),
+    };
+    api.publish(vec![event.clone()]);
+    if !window.is_empty() && !ui_rpc::wait_ack(&request_id, RPC_ACK).await {
+        // The window the person last used didn't take it (closed?): any window may.
+        let mut anyone = event;
+        anyone["params"] = Value::Object(params);
+        api.publish(vec![anyone]);
+    }
+    rpc_leg(&request_id, ui_rpc::wait(&request_id, RPC_LEG).await)
+}
+
+/// `GET /__panel_rpc?id=<request_id>`: the next leg of a request still waiting.
+async fn panel_rpc_leg(headers: HeaderMap, uri: Uri) -> (StatusCode, Json<Value>) {
+    if !from_this_pc(&headers) {
+        return rpc_reply(StatusCode::FORBIDDEN, json!({"error": "forbidden"}));
+    }
+    let id = uri.query().and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("id="))).unwrap_or_default().trim().to_string();
+    if id.is_empty() {
+        return rpc_reply(StatusCode::BAD_REQUEST, json!({"error": "id required"}));
+    }
+    rpc_leg(&id, panel_rest::ui_rpc::wait(&id, RPC_LEG).await)
 }
 
 async fn health() -> Json<Value> {
@@ -186,4 +280,63 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
         }
     }
     served
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local() -> HeaderMap {
+        HeaderMap::from_iter([(axum::http::header::HOST, "127.0.0.1:4199".parse().unwrap())])
+    }
+
+    fn api_in(name: &str) -> (Arc<api::Api>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ducky-panel-rpc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (api::Api::new(Arc::new(store::http::Repos::new(dir.clone())), panel_rest::methods()), dir)
+    }
+
+    #[tokio::test]
+    async fn a_question_asked_here_is_answered_by_a_window_and_wakes_the_caller() {
+        let (api, dir) = api_in("ask");
+        let ask = json!({"method": "ask_user", "params": {"conv_id": "chat-rpc-1", "questions": [{"id": "go", "prompt": "Go?"}]}});
+        let caller = tokio::spawn(panel_rpc(State(Arc::clone(&api)), local(), Bytes::from(ask.to_string())));
+        // The fake window: it reads the request from its event poll and answers it.
+        let page = api.push.poll(0, Duration::from_secs(5)).await;
+        let request = page.events.iter().find(|e| e["type"] == "ui_rpc_request").expect("the question went to the windows");
+        assert_eq!((&request["method"], &request["params"]["conv_id"]), (&json!("ask_user"), &json!("chat-rpc-1")));
+        let rid = request["request_id"].as_str().unwrap().to_string();
+        let answer = json!({"args": {"request_id": rid, "payload": {"ok": true, "answers": {"go": {"selected": ["yes"]}}}}});
+        let (status, Json(answered)) = api::router::call(State(Arc::clone(&api)), Path("ui_rpc_respond".into()), local(), Bytes::from(answer.to_string())).await;
+        assert_eq!((status, &answered["result"]), (StatusCode::OK, &json!(true)), "{answered}");
+        let (status, Json(reply)) = tokio::time::timeout(Duration::from_secs(5), caller).await.expect("the caller woke").unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["result"]["answers"]["go"]["selected"], json!(["yes"]), "{reply}");
+        // Answered: the chat's gate is open again, at once.
+        let gate = json!({"method": "question_gate", "params": {"conv_id": "chat-rpc-1"}});
+        let (_, Json(open)) = tokio::time::timeout(Duration::from_secs(5), panel_rpc(State(Arc::clone(&api)), local(), Bytes::from(gate.to_string()))).await.unwrap();
+        assert_eq!(open, json!({"result": {"blocked": false}}));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_broker_answers_this_pc_only_and_leaves_pythons_methods_to_python() {
+        let (api, dir) = api_in("edges");
+        let post = |headers: HeaderMap, body: Value| panel_rpc(State(Arc::clone(&api)), headers, Bytes::from(body.to_string()));
+        let remote = HeaderMap::from_iter([(axum::http::header::HOST, "pc.uefnducky.org".parse().unwrap())]);
+        assert_eq!(post(remote.clone(), json!({"method": "ask_user", "params": {}})).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(panel_rpc_leg(remote, "/__panel_rpc?id=x".parse().unwrap()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(post(local(), json!({"method": "ask_user"})).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(post(local(), json!({"method": "", "params": {}})).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(post(local(), json!({"method": "steer_take", "params": {"conv_id": "c"}})).await.0, StatusCode::NOT_FOUND);
+        let (status, Json(no_id)) = panel_rpc_leg(local(), "/__panel_rpc".parse().unwrap()).await;
+        assert_eq!((status, no_id), (StatusCode::BAD_REQUEST, json!({"error": "id required"})));
+        // An id this broker never gave (Python's, or gone) answers at once.
+        let Json(unknown) = panel_rpc_leg(local(), "/__panel_rpc?id=nope".parse().unwrap()).await.1;
+        assert_eq!(unknown, json!({"result": {"error": "unknown request_id"}}));
+        assert!(["localhost", "[::1]:1", "LOCALHOST:4199"].iter().all(|h| from_this_pc(&HeaderMap::from_iter([(axum::http::header::HOST, h.parse().unwrap())]))));
+        assert!(!from_this_pc(&HeaderMap::from_iter([(axum::http::header::HOST, "127.0.0.1.evil.org".parse().unwrap())])));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -1,5 +1,5 @@
 use server::port::{choose_listener_port, parse_saved_port, saved_port, PortChoice};
-use server::{goes_to_rust, is_backend, is_rust, origin_addr, parse_head, resolve_static, Server};
+use server::{goes_to_rust, is_backend, is_rust, origin_addr, parse_head, resolve_static, Server, QUESTION_BROKER};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -198,6 +198,11 @@ fn preferred_root_serves_index_and_old_root_keeps_its_chunks() {
 
 /// A fake backend that answers one request with its own path, echoing the request bytes.
 fn fake_backend() -> (std::net::SocketAddr, thread::JoinHandle<Vec<u8>>) {
+    fake_answering("from-backend")
+}
+
+/// A fake backend that answers one request with `body` and hands back what it was sent.
+fn fake_answering(body: &'static str) -> (std::net::SocketAddr, thread::JoinHandle<Vec<u8>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let h = thread::spawn(move || {
@@ -205,14 +210,81 @@ fn fake_backend() -> (std::net::SocketAddr, thread::JoinHandle<Vec<u8>>) {
         let mut buf = vec![0u8; 4096];
         let n = s.read(&mut buf).unwrap();
         buf.truncate(n);
-        let body = b"from-backend";
-        let _ = s.write_all(
-            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes(),
-        );
-        let _ = s.write_all(body);
+        let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
         buf
     });
     (addr, h)
+}
+
+// ---- the question broker on Rust ----
+
+fn rpc(addr: std::net::SocketAddr, host: &str, body: &str) -> String {
+    get(addr, &format!("POST /__panel_rpc HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+}
+
+/// A launcher whose broker moved, with a fake Python and a fake Rust backend.
+fn broker_moved(rust_says: &'static str) -> (Server, thread::JoinHandle<Vec<u8>>, thread::JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let srv = Server::start_with(listener, fixtures().join("ui"), Duration::from_secs(30), QUESTION_BROKER);
+    let (python, py_seen) = fake_answering("from-python");
+    let (rust, rs_seen) = fake_answering(rust_says);
+    srv.release_origin(&format!("http://{python}"));
+    srv.rust_gate().release(rust);
+    (srv, py_seen, rs_seen)
+}
+
+#[test]
+fn a_question_goes_to_the_rust_broker_and_its_answer_comes_back() {
+    // The fake Rust backend plays the broker after a window answered through ui_rpc_respond.
+    let (srv, _py, rs_seen) = broker_moved(r#"{"result": {"ok": true, "answers": {"go": {"selected": ["yes"]}}}}"#);
+    let ask = r#"{"method": "ask_user", "params": {"conv_id": "c1", "questions": [{"id": "go"}]}}"#;
+    let resp = rpc(srv.addr(), "127.0.0.1:4199", ask);
+    assert!(resp.ends_with(r#""selected": ["yes"]}}}}"#), "{resp}");
+    let seen = String::from_utf8(rs_seen.join().unwrap()).unwrap();
+    assert!(seen.starts_with("POST /__panel_rpc HTTP/1.1") && seen.ends_with(ask), "the whole body reached Rust: {seen}");
+    // The window's answer itself is a broker path.
+    let answer = parse_head(b"POST /__panel_api/ui_rpc_respond HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    assert!(QUESTION_BROKER.contains(&answer.path.as_str()));
+}
+
+#[test]
+fn pythons_rpc_methods_and_other_pcs_stay_on_python() {
+    for (host, body) in [
+        ("127.0.0.1:4199", r#"{"method": "steer_take", "args": ["c1"]}"#),
+        ("127.0.0.1:4199", r#"{"method": "window_show", "params": {}}"#),
+        ("127.0.0.1:4199", "not json"),
+        ("pc.uefnducky.org", r#"{"method": "ask_user", "params": {}}"#),
+    ] {
+        let (srv, py_seen, _rs) = broker_moved("from-rust");
+        assert!(rpc(srv.addr(), host, body).ends_with("from-python"), "{host} {body}");
+        assert!(String::from_utf8(py_seen.join().unwrap()).unwrap().ends_with(body), "{body}");
+    }
+}
+
+#[test]
+fn a_re_poll_leg_goes_to_the_broker_that_gave_its_id() {
+    let (srv, _py, rs_seen) = broker_moved(r#"{"pending": true, "request_id": "r1"}"#);
+    let resp = get(srv.addr(), "GET /__panel_rpc?id=r1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(resp.starts_with("HTTP/1.1 200") && resp.ends_with(r#""request_id": "r1"}"#), "{resp}");
+    assert!(String::from_utf8(rs_seen.join().unwrap()).unwrap().starts_with("GET /__panel_rpc?id=r1"));
+    // Rust never gave this id (a desktop spotlight's): Python answers the leg.
+    let (srv, py_seen, _rs) = broker_moved(r#"{"result": {"error": "unknown request_id"}}"#);
+    assert!(get(srv.addr(), "GET /__panel_rpc?id=py1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").ends_with("from-python"));
+    assert!(String::from_utf8(py_seen.join().unwrap()).unwrap().starts_with("GET /__panel_rpc?id=py1"));
+}
+
+#[test]
+fn until_the_broker_moves_every_rpc_is_pythons() {
+    assert!(!is_rust("/__panel_rpc") || QUESTION_BROKER.iter().all(|p| is_rust(p)));
+    let srv = Server::bind(0, fixtures().join("ui"), Duration::from_secs(30)).unwrap();
+    let (python, py_seen) = fake_answering("from-python");
+    let (rust, _rs) = fake_answering("from-rust");
+    srv.release_origin(&format!("http://{python}"));
+    srv.rust_gate().release(rust);
+    if !is_rust("/__panel_rpc") {
+        assert!(rpc(srv.addr(), "127.0.0.1", r#"{"method": "ask_user", "params": {}}"#).ends_with("from-python"));
+        py_seen.join().unwrap();
+    }
 }
 
 #[test]
