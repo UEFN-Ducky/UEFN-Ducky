@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{json, Map, Value};
 
@@ -21,6 +22,9 @@ pub const CORE_ID: &str = "core";
 pub const PLUGINS_DIR: &str = "uefn_plugins";
 pub const PLUGIN_MANIFEST: &str = "plugin.json";
 pub const DEFAULT_COMMERCIAL_LICENSE: &str = "All Rights Reserved";
+
+/// How many times a pass walked the plugin tree: tests check one pass is one walk.
+pub static TREE_WALKS: AtomicUsize = AtomicUsize::new(0);
 
 /// `^[a-z][a-z0-9_-]{0,63}$`: a pack, sub-skill or plugin id.
 pub fn valid_id(id: &str) -> bool {
@@ -123,6 +127,7 @@ impl Pass {
     }
 
     pub fn with_bundled(appdata: &Path, enabled: &HashSet<String>, bundled: Option<PathBuf>) -> Pass {
+        TREE_WALKS.fetch_add(1, Ordering::Relaxed);
         let plugins = appdata.join(PLUGINS_DIR);
         let mut owned: BTreeMap<String, Owned> = BTreeMap::new();
         let mut listed = Vec::new();
