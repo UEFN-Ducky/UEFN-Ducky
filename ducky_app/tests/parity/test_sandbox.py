@@ -145,6 +145,16 @@ def test_the_allow_card_and_its_answers_are_pythons(rust_store, monkeypatch) -> 
         assert _probe(rust_store, "card_answer", answer=answer) == policy.ask_to_run("chat-1", "Run a command", "echo"), answer
 
 
+def test_a_sandbox_command_in_a_workflow_still_asks(rust_store) -> None:
+    """Python's sandbox card ignores workflow grants: a held grant for this very command, from
+    a run this chat started, still shows the card when the chat allows nothing."""
+    from backend.tools.panel import permission_prompt
+
+    for conv, command in (("parity-sandbox-wf", "npm test"), ("parity-sandbox-wf", ""), ("", "npm test")):
+        expected = bool(conv) and permission_prompt.allows_sandbox(conv)
+        assert _probe(rust_store, "skips_card", conv_id=conv, command=command) is expected is False, (conv, command)
+
+
 def test_fetch_clone_setup_and_mcp_refuse_the_same(rust_store, python) -> None:
     """Every case is refused before anything downloads, clones or starts."""
     seen = []

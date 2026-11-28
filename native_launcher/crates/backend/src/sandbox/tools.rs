@@ -3,9 +3,8 @@
 //!
 //! The card ([`ask_to_run`]) is the question store's (`agent/turn/questions.rs`), shown in
 //! the chat as `ducky_ask_user` shows one; no card when the chat allows sandbox commands or
-//! everything, or the call comes from a workflow the grants cover
-//! ([`crate::terminals::tools::auto_approved`]: its typed command, or a run started by a
-//! chat that allows everything).
+//! everything ([`skips_card`]). A workflow's grants never count here: Python's sandbox card
+//! ignores them (only `ducky_terminal_run` honours them).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -99,10 +98,23 @@ async fn ask(api: &Arc<Api>, conv: &str, questions: Value, title: &str) -> Value
     questions::wait(&mut answer, CARD_WAIT).await.unwrap_or_else(|| json!({"ok": false, "error": NO_CARD}))
 }
 
+/// No card for this call: its chat allows sandbox commands (or everything). Only the chat
+/// counts, never a workflow grant the identity carries.
+pub async fn skips_card(who: &Value) -> bool {
+    chat_allows_sandbox(&chat(who)).await
+}
+
+async fn chat_allows_sandbox(conv: &str) -> bool {
+    if conv.is_empty() {
+        return false;
+    }
+    let (kv, cid) = (Kv::open().await, conv.to_string());
+    tokio::task::spawn_blocking(move || allows_sandbox(&kv, &cid)).await.unwrap_or(false)
+}
+
 /// `ask_to_run`: "once", "sandbox", or why not. No card when the chat already allows it.
 pub async fn ask_to_run(api: &Arc<Api>, conv: &str, what: &str, detail: &str) -> String {
-    let (kv, cid) = (Kv::open().await, conv.to_string());
-    if tokio::task::spawn_blocking(move || allows_sandbox(&kv, &cid)).await.unwrap_or(false) {
+    if chat_allows_sandbox(conv).await {
         return "sandbox".into();
     }
     let answer = card_answer(&ask(api, conv, card(what, detail), "Sandbox").await);
@@ -116,9 +128,6 @@ pub async fn ask_to_run(api: &Arc<Api>, conv: &str, what: &str, detail: &str) ->
 /// `_approved`: '' when the person allowed it, else why not.
 async fn approved(who: &Value, what: &str, detail: &str) -> String {
     let conv = chat(who);
-    if crate::workflows::grants::in_workflow(who) && crate::terminals::tools::auto_approved(who, &conv, detail).await {
-        return String::new();
-    }
     if conv.is_empty() {
         return NO_CHAT.into();
     }
@@ -341,6 +350,14 @@ mod tests {
         let card = super::card("Run a command", &"x".repeat(2000));
         assert_eq!(card[0]["detail"].as_str().map(str::len), Some(1500));
         assert_eq!(card[0]["prompt"], "Run this in the chat's sandbox? Run a command");
+    }
+
+    #[tokio::test]
+    async fn a_workflow_grant_never_skips_the_sandbox_card() {
+        use crate::workflows::grants::{hold, Grant};
+        let held = hold(Grant { typed_command: "npm test".into(), run_chat: String::new() });
+        assert!(!super::skips_card(&held.identity()).await);
+        assert_eq!(super::approved(&held.identity(), "Run a command", "npm test").await, super::NO_CHAT);
     }
 
     #[tokio::test]

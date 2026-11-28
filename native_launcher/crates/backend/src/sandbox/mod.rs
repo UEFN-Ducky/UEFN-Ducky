@@ -925,6 +925,14 @@ pub fn probe(what: &str, body: &Value) -> Value {
 async fn probe_async(what: &str, body: &Value) -> Value {
     match what {
         "reject_url" => json!(fetch::reject_url(body["url"].as_str().unwrap_or_default()).await),
+        "skips_card" => {
+            use crate::workflows::grants::{hold, Grant};
+            let field = |name: &str| body[name].as_str().unwrap_or_default().to_string();
+            let held = hold(Grant { typed_command: field("command"), run_chat: field("conv_id") });
+            let mut who = held.identity();
+            who["conv_id"] = json!(field("conv_id"));
+            json!(tools::skips_card(&who).await)
+        }
         _ => probe(what, body),
     }
 }
