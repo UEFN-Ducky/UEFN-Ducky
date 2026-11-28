@@ -1,0 +1,347 @@
+//! Show me on a window (`window_spotlight.prepare_window_show`): find the window each step
+//! names, pin each box to its nearest corner, and save the first box drawn on a capture for
+//! the agent. The overlay itself is the window process's `window_show`; this only builds the
+//! message it gets.
+
+use regex::RegexBuilder;
+use serde_json::{json, Value};
+
+use super::{Hwnd, Win};
+use crate::sandbox::capture::{png, Picture};
+use crate::store::pyjson::repr;
+
+const MIN_PX: f64 = 8.0;
+const RING: [u8; 3] = [124, 92, 255];
+pub const WAYLAND_NOTE: &str = "Wayland does not let an app draw over other apps' windows, so the desktop spotlight is off here. Ducky can only highlight controls inside its own window.";
+
+/// What the spotlight reads from the desktop. [`prepare_window_show`] uses the real one.
+pub trait Desk {
+    fn wayland(&self) -> bool;
+    /// `list_uefn_windows`: UEFN's windows, rect `{}` when hidden.
+    fn uefn_windows(&self) -> Vec<Win>;
+    /// `_list_top_windows`: every shown, titled top-level window.
+    fn top_windows(&self) -> Vec<Win>;
+    /// `_window_info`: one shown window by its handle.
+    fn window(&self, hwnd: Hwnd) -> Option<Win>;
+    fn grab(&self, bounds: [i32; 4]) -> Option<Picture>;
+    /// `save_capture_for_agents(png, prefix="spotlight")`.
+    fn save(&self, png: &[u8]) -> Result<Value, String>;
+}
+
+fn row(w: &Win) -> Value {
+    json!({"ok": true, "hwnd": w.hwnd, "title": w.title, "rect": w.rect, "owned": w.owned})
+}
+
+fn side(rect: &Value, key: &str) -> i64 {
+    rect[key].as_i64().unwrap_or(0)
+}
+
+/// `_largest`: the biggest unowned window (the first on a tie), else the biggest of all.
+fn largest(wins: &[Win]) -> Value {
+    let unowned: Vec<&Win> = wins.iter().filter(|w| !w.owned).collect();
+    let pool: Vec<&Win> = if unowned.is_empty() { wins.iter().collect() } else { unowned };
+    let area = |w: &Win| side(&w.rect, "width") * side(&w.rect, "height");
+    let mut best = pool[0];
+    for w in &pool[1..] {
+        if area(w) > area(best) {
+            best = w;
+        }
+    }
+    row(best)
+}
+
+/// `resolve_window`: `uefn`, a window title regex, or a handle.
+pub fn resolve_window(desk: &dyn Desk, spec: &str) -> Value {
+    let name = Some(spec.trim()).filter(|s| !s.is_empty()).unwrap_or("uefn");
+    if name.bytes().all(|b| b.is_ascii_digit()) {
+        let hwnd = name.parse::<Hwnd>().unwrap_or(0);
+        return desk.window(hwnd).map(|w| row(&Win { owned: false, ..w })).unwrap_or_else(|| json!({"ok": false, "error": format!("window {hwnd} is not visible")}));
+    }
+    if name.eq_ignore_ascii_case("uefn") {
+        let wins: Vec<Win> = desk.uefn_windows().into_iter().filter(|w| w.rect.as_object().is_some_and(|r| !r.is_empty())).collect();
+        return if wins.is_empty() { json!({"ok": false, "error": "UEFN is not open"}) } else { largest(&wins) };
+    }
+    let pat = match RegexBuilder::new(name).case_insensitive(true).build() {
+        Ok(p) => p,
+        Err(e) => return json!({"ok": false, "error": format!("bad window pattern: {e}")}),
+    };
+    let hits: Vec<Win> = desk.top_windows().into_iter().filter(|w| pat.is_match(&w.title)).collect();
+    if hits.is_empty() {
+        return json!({"ok": false, "error": format!("no window matching {}", repr(&json!(name)))});
+    }
+    largest(&hits)
+}
+
+fn frac(box_: &Value, key: &str) -> f64 {
+    match &box_[key] {
+        Value::String(s) => s.trim().parse().unwrap_or(0.0),
+        v => v.as_f64().unwrap_or(0.0),
+    }
+}
+
+/// `anchor_box`: a fraction box pinned to the window corner nearest it, in pixels.
+pub fn anchor_box(box_: &Value, win_w: i64, win_h: i64) -> Value {
+    let (width, height) = (win_w.max(1) as f64, win_h.max(1) as f64);
+    let (mut x, mut y) = (frac(box_, "x") * width, frac(box_, "y") * height);
+    let (w, h) = (MIN_PX.max(frac(box_, "w") * width), MIN_PX.max(frac(box_, "h") * height));
+    if x + w > width {
+        x = (width - w).max(0.0);
+    }
+    if y + h > height {
+        y = (height - h).max(0.0);
+    }
+    let (ax, ox) = if x + w / 2.0 <= width / 2.0 { ("left", x) } else { ("right", width - (x + w)) };
+    let (ay, oy) = if y + h / 2.0 <= height / 2.0 { ("top", y) } else { ("bottom", height - (y + h)) };
+    json!({"ax": ax, "ay": ay, "ox": ox, "oy": oy, "w": w, "h": h})
+}
+
+/// `str(step.get(key) or "")`.
+fn text_of(step: &Value, key: &str) -> String {
+    step.get(key).filter(|v| crate::store::pyjson::truthy(v)).map(crate::store::pyjson::pystr).unwrap_or_default()
+}
+
+fn spec_of(step: &Value, default_window: &str) -> String {
+    let given = step.get("window").filter(|v| crate::store::pyjson::truthy(v)).map(crate::store::pyjson::pystr);
+    let spec = given.unwrap_or_else(|| Some(default_window).filter(|d| !d.is_empty()).unwrap_or("uefn").to_string());
+    Some(spec.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "uefn".into())
+}
+
+/// `_annotate`: the window captured with the box outlined (4 px, inside the box), saved.
+pub fn annotate(desk: &dyn Desk, hwnd: Hwnd, box_: &Value) -> Value {
+    let Some(found) = desk.window(hwnd) else { return json!({"capture_error": "window is not visible"}) };
+    let bounds = ["left", "top", "right", "bottom"].map(|k| side(&found.rect, k) as i32);
+    let Some(mut p) = desk.grab(bounds) else { return json!({"capture_error": "the screen could not be read"}) };
+    let (width, height) = (f64::from(p.width), f64::from(p.height));
+    let x = (frac(box_, "x") * width) as i64;
+    let y = (frac(box_, "y") * height) as i64;
+    let w = 2.max((frac(box_, "w") * width) as i64);
+    let h = 2.max((frac(box_, "h") * height) as i64);
+    for py in y..=y + h {
+        for px in x..=x + w {
+            let edge = px < x + 4 || px > x + w - 4 || py < y + 4 || py > y + h - 4;
+            if edge && px >= 0 && py >= 0 && px < i64::from(p.width) && py < i64::from(p.height) {
+                let at = (py as usize * p.width as usize + px as usize) * 3;
+                p.rgb[at..at + 3].copy_from_slice(&RING);
+            }
+        }
+    }
+    match desk.save(&png(&p)) {
+        Ok(saved) if saved["ok"] == json!(true) => {
+            let path = saved["path"].as_str().unwrap_or_default().to_string();
+            let capture = saved["capture_path"].as_str().filter(|s| !s.is_empty()).map_or(path.clone(), str::to_string);
+            json!({"path": path, "capture_path": capture, "media_url": saved["media_url"].as_str().unwrap_or_default()})
+        }
+        Ok(saved) => json!({"capture_error": saved["error"].as_str().unwrap_or("screenshot was not saved")}),
+        Err(e) => json!({"capture_error": e}),
+    }
+}
+
+/// `prepare_window_show` on any desk: `{"rpc": {hwnd, window, steps}, "preview": {...}}`, or
+/// `{"error": ...}` (with `"reason": "wayland"` there).
+pub fn prepare(desk: &dyn Desk, steps: &[Value], default_window: &str) -> Value {
+    if steps.is_empty() {
+        return json!({"error": "nothing to show"});
+    }
+    if desk.wayland() {
+        return json!({"error": WAYLAND_NOTE, "reason": "wayland"});
+    }
+    let mut cache: Vec<(String, Value)> = Vec::new();
+    let mut prepared = Vec::new();
+    for step in steps {
+        let spec = spec_of(step, default_window);
+        let found = match cache.iter().find(|(s, _)| *s == spec) {
+            Some((_, f)) => f.clone(),
+            None => {
+                let f = resolve_window(desk, &spec);
+                cache.push((spec, f.clone()));
+                f
+            }
+        };
+        if found["ok"] != json!(true) {
+            return json!({"error": found["error"].as_str().unwrap_or("window not found")});
+        }
+        let anchor = anchor_box(&step["box"], side(&found["rect"], "width"), side(&found["rect"], "height"));
+        prepared.push(json!({
+            "title": text_of(step, "title"),
+            "body": text_of(step, "body"),
+            "click": step.get("click").is_some_and(crate::store::pyjson::truthy),
+            "hwnd": found["hwnd"],
+            "anchor": anchor,
+        }));
+    }
+    let first_spec = spec_of(&steps[0], default_window);
+    let first = &cache.iter().find(|(s, _)| *s == first_spec).expect("the first step was resolved").1;
+    let hwnd = first["hwnd"].as_i64().unwrap_or(0);
+    let preview = annotate(desk, hwnd, &steps[0]["box"]);
+    let title = first["title"].as_str().unwrap_or_default();
+    let label = [title, default_window].into_iter().find(|s| !s.is_empty()).unwrap_or("uefn");
+    json!({"rpc": {"hwnd": hwnd, "window": label, "steps": prepared}, "preview": preview})
+}
+
+/// The desktop as it is. ponytail: on Linux a window by id comes from wmctrl's client list,
+/// where Python asks Xlib about any window; on Linux the title list is wmctrl's too.
+struct Live {
+    conv_id: String,
+}
+
+impl Desk for Live {
+    fn wayland(&self) -> bool {
+        cfg!(target_os = "linux") && super::x11::is_wayland(&super::host::System)
+    }
+    fn uefn_windows(&self) -> Vec<Win> {
+        super::sys::windows()
+    }
+    fn top_windows(&self) -> Vec<Win> {
+        os::top_windows()
+    }
+    fn window(&self, hwnd: Hwnd) -> Option<Win> {
+        os::window(hwnd)
+    }
+    fn grab(&self, bounds: [i32; 4]) -> Option<Picture> {
+        super::sys::grab_screen(bounds)
+    }
+    fn save(&self, png: &[u8]) -> Result<Value, String> {
+        super::live::save_capture(png, "spotlight", &self.conv_id)
+    }
+}
+
+#[cfg(windows)]
+mod os {
+    use super::super::popups::rect_row;
+    use super::super::win;
+    use super::{Hwnd, Win};
+
+    pub fn window(hwnd: Hwnd) -> Option<Win> {
+        let b = win::window_box(hwnd as win::Hwnd)?;
+        Some(Win { hwnd, title: win::text(hwnd as win::Hwnd), owned: false, rect: rect_row(b) })
+    }
+    pub fn top_windows() -> Vec<Win> {
+        win::top_windows()
+            .into_iter()
+            .filter(|h| win::visible(*h))
+            .filter_map(|h| {
+                let b = win::window_box(h)?;
+                let title = win::text(h);
+                (!title.is_empty()).then(|| Win { hwnd: h as Hwnd, title, owned: win::owner(h) != 0, rect: rect_row(b) })
+            })
+            .collect()
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod os {
+    use super::super::host::System;
+    use super::super::popups::rect_row;
+    use super::super::x11;
+    use super::{Hwnd, Win};
+
+    pub fn window(hwnd: Hwnd) -> Option<Win> {
+        top_windows().into_iter().find(|w| w.hwnd == hwnd)
+    }
+    pub fn top_windows() -> Vec<Win> {
+        x11::x11_windows(&System).into_iter().filter(|w| !w.title.is_empty()).map(|w| Win { hwnd: w.xid, owned: w.transient_for != 0, rect: rect_row(w.rect), title: w.title }).collect()
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod os {
+    use super::{Hwnd, Win};
+
+    pub fn window(_hwnd: Hwnd) -> Option<Win> {
+        None
+    }
+    pub fn top_windows() -> Vec<Win> {
+        Vec::new()
+    }
+}
+
+/// `prepare_window_show(steps, default_window)` for `ducky_ui_show`'s box steps. It reads
+/// the desktop and writes the capture: call it inside `spawn_blocking`. `conv_id` is the
+/// calling chat (the capture lands in its attachments; empty: Ducky's tool captures).
+pub fn prepare_window_show(steps: &[Value], default_window: &str, conv_id: &str) -> Value {
+    prepare(&Live { conv_id: conv_id.to_string() }, steps, default_window)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::sandbox::capture::read_own_png;
+
+    /// The same desk and answers as `tests/parity/test_windowtools_spotlight.py`.
+    #[derive(Default)]
+    struct Fake {
+        uefn: bool,
+        saved: RefCell<Vec<Vec<u8>>>,
+    }
+
+    fn win(hwnd: Hwnd, title: &str, owned: bool, w: i32, h: i32) -> Win {
+        Win { hwnd, title: title.into(), owned, rect: super::super::popups::rect_row([0, 0, w, h]) }
+    }
+
+    impl Desk for Fake {
+        fn wayland(&self) -> bool {
+            false
+        }
+        fn uefn_windows(&self) -> Vec<Win> {
+            if self.uefn { vec![win(21, "Unreal Editor for Fortnite", false, 200, 100), win(22, "", false, 0, 0)] } else { Vec::new() }
+        }
+        fn top_windows(&self) -> Vec<Win> {
+            vec![win(11, "Notepad - a.txt", false, 200, 100), win(12, "Notepad small", false, 50, 50), win(13, "Notepad dialog", true, 1000, 1000)]
+        }
+        fn window(&self, hwnd: Hwnd) -> Option<Win> {
+            self.top_windows().into_iter().find(|w| w.hwnd == hwnd)
+        }
+        fn grab(&self, [l, t, r, b]: [i32; 4]) -> Option<Picture> {
+            let (width, height) = ((r - l) as u32, (b - t) as u32);
+            Some(Picture { width, height, rgb: vec![10; (width * height * 3) as usize] })
+        }
+        fn save(&self, png: &[u8]) -> Result<Value, String> {
+            self.saved.borrow_mut().push(png.to_vec());
+            Ok(json!({"ok": true, "path": "/x/spotlight.png", "media_url": "u"}))
+        }
+    }
+
+    fn steps() -> Vec<Value> {
+        vec![
+            json!({"window": "notepad", "box": {"x": 0.125, "y": 0.25, "w": 0.25, "h": 0.125}, "title": "Save", "body": "Saves.", "click": true}),
+            json!({"window": "notepad", "box": {"x": 0.75, "y": 0.75, "w": 0.125, "h": 0.125}}),
+        ]
+    }
+
+    #[test]
+    fn steps_pin_to_the_largest_unowned_match_and_the_first_box_is_drawn() {
+        let desk = Fake::default();
+        let out = prepare(&desk, &steps(), "uefn");
+        assert_eq!(
+            out,
+            json!({"rpc": {"hwnd": 11, "window": "Notepad - a.txt", "steps": [
+                {"title": "Save", "body": "Saves.", "click": true, "hwnd": 11, "anchor": {"ax": "left", "ay": "top", "ox": 25.0, "oy": 25.0, "w": 50.0, "h": 12.5}},
+                {"title": "", "body": "", "click": false, "hwnd": 11, "anchor": {"ax": "right", "ay": "bottom", "ox": 25.0, "oy": 12.5, "w": 25.0, "h": 12.5}},
+            ]}, "preview": {"path": "/x/spotlight.png", "capture_path": "/x/spotlight.png", "media_url": "u"}})
+        );
+        let p = read_own_png(&desk.saved.borrow()[0]).unwrap();
+        let at = |x: usize, y: usize| p.rgb[(y * 200 + x) * 3..(y * 200 + x) * 3 + 3].to_vec();
+        for (x, y) in [(25, 25), (28, 30), (75, 37), (50, 34), (72, 26)] {
+            assert_eq!(at(x, y), RING.to_vec(), "({x}, {y})");
+        }
+        for (x, y) in [(24, 25), (50, 30), (76, 37), (50, 38), (29, 29)] {
+            assert_eq!(at(x, y), vec![10, 10, 10], "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn refusals() {
+        let desk = Fake::default();
+        assert_eq!(prepare(&desk, &[], "uefn"), json!({"error": "nothing to show"}));
+        assert_eq!(prepare(&desk, &[json!({"box": {"x": 0, "y": 0, "w": 0.5, "h": 0.5}})], ""), json!({"error": "UEFN is not open"}));
+        assert_eq!(prepare(&desk, &[json!({"window": "nomatch", "box": {}})], "uefn"), json!({"error": "no window matching 'nomatch'"}));
+        assert_eq!(prepare(&desk, &[json!({"window": "99", "box": {}})], "uefn"), json!({"error": "window 99 is not visible"}));
+        let uefn = Fake { uefn: true, ..Fake::default() };
+        let out = prepare(&uefn, &[json!({"box": {"x": 0.5, "y": 0.5, "w": 0.25, "h": 0.25}})], "uefn");
+        assert_eq!(out["rpc"]["hwnd"], 21);
+        assert_eq!(out["rpc"]["window"], "Unreal Editor for Fortnite");
+        assert_eq!(out["preview"], json!({"capture_error": "window is not visible"}));
+    }
+}

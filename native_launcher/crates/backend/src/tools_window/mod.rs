@@ -10,6 +10,8 @@ pub mod images;
 pub mod mac;
 pub mod popups;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub mod spotlight;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod view_image;
 #[cfg(windows)]
 mod win;
