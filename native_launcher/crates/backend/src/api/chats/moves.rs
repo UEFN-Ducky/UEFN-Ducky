@@ -104,7 +104,7 @@ impl Sidebar<'_> {
     }
 
     /// `conversation_descendant_ids`: the chats this one started, and theirs, parents first.
-    async fn descendants(&self, conv_id: &str) -> Result<Vec<String>, String> {
+    pub(super) async fn descendants(&self, conv_id: &str) -> Result<Vec<String>, String> {
         let home = self.chats.conv_project_id(self.who.id.clone(), conv_id.to_string()).await.map_err(failed)?;
         let started = self.chats.conv_ids_by_parent(self.who.id.clone(), home.unwrap_or_else(|| ONE_LIST.into())).await.map_err(failed)?;
         let children = |id: &str| started.get(id).and_then(Value::as_array).into_iter().flatten().map(pystr).collect();

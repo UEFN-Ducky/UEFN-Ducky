@@ -21,6 +21,7 @@ use crate::store::pyjson::{float, int, pystr, truthy};
 mod groups;
 mod layout;
 mod local;
+mod merge;
 mod messages;
 mod moves;
 mod teams;
@@ -160,17 +161,6 @@ impl Sidebar<'_> {
         folders.push(folder.clone());
         self.save(&folders).await?;
         Ok(folder)
-    }
-
-    /// `merge_into_one_list`: rows an older version stored per project move into the
-    /// one list first.
-    /// ponytail: the move (rows and each chat's attachment folder) is the Python
-    /// backend's; port it with the attachments, until then such a list is left to Python.
-    async fn one_list(&self) -> Result<(), String> {
-        match self.chats.rows_outside(self.who.id.clone(), ONE_LIST.into()).await.map_err(failed)? {
-            true => Err("chats are not merged into one list yet".to_string()),
-            false => Ok(()),
-        }
     }
 
     /// The chats, without their messages, in stored order.

@@ -261,6 +261,20 @@ impl Sidebar<'_> {
         }
         Ok(())
     }
+
+    /// The layout itself: folders, then chats, then every roster and the dragged rows'
+    /// teams; every window reloads its list.
+    pub(super) async fn lay_out(&self, folders: &[Value], chats: &[Value]) -> Result<(), String> {
+        let known = self.place_folders(folders).await?;
+        self.place_chats(chats, &known).await?;
+        self.rebuild_rosters().await?;
+        // Dragging in or out of a group folder changes its team, leader and parent.
+        let dragged = chats.iter().filter(|row| row.is_object()).map(|row| named(row, "id", ""));
+        let groups = folders.iter().filter(|row| row.is_object()).map(|row| named(row, "group_hub_id", ""));
+        self.sync_teams(&dragged.chain(groups).collect::<Vec<_>>(), "").await?;
+        self.api.publish(vec![removed(&[], &[])]);
+        Ok(())
+    }
 }
 
 /// Save the tree the sidebar shows after a drag: `payload` holds `folders` (id,
@@ -276,15 +290,7 @@ pub async fn apply_sidebar_layout(api: Arc<Api>, args: Fields) -> Result<Value, 
     if !project.is_empty() && project != ONE_LIST {
         return Err(format!("Unknown project: {project}"));
     }
-    let sidebar = sidebar(&api).await?;
-    let known = sidebar.place_folders(folders).await?;
-    sidebar.place_chats(chats, &known).await?;
-    sidebar.rebuild_rosters().await?;
-    // Dragging in or out of a group folder changes its team, leader and parent.
-    let dragged = chats.iter().filter(|row| row.is_object()).map(|row| named(row, "id", ""));
-    let groups = folders.iter().filter(|row| row.is_object()).map(|row| named(row, "group_hub_id", ""));
-    sidebar.sync_teams(&dragged.chain(groups).collect::<Vec<_>>(), "").await?;
-    api.publish(vec![removed(&[], &[])]);
+    sidebar(&api).await?.lay_out(folders, chats).await?;
     Ok(Value::Null)
 }
 
