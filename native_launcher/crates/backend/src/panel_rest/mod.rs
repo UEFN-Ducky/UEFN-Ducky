@@ -1,8 +1,10 @@
 //! The panel methods R2 had left (`frontend/ui_web/panel_api*.py`, `remote_link/`, `lag/`),
 //! and the Verse editor's test routes.
 
+pub mod panel;
 pub mod remote;
 pub mod remote_trust;
+pub mod ui_rpc;
 pub mod workspace;
 
 use std::collections::HashMap;
@@ -35,17 +37,26 @@ pub fn methods() -> HashMap<&'static str, Method> {
         workspace::save_editor_workspace => Anyone,
         workspace::report_editor_state => Anyone,
         workspace::remote_deny_methods => Anyone,
+        panel::ui_rpc_respond => Anyone,
+        panel::ui_rpc_pending_questions => Anyone,
+        panel::ui_rpc_ack => Anyone,
+        panel::ui_rpc_claim => Anyone,
+        panel::ui_rpc_active => Anyone,
+        panel::report_ui_perf => Anyone,
     }
 }
 
 /// Parity test routes: `POST /__rs/agent_sync/{what}` (`agent_sync::probe`) and
-/// `POST /__rs/remote_trust/{what}` (`remote::probe`).
+/// `POST /__rs/remote_trust/{what}` (`remote::probe`) and `POST /__rs/ui_rpc/{what}`
+/// (`panel::probe`).
 /// ponytail: `verse_editor` has no slot in `lib.rs`'s area list, so its route rides here.
 pub fn routes(api: Arc<Api>) -> Router {
     let sync = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(agent_sync::probe(&api, &what, &body).await) };
     let trust = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(remote::probe(&api, &what, &body).await) };
+    let rpc = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(panel::probe(&api, &what, &body).await) };
     Router::new()
         .route("/__rs/agent_sync/{what}", post(sync))
         .route("/__rs/remote_trust/{what}", post(trust))
+        .route("/__rs/ui_rpc/{what}", post(rpc))
         .with_state(api)
 }

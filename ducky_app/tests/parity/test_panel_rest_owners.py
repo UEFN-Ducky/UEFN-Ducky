@@ -58,6 +58,9 @@ BY_METHOD = {
     # panel_api
     **_each("R5.6b", "set_visible_chats answer_late_question"),
     **_each("R6.3", "set_visible_terminals"),
+    # The window's crash reload goes with the window; the listener status with the bridge's fetch.
+    **_each("R7.3", "report_open_tabs get_restore_tabs"),
+    **_each("R4.3", "get_listener_status restart_listener"),
     # panel_api_automations: the runner
     **_each(
         "R6.2",
@@ -100,7 +103,7 @@ BY_METHOD = {
         "R2.8",
         "apply_ide test_ide get_ide_statuses deploy move_to_linux consume_pending_deep_links "
         "consume_pending_open_files copy_text import_sound_file ducky_link_call ducky_link_list ducky_link_open "
-        "run_network_test remote_deny_methods rtc_event rtc_reply rtc_signal direct_rtc_answer direct_rtc_connect "
+        "remote_deny_methods rtc_event rtc_reply rtc_signal direct_rtc_answer direct_rtc_connect "
         "get_editor_workspace save_editor_workspace get_workspace_dock save_workspace_dock get_header_visibility "
         "save_header_visibility report_editor_state open_external_url open_path_in_explorer "
         "open_project_path_in_explorer pick_project_path",
@@ -114,7 +117,7 @@ BY_METHOD = {
     **_each(
         "R2.6h",
         "apply_auto_update_now apply_update cancel_update check_auto_update_now get_app_update_status "
-        "get_auto_update_status get_update_progress report_update_ui launch_uninstall open_download_page",
+        "get_auto_update_status get_update_progress report_update_ui launch_uninstall open_download_page run_network_test",
     ),
     **_each("R2.6a", "get_app_patch_notes get_install_info get_version get_whats_new mark_whats_new_seen"),
     **_each(
