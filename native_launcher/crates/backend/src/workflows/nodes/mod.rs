@@ -202,7 +202,7 @@ fn file_refs(raw: &Value, kind: &str) -> Vec<Value> {
     out
 }
 
-fn input_value(ntype: &str, cfg: &Fields) -> Result<Value, String> {
+pub fn input_value(ntype: &str, cfg: &Fields) -> Result<Value, String> {
     let raw = cfg.get("value").cloned().unwrap_or(Value::Null);
     Ok(match ntype {
         "input.text" => json!({"text": if raw.is_null() { String::new() } else { pystr(&raw) }}),

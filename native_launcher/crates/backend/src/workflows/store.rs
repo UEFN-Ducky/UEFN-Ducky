@@ -456,11 +456,15 @@ pub async fn list_workflows(api: Arc<Api>, _args: Fields) -> Result<Value, Strin
     Ok(json!({"ok": true, "workflows": rows.iter().map(|wf| summary(wf, &triggers)).collect::<Vec<_>>()}))
 }
 
-/// ponytail: Python also gives every picked file and run output a fresh media link
-/// (`media.refresh_links`); that link server moves with the media port (R6.2).
+/// `get_workflow`, with a fresh media link on every picked file and run output (`refresh_links`).
 pub async fn get_workflow_call(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     match get_workflow(&api, &text(args.get("workflow_id"))).await {
-        Ok(wf) => Ok(found(wf)),
+        Ok(Some(wf)) => {
+            let data_dir = api.repos.data_dir().to_path_buf();
+            let wf = tokio::task::spawn_blocking(move || super::nodes::files::refresh_links(&data_dir, wf)).await.map_err(|e| e.to_string())?;
+            Ok(found(Some(wf)))
+        }
+        Ok(None) => Ok(found(None)),
         Err(why) => refused(why),
     }
 }

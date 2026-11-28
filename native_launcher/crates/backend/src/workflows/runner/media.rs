@@ -13,12 +13,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use super::super::catalog::{self, Plugins};
 use super::super::expr::{as_number, Num};
 use super::super::graph::text;
-use super::super::nodes::files::{file_ref, is_file_ref, kind_of, path_of, with_url};
+use super::super::nodes::files::{file_ref, kind_of, path_of, with_url};
 use super::super::services;
 use super::{Fields, Runner};
 use crate::store::pyjson::{pystr, truthy};
@@ -1051,21 +1051,6 @@ fn blender_export(run: &Runner, cfg: &Fields, folder: &Path) -> Fields {
     out.insert("ok".into(), json!(true));
     out.insert("outputs".into(), json!({"mesh": with_url(run.api.repos.data_dir(), &file_ref(&out_s, "mesh"))}));
     out
-}
-
-/// `refs_with_urls`: every file ref inside a value gets a fresh link.
-pub fn refs_with_urls(data_dir: &Path, value: &Value, depth: usize) -> Value {
-    if depth > 4 {
-        return value.clone();
-    }
-    if is_file_ref(value) {
-        return with_url(data_dir, value);
-    }
-    match value {
-        Value::Array(items) => Value::Array(items.iter().map(|i| refs_with_urls(data_dir, i, depth + 1)).collect()),
-        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), refs_with_urls(data_dir, v, depth + 1))).collect::<Map<_, _>>()),
-        _ => value.clone(),
-    }
 }
 
 /// The image / 3D / send-on step types, or None when `ntype` isn't one.

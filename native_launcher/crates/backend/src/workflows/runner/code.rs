@@ -50,8 +50,8 @@ struct CodeHost {
     api: Arc<Api>,
     rt: tokio::runtime::Handle,
     /// Test with dry run: tool calls are recorded, not made.
-    pub dry_run: bool,
-    pub calls: Vec<Value>,
+    dry_run: bool,
+    calls: Arc<std::sync::Mutex<Vec<Value>>>,
     folder: std::path::PathBuf,
     nid: String,
     spend: bool,
@@ -85,6 +85,10 @@ impl CodeHost {
         if self.spend {
             config.insert("spend".into(), json!(true));
         }
+        self.record(json!({"name": ntype, "args": {"input": values, "config": config}, "dry_run": self.dry_run, "builtin": true}));
+        if self.dry_run {
+            return Ok(json!({"ok": true, "dry_run": true}));
+        }
         let Some(spec) = self.specs.get(&ntype).cloned() else { return Err(format!("There is no {ntype} node on this PC.")) };
         self.counter += 1;
         let label = Some(text(spec.get("label"))).filter(|l| !l.is_empty()).unwrap_or_else(|| ntype.clone());
@@ -111,6 +115,15 @@ impl CodeHost {
         Ok(Value::Object(pins.iter().map(|p| text(p.get("id"))).map(|id| (id.clone(), result.get(&id).cloned().unwrap_or(Value::Null))).collect()))
     }
 
+    /// `_record`: the first 200 calls, for Test's list.
+    fn record(&self, entry: Value) {
+        if let Ok(mut calls) = self.calls.lock() {
+            if calls.len() < 200 {
+                calls.push(entry);
+            }
+        }
+    }
+
     fn scope(&self, raw: Option<&Value>, what: &str) -> Result<Option<Fields>, String> {
         match raw {
             None | Some(Value::Null) => Ok(None),
@@ -134,7 +147,7 @@ impl Host for CodeHost {
                     Some(_) => return Err(format!("{tool}: arguments must be an object.")),
                 };
                 let args: Fields = args.into_iter().filter(|(k, _)| !SPEND_KEYS.contains(&k.as_str())).collect();
-                self.calls.push(json!({"name": tool, "args": args, "dry_run": self.dry_run}));
+                self.record(json!({"name": tool, "args": args, "dry_run": self.dry_run}));
                 if self.dry_run {
                     return Ok(json!({"ok": true, "dry_run": true}));
                 }
@@ -165,13 +178,34 @@ impl Host for CodeHost {
     }
 }
 
+/// What Test runs instead of the saved node (`run_code_draft`).
+#[derive(Default)]
+pub struct Draft {
+    pub code: Option<String>,
+    pub settings: Option<Value>,
+    pub dry_run: bool,
+}
+
 /// `run_step` for the saved code of a `code.js` node.
 pub fn step(run: &mut Runner, node: &Value, ctx: &Fields, inputs: &Fields) -> Fields {
+    step_with(run, node, ctx, inputs, &Draft::default()).0
+}
+
+/// `run_step`: the saved code, or the draft's; also the `ducky.tool` calls it made (or, dry, would make).
+pub fn step_with(run: &mut Runner, node: &Value, ctx: &Fields, inputs: &Fields, draft: &Draft) -> (Fields, Vec<Value>) {
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let step = run_code(run, node, ctx, inputs, draft, &calls);
+    let made = calls.lock().map(|c| c.clone()).unwrap_or_default();
+    (step, made)
+}
+
+fn run_code(run: &mut Runner, node: &Value, ctx: &Fields, inputs: &Fields, draft: &Draft, calls: &Arc<std::sync::Mutex<Vec<Value>>>) -> Fields {
     let cfg = node.get("config").and_then(Value::as_object).cloned().unwrap_or_default();
     let Some(wf) = run.stack.last().and_then(|wid| run.workflow(wid)) else { return fail("Custom code runs inside a saved workflow.") };
     let wid = text(wf.get("id"));
     let nid = text(node.get("id"));
-    let code = text(cfg.get("code"));
+    let code = draft.code.clone().unwrap_or_else(|| text(cfg.get("code")));
+    let code = if code.trim().is_empty() { crate::workflows::code_check::BLANK_CODE.to_string() } else { code };
     let sha = code_sha(&code);
     // `code_node.declared`: what the save wrote when it is this code, else checked now.
     let decl = crate::workflows::code_check::declared(&cfg, &code);
@@ -189,7 +223,11 @@ pub fn step(run: &mut Runner, node: &Value, ctx: &Fields, inputs: &Fields) -> Fi
     if Some(text(wf["owner"].get("kind"))).filter(|k| !k.is_empty()).unwrap_or_else(|| store::LOCAL.into()) != store::LOCAL {
         return fail("Custom code runs in Local workflows for now.");
     }
-    if run.person {
+    // ponytail: a chat that allows everything approves like a person in Python; that needs
+    // the agent seat to say which chat called, so here only a person's run approves.
+    if draft.dry_run {
+        // A dry run makes no call outside, so it needs no approval.
+    } else if run.person {
         let _ = run.block_on(store::approve_code(&run.api, &wid, &nid, &sha, "person"));
     } else if !run.block_on(store::code_approved(&run.api, &wid, &nid, &sha)) {
         let mut out = fail(REVIEW);
@@ -200,8 +238,8 @@ pub fn step(run: &mut Runner, node: &Value, ctx: &Fields, inputs: &Fields) -> Fi
     let host = CodeHost {
         api: run.api.clone(),
         rt: run.rt.clone(),
-        dry_run: false,
-        calls: Vec::new(),
+        dry_run: draft.dry_run,
+        calls: calls.clone(),
         folder: super::steps::node_folder(run, &nid),
         nid: nid.clone(),
         spend: cfg.get("spend") == Some(&Value::Bool(true)),
@@ -214,7 +252,7 @@ pub fn step(run: &mut Runner, node: &Value, ctx: &Fields, inputs: &Fields) -> Fi
     };
     let setup = Settings {
         input: Value::Object(inputs.clone()),
-        settings: settings(decl.get("settings_spec"), cfg.get("settings")),
+        settings: settings(decl.get("settings_spec"), draft.settings.as_ref().or(cfg.get("settings"))),
         nodes: ctx.get("nodes").filter(|n| n.is_object()).cloned().unwrap_or_else(|| json!({})),
         run_info: json!({"workflow_id": wid, "workflow_name": text(wf.get("name")), "run_id": run.live.as_ref().map(|l| l.1.clone()).unwrap_or_default(), "caller_conv_id": text(ctx.get("caller_conv_id"))}),
         memory_mb: MEMORY_MB,

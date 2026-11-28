@@ -1158,7 +1158,8 @@ fn feeders(flow: &Flow, nid: &str) -> HashSet<String> {
 }
 
 /// `run_node`: run one node now; what feeds it reuses what it made last run.
-pub fn run_node(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &str, person: bool) -> Value {
+/// `kept_from`: "Use this", the nodes whose output this run takes and so uses up.
+pub fn run_node(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &str, person: bool, kept_from: &[String]) -> Value {
     let mut run = Runner::new(api, rt, person);
     let Some(wf) = run.workflow(workflow_id) else { return json!({"ok": false, "error": store::NOT_FOUND, "steps": []}) };
     let wid = text(wf.get("id"));
@@ -1213,9 +1214,116 @@ pub fn run_node(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &str, per
     run.push(end);
     let node_outputs = flow.summary(run.api.repos.data_dir());
     let steps = flow.order.clone();
-    run.append_run(&wid, json!({"run": run_id, "started": started, "ended": now(), "ok": ok, "error": error, "trigger_id": format!("node:{nid}"), "steps": steps, "node_outputs": node_outputs}));
+    let mut record = json!({"run": run_id, "started": started, "ended": now(), "ok": ok, "error": error, "trigger_id": format!("node:{nid}"), "steps": steps, "node_outputs": node_outputs});
+    if ok && !kept_from.is_empty() {
+        record["kept"] = json!(kept_from);
+    }
+    run.append_run(&wid, record);
     let mut out = json!({"ok": ok, "error": error, "id": wid, "run": run_id, "steps": steps, "node_outputs": node_outputs});
     if !ok && needs_review(&steps) {
+        out["needs_review"] = json!(true);
+    }
+    out
+}
+
+/// `keep_preview`: "Use this" on a picture: run the steps that take it with exactly the one
+/// on screen (the last run's), not a new one.
+pub fn keep_preview(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &str) -> Value {
+    let Some(wf) = Runner::new(api.clone(), rt.clone(), false).workflow(workflow_id) else { return json!({"ok": false, "error": store::NOT_FOUND, "steps": []}) };
+    let wid = text(wf.get("id"));
+    let (nodes, edges) = graph_of(&wf);
+    let type_of = |id: &str| nodes.get(id).map(|n| text(n.get("type"))).unwrap_or_default();
+    let data: Vec<&Value> = edges.iter().filter(|e| text(e.get("kind")) == DATA_KIND).collect();
+    let sources: HashSet<String> = if type_of(node_id) == "util.preview" {
+        data.iter().filter(|e| pystr(&e["target"]) == node_id).map(|e| pystr(&e["source"])).collect()
+    } else {
+        HashSet::from([node_id.to_string()])
+    };
+    let users: std::collections::BTreeSet<String> = data
+        .iter()
+        .filter(|e| sources.contains(&pystr(&e["source"])))
+        .map(|e| pystr(&e["target"]))
+        .filter(|t| t != node_id && type_of(t) != "util.preview")
+        .collect();
+    if sources.is_empty() || users.is_empty() {
+        return json!({"ok": false, "error": "Nothing takes this picture yet: wire it into a step (like Save to card).", "steps": [], "id": wid});
+    }
+    let mut kept: Vec<String> = sources.into_iter().collect();
+    kept.sort();
+    let (mut steps, mut node_outputs) = (Vec::new(), json!({}));
+    for target in users {
+        let step = run_node(api.clone(), rt.clone(), workflow_id, &target, false, &kept);
+        steps.extend(step["steps"].as_array().cloned().unwrap_or_default());
+        if step.get("node_outputs").is_some_and(truthy) {
+            node_outputs = step["node_outputs"].clone();
+        }
+        if !truthy(&step["ok"]) {
+            let error = Some(text(step.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| "failed".into());
+            return json!({"ok": false, "error": error, "id": wid, "node_outputs": node_outputs, "steps": steps});
+        }
+    }
+    json!({"ok": true, "error": "", "id": wid, "node_outputs": node_outputs, "steps": steps})
+}
+
+/// `last_inputs`: the input values this node ran with in its latest recorded run here.
+pub fn last_inputs(wf: &Value, node_id: &str) -> Fields {
+    let runs = wf["runs"].as_array().map(Vec::as_slice).unwrap_or_default();
+    runs.iter()
+        .rev()
+        .flat_map(|run| run["steps"].as_array().map(Vec::as_slice).unwrap_or_default().iter().rev())
+        .find(|step| step["id"] == node_id && step["inputs"].is_object())
+        .and_then(|step| step["inputs"].as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// What Test runs: one Custom code node's draft (`code`, else its saved code).
+pub struct DraftRun {
+    pub code: Option<String>,
+    pub inputs: Option<Fields>,
+    pub settings: Option<Value>,
+    pub dry_run: bool,
+    pub person: bool,
+}
+
+/// `run_code_draft`: run one Custom code node now, without saving it or logging a run.
+/// `{ok, outputs, log, tool_calls, error: {message, line, col} | null, ms}`.
+pub fn run_code_draft(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &str, draft: DraftRun) -> Value {
+    let started = Instant::now();
+    let failed = |message: &str| json!({"ok": false, "outputs": {}, "log": "", "tool_calls": [], "error": {"message": message, "line": null, "col": null}, "ms": started.elapsed().as_millis() as u64});
+    let mut run = Runner::new(api, rt, draft.person);
+    let Some(wf) = run.workflow(workflow_id) else { return failed(store::NOT_FOUND) };
+    let (nodes, _) = graph_of(&wf);
+    let Some(mut node) = nodes.get(node_id).cloned() else { return failed("That node isn't in the saved workflow; save first.") };
+    if text(node.get("type")) != store::CODE_TYPE {
+        let Some(code) = draft.code.as_ref() else { return failed("This node has no custom code yet.") };
+        let cfg = node["config"].clone();
+        let inputs = if truthy(&cfg["inputs"]) { cfg["inputs"].clone() } else { json!({}) };
+        node["type"] = json!(store::CODE_TYPE);
+        node["config"] = json!({"code": code, "inputs": inputs, "settings": {}, "spend": cfg["spend"] == true});
+    }
+    let wid = text(wf.get("id"));
+    let nid = text(node.get("id"));
+    let mut ctx = Fields::new();
+    ctx.insert("caller_conv_id".into(), json!(""));
+    ctx.insert("workflow_name".into(), json!(text(wf.get("name"))));
+    ctx.insert("nodes".into(), Value::Object(last_outputs(&wf)));
+    ctx.insert("files".into(), json!([]));
+    let inputs = draft.inputs.clone().unwrap_or_else(|| last_inputs(&wf, &nid));
+    run.stack.push(wid.clone());
+    let run_id = short_id();
+    register(run.api.repos.data_dir(), &wid, &run_id, &run.cancel);
+    let (step, calls) = code::step_with(&mut run, &node, &ctx, &inputs, &code::Draft { code: draft.code, settings: draft.settings, dry_run: draft.dry_run });
+    unregister(&wid, &run_id);
+    let ok = step.get("ok") == Some(&Value::Bool(true));
+    let error = if ok {
+        Value::Null
+    } else {
+        let at = step.get("code_error").cloned().unwrap_or(json!({}));
+        let message = [at.get("message"), step.get("error")].into_iter().flatten().find(|m| truthy(m)).map(pystr).unwrap_or_else(|| "failed".into());
+        json!({"message": message, "line": at.get("line"), "col": at.get("col")})
+    };
+    let mut out = json!({"ok": ok, "outputs": step.get("outputs").cloned().unwrap_or(json!({})), "log": text(step.get("log")), "tool_calls": calls, "error": error, "ms": started.elapsed().as_millis() as u64});
+    if step.get("needs_review").is_some_and(truthy) {
         out["needs_review"] = json!(true);
     }
     out
@@ -1266,7 +1374,26 @@ pub async fn run_workflow_call(api: Arc<Api>, args: Fields) -> Result<Value, Str
 
 pub async fn run_workflow_node(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let (wid, nid) = (text(args.get("workflow_id")), text(args.get("node_id")));
-    blocking(move |rt| run_node(api, rt, &wid, &nid, true)).await
+    blocking(move |rt| run_node(api, rt, &wid, &nid, true, &[])).await
+}
+
+/// `keep_workflow_preview`: "Use this" on a node's picture.
+pub async fn keep_workflow_preview(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let (wid, nid) = (text(args.get("workflow_id")), text(args.get("node_id")));
+    blocking(move |rt| keep_preview(api, rt, &wid, &nid)).await
+}
+
+/// `test_workflow_node`: the Code tab's Test (a person pressed it), nothing saved.
+pub async fn test_workflow_node(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let (wid, nid) = (text(args.get("workflow_id")), text(args.get("node_id")));
+    let draft = DraftRun {
+        code: args.get("code").and_then(Value::as_str).map(str::to_string),
+        inputs: args.get("inputs").and_then(Value::as_object).cloned(),
+        settings: args.get("settings").filter(|s| s.is_object()).cloned(),
+        dry_run: args.get("dry_run").is_some_and(truthy),
+        person: true,
+    };
+    blocking(move |rt| run_code_draft(api, rt, &wid, &nid, draft)).await
 }
 
 pub async fn stop_workflow(api: Arc<Api>, args: Fields) -> Result<Value, String> {

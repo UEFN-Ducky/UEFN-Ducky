@@ -6,7 +6,9 @@ pub mod bundles;
 pub mod services;
 pub mod catalog;
 pub mod code_check;
+pub mod code_edit;
 pub mod code_methods;
+pub mod codegen;
 pub mod expr;
 pub mod graph;
 pub mod js;
@@ -61,10 +63,16 @@ pub fn methods() -> HashMap<&'static str, Method> {
         "check_workflow_node_code" => code_methods::check_workflow_node_code,
         "approve_workflow_node_code" => code_methods::approve_workflow_node_code,
         "check_workflow_expression" => code_methods::check_workflow_expression,
+        "get_workflow_node_code" => code_edit::get_workflow_node_code,
+        "edit_workflow_node_code" => code_edit::edit_workflow_node_code,
+        "test_workflow_node" => runner::test_workflow_node,
+        "keep_workflow_preview" => runner::keep_workflow_preview,
+        "workflow_code_api" => codegen::workflow_code_api,
     }
 }
 
-/// The pure parts on any input a parity test makes up: `/__rs/workflows/<what>`.
+/// The pure parts on any input a parity test makes up: `/__rs/workflows/<what>`. Some
+/// start V8 (`code_check`), so the route runs this on a blocking thread.
 pub fn probe(what: &str, body: &Value) -> Value {
     let arg = &body["value"];
     let enabled: HashSet<String> = body["enabled"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
@@ -85,6 +93,13 @@ pub fn probe(what: &str, body: &Value) -> Value {
             let scope = body["scope"].as_object().cloned().unwrap_or_default();
             expr::evaluate(arg.as_str().unwrap_or_default(), &scope).map_or_else(|why| json!({"error": why}), |value| json!({"value": value}))
         }
+        "code_check" => code_check::check(arg.as_str().unwrap_or_default()),
+        "generate" => codegen::generate(arg, body["specs"].as_object().unwrap_or(&serde_json::Map::new())),
+        "dts" => json!(codegen::dts()),
+        "accepts" => json!(code_edit::accepts(body["target"].as_str().unwrap_or_default(), body["source"].as_str().unwrap_or_default())),
+        "check_wires" => json!(code_edit::check_wires(arg, body["specs"].as_object().unwrap_or(&serde_json::Map::new()), &HashMap::new())),
+        "locked_changes" => json!(code_edit::locked_changes(&body["old"], &body["new"])),
+        "fortnite_status" => runner::steps::fortnite_status(arg),
         _ => json!({"error": format!("no probe {what}")}),
     }
 }
@@ -113,7 +128,12 @@ pub fn routes(api: Arc<Api>) -> Router {
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
         return media;
     }
-    media.route("/__rs/workflows/{what}", post(|Path(what): Path<String>, Json(body): Json<Value>| async move { Json(probe(&what, &body)) }))
+    media.route(
+        "/__rs/workflows/{what}",
+        post(|Path(what): Path<String>, Json(body): Json<Value>| async move {
+            Json(tokio::task::spawn_blocking(move || probe(&what, &body)).await.unwrap_or_else(|e| json!({"error": e.to_string()})))
+        }),
+    )
 }
 
 #[cfg(test)]

@@ -213,6 +213,40 @@ pub fn with_url(data_dir: &Path, value: &Value) -> Value {
     Value::Object(out)
 }
 
+/// `refs_with_urls`: every file ref inside a value gets a fresh link.
+pub fn refs_with_urls(data_dir: &Path, value: &Value, depth: usize) -> Value {
+    if depth > 4 {
+        return value.clone();
+    }
+    if is_file_ref(value) {
+        return with_url(data_dir, value);
+    }
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(|i| refs_with_urls(data_dir, i, depth + 1)).collect()),
+        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), refs_with_urls(data_dir, v, depth + 1))).collect()),
+        _ => value.clone(),
+    }
+}
+
+/// `refresh_links`: links for every file a workflow shows, picked files and what its runs made.
+pub fn refresh_links(data_dir: &Path, mut wf: Value) -> Value {
+    for node in wf["graph"]["nodes"].as_array_mut().into_iter().flatten() {
+        if let Some(cfg) = node.get_mut("config").and_then(Value::as_object_mut) {
+            for key in ["value", "inputs"] {
+                if let Some(v) = cfg.get_mut(key) {
+                    *v = refs_with_urls(data_dir, v, 0);
+                }
+            }
+        }
+    }
+    for run in wf["runs"].as_array_mut().into_iter().flatten() {
+        if let Some(outs) = run.get_mut("node_outputs").filter(|o| o.is_object()) {
+            *outs = refs_with_urls(data_dir, outs, 0);
+        }
+    }
+    wf
+}
+
 /// The content type a served file goes out with.
 pub fn content_type(path: &Path) -> &'static str {
     match ext_of(&path.to_string_lossy()).as_str() {
