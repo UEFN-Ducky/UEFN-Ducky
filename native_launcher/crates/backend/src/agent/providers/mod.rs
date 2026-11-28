@@ -4,15 +4,17 @@
 //!
 //! The providers' own HTTP clients are Store gateway plugins (`llm.providers`); they keep
 //! running in the plugin sidecar, Python, as the plugin API stays the same.
-//! ponytail: `cache_utils` (prompt-cache markers) and `model_fetch` read plugin prefs and
-//! call plugin hooks; they move with the plugin host.
+//! ponytail: `model_fetch` asks each gateway plugin for its model list; it moves with the
+//! plugin host.
 
 pub mod accounts;
+pub mod cache;
 pub mod events;
 pub mod models;
 pub mod panel;
 pub mod secrets;
 pub mod thinking;
+pub mod wait;
 pub mod wrapper;
 
 use std::collections::{HashMap, VecDeque};
@@ -45,7 +47,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
     }
 }
 
-/// The parity tests' probe: one turn through the wrapper on recorded tries.
+/// The parity tests' probes: one turn through the wrapper on recorded tries, model picks,
+/// wait lines and prompt-cache markers.
 pub fn routes(api: Arc<Api>) -> Router {
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
         return Router::new();
@@ -60,6 +63,17 @@ pub fn routes(api: Arc<Api>) -> Router {
 /// `models`: `{catalog, favorite_models, default_model, keep_agent}` → what a new chat's
 /// model resolves to: `{strict, create, choice, choice_error}`.
 async fn probe(api: &Api, what: &str, body: &Value) -> Value {
+    if what == "wait" {
+        let text = wait::format_wait_status(body["label"].as_str().unwrap_or_default(), body["percent"].as_f64(), body["detail"].as_str().unwrap_or_default());
+        return json!({"ok": true, "text": text, "clamped": wait::clamp_percent(body["percent"].as_f64())});
+    }
+    if what == "ollama" {
+        let (text, percent) = wait::ollama_wait_status(body["local"].as_str().unwrap_or_default(), body["step"].as_i64()).await;
+        return json!({"ok": true, "text": text, "percent": percent});
+    }
+    if what == "cache" {
+        return cache_probe(body);
+    }
     if what == "models" {
         return match serde_json::from_value::<models::Catalog>(body["catalog"].clone()) {
             Ok(catalog) => {
@@ -80,6 +94,30 @@ async fn probe(api: &Api, what: &str, body: &Value) -> Value {
         Ok(answer) => answer,
         Err(error) => json!({"ok": false, "error": error}),
     }
+}
+
+/// `cache`: `{cache, fallback_system, tools, messages, sections, prefs, provider, fallback,
+/// usage}` → each `cache_utils` answer on them.
+fn cache_probe(body: &Value) -> Value {
+    let payload = (!body["cache"].is_null()).then(|| serde_json::from_value::<cache::Payload>(body["cache"].clone()).unwrap_or_default());
+    let fallback = body["fallback_system"].as_str().unwrap_or_default();
+    let list = |name: &str| body[name].as_array().cloned().unwrap_or_default();
+    let prefs_all = body["prefs"].as_object().cloned().unwrap_or_default();
+    let prefs = move |plugin: &str| prefs_all.get(plugin).and_then(Value::as_object).cloned().unwrap_or_default();
+    let sections = list("sections");
+    let fallback_on = body["fallback"].as_bool().unwrap_or(true);
+    json!({
+        "ok": true,
+        "system": cache::anthropic_system_blocks(payload.as_ref(), fallback),
+        "tools": cache::anthropic_tools_with_cache(&list("tools"), payload.as_ref()),
+        "messages": cache::anthropic_messages_with_cache(&list("messages"), payload.as_ref()),
+        "openai_system": cache::openai_system_messages(payload.as_ref(), fallback),
+        "markers": cache::markers_enabled(&sections, &prefs, body["provider"].as_str().unwrap_or_default(), fallback_on),
+        "extended_ttl": cache::extended_ttl_enabled(&sections, &prefs, body["ttl_fallback"].as_bool().unwrap_or(false)),
+        "anthropic_usage": cache::parse_anthropic_usage(&body["usage"]),
+        "gemini_usage": cache::parse_gemini_usage(&body["usage"]),
+        "openai_usage": cache::parse_openai_usage(&body["usage"]),
+    })
 }
 
 async fn replay(api: &Api, body: &Value) -> Result<Value, String> {

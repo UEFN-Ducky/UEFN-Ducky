@@ -8,8 +8,8 @@
 //!
 //! ponytail: the per-CLI event readers and their argv stay with the coding-agent Store
 //! plugins (`register_coding_agent`); they hand this module an argv and read `on_line`.
-//! ponytail: no `.git/index.lock` cleanup after killing a git mid-commit yet
-//! (`git_lock_cleanup.py`); add it to [`kill_tree`] when the git module is in Rust.
+//! A tree that had a git in it gets its repo's lock files cleaned after the kill
+//! ([`super::git_locks`]).
 //! ponytail: on macOS a backend crash leaves the CLI running (no parent-death signal
 //! there); the startup orphan sweep is the place to end it.
 
@@ -78,6 +78,7 @@ struct Running {
     id: u64,
     pid: u32,
     spare: Vec<i64>,
+    cwd: String,
     stdin: Option<Stdin>,
 }
 
@@ -118,8 +119,8 @@ pub fn pid(conv_id: &str) -> Option<u32> {
 
 /// A second Stop: kill the chat's CLI tree now. False when none runs.
 pub async fn terminate(conv_id: &str) -> bool {
-    let Some((pid, spare)) = running(|all| all.get(conv_id).map(|run| (run.pid, run.spare.clone()))) else { return false };
-    kill_tree(pid, spare).await;
+    let Some((pid, spare, cwd)) = running(|all| all.get(conv_id).map(|run| (run.pid, run.spare.clone(), run.cwd.clone()))) else { return false };
+    kill_tree(pid, spare, cwd).await;
     true
 }
 
@@ -170,9 +171,9 @@ pub async fn run(spec: Spec, mut on_line: impl FnMut(&str) + Send, mut cancel: w
         tokio::spawn(feed(pipe, rx));
         writer = spec.keep_stdin_open.then_some(Stdin(tx));
     }
-    let previous = running(|all| all.insert(spec.conv_id.clone(), Running { id, pid, spare: spec.spare.clone(), stdin: writer }));
+    let previous = running(|all| all.insert(spec.conv_id.clone(), Running { id, pid, spare: spec.spare.clone(), cwd: cwd.clone(), stdin: writer }));
     if let Some(previous) = previous {
-        tokio::spawn(kill_tree(previous.pid, previous.spare));
+        tokio::spawn(kill_tree(previous.pid, previous.spare, previous.cwd));
     }
 
     let stderr_tail = Arc::new(Mutex::new(String::new()));
@@ -215,7 +216,7 @@ pub async fn run(spec: Spec, mut on_line: impl FnMut(&str) + Send, mut cancel: w
             },
             _ = tokio::time::sleep_until(kill_at.unwrap_or_else(far)), if kill_at.is_some() => {
                 kill_at = None;
-                kill_tree(pid, spec.spare.clone()).await;
+                kill_tree(pid, spec.spare.clone(), cwd.clone()).await;
                 let _ = child.start_kill();
             },
         }
@@ -314,11 +315,13 @@ async fn drain_stderr(pipe: tokio::process::ChildStderr, tail: Arc<Mutex<String>
 }
 
 /// `pid` and everything it started, children first, except `spare` and what they started.
-pub async fn kill_tree(pid: u32, spare: Vec<i64>) {
+/// A git among them leaves its locks in the repo at `cwd`: they go once no git runs.
+pub async fn kill_tree(pid: u32, spare: Vec<i64>, cwd: String) {
     let work = move || {
         let procs = crate::proc::table();
         let spared: std::collections::HashSet<i64> = spare.iter().filter(|pid| **pid > 0).flat_map(|pid| crate::proc::tree(&procs, *pid)).collect();
         let order: Vec<i64> = crate::proc::tree(&procs, i64::from(pid)).into_iter().filter(|pid| !spared.contains(pid)).collect();
+        let had_git = order.iter().any(|pid| procs.get(pid).is_some_and(|proc| super::git_locks::is_git(&proc.name)));
         #[cfg(unix)]
         if spared.is_empty() {
             unix::kill_group(pid);
@@ -331,6 +334,12 @@ pub async fn kill_tree(pid: u32, spare: Vec<i64>) {
             }
             #[cfg(unix)]
             unix::kill_one(target);
+        }
+        // The cancel path never waits on dying processes: the cleanup runs on after it.
+        if had_git && !cwd.is_empty() {
+            if let Some(repo) = super::git_locks::repo_top(std::path::Path::new(&cwd)) {
+                std::thread::spawn(move || super::git_locks::clean(&[repo], Duration::from_secs(3)));
+            }
         }
     };
     let _ = tokio::task::spawn_blocking(work).await;

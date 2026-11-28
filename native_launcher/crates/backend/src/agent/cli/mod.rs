@@ -1,12 +1,13 @@
-//! Coding-agent CLIs (`backend/agent/coding_agents/`): starting and stopping a chat's CLI
-//! ([`exec`]) and the MCP config it launches with ([`mcp`]).
+//! Coding-agent CLIs (`backend/agent/coding_agents/`): which agents there are and their
+//! settings ([`agents`]), starting and stopping a chat's CLI ([`exec`]), the git locks a
+//! kill leaves ([`git_locks`]) and the MCP config a CLI launches with ([`mcp`]).
 //!
 //! ponytail: each CLI's own argv, event reader and login live in its Store plugin
-//! (`register_coding_agent`), Python, as the plugin API stays the same; the turn loop
-//! (`runner.py`) and file-change tracking (`file_changes.py`) read the turn's events and
-//! the workspace journal, so they move with the turn.
+//! (`register_coding_agent`), Python, as the plugin API stays the same.
 
+pub mod agents;
 pub mod exec;
+pub mod git_locks;
 pub mod mcp;
 
 use std::collections::HashMap;
@@ -44,6 +45,8 @@ fn object(value: &Value) -> Map<String, Value> {
 /// `start`: the same run left going → `{pid}` (the crash test kills the backend under it).
 /// `stamp`: `{uefn, identity, conv_id}` → `{uefn}`.
 /// `config`: `{servers, conv_id, identity, extra, host_env}` → `{payload}`.
+/// `agents`: `{registry, saved, names, patch, modes}` → every name, label and settings answer.
+/// `which`: `{name, override}` → `{path}`. `git_locks`: `{repo, clean}` → `{top, locks, removed}`.
 async fn probe(what: &str, body: &Value) -> Value {
     match what {
         "run" | "start" => {
@@ -90,6 +93,50 @@ async fn probe(what: &str, body: &Value) -> Value {
                 Ok(outcome) => json!({"ok": true, "lines": lines, "outcome": outcome, "elapsed_s": began.elapsed().as_secs_f64()}),
                 Err(error) => json!({"ok": false, "error": error}),
             }
+        }
+        "agents" => {
+            let registry: agents::Registry = match serde_json::from_value(body["registry"].clone()) {
+                Ok(registry) => registry,
+                Err(err) => return json!({"ok": false, "error": err.to_string()}),
+            };
+            let saved = &body["saved"];
+            let names: Vec<Value> = body["names"].as_array().cloned().unwrap_or_default();
+            let normalized: Vec<String> = names.iter().map(|name| registry.normalize(name.as_str())).collect();
+            let labels: Vec<String> = names.iter().map(|name| registry.label(name.as_str().unwrap_or_default())).collect();
+            let plugin_ids: Vec<String> = names.iter().map(|name| registry.plugin_id(name.as_str().unwrap_or_default())).collect();
+            let cfgs: Vec<Value> = names.iter().map(|name| agents::coding_agent_cfg(&registry, saved, name.as_str().unwrap_or_default())).collect();
+            let modes: Vec<Value> = body["modes"].as_array().into_iter().flatten().map(|mode| match agents::normalize_mode(mode) {
+                Ok(mode) => json!({"mode": mode}),
+                Err(error) => json!({"error": error}),
+            }).collect();
+            json!({
+                "ok": true,
+                "contributed": registry.contributed(),
+                "normalized": normalized,
+                "labels": labels,
+                "plugin_ids": plugin_ids,
+                "cfgs": cfgs,
+                "dict": agents::coding_agents_dict(&registry, saved),
+                "patched": agents::patch_coding_agents(&registry, saved, &body["patch"]),
+                "instant": agents::instant_detect_payload(&registry, saved),
+                "modes": modes,
+            })
+        }
+        "which" => {
+            let (name, path) = (body["name"].as_str().unwrap_or_default().to_string(), body["override"].as_str().unwrap_or_default().to_string());
+            let found = tokio::task::spawn_blocking(move || agents::which_cli(&name, &path)).await.unwrap_or_default();
+            json!({"ok": true, "path": found})
+        }
+        "git_locks" => {
+            let repo = std::path::PathBuf::from(body["repo"].as_str().unwrap_or_default());
+            let clean = body["clean"].as_bool().unwrap_or(false);
+            let work = move || {
+                let top = git_locks::repo_top(&repo).map(|top| top.to_string_lossy().into_owned());
+                let locks: Vec<String> = git_locks::lock_files(&repo).iter().map(|lock| lock.to_string_lossy().into_owned()).collect();
+                let removed = if clean { git_locks::clean(&[repo], Duration::ZERO) } else { Vec::new() };
+                json!({"ok": true, "top": top, "locks": locks, "removed": removed})
+            };
+            tokio::task::spawn_blocking(work).await.unwrap_or_else(|err| json!({"ok": false, "error": err.to_string()}))
         }
         "stamp" => {
             let mut uefn = object(&body["uefn"]);

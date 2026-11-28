@@ -4,8 +4,8 @@
 //! panel's settings); this stamps the run's identity on it and writes the file the CLI reads.
 //! The file can hold the agent host's pipe token: it goes under Ducky's data folder only,
 //! never into a log.
-//! ponytail: the node wrapper that hides the bridge's console (`_windows_hidden_bridge_block`)
-//! and the system prompt stay with the settings and skills code that build them.
+//! ponytail: the system prompt (`bootstrap_system_prompt`, skill packs, memory hint) is
+//! built by the prompt and skills code; it reaches a CLI as the prompt file.
 
 use std::path::{Path, PathBuf};
 
@@ -65,6 +65,40 @@ pub fn config(mut servers: Map<String, Value>, conv_id: &str, identity: Option<&
     json!({"mcpServers": servers})
 }
 
+/// `launch_env`: what a CLI's process gets. Prompts ride in `prompt_file`, never in the
+/// env (a big one makes Windows refuse to start the process).
+pub fn launch_env(prompt_file: &Path, conv_id: &str, project_root: &str, identity: Option<&Map<String, Value>>, extra: &Map<String, Value>) -> Map<String, Value> {
+    let mut env = Map::new();
+    env.insert("DUCKY_PROMPT_TMP_FILE".into(), json!(prompt_file.to_string_lossy()));
+    env.insert("DUCKY_CONV_ID".into(), json!(conv_id));
+    env.insert("DUCKY_TASK_ID".into(), json!(conv_id));
+    env.insert("DUCKY_PROJECT_ROOT".into(), json!(project_root));
+    if let Some(identity) = identity {
+        env.extend(identity.iter().filter(|(_, value)| crate::store::pyjson::truthy(value)).map(|(key, value)| (key.clone(), value.clone())));
+        env.insert("DUCKY_CONV_ID".into(), json!(conv_id)); // the chat id always wins
+    }
+    env.extend(extra.clone());
+    env
+}
+
+/// `_windows_hidden_bridge_block`: on Windows, the stdio bridge started through node's
+/// `mcp_bridge_host.mjs` so no console window flashes. Off Windows, in an agent host (its
+/// CLI's console is hidden already), with no node, or no host script: the block as it is.
+pub fn hidden_bridge_block(base: &Map<String, Value>, node: Option<&str>, host_script: Option<&Path>) -> Map<String, Value> {
+    let command = base.get("command").map(crate::store::pyjson::pystr).unwrap_or_default();
+    let in_host = std::env::var("UEFN_DUCKY_SHARED_MCP_SLOT").is_ok_and(|slot| !slot.trim().is_empty() && slot.trim().bytes().all(|b| b.is_ascii_digit()));
+    let is_node = Path::new(&command).file_stem().is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case("node"));
+    let (Some(node), Some(host)) = (node, host_script) else { return base.clone() };
+    if !cfg!(windows) || is_node || in_host || command.is_empty() {
+        return base.clone();
+    }
+    let mut argv = vec![json!(command)];
+    argv.extend(base.get("args").and_then(Value::as_array).cloned().unwrap_or_default());
+    let mut env = base.get("env").and_then(Value::as_object).cloned().unwrap_or_default();
+    env.insert("DUCKY_BRIDGE_ARGV".into(), json!(crate::store::pyjson::dumps_ascii(&Value::Array(argv))));
+    json!({"type": "stdio", "command": node, "args": [host.to_string_lossy()], "env": env}).as_object().cloned().unwrap_or_default()
+}
+
 /// Write `text` as a new file `<prefix><conv_id[..12] or session>.<random><suffix>` in the
 /// tmp folder; its path.
 pub async fn write_new(data_dir: &Path, prefix: &str, conv_id: &str, suffix: &str, text: String) -> Result<PathBuf> {
@@ -112,6 +146,28 @@ mod tests {
         assert!(uefn["env"].get("DUCKY_GROUP_ID").is_none(), "empty identity values stay off");
         let inner: Value = serde_json::from_str(uefn["env"]["DUCKY_BRIDGE_ARGV"].as_str().unwrap()).unwrap();
         assert_eq!(inner, json!(["ducky.exe", "--mcp", "--ducky-run-id", "r1"]));
+    }
+
+    #[test]
+    fn launch_env_keeps_the_chat_id() {
+        let identity = object(json!({"DUCKY_CONV_ID": "other", "DUCKY_RUN_ID": "r", "DUCKY_MODEL": ""}));
+        let env = launch_env(Path::new("p.txt"), "c1", "", Some(&identity), &object(json!({"X": "1"})));
+        assert_eq!((env["DUCKY_CONV_ID"].clone(), env["DUCKY_RUN_ID"].clone(), env.contains_key("DUCKY_MODEL")), (json!("c1"), json!("r"), false));
+        assert_eq!(env["X"], "1");
+    }
+
+    #[test]
+    fn the_bridge_hides_behind_node_on_windows_only() {
+        let base = object(json!({"command": "C:/Ducky/ducky.exe", "args": ["--mcp"], "env": {"A": "1"}}));
+        let host = Path::new("host.mjs");
+        let wrapped = hidden_bridge_block(&base, Some("node.exe"), Some(host));
+        if cfg!(windows) && std::env::var_os("UEFN_DUCKY_SHARED_MCP_SLOT").is_none() {
+            assert_eq!(wrapped["command"], "node.exe");
+            assert_eq!(wrapped["env"]["DUCKY_BRIDGE_ARGV"], "[\"C:/Ducky/ducky.exe\", \"--mcp\"]");
+        } else {
+            assert_eq!(wrapped, base);
+        }
+        assert_eq!(hidden_bridge_block(&base, None, Some(host)), base);
     }
 
     #[test]
