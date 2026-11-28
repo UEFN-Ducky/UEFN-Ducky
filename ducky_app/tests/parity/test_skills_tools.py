@@ -47,6 +47,16 @@ def test_setting_a_pack_refuses_what_it_cannot_set(seeded) -> None:
         assert _rust(seeded.rust, "ducky_skills_set_pack", args) == python_call("ducky_skills_set_pack", args), args
 
 
+def test_the_skill_prompt_lists_every_pack(seeded) -> None:
+    assert _rust(seeded.rust, "uefn_skill", {}) == python_call("uefn_skill", {})
+
+
+def test_opening_the_studio_without_a_panel_says_so(seeded) -> None:
+    ours, theirs = _rust(seeded.rust, "ducky_skills_open_in_studio", {"pack_id": " own_pack "}), python_call("ducky_skills_open_in_studio", {"pack_id": " own_pack "})
+    assert not ours["isError"] and not theirs["isError"]
+    assert "error" in json.loads(ours["content"][0]["text"]) and "error" in json.loads(theirs["content"][0]["text"])
+
+
 def test_search_needs_a_query(seeded) -> None:
     assert _rust(seeded.rust, "skill_search", {"query": "  "}) == python_call("skill_search", {"query": "  "})
 

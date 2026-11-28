@@ -1,0 +1,215 @@
+//! `view_image` (`workspace_code.view_image` + `model_picture`): a picture the person sent,
+//! a capture Ducky saved, or an image in a project, handed to the model.
+
+use std::path::{Path, PathBuf};
+
+use base64::Engine;
+use serde_json::{json, Value};
+
+use super::images::{scaled, thumb_size, MAX_BYTES, MODEL_SIDE};
+use crate::sandbox::capture::{png, read_own_png};
+use crate::skills::discovery::resolved;
+use crate::store::pyjson::repr;
+use crate::tools::core::{arg_bool, arg_str, error, text, tool_json, Access};
+
+const TOOL: &str = "view_image";
+const SUFFIXES: [&str; 6] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
+const AS_IS: [&str; 4] = [".png", ".jpg", ".jpeg", ".webp"];
+const MAX_FILE: u64 = 20 * 1024 * 1024;
+/// `model_picture.MAX_SIDE`: what full_size=true may send.
+pub const MAX_SIDE: u32 = 1920;
+
+fn be16(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?)))
+}
+
+fn le16(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?)))
+}
+
+fn le32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// A picture's size from its header (png, jpeg, gif, webp, bmp), as PIL's `Image.open` reads
+/// it; None when the bytes are none of those.
+pub fn header_size(b: &[u8]) -> Option<(u32, u32)> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") && b.get(12..16)? == b"IHDR" {
+        let w = u32::from_be_bytes(b.get(16..20)?.try_into().ok()?);
+        return Some((w, u32::from_be_bytes(b.get(20..24)?.try_into().ok()?)));
+    }
+    if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        return Some((le16(b, 6)?, le16(b, 8)?));
+    }
+    if b.starts_with(b"BM") {
+        return Some(((le32(b, 18)? as i32).unsigned_abs(), (le32(b, 22)? as i32).unsigned_abs()));
+    }
+    if b.starts_with(b"RIFF") && b.get(8..12)? == b"WEBP" {
+        return match b.get(12..16)? {
+            b"VP8 " => Some((le16(b, 26)? & 0x3fff, le16(b, 28)? & 0x3fff)),
+            b"VP8L" => {
+                let bits = le32(b, 21)?;
+                Some((1 + (bits & 0x3fff), 1 + ((bits >> 14) & 0x3fff)))
+            }
+            b"VP8X" => Some((1 + (le32(b, 24)? & 0xff_ffff), 1 + (le32(b, 27)? & 0xff_ffff))),
+            _ => None,
+        };
+    }
+    if b.starts_with(&[0xff, 0xd8]) {
+        let mut at = 2;
+        while at + 4 <= b.len() {
+            if b[at] != 0xff {
+                return None;
+            }
+            let marker = b[at + 1];
+            if marker == 0xff {
+                at += 1;
+                continue;
+            }
+            if (0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker) {
+                return Some((be16(b, at + 7)?, be16(b, at + 5)?));
+            }
+            at += 2 + be16(b, at + 2)? as usize;
+        }
+    }
+    None
+}
+
+fn suffix(path: &str) -> String {
+    let lower = path.to_lowercase();
+    SUFFIXES.iter().find(|s| lower.ends_with(**s)).map(|s| s.to_string()).unwrap_or_default()
+}
+
+fn mime(suffix: &str) -> &'static str {
+    match suffix {
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".webp" => "image/webp",
+        _ => "image/png",
+    }
+}
+
+/// `model_picture`: (bytes, mime) — the file itself when it already fits, else scaled to
+/// `side` as PNG. ponytail: only Ducky's own PNGs (8-bit RGB) are scaled; any other picture
+/// that needs scaling is refused until the backend has an image decoder (`Needs: image`).
+pub fn model_picture(raw: &[u8], suffix: &str, name: &str, side: u32) -> Result<(Vec<u8>, &'static str), String> {
+    let side = side.clamp(1, MAX_SIDE);
+    let Some((w, h)) = header_size(raw) else { return Err(format!("Not a picture Ducky can open: {name}")) };
+    if AS_IS.contains(&suffix) && raw.len() <= MAX_BYTES && w.max(h) <= side {
+        return Ok((raw.to_vec(), mime(suffix)));
+    }
+    let Some(p) = read_own_png(raw) else { return Err(format!("Ducky can't scale this picture yet ({w}x{h}): {name}")) };
+    let (tw, th) = thumb_size(p.width, p.height, side);
+    Ok((png(&scaled(&p, tw, th)), "image/png"))
+}
+
+/// `_capture_file`: a picture straight inside Ducky's tool_captures folder.
+fn capture_file(raw: &str) -> Option<PathBuf> {
+    let full = resolved(Path::new(raw));
+    (full.parent() == Some(resolved(&crate::app_data_dir().join("tool_captures")).as_path())).then_some(full)
+}
+
+/// `_image_path`: the picture's full path, or why it can't be read.
+async fn image_path(raw: &str, who: &Value) -> Result<PathBuf, String> {
+    if raw.is_empty() {
+        return Err("path is required".into());
+    }
+    let quoted = repr(&json!(raw));
+    if suffix(raw).is_empty() {
+        return Err(format!("Not a picture ({}): {quoted}", SUFFIXES.join(", ")));
+    }
+    let access = Access::of(who).await?;
+    let full = match access.chat_file(raw)? {
+        Some(p) => p,
+        None => match capture_file(raw) {
+            Some(p) => p,
+            None => access.resolve(raw)?,
+        },
+    };
+    let size = tokio::fs::metadata(&full).await.ok().filter(|m| m.is_file()).map(|m| m.len());
+    match size {
+        None => Err(format!("No such picture: {quoted}")),
+        Some(n) if n > MAX_FILE => Err(format!("Picture is over {} MB: {quoted}", MAX_FILE / (1024 * 1024))),
+        Some(_) => Ok(full),
+    }
+}
+
+/// `_picture_url`: a chat's own attachment as it is; any other png/jpg/webp as a copy saved
+/// in the calling chat; nothing without a chat.
+fn picture_url(full: &str, raw: &[u8], conv_id: &str) -> String {
+    let chat = regex::RegexBuilder::new(r"[\\/]conversations[\\/]([^\\/]+)[\\/]attachments[\\/]([^\\/]+\.(?:png|jpe?g|webp))$").case_insensitive(true).build();
+    if let Some(hit) = chat.ok().and_then(|re| re.captures(full)) {
+        return crate::sandbox::attachment_url(&hit[1], &hit[2]);
+    }
+    if !AS_IS.contains(&suffix(full).as_str()) || conv_id.is_empty() {
+        return String::new();
+    }
+    let stem = Path::new(full).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    super::live::save_capture(raw, &format!("viewed_{stem}"), conv_id).ok().and_then(|v| v["media_url"].as_str().map(str::to_string)).unwrap_or_default()
+}
+
+pub async fn view_image(args: Value, who: Value) -> Value {
+    let raw = arg_str(&args, "path").trim().to_string();
+    let full = match image_path(&raw, &who).await {
+        Ok(p) => p,
+        Err(e) => return error(TOOL, &e),
+    };
+    let side = if arg_bool(&args, "full_size") { MAX_SIDE } else { MODEL_SIDE };
+    let conv = who.get("conv_id").and_then(Value::as_str).unwrap_or_default().to_string();
+    #[allow(clippy::disallowed_methods)] // inside spawn_blocking
+    let work = move || -> Result<(Value, Vec<u8>, &'static str), String> {
+        let bytes = std::fs::read(&full).map_err(|_| format!("No such picture: {}", repr(&json!(raw))))?;
+        let shown = full.to_string_lossy().replace('\\', "/");
+        let name = full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut out = json!({"path": shown, "bytes": bytes.len()});
+        let url = picture_url(&full.to_string_lossy(), &bytes, &conv);
+        if !url.is_empty() {
+            out["media_url"] = json!(url);
+        }
+        let (data, mime) = model_picture(&bytes, &suffix(&name), &name, side)?;
+        Ok((out, data, mime))
+    };
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok((out, data, mime))) => {
+            let body = text(tool_json(&out, arg_bool(&args, "pretty")));
+            let picture = json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(data), "mimeType": mime});
+            json!({"content": [body["content"][0], picture], "isError": false})
+        }
+        Ok(Err(e)) => error(TOOL, &e),
+        Err(_) => error(TOOL, "the picture work stopped"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::capture::Picture;
+
+    fn picture(w: u32, h: u32) -> Vec<u8> {
+        png(&Picture { width: w, height: h, rgb: vec![90; (w * h * 3) as usize] })
+    }
+
+    #[test]
+    fn headers_give_the_size() {
+        assert_eq!(header_size(&picture(7, 3)), Some((7, 3)));
+        assert_eq!(header_size(b"GIF89a\x10\x00\x20\x00"), Some((16, 32)));
+        let mut bmp = vec![0u8; 26];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[18..22].copy_from_slice(&5i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-9i32).to_le_bytes());
+        assert_eq!(header_size(&bmp), Some((5, 9)));
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0, 0, 0xff, 0xc0, 0x00, 0x11, 8, 0x01, 0x2c, 0x02, 0x58];
+        assert_eq!(header_size(&jpeg), Some((600, 300)));
+        assert_eq!(header_size(b"not a picture"), None);
+    }
+
+    #[test]
+    fn a_small_picture_goes_as_is_and_a_big_one_is_scaled() {
+        let small = picture(40, 20);
+        assert_eq!(model_picture(&small, ".png", "a.png", MODEL_SIDE).unwrap(), (small.clone(), "image/png"));
+        let (big, mime) = model_picture(&picture(2000, 1000), ".png", "b.png", MODEL_SIDE).unwrap();
+        assert_eq!((header_size(&big), mime), (Some((1280, 640)), "image/png"));
+        let (full, _) = model_picture(&picture(2000, 1000), ".png", "b.png", 5000).unwrap();
+        assert_eq!(header_size(&full), Some((1920, 960)));
+        assert_eq!(model_picture(b"junk", ".png", "c.png", MODEL_SIDE).unwrap_err(), "Not a picture Ducky can open: c.png");
+    }
+}

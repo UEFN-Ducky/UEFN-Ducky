@@ -9,6 +9,8 @@ pub mod host;
 pub mod images;
 pub mod mac;
 pub mod popups;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub mod view_image;
 #[cfg(windows)]
 mod win;
 pub mod x11;
@@ -269,6 +271,7 @@ mod live {
             ("ducky_app_popup_press", |args, who| Box::pin(ducky_app_popup_press(args, who))),
             ("dismiss_uefn_modal", |args, who| Box::pin(dismiss_uefn_modal(args, who))),
             ("clipboard_get_text", |args, who| Box::pin(clipboard_get_text(args, who))),
+            ("view_image", |args, who| Box::pin(super::view_image::view_image(args, who))),
         ])
     }
 
@@ -308,7 +311,7 @@ mod live {
 
     /// `save_capture_for_agents`, else `save_tool_capture_png` (no chat bound to the call).
     #[allow(clippy::disallowed_methods)] // every caller runs it inside spawn_blocking
-    fn save_capture(bytes: &[u8], prefix: &str, conv_id: &str) -> Result<Value, String> {
+    pub(super) fn save_capture(bytes: &[u8], prefix: &str, conv_id: &str) -> Result<Value, String> {
         let name = picture_name(prefix, now().0, &hex8());
         let (dir, url) = if conv_id.is_empty() {
             let url = crate::sandbox::attachment_url("", &name).replace("/chat-attachments//", "/tool-captures/");

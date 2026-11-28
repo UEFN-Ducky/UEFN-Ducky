@@ -21,7 +21,9 @@ type Fields = Map<String, Value>;
 
 pub fn tools() -> HashMap<&'static str, Run> {
     HashMap::from([
-        ("skill_read_subskill", (|args, who| Box::pin(skill_read_subskill(args, who))) as Run),
+        ("uefn_skill", (|args, who| Box::pin(uefn_skill(args, who))) as Run),
+        ("skill_read_subskill", |args, who| Box::pin(skill_read_subskill(args, who))),
+        ("ducky_skills_open_in_studio", |args, who| Box::pin(ducky_skills_open_in_studio(args, who))),
         ("skill_search", |args, who| Box::pin(skill_search(args, who))),
         ("ducky_skills_list_packs", |args, who| Box::pin(ducky_skills_list_packs(args, who))),
         ("ducky_skills_set_pack", |args, who| Box::pin(ducky_skills_set_pack(args, who))),
@@ -69,6 +71,27 @@ async fn settings() -> Fields {
 fn notify_changed() {}
 
 // ------------------------------------------------------------------ skills
+
+/// `uefn_skill`: every installed pack's prompt index (an empty deny-list).
+async fn uefn_skill(_args: Value, _who: Value) -> Value {
+    // ponytail: no seed per call (Python seeds each time); the app seeds at start.
+    match on_pass(|pass| skill_index::build_skill_prompt(pass, &super::selection::Selection::default(), &None, false)).await {
+        Ok(prompt) => text(prompt),
+        Err(e) => text(format!("ERROR: {e}\nFix: start UEFN-Ducky panel once (syncs skill packs to AppData) or run from repo checkout.")),
+    }
+}
+
+/// `ducky_skills_open_in_studio`: the panel's Skills studio, on a pack when one is named.
+async fn ducky_skills_open_in_studio(args: Value, _who: Value) -> Value {
+    let mut params = Fields::new();
+    params.insert("route".into(), json!("skills_studio"));
+    params.insert("item_id".into(), json!(arg_str(&args, "pack_id").trim()));
+    let reply = match crate::bridge::island_host::app() {
+        Some(api) => crate::tools::panel::ui::panel_rpc(api, "navigate", params, std::time::Duration::from_secs(30)).await,
+        None => json!({"error": "panel not open"}),
+    };
+    out(&reply, &args)
+}
 
 /// `skill_read_subskill`: one file, one `##` section, or a pack's file list.
 async fn skill_read_subskill(args: Value, _who: Value) -> Value {
