@@ -101,7 +101,10 @@ pub async fn probe(what: &str, body: &Value) -> Value {
             let messages = body["messages"].as_array().cloned().unwrap_or_default();
             let stubs: Vec<String> = body["stub_tools"].as_array().map(|s| s.iter().map(text).collect()).unwrap_or_default();
             let stubs: Vec<&str> = stubs.iter().map(String::as_str).collect();
-            json!({"messages": history::to_provider(&messages, &stubs, fmt_of(body))})
+            let mut cleared = messages.clone();
+            let changed = history::clear_last_interrupt(&mut cleared);
+            json!({"messages": history::to_provider(&messages, &stubs, fmt_of(body)), "cleared": [changed, cleared],
+                   "last_user": history::last_user_payload(&messages)})
         }
         "run" => scripted_turn(body).await,
         "guards" => {
@@ -129,8 +132,11 @@ pub async fn probe(what: &str, body: &Value) -> Value {
             if let Some(w) = handoff {
                 banner = guards::append_verify_warning(&banner, w, "Hand-off");
             }
+            let turn = guards::TurnGuards { delegation_tools: called, writes, asked_user: body["asked_user"] == json!(true), tools_run: 0 };
+            let undone = body["undone"].as_str().map(str::to_string);
+            let (looped, pushes) = turn.finish(message, delegator, body["has_evidence"] == json!(true), |_| undone);
             json!({"delegation": delegation, "write": write, "verify": verify, "handoff": handoff, "message": banner,
-                   "claimed": guards::claimed_paths(&text(&message["content"]))})
+                   "claimed": guards::claimed_paths(&text(&message["content"])), "loop": {"message": looped, "pushes": pushes}})
         }
         "evidence" => {
             let raw = &body["raw"];

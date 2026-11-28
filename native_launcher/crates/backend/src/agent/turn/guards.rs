@@ -278,6 +278,61 @@ pub fn append_verify_warning(message: &Value, warning: &str, title: &str) -> Val
     out
 }
 
+/// What `_run_agent_loop` watches while a turn runs, for the checks on its reply.
+#[derive(Default)]
+pub struct TurnGuards {
+    pub delegation_tools: BTreeSet<String>,
+    pub writes: Writes,
+    pub asked_user: bool,
+    pub tools_run: usize,
+}
+
+impl TurnGuards {
+    pub fn tool_start(&mut self, rec: &ToolRecord) {
+        if matches!(rec.name.as_str(), "ducky_spawn_chat" | "ducky_send_chat_message") {
+            self.delegation_tools.insert(rec.name.clone());
+        }
+        if super::toolsets::effective_tool_name(&rec.name, &rec.arguments) == "ducky_ask_user" {
+            self.asked_user = true;
+        }
+    }
+
+    pub fn tool_end(&mut self, rec: &ToolRecord) {
+        self.tools_run += 1;
+        self.writes.record(rec);
+    }
+
+    /// The reply with its banners, and each warning's text for a `delegation_warning` push,
+    /// in Python's order. Each check reads the reply as the earlier banners left it.
+    /// `undo_ticks` runs only when files were invented: it reopens the plan steps this turn
+    /// ticked and returns the "Not done" line.
+    pub fn finish(&self, message: &Value, delegator: bool, has_evidence: bool, undo_ticks: impl FnOnce(&Value) -> Option<String>) -> (Value, Vec<String>) {
+        let mut msg = message.clone();
+        let mut pushes = Vec::new();
+        if let Some(w) = fake_delegation_warning(delegator, &msg, &self.delegation_tools) {
+            msg = append_delegation_warning(&msg, w);
+            pushes.push(w.to_string());
+        }
+        if let Some(w) = fake_write_warning(&msg, &self.writes) {
+            msg = append_write_claim_warning(&msg, &w);
+            pushes.push(w);
+            if let Some(undone) = undo_ticks(&msg) {
+                msg = append_verify_warning(&msg, &undone, "Not done");
+                pushes.push(undone);
+            }
+        }
+        if let Some(w) = fake_verify_warning(&msg, has_evidence) {
+            msg = append_verify_warning(&msg, w, "Not verified");
+            pushes.push(w.to_string());
+        }
+        if let Some(w) = handoff_warning(&msg, self.asked_user) {
+            msg = append_verify_warning(&msg, w, "Hand-off");
+            pushes.push(w.to_string());
+        }
+        (msg, pushes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

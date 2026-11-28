@@ -153,6 +153,39 @@ pub fn to_provider(messages: &[Value], stub_tools: &[&str], fmt: Fmt) -> Vec<Pro
     out
 }
 
+/// `clear_last_interrupt`: drop a stopped turn's footer before it resumes. An empty
+/// interrupted row (or a standalone error row) goes; otherwise its text stays. True = changed.
+pub fn clear_last_interrupt(messages: &mut Vec<Value>) -> bool {
+    let Some(last) = messages.last_mut().and_then(Value::as_object_mut) else { return false };
+    let error_row = last.get("role").is_some_and(|r| r == "error");
+    if !(last.get("incomplete").is_some_and(truthy) || error_row) {
+        return false;
+    }
+    let said = |key: &str| last.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+    let content = if last.get("content").is_some_and(truthy) { said("content") } else { said("text") };
+    let empty = content.trim().is_empty() && said("thinking").trim().is_empty() && !last.get("blocks").is_some_and(truthy);
+    if empty || error_row {
+        messages.pop();
+    } else {
+        last.remove("incomplete");
+        last.remove("error");
+    }
+    true
+}
+
+/// `last_user_payload`: the newest user row's `(text, content, attachments)`.
+pub fn last_user_payload(messages: &[Value]) -> Option<(String, Value, Vec<Value>)> {
+    let m = messages.iter().rev().find(|m| m.is_object() && m["role"] == "user")?;
+    let text = m.get("text").filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+    let content = match m.get("content") {
+        None | Some(Value::Null) => Value::String(text.clone()),
+        Some(Value::String(s)) if s.is_empty() => Value::String(text.clone()),
+        Some(c) => c.clone(),
+    };
+    let atts = m["attachments"].as_array().cloned().unwrap_or_default();
+    Some((text, content, atts))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

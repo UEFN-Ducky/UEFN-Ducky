@@ -49,11 +49,37 @@ def _python(reply: dict, turn: dict, monkeypatch) -> dict:
             "claimed": write_claim_guard.claimed_paths(str(reply.get("content") or ""))}
 
 
+def _python_loop(reply: dict, turn: dict, undone: str | None) -> dict:
+    """The reply checks as `_run_agent_loop` chains them: each reads the banners before it."""
+    conv = SimpleNamespace(ducky_personality=turn["personality"], when_to_use=turn["when_to_use"], builtin_toolsets=turn["toolsets"])
+    msg, pushes = reply, []
+    if warning := delegation_guard.fake_delegation_warning(conv, msg, set(turn["tools_called"])):
+        msg = delegation_guard.append_delegation_warning(msg, warning)
+        pushes.append(warning)
+    if warning := write_claim_guard.fake_write_warning(msg, set(turn["written"]), list(turn["failures"])):
+        msg = write_claim_guard.append_write_claim_warning(msg, warning)
+        pushes.append(warning)
+        if undone:
+            msg = verify_evidence.append_verify_warning(msg, undone, title="Not done")
+            pushes.append(undone)
+    if warning := verify_evidence.fake_verify_warning(msg):
+        msg = verify_evidence.append_verify_warning(msg, warning)
+        pushes.append(warning)
+    if warning := verify_evidence.handoff_warning(msg, asked_user=turn["asked_user"]):
+        msg = verify_evidence.append_verify_warning(msg, warning, title="Hand-off")
+        pushes.append(warning)
+    return {"message": msg, "pushes": pushes}
+
+
+@pytest.mark.parametrize("undone", [None, "Reopened 1 step: the files are not in the project."])
 @pytest.mark.parametrize("turn", _TURNS)
 @pytest.mark.parametrize("reply", _REPLIES)
-def test_reply_guards_match(rust_store, monkeypatch, reply, turn) -> None:
-    status, ours = rust_store.request("/__rs/agent/turn/guards", {"message": reply, **turn})
-    assert status == 200 and ours == _python(reply, turn, monkeypatch)
+def test_reply_guards_match(rust_store, monkeypatch, reply, turn, undone) -> None:
+    status, ours = rust_store.request("/__rs/agent/turn/guards", {"message": reply, "undone": undone, **turn})
+    assert status == 200
+    looped = ours.pop("loop")
+    assert ours == _python(reply, turn, monkeypatch)
+    assert looped == _python_loop(reply, turn, undone)
 
 
 _RESULTS = [

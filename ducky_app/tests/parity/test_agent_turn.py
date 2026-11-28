@@ -109,6 +109,33 @@ def test_a_saved_chat_is_sent_the_same(rust_store, fmt) -> None:
             assert ours == plain(theirs), chat
 
 
+_STOPPED = [
+    [],
+    [{"role": "user", "content": "hi"}],
+    [{"role": "user", "text": "hi", "content": ""}, {"role": "assistant", "content": "", "incomplete": True, "error": "Stopped"}],
+    [{"role": "user", "text": "t", "attachments": [{"kind": "image"}]}, {"role": "assistant", "content": "half", "incomplete": True, "error": "x", "usage": {}}],
+    [{"role": "user", "content": ["a", "b"]}, {"role": "error", "content": "boom"}],
+    [{"role": "assistant", "content": "", "thinking": " t ", "incomplete": True}],
+    [{"role": "assistant", "text": "said", "incomplete": False}, "odd"],
+    [{"role": "user", "content": None, "attachments": "x"}, {"role": "assistant", "blocks": [{"type": "text"}], "incomplete": 1}],
+]
+
+
+@pytest.mark.parametrize("chat", _STOPPED)
+def test_a_stopped_turn_resumes_the_same(rust_store, chat) -> None:
+    import copy
+    from types import SimpleNamespace
+
+    from frontend.ui_web.agent_turns import run
+
+    ours = _rust(rust_store, "history", {"messages": chat, "stub_tools": [], "fmt": "toon"})
+    conv = SimpleNamespace(messages=copy.deepcopy(chat))
+    changed = run.clear_last_interrupt(conv)
+    assert ours["cleared"] == [changed, conv.messages]
+    payload = run.last_user_payload(SimpleNamespace(messages=chat))
+    assert ours["last_user"] == (list(payload) if payload else None)
+
+
 # --- whole turns ------------------------------------------------------------------------
 
 
