@@ -128,6 +128,7 @@ impl Manager {
         reuse_idle: bool,
         activate: bool,
         from_agent: bool,
+        env: &[(String, String)],
     ) -> Value {
         let agent = !conv_id.is_empty() || from_agent;
         let (asked, cwd_given) = (shell.to_string(), cwd.trim().to_string());
@@ -160,12 +161,12 @@ impl Manager {
                 Ok::<_, String>(argv)
             }
         };
-        let session = match start(shell_norm.clone()).await.and_then(|argv| Session::spawn(&argv, &shell_norm, &workdir, title, agent, false)) {
+        let session = match start(shell_norm.clone()).await.and_then(|argv| Session::spawn(&argv, &shell_norm, &workdir, title, agent, false, env)) {
             Ok(session) => session,
             Err(first) if shell_norm == "bash" => {
                 shell_norm = "powershell".into();
                 fallback = true;
-                match start(shell_norm.clone()).await.and_then(|argv| Session::spawn(&argv, &shell_norm, &workdir, title, agent, false)) {
+                match start(shell_norm.clone()).await.and_then(|argv| Session::spawn(&argv, &shell_norm, &workdir, title, agent, false, env)) {
                     Ok(session) => session,
                     Err(second) => return json!({"ok": false, "error": second, "hint": format!("bash failed ({first}); powershell also failed")}),
                 }

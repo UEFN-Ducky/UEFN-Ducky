@@ -16,13 +16,17 @@ fn posix() -> bool {
 
 /// `shutil.which(name)`.
 pub fn which(name: &str) -> Option<PathBuf> {
+    which_in(name, &std::env::var_os("PATH")?)
+}
+
+/// `shutil.which(name, path=path)`.
+pub fn which_in(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
     let exts: Vec<String> = if cfg!(windows) && Path::new(name).extension().is_none() {
         std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into()).split(';').filter(|e| !e.is_empty()).map(str::to_string).collect()
     } else {
         vec![String::new()]
     };
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find_map(|dir| exts.iter().map(|ext| dir.join(format!("{name}{ext}"))).find(|candidate| candidate.is_file()))
+    std::env::split_paths(path).find_map(|dir| exts.iter().map(|ext| dir.join(format!("{name}{ext}"))).find(|candidate| candidate.is_file()))
 }
 
 fn posix_exe(label: &str) -> Option<PathBuf> {

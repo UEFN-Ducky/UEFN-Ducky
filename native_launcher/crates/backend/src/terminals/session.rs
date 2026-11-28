@@ -46,7 +46,7 @@ fn ps_literal(text: &str) -> String {
 }
 
 /// `shlex.quote`.
-fn sh_quote(text: &str) -> String {
+pub fn sh_quote(text: &str) -> String {
     if !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c)) {
         return text.to_string();
     }
@@ -111,11 +111,13 @@ impl Session {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Start `argv` in `cwd`. The shell ends with the backend (`kill_on_drop`).
-    pub fn spawn(argv: &[String], shell: &str, cwd: &str, title: &str, agent: bool, hidden: bool) -> Result<Arc<Session>, String> {
+    /// Start `argv` in `cwd`, `env` set over this process's own. The shell ends with the
+    /// backend (`kill_on_drop`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(argv: &[String], shell: &str, cwd: &str, title: &str, agent: bool, hidden: bool, env: &[(String, String)]) -> Result<Arc<Session>, String> {
         let (program, args) = argv.split_first().ok_or("no shell to start")?;
         let mut command = tokio::process::Command::new(program);
-        command.args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        command.args(args).envs(env.iter().map(|(k, v)| (k, v))).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: a terminal never opens a window
         let mut child = command.spawn().map_err(|error| error.to_string())?;
@@ -336,7 +338,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_reports_its_exit_code_and_its_own_output() {
         let (argv, label) = shell();
-        let session = Session::spawn(&argv, label, ".", "", true, true).unwrap();
+        let session = Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap();
         let ran = session.run_command("echo first", false, 60.0).await;
         assert_eq!((ran["ok"].clone(), ran["exit_code"].clone()), (json!(true), json!(0)), "{ran}");
         assert_eq!(ran["output_tail"], "first");
@@ -356,7 +358,7 @@ mod tests {
     #[tokio::test]
     async fn a_flood_of_output_stays_under_the_cap_and_other_work_goes_on() {
         let (argv, label) = shell();
-        let session = Session::spawn(&argv, label, ".", "", true, true).unwrap();
+        let session = Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap();
         // ~100 MB of output.
         let flood = if label == "powershell" {
             "$l = 'x' * 1000; foreach ($i in 1..100000) { [Console]::Out.WriteLine($l) }"

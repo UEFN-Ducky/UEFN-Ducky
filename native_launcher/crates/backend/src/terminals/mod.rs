@@ -60,6 +60,7 @@ pub async fn terminal_spawn(api: Arc<Api>, args: Fields) -> Result<Value, String
             flag(&args, "reuse_idle", false),
             flag(&args, "activate", true),
             flag(&args, "from_agent", false),
+            &[],
         )
         .await)
 }
