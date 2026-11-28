@@ -66,6 +66,7 @@ pub fn table() -> HashMap<&'static str, Run> {
         ("code_detect_project", |args, who| Box::pin(core::code::code_detect_project(args, who))),
         ("code_list_errors", |args, who| Box::pin(core::code::code_list_errors(args, who))),
         ("code_open_file", |args, who| Box::pin(core::code::code_open_file(args, who))),
+        ("ducky_token_audit", |args, who| Box::pin(core::token_audit::ducky_token_audit(args, who))),
     ])
 }
 

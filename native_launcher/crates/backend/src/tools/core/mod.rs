@@ -15,6 +15,7 @@ pub mod read;
 pub mod search;
 pub mod self_care;
 pub mod spill;
+pub mod token_audit;
 pub mod window;
 
 use std::path::{Path, PathBuf};

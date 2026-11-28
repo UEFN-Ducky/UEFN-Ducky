@@ -23,7 +23,7 @@ RUST_TOOLS = ("workspace_read_file", "workspace_read_files", "workspace_git", "w
               "workspace_multi_edit", "workspace_replace_lines", "changeset_list", "changeset_contents", "changeset_archive",
               "uefn_editor_python_hints", "ping", "get_log", "get_editor_log",
               "ducky_health", "ducky_self_care", "uefn_window_list", "uefn_wait_window",
-              "code_detect_project", "code_list_errors", "code_open_file")
+              "code_detect_project", "code_list_errors", "code_open_file", "ducky_token_audit")
 
 
 @pytest.fixture
@@ -401,6 +401,12 @@ def test_code_open_file_refusals(project, rust_store, args) -> None:
     if reply == {"error": "code_open_file is not a Rust tool"}:
         return  # no app in this process: it passes through
     assert reply == json.loads(first_text(python_call("code_open_file", args))) or reply.get("isError"), reply
+
+
+# A project folder Claude Code has no logs for: nothing of the person's is read.
+@pytest.mark.parametrize("args", [{}, {"days": 0}, {"days": "3", "pretty": True}, {"days": "x"}])
+def test_token_audit_of_a_project_with_no_logs(project, rust_store, args) -> None:
+    same(rust_store, project, "ducky_token_audit", {"project": str(project / "no-logs-7c1f3"), **args})
 
 
 def test_changeset_calls_needing_nested_groups_pass_through(project, rust_store) -> None:
