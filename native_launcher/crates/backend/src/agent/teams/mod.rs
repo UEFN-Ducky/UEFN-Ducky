@@ -134,7 +134,7 @@ async fn agent_broker_call(api: Arc<Api>, args: Fields) -> Result<Value, String>
 
 // --------------------------------------------------------------------------- lanes
 
-async fn env(api: &Api) -> Result<Env, String> {
+pub(super) async fn env(api: &Api) -> Result<Env, String> {
     let roots = crate::api::project_files::lane_roots(api).await?;
     Ok(Env::new(roots, &crate::files::paths::sandboxes_root().to_string_lossy()))
 }

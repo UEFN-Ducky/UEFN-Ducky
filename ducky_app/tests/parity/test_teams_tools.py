@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from typing import Any
 
 import pytest
@@ -86,6 +87,8 @@ _CALLS = [
     ("ducky_recycle_member", {"conv_id": "nobody"}),
     ("ducky_recycle_member", {"conv_id": "hub"}),
     ("ducky_recycle_member", {"conv_id": "loner"}),
+    ("ducky_finish_team", {"chat_id": "nobody"}),
+    ("ducky_finish_team", {"chat_id": "lead"}),
 ]
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}")
@@ -178,6 +181,29 @@ def test_a_ducky_is_invited_by_its_unique_name(team, rust_store) -> None:
     ours = plain(_shown(_rust(rust_store, "ducky_group_invite", dict(args))))
     assert ours == theirs, f"rust {ours} != python {theirs}"
     assert "No ducky named" not in json.dumps(ours), ours
+
+
+def test_the_finish_card_counts_a_seats_commits_and_open_files(team, rust_store, tmp_path) -> None:
+    """m1's lane in a temp git island: one commit since the plan began, one uncommitted file."""
+    island = tmp_path / "isle"
+    git = ["git", "-C", str(island), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (island / "Content" / "A").mkdir(parents=True)
+    (island / "Content" / "A" / "a.txt").write_text("one\n")
+    (island / "other.txt").write_text("not the lane\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "first"], check=True)
+    (island / "Content" / "A" / "b.txt").write_text("open\n")
+    seen = []
+    for run in (lambda: python_call("ducky_finish_team", {"chat_id": "lead"}), lambda: _rust(rust_store, "ducky_finish_team", {"chat_id": "lead"})):
+        team()
+        laned = [{**m, "write_allowed": ["Content/A/**"]} if m["member_conv_id"] == "m1" else m for m in _ROSTER]
+        hub = next(c for c in _CHATS if c["id"] == "hub")
+        chats.conv_save(_LIST, {**json.loads(json.dumps(hub)), "group_members": laned}, messages=None)
+        seen.append(plain(_shown(run())))
+    theirs, ours = seen
+    assert ours == theirs, f"rust {ours} != python {theirs}"
+    assert ours[1]["totals"] == {"seats": 1, "commits": 1, "uncommitted": 1}, ours
 
 
 def test_the_refusals_are_pythons_words(team, rust_store) -> None:

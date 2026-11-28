@@ -7,12 +7,10 @@
 //! `ducky_group_create`, `ducky_create_folder`, `ducky_group_add_member`, `ducky_group_invite`,
 //! `ducky_team_status`, `ducky_team_lock`, `ducky_agent_list`, `ducky_agent_transcript`,
 //! `ducky_agent_stop`, `ducky_append_chat_message`, `ducky_send_chat_message`, `ducky_spawn_chat`,
-//! `ducky_recycle_member`.
+//! `ducky_recycle_member`, `ducky_finish_team`.
 //!
 //! Still Python's (each a Hand-off):
 //! - `ducky_swarm_create`: being ported (R5.5g).
-//! - `ducky_finish_team`: Hand-off: files/tick_gate — the lane's commits and dirty files for
-//!   the card; Hand-off: terminals — closing the team's terminals.
 //! - `ducky_task_handoff`: Hand-off: tasks — the epic task store's `build_handoff_prompt`.
 
 use std::collections::HashMap;
@@ -90,6 +88,7 @@ pub fn tools() -> HashMap<&'static str, Run> {
         tool!("ducky_send_chat_message", send_chat_message),
         tool!("ducky_spawn_chat", spawn_chat),
         tool!("ducky_recycle_member", recycle_member),
+        tool!("ducky_finish_team", finish_team),
     ])
 }
 
@@ -1060,6 +1059,127 @@ async fn recycle_member(args: &Value, who: &Value) -> Out {
         _ => "running",
     };
     Ok(merged(base, json!({"status": status, "response_id": response_id})))
+}
+
+/// `_members`: the seats owning a sub plan (a group owner counts all its chats), never the lead.
+async fn team_members(api: &Api, plan: &Value) -> Vec<String> {
+    let lead = field(plan, "chat_id");
+    let mut owners = Vec::new();
+    let mut queue: Vec<Value> = plan["nodes"].as_array().cloned().unwrap_or_default();
+    let mut at = 0;
+    while at < queue.len() {
+        let node = queue[at].clone();
+        at += 1;
+        let owner = field(&node, "assignee");
+        if !owner.is_empty() {
+            owners.push(owner);
+        }
+        queue.extend(node["children"].as_array().cloned().unwrap_or_default());
+    }
+    let mut seen = std::collections::HashSet::new();
+    owners.retain(|o| seen.insert(o.clone()));
+    let mut seats = Vec::new();
+    let mut every: Option<Vec<Value>> = None;
+    for owner in owners {
+        let Some(conv) = chat(api, &owner).await else { continue };
+        if !truthy(&conv["is_group"]) {
+            seats.push(owner);
+            continue;
+        }
+        if every.is_none() {
+            every = Some(crate::agent::plans::team::all_chats(api).await);
+        }
+        let inside = every.iter().flatten().filter(|c| field(c, "parent_conv_id") == owner && !truthy(&c["is_group"]));
+        seats.extend(inside.map(|c| field(c, "id")));
+    }
+    let mut seen = std::collections::HashSet::new();
+    seats.retain(|s| !s.is_empty() && *s != lead && seen.insert(s.clone()));
+    seats
+}
+
+/// `lanes.resolve_lane`: the seat's lane from its hub's roster; empty when it has none.
+/// ponytail: a lane with no `lane_root` stays as stored; Python (and the writer's
+/// `lane_for`) anchor it to the hub chat's project.
+async fn seat_lane(api: &Api, env: &crate::files::lanes::Env, conv: &Value) -> Vec<String> {
+    let Some(hub) = chat(api, &field(conv, "parent_conv_id")).await.filter(|h| truthy(&h["is_group"])) else { return Vec::new() };
+    let id = field(conv, "id");
+    let Some(row) = hub["group_members"].as_array().into_iter().flatten().find(|m| field(m, "member_conv_id") == id) else { return Vec::new() };
+    let lane = crate::files::lanes::stored_lane(row.get("write_allowed"));
+    crate::files::lanes::anchor_lane(env, lane.as_deref(), &field(row, "lane_root")).unwrap_or_default()
+}
+
+/// `finish_card`: the `ui: finish_team` payload, each seat's commits since the plan began
+/// and what is still uncommitted in its lanes.
+async fn finish_card(api: &Api, plan: &Value) -> Out {
+    use crate::files::lane_git::{lane_commits, lane_dirty_files};
+    let env = super::env(api).await?;
+    let since = plan["created_at"].as_f64().unwrap_or(0.0);
+    let mut seats = Vec::new();
+    let (mut commits, mut dirty) = (0, 0);
+    for cid in team_members(api, plan).await {
+        let conv = chat(api, &cid).await;
+        let name = conv.as_ref().and_then(|c| [field(c, "ducky_name"), field(c, "title")].into_iter().find(|n| !n.is_empty())).unwrap_or_else(|| cid.clone());
+        let lane = match &conv {
+            Some(c) => seat_lane(api, &env, c).await,
+            None => Vec::new(),
+        };
+        let (made, open) = if lane.is_empty() { (Vec::new(), Vec::new()) } else { (lane_commits(&env, &lane, since).await, lane_dirty_files(&env, &lane).await) };
+        commits += made.len();
+        dirty += open.len();
+        seats.push(json!({"conv_id": cid, "name": name, "lanes": lane, "commits": made, "dirty": open}));
+    }
+    let n = seats.len();
+    Ok(json!({
+        "ok": true, "ui": "finish_team", "status": "needs_confirm", "plan_id": field(plan, "id"), "plan_title": pystr_or(&plan["title"]),
+        "lead": field(plan, "chat_id"), "seats": seats, "totals": {"seats": n, "commits": commits, "uncommitted": dirty},
+        "text": format!("Finish team: {n} seats · {commits} commits · {dirty} uncommitted · Archive team"),
+    }))
+}
+
+/// `ducky_archive_chats(conv_ids=…)` as it answers: its one Yes/No card in the calling
+/// chat (a Stop or a card that can't be shown is a No), then the archive.
+async fn archive_chats(conv_ids: &[String], who: &Value) -> Value {
+    let Some(called) = crate::tools::run("ducky_archive_chats", &json!({"conv_ids": conv_ids}), who) else { return json!({"ok": false}) };
+    let res = called.await;
+    let text = pystr(&res["content"][0]["text"]);
+    if truthy(&res["isError"]) {
+        return json!({"ok": false, "error": text});
+    }
+    serde_json::from_str(&text).unwrap_or_else(|_| json!({"ok": false}))
+}
+
+/// `archive_team`: every member archived (the person says yes once), the lead kept, the
+/// members' terminals closed. A No keeps the card as it was, with the error.
+async fn archive_team(api: &Api, plan: &Value, who: &Value) -> Out {
+    let members = team_members(api, plan).await;
+    if members.is_empty() {
+        return Ok(json!({"ok": true, "ui": "finish_team", "status": "done", "archived": [], "terminals_closed": []}));
+    }
+    let out = archive_chats(&members, who).await;
+    if !out.get("ok").is_some_and(truthy) {
+        let mut card = finish_card(api, plan).await?;
+        card["ok"] = json!(false);
+        card["error"] = out.get("error").filter(|e| truthy(e)).cloned().unwrap_or_else(|| json!("Nothing was archived."));
+        return Ok(card);
+    }
+    let closed = crate::terminals::manager::MANAGER.close_chat_terminals(api, &members, crate::terminals::session::now(), false).await;
+    let archived = out.get("archived").filter(|a| truthy(a)).cloned().unwrap_or_else(|| json!(members));
+    Ok(json!({"ok": true, "ui": "finish_team", "status": "done", "lead": field(plan, "chat_id"), "archived": archived, "terminals_closed": closed}))
+}
+
+/// ponytail: `retire_swapped_seat` (a swap's old chat archived at once) is the swap's own
+/// step and not a tool; it stays with its caller.
+async fn finish_team(args: &Value, who: &Value) -> Out {
+    let api = app()?;
+    let lead = Some(trimmed(args, "chat_id")).filter(|c| !c.is_empty()).unwrap_or_else(|| caller(who));
+    let root = project_root(&api).await;
+    let plan = if lead.is_empty() { None } else { load_plan(&api, &lead, &root).await?.map(Value::Object) };
+    let Some(plan) = plan else { return Ok(json!({"ok": false, "error": format!("No plan for chat {}.", repr(&json!(lead)))})) };
+    if arg_bool(args, "confirm") {
+        archive_team(&api, &plan, who).await
+    } else {
+        finish_card(&api, &plan).await
+    }
 }
 
 /// `str(value or "")`.
