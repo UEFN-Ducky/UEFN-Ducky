@@ -38,7 +38,7 @@ pub fn count_tokens(text: &str, _model: &str, _provider: &str) -> i64 {
 }
 
 /// Python's `str.splitlines()`: every line break it knows, none kept.
-fn splitlines(text: &str) -> Vec<&str> {
+pub fn splitlines(text: &str) -> Vec<&str> {
     let mut lines = Vec::new();
     let mut start = 0;
     let mut chars = text.char_indices().peekable();

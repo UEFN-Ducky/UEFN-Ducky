@@ -10,8 +10,10 @@
 //! turn in Rust, and Python's runner answers every chat.
 
 pub mod context;
+pub mod evidence;
 pub mod format;
 pub mod guard;
+pub mod guards;
 pub mod history;
 pub mod push;
 pub mod questions;
@@ -97,6 +99,39 @@ pub async fn probe(what: &str, body: &Value) -> Value {
             json!({"messages": history::to_provider(&messages, &stubs, fmt_of(body))})
         }
         "run" => scripted_turn(body).await,
+        "guards" => {
+            let message = &body["message"];
+            let strings = |key: &str| -> Vec<String> { body[key].as_array().map(|a| a.iter().map(text).collect()).unwrap_or_default() };
+            let toolsets = body["toolsets"].is_array().then(|| strings("toolsets"));
+            let details = guards::profile_details(&text(&body["personality"]), &text(&body["when_to_use"]));
+            let delegator = guards::is_delegator(&details, toolsets.as_deref());
+            let called = strings("tools_called").into_iter().collect();
+            let writes = guards::Writes { written: strings("written").into_iter().collect(), failures: strings("failures") };
+            let delegation = guards::fake_delegation_warning(delegator, message, &called);
+            let write = guards::fake_write_warning(message, &writes);
+            let verify = guards::fake_verify_warning(message, body["has_evidence"] == json!(true));
+            let handoff = guards::handoff_warning(message, body["asked_user"] == json!(true));
+            let mut banner = message.clone();
+            if let Some(w) = delegation {
+                banner = guards::append_delegation_warning(&banner, w);
+            }
+            if let Some(w) = &write {
+                banner = guards::append_write_claim_warning(&banner, w);
+            }
+            if let Some(w) = verify {
+                banner = guards::append_verify_warning(&banner, w, "Not verified");
+            }
+            if let Some(w) = handoff {
+                banner = guards::append_verify_warning(&banner, w, "Hand-off");
+            }
+            json!({"delegation": delegation, "write": write, "verify": verify, "handoff": handoff, "message": banner,
+                   "claimed": guards::claimed_paths(&text(&message["content"]))})
+        }
+        "evidence" => {
+            let raw = &body["raw"];
+            let (failed, payloads) = evidence::result_payloads(raw);
+            json!({"failed": failed, "payloads": payloads, "check": evidence::is_check_tool(&text(&body["name"]), &body["arguments"])})
+        }
         "context" => {
             let messages = body["messages"].as_array().cloned().unwrap_or_default();
             let rows: Vec<Value> = messages
