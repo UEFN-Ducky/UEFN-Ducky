@@ -139,6 +139,37 @@ def test_recent_chat_rows_are_read_as_python_does(rust_store) -> None:
     assert _probe(rust_store, "recent_rows", rows=rows) == [list(row) for row in _recent_rows(rows)]
 
 
+def test_ducky_set_muted_answers_and_stores_the_same(rust_store, monkeypatch) -> None:
+    """Rust's tool on its own panel method and test app data; Python's tool on a panel that
+    answers as the panel method does (its parity is test_api_chats' muted case)."""
+    from types import SimpleNamespace
+
+    from backend.store.repos import chats
+    from backend.tools.panel import ducky_panel
+
+    from .test_tools_core import python_call
+
+    chats.conv_save("_no_project", {"id": "parity-mute", "title": "Mute me", "folder_id": "", "created": 1.0, "updated": 2.0}, messages=None)
+    asked: list[tuple[str, bool]] = []
+
+    def set_muted(conv_id: str, muted: bool) -> dict[str, Any]:
+        asked.append((conv_id, muted))
+        if conv_id != "parity-mute":
+            return {"ok": False, "error": "Conversation not found"}
+        return {"ok": True, "id": conv_id, "muted": muted, "is_group": False}
+
+    monkeypatch.setattr(ducky_panel, "_panel_api", lambda: SimpleNamespace(set_muted=set_muted))
+    for args in ({"conv_id": " parity-mute "}, {"conv_id": "parity-mute", "muted": False}, {"conv_id": "parity-mute", "muted": True, "pretty": True},
+                 {"conv_id": "parity-no-such-chat", "muted": True}):
+        status, ours = rust_store.request("/__rs/voice/tool/ducky_set_muted", {"args": args, "identity": {}})
+        assert status == 200, ours
+        assert ours == python_call("ducky_set_muted", args), args
+        if args["conv_id"].strip() == "parity-mute":
+            stored = next(doc for doc in chats.conv_list("_no_project") if doc["id"] == "parity-mute")
+            assert bool(stored.get("muted")) is args.get("muted", True), args
+    assert asked[0] == ("parity-mute", True)
+
+
 def test_openai_upload_bodies_are_pythons(rust_store) -> None:
     from backend.voice import transcription
 

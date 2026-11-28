@@ -17,7 +17,10 @@ pub mod lane;
 pub mod mic;
 pub mod openai;
 pub mod speech;
+pub mod tools;
 pub mod whisper;
+
+pub use tools::tools;
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -301,10 +304,18 @@ pub fn probe(what: &str, body: &Value) -> Value {
     }
 }
 
-/// The test-only probe route; `lib.rs` merges it under `DUCKY_TESTS_ISOLATED_APPDATA`.
+/// The test-only probe routes; `lib.rs` merges them under `DUCKY_TESTS_ISOLATED_APPDATA`.
+/// `/__rs/voice/tool/{name}` runs one of [`tools()`] with `{args, identity}`.
 pub fn routes(_api: Arc<Api>) -> Router {
     let handler = |UrlPath(what): UrlPath<String>, Json(body): Json<Value>| async move { Json(probe(&what, &body)) };
-    Router::new().route("/__rs/voice/{what}", post(handler))
+    let tool = |UrlPath(name): UrlPath<String>, Json(body): Json<Value>| async move {
+        let run = tools().get(name.as_str()).copied();
+        Json(match run {
+            Some(run) => run(body["args"].clone(), body["identity"].clone()).await,
+            None => json!({"error": format!("no tool {name}")}),
+        })
+    };
+    Router::new().route("/__rs/voice/{what}", post(handler)).route("/__rs/voice/tool/{name}", post(tool))
 }
 
 #[cfg(test)]
