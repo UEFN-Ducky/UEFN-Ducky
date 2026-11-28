@@ -86,15 +86,10 @@ fn chrono_stamp() -> String {
     format!("{}", crate::store::now() as i64)
 }
 
-/// The model gateway's one answer (the plugin host's `complete`: the node's model, else
-/// the app's default, pictures scaled for the model).
+/// The model gateway's one answer (`llm::complete`: the node's model, else the app's
+/// default, pictures scaled for the model).
 fn complete(rt: &Handle, ask: models::Ask) -> Result<(String, String), String> {
-    let fields = json!({"model": ask.model, "system": ask.system, "prompt": ask.prompt, "images": ask.images});
-    let out = rt.block_on(services::plugin_op("", "complete", fields, Duration::from_secs(180)))?;
-    if out.get("ok") != Some(&Value::Bool(true)) {
-        return Err(Some(s(out.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| "The model didn't answer.".into()));
-    }
-    Ok((text(out.get("text")), text(out.get("model"))))
+    rt.block_on(super::super::llm::complete(&ask.model, &ask.system, &ask.prompt, &ask.images))
 }
 
 /// The steps that write into the node's folder (`_FOLDER_OPS`), Save file and the model steps.

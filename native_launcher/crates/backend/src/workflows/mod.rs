@@ -14,8 +14,10 @@ pub mod finder;
 pub mod grants;
 pub mod graph;
 pub mod js;
+pub mod llm;
 pub mod nodes;
 pub mod runner;
+pub mod scheduler;
 pub mod store;
 pub mod templates;
 pub mod tools;
@@ -122,6 +124,18 @@ pub fn probe(what: &str, body: &Value) -> Value {
             drop(held);
             let after = commands.iter().any(|c| grants::typed_command_approved(&who, c));
             json!({"approved": approved, "run_chat": chat, "made_up": looked_up, "after_the_call": after})
+        }
+        "cron_due" => {
+            let at = body["at"].as_f64().unwrap_or(0.0);
+            json!(scheduler::local_clock(at).is_some_and(|face| scheduler::cron_due(arg.as_str().unwrap_or_default(), &face, at, body["last_run"].as_f64().unwrap_or(0.0))))
+        }
+        "interval_due" => json!(scheduler::interval_due(arg.as_f64().unwrap_or(0.0), body["last_run"].as_f64().unwrap_or(0.0), body["now"].as_f64().unwrap_or(0.0))),
+        "due_starts" => json!(scheduler::due_starts(&nodes, body["now"].as_f64().unwrap_or(0.0), &scheduler::local_clock)),
+        "due_within" => json!(scheduler::names_due_within(&nodes, body["seconds"].as_f64().unwrap_or(0.0), body["now"].as_f64().unwrap_or(0.0), &scheduler::local_clock)),
+        "llm_request" => {
+            let images: Vec<String> = body["images"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            let s = |k: &str| body[k].as_str().unwrap_or_default().to_string();
+            llm::request(&s("model"), &s("system"), &s("prompt"), &images).unwrap_or_else(|why| json!({"error": why}))
         }
         "literal_strings" => {
             let mut found: Vec<String> = grants::literal_strings(arg.as_str().unwrap_or_default()).into_iter().collect();
