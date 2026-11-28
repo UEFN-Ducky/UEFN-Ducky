@@ -14,6 +14,7 @@ pub mod chat_tools;
 pub mod context;
 pub mod evidence;
 pub mod external;
+pub mod extras;
 pub mod format;
 pub mod guard;
 pub mod guards;
@@ -166,6 +167,7 @@ pub async fn probe(what: &str, body: &Value) -> Value {
         "agents" => agents::probe(body),
         "chat_turn" => agents::chat_probe(body).await,
         "member_hub" => agents::member_hub_probe(body).await,
+        "extras" => extras::probe(body),
         "guards" => {
             let message = &body["message"];
             let strings = |key: &str| -> Vec<String> { body[key].as_array().map(|a| a.iter().map(text).collect()).unwrap_or_default() };
