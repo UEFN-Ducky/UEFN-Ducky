@@ -60,8 +60,8 @@ pub fn group_and_nested_ids(chats: &[Value], group_id: &str, roots: &[String]) -
 
 /// `group_stop`: stop every running member of the group and the groups nested in it,
 /// never the group's lead. Nothing is deleted.
-/// ponytail: a member's Stop is the runner's person Stop (`Runs::cancel`); a group's own
-/// round (`cancel_group_run`) is the hub chat's run.
+/// A member's Stop is the runner's person Stop (`Runs::cancel`); a group's own round stops
+/// with [`super::group_turn::cancel_group_run`].
 pub async fn group_stop(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let gid = text(args.get("group_id")).trim().to_string();
     let Some(group) = chat(&api, &gid).await.filter(is_group) else { return Ok(json!({"ok": false, "error": "Not a group chat"})) };
@@ -71,6 +71,7 @@ pub async fn group_stop(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let ids = group_and_nested_ids(&chats, &gid, &roots);
     let mut stopped: Vec<String> = Vec::new();
     for hub_id in &ids {
+        super::group_turn::cancel_group_run(hub_id);
         RUNS.cancel(hub_id, false);
         let Some(hub) = chats.iter().find(|c| pystr(&c["id"]) == *hub_id) else { continue };
         for row in members(hub, &roots) {

@@ -5,6 +5,7 @@
 //! `agent_broker_call` answer here only once the runner reads [`broker::Broker::pending`].
 
 pub mod broker;
+pub mod group_turn;
 pub mod groups;
 pub mod hubs;
 pub mod keep;
@@ -47,12 +48,18 @@ pub fn methods() -> HashMap<&'static str, Method> {
 /// The parity probes, only under the tests: the keeper (`/__rs/agent/teams/keep`), the
 /// team tools (`/__rs/agent/teams/tool`, `{name, args, identity}` → the `CallToolResult`),
 /// `suggest_swarm` (`/__rs/agent/teams/suggest`, `{plan}` → the suggestion or null) and the
-/// member card ([`hubs::probe`], `/__rs/agent/teams/hub`); the team methods are checked
-/// through `/__panel_api`.
+/// member card ([`hubs::probe`], `/__rs/agent/teams/hub`) and a group's round with fake
+/// members ([`group_turn::probe`], `/__rs/agent/teams/group_turn`); the team methods are
+/// checked through `/__panel_api`.
 pub fn routes(api: Arc<Api>) -> Router {
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
         return Router::new();
     }
+    let round_api = Arc::clone(&api);
+    let round = move |axum::Json(body): axum::Json<Value>| {
+        let api = Arc::clone(&round_api);
+        async move { axum::Json(group_turn::probe(&api, &body).await) }
+    };
     let probe = move |axum::Json(body): axum::Json<Value>| {
         let api = Arc::clone(&api);
         async move { axum::Json(keep::probe(&api, &body).await) }
@@ -73,6 +80,7 @@ pub fn routes(api: Arc<Api>) -> Router {
         .route("/__rs/agent/teams/tool", axum::routing::post(tool))
         .route("/__rs/agent/teams/suggest", axum::routing::post(suggest))
         .route("/__rs/agent/teams/hub", axum::routing::post(hub))
+        .route("/__rs/agent/teams/group_turn", axum::routing::post(round))
 }
 
 fn text(v: Option<&Value>) -> String {
