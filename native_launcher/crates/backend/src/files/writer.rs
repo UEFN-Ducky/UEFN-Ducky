@@ -278,7 +278,7 @@ impl From<std::io::Error> for WriteError {
 /// The change journal (R3.2). A failure never undoes a landed write.
 pub trait Journal: Send + Sync {
     fn record(&self, record: &WriteRecord) -> Result<Map<String, Value>, String>;
-    fn note_read(&self, _path: &str, _hash: &str, _project_root: &Path) {}
+    fn note_read(&self, _path: &str, _hash: &str, _project_root: &Path, _run_id: &str) {}
 }
 
 /// File history, editor sync, the file list: UI glue that never fails a write.
@@ -425,9 +425,34 @@ impl Writer {
     }
 
     /// Tell the journal which text this run saw (conflict detection). Never fails.
-    pub fn note_read(&self, rel: &str, content: &str) {
+    pub fn note_read(&self, rel: &str, content: &str, ctx: Option<&Ctx>) {
+        let Some(ctx) = ctx.filter(|ctx| !ctx.run_id.is_empty()) else { return };
         if let (Some(journal), Ok((canonical, _, root))) = (&self.journal, self.resolve(rel)) {
-            journal.note_read(&canonical, &content_hash(content), &root);
+            journal.note_read(&canonical, &content_hash(content), &root, &ctx.run_id);
+        }
+    }
+
+    /// `verse_cleanup.prune_empty_parents`: the empty folders a reverted creation left,
+    /// up to `Content/` (or the island), never `Content/Verse` or `Content/Python`.
+    #[allow(clippy::disallowed_methods)]
+    pub(super) fn prune_empty_parents(full: &Path, root: &Path) {
+        let island = real_path(&island_root(root));
+        let content = real_path(&island.join("Content"));
+        let stop = if content.is_dir() { content } else { island.clone() };
+        let mut parent = real_path(full).parent().map(Path::to_path_buf);
+        while let Some(dir) = parent {
+            let here = real_path(&dir);
+            if here == stop || here == island {
+                break;
+            }
+            let kept = here.file_name().is_some_and(|name| ["verse", "python"].contains(&name.to_string_lossy().to_lowercase().as_str()));
+            if here.parent() == Some(stop.as_path()) && kept {
+                break;
+            }
+            if !fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none()) || fs::remove_dir(&dir).is_err() {
+                break;
+            }
+            parent = dir.parent().map(Path::to_path_buf);
         }
     }
 
@@ -479,7 +504,8 @@ impl Writer {
         meta
     }
 
-    fn apply_now(&self, change: Change) -> Result<WriteResult, WriteError> {
+    /// [`apply`] on this thread: for blocking callers (a revert) already off the async workers.
+    pub(super) fn apply_now(&self, change: Change) -> Result<WriteResult, WriteError> {
         let ai = change.tool.starts_with("workspace_") || change.ctx.as_ref().is_some_and(Ctx::is_agent);
         let (canonical, full, root) = self.resolve(&change.path)?;
         let source = change.op.source().map(|from| self.resolve(from)).transpose()?;

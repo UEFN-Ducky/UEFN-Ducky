@@ -1,0 +1,1092 @@
+//! The change journal (`backend/workspace/journal.py`): a per-run ledger of applied
+//! project writes in ducky.db's ledger tables, with revert. Rows are keyed by the
+//! project slug of the island root, the key Python's `_changesets_storage` gives, so
+//! both backends read and write the same runs.
+//!
+//! Revert restores the recorded text through the write pipeline ([`Writer::apply_now`]),
+//! so a revert is itself an attributed, journaled write (`source: "revert"`). Conflicts
+//! are flagged, never denied: the lane policy is the only thing that refuses a write.
+//!
+//! Every method blocks (the store calls wait on `rt`): call them from a blocking thread.
+//!
+//! ponytail: file entries only. A run with editor entries (`uefn://…`) answers
+//! [`EDITOR_ENTRIES`] so the caller hands it to Python, which drives the editor bridge.
+//! The events Python emits (changeset rows, files reverted, conflict guards), the Verse
+//! compile kick and the UEFN clean-up of a deleted `.verse` file also stay Python's
+//! until the event push and the editor bridge move. `end_run`, retention and
+//! `delete_entries` stay Python's: agent runs still start and end there.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Map, Value};
+use tokio::runtime::Handle;
+
+use super::paths::{content_hash, normalize_rel, normcase, pyrepr, real_path};
+use super::writer::{Change, Journal, Op, WriteRecord, Writer, SOURCE_AGENT, SOURCE_USER};
+use crate::api::project_paths::{has_uefnproject, project_slug};
+use crate::store::pyjson::{float, int, pystr, truthy};
+use crate::store::{ledger, Store};
+
+pub const SCHEMA_VERSION: i64 = 1;
+pub const STATUS_RUNNING: &str = "running";
+pub const STATUS_DONE: &str = "done";
+pub const STATUS_REVERTED: &str = "reverted";
+pub const STATUS_PARTIALLY_REVERTED: &str = "partially_reverted";
+pub const SOURCE_REVERT: &str = "revert";
+pub const CONFLICT_STALE_BASE: &str = "stale_base";
+pub const CONFLICT_CONCURRENT: &str = "concurrent_writer";
+pub const EDITOR_ENTRIES: &str = "This run has editor changes: the editor bridge reverts it.";
+pub const OUTSIDE_WRITER_REASON: &str =
+    "Outside the folders Ducky may change in this project (an island: Content/ and .ducky/), so restore it by hand.";
+const OK: &str = "ok";
+const TEXT_OPS: [&str; 2] = ["write", "create"];
+/// Exact-text edits apply to the file as it is on disk, so they merge: never a conflict.
+const MERGING_TOOLS: [&str; 2] = ["workspace_edit_file", "workspace_multi_edit"];
+/// Another chat's write counts as "right now" only this long.
+const CONCURRENT_WINDOW_S: f64 = 600.0;
+const WRITER_KEYS: [&str; 9] = ["source", "run_id", "conv_id", "profile_id", "ducky_name", "model", "group_id", "coding_agent", "tool"];
+
+fn now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// Python's `str(value or "")`.
+fn s(value: &Value) -> String {
+    if truthy(value) { pystr(value) } else { String::new() }
+}
+
+fn field(map: &Map<String, Value>, key: &str) -> String {
+    map.get(key).map(s).unwrap_or_default()
+}
+
+/// `entry.get("outcome", "ok") == "ok"`: an entry that changed something.
+fn applied(entry: &Value) -> bool {
+    entry.get("outcome").is_none_or(|outcome| outcome == OK)
+}
+
+fn entries(run: &Value) -> &[Value] {
+    run["entries"].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The ledger key of a project: the slug of its island root (`_changesets_storage`
+/// climbs from `…/Content` to the folder holding the `.uefnproject`).
+#[allow(clippy::disallowed_methods)]
+pub fn project_id(root: &Path) -> String {
+    let resolved = real_path(root);
+    let island = resolved.ancestors().take(4).find(|cand| has_uefnproject(cand)).unwrap_or(&resolved);
+    project_slug(&island.to_string_lossy())
+}
+
+/// `_file_revert_key`: one island file whether the ledger stored `Content/Verse/x` or `Verse/x`.
+pub fn file_revert_key(path: &str) -> String {
+    let p = normalize_rel(path);
+    if !p.contains("://") && p.to_lowercase().starts_with("content/") {
+        return p[8..].to_string();
+    }
+    p
+}
+
+/// `entry_revert_key` for file entries. ponytail: editor rows only need a key no file
+/// shares (anything with `://`); Python's per-actor keys come with the editor revert.
+pub fn revert_key(entry: &Value) -> String {
+    let path = s(&entry["path"]);
+    let wired = entry["editor"]["params"]["field"].as_str().is_some_and(|f| !f.trim().is_empty());
+    if wired || path.contains("://") {
+        return format!("editor://{path}");
+    }
+    file_revert_key(&path)
+}
+
+fn is_editor(entry: &Value) -> bool {
+    entry["op"] == "editor" || s(&entry["path"]).contains("://")
+}
+
+/// `_disk_rel`: prefer the stored path, so Content-rooted and project-rooted writers both resolve.
+fn disk_rel(newest: &Value, earliest: &Value, key: &str) -> String {
+    let cands = [s(&newest["path"]), s(&earliest["path"])];
+    if let Some(p) = cands.iter().find(|p| p.to_lowercase().starts_with("content/")) {
+        return p.clone();
+    }
+    cands.into_iter().find(|p| !p.is_empty() && !p.contains("://")).unwrap_or_else(|| key.to_string())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    normcase(&real_path(a).to_string_lossy()) == normcase(&real_path(b).to_string_lossy())
+}
+
+/// `_disk_hash`: the hash of the text on disk, "" when there is no file.
+#[allow(clippy::disallowed_methods)]
+fn disk_hash(full: &Path) -> String {
+    if !full.is_file() {
+        return String::new();
+    }
+    std::fs::read(full).map(|bytes| content_hash(&String::from_utf8_lossy(&bytes))).unwrap_or_default()
+}
+
+/// `_slim_run`: what the list needs; `get_run` stays whole.
+pub fn slim_run(run: &Value) -> Value {
+    const DROP: [&str; 6] = ["abs_path", "trash_token", "before_entry_id", "after_entry_id", "before_hash", "after_hash"];
+    let mut out: Map<String, Value> =
+        run.as_object().into_iter().flatten().filter(|(k, _)| k.as_str() != "entries" && k.as_str() != "seen").map(|(k, v)| (k.clone(), v.clone())).collect();
+    let slim = entries(run)
+        .iter()
+        .map(|entry| {
+            let mut row: Map<String, Value> = entry
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(k, v)| !v.is_null() && !DROP.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if let Some(editor) = entry["editor"].as_object() {
+                let mut slim: Map<String, Value> =
+                    editor.iter().filter(|(k, _)| k.as_str() != "params" && k.as_str() != "inverse").map(|(k, v)| (k.clone(), v.clone())).collect();
+                if let Some(params) = editor.get("params").and_then(Value::as_object) {
+                    let kept: Map<String, Value> =
+                        ["node_id", "status"].iter().filter_map(|k| params.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
+                    if !kept.is_empty() {
+                        slim.insert("params".into(), Value::Object(kept));
+                    }
+                }
+                row.insert("editor".into(), Value::Object(slim));
+            }
+            Value::Object(row)
+        })
+        .collect();
+    out.insert("entries".into(), Value::Array(slim));
+    Value::Object(out)
+}
+
+fn status_from_applied(run: &Value) -> &'static str {
+    let done: Vec<&Value> = entries(run).iter().filter(|e| applied(e)).collect();
+    let reverted = done.iter().filter(|e| truthy(&e["reverted"])).count();
+    if reverted == 0 {
+        STATUS_DONE
+    } else if reverted == done.len() {
+        STATUS_REVERTED
+    } else {
+        STATUS_PARTIALLY_REVERTED
+    }
+}
+
+/// `_match_run`: one run, or a chat's and/or a group's (group ids already nested), or all.
+fn match_run(run: &Value, conv_id: &str, group_ids: &[String], run_id: &str) -> bool {
+    if !run_id.is_empty() {
+        return s(&run["run_id"]) == run_id;
+    }
+    (conv_id.is_empty() || run["conv_id"] == conv_id) && (group_ids.is_empty() || run["group_id"].as_str().is_some_and(|g| group_ids.iter().any(|w| w == g)))
+}
+
+/// What a revert answers when it could not start.
+fn failed(run_id: &str, error: String) -> Value {
+    json!({"ok": false, "run_id": run_id, "revert_run_id": "", "reverted": [], "skipped_modified": [], "manual": [], "errors": [error]})
+}
+
+fn already(seq: i64) -> Value {
+    json!({"ok": true, "reverted": [], "skipped_modified": [], "errors": [format!("seq {seq} already reverted")]})
+}
+
+pub struct Ledger {
+    store: Store,
+    rt: Handle,
+    /// ponytail: one lock for every project's ledger (Python keeps one per project);
+    /// split it when a `db_write` perf row shows two projects waiting on each other.
+    lock: Mutex<()>,
+    /// Reads seen by a run before its first write (no run document yet).
+    pending_seen: Mutex<HashMap<String, Map<String, Value>>>,
+}
+
+impl Ledger {
+    pub fn new(store: Store, rt: Handle) -> Arc<Ledger> {
+        Arc::new(Ledger { store, rt, lock: Mutex::new(()), pending_seen: Mutex::new(HashMap::new()) })
+    }
+
+    fn wait<T>(&self, fut: impl Future<Output = crate::store::Result<T>>) -> Result<T, String> {
+        self.rt.block_on(fut).map_err(|err| err.to_string())
+    }
+
+    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn load_run(&self, pid: &str, run_id: &str) -> Result<Option<Value>, String> {
+        self.wait(ledger::run_get(&self.store, pid.into(), run_id.into()))
+    }
+
+    fn save_run(&self, pid: &str, run: &Value) -> Result<(), String> {
+        self.wait(ledger::run_put(&self.store, pid.into(), run.clone()))
+    }
+
+    fn runs_docs(&self, pid: &str) -> Result<Vec<Value>, String> {
+        self.wait(ledger::runs_docs(&self.store, pid.into()))
+    }
+
+    fn store_blob(&self, text: &str) -> Result<String, String> {
+        self.wait(ledger::blob_put(&self.store, text.into(), Some(content_hash(text))))
+    }
+
+    fn read_blob(&self, digest: &Value) -> Option<String> {
+        let digest = s(digest);
+        if digest.is_empty() {
+            return None;
+        }
+        self.wait(ledger::blob_get(&self.store, digest)).ok().flatten()
+    }
+
+    /// `human:%Y-%m-%d` on this PC's clock: every change the person makes in a day is one run.
+    fn human_run_id(&self, at: f64) -> Result<String, String> {
+        let day: String = self.wait(self.store.readers.read(move |conn| conn.query_row("SELECT date(?1, 'unixepoch', 'localtime')", [at], |r| r.get(0))))?;
+        Ok(format!("human:{day}"))
+    }
+
+    // ------------------------------------------------------------------ recording
+
+    fn new_run(run_id: &str, record: &WriteRecord, writer: &Map<String, Value>, at: f64) -> Value {
+        let lane = record.ctx.as_ref().and_then(|ctx| ctx.lane.clone()).map(|lane| json!({"write_allowed": lane}));
+        let source = Some(field(writer, "source")).filter(|s| !s.is_empty()).unwrap_or_else(|| SOURCE_AGENT.into());
+        let human = source == SOURCE_USER;
+        let ducky = Some(field(writer, "ducky_name")).filter(|s| !s.is_empty()).unwrap_or_else(|| if human { "You".into() } else { String::new() });
+        json!({
+            "schema_version": SCHEMA_VERSION,
+            "run_id": run_id,
+            "conv_id": field(writer, "conv_id"),
+            "profile_id": field(writer, "profile_id"),
+            "ducky_name": ducky,
+            "model": field(writer, "model"),
+            "coding_agent": field(writer, "coding_agent"),
+            "group_id": field(writer, "group_id"),
+            "leader_conv_id": record.ctx.as_ref().map(|ctx| ctx.leader_conv_id.clone()).unwrap_or_default(),
+            "source": source,
+            "lane": lane,
+            "started": at,
+            "ended": if human { json!(at) } else { Value::Null },
+            "status": if human { STATUS_DONE } else { STATUS_RUNNING },
+            "archived": false,
+            "seen": {},
+            "entries": [],
+        })
+    }
+
+    fn make_entry(&self, run: &Value, record: &WriteRecord, conflict: &Value, at: f64) -> Result<Value, String> {
+        let ok = record.outcome == OK;
+        let before_blob = if record.before.is_empty() { None } else { Some(self.store_blob(&record.before)?) };
+        let blob_op = TEXT_OPS.contains(&record.op.as_str()) || record.op == "editor";
+        let after_blob = if ok && blob_op && !record.after.is_empty() { Some(self.store_blob(&record.after)?) } else { None };
+        let or_null = |text: String| if text.is_empty() { Value::Null } else { json!(text) };
+        Ok(json!({
+            "seq": entries(run).len() + 1,
+            "ts": if record.ts != 0.0 { record.ts } else { at },
+            "path": record.path,
+            "abs_path": or_null(record.abs_path.to_string_lossy().into_owned()),
+            "op": record.op,
+            "from_path": or_null(record.from_path.clone()),
+            "trash_token": or_null(record.trash_token.clone()),
+            "tool": record.tool,
+            "before_hash": record.before_hash,
+            "after_hash": record.after_hash,
+            "before_entry_id": null,
+            "after_entry_id": null,
+            "before_blob": before_blob,
+            "after_blob": after_blob,
+            "lines_added": record.lines_added,
+            "lines_removed": record.lines_removed,
+            "in_lane": record.in_lane(),
+            "conflict": conflict,
+            "reverted": false,
+            "reverted_by_run": null,
+            "outcome": record.outcome,
+            "reason": or_null(record.reason.clone()),
+            "editor": null,
+        }))
+    }
+
+    fn detect_conflict(&self, pid: &str, index: &Map<String, Value>, run: &Value, record: &WriteRecord, at: f64) -> Result<Value, String> {
+        // A change the disk watcher saw (tool "external") never accuses anyone.
+        if !TEXT_OPS.contains(&record.op.as_str()) || record.outcome != OK || MERGING_TOOLS.contains(&record.tool.as_str()) || record.tool == "external" {
+            return Ok(Value::Null);
+        }
+        let Some(prev) = index.get(&record.path).filter(|prev| prev.is_object() && !truthy(&prev["deleted"])) else { return Ok(Value::Null) };
+        let prev_run = s(&prev["run_id"]);
+        if prev_run == s(&run["run_id"]) {
+            return Ok(Value::Null);
+        }
+        let other_ducky = Some(s(&prev["ducky_name"])).filter(|d| !d.is_empty()).unwrap_or_else(|| if prev_run.is_empty() { "You".into() } else { String::new() });
+        let conflict = |kind: &str, expected: &Value| {
+            json!({"kind": kind, "expected_hash": expected, "found_hash": record.before_hash, "other_run_id": prev_run, "other_conv_id": s(&prev["conv_id"]), "other_ducky": other_ducky})
+        };
+        let base = run["seen"].get(&record.path).and_then(|seen| seen.get("hash")).filter(|hash| !hash.is_null());
+        if let Some(base) = base {
+            if base != &json!(record.before_hash) {
+                return Ok(conflict(CONFLICT_STALE_BASE, base));
+            }
+        }
+        // A resumed turn has a new run id but is the same chat: only another chat is concurrent.
+        let conv_id = s(&run["conv_id"]);
+        if !conv_id.is_empty() && conv_id == s(&prev["conv_id"]) {
+            return Ok(Value::Null);
+        }
+        // This chat read the version it overwrote: nothing of theirs was lost.
+        if base.is_some() || at - float(&prev["ts"]).unwrap_or(0.0) > CONCURRENT_WINDOW_S {
+            return Ok(Value::Null);
+        }
+        if !prev_run.is_empty() && self.load_run(pid, &prev_run)?.is_some_and(|other| other["status"] == STATUS_RUNNING) {
+            return Ok(conflict(CONFLICT_CONCURRENT, &json!("")));
+        }
+        Ok(Value::Null)
+    }
+
+    fn conflict_warning(record: &WriteRecord, conflict: &Value) -> String {
+        if conflict.is_null() {
+            return String::new();
+        }
+        let who = [s(&conflict["other_ducky"]), s(&conflict["other_conv_id"])].into_iter().find(|w| !w.is_empty()).unwrap_or_else(|| "another run".into());
+        let name = basename(&record.path);
+        if conflict["kind"] == CONFLICT_STALE_BASE {
+            format!("{name} was changed by {who} after you read it; your write replaced their version. Re-read it before compiling.")
+        } else {
+            format!("{name} is also being edited by {who} right now; coordinate before compiling.")
+        }
+    }
+
+    fn apply_index(index: &mut Map<String, Value>, record: &WriteRecord, run_id: &str, writer: &Map<String, Value>, at: f64) {
+        // Blocked and failed attempts wrote nothing.
+        if record.outcome != OK {
+            return;
+        }
+        let mut stamp = json!({
+            "hash": record.after_hash,
+            "run_id": run_id,
+            "conv_id": field(writer, "conv_id"),
+            "ducky_name": field(writer, "ducky_name"),
+            "ts": if record.ts != 0.0 { record.ts } else { at },
+            "source": field(writer, "source"),
+        });
+        if record.op == "delete" {
+            stamp["hash"] = json!("");
+            stamp["deleted"] = json!(true);
+        } else if (record.op == "rename" || record.op == "move") && !record.from_path.is_empty() {
+            index.remove(&record.from_path);
+        }
+        index.insert(record.path.clone(), stamp);
+    }
+
+    /// A chat's first write in a project: name the other chats changing it right now.
+    fn others_here_warning(&self, pid: &str, conv_id: &str, run_id: &str) -> String {
+        // Awareness is a courtesy: a failed query never fails a write.
+        let rows = self.wait(ledger::active_work(&self.store, now() - CONCURRENT_WINDOW_S, 20)).unwrap_or_default();
+        let others: Vec<&Value> =
+            rows.iter().filter(|r| (conv_id.is_empty() || r["conv_id"] != conv_id) && r["project_id"] == pid && r["run_id"] != run_id).collect();
+        if others.is_empty() {
+            return String::new();
+        }
+        let parts: Vec<String> = others
+            .iter()
+            .take(3)
+            .map(|r| {
+                let files: Vec<String> = r["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(4)
+                    .map(|f| {
+                        let f = pystr(f);
+                        Some(basename(f.trim_end_matches('/')).to_string()).filter(|b| !b.is_empty()).unwrap_or(f)
+                    })
+                    .collect();
+                let name = Some(s(&r["ducky_name"])).filter(|n| !n.is_empty()).unwrap_or_else(|| "another chat".into());
+                let chat: String = pystr(&r["conv_id"]).chars().take(8).collect();
+                format!("{name} (chat {chat}) on {}", files.join(", "))
+            })
+            .collect();
+        let more = if others.len() > 3 { format!(" and {} more", others.len() - 3) } else { String::new() };
+        format!(
+            "Heads-up, also changing this project right now: {}{more}. Don't redo or overwrite their work: ducky_agent_list shows what each chat is on; ask them with ducky_agent_send if you need the same files.",
+            parts.join("; ")
+        )
+    }
+
+    // -------------------------------------------------------------------- reading
+
+    /// Newest runs first; `slim` drops what only the detail view and revert read.
+    pub fn list_runs(&self, root: &Path, conv_id: &str, group_ids: &[String], limit: usize, archived: Option<bool>, slim: bool) -> Result<Vec<Value>, String> {
+        let pid = project_id(root);
+        let _held = self.guard();
+        let catalog = self.wait(ledger::catalog(&self.store, pid.clone()))?;
+        let mut ranked: Vec<(f64, &String)> = catalog
+            .iter()
+            .filter(|(_, meta)| conv_id.is_empty() || s(&meta["conv_id"]) == conv_id)
+            .filter(|(_, meta)| group_ids.is_empty() || group_ids.contains(&s(&meta["group_id"])))
+            .filter(|(_, meta)| archived.is_none_or(|want| truthy(&meta["archived"]) == want))
+            .map(|(rid, meta)| (float(&meta["started"]).unwrap_or(0.0), rid))
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut runs = Vec::new();
+        for (_, rid) in ranked.into_iter().take(limit.max(1)) {
+            if let Some(run) = self.load_run(&pid, rid)?.filter(Value::is_object) {
+                runs.push(if slim { slim_run(&run) } else { run });
+            }
+        }
+        Ok(runs)
+    }
+
+    pub fn get_run(&self, root: &Path, run_id: &str) -> Result<Value, String> {
+        let pid = project_id(root);
+        let mut run = {
+            let _held = self.guard();
+            self.load_run(&pid, run_id)?
+        }
+        .ok_or_else(|| format!("Changeset run not found: {run_id}"))?;
+        self.hydrate_editor_params(&mut run);
+        Ok(run)
+    }
+
+    /// `_hydrate_editor_params`: old wire rows keep their params in the after-blob.
+    fn hydrate_editor_params(&self, run: &mut Value) {
+        for entry in run["entries"].as_array_mut().into_iter().flatten() {
+            if !entry["editor"].is_object() || truthy(&entry["editor"]["params"]) {
+                continue;
+            }
+            let params = self.read_blob(&entry["after_blob"]).and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).map(|data| data["params"].clone());
+            if let Some(params) = params.filter(|p| p.as_object().is_some_and(|p| !p.is_empty())) {
+                entry["editor"]["params"] = params;
+            }
+        }
+    }
+
+    fn entry(run: &Value, seq: i64) -> Result<Value, String> {
+        entries(run).iter().find(|e| int(&e["seq"]) == seq).cloned().ok_or_else(|| format!("Changeset entry not found: seq {seq}"))
+    }
+
+    /// `{path, before, after}` of one entry (null when not captured).
+    pub fn entry_contents(&self, root: &Path, run_id: &str, seq: i64) -> Result<Value, String> {
+        let entry = Self::entry(&self.get_run(root, run_id)?, seq)?;
+        Ok(json!({"path": entry["path"], "before": self.read_blob(&entry["before_blob"]), "after": self.read_blob(&entry["after_blob"])}))
+    }
+
+    // --------------------------------------------------------------------- revert
+
+    fn require_revertable(run: &Value) -> Result<(), String> {
+        if truthy(&run["archived"]) {
+            return Err(format!(
+                "Run {} is archived; revert is locked. Unarchive it first, or read it with changeset_list / changeset_export / changeset_contents.",
+                pyrepr(&s(&run["run_id"]))
+            ));
+        }
+        Ok(())
+    }
+
+    /// The compensating run's writer: the person, credited to the chat whose work it undoes.
+    fn revert_meta(run: &Value, actor: &Map<String, Value>, revert_run_id: &str) -> Map<String, Value> {
+        let mut meta: Map<String, Value> = WRITER_KEYS.iter().map(|k| (k.to_string(), json!(""))).collect();
+        meta.insert("source".into(), json!(SOURCE_USER));
+        meta.insert("tool".into(), json!("changeset_revert"));
+        meta.extend(actor.clone());
+        meta.insert("source".into(), json!(SOURCE_REVERT));
+        meta.insert("run_id".into(), json!(revert_run_id));
+        meta.insert("tool".into(), json!("changeset_revert"));
+        for key in ["conv_id", "group_id", "profile_id"] {
+            let value = Some(field(&meta, key)).filter(|v| !v.is_empty()).unwrap_or_else(|| s(&run[key]));
+            meta.insert(key.into(), json!(value));
+        }
+        let name = Some(field(&meta, "ducky_name")).filter(|v| !v.is_empty()).unwrap_or_else(|| "Revert".into());
+        meta.insert("ducky_name".into(), json!(name));
+        meta
+    }
+
+    /// Undo every entry of a run, newest first, one restore per path. A run whose every
+    /// change is already undone is put back (redo).
+    pub fn revert_run(&self, writer: &Writer, root: &Path, run_id: &str, force: bool, actor: &Map<String, Value>) -> Result<Value, String> {
+        let run = self.get_run(root, run_id)?;
+        Self::require_revertable(&run)?;
+        let open: Vec<Value> = entries(&run).iter().filter(|e| !truthy(&e["reverted"]) && applied(e)).cloned().collect();
+        if open.is_empty() && s(&run["source"]) != SOURCE_REVERT {
+            let done: Vec<&Value> = entries(&run).iter().filter(|e| applied(e)).collect();
+            if !done.is_empty() && done.iter().all(|e| truthy(&e["reverted"])) {
+                return self.replay_run(writer, root, &run, actor);
+            }
+        }
+        self.revert_entries(writer, root, &run, open, force, actor, false)
+    }
+
+    /// Undo one file of a run: every not-yet-reverted entry of `seq`'s path, or with
+    /// `step` that write only (a later unreverted write of the path blocks it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn revert_entry(&self, writer: &Writer, root: &Path, run_id: &str, seq: i64, force: bool, actor: &Map<String, Value>, step: bool) -> Result<Value, String> {
+        let run = self.get_run(root, run_id)?;
+        Self::require_revertable(&run)?;
+        let entry = Self::entry(&run, seq)?;
+        if step {
+            if truthy(&entry["reverted"]) {
+                return Ok(already(seq));
+            }
+            return self.revert_entries(writer, root, &run, vec![entry], force, actor, true);
+        }
+        let key = revert_key(&entry);
+        let same: Vec<Value> = entries(&run).iter().filter(|e| revert_key(e) == key && !truthy(&e["reverted"])).cloned().collect();
+        if same.is_empty() {
+            return Ok(already(seq));
+        }
+        self.revert_entries(writer, root, &run, same, force, actor, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn revert_entries(&self, writer: &Writer, root: &Path, run: &Value, picked: Vec<Value>, force: bool, actor: &Map<String, Value>, step: bool) -> Result<Value, String> {
+        if picked.iter().any(is_editor) {
+            return Err(EDITOR_ENTRIES.into());
+        }
+        let run_id = s(&run["run_id"]);
+        let pid = project_id(root);
+        if project_id(&writer.root) != pid {
+            return Ok(failed(&run_id, format!("writer root {} is not this project {}", writer.root.display(), root.display())));
+        }
+        let revert_run_id = format!("revert:{}", crate::api::uuid4().replace('-', ""));
+        let meta = Self::revert_meta(run, actor, &revert_run_id);
+        let (mut reverted, mut skipped, mut errors, mut touched, mut manual, mut blocked_by) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        // Newest first; one restore per path, to the state before its earliest entry.
+        let mut sorted = picked;
+        sorted.sort_by_key(|e| std::cmp::Reverse(int(&e["seq"])));
+        let mut by_path: Vec<(String, Vec<Value>)> = Vec::new();
+        for entry in sorted {
+            let key = revert_key(&entry);
+            match by_path.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, group)) => group.push(entry),
+                None => by_path.push((key, vec![entry])),
+            }
+        }
+        for (key, group) in &by_path {
+            let (newest, earliest) = (&group[0], &group[group.len() - 1]);
+            let mut blocker = self.later_other_writer(&pid, key, run, earliest)?;
+            if blocker.is_none() && step {
+                blocker = Self::later_step_in_run(run, earliest);
+            }
+            if let Some(blocker) = blocker {
+                blocked_by.push(blocker);
+                continue;
+            }
+            match self.revert_path(writer, key, newest, earliest, force, &meta) {
+                Err(err) => errors.push(format!("{key}: {err}")),
+                Ok("skipped") => skipped.push(json!({"seq": int(&newest["seq"]), "path": Some(s(&newest["path"])).filter(|p| !p.is_empty()).unwrap_or_else(|| key.clone())})),
+                Ok("outside") => {
+                    let name = Some(s(&newest["path"])).filter(|p| !p.is_empty()).unwrap_or_else(|| key.clone());
+                    let target = Some(s(&newest["abs_path"])).filter(|p| !p.is_empty()).unwrap_or_else(|| name.clone());
+                    manual.push(json!({"seq": int(&newest["seq"]), "path": name, "command": s(&newest["tool"]), "label": name, "target": target, "reason": OUTSIDE_WRITER_REASON, "summary": ""}));
+                }
+                Ok(_) => {
+                    let rel = disk_rel(newest, earliest, key);
+                    // Disk must match the restore: a journal flag is not enough.
+                    if let Err(err) = Self::confirm_file_restored(writer, &rel, earliest) {
+                        errors.push(format!("{key}: {err}"));
+                        continue;
+                    }
+                    reverted.extend(group.iter().map(|e| int(&e["seq"])));
+                    touched.push(rel);
+                }
+            }
+        }
+        if !reverted.is_empty() {
+            let _held = self.guard();
+            let mut fresh = self.load_run(&pid, &run_id)?.unwrap_or_else(|| run.clone());
+            for entry in fresh["entries"].as_array_mut().into_iter().flatten() {
+                if reverted.contains(&int(&entry["seq"])) {
+                    entry["reverted"] = json!(true);
+                    entry["reverted_by_run"] = json!(revert_run_id);
+                }
+            }
+            let remaining = entries(&fresh).iter().any(|e| !truthy(&e["reverted"]) && applied(e));
+            fresh["status"] = json!(if remaining { STATUS_PARTIALLY_REVERTED } else { STATUS_REVERTED });
+            self.save_run(&pid, &fresh)?;
+            if let Some(mut doc) = self.load_run(&pid, &revert_run_id)? {
+                doc["reverts_run_id"] = json!(run_id);
+                self.save_run(&pid, &doc)?;
+            }
+            if s(&fresh["source"]) == SOURCE_REVERT {
+                self.restore_after_redo(&pid, &run_id, &s(&fresh["reverts_run_id"]), &touched)?;
+            }
+        }
+        reverted.sort_unstable();
+        Ok(json!({
+            "ok": errors.is_empty() && skipped.is_empty() && blocked_by.is_empty(),
+            "run_id": run_id,
+            "revert_run_id": if reverted.is_empty() { String::new() } else { revert_run_id },
+            "reverted": reverted,
+            "skipped_modified": skipped,
+            "manual": manual,
+            "blocked_by": blocked_by,
+            "errors": errors,
+        }))
+    }
+
+    /// One path back to its state before `earliest`: reverted | skipped (changed since,
+    /// no force) | outside (another writer's file).
+    fn revert_path(&self, writer: &Writer, key: &str, newest: &Value, earliest: &Value, force: bool, meta: &Map<String, Value>) -> Result<&'static str, String> {
+        let path = disk_rel(newest, earliest, key);
+        let recorded = s(&newest["abs_path"]);
+        let full = match writer.resolve(&path) {
+            Ok((_, full, _)) => full,
+            Err(_) if !recorded.is_empty() => return Ok("outside"),
+            Err(err) => return Err(err),
+        };
+        if !recorded.is_empty() && !same_path(Path::new(&recorded), &full) {
+            // An outside agent wrote it: this writer would restore a different file.
+            return Ok("outside");
+        }
+        let op_new = s(&newest["op"]);
+        if TEXT_OPS.contains(&op_new.as_str()) || op_new == "delete" {
+            let expected = if op_new == "delete" { String::new() } else { s(&newest["after_hash"]) };
+            if disk_hash(&full) != expected && !force {
+                return Ok("skipped");
+            }
+        }
+        let change = |op: Op, path: &str| Change { op, path: path.to_string(), tool: "changeset_revert".into(), ctx: None, writer: meta.clone() };
+        let apply = |c: Change| writer.apply_now(c).map(|_| "reverted").map_err(|err| err.to_string());
+        let unlink = || {
+            if !full.is_file() {
+                return Ok("skipped");
+            }
+            apply(change(Op::Delete { to_trash: None, trash_token: String::new() }, &path))?;
+            Writer::prune_empty_parents(&full, &writer.root);
+            Ok("reverted")
+        };
+        let op_old = s(&earliest["op"]);
+        match op_old.as_str() {
+            // The file did not exist before this run touched it.
+            "write" | "create" if !truthy(&earliest["before_hash"]) => unlink(),
+            "write" | "create" => {
+                let before = self.read_blob(&earliest["before_blob"]).unwrap_or_default(); // an empty file has a hash but no blob
+                apply(change(Op::Write { content: before, expected_hash: None }, &path))
+            }
+            "delete" => {
+                let empty = earliest["before_hash"] == content_hash("").as_str();
+                let before = self.read_blob(&earliest["before_blob"]).or_else(|| empty.then(String::new));
+                let before = before.ok_or("deleted content was not captured (binary or folder)")?;
+                apply(change(Op::Create { content: before }, &path))
+            }
+            "rename" | "move" => {
+                let src = s(&earliest["from_path"]);
+                if src.is_empty() {
+                    return Err("no source recorded for the rename/move".into());
+                }
+                apply(change(Op::Move { from: path.clone() }, &src))
+            }
+            "copy" | "import" | "restore" if full.is_dir() => Err("folder operations are not auto-reverted".into()),
+            "copy" | "import" | "restore" => unlink(),
+            other => Err(format!("unknown op {}", pyrepr(other))),
+        }
+    }
+
+    fn confirm_file_restored(writer: &Writer, path: &str, earliest: &Value) -> Result<(), String> {
+        let full = writer.resolve(path)?.1;
+        let op = s(&earliest["op"]);
+        if TEXT_OPS.contains(&op.as_str()) && !truthy(&earliest["before_hash"]) {
+            return if full.is_file() { Err("is still on disk".into()) } else { Ok(()) };
+        }
+        if matches!(op.as_str(), "copy" | "import" | "restore") {
+            return if full.is_file() || full.is_dir() { Err("is still on disk".into()) } else { Ok(()) };
+        }
+        if op == "rename" || op == "move" {
+            let src = s(&earliest["from_path"]);
+            if full.is_file() {
+                return Err("is still at the new location".into());
+            }
+            if !src.is_empty() && !writer.resolve(&src)?.1.is_file() {
+                return Err(format!("{src} did not come back"));
+            }
+            return Ok(());
+        }
+        if disk_hash(&full) != s(&earliest["before_hash"]) {
+            return Err("did not restore".into());
+        }
+        Ok(())
+    }
+
+    /// A later unreverted write of `key` from another chat, if any. Reverts and the
+    /// person's own edits are not another chat.
+    fn later_other_writer(&self, pid: &str, key: &str, run: &Value, earliest: &Value) -> Result<Option<Value>, String> {
+        let (my_conv, my_run) = (s(&run["conv_id"]), s(&run["run_id"]));
+        let (my_ts, my_started) = (float(&earliest["ts"]).unwrap_or(0.0), float(&run["started"]).unwrap_or(0.0));
+        let mut best: Option<(f64, Value)> = None;
+        for other in self.runs_docs(pid)? {
+            let source = s(&other["source"]);
+            if s(&other["run_id"]) == my_run || source == SOURCE_REVERT || source == SOURCE_USER || s(&other["conv_id"]) == my_conv {
+                continue;
+            }
+            let other_started = float(&other["started"]).unwrap_or(0.0);
+            for entry in entries(&other) {
+                if revert_key(entry) != key || truthy(&entry["reverted"]) || !applied(entry) {
+                    continue;
+                }
+                let ts = float(&entry["ts"]).unwrap_or(0.0);
+                if ts < my_ts || (ts == my_ts && other_started <= my_started) {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|(at, _)| ts > *at) {
+                    let row = json!({
+                        "other_conv_id": s(&other["conv_id"]), "other_ducky": s(&other["ducky_name"]), "other_run_id": s(&other["run_id"]),
+                        "other_seq": int(&entry["seq"]), "path": key,
+                    });
+                    best = Some((ts, row));
+                }
+            }
+        }
+        Ok(best.map(|(_, row)| row))
+    }
+
+    /// The newest unreverted later write of the same path in this run: a step revert
+    /// walks newest to oldest.
+    fn later_step_in_run(run: &Value, entry: &Value) -> Option<Value> {
+        let (key, seq) = (revert_key(entry), int(&entry["seq"]));
+        let later = entries(run)
+            .iter()
+            .filter(|o| int(&o["seq"]) > seq && revert_key(o) == key && !truthy(&o["reverted"]) && applied(o))
+            .map(|o| int(&o["seq"]))
+            .max()?;
+        Some(json!({
+            "other_conv_id": s(&run["conv_id"]), "other_ducky": s(&run["ducky_name"]), "other_run_id": s(&run["run_id"]),
+            "other_seq": later, "path": key, "same_run": true,
+        }))
+    }
+
+    /// Reverting a revert puts the original work back: clear its reverted flags.
+    fn restore_after_redo(&self, pid: &str, revert_run_id: &str, hint_id: &str, touched: &[String]) -> Result<(), String> {
+        let mut targets: Vec<Value> = Vec::new();
+        if !hint_id.is_empty() {
+            targets.extend(self.load_run(pid, hint_id)?);
+        }
+        if targets.is_empty() {
+            targets = self
+                .runs_docs(pid)?
+                .into_iter()
+                .filter(|other| s(&other["run_id"]) != revert_run_id && entries(other).iter().any(|e| e["reverted_by_run"] == revert_run_id))
+                .collect();
+        }
+        let slots: Vec<String> = touched.iter().cloned().chain(touched.iter().map(|p| file_revert_key(p))).collect();
+        for mut orig in targets {
+            let mut changed = false;
+            for entry in orig["entries"].as_array_mut().into_iter().flatten() {
+                if entry["reverted_by_run"] == revert_run_id && (slots.contains(&s(&entry["path"])) || slots.contains(&revert_key(entry))) {
+                    entry["reverted"] = json!(false);
+                    entry["reverted_by_run"] = Value::Null;
+                    changed = true;
+                }
+            }
+            if changed {
+                orig["status"] = json!(status_from_applied(&orig));
+                self.save_run(pid, &orig)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Put a fully reverted run back when its compensating run is gone or empty.
+    fn replay_run(&self, writer: &Writer, root: &Path, run: &Value, actor: &Map<String, Value>) -> Result<Value, String> {
+        let mut pending: Vec<Value> = entries(run).iter().filter(|e| applied(e) && truthy(&e["reverted"])).cloned().collect();
+        if pending.iter().any(is_editor) {
+            return Err(EDITOR_ENTRIES.into());
+        }
+        let (run_id, pid) = (s(&run["run_id"]), project_id(root));
+        let revert_run_id = format!("revert:{}", crate::api::uuid4().replace('-', ""));
+        let meta = Self::revert_meta(run, actor, &revert_run_id);
+        pending.sort_by_key(|e| (if TEXT_OPS.contains(&s(&e["op"]).as_str()) { 0 } else { 2 }, int(&e["seq"])));
+        let (mut replayed, mut errors) = (Vec::new(), Vec::new());
+        for entry in &pending {
+            let path = s(&entry["path"]);
+            let op = s(&entry["op"]);
+            let done = if TEXT_OPS.contains(&op.as_str()) {
+                self.read_blob(&entry["after_blob"]).ok_or_else(|| "content was not captured".to_string()).and_then(|after| {
+                    let change = Change { op: Op::Write { content: after, expected_hash: None }, path: path.clone(), tool: "changeset_revert".into(), ctx: None, writer: meta.clone() };
+                    writer.apply_now(change).map_err(|err| err.to_string())
+                })
+            } else {
+                Err(format!("cannot replay {}", pyrepr(&op)))
+            };
+            match done {
+                Ok(_) => replayed.push(int(&entry["seq"])),
+                Err(err) => errors.push(format!("{path}: {err}")),
+            }
+        }
+        if !replayed.is_empty() {
+            let _held = self.guard();
+            let mut fresh = self.load_run(&pid, &run_id)?.unwrap_or_else(|| run.clone());
+            for entry in fresh["entries"].as_array_mut().into_iter().flatten() {
+                if replayed.contains(&int(&entry["seq"])) {
+                    entry["reverted"] = json!(false);
+                    entry["reverted_by_run"] = Value::Null;
+                }
+            }
+            fresh["status"] = json!(status_from_applied(&fresh));
+            self.save_run(&pid, &fresh)?;
+            if let Some(mut doc) = self.load_run(&pid, &revert_run_id)? {
+                doc["reverts_run_id"] = json!(run_id);
+                self.save_run(&pid, &doc)?;
+            }
+        }
+        replayed.sort_unstable();
+        Ok(json!({
+            "ok": errors.is_empty() && !replayed.is_empty(),
+            "run_id": run_id,
+            "revert_run_id": if replayed.is_empty() { String::new() } else { revert_run_id },
+            "reverted": replayed,
+            "skipped_modified": [],
+            "manual": [],
+            "blocked_by": [],
+            "errors": errors,
+        }))
+    }
+
+    // ------------------------------------------------------------------ retention
+
+    /// Move finished runs to or from the archive. Never touches the project.
+    pub fn set_archived(&self, root: &Path, conv_id: &str, group_ids: &[String], run_id: &str, archived: bool) -> Result<Value, String> {
+        let pid = project_id(root);
+        let _held = self.guard();
+        let mut updated = 0;
+        for mut run in self.runs_docs(&pid)? {
+            if !match_run(&run, conv_id.trim(), group_ids, run_id.trim()) || run["status"] == STATUS_RUNNING || truthy(&run["archived"]) == archived {
+                continue;
+            }
+            run["archived"] = json!(archived);
+            run["archived_at"] = if archived { json!(now()) } else { Value::Null };
+            self.save_run(&pid, &run)?;
+            updated += 1;
+        }
+        Ok(json!({"updated": updated}))
+    }
+
+    /// Drop finished runs (and the index stamps they own). Never reverts anything.
+    pub fn delete_runs(&self, root: &Path, conv_id: &str, group_ids: &[String], run_id: &str, archived_only: bool) -> Result<Value, String> {
+        let pid = project_id(root);
+        let _held = self.guard();
+        let mut deleted: Vec<String> = Vec::new();
+        for run in self.runs_docs(&pid)? {
+            if !match_run(&run, conv_id.trim(), group_ids, run_id.trim()) || run["status"] == STATUS_RUNNING || (archived_only && !truthy(&run["archived"])) {
+                continue;
+            }
+            let rid = s(&run["run_id"]);
+            self.wait(ledger::run_delete(&self.store, pid.clone(), rid.clone()))?;
+            deleted.push(rid);
+        }
+        let removed_runs = deleted.len();
+        deleted.retain(|rid| !rid.is_empty());
+        if !deleted.is_empty() {
+            let mut index = self.wait(ledger::index_get(&self.store, pid.clone()))?;
+            index.retain(|_, stamp| !(stamp.is_object() && deleted.contains(&s(&stamp["run_id"]))));
+            self.wait(ledger::index_replace(&self.store, pid.clone(), index))?;
+        }
+        let removed_blobs = self.wait(ledger::sweep_blobs(&self.store))?;
+        Ok(json!({"removed_runs": removed_runs, "removed_blobs": removed_blobs}))
+    }
+}
+
+impl Journal for Ledger {
+    fn record(&self, record: &WriteRecord) -> Result<Map<String, Value>, String> {
+        let at = now();
+        let mut writer = record.writer.clone();
+        let mut run_id = field(&writer, "run_id");
+        if run_id.is_empty() && field(&writer, "source") == SOURCE_USER {
+            run_id = self.human_run_id(at)?;
+            writer.insert("run_id".into(), json!(run_id));
+            let name = Some(field(&writer, "ducky_name")).filter(|n| !n.is_empty()).unwrap_or_else(|| "You".into());
+            writer.insert("ducky_name".into(), json!(name));
+        }
+        let pid = project_id(&record.project_root);
+        let held = self.guard();
+        let mut index = self.wait(ledger::index_get(&self.store, pid.clone()))?;
+        if run_id.is_empty() {
+            // Unattributed write: only the last-writer index moves.
+            Self::apply_index(&mut index, record, "", &writer, at);
+            self.wait(ledger::index_replace(&self.store, pid, index))?;
+            return Ok(Map::new());
+        }
+        let mut run = match self.load_run(&pid, &run_id)? {
+            Some(run) => run,
+            None => {
+                let mut run = Self::new_run(&run_id, record, &writer, at);
+                let pending = self.pending_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&run_id);
+                for (path, seen) in pending.into_iter().flatten() {
+                    run["seen"][path] = seen;
+                }
+                run
+            }
+        };
+        let first_write = entries(&run).is_empty();
+        let conflict = self.detect_conflict(&pid, &index, &run, record, at)?;
+        let entry = self.make_entry(&run, record, &conflict, at)?;
+        if record.outcome == OK {
+            for prev in run["entries"].as_array_mut().into_iter().flatten() {
+                if prev["path"] == record.path.as_str() && truthy(&prev["reverted"]) {
+                    prev["reverted"] = json!(false);
+                    prev["reverted_by_run"] = json!("");
+                }
+            }
+            if run["status"] == STATUS_REVERTED || run["status"] == STATUS_PARTIALLY_REVERTED {
+                run["status"] = json!(if run["ended"].is_null() { STATUS_RUNNING } else { STATUS_DONE });
+            }
+        }
+        let answer = json!({"run_id": run_id, "seq": entry["seq"], "in_lane": entry["in_lane"], "conflict": conflict, "outcome": entry["outcome"]});
+        if TEXT_OPS.contains(&record.op.as_str()) && record.outcome == OK {
+            run["seen"][record.path.as_str()] = json!({"hash": record.after_hash, "ts": entry["ts"]});
+        }
+        if let Some(list) = run["entries"].as_array_mut() {
+            list.push(entry);
+        } else {
+            run["entries"] = json!([entry]);
+        }
+        Self::apply_index(&mut index, record, &run_id, &writer, at);
+        self.save_run(&pid, &run)?;
+        self.wait(ledger::index_replace(&self.store, pid.clone(), index))?;
+        drop(held);
+        let mut warning = Self::conflict_warning(record, &conflict);
+        let conv_id = record.ctx.as_ref().map_or_else(|| field(&writer, "conv_id"), |ctx| ctx.conv_id.clone());
+        if first_write && warning.is_empty() && record.outcome == OK {
+            warning = self.others_here_warning(&pid, &conv_id, &run_id);
+        }
+        let mut out = answer.as_object().cloned().unwrap_or_default();
+        out.insert("warning".into(), json!(warning));
+        Ok(out)
+    }
+
+    fn note_read(&self, path: &str, hash: &str, project_root: &Path, run_id: &str) {
+        let (rel, seen) = (normalize_rel(path), json!({"hash": hash, "ts": now()}));
+        let pid = project_id(project_root);
+        let _held = self.guard();
+        match self.load_run(&pid, run_id) {
+            Ok(Some(mut run)) => {
+                run["seen"][rel] = seen;
+                let _ = self.save_run(&pid, &run); // conflict detection is a courtesy: never fail a read
+            }
+            _ => {
+                self.pending_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(run_id.to_string()).or_default().insert(rel, seen);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::writer::Ctx;
+    use std::path::PathBuf;
+
+    struct Fixture {
+        dir: PathBuf,
+        rt: tokio::runtime::Runtime,
+        ledger: Arc<Ledger>,
+    }
+
+    impl Drop for Fixture {
+        #[allow(clippy::disallowed_methods)]
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn fixture(name: &str) -> Fixture {
+        let dir = std::env::temp_dir().join(format!("ducky-journal-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Isle/Content")).unwrap();
+        std::fs::write(dir.join("Isle/Isle.uefnproject"), "{}").unwrap();
+        let db = dir.join("ducky.db");
+        crate::store::migrate::ensure(&db).unwrap();
+        let store = Store::open(&db).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let ledger = Ledger::new(store, rt.handle().clone());
+        Fixture { dir, rt, ledger }
+    }
+
+    impl Fixture {
+        fn root(&self) -> PathBuf {
+            real_path(&self.dir.join("Isle"))
+        }
+
+        fn writer(&self) -> Writer {
+            Writer { journal: Some(self.ledger.clone()), ..Writer::for_root(&self.root()) }
+        }
+
+        /// Run `f` as a blocking caller does, off the runtime's workers.
+        fn blocking<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
+            self.rt.block_on(tokio::task::spawn_blocking(f)).unwrap()
+        }
+    }
+
+    fn write(path: &str, content: &str, conv: &str, run: &str) -> Change {
+        let ctx = Ctx { run_id: run.into(), ..Ctx::agent(conv) };
+        Change { op: Op::Write { content: content.into(), expected_hash: None }, path: path.into(), tool: "workspace_write_file".into(), ctx: Some(ctx), writer: Map::new() }
+    }
+
+    #[test]
+    fn keys_match_pythons() {
+        assert_eq!(file_revert_key("Content\\Verse/a.verse"), "Verse/a.verse");
+        assert_eq!(file_revert_key("Verse/a.verse"), "Verse/a.verse");
+        assert!(revert_key(&json!({"path": "uefn://actor/x/label"})).contains("://"));
+        assert_eq!(disk_rel(&json!({"path": "Verse/a"}), &json!({"path": "Content/Verse/a"}), "k"), "Content/Verse/a");
+        assert_eq!(status_from_applied(&json!({"entries": [{"reverted": true}, {"outcome": "blocked"}]})), STATUS_REVERTED);
+        assert!(match_run(&json!({"conv_id": "c", "group_id": "g"}), "c", &["g".into()], ""));
+        assert!(!match_run(&json!({"run_id": "r"}), "", &[], "q"));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_run_records_reverts_and_redoes() {
+        let fx = fixture("revert");
+        let root = fx.root();
+        std::fs::write(root.join("Content/a.txt"), "one\n").unwrap();
+        let writer = Arc::new(fx.writer());
+        let w = writer.clone();
+        let (first, second) = fx.blocking(move || {
+            (w.apply_now(write("Content/a.txt", "two\n", "c1", "r1")).unwrap(), w.apply_now(write("Content/new.txt", "fresh\n", "c1", "r1")).unwrap())
+        });
+        assert_eq!((first.changeset["run_id"].clone(), first.changeset["seq"].clone()), (json!("r1"), json!(1)));
+        assert_eq!(second.changeset["seq"], json!(2));
+        let (ledger, w, r) = (fx.ledger.clone(), writer.clone(), root.clone());
+        let run = fx.blocking(move || ledger.get_run(&r, "r1").unwrap());
+        assert_eq!((run["status"].clone(), entries(&run).len()), (json!(STATUS_RUNNING), 2));
+        let (ledger, r) = (fx.ledger.clone(), root.clone());
+        let undone = fx.blocking(move || ledger.revert_run(&w, &r, "r1", false, &Map::new()).unwrap());
+        assert_eq!((undone["ok"].clone(), undone["reverted"].clone()), (json!(true), json!([1, 2])), "{undone}");
+        assert_eq!(std::fs::read_to_string(root.join("Content/a.txt")).unwrap(), "one\n");
+        assert!(!root.join("Content/new.txt").exists());
+        let (ledger, w, r) = (fx.ledger.clone(), writer.clone(), root.clone());
+        let redone = fx.blocking(move || ledger.revert_run(&w, &r, "r1", false, &Map::new()).unwrap());
+        assert_eq!(redone["ok"], json!(true), "{redone}");
+        assert_eq!(std::fs::read_to_string(root.join("Content/new.txt")).unwrap(), "fresh\n");
+        let (ledger, r) = (fx.ledger.clone(), root.clone());
+        let listed = fx.blocking(move || ledger.list_runs(&r, "c1", &[], 50, Some(false), true).unwrap());
+        assert!(listed.iter().any(|run| run["run_id"] == "r1" && run["status"] == STATUS_DONE));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_changed_file_is_skipped_and_another_chats_write_blocks() {
+        let fx = fixture("blocks");
+        let root = fx.root();
+        std::fs::write(root.join("Content/a.txt"), "one\n").unwrap();
+        let writer = Arc::new(fx.writer());
+        let w = writer.clone();
+        let later = fx.blocking(move || {
+            w.apply_now(write("Content/a.txt", "two\n", "c1", "r1")).unwrap();
+            w.apply_now(write("Content/a.txt", "three\n", "c2", "r2")).unwrap()
+        });
+        assert_eq!(later.changeset["conflict"]["kind"], json!(CONFLICT_CONCURRENT));
+        let (ledger, w, r) = (fx.ledger.clone(), writer.clone(), root.clone());
+        let answer = fx.blocking(move || ledger.revert_run(&w, &r, "r1", false, &Map::new()).unwrap());
+        assert_eq!(answer["ok"], json!(false));
+        assert_eq!(answer["blocked_by"][0]["other_run_id"], json!("r2"));
+        assert_eq!(std::fs::read_to_string(root.join("Content/a.txt")).unwrap(), "three\n");
+        let (ledger, w, r) = (fx.ledger.clone(), writer.clone(), root.clone());
+        std::fs::write(root.join("Content/a.txt"), "edited by hand\n").unwrap();
+        let skipped = fx.blocking(move || ledger.revert_run(&w, &r, "r2", false, &Map::new()).unwrap());
+        assert_eq!(skipped["skipped_modified"][0]["path"], json!("Content/a.txt"), "{skipped}");
+        assert_eq!(std::fs::read_to_string(root.join("Content/a.txt")).unwrap(), "edited by hand\n");
+        let (ledger, r) = (fx.ledger.clone(), root.clone());
+        let archived = fx.blocking(move || ledger.set_archived(&r, "", &[], "r2", true).unwrap());
+        assert_eq!(archived["updated"], json!(0)); // still running: never archived
+    }
+}

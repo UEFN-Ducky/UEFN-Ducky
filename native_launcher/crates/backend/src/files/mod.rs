@@ -1,9 +1,11 @@
 //! Changes to the person's project files: the write pipeline ([`writer`]), write lanes
-//! ([`lanes`]), the AI ignore rules ([`ignore`]), the path rules ([`paths`]) and the line
-//! diff ([`diff`]). Only [`writer::apply`] changes a project file.
+//! ([`lanes`]), the AI ignore rules ([`ignore`]), the path rules ([`paths`]), the line
+//! diff ([`diff`]) and the change journal with revert ([`journal`]). Only the pipeline
+//! changes a project file.
 
 pub mod diff;
 pub mod ignore;
+pub mod journal;
 pub mod lanes;
 pub mod paths;
 pub mod writer;
@@ -15,7 +17,7 @@ use std::sync::Arc;
 use axum::extract::Path as Segment;
 use axum::routing::post;
 use axum::{Json, Router};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::api::{Api, Method};
 
@@ -25,11 +27,14 @@ pub fn methods() -> HashMap<&'static str, Method> {
 }
 
 /// Its own routes: only the parity tests' probe, under their environment.
-pub fn routes(_api: Arc<Api>) -> Router {
+pub fn routes(api: Arc<Api>) -> Router {
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
         return Router::new();
     }
-    let probe = |Segment(what): Segment<String>, Json(body): Json<Value>| async move { Json(probe(&what, &body).await) };
+    let probe = move |Segment(what): Segment<String>, Json(body): Json<Value>| {
+        let api = api.clone();
+        async move { Json(probe(&api, &what, &body).await) }
+    };
     Router::new().route("/__rs/files/{what}", post(probe))
 }
 
@@ -37,13 +42,85 @@ fn text(body: &Value, name: &str) -> String {
     body[name].as_str().unwrap_or_default().to_string()
 }
 
-/// One change through the pipeline on the root and with the rules a test names:
-/// `{"root", "path", "op", "content", "from", "expected_hash", "tool", "mode", "rules",
-/// "ctx": {"conv_id", "lane", "leader_conv_id", "source"}}`.
-pub async fn probe(what: &str, body: &Value) -> Value {
-    if what != "apply" {
-        return json!({"ok": false, "error": format!("no probe {what}")});
+fn ctx_from(body: &Value) -> Option<writer::Ctx> {
+    body["ctx"].as_object().map(|ctx| writer::Ctx {
+        source: ctx.get("source").and_then(Value::as_str).unwrap_or(writer::SOURCE_AGENT).to_string(),
+        conv_id: ctx.get("conv_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+        run_id: ctx.get("run_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+        lane: lanes::stored_lane(ctx.get("lane")),
+        leader_conv_id: ctx.get("leader_conv_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+        coding_agent: "ducky".into(),
+        ..writer::Ctx::default()
+    })
+}
+
+fn change_from(body: &Value) -> writer::Change {
+    let (content, from) = (text(body, "content"), text(body, "from"));
+    let op = match body["op"].as_str().unwrap_or("write") {
+        "create" => writer::Op::Create { content },
+        "rename" => writer::Op::Rename { from },
+        "move" => writer::Op::Move { from },
+        "copy" => writer::Op::Copy { from },
+        _ => writer::Op::Write { content, expected_hash: body["expected_hash"].as_str().map(str::to_string) },
+    };
+    writer::Change { op, path: text(body, "path"), tool: text(body, "tool"), ctx: ctx_from(body), writer: Default::default() }
+}
+
+fn answer(done: Result<writer::WriteResult, writer::WriteError>) -> Value {
+    match done {
+        Ok(result) => json!({"ok": true, "result": result.to_payload()}),
+        Err(err) => json!({"ok": false, "error": err.to_string()}),
     }
+}
+
+/// The parity tests' probes. `apply`: one change through the pipeline on the root and
+/// with the rules a test names: `{"root", "path", "op", "content", "from",
+/// "expected_hash", "tool", "mode", "rules", "ctx": {"conv_id", "run_id", "lane",
+/// "leader_conv_id", "source"}}`. `journal`: `{"root", "steps": [<apply bodies>],
+/// "then": [{"what": revert_run|revert_entry|archive|contents, "run_id", "seq", "force",
+/// "step"}]}` journaled in ducky.db, answering every step, every `then` and the runs.
+pub async fn probe(api: &Api, what: &str, body: &Value) -> Value {
+    match what {
+        "apply" => apply_probe(body).await,
+        "journal" => journal_probe(api, body).await.unwrap_or_else(|err| json!({"error": err})),
+        _ => json!({"ok": false, "error": format!("no probe {what}")}),
+    }
+}
+
+async fn journal_probe(api: &Api, body: &Value) -> Result<Value, String> {
+    let store = api.repos.store().await.map_err(|err| err.to_string())?.clone();
+    let root = paths::real_path(&PathBuf::from(text(body, "root")));
+    let ledger = journal::Ledger::new(store, tokio::runtime::Handle::current());
+    let writer = Arc::new(writer::Writer { journal: Some(ledger.clone()), ..writer::Writer::for_root(&root) });
+    let mut steps = Vec::new();
+    for step in body["steps"].as_array().into_iter().flatten() {
+        steps.push(answer(writer::apply(writer.clone(), change_from(step)).await));
+    }
+    let asks = body["then"].as_array().cloned().unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        let actor = Map::new();
+        let then: Vec<Value> = asks
+            .iter()
+            .map(|ask| {
+                let (run_id, seq, force) = (ask["run_id"].as_str().unwrap_or_default(), ask["seq"].as_i64().unwrap_or(0), ask["force"].as_bool().unwrap_or(false));
+                let done = match ask["what"].as_str().unwrap_or_default() {
+                    "revert_run" => ledger.revert_run(&writer, &root, run_id, force, &actor),
+                    "revert_entry" => ledger.revert_entry(&writer, &root, run_id, seq, force, &actor, ask["step"].as_bool().unwrap_or(false)),
+                    "archive" => ledger.set_archived(&root, "", &[], run_id, true),
+                    "contents" => ledger.entry_contents(&root, run_id, seq),
+                    other => Err(format!("no step {other}")),
+                };
+                done.unwrap_or_else(|err| json!({"error": err}))
+            })
+            .collect();
+        let runs = ledger.list_runs(&root, "", &[], 50, None, false)?;
+        Ok(json!({"steps": steps, "then": then, "runs": runs}))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+async fn apply_probe(body: &Value) -> Value {
     let root = PathBuf::from(text(body, "root"));
     let env = lanes::Env::new([root.to_string_lossy().into_owned()], &paths::sandboxes_root().to_string_lossy());
     let rules = ignore::BUILTIN_RULES.iter().map(|r| r.to_string()).chain(body["rules"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string)).collect();
@@ -53,27 +130,7 @@ pub async fn probe(what: &str, body: &Value) -> Value {
         ignore: ignore::IgnorePolicy::new(rules, vec![root.clone()], false),
         ..writer::Writer::for_root(&root)
     };
-    let ctx = body["ctx"].as_object().map(|ctx| writer::Ctx {
-        source: ctx.get("source").and_then(Value::as_str).unwrap_or(writer::SOURCE_AGENT).to_string(),
-        conv_id: ctx.get("conv_id").and_then(Value::as_str).unwrap_or_default().to_string(),
-        lane: lanes::stored_lane(ctx.get("lane")),
-        leader_conv_id: ctx.get("leader_conv_id").and_then(Value::as_str).unwrap_or_default().to_string(),
-        coding_agent: "ducky".into(),
-        ..writer::Ctx::default()
-    });
-    let (content, from) = (text(body, "content"), text(body, "from"));
-    let op = match body["op"].as_str().unwrap_or("write") {
-        "create" => writer::Op::Create { content },
-        "rename" => writer::Op::Rename { from },
-        "move" => writer::Op::Move { from },
-        "copy" => writer::Op::Copy { from },
-        _ => writer::Op::Write { content, expected_hash: body["expected_hash"].as_str().map(str::to_string) },
-    };
-    let change = writer::Change { op, path: text(body, "path"), tool: text(body, "tool"), ctx, writer: Default::default() };
-    match writer::apply(Arc::new(writer), change).await {
-        Ok(result) => json!({"ok": true, "result": result.to_payload()}),
-        Err(err) => json!({"ok": false, "error": err.to_string()}),
-    }
+    answer(writer::apply(Arc::new(writer), change_from(body)).await)
 }
 
 #[cfg(test)]
