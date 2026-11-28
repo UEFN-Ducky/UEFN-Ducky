@@ -122,7 +122,7 @@ pub fn normalize_graph(raw: &Value) -> Value {
     let mut fed: HashSet<(String, String)> = HashSet::new();
     for e in items(src.get("edges")).iter().filter_map(Value::as_object) {
         let (source, target) = (stripped(e.get("source")), stripped(e.get("target")));
-        let kind = Some(text(Some(e.get("kind").filter(|k| truthy(k)).unwrap_or(&json!("main")))).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).unwrap_or_else(|| "main".into());
+        let kind = Some(text(Some(e.get("kind").filter(|k| truthy(k)).unwrap_or(&json!("main"))))).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).unwrap_or_else(|| "main".into());
         if !ids.contains(&source) || !ids.contains(&target) || source == target {
             continue;
         }
