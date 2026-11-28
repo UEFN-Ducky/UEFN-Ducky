@@ -4,8 +4,9 @@
 //! Every write of the login row goes through [`save_login`], so a sign-out, an expired
 //! session and an unpaired PC all drop the old account's data key copy and tell the
 //! windows who is signed in now.
-//! ponytail: an unpair does not stop the presence beat or the remote mailbox; both are
-//! the Python backend's until they move here.
+//! When this backend owns presence ([`owns_presence`]), a change of account or device
+//! key also restarts the presence beat and the remote mailbox: stopped at once, started
+//! again only while someone is signed in.
 //! A new account's data key is fetched then ([`settle`]), and what it still has in
 //! plaintext on this PC is sealed.
 //! ponytail: plugins that listen for account changes and the spaces are told by the
@@ -64,6 +65,12 @@ pub(super) async fn save_login(api: &Api, mut login: Value) -> Result<(), String
         #[allow(clippy::disallowed_methods)] // on a blocking thread
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(copy)).await;
         account::forget_data_keys_except(&account::account_id_for(&now));
+        if owns_presence() {
+            crate::panel_rest::presence::stop();
+            if let Some(api) = api.handle() {
+                tokio::spawn(async move { crate::panel_rest::presence::start(&api).await });
+            }
+        }
         // The tests start this themselves: it calls the site after the call has answered.
         let quiet = std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() && std::env::var_os("DUCKY_TESTS_ACCOUNT_SETTLE").is_none();
         if let Some(api) = api.handle().filter(|_| !quiet) {
@@ -156,11 +163,22 @@ fn settle_later(api: Arc<Api>) {
     tokio::spawn(settle(api));
 }
 
+/// The launcher says which backend runs the presence beat and reads the mailbox
+/// (`DUCKY_PRESENCE_OWNER=rust`), set with the routing of the account methods here:
+/// two backends must never both read the mailbox.
+fn owns_presence() -> bool {
+    std::env::var("DUCKY_PRESENCE_OWNER").is_ok_and(|who| who == "rust")
+}
+
 /// The backend has started (Python: `appdata_maintenance` at boot): off the start-up
 /// path, the signed-in account's data key is fetched if it is not here and one sealing
-/// pass runs. Parity tests ask for it with `DUCKY_TESTS_SEAL_AT_START`: it seals rows a
-/// test laid out meanwhile.
+/// pass runs, and presence starts when signed in ([`owns_presence`]). Parity tests ask
+/// for the pass with `DUCKY_TESTS_SEAL_AT_START`: it seals rows a test laid out meanwhile.
 pub fn settle_at_start(api: Arc<Api>) {
+    if owns_presence() {
+        let api = Arc::clone(&api);
+        tokio::spawn(async move { crate::panel_rest::presence::start(&api).await });
+    }
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() && std::env::var_os("DUCKY_TESTS_SEAL_AT_START").is_none() {
         return;
     }

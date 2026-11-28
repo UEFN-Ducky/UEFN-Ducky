@@ -412,6 +412,43 @@ def test_self_care_frees_the_same_and_refuses_the_same(health, rust_store):
     # The terminals are this backend's: none is open, so none closes, and the answer reads the same.
     closing = care("close_idle_terminals")
     assert list(closing) == list(health.py.self_care("close_idle_terminals")) and closing["closed"] == []
-    # What the sandbox and UEFN services do is theirs to answer: asked here, it says so and does nothing.
-    for theirs_only in ("stop_sandbox", "prune_sandboxes", "free_uefn_memory"):
-        assert care(theirs_only) == {"ok": False, "error": f"{theirs_only} is not answered by this backend yet."}
+    # UEFN's own memory is the editor gateway's to free: asked here, it says so and does nothing.
+    assert care("free_uefn_memory") == {"ok": False, "error": "free_uefn_memory is not answered by this backend yet."}
+
+
+def test_sandbox_self_care_answers_the_same(health, rust_store):
+    """No sandbox program runs in a test and every sandbox is fresh: nothing stops, nothing goes."""
+
+    def care(action: str, target: str = "") -> Any:
+        status, reply = rust_store.call("ducky_self_care_run", action, target)
+        assert status == 200 and reply["ok"] is True, reply
+        return reply["result"]
+
+    for action, target in (("stop_sandbox", ""), ("stop_sandbox", "all"), ("stop_sandbox", "parity-no-such-chat"), ("prune_sandboxes", "")):
+        ours, theirs = care(action, target), plain(health.py.self_care(action, target))
+        ours.pop("app_memory_mb")
+        theirs.pop("app_memory_mb")
+        assert ours == theirs, (action, target)
+
+
+_AGENT_FACTS = [
+    {},
+    {"output_age_s": 12.4},
+    {"output_age_s": 60.0},
+    {"output_age_s": 60.5},
+    {"output_age_s": 2.5},
+    {"tool": {"tool": "workspace_compile_verse", "age_s": 30.0}, "output_age_s": 3.0},
+    {"tool": {"tool": "workspace_compile_verse", "age_s": 45.5}, "output_age_s": 3.0},
+    {"approval": {"created_at": NOW - 90.5, "command": "git push " + "x" * 300}, "tool": {"tool": "t", "age_s": 99}},
+    {"approval": {"created_at": 0, "command": None}},
+    {"question": {"prompt": "Which map?", "age_s": 7.5}, "approval": {"created_at": NOW - 5, "command": "ls"}},
+    {"question": {"prompt": None, "age_s": None}},
+]
+
+
+@pytest.mark.parametrize("facts", _AGENT_FACTS)
+def test_a_running_agent_gets_the_same_state(health, facts):
+    from frontend.ui_web import agent_state
+
+    theirs = agent_state.classify(facts.get("question"), facts.get("approval"), facts.get("tool"), facts.get("output_age_s"), now=NOW)
+    assert health.rust("agent_state", now=NOW, **facts) == plain(theirs)

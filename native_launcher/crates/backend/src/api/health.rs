@@ -14,13 +14,13 @@
 //! `core_wait_ms`); add thread times when a hot thread needs a name.
 //! The terminals are this backend's own ([`crate::terminals`]); the perf report is the
 //! one the app window last saved (`cache_docs/perf_report_latest`).
-//! ponytail: the parts the Python services still own are empty until those services are
-//! answered here: sandbox programs (`backend/sandbox`), running agents and agent hosts
-//! (the chat host), agents in the window, the window's last hour and auto-heal (the
-//! Python window), the graphics card (`frontend/gpu_memory.py`), and when a plugin was
-//! last called (the Python plugin pool). With no running agents known, Ducky is never
-//! called idle, and the self-care actions that belong to those services answer that
-//! they are not here.
+//! Sandbox programs are [`crate::sandbox`]'s and running agents this backend's turns
+//! ([`crate::agent::turn::state::RUNS`]), each in the state `agent_state.classify` names.
+//! ponytail: `agent_hosts` stays empty (turns run in this process, no host processes);
+//! agents in the window, the window's last hour and auto-heal (the Python window), the
+//! graphics card (`frontend/gpu_memory.py`) and when a plugin was last called (the
+//! Python plugin pool) are empty until those are answered here; `free_uefn_memory` (the
+//! editor gateway) answers that it is not here.
 
 mod findings;
 
@@ -51,7 +51,11 @@ const SHELLS: [&str; 7] = ["bash.exe", "sh.exe", "powershell.exe", "pwsh.exe", "
 const AGENT_CLIS: [&str; 4] = ["claude", "codex", "cursor-agent", "gemini"];
 pub const ACTIONS: [&str; 8] = ["stop_sandbox", "close_idle_terminals", "stop_orphan_bridges", "trim_caches", "prune_sandboxes", "collect_garbage", "free_ducky_memory", "free_uefn_memory"];
 /// The actions whose service is still answered by the Python backend.
-const NOT_HERE: [&str; 3] = ["stop_sandbox", "prune_sandboxes", "free_uefn_memory"];
+const NOT_HERE: [&str; 1] = ["free_uefn_memory"];
+/// `agent_state`: a Ducky tool running longer than this is named; output this fresh is working.
+const TOOL_SLOW_S: f64 = 30.0;
+const OUTPUT_FRESH_S: f64 = 60.0;
+const AGENT_ORDER: [&str; 5] = ["needs_answer", "needs_approval", "running_command", "silent", "working"];
 /// `close_idle_terminals` closes every agent terminal that is done: "now" is pushed past
 /// the quiet time.
 const ALL_QUIET_S: f64 = 24.0 * 3600.0;
@@ -513,7 +517,7 @@ fn root(procs: &Table, own: i64) -> i64 {
 
 /// The parts of a report that come from the process table: `app`, `helpers`,
 /// `other_ducky_processes`, `uefn`, `pc` and `ducky_total`.
-fn process_parts(procs: &Table, cpu: &HashMap<i64, f64>, memory: (u64, u64), own_workers: HashMap<i64, String>, cmdline: &dyn Fn(i64) -> Asked) -> Fields {
+fn process_parts(procs: &Table, cpu: &HashMap<i64, f64>, memory: (u64, u64), own_workers: HashMap<i64, String>, idle: bool, cmdline: &dyn Fn(i64) -> Asked) -> Fields {
     let me_pid = root(procs, i64::from(std::process::id()));
     let fallback = Proc { pid: me_pid, ..Proc::default() };
     let me = procs.get(&me_pid).unwrap_or(&fallback);
@@ -544,7 +548,7 @@ fn process_parts(procs: &Table, cpu: &HashMap<i64, f64>, memory: (u64, u64), own
 
     let mut ducky: Vec<&Proc> = procs.values().filter(|proc| ducky_named(proc) && proc.pid != me_pid).collect();
     ducky.sort_by_key(|proc| std::cmp::Reverse(proc.rss));
-    let mut told = Told { now: now(), own_workers, ..Told::default() };
+    let mut told = Told { now: now(), own_workers, idle, ..Told::default() };
     let mut ducky_rows = Vec::new();
     for proc in ducky.into_iter().take(20) {
         let (cmd, exe) = cmdline(proc.pid);
@@ -643,19 +647,141 @@ fn perf_part(report: Option<Value>) -> Value {
     json!({"note": "perf report trimmed (ducky_perf_report has all of it)", "excerpt": &text[..PERF_MAX]})
 }
 
+/// `agent_state.classify`: a running agent's state from what is known of it,
+/// `{state, since_s, detail}`. `question` `{prompt, age_s}`, `approval` an Allow card,
+/// `tool` `{tool, age_s}`; each null when there is none.
+fn classify(question: &Value, approval: &Value, tool: &Value, output_age_s: Option<f64>, now: f64) -> Value {
+    // Python's round: halves to even.
+    let secs = |value: Option<f64>| value.map(|s| s.round_ties_even() as i64);
+    if !question.is_null() {
+        return json!({"state": "needs_answer", "since_s": secs(question["age_s"].as_f64()), "detail": super::site::text(&question["prompt"])});
+    }
+    if !approval.is_null() {
+        let created = &approval["created_at"];
+        let since = truthy(created).then(|| now - created.as_f64().unwrap_or(0.0));
+        return json!({"state": "needs_approval", "since_s": secs(since), "detail": super::site::text(&approval["command"]).chars().take(200).collect::<String>()});
+    }
+    let tool_age = tool["age_s"].as_f64().unwrap_or(0.0);
+    if !tool.is_null() && tool_age > TOOL_SLOW_S {
+        return json!({"state": "running_command", "since_s": secs(Some(tool_age)), "detail": super::site::text(&tool["tool"])});
+    }
+    match output_age_s {
+        Some(age) if age <= OUTPUT_FRESH_S => json!({"state": "working", "since_s": secs(Some(age)), "detail": ""}),
+        _ => json!({"state": "silent", "since_s": secs(output_age_s), "detail": ""}),
+    }
+}
+
+/// `_running_agents`: every chat with a turn running here, the ones that need the person first.
+async fn running_agents(api: &Api) -> Value {
+    use crate::agent::turn::state::RUNS;
+    use crate::panel_rest::ui_rpc;
+    let cards = crate::terminals::manager::MANAGER.pending_cards();
+    let at = now();
+    let mut rows: Vec<Value> = Vec::new();
+    for cid in RUNS.running() {
+        let question = match ui_rpc::pending_question(api, &cid).await {
+            Ok(Some(found)) => json!({"prompt": super::site::text(&found["text"]), "age_s": at - found["since"].as_f64().filter(|s| *s != 0.0).unwrap_or(at)}),
+            // Another kind of window request (a Show me).
+            _ if ui_rpc::has_pending_for_conv(api, &cid).await.unwrap_or(false) => json!({"prompt": "", "age_s": null}),
+            _ => Value::Null,
+        };
+        let approval = cards.iter().find(|card| card["conv_id"] == cid.as_str() || card["lead_conv_id"] == cid.as_str()).cloned().unwrap_or_default();
+        let tool = RUNS.running_tool(&cid).map(|tool| json!({"tool": tool["name"], "age_s": at - tool["started_at"].as_f64().filter(|s| *s != 0.0).unwrap_or(at)})).unwrap_or_default();
+        let mut row = json!({"id": cid});
+        if let (Some(row), Value::Object(state)) = (row.as_object_mut(), classify(&question, &approval, &tool, RUNS.last_output_age_s(&cid), at)) {
+            row.extend(state);
+        }
+        rows.push(row);
+    }
+    let rank = |row: &Value| AGENT_ORDER.iter().position(|state| row["state"] == *state).unwrap_or(9);
+    rows.sort_by_key(rank);
+    json!({"count": rows.len(), "agents": rows})
+}
+
+/// `service.all_programs`: every running sandbox program with its chat, memory, ports and
+/// CPU over the report's sample. Call from a blocking thread.
+fn program_rows(progs: &[Arc<crate::sandbox::programs::Program>], procs: &Table, cpu: &HashMap<i64, f64>) -> Vec<Value> {
+    if progs.is_empty() {
+        return Vec::new();
+    }
+    let trees: Vec<Vec<i64>> = progs.iter().map(|prog| prog.tree(procs)).collect();
+    let listening = crate::sandbox::programs::listening(&trees.concat());
+    let row = |(prog, tree): (&Arc<crate::sandbox::programs::Program>, &Vec<i64>)| {
+        let mut out = Fields::from_iter([("conv_id".to_string(), json!(prog.conv_id))]);
+        if let Value::Object(row) = prog.row(Some((procs, &listening))) {
+            out.extend(row);
+        }
+        out.insert("cpu_percent".into(), round_to(tree.iter().map(|pid| cpu.get(pid).copied().unwrap_or(0.0)).sum(), 1).into());
+        Value::Object(out)
+    };
+    progs.iter().zip(&trees).map(row).collect()
+}
+
+/// `service.prune`: sandboxes unused for two weeks or whose chat is gone, none with a
+/// running program and none that launched an app. A chat store that can't be read
+/// names no chat gone. The chats removed.
+async fn prune_sandboxes(api: &Arc<Api>) -> Vec<String> {
+    use crate::sandbox::{paths, programs};
+    let busy: HashSet<String> = programs::all().iter().map(|prog| prog.conv_id.clone()).collect();
+    let ids = tokio::task::spawn_blocking(paths::list_sandboxes).await.unwrap_or_default();
+    let mut gone: HashSet<String> = HashSet::new();
+    if let Ok(chats) = api.repos.chats().await {
+        for id in ids.iter().filter_map(|row| row["conv_id"].as_str()) {
+            if matches!(chats.conv_account(id.to_string()).await, Ok(None)) {
+                gone.insert(id.to_string());
+            }
+        }
+    }
+    let launched = |dir: &Path| paths::events(dir).iter().any(|event| event["kind"] == "launch" && truthy(&event["name"]));
+    let stale = tokio::task::spawn_blocking(move || {
+        let exists = |id: &str| !gone.contains(id);
+        let stale = paths::stale(paths::now(), Some(&exists));
+        stale.into_iter().filter(|id| !busy.contains(id) && paths::sandbox_dir(id, false).is_ok_and(|dir| !launched(&dir))).collect::<Vec<_>>()
+    });
+    let stale = stale.await.unwrap_or_default();
+    for id in &stale {
+        crate::sandbox::call(api, "clear", &Fields::from_iter([("conv_id".to_string(), json!(id))])).await;
+    }
+    stale
+}
+
+/// `stop_sandbox` (one chat's programs, or every chat's for `all` or none) and
+/// `prune_sandboxes`, with the app's memory before and after.
+async fn sandbox_care(api: &Arc<Api>, action: &str, target: &str) -> Value {
+    let rss = || async { tokio::task::spawn_blocking(own_rss).await.unwrap_or(0.0) };
+    let before = rss().await;
+    let mut done = Fields::from_iter([("ok".to_string(), true.into()), ("action".to_string(), action.into())]);
+    if action == "prune_sandboxes" {
+        done.insert("removed".into(), prune_sandboxes(api).await.into());
+    } else if !target.is_empty() && target != "all" {
+        if let Value::Object(said) = crate::sandbox::programs::stop(target, 0).await {
+            done.extend(said);
+        }
+    } else {
+        done.insert("stopped".into(), crate::sandbox::programs::stop_everything().await.into());
+    }
+    done.insert("app_memory_mb".into(), json!({"before": mb(before), "after": mb(rss().await)}));
+    done.into()
+}
+
 /// `ducky_health` from an agent's tool server, and the Settings health card.
 pub async fn ducky_health_snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     start_core_wait();
     let base = api.repos.data_dir().to_path_buf();
     let (plugins, files) = (base.clone(), base.clone());
+    let running = running_agents(&api).await;
+    let idle = running["count"] == 0;
+    crate::sandbox::programs::reap().await;
+    let progs = crate::sandbox::programs::all();
     let look = probe(LOOK_LIMIT, move || {
         let (procs, cpu) = proc::sample(Duration::from_secs(1));
-        Some(process_parts(&procs, &cpu, proc::memory(), own_plugin_workers(&plugins), &proc::cmdline))
+        Some((process_parts(&procs, &cpu, proc::memory(), own_plugin_workers(&plugins), idle, &proc::cmdline), program_rows(&progs, &procs, &cpu)))
     });
     let small = probe(FILES_LIMIT, move || Some(small_files(&files)));
     let (look, small, mut storage) = tokio::join!(look, small, folders(base));
     // A look that hung: the same parts, of an empty table.
-    let mut parts = look.unwrap_or_else(|| process_parts(&Table::new(), &HashMap::new(), (0, 0), HashMap::new(), &|_| Asked::default()));
+    let (mut parts, programs) = look.unwrap_or_else(|| (process_parts(&Table::new(), &HashMap::new(), (0, 0), HashMap::new(), idle, &|_| Asked::default()), Vec::new()));
+    let programs_mb = round_to(programs.iter().map(|row| row["memory_mb"].as_f64().unwrap_or(0.0)).sum(), 1);
     let (sizes, falls, sandboxes) = small.unwrap_or_else(|| (Fields::new(), tool_fallbacks(&Value::Null, 0.0), 0));
     storage.extend(sizes);
     let (calls, calls_total) = inflight();
@@ -671,10 +797,10 @@ pub async fn ducky_health_snapshot(api: Arc<Api>, args: Fields) -> Result<Value,
         "other_ducky_processes": take("other_ducky_processes"),
         "uefn": take("uefn"),
         "pc": take("pc"),
-        "sandboxes": {"count": sandboxes, "programs": [], "programs_memory_mb": 0.0},
+        "sandboxes": {"count": sandboxes, "programs": programs.into_iter().take(20).collect::<Vec<_>>(), "programs_memory_mb": programs_mb},
         "terminals": terminals(),
         "storage": storage,
-        "running_agents": {"count": 0, "agents": []},
+        "running_agents": running,
         "agent_hosts": [],
         "ducky_total": take("ducky_total"),
         "gpu": null,
@@ -813,6 +939,10 @@ fn care(base: &Path, action: &str, closed: Vec<String>) -> Value {
 /// `ducky_self_care` from an agent's tool server.
 pub async fn ducky_self_care_run(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let action = args.get("action").filter(|action| truthy(action)).map(pystr).unwrap_or_default().trim().to_string();
+    if ["stop_sandbox", "prune_sandboxes"].contains(&action.as_str()) {
+        let target = args.get("target").map(super::site::text).unwrap_or_default();
+        return Ok(sandbox_care(&api, &action, &target).await);
+    }
     let base = api.repos.data_dir().to_path_buf();
     let closed = if ["close_idle_terminals", "free_ducky_memory"].contains(&action.as_str()) {
         crate::terminals::manager::MANAGER.close_idle(&api, now() + ALL_QUIET_S).await
@@ -875,6 +1005,7 @@ pub fn check(what: &str, body: &Value) -> Value {
         "orphans" => orphan_bridges(&procs, me, &cmdline).into_iter().map(|(row, _)| row).collect(),
         "idle_workers" => idle_plugin_workers(&procs, &by_pid(&body["cpu"], |used| used.as_f64().unwrap_or(0.0)), me, at, &seconds(&body["last_used"]), &cmdline).into(),
         "workers_text" => workers_text(body["rows"].as_array().map(Vec::as_slice).unwrap_or_default()).into(),
+        "agent_state" => classify(&body["question"], &body["approval"], &body["tool"], body["output_age_s"].as_f64(), at),
         _ => Value::Null,
     }
 }
