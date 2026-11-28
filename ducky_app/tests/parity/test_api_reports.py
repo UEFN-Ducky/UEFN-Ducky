@@ -426,3 +426,88 @@ def test_the_old_log_files_are_imported_once_the_same(logs) -> None:
     assert [row["message"] for row in rows["error"]] == ["kept from before", "no time"] and rows["agent_crash"][1]["payload"] == {"x": 1}
     assert sorted(files) == ["legacy/logs/activity.jsonl", "legacy/logs/agent_crashes.jsonl", "legacy/logs/errors.jsonl"]
     assert files["legacy/logs/agent_crashes.jsonl"].startswith('{"ts": 7')
+
+
+def _dump(code: int | None = None, params: tuple = (), ptype: str | None = None, modules: tuple = (("C:\\x\\KERNELBASE.dll", 0x7FF0_0000, 0x10000),),
+          address: int = 0x7FF0_1234) -> bytes:
+    """A minidump laid out as Windows and Crashpad write one: modules, an exception, Crashpad's annotations."""
+    import struct
+
+    blob = bytearray(8192)
+    tail = [512]
+
+    def put(raw: bytes) -> int:
+        at = tail[0]
+        blob[at : at + len(raw)] = raw
+        tail[0] += (len(raw) + 7) & ~7
+        return at
+
+    def text(value: str, encoding: str) -> bytes:
+        raw = value.encode(encoding)
+        return struct.pack("<I", len(raw)) + raw
+
+    streams = []
+    names = [put(text(name, "utf-16-le")) for name, _base, _size in modules]
+    rows = b"".join(struct.pack("<QIIII", base, size, 0, 0, name) + bytes(108 - 24) for (_n, base, size), name in zip(modules, names))
+    streams.append((4, put(struct.pack("<I", len(modules)) + rows)))
+    if code is not None:
+        exc = struct.pack("<IIIIQQII", 1, 0, code, 0, 0, address, len(params), 0) + b"".join(struct.pack("<Q", p) for p in params)
+        streams.append((6, put(exc)))
+    if ptype is not None:
+        pair = put(struct.pack("<III", 1, put(text("ptype", "utf-8")), put(text(ptype, "utf-8"))))
+        streams.append((0x43500001, put(struct.pack("<I", 1) + bytes(32) + struct.pack("<IIII", 8, pair, 0, 0))))
+    blob[:32] = struct.pack("<4sIIIIIQ", b"MDMP", 0, len(streams), 32, 0, 0, 0)
+    for i, (kind, rva) in enumerate(streams):
+        blob[32 + 12 * i : 44 + 12 * i] = struct.pack("<III", kind, 0, rva)
+    return bytes(blob[: tail[0]])
+
+
+_SIGNAL = json.dumps({"code": 11, "signal": "SIGSEGV", "module": "libwebkit2gtk.so", "process": "WebKitWebProcess"}).encode()
+
+
+def test_a_crash_dump_is_read_the_same(rust_store) -> None:
+    from frontend import minidump
+
+    cases = [
+        (_dump(0xC0000005, (0, 0x10)), False, False),
+        (_dump(0xC0000005, (1, 0xDEAD), ptype="renderer"), False, True),
+        (_dump(0xC0000005, (8,)), False, False),
+        (_dump(0xE0000008, (3 * 1024**2 + 512 * 1024,), ptype="gpu-process"), False, False),
+        (_dump(0xE0000008, (4096,), ptype="something-new"), False, True),
+        (_dump(0xC0000017, ()), False, True),
+        (_dump(0x12345678, (), address=0x10), False, False),
+        (_dump(None, modules=(("/opt/msedgewebview2.exe", 0x1000, 0x10),)), False, False),
+        (_dump(0xC0000409, (), modules=()), False, False),
+        (_dump(0xC0000409, ())[:600], False, False),
+        (b"MDMP", False, False),
+        (b"\0" * 40, False, False),
+        (_SIGNAL, True, False),
+        (b'{"signal": "SIGABRT"}', True, False),
+    ]
+    for raw, signal, app in cases:
+        info = minidump.read_signal(raw) if signal else minidump.parse(raw)
+        theirs = {"info": info, "summary": minidump.summary(info), "cause": minidump.cause(info, app=app)}
+        status, ours = rust_store.request("/__rs/reports/minidump", {"text": json.dumps({"bytes": list(raw), "signal": signal, "app": app})})
+        assert status == 200 and ours == plain(theirs), (raw[:40], ours, theirs)
+
+
+def test_what_else_held_memory_at_a_beat_is_counted_the_same(rust_store) -> None:
+    from backend.util import proc_table
+    from frontend import boot_report
+
+    mb = 1024**2
+
+    def proc(pid: int, ppid: int, name: str, size_mb: float) -> Any:
+        return proc_table.Proc(pid, ppid, name, int(size_mb * mb), int(size_mb * mb), 1, 1, 0.0, 100.0)
+
+    rows = [
+        proc(0, 0, "System Idle Process", 0), proc(4, 0, "System", 3), proc(10, 4, "Registry", 90), proc(20, 1, "Ducky-Launcher.exe", 30),
+        proc(21, 20, "Ducky-Backend.exe", 120), proc(22, 20, "msedgewebview2.exe", 800), proc(23, 21, "claude.exe", 400.5),
+        proc(24, 23, "node.exe", 250), proc(30, 1, "chrome.exe", 700), proc(31, 1, "Chrome.EXE", 700), proc(32, 1, "UnrealEditorFortnite.exe", 9000),
+        proc(33, 1, "code", 1500.5), proc(34, 1, "code", 0.5), proc(35, 1, "", 50),
+    ]
+    procs = {row.pid: row for row in rows}
+    for root, launcher in ((20, 20), (21, None), (99, None)):
+        theirs = boot_report.process_census(procs, root, launcher_pid=launcher)
+        status, ours = rust_store.request("/__rs/reports/census", {"text": json.dumps({"procs": [row._asdict() for row in rows], "root": root, "launcher": launcher})})
+        assert status == 200 and ours == plain(theirs), (root, ours, theirs)

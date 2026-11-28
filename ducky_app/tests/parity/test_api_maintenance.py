@@ -144,6 +144,20 @@ def test_the_folder_is_listed_the_same(data) -> None:
         assert data.both("appdata_children", rel) == {"rel": rel, "items": [], "database": [], "truncated": False, "total": 0, "error": "not_found"}
 
 
+def test_a_part_of_the_folder_is_shown_the_same(data, monkeypatch) -> None:
+    """Both answer nothing; the Rust backend opens no file manager under the tests, so
+    what Python would have opened is checked against the paths that exist."""
+    from frontend.ui_web.panel_api import PanelApi
+
+    shown: list[str] = []
+    monkeypatch.setattr(PanelApi, "open_path_in_explorer", lambda _self, path: shown.append(path), raising=False)
+    data.reset()
+    asked = ("", "backups", "scratch.bin", "nope", "..", "tool_captures/.", str(data.base.parent))
+    for rel in asked:
+        assert data.both("appdata_open", rel) is None
+    assert [os.path.relpath(path, data.base) for path in shown] == [".", "backups", "scratch.bin"]
+
+
 def test_clears_and_deletes_remove_the_same_files(data, tmp_path) -> None:
     outside = tmp_path / "outside.txt"
     outside.write_text("stays", encoding="utf-8")

@@ -8,10 +8,13 @@
 //! person sends it from there.
 //! ponytail: no pop-up asks to send it at start (Python's Tk window); the launcher's
 //! window can ask once it shows reports.
-//! ponytail: crash dumps are listed by name and time only (Python reads each minidump
-//! down to a summary and a cause, `frontend/minidump.py`), and not pruned.
-//! ponytail: no memory heartbeat and no startup stages are written: a report's heartbeat
-//! and trend lines come from a record the Python window wrote.
+//! Each crash dump since the run started is read down to a summary and a cause
+//! ([`super::minidump`]); the three newest of each folder are kept.
+//! While the run goes, [`run_heartbeat`] writes a memory sample into the record every
+//! 30 s and [`stage`] each startup stage, so a crash with no dump still says how big
+//! things were and how far the start got.
+//! ponytail: the beat has no commit charge (`commit_gb`, `commit_limit_gb`) and is not
+//! kept in `crash/memory` (`memory_history`); add them when a report needs them.
 #![allow(clippy::disallowed_methods)] // runs on a blocking thread at start, or in a test probe
 
 use std::collections::BTreeMap;
@@ -571,25 +574,36 @@ fn pc_restarted_since(when: f64) -> bool {
 }
 
 /// `crash_dumps`: dumps written since `since`, oldest first.
-fn crash_dumps(since: f64) -> Vec<Value> {
-    let folders: Vec<(PathBuf, &str, &str)> = if cfg!(windows) {
+/// `_dump_folders`: (folder, name prefix, suffix, the app's own dumps).
+fn dump_folders() -> Vec<(PathBuf, &'static str, &'static str, bool)> {
+    if cfg!(windows) {
         let webview = crate::app_data_dir().join("webview").join("EBWebView").join("Crashpad").join("reports");
-        vec![(webview, "", ".dmp"), (crash_dir(), "ducky-", ".dmp")]
+        vec![(webview, "", ".dmp", false), (crash_dir(), "ducky-", ".dmp", true)]
     } else {
-        vec![(crash_dir(), "ducky-", ".sigcrash")]
-    };
+        // A child process a crash signal ended.
+        vec![(crash_dir(), "ducky-", ".sigcrash", false)]
+    }
+}
+
+/// `crash_dumps`: each dump written since `since`, read down to its summary and cause.
+fn crash_dumps(since: f64) -> Vec<Value> {
     let mut out: Vec<(f64, Value)> = Vec::new();
-    for (folder, prefix, suffix) in folders {
-        for path in fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()) {
+    for (folder, prefix, suffix, app) in dump_folders() {
+        for (at, path) in super::minidump::dumps_in(&folder, prefix, suffix).into_iter().filter(|(at, _)| *at >= since) {
+            let info = super::minidump::read(&path);
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let at = fs::metadata(&path).and_then(|meta| meta.modified()).ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0.0, |at| at.as_secs_f64());
-            if name.starts_with(prefix) && name.ends_with(suffix) && at >= since {
-                out.push((at, json!({"name": name, "at": at, "summary": "", "cause": ""})));
-            }
+            out.push((at, json!({"name": name, "at": at, "summary": super::minidump::summary(&info), "cause": super::minidump::cause(&info, app)})));
         }
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
     out.into_iter().map(|(_, dump)| dump).collect()
+}
+
+/// `prune_dumps`: the newest few of each folder stay.
+fn prune_dumps() {
+    for (folder, prefix, suffix, _app) in dump_folders() {
+        super::minidump::prune(&folder, prefix, suffix, super::minidump::KEEP_DUMPS);
+    }
 }
 
 /// `_recent_launcher`: the launcher's part of the last record when it is from this start.
@@ -669,7 +683,9 @@ pub fn begin(version: &str) -> Before {
             }
         };
         let ended = ends.iter().copied().reduce(f64::max);
-        if let Some(body) = build_report(&previous, &native, restarted, &dumps, ended) {
+        let body = build_report(&previous, &native, restarted, &dumps, ended);
+        prune_dumps();
+        if let Some(body) = body {
             // The record goes first: a start that fails while saving must not report it again.
             let _ = fs::remove_file(&boot);
             let _ = fs::write(&native_path, "");
@@ -719,6 +735,160 @@ pub fn mark(state: &str, error: &str) {
     }
 }
 
+/// The run's own record, when it is this process's (another copy that took over owns it).
+fn own_record() -> Option<Fields> {
+    let record = read_json(&crash_dir().join("boot.json"));
+    (record.get("pid").and_then(num) == Some(f64::from(std::process::id()))).then_some(record)
+}
+
+/// `round(value, digits)`: the exact value rounded, halves to even.
+fn round(value: f64, digits: usize) -> f64 {
+    format!("{value:.digits$}").parse().unwrap_or(value)
+}
+
+const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+const MB: f64 = 1024.0 * 1024.0;
+/// The launch's first beat plus the last ~4.5 minutes.
+const BEATS_KEPT: usize = 10;
+const TOP_OTHER_N: usize = 3;
+/// Windows' own memory accounting, not programs anyone can close.
+const NOT_PROGRAMS: [&str; 7] = ["system", "registry", "memory compression", "secure system", "idle", "system idle process", ""];
+const STAGES_KEPT: usize = 60;
+
+/// `_is_webview`: a WebView helper process (WebView2; WebKitGTK's on Linux, WebKit's on macOS).
+fn is_webview(name: &str) -> bool {
+    let name = name.to_lowercase();
+    if name == "msedgewebview2.exe" {
+        return true;
+    }
+    if cfg!(target_os = "macos") {
+        return name.starts_with("com.apple.webkit");
+    }
+    cfg!(target_os = "linux") && ["webkitwebproc", "webkitnetworkp", "webkitgpuproc"].iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// The nearest process above `pid` named `name` (case aside).
+fn ancestor(procs: &crate::proc::Table, pid: i64, name: &str) -> Option<i64> {
+    let mut at = procs.get(&pid)?.ppid;
+    for _ in 0..16 {
+        let proc = procs.get(&at)?;
+        if proc.name.eq_ignore_ascii_case(name) {
+            return Some(at);
+        }
+        at = proc.ppid;
+    }
+    None
+}
+
+/// `process_census`: what else held memory at a beat. `agents_mb` / `agents_n`: every
+/// process Ducky started and theirs but WebView2; `top_other`: the biggest programs
+/// outside Ducky, summed by name, `[name, MB]` (kept on this PC; only a report the
+/// person sends names them).
+pub fn census(procs: &crate::proc::Table, root: i64, mine: &[i64], launcher: Option<i64>) -> Fields {
+    let agents: Vec<&crate::proc::Proc> = mine.iter().filter(|pid| **pid != root && Some(**pid) != launcher).filter_map(|pid| procs.get(pid)).filter(|p| !is_webview(&p.name)).collect();
+    let mut by_name: Vec<(String, u64)> = Vec::new();
+    let mut pids: Vec<&i64> = procs.keys().collect();
+    pids.sort_unstable();
+    for pid in pids {
+        let proc = &procs[pid];
+        if mine.contains(pid) || NOT_PROGRAMS.contains(&proc.name.to_lowercase().as_str()) {
+            continue;
+        }
+        let name = if proc.name.to_lowercase().ends_with(".exe") { &proc.name[..proc.name.len() - 4] } else { &proc.name };
+        match by_name.iter_mut().find(|(known, _)| known == name) {
+            Some(slot) => slot.1 += proc.private,
+            None => by_name.push((name.to_string(), proc.private)),
+        }
+    }
+    // Python's sort is stable: equal sizes keep their first-seen order.
+    by_name.sort_by(|a, b| b.1.cmp(&a.1));
+    let agents_mb: u64 = agents.iter().map(|p| p.private).sum();
+    let top: Vec<Value> = by_name.into_iter().take(TOP_OTHER_N).map(|(name, size)| json!([name, (size as f64 / MB).round_ties_even() as i64])).collect();
+    Fields::from_iter([
+        ("agents_mb".to_string(), json!((agents_mb as f64 / MB).round_ties_even() as i64)),
+        ("agents_n".to_string(), json!(agents.len())),
+        ("top_other".to_string(), json!(top)),
+    ])
+}
+
+/// `_memory_sample`: the PC's free memory, the app's and its WebView2's private bytes,
+/// threads, handles, what else held memory, and the running agents. What can't be
+/// read is left out. Call from a blocking thread.
+pub fn memory_sample(agents: Option<usize>) -> Fields {
+    let mut beat = Fields::from_iter([("at".to_string(), json!(round(now(), 1)))]);
+    let (total, free) = crate::proc::memory();
+    if total > 0 {
+        beat.insert("free_gb".into(), json!(round(free as f64 / GB, 2)));
+        beat.insert("total_gb".into(), json!(round(total as f64 / GB, 1)));
+    }
+    let procs = crate::proc::table();
+    let me = i64::from(std::process::id());
+    if let Some(own) = procs.get(&me) {
+        beat.insert("app_gb".into(), json!(round(own.private as f64 / GB, 2)));
+        beat.insert("app_mb".into(), json!(round(own.private as f64 / MB, 1)));
+        beat.insert("threads".into(), json!(own.threads));
+        beat.insert("handles".into(), json!(own.handles));
+        // WebView2 is the launcher's child, our sibling.
+        let launcher = ancestor(&procs, me, "Ducky-Launcher.exe");
+        let mine = crate::proc::tree(&procs, launcher.unwrap_or(me));
+        let webview: u64 = mine.iter().filter_map(|pid| procs.get(pid)).filter(|p| is_webview(&p.name)).map(|p| p.private).sum();
+        beat.insert("webview_gb".into(), json!(round(webview as f64 / GB, 2)));
+        beat.insert("webview_mb".into(), json!(round(webview as f64 / MB, 1)));
+        if let Some(launcher) = launcher.and_then(|pid| procs.get(&pid)) {
+            beat.insert("launcher_mb".into(), json!(round(launcher.private as f64 / MB, 1)));
+        }
+        beat.extend(census(&procs, me, &mine, launcher));
+    }
+    if let Some(agents) = agents {
+        beat.insert("agents".into(), json!(agents));
+    }
+    beat
+}
+
+/// `heartbeat`: one memory sample into this run's record, and the last few kept for the
+/// report's trend. False once the run ended on purpose or the record is another's.
+pub fn heartbeat(agents: Option<usize>) -> bool {
+    let Some(mut record) = own_record() else { return false };
+    if record.get("state").and_then(Value::as_str).is_some_and(|state| CLEAN_ENDS.contains(&state)) {
+        return false;
+    }
+    let beat = memory_sample(agents);
+    let kept: Fields = ["at", "free_gb", "app_gb", "webview_gb"].iter().filter_map(|key| Some((key.to_string(), beat.get(*key)?.clone()))).collect();
+    let beats = record.get("beats").and_then(Value::as_array).cloned().unwrap_or_default();
+    // The launch's first beat stays, so the trend covers the whole run.
+    let rest = beats.get(1..).unwrap_or_default();
+    let mut kept_beats: Vec<Value> = beats.first().cloned().into_iter().collect();
+    kept_beats.extend(rest[rest.len().saturating_sub(BEATS_KEPT - 2)..].iter().cloned());
+    kept_beats.push(Value::Object(kept));
+    record.insert("heartbeat".into(), Value::Object(beat));
+    record.insert("beats".into(), kept_beats.into());
+    write_record(&record);
+    true
+}
+
+/// `start_heartbeat`: a beat every 30 s until the run ends on purpose. `agents` counts
+/// the turns running now.
+pub async fn run_heartbeat(agents: impl Fn() -> usize + Send + 'static) {
+    loop {
+        let count = agents();
+        if !tokio::task::spawn_blocking(move || heartbeat(Some(count))).await.unwrap_or(false) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs_f64(HEARTBEAT_S)).await;
+    }
+}
+
+/// `stage`: one startup stage, seconds since the run started, the last 60 kept.
+pub fn stage(name: &str) {
+    let Some(mut record) = own_record() else { return };
+    let offset = now() - num_or_0(&record, "started");
+    let mut stages = record.get("stages").and_then(Value::as_array).cloned().unwrap_or_default();
+    stages.push(json!([name, round(offset, 2)]));
+    let cut = stages.len().saturating_sub(STAGES_KEPT);
+    record.insert("stages".into(), stages.split_off(cut).into());
+    write_record(&record);
+}
+
 /// The parity tests' way in: `build_report` / `trim_native` on what the test lays out.
 pub fn check(what: &str, given: &Value) -> Value {
     let none = Fields::new();
@@ -729,6 +899,13 @@ pub fn check(what: &str, given: &Value) -> Value {
     match what {
         "trim_native" => json!(trim_native(native, given["limit"].as_u64().map_or(NATIVE_MAX, |n| n as usize))),
         "ended_on_purpose" => json!(ended_on_purpose(previous, restarted, &dumps)),
+        "minidump" => super::minidump::check(given),
+        "census" => {
+            let procs = crate::api::health::table_of(&given["procs"]);
+            let root = crate::store::pyjson::int(&given["root"]);
+            let mine = crate::proc::tree(&procs, root);
+            Value::Object(census(&procs, root, &mine, given["launcher"].as_i64()))
+        }
         _ => build_report(previous, native, restarted, &dumps, given["ended"].as_f64()).unwrap_or(Value::Null),
     }
 }

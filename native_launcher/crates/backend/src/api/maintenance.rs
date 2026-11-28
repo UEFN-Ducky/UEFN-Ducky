@@ -8,8 +8,9 @@
 //! with their own limit; past any limit the sweep still finishes on its thread.
 //! A database that fails its check at open is replaced by its newest snapshot
 //! (`store::migrate::ensure`), so the sweep never runs on a broken file.
-//! ponytail: the sweep at start (`start_appdata_maintenance_async`) is still the Python
-//! backend's; two backends sweeping would check and copy the database twice.
+//! The sweep at start (`start_appdata_maintenance_async`) runs here when the launcher says
+//! so ([`sweep_at_start`]): two backends sweeping would check and copy the database
+//! twice. Its sealing pass is `account::settle_at_start`'s.
 
 mod disk;
 mod sweep;
@@ -161,6 +162,41 @@ pub async fn appdata_delete_project(api: Arc<Api>, args: Fields) -> std::result:
         0
     });
     Ok(json!({"ok": true, "removed": folders + rows}))
+}
+
+/// Show a part of the data folder in the file manager (`appdata_open`); the folder
+/// itself is made when missing. A path outside it, or one that is gone, opens nothing.
+pub async fn appdata_open(api: Arc<Api>, args: Fields) -> std::result::Result<Value, String> {
+    let rel = given(&args, "rel");
+    let opened = on_disk(&api, move |root| {
+        let path = disk::resolve_rel(root, &rel)?;
+        if rel.trim().is_empty() {
+            #[allow(clippy::disallowed_methods)] // on a blocking thread
+            let _ = std::fs::create_dir_all(&path);
+        }
+        path.exists().then_some(path)
+    });
+    // Nothing opens under the tests (they mark their environment).
+    if let Some(path) = opened.await?.filter(|_| std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none()) {
+        let opener = if cfg!(windows) { "explorer.exe" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        // Not waited on: the file manager outlives the call.
+        let _ = tokio::process::Command::new(opener).arg(path).stdin(std::process::Stdio::null()).spawn();
+    }
+    Ok(Value::Null)
+}
+
+/// The backend has started: one sweep off the start-up path, when the launcher hands
+/// this backend the sweep (`DUCKY_START_SWEEP_OWNER=rust`), never under the tests.
+pub fn sweep_at_start(api: Arc<Api>) {
+    let ours = std::env::var("DUCKY_START_SWEEP_OWNER").is_ok_and(|who| who == "rust");
+    if !ours || std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() {
+        return;
+    }
+    tokio::spawn(async move {
+        if let Err(failed) = appdata_sweep(api, Fields::new()).await {
+            eprintln!("AppData maintenance failed: {failed}");
+        }
+    });
 }
 
 /// `maintain_appdata`: the sweep, run now.

@@ -26,6 +26,8 @@ use crate::store::{account, events, now};
 
 #[path = "reports_boot.rs"]
 pub mod boot;
+#[path = "reports_minidump.rs"]
+pub mod minidump;
 
 type Fields = Map<String, Value>;
 
@@ -455,10 +457,11 @@ pub async fn get_log_counts(api: Arc<Api>, _args: Fields) -> Result<Value, Strin
 }
 
 /// The parity tests' way in (`/__rs/reports/<what>`): the text rules on their own; the
-/// crash report's (`boot_report`, `trim_native`, `ended_on_purpose`) take `text` as JSON.
+/// crash report's (`boot_report`, `trim_native`, `ended_on_purpose`, `minidump`, `census`)
+/// take `text` as JSON.
 pub fn check(what: &str, text: &str) -> Value {
     match what {
-        "boot_report" | "trim_native" | "ended_on_purpose" => boot::check(what, &serde_json::from_str(text).unwrap_or_default()),
+        "boot_report" | "trim_native" | "ended_on_purpose" | "minidump" | "census" => boot::check(what, &serde_json::from_str(text).unwrap_or_default()),
         "scrub" => scrub(text).into(),
         "kind" => kind_of(text).into(),
         "where" => where_of(text).into(),

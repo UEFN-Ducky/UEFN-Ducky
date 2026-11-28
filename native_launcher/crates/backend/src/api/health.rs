@@ -954,7 +954,7 @@ pub async fn ducky_self_care_run(api: Arc<Api>, args: Fields) -> Result<Value, S
 
 // ----------------------------------------------------------------------- the tests' way in
 
-fn table_of(rows: &Value) -> Table {
+pub(super) fn table_of(rows: &Value) -> Table {
     let row = |p: &Value| Proc {
         pid: int(&p["pid"]),
         ppid: int(&p["ppid"]),
