@@ -110,6 +110,17 @@ def test_the_terminal_tools_refuse_and_hint_as_python_does(rust_store) -> None:
         assert _probe(rust_store, "early_return_hint", result=result) == early_return_hint(dict(result)), result
 
 
+def test_a_workflows_typed_command_needs_no_card_and_nothing_else_does(rust_store) -> None:
+    """runner.typed_command_approved / run_chat: only the exact typed command of a held grant
+    skips the card; another command, a made-up grant or no grant asks (no chat here allows everything)."""
+    grant = {"typed_command": "npm test", "run_chat": "parity-chat-never-allowed"}
+    assert _probe(rust_store, "auto_approved", grant=grant, command="npm test", chat="") is True
+    assert _probe(rust_store, "auto_approved", grant=grant, command="npm test && git push", chat="") is False
+    assert _probe(rust_store, "auto_approved", grant=grant, command="npm test ", chat="parity-chat-x") is False
+    assert _probe(rust_store, "auto_approved", grant={"typed_command": "", "run_chat": ""}, command="", chat="") is False
+    assert _probe(rust_store, "auto_approved", made_up="not-a-grant", command="npm test", chat="") is False
+
+
 _IGNORE = ("session_id", "tab_id", "ws_url", "request_id", "cwd", "created_at")
 
 

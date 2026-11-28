@@ -193,6 +193,15 @@ pub async fn probe(what: &str, body: &Value) -> Value {
         "agent_output" => json!(output::agent_command_output(&field("text"), &field("tag"))),
         "hides_output" => json!(tools::hides_output(&field("command"))),
         "early_return_hint" => tools::early_return_hint(body["result"].clone()),
+        "auto_approved" => {
+            use crate::workflows::grants::{hold, Grant, IDENTITY_KEY};
+            let grant = body["grant"].as_object().map(|g| {
+                let of = |key: &str| g.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+                hold(Grant { typed_command: of("typed_command"), run_chat: of("run_chat") })
+            });
+            let who = grant.as_ref().map_or_else(|| json!({ IDENTITY_KEY: field("made_up") }), |held| held.identity());
+            json!(tools::auto_approved(&who, &field("chat"), &field("command")).await)
+        }
         _ => json!({"error": format!("no probe {what}")}),
     }
 }

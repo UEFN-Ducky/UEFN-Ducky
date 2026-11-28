@@ -3,7 +3,9 @@
 //!
 //! The card ([`ask_to_run`]) is the question store's (`agent/turn/questions.rs`), shown in
 //! the chat as `ducky_ask_user` shows one; no card when the chat allows sandbox commands or
-//! everything.
+//! everything, or the call comes from a workflow the grants cover
+//! ([`crate::terminals::tools::auto_approved`]: its typed command, or a run started by a
+//! chat that allows everything).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -114,6 +116,9 @@ pub async fn ask_to_run(api: &Arc<Api>, conv: &str, what: &str, detail: &str) ->
 /// `_approved`: '' when the person allowed it, else why not.
 async fn approved(who: &Value, what: &str, detail: &str) -> String {
     let conv = chat(who);
+    if crate::workflows::grants::in_workflow(who) && crate::terminals::tools::auto_approved(who, &conv, detail).await {
+        return String::new();
+    }
     if conv.is_empty() {
         return NO_CHAT.into();
     }

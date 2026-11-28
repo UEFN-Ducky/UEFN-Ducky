@@ -1,10 +1,10 @@
 //! The `ducky_terminal_*` agent tools (`backend/tools/panel/ducky_panel_terminal.py`): open,
 //! run, read, list and close the window's terminals, in this process's [`MANAGER`].
 //!
-//! ponytail: a workflow's own typed command (`typed_command_approved`) and the chat that
-//! started a workflow (`run_chat`) are Python's runner state; a Rust call never carries them,
-//! so only the chat's "Allow everything" skips the card here. A plugin release script
-//! (`release.py` / `release.sh`) checks Python's release lock: [`runs_here`] passes it on.
+//! No card ([`auto_approved`]) when the chat allows everything, the command was typed into
+//! the Local workflow running it, or the chat that started that workflow allows everything
+//! (`workflows::grants`). A plugin release script (`release.py` / `release.sh`) checks
+//! Python's release lock: [`runs_here`] passes it on.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -98,6 +98,16 @@ pub async fn chat_allows_everything(conv: &str) -> bool {
     tokio::task::spawn_blocking(move || allows_everything(&kv, &conv)).await.unwrap_or(false)
 }
 
+/// `auto` in `ducky_terminal_run`: the run needs no card. An unknown or finished grant
+/// approves nothing.
+pub async fn auto_approved(who: &Value, chat: &str, command: &str) -> bool {
+    use crate::workflows::grants;
+    if grants::typed_command_approved(who, command) || chat_allows_everything(chat).await {
+        return true;
+    }
+    grants::in_workflow(who) && chat_allows_everything(&grants::run_chat(who)).await
+}
+
 async fn ducky_terminal_open(args: Value, who: Value) -> Value {
     let api = match app() {
         Ok(api) => api,
@@ -120,7 +130,7 @@ async fn ducky_terminal_run(args: Value, who: Value) -> Value {
         Err(out) => return reply(&args, &out),
     };
     let chat = chat(&args, &who);
-    let auto = chat_allows_everything(&chat).await;
+    let auto = auto_approved(&who, &chat, &command).await;
     let background = arg_bool(&args, "background");
     let wait = args.get("wait").is_none_or(|_| arg_bool(&args, "wait"));
     let approval = arg_f64(&args, "approval_timeout_s", 120.0).clamp(5.0, 600.0);
@@ -128,7 +138,7 @@ async fn ducky_terminal_run(args: Value, who: Value) -> Value {
     let mut out = MANAGER.run_agent_command(api, &session_id, &command, "ducky_terminal_run", &chat, background, wait, approval, timeout, auto).await;
     if !auto && pystr(&out["error"]).contains("not approved") {
         out["asked_in_chat"] = json!(if chat.is_empty() { "(no chat: the call carried no chat identity)".to_string() } else { chat.clone() });
-        out["chat_allows_everything"] = json!(false);
+        out["chat_allows_everything"] = json!(chat_allows_everything(&chat).await);
     }
     if background && !chat.is_empty() && out.get("ok").is_some_and(truthy) {
         out["when_done"] = json!("Ducky messages this chat when it ends and starts you again: go on with other work or end the turn; no waiting loop.");
@@ -180,6 +190,17 @@ mod tests {
         let out = super::early_return_hint(json!({"still_running": true, "session_id": "ab"}));
         assert_eq!(out["read_with"], "ducky_terminal_read_output(session_id=\"ab\")");
         assert!(super::early_return_hint(json!({"ok": true})).get("read_with").is_none());
+    }
+
+    #[tokio::test]
+    async fn only_the_typed_command_of_a_held_grant_skips_the_card() {
+        use crate::workflows::grants::{hold, Grant};
+        let held = hold(Grant { typed_command: "npm test".into(), run_chat: String::new() });
+        assert!(super::auto_approved(&held.identity(), "", "npm test").await);
+        assert!(!super::auto_approved(&held.identity(), "", "npm run build").await);
+        let who = held.identity();
+        drop(held);
+        assert!(!super::auto_approved(&who, "", "npm test").await);
     }
 
     #[test]
