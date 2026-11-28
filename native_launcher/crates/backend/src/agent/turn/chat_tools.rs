@@ -1,0 +1,460 @@
+//! A chat's own context tools (`backend/tools/panel/ducky_panel.py`,
+//! `frontend/ui_web/context_control.py`): `ducky_get_chat_context`, `ducky_reset_chat_context`,
+//! `ducky_restore_chat_context`, `ducky_fresh_session` and `ducky_rename_self`.
+//!
+//! ponytail: the caller is the identity's `conv_id` (Python also falls back to the active
+//! chat). The meter's own numbers (`used_tokens`, `context_limit`, `breakdown`, `cost_usd`)
+//! read 0 / [] / null until `compute_context_report` runs here; the logged usage is real.
+//! The token high-water is the setting alone (Python caps it at 65% of a known model
+//! window). Restoring skills leaves `skill_snapshot` empty, so the next turn builds it.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+
+use super::context::{context_omit_set, keep_last_messages};
+use super::state::RUNS;
+use super::usage;
+use crate::api::Api;
+use crate::bridge::island_host;
+use crate::store::chat_messages::Save;
+use crate::store::kv;
+use crate::store::pyjson::{dumps, int, pystr, repr, truthy};
+use crate::tools::core::{arg_bool, arg_str, error, text as shown, tool_json};
+use crate::tools::{Called, Run};
+
+type Out = Result<Value, String>;
+
+/// The stored omit ids (`CONTEXT_OMIT_IDS`), sorted.
+const OMIT_IDS: [&str; 7] = ["mcp", "personality", "rules", "skill", "system", "tool_index", "tools"];
+const SEGMENTS: [&str; 13] =
+    ["all", "conversation", "summarized", "system", "personality", "mcp_tools", "tools", "rules", "skill", "mcp", "tool_index", "draft", "session"];
+const MEMORY_PREFIX: &str = "[Context memory — compressed older turns; full history remains saved in this chat]";
+const ONE_LIST: &str = "_no_project";
+
+fn app() -> Result<Arc<Api>, String> {
+    island_host::app().cloned().ok_or_else(|| "Ducky's window is not in this process.".to_string())
+}
+
+macro_rules! tool {
+    ($name:literal) => {
+        ($name, (|args: Value, who: Value| -> Called {
+            Box::pin(async move {
+                match app() {
+                    Ok(api) => call(api, $name, &args, &who).await,
+                    Err(message) => error($name, message),
+                }
+            })
+        }) as Run)
+    };
+}
+
+/// Register: the chat context tools that run here.
+pub fn tools() -> std::collections::HashMap<&'static str, Run> {
+    std::collections::HashMap::from([
+        tool!("ducky_get_chat_context"),
+        tool!("ducky_reset_chat_context"),
+        tool!("ducky_restore_chat_context"),
+        tool!("ducky_fresh_session"),
+        tool!("ducky_rename_self"),
+    ])
+}
+
+/// One tool's `CallToolResult` body.
+pub async fn call(api: Arc<Api>, name: &str, args: &Value, who: &Value) -> Value {
+    let out = match name {
+        "ducky_get_chat_context" => get_chat_context(&api, args).await,
+        "ducky_reset_chat_context" => reset(&api, args).await,
+        "ducky_restore_chat_context" => restore(&api, args).await,
+        "ducky_fresh_session" => fresh_session(&api, args, who).await,
+        "ducky_rename_self" => rename_self(api, args, who).await,
+        _ => return json!({"error": format!("{name} is not a Rust tool")}),
+    };
+    match out {
+        Ok(value) => shown(tool_json(&value, arg_bool(args, "pretty"))),
+        Err(message) => error(name, message),
+    }
+}
+
+fn failed(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// `str(value or "")`.
+fn s(value: &Value) -> String {
+    if truthy(value) { pystr(value) } else { String::new() }
+}
+
+/// A chat document's field (`Map`'s `[]` panics on a missing key).
+fn field<'a>(doc: &'a Map<String, Value>, name: &str) -> &'a Value {
+    doc.get(name).unwrap_or(&Value::Null)
+}
+
+fn caller(who: &Value) -> String {
+    who.get("conv_id").and_then(Value::as_str).unwrap_or("").trim().to_string()
+}
+
+// ----------------------------------------------------------------------------- the chat
+
+async fn load(api: &Api, conv_id: &str) -> Result<Map<String, Value>, String> {
+    let chats = api.repos.chats().await.map_err(failed)?;
+    let who = api.repos.who().await.map_err(failed)?;
+    let doc = chats.conv_get(who, conv_id.to_string(), None, true).await.map_err(failed)?;
+    doc.and_then(|doc| doc.as_object().cloned()).ok_or_else(|| format!("Conversation not found: {}", repr(&json!(conv_id))))
+}
+
+/// `save_conversation`; `messages: Some(vec![])` clears the transcript.
+async fn save(api: &Api, mut doc: Map<String, Value>, messages: Option<Vec<Value>>) -> Result<(), String> {
+    let chats = api.repos.chats().await.map_err(failed)?;
+    let who = api.repos.who().await.map_err(failed)?;
+    let project_id = chats.conv_project_id(who.id.clone(), pystr(field(&doc, "id"))).await.map_err(failed)?.unwrap_or_else(|| ONE_LIST.into());
+    doc.remove("messages");
+    doc.insert("updated".into(), json!(crate::store::now()));
+    let save = Save { project_id, doc, messages, dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
+    chats.conv_save(who, save).await.map_err(failed)?;
+    Ok(())
+}
+
+fn messages(doc: &Map<String, Value>) -> Vec<Value> {
+    doc.get("messages").and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+fn omitted(doc: &Map<String, Value>) -> Vec<String> {
+    context_omit_set(field(doc, "context_omit")).into_iter().collect()
+}
+
+// ----------------------------------------------------------------------------- memory
+
+/// `estimate_tokens`: about four characters a token.
+fn estimate(chars: usize) -> i64 {
+    (chars as i64 + 3) / 4
+}
+
+/// `_json_tokens`: `json.dumps` escapes every non-ASCII character.
+fn json_tokens(value: &Value) -> i64 {
+    match value {
+        Value::Null => 0,
+        Value::String(text) => estimate(text.chars().count()),
+        _ => estimate(dumps(value).chars().map(|c| if c.is_ascii() { 1 } else if (c as u32) > 0xFFFF { 12 } else { 6 }).sum()),
+    }
+}
+
+/// `estimate_messages_tokens`.
+fn estimate_messages(messages: &[Value]) -> i64 {
+    let mut total = 0;
+    for message in messages {
+        total += match &message["content"] {
+            Value::String(text) => estimate(text.chars().count()),
+            list @ Value::Array(_) => json_tokens(list),
+            _ => 0,
+        };
+        for block in message["blocks"].as_array().into_iter().flatten().filter(|b| b.is_object()) {
+            total += estimate(s(&block["name"]).chars().count()) + 8 + json_tokens(&block["arguments"]);
+            if let Some(text) = block["text"].as_str() {
+                total += estimate(text.chars().count());
+            }
+            total += match &block["result"] {
+                Value::Object(result) => json_tokens(result.get("data").filter(|d| !d.is_null()).unwrap_or(&block["result"])),
+                other => json_tokens(other),
+            };
+        }
+    }
+    total
+}
+
+/// `build_compacted_messages`: the summary's head, then what came after it.
+fn compacted(messages: &[Value], summary: &str, through: i64) -> Vec<Value> {
+    let summary = summary.trim();
+    if through > 0 && !summary.is_empty() {
+        let from = (through as usize).min(messages.len());
+        let head = json!({"role": "user", "content": format!("{MEMORY_PREFIX}\n\n{summary}")});
+        return std::iter::once(head).chain(messages[from..].iter().cloned()).collect();
+    }
+    messages.to_vec()
+}
+
+/// `int(setting or default)`.
+fn setting(settings: &Map<String, Value>, name: &str, default: i64) -> i64 {
+    settings.get(name).filter(|v| truthy(v)).map_or(default, int)
+}
+
+/// `should_compress(force=False)`.
+fn should_compress(messages: &[Value], keep: i64, through: i64, summary: &str, settings: &Map<String, Value>) -> bool {
+    let count = messages.len() as i64;
+    let foldable = (count - keep).max(0);
+    if foldable <= 0 || foldable <= through {
+        return false;
+    }
+    let at_messages = setting(settings, "memory_compress_messages", 40).max(2).max(keep + 1);
+    if count - through >= at_messages {
+        return true;
+    }
+    // ponytail: no model window lookup, the setting is the high-water.
+    estimate_messages(&compacted(messages, summary, through)) >= setting(settings, "memory_compress_tokens", 80_000).max(1000)
+}
+
+// ----------------------------------------------------------------------------- tools
+
+async fn get_chat_context(api: &Api, args: &Value) -> Out {
+    let doc = load(api, arg_str(args, "conv_id").trim()).await?;
+    let settings = api.repos.settings().await.map_err(failed)?.load_fields().await.map_err(failed)?;
+    let messages = messages(&doc);
+    let keep = keep_last_messages(field(&settings, "memory_keep_last_messages"));
+    let summary = s(field(&doc, "context_summary"));
+    let through = int(field(&doc, "context_summary_through"));
+    let stored_tokens = int(field(&doc, "context_summary_tokens"));
+    let tokens = if stored_tokens != 0 { stored_tokens } else { estimate(summary.chars().count()) };
+    let report = usage::report(field(&doc, "token_usage"), &messages);
+    Ok(json!({
+        "conv_id": field(&doc, "id"),
+        "title": s(field(&doc, "title")),
+        "used_tokens": 0,
+        "context_limit": 0,
+        "input_tokens": report["total_input"],
+        "output_tokens": report["total_output"],
+        "total_tokens": report["total_tokens"],
+        "total_cache_read": report["total_cache_read"],
+        "total_cache_write": int(&report["total_cache_write"]),
+        "cache_hit_rate": report["cache_hit_rate"],
+        "cache_hit_rate_cumulative": report["cache_hit_rate_cumulative"],
+        "call_count": report["call_count"],
+        "calls": report["calls"],
+        "cost_usd": Value::Null,
+        "breakdown": [],
+        "omitted": omitted(&doc),
+        "context_summary_tokens": tokens,
+        "context_summary_through": through,
+        "keep_last": keep,
+        "message_count": messages.len(),
+        "compress_recommended": should_compress(&messages, keep, through, &summary, &settings),
+        "has_context_summary": !summary.trim().is_empty(),
+    }))
+}
+
+/// `_normalize_segments`.
+fn segments(raw: &Value) -> Result<BTreeSet<String>, String> {
+    let mut out = BTreeSet::new();
+    for seg in raw.as_array().into_iter().flatten() {
+        let key = s(seg).trim().to_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        if !SEGMENTS.contains(&key.as_str()) {
+            return Err(format!("Unknown context segment: {}", repr(seg)));
+        }
+        out.insert(key);
+    }
+    if out.is_empty() {
+        return Err("segments must not be empty".into());
+    }
+    Ok(out)
+}
+
+/// `_expand_mcp_tools`: MCP Tools is one row over two stored ids.
+fn expand_mcp_tools(mut segs: BTreeSet<String>) -> BTreeSet<String> {
+    if segs.remove("mcp_tools") {
+        segs.extend(["tools".to_string(), "mcp".to_string()]);
+    }
+    segs
+}
+
+fn add_omit(doc: &mut Map<String, Value>, id: &str) {
+    let omit = doc.entry("context_omit").or_insert_with(|| json!([]));
+    if !omit.is_array() {
+        *omit = json!([]);
+    }
+    if let Some(list) = omit.as_array_mut().filter(|list| !list.iter().any(|x| x == id)) {
+        list.push(json!(id));
+    }
+}
+
+fn remove_omit(doc: &mut Map<String, Value>, id: &str) {
+    let Some(list) = doc.get("context_omit").and_then(Value::as_array).filter(|l| !l.is_empty()) else { return };
+    let kept: Vec<Value> = list.iter().filter(|x| *x != id).cloned().collect();
+    doc.insert("context_omit".into(), if kept.is_empty() { Value::Null } else { Value::Array(kept) });
+}
+
+/// `<chats>/<conv_id>/attachments`, for an id that names one folder.
+fn attachments_dir(conv_id: &str) -> Option<std::path::PathBuf> {
+    let safe = (1..=80).contains(&conv_id.len())
+        && conv_id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        && conv_id.chars().any(|c| c != '.');
+    safe.then(|| crate::app_data_dir().join("chats").join("projects").join(ONE_LIST).join("conversations").join(conv_id).join("attachments"))
+}
+
+fn finish(doc: &Map<String, Value>, list: &str, done: BTreeSet<String>) -> Value {
+    let omitted = omitted(doc);
+    let mut out = Map::new();
+    out.insert("ok".into(), json!(true));
+    out.insert("conv_id".into(), field(doc, "id").clone());
+    out.insert("title".into(), json!(s(field(doc, "title"))));
+    out.insert(list.into(), json!(done));
+    out.insert("omitted".into(), json!(omitted));
+    out.insert("usage_after".into(), json!({"used_tokens": 0, "context_limit": 0, "omitted": omitted}));
+    Value::Object(out)
+}
+
+/// `reset_context`.
+async fn reset(api: &Api, args: &Value) -> Out {
+    let mut doc = load(api, arg_str(args, "conv_id").trim()).await?;
+    let id = pystr(field(&doc, "id"));
+    let mut segs = expand_mcp_tools(segments(&args["segments"])?);
+    if segs.remove("all") {
+        segs.insert("conversation".into());
+        segs.extend(OMIT_IDS.map(String::from));
+    }
+    let mut cleared = BTreeSet::new();
+    if segs.remove("session") {
+        // Between tasks only: never stop a working agent to give it a new session.
+        if RUNS.is_running(&id) {
+            return Err("This chat's agent is working; start a fresh session after its turn ends.".into());
+        }
+        doc.insert("upstream_session_id".into(), json!(""));
+        doc.insert("coding_agent_stats".into(), Value::Null);
+        cleared.insert("session".to_string());
+    }
+    if !segs.is_empty() && RUNS.is_running(&id) {
+        let _ = RUNS.cancel(&id, false);
+        let _ = RUNS.wait_for_idle(&id, Duration::from_secs(2)).await;
+    }
+    let mut transcript = None;
+    if segs.contains("conversation") || segs.contains("summarized") {
+        // ponytail: refuses while the run is still going, whichever chat is on screen.
+        if RUNS.is_running(&id) {
+            return Err("Cannot clear conversation on the chat that is currently running. Cancel the agent first.".into());
+        }
+        transcript = Some(Vec::new());
+        doc.insert("upstream_session_id".into(), json!(""));
+        doc.insert("coding_agent_stats".into(), Value::Null);
+        doc.insert("token_usage".into(), usage::empty());
+        if let Some(dir) = attachments_dir(&id) {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+        cleared.extend(["conversation", "summarized"].into_iter().filter(|x| segs.contains(*x)).map(String::from));
+    }
+    if segs.contains("skill") {
+        add_omit(&mut doc, "skill");
+        let packs = crate::skills::on_pass(api, |pass| pass.list_pack_ids()).await?;
+        doc.insert("skill_snapshot".into(), json!(""));
+        doc.insert("disabled_packs".into(), json!(packs));
+        for name in ["enabled_packs", "enabled_subskills", "enabled_skills"] {
+            doc.insert(name.into(), Value::Null);
+        }
+        cleared.insert("skill".to_string());
+    }
+    for omit_id in OMIT_IDS.into_iter().filter(|x| *x != "skill" && segs.contains(*x)) {
+        add_omit(&mut doc, omit_id);
+        cleared.insert(if matches!(omit_id, "tools" | "mcp") { "mcp_tools" } else { omit_id }.to_string());
+    }
+    save(api, doc.clone(), transcript).await?;
+    api.publish(vec![json!({"type": "context_changed", "conv_id": id})]);
+    Ok(finish(&doc, "cleared", cleared))
+}
+
+/// `restore_context`.
+async fn restore(api: &Api, args: &Value) -> Out {
+    let mut doc = load(api, arg_str(args, "conv_id").trim()).await?;
+    let id = pystr(field(&doc, "id"));
+    let mut segs = expand_mcp_tools(segments(&args["segments"])?);
+    if segs.contains("all") {
+        segs = BTreeSet::from(OMIT_IDS.map(String::from));
+    }
+    let mut restored = BTreeSet::new();
+    for omit_id in OMIT_IDS.into_iter().filter(|x| segs.contains(*x)) {
+        remove_omit(&mut doc, omit_id);
+        restored.insert(if matches!(omit_id, "tools" | "mcp") { "mcp_tools" } else { omit_id }.to_string());
+        if omit_id == "skill" {
+            doc.insert("disabled_packs".into(), json!([]));
+            doc.insert("skill_snapshot".into(), json!(""));
+        }
+    }
+    save(api, doc.clone(), None).await?;
+    api.publish(vec![json!({"type": "context_changed", "conv_id": id})]);
+    Ok(finish(&doc, "restored", restored))
+}
+
+/// `request_fresh`: the next turn starts a new session with this handoff.
+async fn fresh_session(api: &Api, args: &Value, who: &Value) -> Out {
+    let text = arg_str(args, "handoff").trim().to_string();
+    if text.is_empty() {
+        return Err("handoff must not be empty".into());
+    }
+    let me = caller(who);
+    if me.is_empty() {
+        return Err("No calling chat: only an agent can ask for its own fresh session.".into());
+    }
+    let store = api.repos.store().await.map_err(failed)?;
+    kv::set_doc(store, "workspace_state", format!("fresh_session:{me}"), json!({"handoff": text, "at": crate::store::now()})).await.map_err(failed)?;
+    Ok(json!({"status": "after_this_turn", "conv_id": me, "handoff_chars": text.chars().count()}))
+}
+
+async fn rename_self(api: Arc<Api>, args: &Value, who: &Value) -> Out {
+    let conv_id = caller(who);
+    let cleaned = sanitize_role_title(&arg_str(args, "title"));
+    if conv_id.is_empty() || cleaned.is_empty() {
+        return Err("A bound conversation and a nonempty task name are required.".into());
+    }
+    let fields = Map::from_iter([("conv_id".to_string(), json!(conv_id)), ("title".to_string(), json!(cleaned))]);
+    crate::api::chats::rename_conversation(api, fields).await?;
+    Ok(json!({"id": conv_id, "title": cleaned}))
+}
+
+/// `sanitize_role_title`: a model's reply down to a bare job title of at most four words
+/// and 40 characters, title-cased only when it was all lowercase.
+pub fn sanitize_role_title(raw: &str) -> String {
+    let line = raw.trim().split(['\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}']).next().unwrap_or("");
+    let text = line.trim().trim_matches(['`', '*', '_']).trim_matches(['"', '\'', '“', '”', '‘', '’']);
+    let text = text.trim_end_matches(['.', ',', ';', ':', '!', '?']).trim();
+    let words: Vec<&str> = text.split_whitespace().take(4).collect();
+    let text: String = words.join(" ").chars().take(40).collect::<String>().trim().to_string();
+    let cased = text.chars().any(|c| c.is_lowercase() || c.is_uppercase());
+    if !cased || text.chars().any(char::is_uppercase) {
+        return text;
+    }
+    let mut titled = String::new();
+    let mut after_letter = false;
+    for c in text.chars() {
+        if c.is_alphabetic() {
+            if after_letter { titled.extend(c.to_lowercase()) } else { titled.extend(c.to_uppercase()) }
+            after_letter = true;
+        } else {
+            titled.push(c);
+            after_letter = false;
+        }
+    }
+    titled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_title_is_cut_and_cased_like_python() {
+        assert_eq!(sanitize_role_title("  **\"verse coder for npcs.\"**\nmore"), "Verse Coder For Npcs");
+        assert_eq!(sanitize_role_title("NPC VFX Artist!"), "NPC VFX Artist");
+        assert_eq!(sanitize_role_title("a b c d e f"), "A B C D");
+        assert_eq!(sanitize_role_title("   "), "");
+        assert_eq!(sanitize_role_title("3d   modeler"), "3D Modeler");
+    }
+
+    #[test]
+    fn segments_refuse_like_python() {
+        assert_eq!(segments(&json!(["Nope"])).unwrap_err(), "Unknown context segment: 'Nope'");
+        assert_eq!(segments(&json!(["", null])).unwrap_err(), "segments must not be empty");
+        assert_eq!(expand_mcp_tools(segments(&json!([" MCP_Tools "])).unwrap()), BTreeSet::from(["mcp".to_string(), "tools".to_string()]));
+    }
+
+    #[test]
+    fn compress_counts_messages_then_tokens() {
+        let rows: Vec<Value> = (0..30).map(|n| json!({"role": "user", "content": format!("m{n}")})).collect();
+        let settings = Map::new();
+        assert!(!should_compress(&rows, 20, 0, "", &settings));
+        let more: Vec<Value> = (0..45).map(|n| json!({"role": "user", "content": format!("m{n}")})).collect();
+        assert!(should_compress(&more, 20, 0, "", &settings));
+        assert!(!should_compress(&more, 20, 30, "summary", &settings));
+        assert_eq!(json_tokens(&json!({"a": "é"})), estimate("{\"a\": \"\\u00e9\"}".len()));
+    }
+}

@@ -10,6 +10,7 @@
 
 pub mod agents;
 pub mod chat;
+pub mod chat_tools;
 pub mod context;
 pub mod evidence;
 pub mod format;
@@ -59,6 +60,13 @@ pub fn routes(api: Arc<Api>) -> Router {
             async move { Json(chat::probe(api, &body).await) }
         }
     };
+    let context_tools = {
+        let api = Arc::clone(&api);
+        move |Path(name): Path<String>, Json(body): Json<Value>| {
+            let api = Arc::clone(&api);
+            async move { Json(chat_tools::call(api, &name, &body["args"], &body["identity"]).await) }
+        }
+    };
     let asks = move |Path(what): Path<String>, Json(body): Json<Value>| {
         let api = Arc::clone(&api);
         async move { Json(question_probe(&api, &what, body).await) }
@@ -67,6 +75,7 @@ pub fn routes(api: Arc<Api>) -> Router {
         .route("/__rs/agent/turn/{what}", post(probe))
         .route("/__rs/agent/turn/questions/{what}", post(asks))
         .route("/__rs/agent/turn/chat/rust_turn", post(chats))
+        .route("/__rs/agent/turn/chat_tools/{name}", post(context_tools))
 }
 
 /// The questions probe: `ask`, `respond`, `list`, `pending`, `drop`, and `restart` (forget
