@@ -1,13 +1,15 @@
 //! Changes to the person's project files: the write pipeline ([`writer`]), write lanes
 //! ([`lanes`]), the AI ignore rules ([`ignore`]), the path rules ([`paths`]), the line
 //! diff ([`diff`]), the change journal with revert ([`journal`]) and the watcher that
-//! journals the person's own edits ([`watch`]). Only the pipeline changes a project file.
+//! journals the person's own edits ([`watch`]) and the Content pane's file changes
+//! ([`project_ops`]). Only the pipeline changes a project file.
 
 pub mod diff;
 pub mod ignore;
 pub mod journal;
 pub mod lanes;
 pub mod paths;
+pub mod project_ops;
 pub mod watch;
 pub mod writer;
 
@@ -80,10 +82,13 @@ fn answer(done: Result<writer::WriteResult, writer::WriteError>) -> Value {
 /// "leader_conv_id", "source"}}`. `journal`: `{"root", "steps": [<apply bodies>],
 /// "then": [{"what": revert_run|revert_entry|archive|contents, "run_id", "seq", "force",
 /// "step"}]}` journaled in ducky.db, answering every step, every `then` and the runs.
-/// `diff`: `{"before", "after"}` answers `[added, removed]`.
+/// `diff`: `{"before", "after"}` answers `[added, removed]`. `ops`: `{"root", "folder",
+/// "calls": [{"method", "args"}]}` answers each panel call (a `trash_token` of `$last`
+/// is the one the latest delete answered).
 pub async fn probe(api: &Api, what: &str, body: &Value) -> Value {
     match what {
         "apply" => apply_probe(body).await,
+        "ops" => ops_probe(body.clone()).await,
         "journal" => journal_probe(api, body).await.unwrap_or_else(|err| json!({"error": err})),
         "diff" => json!(diff::line_delta_async(text(body, "before"), text(body, "after")).await),
         _ => json!({"ok": false, "error": format!("no probe {what}")}),
@@ -121,6 +126,32 @@ async fn journal_probe(api: &Api, body: &Value) -> Result<Value, String> {
     })
     .await
     .map_err(|err| err.to_string())?
+}
+
+async fn ops_probe(body: Value) -> Value {
+    let run = move || {
+        let writer = writer::Writer::for_root(&PathBuf::from(text(&body, "root")));
+        let ops = project_ops::Ops::new(&writer, body["folder"].as_bool().unwrap_or(false), None);
+        let mut last = String::new();
+        let answers: Vec<Value> = body["calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|call| {
+                let mut args = call["args"].as_object().cloned().unwrap_or_default();
+                if args.get("trash_token").and_then(Value::as_str) == Some("$last") {
+                    args.insert("trash_token".into(), json!(last));
+                }
+                let done = ops.call(call["method"].as_str().unwrap_or_default(), &args).unwrap_or_else(|err| json!({"error": err}));
+                if let Some(token) = done["trash_token"].as_str() {
+                    last = token.to_string();
+                }
+                done
+            })
+            .collect();
+        json!(answers)
+    };
+    tokio::task::spawn_blocking(run).await.unwrap_or_else(|err| json!({"error": err.to_string()}))
 }
 
 async fn apply_probe(body: &Value) -> Value {

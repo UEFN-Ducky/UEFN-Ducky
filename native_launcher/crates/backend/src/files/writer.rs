@@ -711,6 +711,17 @@ impl Writer {
         Ok(written?)
     }
 
+    /// A dragged-in file outside every project, saved in place: atomic, not journaled.
+    pub(super) fn write_outside(&self, full: &Path, content: &str) -> Result<(), WriteError> {
+        self.atomic_write(full, content, false)
+    }
+
+    /// Ducky's own scratch (the undo trash), removed whole; a failure leaves it.
+    #[allow(clippy::disallowed_methods)]
+    pub(super) fn remove_scratch(dir: &Path) {
+        let _ = fs::remove_dir_all(dir);
+    }
+
     fn journal_and_notify(&self, record: &WriteRecord, result: &mut WriteResult) {
         let target = if record.abs_path.as_os_str().is_empty() { &record.project_root } else { &record.abs_path };
         if is_sandbox_path(target, "") {
