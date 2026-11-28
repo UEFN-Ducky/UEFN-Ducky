@@ -59,3 +59,25 @@ def test_only_and_skip_filter_what_loads(monkeypatch) -> None:
 def test_hello_names_the_protocol() -> None:
     hello = sidecar.handlers({"x"}, set())["hello"]({})
     assert hello["protocol"] == sidecar.PROTOCOL and hello["only"] == ["x"]
+
+
+def test_catalog_fields_come_from_the_provider_and_a_failing_one_is_public(monkeypatch) -> None:
+    from backend.uefn_plugins import spaces
+    from backend.uefn_plugins.plugin_host import tool_registry
+
+    class Provider(spaces.Provider):
+        def catalog_item(self, raw):
+            if raw["slug"] == "bad":
+                raise RuntimeError("down")
+            return {"audience_id": "t1", "mine": True}
+
+        def catalog_extras(self, payload):
+            return {"audiences": payload.get("shared") is True}
+
+    monkeypatch.setattr(spaces, "has_provider", lambda: True)
+    monkeypatch.setattr(spaces, "provider", lambda: Provider())
+    monkeypatch.setattr(tool_registry, "is_uefn_agent_tool_plugin", lambda pid: pid == "tools")
+    got = sidecar._store_catalog_fields({"items": [{"slug": "a"}, {"slug": "bad"}, "junk"], "payload": {"shared": True}, "plugins": ["tools", "x"]})
+    assert got == {"has_provider": True, "items": [{"audience_id": "t1", "mine": True}, {}], "extras": {"audiences": True}, "tool_plugins": ["tools"]}
+    monkeypatch.setattr(spaces, "has_provider", lambda: False)
+    assert sidecar._store_catalog_fields({"items": [{"slug": "a"}]})["items"] == [{}]

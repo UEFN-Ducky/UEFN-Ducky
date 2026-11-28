@@ -15,6 +15,8 @@ Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
 - ``account_changed``: ``{"before", "after"}`` account keys (the same twice: "ask again");
   the host's account listeners, its scope claims and its spaces hear it
 - ``reload``: ``reload_plugins()``
+- ``store_catalog_fields``: ``{"items", "payload", "plugins"}`` -> ``{"has_provider", "items",
+  "extras", "tool_plugins"}``: what the spaces provider and the tool registry add to the catalog
 
 Each request runs on its own thread, so a slow tool never holds the next call. The plugin
 API (``register(api)``, ``api.tool()``, panel RPC, data scopes) is unchanged: plugins run
@@ -116,6 +118,31 @@ def _account_changed(req: dict[str, Any]) -> dict[str, bool]:
     return {"told": True}
 
 
+def _store_catalog_fields(req: dict[str, Any]) -> dict[str, Any]:
+    """What this host's plugins add to the Store catalog the app built: each item's audience
+    fields (``provider().catalog_item``), the catalog's (``catalog_extras``, from the payload
+    without its items) and which of ``plugins`` registered agent tools here."""
+    from backend.uefn_plugins.plugin_host.tool_registry import is_uefn_agent_tool_plugin
+    from backend.uefn_plugins.spaces import has_provider, provider
+
+    def asked(call: Callable[[], Any]) -> dict[str, Any]:
+        try:
+            got = call()
+        except Exception:  # noqa: BLE001 - a failing provider shows the item as public
+            return {}
+        return got if isinstance(got, dict) else {}
+
+    items = [raw for raw in req.get("items") or [] if isinstance(raw, dict)]
+    payload = req.get("payload") if isinstance(req.get("payload"), dict) else {}
+    found = has_provider()
+    return {
+        "has_provider": found,
+        "items": [asked(lambda raw=raw: provider().catalog_item(raw)) if found else {} for raw in items],
+        "extras": asked(lambda: provider().catalog_extras(payload)) if found else {},
+        "tool_plugins": [pid for pid in req.get("plugins") or [] if is_uefn_agent_tool_plugin(str(pid))],
+    }
+
+
 def _reload(_req: dict[str, Any]) -> dict[str, bool]:
     from backend.uefn_plugins.plugin_host.boot import reload_plugins
 
@@ -173,6 +200,7 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "panel_rpc": _panel_rpc,
         "account_changed": _account_changed,
         "reload": _reload,
+        "store_catalog_fields": _store_catalog_fields,
     }
 
 

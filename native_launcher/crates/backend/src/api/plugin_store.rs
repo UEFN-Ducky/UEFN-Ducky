@@ -1,10 +1,10 @@
-//! The Store tab's reads (`panel_api_store.py`): the plugins installed on this PC and a
-//! Store item's version notes.
+//! The Store tab's reads (`panel_api_store.py`): the plugins installed on this PC, the
+//! catalog and a Store item's version notes.
 //!
-//! ponytail: the catalog (`duckyos_store_catalog`) is still the Python backend's: it
-//! merges in the skill packs and what a signed Store plugin says about private items,
-//! which live with the plugin host. Install, update and remove stay there with it.
+//! ponytail: install, update and remove are still the Python backend's.
 
+#[path = "plugin_store_catalog.rs"]
+mod catalog;
 pub(super) mod installed;
 
 use std::sync::Arc;
@@ -100,6 +100,44 @@ pub async fn duckyos_store_versions(api: Arc<Api>, args: Fields) -> Result<Value
         let _ = kv::set_doc(store, "cache_docs", key, doc.clone()).await;
     }
     Ok(json!({"ok": true, "slug": slug, "versions": doc["versions"]}))
+}
+
+/// Who this PC is signed in as (`account_key`), `""` signed out or unreadable.
+async fn account_now(api: &Api) -> String {
+    let Ok(store) = api.repos.store().await else { return String::new() };
+    crate::store::account::login(store).await.map(|login| crate::store::account::key_of(&login)).unwrap_or_default()
+}
+
+/// The catalog with its `etag`. A caller passing the etag of the copy it holds gets
+/// `{ok, unchanged, etag, account}` while nothing changed: the catalog carries every icon.
+pub async fn duckyos_store_catalog(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let since = args.get("etag").filter(|etag| truthy(etag)).map(pystr).unwrap_or_default();
+    let account = account_now(&api).await;
+    let settings = load(&api).await.ok();
+    let setting = |name: &str| settings.as_ref().map(|settings| settings.get(name).clone()).unwrap_or_default();
+    let (enabled, trusted) = (setting("enabled_uefn_plugins"), setting("trusted_local_uefn_plugins"));
+    let denied_packs = setting("default_disabled_packs").as_array().map(|ids| ids.iter().map(pystr).collect()).unwrap_or_default();
+    let root = api.repos.data_dir().join("uefn_plugins");
+    let plugins = tokio::task::spawn_blocking(move || installed::list(&root, &enabled, &trusted)).await.unwrap_or_default();
+    let pass = crate::search::indexer::pass(&api.repos).await;
+    let mut result = catalog::store_catalog(&api, &account, catalog::Local { plugins, pass, denied_packs }).await;
+    let now = account_now(&api).await;
+    if now != account {
+        // Signed in or out mid-fetch: this copy is the previous account's.
+        result = json!({"ok": false, "error": "Account changed", "code": "account_changed", "items": []});
+    }
+    let result = catalog::kept(&api, result, &now).await;
+    if !result.is_object() || result.get("ok") == Some(&Value::Bool(false)) {
+        return Ok(result);
+    }
+    let mut tagged = result;
+    tagged["etag"] = Value::Null;
+    let etag = crate::plugins::reply_etag(&crate::plugins::encode_reply(&tagged));
+    if !since.is_empty() && since == etag {
+        return Ok(json!({"ok": true, "unchanged": true, "etag": etag, "account": tagged["account"]}));
+    }
+    tagged["etag"] = etag.into();
+    Ok(tagged)
 }
 
 /// `str(doc.get("version") or "")` of a kept copy.
