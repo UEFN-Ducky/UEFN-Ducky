@@ -242,6 +242,128 @@ def test_a_site_that_is_down_keeps_the_queue_bounded(usage):
     assert len(queue) == 5000 and queue[-1] == ("feature.open", {"tab": "plan"})
 
 
+_WORDS = {
+    "turn_reason": ["Claude exited with code 137", "exit code: -1", "HTTP 502 bad gateway", "no conversation found with id x", "Ducky AI is busy",
+                    "", "rate limit hit 429", "function response parts mismatch", "random words", "No GPT model selected"],
+    "no_kind": ["Path is outside the allowed folders", "old_text appears 3 times", "UEFN listener is not running", "x" * 600 + " refused",
+                "Never do that", "Editor busy", ""],
+    "cmd_kind": ["cargo test -p backend", "  git push", "npm install x", "python a.py", "./run.sh", "ls -la", None, 7],
+    "error_word": ["httpx.ReadTimeout", "", "__", "A" * 40, "Ünïcode Error"],
+    "provider_of": [["claude_code", ""], ["", "openai"], ["", ""], ["ducky", "ollama"], ["gemini", ""], ["", "x"], ["Cursor", ""]],
+    "model_family": [["claude-x", ""], ["o3-mini", ""], ["", "google"], ["llama", "ollama"], ["", "ducky"], ["x", "y"]],
+    "turn_outcome": [["error", "You hit your limit"], ["done", ""], ["cancelled", ""], ["needs_login", ""], ["needs_login", "quota"], ["zzz", ""]],
+}  # fmt: skip
+
+
+def test_the_word_rules_read_the_same(rust_store):
+    from frontend import usage_events as ev
+    from frontend import usage_stats
+
+    python = {
+        "turn_reason": ev.turn_reason, "no_kind": ev.no_kind, "cmd_kind": ev.cmd_kind, "error_word": ev.error_word,
+        "provider_of": lambda pair: ev.provider_of(*pair), "model_family": lambda pair: ev.model_family(*pair),
+        "turn_outcome": lambda pair: usage_stats._turn_outcome(*pair),
+    }  # fmt: skip
+    for rule, inputs in _WORDS.items():
+        theirs = [python[rule](given) for given in inputs]
+        ours = rust_store.request("/__rs/usage/words", {"rule": rule, "inputs": inputs})[1]
+        assert ours == theirs, f"{rule}:\n rust   {ours}\n python {theirs}"
+
+
+# One of every helper the app calls where a thing happens, in order: a turn with its tool
+# calls, errors, gateways, Remote View, source control, the graphics card.
+_STEPS = [
+    ("run_begin", {"run_id": "r1", "conv_id": "c1", "coding_agent": "claude_code", "model": "claude-x"}),
+    ("tool_done", {"name": "workspace_read_file", "ok": False, "duration_ms": 1500, "conv_id": "c1", "fail": "refused", "said": "outside the allowed folders"}),
+    ("tool_done", {"name": "workspace_read_file", "ok": True, "duration_ms": 20, "conv_id": "c1"}),
+    ("tool_done", {"name": "ducky_terminal_run", "ok": False, "duration_ms": 70000, "conv_id": "c1", "fail": "exit_nonzero", "args": {"command": "cargo test"}}),
+    ("tool_done", {"name": "skill_read_subskill", "ok": True, "duration_ms": 5, "conv_id": "c1", "args": {"pack_id": "Verse"}}),
+    ("turn_tool", {"run_id": "r1"}),
+    ("turn_tool", {"run_id": "r1", "failed": True}),
+    ("run_end", {"run_id": "r1", "reason": "error", "detail": "Claude exited with code 2"}),
+    ("run_begin", {"run_id": "r2", "conv_id": "c2", "provider": "openai", "model": "gpt-5"}),
+    ("run_end", {"run_id": "r2", "reason": "error", "detail": "who knows", "error_class": "httpx.ReadTimeout"}),
+    ("run_end", {"run_id": "never-began", "reason": "done"}),
+    ("error", {"source": "Verse LSP", "message": "timed out after 30 s", "at": "backend.lsp.run"}),
+    ("agent_crash", {"provider": "Codex", "error": "segfault", "first_token": True}),
+    ("agent_crash", {"provider": "!!", "error": "HTTP 429 rate limit"}),
+    ("gateway_connect", {"provider": "acme", "ok": False, "detail": "HTTP 403 forbidden"}),
+    ("gateway_connect", {"provider": "acme", "ok": False, "detail": "connection refused"}),
+    ("gateway_turn_fail", {"provider": "acme", "error": "HTTP 500", "started": True, "retried": 7, "switched": False}),
+    ("gateway_response", {"provider": "acme", "stop_reason": "end_turn"}),
+    ("gateway_response", {"provider": "acme", "stop_reason": "SAFETY"}),
+    ("ui_crash", {"code": ""}),
+    ("workflow_done", {"ok": False, "stopped": False, "nodes": 12}),
+    ("plugin_installed", {"slug": "Blender"}),
+    ("login", {"agent_id": "codex", "ok": False, "reason": "auth"}),
+    ("popup", {"kind": "save"}),
+    ("uefn_mode", {"mode": "offline"}),
+    ("uefn_mode", {"mode": "online"}),
+    ("uefn_mode", {"mode": "wedged"}),
+    ("gpu_full", {"info": {"total_gb": 8, "ducky_gb": 0.3, "top": [{"name": "UnrealEditor.exe", "gb": 5.5}, {"name": "chrome", "gb": 1}]}, "muted": False}),
+    ("gpu_full", {"info": {"total_gb": 12, "ducky_gb": 2, "top": [{"name": "Discord", "gb": 1}]}, "muted": True}),
+    ("revision", {"op": "push", "out": {"ok": False, "error": "3 changes upstream: pull them first"}, "took_s": 4}),
+    ("revision", {"op": "pull", "out": {"ok": False, "error": "Saving the dirty packages failed: C:/Users/me"}, "took_s": 90}),
+    ("revision", {"op": "pull", "out": {"ok": True, "up_to_date": True}, "took_s": 1}),
+    ("remote_connect", {"out": {"error": "no answer in time"}}),
+    ("remote_link", {"report": {"state": "live", "candidate": "relay", "connect_ms": 2500, "client": "phone_web", "net": "wifi",
+                                "quality": {"fps_n": 24, "rtt_ms": 80, "reason": "free text"}, "end": {"why": "user", "length_s": 30}}}),
+    ("stuck", {"coding_agent": "cursor", "seconds": 400, "tool": "unreal__call_tool", "where": "call"}),
+]  # fmt: skip
+
+
+def _python_step(helper: str, b: dict) -> Any:
+    from frontend import usage_stats as us
+
+    calls = {
+        "run_begin": lambda: us.run_begin(b["run_id"], b["conv_id"], coding_agent=b.get("coding_agent", ""), provider=b.get("provider", ""), model=b.get("model", "")),
+        "turn_tool": lambda: us.turn_tool(b["run_id"], failed=b.get("failed", False)),
+        "tool_done": lambda: us.tool_done(b["name"], ok=b["ok"], duration_ms=b["duration_ms"], conv_id=b.get("conv_id", ""), args=b.get("args"), fail=b.get("fail", ""), said=b.get("said", "")),
+        "run_end": lambda: us.run_end(b["run_id"], b["reason"], b.get("detail", ""), b.get("error_class", "")),
+        "error": lambda: us.error(b["source"], b.get("message", ""), b.get("at", ""), b.get("kind", "")),
+        "agent_crash": lambda: us.agent_crash(b["provider"], b.get("error", ""), b.get("first_token")),
+        "gateway_connect": lambda: us.gateway_connect(b["provider"], b["ok"], b.get("detail", "")),
+        "gateway_turn_fail": lambda: us.gateway_turn_fail(b["provider"], b["error"], started=b["started"], retried=b["retried"], switched=b["switched"]),
+        "gateway_response": lambda: us.gateway_response(b["provider"], b["stop_reason"]),
+        "ui_crash": lambda: us.ui_crash(b["code"]),
+        "workflow_done": lambda: us.workflow_done(ok=b["ok"], stopped=b["stopped"], nodes=b["nodes"]),
+        "plugin_installed": lambda: us.plugin_installed(b["slug"]),
+        "login": lambda: us.login(b["agent_id"], ok=b["ok"], reason=b["reason"]),
+        "popup": lambda: us.popup(b["kind"]),
+        "uefn_mode": lambda: us.uefn_mode(b["mode"]),
+        "gpu_full": lambda: us.gpu_full(b["info"], muted=b["muted"]),
+        "revision": lambda: us.revision(b["op"], b["out"], b["took_s"]),
+        "remote_connect": lambda: us.remote_connect(b["out"]),
+        "remote_link": lambda: us.remote_link(b["report"]),
+        "stuck": lambda: us.stuck(b["coding_agent"], b["seconds"], b.get("tool", ""), b.get("where", "")),
+    }  # fmt: skip
+    return calls[helper]()
+
+
+def test_the_app_s_own_events_are_queued_the_same(usage, python, rust_store, monkeypatch):
+    from backend.store.repos.kv import meta_set
+    from frontend import usage_stats
+
+    monkeypatch.setattr(usage_stats, "_gateway_v", lambda _provider: "")
+    monkeypatch.setattr(usage_stats, "_uefn_window_open", lambda: None)
+
+    def arm() -> None:
+        meta_set("usage.first_message_done", "1")  # a PC's first message is not this test's
+        usage_stats._last_uefn_mode = None
+
+    def run(backend: Any) -> list:
+        if backend is python:
+            return [_python_step(helper, body) is None for helper, body in _STEPS]
+        return [rust_store.request("/__rs/usage/event", {"helper": helper, **body})[1] is True for helper, body in _STEPS]
+
+    answers, calls, queue, _ = usage.each(run, arm=arm)
+    assert all(answers) and calls == []
+    names = [name for name, _ in queue]
+    assert names.count("tool.call") == 4 and names.count("chat.turn") == 2 and "skill.used" in names and "remote.quality" in names
+    turn = next(props for name, props in queue if name == "chat.turn")
+    assert (turn["reason"], turn["tool_calls"], turn["tool_fails"]) == ("cli_exit_2", "1-5", "1-5")
+
+
 _KEPT = [row["payload"]["name"] for row in _THREE]
 
 

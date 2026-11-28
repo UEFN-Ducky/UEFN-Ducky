@@ -8,13 +8,12 @@
 //! The `usage_stats` setting is read for every event and every batch: off queues nothing
 //! and sends nothing.
 //!
-//! ponytail: the events the Python backend makes itself (app open and close, heartbeat,
-//! turns, tool calls, errors) are still queued by it, into the same queue; each moves
-//! here with its caller.
-//! ponytail: Setup's install id and the switch's copy in the registry
-//! (`HKCU\Software\UEFN Ducky`) are read and kept by the Python backend only, and an Intel
-//! build under Rosetta says `macos-x64`; both move with the app-open event.
+//! The events the app makes itself (open, close, heartbeat, turns, tool calls, errors,
+//! gateways, Remote View, source control, the graphics card) are [`app_events`]; Setup's
+//! install id and the switch's copy in `HKCU\Software\UEFN Ducky` are read and kept there.
 
+#[path = "usage_events.rs"]
+pub mod app_events;
 pub mod words;
 
 use std::collections::HashMap;
@@ -165,16 +164,19 @@ pub async fn usage_track(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     Ok((ui && track(&api, &name, props).await).into())
 }
 
-/// The random install id, made on first use. Never derived from the machine.
+/// The random install id, made on first use (or Setup's, made before the app's first
+/// start). Never derived from the machine.
 async fn install_id(store: &Store) -> String {
     if let Ok(Some(id)) = kv::meta_get(store, META_INSTALL.to_string()).await {
         if id.len() == 32 {
             return id;
         }
     }
-    let fresh = uuid4().replace('-', "");
+    let from_setup = tokio::task::spawn_blocking(app_events::setup_id).await.ok().flatten();
+    let (fresh, since) = from_setup.unwrap_or_else(|| (uuid4().replace('-', ""), now()));
     let _ = kv::meta_set(store, META_INSTALL.to_string(), fresh.clone()).await;
-    let _ = kv::meta_set(store, META_INSTALL_AT.to_string(), now().to_string()).await;
+    let _ = kv::meta_set(store, META_INSTALL_AT.to_string(), since.to_string()).await;
+    app_events::INSTALL_FRESH.store(true, Ordering::Relaxed);
     fresh
 }
 
@@ -186,9 +188,21 @@ fn platform() -> &'static str {
         ("linux", "x86_64") => "linux-x64",
         ("linux", "aarch64") => "linux-arm64",
         ("macos", "aarch64") => "macos-arm64",
+        // An Intel build under Rosetta: name the real chip.
+        ("macos", "x86_64") if rosetta() => "macos-arm64",
         ("macos", "x86_64") => "macos-x64",
         _ => "other",
     }
+}
+
+/// `_rosetta`: this process is an x86_64 build translated on Apple Silicon. Read once.
+#[allow(clippy::disallowed_methods)] // one short sysctl, once, on macOS only
+fn rosetta() -> bool {
+    static TRANSLATED: LazyLock<bool> = LazyLock::new(|| {
+        let asked = std::process::Command::new("sysctl").args(["-in", "sysctl.proc_translated"]).output();
+        asked.is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "1")
+    });
+    *TRANSLATED
 }
 
 /// Runs of anything but `a-z0-9` as one `_`, none at the ends, at most 24 characters.
@@ -381,8 +395,17 @@ pub async fn flush(api: &Api) -> bool {
 }
 
 /// The sender: a batch a minute after start, then one an hour, sooner once the queue is
-/// long. Runs until dropped.
+/// long, with the heartbeats beside it. Runs until dropped.
 pub async fn run(api: Arc<Api>) {
+    let beats = tokio::spawn(app_events::heartbeats(Arc::clone(&api)));
+    // The heartbeats stop with the sender.
+    struct Stop(tokio::task::JoinHandle<()>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _beats = Stop(beats);
     let mut wait = FIRST_FLUSH;
     loop {
         let _ = tokio::time::timeout(wait, WAKE.notified()).await;
@@ -398,6 +421,7 @@ pub async fn probe(api: &Api, what: &str, body: &Value) -> Value {
         "validate" => validate(&name, props).map_or(Value::Null, Value::Object),
         "track" => track(api, &name, props).await.into(),
         "reason" => reason_token(&text(&body["error"]), body["status"].as_u64().unwrap_or_default() as u16).into(),
+        "words" | "event" => app_events::probe(api, what, body).await,
         _ => flush(api).await.into(),
     }
 }
