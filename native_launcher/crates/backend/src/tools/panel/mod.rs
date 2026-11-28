@@ -1,7 +1,8 @@
 //! Panel tools (`backend/tools/panel/`): questions and approvals, the approval gate, the
-//! release lock and the plans.
+//! release lock, the plans and the window tools that only ask the windows.
 
 pub mod ask;
 pub mod permission;
 pub mod plans;
 pub mod release;
+pub mod ui;

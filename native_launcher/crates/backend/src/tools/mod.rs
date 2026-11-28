@@ -82,6 +82,8 @@ pub fn table() -> HashMap<&'static str, Run> {
     table.extend(panel::plans::tools());
     // ducky_ask_user and ducky_permission_prompt, on the question broker.
     table.extend(panel::ask::tools());
+    // ducky_ui_navigate, ducky_ui_list_targets, ducky_i18n_*.
+    table.extend(panel::ui::tools());
     // Joined once Integration declares their modules in lib.rs:
     //   web tools:                       table.extend(crate::tools_web::table());
     //   UEFN, world, VFX, listener tools: table.extend(crate::tools_uefn::table());
@@ -115,7 +117,8 @@ pub fn run(name: &str, args: &Value, identity: &Value) -> Option<Called> {
         && core::code::runs_here(name)
         && crate::skills::tools::runs_here(name, &args)
         && panel::plans::runs_here(name, &args, identity)
-        && panel::ask::runs_here(name, identity);
+        && panel::ask::runs_here(name, identity)
+        && panel::ui::runs_here(name, &args);
     if !here {
         return None;
     }

@@ -305,3 +305,40 @@ def test_a_group_members_question_goes_to_python(rust_store) -> None:
         "args": {"questions": ASK}, "identity": {"conv_id": "m1", "group_id": "g1"},
     })
     assert status == 200 and reply == {"error": "ducky_ask_user is not a Rust tool"}
+
+
+# ---------------------------------------------------------------- window tools
+
+
+@pytest.mark.parametrize("args", [
+    {"route": "settings.store", "item_id": " meshy "}, {"route": "chats"}, {"route": "nowhere"}, {"route": ""},
+])
+def test_ui_navigate(project, rust_store, args) -> None:
+    assert rust_call(rust_store, project, "ducky_ui_navigate", args) == python_call("ducky_ui_navigate", args)
+
+
+def test_a_plugin_panel_goes_to_python(rust_store) -> None:
+    status, reply = rust_store.request("/__rs/tools/call/ducky_ui_navigate", {"args": {"route": "plugin_panel", "item_id": "x"}})
+    assert status == 200 and reply == {"error": "ducky_ui_navigate is not a Rust tool"}
+
+
+def _request_for(rust: Any, method: str, key: str, value: Any) -> str:
+    """The id of the windows' request for ``method`` whose params[key] is ``value``."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        _, page = rust.request("/__panel_events?since=0")
+        for event in page.get("events") or []:
+            params = event.get("params") or {}
+            if event.get("type") == "ui_rpc_request" and event.get("method") == method and params.get(key) == value:
+                return event["request_id"]
+        time.sleep(0.05)
+    raise AssertionError(f"no {method} request")
+
+
+def test_ui_list_targets_answers_with_the_windows_list(project, rust_store) -> None:
+    targets = {"targets": [{"id": "settings.tab.store", "label": "Store"}], "actions": []}
+    worker, got = _in_thread(rust_store, "ducky_ui_list_targets", {"query": "store-7c1f3", "visible_only": True}, "")
+    rid = _request_for(rust_store, "list_targets", "query", "store-7c1f3")
+    _, answered = rust_store.request("/__rs/ui_rpc/respond", {"request_id": rid, "payload": targets})
+    assert answered == {"ok": True, "result": True}
+    assert _reply(worker, got) == targets
