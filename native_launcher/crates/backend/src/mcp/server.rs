@@ -215,14 +215,17 @@ impl Session {
     async fn call_here(&self, api: &Api, name: &str, arguments: &Value) -> Option<Value> {
         // The future only starts once awaited, past the gates.
         let work = crate::tools::run(name, arguments, &self.identity)?;
-        if let Some(why) = gates::before(api, name, &self.identity).await {
+        // `ducky_call_tool` judges the mode against the tool it runs (`dispatch`).
+        let why = if name == "ducky_call_tool" { gates::before_with(api, name, &self.identity, |_| String::new()).await } else { gates::before(api, name, &self.identity).await };
+        if let Some(why) = why {
             return Some(refusal(&why));
         }
         let started = Instant::now();
-        let (result, timed_out) = match limits::call_limit(name, name, false) {
+        let inner = limits::inner_name(name, arguments).to_string();
+        let (result, timed_out) = match limits::call_limit(name, &inner, false) {
             Some(limit) => match tokio::time::timeout(Duration::from_secs_f64(limit), work).await {
                 Ok(result) => (result, false),
-                Err(_) => (refusal(&limits::timed_out_message(name, limit)), true),
+                Err(_) => (refusal(&limits::timed_out_message(&inner, limit)), true),
             },
             None => (work.await, false),
         };

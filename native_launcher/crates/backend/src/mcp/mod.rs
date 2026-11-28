@@ -5,6 +5,7 @@
 //!
 //! A tool in `crate::tools::table()` runs here; any other passes through to Python.
 
+pub mod dispatch;
 pub mod gates;
 pub mod ide;
 pub mod limits;
@@ -56,6 +57,9 @@ pub fn routes(api: Arc<Api>) -> Router {
         };
         Json(json!({"refusal": why}))
     };
+    // `ducky_get_tools` / `ducky_call_tool` as an agent calls them (`servers`: the nested
+    // servers to keep first).
+    let dispatched = |Json(body): Json<Value>| async move { Json(dispatch::probe(&body).await) };
     let publish = |Json(body): Json<Value>| async move {
         let done = server::publish(body["origin"].as_str().unwrap_or_default()).await;
         Json(json!({"ok": done.is_ok()}))
@@ -76,6 +80,7 @@ pub fn routes(api: Arc<Api>) -> Router {
             .route("/__rs/mcp/limit", post(limit))
             .route("/__rs/mcp/nested", post(nested))
             .route("/__rs/mcp/gate", post(gate))
+            .route("/__rs/mcp/dispatch", post(dispatched))
             .route("/__rs/mcp/publish", post(publish)),
     )
 }

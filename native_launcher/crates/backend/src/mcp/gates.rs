@@ -189,11 +189,17 @@ async fn self_name_refusal(api: &Api, mode: &str, name: &str, conv_id: &str, aut
 
 /// Every gate before the call: the refusal text, or None to run it.
 pub async fn before(api: &Api, name: &str, identity: &Value) -> Option<String> {
+    before_with(api, name, identity, |mode| mode_block_reason(mode, name)).await
+}
+
+/// [`before`] with the mode's block from `block(mode)`: `ducky_call_tool` judges it against
+/// the tool it runs, with the catalog (`toolsets::mode_tool_block_reason`).
+pub async fn before_with(api: &Api, name: &str, identity: &Value, block: impl FnOnce(&str) -> String) -> Option<String> {
     let mode = match calling_mode(api, identity).await {
         Ok(mode) => mode,
         Err(why) => return Some(why),
     };
-    let reason = mode_block_reason(&mode, name);
+    let reason = block(&mode);
     if !reason.is_empty() {
         return Some(reason);
     }

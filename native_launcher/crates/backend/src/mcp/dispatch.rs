@@ -1,0 +1,588 @@
+//! The tool dispatcher (`tools/panel/ducky_panel.py`): `ducky_get_tools` finds any tool by
+//! name or words, and `ducky_call_tool` runs one by name.
+//!
+//! The catalog is every built-in tool (`tools::CONTRACT`, Python's and Rust's alike), each
+//! Store plugin's tools (the plugin sidecars) and each enabled HTTP nested MCP server's tools
+//! as `{prefix}__{tool}`, listed when a call asks.
+//!
+//! A call runs where its tool lives: the Rust tool table, a plugin sidecar or a nested
+//! server, each behind the gates a direct call passes (`gates::before_with` / `after`); the
+//! mode is judged once, against the tool being run, as Python judges it. A built-in tool
+//! the Rust table does not have yet is a direct call on the Python tool server, which
+//! applies its own gates.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+use super::nested::{self, EPIC_MCP_SERVER_ID};
+use super::passthrough::Upstream;
+use super::{gates, server};
+use crate::agent::turn::toolsets::{mode_tool_block_reason, resolve_invented_tool_name, Catalog, EXCLUDED_TOOLS};
+use crate::store::pyjson::{pystr, sorted, truthy};
+use crate::tools::core::spill::inline_or_spill;
+use crate::tools::core::{arg_bool, arg_int, arg_str, error, text, tool_json};
+use crate::tools::{Called, Run};
+
+const GET: &str = "ducky_get_tools";
+const CALL: &str = "ducky_call_tool";
+/// Old names kept callable through `ducky_call_tool` only; the value serves the call.
+const HIDDEN_ALIASES: [(&str, &str); 2] = [("ducky_find_tools", GET), ("ducky_recycle_subagent", "ducky_recycle_member")];
+/// `tool_spills.INLINE_MAX`.
+const INLINE_MAX: usize = 12_000;
+/// A nested server's list waits this long, then its last list stands in.
+const LIST_WAIT: Duration = Duration::from_secs(5);
+
+const EMPTY_HINT: &str = "Pass name= or pattern= ? empty catalog dumps stall the IDE. Then invoke only if allowed in the current mode.";
+const CALL_HINT: &str = "Call with ducky_call_tool(name, arguments). Always pass arguments.";
+const UNAVAILABLE_HINT: &str = "Known tool is currently unavailable; wait for provider recovery before calling. ";
+const PAGE_HINT: &str = "Invoke a discovered tool only if allowed in the current mode and available. Use next_offset for more matches.";
+const CLOSE_HINT: &str = "Pick one of close_matches, or search with pattern= instead. ";
+const MISS_HINT: &str = "No match in the current catalog is not proof that a tool does not exist. Check the provider's \
+                         catalog/connection state, including registration and policy filtering. Report the observed \
+                         missing/offline capability and any unknown cause accurately. Connection evidence below is cached, \
+                         is not a complete provider inventory, and does not establish which provider owns this query. Epic \
+                         online is a TCP probe, not MCP session or tool readiness. Plugin rows are anonymous cached \
+                         observations; provider names and details are omitted. No status probes or project maintenance run \
+                         here.";
+const STATUS_UNKNOWN: &str = " Connection status could not be read; availability is unknown.";
+const TWICE: &str = "ducky_call_tool takes the tool itself: ducky_call_tool(name=\"set_workflow_folder\", arguments={\"workflow_id\": \"…\", \"folder\": \"…\"})";
+
+static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\W_]+").expect("a word pattern"));
+/// Each nested server's last tool list.
+static LISTED: LazyLock<Mutex<HashMap<String, Vec<Value>>>> = LazyLock::new(Mutex::default);
+
+/// Where a catalog tool runs.
+#[derive(Clone)]
+enum Home {
+    Builtin,
+    Plugin,
+    Nested { server: String, url: String, tool: String },
+}
+
+/// The catalog: rows in order, and where each runs.
+#[derive(Default)]
+struct Tools {
+    rows: Vec<Value>,
+    homes: HashMap<String, Home>,
+}
+
+impl Tools {
+    fn add(&mut self, row: Value, home: Home) {
+        let Some(name) = row["name"].as_str().filter(|n| !n.is_empty() && !EXCLUDED_TOOLS.contains(n)).map(str::to_string) else { return };
+        if !self.homes.contains_key(&name) {
+            self.homes.insert(name, home);
+            self.rows.push(row);
+        }
+    }
+
+    fn catalog(&self) -> Catalog {
+        self.rows.iter().map(|row| (pystr(&row["name"]), row.clone())).collect()
+    }
+
+    fn row(&self, name: &str) -> Option<&Value> {
+        self.rows.iter().find(|row| row["name"] == name)
+    }
+}
+
+/// The enabled HTTP nested servers: (id, url, tool prefix).
+/// ponytail: stdio servers are the Python sidecar's (`client_pool`), not listed here.
+async fn nested_servers() -> Vec<(String, String, String)> {
+    let Ok(store) = crate::tools::core::REPOS.store().await else { return Vec::new() };
+    let Ok(servers) = crate::store::misc::mcp_servers_get(store).await else { return Vec::new() };
+    servers
+        .into_iter()
+        .filter_map(|(id, block)| {
+            let url = block["url"].as_str().unwrap_or_default().trim().to_string();
+            let kind = block["type"].as_str().unwrap_or_default().trim().to_lowercase();
+            if block["disabled"] == Value::Bool(true) || url.is_empty() || kind == "stdio" {
+                return None;
+            }
+            let prefix = block["tool_prefix"].as_str().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(&id).to_string();
+            Some((id, url, prefix))
+        })
+        .collect()
+}
+
+async fn server_tools(server: String, url: String) -> Vec<Value> {
+    match tokio::time::timeout(LIST_WAIT, nested::pool().list_tools(&server, &url)).await {
+        Ok(Ok(tools)) => {
+            LISTED.lock().unwrap_or_else(|e| e.into_inner()).insert(server, tools.clone());
+            tools
+        }
+        _ => LISTED.lock().unwrap_or_else(|e| e.into_inner()).get(&server).cloned().unwrap_or_default(),
+    }
+}
+
+async fn gather() -> Tools {
+    let mut tools = Tools::default();
+    for (name, tool) in crate::tools::CONTRACT.iter() {
+        tools.add(json!({"name": name, "description": tool["description"], "inputSchema": tool["input"]}), Home::Builtin);
+    }
+    if let Some(pool) = crate::plugins::pool() {
+        for row in pool.list_tools().await {
+            tools.add(row, Home::Plugin);
+        }
+    }
+    // Every server lists at once: a slow one holds only its own wait.
+    let listing: Vec<_> = nested_servers().await.into_iter().map(|(server, url, prefix)| (tokio::spawn(server_tools(server.clone(), url.clone())), server, url, prefix)).collect();
+    for (work, server, url, prefix) in listing {
+        for mut row in work.await.unwrap_or_default() {
+            let tool = row["name"].as_str().unwrap_or_default().to_string();
+            if tool.is_empty() || !row.is_object() {
+                continue;
+            }
+            row["name"] = json!(format!("{prefix}__{tool}"));
+            tools.add(row, Home::Nested { server: server.clone(), url: url.clone(), tool });
+        }
+    }
+    tools
+}
+
+/// `tool_catalog_row`: the discovery fields of one tool.
+fn catalog_row(tool: &Value) -> Value {
+    let given = |key: &str| tool.get(key).filter(|v| truthy(v)).map(pystr);
+    let schema = match tool.get("inputSchema").filter(|s| !s.is_null()) {
+        Some(schema) => schema.clone(),
+        None => tool.get("parameters").cloned().unwrap_or(json!({"type": "object", "properties": {}})),
+    };
+    let meta = tool.get("meta").filter(|m| truthy(m)).or_else(|| tool.get("_meta").filter(|m| truthy(m))).cloned().unwrap_or(json!({}));
+    let availability = meta.get("ducky_availability").filter(|a| a.is_object()).cloned().unwrap_or(json!({}));
+    let from_availability = |key: &str| availability.get(key).filter(|v| truthy(v)).map(pystr);
+    let aliases: Vec<Value> = tool["aliases"].as_array().into_iter().flatten().filter(|a| a.is_string()).cloned().collect();
+    json!({
+        "name": tool["name"].as_str().unwrap_or_default(),
+        "description": given("description").unwrap_or_default(),
+        "inputSchema": schema,
+        "annotations": tool.get("annotations").cloned().unwrap_or(Value::Null),
+        "aliases": aliases,
+        "provider": tool.get("provider").cloned().unwrap_or(Value::Null),
+        "connection_state": given("connection_state").or_else(|| from_availability("state")).unwrap_or_else(|| "unknown".into()),
+        "reason": given("reason").or_else(|| from_availability("reason")).unwrap_or_default(),
+        "source_revision": tool.get("revision").cloned().unwrap_or(Value::Null),
+        "_meta": meta,
+    })
+}
+
+/// `catalog_revision`: a hash of every row, names in order.
+fn revision(tools: &Tools) -> String {
+    let mut rows: Vec<Value> = tools.rows.iter().map(catalog_row).collect();
+    rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Sha256::digest(sorted(&Value::Array(rows)).to_string().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn words(text: &str) -> BTreeSet<String> {
+    WORDS.find_iter(&text.to_lowercase()).map(|m| m.as_str().to_string()).collect()
+}
+
+/// `search_tool_catalog`'s order: the name itself, the name it means, every word in the
+/// name, every word anywhere. ponytail: the search index's meaning hits Python puts first
+/// are not here; the all-words order is what pages.
+fn ranked(tools: &Tools, catalog: &Catalog, query: &str) -> Vec<String> {
+    let query = query.trim();
+    let resolved = if query.is_empty() || catalog.contains_key(query) { None } else { resolve_invented_tool_name(query, catalog) };
+    let tokens = words(query);
+    let mut hits: Vec<(i32, String)> = Vec::new();
+    for row in &tools.rows {
+        let name = row["name"].as_str().unwrap_or_default();
+        let aliases: Vec<&str> = row["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let anywhere = words(&format!("{name} {} {}", row["description"].as_str().unwrap_or_default(), aliases.join(" ")));
+        let score = if query == name {
+            1000
+        } else if resolved.as_deref() == Some(name) || aliases.contains(&query) {
+            900
+        } else if !tokens.is_empty() && tokens.is_subset(&words(name)) {
+            700
+        } else if !tokens.is_empty() && tokens.is_subset(&anywhere) {
+            500
+        } else {
+            0
+        };
+        if query.is_empty() || score > 0 {
+            hits.push((score, name.to_string()));
+        }
+    }
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    hits.into_iter().map(|(_, name)| name).collect()
+}
+
+/// The names closest to a name that is no tool: its words' matches, else the most words shared.
+/// ponytail: shared words stand in for the search index's meaning hits.
+fn close(tools: &Tools, catalog: &Catalog, name: &str, limit: usize) -> Vec<String> {
+    let mut names = ranked(tools, catalog, name);
+    if names.is_empty() {
+        let wanted: BTreeSet<String> = words(name).into_iter().filter(|w| w != "mcp" && w != "ducky").collect();
+        let mut shared: Vec<(usize, String)> = tools
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let tool = row["name"].as_str()?;
+                let count = words(tool).intersection(&wanted).count();
+                (count > 0).then(|| (count, tool.to_string()))
+            })
+            .collect();
+        shared.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        names = shared.into_iter().map(|(_, tool)| tool).collect();
+    }
+    names.truncate(limit);
+    names
+}
+
+/// The calling chat's mode, as the gates read it; "agent" outside the app's process.
+async fn mode_of(identity: &Value) -> String {
+    match crate::bridge::island_host::app() {
+        Some(api) => gates::calling_mode(api, identity).await.unwrap_or_else(|_| "agent".into()),
+        None => "agent".into(),
+    }
+}
+
+/// `_mode_discovery`: in Ask and Plan mode, whether the tool may run.
+fn mode_discovery(mode: &str, name: &str, catalog: &Catalog) -> Map<String, Value> {
+    if mode != "ask" && mode != "plan" {
+        return Map::new();
+    }
+    let reason = mode_tool_block_reason(mode, name, &json!({}), catalog, true);
+    let title = if mode == "ask" { "Ask" } else { "Plan" };
+    let allowed = reason.is_empty();
+    let out = json!({
+        "allowed": allowed,
+        "mode": mode,
+        "mode_reason": if allowed { format!("Allowed in {title} mode; dispatcher targets are checked at execution.") } else { reason.clone() },
+        "hint": if allowed { "Call with ducky_call_tool(name, arguments) for an allowed target.".to_string() } else { reason },
+    });
+    out.as_object().cloned().unwrap_or_default()
+}
+
+fn describe(tool: &Value, mode: &str, catalog: &Catalog) -> Value {
+    let mut row = catalog_row(tool);
+    let name = pystr(&row["name"]);
+    row["hint"] = json!(CALL_HINT);
+    let discovery = mode_discovery(mode, &name, catalog);
+    let reason = discovery.get("mode_reason").and_then(Value::as_str).unwrap_or_default().to_string();
+    if let Value::Object(map) = &mut row {
+        map.extend(discovery);
+    }
+    if row["connection_state"] == "unavailable" {
+        row["hint"] = json!(format!("{UNAVAILABLE_HINT}{reason}"));
+    }
+    row
+}
+
+/// `_discovery_miss_context`. ponytail: no cached connection snapshot is read here, so the
+/// status is unknown, which the hint says.
+fn miss_context(prefix: &str) -> Map<String, Value> {
+    Map::from_iter([("hint".to_string(), json!(format!("{prefix}{MISS_HINT}{STATUS_UNKNOWN}"))), ("connection_status".to_string(), Value::Null)])
+}
+
+/// `build_mcp_diagnostics`' cached part: the nested servers and their last lists, nothing connected.
+async fn diagnostics(server_id: &str, mode: &str) -> Value {
+    let listed = LISTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let servers: Vec<Value> = nested_servers()
+        .await
+        .into_iter()
+        .filter(|(id, ..)| server_id.is_empty() || id == server_id)
+        .map(|(id, url, prefix)| json!({"id": id, "url": url, "tool_prefix": prefix, "cached_tools": listed.get(&id).map(Vec::len)}))
+        .collect();
+    json!({"mode": mode, "servers": servers})
+}
+
+fn int_or(args: &Value, key: &str, default: i64) -> Result<i64, String> {
+    arg_int(args, key).map(|v| if v == 0 { default } else { v })
+}
+
+fn first_str(args: &Value, keys: &[&str]) -> String {
+    keys.iter().map(|k| arg_str(args, k)).find(|v| !v.is_empty()).unwrap_or_default()
+}
+
+pub async fn ducky_get_tools(args: Value, who: Value) -> Value {
+    let pretty = arg_bool(&args, "pretty");
+    if arg_bool(&args, "diagnostics") {
+        return text(tool_json(&diagnostics(&arg_str(&args, "server_id"), &mode_of(&who).await).await, pretty));
+    }
+    let (limit, offset) = match (int_or(&args, "limit", 10), arg_int(&args, "offset")) {
+        (Ok(limit), Ok(offset)) => (limit.clamp(1, 50) as usize, offset.max(0) as usize),
+        (Err(why), _) | (_, Err(why)) => return error(GET, why),
+    };
+    let (n, p) = (arg_str(&args, "name").trim().to_string(), arg_str(&args, "pattern").trim().to_string());
+    let tools = gather().await;
+    let revision = revision(&tools);
+    if n.is_empty() && p.is_empty() {
+        let total = tools.rows.len();
+        return text(tool_json(&json!({"count": total, "total": total, "revision": revision, "hint": EMPTY_HINT}), pretty));
+    }
+    let catalog = tools.catalog();
+    let mode = mode_of(&who).await;
+    if !n.is_empty() {
+        let canonical = if catalog.contains_key(&n) { Some(n.clone()) } else { resolve_invented_tool_name(&n, &catalog) };
+        if let Some(row) = canonical.as_deref().and_then(|c| tools.row(c)) {
+            let mut found = describe(row, &mode, &catalog);
+            found["revision"] = json!(revision);
+            return text(tool_json(&found, pretty));
+        }
+        let mut miss = json!({"found": false, "name": n, "note": format!("tool not found in current catalog: {n}"), "close_matches": close(&tools, &catalog, &n, 10), "revision": revision});
+        if let Value::Object(map) = &mut miss {
+            map.extend(miss_context(CLOSE_HINT));
+        }
+        return text(tool_json(&miss, pretty));
+    }
+    let names = ranked(&tools, &catalog, &p);
+    let page: Vec<&String> = names.iter().skip(offset).take(limit).collect();
+    let end = offset + page.len();
+    let matches: Vec<Value> = page.iter().filter_map(|name| tools.row(name)).map(|row| describe(row, &mode, &catalog)).collect();
+    let mut out = json!({
+        "pattern": p, "revision": revision, "total": names.len(), "count": page.len(), "offset": offset,
+        "next_offset": if end < names.len() { json!(end) } else { Value::Null }, "matches": matches,
+    });
+    if let Value::Object(map) = &mut out {
+        if names.is_empty() {
+            map.extend(miss_context(""));
+        } else {
+            map.insert("hint".into(), json!(PAGE_HINT));
+        }
+    }
+    text(tool_json(&out, pretty))
+}
+
+fn failed(message: &str) -> Value {
+    json!({"content": [{"type": "text", "text": message}], "isError": true})
+}
+
+async fn plugin_call(tool: String, args: Value) -> Value {
+    let Some(pool) = crate::plugins::pool() else { return failed("the plugin host is not running") };
+    match pool.call_tool(&tool, args, crate::plugins::PANEL_LIMIT).await {
+        Ok(Value::String(out)) => text(out),
+        Ok(out) => text(tool_json(&out, false)),
+        Err(why) => failed(&why),
+    }
+}
+
+async fn nested_call(server: String, url: String, tool: String, args: Value) -> Value {
+    let epic = server == EPIC_MCP_SERVER_ID;
+    match nested::pool().call_tool(&server, &url, &tool, &args, epic, None).await {
+        Ok(out) => text(out),
+        Err(why) => failed(&why),
+    }
+}
+
+/// A built-in tool only Python serves yet: a direct call on its tool server, under its gates.
+async fn python_call(tool: &str, args: &Value, who: &Value) -> Value {
+    let Ok(upstream) = Upstream::connect(&crate::app_data_dir(), who.clone()).await else { return failed(server::DOWN) };
+    let id = json!(format!("ducky-rs-dispatch-{}", crate::api::uuid4()));
+    let answer = match upstream.request(&id, "tools/call", &json!({"name": tool, "arguments": args})).await {
+        Err(_) => failed(server::RESTARTED),
+        Ok(frame) => match frame.get("error").filter(|e| !e.is_null()) {
+            Some(why) => failed(why["message"].as_str().unwrap_or("the tool server refused this call")),
+            None => frame.get("result").cloned().unwrap_or(json!({})),
+        },
+    };
+    upstream.bye().await;
+    answer
+}
+
+/// `_with_tool_note`.
+fn with_note(data: String, note: &str) -> String {
+    if note.is_empty() {
+        return data;
+    }
+    match serde_json::from_str::<Value>(&data) {
+        Ok(Value::Object(mut map)) => {
+            map.insert("tool_note".into(), json!(note));
+            tool_json(&Value::Object(map), false)
+        }
+        _ => data,
+    }
+}
+
+/// The answer `ducky_call_tool` gives for the tool's result.
+async fn shaped(result: Value, ran: &str, note: &str, pretty: bool) -> Value {
+    let body = nested::content_text(&result["content"]);
+    let mut payload = if result["isError"] == Value::Bool(true) {
+        let prefix = format!("Error executing tool {ran}: ");
+        json!({"ok": false, "tool": ran, "error": body.strip_prefix(prefix.as_str()).unwrap_or(&body), "hint": ""})
+    } else {
+        let tool = ran.to_string();
+        let data = tokio::task::spawn_blocking(move || inline_or_spill(&tool, body, INLINE_MAX)).await.unwrap_or_default();
+        if data.trim().starts_with(['{', '[']) {
+            return text(with_note(data, note));
+        }
+        json!({"ok": true, "tool": ran, "data": data})
+    };
+    if !note.is_empty() {
+        payload["tool_note"] = json!(note);
+    }
+    text(tool_json(&payload, pretty))
+}
+
+pub async fn ducky_call_tool(args: Value, who: Value) -> Value {
+    let pretty = arg_bool(&args, "pretty");
+    let mut tool_name = arg_str(&args, "name").trim().to_string();
+    let mut arguments = args.get("arguments").cloned().unwrap_or(Value::Null);
+    let tools = gather().await;
+    let catalog = tools.catalog();
+    let mode = mode_of(&who).await;
+    if mode != "agent" {
+        let asked = json!({"name": args.get("name").cloned().unwrap_or(Value::Null), "arguments": arguments});
+        let reason = mode_tool_block_reason(&mode, CALL, &asked, &catalog, false);
+        if !reason.is_empty() {
+            return text(tool_json(&json!({"ok": false, "tool": arg_str(&args, "name"), "error": reason}), pretty));
+        }
+    }
+    // A call wrapped twice (ducky_call_tool → ducky_call_tool → the tool) means the inner
+    // tool; models also spell it {"tool": …, "args": …}.
+    for _ in 0..3 {
+        let inner = if arguments.is_object() { arguments.clone() } else { json!({}) };
+        let inner_name = first_str(&inner, &["name", "tool", "tool_name"]).trim().to_string();
+        if tool_name != CALL || inner_name.is_empty() {
+            break;
+        }
+        tool_name = inner_name;
+        arguments = ["arguments", "args", "input"].iter().find_map(|k| inner.get(*k).cloned()).unwrap_or(Value::Null);
+    }
+    if tool_name.is_empty() {
+        return error(CALL, "name must not be empty");
+    }
+    let a = if arguments.is_object() { arguments } else { json!({}) };
+    if tool_name == "ducky_find_tools" {
+        return match (int_or(&a, "limit", 20), int_or(&a, "offset", 0)) {
+            (Ok(limit), Ok(offset)) => ducky_get_tools(json!({"pattern": first_str(&a, &["query", "pattern"]), "limit": limit, "offset": offset, "pretty": pretty}), who).await,
+            (Err(why), _) | (_, Err(why)) => error(CALL, why),
+        };
+    }
+    let tool_name = HIDDEN_ALIASES.iter().find(|(old, _)| *old == tool_name).map_or(tool_name.clone(), |(_, new)| new.to_string());
+    if tool_name == GET {
+        // Agents reach for ducky_call_tool out of habit: answer it.
+        return match (int_or(&a, "limit", 10), int_or(&a, "offset", 0)) {
+            (Ok(limit), Ok(offset)) => {
+                let asked = json!({
+                    "name": arg_str(&a, "name"), "pattern": first_str(&a, &["pattern", "query"]), "limit": limit, "offset": offset,
+                    "diagnostics": a.get("diagnostics").is_some_and(truthy), "server_id": arg_str(&a, "server_id"), "pretty": pretty,
+                });
+                ducky_get_tools(asked, who).await
+            }
+            (Err(why), _) | (_, Err(why)) => error(CALL, why),
+        };
+    }
+    if tool_name == CALL {
+        return error(CALL, TWICE);
+    }
+    if EXCLUDED_TOOLS.contains(&tool_name.as_str()) {
+        return error(CALL, format!("tool excluded: {tool_name}"));
+    }
+    let ran = if tools.homes.contains_key(&tool_name) { tool_name.clone() } else { resolve_invented_tool_name(&tool_name, &catalog).unwrap_or_else(|| tool_name.clone()) };
+    // A guessed name that ran as the tool it meant: say so, or the model guesses again.
+    let note = if ran != tool_name && !tool_name.starts_with("mcp") { format!("{tool_name} is not a tool: this ran {ran}. Use that name.") } else { String::new() };
+    let Some(home) = tools.homes.get(&ran).cloned() else {
+        let cleaned: Vec<String> = words(&ran).into_iter().filter(|w| w != "mcp" && w != "ducky").collect();
+        let query = if cleaned.is_empty() { ran.clone() } else { cleaned.join(" ") };
+        let closest = close(&tools, &catalog, &query, 3);
+        let mut payload = json!({"ok": false, "tool": ran, "error": format!("Unknown tool: {ran}"), "hint": "", "fail": "not_found"});
+        if !closest.is_empty() {
+            payload["hint"] = json!(format!("No tool has that name. Closest: {}. Call one of them, or search with ducky_get_tools(pattern=...) in plain words.", closest.join(", ")));
+            payload["close_matches"] = json!(closest);
+        }
+        return text(tool_json(&payload, pretty));
+    };
+    let work: Option<Called> = match home {
+        Home::Builtin => crate::tools::run(&ran, &a, &who),
+        Home::Plugin => Some(Box::pin(plugin_call(ran.clone(), a.clone())) as Called),
+        Home::Nested { server, url, tool } => Some(Box::pin(nested_call(server, url, tool, a.clone())) as Called),
+    };
+    let Some(work) = work else { return shaped(python_call(&ran, &a, &who).await, &ran, &note, pretty).await };
+    let api = crate::bridge::island_host::app();
+    if let Some(api) = api {
+        // The mode was judged above, against this tool.
+        if let Some(why) = gates::before_with(api, &ran, &who, |_| String::new()).await {
+            return text(tool_json(&json!({"ok": false, "tool": ran, "error": why, "hint": ""}), pretty));
+        }
+    }
+    let started = Instant::now();
+    let result = work.await;
+    if let Some(api) = api {
+        gates::after(api, &ran, &a, &who, &result, started, false).await;
+    }
+    shaped(result, &ran, &note, pretty).await
+}
+
+/// Register: `ducky_get_tools` and `ducky_call_tool`.
+pub fn tools() -> HashMap<&'static str, Run> {
+    HashMap::from([(GET, (|args, who| Box::pin(ducky_get_tools(args, who))) as Run), (CALL, |args, who| Box::pin(ducky_call_tool(args, who)))])
+}
+
+/// Test route body: `{"servers"?: {id: block}}` replaces the nested servers first.
+pub async fn probe(body: &Value) -> Value {
+    if let Some(servers) = body["servers"].as_object() {
+        if let Ok(store) = crate::tools::core::REPOS.store().await {
+            let _ = crate::store::misc::mcp_servers_replace(store, servers.clone()).await;
+        }
+        LISTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    let args = body.get("args").cloned().unwrap_or(json!({}));
+    let who = body.get("identity").cloned().unwrap_or(json!({}));
+    match body["name"].as_str() {
+        Some(GET) => ducky_get_tools(args, who).await,
+        Some(CALL) => ducky_call_tool(args, who).await,
+        _ => json!({"error": "not a dispatcher tool"}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog_of(names: &[&str]) -> (Tools, Catalog) {
+        let mut tools = Tools::default();
+        for name in names {
+            tools.add(json!({"name": name, "description": format!("does {name}")}), Home::Builtin);
+        }
+        let catalog = tools.catalog();
+        (tools, catalog)
+    }
+
+    #[test]
+    fn names_rank_before_words_anywhere_and_excluded_tools_never_list() {
+        let (tools, catalog) = catalog_of(&["workspace_read_file", "workspace_find", "file_outline", "shutdown"]);
+        assert!(!tools.homes.contains_key("shutdown"));
+        assert_eq!(ranked(&tools, &catalog, "workspace_read_file")[0], "workspace_read_file");
+        assert_eq!(ranked(&tools, &catalog, "file"), vec!["file_outline", "workspace_read_file"]);
+        assert_eq!(ranked(&tools, &catalog, "does find"), vec!["workspace_find"]);
+        assert!(ranked(&tools, &catalog, "nothing").is_empty());
+    }
+
+    #[test]
+    fn a_miss_gets_the_names_sharing_most_words() {
+        let (tools, catalog) = catalog_of(&["project_memory_get", "project_memory_list", "web_fetch"]);
+        assert_eq!(close(&tools, &catalog, "ducky memory get thing", 3), vec!["project_memory_get", "project_memory_list"]);
+    }
+
+    #[test]
+    fn ask_mode_discovery_says_whether_a_tool_may_run() {
+        let (_, catalog) = catalog_of(&["workspace_read_file", "workspace_write_file"]);
+        assert!(mode_discovery("agent", "workspace_write_file", &catalog).is_empty());
+        let read = mode_discovery("ask", "workspace_read_file", &catalog);
+        assert_eq!(read["allowed"], true);
+        assert_eq!(read["mode_reason"], "Allowed in Ask mode; dispatcher targets are checked at execution.");
+        let write = mode_discovery("plan", "workspace_write_file", &catalog);
+        assert_eq!(write["allowed"], false);
+        assert_eq!(write["hint"], "blocked in Plan mode: tool is not a verified read operation");
+    }
+
+    #[test]
+    fn a_catalog_row_has_every_discovery_field() {
+        let row = catalog_row(&json!({"name": "x", "_meta": {"ducky_availability": {"state": "unavailable", "reason": "off"}}}));
+        assert_eq!(row["inputSchema"], json!({"type": "object", "properties": {}}));
+        assert_eq!((row["connection_state"].clone(), row["reason"].clone()), (json!("unavailable"), json!("off")));
+        let keys: Vec<&String> = row.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["name", "description", "inputSchema", "annotations", "aliases", "provider", "connection_state", "reason", "source_revision", "_meta"]);
+    }
+
+    #[test]
+    fn a_tool_note_joins_a_json_object_only() {
+        assert_eq!(with_note("{\"a\":1}".into(), "n"), "{\"a\":1,\"tool_note\":\"n\"}");
+        assert_eq!(with_note("[1]".into(), "n"), "[1]");
+        assert_eq!(with_note("{\"a\":1}".into(), ""), "{\"a\":1}");
+    }
+}
