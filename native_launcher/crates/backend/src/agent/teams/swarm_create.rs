@@ -27,7 +27,7 @@ use crate::agent::plans::team::chat;
 use crate::agent::turn::agents;
 use crate::api::Api;
 use crate::files::lanes::{self, Env};
-use crate::store::pyjson::{pystr, repr, truthy};
+use crate::store::pyjson::{dumps_ascii, pystr, repr, truthy};
 use crate::tools::core::arg_bool;
 
 const REPLY_MAX_CHARS: usize = 8_000;
@@ -1046,6 +1046,59 @@ fn reply_for(out: Value, full: bool) -> Value {
     compact_reply(&out)
 }
 
+// --------------------------------------------------------------------------- the suggestion
+
+static SUGGEST_FILES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^\s*(?:\*\*)?files(?:\*\*)?\s*:(?:\*\*)?\s*(.+)$").expect("files"));
+static COMMA_SEMI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[,;]").expect("commas"));
+
+fn leaves(node: &Value) -> Vec<&Value> {
+    let below = kids(node);
+    if below.is_empty() { vec![node] } else { below.into_iter().flat_map(leaves).collect() }
+}
+
+/// `_files`: a node's Files line, split on commas and semicolons, sorted.
+fn listed_files(node: &Value) -> BTreeSet<String> {
+    let body = s(&node["body_markdown"]);
+    let Some(found) = SUGGEST_FILES.captures(&body) else { return BTreeSet::new() };
+    COMMA_SEMI.split(&found[1]).map(|p| p.trim_matches([' ', '`', '.']).to_string()).filter(|p| !p.is_empty()).collect()
+}
+
+/// `ducky_swarm.suggest_swarm`: the `swarm_suggestion` a plan tool adds for a plan with 3+
+/// sections or 10+ steps whose sections' Files lists don't overlap: `{agents, jobs, routes,
+/// ask, call}` (`call` is the `ducky_swarm_create(...)` line to run). None for a small or
+/// overlapping plan; it never refuses.
+pub fn suggest_swarm(plan: &Value) -> Option<Value> {
+    let nodes: Vec<&Value> = plan["nodes"].as_array().into_iter().flatten().filter(|n| n.is_object()).collect();
+    let sections: Vec<&Value> = nodes.iter().copied().filter(|n| truthy(&n["children"])).collect();
+    let steps: usize = nodes.iter().map(|n| leaves(n).len()).sum();
+    if sections.is_empty() || (sections.len() < 3 && steps < 10) {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    for sec in &sections {
+        let files = listed_files(sec);
+        if files.iter().any(|f| seen.contains(f)) {
+            return None;
+        }
+        seen.extend(files);
+    }
+    let (mut names, mut routes, mut calls) = (vec![], vec![], vec![]);
+    for sec in &sections {
+        let name = s(&sec["content"]).trim().to_string();
+        let routed = route(&format!("{name}: {}", s(&sec["body_markdown"])), "", None, None, "");
+        let steps: Vec<String> = leaves(sec).iter().map(|x| s(&x["content"])).collect();
+        calls.push(json!({"name": name, "kind": routed["kind"], "steps": steps, "paths": listed_files(sec)}));
+        routes.push(json!({"job": name, "profile": routed["profile_id"], "model": routed["model"]}));
+        names.push(json!(name));
+    }
+    let goal = Some(s(&plan["title"]).trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Plan".into());
+    Some(json!({
+        "agents": names.len(), "jobs": names, "routes": routes,
+        "ask": format!("Run this as a swarm of {}?", names.len()),
+        "call": format!("ducky_swarm_create(goal={}, jobs={})", dumps_ascii(&json!(goal)), dumps_ascii(&json!(calls))),
+    }))
+}
+
 // --------------------------------------------------------------------------- from a goal
 
 /// `normalize_jobs`: the jobs with their route (kind, profile, suggested model) filled in.
@@ -1156,6 +1209,19 @@ mod tests {
             {"id": "c", "content": "C", "body_markdown": "Files: docs/readme.md", "children": [
                 {"id": "c1", "content": "three", "body_markdown": ""}]},
         ]})
+    }
+
+    #[test]
+    fn a_big_plan_with_its_own_files_per_section_is_suggested_as_a_swarm() {
+        let sec = |name: &str, files: &str| json!({"content": name, "body_markdown": format!("Files: {files}"), "children": [{"content": "go"}]});
+        let plan = json!({"title": "Shop", "nodes": [sec("Verse: combat", "`Content/Verse/**`"), sec("UI: HUD", "Content/UI/**"), sec("Tester", "tests/**")]});
+        let out = suggest_swarm(&plan).expect("a suggestion");
+        assert_eq!((out["agents"].clone(), out["ask"].clone()), (json!(3), json!("Run this as a swarm of 3?")));
+        assert_eq!(out["routes"][0]["profile"], "verse-coder");
+        assert!(s(&out["call"]).starts_with(r#"ducky_swarm_create(goal="Shop", jobs=[{"name": "Verse: combat", "kind": "verse""#), "{}", out["call"]);
+        let overlap = json!({"nodes": [sec("A", "src/**"), sec("B", "src/**"), sec("C", "docs/**")]});
+        assert!(suggest_swarm(&overlap).is_none());
+        assert!(suggest_swarm(&json!({"nodes": [sec("A", "a"), sec("B", "b")]})).is_none(), "2 sections and 2 steps is small");
     }
 
     #[test]

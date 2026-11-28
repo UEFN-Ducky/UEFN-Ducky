@@ -209,6 +209,63 @@ def test_the_finish_card_counts_a_seats_commits_and_open_files(team, rust_store,
     assert ours[1]["totals"] == {"seats": 1, "commits": 1, "uncommitted": 1}, ours
 
 
+def _section(name: str, files: str, steps: int = 1) -> dict:
+    return {"id": name, "content": name, "body_markdown": f"Why.\n**Files:** {files}",
+            "children": [{"id": f"{name}{i}", "content": f"{name} step {i}"} for i in range(steps)]}
+
+
+_SUGGEST_PLANS = [
+    {"title": "Shop island", "nodes": [
+        _section("Verse: combat", "`Content/Verse/Combat/**`"), _section("UI: shop HUD", "Content/UI/**; Content/UI/x.uasset"),
+        _section("Modeling: props", "Content/Meshes/**"), _section("Tester: playtest", "tests/**")]},
+    {"title": " ", "nodes": [_section("Docs", "docs/**", steps=6), _section("API — café", "api/**", steps=5)]},
+    {"nodes": [{"id": str(i), "content": f"s{i}"} for i in range(4)]},
+    {"nodes": [_section("A", "src/**"), _section("B", "src/**"), _section("C", "docs/**")]},
+    {"nodes": [_section("A", "a/**"), _section("B", "b/**")]},
+    {},
+]
+
+
+@pytest.mark.parametrize("plan", _SUGGEST_PLANS, ids=[str(i) for i in range(len(_SUGGEST_PLANS))])
+def test_the_swarm_suggestion_is_pythons(rust_store, plan) -> None:
+    from backend.tools.panel.ducky_swarm import suggest_swarm
+
+    status, ours = rust_store.request("/__rs/agent/teams/suggest", {"plan": plan})
+    assert status == 200, ours
+    assert ours == suggest_swarm(json.loads(json.dumps(plan))), ours
+
+
+def test_a_members_question_card_names_its_hubs_while_its_group_turn_runs(rust_store) -> None:
+    """``panel_ui.ducky_ask_user``'s hub fields: only while the member is registered, and only
+    the parts it has (no answer is made up here: the card itself is the broker's)."""
+    from frontend.ui_web import group_orchestrator as go
+
+    def python_card(conv_id: str) -> dict:
+        payload: dict = {"questions": [{"id": "q"}], "conv_id": conv_id}
+        hub = go.lookup_member_hub(conv_id)
+        if hub:
+            group_ids, author = hub
+            if group_ids:
+                payload["group_ids"] = group_ids
+            if author:
+                payload["author"] = author
+        return payload
+
+    author = {"name": "Seat", "member_conv_id": "m1", "group_path": ["Kit"]}
+    for member, ids, badge in (("m1", [" hub ", "", "inner"], author), ("m2", [], {})):
+        go.register_member_hub(member, ids, badge)
+        try:
+            theirs = python_card(member)
+        finally:
+            go.unregister_member_hub(member)
+        status, ours = rust_store.request("/__rs/agent/teams/hub", {
+            "register": {"member_id": member, "group_ids": ids, "author": badge}, "unregister": True,
+            "conv_id": member, "payload": {"questions": [{"id": "q"}], "conv_id": member}})
+        assert status == 200 and ours == theirs, f"rust {ours} != python {theirs}"
+    status, ours = rust_store.request("/__rs/agent/teams/hub", {"conv_id": "m1", "payload": {"conv_id": "m1"}})
+    assert ours == python_card("m1") == {"conv_id": "m1"}, "a member in no group turn adds nothing"
+
+
 def test_the_refusals_are_pythons_words(team, rust_store) -> None:
     from backend.tools.panel import ducky_panel
 

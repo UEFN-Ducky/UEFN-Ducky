@@ -6,6 +6,7 @@
 
 pub mod broker;
 pub mod groups;
+pub mod hubs;
 pub mod keep;
 pub mod orchestrator;
 pub mod seats;
@@ -43,9 +44,11 @@ pub fn methods() -> HashMap<&'static str, Method> {
     }
 }
 
-/// The parity probes, only under the tests: the keeper (`/__rs/agent/teams/keep`) and the
-/// team tools (`/__rs/agent/teams/tool`, `{name, args, identity}` → the `CallToolResult`);
-/// the team methods are checked through `/__panel_api`.
+/// The parity probes, only under the tests: the keeper (`/__rs/agent/teams/keep`), the
+/// team tools (`/__rs/agent/teams/tool`, `{name, args, identity}` → the `CallToolResult`),
+/// `suggest_swarm` (`/__rs/agent/teams/suggest`, `{plan}` → the suggestion or null) and the
+/// member card ([`hubs::probe`], `/__rs/agent/teams/hub`); the team methods are checked
+/// through `/__panel_api`.
 pub fn routes(api: Arc<Api>) -> Router {
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
         return Router::new();
@@ -63,7 +66,13 @@ pub fn routes(api: Arc<Api>) -> Router {
             None => json!({"error": format!("{name} is not a Rust team tool")}),
         })
     };
-    Router::new().route("/__rs/agent/teams/keep", axum::routing::post(probe)).route("/__rs/agent/teams/tool", axum::routing::post(tool))
+    let suggest = |axum::Json(body): axum::Json<Value>| async move { axum::Json(swarm_create::suggest_swarm(&body["plan"]).unwrap_or(Value::Null)) };
+    let hub = |axum::Json(body): axum::Json<Value>| async move { axum::Json(hubs::probe(&body)) };
+    Router::new()
+        .route("/__rs/agent/teams/keep", axum::routing::post(probe))
+        .route("/__rs/agent/teams/tool", axum::routing::post(tool))
+        .route("/__rs/agent/teams/suggest", axum::routing::post(suggest))
+        .route("/__rs/agent/teams/hub", axum::routing::post(hub))
 }
 
 fn text(v: Option<&Value>) -> String {
