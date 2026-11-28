@@ -1,8 +1,6 @@
 //! `changeset_list`, `changeset_contents` and `changeset_archive` (`changesets.py`): the
 //! change journal R3's pipeline keeps, read through its [`Ledger`].
-//!
-//! ponytail: `changeset_revert` and `changeset_export` stay Python's (the Rust ledger has
-//! no export and leaves editor entries to the editor bridge). `tools::run` passes those through.
+//! `changeset_revert` and `changeset_export` are `files::tools`'.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

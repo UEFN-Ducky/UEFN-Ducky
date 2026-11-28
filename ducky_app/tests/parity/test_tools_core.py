@@ -448,9 +448,12 @@ def test_token_audit_of_a_project_with_no_logs(project, rust_store, args) -> Non
     same(rust_store, project, "ducky_token_audit", {"project": str(project / "no-logs-7c1f3"), **args})
 
 
-def test_changeset_revert_and_export_pass_through(project, rust_store) -> None:
-    for name in ("changeset_revert", "changeset_export"):
-        assert _as(rust_store, project, name, {"run_id": "r"}) == {"error": f"{name} is not a Rust tool"}
+def test_the_other_seats_tools_join_the_rust_list(rust_store) -> None:
+    status, reply = rust_store.request("/__rs/tools/list")
+    assert status == 200
+    names = {row["name"] for row in reply["tools"]}
+    assert {"workspace_move_file", "workspace_delete_file", "changeset_revert", "changeset_export", "skill_read_subskill"} <= names
+    assert any(n.startswith("sandbox_") for n in names) and any(n.startswith("ducky_terminal_") for n in names)
 
 
 def test_a_write_leaves_a_restore_point_and_an_attributed_version(project, rust_store) -> None:

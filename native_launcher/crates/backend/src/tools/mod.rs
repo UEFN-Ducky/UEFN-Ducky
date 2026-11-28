@@ -39,7 +39,7 @@ pub static CONTRACT: LazyLock<Map<String, Value>> = LazyLock::new(|| {
 
 /// The tools that run here: a tool joins once its parity test passes on Rust.
 pub fn table() -> HashMap<&'static str, Run> {
-    HashMap::from([
+    let mut table = HashMap::from([
         ("workspace_read_file", (|args, who| Box::pin(core::read::workspace_read_file(args, who))) as Run),
         ("workspace_read_files", |args, who| Box::pin(core::read::workspace_read_files(args, who))),
         ("workspace_git", |args, who| Box::pin(core::git::workspace_git(args, who))),
@@ -67,7 +67,21 @@ pub fn table() -> HashMap<&'static str, Run> {
         ("code_list_errors", |args, who| Box::pin(core::code::code_list_errors(args, who))),
         ("code_open_file", |args, who| Box::pin(core::code::code_open_file(args, who))),
         ("ducky_token_audit", |args, who| Box::pin(core::token_audit::ducky_token_audit(args, who))),
-    ])
+    ]);
+    // workspace_move_file, workspace_delete_file, changeset_revert, changeset_export.
+    table.extend(crate::files::tools::tools());
+    // sandbox_*.
+    table.extend(crate::sandbox::tools::tools());
+    // Skills, project memory and the Verse digests.
+    table.extend(crate::skills::tools());
+    // ducky_terminal_*.
+    table.extend(crate::terminals::tools::tools());
+    // Joined once Integration declares their modules in lib.rs:
+    //   web tools:                       table.extend(crate::tools_web::table());
+    //   UEFN, world, VFX, listener tools: table.extend(crate::tools_uefn::table());
+    //   window, popup, clipboard tools:   table.extend(crate::tools_window::table());
+    //   plugin and store tools:           table.extend(crate::plugins::tools());
+    table
 }
 
 static TABLE: LazyLock<HashMap<&'static str, Run>> = LazyLock::new(table);
@@ -90,7 +104,12 @@ pub fn catalog() -> Vec<Value> {
 /// One call of a tool that runs here; `None` passes it through.
 pub fn run(name: &str, args: &Value, identity: &Value) -> Option<Called> {
     let args = if args.is_object() { args.clone() } else { json!({}) };
-    if !core::self_care::runs_here(name) || !core::window::runs_here(name) || !core::code::runs_here(name) {
+    let here = core::self_care::runs_here(name)
+        && core::window::runs_here(name)
+        && core::code::runs_here(name)
+        && crate::skills::tools::runs_here(name, &args)
+        && crate::terminals::tools::runs_here(name, &args);
+    if !here {
         return None;
     }
     TABLE.get(name).map(|run| run(args, identity.clone()))
