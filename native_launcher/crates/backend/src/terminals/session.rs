@@ -182,6 +182,27 @@ impl Session {
         self.state().run_tag.clone()
     }
 
+    /// A line of Ducky's own in the terminal's output (not typed into the shell).
+    pub fn note(&self, line: &str) {
+        self.keep(&format!("\r\n{line}\r\n"));
+    }
+
+    /// End what a timed-out agent command left running under this shell (the shell stays);
+    /// what that was, by name, "" when nothing was left. Call from `spawn_blocking`, right
+    /// after the timeout: everything under the shell then is the command's.
+    pub fn stop_left_running(&self) -> String {
+        let procs = crate::proc::table();
+        let shell = i64::from(self.pid);
+        let mut names = std::collections::BTreeSet::new();
+        for kid in procs.values().filter(|proc| proc.ppid == shell && proc.pid != shell) {
+            let under: Vec<String> = crate::proc::tree(&procs, kid.pid).iter().filter_map(|pid| procs.get(pid)).map(|proc| proc.name.clone()).collect();
+            if crate::proc::terminate_tree(kid.pid, &kid.name) {
+                names.extend(under.into_iter().filter(|name| !name.is_empty()));
+            }
+        }
+        names.into_iter().collect::<Vec<_>>().join(", ")
+    }
+
     pub async fn write(&self, data: &str) -> Result<(), String> {
         let mut stdin = self.stdin.lock().await;
         let pipe = stdin.as_mut().ok_or("the terminal's shell has ended")?;

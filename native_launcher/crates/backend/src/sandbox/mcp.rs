@@ -1,0 +1,304 @@
+//! Talk to an MCP server a sandbox runs (`backend/sandbox/mcp_client.py`): start one (a stdio
+//! command inside the sandbox) or reach one on a port the sandbox owns, then call tools in
+//! one session. Pictures a tool sends back are saved in the chat.
+//!
+//! ponytail: a bare JSON-RPC client (initialize, tools/list, tools/call); requests the server
+//! sends back (sampling, roots) go unanswered. Add them when a sandbox server needs them.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use reqwest::Url;
+use serde_json::{json, Map, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+
+use super::{capture, paths};
+use crate::api::Api;
+
+const TEXT_MAX: usize = 30_000;
+const TOOL_LIST_MAX: usize = 400;
+const MAX_CALLS: usize = 40;
+const PROTOCOL: &str = "2025-06-18";
+
+enum Link {
+    Stdio { _child: Child, stdin: ChildStdin, lines: Lines<BufReader<ChildStdout>> },
+    Http { client: reqwest::Client, url: String, session: Option<String> },
+}
+
+struct Session {
+    link: Link,
+    next_id: i64,
+}
+
+impl Session {
+    async fn send(&mut self, message: &Value) -> Result<Option<String>, String> {
+        match &mut self.link {
+            Link::Stdio { stdin, .. } => {
+                let mut line = message.to_string();
+                line.push('\n');
+                stdin.write_all(line.as_bytes()).await.map_err(|error| format!("BrokenPipeError: {error}"))?;
+                stdin.flush().await.map_err(|error| format!("BrokenPipeError: {error}"))?;
+                Ok(None)
+            }
+            Link::Http { client, url, session } => {
+                let mut request = client.post(url.as_str()).header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream");
+                if let Some(id) = session {
+                    request = request.header("Mcp-Session-Id", id.as_str()).header("MCP-Protocol-Version", PROTOCOL);
+                }
+                let response = request.body(message.to_string()).send().await.map_err(|error| format!("ConnectError: {error}"))?;
+                if let Some(id) = response.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+                    *session = Some(id.to_string());
+                }
+                let status = response.status().as_u16();
+                if status >= 400 {
+                    return Err(format!("HTTPStatusError: HTTP {status}"));
+                }
+                let ctype = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                let body = response.text().await.map_err(|error| format!("ReadError: {error}"))?;
+                Ok(Some(if ctype.contains("event-stream") { sse_data(&body).join("\n") } else { body }))
+            }
+        }
+    }
+
+    /// One request and its answer's `result` (an error answer is the error's message).
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let body = self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
+        match body {
+            Some(body) => body.lines().chain(std::iter::once(body.as_str())).find_map(|line| answer_to(line, id)).unwrap_or_else(|| Err("McpError: no answer".into())),
+            None => {
+                let Link::Stdio { lines, .. } = &mut self.link else { unreachable!() };
+                loop {
+                    match lines.next_line().await {
+                        Ok(Some(line)) => {
+                            if let Some(answer) = answer_to(&line, id) {
+                                return answer;
+                            }
+                        }
+                        Ok(None) | Err(_) => return Err("McpError: Connection closed".into()),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn notify(&mut self, method: &str) -> Result<(), String> {
+        self.send(&json!({"jsonrpc": "2.0", "method": method})).await.map(drop)
+    }
+}
+
+/// The `data:` payloads of a text/event-stream body.
+fn sse_data(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in body.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            if !current.is_empty() {
+                out.push(current.join("\n"));
+                current.clear();
+            }
+        } else if let Some(data) = line.strip_prefix("data:") {
+            current.push(data.strip_prefix(' ').unwrap_or(data));
+        }
+    }
+    out
+}
+
+/// The answer to request `id` when `line` is one.
+fn answer_to(line: &str, id: i64) -> Option<Result<Value, String>> {
+    let message: Value = serde_json::from_str(line.trim()).ok()?;
+    if message["id"].as_i64() != Some(id) || message.get("method").is_some() {
+        return None;
+    }
+    if let Some(error) = message.get("error") {
+        return Some(Err(format!("McpError: {}", error["message"].as_str().map_or_else(|| error.to_string(), str::to_string))));
+    }
+    Some(Ok(message.get("result").cloned().unwrap_or(Value::Null)))
+}
+
+/// A tools/call result as the agent reads it; `save` keeps a picture and gives its path.
+fn content(result: &Value, mut save: impl FnMut(&[u8]) -> Option<String>) -> Map<String, Value> {
+    let (mut texts, mut pictures) = (Vec::new(), Vec::new());
+    for block in result["content"].as_array().into_iter().flatten() {
+        match block["type"].as_str() {
+            Some("text") => texts.push(crate::store::pyjson::pystr(&block["text"])),
+            Some("image") => {
+                let raw = base64::engine::general_purpose::STANDARD.decode(block["data"].as_str().unwrap_or_default()).ok();
+                if let Some(path) = raw.and_then(|raw| save(&raw)) {
+                    pictures.push(path);
+                }
+            }
+            _ => {}
+        }
+    }
+    let text = texts.join("\n");
+    let mut parsed: Option<Value> = serde_json::from_str(&text).ok();
+    if let Some(Value::String(inner)) = parsed.as_ref().and_then(|p| p.get("result")).cloned() {
+        parsed = serde_json::from_str(&inner).ok();
+    }
+    let mut out = Map::from_iter([("is_error".to_string(), json!(crate::store::pyjson::truthy(&result["isError"])))]);
+    match parsed {
+        Some(parsed) if !parsed.is_null() => out.insert("json".into(), parsed),
+        _ => out.insert("text".into(), json!(text.chars().take(TEXT_MAX).collect::<String>())),
+    };
+    if !pictures.is_empty() {
+        out.insert("pictures".into(), json!(pictures));
+    }
+    out
+}
+
+async fn run_session(api: &Arc<Api>, conv_id: &str, mut session: Session, calls: &[Map<String, Value>], list_tools: bool, timeout: Duration) -> Result<Value, String> {
+    let init = json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "ducky-sandbox", "version": "1"}});
+    tokio::time::timeout(timeout, session.request("initialize", init)).await.map_err(|_| "TimeoutError: initialize".to_string())??;
+    session.notify("notifications/initialized").await?;
+    let mut out = json!({"ok": true, "results": []});
+    if list_tools {
+        let listed = tokio::time::timeout(timeout, session.request("tools/list", json!({}))).await.map_err(|_| "TimeoutError: tools/list".to_string())??;
+        let names: Vec<String> = listed["tools"].as_array().into_iter().flatten().map(|tool| crate::store::pyjson::pystr(&tool["name"])).collect();
+        out["tool_count"] = json!(names.len());
+        out["tools"] = json!(names.into_iter().take(TOOL_LIST_MAX).collect::<Vec<_>>());
+    }
+    let mut results = Vec::new();
+    for call in calls {
+        let name = [call.get("tool"), call.get("name")].into_iter().flatten().find(|v| crate::store::pyjson::truthy(v)).map(crate::store::pyjson::pystr).unwrap_or_default();
+        let arguments = call.get("arguments").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+        let answered = tokio::time::timeout(timeout, session.request("tools/call", json!({"name": name, "arguments": arguments}))).await;
+        let mut row = Map::from_iter([("tool".to_string(), json!(name))]);
+        match answered {
+            Ok(Ok(result)) => {
+                let mut saved = Vec::new();
+                let mut parts = content(&result, |raw| {
+                    saved.push(raw.to_vec());
+                    Some(String::new())
+                });
+                // Pictures are written after the parse: saving is async.
+                let mut paths_saved = Vec::new();
+                for raw in saved {
+                    let got = capture::save_png(api, conv_id, "sandbox_mcp", raw).await;
+                    if got["ok"] == true {
+                        paths_saved.push(got["path"].clone());
+                    }
+                }
+                parts.remove("pictures");
+                if !paths_saved.is_empty() {
+                    parts.insert("pictures".into(), Value::Array(paths_saved));
+                }
+                row.extend(parts);
+            }
+            Ok(Err(error)) => {
+                row.insert("is_error".into(), json!(true));
+                row.insert("error".into(), json!(error));
+            }
+            Err(_) => {
+                row.insert("is_error".into(), json!(true));
+                row.insert("error".into(), json!("TimeoutError: "));
+            }
+        }
+        results.push(Value::Object(row));
+    }
+    out["results"] = Value::Array(results);
+    Ok(out)
+}
+
+/// Where a stdio server may start, or why it may not.
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn stdio_target(sandbox: &Path, conv_id: &str, command: &str, cwd: &str) -> Result<(PathBuf, PathBuf), String> {
+    let mut exe = PathBuf::from(command);
+    if !exe.is_absolute() {
+        exe = sandbox.join("work").join(exe);
+    }
+    if !exe.exists() || !paths::is_sandbox_path(&exe, conv_id) {
+        return Err(format!("command must be a program inside this chat's sandbox: {}", exe.to_string_lossy()));
+    }
+    let workdir = if cwd.is_empty() { exe.parent().map(Path::to_path_buf).unwrap_or_default() } else { PathBuf::from(cwd) };
+    if !paths::is_sandbox_path(&workdir, conv_id) {
+        return Err("cwd must be inside this chat's sandbox.".into());
+    }
+    Ok((exe, workdir))
+}
+
+/// `mcp_client.call`. `owned` = the ports this chat's sandbox programs use.
+#[allow(clippy::too_many_arguments)]
+pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String>, url: &str, calls: Vec<Value>, list_tools: bool, env: Map<String, Value>, cwd: &str, timeout_s: f64, owned: &[i64]) -> Value {
+    let fail = |error: &str| json!({"ok": false, "error": error});
+    let cid = conv_id.to_string();
+    let sandbox = match tokio::task::spawn_blocking(move || paths::sandbox_dir(&cid, true)).await {
+        Ok(Ok(dir)) => dir,
+        Ok(Err(error)) => return fail(&error),
+        Err(error) => return fail(&error.to_string()),
+    };
+    let timeout = Duration::from_secs_f64(timeout_s.max(5.0));
+    let session = if !url.is_empty() {
+        let parsed = Url::parse(url).ok();
+        let host_ok = parsed.as_ref().and_then(Url::host_str).is_some_and(|host| host == "127.0.0.1" || host == "localhost");
+        let port = parsed.as_ref().and_then(Url::port_or_known_default).map_or(0, i64::from);
+        if !host_ok || !owned.contains(&port) {
+            return fail("url must be an MCP server on a port this chat's sandbox programs use.");
+        }
+        let Ok(client) = reqwest::Client::builder().no_proxy().timeout(timeout).build() else { return fail("no HTTP client") };
+        Session { link: Link::Http { client, url: url.to_string(), session: None }, next_id: 0 }
+    } else {
+        if command.is_empty() {
+            return fail("Pass command (a program in the sandbox) or url.");
+        }
+        let (box_dir, cid, cmd, dir) = (sandbox.clone(), conv_id.to_string(), command.to_string(), cwd.to_string());
+        let target = tokio::task::spawn_blocking(move || stdio_target(&box_dir, &cid, &cmd, &dir).map(|(exe, workdir)| (exe, workdir, paths::sandbox_env(&box_dir, &env)))).await;
+        let (exe, workdir, run_env) = match target {
+            Ok(Ok(found)) => found,
+            Ok(Err(error)) => return fail(&error),
+            Err(error) => return fail(&error.to_string()),
+        };
+        let mut start = tokio::process::Command::new(&exe);
+        start.args(&args).current_dir(&workdir).env_clear().envs(&run_env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        #[cfg(windows)]
+        start.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = match start.spawn() {
+            Ok(child) => child,
+            Err(error) => return fail(&format!("MCP session failed: OSError: {error}")),
+        };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { return fail("MCP session failed: no pipes") };
+        Session { link: Link::Stdio { _child: child, stdin, lines: BufReader::new(stdout).lines() }, next_id: 0 }
+    };
+    let calls: Vec<Map<String, Value>> = calls.into_iter().filter_map(|c| c.as_object().cloned()).take(MAX_CALLS).collect();
+    let whole = Duration::from_secs_f64((timeout_s * (calls.len() as f64 + 2.0)).max(10.0));
+    let out = match tokio::time::timeout(whole, run_session(api, conv_id, session, &calls, list_tools, timeout)).await {
+        Err(_) => return fail("The MCP server didn't finish in time."),
+        Ok(Ok(out)) => out,
+        Ok(Err(error)) => fail(&format!("MCP session failed: {error}")),
+    };
+    let tools: Vec<Value> = calls.iter().map(|c| c.get("tool").cloned().unwrap_or(Value::Null)).collect();
+    let fields = json!({"target": if url.is_empty() { command } else { url }, "tools": tools, "ok": out["ok"]});
+    let _ = tokio::task::spawn_blocking(move || paths::record(&sandbox, "mcp", fields)).await;
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_are_matched_by_id_and_errors_named() {
+        assert_eq!(answer_to(r#"{"jsonrpc":"2.0","id":2,"result":{"x":1}}"#, 2), Some(Ok(json!({"x": 1}))));
+        assert_eq!(answer_to(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, 2), None);
+        assert_eq!(answer_to(r#"{"jsonrpc":"2.0","method":"notifications/x"}"#, 2), None);
+        assert_eq!(answer_to(r#"{"id":2,"error":{"code":-1,"message":"nope"}}"#, 2), Some(Err("McpError: nope".into())));
+    }
+
+    #[test]
+    fn event_streams_give_their_data() {
+        assert_eq!(sse_data("event: message\ndata: {\"a\":1}\n\ndata: x\ndata: y\n"), vec!["{\"a\":1}".to_string(), "x\ny".into()]);
+    }
+
+    #[test]
+    fn tool_content_is_json_when_it_parses_and_text_otherwise() {
+        let wrapped = json!({"content": [{"type": "text", "text": "{\"result\": \"{\\\"n\\\": 3}\"}"}]});
+        assert_eq!(Value::Object(content(&wrapped, |_| None)), json!({"is_error": false, "json": {"n": 3}}));
+        let plain = json!({"isError": true, "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}, {"type": "image", "data": "AAAA"}]});
+        assert_eq!(Value::Object(content(&plain, |_| Some("p.png".into()))), json!({"is_error": true, "text": "a\nb", "pictures": ["p.png"]}));
+    }
+}

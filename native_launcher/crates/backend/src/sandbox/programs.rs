@@ -5,9 +5,10 @@
 //! The child is a std process so its output can be copied to the log on two plain threads;
 //! nothing ever waits on it blocking: liveness is `try_wait`, a stop polls it on tokio's clock.
 //!
-//! ponytail: no Job Object yet (windows-sys lacks `Win32_System_JobObjects` here), so the
-//! memory cap is not set and a stop ends the process tree it can see. Add the feature and
-//! a job per program when the cap matters.
+//! Windows: each program runs in its own Job Object, started suspended and resumed once it is
+//! in the job, so everything it starts is in it too: the job caps their memory together and
+//! ends them all with the program's stop (or with Ducky). Elsewhere it leads its own process
+//! group with an address-space limit (Linux: it also dies with Ducky).
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -33,7 +34,10 @@ pub struct Program {
     pub ports: Map<String, Value>,
     pub log: PathBuf,
     pub pid: u32,
+    pub memory_mb: i64,
     child: Mutex<Child>,
+    #[cfg(windows)]
+    job: Option<job::Job>,
 }
 
 fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -63,6 +67,10 @@ impl Program {
 
     /// End it and everything it started; its exit code.
     pub async fn stop(&self, timeout: Duration) -> Option<i64> {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
         let pid = i64::from(self.pid);
         let _ = tokio::task::spawn_blocking(move || {
             let name = crate::proc::table().get(&pid).map(|proc| proc.name.clone()).unwrap_or_default();
@@ -98,11 +106,30 @@ impl Program {
     }
 }
 
-/// Listening TCP ports by process.
-/// ponytail: no port table is read here yet (Python's psutil.net_connections); a program's
-/// ports are the ones the sandbox gave it. Read `GetExtendedTcpTable` when that falls short.
-pub fn listening() -> BTreeMap<i64, Vec<u16>> {
-    BTreeMap::new()
+/// Listening TCP ports by process (of `pids`; Windows gives every process's at no extra cost).
+/// Call from `spawn_blocking`.
+pub fn listening(pids: &[i64]) -> BTreeMap<i64, Vec<u16>> {
+    let mut out: BTreeMap<i64, Vec<u16>> = BTreeMap::new();
+    for (pid, port) in ports::listening(pids) {
+        let ports = out.entry(pid).or_default();
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    for ports in out.values_mut() {
+        ports.sort_unstable();
+    }
+    out
+}
+
+/// A launched program's memory cap: what was asked, never more than one job may hold.
+pub fn memory_cap(asked_mb: i64) -> i64 {
+    let (total, _) = crate::proc::memory();
+    let total_mb = i64::try_from(total / (1024 * 1024)).unwrap_or(i64::MAX);
+    if total_mb <= 0 {
+        return asked_mb.max(1);
+    }
+    asked_mb.min(crate::terminals::resource_guard::memory_cap_mb(total_mb)).max(1)
 }
 
 pub fn all() -> Vec<Arc<Program>> {
@@ -172,8 +199,10 @@ pub fn read_tail(log: &Path, max_chars: usize) -> String {
     crate::terminals::output::tail_chars(&text, max_chars).to_string()
 }
 
-/// Start `argv` in `cwd` with `env` (the whole environment), its output going to `log`.
-pub fn start(conv_id: &str, name: &str, argv: Vec<String>, cwd: &Path, env: &BTreeMap<String, String>, log: PathBuf, ports: Map<String, Value>) -> Result<Arc<Program>, String> {
+/// Start `argv` in `cwd` with `env` (the whole environment), its output going to `log`, its
+/// memory capped at `memory_mb` (0: none).
+#[allow(clippy::too_many_arguments)]
+pub fn start(conv_id: &str, name: &str, argv: Vec<String>, cwd: &Path, env: &BTreeMap<String, String>, log: PathBuf, ports: Map<String, Value>, memory_mb: i64) -> Result<Arc<Program>, String> {
     let (program, args) = argv.split_first().ok_or("nothing to start")?;
     if let Some(folder) = log.parent() {
         std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
@@ -181,11 +210,18 @@ pub fn start(conv_id: &str, name: &str, argv: Vec<String>, cwd: &Path, env: &BTr
     let mut command = std::process::Command::new(program);
     command.args(args).current_dir(cwd).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
+    let job = job::Job::new(memory_mb);
+    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000 | 0x0000_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, suspended until it is in its job.
+        command.creation_flags(0x0800_0000 | 0x0000_0200 | if job.is_some() { 0x0000_0004 } else { 0 });
     }
+    #[cfg(unix)]
+    posix::limit(&mut command, memory_mb);
     let mut child = command.spawn().map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    let job = job.and_then(|job| job.adopt(&child).then_some(job));
     let shared = Arc::new(Mutex::new((log.clone(), 0u64)));
     if let Some(out) = child.stdout.take() {
         let shared = Arc::clone(&shared);
@@ -203,7 +239,10 @@ pub fn start(conv_id: &str, name: &str, argv: Vec<String>, cwd: &Path, env: &BTr
         ports,
         log,
         pid: child.id(),
+        memory_mb,
         child: Mutex::new(child),
+        #[cfg(windows)]
+        job,
     });
     locked(&PROGRAMS).push(Arc::clone(&prog));
     Ok(prog)
@@ -242,9 +281,271 @@ pub async fn stop_everything() -> usize {
     items.len()
 }
 
+#[cfg(windows)]
+#[allow(non_snake_case)]
+mod job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Basic {
+        per_process_user_time: i64,
+        per_job_user_time: i64,
+        limit_flags: u32,
+        min_working_set: usize,
+        max_working_set: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Extended {
+        basic: Basic,
+        io: [u64; 6],
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(job: Handle, class: u32, info: *mut c_void, length: u32) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, code: u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process: Handle) -> i32;
+    }
+
+    const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const LIMIT_JOB_MEMORY: u32 = 0x0200;
+    const EXTENDED_LIMIT_INFORMATION: u32 = 9;
+
+    /// One Job Object, closed (ending what is still in it) when dropped.
+    pub struct Job(isize);
+
+    impl Job {
+        pub fn new(memory_mb: i64) -> Option<Job> {
+            // SAFETY: a nameless job with default security; the handle is owned by the `Job`.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let job = Job(handle as isize);
+            let mut info = Extended::default();
+            info.basic.limit_flags = KILL_ON_JOB_CLOSE;
+            if memory_mb > 0 {
+                info.basic.limit_flags |= LIMIT_JOB_MEMORY;
+                info.job_memory_limit = usize::try_from(memory_mb).unwrap_or(0).saturating_mul(1024 * 1024);
+            }
+            let size = std::mem::size_of::<Extended>() as u32;
+            // SAFETY: `info` is the extended limit struct the class names, `size` its size.
+            let set = unsafe { SetInformationJobObject(handle, EXTENDED_LIMIT_INFORMATION, (&mut info as *mut Extended).cast(), size) };
+            (set != 0).then_some(job)
+        }
+
+        /// Put the (suspended) child in the job, then let it run; it is resumed even when
+        /// joining failed (false: it runs without the job).
+        pub fn adopt(&self, child: &std::process::Child) -> bool {
+            let process = child.as_raw_handle();
+            // SAFETY: the child's own process handle, alive while `child` is.
+            unsafe {
+                let joined = AssignProcessToJobObject(self.0 as Handle, process) != 0;
+                NtResumeProcess(process);
+                joined
+            }
+        }
+
+        pub fn terminate(&self) {
+            // SAFETY: the job's own handle.
+            unsafe { TerminateJobObject(self.0 as Handle, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: closed once, here.
+            unsafe { CloseHandle(self.0 as Handle) };
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn the_limit_struct_has_windows_size() {
+            assert_eq!(std::mem::size_of::<super::Extended>(), 144);
+        }
+    }
+}
+
+#[cfg(unix)]
+mod posix {
+    use std::os::unix::process::CommandExt;
+
+    unsafe extern "C" {
+        fn setrlimit(resource: i32, limit: *const [u64; 2]) -> i32;
+        #[cfg(target_os = "linux")]
+        fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+    }
+
+    #[cfg(target_os = "linux")]
+    const RLIMIT_AS: i32 = 9;
+    #[cfg(not(target_os = "linux"))]
+    const RLIMIT_AS: i32 = 5;
+
+    /// Its own process group, its address space capped; on Linux it dies with Ducky.
+    pub fn limit(command: &mut std::process::Command, memory_mb: i64) {
+        command.process_group(0);
+        let cap = u64::try_from(memory_mb.max(0)).unwrap_or(0) * 1024 * 1024;
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    prctl(1, 9, 0, 0, 0); // PR_SET_PDEATHSIG, SIGKILL
+                }
+                if cap > 0 {
+                    unsafe { setrlimit(RLIMIT_AS, &[cap, cap]) };
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+/// The listening-socket tables.
+mod ports {
+    /// (pid, port) of every listening TCP socket of `pids` (all of them on Windows).
+    #[cfg(windows)]
+    pub fn listening(_pids: &[i64]) -> Vec<(i64, u16)> {
+        use std::ffi::c_void;
+        #[link(name = "iphlpapi")]
+        unsafe extern "system" {
+            fn GetExtendedTcpTable(table: *mut c_void, size: *mut u32, order: i32, family: u32, class: u32, reserved: u32) -> u32;
+        }
+        const LISTENER: u32 = 3; // TCP_TABLE_OWNER_PID_LISTENER
+        let mut out = Vec::new();
+        // (family, row size, port offset, pid offset)
+        for (family, row, port_at, pid_at) in [(2u32, 24usize, 8usize, 20usize), (23, 56, 20, 52)] {
+            let mut size = 0u32;
+            // SAFETY: a null table asks for the size only.
+            unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, family, LISTENER, 0) };
+            let mut buf = vec![0u8; size as usize + 4096];
+            let mut size = buf.len() as u32;
+            // SAFETY: `buf` holds `size` bytes.
+            if unsafe { GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut size, 0, family, LISTENER, 0) } != 0 {
+                continue;
+            }
+            out.extend(parse_table(&buf[..size as usize], row, port_at, pid_at));
+        }
+        out
+    }
+
+    /// `MIB_TCP(6)TABLE_OWNER_PID`: a count, then rows; each port in network order.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn parse_table(buf: &[u8], row: usize, port_at: usize, pid_at: usize) -> Vec<(i64, u16)> {
+        let word = |at: usize| buf.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let count = word(0) as usize;
+        (0..count)
+            .map(|i| 4 + i * row)
+            .take_while(|start| start + row <= buf.len())
+            .map(|start| {
+                let raw = word(start + port_at);
+                (i64::from(word(start + pid_at)), u16::from_be_bytes([raw as u8, (raw >> 8) as u8]))
+            })
+            .collect()
+    }
+
+    /// `/proc/net/tcp(6)` LISTEN rows by socket inode, owners found in `/proc/<pid>/fd`.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::disallowed_methods)] // called in spawn_blocking
+    pub fn listening(pids: &[i64]) -> Vec<(i64, u16)> {
+        let mut by_inode = std::collections::HashMap::new();
+        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            by_inode.extend(parse_proc_net(&std::fs::read_to_string(table).unwrap_or_default()));
+        }
+        let mut out = Vec::new();
+        for pid in pids {
+            for fd in std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten() {
+                let link = std::fs::read_link(fd.path()).map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
+                let inode = link.strip_prefix("socket:[").and_then(|rest| rest.strip_suffix(']')).unwrap_or_default();
+                if let Some(port) = by_inode.get(inode) {
+                    out.push((*pid, *port));
+                }
+            }
+        }
+        out
+    }
+
+    /// inode to port of a `/proc/net/tcp` table's LISTEN (`0A`) rows.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn parse_proc_net(text: &str) -> Vec<(String, u16)> {
+        text.lines()
+            .skip(1)
+            .filter_map(|line| {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 10 || cols[3] != "0A" {
+                    return None;
+                }
+                let port = u16::from_str_radix(cols[1].rsplit(':').next()?, 16).ok()?;
+                Some((cols[9].to_string(), port))
+            })
+            .collect()
+    }
+
+    /// `lsof`'s listening TCP sockets of `pids`.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[allow(clippy::disallowed_methods)] // called in spawn_blocking
+    pub fn listening(pids: &[i64]) -> Vec<(i64, u16)> {
+        if pids.is_empty() {
+            return Vec::new();
+        }
+        let list = pids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let Ok(out) = std::process::Command::new("lsof").args(["-nP", "-a", "-p", &list, "-iTCP", "-sTCP:LISTEN", "-F", "pn"]).output() else { return Vec::new() };
+        let (mut pid, mut found) = (0i64, Vec::new());
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(p) = line.strip_prefix('p') {
+                pid = p.parse().unwrap_or(0);
+            } else if let Some(port) = line.strip_prefix('n').and_then(|n| n.rsplit(':').next()).and_then(|p| p.parse().ok()) {
+                found.push((pid, port));
+            }
+        }
+        found
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_tables_read_their_rows() {
+        let mut buf = 1u32.to_le_bytes().to_vec();
+        let mut row = vec![0u8; 24];
+        row[8..12].copy_from_slice(&[0x1F, 0x90, 0, 0]); // 8080 in network order
+        row[20..24].copy_from_slice(&4242u32.to_le_bytes());
+        buf.extend(row);
+        assert_eq!(ports::parse_table(&buf, 24, 8, 20), vec![(4242, 8080)]);
+        let net = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555 1\n   1: 0100007F:0050 00000000:0000 01 00000000:00000000 00:00000000 00000000  1000        0 556 1\n";
+        assert_eq!(ports::parse_proc_net(net), vec![("555".to_string(), 8080)]);
+    }
+
+    #[test]
+    fn a_cap_is_never_above_what_was_asked() {
+        assert!(memory_cap(64) <= 64);
+        assert!(memory_cap(64) >= 1);
+    }
 
     #[test]
     fn a_log_past_its_cap_starts_over_and_keeps_one_old_file() {

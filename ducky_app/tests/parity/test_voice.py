@@ -85,3 +85,39 @@ def test_the_panel_methods_answer_the_same(rust_store, python) -> None:
         seen.append(replies)
     theirs, ours = seen
     assert ours == theirs, f"\n rust   {ours}\n python {theirs}"
+
+
+def test_the_live_lane_prompts_and_replies_are_pythons(rust_store) -> None:
+    from backend.voice import lane
+
+    recent = [("user", f"message  {i}\n with  spaces") for i in range(8)] + [("assistant", "   ")]
+    for length in ("short", "NORMAL", "detailed", "odd", ""):
+        for summary, status, running in (("", "", False), ("  the chat so far " * 200, " building ", True)):
+            ours = _probe(rust_store, "lane_prompt", text=" hi there ", reply_length=length, summary=summary, recent=recent,
+                          work_status=status, agent_running=running)
+            assert ours == list(lane.build_lane_prompt(" hi there ", reply_length=length, summary=summary, recent=recent,
+                                                         work_status=status, agent_running=running)), length
+    for raw in ('"HANDOFF: On it. Starting now."', "handoff:fixing", "Sure. One. Two! Three? Four. Five.", "  ", "Done"):
+        for length in ("short", "normal", "detailed"):
+            assert _probe(rust_store, "lane_reply", raw=raw, reply_length=length) == list(lane.parse_lane_reply(raw, length)), raw
+
+
+def test_the_spoken_summary_prompt_is_pythons(rust_store) -> None:
+    from backend.voice.summary import build_spoken_summary_prompt
+
+    for text in ("", "   ", "Done, the build passed.", "def x(): pass", "a" * 200, "b" * 201, "x ```py\nprint(1)\n```", "c" * 13000):
+        expected = build_spoken_summary_prompt(text)
+        assert _probe(rust_store, "spoken_summary_prompt", text=text) == (list(expected) if expected else None), text[:20]
+
+
+def test_openai_upload_bodies_are_pythons(rust_store) -> None:
+    from backend.voice import transcription
+
+    body = transcription._multipart_body(fields={"model": "gpt-4o-mini-transcribe"}, file_field="file", filename="dictation.wav",
+                                         file_bytes=b"RIFFdata", file_mime="audio/wav", boundary="----duckyvoiceabc")
+    ours = _probe(rust_store, "multipart", model="gpt-4o-mini-transcribe", filename="dictation.wav", mime="audio/wav", file="RIFFdata",
+                  boundary="----duckyvoiceabc")
+    assert ours == body.decode()
+    for mime in ("audio/webm", "audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/mp4", "audio/mpeg", "audio/wav", "audio/x-wav",
+                 "audio/pcm", " AUDIO/OGG ", ""):
+        assert _probe(rust_store, "ext_for_mime", mime=mime) == transcription._ext_for_mime(mime), mime

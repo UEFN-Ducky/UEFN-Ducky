@@ -1,14 +1,19 @@
 //! Voice for chats (`backend/voice/`, `panel_chats/voice.py`): offline read-aloud on
-//! every OS ([`speech`]), Windows dictation ([`dictation`]) and local Whisper ([`whisper`]).
+//! every OS ([`speech`]), dictation (Windows' engine in [`dictation`], a recorder plus
+//! OpenAI transcription elsewhere in [`mic`]), local Whisper ([`whisper`]), OpenAI speech
+//! ([`openai`]) and the live voice lane's prompts ([`lane`]).
 //!
 //! [`methods`] is this area's part of the route table; [`routes`] adds the test-only probe
 //! (`/__rs/voice/<what>`).
 //!
-//! ponytail: the LLM methods (`voice_lane_turn`, `voice_summarize_reply`,
-//! `voice_transcribe_audio`, `voice_create_realtime_token`), `save_voice_lane_settings`
-//! and dictation on macOS and Linux (sounddevice) stay in the Python backend.
+//! ponytail: `voice_lane_turn` and `voice_summarize_reply` need a voice-model completion
+//! from the agent providers, and `save_voice_lane_settings` the settings writer; their
+//! prompts and parsing are in [`lane`].
 
 pub mod dictation;
+pub mod lane;
+pub mod mic;
+pub mod openai;
 pub mod speech;
 pub mod whisper;
 
@@ -125,6 +130,15 @@ async fn voice_whisper_transcribe(_api: Arc<Api>, args: Fields) -> Result<Value,
     Ok(whisper::transcribe(&text(&args, "b64_audio")).await)
 }
 
+async fn voice_transcribe_audio(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let mime = Some(text(&args, "mime")).filter(|mime| !mime.is_empty()).unwrap_or_else(|| "audio/webm".into());
+    Ok(openai::transcribe(&api, &text(&args, "b64_audio"), &mime).await)
+}
+
+async fn voice_create_realtime_token(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    Ok(openai::realtime_token(&api).await)
+}
+
 async fn voice_lane_settings(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
     let s = crate::api::settings::load(&api).await?;
     let field = |key: &str| if crate::store::pyjson::truthy(s.get(key)) { crate::store::pyjson::pystr(s.get(key)) } else { String::new() };
@@ -132,24 +146,34 @@ async fn voice_lane_settings(api: Arc<Api>, _args: Fields) -> Result<Value, Stri
     Ok(json!({"voice_live_model": field("voice_live_model"), "voice_reply_length": if length.is_empty() { "short".to_string() } else { length }}))
 }
 
+// Windows dictates with its own engine; macOS and Linux record and transcribe ([`mic`]).
+#[cfg(windows)]
+use dictation as stt;
+#[cfg(not(windows))]
+use mic as stt;
+
 async fn voice_win_stt_prewarm(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
-    Ok(dictation::prewarm().await)
+    Ok(stt::prewarm().await)
 }
 
 async fn voice_win_stt_start(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    Ok(dictation::start_session(&text(&args, "lang")).await)
+    Ok(stt::start_session(&text(&args, "lang")).await)
 }
 
 async fn voice_win_stt_poll(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    Ok(dictation::poll_session(&text(&args, "session"), int(&args, "cursor", 0), int(&args, "wait_ms", 400)).await)
+    Ok(stt::poll_session(&text(&args, "session"), int(&args, "cursor", 0), int(&args, "wait_ms", 400)).await)
 }
 
-async fn voice_win_stt_stop(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    Ok(dictation::stop_session(&text(&args, "session")).await)
+#[cfg_attr(windows, allow(unused_variables))]
+async fn voice_win_stt_stop(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    #[cfg(windows)]
+    return Ok(dictation::stop_session(&text(&args, "session")).await);
+    #[cfg(not(windows))]
+    return Ok(mic::stop_session(&api, &text(&args, "session")).await);
 }
 
 async fn voice_win_stt_cancel(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    Ok(dictation::cancel_session(&text(&args, "session")).await)
+    Ok(stt::cancel_session(&text(&args, "session")).await)
 }
 
 async fn voice_open_windows_settings(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
@@ -165,7 +189,9 @@ pub fn methods() -> HashMap<&'static str, Method> {
         };
     }
     let mut out = HashMap::from(table! { Reach::Anyone =>
+        voice_create_realtime_token,
         voice_lane_settings,
+        voice_transcribe_audio,
         voice_whisper_install,
         voice_whisper_installed,
         voice_whisper_transcribe,
@@ -174,8 +200,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         voice_win_tts_voices_start,
     });
     out.extend(table! { Reach::Window => voice_open_windows_settings, });
-    // macOS and Linux dictate through the Python backend (sounddevice + Whisper).
-    if cfg!(windows) {
+    {
         out.extend(table! { Reach::Window =>
             voice_win_stt_cancel,
             voice_win_stt_poll,
@@ -190,6 +215,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
 /// The dictation helper quits with the backend.
 pub async fn shutdown() {
     dictation::HELPER.shutdown().await;
+    mic::shutdown().await;
 }
 
 /// Parsers and checks on what a test makes up.
@@ -214,6 +240,24 @@ pub fn probe(what: &str, body: &Value) -> Value {
         }
         "friendly_error" => json!(dictation::friendly_error(&field("code"), &body["raw"])),
         "settings_uri" => json!(dictation::settings_uri(&field("page"))),
+        "lane_prompt" => {
+            let recent: Vec<(String, String)> = body["recent"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| (row[0].as_str().unwrap_or_default().to_string(), row[1].as_str().unwrap_or_default().to_string()))
+                .collect();
+            let user = lane::build_lane_user(&field("text"), &field("summary"), &recent, &field("work_status"), body["agent_running"] == true);
+            json!([lane::build_lane_system(&field("reply_length")), user])
+        }
+        "lane_reply" => {
+            let (action, spoken) = lane::parse_lane_reply(&field("raw"), &field("reply_length"));
+            json!([action, spoken])
+        }
+        "spoken_summary_prompt" => lane::build_spoken_summary_prompt(&field("text")).map_or(Value::Null, |(system, user)| json!([system, user])),
+        "multipart" => json!(String::from_utf8_lossy(&openai::multipart_body(&field("model"), &field("filename"), &field("mime"), field("file").as_bytes(), &field("boundary")))),
+        "ext_for_mime" => json!(openai::ext_for_mime(&field("mime"))),
+        "realtime_body" => openai::realtime_body(),
         _ => json!({"error": format!("no probe {what}")}),
     }
 }

@@ -91,3 +91,53 @@ def test_a_missing_chat_is_refused_the_same(rust_store, python) -> None:
         seen.append(replies)
     theirs, ours = seen
     assert ours == theirs, f"\n rust   {ours}\n python {theirs}"
+
+
+_URLS = (
+    "https://8.8.8.8/x.zip", "http://1.1.1.1:443/a", "https://1.1.1.1:80/a", "ftp://8.8.8.8/x", "file:///C:/x", "not a url",
+    "http://user:pw@8.8.8.8/", "http://user@8.8.8.8/", "http://localhost/x", "http://LOCALHOST./x", "http://box.local/x",
+    "http://8.8.8.8:8080/", "http://127.0.0.1/", "http://10.0.0.1/", "http://192.168.1.1/", "http://169.254.169.254/latest",
+    "http://0.0.0.0/", "http://224.0.0.1/", "http://[::1]/", "http://[fe80::1]/", "http://[fc00::1]/", "http://[::ffff:127.0.0.1]/",
+    "http://[2001:db8::1]/", "https://[2606:4700:4700::1111]/", "  https://8.8.4.4/padded  ",
+)  # fmt: skip
+
+
+def test_urls_are_refused_the_same(rust_store) -> None:
+    """IP literals only: neither side looks a name up."""
+    from backend.tools.core.web_lookup import reject_url
+
+    for url in _URLS:
+        assert _probe(rust_store, "reject_url", url=url) == (reject_url(url) or ""), url
+
+
+def test_download_names_and_run_times_are_pythons(rust_store) -> None:
+    from backend.sandbox import service
+    from backend.sandbox.fetch import safe_name
+
+    for raw in ("https://x.org/a/My%20File (1).zip?x=1#f", "https://x.org/", "https://x.org", "my.zip", "..", "a/b/c.tar.gz", "%E2%9C%93.txt",
+                "https://x.org/" + "n" * 200 + ".bin", "___.x.__"):
+        assert _probe(rust_store, "safe_name", raw=raw) == safe_name(raw), raw
+    for secs in (0, 0.4, 59.5, 60, 61, 3725.2):
+        assert _probe(rust_store, "took", secs=secs) == service._took(secs), secs
+
+
+def test_fetch_clone_setup_and_mcp_refuse_the_same(rust_store, python) -> None:
+    """Every case is refused before anything downloads, clones or starts."""
+    seen = []
+    for backend in (python, rust_store):
+        conv = f"parity-sandbox-refusals-{backend.name}"
+        replies = []
+        for name, args in (
+            ("fetch", {"url": "http://127.0.0.1/x.zip"}), ("fetch", {"url": "ftp://8.8.8.8/x"}), ("fetch", {"url": "http://8.8.8.8:8080/x"}),
+            ("clone", {"repo": "git@github.com:a/b.git"}), ("clone", {"repo": "http://8.8.8.8/a.git"}), ("clone", {"repo": "https://10.0.0.1/a.git"}),
+            ("clone", {"repo": "https://localhost/a.git"}), ("setup", {"runtime": "ruby"}), ("setup", {"runtime": ""}),
+            ("mcp", {}), ("mcp", {"url": "http://127.0.0.1:1/mcp"}), ("mcp", {"url": "http://8.8.8.8/mcp"}),
+        ):
+            status, reply = plain(backend.call("sandbox_call", name, {"conv_id": conv, **args}))
+            assert status == 200 and reply["ok"] is True, f"{backend.name} {name}{args}: {reply}"
+            replies.append(_same_shape(reply["result"]))
+        status, cleared = plain(backend.call("sandbox_call", "clear", {"conv_id": conv}))
+        assert status == 200, cleared
+        seen.append(replies)
+    theirs, ours = seen
+    assert ours == theirs, f"\n rust   {ours}\n python {theirs}"

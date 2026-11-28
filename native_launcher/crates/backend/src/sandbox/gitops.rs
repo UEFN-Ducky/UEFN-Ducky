@@ -4,6 +4,7 @@
 //! build or test sees exactly that commit. The sandbox remembers its worktrees and removes
 //! them (`git worktree remove`) when cleared.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock};
@@ -26,10 +27,22 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 /// `git <args>` in `cwd` with the person's own git and config; its trimmed output, or what
 /// it said when it failed.
 pub async fn git(args: &[&str], cwd: &Path, timeout_s: u64) -> Result<String, String> {
-    let Some(exe) = crate::terminals::shells::which("git") else {
+    git_in(args, cwd, timeout_s, None).await
+}
+
+/// `git` with the whole environment `env` (the sandbox's) when given; git is looked up on its PATH.
+async fn git_in(args: &[&str], cwd: &Path, timeout_s: u64, env: Option<&BTreeMap<String, String>>) -> Result<String, String> {
+    let found = match env {
+        Some(env) => crate::terminals::shells::which_in("git", std::ffi::OsStr::new(env.get("PATH").map_or("", String::as_str))),
+        None => crate::terminals::shells::which("git"),
+    };
+    let Some(exe) = found else {
         return Err("Git isn't installed. Call sandbox_setup(runtime='git') first.".into());
     };
     let mut command = tokio::process::Command::new(exe);
+    if let Some(env) = env {
+        command.env_clear().envs(env);
+    }
     command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -53,6 +66,55 @@ pub async fn git(args: &[&str], cwd: &Path, timeout_s: u64) -> Result<String, St
         return Err(said);
     }
     Ok(stdout.trim().to_string())
+}
+
+static OWNER_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$").expect("owner/name"));
+static SHA_LIKE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-fA-F]{7,40}$").expect("sha"));
+
+/// Why a clone of `repo` is refused before anything runs, and its URL.
+pub async fn clone_url(repo: &str) -> Result<String, String> {
+    let mut url = repo.trim().to_string();
+    if OWNER_NAME.is_match(&url) {
+        url = format!("https://github.com/{url}.git");
+    }
+    if !url.starts_with("https://") {
+        return Err("Clone public https repositories only (or owner/name for GitHub).".into());
+    }
+    let why = super::fetch::reject_url(&url).await;
+    if !why.is_empty() {
+        return Err(format!("{url}: {why}"));
+    }
+    Ok(url)
+}
+
+/// A shallow clone of a public https repo into the sandbox's work folder, at `git_ref`
+/// (a branch, a tag or a commit) when given.
+pub async fn clone(conv_id: &str, repo: &str, git_ref: &str, name: &str) -> Result<Value, String> {
+    let url = clone_url(repo).await?;
+    let cid = conv_id.to_string();
+    let (sandbox, env) = blocking(move || paths::sandbox_dir(&cid, true).map(|dir| (dir.clone(), paths::sandbox_env(&dir, &serde_json::Map::new())))).await??;
+    let last = url.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    let target = sandbox.join("work").join(folder_name(if name.is_empty() { last.strip_suffix(".git").unwrap_or(last) } else { name }, "repo"));
+    let there = target.clone();
+    if blocking(move || there.exists()).await? {
+        return Err(format!("{} already exists in the sandbox; pass another name.", target.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
+    }
+    let sha_like = SHA_LIKE.is_match(git_ref);
+    let mut args = vec!["clone", "--depth", "1", "--no-tags"];
+    if !git_ref.is_empty() && !sha_like {
+        args.extend(["--branch", git_ref]);
+    }
+    let target_text = target.to_string_lossy().into_owned();
+    args.extend([url.as_str(), target_text.as_str()]);
+    git_in(&args, &sandbox.join("work"), 600, Some(&env)).await?;
+    if sha_like {
+        git_in(&["fetch", "--depth", "1", "origin", git_ref], &target, 600, Some(&env)).await?;
+        git_in(&["checkout", "--detach", git_ref], &target, 600, Some(&env)).await?;
+    }
+    let head = git_in(&["rev-parse", "HEAD"], &target, 600, Some(&env)).await?;
+    let (box_dir, fields) = (sandbox.clone(), json!({"repo": url, "ref": git_ref, "head": head, "path": target_text}));
+    blocking(move || paths::record(&box_dir, "clone", fields)).await?;
+    Ok(json!({"ok": true, "path": target_text, "head": head}))
 }
 
 pub fn folder_name(raw: &str, fallback: &str) -> String {

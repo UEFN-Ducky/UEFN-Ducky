@@ -8,14 +8,15 @@
 //!
 //! [`methods`] is this area's part of the route table; [`routes`] adds the test-only probe
 //! (`/__rs/sandbox/<what>`).
-//!
-//! ponytail: `fetch`, `clone`, `setup` (portable runtimes) and `mcp` stay in the Python
-//! backend for now; `sandbox_call` answers them with `python_only` so a router can send them there.
 
+pub mod capture;
+pub mod fetch;
 pub mod gitops;
+pub mod mcp;
 pub mod paths;
 pub mod policy;
 pub mod programs;
+pub mod runtimes;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ const SIZE_TTL: Duration = Duration::from_secs(30);
 const HTTP_MAX: usize = 200_000;
 const OUTPUT_PAGE: usize = 20_000;
 const MAX_BACKGROUND_RUNS: usize = 50;
-const PYTHON_ONLY: [&str; 4] = ["fetch", "clone", "setup", "mcp"];
+const DEFAULT_MEMORY_MB: f64 = 4096.0;
 const CALLS: [&str; 15] = ["open", "run", "launch", "look", "stop", "clear", "http", "status", "fetch", "clone", "worktree", "setup", "mcp", "relaunch", "output"];
 
 fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -100,30 +101,6 @@ fn forget_size(conv_id: &str) {
     locked(&SIZES).remove(conv_id);
 }
 
-/// Runtimes ready now: name to folder (`runtimes.installed`).
-#[allow(clippy::disallowed_methods)] // called in spawn_blocking
-fn runtimes() -> Map<String, Value> {
-    let base = paths::tools_root();
-    let mut out = Map::new();
-    for (name, folder, check) in [("node", "node-24.21.0", "node.exe"), ("uv", "uv-0.12.23", "uv.exe"), ("git", "git-2.56.0.2", "cmd/git.exe")] {
-        if base.join(folder).join(check).is_file() {
-            out.insert(name.into(), json!(base.join(folder).to_string_lossy()));
-        }
-    }
-    let mut pythons: Vec<PathBuf> = std::fs::read_dir(base.join("uv-python"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path().join("python.exe"))
-        .filter(|exe| exe.is_file() && exe.parent().and_then(Path::file_name).is_some_and(|name| name.to_string_lossy().starts_with("cpython-")))
-        .collect();
-    pythons.sort();
-    if let Some(newest) = pythons.last() {
-        out.insert("python".into(), json!(newest.to_string_lossy()));
-    }
-    out
-}
-
 /// The page's port (`panel_bind.panel_port`), one below the listener's.
 /// ponytail: the same rule as `api/project_files/disk.rs`'s private `panel_port`.
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
@@ -137,7 +114,7 @@ fn panel_port() -> i64 {
 }
 
 /// `build_chat_attachment_url`.
-fn attachment_url(conv_id: &str, picture: &str) -> String {
+pub(crate) fn attachment_url(conv_id: &str, picture: &str) -> String {
     let name = Path::new(picture).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     format!("http://127.0.0.1:{}/chat-attachments/{conv_id}/{name}", panel_port())
 }
@@ -146,9 +123,18 @@ async fn rows(progs: &[Arc<programs::Program>]) -> Vec<Value> {
     if progs.is_empty() {
         return Vec::new();
     }
-    let procs = blocking(crate::proc::table).await.unwrap_or_default();
-    let listening = programs::listening();
+    let (procs, listening) = blocking(table_and_ports(progs.to_vec())).await.unwrap_or_default();
     progs.iter().map(|prog| prog.row(Some((&procs, &listening)))).collect()
+}
+
+/// The process table and the listening ports of `progs`' trees, for `blocking`.
+fn table_and_ports(progs: Vec<Arc<programs::Program>>) -> impl FnOnce() -> (crate::proc::Table, BTreeMap<i64, Vec<u16>>) + Send + 'static {
+    move || {
+        let procs = crate::proc::table();
+        let pids: Vec<i64> = progs.iter().flat_map(|prog| prog.tree(&procs)).collect();
+        let listening = programs::listening(&pids);
+        (procs, listening)
+    }
 }
 
 // ── what an agent calls ─────────────────────────────────────────────────────
@@ -163,7 +149,7 @@ async fn open_sandbox(conv_id: &str) -> Result<Value, String> {
         Ok::<_, String>(json!({
             "ok": true, "path": sandbox.to_string_lossy(), "work": sandbox.join("work").to_string_lossy(),
             "downloads": sandbox.join("downloads").to_string_lossy(), "profile": profile, "size_mb": mb(size),
-            "size_warning": size > paths::SIZE_WARN_BYTES, "runtimes": runtimes(), "programs": [],
+            "size_warning": size > paths::SIZE_WARN_BYTES, "runtimes": runtimes::installed(), "programs": [],
             "manifest": paths::summary(&sandbox, 10),
         }))
     })
@@ -208,9 +194,30 @@ fn live_output(session_id: &str) -> String {
     text.trim_matches('\n').to_string()
 }
 
+/// A timed-out run's leftovers stopped, so its terminal is free again (`_stop_leftovers`).
+async fn stop_leftovers(session_id: &str, mut result: Value) -> Value {
+    if result["error"] != "command timed out" {
+        return result;
+    }
+    let Some(session) = MANAGER.get(session_id) else { return result };
+    let stopped = blocking(move || session.stop_left_running()).await.unwrap_or_default();
+    if !stopped.is_empty() {
+        result["hint"] = json!(format!(
+            "It timed out, so what it left running ({stopped}) was stopped. Its output is above. For a program that may not exit by itself \
+             (a headless browser), run it as `timeout 60 <command>`; for one that keeps running (a server), use sandbox_launch."
+        ));
+        result["stopped"] = json!(stopped);
+    }
+    result
+}
+
+/// `_took`.
+fn took(secs: f64) -> String {
+    let secs = secs.round() as i64;
+    if secs >= 60 { format!("{} m {} s", secs / 60, secs % 60) } else { format!("{secs} s") }
+}
+
 /// Run `command` in the chat's sandbox terminal (shown in the header's terminal list).
-/// ponytail: a run that times out keeps what it started running (Python's
-/// `stop_left_running` is not ported); the next run opens another terminal.
 async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, timeout_s: f64, background: bool) -> Result<Value, String> {
     let why = policy::refusal(command);
     if !why.is_empty() {
@@ -239,6 +246,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
             }
             let run = if opened["reused"] == true { from_work(shell, &work, command) } else { command.to_string() };
             result = MANAGER.run_agent_command(api, &session, &run, "sandbox_run", conv_id, false, true, 120.0, timeout, true).await;
+            result = stop_leftovers(&session, result).await;
             // The idle cleanup can close a reused shell just as it is handed out: once more in a new one.
             if result["error"] != "session not found" {
                 break;
@@ -277,13 +285,20 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
         }
     }
     let (api, sid, conv, cmd, sandbox) = (Arc::clone(api), session.clone(), conv_id.to_string(), command.to_string(), sandbox.to_path_buf());
-    // ponytail: Python also notes "sandbox run finished, exit N, T s" in the terminal; this
-    // terminal has no note line, and it closes right after anyway.
+    let started = Instant::now();
     tokio::spawn(async move {
         let result = MANAGER.run_agent_command(&api, &sid, &cmd, "sandbox_run", &conv, false, true, 120.0, timeout, true).await;
-        let result = if result.is_object() { result } else { fail("no result") };
-        // One line in the sandbox's record, then its terminal closes: its output is kept here.
+        let result = if result.is_object() { stop_leftovers(&sid, result).await } else { fail("no result") };
+        // One line in the terminal and the sandbox's record, then the terminal closes: its
+        // output is kept here.
         let code = result["exit_code"].clone();
+        let mut line = format!("sandbox run finished, exit {}, {}", if code.is_null() { "?".to_string() } else { code.to_string() }, took(started.elapsed().as_secs_f64()));
+        if code.is_null() && crate::store::pyjson::truthy(&result["error"]) {
+            line += &format!(" ({})", crate::store::pyjson::pystr(&result["error"]));
+        }
+        if let Some(session) = MANAGER.get(&sid) {
+            session.note(&line);
+        }
         let _ = blocking(move || paths::record(&sandbox, "run_done", json!({"command": cmd, "exit_code": code}))).await;
         let kept = live_output(&sid);
         MANAGER.kill(&api, &sid, true);
@@ -342,7 +357,7 @@ fn fill(arg: &str, values: &Map<String, Value>) -> String {
 
 /// Start an app or server with the sandbox's environment and free ports.
 #[allow(clippy::too_many_arguments)]
-async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name: &str, ports: Vec<String>, env: Map<String, Value>, files: Map<String, Value>) -> Result<Value, String> {
+async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name: &str, ports: Vec<String>, env: Map<String, Value>, files: Map<String, Value>, memory_mb: i64) -> Result<Value, String> {
     let mut argv = vec![program.to_string()];
     argv.extend(args.iter().cloned());
     let why = policy::refusal(&argv.iter().map(|arg| crate::terminals::session::sh_quote(arg)).collect::<Vec<_>>().join(" "));
@@ -408,7 +423,7 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
         }
         let shown = if name.is_empty() { Path::new(&argv[0]).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { name };
         let log = box_dir.join("logs").join(format!("{}.log", (paths::now() * 1000.0) as i64));
-        let prog = match programs::start(&cid, &shown, argv.clone(), &workdir, &run_env, log, port_map.clone()) {
+        let prog = match programs::start(&cid, &shown, argv.clone(), &workdir, &run_env, log, port_map.clone(), programs::memory_cap(memory_mb)) {
             Ok(prog) => prog,
             Err(error) => return Ok(Err(fail(format!("Could not start {program}: {error}")))),
         };
@@ -444,10 +459,8 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
     Ok(out)
 }
 
-/// A program's state, output and windows.
-/// ponytail: its windows (and their pictures) are found by the Python backend's `capture`;
-/// here the list is empty, so a capture says it shows no window.
-async fn look(conv_id: &str, pid: u32, capture: bool, hwnd: i64, tail_chars: i64) -> Value {
+/// A program's state, output and windows; with `capture` (or a `hwnd`) a picture of one.
+async fn look(api: &Arc<Api>, conv_id: &str, pid: u32, capture: bool, hwnd: i64, tail_chars: i64) -> Value {
     programs::reap().await;
     let mine = programs::of(conv_id);
     if pid == 0 {
@@ -462,11 +475,42 @@ async fn look(conv_id: &str, pid: u32, capture: bool, hwnd: i64, tail_chars: i64
     }
     let (log, chars) = (prog.log.clone(), usize::try_from(tail_chars.clamp(500, 20_000)).unwrap_or(4000));
     out.insert("output".into(), json!(blocking(move || programs::read_tail(&log, chars)).await.unwrap_or_default()));
-    out.insert("windows".into(), json!([]));
+    let held = Arc::clone(&prog);
+    let windows = blocking(move || capture::windows_of(&held.tree(&crate::proc::table()))).await.unwrap_or_default();
+    out.insert("windows".into(), windows.iter().map(capture::Window::row).collect());
     if capture || hwnd != 0 {
-        out.insert("capture".into(), fail("It shows no window right now."));
+        let target = if hwnd != 0 { windows.iter().find(|win| win.hwnd == hwnd) } else { windows.first() };
+        let shot = match target.cloned() {
+            None => fail("It shows no window right now."),
+            Some(win) => picture(api, conv_id, win).await,
+        };
+        if shot["ok"] == true {
+            let (cid, path) = (conv_id.to_string(), shot["path"].clone());
+            let _ = blocking(move || {
+                if let Ok(dir) = paths::sandbox_dir(&cid, false) {
+                    paths::record(&dir, "evidence", json!({"pid": pid, "picture": path}));
+                }
+            })
+            .await;
+        }
+        out.insert("capture".into(), shot);
     }
     Value::Object(out)
+}
+
+/// A picture of `win`, saved in the chat (`capture.capture`).
+async fn picture(api: &Arc<Api>, conv_id: &str, win: capture::Window) -> Value {
+    let hwnd = win.hwnd;
+    let shot = blocking(move || capture::capture(hwnd).map(|pic| (capture::png(&pic), pic.width, pic.height))).await;
+    let (png, width, height) = match shot {
+        Ok(Ok(shot)) => shot,
+        Ok(Err(error)) | Err(error) => return fail(error),
+    };
+    let saved = capture::save_png(api, conv_id, "sandbox_window", png).await;
+    if saved["ok"] != true {
+        return saved;
+    }
+    json!({"ok": true, "hwnd": win.hwnd, "title": win.title, "path": saved["path"], "media_url": saved["media_url"], "width": width, "height": height})
 }
 
 /// Stop the chat's programs, remove its worktrees, delete its sandbox folder.
@@ -581,11 +625,20 @@ fn launches(events: &[Value]) -> Vec<(String, Value)> {
     out
 }
 
+/// A chat's title, "" when it can't be read (`sandbox_apps`' `chat`).
+async fn chat_title(api: &Arc<Api>, conv_id: &str) -> String {
+    let (Ok(chats), Ok(who)) = (api.repos.chats().await, api.repos.who().await) else { return String::new() };
+    match chats.conv_get(who, conv_id.to_string(), None, false).await {
+        Ok(Some(doc)) if crate::store::pyjson::truthy(&doc["title"]) => crate::store::pyjson::pystr(&doc["title"]),
+        _ => String::new(),
+    }
+}
+
 /// Every app a sandbox launched, in every chat: running ones first, then newest.
-/// ponytail: `chat` (the chat's title) is the Python panel's to fill in; here it is ''.
-async fn apps() -> Result<Value, String> {
+async fn apps(api: &Arc<Api>) -> Result<Value, String> {
     programs::reap().await;
     let running = programs::all();
+    let (procs, listening) = if running.is_empty() { Default::default() } else { blocking(table_and_ports(running.clone())).await? };
     let mut out: Vec<Value> = blocking(move || {
         let mut out = Vec::new();
         for row in paths::list_sandboxes() {
@@ -596,6 +649,9 @@ async fn apps() -> Result<Value, String> {
             for (name, event) in launches(&events) {
                 let hit = running.iter().find(|prog| prog.conv_id == conv && prog.name == name);
                 let mut ports: Vec<i64> = hit.map(|prog| prog.ports.values().filter_map(Value::as_i64).collect()).unwrap_or_default();
+                if let Some(prog) = hit {
+                    ports.extend(prog.tree(&procs).iter().flat_map(|pid| listening.get(pid).cloned().unwrap_or_default()).map(i64::from));
+                }
                 ports.sort_unstable();
                 ports.dedup();
                 let launched = if event["at"].is_null() { json!(0) } else { event["at"].clone() };
@@ -609,6 +665,15 @@ async fn apps() -> Result<Value, String> {
         let key = |app: &Value| (app["running"] != true, -app["launched"].as_f64().unwrap_or_default());
         key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
     });
+    let mut titles: HashMap<String, String> = HashMap::new();
+    for app in &mut out {
+        let conv = app["conv_id"].as_str().unwrap_or_default().to_string();
+        if !titles.contains_key(&conv) {
+            let title = chat_title(api, &conv).await;
+            titles.insert(conv.clone(), title);
+        }
+        app["chat"] = json!(titles[&conv]);
+    }
     Ok(json!({"ok": true, "apps": out}))
 }
 
@@ -637,15 +702,28 @@ async fn relaunch(conv_id: &str, name: &str) -> Result<Value, String> {
     // ponytail: manifest fields are cut at 600 chars / 40 items; a longer command won't replay.
     let ports: Vec<String> = event["ports"].as_object().map(|ports| ports.keys().cloned().collect()).unwrap_or_default();
     let env = event["env"].as_object().cloned().unwrap_or_default();
-    launch(conv_id, &program, args, event["cwd"].as_str().unwrap_or_default(), name, ports, env, Map::new()).await
+    launch(conv_id, &program, args, event["cwd"].as_str().unwrap_or_default(), name, ports, env, Map::new(), DEFAULT_MEMORY_MB as i64).await
 }
 
 static LAST_PRUNE: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// At most once an hour: sandboxes unused for two weeks (none with a running program, none
-/// that launched an app). ponytail: a deleted chat's sandbox waits for its two weeks here;
-/// whether a chat exists is the chat store's to say once it is asked from this module.
-async fn prune_now_and_then() {
+/// Chats with a sandbox that the chat store has no row for (any account's). A store that
+/// can't be read names none: a sandbox is never deleted on a failed lookup.
+async fn deleted_chats(api: &Arc<Api>) -> Vec<String> {
+    let Ok(chats) = api.repos.chats().await else { return Vec::new() };
+    let ids: Vec<String> = blocking(paths::list_sandboxes).await.unwrap_or_default().iter().filter_map(|row| row["conv_id"].as_str().map(str::to_string)).collect();
+    let mut gone = Vec::new();
+    for id in ids {
+        if matches!(chats.conv_account(id.clone()).await, Ok(None)) {
+            gone.push(id);
+        }
+    }
+    gone
+}
+
+/// At most once an hour: sandboxes unused for two weeks, or whose chat was deleted (none
+/// with a running program, none that launched an app).
+async fn prune_now_and_then(api: &Arc<Api>) {
     {
         let mut last = locked(&LAST_PRUNE);
         if last.is_some_and(|at| at.elapsed() < Duration::from_secs(3600)) {
@@ -654,8 +732,10 @@ async fn prune_now_and_then() {
         *last = Some(Instant::now());
     }
     let busy: Vec<String> = programs::all().iter().map(|prog| prog.conv_id.clone()).collect();
+    let gone = deleted_chats(api).await;
     let stale = blocking(move || {
-        paths::stale(paths::now(), None)
+        let exists = |id: &str| !gone.iter().any(|g| g == id);
+        paths::stale(paths::now(), Some(&exists))
             .into_iter()
             .filter(|id| !busy.contains(id) && paths::sandbox_dir(id, false).is_ok_and(|dir| launches(&paths::events(&dir)).is_empty()))
             .collect::<Vec<_>>()
@@ -676,10 +756,7 @@ pub async fn call(api: &Arc<Api>, name: &str, args: &Fields) -> Value {
         Ok(cid) => cid,
         Err(error) => return fail(error),
     };
-    prune_now_and_then().await;
-    if PYTHON_ONLY.contains(&name) {
-        return json!({"ok": false, "error": format!("sandbox {name} runs in the Python backend for now."), "python_only": true});
-    }
+    prune_now_and_then(api).await;
     let int = |key: &str| number(args, key, 0.0) as i64;
     let pid = u32::try_from(int("pid")).unwrap_or(0);
     let shell = Some(text(args, "shell")).filter(|shell| !shell.is_empty()).unwrap_or_else(|| "bash".into());
@@ -689,11 +766,12 @@ pub async fn call(api: &Arc<Api>, name: &str, args: &Fields) -> Value {
         "output" => Ok(output(&conv_id, &text(args, "session_id"), int("offset"))),
         "launch" => {
             let object = |key: &str| args.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
-            launch(&conv_id, &text(args, "program"), strings(args.get("args")), &text(args, "cwd"), &text(args, "name"), strings(args.get("ports")), object("env"), object("files")).await
+            let memory_mb = number(args, "memory_mb", DEFAULT_MEMORY_MB) as i64;
+            launch(&conv_id, &text(args, "program"), strings(args.get("args")), &text(args, "cwd"), &text(args, "name"), strings(args.get("ports")), object("env"), object("files"), memory_mb).await
         }
         "look" => {
             let tail = if args.contains_key("tail_chars") { int("tail_chars") } else { 4000 };
-            Ok(look(&conv_id, pid, crate::store::pyjson::truthy(args.get("capture_window").unwrap_or(&Value::Null)), int("hwnd"), tail).await)
+            Ok(look(api, &conv_id, pid, crate::store::pyjson::truthy(args.get("capture_window").unwrap_or(&Value::Null)), int("hwnd"), tail).await)
         }
         "stop" => Ok(programs::stop(&conv_id, pid).await),
         "clear" => clear(&conv_id).await,
@@ -706,7 +784,17 @@ pub async fn call(api: &Arc<Api>, name: &str, args: &Fields) -> Value {
         "relaunch" => relaunch(&conv_id, &text(args, "name")).await,
         "worktree" => {
             let commit = Some(text(args, "commit")).filter(|commit| !commit.is_empty()).unwrap_or_else(|| "HEAD".into());
-            gitops::worktree(api, &conv_id, &text(args, "repo_path"), &commit, &text(args, "name"), &strings(args.get("copy")), &text(args, "copy_from")).await
+            gitops::worktree(api, &conv_id, &text(args, "repo_path"), &commit, &text(args, "name"), &strings(args.get("copy")), &text(args, "copy_from")).await.map_err(|error| format!("GitError: {error}"))
+        }
+        "clone" => gitops::clone(&conv_id, &text(args, "repo"), &text(args, "ref"), &text(args, "name")).await.map_err(|error| format!("GitError: {error}")),
+        "fetch" => fetch_into(&conv_id, &text(args, "url"), &text(args, "name"), &text(args, "sha256"), number(args, "max_mb", 800.0)).await,
+        "setup" => setup(&conv_id, &text(args, "runtime")).await,
+        "mcp" => {
+            let env = args.get("env").and_then(Value::as_object).cloned().unwrap_or_default();
+            let calls = args.get("calls").and_then(Value::as_array).cloned().unwrap_or_default();
+            let owned = if text(args, "url").is_empty() { Vec::new() } else { owned_ports(&conv_id).await };
+            let list_tools = crate::store::pyjson::truthy(args.get("list_tools").unwrap_or(&Value::Null));
+            Ok(mcp::call(api, &conv_id, &text(args, "command"), strings(args.get("args")), &text(args, "url"), calls, list_tools, env, &text(args, "cwd"), number(args, "timeout_s", 300.0), &owned).await)
         }
         _ => Err(format!("unknown sandbox call '{name}'")),
     };
@@ -715,6 +803,34 @@ pub async fn call(api: &Arc<Api>, name: &str, args: &Fields) -> Value {
         Ok(out) => json!({"ok": true, "result": out}),
         Err(error) => fail(error),
     }
+}
+
+/// Download `url` into the sandbox's downloads folder (`service.fetch`).
+async fn fetch_into(conv_id: &str, url: &str, name: &str, sha256: &str, max_mb: f64) -> Result<Value, String> {
+    let cid = conv_id.to_string();
+    let sandbox = blocking(move || paths::sandbox_dir(&cid, true)).await??;
+    let dest = sandbox.join("downloads").join(fetch::safe_name(if name.is_empty() { url } else { name }));
+    let max_bytes = (max_mb as i64).clamp(1, 800) as u64 * 1024 * 1024;
+    let got = match fetch::download(url, &dest, max_bytes, sha256, 3600.0).await {
+        Ok(got) => got,
+        Err(error) => return Ok(fail(error)),
+    };
+    let fields = json!({"url": url, "path": got["path"], "sha256": got["sha256"], "bytes": got["bytes"]});
+    blocking(move || paths::record(&sandbox, "download", fields)).await?;
+    forget_size(conv_id);
+    let mut out = Map::from_iter([("ok".to_string(), json!(true))]);
+    out.extend(got.as_object().cloned().unwrap_or_default());
+    Ok(Value::Object(out))
+}
+
+/// A portable runtime made ready, noted in the sandbox that asked (`service._setup`).
+async fn setup(conv_id: &str, runtime: &str) -> Result<Value, String> {
+    let out = runtimes::setup(runtime).await;
+    if out["ok"] == true {
+        let (cid, fields) = (conv_id.to_string(), json!({"runtime": runtime, "path": out["path"], "version": out.get("version").cloned().unwrap_or(Value::Null)}));
+        blocking(move || paths::sandbox_dir(&cid, true).map(|dir| paths::record(&dir, "setup", fields))).await??;
+    }
+    Ok(out)
 }
 
 // ── the panel's methods ─────────────────────────────────────────────────────
@@ -733,8 +849,8 @@ async fn sandbox_stop_program(api: Arc<Api>, args: Fields) -> Result<Value, Stri
     Ok(call(&api, "stop", &Map::from_iter([("conv_id".to_string(), json!(text(&args, "conv_id"))), ("pid".to_string(), json!(pid))])).await)
 }
 
-async fn sandbox_apps(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
-    apps().await
+async fn sandbox_apps(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    apps(&api).await
 }
 
 async fn sandbox_relaunch(api: Arc<Api>, args: Fields) -> Result<Value, String> {
@@ -796,13 +912,23 @@ pub fn probe(what: &str, body: &Value) -> Value {
         },
         "from_work" => json!(from_work(&field("shell"), &field("work"), &field("command"))),
         "folder_name" => json!(gitops::folder_name(&field("raw"), &field("fallback"))),
+        "safe_name" => json!(fetch::safe_name(&field("raw"))),
+        "took" => json!(took(body["secs"].as_f64().unwrap_or_default())),
         _ => json!({"error": format!("no probe {what}")}),
+    }
+}
+
+/// The probes that look a name up (`reject_url` on an IP literal never does).
+async fn probe_async(what: &str, body: &Value) -> Value {
+    match what {
+        "reject_url" => json!(fetch::reject_url(body["url"].as_str().unwrap_or_default()).await),
+        _ => probe(what, body),
     }
 }
 
 /// The test-only probe route; `lib.rs` merges it under `DUCKY_TESTS_ISOLATED_APPDATA`.
 pub fn routes(_api: Arc<Api>) -> Router {
-    let handler = |UrlPath(what): UrlPath<String>, Json(body): Json<Value>| async move { Json(probe(&what, &body)) };
+    let handler = |UrlPath(what): UrlPath<String>, Json(body): Json<Value>| async move { Json(probe_async(&what, &body).await) };
     Router::new().route("/__rs/sandbox/{what}", post(handler))
 }
 
