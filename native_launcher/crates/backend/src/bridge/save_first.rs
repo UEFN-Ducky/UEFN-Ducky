@@ -1,0 +1,251 @@
+//! Before a Verse build or push: save UEFN's unsaved packages, and press its "Save
+//! Content" prompt while the request runs (`workflow/client.py::_presave_dirty_packages`,
+//! `uefn_modal.save_modal_watchdog`). With packages unsaved UEFN answers `compileProject` /
+//! `pushChanges` with that prompt, which holds its Slate thread: the request never returns.
+//!
+//! The watchdog presses only a UEFN Save window that showed up while a Ducky call was in
+//! flight; one on screen when the call started is the person's and stays theirs. It posts
+//! Enter to that window (Slate's default button is Save), at most once per
+//! [`AUTO_COOLDOWN_S`]. ponytail: Python also clicks Win32 Save/Yes buttons, falls back to
+//! a real keystroke, and presses lone-button message boxes after 5 s; add them here when a
+//! Rust caller meets one of those.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::listener::listener;
+
+pub const AUTO_COOLDOWN_S: f64 = 4.0;
+const POLL_S: f64 = 1.0;
+const SKIP_FILE: &str = "uefn_verse_skip.json";
+
+/// When the watchdog last pressed a prompt (shared by every call, as Python's is).
+static LAST_PRESS: Mutex<Option<Instant>> = Mutex::new(None);
+/// UEFN windows that appeared while a Ducky call was in flight (`_ducky_windows`).
+static DUCKY_WINDOWS: LazyLock<Mutex<HashSet<isize>>> = LazyLock::new(Mutex::default);
+
+/// `uefn_popups.verse_skip_active`: the UEFN that opened past its Verse errors still has
+/// that level loaded, so saving it would break its devices.
+pub async fn verse_skip_active() -> bool {
+    let path = crate::app_data_dir().join(SKIP_FILE);
+    let Ok(raw) = tokio::fs::read_to_string(&path).await else { return false };
+    let Ok(data) = serde_json::from_str::<Value>(&raw) else { return false };
+    let pids: HashSet<u32> = data["uefn_pids"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|p| p as u32).collect();
+    if !pids.is_empty() {
+        let live = tokio::task::spawn_blocking(|| uefn_windows().into_iter().map(|w| w.pid).collect::<HashSet<u32>>()).await.unwrap_or_default();
+        if pids.is_disjoint(&live) {
+            let _ = tokio::fs::remove_file(&path).await; // that UEFN is gone: a fresh one loads the level from disk
+            return false;
+        }
+    }
+    true
+}
+
+/// Save every dirty package through the listener when it answers its health check within
+/// 0.5 s. Best-effort: offline or a failed save leaves the watchdog to press the prompt.
+pub async fn presave_dirty_packages() {
+    if verse_skip_active().await {
+        return;
+    }
+    let client = listener();
+    if client.health(0.5).await.is_none() {
+        return;
+    }
+    let _ = client.send("", "save_all_dirty", &json!({"content": true, "maps": true}), 30.0).await;
+}
+
+/// `workflow::request`'s wrapper: a `compileProject` or `pushChanges` saves first and is
+/// watched for the Save prompt; every other command runs as it is.
+pub async fn around<F: Future>(command: &str, work: F) -> F::Output {
+    if !matches!(command, "compileProject" | "pushChanges") {
+        return work.await;
+    }
+    presave_dirty_packages().await;
+    with_save_watchdog(work).await
+}
+
+/// Run `work`, pressing UEFN Save prompts that show up meanwhile.
+pub async fn with_save_watchdog<F: Future>(work: F) -> F::Output {
+    // The parity tests never reach for this PC's windows.
+    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() {
+        return work.await;
+    }
+    let before: HashSet<isize> = tokio::task::spawn_blocking(|| uefn_windows().into_iter().map(|w| w.hwnd).collect()).await.unwrap_or_default();
+    let persons: HashSet<isize> = {
+        let ducky = DUCKY_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        before.difference(&ducky).copied().collect()
+    };
+    let skip_saving = verse_skip_active().await;
+    let watch = async {
+        loop {
+            if !skip_saving {
+                let persons = persons.clone();
+                let _ = tokio::task::spawn_blocking(move || press_save_prompt(&persons)).await;
+            }
+            tokio::time::sleep(Duration::from_secs_f64(POLL_S)).await;
+        }
+    };
+    let out = tokio::select! {
+        out = work => out,
+        _ = watch => unreachable!("the watch never ends"),
+    };
+    // A popup this call opened but did not press stays Ducky's for the next call.
+    let now: HashSet<isize> = tokio::task::spawn_blocking(|| uefn_windows().into_iter().map(|w| w.hwnd).collect()).await.unwrap_or_default();
+    if !now.is_empty() {
+        let mut ducky = DUCKY_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        ducky.retain(|hwnd| now.contains(hwnd));
+        ducky.extend(now.difference(&before).copied());
+    }
+    out
+}
+
+/// `uefn_modal.is_save_dialog_title`.
+pub fn is_save_dialog_title(title: &str) -> bool {
+    const HINTS: &[&str] = &[
+        "save content", "save package", "save packages", "save level", "save map", "save all", "save changes",
+        "unsaved", "checkout", "source control", "dirty package",
+    ];
+    const REJECT: &[&str] = &["delete", "discard", "uninstall", "quit", "exit", "export", "import", "rename", "as"];
+    let t = title.trim().to_lowercase();
+    if t.is_empty() || t.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| REJECT.contains(&word)) {
+        return false;
+    }
+    HINTS.iter().any(|h| t.contains(h))
+}
+
+/// One visible top-level window of a UEFN process.
+pub struct UefnWindow {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub class: String,
+    pub title: String,
+}
+
+/// Press the first UEFN Save window not in `skip`; true when Enter was posted to one.
+fn press_save_prompt(skip: &HashSet<isize>) -> bool {
+    let mut last = LAST_PRESS.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|at| at.elapsed().as_secs_f64() < AUTO_COOLDOWN_S) {
+        return false;
+    }
+    let target = uefn_windows().into_iter().find(|w| !skip.contains(&w.hwnd) && w.class == "UnrealWindow" && is_save_dialog_title(&w.title));
+    let Some(target) = target else { return false };
+    if post_enter(target.hwnd) {
+        *last = Some(Instant::now());
+        return true;
+    }
+    false
+}
+
+// The six user32 calls the watchdog needs, declared here so the crate needs no extra
+// windows-sys feature (user32 is linked by every Windows GUI build already).
+#[cfg(windows)]
+#[allow(non_snake_case)]
+mod user32 {
+    use std::ffi::c_void;
+    pub type Hwnd = *mut c_void;
+    pub type EnumProc = unsafe extern "system" fn(Hwnd, isize) -> i32;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn EnumWindows(each: Option<EnumProc>, param: isize) -> i32;
+        pub fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        pub fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        pub fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, len: i32) -> i32;
+        pub fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, len: i32) -> i32;
+        pub fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+}
+
+#[cfg(windows)]
+fn uefn_windows() -> Vec<UefnWindow> {
+    use user32::*;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    fn image_is_uefn(pid: u32) -> bool {
+        // SAFETY: a handle opened here is closed here; the buffer outlives the call.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut buf = [0u16; 1024];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) != 0;
+            CloseHandle(handle);
+            ok && String::from_utf16_lossy(&buf[..size as usize]).replace('\\', "/").rsplit('/').next().unwrap_or_default().to_lowercase().starts_with("unrealeditorfortnite")
+        }
+    }
+
+    unsafe extern "system" fn each(hwnd: Hwnd, found: isize) -> i32 {
+        // SAFETY: `found` is the Vec passed to EnumWindows below, alive for the whole call.
+        let found = unsafe { &mut *(found as *mut Vec<(isize, u32, String, String)>) };
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let mut class = [0u16; 256];
+            let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+            let mut title = [0u16; 512];
+            let t = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32).max(0) as usize;
+            found.push((hwnd as isize, pid, String::from_utf16_lossy(&class[..n]), String::from_utf16_lossy(&title[..t])));
+        }
+        1
+    }
+
+    let mut all: Vec<(isize, u32, String, String)> = Vec::new();
+    // SAFETY: the callback only touches `all`, which outlives EnumWindows.
+    unsafe {
+        EnumWindows(Some(each), &mut all as *mut _ as isize);
+    }
+    let mut uefn_pids: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+    all.into_iter()
+        .filter(|(_, pid, _, _)| *uefn_pids.entry(*pid).or_insert_with(|| image_is_uefn(*pid)))
+        .map(|(hwnd, pid, class, title)| UefnWindow { hwnd, pid, class, title })
+        .collect()
+}
+
+#[cfg(windows)]
+fn post_enter(hwnd: isize) -> bool {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const VK_RETURN: usize = 0x0D;
+    const ENTER_SCANCODE: isize = 0x1C;
+    // Slate reads the posted key from its own message pump: the dialog needs no focus, so a
+    // stray Enter can never land in the person's window.
+    let down = 1 | (ENTER_SCANCODE << 16);
+    let up = down | (1 << 30) | (1 << 31);
+    let hwnd = hwnd as user32::Hwnd;
+    // SAFETY: posting to a window handle that may have closed is harmless (the call fails).
+    unsafe { user32::PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, down) != 0 && user32::PostMessageW(hwnd, WM_KEYUP, VK_RETURN, up) != 0 }
+}
+
+// ponytail: UEFN under Wine/Proton (X11) is pressed by Python's XTest path; not here yet.
+#[cfg(not(windows))]
+fn uefn_windows() -> Vec<UefnWindow> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+fn post_enter(_hwnd: isize) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_titles_follow_python() {
+        assert!(is_save_dialog_title("Save Content"));
+        assert!(is_save_dialog_title("Unsaved changes"));
+        assert!(!is_save_dialog_title("Save Level As"));
+        assert!(!is_save_dialog_title("Delete unsaved assets"));
+        assert!(!is_save_dialog_title("Fortnite"));
+    }
+}

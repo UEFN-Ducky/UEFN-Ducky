@@ -1,9 +1,10 @@
 //! The UEFN listener bridge: its HTTP client ([`listener`]) and the editor lease every
-//! write takes ([`gateway`]). No panel method lives here; Epic's and the person's nested
+//! write takes ([`gateway`]), and a Verse build's save-first step ([`save_first`]). No panel method lives here; Epic's and the person's nested
 //! MCP servers are `crate::mcp::nested`.
 
 pub mod gateway;
 pub mod listener;
+pub mod save_first;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,7 +47,16 @@ pub fn routes(_api: Arc<Api>) -> Router {
         let taken = gateway::try_lease(body["chat"].as_str().unwrap_or_default(), body["op"].as_str().unwrap_or_default()).await;
         Json(json!({"taken": taken, "holder": gateway::lease_holder().await}))
     };
+    // A build or push's save-first step, with `work` standing in for the workflow request.
+    let save_first = |Json(body): Json<Value>| async move {
+        if let Some(port) = body["port"].as_u64().and_then(|p| u16::try_from(p).ok()) {
+            listener::listener().set_port(port);
+        }
+        let ran = save_first::around(body["command"].as_str().unwrap_or_default(), async { true }).await;
+        Json(json!({"ran": ran}))
+    };
     Router::new()
+        .route("/__rs/bridge/save_first", post(save_first))
         .route("/__rs/bridge/send", post(send))
         .route("/__rs/bridge/health", post(health))
         .route("/__rs/bridge/lease", post(lease))
