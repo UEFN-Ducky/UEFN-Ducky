@@ -23,6 +23,7 @@ pub mod run;
 pub mod state;
 pub mod toolsets;
 pub mod toon;
+pub mod video;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -204,6 +205,44 @@ pub async fn probe(what: &str, body: &Value) -> Value {
             let cache: Vec<Value> = list(&body["cache"]).iter().map(|c| json!(context::cache_mode(c[0] == true, &text(&c[1]), c[2] == true))).collect();
             let keep: Vec<i64> = list(&body["keep"]).iter().map(context::keep_last_messages).collect();
             json!({"omits": omits, "cache": cache, "keep": keep})
+        }
+        "video" => {
+            let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+            let limits: Vec<Value> = list(&body["limits"])
+                .iter()
+                .map(|l| {
+                    let cap = video::request_image_max(&text(&l[3]), l[4].as_i64());
+                    json!([cap, video::media_limits(&l[0], &l[1], &l[2], cap)])
+                })
+                .collect();
+            let mimes: Vec<Value> = list(&body["mimes"]).iter().map(|m| json!([video::gemini_inline_mime(&text(&m[0]), m[1].as_i64().unwrap_or(0)), video::normalize_video_mime(&text(&m[0]), &text(&m[2]))])).collect();
+            let mut per_message: Vec<Vec<Value>> = list(&body["budget"]).iter().map(list).collect();
+            video::apply_media_budget(&mut per_message, body["gemini"] == true, body["image_budget"].as_i64().unwrap_or(0));
+            let (stage, resolve, safe) = (list(&body["stage"]), list(&body["resolve"]), list(&body["safe"]));
+            let disk = tokio::task::spawn_blocking(move || {
+                let app = crate::app_data_dir();
+                let policy = crate::files::ignore::IgnorePolicy::new(crate::files::ignore::BUILTIN_RULES.iter().map(|r| r.to_string()).collect(), Vec::new(), false);
+                let staged: Vec<Value> = stage
+                    .iter()
+                    .map(|s| match video::stage_video(&app, &policy, &text(&s[0]), &text(&s[1]), &text(&s[2]), s[3].as_i64().unwrap_or(0)) {
+                        Ok(v) => v,
+                        Err(e) => json!({"error": e}),
+                    })
+                    .collect();
+                let resolved: Vec<Value> = resolve.iter().map(|id| json!(video::resolve_staged(&app, &policy, &text(id)).map(|p| p.to_string_lossy().into_owned()))).collect();
+                let safe: Vec<Value> = safe
+                    .iter()
+                    .map(|s| {
+                        let suffixes: Vec<String> = s[1].as_array().into_iter().flatten().map(text).collect();
+                        let suffixes: Vec<&str> = suffixes.iter().map(String::as_str).collect();
+                        json!(video::safe_media_path(&app, &policy, &text(&s[0]), &suffixes).map(|p| p.map(|p| p.to_string_lossy().into_owned())))
+                    })
+                    .collect();
+                json!({"stage": staged, "resolve": resolved, "safe": safe})
+            })
+            .await
+            .unwrap_or_else(|e| json!({"error": e.to_string()}));
+            json!({"limits": limits, "mimes": mimes, "budget": per_message, "disk": disk})
         }
         "toolsets" => {
             let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
