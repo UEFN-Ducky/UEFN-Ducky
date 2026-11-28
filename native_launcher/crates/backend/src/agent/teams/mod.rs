@@ -11,6 +11,7 @@ pub mod orchestrator;
 pub mod seats;
 pub mod swarm;
 pub mod swarm_create;
+pub mod swarm_preview;
 pub mod swarm_routing;
 pub mod tools;
 

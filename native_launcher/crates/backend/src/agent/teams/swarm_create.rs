@@ -69,7 +69,7 @@ static NOT_SLUG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9]+").ex
 
 /// `files_in`: the paths on a body's Files line, its backticked names (notes in parentheses
 /// skipped), else its comma-separated words.
-fn files_in(body: &str) -> Vec<String> {
+pub(super) fn files_in(body: &str) -> Vec<String> {
     let Some(found) = FILES_LINE.captures(body) else { return Vec::new() };
     let text = PARENS.replace_all(&found[1], "").to_string();
     let ticks: Vec<String> = TICKS.captures_iter(&text).map(|c| c[1].trim().to_string()).collect();
@@ -205,7 +205,7 @@ fn seat_lanes(plan: &Value, repo_files: Option<&[String]>) -> Vec<Value> {
 }
 
 /// `step_deps`: {step id: the step ids it waits for}, from step and seat `after` refs.
-fn step_deps(seats: &[Value], expand: &HashMap<String, Vec<String>>) -> HashMap<String, Vec<String>> {
+pub(super) fn step_deps(seats: &[Value], expand: &HashMap<String, Vec<String>>) -> HashMap<String, Vec<String>> {
     let mut refs = expand.clone();
     for seat in seats {
         let own: Vec<String> = list(&seat["steps"]).iter().map(|st| s(&st["id"])).collect();
