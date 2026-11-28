@@ -1,0 +1,311 @@
+//! The UEFN listener's HTTP client (`backend/bridge/client.py`): one POST per command, no
+//! health GET or port scan first, and nothing polls it in the background
+//! (`decision/no-background-uefn`). Commands go one at a time, as the listener runs them;
+//! each waits as long as its own `timeout` says and holds no call that is not a
+//! listener command.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+pub const DEFAULT_PORT: u16 = 4200;
+pub const REQUEST_TIMEOUT_S: f64 = 30.0;
+const POST_TIMEOUT_COOLDOWN_S: f64 = 2.0;
+const BUSY_RETRY_SLEEP_S: f64 = 0.15;
+const BUSY_RETRY_SLEEP_MAX_S: f64 = 1.0;
+const BUSY_FAIL_FAST_S: f64 = 10.0;
+const CACHE_MAX_ENTRIES: usize = 256;
+
+pub const BUSY_HINT: &str = "Listener busy — another editor command is still running. \
+                             Call only ONE heavy editor tool per assistant message; wait for its result before the next. \
+                             Never os.walk Fortnite/AppData from execute_python.";
+
+const READ_COMMANDS: &[&str] = &[
+    "ping", "status", "get_log", "get_editor_log", "get_all_actors", "get_selected_actors", "get_actor_properties",
+    "list_assets", "get_asset_info", "get_selected_assets", "does_asset_exist", "search_assets", "get_project_info",
+    "get_level_info", "get_viewport_camera", "revision_status",
+];
+
+fn cache_ttl(command: &str) -> Option<f64> {
+    Some(match command {
+        "get_project_info" => 30.0,
+        "get_level_info" => 15.0,
+        "does_asset_exist" => 10.0,
+        "ping" => 5.0,
+        "search_assets" | "list_assets" => 12.0,
+        "get_all_actors" => 10.0,
+        _ => return None,
+    })
+}
+
+pub fn is_read_command(command: &str) -> bool {
+    READ_COMMANDS.contains(&command)
+}
+
+/// A failed command, by the exception Python raises for it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BridgeError {
+    /// `ConnectionError`: UEFN is closed or the listener is down.
+    Offline(String),
+    /// `RuntimeError`: the listener answered with a failure, or stayed busy.
+    Failed(String),
+    /// `TimeoutError`: no answer within the call's own timeout.
+    Timeout(String),
+}
+
+impl BridgeError {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            BridgeError::Offline(_) => "ConnectionError",
+            BridgeError::Failed(_) => "RuntimeError",
+            BridgeError::Timeout(_) => "TimeoutError",
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            BridgeError::Offline(m) | BridgeError::Failed(m) | BridgeError::Timeout(m) => m,
+        }
+    }
+}
+
+/// A float as Python's `str()` prints it in an f-string: `30.0`, `2.5`.
+pub fn py_float(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e16 {
+        format!("{value:.1}")
+    } else {
+        format!("{value}")
+    }
+}
+
+pub fn offline_error(port: u16) -> BridgeError {
+    BridgeError::Offline(format!(
+        "UEFN isn't open with an island (listener offline on port {port}). Do NOT retry until it is: skip this \
+         step and keep going with the rest. Verse file edits, workspace_list_verse_errors, digests, ducky_* and \
+         blender_* work without it."
+    ))
+}
+
+const NOT_RUNNING: &str = "UEFN listener is not running. Start it in UEFN: Tools → Execute Python Script → \
+                           %LOCALAPPDATA%/UEFN-Ducky/listener/launch_listener.py (UEFN ForceEnablePython often \
+                           skips project Content/Python/init_unreal.py). Or restart UEFN after Ducky installs \
+                           Documents/UnrealEngine/Python/init_unreal.py";
+
+pub struct Listener {
+    port: AtomicU16,
+    /// One command at a time (`client._listener_lock`).
+    lock: tokio::sync::Mutex<()>,
+    cache: Mutex<HashMap<(String, String), (Instant, Value)>>,
+    last_ok: Mutex<Option<Instant>>,
+    http: reqwest::Client,
+}
+
+static LISTENER: LazyLock<Listener> = LazyLock::new(|| {
+    let port = std::env::var("PORT").ok().and_then(|p| p.trim().parse().ok()).unwrap_or(DEFAULT_PORT);
+    Listener::new(port)
+});
+
+/// This process's listener client.
+pub fn listener() -> &'static Listener {
+    &LISTENER
+}
+
+fn client_tag() -> String {
+    let run = std::env::var("DUCKY_RUN_ID").unwrap_or_default();
+    let run = run.trim();
+    format!("panel:{}{}", std::process::id(), if run.is_empty() { String::new() } else { format!(":{run}") })
+}
+
+impl Listener {
+    pub fn new(port: u16) -> Listener {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap_or_default();
+        Listener { port: AtomicU16::new(port), lock: tokio::sync::Mutex::new(()), cache: Mutex::default(), last_ok: Mutex::default(), http }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port.load(Ordering::Relaxed)
+    }
+
+    /// `set_port_override`: the stdio `--port`, or a test's stand-in listener.
+    pub fn set_port(&self, port: u16) {
+        self.port.store(port, Ordering::Relaxed);
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Seconds since a command last got an answer (None: never).
+    pub fn since_last_ok(&self) -> Option<f64> {
+        self.last_ok.lock().unwrap_or_else(|e| e.into_inner()).map(|at| at.elapsed().as_secs_f64())
+    }
+
+    fn get(&self, port: u16, timeout: f64) -> reqwest::RequestBuilder {
+        let mut req = self.http.get(format!("http://127.0.0.1:{port}")).timeout(Duration::from_secs_f64(timeout)).header("X-Ducky-Client", client_tag());
+        if let Some(version) = std::env::var("UEFN_DUCKY_APP_VERSION").ok().filter(|v| !v.trim().is_empty()) {
+            req = req.header("X-Ducky-Version", version.trim().to_string());
+        }
+        req
+    }
+
+    /// `listener_get_health`: the listener's `GET /` answer, None when it does not answer.
+    pub async fn health(&self, timeout: f64) -> Option<Value> {
+        let resp = self.get(self.port(), timeout).send().await.ok()?;
+        serde_json::from_slice(&resp.bytes().await.ok()?).ok()
+    }
+
+    /// `listener_ping_port`.
+    pub async fn ping_port(&self, port: u16, timeout: f64) -> bool {
+        let Ok(resp) = self.get(port, timeout).send().await else { return false };
+        let body: Value = resp.bytes().await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        body["status"] == "ok"
+    }
+
+    async fn busy_message(&self, command: &str) -> String {
+        let health = self.health(0.5).await.unwrap_or_default();
+        let current = health["current_command"].as_str().filter(|c| !c.trim().is_empty()).or_else(|| health["last_command"].as_str()).unwrap_or_default().trim().to_string();
+        let running = if current.is_empty() { String::new() } else { format!(" running `{current}`") };
+        // ponytail: Python adds the UEFN Save-prompt / popup hint here; the window look is R4.3b's.
+        format!("Editor busy{running} — do not re-issue `{command}`, wait for the current command to finish. {BUSY_HINT}")
+    }
+
+    /// `_post_json_locked`: the listener's whole answer body, waiting out its 503 busy answers.
+    async fn post(&self, port: u16, command: &str, params: &Value, timeout: f64) -> Result<Value, BridgeError> {
+        let payload = serde_json::to_vec(&json!({"command": command, "params": if params.is_object() { params.clone() } else { json!({}) }})).unwrap_or_default();
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(1.0));
+        let mut busy_since: Option<Instant> = None;
+        let mut attempt = 0i32;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if busy_since.is_some() {
+                    return Err(BridgeError::Failed(self.busy_message(command).await));
+                }
+                return Err(BridgeError::Timeout(format!("Command '{command}' timed out waiting for listener idle")));
+            }
+            let mut req = self
+                .http
+                .post(format!("http://127.0.0.1:{port}"))
+                .timeout(remaining.max(Duration::from_millis(500)))
+                .header("Content-Type", "application/json")
+                .header("X-Ducky-Listener", "1")
+                .header("X-Ducky-Client", client_tag())
+                .body(payload.clone());
+            if let Some(version) = std::env::var("UEFN_DUCKY_APP_VERSION").ok().filter(|v| !v.trim().is_empty()) {
+                req = req.header("X-Ducky-Version", version.trim().to_string());
+            }
+            let sent = async {
+                let resp = req.send().await?;
+                let status = resp.status().as_u16();
+                Ok::<_, reqwest::Error>((status, resp.bytes().await?))
+            }
+            .await;
+            match sent {
+                Ok((503, _)) => {
+                    let since = *busy_since.get_or_insert_with(Instant::now);
+                    if since.elapsed().as_secs_f64() >= BUSY_FAIL_FAST_S {
+                        return Err(BridgeError::Failed(self.busy_message(command).await));
+                    }
+                    let sleep = (BUSY_RETRY_SLEEP_S * 2f64.powi(attempt.max(0))).min(BUSY_RETRY_SLEEP_MAX_S);
+                    tokio::time::sleep(Duration::from_secs_f64(sleep)).await;
+                    attempt += 1;
+                }
+                // Any other HTTP error: Python's HTTPError, which reads as "not running".
+                Ok((status, _)) if status >= 400 => return Err(BridgeError::Offline(NOT_RUNNING.into())),
+                Ok((_, raw)) => return serde_json::from_slice(&raw).map_err(|_| BridgeError::Offline(NOT_RUNNING.into())),
+                Err(e) if e.is_timeout() => {
+                    tokio::time::sleep(Duration::from_secs_f64(POST_TIMEOUT_COOLDOWN_S)).await;
+                    // ponytail: Python adds blocked_call_hint() (open UEFN popups); R4.3b's window look.
+                    return Err(BridgeError::Timeout(format!("Command '{command}' timed out after {}s.", py_float(timeout))));
+                }
+                Err(e) if e.is_connect() => return Err(offline_error(port)),
+                Err(_) if command == "reload_listener" => {
+                    // The listener restarts its own server: a cut connection is the reload happening.
+                    return Ok(json!({"success": true, "result": {"ok": true, "reloaded": true, "note": "The listener restarted before it could answer."}}));
+                }
+                // Reset or cut after the request went out: the command may still run in UEFN.
+                Err(_) => {
+                    return Err(BridgeError::Timeout(format!(
+                        "UEFN got '{command}' but did not answer in time: it may still be running there. Do not send it \
+                         again; wait until the editor is idle (ducky_get_status busy=false), then check its result."
+                    )))
+                }
+            }
+        }
+    }
+
+    /// `send_command`: the command's `result`, through the editor gateway (a write waits for
+    /// `chat`'s turn at the editor lease).
+    pub async fn send(&self, chat: &str, command: &str, params: &Value, timeout: f64) -> Result<Value, BridgeError> {
+        let mutating = !is_read_command(command);
+        if mutating {
+            super::gateway::take_lease(chat, command).await.map_err(BridgeError::Failed)?;
+        }
+        self.send_now(command, params, timeout).await
+    }
+
+    async fn send_now(&self, command: &str, params: &Value, timeout: f64) -> Result<Value, BridgeError> {
+        let ttl = cache_ttl(command);
+        let key = (command.to_string(), canonical(params));
+        if ttl.is_some() {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, (until, _)| *until > Instant::now());
+            if let Some((_, hit)) = cache.get(&key) {
+                return Ok(hit.clone());
+            }
+        }
+        let port = self.port();
+        let body = {
+            let _one_at_a_time = self.lock.lock().await;
+            self.post(port, command, params, timeout).await?
+        };
+        *self.last_ok.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        if body["success"] != true {
+            let error = body["error"].as_str().map(str::to_string).unwrap_or_else(|| if body["error"].is_null() { "Unknown error".into() } else { body["error"].to_string() });
+            let tb = body["traceback"].as_str().unwrap_or_default();
+            return Err(BridgeError::Failed(format!("UEFN command '{command}' failed: {error}\n{tb}").trim().to_string()));
+        }
+        let result = body.get("result").cloned().unwrap_or(json!({}));
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_read_command(command) {
+            // A write drops every cached read but get_project_info (no command changes the island).
+            cache.retain(|(cmd, _), _| cmd == "get_project_info");
+        } else if let Some(ttl) = ttl {
+            if cache.len() >= CACHE_MAX_ENTRIES {
+                cache.clear(); // ponytail: Python drops the oldest; all of them is enough at 256
+            }
+            cache.insert(key, (Instant::now() + Duration::from_secs_f64(ttl), result.clone()));
+        }
+        Ok(result)
+    }
+}
+
+/// `json.dumps(params, sort_keys=True)`'s role: one key for the same arguments.
+fn canonical(params: &Value) -> String {
+    fn sorted(v: &Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                let mut keys: Vec<_> = map.keys().collect();
+                keys.sort();
+                Value::Object(keys.into_iter().map(|k| (k.clone(), sorted(&map[k]))).collect())
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    sorted(params).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_words() {
+        assert_eq!(py_float(30.0), "30.0");
+        assert_eq!(py_float(2.5), "2.5");
+        assert_eq!(canonical(&json!({"b": 1, "a": {"d": 2, "c": 3}})), canonical(&json!({"a": {"c": 3, "d": 2}, "b": 1})));
+        assert!(is_read_command("ping") && !is_read_command("execute_python"));
+        assert_eq!(offline_error(4200).kind(), "ConnectionError");
+    }
+}

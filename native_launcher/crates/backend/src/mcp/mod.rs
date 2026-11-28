@@ -1,5 +1,6 @@
-//! The MCP server agents connect to ([`server`]), its calls' time limits ([`limits`]) and
-//! its link to the Python tool server ([`passthrough`]). No panel method lives here.
+//! The MCP server agents connect to ([`server`]), its calls' time limits ([`limits`]), its
+//! link to the Python tool server ([`passthrough`]) and the nested MCP servers it calls
+//! ([`nested`]). No panel method lives here.
 //!
 //! Tools that move to Rust come from `crate::tools` (R4-T) — the shape agreed for it:
 //! `tools::catalog() -> Vec<Value>` (finished, lean tools/list rows) and
@@ -7,6 +8,7 @@
 //! CallToolResult body; None = not a Rust tool, so it passes through).
 
 pub mod limits;
+pub mod nested;
 pub mod passthrough;
 pub mod server;
 
@@ -33,5 +35,15 @@ pub fn routes(_api: Arc<Api>) -> Router {
         let limit = limits::call_limit(name, inner, false);
         Json(json!({"inner": inner, "limit": limit, "message": limit.map(|l| limits::timed_out_message(inner, l))}))
     };
-    server::router().merge(Router::new().route("/__rs/mcp/limit", post(limit)))
+    // One nested MCP call, on the server a test names (`deadline`: its own limit).
+    let nested = |Json(body): Json<Value>| async move {
+        let s = |k: &str| body[k].as_str().unwrap_or_default().to_string();
+        let args = body.get("arguments").cloned().unwrap_or(json!({}));
+        let out = nested::pool().call_tool(&s("server"), &s("url"), &s("tool"), &args, body["uefn"] == true, body["deadline"].as_f64()).await;
+        Json(match out {
+            Ok(text) => json!({"ok": true, "text": text}),
+            Err(error) => json!({"ok": false, "error": error}),
+        })
+    };
+    server::router().merge(Router::new().route("/__rs/mcp/limit", post(limit)).route("/__rs/mcp/nested", post(nested)))
 }

@@ -1,0 +1,238 @@
+//! Nested MCP servers over streamable HTTP (`backend/mcp_plugins/client_pool.py`): Epic's
+//! in-editor MCP and the person's own HTTP servers. One session per server, opened on its
+//! first call (never probed in the background); each call its own request, so a hung
+//! server holds only the calls made to it.
+//!
+//! An Epic UEFN call gets its deadline (`call_limits.epic_call_limit`): past it the agent
+//! hears why and UEFN's work is never cancelled. Any other server's call stops at
+//! [`TOOL_TIMEOUT_S`]. Not here yet: stdio servers (they stay in the Python sidecar), the
+//! Save-prompt watchdog and the popup look during an Epic call (R4.3b's window tools).
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::limits;
+
+pub const EPIC_MCP_SERVER_ID: &str = "unreal-mcp";
+pub const EPIC_MCP_DEFAULT_URL: &str = "http://127.0.0.1:8000/mcp";
+pub const TOOL_TIMEOUT_S: f64 = 180.0;
+pub const EPIC_CALL_LIMIT_S: f64 = 120.0;
+pub const HTTP_CONNECT_TIMEOUT_S: f64 = 2.0;
+pub const TOGGLE_HINT: &str = "toggle this MCP (Settings → MCPs, or ducky_mcp_set_plugin) when the task is done.";
+const PROTOCOL: &str = "2025-06-18";
+
+/// `call_limits.epic_call_limit`.
+pub fn epic_call_limit(heavy: bool) -> f64 {
+    if heavy {
+        limits::EPIC_HEAVY_LIMIT_S
+    } else {
+        EPIC_CALL_LIMIT_S
+    }
+}
+
+/// `mcp_content_to_text`: the text blocks, one per line; images, audio and resources skipped.
+pub fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .map(|b| b["text"].as_str().map(str::to_string).unwrap_or_else(|| b["text"].to_string()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    }
+}
+
+/// Python's `json.dumps` (", " and ": " separators, ASCII only) for a flat object.
+fn py_dumps(fields: &[(&str, Value)]) -> String {
+    let ascii = |s: String| s.chars().map(|c| if c.is_ascii() { c.to_string() } else { c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("\\u{u:04x}")).collect() }).collect::<String>();
+    let parts: Vec<String> = fields.iter().map(|(k, v)| format!("{}: {}", ascii(json!(k).to_string()), ascii(v.to_string()))).collect();
+    format!("{{{}}}", parts.join(", "))
+}
+
+struct Session {
+    url: String,
+    id: Mutex<Option<String>>,
+}
+
+pub struct NestedPool {
+    http: reqwest::Client,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+}
+
+static POOL: LazyLock<NestedPool> = LazyLock::new(NestedPool::new);
+
+pub fn pool() -> &'static NestedPool {
+    &POOL
+}
+
+enum Failure {
+    /// No answer in time.
+    Late,
+    /// The server answered with a JSON-RPC error.
+    Rpc(String),
+    /// The connection failed or the answer could not be read.
+    Broken(String),
+}
+
+impl NestedPool {
+    pub fn new() -> NestedPool {
+        let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs_f64(HTTP_CONNECT_TIMEOUT_S)).build().unwrap_or_default();
+        NestedPool { http, sessions: Mutex::default() }
+    }
+
+    /// One JSON-RPC request (or a notification when `id` is null) and its answer.
+    async fn rpc(&self, session: &Session, id: Value, method: &str, params: Value, timeout: Option<f64>) -> Result<Value, Failure> {
+        let mut body = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        if !id.is_null() {
+            body["id"] = id.clone();
+        }
+        let mut req = self.http.post(&session.url).header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream").body(body.to_string());
+        if let Some(sid) = session.id.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        if let Some(t) = timeout {
+            req = req.timeout(Duration::from_secs_f64(t));
+        }
+        let resp = req.send().await.map_err(|e| if e.is_timeout() { Failure::Late } else { Failure::Broken(e.to_string()) })?;
+        if let Some(sid) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+            *session.id.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.to_string());
+        }
+        let status = resp.status();
+        let sse = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/event-stream"));
+        let raw = resp.bytes().await.map_err(|e| if e.is_timeout() { Failure::Late } else { Failure::Broken(e.to_string()) })?;
+        if id.is_null() {
+            return Ok(Value::Null);
+        }
+        if !status.is_success() {
+            return Err(Failure::Broken(format!("HTTP {}", status.as_u16())));
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let answer = if sse {
+            // Each event's data lines; the answer is the one with this request's id.
+            text.split("\n\n")
+                .filter_map(|event| {
+                    let data: Vec<&str> = event.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim_start).collect();
+                    serde_json::from_str::<Value>(&data.join("\n")).ok()
+                })
+                .find(|msg| msg["id"] == id)
+        } else {
+            serde_json::from_str::<Value>(&text).ok()
+        };
+        let answer = answer.ok_or_else(|| Failure::Broken("no answer in the reply".into()))?;
+        if let Some(error) = answer.get("error").filter(|e| !e.is_null()) {
+            return Err(Failure::Rpc(error["message"].as_str().map(str::to_string).unwrap_or_else(|| error.to_string())));
+        }
+        Ok(answer.get("result").cloned().unwrap_or(json!({})))
+    }
+
+    async fn session(&self, server: &str, url: &str) -> Result<Arc<Session>, String> {
+        let found = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(server).filter(|s| s.url == url).cloned();
+        if let Some(found) = found {
+            return Ok(found);
+        }
+        let session = Arc::new(Session { url: url.to_string(), id: Mutex::new(None) });
+        let init = json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "uefn-ducky", "version": env!("CARGO_PKG_VERSION")}});
+        self.rpc(&session, json!("ducky-init"), "initialize", init, Some(TOOL_TIMEOUT_S)).await.map_err(|f| match f {
+            Failure::Late => "timed out".to_string(),
+            Failure::Rpc(m) | Failure::Broken(m) => m,
+        })?;
+        let _ = self.rpc(&session, Value::Null, "notifications/initialized", json!({}), Some(10.0)).await;
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(server.to_string(), Arc::clone(&session));
+        Ok(session)
+    }
+
+    /// Close `server`'s session: its next call opens a new one.
+    pub fn forget(&self, server: &str) {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(server);
+    }
+
+    /// `server`'s tools (`tools/list`), or why not.
+    pub async fn list_tools(&self, server: &str, url: &str) -> Result<Vec<Value>, String> {
+        let session = self.session(server, url).await?;
+        match self.rpc(&session, json!("ducky-list"), "tools/list", json!({}), Some(TOOL_TIMEOUT_S)).await {
+            Ok(list) => Ok(list["tools"].as_array().cloned().unwrap_or_default()),
+            Err(Failure::Late) => Err("timed out".into()),
+            Err(Failure::Rpc(m)) | Err(Failure::Broken(m)) => {
+                self.forget(server);
+                Err(m)
+            }
+        }
+    }
+
+    /// `PluginClientPool.call_tool`: the tool's text, or the words the agent hears.
+    /// `uefn`: the server is Epic's MCP in UEFN (not Unreal Editor). `deadline`: a test's own limit.
+    pub async fn call_tool(&self, server: &str, url: &str, tool: &str, arguments: &Value, uefn: bool, deadline: Option<f64>) -> Result<String, String> {
+        let epic = server == EPIC_MCP_SERVER_ID;
+        let session = self.session(server, url).await.map_err(|detail| {
+            format!(
+                "Nested MCP '{server}' session unavailable for tool '{tool}': {detail}. The server may answer TCP but have a \
+                 dead MCP session — use the Ducky fallback tool for this step; {TOGGLE_HINT}"
+            )
+        })?;
+        let uefn_call = epic && uefn;
+        let limit = if uefn_call { Some(deadline.unwrap_or_else(|| epic_call_limit(crate::bridge::gateway::epic_tool_heavy(tool, arguments)))) } else if epic { None } else { Some(deadline.unwrap_or(TOOL_TIMEOUT_S)) };
+        let id = json!(format!("ducky-call-{}", crate::api::uuid4()));
+        let params = json!({"name": tool, "arguments": if arguments.is_object() { arguments.clone() } else { json!({}) }});
+        match self.rpc(&session, id, "tools/call", params, limit).await {
+            Err(Failure::Late) if uefn_call => {
+                // The editor's work goes on; the agent hears why it was not waited for.
+                let limit = limit.unwrap_or(EPIC_CALL_LIMIT_S);
+                let op = format!("unreal__{tool}");
+                Err(py_dumps(&[("ok", json!(false)), ("reason", json!("no_answer")), ("message", json!(limits::no_answer_message(&op, limit)))]))
+            }
+            Err(Failure::Late) => Err(format!(
+                "Nested MCP '{server}' tool '{tool}' timed out after {:.0}s — server reachable but unresponsive. If the app this \
+                 server drives shows a dialog, ducky_app_popups(app=...) shows it and ducky_app_popup_press answers it. Else use \
+                 the Ducky fallback tool for this step; {TOGGLE_HINT}",
+                limit.unwrap_or(TOOL_TIMEOUT_S)
+            )),
+            Err(Failure::Rpc(_)) | Err(Failure::Broken(_)) => {
+                // It may have run: the session is retired, the call never replayed.
+                self.forget(server);
+                Err(format!("Nested MCP '{server}' tool '{tool}' connection failed; execution may have occurred. Check the result before retrying."))
+            }
+            Ok(result) => {
+                let text = content_text(&result["content"]);
+                if epic && epic_not_found(&text) {
+                    let trimmed: String = text.trim().chars().take(4000).collect();
+                    return Err(format!("Epic MCP: {trimmed}"));
+                }
+                if result["isError"] == true {
+                    let trimmed: String = text.trim().chars().take(4000).collect();
+                    return Err(format!("{server} {tool} failed: {trimmed}"));
+                }
+                Ok(text)
+            }
+        }
+    }
+}
+
+impl Default for NestedPool {
+    fn default() -> Self {
+        NestedPool::new()
+    }
+}
+
+/// `client_pool._EPIC_NOT_FOUND`: Epic's plain-text answer for an unknown toolset or tool.
+fn epic_not_found(text: &str) -> bool {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\s*(?:Error:\s*)?(?:(?:Toolset|Tool) '[^']+' not found|Unknown tool \S+)").expect("pattern"));
+    RE.is_match(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words() {
+        assert_eq!(content_text(&json!([{"type": "text", "text": "a"}, {"type": "image", "data": "x"}, {"type": "text", "text": "b"}])), "a\nb");
+        assert!(epic_not_found("Toolset 'X.Y' not found"));
+        assert!(!epic_not_found("log: Toolset 'X.Y' not found"));
+        assert_eq!(py_dumps(&[("ok", json!(false)), ("m", json!("é"))]), "{\"ok\": false, \"m\": \"\\u00e9\"}");
+    }
+}
