@@ -6,12 +6,10 @@
 //! `ducky_group_set_leader`, `ducky_group_stop`, `ducky_agent_send`, `ducky_agent_inbox`,
 //! `ducky_group_create`, `ducky_create_folder`, `ducky_group_add_member`, `ducky_group_invite`,
 //! `ducky_team_status`, `ducky_team_lock`, `ducky_agent_list`, `ducky_agent_transcript`,
-//! `ducky_agent_stop`, `ducky_append_chat_message`.
+//! `ducky_agent_stop`, `ducky_append_chat_message`, `ducky_send_chat_message`, `ducky_spawn_chat`.
 //!
 //! Still Python's (each a Hand-off):
-//! - `ducky_spawn_chat`, `ducky_send_chat_message`, `ducky_recycle_member`, `ducky_swarm_create`:
-//!   Hand-off: agent/turn — a chat-runner `turn` for `agents::start_message` (a chat's profile
-//!   and model to one turn).
+//! - `ducky_recycle_member`, `ducky_swarm_create`: being ported (R5.5g).
 //! - `ducky_finish_team`: Hand-off: files/tick_gate — the lane's commits and dirty files for
 //!   the card; Hand-off: terminals — closing the team's terminals.
 //! - `ducky_task_handoff`: Hand-off: tasks — the epic task store's `build_handoff_prompt`.
@@ -88,6 +86,8 @@ pub fn tools() -> HashMap<&'static str, Run> {
         tool!("ducky_agent_transcript", agent_transcript),
         tool!("ducky_agent_stop", agent_stop),
         tool!("ducky_append_chat_message", append_chat_message),
+        tool!("ducky_send_chat_message", send_chat_message),
+        tool!("ducky_spawn_chat", spawn_chat),
     ])
 }
 
@@ -379,25 +379,70 @@ async fn group_add_member(args: &Value, _who: &Value) -> Out {
     ok("group_add_member", crate::api::chats::group_add_member(app()?, sent).await?)
 }
 
-/// `_resolve_group_hub_id(group_id)`: a hub, a member's group, or a group folder's hub;
-/// None when the id names none of those (the invite then passes it on as given).
-async fn resolve_hub(api: &Arc<Api>, gid: &str) -> Option<String> {
-    let hub = chat(api, gid).await;
-    if let Some(hub) = &hub {
-        if truthy(&hub["is_group"]) {
-            return Some(gid.to_string());
-        }
-        let parent = field(hub, "parent_conv_id");
-        if !parent.is_empty() && chat(api, &parent).await.is_some_and(|p| truthy(&p["is_group"])) {
-            return Some(parent);
-        }
-        return None;
+/// `_resolve_group_hub_id(group_id, folder_id)`: a hub, a member's group, or a group
+/// folder's hub ("" for neither id); an id that names none of those is refused.
+async fn resolve_group_hub_id(api: &Arc<Api>, group_id: &str, folder_id: &str) -> Result<String, String> {
+    let (gid, fid) = (group_id.trim(), folder_id.trim());
+    if gid.is_empty() {
+        return folder_hub(api, fid).await;
     }
-    if gid == "default" {
-        return Some(String::new());
+    match chat(api, gid).await {
+        Some(hub) if truthy(&hub["is_group"]) => return Ok(gid.to_string()),
+        Some(hub) => {
+            // A member's chat id (what a spawn answered with) means the group it sits in.
+            let parent = field(&hub, "parent_conv_id");
+            if !parent.is_empty() && chat(api, &parent).await.is_some_and(|p| truthy(&p["is_group"])) {
+                return Ok(parent);
+            }
+        }
+        // A group's folder id.
+        None if fid.is_empty() => {
+            if let Ok(found) = folder_hub(api, gid).await {
+                return Ok(found);
+            }
+        }
+        None => {}
     }
-    let folders = folder_rows(api).await.ok()?;
-    folders.iter().find(|f| field(f, "id") == gid).map(|f| field(f, "group_hub_id")).filter(|h| !h.is_empty())
+    Err(format!("{} is not a group hub. Pass the group hub id from ducky_group_create.", repr(&json!(gid))))
+}
+
+async fn folder_hub(api: &Arc<Api>, fid: &str) -> Result<String, String> {
+    if fid.is_empty() || fid == "default" {
+        return Ok(String::new());
+    }
+    let folders = folder_rows(api).await?;
+    match folders.iter().find(|f| pystr(&f["id"]) == fid).map(|f| field(f, "group_hub_id")) {
+        Some(hub) if !hub.is_empty() => Ok(hub),
+        _ => Err(format!("Folder {} is not a group folder. Create one with ducky_group_create first.", repr(&json!(fid)))),
+    }
+}
+
+/// `_hub_inside`: group `hub` is `outer` or nested in it (parent chain, then folders).
+async fn hub_inside(api: &Arc<Api>, hub: &str, outer: &str) -> Result<bool, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = hub.to_string();
+    while !cur.is_empty() && seen.insert(cur.clone()) {
+        if cur == outer {
+            return Ok(true);
+        }
+        cur = chat(api, &cur).await.map(|c| field(&c, "parent_conv_id")).unwrap_or_default();
+    }
+    let folders = folder_rows(api).await?;
+    let (inner, outer) = (group_folder_of(hub, &folders), group_folder_of(outer, &folders));
+    Ok(!inner.is_empty() && !outer.is_empty() && folder_inside(&inner, &outer, &folders))
+}
+
+/// `_require_own_team`: an agent seats members only in its own group, one nested in it, or
+/// a group it leads.
+async fn require_own_team(api: &Arc<Api>, hub: &str, me: &str) -> Result<(), String> {
+    if me.is_empty() || me == hub || chat(api, hub).await.is_some_and(|h| field(&h, "leader_conv_id") == me) {
+        return Ok(());
+    }
+    let team = caller_team(api, me, &folder_rows(api).await?).await;
+    if !team.is_empty() && !hub_inside(api, hub, &team).await? {
+        return Err(format!("Spawn inside your own group: {team}"));
+    }
+    Ok(())
 }
 
 /// `_lead_if_leaderless`: the chat seating a member into a group with no leader leads it.
@@ -487,8 +532,9 @@ async fn group_invite(args: &Value, who: &Value) -> Out {
     };
     let pid = Some(field(&profile, "id")).filter(|id| !id.is_empty()).unwrap_or_else(|| ducky.trim().to_string());
     let given = trimmed(args, "group_id");
-    let gid = match resolve_hub(&api, &given).await {
-        Some(hub) if !hub.is_empty() => hub,
+    // An id it doesn't know: the panel answers for it.
+    let gid = match resolve_group_hub_id(&api, &given, "").await {
+        Ok(hub) if !hub.is_empty() => hub,
         _ => given,
     };
     let me = caller(who);
@@ -643,6 +689,321 @@ async fn append_chat_message(args: &Value, _who: &Value) -> Out {
     Ok(json!({"id": id, "title": title, "message_count": count}))
 }
 
+// --------------------------------------------------------------------------- running chats
+
+pub const LEAD_NEEDS_PLAN: &str = "Not sent: your team works from your plan and you have none yet. Write it first with \
+ducky_create_plan, one sub plan per member assigned to its chat id (seat members with \
+ducky_group_invite): assigning a sub plan starts its member.";
+
+/// `_project_root()`: the open island.
+async fn project_root(api: &Api) -> String {
+    crate::api::settings::load(api).await.map(|st| pystr(st.get("uefn_project_root")).trim().to_string()).unwrap_or_default()
+}
+
+/// `_live_plan(load_plan(me))`.
+async fn has_live_plan(api: &Api, me: &str, root: &str) -> bool {
+    let plan = load_plan(api, me, root).await.ok().flatten();
+    plan.is_some_and(|p| !matches!(p.get("status").map(pystr).filter(|s| !s.is_empty()).as_deref().unwrap_or("open"), "archived" | "finished" | "completed"))
+}
+
+/// `_lead_without_plan`: a lead with no live plan gives its members work only through one.
+async fn lead_without_plan(api: &Api, teams: &orchestrator::Teams, me: &str, target: &str, root: &str) -> bool {
+    teams.leads_receiver(me, target) && !has_live_plan(api, me, root).await
+}
+
+/// `_spawn_needs_plan`: seating work into a group the caller leads while its team has
+/// members and it has no plan at all (a finished plan is no reason to refuse).
+async fn spawn_needs_plan(api: &Api, me: &str, hub: &str, root: &str) -> bool {
+    if me.is_empty() {
+        return false;
+    }
+    let lead = chat(api, hub).await.map(|h| field(&h, "leader_conv_id")).unwrap_or_default();
+    if lead != me && !orchestrator::load(api).await.leads_receiver(me, hub) {
+        return false;
+    }
+    load_plan(api, me, root).await.ok().flatten().is_none() && super::keep::team_leaders(&crate::agent::plans::team::all_chats(api).await).contains(me)
+}
+
+/// `a2a_format.sender_label`. ponytail: a copy of `agents::sender_label`, which is private.
+fn sender_label(conv_id: &str, title: &str, coding_agent: &str) -> String {
+    let name = if title.trim().is_empty() { format!("chat {conv_id}") } else { format!("{title} (chat {conv_id})") };
+    let agent = coding_agent.trim();
+    if !agent.is_empty() && coding_agent != "ducky" { format!("{name} [{coding_agent}]") } else { name }
+}
+
+/// `_from_another_ducky`: a ducky's message into another chat says who sent it (else the
+/// receiver reads it as the person's words), and shows in the group chat they share.
+async fn from_another_ducky(api: &Api, receiver: &str, text: &str, sender: &str) -> String {
+    if sender.is_empty() || sender == receiver || text.starts_with("[ducky:") {
+        return text.to_string();
+    }
+    let Some(conv) = chat(api, sender).await else { return text.to_string() };
+    let _ = seats::post(api, sender, receiver, text).await;
+    let role = if orchestrator::load(api).await.leads_receiver(sender, receiver) {
+        "[ducky:agent-message] This is an assignment from your group leader, who directs this team for the user. Do this work (within your role and the user's rules)."
+    } else {
+        "[ducky:agent-message] Sent into your chat by another ducky working for the user."
+    };
+    let own = |k: &str| conv.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let header = format!("[ducky:agent-message] from {}", sender_label(sender, &own("title"), &own("coding_agent")));
+    format!("{header}\n{role}\n[ducky:agent-message] Answer here in this chat; it goes back to them.\n\n{text}")
+}
+
+/// `_acknowledge_chat_message`: the caller acted on what `receiver` reported.
+async fn acknowledge(api: &Api, me: &str, receiver: &str) {
+    if me.is_empty() {
+        return;
+    }
+    if let Ok(mail) = broker::shared(api).await {
+        // A lost acknowledgement leaves its report pending; the message was accepted.
+        let _ = mail.acknowledge_reports(me, receiver).await;
+    }
+}
+
+/// The chat's last assistant reply (`assistant_text` of a finished wait).
+async fn last_reply(api: &Api, conv_id: &str) -> String {
+    let conv = chat_with_messages(api, conv_id).await.ok().flatten().unwrap_or_default();
+    let messages = conv["messages"].as_array().cloned().unwrap_or_default();
+    messages.iter().rev().find(|m| m["role"] == "assistant").and_then(|m| m["content"].as_str()).unwrap_or_default().to_string()
+}
+
+/// `run_message_and_wait` on the chat's runner, with the reply text when it finished.
+async fn run_and_wait(api: &Api, conv_id: &str, text: &str, mode: &str, parent: &str, timeout_sec: f64, cancel_on_timeout: bool) -> Value {
+    let mut outcome = agents::start_and_wait(conv_id, text, parent, timeout_sec, cancel_on_timeout, agents::chat_turn(conv_id, parent, mode)).await;
+    if outcome["status"] == "done" {
+        outcome["assistant_text"] = json!(last_reply(api, conv_id).await);
+    }
+    outcome
+}
+
+/// `run_message(..., queue_if_busy=True)` on the chat's runner: "running" or "queued".
+fn run(conv_id: &str, text: &str, mode: &str, parent: &str) -> &'static str {
+    agents::start_message(conv_id, text, parent, agents::chat_turn(conv_id, parent, mode))
+}
+
+fn mode_of(args: &Value) -> String {
+    Some(arg_str(args, "mode").to_lowercase()).filter(|m| !m.is_empty()).unwrap_or_else(|| "agent".into())
+}
+
+fn number(args: &Value, name: &str, default: f64) -> f64 {
+    args.get(name).and_then(Value::as_f64).unwrap_or(default)
+}
+
+fn merged(mut base: Value, extra: Value) -> Value {
+    if let (Some(base), Value::Object(extra)) = (base.as_object_mut(), extra) {
+        base.extend(extra);
+    }
+    base
+}
+
+async fn send_chat_message(args: &Value, who: &Value) -> Out {
+    let text = truncate(arg_str(args, "message").trim(), MAX_MESSAGE_CHARS);
+    if text.is_empty() {
+        return Err("message must not be empty".into());
+    }
+    let api = app()?;
+    let conv_id = trimmed(args, "conv_id");
+    let Some(target) = chat(&api, &conv_id).await else { return Err(format!("Conversation not found: {}", repr(&json!(conv_id)))) };
+    if field(&target, "folder_id") == "archive" {
+        return Err("Archived chats cannot run agents. Restore this chat or use an active ducky.".into());
+    }
+    let me = caller(who);
+    let root = project_root(&api).await;
+    if !me.is_empty() && me != conv_id {
+        let teams = orchestrator::load(&api).await;
+        let refusal = if works_alone(&api, &teams, &me, &conv_id, &root).await {
+            Some(WORK_ALONE)
+        } else if lead_uses_plan(&api, &teams, &me, &conv_id, &root).await {
+            Some(LEAD_USES_PLAN)
+        } else if lead_without_plan(&api, &teams, &me, &conv_id, &root).await {
+            Some(LEAD_NEEDS_PLAN)
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            return Ok(json!({"status": "not_sent", "sender": me, "reason": reason}));
+        }
+    }
+    let text = from_another_ducky(&api, &conv_id, &text, &me).await;
+    store_context_limit(&api, &conv_id, &arg_str(args, "context_limit")).await?;
+    let mode = mode_of(args);
+    // ponytail: a busy chat always gets the message after its turn; Python lets the
+    // person's own send (no calling chat) replace the running turn instead.
+    if args.get("wait_for_reply").map_or(true, truthy) {
+        // The wait ends; the agent does not: a long task never dies for outlasting it.
+        let wait = number(args, "timeout_sec", 180.0).clamp(5.0, 600.0);
+        let outcome = run_and_wait(&api, &conv_id, &text, &mode, "", wait, false).await;
+        if outcome["status"] != "queued" {
+            acknowledge(&api, &me, &conv_id).await;
+        }
+        return Ok(outcome);
+    }
+    // An agent never cancels the chat it messages: a busy one gets this when its turn ends.
+    let status = run(&conv_id, &text, &mode, "");
+    acknowledge(&api, &me, &conv_id).await;
+    Ok(json!({"status": status, "conv_id": conv_id}))
+}
+
+/// `_seat_model`: a bare model name tied to the agent its caller named ("ducky" = the
+/// model's own API).
+/// ponytail: the provider of a bare model on "ducky" comes from its name's prefix; Python
+/// also asks the plugin gateways and the model capability cache (`infer_provider`).
+fn seat_model(model: &str, coding_agent: &str) -> String {
+    let wanted = model.trim();
+    let agent = coding_agent.trim().to_lowercase().replace('-', "_");
+    if wanted.is_empty() || agent.is_empty() || wanted.contains(':') {
+        return wanted.to_string();
+    }
+    if agent != "ducky" {
+        return format!("{agent}:{wanted}");
+    }
+    let low = wanted.to_lowercase();
+    let provider = [("claude", "anthropic"), ("gpt", "openai"), ("o1", "openai"), ("o3", "openai"), ("o4", "openai"), ("gemini", "gemini"), ("kimi", "kimi"), ("grok", "spacexai")]
+        .iter()
+        .find(|(prefix, _)| low.starts_with(prefix))
+        .map(|(_, p)| *p);
+    provider.map_or_else(|| wanted.to_string(), |p| format!("{p}:{wanted}"))
+}
+
+/// `group_find_or_create` for a spawn; its refusal raises.
+async fn find_or_make_group(api: &Arc<Api>, name: &str, folder_id: &str) -> Result<String, String> {
+    let sent = fields([("name", json!(name)), ("folder_id", json!(folder_id)), ("open_tab", json!(false))]);
+    let made = crate::api::chats::group_find_or_create(Arc::clone(api), sent).await?;
+    if !made.get("ok").is_some_and(truthy) {
+        return Err(made.get("error").filter(|e| truthy(e)).map(pystr).unwrap_or_else(|| "group_create failed".into()));
+    }
+    Ok(field(&made, "id"))
+}
+
+async fn spawn_chat(args: &Value, who: &Value) -> Out {
+    let text = truncate(arg_str(args, "message").trim(), MAX_MESSAGE_CHARS);
+    if text.is_empty() {
+        return Err("message must not be empty".into());
+    }
+    let api = app()?;
+    // With no model the profile's own model seats it.
+    let model = seat_model(&arg_str(args, "model"), &arg_str(args, "coding_agent"));
+    let me = sender(&arg_str(args, "sender"), who);
+    let ducky = arg_str(args, "ducky");
+    if ducky.trim().is_empty() {
+        let roster: Vec<Value> = crate::api::chats::for_teams::list_agent_profiles_available(&api)
+            .await?
+            .iter()
+            .filter(|p| !field(p, "name").is_empty())
+            .map(|p| json!({"name": p["name"], "when_to_use": p.get("when_to_use").filter(|w| truthy(w)).cloned().unwrap_or(json!(""))}))
+            .collect();
+        if roster.is_empty() {
+            return Err("ducky is required".into());
+        }
+        let message = "No ducky selected. Pick the one whose when_to_use best fits this job, then call ducky_spawn_chat again with ducky=<name> and group_id=<hub>.";
+        return Ok(json!({"status": "needs_ducky", "message": message, "duckies": roster}));
+    }
+    let root = project_root(&api).await;
+    let caller_conv = if me.is_empty() { None } else { chat(&api, &me).await };
+    let mut hub = resolve_group_hub_id(&api, &arg_str(args, "group_id"), &arg_str(args, "folder_id")).await?;
+    let folder_name = trimmed(args, "folder_name");
+    if hub.is_empty() && !folder_name.is_empty() {
+        let parent = caller_conv.as_ref().map(|c| field(c, "folder_id")).unwrap_or_default();
+        hub = find_or_make_group(&api, &folder_name, &parent).await?;
+    }
+    if hub.is_empty() {
+        hub = own_group(&api, &me).await;
+    }
+    if let (true, Some(conv)) = (hub.is_empty(), &caller_conv) {
+        // One group named after this chat. Leader is a pointer; the chat is not moved.
+        let title = Some(field(conv, "title")).filter(|t| !t.is_empty()).unwrap_or_else(|| "Group".into());
+        hub = find_or_make_group(&api, &title, &field(conv, "folder_id")).await?;
+    }
+    if hub.is_empty() {
+        return Err("No group to seat this ducky in.".into());
+    }
+    require_own_team(&api, &hub, &me).await?;
+    let name = trimmed(args, "name");
+    let as_leader = arg_bool(args, "as_leader");
+    let lead_seat = as_leader || name.to_lowercase().starts_with("lead:");
+    if !lead_seat {
+        lead_if_leaderless(&api, &hub, &me).await?;
+    }
+    if spawn_needs_plan(&api, &me, &hub, &root).await {
+        return Ok(json!({"status": "not_sent", "sender": me, "reason": LEAD_NEEDS_PLAN}));
+    }
+    let Some(profile) = resolve_ducky_profile(&api, &ducky).await? else {
+        return Err(format!("No ducky named {}. Call ducky_list_duckies to see available duckies.", repr(&json!(ducky))));
+    };
+    let lane = args.get("write_allowed").filter(|v| !v.is_null()).cloned();
+    if lane.is_some() {
+        lane_authority(&api, &hub, who).await?;
+    }
+    let mut ask = fields([
+        ("group_id", json!(hub)),
+        ("profile_id", json!(field(&profile, "id"))),
+        ("write_allowed", lane.unwrap_or(Value::Null)),
+        ("for_agent", json!(true)),
+        ("exclude_conv_id", json!(me)),
+        ("model", json!(model)),
+    ]);
+    if !name.is_empty() {
+        ask.insert("name".into(), json!(name));
+    }
+    let seated = ok("group_invite", seats::group_seat_profile(Arc::clone(&api), ask).await?)?;
+    let member = seated.get("member").cloned().unwrap_or_default();
+    let conv_id = field(&member, "member_conv_id");
+    if conv_id.is_empty() {
+        return Err("group_invite did not return a member_conv_id".into());
+    }
+    if lead_seat {
+        seat_leads(&api, &hub, &conv_id, as_leader).await?;
+    }
+    store_context_limit(&api, &conv_id, &arg_str(args, "context_limit")).await?;
+    let text = from_another_ducky(&api, &conv_id, &text, &me).await;
+    let mode = mode_of(args);
+    let or = |v: String, fallback: &str| if v.is_empty() { fallback.to_string() } else { v };
+    let mut base = json!({
+        "conv_id": conv_id, "title": or(pystr_or(&member["name"]), &ducky), "folder_id": "",
+        "ducky": or(or(pystr_or(&member["ducky_name"]), &pystr_or(&member["name"])), &ducky), "group_id": hub,
+        "coding_agent": or(pystr_or(&member["coding_agent"]), "ducky"), "model": pystr_or(&member["model"]), "provider": "",
+        "write_allowed": member.get("write_allowed").cloned().unwrap_or(Value::Null),
+    });
+    if let Some(fresh) = chat(&api, &conv_id).await {
+        base["folder_id"] = json!(pystr_or(&fresh["folder_id"]));
+        base["model"] = json!(or(pystr_or(&fresh["model"]), &pystr(&base["model"])));
+        base["provider"] = json!(pystr_or(&fresh["provider"]));
+        base["coding_agent"] = json!(or(pystr_or(&fresh["coding_agent"]), &pystr(&base["coding_agent"])));
+    }
+    let parent = if me.is_empty() { hub.clone() } else { me.clone() };
+    let mail = broker::shared(&api).await?;
+    let timeout_sec = number(args, "timeout_sec", 180.0);
+    if args.get("wait_for_reply").map_or(true, truthy) {
+        // External coding agents run until they finish or the person stops them.
+        let external = base["coding_agent"] != "ducky";
+        let wait = if external { 0.0 } else { timeout_sec.clamp(5.0, 900.0) };
+        let mut outcome = run_and_wait(&api, &conv_id, &text, &mode, &parent, wait, !external && me.is_empty()).await;
+        let status = pystr(&outcome["status"]);
+        if (status == "timeout" || status == "queued") && !me.is_empty() {
+            // ponytail: Python also posts the result at once (`on_agent_stopped`) when the
+            // member finished between the wait and here; this thread delivers it at its next end.
+            let rid = mail.open_thread(&me, &conv_id, "", true, crate::store::now()).await?;
+            let lead_in = if status == "queued" {
+                "The member is busy with an earlier task; this one runs right after it.".to_string()
+            } else {
+                format!("No reply within {timeout_sec:.0}s — the member is STILL WORKING.")
+            };
+            outcome["response_id"] = json!(rid);
+            outcome["error"] = json!(format!("{lead_in} Its result will arrive as a [ducky:agent-message] (response_id {rid}). Do NOT re-spawn; finish your turn."));
+        }
+        return Ok(merged(base, outcome));
+    }
+    let response_id = if me.is_empty() { String::new() } else { mail.open_thread(&me, &conv_id, "", true, crate::store::now()).await? };
+    // Queue behind a busy member's turn, never cancel it.
+    let status = run(&conv_id, &text, &mode, &parent);
+    Ok(merged(base, json!({"status": status, "response_id": response_id})))
+}
+
+/// `str(value or "")`.
+fn pystr_or(value: &Value) -> String {
+    if truthy(value) { pystr(value) } else { String::new() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,6 +1019,16 @@ mod tests {
         assert_eq!(ok("m", json!({"ok": false, "error": "Not a group chat"})), Err("Not a group chat".to_string()));
         assert_eq!(ok("group_stop", json!({"ok": false})), Err("group_stop failed".to_string()));
         assert!(ok("m", json!({"ok": true})).is_ok());
+    }
+
+    #[test]
+    fn a_bare_model_is_tied_to_the_named_agent() {
+        assert_eq!(seat_model("gpt-5", ""), "gpt-5");
+        assert_eq!(seat_model("gpt-5", "Codex"), "codex:gpt-5");
+        assert_eq!(seat_model("x", "gemini-cli"), "gemini_cli:x");
+        assert_eq!(seat_model("claude-opus-5", "ducky"), "anthropic:claude-opus-5");
+        assert_eq!(seat_model("cursor:a", "ducky"), "cursor:a");
+        assert_eq!(seat_model("local-thing", "ducky"), "local-thing");
     }
 
     #[test]

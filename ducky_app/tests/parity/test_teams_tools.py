@@ -73,6 +73,15 @@ _CALLS = [
     ("ducky_append_chat_message", {"conv_id": "m1", "role": "assistant", "content": "   "}),
     ("ducky_append_chat_message", {"conv_id": "nobody", "role": "user", "content": "note"}),
     ("ducky_append_chat_message", {"conv_id": "m1", "role": "user", "content": "note"}),
+    # Refusals only: nothing here starts a turn.
+    ("ducky_send_chat_message", {"conv_id": "m1", "message": "  "}),
+    ("ducky_send_chat_message", {"conv_id": "nobody", "message": "hi"}),
+    ("ducky_send_chat_message", {"conv_id": "old", "message": "hi"}),
+    ("ducky_spawn_chat", {"message": " "}),
+    ("ducky_spawn_chat", {"message": "go", "ducky": "x", "group_id": "nobody-at-all"}),
+    ("ducky_spawn_chat", {"message": "go", "ducky": "x", "folder_id": "no-folder"}),
+    ("ducky_spawn_chat", {"message": "go", "ducky": "x"}),
+    ("ducky_spawn_chat", {"message": "go", "ducky": "no-such-ducky", "group_id": "hub"}),
 ]
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}")

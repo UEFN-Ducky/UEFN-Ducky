@@ -45,7 +45,7 @@ fn open_steps(plan: &Value) -> i64 {
 }
 
 /// `_team_leaders`: leads of a live group seating a live member besides its lead.
-fn team_leaders(chats: &[Value]) -> BTreeSet<String> {
+pub(super) fn team_leaders(chats: &[Value]) -> BTreeSet<String> {
     let live: BTreeSet<String> = chats.iter().filter(|c| !archived(c)).map(|c| s(&c["id"])).collect();
     let seated = |group: &Value, lead: &str| {
         group["group_members"].as_array().into_iter().flatten().any(|m| {
