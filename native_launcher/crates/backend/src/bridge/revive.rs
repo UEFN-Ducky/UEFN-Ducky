@@ -44,7 +44,7 @@ async fn call_epic(url: &str, tool: &str, toolset: &str, arguments: Value) -> Re
 /// `probe_epic_mcp().epic_mcp_online`, as a TCP connect to Epic's port.
 /// ponytail: no `epic_mcp_enabled` setting or port-owner check (other editor) here; they come
 /// with the Epic probe's port.
-async fn epic_online(url: &str) -> bool {
+pub(crate) async fn epic_online(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else { return false };
     let (Some(host), Some(port)) = (parsed.host_str().map(String::from), parsed.port_or_known_default()) else { return false };
     let connect = tokio::net::TcpStream::connect((host, port));
@@ -152,7 +152,7 @@ async fn restart_listener(api: Arc<Api>, _args: Map<String, Value>) -> Result<Va
         let message = result["message"].as_str().filter(|m| !m.is_empty()).unwrap_or("Listener restart failed");
         crate::api::reports::record_error(&api, &error_source("listener_restart", &result), message).await;
     }
-    // ponytail: the status cache refresh comes with `get_listener_status`.
+    super::status::refresh(api, EPIC_MCP_DEFAULT_URL);
     Ok(result)
 }
 

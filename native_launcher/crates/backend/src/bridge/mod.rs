@@ -2,7 +2,7 @@
 //! write takes ([`gateway`]), a Verse build's save-first step ([`save_first`]), the island
 //! watch's host ([`island_host`]), the guard against the other PC's locks ([`island_locks`])
 //! and the change record of editor commands ([`editor_ops`], [`editor_record`]). Its panel
-//! method is Restart listener ([`revive`]); Epic's and the person's nested MCP servers are
+//! methods are Restart listener ([`revive`]) and the listener status ([`status`]); Epic's and the person's nested MCP servers are
 //! `crate::mcp::nested`.
 
 pub mod editor_ops;
@@ -13,6 +13,7 @@ pub mod island_locks;
 pub mod listener;
 pub mod revive;
 pub mod save_first;
+pub mod status;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,7 +25,7 @@ use serde_json::{json, Value};
 use crate::api::{Api, Method};
 
 pub fn methods() -> HashMap<&'static str, Method> {
-    revive::methods().into_iter().collect()
+    revive::methods().into_iter().chain(status::methods()).collect()
 }
 
 /// Test routes: one listener command on a stand-in listener's port, its health, and the lease.
@@ -103,7 +104,20 @@ pub fn routes(api: Arc<Api>) -> Router {
         let out = revive::revive(body["epic_url"].as_str().unwrap_or_default(), body["reload_if_online"] != false, wait).await;
         Json(json!({"result": out, "source": revive::error_source("listener_restart", &out)}))
     };
+    // One status fetch against a stand-in listener (`epic_url`: a stand-in Epic MCP port).
+    let status = |Json(body): Json<Value>| async move {
+        if let Some(port) = body["port"].as_u64().and_then(|p| u16::try_from(p).ok()) {
+            listener::listener().set_port(port);
+        }
+        island_host::set_uefn_running_for_tests(body["uefn_running"].as_bool());
+        if body["forget"] == true {
+            status::forget_project();
+        }
+        let s = |k: &str| body[k].as_str().unwrap_or_default().to_string();
+        Json(status::fetch(&s("selected_root"), &s("epic_url")).await)
+    };
     Router::new()
+        .route("/__rs/bridge/status", post(status))
         .route("/__rs/bridge/revive", post(revived))
         .route("/__rs/bridge/island", post(island))
         .route("/__rs/bridge/save_first", post(save_first))
