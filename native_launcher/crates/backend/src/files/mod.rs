@@ -111,11 +111,29 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
         "tick_gate" => {
             let roots: Vec<String> = body["roots"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
             let lane: Option<Vec<String>> = body["lane"].as_array().map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect());
-            match tick_gate::check_tick(&lanes::Env::new(roots, ""), lane.as_deref()).await {
-                tick_gate::Tick::Pass => json!({"tick": null}),
-                tick_gate::Tick::Refuse(why) => json!({"tick": why}),
-                tick_gate::Tick::Python => json!({"tick": "python"}),
-            }
+            // `host`: the plugin host's answer to stand in (`{"issues": [...]}` or `{"error": ...}`);
+            // without it the real host is asked. `sent`: the files the gate asked about.
+            let env = lanes::Env::new(roots, "");
+            let sent = std::sync::Mutex::new(Vec::<String>::new());
+            let tick = match body.get("host").filter(|h| h.is_object()) {
+                Some(host) => {
+                    let answer = match host["error"].as_str() {
+                        Some(err) => Err(err.to_string()),
+                        None => Ok(host["issues"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()),
+                    };
+                    tick_gate::check_with(&env, lane.as_deref(), |files| {
+                        sent.lock().unwrap().extend(files.iter().map(|f| f.to_string_lossy().replace('\\', "/")));
+                        async move { answer }
+                    })
+                    .await
+                }
+                None => tick_gate::check_tick(&env, lane.as_deref()).await,
+            };
+            let tick = match tick {
+                tick_gate::Tick::Pass => Value::Null,
+                tick_gate::Tick::Refuse(why) => json!(why),
+            };
+            json!({"tick": tick, "sent": sent.into_inner().unwrap()})
         }
         "tool" => match tools::tools().get(body["name"].as_str().unwrap_or_default()) {
             Some(run) => run(body["args"].clone(), body["identity"].clone()).await,

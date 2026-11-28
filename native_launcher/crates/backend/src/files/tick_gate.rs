@@ -4,21 +4,20 @@
 //! its unpushed commits (or the last commit without an upstream), its uncommitted files,
 //! and every file under a lane folder that isn't in git (a plugin draft).
 //!
-//! ponytail: the hidden-character rule runs here; a plugin's `backend/*.py` (Python's AST
-//! scan) or its `plugin.json` (the manifest rules) answers [`Tick::Python`], so the caller
-//! asks Python's gate for that tick. Port `plugin_lint._Backend` and `manifest_data_errors`
-//! to drop it.
+//! The checks themselves (hidden characters, the `backend/*.py` import scan, the
+//! `plugin.json` rules and refs) run in the plugin host
+//! ([`crate::plugins::panel_methods::tick_plugin_checks`]), on the lane's files that sit in
+//! a plugin; a lane with none never asks it. A host that can't answer refuses the tick.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use super::diff::splitlines;
 use super::lane_git::{bases, covers, repo_files, toplevel};
 use super::lanes::Env;
 
 pub const MAX_SHOWN: usize = 20;
 const MAX_WALK: usize = 5000;
 const SKIP_DIRS: [&str; 5] = [".git", "node_modules", "__pycache__", ".venv", "vendor"];
-const TEXT_SUFFIXES: [&str; 13] = [".py", ".js", ".mjs", ".ts", ".tsx", ".html", ".htm", ".css", ".json", ".md", ".toml", ".yml", ".yaml"];
 
 /// What the gate says about one tick.
 #[derive(Debug, PartialEq, Eq)]
@@ -26,17 +25,6 @@ pub enum Tick {
     Pass,
     /// The refusal text, as Python words it.
     Refuse(String),
-    /// Checks only Python has: send this tick to Python's gate.
-    Python,
-}
-
-/// Zero-width, bidi-control and other invisible characters that change how code reads.
-fn hidden(c: char) -> bool {
-    matches!(c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0x00AD | 0x2060 | 0xFEFF)
-}
-
-fn suffix(path: &Path) -> String {
-    path.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default()
 }
 
 /// `_changed_files`: full paths of the lane's work, git first, then loose drafts.
@@ -79,47 +67,25 @@ async fn changed_files(env: &Env, lane: &[String]) -> Vec<String> {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn plugin_root(path: &Path) -> Option<PathBuf> {
-    path.ancestors().skip(1).find(|dir| dir.join("plugin.json").is_file()).map(Path::to_path_buf)
+fn in_a_plugin(path: &Path) -> bool {
+    path.ancestors().skip(1).any(|dir| dir.join("plugin.json").is_file())
 }
 
-/// `_file_issues` without the backend scan (the caller sends those files to Python).
-#[allow(clippy::disallowed_methods)]
-fn file_issues(rel: &str, path: &Path) -> Vec<String> {
-    if !TEXT_SUFFIXES.contains(&suffix(path).as_str()) || !path.is_file() {
-        return Vec::new();
-    }
-    let Ok(text) = std::fs::read(path).map(String::from_utf8) else { return Vec::new() };
-    let Ok(text) = text else { return Vec::new() };
-    let mut issues = Vec::new();
-    for (n, line) in splitlines(&text).iter().enumerate() {
-        let mut found: Vec<String> = line.chars().enumerate().filter(|&(i, c)| hidden(c) && !(n == 0 && i == 0)).map(|(_, c)| format!("U+{:04X}", c as u32)).collect();
-        found.sort();
-        found.dedup();
-        if !found.is_empty() {
-            issues.push(format!("{rel}:{}: hidden character {}; delete it (it changes how the code reads).", n + 1, found.join(", ")));
-        }
-    }
-    issues
-}
-
-/// `check_tick`: may a member with this lane (None or empty: no lane) complete a step now?
-pub async fn check_tick(env: &Env, lane: Option<&[String]>) -> Tick {
+/// `check_tick` with the plugin host's checks as `checks` (the probe stands one in).
+pub async fn check_with<F, Fut>(env: &Env, lane: Option<&[String]>, checks: F) -> Tick
+where
+    F: FnOnce(Vec<PathBuf>) -> Fut,
+    Fut: Future<Output = Result<Vec<String>, String>>,
+{
     let Some(lane) = lane.filter(|l| !l.is_empty()) else { return Tick::Pass };
+    let files: Vec<PathBuf> = changed_files(env, lane).await.into_iter().map(PathBuf::from).filter(|p| in_a_plugin(p)).collect();
+    if files.is_empty() {
+        return Tick::Pass;
+    }
     let mut issues: Vec<String> = Vec::new();
-    for full in changed_files(env, lane).await {
-        let path = PathBuf::from(&full);
-        let Some(root) = plugin_root(&path) else { continue };
-        let rel = path.strip_prefix(&root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-        let manifest = path.file_name().is_some_and(|n| n == "plugin.json") && path.parent() == Some(root.as_path());
-        if manifest || (suffix(&path) == ".py" && rel.starts_with("backend/") && path.is_file()) {
-            return Tick::Python;
-        }
-        for issue in file_issues(&rel, &path) {
-            if !issues.contains(&issue) {
-                issues.push(issue);
-            }
-        }
+    match checks(files).await {
+        Ok(lines) => lines.into_iter().for_each(|line| if !issues.contains(&line) { issues.push(line) }),
+        Err(err) => return Tick::Refuse(format!("Can't tick: the plugin checks on your files could not run ({err}). Try the tick again in a moment.")),
     }
     if issues.is_empty() {
         return Tick::Pass;
@@ -129,31 +95,48 @@ pub async fn check_tick(env: &Env, lane: Option<&[String]>) -> Tick {
     Tick::Refuse(format!("Can't tick: plugin checks failed on your files:\n- {}{more}", shown.join("\n- ")))
 }
 
+/// `check_tick`: may a member with this lane (None or empty: no lane) complete a step now?
+pub async fn check_tick(env: &Env, lane: Option<&[String]>) -> Tick {
+    check_with(env, lane, |files| async move { crate::plugins::panel_methods::tick_plugin_checks(&files).await }).await
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::Mutex;
 
     #[test]
-    fn a_plugin_draft_with_a_hidden_character_refuses_and_backend_python_goes_to_python() {
+    fn only_plugin_files_go_to_the_checks_and_their_lines_refuse() {
         let root = super::super::paths::real_path(&std::env::temp_dir().join(format!("ducky-tick-gate-{}", std::process::id())));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("plug/ui")).unwrap();
+        fs::create_dir_all(root.join("plug/backend")).unwrap();
         fs::write(root.join("plug/plugin.json"), "{}").unwrap();
-        fs::write(root.join("plug/ui/app.js"), "\u{FEFF}ok\nlet a\u{200B} = 1;\n").unwrap();
-        fs::write(root.join("notes.md"), "x\u{200B}\n").unwrap();
+        fs::write(root.join("plug/backend/main.py"), "x = 1\n").unwrap();
+        fs::write(root.join("notes.md"), "x\n").unwrap();
         let env = Env::new([root.to_string_lossy().into_owned()], "");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let gate = |lane: &[&str]| rt.block_on(check_tick(&env, Some(&lane.iter().map(|g| g.to_string()).collect::<Vec<_>>())));
-        assert_eq!(gate(&["plug/ui/**"]), Tick::Refuse("Can't tick: plugin checks failed on your files:\n- ui/app.js:2: hidden character U+200B; delete it (it changes how the code reads).".into()));
-        assert_eq!(gate(&["notes.md"]), Tick::Pass); // not in a plugin
-        assert_eq!(gate(&["plug/**"]), Tick::Python); // its plugin.json
-        assert_eq!(rt.block_on(check_tick(&env, None)), Tick::Pass);
-        assert_eq!(rt.block_on(check_tick(&env, Some(&[]))), Tick::Pass);
-        fs::create_dir_all(root.join("plug/backend")).unwrap();
-        fs::write(root.join("plug/backend/main.py"), "x = 1\n").unwrap();
-        assert_eq!(gate(&["plug/backend/**"]), Tick::Python);
+        let asked: Mutex<Vec<PathBuf>> = Mutex::default();
+        let lane = |globs: &[&str]| globs.iter().map(|g| g.to_string()).collect::<Vec<_>>();
+        let gate = |globs: &[&str], answer: Result<Vec<String>, String>| {
+            rt.block_on(check_with(&env, Some(&lane(globs)), |files| {
+                asked.lock().unwrap().extend(files);
+                async move { answer }
+            }))
+        };
+        assert_eq!(gate(&["notes.md"], Err("never asked".into())), Tick::Pass); // not in a plugin
+        assert!(asked.lock().unwrap().is_empty());
+        assert_eq!(gate(&["plug/backend/**"], Ok(vec![])), Tick::Pass);
+        assert_eq!(*asked.lock().unwrap(), [root.join("plug/backend/main.py").to_string_lossy().replace('\\', "/")].map(PathBuf::from));
+        let lines: Vec<String> = (0..22).map(|n| format!("backend/main.py:{n}: bad")).collect();
+        let Tick::Refuse(text) = gate(&["plug/**"], Ok(lines)) else { panic!("refused") };
+        assert!(text.starts_with("Can't tick: plugin checks failed on your files:\n- backend/main.py:0: bad\n- "));
+        assert!(text.ends_with("backend/main.py:19: bad …and 2 more."));
+        let Tick::Refuse(down) = gate(&["plug/**"], Err("plugins are not running".into())) else { panic!("an error never passes") };
+        assert!(down.contains("plugins are not running"));
+        assert_eq!(rt.block_on(check_with(&env, None, |_| async { Err("never asked".to_string()) })), Tick::Pass);
+        assert_eq!(rt.block_on(check_with(&env, Some(&[]), |_| async { Err("never asked".to_string()) })), Tick::Pass);
         let _ = fs::remove_dir_all(&root);
     }
 }
