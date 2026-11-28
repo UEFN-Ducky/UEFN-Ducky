@@ -42,6 +42,14 @@ _CASES: list[dict[str, Any]] = [
     # The person's own edits are one run per day; an archived run is locked.
     {"steps": [_w("Content/a.txt", "mine\n", None)],
      "then": [{"what": "archive", "run_id": "HUMAN"}, {"what": "revert_run", "run_id": "HUMAN"}]},
+    # A run ends with its status; an applied row is never deleted (it anchors revert).
+    {"steps": [_w("Content/a.txt", "two\n")],
+     "then": [{"what": "end_run", "run_id": "r1", "status": "error"},
+              {"what": "delete_entries", "run_id": "r1", "seqs": [1, 7]}]},
+    # Retention drops finished runs past the count and keeps the open one.
+    {"steps": [_w("Content/a.txt", "two\n"), _w("Content/b.txt", "sea\n", _C2)],
+     "then": [{"what": "end_run", "run_id": "r1", "status": "done"},
+              {"what": "prune", "max_age_days": 30, "keep_runs": 0}]},
 ]
 
 
@@ -136,6 +144,14 @@ def _python(case: dict[str, Any], root: Path, monkeypatch: Any) -> dict[str, Any
                 then.append(journal.revert_entry(ask["run_id"], ask["seq"], force=bool(ask.get("force")), step=bool(ask.get("step")), **kw))
             elif what == "archive":
                 then.append(journal.set_archived(run_id=ask["run_id"], archived=True, **kw))
+            elif what == "end_run":
+                then.append(journal.end_run(ask["run_id"], ask["status"], **kw))
+            elif what == "delete_entries":
+                then.append(journal.delete_entries(ask["run_id"], ask["seqs"], **kw))
+            elif what == "prune":
+                from backend.workspace.journal_prune import prune
+
+                then.append(prune(journal, max_age_days=ask["max_age_days"], keep_runs=ask["keep_runs"], **kw))
             else:
                 then.append(journal.entry_contents(ask["run_id"], ask["seq"], **kw))
         except Exception as exc:  # noqa: BLE001 - the refusal is the answer

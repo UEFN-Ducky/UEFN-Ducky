@@ -3,10 +3,9 @@
 //! dragged-in file where it is. Everything but a new folder and a dragged-in file goes
 //! through the pipeline ([`Writer`]). Blocking: call from a blocking task.
 //!
-//! ponytail: on an island, a rename, move or delete of an entry holding Verse files
-//! ([`VERSE_ENTRIES`]) or a delete of UEFN assets ([`UEFN_ASSETS`]) is refused so the
-//! Python backend does it: it moves them through UEFN (VerseToolset, the listener) and
-//! tidies revision control. They move here with the UEFN bridge.
+//! Verse entries move and go through UEFN in the pipeline ([`super::editor`]); their
+//! answers say `via` and Lore drops the pending adds left behind. On an island, UEFN
+//! assets (`.uasset` / `.umap`) are deleted through the listener first.
 
 use std::collections::HashMap;
 use std::fs;
@@ -15,8 +14,9 @@ use std::sync::{LazyLock, Mutex};
 
 use serde_json::{json, Map, Value};
 
+use super::editor;
 use super::paths::{island_root, pyrepr, real_path, rel_from_root};
-use super::writer::{Change, Ctx, Op, Writer};
+use super::writer::{Change, Ctx, Op, WriteResult, Writer};
 use crate::api::file_kinds::{classify, classify_by_name, file_name, is_known_text_filename, stem_suffix};
 
 pub const CONTENT_DIR: &str = "Content";
@@ -24,8 +24,6 @@ pub const ROOTS_PATH: &str = "__roots__";
 pub const TEXT_OPEN_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const TRASH_DIR_NAME: &str = ".undo-trash";
 pub const DEFAULT_VERSE_FILE: &str = "using { /Verse.org/Simulation }\n\n";
-pub const VERSE_ENTRIES: &str = "This entry holds Verse files: the UEFN bridge moves and deletes it.";
-pub const UEFN_ASSETS: &str = "This entry holds UEFN assets: UEFN deletes it.";
 
 /// One deleted entry Ctrl+Z can bring back. In memory, as in Python: a restart forgets
 /// it, and [`Ops::purge_undo_trash`] clears what is left.
@@ -142,7 +140,7 @@ impl<'a> Ops<'a> {
                 let sources: Vec<String> = args.get("source_paths").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
                 self.import(&a("dest_parent_relative"), &sources)
             }
-            "delete_project_entry" => self.delete(&a("relative_path")),
+            "delete_project_entry" => self.panel_delete(&a("relative_path")),
             "restore_trashed_entry" => self.restore(&a("trash_token")),
             "write_external_file" => self.write_external(&a("encoded"), &a("content")),
             "write_project_file" => self.write_project_file(&a("relative_path"), &a("content")),
@@ -239,9 +237,9 @@ impl<'a> Ops<'a> {
         Ok(dir)
     }
 
-    fn apply(&self, op: Op, full: &Path, tool: &str) -> Result<(), String> {
+    fn apply(&self, op: Op, full: &Path, tool: &str) -> Result<WriteResult, String> {
         let change = Change { op, path: full.to_string_lossy().into_owned(), tool: tool.into(), ctx: self.ctx.clone(), writer: Map::new() };
-        self.writer.apply_now(change).map(drop).map_err(|err| err.to_string())
+        self.writer.apply_now(change).map_err(|err| err.to_string())
     }
 
     /// `is_editable_text_file`: a text file the panel may save.
@@ -314,17 +312,13 @@ impl<'a> Ops<'a> {
         Ok(json!({"path": self.rel_of(&target)}))
     }
 
-    /// Refused on an island when the entry holds Verse files; else whether to say `via`.
-    fn verse_here(&self, entry: &Path) -> Result<bool, String> {
-        let verse = holds(entry, &[".verse"]);
-        if verse && !self.folder {
-            return Err(VERSE_ENTRIES.into());
+    /// The answer of a path op: `via` and Lore's tidy-up when it moved Verse files away from `gone`.
+    fn moved(&self, mut out: Value, done: &WriteResult, gone: &str) -> Value {
+        if !done.via.is_empty() {
+            editor::drop_lore_orphans(&self.root, &[gone.to_string()]);
+            out["via"] = json!(done.via);
         }
-        Ok(verse)
-    }
-
-    fn moved(&self, dest: &Path, verse: bool) -> Value {
-        if verse { json!({"path": self.rel_of(dest), "via": "disk"}) } else { json!({"path": self.rel_of(dest)}) }
+        out
     }
 
     pub fn rename(&self, source_rel: &str, new_name: &str) -> Answer {
@@ -338,9 +332,8 @@ impl<'a> Ops<'a> {
         if dest.exists() {
             return Err(format!("Already exists: {safe}"));
         }
-        let verse = self.verse_here(&source)?;
-        self.apply(Op::Rename { from: source.to_string_lossy().into_owned() }, &dest, "rename_project_entry")?;
-        Ok(self.moved(&dest, verse))
+        let done = self.apply(Op::Rename { from: source.to_string_lossy().into_owned() }, &dest, "rename_project_entry")?;
+        Ok(self.moved(json!({"path": self.rel_of(&dest)}), &done, &clean(source_rel)))
     }
 
     /// `move_project_entry`, or `copy_project_entry` (renamed on a clash) when `copy`.
@@ -368,9 +361,8 @@ impl<'a> Ops<'a> {
         if dest.exists() {
             return Err(format!("Already exists at destination: {name}"));
         }
-        let verse = self.verse_here(&source)?;
-        self.apply(Op::Move { from }, &dest, "move_project_entry")?;
-        Ok(self.moved(&dest, verse))
+        let done = self.apply(Op::Move { from }, &dest, "move_project_entry")?;
+        Ok(self.moved(json!({"path": self.rel_of(&dest)}), &done, &clean(source_rel)))
     }
 
     /// `import_external_entries`: a bad source is skipped and named in `errors`.
@@ -395,7 +387,7 @@ impl<'a> Ops<'a> {
             }
             let dest = dir.join(dedupe(&dir, &name, is_dir));
             match self.apply(Op::Import { from: source }, &dest, "import_external_entries") {
-                Ok(()) => created.push(self.rel_of(&dest)),
+                Ok(_) => created.push(self.rel_of(&dest)),
                 Err(err) => errors.push(format!("{name}: {err}")),
             }
         }
@@ -412,24 +404,30 @@ impl<'a> Ops<'a> {
         }
     }
 
+    /// The panel's `delete_project_entry`: on an island, UEFN assets go through UEFN first
+    /// (a disk-only delete leaves them in the Content Browser); what is left is trashed.
+    pub fn panel_delete(&self, rel: &str) -> Answer {
+        let target = self.entry(rel)?;
+        if !self.folder && holds(&target, &[".uasset", ".umap"]) {
+            editor::delete_assets(self.writer.editor.as_deref(), &self.rel_of(&target))?;
+            if !target.exists() {
+                let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                return Ok(json!({"path": clean(rel), "name": name}));
+            }
+        }
+        self.delete(rel)
+    }
+
     /// `delete_project_entry`: into the undo trash, restorable with its token.
     pub fn delete(&self, rel: &str) -> Answer {
         let target = self.entry(rel)?;
-        let verse = self.verse_here(&target)?;
-        if !self.folder && holds(&target, &[".uasset", ".umap"]) {
-            return Err(UEFN_ASSETS.into());
-        }
         let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let rel = clean(rel);
         let token = crate::api::uuid4().replace('-', "");
         let trash = self.trash_root().join(&token).join(&name);
-        self.apply(Op::Delete { to_trash: Some(trash.clone()), trash_token: token.clone() }, &target, "delete_project_entry")?;
-        let rel = clean(rel);
+        let done = self.apply(Op::Delete { to_trash: Some(trash.clone()), trash_token: token.clone() }, &target, "delete_project_entry")?;
         TRASH.lock().unwrap_or_else(|e| e.into_inner()).insert(token.clone(), Trashed { orig: target, trash, rel: rel.clone() });
-        let mut out = json!({"path": rel, "trash_token": token, "name": name});
-        if verse {
-            out["via"] = json!("disk");
-        }
-        Ok(out)
+        Ok(self.moved(json!({"path": rel, "trash_token": token, "name": name}), &done, &rel))
     }
 
     /// `restore_trashed_entry`: Ctrl+Z of a delete.
@@ -463,9 +461,9 @@ impl<'a> Ops<'a> {
         if starts(rel, "ext:") { self.write_external(rel, content) } else { self.save(rel, content) }
     }
 
-    /// `verse_editor.io.write_file`: the panel's rules, then one pipeline write. The
-    /// `mtime_ns` / `size` let the editor's watcher know its own save.
-    /// ponytail: the follow-code diff's content cache stays the caller's to seed.
+    /// `verse_editor.io.write_file`: the panel's rules, then one pipeline write (which
+    /// seeds the follow-code cache). The `mtime_ns` / `size` let the editor's watcher
+    /// know its own save.
     pub fn save(&self, rel: &str, content: &str) -> Answer {
         let target = self.writable(rel)?;
         if !self.editable(rel) {
@@ -543,17 +541,93 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    use crate::files::editor::tests::StandIn;
+    use crate::files::editor::UEFN_OFFLINE;
+    use std::sync::Arc;
+
+    fn probe(root: &Path) {
+        fs::create_dir_all(root.join("Content/Verse/Probe/Sub")).unwrap();
+        fs::write(root.join("Content/Verse/Probe/a.verse"), "a").unwrap();
+        fs::write(root.join("Content/Verse/Probe/Sub/b.verse"), "b").unwrap();
+    }
+
+    fn open_on(root: &Path) -> Arc<StandIn> {
+        Arc::new(StandIn { island: root.to_string_lossy().into(), package: "/Isle".into(), root: root.to_path_buf(), content_root: "/Isle".into(), ..StandIn::default() })
+    }
+
     #[test]
-    fn verse_and_assets_stay_with_uefn_and_outside_paths_are_read_only() {
+    fn verse_entries_go_through_uefn_when_it_has_the_island_open() {
         let root = island("verse");
+        probe(&root);
+        let ed = open_on(&root);
+        let w = Writer { editor: Some(ed.clone()), ..writer(&root) };
+        let ops = Ops::new(&w, false, None);
+        assert_eq!(ops.rename("Content/Verse/Probe/a.verse", "c.verse").unwrap(), json!({"path": "Content/Verse/Probe/c.verse", "via": "uefn"}));
+        assert_eq!(ops.rename("Content/Verse/Probe", "Renamed").unwrap()["via"], "uefn");
+        assert!(root.join("Content/Verse/Renamed/Sub/b.verse").is_file());
+        // Verse to another type is a disk rename; the toolset only takes .verse names.
+        assert_eq!(ops.rename("Content/Verse/Renamed/c.verse", "c.txt").unwrap(), json!({"path": "Content/Verse/Renamed/c.txt", "via": "disk"}));
+        let calls = ed.calls.lock().unwrap().iter().filter(|c| !c.starts_with("ListFiles")).cloned().collect::<Vec<_>>();
+        assert_eq!(calls, [r#"Move {"sourcePath":"/Isle/Verse/Probe/a.verse","destPath":"/Isle/Verse/Probe/c.verse"}"#, r#"Move {"sourcePath":"/Isle/Verse/Probe","destPath":"/Isle/Verse/Renamed"}"#]);
+        // Delete: a .verse-only folder goes through UEFN, the trash keeps the undo copy.
+        fs::remove_file(root.join("Content/Verse/Renamed/c.txt")).unwrap();
+        let gone = ops.delete("Content/Verse/Renamed").unwrap();
+        assert_eq!(gone["via"], "uefn");
+        assert!(!root.join("Content/Verse/Renamed").exists());
+        assert!(root.join(TRASH_DIR_NAME).join(gone["trash_token"].as_str().unwrap()).join("Renamed/Sub/b.verse").is_file());
+        assert_eq!(ops.restore(gone["trash_token"].as_str().unwrap()).unwrap()["path"], "Content/Verse/Renamed");
+        assert!(root.join("Content/Verse/Renamed/Sub/b.verse").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn with_uefn_closed_verse_folders_move_file_by_file() {
+        let root = island("closed");
+        probe(&root);
         let w = writer(&root);
         let ops = Ops::new(&w, false, None);
-        fs::write(root.join("Content/Verse/a.verse"), "x").unwrap();
-        fs::write(root.join("Content/Map.umap"), "x").unwrap();
-        assert_eq!(ops.rename("Content/Verse", "Code").unwrap_err(), VERSE_ENTRIES);
-        assert_eq!(ops.delete("Content/Map.umap").unwrap_err(), UEFN_ASSETS);
+        fs::create_dir_all(root.join("Content/Verse/Other")).unwrap();
+        assert_eq!(ops.relocate("Content/Verse/Probe", "Content/Verse/Other", false).unwrap(), json!({"path": "Content/Verse/Other/Probe", "via": "disk"}));
+        assert!(root.join("Content/Verse/Other/Probe/Sub/b.verse").is_file() && !root.join("Content/Verse/Probe").exists());
+        let gone = ops.delete("Content/Verse/Other/Probe").unwrap();
+        assert_eq!(gone["via"], "disk");
+        assert!(!root.join("Content/Verse/Other/Probe").exists());
+        fs::write(root.join("Content/notes.md"), "x").unwrap();
+        assert!(ops.delete("Content/notes.md").unwrap().get("via").is_none());
         assert!(ops.create_folder("abs:C:/Elsewhere", "x").unwrap_err().starts_with("Outside the open project"));
         assert_eq!(ops.create_file("Content", "../../x", "", false).unwrap_err(), "Invalid name: '../../x'");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uefn_stopping_partway_is_an_error_and_moves_nothing_more() {
+        let root = island("partway");
+        probe(&root);
+        let ed = Arc::new(StandIn { partway: true, ..Arc::into_inner(open_on(&root)).unwrap() });
+        let w = Writer { editor: Some(ed), ..writer(&root) };
+        let err = Ops::new(&w, false, None).rename("Content/Verse/Probe/a.verse", "c.verse").unwrap_err();
+        assert!(err.starts_with("UEFN stopped partway moving a.verse: both "), "{err}");
+        assert!(root.join("Content/Verse/Probe/a.verse").is_file() && root.join("Content/Verse/Probe/c.verse").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn island_assets_are_deleted_through_the_listener() {
+        let root = island("assets");
+        fs::write(root.join("Content/Map.umap"), "x").unwrap();
+        fs::create_dir_all(root.join("Content/Meshes")).unwrap();
+        fs::write(root.join("Content/Meshes/Rock.uasset"), "x").unwrap();
+        assert_eq!(Ops::new(&writer(&root), false, None).panel_delete("Content/Map.umap").unwrap_err(), UEFN_OFFLINE);
+        let offline = Writer { editor: Some(Arc::new(StandIn { offline: true, ..StandIn::default() })), ..writer(&root) };
+        assert_eq!(Ops::new(&offline, false, None).panel_delete("Content/Map.umap").unwrap_err(), UEFN_OFFLINE);
+        let ed = open_on(&root);
+        let w = Writer { editor: Some(ed.clone()), ..writer(&root) };
+        let ops = Ops::new(&w, false, None);
+        // The stand-in deletes nothing, so what is left goes to the trash after UEFN's delete.
+        assert!(ops.panel_delete("Content/Map.umap").unwrap()["trash_token"].is_string());
+        ops.panel_delete("Content/Meshes").unwrap();
+        let calls = ed.calls.lock().unwrap().clone();
+        assert_eq!(calls, ["get_project_info {}", r#"delete_asset {"asset_path":"/Isle/Map"}"#, "get_project_info {}", r#"delete_directory {"directory":"/Isle/Meshes"}"#]);
         let _ = fs::remove_dir_all(&root);
     }
 

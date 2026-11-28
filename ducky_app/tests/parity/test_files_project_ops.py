@@ -11,7 +11,8 @@ from typing import Any
 
 import pytest
 
-_FILES = {"Content/a.txt": "one\n", "Content/Data/b.txt": "bee\n"}
+_FILES = {"Content/a.txt": "one\n", "Content/Data/b.txt": "bee\n",
+          "Content/Verse/Probe/a.verse": "a\n", "Content/Verse/Probe/Sub/b.verse": "b\n"}
 _OUTSIDE = {"drop.txt": "dropped\n", "kit/c.txt": "sea\n", "pic.png": "\x89PNG\r\n"}
 
 
@@ -57,6 +58,12 @@ def _cases(outside: Path) -> list[list[dict[str, Any]]]:
          _c("write_project_file", relative_path=f"{ext}/drop.txt", content="ext\n"),
          _c("write_project_file", relative_path="Content/p.png", content="x"),
          _c("write_project_file", relative_path=f"abs:{outside.as_posix()}/drop.txt", content="x")],
+        # Verse entries with UEFN closed: moved file by file, answered with via "disk".
+        [_c("rename_project_entry", source_relative="Content/Verse/Probe", new_name="Renamed"),
+         _c("move_project_entry", source_relative="Content/Verse/Renamed", dest_parent_relative="Content"),
+         _c("rename_project_entry", source_relative="Content/Renamed/a.verse", new_name="a.txt"),
+         _c("delete_project_entry", relative_path="Content/Renamed"),
+         _c("restore_trashed_entry", trash_token="$last")],
     ]
 
 
@@ -108,7 +115,10 @@ def _python(calls: list[dict[str, Any]], root: Path, monkeypatch: Any) -> list[A
     from backend.workspace import runtime
     from backend.workspace.writer import ProjectWriter
     from frontend.ui_web import project_files as pf
+    from backend.mcp_plugins import epic_verse_files
     from frontend.ui_web.verse_editor import io
+
+    monkeypatch.setattr(epic_verse_files, "island_package", lambda _root: "")  # UEFN closed
 
     def write_project_file(relative_path: str, content: str) -> dict[str, object]:
         # PanelApi.write_project_file, without the panel object.
@@ -133,7 +143,7 @@ def _python(calls: list[dict[str, Any]], root: Path, monkeypatch: Any) -> list[A
     return out
 
 
-@pytest.mark.parametrize("index", range(6))
+@pytest.mark.parametrize("index", range(7))
 def test_a_panel_file_change_answers_and_lands_the_same(project, monkeypatch, index) -> None:
     root, outside, rust = project
     calls = _cases(outside)[index]

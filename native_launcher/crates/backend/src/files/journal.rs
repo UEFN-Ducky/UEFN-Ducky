@@ -33,6 +33,8 @@ use crate::store::{ledger, Store};
 pub const SCHEMA_VERSION: i64 = 1;
 pub const STATUS_RUNNING: &str = "running";
 pub const STATUS_DONE: &str = "done";
+pub const STATUS_ERROR: &str = "error";
+pub const STATUS_CANCELLED: &str = "cancelled";
 pub const STATUS_REVERTED: &str = "reverted";
 pub const STATUS_PARTIALLY_REVERTED: &str = "partially_reverted";
 pub const SOURCE_REVERT: &str = "revert";
@@ -929,6 +931,80 @@ impl Ledger {
         let removed_blobs = self.wait(ledger::sweep_blobs(&self.store))?;
         Ok(json!({"removed_runs": removed_runs, "removed_blobs": removed_blobs}))
     }
+
+    /// `end_run`: an open run gets its last status (done, error or cancelled; anything
+    /// else reads as done) and its end time, then old runs are pruned.
+    pub fn end_run(&self, root: &Path, run_id: &str, status: &str) -> Result<(), String> {
+        self.pending_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(run_id);
+        let pid = project_id(root);
+        {
+            let _held = self.guard();
+            let Some(mut run) = self.load_run(&pid, run_id)? else { return Ok(()) };
+            if run["status"] == STATUS_RUNNING {
+                run["status"] = json!(if [STATUS_DONE, STATUS_ERROR, STATUS_CANCELLED].contains(&status) { status } else { STATUS_DONE });
+            }
+            run["ended"] = json!(now());
+            self.save_run(&pid, &run)?;
+        }
+        let _ = self.prune(root, 30, 300); // housekeeping never fails the turn
+        Ok(())
+    }
+
+    /// `close_orphan_runs`: runs still open whose agent is gone are cancelled. Answers
+    /// `{run_id, conv_id}` for each.
+    pub fn close_orphan_runs(&self, root: &Path, live_run_ids: &[String]) -> Result<Vec<Value>, String> {
+        let pid = project_id(root);
+        let open = self.wait(ledger::runs_with_status(&self.store, pid, vec![STATUS_RUNNING.into()]))?;
+        let mut closed = Vec::new();
+        for run in open {
+            let rid = s(&run["run_id"]);
+            if !rid.is_empty() && !live_run_ids.contains(&rid) {
+                self.end_run(root, &rid, STATUS_CANCELLED)?;
+                closed.push(json!({"run_id": rid, "conv_id": s(&run["conv_id"])}));
+            }
+        }
+        Ok(closed)
+    }
+
+    /// `delete_entries`: drop blocked or failed rows of one run; applied writes stay (they
+    /// anchor revert). A finished run left with no rows is removed.
+    pub fn delete_entries(&self, root: &Path, run_id: &str, seqs: &[i64]) -> Result<Value, String> {
+        let pid = project_id(root);
+        let want: std::collections::HashSet<i64> = seqs.iter().copied().collect();
+        let _held = self.guard();
+        let Some(mut run) = self.load_run(&pid, run_id)? else { return Ok(json!({"removed": 0, "kept": want.len()})) };
+        let before = entries(&run).len();
+        let kept: Vec<Value> = entries(&run).iter().filter(|e| !(want.contains(&int(&e["seq"])) && e["outcome"] != OK)).cloned().collect();
+        let removed = before - kept.len();
+        let empty = kept.is_empty();
+        run["entries"] = json!(kept);
+        if !empty || run["status"] == STATUS_RUNNING {
+            self.save_run(&pid, &run)?;
+        } else {
+            self.wait(ledger::run_delete(&self.store, pid, run_id.into()))?;
+        }
+        Ok(json!({"removed": removed, "kept": want.len() - removed}))
+    }
+
+    /// `journal_prune.prune`: keep archived and open runs, and of the rest the newest
+    /// `keep_runs` started within `max_age_days`. The blob sweep runs only when a run went.
+    pub fn prune(&self, root: &Path, max_age_days: i64, keep_runs: usize) -> Result<Value, String> {
+        let pid = project_id(root);
+        let cutoff = now() - (max_age_days.max(1) as f64) * 86400.0;
+        let _held = self.guard();
+        let mut runs = self.wait(ledger::runs_brief(&self.store, pid.clone()))?;
+        runs.sort_by(|a, b| float(&b["started"]).total_cmp(&float(&a["started"])));
+        let mut removed_runs = 0;
+        for (i, run) in runs.iter().enumerate() {
+            if truthy(&run["archived"]) || run["status"] == STATUS_RUNNING || !(i >= keep_runs || float(&run["started"]) < cutoff) {
+                continue;
+            }
+            self.wait(ledger::run_delete(&self.store, pid.clone(), s(&run["run_id"])))?;
+            removed_runs += 1;
+        }
+        let removed_blobs = if removed_runs > 0 { self.wait(ledger::sweep_blobs(&self.store))? } else { 0 };
+        Ok(json!({"removed_runs": removed_runs, "removed_blobs": removed_blobs}))
+    }
 }
 
 impl Journal for Ledger {
@@ -1135,5 +1211,26 @@ mod tests {
         let (ledger, r) = (fx.ledger.clone(), root.clone());
         let archived = fx.blocking(move || ledger.set_archived(&r, "", &[], "r2", true).unwrap());
         assert_eq!(archived["updated"], json!(0)); // still running: never archived
+    }
+
+    #[test]
+    fn runs_end_orphans_close_applied_rows_stay_and_old_runs_go() {
+        let fx = fixture("retention");
+        let root = fx.root();
+        let w = Arc::new(fx.writer());
+        let (ledger, r) = (fx.ledger.clone(), root.clone());
+        let (kept, closed, ended, pruned) = fx.blocking(move || {
+            w.apply_now(write("Content/a.txt", "one\n", "c1", "r1")).unwrap();
+            w.apply_now(write("Content/b.txt", "two\n", "c2", "r2")).unwrap();
+            let kept = ledger.delete_entries(&r, "r1", &[1]).unwrap(); // an applied write anchors revert
+            let closed = ledger.close_orphan_runs(&r, &["r1".into()]).unwrap();
+            ledger.end_run(&r, "r1", "bogus").unwrap();
+            let ended = [ledger.get_run(&r, "r1").unwrap()["status"].clone(), ledger.get_run(&r, "r2").unwrap()["status"].clone()];
+            (kept, closed, ended, ledger.prune(&r, 30, 0).unwrap())
+        });
+        assert_eq!(kept, json!({"removed": 0, "kept": 1}));
+        assert_eq!(closed, vec![json!({"run_id": "r2", "conv_id": "c2"})]);
+        assert_eq!(ended, [json!(STATUS_DONE), json!(STATUS_CANCELLED)]);
+        assert_eq!(pruned["removed_runs"], json!(2));
     }
 }

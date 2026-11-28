@@ -1,0 +1,346 @@
+//! What the pipeline asks of UEFN (`backend/mcp_plugins/epic_verse_files.py` and the
+//! panel's asset delete in `panel_api_project.py`).
+//!
+//! UEFN's Verse build keeps its own list of the island's `.verse` files and follows file
+//! events. A folder moved in one step reports only the folder, so its files stay listed
+//! where they were (Script error 3000 on every later build). With UEFN open on the
+//! island, a `.verse` file or a folder of only `.verse` files moves and goes through
+//! Epic's `VerseToolset`; anything else holding Verse files moves file by file
+//! ([`move_entry`]). `.uasset` / `.umap` deletes go through the listener so the Content
+//! Browser keeps no ghosts. Lore's changelist then drops pending adds whose files are gone.
+//!
+//! Blocking: [`Uefn`] waits on the runtime, so call it from a blocking thread.
+#![allow(clippy::disallowed_methods)] // all of it runs on the pipeline's blocking thread
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+use tokio::runtime::Handle;
+
+use super::paths::{normcase, real_path, rel_from_root};
+use crate::api::project_paths::has_uefnproject;
+use crate::bridge::listener::BridgeError;
+
+pub const VERSE_TOOLSET: &str = "VerseToolset.VerseToolset";
+pub const LIST_TIMEOUT_S: f64 = 10.0;
+pub const CHANGE_TIMEOUT_S: f64 = 60.0;
+
+/// UEFN as the pipeline sees it: the real editor ([`Uefn`]) or a test's stand-in.
+pub trait Editor: Send + Sync {
+    /// The island folder UEFN has open, "" when none.
+    fn open_island(&self) -> String;
+    /// One `VerseToolset` tool: its text.
+    fn verse_tool(&self, tool: &str, arguments: Value, timeout_s: f64) -> Result<String, String>;
+    /// One listener command: its `result`.
+    fn listener(&self, command: &str, params: Value, timeout_s: f64) -> Result<Value, BridgeError>;
+}
+
+/// `_drop_lore_orphans`: Lore keeps a pending add for a file that is gone, and CheckIn
+/// then fails to hash it. Housekeeping: never fails the file operation, and a project
+/// without `.lore` is left alone.
+pub fn drop_lore_orphans(root: &Path, prefixes: &[String]) {
+    use crate::verse_editor::{lore_ffi::Ffi, lore_host};
+    let root = root.to_string_lossy();
+    if lore_host::has_lore(&root) {
+        let _ = lore_host::drop_missing_orphans(&Ffi { data_dir: crate::app_data_dir() }, &root, prefixes);
+    }
+}
+
+/// The running editor: the listener, Epic's MCP and Lore's library.
+pub struct Uefn {
+    rt: Handle,
+    /// The chat the change is for (the editor lease); "" for the person.
+    pub chat: String,
+}
+
+impl Uefn {
+    /// None outside a Tokio runtime.
+    pub fn current(chat: &str) -> Option<Uefn> {
+        Handle::try_current().ok().map(|rt| Uefn { rt, chat: chat.to_string() })
+    }
+}
+
+impl Editor for Uefn {
+    fn open_island(&self) -> String {
+        self.rt.block_on(crate::bridge::island_host::open_island())
+    }
+
+    /// ponytail: Epic's MCP at its default address; a moved port comes with the MCP settings' reader.
+    fn verse_tool(&self, tool: &str, arguments: Value, timeout_s: f64) -> Result<String, String> {
+        use crate::mcp::nested::{pool, EPIC_MCP_DEFAULT_URL, EPIC_MCP_SERVER_ID};
+        let args = json!({"toolset_name": VERSE_TOOLSET, "tool_name": tool, "arguments": arguments});
+        self.rt.block_on(pool().call_tool(EPIC_MCP_SERVER_ID, EPIC_MCP_DEFAULT_URL, "call_tool", &args, true, Some(timeout_s)))
+    }
+
+    fn listener(&self, command: &str, params: Value, timeout_s: f64) -> Result<Value, BridgeError> {
+        self.rt.block_on(crate::bridge::listener::listener().send(&self.chat, command, &params, timeout_s))
+    }
+}
+
+fn is_verse(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.to_string_lossy().to_lowercase().ends_with(".verse"))
+}
+
+fn is_link(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink() || is_junction(&meta))
+}
+
+#[cfg(windows)]
+fn is_junction(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+}
+
+#[cfg(not(windows))]
+fn is_junction(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Every file name under `dir` (links are not followed, as `os.walk` does not).
+#[allow(clippy::disallowed_methods)]
+fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    for child in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = child.path();
+        match child.file_type() {
+            Ok(kind) if kind.is_dir() => files_under(&path, out),
+            Ok(kind) if kind.is_file() => out.push(path),
+            _ => {}
+        }
+    }
+}
+
+/// `holds_verse`: a `.verse` file, or a folder with one anywhere under it.
+pub fn holds_verse(entry: &Path) -> bool {
+    if entry.is_file() {
+        return is_verse(entry);
+    }
+    let mut found = Vec::new();
+    files_under(entry, &mut found);
+    found.iter().any(|f| is_verse(f))
+}
+
+/// `_toolset_takes`: what Delete / Move take whole, a `.verse` file or a folder of only them.
+pub fn toolset_takes(entry: &Path) -> bool {
+    if entry.is_file() {
+        return is_verse(entry);
+    }
+    let mut found = Vec::new();
+    files_under(entry, &mut found);
+    !found.is_empty() && found.iter().all(|f| is_verse(f))
+}
+
+/// `_return_value`: `returnValue` of the first JSON value in the text (the pool may add a
+/// note after it).
+fn return_value(text: &str) -> Value {
+    let first = serde_json::Deserializer::from_str(text.trim_start()).into_iter::<Value>().next();
+    first.and_then(Result::ok).map(|data| data["returnValue"].clone()).unwrap_or(Value::Null)
+}
+
+/// `island_package`: the island's Verse package (`/MyIsland`) when UEFN has `root` open.
+/// ponytail: "open" is the listener's island folder being `root`; Python also matches the
+/// package against the island's names, which the open folder already decides.
+pub fn island_package(editor: &dyn Editor, root: &Path) -> String {
+    if !has_uefnproject(root) {
+        return String::new();
+    }
+    let open = editor.open_island();
+    if open.is_empty() || normcase(&real_path(Path::new(&open)).to_string_lossy()) != normcase(&real_path(root).to_string_lossy()) {
+        return String::new();
+    }
+    let Ok(text) = editor.verse_tool("ListFiles", json!({"path": "", "bRecursive": false}), LIST_TIMEOUT_S) else { return String::new() };
+    let rows = return_value(&text);
+    // The island's own package; read-only digests are named like "/Verse.org (Verse)".
+    let name = rows.as_array().into_iter().flatten().filter_map(|row| row["name"].as_str()).find(|name| name.starts_with('/') && !name.contains(" ("));
+    name.unwrap_or_default().to_string()
+}
+
+/// `verse_path`: `<root>/Content/Verse/A/b.verse` is `/MyIsland/Verse/A/b.verse`.
+pub fn verse_path(package: &str, root: &Path, entry: &Path) -> String {
+    format!("{package}/{}", rel_from_root(entry, &root.join("Content")).unwrap_or_default())
+}
+
+/// `delete_package`: the package to delete `entry` through, "" for a disk delete.
+pub fn delete_package(editor: &dyn Editor, root: &Path, entry: &Path) -> String {
+    if toolset_takes(entry) { island_package(editor, root) } else { String::new() }
+}
+
+/// `delete`: `VerseToolset.Delete`. True when the entry is gone from disk.
+pub fn delete(editor: &dyn Editor, package: &str, root: &Path, entry: &Path) -> bool {
+    let args = json!({"path": verse_path(package, root, entry), "bRecursive": entry.is_dir()});
+    let _ = editor.verse_tool("Delete", args, CHANGE_TIMEOUT_S);
+    !entry.exists()
+}
+
+/// `move`: `VerseToolset.Move` when the toolset takes the entry. True when it landed at
+/// `dest`; false leaves both paths as they were, for the disk step.
+pub fn move_verse(editor: &dyn Editor, root: &Path, source: &Path, dest: &Path) -> Result<bool, String> {
+    if source.is_file() && !is_verse(dest) {
+        return Ok(false);
+    }
+    let package = delete_package(editor, root, source);
+    if package.is_empty() {
+        return Ok(false);
+    }
+    let args = json!({"sourcePath": verse_path(&package, root, source), "destPath": verse_path(&package, root, dest)});
+    let _ = editor.verse_tool("Move", args, CHANGE_TIMEOUT_S);
+    match (dest.exists(), source.exists()) {
+        (true, false) => Ok(true),
+        (true, true) => {
+            let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            Err(format!("UEFN stopped partway moving {name}: both {} and {} exist. Check both before trying again.", source.display(), dest.display()))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// `_move_entry`: a move; a folder holding `.verse` files moves file by file so the
+/// build hears each one (a linked folder moves as the link).
+pub fn move_entry(source: &Path, dest: &Path, rename: impl Fn(&Path, &Path) -> std::io::Result<()>, make_dir: impl Fn(&Path) -> std::io::Result<()>, remove_tree: impl Fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    if is_link(source) || !(source.is_dir() && holds_verse(source)) {
+        return rename(source, dest);
+    }
+    fn walk(here: &Path, into: &Path, rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>, make_dir: &dyn Fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+        make_dir(into)?;
+        #[allow(clippy::disallowed_methods)]
+        let children: Vec<_> = fs::read_dir(here)?.flatten().collect();
+        for child in children {
+            let (from, to) = (child.path(), into.join(child.file_name()));
+            if child.file_type()?.is_dir() && !is_link(&from) {
+                walk(&from, &to, rename, make_dir)?;
+            } else {
+                rename(&from, &to)?;
+            }
+        }
+        Ok(())
+    }
+    walk(source, dest, &rename, &make_dir)?;
+    remove_tree(source)
+}
+
+/// The listener's asset path for a Content entry: `<content_root>/<package path>`, or
+/// `/Game/...` when the listener names no root.
+pub fn uefn_asset_path(editor: &dyn Editor, rel: &str) -> Result<String, BridgeError> {
+    let package = content_package_rel(rel);
+    let info = editor.listener("get_project_info", json!({}), 4.0)?;
+    let root = info["content_root"].as_str().unwrap_or_default().trim().trim_end_matches('/').to_string();
+    Ok(if root.is_empty() { format!("/Game/{package}") } else { format!("{root}/{package}") })
+}
+
+/// `content_package_rel`: `Content/Foo/Bar.uasset` is `Foo/Bar`.
+pub fn content_package_rel(rel: &str) -> String {
+    let mut rel = rel.trim().replace('\\', "/").trim_matches('/').to_string();
+    if rel.to_lowercase().starts_with("content/") {
+        rel = rel[8..].to_string();
+    }
+    let lower = rel.to_lowercase();
+    for suffix in [".uasset", ".umap"] {
+        if lower.ends_with(suffix) {
+            return rel[..rel.len() - suffix.len()].to_string();
+        }
+    }
+    rel.trim_end_matches('/').to_string()
+}
+
+pub const UEFN_OFFLINE: &str = "UEFN listener offline — open this island in UEFN to delete Content assets. Disk-only delete leaves them in the Content Browser.";
+
+/// `_uefn_delete_content_entry`: `.uasset` / `.umap` files (or a folder of them) deleted
+/// through UEFN. No editor reads as UEFN closed.
+pub fn delete_assets(editor: Option<&dyn Editor>, rel: &str) -> Result<(), String> {
+    let Some(editor) = editor else { return Err(UEFN_OFFLINE.into()) };
+    let rel = rel.trim().replace('\\', "/").trim_matches('/').to_string();
+    let offline = |err: BridgeError| match err {
+        BridgeError::Offline(_) => UEFN_OFFLINE.to_string(),
+        other => other.message().to_string(),
+    };
+    let asset_path = uefn_asset_path(editor, &rel).map_err(offline)?;
+    let lower = rel.to_lowercase();
+    let is_file = lower.ends_with(".uasset") || lower.ends_with(".umap");
+    let (command, params, timeout) = if is_file { ("delete_asset", json!({"asset_path": asset_path}), 60.0) } else { ("delete_directory", json!({"directory": asset_path}), 120.0) };
+    let res = editor.listener(command, params, timeout).map_err(offline)?;
+    if res["success"] == false {
+        let kind = if is_file { "asset" } else { "folder" };
+        return Err(format!("UEFN refused to delete {kind}: {asset_path}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+pub mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A made-up UEFN: answers what the test set, and does what a real Move / Delete does.
+    #[derive(Default)]
+    pub struct StandIn {
+        pub island: String,
+        pub package: String,
+        pub content_root: String,
+        pub offline: bool,
+        /// Move copies and leaves the source: UEFN stopping partway.
+        pub partway: bool,
+        pub calls: Mutex<Vec<String>>,
+        pub root: PathBuf,
+    }
+
+    impl StandIn {
+        fn disk(&self, verse: &str) -> PathBuf {
+            let rel = verse.strip_prefix(&self.package).unwrap_or(verse).trim_start_matches('/');
+            self.root.join("Content").join(rel)
+        }
+    }
+
+    impl Editor for StandIn {
+        fn open_island(&self) -> String {
+            self.island.clone()
+        }
+
+        fn verse_tool(&self, tool: &str, arguments: Value, _timeout_s: f64) -> Result<String, String> {
+            self.calls.lock().unwrap().push(format!("{tool} {arguments}"));
+            match tool {
+                "ListFiles" => Ok(format!("{} [Ducky: note]", json!({"returnValue": [{"name": "/Verse.org (Verse)"}, {"name": self.package}]}))),
+                "Move" => {
+                    let (from, to) = (self.disk(arguments["sourcePath"].as_str().unwrap()), self.disk(arguments["destPath"].as_str().unwrap()));
+                    fs::create_dir_all(to.parent().unwrap()).unwrap();
+                    let moved = if self.partway { fs::copy(from, to).map(drop) } else { fs::rename(from, to) };
+                    moved.map(|()| "{}".into()).map_err(|e| e.to_string())
+                }
+                "Delete" => {
+                    let gone = self.disk(arguments["path"].as_str().unwrap());
+                    let removed = if gone.is_dir() { fs::remove_dir_all(gone) } else { fs::remove_file(gone) };
+                    removed.map(|()| "{}".into()).map_err(|e| e.to_string())
+                }
+                _ => Err("no tool".into()),
+            }
+        }
+
+        fn listener(&self, command: &str, params: Value, _timeout_s: f64) -> Result<Value, BridgeError> {
+            if self.offline {
+                return Err(BridgeError::Offline("offline".into()));
+            }
+            self.calls.lock().unwrap().push(format!("{command} {params}"));
+            Ok(if command == "get_project_info" { json!({"content_root": self.content_root}) } else { json!({}) })
+        }
+    }
+
+    #[test]
+    fn the_package_is_the_open_islands_and_paths_map_into_it() {
+        let root = std::env::temp_dir().join(format!("ducky-editor-pkg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Content/Verse/A")).unwrap();
+        fs::write(root.join("Isle.uefnproject"), "{}").unwrap();
+        fs::write(root.join("Content/Verse/A/b.verse"), "x").unwrap();
+        let root = real_path(&root);
+        let closed = StandIn { package: "/Isle".into(), ..StandIn::default() };
+        assert_eq!(island_package(&closed, &root), "");
+        let open = StandIn { island: root.to_string_lossy().into(), package: "/Isle".into(), ..StandIn::default() };
+        assert_eq!(island_package(&open, &root), "/Isle");
+        assert_eq!(verse_path("/Isle", &root, &root.join("Content/Verse/A/b.verse")), "/Isle/Verse/A/b.verse");
+        assert!(toolset_takes(&root.join("Content/Verse")));
+        fs::write(root.join("Content/Verse/A/notes.txt"), "x").unwrap();
+        assert!(!toolset_takes(&root.join("Content/Verse")) && holds_verse(&root.join("Content/Verse")));
+        assert_eq!(content_package_rel("Content/Foo/Bar.uasset"), "Foo/Bar");
+        let _ = fs::remove_dir_all(&root);
+    }
+}

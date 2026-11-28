@@ -4,7 +4,9 @@
 //! journals the person's own edits ([`watch`]) and the Content pane's file changes
 //! ([`project_ops`]). Only the pipeline changes a project file.
 
+pub mod access;
 pub mod diff;
+pub mod editor;
 pub mod ignore;
 pub mod journal;
 pub mod lanes;
@@ -80,8 +82,8 @@ fn answer(done: Result<writer::WriteResult, writer::WriteError>) -> Value {
 /// with the rules a test names: `{"root", "path", "op", "content", "from",
 /// "expected_hash", "tool", "mode", "rules", "ctx": {"conv_id", "run_id", "lane",
 /// "leader_conv_id", "source"}}`. `journal`: `{"root", "steps": [<apply bodies>],
-/// "then": [{"what": revert_run|revert_entry|archive|contents, "run_id", "seq", "force",
-/// "step"}]}` journaled in ducky.db, answering every step, every `then` and the runs.
+/// "then": [{"what": revert_run|revert_entry|archive|contents|end_run|delete_entries|prune,
+/// "run_id", "seq", "seqs", "status", "force", "step", "max_age_days", "keep_runs"}]}` journaled in ducky.db, answering every step, every `then` and the runs.
 /// `diff`: `{"before", "after"}` answers `[added, removed]`. `ops`: `{"root", "folder",
 /// "calls": [{"method", "args"}]}` answers each panel call (a `trash_token` of `$last`
 /// is the one the latest delete answered).
@@ -116,6 +118,9 @@ async fn journal_probe(api: &Api, body: &Value) -> Result<Value, String> {
                     "revert_entry" => ledger.revert_entry(&writer, &root, run_id, seq, force, &actor, ask["step"].as_bool().unwrap_or(false)),
                     "archive" => ledger.set_archived(&root, "", &[], run_id, true),
                     "contents" => ledger.entry_contents(&root, run_id, seq),
+                    "end_run" => ledger.end_run(&root, run_id, ask["status"].as_str().unwrap_or(journal::STATUS_DONE)).map(|()| Value::Null),
+                    "delete_entries" => ledger.delete_entries(&root, run_id, &ask["seqs"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect::<Vec<_>>()),
+                    "prune" => ledger.prune(&root, ask["max_age_days"].as_i64().unwrap_or(30), ask["keep_runs"].as_u64().unwrap_or(300) as usize),
                     other => Err(format!("no step {other}")),
                 };
                 done.unwrap_or_else(|err| json!({"error": err}))

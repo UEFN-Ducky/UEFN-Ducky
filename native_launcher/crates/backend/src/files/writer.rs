@@ -7,9 +7,11 @@
 //! the Python backend's) → ignore rules (agents) → policy (lanes, …; a denial changes
 //! nothing) → read the old text → write (temp file + rename) → journal → observers.
 //!
-//! ponytail: the guard events Python emits on a denial (`events.FileGuardEvent`) and the
-//! Controlled-folder-access hint on "Access is denied" stay Python's until the event
-//! push moves; the denial itself is enforced here.
+//! A `.verse` entry moved or deleted on the island UEFN has open goes through Epic's
+//! VerseToolset ([`editor`]), else file by file, so UEFN's Verse build follows it.
+//!
+//! ponytail: the guard events Python emits on a denial (`events.FileGuardEvent`) wait for
+//! the event push; the denial itself is enforced here.
 
 use std::collections::HashSet;
 use std::fs;
@@ -21,6 +23,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::diff::{line_delta, splitlines};
+use super::editor::{self, Editor};
 use super::ignore::{self, IgnorePolicy};
 use super::paths::{content_hash, island_root, is_content_root, is_sandbox_path, normalize_rel, normcase, posix_full_path, pyrepr, real_path, rel_from_root, require_inside_project};
 
@@ -212,6 +215,8 @@ pub struct WriteResult {
     pub in_lane: Option<bool>,
     pub trash_token: String,
     pub abs_path: PathBuf,
+    /// A path op on Verse files: "uefn" (Epic's VerseToolset did it) or "disk"; else "".
+    pub via: String,
 }
 
 impl WriteResult {
@@ -301,6 +306,8 @@ pub struct Writer {
     pub protected: Vec<PathBuf>,
     /// Where the OS sidecar locks live: `<app data>/locks`, the Python backend's folder.
     pub locks_dir: PathBuf,
+    /// UEFN, for `.verse` moves and deletes on the island it has open; None is UEFN closed.
+    pub editor: Option<Arc<dyn Editor>>,
 }
 
 /// Apply one change. Blocking work runs off the async workers.
@@ -577,6 +584,11 @@ impl Writer {
                 }
                 let (added, removed) = line_delta(&before, content);
                 self.atomic_write(&full, content, ai)?;
+                if change.tool == "panel_save" {
+                    // The follow-code diff baseline (`io.write_file`): the person's own save.
+                    let key = rel_from_root(&full, &island_root(&root)).unwrap_or_else(|| canonical.clone());
+                    crate::verse_editor::agent_sync::seed_cache(&key, content);
+                }
                 let rec = WriteRecord { after: content.clone(), after_hash: content_hash(content), lines_added: added, lines_removed: removed, ..record(change.op.name(), before.clone(), existed) };
                 let mut result = WriteResult {
                     op: rec.op.clone(),
@@ -597,6 +609,7 @@ impl Writer {
             op => {
                 let existed = full.symlink_metadata().is_ok();
                 let before = if matches!(op, Op::Delete { .. }) && full.is_file() { read_text(&full).0 } else { String::new() };
+                let mut via = "";
                 let mut rec = record(op.name(), before.clone(), !before.is_empty());
                 rec.existed_before = existed;
                 rec.from_path = source.as_ref().map(|(src, _, _)| src.clone()).unwrap_or_default();
@@ -604,7 +617,7 @@ impl Writer {
                 if matches!(op, Op::Delete { .. }) && !existed {
                     (rec.outcome, rec.reason) = ("failed".into(), "nothing on disk".into());
                 } else {
-                    rec.trash_token = self.move_entries(op, source.as_ref().map(|(_, src_full, _)| src_full.as_path()), &full)?;
+                    (rec.trash_token, via) = self.move_entries(op, source.as_ref().map(|(_, src_full, _)| src_full.as_path()), &full, &root)?;
                 }
                 let mut result = WriteResult {
                     op: rec.op.clone(),
@@ -616,6 +629,7 @@ impl Writer {
                     in_lane: rec.in_lane(),
                     trash_token: rec.trash_token.clone(),
                     abs_path: full.clone(),
+                    via: via.into(),
                     ..WriteResult::default()
                 };
                 self.journal_and_notify(&rec, &mut result);
@@ -625,9 +639,11 @@ impl Writer {
     }
 
     /// The filesystem step of a rename, move, copy, import, restore or delete. Answers
-    /// the trash token of a delete.
+    /// the trash token of a delete and how Verse files went (`via`).
     #[allow(clippy::disallowed_methods)]
-    fn move_entries(&self, op: &Op, source: Option<&Path>, full: &Path) -> Result<String, WriteError> {
+    fn move_entries(&self, op: &Op, source: Option<&Path>, full: &Path, root: &Path) -> Result<(String, &'static str), WriteError> {
+        let by_files = |from: &Path, to: &Path| editor::move_entry(from, to, move_across, |dir: &Path| fs::create_dir_all(dir), |dir: &Path| fs::remove_dir_all(dir));
+        let uefn = self.editor.as_deref();
         let fresh = |to: &Path| -> Result<(), WriteError> {
             if to.symlink_metadata().is_ok() {
                 return Err(WriteError::Refused(format!("Already exists: {}", to.display())));
@@ -641,7 +657,18 @@ impl Writer {
             Op::Rename { .. } | Op::Move { .. } => {
                 let from = source.unwrap_or(full);
                 fresh(full)?;
-                fs::rename(from, full)?;
+                if !editor::holds_verse(from) {
+                    fs::rename(from, full)?;
+                } else {
+                    // UEFN stopping partway (both paths there) is an error, never moved over.
+                    if let Some(ed) = uefn {
+                        if editor::move_verse(ed, root, from, full)? {
+                            return Ok((String::new(), "uefn"));
+                        }
+                    }
+                    by_files(from, full)?;
+                    return Ok((String::new(), "disk"));
+                }
             }
             Op::Copy { .. } => {
                 fresh(full)?;
@@ -653,12 +680,25 @@ impl Writer {
             }
             Op::Restore { from } => {
                 fresh(full)?;
-                move_across(from, full)?;
+                by_files(from, full)?;
             }
             Op::Delete { to_trash: Some(trash), trash_token } => {
                 fresh(trash)?;
-                move_across(full, trash)?;
-                return Ok(trash_token.clone());
+                if !editor::holds_verse(full) {
+                    move_across(full, trash)?;
+                    return Ok((trash_token.clone(), ""));
+                }
+                let package = uefn.map(|ed| editor::delete_package(ed, root, full)).unwrap_or_default();
+                let Some(ed) = uefn.filter(|_| !package.is_empty()) else {
+                    by_files(full, trash)?;
+                    return Ok((trash_token.clone(), "disk"));
+                };
+                copy_tree(full, trash)?; // the undo copy; UEFN deletes the original
+                if editor::delete(ed, &package, root, full) {
+                    return Ok((trash_token.clone(), "uefn"));
+                }
+                if full.is_dir() { fs::remove_dir_all(full)? } else { fs::remove_file(full)? }
+                return Ok((trash_token.clone(), "disk"));
             }
             Op::Delete { to_trash: None, .. } => {
                 if full.is_dir() && !full.symlink_metadata()?.file_type().is_symlink() {
@@ -669,7 +709,7 @@ impl Writer {
             }
             Op::Write { .. } | Op::Create { .. } => {}
         }
-        Ok(String::new())
+        Ok((String::new(), ""))
     }
 
     /// Temp file beside the target, then a rename over it.
@@ -705,10 +745,22 @@ impl Writer {
                 }
             }
         })();
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp);
+        match written {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                Err(Self::denied_hint(err, full, super::access::blocks))
+            }
         }
-        Ok(written?)
+    }
+
+    /// Windows Controlled folder access answers a bare "Access is denied": say what it was.
+    fn denied_hint(err: std::io::Error, full: &Path, blocks: impl Fn(u64) -> Vec<(String, String, String)>) -> WriteError {
+        let hint = if err.kind() == std::io::ErrorKind::PermissionDenied { super::access::refusal_hint(full, blocks) } else { "" };
+        if hint.is_empty() {
+            return err.into();
+        }
+        WriteError::Refused(format!("Access is denied: {}. {hint}", full.display()))
     }
 
     /// A dragged-in file outside every project, saved in place: atomic, not journaled.
@@ -1029,6 +1081,35 @@ mod tests {
         assert!(!root.join("Content/.ducky").exists());
         // `Content/` is stripped when the root is Content itself.
         assert_eq!(w.apply_now(write("Content/Verse/x.verse", "x")).unwrap().path, "Verse/x.verse");
+    }
+
+    #[test]
+    fn a_panel_save_is_the_follow_code_baseline_and_an_agents_write_is_not() {
+        use crate::verse_editor::agent_sync::get_cached;
+        let root = project("seed");
+        let w = writer(&root);
+        let rel = format!("Content/Verse/seed{}.verse", std::process::id());
+        w.apply_now(Change { tool: "panel_save".into(), ..write(&rel, "mine\n") }).unwrap();
+        assert_eq!(get_cached(&rel).as_deref(), Some("mine\n"));
+        w.apply_now(Change { tool: "workspace_write_file".into(), ..write(&rel, "agent\n") }).unwrap();
+        assert_eq!(get_cached(&rel).as_deref(), Some("mine\n"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn access_denied_says_controlled_folder_access_only_when_defender_refused_there() {
+        let full = Path::new("C:\\Docs\\Isle\\a.verse");
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let refused = |_: u64| vec![(String::new(), "C:\\Tools\\agent.exe".to_string(), "C:\\Docs\\Isle\\.a.verse.tmp".to_string())];
+        let text = Writer::denied_hint(denied(), full, refused).to_string();
+        if cfg!(windows) {
+            assert_eq!(text, format!("Access is denied: C:\\Docs\\Isle\\a.verse. {}", crate::files::access::REFUSED_HINT));
+        } else {
+            assert_eq!(text, denied().to_string());
+        }
+        assert_eq!(Writer::denied_hint(denied(), full, |_| Vec::new()).to_string(), denied().to_string());
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(Writer::denied_hint(missing, full, refused).to_string(), std::io::Error::from(std::io::ErrorKind::NotFound).to_string());
     }
 
     #[test]
