@@ -132,7 +132,7 @@ impl Replay<'_> {
 
 /// `_history_to_provider(messages, stub_tools=...)`.
 /// ponytail: a user message's attachments stay with Python's `media_attachments` until the
-/// video and attachment port (R5.6); here they are passed as saved.
+/// video and attachment port; here they are passed as saved.
 pub fn to_provider(messages: &[Value], stub_tools: &[&str], fmt: Fmt) -> Vec<ProviderMessage> {
     let mut out = Vec::new();
     for message in messages.iter().filter_map(Value::as_object) {

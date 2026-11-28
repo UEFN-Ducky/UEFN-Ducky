@@ -579,7 +579,7 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
                 return t.cancelled().await;
             }
             // ponytail: a capture tool's picture rides to the next step in Python
-            // (capture_vision); here it waits for the attachment port (R5.6).
+            // (capture_vision); here it waits for the attachment port.
         }
 
         blocked_steps = if guarded.len() == total_calls { blocked_steps + 1 } else { 0 };

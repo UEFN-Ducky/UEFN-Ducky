@@ -9,6 +9,7 @@
 //! by the launcher once the turn methods route here; until then no panel method runs a
 //! turn in Rust, and Python's runner answers every chat.
 
+pub mod context;
 pub mod format;
 pub mod guard;
 pub mod history;
@@ -96,6 +97,20 @@ pub async fn probe(what: &str, body: &Value) -> Value {
             json!({"messages": history::to_provider(&messages, &stubs, fmt_of(body))})
         }
         "run" => scripted_turn(body).await,
+        "context" => {
+            let messages = body["messages"].as_array().cloned().unwrap_or_default();
+            let rows: Vec<Value> = messages
+                .iter()
+                .enumerate()
+                .map(|(n, m)| {
+                    let said = context::message_text(m, fmt_of(body));
+                    let tokens = context::count_tokens(&said, "", "");
+                    json!({"text": said, "images": context::message_image_tokens(m), "item": context::message_item(m, n, tokens)})
+                })
+                .collect();
+            let sections = context::split_sections(&text(&body["markdown"]), "", "", "Preamble");
+            json!({"rows": rows, "sections": sections, "last_user": context::last_user_message(&messages)})
+        }
         _ => json!({"error": format!("no probe {what}")}),
     }
 }

@@ -384,7 +384,7 @@ pub fn rejected(fmt: Fmt) -> String {
 }
 
 /// `serialization._count_tokens`'s fallback, `max(1, int(len(text) / 3.2))`: the count a
-/// chat shows until the context meter's tokenizer is in (R5.2b).
+/// chat shows until the context meter's tokenizer is in (`context::count_tokens`).
 pub fn rough_tokens(text: &str) -> i64 {
     if text.is_empty() { 0 } else { ((chars(text) as f64 / 3.2) as i64).max(1) }
 }
