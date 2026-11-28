@@ -21,6 +21,7 @@ pub mod push;
 pub mod questions;
 pub mod run;
 pub mod state;
+pub mod toolsets;
 pub mod toon;
 
 use std::collections::{HashMap, VecDeque};
@@ -189,6 +190,28 @@ pub async fn probe(what: &str, body: &Value) -> Value {
                 .collect();
             let sections = context::split_sections(&text(&body["markdown"]), "", "", "Preamble");
             json!({"rows": rows, "sections": sections, "last_user": context::last_user_message(&messages)})
+        }
+        "toolsets" => {
+            let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+            let set = |v: &Value| list(v).iter().map(text).collect::<std::collections::BTreeSet<String>>();
+            let tools = list(&body["tools"]);
+            let names = |plan| toolsets::select_tools(&tools, plan).iter().map(|t| text(&t["name"])).collect::<Vec<_>>();
+            let (plugin_plan, plugin_destructive) = (set(&body["plugin_plan"]), set(&body["plugin_destructive"]));
+            let safe: Vec<bool> = list(&body["names"]).iter().map(|n| toolsets::is_plan_safe_tool(&text(n), &plugin_plan, &plugin_destructive)).collect();
+            let catalog = body["catalog"].as_object().cloned().unwrap_or_default();
+            let gate: Vec<Value> = list(&body["calls"])
+                .iter()
+                .map(|c| {
+                    let (mode, name, args, discovery) = (text(&c[0]), text(&c[1]), &c[2], c[3] == true);
+                    json!([toolsets::mode_tool_block_reason(&mode, &name, args, &catalog, discovery), toolsets::mode_permission_answer(&mode, &name, args, &catalog)])
+                })
+                .collect();
+            let history = list(&body["history"]);
+            json!({
+                "core": names(false), "plan": names(true), "plan_safe": safe, "gate": gate,
+                "context": toolsets::selection_context_text(&text(&body["user_message"]), &history, 8),
+                "used": toolsets::tools_used_in_history(&history),
+            })
         }
         _ => json!({"error": format!("no probe {what}")}),
     }
