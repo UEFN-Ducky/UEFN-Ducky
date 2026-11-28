@@ -10,6 +10,7 @@ pub mod lore_host;
 pub mod lsp;
 pub mod lsp_detect;
 pub mod proton;
+pub mod revert;
 pub mod scan;
 pub mod stdio;
 pub mod urc;
