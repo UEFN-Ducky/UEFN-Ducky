@@ -14,6 +14,7 @@ pub mod models;
 pub mod panel;
 pub mod secrets;
 pub mod thinking;
+pub mod voice;
 pub mod wait;
 pub mod wrapper;
 

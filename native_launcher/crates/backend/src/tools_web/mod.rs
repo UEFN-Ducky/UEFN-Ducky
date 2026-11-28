@@ -8,6 +8,7 @@
 
 pub mod github;
 pub mod lookup;
+pub mod media;
 pub mod net;
 pub mod text;
 pub mod video;

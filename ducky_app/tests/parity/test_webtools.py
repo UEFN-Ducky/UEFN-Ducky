@@ -4,15 +4,21 @@
 Nothing reaches the real web: the backend sends every request to a fake site on
 127.0.0.1 (DUCKY_TESTS_WEB_ORIGIN, as `/<host><path>`) and answers DNS from
 DUCKY_TESTS_WEB_DNS, so the public-address rules still run on the real host names.
+Transcription goes to the same fake site (DUCKY_TESTS_OPENAI_ORIGIN) with a made-up key.
+The frame and audio tests make tiny clips with the real ffmpeg (DUCKY_FFMPEG_DIR, also
+the backend's bundled copy) and are skipped without it, as Python's video tests are.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -21,6 +27,9 @@ from .parity_harness import RustBackend, backend_exe
 
 PUBLIC = "93.184.216.34"
 DNS = {"private.example": "10.0.0.5", "gone.example": "fail"}
+FFMPEG_DIR = os.environ.get("DUCKY_FFMPEG_DIR", "")
+needs_ffmpeg = pytest.mark.skipif(not FFMPEG_DIR, reason="needs real ffmpeg")
+VID = "dQw4w9WgXcQ"
 
 
 class Site:
@@ -28,16 +37,36 @@ class Site:
 
     def __init__(self) -> None:
         self.pages: list[tuple[str, str, int, dict[str, str], bytes]] = []
+        self.blobs: list[tuple[str, str, bytes, int | None]] = []
         self.seen: list[dict[str, Any]] = []
         site = self
 
         class Handler(BaseHTTPRequestHandler):
+            def _ranged(self, data: bytes, refuse_from: int | None) -> None:
+                got = re.match(r"bytes=(\d+)-(\d+)$", self.headers.get("Range") or "")
+                lo, hi = (int(got[1]), int(got[2])) if got else (0, len(data) - 1)
+                if refuse_from is not None and lo >= refuse_from:
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                chunk = data[lo:hi + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {lo}-{lo + len(chunk) - 1}/{len(data)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+
             def _answer(self) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(length) if length else b""
                 host, _, rest = self.path.lstrip("/").partition("/")
                 path = "/" + rest
                 site.seen.append({"host": host, "path": path, "method": self.command, "headers": dict(self.headers), "body": body})
+                for want_host, prefix, data, refuse_from in site.blobs:
+                    if host == want_host and path.startswith(prefix):
+                        self._ranged(data, refuse_from)
+                        return
                 for want_host, prefix, status, headers, page in site.pages:
                     if host == want_host and path.startswith(prefix):
                         self.send_response(status)
@@ -65,6 +94,11 @@ class Site:
         raw = body.encode() if isinstance(body, str) else body
         self.pages.append((host, prefix, status, {"Content-Type": ctype, **headers}, raw))
 
+    def blob(self, host: str, prefix: str, data: bytes, refuse_from: int | None = None) -> None:
+        """A stream served in byte ranges; ranges from ``refuse_from`` on get 403, as YouTube
+        refuses the part past its first minute without a browser token."""
+        self.blobs.append((host, prefix, data, refuse_from))
+
 
 @pytest.fixture
 def site():
@@ -82,6 +116,7 @@ def rust(monkeypatch, tmp_path, site):
     monkeypatch.setenv("DUCKY_TESTS_ISOLATED_APPDATA", "1")
     monkeypatch.setenv("DUCKY_TESTS_WEB_ORIGIN", site.origin)
     monkeypatch.setenv("DUCKY_TESTS_WEB_DNS", json.dumps(DNS))
+    monkeypatch.setenv("DUCKY_TESTS_OPENAI_ORIGIN", f"{site.origin}/api.openai.com")
     backend = RustBackend(exe)
     status, _ = backend.request("/__rs/web/parse", {"kind": "sanitize", "page": ""})
     if status == 404:
@@ -300,3 +335,149 @@ def test_video_details_and_transcript(rust, site) -> None:
 
     assert _call(rust, "web_video", {"url": "https://example.com/v"}, "c-video")["ok"] is False
     assert _call(rust, "web_video", {"url": vid, "frames": ["x"]}, "c-video") == {"ok": False, "error": "'x' is not a time. Use seconds (75) or m:ss (1:15)."}
+
+
+def _ffmpeg(*args: Any) -> None:
+    exe = Path(FFMPEG_DIR) / "ffmpeg.exe"
+    subprocess.run([str(exe), "-nostdin", "-v", "error", *map(str, args)], check=True, timeout=120,
+                   stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _boxes(data: bytes) -> dict[bytes, tuple[int, int]]:
+    """The first top-level MP4 box of each kind: (first byte, last byte)."""
+    out: dict[bytes, tuple[int, int]] = {}
+    at = 0
+    while at + 8 <= len(data):
+        size = int.from_bytes(data[at:at + 4], "big")
+        if size < 8:
+            break
+        out.setdefault(data[at + 4:at + 8], (at, at + size - 1))
+        at += size
+    return out
+
+
+def _player(**streaming: Any) -> dict[str, Any]:
+    return {"playabilityStatus": {"status": "OK"}, "videoDetails": {"title": "Clip", "author": "Me", "lengthSeconds": "4"},
+            "streamingData": streaming}
+
+
+def _youtube(site: Site, player: dict[str, Any]) -> None:
+    site.page("www.youtube.com", "/watch", "<html></html>")
+    site.page("www.youtube.com", "/youtubei/v1/player", json.dumps(player), ctype="application/json")
+
+
+def _attachments(tmp_path: Path, conv_id: str) -> Path:
+    return tmp_path / "UEFN-Ducky" / "chats" / "projects" / "_no_project" / "conversations" / conv_id / "attachments"
+
+
+@needs_ffmpeg
+def test_video_frames_come_from_single_segments(rust, site, tmp_path) -> None:
+    from backend.tools.core.web_video import parse_sidx
+
+    clip = tmp_path / "clips" / "talk.mp4"
+    clip.parent.mkdir()
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=size=1280x720:rate=10", "-t", "4", "-c:v", "mpeg4", "-g", "10",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof+global_sidx", "-y", clip)
+    data = clip.read_bytes()
+    boxes = _boxes(data)
+    assert b"moov" in boxes and b"sidx" in boxes, sorted(boxes)
+    sidx = boxes[b"sidx"]
+    segments = parse_sidx(data[sidx[0]:sidx[1] + 1], sidx[0])
+    assert len(segments) == 4, segments
+    fmt = {"itag": 136, "url": "https://rr1.googlevideo.com/videoplayback?id=1", "mimeType": 'video/mp4; codecs="mp4v.20.9"',
+           "width": 1280, "height": 720, "contentLength": str(len(data)), "qualityLabel": "720p",
+           "initRange": {"start": "0", "end": str(boxes[b"moov"][1])}, "indexRange": {"start": str(sidx[0]), "end": str(sidx[1])}}
+    _youtube(site, _player(adaptiveFormats=[fmt]))
+    # Past the third second YouTube wants a browser.
+    site.blob("rr1.googlevideo.com", "/videoplayback", data, refuse_from=segments[3]["start"])
+    _chat(rust, "c-frames", web_access_allowed=True)
+    att = _attachments(tmp_path, "c-frames")
+
+    out = _call(rust, "web_video", {"url": VID, "frames": [1, "0:02.5"]}, "c-frames")
+    assert out["ok"] is True and out["kind"] == "video_frames" and out["stream"] == {"quality": "720p", "width": 1280, "height": 720}
+    assert [(f["t"], f["time"]) for f in out["frames"]] == [(1.0, "0:01"), (2.5, "0:02")]
+    for frame in out["frames"]:
+        path = Path(frame["path"])
+        assert path.parent == att and path.is_file() and path.read_bytes()[:2] == b"\xff\xd8", frame
+        assert frame["media_url"].startswith("http://127.0.0.1:") and frame["media_url"].endswith(f"/chat-attachments/c-frames/{path.name}")
+    assert Path(out["frames"][0]["path"]).name == f"video_{VID}_000010.jpg"
+    assert out["sheets"] == [] and out["sheet"] is None and "from_browser" not in out
+    cache = tmp_path / "UEFN-Ducky" / "cache" / "web_video"
+    assert sorted(p.name for p in cache.iterdir()) == [f"{VID}_136_s00001.mp4", f"{VID}_136_s00002.mp4"]
+
+    over = _call(rust, "web_video", {"url": VID, "overview": 2}, "c-frames")
+    assert [f["t"] for f in over["frames"]] == [1.0]
+    assert over["from_browser"] == {"times": ["0:03"], "call": f'browser_video_frames(url="https://www.youtube.com/watch?v={VID}", frames=[3.0])'}
+    assert "1 frame(s) from 0:03 on still need taking" in over["note"]
+    sheet = over["sheets"][0]
+    assert over["sheet"] == sheet and (sheet["cols"], sheet["rows"], sheet["times"]) == (1, 1, ["0:01"])
+    assert Path(sheet["path"]).name == f"video_{VID}_sheet02_1.jpg" and Path(sheet["path"]).is_file()
+
+    late = _call(rust, "web_video", {"url": VID, "frames": [3.5]}, "c-frames")
+    assert late["ok"] is False and late["error"].startswith("YouTube shares only about the first minute") and late["frames"] == []
+    for request in (r for r in site.seen if r["host"] == "rr1.googlevideo.com"):
+        assert request["headers"]["Range"].startswith("bytes=") and "Cookie" not in request["headers"], request
+        assert request["headers"]["User-Agent"].startswith("com.google.android.youtube/"), request
+
+
+@needs_ffmpeg
+def test_an_attached_video_is_cut_only_when_asked(rust, tmp_path) -> None:
+    _chat(rust, "c-local", web_access_allowed=True)
+    att = _attachments(tmp_path, "c-local")
+    att.mkdir(parents=True, exist_ok=True)
+    clip = att / "my clip.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=size=320x240:rate=10", "-t", "2", "-c:v", "mpeg4", "-y", clip)
+
+    out = _call(rust, "web_video", {"url": str(clip)}, "c-local")
+    assert out["ok"] is True and out["kind"] == "video" and out["length"] == "0:02" and out["length_s"] == 2.0
+    assert "overview=8" in out["next"] and not list(att.glob("video_*"))
+
+    cut = _call(rust, "web_video", {"url": f'"{clip}"', "overview": 2, "frames": ["0:01"]}, "c-local")
+    assert cut["kind"] == "video_frames" and [f["t"] for f in cut["frames"]] == [0.5, 1.0, 1.5]
+    assert [Path(f["path"]).name for f in cut["frames"]] == ["video_my_clip_000005.jpg", "video_my_clip_000010.jpg", "video_my_clip_000015.jpg"]
+    assert [s["times"] for s in cut["sheets"]] == [["0:00", "0:01"]] and cut["excerpt"] == "3 frames from my clip.mp4"
+    assert Path(cut["sheets"][0]["path"]).name == "video_my_clip_sheet02_1.jpg" and cut["sheets"][0]["media_url"].endswith("video_my_clip_sheet02_1.jpg")
+
+    elsewhere = tmp_path / "elsewhere.mp4"
+    elsewhere.write_bytes(clip.read_bytes())
+    refused = _call(rust, "web_video", {"url": str(elsewhere)}, "c-local")
+    assert refused["ok"] is False and refused["error"].startswith("Not a YouTube video link")
+
+
+def test_no_key_means_no_transcript(rust, site) -> None:
+    _youtube(site, _player(adaptiveFormats=[{"itag": 140, "url": "https://rr1.googlevideo.com/a", "mimeType": "audio/mp4", "contentLength": "10"}]))
+    _chat(rust, "c-nokey", web_access_allowed=True)
+    out = _call(rust, "web_video", {"url": VID, "transcribe": True}, "c-nokey")
+    assert out["ok"] is True and out["note"] == "No transcript: transcribing audio needs an OpenAI key (Settings)."
+    assert out["captions"] is None and "Transcript (" not in out["text"]
+    assert not [r for r in site.seen if r["host"] in ("rr1.googlevideo.com", "api.openai.com")]
+
+
+@needs_ffmpeg
+def test_audio_is_transcribed_through_the_saved_key(rust, site, tmp_path) -> None:
+    from backend.agent import secrets
+
+    audio = tmp_path / "clips" / "talk.m4a"
+    audio.parent.mkdir()
+    _ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:a", "aac", "-y", audio)
+    data = audio.read_bytes()
+    _youtube(site, _player(adaptiveFormats=[{"itag": 140, "url": "https://rr1.googlevideo.com/videoplayback?id=2", "mimeType": 'audio/mp4; codecs="mp4a.40.2"', "contentLength": str(len(data))}]))
+    site.blob("rr1.googlevideo.com", "/videoplayback", data)
+    site.page("api.openai.com", "/v1/audio/transcriptions", json.dumps({"text": "Hello from the audio."}), ctype="application/json")
+    _chat(rust, "c-audio", web_access_allowed=True)
+    secrets.set_key("openai", "sk-made-up-0")
+    try:
+        out = _call(rust, "web_video", {"url": VID, "transcribe": True}, "c-audio")
+    finally:
+        secrets.save_keys({})
+        secrets.clear_memory_cache()
+    assert out["ok"] is True and out["captions"] == {"lang": "", "auto": True, "from_audio": True}, out
+    assert "Transcript (audio, transcribed from the audio):\nHello from the audio." in out["text"] and "note" not in out
+    posted = [r for r in site.seen if r["host"] == "api.openai.com"]
+    assert len(posted) == 1 and posted[0]["method"] == "POST"
+    sent = posted[0]
+    assert sent["headers"]["Authorization"] == "Bearer sk-made-up-0" and sent["headers"]["User-Agent"] == "UEFN-Ducky"
+    assert b'name="model"\r\n\r\ngpt-4o-mini-transcribe\r\n' in sent["body"] and b'filename="dictation.mp3"' in sent["body"]
+    assert "Users" not in json.dumps(sent["headers"]) and "Cookie" not in sent["headers"]
+    cache = tmp_path / "UEFN-Ducky" / "cache" / "web_video"
+    assert (cache / f"{VID}_140.audio").read_bytes() == data and not (cache / f"{VID}.transcribe.mp3").exists()
