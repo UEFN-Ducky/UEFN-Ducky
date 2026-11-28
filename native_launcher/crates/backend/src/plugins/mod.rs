@@ -8,6 +8,7 @@ mod ai_drafts;
 pub mod ledger;
 mod mcp_tools;
 pub mod panel_methods;
+pub mod releases;
 pub mod scopes;
 pub mod sidecar;
 pub mod spaces;

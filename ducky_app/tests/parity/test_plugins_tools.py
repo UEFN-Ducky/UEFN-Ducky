@@ -200,3 +200,52 @@ def test_a_group_is_reused_as_the_rust_group_find_or_create_reuses_it(monkeypatc
     for refusal in ("Not a group chat", "Conversation not found", "Cannot add a group hub as a leaf member", "Group has no folder", "Lane not kept: {}"):
         assert f'"{refusal}"' in rust
     assert "sort_by_key(|folder| folder.parent_id.trim() != parent)" in rust
+
+
+def test_a_release_run_is_held_and_noted_as_the_rust_releases_unit_tests(tmp_path, monkeypatch):
+    """``plugins/releases.rs`` against ``panel_ai_plugins``: the same record, refusal and note
+    lines. No release starts: the live run is a stand-in, nothing is published."""
+    from backend.automations import live_runs
+    from backend.tools.panel import panel_ai_plugins as p
+
+    runs: list[dict] = []
+    notes: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(p, "_releases_dir", lambda: tmp_path / ".releases")
+    monkeypatch.setattr(live_runs, "runs", lambda wid="": [r for r in runs if r["id"] == wid])
+    monkeypatch.setattr(p, "_append_step_note", lambda c, s, line: notes.append((c, s, line)))
+    out = p.start_release_run("Island-Media-Kit", "wf", "7f3a", chat_id="lead", step_id="s1")
+    assert out == {"ok": True, "plugin": "island-media-kit", "workflow_id": "wf", "run_id": "7f3a", "chat_id": "lead", "step_id": "s1", "clone": ""}
+    assert notes == [("lead", "s1", "Release workflow run `7f3a` started.")]
+    runs.append({"id": "wf", "run": "7f3a", "state": "started", "events": []})
+    assert p.release_busy("island-media-kit") == "release workflow 7f3a is running"
+    assert p.release_busy("island-media-kit", run_id="7f3a") == ""
+    runs[0].update(state="error", events=[{"type": "workflow_run", "error": "first"}, {"type": "workflow_step", "error": "x"},
+                                          {"type": "workflow_run", "error": "boom"}])
+    assert p.release_busy("island-media-kit") == ""
+    assert notes[-1] == ("lead", "s1", "workflow run 7f3a FAILED: boom")
+    assert p.finish_release_run("island-media-kit") == {"ok": False, "error": "no release run recorded"}
+    rust = (BACKEND / "plugins/releases.rs").read_text(encoding="utf-8")
+    for line in ("Release workflow run `{run_id}` started.", "release workflow {} is running", "workflow run 7f3a FAILED: boom",
+                 "no release run recorded", '"done" => "PASSED"', '"error" => "FAILED"', '"stopped" => "STOPPED"'):
+        assert line in rust
+
+
+def test_a_chats_name_and_top_team_are_read_as_agent_maker_reads_them(monkeypatch):
+    """``api::chats::for_teams::chat_name_and_team`` is ``_agent_maker``'s chat part."""
+    from types import SimpleNamespace
+
+    from backend.tools.panel import panel_automations, panel_ui
+    from frontend.ui_web import group_orchestrator
+    from frontend.ui_web.chats import conversations
+
+    convs = {
+        "m1": SimpleNamespace(id="m1", title="", ducky_name=" Timeline Editing ", parent_conv_id="inner"),
+        "inner": SimpleNamespace(id="inner", title="Inner", is_group=True),
+        "outer": SimpleNamespace(id="outer", title=" Island Media Kit Delivery ", is_group=True),
+    }
+    monkeypatch.setattr(panel_ui, "_resolve_ask_user_conv_id", lambda: "m1")
+    monkeypatch.setattr(conversations, "load_conversation", lambda cid, **kw: convs.get(cid))
+    monkeypatch.setattr(group_orchestrator, "_hub_chain", lambda hub: [(hub, [], []), ("outer", ["Inner"], [hub])])
+    assert panel_automations._agent_maker() == ("m1", "Timeline Editing", "Island Media Kit Delivery")
+    rust = (BACKEND / "api/chats/for_teams.rs").read_text(encoding="utf-8")
+    assert 'chain(&sb.folders().await?, &hub).last()' in rust and '[&chat["title"], &chat["ducky_name"]]' in rust

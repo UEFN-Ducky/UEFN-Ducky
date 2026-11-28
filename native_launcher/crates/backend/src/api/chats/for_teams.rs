@@ -333,6 +333,21 @@ pub(crate) async fn hub_chain(api: &Api, group_id: &str) -> Result<Vec<Hub>, Str
     Ok(chain(&sidebar(api).await?.folders().await?, group_id))
 }
 
+/// `_agent_maker`'s chat part: the chat's name (its title, else its ducky name) and the
+/// title of the outermost group it is in ('' when none). None for an unknown chat.
+pub(crate) async fn chat_name_and_team(api: &Api, conv_id: &str) -> Result<Option<(String, String)>, String> {
+    let sb = sidebar(api).await?;
+    let Some(chat) = sb.chat(conv_id.trim()).await?.filter(|_| !conv_id.trim().is_empty()) else { return Ok(None) };
+    let name = [&chat["title"], &chat["ducky_name"]].into_iter().find(|v| truthy(v)).map(text).unwrap_or_default().trim().to_string();
+    let hub = text(&chat["parent_conv_id"]).trim().to_string();
+    if hub.is_empty() {
+        return Ok(Some((name, String::new())));
+    }
+    let top = chain(&sb.folders().await?, &hub).last().map(|(id, ..)| id.clone()).unwrap_or(hub);
+    let team = sb.chat(&top).await?.filter(|group| group["is_group"] == true).map(|group| text(&group["title"]).trim().to_string()).unwrap_or_default();
+    Ok(Some((name, team)))
+}
+
 fn chain(folders: &[Folder], group_id: &str) -> Vec<Hub> {
     let by_hub: HashMap<&str, &Folder> = folders.iter().filter(|folder| !folder.group_hub_id.trim().is_empty()).map(|folder| (folder.group_hub_id.trim(), folder)).collect();
     let by_id: HashMap<&str, &Folder> = folders.iter().map(|folder| (folder.id.as_str(), folder)).collect();
