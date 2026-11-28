@@ -149,7 +149,11 @@ def test_the_island_file_and_names_match(rust_store, island, tmp_path):
     assert _probe(rust_store, "uefnproject", raw=str(island)) == str(uefnproject_path(island))
     assert _probe(rust_store, "uefnproject", raw=str(tmp_path)) == {"error": f"No .uefnproject in {tmp_path}"}
     assert _probe(rust_store, "mount", raw=str(island)) == island_mount_name(island) == "SmashMount"
-    for name in ("smashmount", "Smash", "Other"):
+    nested = island / "Plugins" / "Inner" / "InnerMount.uplugin"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("{}", encoding="utf-8")
+    assert is_island_identity(island, "innermount")  # the old layout names the island too
+    for name in ("smashmount", "Smash", "innermount", "Other", ""):
         assert _probe(rust_store, "identity", raw=str(island), name=name) == is_island_identity(island, name)
 
 

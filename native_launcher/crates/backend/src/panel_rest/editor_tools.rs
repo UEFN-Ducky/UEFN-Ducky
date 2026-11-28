@@ -127,8 +127,8 @@ fn selected(settings: &Fields) -> String {
 }
 
 // ------------------------------------------------------------------ island names
-// ponytail: copies of `project_paths::island_mount_name`, `status::is_island_identity` /
-// `same_or_nested` and `chats::tools::flavor`, private there (see the hand-off).
+// ponytail: copies of `project_paths::island_mount_name` and `chats::tools::flavor`,
+// private there (see the hand-off).
 
 #[allow(clippy::disallowed_methods)] // reads a few files: called inside spawn_blocking
 fn read_uefnproject(root: &Path) -> Value {
@@ -168,32 +168,9 @@ pub fn mount_name(root: &str) -> String {
     plugin.or_else(|| uplugin_stems(&base).into_iter().next()).unwrap_or_else(|| base.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
 }
 
-/// `is_island_identity`: `mount` is one of the island's names.
-pub fn is_identity(root: &str, mount: &str) -> bool {
-    let needle = mount.trim().to_lowercase();
-    if needle.is_empty() || root.trim().is_empty() {
-        return false;
-    }
-    let base = base_of(root.trim());
-    let project = read_uefnproject(&base);
-    let mut names: Vec<String> = base.file_name().map(|n| n.to_string_lossy().into_owned()).into_iter().collect();
-    names.extend(project["title"].as_str().map(String::from));
-    names.extend(project["plugins"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str().map(String::from)));
-    names.extend(uplugin_stems(&base));
-    names.iter().any(|n| n.trim().to_lowercase() == needle)
-}
-
-fn fold(path: &str) -> String {
-    let p = if cfg!(windows) { path.replace('/', "\\").to_lowercase() } else { path.to_string() };
-    p.trim_end_matches(std::path::MAIN_SEPARATOR).to_string()
-}
-
-fn same_or_nested(a: &str, b: &str) -> bool {
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    let (a, b, sep) = (fold(a), fold(b), std::path::MAIN_SEPARATOR);
-    a == b || a.starts_with(&format!("{b}{sep}")) || b.starts_with(&format!("{a}{sep}"))
+/// `is_island_identity` on a project row's path (resolved to its island folder).
+fn is_identity(root: &str, mount: &str) -> bool {
+    !root.trim().is_empty() && status::is_island_identity(&base_of(root.trim()), mount)
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -383,7 +360,7 @@ async fn sync_project_to_uefn(_args: &Value, who: &Value) -> Out {
     let island_dir = info["island_dir"].as_str().map(normalize).unwrap_or_default();
     let (current, rows) = projects(&api).await?;
     let (dir, name) = (island_dir.clone(), live.clone());
-    let is_live = move |path: &str| !path.is_empty() && ((!dir.is_empty() && same_or_nested(&dir, &normalize(path))) || is_identity(path, &name));
+    let is_live = move |path: &str| !path.is_empty() && ((!dir.is_empty() && status::same_or_nested(&dir, &normalize(path))) || is_identity(path, &name));
     if current["kind"] == UEFN && is_live(&pystr(&current["path"])) {
         return Ok(json!({"status": "already_synced", "project": current, "uefn_project": live}));
     }
