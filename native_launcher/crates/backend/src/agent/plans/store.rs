@@ -252,17 +252,39 @@ pub async fn save_plan(api: &Api, plan: Doc, root: &str, caller: &Caller) -> Res
     team_reports.drain(..skip);
     plan.insert("team_reports".into(), Value::Array(team_reports));
     repo::plan_put(db(api).await?, ONE_LIST_PROJECT.into(), key.clone(), "project".into(), Value::Object(plan.clone())).await.map_err(failed)?;
-    let points = super::after::after_save(api, &previous, &Value::Object(plan.clone()), &reports).await;
-    if !points.is_empty() {
-        // `_lead_point`: Python adds each with `plans.add_node`; this call holds the plan's lock.
+    let next = super::after::after_save(api, &previous, &Value::Object(plan.clone()), &reports, caller).await;
+    if !next.points.is_empty() || !next.assign.is_empty() {
+        // Python adds each point with `plans.add_node` and assigns each seat with
+        // `ducky_plan_update_node`; this call holds the plan's lock, so both land here.
+        let now = crate::store::now();
         if let Some(nodes) = nodes_mut(&mut plan) {
-            nodes.extend(points.iter().filter_map(|(content, body)| super::after::lead_point(content, body)));
+            for (node_id, conv_id) in &next.assign {
+                assign(nodes, node_id, conv_id, now);
+            }
+            nodes.extend(next.points.iter().filter_map(|(content, body)| super::after::lead_point(content, body)));
         }
         plan.insert("updated_at".into(), json!(crate::store::now()));
         repo::plan_put(db(api).await?, ONE_LIST_PROJECT.into(), key, "project".into(), Value::Object(plan.clone())).await.map_err(failed)?;
     }
     tell_owners(api, &previous, &Value::Object(plan.clone())).await;
     Ok(plan)
+}
+
+/// A started seat's sub plan: its assignee, and the nudge a re-assignment stamps.
+fn assign(nodes: &mut [Value], node_id: &str, conv_id: &str, now: f64) -> bool {
+    for node in nodes {
+        if id(node) == node_id {
+            node["assignee"] = json!(conv_id);
+            if !tree::is_done(&status(node)) {
+                node["nudged_at"] = json!(now);
+            }
+            return true;
+        }
+        if node["children"].as_array_mut().is_some_and(|kids| assign(kids, node_id, conv_id, now)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// `_push_assignment_invalidated`.

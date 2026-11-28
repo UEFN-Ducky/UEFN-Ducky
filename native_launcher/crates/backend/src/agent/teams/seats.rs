@@ -306,12 +306,12 @@ pub async fn group_invite(api: Arc<Api>, args: Fields) -> Result<Value, String> 
     invite(&api, &text(args.get("group_id")), &text(args.get("profile_id")), &text(args.get("model")), lane, &text(args.get("name")), for_agent).await
 }
 
-async fn invite(api: &Arc<Api>, group_id: &str, profile_id: &str, model: &str, lane: Option<&Value>, name: &str, for_agent: bool) -> Result<Value, String> {
+pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &str, lane: Option<&Value>, name: &str, for_agent: bool) -> Result<Value, String> {
     let Some(mut g) = group(api, group_id).await else { return Ok(refused("Not a group chat".into())) };
     if let Some(lane) = lane {
         // The lane first: a refused lane used to leave the new member's chat behind.
         let ask = Fields::from_iter([("group_id".to_string(), json!(group_id)), ("member_conv_id".into(), json!("__new_member__")), ("write_allowed".into(), lane.clone())]);
-        let check = super::group_check_lane(api.clone(), ask).await?;
+        let check = super::check_lane(api, &ask).await?;
         if check["ok"] != true {
             let errors: Vec<String> = check["errors"].as_array().into_iter().flatten().map(pystr).collect();
             return Ok(refused(if errors.is_empty() { "lane refused".into() } else { errors.join("; ") }));

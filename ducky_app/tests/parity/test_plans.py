@@ -215,6 +215,69 @@ def test_a_finished_section_tells_its_lead_and_hands_over_the_same(seeded, pytho
     assert theirs[3][1]["result"]["value"], "the lead heard nothing"
 
 
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _new_ids(value: Any) -> Any:
+    """``value`` with each new chat's uuid as ``new0``, ``new1``... in the order it first shows."""
+    text = json.dumps(value)
+    for n, found in enumerate(dict.fromkeys(_UUID.findall(text))):
+        text = text.replace(found, f"new{n}")
+    return json.loads(text)
+
+
+@pytest.mark.parametrize("profile", ["verse-coder", "no-such-profile"])
+def test_a_met_after_seats_the_waiting_seat_the_same(seeded, python, rust_store, tmp_path, monkeypatch, profile) -> None:
+    """m1 finishes step a1, which a swarm's Docs seat waits on: it is invited into the hub,
+    started (a fake agent: the ping always answers) and handed its sub plan. An invite that
+    fails seats nobody, keeps the seat waiting and gives the lead Python's point."""
+    from backend.agent import a2a_broker as broker
+    from backend.agent.coding_agents import plans
+    from backend.tools.panel import swarm_build
+    from frontend.settings import PanelSettings
+
+    monkeypatch.setattr(broker, "_kick_delivery", lambda conv_id: None)
+    monkeypatch.setattr(broker, "_show_in_group_chat", lambda *a: None)
+    monkeypatch.setattr(swarm_build.PanelSwarmApi, "ping", lambda self, *a, **k: {"ok": True})
+    island = tmp_path / "isle"
+    record_file = island / ".ducky" / "swarms" / "x" / "swarm.json"
+    record_file.parent.mkdir(parents=True)
+    seat = {"name": "Docs", "job": "Docs", "kind": "", "profile": profile, "model": "", "paths": [], "start_after": "a1",
+            "status": "waiting", "outputs": ".ducky/swarms/x/outputs/2-docs",
+            "sub_plan": {"id": "t", "title": "Docs", "done": 0, "total": 1, "steps": [{"id": "b1", "content": "Then", "body_markdown": ""}]}}
+    record = {"id": "x", "dir": ".ducky/swarms/x", "goal": "Ship", "lead": "lead", "plan_id": "p1", "handovers": [],
+              "waiting": [{"after": "a1", "group_id": "hub", "seat": seat}]}
+    settings = PanelSettings.load()
+    settings.uefn_project_root = str(island)
+    settings.save()
+    kept = [f for f in chats.folders_get(_LIST) if f.get("id") != "f-hub"]
+    chats.folders_replace(_LIST, [*kept, {"id": "f-hub", "name": "Team", "parent_id": "", "sort_order": 1.0, "group_hub_id": "hub"}])
+    roster = [{"member_conv_id": "lead"}, {"member_conv_id": "m1"}]
+    plan = {**_PLAN, "nodes": [
+        _PLAN["nodes"][0],
+        {"id": "t", "content": "Docs", "status": "pending", "kind": "subplan", "body_markdown": "", "children": [_step("b1", "Then")]},
+    ]}
+
+    seen = []
+    for backend in (python, rust_store):
+        seeded()
+        chats.conv_save(_LIST, _chat("hub", is_group=True, leader_conv_id="lead", group_members=roster, folder_id="f-hub"), messages=None)
+        repo.plan_put(_LIST, "lead", "project", json.loads(json.dumps(plan)))
+        record_file.write_text(json.dumps(record, indent=1))
+        answer = backend.call("plan_update_node", "m1", "a1", "", "completed", "")
+        plans.drain_after_save()
+        hub = chats.conv_get("hub", project_id=_LIST, with_messages=False) or {}
+        members = [{k: m.get(k) for k in ("member_conv_id", "profile_id", "name", "write_allowed")} for m in hub.get("group_members") or []]
+        seen.append(_new_ids(_scrub([answer, _rows(), json.loads(record_file.read_text()), members])))
+    theirs, ours = seen
+    assert ours == theirs, f"rust {ours} != python {theirs}"
+    nodes = theirs[1][0][1]["nodes"]
+    if profile == "verse-coder":
+        assert nodes[1]["assignee"] == "new0" and theirs[2]["waiting"] == [], theirs
+    else:
+        assert nodes[-1]["content"] == "Start the seats waiting on a1 by hand" and theirs[2]["waiting"], theirs
+
+
 def test_templates_are_the_same(seeded, python, rust_store) -> None:
     def same(method: str, *args: Any) -> Any:
         theirs, ours = plain(python.call(method, *args)), plain(rust_store.call(method, *args))

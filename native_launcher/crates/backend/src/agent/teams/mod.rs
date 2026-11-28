@@ -8,6 +8,7 @@ pub mod broker;
 pub mod groups;
 pub mod orchestrator;
 pub mod seats;
+pub mod swarm;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -78,8 +79,8 @@ fn param<'a>(args: &'a [Value], kwargs: &'a Fields, index: Option<usize>, name: 
 }
 
 /// `agent_broker_call`: the tool server's broker calls.
-/// ponytail: `stats`, `on_agent_stopped`, `on_agent_cancelled_by_user` and the report
-/// acknowledgements are the runner's; they answer an error until it moves here.
+/// ponytail: `stats`, `on_agent_stopped` and `on_agent_cancelled_by_user` are the runner's;
+/// they answer an error until it moves here.
 async fn agent_broker_call(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let operation = text(args.get("operation"));
     let positional = args.get("args").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -99,6 +100,11 @@ async fn agent_broker_call(api: Arc<Api>, args: Fields) -> Result<Value, String>
         "open_thread" => broker.open_thread(&arg(Some(0), "sender_conv_id"), &arg(Some(1), "receiver_conv_id"), &arg(Some(2), "response_id"), flag(None, "deliver_result"), now).await.map(Value::from),
         "close_thread" => broker.close_thread(&arg(Some(0), "response_id"), flag(None, "unanswered"), now).await.map(|t| t.map_or(Value::Null, |t| t.to_json())),
         "open_threads_for_receiver" => Ok(broker.open_threads_for(&arg(Some(0), "receiver_conv_id")).await.iter().map(broker::Thread::to_json).collect()),
+        "acknowledge_reports" => broker.acknowledge_reports(&arg(Some(0), "coordinator_id"), &arg(Some(1), "member_id")).await.map(|()| Value::Null),
+        "acknowledge_plan_changes" => {
+            let plan = |i, name| param(&positional, &kwargs, Some(i), name).cloned().unwrap_or(Value::Null);
+            crate::agent::plans::after::acknowledge_plan_changes(&api, &plan(0, "previous"), &plan(1, "plan"), &arg(Some(2), "actor_id")).await.map(|()| Value::Null)
+        }
         other => Err(format!("{other} is not in the Rust broker yet")),
     };
     Ok(match value {
@@ -138,9 +144,13 @@ async fn group_get_lanes(api: Arc<Api>, args: Fields) -> Result<Value, String> {
 
 /// `group_check_lane`: the lane editor's dry run, normalised globs and overlaps.
 async fn group_check_lane(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    check_lane(&api, &args).await
+}
+
+async fn check_lane(api: &Api, args: &Fields) -> Result<Value, String> {
     let no = |err: String| json!({"ok": false, "errors": [err], "warnings": [], "normalized": null});
-    let Some(group) = group(&api, &text(args.get("group_id"))).await else { return Ok(no("Not a group chat".into())) };
-    let env = env(&api).await?;
+    let Some(group) = group(api, &text(args.get("group_id"))).await else { return Ok(no("Not a group chat".into())) };
+    let env = env(api).await?;
     let lane = match lanes::normalize_lane(&env, args.get("write_allowed").unwrap_or(&Value::Null)) {
         Ok(lane) => lane,
         Err(err) => return Ok(no(err)),

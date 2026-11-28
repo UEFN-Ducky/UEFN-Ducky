@@ -7,9 +7,14 @@
 //! [`Broker::ack`]ed. A send that carries the id of one already taken (a retry) is not
 //! queued again; its first answer comes back.
 //!
+//! A member's report that a lead takes ([`Broker::ack`]) stays unanswered until the lead
+//! writes to that member or changes that member's part of the plan
+//! ([`Broker::acknowledge_reports`]); [`Broker::redeliver_reports`] queues them again.
+//!
 //! ponytail: waking the receiver (`_kick_delivery`, cooldowns, `on_agent_stopped` notices,
-//! report redelivery) is the agent runner's; it reads [`Broker::pending`] and
-//! [`Broker::fyi_wait`].
+//! the 30 s report timer and the owner's notice after three redeliveries) is the agent
+//! runner's; it reads [`Broker::pending`], [`Broker::fyi_wait`] and calls
+//! [`Broker::redeliver_reports`].
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -47,6 +52,15 @@ pub struct Envelope {
     pub is_report: bool,
     /// Asks for no reply, answers none and is not from the receiver's lead.
     pub fyi: bool,
+    /// A report queued again because its lead did not act on it.
+    pub redelivery: bool,
+}
+
+/// `UnansweredReport`: a report its lead took and has not acted on.
+#[derive(Clone, Debug, PartialEq)]
+struct Report {
+    envelope: Envelope,
+    redeliveries: u64,
 }
 
 fn s(v: &Value) -> String {
@@ -65,7 +79,7 @@ impl Envelope {
         json!({
             "id": self.id, "sender_conv_id": self.sender_conv_id, "receiver_conv_id": self.receiver_conv_id,
             "body": self.body, "response_id": self.response_id, "is_notice": self.is_notice,
-            "enqueued_at": self.enqueued_at, "is_report": self.is_report, "fyi": self.fyi,
+            "enqueued_at": self.enqueued_at, "is_report": self.is_report, "fyi": self.fyi, "redelivery": self.redelivery,
         })
     }
 
@@ -80,6 +94,7 @@ impl Envelope {
             enqueued_at: v["enqueued_at"].as_f64().unwrap_or_default(),
             is_report: v["is_report"] == true,
             fyi: v["fyi"] == true,
+            redelivery: v["redelivery"] == true,
         }
     }
 }
@@ -106,6 +121,8 @@ struct State {
     /// Message id → the answer its send gave, newest last.
     ids: HashMap<String, Value>,
     id_order: VecDeque<String>,
+    /// Lead → its unanswered reports, oldest first (`_reports`).
+    reports: HashMap<String, Vec<Report>>,
 }
 
 impl State {
@@ -127,7 +144,31 @@ impl State {
                 let queue = self.inbox.entry(receiver).or_default();
                 let (done, kept): (Vec<_>, Vec<_>) = std::mem::take(queue).into_iter().partition(|e| ids.contains(&e.id));
                 *queue = kept;
-                done.into_iter().for_each(|e| self.to_ring(e));
+                for e in done {
+                    // Taken by the lead: the report waits for the lead's action.
+                    if e.is_report {
+                        self.take_report(e.clone());
+                    }
+                    self.to_ring(e);
+                }
+            }
+            "report" => {
+                let e = Envelope::from_json(&event["e"]);
+                let n = event["n"].as_u64().unwrap_or_default();
+                self.reports.entry(e.receiver_conv_id.clone()).or_default().push(Report { envelope: e, redeliveries: n });
+            }
+            "ack_reports" => {
+                let (lead, member) = (s(&event["lead"]), s(&event["member"]));
+                if let Some(kept) = self.reports.get_mut(&lead) {
+                    kept.retain(|r| r.envelope.sender_conv_id != member);
+                    if kept.is_empty() {
+                        self.reports.remove(&lead);
+                    }
+                }
+                // A redelivery still queued for the lead is no longer owed.
+                if let Some(queue) = self.inbox.get_mut(&lead) {
+                    queue.retain(|e| !(e.redelivery && e.sender_conv_id == member));
+                }
             }
             "open" => self.threads.push(Thread {
                 response_id: s(&event["rid"]),
@@ -164,6 +205,20 @@ impl State {
         }
     }
 
+    /// A taken report: a new one is remembered, a redelivered one counts once more.
+    fn take_report(&mut self, e: Envelope) {
+        let kept = self.reports.entry(e.receiver_conv_id.clone()).or_default();
+        match kept.iter_mut().find(|r| r.envelope.response_id == e.response_id) {
+            Some(r) if e.redelivery => r.redeliveries += 1,
+            Some(_) => {}
+            None => kept.push(Report { envelope: e, redeliveries: 0 }),
+        }
+    }
+
+    fn has_report(&self, lead: &str, member: &str) -> bool {
+        self.reports.get(lead).is_some_and(|kept| kept.iter().any(|r| r.envelope.sender_conv_id == member))
+    }
+
     fn to_ring(&mut self, e: Envelope) {
         let ring = self.ring.entry(e.receiver_conv_id.clone()).or_default();
         ring.push_back(e);
@@ -192,6 +247,7 @@ impl State {
         }
         lines.extend(self.id_order.iter().map(|id| json!({"op": "id", "id": id, "out": self.ids[id]})));
         lines.extend(self.ring.values().flatten().map(|e| json!({"op": "ring", "e": e.to_json()})));
+        lines.extend(self.reports.values().flatten().map(|r| json!({"op": "report", "e": r.envelope.to_json(), "n": r.redeliveries})));
         lines.extend(self.inbox.values().flatten().map(|e| json!({"op": "enqueue", "e": e.to_json(), "out": null})));
         lines
     }
@@ -376,10 +432,12 @@ impl Broker {
         }
         let mut events = Vec::new();
         let (mut reply_to, mut late, mut closing) = (response_id.to_string(), false, false);
-        // ponytail: `_reports` (a member's report re-delivered to a lead that did not act)
-        // is the runner's; its late answer is refused here until that moves.
         if !reply_to.is_empty() {
+            let answers_report = state.reports.get(sender).into_iter().flatten().any(|r| r.envelope.response_id == reply_to && r.envelope.sender_conv_id == receiver);
             match state.threads.iter().find(|t| t.response_id == reply_to) {
+                // The answer to a redelivered report whose thread already closed: plain, and
+                // it counts, or the report comes back every half minute forever.
+                None if answers_report => reply_to.clear(),
                 None if state.closed.get(&reply_to).is_some_and(|(s, r, _)| s == receiver && r == sender) => {
                     events.push(json!({"op": "late", "rid": reply_to}));
                     reply_to.clear();
@@ -420,8 +478,13 @@ impl Broker {
             enqueued_at: now,
             is_report: closing && needs_action,
             fyi,
+            redelivery: false,
         };
         events.push(json!({"op": "enqueue", "e": e.to_json(), "out": out}));
+        // Writing to the member acts on what it reported.
+        if state.has_report(sender, receiver) {
+            events.push(json!({"op": "ack_reports", "lead": sender, "member": receiver}));
+        }
         events.push(json!({"op": "sent", "sender": sender, "at": now, "receiver": receiver, "key": text_key(body)}));
         self.commit(&mut state, events).await?;
         Ok(out)
@@ -429,7 +492,7 @@ impl Broker {
 
     /// `send_notice`: a note from Ducky itself, never held back.
     pub async fn notice(&self, sender: &str, receiver: &str, body: &str, now: f64) -> Result<String, String> {
-        let e = Envelope { id: new_id(12), sender_conv_id: sender.into(), receiver_conv_id: receiver.into(), body: body.into(), response_id: String::new(), is_notice: true, enqueued_at: now, is_report: false, fyi: false };
+        let e = Envelope { id: new_id(12), sender_conv_id: sender.into(), receiver_conv_id: receiver.into(), body: body.into(), response_id: String::new(), is_notice: true, enqueued_at: now, is_report: false, fyi: false, redelivery: false };
         let id = e.id.clone();
         let mut state = self.state.lock().await;
         self.commit(&mut state, vec![json!({"op": "enqueue", "e": e.to_json(), "out": null})]).await?;
@@ -485,6 +548,38 @@ impl Broker {
         let ring = state.ring.get(conv_id).into_iter().flatten();
         let row = |e: &Envelope| json!({"from": e.sender_conv_id, "response_id": e.response_id, "is_notice": e.is_notice, "enqueued_at": e.enqueued_at, "body": e.body, "status": "received"});
         ring.chain(state.inbox.get(conv_id).into_iter().flatten()).map(row).collect()
+    }
+
+    /// `unanswered_reports`: the reports `lead` took and has not acted on.
+    pub async fn unanswered_reports(&self, lead: &str) -> Vec<Value> {
+        let state = self.state.lock().await;
+        let row = |r: &Report| json!({"response_id": r.envelope.response_id, "from": r.envelope.sender_conv_id, "body": r.envelope.body, "redeliveries": r.redeliveries});
+        state.reports.get(lead).into_iter().flatten().map(row).collect()
+    }
+
+    /// `acknowledge_reports`: `lead` acted on what `member` reported.
+    pub async fn acknowledge_reports(&self, lead: &str, member: &str) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        if !state.has_report(lead, member) {
+            return Ok(());
+        }
+        self.commit(&mut state, vec![json!({"op": "ack_reports", "lead": lead, "member": member})]).await
+    }
+
+    /// `_retry_reports`' queueing: each unanswered report not already waiting goes back in
+    /// `lead`'s inbox. Gives how many were queued.
+    pub async fn redeliver_reports(&self, lead: &str, now: f64) -> Result<usize, String> {
+        let mut state = self.state.lock().await;
+        let queued: Vec<String> = state.inbox.get(lead).into_iter().flatten().filter(|e| e.redelivery).map(|e| e.response_id.clone()).collect();
+        let again: Vec<Value> = state.reports.get(lead).into_iter().flatten().filter(|r| !queued.contains(&r.envelope.response_id)).map(|r| {
+            let e = Envelope { id: new_id(12), enqueued_at: now, is_report: true, redelivery: true, is_notice: false, fyi: false, ..r.envelope.clone() };
+            json!({"op": "enqueue", "e": e.to_json(), "out": null})
+        }).collect();
+        let n = again.len();
+        if n > 0 {
+            self.commit(&mut state, again).await?;
+        }
+        Ok(n)
     }
 
     /// `_fyi_wait`: seconds an inbox of nothing but FYIs still waits for more (0 = now).
@@ -644,6 +739,33 @@ mod tests {
         }
         assert!(broker.pending("m1").await.iter().all(|e| !e.fyi));
         assert!(broker.pending("m2").await.iter().all(|e| e.fyi));
+    }
+
+    #[tokio::test]
+    async fn a_report_waits_for_its_lead_to_act_and_survives_a_restart() {
+        let dir = temp();
+        let broker = Broker::open(dir.clone()).await.unwrap();
+        let team = Teams::from_chats(&[json!({"id": "g", "is_group": true, "leader_conv_id": "lead", "group_members": [{"member_conv_id": "m1"}]})]);
+        let ask = broker.send(&team, Send { expect_reply: true, ..msg("lead", "m1", "build it") }, 1.0).await.unwrap();
+        let rid = ask["response_id"].as_str().unwrap().to_string();
+        broker.send(&team, Send { response_id: &rid, ..msg("m1", "lead", "built") }, 2.0).await.unwrap();
+        let mail: Vec<String> = broker.pending("lead").await.iter().map(|e| e.id.clone()).collect();
+        assert!(broker.pending("lead").await[0].is_report);
+        broker.ack("lead", &mail).await.unwrap();
+        assert_eq!(broker.unanswered_reports("lead").await, vec![json!({"response_id": rid, "from": "m1", "body": "built", "redeliveries": 0})]);
+        // Queued once, however often the timer fires; taking it again counts it.
+        assert_eq!(broker.redeliver_reports("lead", 30.0).await.unwrap(), 1);
+        assert_eq!(broker.redeliver_reports("lead", 60.0).await.unwrap(), 0);
+        let again: Vec<String> = broker.pending("lead").await.iter().map(|e| e.id.clone()).collect();
+        broker.ack("lead", &again).await.unwrap();
+        drop(broker);
+        let broker = Broker::open(dir).await.unwrap();
+        assert_eq!(broker.unanswered_reports("lead").await[0]["redeliveries"], 1);
+        // The lead's answer on the closed thread is delivered plainly and acts on it.
+        let answer = broker.send(&team, Send { response_id: &rid, ..msg("lead", "m1", "thanks") }, 70.0).await.unwrap();
+        assert_eq!(answer["queued_for"], "m1");
+        assert!(broker.unanswered_reports("lead").await.is_empty());
+        broker.acknowledge_reports("lead", "m1").await.unwrap();
     }
 
     #[tokio::test]
