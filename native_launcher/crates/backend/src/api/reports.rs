@@ -208,6 +208,21 @@ pub async fn record_error(api: &Api, source: &str, message: &str) {
     }
 }
 
+/// `error_log.record_activity`: one scrubbed line in the activity log (the panel's and
+/// the plugins' log), repeats kept. Never fails its caller.
+pub async fn record_activity(api: &Api, source: &str, message: &str) {
+    let message = scrub(strip(message));
+    let (false, Ok(store)) = (message.is_empty(), api.repos.store().await) else {
+        return;
+    };
+    import_logs(store).await;
+    let at = now();
+    let source = if source.is_empty() { "?" } else { source };
+    if events::insert(store, "activity".into(), at, cut(source, 64), cut(&message, 2000), Value::Null).await.is_ok() {
+        let _ = events::trim(store, "activity".into(), at - ERRORS_MAX_AGE_S, ERRORS_KEPT).await;
+    }
+}
+
 /// `report_ui_error`: a problem the page only timed out on still leaves a line.
 pub async fn report_ui_error(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let given = Some(said(&args, "source")).filter(|source| !source.is_empty()).unwrap_or_else(|| "ui".to_string());

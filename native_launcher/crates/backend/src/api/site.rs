@@ -355,9 +355,9 @@ pub struct Collect<'a> {
     pub retries: u32,
 }
 
-/// `_plugin_collect`: post one event and answer its payload.
-/// ponytail: a retried call's failure is not written to the support log (Python's
-/// `record_activity`); it is, once that log is written here.
+/// `_plugin_collect`: post one event and answer its payload. A retried call that fails
+/// leaves one activity line naming the cause (`_note_site_failure`); calls sent once
+/// (heartbeats) would flood it.
 pub async fn collect(api: &Api, what: Collect<'_>, body: &Value) -> Result<Map<String, Value>, Refused> {
     let path = format!("/api/v1/plugins/{}/collect/{}", what.plugin, what.event);
     let mut attempt = 0;
@@ -374,6 +374,9 @@ pub async fn collect(api: &Api, what: Collect<'_>, body: &Value) -> Result<Map<S
             }
             Err(refused) if refused.code != "network" => return Err(refused),
             Err(refused) if last => {
+                if what.retries > 0 {
+                    note_failure(api, what.event, "network", &refused.message).await;
+                }
                 return Err(match refused.message.to_lowercase().contains("timed out") {
                     true => Refused::new("uefnducky.org didn't answer in time. Check your internet and try again.", what.error_code),
                     false => refused,
@@ -385,6 +388,9 @@ pub async fn collect(api: &Api, what: Collect<'_>, body: &Value) -> Result<Map<S
         tokio::time::sleep(Duration::from_secs(attempt.into())).await;
     };
     if let Some((kind, mut message)) = failure {
+        if what.retries > 0 {
+            note_failure(api, what.event, &kind, &message).await;
+        }
         if kind == "refused" {
             let body = answer.parsed.as_ref();
             let inner = body.and_then(|body| body.get("payload")).and_then(Value::as_object).and_then(|payload| payload.get("error")).filter(|error| truthy(error));
@@ -402,6 +408,11 @@ pub async fn collect(api: &Api, what: Collect<'_>, body: &Value) -> Result<Map<S
         Some(Value::Object(payload)) => payload.clone(),
         _ => body,
     })
+}
+
+/// `_note_site_failure`: one activity line per failed site call, so a support log names the cause.
+async fn note_failure(api: &Api, event: &str, kind: &str, message: &str) {
+    super::reports::record_activity(api, "account", &format!("{event} failed [{kind}]: {message}")).await;
 }
 
 #[cfg(test)]
