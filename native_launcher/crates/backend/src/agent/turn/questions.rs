@@ -228,6 +228,17 @@ pub async fn drop_for_conv(store: &Store, dir: &Path, conv_id: &str) -> Result<V
     Ok(rids)
 }
 
+/// One question ends unanswered (its card could not be shown, or its asker stopped).
+pub async fn drop_one(store: &Store, dir: &Path, rid: &str) -> Result<()> {
+    let mut book = BOOK.lock().await;
+    book.restore(store, dir).await?;
+    if book.open.iter().any(|s| s.rid == rid) {
+        book.finish(rid, json!({"ok": false, "stopped": true, "error": STOPPED}));
+        book.save(store, "").await?;
+    }
+    Ok(())
+}
+
 /// The chat has a question waiting for the person.
 pub async fn has_open(store: &Store, dir: &Path, conv_id: &str) -> Result<bool> {
     let mut book = BOOK.lock().await;

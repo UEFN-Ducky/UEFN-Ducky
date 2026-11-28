@@ -1,0 +1,77 @@
+"""What the team tools read of turns: both backends flatten a transcript, name an agent's
+state, write a recycle's texts and read a Yes/No card the same way; Rust's card waits for
+its answer and counts a Stop or a card it can't show as No."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from backend.agent.a2a_format import flatten_transcript
+from backend.tools.panel import panel_plugin_data, panel_ui, team_waits
+from backend.tools.panel.ducky_panel import build_recycle_spawn_message, next_subagent_title
+from frontend.ui_web.agent_state import classify
+
+_MESSAGES = [
+    {"role": "user", "content": "  build it  "},
+    {"role": "assistant", "content": [{"type": "text", "text": "x"}], "text": "done ✓"},
+    {"role": "tool", "content": "hidden"},
+    {"role": "assistant", "content": "   "},
+    {"role": None, "content": "x"},
+    {"role": "assistant", "content": None, "text": None},
+    {"role": "user", "content": "é" * 50},
+]
+_STATES = [
+    [{"prompt": "Pick?", "age_s": 2.5}, {"command": "rm"}, None, 1.0, 100.0],
+    [{"prompt": None, "age_s": None}, None, None, None, 100.0],
+    [None, {"created_at": 90.5, "command": "x" * 300}, None, None, 100.0],
+    [None, {"created_at": 0, "command": None}, {"tool": "t", "age_s": 99}, None, 100.0],
+    [None, None, {"tool": "slow", "age_s": 30.5}, None, 0.0],
+    [None, None, {"tool": "quick", "age_s": 30}, 60.0, 0.0],
+    [None, None, None, 60.5, 0.0],
+    [None, None, None, 3.5, 0.0],
+    [None, None, None, None, 0.0],
+]
+_RECYCLE = [["", ""], ["  did A  ", " now B "], ["h" * 9000, "c"]]
+_TWINS = ["Coder", "Coder (v2)", "Coder (V9)  ", "", "  ", "x (v)"]
+_ANSWERS = [{"answers": {"ok": {"selected": ["yes"]}}}, {"answers": {"ok": {"selected": ["no"]}}},
+            {"skipped_all": True, "answers": {"ok": {"selected": ["yes"]}}}, {"answers": {}}, {}]
+
+
+@pytest.mark.parametrize("max_chars", [24000, 60])
+def test_pure_parts_match(rust_store, monkeypatch, max_chars) -> None:
+    status, ours = rust_store.request("/__rs/agent/turn/agents", {
+        "messages": _MESSAGES, "max_chars": max_chars, "states": _STATES, "recycle": _RECYCLE, "twins": _TWINS,
+        "answers": _ANSWERS, "handoffs": [[{"assistant_text": " hi "}, 1], [{"status": "timeout"}, 120.4], [{"error": "boom"}, 1], [{}, 1]],
+        "rows": [{"conv_id": "me", "last_ts": 1}, {"conv_id": "b", "ducky_name": "D", "project_id": "p", "files": ["a"], "last_ts": 95.7}],
+        "me": "me", "now": 100.0,
+    })
+    assert status == 200, ours
+    assert ours["transcript"] == flatten_transcript(_MESSAGES, max_chars=max_chars)
+    assert ours["states"] == [classify(*case) for case in _STATES]
+    assert ours["recycle"] == [build_recycle_spawn_message(*case) for case in _RECYCLE]
+    assert ours["twins"] == [next_subagent_title(t) for t in _TWINS]
+    # The handoff fallbacks as ducky_recycle_member writes them inline.
+    assert ours["handoffs"] == ["hi", "(handoff timed out after 120s — predecessor may still be finishing)", "boom", "empty handoff"]
+    # The rows _active_work returns from the journal's.
+    assert ours["active"] == [{"conv_id": "b", "ducky": "D", "project": "p", "files": ["a"], "seconds_ago": 4}]
+    budget = team_waits.Budget()
+    assert ours["budget"] == pytest.approx([budget.handoff(180), budget.handoff(10), budget.reply(180), budget.reply(1)], abs=1)
+    said = []
+    for answer in _ANSWERS:
+        monkeypatch.setattr(panel_ui, "ducky_ask_user", lambda questions, title="", a=answer: json.dumps(a))
+        said.append(panel_plugin_data._confirm("Archive?"))
+    assert ours["yes"] == said
+
+
+@pytest.mark.parametrize(("body", "yes"), [
+    ({"payload": {"ok": True, "answers": {"ok": {"selected": ["yes"]}}}}, True),
+    ({"payload": {"ok": True, "answers": {"ok": {"selected": ["no"]}}}}, False),
+    ({"stop": True}, False),
+    ({"shown": False}, False),
+])
+def test_yes_no_card_waits_for_its_answer(rust_store, body, yes) -> None:
+    status, ours = rust_store.request("/__rs/agent/turn/questions/confirm", {"conv_id": "lead-1", **body})
+    assert status == 200, ours
+    assert ours == {"yes": yes, "open": False}

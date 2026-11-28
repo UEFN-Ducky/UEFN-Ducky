@@ -9,6 +9,7 @@
 //! by the launcher once the turn methods route here; until then no panel method runs a
 //! turn in Rust, and Python's runner answers every chat.
 
+pub mod agents;
 pub mod context;
 pub mod evidence;
 pub mod format;
@@ -80,9 +81,40 @@ async fn question_probe(api: &Api, what: &str, body: Value) -> Value {
             questions::forget().await;
             Ok(json!({"ok": true}))
         }
+        // One Yes/No card: shown or not, then answered with `payload` or stopped.
+        "confirm" => confirm_probe(store, dir, &conv_id, &body).await,
         _ => Ok(json!({"error": format!("no probe {what}")})),
     };
     answer.unwrap_or_else(|e| json!({"error": format!("{e:?}")}))
+}
+
+async fn confirm_probe(store: &crate::store::Store, dir: &std::path::Path, conv_id: &str, body: &Value) -> crate::store::Result<Value> {
+    let (stop, cancel) = Cancel::new();
+    let shown = body["shown"] != false;
+    let asking = {
+        let (store, dir, conv_id) = (store.clone(), dir.to_path_buf(), conv_id.to_string());
+        tokio::spawn(async move { agents::confirm(&store, &dir, &conv_id, "Archive the team?", "Finish team", &cancel, |_| shown).await })
+    };
+    if shown {
+        let mut asked = None;
+        for _ in 0..200 {
+            asked = questions::pending_question(store, dir, conv_id).await?;
+            if asked.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        match asked {
+            Some(q) if body["stop"] != true => {
+                questions::respond(store, dir, &text(&q["request_id"]), body["payload"].clone(), "").await?;
+            }
+            _ => {
+                let _ = stop.send(true);
+            }
+        }
+    }
+    let yes = asking.await.map_err(|e| crate::store::Error(e.to_string()))??;
+    Ok(json!({"yes": yes, "open": questions::has_open(store, dir, conv_id).await?}))
 }
 
 fn fmt_of(body: &Value) -> Fmt {
@@ -109,6 +141,7 @@ pub async fn probe(what: &str, body: &Value) -> Value {
         }
         "run" => scripted_turn(body).await,
         "keeper" => keeper::probe(body),
+        "agents" => agents::probe(body),
         "guards" => {
             let message = &body["message"];
             let strings = |key: &str| -> Vec<String> { body[key].as_array().map(|a| a.iter().map(text).collect()).unwrap_or_default() };
