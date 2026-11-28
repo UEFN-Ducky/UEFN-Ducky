@@ -4,9 +4,8 @@
 //! `builtin_nodes.json` is Python's `BUILTIN_NODES + DATA_NODES + LIBRARY`, dumped as is;
 //! the parity test `test_workflow_store.py::test_builtin_catalog_is_pythons` fails the day
 //! the two differ.
-//! ponytail: plugin contributions, their icons and live dropdowns (`options_from`) are the
-//! plugin host's, which stays Python (the sidecar); [`Plugins::contrib`] is empty until it
-//! answers here. The media nodes' `backends` dropdown comes with the media port (R6.2).
+//! Plugin contributions come from the plugin hosts (`get_uefn_plugin_contributions` of
+//! every host, merged); their icons and live dropdowns (`options_from`) stay the hosts'.
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -37,7 +36,15 @@ pub async fn plugins(api: &Api) -> Plugins {
         Ok(settings) => settings.get("enabled_uefn_plugins").as_array().map(|ids| ids.iter().map(|id| text(Some(id))).collect()).unwrap_or_default(),
         Err(_) => HashSet::new(),
     };
-    Plugins { contrib: json!({}), enabled }
+    Plugins { contrib: contributions().await, enabled }
+}
+
+/// Every plugin host's contributions, merged (`{}` while no host runs or answers).
+async fn contributions() -> Value {
+    let Some(pool) = crate::plugins::pool() else { return json!({}) };
+    let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
+    let merged = crate::plugins::panel_methods::merge_contributions(pool.broadcast("panel_method", asked, std::time::Duration::from_secs(10)).await);
+    if merged.get("ok") == Some(&Value::Bool(true)) { merged } else { json!({}) }
 }
 
 fn rows<'a>(contrib: &'a Value, key: &str) -> &'a [Value] {

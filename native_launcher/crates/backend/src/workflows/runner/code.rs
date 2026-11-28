@@ -1,8 +1,9 @@
 //! The Custom code step (`automations/code_node.py`'s `run_step` and `_Host`).
 //!
-//! ponytail: the code must be what Python's editor saved and checked (`code_sha` matches,
-//! `pins` there): this backend has no `code_check`, so an unchecked edit fails with
-//! `PYTHON_ONLY`. `ducky.tool` and the built-ins that aren't pure nodes also stay Python's.
+//! Pins, problems and settings come from [`crate::workflows::code_check::declared`] for
+//! the code as it is now, so an edit runs without a save first. `ducky.tool` calls go through
+//! [`super::super::services::tool`]; `ducky.builtin` runs the nodes of `nodes` and the
+//! file, mesh, image, document and model steps.
 
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use crate::api::Api;
 use crate::workflows::expr::evaluate;
 use crate::workflows::graph::text;
 use crate::workflows::js::{self, Host, Settings, MEMORY_MB};
-use crate::workflows::nodes::{self, expression_scope, node_pins, template, PYTHON_ONLY};
+use crate::workflows::nodes::{self, expression_scope, node_pins, template};
 use crate::workflows::store;
 
 pub const REVIEW: &str = "Review this code before it runs: it was changed by an agent. Open the node and press Review, or run it once yourself.";
@@ -47,6 +48,11 @@ fn settings(spec: Option<&Value>, values: Option<&Value>) -> Value {
 /// The Rust side of one code step's `ducky` calls.
 struct CodeHost {
     api: Arc<Api>,
+    rt: tokio::runtime::Handle,
+    /// Test with dry run: tool calls are recorded, not made.
+    pub dry_run: bool,
+    pub calls: Vec<Value>,
+    folder: std::path::PathBuf,
     nid: String,
     spend: bool,
     ctx: Fields,
@@ -82,8 +88,10 @@ impl CodeHost {
         let Some(spec) = self.specs.get(&ntype).cloned() else { return Err(format!("There is no {ntype} node on this PC.")) };
         self.counter += 1;
         let label = Some(text(spec.get("label"))).filter(|l| !l.is_empty()).unwrap_or_else(|| ntype.clone());
-        let step = match nodes::run(&ntype, &config, &values, &self.ctx) {
-            None => return Err(format!("{label}: {PYTHON_ONLY} ({ntype}).")),
+        let data_dir = self.api.repos.data_dir().to_path_buf();
+        let found = nodes::run(&ntype, &config, &values, &self.ctx).or_else(|| super::steps::folder_op(&self.api, &self.rt, &ntype, &config, &values, &self.folder, &data_dir));
+        let step = match found {
+            None => return Err(format!("{label} can't run through ducky.builtin ({ntype}).")),
             Some(Err(why)) => return Err(format!("{label}: {why}")),
             Some(Ok(step)) => step,
         };
@@ -120,7 +128,22 @@ impl Host for CodeHost {
                 if !self.tools.contains(&tool) {
                     return Err(format!("{} isn't in node.tools: add it there to call it.", if tool.is_empty() { "That tool" } else { &tool }));
                 }
-                Err(format!("{PYTHON_ONLY} (ducky.tool {tool})."))
+                let args = match args.get(1) {
+                    None | Some(Value::Null) => Fields::new(),
+                    Some(Value::Object(o)) => o.clone(),
+                    Some(_) => return Err(format!("{tool}: arguments must be an object.")),
+                };
+                let args: Fields = args.into_iter().filter(|(k, _)| !SPEND_KEYS.contains(&k.as_str())).collect();
+                self.calls.push(json!({"name": tool, "args": args, "dry_run": self.dry_run}));
+                if self.dry_run {
+                    return Ok(json!({"ok": true, "dry_run": true}));
+                }
+                let called = super::steps::invoke_tool(&self.rt, &tool, Value::Object(args));
+                if called.get("ok") != Some(&Value::Bool(true)) {
+                    return Err(Some(text(called.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| format!("{tool} failed")));
+                }
+                let out = called.get("result").cloned().unwrap_or_else(|| json!({}));
+                Ok(out.get("data").or(out.get("output")).cloned().unwrap_or(Value::Null))
             }
             "builtin" => self.builtin(&args),
             "expr" => {
@@ -150,10 +173,10 @@ pub fn step(run: &mut Runner, node: &Value, ctx: &Fields, inputs: &Fields) -> Fi
     let nid = text(node.get("id"));
     let code = text(cfg.get("code"));
     let sha = code_sha(&code);
-    let Some(pins) = cfg.get("pins").filter(|p| p.is_object() && text(cfg.get("code_sha")) == sha) else {
-        return fail(format!("{PYTHON_ONLY} (code.js not checked since its last edit: open it in the editor and save)."));
-    };
-    let problem = cfg.get("problems").and_then(Value::as_array).into_iter().flatten().find(|p| p.is_object() && Some(text(p.get("severity"))).filter(|s| !s.is_empty()).unwrap_or_else(|| "error".into()) == "error");
+    // `code_node.declared`: what the save wrote when it is this code, else checked now.
+    let decl = crate::workflows::code_check::declared(&cfg, &code);
+    let pins = decl["pins"].clone();
+    let problem = decl.get("problems").and_then(Value::as_array).into_iter().flatten().find(|p| p.is_object() && Some(text(p.get("severity"))).filter(|s| !s.is_empty()).unwrap_or_else(|| "error".into()) == "error");
     if let Some(problem) = problem {
         let line = problem.get("line").cloned().unwrap_or(Value::Null);
         let message = text(problem.get("message"));
@@ -173,9 +196,13 @@ pub fn step(run: &mut Runner, node: &Value, ctx: &Fields, inputs: &Fields) -> Fi
         out.insert("needs_review".into(), json!(true));
         return out;
     }
-    let uses = cfg.get("uses").cloned().unwrap_or(Value::Null);
+    let uses = decl["uses"].clone();
     let host = CodeHost {
         api: run.api.clone(),
+        rt: run.rt.clone(),
+        dry_run: false,
+        calls: Vec::new(),
+        folder: super::steps::node_folder(run, &nid),
         nid: nid.clone(),
         spend: cfg.get("spend") == Some(&Value::Bool(true)),
         ctx: ctx.clone(),
@@ -187,7 +214,7 @@ pub fn step(run: &mut Runner, node: &Value, ctx: &Fields, inputs: &Fields) -> Fi
     };
     let setup = Settings {
         input: Value::Object(inputs.clone()),
-        settings: settings(cfg.get("settings_spec"), cfg.get("settings")),
+        settings: settings(decl.get("settings_spec"), cfg.get("settings")),
         nodes: ctx.get("nodes").filter(|n| n.is_object()).cloned().unwrap_or_else(|| json!({})),
         run_info: json!({"workflow_id": wid, "workflow_name": text(wf.get("name")), "run_id": run.live.as_ref().map(|l| l.1.clone()).unwrap_or_default(), "caller_conv_id": text(ctx.get("caller_conv_id"))}),
         memory_mb: MEMORY_MB,

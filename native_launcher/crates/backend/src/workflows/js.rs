@@ -394,6 +394,42 @@ fn result_of(done: Option<&Value>) -> Value {
     json!({"ok": true, "value": if value.is_object() { value } else { json!({}) }})
 }
 
+const PARSED: &str = "__ducky_parsed__";
+
+/// `jsrt.check_syntax`: syntax errors in a Custom code module, without running any of it.
+/// It is compiled as the script it runs as (a top-level `return` is an error here too),
+/// and a guard in front of it throws before any of it runs.
+pub fn check_syntax(code: &str) -> Vec<Value> {
+    let guard = format!("throw \"{PARSED}\";");
+    let script = format!("{PREFIX}{guard}{}\nvoid 0;\n//# sourceURL={FILE_NAME}", strip_exports(code));
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name("custom-code-check".into()).spawn(move || {
+        FLAGS.call_once(|| {
+            let _ = deno_core::v8_set_flags(vec!["ducky".into(), "--disallow-code-generation-from-strings".into()]);
+        });
+        let mut runtime = JsRuntime::new(RuntimeOptions::default());
+        let _ = tx.send(runtime.execute_script(FILE_NAME, script).err().map(|e| e.to_string()));
+    });
+    let slow = || vec![json!({"line": 1, "col": 1, "message": "Checking the code took too long.", "severity": "warning"})];
+    if spawned.is_err() {
+        return slow();
+    }
+    let why = match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(None) => return Vec::new(),
+        Ok(Some(why)) => why,
+        Err(_) => return slow(),
+    };
+    if why.contains(PARSED) && !why.contains("SyntaxError") {
+        return Vec::new(); // it compiled, and the guard stopped it
+    }
+    let (line, col) = place(&why);
+    let line = line.as_i64().unwrap_or(1).max(1);
+    let col = col.as_i64().unwrap_or(1);
+    let col = if line == 1 { (col - guard.len() as i64).max(1) } else { col.max(1) };
+    let message = why.lines().next().unwrap_or("failed").trim_start_matches("Uncaught ").to_string();
+    vec![json!({"line": line, "col": col, "message": sanitize(&message, 300), "severity": "error"})]
+}
+
 /// `jsrt.run`: run a Custom code module's `run(input, ducky)` in a fresh isolate. Blocks
 /// the caller (a runner thread) until it ends; `cancel` set ends it within ~50 ms.
 pub fn run(code: &str, setup: Settings, host: Box<dyn Host>, cancel: Arc<AtomicBool>) -> Value {

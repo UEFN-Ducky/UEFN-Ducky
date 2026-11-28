@@ -7,14 +7,15 @@
 //! every step boundary, every wait and the code sandbox look at it, so Stop ends a run
 //! within ~50 ms of whatever is running.
 //!
-//! ponytail: what runs here is the graph walk and the node types of `nodes` and `code.js`;
-//! a step of any other type (models, media, agents, tools, UEFN, plugins) fails with
-//! `nodes::PYTHON_ONLY`. Every run also has a file in [`live_runs`], so Stop from any
-//! process reaches it. The chat cards' artifact folders, failure alerts and usage counts
-//! stay with the Python backend.
+//! The node types of `nodes` and `code.js` run here; any other type goes to
+//! [`steps::run_step`] (agents, tools, UEFN, media, plugins), which calls that service's
+//! panel method or plugin op. Every run also has a file in [`live_runs`], so Stop from
+//! any process reaches it, and a failed run sends its Failure alert ([`steps::on_failure`]).
 
 mod code;
 pub mod live_runs;
+mod media;
+pub mod steps;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +28,7 @@ use tokio::runtime::Handle;
 use super::catalog::{node_specs, plugins, trigger_types};
 use super::expr::{self, as_number, evaluate, Num};
 use super::graph::{signature_of, text, BUILTIN_STARTERS};
-use super::nodes::{self, expression_scope, named_rows, node_pins, payload_get, py_text, template, PYTHON_ONLY, RETURN_KEY};
+use super::nodes::{self, expression_scope, named_rows, node_pins, payload_get, py_text, template, RETURN_KEY};
 use super::store;
 use crate::api::{uuid4, Api};
 use crate::store::now;
@@ -113,6 +114,8 @@ pub struct Runner {
     output_parents: Vec<(String, String, String)>,
     /// A person pressed play (or Test): their Custom code counts as reviewed.
     pub person: bool,
+    /// The duckies this run seated (`_agent_seats`, plus the group they sit in).
+    pub seats: Fields,
 }
 
 impl Runner {
@@ -122,7 +125,7 @@ impl Runner {
         let mut starters: HashSet<String> = super::catalog::BUILTIN.iter().filter(|n| n.get("role").and_then(Value::as_str) == Some("starter")).map(|n| text(n.get("type"))).collect();
         starters.extend(BUILTIN_STARTERS.iter().filter(|t| **t != "flow.input").map(|t| t.to_string()));
         starters.extend(trigger_types(&found));
-        Runner { api, rt, cancel: Arc::new(AtomicBool::new(false)), specs, starters, stack: Vec::new(), live: None, output_parents: Vec::new(), person }
+        Runner { api, rt, cancel: Arc::new(AtomicBool::new(false)), specs, starters, stack: Vec::new(), live: None, output_parents: Vec::new(), person, seats: Fields::new() }
     }
 
     /// Stop was pressed here, or in another process (its `.stop` file).
@@ -556,13 +559,13 @@ fn exec_node(run: &mut Runner, node: &Value, ctx: &Fields, values: Fields) -> Va
             stamp(step)
         }
         _ => {
+            if let Some(step) = steps::run_step(run, node, &ntype, &cfg, ctx, &values) {
+                return stamp(step);
+            }
             let spec = run.specs.get(&ntype).cloned();
             let triggered = text(ctx.get("_trigger_id")) == ntype;
-            if !ntype.starts_with("start.") && !triggered {
-                let Some(spec) = &spec else { return refuse(format!("No plugin here runs this step ({ntype}). Install or turn on the plugin it comes from.")) };
-                if spec.get("role").and_then(Value::as_str) != Some("starter") {
-                    return refuse(format!("{PYTHON_ONLY} ({ntype})."));
-                }
+            if !ntype.starts_with("start.") && !triggered && spec.is_none() {
+                return refuse(format!("No plugin here runs this step ({ntype}). Install or turn on the plugin it comes from."));
             }
             if ntype.starts_with("start.") || !ACTION_TYPES.contains(&ntype.as_str()) {
                 return stamp([("ok".to_string(), json!(true)), ("result".to_string(), Value::Object(ctx.clone()))].into_iter().collect());
@@ -968,6 +971,10 @@ pub fn run_workflow(api: Arc<Api>, rt: Handle, workflow_id: &str, start: Start) 
     let (_walked, mut ok, mut error, _seen) = if starts.is_empty() { (Vec::new(), true, String::new(), 0) } else { walk(&mut run, &mut flow, &mut ctx, &starts, "", 0, "") };
     if ok {
         (ok, error) = flow.run_sinks(&mut run, &mut ctx);
+    }
+    if !ok && !run.cancelled() {
+        let ran: HashSet<String> = flow.order.iter().map(|st| text(st.get("id"))).collect();
+        steps::on_failure(&run, &flow.nodes, &ran, &flow.order, &error, &ctx);
     }
     let mut steps = flow.order.clone();
     if !flow.warnings.is_empty() {

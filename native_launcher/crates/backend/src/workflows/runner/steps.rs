@@ -1,0 +1,735 @@
+//! The step types that use the rest of the backend (`runner.py`'s `_exec_node` branches
+//! past the pure nodes): files and models, tools, the Fortnite status page, chats and
+//! agents, UEFN and play tests, the desktop spotlight and plugin steps.
+//!
+//! Every outside service goes through [`services`]; a service whose seat hasn't answered
+//! yet fails the step with its name (`services::NOT_HERE`).
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tokio::runtime::Handle;
+
+use super::super::expr::{as_number, as_text, Num};
+use super::super::graph::text;
+use super::super::nodes::files::{file_ref, kind_of, path_of, run_folder, with_url};
+use super::super::nodes::{glb, images, models, pdf, py_text, template};
+use super::super::services;
+use super::{Fields, Runner, STOPPED};
+use crate::api::Api;
+use crate::store::pyjson::truthy;
+
+const AGENT_WAIT_CAP_S: f64 = 3600.0;
+const PLAYER_WAIT_CAP_S: f64 = 120.0;
+const LOG_WAIT_CAP_S: f64 = 120.0;
+const CHOOSE_WAIT_CAP_MIN: f64 = 1440.0;
+const SERVERS_WAIT_CAP_MIN: f64 = 240.0;
+const STATUS_URL: &str = "https://status.epicgames.com/api/v2/summary.json";
+const NEEDED: [&str; 3] = ["Login", "Game Services", "Matchmaking"];
+const DOWN: [&str; 3] = ["major_outage", "partial_outage", "under_maintenance"];
+const LIVE_MAINTENANCE: [&str; 2] = ["in_progress", "verifying"];
+const CHOICES: [(&str, &str); 3] = [("use", "Use this"), ("retry", "Try again"), ("stop", "Stop")];
+const YES: [&str; 5] = ["yes", "true", "approve", "ok", "pass"];
+const NO: [&str; 4] = ["no", "false", "reject", "fail"];
+const IMAGE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+pub const REPORTS_CHAT: &str = "Workflow reports";
+const UEFN_TYPES: [&str; 6] = ["uefn.open_project", "uefn.launch", "uefn.close", "uefn.restart", "uefn.wait_ready", "uefn.wait_window"];
+const PLAY_TYPES: [&str; 5] = ["uefn.check", "uefn.game.start", "uefn.game.stop", "uefn.player.wait", "uefn.log.expect"];
+
+fn ok(result: Value) -> Fields {
+    [("ok".to_string(), json!(true)), ("result".to_string(), result)].into_iter().collect()
+}
+
+fn fail(why: impl Into<String>) -> Fields {
+    [("ok".to_string(), json!(false)), ("error".to_string(), json!(why.into()))].into_iter().collect()
+}
+
+fn stopped() -> Fields {
+    [("ok".to_string(), json!(false)), ("stopped".to_string(), json!(true)), ("error".to_string(), json!(STOPPED))].into_iter().collect()
+}
+
+fn s(v: Option<&Value>) -> String {
+    text(v).trim().to_string()
+}
+
+/// The first of these that is set ("" when none is).
+fn first(values: &[Option<&Value>]) -> String {
+    values.iter().flatten().find(|v| truthy(v)).map(|v| py_text(v)).unwrap_or_default().trim().to_string()
+}
+
+/// Wait for `work`, giving up as soon as the run is stopped (`uefn.until_stopped`).
+fn until_stopped<F: std::future::Future>(run: &Runner, work: F) -> Option<F::Output> {
+    run.block_on(async {
+        let mut work = std::pin::pin!(work);
+        loop {
+            match tokio::time::timeout(Duration::from_millis(100), &mut work).await {
+                Ok(done) => return Some(done),
+                Err(_) if run.cancelled() => return None,
+                Err(_) => continue,
+            }
+        }
+    })
+}
+
+// --------------------------------------------------------------------------- files and models
+
+/// `_node_folder`: this run's folder for one node's files.
+pub fn node_folder(run: &Runner, node_id: &str) -> PathBuf {
+    let (wid, rid) = run.live.clone().unwrap_or_else(|| ("adhoc".into(), chrono_stamp()));
+    let nid = if node_id.is_empty() { "node" } else { node_id };
+    let data_dir = run.api.repos.data_dir();
+    run_folder(data_dir, &wid, &rid, nid).unwrap_or_else(|_| super::super::nodes::files::media_root(data_dir).join("adhoc"))
+}
+
+fn chrono_stamp() -> String {
+    format!("{}", crate::store::now() as i64)
+}
+
+/// The model gateway's one answer (the plugin host's `complete`: the node's model, else
+/// the app's default, pictures scaled for the model).
+fn complete(rt: &Handle, ask: models::Ask) -> Result<(String, String), String> {
+    let fields = json!({"model": ask.model, "system": ask.system, "prompt": ask.prompt, "images": ask.images});
+    let out = rt.block_on(services::plugin_op("", "complete", fields, Duration::from_secs(180)))?;
+    if out.get("ok") != Some(&Value::Bool(true)) {
+        return Err(Some(s(out.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| "The model didn't answer.".into()));
+    }
+    Ok((text(out.get("text")), text(out.get("model"))))
+}
+
+/// The steps that write into the node's folder (`_FOLDER_OPS`), Save file and the model steps.
+pub fn folder_op(_api: &Api, rt: &Handle, ntype: &str, cfg: &Fields, values: &Fields, folder: &Path, data_dir: &Path) -> Option<Result<Fields, String>> {
+    if ntype == "util.save_file" {
+        return Some(super::super::nodes::files::save_file(cfg, values, data_dir));
+    }
+    glb::run(ntype, cfg, values, folder, data_dir)
+        .or_else(|| images::run(ntype, cfg, values, folder, data_dir))
+        .or_else(|| pdf::run(ntype, cfg, values, folder, data_dir))
+        .or_else(|| models::run(ntype, cfg, values, folder, data_dir, &mut |ask| complete(rt, ask)))
+}
+
+// --------------------------------------------------------------------------- tools
+
+/// `_invoke_tool`: a Rust tool, else a plugin host's (nested `prefix__tool` ones too).
+pub fn invoke_tool(rt: &Handle, name: &str, arguments: Value) -> Fields {
+    let params = if name.contains("__") { arguments.get("params").filter(|p| p.is_object()).cloned().unwrap_or(arguments) } else { arguments };
+    match rt.block_on(services::tool(name, params, json!({}), Duration::from_secs(600))) {
+        Ok(result) => services::tool_output(name, &result),
+        Err(why) => fail(why),
+    }
+}
+
+/// `tool.call`. ponytail: a typed Run terminal command still asks (the typed-command
+/// approval belongs to the terminal seat's `ducky_terminal_run`).
+fn call_tool(run: &Runner, cfg: &Fields, payload: &Fields) -> Fields {
+    let name = first(&[cfg.get("name"), payload.get("tool")]);
+    if name.is_empty() {
+        return fail("tool name required");
+    }
+    let mut raw = cfg.get("arguments").filter(|a| !a.is_null()).cloned();
+    if raw.is_none() && cfg.get("arguments_json").is_some_and(truthy) {
+        match serde_json::from_str::<Value>(&text(cfg.get("arguments_json"))) {
+            Ok(v) => raw = Some(v),
+            Err(e) => return fail(format!("bad arguments_json: {e}")),
+        }
+    }
+    let raw = raw.unwrap_or_else(|| payload.get("arguments").filter(|a| truthy(a)).cloned().unwrap_or_else(|| json!({})));
+    if !raw.is_object() {
+        return fail("arguments must be an object");
+    }
+    if run.cancelled() {
+        return fail(STOPPED);
+    }
+    let mut called = invoke_tool(&run.rt, &name, template(&raw, payload));
+    let result = called.get("result").cloned().unwrap_or(Value::Null);
+    let shown = match result.get("text") {
+        Some(Value::String(t)) => t.clone(),
+        _ => py_text(&result),
+    };
+    called.insert("outputs".into(), json!({"result": result, "text": shown}));
+    called
+}
+
+// --------------------------------------------------------------------------- Fortnite servers
+
+/// `servers.fortnite_status`: `{up, status, down}` from Epic's status page.
+pub fn fortnite_status(summary: &Value) -> Value {
+    let comps: Vec<&Value> = summary["components"].as_array().into_iter().flatten().filter(|c| c.is_object()).collect();
+    let group = comps.iter().find(|c| truthy(&c["group"]) && text(c.get("name")).to_lowercase() == "fortnite");
+    let gid = group.map(|g| text(g.get("id"))).unwrap_or_default();
+    let parts: std::collections::HashMap<String, String> = comps.iter().filter(|c| !gid.is_empty() && text(c.get("group_id")) == gid).map(|c| (text(c.get("name")), text(c.get("status")))).collect();
+    let mut down: Vec<String> = NEEDED.iter().filter(|n| parts.get(**n).is_some_and(|st| DOWN.contains(&st.as_str()))).map(|n| format!("{n}: {}", parts[*n].replace('_', " "))).collect();
+    for row in summary["scheduled_maintenances"].as_array().into_iter().flatten().filter(|r| r.is_object()) {
+        if !LIVE_MAINTENANCE.contains(&text(row.get("status")).as_str()) {
+            continue;
+        }
+        let hit = row["components"].as_array().into_iter().flatten().any(|c| c.is_object() && (text(c.get("id")) == gid || text(c.get("group_id")) == gid));
+        if hit {
+            down.push(format!("Maintenance: {}", Some(text(row.get("name"))).filter(|n| !n.is_empty()).unwrap_or_else(|| "Fortnite maintenance".into())));
+        }
+    }
+    if gid.is_empty() {
+        down.push("Fortnite isn't on the status page".into());
+    }
+    let slow: Vec<&str> = NEEDED.iter().copied().filter(|n| parts.get(*n).map(String::as_str) == Some("degraded_performance")).collect();
+    let status = if !down.is_empty() { format!("Down — {}", down.join("; ")) } else if !slow.is_empty() { format!("Up (slow: {})", slow.join(", ")) } else { "Up".into() };
+    json!({"up": down.is_empty(), "status": status, "down": down})
+}
+
+async fn fetch_summary() -> Result<Value, String> {
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().map_err(|e| e.to_string())?;
+    let body = client.get(STATUS_URL).header("User-Agent", "UEFN-Ducky").header("Accept", "application/json").send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
+    serde_json::from_slice(&body).map_err(|e| e.to_string())
+}
+
+fn number(raw: Option<&Value>, default: f64) -> Result<f64, String> {
+    match raw {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::String(t)) if t.is_empty() => Ok(default),
+        Some(v) => match as_number(v) {
+            Num::I(i) => Ok(i as f64),
+            Num::F(f) if f.is_finite() => Ok(f),
+            _ => Err(String::new()),
+        },
+    }
+}
+
+/// `wait_for_servers`: check now; while down, again every `every_seconds` for up to `wait_minutes`.
+fn servers(run: &Runner, cfg: &Fields) -> Fields {
+    let wait_min = number(cfg.get("wait_minutes"), 60.0);
+    let every = number(cfg.get("every_seconds").filter(|v| truthy(v)), 60.0);
+    let (Ok(wait_min), Ok(every)) = (wait_min, every) else { return fail("Wait and Check every must be numbers.") };
+    let (wait_min, every) = (wait_min.clamp(0.0, SERVERS_WAIT_CAP_MIN), every.max(15.0));
+    let deadline = Instant::now() + Duration::from_secs_f64(wait_min * 60.0);
+    let mut checks = 0;
+    let found = loop {
+        checks += 1;
+        let found = match until_stopped(run, fetch_summary()) {
+            Some(Ok(summary)) => fortnite_status(&summary),
+            Some(Err(why)) => json!({"up": false, "status": format!("Couldn't reach the Epic status page ({why})"), "down": ["status page unreachable"]}),
+            None => json!({"up": false, "status": "Stopped", "down": []}),
+        };
+        if found["up"] == true || run.cancelled() || Instant::now() >= deadline {
+            break found;
+        }
+        let end = (Instant::now() + Duration::from_secs_f64(every)).min(deadline);
+        while Instant::now() < end && !run.cancelled() {
+            std::thread::sleep(Duration::from_millis(200).min(end.saturating_duration_since(Instant::now())));
+        }
+    };
+    let up = found["up"] == true;
+    let mut step = ok(json!({"servers_up": up, "servers_status": found["status"], "checks": checks}));
+    step.insert("branch".into(), json!(up));
+    step.insert("outputs".into(), json!({"up": up, "status": found["status"]}));
+    step
+}
+
+// --------------------------------------------------------------------------- chats
+
+/// The chat a step asks in or posts to: the run's own.
+fn run_chat(payload: &Fields) -> String {
+    s(payload.get("caller_conv_id"))
+}
+
+/// `_files_as_attachments`: the pictures among the files, inline.
+#[allow(clippy::disallowed_methods)] // the run's blocking thread
+fn attachments(files: Option<&Value>) -> Vec<Value> {
+    use base64::Engine;
+    let mut out = Vec::new();
+    for raw in files.and_then(Value::as_array).into_iter().flatten() {
+        let path = PathBuf::from(path_of(raw));
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if !IMAGE_EXTS.contains(&ext.as_str()) || !path.is_file() {
+            continue;
+        }
+        let mime = match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => "image/png",
+        };
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        out.push(json!({"kind": "image", "name": name, "mime": mime, "data_base64": base64::engine::general_purpose::STANDARD.encode(bytes)}));
+    }
+    out
+}
+
+/// `_post_to_chat`: text and its pictures into a chat as the assistant. False: the chat is gone.
+fn post_to_chat(run: &Runner, conv_id: &str, text_: &str, files: Option<&Value>) -> Result<bool, String> {
+    let mut message = json!({"role": "assistant", "content": text_, "text": text_, "ts": crate::store::now()});
+    let pictures = attachments(files);
+    if !pictures.is_empty() {
+        message["attachments"] = json!(pictures);
+    }
+    let out = run.block_on(services::method(&run.api, "append_chat_message", json!({"conv_id": conv_id, "message": message})))?;
+    Ok(out.get("ok") != Some(&Value::Bool(false)))
+}
+
+fn pipeline_finish(run: &Runner, cfg: &Fields, payload: &Fields) -> Fields {
+    let caller = first(&[cfg.get("caller_conv_id"), payload.get("caller_conv_id")]);
+    let message = [cfg.get("message"), payload.get("text"), payload.get("assistant_text")].into_iter().flatten().find(|v| truthy(v)).cloned().unwrap_or_else(|| json!("Workflow complete."));
+    let said = py_text(&template(&message, payload));
+    let files = payload.get("files").filter(|f| truthy(f)).cloned().unwrap_or_else(|| json!([]));
+    if caller.is_empty() {
+        return ok(json!({"posted": false, "text": said, "files": files}));
+    }
+    match post_to_chat(run, &caller, &said, Some(&files)) {
+        Ok(true) => ok(json!({"posted": true, "caller_conv_id": caller, "text": said, "files": files})),
+        Ok(false) => fail(format!("caller chat not found: {caller}")),
+        Err(why) => fail(why),
+    }
+}
+
+/// `notify.post`: the run's chat, else the "Workflow reports" chat (made once).
+fn notify_post(run: &Runner, said: &str, cfg: &Fields, payload: &Fields) -> Result<Value, String> {
+    let name = s(payload.get("workflow_name"));
+    let body = if !name.is_empty() && cfg.get("heading") != Some(&Value::Bool(false)) { format!("**{name}**\n\n{said}") } else { said.to_string() };
+    let caller = run_chat(payload);
+    let title = Some(s(cfg.get("chat"))).filter(|c| !c.is_empty()).unwrap_or_else(|| REPORTS_CHAT.into());
+    let found = run.block_on(services::method(&run.api, "post_workflow_message", json!({"caller_conv_id": caller, "chat_title": title, "text": body, "said": said, "workflow_name": name})))?;
+    if found.get("ok") == Some(&Value::Bool(false)) {
+        return Err(Some(s(found.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| "Message me failed".into()));
+    }
+    Ok(json!({"message_chat_id": found["conv_id"], "message_chat": found["title"], "new_chat": found["created"] == true}))
+}
+
+fn message_me(run: &Runner, cfg: &Fields, inputs: &Fields, payload: &Fields) -> Fields {
+    let said = py_text(inputs.get("message").unwrap_or(&Value::Null)).trim().to_string();
+    if said.is_empty() {
+        return fail("Message me has nothing to say: wire a text into Message or type one in its details.");
+    }
+    match notify_post(run, &said, cfg, payload) {
+        Ok(sent) => {
+            let mut step = ok(sent.clone());
+            step.insert("outputs".into(), json!({"sent": true, "chat_id": sent["message_chat_id"]}));
+            step
+        }
+        Err(why) => fail(why),
+    }
+}
+
+/// `notify.on_failure`: the run failed; a Message me set to report failures that never ran says so.
+pub fn on_failure(run: &Runner, nodes: &Fields, ran: &std::collections::HashSet<String>, order: &[Value], error: &str, payload: &Fields) {
+    for (nid, node) in nodes {
+        let cfg = node.get("config").and_then(Value::as_object).cloned().unwrap_or_default();
+        if text(node.get("type")) != "notify.message" || !cfg.get("on_fail").is_some_and(truthy) || ran.contains(nid) {
+            continue;
+        }
+        let failed = order.iter().rev().find(|st| st.get("ok") == Some(&Value::Bool(false))).cloned().unwrap_or_else(|| json!({}));
+        let at = Some(text(failed.get("label"))).filter(|l| !l.is_empty()).or_else(|| Some(text(failed.get("type"))).filter(|t| !t.is_empty())).unwrap_or_else(|| "a step".into());
+        let why = Some(error.to_string()).filter(|e| !e.is_empty()).or_else(|| Some(text(failed.get("error"))).filter(|e| !e.is_empty())).unwrap_or_else(|| "it failed".into());
+        if let Err(problem) = notify_post(run, &format!("❌ The run stopped at **{at}**: {why}"), &cfg, payload) {
+            eprintln!("could not post the workflow failure message: {problem}");
+        }
+        return;
+    }
+}
+
+/// `_ask_chat`: one question in the run's chat, and wait: (picked option id, typed note).
+fn ask_chat(run: &Runner, payload: &Fields, title: &str, prompt: &str, options: &[(String, String)], timeout_s: f64) -> Result<(String, String), String> {
+    let chat = run_chat(payload);
+    if chat.is_empty() {
+        return Err(format!("{title}: needs a chat to ask in. Run it from a chat or press play in the editor."));
+    }
+    let question = json!({"id": "choice", "prompt": if prompt.is_empty() { title } else { prompt }, "allow_free_text": true, "required": true,
+        "options": options.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>()});
+    let asked = services::method(&run.api, "ask_user_wait", json!({"conv_id": chat, "title": title, "questions": [question], "timeout": timeout_s}));
+    let out = until_stopped(run, asked).ok_or(STOPPED.to_string())??;
+    if out["timed_out"] == true || out["error"] == "timeout" {
+        return Err(format!("{title}: no answer in {} min.", (timeout_s / 60.0).round()));
+    }
+    if out["error"] == "panel not open" {
+        return Err(format!("{title}: needs a chat to ask in, and Ducky's panel isn't open."));
+    }
+    if out.get("error").is_some_and(truthy) {
+        return Err(format!("{title}: {}", py_text(&out["error"])));
+    }
+    let answer = &out["answers"]["choice"];
+    if out["skipped_all"] == true || answer["skipped"] == true {
+        return Ok((String::new(), text(answer.get("text"))));
+    }
+    let picked = answer["selected"].as_array().and_then(|a| a.first()).map(crate::store::pyjson::pystr).unwrap_or_default();
+    Ok((picked, text(answer.get("text")).trim().to_string()))
+}
+
+/// `_choose_node`: show the pictures, then Use this (True), Try again (False) or Stop.
+fn choose(run: &Runner, cfg: &Fields, values: &Fields, payload: &Fields) -> Fields {
+    let title = Some(s(cfg.get("title"))).filter(|t| !t.is_empty()).unwrap_or_else(|| "Choose".into());
+    let labels: Vec<String> = match cfg.get("options") {
+        Some(Value::Array(items)) => items.iter().map(|i| crate::store::pyjson::pystr(i).trim().to_string()).collect(),
+        other => text(other).split(',').map(|p| p.trim().to_string()).collect(),
+    };
+    let options: Vec<(String, String)> = CHOICES.iter().enumerate().map(|(i, (id, default))| (id.to_string(), labels.get(i).filter(|l| !l.is_empty()).cloned().unwrap_or_else(|| default.to_string()))).collect();
+    let minutes = match as_number(cfg.get("timeout_min").filter(|v| truthy(v)).unwrap_or(&json!(60))) {
+        Num::F(f) if !f.is_finite() => 60.0,
+        Num::F(f) => f.clamp(1.0, CHOOSE_WAIT_CAP_MIN),
+        Num::I(i) => (i as f64).clamp(1.0, CHOOSE_WAIT_CAP_MIN),
+    };
+    let files: Vec<Value> = match values.get("images") {
+        Some(Value::Array(items)) => items.iter().filter(|f| truthy(f)).cloned().collect(),
+        Some(one) if truthy(one) => vec![one.clone()],
+        _ => Vec::new(),
+    };
+    let message = Some(as_text(values.get("message").unwrap_or(&Value::Null))).filter(|m| !m.is_empty()).unwrap_or_else(|| py_text(&template(&json!(text(cfg.get("message"))), payload)));
+    let chat = run_chat(payload);
+    if !chat.is_empty() && (!files.is_empty() || !message.is_empty()) {
+        let _ = post_to_chat(run, &chat, if message.is_empty() { &title } else { &message }, Some(&json!(files)));
+    }
+    let (choice, note) = match ask_chat(run, payload, &title, &message, &options, minutes * 60.0) {
+        Ok(found) => found,
+        Err(why) if why == STOPPED => return stopped(),
+        Err(why) => return fail(why),
+    };
+    if choice != "use" && choice != "retry" {
+        run.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut out = stopped();
+        out.insert("outputs".into(), json!({"choice": "stop", "note": note}));
+        return out;
+    }
+    let outputs = json!({"choice": choice, "note": note});
+    let mut step = ok(outputs.clone());
+    step.insert("branch".into(), json!(choice == "use"));
+    step.insert("outputs".into(), outputs);
+    step
+}
+
+// --------------------------------------------------------------------------- agents
+
+fn run_message(run: &Runner, conv_id: &str, said: &str, cfg: &Fields, parent: &str) -> Result<String, String> {
+    let mode = Some(s(cfg.get("mode"))).filter(|m| !m.is_empty()).unwrap_or_else(|| "agent".into());
+    let out = run.block_on(services::method(&run.api, "send_message", json!({"conv_id": conv_id, "text": said, "mode": mode, "model": s(cfg.get("model")), "parent_conv_id": parent})))?;
+    if out.get("ok") == Some(&Value::Bool(false)) {
+        return Err(s(out.get("error")));
+    }
+    Ok(text(out.get("run_id")))
+}
+
+fn prompt_ducky(run: &Runner, cfg: &Fields, payload: &Fields) -> Fields {
+    let conv_id = first(&[cfg.get("conv_id"), cfg.get("chat_id"), payload.get("conv_id")]);
+    let said = first(&[cfg.get("prompt"), payload.get("prompt")]);
+    if conv_id.is_empty() {
+        return fail("conv_id required");
+    }
+    match run_message(run, &conv_id, &said, cfg, "") {
+        Ok(run_id) => ok(json!({"conv_id": conv_id, "run_id": run_id})),
+        Err(why) => fail(why),
+    }
+}
+
+fn spawn_ducky(run: &Runner, cfg: &Fields, payload: &Fields) -> Fields {
+    let title = Some(first(&[cfg.get("title"), payload.get("title")])).filter(|t| !t.is_empty()).unwrap_or_else(|| "Automation".into());
+    let style = Some(s(cfg.get("ducky_style"))).filter(|t| !t.is_empty()).unwrap_or_else(|| "classic".into());
+    let made = match run.block_on(services::method(&run.api, "create_conversation", json!({"folder_id": "", "title": title, "ducky_style": style}))) {
+        Ok(made) if made.get("ok") != Some(&Value::Bool(false)) => made,
+        Ok(made) => return fail(s(made.get("error"))),
+        Err(why) => return fail(why),
+    };
+    let conv_id = Some(text(made.get("id"))).filter(|i| !i.is_empty()).unwrap_or_else(|| text(made["conversation"].get("id")));
+    let said = first(&[cfg.get("prompt"), payload.get("prompt")]);
+    let mut run_id = String::new();
+    if !said.is_empty() {
+        match run_message(run, &conv_id, &said, cfg, &run_chat(payload)) {
+            Ok(id) => run_id = id,
+            Err(why) => return fail(why),
+        }
+    }
+    ok(json!({"conv_id": conv_id, "run_id": run_id}))
+}
+
+/// `_pipeline_agent`: seat a ducky (this run's, a named one, a profile in the run's group,
+/// or a new one), give it the prompt and the run's files, and wait for its answer.
+fn pipeline_agent(run: &Runner, cfg: &Fields, payload: &mut Fields) -> Fields {
+    let node_id = s(cfg.get("_seat"));
+    let context = text(cfg.get("context"));
+    let ducky = first(&[cfg.get("ducky"), cfg.get("profile_id"), payload.get("ducky")]);
+    let existing = ducky.starts_with("chat:");
+    let seats = payload.get("_agent_seats").and_then(Value::as_object).cloned().unwrap_or_default();
+    let seat = if !node_id.is_empty() && seats.contains_key(&node_id) && !existing {
+        Ok(seats[&node_id].clone())
+    } else {
+        let asked = json!({"ducky": ducky, "title": s(cfg.get("title")), "model": s(cfg.get("model")), "workflow_name": s(payload.get("workflow_name")),
+            "caller_conv_id": run_chat(payload), "group_id": s(payload.get("group_id")), "group_folder_id": s(payload.get("group_folder_id"))});
+        run.block_on(services::method(&run.api, "seat_workflow_ducky", asked))
+    };
+    let seat = match seat {
+        Ok(seat) if seat.get("ok") != Some(&Value::Bool(false)) => seat,
+        Ok(seat) => return fail(s(seat.get("error"))),
+        Err(why) => return fail(why),
+    };
+    let conv_id = s(seat.get("conv_id"));
+    if conv_id.is_empty() {
+        return fail("group_invite did not return a member");
+    }
+    for key in ["group_id", "group_folder_id"] {
+        if seat.get(key).is_some_and(truthy) && !payload.get(key).is_some_and(truthy) {
+            payload.insert(key.into(), seat[key].clone());
+        }
+    }
+    if !node_id.is_empty() && !existing {
+        let mut seats = seats.clone();
+        seats.insert(node_id.clone(), seat.clone());
+        payload.insert("_agent_seats".into(), Value::Object(seats));
+    }
+    let mut said = py_text(&template(&json!(first(&[cfg.get("prompt"), payload.get("prompt")])), payload));
+    if !context.trim().is_empty() {
+        said = if said.trim().is_empty() { context.trim().to_string() } else { format!("{said}\n\n{}", context.trim()) };
+    }
+    let timeout = number(cfg.get("timeout_sec").filter(|v| truthy(v)), 180.0).unwrap_or(180.0).clamp(1.0, AGENT_WAIT_CAP_S);
+    let caller = run_chat(payload);
+    let wait = json!({
+        "conv_id": conv_id, "text": said, "mode": Some(s(cfg.get("mode"))).filter(|m| !m.is_empty()).unwrap_or_else(|| "agent".into()),
+        "model": s(cfg.get("model")), "timeout_sec": timeout, "parent": if existing { String::new() } else { caller.clone() },
+        "started_by": if existing { Value::Null } else { json!(caller) }, "attachments": attachments(payload.get("files")),
+        "files": payload.get("files").cloned().unwrap_or_else(|| json!([])), "run_folders": payload.get("_run_folders").cloned().unwrap_or_else(|| json!([])),
+        "allow_web": matches!(cfg.get("allow_web"), Some(Value::Bool(true))) || ["true", "yes"].contains(&text(cfg.get("allow_web")).as_str()),
+        "artifact_dir": s(payload.get("artifact_dir")),
+    });
+    let answered = match until_stopped(run, services::method(&run.api, "run_message_and_wait", wait)) {
+        Some(answer) => answer,
+        None => {
+            // Stop stops the ducky too, not only the wait.
+            let _ = run.block_on(services::method(&run.api, "cancel_agent", json!({"conv_id": conv_id})));
+            return stopped();
+        }
+    };
+    let wait = match answered {
+        Ok(w) => w,
+        Err(why) => return fail(why),
+    };
+    if text(wait.get("status")) != "done" {
+        if let Some(Value::Object(seats)) = payload.get_mut("_agent_seats") {
+            seats.remove(&node_id);
+        }
+        let mut out = fail(Some(s(wait.get("error"))).filter(|e| !e.is_empty()).or_else(|| Some(s(wait.get("status"))).filter(|e| !e.is_empty())).unwrap_or_else(|| "agent failed".into()));
+        let mut result = wait.as_object().cloned().unwrap_or_default();
+        result.insert("conv_id".into(), json!(conv_id));
+        out.insert("result".into(), Value::Object(result));
+        return out;
+    }
+    let said_back = text(wait.get("assistant_text"));
+    let archive_if = s(cfg.get("archive_if"));
+    if !archive_if.is_empty() && !existing && said_back.contains(&archive_if) {
+        let target = Some(s(seat.get("group_id"))).filter(|g| !g.is_empty()).unwrap_or_else(|| conv_id.clone());
+        let _ = run.block_on(services::method(&run.api, "move_conversation", json!({"conv_id": target, "folder_id": "__archive__"})));
+        if let Some(Value::Object(seats)) = payload.get_mut("_agent_seats") {
+            seats.remove(&node_id);
+        }
+    }
+    ok(json!({
+        "conv_id": conv_id, "assistant_text": said_back, "text": said_back, "files": wait.get("files").cloned().unwrap_or_else(|| json!([])),
+        "agent_group_id": seat.get("group_id").cloned().unwrap_or(json!("")), "agent_group_folder_id": seat.get("group_folder_id").cloned().unwrap_or(json!("")),
+    }))
+}
+
+/// `_agent_decides`.
+pub fn agent_decides(said: &str, equals: &str) -> bool {
+    let low = said.trim().to_lowercase();
+    if !equals.is_empty() {
+        return low.contains(&equals.to_lowercase()) || low == equals.to_lowercase();
+    }
+    let words: Vec<&str> = low.split_whitespace().collect();
+    let padded = format!(" {low} ");
+    let has = |t: &&str| words.contains(t) || padded.contains(&format!(" {t} "));
+    if NO.iter().any(|t| has(t)) {
+        return false;
+    }
+    if YES.iter().any(|t| has(t)) {
+        return true;
+    }
+    !low.is_empty()
+}
+
+fn agent_branch(run: &Runner, cfg: &Fields, payload: &mut Fields) -> Fields {
+    let mut judge = pipeline_agent(run, cfg, payload);
+    if judge.get("ok") != Some(&Value::Bool(true)) {
+        judge.insert("branch".into(), json!(false));
+        return judge;
+    }
+    let mut result = judge.get("result").and_then(Value::as_object).cloned().unwrap_or_default();
+    let said = text(result.get("text"));
+    let branch = agent_decides(&said, &text(cfg.get("equals")));
+    result.insert("branch".into(), json!(branch));
+    result.insert("judge_text".into(), json!(said));
+    let mut step = ok(Value::Object(result));
+    step.insert("branch".into(), json!(branch));
+    step
+}
+
+// --------------------------------------------------------------------------- UEFN, play tests, spotlight
+
+/// `_uefn_node` and the play-test nodes: the editor and window seat's own calls.
+fn uefn_step(run: &Runner, ntype: &str, cfg: &Fields, values: &Fields, payload: &Fields) -> Fields {
+    let mut args = json!({"type": ntype, "config": cfg, "payload": {"log_offset": payload.get("log_offset")}});
+    if ntype == "uefn.open_project" && values.contains_key("project") {
+        args["config"]["project"] = json!(as_text(values.get("project").unwrap_or(&Value::Null)).trim());
+        args["ask_island"] = json!(true);
+    }
+    match ntype {
+        "uefn.player.wait" => args["config"]["timeout"] = json!(number(cfg.get("timeout").filter(|v| truthy(v)), 60.0).unwrap_or(60.0).clamp(1.0, PLAYER_WAIT_CAP_S)),
+        "uefn.log.expect" => args["config"]["timeout"] = json!(number(cfg.get("timeout").filter(|v| truthy(v)), 30.0).unwrap_or(30.0).clamp(1.0, LOG_WAIT_CAP_S)),
+        _ => {}
+    }
+    let Some(found) = until_stopped(run, services::method(&run.api, "workflow_uefn_step", args)) else { return stopped() };
+    let result = match found {
+        Ok(result) => result,
+        Err(why) => return fail(why),
+    };
+    // The play nodes answer a whole step; the window nodes their result.
+    if PLAY_TYPES.contains(&ntype) {
+        return result.as_object().cloned().unwrap_or_else(|| fail("step failed"));
+    }
+    let good = result.get("ok").is_some_and(truthy);
+    let mut step: Fields = [("ok".to_string(), json!(good)), ("result".to_string(), result.clone())].into_iter().collect();
+    if !good {
+        step.insert("error".into(), json!(Some(s(result.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| "step failed".into())));
+    }
+    step
+}
+
+/// `_spotlight_node`: the desktop spotlight (`ducky_ui_show`).
+fn spotlight(run: &Runner, cfg: &Fields, inputs: &Fields) -> Fields {
+    let mut args = json!({
+        "window": Some(first(&[inputs.get("window"), cfg.get("window")])).filter(|w| !w.is_empty()).unwrap_or_else(|| "uefn".into()),
+        "title": first(&[inputs.get("title"), cfg.get("title")]), "body": first(&[inputs.get("body"), cfg.get("body")]),
+        "click": cfg.get("click").is_some_and(truthy),
+        "wait": !matches!(cfg.get("wait"), Some(Value::Bool(false))) && !["0", "false"].contains(&text(cfg.get("wait")).as_str()) && cfg.get("wait") != Some(&json!(0)),
+    });
+    let raw_steps = s(cfg.get("steps"));
+    if raw_steps.is_empty() {
+        args["box"] = json!({"x": cfg.get("x"), "y": cfg.get("y"), "w": cfg.get("w"), "h": cfg.get("h")});
+    } else {
+        match serde_json::from_str::<Value>(&raw_steps) {
+            Ok(Value::Array(steps)) => args["steps"] = Value::Array(steps),
+            Ok(_) => return fail("steps must be a JSON list"),
+            Err(e) => return fail(e.to_string()),
+        }
+    }
+    let Some(found) = until_stopped(run, services::method(&run.api, "spotlight", args)) else { return stopped() };
+    match found {
+        Ok(out) if out.is_object() && !out.get("error").is_some_and(truthy) => {
+            let mut step = ok(out.clone());
+            step.insert("outputs".into(), json!({"reason": text(out.get("reason")), "step": out.get("step").filter(|v| truthy(v)).cloned().unwrap_or(json!(1))}));
+            step
+        }
+        Ok(out) => fail(Some(s(out.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| "spotlight failed".into())),
+        Err(why) => fail(why),
+    }
+}
+
+// --------------------------------------------------------------------------- plugins
+
+/// A plugin's own step (`plugin.get_handler(type)(ctx)`), run by the plugin host that owns it.
+fn plugin_step(run: &Runner, node: &Value, ntype: &str, cfg: &Fields, values: &Fields, payload: &Fields) -> Fields {
+    let pid = text(run.specs.get(ntype).and_then(|s| s.get("plugin_id")));
+    let ctx = json!({
+        "config": cfg, "payload": payload, "node": node, "inputs": values,
+        "kind": if truthy(payload.get("caller_conv_id").unwrap_or(&Value::Null)) { "pipeline" } else { "automation" },
+        "files": payload.get("files").filter(|f| truthy(f)).cloned().unwrap_or_else(|| json!([])),
+        "artifact_dir": s(payload.get("artifact_dir")),
+    });
+    let Some(found) = until_stopped(run, services::plugin_op(&pid, "run_node", json!({"type": ntype, "ctx": ctx}), Duration::from_secs(3600))) else { return stopped() };
+    let result = match found {
+        Ok(r) => r,
+        Err(why) => return fail(why),
+    };
+    if result.get("ok") == Some(&Value::Bool(false)) {
+        let mut out = fail(Some(s(result.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| "plugin node failed".into()));
+        out.insert("result".into(), result);
+        return out;
+    }
+    ok(result)
+}
+
+// --------------------------------------------------------------------------- the table
+
+const SEAT_KEYS: [&str; 3] = ["_agent_seats", "group_id", "group_folder_id"];
+
+/// An agent step sees the seats this run already made and keeps the ones it adds.
+fn with_seats(run: &mut Runner, ctx: &Fields, step: impl FnOnce(&Runner, &mut Fields) -> Fields) -> Fields {
+    let mut payload = ctx.clone();
+    for (k, v) in &run.seats {
+        payload.insert(k.clone(), v.clone());
+    }
+    let done = step(run, &mut payload);
+    for key in SEAT_KEYS {
+        if let Some(v) = payload.get(key) {
+            run.seats.insert(key.into(), v.clone());
+        }
+    }
+    done
+}
+
+/// The step types of this file, or None when `ntype` isn't one of them.
+pub fn run_step(run: &mut Runner, node: &Value, ntype: &str, cfg: &Fields, ctx: &Fields, values: &Fields) -> Option<Fields> {
+    let nid = text(node.get("id"));
+    if super::super::nodes::glb::TYPES.contains(&ntype) || images::TYPES.contains(&ntype) || pdf::TYPES.contains(&ntype) || models::TYPES.contains(&ntype) || ntype == "util.save_file" {
+        let folder = node_folder(run, &nid);
+        let data_dir = run.api.repos.data_dir().to_path_buf();
+        let done = folder_op(&run.api, &run.rt, ntype, cfg, values, &folder, &data_dir)?;
+        return Some(done.unwrap_or_else(fail));
+    }
+    if let Some(media) = super::media::run(run, node, ntype, cfg, values) {
+        return Some(media);
+    }
+    Some(match ntype {
+        "tool.call" => call_tool(run, cfg, ctx),
+        "fortnite.servers" => servers(run, cfg),
+        "notify.message" => message_me(run, cfg, values, ctx),
+        "pipeline.finish" => pipeline_finish(run, cfg, ctx),
+        "flow.choose" => choose(run, cfg, values, ctx),
+        "ducky.prompt" => prompt_ducky(run, cfg, ctx),
+        "ducky.spawn" => spawn_ducky(run, cfg, ctx),
+        "flow.branch" => {
+            let mut seat = cfg.clone();
+            seat.insert("_seat".into(), json!(nid));
+            with_seats(run, ctx, |run, payload| agent_branch(run, &seat, payload))
+        }
+        "pipeline.agent" => {
+            let mut seat = cfg.clone();
+            seat.insert("_seat".into(), json!(nid));
+            seat.insert("context".into(), json!(as_text(values.get("context").unwrap_or(&Value::Null))));
+            let mut step = with_seats(run, ctx, |run, payload| pipeline_agent(run, &seat, payload));
+            let done = step.get("result").and_then(Value::as_object).cloned().unwrap_or_default();
+            let data_dir = run.api.repos.data_dir().to_path_buf();
+            let files: Vec<Value> = done.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(|f| f.get("path").and_then(Value::as_str)).map(|p| with_url(&data_dir, &file_ref(p, &kind_of(p, "file")))).collect();
+            step.insert("outputs".into(), json!({"text": text(done.get("text")), "files": files}));
+            step
+        }
+        "ui.spotlight" => spotlight(run, cfg, values),
+        t if UEFN_TYPES.contains(&t) || PLAY_TYPES.contains(&t) => uefn_step(run, t, cfg, values, ctx),
+        _ => {
+            let spec = run.specs.get(ntype)?;
+            let starter = spec.get("role").and_then(Value::as_str) == Some("starter") || ntype.starts_with("start.") || text(ctx.get("_trigger_id")) == ntype;
+            if starter || text(spec.get("plugin_id")).is_empty() {
+                return None;
+            }
+            plugin_step(run, node, ntype, cfg, values, ctx)
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_page_reads_like_python() {
+        let summary = json!({"components": [
+            {"id": "g", "name": "Fortnite", "group": true},
+            {"name": "Login", "group_id": "g", "status": "operational"},
+            {"name": "Matchmaking", "group_id": "g", "status": "major_outage"},
+            {"name": "Game Services", "group_id": "g", "status": "degraded_performance"}]});
+        assert_eq!(fortnite_status(&summary), json!({"up": false, "status": "Down — Matchmaking: major outage", "down": ["Matchmaking: major outage"]}));
+        let empty = fortnite_status(&json!({}));
+        assert_eq!(empty["status"], "Down — Fortnite isn't on the status page");
+    }
+
+    #[test]
+    fn judges_answers() {
+        assert!(!agent_decides("No, it fails", ""));
+        assert!(agent_decides("Yes ship it", ""));
+        assert!(agent_decides("anything", ""));
+        assert!(agent_decides("PASSED", "pass"));
+    }
+}

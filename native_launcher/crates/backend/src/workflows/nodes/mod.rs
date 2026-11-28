@@ -1,11 +1,14 @@
 //! The node types that need nothing but their values (`runner.py`'s `_DATA_HANDLERS`
 //! inputs, logic and text, `listops.py`, Inputs / Return / Branch): config, the values
 //! wired in and the run's fields in, the step out. The runner adds id, type and label.
-//!
-//! ponytail: models, media, files, agents, tools, UEFN and plugin steps are not here;
-//! the runner fails them with [`PYTHON_ONLY`] until each one moves.
+//! The file, mesh, image, document and model steps live in the child modules; steps
+//! that call another service (agents, tools, UEFN, plugins, media) are `runner::steps`.
 
 pub mod files;
+pub mod glb;
+pub mod images;
+pub mod models;
+pub mod pdf;
 
 use std::sync::LazyLock;
 
@@ -18,7 +21,6 @@ use crate::store::pyjson::{dumps, pystr};
 
 pub type Fields = Map<String, Value>;
 
-pub const PYTHON_ONLY: &str = "This step still runs in the Python backend";
 pub const RETURN_KEY: &str = "_returned";
 const MAX_ITEMS: usize = 10_000;
 const INPUT_TYPES: [&str; 12] = [
@@ -271,7 +273,7 @@ fn compare(cfg: &Fields, inputs: &Fields) -> Result<bool, String> {
 }
 
 /// `listops.as_list`: a list as is, JSON text of a list, else one item.
-fn as_list(value: &Value) -> Vec<Value> {
+pub fn as_list(value: &Value) -> Vec<Value> {
     match value {
         Value::Array(items) => items.clone(),
         Value::Null => Vec::new(),

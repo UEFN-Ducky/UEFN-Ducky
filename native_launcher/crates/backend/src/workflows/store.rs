@@ -46,7 +46,6 @@ pub const SPACES: &str = "Shared workflow spaces are still answered by the Pytho
 pub const LEGACY: &str = "Older workflows on this PC are still being moved into this account.";
 /// ponytail: Custom code nodes are checked by `code_check` (R6.2); until it is here, a save
 /// or copy holding one is refused rather than stored unchecked.
-pub const CODE_PENDING: &str = "Custom code nodes are saved by the Python backend for now.";
 
 /// One save at a time (`_SAVE_LOCK`): a read-merge-write never interleaves with another.
 pub(super) static SAVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -320,14 +319,17 @@ pub async fn get_workflow(api: &Api, workflow_id: &str) -> Result<Option<Value>,
 
 // --------------------------------------------------------------------------- saving
 
-/// `_with_code`: a graph without Custom code nodes is stored as it is.
-fn with_code(graph: Value) -> Result<Value, String> {
-    let code = graph["nodes"].as_array().is_some_and(|nodes| nodes.iter().any(|n| n["type"] == CODE_TYPE));
-    if code { Err(CODE_PENDING.into()) } else { Ok(graph) }
+/// `_with_code`: Custom code nodes checked and filled in (V8 checks the syntax, so it runs
+/// on a blocking thread); a graph without them is stored as it is.
+async fn with_code(graph: Value, before: Value) -> Result<Value, String> {
+    if !graph["nodes"].as_array().is_some_and(|nodes| nodes.iter().any(|n| n["type"] == CODE_TYPE)) {
+        return Ok(graph);
+    }
+    tokio::task::spawn_blocking(move || super::code_check::with_code(graph, &before)).await.map_err(|e| e.to_string())?
 }
 
 /// `_merge`: the fields a save sends, over the stored copy.
-fn merge(out: &mut Doc, doc: &Doc) -> Result<(), String> {
+async fn merge(out: &mut Doc, doc: &Doc) -> Result<(), String> {
     if doc.contains_key("name") {
         let name = stripped(doc.get("name"));
         if !name.is_empty() {
@@ -352,7 +354,8 @@ fn merge(out: &mut Doc, doc: &Doc) -> Result<(), String> {
         }
     }
     if doc.contains_key("graph") {
-        out.insert("graph".into(), with_code(normalize_graph(&doc["graph"]))?);
+        let before = out.get("graph").cloned().unwrap_or(Value::Null);
+        out.insert("graph".into(), with_code(normalize_graph(&doc["graph"]), before).await?);
     }
     Ok(())
 }
@@ -380,7 +383,7 @@ pub(super) async fn db_save(api: &Api, doc: &Doc, owner: &str, archive: bool) ->
     if !wid.is_empty() {
         out.insert("id".into(), json!(wid));
     }
-    merge(&mut out, doc)?;
+    merge(&mut out, doc).await?;
     if archive {
         let before = existing.as_ref().and_then(|e| float(e.get("updated").unwrap_or(&Value::Null))).unwrap_or(0.0);
         out.insert("updated".into(), json!(now().max(before + 1e-6)));
@@ -510,11 +513,18 @@ pub async fn copy_workflow(api: Arc<Api>, args: Fields) -> Result<Value, String>
         if moving {
             return Ok(Some(get_workflow(&api, &wid).await?.unwrap_or_else(|| json!({}))));
         }
-        with_code(doc.get("graph").cloned().unwrap_or(Value::Null))?;
         let mut out = doc.clone();
         out.insert("id".into(), json!(uuid4()));
         out.insert("updated".into(), json!(now()));
         write(s, &scope, &out, &[&out]).await?;
+        // `carry_approvals`: the copy's code runs on its own where the same node's same code could.
+        let new_id = text(out.get("id"));
+        for node in doc.get("graph").and_then(|g| g["nodes"].as_array()).into_iter().flatten().filter(|n| n["type"] == CODE_TYPE) {
+            let (nid, sha) = (text(node.get("id")), text(node["config"].get("code_sha")));
+            if !sha.is_empty() && code_approved(&api, &wid, &nid, &sha).await {
+                approve_code(&api, &new_id, &nid, &sha, "copy").await?;
+            }
+        }
         Ok(Some(get_workflow(&api, &text(out.get("id"))).await?.unwrap_or_else(|| json!({}))))
     }
     .await;
@@ -909,6 +919,8 @@ mod tests {
         let row = summary(&wf, &HashSet::new());
         assert_eq!(row["trigger"], json!({"kind": "chat", "label": "Chat"}));
         assert_eq!(row["signature"], Value::Null);
-        assert!(with_code(json!({"nodes": [{"type": CODE_TYPE}]})).is_err());
+        let saved = super::super::code_check::with_code(json!({"nodes": [{"id": "c", "type": CODE_TYPE, "config": {}}], "edges": []}), &Value::Null).unwrap_or_default();
+        assert_eq!(saved["nodes"][0]["config"]["code"], super::super::code_check::BLANK_CODE);
+        assert_eq!(saved["nodes"][0]["config"]["pins"]["inputs"][0]["id"], "text");
     }
 }

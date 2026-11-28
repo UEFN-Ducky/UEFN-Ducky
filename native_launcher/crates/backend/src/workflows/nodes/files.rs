@@ -238,6 +238,72 @@ pub fn content_type(path: &Path) -> &'static str {
     }
 }
 
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// `_save_file_node`: copy what is wired in into the folder picked in the details.
+#[allow(clippy::disallowed_methods)] // the run's blocking thread
+pub fn save_file(cfg: &Fields, inputs: &Fields, data_dir: &Path) -> Result<Fields, String> {
+    let text = |v: Option<&Value>| v.map(super::py_text).unwrap_or_default().trim().to_string();
+    let folder = Some(text(inputs.get("folder"))).filter(|f| !f.is_empty()).unwrap_or_else(|| text(cfg.get("folder")));
+    if folder.is_empty() {
+        return Err("Choose the folder to save into in this node's details.".into());
+    }
+    let items: Vec<Value> = match inputs.get("file") {
+        Some(Value::Array(items)) => items.clone(),
+        Some(one) => vec![one.clone()],
+        None => Vec::new(),
+    }
+    .into_iter()
+    .filter(|i| !path_of(i).is_empty())
+    .collect();
+    if items.is_empty() {
+        return Err("Nothing in File: wire a file in.".into());
+    }
+    let dest = match folder.strip_prefix("~") {
+        Some(rest) => std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).map(|h| PathBuf::from(h).join(rest.trim_start_matches(['/', '\\']))).unwrap_or_else(|_| PathBuf::from(&folder)),
+        None => PathBuf::from(&folder),
+    };
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    let name = text(cfg.get("name"));
+    let mut saved: Vec<Value> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let source = PathBuf::from(path_of(item));
+        if !source.is_file() {
+            return Err(format!("{} isn't on this PC any more.", name_of(&source.to_string_lossy())));
+        }
+        let suffix = source.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let stem_of = |s: &str| Path::new(s).file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let stem = if name.is_empty() { stem_of(&source.to_string_lossy()) } else if items.len() == 1 { stem_of(&name) } else { stem_of(&format!("{name}-{}", index + 1)) };
+        let mut target = dest.join(format!("{stem}{suffix}"));
+        if cfg.get("overwrite") != Some(&Value::Bool(true)) {
+            let mut n = 2;
+            while target.exists() && !same_file(&target, &source) {
+                target = dest.join(format!("{stem} ({n}){suffix}"));
+                n += 1;
+            }
+        }
+        if !same_file(&target, &source) {
+            std::fs::copy(&source, &target).map_err(|e| e.to_string())?;
+        }
+        let shown = target.to_string_lossy().to_string();
+        saved.push(with_url(data_dir, &file_ref(&shown, &kind_of(&shown, "file"))));
+    }
+    let paths: Vec<Value> = saved.iter().map(|r| r["path"].clone()).collect();
+    let file = if saved.len() == 1 { saved[0].clone() } else { Value::Array(saved.clone()) };
+    Ok([
+        ("ok".to_string(), json!(true)),
+        ("outputs".to_string(), json!({"file": file, "path": saved[0]["path"]})),
+        ("result".to_string(), json!({"saved": paths})),
+    ]
+    .into_iter()
+    .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

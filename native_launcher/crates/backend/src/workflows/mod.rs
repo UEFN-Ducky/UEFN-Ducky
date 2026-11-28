@@ -5,6 +5,8 @@
 pub mod bundles;
 pub mod services;
 pub mod catalog;
+pub mod code_check;
+pub mod code_methods;
 pub mod expr;
 pub mod graph;
 pub mod js;
@@ -56,6 +58,9 @@ pub fn methods() -> HashMap<&'static str, Method> {
         "emit_workflow_trigger" => runner::emit_workflow_trigger,
         "workflow_run_snapshot" => runner::workflow_run_snapshot,
         "dismiss_workflow_run" => runner::dismiss_workflow_run,
+        "check_workflow_node_code" => code_methods::check_workflow_node_code,
+        "approve_workflow_node_code" => code_methods::approve_workflow_node_code,
+        "check_workflow_expression" => code_methods::check_workflow_expression,
     }
 }
 
