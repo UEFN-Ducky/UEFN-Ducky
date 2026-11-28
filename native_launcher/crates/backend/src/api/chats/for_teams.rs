@@ -11,6 +11,8 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 pub(crate) use super::teams::member;
+/// `group_find_or_create`, `group_create`, `group_add_member`: (Arc<Api>, Python's keyword args) -> its answer.
+pub(crate) use super::groups::{group_add_member, group_create, group_find_or_create};
 use super::{float, normalise, now, pystr, sidebar, text, truthy, uuid4, Api, Fields, Folder, Save, ONE_LIST};
 use crate::store::duckies;
 

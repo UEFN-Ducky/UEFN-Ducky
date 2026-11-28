@@ -147,3 +147,56 @@ def test_chat_read_shape_matches_the_rust_unit_test():
     assert out[0] == {"role": "user", "content": "hi", "ts": 1.5}
     assert out[1] == {"role": "tool", "name": "t", "status": "?", "ts": None}
     assert len(out[2]["content"]) == ducky_panel._MAX_MESSAGE_CHARS and out[2]["content"].endswith("…")
+
+
+def test_team_units_answer_as_the_python_tools(monkeypatch):
+    """``plugins::panel_methods::team_status`` / ``team_lock`` forward these two sidecar methods."""
+    from backend.tools.panel import panel_plugin_data
+    from backend.uefn_plugins import spaces
+    from backend.uefn_plugins.plugin_host import panel_methods
+
+    rust = (BACKEND / "plugins/panel_methods.rs").read_text(encoding="utf-8")
+    assert {"ai_plugin_team_status", "ai_plugin_team_lock"} <= set(re.findall(r'"(ai_plugin_\w+)"', rust)) <= set(panel_methods.METHODS)
+    assert '"action must be acquire or release"' in rust and '"invalid plugin id: {}"' in rust
+    monkeypatch.setattr(panel_plugin_data, "_team_summary", lambda pid: {"scope": {"kind": "personal"}, "state": "ok"})
+    assert panel_methods.ai_plugin_team_status(" notes ") == {"ok": True, "plugin": "notes", "scope": {"kind": "personal"}, "state": "ok"}
+    assert json.loads(panel_plugin_data.ducky_team_status("notes")) == panel_methods.ai_plugin_team_status("notes")
+
+    def refuse(pid, unit, action):
+        raise PermissionError(f"{unit} is held by Sam")
+
+    monkeypatch.setattr(spaces, "team_lock", refuse)
+    assert panel_methods.ai_plugin_team_lock("notes", "doc:a") == {"ok": False, "error": "doc:a is held by Sam"}
+    assert json.loads(panel_plugin_data.ducky_team_lock("notes", "doc:a")) == panel_methods.ai_plugin_team_lock("notes", "doc:a")
+    monkeypatch.setattr(spaces, "team_lock", lambda pid, unit, action: {"ok": True, "unit": unit, "action": action})
+    assert panel_methods.ai_plugin_team_lock("notes", "doc:a", "release") == {"ok": True, "unit": "doc:a", "action": "release"}
+    assert json.loads(panel_plugin_data.ducky_team_lock("notes", "doc:a", "sideways")) == {"ok": False, "error": "action must be acquire or release"}
+
+
+def test_a_group_is_reused_as_the_rust_group_find_or_create_reuses_it(monkeypatch):
+    """Same name inside the caller's folder wins; archived groups and plain folders are skipped."""
+    from types import SimpleNamespace
+
+    import frontend.ui_web.panel_api as _pa
+    from frontend.ui_web.chats import conversations, folders as chat_folders
+    from frontend.ui_web.panel_chats import groups
+
+    folders = [
+        SimpleNamespace(id="plain", name="Team", parent_id="", group_hub_id=""),
+        SimpleNamespace(id="old", name="Team", parent_id="archive", group_hub_id="h0"),
+        SimpleNamespace(id="top", name="Team", parent_id="", group_hub_id="h1"),
+        SimpleNamespace(id="inner", name="Team", parent_id="outer", group_hub_id="h2"),
+    ]
+    hubs = {h: SimpleNamespace(id=h, title="Team", is_group=True, leader_conv_id=" l ", group_members=None, folder_id="")
+            for h in ("h0", "h1", "h2")}
+    monkeypatch.setattr(_pa, "load_folders", lambda root=None: folders)
+    monkeypatch.setattr(_pa, "load_conversation", lambda cid, project_root=None: hubs.get(cid))
+    monkeypatch.setattr(chat_folders, "folder_project_slug", lambda fid: "")
+    monkeypatch.setattr(conversations, "conversation_project_slug", lambda cid: "")
+    want = {"ok": True, "id": "h2", "title": "Team", "is_group": True, "leader_conv_id": "l", "group_members": [], "folder_id": "inner", "reused": True}
+    assert groups.group_find_or_create(None, name=" Team ", folder_id="outer") == want
+    assert groups.group_find_or_create(None, name="Team")["id"] == "h1"
+    rust = (BACKEND / "api/chats/groups.rs").read_text(encoding="utf-8")
+    for refusal in ("Not a group chat", "Conversation not found", "Cannot add a group hub as a leaf member", "Group has no folder", "Lane not kept: {}"):
+        assert f'"{refusal}"' in rust
+    assert "sort_by_key(|folder| folder.parent_id.trim() != parent)" in rust

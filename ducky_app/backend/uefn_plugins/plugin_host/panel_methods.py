@@ -875,6 +875,27 @@ def ai_plugin_data_scope(plugin_id: str, scope: str = "") -> dict[str, Any]:
     return {"ok": True, "scope_id": scope_id, "label": label}
 
 
+def ai_plugin_team_status(plugin_id: str) -> dict[str, Any]:
+    """``ducky_team_status``'s answer for a valid id (the Rust tool checks it first)."""
+    from backend.tools.panel.panel_plugin_data import _team_summary
+
+    pid = str(plugin_id or "").strip()
+    try:
+        return {"ok": True, "plugin": pid, **_team_summary(pid)}
+    except Exception as exc:  # noqa: BLE001 — the tool answers with it
+        return {"ok": False, "error": str(exc)}
+
+
+def ai_plugin_team_lock(plugin_id: str, unit: str, action: str = "acquire") -> dict[str, Any]:
+    """``ducky_team_lock``'s answer: ``spaces.team_lock`` as it is, a refusal as ``{ok, error}``."""
+    from backend.uefn_plugins.spaces import team_lock
+
+    try:
+        return team_lock(str(plugin_id or "").strip(), str(unit or ""), str(action or ""))
+    except (ValueError, PermissionError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 # The agents' ducky_mcp_* tools (Rust plugins/mcp_tools.rs): nested MCP servers live in
 # backend.mcp_plugins (store + client pool), which only Python has yet.
 MCP_TOOLS = frozenset({

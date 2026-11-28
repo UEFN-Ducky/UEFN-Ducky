@@ -96,7 +96,7 @@ fn group_row(hub: &str, label: &str, prev: &Value, index: usize, roots: &[String
 /// `stays_with_outer_group`: the chat leads the group whose folder it sits in, and
 /// `target` is a group folder nested inside that one. Such a lead stays at the top of
 /// its own group instead of being pulled into each subgroup in turn.
-fn leads_from_outside(chat: &Fields, target: &str, folders: &[Folder], docs: &[Fields]) -> bool {
+pub(super) fn leads_from_outside(chat: &Fields, target: &str, folders: &[Folder], docs: &[Fields]) -> bool {
     let (home, target) = (text(&chat["folder_id"]).trim().to_string(), target.trim());
     let folder = |id: &str| folders.iter().rfind(|folder| folder.id == id);
     let hub = folder(&home).map(|folder| folder.group_hub_id.clone()).unwrap_or_default();

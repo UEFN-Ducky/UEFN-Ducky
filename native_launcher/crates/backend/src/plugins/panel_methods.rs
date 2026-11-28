@@ -114,6 +114,34 @@ pub async fn forward(_api: Arc<Api>, method: &str, route: Route, args: Map<Strin
     Ok(answer.unwrap_or_else(|error| json!({"ok": false, "error": error})))
 }
 
+fn invalid(plugin: &str) -> Value {
+    json!({"ok": false, "error": format!("invalid plugin id: {}", crate::store::pyjson::repr(&json!(plugin)))})
+}
+
+/// `ducky_team_status`: a plugin's copy and state; for a team copy also who is in it, its
+/// locks, what waits to go out or come in, and conflicts (`panel_plugin_data._team_summary`).
+pub async fn team_status(api: Arc<Api>, plugin: &str) -> Result<Value, String> {
+    let pid = plugin.trim();
+    if !super::scopes::valid_plugin_id(pid) {
+        return Ok(invalid(plugin));
+    }
+    forward(api, "ai_plugin_team_status", Route::Plugin, Map::from_iter([("plugin_id".to_string(), json!(pid))])).await
+}
+
+/// `ducky_team_lock`: take (`acquire`) or give back (`release`) one unit of a plugin's
+/// team copy (`spaces.team_lock`); someone else's lock answers who holds it.
+pub async fn team_lock(api: Arc<Api>, plugin: &str, unit: &str, action: &str) -> Result<Value, String> {
+    let pid = plugin.trim();
+    if !super::scopes::valid_plugin_id(pid) {
+        return Ok(invalid(plugin));
+    }
+    if !matches!(action, "acquire" | "release") {
+        return Ok(json!({"ok": false, "error": "action must be acquire or release"}));
+    }
+    let args = [("plugin_id", json!(pid)), ("unit", json!(unit)), ("action", json!(action))];
+    forward(api, "ai_plugin_team_lock", Route::Plugin, args.into_iter().map(|(name, value)| (name.to_string(), value)).collect()).await
+}
+
 /// `get_uefn_plugin_contributions` of every host: the shared host's answer (first), with
 /// each other host's lists and maps added when both are ok.
 pub fn merge_contributions(answers: Vec<Result<Value, String>>) -> Value {
