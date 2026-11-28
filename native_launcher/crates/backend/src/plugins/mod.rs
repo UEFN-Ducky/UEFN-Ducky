@@ -4,7 +4,9 @@
 //! [`methods`] are the panel calls answered here; [`routes`] the backend's own paths for
 //! plugins. [`start`] starts the sidecars (after the window is drawn).
 
+pub mod scopes;
 pub mod sidecar;
+pub mod store;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -138,7 +140,26 @@ pub fn routes(api: Arc<Api>) -> Router {
             Err(error) => json!({"ok": false, "error": error}),
         })
     };
-    Router::new().route("/__rs/plugins/{op}", post(call)).with_state(api)
+    let scopes = |Path(function): Path<String>, Json(body): Json<Value>| async move { Json(scopes::probe(&function, &body)) };
+    let install = |State(api): State<Arc<Api>>, Json(body): Json<Value>| async move {
+        use base64::Engine;
+        let Ok(data) = base64::engine::general_purpose::STANDARD.decode(body["zip_b64"].as_str().unwrap_or_default()) else {
+            return Json(json!({"ok": false, "error": "zip_b64 is not base64"}));
+        };
+        let root = api.repos.data_dir().join("uefn_plugins");
+        let source = body["source"].as_str().unwrap_or("store").to_string();
+        let replace = body["replace"] != Value::Bool(false);
+        let record = body.get("signed_record").filter(|record| record.is_object()).cloned();
+        let answer = tokio::task::spawn_blocking(move || {
+            store::install_zip(&root, &data, store::Install { source: &source, replace, signed_record: record.as_ref(), extra_files: Vec::new(), stop: store::Stop::Never })
+        });
+        Json(answer.await.unwrap_or_else(|stopped| json!({"ok": false, "error": stopped.to_string()})))
+    };
+    Router::new()
+        .route("/__rs/plugins/scopes/{function}", post(scopes))
+        .route("/__rs/plugins/store/install", post(install))
+        .route("/__rs/plugins/{op}", post(call))
+        .with_state(api)
 }
 
 #[cfg(test)]
