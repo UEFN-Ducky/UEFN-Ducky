@@ -1067,6 +1067,23 @@ def test_no_prefix_is_the_same_refusal(tmp_path, monkeypatch, request):
     assert rust.request("/__rs/lore/proton_lore_command", {"root": "/x", "args": ["status"]}) == (200, {"error": str(refused.value)})
 
 
+@_PREFIX_ONLY
+def test_a_manifest_on_a_drive_the_prefix_does_not_map_stops_the_lookup(tmp_path, monkeypatch, request):
+    from backend.tools.uefn import proton
+
+    home = tmp_path / "home"
+    _uefn_home(home, monkeypatch)
+    manifests = home / ".steam" / "steam" / "steamapps" / "compatdata" / "1" / "pfx" / "drive_c" / "ProgramData" / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests"
+    manifests.mkdir(parents=True)
+    studio = {"AppName": "Fortnite_Studio", "InstallLocation": "D:\\Epic\\Fortnite", "LaunchExecutable": "FortniteGame/x.exe"}
+    (manifests / "studio.item").write_text(json.dumps(studio), encoding="utf-8")
+    rust = request.getfixturevalue("rust_store")
+    with pytest.raises(ValueError) as refused:
+        proton.find_prefix()
+    assert str(refused.value).startswith("drive D: is not mapped in ")
+    assert rust.request("/__rs/lore/proton_find", {}) == (200, {"error": str(refused.value)})
+
+
 def test_urc_lists_the_changes_and_asks_for_a_check_in(revisions):
     from frontend.ui_web.verse_editor.urc import detect_urc
 

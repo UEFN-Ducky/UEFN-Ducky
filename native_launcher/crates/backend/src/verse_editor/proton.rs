@@ -2,9 +2,8 @@
 //! in, paths as that prefix sees them, and the command that runs one of its programs
 //! (`lore.exe`) there. First hit wins: Heroic (native, then Flatpak config) with its
 //! per-game Wine or Proton, then Steam `compatdata` prefixes that hold an Epic
-//! `Fortnite_Studio` manifest.
-//! ponytail: an Epic manifest whose editor is on a drive the prefix does not map is
-//! skipped; Python stops the lookup with that error.
+//! `Fortnite_Studio` manifest. An Epic manifest whose editor is on a drive the prefix
+//! does not map stops the lookup with that refusal, as Python's `ValueError` does.
 
 use std::path::{Path, PathBuf};
 
@@ -207,24 +206,31 @@ fn split_args(line: &str) -> Vec<String> {
     }
 }
 
-fn steam_prefix(steam: &Path) -> Option<Prefix> {
+fn steam_prefix(steam: &Path) -> Result<Option<Prefix>, String> {
     for pfx in listed(&steam.join("steamapps/compatdata")).into_iter().map(|dir| dir.join("pfx")).filter(|pfx| pfx.exists()) {
         let items = listed(&pfx.join(MANIFESTS)).into_iter().filter(|item| item.extension().is_some_and(|ext| ext == "item"));
         for (exe, extra) in items.filter_map(|item| launch_item(&std::fs::read_to_string(item).ok()?)) {
-            let Ok(exe) = to_unix(&pfx, &exe) else { continue };
+            let exe = to_unix(&pfx, &exe)?;
             let compat = pfx.parent().map(Path::to_path_buf).unwrap_or_default();
             if let Some(proton) = proton_for(&compat, steam).filter(|_| exe.is_file()) {
-                return Some(Prefix { pfx, runner: "proton", bin: proton, exe, extra, compat: Some(compat), source: "steam" });
+                return Ok(Some(Prefix { pfx, runner: "proton", bin: proton, exe, extra, compat: Some(compat), source: "steam" }));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// The prefix UEFN is installed in, for this `HOME`.
 pub fn find_prefix(home: &Path) -> Result<Prefix, String> {
-    let heroic = heroic_dirs(home).iter().find_map(|heroic| heroic_prefix(heroic));
-    heroic.or_else(|| steam_roots(home).iter().find_map(|steam| steam_prefix(steam))).ok_or_else(|| NOT_FOUND.into())
+    if let Some(found) = heroic_dirs(home).iter().find_map(|heroic| heroic_prefix(heroic)) {
+        return Ok(found);
+    }
+    for steam in steam_roots(home) {
+        if let Some(found) = steam_prefix(&steam)? {
+            return Ok(found);
+        }
+    }
+    Err(NOT_FOUND.into())
 }
 
 /// A program UEFN ships beside its editor (`lore.exe`, `urc.exe`).
