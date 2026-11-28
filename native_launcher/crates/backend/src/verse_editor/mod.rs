@@ -9,6 +9,7 @@ pub mod lore_ffi;
 pub mod lore_host;
 pub mod lsp;
 pub mod lsp_detect;
+pub mod proton;
 pub mod scan;
 pub mod stdio;
 pub mod urc;

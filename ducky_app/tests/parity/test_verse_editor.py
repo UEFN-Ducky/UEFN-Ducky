@@ -775,10 +775,7 @@ def test_no_workflow_server_is_an_error_in_the_status(workflow, editor):
     assert answers[0] == answers[1] and answers[0][1]["result"]["connected"] is False
 
 
-_NO_WINE = pytest.mark.skipif(
-    sys.platform.startswith("linux"),
-    reason="on Linux lore.exe runs inside UEFN's Wine prefix, which the Rust backend does not look up yet",
-)
+_LINUX = sys.platform.startswith("linux")
 _PAD = chr(0x3164)  # the invisible filler Epic pads display names with
 _LORE = {
     "status": (
@@ -805,6 +802,48 @@ _LORE = {
 }
 
 
+_WIN64 = ("FortniteGame", "Binaries", "Win64")
+_SHIPPING = "UnrealEditorFortnite-Win64-Shipping.exe"
+
+
+def _uefn_home(home: Path, monkeypatch) -> None:
+    """``home`` as ``HOME`` for both backends, so neither reads this PC's Heroic or Steam."""
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+
+
+def _runner(home: Path, name: str) -> Path:
+    """A stand-in ``wine`` / ``proton``: it runs what it is given (after proton's ``run``)."""
+    runner = home / "runners" / name
+    runner.parent.mkdir(parents=True, exist_ok=True)
+    runner.write_text('#!/bin/sh\n[ "$1" = run ] && shift\nexec "$@"\n', encoding="utf-8")
+    runner.chmod(0o755)
+    return runner
+
+
+def _editor(install: Path) -> Path:
+    """UEFN's editor and ``lore.exe`` (empty files) under an install folder."""
+    win64 = install.joinpath(*_WIN64)
+    win64.mkdir(parents=True)
+    for name in (_SHIPPING, "lore.exe"):
+        (win64 / name).write_text("", encoding="utf-8")
+    return win64
+
+
+def _heroic(home: Path, runner: str) -> Path:
+    """A made-up Heroic install of UEFN under ``home`` that ``runner`` (wine or proton) runs.
+    Its ``Win64`` folder."""
+    win64, heroic = _editor(home / "Games" / "Fortnite"), home / ".config" / "heroic"
+    (heroic / "legendaryConfig" / "legendary").mkdir(parents=True)
+    (heroic / "GamesConfig").mkdir()
+    installed = {"Fortnite_Studio": {"install_path": str(home / "Games" / "Fortnite")}}
+    (heroic / "legendaryConfig" / "legendary" / "installed.json").write_text(json.dumps(installed), encoding="utf-8")
+    game = {"wineVersion": {"bin": str(_runner(home, runner)), "type": runner}, "winePrefix": str(home / "Prefixes" / "uefn")}
+    (heroic / "GamesConfig" / "Fortnite_Studio.json").write_text(json.dumps({"Fortnite_Studio": game}), encoding="utf-8")
+    return win64
+
+
 @pytest.fixture
 def revisions(tmp_path, monkeypatch, request):
     """Stand-ins for ``lore.exe`` and ``urc.exe`` as the ones both backends find first (so
@@ -827,6 +866,9 @@ def revisions(tmp_path, monkeypatch, request):
         monkeypatch.setenv(key, str(script.parent / name))
     monkeypatch.setenv("FAKE_CLI_SCRIPT", str(script))
     monkeypatch.setattr(lore_cli, "_me_cache", {})
+    if _LINUX:  # lore.exe runs in UEFN's prefix there: a made-up one whose wine runs it
+        _uefn_home(tmp_path / "home", monkeypatch)
+        _heroic(tmp_path / "home", "wine")
 
     class Revisions:
         rust, python = request.getfixturevalue("rust_store"), request.getfixturevalue("python")
@@ -859,7 +901,6 @@ def revisions(tmp_path, monkeypatch, request):
     return Revisions
 
 
-@_NO_WINE
 def test_lore_tells_an_islands_state_against_remote_main(revisions):
     island, both = revisions.island, revisions.both
     files = ("Content/a.verse", "Content/b.verse", "Content/New/n.uasset", "Content/New/sub/m.uasset", "Content/Developers/PC/x.collection", "Content/a.verse~mine")
@@ -908,7 +949,6 @@ def test_lore_tells_an_islands_state_against_remote_main(revisions):
     assert both("whoami") == {"id": "0197", "name": f"Ann{_PAD}"} and revisions.last == []
 
 
-@_NO_WINE
 def test_what_lore_refuses_is_an_answer_in_its_own_words(revisions, tmp_path):
     from frontend.ui_web.verse_editor.urc import lore_cli
 
@@ -948,6 +988,83 @@ def test_what_lore_refuses_is_an_answer_in_its_own_words(revisions, tmp_path):
     paths = [(plain_folder / name).as_posix() for name in (*texts, "gone.verse")]
     marked = lore_cli.conflict_marked(paths)
     assert revisions.rust.request("/__rs/lore/conflict_marked", {"paths": paths}) == (200, marked) and marked == paths[:1]
+
+
+def _found(pre: Any) -> dict[str, Any]:
+    keys = ("pfx", "runner", "bin", "exe", "extra", "compat", "source")
+    return {key: str(value) if isinstance(value, Path) else value for key, value in ((key, getattr(pre, key)) for key in keys)}
+
+
+def _both_find_and_command(rust: Any, island: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The prefix each backend finds and the ``lore status`` command each builds: the same."""
+    from backend.tools.uefn import proton
+    from frontend.ui_web.verse_editor.urc import lore_cli
+
+    found = _found(proton.find_prefix())
+    assert rust.request("/__rs/lore/proton_find", {}) == (200, found)
+    command, env = lore_cli.lore_wine_command(str(island), ["status"])
+    assert rust.request("/__rs/lore/proton_lore_command", {"root": str(island), "args": ["status"]}) == (200, {"command": command, "env": env})
+    return found, {"command": command, "env": env}
+
+
+_PREFIX_ONLY = pytest.mark.skipif(not _LINUX, reason="UEFN runs in a Wine or Proton prefix on Linux only")
+
+
+@_PREFIX_ONLY
+def test_a_heroic_proton_prefix_runs_lore_with_the_island_as_it_sees_it(tmp_path, monkeypatch, request):
+    home = tmp_path / "home"
+    _uefn_home(home, monkeypatch)
+    monkeypatch.delenv("LORE_CLI_LOCATION", raising=False)
+    win64 = _heroic(home, "proton")
+    (home / ".steam" / "steam").mkdir(parents=True)
+    island = home / "work" / "Isle"
+    found, ran = _both_find_and_command(request.getfixturevalue("rust_store"), island)
+
+    compat = home / "Prefixes" / "uefn"
+    assert found == {"pfx": str(compat / "pfx"), "runner": "proton", "bin": str(home / "runners" / "proton"), "exe": str(win64 / _SHIPPING),
+                     "extra": [], "compat": str(compat), "source": "heroic"}  # fmt: skip
+    assert ran == {
+        "command": [found["bin"], "run", str(win64 / "lore.exe"), "-P", "--repository", "Z:" + str(island).replace("/", "\\"), "status"],
+        "env": {"STEAM_COMPAT_DATA_PATH": str(compat), "STEAM_COMPAT_CLIENT_INSTALL_PATH": str(home / ".steam" / "steam")},
+    }
+
+
+@_PREFIX_ONLY
+def test_a_steam_prefix_with_an_epic_manifest_runs_lore_with_its_newest_proton(tmp_path, monkeypatch, request):
+    home = tmp_path / "home"
+    _uefn_home(home, monkeypatch)
+    monkeypatch.delenv("LORE_CLI_LOCATION", raising=False)
+    steam = home / ".steam" / "steam"
+    pfx = steam / "steamapps" / "compatdata" / "1234" / "pfx"
+    win64 = _editor(pfx / "drive_c" / "Program Files" / "Epic Games" / "Fortnite")
+    for version in ("Proton 9.0", "Proton 8.0"):
+        (steam / "steamapps" / "common" / version).mkdir(parents=True)
+        (steam / "steamapps" / "common" / version / "proton").write_text("", encoding="utf-8")
+    manifests = pfx / "drive_c" / "ProgramData" / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests"
+    manifests.mkdir(parents=True)
+    (manifests / "game.item").write_text(json.dumps({"AppName": "Fortnite", "InstallLocation": "C:\\Fortnite", "LaunchExecutable": "x.exe"}), encoding="utf-8")
+    studio = {"AppName": "Fortnite_Studio", "InstallLocation": "C:\\Program Files\\Epic Games\\Fortnite",
+              "LaunchExecutable": "FortniteGame/Binaries/Win64/" + _SHIPPING, "LaunchCommand": '-epicapp=Fortnite_Studio  "-x y"'}  # fmt: skip
+    (manifests / "studio.item").write_text(json.dumps(studio), encoding="utf-8")
+    island = pfx / "drive_c" / "users" / "steamuser" / "Isle"
+    found, ran = _both_find_and_command(request.getfixturevalue("rust_store"), island)
+
+    proton = str(steam / "steamapps" / "common" / "Proton 9.0" / "proton")
+    assert found == {"pfx": str(pfx), "runner": "proton", "bin": proton, "exe": str(win64 / _SHIPPING),
+                     "extra": ["-epicapp=Fortnite_Studio", '"-x y"'], "compat": str(pfx.parent), "source": "steam"}  # fmt: skip
+    assert ran["command"] == [proton, "run", str(win64 / "lore.exe"), "-P", "--repository", "C:\\users\\steamuser\\Isle", "status"]
+
+
+@_PREFIX_ONLY
+def test_no_prefix_is_the_same_refusal(tmp_path, monkeypatch, request):
+    from backend.tools.uefn import proton
+
+    _uefn_home(tmp_path / "home", monkeypatch)
+    rust = request.getfixturevalue("rust_store")
+    with pytest.raises(RuntimeError) as refused:
+        proton.find_prefix()
+    assert rust.request("/__rs/lore/proton_find", {}) == (200, {"error": str(refused.value)})
+    assert rust.request("/__rs/lore/proton_lore_command", {"root": "/x", "args": ["status"]}) == (200, {"error": str(refused.value)})
 
 
 def test_urc_lists_the_changes_and_asks_for_a_check_in(revisions):
@@ -1046,7 +1163,6 @@ def test_a_lore_changelist_drop_takes_pending_adds_only(revisions, monkeypatch):
 _DEAD_PID = 999_999_999  # no process has it
 
 
-@_NO_WINE
 def test_island_watch_tells_news_from_another_pc_once_and_keeps_the_locks(revisions, monkeypatch):
     """The same rounds on each backend from empty docs: per round the same delay, alerts,
     events, lore calls and ``workspace_state`` docs (without ``pid`` and ``checked_at``)."""

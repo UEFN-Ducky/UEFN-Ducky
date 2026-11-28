@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use tokio::process::Command;
 
+use super::proton;
 use crate::api::project_paths::text;
 use crate::store::pyjson::truthy;
 
@@ -66,11 +67,18 @@ pub async fn urc_program() -> Fields {
     detected("urc.exe", &["URC_CLI_LOCATION", "URC_PATH"]).await
 }
 
-/// `detect_lore_executable`: the Lore program UEFN ships beside `urc.exe`.
-/// ponytail: on Linux, only what `LORE_CLI_LOCATION` names; the one inside UEFN's Wine
-/// or Proton prefix is found once the prefix lookup is in this backend.
+/// `detect_lore_executable`: the Lore program UEFN ships beside `urc.exe`; on Linux, else
+/// the one beside the editor in UEFN's Wine or Proton prefix.
 pub async fn lore_program() -> Fields {
-    detected("lore.exe", &["LORE_CLI_LOCATION"]).await
+    let found = detected("lore.exe", &["LORE_CLI_LOCATION"]).await;
+    if !cfg!(target_os = "linux") || found.get("available").is_some_and(truthy) {
+        return found;
+    }
+    let in_prefix = tokio::task::spawn_blocking(|| proton::find_prefix(&proton::home()).ok().and_then(|pre| proton::prefix_tool(&pre, "lore.exe")));
+    match in_prefix.await.ok().flatten() {
+        Some(exe) => fields(json!({"available": true, "path": text(&exe), "source": "wine_prefix", "error": ""})),
+        None => found,
+    }
 }
 
 /// What a program that ran left behind.
@@ -92,11 +100,11 @@ fn lines(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Run a program in `cwd` without a window and wait for it, `limit` at most (it is
-/// ended then).
-pub(super) async fn run(program: &str, args: &[String], cwd: &str, limit: Duration) -> Result<Ran, Stopped> {
+/// Run a program in `cwd` with `env` added, without a window, and wait for it, `limit`
+/// at most (it is ended then).
+pub(super) async fn run(program: &str, args: &[String], cwd: &str, env: &[(String, String)], limit: Duration) -> Result<Ran, Stopped> {
     let mut command = Command::new(program);
-    command.args(args).current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
+    command.args(args).envs(env.iter().map(|(key, value)| (key, value))).current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     match tokio::time::timeout(limit, command.output()).await {
@@ -110,7 +118,7 @@ pub(super) async fn run(program: &str, args: &[String], cwd: &str, limit: Durati
 /// the OS's (the program or the folder is not there).
 async fn run_urc(program: &str, root: &str, args: &[&str]) -> Result<String, Result<String, String>> {
     let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    match run(program, &args, root, URC_LIMIT).await {
+    match run(program, &args, root, &[], URC_LIMIT).await {
         Err(Stopped::Late) => Err(Ok(format!("urc {} timed out after 120 seconds", args.join(" ")))),
         Err(Stopped::Os(refused)) => Err(Err(refused)),
         Ok(ran) if ran.code != 0 => {

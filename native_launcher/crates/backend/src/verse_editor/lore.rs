@@ -6,9 +6,7 @@
 //! The state is measured against the remote `main` branch, not `lore status`'s "Remote
 //! revision": after an editor save UEFN moves the island to a personal `main-<id>`
 //! branch and pushes its autosave there, so status reads "in sync" while `main` still
-//! lacks the change.
-//! ponytail: on Linux `lore.exe` runs inside UEFN's Wine or Proton prefix, which this
-//! backend does not look up yet: every call answers with that error there.
+//! lacks the change. On Linux `lore.exe` runs inside UEFN's Wine or Proton prefix.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -37,7 +35,6 @@ const SIDE_FILES: [&str; 3] = ["~base", "~mine", "~theirs"];
 const TEXT_EXTS: [&str; 7] = ["verse", "txt", "json", "ini", "uefnproject", "uplugin", "csv"];
 const MARKER_MAX_BYTES: u64 = 512 * 1024;
 const NO_REPO: &str = "not a Lore repository (no .lore folder)";
-const NO_WINE: &str = "lore.exe runs inside UEFN's Wine or Proton prefix, which is not looked up here yet";
 
 static BRANCH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^On branch (\S+) revision (\d+) -> ([0-9a-f]+)").unwrap());
 static FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(Revision|Signature|Merge|Creator)\s*:\s*(.+)$").unwrap());
@@ -281,15 +278,18 @@ pub(super) async fn is_repo(root: &str) -> bool {
 
 /// `lore.exe -P --repository <root> <args>`: what it printed, or why not.
 async fn run_lore(root: &str, args: &[&str], limit: f64) -> Result<String, String> {
-    if cfg!(target_os = "linux") {
-        return Err(NO_WINE.into());
-    }
-    let found = urc::lore_program().await;
-    let Some(program) = found.get("path").and_then(Value::as_str).filter(|_| found.get("available").is_some_and(truthy)) else {
-        return Err(found.get("error").and_then(Value::as_str).filter(|error| !error.is_empty()).unwrap_or("lore.exe not found").to_string());
+    let (mut full, env) = if cfg!(target_os = "linux") {
+        let (island, asked): (String, Vec<String>) = (root.into(), args.iter().map(|arg| arg.to_string()).collect());
+        blocking(move || super::proton::lore_command(&island, &asked.iter().map(String::as_str).collect::<Vec<_>>())).await??
+    } else {
+        let found = urc::lore_program().await;
+        let Some(program) = found.get("path").and_then(Value::as_str).filter(|_| found.get("available").is_some_and(truthy)) else {
+            return Err(found.get("error").and_then(Value::as_str).filter(|error| !error.is_empty()).unwrap_or("lore.exe not found").to_string());
+        };
+        ([program, "-P", "--repository", root].iter().chain(args).map(|arg| arg.to_string()).collect(), vec![])
     };
-    let full: Vec<String> = ["-P", "--repository", root].iter().chain(args).map(|arg| arg.to_string()).collect();
-    match urc::run(program, &full, root, Duration::from_secs_f64(limit)).await {
+    let program = full.remove(0);
+    match urc::run(&program, &full, root, &env, Duration::from_secs_f64(limit)).await {
         Err(Stopped::Late) => Err(format!("lore {} timed out after {limit}s", args[0])),
         Err(Stopped::Os(refused)) => Err(format!("lore {} failed: {refused}", args[0])),
         Ok(ran) if ran.code != 0 || ran.out.trim_start().starts_with("[Error]") => {
@@ -617,6 +617,10 @@ pub async fn probe(what: &str, body: &Value) -> Value {
     if let Some(call) = what.strip_prefix("host_") {
         let (call, body) = (call.to_string(), body.clone());
         return blocking(move || super::lore_host::probe(&call, &body)).await.unwrap_or_default();
+    }
+    if let Some(call) = what.strip_prefix("proton_") {
+        let (call, body) = (call.to_string(), body.clone());
+        return blocking(move || super::proton::probe(&call, &body)).await.unwrap_or_default();
     }
     let root = body["root"].as_str().unwrap_or_default();
     let limit = |usual: f64| body["timeout"].as_f64().unwrap_or(usual);
