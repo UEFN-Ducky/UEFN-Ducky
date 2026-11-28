@@ -5,11 +5,11 @@
 //! which chats run a turn and what waits for them, `questions` the ask_user cards that
 //! outlive a restart, `push` what the panel is sent for each event.
 //!
-//! ponytail: the per-chat runner switch (setting `agent_runner`, default "python") is read
-//! by the launcher once the turn methods route here; until then no panel method runs a
-//! turn in Rust, and Python's runner answers every chat.
+//! The runner switch is the setting `agent_runner` (default "python"): at "rust" a chat's
+//! turn started here (`agents::chat_turn`) runs in `chat`, else in Python's runner.
 
 pub mod agents;
+pub mod chat;
 pub mod context;
 pub mod evidence;
 pub mod format;
@@ -52,11 +52,21 @@ pub fn routes(api: Arc<Api>) -> Router {
         return Router::new();
     }
     let probe = |Path(what): Path<String>, Json(body): Json<Value>| async move { Json(probe(&what, &body).await) };
+    let chats = {
+        let api = Arc::clone(&api);
+        move |Json(body): Json<Value>| {
+            let api = Arc::clone(&api);
+            async move { Json(chat::probe(api, &body).await) }
+        }
+    };
     let asks = move |Path(what): Path<String>, Json(body): Json<Value>| {
         let api = Arc::clone(&api);
         async move { Json(question_probe(&api, &what, body).await) }
     };
-    Router::new().route("/__rs/agent/turn/{what}", post(probe)).route("/__rs/agent/turn/questions/{what}", post(asks))
+    Router::new()
+        .route("/__rs/agent/turn/{what}", post(probe))
+        .route("/__rs/agent/turn/questions/{what}", post(asks))
+        .route("/__rs/agent/turn/chat/rust_turn", post(chats))
 }
 
 /// The questions probe: `ask`, `respond`, `list`, `pending`, `drop`, and `restart` (forget

@@ -220,15 +220,19 @@ pub fn run_request(conv_id: &str, text: &str, mode: &str, parent: &str) -> Value
     })
 }
 
-/// The chat's own runner, for [`start_message`]: the panel's send (`/__panel_run`) runs the
-/// first message on the chat's saved profile, provider and model, and this run lasts as long
-/// as that turn. A Stop of this run stops that turn (`cancel_agent`).
-/// ponytail: the turn itself still runs in Python's runner; when the `agent_runner` switch
-/// routes chats here, this closure builds `run_turn` from the chat instead, same signature.
+/// The chat's own runner, for [`start_message`]. With the setting `agent_runner` at "rust"
+/// the turn runs here ([`super::chat::live_turn`]) and a Stop is this run's cancel. Else the
+/// panel's send (`/__panel_run`) runs the first message on the chat's saved profile, provider
+/// and model, this run lasts as long as that turn, and a Stop stops it (`cancel_agent`).
 pub fn chat_turn(conv_id: &str, parent: &str, mode: &str) -> impl FnOnce(String, Cancel) -> super::run::BoxFuture<'static, ()> + Send + 'static {
     let (conv_id, parent, mode) = (conv_id.to_string(), parent.to_string(), mode.to_string());
     move |text: String, cancel: Cancel| -> super::run::BoxFuture<'static, ()> {
         Box::pin(async move {
+            if let Some(api) = crate::bridge::island_host::app() {
+                if super::chat::rust_runs_chats(api).await {
+                    return super::chat::live_turn(std::sync::Arc::clone(api), &conv_id, &mode, &text, cancel).await;
+                }
+            }
             let base = panel_base();
             let client = reqwest::Client::new();
             let body = run_request(&conv_id, &text, &mode, &parent).to_string();
