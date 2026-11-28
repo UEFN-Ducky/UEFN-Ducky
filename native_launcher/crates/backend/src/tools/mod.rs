@@ -54,6 +54,10 @@ pub fn table() -> HashMap<&'static str, Run> {
         ("changeset_list", |args, who| Box::pin(core::changesets::changeset_list(args, who))),
         ("changeset_contents", |args, who| Box::pin(core::changesets::changeset_contents(args, who))),
         ("changeset_archive", |args, who| Box::pin(core::changesets::changeset_archive(args, who))),
+        ("uefn_editor_python_hints", |args, who| Box::pin(core::hints::uefn_editor_python_hints(args, who))),
+        ("ping", |args, who| Box::pin(core::listener::ping(args, who))),
+        ("get_log", |args, who| Box::pin(core::listener::get_log(args, who))),
+        ("get_editor_log", |args, who| Box::pin(core::listener::get_editor_log(args, who))),
     ])
 }
 

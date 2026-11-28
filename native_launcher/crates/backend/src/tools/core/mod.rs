@@ -7,6 +7,8 @@
 pub mod changesets;
 pub mod edit;
 pub mod git;
+pub mod hints;
+pub mod listener;
 pub mod listing;
 pub mod read;
 pub mod search;
