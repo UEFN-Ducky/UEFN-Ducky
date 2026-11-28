@@ -191,6 +191,20 @@ pub async fn probe(what: &str, body: &Value) -> Value {
             let sections = context::split_sections(&text(&body["markdown"]), "", "", "Preamble");
             json!({"rows": rows, "sections": sections, "last_user": context::last_user_message(&messages)})
         }
+        "meter" => {
+            let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+            let omits: Vec<Value> = list(&body["omits"])
+                .iter()
+                .map(|stored| {
+                    let omit = context::context_omit_set(stored);
+                    let rows: Vec<bool> = list(&body["ids"]).iter().map(|id| context::breakdown_item_omitted(&text(id), &omit)).collect();
+                    json!({"omit": omit, "rows": rows})
+                })
+                .collect();
+            let cache: Vec<Value> = list(&body["cache"]).iter().map(|c| json!(context::cache_mode(c[0] == true, &text(&c[1]), c[2] == true))).collect();
+            let keep: Vec<i64> = list(&body["keep"]).iter().map(context::keep_last_messages).collect();
+            json!({"omits": omits, "cache": cache, "keep": keep})
+        }
         "toolsets" => {
             let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
             let set = |v: &Value| list(v).iter().map(text).collect::<std::collections::BTreeSet<String>>();

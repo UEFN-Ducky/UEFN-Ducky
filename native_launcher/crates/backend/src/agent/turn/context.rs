@@ -3,6 +3,7 @@
 //!
 //! Tokens are counted with `tiktoken-rs`, the same BPE ranks as Python's `tiktoken`.
 
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use serde_json::{json, Map, Value};
@@ -220,6 +221,66 @@ pub fn breakdown_used_tokens(item: &Value) -> i64 {
     let key = if item.get("gated").is_some_and(truthy) { "active_tokens" } else { "tokens" };
     item[key].as_i64().unwrap_or(0)
 }
+
+const CONTEXT_OMIT_IDS: &[&str] = &["system", "personality", "tools", "rules", "skill", "mcp", "tool_index"];
+
+pub fn mcp_tools_omitted(omit: &BTreeSet<String>) -> bool {
+    ["mcp_tools", "tools", "mcp"].iter().any(|id| omit.contains(*id))
+}
+
+/// The chat's stored `context_omit`, normalized: tools/mcp fold into `mcp_tools`,
+/// and dropping the tools also drops the tool index.
+pub fn context_omit_set(stored: &Value) -> BTreeSet<String> {
+    let stored: BTreeSet<String> = stored
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|x| CONTEXT_OMIT_IDS.contains(x) || *x == "mcp_tools")
+        .map(str::to_string)
+        .collect();
+    let mut omit: BTreeSet<String> = stored.iter().filter(|x| *x != "tools" && *x != "mcp").cloned().collect();
+    if mcp_tools_omitted(&stored) {
+        omit.extend(["mcp_tools".to_string(), "tool_index".to_string()]);
+    }
+    if stored.contains("tool_index") {
+        omit.insert("tool_index".into());
+    }
+    omit
+}
+
+pub fn breakdown_item_omitted(id: &str, omit: &BTreeSet<String>) -> bool {
+    if id == "mcp_tools" { mcp_tools_omitted(omit) } else { omit.contains(id) }
+}
+
+/// How the frozen prefix is cached: `registered` is the gateway's `cache_mode`,
+/// `markers_on` whether that gateway's promptCaching marker pref is on.
+pub fn cache_mode(freeze_prompt_prefix: bool, registered: &str, markers_on: bool) -> Option<&'static str> {
+    if !freeze_prompt_prefix {
+        return None;
+    }
+    match registered.trim().to_lowercase().as_str() {
+        "local" => Some("local"),
+        "implicit" => Some("implicit"),
+        "cached" if markers_on => Some("cached"),
+        _ => None,
+    }
+}
+
+/// Messages the meter keeps after a trim (`memory_keep_last_messages`, 1..=100, default 20).
+pub fn keep_last_messages(setting: &Value) -> i64 {
+    if !truthy(setting) {
+        return 20;
+    }
+    let n = match setting {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+        Value::String(s) => s.trim().parse().ok(),
+        Value::Bool(b) => Some(i64::from(*b)),
+        _ => None,
+    };
+    n.map_or(20, |n| n.clamp(1, 100))
+}
+
 
 #[cfg(test)]
 mod tests {
