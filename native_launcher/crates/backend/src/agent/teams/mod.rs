@@ -10,6 +10,7 @@ pub mod keep;
 pub mod orchestrator;
 pub mod seats;
 pub mod swarm;
+pub mod swarm_create;
 pub mod tools;
 
 use std::collections::HashMap;
@@ -54,7 +55,9 @@ pub fn routes(api: Arc<Api>) -> Router {
     let tool = |axum::Json(body): axum::Json<Value>| async move {
         let name = pystr(&body["name"]);
         let args = if body["args"].is_object() { body["args"].clone() } else { json!({}) };
-        axum::Json(match tools::tools().get(name.as_str()) {
+        let mut table = tools::tools();
+        table.extend(tools::staged());
+        axum::Json(match table.get(name.as_str()) {
             Some(run) => run(args, body.get("identity").cloned().unwrap_or(json!({}))).await,
             None => json!({"error": format!("{name} is not a Rust team tool")}),
         })

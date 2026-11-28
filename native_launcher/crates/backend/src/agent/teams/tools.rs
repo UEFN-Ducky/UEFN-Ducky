@@ -10,7 +10,8 @@
 //! `ducky_recycle_member`, `ducky_finish_team`.
 //!
 //! Still Python's (each a Hand-off):
-//! - `ducky_swarm_create`: being ported (R5.5g).
+//! - `ducky_swarm_create`: `from_plan` is ported ([`staged`]); goal and jobs are being
+//!   ported (R5.5g6).
 //! - `ducky_task_handoff`: Hand-off: tasks — the epic task store's `build_handoff_prompt`.
 
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use super::swarm_create::swarm_create;
 use super::{broker, groups, orchestrator, seats, send, Fields};
 use crate::agent::plans::store::load_plan;
 use crate::agent::plans::team::{chat, team_plan_for};
@@ -41,9 +43,9 @@ when its current turn ends. To stop one, use ducky_agent_stop. Then end your tur
 
 const MAX_MESSAGE_CHARS: usize = 8000;
 
-type Out = Result<Value, String>;
+pub(super) type Out = Result<Value, String>;
 
-fn app() -> Result<Arc<Api>, String> {
+pub(super) fn app() -> Result<Arc<Api>, String> {
     island_host::app().cloned().ok_or_else(|| "Ducky's window is not in this process.".to_string())
 }
 
@@ -92,6 +94,12 @@ pub fn tools() -> HashMap<&'static str, Run> {
     ])
 }
 
+/// Ported tools the parity probe reaches, not yet `tools()`: `ducky_swarm_create` answers
+/// `from_plan` only until its goal-and-jobs half is here (R5.5g6).
+pub fn staged() -> HashMap<&'static str, Run> {
+    HashMap::from([tool!("ducky_swarm_create", swarm_create)])
+}
+
 fn fields<const N: usize>(pairs: [(&str, Value); N]) -> Fields {
     pairs.into_iter().map(|(name, value)| (name.to_string(), value)).collect()
 }
@@ -110,7 +118,7 @@ fn ok(method: &str, res: Value) -> Out {
 }
 
 /// The calling chat (`run_identity.resolve_context().conv_id`); "" = the person.
-fn caller(who: &Value) -> String {
+pub(super) fn caller(who: &Value) -> String {
     arg_str(who, "conv_id").trim().to_string()
 }
 
@@ -260,7 +268,7 @@ async fn agent_inbox(args: &Value, who: &Value) -> Out {
 // --------------------------------------------------------------------------- groups
 
 /// A stored text field, trimmed ("" for none).
-fn field(v: &Value, name: &str) -> String {
+pub(super) fn field(v: &Value, name: &str) -> String {
     v.get(name).and_then(Value::as_str).unwrap_or_default().trim().to_string()
 }
 
@@ -273,7 +281,7 @@ async fn folder_rows(api: &Arc<Api>) -> Result<Vec<Value>, String> {
 }
 
 /// Save a chat's document (`save_conversation`); `appended` writes `messages[from..]` too.
-async fn save_doc(api: &Api, doc: Value, appended: Option<(Vec<Value>, i64)>) -> Result<(), String> {
+pub(super) async fn save_doc(api: &Api, doc: Value, appended: Option<(Vec<Value>, i64)>) -> Result<(), String> {
     let repo = api.repos.chats().await.map_err(err)?;
     let who = api.repos.who().await.map_err(err)?;
     let project_id = repo.conv_project_id(who.id.clone(), field(&doc, "id")).await.map_err(err)?.unwrap_or_else(|| "_no_project".into());
@@ -500,7 +508,7 @@ async fn store_context_limit(api: &Api, conv_id: &str, value: &str) -> Result<()
 
 /// `_resolve_ducky_profile`: by profile id, else by its unique case-insensitive name.
 /// Duplicate names are refused: never guess which of two same-named duckies.
-async fn resolve_ducky_profile(api: &Api, ducky: &str) -> Result<Option<Value>, String> {
+pub(super) async fn resolve_ducky_profile(api: &Api, ducky: &str) -> Result<Option<Value>, String> {
     let key = ducky.trim();
     if key.is_empty() {
         return Ok(None);
@@ -697,7 +705,7 @@ ducky_create_plan, one sub plan per member assigned to its chat id (seat members
 ducky_group_invite): assigning a sub plan starts its member.";
 
 /// `_project_root()`: the open island.
-async fn project_root(api: &Api) -> String {
+pub(super) async fn project_root(api: &Api) -> String {
     crate::api::settings::load(api).await.map(|st| pystr(st.get("uefn_project_root")).trim().to_string()).unwrap_or_default()
 }
 

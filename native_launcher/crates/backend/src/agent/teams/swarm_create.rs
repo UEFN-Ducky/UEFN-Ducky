@@ -1,0 +1,1067 @@
+//! `ducky_swarm_create` (`tools/panel/ducky_swarm.py`, `swarm_build.py`, `swarm_preview.py`):
+//! the lead's own plan seated as a swarm (`from_plan`): its preview card, the card's edits on
+//! the plan itself, the Files overlaps a build refuses, and the build (all seats or none: a
+//! failed create archives what it made), with the reply an agent can read.
+//!
+//! The build goes over the team and plan tools, as Python's over `_loads(tool(...))`.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::{Arc, LazyLock};
+
+use regex::{NoExpand, Regex};
+use serde_json::{json, Map, Value};
+
+use super::swarm::{self, walk_groups, walk_seats};
+use super::tools::{app, caller, field, project_root, resolve_ducky_profile, save_doc, Out};
+use crate::agent::plans::store::load_plan;
+use crate::agent::plans::team::chat;
+use crate::agent::turn::agents;
+use crate::api::Api;
+use crate::files::lanes::{self, Env};
+use crate::store::pyjson::{pystr, repr, truthy};
+use crate::tools::core::arg_bool;
+
+const REPLY_MAX_CHARS: usize = 8_000;
+const MAX_OVERLAPS_SHOWN: usize = 30;
+const ARCHIVE: &str = "archive";
+const PLAN_EDIT_SHAPES: &str = "{seat, profile?, paths?, model?} (seat = section title or id), {seat, rename_step|drop_step, to?}, \
+{seat, to_group}, {rename, to}, {mute|unmute: group}";
+
+/// `str(x or "")`.
+fn s(v: &Value) -> String {
+    if truthy(v) { pystr(v) } else { String::new() }
+}
+
+fn list(v: &Value) -> Vec<Value> {
+    v.as_array().cloned().unwrap_or_default()
+}
+
+/// One tool as `_loads` reads it: its JSON, Err with its error when it raised or said ok=false.
+async fn call(name: &str, args: Value, who: &Value) -> Out {
+    let Some(called) = crate::tools::run(name, &args, who) else { return Err(format!("{name} is not a Rust tool")) };
+    let res = called.await;
+    let text = pystr(&res["content"][0]["text"]);
+    if truthy(&res["isError"]) {
+        let prefix = format!("Error executing tool {name}: ");
+        return Err(text.strip_prefix(&prefix).unwrap_or(&text).to_string());
+    }
+    let data: Value = serde_json::from_str(&text).map_err(|_| text.clone())?;
+    if data.get("ok") == Some(&json!(false)) {
+        return Err(s(&data["error"]));
+    }
+    Ok(data)
+}
+
+// --------------------------------------------------------------------------- Files lines
+
+static FILES_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^\s*\**files\**\s*:\**\s*(.+)$").expect("files"));
+static PARENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^)]*\)").expect("parens"));
+static TICKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`]+)`").expect("ticks"));
+static SEPARATORS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r",|;|\band\b").expect("separators"));
+static PATH_LIKE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[/\\*]|\.[A-Za-z][A-Za-z0-9]{0,4}$").expect("path like"));
+static ABSOLUTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[A-Za-z]:)?/").expect("absolute"));
+static HANDS_OVER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^\s*\**hands over\**\s*:\**\s*(.+?)\s*(?:→|->)\s*(.+?)\s*$").expect("hands over"));
+static REPO_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?Repo(?:\*\*)?\s*:(?:\*\*)?\s*(.+)$").expect("repo"));
+static NOT_SLUG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9]+").expect("slug"));
+
+/// `files_in`: the paths on a body's Files line, its backticked names (notes in parentheses
+/// skipped), else its comma-separated words.
+fn files_in(body: &str) -> Vec<String> {
+    let Some(found) = FILES_LINE.captures(body) else { return Vec::new() };
+    let text = PARENS.replace_all(&found[1], "").to_string();
+    let ticks: Vec<String> = TICKS.captures_iter(&text).map(|c| c[1].trim().to_string()).collect();
+    let items = if ticks.is_empty() { SEPARATORS.split(&text).map(|p| p.trim_matches([' ', '.']).to_string()).collect() } else { ticks };
+    items.into_iter().filter(|p| !p.is_empty()).collect()
+}
+
+fn norm(path: &str) -> String {
+    let p = path.trim().trim_matches('`').replace('\\', "/");
+    p.strip_prefix("./").map(str::to_string).unwrap_or(p)
+}
+
+/// `resolve_path`: a short path made the one repo path ending with it; several or none keep
+/// it as written, with a warning. Full paths, and all of them with no repo list, stay.
+fn resolve_path(path: &str, repo_files: Option<&[String]>) -> (String, String) {
+    let p = norm(path);
+    let Some(files) = repo_files else { return (p, String::new()) };
+    if p.is_empty() || ABSOLUTE.is_match(&p) {
+        return (p, String::new());
+    }
+    let mut literal = match p.find('*') {
+        Some(at) if !p[..at].ends_with('/') => p[..at].rfind('/').map(|i| p[..=i].to_string()).unwrap_or_default(),
+        Some(at) => p[..at].to_string(),
+        None => p.clone(),
+    };
+    literal = literal.trim_end_matches('/').to_string();
+    if literal.is_empty() {
+        return (p, String::new());
+    }
+    let rest = p[literal.len()..].to_string();
+    let under = format!("{literal}/");
+    if files.iter().any(|f| *f == literal || f.starts_with(&under)) {
+        return (p, String::new());
+    }
+    let (tail, inner) = (format!("/{literal}"), format!("/{literal}/"));
+    let mut found = BTreeSet::new();
+    for f in files {
+        if f.ends_with(&tail) {
+            found.insert(f.clone());
+        }
+        let mut from = 0;
+        while let Some(i) = f[from..].find(&inner) {
+            let at = from + i;
+            found.insert(f[..at + 1 + literal.len()].to_string());
+            from = at + 1;
+        }
+    }
+    if found.len() == 1 {
+        return (format!("{}{rest}", found.into_iter().next().unwrap_or_default()), String::new());
+    }
+    let why = if found.is_empty() { "no repo file ends with it".to_string() } else { format!("{} repo paths end with it", found.len()) };
+    let warning = format!("{p}: {why}; kept as written");
+    (p, warning)
+}
+
+/// `section_files`: the section's Files line, then its steps', in order, once each.
+fn section_files(body: &str, step_bodies: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for text in std::iter::once(body).chain(step_bodies.iter().map(String::as_str)) {
+        for raw in files_in(text) {
+            let p = norm(&raw);
+            if !p.is_empty() && PATH_LIKE.is_match(&p) && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+// --------------------------------------------------------------------------- the plan's seats
+
+fn kids(n: &Value) -> Vec<&Value> {
+    n["children"].as_array().into_iter().flatten().filter(|c| c.is_object()).collect()
+}
+
+fn leaf_ids(n: &Value) -> Vec<String> {
+    let k = kids(n);
+    if k.is_empty() { vec![s(&n["id"])] } else { k.into_iter().flat_map(leaf_ids).collect() }
+}
+
+fn ids(raw: &Value) -> Vec<String> {
+    raw.as_array().into_iter().flatten().map(pystr).filter(|a| !a.trim().is_empty()).collect()
+}
+
+/// `plan_seats`: the graph seats of a real plan and {section id: its step ids}; a group
+/// section's `after` holds for every seat inside it.
+fn plan_seats(plan: &Value) -> (Vec<Value>, HashMap<String, Vec<String>>) {
+    fn walk(nodes: &[&Value], inherited: &[String], seats: &mut Vec<Value>, expand: &mut HashMap<String, Vec<String>>) {
+        for n in nodes {
+            let children = kids(n);
+            if children.is_empty() {
+                continue;
+            }
+            let nid = s(&n["id"]);
+            expand.insert(nid.clone(), leaf_ids(n));
+            let after: Vec<String> = inherited.iter().cloned().chain(ids(&n["after"])).collect();
+            if children.iter().any(|k| !kids(k).is_empty()) {
+                walk(&children, &after, seats, expand);
+                continue;
+            }
+            let body = s(&n["body_markdown"]);
+            let name = Some(s(&n["content"])).filter(|c| !c.is_empty()).unwrap_or_else(|| nid.clone());
+            let steps: Vec<Value> = children.iter().map(|k| json!({"id": s(&k["id"]), "content": s(&k["content"]), "body": s(&k["body_markdown"]), "after": ids(&k["after"])})).collect();
+            seats.push(json!({"name": name, "id": nid, "lane": files_in(&body), "body": body, "after": after, "steps": steps}));
+        }
+    }
+    let (mut seats, mut expand) = (Vec::new(), HashMap::new());
+    let top: Vec<&Value> = plan["nodes"].as_array().into_iter().flatten().filter(|n| n.is_object()).collect();
+    walk(&top, &[], &mut seats, &mut expand);
+    (seats, expand)
+}
+
+/// `seat_lanes`: each plan seat's `section_files`, resolved against the repo's files.
+fn seat_lanes(plan: &Value, repo_files: Option<&[String]>) -> Vec<Value> {
+    plan_seats(plan)
+        .0
+        .iter()
+        .map(|seat| {
+            let bodies: Vec<String> = list(&seat["steps"]).iter().map(|st| s(&st["body"])).collect();
+            let (mut lane, mut warnings) = (Vec::<String>::new(), Vec::<String>::new());
+            for p in section_files(&s(&seat["body"]), &bodies) {
+                let (q, w) = resolve_path(&p, repo_files);
+                if !lane.contains(&q) {
+                    lane.push(q);
+                }
+                if !w.is_empty() {
+                    warnings.push(w);
+                }
+            }
+            json!({"name": seat["name"], "id": seat["id"], "lane": lane, "warnings": warnings})
+        })
+        .collect()
+}
+
+/// `step_deps`: {step id: the step ids it waits for}, from step and seat `after` refs.
+fn step_deps(seats: &[Value], expand: &HashMap<String, Vec<String>>) -> HashMap<String, Vec<String>> {
+    let mut refs = expand.clone();
+    for seat in seats {
+        let own: Vec<String> = list(&seat["steps"]).iter().map(|st| s(&st["id"])).collect();
+        refs.insert(s(&seat["id"]), own.clone());
+        refs.extend(own.into_iter().map(|i| (i.clone(), vec![i])));
+    }
+    let mut deps = HashMap::new();
+    for seat in seats {
+        let steps = list(&seat["steps"]);
+        let own: HashSet<String> = steps.iter().map(|st| s(&st["id"])).collect();
+        let seat_wide: Vec<String> = ids(&seat["after"]).iter().flat_map(|r| refs.get(r).cloned().unwrap_or_default()).filter(|d| !own.contains(d)).collect();
+        for st in &steps {
+            let me = s(&st["id"]);
+            let mine = ids(&st["after"]).iter().flat_map(|r| refs.get(r).cloned().unwrap_or_default()).filter(|d| *d != me).collect::<Vec<_>>();
+            let mut seen = HashSet::new();
+            let all: Vec<String> = seat_wide.iter().cloned().chain(mine).filter(|d| seen.insert(d.clone())).collect();
+            deps.insert(me, all);
+        }
+    }
+    deps
+}
+
+/// `_ancestors`: {step id: every step it waits for, directly or through others}.
+fn ancestors(deps: &HashMap<String, Vec<String>>) -> HashMap<String, HashSet<String>> {
+    fn up(sid: &str, seen: &HashSet<String>, deps: &HashMap<String, Vec<String>>, memo: &mut HashMap<String, HashSet<String>>) -> HashSet<String> {
+        if let Some(known) = memo.get(sid) {
+            return known.clone();
+        }
+        let mut got = HashSet::new();
+        for d in deps.get(sid).into_iter().flatten().filter(|d| !seen.contains(*d)) {
+            let mut further = seen.clone();
+            further.insert(d.clone());
+            got.insert(d.clone());
+            got.extend(up(d, &further, deps, memo));
+        }
+        memo.insert(sid.to_string(), got.clone());
+        got
+    }
+    let mut memo = HashMap::new();
+    deps.keys().map(|sid| (sid.clone(), up(sid, &HashSet::from([sid.clone()]), deps, &mut memo))).collect()
+}
+
+/// `_covers`: a lane or Files entry names `path`: the same, a glob over it, or its file name.
+fn covers(env: &Env, pattern: &str, path: &str) -> bool {
+    pattern == path || lanes::matches(env, pattern, path) || path.ends_with(&format!("/{pattern}")) || pattern.ends_with(&format!("/{path}"))
+}
+
+/// `_shared_files` with no repo list: the narrower of each two overlapping entries.
+fn shared_files(env: &Env, a: &[String], b: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in a {
+        for q in b {
+            let hit = if covers(env, p, q) { q } else if covers(env, q, p) { p } else { continue };
+            if !out.contains(hit) {
+                out.push(hit.clone());
+            }
+        }
+    }
+    out
+}
+
+/// `_handed_over`: `giver` declares `Hands over: <paths> → <taker>` for `file`, and every
+/// taker step waits for the giver's last step.
+fn handed_over(env: &Env, giver: &Value, taker: &Value, file: &str, anc: &HashMap<String, HashSet<String>>) -> bool {
+    let (given, taken) = (list(&giver["steps"]), list(&taker["steps"]));
+    let Some(last) = given.last().map(|st| s(&st["id"])) else { return false };
+    if taken.is_empty() || !taken.iter().all(|st| anc.get(&s(&st["id"])).is_some_and(|a| a.contains(&last))) {
+        return false;
+    }
+    let body = s(&giver["body"]);
+    HANDS_OVER.captures_iter(&body).any(|c| {
+        let to = c[2].trim_matches([' ', '`', '*', '.']);
+        (to == s(&taker["name"]) || to == s(&taker["id"])) && files_in(&format!("Files: {}", &c[1])).iter().any(|p| covers(env, p, file))
+    })
+}
+
+/// `plan_overlaps`: [{a, b, path}] for each path two sections' lanes both hold, unless it is
+/// a declared hand-over.
+fn plan_overlaps(env: &Env, plan: &Value, repo_files: Option<&[String]>) -> Vec<Value> {
+    let (mut seats, expand) = plan_seats(plan);
+    let resolved: HashMap<String, Value> = seat_lanes(plan, repo_files).into_iter().map(|x| (s(&x["id"]), x["lane"].clone())).collect();
+    for seat in &mut seats {
+        if let Some(lane) = resolved.get(&s(&seat["id"])) {
+            seat["lane"] = lane.clone();
+        }
+    }
+    let anc = ancestors(&step_deps(&seats, &expand));
+    let mut out = Vec::new();
+    for (i, a) in seats.iter().enumerate() {
+        for b in &seats[i + 1..] {
+            let lane = |x: &Value| list(&x["lane"]).iter().map(pystr).collect::<Vec<_>>();
+            for f in shared_files(env, &lane(a), &lane(b)) {
+                if !(handed_over(env, a, b, &f, &anc) || handed_over(env, b, a, &f, &anc)) {
+                    out.push(json!({"a": a["name"], "b": b["name"], "path": f}));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `plan_repo`: the repo a plan's relative Files mean, its `Repo:` line inside one of the
+/// person's projects; "" when it names none.
+fn plan_repo(plan: &Value, roots: &[String]) -> String {
+    let mut texts: Vec<String> = ["overview", "body_markdown", "description"].iter().map(|k| s(&plan[*k])).collect();
+    fn walk(nodes: &Value, out: &mut Vec<String>) {
+        for n in nodes.as_array().into_iter().flatten().filter(|n| n.is_object()) {
+            out.push(s(&n["body_markdown"]));
+            walk(&n["children"], out);
+        }
+    }
+    walk(&plan["nodes"], &mut texts);
+    let mut known: Vec<String> = roots.iter().filter(|r| !r.is_empty()).map(|r| r.replace('\\', "/").trim_end_matches('/').to_string()).collect();
+    known.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    for text in &texts {
+        for found in REPO_LINE.captures_iter(text) {
+            let line = &found[1];
+            for raw in TICKS.captures_iter(line).map(|c| c[1].to_string()).chain([line.to_string()]) {
+                let p = raw.trim().trim_matches(['`', '*', '.', ' ']).replace('\\', "/").trim_end_matches('/').to_string();
+                if p.is_empty() {
+                    continue;
+                }
+                let low = p.to_lowercase();
+                if let Some(r) = known.iter().find(|r| low == r.to_lowercase() || low.starts_with(&format!("{}/", r.to_lowercase()))) {
+                    return format!("{r}{}", &p[r.len()..]);
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// `repo_file_list`: the repo's `git ls-files`; None when it is no git checkout.
+async fn repo_file_list(repo: &str) -> Option<Vec<String>> {
+    if repo.is_empty() || !tokio::fs::metadata(repo).await.is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let mut command = tokio::process::Command::new("git");
+    command.args(["-C", repo, "ls-files"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), command.output()).await.ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
+/// `worktree_lanes`: seats that work in their own sandbox worktree, an unrestricted lane and
+/// `files_hint` = their sections' resolved Files. The path warnings, each named by its seat.
+fn worktree_lanes(tree: &mut [Value], plan: &Value, repo_files: Option<&[String]>) -> Vec<String> {
+    let by_id: HashMap<String, Value> = seat_lanes(plan, repo_files).into_iter().map(|x| (s(&x["id"]), x)).collect();
+    let mut warnings = Vec::new();
+    swarm::walk_seats_mut(tree, &mut |seat| {
+        let Some(hit) = by_id.get(&s(&seat["sub_plan"]["id"])) else { return };
+        seat["files_hint"] = hit["lane"].clone();
+        seat["paths"] = json!([]);
+        warnings.extend(list(&hit["warnings"]).iter().map(|w| format!("{}: {}", s(&seat["name"]), pystr(w))));
+    });
+    warnings
+}
+
+// --------------------------------------------------------------------------- the card
+
+/// `plan_preview`: the plan as it is, one seat per section of steps, one group per section of
+/// sections, nothing added.
+fn plan_preview(plan: &Value) -> Value {
+    let tree = swarm::seats_from_plan(plan);
+    let seats: Vec<Value> = walk_seats(&tree).into_iter().cloned().collect();
+    let muted: Vec<Value> = walk_groups(&tree).into_iter().filter(|g| truthy(&g["muted"])).map(|g| g["group"].clone()).collect();
+    let lanes: Map<String, Value> = seats.iter().map(|x| (s(&x["name"]), x["paths"].clone())).collect();
+    let sections: Vec<Value> = seats.iter().map(|x| json!({"seat": x["name"], "id": x["sub_plan"]["id"], "title": x["sub_plan"]["title"], "steps": x["sub_plan"]["steps"]})).collect();
+    let title = s(&plan["title"]);
+    json!({
+        "goal": Some(title.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Swarm".into()),
+        "from_plan": true, "plan_id": s(&plan["id"]), "agents": seats.len(), "tree": tree, "muted": muted, "lanes": lanes,
+        "plan": {"title": title, "sections": sections},
+    })
+}
+
+/// `_flat_seats`: the card's seat list, each seat with its nearest group's name.
+fn flat_seats(nodes: &[Value], group: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for node in nodes {
+        if node.get("group").is_some() {
+            let name = s(&node["group"]);
+            out.extend(flat_seats(&list(&node["seats"]), &name));
+            out.extend(flat_seats(&list(&node["groups"]), &name));
+            continue;
+        }
+        let granted: Vec<Value> = node["permissions"].as_object().into_iter().flatten().filter(|(_, v)| truthy(v)).map(|(k, _)| json!(k)).collect();
+        let lane = [&node["paths"], &node["files_hint"]].into_iter().find(|l| truthy(l)).cloned().unwrap_or(json!([]));
+        let mut flags = if truthy(&lane) { Vec::new() } else { vec![json!("no_lane")] };
+        flags.extend(granted);
+        out.push(json!({"name": node["name"], "group": group, "profile": node["profile"], "model": node["model"], "lane": lane, "steps": node["sub_plan"]["total"], "flags": flags}));
+    }
+    out
+}
+
+/// `card`: the `ui: swarm_builder` fields for a preview.
+fn card(status: &str, preview: &Value) -> Value {
+    let mut public = preview.clone();
+    if let Some(p) = public.as_object_mut() {
+        p.shift_remove("jobs");
+    }
+    let seats = flat_seats(&list(&public["tree"]), "");
+    json!({"ui": "swarm_builder", "status": status, "goal": preview["goal"], "preview": public, "seats": seats})
+}
+
+/// `PanelSwarmApi.seat_model`: the lead's own `agent:model` for a seat whose profile names
+/// no model; "" when the profile has one (it wins) or the lead has none.
+async fn seat_model(api: &Api, lead: &str, profile: &str) -> String {
+    let favorite = resolve_ducky_profile(api, profile).await.ok().flatten().is_some_and(|p| list(&p["favorite_models"]).iter().any(|m| !s(m).trim().is_empty()));
+    if favorite {
+        return String::new();
+    }
+    let Some(conv) = chat(api, lead).await else { return String::new() };
+    let (model, agent) = (field(&conv, "model"), field(&conv, "coding_agent"));
+    let backend = if !agent.is_empty() && agent != "ducky" { agent } else { field(&conv, "provider") };
+    if model.is_empty() || backend.is_empty() { String::new() } else { format!("{backend}:{model}") }
+}
+
+// --------------------------------------------------------------------------- plan edits
+
+fn is_plan_edit(e: &Map<String, Value>) -> bool {
+    if e.contains_key("seat") {
+        return ["rename_step", "drop_step", "model", "profile", "paths", "to_group"].iter().any(|k| e.contains_key(*k));
+    }
+    ["rename", "mute", "unmute"].iter().any(|k| e.contains_key(*k))
+}
+
+/// `_set_line`: `body` with its `Label: value` line replaced, or added at the end.
+fn set_line(body: &str, label: &str, value: &str) -> String {
+    let line = format!("{label}: {value}");
+    let pat = Regex::new(&format!(r"(?im)^\s*(?:\*\*)?{}(?:\*\*)?\s*:(?:\*\*)?.*$", regex::escape(label))).expect("a label line");
+    if pat.is_match(body) {
+        return pat.replacen(body, 1, NoExpand(&line)).to_string();
+    }
+    format!("{}\n{line}", body.trim_end()).trim_start().to_string()
+}
+
+/// The plan edits a from-plan Change makes, through the plan tools.
+struct PlanStore<'a> {
+    who: &'a Value,
+    lead: &'a str,
+}
+
+impl PlanStore<'_> {
+    async fn update(&self, node_id: &str, fields: Value) -> Result<(), String> {
+        let mut args = json!({"node_id": node_id, "chat_id": self.lead});
+        if let (Some(a), Value::Object(f)) = (args.as_object_mut(), fields) {
+            a.extend(f);
+        }
+        call("ducky_plan_update_node", args, self.who).await.map(drop)
+    }
+
+    async fn delete(&self, node_id: &str) -> Result<(), String> {
+        call("ducky_plan_delete_node", json!({"node_id": node_id, "chat_id": self.lead}), self.who).await.map(drop)
+    }
+
+    async fn move_to(&self, node_id: &str, parent_id: &str, index: i64) -> Result<(), String> {
+        call("ducky_plan_move_node", json!({"node_id": node_id, "parent_id": parent_id, "index": index, "chat_id": self.lead}), self.who).await.map(drop)
+    }
+
+    /// `swap_seat`: a new chat on `model` in the old member's group with the same lane, handed
+    /// the section; the old id when its group can't be found.
+    async fn swap_seat(&self, api: &Api, seat: &Value, old_id: &str, model: &str) -> Result<String, String> {
+        let old = chat(api, old_id).await.unwrap_or_default();
+        let group_id = field(&old, "parent_conv_id");
+        if group_id.is_empty() {
+            return Ok(old_id.to_string());
+        }
+        let lane = Some(seat["paths"].clone()).filter(truthy).unwrap_or(Value::Null);
+        let name = Some(s(&old["title"])).filter(|t| !t.is_empty()).unwrap_or_else(|| s(&seat["name"]));
+        let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "write_allowed": lane, "name": name, "model": model}), self.who).await?;
+        let new = Some(s(&res["member"]["member_conv_id"])).filter(|n| !n.is_empty()).unwrap_or_else(|| old_id.to_string());
+        if new != old_id {
+            self.update(&s(&seat["sub_plan"]["id"]), json!({"assignee": new})).await?;
+        }
+        Ok(new)
+    }
+}
+
+/// `retire_swapped_seat`: the swapped seat's old chat archived now (the person chose the
+/// swap) and its terminals closed.
+async fn retire_swapped_seat(api: &Arc<Api>, old: &str, new: &str) -> Result<(), String> {
+    if old.is_empty() || old == new {
+        return Ok(());
+    }
+    let ask: Map<String, Value> = [("conv_id".to_string(), json!(old)), ("folder_id".to_string(), json!(ARCHIVE))].into_iter().collect();
+    crate::api::chats::move_conversation(Arc::clone(api), ask).await?;
+    crate::terminals::manager::MANAGER.close_chat_terminals(api, &[old.to_string()], crate::terminals::session::now(), false).await;
+    Ok(())
+}
+
+/// `apply_plan_edits`: the card's Change edits on the real plan. An edit of another shape is
+/// refused before anything changes.
+async fn apply_plan_edits(api: &Arc<Api>, store: &PlanStore<'_>, plan: &Value, edits: &[Value]) -> Result<(), String> {
+    if let Some(bad) = edits.iter().find(|e| e.as_object().is_some_and(|e| !is_plan_edit(e))) {
+        return Err(format!("Not a plan edit: {}. Accepted: {PLAN_EDIT_SHAPES}.", repr(bad)));
+    }
+    let preview = plan_preview(plan);
+    let tree = list(&preview["tree"]);
+    let seats: Vec<Value> = walk_seats(&tree).into_iter().cloned().collect();
+    let groups: Vec<Value> = walk_groups(&tree).into_iter().cloned().collect();
+    let names: Vec<String> = seats.iter().map(|x| s(&x["name"])).collect();
+    let group_names: Vec<String> = groups.iter().map(|g| s(&g["group"])).collect();
+    let mut bodies: HashMap<String, String> = HashMap::new();
+    fn walk(nodes: &Value, bodies: &mut HashMap<String, String>) {
+        for n in nodes.as_array().into_iter().flatten() {
+            bodies.insert(s(&n["id"]), s(&n["body_markdown"]));
+            walk(&n["children"], bodies);
+        }
+    }
+    walk(&plan["nodes"], &mut bodies);
+    let seat_of = |name: &Value| -> Result<&Value, String> {
+        let key = s(name).trim().to_string();
+        seats.iter().find(|x| s(&x["name"]) == key).or_else(|| seats.iter().find(|x| s(&x["sub_plan"]["id"]) == key)).ok_or_else(|| format!("No seat called {}; seats: {}", repr(name), names.join(", ")))
+    };
+    let group_of = |name: &str| groups.iter().find(|g| s(&g["group"]) == name);
+    let no_group = |name: &Value| format!("No group called {}; groups: {}", repr(name), if group_names.is_empty() { "none".into() } else { group_names.join(", ") });
+    for e in edits.iter().filter_map(Value::as_object) {
+        let has = |k: &str| e.contains_key(k);
+        let get = |k: &str| e.get(k).cloned().unwrap_or(Value::Null);
+        if has("seat") && (has("profile") || has("paths")) {
+            let sid = s(&seat_of(&get("seat"))?["sub_plan"]["id"]);
+            let profile = s(&get("profile")).trim().to_string();
+            if !profile.is_empty() {
+                let body = set_line(bodies.get(&sid).map_or("", String::as_str), "Ducky", &profile);
+                bodies.insert(sid.clone(), body);
+            }
+            if has("paths") {
+                let paths: Vec<String> = list(&get("paths")).iter().map(|p| pystr(p).trim().replace('\\', "/")).filter(|p| !p.is_empty()).collect();
+                let shown: Vec<String> = paths.iter().map(|p| format!("`{p}`")).collect();
+                let body = set_line(bodies.get(&sid).map_or("", String::as_str), "Files", &shown.join(", "));
+                bodies.insert(sid.clone(), body);
+            }
+            store.update(&sid, json!({"body_markdown": bodies[&sid]})).await?;
+            if !truthy(&get("model")) {
+                continue;
+            }
+        }
+        if has("rename_step") || has("drop_step") {
+            let seat = seat_of(&get("seat"))?;
+            let key = [get("rename_step"), get("drop_step")].iter().map(s).find(|k| !k.is_empty()).unwrap_or_default().trim().to_string();
+            let steps = list(&seat["sub_plan"]["steps"]);
+            let Some(step) = steps.iter().find(|st| s(&st["id"]) == key || s(&st["content"]) == key) else {
+                return Err(format!("{} has no step {}", s(&seat["name"]), repr(&json!(key))));
+            };
+            if has("drop_step") {
+                store.delete(&s(&step["id"])).await?;
+            } else {
+                let to = Some(s(&get("to")).trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| s(&step["content"]));
+                store.update(&s(&step["id"]), json!({"content": to})).await?;
+            }
+        } else if has("seat") && truthy(&get("model")) {
+            let seat = seat_of(&get("seat"))?;
+            let (sid, model) = (s(&seat["sub_plan"]["id"]), s(&get("model")).trim().to_string());
+            let body = set_line(bodies.get(&sid).map_or("", String::as_str), "Model", &model);
+            bodies.insert(sid.clone(), body);
+            store.update(&sid, json!({"body_markdown": bodies[&sid]})).await?;
+            let old = s(&seat["assignee"]).trim().to_string();
+            if !old.is_empty() {
+                // A live seat runs the old model: a new chat takes its section, the old one retires.
+                let new = store.swap_seat(api, seat, &old, &model).await?;
+                retire_swapped_seat(api, &old, &new).await?;
+            }
+        } else if has("seat") && has("to_group") {
+            let sid = s(&seat_of(&get("seat"))?["sub_plan"]["id"]);
+            let target = s(&get("to_group")).trim().to_string();
+            let parent = if target.is_empty() { String::new() } else { group_of(&target).map(|g| s(&g["id"])).ok_or_else(|| no_group(&json!(target)))? };
+            store.move_to(&sid, &parent, 10_000).await?; // ponytail: a big index = append at the end
+        } else if has("rename") {
+            let name = s(&get("rename")).trim().to_string();
+            let node = seats.iter().find(|x| s(&x["name"]) == name).map(|x| s(&x["sub_plan"]["id"])).or_else(|| group_of(&name).map(|g| s(&g["id"])));
+            let Some(node) = node.filter(|n| !n.is_empty()) else { return Err(format!("No seat or group called {}", repr(&json!(name)))) };
+            let to = Some(s(&get("to")).trim().to_string()).filter(|t| !t.is_empty()).unwrap_or(name);
+            store.update(&node, json!({"content": to})).await?;
+        } else if has("mute") || has("unmute") {
+            let name = pystr(&[get("mute"), get("unmute")].into_iter().find(truthy).unwrap_or(Value::Null)).trim().to_string();
+            let Some(gid) = group_of(&name).map(|g| s(&g["id"])) else { return Err(no_group(&json!(name))) };
+            let body = set_line(bodies.get(&gid).map_or("", String::as_str), "Muted", if has("mute") { "yes" } else { "no" });
+            bodies.insert(gid.clone(), body);
+            store.update(&gid, json!({"body_markdown": bodies[&gid]})).await?;
+        }
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------------------- the build
+
+fn slug(i: usize, name: &str) -> String {
+    let base = NOT_SLUG.replace_all(&name.to_lowercase(), "-").trim_matches('-').to_string();
+    format!("{i}-{}", if base.is_empty() { "seat" } else { &base })
+}
+
+/// What a build made, for its roll back, and what it seats.
+struct Made<'a> {
+    who: &'a Value,
+    made: Vec<String>,
+    waiting: Vec<Value>,
+    ready: Vec<String>,
+}
+
+type Step<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+/// `seat_in`: a seat invited into its group, or left waiting on its `start_after` step.
+fn seat_in<'a>(group_id: String, seat: &'a mut Value, ctx: &'a mut Made<'_>) -> Step<'a> {
+    Box::pin(async move {
+        let after = s(&seat["start_after"]);
+        if !after.is_empty() {
+            seat["status"] = json!("waiting");
+            ctx.waiting.push(json!({"after": after, "group_id": group_id, "seat": seat.clone()}));
+            return Ok(());
+        }
+        let lane = Some(seat["paths"].clone()).filter(truthy).unwrap_or(Value::Null);
+        let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "name": seat["name"], "model": seat["model"], "write_allowed": lane}), ctx.who).await?;
+        let cid = s(&res["member"]["member_conv_id"]);
+        ctx.made.push(cid.clone());
+        seat["conv_id"] = json!(cid);
+        seat["created"] = json!(true);
+        ctx.ready.push(cid);
+        Ok(())
+    })
+}
+
+/// `make`: a group made in its parent folder with its seats and groups, or left waiting.
+fn make<'a>(node: &'a mut Value, parent_folder: String, ctx: &'a mut Made<'_>) -> Step<'a> {
+    Box::pin(async move {
+        let after = s(&node["start_after"]);
+        if !after.is_empty() {
+            swarm::walk_seats_mut(std::slice::from_mut(node), &mut |seat| seat["status"] = json!("waiting"));
+            ctx.waiting.push(json!({"after": after, "parent_folder": parent_folder, "group": node.clone()}));
+            return Ok(());
+        }
+        let group = call("ducky_group_create", json!({"name": node["group"], "parent_folder_id": parent_folder}), ctx.who).await?;
+        let (gid, folder) = (s(&group["id"]), s(&group["folder_id"]));
+        if !truthy(&group["reused"]) {
+            ctx.made.push(gid.clone());
+        }
+        node["group_id"] = json!(gid);
+        node["folder_id"] = json!(folder);
+        node["created"] = json!(true);
+        for seat in node["seats"].as_array_mut().into_iter().flatten() {
+            seat_in(gid.clone(), seat, ctx).await?;
+        }
+        for sub in node["groups"].as_array_mut().into_iter().flatten() {
+            make(sub, folder.clone(), ctx).await?;
+        }
+        Ok(())
+    })
+}
+
+/// `_roll_back`: the lead put back where it was, then everything made archived, newest
+/// first. What could not be archived.
+async fn roll_back(api: &Arc<Api>, lead: &str, home: Option<&Value>, made: &[String]) -> Vec<String> {
+    if let Some(home) = home {
+        let ask: Map<String, Value> = [("conv_id".to_string(), json!(lead)), ("folder_id".to_string(), json!(field(home, "folder_id")))].into_iter().collect();
+        if crate::api::chats::move_conversation(Arc::clone(api), ask).await.is_ok() {
+            if let Some(mut conv) = chat(api, lead).await {
+                conv["parent_conv_id"] = json!(field(home, "parent_conv_id"));
+                let _ = save_doc(api, conv, None).await; // archive the rest anyway
+            }
+        }
+    }
+    let mut left = Vec::new();
+    for cid in made.iter().rev() {
+        let ask: Map<String, Value> = [("conv_id".to_string(), json!(cid)), ("folder_id".to_string(), json!(ARCHIVE))].into_iter().collect();
+        if crate::api::chats::move_conversation(Arc::clone(api), ask).await.is_err() {
+            left.push(cid.clone());
+        }
+    }
+    left
+}
+
+#[allow(clippy::disallowed_methods)] // on a blocking thread
+fn save_outputs(root: &str, out_dir: &str, goal: &str, record: &Value) -> Result<(), String> {
+    let readme = std::path::Path::new(root).join(out_dir).join("outputs").join("README.md");
+    if let Some(dir) = readme.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&readme, format!("# {goal}\n\nDeliverables of this swarm, one folder per seat. Kept when the group is archived.\n")).map_err(|e| e.to_string())?;
+    swarm::write_record(root, record)
+}
+
+/// `build_swarm(from_plan=plan, worktree=True)`: the plan's sections seated as they are, each
+/// in its own sandbox worktree (an unrestricted lane and `files_hint`). Validates first; a
+/// create that fails archives what was made.
+/// ponytail: a seat's check turn is started, not waited on (`queued_ping`): a seat that runs
+/// or waits in line is alive and gets its section at once, so `failed` stays empty.
+async fn build_from_plan(api: &Arc<Api>, who: &Value, lead: &str, plan: &Value, files: Option<&[String]>, env: &Env, root: &str) -> Out {
+    if lead.is_empty() {
+        return Err("No calling chat: ducky_swarm_create must run in the lead's chat.".into());
+    }
+    let goal = Some(s(&plan["title"]).trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Swarm".into());
+    let mut tree = swarm::seats_from_plan(plan);
+    worktree_lanes(&mut tree, plan, files);
+    if walk_seats(&tree).is_empty() {
+        return Err("Nothing to seat: no section has steps.".into());
+    }
+    // ponytail: no `anchor_in_repo`: worktree seats have no lane paths to anchor.
+    let errors = swarm::validate(&mut tree, env, root);
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    let wanted: Vec<(String, String)> = walk_seats(&tree).iter().filter(|x| s(&x["model"]).is_empty()).map(|x| (s(&x["name"]), s(&x["profile"]))).collect();
+    let mut models = HashMap::new();
+    for (name, profile) in wanted {
+        models.insert(name, seat_model(api, lead, &profile).await);
+    }
+    swarm::walk_seats_mut(&mut tree, &mut |seat| {
+        if let Some(model) = models.get(&s(&seat["name"])) {
+            seat["model"] = json!(model);
+        }
+    });
+    let seats: Vec<Value> = walk_seats(&tree).into_iter().cloned().collect();
+    let mut handovers = Vec::new();
+    for seat in &seats {
+        let h = &seat["handover"];
+        if h.is_null() {
+            continue;
+        }
+        let to = s(&h["to"]);
+        let Some(target) = seats.iter().find(|x| s(&x["name"]) == to).or_else(|| seats.iter().find(|x| s(&x["sub_plan"]["id"]) == to)) else {
+            return Err(format!("{}: hands over to {}, which is no seat", s(&seat["name"]), repr(&json!(to))));
+        };
+        handovers.push(json!({"from_section": seat["sub_plan"]["id"], "to_section": target["sub_plan"]["id"], "paths": h["paths"]}));
+    }
+    let home = chat(api, lead).await.map(|c| json!({"folder_id": field(&c, "folder_id"), "parent_conv_id": field(&c, "parent_conv_id")})).unwrap_or(json!({}));
+    let mut ctx = Made { who, made: Vec::new(), waiting: Vec::new(), ready: Vec::new() };
+    let mut led = false;
+    let built = async {
+        let top = call("ducky_group_create", json!({"name": goal}), who).await?;
+        let (root_id, root_folder) = (s(&top["id"]), s(&top["folder_id"]));
+        if !truthy(&top["reused"]) {
+            ctx.made.push(root_id.clone());
+            // Before any lane: only a leader may set them.
+            call("ducky_group_add_member", json!({"group_id": root_id, "conv_id": lead, "as_leader": true, "move_folder": true}), who).await?;
+            led = true;
+            call("ducky_rename_chat", json!({"conv_id": lead, "title": format!("Lead: {goal}")}), who).await?;
+        }
+        let out_dir = format!("{}/{root_id}", swarm::SWARMS_DIR);
+        let mut i = 0;
+        swarm::walk_seats_mut(&mut tree, &mut |seat| {
+            i += 1;
+            seat["outputs"] = json!(format!("{out_dir}/outputs/{}", slug(i, &s(&seat["name"]))));
+        });
+        for node in tree.iter_mut() {
+            if node.get("group").is_some() {
+                make(node, root_folder.clone(), &mut ctx).await?;
+            } else {
+                seat_in(root_id.clone(), node, &mut ctx).await?;
+            }
+        }
+        for gid in walk_groups(&tree).iter().filter(|g| truthy(&g["muted"])).map(|g| s(&g["group_id"])).filter(|g| !g.is_empty()) {
+            call("ducky_set_muted", json!({"conv_id": gid, "muted": true}), who).await?;
+        }
+        let owned = root.to_string();
+        let records = tokio::task::spawn_blocking(move || swarm::read_records(&owned)).await.unwrap_or_default();
+        let old = records.into_iter().find(|r| s(&r["id"]) == root_id).unwrap_or(json!({}));
+        let record = json!({
+            "id": root_id, "dir": out_dir, "goal": goal, "lead": lead, "plan_id": Some(s(&plan["id"])).filter(|p| !p.is_empty()).unwrap_or_else(|| lead.to_string()),
+            "root_group_id": root_id, "root_folder_id": root_folder, "outputs": format!("{out_dir}/outputs"),
+            "handovers": [list(&old["handovers"]), handovers.clone()].concat(), "waiting": [list(&old["waiting"]), ctx.waiting.clone()].concat(),
+        });
+        // ponytail: with no open project there is no folder for the outputs and the record.
+        if !root.is_empty() {
+            let (owned, dir, title, rec) = (root.to_string(), out_dir.clone(), goal.clone(), record.clone());
+            tokio::task::spawn_blocking(move || save_outputs(&owned, &dir, &title, &rec)).await.map_err(|e| e.to_string())??;
+        }
+        Ok::<Value, String>(record)
+    }
+    .await;
+    let record = match built {
+        Ok(record) => record,
+        Err(err) => {
+            let left = roll_back(api, lead, led.then_some(&home), &ctx.made).await;
+            let note = if left.is_empty() { String::new() } else { format!(" (could not archive: {})", left.join(", ")) };
+            return Err(format!("{err}{note}"));
+        }
+    };
+    // `_start_seats`: each seat's check turn, then its section.
+    let mut started = HashSet::new();
+    for cid in &ctx.ready {
+        let mut text = String::new();
+        swarm::walk_seats_mut(&mut tree, &mut |seat| {
+            if s(&seat["conv_id"]) == *cid {
+                text = swarm::ping_text(seat);
+            }
+        });
+        agents::start_message(cid, &text, "", agents::chat_turn(cid, "", "agent"));
+        started.insert(cid.clone());
+    }
+    let assign: Vec<(String, String)> = walk_seats(&tree).iter().filter(|x| started.contains(&s(&x["conv_id"]))).map(|x| (s(&x["sub_plan"]["id"]), s(&x["conv_id"]))).collect();
+    for (node, cid) in &assign {
+        call("ducky_plan_update_node", json!({"node_id": node, "chat_id": lead, "assignee": cid}), who).await?;
+    }
+    swarm::walk_seats_mut(&mut tree, &mut |seat| {
+        if started.contains(&s(&seat["conv_id"])) {
+            seat["status"] = json!("assigned");
+        }
+    });
+    let waiting: Vec<Value> = ctx.waiting.iter().map(|w| w["after"].clone()).collect();
+    Ok(json!({
+        "root_group_id": record["root_group_id"], "lead": lead, "tree": tree, "swarm_id": record["id"], "outputs": record["outputs"],
+        "handovers": handovers, "failed": [], "waiting": waiting,
+    }))
+}
+
+// --------------------------------------------------------------------------- from the plan
+
+/// `_swarm_from_plan`.
+async fn from_plan(args: &Value, who: &Value) -> Out {
+    let api = app()?;
+    let lead = caller(who);
+    let root = project_root(&api).await;
+    let load = |api: Arc<Api>, lead: String, root: String| async move { load_plan(&api, &lead, &root).await.ok().flatten().map(Value::Object) };
+    let mut plan = if lead.is_empty() { None } else { load(Arc::clone(&api), lead.clone(), root.clone()).await };
+    if !plan.as_ref().is_some_and(|p| truthy(&p["nodes"])) {
+        return Ok(json!({"status": "error", "error": "from_plan needs a plan in the calling chat (ducky_create_plan first)."}));
+    }
+    let confirm = arg_bool(args, "confirm");
+    let edits: Vec<Value> = list(&args["edits"]);
+    let store = PlanStore { who, lead: &lead };
+    // Edits land on the plan once, at preview; confirm builds what the plan now says.
+    if !edits.is_empty() {
+        let current = plan.clone().unwrap_or_default();
+        let todo = if confirm {
+            // A build sent straight with seat edits still seats them; a model the plan already
+            // says is skipped, so a resent card never swaps a live seat twice.
+            let preview = plan_preview(&current);
+            let tree = list(&preview["tree"]);
+            let models: HashMap<String, String> = walk_seats(&tree).iter().map(|x| (s(&x["name"]), s(&x["model"]))).collect();
+            edits
+                .iter()
+                .filter(|e| e.is_object() && truthy(&e["seat"]))
+                .filter_map(|e| {
+                    let mut row = e.clone();
+                    if models.get(s(&e["seat"]).trim()).is_some_and(|m| *m == s(&e["model"]).trim()) {
+                        row.as_object_mut()?.shift_remove("model");
+                    }
+                    (truthy(&row["model"]) || row.get("profile").is_some() || row.get("paths").is_some()).then_some(row)
+                })
+                .collect()
+        } else {
+            edits
+        };
+        if !todo.is_empty() {
+            if let Err(err) = apply_plan_edits(&api, &store, &current, &todo).await {
+                return Ok(json!({"status": "error", "error": err}));
+            }
+            plan = load(Arc::clone(&api), lead.clone(), root.clone()).await.or(Some(current));
+        }
+    }
+    let plan = plan.unwrap_or_default();
+    let mut preview = plan_preview(&plan);
+    let blank: Vec<(String, String)> = walk_seats(&list(&preview["tree"])).iter().filter(|x| !truthy(&x["model"])).map(|x| (s(&x["name"]), s(&x["profile"]))).collect();
+    let mut models = HashMap::new();
+    for (name, profile) in blank {
+        models.insert(name, seat_model(&api, &lead, &profile).await);
+    }
+    let goal = preview["goal"].clone();
+    if preview["agents"] == 0 {
+        return Ok(json!({"status": "error", "goal": goal, "error": "Nothing to seat: no section has steps."}));
+    }
+    let env = super::env(&api).await?;
+    let repo = Some(plan_repo(&plan, &env.roots)).filter(|r| !r.is_empty()).unwrap_or_else(|| root.clone());
+    let files = repo_file_list(&repo).await;
+    let mut tree = list(&preview["tree"]);
+    swarm::walk_seats_mut(&mut tree, &mut |seat| {
+        if let Some(model) = models.get(&s(&seat["name"])) {
+            seat["model"] = json!(model);
+        }
+    });
+    let warnings = worktree_lanes(&mut tree, &plan, files.as_deref());
+    let lanes: Map<String, Value> = walk_seats(&tree).iter().map(|x| (s(&x["name"]), Some(x["files_hint"].clone()).filter(truthy).unwrap_or(json!([])))).collect();
+    preview["tree"] = json!(tree);
+    preview["lanes"] = json!(lanes);
+    let overlaps = plan_overlaps(&env, &plan, files.as_deref());
+    if !warnings.is_empty() {
+        preview["warnings"] = json!(warnings);
+    }
+    if !overlaps.is_empty() {
+        preview["overlaps"] = json!(overlaps);
+    }
+    if !confirm {
+        let mut next = "Show the person this preview of the plan's sections as seats. Build: same call with confirm=true. Change: same call with only the NEW edits; they change the plan itself.".to_string();
+        if !overlaps.is_empty() {
+            next.push_str(" Fix the Files overlaps first (one owner per file, or a Hands over: line): confirm refuses them.");
+        }
+        let mut out = card("needs_confirm", &preview);
+        out["next"] = json!(next);
+        return Ok(out);
+    }
+    if !overlaps.is_empty() {
+        let n = overlaps.len();
+        let error = format!("{n} Files overlap{} between sections: give each file one owner (or a Hands over: line), then confirm again.", if n == 1 { "" } else { "s" });
+        return Ok(json!({"error": error, "status": "error", "goal": goal, "overlaps": overlaps}));
+    }
+    match build_from_plan(&api, who, &lead, &plan, files.as_deref(), &env, &root).await {
+        Ok(built) => Ok(merged(json!({"status": "done", "goal": goal, "agents": preview["agents"]}), built)),
+        Err(err) => Ok(json!({"status": "error", "goal": goal, "error": err, "tree": preview["tree"]})),
+    }
+}
+
+fn merged(mut base: Value, extra: Value) -> Value {
+    if let (Some(base), Value::Object(extra)) = (base.as_object_mut(), extra) {
+        base.extend(extra);
+    }
+    base
+}
+
+// --------------------------------------------------------------------------- the reply
+
+fn seat_row(x: &Value) -> Value {
+    let model = s(&x["model"]);
+    let (agent, name) = model.split_once(':').map_or((String::new(), model.clone()), |(a, n)| (a.to_string(), n.to_string()));
+    let mut row = json!({"name": x["name"]});
+    if truthy(&x["conv_id"]) {
+        row["conv_id"] = x["conv_id"].clone();
+    }
+    let sp = &x["sub_plan"];
+    let lane = [&x["paths"], &x["files_hint"]].into_iter().find(|l| truthy(l)).map_or(0, |l| list(l).len());
+    let steps = sp["total"].as_i64().filter(|t| *t != 0).unwrap_or(list(&sp["steps"]).len() as i64);
+    for (k, v) in [("profile", json!(s(&x["profile"]))), ("model", json!(name)), ("coding_agent", json!(agent)), ("lane_count", json!(lane)), ("steps", json!(steps))] {
+        row[k] = v;
+    }
+    if truthy(&x["status"]) {
+        row["status"] = x["status"].clone();
+    }
+    row
+}
+
+fn capped(overlaps: &[Value]) -> Value {
+    if overlaps.len() <= MAX_OVERLAPS_SHOWN {
+        return json!({"overlaps": overlaps});
+    }
+    json!({"overlaps": overlaps[..MAX_OVERLAPS_SHOWN], "overlaps_total": overlaps.len()})
+}
+
+/// `compact_reply`: the reply without the tree, the seats as rows; an error keeps only what
+/// says what went wrong.
+fn compact_reply(out: &Value) -> Value {
+    let preview = &out["preview"];
+    let overlaps = [&out["overlaps"], &preview["overlaps"]].into_iter().find(|o| truthy(o)).map(list).unwrap_or_default();
+    if out["status"] == "error" || truthy(&out["error"]) {
+        let mut reply = json!({"error": Some(s(&out["error"])).filter(|e| !e.is_empty()).unwrap_or_else(|| "error".into()), "status": "error"});
+        for k in ["goal", "created", "failed"].into_iter().filter(|k| truthy(&out[*k])) {
+            reply[k] = out[k].clone();
+        }
+        return if overlaps.is_empty() { reply } else { merged(reply, capped(&overlaps)) };
+    }
+    let tree = [&out["tree"], &preview["tree"]].into_iter().find(|t| truthy(t)).map(list).unwrap_or_default();
+    let seats: Vec<Value> = walk_seats(&tree).into_iter().map(seat_row).collect();
+    let pick = |k: &str| [&out[k], &preview[k]].into_iter().find(|v| truthy(v)).cloned();
+    let mut reply = json!({"status": out["status"], "goal": pick("goal").unwrap_or(Value::Null), "agents": pick("agents").unwrap_or(json!(seats.len()))});
+    if truthy(&out["root_group_id"]) {
+        reply["root_group_id"] = out["root_group_id"].clone();
+    }
+    reply["seats"] = json!(seats);
+    if !overlaps.is_empty() {
+        reply = merged(reply, capped(&overlaps));
+    }
+    if let Some(warnings) = pick("warnings") {
+        reply["warnings"] = warnings;
+    }
+    for k in ["questions", "swarm_id", "failed", "waiting", "next"].into_iter().filter(|k| truthy(&out[*k])) {
+        reply[k] = out[k].clone();
+    }
+    reply
+}
+
+/// `reply_for`: the reply as it is when asked in full or small, else `compact_reply`; an
+/// error is always compact.
+/// ponytail: the size is the compact JSON's; Python measures `json.dumps` (with spaces), so a
+/// reply just over 8k there may stay whole here.
+fn reply_for(out: Value, full: bool) -> Value {
+    if out["status"] == "error" && !full {
+        return compact_reply(&out);
+    }
+    if full || out.to_string().len() <= REPLY_MAX_CHARS {
+        return out;
+    }
+    compact_reply(&out)
+}
+
+/// `ducky_swarm_create(from_plan=true)`.
+pub(super) async fn swarm_create(args: &Value, who: &Value) -> Out {
+    if !arg_bool(args, "from_plan") {
+        return Err("Only from_plan=true runs here; a goal with jobs is Python's.".into());
+    }
+    let full = arg_bool(args, "full_reply") || truthy(&args["detail"]);
+    Ok(reply_for(from_plan(args, who).await?, full))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan() -> Value {
+        json!({"id": "p", "title": "Ship", "chat_id": "lead", "nodes": [
+            {"id": "a", "content": "A", "body_markdown": "Files: `src/x.py`, `docs/**`\nHands over: `src/x.py` → B", "children": [
+                {"id": "a1", "content": "one", "body_markdown": "Files: `lib/y.py`"}]},
+            {"id": "b", "content": "B", "body_markdown": "Files: `src/x.py`", "children": [
+                {"id": "b1", "content": "two", "body_markdown": "", "after": ["a1"]}]},
+            {"id": "c", "content": "C", "body_markdown": "Files: docs/readme.md", "children": [
+                {"id": "c1", "content": "three", "body_markdown": ""}]},
+        ]})
+    }
+
+    #[test]
+    fn a_files_line_reads_as_its_paths() {
+        assert_eq!(files_in("x\n**Files:** `a/b.py` (new), `c/**`\n"), vec!["a/b.py", "c/**"]);
+        assert_eq!(files_in("Files: a.py, b.rs and c/d"), vec!["a.py", "b.rs", "c/d"]);
+        assert!(files_in("nothing").is_empty());
+    }
+
+    #[test]
+    fn a_short_path_is_made_the_one_repo_path_ending_with_it() {
+        let files = vec!["ducky_app/terminal/x.py".to_string(), "ducky_app/terminal/y.py".to_string(), "a/z.py".to_string(), "b/z.py".to_string()];
+        assert_eq!(resolve_path("terminal/x.py", Some(&files)), ("ducky_app/terminal/x.py".into(), String::new()));
+        assert_eq!(resolve_path("terminal/**", Some(&files)), ("ducky_app/terminal/**".into(), String::new()));
+        assert_eq!(resolve_path("z.py", Some(&files)).1, "z.py: 2 repo paths end with it; kept as written");
+        assert_eq!(resolve_path("./q.py", None), ("q.py".into(), String::new()));
+    }
+
+    #[test]
+    fn an_overlap_counts_unless_it_is_handed_over_after_the_giver() {
+        let env = Env::new(Vec::<String>::new(), "");
+        let found = plan_overlaps(&env, &plan(), None);
+        // A gives src/x.py to B, and B's step waits for A's last: only the docs overlap is left.
+        assert_eq!(found, vec![json!({"a": "A", "b": "C", "path": "docs/readme.md"})]);
+    }
+
+    #[test]
+    fn a_label_line_is_replaced_or_added() {
+        assert_eq!(set_line("Why\n**Model:** x", "Model", "y"), "Why\nModel: y");
+        assert_eq!(set_line("", "Files", "`a`"), "Files: `a`");
+        assert_eq!(set_line("Why", "Muted", "C:\\1"), "Why\nMuted: C:\\1");
+    }
+
+    #[test]
+    fn the_repo_line_names_a_known_project() {
+        let p = json!({"overview": "Repo: `c:/work/App/sub/`", "nodes": []});
+        assert_eq!(plan_repo(&p, &["C:/Work/App".to_string()]), "C:/Work/App/sub");
+        assert_eq!(plan_repo(&p, &["D:/Else".to_string()]), "");
+    }
+
+    #[test]
+    fn a_big_reply_is_cut_to_its_seat_rows() {
+        let preview = plan_preview(&plan());
+        let mut out = card("needs_confirm", &preview);
+        out["next"] = json!("x".repeat(9000));
+        let small = reply_for(out, false);
+        assert_eq!(small["seats"].as_array().map(Vec::len), Some(3));
+        assert_eq!(small["seats"][0], json!({"name": "A", "profile": "developer", "model": "", "coding_agent": "", "lane_count": 2, "steps": 1}));
+        assert_eq!(slug(2, "Tools & Tests!"), "2-tools-tests");
+    }
+}

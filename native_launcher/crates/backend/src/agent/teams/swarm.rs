@@ -86,7 +86,7 @@ pub fn walk_seats(nodes: &[Value]) -> Vec<&Value> {
     out
 }
 
-fn walk_seats_mut(nodes: &mut [Value], visit: &mut dyn FnMut(&mut Value)) {
+pub(super) fn walk_seats_mut(nodes: &mut [Value], visit: &mut dyn FnMut(&mut Value)) {
     for node in nodes {
         if node.get("group").is_some() {
             for key in ["seats", "groups"] {
@@ -308,7 +308,7 @@ pub fn validate(tree: &mut [Value], env: &Env, root: &str) -> Vec<String> {
 // --------------------------------------------------------------------------- seating
 
 /// `_ping_text`: the seat's first message.
-fn ping_text(seat: &Value) -> String {
+pub(super) fn ping_text(seat: &Value) -> String {
     let hint: Vec<String> = list(&seat["files_hint"]).iter().map(pystr).collect();
     let files = if hint.is_empty() {
         String::new()
