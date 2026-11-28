@@ -93,6 +93,16 @@ pub fn file_revert_key(path: &str) -> String {
     p
 }
 
+/// `_path_aliases`: a file's names in the ledger, with and without `Content/`.
+fn path_aliases(path: &str) -> Vec<String> {
+    let p = normalize_rel(path);
+    if p.is_empty() || p.contains("://") {
+        return if p.is_empty() { Vec::new() } else { vec![p] };
+    }
+    let other = if p.to_lowercase().starts_with("content/") { p[8..].to_string() } else { format!("Content/{p}") };
+    vec![p, other]
+}
+
 /// `entry_revert_key` for file entries. ponytail: editor rows only need a key no file
 /// shares (anything with `://`); Python's per-actor keys come with the editor revert.
 pub fn revert_key(entry: &Value) -> String {
@@ -410,6 +420,43 @@ impl Ledger {
             "Heads-up, also changing this project right now: {}{more}. Don't redo or overwrite their work: ducky_agent_list shows what each chat is on; ask them with ducky_agent_send if you need the same files.",
             parts.join("; ")
         )
+    }
+
+    // ------------------------------------------------------- what the watcher asks
+
+    /// `remember_blob`: keep a text so a later change can show what it replaced.
+    pub fn remember_blob(&self, text: &str) -> Result<String, String> {
+        self.store_blob(text)
+    }
+
+    pub fn blob(&self, digest: &str) -> Option<String> {
+        self.read_blob(&json!(digest))
+    }
+
+    /// `index_stamp`: the last writer of a path, under either of its names.
+    pub fn index_stamp(&self, path: &str, root: &Path) -> Result<Option<Value>, String> {
+        let index = self.wait(ledger::index_get(&self.store, project_id(root)))?;
+        Ok(path_aliases(path).iter().find_map(|key| index.get(key).filter(|stamp| stamp.is_object()).cloned()))
+    }
+
+    /// `recent_after_hash`: an entry of the last `window_s` already left this text.
+    pub fn recent_after_hash(&self, path: &str, digest: &str, root: &Path, window_s: f64) -> Result<bool, String> {
+        if digest.is_empty() {
+            return Ok(false);
+        }
+        let mut aliases = path_aliases(path);
+        aliases.sort();
+        let hit = self.wait(ledger::latest_entry_for_path(&self.store, project_id(root), aliases, now() - window_s))?;
+        Ok(hit.is_some_and(|entry| s(&entry["after_hash"]) == digest))
+    }
+
+    /// The watcher's own index: island-relative path -> hash.
+    pub fn watch_get(&self, root: &Path) -> Result<Map<String, Value>, String> {
+        self.wait(ledger::watch_get(&self.store, project_id(root)))
+    }
+
+    pub fn watch_replace(&self, root: &Path, seen: Map<String, Value>) -> Result<(), String> {
+        self.wait(ledger::watch_replace(&self.store, project_id(root), seen))
     }
 
     // -------------------------------------------------------------------- reading

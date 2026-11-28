@@ -1,13 +1,14 @@
 //! Changes to the person's project files: the write pipeline ([`writer`]), write lanes
 //! ([`lanes`]), the AI ignore rules ([`ignore`]), the path rules ([`paths`]), the line
-//! diff ([`diff`]) and the change journal with revert ([`journal`]). Only the pipeline
-//! changes a project file.
+//! diff ([`diff`]), the change journal with revert ([`journal`]) and the watcher that
+//! journals the person's own edits ([`watch`]). Only the pipeline changes a project file.
 
 pub mod diff;
 pub mod ignore;
 pub mod journal;
 pub mod lanes;
 pub mod paths;
+pub mod watch;
 pub mod writer;
 
 use std::collections::HashMap;
@@ -79,10 +80,12 @@ fn answer(done: Result<writer::WriteResult, writer::WriteError>) -> Value {
 /// "leader_conv_id", "source"}}`. `journal`: `{"root", "steps": [<apply bodies>],
 /// "then": [{"what": revert_run|revert_entry|archive|contents, "run_id", "seq", "force",
 /// "step"}]}` journaled in ducky.db, answering every step, every `then` and the runs.
+/// `diff`: `{"before", "after"}` answers `[added, removed]`.
 pub async fn probe(api: &Api, what: &str, body: &Value) -> Value {
     match what {
         "apply" => apply_probe(body).await,
         "journal" => journal_probe(api, body).await.unwrap_or_else(|err| json!({"error": err})),
+        "diff" => json!(diff::line_delta_async(text(body, "before"), text(body, "after")).await),
         _ => json!({"ok": false, "error": format!("no probe {what}")}),
     }
 }

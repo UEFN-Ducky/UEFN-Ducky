@@ -103,6 +103,9 @@ fn matched(a: &[u32], b: &[u32], ids: usize) -> usize {
 
 /// `line_delta`: (lines added, lines removed) between two texts.
 pub fn line_delta(before: &str, after: &str) -> (usize, usize) {
+    if before == after {
+        return (0, 0);
+    }
     let (a, b) = (splitlines(before), splitlines(after));
     let mut ids: HashMap<&str, u32> = HashMap::new();
     let mut id = |line: &str| {
@@ -141,6 +144,35 @@ mod tests {
         assert_eq!(line_delta("a\nb\nc\n", "a\nB\nc\n"), (1, 1));
         assert_eq!(line_delta("a\nb\nc\n", "a\nc\nb\n"), (1, 1));
         assert_eq!(line_delta("a\r\nb", "a\nb\n"), (0, 0));
+    }
+
+    /// `n` distinct lines; every `every`th one changed in the second text.
+    fn fixture(n: usize, every: usize) -> (String, String) {
+        let before: String = (0..n).map(|i| format!("let value_{i} := {i}\n")).collect();
+        let after: String = (0..n).map(|i| if i % every == 0 { format!("let value_{i} := {}\n", i + 1) } else { format!("let value_{i} := {i}\n") }).collect();
+        (before, after)
+    }
+
+    #[test]
+    fn large_and_binary_looking_texts_count_as_difflib_counts_them() {
+        let (a, b) = fixture(2_000, 50);
+        assert_eq!(line_delta(&a, &b), (40, 40));
+        let (a, b) = fixture(40_000, 100);
+        assert_eq!(line_delta(&a, &b), (400, 400));
+        // NUL and form feed: form feed is a line break to splitlines().
+        assert_eq!(line_delta("a\0b\x0cc", "a\0b\x0cd"), (1, 1));
+        assert_eq!(line_delta("\u{fffd}\u{fffd}\0", "\u{fffd}\u{fffd}\0"), (0, 0));
+    }
+
+    /// Python takes 131 ms on this; the budget is 20 ms in a release build (a debug build
+    /// is several times slower, so it gets ten times the room).
+    #[test]
+    fn forty_thousand_lines_diff_in_budget() {
+        let (a, b) = fixture(40_000, 100);
+        let budget = std::time::Duration::from_millis(if cfg!(debug_assertions) { 200 } else { 20 });
+        let started = std::time::Instant::now();
+        assert_eq!(line_delta(&a, &b), (400, 400));
+        assert!(started.elapsed() < budget, "{:?}", started.elapsed());
     }
 
     #[test]
