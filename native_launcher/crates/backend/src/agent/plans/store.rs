@@ -267,6 +267,7 @@ pub async fn save_plan(api: &Api, plan: Doc, root: &str, caller: &Caller) -> Res
         repo::plan_put(db(api).await?, ONE_LIST_PROJECT.into(), key, "project".into(), Value::Object(plan.clone())).await.map_err(failed)?;
     }
     tell_owners(api, &previous, &Value::Object(plan.clone())).await;
+    crate::agent::teams::keep::keep_members(api, &Value::Object(plan.clone())).await;
     Ok(plan)
 }
 
@@ -443,6 +444,7 @@ pub async fn delete_plan(api: &Api, chat_id: &str, root: &str) -> Res<bool> {
     let deleted = repo::plan_delete(db(api).await?, ONE_LIST_PROJECT.into(), safe_id(cid, "")).await.map_err(failed)?;
     if deleted {
         tell_owners(api, &previous, &json!({"chat_id": cid})).await;
+        crate::agent::teams::keep::forget(cid);
     }
     Ok(deleted)
 }

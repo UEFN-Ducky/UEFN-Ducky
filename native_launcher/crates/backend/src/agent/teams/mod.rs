@@ -6,6 +6,7 @@
 
 pub mod broker;
 pub mod groups;
+pub mod keep;
 pub mod orchestrator;
 pub mod seats;
 pub mod swarm;
@@ -38,9 +39,17 @@ pub fn methods() -> HashMap<&'static str, Method> {
     }
 }
 
-/// Nothing yet: the team methods are checked through `/__panel_api`.
+/// The keeper's parity probe (`/__rs/agent/teams/keep`), only under the tests; the team
+/// methods are checked through `/__panel_api`.
 pub fn routes(api: Arc<Api>) -> Router {
-    Router::new().with_state(api)
+    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
+        return Router::new();
+    }
+    let probe = move |axum::Json(body): axum::Json<Value>| {
+        let api = Arc::clone(&api);
+        async move { axum::Json(keep::probe(&api, &body).await) }
+    };
+    Router::new().route("/__rs/agent/teams/keep", axum::routing::post(probe))
 }
 
 fn text(v: Option<&Value>) -> String {
