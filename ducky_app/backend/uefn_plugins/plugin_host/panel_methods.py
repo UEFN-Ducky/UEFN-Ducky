@@ -767,6 +767,137 @@ def plugin_data_open_web(plugin_id: str) -> dict[str, Any]:
     return provider().open_web(space_id=scope["id"], plugin=pid, page="plugins")
 
 
+# --- the agents' ducky_plugin_* tools (Rust plugins/ai_drafts.rs): the parts that run
+# plugin Python (lint, py_compile, PIL, installs, the plugin test, its error log)
+
+def _caught(fn: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> dict[str, Any]:
+    try:
+        return fn(*args, **kwargs)
+    except Exception as exc:  # noqa: BLE001 — the tool answers with it
+        return {"ok": False, "error": str(exc)}
+
+
+def ai_plugin_validate(plugin_id: str) -> dict[str, Any]:
+    from backend.tools.panel.panel_ai_plugins import validate_ai_plugin
+
+    return _caught(validate_ai_plugin, str(plugin_id or ""))
+
+
+def ai_plugin_install(plugin_id: str) -> dict[str, Any]:
+    from backend.tools.panel.panel_ai_plugins import install_ai_plugin
+
+    result = _caught(install_ai_plugin, str(plugin_id or ""))
+    if result.get("ok"):
+        _push({"type": "uefn_plugins_changed"})
+    return result
+
+
+def ai_plugin_set_icon(plugin_id: str, image_path: str) -> dict[str, Any]:
+    from backend.tools.panel.panel_ai_plugins import set_ai_plugin_icon
+
+    return _caught(set_ai_plugin_icon, str(plugin_id or ""), str(image_path or ""))
+
+
+def ai_plugin_vendor(draft: str, package: str, version: str, files: list | None = None) -> dict[str, Any]:
+    """``draft``: the draft folder the Rust tool already found."""
+    from pathlib import Path
+
+    from backend.uefn_plugins.vendor import vendor_npm
+
+    return _caught(vendor_npm, Path(str(draft or "")), str(package or ""), str(version or ""), files)
+
+
+def ai_plugin_release_check(plugin_id: str, repo: str = "", zip_path: str = "", run_id: str = "") -> dict[str, Any]:
+    from backend.tools.panel.panel_ai_plugins import release_check
+
+    return _caught(release_check, str(plugin_id or ""), repo=str(repo or ""), zip_path=str(zip_path or ""),
+                   run_id=str(run_id or ""))
+
+
+def ai_plugin_api_markdown() -> dict[str, Any]:
+    from backend.tools.panel.panel_ai_plugins import plugin_api_markdown
+
+    return _caught(lambda: {"ok": True, "markdown": plugin_api_markdown()})
+
+
+def ai_plugin_note_creator(plugin_id: str, group_id: str) -> dict[str, Any]:
+    """``note_draft_creator`` for the caller's swarm group (the sidecar has no caller)."""
+    from backend.uefn_plugins import store
+
+    def note() -> dict[str, Any]:
+        data = store._swarm_trust()
+        data["drafts"][store.normalize_plugin_id(str(plugin_id or ""))] = str(group_id or "")
+        store._save_swarm_trust(data)
+        return {"ok": True}
+
+    return _caught(note) if str(group_id or "").strip() else {"ok": True}
+
+
+def ai_plugin_test(plugin_id: str, repo: str = "") -> dict[str, Any]:
+    from backend.tools.panel.panel_plugin_check import test_plugin
+
+    return _caught(test_plugin, str(plugin_id or ""), repo=str(repo or ""))
+
+
+def ai_plugin_errors(plugin_id: str, since: float = 0, limit: int = 50) -> dict[str, Any]:
+    from backend.tools.panel.panel_plugin_check import plugin_errors
+
+    return _caught(plugin_errors, str(plugin_id or ""), since=float(since or 0), limit=int(limit or 50))
+
+
+def ai_plugin_find_repo(plugin: str) -> dict[str, Any]:
+    from backend.tools.panel.panel_automations import resolve_plugin_repo
+
+    return _caught(resolve_plugin_repo, str(plugin or ""))
+
+
+def ai_plugin_data_scope(plugin_id: str, scope: str = "") -> dict[str, Any]:
+    """Before a switch: the plugin's scope summary (no ``scope``), or the copy to switch to
+    and its label for the Yes/No card (``{ok, scope_id, label}``). The Rust tool asks, then
+    calls :func:`plugin_scope_set`."""
+    from backend.tools.panel.panel_plugin_data import _team_summary
+    from backend.uefn_plugins import scopes
+    from backend.uefn_plugins.spaces import provider
+
+    pid = str(plugin_id or "").strip()
+    if not scopes.valid_plugin_id(pid):
+        return {"ok": False, "error": f"invalid plugin id: {plugin_id!r}"}
+    want = str(scope or "").strip()
+    if not want:
+        try:
+            return {"ok": True, **_team_summary(pid)}
+        except Exception as exc:  # noqa: BLE001 — the scope alone still answers
+            return {"ok": True, "scope": scopes.scope_view(scopes.active_scope(pid)), "note": f"status unavailable: {exc}"}
+    scope_id = scopes.PERSONAL if want.lower() in ("local", "personal") else want
+    if scope_id != scopes.PERSONAL and not scopes.sharing_allowed(pid):
+        return {"ok": False, "error": f"'{pid}' keeps its data on this PC only. It can't be shared."}
+    label = "Local" if scope_id == scopes.PERSONAL else f"{provider().kind_label} {want}"
+    return {"ok": True, "scope_id": scope_id, "label": label}
+
+
+# The agents' ducky_mcp_* tools (Rust plugins/mcp_tools.rs): nested MCP servers live in
+# backend.mcp_plugins (store + client pool), which only Python has yet.
+MCP_TOOLS = frozenset({
+    "ducky_mcp_list_plugins", "ducky_mcp_list_tools", "ducky_mcp_set_plugin", "ducky_mcp_test_server",
+    "ducky_mcp_upsert_server", "ducky_mcp_remove_server", "ducky_mcp_apply", "ducky_mcp_validate",
+})
+
+
+def mcp_tool(name: str, args: dict | None = None) -> dict[str, Any]:
+    import json
+
+    from backend.tools.panel import panel_mcp
+
+    tool = str(name or "")
+    if tool not in MCP_TOOLS:
+        return {"ok": False, "error": f"not an MCP settings tool: {tool!r}"}
+    try:
+        out = json.loads(getattr(panel_mcp, tool)(**dict(args or {})))
+    except Exception as exc:  # noqa: BLE001 — the tool answers with it
+        return {"ok": False, "error": str(exc)}
+    return out if isinstance(out, dict) else {"ok": True, "result": out}
+
+
 METHODS: dict[str, Callable[..., dict[str, Any]]] = {
     name: fn for name, fn in globals().items()
     if callable(fn) and not name.startswith("_") and getattr(fn, "__module__", "") == __name__

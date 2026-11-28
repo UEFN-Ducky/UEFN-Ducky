@@ -4,7 +4,9 @@
 //! [`methods`] are the panel calls answered here; [`routes`] the backend's own paths for
 //! plugins. [`start`] starts the sidecars (after the window is drawn).
 
+mod ai_drafts;
 pub mod ledger;
+mod mcp_tools;
 pub mod panel_methods;
 pub mod scopes;
 pub mod sidecar;

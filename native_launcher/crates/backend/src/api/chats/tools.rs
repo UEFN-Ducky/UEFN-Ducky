@@ -1,16 +1,20 @@
 //! The agents' chat tools (`backend/tools/panel/ducky_panel.py`): list, read, create,
-//! rename, move and archive chats, on the sidebar's own methods.
+//! rename, move and archive chats, on the sidebar's own methods; what is in the Archive;
+//! and every project Ducky knows.
 //!
 //! ponytail: `project` is not looked up: every chat is in one list, so another project's
 //! chats are these. They need the app in this process (`island_host::app`); a bare tool
 //! server answers that it isn't here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
+use super::for_teams::archived_profiles;
 use super::moves::subtree;
+use crate::api::project_paths::{documents_dir, normalize, project_slug, Known, UEFN};
 use super::{
     delete_conversation, delete_folder, for_teams, is_archive, list_conversations, list_folders, move_conversation, pystr, rename_conversation, sidebar, text, truthy, Api,
     Fields, Sidebar, ARCHIVE,
@@ -58,6 +62,8 @@ pub fn tools() -> std::collections::HashMap<&'static str, Run> {
         tool!("ducky_rename_chat", rename_chat),
         tool!("ducky_move_chat", move_chat),
         tool!("ducky_archive_chats", archive_chats),
+        tool!("ducky_list_archive", list_archive),
+        tool!("ducky_list_projects", list_projects),
     ])
 }
 
@@ -296,9 +302,152 @@ async fn archive_chats(args: &Value, who: &Value) -> Out {
     Ok(out)
 }
 
+/// `archive_tree`: archived chats as a tree, each group with what was archived with it
+/// under `inside`.
+fn archive_tree(rows: &[Value]) -> Vec<Value> {
+    let ids: HashSet<String> = rows.iter().map(|row| pystr(&row["id"])).collect();
+    let mut kids: HashMap<String, Vec<&Value>> = HashMap::new();
+    for row in rows {
+        let parent = pystr(&row["parent_conv_id"]);
+        if !parent.is_empty() && parent != pystr(&row["id"]) && ids.contains(&parent) {
+            kids.entry(parent).or_default().push(row);
+        }
+    }
+    fn node(row: &Value, kids: &HashMap<String, Vec<&Value>>, seen: &mut HashSet<String>) -> Value {
+        let id = pystr(&row["id"]);
+        seen.insert(id.clone());
+        let mut inside = Vec::new();
+        for kid in kids.get(&id).into_iter().flatten() {
+            if !seen.contains(&pystr(&kid["id"])) {
+                inside.push(node(kid, kids, seen));
+            }
+        }
+        let count: i64 = inside.iter().map(|n| 1 + n["inside_count"].as_i64().unwrap_or(0)).sum();
+        let mut out = row.clone();
+        out["inside_count"] = json!(count);
+        out["inside"] = json!(inside);
+        out
+    }
+    let children: HashSet<String> = kids.values().flatten().map(|kid| pystr(&kid["id"])).collect();
+    let mut seen = HashSet::new();
+    let mut out: Vec<Value> = rows.iter().filter(|row| !children.contains(&pystr(&row["id"]))).map(|row| node(row, &kids, &mut seen)).collect();
+    // A parent loop (a group archived inside its own ducky) has no root: list it anyway,
+    // or the badge counts chats the Archive never shows.
+    for row in rows {
+        if !seen.contains(&pystr(&row["id"])) {
+            out.push(node(row, &kids, &mut seen));
+        }
+    }
+    out
+}
+
+/// What is in the Archive: its chats as a tree and the archived ducky profiles.
+/// ponytail: newest first, as the sidebar lists chats.
+async fn list_archive(_args: &Value, _who: &Value) -> Out {
+    let api = app()?;
+    let sb = sidebar(&api).await?;
+    let mut chats: Vec<Value> = sb.chats().await?.into_iter().filter(|chat| is_archive(&text(&chat["folder_id"]))).collect();
+    chats.sort_by(|a, b| b["updated"].as_f64().unwrap_or(0.0).total_cmp(&a["updated"].as_f64().unwrap_or(0.0)));
+    let rows: Vec<Value> = chats
+        .iter()
+        .map(|chat| json!({"id": chat["id"], "title": chat["title"], "is_group": truthy(&chat["is_group"]), "updated": chat["updated"], "parent_conv_id": text(&chat["parent_conv_id"]).trim()}))
+        .collect();
+    let profiles: Vec<Value> = archived_profiles(&api).await?.iter().map(|p| json!({"id": p["id"], "name": p["name"], "kind": p["kind"]})).collect();
+    Ok(json!({"chat_count": rows.len(), "chats": archive_tree(&rows), "profiles": profiles}))
+}
+
+/// `project_flavor`: what a project is, for its icon.
+fn flavor(known: &Known, root: &str) -> &'static str {
+    if root.trim().is_empty() {
+        return "";
+    }
+    if known.kind(root) == UEFN {
+        return UEFN;
+    }
+    let path = Path::new(root);
+    let names: Vec<String> = std::fs::read_dir(path).into_iter().flatten().flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().to_lowercase()).collect();
+    let ends = |suffix: &str| names.iter().any(|name| name.ends_with(suffix));
+    let markers = ["default.project.json", "wally.toml", "aftman.toml", "rokit.toml", "foreman.toml"];
+    if markers.iter().any(|m| path.join(m).is_file()) || ends(".rbxl") || ends(".rbxlx") {
+        "roblox"
+    } else if ends(".uproject") {
+        "unreal"
+    } else if path.join("Assets").is_dir() && path.join("ProjectSettings").is_dir() {
+        "unity"
+    } else if path.join("project.godot").is_file() {
+        "godot"
+    } else {
+        "folder"
+    }
+}
+
+fn project_row(known: &Known, path: &str, active: bool) -> Value {
+    let name = Some(crate::api::file_kinds::file_name(path)).filter(|n| !n.is_empty()).unwrap_or_else(|| path.to_string());
+    // ponytail: no `mount` yet: `project_paths::island_mount_name` is private there.
+    json!({"path": path, "name": name, "slug": project_slug(path), "active": active, "kind": known.kind(path), "flavor": flavor(known, path)})
+}
+
+/// `list_panel_projects`: the opened projects newest first, then the islands on disk; the
+/// selected one first when it is neither.
+fn project_rows(known: &Known, current: &str) -> Vec<Value> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for path in known.roots() {
+        let norm = normalize(&path);
+        if norm.is_empty() || seen.contains(&norm) {
+            continue;
+        }
+        out.push(project_row(known, &norm, norm == current));
+        seen.push(norm);
+    }
+    if !current.is_empty() && !seen.iter().any(|s| s == current) {
+        out.insert(0, project_row(known, current, true));
+    }
+    out
+}
+
+async fn list_projects(_args: &Value, _who: &Value) -> Out {
+    let api = app()?;
+    let (settings, mut known) = crate::api::project_files::known(&api).await?;
+    let root = if truthy(settings.get("uefn_project_root")) { pystr(settings.get("uefn_project_root")) } else { String::new() };
+    let rows = tokio::task::spawn_blocking(move || {
+        known.documents = documents_dir();
+        project_rows(&known, &normalize(&root))
+    });
+    Ok(json!({"projects": rows.await.map_err(|stopped| stopped.to_string())?}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_archive_nests_what_left_with_a_group() {
+        let row = |id: &str, parent: &str| json!({"id": id, "parent_conv_id": parent});
+        let tree = archive_tree(&[row("g", ""), row("a", "g"), row("b", "a"), row("x", "gone"), row("l1", "l2"), row("l2", "l1")]);
+        let ids: Vec<String> = tree.iter().map(|n| pystr(&n["id"])).collect();
+        assert_eq!(ids, vec!["g", "x", "l1"]);
+        assert_eq!(tree[0]["inside_count"], 2);
+        assert_eq!(tree[0]["inside"][0]["inside"][0]["id"], "b");
+        assert_eq!(tree[2]["inside"][0]["id"], "l2");
+    }
+
+    #[test]
+    fn projects_are_listed_once_with_the_selected_one_marked() {
+        let dir = std::env::temp_dir().join(format!("ducky-projects-{}", crate::api::uuid4()));
+        let (repo, godot) = (dir.join("Repo"), dir.join("Game"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&godot).unwrap();
+        std::fs::write(godot.join("project.godot"), "").unwrap();
+        let (repo, godot) = (normalize(&repo.to_string_lossy()), normalize(&godot.to_string_lossy()));
+        let known = Known { opened: vec![repo.clone(), godot.clone(), repo.clone()], documents: dir.join("Docs"), ..Known::default() };
+        let rows = project_rows(&known, &godot);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0]["name"].clone(), rows[0]["active"].clone(), rows[0]["kind"].clone()), (json!("Repo"), json!(false), json!("folder")));
+        assert_eq!((rows[1]["active"].clone(), rows[1]["flavor"].clone()), (json!(true), json!("godot")));
+        assert_eq!(project_rows(&known, "").len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn only_an_explicit_yes_counts() {

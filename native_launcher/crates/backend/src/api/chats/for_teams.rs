@@ -189,6 +189,30 @@ pub(crate) async fn agent_profile(api: &Api, profile_id: &str) -> Result<Option<
     Ok(profile_from(&SHIPPED, &rows, id))
 }
 
+/// `list_archived_agent_profiles`: the archived duckies, shipped ones first, then custom
+/// ones in the order made; deleted ones left out.
+pub(super) async fn archived_profiles(api: &Api) -> Result<Vec<Value>, String> {
+    let store = api.repos.store().await.map_err(|e| e.to_string())?;
+    let who = api.repos.who().await.map_err(|e| e.to_string())?;
+    let rows = duckies::list_all(store, who, true).await.map_err(|e| e.to_string())?;
+    Ok(archived_from(&SHIPPED, &rows))
+}
+
+fn archived_from(shipped: &[Value], rows: &[Value]) -> Vec<Value> {
+    let row_of = |id: &Value| rows.iter().rfind(|row| row["id"] == *id);
+    let archived = |row: &Value| truthy(&row["archived"]) && !truthy(&row["deleted"]);
+    let mut out: Vec<Value> = Vec::new();
+    for template in shipped {
+        if row_of(&template["id"]).is_some_and(archived) {
+            out.extend(profile_from(shipped, rows, &text(&template["id"])));
+        }
+    }
+    for row in rows.iter().filter(|row| row["kind"] == "custom" && archived(*row) && !shipped.iter().any(|t| t["id"] == row["id"])) {
+        out.extend(profile_from(shipped, rows, &text(&row["id"])));
+    }
+    out
+}
+
 fn profile_from(shipped: &[Value], rows: &[Value], id: &str) -> Option<Value> {
     let row = rows.iter().rfind(|row| row["id"] == id);
     if let Some(template) = shipped.iter().find(|template| template["id"] == id) {

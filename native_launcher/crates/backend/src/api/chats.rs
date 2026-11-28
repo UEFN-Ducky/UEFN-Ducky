@@ -29,6 +29,7 @@ mod teams;
 mod tools;
 pub(super) use moves::removed;
 pub use tools::tools;
+pub(crate) use tools::confirm;
 pub use groups::{group_remove, group_set_leader};
 pub use local::{adopt_local_chats, delete_local_chats};
 pub use layout::apply_sidebar_layout;
