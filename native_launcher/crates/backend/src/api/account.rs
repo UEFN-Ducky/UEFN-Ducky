@@ -9,8 +9,8 @@
 //! again only while someone is signed in.
 //! A new account's data key is fetched then ([`settle`]), and what it still has in
 //! plaintext on this PC is sealed.
-//! ponytail: plugins that listen for account changes and the spaces are told by the
-//! Python backend only; they move with the plugin host.
+//! Plugins that listen for account changes, and their spaces, hear each change and each
+//! Account → Refresh ([`crate::plugins::account_changed`]).
 //! A website session with no device key keeps its data key in memory only, as Python
 //! does; a start fetches it again ([`settle_at_start`]).
 
@@ -78,6 +78,7 @@ pub(super) async fn save_login(api: &Api, mut login: Value) -> Result<(), String
         }
     }
     if was != now {
+        crate::plugins::account_changed(&was, &now);
         // Chats are the signed-in account's: every window drops the old account's at once.
         let (chats, folders) = account_rows::owned_ids(store, account::account_id_for(&was)).await.unwrap_or_default();
         api.publish(vec![json!({"type": "duckyos_account_changed", "account": now}), removed(&chats, &folders)]);
@@ -330,6 +331,9 @@ async fn identity(login: &mut Value) -> Result<(), Refused> {
 /// granted since sign-in shows; a PC with only its device key answers from the login row.
 pub async fn duckyos_get_status(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
     let login = stored(&api).await?;
+    // The same key twice: plugins that keep per-account answers ask again.
+    let key = account::key_of(&login);
+    crate::plugins::account_changed(&key, &key);
     if !truthy(&login["session_value"]) {
         return status(&api, &login).await;
     }
