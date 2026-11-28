@@ -107,9 +107,9 @@ pub async fn revive(epic_url: &str, reload_if_online: bool, boot_wait: Duration)
     if !epic_online(epic_url).await {
         return json!({"ok": false, "action": "uefn_offline", "message": format!("UEFN MCP is offline — open a project in UEFN first. {LAUNCH_HINT}")});
     }
-    // ponytail: `_refresh_boot_hooks` (deploy's toolset hook and user init) and
-    // `_port_held_by_uefn` (stale_socket) are not here yet; they come with the deploy port and a
-    // port-owner lookup.
+    // Fortnite updates wipe the EditorToolset hook: put it back before Python starts.
+    let _ = tokio::task::spawn_blocking(|| (super::deploy::install_toolset_boot().ok(), super::deploy::install_user_init().ok())).await;
+    // ponytail: no `_port_held_by_uefn` (stale_socket) yet; it comes with a port-owner lookup.
     let tried = async {
         let text = call_epic(epic_url, "IsPythonReadyForMainProject", PYTHON_TOOLSET, json!({})).await?;
         let enabled = RETURN_VALUE.captures(&text).map(|m| &m[1] == "true");

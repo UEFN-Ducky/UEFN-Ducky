@@ -118,6 +118,9 @@ class Epic(_Server):
 def stand_ins(monkeypatch, tmp_path):
     listener = Listener()
     epic = Epic(listener)
+    # The revive puts back the Documents init and the Fortnite hook: temp folders only.
+    for var in ("USERPROFILE", "HOME", "ProgramFiles", "ProgramFiles(x86)", "UEFN_DUCKY_FORTNITE_ROOT"):
+        monkeypatch.setenv(var, str(tmp_path / "home"))
     backend = _rust_backend(monkeypatch, tmp_path)
 
     def run(reload_if_online: bool = True, epic_url: str | None = None) -> tuple[dict, str]:

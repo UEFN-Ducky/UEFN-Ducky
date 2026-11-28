@@ -1,0 +1,343 @@
+//! Deploy the listener into an island (`frontend/deploy.py` `deploy_listener` and the panel's
+//! `deploy`): the `Content/Python/init_unreal.py` stub, Python turned on in the
+//! `.uefnproject`, the Documents `init_unreal.py` and the hook in Epic's EditorToolset init.
+//! Every other island file stays where it is.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use serde_json::{json, Map, Value};
+
+use crate::api::project_paths::{has_uefnproject, project_root_path};
+use crate::api::{Api, Method, Reach};
+
+/// The init every island, the Documents folder and the toolset hook run (built in).
+const INIT: &str = include_str!("../../../../../ducky_app/frontend/init_unreal.py");
+const INIT_MARKER: &str = "UEFN-Ducky managed init";
+const BOOT_MARKER: &str = "UEFN-Ducky listener boot (managed)";
+const BOOT_MODULE: &str = "ducky_listener_boot";
+const DOT_DUCKY_RULES: [&str; 6] = [".ducky", ".ducky/", "/.ducky", "/.ducky/", "**/.ducky", "**/.ducky/"];
+
+/// The once-per-process part of a deploy ran.
+static SHARED_DONE: AtomicBool = AtomicBool::new(false);
+
+fn init_text() -> String {
+    INIT.replace("\r\n", "\n")
+}
+
+/// `Path.read_text`: universal newlines.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    Ok(std::fs::read_to_string(path)?.replace("\r\n", "\n"))
+}
+
+/// `Path.write_text`: Windows line ends on Windows.
+fn write_text(path: &Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(path, if cfg!(windows) { text.replace('\n', "\r\n") } else { text.to_string() })
+}
+
+fn clear_python_cache(folder: &Path) {
+    let cache = folder.join("__pycache__");
+    if cache.is_dir() {
+        let _ = std::fs::remove_dir_all(cache);
+    }
+}
+
+fn shown(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// `resolve_uefn_project_root`: the island root for a pick (its folder, its `Content/` or
+/// its `.uefnproject`).
+pub fn resolve_root(selection: &Path) -> Result<PathBuf, String> {
+    let p = std::path::absolute(selection).unwrap_or_else(|_| selection.to_path_buf());
+    let p = std::fs::canonicalize(&p).map(|c| PathBuf::from(c.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap_or(p);
+    let named_content = p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("content"));
+    let parent = p.parent().map(Path::to_path_buf).unwrap_or_default();
+    if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("uefnproject")) {
+        return Ok(parent);
+    }
+    if p.is_dir() {
+        if has_uefnproject(&p) {
+            return Ok(p);
+        }
+        if named_content && has_uefnproject(&parent) {
+            return Ok(parent);
+        }
+        if p.join("Content").is_dir() {
+            return Ok(p);
+        }
+        if named_content && parent.join("Content").is_dir() {
+            return Ok(parent);
+        }
+    }
+    Err("Select your UEFN project folder (should contain .uefnproject or a Content folder), or pick the .uefnproject file.".into())
+}
+
+/// `ignore_dot_ducky`: `.ducky` (one person's notes) added to the island's own `.loreignore`
+/// / `.urcignore`. Never creates either file. True when a file changed.
+fn ignore_dot_ducky(island: &Path) -> bool {
+    let mut changed = false;
+    for name in [".loreignore", ".urcignore"] {
+        let path = island.join(name);
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).into_owned();
+        if text.lines().any(|line| DOT_DUCKY_RULES.contains(&line.trim())) {
+            continue;
+        }
+        let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+        let line = format!("{sep}\n# UEFN Ducky: per-person notes, never submitted\n.ducky\n");
+        let line = if cfg!(windows) { line.replace('\n', "\r\n") } else { line };
+        let appended = std::fs::OpenOptions::new().append(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+        changed |= appended.is_ok();
+    }
+    changed
+}
+
+/// `ensure_project_init`: the island's `Content/Python/init_unreal.py` stub. Islands only:
+/// a folder project never gets a `Content/Python`.
+pub fn ensure_project_init(root: &Path) -> std::io::Result<Vec<String>> {
+    if !root.is_dir() || !has_uefnproject(root) {
+        return Ok(Vec::new());
+    }
+    let dest_py = root.join("Content").join("Python");
+    std::fs::create_dir_all(&dest_py)?;
+    let dest = dest_py.join("init_unreal.py");
+    let text = init_text();
+    let mut logs = Vec::new();
+    if !(dest.is_file() && read_text(&dest).is_ok_and(|t| t.trim() == text.trim())) {
+        write_text(&dest, &text)?;
+        logs.push(format!("Installed init_unreal.py -> {}", shown(&dest)));
+    }
+    clear_python_cache(&dest_py);
+    if ignore_dot_ducky(root) {
+        logs.push(format!("Kept .ducky out of revision control -> {}", shown(root)));
+    }
+    Ok(logs)
+}
+
+/// `json.dumps(value, indent="\t")`.
+fn dumps_tabs(value: &Value) -> String {
+    let spaced = crate::store::pyjson::dumps_indent4(value);
+    let line = |l: &str| {
+        let depth = (l.len() - l.trim_start_matches(' ').len()) / 4;
+        format!("{}{}", "\t".repeat(depth), &l[depth * 4..])
+    };
+    spaced.split('\n').map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// `enable_uefn_project_python`: Beta Access Python on in the island's `.uefnproject`.
+pub fn enable_project_python(root: &Path) -> Option<String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "uefnproject")).collect();
+    files.sort();
+    let path = files.into_iter().next()?;
+    // Python reads it as plain utf-8: a byte order mark is a decode error there too.
+    let mut data: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    let py = data.as_object_mut()?.entry("dataSets").or_insert_with(|| json!({}));
+    let py = py.as_object_mut()?.entry("experimental").or_insert_with(|| json!({}));
+    let py = py.as_object_mut()?.entry("pythonExperimental").or_insert_with(|| json!({})).as_object_mut()?;
+    if py.get("bEnablePythonForProject") == Some(&Value::Bool(true)) {
+        return None;
+    }
+    py.insert("bEnablePythonForProject".into(), Value::Bool(true));
+    write_text(&path, &format!("{}\n", dumps_tabs(&data))).ok()?;
+    Some(format!("Enabled Python Editor Scripting in {}", path.file_name()?.to_string_lossy()))
+}
+
+fn home() -> PathBuf {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_default()
+}
+
+/// `_is_ducky_owned_init`: the whole file is ours (never a user's init that imports us).
+fn is_ducky_owned(text: &str) -> bool {
+    text.contains(INIT_MARKER) || text.contains("from listener.bootstrap import run") || text.contains("UEFN-Ducky user-level Python startup")
+}
+
+/// `install_user_init_unreal`: Documents/UnrealEngine/Python/init_unreal.py, which UEFN runs
+/// when it turns Python on before the island's Content mounts. A user's own init keeps its
+/// text and gets a two-line import of ours.
+pub fn install_user_init() -> std::io::Result<Option<String>> {
+    let dir = home().join("Documents").join("UnrealEngine").join("Python");
+    let (dest, alt) = (dir.join("init_unreal.py"), dir.join("ducky_init_unreal.py"));
+    let text = init_text();
+    std::fs::create_dir_all(&dir)?;
+    let sync_alt = || -> std::io::Result<Option<String>> {
+        if !alt.is_file() || read_text(&alt)?.trim() == text.trim() {
+            return Ok(None);
+        }
+        write_text(&alt, &text)?;
+        Ok(Some(format!("Updated leftover {}", shown(&alt))))
+    };
+    if dest.is_file() {
+        let existing = read_text(&dest)?;
+        if existing.trim() == text.trim() {
+            let extra = sync_alt()?;
+            clear_python_cache(&dir);
+            return Ok(extra);
+        }
+        if is_ducky_owned(&existing) {
+            write_text(&dest, &text)?;
+            let extra = sync_alt()?;
+            clear_python_cache(&dir);
+            return Ok(Some(extra.unwrap_or_else(|| format!("Replaced stale Documents init_unreal.py -> {}", shown(&dest)))));
+        }
+        if !alt.is_file() || read_text(&alt)?.trim() != text.trim() {
+            write_text(&alt, &text)?;
+        }
+        if !existing.contains("import ducky_init_unreal") {
+            let shim = format!(
+                "{}\n\n# UEFN-Ducky — load AppData listener (ForceEnablePython race fix)\ntry:\n    import ducky_init_unreal  # noqa: F401\nexcept Exception:\n    pass\n",
+                existing.trim_end()
+            );
+            write_text(&dest, &shim)?;
+            clear_python_cache(&dir);
+            return Ok(Some(format!("Hooked UEFN-Ducky into existing {}", shown(&dest))));
+        }
+        clear_python_cache(&dir);
+        return Ok(Some(format!("Updated {}", shown(&alt))));
+    }
+    write_text(&dest, &text)?;
+    sync_alt()?;
+    clear_python_cache(&dir);
+    Ok(Some(format!("Installed user init_unreal.py -> {}", shown(&dest))))
+}
+
+fn fortnite_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(env) = std::env::var("UEFN_DUCKY_FORTNITE_ROOT").ok().filter(|v| !v.trim().is_empty()) {
+        roots.push(PathBuf::from(env.trim()));
+    }
+    for (var, default) in [("ProgramFiles", r"C:\Program Files"), ("ProgramFiles(x86)", r"C:\Program Files (x86)")] {
+        let base = std::env::var(var).unwrap_or_else(|_| default.into());
+        if !base.is_empty() {
+            roots.push(PathBuf::from(base).join("Epic Games").join("Fortnite"));
+        }
+    }
+    roots
+}
+
+fn boot_hook() -> String {
+    format!("\n# --- {BOOT_MARKER} ---\ntry:\n    import {BOOT_MODULE}  # noqa: F401\nexcept Exception:\n    pass\n# --- end {BOOT_MARKER} ---\n")
+}
+
+/// `install_toolset_listener_boot`: hook Epic's EditorToolset `init_unreal.py` (the only one
+/// UEFN runs when Toolsets turn Python on). Fortnite updates wipe it, so every deploy and
+/// revive puts it back; a file is rewritten only when its text changed.
+pub fn install_toolset_boot() -> std::io::Result<String> {
+    let rel: PathBuf = ["Engine", "Plugins", "Experimental", "Toolsets", "EditorToolset", "Content", "Python"].iter().collect();
+    let Some(dir) = fortnite_roots().into_iter().map(|r| r.join(&rel)).find(|d| d.is_dir() && d.join("init_unreal.py").is_file()) else {
+        return Ok("Toolset listener boot skipped: EditorToolset Python dir not found".into());
+    };
+    let text = init_text();
+    let boot = dir.join(format!("{BOOT_MODULE}.py"));
+    if read_text(&boot).ok().as_deref() != Some(text.as_str()) {
+        write_text(&boot, &text)?;
+        clear_python_cache(&dir);
+    }
+    let init = dir.join("init_unreal.py");
+    let mut existing = read_text(&init)?;
+    if existing.contains(BOOT_MARKER) && existing.contains(&format!("import {BOOT_MODULE}")) {
+        return Ok(format!("Toolset listener boot ok: {}", shown(&boot)));
+    }
+    // A broken earlier hook goes before a clean one is added.
+    if let (Some(start), Some(end)) = (existing.find(&format!("# --- {BOOT_MARKER}")), existing.find(&format!("# --- end {BOOT_MARKER}"))) {
+        if end > start {
+            let cut = existing[end..].find('\n').map_or(existing.len(), |n| end + n + 1);
+            existing = format!("{}\n", format!("{}{}", &existing[..start], &existing[cut..]).trim_end());
+        }
+    }
+    write_text(&init, &format!("{}{}", existing.trim_end(), boot_hook()))?;
+    Ok(format!("Hooked UEFN-Ducky into EditorToolset init_unreal.py (+ {BOOT_MODULE}.py)"))
+}
+
+/// `refresh_inits`: Ducky's init on the island, in Documents and in the Engine hook.
+/// ponytail: Python also refreshes every known island; that sweep comes with the project list.
+pub fn refresh_inits(root: &Path) -> Vec<String> {
+    let mut logs = match ensure_project_init(root) {
+        Ok(logs) => logs,
+        Err(e) => vec![format!("init refresh failed for {}: {e}", shown(root))],
+    };
+    match install_user_init() {
+        Ok(msg) => logs.extend(msg),
+        Err(e) => logs.push(format!("Documents init failed: {e}")),
+    }
+    match install_toolset_boot() {
+        Ok(msg) => logs.push(msg),
+        Err(e) => logs.push(format!("Toolset listener boot hook failed: {e}")),
+    }
+    logs
+}
+
+/// `deploy_listener`: the island's stub and its Python flag; the first shared call in a
+/// process also refreshes Documents and the Engine hook and adds the listener hint.
+pub fn deploy_listener(root: &Path, port: u16, shared: bool) -> Vec<String> {
+    let do_shared = shared && !SHARED_DONE.swap(true, Ordering::SeqCst);
+    let mut logs = if do_shared {
+        refresh_inits(root)
+    } else {
+        ensure_project_init(root).unwrap_or_else(|e| vec![format!("init refresh failed for {}: {e}", shown(root))])
+    };
+    logs.extend(enable_project_python(root));
+    // ponytail: Epic's Editor.ini Auto Start, the skill sync and the Controlled folder access
+    // hint come with the Epic probe, skills and folder access ports.
+    if do_shared {
+        logs.push(format!("Listener port fixed at {port}"));
+        logs.push(
+            "Listener: with UEFN MCP Toolsets, ForceEnablePython only runs Engine EditorToolset init_unreal — Ducky hooks that file \
+             (ducky_listener_boot). Restart UEFN after Deploy, or Tools → Execute Python Script → %LOCALAPPDATA%/UEFN-Ducky/listener/launch_listener.py"
+                .into(),
+        );
+    }
+    logs
+}
+
+/// The panel's Deploy: `project_path`, else the selected project.
+async fn deploy(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    let mut path = args.get("project_path").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+    if path.is_empty() {
+        let fields = match api.repos.settings().await {
+            Ok(settings) => settings.load_fields().await.unwrap_or_default(),
+            Err(_) => Map::new(),
+        };
+        path = fields.get("uefn_project_root").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+    }
+    // ponytail: Python opens a folder picker here; the page's own picker covers it.
+    if path.is_empty() {
+        return Ok(json!(["No project selected. Pick a project in the header (folder dropdown) or Agent settings, then try again."]));
+    }
+    if project_root_path(&path).is_ok_and(|root| !has_uefnproject(&root)) {
+        let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return Ok(json!([format!("{name} is a folder project. The UEFN listener only deploys to islands (folders with a .uefnproject file).")]));
+    }
+    let root = match resolve_root(Path::new(&path)) {
+        Ok(root) => root,
+        Err(e) => return Ok(json!([format!("Invalid project: {e}")])),
+    };
+    let port = super::listener::listener().port();
+    let lines = tokio::task::spawn_blocking(move || deploy_listener(&root, port, true)).await.map_err(|e| e.to_string())?;
+    // ponytail: the deploy-worked note, the recent-projects row and the failure report come
+    // with the project registry's port.
+    Ok(json!(lines))
+}
+
+pub fn methods() -> Vec<(&'static str, Method)> {
+    vec![("deploy", Method { run: |api, args| Box::pin(deploy(api, args)), reach: Reach::Anyone })]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_indent_like_python() {
+        let out = dumps_tabs(&json!({"a": {"b": [1, "é"]}, "c": {}}));
+        assert_eq!(out, "{\n\t\"a\": {\n\t\t\"b\": [\n\t\t\t1,\n\t\t\t\"\\u00e9\"\n\t\t]\n\t},\n\t\"c\": {}\n}");
+    }
+
+    #[test]
+    fn the_init_is_ours() {
+        assert!(is_ducky_owned(&init_text()));
+        assert!(!is_ducky_owned("import unreal\nimport ducky_init_unreal\n"));
+    }
+}

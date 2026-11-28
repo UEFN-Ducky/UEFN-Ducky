@@ -2,9 +2,11 @@
 //! write takes ([`gateway`]), a Verse build's save-first step ([`save_first`]), the island
 //! watch's host ([`island_host`]), the guard against the other PC's locks ([`island_locks`])
 //! and the change record of editor commands ([`editor_ops`], [`editor_record`]). Its panel
-//! methods are Restart listener ([`revive`]) and the listener status ([`status`]); Epic's and the person's nested MCP servers are
+//! methods are Restart listener ([`revive`]), the listener status ([`status`]) and Deploy
+//! ([`deploy`]); Epic's and the person's nested MCP servers are
 //! `crate::mcp::nested`.
 
+pub mod deploy;
 pub mod editor_ops;
 pub mod editor_record;
 pub mod gateway;
@@ -25,7 +27,7 @@ use serde_json::{json, Value};
 use crate::api::{Api, Method};
 
 pub fn methods() -> HashMap<&'static str, Method> {
-    revive::methods().into_iter().chain(status::methods()).collect()
+    revive::methods().into_iter().chain(status::methods()).chain(deploy::methods()).collect()
 }
 
 /// Test routes: one listener command on a stand-in listener's port, its health, and the lease.
