@@ -362,10 +362,29 @@ def test_a_report_of_this_pc_has_the_same_parts_and_reads_the_same_files(health,
     assert abs(ours["pc"]["processes"] - theirs["pc"]["processes"]) < 60 and ours["pc"]["top_apps"]
     assert ours["ducky_total"]["parts"]["app"] > 1 and ours["ducky_total"]["idle"] is False
     assert all(list(found) == ["severity", "what", "why", "fix"] for found in ours["findings"])
+    # No terminal is open in either backend: the same counts, by value.
+    assert ours["terminals"] == {"open": 0, "agent_owned": 0}
+    if "error" not in theirs["terminals"]:
+        assert ours["terminals"] == theirs["terminals"]
     # A second report, with the perf part asked for: the folders are not walked again.
     (base / "chats/p/more.bin").write_bytes(b"x" * 3_000_000)
     again = rust_store.call("ducky_health_snapshot", True)[1]["result"]
-    assert again["storage"]["chats_mb"] == 2.7 and "perf" in again and list(again)[-1] == "findings"
+    assert again["storage"]["chats_mb"] == 2.7 and list(again)[-1] == "findings"
+    assert again["perf"] == plain(health.py._perf())
+
+
+@pytest.mark.parametrize("report", [
+    {"ok": True, "session_id": "session-1", "kinds": {"bridge": {"count": 3, "p95_ms": 12.5}}, "hints": ["Zoë ünïcödé"]},
+    {"ok": True, "slowest": [{"name": f"call {n} — é", "duration_ms": n * 1.5} for n in range(400)]},
+    [1, 2],
+])  # fmt: skip
+def test_the_perf_part_is_the_saved_report_or_its_excerpt(health, rust_store, report):
+    from backend.store.repos import kv
+
+    kv.set_doc("cache_docs", "perf_report_latest", report)
+    ours = rust_store.call("ducky_health_snapshot", True)[1]["result"]["perf"]
+    assert ours == plain(health.py._perf())
+    assert ("excerpt" in ours) == (len(json.dumps(report)) >= 6000)
 
 
 def test_self_care_frees_the_same_and_refuses_the_same(health, rust_store):
@@ -390,6 +409,9 @@ def test_self_care_frees_the_same_and_refuses_the_same(health, rust_store):
     assert ours["freed_mb"] == theirs["freed_mb"] == 2.1 and ours["action"] == theirs["action"] == "trim_caches"
     assert list(ours) == list(theirs) and ours["app_memory_mb"]["before"] > 1 and ours["app_memory_mb"]["after"] > 1
     assert list(care("collect_garbage")) == list(health.py.self_care("collect_garbage"))
-    # What the sandbox, terminal and UEFN services do is theirs to answer: asked here, it says so and does nothing.
-    for theirs_only in ("stop_sandbox", "close_idle_terminals", "prune_sandboxes", "free_uefn_memory"):
+    # The terminals are this backend's: none is open, so none closes, and the answer reads the same.
+    closing = care("close_idle_terminals")
+    assert list(closing) == list(health.py.self_care("close_idle_terminals")) and closing["closed"] == []
+    # What the sandbox and UEFN services do is theirs to answer: asked here, it says so and does nothing.
+    for theirs_only in ("stop_sandbox", "prune_sandboxes", "free_uefn_memory"):
         assert care(theirs_only) == {"ok": False, "error": f"{theirs_only} is not answered by this backend yet."}

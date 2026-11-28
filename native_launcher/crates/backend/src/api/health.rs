@@ -12,11 +12,15 @@
 //!
 //! ponytail: `hot_threads` stays empty (no per-thread CPU here: a busy backend shows in
 //! `core_wait_ms`); add thread times when a hot thread needs a name.
-//! ponytail: the parts other services own are empty until those services are answered
-//! here: sandbox programs, terminals, running agents, agent hosts, agents in the window,
-//! the graphics card, the window's last hour, auto-heal, the perf report, and when a
-//! plugin was last called. With no running agents known, Ducky is never called idle, and
-//! the self-care actions that belong to those services answer that they are not here.
+//! The terminals are this backend's own ([`crate::terminals`]); the perf report is the
+//! one the app window last saved (`cache_docs/perf_report_latest`).
+//! ponytail: the parts the Python services still own are empty until those services are
+//! answered here: sandbox programs (`backend/sandbox`), running agents and agent hosts
+//! (the chat host), agents in the window, the window's last hour and auto-heal (the
+//! Python window), the graphics card (`frontend/gpu_memory.py`), and when a plugin was
+//! last called (the Python plugin pool). With no running agents known, Ducky is never
+//! called idle, and the self-care actions that belong to those services answer that
+//! they are not here.
 
 mod findings;
 
@@ -47,7 +51,12 @@ const SHELLS: [&str; 7] = ["bash.exe", "sh.exe", "powershell.exe", "pwsh.exe", "
 const AGENT_CLIS: [&str; 4] = ["claude", "codex", "cursor-agent", "gemini"];
 pub const ACTIONS: [&str; 8] = ["stop_sandbox", "close_idle_terminals", "stop_orphan_bridges", "trim_caches", "prune_sandboxes", "collect_garbage", "free_ducky_memory", "free_uefn_memory"];
 /// The actions whose service is still answered by the Python backend.
-const NOT_HERE: [&str; 4] = ["stop_sandbox", "close_idle_terminals", "prune_sandboxes", "free_uefn_memory"];
+const NOT_HERE: [&str; 3] = ["stop_sandbox", "prune_sandboxes", "free_uefn_memory"];
+/// `close_idle_terminals` closes every agent terminal that is done: "now" is pushed past
+/// the quiet time.
+const ALL_QUIET_S: f64 = 24.0 * 3600.0;
+/// A perf report longer than this is cut to an excerpt (`_perf`).
+const PERF_MAX: usize = 6000;
 /// % of a core over the sample: a worker this busy is in a call.
 const WORKER_BUSY_CPU: f64 = 0.5;
 /// The process look: a one second CPU sample and a few command lines.
@@ -515,7 +524,7 @@ fn process_parts(procs: &Table, cpu: &HashMap<i64, f64>, memory: (u64, u64), own
         "pid": me_pid,
         "memory_mb": mb(me.rss as f64),
         "private_mb": mb(me.private as f64),
-        "threads": me.threads,
+        "threads": threads_of(me),
         "handles": (me.handles != 0).then_some(me.handles),
         "cpu_percent": used(me_pid),
         "uptime_min": uptime,
@@ -581,6 +590,59 @@ fn process_parts(procs: &Table, cpu: &HashMap<i64, f64>, memory: (u64, u64), own
     parts.into_iter().map(|(key, value)| (key.to_string(), value)).collect()
 }
 
+/// A process's thread count. macOS's process table has none (one `ps` cannot say), so
+/// there it is asked of the one process the report names.
+fn threads_of(proc: &Proc) -> u32 {
+    #[cfg(target_os = "macos")]
+    if proc.threads == 0 {
+        return mac_threads(proc.pid);
+    }
+    proc.threads
+}
+
+/// `proc_pidinfo(PROC_PIDTASKINFO)`'s thread count; 0 when it can't be asked.
+#[cfg(target_os = "macos")]
+fn mac_threads(pid: i64) -> u32 {
+    /// `struct proc_taskinfo` (`<sys/proc_info.h>`).
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)] // the layout the call fills; only the thread count is read
+    struct TaskInfo {
+        sizes_and_times: [u64; 6],
+        counters: [i32; 9],
+        threadnum: i32,
+        numrunning: i32,
+        priority: i32,
+    }
+    extern "C" {
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut std::ffi::c_void, size: i32) -> i32;
+    }
+    const PROC_PIDTASKINFO: i32 = 4;
+    let mut info = TaskInfo::default();
+    let size = std::mem::size_of::<TaskInfo>() as i32;
+    let Ok(pid) = i32::try_from(pid) else { return 0 };
+    // SAFETY: the buffer is this frame's, of the size passed.
+    let wrote = unsafe { proc_pidinfo(pid, PROC_PIDTASKINFO, 0, std::ptr::addr_of_mut!(info).cast(), size) };
+    if wrote == size { u32::try_from(info.threadnum).unwrap_or(0) } else { 0 }
+}
+
+/// `_terminals`: the terminals this backend runs, and how many an agent owns.
+fn terminals() -> Value {
+    let rows = crate::terminals::manager::MANAGER.list();
+    let agent_owned = rows.iter().filter(|row| truthy(&row["conv_id"]) || truthy(&row["chat"])).count();
+    json!({"open": rows.len(), "agent_owned": agent_owned})
+}
+
+/// `_perf`: the last saved perf report, or an excerpt of it when it is long.
+fn perf_part(report: Option<Value>) -> Value {
+    let report = report.filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let text = crate::store::pyjson::dumps_ascii(&report);
+    if text.len() < PERF_MAX {
+        return report;
+    }
+    json!({"note": "perf report trimmed (ducky_perf_report has all of it)", "excerpt": &text[..PERF_MAX]})
+}
+
 /// `ducky_health` from an agent's tool server, and the Settings health card.
 pub async fn ducky_health_snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     start_core_wait();
@@ -610,7 +672,7 @@ pub async fn ducky_health_snapshot(api: Arc<Api>, args: Fields) -> Result<Value,
         "uefn": take("uefn"),
         "pc": take("pc"),
         "sandboxes": {"count": sandboxes, "programs": [], "programs_memory_mb": 0.0},
-        "terminals": {"open": 0, "agent_owned": 0},
+        "terminals": terminals(),
         "storage": storage,
         "running_agents": {"count": 0, "agents": []},
         "agent_hosts": [],
@@ -622,7 +684,14 @@ pub async fn ducky_health_snapshot(api: Arc<Api>, args: Fields) -> Result<Value,
         "tool_fallbacks": falls,
     });
     if args.get("detail").is_some_and(truthy) {
-        out["perf"] = json!({"error": "The perf report is not read by this backend yet."});
+        let report = match api.repos.store().await {
+            Ok(store) => crate::store::kv::get_doc(store, "cache_docs", "perf_report_latest".into()).await.map_err(|failed| failed.0),
+            Err(failed) => Err(failed.0),
+        };
+        out["perf"] = match report {
+            Ok(report) => perf_part(report),
+            Err(failed) => json!({"error": failed}),
+        };
     }
     let found = findings::findings(&out, now());
     out["findings"] = found.into();
@@ -687,12 +756,16 @@ fn stop_orphan_bridges() -> Vec<Value> {
 /// Free what Ducky itself holds and no longer uses (`free_ducky_memory`): orphaned
 /// bridges and tool servers, idle plugin workers, the video cache. Never a running
 /// turn, UEFN, or anything outside Ducky. `{freed_mb, did: [..]}`.
-fn free_ducky_memory(base: &Path) -> Fields {
+/// `terminals_closed`: the idle agent terminals closed just before (it needs the runtime).
+fn free_ducky_memory(base: &Path, terminals_closed: usize) -> Fields {
     let before = own_rss();
     let mut did: Vec<String> = Vec::new();
     let bridges = stop_orphan_bridges();
     if !bridges.is_empty() {
         did.push(plural(bridges.len() as i64, "leftover bridge", "leftover bridges"));
+    }
+    if terminals_closed > 0 {
+        did.push(plural(terminals_closed as i64, "idle terminal", "idle terminals"));
     }
     let (procs, cpu) = proc::sample(Duration::from_secs(1));
     let idle = idle_plugin_workers(&procs, &cpu, i64::from(std::process::id()), now(), &HashMap::new(), &proc::cmdline);
@@ -704,8 +777,9 @@ fn free_ducky_memory(base: &Path) -> Fields {
     Fields::from_iter([("freed_mb".to_string(), round_to(freed, 1).into()), ("did".to_string(), did.into())])
 }
 
-/// One self-care action, on a blocking thread.
-fn care(base: &Path, action: &str) -> Value {
+/// One self-care action, on a blocking thread. `closed`: the agent terminals the caller
+/// closed first, for the actions that close them.
+fn care(base: &Path, action: &str, closed: Vec<String>) -> Value {
     if NOT_HERE.contains(&action) {
         return json!({"ok": false, "error": format!("{action} is not answered by this backend yet.")});
     }
@@ -719,11 +793,17 @@ fn care(base: &Path, action: &str) -> Value {
         "trim_caches" => {
             done.insert("freed_mb".into(), trim_caches(base).into());
         }
-        // Nothing here waits for a collector: memory is given back when its owner goes.
+        "close_idle_terminals" => {
+            done.insert("closed".into(), closed.into());
+            // ponytail: Python also says why each one stayed open (`kept`); this manager keeps no reasons.
+            done.insert("kept".into(), json!({}));
+        }
+        // Nothing here waits for a collector: memory is given back when its owner goes, so
+        // there is never anything to free. Kept so an agent's call still answers.
         "collect_garbage" => {
             done.insert("objects_freed".into(), 0.into());
         }
-        "free_ducky_memory" => done.extend(free_ducky_memory(base)),
+        "free_ducky_memory" => done.extend(free_ducky_memory(base, closed.len())),
         _ => return json!({"ok": false, "error": format!("action must be one of: {}.", ACTIONS.join(", "))}),
     }
     done.insert("app_memory_mb".into(), json!({"before": mb(before), "after": mb(own_rss())}));
@@ -734,7 +814,12 @@ fn care(base: &Path, action: &str) -> Value {
 pub async fn ducky_self_care_run(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let action = args.get("action").filter(|action| truthy(action)).map(pystr).unwrap_or_default().trim().to_string();
     let base = api.repos.data_dir().to_path_buf();
-    tokio::task::spawn_blocking(move || care(&base, &action)).await.map_err(|stopped| stopped.to_string())
+    let closed = if ["close_idle_terminals", "free_ducky_memory"].contains(&action.as_str()) {
+        crate::terminals::manager::MANAGER.close_idle(&api, now() + ALL_QUIET_S).await
+    } else {
+        Vec::new()
+    };
+    tokio::task::spawn_blocking(move || care(&base, &action, closed)).await.map_err(|stopped| stopped.to_string())
 }
 
 // ----------------------------------------------------------------------- the tests' way in
