@@ -53,7 +53,7 @@ fn testing() -> bool {
 
 /// Start `argv` without waiting (some openers return only when the window closes), or
 /// record it under the tests. `stdin`: text piped in (the clipboard).
-fn launch(argv: Vec<String>, stdin: Option<Vec<u8>>) -> bool {
+pub(crate) fn launch(argv: Vec<String>, stdin: Option<Vec<u8>>) -> bool {
     if testing() {
         kept().opened.push(argv);
         return true;

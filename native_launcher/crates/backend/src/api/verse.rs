@@ -2,6 +2,7 @@
 //! Problems list's cache, its verse-lsp, the project scan, UEFN's workflow server and
 //! the source control pane's `urc.exe` calls.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -239,6 +240,296 @@ pub async fn urc_commit(api: Arc<Api>, args: Fields) -> Result<Value, String> {
 
 pub async fn urc_push(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
     Ok(urc::push())
+}
+
+// ------------------------------------------------------------------ the agents' Verse tools
+// (`backend/tools/verse/verse_diagnostics.py`)
+//
+// ponytail: a build answers when it ends or fails (no popup / still-building answers,
+// no compile hints, verse stats or level reload after a clean build).
+
+const OFFLINE_SCAN_NOTE: &str = "Offline LSP scan. It does NOT detect effect (no_rollback/transacts), module-access, or ambiguous-identifier \
+                                 errors. Run workspace_compile_verse before wire_*/set_verse_editable/set_npc_definition_behavior.";
+const WORKFLOW_NOT_CONNECTED: &str = "UEFN Workflow Server not connected — open the project in UEFN, then retry once";
+const AGENT_SCAN: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Island root to (seconds of its last real UEFN build, its error count).
+static LAST_COMPILE: std::sync::Mutex<Option<HashMap<String, (f64, i64)>>> = std::sync::Mutex::new(None);
+
+type Out = Result<Value, String>;
+
+fn agent_app() -> Result<Arc<Api>, String> {
+    crate::bridge::island_host::app().cloned().ok_or_else(|| "Ducky's window is not in this process.".to_string())
+}
+
+fn answered(tool: &str, args: &Value, out: Out) -> Value {
+    use crate::tools::core::{arg_bool, error, text, tool_json};
+    match out {
+        Ok(value) => text(tool_json(&value, arg_bool(args, "pretty"))),
+        Err(message) => error(tool, message),
+    }
+}
+
+macro_rules! tool {
+    ($name:literal, $run:ident) => {
+        ($name, (|args: Value, who: Value| -> crate::tools::Called {
+            Box::pin(async move {
+                let out = $run(&args, &who).await;
+                answered($name, &args, out)
+            })
+        }) as crate::tools::Run)
+    };
+}
+
+/// Register: the agents' Verse tools, in `tools::table()`'s shape.
+pub fn tools() -> HashMap<&'static str, crate::tools::Run> {
+    HashMap::from([
+        tool!("workspace_list_verse_errors", list_verse_errors),
+        tool!("workspace_open_verse_file", open_verse_file),
+        tool!("workspace_compile_verse", compile_verse),
+        tool!("workspace_push_verse_changes", push_verse_tool),
+    ])
+}
+
+/// `_project_root`: the calling agent's project (the one its write tools write into),
+/// else the open one; and whether the Verse editor is on.
+async fn agent_place(api: &Api, who: &Value) -> Result<(Place, bool), String> {
+    let folders: Vec<Value> = who["workspace_folders"].as_str().and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default();
+    let first = folders.iter().find(|f| truthy(f)).map(pystr);
+    let asked = first.or_else(|| who["project_root"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(String::from));
+    let args = Fields::from_iter(asked.map(|root| ("project_root".to_string(), json!(root))));
+    named(api, &args).await
+}
+
+/// `diagnostics_on_pc`: macOS checks Verse on the account's PC.
+fn diagnostics_on_pc() -> Option<Value> {
+    cfg!(target_os = "macos").then(|| {
+        json!({"ok": true, "lsp": "remote", "files": [], "complete": false, "open_remote": [],
+               "note": "Verse diagnostics run on your PC: open its Ducky (Duckies → your PC) and check or build Verse there. \
+                        This Mac has no verse-lsp; never report Verse here as clean."})
+    })
+}
+
+/// `_scan_within_limit`: the island's stale files (all with `full`) checked, at most
+/// [`AGENT_SCAN`]; true when the scan finished. One that runs over is stopped.
+async fn scan_within_limit(api: &Arc<Api>, place: &Place, full: bool) -> bool {
+    let scan_id = scan::next_id();
+    let announced = !scan::is_active(&place.root);
+    if announced {
+        api.publish(vec![json!({"type": "verse_diagnostics_progress", "project_root": place.root, "phase": "started", "scan_id": scan_id, "index": 0, "path": ""})]);
+    }
+    let ask = scan::Ask { root: place.root.clone(), slug: place.slug.clone(), full, announced, scan_id };
+    let app = Arc::clone(api);
+    let mut job = tokio::spawn(async move { scan::scan(&app, &ask).await });
+    if tokio::time::timeout(AGENT_SCAN, &mut job).await.is_ok() {
+        return true;
+    }
+    if let Some(session) = scan::unhook() {
+        session.stop();
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), job).await;
+    false
+}
+
+async fn stale_now(api: &Api, place: &Place) -> Result<Vec<String>, String> {
+    let (files, at) = (stored(api, &place.slug).await?, place.root.clone());
+    let mut stale = blocking(move || diagnostics::stale_keys(Path::new(&at), &files)).await?;
+    stale.sort();
+    Ok(stale)
+}
+
+/// `_defer_to_clean_build`: a clean UEFN build newer than every flagged file outranks
+/// verse-lsp. ponytail: its time is said in UTC.
+fn defer_to_clean_build(root: &str, payload: &mut Value) {
+    let built = LAST_COMPILE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(root).copied());
+    let files = payload["files"].as_array().cloned().unwrap_or_default();
+    let (flagged, clean): (Vec<Value>, Vec<Value>) = files.into_iter().partition(|f| truthy(&f["errors"]));
+    let Some((at, 0)) = built else { return };
+    if flagged.is_empty() {
+        return;
+    }
+    let stamp = |f: &Value| -> Option<f64> {
+        let modified = std::fs::metadata(Path::new(root).join(f["path"].as_str()?)).ok()?.modified().ok()?;
+        Some(modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64())
+    };
+    let Some(newest) = flagged.iter().map(stamp).collect::<Option<Vec<f64>>>().and_then(|all| all.into_iter().reduce(f64::max)) else { return };
+    if newest >= at {
+        return;
+    }
+    let day = at as u64 % 86_400;
+    let count = flagged.len();
+    payload["files"] = clean.into();
+    payload["lsp_only"] = flagged.into();
+    payload["note"] = format!(
+        "UEFN's last Verse build ({:02}:{:02}:{:02}) is newer than every flagged file and had 0 errors: the {count} file(s) in lsp_only are verse-lsp \
+         disagreements, not errors. Do not edit code for them.",
+        day / 3600,
+        day % 3600 / 60,
+        day % 60
+    )
+    .into();
+}
+
+async fn list_verse_errors(args: &Value, who: &Value) -> Out {
+    let api = agent_app()?;
+    let (place, enabled) = agent_place(&api, who).await?;
+    if !enabled {
+        return Err("Verse editor is disabled".into());
+    }
+    if !place.root.is_empty() && place.folder {
+        return Ok(json!({"ok": true, "folder_project": true, "files": [], "note": "Folder project: no Verse to check."}));
+    }
+    if let Some(remote) = diagnostics_on_pc() {
+        return Ok(remote);
+    }
+    if place.root.is_empty() {
+        return Err("No UEFN project root configured in panel settings".into());
+    }
+    let on = |name: &str, default: bool| args.get(name).map_or(default, |_| crate::tools::core::arg_bool(args, name));
+    let (full, rescan) = (on("full", false), on("rescan", true));
+    let mut finished = true;
+    if rescan && (full || !stale_now(&api, &place).await?.is_empty()) {
+        finished = scan_within_limit(&api, &place, full).await;
+    }
+    let (files, at) = (stored(&api, &place.slug).await?, place.root.clone());
+    let mut payload = blocking(move || diagnostics::for_ui(Path::new(&at), files)).await?;
+    let shown = payload["files"].clone();
+    api.publish(vec![json!({"type": "verse_diagnostics_sync", "files": shown, "replace": true, "project_root": place.root})]);
+    payload["project_root"] = json!(place.root);
+    payload["note"] = json!(OFFLINE_SCAN_NOTE);
+    defer_to_clean_build(&place.root, &mut payload);
+    if !finished {
+        let unchecked = stale_now(&api, &place).await?;
+        payload["complete"] = json!(false);
+        payload["note"] = json!(format!(
+            "The check stopped after {} s with {} file(s) not checked yet (listed in unchecked; recently changed files go first). A file in unchecked has NOT been \
+             checked: call this once more to continue, and never report such a file as clean. {OFFLINE_SCAN_NOTE}",
+            AGENT_SCAN.as_secs(),
+            unchecked.len()
+        ));
+        payload["unchecked"] = json!(unchecked.into_iter().take(50).collect::<Vec<_>>());
+    }
+    Ok(payload)
+}
+
+/// `build_open_verse_file_batch`: open, scroll to, flash, clear.
+fn open_batch(rel: &str, line: i64, column: i64) -> Value {
+    let range = json!({"startLine": line, "startCol": column, "endLine": line, "endCol": column});
+    json!({
+        "actions": [
+            {"type": "open_file", "path": rel, "activate": false},
+            {"type": "scroll_to", "path": rel, "range": range, "durationMs": 200},
+            {"type": "highlight", "path": rel, "range": range, "style": "agent_cursor", "durationMs": 600},
+            {"type": "clear_decorations", "path": rel},
+        ],
+        "conv_id": "",
+    })
+}
+
+async fn open_verse_file(args: &Value, who: &Value) -> Out {
+    let api = agent_app()?;
+    let (place, enabled) = agent_place(&api, who).await?;
+    if !enabled {
+        return Err("Verse editor is disabled".into());
+    }
+    let rel = crate::tools::core::arg_str(args, "relative_path").trim().replace('\\', "/");
+    if !rel.to_lowercase().ends_with(".verse") {
+        return Err("Only .verse files are supported".into());
+    }
+    // ponytail: the path is joined to the caller's root, not checked against its lanes.
+    let absolute = Path::new(&place.root).join(rel.trim_start_matches('/')).to_string_lossy().into_owned();
+    let at = |name: &str| args.get(name).filter(|v| !v.is_null()).map_or(1, int);
+    let (line, column) = (at("line"), at("column"));
+    api.publish(vec![json!({"type": "editor_batch", "editor_batch": open_batch(&rel, line.max(1), column.max(1))})]);
+    Ok(json!({"path": rel, "absolute": absolute, "line": line, "column": column}))
+}
+
+/// Connect (1 s in Python) when not connected; the refusal's words when it fails.
+async fn workflow_link(api: &Arc<Api>) -> Result<(), String> {
+    if workflow::connected() {
+        return Ok(());
+    }
+    let said = workflow::connect(api).await;
+    if workflow::connected() {
+        Ok(())
+    } else {
+        Err(Some(&said["error"]).filter(|e| truthy(e)).map(pystr).unwrap_or_else(|| "not connected".into()))
+    }
+}
+
+async fn compile_verse(_args: &Value, who: &Value) -> Out {
+    if let Some(away) = crate::panel_rest::editor_tools::uefn_on_pc() {
+        return Ok(away);
+    }
+    let api = agent_app()?;
+    if let Err(detail) = workflow_link(&api).await {
+        return Err(format!(
+            "Verse Workflow Server not connected (UEFN not open or Verse build unavailable). Do NOT retry compile. Use workspace_list_verse_errors for \
+             Problems diagnostics (works offline). Detail: {detail}"
+        ));
+    }
+    let build = workflow::request(&api, "compileProject", json!({}), workflow::LIMIT);
+    let result = crate::bridge::save_first::around("compileProject", build)
+        .await
+        .map_err(|failed| format!("{failed}. UEFN may be behind a popup: call uefn_popups, press its button with uefn_popup_press(hwnd, n), then build again."))?;
+    let errors = int(&result["numErrors"]);
+    let (place, _) = agent_place(&api, who).await?;
+    if !place.root.is_empty() && result.is_object() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default();
+        LAST_COMPILE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(place.root.clone(), (now, errors));
+    }
+    workflow::after_build().await;
+    let mut scan_said = json!({});
+    if !place.root.is_empty() && !place.folder {
+        let complete = if stale_now(&api, &place).await?.is_empty() { true } else { scan_within_limit(&api, &place, false).await };
+        let shown = sync(&api, &place.root, &place.slug).await?;
+        let with = |name: &str| shown.iter().filter(|f| truthy(&f[name])).count();
+        let flagged: Vec<&Value> = shown.iter().filter(|f| truthy(&f["errors"]) || truthy(&f["warnings"])).collect();
+        scan_said = json!({"files": flagged, "files_checked": shown.len(), "with_errors": with("errors"), "with_warnings": with("warnings")});
+        if !complete {
+            scan_said["complete"] = json!(false);
+            scan_said["unchecked"] = json!(stale_now(&api, &place).await?.into_iter().take(50).collect::<Vec<_>>());
+        }
+    }
+    let mut payload = json!({"compile": result, "diagnostics": scan_said});
+    if errors != 0 {
+        payload["next"] = json!("Load skill_read_subskill('verse','compile_errors'), fix each reported line, rebuild.");
+        return Ok(payload);
+    }
+    let mount = if place.root.is_empty() { String::new() } else { crate::panel_rest::editor_tools::mount_name(&place.root) };
+    let name = mount.trim().trim_matches(['/', '\\']).to_string();
+    let directory = if name.is_empty() { "/_Verse".to_string() } else { format!("/{name}/_Verse") };
+    let params = json!({"directory": directory, "recursive": true, "limit": 40, "fields": ["path"]});
+    let chat = who["conv_id"].as_str().unwrap_or_default();
+    payload["verse_classes"] = match crate::bridge::listener::listener().send(chat, "search_assets", &params, 15.0).await {
+        Ok(found) => Some(found["assets"].clone()).filter(truthy).unwrap_or(json!([])),
+        Err(failed) => json!({"unavailable": failed.message().chars().take(160).collect::<String>(), "directory": directory}),
+    };
+    payload["verse_directory"] = json!(directory);
+    payload["next"] = json!(format!(
+        "Compile OK — Verse device classes are spawnable now. If you were placing a device, continue: pick the asset_path from verse_classes (or \
+         search_assets(search='<class_name>', directory='{directory}')). Never search /_Verse or /Game for a project Verse class. Then \
+         spawn_actor(asset_path=..., location=..., label=..., folder=...) → wire_verse_device_ref per field. Do not stop after compiling and do not ask the user to build."
+    ));
+    Ok(payload)
+}
+
+async fn push_verse_tool(args: &Value, _who: &Value) -> Out {
+    if let Some(away) = crate::panel_rest::editor_tools::uefn_on_pc() {
+        return Ok(away);
+    }
+    let api = agent_app()?;
+    if workflow_link(&api).await.is_err() {
+        return Ok(json!({"ok": false, "error": WORKFLOW_NOT_CONNECTED}));
+    }
+    if workflow::status()["can_push_verse_changes"] != true {
+        return Err("UEFN is not ready to push Verse changes. If the Session menu's VerseVM toggle is On, Verse Reload is disabled (UEFN 42.40): build \
+                    Verse and restart the session instead, or turn the toggle Off."
+            .into());
+    }
+    let verse_only = args.get("verse_only").map_or(true, |_| crate::tools::core::arg_bool(args, "verse_only"));
+    let message = workflow::request(&api, "pushChanges", json!(verse_only), workflow::LIMIT).await?;
+    Ok(json!({"message": pystr(&message), "status": workflow::status()}))
 }
 
 /// The editor's own verse-lsp checked one file: keep its result, and tell every window

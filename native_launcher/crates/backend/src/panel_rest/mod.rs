@@ -1,6 +1,7 @@
 //! The panel methods R2 had left (`frontend/ui_web/panel_api*.py`, `remote_link/`, `lag/`),
 //! and the Verse editor's test routes.
 
+pub mod editor_tools;
 pub mod mailbox;
 pub mod move_pc;
 pub mod os;
@@ -62,7 +63,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
 /// Parity test routes: `POST /__rs/agent_sync/{what}` (`agent_sync::probe`) and
 /// `POST /__rs/remote_trust/{what}` (`remote::probe`), `POST /__rs/ui_rpc/{what}`
 /// (`panel::probe`), `POST /__rs/presence/{what}`, `POST /__rs/mailbox/{what}` and
-/// `POST /__rs/os/{what}`, `POST /__rs/move_pc/{what}` and `POST /__rs/verse_revert/{what}`.
+/// `POST /__rs/os/{what}`, `POST /__rs/move_pc/{what}`, `POST /__rs/verse_revert/{what}` and
+/// `POST /__rs/editor_tools/{what}`.
 /// ponytail: `verse_editor` has no slot in `lib.rs`'s area list, so its route rides here.
 pub fn routes(api: Arc<Api>) -> Router {
     let sync = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(agent_sync::probe(&api, &what, &body).await) };
@@ -73,7 +75,9 @@ pub fn routes(api: Arc<Api>) -> Router {
     let host = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(os::probe(&api, &what, &body).await) };
     let carry = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(move_pc::probe(&api, &what, &body).await) };
     let undo = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(revert::probe(&api, &what, &body).await) };
+    let editor = |Path(what): Path<String>, Json(body): Json<Value>| async move { Json(editor_tools::probe(&what, &body)) };
     Router::new()
+        .route("/__rs/editor_tools/{what}", post(editor))
         .route("/__rs/verse_revert/{what}", post(undo))
         .route("/__rs/move_pc/{what}", post(carry))
         .route("/__rs/agent_sync/{what}", post(sync))
