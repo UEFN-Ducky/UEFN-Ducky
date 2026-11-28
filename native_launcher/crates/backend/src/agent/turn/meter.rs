@@ -170,9 +170,9 @@ pub struct History<'a> {
     pub conv_id: &'a str,
 }
 
-/// `_conversation_report(apply_stale_clear=True)`; `high_water` is `token_high_water` for
-/// the turn's model.
-pub fn conversation_report(history: &History, model: &str, provider: &str, fmt: Fmt, high_water: i64) -> Conversation {
+/// `_conversation_report`; `high_water` is `token_high_water` for the turn's model, and
+/// None sends the history without stubs (`apply_stale_clear=False`).
+pub fn conversation_report(history: &History, model: &str, provider: &str, fmt: Fmt, high_water: Option<i64>) -> Conversation {
     let messages = history.messages;
     if messages.is_empty() {
         return Conversation::default();
@@ -192,7 +192,11 @@ pub fn conversation_report(history: &History, model: &str, provider: &str, fmt: 
     } else {
         messages.to_vec()
     };
-    for (i, message) in stale_clear(tail, fmt, history.conv_id, high_water).iter().enumerate() {
+    let tail = match high_water {
+        Some(high_water) => stale_clear(tail, fmt, history.conv_id, high_water),
+        None => tail,
+    };
+    for (i, message) in tail.iter().enumerate() {
         let tokens = count_tokens(&message_text(message, fmt), model, provider) + message_image_tokens(message);
         out.conversation += tokens;
         if tokens > 0 {
@@ -547,8 +551,9 @@ mod tests {
         let block = |n: usize| json!({"type": "tool_call", "name": "workspace_read_file", "status": "success", "result": {"data": format!("{n}{big}")}});
         let rows: Vec<Value> = (0..8).map(|n| json!({"role": "assistant", "content": "", "blocks": [block(n)]})).collect();
         let history = History { messages: &rows, summary: "", through: 0, summary_tokens: 0, conv_id: "c1" };
-        let kept = conversation_report(&history, "", "", Fmt::Json, 1_000_000);
-        let cleared = conversation_report(&history, "", "", Fmt::Json, 2000);
+        let kept = conversation_report(&history, "", "", Fmt::Json, None);
+        assert_eq!(kept, conversation_report(&history, "", "", Fmt::Json, Some(1_000_000)));
+        let cleared = conversation_report(&history, "", "", Fmt::Json, Some(2000));
         assert_eq!(kept.conversation_items.len(), 8);
         assert!(cleared.conversation < kept.conversation, "{cleared:?}");
         let out = stale_clear(rows.clone(), Fmt::Json, "c1", 2000);

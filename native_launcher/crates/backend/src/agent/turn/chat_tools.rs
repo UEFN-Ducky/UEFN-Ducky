@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use super::context::{breakdown_used_tokens, cache_mode, context_omit_set, keep_last_messages, mode_suffix};
+use super::external;
 use super::format::Fmt;
 use super::meter;
 use super::pricing::{self, Gateways, Models};
@@ -253,7 +254,7 @@ impl Meter {
         let fmt = Fmt::parse(&s(field(&self.settings, "tool_result_format")));
         let tokens = setting(&self.settings, "memory_compress_tokens", 80_000).max(1000);
         let high_water = pricing::high_water(tokens, self.models.context_limit(model, provider, &self.agent_provider()));
-        let conversation = meter::conversation_report(&history, model, provider, fmt, high_water);
+        let conversation = meter::conversation_report(&history, model, provider, fmt, Some(high_water));
         let freeze = truthy(field(&self.settings, "freeze_prompt_prefix"));
         // ponytail: no gateway registers a `cache_mode` here until the plugin sidecar answers it.
         let prompt = meter::Prompt {
@@ -349,6 +350,18 @@ async fn get_chat_context(api: &Arc<Api>, args: &Value) -> Out {
     let tokens = if stored_tokens != 0 { stored_tokens } else { estimate(summary.chars().count()) };
     let report = usage::report(field(&doc, "token_usage"), &messages);
     let (model, provider) = meter.turn(&doc, &arg_str(args, "model"));
+    // ponytail: no coding-agent registry here yet (the plugin host has it), so every chat
+    // normalizes to Ducky's own meter until one is passed in.
+    let registry = crate::agent::cli::agents::Registry::default();
+    let agent = registry.normalize(Some(&s(field(&doc, "coding_agent"))));
+    if agent != "ducky" {
+        let cfg = crate::agent::cli::agents::coding_agent_cfg(&registry, field(settings, "coding_agents"), &agent);
+        let who = external::Agent { id: &agent, token_provider: &agent, enabled: cfg.get("enabled").is_none_or(truthy), permission_mode: None };
+        let tools = tool_floor(api, &pystr(field(&doc, "id")), "agent").await;
+        let fmt = Fmt::parse(&s(field(settings, "tool_result_format")));
+        let usage = external::report(&doc, &who, &model, &meter.models, &meter.gateways, &meter.agent_provider(), fmt, &tools);
+        return Ok(with_memory(&doc, usage, &messages, keep, &summary, through, tokens, settings, meter.chat_window(&doc)));
+    }
     let (used, breakdown) = meter.report(api, &doc, &model, &provider, &mode(args)).await;
     let calls = report["calls"].as_array().cloned().unwrap_or_default();
     let (input, output) = (int(&report["total_input"]), int(&report["total_output"]));
@@ -396,6 +409,26 @@ async fn get_chat_context(api: &Arc<Api>, args: &Value) -> Out {
         "has_context_summary": !summary.trim().is_empty(),
     }))
 }
+/// `ducky_get_chat_context`'s answer: the chat, its `usage`, then its memory.
+#[allow(clippy::too_many_arguments)]
+fn with_memory(doc: &Map<String, Value>, usage: Map<String, Value>, messages: &[Value], keep: i64, summary: &str, through: i64, tokens: i64, settings: &Map<String, Value>, window: Option<i64>) -> Value {
+    let mut out = Map::new();
+    out.insert("conv_id".into(), field(doc, "id").clone());
+    out.insert("title".into(), json!(s(field(doc, "title"))));
+    out.extend(usage);
+    for (key, value) in [
+        ("context_summary_tokens", json!(tokens)),
+        ("context_summary_through", json!(through)),
+        ("keep_last", json!(keep)),
+        ("message_count", json!(messages.len())),
+        ("compress_recommended", json!(should_compress(messages, keep, through, summary, settings, window))),
+        ("has_context_summary", json!(!summary.trim().is_empty())),
+    ] {
+        out.insert(key.into(), value);
+    }
+    Value::Object(out)
+}
+
 /// `_normalize_segments`.
 fn segments(raw: &Value) -> Result<BTreeSet<String>, String> {
     let mut out = BTreeSet::new();

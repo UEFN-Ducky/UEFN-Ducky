@@ -13,6 +13,7 @@ pub mod chat;
 pub mod chat_tools;
 pub mod context;
 pub mod evidence;
+pub mod external;
 pub mod format;
 pub mod guard;
 pub mod guards;
@@ -236,6 +237,15 @@ pub async fn probe(what: &str, body: &Value) -> Value {
             let omit: Vec<&str> = omit.iter().map(String::as_str).collect();
             let assembled = prompt::assemble_system_prompt(&parts, &omit, platform);
             json!({"parts": parts, "prompt": assembled})
+        }
+        // The meter of a chat on an external coding agent, on the models and chat given.
+        "external" => {
+            let (id, provider) = (text(&body["agent"]), text(&body["token_provider"]));
+            let agent = external::Agent { id: &id, token_provider: if provider.is_empty() { &id } else { &provider }, enabled: body["enabled"] != false, permission_mode: body["permission_mode"].as_str().map(String::from) };
+            let doc = body["doc"].as_object().cloned().unwrap_or_default();
+            let models = pricing::Models::from_doc(&body["models"]);
+            let tools = body["tools"].as_array().cloned().unwrap_or_default();
+            Value::Object(external::report(&doc, &agent, &text(&body["model"]), &models, &pricing::Gateways::default(), &text(&body["agent_provider"]), fmt_of(body), &tools))
         }
         "tokens" => {
             let (model, provider) = (text(&body["model"]), text(&body["provider"]));

@@ -212,6 +212,46 @@ def test_rename_self(chats, title) -> None:
     assert _stored(RS, python=False)["title"] == _stored(PY, python=True)["title"]
 
 
+AGENT_MODELS = {"claude_code": [{"id": "sonnet", "context_limit": 200000, "price_in": 3.0, "price_out": 15.0,
+                                 "price_cached_in": 0.3}]}
+
+
+def _no_permissions(*_: Any, **__: Any) -> dict[str, Any]:
+    raise RuntimeError("the permission fields are not ported")
+
+
+@pytest.mark.parametrize("n_messages,doc", [
+    (3, {}),
+    (3, {"coding_agent_stats": {"model": "sonnet", "context_tokens": 5000, "num_turns": 2}, "upstream_session_id": "claude_code:abc"}),
+    (6, {"coding_agent_stats": {"model": "sonnet", "context_limit": 100000}, "token_usage": {**USAGE, "calls": [
+        {"input_tokens": 900, "output_tokens": 30, "cache_read_tokens": 800, "cache_write_tokens": 50}]}}),
+    (20, {"tool_result": "y" * 8000, "context_summary": "older", "context_summary_through": 4,
+          "coding_agent_stats": {"context_tokens": 100}}),
+    (0, {"token_usage": {}, "coding_agent_stats": {}}),
+])
+def test_external_agent_meter(chats, monkeypatch, n_messages, doc) -> None:
+    """`_external_agent_report` with no registration: tokens counted as the agent's own id."""
+    from backend.agent import model_fetch
+    from backend.store.repos import chats as repo
+    from frontend.settings import PanelSettings
+    from frontend.ui_web import context_tokens as ct
+    from frontend.ui_web.chats.conversations import load_conversation
+
+    monkeypatch.setattr("backend.uefn_plugins.plugin_host.gateways.get_coding_agent_registration", lambda *a, **k: None)
+    monkeypatch.setattr("backend.tools.panel.permission_prompt.chat_permissions", _no_permissions)
+    model_fetch._cache_provider_models("claude_code", [model_info_from_row(row) for row in AGENT_MODELS["claude_code"]])
+    _make(PY, n_messages, **doc)
+    conv = load_conversation(PY)
+    settings = PanelSettings.load()
+    theirs = ct._external_agent_report(conv, settings, "claude_code", "", include_content=False, chat=ct.MeterChat.of(conv))
+    theirs.pop("cache_expires_at", None)
+    body = {"doc": repo.conv_get(PY), "agent": "claude_code", "model": "", "models": {**MODELS, **AGENT_MODELS},
+            "agent_provider": settings.agent_provider or "", "fmt": settings.tool_result_format or "toon"}
+    status, ours = chats.request("/__rs/agent/turn/external", body)
+    assert status == 200, ours
+    assert ours == json.loads(json.dumps(theirs)), f"\nrust   {ours}\npython {theirs}"
+
+
 def test_no_calling_chat_is_refused(chats) -> None:
     for name, args in (("ducky_fresh_session", {"handoff": "x"}), ("ducky_rename_self", {"title": "Coder"})):
         status, ours = chats.request(f"/__rs/agent/turn/chat_tools/{name}", {"args": args, "identity": {}})
