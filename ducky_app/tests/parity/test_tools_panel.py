@@ -342,3 +342,62 @@ def test_ui_list_targets_answers_with_the_windows_list(project, rust_store) -> N
     _, answered = rust_store.request("/__rs/ui_rpc/respond", {"request_id": rid, "payload": targets})
     assert answered == {"ok": True, "result": True}
     assert _reply(worker, got) == targets
+
+
+# ---------------------------------------------------------------- tasks
+
+
+def _untimed(value: Any) -> Any:
+    """A task reply with its new ids and times read "new"."""
+    if isinstance(value, dict):
+        return {k: ("new" if k in ("id", "created", "updated", "verified_at") else _untimed(v)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_untimed(v) for v in value]
+    return value
+
+
+def _task_call(rust: Any, root: Any, name: str, args: dict[str, Any], who: dict[str, Any] | None = None) -> Any:
+    status, out = rust.request(f"/__rs/tools/call/{name}", {"args": args, "identity": {"project_root": str(root), **(who or {})}})
+    assert status == 200 and not out.get("isError"), out
+    return json.loads(first_text(out))
+
+
+def test_tasks_are_one_store_on_both_backends(project, rust_store) -> None:
+    theirs = json.loads(first_text(python_call("ducky_create_task", {"title": "  Ship it  ", "goal": " all of it "})))
+    assert theirs["title"] == "Ship it" and theirs["status"] == "open"
+    ours = _task_call(rust_store, project, "ducky_create_task", {"title": "", "goal": "x"})
+    assert _untimed(ours) == _untimed({**theirs, "title": "Untitled task", "goal": "x"})
+    listed = json.loads(first_text(python_call("ducky_list_tasks", {})))["tasks"]
+    assert _task_call(rust_store, project, "ducky_list_tasks", {})["tasks"] == listed
+    assert {t["id"] for t in listed} >= {theirs["id"], ours["id"]}
+
+    # A phase added by Rust on Python's task: the same handoff prompt on both.
+    phased = _task_call(rust_store, project, "ducky_add_task_phase", {"task_id": theirs["id"], "title": "Parse", "plan": "Do: parse."})
+    assert [(p["title"], p["plan"], p["status"]) for p in phased["phases"]] == [("Parse", "Do: parse.", "pending")]
+    args = {"task_id": theirs["id"]}
+    assert _task_call(rust_store, project, "ducky_task_handoff", args) == json.loads(first_text(python_call("ducky_task_handoff", args)))
+
+
+def test_verify_task_without_a_check_needs_work_on_both(project, rust_store) -> None:
+    from backend.agent.coding_agents import epic
+
+    task = epic.create_task("Verify me", goal="Ship it")
+    epic.add_phase(task["id"], "Build", plan="Build it.")
+    before = epic.load_task(task["id"])
+    args = {"task_id": task["id"], "implementation_summary": "Built it."}
+    theirs = json.loads(first_text(python_call("ducky_verify_task", args)))
+    their_task = epic.load_task(task["id"])
+    epic.save_task(before)
+    ours = _task_call(rust_store, project, "ducky_verify_task", args, {"conv_id": "c-task-7c1f3", "run_id": "r1"})
+    assert _untimed(ours) == _untimed(theirs)
+    assert ours["comments"][0]["severity"] == "Critical"
+    assert _untimed(epic.load_task(task["id"])) == _untimed(their_task)
+
+
+@pytest.mark.parametrize("name,args", [
+    ("ducky_add_task_phase", {"task_id": "nope", "title": "x"}),
+    ("ducky_task_handoff", {"task_id": "nope"}),
+    ("ducky_verify_task", {"task_id": "nope", "implementation_summary": "x"}),
+])
+def test_a_missing_task_is_the_same_error(project, rust_store, name, args) -> None:
+    assert rust_call(rust_store, project, name, args) == python_call(name, args)

@@ -99,7 +99,7 @@ fn context(who: &Value) -> String {
 }
 
 /// `_project_root`: the selected project in Settings.
-async fn project_root(api: &Api) -> String {
+pub(super) async fn project_root(api: &Api) -> String {
     match crate::api::settings::load(api).await {
         Ok(settings) => s(settings.get("uefn_project_root")).trim().to_string(),
         Err(_) => String::new(),

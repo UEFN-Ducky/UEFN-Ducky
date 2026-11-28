@@ -84,6 +84,8 @@ pub fn table() -> HashMap<&'static str, Run> {
     table.extend(panel::ask::tools());
     // ducky_ui_navigate, ducky_ui_list_targets, ducky_i18n_*.
     table.extend(panel::ui::tools());
+    // ducky_list_tasks, ducky_create_task, ducky_add_task_phase, ducky_task_handoff, ducky_verify_task.
+    table.extend(panel::tasks::tools());
     // Joined once Integration declares their modules in lib.rs:
     //   web tools:                       table.extend(crate::tools_web::table());
     //   UEFN, world, VFX, listener tools: table.extend(crate::tools_uefn::table());

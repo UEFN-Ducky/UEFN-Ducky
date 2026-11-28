@@ -5,4 +5,5 @@ pub mod ask;
 pub mod permission;
 pub mod plans;
 pub mod release;
+pub mod tasks;
 pub mod ui;
