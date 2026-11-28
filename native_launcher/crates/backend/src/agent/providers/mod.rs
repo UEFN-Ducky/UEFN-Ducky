@@ -9,6 +9,7 @@
 
 pub mod accounts;
 pub mod events;
+pub mod models;
 pub mod panel;
 pub mod secrets;
 pub mod thinking;
@@ -56,7 +57,22 @@ pub fn routes(api: Arc<Api>) -> Router {
 /// `replay`: `{provider, key, conv_id, tries: [[event | {"raise": text}]], delays}` →
 /// `{events, outcome, raised}`. The key picks the starting account, as `make_provider`
 /// does; it never comes back out.
+/// `models`: `{catalog, favorite_models, default_model, keep_agent}` → what a new chat's
+/// model resolves to: `{strict, create, choice, choice_error}`.
 async fn probe(api: &Api, what: &str, body: &Value) -> Value {
+    if what == "models" {
+        return match serde_json::from_value::<models::Catalog>(body["catalog"].clone()) {
+            Ok(catalog) => {
+                let default_model = body["default_model"].as_str().unwrap_or_default();
+                let strict = models::resolve_model_strict(&catalog, &body["favorite_models"], default_model);
+                let create = models::allow_create_without_model(strict.clone());
+                let (choice, why) = models::chat_model_choice(&catalog, default_model, body["keep_agent"].as_bool().unwrap_or(false));
+                let choice = choice.map(|found| models::to_json(&Ok(found)));
+                json!({"ok": true, "strict": models::to_json(&strict), "create": models::to_json(&create), "choice": choice, "choice_error": why})
+            }
+            Err(err) => json!({"ok": false, "error": err.to_string()}),
+        };
+    }
     if what != "replay" {
         return json!({"ok": false, "error": format!("no probe {what}")});
     }
