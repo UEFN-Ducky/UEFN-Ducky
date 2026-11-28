@@ -18,6 +18,7 @@ pub mod guard;
 pub mod guards;
 pub mod history;
 pub mod keeper;
+pub mod pricing;
 pub mod prompt;
 pub mod prompt_text;
 pub mod push;

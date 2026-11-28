@@ -3,10 +3,9 @@
 //! `ducky_restore_chat_context`, `ducky_fresh_session` and `ducky_rename_self`.
 //!
 //! ponytail: the caller is the identity's `conv_id` (Python also falls back to the active
-//! chat). The meter's own numbers (`used_tokens`, `context_limit`, `breakdown`, `cost_usd`)
-//! read 0 / [] / null until `compute_context_report` runs here; the logged usage is real.
-//! The token high-water is the setting alone (Python caps it at 65% of a known model
-//! window). Restoring skills leaves `skill_snapshot` empty, so the next turn builds it.
+//! chat). The window, prices and logged usage are real (`pricing`); the prompt's own
+//! rows (`used_tokens`, `breakdown`) read 0 / [] until they are counted here. Restoring
+//! skills leaves `skill_snapshot` empty, so the next turn builds it.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -15,6 +14,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use super::context::{context_omit_set, keep_last_messages};
+use super::pricing::{self, Gateways, Models};
 use super::state::RUNS;
 use super::usage;
 use crate::api::Api;
@@ -180,8 +180,8 @@ fn setting(settings: &Map<String, Value>, name: &str, default: i64) -> i64 {
     settings.get(name).filter(|v| truthy(v)).map_or(default, int)
 }
 
-/// `should_compress(force=False)`.
-fn should_compress(messages: &[Value], keep: i64, through: i64, summary: &str, settings: &Map<String, Value>) -> bool {
+/// `should_compress(force=False)`; `limit` is the chat's model window when it is listed.
+fn should_compress(messages: &[Value], keep: i64, through: i64, summary: &str, settings: &Map<String, Value>, limit: Option<i64>) -> bool {
     let count = messages.len() as i64;
     let foldable = (count - keep).max(0);
     if foldable <= 0 || foldable <= through {
@@ -191,48 +191,118 @@ fn should_compress(messages: &[Value], keep: i64, through: i64, summary: &str, s
     if count - through >= at_messages {
         return true;
     }
-    // ponytail: no model window lookup, the setting is the high-water.
-    estimate_messages(&compacted(messages, summary, through)) >= setting(settings, "memory_compress_tokens", 80_000).max(1000)
+    let tokens = setting(settings, "memory_compress_tokens", 80_000).max(1000);
+    estimate_messages(&compacted(messages, summary, through)) >= pricing::high_water(tokens, limit)
+}
+
+/// The meter's view of a chat: its models, gateways and settings.
+struct Meter {
+    settings: Map<String, Value>,
+    models: Models,
+    gateways: Gateways,
+}
+
+impl Meter {
+    async fn load(api: &Api) -> Result<Self, String> {
+        let settings = api.repos.settings().await.map_err(failed)?.load_fields().await.map_err(failed)?;
+        // ponytail: no gateway registrations here until the plugin sidecar answers them.
+        Ok(Meter { settings, models: Models::load(api).await, gateways: Gateways::default() })
+    }
+
+    fn agent_provider(&self) -> String {
+        s(field(&self.settings, "agent_provider")).trim().to_lowercase()
+    }
+
+    /// `compute_context_report`'s model and gateway: the asked model, else the chat's,
+    /// else Settings'; the chat's gateway, else the one that owns the model.
+    fn turn(&self, doc: &Map<String, Value>, asked: &str) -> (String, String) {
+        let mut model = asked.trim().to_string();
+        for fallback in [s(field(doc, "model")), s(field(&self.settings, "agent_model"))] {
+            if model.is_empty() {
+                model = fallback.trim().to_string();
+            }
+        }
+        let mut provider = s(field(doc, "provider")).trim().to_lowercase();
+        if provider.is_empty() && !model.is_empty() {
+            provider = self.models.resolve_provider(&model, &self.agent_provider(), &self.gateways);
+        }
+        if provider.is_empty() {
+            provider = self.agent_provider();
+        }
+        (model, provider)
+    }
+
+    /// `context_limit_for_model(...) or 0`.
+    fn limit(&self, model: &str, provider: &str) -> i64 {
+        self.models.context_limit(model, provider, &self.agent_provider()).unwrap_or(0)
+    }
+
+    /// `token_high_water(conv=...)`: the chat's own stored model and gateway.
+    fn chat_window(&self, doc: &Map<String, Value>) -> Option<i64> {
+        self.models.context_limit(&s(field(doc, "model")), &s(field(doc, "provider")), &self.agent_provider())
+    }
 }
 
 // ----------------------------------------------------------------------------- tools
 
 async fn get_chat_context(api: &Api, args: &Value) -> Out {
     let doc = load(api, arg_str(args, "conv_id").trim()).await?;
-    let settings = api.repos.settings().await.map_err(failed)?.load_fields().await.map_err(failed)?;
+    let meter = Meter::load(api).await?;
+    let settings = &meter.settings;
     let messages = messages(&doc);
-    let keep = keep_last_messages(field(&settings, "memory_keep_last_messages"));
+    let keep = keep_last_messages(field(settings, "memory_keep_last_messages"));
     let summary = s(field(&doc, "context_summary"));
     let through = int(field(&doc, "context_summary_through"));
     let stored_tokens = int(field(&doc, "context_summary_tokens"));
     let tokens = if stored_tokens != 0 { stored_tokens } else { estimate(summary.chars().count()) };
     let report = usage::report(field(&doc, "token_usage"), &messages);
+    let (model, provider) = meter.turn(&doc, &arg_str(args, "model"));
+    let calls = report["calls"].as_array().cloned().unwrap_or_default();
+    let (input, output) = (int(&report["total_input"]), int(&report["total_output"]));
+    let (read, write) = (int(&report["total_cache_read"]), int(&report["total_cache_write"]));
+    let cost = if !calls.is_empty() {
+        meter.models.usage_cost(&provider, &model, &calls, &meter.gateways)
+    } else if input != 0 || output != 0 {
+        // A chat logged before per-call usage: priced from its totals.
+        meter.models.estimate_cost(&provider, &model, [input, output, read, write], &meter.gateways)
+    } else {
+        None
+    };
+    let priced: Vec<Value> = calls
+        .into_iter()
+        .map(|mut call| {
+            let cost = meter.models.call_cost(&call, &provider, &model, &meter.gateways);
+            if let Some(row) = call.as_object_mut() {
+                row.insert("cost_usd".into(), json!(cost));
+            }
+            call
+        })
+        .collect();
     Ok(json!({
         "conv_id": field(&doc, "id"),
         "title": s(field(&doc, "title")),
         "used_tokens": 0,
-        "context_limit": 0,
-        "input_tokens": report["total_input"],
-        "output_tokens": report["total_output"],
+        "context_limit": meter.limit(&model, &provider),
+        "input_tokens": input,
+        "output_tokens": output,
         "total_tokens": report["total_tokens"],
-        "total_cache_read": report["total_cache_read"],
-        "total_cache_write": int(&report["total_cache_write"]),
+        "total_cache_read": read,
+        "total_cache_write": write,
         "cache_hit_rate": report["cache_hit_rate"],
         "cache_hit_rate_cumulative": report["cache_hit_rate_cumulative"],
         "call_count": report["call_count"],
-        "calls": report["calls"],
-        "cost_usd": Value::Null,
+        "calls": priced,
+        "cost_usd": cost,
         "breakdown": [],
         "omitted": omitted(&doc),
         "context_summary_tokens": tokens,
         "context_summary_through": through,
         "keep_last": keep,
         "message_count": messages.len(),
-        "compress_recommended": should_compress(&messages, keep, through, &summary, &settings),
+        "compress_recommended": should_compress(&messages, keep, through, &summary, settings, meter.chat_window(&doc)),
         "has_context_summary": !summary.trim().is_empty(),
     }))
 }
-
 /// `_normalize_segments`.
 fn segments(raw: &Value) -> Result<BTreeSet<String>, String> {
     let mut out = BTreeSet::new();
@@ -284,7 +354,10 @@ fn attachments_dir(conv_id: &str) -> Option<std::path::PathBuf> {
     safe.then(|| crate::app_data_dir().join("chats").join("projects").join(ONE_LIST).join("conversations").join(conv_id).join("attachments"))
 }
 
-fn finish(doc: &Map<String, Value>, list: &str, done: BTreeSet<String>) -> Value {
+/// The answer, and `usage_after` for the chat's model (`_usage_after`).
+async fn finish(api: &Api, args: &Value, doc: &Map<String, Value>, list: &str, done: BTreeSet<String>) -> Out {
+    let meter = Meter::load(api).await?;
+    let (model, provider) = meter.turn(doc, &arg_str(args, "model"));
     let omitted = omitted(doc);
     let mut out = Map::new();
     out.insert("ok".into(), json!(true));
@@ -292,8 +365,8 @@ fn finish(doc: &Map<String, Value>, list: &str, done: BTreeSet<String>) -> Value
     out.insert("title".into(), json!(s(field(doc, "title"))));
     out.insert(list.into(), json!(done));
     out.insert("omitted".into(), json!(omitted));
-    out.insert("usage_after".into(), json!({"used_tokens": 0, "context_limit": 0, "omitted": omitted}));
-    Value::Object(out)
+    out.insert("usage_after".into(), json!({"used_tokens": 0, "context_limit": meter.limit(&model, &provider), "omitted": omitted}));
+    Ok(Value::Object(out))
 }
 
 /// `reset_context`.
@@ -350,7 +423,7 @@ async fn reset(api: &Api, args: &Value) -> Out {
     }
     save(api, doc.clone(), transcript).await?;
     api.publish(vec![json!({"type": "context_changed", "conv_id": id})]);
-    Ok(finish(&doc, "cleared", cleared))
+    finish(api, args, &doc, "cleared", cleared).await
 }
 
 /// `restore_context`.
@@ -372,7 +445,7 @@ async fn restore(api: &Api, args: &Value) -> Out {
     }
     save(api, doc.clone(), None).await?;
     api.publish(vec![json!({"type": "context_changed", "conv_id": id})]);
-    Ok(finish(&doc, "restored", restored))
+    finish(api, args, &doc, "restored", restored).await
 }
 
 /// `request_fresh`: the next turn starts a new session with this handoff.
@@ -451,10 +524,14 @@ mod tests {
     fn compress_counts_messages_then_tokens() {
         let rows: Vec<Value> = (0..30).map(|n| json!({"role": "user", "content": format!("m{n}")})).collect();
         let settings = Map::new();
-        assert!(!should_compress(&rows, 20, 0, "", &settings));
+        assert!(!should_compress(&rows, 20, 0, "", &settings, None));
         let more: Vec<Value> = (0..45).map(|n| json!({"role": "user", "content": format!("m{n}")})).collect();
-        assert!(should_compress(&more, 20, 0, "", &settings));
-        assert!(!should_compress(&more, 20, 30, "summary", &settings));
+        assert!(should_compress(&more, 20, 0, "", &settings, None));
+        assert!(!should_compress(&more, 20, 30, "summary", &settings, None));
+        // 30 messages of ~600 tokens pass a 1000-token high-water (a 1500-token window).
+        let long: Vec<Value> = (0..30).map(|_| json!({"role": "user", "content": "x".repeat(2400)})).collect();
+        assert!(!should_compress(&long[..21], 20, 0, "", &settings, None));
+        assert!(should_compress(&long, 20, 0, "", &settings, Some(1500)));
         assert_eq!(json_tokens(&json!({"a": "é"})), estimate("{\"a\": \"\\u00e9\"}".len()));
     }
 }
