@@ -76,6 +76,25 @@ def test_lane_checks_refuse_as_python_does(team, python, rust_store) -> None:
         check_same(python, rust_store, "group_get_lanes", gid)
 
 
+def _seen(answer: Any) -> Any:
+    """A roster read without when it was read and the runner's view (Python's test panel
+    has none)."""
+    status, reply = plain(answer)
+    for row in (reply.get("result") or {}).get("members") or []:
+        row["observation"].pop("observed_at", None)
+        row["observation"].pop("runtime", None)
+    return status, reply
+
+
+def test_the_roster_read_and_stop_team_are_the_same(team, python, rust_store) -> None:
+    for gid in (team["hub"], team["m1"], "nope"):
+        # Python first: its read may file the roster back with its folder, then both read that.
+        theirs = _seen(python.call("group_members", gid))
+        assert _seen(rust_store.call("group_members", gid)) == theirs, gid
+    for gid in (team["hub"], team["m1"], "nope"):
+        check_same(python, rust_store, "group_stop", gid)
+
+
 def _scrub(answer: Any) -> Any:
     return json.loads(_RID.sub('"rid"', json.dumps(plain(answer))))
 

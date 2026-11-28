@@ -5,6 +5,7 @@
 //! `agent_broker_call` answer here only once the runner reads [`broker::Broker::pending`].
 
 pub mod broker;
+pub mod groups;
 pub mod orchestrator;
 
 use std::collections::HashMap;
@@ -17,6 +18,7 @@ use crate::api::{Api, Method, Reach};
 use crate::files::lanes::{self, Env};
 use crate::store::pyjson::{pystr, truthy};
 use broker::Send;
+use groups::{group_members, group_stop};
 
 type Fields = Map<String, Value>;
 
@@ -28,7 +30,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         };
     }
     table! {
-        agent_send, agent_broker_call, group_check_lane, group_get_lanes,
+        agent_send, agent_broker_call, group_check_lane, group_get_lanes, group_members, group_stop,
     }
 }
 
