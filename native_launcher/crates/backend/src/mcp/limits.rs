@@ -1,0 +1,104 @@
+//! How long an MCP tool call may run before the agent hears why, as
+//! `backend/bridge/call_limits.py` says (the numbers and their reasons live there).
+//!
+//! While calls pass through to Python, Python's own deadline answers first; this side
+//! answers [`BACKSTOP_S`] later, with the same words, only when that answer never came.
+
+use serde_json::Value;
+
+pub const QUICK_TOOLS: &[&str] = &["ducky_get_tools", "ducky_find_tools", "skill_search", "skill_read_subskill"];
+pub const QUICK_TOOL_LIMIT_S: f64 = 60.0;
+pub const QUICK_READS: &[&str] = &[
+    "ducky_get_plan", "ducky_health", "ducky_get_status", "ducky_agent_list", "ducky_agent_transcript",
+    "ducky_agent_inbox", "ducky_list_chats", "ducky_read_chat", "ducky_terminal_read_output",
+    "ducky_terminal_list", "ducky_get_errors", "workspace_read_file", "workspace_read_files",
+    "workspace_search", "workspace_find", "workspace_file_outline", "workspace_list_dir", "workspace_tree",
+    "workspace_git", "project_memory_list", "project_memory_get",
+];
+pub const QUICK_READ_LIMIT_S: f64 = 30.0;
+pub const PLUGIN_CALL_LIMIT_S: f64 = 900.0;
+pub const EPIC_HEAVY_LIMIT_S: f64 = 300.0;
+pub const EPIC_BACKSTOP_EXTRA_S: f64 = 150.0;
+pub const EDITOR_HEAVY_TOOLS: &[&str] = &["import_asset", "execute_python", "take_high_res_screenshot"];
+pub const WAITS_BY_DESIGN: &[&str] = &[
+    "ducky_ask_user", "ducky_terminal_run", "sandbox_run", "run_workflow", "run_workflow_node",
+    "ducky_wait_uefn_ready", "uefn_wait_window", "uefn_logs_wait", "fortnite_client_wait", "playtester_wait",
+];
+/// How much later than Python this side gives up on a passed-through call.
+pub const BACKSTOP_S: f64 = 5.0;
+
+/// The tool a call runs: `ducky_call_tool(name=...)` counts as `name`
+/// (`backend.agent.toolsets.effective_tool_name`).
+pub fn inner_name<'a>(name: &'a str, arguments: &'a Value) -> &'a str {
+    if name == "ducky_call_tool" {
+        if let Some(inner) = arguments.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
+            return inner;
+        }
+    }
+    name
+}
+
+/// Seconds a call may take; None = no limit (it waits by design).
+/// `unreal_editor`: the last Epic port probe found Unreal Editor, not UEFN.
+pub fn call_limit(name: &str, inner: &str, unreal_editor: bool) -> Option<f64> {
+    if QUICK_READS.contains(&inner) {
+        return Some(QUICK_READ_LIMIT_S);
+    }
+    if QUICK_TOOLS.contains(&inner) {
+        return Some(QUICK_TOOL_LIMIT_S);
+    }
+    if EDITOR_HEAVY_TOOLS.contains(&inner) {
+        return Some(EPIC_HEAVY_LIMIT_S);
+    }
+    if inner.starts_with("unreal__") {
+        return (!unreal_editor).then_some(EPIC_HEAVY_LIMIT_S + EPIC_BACKSTOP_EXTRA_S);
+    }
+    if name == "ducky_call_tool" && inner != name && !WAITS_BY_DESIGN.contains(&inner) {
+        return Some(PLUGIN_CALL_LIMIT_S);
+    }
+    None
+}
+
+/// `call_limits._no_answer`'s words.
+pub fn no_answer_message(op: &str, limit: f64) -> String {
+    format!(
+        "{op} did not answer in {limit:.0} s: its work may go on. Call uefn_popups first. Then Check the result: \
+         only if it did not happen, retry it ONCE; after a second miss use the Ducky fallback tool."
+    )
+}
+
+/// What the agent hears when a call is stopped at its limit (`call_limits.timed_out_message`).
+/// An editor call's reason (popup, busy editor) needs the listener bridge; until a caller
+/// passes one, it hears `no_answer`, which `stall_reason_bounded` also falls back to.
+pub fn timed_out_message(inner: &str, limit: f64) -> String {
+    if EDITOR_HEAVY_TOOLS.contains(&inner) || inner.starts_with("unreal__") {
+        return no_answer_message(inner, limit);
+    }
+    format!(
+        "{inner} did not answer within {limit:.0} s and was stopped. If this chat asked the person a question, \
+         tools wait for that answer first. Otherwise call it once more; if it stops again, carry on without it \
+         and tell the person."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn limits_follow_python() {
+        assert_eq!(call_limit("workspace_read_file", "workspace_read_file", false), Some(30.0));
+        assert_eq!(call_limit("skill_search", "skill_search", false), Some(60.0));
+        assert_eq!(call_limit("execute_python", "execute_python", false), Some(300.0));
+        assert_eq!(call_limit("unreal__call_tool", "unreal__call_tool", false), Some(450.0));
+        assert_eq!(call_limit("unreal__call_tool", "unreal__call_tool", true), None);
+        let args = json!({"name": "blender_render", "arguments": {}});
+        assert_eq!(call_limit("ducky_call_tool", inner_name("ducky_call_tool", &args), false), Some(900.0));
+        let args = json!({"name": "ducky_ask_user"});
+        assert_eq!(call_limit("ducky_call_tool", inner_name("ducky_call_tool", &args), false), None);
+        assert_eq!(call_limit("ducky_ask_user", "ducky_ask_user", false), None);
+        assert!(timed_out_message("workspace_find", 30.0).starts_with("workspace_find did not answer within 30 s"));
+        assert!(timed_out_message("unreal__call_tool", 450.0).contains("Call uefn_popups first"));
+    }
+}
