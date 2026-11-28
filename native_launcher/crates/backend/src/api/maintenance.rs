@@ -3,9 +3,11 @@
 //!
 //! Every walk and delete runs on a blocking thread ([`disk`], [`sweep`]); a call reads
 //! the rows it needs first.
-//! ponytail: a sweep of a multi-GB database (its weekly full check, its daily copy)
-//! outlasts the call's 30 s limit: the caller gets the limit's answer and the sweep
-//! still finishes. Give the method its own limit when the page shows its result.
+//! A sweep of a multi-GB database (its weekly full check, its daily copy) outlasts the
+//! common 30 s call limit, so `appdata_sweep` belongs on the server's list of methods
+//! with their own limit; past any limit the sweep still finishes on its thread.
+//! A database that fails its check at open is replaced by its newest snapshot
+//! (`store::migrate::ensure`), so the sweep never runs on a broken file.
 //! ponytail: the sweep at start (`start_appdata_maintenance_async`) is still the Python
 //! backend's; two backends sweeping would check and copy the database twice.
 

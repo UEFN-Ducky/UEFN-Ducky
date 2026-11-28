@@ -27,6 +27,12 @@ const KEEP_SNAPSHOTS: usize = 3;
 pub const OPEN_LOCK_WAIT: Duration = Duration::from_secs(120);
 /// Meta row: no backup could be made before this upgrade.
 pub const BACKUP_FAILED_KEY: &str = "pre_migrate_backup_failed";
+/// The full check reads every page and index of the file (minutes of disk on a 3 GB
+/// store), so a start runs the quick check and the full one only this often.
+const FULL_CHECK_EVERY_S: f64 = 7.0 * 24.0 * 3600.0;
+const FULL_CHECK_KEY: &str = "last_full_integrity";
+/// Meta row: which snapshot replaced a damaged file, and why.
+pub const LAST_RESTORE_KEY: &str = "last_restore";
 
 /// The schema version this build brings a database to.
 pub fn head() -> i64 {
@@ -210,7 +216,106 @@ pub fn ensure(path: &Path) -> Result<i64> {
         return Err(Error("a restore of ducky.db is waiting for the app to apply it".into()));
     }
     vacuum_if_requested(path);
-    upgrade(path, head())
+    let damaged = if path.is_file() { damage(path)? } else { None };
+    let Some(why) = damaged else { return upgrade(path, head()) };
+    // `db.open_checked`: the newest snapshot in its place, brought to this schema and
+    // checked in full.
+    let restored = restore_snapshot(path)?;
+    let version = upgrade(path, head())?;
+    let conn = Connection::open(path)?;
+    let name = restored.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))? != "ok" {
+        return Err(Error(format!("ducky.db is corrupt and the snapshot {name} is too")));
+    }
+    conn.execute("INSERT OR REPLACE INTO meta(key, value, updated) VALUES (?1, ?2, ?3)", (LAST_RESTORE_KEY, format!("{name}: {why}"), now()))?;
+    eprintln!("ducky.db failed its check ({why}); restored {name}");
+    Ok(version)
+}
+
+fn busy(err: &rusqlite::Error) -> bool {
+    matches!(err, rusqlite::Error::SqliteFailure(failure, _) if matches!(failure.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+}
+
+/// `db.startup_check`: the quick check, and the full one when the quick one fails or the
+/// last full one is a week old. "ok" or the failing result.
+fn startup_check(conn: &Connection) -> rusqlite::Result<String> {
+    let ask = |pragma: &str| conn.query_row(pragma, [], |row| row.get::<_, String>(0));
+    let quick = ask("PRAGMA quick_check")?;
+    // A value that is not a number, or no meta table yet: the full check is due.
+    let last = conn.query_row("SELECT CAST(value AS REAL) FROM meta WHERE key=?1", [FULL_CHECK_KEY], |row| row.get::<_, f64>(0));
+    if quick == "ok" && last.is_ok_and(|at| now() - at < FULL_CHECK_EVERY_S) {
+        return Ok(quick);
+    }
+    let full = ask("PRAGMA integrity_check")?;
+    if full == "ok" {
+        let at = now();
+        let _ = conn.execute("INSERT OR REPLACE INTO meta(key, value, updated) VALUES (?1, ?2, ?3)", (FULL_CHECK_KEY, super::pyjson::float_repr(at), at));
+    }
+    Ok(full)
+}
+
+/// Why the file at `path` is damaged, or `None` when its check passes. A file another
+/// process holds locked is not damage: that fails the open instead.
+fn damage(path: &Path) -> Result<Option<String>> {
+    let checked = (|| {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(conn::BUSY_TIMEOUT)?;
+        startup_check(&conn)
+    })();
+    match checked {
+        Ok(result) if result == "ok" => Ok(None),
+        Ok(result) => Ok(Some(result)),
+        Err(err) if busy(&err) => Err(err.into()),
+        Err(err) => Ok(Some(format!("error: {err}"))),
+    }
+}
+
+/// `src` renamed over `dst`, outlasting a handle open only for a moment (an antivirus).
+fn replace_retrying(src: &Path, dst: &Path) -> std::io::Result<()> {
+    for tried in 1..5u64 {
+        match fs::rename(src, dst) {
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => std::thread::sleep(Duration::from_millis(50 * tried)),
+            done => return done,
+        }
+    }
+    fs::rename(src, dst)
+}
+
+/// `db.restore_snapshot`: the newest plain snapshot copied over a damaged ducky.db, whose
+/// files are kept beside it as `*.corrupt`; the snapshot used. When none can be copied,
+/// the files are put back as they were.
+/// ponytail: a snapshot sealed for an account is not opened here (Python opens the newest
+/// one the account can when no plain one exists); plain ones are kept once chats are sealed.
+fn restore_snapshot(path: &Path) -> Result<PathBuf> {
+    let folder = path.parent().ok_or_else(|| Error("the database has no folder".into()))?;
+    let found = snapshots(&folder.join(SNAPSHOT_DIR_NAME));
+    if found.is_empty() {
+        return Err(Error("ducky.db failed its integrity check and no snapshot exists to restore".into()));
+    }
+    // Never swapped under another process: its open handle would keep writing the old file.
+    if held_elsewhere(path) {
+        return Err(Error("ducky.db failed its integrity check while another process has it open; it is restored when nothing holds it".into()));
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut moved = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let original = folder.join(format!("{name}{suffix}"));
+        if original.exists() {
+            let corrupt = folder.join(format!("{name}{suffix}.corrupt"));
+            replace_retrying(&original, &corrupt)?;
+            moved.push((corrupt, original));
+        }
+    }
+    for (snapshot, _written) in found {
+        if !super::sealed_file::is_sealed_file(&snapshot) && fs::copy(&snapshot, path).is_ok() {
+            return Ok(snapshot);
+        }
+    }
+    let _ = fs::remove_file(path);
+    for (corrupt, original) in moved {
+        let _ = fs::rename(corrupt, original);
+    }
+    Err(Error("ducky.db failed its integrity check and no snapshot here can be opened".into()))
 }
 
 /// True while another process has `path` open (`db._held_elsewhere_settled`): Windows
@@ -459,6 +564,33 @@ mod tests {
         fs::write(&marker, "{}").unwrap();
         vacuum_if_requested(&dir.0.join("none.db"));
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_damaged_file_is_replaced_by_the_newest_snapshot() {
+        let dir = Dir::new("damaged");
+        ensure(&dir.db()).unwrap();
+        {
+            let conn = Connection::open(dir.db()).unwrap();
+            conn.execute("INSERT INTO meta(key, value, updated) VALUES ('kept', 'yes', 0)", []).unwrap();
+            vacuum_into(&conn, &dir.0, "-daily").unwrap();
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0)).unwrap();
+        }
+        let garbage = b"this is not a database at all".repeat(200);
+        fs::write(dir.db(), &garbage).unwrap();
+        assert_eq!(ensure(&dir.db()), Ok(head()));
+        let conn = Connection::open(dir.db()).unwrap();
+        let kept: String = conn.query_row("SELECT value FROM meta WHERE key='kept'", [], |row| row.get(0)).unwrap();
+        let why: String = conn.query_row("SELECT value FROM meta WHERE key=?1", [LAST_RESTORE_KEY], |row| row.get(0)).unwrap();
+        assert!(kept == "yes" && why.contains("-daily.db: error:"), "{why}");
+        assert_eq!(fs::read(dir.0.join("ducky.db.corrupt")).unwrap(), garbage);
+        // A file that passes is left alone; one with nothing to restore from fails the open.
+        drop(conn);
+        assert_eq!(ensure(&dir.db()), Ok(head()));
+        fs::remove_dir_all(dir.0.join(SNAPSHOT_DIR_NAME)).unwrap();
+        fs::write(dir.db(), &garbage).unwrap();
+        assert!(ensure(&dir.db()).unwrap_err().0.contains("no snapshot exists"));
+        assert_eq!(fs::read(dir.db()).unwrap(), garbage);
     }
 
     #[test]
