@@ -4,8 +4,14 @@
 //! ponytail: the feed has one extra try, DNS over HTTPS. Python's other one (its proxy
 //! opener with the Windows certificate store) is how every request here already goes.
 
+#[path = "app_info_fonts.rs"]
+pub mod fonts;
 mod install;
 pub(super) mod notes;
+#[path = "app_info_panel.rs"]
+pub mod panel;
+#[path = "app_info_picker.rs"]
+pub mod picker;
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -231,6 +231,27 @@ pub fn record(kind: &str, name: &str, ms: f64, meta: Map<String, Value>) {
         }
     }
 }
+/// A plugin reply this big is worth a trace line: the window parses all of it at once.
+pub const PLUGIN_REPLY_BIG_BYTES: usize = 64 * 1024;
+
+/// Where a plugin call's reply came from, as its trace line names it.
+pub fn plugin_rpc_source(plugin: &str, method: &str) -> String {
+    let or_unknown = |part: &str| if part.is_empty() { "?".to_string() } else { part.to_string() };
+    format!("plugin_call:{}.{}", or_unknown(plugin), or_unknown(method))
+}
+
+/// `trace_big_plugin_reply`: a `ui_js_big` line for a plugin reply over 64 KB. Returns its size.
+pub fn trace_big_plugin_reply(plugin: &str, method: &str, js_bytes: usize) -> usize {
+    if js_bytes > PLUGIN_REPLY_BIG_BYTES {
+        let source = plugin_rpc_source(plugin, method);
+        let mut meta = Map::new();
+        meta.insert("source".into(), json!(source));
+        meta.insert("js_bytes".into(), json!(js_bytes));
+        record("ui_js_big", &source, 0.0, meta);
+    }
+    js_bytes
+}
+
 
 /// Empty the ring (stored rows stay).
 pub fn clear() {
