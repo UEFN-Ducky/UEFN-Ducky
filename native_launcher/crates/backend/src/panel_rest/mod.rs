@@ -2,6 +2,7 @@
 //! and the Verse editor's test routes.
 
 pub mod mailbox;
+pub mod os;
 pub mod panel;
 pub mod presence;
 pub mod remote;
@@ -45,12 +46,20 @@ pub fn methods() -> HashMap<&'static str, Method> {
         panel::ui_rpc_claim => Anyone,
         panel::ui_rpc_active => Anyone,
         panel::report_ui_perf => Anyone,
+        os::open_external_url => Anyone,
+        os::open_path_in_explorer => Anyone,
+        os::copy_text => Window,
+        os::consume_pending_open_files => Anyone,
+        os::consume_pending_deep_links => Anyone,
+        os::report_open_tabs => Anyone,
+        os::get_restore_tabs => Anyone,
     }
 }
 
 /// Parity test routes: `POST /__rs/agent_sync/{what}` (`agent_sync::probe`) and
 /// `POST /__rs/remote_trust/{what}` (`remote::probe`), `POST /__rs/ui_rpc/{what}`
-/// (`panel::probe`), `POST /__rs/presence/{what}` and `POST /__rs/mailbox/{what}`.
+/// (`panel::probe`), `POST /__rs/presence/{what}`, `POST /__rs/mailbox/{what}` and
+/// `POST /__rs/os/{what}`.
 /// ponytail: `verse_editor` has no slot in `lib.rs`'s area list, so its route rides here.
 pub fn routes(api: Arc<Api>) -> Router {
     let sync = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(agent_sync::probe(&api, &what, &body).await) };
@@ -58,10 +67,12 @@ pub fn routes(api: Arc<Api>) -> Router {
     let rpc = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(panel::probe(&api, &what, &body).await) };
     let beat = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(presence::probe(&api, &what, &body).await) };
     let mail = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(mailbox::probe(&api, &what, &body).await) };
+    let host = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(os::probe(&api, &what, &body).await) };
     Router::new()
         .route("/__rs/agent_sync/{what}", post(sync))
         .route("/__rs/presence/{what}", post(beat))
         .route("/__rs/mailbox/{what}", post(mail))
+        .route("/__rs/os/{what}", post(host))
         .route("/__rs/remote_trust/{what}", post(trust))
         .route("/__rs/ui_rpc/{what}", post(rpc))
         .with_state(api)

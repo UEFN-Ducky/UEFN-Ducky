@@ -16,8 +16,8 @@
 //! ponytail: `rtc_connect` hands the offer to the window's page and waits for its answer
 //! (`remote_direct.rtc_connect`, `direct_rtc_answer`); that rendezvous stays with the
 //! window's WebRTC, so here a signed offer gets "desktop did not answer in time". A
-//! command from another UEFN Ducky of the account (`from`, sealed by `ducky_link`) is
-//! refused until `ducky_link` is in Rust.
+//! command from another UEFN Ducky of the account (`from`) is sealed both ways by
+//! [`crate::ducky_link::answer`].
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -123,7 +123,10 @@ pub async fn poll_once(api: &Arc<Api>) -> Result<bool, String> {
 /// Run one command and post its result to the site.
 pub async fn answer(api: &Arc<Api>, pending: &Value) {
     let method = text(&pending["method"]);
-    let out = if truthy(&pending["from"]) || !WEBSITE_RPC.contains(&method.as_str()) {
+    let sender = text(&pending["from"]);
+    let out = if !sender.is_empty() {
+        crate::ducky_link::answer(api, &text(&pending["id"]), &sender, &method, &pending["args"]).await
+    } else if !WEBSITE_RPC.contains(&method.as_str()) {
         json!({"ok": false, "error": NOT_ALLOWED})
     } else {
         let args = if pending["args"].is_object() { pending["args"].clone() } else { json!({}) };
@@ -140,7 +143,7 @@ pub async fn answer(api: &Arc<Api>, pending: &Value) {
 }
 
 /// A website command (one of [`WEBSITE_RPC`]): `{ok, result | error}`.
-async fn dispatch(api: &Arc<Api>, method: &str, args: &Value) -> Value {
+pub async fn dispatch(api: &Arc<Api>, method: &str, args: &Value) -> Value {
     let Ok(store) = api.repos.store().await else { return json!({"ok": false, "error": "the store did not open"}) };
     match method {
         "pair_request" => {

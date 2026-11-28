@@ -1,9 +1,8 @@
 //! `PanelApi`'s own methods (`frontend/ui_web/panel_api.py`): the windows' side of the
 //! UI request broker ([`super::ui_rpc`]) and the UI's perf samples.
 //!
-//! ponytail: `notify_activity` (a desktop alert), the crash-reload tabs and the listener
-//! status stay with Python until the alerts, the window and the bridge's status fetch
-//! move; see the R2.8 notes.
+//! `notify_activity` is in [`crate::notify`] and the crash-reload tabs in [`super::os`].
+//! ponytail: the listener status stays with Python until the bridge's status fetch moves.
 
 use std::sync::Arc;
 use std::time::Duration;
