@@ -68,14 +68,16 @@ def _scrub(value: Any, known: set[str]) -> Any:
 KNOWN = {"plan7c1f3", CHAT, "s1", "a1", "a2", "v1", "demo-getting-started", "verify-loop"}
 
 
-def _both(rust: Any, root: Any, name: str, args: dict[str, Any], chat: bool = True) -> dict[str, Any]:
+def _both(rust: Any, root: Any, name: str, args: dict[str, Any], chat: bool = True,
+          who: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``who``: more of Rust's caller identity (Python's call has none: the same chat)."""
     args = {"chat_id": CHAT, **args} if chat else args
     _reset()
     theirs = json.loads(first_text(python_call(name, args)))
     their_plan = _stored()
     _reset()
-    ours = rust_call(rust, root, name, args)
-    assert not ours.get("isError"), ours
+    status, ours = rust.request(f"/__rs/tools/call/{name}", {"args": args, "identity": {"project_root": str(root), **(who or {})}})
+    assert status == 200 and not ours.get("isError"), ours
     ours = json.loads(first_text(ours))
     assert _scrub(ours, KNOWN) == _scrub(theirs, KNOWN), f"{name}({args}):\nrust   {ours}\npython {theirs}"
     assert _scrub(_stored().get("nodes"), KNOWN) == _scrub(their_plan.get("nodes"), KNOWN)
@@ -180,12 +182,11 @@ def test_list_plans(project, rust_store) -> None:
     _both(rust_store, project, "ducky_list_plans", {}, chat=False)
 
 
-def test_a_big_new_plan_goes_to_python(project, rust_store) -> None:
-    sections = [{"content": f"S{i}", "children": [{"content": "x"}]} for i in range(3)]
-    status, reply = rust_store.request("/__rs/tools/call/ducky_create_plan", {
-        "args": {"chat_id": CHAT, "nodes": sections}, "identity": {"project_root": str(project)},
-    })
-    assert status == 200 and reply == {"error": "ducky_create_plan is not a Rust tool"}
+def test_a_big_new_plan_gets_the_same_swarm_suggestion(project, rust_store) -> None:
+    sections = [{"content": f"S{i}", "body_markdown": f"**Files:** `src/s{i}.py`.", "children": [{"content": "x"}]}
+                for i in range(3)]
+    out = _both(rust_store, project, "ducky_create_plan", {"title": "Big", "nodes": sections})
+    assert out["swarm_suggestion"]["agents"] == 3
 
 
 def test_a_big_plan_whose_sections_share_files_runs_in_rust(project, rust_store) -> None:
@@ -194,12 +195,11 @@ def test_a_big_plan_whose_sections_share_files_runs_in_rust(project, rust_store)
     assert "swarm_suggestion" not in out
 
 
-def test_a_group_members_completed_tick_goes_to_python(project, rust_store) -> None:
-    status, reply = rust_store.request("/__rs/tools/call/ducky_plan_update_node", {
-        "args": {"chat_id": CHAT, "node_id": "a2", "status": "completed"},
-        "identity": {"project_root": str(project), "conv_id": "m1", "group_id": "g1"},
-    })
-    assert status == 200 and reply == {"error": "ducky_plan_update_node is not a Rust tool"}
+def test_a_group_members_tick_with_no_lane_ticks_as_python(project, rust_store) -> None:
+    # m1 is in no stored group, so it has no lane: the tick gate passes it on both backends.
+    out = _both(rust_store, project, "ducky_plan_update_node", {"node_id": "a2", "status": "completed"},
+                who={"conv_id": "m1", "group_id": "g1"})
+    assert out["ok"] is True and out["node"]["status"] == "completed"
 
 
 # ---------------------------------------------------------------- questions and approvals
@@ -220,11 +220,12 @@ def test_a_question_that_cannot_be_shown_gets_the_same_error(project, rust_store
     assert ours == theirs
 
 
-def _in_thread(rust: Any, name: str, args: dict[str, Any], conv: str) -> tuple[threading.Thread, dict[str, Any]]:
+def _in_thread(rust: Any, name: str, args: dict[str, Any], conv: str,
+               who: dict[str, Any] | None = None) -> tuple[threading.Thread, dict[str, Any]]:
     got: dict[str, Any] = {}
 
     def call() -> None:
-        _, reply = rust.request(f"/__rs/tools/call/{name}", {"args": args, "identity": {"conv_id": conv}})
+        _, reply = rust.request(f"/__rs/tools/call/{name}", {"args": args, "identity": {"conv_id": conv, **(who or {})}})
         got["reply"] = reply
 
     worker = threading.Thread(target=call, daemon=True)
@@ -306,11 +307,21 @@ def test_a_stopped_approval_card_denies(rust_store) -> None:
     assert out == {"behavior": "deny", "message": "No approval: Stopped by the person."}
 
 
-def test_a_group_members_question_goes_to_python(rust_store) -> None:
-    status, reply = rust_store.request("/__rs/tools/call/ducky_ask_user", {
-        "args": {"questions": ASK}, "identity": {"conv_id": "m1", "group_id": "g1"},
+@pytest.mark.parametrize("questions", [[], [{"id": "a"}]])
+def test_a_group_members_bad_question_gets_pythons_error(project, rust_store, questions) -> None:
+    status, ours = rust_store.request("/__rs/tools/call/ducky_ask_user", {
+        "args": {"questions": questions}, "identity": {"project_root": str(project), "conv_id": "m1", "group_id": "g1"},
     })
-    assert status == 200 and reply == {"error": "ducky_ask_user is not a Rust tool"}
+    assert status == 200 and ours == python_call("ducky_ask_user", {"questions": questions})
+
+
+def test_a_group_members_question_waits_for_a_real_answer(rust_store) -> None:
+    worker, got = _in_thread(rust_store, "ducky_ask_user", {"questions": ASK}, "m-ask-1", who={"group_id": "g1"})
+    rid = _asked(rust_store, "m-ask-1")
+    assert _respond(rust_store, rid, {"ok": False}) is False  # a closed card is no answer
+    rust_store.request("/__rs/ui_rpc/drop_for_conv", {"conv_id": "m-ask-1"})
+    out = _reply(worker, got)
+    assert out["ok"] is False and out["stopped"] is True and "answers" not in out
 
 
 # ---------------------------------------------------------------- window tools
@@ -323,9 +334,11 @@ def test_ui_navigate(project, rust_store, args) -> None:
     assert rust_call(rust_store, project, "ducky_ui_navigate", args) == python_call("ducky_ui_navigate", args)
 
 
-def test_a_plugin_panel_goes_to_python(rust_store) -> None:
-    status, reply = rust_store.request("/__rs/tools/call/ducky_ui_navigate", {"args": {"route": "plugin_panel", "item_id": "x"}})
-    assert status == 200 and reply == {"error": "ducky_ui_navigate is not a Rust tool"}
+def test_a_missing_plugin_panel_refuses_as_python(project, rust_store) -> None:
+    args = {"route": "plugin_panel", "item_id": " No-Such-Plugin:main "}
+    ours = rust_call(rust_store, project, "ducky_ui_navigate", args)
+    assert ours == python_call("ducky_ui_navigate", args)
+    assert json.loads(first_text(ours)) == {"error": "plugin 'no-such-plugin' has no panel"}
 
 
 def _request_for(rust: Any, method: str, key: str, value: Any) -> str:

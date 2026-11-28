@@ -2,9 +2,7 @@
 //! `panel_i18n.py`): `ducky_ui_navigate`, `ducky_ui_list_targets`, `ducky_ui_show`,
 //! `ducky_walkthrough_run`, `ducky_ui_queue_file_pick` and the language pair.
 //!
-//! Two calls go to Python ([`runs_here`]):
-//! - `ducky_ui_navigate` to a `plugin_panel`. Hand-off: plugins — the panels plugins register
-//!   (`ui_registry.get_contributions()["ui_panels"]`).
+//! One call goes to Python ([`runs_here`]):
 //! - `ducky_ui_show` with a `box` (a desktop spotlight on another program's window), until
 //!   [`set_window_prepare`] is given `tools_window::spotlight::prepare_window_show`.
 //!   Hand-off: `tools/mod.rs` `table()` makes that call once lib.rs declares `tools_window`.
@@ -67,11 +65,10 @@ fn boxed(v: &Value) -> bool {
     v.get("box").is_some_and(|b| !b.is_null())
 }
 
-/// False for a plugin's panel (Python's plugin host knows them), and for a Show me on
-/// another program's window while no [`Prepare`] is set.
+/// False for a Show me on another program's window while no [`Prepare`] is set.
 pub fn runs_here(name: &str, args: &Value) -> bool {
     let on_window = boxed(args) || args["steps"].as_array().is_some_and(|steps| steps.iter().any(boxed));
-    !(name == "ducky_ui_navigate" && arg_str(args, "route").trim() == "plugin_panel" || name == "ducky_ui_show" && on_window && PREPARE.get().is_none())
+    !(name == "ducky_ui_show" && on_window && PREPARE.get().is_none())
 }
 
 /// `panel_rpc`: one request to the windows, its result, or `{"error": "timeout"}` /
@@ -113,13 +110,31 @@ fn params(value: Value) -> Map<String, Value> {
 
 async fn ducky_ui_navigate(args: Value) -> Value {
     let route = arg_str(&args, "route").trim().to_string();
-    let out = if ROUTES.contains(&route.as_str()) {
-        json!({"ok": true, "route": route, "item_id": arg_str(&args, "item_id").trim(), "in_chat": true,
-               "note": "The Open button is on this call's card in the chat; nothing was pulled to the front."})
-    } else {
-        json!({"error": format!("unknown route: {}", arg_str(&args, "route")), "routes": ROUTES})
-    };
-    text(tool_json(&out, arg_bool(&args, "pretty")))
+    let pretty = arg_bool(&args, "pretty");
+    if !ROUTES.contains(&route.as_str()) {
+        let out = json!({"error": format!("unknown route: {}", arg_str(&args, "route")), "routes": ROUTES});
+        return text(tool_json(&out, pretty));
+    }
+    let item = arg_str(&args, "item_id").trim().to_string();
+    let panel = if route == "plugin_panel" { Some(crate::plugins::panel_methods::plugin_panel(&item).await) } else { None };
+    text(tool_json(&match panel {
+        Some(panel) if truthy(&panel["error"]) => panel,
+        panel => navigate_reply(&route, &item, panel.as_ref()),
+    }, pretty))
+}
+
+/// `{ok, route, item_id, in_chat[, plugin_id, panel_id, title], note}`, in Python's order;
+/// a plugin's panel names its item `<plugin_id>:<panel_id>`.
+fn navigate_reply(route: &str, item: &str, panel: Option<&Value>) -> Value {
+    let mut out = json!({"ok": true, "route": route, "item_id": item, "in_chat": true});
+    if let Some(panel) = panel.and_then(Value::as_object) {
+        for (key, value) in panel {
+            out[key] = value.clone();
+        }
+        out["item_id"] = json!(format!("{}:{}", crate::store::pyjson::pystr(&panel["plugin_id"]), crate::store::pyjson::pystr(&panel["panel_id"])));
+    }
+    out["note"] = json!("The Open button is on this call's card in the chat; nothing was pulled to the front.");
+    out
 }
 
 async fn ducky_ui_list_targets(args: Value) -> Value {
@@ -545,10 +560,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_plugin_panel_goes_to_python() {
-        assert!(!super::runs_here("ducky_ui_navigate", &json!({"route": " plugin_panel "})));
-        assert!(super::runs_here("ducky_ui_navigate", &json!({"route": "settings"})));
+    fn a_plugin_panel_runs_here_and_names_its_item() {
+        assert!(super::runs_here("ducky_ui_navigate", &json!({"route": " plugin_panel "})));
         assert!(super::runs_here("ducky_ui_list_targets", &json!({})));
+        let panel = json!({"plugin_id": "meshy", "panel_id": "main", "title": "Meshy"});
+        let out = super::navigate_reply("plugin_panel", "Meshy", Some(&panel));
+        assert_eq!(serde_json::to_string(&out).unwrap(), serde_json::to_string(&json!({"ok": true, "route": "plugin_panel", "item_id": "meshy:main", "in_chat": true,
+            "plugin_id": "meshy", "panel_id": "main", "title": "Meshy", "note": "The Open button is on this call's card in the chat; nothing was pulled to the front."})).unwrap());
+        assert_eq!(super::navigate_reply("settings", "", None)["item_id"], "");
     }
 
     #[test]

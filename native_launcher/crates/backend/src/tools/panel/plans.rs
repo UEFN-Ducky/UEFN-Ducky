@@ -3,12 +3,9 @@
 //! and the plan templates, on `agent::plans` (its `save_plan` runs `after_save`).
 //!
 //! ponytail: review advice (files near their size cap, `Read first:` memory names) is off,
-//! as in `agent::plans` (`NoAdvice`). Two calls still go to Python ([`runs_here`]):
-//! - a group member's completed tick: Hand-off: files/tick_gate — `check_tick`, the lane's
-//!   plugin lint (`lane_plugin_issues`);
-//! - a new plan that gets a swarm suggestion: Hand-off: agent/teams — `swarm_routing.route`
-//!   (a job's kind, profile and model) for `suggest_swarm`.
-//! The window's active chat (`get_active_conv_id`) is not a caller here: a call names its
+//! as in `agent::plans` (`NoAdvice`). A member's tick passes the tick gate
+//! (`files::tick_gate`) first; a new plan may carry a swarm suggestion
+//! (`agent::teams::swarm_create::suggest_swarm`). The window's active chat (`get_active_conv_id`) is not a caller here: a call names its
 //! chat or carries its identity.
 
 use std::collections::HashMap;
@@ -46,50 +43,18 @@ pub fn tools() -> HashMap<&'static str, Run> {
     ])
 }
 
-/// False for a call Python still answers: a group member completing a step (its tick gate),
-/// and a new plan big enough for a swarm suggestion (`suggest_swarm` reads swarm routing).
-pub fn runs_here(name: &str, args: &Value, who: &Value) -> bool {
-    match name {
-        "ducky_plan_update_node" => !(arg_str(args, "status") == "completed" && !s(&who["group_id"]).trim().is_empty()),
-        "ducky_create_plan" => !may_suggest_swarm(args),
-        _ => true,
+/// `before_complete`: a leaf newly ticked completed passes the caller's tick gate (the
+/// member calling, else the plan's chat); a refusal is the edit's error.
+async fn tick_gate(plan: &Value, node_id: &str, who: &Value, caller: &str) -> Result<(), String> {
+    let Some(node) = find(plan, node_id) else { return Ok(()) };
+    if truthy(&node["children"]) || node["status"] == "completed" {
+        return Ok(());
     }
-}
-
-/// `suggest_swarm`'s tests before it routes: 3+ sections or 10+ steps, and no two sections
-/// naming the same file in their `Files:` line, on the nodes as sent. Nodes pasted into the
-/// overview are recovered by the store, so such a call goes to Python too.
-fn may_suggest_swarm(args: &Value) -> bool {
-    static FILES: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?im)^\s*(?:\*\*)?files(?:\*\*)?\s*:(?:\*\*)?\s*(.+)$").expect("files pattern"));
-    fn files(node: &Value) -> Vec<String> {
-        let body = if truthy(&node["body_markdown"]) { s(&node["body_markdown"]) } else { String::new() };
-        let Some(line) = FILES.captures(&body).and_then(|m| m.get(1)) else { return Vec::new() };
-        line.as_str().split([',', ';']).map(|p| p.trim_matches([' ', '`', '.']).to_string()).filter(|p| !p.is_empty()).collect()
+    let Some((env, lane)) = crate::tools::core::edit::tick_lane(who, caller).await else { return Ok(()) };
+    match crate::files::tick_gate::check_tick(&env, Some(&lane)).await {
+        crate::files::tick_gate::Tick::Pass => Ok(()),
+        crate::files::tick_gate::Tick::Refuse(why) => Err(why),
     }
-    fn leaves(node: &Value) -> usize {
-        match node["children"].as_array().filter(|kids| !kids.is_empty()) {
-            Some(kids) => kids.iter().filter(|k| k.is_object()).map(leaves).sum(),
-            None => 1,
-        }
-    }
-    let Some(nodes) = args.get("nodes").and_then(Value::as_array) else {
-        let overview = arg_str(args, "overview");
-        return overview.contains('{') || overview.contains('<');
-    };
-    let nodes: Vec<&Value> = nodes.iter().filter(|n| n.is_object()).collect();
-    let sections: Vec<&&Value> = nodes.iter().filter(|n| n["children"].as_array().is_some_and(|k| !k.is_empty())).collect();
-    let steps: usize = nodes.iter().map(|n| leaves(n)).sum();
-    if sections.is_empty() || (sections.len() < 3 && steps < 10) {
-        return false;
-    }
-    let mut seen = std::collections::HashSet::new();
-    sections.iter().all(|sec| {
-        let mine: std::collections::HashSet<String> = files(sec).into_iter().collect();
-        let apart = mine.is_disjoint(&seen);
-        seen.extend(mine);
-        apart
-    })
 }
 
 fn reply(args: &Value, out: &Value) -> Value {
@@ -352,11 +317,15 @@ async fn update_in(api: &'static Api, args: &Value, who: &Value, cid: &str, tid:
     let checked = edit.status.as_deref() == Some("completed") && ran_a_check(who).await;
     let ctx_ids = if ctx.is_empty() { Vec::new() } else { team::chat_and_group_ids(api, &ctx).await };
     let (root2, id2, cid2) = (root.to_string(), node_id.clone(), cid.to_string());
+    let (gate_who, gate_chat) = (who.clone(), if ctx.is_empty() { cid.to_string() } else { ctx.clone() });
     store::edit_step(api, cid, &node_id, tid, root, move |mut doc: Doc, actor: Actor| async move {
         let mut edit = edit;
         let plan = Value::Object(doc.clone());
         if tree::index_path(tree::nodes_of(&plan), &id2).is_none() {
             return Err("node not found".to_string());
+        }
+        if edit.status.as_deref() == Some("completed") {
+            tick_gate(&plan, &id2, &gate_who, &gate_chat).await?;
         }
         if let Some(body) = edit.body_markdown.take() {
             edit.body_markdown = Some(store::cap_notes(api, &doc, &id2, &body, &root2).await?);
@@ -529,6 +498,9 @@ async fn ducky_create_plan(args: Value, who: Value) -> Value {
     if out["progress"]["total"].as_i64().unwrap_or(0) == 0 {
         out["warning"] = json!("plan has 0 steps — pass nodes=[{id, content, children}] as a JSON array argument (not inside overview). UI Steps stay empty until nodes are set.");
     }
+    if let Some(suggestion) = crate::agent::teams::swarm_create::suggest_swarm(&plan) {
+        out["swarm_suggestion"] = suggestion;
+    }
     let out = with_tick(api, out, &plan, &cid).await;
     reply(&args, &with_plan_review(out, &plan, &NoAdvice))
 }
@@ -665,14 +637,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_big_new_plan_goes_to_python_for_its_swarm_suggestion() {
-        let step = |i: usize| json!({"id": format!("s{i}"), "content": "x"});
-        let section = |n: usize| json!({"content": "sec", "children": (0..n).map(step).collect::<Vec<_>>()});
-        assert!(super::runs_here("ducky_create_plan", &json!({"nodes": [section(2), section(2)]}), &json!({})));
-        assert!(!super::runs_here("ducky_create_plan", &json!({"nodes": [section(1), section(1), section(1)]}), &json!({})));
-        assert!(!super::runs_here("ducky_create_plan", &json!({"nodes": [section(10)]}), &json!({})));
-        assert!(super::runs_here("ducky_create_plan", &json!({"nodes": (0..12).map(step).collect::<Vec<_>>()}), &json!({})));
-        assert!(!super::runs_here("ducky_create_plan", &json!({"overview": "[{\"content\": \"a\"}]"}), &json!({})));
+    fn a_section_or_a_done_step_never_asks_the_tick_gate() {
+        let plan = json!({"nodes": [{"id": "sec", "status": "pending", "children": [{"id": "a", "status": "completed", "children": []}]}]});
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // A section, an already completed step and a missing one never reach the lane lookup.
+        for id in ["sec", "a", "gone"] {
+            assert_eq!(rt.block_on(super::tick_gate(&plan, id, &json!({}), "")), Ok(()));
+        }
     }
 
     #[test]
@@ -698,7 +669,5 @@ mod tests {
         assert!(out["node"]["body_markdown"].as_str().unwrap().ends_with("… (ducky_get_plan(section=…) has the rest)"));
         assert!(out["node"].get("children").is_none());
         assert_eq!(super::sections_closed_by(&plan, "x").len(), 1);
-        assert!(!super::runs_here("ducky_plan_update_node", &json!({"status": "completed"}), &json!({"group_id": "g"})));
-        assert!(super::runs_here("ducky_plan_update_node", &json!({"status": "completed"}), &json!({})));
     }
 }

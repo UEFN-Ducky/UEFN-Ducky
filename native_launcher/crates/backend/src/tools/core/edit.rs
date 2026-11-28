@@ -53,6 +53,17 @@ async fn lane_for(conv_id: &str, env: &Env) -> Option<Vec<String>> {
     lanes::anchor_lane(env, Some(&lane), &root)
 }
 
+/// The tick gate's `resolve_lane(chat)`: the member's lane and the roots a write would see.
+/// None (no lane, or a lookup that fails) lets the tick through, as Python's gate does.
+pub(crate) async fn tick_lane(identity: &Value, conv_id: &str) -> Option<(Env, Vec<String>)> {
+    let access = Access::of(identity).await.ok()?;
+    let writer = &access.writer;
+    let roots = std::iter::once(&writer.root).chain(&writer.other_roots).map(|r| r.to_string_lossy().into_owned());
+    let env = Env::new(roots.collect::<Vec<_>>(), &sandboxes_root().to_string_lossy());
+    let lane = lane_for(conv_id, &env).await?;
+    Some((env, lane))
+}
+
 /// `_hub_project`: the project root whose slug the hub chat is stored under; "" for a
 /// projectless or unknown one (the lane keeps its old meaning).
 fn hub_project(env: &Env, slug: &str) -> String {

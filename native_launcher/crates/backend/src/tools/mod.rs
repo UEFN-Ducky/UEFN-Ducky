@@ -145,23 +145,13 @@ pub fn catalog() -> Vec<Value> {
     names.into_iter().filter_map(listing).collect()
 }
 
-/// Whether this call runs here. Each gate names its Hand-off where it is written:
+/// Whether this call runs here. What is left are runtime conditions, not arguments:
 /// - `ducky_health`, `ducky_self_care`, `code_open_file`: the app's windows are not in this
 ///   process (a bare tool server); `uefn_window_list` / `uefn_wait_window` off Windows until
 ///   `tools_window` (its X11 / macOS paths) is joined.
-/// - skills: a memory call naming a project by name, a pack set for one chat.
-/// - plans: a group member's completed tick (the tick gate), a plan big enough for a swarm
-///   suggestion (`agent::teams::swarm_routing` is not public to it).
-/// - ask: a group member's card (the member hub's ids and author badge).
-/// - ui: a plugin's panel (the plugin host's `ui_panels`), a window Show me until joined.
-pub fn runs_here(name: &str, args: &Value, identity: &Value) -> bool {
-    core::self_care::runs_here(name)
-        && core::window::runs_here(name)
-        && core::code::runs_here(name)
-        && crate::skills::tools::runs_here(name, args)
-        && panel::plans::runs_here(name, args, identity)
-        && panel::ask::runs_here(name, identity)
-        && panel::ui::runs_here(name, args)
+/// - ui: a Show me on another program's window until `tools_window` is joined (lib.rs).
+pub fn runs_here(name: &str, args: &Value, _identity: &Value) -> bool {
+    core::self_care::runs_here(name) && core::window::runs_here(name) && core::code::runs_here(name) && panel::ui::runs_here(name, args)
 }
 
 /// One call of a tool that runs here; `None` passes it through.
@@ -235,6 +225,20 @@ mod tests {
         let by_system = ["ducky_health", "ducky_self_care", "code_open_file", "uefn_window_list", "uefn_wait_window"];
         let held: Vec<&str> = super::table().into_keys().filter(|n| !super::runs_here(n, &json!({}), &json!({})) && !by_system.contains(n)).collect();
         assert!(held.is_empty(), "sent to Python: {held:?}");
+        // The argument cases that went to Python before: a member's tick and card, a big plan,
+        // a plugin's panel, memory for a project by name, a pack set for one chat.
+        let member = json!({"conv_id": "m", "group_id": "g"});
+        for (name, args) in [
+            ("ducky_plan_update_node", json!({"node_id": "a", "status": "completed"})),
+            ("ducky_ask_user", json!({"questions": []})),
+            ("ducky_permission_prompt", json!({})),
+            ("ducky_create_plan", json!({"overview": "[{\"content\": \"a\"}]"})),
+            ("ducky_ui_navigate", json!({"route": "plugin_panel", "item_id": "meshy"})),
+            ("project_memory_list", json!({"project": "Smash"})),
+            ("ducky_skills_set_pack", json!({"pack_id": "verse", "enabled": false, "scope": "chat", "chat_id": "c"})),
+        ] {
+            assert!(super::runs_here(name, &args, &member), "{name} still goes to Python");
+        }
     }
 
     #[test]

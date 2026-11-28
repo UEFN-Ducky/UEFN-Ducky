@@ -7,10 +7,9 @@
 //! call or a restart leaves it open. A card that can't be shown, a stop or a stale question
 //! is never an answer: an approval is then a deny.
 //!
-//! A group member's card goes to Python ([`runs_here`]): Hand-off: agent/teams — a member
-//! hub registry (`lookup_member_hub`: the card's group ids and author badge, kept while the
-//! member runs). The window's active chat
-//! (`get_active_conv_id`) is not a caller here: a call carries its identity.
+//! A group member's card carries its hub ids and author badge (`agent::teams::hubs`).
+//! The window's active chat (`get_active_conv_id`) is not a caller here: a call carries
+//! its identity.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -37,11 +36,6 @@ pub fn tools() -> HashMap<&'static str, Run> {
         ("ducky_ask_user", (|args, who| Box::pin(ducky_ask_user(args, who))) as Run),
         ("ducky_permission_prompt", |args, who| Box::pin(ducky_permission_prompt(args, who))),
     ])
-}
-
-/// False for a group member's card: Python adds its hub ids and author badge.
-pub fn runs_here(name: &str, who: &Value) -> bool {
-    !(matches!(name, "ducky_ask_user" | "ducky_permission_prompt") && !pystr(&who["group_id"]).trim().is_empty())
 }
 
 /// `str(x or "")`.
@@ -163,6 +157,7 @@ pub async fn ask(api: &Api, cleaned: Vec<Value>, title: &str, conv: &str) -> Val
     }
     if !conv.is_empty() {
         payload.insert("conv_id".into(), json!(conv));
+        crate::agent::teams::hubs::member_card(&mut payload, conv);
         show_in_lead_chat(&mut payload, conv).await;
     }
     let (rid, event) = match ui_rpc::submit(api, "ask_user", &payload).await {
@@ -292,7 +287,5 @@ mod tests {
         ] {
             assert_eq!(super::normalize(&bad), Err(why.to_string()));
         }
-        assert!(!super::runs_here("ducky_ask_user", &json!({"group_id": "g"})));
-        assert!(super::runs_here("ducky_ask_user", &json!({"conv_id": "c"})));
     }
 }
