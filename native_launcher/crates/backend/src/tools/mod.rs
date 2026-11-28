@@ -90,7 +90,7 @@ pub fn catalog() -> Vec<Value> {
 /// One call of a tool that runs here; `None` passes it through.
 pub fn run(name: &str, args: &Value, identity: &Value) -> Option<Called> {
     let args = if args.is_object() { args.clone() } else { json!({}) };
-    if (name == "workspace_write_file" && !core::edit::writes_here(&args)) || !core::changesets::runs_here(name, &args, identity) || !core::self_care::runs_here(name) || !core::window::runs_here(name) || !core::code::runs_here(name) {
+    if (name == "workspace_write_file" && !core::edit::writes_here(&args)) || !core::self_care::runs_here(name) || !core::window::runs_here(name) || !core::code::runs_here(name) {
         return None;
     }
     TABLE.get(name).map(|run| run(args, identity.clone()))

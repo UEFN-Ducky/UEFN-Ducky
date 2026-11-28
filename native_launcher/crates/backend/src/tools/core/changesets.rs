@@ -2,9 +2,7 @@
 //! change journal R3's pipeline keeps, read through its [`Ledger`].
 //!
 //! ponytail: `changeset_revert` and `changeset_export` stay Python's (the Rust ledger has
-//! no export and leaves editor entries to the editor bridge), as do the calls that need a
-//! group's nested groups (`group_and_nested_ids`, no Rust port yet): a `group_id` filter,
-//! and a team leader archiving. `tools::run` passes those through.
+//! no export and leaves editor entries to the editor bridge). `tools::run` passes those through.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -23,13 +21,29 @@ pub fn leads(identity: &Value) -> bool {
     !lead.trim().is_empty() && lead.trim() == conv.trim()
 }
 
-/// Calls whose answer needs nested group ids: Python's.
-pub fn runs_here(name: &str, args: &Value, identity: &Value) -> bool {
-    match name {
-        "changeset_list" => arg_str(args, "group_id").trim().is_empty(),
-        "changeset_archive" => arg_str(args, "group_id").trim().is_empty() && !leads(identity),
-        _ => true,
+/// `journal.group_ids`: `group_id` and the groups nested in it; empty when none was asked
+/// for. Chats unreadable (no app): the group itself still filters.
+async fn group_ids(group_id: &str) -> Vec<String> {
+    let group_id = group_id.trim();
+    if group_id.is_empty() {
+        return Vec::new();
     }
+    let mut ids = vec![group_id.to_string()];
+    if let Some(api) = crate::bridge::island_host::app() {
+        let chats = crate::agent::plans::team::all_chats(api).await;
+        let roots = crate::api::project_files::lane_roots(api).await.unwrap_or_default();
+        for id in crate::agent::teams::groups::group_and_nested_ids(&chats, group_id, &roots) {
+            if !id.is_empty() && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+/// The groups a leader reaches: its own and those nested in it (none when not a leader).
+async fn led_groups(identity: &Value) -> Vec<String> {
+    if leads(identity) { group_ids(&arg_str(identity, "group_id")).await } else { Vec::new() }
 }
 
 /// `_program_of`: `file`, or the program an editor entry changed.
@@ -111,10 +125,14 @@ async fn with_journal(identity: &Value, work: impl FnOnce(&Writing, &Ledger) -> 
     tokio::task::spawn_blocking(move || work(&writing, &journal)).await.map_err(|stopped| stopped.to_string())?
 }
 
-/// `require_revert_allowed` without the nested-group leader rule (those calls pass through).
-fn require_allowed(writing: &Writing, run: &Value) -> Result<(), String> {
+/// `require_revert_allowed`: the user, the run's own chat, or the leader of the run's group
+/// or of a group it is nested in (`led` = [`led_groups`]).
+fn require_allowed(writing: &Writing, led: &[String], run: &Value) -> Result<(), String> {
     let Some(ctx) = &writing.ctx else { return Ok(()) };
     if !ctx.conv_id.is_empty() && run["conv_id"] == ctx.conv_id.as_str() {
+        return Ok(());
+    }
+    if run.get("group_id").is_some_and(|g| led.contains(&pystr(g))) {
         return Ok(());
     }
     Err(format!(
@@ -129,8 +147,9 @@ pub async fn changeset_list(args: Value, identity: Value) -> Value {
         let limit = if args.get("limit").is_some() { arg_int(&args, "limit")? } else { 20 };
         let archived = archived_filter(&args.get("archived").map(pystr).unwrap_or_else(|| "all".into()))?;
         let conv_id = arg_str(&args, "conv_id").trim().to_string();
+        let groups = group_ids(&arg_str(&args, "group_id")).await;
         let runs = with_journal(&identity, move |writing, journal| {
-            let runs = journal.list_runs(&writing.writer.root, &conv_id, &[], limit.clamp(1, 200) as usize, archived, false)?;
+            let runs = journal.list_runs(&writing.writer.root, &conv_id, &groups, limit.clamp(1, 200) as usize, archived, false)?;
             Ok(json!({"ok": true, "runs": runs.iter().map(summary).collect::<Vec<_>>()}))
         });
         runs.await.map(|v| tool_json(&v, pretty))
@@ -155,15 +174,16 @@ pub async fn changeset_archive(args: Value, identity: Value) -> Value {
     let pretty = arg_bool(&args, "pretty");
     let archived = args.get("archived").is_none() || arg_bool(&args, "archived");
     let (run_id, conv_id) = (arg_str(&args, "run_id").trim().to_string(), arg_str(&args, "conv_id").trim().to_string());
+    let (groups, led) = (group_ids(&arg_str(&args, "group_id")).await, led_groups(&identity).await);
     let out = with_journal(&identity, move |writing, journal| {
         let root = &writing.writer.root;
         if !run_id.is_empty() {
-            require_allowed(writing, &journal.get_run(root, &run_id)?)?;
+            require_allowed(writing, &led, &journal.get_run(root, &run_id)?)?;
         } else if writing.ctx.is_some() {
             return Err("Agents may archive one run_id they own. Bulk archive is for the user.".into());
         }
         let mut out = Map::from_iter([("ok".to_string(), json!(true))]);
-        if let Value::Object(result) = journal.set_archived(root, &conv_id, &[], &run_id, archived)? {
+        if let Value::Object(result) = journal.set_archived(root, &conv_id, &groups, &run_id, archived)? {
             out.extend(result);
         }
         Ok(Value::Object(out))
@@ -205,12 +225,11 @@ mod tests {
         assert!(archived_filter("maybe").is_err());
     }
 
-    #[test]
-    fn nested_group_calls_pass_through() {
-        let lead = json!({"conv_id": "l1", "leader_conv_id": "l1"});
-        assert!(!runs_here("changeset_list", &json!({"group_id": "g"}), &json!({})));
-        assert!(runs_here("changeset_list", &json!({}), &lead));
-        assert!(!runs_here("changeset_archive", &json!({"run_id": "r"}), &lead));
-        assert!(runs_here("changeset_archive", &json!({"run_id": "r"}), &json!({"conv_id": "c", "leader_conv_id": "l1"})));
+    #[tokio::test]
+    async fn with_no_app_a_group_filters_by_itself_and_only_a_leader_reaches_it() {
+        assert_eq!(group_ids(" g ").await, ["g"]);
+        assert!(group_ids("").await.is_empty());
+        assert_eq!(led_groups(&json!({"conv_id": "l1", "leader_conv_id": "l1", "group_id": "g"})).await, ["g"]);
+        assert!(led_groups(&json!({"conv_id": "c", "leader_conv_id": "l1", "group_id": "g"})).await.is_empty());
     }
 }

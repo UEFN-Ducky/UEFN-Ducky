@@ -409,7 +409,17 @@ def test_token_audit_of_a_project_with_no_logs(project, rust_store, args) -> Non
     same(rust_store, project, "ducky_token_audit", {"project": str(project / "no-logs-7c1f3"), **args})
 
 
-def test_changeset_calls_needing_nested_groups_pass_through(project, rust_store) -> None:
-    for name, args, who in (("changeset_list", {"group_id": "g1"}, {}), ("changeset_archive", {"run_id": "r"}, {"conv_id": "l1", "leader_conv_id": "l1"}),
-                            ("changeset_revert", {"run_id": "r"}, {}), ("changeset_export", {"run_id": "r"}, {})):
-        assert _as(rust_store, project, name, args, **who) == {"error": f"{name} is not a Rust tool"}
+def test_changeset_revert_and_export_pass_through(project, rust_store) -> None:
+    for name in ("changeset_revert", "changeset_export"):
+        assert _as(rust_store, project, name, {"run_id": "r"}) == {"error": f"{name} is not a Rust tool"}
+
+
+def test_a_group_lists_its_runs_and_its_leader_archives_them(project, rust_store) -> None:
+    member = {"conv_id": "c1", "run_id": "run-g", "group_id": "g1", "leader_conv_id": "l1"}
+    _as(rust_store, project, "workspace_write_file", {"relative_path": "g.txt", "content": "hi\n"}, **member)
+    assert [r["run_id"] for r in _as(rust_store, project, "changeset_list", {"group_id": "g1"})["runs"]] == ["run-g"]
+    assert _as(rust_store, project, "changeset_list", {"group_id": " g2 "})["runs"] == []
+    other = _as(rust_store, project, "changeset_archive", {"run_id": "run-g"}, conv_id="l2", leader_conv_id="l2", group_id="g2")
+    assert other["isError"] and "Only the chat that made these changes" in other["content"][0]["text"]
+    lead = {"conv_id": "l1", "leader_conv_id": "l1", "group_id": "g1"}
+    assert _as(rust_store, project, "changeset_archive", {"run_id": "run-g"}, **lead) == {"ok": True, "updated": 1}
