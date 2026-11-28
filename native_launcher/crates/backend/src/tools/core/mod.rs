@@ -30,7 +30,7 @@ use crate::store::projects;
 use crate::store::pyjson::{pystr, truthy};
 
 /// The store this process's tools read settings and projects from.
-static REPOS: LazyLock<Repos> = LazyLock::new(|| Repos::new(crate::app_data_dir()));
+pub(crate) static REPOS: LazyLock<Repos> = LazyLock::new(|| Repos::new(crate::app_data_dir()));
 
 /// A `str` tool's answer.
 pub fn text(text: impl Into<String>) -> Value {

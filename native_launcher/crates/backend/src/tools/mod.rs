@@ -12,6 +12,7 @@
 //! only do the tool's own work.
 
 pub mod core;
+pub mod panel;
 
 use std::collections::HashMap;
 use std::future::Future;
