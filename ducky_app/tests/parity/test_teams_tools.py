@@ -82,6 +82,10 @@ _CALLS = [
     ("ducky_spawn_chat", {"message": "go", "ducky": "x", "folder_id": "no-folder"}),
     ("ducky_spawn_chat", {"message": "go", "ducky": "x"}),
     ("ducky_spawn_chat", {"message": "go", "ducky": "no-such-ducky", "group_id": "hub"}),
+    ("ducky_recycle_member", {"conv_id": " "}),
+    ("ducky_recycle_member", {"conv_id": "nobody"}),
+    ("ducky_recycle_member", {"conv_id": "hub"}),
+    ("ducky_recycle_member", {"conv_id": "loner"}),
 ]
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}")

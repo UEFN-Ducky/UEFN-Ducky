@@ -6,10 +6,11 @@
 //! `ducky_group_set_leader`, `ducky_group_stop`, `ducky_agent_send`, `ducky_agent_inbox`,
 //! `ducky_group_create`, `ducky_create_folder`, `ducky_group_add_member`, `ducky_group_invite`,
 //! `ducky_team_status`, `ducky_team_lock`, `ducky_agent_list`, `ducky_agent_transcript`,
-//! `ducky_agent_stop`, `ducky_append_chat_message`, `ducky_send_chat_message`, `ducky_spawn_chat`.
+//! `ducky_agent_stop`, `ducky_append_chat_message`, `ducky_send_chat_message`, `ducky_spawn_chat`,
+//! `ducky_recycle_member`.
 //!
 //! Still Python's (each a Hand-off):
-//! - `ducky_recycle_member`, `ducky_swarm_create`: being ported (R5.5g).
+//! - `ducky_swarm_create`: being ported (R5.5g).
 //! - `ducky_finish_team`: Hand-off: files/tick_gate — the lane's commits and dirty files for
 //!   the card; Hand-off: terminals — closing the team's terminals.
 //! - `ducky_task_handoff`: Hand-off: tasks — the epic task store's `build_handoff_prompt`.
@@ -88,6 +89,7 @@ pub fn tools() -> HashMap<&'static str, Run> {
         tool!("ducky_append_chat_message", append_chat_message),
         tool!("ducky_send_chat_message", send_chat_message),
         tool!("ducky_spawn_chat", spawn_chat),
+        tool!("ducky_recycle_member", recycle_member),
     ])
 }
 
@@ -996,6 +998,67 @@ async fn spawn_chat(args: &Value, who: &Value) -> Out {
     let response_id = if me.is_empty() { String::new() } else { mail.open_thread(&me, &conv_id, "", true, crate::store::now()).await? };
     // Queue behind a busy member's turn, never cancel it.
     let status = run(&conv_id, &text, &mode, &parent);
+    Ok(merged(base, json!({"status": status, "response_id": response_id})))
+}
+
+/// `reset_context(conv, ["session"])`: a fresh agent session in the same chat, every
+/// message kept. Between tasks only: a working agent is never stopped for it.
+/// ponytail: Python also drops the chat's prompt cache, which lives in its runner.
+async fn reset_session(api: &Api, conv_id: &str) -> Result<(), String> {
+    let Some(mut conv) = chat(api, conv_id).await else { return Err(format!("Conversation not found: {}", repr(&json!(conv_id)))) };
+    if RUNS.is_running(conv_id) {
+        return Err("This chat's agent is working; start a fresh session after its turn ends.".into());
+    }
+    conv["upstream_session_id"] = json!("");
+    conv["coding_agent_stats"] = Value::Null;
+    save_doc(api, conv, None).await
+}
+
+async fn recycle_member(args: &Value, who: &Value) -> Out {
+    let old_id = trimmed(args, "conv_id");
+    if old_id.is_empty() {
+        return Err("conv_id must not be empty".into());
+    }
+    let api = app()?;
+    let Some(old) = chat(&api, &old_id).await else { return Err(format!("Conversation not found: {}", repr(&json!(old_id)))) };
+    if truthy(&old["is_group"]) {
+        return Err("Cannot recycle a group hub — target a group member chat.".into());
+    }
+    let parent = field(&old, "parent_conv_id");
+    if parent.is_empty() || !chat(&api, &parent).await.is_some_and(|p| truthy(&p["is_group"])) {
+        return Err("Recycle targets group members only (parent must be a group hub). Seat agents with ducky_group_invite / ducky_spawn_chat(group_id=…).".into());
+    }
+    // ponytail: the turns run on the chat's runner as itself; Python also keeps the chat's
+    // `started_by` (who approved its terminal) on both turns.
+    let mode = mode_of(args);
+    let timeout_sec = number(args, "timeout_sec", 180.0);
+    let budget = agents::Budget::default();
+    let handoff_wait = budget.handoff(timeout_sec);
+    let handoff = run_and_wait(&api, &old_id, agents::HANDOFF_PROMPT, &mode, &parent, handoff_wait, false).await;
+    let handoff_text = agents::handoff_text(&handoff, handoff_wait);
+    // The hand-off's reply lands before its run is idle, and the reset refuses a running chat.
+    RUNS.wait_for_idle(&old_id, std::time::Duration::from_secs_f64(budget.left(0.0))).await;
+    reset_session(&api, &old_id).await?;
+    let member = chat(&api, &old_id).await.unwrap_or_else(|| old.clone());
+    let spawn_text = agents::recycle_message(&handoff_text, &arg_str(args, "continue_message"));
+    let base = json!({
+        "status": "recycled", "old_conv_id": old_id, "old_title": old["title"], "conv_id": member["id"], "title": member["title"],
+        "folder_id": member["folder_id"], "ducky": pystr_or(&member["ducky_name"]), "parent_conv_id": parent, "group_id": parent,
+        "handoff_status": handoff["status"], "handoff_chars": handoff_text.chars().count(),
+        "coding_agent": Some(pystr_or(&member["coding_agent"])).filter(|a| !a.is_empty()).unwrap_or_else(|| "ducky".into()),
+        "model": pystr_or(&member["model"]),
+    });
+    if args.get("wait_for_reply").map_or(true, truthy) {
+        // Whatever the hand-off left of the call's budget; the member keeps working after.
+        let outcome = run_and_wait(&api, &old_id, &spawn_text, &mode, &parent, budget.reply(timeout_sec), false).await;
+        return Ok(merged(base, outcome));
+    }
+    let me = sender(&arg_str(args, "sender"), who);
+    let response_id = if me.is_empty() { String::new() } else { broker::shared(&api).await?.open_thread(&me, &old_id, "", true, crate::store::now()).await? };
+    let status = match run(&old_id, &spawn_text, &mode, &parent) {
+        "queued" => "queued",
+        _ => "running",
+    };
     Ok(merged(base, json!({"status": status, "response_id": response_id})))
 }
 
