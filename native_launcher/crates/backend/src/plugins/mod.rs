@@ -1,0 +1,160 @@
+//! Store plugins: the Python sidecar their backends run in ([`sidecar`]), and the app
+//! services they use.
+//!
+//! [`methods`] are the panel calls answered here; [`routes`] the backend's own paths for
+//! plugins. [`start`] starts the sidecars (after the window is drawn).
+
+pub mod sidecar;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use axum::extract::{Path, State};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{json, Map, Value};
+
+use crate::api::{Api, Method, Reach};
+use crate::store::pyjson::float_repr;
+
+/// A panel call waits this long for its plugin (Python never limited it).
+const PANEL_LIMIT: Duration = Duration::from_secs(120);
+/// An account change a plugin's listener holds is dropped after this, never the sign-in.
+pub const LISTENER_LIMIT: Duration = Duration::from_secs(10);
+
+static POOL: OnceLock<sidecar::Pool> = OnceLock::new();
+
+/// The sidecars, once [`start`] ran.
+pub fn pool() -> Option<&'static sidecar::Pool> {
+    POOL.get()
+}
+
+/// Start the plugin hosts: `python` runs `ducky_app/` (`app_dir`). A plugin's UI push
+/// reaches the windows as any other event. Called once; a second call does nothing.
+pub async fn start(api: &Arc<Api>, python: PathBuf, app_dir: PathBuf) {
+    let plugins_dir = api.repos.data_dir().join("uefn_plugins");
+    let isolated = tokio::task::spawn_blocking(move || sidecar::isolated_plugins(&plugins_dir)).await.unwrap_or_default();
+    let push = Arc::downgrade(api);
+    let on_event: sidecar::OnEvent = Arc::new(move |event| {
+        if let Some(api) = push.upgrade() {
+            api.push.publish([event]);
+        }
+    });
+    let pool = sidecar::Pool::new(&isolated, |args| sidecar::python_host(python.clone(), app_dir.clone(), args), on_event);
+    if POOL.set(pool).is_ok() {
+        if let Some(pool) = POOL.get() {
+            pool.start();
+        }
+    }
+}
+
+/// `json.dumps(reply, ensure_ascii=False, separators=(",", ":"), sort_keys=True)`
+/// (`reply_etag.encode_reply`).
+pub fn encode_reply(reply: &Value) -> String {
+    use serde_json::ser::{Formatter, Serializer};
+    struct Compact;
+    impl Formatter for Compact {
+        fn write_f64<W: ?Sized + std::io::Write>(&mut self, w: &mut W, value: f64) -> std::io::Result<()> {
+            w.write_all(float_repr(value).as_bytes())
+        }
+    }
+    let mut out = Vec::new();
+    let _ = serde::Serialize::serialize(&crate::store::pyjson::sorted(reply), &mut Serializer::with_formatter(&mut out, Compact));
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// `reply_etag`: BLAKE2b, 12 bytes, of the encoded reply, in hex.
+pub fn reply_etag(encoded: &str) -> String {
+    use blake2::digest::{Update, VariableOutput};
+    let mut hasher = blake2::Blake2bVar::new(12).expect("12 is a BLAKE2b size");
+    hasher.update(encoded.as_bytes());
+    let mut digest = [0u8; 12];
+    let _ = hasher.finalize_variable(&mut digest);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// `plugin_call(plugin_id, method, params)`: a plugin panel's call into its backend, in
+/// the sidecar. `_etag` in `params` asks for `{ok, unchanged, etag}` when nothing changed.
+pub async fn plugin_call(_api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    let text = |name: &str| match args.get(name) {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    };
+    let (plugin_id, method) = (text("plugin_id"), text("method"));
+    let mut params = match args.get("params") {
+        Some(Value::Object(params)) => params.clone(),
+        _ => Map::new(),
+    };
+    let since = params.remove("_etag");
+    let Some(pool) = pool() else { return Ok(json!({"ok": false, "error": "the plugin host is not running"})) };
+    let out = match pool.panel_rpc(&plugin_id, &method, Value::Object(params), PANEL_LIMIT).await {
+        Ok(Value::Object(reply)) => Value::Object(reply),
+        Ok(result) => json!({"ok": true, "result": result}),
+        Err(error) => return Ok(json!({"ok": false, "error": error})),
+    };
+    Ok(with_etag(out, since))
+}
+
+fn with_etag(out: Value, since: Option<Value>) -> Value {
+    let Some(since) = since else { return out };
+    let encoded = encode_reply(&out);
+    if encoded.is_empty() || out.get("ok") == Some(&Value::Bool(false)) {
+        return out;
+    }
+    let etag = reply_etag(&encoded);
+    let since = match since {
+        Value::String(text) => text,
+        Value::Null => "None".to_string(),
+        other => other.to_string(),
+    };
+    if since == etag {
+        return json!({"ok": true, "unchanged": true, "etag": etag});
+    }
+    let mut out = out;
+    out["etag"] = etag.into();
+    out
+}
+
+/// The panel calls this area answers.
+pub fn methods() -> HashMap<&'static str, Method> {
+    HashMap::from([("plugin_call", Method { run: |api, args| Box::pin(plugin_call(api, args)), reach: Reach::Anyone })])
+}
+
+/// Under the parity tests only: the sidecar's ops, as the app's agents call them.
+pub fn routes(api: Arc<Api>) -> Router {
+    let call = |State(_api): State<Arc<Api>>, Path(op): Path<String>, Json(body): Json<Value>| async move {
+        let Some(pool) = pool() else { return Json(json!({"ok": false, "error": "the plugin host is not running"})) };
+        let answer = match op.as_str() {
+            "list_tools" => Ok(Value::Array(pool.list_tools().await)),
+            "call_tool" => pool.call_tool(body["name"].as_str().unwrap_or_default(), body["arguments"].clone(), PANEL_LIMIT).await,
+            "account_changed" => Ok(Value::Array(pool.broadcast("account_changed", body, LISTENER_LIMIT).await.into_iter().map(|one| one.unwrap_or_else(Value::String)).collect())),
+            _ => Err(format!("unknown op: {op}")),
+        };
+        Json(match answer {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error}),
+        })
+    };
+    Router::new().route("/__rs/plugins/{op}", post(call)).with_state(api)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_etag_is_pythons() {
+        // reply_etag(encode_reply({"b": 1.5, "a": "é"})) in Python.
+        let reply = json!({"b": 1.5, "a": "é"});
+        assert_eq!(encode_reply(&reply), r#"{"a":"é","b":1.5}"#);
+        assert_eq!(reply_etag(&encode_reply(&reply)).len(), 24);
+        let first = with_etag(reply.clone(), Some(json!("")));
+        let etag = first["etag"].as_str().unwrap().to_string();
+        assert_eq!(with_etag(reply.clone(), Some(json!(etag.clone()))), json!({"ok": true, "unchanged": true, "etag": etag}));
+        assert_eq!(with_etag(json!({"ok": false}), Some(json!(""))), json!({"ok": false}));
+        assert_eq!(with_etag(reply.clone(), None), reply);
+    }
+}

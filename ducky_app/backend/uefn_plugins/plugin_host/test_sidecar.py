@@ -1,0 +1,61 @@
+"""The plugin sidecar's JSON-lines loop: answers by id, slow calls don't hold others."""
+
+from __future__ import annotations
+
+import io
+import json
+import threading
+import time
+
+from backend.uefn_plugins.plugin_host import sidecar
+
+
+class _Out(io.StringIO):
+    def lines(self) -> list[dict]:
+        return [json.loads(line) for line in self.getvalue().splitlines()]
+
+
+def _wait(out: _Out, count: int) -> list[dict]:
+    deadline = time.monotonic() + 5
+    while len(out.lines()) < count and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return out.lines()
+
+
+def test_answers_by_id_and_a_failure_is_the_callers_answer() -> None:
+    out = _Out()
+    host = sidecar.Host(out, {"echo": lambda req: req["x"], "boom": lambda req: 1 / 0})
+    host.serve(io.StringIO('{"id": 1, "op": "echo", "x": [1]}\n{"id": 2, "op": "boom"}\nnot json\n{"id": 3, "op": "nope"}\n'))
+    rows = {row["id"]: row for row in _wait(out, 4)}
+    assert rows[1] == {"id": 1, "ok": True, "result": [1]}
+    assert rows[2]["ok"] is False and "division" in rows[2]["error"]
+    assert rows[None]["ok"] is False and rows[None]["error"].startswith("bad request")
+    assert rows[3] == {"id": 3, "ok": False, "error": "unknown op: 'nope'"}
+
+
+def test_a_slow_call_never_holds_the_next() -> None:
+    out, gate = _Out(), threading.Event()
+    host = sidecar.Host(out, {"slow": lambda req: gate.wait(5), "fast": lambda req: "done"})
+    host.serve(io.StringIO('{"id": 1, "op": "slow"}\n{"id": 2, "op": "fast"}\n'))
+    assert _wait(out, 1)[0] == {"id": 2, "ok": True, "result": "done"}
+    gate.set()
+    assert {row["id"] for row in _wait(out, 2)} == {1, 2}
+
+
+def test_only_and_skip_filter_what_loads(monkeypatch) -> None:
+    from backend.uefn_plugins import store
+    from backend.uefn_plugins.plugin_host import boot, testing
+
+    fake = lambda: ["a", "b", "c"]  # noqa: E731
+    monkeypatch.setattr(store, "get_enabled_plugin_ids", fake)
+    for mod in testing.MODULES:  # recorded, so the filter is undone after the test
+        if "get_enabled_plugin_ids" in vars(mod):
+            monkeypatch.setattr(mod, "get_enabled_plugin_ids", fake)
+    sidecar._only_these(set(), {"b"})
+    assert boot.get_enabled_plugin_ids() == ["a", "c"] == store.get_enabled_plugin_ids()
+    assert sidecar._ids(["--plugin-host", "--only", "Blender, unity"], "--only") == {"blender", "unity"}
+
+
+def test_hello_names_the_protocol() -> None:
+    hello = sidecar.handlers({"x"}, set())["hello"]({})
+    assert hello["protocol"] == sidecar.PROTOCOL and hello["only"] == ["x"]
