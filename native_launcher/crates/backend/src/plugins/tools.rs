@@ -46,12 +46,13 @@ macro_rules! tool {
     };
 }
 
-/// Register: the Store, AI-plugin (`ducky_plugin_*`) and MCP-settings (`ducky_mcp_*`)
-/// tools that run here.
+/// Register: the Store, AI-plugin (`ducky_plugin_*`), MCP-settings (`ducky_mcp_*`),
+/// General storage (`ducky_storage_*`), `ducky_find` and `ducky_generate_image` tools.
 pub fn tools() -> HashMap<&'static str, Run> {
     let mut out = store_tools();
     out.extend(super::ai_drafts::tools());
     out.extend(super::mcp_tools::tools());
+    out.extend(super::general_tools::tools());
     out
 }
 

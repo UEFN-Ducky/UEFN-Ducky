@@ -5,6 +5,7 @@
 //! plugins. [`start`] starts the sidecars (after the window is drawn).
 
 mod ai_drafts;
+mod general_tools;
 pub mod ledger;
 mod mcp_tools;
 pub mod panel_methods;

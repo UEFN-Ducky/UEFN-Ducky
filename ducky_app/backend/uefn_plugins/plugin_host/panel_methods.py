@@ -919,6 +919,126 @@ def mcp_tool(name: str, args: dict | None = None) -> dict[str, Any]:
     return out if isinstance(out, dict) else {"ok": True, "result": out}
 
 
+# --- the agents' ducky_storage_*, ducky_find and ducky_generate_image (Rust
+# plugins/general_tools.rs): General storage, the find index and the picture makers.
+
+def general_storage_list(folder: str = "", query: str = "") -> dict[str, Any]:
+    from backend.uefn_plugins import general_storage as gs
+
+    def listed() -> dict[str, Any]:
+        rows = gs.items(str(folder or ""), str(query or ""))
+        return {"ok": True, "scope": gs.where(), "count": len(rows), "items": rows[:500]}
+
+    return _caught(listed)
+
+
+def general_storage_get(id: str = "", name: str = "", folder: str = "", with_data: bool = False) -> dict[str, Any]:
+    """``{ok, item, scope}``; with ``with_data`` a file's bytes come as ``item.data_b64``
+    (by name its bytes are read by its id, as the Python tool did). The Rust tool saves them."""
+    import base64
+
+    from backend.uefn_plugins import general_storage as gs
+
+    def got() -> dict[str, Any]:
+        item = gs.get(id, with_data=bool(with_data)) if id else gs.find(name, folder)
+        if item is None:
+            return {"ok": False, "error": "Nothing in General storage by that id or name."}
+        if with_data and item.get("kind") == "file" and item.get("data") is None and not id:
+            item = gs.get(item["id"], with_data=True) or item
+        data = item.pop("data", None)
+        if with_data and item.get("kind") == "file" and isinstance(data, (bytes, bytearray)):
+            item["data_b64"] = base64.b64encode(bytes(data)).decode("ascii")
+        return {"ok": True, "item": item, "scope": gs.where()}
+
+    return _caught(got)
+
+
+def general_storage_put(name: str = "", folder: str = "", text: str = "", json_value: str = "", source_path: str = "",
+                        b64: str = "") -> dict[str, Any]:
+    import base64
+    import json
+    from pathlib import Path
+
+    from backend.uefn_plugins import general_storage as gs
+
+    def put() -> dict[str, Any]:
+        if source_path:
+            src = Path(source_path).expanduser()
+            if not src.is_file():
+                return {"ok": False, "error": f"No file at {source_path}."}
+            return gs.put_file(name or src.name, src.read_bytes(), folder=folder, by="ducky")
+        if b64:
+            return gs.put_file(name, base64.b64decode(b64, validate=True), folder=folder, by="ducky")
+        if json_value:
+            return gs.put_value(name, json.loads(json_value), folder=folder, by="ducky")
+        return gs.put_value(name, text, folder=folder, by="ducky")
+
+    return _caught(put)
+
+
+def general_storage_delete(id: str = "") -> dict[str, Any]:
+    from backend.uefn_plugins import general_storage as gs
+
+    return _caught(gs.delete, str(id or ""))
+
+
+def ducky_find_items(query: str = "", plugin: str = "", limit: int = 10) -> dict[str, Any]:
+    """``backend.search.find``: only what the person can open."""
+    from backend.search.find import find
+
+    return find(str(query or ""), plugin=str(plugin or ""), limit=int(limit or 10))
+
+
+def generate_image(prompt: str, confirm_spend: bool = False, backend: str = "", size: str = "",
+                   conv_id: str = "") -> dict[str, Any]:
+    """``ducky_generate_image`` for the calling chat ``conv_id`` (the sidecar has no caller):
+    ``{ok, path, media_url, backend, maker, cost}``, or ``{ok: False, error}`` with the refusal."""
+    import tempfile
+    import time
+    from pathlib import Path
+
+    from backend.automations import media
+    from frontend.ui_web import generated_images as gen
+
+    text = str(prompt or "").strip()
+    pick = str(backend or "").strip()
+    chat = str(conv_id or "").strip()
+    if not text:
+        return {"ok": False, "error": "Say what the picture shows (prompt)."}
+    try:
+        row = media.pick_backend("image.generate", pick)
+        if not media.is_ready(row):
+            return {"ok": False, "error": f"No picture maker is set up here yet. {media.why_not(row, media.plugin_label(row))}"}
+        own_key = bool(row.get("node"))
+        if confirm_spend and not own_key and pick not in (row["id"], row.get("plugin_id")):
+            return {"ok": False, "error": (
+                f"Nothing was charged. The default maker here is {row['label']} ({media.plugin_label(row)}), "
+                f"{media.cost_text(row)} a picture. Tell the person that maker and price, ask, then call "
+                f"again with backend=\"{row['id']}\" and confirm_spend=true.")}
+        cfg: dict[str, Any] = {"backend": row["id"], "spend": bool(confirm_spend) or own_key}
+        if size:
+            cfg["gateway_config"] = {row["id"]: {"size": str(size)}}
+        started = time.time()
+        with tempfile.TemporaryDirectory(prefix="ducky-image-") as folder:
+            step = media.run_media("image.generate", cfg, {"prompt": text}, Path(folder))
+            if not step.get("ok"):
+                if step.get("gate") and not confirm_spend:
+                    return {"ok": False, "error": f"{row['label']} costs {media.cost_text(row)} a picture. Ask the person, "
+                                                  "then call again with confirm_spend=true."}
+                return {"ok": False, "error": str(step.get("error") or "No picture came back.")}
+            made = Path(step["outputs"]["image"]["path"])
+            # A plugin tool already keeps its pictures for the chat that called it; never twice.
+            kept = next((r for r in gen.list_generated_images()
+                         if chat and r.get("conv_id") == chat and float(r.get("created") or 0) >= started), None)
+            if kept is None:
+                kept = gen.save_generated_image(made.read_bytes(), prompt=text, gateway=row["id"],
+                                                filename=made.name, mime=gen._mime_for(made), conv_id=chat)
+    except Exception as exc:  # noqa: BLE001 — the tool answers with it
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "path": str(kept["path"]).replace("\\", "/"), "media_url": str(kept.get("media_url") or ""),
+            "backend": row["label"], "maker": row.get("plugin"), "cost": media.cost_text(row)}
+
+
 METHODS: dict[str, Callable[..., dict[str, Any]]] = {
     name: fn for name, fn in globals().items()
     if callable(fn) and not name.startswith("_") and getattr(fn, "__module__", "") == __name__

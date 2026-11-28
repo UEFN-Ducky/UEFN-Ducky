@@ -27,19 +27,21 @@ ROWS = [
 
 
 def _rust_tools(rel: str) -> list[str]:
-    return re.findall(r'tool!\("([a-z_]+)"', (BACKEND / rel).read_text(encoding="utf-8"))
+    found = re.findall(r'tool!\("([a-z_]+)"|\("([a-z_]+)", \(\|args: Value', (BACKEND / rel).read_text(encoding="utf-8"))
+    return [a or b for a, b in found]
 
 
-FILES = ("plugins/tools.rs", "plugins/ai_drafts.rs", "plugins/mcp_tools.rs", "api/chats/tools.rs")
+FILES = ("plugins/tools.rs", "plugins/ai_drafts.rs", "plugins/mcp_tools.rs", "plugins/general_tools.rs", "api/chats/tools.rs")
 
 
 def test_every_rust_tool_is_a_contract_tool():
     contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
     names = [n for rel in FILES for n in _rust_tools(rel)]
-    assert len(names) == len(set(names)) == 41
+    assert len(names) == len(set(names)) == 47
     assert [n for n in names if n not in contract] == []
     # Every plugin and MCP-settings tool of the contract runs in Rust.
-    wanted = {n for n in contract if n.startswith(("ducky_plugin_", "ducky_mcp_"))} | {"ducky_list_archive", "ducky_list_projects"}
+    wanted = {n for n in contract if n.startswith(("ducky_plugin_", "ducky_mcp_", "ducky_storage_"))}
+    wanted |= {"ducky_list_archive", "ducky_list_projects", "ducky_find", "ducky_generate_image"}
     assert sorted(wanted - set(names)) == []
 
 
@@ -48,6 +50,9 @@ def test_the_sidecar_has_every_method_the_rust_tools_call():
 
     called = set(re.findall(r'"(ai_plugin_\w+|mcp_tool)"', (BACKEND / "plugins/ai_drafts.rs").read_text(encoding="utf-8")))
     called |= set(re.findall(r'"(mcp_tool)"', (BACKEND / "plugins/mcp_tools.rs").read_text(encoding="utf-8")))
+    general = set(re.findall(r'forward\(app\(\)\?, "(\w+)"', (BACKEND / "plugins/general_tools.rs").read_text(encoding="utf-8")))
+    assert len(general) == 6
+    called |= general
     assert called and sorted(called - set(panel_methods.METHODS)) == []
     mcp = set(re.findall(r'tool!\("(ducky_mcp_\w+)"', (BACKEND / "plugins/mcp_tools.rs").read_text(encoding="utf-8")))
     assert mcp == set(panel_methods.MCP_TOOLS)
@@ -269,3 +274,167 @@ def test_available_duckies_match_the_rust_unit_test(monkeypatch):
     assert [p["id"] for p in ap.list_agent_profiles_available()] == ["a", "c", "x", "z"]
     rust = (BACKEND / "api/chats/for_teams.rs").read_text(encoding="utf-8")
     assert 'assert_eq!(ids, ["a", "c", "x", "z"]);' in rust
+
+
+@pytest.fixture
+def storage(monkeypatch):
+    """General storage as an in-memory stand-in: nothing leaves the test."""
+    from backend.uefn_plugins import general_storage as gs
+
+    kept = {"n1": {"id": "n1", "kind": "note", "name": "todo", "folder": "", "text": "hi"},
+            "f1": {"id": "f1", "kind": "file", "name": "a.png", "folder": "Promo"}}
+    data = {"f1": b"\x89PNG bytes"}
+    calls: list[tuple] = []
+
+    def get(item_id, with_data=False):
+        row = kept.get(item_id)
+        return None if row is None else {**row, **({"data": data.get(item_id)} if with_data else {})}
+
+    monkeypatch.setattr(gs, "where", lambda: {"kind": "personal", "label": "Local"})
+    monkeypatch.setattr(gs, "items", lambda folder="", query="": [r for r in kept.values() if query in r["name"]])
+    monkeypatch.setattr(gs, "get", get)
+    monkeypatch.setattr(gs, "find", lambda name, folder="": next(({**r} for r in kept.values() if r["name"] == name), None))
+    monkeypatch.setattr(gs, "put_file", lambda name, raw, folder="", by="": calls.append(("file", name, raw, folder, by)) or {"ok": True, "id": "new"})
+    monkeypatch.setattr(gs, "put_value", lambda name, value, folder="", by="": calls.append(("value", name, value, folder, by)) or {"ok": True, "id": "new"})
+    monkeypatch.setattr(gs, "delete", lambda item_id: {"ok": item_id in kept, "id": item_id})
+    return calls
+
+
+def _tool(fn, *args, **kwargs):
+    return json.loads(fn(*args, **kwargs))
+
+
+def test_storage_list_answers_as_the_python_tool(storage):
+    from backend.tools.panel import panel_general_storage as tool
+    from backend.uefn_plugins.plugin_host import panel_methods as pm
+
+    assert pm.general_storage_list(query="a") == _tool(tool.ducky_storage_list, query="a")
+    assert pm.general_storage_list()["count"] == 2
+    assert '"ducky_storage_list"' in (BACKEND / "plugins/general_tools.rs").read_text(encoding="utf-8")
+
+
+def test_storage_get_answers_as_the_python_tool_and_hands_rust_the_bytes(storage):
+    import base64
+
+    from backend.tools.panel import panel_general_storage as tool
+    from backend.uefn_plugins.plugin_host import panel_methods as pm
+
+    assert pm.general_storage_get(id="n1") == _tool(tool.ducky_storage_get, id="n1")
+    assert pm.general_storage_get(name="todo") == _tool(tool.ducky_storage_get, name="todo")
+    assert pm.general_storage_get(id="gone") == _tool(tool.ducky_storage_get, id="gone")
+    by_name = pm.general_storage_get(name="a.png", with_data=True)["item"]
+    assert base64.b64decode(by_name.pop("data_b64")) == b"\x89PNG bytes" and "data" not in by_name
+    assert by_name == pm.general_storage_get(id="f1")["item"]
+    rust = (BACKEND / "plugins/general_tools.rs").read_text(encoding="utf-8")
+    assert '"That file hasn\'t reached this PC yet. Try again after a sync."' in rust
+    assert 'Op::Import { from: staged }' in rust and 'tool: "ducky_storage_get".into()' in rust
+
+
+def test_storage_put_answers_as_the_python_tool(storage, tmp_path):
+    from backend.tools.panel import panel_general_storage as tool
+    from backend.uefn_plugins.plugin_host import panel_methods as pm
+
+    src = tmp_path / "logo.png"
+    src.write_bytes(b"raw")
+    cases = [dict(name="n", text="hi"), dict(name="j", json_value='{"a": 1}'), dict(name="b", b64="cmF3"),
+             dict(name="", source_path=str(src)), dict(name="x", source_path=str(tmp_path / "missing.png")),
+             dict(name="bad", json_value="{nope"), dict(name="bad", b64="***")]
+    for case in cases:
+        assert pm.general_storage_put(**case) == _tool(tool.ducky_storage_put, **case), case
+    assert storage[:4] == [("value", "n", "hi", "", "ducky"), ("value", "n", "hi", "", "ducky"),
+                           ("value", "j", {"a": 1}, "", "ducky"), ("value", "j", {"a": 1}, "", "ducky")]
+    assert ("file", "logo.png", b"raw", "", "ducky") in storage
+
+
+def test_storage_delete_answers_as_the_python_tool(storage):
+    from backend.tools.panel import panel_general_storage as tool
+    from backend.uefn_plugins.plugin_host import panel_methods as pm
+
+    assert pm.general_storage_delete("n1") == _tool(tool.ducky_storage_delete, "n1") == {"ok": True, "id": "n1"}
+    assert pm.general_storage_delete("gone") == _tool(tool.ducky_storage_delete, "gone")
+
+
+def test_find_answers_as_the_python_tool(monkeypatch):
+    """Only what the person can open: the find index's own answer, passed on as it is."""
+    from backend.search import find as found
+    from backend.tools.panel import ducky_panel
+    from backend.uefn_plugins.plugin_host import panel_methods as pm
+
+    seen: list[tuple] = []
+    monkeypatch.setattr(found, "find", lambda q, plugin="", limit=10: seen.append((q, plugin, limit)) or {"ok": True, "hits": [{"title": q}]})
+    import asyncio
+
+    python = json.loads(asyncio.run(ducky_panel.ducky_find("promo")))
+    assert pm.ducky_find_items("promo", limit=0) == python == {"ok": True, "hits": [{"title": "promo"}]}
+    assert seen == [("promo", "", 10), ("promo", "", 10)]
+    assert "if asked == 0 { 10 } else { asked }" in (BACKEND / "plugins/general_tools.rs").read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def makers(tmp_path, monkeypatch):
+    """A fake picture maker: no paid call, the picture is a file in a temp folder."""
+    from backend.automations import media
+    from frontend.ui_web import generated_images as gen
+
+    row = {"id": "gw-img", "plugin_id": "gateway", "label": "Gateway Image", "plugin": "Gateway", "node": ""}
+    state = {"ready": True, "step": None}
+    saved: list[dict] = []
+
+    def run_media(kind, cfg, inputs, folder):
+        if state["step"] is not None:
+            return state["step"]
+        out = Path(folder) / "made.png"
+        out.write_bytes(b"png")
+        return {"ok": True, "outputs": {"image": {"path": str(out)}}}
+
+    def save(raw, **kw):
+        path = tmp_path / "kept.png"
+        path.write_bytes(raw)
+        saved.append(kw)
+        return {"path": str(path), "media_url": "/m/kept.png"}
+
+    monkeypatch.setattr(media, "pick_backend", lambda kind, pick="": row)
+    monkeypatch.setattr(media, "is_ready", lambda r: state["ready"])
+    monkeypatch.setattr(media, "why_not", lambda r, label: "Add one in Settings.")
+    monkeypatch.setattr(media, "plugin_label", lambda r: "Gateway")
+    monkeypatch.setattr(media, "cost_text", lambda r: "2 credits")
+    monkeypatch.setattr(media, "run_media", run_media)
+    monkeypatch.setattr(gen, "list_generated_images", lambda: [])
+    monkeypatch.setattr(gen, "save_generated_image", save)
+    monkeypatch.setattr(gen, "_mime_for", lambda p: "image/png")
+    monkeypatch.setattr(gen, "_chat_of_caller", lambda: "chat-1")
+    return state, saved
+
+
+def _python_image(**kwargs):
+    from backend.tools.core import model_picture, workspace_code
+
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(model_picture, "model_picture", lambda path, side=0: {"type": "image"})
+            out = workspace_code.ducky_generate_image(**kwargs)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, **json.loads(out[0])}
+
+
+def test_generate_image_answers_and_refuses_as_the_python_tool(makers):
+    from backend.uefn_plugins.plugin_host import panel_methods as pm
+
+    state, saved = makers
+    made = pm.generate_image("a duck", backend="gw-img", confirm_spend=True, conv_id="chat-1")
+    assert made == _python_image(prompt="a duck", backend="gw-img", confirm_spend=True)
+    assert made["backend"] == "Gateway Image" and made["cost"] == "2 credits"
+    assert [s["conv_id"] for s in saved] == ["chat-1", "chat-1"]
+    # A yes for another maker never charges the default.
+    assert pm.generate_image("a duck", confirm_spend=True) == _python_image(prompt="a duck", confirm_spend=True)
+    assert pm.generate_image("a duck", confirm_spend=True)["error"].startswith("Nothing was charged.")
+    state["step"] = {"ok": False, "gate": True}
+    assert pm.generate_image("a duck") == _python_image(prompt="a duck")
+    state["step"] = {"ok": False, "error": "maker down"}
+    assert pm.generate_image("a duck", confirm_spend=True, backend="gw-img") == _python_image(prompt="a duck", confirm_spend=True, backend="gw-img")
+    state["ready"] = False
+    assert pm.generate_image("a duck") == _python_image(prompt="a duck")
+    assert pm.generate_image("  ") == _python_image(prompt="  ")
+    rust = (BACKEND / "plugins/general_tools.rs").read_text(encoding="utf-8")
+    assert '"Say what the picture shows (prompt)."' in rust and '("conv_id", json!(pystr(&who["conv_id"]).trim()))' in rust
