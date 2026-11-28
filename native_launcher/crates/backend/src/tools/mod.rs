@@ -103,6 +103,7 @@ pub fn table() -> HashMap<&'static str, Run> {
     //   web tools:                       table.extend(crate::tools_web::table());
     //   UEFN, world, VFX, listener tools: table.extend(crate::tools_uefn::table());
     //   window, popup, clipboard tools:   table.extend(crate::tools_window::table());
+    //   and a Show me on a window:        panel::ui::set_window_prepare(crate::tools_window::spotlight::prepare_window_show);
     table
 }
 

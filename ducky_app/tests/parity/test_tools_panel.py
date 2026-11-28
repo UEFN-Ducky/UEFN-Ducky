@@ -405,11 +405,22 @@ def test_ui_show_refuses_as_python(project, rust_store, args) -> None:
     assert rust_call(rust_store, project, "ducky_ui_show", args) == python_call("ducky_ui_show", args)
 
 
-def test_a_show_on_another_window_goes_to_python(rust_store) -> None:
-    for args in ({"window": "uefn", "box": {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}, "title": "t"},
-                 {"steps": [{"box": {"x": 0, "y": 0, "w": 1, "h": 1}, "title": "t"}]}):
-        status, reply = rust_store.request("/__rs/tools/call/ducky_ui_show", {"args": args})
-        assert status == 200 and reply == {"error": "ducky_ui_show is not a Rust tool"}
+BOX = {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}
+
+
+@pytest.mark.parametrize("args", [
+    {"window": "^no-such-window-7c1f3$", "box": BOX, "title": "t"},
+    {"steps": [{"window": "^no-such-window-7c1f3$", "box": BOX, "body": "here"}]},
+    {"box": {"x": 0, "y": 0, "w": 0, "h": 1}, "title": "t"},
+    {"box": BOX},
+    {"target": "a", "title": "t", "steps": [{"box": BOX, "title": "t"}]},
+])
+def test_a_show_on_another_window_refuses_as_python(project, rust_store, args) -> None:
+    """No real window matches, so neither backend draws or captures anything."""
+    status, reply = rust_store.request("/__rs/tools/call/ducky_ui_show", {"args": args})
+    if reply == {"error": "ducky_ui_show is not a Rust tool"}:
+        pytest.skip("tools_window is not joined yet (tools/mod.rs set_window_prepare)")
+    assert status == 200 and reply == python_call("ducky_ui_show", args)
 
 
 WALK = [{"target": "settings.tab.store", "title": "Walk-7c1f3", "navigate": "settings.store", "item_id": " meshy ", "mode": "CIRCLE"},

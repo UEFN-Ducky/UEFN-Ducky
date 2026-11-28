@@ -5,10 +5,10 @@
 //! Two calls go to Python ([`runs_here`]):
 //! - `ducky_ui_navigate` to a `plugin_panel`. Hand-off: plugins — the panels plugins register
 //!   (`ui_registry.get_contributions()["ui_panels"]`).
-//! - `ducky_ui_show` with a `box` (a desktop spotlight on another program's window).
-//!   Hand-off: tools_window — every top-level window by title or hwnd, and the annotated
-//!   capture saved for agents (`window_spotlight.prepare_window_show`); the overlay itself
-//!   is drawn by the window process's Tk loop (`window_show` stays in `PYTHON_RPC`).
+//! - `ducky_ui_show` with a `box` (a desktop spotlight on another program's window), until
+//!   [`set_window_prepare`] is given `tools_window::spotlight::prepare_window_show`.
+//!   Hand-off: `tools/mod.rs` `table()` makes that call once lib.rs declares `tools_window`.
+//!   The overlay itself is drawn by the window process (`window_show` stays in `PYTHON_RPC`).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -45,7 +45,7 @@ pub fn tools() -> HashMap<&'static str, Run> {
     HashMap::from([
         ("ducky_ui_navigate", (|args, _| Box::pin(ducky_ui_navigate(args))) as Run),
         ("ducky_ui_list_targets", |args, _| Box::pin(ducky_ui_list_targets(args))),
-        ("ducky_ui_show", |args, _| Box::pin(ducky_ui_show(args))),
+        ("ducky_ui_show", |args, who| Box::pin(ducky_ui_show(args, who))),
         ("ducky_walkthrough_run", |args, _| Box::pin(ducky_walkthrough_run(args))),
         ("ducky_ui_queue_file_pick", |args, _| Box::pin(ducky_ui_queue_file_pick(args))),
         ("ducky_i18n_list_languages", |args, _| Box::pin(ducky_i18n_list_languages(args))),
@@ -53,12 +53,25 @@ pub fn tools() -> HashMap<&'static str, Run> {
     ])
 }
 
-/// False for a plugin's panel (Python's plugin host knows them) and for a Show me on
-/// another program's window (Python draws it).
+/// `prepare_window_show(steps, default_window, conv_id)`: the window found for each box step
+/// and the first box drawn on a saved capture (`tools_window::spotlight`).
+pub type Prepare = fn(&[Value], &str, &str) -> Value;
+static PREPARE: std::sync::OnceLock<Prepare> = std::sync::OnceLock::new();
+
+/// Box steps run here from now on.
+pub fn set_window_prepare(prepare: Prepare) {
+    let _ = PREPARE.set(prepare);
+}
+
+fn boxed(v: &Value) -> bool {
+    v.get("box").is_some_and(|b| !b.is_null())
+}
+
+/// False for a plugin's panel (Python's plugin host knows them), and for a Show me on
+/// another program's window while no [`Prepare`] is set.
 pub fn runs_here(name: &str, args: &Value) -> bool {
-    let boxed = |v: &Value| v.get("box").is_some_and(|b| !b.is_null());
     let on_window = boxed(args) || args["steps"].as_array().is_some_and(|steps| steps.iter().any(boxed));
-    !(name == "ducky_ui_navigate" && arg_str(args, "route").trim() == "plugin_panel" || name == "ducky_ui_show" && on_window)
+    !(name == "ducky_ui_navigate" && arg_str(args, "route").trim() == "plugin_panel" || name == "ducky_ui_show" && on_window && PREPARE.get().is_none())
 }
 
 /// `panel_rpc`: one request to the windows, its result, or `{"error": "timeout"}` /
@@ -195,8 +208,52 @@ fn walkthrough_steps(steps: &[Value]) -> Result<Vec<Value>, String> {
     Ok(cleaned)
 }
 
-/// `_show_step` for a control inside the app (a `box` step never reaches here).
+/// `window_spotlight.clean_box`: `{x, y, w, h}` fractions clamped into 0..1, None if unusable.
+fn clean_box(raw: &Value) -> Option<Value> {
+    let num = |key: &str| match raw.get(key)? {
+        Value::Number(n) => n.as_f64(),
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    let (x, y, w, h) = (num("x")?, num("y")?, num("w")?, num("h")?);
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let (w, h) = (w.min(1.0), h.min(1.0));
+    let (mut x, mut y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+    if x + w > 1.0 {
+        x = 1.0 - w;
+    }
+    if y + h > 1.0 {
+        y = 1.0 - h;
+    }
+    Some(json!({"x": x, "y": y, "w": w, "h": h}))
+}
+
+/// `_show_step` for a `box`: a spotlight on another program's window.
+fn box_step(raw: &Value) -> Result<Value, String> {
+    let Some(found) = clean_box(&raw["box"]) else { return Err("box needs x, y, w, h as fractions of the window (0 to 1)".into()) };
+    let (title, body) = (arg_str(raw, "title").trim().to_string(), arg_str(raw, "body").trim().to_string());
+    if title.is_empty() && body.is_empty() {
+        return Err("say what it is: title (and body) are required".into());
+    }
+    let mut step = json!({"box": found, "title": if title.is_empty() { chars(&body, 60) } else { title }, "body": body});
+    if raw["click"] == true {
+        step["click"] = true.into();
+    }
+    let window = arg_str(raw, "window").trim().to_string();
+    if !window.is_empty() {
+        step["window"] = window.into();
+    }
+    Ok(step)
+}
+
+/// `_show_step`: a control inside the app, or a `box` on another window.
 fn show_step(raw: &Value) -> Result<Value, String> {
+    if boxed(raw) {
+        return box_step(raw);
+    }
     let as_dict = raw["target"].is_object();
     let name = if as_dict { String::new() } else { arg_str(raw, "target").trim().to_string() };
     let kind = arg_str(raw, "role").trim().to_lowercase();
@@ -283,10 +340,71 @@ fn finish_show(out: Value, count: usize) -> Value {
     Value::Object(out)
 }
 
-/// `show` for steps inside the app.
-async fn show(args: &Value) -> Value {
+/// One leg's answer. Err(true): the socket timed out (the app may have taken it);
+/// Err(false): nobody there.
+async fn rpc_answer(sent: reqwest::RequestBuilder) -> Result<Value, bool> {
+    let reply = sent.send().await.map_err(|e| e.is_timeout())?;
+    let raw = reply.text().await.map_err(|e| e.is_timeout())?;
+    if raw.is_empty() { Ok(json!({})) } else { serde_json::from_str(&raw).map_err(|_| false) }
+}
+
+/// `panel_rpc` to the window process, as Python's `backend/panel/rpc.py` asks it: `POST`
+/// `/__panel_rpc` on the listener port (the launcher keeps `window_show` on Python's
+/// broker), then `GET ?id=` while it answers `{pending}`, within `budget`.
+async fn window_rpc(params: Value, budget: Duration) -> Value {
+    let port = crate::workflows::nodes::files::page_port(&crate::app_data_dir()) + 1;
+    let url = format!("http://127.0.0.1:{port}/__panel_rpc");
+    let deadline = Instant::now() + budget.max(Duration::from_secs(1));
+    let round = |left: Duration| (left + Duration::from_secs(2)).min(Duration::from_secs(45));
+    let client = reqwest::Client::new();
+    let body = json!({"method": "window_show", "params": params}).to_string();
+    let first = client.post(&url).header("Content-Type", "application/json").body(body).timeout(round(budget));
+    let mut resp = match rpc_answer(first).await {
+        Ok(resp) => resp,
+        Err(true) => return json!({"error": "panel not open", "timed_out": true}),
+        Err(false) => return json!({"error": "panel not open"}),
+    };
+    while truthy(&resp["pending"]) {
+        let rid = arg_str(&resp, "request_id");
+        let left = deadline.saturating_duration_since(Instant::now());
+        if rid.is_empty() || left.is_zero() {
+            return json!({"error": "timeout", "timed_out": true});
+        }
+        let id: String = rid.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
+        resp = match rpc_answer(client.get(format!("{url}?id={id}")).timeout(round(left))).await {
+            Ok(resp) => resp,
+            Err(true) => json!({"pending": true, "request_id": rid}),
+            Err(false) => return json!({"error": "panel not open"}),
+        };
+    }
+    if resp["result"].is_object() { resp["result"].clone() } else { resp }
+}
+
+/// `_show_on_window`: every step carries a fraction `box`.
+async fn show_on_window(plan: Vec<Value>, window: &str, wait: bool, conv_id: &str, prepare: Prepare) -> Value {
+    let count = plan.len();
+    let spec = Some(window.trim()).filter(|s| !s.is_empty()).unwrap_or("uefn").to_string();
+    let conv_id = conv_id.to_string();
+    let prepared = tokio::task::spawn_blocking(move || prepare(&plan, &spec, &conv_id)).await.unwrap_or_else(|e| json!({"error": e.to_string()}));
+    if prepared.get("error").is_some_and(truthy) {
+        return finish_show(json!({"error": crate::store::pyjson::pystr(&prepared["error"])}), count);
+    }
+    let mut rpc = prepared["rpc"].as_object().cloned().unwrap_or_default();
+    rpc.insert("wait".into(), wait.into());
+    let out = window_rpc(Value::Object(rpc), if wait { SHOW_CLOSE } else { BUDGET }).await;
+    let Value::Object(out) = out else { return finish_show(json!({"error": "spotlight failed"}), count) };
+    if out.get("error").is_some_and(truthy) {
+        return finish_show(Value::Object(out), count);
+    }
+    let mut merged = prepared["preview"].as_object().cloned().unwrap_or_default();
+    merged.extend(out);
+    finish_show(Value::Object(merged), count)
+}
+
+/// `show`: in the app, or on another program's window when [`Prepare`] is given.
+async fn show(args: &Value, conv_id: &str, prepare: Option<Prepare>) -> Value {
     let mut plan = Vec::new();
-    if !arg_str(args, "target").trim().is_empty() || !arg_str(args, "role").trim().is_empty() {
+    if !arg_str(args, "target").trim().is_empty() || boxed(args) || !arg_str(args, "role").trim().is_empty() {
         let mut raw = args.clone();
         raw["click"] = arg_bool(args, "click").into();
         match show_step(&raw) {
@@ -309,6 +427,14 @@ async fn show(args: &Value) -> Value {
     }
     let count = plan.len();
     let wait = arg_bool(args, "wait");
+    let windowed = plan.iter().filter(|step| step.get("box").is_some()).count();
+    if windowed > 0 && windowed < count {
+        return json!({"error": "a Show me is either inside the app or on a window, not both"});
+    }
+    if windowed == count {
+        let Some(prepare) = prepare else { return json!({"error": "desktop spotlight is not available"}) };
+        return show_on_window(plan, &arg_str(args, "window"), wait, conv_id, prepare).await;
+    }
     let mut ask = if count > 1 { json!({"steps": plan}) } else { plan.remove(0) };
     ask["wait"] = wait.into();
     let out = match app() {
@@ -318,8 +444,24 @@ async fn show(args: &Value) -> Value {
     finish_show(out, count)
 }
 
-async fn ducky_ui_show(args: Value) -> Value {
-    text(tool_json(&show(&args).await, arg_bool(&args, "pretty")))
+/// `model_picture` of a window show's annotated capture, when it is there.
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn picture_of(path: &str) -> Option<Value> {
+    let path = std::path::Path::new(path);
+    if path.is_file() { crate::sandbox::capture::model_picture(path) } else { None }
+}
+
+async fn ducky_ui_show(args: Value, who: Value) -> Value {
+    let out = show(&args, &arg_str(&who, "conv_id"), PREPARE.get().copied()).await;
+    let body = text(tool_json(&out, arg_bool(&args, "pretty")));
+    let path = arg_str(&out, "path").trim().to_string();
+    if path.is_empty() {
+        return body;
+    }
+    match tokio::task::spawn_blocking(move || picture_of(&path)).await.ok().flatten() {
+        Some(picture) => json!({"content": [body["content"][0], picture], "isError": false}),
+        None => body,
+    }
 }
 
 async fn ducky_walkthrough_run(args: Value) -> Value {
@@ -433,6 +575,28 @@ mod tests {
         assert_eq!(got, vec![json!({"target": {"name": "Run"}, "title": "Runs the flow", "body": "Runs the flow", "advance": "require_click", "mode": "circle"})]);
         assert_eq!(super::walkthrough_steps(&[json!({"target": {"nth": 2}})]), Err("each step needs target".into()));
         assert_eq!(super::walkthrough_steps(&[json!("a")]), Err("each step must be an object".into()));
+    }
+
+    #[test]
+    fn a_box_is_clamped_and_its_step_says_what_it_is() {
+        assert_eq!(super::clean_box(&json!({"x": "0.9", "y": -1, "w": 0.5, "h": 2})), Some(json!({"x": 0.5, "y": 0.0, "w": 0.5, "h": 1.0})));
+        assert_eq!(super::clean_box(&json!({"x": 0, "y": 0, "w": 0, "h": 1})), None);
+        assert_eq!(super::clean_box(&json!({"x": 0, "y": 0, "w": 1})), None);
+        let step = super::show_step(&json!({"box": {"x": 0, "y": 0, "w": 1, "h": 1}, "body": "The play button", "click": true, "window": " uefn "})).unwrap();
+        assert_eq!(step, json!({"box": {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}, "title": "The play button", "body": "The play button", "click": true, "window": "uefn"}));
+        assert!(super::show_step(&json!({"box": {"x": 0}, "title": "t"})).unwrap_err().starts_with("box needs"));
+    }
+
+    fn refused(_: &[serde_json::Value], window: &str, _: &str) -> serde_json::Value {
+        json!({"error": format!("no window matching '{window}'")})
+    }
+
+    #[tokio::test]
+    async fn a_window_show_refuses_as_python() {
+        let mixed = json!({"target": "a", "title": "t", "steps": [{"box": {"x": 0, "y": 0, "w": 1, "h": 1}, "title": "t"}]});
+        assert_eq!(super::show(&mixed, "", Some(refused as super::Prepare)).await, json!({"error": "a Show me is either inside the app or on a window, not both"}));
+        let boxed = json!({"box": {"x": 0, "y": 0, "w": 1, "h": 1}, "title": "t", "window": "nope"});
+        assert_eq!(super::show(&boxed, "", Some(refused as super::Prepare)).await, json!({"error": "no window matching 'nope'", "shown": false, "reason": "no window matching 'nope'"}));
     }
 
     #[test]
