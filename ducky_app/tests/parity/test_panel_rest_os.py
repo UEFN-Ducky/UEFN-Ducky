@@ -73,6 +73,15 @@ def test_a_sound_is_copied_in_under_a_safe_name(rust_store, tmp_path):
             assert theirs == ours
 
 
+def test_import_sound_file_takes_the_picked_path(rust_store, tmp_path):
+    (tmp_path / "Boom.wav").write_bytes(b"RIFF")
+    assert _os(rust_store, "import_sound_file") == {"ok": False, "error": "Could not open file dialog"}
+    assert _os(rust_store, "import_sound_file", picked="") == {"ok": False, "error": "cancelled"}
+    got = _os(rust_store, "import_sound_file", picked=str(tmp_path / "Boom.wav"))
+    assert got["ok"] is True and got["filename"].startswith("Boom_")
+    assert (tmp_path / "UEFN-Ducky" / "sounds" / got["filename"]).read_bytes() == b"RIFF"
+
+
 def test_links_paths_and_copies_go_to_the_os_tools(rust_store, tmp_path):
     (tmp_path / "file.txt").write_text("x")
     _os(rust_store, "reset")

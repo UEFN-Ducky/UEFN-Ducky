@@ -199,6 +199,15 @@ pub fn copy_into_sounds(picked: &str, sounds: &Path) -> Value {
     }
 }
 
+/// Settings > Sounds: the file the window's dialog picked (`picked`, "" when cancelled)
+/// copied into `sounds/`. With no `picked` at all no dialog ran: this process has none.
+pub async fn import_sound_file(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let Some(picked) = args.get("picked") else { return Ok(json!({"ok": false, "error": "Could not open file dialog"})) };
+    let picked = if truthy(picked) { pystr(picked) } else { String::new() };
+    let sounds = crate::app_data_dir().join("sounds");
+    tokio::task::spawn_blocking(move || copy_into_sounds(&picked, &sounds)).await.map_err(|e| e.to_string())
+}
+
 fn enqueue(list: &mut Vec<String>, given: &[String]) {
     for raw in given {
         let item = raw.trim();
@@ -254,7 +263,7 @@ pub fn opened() -> Vec<Vec<String>> {
 }
 
 /// Parity probe (`POST /__rs/os/{what}`).
-pub async fn probe(_api: &Arc<Api>, what: &str, body: &Value) -> Value {
+pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
     let strings = |key: &str| -> Vec<String> { body[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() };
     match what {
         "opened" => json!(opened()),
@@ -268,6 +277,7 @@ pub async fn probe(_api: &Arc<Api>, what: &str, body: &Value) -> Value {
             mark_crash_reload();
             Value::Null
         }
+        "import_sound_file" => import_sound_file(Arc::clone(api), body.as_object().cloned().unwrap_or_default()).await.unwrap_or(Value::Null),
         "copy_into_sounds" => {
             let (picked, sounds) = (pystr(&body["picked"]), PathBuf::from(pystr(&body["sounds"])));
             tokio::task::spawn_blocking(move || copy_into_sounds(&picked, &sounds)).await.unwrap_or(Value::Null)

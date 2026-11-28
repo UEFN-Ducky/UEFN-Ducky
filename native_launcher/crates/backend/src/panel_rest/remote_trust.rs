@@ -319,10 +319,11 @@ pub async fn pair_status(store: &Store, args: &Value) -> Value {
     json!({"ok": true, "result": {"approved": approved(store).await.contains_key(&id), "pending": waiting}})
 }
 
-/// A new request: a `remote_pair_request` push to this PC's windows.
-/// ponytail: Python also raises a desktop alert; that comes with `notifications` in Rust.
+/// A new request: a `remote_pair_request` push to this PC's windows, and a tray alert
+/// for a window hidden in the tray (never on the site or the phone).
 pub fn announce(api: &crate::api::Api, id: &str, row: &Pending) {
     api.publish(vec![json!({"type": "remote_pair_request", "id": id, "label": row.label, "code": row.code})]);
+    crate::notify::local_alert(api, "A device wants to connect", &format!("{} · code {} · approve it in UEFN Ducky", row.label, row.code));
 }
 
 /// `[{id, label, code}]`, oldest first.

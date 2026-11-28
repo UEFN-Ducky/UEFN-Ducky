@@ -108,6 +108,14 @@ pub fn alert(api: &Api, raw: Alert) -> bool {
     true
 }
 
+/// This PC only (`local_alert`): a tray notification, never the account batch or a phone
+/// push. For what must not travel through the site (a device asking to be approved).
+/// The window skips it while a Ducky window is in front.
+pub fn local_alert(api: &Api, title: &str, said: &str) {
+    let title = Some(clip(title, 80)).filter(|t| !t.is_empty()).unwrap_or_else(|| "UEFN Ducky".into());
+    api.publish(vec![json!({"type": "os_notification", "title": title, "text": clip(said, 240), "kind": "", "id": "", "level": "ask"})]);
+}
+
 fn queue_site(api: &Api, mut item: Value) {
     let key = if truthy(&item["kind"]) { format!("{}:{}", pystr(&item["kind"]), pystr(&item["id"])) } else { format!("title:{}", pystr(&item["title"])) };
     let mut state = state();
