@@ -16,6 +16,7 @@ pub mod search;
 pub mod self_care;
 pub mod spill;
 pub mod token_audit;
+pub mod verse_lint;
 pub mod window;
 
 use std::path::{Path, PathBuf};

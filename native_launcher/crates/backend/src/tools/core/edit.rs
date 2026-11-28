@@ -407,12 +407,6 @@ fn without_empty(value: Value) -> Value {
     }
 }
 
-/// Run here unless it writes Verse: Python lints a `.verse` write, a check this backend lacks.
-pub fn writes_here(args: &Value) -> bool {
-    let target = path_arg(&arg_str(args, "relative_path"), &arg_str(args, "path")).unwrap_or_default();
-    !target.to_lowercase().ends_with(".verse")
-}
-
 pub async fn workspace_write_file(args: Value, identity: Value) -> Value {
     let out = async {
         let path = file_of(&args)?;
@@ -428,6 +422,21 @@ pub async fn workspace_write_file(args: Value, identity: Value) -> Value {
         let tip = rewrite_tip(&content, result.lines_added, result.lines_removed);
         if !tip.is_empty() {
             payload.insert("tip".into(), json!(tip));
+        }
+        if result.path.to_lowercase().ends_with(".verse") {
+            // Findings only, never blocking the write: the effect / using / API mistakes the
+            // offline LSP scan cannot see.
+            let abs = result.abs_path.to_string_lossy().into_owned();
+            let lint = tokio::task::spawn_blocking(move || super::verse_lint::lint_verse(&content, &abs, None));
+            if let Ok(findings) = lint.await {
+                payload.insert("lint".into(), super::verse_lint::summarize_findings(&findings));
+                if !findings.is_empty() {
+                    payload.insert(
+                        "next".into(),
+                        json!("Fix lint findings, then workspace_list_verse_errors; run workspace_compile_verse before any wire_*/set_verse_editable/set_npc_definition_behavior"),
+                    );
+                }
+            }
         }
         Ok(tool_json(&without_empty(Value::Object(payload)), arg_bool(&args, "pretty")))
     };

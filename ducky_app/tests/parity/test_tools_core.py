@@ -326,11 +326,50 @@ def test_write_tools(project, rust_store, name, args) -> None:
     assert _files(project) == python_disk
 
 
-def test_a_verse_write_passes_through_to_python(project, rust_store) -> None:
-    status, reply = rust_store.request("/__rs/tools/call/workspace_write_file",
-                                       {"args": {"relative_path": "a.verse", "content": "x"}, "identity": {"project_root": str(project)}})
-    assert status == 200 and reply == {"error": "workspace_write_file is not a Rust tool"}
-    assert not (project / "a.verse").exists()
+_BAD_VERSE = """using { /Fortnite.com/Devices }
+my_device := class(creative_device):
+    Count : int = MakeCount()
+    Check(X:int)<decides>:void =
+        set Total = 1
+    Helper(X:int):int = X
+    OnBegin<override>()<suspends>:void =
+        if (Helper(1) > 0, Check(2), x.Helper(3)):
+            Print("hi // not a comment")
+        for (_ : Items) {}
+        Distance := 3.0
+        Game : int = 1
+        // old comment
+        MyTimer.Reset()
+        A : int = 4
+        B := A / 2
+        if (Y > 0):
+            {}
+        L := text_block{}
+        Ok := vector3{}
+        Flag : logic = true
+        S := ToString(Flag)
+        Items := array:
+            1, 2
+"""
+
+VERSE_WRITES = [
+    {"relative_path": "Content/Verse/Game/g.verse", "content": _BAD_VERSE},
+    {"relative_path": "Content/Verse/ok.verse", "content": "using { /Fortnite.com/Devices }\nd := class(creative_device):\n    OnBegin<override>()<suspends>:void = {}\n"},
+    {"relative_path": "Content/Verse/x.digest.verse", "content": "a // b\n"},
+    {"relative_path": "Content/Verse/tabs.verse", "content": "f()<decides>:void =\n\tset X = 1\n\tf()\n", "pretty": True},
+]
+
+
+@pytest.mark.parametrize("args", VERSE_WRITES, ids=lambda v: v["relative_path"])
+def test_a_verse_write_is_linted_as_python_lints_it(project, rust_store, args) -> None:
+    (project / "Content/Verse/Game").mkdir(parents=True, exist_ok=True)
+    start = _files(project)
+    theirs = python_call("workspace_write_file", args)
+    _reset(project, start)
+    (project / "Content/Verse/Game").mkdir(parents=True, exist_ok=True)
+    ours = rust_call(rust_store, project, "workspace_write_file", args)
+    drop = lambda r: {**r, "content": [{**b, "text": json.dumps({k: v for k, v in json.loads(b["text"]).items() if k != "changeset"}, ensure_ascii=False)} for b in r["content"]]}  # noqa: E731
+    assert drop(ours) == drop(theirs)
 
 
 def _as(rust: Any, root: Path, name: str, args: dict[str, Any], **who: str) -> Any:
