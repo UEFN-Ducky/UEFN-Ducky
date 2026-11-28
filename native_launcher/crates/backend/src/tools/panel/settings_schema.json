@@ -1,0 +1,991 @@
+{
+ "fields": {
+  "port": {
+   "type": "int",
+   "default": null,
+   "label": "Listener port",
+   "tab": "internal",
+   "settable": false,
+   "restart_required": false,
+   "description": "Fixed panel port; not user-editable."
+  },
+  "antigravity_config_path": {
+   "type": "str",
+   "default": "",
+   "label": "Antigravity config path",
+   "tab": "General",
+   "settable": true,
+   "restart_required": false,
+   "description": "Override path to Antigravity mcp_config.json."
+  },
+  "agent_provider": {
+   "type": "str",
+   "default": "",
+   "label": "LLM provider",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false,
+   "description": "Any Store-registered gateway provider id."
+  },
+  "agent_model": {
+   "type": "str",
+   "default": "",
+   "label": "Agent model id",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false
+  },
+  "default_model": {
+   "type": "str",
+   "default": "",
+   "label": "Default model",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false,
+   "description": "Qualified \"backend:model_id\" default for chats/duckies."
+  },
+  "agent_api_keys": {
+   "type": "list",
+   "default": [],
+   "label": "API keys agents may use",
+   "tab": "LLMs",
+   "settable": false,
+   "restart_required": false,
+   "description": "Providers whose per-token API key agents may start chats on. User-only setting."
+  },
+  "uefn_project_root": {
+   "type": "str",
+   "default": "",
+   "label": "UEFN project root",
+   "tab": "General",
+   "settable": true,
+   "restart_required": false,
+   "description": "Prefer ducky_set_project, which also updates recents + deploy."
+  },
+  "ai_ignore_patterns": {
+   "type": "list",
+   "default": [],
+   "label": "AI ignore list",
+   "tab": "General",
+   "settable": false,
+   "restart_required": false,
+   "description": "User-owned file deny patterns. AI tools cannot modify these rules."
+  },
+  "ai_ignore_strict": {
+   "type": "bool",
+   "default": false,
+   "label": "Strict AI file protection",
+   "tab": "General",
+   "settable": false,
+   "restart_required": false,
+   "description": "Block unsandboxed agents and tools. User-only setting."
+  },
+  "verse_editor_enabled": {
+   "type": "bool",
+   "default": true,
+   "label": "Verse editor enabled",
+   "tab": "General",
+   "settable": true,
+   "restart_required": false
+  },
+  "verse_diagnostics_cache_enabled": {
+   "type": "bool",
+   "default": true,
+   "label": "Cache Verse diagnostics",
+   "tab": "General",
+   "settable": true,
+   "restart_required": false
+  },
+  "verse_diagnostics_auto_check": {
+   "type": "bool",
+   "default": true,
+   "label": "Auto-check Verse on edit",
+   "tab": "General",
+   "settable": true,
+   "restart_required": false
+  },
+  "changeset_journal_enabled": {
+   "type": "bool",
+   "default": true,
+   "label": "Change journal (revert runs)",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "description": "Ledger every project write per run under AppData/changesets so a run can be reverted."
+  },
+  "write_lanes_mode": {
+   "type": "str",
+   "default": "enforce",
+   "label": "Write lanes",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "enum": [
+    "off",
+    "shadow",
+    "enforce"
+   ],
+   "description": "Group members' write lanes: shadow flags out-of-lane writes, enforce refuses them, off disables."
+  },
+  "editor_tracking_enabled": {
+   "type": "bool",
+   "default": true,
+   "label": "Track editor changes",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "description": "Record what agents change inside the UEFN editor (actors, assets, devices, Verse wiring) so it can be reviewed and reverted."
+  },
+  "show_hidden_project_files": {
+   "type": "bool",
+   "default": false,
+   "label": "Show hidden project files",
+   "tab": "General",
+   "settable": true,
+   "restart_required": false
+  },
+  "terminals_enabled": {
+   "type": "bool",
+   "default": true,
+   "label": "Terminals enabled",
+   "tab": "General",
+   "settable": false,
+   "restart_required": false
+  },
+  "appearance_foundation": {
+   "type": "dict",
+   "default": {},
+   "label": "Appearance foundation colors",
+   "tab": "Appearance",
+   "settable": false,
+   "restart_required": false
+  },
+  "appearance_overrides": {
+   "type": "dict",
+   "default": {},
+   "label": "Appearance token overrides",
+   "tab": "Appearance",
+   "settable": false,
+   "restart_required": false
+  },
+  "appearance_status_overrides": {
+   "type": "dict",
+   "default": {},
+   "label": "Appearance status colors",
+   "tab": "Appearance",
+   "settable": false,
+   "restart_required": false
+  },
+  "appearance_profiles": {
+   "type": "list",
+   "default": [],
+   "label": "Appearance profiles",
+   "tab": "Appearance",
+   "settable": false,
+   "restart_required": false
+  },
+  "appearance_active_profile_id": {
+   "type": "str",
+   "default": "",
+   "label": "Active appearance profile",
+   "tab": "Appearance",
+   "settable": false,
+   "restart_required": false
+  },
+  "appearance_effect_id": {
+   "type": "str",
+   "default": "",
+   "label": "Appearance effect",
+   "tab": "Appearance",
+   "settable": false,
+   "restart_required": false
+  },
+  "appearance_effects_enabled": {
+   "type": "bool",
+   "default": true,
+   "label": "Appearance effects enabled",
+   "tab": "Appearance",
+   "settable": false,
+   "restart_required": false
+  },
+  "appearance_skin_id": {
+   "type": "str",
+   "default": "",
+   "label": "Appearance skin",
+   "tab": "Appearance",
+   "settable": false,
+   "restart_required": false
+  },
+  "appearance_sounds": {
+   "type": "dict",
+   "default": {},
+   "label": "Appearance sounds",
+   "tab": "Appearance",
+   "settable": false,
+   "restart_required": false
+  },
+  "appearance_profile_patches": {
+   "type": "dict",
+   "default": {},
+   "label": "Appearance profile patches",
+   "tab": "Appearance",
+   "settable": false,
+   "restart_required": false
+  },
+  "agent_profiles": {
+   "type": "list",
+   "default": [],
+   "label": "Legacy ducky profiles",
+   "tab": "internal",
+   "settable": false,
+   "restart_required": false
+  },
+  "agent_profile_overrides": {
+   "type": "dict",
+   "default": {},
+   "label": "Legacy bundled profile overrides",
+   "tab": "internal",
+   "settable": false,
+   "restart_required": false
+  },
+  "hidden_bundled_agent_profile_ids": {
+   "type": "list",
+   "default": null,
+   "label": "Legacy hidden bundled profiles",
+   "tab": "internal",
+   "settable": false,
+   "restart_required": false
+  },
+  "agent_profile_visibility_explicit": {
+   "type": "bool",
+   "default": false,
+   "label": "Legacy explicit profile visibility",
+   "tab": "internal",
+   "settable": false,
+   "restart_required": false
+  },
+  "archived_agent_profile_ids": {
+   "type": "list",
+   "default": [],
+   "label": "Legacy archived agent profiles",
+   "tab": "internal",
+   "settable": false,
+   "restart_required": false
+  },
+  "default_enabled_skills": {
+   "type": "list",
+   "default": [],
+   "label": "Legacy enabled skills",
+   "tab": "internal",
+   "settable": false,
+   "restart_required": false
+  },
+  "default_enabled_packs": {
+   "type": "list",
+   "default": [],
+   "label": "Default skill packs",
+   "tab": "Skills & MCP",
+   "settable": false,
+   "restart_required": false
+  },
+  "default_enabled_subskills": {
+   "type": "dict",
+   "default": {},
+   "label": "Default subskills",
+   "tab": "Skills & MCP",
+   "settable": false,
+   "restart_required": false
+  },
+  "default_disabled_packs": {
+   "type": "list",
+   "default": [],
+   "label": "Disabled skill packs",
+   "tab": "Skills & MCP",
+   "settable": false,
+   "restart_required": false
+  },
+  "enabled_mcp_plugins": {
+   "type": "list",
+   "default": [],
+   "label": "Enabled MCP plugins",
+   "tab": "Skills & MCP",
+   "settable": false,
+   "restart_required": false
+  },
+  "enabled_uefn_plugins": {
+   "type": "list",
+   "default": null,
+   "label": "Enabled desktop plugins",
+   "tab": "Store",
+   "settable": false,
+   "restart_required": false
+  },
+  "trusted_local_uefn_plugins": {
+   "type": "list",
+   "default": [],
+   "label": "Trusted local plugins",
+   "tab": "Store",
+   "settable": false,
+   "restart_required": false
+  },
+  "disabled_builtin_toolsets": {
+   "type": "list",
+   "default": [],
+   "label": "Disabled built-in tool groups",
+   "tab": "Skills & MCP",
+   "settable": false,
+   "restart_required": false
+  },
+  "memory_auto_compress": {
+   "type": "bool",
+   "default": true,
+   "label": "Auto-compress chat context",
+   "tab": "Memory",
+   "settable": true,
+   "restart_required": false,
+   "description": "When history grows past the thresholds, summarize older turns into a rolling cache."
+  },
+  "prompt_dedupe_exact_blocks": {
+   "type": "bool",
+   "default": false,
+   "label": "Strip exact duplicate paste blocks",
+   "tab": "Memory",
+   "settable": true,
+   "restart_required": false,
+   "description": "Before send/resend, drop exact duplicate multi-line paste blocks (80+ chars). Short repeats like 'ok' are left alone. Not fuzzy / word-level."
+  },
+  "memory_keep_last_messages": {
+   "type": "int",
+   "default": 20,
+   "label": "Keep last messages live",
+   "tab": "Memory",
+   "settable": true,
+   "restart_required": false,
+   "description": "Number of recent messages always sent in full after compression (1-100)."
+  },
+  "memory_compress_messages": {
+   "type": "int",
+   "default": 40,
+   "label": "Compress at message count",
+   "tab": "Memory",
+   "settable": true,
+   "restart_required": false,
+   "description": "Auto-compress when the chat has at least this many messages."
+  },
+  "memory_compress_tokens": {
+   "type": "int",
+   "default": 80000,
+   "label": "Compress at token estimate",
+   "tab": "Memory",
+   "settable": true,
+   "restart_required": false,
+   "description": "Auto-compress when estimated context tokens reach this."
+  },
+  "context_limit_tokens": {
+   "type": "int",
+   "default": 0,
+   "label": "Start fresh past (tokens)",
+   "tab": "Memory",
+   "settable": true,
+   "restart_required": false,
+   "description": "An agent past this many context tokens writes a handoff and starts a fresh session in the same chat between turns. 0 = 60% of the model's window."
+  },
+  "memory_index_max_chars": {
+   "type": "int",
+   "default": 8000,
+   "label": "Memory index max chars",
+   "tab": "Memory",
+   "settable": true,
+   "restart_required": false,
+   "description": "Cap for the project-memory index injected into the system prompt."
+  },
+  "memory_summary_model": {
+   "type": "str",
+   "default": "",
+   "label": "Summary model",
+   "tab": "Memory",
+   "settable": true,
+   "restart_required": false,
+   "description": "Cheap API model for rolling summaries (empty = Voice / Default model)."
+  },
+  "chat_auto_title": {
+   "type": "bool",
+   "default": true,
+   "label": "Auto-name new duckies",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false,
+   "description": "Rename a new ducky after the role its first message asks for."
+  },
+  "chat_mentions_enabled": {
+   "type": "bool",
+   "default": true,
+   "label": "Chat @ mentions",
+   "tab": "Appearance",
+   "settable": true,
+   "restart_required": false,
+   "description": "Show the @ menu in the composer."
+  },
+  "chat_slash_references_enabled": {
+   "type": "bool",
+   "default": true,
+   "label": "Chat / references",
+   "tab": "Appearance",
+   "settable": true,
+   "restart_required": false,
+   "description": "Show skills, MCPs, and plugins under the / command menu."
+  },
+  "chat_title_model": {
+   "type": "str",
+   "default": "",
+   "label": "Chat title model",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false,
+   "description": "Cheap API model that refines the auto role title (empty = keyword names only)."
+  },
+  "default_image_provider": {
+   "type": "str",
+   "default": "",
+   "label": "Default picture maker",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false,
+   "description": "Plugin id that makes pictures when nothing else is picked (account, openai, google…; empty = first one set up)."
+  },
+  "default_mesh_provider": {
+   "type": "str",
+   "default": "",
+   "label": "Default 3D maker",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false,
+   "description": "Plugin id that makes 3D models when nothing else is picked (meshy, studio3d, tripo…; empty = first one set up)."
+  },
+  "default_video_provider": {
+   "type": "str",
+   "default": "",
+   "label": "Default video maker",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false,
+   "description": "Plugin id that makes videos when nothing else is picked (higgsfield…; empty = first one set up)."
+  },
+  "default_music_provider": {
+   "type": "str",
+   "default": "",
+   "label": "Default music maker",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false,
+   "description": "Plugin id that makes music when nothing else is picked (empty = first one set up)."
+  },
+  "video_max_mb": {
+   "type": "int",
+   "default": 100,
+   "label": "Max video size (MB)",
+   "tab": "Videos",
+   "settable": true,
+   "restart_required": false,
+   "description": "Largest video a chat message may carry (10–200)."
+  },
+  "video_frames_per_video": {
+   "type": "int",
+   "default": 0,
+   "label": "Frames per video",
+   "tab": "Videos",
+   "settable": true,
+   "restart_required": false,
+   "description": "Frames extracted per video for models without native video (1–40, 0 = Auto)."
+  },
+  "max_images_per_message": {
+   "type": "int",
+   "default": 0,
+   "label": "Max images per message",
+   "tab": "Videos",
+   "settable": true,
+   "restart_required": false,
+   "description": "Images per chat message, video frames included (1–100, 0 = Auto)."
+  },
+  "web_access": {
+   "type": "str",
+   "default": "ask",
+   "label": "Web search",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false,
+   "enum": [
+    "off",
+    "ask",
+    "on"
+   ],
+   "description": "Whether duckies may search the public web. ask = confirm once per chat."
+  },
+  "team_send_delay_s": {
+   "type": "int",
+   "default": 10,
+   "label": "Team send delay (s)",
+   "tab": "Team",
+   "settable": true,
+   "restart_required": false,
+   "description": "Seconds of quiet before a batch of team changes goes out (0–60)."
+  },
+  "team_poll_s": {
+   "type": "int",
+   "default": 60,
+   "label": "Team sync interval (s)",
+   "tab": "Team",
+   "settable": true,
+   "restart_required": false,
+   "description": "Seconds between checks for teammates' changes (30–600)."
+  },
+  "uefn_memory_growth_limit_gb": {
+   "type": "float",
+   "default": 4.0,
+   "label": "UEFN memory growth limit (GB)",
+   "tab": "Agent",
+   "settable": true,
+   "restart_required": false,
+   "min": 0.1,
+   "max": 64.0,
+   "description": "Heavy UEFN calls (Verse build, play, import) are refused once UEFN grew this many GB since its island loaded (0.1–64)."
+  },
+  "prompt_caching_enabled": {
+   "type": "bool",
+   "default": true,
+   "label": "Legacy provider cache markers fallback",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false
+  },
+  "freeze_prompt_prefix": {
+   "type": "bool",
+   "default": true,
+   "label": "Freeze prompt prefix (all providers)",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false
+  },
+  "anthropic_extended_cache_ttl": {
+   "type": "bool",
+   "default": true,
+   "label": "Legacy Anthropic 1h cache TTL fallback",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false
+  },
+  "tool_result_format": {
+   "type": "str",
+   "default": "toon",
+   "label": "Tool result format",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false,
+   "enum": [
+    "toon",
+    "json"
+   ]
+  },
+  "coding_agents": {
+   "type": "dict",
+   "default": {},
+   "label": "BYOA coding agents",
+   "tab": "LLMs",
+   "settable": false,
+   "restart_required": false
+  },
+  "swarm_job_models": {
+   "type": "dict",
+   "default": {},
+   "label": "Swarm model per job",
+   "tab": "LLMs",
+   "settable": false,
+   "restart_required": false,
+   "description": "Swarm job kind → model; a kind with none uses its template ducky's model."
+  },
+  "default_coding_agent": {
+   "type": "str",
+   "default": "ducky",
+   "label": "Default coding agent",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false,
+   "description": "ducky or any Store-contributed coding-agent id."
+  },
+  "duckyos_base_url": {
+   "type": "str",
+   "default": "",
+   "label": "DuckyOS base URL",
+   "tab": "internal",
+   "settable": false,
+   "restart_required": false,
+   "description": "Pinned to uefnducky.org; not shown in Settings."
+  },
+  "remote_access": {
+   "type": "bool",
+   "default": false,
+   "label": "UEFN Ducky in the browser",
+   "tab": "Account",
+   "settable": true,
+   "restart_required": false,
+   "description": "Serve this PC's UEFN Ducky in the browser at /ducky."
+  },
+  "usage_stats": {
+   "type": "bool",
+   "default": true,
+   "label": "Send anonymous usage stats",
+   "tab": "General",
+   "settable": true,
+   "restart_required": false,
+   "description": "Counts which features you use and which errors happen, by code. Never your chats, files or project names."
+  },
+  "keep_plugin_outputs": {
+   "type": "bool",
+   "default": true,
+   "label": "Keep what plugins make in Storage",
+   "tab": "General",
+   "settable": true,
+   "restart_required": false,
+   "description": "Renders, exports, pictures, video and 3D files that plugin and MCP tools make are kept in Storage under the plugin's folder, in Local or your team."
+  },
+  "allow_settings_write": {
+   "type": "bool",
+   "default": true,
+   "label": "Change Ducky Settings",
+   "tab": "Account",
+   "settable": true,
+   "restart_required": false,
+   "description": "Let the AI save Appearance, models, voice, and layout in this app."
+  },
+  "allow_agent_clicks": {
+   "type": "bool",
+   "default": false,
+   "label": "Click Ducky controls",
+   "tab": "Account",
+   "settable": true,
+   "restart_required": false,
+   "description": "On: the AI presses the highlighted control. Off: it highlights and waits for you."
+  },
+  "allow_everything_all_chats": {
+   "type": "bool",
+   "default": false,
+   "label": "Allow everything in every chat",
+   "tab": "Account",
+   "settable": false,
+   "restart_required": false,
+   "description": "No chat or agent asks for permission; questions still come to you. Only you can turn it on."
+  },
+  "allow_see_uefn": {
+   "type": "bool",
+   "default": true,
+   "label": "See UEFN",
+   "tab": "Account",
+   "settable": true,
+   "restart_required": false,
+   "description": "Let the AI look at the UEFN viewport and screenshots when this PC is connected."
+  },
+  "allow_see_other_programs": {
+   "type": "bool",
+   "default": true,
+   "label": "See other programs",
+   "tab": "Account",
+   "settable": true,
+   "restart_required": false,
+   "description": "Let the AI look at Blender, Unity, Roblox, and screen snips outside UEFN and Ducky."
+  },
+  "voice_enabled": {
+   "type": "bool",
+   "default": false,
+   "label": "Spoken replies",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false,
+   "description": "Auto-speak after normal (typed) chat replies. Live voice ignores this."
+  },
+  "voice_spoken_style": {
+   "type": "str",
+   "default": "summary",
+   "label": "Spoken style",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false,
+   "enum": [
+    "summary",
+    "speak_along"
+   ]
+  },
+  "voice_summary_model": {
+   "type": "str",
+   "default": "",
+   "label": "Spoken summary model",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false,
+   "description": "Qualified cheap model for spoken summaries (\"backend:model_id\")."
+  },
+  "voice_default_voice": {
+   "type": "str",
+   "default": "",
+   "label": "Default TTS voice",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false
+  },
+  "voice_default_speed": {
+   "type": "float",
+   "default": 1.0,
+   "label": "Default TTS speed",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false
+  },
+  "voice_live_auto_send": {
+   "type": "bool",
+   "default": false,
+   "label": "Live voice auto-send",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false,
+   "description": "In live voice, send each spoken turn when you pause. Off = speech fills the chat box until you press Send."
+  },
+  "voice_process_talk": {
+   "type": "float",
+   "default": 0.7,
+   "label": "Process talk",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false,
+   "description": "How much live voice narrates tools/thinking (0 = mute, 1 = full)."
+  },
+  "voice_live_model": {
+   "type": "str",
+   "default": "",
+   "label": "Live voice model",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false,
+   "description": "Qualified model for live voice quick replies (\"backend:model_id\"). Empty = the chat's model."
+  },
+  "voice_reply_length": {
+   "type": "str",
+   "default": "short",
+   "label": "Spoken reply length",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false,
+   "enum": [
+    "short",
+    "normal",
+    "detailed"
+   ],
+   "description": "Sentence cap for live voice quick replies: short = 1-2, normal = 3-4, detailed = up to 6."
+  },
+  "voice_stt_provider": {
+   "type": "str",
+   "default": "",
+   "label": "Listen backend",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false,
+   "enum": [
+    "",
+    "openai",
+    "webspeech",
+    "whisper"
+   ],
+   "description": "Empty = system speech (Windows speech in the app, browser speech on a phone). openai = OpenAI Realtime when a key is saved. whisper = offline Whisper Small Q8 for Windows dictation (a 273 MB download on first use); live voice keeps system speech."
+  },
+  "mic_permission": {
+   "type": "str",
+   "default": "ask",
+   "label": "Microphone permission",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false,
+   "enum": [
+    "ask",
+    "allow",
+    "block"
+   ],
+   "description": "App-level mic consent before getUserMedia."
+  },
+  "mic_device_id": {
+   "type": "str",
+   "default": "",
+   "label": "Microphone device id",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false
+  },
+  "output_device_id": {
+   "type": "str",
+   "default": "",
+   "label": "Output device id",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false
+  },
+  "tts_volume": {
+   "type": "float",
+   "default": 1.0,
+   "label": "TTS volume",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false,
+   "description": "Spoken-reply volume 0..1."
+  },
+  "audio_muted": {
+   "type": "bool",
+   "default": false,
+   "label": "Mute all audio",
+   "tab": "Audio",
+   "settable": true,
+   "restart_required": false,
+   "description": "Master mute for SFX and spoken replies."
+  },
+  "walkthrough_completed": {
+   "type": "dict",
+   "default": {},
+   "label": "Walkthrough completions",
+   "tab": "General",
+   "settable": false,
+   "restart_required": false,
+   "description": "Per-tour completion map for the product walkthrough service."
+  },
+  "first_open_tours": {
+   "type": "bool",
+   "default": true,
+   "label": "Show a tour the first time I open something",
+   "tab": "General",
+   "settable": true,
+   "restart_required": false,
+   "description": "Workflows and other views start their tour once, the first time they open."
+  },
+  "show_me_autoplay": {
+   "type": "bool",
+   "default": true,
+   "label": "Let Ducky show me things",
+   "tab": "General",
+   "settable": true,
+   "restart_required": false,
+   "description": "Ducky's Show me takes you there and highlights it right away. Off: it only leaves a Show me button in chat."
+  },
+  "start_with_windows": {
+   "type": "bool",
+   "default": true,
+   "label": "Start with Windows",
+   "tab": "General",
+   "settable": true,
+   "restart_required": false,
+   "description": "Ducky opens hidden in the tray when you sign in, so opening it is instant."
+  },
+  "pc_memory_warnings": {
+   "type": "bool",
+   "default": true,
+   "label": "PC memory warnings",
+   "tab": "General",
+   "settable": true,
+   "restart_required": false,
+   "description": "Notify when the PC is low on RAM or graphics memory while Ducky runs. The low-memory message at launch always shows."
+  },
+  "starter_llm_gateways_seeded": {
+   "type": "bool",
+   "default": false,
+   "label": "Starter LLM gateways seeded",
+   "tab": "internal",
+   "settable": false,
+   "restart_required": false,
+   "description": "First-run Store install of every starter gateway already ran once."
+  },
+  "welcome_ducky_offered": {
+   "type": "bool",
+   "default": false,
+   "label": "Welcome ducky offered",
+   "tab": "internal",
+   "settable": false,
+   "restart_required": false,
+   "description": "The first start already decided on the welcome ducky that offers the walkthroughs."
+  },
+  "first_run_setup": {
+   "type": "str",
+   "default": "",
+   "label": "First-run setup",
+   "tab": "internal",
+   "settable": false,
+   "restart_required": false,
+   "description": "\"open[:step]\" while a fresh install's setup is not finished, \"tour:<n>:<chat>\" during its first tour, \"done\" after."
+  },
+  "shared_mcp": {
+   "type": "bool",
+   "default": true,
+   "label": "Shared MCP backend",
+   "tab": "internal",
+   "settable": true,
+   "restart_required": false,
+   "description": "One FastMCP daemon for every IDE adapter. On by default. UEFN_DUCKY_SHARED_MCP overrides."
+  },
+  "follow_code_enabled": {
+   "type": "bool",
+   "default": false,
+   "label": "Follow agent edits in the editor",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false,
+   "description": "Play the agent's file walkthrough in the editor."
+  },
+  "follow_code_off_migrated": {
+   "type": "bool",
+   "default": false,
+   "label": "Follow Code default-off migration done",
+   "tab": "internal",
+   "settable": false,
+   "restart_required": false,
+   "description": "One-shot marker set by PanelSettings.load(); not user-editable."
+  },
+  "follow_code_speed": {
+   "type": "str",
+   "default": "normal",
+   "label": "Follow Code walkthrough speed",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false,
+   "enum": [
+    "slow",
+    "normal",
+    "fast",
+    "instant"
+   ]
+  },
+  "follow_code_split_beside_chat": {
+   "type": "bool",
+   "default": true,
+   "label": "Open Follow Code files beside chat",
+   "tab": "LLMs",
+   "settable": true,
+   "restart_required": false
+  },
+  "_origin_version": {
+   "type": "int",
+   "default": -1,
+   "label": "Settings origin version",
+   "tab": "internal",
+   "settable": false,
+   "restart_required": false,
+   "description": "Database snapshot version this object was loaded from; never persisted."
+  },
+  "native_launcher": {
+   "type": "str",
+   "default": "auto",
+   "label": "Fast native window",
+   "tab": "General",
+   "settable": false,
+   "restart_required": true,
+   "enum": [
+    "off",
+    "on",
+    "auto"
+   ],
+   "description": "No longer read: every launch starts Ducky-Launcher.exe and falls back to the Python window on a launcher error. Kept so old settings load."
+  }
+ }
+}

@@ -1,0 +1,230 @@
+//! The settings tools (`panel_settings.py`): the schema (`frontend/settings_schema.py`),
+//! a read, and a whitelisted, type-checked write through the settings rows.
+//!
+//! The schema is `settings_schema.json`, generated from Python's `settings_schema()` and
+//! checked against it by `test_tools_settings.py`; `port`'s default is the running panel's.
+//!
+//! ponytail: a write runs the parts of `PanelSettings.validate()` that touch settable fields;
+//! the rest of `validate()` (other fields' clamps) is not rerun on save, as in
+//! `api::settings::save`. `default_coding_agent` keeps its trimmed id (Python's branch while
+//! plugins load); aliases are resolved where the id is used.
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use serde_json::{json, Map, Value};
+
+use crate::api::Api;
+use crate::store::pyjson::{float_repr, pystr, repr, truthy};
+use crate::store::settings::Fields;
+use crate::tools::core::{answer, arg_bool, tool_json};
+use crate::tools::Run;
+
+static SCHEMA: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("settings_schema.json")).expect("settings_schema.json"));
+
+const WRITES_OFF: &str = "settings writes disabled (allow_settings_write is off — re-enable in Settings → General → Permissions and rules)";
+const BUILT_IN_GATEWAYS: [&str; 4] = ["anthropic", "gemini", "openai", "ollama"];
+
+/// The tools here, in `tools::table()`'s shape.
+pub fn tools() -> HashMap<&'static str, Run> {
+    HashMap::from([
+        ("ducky_settings_schema", (|args, _| Box::pin(run("ducky_settings_schema", args))) as Run),
+        ("ducky_settings_get", |args, _| Box::pin(run("ducky_settings_get", args))),
+        ("ducky_settings_set", |args, _| Box::pin(run("ducky_settings_set", args))),
+    ])
+}
+
+async fn run(name: &'static str, args: Value) -> Value {
+    let out = work(name, &args).await.map(|out| tool_json(&out, arg_bool(&args, "pretty")));
+    answer(name, out)
+}
+
+async fn work(name: &str, args: &Value) -> Result<Value, String> {
+    if name == "ducky_settings_schema" {
+        return Ok(schema());
+    }
+    let api = crate::bridge::island_host::app().ok_or("settings unavailable: this is not the app process")?;
+    if name == "ducky_settings_get" {
+        return get(api, args).await;
+    }
+    let patch = args.get("patch").filter(|p| truthy(p)).cloned().unwrap_or(json!({}));
+    apply_patch(api, &patch, arg_bool(args, "dry_run")).await
+}
+
+/// The listener port this panel runs on (`PANEL_LISTENER_PORT`).
+fn listener_port() -> i64 {
+    crate::workflows::nodes::files::page_port(&crate::app_data_dir()) + 1
+}
+
+fn fields() -> &'static Map<String, Value> {
+    static EMPTY: LazyLock<Map<String, Value>> = LazyLock::new(Map::new);
+    SCHEMA["fields"].as_object().unwrap_or(&EMPTY)
+}
+
+/// `settings_schema()`.
+pub fn schema() -> Value {
+    let mut out = SCHEMA.clone();
+    out["fields"]["port"]["default"] = json!(listener_port());
+    out
+}
+
+/// `settable_keys()`, sorted.
+pub fn settable_keys() -> Vec<String> {
+    let mut keys: Vec<String> = fields().iter().filter(|(_, f)| f["settable"] == true).map(|(k, _)| k.clone()).collect();
+    keys.sort();
+    keys
+}
+
+/// Every stored field's default, for the rows' "equal to its default" rule.
+fn defaults() -> Fields {
+    fields().iter().filter(|(k, _)| k.as_str() != "port").map(|(k, f)| (k.clone(), f["default"].clone())).collect()
+}
+
+/// `f"{x:g}"` for a range bound.
+fn g(value: &Value) -> String {
+    match value.as_f64() {
+        Some(x) if x.fract() == 0.0 && x.abs() < 1e16 => format!("{}", x as i64),
+        Some(x) => float_repr(x),
+        None => pystr(value),
+    }
+}
+
+/// `int(value)` as Python takes it from JSON.
+fn py_int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Bool(b) => Some(i64::from(*b)),
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().filter(|x| x.is_finite()).map(|x| x.trunc() as i64)),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// `float(value)` as Python takes it from JSON.
+fn py_float(value: &Value) -> Option<f64> {
+    match value {
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// `_coerce`: the patch value as the field's declared type; an error for a bad enum or number.
+pub fn coerce(name: &str, value: &Value) -> Result<Value, String> {
+    let field = fields().get(name).cloned().unwrap_or(json!({}));
+    let out = match field["type"].as_str().unwrap_or("object") {
+        "bool" => match value {
+            Value::Bool(_) => value.clone(),
+            Value::Number(n) => json!(n.as_f64().is_some_and(|x| x != 0.0)),
+            Value::String(s) => json!(["1", "true", "yes", "on"].contains(&s.trim().to_lowercase().as_str())),
+            _ => return Err(format!("{name}: expected bool")),
+        },
+        "int" => json!(py_int(value).ok_or(format!("{name}: expected int"))?),
+        "float" => json!(py_float(value).ok_or(format!("{name}: expected number"))?),
+        "str" => json!(pystr(value)),
+        _ => value.clone(),
+    };
+    if let Some(choices) = field["enum"].as_array() {
+        if !choices.contains(&out) {
+            return Err(format!("{name}: must be one of {}", repr(&field["enum"])));
+        }
+    }
+    let (low, high) = (&field["min"], &field["max"]);
+    if let (Some(lo), Some(hi)) = (low.as_f64(), high.as_f64()) {
+        if !out.as_f64().is_some_and(|x| lo <= x && x <= hi) {
+            return Err(format!("{name}: must be {}–{}", g(low), g(high)));
+        }
+    }
+    Ok(out)
+}
+
+/// `[a-z][a-z0-9_]{1,47}`: a gateway-shaped id.
+fn gateway_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && (2..=48).contains(&id.len())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// `PanelSettings.validate()` on the patched fields: a refusal, else the values it keeps.
+fn validate(values: &mut Map<String, Value>) -> Result<(), String> {
+    for (key, value) in values.iter_mut() {
+        let number = py_float(value);
+        let clamp = |lo: f64, hi: f64, fallback: f64| json!(number.map_or(fallback, |x| x.clamp(lo, hi)));
+        match key.as_str() {
+            "agent_provider" => {
+                let id = pystr(value);
+                if !id.is_empty() && !BUILT_IN_GATEWAYS.contains(&id.as_str()) && !gateway_id(&id) {
+                    return Err("agent_provider must be empty or a gateway id".into());
+                }
+            }
+            "tts_volume" => *value = clamp(0.0, 1.0, 1.0),
+            "voice_process_talk" => *value = clamp(0.0, 1.0, 0.7),
+            "uefn_memory_growth_limit_gb" => *value = clamp(0.1, 64.0, 4.0),
+            "voice_live_model" | "mic_device_id" | "output_device_id" => *value = json!(if truthy(value) { pystr(value).trim().to_string() } else { String::new() }),
+            "voice_stt_provider" => {
+                let stt = if truthy(value) { pystr(value).trim().to_lowercase() } else { String::new() };
+                *value = json!(if ["openai", "webspeech", "whisper"].contains(&stt.as_str()) { stt } else { String::new() });
+            }
+            "default_coding_agent" => {
+                let raw = if truthy(value) { pystr(value).trim().to_string() } else { "ducky".to_string() };
+                *value = json!(if raw.is_empty() { "ducky".to_string() } else { raw });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `ducky_settings_get`: every field but the private ones, or only `keys`.
+async fn get(api: &Api, args: &Value) -> Result<Value, String> {
+    let loaded = crate::api::settings::load(api).await?;
+    let wanted: Option<Vec<String>> = args.get("keys").filter(|k| truthy(k)).and_then(Value::as_array).map(|keys| keys.iter().map(pystr).collect());
+    let mut data = Map::new();
+    for name in fields().keys().filter(|k| !k.starts_with('_')) {
+        if wanted.as_ref().is_some_and(|w| !w.contains(name)) {
+            continue;
+        }
+        let value = if name == "port" { json!(listener_port()) } else { loaded.get(name).clone() };
+        data.insert(name.clone(), value);
+    }
+    Ok(json!({"settings": data}))
+}
+
+/// `apply_settings_patch`: `{before, after, restart_required}`, or `{error}`.
+pub async fn apply_patch(api: &Api, patch: &Value, dry_run: bool) -> Result<Value, String> {
+    let Some(patch) = patch.as_object().filter(|p| !p.is_empty()) else {
+        return Ok(json!({"error": "patch must be a non-empty object"}));
+    };
+    let loaded = crate::api::settings::load(api).await?;
+    if !truthy(loaded.get("allow_settings_write")) {
+        return Ok(json!({"error": WRITES_OFF}));
+    }
+    let allowed = settable_keys();
+    let unknown: Vec<Value> = patch.keys().filter(|k| !allowed.contains(k)).map(|k| json!(k)).collect();
+    if !unknown.is_empty() {
+        return Ok(json!({"error": format!("not settable: {}", repr(&Value::Array(unknown))), "settable": allowed}));
+    }
+    let mut before = Map::new();
+    let mut after = Map::new();
+    for (key, value) in patch {
+        before.insert(key.clone(), loaded.get(key).clone());
+        match coerce(key, value) {
+            Ok(out) => after.insert(key.clone(), out),
+            Err(message) => return Ok(json!({"error": message})),
+        };
+    }
+    if let Err(message) = validate(&mut after) {
+        return Ok(json!({"error": format!("invalid: {message}")}));
+    }
+    let restart: Vec<&String> = after.keys().filter(|k| fields()[k.as_str()]["restart_required"] == true).collect();
+    let mut out = json!({"before": before, "after": after, "restart_required": restart});
+    if dry_run {
+        out["dry_run"] = json!(true);
+        return Ok(out);
+    }
+    let repo = api.repos.settings().await.map_err(crate::api::settings::failed)?;
+    repo.save_fields(after.clone(), defaults(), None).await.map_err(crate::api::settings::failed)?;
+    api.publish(vec![json!({"type": "settings_changed", "keys": after.keys().collect::<Vec<_>>()})]);
+    Ok(out)
+}
