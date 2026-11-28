@@ -2,6 +2,9 @@
 //! and the short-lived Realtime client secret the page opens its own WebSocket with (audio
 //! never passes through this process).
 //!
+//! The upload itself is the agent providers' (`agent::providers::voice::transcribe_audio`):
+//! one copy of the key handling and the model fallback.
+//!
 //! ponytail: the "OpenAI gateway is enabled" check and the usage log line are the agent
 //! providers' (plugin registry, usage log); here a saved OpenAI key is what counts.
 
@@ -12,18 +15,9 @@ use serde_json::{json, Value};
 
 use crate::api::Api;
 
-const TRANSCRIBE_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
 const CLIENT_SECRETS_URL: &str = "https://api.openai.com/v1/realtime/client_secrets";
-const DEFAULT_MODEL: &str = "gpt-4o-mini-transcribe";
-const FALLBACK_MODEL: &str = "whisper-1";
-const NO_KEY: &str = "OpenAI speech needs an OpenAI key. Switch Listen to System default, or add a key under LLMs.";
 
-async fn openai_key(api: &Api) -> Result<String, String> {
-    let store = api.repos.store().await.map_err(|_| NO_KEY.to_string())?;
-    let key = crate::agent::providers::secrets::get_key(store, "openai").await.ok().flatten().unwrap_or_default();
-    let key = key.trim().to_string();
-    if key.is_empty() { Err(NO_KEY.into()) } else { Ok(key) }
-}
+use crate::agent::providers::voice::{openai_key, transcribe_audio};
 
 /// `_ext_for_mime`.
 pub fn ext_for_mime(mime: &str) -> &'static str {
@@ -75,10 +69,9 @@ async fn answer(sent: Result<reqwest::Response, reqwest::Error>) -> Result<Value
 
 /// Transcribe a base64 audio blob (`transcribe_audio`).
 pub async fn transcribe(api: &Api, b64_audio: &str, mime: &str) -> Value {
-    let key = match openai_key(api).await {
-        Ok(key) => key,
-        Err(error) => return json!({"ok": false, "error": error}),
-    };
+    if let Err(error) = openai_key(api).await {
+        return json!({"ok": false, "error": error});
+    }
     let raw = b64_audio.trim();
     if raw.is_empty() {
         return json!({"ok": false, "error": "empty audio"});
@@ -88,30 +81,7 @@ pub async fn transcribe(api: &Api, b64_audio: &str, mime: &str) -> Value {
         Ok(_) => return json!({"ok": false, "error": "empty audio"}),
         Err(error) => return json!({"ok": false, "error": format!("invalid base64 audio: {error}")}),
     };
-    let file_mime = Some(mime.trim()).filter(|m| !m.is_empty()).unwrap_or("audio/webm");
-    let filename = format!("dictation{}", ext_for_mime(file_mime));
-    let part_mime = Some(file_mime.split(';').next().unwrap_or_default().trim()).filter(|m| !m.is_empty()).unwrap_or("audio/webm").to_string();
-    let call = |model: &'static str| {
-        let (key, filename, part_mime, audio) = (key.clone(), filename.clone(), part_mime.clone(), &audio);
-        async move {
-            let boundary = format!("----duckyvoice{}", crate::api::uuid4().replace('-', ""));
-            let body = multipart_body(model, &filename, &part_mime, audio, &boundary);
-            let sent = client(90)?.post(TRANSCRIBE_URL).bearer_auth(&key).header("Content-Type", format!("multipart/form-data; boundary={boundary}")).body(body).send().await;
-            let payload = answer(sent).await?;
-            let text = crate::store::pyjson::pystr(&payload["text"]).trim().to_string();
-            let text = if payload["text"].is_null() { String::new() } else { text };
-            if text.is_empty() { Err("Empty transcript".to_string()) } else { Ok(text) }
-        }
-    };
-    let (text, model) = match call(DEFAULT_MODEL).await {
-        Ok(text) => (text, DEFAULT_MODEL),
-        Err(error) if error.to_lowercase().contains("model") => match call(FALLBACK_MODEL).await {
-            Ok(text) => (text, FALLBACK_MODEL),
-            Err(error) => return json!({"ok": false, "error": error}),
-        },
-        Err(error) => return json!({"ok": false, "error": error}),
-    };
-    json!({"ok": true, "text": text, "model": model})
+    transcribe_audio(api, &audio, mime).await
 }
 
 /// The Realtime session a token is made for.

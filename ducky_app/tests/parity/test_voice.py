@@ -110,6 +110,35 @@ def test_the_spoken_summary_prompt_is_pythons(rust_store) -> None:
         assert _probe(rust_store, "spoken_summary_prompt", text=text) == (list(expected) if expected else None), text[:20]
 
 
+def test_the_lane_turn_and_spoken_summary_answer_the_same(rust_store, python) -> None:
+    """No key and no gateway in the test's app data: nothing reaches a provider. A failed
+    completion hands the turn to the agent (never an empty success); its error text is the
+    provider's, so only its presence is compared."""
+    seen = []
+    for backend in (python, rust_store):
+        replies = []
+        for method, args in (("voice_summarize_reply", ("", "")), ("voice_summarize_reply", ("  Done, the build passed.  ", "")),
+                             ("voice_lane_turn", ("", "   ")), ("voice_lane_turn", ("parity-voice-none", "fix the build", "building", True)),
+                             ("voice_transcribe_audio", (base64.b64encode(b"x").decode(), "audio/webm"))):
+            status, reply = plain(backend.call(method, *args))
+            assert status == 200 and reply["ok"] is True, f"{backend.name} {method}{args}: {reply}"
+            result = dict(reply["result"])
+            if method == "voice_lane_turn" and result.get("action") == "agent":
+                assert result.get("ok") is False and result.pop("error"), f"{backend.name}: {result}"
+            replies.append(result)
+        seen.append(replies)
+    theirs, ours = seen
+    assert ours == theirs, f"\n rust   {ours}\n python {theirs}"
+
+
+def test_recent_chat_rows_are_read_as_python_does(rust_store) -> None:
+    from backend.voice.panel_mixin import _recent_rows
+
+    rows = [{"role": "user", "text": " hi "}, {"role": "tool", "text": "x"}, {"role": "assistant", "text": "", "content": "yo"},
+            {"role": "assistant", "text": "  "}, {"role": "system", "content": "s"}, {"text": "no role"}, {"role": "user", "content": 5}]
+    assert _probe(rust_store, "recent_rows", rows=rows) == [list(row) for row in _recent_rows(rows)]
+
+
 def test_openai_upload_bodies_are_pythons(rust_store) -> None:
     from backend.voice import transcription
 

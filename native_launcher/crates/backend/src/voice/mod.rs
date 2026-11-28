@@ -6,9 +6,11 @@
 //! [`methods`] is this area's part of the route table; [`routes`] adds the test-only probe
 //! (`/__rs/voice/<what>`).
 //!
-//! ponytail: `voice_lane_turn` and `voice_summarize_reply` need a voice-model completion
-//! from the agent providers, and `save_voice_lane_settings` the settings writer; their
-//! prompts and parsing are in [`lane`].
+//! `voice_lane_turn` and `voice_summarize_reply` take one completion from the voice model
+//! (`agent::providers::voice::complete_voice_text`).
+//!
+//! ponytail: `save_voice_lane_settings` stays on Python until the settings writer
+//! (`api::settings::set_fields`) is open to this module.
 
 pub mod dictation;
 pub mod lane;
@@ -146,6 +148,40 @@ async fn voice_lane_settings(api: Arc<Api>, _args: Fields) -> Result<Value, Stri
     Ok(json!({"voice_live_model": field("voice_live_model"), "voice_reply_length": if length.is_empty() { "short".to_string() } else { length }}))
 }
 
+/// `voice_lane_turn`: a quick spoken answer for one live turn, or a one-line hand-off to the
+/// chat's agent. Model: the one asked for, else Settings' live voice model, else the chat's.
+async fn voice_lane_turn(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    use crate::store::pyjson::{pystr, truthy};
+    let s = crate::api::settings::load(&api).await?;
+    let field = |value: &Value| if truthy(value) { pystr(value) } else { String::new() };
+    let cid = text(&args, "conv_id").trim().to_string();
+    let (mut summary, mut chat_model, mut recent) = (String::new(), String::new(), Vec::new());
+    if !cid.is_empty() {
+        if let (Ok(chats), Ok(who)) = (api.repos.chats().await, api.repos.who().await) {
+            if let Ok(Some(conv)) = chats.conv_get(who, cid.clone(), None, false).await {
+                summary = field(&conv["context_summary"]);
+                chat_model = field(&conv["model"]);
+            }
+        }
+        let page = Map::from_iter([("conv_id".to_string(), json!(cid)), ("limit".to_string(), json!(8))]);
+        if let Ok(Value::Array(rows)) = crate::api::chats::load_messages(Arc::clone(&api), page).await {
+            recent = lane::recent_rows(&rows);
+        }
+    }
+    let pick = [text(&args, "model"), field(s.get("voice_live_model")), chat_model].into_iter().map(|m| m.trim().to_string()).find(|m| !m.is_empty()).unwrap_or_default();
+    let length = Some(field(s.get("voice_reply_length"))).filter(|l| !l.is_empty()).unwrap_or_else(|| "short".into());
+    let running = args.get("agent_running").is_some_and(truthy);
+    let complete = |system: String, user: String| async move { crate::agent::providers::voice::complete_voice_text(&system, &user, &pick).await };
+    Ok(lane::run_voice_lane(&text(&args, "text"), &length, &summary, &recent, &text(&args, "work_status"), running, complete).await)
+}
+
+/// `voice_summarize_reply`: a short spoken summary from the voice model.
+async fn voice_summarize_reply(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let model = text(&args, "model");
+    let complete = |system: String, user: String| async move { crate::agent::providers::voice::complete_voice_text(&system, &user, &model).await };
+    Ok(lane::summarize_for_speech(&text(&args, "assistant_text"), complete).await)
+}
+
 // Windows dictates with its own engine; macOS and Linux record and transcribe ([`mic`]).
 #[cfg(windows)]
 use dictation as stt;
@@ -191,6 +227,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
     let mut out = HashMap::from(table! { Reach::Anyone =>
         voice_create_realtime_token,
         voice_lane_settings,
+        voice_lane_turn,
+        voice_summarize_reply,
         voice_transcribe_audio,
         voice_whisper_install,
         voice_whisper_installed,
@@ -258,6 +296,7 @@ pub fn probe(what: &str, body: &Value) -> Value {
         "multipart" => json!(String::from_utf8_lossy(&openai::multipart_body(&field("model"), &field("filename"), &field("mime"), field("file").as_bytes(), &field("boundary")))),
         "ext_for_mime" => json!(openai::ext_for_mime(&field("mime"))),
         "realtime_body" => openai::realtime_body(),
+        "recent_rows" => json!(lane::recent_rows(body["rows"].as_array().map_or(&[][..], Vec::as_slice))),
         _ => json!({"error": format!("no probe {what}")}),
     }
 }

@@ -137,9 +137,67 @@ pub fn build_spoken_summary_prompt(assistant_text: &str) -> Option<(String, Stri
     Some((SUMMARY_SYSTEM.to_string(), user))
 }
 
+/// `summarize_for_speech`: what to speak for a reply. Short plain replies pass through; the
+/// rest go to the voice model through `complete(system, user)`.
+pub async fn summarize_for_speech<F, Fut>(assistant_text: &str, complete: F) -> Value
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: Future<Output = Value>,
+{
+    let text = assistant_text.trim();
+    if text.is_empty() {
+        return json!({"ok": false, "error": "empty reply"});
+    }
+    let Some((system, user)) = build_spoken_summary_prompt(text) else { return json!({"ok": true, "text": text, "verbatim": true}) };
+    let mut out = complete(system, user).await;
+    if out["ok"] != true {
+        if out["error"] == "empty voice reply" {
+            return json!({"ok": false, "error": "empty spoken summary"});
+        }
+        return out;
+    }
+    out["verbatim"] = json!(false);
+    out
+}
+
+/// `_recent_rows`: a chat's user and assistant rows with text, in order.
+pub fn recent_rows(rows: &[Value]) -> Vec<(String, String)> {
+    use crate::store::pyjson::{pystr, truthy};
+    rows.iter()
+        .filter_map(|row| {
+            let role = row.get("role").filter(|r| truthy(r)).map(pystr).unwrap_or_default();
+            if role != "user" && role != "assistant" {
+                return None;
+            }
+            let body = ["text", "content"].iter().find_map(|key| row.get(*key).filter(|v| truthy(v))).map(pystr).unwrap_or_default();
+            let body = body.trim();
+            (!body.is_empty()).then(|| (role, body.to_string()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_summary_passes_short_replies_and_keeps_model_errors() {
+        let never = |_: String, _: String| async { json!({"ok": true, "text": "unused"}) };
+        assert_eq!(summarize_for_speech("  ", never).await, json!({"ok": false, "error": "empty reply"}));
+        assert_eq!(summarize_for_speech(" Done. ", never).await, json!({"ok": true, "text": "Done.", "verbatim": true}));
+        let empty = |_: String, _: String| async { json!({"ok": false, "error": "empty voice reply"}) };
+        assert_eq!(summarize_for_speech("def x(): pass", empty).await, json!({"ok": false, "error": "empty spoken summary"}));
+        let failed = |_: String, _: String| async { json!({"ok": false, "error": "no gateway"}) };
+        assert_eq!(summarize_for_speech("def x(): pass", failed).await, json!({"ok": false, "error": "no gateway"}));
+        let said = |_: String, _: String| async { json!({"ok": true, "text": "It defines x.", "model": "m"}) };
+        assert_eq!(summarize_for_speech("def x(): pass", said).await, json!({"ok": true, "text": "It defines x.", "model": "m", "verbatim": false}));
+    }
+
+    #[test]
+    fn recent_rows_keep_only_spoken_roles_with_text() {
+        let rows = [json!({"role": "user", "text": " hi "}), json!({"role": "tool", "text": "x"}), json!({"role": "assistant", "text": "", "content": "yo"}), json!({"role": "assistant", "text": "  "})];
+        assert_eq!(recent_rows(&rows), vec![("user".to_string(), "hi".to_string()), ("assistant".to_string(), "yo".to_string())]);
+    }
 
     #[test]
     fn replies_are_capped_and_handoffs_found() {
