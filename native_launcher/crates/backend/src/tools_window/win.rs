@@ -7,7 +7,7 @@
 //! windows-sys once `Win32_UI_WindowsAndMessaging`, `Win32_UI_Input_KeyboardAndMouse`,
 //! `Win32_Graphics_Gdi`, `Win32_Storage_Xps`, `Win32_System_DataExchange`,
 //! `Win32_System_Memory` and `Win32_System_Diagnostics_ToolHelp` are on.
-#![allow(non_snake_case, clippy::upper_case_acronyms)]
+#![allow(non_snake_case, clippy::upper_case_acronyms, clippy::disallowed_methods)]
 
 use std::collections::HashMap;
 use std::ffi::c_void;

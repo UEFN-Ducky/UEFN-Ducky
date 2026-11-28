@@ -42,6 +42,11 @@ def test_listing_packs(seeded) -> None:
     assert _rust(seeded.rust, "ducky_skills_list_packs", {}) == python_call("ducky_skills_list_packs", {})
 
 
+def test_setting_a_pack_refuses_what_it_cannot_set(seeded) -> None:
+    for args in ({"pack_id": "no_such_pack", "enabled": True}, {"pack_id": "own_pack", "enabled": False, "scope": "weird"}):
+        assert _rust(seeded.rust, "ducky_skills_set_pack", args) == python_call("ducky_skills_set_pack", args), args
+
+
 def test_search_needs_a_query(seeded) -> None:
     assert _rust(seeded.rust, "skill_search", {"query": "  "}) == python_call("skill_search", {"query": "  "})
 

@@ -1,6 +1,7 @@
 //! UEFN's popups, other apps' popups and UEFN's Save prompt (`uefn_popups.py`,
 //! `app_popups.py`, `uefn_modal._dismiss_win32`): the rules here are pure; the window
-//! work below them is Windows only and blocks (run it in `spawn_blocking`).
+//! work below them is Windows only and blocks (run it in `spawn_blocking`). Linux's is in
+//! `x11.rs`, on the same rules.
 
 use std::sync::LazyLock;
 
@@ -8,8 +9,9 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use super::images::Button;
+use crate::sandbox::capture::Picture;
 
-type Row = Map<String, Value>;
+pub type Row = Map<String, Value>;
 
 /// title (lower) → (button count, which to press, where the blue default sits, its label).
 const KNOWN_POPUPS: [(&str, usize, usize, Option<usize>, &str); 3] = [
@@ -20,7 +22,7 @@ const KNOWN_POPUPS: [(&str, usize, usize, Option<usize>, &str); 3] = [
 pub const MAIN_TITLE: &str = "unreal editor for fortnite";
 const LONE_MAX_W: i64 = 1400;
 const LONE_MAX_H: i64 = 900;
-const APP_MIN_SIDE: i64 = 60;
+pub const APP_MIN_SIDE: i64 = 60;
 
 static CONFLICT: LazyLock<Regex> = LazyLock::new(|| Regex::new("conflict|conflit|konflikt").expect("a fixed pattern"));
 static LONE_REJECT: LazyLock<Regex> = LazyLock::new(|| {
@@ -143,10 +145,95 @@ pub fn rect_row([l, t, r, b]: [i32; 4]) -> Value {
     json!({"left": l, "top": t, "right": r, "bottom": b, "width": r - l, "height": b - t})
 }
 
+/// A top-level window of a watched app (`_top_windows`, `_x11_top_windows`).
+pub struct Top {
+    pub hwnd: i64,
+    pub pid: u32,
+    pub exe: String,
+    pub title: String,
+    pub cls: String,
+    pub owner: i64,
+    pub enabled: bool,
+    pub rect: Value,
+}
+
+fn area(rect: &Value) -> i64 {
+    rect["width"].as_i64().unwrap_or(0) * rect["height"].as_i64().unwrap_or(0)
+}
+
+/// `list_popups`' body: each app's windows besides its main one (its biggest unowned one).
+pub fn app_popup_rows(tops: &[Top]) -> Vec<Row> {
+    let mut by_pid: Vec<(u32, Vec<&Top>)> = Vec::new();
+    for t in tops {
+        match by_pid.iter_mut().find(|(p, _)| *p == t.pid) {
+            Some((_, list)) => list.push(t),
+            None => by_pid.push((t.pid, vec![t])),
+        }
+    }
+    let mut out = Vec::new();
+    for (_, wins) in by_pid {
+        let owners: Vec<&Top> = wins.iter().copied().filter(|w| w.owner == 0).collect();
+        let pool = if owners.is_empty() { &wins } else { &owners };
+        let mut main = pool[0];
+        for w in pool.iter().copied() {
+            if area(&w.rect) > area(&main.rect) {
+                main = w;
+            }
+        }
+        let blocked = !main.enabled;
+        let (mw, mh) = (main.rect["width"].as_i64().unwrap_or(0) as f64, main.rect["height"].as_i64().unwrap_or(0) as f64);
+        for w in &wins {
+            let (rw, rh) = (w.rect["width"].as_i64().unwrap_or(0), w.rect["height"].as_i64().unwrap_or(0));
+            if w.hwnd == main.hwnd || rw < APP_MIN_SIDE || rh < APP_MIN_SIDE {
+                continue;
+            }
+            if rw as f64 >= mw * 0.9 && rh as f64 >= mh * 0.8 {
+                continue;
+            }
+            let row = json!({"hwnd": w.hwnd, "app": w.exe, "title": w.title, "class": w.cls, "rect": w.rect,
+                             "blocking": blocked, "enabled": w.enabled, "main_title": main.title});
+            out.push(row.as_object().cloned().unwrap_or_default());
+        }
+    }
+    out
+}
+
+pub fn hwnd_of(popup: &Row) -> i64 {
+    popup.get("hwnd").and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// `press_lone_ok`: the single button of each blocking message box in `listed`, each with
+/// its numbered capture (`save` keeps it in the chat and answers its path).
+pub fn press_lone_ok_in(
+    listed: Vec<Row>,
+    describe: impl Fn(&Row) -> (Row, Option<Picture>),
+    press: impl Fn(i64) -> Value,
+    mut save: impl FnMut(&Picture) -> String,
+) -> Vec<Value> {
+    let mut done = Vec::new();
+    for popup in listed {
+        if !popup.get("blocking").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let (info, numbered) = describe(&popup);
+        let labels: Vec<String> = info.get("buttons").and_then(Value::as_array).into_iter().flatten().map(|b| b["label"].as_str().unwrap_or_default().to_string()).collect();
+        if !is_lone_ok(&popup, &labels) {
+            continue;
+        }
+        let path = numbered.as_ref().map(&mut save).unwrap_or_default();
+        let mut result = press(hwnd_of(&popup)).as_object().cloned().unwrap_or_default();
+        result.insert("text".into(), info.get("text").cloned().unwrap_or(json!("")));
+        result.insert("path".into(), json!(path));
+        done.push(Value::Object(result));
+    }
+    done
+}
+
 #[cfg(windows)]
 pub use live::*;
 
 #[cfg(windows)]
+#[allow(clippy::disallowed_methods)] // every caller runs it inside spawn_blocking
 mod live {
     use std::time::{Duration, Instant};
 
@@ -154,7 +241,7 @@ mod live {
 
     use super::super::images::{self, Button};
     use super::super::win::{self, Hwnd};
-    use super::{exe_names, is_confirm_button, is_save_dialog_title, known_rule, rect_row, Row, APP_MIN_SIDE, MAIN_TITLE};
+    use super::{app_popup_rows, exe_names, is_confirm_button, is_save_dialog_title, known_rule, rect_row, Row, Top, MAIN_TITLE};
     use crate::sandbox::capture::Picture;
 
     const UEFN_EXES: [&str; 3] = ["unrealeditorfortnite.exe", "unrealeditorfortnite-win64-shipping.exe", "unrealeditorfortnite-win64-debuggame.exe"];
@@ -247,7 +334,7 @@ mod live {
     }
 
     fn hwnd_of(popup: &Row) -> Hwnd {
-        popup["hwnd"].as_i64().unwrap_or(0) as Hwnd
+        super::hwnd_of(popup) as Hwnd
     }
 
     /// `describe_popup`: its buttons, the known rule if any, and the numbered capture.
@@ -383,17 +470,6 @@ mod live {
 
     // -------------------------------------------------------------- other apps
 
-    struct Top {
-        hwnd: Hwnd,
-        pid: u32,
-        exe: String,
-        title: String,
-        cls: String,
-        owner: Hwnd,
-        enabled: bool,
-        rect: Value,
-    }
-
     fn app_pids(names: &[String]) -> Vec<(u32, String)> {
         win::processes().into_iter().filter(|(_, _, exe)| names.contains(&exe.to_lowercase())).map(|(pid, _, exe)| (pid, exe)).collect()
     }
@@ -406,13 +482,9 @@ mod live {
             if !win::visible(hwnd) {
                 continue;
             }
-            out.push(Top { hwnd, pid, exe: exe.clone(), title: win::text(hwnd), cls: win::class(hwnd), owner: win::owner(hwnd), enabled: win::enabled(hwnd), rect: rect_row(win::raw_rect(hwnd)) });
+            out.push(Top { hwnd: hwnd as i64, pid, exe: exe.clone(), title: win::text(hwnd), cls: win::class(hwnd), owner: win::owner(hwnd) as i64, enabled: win::enabled(hwnd), rect: rect_row(win::raw_rect(hwnd)) });
         }
         out
-    }
-
-    fn area(rect: &Value) -> i64 {
-        rect["width"].as_i64().unwrap_or(0) * rect["height"].as_i64().unwrap_or(0)
     }
 
     /// `app_popups.list_popups`: each app's windows besides its main one.
@@ -421,40 +493,7 @@ mod live {
         if pids.is_empty() {
             return Vec::new();
         }
-        let tops = top_windows(&pids);
-        let mut by_pid: Vec<(u32, Vec<&Top>)> = Vec::new();
-        for t in &tops {
-            match by_pid.iter_mut().find(|(p, _)| *p == t.pid) {
-                Some((_, list)) => list.push(t),
-                None => by_pid.push((t.pid, vec![t])),
-            }
-        }
-        let mut out = Vec::new();
-        for (_, wins) in by_pid {
-            let owners: Vec<&Top> = wins.iter().copied().filter(|w| w.owner == 0).collect();
-            let pool = if owners.is_empty() { &wins } else { &owners };
-            let mut main = pool[0];
-            for w in pool.iter().copied() {
-                if area(&w.rect) > area(&main.rect) {
-                    main = w;
-                }
-            }
-            let blocked = !main.enabled;
-            let (mw, mh) = (main.rect["width"].as_i64().unwrap_or(0) as f64, main.rect["height"].as_i64().unwrap_or(0) as f64);
-            for w in &wins {
-                let (rw, rh) = (w.rect["width"].as_i64().unwrap_or(0), w.rect["height"].as_i64().unwrap_or(0));
-                if w.hwnd == main.hwnd || rw < APP_MIN_SIDE || rh < APP_MIN_SIDE {
-                    continue;
-                }
-                if rw as f64 >= mw * 0.9 && rh as f64 >= mh * 0.8 {
-                    continue;
-                }
-                let row = json!({"hwnd": w.hwnd, "app": w.exe, "title": w.title, "class": w.cls, "rect": w.rect,
-                                 "blocking": blocked, "enabled": w.enabled, "main_title": main.title});
-                out.push(row.as_object().cloned().unwrap_or_default());
-            }
-        }
-        out
+        app_popup_rows(&top_windows(&pids))
     }
 
     /// A button of an app popup: a real control (`hwnd`, `label`) or one found in the capture.
@@ -595,24 +634,8 @@ mod live {
 
     /// `press_lone_ok`: the single button of each blocking message box of `app`, each with
     /// its numbered capture (`save` keeps it in the chat and answers its path).
-    pub fn press_lone_ok(app: &str, mut save: impl FnMut(&Picture) -> String) -> Vec<Value> {
-        let mut done = Vec::new();
-        for popup in list_app_popups(app) {
-            if !popup["blocking"].as_bool().unwrap_or(false) {
-                continue;
-            }
-            let (info, numbered) = describe_app_popup(&popup);
-            let labels: Vec<String> = info["buttons"].as_array().into_iter().flatten().map(|b| b["label"].as_str().unwrap_or_default().to_string()).collect();
-            if !super::is_lone_ok(&popup, &labels) {
-                continue;
-            }
-            let path = numbered.as_ref().map(&mut save).unwrap_or_default();
-            let mut result = press_app_button(hwnd_of(&popup), 1).as_object().cloned().unwrap_or_default();
-            result.insert("text".into(), info.get("text").cloned().unwrap_or(json!("")));
-            result.insert("path".into(), json!(path));
-            done.push(Value::Object(result));
-        }
-        done
+    pub fn press_lone_ok(app: &str, save: impl FnMut(&Picture) -> String) -> Vec<Value> {
+        super::press_lone_ok_in(list_app_popups(app), describe_app_popup, |hwnd| press_app_button(hwnd as Hwnd, 1), save)
     }
 
 }

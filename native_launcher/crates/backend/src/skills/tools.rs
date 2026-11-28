@@ -24,6 +24,7 @@ pub fn tools() -> HashMap<&'static str, Run> {
         ("skill_read_subskill", (|args, who| Box::pin(skill_read_subskill(args, who))) as Run),
         ("skill_search", |args, who| Box::pin(skill_search(args, who))),
         ("ducky_skills_list_packs", |args, who| Box::pin(ducky_skills_list_packs(args, who))),
+        ("ducky_skills_set_pack", |args, who| Box::pin(ducky_skills_set_pack(args, who))),
         ("ducky_skills_create_pack", |args, who| Box::pin(ducky_skills_create_pack(args, who))),
         ("ducky_skills_write_subskill", |args, who| Box::pin(ducky_skills_write_subskill(args, who))),
         ("project_memory_list", |args, who| Box::pin(project_memory_list(args, who))),
@@ -36,7 +37,12 @@ pub fn tools() -> HashMap<&'static str, Run> {
 
 /// Whether this call runs here. A memory call naming a project by name or slug passes
 /// through: Python's `_resolve_project_root_arg` matches it against the person's projects.
+/// A pack set for one chat passes through too: the chat's deny-list is Python's
+/// `set_conversation_disabled_packs`.
 pub fn runs_here(name: &str, args: &Value) -> bool {
+    if name == "ducky_skills_set_pack" {
+        return set_pack_scope(args) != "chat";
+    }
     if name.starts_with("project_memory_") {
         let project = arg_str(args, "project");
         return project.trim().is_empty() || Path::new(project.trim()).is_dir();
@@ -132,6 +138,47 @@ async fn skill_search(args: Value, _who: Value) -> Value {
     };
     result.insert("hint".into(), json!(hint));
     out(&Value::Object(result), &args)
+}
+
+fn set_pack_scope(args: &Value) -> String {
+    Some(arg_str(args, "scope").trim().to_lowercase()).filter(|s| !s.is_empty()).unwrap_or_else(|| "global".into())
+}
+
+/// `set_pack_scoped` for `scope="global"`: the default deny-list in the settings.
+async fn ducky_skills_set_pack(args: Value, _who: Value) -> Value {
+    let (pid, enabled, scope) = (arg_str(&args, "pack_id").trim().to_string(), arg_bool(&args, "enabled"), set_pack_scope(&args));
+    let id = pid.clone();
+    let known = match on_pass(move |pass| pass.list_pack_ids().contains(&id)).await {
+        Ok(known) => known,
+        Err(e) => return error("ducky_skills_set_pack", e),
+    };
+    if !known {
+        return out(&json!({"error": format!("skill pack not found: {pid}")}), &args);
+    }
+    if scope != "global" {
+        return out(&json!({"error": "scope must be global or chat"}), &args);
+    }
+    let saved = async {
+        let repo = REPOS.settings().await.map_err(|e| e.0)?;
+        let (fields, origin) = repo.load_fields_versioned().await.map_err(|e| e.0)?;
+        let mut denied: Vec<String> = fields.get("default_disabled_packs").and_then(Value::as_array).map(|a| a.iter().map(pystr).collect()).unwrap_or_default();
+        if enabled {
+            denied.retain(|p| *p != pid);
+        } else if !denied.contains(&pid) {
+            denied.push(pid.clone());
+        }
+        let new = Fields::from_iter([("default_disabled_packs".to_string(), json!(denied))]);
+        let defaults = Fields::from_iter([("default_disabled_packs".to_string(), json!([]))]);
+        repo.save_fields(new, defaults, Some(origin)).await.map_err(|e| e.0)?;
+        Ok::<_, String>(denied)
+    };
+    match saved.await {
+        Ok(denied) => {
+            notify_changed();
+            out(&json!({"ok": true, "pack_id": pid, "enabled": enabled, "scope": "global", "default_disabled_packs": denied}), &args)
+        }
+        Err(e) => error("ducky_skills_set_pack", e),
+    }
 }
 
 async fn ducky_skills_list_packs(args: Value, _who: Value) -> Value {

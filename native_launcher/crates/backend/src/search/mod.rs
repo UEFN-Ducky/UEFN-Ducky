@@ -2,12 +2,16 @@
 //! ([`chunker`]), their vectors ([`embedder`]), keeping them current ([`indexer`]) and
 //! ranked queries ([`query`]). The rows live in `ducky.db` (`store::search`).
 //!
-//! Panel methods: `search_query`, `search_status`, `search_rebuild`.
+//! Panel methods: `search_query`, `search_status`, `search_rebuild`. Agent tools
+//! ([`tools`]): the Verse digest search ([`verse_digests`]).
 
 pub mod chunker;
 pub mod embedder;
 pub mod indexer;
 pub mod query;
+pub mod verse_digests;
+
+pub use verse_digests::tools;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

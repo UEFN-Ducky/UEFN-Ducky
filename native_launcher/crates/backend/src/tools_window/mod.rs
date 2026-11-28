@@ -1,16 +1,31 @@
 //! The window tools (`backend/tools/core/system.py`): UEFN's windows (capture, click, key),
 //! its popups, other apps' popups, UEFN's Save prompt and the clipboard.
 //!
-//! Windows runs them here. macOS and Linux pass through to Python
-//! (`frontend/native_capture` X11 windows, `proton.uefn_pids`): [`runs_here`] says no there.
+//! One set of tools on every system; `sys` is where each one touches the system:
+//! Win32 on Windows (`win.rs`, `popups.rs`), X11 helper programs on Linux (`x11.rs`),
+//! and on macOS the answers Python gives there (`mac.rs`).
 
+pub mod host;
 pub mod images;
+pub mod mac;
 pub mod popups;
 #[cfg(windows)]
 mod win;
+pub mod x11;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use std::collections::HashMap;
+
+/// A window id: an HWND on Windows, an X window id on Linux.
+pub type Hwnd = i64;
+
+/// One UEFN top-level window, with its rect row (`{}` when hidden).
+pub struct Win {
+    pub hwnd: Hwnd,
+    pub title: String,
+    pub owned: bool,
+    pub rect: serde_json::Value,
+}
 
 /// `_NAMED_VK`: a key's name → its virtual key.
 pub fn named_vk(key: &str) -> Option<u16> {
@@ -48,20 +63,181 @@ pub fn map_norm_to_screen([l, t, r, b]: [i32; 4], nx: f64, ny: f64) -> (i32, i32
     (l + (nx * f64::from((r - l - 1).max(0))) as i32, t + (ny * f64::from((b - t - 1).max(0))) as i32)
 }
 
-/// Whether `name` runs here (Windows); elsewhere Python answers it.
+/// Whether `name` is one of these tools on this system.
 pub fn runs_here(name: &str) -> bool {
-    cfg!(windows) && table().contains_key(name)
+    table().contains_key(name)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn table() -> HashMap<&'static str, crate::tools::Run> {
     HashMap::new()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use live::table;
 
+/// Where the tools touch Windows.
 #[cfg(windows)]
+mod sys {
+    use serde_json::Value;
+
+    use super::popups;
+    use super::win;
+    use super::{Hwnd, Win};
+    use crate::sandbox::capture::Picture;
+
+    pub use popups::{describe_app_popup, describe_uefn_popup, dismiss_save_modal, list_app_popups, list_uefn_popups, press_lone_ok, uefn_pids};
+
+    pub fn away() -> Option<Value> {
+        None
+    }
+    pub fn windows() -> Vec<Win> {
+        popups::uefn_windows().into_iter().map(|w| Win { hwnd: w.hwnd as Hwnd, rect: popups::rect_of(w.hwnd), title: w.title, owned: w.owned }).collect()
+    }
+    pub fn grab_screen(bounds: [i32; 4]) -> Option<Picture> {
+        win::grab_screen(bounds)
+    }
+    pub fn click(hwnd: Hwnd, nx: f64, ny: f64, button: i64, dbl: bool) -> Result<(), String> {
+        let hwnd = hwnd as win::Hwnd;
+        win::pointer(hwnd, if dbl { "dblclick" } else { "down" }, nx, ny, button);
+        if !dbl {
+            win::pointer(hwnd, "up", nx, ny, button);
+        }
+        Ok(())
+    }
+    pub fn key(hwnd: Hwnd, key: &str) -> Result<(), String> {
+        win::key(hwnd as win::Hwnd, key, true);
+        win::key(hwnd as win::Hwnd, key, false);
+        Ok(())
+    }
+    pub fn press_uefn_button(hwnd: Hwnd, n: i64, marked: impl FnOnce()) -> Value {
+        popups::press_uefn_button(hwnd as win::Hwnd, n, marked)
+    }
+    pub fn press_app_button(hwnd: Hwnd, n: i64) -> Value {
+        popups::press_app_button(hwnd as win::Hwnd, n)
+    }
+    pub fn clipboard_text() -> String {
+        win::clipboard_text()
+    }
+}
+
+/// Where the tools touch Linux: X11 through its helper programs.
+#[cfg(target_os = "linux")]
+mod sys {
+    use serde_json::Value;
+
+    use super::host::System;
+    use super::popups::{rect_row, Row};
+    use super::x11;
+    use super::{Hwnd, Win};
+    use crate::sandbox::capture::Picture;
+
+    pub fn away() -> Option<Value> {
+        None
+    }
+    pub fn windows() -> Vec<Win> {
+        x11::uefn_windows(&System).into_iter().map(|w| Win { hwnd: w.xid, owned: w.transient_for != 0, rect: rect_row(w.rect), title: w.title }).collect()
+    }
+    pub fn grab_screen([l, t, r, b]: [i32; 4]) -> Option<Picture> {
+        x11::grab(&System, &rect_row([l, t, r, b]))
+    }
+    pub fn click(hwnd: Hwnd, nx: f64, ny: f64, button: i64, dbl: bool) -> Result<(), String> {
+        x11::click(&System, hwnd, nx, ny, button, dbl)
+    }
+    pub fn key(hwnd: Hwnd, key: &str) -> Result<(), String> {
+        x11::key(&System, hwnd, key)
+    }
+    pub fn list_uefn_popups() -> Vec<Row> {
+        x11::list_uefn_popups(&System)
+    }
+    pub fn describe_uefn_popup(popup: &Row) -> (Row, Option<Picture>) {
+        x11::describe_uefn_popup(&System, popup)
+    }
+    pub fn press_uefn_button(hwnd: Hwnd, n: i64, marked: impl FnOnce()) -> Value {
+        x11::press_uefn_button(&System, hwnd, n, marked)
+    }
+    pub fn uefn_pids() -> Vec<u32> {
+        x11::uefn_pids(&System)
+    }
+    pub fn list_app_popups(app: &str) -> Vec<Row> {
+        x11::list_app_popups(&System, app)
+    }
+    pub fn describe_app_popup(popup: &Row) -> (Row, Option<Picture>) {
+        x11::describe_app_popup(&System, popup)
+    }
+    pub fn press_app_button(hwnd: Hwnd, n: i64) -> Value {
+        x11::press_app_button(&System, hwnd, n)
+    }
+    pub fn press_lone_ok(app: &str, save: impl FnMut(&Picture) -> String) -> Vec<Value> {
+        x11::press_lone_ok(&System, app, save)
+    }
+    pub fn dismiss_save_modal(allow_bare_enter: bool) -> Value {
+        x11::dismiss_save_modal(&System, allow_bare_enter)
+    }
+    pub fn clipboard_text() -> String {
+        x11::clipboard_text(&System)
+    }
+}
+
+/// Where the tools touch macOS: UEFN is not there, and app popups have no reader.
+#[cfg(target_os = "macos")]
+mod sys {
+    use serde_json::{json, Value};
+
+    use super::host::System;
+    use super::mac;
+    use super::popups::Row;
+    use super::{Hwnd, Win};
+    use crate::sandbox::capture::Picture;
+
+    pub fn away() -> Option<Value> {
+        Some(mac::uefn_on_pc())
+    }
+    pub fn windows() -> Vec<Win> {
+        Vec::new()
+    }
+    pub fn grab_screen(_bounds: [i32; 4]) -> Option<Picture> {
+        None
+    }
+    pub fn click(_hwnd: Hwnd, _nx: f64, _ny: f64, _button: i64, _dbl: bool) -> Result<(), String> {
+        Err(mac::uefn_on_pc()["error"].as_str().unwrap_or_default().to_string())
+    }
+    pub fn key(hwnd: Hwnd, _key: &str) -> Result<(), String> {
+        click(hwnd, 0.0, 0.0, 0, false)
+    }
+    pub fn list_uefn_popups() -> Vec<Row> {
+        Vec::new()
+    }
+    pub fn describe_uefn_popup(popup: &Row) -> (Row, Option<Picture>) {
+        (popup.clone(), None)
+    }
+    pub fn press_uefn_button(_hwnd: Hwnd, _n: i64, _marked: impl FnOnce()) -> Value {
+        mac::uefn_on_pc()
+    }
+    pub fn uefn_pids() -> Vec<u32> {
+        Vec::new()
+    }
+    pub fn list_app_popups(_app: &str) -> Vec<Row> {
+        Vec::new()
+    }
+    pub fn describe_app_popup(popup: &Row) -> (Row, Option<Picture>) {
+        (popup.clone(), None)
+    }
+    pub fn press_app_button(_hwnd: Hwnd, _n: i64) -> Value {
+        json!({"ok": false, "error": mac::MAC_REASON})
+    }
+    pub fn press_lone_ok(_app: &str, _save: impl FnMut(&Picture) -> String) -> Vec<Value> {
+        Vec::new()
+    }
+    pub fn dismiss_save_modal(_allow_bare_enter: bool) -> Value {
+        mac::dismiss_save_modal()
+    }
+    pub fn clipboard_text() -> String {
+        mac::clipboard_text(&System)
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod live {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -72,8 +248,7 @@ mod live {
     use serde_json::{json, Value};
 
     use super::images;
-    use super::popups;
-    use super::win::{self, Hwnd};
+    use super::{sys, Hwnd, Win};
     use crate::sandbox::capture::{png, picture_name, Picture};
     use crate::tools::core::{arg_bool, arg_int, arg_str, error, text, tool_json};
     use crate::tools::Run;
@@ -120,6 +295,7 @@ mod live {
         crate::api::uuid4().replace('-', "").chars().take(8).collect()
     }
 
+    #[allow(clippy::disallowed_methods)] // inside spawn_blocking, as save_capture
     fn prune(dir: &Path, keep: usize) {
         let Ok(read) = std::fs::read_dir(dir) else { return };
         let mut files: Vec<(SystemTime, PathBuf)> = read.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).filter(|(_, p)| p.extension().is_some_and(|x| x == "png")).collect();
@@ -131,6 +307,7 @@ mod live {
     }
 
     /// `save_capture_for_agents`, else `save_tool_capture_png` (no chat bound to the call).
+    #[allow(clippy::disallowed_methods)] // every caller runs it inside spawn_blocking
     fn save_capture(bytes: &[u8], prefix: &str, conv_id: &str) -> Result<Value, String> {
         let name = picture_name(prefix, now().0, &hex8());
         let (dir, url) = if conv_id.is_empty() {
@@ -167,8 +344,8 @@ mod live {
 
     /// `_resolve`: a listed UEFN window by hwnd, by title, or the editor itself.
     fn resolve(hwnd: Hwnd, title_regex: &str) -> Value {
-        let windows = popups::uefn_windows();
-        let row = |w: &popups::UefnWindow| json!({"ok": true, "hwnd": w.hwnd, "title": w.title, "rect": popups::rect_of(w.hwnd), "owned": w.owned});
+        let windows = sys::windows();
+        let row = |w: &Win| json!({"ok": true, "hwnd": w.hwnd, "title": w.title, "rect": w.rect, "owned": w.owned});
         if hwnd != 0 {
             return windows.iter().find(|w| w.hwnd == hwnd).map(row).unwrap_or_else(|| {
                 json!({"ok": false, "fail": "not_found", "error": format!("UEFN window {hwnd} not found: call uefn_window_list again, or pass no hwnd for the editor")})
@@ -180,7 +357,11 @@ mod live {
             };
             return windows.iter().find(|w| pat.is_match(&w.title)).map(row).unwrap_or_else(|| json!({"ok": false, "fail": "not_found", "error": "no UEFN window matched", "title_regex": title_regex}));
         }
-        windows.iter().find(|w| !w.owned && win::visible(w.hwnd)).map(row).unwrap_or_else(|| json!({"ok": false, "fail": "not_found", "error": "no UEFN window is open"}))
+        // The first unowned window on screen, else the first unowned, else the first.
+        let unowned: Vec<&Win> = windows.iter().filter(|w| !w.owned).collect();
+        let main: Vec<&Win> = if unowned.is_empty() { windows.iter().collect() } else { unowned };
+        let shown = main.iter().find(|w| w.rect["width"].as_i64().unwrap_or(0) > 0);
+        shown.or(main.first()).map(|w| row(w)).unwrap_or_else(|| json!({"ok": false, "fail": "not_found", "error": "no UEFN window is open"}))
     }
 
     fn refuse_non_uefn(hwnd: Hwnd) -> Option<Value> {
@@ -191,6 +372,9 @@ mod live {
     }
 
     fn capture(hwnd: Hwnd, title_regex: String, conv: String) -> (Value, Option<(Picture, Vec<u8>)>) {
+        if let Some(away) = sys::away() {
+            return (away, None);
+        }
         let found = resolve(hwnd, &title_regex);
         if found["ok"] == json!(false) {
             return (found, None);
@@ -201,7 +385,7 @@ mod live {
         if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
             return (json!({"ok": false, "fail": "not_found", "hwnd": found["hwnd"], "error": "window has no on-screen rect (minimized?): it can't be captured until it is shown"}), None);
         }
-        let Some(picture) = win::grab_screen(bounds) else {
+        let Some(picture) = sys::grab_screen(bounds) else {
             return (json!({"ok": false, "error": "the screen could not be read"}), None);
         };
         let bytes = png(&picture);
@@ -235,17 +419,19 @@ mod live {
         let hwnd = arg_int(&args, "hwnd").unwrap_or(0) as Hwnd;
         let (nx, ny, button, dbl) = (number(&args, "nx"), number(&args, "ny"), arg_int(&args, "button").unwrap_or(0), arg_bool(&args, "dblclick"));
         let out = blocking(move || {
+            if let Some(away) = sys::away() {
+                return away;
+            }
             if hwnd <= 0 {
                 return json!({"ok": false, "error": "hwnd required"});
             }
             if let Some(refused) = refuse_non_uefn(hwnd) {
                 return refused;
             }
-            win::pointer(hwnd, if dbl { "dblclick" } else { "down" }, nx, ny, button);
-            if !dbl {
-                win::pointer(hwnd, "up", nx, ny, button);
+            match sys::click(hwnd, nx, ny, button, dbl) {
+                Ok(()) => json!({"ok": true, "hwnd": hwnd, "nx": nx, "ny": ny}),
+                Err(e) => json!({"ok": false, "error": e}),
             }
-            json!({"ok": true, "hwnd": hwnd, "nx": nx, "ny": ny})
         })
         .await;
         json_answer("uefn_window_click", out, &args)
@@ -255,15 +441,19 @@ mod live {
         let hwnd = arg_int(&args, "hwnd").unwrap_or(0) as Hwnd;
         let key = arg_str(&args, "key").trim().to_string();
         let out = blocking(move || {
+            if let Some(away) = sys::away() {
+                return away;
+            }
             if hwnd <= 0 || key.is_empty() {
                 return json!({"ok": false, "error": "hwnd and key required"});
             }
             if let Some(refused) = refuse_non_uefn(hwnd) {
                 return refused;
             }
-            win::key(hwnd, &key, true);
-            win::key(hwnd, &key, false);
-            json!({"ok": true, "hwnd": hwnd, "key": key})
+            match sys::key(hwnd, &key) {
+                Ok(()) => json!({"ok": true, "hwnd": hwnd, "key": key}),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
         })
         .await;
         json_answer("uefn_window_key", out, &args)
@@ -280,7 +470,7 @@ mod live {
     async fn uefn_popups(args: Value, who: Value) -> Value {
         let conv = conv_of(&who);
         let work = async move {
-            let listed = blocking(popups::list_uefn_popups).await.unwrap_or_default();
+            let listed = blocking(sys::list_uefn_popups).await.unwrap_or_default();
             // One of UEFN's own dialogs holds the editor without disabling its main window.
             let any_blocking = listed.iter().any(|p| p["blocking"] == json!(true));
             let held = !any_blocking && command_in_window().await;
@@ -291,7 +481,7 @@ mod live {
                 }
                 let (row, conv) = (popup.clone(), conv.clone());
                 let described = blocking(move || {
-                    let (mut info, numbered) = popups::describe_uefn_popup(&row);
+                    let (mut info, numbered) = sys::describe_uefn_popup(&row);
                     if let Some(p) = numbered {
                         if let Ok(saved) = save_capture(&png(&p), "uefn_popup", &conv) {
                             info.insert("path".into(), saved["path"].clone());
@@ -324,14 +514,15 @@ mod live {
     }
 
     /// `mark_verse_skip`: the level opened past its Verse errors for these UEFN processes.
+    #[allow(clippy::disallowed_methods)] // a press runs it inside spawn_blocking
     fn mark_verse_skip() {
-        let body = json!({"at": now().1, "uefn_pids": popups::uefn_pids()});
+        let body = json!({"at": now().1, "uefn_pids": sys::uefn_pids()});
         let _ = std::fs::write(crate::app_data_dir().join("uefn_verse_skip.json"), body.to_string());
     }
 
     async fn uefn_popup_press(args: Value, _who: Value) -> Value {
         let (hwnd, n) = (arg_int(&args, "hwnd").unwrap_or(0) as Hwnd, arg_int(&args, "button").unwrap_or(0));
-        let out = blocking(move || popups::press_uefn_button(hwnd, n, mark_verse_skip)).await;
+        let out = blocking(move || sys::press_uefn_button(hwnd, n, mark_verse_skip)).await;
         json_answer("uefn_popup_press", out, &args)
     }
 
@@ -341,12 +532,12 @@ mod live {
         let (app, lone, conv) = (arg_str(&args, "app"), arg_bool(&args, "press_lone_ok"), conv_of(&who));
         let out = blocking(move || {
             let save = |p: &Picture| save_capture(&png(p), "app_popup", &conv).map(|s| s["path"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
-            let pressed = if lone { popups::press_lone_ok(&app, save) } else { Vec::new() };
+            let pressed = if lone { sys::press_lone_ok(&app, save) } else { Vec::new() };
             let mut first: Option<Picture> = None;
-            let listed: Vec<Value> = popups::list_app_popups(&app)
+            let listed: Vec<Value> = sys::list_app_popups(&app)
                 .iter()
                 .map(|p| {
-                    let (mut info, numbered) = popups::describe_app_popup(p);
+                    let (mut info, numbered) = sys::describe_app_popup(p);
                     if let Some(pic) = numbered {
                         let path = save(&pic);
                         if !path.is_empty() {
@@ -377,19 +568,19 @@ mod live {
 
     async fn ducky_app_popup_press(args: Value, _who: Value) -> Value {
         let (hwnd, n) = (arg_int(&args, "hwnd").unwrap_or(0) as Hwnd, arg_int(&args, "button").unwrap_or(0));
-        let out = blocking(move || popups::press_app_button(hwnd, n)).await;
+        let out = blocking(move || sys::press_app_button(hwnd, n)).await;
         json_answer("ducky_app_popup_press", out, &args)
     }
 
     // ------------------------------------------------------------ the rest
 
     async fn dismiss_uefn_modal(args: Value, _who: Value) -> Value {
-        let out = blocking(|| popups::dismiss_save_modal(true)).await;
+        let out = blocking(|| sys::dismiss_save_modal(true)).await;
         json_answer("dismiss_uefn_modal", out, &args)
     }
 
     async fn clipboard_get_text(args: Value, _who: Value) -> Value {
-        let out = blocking(|| json!({"ok": true, "text": win::clipboard_text()})).await;
+        let out = blocking(|| json!({"ok": true, "text": sys::clipboard_text()})).await;
         json_answer("clipboard_get_text", out, &args)
     }
 
