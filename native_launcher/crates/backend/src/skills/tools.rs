@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 
 use super::{authoring, catalog, discovery, memory, revision, selection, skill_index};
 use crate::api::file_kinds::file_name;
-use crate::api::project_paths::{documents_dir, normalize, project_slug, Known};
+use crate::api::project_paths::{documents_dir, normalize, project_slug, Known, UEFN};
 use crate::store::chat_messages::Save;
 use crate::store::projects;
 use crate::search::{indexer, query};
@@ -393,9 +393,8 @@ async fn memory_root(args: &Value) -> Result<String, String> {
 }
 
 /// `_resolve_project_root_arg` for a name or slug: the first of the person's projects
-/// (`list_panel_projects`' rows) whose path, name or slug it is.
-/// ponytail: an island's content mount (a GUID no folder is called) is not matched yet:
-/// `bridge::status::is_island_identity` is private.
+/// (`list_panel_projects`' rows) whose path, name or slug it is; else the first island that
+/// answers to it (its content mount, a GUID no folder is called).
 async fn resolve_project(given: &str, key: String) -> Result<String, String> {
     let store = store().await?;
     let fail = |e: crate::store::Error| e.0;
@@ -421,6 +420,7 @@ async fn resolve_project(given: &str, key: String) -> Result<String, String> {
         let rows: Vec<(String, String)> = paths.into_iter().map(|p| (Some(file_name(&p)).filter(|n| !n.is_empty()).unwrap_or_else(|| p.clone()), p)).collect();
         let (norm_key, low) = (normalize(&key).to_lowercase(), key.to_lowercase());
         let hit = rows.iter().find(|(name, path)| (!norm_key.is_empty() && path.to_lowercase() == norm_key) || name.trim().to_lowercase() == low || project_slug(path).to_lowercase() == low);
+        let hit = hit.or_else(|| rows.iter().find(|(_, path)| known.kind(path) == UEFN && crate::bridge::status::is_island_identity(Path::new(path), &key)));
         hit.map(|(_, path)| path.clone()).ok_or_else(|| rows.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>().join(", "))
     })
     .await

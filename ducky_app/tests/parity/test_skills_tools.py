@@ -65,6 +65,20 @@ def test_memory_of_an_unknown_project_name_is_refused(rust_store) -> None:
         assert ours["content"][0]["text"].endswith(" — see ducky_list_projects.")
 
 
+def test_memory_of_an_island_named_by_its_content_mount(tmp_path, rust_store) -> None:
+    # The fixture's Documents folder is where both backends look for islands.
+    island = tmp_path / "Documents" / "Fortnite Projects" / "Island Folder"
+    island.mkdir(parents=True)
+    mount = "MountGuid7c1a9e"
+    (island / "Island Folder.uefnproject").write_text(json.dumps({"title": "Island Title", "plugins": [{"name": mount, "bIsRoot": True}]}), encoding="utf-8")
+    saved = python_call("project_memory_save", {"project": str(island), "name": "spawn-rules", "content": "Spawns face the bridge.", "author": "tester"})
+    assert not saved["isError"], saved
+    for name, args in (("project_memory_list", {"project": f" {mount.lower()} "}), ("project_memory_get", {"project": mount, "name": "spawn-rules"})):
+        ours, theirs = _calm(_rust(rust_store, name, args), island), _calm(python_call(name, args), island)
+        assert not theirs[0], theirs
+        assert ours == theirs, name
+
+
 def test_the_skill_prompt_lists_every_pack(seeded) -> None:
     assert _rust(seeded.rust, "uefn_skill", {}) == python_call("uefn_skill", {})
 
