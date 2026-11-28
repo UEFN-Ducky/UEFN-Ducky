@@ -11,6 +11,9 @@ pub mod sidecar;
 pub mod spaces;
 pub mod store;
 pub mod team;
+pub mod tools;
+
+pub use tools::tools;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

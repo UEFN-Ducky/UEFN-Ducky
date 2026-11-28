@@ -139,7 +139,7 @@ pub fn manifest_text(manifest: &Map<String, Value>) -> String {
     out
 }
 
-fn read_manifest(dir: &Path) -> Option<Map<String, Value>> {
+pub(crate) fn read_manifest(dir: &Path) -> Option<Map<String, Value>> {
     match serde_json::from_slice(&fs::read(dir.join(PLUGIN_MANIFEST)).ok()?).ok()? {
         Value::Object(manifest) => Some(manifest),
         _ => None,

@@ -32,7 +32,7 @@ fn tree(root: &str, children: impl Fn(&str) -> Vec<String>) -> Vec<String> {
 }
 
 /// `folder_subtree_ids`: the folder and every folder nested in it; none when unknown.
-fn subtree(folders: &[Folder], folder_id: &str) -> Vec<String> {
+pub(super) fn subtree(folders: &[Folder], folder_id: &str) -> Vec<String> {
     if !folders.iter().any(|folder| folder.id == folder_id) {
         return Vec::new();
     }
