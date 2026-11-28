@@ -25,6 +25,12 @@ pub const BUSY_HINT: &str = "Listener busy — another editor command is still r
                              Call only ONE heavy editor tool per assistant message; wait for its result before the next. \
                              Never os.walk Fortnite/AppData from execute_python.";
 
+/// `uefn_modal.SAVE_LISTENER_COMMANDS`: refused while UEFN opened the level past Verse errors.
+pub const SAVE_LISTENER_COMMANDS: &[&str] = &["save_current_level", "save_all_dirty", "save_asset", "save_directory", "revision_check_in"];
+pub const SKIP_SAVE_ERROR: &str = "Not saved: UEFN opened this level past Verse errors, so its Verse devices are broken in memory \
+                                   and saving now would break them for good. Fix Verse and build it clean (workspace_compile_verse); \
+                                   Ducky then reloads the map from disk and saving works again.";
+
 const READ_COMMANDS: &[&str] = &[
     "ping", "status", "get_log", "get_editor_log", "get_all_actors", "get_selected_actors", "get_actor_properties",
     "list_assets", "get_asset_info", "get_selected_assets", "does_asset_exist", "search_assets", "get_project_info",
@@ -239,14 +245,29 @@ impl Listener {
     /// `send_command`: the command's `result`, through the editor gateway (a write waits for
     /// `chat`'s turn at the editor lease).
     pub async fn send(&self, chat: &str, command: &str, params: &Value, timeout: f64) -> Result<Value, BridgeError> {
+        self.send_as(&json!({"conv_id": chat}), command, params, timeout).await
+    }
+
+    /// [`Self::send`] for a tool's caller (`passthrough::IDENTITY_ENV` fields): a change it
+    /// makes inside an agent run is journaled for that run (`_record_editor_change`).
+    pub async fn send_as(&self, identity: &Value, command: &str, params: &Value, timeout: f64) -> Result<Value, BridgeError> {
+        let chat = identity["conv_id"].as_str().unwrap_or_default();
         let mutating = !is_read_command(command);
         if mutating {
             super::gateway::take_lease(chat, command).await.map_err(BridgeError::Failed)?;
         }
-        self.send_now(command, params, timeout).await
+        if SAVE_LISTENER_COMMANDS.contains(&command) && super::save_first::verse_skip_active().await {
+            return Err(BridgeError::Failed(SKIP_SAVE_ERROR.into()));
+        }
+        self.send_now(identity, command, params, timeout).await
     }
 
-    async fn send_now(&self, command: &str, params: &Value, timeout: f64) -> Result<Value, BridgeError> {
+    async fn send_now(&self, identity: &Value, command: &str, params: &Value, timeout: f64) -> Result<Value, BridgeError> {
+        let journal = |body: Value, ok: bool, error: String| {
+            if super::editor_record::records(identity, command) {
+                tokio::spawn(super::editor_record::record(identity.clone(), command.to_string(), params.clone(), body, ok, error));
+            }
+        };
         let ttl = cache_ttl(command);
         let key = (command.to_string(), canonical(params));
         if ttl.is_some() {
@@ -259,6 +280,7 @@ impl Listener {
         let port = self.port();
         let refused = self.lock_refusal(port, command, params).await;
         if !refused.is_empty() {
+            journal(json!({}), false, format!("refused: {refused}"));
             return Err(BridgeError::Failed(format!("UEFN command '{command}' refused: {refused}")));
         }
         let body = {
@@ -269,10 +291,12 @@ impl Listener {
         super::island_host::on_uefn_call_ok();
         if body["success"] != true {
             let error = body["error"].as_str().map(str::to_string).unwrap_or_else(|| if body["error"].is_null() { "Unknown error".into() } else { body["error"].to_string() });
-            let tb = body["traceback"].as_str().unwrap_or_default();
+            let tb = body["traceback"].as_str().unwrap_or_default().to_string();
+            journal(body, false, error.clone());
             return Err(BridgeError::Failed(format!("UEFN command '{command}' failed: {error}\n{tb}").trim().to_string()));
         }
         let result = body.get("result").cloned().unwrap_or(json!({}));
+        journal(body, true, String::new());
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if !is_read_command(command) {
             // A write drops every cached read but get_project_info (no command changes the island).

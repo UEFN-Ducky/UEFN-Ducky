@@ -1,8 +1,11 @@
 //! The UEFN listener bridge: its HTTP client ([`listener`]) and the editor lease every
 //! write takes ([`gateway`]), a Verse build's save-first step ([`save_first`]), the island
-//! watch's host ([`island_host`]) and the guard against the other PC's locks ([`island_locks`]). No panel method lives here; Epic's and the person's nested
-//! MCP servers are `crate::mcp::nested`.
+//! watch's host ([`island_host`]), the guard against the other PC's locks ([`island_locks`])
+//! and the change record of editor commands ([`editor_ops`], [`editor_record`]). No panel
+//! method lives here; Epic's and the person's nested MCP servers are `crate::mcp::nested`.
 
+pub mod editor_ops;
+pub mod editor_record;
 pub mod gateway;
 pub mod island_host;
 pub mod island_locks;
@@ -35,7 +38,9 @@ pub fn routes(api: Arc<Api>) -> Router {
         }
         let timeout = body["timeout"].as_f64().unwrap_or(listener::REQUEST_TIMEOUT_S);
         let params = body.get("params").cloned().unwrap_or(json!({}));
-        let sent = client.send(body["chat"].as_str().unwrap_or_default(), body["command"].as_str().unwrap_or_default(), &params, timeout).await;
+        // `identity`: the caller a tool would pass, whose run journals the change.
+        let identity = Some(body["identity"].clone()).filter(Value::is_object).unwrap_or_else(|| json!({"conv_id": body["chat"]}));
+        let sent = client.send_as(&identity, body["command"].as_str().unwrap_or_default(), &params, timeout).await;
         Json(match sent {
             Ok(result) => json!({"ok": true, "result": result}),
             Err(e) => json!({"ok": false, "kind": e.kind(), "error": e.message()}),
