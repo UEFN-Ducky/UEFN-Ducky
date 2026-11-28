@@ -1,6 +1,8 @@
 """Teams: the lane editor's checks refuse what Python refuses, and agent mail gets the
 same answers (sent, held back as a repeat or a burst, a reply refused or closing its
-thread). Tests taking ``account`` run signed out and signed in."""
+thread); seats, lanes and teammates' notes in the group chat match too. Tests taking
+``account`` run signed out and signed in. No provider is called: seats use a profile
+with no model of its own."""
 
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ from .parity_harness import check_same, plain
 
 _LIST = "_no_project"
 _RID = re.compile(r'"[0-9a-f]{12}"')
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 def _chat(conv_id: str, **fields: Any) -> dict:
@@ -35,9 +38,18 @@ def team(rust_store, python, account, monkeypatch):
     monkeypatch.setattr(broker, "_kick_delivery", lambda conv_id: None)
     monkeypatch.setattr(broker, "_show_in_group_chat", lambda *a: None)
 
-    tag = uuid.uuid4().hex[:6]
-    ids = {k: f"{k}-{tag}" for k in ("hub", "lead", "m1", "m2", "out")}
     store._repo()
+    return _seed(uuid.uuid4().hex[:6])
+
+
+def _seed(tag: str, *, folder: bool = False, leader: bool = True) -> dict:
+    """hub (lead, m1, m2 with lanes, and a junk row) and a chat outside it. ``folder``:
+    the hub has its group folder, as a group made in the sidebar does."""
+    ids = {k: f"{k}-{tag}" for k in ("hub", "lead", "m1", "m2", "out")}
+    folder_id = f"f-{tag}" if folder else ""
+    if folder:
+        kept = [f for f in chats.folders_get(_LIST) if f.get("id") != folder_id]
+        chats.folders_replace(_LIST, [*kept, {"id": folder_id, "name": "Team", "parent_id": "", "sort_order": 1.0, "group_hub_id": ids["hub"]}])
     roster = [
         {"member_conv_id": ids["lead"], "name": "Lead"},
         {"member_conv_id": ids["m1"], "name": "One", "write_allowed": ["Content/A/**"], "lane_set_by": "user", "lane_set_at": 5.0},
@@ -45,7 +57,7 @@ def team(rust_store, python, account, monkeypatch):
         "junk",
     ]
     for doc in (
-        _chat(ids["hub"], is_group=True, leader_conv_id=ids["lead"], group_members=roster),
+        _chat(ids["hub"], is_group=True, leader_conv_id=ids["lead"] if leader else "", group_members=roster if leader else [], folder_id=folder_id),
         _chat(ids["lead"]), _chat(ids["m1"], parent_conv_id=ids["hub"]), _chat(ids["m2"], parent_conv_id=ids["hub"]), _chat(ids["out"]),
     ):
         chats.conv_save(_LIST, dict(doc), messages=None)
@@ -142,3 +154,90 @@ def test_a_member_over_its_burst_is_held_back_and_its_lead_is_not(team, python, 
         lead_answers = [backend.call("agent_send", lead, m1, f"task {k} for {backend.name}")[1]["result"] for k in range(6)]
         assert all(a["value"]["queued_for"] == m1 for a in lead_answers), (backend.name, lead_answers)
     assert _scrub(python.call("agent_send", m1, m2, "step 9 done")) == _scrub(rust_store.call("agent_send", m1, m2, "step 9 done"))
+
+
+_WHEN = ("lane_set_at", "set_at", "updated", "ts")
+
+
+def _same_shape(answer: Any, tag: str) -> Any:
+    """An answer with this backend's ids as placeholders: its tag, then each new chat's
+    uuid in the order it first shows; and no times."""
+    text = json.dumps(plain(answer)).replace(tag, "TAG")
+    for n, found in enumerate(dict.fromkeys(_UUID.findall(text))):
+        text = text.replace(found, f"new{n}")
+
+    def strip(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: strip(v) for k, v in value.items() if k not in _WHEN}
+        if isinstance(value, list):
+            return [strip(v) for v in value]
+        return value
+
+    return strip(json.loads(text))
+
+
+def _each(python, rust_store, run) -> None:
+    """``run(backend, ids)`` on a fresh team per backend; their answers match."""
+    seen = {}
+    for backend in (python, rust_store):
+        tag = f"{uuid.uuid4().hex[:6]}{backend.name}"
+        seen[backend.name] = [_same_shape(a, tag) for a in run(backend, tag)]
+    assert seen["rust"] == seen["python"]
+
+
+def test_lanes_are_set_and_authorised_the_same(team, python, rust_store) -> None:
+    def run(backend, tag):
+        ids = _seed(tag)
+        hub, m1, m2 = ids["hub"], ids["m1"], ids["m2"]
+        return [
+            backend.call("group_set_member_lane", hub, m2, ["Content/C/**"]),
+            backend.call("group_set_member_lane", hub, m2, ["Content/A/Shop"]),  # inside m1's lane
+            backend.call("group_set_member_lane", hub, m2, ["Content/A/Shop"], True),
+            backend.call("group_set_member_lane", hub, m1, None),
+            backend.call("group_set_member_lane", hub, "ghost", []),
+            backend.call("group_set_member_lane", m1, m1, []),
+            backend.call("group_get_lanes", hub),
+            backend.call("group_lane_authorities", hub),
+            backend.call("group_lane_authorities", m1),
+        ]
+
+    _each(python, rust_store, run)
+
+
+def test_seats_are_invited_and_reused_the_same(team, python, rust_store) -> None:
+    def run(backend, tag):
+        ids = _seed(tag, folder=True, leader=False)
+        hub = ids["hub"]
+        out = [backend.call("group_invite", hub, "verse-coder")]  # the first one leads
+        first = out[0][1]["result"]["member"]["member_conv_id"]
+        out += [
+            backend.call("group_invite", hub, "verse-coder"),
+            backend.call("group_invite", hub, "level-designer", "", None, "Verse Coder"),
+            backend.call("group_invite", hub, "no-such-profile"),
+            backend.call("group_invite", hub, "level-designer", "", ["../escape"]),
+            backend.call("group_invite", hub, "level-designer", "", ["Content/L/**"]),
+            backend.call("group_invite", ids["m1"], "verse-coder"),
+            backend.call("group_seat_profile", hub, "verse-coder"),  # its idle seat
+            backend.call("group_seat_profile", hub, "verse-coder", "", None, True, "", "Search lead"),
+            backend.call("group_seat_profile", hub, "verse-coder", "", None, False, first),
+            backend.call("group_seat_profile", hub, "no-such-profile"),
+        ]
+        return out
+
+    _each(python, rust_store, run)
+
+
+def test_a_teammates_message_shows_in_their_group_chat(team, python, rust_store) -> None:
+    def run(backend, tag):
+        ids = _seed(tag)
+        hub, m1, m2, out = ids["hub"], ids["m1"], ids["m2"], ids["out"]
+        answers = [
+            backend.call("post_team_message", m1, m2, "## Done\n- **all** of `it`\n```\ncode\n```"),
+            backend.call("post_team_message", out, m1, "not a teammate"),
+            backend.call("post_team_message", m1, m2, "   "),
+            backend.call("post_team_message", m1, "gone", "hi"),
+        ]
+        note = (chats.conv_get(hub, project_id=_LIST, with_messages=True) or {}).get("messages", [])[-1]
+        return [*answers, {"content": note.get("content"), "author": note.get("author"), "side": note.get("side_chat_announce")}]
+
+    _each(python, rust_store, run)

@@ -1,9 +1,5 @@
 //! A group's roster as the team strip reads it, and Stop team
 //! (`panel_chats/groups.py::group_members`, `group_stop` and `team_keeper.stop_team`).
-//!
-//! ponytail: `group_invite`, `group_seat_profile` and `post_team_message` stay on Python:
-//! they need ducky profiles, model resolution, new chats and group-chat notes, none of
-//! which answer in this process yet.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -96,12 +92,12 @@ fn filed_with_group(conv: &Value, group_id: &str, chats: &[Value]) -> bool {
 }
 
 /// `group_members`: the roster, each row with what is seen of it now (running or idle,
-/// its role, the plan step it holds). Nothing is saved.
-/// ponytail: Python first files the roster back with its folder (`_rehome_group_roster`,
-/// `sync_group_members_from_folder`); that is the sidebar's (`api/chats/layout.rs`), so
-/// this reads the roster as stored.
+/// its role, the plan step it holds), after the roster is filed back with its folder
+/// (`_rehome_group_roster`, `sync_group_members_from_folder`).
 pub async fn group_members(api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    let Some(group) = chat(&api, &text(args.get("group_id"))).await else { return Ok(json!({"ok": false, "error": "Conversation not found", "members": []})) };
+    let gid = text(args.get("group_id"));
+    crate::api::chats::for_teams::sync_group_members(&api, &gid).await?;
+    let Some(group) = chat(&api, &gid).await else { return Ok(json!({"ok": false, "error": "Conversation not found", "members": []})) };
     let roots = crate::api::project_files::lane_roots(&api).await?;
     let rows = if is_group(&group) { members(&group, &roots) } else { Vec::new() };
     let chats = all_chats(&api).await;

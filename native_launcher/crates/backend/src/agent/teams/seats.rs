@@ -1,0 +1,530 @@
+//! Seats in a group: a ducky invited or reused (`group_invite`, `group_seat_profile`), a
+//! member's write lane (`group_set_member_lane`, `group_lane_authorities`), and a message
+//! between teammates shown in their group chats (`post_team_message`)
+//! (`panel_chats/groups.py`, `group_orchestrator.py`, `favorite_models.py`).
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{env, group, members, refused, text, Fields};
+use crate::agent::plans::team::chat;
+use crate::agent::providers::models::{self, Catalog, Choice, Refusal, Resolved};
+use crate::agent::turn::state::RUNS;
+use crate::api::chats::for_teams as chats;
+use crate::api::Api;
+use crate::files::lanes;
+use crate::store::chat_messages::Save;
+use crate::store::pyjson::{float, pystr, repr, truthy};
+
+/// One roster edit at a time (`_conversation_lock(group_id)`).
+/// ponytail: one lock for every group, and the sidebar's own roster saves do not take
+/// it; a lock per group if seating ever waits on it.
+static ROSTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn field(v: &Value, name: &str) -> String {
+    text(v.get(name)).trim().to_string()
+}
+
+fn or(value: String, fallback: &str) -> String {
+    if value.is_empty() { fallback.to_string() } else { value }
+}
+
+/// `notify_chats_changed(group.id, group.title, group.folder_id, open_tab=False)`.
+fn changed(group: &Value) -> Value {
+    json!({"type": "chats_changed", "conv_id": group["id"], "title": group["title"], "folder_id": group["folder_id"], "open": false})
+}
+
+fn rows_of(rows: &[Value]) -> Vec<Fields> {
+    rows.iter().filter_map(Value::as_object).cloned().collect()
+}
+
+/// `save_group_roster`: each member's lane from the newer of `rows` and the stored roster
+/// (`setting`: the members whose lane this save sets), every row normalised.
+async fn save_roster(api: &Api, group: &mut Value, rows: Vec<Value>, setting: &[&str]) -> Result<Vec<Value>, String> {
+    let gid = pystr(&group["id"]);
+    let stored = chat(api, &gid).await.and_then(|g| g["group_members"].as_array().cloned()).unwrap_or_default();
+    let roots = crate::api::project_files::lane_roots(api).await?;
+    let rows = lanes::keep_stored_lanes(&rows, &stored, setting);
+    let rows: Vec<Value> = rows.iter().enumerate().map(|(i, row)| if row.is_object() { chats::member(row, i, &roots) } else { row.clone() }).collect();
+    group["group_members"] = json!(rows);
+    group["updated"] = json!(crate::store::now());
+    let repo = api.repos.chats().await.map_err(|e| e.to_string())?;
+    let who = api.repos.who().await.map_err(|e| e.to_string())?;
+    let project_id = repo.conv_project_id(who.id.clone(), gid).await.map_err(|e| e.to_string())?.unwrap_or_else(|| "_no_project".into());
+    let doc = group.as_object().cloned().unwrap_or_default();
+    let save = Save { project_id, doc, messages: None, dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
+    repo.conv_save(who, save).await.map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+// --------------------------------------------------------------------------- lanes
+
+/// `group_set_member_lane`: set (or clear with None) a member's lane; overlaps with
+/// teammates are refused unless `force`.
+pub async fn group_set_member_lane(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let set_by = or(text(args.get("set_by")), "user");
+    let lane = args.get("write_allowed").unwrap_or(&Value::Null);
+    set_lane(&api, &text(args.get("group_id")), text(args.get("member_conv_id")).trim(), lane, &set_by, args.get("force").is_some_and(truthy)).await
+}
+
+async fn set_lane(api: &Api, group_id: &str, mid: &str, lane: &Value, set_by: &str, force: bool) -> Result<Value, String> {
+    let (mut g, saved, warnings) = {
+        let _one = ROSTER.lock().await;
+        let Some(mut g) = group(api, group_id).await else { return Ok(refused("Not a group chat".into())) };
+        let env = env(api).await?;
+        let (rows, warnings) = match lanes::set_member_lane(&env, &members(&g, &env.roots), mid, lane, set_by, crate::store::now(), force) {
+            Ok(done) => done,
+            Err(err) => return Ok(refused(err)),
+        };
+        let saved = save_roster(api, &mut g, rows.into_iter().map(Value::Object).collect(), &[mid]).await?;
+        (g, saved, warnings)
+    };
+    let now_lane = saved.iter().find(|m| m["member_conv_id"] == mid).map_or(Value::Null, |m| m["write_allowed"].clone());
+    g["group_members"] = json!(saved);
+    api.publish(vec![changed(&g), json!({"type": "lane_changed", "group_id": g["id"], "member_conv_id": mid, "write_allowed": now_lane})]);
+    let view = lanes::lane_set_view(&pystr(&g["id"]), &rows_of(&saved));
+    Ok(json!({"ok": true, "group_members": saved, "warnings": warnings, "lanes": view}))
+}
+
+/// `group_lane_authorities`: the group's leader, then the leader of each group it is in.
+/// ponytail: climbs group folders only (`hub_chain`); Python also climbs through a plain
+/// folder between two groups. Walk the folders here if teams are ever filed that way.
+pub async fn group_lane_authorities(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let gid = text(args.get("group_id")).trim().to_string();
+    let Some(g) = group(&api, &gid).await else { return Ok(json!([])) };
+    let mut leaders = vec![field(&g, "leader_conv_id")];
+    for (hub, ..) in chats::hub_chain(&api, &gid).await?.into_iter().skip(1) {
+        if let Some(outer) = group(&api, &hub).await {
+            leaders.push(field(&outer, "leader_conv_id"));
+        }
+    }
+    leaders.retain(|id| !id.is_empty());
+    Ok(json!(leaders))
+}
+
+// --------------------------------------------------------------------------- models
+
+/// What the plugin host knows of the coding agents and gateways (its `model_catalog` op),
+/// with each gateway's `billing` option.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Live {
+    #[serde(flatten)]
+    catalog: Catalog,
+    billing: BTreeMap<String, String>,
+}
+
+/// ponytail: until the plugin host answers `model_catalog`, nothing is known: a profile
+/// with no model gets a chat with none, a named model is refused as unknown.
+async fn live() -> Live {
+    let Some(pool) = crate::plugins::pool() else { return Live::default() };
+    let answers = pool.broadcast("model_catalog", json!({}), Duration::from_secs(5)).await;
+    answers.into_iter().flatten().find_map(|answer| serde_json::from_value(answer).ok()).unwrap_or_default()
+}
+
+/// `billing_kind`: "subscription", "local", "account", "api_key" or "" (no provider).
+/// ponytail: a gateway with no `billing` option counts its local names only (Python also
+/// asks the model list whether one model is local), so a doubt refuses an agent, never pays.
+fn billing_kind(live: &Live, agent: &str, provider: &str) -> String {
+    let agent = agent.trim().to_lowercase();
+    if !agent.is_empty() && agent != "ducky" {
+        return "subscription".into();
+    }
+    let provider = provider.trim().to_lowercase();
+    if provider.is_empty() {
+        return String::new();
+    }
+    match live.billing.get(&provider).filter(|kind| !kind.is_empty()) {
+        Some(kind) => kind.clone(),
+        None if ["ollama", "lmstudio", "llamacpp"].contains(&provider.as_str()) => "local".into(),
+        None => "api_key".into(),
+    }
+}
+
+/// `chat_api_provider`: the provider whose key this chat bills per token, or "".
+fn chat_api_provider(live: &Live, conv: Option<&Value>) -> String {
+    let Some(conv) = conv else { return String::new() };
+    let provider = field(conv, "provider").to_lowercase();
+    let agent = or(text(conv.get("coding_agent")), "ducky");
+    if provider.is_empty() || billing_kind(live, &agent, &provider) != "api_key" { String::new() } else { provider }
+}
+
+/// Settings → LLMs: the API keys the person opened to agents.
+fn agent_keys(settings: &crate::api::settings::Loaded) -> Vec<String> {
+    settings.get("agent_api_keys").as_array().into_iter().flatten().map(|p| pystr(p).trim().to_lowercase()).collect()
+}
+
+/// `like_lead`: a bare model name tied to the lead's own agent or gateway when that one has it.
+/// ponytail: a gateway with no model list yet keeps the bare name (Python guesses the
+/// provider from the name).
+fn like_lead(live: &Live, model: &str, lead: Option<&Value>) -> String {
+    let wanted = model.trim().to_string();
+    let Some(lead) = lead.filter(|_| !wanted.is_empty() && !wanted.contains(':')) else { return wanted };
+    let agent = field(lead, "coding_agent").to_lowercase().replace('-', "_");
+    let provider = field(lead, "provider").to_lowercase();
+    let backend = if !agent.is_empty() && agent != "ducky" { agent.clone() } else { provider.clone() };
+    if backend.is_empty() {
+        return wanted;
+    }
+    let tied = format!("{backend}:{wanted}");
+    let has = if wanted == field(lead, "model") {
+        true
+    } else if backend == agent {
+        live.catalog.agents.get(&backend).is_some_and(|info| info.models.contains(&wanted))
+    } else {
+        live.catalog.api_models.get(&provider).is_some_and(|ids| ids.contains(&wanted))
+    };
+    if has { tied } else { wanted }
+}
+
+/// `_leader_agent_ok`: a seat refused on the coding agent its leader runs now is fine.
+/// ponytail: the agent's model aliases (`normalize_model`) are not applied here.
+fn leader_agent_ok(live: &Live, err: &Refusal, leader: &Value) -> Option<Choice> {
+    let (backend, model) = err.requested.trim().split_once(':')?;
+    let (backend, model) = (backend.trim().to_lowercase().replace('-', "_"), model.trim());
+    if model.is_empty() || model.eq_ignore_ascii_case("default") || !live.catalog.coding_agents.contains(&backend) {
+        return None;
+    }
+    if backend != field(leader, "coding_agent").to_lowercase().replace('-', "_") {
+        return None;
+    }
+    if !err.message.starts_with("Coding agent") && model != field(leader, "model") {
+        return None;
+    }
+    Some(Choice { coding_agent: backend.clone(), model: model.into(), provider: String::new(), selection: format!("{backend}:{model}") })
+}
+
+/// `refuse_paid_api_for_agent`: an agent never seats a chat on a per-token API key the
+/// person has not opened to agents; the key the lead itself runs on is fine.
+fn refuse_paid(live: &Live, result: Resolved, allowed: &[String], lead_provider: &str) -> Resolved {
+    let Ok(c) = &result else { return result };
+    if c.coding_agent != "ducky" || c.model.is_empty() || billing_kind(live, "ducky", &c.provider) != "api_key" {
+        return result;
+    }
+    let provider = c.provider.trim().to_lowercase();
+    if allowed.contains(&provider) || (!lead_provider.is_empty() && provider == lead_provider.trim().to_lowercase()) {
+        return result;
+    }
+    let signed_in = |(id, info): &(&String, &models::AgentModels)| live.catalog.coding_agents.contains(*id) && info.logged_in != Some(false) && info.models.contains(&c.model);
+    let hint = match live.catalog.agents.iter().find(signed_in) {
+        Some((id, _)) => format!(" Use {id}:{}, which runs on that subscription.", c.model),
+        None => " Tell the person and let them choose; do not seat it on a model or program they did not ask for.".into(),
+    };
+    let message = format!(
+        "{} bills the person's {} API key per token, and agents may not start chats on it.{hint} Only the person can allow agents to use this key, in Settings → LLMs.",
+        c.selection, c.provider
+    );
+    Err(Refusal { code: "api_key_blocked", message, requested: c.selection.clone(), from_default: false })
+}
+
+/// `_agent_api_key_refusal`: why an agent may not run work in this chat ("" = it may).
+async fn agent_key_refusal(api: &Api, live: &Live, conv_id: &str, allowed: &[String], lead_provider: &str) -> String {
+    let Some(conv) = chat(api, conv_id).await else { return String::new() };
+    let provider = text(conv.get("provider"));
+    if billing_kind(live, &or(text(conv.get("coding_agent")), "ducky"), &provider) != "api_key" {
+        return String::new();
+    }
+    let key = provider.trim().to_lowercase();
+    if allowed.contains(&key) || (!lead_provider.is_empty() && key == lead_provider) {
+        return String::new();
+    }
+    format!(
+        "Chat {} runs on the person's {provider} API key (billed per token); agents may not use it. Tell the person: they can switch that chat's model or allow agents to use this key in Settings → LLMs. Do not seat a model or program they did not ask for.",
+        repr(&conv["title"])
+    )
+}
+
+// --------------------------------------------------------------------------- seats
+
+/// `_copy_name`: the next free copy name for a profile already seated, "Verse Coder 2".
+fn copy_name(profile: &Value, rows: &[Fields]) -> String {
+    let base = or(field(profile, "name"), "Ducky");
+    let taken: HashSet<String> = rows.iter().flat_map(|m| ["name", "ducky_name"].map(|key| text(m.get(key)).trim().to_string())).collect();
+    (2..).map(|n| format!("{base} {n}")).find(|name| !taken.contains(name)).unwrap_or(base)
+}
+
+/// The seat's own name: `name`, else `ducky_name`.
+fn seat_name(m: &Fields) -> String {
+    let name = m.get("name").filter(|v| truthy(v)).or_else(|| m.get("ducky_name"));
+    text(name).trim().to_string()
+}
+
+/// `_group_folder_id`: the group's own folder, else the folder its chat is in.
+async fn group_folder(api: &Api, group: &Value) -> Result<String, String> {
+    let gid = pystr(&group["id"]);
+    let repo = api.repos.chats().await.map_err(|e| e.to_string())?;
+    let who = api.repos.who().await.map_err(|e| e.to_string())?;
+    let folders = repo.folders_get(who, "_no_project".into()).await.map_err(|e| e.to_string())?;
+    let own = folders.iter().find(|f| field(f, "group_hub_id") == gid).map(|f| field(f, "id"));
+    Ok(own.filter(|id| !id.is_empty()).unwrap_or_else(|| field(group, "folder_id")))
+}
+
+/// `group_invite`: a new member chat from a ducky profile, added to the group.
+pub async fn group_invite(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let lane = args.get("write_allowed").filter(|v| !v.is_null());
+    let for_agent = args.get("for_agent").is_some_and(truthy);
+    invite(&api, &text(args.get("group_id")), &text(args.get("profile_id")), &text(args.get("model")), lane, &text(args.get("name")), for_agent).await
+}
+
+async fn invite(api: &Arc<Api>, group_id: &str, profile_id: &str, model: &str, lane: Option<&Value>, name: &str, for_agent: bool) -> Result<Value, String> {
+    let Some(mut g) = group(api, group_id).await else { return Ok(refused("Not a group chat".into())) };
+    if let Some(lane) = lane {
+        // The lane first: a refused lane used to leave the new member's chat behind.
+        let ask = Fields::from_iter([("group_id".to_string(), json!(group_id)), ("member_conv_id".into(), json!("__new_member__")), ("write_allowed".into(), lane.clone())]);
+        let check = super::group_check_lane(api.clone(), ask).await?;
+        if check["ok"] != true {
+            let errors: Vec<String> = check["errors"].as_array().into_iter().flatten().map(pystr).collect();
+            return Ok(refused(if errors.is_empty() { "lane refused".into() } else { errors.join("; ") }));
+        }
+    }
+    let Some(profile) = chats::agent_profile(api, profile_id).await? else { return Ok(refused(format!("Unknown ducky profile: {profile_id}"))) };
+    let roots = chats::lane_roots(api).await?;
+    let existing = members(&g, &roots);
+    let pid = or(field(&profile, "id"), profile_id.trim());
+    let mut name = name.trim().to_string();
+    if !name.is_empty() && existing.iter().any(|m| [text(m.get("name")), text(m.get("ducky_name"))].iter().any(|n| n.trim() == name)) {
+        return Ok(refused(format!("A member of this group is already called {}", repr(&json!(name)))));
+    }
+    // A copy name is how a profile gets a second seat; only an agent asks for one.
+    if name.is_empty() && existing.iter().any(|m| text(m.get("profile_id")) == pid) {
+        if !for_agent {
+            return Ok(refused("That ducky is already in this group".into()));
+        }
+        name = copy_name(&profile, &existing);
+    }
+    let settings = crate::api::settings::load(api).await?;
+    let leader_id = field(&g, "leader_conv_id");
+    let leader = if leader_id.is_empty() { None } else { chat(api, &leader_id).await };
+    let live = live().await;
+    let wanted = if for_agent { like_lead(&live, model, leader.as_ref()) } else { model.trim().to_string() };
+    let favorites = if wanted.is_empty() { profile["favorite_models"].clone() } else { json!([wanted]) };
+    let mut result = models::allow_create_without_model(models::resolve_model_strict(&live.catalog, &favorites, text(Some(settings.get("default_model"))).trim()));
+    if let (Err(err), Some(leader)) = (&result, &leader) {
+        if let Some(ok) = leader_agent_ok(&live, err, leader) {
+            result = Ok(ok);
+        }
+    }
+    if for_agent {
+        result = refuse_paid(&live, result, &agent_keys(&settings), &chat_api_provider(&live, leader.as_ref()));
+    }
+    let choice = match result {
+        Ok(choice) => choice,
+        Err(refusal) => return Ok(refused(refusal.message)),
+    };
+    // ponytail: a normalised profile always has a name, so the style label never names a seat.
+    let ducky_name = or(name, &field(&profile, "name"));
+    let folder_id = group_folder(api, &g).await?;
+    if folder_id.is_empty() {
+        return Ok(refused("Group has no folder".into()));
+    }
+    let mut new = Fields::from_iter([
+        ("folder_id".to_string(), json!(folder_id)),
+        ("title".into(), json!(ducky_name)),
+        ("parent_conv_id".into(), json!(group_id)),
+        ("ducky_style".into(), profile["ducky_style"].clone()),
+        ("ducky_name".into(), json!(ducky_name)),
+        ("profile_id".into(), json!(pid)),
+        ("ducky_personality".into(), json!(text(profile.get("ducky_personality")))),
+        ("tts_voice".into(), json!(field(&profile, "tts_voice"))),
+        ("tts_speed".into(), json!(float(&profile["tts_speed"]).unwrap_or(0.0))),
+        ("model".into(), json!(choice.model)),
+        ("provider".into(), json!(choice.provider)),
+        ("coding_agent".into(), json!(choice.coding_agent)),
+    ]);
+    if profile["disabled_packs"].is_array() {
+        new.insert("disabled_packs".into(), profile["disabled_packs"].clone());
+    }
+    if profile["enabled_subskills"].is_object() {
+        new.insert("enabled_subskills".into(), profile["enabled_subskills"].clone());
+    }
+    let member = Value::Object(chats::create_conversation(api, &new).await?);
+    let mid = pystr(&member["id"]);
+    chats::adopt_group_project(api, &mid, group_id).await?;
+    let number = |v: &Value| if truthy(v) { float(v).unwrap_or(0.0) } else { 0.0 };
+    let speed = if truthy(&member["tts_speed"]) { number(&member["tts_speed"]) } else { number(&profile["tts_speed"]) };
+    let raw = json!({
+        "member_conv_id": mid, "profile_id": pid, "name": ducky_name, "ducky_name": ducky_name,
+        "ducky_style": member["ducky_style"], "model": if choice.model.is_empty() { String::new() } else { choice.selection.clone() },
+        "coding_agent": choice.coding_agent, "tts_voice": or(field(&member, "tts_voice"), &field(&profile, "tts_voice")), "tts_speed": speed,
+    });
+    let mut row = chats::member(&raw, existing.len(), &roots);
+    let mut saved = {
+        let _one = ROSTER.lock().await;
+        // The first member leads a group with no leader yet.
+        if leader_id.is_empty() {
+            g["leader_conv_id"] = json!(mid);
+        }
+        let mut rows: Vec<Value> = existing.into_iter().map(Value::Object).collect();
+        rows.push(row.clone());
+        save_roster(api, &mut g, rows, &[]).await?
+    };
+    if let Some(lane) = lane {
+        let laned = set_lane(api, group_id, &mid, lane, "user", false).await?;
+        if laned["ok"] != true {
+            return Ok(json!({"ok": false, "error": laned["error"], "member": row}));
+        }
+        saved = laned["group_members"].as_array().cloned().unwrap_or_default();
+        row = saved.iter().find(|m| m["member_conv_id"] == *mid).cloned().unwrap_or(row);
+    }
+    // The sidebar only: telling the member's id would open its tab.
+    api.publish(vec![changed(&g)]);
+    Ok(json!({"ok": true, "member": row, "group_members": saved, "leader_conv_id": field(&g, "leader_conv_id")}))
+}
+
+/// `group_seat_profile`: seat a ducky, reusing its idle seat first. `name` names the seat
+/// by role; a busy copy without one gets the next copy name.
+pub async fn group_seat_profile(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let (gid, profile_id) = (text(args.get("group_id")), text(args.get("profile_id")));
+    let Some(g) = group(&api, &gid).await else { return Ok(refused("Not a group chat".into())) };
+    let Some(profile) = chats::agent_profile(&api, &profile_id).await? else { return Ok(refused(format!("Unknown ducky profile: {profile_id}"))) };
+    let pid = or(field(&profile, "id"), profile_id.trim());
+    let rows = members(&g, &chats::lane_roots(&api).await?);
+    let (wanted, exclude) = (text(args.get("name")).trim().to_string(), text(args.get("exclude_conv_id")));
+    let for_agent = args.get("for_agent").is_some_and(truthy);
+    let same: Vec<&Fields> = rows.iter().filter(|m| text(m.get("profile_id")) == pid && !m.get("is_group").is_some_and(truthy)).filter(|m| wanted.is_empty() || seat_name(m) == wanted).collect();
+    for m in &same {
+        let cid = text(m.get("member_conv_id")).trim().to_string();
+        // Never the asking chat itself.
+        if cid.is_empty() || cid == exclude || chat(&api, &cid).await.is_none() {
+            continue;
+        }
+        // A finished turn stays alive a moment after its reply.
+        if RUNS.is_running(&cid) {
+            RUNS.wait_for_idle(&cid, Duration::from_secs(3)).await;
+        }
+        if RUNS.is_running(&cid) {
+            continue;
+        }
+        if for_agent {
+            let (live, settings) = (live().await, crate::api::settings::load(&api).await?);
+            let leader = chat(&api, &field(&g, "leader_conv_id")).await;
+            let blocked = agent_key_refusal(&api, &live, &cid, &agent_keys(&settings), &chat_api_provider(&live, leader.as_ref())).await;
+            if !blocked.is_empty() {
+                return Ok(refused(blocked));
+            }
+        }
+        return Ok(json!({"ok": true, "member": m, "reused": true, "group_members": rows, "leader_conv_id": field(&g, "leader_conv_id")}));
+    }
+    let copy = if !wanted.is_empty() { wanted } else if same.is_empty() { String::new() } else { copy_name(&profile, &rows) };
+    let lane = args.get("write_allowed").filter(|v| !v.is_null());
+    let mut seated = invite(&api, &gid, &pid, &text(args.get("model")), lane, &copy, for_agent).await?;
+    if seated["ok"] == true {
+        seated["reused"] = json!(false);
+    }
+    Ok(seated)
+}
+
+// --------------------------------------------------------------------------- team notes
+
+/// `post_team_message` (the panel call): `{ok, posted}`.
+pub async fn post_team_message(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let posted = post(&api, &text(args.get("sender_id")), &text(args.get("receiver_id")), &text(args.get("body"))).await?;
+    Ok(json!({"ok": true, "posted": posted}))
+}
+
+/// A message one member sends another, shown at once in every group chat they share.
+pub(super) async fn post(api: &Api, sender_id: &str, receiver_id: &str, body: &str) -> Result<bool, String> {
+    let (Some(sender), Some(receiver)) = (chat(api, sender_id).await, chat(api, receiver_id).await) else { return Ok(false) };
+    let body = body.trim();
+    let (sender_hub, receiver_hub) = (field(&sender, "parent_conv_id"), field(&receiver, "parent_conv_id"));
+    if body.is_empty() || sender_hub.is_empty() || receiver_hub.is_empty() {
+        return Ok(false);
+    }
+    let theirs: HashSet<String> = chats::hub_chain(api, &receiver_hub).await?.into_iter().map(|hub| hub.0).collect();
+    let shared: Vec<chats::Hub> = chats::hub_chain(api, &sender_hub).await?.into_iter().filter(|hub| theirs.contains(&hub.0)).collect();
+    if shared.is_empty() {
+        return Ok(false);
+    }
+    let named = |conv: &Value, fallback: &str| or(text(conv.get("ducky_name").filter(|v| truthy(v)).or_else(|| conv.get("title"))), fallback);
+    let row = match chat(api, &sender_hub).await {
+        Some(hub) => members(&hub, &chats::lane_roots(api).await?).into_iter().find(|m| text(m.get("member_conv_id")) == sender_id),
+        None => None,
+    };
+    let mut speaker = row.map_or_else(|| json!({"member_conv_id": sender_id, "name": named(&sender, "Ducky")}), Value::Object);
+    if !speaker.get("tts_voice").is_some_and(truthy) {
+        speaker["tts_voice"] = json!(text(sender.get("tts_voice")));
+    }
+    let note = format!("*To {}:* {}", named(&receiver, "a teammate"), chats::note_preview(body, 600));
+    for (hub_id, path, ids) in shared {
+        if group(api, &hub_id).await.is_none() {
+            continue;
+        }
+        let mut from = speaker.clone();
+        from["group_path"] = json!(path);
+        from["group_id_path"] = json!(ids);
+        chats::append_group_assistant(api, &hub_id, &note, &from, true).await?;
+        api.publish(vec![json!({"type": "assistant_done", "conv_id": hub_id, "author": chats::author_payload(&from), "text": note, "note": true})]);
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(values: &[Value]) -> Vec<Fields> {
+        rows_of(values)
+    }
+
+    #[test]
+    fn a_copy_skips_every_taken_name() {
+        let taken = rows(&[json!({"name": "Coder"}), json!({"name": "x", "ducky_name": "Coder 2"}), json!({"name": "Coder 3"})]);
+        assert_eq!(copy_name(&json!({"name": " Coder "}), &taken), "Coder 4");
+        assert_eq!(copy_name(&json!({}), &[]), "Ducky 2");
+    }
+
+    fn live() -> Live {
+        serde_json::from_value(json!({
+            "coding_agents": ["claude_code", "codex"], "api_backends": ["openai", "ollama"],
+            "agents": {"claude_code": {"models": ["opus"], "logged_in": true}, "codex": {"models": ["gpt"], "logged_in": false}},
+            "api_models": {"openai": ["gpt"]}, "billing": {"duckycloud": "account"},
+        }))
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn billing_and_the_paid_key_gate() {
+        let live = live();
+        assert_eq!(billing_kind(&live, "claude_code", "openai"), "subscription");
+        assert_eq!(billing_kind(&live, "ducky", " Ollama "), "local");
+        assert_eq!(billing_kind(&live, "", "duckycloud"), "account");
+        assert_eq!(billing_kind(&live, "ducky", "openai"), "api_key");
+        assert_eq!(billing_kind(&live, "ducky", ""), "");
+        let paid = || Ok(Choice { coding_agent: "ducky".into(), model: "gpt".into(), provider: "openai".into(), selection: "openai:gpt".into() });
+        let refusal = refuse_paid(&live, paid(), &[], "").unwrap_err();
+        assert_eq!(refusal.code, "api_key_blocked");
+        assert!(refusal.message.contains("Tell the person"), "codex is signed out: {}", refusal.message);
+        assert!(refuse_paid(&live, paid(), &["openai".into()], "").is_ok());
+        assert!(refuse_paid(&live, paid(), &[], "OpenAI").is_ok());
+        assert_eq!(chat_api_provider(&live, Some(&json!({"provider": "OpenAI"}))), "openai");
+        assert_eq!(chat_api_provider(&live, Some(&json!({"provider": "openai", "coding_agent": "codex"}))), "");
+    }
+
+    #[test]
+    fn a_bare_model_follows_the_lead() {
+        let live = live();
+        let lead = json!({"coding_agent": "claude-code", "model": "sonnet"});
+        assert_eq!(like_lead(&live, " opus ", Some(&lead)), "claude_code:opus");
+        assert_eq!(like_lead(&live, "sonnet", Some(&lead)), "claude_code:sonnet");
+        assert_eq!(like_lead(&live, "gpt", Some(&lead)), "gpt");
+        assert_eq!(like_lead(&live, "gpt", Some(&json!({"coding_agent": "ducky", "provider": "openai"}))), "openai:gpt");
+        assert_eq!(like_lead(&live, "x:gpt", Some(&lead)), "x:gpt");
+        assert_eq!(like_lead(&live, "gpt", None), "gpt");
+    }
+
+    #[test]
+    fn the_leaders_own_agent_is_trusted() {
+        let live = live();
+        let leader = json!({"coding_agent": "claude_code", "model": "opus"});
+        let err = |requested: &str, message: &str| Refusal { code: "x", message: message.into(), requested: requested.into(), from_default: false };
+        assert_eq!(leader_agent_ok(&live, &err("claude-code:opus", "Model gone"), &leader).map(|c| c.selection), Some("claude_code:opus".into()));
+        assert!(leader_agent_ok(&live, &err("claude_code:haiku", "Coding agent claude_code is unavailable"), &leader).is_some());
+        assert!(leader_agent_ok(&live, &err("claude_code:haiku", "Model gone"), &leader).is_none());
+        assert!(leader_agent_ok(&live, &err("codex:opus", "Coding agent"), &leader).is_none());
+        assert!(leader_agent_ok(&live, &err("opus", "Coding agent"), &leader).is_none());
+    }
+}

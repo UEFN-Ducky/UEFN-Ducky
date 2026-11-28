@@ -7,6 +7,7 @@
 pub mod broker;
 pub mod groups;
 pub mod orchestrator;
+pub mod seats;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use crate::files::lanes::{self, Env};
 use crate::store::pyjson::{pystr, truthy};
 use broker::Send;
 use groups::{group_members, group_stop};
+use seats::{group_invite, group_lane_authorities, group_seat_profile, group_set_member_lane, post_team_message};
 
 type Fields = Map<String, Value>;
 
@@ -31,6 +33,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
     }
     table! {
         agent_send, agent_broker_call, group_check_lane, group_get_lanes, group_members, group_stop,
+        group_invite, group_seat_profile, group_set_member_lane, group_lane_authorities, post_team_message,
     }
 }
 
@@ -52,7 +55,11 @@ fn refused(err: String) -> Value {
 async fn send(api: &Api, sender: &str, receiver: &str, body: &str, expect_reply: bool, response_id: &str) -> Result<Value, String> {
     let teams = orchestrator::load(api).await;
     let msg = Send { sender, receiver, body, expect_reply, response_id, id: "" };
-    broker::shared(api).await?.send(&teams, msg, crate::store::now()).await
+    let answer = broker::shared(api).await?.send(&teams, msg, crate::store::now()).await?;
+    // `_show_in_group_chat`: the team talks where the person reads; a failed note never
+    // fails the send.
+    let _ = seats::post(api, sender, receiver, body).await;
+    Ok(answer)
 }
 
 /// `agent_send`: the broker's answer, or why it was refused.
