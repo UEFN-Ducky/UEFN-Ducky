@@ -4,12 +4,14 @@
 //!
 //! ponytail: only the check is here. Getting a found version ready (the download),
 //! switching to it and the timer that does both are still the Python backend's. Until
-//! they move: no state here leaves `idle`, what a window reports about being in use is
-//! not kept (only the switch reads it), and a copy past its start grace says its
+//! they move: no state here leaves `idle`, and a copy past its start grace says its
 //! background updater is not running, which offers Setup, as Python does for a copy
-//! whose updater never started.
+//! whose updater never started. What a window reports is kept, with the schedule and the
+//! idle rules the switch reads ([`swap`]).
 
 pub mod network;
+#[path = "update_swap.rs"]
+pub mod swap;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -84,7 +86,8 @@ pub async fn get_auto_update_status(_api: Arc<Api>, _args: Fields) -> Result<Val
 }
 
 /// `report_update_ui`: a window's word on whether Ducky is in use.
-pub async fn report_update_ui(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+pub async fn report_update_ui(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    swap::report(args.get("state").and_then(Value::as_object).unwrap_or(&Map::new()), now());
     Ok(Value::Null)
 }
 
