@@ -67,8 +67,26 @@ mod win {
         found
     }
 
-    /// `_pid_is_uefn`. ponytail: no 60 s pid cache; one OpenProcess per visible window.
+    /// `_pid_is_uefn`, each answer kept 60 s (`_PID_CACHE_TTL_SEC`).
+    /// ponytail: the cache never drops old pids; a few bytes per process seen.
     fn pid_is_uefn(pid: u32) -> bool {
+        use std::collections::HashMap;
+        use std::sync::{LazyLock, Mutex};
+        use std::time::{Duration, Instant};
+        static CACHE: LazyLock<Mutex<HashMap<u32, (bool, Instant)>>> = LazyLock::new(Default::default);
+        if let Some((hit, at)) = CACHE.lock().ok().and_then(|cache| cache.get(&pid).copied()) {
+            if at.elapsed() < Duration::from_secs(60) {
+                return hit;
+            }
+        }
+        let found = look_up_pid(pid);
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.insert(pid, (found, Instant::now()));
+        }
+        found
+    }
+
+    fn look_up_pid(pid: u32) -> bool {
         let mut buf = vec![0u16; 32768];
         let mut size = buf.len() as u32;
         // SAFETY: a handle we close, and a buffer of `size` u16s.
