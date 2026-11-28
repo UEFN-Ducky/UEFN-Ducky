@@ -100,14 +100,13 @@ async fn table() -> crate::proc::Table {
 
 /// Whether `close_chat_terminals` closes a terminal (Python's rule): one waiting on an Allow
 /// card stays; `force` closes the rest; otherwise one whose background command still runs
-/// stays, and so does one running a command that printed in the last minute.
-/// ponytail: a background command is anything under a shell that ran one; Python also skips
-/// processes that were there before and PowerShell's in-shell jobs (no such tracking here).
-pub fn closes_for_team(asked: bool, force: bool, ran_background: bool, children: bool, busy: bool, quiet: f64) -> bool {
+/// stays (`background`, `Session::background_alive`; `None`, it could not be told, stays
+/// too), and so does one running a command that printed in the last minute.
+pub fn closes_for_team(asked: bool, force: bool, background: Option<bool>, children: bool, busy: bool, quiet: f64) -> bool {
     if asked {
         return false;
     }
-    force || !((ran_background && children) || (quiet < AGENT_IDLE_CLOSE_S && (busy || children)))
+    force || (background == Some(false) && !(quiet < AGENT_IDLE_CLOSE_S && (busy || children)))
 }
 
 impl Manager {
@@ -539,7 +538,7 @@ impl Manager {
         let mut closed = Vec::new();
         for session in mine {
             let children = session.is_alive() && running_under(&procs, session.pid);
-            let closes = closes_for_team(asked.contains(&session.id), force, session.ran_background(), children, session.is_busy(), at - session.last_activity());
+            let closes = closes_for_team(asked.contains(&session.id), force, session.background_alive(&procs), children, session.is_busy(), at - session.last_activity());
             if closes && self.kill(api, &session.id, true)["ok"] == true {
                 closed.push(session.id.clone());
             }
@@ -566,17 +565,17 @@ mod tests {
 
     #[test]
     fn a_team_close_keeps_allow_cards_live_background_jobs_and_printing_commands() {
-        // (asked, force, ran_background, children, busy, quiet) -> closes
+        // (asked, force, background, children, busy, quiet) -> closes
         let rows = [
-            ((false, false, false, false, false, 0.0), true),    // idle, just used: closes
-            ((false, false, false, true, false, 300.0), true),   // a hung child, quiet: closes
-            ((false, false, false, true, false, 5.0), false),    // still printing
-            ((false, false, false, false, true, 5.0), false),    // an agent command printing
-            ((false, false, false, false, true, 61.0), true),    // an agent command gone quiet
-            ((false, false, true, true, false, 3600.0), false),  // its background job still runs
-            ((false, false, true, false, false, 61.0), true),    // the job ended
-            ((true, true, false, false, false, 600.0), false),   // an Allow card waits, even forced
-            ((false, true, true, true, true, 0.0), true),        // forced: everything else closes
+            ((false, false, Some(false), false, false, 0.0), true),   // idle, just used: closes
+            ((false, false, Some(false), true, false, 300.0), true),  // a hung child, quiet: closes
+            ((false, false, Some(false), true, false, 5.0), false),   // still printing
+            ((false, false, Some(false), false, true, 5.0), false),   // an agent command printing
+            ((false, false, Some(false), false, true, 61.0), true),   // an agent command gone quiet
+            ((false, false, Some(true), true, false, 3600.0), false), // its background job still runs
+            ((false, false, None, false, false, 3600.0), false),      // the process list failed: stays
+            ((true, true, Some(false), false, false, 600.0), false),  // an Allow card waits, even forced
+            ((false, true, Some(true), true, true, 0.0), true),       // forced: everything else closes
         ];
         for ((asked, force, ran, kids, busy, quiet), closes) in rows {
             assert_eq!(closes_for_team(asked, force, ran, kids, busy, quiet), closes, "{asked} {force} {ran} {kids} {busy} {quiet}");

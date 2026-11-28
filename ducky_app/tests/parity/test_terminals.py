@@ -124,7 +124,7 @@ def test_a_workflows_typed_command_needs_no_card_and_nothing_else_does(rust_stor
 _IGNORE = ("session_id", "tab_id", "ws_url", "request_id", "cwd", "created_at")
 
 
-def _python_closes_for_team(asked: bool, force: bool, ran_background: bool, children: bool, busy: bool, quiet: float) -> bool:
+def _python_closes_for_team(asked: bool, force: bool, background: bool, children: bool, busy: bool, quiet: float) -> bool:
     """Python's close_chat_terminals on one made-up terminal of one made-up chat."""
     import threading
     from types import SimpleNamespace
@@ -133,7 +133,7 @@ def _python_closes_for_team(asked: bool, force: bool, ran_background: bool, chil
 
     session = SimpleNamespace(
         id="t-1", last_activity=1000.0 - quiet,
-        background_alive=lambda snapshot=None: ran_background and children,
+        background_alive=lambda snapshot=None: background,
         has_running_command=lambda snapshot=None: busy or children,
     )
     killed: list[str] = []
@@ -150,8 +150,39 @@ def test_closing_a_teams_terminals_keeps_the_same_ones(rust_store) -> None:
 
     for asked, force, ran, kids, busy in itertools.product((False, True), repeat=5):
         for quiet in (0.0, 5.0, 59.9, 60.0, 61.0, 3600.0):
-            row = dict(asked=asked, force=force, ran_background=ran, children=kids, busy=busy, quiet=quiet)
+            row = dict(asked=asked, force=force, background=ran, children=kids, busy=busy, quiet=quiet)
             assert _probe(rust_store, "closes_for_team", **row) == _python_closes_for_team(**row), row
+    # Python can't fail to tell (an unreadable list reads as nothing running); Rust keeps it.
+    assert _probe(rust_store, "closes_for_team", asked=False, force=False, background=None, children=False, busy=False, quiet=3600.0) is False
+
+
+def _python_background_alive(ran_background: bool, ps_runs_open: bool, before: list[int], procs: list[list[int]], shell: int) -> bool:
+    """Python's background_alive and its process walk on a made-up shell and process list."""
+    from types import SimpleNamespace
+
+    from frontend.ui_web.terminal.session import TerminalSession
+
+    children: dict[int, list[int]] = {}
+    for pid, ppid in procs:
+        children.setdefault(ppid, []).append(pid)
+    snapshot = lambda: (children, {})  # noqa: E731
+    fake = SimpleNamespace(
+        ran_background=ran_background, is_alive=lambda: True, _ps_bg_tags={"ab12"} if ps_runs_open else set(),
+        _bg_before=set(before), _bg_idle=False, _pty=SimpleNamespace(pid=shell), _job=None,
+    )
+    fake._descendants = lambda snapshot=None: TerminalSession._descendants(fake, snapshot)
+    return TerminalSession.background_alive(fake, snapshot)
+
+
+def test_a_background_command_still_runs_by_the_same_rule(rust_store) -> None:
+    tree = [[10, 1], [20, 10], [30, 20], [40, 1]]
+    for ran in (False, True):
+        for ps_open in (False, True):
+            for before, procs in (([20], tree), ([20], tree[:2]), ([], tree[:2]), ([20, 30], tree), ([], [[10, 1]])):
+                row = dict(ran_background=ran, ps_runs_open=ps_open, before=before, procs=procs, shell=10)
+                assert _probe(rust_store, "background_alive", **row) == _python_background_alive(**row), row
+    # A list that doesn't show the shell can't tell (Python reads it as nothing running).
+    assert _probe(rust_store, "background_alive", ran_background=True, ps_runs_open=False, before=[], procs=[], shell=10) is None
 
 
 def _same_shape(value: Any) -> Any:

@@ -9,8 +9,9 @@
 //! ponytail: pipes, not a pty (`Needs: portable-pty` for ConPTY, resize and the window's
 //! websocket stream): until then these terminal paths stay on Python.
 
+use std::collections::HashSet;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -19,6 +20,31 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Notify};
 
 use super::output::{agent_command_output, Decoder, Ring, DONE, RING_CHARS};
+
+/// Printed when a PowerShell background run ends (it runs in the shell, with no process to see).
+static BG_DONE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"__DUCKY_BGDONE_([0-9a-f]+)__").expect("bg done"));
+
+/// Whether a background command typed in the shell `shell_pid` still runs (Python's
+/// `background_alive`): a PowerShell run whose end mark has not shown up, or a process under
+/// the shell that was not there before the first background command. `None` when the
+/// process list does not show the shell, so it can't be told: the caller keeps the terminal.
+pub fn background_alive_in(ran_background: bool, ps_runs_open: bool, before: &HashSet<i64>, procs: &crate::proc::Table, shell_pid: i64) -> Option<bool> {
+    if !ran_background {
+        return Some(false);
+    }
+    if ps_runs_open {
+        return Some(true);
+    }
+    if !procs.contains_key(&shell_pid) {
+        return None;
+    }
+    Some(crate::proc::tree(procs, shell_pid).into_iter().skip(1).any(|pid| !before.contains(&pid)))
+}
+
+/// Everything under the shell, the shell left out.
+fn under(procs: &crate::proc::Table, shell_pid: i64) -> HashSet<i64> {
+    crate::proc::tree(procs, shell_pid).into_iter().skip(1).collect()
+}
 
 /// An agent's command never waits on a pager or an editor (Oct 22 2026).
 const AGENT_ENV: [(&str, &str); 4] = [("GIT_PAGER", "cat"), ("GH_PAGER", "cat"), ("GIT_EDITOR", "true"), ("GH_PROMPT_DISABLED", "1")];
@@ -89,8 +115,12 @@ struct State {
     /// The end of the last output: a done marker can be split across two reads.
     scan: String,
     last_activity: f64,
-    /// An agent's background command was typed here: what still runs under the shell is its.
+    /// An agent's background command was typed here and may still run.
     ran_background: bool,
+    /// Tags of PowerShell background runs whose end mark has not shown up yet.
+    ps_bg_tags: HashSet<String>,
+    /// Processes under the shell before its first background command: not that command's.
+    bg_before: HashSet<i64>,
 }
 
 pub struct Session {
@@ -155,6 +185,11 @@ impl Session {
         state.ring.keep(text);
         state.last_activity = now();
         let scan = format!("{}{text}", state.scan);
+        if !state.ps_bg_tags.is_empty() {
+            for ended in BG_DONE.captures_iter(&scan) {
+                state.ps_bg_tags.remove(&ended[1]);
+            }
+        }
         if state.busy && state.done.is_none() {
             let tag = state.run_tag.clone();
             state.done = DONE.captures_iter(&scan).find(|m| m[1] == tag).and_then(|m| m[2].parse().ok());
@@ -178,6 +213,20 @@ impl Session {
 
     pub fn ran_background(&self) -> bool {
         self.state().ran_background
+    }
+
+    /// Whether a background command started here still runs, from one look at the processes;
+    /// once none does the terminal counts as idle again. `None`: the look can't tell.
+    pub fn background_alive(&self, procs: &crate::proc::Table) -> Option<bool> {
+        let mut state = self.state();
+        if !state.ran_background || !state.alive {
+            return Some(false);
+        }
+        let alive = background_alive_in(true, !state.ps_bg_tags.is_empty(), &state.bg_before, procs, i64::from(self.pid));
+        if alive == Some(false) {
+            state.ran_background = false;
+        }
+        alive
     }
 
     pub fn tail(&self, max_chars: usize) -> String {
@@ -214,7 +263,12 @@ impl Session {
         let pipe = stdin.as_mut().ok_or("the terminal's shell has ended")?;
         pipe.write_all(data.as_bytes()).await.map_err(|error| error.to_string())?;
         pipe.flush().await.map_err(|error| error.to_string())?;
-        self.state().last_activity = now();
+        let mut state = self.state();
+        state.last_activity = now();
+        if data.contains('\x03') {
+            // Ctrl+C drops the rest of the line, a background run's end mark included.
+            state.ps_bg_tags.clear();
+        }
         Ok(())
     }
 
@@ -236,6 +290,12 @@ impl Session {
     /// Type an agent command and, unless `background`, wait for its done marker.
     /// `timeout_s <= 0`: wait until the shell says done.
     pub async fn run_command(&self, command: &str, background: bool, timeout_s: f64) -> Value {
+        let before = if background && !self.ran_background() {
+            let shell = i64::from(self.pid);
+            Some(tokio::task::spawn_blocking(move || under(&crate::proc::table(), shell)).await.unwrap_or_default())
+        } else {
+            None
+        };
         let wrapped = {
             let mut state = self.state();
             if state.busy && !background {
@@ -247,8 +307,14 @@ impl Session {
                 state.done = None;
                 state.scan.clear();
             }
+            if let Some(before) = before.filter(|_| !state.ran_background) {
+                state.bg_before = before;
+            }
             state.ran_background |= background;
             let tag = if background { hex_id(8) } else { state.run_tag.clone() };
+            if background && self.shell == "powershell" {
+                state.ps_bg_tags.insert(tag.clone());
+            }
             wrap(&self.shell, command, &tag, background)
         };
         if let Err(error) = self.write(&wrapped).await {
@@ -352,6 +418,25 @@ mod tests {
         assert!(ps.contains("'Write-Host ‘‘x’’'") && ps.contains("-f \"BEGIN_ab\"") && !ps.contains("__DUCKY_BEGIN_ab__"));
         assert_eq!(wrap("bash", "sleep 5", "t", true), "(GIT_PAGER=cat GH_PAGER=cat GIT_EDITOR=true GH_PROMPT_DISABLED=1 eval 'sleep 5') &\n");
         assert_eq!(sh_quote("plain-word_1.txt"), "plain-word_1.txt");
+    }
+
+    fn procs(rows: &[(i64, i64)]) -> crate::proc::Table {
+        rows.iter().map(|&(pid, ppid)| (pid, crate::proc::Proc { pid, ppid, ..Default::default() })).collect()
+    }
+
+    #[test]
+    fn only_what_a_background_command_started_keeps_its_terminal() {
+        let before: HashSet<i64> = [20].into();
+        // The shell 10, a process 20 that was there before, and 30 the dev server started later.
+        let table = procs(&[(10, 1), (20, 10), (30, 20)]);
+        assert_eq!(background_alive_in(true, false, &before, &table, 10), Some(true));
+        assert_eq!(background_alive_in(true, false, &before, &procs(&[(10, 1), (20, 10)]), 10), Some(false));
+        assert_eq!(background_alive_in(false, true, &before, &table, 10), Some(false));
+        // A PowerShell run with no process to see still runs until its end mark.
+        assert_eq!(background_alive_in(true, true, &before, &procs(&[(10, 1)]), 10), Some(true));
+        // A process list that can't see the shell can't tell: never a reason to close.
+        assert_eq!(background_alive_in(true, false, &before, &procs(&[]), 10), None);
+        assert_eq!(BG_DONE.captures_iter("x __DUCKY_BGDONE_ab12__\r\n").map(|m| m[1].to_string()).collect::<Vec<_>>(), ["ab12"]);
     }
 
     fn shell() -> (Vec<String>, &'static str) {

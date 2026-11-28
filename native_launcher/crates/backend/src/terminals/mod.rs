@@ -195,7 +195,16 @@ pub async fn probe(what: &str, body: &Value) -> Value {
         "early_return_hint" => tools::early_return_hint(body["result"].clone()),
         "closes_for_team" => {
             let flag = |name: &str| body[name].as_bool().unwrap_or_default();
-            json!(manager::closes_for_team(flag("asked"), flag("force"), flag("ran_background"), flag("children"), flag("busy"), body["quiet"].as_f64().unwrap_or_default()))
+            json!(manager::closes_for_team(flag("asked"), flag("force"), body["background"].as_bool(), flag("children"), flag("busy"), body["quiet"].as_f64().unwrap_or_default()))
+        }
+        "background_alive" => {
+            let procs: crate::proc::Table = body["procs"].as_array().into_iter().flatten().filter_map(|row| {
+                let (pid, ppid) = (row[0].as_i64()?, row[1].as_i64()?);
+                Some((pid, crate::proc::Proc { pid, ppid, ..Default::default() }))
+            }).collect();
+            let before: std::collections::HashSet<i64> = ints("before").into_iter().collect();
+            let flag = |name: &str| body[name].as_bool().unwrap_or_default();
+            json!(session::background_alive_in(flag("ran_background"), flag("ps_runs_open"), &before, &procs, body["shell"].as_i64().unwrap_or_default()))
         }
         "auto_approved" => {
             use crate::workflows::grants::{hold, Grant, IDENTITY_KEY};
