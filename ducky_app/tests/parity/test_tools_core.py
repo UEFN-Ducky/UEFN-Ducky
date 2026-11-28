@@ -502,3 +502,29 @@ def test_a_group_lists_its_runs_and_its_leader_archives_them(project, rust_store
     assert other["isError"] and "Only the chat that made these changes" in other["content"][0]["text"]
     lead = {"conv_id": "l1", "leader_conv_id": "l1", "group_id": "g1"}
     assert _as(rust_store, project, "changeset_archive", {"run_id": "run-g"}, **lead) == {"ok": True, "updated": 1}
+
+
+def test_a_release_script_waits_for_the_release_workflow_holding_its_plugin(project, rust_store, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from backend.automations import live_runs
+    from backend.tools.panel import ducky_panel_terminal as term
+    from backend.tools.panel import panel_ai_plugins
+
+    repo = project / "release-kit-7c1f3"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "plugin.json").write_text(json.dumps({"id": "release-kit-7c1f3"}), encoding="utf-8")
+    monkeypatch.setattr(term, "_terminal_manager", lambda: SimpleNamespace(get_session=lambda sid: None))
+    monkeypatch.setattr(term, "_terminal_chat", lambda conv_id: "")
+    release = {"session_id": "s-none", "command": f'py -3 "{repo.as_posix()}/scripts/release.py" --publish'}
+    free = first_text(rust_call(rust_store, project, "ducky_terminal_run", release))
+    assert "Not run" not in free  # nothing holds it: the run goes on (no window terminal here)
+    live_runs.start("wf-rel", "7f3a")
+    panel_ai_plugins.start_release_run("release-kit-7c1f3", "wf-rel", "7f3a")
+    try:
+        busy = same(rust_store, project, "ducky_terminal_run", release)
+        assert "release-kit-7c1f3: release workflow 7f3a is running" in first_text(busy)
+        other = first_text(rust_call(rust_store, project, "ducky_terminal_run", {"session_id": "s-none", "command": "py -3 -m pytest -q"}))
+        assert "Not run" not in other
+    finally:
+        (panel_ai_plugins._releases_dir() / "release-kit-7c1f3.json").unlink(missing_ok=True)
