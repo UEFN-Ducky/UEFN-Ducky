@@ -1,11 +1,12 @@
 //! The MCP server agents connect to ([`server`]), the gates around a Rust tool's call
 //! ([`gates`]), its calls' time limits ([`limits`]), its link to the Python tool server
-//! ([`passthrough`]) and the nested MCP servers it calls ([`nested`]). No panel method
-//! lives here.
+//! ([`passthrough`]) and the nested MCP servers it calls ([`nested`]). Its panel methods
+//! are the IDE setup ([`ide`]: the `uefn` entry in each IDE's MCP config).
 //!
 //! A tool in `crate::tools::table()` runs here; any other passes through to Python.
 
 pub mod gates;
+pub mod ide;
 pub mod limits;
 pub mod nested;
 pub mod passthrough;
@@ -21,7 +22,7 @@ use serde_json::{json, Value};
 use crate::api::{Api, Method};
 
 pub fn methods() -> HashMap<&'static str, Method> {
-    HashMap::new()
+    ide::methods().into_iter().collect()
 }
 
 /// Test routes: `/mcp` itself, `/__rs/mcp/limit` (a call's limit and the words an agent
@@ -59,8 +60,19 @@ pub fn routes(api: Arc<Api>) -> Router {
         let done = server::publish(body["origin"].as_str().unwrap_or_default()).await;
         Json(json!({"ok": done.is_ok()}))
     };
+    // The IDE check's handshake with a stand-in bridge a test names (it starts a program:
+    // test backends only).
+    let probe = |Json(body): Json<Value>| async move {
+        if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
+            return Json(Value::Null);
+        }
+        let args: Vec<String> = body["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+        let (ok, detail) = ide::probe_stdio(body["command"].as_str().unwrap_or_default(), &args, std::time::Duration::from_secs(15)).await;
+        Json(json!({"ok": ok, "detail": detail}))
+    };
     server::router(api).merge(
         Router::new()
+            .route("/__rs/mcp/ide_probe", post(probe))
             .route("/__rs/mcp/limit", post(limit))
             .route("/__rs/mcp/nested", post(nested))
             .route("/__rs/mcp/gate", post(gate))
