@@ -22,7 +22,8 @@ RUST_TOOLS = ("workspace_read_file", "workspace_read_files", "workspace_git", "w
               "workspace_search", "workspace_find", "workspace_tree", "workspace_write_file", "workspace_edit_file",
               "workspace_multi_edit", "workspace_replace_lines", "changeset_list", "changeset_contents", "changeset_archive",
               "uefn_editor_python_hints", "ping", "get_log", "get_editor_log",
-              "ducky_health", "ducky_self_care", "uefn_window_list", "uefn_wait_window")
+              "ducky_health", "ducky_self_care", "uefn_window_list", "uefn_wait_window",
+              "code_detect_project", "code_list_errors", "code_open_file")
 
 
 @pytest.fixture
@@ -379,6 +380,27 @@ def test_window_tools(project, rust_store, name, args) -> None:
 def test_ducky_health_runs_in_the_app_or_passes_through(project, rust_store) -> None:
     reply = _as(rust_store, project, "ducky_health", {})
     assert reply == {"error": "ducky_health is not a Rust tool"} or "findings" in reply, reply
+
+
+# Projects with no toolchain to run: nothing here starts cargo, tsc or a compiler.
+@pytest.mark.parametrize("name,args", [
+    ("code_detect_project", {}),
+    ("code_detect_project", {"path": "src/a.py", "pretty": True}),
+    ("code_list_errors", {}),
+    ("code_list_errors", {"path": "src"}),
+    ("code_list_errors", {"path": "src/a.py", "language": "rust"}),
+    ("code_list_errors", {"path": "../outside"}),
+])
+def test_code_diagnostics(project, rust_store, name, args) -> None:
+    same(rust_store, project, name, args)
+
+
+@pytest.mark.parametrize("args", [{"path": ""}, {"path": "../outside.txt"}, {"path": "notes.md", "line": "x"}])
+def test_code_open_file_refusals(project, rust_store, args) -> None:
+    reply = _as(rust_store, project, "code_open_file", args)
+    if reply == {"error": "code_open_file is not a Rust tool"}:
+        return  # no app in this process: it passes through
+    assert reply == json.loads(first_text(python_call("code_open_file", args))) or reply.get("isError"), reply
 
 
 def test_changeset_calls_needing_nested_groups_pass_through(project, rust_store) -> None:
