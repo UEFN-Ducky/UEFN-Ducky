@@ -20,7 +20,7 @@ from .test_tools_contract import contract
 
 RUST_TOOLS = ("workspace_read_file", "workspace_read_files", "workspace_git", "workspace_list_dir", "workspace_file_outline",
               "workspace_search", "workspace_find", "workspace_tree", "workspace_write_file", "workspace_edit_file",
-              "workspace_multi_edit", "workspace_replace_lines")
+              "workspace_multi_edit", "workspace_replace_lines", "changeset_list", "changeset_contents", "changeset_archive")
 
 
 @pytest.fixture
@@ -328,3 +328,33 @@ def test_a_verse_write_passes_through_to_python(project, rust_store) -> None:
                                        {"args": {"relative_path": "a.verse", "content": "x"}, "identity": {"project_root": str(project)}})
     assert status == 200 and reply == {"error": "workspace_write_file is not a Rust tool"}
     assert not (project / "a.verse").exists()
+
+
+def _as(rust: Any, root: Path, name: str, args: dict[str, Any], **who: str) -> Any:
+    status, reply = rust.request(f"/__rs/tools/call/{name}", {"args": args, "identity": {"project_root": str(root), **who}})
+    assert status == 200, reply
+    return json.loads(reply["content"][0]["text"]) if not reply.get("isError") and "content" in reply else reply
+
+
+def test_changesets_read_and_archive_an_agent_run(project, rust_store) -> None:
+    agent = {"conv_id": "c1", "run_id": "run-1"}
+    _as(rust_store, project, "workspace_write_file", {"relative_path": "new.txt", "content": "hello\n"}, **agent)
+    runs = _as(rust_store, project, "changeset_list", {"conv_id": "c1"})["runs"]
+    assert [(r["run_id"], r["conv_id"], r["files"], r["programs"], r["archived"]) for r in runs] == [("run-1", "c1", ["new.txt"], {"file": 1}, False)]
+    seq = 1
+    assert _as(rust_store, project, "changeset_contents", {"run_id": "run-1", "seq": seq}) == {"path": "new.txt", "before": None, "after": "hello\n"}
+    refused = _as(rust_store, project, "changeset_archive", {"run_id": "run-1"}, conv_id="other", run_id="run-2")
+    assert refused["isError"] and "Only the chat that made these changes" in refused["content"][0]["text"]
+    bulk = _as(rust_store, project, "changeset_archive", {"conv_id": "c1"}, **agent)
+    assert bulk["isError"] and "Bulk archive is for the user" in bulk["content"][0]["text"]
+    assert _as(rust_store, project, "changeset_archive", {"run_id": "run-1"}, **agent) == {"ok": True, "updated": 1}
+    assert _as(rust_store, project, "changeset_list", {"archived": "live"})["runs"] == []
+    assert _as(rust_store, project, "changeset_list", {"archived": "archived"})["runs"][0]["revert_locked"] is True
+    bad = _as(rust_store, project, "changeset_list", {"archived": "maybe"})
+    assert bad["content"][0]["text"] == "Error executing tool changeset_list: archived must be all, live, or archived"
+
+
+def test_changeset_calls_needing_nested_groups_pass_through(project, rust_store) -> None:
+    for name, args, who in (("changeset_list", {"group_id": "g1"}, {}), ("changeset_archive", {"run_id": "r"}, {"conv_id": "l1", "leader_conv_id": "l1"}),
+                            ("changeset_revert", {"run_id": "r"}, {}), ("changeset_export", {"run_id": "r"}, {})):
+        assert _as(rust_store, project, name, args, **who) == {"error": f"{name} is not a Rust tool"}

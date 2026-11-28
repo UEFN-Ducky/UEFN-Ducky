@@ -4,6 +4,7 @@
 //! projects and the AI ignore rules, resolved by R3's `files` code), and the result
 //! shapes FastMCP gives a `str` tool and a raised error.
 
+pub mod changesets;
 pub mod edit;
 pub mod git;
 pub mod listing;

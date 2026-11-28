@@ -51,6 +51,9 @@ pub fn table() -> HashMap<&'static str, Run> {
         ("workspace_edit_file", |args, who| Box::pin(core::edit::workspace_edit_file(args, who))),
         ("workspace_multi_edit", |args, who| Box::pin(core::edit::workspace_multi_edit(args, who))),
         ("workspace_replace_lines", |args, who| Box::pin(core::edit::workspace_replace_lines(args, who))),
+        ("changeset_list", |args, who| Box::pin(core::changesets::changeset_list(args, who))),
+        ("changeset_contents", |args, who| Box::pin(core::changesets::changeset_contents(args, who))),
+        ("changeset_archive", |args, who| Box::pin(core::changesets::changeset_archive(args, who))),
     ])
 }
 
@@ -74,7 +77,7 @@ pub fn catalog() -> Vec<Value> {
 /// One call of a tool that runs here; `None` passes it through.
 pub fn run(name: &str, args: &Value, identity: &Value) -> Option<Called> {
     let args = if args.is_object() { args.clone() } else { json!({}) };
-    if name == "workspace_write_file" && !core::edit::writes_here(&args) {
+    if (name == "workspace_write_file" && !core::edit::writes_here(&args)) || !core::changesets::runs_here(name, &args, identity) {
         return None;
     }
     TABLE.get(name).map(|run| run(args, identity.clone()))
