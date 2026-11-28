@@ -1,0 +1,770 @@
+//! The crash report a start writes when the last run ended badly, and this run's own
+//! record (`frontend/boot_report.py`: `begin`, `build_report`, `mark` and what they read).
+//!
+//! `crash/boot.json` is the record of the run: version, start, pid and state (`ok` while
+//! it runs, `closed` once it exits on purpose); the launcher adds its own `launcher` part.
+//! A start that finds the record of a run that is gone and never said it closed keeps a
+//! `kept-` report for Settings → Support ([`begin`]). Nothing is sent from here: the
+//! person sends it from there.
+//! ponytail: no pop-up asks to send it at start (Python's Tk window); the launcher's
+//! window can ask once it shows reports.
+//! ponytail: crash dumps are listed by name and time only (Python reads each minidump
+//! down to a summary and a cause, `frontend/minidump.py`), and not pruned.
+//! ponytail: no memory heartbeat and no startup stages are written: a report's heartbeat
+//! and trend lines come from a record the Python window wrote.
+#![allow(clippy::disallowed_methods)] // runs on a blocking thread at start, or in a test probe
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::UNIX_EPOCH;
+
+use regex::Regex;
+use serde_json::{json, Map, Value};
+
+use super::disk;
+use crate::api::privacy::scrub;
+use crate::store::pyjson::{dumps_ascii, py_eq, pystr, truthy};
+use crate::store::{now, sealed_file};
+
+type Fields = Map<String, Value>;
+
+const FORM_ID: &str = "uefn-ducky-feedback";
+/// The form keeps about 8 KB per field.
+const FIELD_MAX: usize = 7900;
+const KEEP_REPORTS: usize = 10;
+const QUIET_STATES: [&str; 4] = ["ok", "handoff", "closed", "stopped"];
+/// States only a deliberate exit writes.
+const CLEAN_ENDS: [&str; 3] = ["handoff", "closed", "stopped"];
+pub const NO_TRACE: &str = "No crash trace: Ducky ended outside Python code (WebView2, a DLL, running out of \
+                            memory) or was ended from Task Manager.";
+const HEARTBEAT_S: f64 = 30.0;
+/// A launcher fallback starts this run within its hello wait; an older entry is another launch's.
+const LAUNCHER_CARRY_S: f64 = 120.0;
+const LAUNCHER_CARRIED_KEY: &str = "launcher_carried";
+const NATIVE_MAX: usize = 5000;
+const CRASHED_STACK_MAX: usize = 2000;
+const OTHER_STACK_MAX: usize = 1200;
+const EARLIER_MAX: usize = 600;
+const CRASHED_HEADS: [&str; 2] = ["Current thread ", "Stack (most recent call first):"];
+static FAULT_HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(?:Windows fatal exception|Fatal Python error)").expect("a fixed pattern"));
+static CRASHED_TOP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^(?:Current thread [^\n]*|Stack \(most recent call first\):)\n((?:[ \t]+File[^\n]*(?:\n|$)){1,3})").expect("a fixed pattern")
+});
+
+fn crash_dir() -> PathBuf {
+    disk::dir()
+}
+
+/// Python's `float(value)` of what a record holds; `None` where it raises.
+fn num(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// `float(record.get(name) or 0.0)`.
+fn num_or_0(record: &Fields, name: &str) -> f64 {
+    record.get(name).filter(|v| truthy(v)).and_then(num).unwrap_or(0.0)
+}
+
+/// `value is not None`.
+fn given<'a>(record: &'a Fields, name: &str) -> Option<&'a Value> {
+    record.get(name).filter(|v| !v.is_null())
+}
+
+fn clen(text: &str) -> usize {
+    text.chars().count()
+}
+
+fn head(text: &str, n: usize) -> &str {
+    text.char_indices().nth(n).map_or(text, |(at, _)| &text[..at])
+}
+
+fn tail(text: &str, n: usize) -> &str {
+    let len = clen(text);
+    if len <= n {
+        return text;
+    }
+    text.char_indices().nth(len - n).map_or(text, |(at, _)| &text[at..])
+}
+
+/// Local times as `time.strftime(format, time.localtime(at))` gives them, by SQLite (it
+/// knows the PC's zone); `?` where it can't say.
+pub fn local_all(format: &str, ats: &[f64]) -> Vec<String> {
+    let stamps = rusqlite::Connection::open_in_memory().and_then(|conn| {
+        let mut query = conn.prepare("SELECT strftime(?1, ?2, 'unixepoch', 'localtime')")?;
+        let out = ats.iter().map(|at| query.query_row(rusqlite::params![format, at.trunc() as i64], |r| r.get::<_, Option<String>>(0))).collect::<rusqlite::Result<Vec<_>>>();
+        out
+    });
+    let stamps = stamps.unwrap_or_default();
+    (0..ats.len()).map(|n| stamps.get(n).cloned().flatten().unwrap_or_else(|| "?".to_string())).collect()
+}
+
+fn local(format: &str, at: f64) -> String {
+    local_all(format, &[at]).swap_remove(0)
+}
+
+fn read_json(path: &Path) -> Fields {
+    disk::read(path)
+}
+
+/// `_scrub`: personal data out; on macOS any `/Users/<name>` too (`_MAC_HOME`; the
+/// group stands in for Python's look-behind).
+fn scrub_report(text: &str) -> String {
+    static MAC_HOME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(^|[^\w:])/Users/[^/\s'"]+"#).expect("a fixed pattern"));
+    let text = scrub(text);
+    if cfg!(target_os = "macos") {
+        MAC_HOME.replace_all(&text, "${1}~").into_owned()
+    } else {
+        text
+    }
+}
+
+/// `_stage_rows`: `[[name, seconds], ...]`; a row of any other shape is skipped.
+fn stage_rows(stages: Option<&Value>) -> Vec<(String, f64)> {
+    let rows = stages.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    rows.iter().filter_map(|row| Some((pystr(row.as_array().filter(|row| row.len() >= 2)?.first()?), num(&row[1])?))).collect()
+}
+
+fn stage_list(rows: &[(String, f64)]) -> String {
+    rows[rows.len().saturating_sub(25)..].iter().map(|(name, at)| format!("{name} {at:.1}s")).collect::<Vec<_>>().join(", ")
+}
+
+/// `_launcher_line`: the native launcher's part of the record.
+fn launcher_line(launcher: Option<&Value>) -> String {
+    let Some(launcher) = launcher.and_then(Value::as_object) else { return String::new() };
+    let mut parts = Vec::new();
+    if let Some(code) = given(launcher, "exit_code") {
+        let reason = launcher.get("exit_reason").filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+        parts.push(format!("exit {} {reason}", pystr(code)).trim().to_string());
+    }
+    let stages = stage_rows(launcher.get("stages"));
+    if !stages.is_empty() {
+        parts.push(format!("stages {}", stage_list(&stages)));
+    }
+    if let Some(error) = launcher.get("error").filter(|v| truthy(v)) {
+        parts.push(format!("error {}", tail(&pystr(error), 500)));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("Launcher: {}", parts.join("; "))
+    }
+}
+
+fn permissions_line(perms: Option<&Value>) -> String {
+    let Some(perms) = perms.and_then(Value::as_object) else { return String::new() };
+    let words: Vec<String> = ["mic", "screen", "automation"]
+        .iter()
+        .filter_map(|key| perms.get(*key).and_then(Value::as_str).filter(|word| ["granted", "denied", "unknown"].contains(word)).map(|word| format!("{key} {word}")))
+        .collect();
+    if words.is_empty() {
+        String::new()
+    } else {
+        format!("Permissions: {}", words.join(", "))
+    }
+}
+
+/// `_loading_plugins`: plugins the ended process was loading (the crash guard's markers).
+fn loading_plugins(process: i64) -> Vec<String> {
+    let folder = crate::app_data_dir().join("uefn_plugins").join(".loading");
+    let suffix = format!(".{process}.json");
+    let markers = fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path());
+    markers
+        .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(&suffix) && name.len() > suffix.len()))
+        .filter_map(|path| {
+            let info = read_json(&path);
+            let plugin = info.get("plugin").filter(|v| truthy(v))?;
+            let version = info.get("version").filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+            Some(format!("{} {version}", pystr(plugin)).trim().to_string())
+        })
+        .collect()
+}
+
+/// `size_bucket`: a size the report can carry without an exact number.
+pub fn size_bucket(mb: Option<&Value>) -> &'static str {
+    let Some(n) = mb.and_then(num) else { return "?" };
+    let bounds = [(512.0, "under 0.5 GB"), (1024.0, "0.5-1 GB"), (2048.0, "1-2 GB"), (4096.0, "2-4 GB"), (8192.0, "4-8 GB")];
+    bounds.iter().find(|(bound, _)| n < *bound).map_or("over 8 GB", |(_, label)| label)
+}
+
+/// `_heartbeat_lines`: the last memory heartbeat, and a cause when memory was nearly out.
+fn heartbeat_lines(beat: &Fields, ended: Option<f64>) -> Vec<String> {
+    let at = num_or_0(beat, "at");
+    let secs = ended.filter(|ended| *ended != 0.0).map(|ended| format!("{:.0} s", (ended - at).max(0.0))).unwrap_or_default();
+    let age = if secs.is_empty() { format!("at most {HEARTBEAT_S:.0} s before the end") } else { format!("{secs} before the end") };
+    let gb = |name: &str| given(beat, name).and_then(num);
+    let mut parts = Vec::new();
+    let free = gb("free_gb");
+    if let Some(free) = free {
+        let total = beat.get("total_gb").filter(|v| truthy(v)).and_then(num).map(|total| format!(" of {total:.0} GB")).unwrap_or_default();
+        parts.push(format!("{free:.1} GB free{total}"));
+    }
+    if let Some(commit) = gb("commit_gb") {
+        parts.push(format!("commit {commit:.0} of {:.0} GB", num_or_0(beat, "commit_limit_gb")));
+    }
+    if let Some(app) = gb("app_gb") {
+        parts.push(format!("app {app:.1} GB"));
+    }
+    if let Some(webview) = gb("webview_gb") {
+        parts.push(format!("WebView2 {webview:.1} GB"));
+    }
+    if let Some(agents) = gb("agents") {
+        parts.push(format!("{} agents", agents as i64));
+    }
+    if let Some(count) = gb("agents_n") {
+        parts.push(format!("agent processes {}, {}", count as i64, size_bucket(beat.get("agents_mb"))));
+    }
+    if let Some(threads) = gb("threads") {
+        parts.push(format!("{} threads", threads as i64));
+    }
+    let mut lines = vec![format!("Last heartbeat {age}: {}.", parts.join(", "))];
+    let others: Vec<String> = beat
+        .get("top_other")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row.as_array().filter(|row| row.len() == 2))
+        .map(|row| format!("{} {}", scrub_report(&pystr(&row[0])), size_bucket(Some(&row[1]))))
+        .collect();
+    if !others.is_empty() {
+        lines.push(format!("Biggest other programs: {}.", others.join(", ")));
+    }
+    if let Some(free) = free.filter(|free| *free < 1.0) {
+        let when = if secs.is_empty() { format!("less than {HEARTBEAT_S:.0} s before") } else { format!("{secs} before") };
+        lines.push(format!("Why: The PC had {free:.1} GB free {when} Ducky closed."));
+    }
+    lines
+}
+
+/// `_trend_line`: how memory moved between the run's first and last heartbeat.
+fn trend_line(beats: Option<&Value>) -> String {
+    let beats: Vec<&Fields> = beats.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object).filter(|beat| beat.get("at").is_some_and(truthy)).collect();
+    let (Some(first), Some(last)) = (beats.first(), beats.last()) else { return String::new() };
+    if beats.len() < 2 {
+        return String::new();
+    }
+    let parts: Vec<String> = [("app_gb", "app"), ("webview_gb", "WebView2"), ("free_gb", "free")]
+        .iter()
+        .filter_map(|(key, label)| Some(format!("{label} {:.1} -> {:.1} GB", given(first, key).and_then(num)?, given(last, key).and_then(num)?)))
+        .collect();
+    let minutes = ((num_or_0(last, "at") - num_or_0(first, "at")) / 60.0).round_ties_even().max(1.0) as i64;
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("Memory trend over {minutes} min: {}.", parts.join(", "))
+    }
+}
+
+/// `_launcher_exited_clean`: the launcher wrote exit 0 for this record's backend.
+fn launcher_exited_clean(previous: &Fields) -> bool {
+    let Some(launcher) = previous.get("launcher").and_then(Value::as_object) else { return false };
+    if !launcher.get("exit_code").is_some_and(|code| py_eq(code, &json!(0))) {
+        return false;
+    }
+    if let Some(started) = given(launcher, "started") {
+        if previous.get(LAUNCHER_CARRIED_KEY).is_some_and(|carried| py_eq(started, carried)) {
+            return false;
+        }
+    }
+    given(launcher, "backend_pid").is_none_or(|backend| previous.get("pid").is_some_and(|pid| py_eq(backend, pid)))
+}
+
+/// `ended_on_purpose`: why a run left at `ok` ended without being a crash, `""` when it may
+/// have crashed.
+pub fn ended_on_purpose(previous: &Fields, restarted: bool, dumps: &[Value]) -> &'static str {
+    if previous.is_empty() || !dumps.is_empty() {
+        return "";
+    }
+    if restarted {
+        return "restart";
+    }
+    if launcher_exited_clean(previous) {
+        let reason = previous["launcher"].get("exit_reason").and_then(Value::as_str);
+        return if reason == Some("endsession") { "signout" } else { "launcher" };
+    }
+    ""
+}
+
+/// `_earlier_faults`: one short line per earlier dump of the run.
+fn earlier_faults(text: &str, starts: &[usize]) -> String {
+    let lines: Vec<String> = starts
+        .windows(2)
+        .map(|pair| {
+            let dump = text[pair[0]..pair[1]].trim();
+            let first = dump.lines().next().unwrap_or_default();
+            let stripped = FAULT_HEAD.replace_all(first, "");
+            let stripped = stripped.trim_start_matches([' ', ':']);
+            let fault = if stripped.is_empty() { first } else { stripped };
+            let frames = CRASHED_TOP.captures(dump).map(|top| top[1].lines().map(str::trim).filter(|frame| !frame.is_empty()).map(str::to_string).collect()).unwrap_or_else(Vec::new);
+            std::iter::once(fault.to_string()).chain(frames).collect::<Vec<_>>().join("; ")
+        })
+        .collect();
+    let out = format!("Earlier in this launch ({}): {}", lines.len(), lines.join(" | "));
+    if clen(&out) <= EARLIER_MAX {
+        out
+    } else {
+        format!("{}…", head(&out, EARLIER_MAX - 1))
+    }
+}
+
+/// `trim_native`: the last crash dump in the native log, cut to about `limit` without
+/// losing the fault line, the crashing thread or the main thread.
+pub fn trim_native(native: &str, limit: usize) -> String {
+    let mut text = native.trim();
+    let starts: Vec<usize> = FAULT_HEAD.find_iter(text).map(|m| m.start()).collect();
+    let mut note = if starts.len() > 1 { earlier_faults(text, &starts) } else { String::new() };
+    if let Some(last) = starts.last() {
+        text = &text[*last..];
+    }
+    if !starts.is_empty() && !CRASHED_HEADS.iter().any(|head| text.contains(&format!("\n{head}"))) {
+        let native_note = "(The crash was in a thread that runs no Python code: native code such as WebView2, .NET or a DLL.)";
+        note = if note.is_empty() { native_note.to_string() } else { format!("{note}\n{native_note}") };
+    }
+    if clen(text) + clen(&note) <= limit {
+        return [note.as_str(), text].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+    }
+    let blocks: Vec<&str> = text.split("\n\n").filter(|block| !block.trim().is_empty()).map(|block| block.trim_matches('\n')).collect();
+    let cap = |block: &str, size: usize| -> String {
+        if clen(block) <= size {
+            return block.to_string();
+        }
+        let cut = head(block, size);
+        format!("{}\n  …", cut.rsplit_once('\n').map_or(cut, |(kept, _)| kept))
+    };
+    let mut kept: BTreeMap<usize, String> = BTreeMap::new();
+    kept.insert(0, cap(blocks[0], 400));
+    for (at, block) in blocks.iter().enumerate() {
+        if CRASHED_HEADS.iter().any(|head| block.starts_with(head)) {
+            kept.insert(at, cap(block, CRASHED_STACK_MAX));
+        }
+    }
+    kept.insert(blocks.len() - 1, cap(blocks[blocks.len() - 1], OTHER_STACK_MAX));
+    let mut budget = limit as i64 - clen(&note) as i64 - 40 - kept.values().map(|block| clen(block) as i64 + 2).sum::<i64>();
+    for (at, block) in blocks.iter().enumerate() {
+        if kept.contains_key(&at) {
+            continue;
+        }
+        let piece = cap(block, OTHER_STACK_MAX);
+        if clen(&piece) as i64 + 2 <= budget {
+            budget -= clen(&piece) as i64 + 2;
+            kept.insert(at, piece);
+        }
+    }
+    let dropped = blocks.len() - kept.len();
+    let mut out: Vec<String> = kept.into_values().collect();
+    if dropped > 0 {
+        let at = out.len() - 1;
+        out.insert(at, format!("({dropped} more thread{} not shown)", if dropped == 1 { "" } else { "s" }));
+    }
+    if !note.is_empty() {
+        out.insert(0, note);
+    }
+    out.join("\n\n")
+}
+
+/// `build_report`: the form body for a run that crashed or never finished starting;
+/// `None` when it was fine. `dumps` were written since it started (`{"name", "at",
+/// "summary", "cause"}`); `ended` is when it ended, if a dump or the native log says so.
+pub fn build_report(previous: &Fields, native: &str, restarted: bool, dumps: &[Value], ended: Option<f64>) -> Option<Value> {
+    let state = previous.get("state").filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+    let native = native.trim();
+    if previous.is_empty() || (CLEAN_ENDS.contains(&state.as_str()) && native.is_empty()) {
+        return None;
+    }
+    if state == "ok" && native.is_empty() && !ended_on_purpose(previous, restarted, dumps).is_empty() {
+        return None; // a PC restart, a sign-out, or the launcher's Exit
+    }
+    if state == "stuck" && previous.get("reported").is_some_and(truthy) && native.is_empty() {
+        return None; // the pop-up already asked while that run was open
+    }
+    let started = num_or_0(previous, "started");
+    let stages = stage_rows(previous.get("stages"));
+    let last = stages.last().map_or("launch", |(name, _)| name.as_str());
+    let what = if !native.is_empty() {
+        let when = if QUIET_STATES.contains(&state.as_str()) { "while running" } else { "while starting" };
+        format!("Ducky crashed {when} (last stage: {last})")
+    } else {
+        match state.as_str() {
+            "fatal" => format!("Ducky showed a startup error (last stage: {last})"),
+            "stuck" => format!("Ducky got stuck on its loading screen (last stage: {last})"),
+            "ok" => "Ducky closed by itself while running".to_string(),
+            _ => format!("Ducky closed while starting, last stage reached: {last}"),
+        }
+    };
+    let field = |name: &str| previous.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_else(|| "?".to_string());
+    let mut lines = vec![
+        what.clone(),
+        format!("App {} | {} | Python {}", field("version"), field("os"), field("python")),
+        format!("Started {}", if started != 0.0 { local("%Y-%m-%d %H:%M:%S", started) } else { "?".to_string() }),
+        format!("Stages: {}", stage_list(&stages)),
+    ];
+    for line in [launcher_line(previous.get("launcher")), permissions_line(previous.get("permissions"))] {
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    let pid = previous.get("pid").filter(|v| truthy(v)).and_then(num).map_or(0, |pid| pid as i64);
+    let plugins = loading_plugins(pid);
+    if !plugins.is_empty() {
+        lines.push(format!("Loading when it closed: {}", plugins.join(", ")));
+    }
+    for (name, heading) in [("error", "Error:"), ("managed_error", ".NET exception:")] {
+        if let Some(error) = previous.get(name).filter(|v| truthy(v)) {
+            lines.extend([String::new(), heading.to_string(), pystr(error)]);
+        }
+    }
+    for dump in &dumps[dumps.len().saturating_sub(3)..] {
+        let said = |name: &str| dump.get(name).map_or_else(|| "None".to_string(), pystr);
+        lines.push(format!("Crash dump {}: {}", said("name"), said("summary")));
+    }
+    if let Some(cause) = dumps.iter().filter_map(|dump| dump.get("cause").filter(|v| truthy(v))).last() {
+        lines.push(format!("Why: {}", pystr(cause)));
+    }
+    if let Some(beat) = previous.get("heartbeat").and_then(Value::as_object).filter(|beat| beat.get("at").is_some_and(truthy)) {
+        lines.extend(heartbeat_lines(beat, ended));
+    }
+    let trend = trend_line(previous.get("beats"));
+    if !trend.is_empty() {
+        lines.push(trend);
+    }
+    if !native.is_empty() {
+        lines.extend([String::new(), "Crash traceback:".to_string(), trim_native(native, NATIVE_MAX)]);
+    } else if state == "ok" && dumps.is_empty() {
+        lines.push(NO_TRACE.to_string());
+    }
+    let version = previous.get("version").filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+    Some(json!({
+        "formId": FORM_ID,
+        "message": format!("Crash report: {what}"),
+        "source": "crash",
+        "app_version": version,
+        "error_log": tail(&scrub_report(&lines.join("\n")), FIELD_MAX),
+        "_hp": "",
+    }))
+}
+
+/// `_save`: the report as `<prefix>-<date>-<time>[-n].json`; only the newest ten stay.
+/// Its id, or `""` when the folder can't be written.
+fn save(body: &Value, prefix: &str) -> String {
+    let dir = crash_dir();
+    let base = format!("{prefix}-{}", local("%Y%m%d-%H%M%S", now()));
+    let mut id = base.clone();
+    let mut n = 0;
+    while dir.join(format!("{id}.json")).exists() {
+        n += 1;
+        id = format!("{base}-{n}");
+    }
+    if fs::write(dir.join(format!("{id}.json")), dumps_ascii(body)).is_err() {
+        return String::new();
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json") && path.file_stem().is_some_and(|stem| disk::REPORT_ID.is_match(&stem.to_string_lossy())))
+        .collect();
+    files.sort();
+    for old in &files[..files.len().saturating_sub(KEEP_REPORTS)] {
+        let _ = fs::remove_file(old);
+    }
+    id
+}
+
+/// `_still_running`: `pid` is another copy of this program, still running.
+#[cfg(windows)]
+fn still_running(pid: i64) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    const STILL_ACTIVE: u32 = 259;
+    if pid <= 0 || pid == i64::from(std::process::id()) {
+        return false;
+    }
+    let Ok(pid) = u32::try_from(pid) else { return false };
+    // SAFETY: the handle is checked before use and closed once; the buffers are this frame's.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let mut name = [0u16; 1024];
+        let mut size = name.len() as u32;
+        let alive = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE && QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut size) != 0;
+        CloseHandle(handle);
+        // A reused process id belongs to some other program.
+        let file = |path: &Path| path.file_name().map(|name| name.to_string_lossy().to_lowercase());
+        alive && std::env::current_exe().ok().as_deref().and_then(file) == file(Path::new(&String::from_utf16_lossy(&name[..size as usize])))
+    }
+}
+
+#[cfg(not(windows))]
+fn still_running(pid: i64) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    // SAFETY: signal 0 only asks whether the process is there.
+    pid > 0 && pid as u32 != std::process::id() && unsafe { kill(pid, 0) } == 0
+}
+
+/// Days since 1970-01-01 of a civil date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year - era * 400;
+    let of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+    era * 146_097 + of_cycle - 719_468
+}
+
+/// When Windows last started, by the System log (EventLog 6005, Kernel-Boot 27, which a
+/// Fast Startup boot writes too); 0 when it can't be read.
+#[cfg(windows)]
+fn last_boot_event() -> f64 {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    static AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"SystemTime=['"](\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)"#).expect("a fixed pattern"));
+    let query = "*[System[(Provider[@Name='EventLog'] and EventID=6005) or (Provider[@Name='Microsoft-Windows-Kernel-Boot'] and EventID=27)]]";
+    let out = std::process::Command::new("wevtutil").args(["qe", "System", &format!("/q:{query}"), "/rd:true", "/c:1", "/f:xml"]).creation_flags(CREATE_NO_WINDOW).output();
+    let text = out.map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
+    let Some(hit) = AT.captures(&text) else { return 0.0 };
+    let n = |at: usize| hit[at].parse::<i64>().unwrap_or(0);
+    (days_from_civil(n(1), n(2), n(3)) * 86_400 + n(4) * 3600 + n(5) * 60 + n(6)) as f64
+}
+
+/// `_pc_restarted_since`: the PC started after `when`, so its restart ended that run.
+fn pc_restarted_since(when: f64) -> bool {
+    if when <= 0.0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: no arguments; it only reads the tick count.
+        let up = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } as f64 / 1000.0;
+        // Fast Startup resumes the kernel, so its tick count keeps running: the System log says it.
+        now() - up > when || last_boot_event() > when
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string("/proc/stat").unwrap_or_default();
+        let booted = stat.lines().find_map(|line| line.strip_prefix("btime ")).and_then(|at| at.trim().parse::<f64>().ok());
+        booted.unwrap_or(0.0) > when
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("sysctl").args(["-n", "kern.boottime"]).output();
+        let text = out.map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
+        let booted = text.split("sec").nth(1).and_then(|rest| rest.trim_start_matches([' ', '=']).split(|ch: char| !ch.is_ascii_digit()).next()?.parse::<f64>().ok());
+        booted.unwrap_or(0.0) > when
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// `crash_dumps`: dumps written since `since`, oldest first.
+fn crash_dumps(since: f64) -> Vec<Value> {
+    let folders: Vec<(PathBuf, &str, &str)> = if cfg!(windows) {
+        let webview = crate::app_data_dir().join("webview").join("EBWebView").join("Crashpad").join("reports");
+        vec![(webview, "", ".dmp"), (crash_dir(), "ducky-", ".dmp")]
+    } else {
+        vec![(crash_dir(), "ducky-", ".sigcrash")]
+    };
+    let mut out: Vec<(f64, Value)> = Vec::new();
+    for (folder, prefix, suffix) in folders {
+        for path in fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let at = fs::metadata(&path).and_then(|meta| meta.modified()).ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0.0, |at| at.as_secs_f64());
+            if name.starts_with(prefix) && name.ends_with(suffix) && at >= since {
+                out.push((at, json!({"name": name, "at": at, "summary": "", "cause": ""})));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out.into_iter().map(|(_, dump)| dump).collect()
+}
+
+/// `_recent_launcher`: the launcher's part of the last record when it is from this start.
+fn recent_launcher(launcher: Option<&Value>, now: f64, carried: Option<&Value>) -> Option<Value> {
+    let launcher = launcher?.as_object()?;
+    let started = match launcher.get("started") {
+        None | Some(Value::Null) => 0.0,
+        Some(value) => num(value)?,
+    };
+    if carried.is_some_and(|carried| !carried.is_null() && py_eq(carried, launcher.get("started").unwrap_or(&Value::Null))) {
+        return None;
+    }
+    (0.0..=LAUNCHER_CARRY_S).contains(&(now - started)).then(|| Value::Object(launcher.clone()))
+}
+
+/// How the run before this one ended (`boot_report.previous_end` / `previous_how`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Before {
+    /// `closed`, `restart`, `signout`, `launcher`, or `""` when it may have crashed.
+    pub end: String,
+    /// One word (`usage_events.APP_ENDS`); `alive` while it still runs, `""` with no record.
+    pub how: String,
+    /// The `kept-` report this start saved, if any.
+    pub report: String,
+}
+
+fn write_record(record: &Fields) {
+    let _ = sealed_file::write_whole(&crash_dir().join("boot.json"), dumps_ascii(&Value::Object(record.clone())).as_bytes());
+}
+
+/// `begin`: the backend's start. If the last run ended badly its report is kept; then
+/// this run's record is written (`state` `ok`). A run still going (this start hands
+/// off to it) owns both files: nothing is written.
+pub fn begin(version: &str) -> Before {
+    let dir = crash_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return Before::default();
+    }
+    let boot = dir.join("boot.json");
+    let native_path = dir.join("native.log");
+    let mut previous = read_json(&boot);
+    let native = fs::read(&native_path).map(|raw| String::from_utf8_lossy(&raw).into_owned()).unwrap_or_default();
+    let pid = |record: &Fields| record.get("pid").filter(|v| truthy(v)).and_then(num).map_or(0, |pid| pid as i64);
+    if !previous.is_empty() && still_running(pid(&previous)) {
+        return Before { how: "alive".into(), ..Before::default() };
+    }
+    let stopped = read_json(&dir.join("stopped.json"));
+    if !previous.is_empty() && pid(&stopped) == previous.get("pid").and_then(num).map_or(-1, |pid| pid as i64) {
+        previous.insert("state".into(), json!("stopped"));
+    }
+    let _ = fs::remove_file(dir.join("stopped.json"));
+    let started = num_or_0(&previous, "started");
+    let restarted = !previous.is_empty() && pc_restarted_since(started);
+    let dumps = if started != 0.0 { crash_dumps(started) } else { Vec::new() };
+    let mut ends: Vec<f64> = dumps.iter().filter_map(|dump| dump.get("at").filter(|v| truthy(v)).and_then(num)).collect();
+    if !native.trim().is_empty() {
+        if let Ok(at) = fs::metadata(&native_path).and_then(|meta| meta.modified()) {
+            ends.push(at.duration_since(UNIX_EPOCH).map_or(0.0, |at| at.as_secs_f64()));
+        }
+    }
+    let state = previous.get("state").filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+    let clean = CLEAN_ENDS.contains(&state.as_str()) && native.trim().is_empty();
+    let mut before = Before::default();
+    if !previous.is_empty() {
+        before.end = if clean { "closed".into() } else { ended_on_purpose(&previous, restarted, &dumps).into() };
+        before.how = if clean {
+            state.clone()
+        } else if !before.end.is_empty() {
+            before.end.clone()
+        } else if !native.trim().is_empty() || !dumps.is_empty() {
+            "native".into()
+        } else {
+            match state.as_str() {
+                "fatal" | "stuck" => state.clone(),
+                "ok" => "running".into(),
+                _ => "starting".into(),
+            }
+        };
+        let ended = ends.iter().copied().reduce(f64::max);
+        if let Some(body) = build_report(&previous, &native, restarted, &dumps, ended) {
+            // The record goes first: a start that fails while saving must not report it again.
+            let _ = fs::remove_file(&boot);
+            let _ = fs::write(&native_path, "");
+            before.report = save(&body, "kept");
+        }
+    }
+    let at = now();
+    let mut record = Fields::new();
+    for (name, value) in [
+        ("version", json!(version)),
+        ("started", json!(at)),
+        ("pid", json!(std::process::id())),
+        ("os", json!(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH))),
+        ("state", json!("ok")),
+        ("stages", json!([["launch", 0.0]])),
+    ] {
+        record.insert(name.into(), value);
+    }
+    if let Some(launcher) = recent_launcher(previous.get("launcher"), at, previous.get(LAUNCHER_CARRIED_KEY)) {
+        record.insert(LAUNCHER_CARRIED_KEY.into(), launcher.get("started").cloned().unwrap_or(Value::Null));
+        record.insert("launcher".into(), launcher);
+    }
+    write_record(&record);
+    before
+}
+
+/// `mark`: `closed` on an exit on purpose, `handoff` when another copy took over, `fatal`
+/// with the error a failed start showed. Only this run's record is changed; a `fatal` or
+/// `stuck` run keeps its state when it then closes.
+pub fn mark(state: &str, error: &str) {
+    let dir = crash_dir();
+    let mut record = read_json(&dir.join("boot.json"));
+    if record.get("pid").and_then(num) != Some(f64::from(std::process::id())) {
+        return;
+    }
+    let was = record.get("state").and_then(Value::as_str).unwrap_or_default();
+    if !(state == "closed" && ["fatal", "stuck"].contains(&was)) {
+        record.insert("state".into(), json!(state));
+    }
+    if !error.is_empty() {
+        record.insert("error".into(), json!(tail(&scrub_report(error), 4000)));
+    }
+    write_record(&record);
+    if ["handoff", "closed"].contains(&state) {
+        // Exiting on purpose: the crash file must not look like a crash next time.
+        let _ = fs::write(dir.join("native.log"), "");
+    }
+}
+
+/// The parity tests' way in: `build_report` / `trim_native` on what the test lays out.
+pub fn check(what: &str, given: &Value) -> Value {
+    let none = Fields::new();
+    let previous = given["previous"].as_object().unwrap_or(&none);
+    let native = given["native"].as_str().unwrap_or_default();
+    let dumps = given["dumps"].as_array().cloned().unwrap_or_default();
+    let restarted = given["restarted"].as_bool().unwrap_or(false);
+    match what {
+        "trim_native" => json!(trim_native(native, given["limit"].as_u64().map_or(NATIVE_MAX, |n| n as usize))),
+        "ended_on_purpose" => json!(ended_on_purpose(previous, restarted, &dumps)),
+        _ => build_report(previous, native, restarted, &dumps, given["ended"].as_f64()).unwrap_or(Value::Null),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_civil_date_counts_its_days_from_1970() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+        assert_eq!(days_from_civil(2026, 11, 28), 20_785);
+    }
+
+    #[test]
+    fn a_long_native_log_keeps_its_fault_line_and_crashing_thread() {
+        let other = format!("Thread 0x2 (most recent call first):\n{}", "  File \"x.py\", line 1 in f\n".repeat(80));
+        let log = format!(
+            "Windows fatal exception: access violation\n\n{other}\n\nCurrent thread 0x1 (most recent call first):\n  File \"a.py\", line 9 in crash\n\n{other}\n\nThread 0x3 (most recent call first):\n  File \"main.py\", line 1 in <module>"
+        );
+        let out = trim_native(&log, 3000);
+        assert!(out.starts_with("Windows fatal exception: access violation"));
+        assert!(out.contains("Current thread 0x1") && out.contains("main.py") && out.contains("more thread"));
+        assert!(clen(&out) <= 3000);
+        assert_eq!(trim_native("Fatal Python error: x\nStack (most recent call first):\n  File \"a\"", 5000), "Fatal Python error: x\nStack (most recent call first):\n  File \"a\"");
+    }
+
+    #[test]
+    fn a_clean_end_writes_no_report_and_a_run_left_at_ok_does() {
+        let record = |state: &str| json!({"state": state, "version": "1.2.3", "started": 0, "stages": [["launch", 0.0], ["window", 1.25]]}).as_object().unwrap().clone();
+        assert_eq!(build_report(&record("closed"), "", false, &[], None), None);
+        assert_eq!(build_report(&record("ok"), "", true, &[], None), None);
+        let body = build_report(&record("ok"), "", false, &[], None).unwrap();
+        assert_eq!(body["message"], "Crash report: Ducky closed by itself while running");
+        let log = body["error_log"].as_str().unwrap();
+        assert!(log.contains("Started ?\nStages: launch 0.0s, window 1.2s") && log.ends_with(NO_TRACE), "{log}");
+    }
+}

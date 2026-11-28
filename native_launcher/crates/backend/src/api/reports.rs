@@ -1,16 +1,13 @@
 //! Crash reports kept on this PC, and what the page reports about itself
 //! (`frontend/boot_report.py`: `list_reports`, `send_report`, `delete_report`;
-//! `frontend/error_log.py::record_error`; `panel_api_window.py`: `report_ui_error`,
-//! `report_ui_crash`).
+//! `frontend/error_log.py`; `panel_api_window.py`: `report_ui_error`, `report_ui_crash`;
+//! `panel_api_settings.py`: the Settings → Errors and Log reads).
 //!
-//! A report is a file the app wrote when its last run ended badly: already scrubbed, and
-//! shown to the person as the exact text that is sent. Everything the page reports goes
-//! through [`scrub`] before it is stored.
-//! ponytail: writing a report (the part of `boot_report.py` that runs while the app
-//! starts) stays with the starting app; here reports are only listed, sent and deleted.
-//! ponytail: the lines the UEFN listener appends to errors.jsonl, and the old file's
-//! one-time import, are still folded into the rows by the Python backend's reader
-//! (`error_log._ingest_listener_file`); they move with the error log's reader.
+//! A report is a file a start wrote when the last run ended badly ([`boot::begin`]):
+//! already scrubbed, and shown to the person as the exact text that is sent. Everything
+//! the page reports goes through [`scrub`] before it is stored.
+//! The error log is the `events` rows of kind `error` and `activity`; the UEFN listener
+//! (Epic's Python, no database) still appends to `errors.jsonl`, folded in at each read.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +23,9 @@ use super::usage::words::{code_of, kind_of, where_of};
 use super::Api;
 use crate::store::pyjson::dumps_ascii;
 use crate::store::{account, events, now};
+
+#[path = "reports_boot.rs"]
+pub mod boot;
 
 type Fields = Map<String, Value>;
 
@@ -72,12 +72,12 @@ mod disk {
 
     /// sent = the person sent it; kept = not sent (they chose not to, or sending failed).
     /// As Python's `$`, the end may be before one last line break.
-    static REPORT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:sent|kept)-\d{8}-\d{6}(?:-\d+)?\n?\z").expect("a fixed pattern"));
+    pub static REPORT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:sent|kept)-\d{8}-\d{6}(?:-\d+)?\n?\z").expect("a fixed pattern"));
 
     /// `boot_report._dir`.
     /// ponytail: with neither LOCALAPPDATA nor APPDATA set Python looks under the home
     /// folder itself; Windows always sets them.
-    fn dir() -> PathBuf {
+    pub fn dir() -> PathBuf {
         crate::app_data_dir().join("crash")
     }
 
@@ -196,6 +196,7 @@ pub async fn record_error(api: &Api, source: &str, message: &str) {
     let Ok(store) = api.repos.store().await else {
         return;
     };
+    import_logs(store).await;
     let kind = || "error".to_string();
     if events::last_message(store, kind()).await.ok().flatten().as_deref() == Some(message.as_str()) {
         return;
@@ -253,9 +254,196 @@ pub async fn report_ui_crash(api: Arc<Api>, args: Fields) -> Result<Value, Strin
     })
 }
 
-/// The parity tests' way in (`/__rs/reports/<what>`): the text rules on their own.
+/// The old log files' one-time import (`importers/phase4.import_logs`, meta
+/// `imported:logs`): each file's lines become rows, then the file moves to `legacy/logs/`.
+const LOG_KINDS: [(&str, &str, bool); 4] = [
+    ("errors.jsonl", "error", false),
+    ("activity.jsonl", "activity", false),
+    ("agent_crashes.jsonl", "agent_crash", true),
+    ("verse_error_stats.jsonl", "verse_stat", true),
+];
+const LOGS_IMPORTED: &str = "imported:logs";
+/// The error log's two files and their row kinds (`error_log._KIND`).
+const ERRORS: (&str, &str) = ("errors.jsonl", "error");
+const ACTIVITY: (&str, &str) = ("activity.jsonl", "activity");
+
+/// The log files in App Data.
+mod logs {
+    #![allow(clippy::disallowed_methods)] // every caller is on a blocking thread
+
+    use std::fs;
+    use std::path::Path;
+
+    use serde_json::{Map, Value};
+
+    /// `_jsonl_rows`: each line that is a JSON object.
+    pub fn rows(path: &Path) -> Vec<Map<String, Value>> {
+        let raw = fs::read(path).map(|raw| String::from_utf8_lossy(&raw).into_owned()).unwrap_or_default();
+        let object = |line: &str| match serde_json::from_str(line.trim()) {
+            Ok(Value::Object(row)) => Some(row),
+            _ => None,
+        };
+        raw.lines().filter(|line| !line.trim().is_empty()).filter_map(object).collect()
+    }
+
+    /// `phase1._move_to_legacy`: into `legacy/<store>/`, replacing an older copy.
+    pub fn move_to_legacy(root: &Path, source: &Path, store: &str) {
+        let folder = root.join("legacy").join(store);
+        let Some(name) = source.file_name() else { return };
+        if source.exists() && fs::create_dir_all(&folder).is_ok() {
+            let _ = fs::remove_file(folder.join(name));
+            let _ = fs::rename(source, folder.join(name));
+        }
+    }
+
+    /// The file's lines; `None` when it is missing or empty.
+    pub fn waiting(path: &Path) -> Option<Vec<Map<String, Value>>> {
+        fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() > 0).then(|| rows(path))
+    }
+
+    pub fn empty(path: &Path) {
+        let _ = fs::write(path, "");
+    }
+}
+
+/// [`LOG_KINDS`]' import, once per database. A file that fails to import stays for the next try.
+async fn import_logs(store: &crate::store::Store) {
+    use crate::store::kv::{meta_get, meta_set};
+    if !matches!(meta_get(store, LOGS_IMPORTED.into()).await, Ok(None)) {
+        return;
+    }
+    let root = crate::app_data_dir();
+    let from = root.clone();
+    let Ok(found) = blocking(move || {
+        let present = LOG_KINDS.iter().filter(|(name, ..)| from.join(name).is_file());
+        present.map(|(name, kind, structured)| (*name, *kind, *structured, logs::rows(&from.join(name)))).collect::<Vec<_>>()
+    })
+    .await
+    else {
+        return;
+    };
+    let mut report = Map::new();
+    for (name, kind, structured, rows) in found {
+        let n = rows.len();
+        let pick = |row: Map<String, Value>| {
+            let ts = row.get("ts").cloned().unwrap_or(Value::Null);
+            if structured {
+                json!({"ts": ts, "payload": row})
+            } else {
+                json!({"ts": ts, "source": row.get("source"), "message": row.get("message")})
+            }
+        };
+        if events::insert_many(store, kind.to_string(), rows.into_iter().map(pick).collect()).await.is_err() {
+            return;
+        }
+        report.insert(kind.to_string(), json!(n));
+        let root = root.clone();
+        let _ = blocking(move || logs::move_to_legacy(&root, &root.join(name), "logs")).await;
+    }
+    let _ = meta_set(store, LOGS_IMPORTED.into(), crate::store::pyjson::dumps(&Value::Object(report))).await;
+}
+
+/// `error_log._ingest_listener_file` and the trim each read does first.
+async fn settle_log(store: &crate::store::Store, (name, kind): (&str, &str)) {
+    import_logs(store).await;
+    let path = crate::app_data_dir().join(name);
+    let read = path.clone();
+    let at = now();
+    if let Some(waiting) = blocking(move || logs::waiting(&read)).await.ok().flatten() {
+        if !fold(store, kind, waiting, at).await {
+            return; // the lines stay for the next read
+        }
+        let _ = blocking(move || logs::empty(&path)).await;
+    }
+    let _ = events::trim(store, kind.to_string(), at - ERRORS_MAX_AGE_S, ERRORS_KEPT).await;
+}
+
+/// The listener's lines with a message, as rows (the file is emptied only once they are).
+async fn fold(store: &crate::store::Store, kind: &str, waiting: Vec<Fields>, at: f64) -> bool {
+    let rows: Vec<Value> = waiting
+        .into_iter()
+        .filter(|row| row.get("message").is_some_and(crate::store::pyjson::truthy))
+        .map(|row| {
+            let ts = row.get("ts").filter(|ts| crate::store::pyjson::truthy(ts)).cloned().unwrap_or(json!(at));
+            json!({"ts": ts, "source": row.get("source"), "message": scrub(&crate::store::pyjson::pystr(&row["message"]))})
+        })
+        .collect();
+    rows.is_empty() || events::insert_many(store, kind.to_string(), rows).await.is_ok()
+}
+
+/// `format_entries(_read(name))`: newest first, `[local time] (source) message`.
+async fn log_lines(api: &Api, file: (&str, &str)) -> Vec<String> {
+    let Ok(store) = api.repos.store().await else { return Vec::new() };
+    settle_log(store, file).await;
+    let rows = events::newest(store, file.1.to_string(), ERRORS_KEPT, None).await.unwrap_or_default();
+    blocking(move || {
+        let stamps = boot::local_all("%Y-%m-%d %H:%M:%S", &rows.iter().map(|row| row["ts"].as_f64().unwrap_or(0.0)).collect::<Vec<_>>());
+        let line = |(row, stamp): (&Value, String)| format!("[{stamp}] ({}) {}", text(&row["source"]), scrub(&text(&row["message"])));
+        rows.iter().zip(stamps).map(line).collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// `error_log._clear`: the rows, and the file the listener appends to.
+async fn clear_log_of(api: &Api, (name, kind): (&'static str, &str)) {
+    if let Ok(store) = api.repos.store().await {
+        import_logs(store).await;
+        let _ = events::clear(store, kind.to_string()).await;
+    }
+    let _ = blocking(move || fs_write_empty(&crate::app_data_dir().join(name))).await;
+}
+
+#[allow(clippy::disallowed_methods)] // callers are on a blocking thread
+fn fs_write_empty(path: &std::path::Path) {
+    if let Some(folder) = path.parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    let _ = std::fs::write(path, "");
+}
+
+/// `get_errors`: Settings → Errors.
+pub async fn get_errors(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    Ok(json!(log_lines(&api, ERRORS).await))
+}
+
+/// `get_log`: Settings → Log.
+pub async fn get_log(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    Ok(json!(log_lines(&api, ACTIVITY).await))
+}
+
+pub async fn clear_errors(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    clear_log_of(&api, ERRORS).await;
+    Ok(json!([]))
+}
+
+/// `clear_log`. ponytail: Python also empties the window's in-memory log; Rust keeps none.
+pub async fn clear_log(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    clear_log_of(&api, ACTIVITY).await;
+    Ok(json!([]))
+}
+
+/// `get_log_counts` (`error_log.counts`): how many lines each holds, without reading them.
+pub async fn get_log_counts(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    let mut out = Map::new();
+    for (key, file) in [("errors", ERRORS), ("log", ACTIVITY)] {
+        let n = match api.repos.store().await {
+            Ok(store) => {
+                settle_log(store, file).await;
+                events::count(store, file.1.to_string()).await.unwrap_or(0)
+            }
+            Err(_) => 0,
+        };
+        out.insert(key.to_string(), json!(n));
+    }
+    Ok(Value::Object(out))
+}
+
+/// The parity tests' way in (`/__rs/reports/<what>`): the text rules on their own; the
+/// crash report's (`boot_report`, `trim_native`, `ended_on_purpose`) take `text` as JSON.
 pub fn check(what: &str, text: &str) -> Value {
     match what {
+        "boot_report" | "trim_native" | "ended_on_purpose" => boot::check(what, &serde_json::from_str(text).unwrap_or_default()),
         "scrub" => scrub(text).into(),
         "kind" => kind_of(text).into(),
         "where" => where_of(text).into(),

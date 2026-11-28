@@ -274,3 +274,155 @@ def test_a_page_crash_is_kept_scrubbed(page) -> None:
     assert [row["source"] for row in rows["ui_crash"][::-1]] == ["S" * 128, "", "", "", "", "Only a label", "plugin-panel"]
     assert rows["ui_crash"][0]["message"] == "Zoë — ünïcödé" and rows["ui_crash"][1]["payload"]["message"] == "5"
     assert [name for name, _props in queued] == ["ui.crash"] * 7 and queued[1][1] == {"code": "boundary"} and queued[6][1] == {"code": "plugin-panel"}
+
+
+_STACK = "Thread 0x0000{n} (most recent call first):\n" + '  File "C:\\\\app\\\\mod{n}.py", line {n} in f{n}\n' * 30
+_NATIVE = (
+    "Windows fatal exception: access violation\n\nCurrent thread 0x01 (most recent call first):\n  File \"a.py\", line 1 in x\n\n"
+    + "Windows fatal exception: code 0xc0000005\n\n"
+    + "\n\n".join(_STACK.format(n=n) for n in range(2, 9))
+    + "\n\nCurrent thread 0x09 (most recent call first):\n  File \"crash.py\", line 9 in boom\n  File \"run.py\", line 2 in go\n\n"
+    + "Thread 0x10 (most recent call first):\n  File \"main.py\", line 1 in <module>\n"
+)
+_BEAT = {"at": 1_795_000_100, "free_gb": 0.4, "total_gb": 16, "commit_gb": 30, "commit_limit_gb": 32, "app_gb": 1.25, "webview_gb": 2.5,
+         "agents": 3, "agents_n": 5, "agents_mb": 3000, "threads": 120, "top_other": [["C:\\Users\\bob\\game.exe", 9000], ["chrome", 700], "bad"]}  # fmt: skip
+_PREVIOUS = {
+    "version": "1.2.3", "started": 1_795_000_000.5, "pid": 4242, "os": "Windows 11", "python": "3.12.1", "state": "ok",
+    "stages": [["launch", 0.0], ["window", 1.25], ["bad"], "x", ["api", "2.35"]],
+}  # fmt: skip
+_LAUNCHER = {"exit_code": 0, "exit_reason": "endsession", "started": 1_795_000_000, "backend_pid": 4242, "stages": [["hello", 0.5]], "error": "e" * 900}
+
+
+def _boot_cases() -> list[dict]:
+    p = _PREVIOUS
+    return [
+        {"previous": {}}, {"previous": {**p, "state": "closed"}}, {"previous": {**p, "state": "closed"}, "native": _NATIVE},
+        {"previous": p}, {"previous": p, "restarted": True}, {"previous": {**p, "launcher": _LAUNCHER}},
+        {"previous": {**p, "launcher": {**_LAUNCHER, "exit_reason": "window"}}},
+        {"previous": {**p, "launcher": {**_LAUNCHER, "backend_pid": 1}}},
+        {"previous": {**p, "launcher": _LAUNCHER, "launcher_carried": 1_795_000_000}},
+        {"previous": {**p, "launcher": _LAUNCHER}, "dumps": [{"name": "a.dmp", "at": 1_795_000_200, "summary": "access violation", "cause": "WebView2"}]},
+        {"previous": {**p, "state": "starting"}}, {"previous": {**p, "state": "fatal", "error": "Boom at C:\\Users\\bob\\x"}},
+        {"previous": {**p, "state": "stuck", "reported": True}}, {"previous": {**p, "state": "stuck"}, "native": "  "},
+        {"previous": {**p, "managed_error": "System.Exception: x", "permissions": {"mic": "granted", "screen": "no", "automation": "denied"}}},
+        {"previous": {**p, "heartbeat": _BEAT}, "ended": 1_795_000_130.4}, {"previous": {**p, "heartbeat": _BEAT}},
+        {"previous": {**p, "heartbeat": {"at": 1_795_000_100}, "beats": [{"at": 1_795_000_000, "app_gb": 1, "free_gb": 8}, {"at": 1_795_000_150, "app_gb": 2.5, "free_gb": 6}]}},
+        {"previous": {**p, "beats": [{"at": 1}, {"at": 0}, "x"]}}, {"previous": {**p, "started": 0, "stages": None, "version": None}},
+        {"previous": p, "native": _NATIVE}, {"previous": {**p, "state": "launching"}, "native": "Fatal Python error: Aborted\n\nThread 0x01:\n  in x"},
+        {"previous": p, "native": "x" * 6000}, {"previous": p, "dumps": [{"name": f"d{n}.dmp", "summary": f"s{n}"} for n in range(5)]},
+        {"previous": {**p, "launcher": {"exit_code": 3, "exit_reason": "killed"}, "error": "Zoë someone@example.com ünïcödé" * 400}},
+    ]  # fmt: skip
+
+
+def test_a_crash_report_is_built_the_same(rust_store) -> None:
+    from frontend import boot_report
+
+    loading = boot_report._dir().parent / "uefn_plugins" / ".loading"
+    loading.mkdir(parents=True, exist_ok=True)
+    (loading / "store-thing.4242.json").write_text(json.dumps({"plugin": "store-thing", "version": "1.0"}), encoding="utf-8")
+    (loading / "other.4243.json").write_text(json.dumps({"plugin": "other"}), encoding="utf-8")
+
+    def ours(what: str, case: dict) -> Any:
+        status, answer = rust_store.request(f"/__rs/reports/{what}", {"text": json.dumps(case)})
+        assert status == 200, answer
+        return answer
+
+    built = []
+    for case in _boot_cases():
+        args = {"restarted": case.get("restarted", False), "dumps": case.get("dumps", []), "ended": case.get("ended")}
+        theirs = boot_report.build_report(case["previous"], case.get("native", ""), **args)
+        assert ours("boot_report", case) == theirs, case
+        assert ours("ended_on_purpose", case) == boot_report.ended_on_purpose(case["previous"], restarted=args["restarted"], dumps=args["dumps"]), case
+        built.append(theirs)
+    assert built[0] is None and built[1] is None and built[4] is None and built[5] is None and built[3]["source"] == "crash"
+    assert "Loading when it closed: store-thing 1.0" in built[3]["error_log"] and "bob" not in json.dumps(built)
+    for native, limit in ((_NATIVE, 5000), (_NATIVE, 1500), (_NATIVE, 300), ("", 5000), ("plain text", 5000), ("Windows fatal exception: x", 10)):
+        assert ours("trim_native", {"native": native, "limit": limit}) == boot_report.trim_native(native, limit), (native[:40], limit)
+
+
+@pytest.fixture
+def logs(rust_store, python):
+    """``logs.each(fill, steps)``: per backend from no rows, ``fill(folder)`` lays the files
+    out, then the steps run; per backend the answers, the rows per kind and the files left."""
+    from backend.store.importers import phase1
+    from backend.store.repos import events
+    from frontend import error_log
+
+    from .test_store_account_rows import _meta, _sql
+
+    folder = error_log._path("errors.jsonl").parent
+    kinds = ("error", "activity", "agent_crash", "verse_stat")
+
+    def files() -> dict:
+        found = {path.relative_to(folder).as_posix(): path.read_text(encoding="utf-8") for path in folder.rglob("*.jsonl")}
+        return dict(sorted(found.items()))
+
+    class Logs:
+        @staticmethod
+        def each(fill, steps: list, imported: bool = True) -> tuple:
+            seen = []
+            for call in (python.call, rust_store.call):
+                for kind in kinds:
+                    events.clear(kind)
+                for path in folder.rglob("*.jsonl"):
+                    path.unlink()
+                if imported:
+                    _sql("INSERT OR REPLACE INTO meta(key, value, updated) VALUES ('imported:logs', '{}', 0)")
+                else:
+                    _sql("DELETE FROM meta WHERE key='imported:logs'")
+                phase1.reset_for_tests()
+                fill(folder)
+                answers = [plain(call(*step)) for step in steps]
+                rows = {kind: events.newest(kind, limit=100) for kind in kinds}
+                seen.append((answers, rows, files(), _meta("imported:logs")))
+            theirs, ours = seen
+            for name, mine, yours in zip(("answers", "rows", "files", "import report"), ours, theirs):
+                assert mine == yours, f"{name}:\n rust   {mine}\n python {yours}"
+            return theirs
+
+    return Logs
+
+
+def _jsonl(*rows: Any) -> str:
+    return "".join((row if isinstance(row, str) else json.dumps(row)) + "\n" for row in rows)
+
+
+def test_the_error_log_reads_folds_and_clears_the_same(logs) -> None:
+    home = str(Path.home())
+    at = 1_795_000_000.75
+
+    def fill(folder: Path) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        listener = [
+            {"ts": at, "source": "listener", "message": f"failed in {home}\\x for someone@example.com"},
+            {"ts": at + 1, "source": "listener", "message": ""}, "not json", "", "[1]", {"ts": at + 2, "message": 404},
+            {"ts": at + 3, "source": None, "message": "Zoë ünïcödé"},
+        ]  # fmt: skip
+        (folder / "errors.jsonl").write_text(_jsonl(*listener), encoding="utf-8")
+        (folder / "activity.jsonl").write_text(_jsonl({"ts": at, "source": "panel", "message": "opened"}), encoding="utf-8")
+
+    steps = [("get_log_counts",), ("get_errors",), ("get_log",), ("get_errors",), ("clear_errors",), ("get_log_counts",), ("clear_log",), ("get_log",)]
+    answers, rows, files, _report = logs.each(fill, steps)
+    said = [answer[1]["result"] for answer in answers]
+    assert said[0] == {"errors": 3, "log": 1} and said[4] == [] and said[5] == {"errors": 0, "log": 1} and said[7] == []
+    assert len(said[1]) == 3 and said[1][0].endswith(" Zoë ünïcödé") and said[1][1].endswith(" 404")
+    assert said[1][2].startswith("[") and "(listener) failed in ~\\x for [email]" in said[1][2] and home not in json.dumps(said)
+    assert said[2] == [said[2][0]] and said[2][0].endswith("(panel) opened") and said[3] == said[1]
+    assert rows["error"] == rows["activity"] == [] and files == {"activity.jsonl": "", "errors.jsonl": ""}
+
+
+def test_the_old_log_files_are_imported_once_the_same(logs) -> None:
+    def fill(folder: Path) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "errors.jsonl").write_text(_jsonl({"ts": 5, "source": "old", "message": "kept from before"}, "bad", {"message": "no time"}), encoding="utf-8")
+        (folder / "activity.jsonl").write_text(_jsonl({"ts": 6, "source": "panel", "message": "opened"}), encoding="utf-8")
+        (folder / "agent_crashes.jsonl").write_text(_jsonl({"ts": 7, "agent": "claude", "code": 3}, {"x": 1}), encoding="utf-8")
+        legacy = folder / "legacy" / "logs"
+        legacy.mkdir(parents=True, exist_ok=True)
+        (legacy / "agent_crashes.jsonl").write_text("an older copy\n", encoding="utf-8")
+
+    _answers, rows, files, report = logs.each(fill, [("get_log_counts",), ("get_log_counts",)], imported=False)
+    assert json.loads(report) == {"error": 3, "activity": 1, "agent_crash": 2}
+    assert [row["message"] for row in rows["error"]] == ["kept from before", "no time"] and rows["agent_crash"][1]["payload"] == {"x": 1}
+    assert sorted(files) == ["legacy/logs/activity.jsonl", "legacy/logs/agent_crashes.jsonl", "legacy/logs/errors.jsonl"]
+    assert files["legacy/logs/agent_crashes.jsonl"].startswith('{"ts": 7')
