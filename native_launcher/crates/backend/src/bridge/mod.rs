@@ -1,8 +1,11 @@
 //! The UEFN listener bridge: its HTTP client ([`listener`]) and the editor lease every
-//! write takes ([`gateway`]), and a Verse build's save-first step ([`save_first`]). No panel method lives here; Epic's and the person's nested
+//! write takes ([`gateway`]), a Verse build's save-first step ([`save_first`]), the island
+//! watch's host ([`island_host`]) and the guard against the other PC's locks ([`island_locks`]). No panel method lives here; Epic's and the person's nested
 //! MCP servers are `crate::mcp::nested`.
 
 pub mod gateway;
+pub mod island_host;
+pub mod island_locks;
 pub mod listener;
 pub mod save_first;
 
@@ -20,7 +23,9 @@ pub fn methods() -> HashMap<&'static str, Method> {
 }
 
 /// Test routes: one listener command on a stand-in listener's port, its health, and the lease.
-pub fn routes(_api: Arc<Api>) -> Router {
+pub fn routes(api: Arc<Api>) -> Router {
+    // The test backend stands for the app process.
+    island_host::install(Arc::clone(&api));
     let send = |Json(body): Json<Value>| async move {
         let client = listener::listener();
         if let Some(port) = body["port"].as_u64().and_then(|p| u16::try_from(p).ok()) {
@@ -55,7 +60,35 @@ pub fn routes(_api: Arc<Api>) -> Router {
         let ran = save_first::around(body["command"].as_str().unwrap_or_default(), async { true }).await;
         Json(json!({"ran": ran}))
     };
+    // The island watch's host and the lock guard: `uefn_running` stands for the process check.
+    let island = move |Json(body): Json<Value>| async move {
+        let client = listener::listener();
+        if let Some(port) = body["port"].as_u64().and_then(|p| u16::try_from(p).ok()) {
+            client.set_port(port);
+        }
+        island_host::set_uefn_running_for_tests(body["uefn_running"].as_bool());
+        Json(match body["op"].as_str().unwrap_or_default() {
+            "open_island" => json!({"island": island_host::open_island().await}),
+            "wake" => {
+                island_host::wake();
+                Value::Null
+            }
+            // The lock list a watch round would have written.
+            "set_locks" => {
+                let Some(api) = island_host::app() else { return Json(Value::Null) };
+                let Ok(store) = api.repos.store().await else { return Json(Value::Null) };
+                let written = crate::store::kv::set_doc(store, "workspace_state", "island_locks".into(), body["doc"].clone()).await;
+                json!({"ok": written.is_ok()})
+            }
+            "lock_refusal" => {
+                let params = body.get("params").cloned().unwrap_or(json!({}));
+                json!({"refusal": client.lock_refusal(client.port(), body["command"].as_str().unwrap_or_default(), &params).await})
+            }
+            _ => Value::Null,
+        })
+    };
     Router::new()
+        .route("/__rs/bridge/island", post(island))
         .route("/__rs/bridge/save_first", post(save_first))
         .route("/__rs/bridge/send", post(send))
         .route("/__rs/bridge/health", post(health))

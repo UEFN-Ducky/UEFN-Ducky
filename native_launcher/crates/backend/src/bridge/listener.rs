@@ -18,6 +18,8 @@ const BUSY_RETRY_SLEEP_S: f64 = 0.15;
 const BUSY_RETRY_SLEEP_MAX_S: f64 = 1.0;
 const BUSY_FAIL_FAST_S: f64 = 10.0;
 const CACHE_MAX_ENTRIES: usize = 256;
+/// `_HEALTH_FAIL_FAST_SEC`: the lock guard's ask for the open island.
+const HEALTH_FAIL_FAST_S: f64 = 0.35;
 
 pub const BUSY_HINT: &str = "Listener busy — another editor command is still running. \
                              Call only ONE heavy editor tool per assistant message; wait for its result before the next. \
@@ -255,11 +257,16 @@ impl Listener {
             }
         }
         let port = self.port();
+        let refused = self.lock_refusal(port, command, params).await;
+        if !refused.is_empty() {
+            return Err(BridgeError::Failed(format!("UEFN command '{command}' refused: {refused}")));
+        }
         let body = {
             let _one_at_a_time = self.lock.lock().await;
             self.post(port, command, params, timeout).await?
         };
         *self.last_ok.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        super::island_host::on_uefn_call_ok();
         if body["success"] != true {
             let error = body["error"].as_str().map(str::to_string).unwrap_or_else(|| if body["error"].is_null() { "Unknown error".into() } else { body["error"].to_string() });
             let tb = body["traceback"].as_str().unwrap_or_default();
@@ -277,6 +284,36 @@ impl Listener {
             cache.insert(key, (Instant::now() + Duration::from_secs_f64(ttl), result.clone()));
         }
         Ok(result)
+    }
+}
+
+impl Listener {
+    /// `_island_lock_refusal`: why `command` must not run (the other PC holds a file it
+    /// changes), "" otherwise. Asks the listener for its island only for a guarded command
+    /// with targets, and `revision_targets` only when another PC holds locks. Anything
+    /// unknown lets the command through.
+    pub async fn lock_refusal(&self, port: u16, command: &str, params: &Value) -> String {
+        use super::island_locks::{guarded, refusal_for, targets};
+        let Some(api) = super::island_host::app().filter(|_| guarded(command)) else { return String::new() };
+        let idents = targets(command, params);
+        if idents.is_empty() {
+            return String::new();
+        }
+        let health = self.health(HEALTH_FAIL_FAST_S).await.unwrap_or_default();
+        let island = health["island_dir"].as_str().unwrap_or_default();
+        if island.is_empty() {
+            return String::new();
+        }
+        let locks = crate::verse_editor::island_watch::others_locks(api, island).await;
+        let Some(locks) = locks.as_object().filter(|locks| !locks.is_empty()) else { return String::new() };
+        let answer = {
+            let _one_at_a_time = self.lock.lock().await;
+            self.post(port, "revision_targets", &json!({"paths": idents}), 10.0).await
+        };
+        match answer {
+            Ok(body) if body["success"] == true => refusal_for(&idents, locks, &body["result"]["targets"]),
+            _ => String::new(),
+        }
     }
 }
 
