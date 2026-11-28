@@ -181,7 +181,7 @@ fn inflight() -> (Vec<Value>, usize) {
 // ----------------------------------------------------------------------- whose process is it
 
 /// What a Ducky process is, from its command line.
-fn role(cmdline: &[String]) -> &'static str {
+pub(super) fn role(cmdline: &[String]) -> &'static str {
     let args = cmdline.iter().skip(1).map(String::as_str).collect::<Vec<_>>().join(" ").to_lowercase();
     let spaced = format!(" {args}");
     if args.contains("--shared-daemon") {

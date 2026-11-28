@@ -15,6 +15,7 @@
 //! does; a start fetches it again ([`settle_at_start`]).
 
 mod login;
+pub mod tools;
 
 use std::process::{Command, Stdio};
 use std::sync::Arc;
