@@ -1,7 +1,10 @@
 //! The MCP server agents connect to: stdio ([`serve_stdio`]) and streamable HTTP
-//! (`POST /mcp`, [`router`]). No tool runs here yet: every call passes through to the
-//! Python tool server ([`super::passthrough`]), which still applies each chat's mode,
-//! plan and lane gates, its deadlines and its usage counts.
+//! (`POST /mcp`, [`router`]). A tool in the Rust table (`crate::tools::run`) runs here,
+//! behind the gates Python puts around it ([`super::gates`]); every other call passes
+//! through to the Python tool server ([`super::passthrough`]), which applies its own.
+//! Only the app's process has what the gates read (the chats, the question broker), so a
+//! stdio agent's process relays to the app's `/mcp` once the app has [`publish`]ed it,
+//! and passes everything through to Python while it has not.
 //!
 //! What makes a start fast: `initialize` and `tools/list` are answered from the tool
 //! server's last answers, and the list is asked again beside the agent's turn; a new
@@ -12,7 +15,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -24,8 +27,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use super::limits;
 use super::passthrough::{identity_from_env, Upstream};
+use super::{gates, limits};
+use crate::api::Api;
 
 /// The adapter's words for a call the tool server dropped (`_RESTARTED`, `_DOWN`).
 pub const RESTARTED: &str = "Ducky's tool server restarted while this call was running, so it may not have finished. \
@@ -35,6 +39,31 @@ pub const DOWN: &str = "UEFN Ducky is not running or is restarting, so this did 
 const SESSION_HEADER: &str = "mcp-session-id";
 /// A JSON object of identity fields (`IDENTITY_ENV`'s keys) for an HTTP agent.
 const IDENTITY_HEADER: &str = "x-ducky-identity";
+/// The secret a relay shows the app's `/mcp`: any local process could reach the port.
+const TOKEN_HEADER: &str = "x-ducky-mcp-token";
+/// Where the app says its `/mcp` is: `{"url", "token", "pid"}` in the data folder.
+pub const PUBLISHED: &str = "rust_mcp.json";
+
+/// The token `/mcp` asks for, once [`publish`]ed.
+static TOKEN: Mutex<String> = Mutex::new(String::new());
+
+/// The app serves `/mcp` at `origin` (`http://127.0.0.1:<port>`): stdio agents relay to it.
+/// From then on `/mcp` answers only a caller with the token written beside it.
+pub async fn publish(origin: &str) -> std::io::Result<()> {
+    let token = crate::api::uuid4();
+    *TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = token.clone();
+    let state = json!({"url": format!("{}/mcp", origin.trim_end_matches('/')), "token": token, "pid": std::process::id()});
+    let dir = crate::app_data_dir();
+    tokio::fs::create_dir_all(&dir).await?;
+    let temp = dir.join(format!("{PUBLISHED}.{}.tmp", std::process::id()));
+    tokio::fs::write(&temp, state.to_string()).await?;
+    tokio::fs::rename(&temp, dir.join(PUBLISHED)).await
+}
+
+fn allowed(headers: &HeaderMap) -> bool {
+    let token = TOKEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    token.is_empty() || headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) == Some(token.as_str())
+}
 
 /// The tool server's last `initialize` and `tools/list` answers, for the token that gave them.
 #[derive(Default)]
@@ -59,16 +88,19 @@ fn revision(list: &Value) -> &str {
     list["_meta"]["revision"].as_str().unwrap_or_default()
 }
 
-/// One agent: its link to Python, and (stdio) where its notifications go.
+/// One agent: its link to Python, and (stdio) where its notifications go. With the app's
+/// `api` the Rust tools run here; without it (a stdio process alone) every call passes through.
 pub struct Session {
     pub upstream: Arc<Upstream>,
     notify: Option<mpsc::UnboundedSender<Value>>,
+    identity: Value,
+    api: Option<Arc<Api>>,
 }
 
 impl Session {
-    pub async fn open(identity: Value, notify: Option<mpsc::UnboundedSender<Value>>) -> std::io::Result<Arc<Session>> {
-        let upstream = Upstream::connect(&crate::app_data_dir(), identity).await?;
-        let session = Arc::new(Session { upstream, notify });
+    pub async fn open(identity: Value, notify: Option<mpsc::UnboundedSender<Value>>, api: Option<Arc<Api>>) -> std::io::Result<Arc<Session>> {
+        let upstream = Upstream::connect(&crate::app_data_dir(), identity.clone()).await?;
+        let session = Arc::new(Session { upstream, notify, identity, api });
         let mut notes = session.upstream.notes.subscribe();
         let weak = Arc::downgrade(&session);
         tokio::spawn(async move {
@@ -152,6 +184,11 @@ impl Session {
     async fn call(&self, id: &Value, params: &Value) -> Value {
         let name = params["name"].as_str().unwrap_or_default();
         let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+        if let Some(api) = &self.api {
+            if let Some(result) = self.call_here(api, name, &arguments).await {
+                return result;
+            }
+        }
         let inner = limits::inner_name(name, &arguments).to_string();
         let work = self.upstream.request(id, "tools/call", params);
         let frame = match limits::call_limit(name, &inner, false) {
@@ -173,16 +210,119 @@ impl Session {
             },
         }
     }
+
+    /// A Rust table tool, gated as Python gates it; None = not one, so it passes through.
+    async fn call_here(&self, api: &Api, name: &str, arguments: &Value) -> Option<Value> {
+        // The future only starts once awaited, past the gates.
+        let work = crate::tools::run(name, arguments, &self.identity)?;
+        if let Some(why) = gates::before(api, name, &self.identity).await {
+            return Some(refusal(&why));
+        }
+        let started = Instant::now();
+        let (result, timed_out) = match limits::call_limit(name, name, false) {
+            Some(limit) => match tokio::time::timeout(Duration::from_secs_f64(limit), work).await {
+                Ok(result) => (result, false),
+                Err(_) => (refusal(&limits::timed_out_message(name, limit)), true),
+            },
+            None => (work.await, false),
+        };
+        gates::after(api, name, arguments, &self.identity, &result, started, timed_out).await;
+        Some(result)
+    }
 }
 
 fn refusal(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
 
-/// Serve one agent on this process's stdin/stdout until stdin closes.
+/// The app's published `/mcp` (url, token), when its process is alive.
+async fn published() -> Option<(String, String)> {
+    let raw = tokio::fs::read_to_string(crate::app_data_dir().join(PUBLISHED)).await.ok()?;
+    let state: Value = serde_json::from_str(&raw).ok()?;
+    let pid = state["pid"].as_i64()?;
+    let alive = tokio::task::spawn_blocking(move || crate::proc::table().contains_key(&pid)).await.unwrap_or(false);
+    let (url, token) = (state["url"].as_str()?.to_string(), state["token"].as_str()?.to_string());
+    alive.then_some((url, token))
+}
+
+/// Serve one agent on this process's stdin/stdout until stdin closes: through the app's
+/// `/mcp` when it is published, else straight to the Python tool server.
 pub async fn serve_stdio() -> std::io::Result<()> {
+    match published().await {
+        Some((url, token)) => relay_stdio(url, token).await,
+        None => serve_stdio_direct().await,
+    }
+}
+
+/// Each stdin line is one POST to the app's `/mcp`, its answer one stdout line.
+/// ponytail: no server notifications reach a relayed agent (progress, list_changed); a
+/// relay that needs them holds an SSE stream open on `GET /mcp`.
+async fn relay_stdio(url: String, token: String) -> std::io::Result<()> {
+    let client = reqwest::Client::builder().no_proxy().build().map_err(std::io::Error::other)?;
+    // A header is ASCII: a path or ducky name outside it goes as JSON's `\uXXXX`.
+    let identity: String = identity_from_env()
+        .to_string()
+        .encode_utf16()
+        .map(|unit| if unit < 0x80 { char::from(unit as u8).to_string() } else { format!("\\u{unit:04x}") })
+        .collect();
+    let sid: Arc<Mutex<String>> = Arc::default();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-    let session = Session::open(identity_from_env(), Some(out_tx.clone())).await?;
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(msg) = out_rx.recv().await {
+            let mut line = msg.to_string().into_bytes();
+            line.push(b'\n');
+            if stdout.write_all(&line).await.is_err() || stdout.flush().await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        if !msg.is_object() {
+            continue;
+        }
+        let (client, url, token, identity, sid, out) = (client.clone(), url.clone(), token.clone(), identity.clone(), Arc::clone(&sid), out_tx.clone());
+        tokio::spawn(async move {
+            let current = sid.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut request = client
+                .post(&url)
+                .header(TOKEN_HEADER, &token)
+                .header(IDENTITY_HEADER, &identity)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(msg.to_string());
+            if !current.is_empty() {
+                request = request.header(SESSION_HEADER, &current);
+            }
+            let answer = match request.send().await {
+                Ok(response) => {
+                    if let Some(new) = response.headers().get(SESSION_HEADER).and_then(|v| v.to_str().ok()) {
+                        *sid.lock().unwrap_or_else(|e| e.into_inner()) = new.to_string();
+                    }
+                    if response.status() == StatusCode::ACCEPTED {
+                        return;
+                    }
+                    response.bytes().await.ok().and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+                }
+                Err(_) => None,
+            };
+            let Some(id) = msg.get("id").filter(|id| !id.is_null()).cloned() else { return };
+            let _ = out.send(answer.unwrap_or_else(|| json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": DOWN}})));
+        });
+    }
+    let current = sid.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !current.is_empty() {
+        let _ = client.delete(&url).header(TOKEN_HEADER, &token).header(SESSION_HEADER, &current).send().await;
+    }
+    drop(out_tx);
+    let _ = writer.await;
+    Ok(())
+}
+
+async fn serve_stdio_direct() -> std::io::Result<()> {
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let session = Session::open(identity_from_env(), Some(out_tx.clone()), None).await?;
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(msg) = out_rx.recv().await {
@@ -215,18 +355,27 @@ pub async fn serve_stdio() -> std::io::Result<()> {
 
 type Sessions = Mutex<HashMap<String, Arc<Session>>>;
 
+#[derive(Clone)]
+struct Served {
+    sessions: Arc<Sessions>,
+    api: Arc<Api>,
+}
+
 /// `POST /mcp` (and `DELETE /mcp` to end a session). Calls run as long as their tool:
 /// merge this outside the no-freeze guard, as the build and sign-in routes are.
-pub fn router() -> Router {
-    let sessions: Arc<Sessions> = Arc::default();
-    Router::new().route("/mcp", post(post_mcp).delete(delete_mcp)).with_state(sessions)
+pub fn router(api: Arc<Api>) -> Router {
+    let served = Served { sessions: Arc::default(), api };
+    Router::new().route("/mcp", post(post_mcp).delete(delete_mcp)).with_state(served)
 }
 
 fn session_id(headers: &HeaderMap) -> String {
     headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string()
 }
 
-async fn post_mcp(State(sessions): State<Arc<Sessions>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn post_mcp(State(Served { sessions, api }): State<Served>, headers: HeaderMap, body: Bytes) -> Response {
+    if !allowed(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}))).into_response();
     };
@@ -247,7 +396,7 @@ async fn post_mcp(State(sessions): State<Arc<Sessions>>, headers: HeaderMap, bod
                 .and_then(|v| serde_json::from_str::<Value>(v).ok())
                 .filter(Value::is_object)
                 .unwrap_or_else(identity_from_env);
-            match Session::open(identity, None).await {
+            match Session::open(identity, None, Some(api)).await {
                 Ok(session) => {
                     let sid = crate::api::uuid4();
                     sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(sid.clone(), Arc::clone(&session));
@@ -268,7 +417,10 @@ async fn post_mcp(State(sessions): State<Arc<Sessions>>, headers: HeaderMap, bod
     response
 }
 
-async fn delete_mcp(State(sessions): State<Arc<Sessions>>, headers: HeaderMap) -> StatusCode {
+async fn delete_mcp(State(Served { sessions, .. }): State<Served>, headers: HeaderMap) -> StatusCode {
+    if !allowed(&headers) {
+        return StatusCode::FORBIDDEN;
+    }
     let gone = sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&session_id(&headers));
     match gone {
         Some(session) => {

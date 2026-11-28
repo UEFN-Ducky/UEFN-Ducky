@@ -1,12 +1,11 @@
-//! The MCP server agents connect to ([`server`]), its calls' time limits ([`limits`]), its
-//! link to the Python tool server ([`passthrough`]) and the nested MCP servers it calls
-//! ([`nested`]). No panel method lives here.
+//! The MCP server agents connect to ([`server`]), the gates around a Rust tool's call
+//! ([`gates`]), its calls' time limits ([`limits`]), its link to the Python tool server
+//! ([`passthrough`]) and the nested MCP servers it calls ([`nested`]). No panel method
+//! lives here.
 //!
-//! Tools that move to Rust come from `crate::tools` (R4-T) — the shape agreed for it:
-//! `tools::catalog() -> Vec<Value>` (finished, lean tools/list rows) and
-//! `tools::run(name, &args, &identity) -> Option<impl Future<Output = Value>>` (a
-//! CallToolResult body; None = not a Rust tool, so it passes through).
+//! A tool in `crate::tools::table()` runs here; any other passes through to Python.
 
+pub mod gates;
 pub mod limits;
 pub mod nested;
 pub mod passthrough;
@@ -25,9 +24,10 @@ pub fn methods() -> HashMap<&'static str, Method> {
     HashMap::new()
 }
 
-/// Test routes: `/mcp` itself, and `/__rs/mcp/limit` (a call's limit and the words an
-/// agent hears past it, for any name and arguments).
-pub fn routes(_api: Arc<Api>) -> Router {
+/// Test routes: `/mcp` itself, `/__rs/mcp/limit` (a call's limit and the words an agent
+/// hears past it, for any name and arguments), `/__rs/mcp/gate` (the refusal a Rust tool's
+/// call gets before it runs) and `/__rs/mcp/publish` (stdio agents relay to this `/mcp`).
+pub fn routes(api: Arc<Api>) -> Router {
     let limit = |Json(body): Json<Value>| async move {
         let name = body["name"].as_str().unwrap_or_default();
         let args = body.get("arguments").cloned().unwrap_or(json!({}));
@@ -45,5 +45,25 @@ pub fn routes(_api: Arc<Api>) -> Router {
             Err(error) => json!({"ok": false, "error": error}),
         })
     };
-    server::router().merge(Router::new().route("/__rs/mcp/limit", post(limit)).route("/__rs/mcp/nested", post(nested)))
+    let gated = Arc::clone(&api);
+    let gate = move |Json(body): Json<Value>| async move {
+        let name = body["name"].as_str().unwrap_or_default();
+        // `mode`: that mode's block alone, without a chat to read it from.
+        let why = match body["mode"].as_str() {
+            Some(mode) => Some(gates::mode_block_reason(mode, name)).filter(|why| !why.is_empty()),
+            None => gates::before(&gated, name, &body["identity"]).await,
+        };
+        Json(json!({"refusal": why}))
+    };
+    let publish = |Json(body): Json<Value>| async move {
+        let done = server::publish(body["origin"].as_str().unwrap_or_default()).await;
+        Json(json!({"ok": done.is_ok()}))
+    };
+    server::router(api).merge(
+        Router::new()
+            .route("/__rs/mcp/limit", post(limit))
+            .route("/__rs/mcp/nested", post(nested))
+            .route("/__rs/mcp/gate", post(gate))
+            .route("/__rs/mcp/publish", post(publish)),
+    )
 }

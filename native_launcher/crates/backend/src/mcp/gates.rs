@@ -1,0 +1,353 @@
+//! What runs around a tool call the Rust tool table serves (`shared_mcp._call_tool` and
+//! `server.ProtectedFastMCP._guarded_call`), in their order:
+//!
+//! 1. the chat's mode (agent / ask / plan) from the host's turn checkpoint, never from the
+//!    client (`call_mode.calling_mode`), and its block (`plan_safe.mode_tool_block_reason`);
+//! 2. strict file protection's audited tools (`ai_ignore.require_safe_tool`);
+//! 3. a write waits while the chat has a question open (`rpc.wait_for_question_answers`);
+//! 4. an unnamed chat names itself first (`chat_title.require_self_name`);
+//! 5. after the call: a check that passed is kept as the run's evidence
+//!    (`verify_evidence.record_result`) and the call is counted (`usage_stats.tool_done`).
+//!
+//! Each refusal is the words Python's exception carries: the agent reads them as the
+//! call's error text. The tools in the table are all bare names (no `ducky_call_tool`,
+//! no `server__tool`), which is all [`mode_block_reason`] has to judge.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use super::limits::QUICK_READS;
+use crate::api::Api;
+use crate::store::pyjson::{pystr, truthy};
+
+/// `plan_safe.ASK_READ_TOOLS`.
+pub const ASK_READ_TOOLS: &[&str] = &[
+    "workspace_read_file", "workspace_read_files", "workspace_list_dir", "workspace_tree", "workspace_search",
+    "workspace_find", "workspace_file_outline", "view_image", "workspace_list_verse_errors", "workspace_editor_get_state",
+    "web_search", "web_fetch", "web_video", "web_github", "sandbox_open", "sandbox_look", "sandbox_output", "ducky_health",
+    "ducky_get_tools", "ducky_find_tools", "ducky_find", "ducky_get_plan", "ducky_list_plans", "ducky_get_plan_template",
+    "ducky_list_plan_templates", "code_list_errors", "ducky_get_errors", "ducky_read_tool_spill", "ducky_get_status",
+    "ducky_get_local_project", "ducky_list_projects", "ducky_list_chats", "ducky_list_archive", "ducky_read_chat",
+    "ducky_terminal_list", "ducky_terminal_read_output", "ping", "get_project_info", "get_level_info",
+    "get_viewport_camera", "get_all_actors", "get_selected_actors", "get_actor_properties", "list_actor_components",
+    "list_assets", "search_assets", "get_asset_info", "get_selected_assets", "does_asset_exist", "get_log",
+    "get_editor_log", "list_verse_digests", "list_verse_types", "list_verse_devices", "list_verse_modules",
+    "search_verse_digest", "get_verse_api",
+];
+/// `plan_safe.PLAN_BOOKKEEPING_TOOLS`.
+pub const PLAN_BOOKKEEPING_TOOLS: &[&str] = &[
+    "ducky_create_plan", "ducky_update_plan", "ducky_plan_add_node", "ducky_plan_update_node", "ducky_plan_delete_node",
+    "ducky_plan_move_node", "ducky_ask_user", "ducky_rename_self",
+];
+/// `ai_ignore.SAFE_TOOLS`.
+pub const SAFE_TOOLS: &[&str] = &[
+    "workspace_read_file", "workspace_read_files", "workspace_file_outline", "view_image", "workspace_list_dir",
+    "workspace_tree", "workspace_search", "workspace_find", "workspace_write_file", "workspace_edit_file",
+    "workspace_multi_edit", "workspace_replace_lines", "workspace_move_file", "workspace_delete_file", "ducky_ask_user",
+    "ducky_rename_self", "ducky_create_plan", "ducky_plan_update_node",
+];
+const EXTERNAL_AGENTS: &[&str] = &["codex", "claude_code", "cursor"];
+
+pub const NO_CHECKPOINT: &str = "Cannot determine calling chat mode: no matching host turn checkpoint";
+pub const STRICT_BLOCKED: &str =
+    "AI_FILE_PROTECTION: this tool is blocked in strict protection mode. Use guarded workspace tools; only the user can change protection.";
+pub const NO_PANEL: &str = "Cannot verify the user's answers: panel unavailable. Task tools remain blocked.";
+pub const NAME_FIRST: &str = "Call ducky_rename_self first with a 2–4 word task name, then retry this tool.";
+/// One bounded wait of the question gate; it loops until no question is open.
+const QUESTION_ROUND: Duration = Duration::from_secs(5);
+const RUNS_MAX: usize = 256;
+const NAMED_MAX: usize = 512;
+
+/// (conv_id, run_id) -> the run's mode; only a found checkpoint is kept.
+static MODES: LazyLock<Mutex<HashMap<(String, String), String>>> = LazyLock::new(Mutex::default);
+/// Chats seen with a real title: a named chat is never unnamed by a tool call.
+static NAMED: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Mutex::default);
+/// (conv_id, tool) -> its last call failed (`usage_stats._last_failed`).
+static LAST_FAILED: LazyLock<Mutex<HashMap<(String, String), bool>>> = LazyLock::new(Mutex::default);
+
+fn field(identity: &Value, key: &str) -> String {
+    identity[key].as_str().unwrap_or_default().trim().to_string()
+}
+
+/// `is_placeholder_title`: a name the app gave ("New ducky 3", "Group"), never chosen.
+/// ponytail: `api::chat_doc::is_placeholder` is the same rule, private to `api`.
+pub fn is_placeholder(title: &str) -> bool {
+    let lowered = title.trim().to_lowercase();
+    let name = lowered.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
+    let new = name.strip_prefix("new").map(str::trim_start);
+    lowered.is_empty() || matches!(name, "ducky" | "chat" | "group" | "subagent" | "sub-agent") || matches!(new, Some("ducky" | "chat"))
+}
+
+async fn chat(api: &Api, conv_id: &str, with_messages: bool) -> Option<Value> {
+    let who = api.repos.who().await.ok()?;
+    api.repos.chats().await.ok()?.conv_get(who, conv_id.to_string(), None, with_messages).await.ok().flatten()
+}
+
+/// The run's requested mode from its checkpoint: the last assistant message of that run.
+pub fn checkpoint_mode(messages: &Value, run_id: &str) -> String {
+    let found = messages.as_array().into_iter().flatten().rev().find(|m| m["role"] == "assistant" && m["run_id"].as_str() == Some(run_id));
+    // Older Agent checkpoints predate requested_mode.
+    found.map(|m| m["requested_mode"].as_str().filter(|mode| !mode.is_empty()).unwrap_or("agent").to_string()).unwrap_or_default()
+}
+
+/// `calling_mode`: the host-written checkpoint's mode; an outside agent with none is refused.
+pub async fn calling_mode(api: &Api, identity: &Value) -> Result<String, String> {
+    let (conv_id, run_id) = (field(identity, "conv_id"), field(identity, "run_id"));
+    if !conv_id.is_empty() && !run_id.is_empty() {
+        let key = (conv_id.clone(), run_id.clone());
+        let kept = MODES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        let mode = match kept {
+            Some(mode) => mode,
+            None => {
+                let doc = chat(api, &conv_id, true).await.unwrap_or_default();
+                let mode = checkpoint_mode(&doc["messages"], &run_id);
+                if !mode.is_empty() {
+                    let mut modes = MODES.lock().unwrap_or_else(|e| e.into_inner());
+                    if modes.len() >= RUNS_MAX {
+                        modes.clear(); // ponytail: Python drops the oldest; a run's mode is read again cheaply
+                    }
+                    modes.insert(key, mode.clone());
+                }
+                mode
+            }
+        };
+        if !mode.is_empty() {
+            return Ok(mode);
+        }
+    }
+    if EXTERNAL_AGENTS.contains(&field(identity, "coding_agent").as_str()) {
+        return Err(NO_CHECKPOINT.into());
+    }
+    Ok("agent".into())
+}
+
+/// `mode_tool_block_reason` for a bare tool name the catalog has.
+pub fn mode_block_reason(mode: &str, name: &str) -> String {
+    let blocked = |label: &str| format!("blocked in {label} mode: tool is not a verified read operation");
+    match mode {
+        "agent" => String::new(),
+        "ask" if ASK_READ_TOOLS.contains(&name) => String::new(),
+        "ask" => blocked("Ask"),
+        "plan" if ASK_READ_TOOLS.contains(&name) || PLAN_BOOKKEEPING_TOOLS.contains(&name) => String::new(),
+        "plan" => blocked("Plan"),
+        _ => "blocked: invalid agent mode".into(),
+    }
+}
+
+async fn settings(api: &Api) -> Map<String, Value> {
+    match api.repos.settings().await {
+        Ok(settings) => settings.load_fields().await.unwrap_or_default(),
+        Err(_) => Map::new(),
+    }
+}
+
+/// `require_safe_tool`.
+pub fn safe_tool_refusal(strict: bool, name: &str) -> Option<&'static str> {
+    (strict && !SAFE_TOOLS.contains(&name)).then_some(STRICT_BLOCKED)
+}
+
+/// `wait_for_question_answers`: returns once the chat has no open question.
+async fn wait_for_answers(api: &Api, conv_id: &str) -> Result<(), String> {
+    loop {
+        match crate::panel_rest::ui_rpc::question_gate(api, conv_id, QUESTION_ROUND).await {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(_) => return Err(NO_PANEL.into()),
+        }
+    }
+}
+
+fn remember_named(conv_id: &str) {
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if !named.iter().any(|c| c == conv_id) {
+        named.push(conv_id.to_string());
+        if named.len() > NAMED_MAX {
+            named.remove(0);
+        }
+    }
+}
+
+/// `require_self_name`.
+async fn self_name_refusal(api: &Api, mode: &str, name: &str, conv_id: &str, auto_title: bool) -> Option<&'static str> {
+    if mode == "ask" || conv_id.is_empty() || name == "ducky_rename_self" {
+        return None;
+    }
+    if NAMED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c == conv_id) {
+        return None;
+    }
+    let doc = chat(api, conv_id, false).await?;
+    let title = pystr(&doc["title"]);
+    if !is_placeholder(&title) {
+        remember_named(conv_id);
+        return None;
+    }
+    auto_title.then_some(NAME_FIRST)
+}
+
+/// Every gate before the call: the refusal text, or None to run it.
+pub async fn before(api: &Api, name: &str, identity: &Value) -> Option<String> {
+    let mode = match calling_mode(api, identity).await {
+        Ok(mode) => mode,
+        Err(why) => return Some(why),
+    };
+    let reason = mode_block_reason(&mode, name);
+    if !reason.is_empty() {
+        return Some(reason);
+    }
+    let settings = settings(api).await;
+    if let Some(why) = safe_tool_refusal(settings.get("ai_ignore_strict").is_some_and(truthy), name) {
+        return Some(why.into());
+    }
+    let conv_id = field(identity, "conv_id");
+    if conv_id.is_empty() {
+        return None;
+    }
+    // A read changes nothing, so it never waits for the person's answer.
+    if !QUICK_READS.contains(&name) {
+        if let Err(why) = wait_for_answers(api, &conv_id).await {
+            return Some(why);
+        }
+    }
+    let auto_title = settings.get("chat_auto_title").is_none_or(truthy);
+    self_name_refusal(api, &mode, name, &conv_id, auto_title).await.map(str::to_string)
+}
+
+/// The first text of a result.
+fn first_text(result: &Value) -> String {
+    let blocks = result["content"].as_array().into_iter().flatten();
+    blocks.filter(|b| b["type"] == "text").map(|b| pystr(&b["text"])).next().unwrap_or_default()
+}
+
+/// `shared_mcp._refused`: `{"ok": false…` or `ERROR…` without isError.
+pub fn refused(result: &Value) -> bool {
+    let text: String = first_text(result).chars().take(200).collect();
+    let text = text.trim_start();
+    text.starts_with("ERROR") && text[5..].chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_')
+        || text.strip_prefix('{').is_some_and(|rest| {
+            let rest = rest.trim_start();
+            rest.strip_prefix("\"ok\"").is_some_and(|rest| rest.trim_start().strip_prefix(':').is_some_and(|v| v.trim_start().starts_with("false")))
+        })
+}
+
+/// `usage_stats.fail_of`: the "fail" word of a JSON answer.
+fn fail_of(text: &str) -> String {
+    let s = text.trim_start();
+    if !s.starts_with('{') || !s.contains("\"fail\"") {
+        return String::new();
+    }
+    serde_json::from_str::<Value>(s).ok().filter(|d| truthy(&d["fail"])).map(|d| pystr(&d["fail"])).unwrap_or_default()
+}
+
+/// The `tool.call` count's props (`_usage_tool_done` + `usage_stats.tool_done`).
+/// ponytail: no `no` word (`usage_events.no_kind`), `cmd` or `skill.used`: no tool in the
+/// table answers with them; the run's tool/fail counters are the agent runner's.
+pub fn tool_call_props(name: &str, conv_id: &str, result: &Value, seconds: f64, timed_out: bool) -> Map<String, Value> {
+    let ok = !timed_out && !truthy(&result["isError"]) && !refused(result);
+    let mut props = Map::new();
+    props.insert("tool".into(), json!(name));
+    props.insert("ok".into(), json!(ok));
+    props.insert("duration_s".into(), json!(seconds));
+    if !ok {
+        let text = first_text(result);
+        let low = text.chars().take(500).collect::<String>().to_lowercase();
+        let fail = if timed_out {
+            "timeout".to_string()
+        } else {
+            let word = fail_of(&text);
+            if !word.is_empty() {
+                word
+            } else if low.contains("command failed (exit code") {
+                "exit_nonzero".into()
+            } else if refused(result) || low.contains("refused") || low.contains("belongs to") {
+                "refused".into()
+            } else {
+                "error".into()
+            }
+        };
+        let why = match fail.as_str() {
+            "exit_nonzero" => "exit_code",
+            "refused" => "refused",
+            _ => "error",
+        };
+        props.insert("fail".into(), json!(fail));
+        props.insert("why".into(), json!(why));
+    }
+    if !conv_id.is_empty() {
+        let mut last = LAST_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+        if last.insert((conv_id.to_string(), name.to_string()), !ok).unwrap_or(false) {
+            props.insert("after_fail".into(), json!("yes"));
+        }
+        if last.len() > 2000 {
+            last.clear();
+        }
+    }
+    props
+}
+
+/// After the call: keep a passed check for the run, and count the call.
+pub async fn after(api: &Api, name: &str, arguments: &Value, identity: &Value, result: &Value, started: Instant, timed_out: bool) {
+    let scope = (field(identity, "conv_id"), field(identity, "run_id"));
+    if !timed_out {
+        crate::agent::turn::evidence::record_result(&crate::app_data_dir(), &scope, name, arguments, result).await;
+    }
+    let props = tool_call_props(name, &scope.0, result, started.elapsed().as_secs_f64(), timed_out);
+    crate::api::usage::track(api, "tool.call", &props).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ask_and_plan_allow_only_reads_and_bookkeeping() {
+        assert_eq!(mode_block_reason("agent", "workspace_write_file"), "");
+        assert_eq!(mode_block_reason("ask", "workspace_read_file"), "");
+        assert_eq!(mode_block_reason("ask", "workspace_write_file"), "blocked in Ask mode: tool is not a verified read operation");
+        assert_eq!(mode_block_reason("ask", "workspace_git"), "blocked in Ask mode: tool is not a verified read operation");
+        assert_eq!(mode_block_reason("plan", "ducky_plan_update_node"), "");
+        assert_eq!(mode_block_reason("plan", "workspace_edit_file"), "blocked in Plan mode: tool is not a verified read operation");
+        assert_eq!(mode_block_reason("yolo", "workspace_read_file"), "blocked: invalid agent mode");
+    }
+
+    #[test]
+    fn the_checkpoint_is_the_runs_last_assistant_message() {
+        let messages = json!([
+            {"role": "assistant", "run_id": "r1", "requested_mode": "plan"},
+            {"role": "user", "run_id": "r2"},
+            {"role": "assistant", "run_id": "r2"},
+        ]);
+        assert_eq!(checkpoint_mode(&messages, "r1"), "plan");
+        assert_eq!(checkpoint_mode(&messages, "r2"), "agent");
+        assert_eq!(checkpoint_mode(&messages, "r3"), "");
+    }
+
+    #[test]
+    fn strict_mode_keeps_only_audited_tools() {
+        assert_eq!(safe_tool_refusal(true, "workspace_git"), Some(STRICT_BLOCKED));
+        assert_eq!(safe_tool_refusal(true, "workspace_edit_file"), None);
+        assert_eq!(safe_tool_refusal(false, "workspace_git"), None);
+    }
+
+    #[test]
+    fn refusals_and_failures_are_counted_as_python_counts_them() {
+        let text = |t: &str, err: bool| json!({"content": [{"type": "text", "text": t}], "isError": err});
+        assert!(refused(&text("{\"ok\": false, \"error\": \"x\"}", false)));
+        assert!(refused(&text("ERROR: nope", false)));
+        assert!(!refused(&text("ERRORS listed", false)) && !refused(&text("{\"ok\": true}", false)));
+        let props = tool_call_props("workspace_edit_file", "", &text("{\"ok\": false, \"fail\": \"no_match\"}", false), 0.5, false);
+        assert_eq!((props["ok"].clone(), props["fail"].clone(), props["why"].clone()), (json!(false), json!("no_match"), json!("error")));
+        let props = tool_call_props("t", "c1", &text("fine", false), 0.1, false);
+        assert!(props["ok"] == true && !props.contains_key("fail"));
+        assert!(!tool_call_props("t", "c1", &text("boom", true), 0.1, false).contains_key("after_fail"));
+        assert_eq!(tool_call_props("t", "c1", &text("boom", true), 0.1, false)["after_fail"], "yes");
+    }
+
+    #[test]
+    fn placeholder_titles_match_the_app() {
+        assert!(is_placeholder("New ducky 3") && is_placeholder("Group") && is_placeholder(""));
+        assert!(!is_placeholder("Verse Fixer"));
+    }
+}

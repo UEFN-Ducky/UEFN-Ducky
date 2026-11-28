@@ -3,7 +3,8 @@ and Rust's (``POST /mcp`` on Ducky-Backend), in front of the same tool server.
 
 The tool server is a stand-in speaking ``backend.bridge.shared_mcp``'s frames on 127.0.0.1:
 both MCP servers pass every call through to it, so an agent must see the same tools, the
-same results and the same refusals from either.
+same results and the same refusals from either. (Rust runs the tools in its own table
+itself: ``test_mcp_rust_tools.py``; the calls here are tools that are not in it.)
 """
 
 from __future__ import annotations
@@ -219,7 +220,7 @@ def test_lists_the_tool_servers_tools(client, tool_server) -> None:
     assert tool_server.hellos[0]["identity"].get("conv_id") == "chat-1"
 
 
-CALLS = [("workspace_read_file", {"path": f"Content/f{i}.verse"}) for i in range(10)] + [
+CALLS = [("skill_search", {"query": f"verse {i}"}) for i in range(10)] + [
     ("ducky_call_tool", {"name": "blender_render", "arguments": {"frame": i}}) for i in range(10)]
 
 
@@ -233,7 +234,7 @@ def test_twenty_calls_pass_through(client) -> None:
 
 def test_a_hung_call_holds_no_other(client, tool_server) -> None:
     hang = {"id": 200, "method": "tools/call", "params": {"name": "hang", "arguments": {}}}
-    quick = {"id": 201, "method": "tools/call", "params": {"name": "workspace_find", "arguments": {}}}
+    quick = {"id": 201, "method": "tools/call", "params": {"name": "skill_search", "arguments": {}}}
     try:
         answers = client.send([hang, quick], [201], timeout=10)
         assert answers[201]["result"]["isError"] is False
