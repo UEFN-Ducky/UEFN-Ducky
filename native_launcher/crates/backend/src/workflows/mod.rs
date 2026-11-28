@@ -10,6 +10,7 @@ pub mod code_edit;
 pub mod code_methods;
 pub mod codegen;
 pub mod expr;
+pub mod grants;
 pub mod graph;
 pub mod js;
 pub mod nodes;
@@ -100,8 +101,37 @@ pub fn probe(what: &str, body: &Value) -> Value {
         "check_wires" => json!(code_edit::check_wires(arg, body["specs"].as_object().unwrap_or(&serde_json::Map::new()), &HashMap::new())),
         "locked_changes" => json!(code_edit::locked_changes(&body["old"], &body["new"])),
         "fortnite_status" => runner::steps::fortnite_status(arg),
+        "typed_command" => {
+            let fields = |k: &str| body[k].as_object().cloned().unwrap_or_default();
+            json!(grants::typed_command(body["name"].as_str().unwrap_or_default(), &fields("cfg"), &body["raw"], &fields("typed"), body["local"] == true))
+        }
+        "typed_args" => {
+            let fields = |k: &str| body[k].as_object().cloned().unwrap_or_default();
+            Value::Object(grants::typed_args(&fields("args"), &fields("wired"), &fields("outer"), body["local"] == true))
+        }
+        "typed_command_approved" => {
+            let commands: Vec<&str> = body["commands"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let held = grants::hold(grants::Grant { typed_command: text_of(&body["typed_command"]), run_chat: text_of(&body["run_chat"]) });
+            let who = held.identity();
+            let approved: Vec<bool> = commands.iter().map(|c| grants::typed_command_approved(&who, c)).collect();
+            let chat = grants::run_chat(&who);
+            let made_up = json!({ grants::IDENTITY_KEY: "made-up" });
+            let looked_up = commands.iter().any(|c| grants::typed_command_approved(&made_up, c)) || !grants::run_chat(&made_up).is_empty();
+            drop(held);
+            let after = commands.iter().any(|c| grants::typed_command_approved(&who, c));
+            json!({"approved": approved, "run_chat": chat, "made_up": looked_up, "after_the_call": after})
+        }
+        "literal_strings" => {
+            let mut found: Vec<String> = grants::literal_strings(arg.as_str().unwrap_or_default()).into_iter().collect();
+            found.sort();
+            json!(found)
+        }
         _ => json!({"error": format!("no probe {what}")}),
     }
+}
+
+fn text_of(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_string()
 }
 
 /// `/workflow-media/<sig>/<token>/<name>`: a file a run linked (`files.resolve_media`).

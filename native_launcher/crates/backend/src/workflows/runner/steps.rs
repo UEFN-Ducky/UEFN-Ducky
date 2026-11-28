@@ -111,16 +111,18 @@ pub fn folder_op(_api: &Api, rt: &Handle, ntype: &str, cfg: &Fields, values: &Fi
 // --------------------------------------------------------------------------- tools
 
 /// `_invoke_tool`: a Rust tool, else a plugin host's (nested `prefix__tool` ones too).
-pub fn invoke_tool(rt: &Handle, name: &str, arguments: Value) -> Fields {
+/// `grant` is what the call may skip the card for, held while it runs (`grants`).
+pub fn invoke_tool(rt: &Handle, name: &str, arguments: Value, grant: super::super::grants::Grant) -> Fields {
     let params = if name.contains("__") { arguments.get("params").filter(|p| p.is_object()).cloned().unwrap_or(arguments) } else { arguments };
-    match rt.block_on(services::tool(name, params, json!({}), Duration::from_secs(600))) {
+    let held = super::super::grants::hold(grant);
+    match rt.block_on(services::tool(name, params, held.identity(), Duration::from_secs(600))) {
         Ok(result) => services::tool_output(name, &result),
         Err(why) => fail(why),
     }
 }
 
-/// `tool.call`. ponytail: a typed Run terminal command still asks (the typed-command
-/// approval belongs to the terminal seat's `ducky_terminal_run`).
+/// `tool.call`. A `ducky_terminal_run` command typed into this Local workflow is held as
+/// its typed command, which `ducky_terminal_run` reads back (`grants::typed_command_approved`).
 fn call_tool(run: &Runner, cfg: &Fields, payload: &Fields) -> Fields {
     let name = first(&[cfg.get("name"), payload.get("tool")]);
     if name.is_empty() {
@@ -140,7 +142,8 @@ fn call_tool(run: &Runner, cfg: &Fields, payload: &Fields) -> Fields {
     if run.cancelled() {
         return fail(STOPPED);
     }
-    let mut called = invoke_tool(&run.rt, &name, template(&raw, payload));
+    let typed = super::super::grants::typed_command(&name, cfg, &raw, &run.typed_args, run.running_local());
+    let mut called = invoke_tool(&run.rt, &name, template(&raw, payload), run.grant(typed));
     let result = called.get("result").cloned().unwrap_or(Value::Null);
     let shown = match result.get("text") {
         Some(Value::String(t)) => t.clone(),

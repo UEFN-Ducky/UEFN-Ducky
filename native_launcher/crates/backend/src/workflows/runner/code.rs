@@ -61,6 +61,10 @@ struct CodeHost {
     specs: Fields,
     targets: Vec<(String, String, String)>,
     counter: usize,
+    run_chat: String,
+    /// `_typed`: the plain string literals of this approved Local code; a
+    /// `ducky_terminal_run` command that is one of them runs without the card.
+    literals: std::collections::HashSet<String>,
 }
 
 impl CodeHost {
@@ -151,7 +155,12 @@ impl Host for CodeHost {
                 if self.dry_run {
                     return Ok(json!({"ok": true, "dry_run": true}));
                 }
-                let called = super::steps::invoke_tool(&self.rt, &tool, Value::Object(args));
+                let typed = match args.get("command").and_then(Value::as_str) {
+                    Some(command) if tool == "ducky_terminal_run" && !command.trim().is_empty() && self.literals.contains(command) => command.to_string(),
+                    _ => String::new(),
+                };
+                let grant = crate::workflows::grants::Grant { typed_command: typed, run_chat: self.run_chat.clone() };
+                let called = super::steps::invoke_tool(&self.rt, &tool, Value::Object(args), grant);
                 if called.get("ok") != Some(&Value::Bool(true)) {
                     return Err(Some(text(called.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| format!("{tool} failed")));
                 }
@@ -176,6 +185,16 @@ impl Host for CodeHost {
         let events = self.targets.iter().map(|(wid, run, node)| json!({"type": "workflow_output", "id": wid, "run": run, "node": node, "source": "log", "session_id": "", "output": output})).collect();
         self.api.publish(events);
     }
+}
+
+/// `_calling_chat_allows_everything`: the chat that started the run said "Allow everything".
+fn chat_allows_everything(run: &Runner) -> bool {
+    use crate::tools::panel::permission::{allows_everything, Kv};
+    if run.run_chat.is_empty() {
+        return false;
+    }
+    let rows = run.block_on(Kv::open());
+    allows_everything(&rows, &run.run_chat)
 }
 
 /// What Test runs instead of the saved node (`run_code_draft`).
@@ -223,17 +242,19 @@ fn run_code(run: &mut Runner, node: &Value, ctx: &Fields, inputs: &Fields, draft
     if Some(text(wf["owner"].get("kind"))).filter(|k| !k.is_empty()).unwrap_or_else(|| store::LOCAL.into()) != store::LOCAL {
         return fail("Custom code runs in Local workflows for now.");
     }
-    // ponytail: a chat that allows everything approves like a person in Python; that needs
-    // the agent seat to say which chat called, so here only a person's run approves.
     if draft.dry_run {
         // A dry run makes no call outside, so it needs no approval.
     } else if run.person {
         let _ = run.block_on(store::approve_code(&run.api, &wid, &nid, &sha, "person"));
     } else if !run.block_on(store::code_approved(&run.api, &wid, &nid, &sha)) {
-        let mut out = fail(REVIEW);
-        out.insert("needs_review".into(), json!(true));
-        return out;
+        if !chat_allows_everything(run) {
+            let mut out = fail(REVIEW);
+            out.insert("needs_review".into(), json!(true));
+            return out;
+        }
+        let _ = run.block_on(store::approve_code(&run.api, &wid, &nid, &sha, "chat"));
     }
+    let literals = if run.block_on(store::code_approved(&run.api, &wid, &nid, &sha)) { crate::workflows::grants::literal_strings(&code) } else { Default::default() };
     let uses = decl["uses"].clone();
     let host = CodeHost {
         api: run.api.clone(),
@@ -249,6 +270,8 @@ fn run_code(run: &mut Runner, node: &Value, ctx: &Fields, inputs: &Fields, draft
         specs: run.specs.clone(),
         targets: run.log_targets(&nid),
         counter: 0,
+        run_chat: run.run_chat.clone(),
+        literals,
     };
     let setup = Settings {
         input: Value::Object(inputs.clone()),

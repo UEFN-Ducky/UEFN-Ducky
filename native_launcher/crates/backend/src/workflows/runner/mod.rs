@@ -116,6 +116,10 @@ pub struct Runner {
     pub person: bool,
     /// The duckies this run seated (`_agent_seats`, plus the group they sit in).
     pub seats: Fields,
+    /// `_RUN_CHAT`: the chat whose ducky started the run, from the caller's identity.
+    pub run_chat: String,
+    /// `_TYPED_ARGS`: the values typed into the Run workflow steps this run is inside.
+    pub typed_args: Fields,
 }
 
 impl Runner {
@@ -125,7 +129,17 @@ impl Runner {
         let mut starters: HashSet<String> = super::catalog::BUILTIN.iter().filter(|n| n.get("role").and_then(Value::as_str) == Some("starter")).map(|n| text(n.get("type"))).collect();
         starters.extend(BUILTIN_STARTERS.iter().filter(|t| **t != "flow.input").map(|t| t.to_string()));
         starters.extend(trigger_types(&found));
-        Runner { api, rt, cancel: Arc::new(AtomicBool::new(false)), specs, starters, stack: Vec::new(), live: None, output_parents: Vec::new(), person, seats: Fields::new() }
+        Runner { api, rt, cancel: Arc::new(AtomicBool::new(false)), specs, starters, stack: Vec::new(), live: None, output_parents: Vec::new(), person, seats: Fields::new(), run_chat: String::new(), typed_args: Fields::new() }
+    }
+
+    /// `_running_local`: the workflow running now is a Local one.
+    pub fn running_local(&self) -> bool {
+        self.stack.last().and_then(|wid| self.workflow(wid)).is_some_and(|wf| Some(text(wf["owner"].get("kind"))).filter(|k| !k.is_empty()).unwrap_or_else(|| store::LOCAL.into()) == store::LOCAL)
+    }
+
+    /// What a tool call this run makes now may skip the card for.
+    pub fn grant(&self, typed_command: String) -> super::grants::Grant {
+        super::grants::Grant { typed_command, run_chat: self.run_chat.clone() }
     }
 
     /// Stop was pressed here, or in another process (its `.stop` file).
@@ -932,6 +946,9 @@ pub struct Start {
     pub files: Option<Value>,
     pub caller_conv_id: String,
     pub run_id: String,
+    /// The chat whose ducky called, from the caller's identity (never a chat named in the
+    /// call): its "Allow everything" covers the run's commands. '' for the panel.
+    pub run_chat: String,
 }
 
 /// `run_workflow`: run one workflow to its end (or Stop) and log the run.
@@ -940,6 +957,7 @@ pub fn run_workflow(api: Arc<Api>, rt: Handle, workflow_id: &str, start: Start) 
     let asked: HashMap<&str, bool> = PERSON_KEYS.iter().map(|k| (*k, ctx.remove(*k).is_some_and(|v| truthy(&v)))).collect();
     let caller = Some(start.caller_conv_id.trim().to_string()).filter(|c| !c.is_empty()).unwrap_or_else(|| text(ctx.get("caller_conv_id")));
     let mut run = Runner::new(api, rt, asked["_person_started"] && caller.is_empty());
+    run.run_chat = start.run_chat.trim().to_string();
     let Some(wf) = run.workflow(workflow_id) else { return json!({"ok": false, "error": store::NOT_FOUND, "steps": []}) };
     let wid = text(wf.get("id"));
     let (nodes, edges) = graph_of(&wf);
@@ -1080,6 +1098,10 @@ fn call_workflow(run: &mut Runner, cfg: &Fields, payload: &Fields, wired: &Field
         ctx.remove(key);
     }
     ctx.entry("files").or_insert_with(|| json!([]));
+    // Read before the stack names the called workflow: typed into the caller.
+    let args = cfg.get("args").and_then(Value::as_object).cloned().unwrap_or_default();
+    let typed = super::grants::typed_args(&args, wired, &run.typed_args, run.running_local());
+    let outer_typed = std::mem::replace(&mut run.typed_args, typed);
     run.stack.push(wid.clone());
     let parent = run.live.clone();
     let run_id = short_id();
@@ -1096,6 +1118,7 @@ fn call_workflow(run: &mut Runner, cfg: &Fields, payload: &Fields, wired: &Field
     }
     run.live = parent.clone();
     run.stack.pop();
+    run.typed_args = outer_typed;
     let mut record = json!({"run": run_id, "started": started, "ended": now(), "ok": ok, "error": error, "trigger_id": "workflow.call", "steps": steps});
     if let Some((pw, pr)) = &parent {
         record["parent"] = json!({"workflow": pw, "run": pr});
@@ -1368,6 +1391,7 @@ pub async fn run_workflow_call(api: Arc<Api>, args: Fields) -> Result<Value, Str
         files: args.get("files").filter(|f| !f.is_null()).cloned(),
         caller_conv_id: text(args.get("caller_conv_id")),
         run_id: String::new(),
+        run_chat: String::new(), // the panel: a person, no chat
     };
     blocking(move |rt| run_workflow(api, rt, &wid, start)).await
 }
