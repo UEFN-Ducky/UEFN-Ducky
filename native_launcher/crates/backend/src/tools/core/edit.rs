@@ -30,9 +30,8 @@ fn field(identity: &Value, name: &str) -> String {
 }
 
 /// `lanes.lane_for_member`: the member's lane from its hub's roster; None when it is no
-/// member or has no lane (as Python, a lookup that fails governs nothing).
-/// ponytail: a lane without `lane_root` keeps its own meaning; Python anchors it to the
-/// project the hub chat is stored under.
+/// member or has no lane (as Python, a lookup that fails governs nothing). A lane without
+/// `lane_root` is anchored to the project the hub chat is stored under (`_hub_project`).
 async fn lane_for(conv_id: &str, env: &Env) -> Option<Vec<String>> {
     let chats = REPOS.chats().await.ok()?;
     let who = REPOS.who().await.ok()?;
@@ -41,13 +40,27 @@ async fn lane_for(conv_id: &str, env: &Env) -> Option<Vec<String>> {
     if parent.is_empty() {
         return None;
     }
-    let hub = chats.conv_get(who, parent, None, false).await.ok()??;
+    let hub = chats.conv_get(who.clone(), parent.clone(), None, false).await.ok()??;
     if !hub.get("is_group").is_some_and(truthy) {
         return None;
     }
     let member = hub["group_members"].as_array()?.iter().find(|m| m.get("member_conv_id").map(pystr).unwrap_or_default() == conv_id)?;
     let lane = lanes::stored_lane(member.get("write_allowed"))?;
-    lanes::anchor_lane(env, Some(&lane), &field(member, "lane_root"))
+    let mut root = field(member, "lane_root");
+    if root.is_empty() {
+        let slug = chats.conv_project_id(who.id, parent).await.ok().flatten().unwrap_or_default();
+        root = hub_project(env, &slug);
+    }
+    lanes::anchor_lane(env, Some(&lane), &root)
+}
+
+/// `_hub_project`: the project root whose slug the hub chat is stored under; "" for a
+/// projectless or unknown one (the lane keeps its old meaning).
+fn hub_project(env: &Env, slug: &str) -> String {
+    if slug.is_empty() || slug == "_no_project" {
+        return String::new();
+    }
+    env.roots.iter().find(|r| crate::api::project_paths::project_slug(r) == slug).cloned().unwrap_or_default()
 }
 
 /// The chat is set to "Ask before changes" and no "Allow everything" covers it
@@ -424,6 +437,17 @@ pub async fn workspace_write_file(args: Value, identity: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lane_with_no_root_is_anchored_to_the_hub_project() {
+        let dir = std::env::temp_dir().join("ducky-hub-project-3f1a");
+        let root = dir.to_string_lossy().replace('\\', "/");
+        let env = Env::new([root.clone()], "");
+        let slug = crate::api::project_paths::project_slug(&env.roots[0]);
+        assert_eq!(hub_project(&env, &slug), env.roots[0]);
+        assert_eq!(hub_project(&env, "_no_project"), "");
+        assert_eq!(hub_project(&env, "other_0123"), "");
+    }
 
     #[test]
     fn path_arg_joins_a_folder_and_a_name() {
