@@ -9,9 +9,11 @@
 //!
 //! Every method blocks (the store calls wait on `rt`): call them from a blocking thread.
 //!
-//! ponytail: file entries only. A run with editor entries (`uefn://…`) answers
-//! [`EDITOR_ENTRIES`] so the caller hands it to Python, which drives the editor bridge.
-//! The events Python emits (changeset rows, files reverted, conflict guards), the Verse
+//! Editor entries (`uefn://…`, `blender://…`) undo through the writer's editor
+//! ([`super::editor_revert`]); with the program closed nothing is reverted.
+//!
+//! ponytail: a redo of a fully reverted run with editor entries answers
+//! [`EDITOR_ENTRIES`]. The events Python emits (changeset rows, files reverted, conflict guards), the Verse
 //! compile kick and the UEFN clean-up of a deleted `.verse` file also stay Python's
 //! until the event push and the editor bridge move. `end_run`, retention and
 //! `delete_entries` stay Python's: agent runs still start and end there.
@@ -40,7 +42,7 @@ pub const STATUS_PARTIALLY_REVERTED: &str = "partially_reverted";
 pub const SOURCE_REVERT: &str = "revert";
 pub const CONFLICT_STALE_BASE: &str = "stale_base";
 pub const CONFLICT_CONCURRENT: &str = "concurrent_writer";
-pub const EDITOR_ENTRIES: &str = "This run has editor changes: the editor bridge reverts it.";
+pub const EDITOR_ENTRIES: &str = "This run has editor changes: revert its revert run to put them back.";
 pub const OUTSIDE_WRITER_REASON: &str =
     "Outside the folders Ducky may change in this project (an island: Content/ and .ducky/), so restore it by hand.";
 const OK: &str = "ok";
@@ -105,15 +107,8 @@ fn path_aliases(path: &str) -> Vec<String> {
     vec![p, other]
 }
 
-/// `entry_revert_key` for file entries. ponytail: editor rows only need a key no file
-/// shares (anything with `://`); Python's per-actor keys come with the editor revert.
 pub fn revert_key(entry: &Value) -> String {
-    let path = s(&entry["path"]);
-    let wired = entry["editor"]["params"]["field"].as_str().is_some_and(|f| !f.trim().is_empty());
-    if wired || path.contains("://") {
-        return format!("editor://{path}");
-    }
-    file_revert_key(&path)
+    super::editor_revert::entry_revert_key(entry)
 }
 
 fn is_editor(entry: &Value) -> bool {
@@ -550,11 +545,17 @@ impl Ledger {
     }
 
     /// Undo every entry of a run, newest first, one restore per path. A run whose every
-    /// change is already undone is put back (redo).
-    pub fn revert_run(&self, writer: &Writer, root: &Path, run_id: &str, force: bool, actor: &Map<String, Value>) -> Result<Value, String> {
+    /// change is already undone is put back (redo). `program` ("" = all) undoes only
+    /// that program's entries.
+    pub fn revert_run(&self, writer: &Writer, root: &Path, run_id: &str, force: bool, actor: &Map<String, Value>, program: &str) -> Result<Value, String> {
         let run = self.get_run(root, run_id)?;
         Self::require_revertable(&run)?;
-        let open: Vec<Value> = entries(&run).iter().filter(|e| !truthy(&e["reverted"]) && applied(e)).cloned().collect();
+        let mut open: Vec<Value> = entries(&run).iter().filter(|e| !truthy(&e["reverted"]) && applied(e)).cloned().collect();
+        let program = program.trim().to_lowercase();
+        if !program.is_empty() {
+            open.retain(|e| super::editor_revert::program_of_entry(e).to_lowercase() == program);
+            return self.revert_entries(writer, root, &run, open, force, actor, false);
+        }
         if open.is_empty() && s(&run["source"]) != SOURCE_REVERT {
             let done: Vec<&Value> = entries(&run).iter().filter(|e| applied(e)).collect();
             if !done.is_empty() && done.iter().all(|e| truthy(&e["reverted"])) {
@@ -587,10 +588,18 @@ impl Ledger {
 
     #[allow(clippy::too_many_arguments)]
     fn revert_entries(&self, writer: &Writer, root: &Path, run: &Value, picked: Vec<Value>, force: bool, actor: &Map<String, Value>, step: bool) -> Result<Value, String> {
-        if picked.iter().any(is_editor) {
-            return Err(EDITOR_ENTRIES.into());
-        }
         let run_id = s(&run["run_id"]);
+        // `ensure_programs_ready`: every program must be up before anything is undone.
+        for program in super::editor_revert::programs_of(&picked) {
+            let reason = match writer.editor.as_deref() {
+                Some(editor) => editor.offline_reason(&program),
+                None if program == "uefn" => super::editor::UEFN_CLOSED.into(),
+                None => format!("open/enable the plugin for {program}"),
+            };
+            if !reason.is_empty() {
+                return Ok(failed(&run_id, reason));
+            }
+        }
         let pid = project_id(root);
         if project_id(&writer.root) != pid {
             return Ok(failed(&run_id, format!("writer root {} is not this project {}", writer.root.display(), root.display())));
@@ -609,6 +618,11 @@ impl Ledger {
                 None => by_path.push((key, vec![entry])),
             }
         }
+        if s(&run["source"]) == SOURCE_REVERT {
+            // A redo puts files back first, then what was created, then the rest.
+            by_path.sort_by_key(|(_, g)| if !is_editor(&g[0]) { 0 } else if super::editor_revert::is_creation(&g[g.len() - 1]) { 1 } else { 2 });
+        }
+        let mut remap = HashMap::new();
         for (key, group) in &by_path {
             let (newest, earliest) = (&group[0], &group[group.len() - 1]);
             let mut blocker = self.later_other_writer(&pid, key, run, earliest)?;
@@ -617,6 +631,26 @@ impl Ledger {
             }
             if let Some(blocker) = blocker {
                 blocked_by.push(blocker);
+                continue;
+            }
+            if is_editor(earliest) {
+                let name = Some(s(&newest["path"])).filter(|p| !p.is_empty()).unwrap_or_else(|| key.clone());
+                let Some(editor) = writer.editor.as_deref() else {
+                    errors.push(format!("{name}: {}", super::editor::UEFN_CLOSED));
+                    break;
+                };
+                match super::editor_revert::revert_editor(editor, earliest, &mut remap) {
+                    Ok("manual") => manual.push(super::editor_revert::manual_row(&name, newest, earliest)),
+                    Ok(_) => {
+                        reverted.extend(group.iter().map(|e| int(&e["seq"])));
+                        touched.push(key.clone());
+                    }
+                    Err(crate::bridge::listener::BridgeError::Offline(why)) => {
+                        errors.push(format!("{name}: {why}"));
+                        break;
+                    }
+                    Err(err) => errors.push(format!("{name}: {}", err.message())),
+                }
                 continue;
             }
             match self.revert_path(writer, key, newest, earliest, force, &meta) {
@@ -886,6 +920,55 @@ impl Ledger {
             "manual": [],
             "blocked_by": [],
             "errors": errors,
+        }))
+    }
+
+    /// `export_run`: one run as `ducky.changeset/1`, without file contents.
+    pub fn export_run(&self, root: &Path, run_id: &str) -> Result<Value, String> {
+        let run = self.get_run(root, run_id)?;
+        let get = |key: &str, default: Value| run.get(key).cloned().unwrap_or(default);
+        let mut head = Map::new();
+        for key in ["run_id", "conv_id", "profile_id", "ducky_name", "model", "coding_agent"] {
+            head.insert(key.into(), get(key, Value::Null));
+        }
+        head.insert("group_id".into(), get("group_id", json!("")));
+        head.insert("started".into(), get("started", json!(0.0)));
+        head.insert("ended".into(), get("ended", Value::Null));
+        head.insert("status".into(), get("status", json!("")));
+        head.insert("archived".into(), json!(truthy(&run["archived"])));
+        let (mut files, mut editor) = (Vec::new(), Vec::new());
+        for e in entries(&run) {
+            let at = |key: &str, default: Value| e.get(key).cloned().unwrap_or(default);
+            if e["op"] == "editor" {
+                let spec = &e["editor"];
+                let sp = |key: &str, default: Value| spec.get(key).cloned().unwrap_or(default);
+                let target = &spec["targets"][0];
+                let label = [&target["label"], &target["path"], &target["id"]].into_iter().map(s).find(|v| !v.is_empty()).unwrap_or_default();
+                editor.push(json!({
+                    "seq": int(&e["seq"]), "slot": at("path", Value::Null),
+                    "command": Some(s(&spec["command"])).filter(|c| !c.is_empty()).unwrap_or_else(|| s(&e["tool"])),
+                    "kind": sp("kind", Value::Null), "program": sp("program", Value::Null), "summary": sp("summary", Value::Null),
+                    "reason": sp("reason", Value::Null), "label": label, "targets": sp("targets", json!([])),
+                    "revertable": sp("revertable", json!("manual")), "outcome": at("outcome", json!(OK)), "reverted": truthy(&e["reverted"]),
+                }));
+                continue;
+            }
+            let conflict = e["conflict"].as_object().map(|c| json!({"kind": c.get("kind").cloned().unwrap_or(Value::Null)})).unwrap_or(Value::Null);
+            files.push(json!({
+                "seq": int(&e["seq"]), "path": at("path", Value::Null), "op": at("op", Value::Null), "from_path": at("from_path", Value::Null),
+                "before_hash": at("before_hash", json!("")), "after_hash": at("after_hash", json!("")),
+                "lines_added": int(&e["lines_added"]), "lines_removed": int(&e["lines_removed"]), "in_lane": at("in_lane", Value::Null),
+                "outcome": at("outcome", json!(OK)), "conflict": conflict,
+            }));
+        }
+        Ok(json!({
+            "schema_version": SCHEMA_VERSION,
+            "format": "ducky.changeset/1",
+            "run": head,
+            "author": {"id": Some(s(&run["profile_id"])).filter(|v| !v.is_empty()).unwrap_or_else(|| s(&run["conv_id"])), "name": s(&run["ducky_name"]), "model": get("model", Value::Null)},
+            "lane": get("lane", Value::Null),
+            "files": files,
+            "editor": editor,
         }))
     }
 
@@ -1172,12 +1255,12 @@ mod tests {
         let run = fx.blocking(move || ledger.get_run(&r, "r1").unwrap());
         assert_eq!((run["status"].clone(), entries(&run).len()), (json!(STATUS_RUNNING), 2));
         let (ledger, r) = (fx.ledger.clone(), root.clone());
-        let undone = fx.blocking(move || ledger.revert_run(&w, &r, "r1", false, &Map::new()).unwrap());
+        let undone = fx.blocking(move || ledger.revert_run(&w, &r, "r1", false, &Map::new(), "").unwrap());
         assert_eq!((undone["ok"].clone(), undone["reverted"].clone()), (json!(true), json!([1, 2])), "{undone}");
         assert_eq!(std::fs::read_to_string(root.join("Content/a.txt")).unwrap(), "one\n");
         assert!(!root.join("Content/new.txt").exists());
         let (ledger, w, r) = (fx.ledger.clone(), writer.clone(), root.clone());
-        let redone = fx.blocking(move || ledger.revert_run(&w, &r, "r1", false, &Map::new()).unwrap());
+        let redone = fx.blocking(move || ledger.revert_run(&w, &r, "r1", false, &Map::new(), "").unwrap());
         assert_eq!(redone["ok"], json!(true), "{redone}");
         assert_eq!(std::fs::read_to_string(root.join("Content/new.txt")).unwrap(), "fresh\n");
         let (ledger, r) = (fx.ledger.clone(), root.clone());
@@ -1199,18 +1282,48 @@ mod tests {
         });
         assert_eq!(later.changeset["conflict"]["kind"], json!(CONFLICT_CONCURRENT));
         let (ledger, w, r) = (fx.ledger.clone(), writer.clone(), root.clone());
-        let answer = fx.blocking(move || ledger.revert_run(&w, &r, "r1", false, &Map::new()).unwrap());
+        let answer = fx.blocking(move || ledger.revert_run(&w, &r, "r1", false, &Map::new(), "").unwrap());
         assert_eq!(answer["ok"], json!(false));
         assert_eq!(answer["blocked_by"][0]["other_run_id"], json!("r2"));
         assert_eq!(std::fs::read_to_string(root.join("Content/a.txt")).unwrap(), "three\n");
         let (ledger, w, r) = (fx.ledger.clone(), writer.clone(), root.clone());
         std::fs::write(root.join("Content/a.txt"), "edited by hand\n").unwrap();
-        let skipped = fx.blocking(move || ledger.revert_run(&w, &r, "r2", false, &Map::new()).unwrap());
+        let skipped = fx.blocking(move || ledger.revert_run(&w, &r, "r2", false, &Map::new(), "").unwrap());
         assert_eq!(skipped["skipped_modified"][0]["path"], json!("Content/a.txt"), "{skipped}");
         assert_eq!(std::fs::read_to_string(root.join("Content/a.txt")).unwrap(), "edited by hand\n");
         let (ledger, r) = (fx.ledger.clone(), root.clone());
         let archived = fx.blocking(move || ledger.set_archived(&r, "", &[], "r2", true).unwrap());
         assert_eq!(archived["updated"], json!(0)); // still running: never archived
+    }
+
+    #[test]
+    fn editor_entries_undo_through_the_editor_and_export() {
+        use crate::files::editor::tests::StandIn;
+        let fx = fixture("editor");
+        let root = fx.root();
+        let run = json!({"run_id": "e1", "conv_id": "c1", "source": "agent", "status": "done", "started": 1.0, "entries": [
+            {"seq": 1, "ts": 1.0, "path": "uefn://actor/Cube_1/transform", "op": "editor", "tool": "set_actor_transform", "outcome": "ok", "reverted": false,
+             "editor": {"command": "set_actor_transform", "program": "uefn", "targets": [{"path": "Cube_1", "label": "Cube"}], "revertable": "auto",
+                        "inverse": [{"command": "set_actor_transform", "params": {"actor_path": "Cube_1"}}]}},
+            {"seq": 2, "ts": 2.0, "path": "uefn://landscape/Land_1/paint", "op": "editor", "tool": "paint", "outcome": "ok", "reverted": false,
+             "editor": {"command": "paint", "reason": "by hand"}},
+        ]});
+        let (ledger, r) = (fx.ledger.clone(), root.clone());
+        let stand_in = Arc::new(StandIn::default());
+        let (closed, open) = (fx.writer(), Writer { editor: Some(stand_in.clone()), ..fx.writer() });
+        let (refused, undone, export) = fx.blocking(move || {
+            ledger.save_run(&project_id(&r), &run).unwrap();
+            let refused = ledger.revert_run(&closed, &r, "e1", false, &Map::new(), "").unwrap();
+            let undone = ledger.revert_run(&open, &r, "e1", false, &Map::new(), "uefn").unwrap();
+            (refused, undone, ledger.export_run(&r, "e1").unwrap())
+        });
+        assert_eq!((refused["ok"].clone(), refused["errors"].clone()), (json!(false), json!([crate::files::editor::UEFN_CLOSED])));
+        assert_eq!((undone["ok"].clone(), undone["reverted"].clone(), undone["manual"][0]["seq"].clone()), (json!(true), json!([1]), json!(2)), "{undone}");
+        assert_eq!(undone["manual"][0]["reason"], json!("by hand"));
+        assert!(stand_in.calls.lock().unwrap()[0].starts_with("set_actor_transform {\"actor_path\":\"Cube_1\"}"));
+        assert_eq!((export["format"].clone(), export["files"].clone()), (json!("ducky.changeset/1"), json!([])));
+        assert_eq!((export["editor"][0]["label"].clone(), export["editor"][0]["reverted"].clone()), (json!("Cube"), json!(true)));
+        assert_eq!((export["editor"][1]["revertable"].clone(), export["author"]["id"].clone()), (json!("manual"), json!("c1")));
     }
 
     #[test]

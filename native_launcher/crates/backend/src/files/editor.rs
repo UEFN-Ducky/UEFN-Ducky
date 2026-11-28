@@ -34,7 +34,22 @@ pub trait Editor: Send + Sync {
     fn verse_tool(&self, tool: &str, arguments: Value, timeout_s: f64) -> Result<String, String>;
     /// One listener command: its `result`.
     fn listener(&self, command: &str, params: Value, timeout_s: f64) -> Result<Value, BridgeError>;
+    /// `post_inverse_step`: one undo step on `program`, the listener for UEFN, else the
+    /// tool of the plugin that drives it. Offline: the program is closed.
+    fn program_tool(&self, program: &str, command: &str, params: Value) -> Result<Value, BridgeError> {
+        if program == "uefn" {
+            return self.listener(command, params, INVERSE_TIMEOUT_S);
+        }
+        Err(BridgeError::Offline(format!("open/enable the plugin that provides {}", super::paths::pyrepr(command))))
+    }
+    /// `program_offline_reason`: why `program` can't take undo steps now, "" when it can.
+    fn offline_reason(&self, _program: &str) -> String {
+        String::new()
+    }
 }
+
+pub const INVERSE_TIMEOUT_S: f64 = 30.0;
+pub const UEFN_CLOSED: &str = "UEFN listener is offline — open UEFN before undoing editor changes";
 
 /// `_drop_lore_orphans`: Lore keeps a pending add for a file that is gone, and CheckIn
 /// then fails to hash it. Housekeeping: never fails the file operation, and a project
@@ -75,6 +90,30 @@ impl Editor for Uefn {
 
     fn listener(&self, command: &str, params: Value, timeout_s: f64) -> Result<Value, BridgeError> {
         self.rt.block_on(crate::bridge::listener::listener().send(&self.chat, command, &params, timeout_s))
+    }
+
+    /// `call_plugin_tool`: a missing tool is the plugin being off; an answer starting
+    /// with "error" is a failure.
+    fn program_tool(&self, program: &str, command: &str, params: Value) -> Result<Value, BridgeError> {
+        if program == "uefn" {
+            return self.listener(command, params, INVERSE_TIMEOUT_S);
+        }
+        let off = || BridgeError::Offline(format!("open/enable the plugin that provides {}", super::paths::pyrepr(command)));
+        let pool = crate::plugins::pool().ok_or_else(off)?;
+        let limit = std::time::Duration::from_secs_f64(INVERSE_TIMEOUT_S);
+        let got = self.rt.block_on(pool.call_tool(command, params, limit)).map_err(|err| if err.to_lowercase().contains("unknown tool") { off() } else { BridgeError::Failed(err) })?;
+        let text = got.as_str().map(str::to_string).or_else(|| got["content"][0]["text"].as_str().map(str::to_string)).unwrap_or_default();
+        if text.trim_start().to_lowercase().starts_with("error") {
+            return Err(BridgeError::Failed(text));
+        }
+        Ok(got)
+    }
+
+    /// ponytail: UEFN only; a plugin program reads as ready and its first step says when
+    /// it is off (Python also asks the plugin's connection row).
+    fn offline_reason(&self, program: &str) -> String {
+        let up = program != "uefn" || self.rt.block_on(crate::bridge::listener::listener().health(0.35)).is_some();
+        if up { String::new() } else { UEFN_CLOSED.into() }
     }
 }
 
@@ -278,6 +317,8 @@ pub mod tests {
         pub package: String,
         pub content_root: String,
         pub offline: bool,
+        /// Listener commands that answer `{"error": …}` as Failed.
+        pub refuse: Vec<(String, String)>,
         /// Move copies and leaves the source: UEFN stopping partway.
         pub partway: bool,
         pub calls: Mutex<Vec<String>>,
@@ -320,7 +361,17 @@ pub mod tests {
                 return Err(BridgeError::Offline("offline".into()));
             }
             self.calls.lock().unwrap().push(format!("{command} {params}"));
+            if let Some((_, err)) = self.refuse.iter().find(|(c, _)| c == command) {
+                return Err(BridgeError::Failed(err.clone()));
+            }
+            if command == "spawn_actor" {
+                return Ok(json!({"actor": {"path": "Spawned_2"}}));
+            }
             Ok(if command == "get_project_info" { json!({"content_root": self.content_root}) } else { json!({}) })
+        }
+
+        fn offline_reason(&self, program: &str) -> String {
+            if self.offline && program == "uefn" { UEFN_CLOSED.into() } else { String::new() }
         }
     }
 

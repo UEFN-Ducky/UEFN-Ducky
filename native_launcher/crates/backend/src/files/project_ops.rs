@@ -117,13 +117,26 @@ pub struct Ops<'a> {
     root: PathBuf,
     folder: bool,
     ctx: Option<Ctx>,
+    /// Who the journal credits; empty = taken from `ctx`.
+    meta: Map<String, Value>,
 }
 
 impl<'a> Ops<'a> {
     /// `folder`: the open project is a plain folder, not an island.
     pub fn new(writer: &'a Writer, folder: bool, ctx: Option<Ctx>) -> Self {
         let root = if folder { real_path(&writer.root) } else { island_root(&writer.root) };
-        Ops { writer, root, folder, ctx }
+        Ops { writer, root, folder, ctx, meta: Map::new() }
+    }
+
+    /// Changes credited as `meta` (`identity.current_writer`).
+    pub fn with_meta(mut self, meta: Map<String, Value>) -> Self {
+        self.meta = meta;
+        self
+    }
+
+    /// A full path as this project's relative one, None outside it.
+    pub fn rel_in(&self, full: &Path) -> Option<String> {
+        rel_from_root(&real_path(full), &self.root)
     }
 
     /// One panel method by its Python name and arguments.
@@ -238,7 +251,7 @@ impl<'a> Ops<'a> {
     }
 
     fn apply(&self, op: Op, full: &Path, tool: &str) -> Result<WriteResult, String> {
-        let change = Change { op, path: full.to_string_lossy().into_owned(), tool: tool.into(), ctx: self.ctx.clone(), writer: Map::new() };
+        let change = Change { op, path: full.to_string_lossy().into_owned(), tool: tool.into(), ctx: self.ctx.clone(), writer: self.meta.clone() };
         self.writer.apply_now(change).map_err(|err| err.to_string())
     }
 

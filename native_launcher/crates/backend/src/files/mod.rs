@@ -7,11 +7,13 @@
 pub mod access;
 pub mod diff;
 pub mod editor;
+pub mod editor_revert;
 pub mod ignore;
 pub mod journal;
 pub mod lanes;
 pub mod paths;
 pub mod project_ops;
+pub mod tools;
 pub mod watch;
 pub mod writer;
 
@@ -86,12 +88,17 @@ fn answer(done: Result<writer::WriteResult, writer::WriteError>) -> Value {
 /// "run_id", "seq", "seqs", "status", "force", "step", "max_age_days", "keep_runs"}]}` journaled in ducky.db, answering every step, every `then` and the runs.
 /// `diff`: `{"before", "after"}` answers `[added, removed]`. `ops`: `{"root", "folder",
 /// "calls": [{"method", "args"}]}` answers each panel call (a `trash_token` of `$last`
-/// is the one the latest delete answered).
+/// is the one the latest delete answered). `tool`: `{"name", "args", "identity"}` runs one
+/// of [`tools::tools`] and answers its result.
 pub async fn probe(api: &Api, what: &str, body: &Value) -> Value {
     match what {
         "apply" => apply_probe(body).await,
         "ops" => ops_probe(body.clone()).await,
         "journal" => journal_probe(api, body).await.unwrap_or_else(|err| json!({"error": err})),
+        "tool" => match tools::tools().get(body["name"].as_str().unwrap_or_default()) {
+            Some(run) => run(body["args"].clone(), body["identity"].clone()).await,
+            None => json!({"ok": false, "error": "no such tool"}),
+        },
         "diff" => json!(diff::line_delta_async(text(body, "before"), text(body, "after")).await),
         _ => json!({"ok": false, "error": format!("no probe {what}")}),
     }
@@ -114,7 +121,8 @@ async fn journal_probe(api: &Api, body: &Value) -> Result<Value, String> {
             .map(|ask| {
                 let (run_id, seq, force) = (ask["run_id"].as_str().unwrap_or_default(), ask["seq"].as_i64().unwrap_or(0), ask["force"].as_bool().unwrap_or(false));
                 let done = match ask["what"].as_str().unwrap_or_default() {
-                    "revert_run" => ledger.revert_run(&writer, &root, run_id, force, &actor),
+                    "revert_run" => ledger.revert_run(&writer, &root, run_id, force, &actor, ask["program"].as_str().unwrap_or_default()),
+                    "export" => ledger.export_run(&root, run_id),
                     "revert_entry" => ledger.revert_entry(&writer, &root, run_id, seq, force, &actor, ask["step"].as_bool().unwrap_or(false)),
                     "archive" => ledger.set_archived(&root, "", &[], run_id, true),
                     "contents" => ledger.entry_contents(&root, run_id, seq),
