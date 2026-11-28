@@ -3,8 +3,7 @@
 //! pipeline with the writer the panel process builds (`workspace_bootstrap.install`):
 //! the caller's lane from its team's roster, the lane mode, the change journal.
 //!
-//! ponytail: no file-history or editor-sync observer yet (the Python panel's
-//! `FileHistoryObserver` / `EditorSyncObserver`); the journal still records every write.
+//! Each write also goes to the file history and the editor ([`super::observers`]).
 //! `workspace_move_file` / `workspace_delete_file` stay Python's: they go through the
 //! panel's trash and, with UEFN open, Epic's VerseToolset, neither here yet.
 
@@ -116,6 +115,8 @@ impl Writing {
             })
         };
         writer.policies.push(Arc::new(LanePolicy { mode, env }));
+        writer.observers.push(Arc::new(super::observers::FileHistory));
+        writer.observers.push(Arc::new(super::observers::EditorSync));
         Ok(Writing { access, writer: Arc::new(writer), ctx, identity: identity.clone() })
     }
 

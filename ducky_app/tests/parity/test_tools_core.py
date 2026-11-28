@@ -453,6 +453,17 @@ def test_changeset_revert_and_export_pass_through(project, rust_store) -> None:
         assert _as(rust_store, project, name, {"run_id": "r"}) == {"error": f"{name} is not a Rust tool"}
 
 
+def test_a_write_leaves_a_restore_point_and_an_attributed_version(project, rust_store) -> None:
+    from frontend.ui_web.verse_editor import file_history
+
+    (project / "hist.txt").write_text("old\n")
+    agent = {"conv_id": "c-hist-1", "run_id": "run-hist", "ducky_name": "Builder"}
+    _as(rust_store, project, "workspace_write_file", {"relative_path": "hist.txt", "content": "new\n"}, **agent)
+    entries = file_history.list_entries("hist.txt", str(project))
+    assert [tuple(e.get(k) or "" for k in ("preview", "source", "conv_id", "ducky_name", "tool")) for e in entries] == [
+        ("new", "agent", "c-hist-1", "Builder", "workspace_write_file"), ("old", "", "", "", "")]
+
+
 def test_an_agent_read_is_noted_for_its_run(project, rust_store) -> None:
     from backend.workspace.journal import FileChangeJournal
     from frontend.ui_web.workspace_bootstrap import _changesets_storage

@@ -11,6 +11,7 @@ pub mod git;
 pub mod hints;
 pub mod listener;
 pub mod listing;
+pub mod observers;
 pub mod read;
 pub mod search;
 pub mod self_care;
