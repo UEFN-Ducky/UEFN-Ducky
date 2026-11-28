@@ -10,7 +10,11 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use super::{authoring, catalog, discovery, memory, skill_index};
+use super::{authoring, catalog, discovery, memory, revision, selection, skill_index};
+use crate::api::file_kinds::file_name;
+use crate::api::project_paths::{documents_dir, normalize, project_slug, Known};
+use crate::store::chat_messages::Save;
+use crate::store::projects;
 use crate::search::{indexer, query};
 use crate::store::pyjson::{pystr, repr, truthy};
 use crate::store::search as repo;
@@ -37,18 +41,9 @@ pub fn tools() -> HashMap<&'static str, Run> {
     ])
 }
 
-/// Whether this call runs here. A memory call naming a project by name or slug passes
-/// through: Python's `_resolve_project_root_arg` matches it against the person's projects.
-/// A pack set for one chat passes through too: the chat's deny-list is Python's
-/// `set_conversation_disabled_packs`.
-pub fn runs_here(name: &str, args: &Value) -> bool {
-    if name == "ducky_skills_set_pack" {
-        return set_pack_scope(args) != "chat";
-    }
-    if name.starts_with("project_memory_") {
-        let project = arg_str(args, "project");
-        return project.trim().is_empty() || Path::new(project.trim()).is_dir();
-    }
+/// Whether this call runs here: every one does (a project given by name, a pack set for one
+/// chat included).
+pub fn runs_here(_name: &str, _args: &Value) -> bool {
     true
 }
 
@@ -178,6 +173,21 @@ async fn ducky_skills_set_pack(args: Value, _who: Value) -> Value {
     if !known {
         return out(&json!({"error": format!("skill pack not found: {pid}")}), &args);
     }
+    if scope == "chat" {
+        let cid = arg_str(&args, "chat_id").trim().to_string();
+        if cid.is_empty() {
+            return out(&json!({"error": "chat_id required for scope=chat"}), &args);
+        }
+        return match set_pack_for_chat(pid, enabled, cid).await {
+            Ok(v) => {
+                if v["ok"] == json!(true) {
+                    notify_changed();
+                }
+                out(&v, &args)
+            }
+            Err(e) => error("ducky_skills_set_pack", e),
+        };
+    }
     if scope != "global" {
         return out(&json!({"error": "scope must be global or chat"}), &args);
     }
@@ -202,6 +212,49 @@ async fn ducky_skills_set_pack(args: Value, _who: Value) -> Value {
         }
         Err(e) => error("ducky_skills_set_pack", e),
     }
+}
+
+/// `set_pack_scoped` for `scope="chat"` (`set_conversation_disabled_packs`): the chat's own
+/// deny-list, its frozen skill index rebuilt and its prompt cache dropped.
+/// ponytail: the stored chat is saved back as read (Python saves its coerced `to_dict`).
+async fn set_pack_for_chat(pid: String, enabled: bool, cid: String) -> Result<Value, String> {
+    let chats = REPOS.chats().await.map_err(|e| e.0)?;
+    let who = REPOS.who().await.map_err(|e| e.0)?;
+    let Some(Value::Object(mut conv)) = chats.conv_get(who.clone(), cid.clone(), None, false).await.map_err(|e| e.0)? else {
+        return Ok(json!({"error": format!("conversation not found: {cid}")}));
+    };
+    let mut denied: Vec<String> = conv.get("disabled_packs").and_then(Value::as_array).map(|a| a.iter().map(pystr).collect()).unwrap_or_default();
+    if enabled {
+        denied.retain(|p| *p != pid);
+    } else if !denied.contains(&pid) {
+        denied.push(pid.clone());
+    }
+    let subs = conv.get("enabled_subskills").filter(|v| v.is_object()).cloned();
+    let (sel, snapshot, rev, answer) = on_pass(move |pass| {
+        let installed = pass.list_pack_ids();
+        let asked = json!(denied);
+        let sel = selection::merge(None, subs.as_ref(), Some(&asked), &installed);
+        let answer = selection::merge(None, None, Some(&asked), &installed).disabled_packs;
+        let text = skill_index::build_skill_prompt(pass, &sel, &None, false);
+        (sel, text, revision::skills_revision(pass), answer)
+    })
+    .await?;
+    let subskills = if sel.enabled_subskills.is_empty() { Value::Null } else { json!(sel.enabled_subskills) };
+    for (key, value) in [
+        ("disabled_packs", json!(sel.disabled_packs)),
+        ("enabled_packs", Value::Null),
+        ("enabled_subskills", subskills),
+        ("enabled_skills", Value::Null),
+        ("skill_snapshot", json!(snapshot)),
+        ("skill_snapshot_rev", json!(rev)),
+        ("prompt_cache_snapshot", Value::Null),
+    ] {
+        conv.insert(key.into(), value);
+    }
+    let project_id = chats.conv_project_id(who.id.clone(), cid.clone()).await.map_err(|e| e.0)?.unwrap_or_else(|| crate::store::plans::ONE_LIST_PROJECT.to_string());
+    let save = Save { project_id, doc: conv, messages: None, dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
+    chats.conv_save(who, save).await.map_err(|e| e.0)?;
+    Ok(json!({"ok": true, "pack_id": pid, "enabled": enabled, "scope": "chat", "chat_id": cid, "disabled_packs": answer}))
 }
 
 async fn ducky_skills_list_packs(args: Value, _who: Value) -> Value {
@@ -321,13 +374,58 @@ async fn ducky_skills_write_subskill(args: Value, _who: Value) -> Value {
 
 // ------------------------------------------------------------------ project memory
 
-/// `_read_root`: the named project's folder, else the selected one (what `""` means there).
-async fn memory_root(args: &Value) -> String {
-    let project = arg_str(args, "project").trim().to_string();
-    if !project.is_empty() {
-        return project;
+fn selected(settings: &Fields) -> String {
+    settings.get("uefn_project_root").filter(|v| truthy(v)).map(pystr).unwrap_or_default()
+}
+
+/// `_read_root`: a folder as given, a known project's name or slug as its folder, else the
+/// selected project (what `""` means there).
+async fn memory_root(args: &Value) -> Result<String, String> {
+    let given = arg_str(args, "project");
+    let key = given.trim().to_string();
+    if key.is_empty() {
+        return Ok(selected(&settings().await));
     }
-    settings().await.get("uefn_project_root").filter(|v| truthy(v)).map(pystr).unwrap_or_default()
+    if Path::new(&key).is_dir() {
+        return Ok(key);
+    }
+    resolve_project(&given, key).await
+}
+
+/// `_resolve_project_root_arg` for a name or slug: the first of the person's projects
+/// (`list_panel_projects`' rows) whose path, name or slug it is.
+/// ponytail: an island's content mount (a GUID no folder is called) is not matched yet:
+/// `bridge::status::is_island_identity` is private.
+async fn resolve_project(given: &str, key: String) -> Result<String, String> {
+    let store = store().await?;
+    let fail = |e: crate::store::Error| e.0;
+    let known = Known {
+        kinds: projects::kinds(store).await.map_err(fail)?.into_iter().collect(),
+        opened: projects::opened_rows(store).await.map_err(fail)?.into_iter().map(|(path, _)| path).collect(),
+        removed: projects::removed_paths(store).await.map_err(fail)?,
+        ..Known::default()
+    };
+    let current = selected(&settings().await);
+    let found = tokio::task::spawn_blocking(move || {
+        let known = Known { documents: documents_dir(), ..known };
+        let current = normalize(&current);
+        let mut paths: Vec<String> = Vec::new();
+        for path in known.roots().iter().map(|p| normalize(p)).filter(|p| !p.is_empty()) {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        if !current.is_empty() && !paths.contains(&current) {
+            paths.insert(0, current);
+        }
+        let rows: Vec<(String, String)> = paths.into_iter().map(|p| (Some(file_name(&p)).filter(|n| !n.is_empty()).unwrap_or_else(|| p.clone()), p)).collect();
+        let (norm_key, low) = (normalize(&key).to_lowercase(), key.to_lowercase());
+        let hit = rows.iter().find(|(name, path)| (!norm_key.is_empty() && path.to_lowercase() == norm_key) || name.trim().to_lowercase() == low || project_slug(path).to_lowercase() == low);
+        hit.map(|(_, path)| path.clone()).ok_or_else(|| rows.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>().join(", "))
+    })
+    .await
+    .map_err(|_| "the project lookup stopped".to_string())?;
+    found.map_err(|names| format!("Unknown project {}. Known projects: {} — see ducky_list_projects.", repr(&json!(given)), if names.is_empty() { "(none)" } else { names.as_str() }))
 }
 
 async fn store() -> Result<&'static crate::store::Store, String> {
@@ -335,7 +433,10 @@ async fn store() -> Result<&'static crate::store::Store, String> {
 }
 
 async fn project_memory_list(args: Value, _who: Value) -> Value {
-    let root = memory_root(&args).await;
+    let root = match memory_root(&args).await {
+        Ok(r) => r,
+        Err(e) => return error("project_memory_list", e),
+    };
     let entries = match async { memory::list_entries(store().await?, &root).await }.await {
         Ok(e) => e,
         Err(e) => return error("project_memory_list", e),
@@ -345,7 +446,10 @@ async fn project_memory_list(args: Value, _who: Value) -> Value {
 }
 
 async fn project_memory_get(args: Value, _who: Value) -> Value {
-    let (root, name) = (memory_root(&args).await, arg_str(&args, "name"));
+    let (root, name) = match memory_root(&args).await {
+        Ok(r) => (r, arg_str(&args, "name")),
+        Err(e) => return error("project_memory_get", e),
+    };
     let found = async {
         let store = store().await?;
         match memory::read_entry(store, &name, &root).await? {
@@ -366,7 +470,10 @@ async fn project_memory_get(args: Value, _who: Value) -> Value {
 }
 
 async fn project_memory_save(args: Value, _who: Value) -> Value {
-    let root = memory_root(&args).await;
+    let root = match memory_root(&args).await {
+        Ok(r) => r,
+        Err(e) => return error("project_memory_save", e),
+    };
     let [name, content, description, author] = ["name", "content", "description", "author"].map(|k| arg_str(&args, k));
     match async { memory::save_entry(store().await?, &name, &content, &description, &author, &root, None).await }.await {
         Ok(mut saved) => {
@@ -380,7 +487,10 @@ async fn project_memory_save(args: Value, _who: Value) -> Value {
 }
 
 async fn project_memory_append(args: Value, _who: Value) -> Value {
-    let root = memory_root(&args).await;
+    let root = match memory_root(&args).await {
+        Ok(r) => r,
+        Err(e) => return error("project_memory_append", e),
+    };
     let [name, said, author] = ["name", "text", "author"].map(|k| arg_str(&args, k));
     match async { memory::append_entry(store().await?, &name, &said, &author, "", &root).await }.await {
         Ok(appended) => {
@@ -393,7 +503,10 @@ async fn project_memory_append(args: Value, _who: Value) -> Value {
 }
 
 async fn project_memory_delete(args: Value, _who: Value) -> Value {
-    let (root, name) = (memory_root(&args).await, arg_str(&args, "name"));
+    let (root, name) = match memory_root(&args).await {
+        Ok(r) => (r, arg_str(&args, "name")),
+        Err(e) => return error("project_memory_delete", e),
+    };
     match async { memory::delete_entry(store().await?, &name, &root).await }.await {
         Ok(true) => out(&json!({"deleted": name, "ok": true}), &args),
         Ok(false) => error("project_memory_delete", format!("No memory entry named {} in this project", repr(&json!(name)))),
@@ -406,11 +519,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn named_projects_pass_through_and_paths_run_here() {
-        assert!(runs_here("project_memory_list", &json!({})));
-        assert!(runs_here("project_memory_list", &json!({"project": std::env::temp_dir().display().to_string()})));
-        assert!(!runs_here("project_memory_get", &json!({"project": "Some Island Name"})));
-        assert!(runs_here("skill_search", &json!({"project": "x"})));
+    fn named_projects_and_chat_scopes_run_here() {
+        assert!(runs_here("project_memory_get", &json!({"project": "Some Island Name"})));
+        assert!(runs_here("ducky_skills_set_pack", &json!({"scope": "chat", "chat_id": "c1"})));
     }
 
     #[test]

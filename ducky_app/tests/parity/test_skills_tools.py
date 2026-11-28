@@ -47,6 +47,24 @@ def test_setting_a_pack_refuses_what_it_cannot_set(seeded) -> None:
         assert _rust(seeded.rust, "ducky_skills_set_pack", args) == python_call("ducky_skills_set_pack", args), args
 
 
+def test_setting_a_pack_for_one_chat_refuses_what_it_cannot_set(seeded) -> None:
+    for args in ({"pack_id": "own_pack", "enabled": False, "scope": "chat"},
+                 {"pack_id": "own_pack", "enabled": False, "scope": " Chat ", "chat_id": "  "},
+                 {"pack_id": "own_pack", "enabled": False, "scope": "chat", "chat_id": "no-such-chat-7c1"},
+                 {"pack_id": "no_such_pack", "enabled": True, "scope": "chat", "chat_id": "no-such-chat-7c1"}):
+        assert _rust(seeded.rust, "ducky_skills_set_pack", args) == python_call("ducky_skills_set_pack", args), args
+
+
+def test_memory_of_an_unknown_project_name_is_refused(rust_store) -> None:
+    # The known-project names after the colon come from each backend's own store.
+    for name, args in (("project_memory_list", {"project": "No Such Island 7c1 "}), ("project_memory_get", {"project": "No Such Island 7c1 ", "name": "x"})):
+        ours, theirs = _rust(rust_store, name, args), python_call(name, args)
+        head = f"Error executing tool {name}: Unknown project 'No Such Island 7c1 '. Known projects: "
+        assert ours["isError"] and theirs["isError"]
+        assert ours["content"][0]["text"].startswith(head) and theirs["content"][0]["text"].startswith(head)
+        assert ours["content"][0]["text"].endswith(" — see ducky_list_projects.")
+
+
 def test_the_skill_prompt_lists_every_pack(seeded) -> None:
     assert _rust(seeded.rust, "uefn_skill", {}) == python_call("uefn_skill", {})
 

@@ -11,6 +11,7 @@ pub mod discovery;
 pub mod frontmatter;
 pub mod memory;
 pub mod panel;
+pub mod revision;
 pub mod seeding;
 pub mod selection;
 pub mod skill_index;
