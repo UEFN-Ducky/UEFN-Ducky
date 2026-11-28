@@ -215,6 +215,25 @@ fn archived_from(shipped: &[Value], rows: &[Value]) -> Vec<Value> {
     out
 }
 
+/// `list_agent_profiles_available`: every shipped ducky (with its edits), then custom ones
+/// in the order made, archived ones included (spawn, delegation and template pickers);
+/// deleted ones left out.
+pub(crate) async fn list_agent_profiles_available(api: &Api) -> Result<Vec<Value>, String> {
+    let store = api.repos.store().await.map_err(|e| e.to_string())?;
+    let who = api.repos.who().await.map_err(|e| e.to_string())?;
+    let rows = duckies::list_all(store, who, true).await.map_err(|e| e.to_string())?;
+    Ok(available_from(&SHIPPED, &rows))
+}
+
+fn available_from(shipped: &[Value], rows: &[Value]) -> Vec<Value> {
+    let deleted = |id: &Value| rows.iter().rfind(|row| row["id"] == *id).is_some_and(|row| truthy(&row["deleted"]));
+    let mut out: Vec<Value> = shipped.iter().filter(|t| !deleted(&t["id"])).filter_map(|t| profile_from(shipped, rows, &text(&t["id"]))).collect();
+    for row in rows.iter().filter(|row| row["kind"] == "custom" && !truthy(&row["deleted"]) && !shipped.iter().any(|t| t["id"] == row["id"])) {
+        out.extend(profile_from(shipped, rows, &text(&row["id"])));
+    }
+    out
+}
+
 fn profile_from(shipped: &[Value], rows: &[Value], id: &str) -> Option<Value> {
     let row = rows.iter().rfind(|row| row["id"] == id);
     if let Some(template) = shipped.iter().find(|template| template["id"] == id) {
@@ -374,6 +393,20 @@ mod tests {
         assert_eq!(note_preview("one `code here` end", 10), "one…");
         assert_eq!(note_preview("## Done!", 50), "Done!");
         assert_eq!(note_preview("1. first\r\n2) second", 50), "first second");
+    }
+
+    #[test]
+    fn every_ducky_but_deleted_ones_is_available_shipped_first() {
+        let shipped = [json!({"id": "a", "name": "A"}), json!({"id": "b", "name": "B"}), json!({"id": "c", "name": "C"})];
+        let rows = [
+            json!({"id": "b", "kind": "bundled", "data": {}, "archived": true, "deleted": true}),
+            json!({"id": "c", "kind": "bundled", "data": {}, "archived": true, "deleted": false}),
+            json!({"id": "x", "kind": "custom", "data": {"name": "X"}, "archived": true, "deleted": false}),
+            json!({"id": "y", "kind": "custom", "data": {"name": "Y"}, "archived": false, "deleted": true}),
+            json!({"id": "z", "kind": "custom", "data": {"name": "Z"}, "archived": false, "deleted": false}),
+        ];
+        let ids: Vec<String> = available_from(&shipped, &rows).iter().map(|p| text(&p["id"])).collect();
+        assert_eq!(ids, ["a", "c", "x", "z"]);
     }
 
     #[test]

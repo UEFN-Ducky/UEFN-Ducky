@@ -249,3 +249,23 @@ def test_a_chats_name_and_top_team_are_read_as_agent_maker_reads_them(monkeypatc
     assert panel_automations._agent_maker() == ("m1", "Timeline Editing", "Island Media Kit Delivery")
     rust = (BACKEND / "api/chats/for_teams.rs").read_text(encoding="utf-8")
     assert 'chain(&sb.folders().await?, &hub).last()' in rust and '[&chat["title"], &chat["ducky_name"]]' in rust
+
+
+def test_available_duckies_match_the_rust_unit_test(monkeypatch):
+    """``for_teams::list_agent_profiles_available``: shipped first, then custom in the order
+    made, archived ones in, deleted ones out (the rows of the Rust unit test)."""
+    from frontend import agent_profiles as ap
+
+    shipped = [ap._normalize_profile({"id": i, "name": i.upper(), "kind": "bundled"}, bundled=True) for i in ("a", "b", "c")]
+    rows = [
+        {"id": "b", "kind": "bundled", "data": {}, "archived": True, "deleted": True},
+        {"id": "c", "kind": "bundled", "data": {}, "archived": True, "deleted": False},
+        {"id": "x", "kind": "custom", "data": {"name": "X"}, "archived": True, "deleted": False},
+        {"id": "y", "kind": "custom", "data": {"name": "Y"}, "archived": False, "deleted": True},
+        {"id": "z", "kind": "custom", "data": {"name": "Z"}, "archived": False, "deleted": False},
+    ]
+    monkeypatch.setattr(ap, "_load_rows", lambda: rows)
+    monkeypatch.setattr(ap, "_load_bundled_raw", lambda: shipped)
+    assert [p["id"] for p in ap.list_agent_profiles_available()] == ["a", "c", "x", "z"]
+    rust = (BACKEND / "api/chats/for_teams.rs").read_text(encoding="utf-8")
+    assert 'assert_eq!(ids, ["a", "c", "x", "z"]);' in rust
