@@ -1,7 +1,8 @@
 //! The agent tools on the pipeline's own code (`system.py`, `changesets.py`):
 //! `workspace_move_file`, `workspace_delete_file` (to the undo trash; `.verse` through
 //! UEFN's VerseToolset when it has the island open), `changeset_revert` (editor entries
-//! through the listener or their program's plugin) and `changeset_export`.
+//! through the listener or their program's plugin) and `changeset_export`; and the
+//! custom Verse template tools ([`verse_templates`]).
 //!
 //! ponytail: `require_revert_allowed` without the nested-group leader rule
 //! (`group_and_nested_ids` has no Rust port); a leader's revert of a member's run is refused here.
@@ -16,6 +17,7 @@ use super::ignore::require_ai_path_operation;
 use super::journal::Ledger;
 use super::paths::{island_root, pyrepr};
 use super::project_ops::Ops;
+use super::verse_templates;
 use super::writer::{self, Decision, WriteError, Writer};
 use crate::api::project_paths::has_uefnproject;
 use crate::store::pyjson::{pystr, truthy};
@@ -33,18 +35,23 @@ pub fn tools() -> HashMap<&'static str, Run> {
         ("workspace_delete_file", |args, who| Box::pin(workspace_delete_file(args, who))),
         ("changeset_revert", |args, who| Box::pin(changeset_revert(args, who))),
         ("changeset_export", |args, who| Box::pin(changeset_export(args, who))),
+        ("ducky_verse_template_list", |args, who| Box::pin(verse_templates::ducky_verse_template_list(args, who))),
+        ("ducky_verse_template_get", |args, who| Box::pin(verse_templates::ducky_verse_template_get(args, who))),
+        ("ducky_verse_template_save", |args, who| Box::pin(verse_templates::ducky_verse_template_save(args, who))),
+        ("ducky_verse_template_delete", |args, who| Box::pin(verse_templates::ducky_verse_template_delete(args, who))),
+        ("ducky_verse_template_apply", |args, who| Box::pin(verse_templates::ducky_verse_template_apply(args, who))),
     ])
 }
 
 /// One call's pipeline, with UEFN as the editor, and who the journal credits.
-struct Call {
+pub(super) struct Call {
     writing: Writing,
     writer: Arc<Writer>,
     meta: Map<String, Value>,
 }
 
 impl Call {
-    async fn of(identity: &Value, tool: &str) -> Result<Call, String> {
+    pub(super) async fn of(identity: &Value, tool: &str) -> Result<Call, String> {
         let writing = Writing::of(identity).await?;
         let conv = writing.ctx.as_ref().map(|ctx| ctx.conv_id.clone()).unwrap_or_default();
         let editor = Uefn::current(&conv).map(|uefn| Arc::new(uefn) as Arc<dyn Editor>);
@@ -54,7 +61,7 @@ impl Call {
         Ok(Call { writing, writer, meta })
     }
 
-    fn ops(&self) -> Ops<'_> {
+    pub(super) fn ops(&self) -> Ops<'_> {
         let folder = !has_uefnproject(&island_root(&self.writer.root));
         Ops::new(&self.writer, folder, self.writing.ctx.clone()).with_meta(self.meta.clone())
     }

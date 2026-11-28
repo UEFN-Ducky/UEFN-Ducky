@@ -15,6 +15,7 @@ pub mod lanes;
 pub mod paths;
 pub mod project_ops;
 pub mod tools;
+pub mod verse_templates;
 pub mod watch;
 pub mod writer;
 
