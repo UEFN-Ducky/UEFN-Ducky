@@ -10,6 +10,7 @@ pub mod keep;
 pub mod orchestrator;
 pub mod seats;
 pub mod swarm;
+pub mod tools;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,8 +40,9 @@ pub fn methods() -> HashMap<&'static str, Method> {
     }
 }
 
-/// The keeper's parity probe (`/__rs/agent/teams/keep`), only under the tests; the team
-/// methods are checked through `/__panel_api`.
+/// The parity probes, only under the tests: the keeper (`/__rs/agent/teams/keep`) and the
+/// team tools (`/__rs/agent/teams/tool`, `{name, args, identity}` → the `CallToolResult`);
+/// the team methods are checked through `/__panel_api`.
 pub fn routes(api: Arc<Api>) -> Router {
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
         return Router::new();
@@ -49,7 +51,15 @@ pub fn routes(api: Arc<Api>) -> Router {
         let api = Arc::clone(&api);
         async move { axum::Json(keep::probe(&api, &body).await) }
     };
-    Router::new().route("/__rs/agent/teams/keep", axum::routing::post(probe))
+    let tool = |axum::Json(body): axum::Json<Value>| async move {
+        let name = pystr(&body["name"]);
+        let args = if body["args"].is_object() { body["args"].clone() } else { json!({}) };
+        axum::Json(match tools::tools().get(name.as_str()) {
+            Some(run) => run(args, body.get("identity").cloned().unwrap_or(json!({}))).await,
+            None => json!({"error": format!("{name} is not a Rust team tool")}),
+        })
+    };
+    Router::new().route("/__rs/agent/teams/keep", axum::routing::post(probe)).route("/__rs/agent/teams/tool", axum::routing::post(tool))
 }
 
 fn text(v: Option<&Value>) -> String {

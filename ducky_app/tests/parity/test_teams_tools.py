@@ -1,0 +1,123 @@
+"""The team agent tools on both backends, with fake agents (stored chats, no turns) and a
+temp island: rosters, lanes, leaders, stops, and agent mail with Python's refusals word for
+word (a member works alone, a lead uses its plan, archived or missing receivers)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from backend.store import db
+from backend.store.repos import chats
+from backend.store.repos import plans as repo
+
+from .parity_harness import plain
+from .test_tools_core import python_call
+
+_LIST = "_no_project"
+
+
+def _chat(conv_id: str, **fields: Any) -> dict:
+    return {"id": conv_id, "title": "Chat " + conv_id, "folder_id": "", "created": 10.0, "updated": 20.0, "sort_order": 1.0, **fields}
+
+
+_ROSTER = [{"member_conv_id": "lead"}, {"member_conv_id": "m1"}, {"member_conv_id": "m2"}]
+_CHATS = [
+    _chat("lead"),
+    _chat("hub", is_group=True, leader_conv_id="lead", title="Kit — Builders", group_members=_ROSTER),
+    _chat("m1", parent_conv_id="hub"),
+    _chat("m2", parent_conv_id="hub"),
+    _chat("old", folder_id="archive"),
+    _chat("loner"),
+]
+_PLAN = {
+    "id": "p1", "kind": "project", "chat_id": "lead", "title": "Ship", "overview": "Why", "body_markdown": "Notes",
+    "status": "open", "created_at": 100.0, "updated_at": 100.0, "template_id": None,
+    "nodes": [{"id": "s", "content": "Build", "status": "pending", "kind": "subplan", "body_markdown": "", "assignee": "m1",
+               "children": [{"id": "a", "content": "First", "status": "pending", "kind": "step", "body_markdown": "", "children": []}]}],
+}
+
+_CALLS = [
+    ("ducky_group_members", {"group_id": " hub "}),
+    ("ducky_group_members", {"group_id": "loner"}),
+    ("ducky_group_get_lanes", {"group_id": "hub"}),
+    ("ducky_group_set_lane", {"group_id": "hub", "member_conv_id": "m1", "write_allowed": ["Content/A/**"]}),
+    ("ducky_group_set_lane", {"group_id": "hub", "member_conv_id": "m2", "write_allowed": ["Content/A/x.verse"]}),
+    ("ducky_group_set_leader", {"group_id": "hub", "member_conv_id": "m2"}),
+    ("ducky_group_stop", {"group_id": "hub"}),
+    ("ducky_agent_send", {"to": "m1", "message": "   ", "sender": "lead"}),
+    ("ducky_agent_send", {"to": "nobody", "message": "hi", "sender": "lead"}),
+    ("ducky_agent_send", {"to": "old", "message": "hi", "sender": "lead"}),
+    ("ducky_agent_send", {"to": "lead", "message": "hi", "sender": "lead"}),
+    ("ducky_agent_send", {"to": "m2", "message": "status?", "sender": "m1"}),
+    ("ducky_agent_send", {"to": "m1", "message": "also do X", "sender": "lead"}),
+    ("ducky_agent_inbox", {"conv_id": "m1"}),
+]
+
+
+@pytest.fixture
+def team(rust_store, python, account, tmp_path, monkeypatch):
+    """The team's chats and the lead's plan, as the app stores them; ``reset()`` puts them back."""
+    from frontend.settings import PanelSettings
+    from frontend.ui_web.chats import store
+
+    island = tmp_path / "isle"
+    island.mkdir()
+    monkeypatch.setenv("UEFN_DUCKY_PROJECT_ROOT", str(island))
+    monkeypatch.delenv("DUCKY_CONV_ID", raising=False)
+    settings = PanelSettings.load()
+    settings.uefn_project_root = str(island)
+    settings.save()
+    store._repo()
+
+    def reset() -> None:
+        for doc in _CHATS:
+            chats.conv_save(_LIST, json.loads(json.dumps(doc)), messages=None)
+        conn = db.connect()
+        with db.write_txn(conn):
+            conn.execute("DELETE FROM plans WHERE kind='project'")
+        repo.plan_put(_LIST, "lead", "project", json.loads(json.dumps(_PLAN)))
+
+    reset()
+    return reset
+
+
+def _rust(rust: Any, name: str, args: dict) -> dict:
+    status, reply = rust.request("/__rs/agent/teams/tool", {"name": name, "args": args, "identity": {}})
+    assert status == 200, reply
+    return reply
+
+
+def _shown(result: dict) -> Any:
+    text = result["content"][0]["text"]
+    try:
+        return [result.get("isError", False), json.loads(text)]
+    except ValueError:
+        return [result.get("isError", False), text]
+
+
+@pytest.mark.parametrize("call", _CALLS, ids=[f"{i}-{c[0]}" for i, c in enumerate(_CALLS)])
+def test_each_team_tool_answers_the_same(team, rust_store, call) -> None:
+    from backend.agent import a2a_broker as broker
+
+    name, args = call
+    seen = []
+    for run in (lambda: python_call(name, dict(args)), lambda: _rust(rust_store, name, dict(args))):
+        for state in ("_inbox", "_ring", "_threads", "_sent_log", "_closed_unanswered", "_held", "_reports"):
+            getattr(broker, state).clear()
+        team()
+        seen.append(plain(_shown(run())))
+    theirs, ours = seen
+    assert ours == theirs, f"{name}{args}: rust {ours} != python {theirs}"
+
+
+def test_the_refusals_are_pythons_words(team, rust_store) -> None:
+    from backend.tools.panel import ducky_panel
+
+    alone = _shown(_rust(rust_store, "ducky_agent_send", {"to": "m2", "message": "status?", "sender": "m1"}))[1]
+    assert alone == {"status": "not_sent", "sender": "m1", "reason": ducky_panel.WORK_ALONE}, alone
+    team()
+    lead = _shown(_rust(rust_store, "ducky_agent_send", {"to": "m1", "message": "also do X", "sender": "lead"}))[1]
+    assert lead == {"status": "not_sent", "sender": "lead", "reason": ducky_panel.LEAD_USES_PLAN}, lead
