@@ -3,8 +3,9 @@
 //! `ducky_restore_chat_context`, `ducky_fresh_session` and `ducky_rename_self`.
 //!
 //! ponytail: the caller is the identity's `conv_id` (Python also falls back to the active
-//! chat). The window, prices and logged usage are real (`pricing`); the prompt's own
-//! rows (`used_tokens`, `breakdown`) read 0 / [] until they are counted here. Restoring
+//! chat). The window, prices, logged usage (`pricing`) and the history's rows (`meter`)
+//! are counted here; the prompt's own rows (system, rules, skills, tools) are not in
+//! `breakdown` / `used_tokens` yet. Restoring
 //! skills leaves `skill_snapshot` empty, so the next turn builds it.
 
 use std::collections::BTreeSet;
@@ -13,7 +14,9 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-use super::context::{context_omit_set, keep_last_messages};
+use super::context::{breakdown_used_tokens, context_omit_set, keep_last_messages};
+use super::format::Fmt;
+use super::meter;
 use super::pricing::{self, Gateways, Models};
 use super::state::RUNS;
 use super::usage;
@@ -31,7 +34,6 @@ type Out = Result<Value, String>;
 const OMIT_IDS: [&str; 7] = ["mcp", "personality", "rules", "skill", "system", "tool_index", "tools"];
 const SEGMENTS: [&str; 13] =
     ["all", "conversation", "summarized", "system", "personality", "mcp_tools", "tools", "rules", "skill", "mcp", "tool_index", "draft", "session"];
-const MEMORY_PREFIX: &str = "[Context memory — compressed older turns; full history remains saved in this chat]";
 const ONE_LIST: &str = "_no_project";
 
 fn app() -> Result<Arc<Api>, String> {
@@ -164,17 +166,6 @@ fn estimate_messages(messages: &[Value]) -> i64 {
     total
 }
 
-/// `build_compacted_messages`: the summary's head, then what came after it.
-fn compacted(messages: &[Value], summary: &str, through: i64) -> Vec<Value> {
-    let summary = summary.trim();
-    if through > 0 && !summary.is_empty() {
-        let from = (through as usize).min(messages.len());
-        let head = json!({"role": "user", "content": format!("{MEMORY_PREFIX}\n\n{summary}")});
-        return std::iter::once(head).chain(messages[from..].iter().cloned()).collect();
-    }
-    messages.to_vec()
-}
-
 /// `int(setting or default)`.
 fn setting(settings: &Map<String, Value>, name: &str, default: i64) -> i64 {
     settings.get(name).filter(|v| truthy(v)).map_or(default, int)
@@ -192,7 +183,7 @@ fn should_compress(messages: &[Value], keep: i64, through: i64, summary: &str, s
         return true;
     }
     let tokens = setting(settings, "memory_compress_tokens", 80_000).max(1000);
-    estimate_messages(&compacted(messages, summary, through)) >= pricing::high_water(tokens, limit)
+    estimate_messages(&meter::compacted(messages, summary, through, "")) >= pricing::high_water(tokens, limit)
 }
 
 /// The meter's view of a chat: its models, gateways and settings.
@@ -237,6 +228,23 @@ impl Meter {
         self.models.context_limit(model, provider, &self.agent_provider()).unwrap_or(0)
     }
 
+    /// The history's rows and what they cost the next call (`_kept_conversation_report`).
+    fn history(&self, doc: &Map<String, Value>, model: &str, provider: &str) -> (i64, Vec<Value>) {
+        let (messages, summary, id) = (messages(doc), s(field(doc, "context_summary")), pystr(field(doc, "id")));
+        let history = meter::History {
+            messages: &messages,
+            summary: &summary,
+            through: int(field(doc, "context_summary_through")),
+            summary_tokens: int(field(doc, "context_summary_tokens")),
+            conv_id: &id,
+        };
+        let fmt = Fmt::parse(&s(field(&self.settings, "tool_result_format")));
+        let tokens = setting(&self.settings, "memory_compress_tokens", 80_000).max(1000);
+        let high_water = pricing::high_water(tokens, self.models.context_limit(model, provider, &self.agent_provider()));
+        let rows = meter::conversation_rows(&meter::conversation_report(&history, model, provider, fmt, high_water), 0);
+        (rows.iter().map(breakdown_used_tokens).sum(), rows)
+    }
+
     /// `token_high_water(conv=...)`: the chat's own stored model and gateway.
     fn chat_window(&self, doc: &Map<String, Value>) -> Option<i64> {
         self.models.context_limit(&s(field(doc, "model")), &s(field(doc, "provider")), &self.agent_provider())
@@ -257,6 +265,7 @@ async fn get_chat_context(api: &Api, args: &Value) -> Out {
     let tokens = if stored_tokens != 0 { stored_tokens } else { estimate(summary.chars().count()) };
     let report = usage::report(field(&doc, "token_usage"), &messages);
     let (model, provider) = meter.turn(&doc, &arg_str(args, "model"));
+    let (used, breakdown) = meter.history(&doc, &model, &provider);
     let calls = report["calls"].as_array().cloned().unwrap_or_default();
     let (input, output) = (int(&report["total_input"]), int(&report["total_output"]));
     let (read, write) = (int(&report["total_cache_read"]), int(&report["total_cache_write"]));
@@ -281,7 +290,7 @@ async fn get_chat_context(api: &Api, args: &Value) -> Out {
     Ok(json!({
         "conv_id": field(&doc, "id"),
         "title": s(field(&doc, "title")),
-        "used_tokens": 0,
+        "used_tokens": used,
         "context_limit": meter.limit(&model, &provider),
         "input_tokens": input,
         "output_tokens": output,
@@ -293,7 +302,7 @@ async fn get_chat_context(api: &Api, args: &Value) -> Out {
         "call_count": report["call_count"],
         "calls": priced,
         "cost_usd": cost,
-        "breakdown": [],
+        "breakdown": breakdown,
         "omitted": omitted(&doc),
         "context_summary_tokens": tokens,
         "context_summary_through": through,
@@ -365,7 +374,8 @@ async fn finish(api: &Api, args: &Value, doc: &Map<String, Value>, list: &str, d
     out.insert("title".into(), json!(s(field(doc, "title"))));
     out.insert(list.into(), json!(done));
     out.insert("omitted".into(), json!(omitted));
-    out.insert("usage_after".into(), json!({"used_tokens": 0, "context_limit": meter.limit(&model, &provider), "omitted": omitted}));
+    let (used, _) = meter.history(doc, &model, &provider);
+    out.insert("usage_after".into(), json!({"used_tokens": used, "context_limit": meter.limit(&model, &provider), "omitted": omitted}));
     Ok(Value::Object(out))
 }
 
@@ -399,6 +409,7 @@ async fn reset(api: &Api, args: &Value) -> Out {
             return Err("Cannot clear conversation on the chat that is currently running. Cancel the agent first.".into());
         }
         transcript = Some(Vec::new());
+        doc.insert("messages".into(), json!([]));
         doc.insert("upstream_session_id".into(), json!(""));
         doc.insert("coding_agent_stats".into(), Value::Null);
         doc.insert("token_usage".into(), usage::empty());
