@@ -12,9 +12,8 @@
 //!
 //! ponytail: one pass at a time in this process, whoever it is for (Python: one per
 //! account); a pass asked for meanwhile answers empty, as Python's does.
-//! ponytail: duckies still only in the settings (a database no build since they got
-//! their table has opened) are copied over by the Python backend; until it has, their
-//! settings rows stay as they are.
+//! Duckies still only in the settings (a database no build since they got their table
+//! has opened) are copied into the table first (`duckies::import_from_settings`).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -127,6 +126,8 @@ impl Pass<'_> {
     async fn rows(&self, who: &Who, out: &mut Counts) -> Result<()> {
         let store = self.store;
         self.plugin_rows(who).await?;
+        // Before `move_legacy_settings` takes the settings rows they would come from.
+        super::duckies::import_from_settings(store, self.settings, who.clone()).await?;
         (Files { store, root: self.root }).ensure_keypair(who).await?;
         let key = self.chats.chat_key(who).await?;
         let claimer = account_rows::claimer(store).await?;

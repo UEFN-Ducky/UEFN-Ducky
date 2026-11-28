@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::Connection;
-use serde_json::json;
+use serde_json::{json, Value};
 
+use super::pyjson::dumps;
 use super::{conn, now, Error, Result};
 
 /// `(number, SQL)` of every step, 1..N without gaps.
@@ -18,6 +19,8 @@ pub const MIGRATIONS: &[(i64, &str)] = include!(concat!(env!("OUT_DIR"), "/migra
 
 const OPEN_LOCK_NAME: &str = "ducky.db.open-lock";
 const RESTORE_PENDING_NAME: &str = "ducky.db.restore-pending";
+pub const VACUUM_PENDING_NAME: &str = "ducky.db.vacuum-pending";
+pub const VACUUM_MAX_FAILURES: i64 = 3;
 pub(crate) const SNAPSHOT_DIR_NAME: &str = "snapshots";
 const KEEP_SNAPSHOTS: usize = 3;
 /// A first open may copy a large database before it upgrades it.
@@ -206,7 +209,83 @@ pub fn ensure(path: &Path) -> Result<i64> {
     if folder.join(RESTORE_PENDING_NAME).is_file() {
         return Err(Error("a restore of ducky.db is waiting for the app to apply it".into()));
     }
+    vacuum_if_requested(path);
     upgrade(path, head())
+}
+
+/// True while another process has `path` open (`db._held_elsewhere_settled`): Windows
+/// refuses an unshared open then. A handle open for a moment (an antivirus reading the
+/// file) gets three tries. Other systems have no such test: false.
+fn held_elsewhere(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARING_VIOLATION: i32 = 32;
+        for tried in 1..=3u64 {
+            match fs::OpenOptions::new().read(true).share_mode(0).open(path) {
+                Err(err) if err.raw_os_error() == Some(SHARING_VIOLATION) => {}
+                _ => return false,
+            }
+            if tried < 3 {
+                std::thread::sleep(Duration::from_millis(50 * tried));
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// The first open of a start, under the open lock (`db._vacuum_if_requested`): rebuild
+/// ducky.db once if `backups::request_vacuum` asked for it, only while no other process
+/// holds the file; otherwise a later start does it (`waits` counts those). A failure
+/// keeps the original whole (VACUUM is one transaction) and is tried again, up to
+/// [`VACUUM_MAX_FAILURES`] times. Never fails the open.
+/// ponytail: no free-space check first (Python wants twice the file free); a full disk
+/// fails the VACUUM, which counts as one of the three tries.
+pub fn vacuum_if_requested(path: &Path) {
+    let Some(marker) = path.parent().map(|folder| folder.join(VACUUM_PENDING_NAME)) else { return };
+    if !marker.is_file() {
+        return;
+    }
+    let state: Value = fs::read(&marker).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or(Value::Null);
+    let count = |name: &str| state[name].as_i64().unwrap_or(0);
+    let (waits, failures) = (count("waits"), count("failures"));
+    let note = |waits: i64, failures: i64| {
+        let _ = fs::write(&marker, dumps(&json!({"waits": waits, "failures": failures})));
+    };
+    if !path.is_file() {
+        let _ = fs::remove_file(&marker);
+        return;
+    }
+    if held_elsewhere(path) {
+        note(waits + 1, failures);
+        return;
+    }
+    let rebuilt = (|| -> rusqlite::Result<bool> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(conn::BUSY_TIMEOUT)?;
+        conn.execute_batch("PRAGMA secure_delete=ON; VACUUM")?;
+        // Busy: the rebuilt pages are in the WAL but older frames may remain; next start.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0)).map(|busy| busy == 0)
+    })();
+    match rebuilt {
+        Ok(true) => {
+            let _ = fs::remove_file(&marker);
+        }
+        Ok(false) => {}
+        Err(err) => {
+            eprintln!("ducky.db rebuild failed; tried again next start: {err}");
+            if failures + 1 >= VACUUM_MAX_FAILURES {
+                let _ = fs::remove_file(&marker);
+            } else {
+                note(waits, failures + 1);
+            }
+        }
+    }
 }
 
 /// `Ducky-Backend migrate <ducky.db> [--to N]`: whether it worked, and the one JSON line
@@ -359,6 +438,27 @@ mod tests {
         fs::write(dir.0.join(RESTORE_PENDING_NAME), b"").unwrap();
         assert!(ensure(&dir.db()).unwrap_err().0.contains("restore"));
         assert!(!dir.db().exists());
+    }
+
+    #[test]
+    fn an_asked_rebuild_runs_at_the_first_open_and_a_held_file_waits() {
+        let dir = Dir::new("vacuum");
+        ensure(&dir.db()).unwrap();
+        let marker = dir.0.join(VACUUM_PENDING_NAME);
+        fs::write(&marker, r#"{"waits": 0, "failures": 0}"#).unwrap();
+        if cfg!(windows) {
+            let held = Connection::open(dir.db()).unwrap();
+            held.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0)).unwrap();
+            ensure(&dir.db()).unwrap();
+            assert_eq!(fs::read_to_string(&marker).unwrap(), r#"{"waits": 1, "failures": 0}"#);
+            drop(held);
+        }
+        ensure(&dir.db()).unwrap();
+        assert!(!marker.exists());
+        // No database: the marker has nothing to rebuild.
+        fs::write(&marker, "{}").unwrap();
+        vacuum_if_requested(&dir.0.join("none.db"));
+        assert!(!marker.exists());
     }
 
     #[test]

@@ -10,8 +10,8 @@
 //! plaintext on this PC is sealed.
 //! ponytail: plugins that listen for account changes and the spaces are told by the
 //! Python backend only; they move with the plugin host.
-//! ponytail: a website session with no device key keeps no copy of its data key (Python
-//! keeps it in memory): its data stays locked here until this PC is paired.
+//! A website session with no device key keeps its data key in memory only, as Python
+//! does; a start fetches it again ([`settle_at_start`]).
 
 mod login;
 
@@ -63,6 +63,7 @@ pub(super) async fn save_login(api: &Api, mut login: Value) -> Result<(), String
         let copy = api.repos.data_dir().join(account::KEY_CACHE_NAME);
         #[allow(clippy::disallowed_methods)] // on a blocking thread
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(copy)).await;
+        account::forget_data_keys_except(&account::account_id_for(&now));
         // The tests start this themselves: it calls the site after the call has answered.
         let quiet = std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() && std::env::var_os("DUCKY_TESTS_ACCOUNT_SETTLE").is_none();
         if let Some(api) = api.handle().filter(|_| !quiet) {
@@ -81,7 +82,8 @@ pub(super) async fn save_login(api: &Api, mut login: Value) -> Result<(), String
 const KEY_RETRY: Duration = Duration::from_secs(60);
 
 /// `data_crypto._fetch_adk` and `_write_cache`: the account's data key from the site,
-/// kept on this PC wrapped for this OS user and the login's device token.
+/// kept for the run and, on a paired PC, on disk wrapped for this OS user and the
+/// login's device token.
 async fn fetch_data_key(api: &Api, who: &account::Account) -> Result<(), String> {
     let call = Collect { plugin: "uefn-ducky", event: "account-data-key", unavailable_code: "adk_unavailable", error_code: "adk_error", allow_anonymous: false, timeout: Duration::from_secs(10), retries: 0 };
     let answer = collect(api, call, &json!({})).await.map_err(|refused| refused.message)?;
@@ -91,6 +93,11 @@ async fn fetch_data_key(api: &Api, who: &account::Account) -> Result<(), String>
     // Signed out or switched while the site answered: this key is nobody's here now.
     if account::current(store).await.map_err(failed)? != *who {
         return Err("the login changed".into());
+    }
+    let key: [u8; 32] = key.try_into().map_err(|_| "unexpected account data key")?;
+    account::remember_data_key(&who.id, key);
+    if who.device_token.is_empty() {
+        return Ok(()); // a session-only login: memory only
     }
     let token = [b"device:", who.device_token.as_bytes()].concat();
     let (copy, id) = (api.repos.data_dir().join(account::KEY_CACHE_NAME), who.id.clone());
@@ -126,13 +133,12 @@ async fn settle(api: Arc<Api>) {
     loop {
         let Ok(store) = api.repos.store().await else { return };
         let Ok(who) = account::current(store).await else { return };
-        let paired = !who.device_token.is_empty();
-        let have = account::entropy(store, api.repos.data_dir()).await.is_ok() || (paired && fetch_data_key(&api, &who).await.is_ok());
+        let have = account::entropy(store, api.repos.data_dir()).await.is_ok() || (who.id != account::LOCAL && fetch_data_key(&api, &who).await.is_ok());
         // Locked still seals the other accounts' attachments; the rest waits for the key.
         if have || first {
             let _ = seal_now(&api).await;
         }
-        if have || !paired {
+        if have || who.id == account::LOCAL {
             return;
         }
         first = false;
@@ -148,6 +154,17 @@ async fn settle(api: Arc<Api>) {
 /// starts the next one from inside this one.
 fn settle_later(api: Arc<Api>) {
     tokio::spawn(settle(api));
+}
+
+/// The backend has started (Python: `appdata_maintenance` at boot): off the start-up
+/// path, the signed-in account's data key is fetched if it is not here and one sealing
+/// pass runs. Parity tests ask for it with `DUCKY_TESTS_SEAL_AT_START`: it seals rows a
+/// test laid out meanwhile.
+pub fn settle_at_start(api: Arc<Api>) {
+    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() && std::env::var_os("DUCKY_TESTS_SEAL_AT_START").is_none() {
+        return;
+    }
+    settle_later(api);
 }
 
 /// `_unpair_this_pc`: this PC's device key goes, a website session stays.

@@ -256,6 +256,61 @@ pub async fn set_deleted(store: &Store, who: Who, ducky_id: String, deleted: boo
         .await
 }
 
+/// Duckies from before they had their table, out of the settings values
+/// (`importers/duckies.rows_from_settings`): custom ones in list order (`created` a
+/// millisecond apart), edits to shipped ones, and the Archive list. The hide list of
+/// shipped duckies is not taken: it is what once wiped every shipped ducky.
+/// ponytail: a list or map saved as anything else counts as none (Python iterates a
+/// string's letters).
+pub fn rows_from_settings(values: &serde_json::Map<String, Value>, base: f64) -> Vec<Value> {
+    let id = |value: &Value| if truthy(value) { super::pyjson::pystr(value).trim().to_string() } else { String::new() };
+    let listed = |name: &str| values.get(name).and_then(Value::as_array).cloned().unwrap_or_default();
+    let archived: std::collections::BTreeSet<String> = listed("archived_agent_profile_ids").iter().map(id).filter(|key| !key.is_empty()).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for (at, item) in listed("agent_profiles").iter().enumerate() {
+        let Some(fields) = item.as_object() else { continue };
+        let key = id(&fields.get("id").cloned().unwrap_or(Value::Null));
+        if key.is_empty() || !seen.insert(key.clone()) {
+            continue;
+        }
+        let mut data = fields.clone();
+        data.insert("kind".into(), json!("custom"));
+        rows.push(json!({"id": key, "kind": "custom", "data": data, "archived": archived.contains(&key), "created": base + at as f64 / 1000.0}));
+    }
+    for (key, patch) in values.get("agent_profile_overrides").and_then(Value::as_object).into_iter().flatten() {
+        let key = key.trim().to_string();
+        if !key.is_empty() && patch.is_object() && seen.insert(key.clone()) {
+            rows.push(json!({"id": key, "kind": "bundled", "data": patch, "archived": archived.contains(&key), "created": base}));
+        }
+    }
+    for key in archived.iter().filter(|key| !seen.contains(*key)) {
+        rows.push(json!({"id": key, "kind": "bundled", "data": {}, "archived": true, "created": base}));
+    }
+    rows
+}
+
+/// `importers/duckies.ensure`, once per database (meta `imported:duckies`): the duckies
+/// still only in the settings rows go into the table for `who`. The settings rows stay
+/// as they are. Returns the report kept in the meta row, or `None` when done before.
+pub async fn import_from_settings(store: &Store, settings: &super::settings::Settings, who: Who) -> Result<Option<Value>> {
+    const FLAG: &str = "imported:duckies";
+    if super::kv::meta_get(store, FLAG.into()).await?.is_some() {
+        return Ok(None);
+    }
+    let values = settings.load_fields().await?;
+    let rows = rows_from_settings(&values, now());
+    let count = |keep: &dyn Fn(&Value) -> bool| rows.iter().filter(|row| keep(row)).count();
+    let custom = count(&|row| row["kind"] == "custom");
+    let edits = count(&|row| row["kind"] == "bundled" && truthy(&row["data"]));
+    let archived = count(&|row| truthy(&row["archived"]));
+    let added = insert_missing(store, who, rows).await?;
+    let hidden = values.get("hidden_bundled_agent_profile_ids").and_then(Value::as_array).map_or(0, Vec::len);
+    let report = json!({"custom": custom, "bundled_edits": edits, "archived": archived, "added": added, "hidden_list_ignored": hidden});
+    super::kv::meta_set(store, FLAG.into(), dumps(&report)).await?;
+    Ok(Some(report))
+}
+
 /// Importer entry: add rows whose id the account doesn't have yet. Never overwrites.
 /// Each row: `{"id", "kind", "data", "archived", "created", "updated"}`.
 pub async fn insert_missing(store: &Store, who: Who, rows: Vec<Value>) -> Result<usize> {
