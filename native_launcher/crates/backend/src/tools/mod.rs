@@ -67,6 +67,7 @@ pub fn table() -> HashMap<&'static str, Run> {
         ("code_list_errors", |args, who| Box::pin(core::code::code_list_errors(args, who))),
         ("code_open_file", |args, who| Box::pin(core::code::code_open_file(args, who))),
         ("ducky_token_audit", |args, who| Box::pin(core::token_audit::ducky_token_audit(args, who))),
+        ("ducky_read_tool_spill", |args, who| Box::pin(core::spill::ducky_read_tool_spill(args, who))),
     ]);
     // workspace_move_file, workspace_delete_file, changeset_revert, changeset_export.
     table.extend(crate::files::tools::tools());
@@ -88,11 +89,20 @@ pub fn table() -> HashMap<&'static str, Run> {
     table.extend(panel::tasks::tools());
     // ducky_settings_schema, ducky_settings_get, ducky_settings_set.
     table.extend(panel::settings_schema::tools());
+    // Verse digests.
+    table.extend(crate::search::tools());
+    // Group rosters, lanes, agent mail and team status.
+    table.extend(crate::agent::teams::tools::tools());
+    // Chats, the Archive and the known projects.
+    table.extend(crate::api::chats::tools::tools());
+    // Store, ducky_plugin_* and ducky_mcp_*.
+    table.extend(crate::plugins::tools::tools());
+    // Workflows.
+    table.extend(crate::workflows::tools::tools());
     // Joined once Integration declares their modules in lib.rs:
     //   web tools:                       table.extend(crate::tools_web::table());
     //   UEFN, world, VFX, listener tools: table.extend(crate::tools_uefn::table());
     //   window, popup, clipboard tools:   table.extend(crate::tools_window::table());
-    //   plugin and store tools:           table.extend(crate::plugins::tools());
     table
 }
 

@@ -350,6 +350,18 @@ def test_ui_list_targets_answers_with_the_windows_list(project, rust_store) -> N
     assert _reply(worker, got) == targets
 
 
+# ---------------------------------------------------------------- tool spills
+
+
+def test_read_tool_spill(project, rust_store) -> None:
+    from backend.agent.tool_spills import spill_tool_result
+
+    name = json.loads(spill_tool_result("my tool", "é" + "x" * 9000))["name"]
+    for args in ({"name": name}, {"name": name, "offset": 8000, "max_chars": 50}, {"name": f"sub/{name}", "offset": -3},
+                 {"name": "../x.txt"}, {"name": "nope.txt"}, {"name": "bad name.txt"}, {"name": ""}):
+        assert rust_call(rust_store, project, "ducky_read_tool_spill", args) == python_call("ducky_read_tool_spill", args), args
+
+
 # ---------------------------------------------------------------- tasks
 
 

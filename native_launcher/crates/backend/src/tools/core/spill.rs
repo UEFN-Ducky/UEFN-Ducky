@@ -87,6 +87,52 @@ fn prune(dir: &Path) {
     }
 }
 
+const READ_MAX_CHARS: i64 = 8_000;
+
+/// `resolve_spill_path`: one `<name>.txt` straight under `dir`.
+/// ponytail: only the last path segment is kept, so it can't leave `dir` (Python's
+/// `relative_to` check has nothing left to catch).
+fn spill_path(dir: &Path, name: &str) -> Result<std::path::PathBuf, String> {
+    let raw = name.trim().replace('\\', "/");
+    if raw.is_empty() || raw.split('/').any(|part| part == "..") || Path::new(name).is_absolute() {
+        return Err("Invalid spill name".into());
+    }
+    let base = raw.rsplit('/').next().unwrap_or_default();
+    if base.len() < 5 || !base.ends_with(".txt") || !base.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        return Err("Invalid spill name".into());
+    }
+    let target = dir.join(base);
+    if !target.is_file() {
+        return Err("Not a file".into());
+    }
+    Ok(target)
+}
+
+/// `read_tool_spill`: one page of a spilled result. Blocking: call it inside spawn_blocking.
+#[allow(clippy::disallowed_methods)]
+fn read_page(dir: &Path, name: &str, offset: i64, max_chars: i64) -> Result<Value, String> {
+    let path = spill_path(dir, name)?;
+    let (offset, max_chars) = (offset.max(0), max_chars.clamp(1, READ_MAX_CHARS));
+    let body = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let chars = body.chars().count() as i64;
+    let chunk: String = body.chars().skip(offset as usize).take(max_chars as usize).collect();
+    let truncated = offset + (chunk.chars().count() as i64) < chars;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(json!({"ok": true, "name": name, "offset": offset, "max_chars": max_chars, "chars": chars, "chunk": chunk, "truncated": truncated}))
+}
+
+/// `ducky_read_tool_spill`: a bad name is `{"ok": false, "error"}`.
+pub async fn ducky_read_tool_spill(args: Value, _who: Value) -> Value {
+    use crate::tools::core::{arg_bool, arg_int, arg_str, text, tool_json};
+    let sent = args.get("max_chars").is_some_and(|v| !v.is_null());
+    let max_chars = if sent { arg_int(&args, "max_chars").unwrap_or(READ_MAX_CHARS) } else { READ_MAX_CHARS };
+    let (name, offset) = (arg_str(&args, "name"), arg_int(&args, "offset").unwrap_or(0));
+    let dir = crate::app_data_dir().join("tool_spills");
+    let out = tokio::task::spawn_blocking(move || read_page(&dir, &name, offset, max_chars)).await.unwrap_or_else(|e| Err(e.to_string()));
+    let out = out.unwrap_or_else(|error| json!({"ok": false, "error": error}));
+    text(tool_json(&out, arg_bool(&args, "pretty")))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
