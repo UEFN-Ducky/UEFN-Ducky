@@ -741,6 +741,89 @@ pub async fn clear_workflow_runs(api: Arc<Api>, args: Fields) -> Result<Value, S
     }
 }
 
+
+/// `owned._for_log`: a step keeps what the log shows (its values stay once, in the run's
+/// `node_outputs`), and its raw result only when it failed.
+fn for_log(run: &Value) -> Value {
+    fn steps(rows: &Value) -> Value {
+        Value::Array(
+            rows.as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| match row.as_object() {
+                    Some(fields) => {
+                        let failed = fields.get("ok") == Some(&Value::Bool(false));
+                        let mut kept: Fields = fields.iter().filter(|(k, _)| *k != "outputs" && (*k != "result" || failed)).map(|(k, v)| (k.clone(), v.clone())).collect();
+                        if let Some(sub) = kept.get("substeps").map(steps) {
+                            kept.insert("substeps".into(), sub);
+                        }
+                        Value::Object(kept)
+                    }
+                    None => row.clone(),
+                })
+                .collect(),
+        )
+    }
+    let mut out = run.clone();
+    if let Some(fields) = out.as_object_mut() {
+        if let Some(rows) = fields.get("steps").filter(|s| s.is_array()).map(steps) {
+            fields.insert("steps".into(), rows);
+        }
+    }
+    out
+}
+
+/// `store.append_run`: add a run to this PC's log, keep the newest `keep_runs`, and drop
+/// the files of the runs that went. A workflow this account has no copy of logs nothing.
+pub async fn append_run(api: &Api, workflow_id: &str, run: Value) -> Result<(), String> {
+    let (s, scope) = (store(api).await?, scope(api).await?);
+    let Some(doc) = find(s, &scope, workflow_id).await? else { return Ok(()) };
+    let id = text(doc.get("id"));
+    let at = float(run.get("ended").unwrap_or(&Value::Null)).or_else(|| float(run.get("started").unwrap_or(&Value::Null))).unwrap_or_else(now);
+    let mut every: Vec<Value> = runs(s, &scope, &id).await?.iter().map(for_log).collect();
+    every.push(for_log(&run));
+    let cut = every.len().saturating_sub(keep_runs(Some(&Value::Object(doc))).max(1) as usize);
+    let sealed = scope.seal(&dumps(&Value::Array(every[cut..].to_vec())))?;
+    put_runtime(s, &scope, &id, json!({"runs": sealed, "last_run": at})).await?;
+    drop_run_folders(api.repos.data_dir().to_path_buf(), &id, &every[..cut]).await;
+    Ok(())
+}
+
+/// `get_workflow` for the runner: the doc's view with its run log, else None.
+pub async fn runnable(api: &Api, workflow_id: &str) -> Option<Value> {
+    get_workflow(api, workflow_id).await.ok().flatten()
+}
+
+// --------------------------------------------------------------------------- code approvals
+
+const APPROVALS: &str = "workspace_state";
+const KEEP_APPROVALS: usize = 8;
+
+/// `code_approval.is_approved`: this exact code of this node may run on its own here.
+pub async fn code_approved(api: &Api, workflow_id: &str, node_id: &str, sha: &str) -> bool {
+    let Ok(s) = store(api).await else { return false };
+    let doc = crate::store::kv::get_doc(s, APPROVALS, format!("code_approval:{}", workflow_id.trim())).await.ok().flatten();
+    !sha.is_empty() && doc.as_ref().and_then(|d| d.get(node_id.trim())).and_then(|n| n.get(sha)).is_some()
+}
+
+/// `code_approval.approve`: remember it (the newest 8 versions of each node).
+pub async fn approve_code(api: &Api, workflow_id: &str, node_id: &str, sha: &str, by: &str) -> Result<(), String> {
+    let (wid, nid) = (workflow_id.trim(), node_id.trim());
+    if wid.is_empty() || nid.is_empty() || sha.is_empty() {
+        return Ok(());
+    }
+    let _one = SAVE.lock().await;
+    let s = store(api).await?;
+    let key = format!("code_approval:{wid}");
+    let mut doc = crate::store::kv::get_doc(s, APPROVALS, key.clone()).await.map_err(failed)?.and_then(|d| d.as_object().cloned()).unwrap_or_default();
+    let mut node = doc.get(nid).and_then(Value::as_object).cloned().unwrap_or_default();
+    node.insert(sha.into(), json!({"by": if by == "person" { "person" } else { "chat" }, "at": now()}));
+    let mut newest: Vec<(String, Value)> = node.into_iter().collect();
+    newest.sort_by(|a, b| float(&a.1["at"]).unwrap_or(0.0).total_cmp(&float(&b.1["at"]).unwrap_or(0.0)));
+    let keep = newest.split_off(newest.len().saturating_sub(KEEP_APPROVALS));
+    doc.insert(nid.into(), Value::Object(keep.into_iter().collect()));
+    crate::store::kv::set_doc(s, APPROVALS, key, Value::Object(doc)).await.map_err(failed)
+}
 // --------------------------------------------------------------------------- saved versions
 
 /// A saved copy this account may read: sealed for it, or legacy plaintext.

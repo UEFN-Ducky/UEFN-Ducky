@@ -4,7 +4,11 @@
 
 pub mod bundles;
 pub mod catalog;
+pub mod expr;
 pub mod graph;
+pub mod js;
+pub mod nodes;
+pub mod runner;
 pub mod store;
 pub mod templates;
 
@@ -45,6 +49,10 @@ pub fn methods() -> HashMap<&'static str, Method> {
         "save_workflow_template" => templates::save_workflow_template,
         "use_workflow_template" => templates::use_workflow_template,
         "delete_workflow_template" => templates::delete_workflow_template,
+        "run_workflow" => runner::run_workflow_call,
+        "run_workflow_node" => runner::run_workflow_node,
+        "stop_workflow" => runner::stop_workflow,
+        "emit_workflow_trigger" => runner::emit_workflow_trigger,
     }
 }
 
@@ -65,6 +73,10 @@ pub fn probe(what: &str, body: &Value) -> Value {
         "clean_bundle" => bundles::clean_bundle(arg).map_or_else(|why| json!({"error": why}), |clean| json!({"bundle": clean})),
         "builtin_nodes" => json!(&*catalog::BUILTIN),
         "builtin_templates" => templates::BUILTIN.clone(),
+        "evaluate" => {
+            let scope = body["scope"].as_object().cloned().unwrap_or_default();
+            expr::evaluate(arg.as_str().unwrap_or_default(), &scope).map_or_else(|why| json!({"error": why}), |value| json!({"value": value}))
+        }
         _ => json!({"error": format!("no probe {what}")}),
     }
 }
