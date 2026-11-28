@@ -10,6 +10,7 @@ pub mod editor;
 pub mod editor_revert;
 pub mod ignore;
 pub mod journal;
+pub mod lane_git;
 pub mod lanes;
 pub mod paths;
 pub mod project_ops;
@@ -89,12 +90,20 @@ fn answer(done: Result<writer::WriteResult, writer::WriteError>) -> Value {
 /// `diff`: `{"before", "after"}` answers `[added, removed]`. `ops`: `{"root", "folder",
 /// "calls": [{"method", "args"}]}` answers each panel call (a `trash_token` of `$last`
 /// is the one the latest delete answered). `tool`: `{"name", "args", "identity"}` runs one
-/// of [`tools::tools`] and answers its result.
+/// of [`tools::tools`] and answers its result. `lane_git`: `{"roots", "lane", "since"}`
+/// answers the lane's `dirty` files and `commits`.
 pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
     match what {
         "apply" => apply_probe(body).await,
         "ops" => ops_probe(body.clone()).await,
         "journal" => journal_probe(api, body).await.unwrap_or_else(|err| json!({"error": err})),
+        "lane_git" => {
+            let roots: Vec<String> = body["roots"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+            let env = lanes::Env::new(roots, "");
+            let lane: Vec<String> = body["lane"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+            let since = body["since"].as_f64().unwrap_or(0.0);
+            json!({"dirty": lane_git::lane_dirty_files(&env, &lane).await, "commits": lane_git::lane_commits(&env, &lane, since).await})
+        }
         "tool" => match tools::tools().get(body["name"].as_str().unwrap_or_default()) {
             Some(run) => run(body["args"].clone(), body["identity"].clone()).await,
             None => json!({"ok": false, "error": "no such tool"}),

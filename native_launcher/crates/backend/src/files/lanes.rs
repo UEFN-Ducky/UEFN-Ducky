@@ -50,11 +50,11 @@ impl Env {
     }
 }
 
-fn is_abs(path: &str) -> bool {
+pub fn is_abs(path: &str) -> bool {
     path.starts_with('/') || (path.len() > 1 && path.as_bytes()[1] == b':')
 }
 
-fn inside(path: &str, root: &str) -> bool {
+pub fn inside(path: &str, root: &str) -> bool {
     let (p, r) = (path.to_lowercase(), root.to_lowercase());
     p == r || p.starts_with(&format!("{r}/"))
 }
@@ -195,7 +195,7 @@ pub fn any_match(env: &Env, patterns: &[String], rel_path: &str) -> bool {
     patterns.iter().any(|p| matches(env, p, rel_path))
 }
 
-fn literal_prefix(norm: &str) -> String {
+pub fn literal_prefix(norm: &str) -> String {
     norm.split('/').take_while(|seg| !wild(seg)).collect::<Vec<_>>().join("/")
 }
 
