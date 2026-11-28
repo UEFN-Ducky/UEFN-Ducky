@@ -20,6 +20,7 @@ pub mod guard;
 pub mod guards;
 pub mod history;
 pub mod keeper;
+pub mod lanes;
 pub mod meter;
 pub mod pricing;
 pub mod prompt;
@@ -168,6 +169,7 @@ pub async fn probe(what: &str, body: &Value) -> Value {
         "chat_turn" => agents::chat_probe(body).await,
         "member_hub" => agents::member_hub_probe(body).await,
         "extras" => extras::probe(body),
+        "lanes" => lanes::probe(body),
         "guards" => {
             let message = &body["message"];
             let strings = |key: &str| -> Vec<String> { body[key].as_array().map(|a| a.iter().map(text).collect()).unwrap_or_default() };
