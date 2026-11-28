@@ -131,6 +131,18 @@ def test_the_island_match_by_its_mount(both, tmp_path) -> None:
     assert rs == py and rs["project_match"] is True  # by path
 
 
+def test_a_nested_plugin_names_the_island(both, tmp_path) -> None:
+    """The old layout's ``Plugins/<plugin>/<plugin>.uplugin`` stem is one of the island's names."""
+    fetch, listener, _running = both
+    island = _island(tmp_path, "OldIsland", "root-mount")
+    (island / "Plugins" / "DarkPlugin").mkdir(parents=True)
+    (island / "Plugins" / "DarkPlugin" / "DarkPlugin.uplugin").write_text("{}", encoding="utf-8")
+    for name, match in (("DarkPlugin", True), ("darkplugin", True), ("Plugins", False)):
+        listener.health = {"status": "ok", "project_name": name}
+        py, rs = fetch(str(island))
+        assert rs == py and rs["project_match"] is match, name
+
+
 def test_a_folder_project_is_never_a_mismatch_and_the_island_is_remembered(both, tmp_path) -> None:
     fetch, listener, _running = both
     folder = tmp_path / "Repo"

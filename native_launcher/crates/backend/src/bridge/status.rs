@@ -70,7 +70,7 @@ fn fold(path: &str) -> String {
 }
 
 /// One path is the other or lies inside it.
-fn same_or_nested(a: &str, b: &str) -> bool {
+pub(crate) fn same_or_nested(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }
@@ -78,11 +78,24 @@ fn same_or_nested(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}{sep}")) || b.starts_with(&format!("{a}{sep}"))
 }
 
-/// `is_island_identity`: the live mount is one of the island's names (its `.uefnproject`
-/// plugins, its `.uplugin` stems, its folder).
-fn is_island_identity(root: &Path, mount: &str) -> bool {
+fn is_uplugin(path: &Path) -> bool {
+    path.is_file() && path.extension().is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("uplugin"))
+}
+
+/// `project_kind.is_island_identity` (both the status match and `_resolve_project_root_arg`):
+/// the live mount is one of the island's names (its `.uefnproject` plugins and title, its
+/// `.uplugin` stems, flat and under `Plugins/*/`, its folder). Blocking: it reads the island.
+pub(crate) fn is_island_identity(root: &Path, mount: &str) -> bool {
     let needle = mount.trim().to_lowercase();
     let mut names = vec![root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()];
+    // The old layout: `<root>/Plugins/<plugin>/<plugin>.uplugin`.
+    for plugin in std::fs::read_dir(root.join("Plugins")).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(plugin.path()).into_iter().flatten().flatten() {
+            if is_uplugin(&entry.path()) {
+                names.extend(entry.path().file_stem().map(|s| s.to_string_lossy().into_owned()));
+            }
+        }
+    }
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let path = entry.path();
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -287,5 +300,18 @@ mod tests {
         let (root, inner) = (format!("{sep}a{sep}Island"), format!("{sep}a{sep}Island{sep}Plugins{sep}X"));
         assert!(same_or_nested(&root, &inner) && same_or_nested(&inner, &root));
         assert!(!same_or_nested(&root, &format!("{sep}a{sep}Island2")));
+    }
+
+    #[test]
+    fn every_name_the_island_declares_matches_its_nested_plugins_too() {
+        let root = std::env::temp_dir().join(format!("ducky-identity-{}", crate::api::uuid4())).join("OldIsland");
+        std::fs::create_dir_all(root.join("Plugins").join("DarkPlugin")).unwrap();
+        std::fs::write(root.join("OldIsland.uefnproject"), "\u{feff}{\"title\": \"My Title\", \"plugins\": [{\"name\": \"86ef-guid\", \"bIsRoot\": true}]}").unwrap();
+        std::fs::write(root.join("Flat.uplugin"), "{}").unwrap();
+        std::fs::write(root.join("Plugins").join("DarkPlugin").join("DarkPlugin.uplugin"), "{}").unwrap();
+        for (name, hit) in [("86ef-guid", true), ("my title", true), ("OldIsland", true), ("Flat", true), ("darkplugin", true), ("Plugins", false), ("", false)] {
+            assert_eq!(is_island_identity(&root, name), hit, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 }
