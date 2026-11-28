@@ -3,10 +3,10 @@
 //! `ducky_restore_chat_context`, `ducky_fresh_session` and `ducky_rename_self`.
 //!
 //! ponytail: the caller is the identity's `conv_id` (Python also falls back to the active
-//! chat). The window, prices, logged usage (`pricing`) and the history's rows (`meter`)
-//! are counted here; the prompt's own rows (system, rules, skills, tools) are not in
-//! `breakdown` / `used_tokens` yet. Restoring
-//! skills leaves `skill_snapshot` empty, so the next turn builds it.
+//! chat). The window, prices, logged usage (`pricing`) and every breakdown row (`meter`)
+//! are counted here. The prompt has no MCP server instructions, plugin blocks or tool
+//! index yet (their owners don't build them in Rust), and the memory index is the open
+//! project's. Restoring skills leaves `skill_snapshot` empty, so the next turn builds it.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-use super::context::{breakdown_used_tokens, context_omit_set, keep_last_messages};
+use super::context::{breakdown_used_tokens, cache_mode, context_omit_set, keep_last_messages, mode_suffix};
 use super::format::Fmt;
 use super::meter;
 use super::pricing::{self, Gateways, Models};
+use super::prompt::{system_prompt_parts, Platform, PromptInputs};
 use super::state::RUNS;
 use super::usage;
 use crate::api::Api;
@@ -35,6 +36,10 @@ const OMIT_IDS: [&str; 7] = ["mcp", "personality", "rules", "skill", "system", "
 const SEGMENTS: [&str; 13] =
     ["all", "conversation", "summarized", "system", "personality", "mcp_tools", "tools", "rules", "skill", "mcp", "tool_index", "draft", "session"];
 const ONE_LIST: &str = "_no_project";
+/// `UEFN_LISTENER_PORT`.
+const LISTENER_PORT: u16 = 4200;
+/// How long the meter waits for the tool list.
+const TOOLS_WAIT: Duration = Duration::from_secs(5);
 
 fn app() -> Result<Arc<Api>, String> {
     island_host::app().cloned().ok_or_else(|| "Ducky's window is not in this process.".to_string())
@@ -228,9 +233,16 @@ impl Meter {
         self.models.context_limit(model, provider, &self.agent_provider()).unwrap_or(0)
     }
 
-    /// The history's rows and what they cost the next call (`_kept_conversation_report`).
-    fn history(&self, doc: &Map<String, Value>, model: &str, provider: &str) -> (i64, Vec<Value>) {
+    /// `compute_context_report`'s breakdown, and what the next call costs.
+    async fn report(&self, api: &Arc<Api>, doc: &Map<String, Value>, model: &str, provider: &str, mode: &str) -> (i64, Vec<Value>) {
         let (messages, summary, id) = (messages(doc), s(field(doc, "context_summary")), pystr(field(doc, "id")));
+        let omit = context_omit_set(field(doc, "context_omit"));
+        let snapshot = field(doc, "prompt_cache_snapshot");
+        let skill_enabled = if omit.contains("skill") { String::new() } else { self.skills(api, doc).await };
+        let gate = meter::skill_gated(&skill_enabled, mode, "", &messages, snapshot, &omit);
+        let skill_active = if gate { String::new() } else { skill_enabled.clone() };
+        let parts = system_prompt_parts(&self.inputs(api, doc, &skill_active, mode).await, Platform::this());
+        let tools = if crate::agent::turn::context::mcp_tools_omitted(&omit) { Vec::new() } else { tool_floor(api, &id, mode).await };
         let history = meter::History {
             messages: &messages,
             summary: &summary,
@@ -241,8 +253,66 @@ impl Meter {
         let fmt = Fmt::parse(&s(field(&self.settings, "tool_result_format")));
         let tokens = setting(&self.settings, "memory_compress_tokens", 80_000).max(1000);
         let high_water = pricing::high_water(tokens, self.models.context_limit(model, provider, &self.agent_provider()));
-        let rows = meter::conversation_rows(&meter::conversation_report(&history, model, provider, fmt, high_water), 0);
+        let conversation = meter::conversation_report(&history, model, provider, fmt, high_water);
+        let freeze = truthy(field(&self.settings, "freeze_prompt_prefix"));
+        // ponytail: no gateway registers a `cache_mode` here until the plugin sidecar answers it.
+        let prompt = meter::Prompt {
+            parts: &parts,
+            omit: &omit,
+            title: &s(field(doc, "title")),
+            personality: &s(field(doc, "ducky_personality")),
+            skill_enabled: &skill_enabled,
+            skill_active: &skill_active,
+            skill_gated: gate && !skill_enabled.trim().is_empty(),
+            tools: &tools,
+            freeze,
+            snapshot,
+            cache_mode: cache_mode(freeze, "", false),
+        };
+        let rows = meter::breakdown(&prompt, model, provider, &conversation, 0);
         (rows.iter().map(breakdown_used_tokens).sum(), rows)
+    }
+
+    /// The chat's skill index: its frozen `skill_snapshot`, else built from its selection.
+    async fn skills(&self, api: &Api, doc: &Map<String, Value>) -> String {
+        let snapshot = s(field(doc, "skill_snapshot"));
+        if !snapshot.trim().is_empty() {
+            return snapshot;
+        }
+        let (conv, settings) = (doc.clone(), self.settings.clone());
+        crate::skills::on_pass(api, move |pass| {
+            let sel = crate::skills::selection::for_conversation(&conv, &settings, &pass.list_pack_ids());
+            crate::skills::skill_index::build_skill_prompt(pass, &sel, &None, false)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// What `get_system_prompt_parts` is given for the meter (no chat id: no plan block).
+    async fn inputs(&self, api: &Api, doc: &Map<String, Value>, skill: &str, mode: &str) -> PromptInputs {
+        let root = s(field(&self.settings, "uefn_project_root")).trim().to_string();
+        let name = { let n = s(field(doc, "ducky_name")); if n.is_empty() { s(field(doc, "title")) } else { n } }.trim().to_string();
+        let budget = setting(&self.settings, "memory_index_max_chars", 8_000).max(0) as usize;
+        let memory = match api.repos.store().await {
+            Ok(store) => crate::skills::memory::list_entries(store, &root).await.ok().map(|entries| (root.clone(), crate::skills::memory::index_markdown(&entries, 60, budget, "", &name))),
+            Err(_) => None,
+        };
+        let auto_title = self.settings.get("chat_auto_title").is_none_or(truthy);
+        let path = std::path::Path::new(&root);
+        PromptInputs {
+            listener_port: LISTENER_PORT,
+            folder_project: !root.is_empty() && !crate::api::project_paths::has_uefnproject(path) && !path.join("Content").is_dir(),
+            project_root: root,
+            skill_text: skill.to_string(),
+            mode_suffix: mode_suffix(mode).to_string(),
+            ducky_personality: s(field(doc, "ducky_personality")),
+            needs_name: auto_title && meter::is_placeholder_title(&name),
+            memory,
+            plan_protocol: crate::agent::plans::review::PLAN_PROTOCOL.to_string(),
+            toon: Fmt::parse(&s(field(&self.settings, "tool_result_format"))) == Fmt::Toon,
+            ducky_name: name,
+            ..PromptInputs::default()
+        }
     }
 
     /// `token_high_water(conv=...)`: the chat's own stored model and gateway.
@@ -253,7 +323,21 @@ impl Meter {
 
 // ----------------------------------------------------------------------------- tools
 
-async fn get_chat_context(api: &Api, args: &Value) -> Out {
+/// The tool floor the next call sends (`select_tools` of the chat's tool list), as schemas.
+async fn tool_floor(api: &Arc<Api>, conv_id: &str, mode: &str) -> Vec<Value> {
+    match tokio::time::timeout(TOOLS_WAIT, super::chat::McpTools::open(Arc::clone(api), conv_id, "")).await {
+        Ok(Some((_, defs))) => super::toolsets::select_tools(&defs, mode.eq_ignore_ascii_case("plan")).iter().map(meter::tool_schema).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The `mode` argument, "agent" when not given.
+fn mode(args: &Value) -> String {
+    let mode = arg_str(args, "mode").trim().to_lowercase();
+    if mode.is_empty() { "agent".into() } else { mode }
+}
+
+async fn get_chat_context(api: &Arc<Api>, args: &Value) -> Out {
     let doc = load(api, arg_str(args, "conv_id").trim()).await?;
     let meter = Meter::load(api).await?;
     let settings = &meter.settings;
@@ -265,7 +349,7 @@ async fn get_chat_context(api: &Api, args: &Value) -> Out {
     let tokens = if stored_tokens != 0 { stored_tokens } else { estimate(summary.chars().count()) };
     let report = usage::report(field(&doc, "token_usage"), &messages);
     let (model, provider) = meter.turn(&doc, &arg_str(args, "model"));
-    let (used, breakdown) = meter.history(&doc, &model, &provider);
+    let (used, breakdown) = meter.report(api, &doc, &model, &provider, &mode(args)).await;
     let calls = report["calls"].as_array().cloned().unwrap_or_default();
     let (input, output) = (int(&report["total_input"]), int(&report["total_output"]));
     let (read, write) = (int(&report["total_cache_read"]), int(&report["total_cache_write"]));
@@ -364,7 +448,7 @@ fn attachments_dir(conv_id: &str) -> Option<std::path::PathBuf> {
 }
 
 /// The answer, and `usage_after` for the chat's model (`_usage_after`).
-async fn finish(api: &Api, args: &Value, doc: &Map<String, Value>, list: &str, done: BTreeSet<String>) -> Out {
+async fn finish(api: &Arc<Api>, args: &Value, doc: &Map<String, Value>, list: &str, done: BTreeSet<String>) -> Out {
     let meter = Meter::load(api).await?;
     let (model, provider) = meter.turn(doc, &arg_str(args, "model"));
     let omitted = omitted(doc);
@@ -374,13 +458,13 @@ async fn finish(api: &Api, args: &Value, doc: &Map<String, Value>, list: &str, d
     out.insert("title".into(), json!(s(field(doc, "title"))));
     out.insert(list.into(), json!(done));
     out.insert("omitted".into(), json!(omitted));
-    let (used, _) = meter.history(doc, &model, &provider);
+    let (used, _) = meter.report(api, doc, &model, &provider, &mode(args)).await;
     out.insert("usage_after".into(), json!({"used_tokens": used, "context_limit": meter.limit(&model, &provider), "omitted": omitted}));
     Ok(Value::Object(out))
 }
 
 /// `reset_context`.
-async fn reset(api: &Api, args: &Value) -> Out {
+async fn reset(api: &Arc<Api>, args: &Value) -> Out {
     let mut doc = load(api, arg_str(args, "conv_id").trim()).await?;
     let id = pystr(field(&doc, "id"));
     let mut segs = expand_mcp_tools(segments(&args["segments"])?);
@@ -438,7 +522,7 @@ async fn reset(api: &Api, args: &Value) -> Out {
 }
 
 /// `restore_context`.
-async fn restore(api: &Api, args: &Value) -> Out {
+async fn restore(api: &Arc<Api>, args: &Value) -> Out {
     let mut doc = load(api, arg_str(args, "conv_id").trim()).await?;
     let id = pystr(field(&doc, "id"));
     let mut segs = expand_mcp_tools(segments(&args["segments"])?);

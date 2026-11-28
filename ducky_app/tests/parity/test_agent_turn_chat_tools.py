@@ -3,10 +3,10 @@ Python's `ducky_panel` handlers do: get/reset/restore chat context, fresh sessio
 rename self. Each side gets its own copy of the chat (Python's saves may still sit in its
 write queue); the copies differ only in their ids.
 
-The meter's prompt rows (system, rules, skills, tools) are not ported yet, so Python's
-`compute_context_usage` is replaced by its model choice, window, prices and history rows
-(Python's own `model_pricing`, `context_limit_for_model` and `_conversation_report` on the
-same listed models) and the logged usage."""
+Both meters run whole. The MCP Tools row is the one left out of the comparison: Python's
+holds its MCP server's instructions, plugin blocks and tool index, which Rust doesn't
+build, and each side lists its own tool server. No gateway registers a cache mode on Rust
+yet, so Python's is off too."""
 
 from __future__ import annotations
 
@@ -37,51 +37,23 @@ MODELS = {
 }
 
 
-def _meter(conv_id: str, model: str, *, mode: str = "agent", **_: Any) -> dict[str, Any]:
-    """`compute_context_report` without its prompt rows (see the module's words)."""
-    from backend.agent.model_pricing import call_cost_usd, estimate_cost_usd, resolve_provider_for_model, usage_cost_report
-    from frontend.settings import PanelSettings
-    from frontend.ui_web.chats.conversations import load_conversation
-    from frontend.ui_web.context_omit import context_omit_set
-    from frontend.ui_web import context_tokens as ct
-    from frontend.ui_web.token_usage import token_usage_report
+def _row_cost(row: dict[str, Any]) -> int:
+    return int(row.get("active_tokens") or 0) if row.get("gated") else int(row["tokens"])
 
-    context_limit_for_model = ct.context_limit_for_model
-    settings = PanelSettings.load()
-    conv = load_conversation(conv_id)
-    model = (model or "").strip() or (conv.model or "").strip() or (settings.agent_model or "").strip()
-    provider = (conv.provider or "").strip().lower()
-    if not provider and model:
-        provider = resolve_provider_for_model(model, settings.agent_provider or "")
-    if not provider:
-        provider = (settings.agent_provider or "").strip().lower()
-    r = token_usage_report(conv)
-    calls = list(r.get("calls") or [])
-    i, o = int(r["total_input"]), int(r["total_output"])
-    if calls:
-        cost = usage_cost_report(provider, model, calls)
-    elif i or o:
-        cost = estimate_cost_usd(provider, model, input_tokens=i, output_tokens=o,
-                                 cache_read_tokens=int(r.get("total_cache_read") or 0),
-                                 cache_write_tokens=int(r.get("total_cache_write") or 0))
-    else:
-        cost = None
-    summarized, conversation, s_items, c_items = ct._conversation_report(
-        list(conv.messages or []), model=model, provider=provider,
-        tool_result_format=settings.tool_result_format or "toon", keep_last=ct._keep_last_messages(settings),
-        context_summary=str(conv.context_summary or ""), context_summary_through=int(conv.context_summary_through or 0),
-        context_summary_tokens=int(conv.context_summary_tokens or 0), conv_id=conv.id, apply_stale_clear=True)
-    breakdown = [ct._breakdown_item("summarized", summarized, s_items)] if summarized > 0 else []
-    breakdown.append(ct._breakdown_item("conversation", conversation, c_items))
-    return {
-        "used_tokens": sum(ct._breakdown_used_tokens(item) for item in breakdown), "context_limit": context_limit_for_model(model, provider) or 0, "input_tokens": i, "output_tokens": o,
-        "total_tokens": i + o, "total_cache_read": int(r.get("total_cache_read") or 0),
-        "total_cache_write": int(r.get("total_cache_write") or 0), "cache_hit_rate": float(r.get("cache_hit_rate") or 0),
-        "cache_hit_rate_cumulative": float(r.get("cache_hit_rate_cumulative") or 0),
-        "call_count": int(r.get("call_count") or 0),
-        "calls": [{**c, "cost_usd": call_cost_usd(c, fallback_provider=provider, fallback_model=model)} for c in calls],
-        "cost_usd": cost, "breakdown": breakdown, "omitted": sorted(context_omit_set(conv)),
-    }
+
+def _without_tools(answer: Any) -> None:
+    """Drop the MCP Tools row (see the module's words); both sides must still show it."""
+    if not isinstance(answer, dict):
+        return
+    rows = answer.get("breakdown")
+    if isinstance(rows, list):
+        tools = [r for r in rows if r["id"] == "mcp_tools"]
+        answer["breakdown"] = [r for r in rows if r["id"] != "mcp_tools"]
+        answer["used_tokens"] -= sum(_row_cost(r) for r in tools)
+        answer["tools_row"] = len(tools)
+    after = answer.get("usage_after")
+    if isinstance(after, dict):
+        after["used_tokens"] = after["used_tokens"] > 0
 
 
 def _restore_skill(conv: Any, project_root: str | None = None) -> None:
@@ -96,7 +68,7 @@ def chats(rust_store, monkeypatch):
     from backend.store import switch
     from backend.store.repos import kv
     from backend.tools.panel import ducky_panel
-    from frontend.ui_web import context_control
+    from frontend.ui_web import context_control, context_tokens
     from frontend.ui_web.agent_turns import push
 
     monkeypatch.setattr(switch, "use_db", lambda table: True)
@@ -105,7 +77,10 @@ def chats(rust_store, monkeypatch):
     monkeypatch.setattr(model_fetch, "_CAPABILITY_CACHE", {})
     for prov, rows in MODELS.items():
         model_fetch._cache_provider_models(prov, [model_info_from_row(row) for row in rows])
-    monkeypatch.setattr("frontend.ui_web.context_tokens.compute_context_usage", _meter)
+    monkeypatch.setattr(context_tokens, "_cache_mode_for_provider", lambda provider, settings: None)
+    # Each side lists its own tools; Python's would only warm in the background.
+    monkeypatch.setattr(context_tokens, "_tool_definition_report_sync", lambda *a, **k: (0, []))
+    monkeypatch.setattr("backend.bridge.listener_get_health", lambda *a, **k: None)
     monkeypatch.setattr(context_control, "_restore_skill_data", _restore_skill)
     monkeypatch.setattr(push, "_resolve_push", lambda p=None: (lambda event: None))
     monkeypatch.setattr("backend.tools.panel.panel_ui._resolve_ask_user_conv_id", lambda: PY)
@@ -165,6 +140,7 @@ def _both(rust, name: str, args_for, **doc: Any) -> tuple[Any, Any]:
     if not theirs["isError"]:
         said = [json.loads(r["content"][0]["text"]) for r in said]
         for answer in said:
+            _without_tools(answer)
             for key in ("cleared", "restored", "omitted"):
                 if isinstance(answer, dict) and key in answer:
                     answer[key] = sorted(answer[key])
@@ -189,6 +165,12 @@ def _both(rust, name: str, args_for, **doc: Any) -> tuple[Any, Any]:
     # Ten old reads of ~2000 tokens pass the 32k window's clear trigger: the oldest are stubbed.
     (20, {"model": "qwen3:latest", "provider": "ollama", "tool_result": "y" * 8000}),
     (20, {"model": "gpt-5", "tool_result": "y" * 8000, "context_summary": "older", "context_summary_through": 4}),
+    # The prompt rows: rules and personality shown, a placeholder name asks for one, skills
+    # gated until a user message asks for Verse work, then counted in full.
+    (3, {"context_omit": [], "ducky_personality": "Kind and brief."}),
+    (3, {"context_omit": [], "title": "New ducky 3"}),
+    (3, {"context_omit": [], "said": "please compile the verse "}),
+    (3, {"context_omit": ["system", "personality", "mcp"], "skill_snapshot": "", "ducky_personality": "Kind."}),
 ])
 def test_get_chat_context(chats, n_messages, doc) -> None:
     _both(chats, "ducky_get_chat_context", lambda cid: {"conv_id": cid}, n_messages=n_messages, **doc)
