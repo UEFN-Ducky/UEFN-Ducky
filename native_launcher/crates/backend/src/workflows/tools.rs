@@ -3,13 +3,12 @@
 //! is the panel's own (store, bundles, templates, runner, Code tab); here are the agent
 //! rules on top (code kept out of reads, wire and lock checks, the person's yes before a
 //! delete, a chat that allows everything approving code) and the editor focus events.
-//!
-//! Not here yet, so they pass through to Python: `tour_workflow` and a `show_workflow`
-//! with a title (both wait on the panel's own answer), and plugin release runs (the
-//! release lock is the plugins seat's).
+//! A tour and a Show me ask the window through the question broker and wait for its answer;
+//! a plugin release run holds its plugin (`plugins::releases`) while it runs.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use tokio::runtime::Handle;
@@ -33,6 +32,13 @@ type Answer = Result<Value, String>;
 const FOCUS_MAX_NODES: usize = 60;
 const NOTE_MAX: usize = 280;
 const REPO_FINDERS: [&str; 2] = ["ducky_plugin_find_repo", "find_plugin_repo"];
+/// `AGENTS_FOLDER`: a team member's new workflows go under `<this>/<team>`.
+const AGENTS_FOLDER: &str = "Made by agents";
+/// `panel_rpc`'s waits: a Show me, and a whole tour (the person reads every card).
+const SHOW_WAIT: Duration = Duration::from_secs(30);
+const TOUR_WAIT: Duration = Duration::from_secs(600);
+/// `_record_release_run`: how long a started release run gets to show up in the live runs.
+const RELEASE_SEEN_WAIT: Duration = Duration::from_secs(10);
 
 /// The agent tools here, in `tools::table()`'s shape.
 pub fn tools() -> HashMap<&'static str, Run> {
@@ -48,6 +54,7 @@ pub fn tools() -> HashMap<&'static str, Run> {
         get_workflow,
         save_workflow,
         show_workflow,
+        tour_workflow,
         move_workflow_folder,
         add_workflow_folder,
         export_workflow_folder,
@@ -72,12 +79,6 @@ pub fn tools() -> HashMap<&'static str, Run> {
         test_workflow_node,
         workflow_code_api,
     }
-}
-
-/// False for a call that still goes to Python: a `show_workflow` with a title or body
-/// (the panel's Show me, answered by the panel).
-pub fn runs_here(name: &str, args: &Value) -> bool {
-    name != "show_workflow" || format!("{}{}", arg_str(args, "title"), arg_str(args, "body")).trim().is_empty()
 }
 
 // --------------------------------------------------------------------------- shared
@@ -147,13 +148,24 @@ async fn approve_workflow(api: &Api, wf: &Value, by: &str) -> Result<(), String>
     Ok(())
 }
 
-/// `_agents_folder`: where a new workflow goes, and the chat that made it.
-/// ponytail: Python files a team member's new workflow under "Made by agents/<team>" and
-/// names the chat; reading a chat's title and team is the chats seat's, so until it is,
-/// the folder stays as asked and only the chat id is kept.
-fn agents_folder(folder: Option<String>, who: &Value) -> (Option<String>, Option<Value>) {
+/// `_agents_folder`: where a new workflow goes, and the chat that made it. A team member's
+/// new workflow without a folder goes under "Made by agents/<team>", never loose at the top
+/// of the person's list; a chat the person talks to directly files at the top, as asked.
+async fn agents_folder(api: &Api, folder: Option<String>, who: &Value) -> (Option<String>, Option<Value>) {
     let chat = conv(who);
-    (folder, Some(chat).filter(|c| !c.is_empty()).map(|c| json!({"conv_id": c, "name": ""})))
+    if chat.is_empty() {
+        return (folder, None);
+    }
+    // `_agent_maker` reads nothing on a failure: no name, no team.
+    let (name, team) = crate::api::chats::for_teams::chat_name_and_team(api, &chat).await.ok().flatten().unwrap_or_default();
+    (filed(folder, &team), Some(json!({"conv_id": chat, "name": name})))
+}
+
+fn filed(folder: Option<String>, team: &str) -> Option<String> {
+    if folder.as_deref().is_some_and(|f| !f.trim().is_empty()) || team.is_empty() {
+        return folder;
+    }
+    Some(format!("{AGENTS_FOLDER}/{team}"))
 }
 
 /// `str.splitlines()`.
@@ -362,7 +374,7 @@ async fn save(api: &Arc<Api>, args: &Value, who: &Value) -> Answer {
     }
     let mut folder = args.get("folder").filter(|f| !f.is_null()).map(pystr);
     if !had {
-        let (chosen, made_by) = agents_folder(folder, who);
+        let (chosen, made_by) = agents_folder(api, folder, who).await;
         folder = chosen;
         if let Some(made_by) = made_by {
             doc["created_by"] = made_by;
@@ -432,9 +444,82 @@ async fn show_workflow(args: &Value, _who: &Value) -> Answer {
         }
     }
     let (shown, missing): (Vec<String>, Vec<String>) = unique.into_iter().partition(|id| present.contains(id));
+    let (title, body) = (arg_str(args, "title"), arg_str(args, "body"));
+    let headline = if title.is_empty() { body.clone() } else { title };
+    if !headline.trim().is_empty() && (!shown.is_empty() || !group.trim().is_empty()) {
+        let named = args["node_ids"].as_array().is_some_and(|n| !n.is_empty());
+        let target = if !group.trim().is_empty() && !named {
+            json!(format!("workflows.group.{}", group.trim()))
+        } else if shown.len() == 1 {
+            json!(format!("workflows.node.{}", shown[0]))
+        } else {
+            json!(shown.iter().map(|n| format!("workflows.node.{n}")).collect::<Vec<_>>())
+        };
+        let params = fields(&json!({
+            "target": target,
+            "workflow_id": wid,
+            "title": headline.trim().chars().take(120).collect::<String>(),
+            "body": body.trim(),
+        }));
+        let played = crate::tools::panel::ui::panel_rpc(&api, "show", params, SHOW_WAIT).await;
+        if truthy(&played["error"]) {
+            return Ok(json!({"ok": false, "error": played["error"], "shown": shown, "missing": missing}));
+        }
+        return Ok(json!({"ok": true, "shown": shown, "missing": missing, "show_me": true}));
+    }
     let select = args.get("select").is_none_or(|_| arg_bool(args, "select"));
     reveal(&api, &wid, "show", &shown, select && !shown.is_empty(), &arg_str(args, "note"));
     Ok(json!({"ok": true, "shown": shown, "missing": missing}))
+}
+
+/// `tour_workflow`: Next / Back through the workflow in the editor, the window's answer
+/// (`{ok, completed, skipped, steps}`) once the person finishes or skips.
+async fn tour_workflow(args: &Value, _who: &Value) -> Answer {
+    let api = app()?;
+    let wid = arg_str(args, "workflow_id").trim().to_string();
+    let wf = if wid.is_empty() { None } else { store::get_workflow(&api, &wid).await? };
+    let Some(wf) = wf else { return Ok(json!({"ok": false, "error": NOT_FOUND})) };
+    let steps = match tour_steps(&wf["graph"], &args["steps"]) {
+        Ok(steps) => steps,
+        Err(why) => return Ok(json!({"ok": false, "error": why})),
+    };
+    let auto = arg_bool(args, "auto");
+    if steps.is_empty() && !auto {
+        return Ok(json!({"ok": false, "error": "give steps, or auto=true to build them from the graph"}));
+    }
+    let params = fields(&json!({"workflow_id": wid, "steps": steps, "auto": auto && steps.is_empty()}));
+    Ok(crate::tools::panel::ui::panel_rpc(&api, "tour_workflow", params, TOUR_WAIT).await)
+}
+
+/// The tour's steps, each on nodes or a group of this workflow, or a window target.
+fn tour_steps(graph: &Value, steps: &Value) -> Result<Vec<Value>, String> {
+    let ids = |list: &Value| list.as_array().into_iter().flatten().map(|n| pystr(&n["id"])).collect::<Vec<_>>();
+    let (present, groups) = (ids(&graph["nodes"]), ids(&graph["groups"]));
+    let mut cleaned = Vec::new();
+    for step in steps.as_array().into_iter().flatten() {
+        if !step.is_object() {
+            return Err("each step must be an object".into());
+        }
+        let said = |name: &str| step.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default().trim().to_string();
+        let (title, body) = (said("title"), said("body"));
+        let nodes: Vec<String> = step["node_ids"].as_array().into_iter().flatten().map(pystr).filter(|n| present.contains(n)).collect();
+        let group = said("group_id");
+        let target = &step["target"];
+        let mut row = if !nodes.is_empty() {
+            json!({"node_ids": nodes})
+        } else if groups.contains(&group) {
+            json!({"group_id": group})
+        } else if (target.is_string() || target.is_object()) && truthy(target) {
+            json!({"target": target})
+        } else {
+            return Err(format!("step {}: name node_ids or group_id from this workflow, or a target", cleaned.len() + 1));
+        };
+        let short: String = body.chars().take(48).collect();
+        row["title"] = json!([title.clone(), short, "Step".into()].into_iter().find(|t| !t.is_empty()));
+        row["body"] = json!(if body.is_empty() { title } else { body });
+        cleaned.push(row);
+    }
+    Ok(cleaned)
 }
 
 // --------------------------------------------------------------------------- folders
@@ -575,7 +660,7 @@ fn node_ids(wf: &Value) -> Vec<String> {
 
 async fn create_workflow_from_template(args: &Value, who: &Value) -> Answer {
     let api = app()?;
-    let folder = agents_folder(Some(arg_str(args, "folder")), who).0.unwrap_or_default();
+    let folder = agents_folder(&api, Some(arg_str(args, "folder")), who).await.0.unwrap_or_default();
     let owner = args.get("owner").map_or_else(|| LOCAL.to_string(), pystr);
     let call = json!({"template_id": arg_str(args, "template_id"), "owner": owner, "parent_path": folder, "name": arg_str(args, "name")});
     let out = templates::use_workflow_template(api.clone(), fields(&call)).await?;
@@ -703,10 +788,6 @@ async fn run_workflow(args: &Value, who: &Value) -> Answer {
     let wid = arg_str(args, "workflow_id");
     let payload: Fields = args["payload"].as_object().into_iter().flatten().filter(|(k, _)| !matches!(k.as_str(), "_person_started" | "_spend_approved")).map(|(k, v)| (k.clone(), v.clone())).collect();
     let plugin = release_plugin_of(&api, &wid, &payload).await;
-    if !plugin.is_empty() {
-        // ponytail: the release lock (`release_busy` / `start_release_run`) is the plugins seat's.
-        return Ok(json!({"ok": false, "error": format!("{plugin}: plugin release runs still start from the Python tool server.")}));
-    }
     let wait = arg_bool(args, "wait");
     let chat = conv(who);
     let caller = Some(arg_str(args, "caller_conv_id").trim().to_string()).filter(|c| !c.is_empty()).unwrap_or_else(|| chat.clone());
@@ -726,7 +807,23 @@ async fn run_workflow(args: &Value, who: &Value) -> Answer {
     };
     let (worker, id) = (api.clone(), wid.clone());
     let rt = Handle::current();
-    let running = tokio::task::spawn_blocking(move || runner::run_workflow(worker, rt, &id, start));
+    let begin = move || tokio::task::spawn_blocking(move || runner::run_workflow(worker, rt, &id, start));
+    let running = if plugin.is_empty() {
+        begin()
+    } else {
+        // Check, start and record as one: two calls can't both pass.
+        let _held = crate::plugins::releases::RELEASE_START.lock().await;
+        let busy = crate::plugins::releases::release_busy(api.clone(), &plugin, "").await?;
+        if !busy.is_empty() {
+            return Ok(json!({"ok": false, "error": format!("{plugin}: {busy}. Wait for it or stop it first.")}));
+        }
+        let running = begin();
+        if release_run_seen(&wid, &run_id, &running).await {
+            let clone = plugin_repo(&plugin).await;
+            crate::plugins::releases::start_release_run(api.clone(), &plugin, &wid, &run_id, &caller, &arg_str(args, "plan_step_id"), &clone).await?;
+        }
+        running
+    };
     if !wait {
         let (api, wid, rid) = (api.clone(), wid.clone(), run_id.clone());
         tokio::spawn(async move {
@@ -740,6 +837,29 @@ async fn run_workflow(args: &Value, who: &Value) -> Answer {
         reveal(&api, &wid, "saved", &[], false, "");
     }
     Ok(review_hint(&api, out, &wid, &[]).await)
+}
+
+/// `_record_release_run`'s wait: true once the run started just now is in the live runs
+/// (`release_busy` reads them), false when it ended first or never showed up.
+async fn release_run_seen<T>(workflow_id: &str, run_id: &str, running: &tokio::task::JoinHandle<T>) -> bool {
+    let deadline = tokio::time::Instant::now() + RELEASE_SEEN_WAIT;
+    while !running.is_finished() && tokio::time::Instant::now() < deadline {
+        let (wid, rid) = (workflow_id.to_string(), run_id.to_string());
+        let seen = tokio::task::spawn_blocking(move || runner::live_runs::runs(&crate::app_data_dir(), &wid).iter().any(|r| r["run"] == rid.as_str()));
+        if seen.await.unwrap_or(false) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// `resolve_plugin_repo(plugin)["repo"]`: the plugin's clone, '' when not found.
+async fn plugin_repo(plugin: &str) -> String {
+    let Some(find) = crate::plugins::tools().remove("ducky_plugin_find_repo") else { return String::new() };
+    let out = find(json!({"plugin": plugin}), json!({})).await;
+    let found = out["content"][0]["text"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()).unwrap_or_default();
+    found.get("repo").filter(|r| truthy(r)).map(pystr).unwrap_or_default()
 }
 
 async fn run_workflow_node(args: &Value, who: &Value) -> Answer {
@@ -819,8 +939,27 @@ mod tests {
         for name in tools().into_keys() {
             assert!(crate::tools::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
-        assert!(!tools().contains_key("tour_workflow"));
-        assert!(runs_here("show_workflow", &json!({"note": "n"})) && !runs_here("show_workflow", &json!({"title": "Look"})));
+    }
+
+    #[test]
+    fn a_team_members_new_workflow_goes_under_its_team() {
+        assert_eq!(filed(None, "Crew"), Some("Made by agents/Crew".into()));
+        assert_eq!(filed(Some(" ".into()), "Crew"), Some("Made by agents/Crew".into()));
+        assert_eq!(filed(Some("Mine".into()), "Crew"), Some("Mine".into()));
+        assert_eq!(filed(None, ""), None);
+    }
+
+    #[test]
+    fn tour_steps_keep_known_nodes_groups_and_targets() {
+        let graph = json!({"nodes": [{"id": "a"}], "groups": [{"id": "g"}]});
+        let steps = json!([{"node_ids": ["a", "zz"], "body": "Reads it"}, {"group_id": "g", "title": "Box"}, {"target": "workflows.toolbar.run"}]);
+        assert_eq!(tour_steps(&graph, &steps).unwrap(), vec![
+            json!({"node_ids": ["a"], "title": "Reads it", "body": "Reads it"}),
+            json!({"group_id": "g", "title": "Box", "body": "Box"}),
+            json!({"target": "workflows.toolbar.run", "title": "Step", "body": ""}),
+        ]);
+        assert_eq!(tour_steps(&graph, &json!([{"node_ids": ["zz"]}])), Err("step 1: name node_ids or group_id from this workflow, or a target".into()));
+        assert_eq!(tour_steps(&graph, &json!([1])), Err("each step must be an object".into()));
     }
 
     #[test]

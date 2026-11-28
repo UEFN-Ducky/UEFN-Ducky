@@ -1,15 +1,19 @@
 """The workflow agent tools on both backends, on one temp ducky.db: the same call gives the
 same answer, and what one saves the other reads back. Tests taking ``account`` run signed
-out and signed in. No run here starts a real step: runs use value nodes only."""
+out and signed in. No run here starts a real step: runs use value nodes only. A tour and a
+Show me are answered by a fake window through the Rust broker on 127.0.0.1; a release run
+is refused by a stand-in live run, so nothing is released, published or pushed."""
 
 from __future__ import annotations
 
 import json
+import threading
 from typing import Any
 
 import pytest
 
 from .test_tools_core import python_call
+from .test_tools_panel import _request_for
 
 _CODE = "export default async function run(inputs) {\n  return { text: 'hi' };\n}\n"
 _GRAPH = {
@@ -166,3 +170,106 @@ def test_a_custom_code_edit_waits_for_review_unless_the_chat_allows_everything(r
     assert code["approved"] is False and "'yo'" in code["code"]
     tested = _body(_rust(rust, "test_workflow_node", {"workflow_id": "wf-t", "node_id": "c", "dry_run": False}))
     assert tested.get("needs_review") is True and "Mine" in tested["hint"]
+
+
+# ---------------------------------------------------------------- the window: tour and Show me
+
+
+def _in_thread(rust: Any, name: str, args: dict[str, Any]) -> tuple[threading.Thread, dict[str, Any]]:
+    got: dict[str, Any] = {}
+    worker = threading.Thread(target=lambda: got.update(reply=_rust(rust, name, args)), daemon=True)
+    worker.start()
+    return worker, got
+
+
+def _answer(rust: Any, method: str, wid: str, payload: dict[str, Any], worker: threading.Thread, got: dict[str, Any]) -> Any:
+    rid = _request_for(rust, method, "workflow_id", wid)
+    _, answered = rust.request("/__rs/ui_rpc/respond", {"request_id": rid, "payload": payload})
+    assert answered == {"ok": True, "result": True}
+    worker.join(timeout=20)
+    assert not worker.is_alive(), "the call did not end"
+    return _body(got["reply"])
+
+
+def test_tour_refusals_are_alike(rust_store, account):
+    rust = rust_store
+    _saved(rust)
+    for args in [
+        {"workflow_id": "nope", "auto": True},
+        {"workflow_id": "wf-t"},
+        {"workflow_id": "wf-t", "steps": [1]},
+        {"workflow_id": "wf-t", "steps": [{"title": "x"}, {"node_ids": ["zz"]}]},
+        {"workflow_id": "wf-t", "steps": [{"node_ids": ["t"]}, {"group_id": "nope"}]},
+    ]:
+        _same(rust, "tour_workflow", args)
+
+
+def test_a_tour_waits_for_the_windows_answer(rust_store):
+    rust = rust_store
+    _saved(rust, "wf-tour")
+    steps = [{"node_ids": ["t", "zz"], "body": "The words"}, {"group_id": "g", "title": "Box"}, {"target": "workflows.toolbar.run"}]
+    worker, got = _in_thread(rust, "tour_workflow", {"workflow_id": "wf-tour", "steps": steps})
+    done = {"ok": True, "completed": True, "skipped": False, "steps": 3}
+    assert _answer(rust, "tour_workflow", "wf-tour", done, worker, got) == done
+    _, page = rust.request("/__panel_events?since=0")
+    sent = next(e["params"] for e in page["events"] if e.get("method") == "tour_workflow" and e["params"].get("workflow_id") == "wf-tour")
+    assert sent["steps"] == [
+        {"node_ids": ["t"], "title": "The words", "body": "The words"},
+        {"group_id": "g", "title": "Box", "body": "Box"},
+        {"target": "workflows.toolbar.run", "title": "Step", "body": ""},
+    ] and sent["auto"] is False
+
+
+@pytest.mark.parametrize("args,target", [
+    ({"group_id": "g"}, "workflows.group.g"),
+    ({"node_ids": ["c"]}, "workflows.node.c"),
+    ({"node_ids": ["t", "c", "zz"]}, ["workflows.node.t", "workflows.node.c"]),
+])
+def test_a_show_me_goes_to_the_window(rust_store, args, target):
+    rust = rust_store
+    wid = "wf-show-" + str(abs(hash(json.dumps(args))))[:6]
+    _saved(rust, wid)
+    worker, got = _in_thread(rust, "show_workflow", {"workflow_id": wid, "title": "Look here", "body": "It **reads**", **args})
+    out = _answer(rust, "show", wid, {"ok": True}, worker, got)
+    assert out["ok"] is True and out["show_me"] is True
+    assert out["missing"] == (["zz"] if "zz" in args.get("node_ids", []) else [])
+    _, page = rust.request("/__panel_events?since=0")
+    sent = next(e["params"] for e in page["events"] if e.get("method") == "show" and e["params"].get("workflow_id") == wid)
+    assert sent["target"] == target and sent["title"] == "Look here" and sent["body"] == "It **reads**"
+
+
+def test_a_show_me_the_window_refuses_says_why(rust_store):
+    rust = rust_store
+    _saved(rust, "wf-show-no")
+    worker, got = _in_thread(rust, "show_workflow", {"workflow_id": "wf-show-no", "node_ids": ["t"], "body": "Here"})
+    out = _answer(rust, "show", "wf-show-no", {"error": "target not on screen"}, worker, got)
+    assert out == {"ok": False, "error": "target not on screen", "shown": ["t"], "missing": []}
+
+
+def test_a_show_me_with_nothing_to_show_is_a_plain_show(rust_store, account):
+    _saved(rust_store)
+    _same(rust_store, "show_workflow", {"workflow_id": "wf-t", "node_ids": ["zz"], "title": "Nothing"})
+
+
+# ---------------------------------------------------------------- plugin release runs
+
+_RELEASE = {"nodes": [
+    {"id": "find", "type": "tool.call", "config": {"name": "ducky_plugin_find_repo", "arguments": {"plugin": "{{plugin}}"}}},
+    {"id": "in", "type": "flow.input", "config": {"inputs": [{"name": "plugin", "default": "demo-rel"}]}},
+], "edges": []}
+
+
+def test_a_second_release_run_of_a_plugin_is_refused_alike(rust_store, account):
+    """A stand-in live run holds the plugin: both refuse before anything starts."""
+    from backend.automations import live_runs
+    from backend.tools.panel import panel_ai_plugins
+
+    rust = rust_store
+    assert _body(_rust(rust, "save_workflow", {"workflow_id": "wf-rel", "graph": _RELEASE}))["ok"] is True
+    live_runs.start("wf-rel", "held01")
+    panel_ai_plugins.start_release_run("demo-rel", "wf-rel", "held01")
+    try:
+        out = _same(rust, "run_workflow", {"workflow_id": "wf-rel"})
+        assert out == {"ok": False, "error": "demo-rel: release workflow held01 is running. Wait for it or stop it first."}
+    finally:
+        live_runs.stop("wf-rel", "held01")
