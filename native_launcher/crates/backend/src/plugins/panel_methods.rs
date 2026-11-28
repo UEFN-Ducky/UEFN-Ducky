@@ -180,17 +180,35 @@ pub fn merge_contributions(answers: Vec<Result<Value, String>>) -> Value {
 /// `panel_ui._plugin_panel` for `ducky_ui_navigate` to a `plugin_panel`: `item_id` is
 /// `<plugin_id>` or `<plugin_id>:<panel_id>`; the answer is `{plugin_id, panel_id, title}`
 /// or `{error}`. The panels are every host's `ui_panels` (enabled plugins only, as the
-/// hosts list them). ponytail: while the hosts still load, no panel is listed yet and the
-/// answer is the refusal; Python's waited for the load.
+/// hosts list them), read once the hosts have loaded them ([`loaded_contributions`]).
 pub async fn plugin_panel(item_id: &str) -> Value {
-    let contrib = match pool() {
-        Some(pool) => {
-            let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
-            merge_contributions(pool.broadcast("panel_method", asked, std::time::Duration::from_secs(10)).await)
-        }
-        None => json!({}),
+    let ask = || async {
+        let pool = pool()?;
+        let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
+        Some(pool.broadcast("panel_method", asked, std::time::Duration::from_secs(10)).await)
     };
-    pick_panel(&contrib, item_id)
+    pick_panel(&loaded_contributions(ask, LOAD_POLL).await, item_id)
+}
+
+/// How often a lookup asks again while a host still loads its plugins.
+const LOAD_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Every host's contributions, merged, once none answers `plugins_loading`. Python's
+/// lookup (`get_contributions` → `ensure_plugins_loaded()`) waits for the load with no
+/// time limit; this waits the same. A host that stops or fails answers an error, not
+/// `plugins_loading`, so it ends the wait; no host running is `{}`.
+pub async fn loaded_contributions<F, Fut>(mut ask: F, every: std::time::Duration) -> Value
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<Result<Value, String>>>>,
+{
+    loop {
+        let Some(answers) = ask().await else { return json!({}) };
+        if !answers.iter().any(|a| matches!(a, Ok(v) if v.get("error").and_then(Value::as_str) == Some("plugins_loading"))) {
+            return merge_contributions(answers);
+        }
+        tokio::time::sleep(every).await;
+    }
 }
 
 /// The lookup itself: the plugin's panel by id, else its first one.
@@ -238,5 +256,24 @@ mod tests {
         assert_eq!(pick_panel(&contrib, " KIT :side"), json!({"plugin_id": "kit", "panel_id": "side", "title": "side"}));
         assert_eq!(pick_panel(&contrib, "kit:nope"), json!({"plugin_id": "kit", "panel_id": "main", "title": "Kit"}));
         assert_eq!(pick_panel(&contrib, "gone"), json!({"error": "plugin 'gone' has no panel"}));
+    }
+
+    #[tokio::test]
+    async fn a_lookup_made_while_the_hosts_load_answers_once_they_have() {
+        let loading = json!({"ok": false, "error": "plugins_loading"});
+        let loaded = json!({"ok": true, "ui_panels": [{"plugin_id": "kit", "id": "main", "title": "Kit"}]});
+        let mut asked = 0;
+        let ask = || {
+            asked += 1;
+            let answers = if asked < 3 { vec![Ok(json!({"ok": true, "ui_panels": []})), Ok(loading.clone())] } else { vec![Ok(loaded.clone())] };
+            async move { Some(answers) }
+        };
+        let contrib = loaded_contributions(ask, std::time::Duration::ZERO).await;
+        assert_eq!(asked, 3);
+        assert_eq!(pick_panel(&contrib, "kit"), json!({"plugin_id": "kit", "panel_id": "main", "title": "Kit"}));
+        // No host running: nothing to wait for, the refusal.
+        assert_eq!(pick_panel(&loaded_contributions(|| async { None }, std::time::Duration::ZERO).await, "kit"), json!({"error": "plugin 'kit' has no panel"}));
+        // A stopped host ends the wait too.
+        assert_eq!(loaded_contributions(|| async { Some(vec![Err("stopped".to_string())]) }, std::time::Duration::ZERO).await, json!({"ok": false, "error": "stopped"}));
     }
 }

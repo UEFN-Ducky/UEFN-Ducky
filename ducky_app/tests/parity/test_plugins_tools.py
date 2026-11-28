@@ -482,5 +482,9 @@ def test_a_plugin_panel_is_looked_up_as_ducky_ui_navigate_does(monkeypatch):
     for line in ('pick_panel(&contrib, " KIT :side"), json!({"plugin_id": "kit", "panel_id": "side", "title": "side"})',
                  'pick_panel(&contrib, "kit:nope"), json!({"plugin_id": "kit", "panel_id": "main", "title": "Kit"})',
                  'pick_panel(&contrib, "gone"), json!({"error": "plugin \'gone\' has no panel"})',
-                 '"get_uefn_plugin_contributions"', "pub async fn plugin_panel(item_id: &str) -> Value"):
+                 '"get_uefn_plugin_contributions"', "pub async fn plugin_panel(item_id: &str) -> Value",
+                 'Some("plugins_loading")', "async fn a_lookup_made_while_the_hosts_load_answers_once_they_have"):
         assert line in rust
+    # Python's lookup waits for the load with no time limit; so does the Rust one.
+    source = Path(ui_registry.__file__).read_text(encoding="utf-8")
+    assert "def get_contributions() -> dict[str, Any]:\n    ensure_plugins_loaded()" in source
