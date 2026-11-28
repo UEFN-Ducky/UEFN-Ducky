@@ -1,0 +1,111 @@
+"""The skill and project memory agent tools on both backends: the same call gives the same
+``CallToolResult`` and leaves the same files. Packs come from the Skills studio's fixture
+tree; memory lives in temp project folders, one per backend."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from .test_skills_studio import _put_back, _tree, studio  # noqa: F401 - the shared fixture
+from .test_tools_core import python_call
+
+
+def _rust(rust: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    status, reply = rust.request(f"/__rs/tools/call/{name}", {"args": args, "identity": {}})
+    assert status == 200, reply
+    if reply == {"error": f"{name} is not a Rust tool"}:
+        pytest.skip(f"{name} is not registered in tools::table() yet")
+    return reply
+
+
+@pytest.fixture
+def seeded(studio):  # noqa: F811
+    from backend.skills.seeding import seed_skill_packs
+
+    seed_skill_packs()
+    studio.start = _tree(studio.root)
+    return studio
+
+
+def test_reading_skills(seeded) -> None:
+    for args in ({"pack_id": "own_pack"}, {"pack_id": "own_pack", "subskill_id": "notes"},
+                 {"skill": "own_pack", "subskill": "notes", "section": "lanes"}, {"pack": "ship_a", "subskill_id": "extra", "section": "nope"},
+                 {"pack_id": "no_such_pack"}, {}):
+        assert _rust(seeded.rust, "skill_read_subskill", args) == python_call("skill_read_subskill", args), args
+
+
+def test_listing_packs(seeded) -> None:
+    assert _rust(seeded.rust, "ducky_skills_list_packs", {}) == python_call("ducky_skills_list_packs", {})
+
+
+def test_search_needs_a_query(seeded) -> None:
+    assert _rust(seeded.rust, "skill_search", {"query": "  "}) == python_call("skill_search", {"query": "  "})
+
+
+_WRITES = [
+    ("ducky_skills_create_pack", {"pack_id": "tool_pack", "label": "Tool Pack"}),
+    ("ducky_skills_create_pack", {"pack_id": "tool_pack"}),
+    ("ducky_skills_create_pack", {"pack_id": "Bad Id!"}),
+    ("ducky_skills_write_subskill", {"pack_id": "own_pack", "subskill_id": "core", "body": "# Core\nMine.\n"}),
+    ("ducky_skills_write_subskill", {"pack_id": "ship_a", "subskill_id": "core", "body": "x"}),
+    ("ducky_skills_write_subskill", {"pack_id": "ship_a", "subskill_id": "extra", "body": "x"}),
+    ("ducky_skills_write_subskill", {"pack_id": "ship_a", "subskill_id": "mine", "body": "Mine again.\n"}),
+    ("ducky_skills_write_subskill", {"pack_id": "ship_a", "subskill_id": "new_one", "body": "Fresh.\n", "label": "New"}),
+    ("ducky_skills_write_subskill", {"pack_id": "nope", "subskill_id": "x", "body": "x"}),
+]
+
+
+def test_writing_skills(seeded) -> None:
+    theirs = [python_call(name, args) for name, args in _WRITES]
+    their_tree = _tree(seeded.root)
+    _put_back(seeded.root, seeded.start)
+    ours = [_rust(seeded.rust, name, args) for name, args in _WRITES]
+    assert ours == theirs
+    assert _tree(seeded.root) == their_tree
+
+
+_TIMES = {"updated", "created", "at", "ts", "time"}
+
+
+def _calm(reply: dict[str, Any], root: Path) -> Any:
+    """The answer with its project folder and clock times taken out."""
+    def walk(v: Any) -> Any:
+        if isinstance(v, dict):
+            return {k: walk(x) for k, x in v.items() if k not in _TIMES}
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        return v.replace(str(root), "<root>") if isinstance(v, str) else v
+    text = reply["content"][0]["text"]
+    try:
+        return reply["isError"], walk(json.loads(text))
+    except ValueError:
+        return reply["isError"], walk(text)
+
+
+def _memory_story(call, root: Path) -> list[Any]:
+    p = str(root)
+    steps = [
+        ("project_memory_list", {"project": p}),
+        ("project_memory_save", {"project": p, "name": "device-naming", "content": "Labels are Area_Kind_N.", "description": "Pull before naming devices", "author": "tester"}),
+        ("project_memory_save", {"project": p, "name": "device-naming/doors", "content": "Doors end in _Door.", "author": "tester"}),
+        ("project_memory_append", {"project": p, "name": "device-naming", "text": "Spawners too.", "author": "tester"}),
+        ("project_memory_get", {"project": p, "name": "device-naming"}),
+        ("project_memory_get", {"project": p, "name": "no-such-entry"}),
+        ("project_memory_list", {"project": p}),
+        ("project_memory_delete", {"project": p, "name": "device-naming/doors"}),
+        ("project_memory_delete", {"project": p, "name": "device-naming/doors"}),
+    ]
+    return [_calm(call(name, args), root) for name, args in steps]
+
+
+def test_project_memory(tmp_path, rust_store) -> None:
+    theirs_root, ours_root = tmp_path / "python_proj", tmp_path / "rust_proj"
+    theirs_root.mkdir()
+    ours_root.mkdir()
+    theirs = _memory_story(python_call, theirs_root)
+    ours = _memory_story(lambda name, args: _rust(rust_store, name, args), ours_root)
+    assert ours == theirs

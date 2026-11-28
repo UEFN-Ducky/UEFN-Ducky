@@ -14,6 +14,9 @@ pub mod panel;
 pub mod seeding;
 pub mod selection;
 pub mod skill_index;
+pub mod tools;
+
+pub use tools::tools;
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -51,15 +54,6 @@ pub(crate) fn text_arg(args: &Fields, name: &str) -> String {
 
 /// Run `work` off the async workers on one skills pass (one plugin-tree walk).
 pub(crate) async fn on_pass<T: Send + 'static>(api: &Api, work: impl FnOnce(&discovery::Pass) -> T + Send + 'static) -> Result<T, String> {
-    let pass = indexer::pass(&api.repos).await;
-    tokio::task::spawn_blocking(move || work(&pass)).await.map_err(|_| "skills pass panicked".to_string())
-}
-
-fn text_arg(args: &Fields, name: &str) -> String {
-    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
-
-async fn on_pass<T: Send + 'static>(api: &Api, work: impl FnOnce(&discovery::Pass) -> T + Send + 'static) -> Result<T, String> {
     let pass = indexer::pass(&api.repos).await;
     tokio::task::spawn_blocking(move || work(&pass)).await.map_err(|_| "skills pass panicked".to_string())
 }
