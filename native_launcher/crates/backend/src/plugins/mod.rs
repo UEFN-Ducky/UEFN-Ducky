@@ -6,6 +6,7 @@
 
 pub mod scopes;
 pub mod sidecar;
+pub mod spaces;
 pub mod store;
 
 use std::collections::HashMap;
@@ -204,8 +205,15 @@ pub fn routes(api: Arc<Api>) -> Router {
         });
         Json(answer.await.unwrap_or_else(|stopped| json!({"ok": false, "error": stopped.to_string()})))
     };
+    let spaces = |State(api): State<Arc<Api>>, Path(function): Path<String>, Json(body): Json<Value>| async move {
+        match api.repos.store().await {
+            Ok(store) => Json(spaces::probe(store, &api.repos.data_dir(), &function, &body).await),
+            Err(error) => Json(json!({"ok": false, "error": error.to_string()})),
+        }
+    };
     Router::new()
         .route("/__rs/plugins/scopes/{function}", post(scopes))
+        .route("/__rs/plugins/spaces/{function}", post(spaces))
         .route("/__rs/plugins/store/install", post(install))
         .route("/__rs/plugins/{op}", post(call))
         .with_state(api)
