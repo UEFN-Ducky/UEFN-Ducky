@@ -1,0 +1,117 @@
+//! Stuck-call watch (`backend/bridge/stuck_watch.py`): a call past its limit is stopped, and
+//! a call past the first check is recorded (events kind `tool_stuck`) with where it waits; a
+//! call that counts is sent as the anonymous `agent.stuck` when it ends, with how long it ran.
+//!
+//! ponytail: a Rust future has no stack to show, so `stack` is empty and `where` is only
+//! "lease" for an Epic call; Python's await chain and pool-thread stacks are not here.
+
+use std::future::Future;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::api::Api;
+use crate::mcp::limits::{self, WAITS_BY_DESIGN};
+use crate::mcp::nested::epic_call_limit;
+
+/// Any other call still running this long is recorded, and keeps running.
+pub const STUCK_REPORT_S: f64 = 120.0;
+/// An Epic UEFN call answers at its own deadline: its first check waits that long plus this.
+pub const EPIC_GRACE_S: f64 = 15.0;
+const KEEP_DAYS_S: f64 = 30.0 * 86400.0;
+const KEEP_ROWS: i64 = 200;
+
+/// `_first_check`: when a call still running is recorded.
+pub fn first_check(inner: &str, limit: Option<f64>, arguments: &Value) -> f64 {
+    if let Some(tool) = inner.strip_prefix("unreal__") {
+        let args = match (&arguments["name"], &arguments["arguments"]) {
+            (Value::String(_), Value::Object(_)) => &arguments["arguments"], // ducky_call_tool(name, arguments)
+            _ => arguments,
+        };
+        let args = if args.is_object() { args.clone() } else { json!({}) };
+        return epic_call_limit(crate::bridge::gateway::epic_tool_heavy(tool, &args)) + EPIC_GRACE_S;
+    }
+    limit.map_or(STUCK_REPORT_S, |limit| limit.min(STUCK_REPORT_S))
+}
+
+fn field(identity: &Value, key: &str) -> String {
+    identity[key].as_str().unwrap_or_default().trim().to_string()
+}
+
+/// `_report_stuck`'s row: (message, payload), and whether it counts as `agent.stuck`.
+pub fn stuck_row(inner: &str, seconds: f64, identity: &Value) -> (String, Value, bool) {
+    let conv_id = field(identity, "conv_id");
+    let mut payload = json!({"tool": inner, "seconds": seconds, "conv_id": conv_id, "coding_agent": field(identity, "coding_agent"), "stack": ""});
+    // A run that waits on the person's approval card would say "approval card": that wait is
+    // the question broker's, which a Rust tool call does not name.
+    let what = if inner == "ducky_terminal_run" {
+        payload["phase"] = json!("running command");
+        "running command"
+    } else {
+        ""
+    };
+    let short: String = conv_id.chars().take(8).collect();
+    let message = if what.is_empty() { format!("{inner} still running after {seconds:.0} s") } else { format!("{inner}: waiting_on {what} (conv {short}, {seconds:.0} s)") };
+    (message, payload, !WAITS_BY_DESIGN.contains(&inner))
+}
+
+async fn report(api: &Api, inner: &str, seconds: f64, identity: &Value) -> bool {
+    let (message, payload, counts) = stuck_row(inner, seconds, identity);
+    let Ok(store) = api.repos.store().await else { return false };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default();
+    if crate::store::events::insert(store, "tool_stuck".into(), now, inner.into(), message, payload).await.is_err() {
+        return false;
+    }
+    let _ = crate::store::events::trim(store, "tool_stuck".into(), now - KEEP_DAYS_S, KEEP_ROWS).await;
+    counts
+}
+
+/// `_watched`: await one call. Past `limit` it is dropped and `None` comes back (the caller
+/// says why); past the first check it is recorded; when it counts, `agent.stuck` is sent
+/// as it ends, with the whole run's seconds.
+pub async fn watched<F: Future<Output = Value>>(api: &Api, name: &str, arguments: &Value, identity: &Value, limit: Option<f64>, work: F) -> Option<Value> {
+    let inner = limits::inner_name(name, arguments).to_string();
+    let first = first_check(&inner, limit, arguments);
+    let began = Instant::now();
+    let mut work = std::pin::pin!(work);
+    if let Ok(done) = tokio::time::timeout(Duration::from_secs_f64(first), &mut work).await {
+        return Some(done);
+    }
+    let place = if inner.starts_with("unreal__") { "lease" } else { "" };
+    let counted = report(api, &inner, first, identity).await;
+    let out = match limit {
+        Some(limit) if limit > first => tokio::time::timeout(Duration::from_secs_f64(limit - first), &mut work).await.ok(),
+        Some(_) => None,
+        None => Some(work.await),
+    };
+    if counted {
+        crate::api::usage::app_events::stuck(api, &field(identity, "coding_agent"), began.elapsed().as_secs_f64(), &inner, place).await;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_check_is_the_limit_or_two_minutes_and_epic_gets_its_deadline() {
+        assert_eq!(first_check("workspace_read_file", Some(30.0), &json!({})), 30.0);
+        assert_eq!(first_check("run_workflow", None, &json!({})), STUCK_REPORT_S);
+        assert_eq!(first_check("x", Some(900.0), &json!({})), STUCK_REPORT_S);
+        let epic = first_check("unreal__call_tool", None, &json!({"name": "unreal__call_tool", "arguments": {}}));
+        assert!(epic >= crate::mcp::nested::EPIC_CALL_LIMIT_S + EPIC_GRACE_S);
+    }
+
+    #[test]
+    fn a_stuck_row_names_the_tool_and_a_wait_by_design_never_counts() {
+        let who = json!({"conv_id": "0123456789ab", "coding_agent": "codex"});
+        let (message, payload, counts) = stuck_row("ducky_terminal_run", 120.4, &who);
+        assert_eq!(message, "ducky_terminal_run: waiting_on running command (conv 01234567, 120 s)");
+        assert_eq!((payload["phase"].clone(), payload["coding_agent"].clone()), (json!("running command"), json!("codex")));
+        assert!(!counts, "a terminal run waits by design");
+        let (message, _, counts) = stuck_row("ping", 5.0, &who);
+        assert_eq!(message, "ping still running after 5 s");
+        assert!(counts);
+    }
+}

@@ -222,12 +222,10 @@ impl Session {
         }
         let started = Instant::now();
         let inner = limits::inner_name(name, arguments).to_string();
-        let (result, timed_out) = match limits::call_limit(name, &inner, false) {
-            Some(limit) => match tokio::time::timeout(Duration::from_secs_f64(limit), work).await {
-                Ok(result) => (result, false),
-                Err(_) => (refusal(&limits::timed_out_message(&inner, limit)), true),
-            },
-            None => (work.await, false),
+        let limit = limits::call_limit(name, &inner, false);
+        let (result, timed_out) = match crate::bridge::stuck_watch::watched(api, name, arguments, &self.identity, limit, work).await {
+            Some(result) => (result, false),
+            None => (refusal(&limits::timed_out_message(&inner, limit.unwrap_or_default())), true),
         };
         gates::after(api, name, arguments, &self.identity, &result, started, timed_out).await;
         Some(result)

@@ -179,6 +179,13 @@ impl Listener {
 
     /// `_post_json_locked`: the listener's whole answer body, waiting out its 503 busy answers.
     async fn post(&self, port: u16, command: &str, params: &Value, timeout: f64) -> Result<Value, BridgeError> {
+        // `bridge_version.ensure_current`: once per process, an old bridge refuses and exits.
+        if !super::bridge_version::checked() {
+            let role = super::bridge_version::role();
+            let version = super::bridge_version::own_version();
+            let current = tokio::task::spawn_blocking(move || super::bridge_version::ensure_current(role, &version, None, None)).await.unwrap_or(Ok(()));
+            current.map_err(BridgeError::Failed)?;
+        }
         let payload = serde_json::to_vec(&json!({"command": command, "params": if params.is_object() { params.clone() } else { json!({}) }})).unwrap_or_default();
         let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(1.0));
         let mut busy_since: Option<Instant> = None;

@@ -6,6 +6,7 @@
 //! ([`deploy`]); Epic's and the person's nested MCP servers are
 //! `crate::mcp::nested`.
 
+pub mod bridge_version;
 pub mod deploy;
 pub mod editor_ops;
 pub mod editor_record;
@@ -16,6 +17,7 @@ pub mod listener;
 pub mod revive;
 pub mod save_first;
 pub mod status;
+pub mod stuck_watch;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -118,7 +120,45 @@ pub fn routes(api: Arc<Api>) -> Router {
         let s = |k: &str| body[k].as_str().unwrap_or_default().to_string();
         Json(status::fetch(&s("selected_root"), &s("epic_url")).await)
     };
+    // The old-bridge check on a test's own registry folder (`root`); nothing is ever stopped
+    // or exits here: `stop_old_bridges` gets no processes and records what it would stop.
+    let version = |Json(body): Json<Value>| async move {
+        let s = |k: &str| body[k].as_str().unwrap_or_default().to_string();
+        let root = std::path::PathBuf::from(s("root"));
+        Json(match s("op").as_str() {
+            "is_older" => json!(bridge_version::is_older(&s("version"), &s("than"))),
+            "version_tuple" => json!(bridge_version::version_tuple(&s("version"))),
+            "outdated_reason" => json!(bridge_version::outdated_reason(&s("version"), &s("than"))),
+            "note_app" => json!(bridge_version::note_running_app(&s("version"), &root).is_ok()),
+            "running_app" => json!(bridge_version::running_app(&root)),
+            "registered" => json!(bridge_version::registered_bridges(&root)),
+            "ensure_current" => {
+                bridge_version::reset_for_tests();
+                let out = bridge_version::ensure_current(&s("role"), &s("version"), Some(&root), Some(|| ()));
+                json!({"refused": out.err()})
+            }
+            "stop_old" => {
+                let killed = std::sync::Mutex::new(Vec::new());
+                let kill = |pid: i64| {
+                    killed.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
+                    true
+                };
+                let stopped = bridge_version::stop_old_bridges(&s("version"), &root, Some(Vec::new()), Some(&kill), Some(""));
+                json!({"stopped": stopped, "killed": *killed.lock().unwrap_or_else(|e| e.into_inner())})
+            }
+            _ => Value::Null,
+        })
+    };
+    // A stuck-call row and its first check, as `stuck_watch` records them.
+    let stuck = |Json(body): Json<Value>| async move {
+        let inner = body["tool"].as_str().unwrap_or_default();
+        let (message, payload, counts) = stuck_watch::stuck_row(inner, body["seconds"].as_f64().unwrap_or_default(), &body["identity"]);
+        let first = stuck_watch::first_check(inner, body["limit"].as_f64(), &body["arguments"]);
+        Json(json!({"message": message, "payload": payload, "counts": counts, "first_check": first}))
+    };
     Router::new()
+        .route("/__rs/bridge/version", post(version))
+        .route("/__rs/bridge/stuck", post(stuck))
         .route("/__rs/bridge/status", post(status))
         .route("/__rs/bridge/revive", post(revived))
         .route("/__rs/bridge/island", post(island))
