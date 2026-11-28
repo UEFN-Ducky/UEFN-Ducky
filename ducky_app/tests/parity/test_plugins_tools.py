@@ -488,3 +488,34 @@ def test_a_plugin_panel_is_looked_up_as_ducky_ui_navigate_does(monkeypatch):
     # Python's lookup waits for the load with no time limit; so does the Rust one.
     source = Path(ui_registry.__file__).read_text(encoding="utf-8")
     assert "def get_contributions() -> dict[str, Any]:\n    ensure_plugins_loaded()" in source
+
+
+def test_tick_plugin_checks_give_the_lines_of_pythons_tick_gate(tmp_path, monkeypatch):
+    """The ``tick_plugin_checks`` sidecar method (Rust ``plugins::panel_methods::tick_plugin_checks``)
+    on a made-up plugin draft in a temp folder: the same lines as ``tick_gate.lane_plugin_issues``."""
+    from backend.agent.coding_agents import tick_gate
+    from backend.uefn_plugins.plugin_host import panel_methods as pm
+
+    draft = tmp_path / "my-kit"
+    (draft / "backend").mkdir(parents=True)
+    (draft / "plugin.json").write_text(json.dumps({"id": "my-kit", "contributes": {"ui": {"panel": "ui/missing.html"}}}), encoding="utf-8")
+    (draft / "backend" / "__init__.py").write_text("import json\nX = 0\nY = 1​\n", encoding="utf-8")
+    (draft / "backend" / "broken.py").write_text("def (:\n", encoding="utf-8")
+    (draft / "notes.md").write_text("ok\n", encoding="utf-8")
+    outside = tmp_path / "loose.py"
+    outside.write_text("Z = 1​\n", encoding="utf-8")
+    files = [p.as_posix() for p in (draft / "backend" / "__init__.py", draft / "backend" / "broken.py", draft / "plugin.json",
+                                     draft / "notes.md", outside)]
+    monkeypatch.setattr(tick_gate, "_changed_files", lambda lane: files)
+    python = tick_gate.lane_plugin_issues(["my-kit/**"])
+    out = pm.tick_plugin_checks(files)
+    assert out == {"ok": True, "issues": python}
+    lines = out["issues"]
+    assert "backend/__init__.py:3: hidden character U+200B; delete it (it changes how the code reads)." in lines
+    assert any(line.startswith("backend/broken.py: ") for line in lines)
+    assert "plugin.json names ui/missing.html, but that file isn't in the plugin." in lines
+    assert not any("loose.py" in line for line in lines)  # not in a plugin
+    assert pm.tick_plugin_checks(None) == {"ok": True, "issues": []}
+    rust = (BACKEND / "plugins/panel_methods.rs").read_text(encoding="utf-8")
+    assert "pub async fn tick_plugin_checks(files: &[std::path::PathBuf]) -> Result<Vec<String>, String>" in rust
+    assert '"method": "tick_plugin_checks"' in rust and "tick_plugin_checks" in pm.METHODS

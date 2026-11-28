@@ -211,6 +211,26 @@ where
     }
 }
 
+/// The tick gate's plugin checks (`plugin_host/tick_checks.plugin_issues`: hidden
+/// characters, the `backend/*.py` import scan, the `plugin.json` rules and refs) on these
+/// full paths, as the shared host runs them. A host that is down, fails or times out is an
+/// `Err`: the caller refuses the tick, never passes it.
+pub async fn tick_plugin_checks(files: &[std::path::PathBuf]) -> Result<Vec<String>, String> {
+    let pool = pool().ok_or_else(|| NOT_RUNNING.to_string())?;
+    let files: Vec<String> = files.iter().map(|f| f.to_string_lossy().replace('\\', "/")).collect();
+    let asked = json!({"method": "tick_plugin_checks", "args": {"files": files}});
+    tick_issues(&pool.shared.call("panel_method", asked, PANEL_LIMIT).await?)
+}
+
+/// The issue lines of a `tick_plugin_checks` answer; `{ok: false}` or a bad shape is an `Err`.
+pub fn tick_issues(answer: &Value) -> Result<Vec<String>, String> {
+    if answer.get("ok") != Some(&Value::Bool(true)) {
+        return Err(answer.get("error").and_then(Value::as_str).unwrap_or("the plugin checks did not answer").to_string());
+    }
+    let rows = answer.get("issues").and_then(Value::as_array).ok_or("the plugin checks did not answer")?;
+    Ok(rows.iter().map(crate::store::pyjson::pystr).collect())
+}
+
 /// The lookup itself: the plugin's panel by id, else its first one.
 pub fn pick_panel(contrib: &Value, item_id: &str) -> Value {
     let (plugin_id, panel_id) = item_id.split_once(':').unwrap_or((item_id, ""));
@@ -256,6 +276,15 @@ mod tests {
         assert_eq!(pick_panel(&contrib, " KIT :side"), json!({"plugin_id": "kit", "panel_id": "side", "title": "side"}));
         assert_eq!(pick_panel(&contrib, "kit:nope"), json!({"plugin_id": "kit", "panel_id": "main", "title": "Kit"}));
         assert_eq!(pick_panel(&contrib, "gone"), json!({"error": "plugin 'gone' has no panel"}));
+    }
+
+    #[test]
+    fn a_tick_check_that_fails_is_an_error_never_a_pass() {
+        assert_eq!(tick_issues(&json!({"ok": true, "issues": ["a.py:1: hidden character U+200B; delete it (it changes how the code reads)."]})).unwrap().len(), 1);
+        assert_eq!(tick_issues(&json!({"ok": true, "issues": []})), Ok(vec![]));
+        assert_eq!(tick_issues(&json!({"ok": false, "error": "boom"})), Err("boom".to_string()));
+        assert!(tick_issues(&json!({"ok": true})).is_err());
+        assert!(tick_issues(&json!({})).is_err());
     }
 
     #[tokio::test]

@@ -1039,6 +1039,13 @@ def generate_image(prompt: str, confirm_spend: bool = False, backend: str = "", 
             "backend": row["label"], "maker": row.get("plugin"), "cost": media.cost_text(row)}
 
 
+def tick_plugin_checks(files: list | None = None) -> dict[str, Any]:
+    """The Rust tick gate's plugin checks on these full paths: ``{ok, issues}``."""
+    from backend.uefn_plugins.plugin_host.tick_checks import plugin_issues
+
+    return _caught(lambda: {"ok": True, "issues": plugin_issues(str(f) for f in (files or []))})
+
+
 METHODS: dict[str, Callable[..., dict[str, Any]]] = {
     name: fn for name, fn in globals().items()
     if callable(fn) and not name.startswith("_") and getattr(fn, "__module__", "") == __name__
