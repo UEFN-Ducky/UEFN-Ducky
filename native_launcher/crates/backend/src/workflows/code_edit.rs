@@ -204,10 +204,46 @@ pub fn locked_changes(old: &Value, new: &Value) -> Vec<String> {
     changed
 }
 
+/// `changed_nodes`: ids of the nodes `new` adds or changes (moved, edited, rewired).
+pub fn changed_nodes(old: &Value, new: &Value) -> Vec<String> {
+    let (before, after) = (normalize_graph(old), normalize_graph(new));
+    let was: HashMap<String, &Value> = before["nodes"].as_array().into_iter().flatten().map(|n| (text(n.get("id")), n)).collect();
+    let mut out = Vec::new();
+    for node in after["nodes"].as_array().into_iter().flatten() {
+        let nid = text(node.get("id"));
+        let differs = match was.get(&nid) {
+            None => true,
+            Some(was) => {
+                ["x", "y"].iter().any(|k| (was[*k].as_f64().unwrap_or(0.0) - node[*k].as_f64().unwrap_or(0.0)).abs() > 1e-6)
+                    || NODE_FIELDS.iter().any(|k| !same(was, node, k))
+                    || wires(&before, &nid) != wires(&after, &nid)
+            }
+        };
+        if differs {
+            out.push(nid);
+        }
+    }
+    out
+}
+
+/// `group_members`: every node in a group, nested groups included (outer nodes first).
+pub fn group_members(groups: &[Value], group_id: &str) -> Vec<String> {
+    let (mut out, mut todo, mut seen) = (Vec::new(), std::collections::VecDeque::from([group_id.to_string()]), BTreeSet::new());
+    while let Some(gid) = todo.pop_front() {
+        if !seen.insert(gid.clone()) {
+            continue;
+        }
+        let Some(group) = groups.iter().find(|g| g["id"] == gid.as_str()) else { continue };
+        out.extend(group["node_ids"].as_array().into_iter().flatten().map(pystr));
+        todo.extend(groups.iter().filter(|g| g["parent_id"] == gid.as_str()).map(|g| pystr(&g["id"])));
+    }
+    out
+}
+
 // --------------------------------------------------------------------------- read and write
 
 /// The signatures of the workflows a graph's Run workflow nodes call.
-async fn signatures(api: &Api, graph: &Value) -> Signatures {
+pub(super) async fn signatures(api: &Api, graph: &Value) -> Signatures {
     let mut out = Signatures::new();
     for node in graph["nodes"].as_array().into_iter().flatten().filter(|n| n["type"] == "workflow.call") {
         let wid = text(node["config"].get("workflow_id"));
@@ -319,6 +355,8 @@ pub struct Edit {
     pub allow_locked_changes: bool,
     /// A person saved it in the editor, which approves this node's code.
     pub person: bool,
+    /// An agent saved it from a chat that allows everything: its yes approves the code too.
+    pub chat_allows: bool,
 }
 
 fn refused(why: impl Into<String>) -> Result<Value, String> {
@@ -327,8 +365,6 @@ fn refused(why: impl Into<String>) -> Result<Value, String> {
 
 /// `edit_node_code`: write a node's code (a built-in becomes Custom code in this workflow
 /// only), or revert it to the built-in it was made from, through the normal save.
-/// ponytail: an agent's save approves the code in Python when its chat allows everything;
-/// that needs the agent seat to say which chat called, so here only a person's save approves.
 pub async fn edit_node_code(api: &Arc<Api>, workflow_id: &str, node_id: &str, edit: Edit) -> Result<Value, String> {
     let Some(wf) = get_workflow(api, workflow_id).await? else { return refused(store::NOT_FOUND) };
     let mut graph = if wf["graph"].is_object() { wf["graph"].clone() } else { json!({"nodes": [], "edges": []}) };
@@ -424,8 +460,9 @@ pub async fn edit_node_code(api: &Arc<Api>, workflow_id: &str, node_id: &str, ed
     let saved = out["workflow"].clone();
     let after = node_of(&saved["graph"], &nid).cloned().unwrap_or(json!({}));
     let custom = after["type"] == CODE_TYPE;
-    if custom && is_local(&saved) && edit.person {
-        approve_code(api, &text(saved.get("id")), &nid, &code_sha(&text(after["config"].get("code"))), "person").await?;
+    if custom && is_local(&saved) && (edit.person || edit.chat_allows) {
+        let by = if edit.person { "person" } else { "chat" };
+        approve_code(api, &text(saved.get("id")), &nid, &code_sha(&text(after["config"].get("code"))), by).await?;
     }
     Ok(json!({
         "ok": true,
@@ -454,6 +491,7 @@ pub async fn edit_workflow_node_code(api: Arc<Api>, args: Fields) -> Result<Valu
         expected_sha: args.get("expected_sha").filter(|s| !s.is_null()).map(pystr).unwrap_or_default(),
         allow_locked_changes: false,
         person: true,
+        chat_allows: false,
     };
     edit_node_code(&api, &text(args.get("workflow_id")), &text(args.get("node_id")), edit).await
 }

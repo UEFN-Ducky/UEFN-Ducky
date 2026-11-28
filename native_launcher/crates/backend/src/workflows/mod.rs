@@ -10,6 +10,7 @@ pub mod code_edit;
 pub mod code_methods;
 pub mod codegen;
 pub mod expr;
+pub mod finder;
 pub mod grants;
 pub mod graph;
 pub mod js;
@@ -17,6 +18,7 @@ pub mod nodes;
 pub mod runner;
 pub mod store;
 pub mod templates;
+pub mod tools;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -158,12 +160,23 @@ pub fn routes(api: Arc<Api>) -> Router {
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
         return media;
     }
-    media.route(
-        "/__rs/workflows/{what}",
-        post(|Path(what): Path<String>, Json(body): Json<Value>| async move {
-            Json(tokio::task::spawn_blocking(move || probe(&what, &body)).await.unwrap_or_else(|e| json!({"error": e.to_string()})))
-        }),
-    )
+    // `{"args": {...}, "identity": {...}}` to one agent tool here, before `tools::table()` lists them.
+    let tool = |Path(name): Path<String>, Json(body): Json<Value>| async move {
+        let identity = body.get("identity").cloned().unwrap_or(json!({}));
+        let args = if body["args"].is_object() { body["args"].clone() } else { json!({}) };
+        Json(match tools::tools().get(name.as_str()) {
+            Some(run) => run(args, identity).await,
+            None => json!({"error": format!("{name} is not a workflow tool")}),
+        })
+    };
+    media
+        .route(
+            "/__rs/workflows/{what}",
+            post(|Path(what): Path<String>, Json(body): Json<Value>| async move {
+                Json(tokio::task::spawn_blocking(move || probe(&what, &body)).await.unwrap_or_else(|e| json!({"error": e.to_string()})))
+            }),
+        )
+        .route("/__rs/workflows/tool/{name}", post(tool))
 }
 
 #[cfg(test)]

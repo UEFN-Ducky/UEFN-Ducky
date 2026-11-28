@@ -176,7 +176,7 @@ pub async fn export_folder(api: &Api, owner: &str, path: &str) -> Result<Option<
 }
 
 /// `free_folder`: `parent/name`, or `parent/name (2)` and so on when it is taken.
-async fn free_folder(api: &Api, owner: &str, parent: &str, name: &str) -> Result<String, String> {
+pub(super) async fn free_folder(api: &Api, owner: &str, parent: &str, name: &str) -> Result<String, String> {
     let taken = folders_of(api, owner, &all_workflows(api).await?).await?;
     let base = Some(root_name(Some(&json!(name)))).filter(|b| !b.is_empty()).unwrap_or_else(|| "Imported".into());
     let mut path = join(parent, &base);

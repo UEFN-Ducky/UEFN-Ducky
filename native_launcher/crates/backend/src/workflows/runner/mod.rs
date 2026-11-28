@@ -12,7 +12,7 @@
 //! panel method or plugin op. Every run also has a file in [`live_runs`], so Stop from
 //! any process reaches it, and a failed run sends its Failure alert ([`steps::on_failure`]).
 
-mod code;
+pub mod code;
 pub mod live_runs;
 mod media;
 pub mod steps;
@@ -1182,8 +1182,10 @@ fn feeders(flow: &Flow, nid: &str) -> HashSet<String> {
 
 /// `run_node`: run one node now; what feeds it reuses what it made last run.
 /// `kept_from`: "Use this", the nodes whose output this run takes and so uses up.
-pub fn run_node(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &str, person: bool, kept_from: &[String]) -> Value {
+/// `run_chat`: the chat whose ducky asked for it ('' for the panel).
+pub fn run_node(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &str, person: bool, kept_from: &[String], run_chat: &str) -> Value {
     let mut run = Runner::new(api, rt, person);
+    run.run_chat = run_chat.trim().to_string();
     let Some(wf) = run.workflow(workflow_id) else { return json!({"ok": false, "error": store::NOT_FOUND, "steps": []}) };
     let wid = text(wf.get("id"));
     let (nodes, edges) = graph_of(&wf);
@@ -1275,7 +1277,7 @@ pub fn keep_preview(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &str)
     kept.sort();
     let (mut steps, mut node_outputs) = (Vec::new(), json!({}));
     for target in users {
-        let step = run_node(api.clone(), rt.clone(), workflow_id, &target, false, &kept);
+        let step = run_node(api.clone(), rt.clone(), workflow_id, &target, false, &kept, "");
         steps.extend(step["steps"].as_array().cloned().unwrap_or_default());
         if step.get("node_outputs").is_some_and(truthy) {
             node_outputs = step["node_outputs"].clone();
@@ -1306,6 +1308,8 @@ pub struct DraftRun {
     pub settings: Option<Value>,
     pub dry_run: bool,
     pub person: bool,
+    /// The chat whose ducky asked for it ('' for the panel).
+    pub run_chat: String,
 }
 
 /// `run_code_draft`: run one Custom code node now, without saving it or logging a run.
@@ -1314,6 +1318,7 @@ pub fn run_code_draft(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &st
     let started = Instant::now();
     let failed = |message: &str| json!({"ok": false, "outputs": {}, "log": "", "tool_calls": [], "error": {"message": message, "line": null, "col": null}, "ms": started.elapsed().as_millis() as u64});
     let mut run = Runner::new(api, rt, draft.person);
+    run.run_chat = draft.run_chat.trim().to_string();
     let Some(wf) = run.workflow(workflow_id) else { return failed(store::NOT_FOUND) };
     let (nodes, _) = graph_of(&wf);
     let Some(mut node) = nodes.get(node_id).cloned() else { return failed("That node isn't in the saved workflow; save first.") };
@@ -1354,7 +1359,9 @@ pub fn run_code_draft(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &st
 
 /// `emit_trigger`: run every enabled workflow here whose trigger node matches.
 /// ponytail: Local workflows only (they always run where they live), so no `run_here` check.
-pub fn emit_trigger(api: Arc<Api>, rt: Handle, trigger_id: &str, payload: Fields) -> Value {
+/// `run_chat`: the chat whose ducky fired it ('' for the panel); each run it starts runs for
+/// that chat, as Python's outermost run takes the calling chat.
+pub fn emit_trigger(api: Arc<Api>, rt: Handle, trigger_id: &str, payload: Fields, run_chat: &str) -> Value {
     let tid = trigger_id.trim().to_string();
     if tid.is_empty() {
         return json!({"ok": false, "error": "trigger_id required", "runs": []});
@@ -1366,7 +1373,7 @@ pub fn emit_trigger(api: Arc<Api>, rt: Handle, trigger_id: &str, payload: Fields
         let wid = text(wf.get("id"));
         let Some(full) = rt.block_on(store::runnable(&api, &wid)) else { continue };
         if full["graph"]["nodes"].as_array().into_iter().flatten().filter(|n| n.is_object()).any(|n| matches_trigger(n, &tid, &payload)) {
-            runs.push(run_workflow(api.clone(), rt.clone(), &wid, Start { trigger_id: tid.clone(), payload: payload.clone(), ..Default::default() }));
+            runs.push(run_workflow(api.clone(), rt.clone(), &wid, Start { trigger_id: tid.clone(), payload: payload.clone(), run_chat: run_chat.to_string(), ..Default::default() }));
         }
     }
     json!({"ok": true, "trigger_id": tid, "runs": runs})
@@ -1374,7 +1381,7 @@ pub fn emit_trigger(api: Arc<Api>, rt: Handle, trigger_id: &str, payload: Fields
 
 // --------------------------------------------------------------------------- panel calls
 
-fn blocking<F: FnOnce(Handle) -> Value + Send + 'static>(work: F) -> impl std::future::Future<Output = Result<Value, String>> {
+pub(super) fn blocking<F: FnOnce(Handle) -> Value + Send + 'static>(work: F) -> impl std::future::Future<Output = Result<Value, String>> {
     let rt = Handle::current();
     async move { tokio::task::spawn_blocking(move || work(rt)).await.map_err(|why| format!("workflow run failed: {why}")) }
 }
@@ -1398,7 +1405,7 @@ pub async fn run_workflow_call(api: Arc<Api>, args: Fields) -> Result<Value, Str
 
 pub async fn run_workflow_node(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let (wid, nid) = (text(args.get("workflow_id")), text(args.get("node_id")));
-    blocking(move |rt| run_node(api, rt, &wid, &nid, true, &[])).await
+    blocking(move |rt| run_node(api, rt, &wid, &nid, true, &[], "")).await
 }
 
 /// `keep_workflow_preview`: "Use this" on a node's picture.
@@ -1416,6 +1423,7 @@ pub async fn test_workflow_node(api: Arc<Api>, args: Fields) -> Result<Value, St
         settings: args.get("settings").filter(|s| s.is_object()).cloned(),
         dry_run: args.get("dry_run").is_some_and(truthy),
         person: true,
+        run_chat: String::new(),
     };
     blocking(move |rt| run_code_draft(api, rt, &wid, &nid, draft)).await
 }
@@ -1446,7 +1454,7 @@ pub async fn dismiss_workflow_run(api: Arc<Api>, args: Fields) -> Result<Value, 
 pub async fn emit_workflow_trigger(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let tid = text(args.get("trigger_id"));
     let payload = args.get("payload").and_then(Value::as_object).cloned().unwrap_or_default();
-    blocking(move |rt| emit_trigger(api, rt, &tid, payload)).await
+    blocking(move |rt| emit_trigger(api, rt, &tid, payload, "")).await
 }
 
 #[cfg(test)]
