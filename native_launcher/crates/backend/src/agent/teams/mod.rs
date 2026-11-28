@@ -57,8 +57,7 @@ pub fn routes(api: Arc<Api>) -> Router {
     let tool = |axum::Json(body): axum::Json<Value>| async move {
         let name = pystr(&body["name"]);
         let args = if body["args"].is_object() { body["args"].clone() } else { json!({}) };
-        let mut table = tools::tools();
-        table.extend(tools::staged());
+        let table = tools::tools();
         axum::Json(match table.get(name.as_str()) {
             Some(run) => run(args, body.get("identity").cloned().unwrap_or(json!({}))).await,
             None => json!({"error": format!("{name} is not a Rust team tool")}),

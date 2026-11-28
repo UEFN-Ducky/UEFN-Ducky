@@ -7,12 +7,11 @@
 //! `ducky_group_create`, `ducky_create_folder`, `ducky_group_add_member`, `ducky_group_invite`,
 //! `ducky_team_status`, `ducky_team_lock`, `ducky_agent_list`, `ducky_agent_transcript`,
 //! `ducky_agent_stop`, `ducky_append_chat_message`, `ducky_send_chat_message`, `ducky_spawn_chat`,
-//! `ducky_recycle_member`, `ducky_finish_team`.
+//! `ducky_recycle_member`, `ducky_finish_team`, `ducky_swarm_create` (a goal with its jobs, and
+//! `from_plan`).
 //!
-//! Still Python's (each a Hand-off):
-//! - `ducky_swarm_create`: `from_plan` is ported ([`staged`]); goal and jobs are being
-//!   ported (R5.5g6).
-//! - `ducky_task_handoff`: Hand-off: tasks — the epic task store's `build_handoff_prompt`.
+//! Not here: `ducky_task_handoff` is a tasks tool (the epic task store's
+//! `build_handoff_prompt`), the tools seat's.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -91,13 +90,8 @@ pub fn tools() -> HashMap<&'static str, Run> {
         tool!("ducky_spawn_chat", spawn_chat),
         tool!("ducky_recycle_member", recycle_member),
         tool!("ducky_finish_team", finish_team),
+        tool!("ducky_swarm_create", swarm_create),
     ])
-}
-
-/// Ported tools the parity probe reaches, not yet `tools()`: `ducky_swarm_create` answers
-/// `from_plan` only until its goal-and-jobs half is here (R5.5g6).
-pub fn staged() -> HashMap<&'static str, Run> {
-    HashMap::from([tool!("ducky_swarm_create", swarm_create)])
 }
 
 fn fields<const N: usize>(pairs: [(&str, Value); N]) -> Fields {

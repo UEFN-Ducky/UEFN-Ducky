@@ -90,6 +90,8 @@ _CALLS = [
     ("ducky_finish_team", {"chat_id": "nobody"}),
     ("ducky_finish_team", {"chat_id": "lead"}),
     ("ducky_swarm_create", {"from_plan": True}),
+    ("ducky_swarm_create", {"goal": " "}),
+    ("ducky_swarm_create", {"goal": "Ship", "jobs": [{"name": " "}, "x"]}),
 ]
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}")

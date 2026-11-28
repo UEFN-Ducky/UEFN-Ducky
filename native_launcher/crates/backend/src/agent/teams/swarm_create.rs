@@ -1,7 +1,11 @@
 //! `ducky_swarm_create` (`tools/panel/ducky_swarm.py`, `swarm_build.py`, `swarm_preview.py`):
-//! the lead's own plan seated as a swarm (`from_plan`): its preview card, the card's edits on
-//! the plan itself, the Files overlaps a build refuses, and the build (all seats or none: a
-//! failed create archives what it made), with the reply an agent can read.
+//! a swarm from a goal and its jobs (the questions, then the preview [`swarm_preview`] builds,
+//! then a plan-first build: sub plans and steps, then seats), or the lead's own plan seated as
+//! it is (`from_plan`: its preview card, the card's edits on the plan itself, the Files
+//! overlaps a build refuses). Every build is all seats or none (a failed create archives what
+//! it made), and the reply is one an agent can read.
+//!
+//! [`swarm_preview`]: super::swarm_preview
 //!
 //! The build goes over the team and plan tools, as Python's over `_loads(tool(...))`.
 
@@ -15,6 +19,8 @@ use regex::{NoExpand, Regex};
 use serde_json::{json, Map, Value};
 
 use super::swarm::{self, walk_groups, walk_seats};
+use super::swarm_preview::{build_preview, parse_agents, questions_for, steps_of, Agents, Answers, DETAILS, DONE_LINE, SUGGESTED_DETAIL, SUGGESTED_MAX_AGENTS, SUGGESTED_PER_GROUP};
+use super::swarm_routing::route;
 use super::tools::{app, caller, field, project_root, resolve_ducky_profile, save_doc, Out};
 use crate::agent::plans::store::load_plan;
 use crate::agent::plans::team::chat;
@@ -419,9 +425,11 @@ fn card(status: &str, preview: &Value) -> Value {
 /// no model; "" when the profile has one (it wins) or the lead has none.
 async fn seat_model(api: &Api, lead: &str, profile: &str) -> String {
     let favorite = resolve_ducky_profile(api, profile).await.ok().flatten().is_some_and(|p| list(&p["favorite_models"]).iter().any(|m| !s(m).trim().is_empty()));
-    if favorite {
-        return String::new();
-    }
+    if favorite { String::new() } else { lead_model(api, lead).await }
+}
+
+/// `lead_model`: the lead's own `backend:model`, "" when it has none.
+async fn lead_model(api: &Api, lead: &str) -> String {
     let Some(conv) = chat(api, lead).await else { return String::new() };
     let (model, agent) = (field(&conv, "model"), field(&conv, "coding_agent"));
     let backend = if !agent.is_empty() && agent != "ducky" { agent } else { field(&conv, "provider") };
@@ -606,6 +614,8 @@ fn slug(i: usize, name: &str) -> String {
 struct Made<'a> {
     who: &'a Value,
     made: Vec<String>,
+    /// Plan nodes a preview build added.
+    nodes: Vec<String>,
     waiting: Vec<Value>,
     ready: Vec<String>,
 }
@@ -661,7 +671,7 @@ fn make<'a>(node: &'a mut Value, parent_folder: String, ctx: &'a mut Made<'_>) -
 
 /// `_roll_back`: the lead put back where it was, then everything made archived, newest
 /// first. What could not be archived.
-async fn roll_back(api: &Arc<Api>, lead: &str, home: Option<&Value>, made: &[String]) -> Vec<String> {
+async fn roll_back(api: &Arc<Api>, who: &Value, lead: &str, home: Option<&Value>, made: &[String], nodes: &[String]) -> Vec<String> {
     if let Some(home) = home {
         let ask: Map<String, Value> = [("conv_id".to_string(), json!(lead)), ("folder_id".to_string(), json!(field(home, "folder_id")))].into_iter().collect();
         if crate::api::chats::move_conversation(Arc::clone(api), ask).await.is_ok() {
@@ -677,6 +687,9 @@ async fn roll_back(api: &Arc<Api>, lead: &str, home: Option<&Value>, made: &[Str
         if crate::api::chats::move_conversation(Arc::clone(api), ask).await.is_err() {
             left.push(cid.clone());
         }
+    }
+    for nid in nodes.iter().rev() {
+        let _ = call("ducky_plan_delete_node", json!({"node_id": nid, "chat_id": lead}), who).await; // a leftover plan node is visible and harmless
     }
     left
 }
@@ -703,6 +716,13 @@ async fn build_from_plan(api: &Arc<Api>, who: &Value, lead: &str, plan: &Value, 
     let goal = Some(s(&plan["title"]).trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Swarm".into());
     let mut tree = swarm::seats_from_plan(plan);
     worktree_lanes(&mut tree, plan, files);
+    build(api, who, lead, &goal, &s(&plan["id"]), tree, None, env, root).await
+}
+
+/// `_build`: `tree` seated in a root group named `goal`. With a `preview` (a goal's jobs) its
+/// sub plans and steps are added to the lead's plan first, each seat's own section.
+#[allow(clippy::too_many_arguments)]
+async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &str, mut tree: Vec<Value>, preview: Option<&Value>, env: &Env, root: &str) -> Out {
     if walk_seats(&tree).is_empty() {
         return Err("Nothing to seat: no section has steps.".into());
     }
@@ -735,7 +755,7 @@ async fn build_from_plan(api: &Arc<Api>, who: &Value, lead: &str, plan: &Value, 
         handovers.push(json!({"from_section": seat["sub_plan"]["id"], "to_section": target["sub_plan"]["id"], "paths": h["paths"]}));
     }
     let home = chat(api, lead).await.map(|c| json!({"folder_id": field(&c, "folder_id"), "parent_conv_id": field(&c, "parent_conv_id")})).unwrap_or(json!({}));
-    let mut ctx = Made { who, made: Vec::new(), waiting: Vec::new(), ready: Vec::new() };
+    let mut ctx = Made { who, made: Vec::new(), nodes: Vec::new(), waiting: Vec::new(), ready: Vec::new() };
     let mut led = false;
     let built = async {
         let top = call("ducky_group_create", json!({"name": goal}), who).await?;
@@ -751,8 +771,42 @@ async fn build_from_plan(api: &Arc<Api>, who: &Value, lead: &str, plan: &Value, 
         let mut i = 0;
         swarm::walk_seats_mut(&mut tree, &mut |seat| {
             i += 1;
-            seat["outputs"] = json!(format!("{out_dir}/outputs/{}", slug(i, &s(&seat["name"]))));
+            let outputs = format!("{out_dir}/outputs/{}", slug(i, &s(&seat["name"])));
+            if truthy(&seat["paths"]) && !root.is_empty() {
+                // One sub-folder per seat: every seat may write outputs, no two own a file.
+                let mut paths = list(&seat["paths"]);
+                paths.push(json!(format!("{outputs}/**")));
+                seat["paths"] = json!(paths);
+            }
+            seat["outputs"] = json!(outputs);
         });
+        if let Some(preview) = preview {
+            if load_plan(api, lead, root).await.ok().flatten().is_none() {
+                call("ducky_create_plan", json!({"title": goal, "overview": format!("Swarm: {goal}"), "nodes": [], "chat_id": lead}), who).await?;
+            }
+            let mut sections = HashMap::new();
+            for seat in walk_seats(&tree) {
+                let job = &preview["jobs"][s(&seat["name"])];
+                let paths: Vec<String> = list(&job["paths"]).iter().map(pystr).collect();
+                let files = if paths.is_empty() { String::new() } else { format!("Files: {}", paths.join(", ")) };
+                let lines = [s(&job["purpose"]), s(&job["task"]), files, format!("Outputs: {}/", s(&seat["outputs"])), DONE_LINE.to_string()];
+                let body = lines.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n");
+                let res = call("ducky_plan_add_node", json!({"content": seat["sub_plan"]["title"], "chat_id": lead, "kind": "subplan", "body_markdown": body}), who).await?;
+                let sid = s(&res["node"]["id"]);
+                ctx.nodes.push(sid.clone());
+                // Exactly the previewed steps, edits included.
+                for step in list(&seat["sub_plan"]["steps"]) {
+                    let res = call("ducky_plan_add_node", json!({"content": step["content"], "parent_id": sid, "chat_id": lead, "kind": "step", "body_markdown": step["body_markdown"]}), who).await?;
+                    ctx.nodes.push(s(&res["node"]["id"]));
+                }
+                sections.insert(s(&seat["name"]), sid);
+            }
+            swarm::walk_seats_mut(&mut tree, &mut |seat| {
+                if let Some(sid) = sections.get(&s(&seat["name"])) {
+                    seat["sub_plan"]["id"] = json!(sid);
+                }
+            });
+        }
         for node in tree.iter_mut() {
             if node.get("group").is_some() {
                 make(node, root_folder.clone(), &mut ctx).await?;
@@ -767,13 +821,13 @@ async fn build_from_plan(api: &Arc<Api>, who: &Value, lead: &str, plan: &Value, 
         let records = tokio::task::spawn_blocking(move || swarm::read_records(&owned)).await.unwrap_or_default();
         let old = records.into_iter().find(|r| s(&r["id"]) == root_id).unwrap_or(json!({}));
         let record = json!({
-            "id": root_id, "dir": out_dir, "goal": goal, "lead": lead, "plan_id": Some(s(&plan["id"])).filter(|p| !p.is_empty()).unwrap_or_else(|| lead.to_string()),
+            "id": root_id, "dir": out_dir, "goal": goal, "lead": lead, "plan_id": if plan_id.is_empty() { lead } else { plan_id },
             "root_group_id": root_id, "root_folder_id": root_folder, "outputs": format!("{out_dir}/outputs"),
             "handovers": [list(&old["handovers"]), handovers.clone()].concat(), "waiting": [list(&old["waiting"]), ctx.waiting.clone()].concat(),
         });
         // ponytail: with no open project there is no folder for the outputs and the record.
         if !root.is_empty() {
-            let (owned, dir, title, rec) = (root.to_string(), out_dir.clone(), goal.clone(), record.clone());
+            let (owned, dir, title, rec) = (root.to_string(), out_dir.clone(), goal.to_string(), record.clone());
             tokio::task::spawn_blocking(move || save_outputs(&owned, &dir, &title, &rec)).await.map_err(|e| e.to_string())??;
         }
         Ok::<Value, String>(record)
@@ -782,7 +836,7 @@ async fn build_from_plan(api: &Arc<Api>, who: &Value, lead: &str, plan: &Value, 
     let record = match built {
         Ok(record) => record,
         Err(err) => {
-            let left = roll_back(api, lead, led.then_some(&home), &ctx.made).await;
+            let left = roll_back(api, who, lead, led.then_some(&home), &ctx.made, &ctx.nodes).await;
             let note = if left.is_empty() { String::new() } else { format!(" (could not archive: {})", left.join(", ")) };
             return Err(format!("{err}{note}"));
         }
@@ -992,13 +1046,101 @@ fn reply_for(out: Value, full: bool) -> Value {
     compact_reply(&out)
 }
 
-/// `ducky_swarm_create(from_plan=true)`.
-pub(super) async fn swarm_create(args: &Value, who: &Value) -> Out {
-    if !arg_bool(args, "from_plan") {
-        return Err("Only from_plan=true runs here; a goal with jobs is Python's.".into());
+// --------------------------------------------------------------------------- from a goal
+
+/// `normalize_jobs`: the jobs with their route (kind, profile, suggested model) filled in.
+/// `picks` is Settings' `swarm_job_models` and `profiles` the available Duckies (None when
+/// they can't load); `lead_model` is what a job falls back to.
+fn normalize_jobs(jobs: &Value, picks: Option<&Value>, profiles: Option<&[Value]>, lead_model: &str) -> Vec<Value> {
+    let mut out = vec![];
+    for raw in list(jobs).iter().filter(|j| j.is_object()) {
+        let text = |k: &str| s(&raw[k]).trim().to_string();
+        let (name, purpose, task) = (text("name"), text("purpose"), text("task"));
+        if name.is_empty() {
+            continue;
+        }
+        let routed = route(&format!("{name}: {purpose} {task}"), &s(&raw["kind"]), picks, profiles, lead_model);
+        // A sub plan without steps can't be assigned: a job with none gets itself as its step.
+        let mut steps = steps_of(&raw["steps"]);
+        if steps.is_empty() {
+            steps = steps_of(&json!([{"content": name, "body_markdown": task}]));
+        }
+        let paths: Vec<String> = list(&raw["paths"]).iter().map(|p| s(p).trim().to_string()).filter(|p| !p.is_empty()).collect();
+        out.push(json!({
+            "name": name, "purpose": purpose, "task": task, "steps": steps, "paths": paths,
+            "kind": routed["kind"], "profile": routed["profile_id"], "suggested_model": routed["model"], "model": text("model"),
+        }));
     }
-    let full = arg_bool(args, "full_reply") || truthy(&args["detail"]);
-    Ok(reply_for(from_plan(args, who).await?, full))
+    out
+}
+
+fn int(v: &Value) -> i64 {
+    v.as_i64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())).unwrap_or(0)
+}
+
+/// `swarm_create` for a goal: needs_answers (with the questions and the suggested answers'
+/// preview), needs_confirm (the preview), or the build.
+// ponytail: no `settle_models`: Python swaps a suggested model this PC can't run for the
+// lead's, and the model catalog that knows that is the plugin host's; the seat's spawn
+// refuses a model it can't run instead.
+async fn from_goal(args: &Value, who: &Value) -> Out {
+    let goal = s(&args["goal"]).trim().to_string();
+    if goal.is_empty() {
+        return Err("goal is required".into());
+    }
+    let api = app()?;
+    let lead = caller(who);
+    let mine = if lead.is_empty() { String::new() } else { lead_model(&api, &lead).await };
+    let picks = crate::api::settings::load(&api).await.ok().map(|st| st.get("swarm_job_models").clone());
+    let profiles = crate::api::chats::for_teams::list_agent_profiles_available(&api).await.ok();
+    let routed = normalize_jobs(&args["jobs"], picks.as_ref(), profiles.as_deref(), &mine);
+    if routed.is_empty() {
+        return Err("jobs is required: [{name, purpose, task, steps[], paths[], kind?, model?}]".into());
+    }
+    let (max_agents, per_group, detail) = (int(&args["max_agents"]), int(&args["per_group"]), int(&args["detail"]));
+    let edits = list(&args["edits"]);
+    let questions = questions_for(&routed, &args["agents"], max_agents, per_group, detail);
+    if !questions.is_empty() {
+        // The card shows the suggested answers' preview; the agent still asks the questions.
+        let agents = if parse_agents(&args["agents"]) == Agents::Unanswered { json!("auto") } else { args["agents"].clone() };
+        let ask = Answers {
+            agents: &agents,
+            max_agents: if max_agents > 0 { max_agents } else { SUGGESTED_MAX_AGENTS },
+            per_group: if per_group > 0 { per_group } else { SUGGESTED_PER_GROUP },
+            detail: if DETAILS.iter().any(|(d, _)| *d == detail) { detail } else { SUGGESTED_DETAIL },
+        };
+        let draft = build_preview(&goal, &routed, &ask, &edits, "")?;
+        let routes: Vec<Value> = routed.iter().map(|j| json!({"job": j["name"], "kind": j["kind"], "profile": j["profile"], "suggested_model": j["suggested_model"]})).collect();
+        let mut out = card("needs_answers", &draft);
+        out["questions"] = json!(questions);
+        out["next"] = json!("Ask these with ONE ducky_ask_user(questions=...), then call ducky_swarm_create again with detail (1-4), agents='auto' or a number, max_agents and per_group, and each job's chosen model in jobs[i].model. Nothing was built.");
+        out["routes"] = json!(routes);
+        return Ok(out);
+    }
+    let preview = build_preview(&goal, &routed, &Answers { agents: &args["agents"], max_agents, per_group, detail }, &edits, "")?;
+    if !arg_bool(args, "confirm") {
+        let mut out = card("needs_confirm", &preview);
+        out["next"] = json!("Show the person this preview. Build: same call with confirm=true. Change: same call with another detail (1-4) or edits=[{drop}, {rename, to}, {seat, model}, {mute}|{unmute}] (keep earlier edits).");
+        return Ok(out);
+    }
+    if lead.is_empty() {
+        return Ok(json!({"status": "error", "goal": goal, "error": "No calling chat: ducky_swarm_create must run in the lead's chat.", "tree": preview["tree"]}));
+    }
+    let root = project_root(&api).await;
+    let env = super::env(&api).await?;
+    match build(&api, who, &lead, &goal, "", list(&preview["tree"]), Some(&preview), &env, &root).await {
+        Ok(built) => Ok(merged(json!({"status": "done", "goal": goal, "agents": preview["agents"]}), built)),
+        // Chats made before the failure stay: say which so nobody seats them twice.
+        Err(err) => Ok(json!({"status": "error", "goal": goal, "error": err, "tree": preview["tree"]})),
+    }
+}
+
+/// `ducky_swarm_create`: a goal with its jobs, or `from_plan=true`.
+pub(super) async fn swarm_create(args: &Value, who: &Value) -> Out {
+    let from = arg_bool(args, "from_plan");
+    let full = arg_bool(args, "full_reply") || (from && truthy(&args["detail"]));
+    let out = if from { from_plan(args, who).await? } else { from_goal(args, who).await? };
+    Ok(reply_for(out, full))
 }
 
 #[cfg(test)]
