@@ -165,6 +165,7 @@ pub async fn probe(what: &str, body: &Value) -> Value {
         "keeper" => keeper::probe(body),
         "agents" => agents::probe(body),
         "chat_turn" => agents::chat_probe(body).await,
+        "member_hub" => agents::member_hub_probe(body).await,
         "guards" => {
             let message = &body["message"];
             let strings = |key: &str| -> Vec<String> { body[key].as_array().map(|a| a.iter().map(text).collect()).unwrap_or_default() };

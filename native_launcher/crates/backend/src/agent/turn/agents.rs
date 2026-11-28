@@ -261,6 +261,54 @@ pub async fn start_chat_and_wait(conv_id: &str, text: &str, parent: &str, timeou
     start_and_wait(conv_id, text, parent, timeout_sec, cancel_on_timeout, chat_turn(conv_id, parent, "agent")).await
 }
 
+// ---- a group member's turn -----------------------------------------------------------
+
+/// `_run_member_turn`'s hub chain, outer → inner: the group, then the badge's
+/// `group_id_path` without blanks and without the group itself.
+pub fn member_hub_ids(group_id: &str, badge: &Value) -> Vec<String> {
+    let nested = badge["group_id_path"].as_array().into_iter().flatten().map(|x| pystr(x).trim().to_string());
+    std::iter::once(group_id.to_string()).chain(nested.filter(|x| !x.is_empty() && x != group_id)).collect()
+}
+
+/// A member's group turn in the hub registry while this lives; every exit (done, timeout,
+/// error, a dropped wait, a panic) unregisters it on drop.
+pub struct MemberHub(String);
+
+impl MemberHub {
+    pub fn register(member_id: &str, group_id: &str, badge: &Value, author: &Value) -> Self {
+        crate::agent::teams::hubs::register_member_hub(member_id, &member_hub_ids(group_id, badge), author);
+        Self(member_id.to_string())
+    }
+}
+
+impl Drop for MemberHub {
+    fn drop(&mut self) {
+        crate::agent::teams::hubs::unregister_member_hub(&self.0);
+    }
+}
+
+/// `_run_member_turn`'s run: a busy member gets `text` next in line and no hub (Python's
+/// busy branch); else its hubs and `author` badge are registered for the wait, so a question
+/// card it asks shows in its team. Not nested under the group (parent "").
+pub async fn group_member_turn_and_wait<F, Fut>(
+    member_id: &str, group_id: &str, badge: &Value, author: &Value, text: &str, timeout_sec: f64, cancel_on_timeout: bool, turn: F,
+) -> Value
+where
+    F: FnOnce(String, Cancel) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let _hub = (!RUNS.is_running(member_id)).then(|| MemberHub::register(member_id, group_id, badge, author));
+    start_and_wait(member_id, text, "", timeout_sec, cancel_on_timeout, turn).await
+}
+
+/// [`group_member_turn_and_wait`] on the member's own runner.
+pub async fn group_member_chat_and_wait(
+    member_id: &str, group_id: &str, badge: &Value, author: &Value, text: &str, mode: &str, timeout_sec: f64, cancel_on_timeout: bool,
+) -> Value {
+    let turn = chat_turn(member_id, "", mode);
+    group_member_turn_and_wait(member_id, group_id, badge, author, text, timeout_sec, cancel_on_timeout, turn).await
+}
+
 // ---- a Stop --------------------------------------------------------------------------
 
 fn sender_label(conv_id: &str, title: &str, coding_agent: &str) -> String {
@@ -489,9 +537,73 @@ pub async fn chat_probe(body: &Value) -> Value {
     json!({"outcome": outcome, "running": RUNS.is_running(&conv_id), "parent": RUNS.parent_of(&conv_id)})
 }
 
+/// The member-hub probe: one [`group_member_turn_and_wait`] whose turn reads the registry
+/// (`during`), then the registry after the wait (`after`); `hold_ms` keeps the turn going
+/// past `timeout_sec`.
+pub async fn member_hub_probe(body: &Value) -> Value {
+    let member = pystr(&body["member_id"]);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
+    let (probe, id, hold) = (seen.clone(), member.clone(), body["hold_ms"].as_u64().unwrap_or(0));
+    let turn = move |_text: String, cancel: Cancel| async move {
+        *probe.lock().unwrap() = hub_json(&id);
+        tokio::select! { _ = tokio::time::sleep(Duration::from_millis(hold)) => {}, _ = cancel.wait() => {} }
+    };
+    let timeout = body["timeout_sec"].as_f64().unwrap_or(10.0);
+    let outcome = group_member_turn_and_wait(&member, &pystr(&body["group_id"]), &body["badge"], &body["author"], "hi", timeout, true, turn).await;
+    let during = seen.lock().unwrap().clone();
+    json!({"outcome": outcome, "during": during, "after": hub_json(&member)})
+}
+
+fn hub_json(member_id: &str) -> Value {
+    crate::agent::teams::hubs::lookup_member_hub(member_id).map_or(Value::Null, |(ids, author)| json!([ids, author]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hub_chain_is_the_group_then_its_nested_path() {
+        let badge = json!({"group_id_path": [" outer ", "", "g", "inner"]});
+        assert_eq!(member_hub_ids("g", &badge), vec!["g", "outer", "inner"]);
+        assert_eq!(member_hub_ids("g", &json!({})), vec!["g"]);
+    }
+
+    #[tokio::test]
+    async fn a_member_is_in_its_hubs_only_while_its_group_turn_runs() {
+        use crate::agent::teams::hubs::lookup_member_hub;
+        let (badge, author) = (json!({"group_id_path": ["outer"]}), json!({"name": "Seat"}));
+        // Done.
+        let out = member_hub_probe(&json!({"member_id": "hub-done", "group_id": "g", "badge": badge, "author": author})).await;
+        assert_eq!(out["during"], json!([["g", "outer"], {"name": "Seat"}]));
+        assert_eq!((out["outcome"]["status"].clone(), out["after"].clone()), (json!("done"), Value::Null));
+        // A timeout that stops the turn.
+        let out = member_hub_probe(&json!({"member_id": "hub-late", "group_id": "g", "badge": badge, "author": author, "hold_ms": 5000, "timeout_sec": 0.05})).await;
+        assert_eq!((out["outcome"]["status"].clone(), out["after"].clone()), (json!("timeout"), Value::Null));
+        assert!(out["during"].is_array());
+        // The wait dropped mid-turn (the caller cancelled).
+        let slow = |_t: String, cancel: Cancel| async move { cancel.wait().await };
+        let wait = group_member_turn_and_wait("hub-drop", "g", &badge, &author, "hi", 30.0, true, slow);
+        assert!(tokio::time::timeout(Duration::from_millis(50), wait).await.is_err());
+        assert!(lookup_member_hub("hub-drop").is_none());
+        RUNS.cancel("hub-drop", false);
+        // A panic while registered.
+        let caught = std::panic::catch_unwind(|| {
+            let _hub = MemberHub::register("hub-panic", "g", &badge, &author);
+            panic!("boom");
+        });
+        assert!(caught.is_err() && lookup_member_hub("hub-panic").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_busy_member_gets_no_hub() {
+        RUNS.start("hub-busy", "r", |cancel| async move { cancel.wait().await }).unwrap();
+        let quick = |_t: String, _c: Cancel| async {};
+        let out = group_member_turn_and_wait("hub-busy", "g", &json!({}), &json!({"name": "S"}), "hi", 1.0, false, quick).await;
+        assert_eq!(out["status"], "queued");
+        assert!(crate::agent::teams::hubs::lookup_member_hub("hub-busy").is_none());
+        RUNS.cancel("hub-busy", false);
+    }
 
     #[test]
     fn texts_and_states() {

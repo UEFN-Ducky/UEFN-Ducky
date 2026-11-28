@@ -5,6 +5,7 @@ its answer and counts a Stop or a card it can't show as No."""
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 
@@ -144,6 +145,44 @@ def test_a_stop_of_the_run_stops_the_panels_turn(rust_store, fake_page) -> None:
     assert ours["running"] is False
     assert [path for path, _ in seen] == ["/__panel_run", "/__panel_api/cancel_agent"]
     assert seen[1][1] == {"args": {"conv_id": "m2"}}
+
+
+_BADGES = [
+    {"member_conv_id": "hub-m1", "name": "Seat", "ducky": "Coder", "group_id_path": [" outer ", " ", "g1", "inner"]},
+    {"member_conv_id": "hub-m2", "name": "Solo"},
+    {"member_conv_id": "hub-m3", "group_id_path": None},
+]
+
+
+@pytest.mark.parametrize("badge", _BADGES)
+def test_a_group_turn_registers_the_same_hubs(rust_store, monkeypatch, badge) -> None:
+    from types import SimpleNamespace
+
+    from frontend.ui_web import group_orchestrator as go
+    from frontend.ui_web.agent_turns import routing, state
+
+    member = badge["member_conv_id"]
+    seen = {}
+    monkeypatch.setattr(go, "load_conversation", lambda cid: None if cid == "g1" else SimpleNamespace(model="", coding_agent="ducky"))
+    monkeypatch.setattr(go, "build_member_prompt", lambda **_k: "p")
+    monkeypatch.setattr(go, "_track_group_turn", lambda *_a, **_k: None)
+    monkeypatch.setattr(go, "_settle_group_turn", lambda *_a, **_k: None)
+    monkeypatch.setattr(state, "is_agent_running", lambda _cid: False)
+
+    def wait(cid, *_a, **_k):
+        hit = go.lookup_member_hub(cid)
+        seen["during"] = [hit[0], hit[1]] if hit else None
+        return {"status": "done", "assistant_text": "ok"}
+
+    monkeypatch.setattr(routing, "run_message_and_wait", wait)
+    go._run_member_turn(group_id="g1", speaker=badge, members=[], pending_text="hi", pending_from="Lead", mode="agent",
+                        model="", timeout_sec=5, roundtable=False, cancel=threading.Event())
+    assert go.lookup_member_hub(member) is None
+    status, ours = rust_store.request("/__rs/agent/turn/member_hub", {
+        "member_id": member, "group_id": "g1", "badge": badge, "author": go.author_payload(badge)})
+    assert status == 200, ours
+    assert ours["during"] == seen["during"]
+    assert ours["after"] is None and ours["outcome"]["status"] == "done"
 
 
 @pytest.mark.parametrize(("body", "yes"), [
