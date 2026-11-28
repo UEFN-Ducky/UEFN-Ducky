@@ -1,7 +1,9 @@
 //! The agent's turn: the loop, what it sends the model and what it saves.
 //!
 //! `run` is the loop, `history` replays a saved chat for a provider, `format` and `toon`
-//! are what the model reads of a tool result, `guard` stops a looping model.
+//! are what the model reads of a tool result, `guard` stops a looping model. `state` is
+//! which chats run a turn and what waits for them, `questions` the ask_user cards that
+//! outlive a restart, `push` what the panel is sent for each event.
 //!
 //! ponytail: the per-chat runner switch (setting `agent_runner`, default "python") is read
 //! by the launcher once the turn methods route here; until then no panel method runs a
@@ -10,7 +12,10 @@
 pub mod format;
 pub mod guard;
 pub mod history;
+pub mod push;
+pub mod questions;
 pub mod run;
+pub mod state;
 pub mod toon;
 
 use std::collections::{HashMap, VecDeque};
@@ -32,12 +37,43 @@ pub fn methods() -> HashMap<&'static str, Method> {
 }
 
 /// The parity tests' probe (`/__rs/agent/turn/{what}`), only under the tests.
-pub fn routes(_api: Arc<Api>) -> Router {
+pub fn routes(api: Arc<Api>) -> Router {
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
         return Router::new();
     }
     let probe = |Path(what): Path<String>, Json(body): Json<Value>| async move { Json(probe(&what, &body).await) };
-    Router::new().route("/__rs/agent/turn/{what}", post(probe))
+    let asks = move |Path(what): Path<String>, Json(body): Json<Value>| {
+        let api = Arc::clone(&api);
+        async move { Json(question_probe(&api, &what, body).await) }
+    };
+    Router::new().route("/__rs/agent/turn/{what}", post(probe)).route("/__rs/agent/turn/questions/{what}", post(asks))
+}
+
+/// The questions probe: `ask`, `respond`, `list`, `pending`, `drop`, and `restart` (forget
+/// what was loaded, as a fresh backend would).
+async fn question_probe(api: &Api, what: &str, body: Value) -> Value {
+    let store = match api.repos.store().await {
+        Ok(store) => store,
+        Err(e) => return json!({"error": format!("{e:?}")}),
+    };
+    let dir = api.repos.data_dir();
+    let conv_id = text(&body["conv_id"]);
+    let answer = match what {
+        "ask" => questions::ask(store, dir, body["params"].as_object().cloned().unwrap_or_default()).await.map(|(rid, event, _)| json!({"request_id": rid, "event": event})),
+        "respond" => questions::respond(store, dir, &text(&body["request_id"]), body["payload"].clone(), &text(&body["free_text"])).await.map(|ok| json!({"ok": ok})),
+        "list" => questions::pending_questions(store, dir).await.map(|q| json!({"questions": q})),
+        "pending" => match questions::pending_question(store, dir, &conv_id).await {
+            Ok(q) => questions::has_open(store, dir, &conv_id).await.map(|open| json!({"question": q, "open": open})),
+            Err(e) => Err(e),
+        },
+        "drop" => questions::drop_for_conv(store, dir, &conv_id).await.map(|rids| json!({"dropped": rids})),
+        "restart" => {
+            questions::forget().await;
+            Ok(json!({"ok": true}))
+        }
+        _ => Ok(json!({"error": format!("no probe {what}")})),
+    };
+    answer.unwrap_or_else(|e| json!({"error": format!("{e:?}")}))
 }
 
 fn fmt_of(body: &Value) -> Fmt {

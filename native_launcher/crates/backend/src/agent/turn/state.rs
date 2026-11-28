@@ -1,0 +1,289 @@
+//! Which chats have a turn running (`frontend/ui_web/agent_turns/state.py`, `pending.py`):
+//! one run per chat, its Stop, what it is doing now, and the sends that wait for it.
+//!
+//! Turns run as tasks of this backend, which outlives the window: closing and reopening
+//! the window mid-turn finds the turn still running, so no agent-host process is needed.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use tokio::sync::{watch, Notify};
+
+use super::run::Cancel;
+
+/// Messages kept for a chat with no model, at most.
+pub const HELD_MAX: usize = 10;
+pub const HELD_FOR_MODEL: &str = "held_for_model";
+pub const BUSY_QUEUED: &str = "That chat is still working on its own turn, so your message waits and runs right after it. Don't send it again.";
+
+fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+struct Session {
+    run_id: String,
+    stop: watch::Sender<bool>,
+    last_output: f64,
+    /// Tools started and not done: id → (name, started).
+    tools: HashMap<String, (String, f64)>,
+}
+
+#[derive(Default)]
+struct State {
+    sessions: HashMap<String, Session>,
+    live: HashSet<String>,
+    /// Agent messages that came mid-turn: the next turn's text.
+    pending: HashMap<String, Vec<String>>,
+    /// A person's sends with attachments into a running turn: each its own next turn.
+    person_sends: HashMap<String, Vec<Value>>,
+    /// Sends to a chat with no model, until one is picked.
+    held: HashMap<String, Vec<Value>>,
+    /// Chats a sub-agent run was started from: child → parent.
+    parents: HashMap<String, String>,
+}
+
+/// Every chat's run in this backend.
+#[derive(Default)]
+pub struct Runs {
+    state: Mutex<State>,
+    idle: Notify,
+}
+
+pub static RUNS: LazyLock<Arc<Runs>> = LazyLock::new(Arc::default);
+
+/// Why a turn did not start.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotStarted {
+    Busy,
+}
+
+impl Runs {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Start `turn` as the chat's run: refused while another runs there. The run ends,
+    /// and its chat is idle, when the future returns.
+    pub fn start<F, Fut>(self: &Arc<Self>, conv_id: &str, run_id: &str, turn: F) -> Result<(), NotStarted>
+    where
+        F: FnOnce(Cancel) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (stop, cancel) = Cancel::new();
+        {
+            let mut state = self.lock();
+            if state.sessions.contains_key(conv_id) {
+                return Err(NotStarted::Busy);
+            }
+            let session = Session { run_id: run_id.into(), stop, last_output: 0.0, tools: HashMap::new() };
+            state.sessions.insert(conv_id.into(), session);
+            state.live.insert(run_id.into());
+        }
+        let work = turn(cancel);
+        let (runs, conv_id, run_id) = (Arc::clone(self), conv_id.to_string(), run_id.to_string());
+        tokio::spawn(async move {
+            work.await;
+            runs.finished(&conv_id, &run_id);
+        });
+        Ok(())
+    }
+
+    fn finished(&self, conv_id: &str, run_id: &str) {
+        {
+            let mut state = self.lock();
+            state.live.remove(run_id);
+            if state.sessions.get(conv_id).is_some_and(|s| s.run_id == run_id) {
+                state.sessions.remove(conv_id);
+            }
+        }
+        self.idle.notify_waiters();
+    }
+
+    pub fn is_running(&self, conv_id: &str) -> bool {
+        self.lock().sessions.contains_key(conv_id)
+    }
+
+    pub fn running(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.lock().sessions.keys().cloned().collect();
+        out.sort();
+        out
+    }
+
+    /// The run ids still running (`live_agent_runs`): a chat page shows these as live.
+    pub fn live_run_ids(&self) -> HashSet<String> {
+        self.lock().live.clone()
+    }
+
+    /// The chat's running turn, if any.
+    pub fn run_id(&self, conv_id: &str) -> Option<String> {
+        self.lock().sessions.get(conv_id).map(|s| s.run_id.clone())
+    }
+
+    /// Stop the chat's turn. A person's Stop also drops what waited for it.
+    pub fn cancel(&self, conv_id: &str, by_user: bool) -> bool {
+        let mut state = self.lock();
+        if by_user {
+            state.pending.remove(conv_id);
+            state.person_sends.remove(conv_id);
+        }
+        match state.sessions.get(conv_id) {
+            Some(session) => {
+                let _ = session.stop.send(true);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// True once the chat has no run, within `timeout`.
+    pub async fn wait_for_idle(&self, conv_id: &str, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_running(conv_id) {
+                return true;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || tokio::time::timeout(left, notified).await.is_err() {
+                return !self.is_running(conv_id);
+            }
+        }
+    }
+
+    /// The run's last output and the tools it started (`_note_activity`), from a push event.
+    pub fn note_activity(&self, conv_id: &str, run_id: &str, event: &Value) {
+        let mut state = self.lock();
+        let Some(session) = state.sessions.get_mut(conv_id).filter(|s| s.run_id == run_id) else { return };
+        let at = now();
+        session.last_output = at;
+        let tool = &event["tool"];
+        let id = tool["id"].as_str().filter(|id| !id.is_empty()).or(tool["name"].as_str()).unwrap_or_default().to_string();
+        match event["type"].as_str() {
+            Some("tool") if tool["status"] == "pending" => {
+                session.tools.insert(id, (tool["name"].as_str().unwrap_or_default().to_string(), at));
+            }
+            Some("tool_done") => {
+                session.tools.remove(&id);
+            }
+            _ => {}
+        }
+    }
+
+    /// The tool the chat's turn is in now: `{name, started_at}`.
+    pub fn running_tool(&self, conv_id: &str) -> Option<Value> {
+        let state = self.lock();
+        let (name, started) = state.sessions.get(conv_id)?.tools.values().max_by(|a, b| a.1.total_cmp(&b.1))?.clone();
+        Some(json!({"name": name, "started_at": started}))
+    }
+
+    /// Seconds since the chat's turn last sent anything.
+    pub fn last_output_age_s(&self, conv_id: &str) -> Option<f64> {
+        let state = self.lock();
+        let last = state.sessions.get(conv_id)?.last_output;
+        (last > 0.0).then(|| (now() - last).max(0.0))
+    }
+
+    /// An agent message for a busy chat: it runs as the next turn.
+    pub fn queue_pending(&self, conv_id: &str, text: &str) {
+        self.lock().pending.entry(conv_id.into()).or_default().push(text.into());
+    }
+
+    /// A person's send with attachments for a busy chat: its own next turn.
+    pub fn queue_person_send(&self, conv_id: &str, text: &str, mode: &str, attachments: Vec<Value>) {
+        let mode = if mode.is_empty() { "agent" } else { mode };
+        self.lock().person_sends.entry(conv_id.into()).or_default().push(json!({"text": text, "mode": mode, "attachments": attachments}));
+    }
+
+    /// What waited for the chat's turn: the agent messages, joined as one turn's text, and
+    /// the person's sends, oldest first.
+    pub fn take_pending(&self, conv_id: &str) -> (Option<String>, Vec<Value>) {
+        let mut state = self.lock();
+        let texts = state.pending.remove(conv_id).unwrap_or_default();
+        let sends = state.person_sends.remove(conv_id).unwrap_or_default();
+        ((!texts.is_empty()).then(|| texts.join("\n\n")), sends)
+    }
+
+    /// Keep a send for a chat with no model (`_hold_for_model`); how many it holds now.
+    pub fn hold_for_model(&self, conv_id: &str, item: Value) -> usize {
+        let mut state = self.lock();
+        let held = state.held.entry(conv_id.into()).or_default();
+        if !held.iter().any(|h| h["text"] == item["text"]) {
+            held.push(item);
+        }
+        let extra = held.len().saturating_sub(HELD_MAX);
+        held.drain(..extra);
+        held.len()
+    }
+
+    pub fn held_for_model(&self, conv_id: &str) -> usize {
+        self.lock().held.get(conv_id).map_or(0, Vec::len)
+    }
+
+    /// The held sends, oldest first, once the chat has a model.
+    pub fn release_held(&self, conv_id: &str) -> Vec<Value> {
+        self.lock().held.remove(conv_id).unwrap_or_default()
+    }
+
+    pub fn link_parent(&self, child: &str, parent: &str) {
+        self.lock().parents.insert(child.into(), parent.into());
+    }
+
+    pub fn parent_of(&self, conv_id: &str) -> Option<String> {
+        self.lock().parents.get(conv_id).cloned()
+    }
+
+    pub fn children_of(&self, conv_id: &str) -> Vec<String> {
+        let mut out: Vec<String> = self.lock().parents.iter().filter(|(_, p)| *p == conv_id).map(|(c, _)| c.clone()).collect();
+        out.sort();
+        out
+    }
+
+    /// `run_state`: the runs and parents, for a caller in another process.
+    pub fn snapshot(&self) -> Value {
+        let parents: serde_json::Map<String, Value> = self.lock().parents.iter().map(|(c, p)| (c.clone(), json!(p))).collect();
+        json!({"running": self.running(), "parents": parents})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn one_run_a_chat_and_stop_ends_it() {
+        let runs = Arc::new(Runs::default());
+        let started = runs.start("c", "r1", |cancel| async move { cancel.wait().await });
+        assert_eq!(started, Ok(()));
+        assert_eq!(runs.start("c", "r2", |_| async {}), Err(NotStarted::Busy));
+        assert!(runs.is_running("c") && runs.live_run_ids().contains("r1"));
+        assert!(!runs.wait_for_idle("c", Duration::from_millis(20)).await);
+        runs.queue_pending("c", "a");
+        runs.queue_pending("c", "b");
+        assert!(runs.cancel("c", false));
+        assert!(runs.wait_for_idle("c", Duration::from_secs(5)).await);
+        assert!(runs.live_run_ids().is_empty() && !runs.cancel("c", true));
+        assert_eq!(runs.take_pending("c"), (Some("a\n\nb".into()), vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_running_tool_and_held_sends() {
+        let runs = Arc::new(Runs::default());
+        runs.start("c", "r", |cancel| async move { cancel.wait().await }).unwrap();
+        runs.note_activity("c", "r", &json!({"type": "tool", "tool": {"id": "t", "name": "ping", "status": "pending"}}));
+        assert_eq!(runs.running_tool("c").unwrap()["name"], "ping");
+        assert!(runs.last_output_age_s("c").is_some());
+        runs.note_activity("c", "r", &json!({"type": "tool_done", "tool": {"id": "t", "name": "ping"}}));
+        assert!(runs.running_tool("c").is_none());
+        for n in 0..12 {
+            runs.hold_for_model("d", json!({"text": format!("m{n}")}));
+        }
+        assert_eq!(runs.hold_for_model("d", json!({"text": "m11"})), HELD_MAX);
+        assert_eq!(runs.release_held("d")[0]["text"], "m2");
+        runs.cancel("c", true);
+    }
+}
