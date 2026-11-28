@@ -1,6 +1,9 @@
 //! The panel methods R2 had left (`frontend/ui_web/panel_api*.py`, `remote_link/`, `lag/`),
 //! and the Verse editor's test routes.
 
+pub mod remote;
+pub mod remote_trust;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -9,17 +12,31 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::Value;
 
-use crate::api::{Api, Method};
+use crate::api::{Api, Method, Reach};
 use crate::verse_editor::agent_sync;
 
 /// This area's panel methods.
 pub fn methods() -> HashMap<&'static str, Method> {
-    HashMap::new()
+    macro_rules! table {
+        ($($module:ident :: $name:ident => $reach:ident,)*) => {
+            HashMap::from([$((stringify!($name), Method { run: |api, args| Box::pin($module::$name(api, args)), reach: Reach::$reach }),)*])
+        };
+    }
+    table! {
+        remote::remote_devices_list => Window,
+        remote::remote_device_remove => Window,
+        remote::remote_pair_decide => Window,
+    }
 }
 
-/// Parity test routes: `POST /__rs/agent_sync/{what}` (`agent_sync::probe`).
+/// Parity test routes: `POST /__rs/agent_sync/{what}` (`agent_sync::probe`) and
+/// `POST /__rs/remote_trust/{what}` (`remote::probe`).
 /// ponytail: `verse_editor` has no slot in `lib.rs`'s area list, so its route rides here.
 pub fn routes(api: Arc<Api>) -> Router {
     let sync = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(agent_sync::probe(&api, &what, &body).await) };
-    Router::new().route("/__rs/agent_sync/{what}", post(sync)).with_state(api)
+    let trust = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(remote::probe(&api, &what, &body).await) };
+    Router::new()
+        .route("/__rs/agent_sync/{what}", post(sync))
+        .route("/__rs/remote_trust/{what}", post(trust))
+        .with_state(api)
 }
