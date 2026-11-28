@@ -99,6 +99,17 @@ def test_an_agent_reads_the_same_text_of_a_terminal(rust_store) -> None:
         assert _probe(rust_store, "agent_output", text=text, tag=tag) == agent_command_output(text, tag), (text[:40], tag)
 
 
+def test_the_terminal_tools_refuse_and_hint_as_python_does(rust_store) -> None:
+    from backend.tools.panel.ducky_panel_terminal import early_return_hint, hides_output
+
+    for command in ("pytest -q | Select-Object -Last 15", "x | select -first 3", "x |tail -n 5", "x | HEAD", "x | Out-Null", "x | out-string",
+                    "x | more", "x | tee log", "git log --oneline", "x | tailwind", "", "echo a|head"):  # fmt: skip
+        assert _probe(rust_store, "hides_output", command=command) == hides_output(command), command
+    for result in ({"still_running": True, "session_id": "ab"}, {"waiting_for_approval": True}, {"ok": True},
+                   {"still_running": True, "read_with": "kept"}, {"still_running": 0, "session_id": "x"}):  # fmt: skip
+        assert _probe(rust_store, "early_return_hint", result=result) == early_return_hint(dict(result)), result
+
+
 _IGNORE = ("session_id", "tab_id", "ws_url", "request_id", "cwd", "created_at")
 
 

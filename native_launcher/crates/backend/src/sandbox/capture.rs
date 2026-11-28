@@ -68,6 +68,93 @@ pub fn png(picture: &Picture) -> Vec<u8> {
     out
 }
 
+/// `model_picture.MODEL_SIDE` / `MAX_BYTES`: what a tool sends the model.
+pub const MODEL_SIDE: u32 = 1280;
+pub const MODEL_MAX_BYTES: usize = 3_500_000;
+
+/// One of [`png`]'s own files read back (8-bit RGB, filter 0 rows); None for any other PNG.
+pub fn read_own_png(bytes: &[u8]) -> Option<Picture> {
+    use std::io::Read;
+    let mut at = 8;
+    let (mut width, mut height, mut data) = (0u32, 0u32, Vec::new());
+    if bytes.get(..8)? != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    while at + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().ok()?) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        let body = bytes.get(at + 8..at + 8 + len)?;
+        match kind {
+            b"IHDR" if body.len() == 13 && body[8..] == [8, 2, 0, 0, 0] => {
+                width = u32::from_be_bytes(body[0..4].try_into().ok()?);
+                height = u32::from_be_bytes(body[4..8].try_into().ok()?);
+            }
+            b"IHDR" => return None,
+            b"IDAT" => data.extend_from_slice(body),
+            _ => {}
+        }
+        at += 12 + len;
+    }
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(&data[..]).read_to_end(&mut raw).ok()?;
+    let row = width as usize * 3;
+    if width == 0 || raw.len() != (row + 1) * height as usize {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity(row * height as usize);
+    for line in raw.chunks(row + 1) {
+        if line[0] != 0 {
+            return None;
+        }
+        rgb.extend_from_slice(&line[1..]);
+    }
+    Some(Picture { width, height, rgb })
+}
+
+/// `picture` scaled down (area average) so its longer side is at most `side`.
+pub fn shrink(picture: &Picture, side: u32) -> Picture {
+    let longer = picture.width.max(picture.height);
+    if longer <= side || side == 0 {
+        return Picture { width: picture.width, height: picture.height, rgb: picture.rgb.clone() };
+    }
+    let scale = f64::from(longer) / f64::from(side);
+    let width = ((f64::from(picture.width) / scale).round() as u32).max(1);
+    let height = ((f64::from(picture.height) / scale).round() as u32).max(1);
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for y in 0..height {
+        let (y0, y1) = ((f64::from(y) * scale) as u32, (((f64::from(y + 1) * scale) as u32).min(picture.height)).max((f64::from(y) * scale) as u32 + 1));
+        for x in 0..width {
+            let (x0, x1) = ((f64::from(x) * scale) as u32, (((f64::from(x + 1) * scale) as u32).min(picture.width)).max((f64::from(x) * scale) as u32 + 1));
+            let mut sum = [0u64; 3];
+            let mut n = 0u64;
+            for sy in y0..y1.min(picture.height) {
+                for sx in x0..x1.min(picture.width) {
+                    let at = (sy as usize * picture.width as usize + sx as usize) * 3;
+                    for (c, total) in sum.iter_mut().enumerate() {
+                        *total += u64::from(picture.rgb[at + c]);
+                    }
+                    n += 1;
+                }
+            }
+            rgb.extend(sum.iter().map(|total| (total / n.max(1)) as u8));
+        }
+    }
+    Picture { width, height, rgb }
+}
+
+/// `model_picture`: an MCP image of a saved picture, scaled to [`MODEL_SIDE`] when it is
+/// bigger. None when it can't be read or is still over [`MODEL_MAX_BYTES`].
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+pub fn model_picture(path: &std::path::Path) -> Option<Value> {
+    use base64::Engine;
+    let raw = std::fs::read(path).ok()?;
+    let bytes = match read_own_png(&raw) {
+        Some(picture) if picture.width.max(picture.height) > MODEL_SIDE => png(&shrink(&picture, MODEL_SIDE)),
+        _ => raw,
+    };
+    (bytes.len() <= MODEL_MAX_BYTES).then(|| json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(&bytes), "mimeType": "image/png"}))
+}
+
 /// The chat's attachments folder (the one list's, where every chat lives now).
 fn attachments(api: &Api, conv_id: &str) -> PathBuf {
     api.repos.data_dir().join("chats").join("projects").join(crate::store::plans::ONE_LIST_PROJECT).join("conversations").join(conv_id).join("attachments")
@@ -328,6 +415,22 @@ mod tests {
         crc.update(&out[12..29]);
         assert_eq!(u32::from_be_bytes(out[29..33].try_into().unwrap()), crc.sum());
         assert!(out.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]));
+    }
+
+    #[test]
+    fn a_saved_picture_reads_back_and_shrinks_for_the_model() {
+        let rgb: Vec<u8> = (0..4 * 2).flat_map(|i| [i as u8 * 10, 0, 255]).collect();
+        let picture = super::Picture { width: 4, height: 2, rgb: rgb.clone() };
+        let back = super::read_own_png(&super::png(&picture)).expect("our own png");
+        assert_eq!((back.width, back.height, back.rgb), (4, 2, rgb));
+        let small = super::shrink(&picture, 2);
+        assert_eq!((small.width, small.height), (2, 1));
+        assert_eq!(&small.rgb[..3], &[25, 0, 255]);
+        assert!(super::read_own_png(b"not a png").is_none());
+        let big = super::Picture { width: 3000, height: 1500, rgb: vec![7; 3000 * 1500 * 3] };
+        let model = super::shrink(&big, super::MODEL_SIDE);
+        assert_eq!((model.width, model.height), (1280, 640));
+        assert!(model.rgb.iter().all(|&c| c == 7));
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub mod paths;
 pub mod policy;
 pub mod programs;
 pub mod runtimes;
+pub mod tools;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -914,6 +915,8 @@ pub fn probe(what: &str, body: &Value) -> Value {
         "folder_name" => json!(gitops::folder_name(&field("raw"), &field("fallback"))),
         "safe_name" => json!(fetch::safe_name(&field("raw"))),
         "took" => json!(took(body["secs"].as_f64().unwrap_or_default())),
+        "card" => tools::card(&field("what"), &field("detail")),
+        "card_answer" => json!(tools::card_answer(&body["answer"])),
         _ => json!({"error": format!("no probe {what}")}),
     }
 }

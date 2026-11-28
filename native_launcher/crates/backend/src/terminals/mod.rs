@@ -11,6 +11,7 @@ pub mod output;
 pub mod resource_guard;
 pub mod session;
 pub mod shells;
+pub mod tools;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -190,6 +191,8 @@ pub async fn probe(what: &str, body: &Value) -> Value {
         "heavy" => json!(resource_guard::is_heavy(&field("command"))),
         "plain" => json!(output::plain_terminal_text(&field("text"))),
         "agent_output" => json!(output::agent_command_output(&field("text"), &field("tag"))),
+        "hides_output" => json!(tools::hides_output(&field("command"))),
+        "early_return_hint" => tools::early_return_hint(body["result"].clone()),
         _ => json!({"error": format!("no probe {what}")}),
     }
 }

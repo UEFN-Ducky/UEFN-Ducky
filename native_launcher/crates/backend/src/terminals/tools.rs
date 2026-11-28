@@ -1,0 +1,191 @@
+//! The `ducky_terminal_*` agent tools (`backend/tools/panel/ducky_panel_terminal.py`): open,
+//! run, read, list and close the window's terminals, in this process's [`MANAGER`].
+//!
+//! ponytail: a workflow's own typed command (`typed_command_approved`) and the chat that
+//! started a workflow (`run_chat`) are Python's runner state; a Rust call never carries them,
+//! so only the chat's "Allow everything" skips the card here. A plugin release script
+//! (`release.py` / `release.sh`) checks Python's release lock: [`runs_here`] passes it on.
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
+use regex::Regex;
+use serde_json::{json, Value};
+
+use super::manager::MANAGER;
+use super::output::plain_terminal_text;
+use crate::api::Api;
+use crate::store::pyjson::{pystr, truthy};
+use crate::tools::core::{arg_bool, arg_int, arg_str, text, tool_json};
+use crate::tools::panel::permission::{allows_everything, Kv};
+use crate::tools::Run;
+
+/// Pipes that hold every line back until the command ends.
+static HIDING_PIPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\|\s*(?:select(?:-object)?\s+-(?:last|first)\b|tail\b|head\b|out-null\b|out-string\b|more\b)").expect("hiding pipe")
+});
+static RELEASE_SCRIPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)([^\s"'&|;]*?)[\\/]?\brelease\.(?:py|sh)\b"#).expect("release script"));
+
+/// The agent tools here, in `tools::table()`'s shape.
+pub fn tools() -> HashMap<&'static str, Run> {
+    HashMap::from([
+        ("ducky_terminal_open", (|args, who| Box::pin(ducky_terminal_open(args, who))) as Run),
+        ("ducky_terminal_run", |args, who| Box::pin(ducky_terminal_run(args, who))),
+        ("ducky_terminal_read_output", |args, who| Box::pin(ducky_terminal_read_output(args, who))),
+        ("ducky_terminal_list", |args, who| Box::pin(ducky_terminal_list(args, who))),
+        ("ducky_terminal_close", |args, who| Box::pin(ducky_terminal_close(args, who))),
+    ])
+}
+
+/// False for a call Python still answers: a plugin release script (its release lock).
+pub fn runs_here(name: &str, args: &Value) -> bool {
+    name != "ducky_terminal_run" || !RELEASE_SCRIPT.is_match(&arg_str(args, "command"))
+}
+
+/// Why `command` would keep its output from the person while it runs ('' when it doesn't).
+pub fn hides_output(command: &str) -> String {
+    match HIDING_PIPE.find(command) {
+        Some(m) => format!(
+            "Refused: `{}` hides the output until the command ends, and the person watches it live. Run the command without that pipe; for a long run use background=true and ducky_terminal_read_output.",
+            m.as_str().trim()
+        ),
+        None => String::new(),
+    }
+}
+
+/// A run that came back early keeps the manager's answer, plus the call that reads the rest.
+pub fn early_return_hint(mut result: Value) -> Value {
+    if result.is_object() && (result.get("still_running").is_some_and(truthy) || result.get("waiting_for_approval").is_some_and(truthy)) && result.get("read_with").is_none() {
+        let session = result.get("session_id").map(pystr).unwrap_or_default();
+        result["read_with"] = json!(format!("ducky_terminal_read_output(session_id=\"{session}\")"));
+    }
+    result
+}
+
+/// `_terminal_chat`: the call's own chat, else the one it named.
+fn chat(args: &Value, who: &Value) -> String {
+    let bound = who["conv_id"].as_str().map(str::trim).unwrap_or_default();
+    if bound.is_empty() {
+        arg_str(args, "conv_id").trim().to_string()
+    } else {
+        bound.to_string()
+    }
+}
+
+fn arg_f64(args: &Value, name: &str, default: f64) -> f64 {
+    match args.get(name) {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(default),
+        Some(Value::Bool(b)) => f64::from(u8::from(*b)),
+        _ => default,
+    }
+}
+
+fn reply(args: &Value, out: &Value) -> Value {
+    text(tool_json(out, arg_bool(args, "pretty")))
+}
+
+fn app() -> Result<&'static Arc<Api>, Value> {
+    crate::bridge::island_host::app().ok_or_else(|| json!({"ok": false, "error": "Ducky window terminal unavailable: this is not the app process"}))
+}
+
+/// The chat's own "Allow everything" (read in a blocking thread: the rows block on the store).
+pub async fn chat_allows_everything(conv: &str) -> bool {
+    if conv.is_empty() {
+        return false;
+    }
+    let (kv, conv) = (Kv::open().await, conv.to_string());
+    tokio::task::spawn_blocking(move || allows_everything(&kv, &conv)).await.unwrap_or(false)
+}
+
+async fn ducky_terminal_open(args: Value, who: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let shell = Some(arg_str(&args, "shell")).filter(|s| !s.is_empty()).unwrap_or_else(|| "bash".into());
+    let out = MANAGER.spawn(api, &shell, &arg_str(&args, "cwd"), &arg_str(&args, "title"), true, &chat(&args, &who), true, false, true, &[]).await;
+    reply(&args, &out)
+}
+
+async fn ducky_terminal_run(args: Value, who: Value) -> Value {
+    let session_id = arg_str(&args, "session_id").trim().to_string();
+    let command = arg_str(&args, "command");
+    let hidden = hides_output(&command);
+    if !hidden.is_empty() {
+        return reply(&args, &json!({"ok": false, "error": hidden, "session_id": session_id}));
+    }
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let chat = chat(&args, &who);
+    let auto = chat_allows_everything(&chat).await;
+    let background = arg_bool(&args, "background");
+    let wait = args.get("wait").is_none_or(|_| arg_bool(&args, "wait"));
+    let approval = arg_f64(&args, "approval_timeout_s", 120.0).clamp(5.0, 600.0);
+    let timeout = arg_f64(&args, "command_timeout_s", 300.0).clamp(5.0, 3600.0);
+    let mut out = MANAGER.run_agent_command(api, &session_id, &command, "ducky_terminal_run", &chat, background, wait, approval, timeout, auto).await;
+    if !auto && pystr(&out["error"]).contains("not approved") {
+        out["asked_in_chat"] = json!(if chat.is_empty() { "(no chat: the call carried no chat identity)".to_string() } else { chat.clone() });
+        out["chat_allows_everything"] = json!(false);
+    }
+    if background && !chat.is_empty() && out.get("ok").is_some_and(truthy) {
+        out["when_done"] = json!("Ducky messages this chat when it ends and starts you again: go on with other work or end the turn; no waiting loop.");
+    }
+    reply(&args, &early_return_hint(out))
+}
+
+async fn ducky_terminal_read_output(args: Value, _who: Value) -> Value {
+    let max_chars = if args.get("max_chars").is_some() { arg_int(&args, "max_chars").unwrap_or(8000) } else { 8000 };
+    let mut out = MANAGER.read_output(arg_str(&args, "session_id").trim(), max_chars.clamp(500, 32000));
+    if let Some(raw) = out.get("output").and_then(Value::as_str) {
+        out["output"] = json!(plain_terminal_text(raw));
+    }
+    reply(&args, &out)
+}
+
+async fn ducky_terminal_list(args: Value, _who: Value) -> Value {
+    reply(&args, &json!({"sessions": MANAGER.list()}))
+}
+
+async fn ducky_terminal_close(args: Value, _who: Value) -> Value {
+    let out = match app() {
+        Ok(api) => MANAGER.kill(api, arg_str(&args, "session_id").trim(), true),
+        Err(out) => out,
+    };
+    reply(&args, &out)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn every_terminal_tool_is_in_the_contract() {
+        for name in super::tools().keys() {
+            assert!(crate::tools::listing(name).is_some(), "{name} is not in tool_contract.json");
+        }
+    }
+
+    #[test]
+    fn pipes_that_hide_output_are_refused() {
+        assert!(super::hides_output("pytest -q | Select-Object -Last 15").contains("`| Select-Object -Last`"));
+        assert!(!super::hides_output("cargo test | tee log").contains("Refused"));
+        assert_eq!(super::hides_output("git log --oneline"), "");
+    }
+
+    #[test]
+    fn an_early_return_says_how_to_read_the_rest() {
+        let out = super::early_return_hint(json!({"still_running": true, "session_id": "ab"}));
+        assert_eq!(out["read_with"], "ducky_terminal_read_output(session_id=\"ab\")");
+        assert!(super::early_return_hint(json!({"ok": true})).get("read_with").is_none());
+    }
+
+    #[test]
+    fn a_release_script_goes_to_python() {
+        assert!(!super::runs_here("ducky_terminal_run", &json!({"command": "py scripts/release.py"})));
+        assert!(super::runs_here("ducky_terminal_run", &json!({"command": "git status"})));
+        assert!(super::runs_here("ducky_terminal_list", &json!({})));
+    }
+}

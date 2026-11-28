@@ -121,6 +121,30 @@ def test_download_names_and_run_times_are_pythons(rust_store) -> None:
         assert _probe(rust_store, "took", secs=secs) == service._took(secs), secs
 
 
+def test_the_allow_card_and_its_answers_are_pythons(rust_store, monkeypatch) -> None:
+    """The sandbox tools' Allow card: the question asked and what each answer means."""
+    import json
+
+    from backend.sandbox import policy
+    from backend.tools.panel import panel_ui, permission_prompt
+
+    monkeypatch.setattr(permission_prompt, "allows_sandbox", lambda conv: False)
+    monkeypatch.setattr(permission_prompt, "allow_sandbox", lambda conv: None)
+    for what, detail in (("Run a command", "echo hi"), ("Download https://x.org/a.zip", "x" * 2000), ("", "")):
+        asked: list[Any] = []
+        monkeypatch.setattr(panel_ui, "ducky_ask_user", lambda questions, title="": asked.append(questions) or "{}")
+        policy.ask_to_run("chat-1", what, detail)
+        assert _probe(rust_store, "card", what=what, detail=detail) == asked[0], what
+    answers = (
+        {"ok": True, "answers": {"sandbox_run": {"selected": ["sandbox"]}}}, {"ok": True, "answers": {"sandbox_run": {"selected": ["once"]}}},
+        {"ok": True, "answers": {"sandbox_run": {"selected": ["deny"]}}}, {"ok": True, "answers": {}}, {"ok": False, "error": "Stopped by the person."},
+        {"ok": True, "answers": {"sandbox_run": {"selected": ["once", "sandbox"]}}}, [],
+    )  # fmt: skip
+    for answer in answers:
+        monkeypatch.setattr(panel_ui, "ducky_ask_user", lambda questions, title="", answer=answer: json.dumps(answer))
+        assert _probe(rust_store, "card_answer", answer=answer) == policy.ask_to_run("chat-1", "Run a command", "echo"), answer
+
+
 def test_fetch_clone_setup_and_mcp_refuse_the_same(rust_store, python) -> None:
     """Every case is refused before anything downloads, clones or starts."""
     seen = []
