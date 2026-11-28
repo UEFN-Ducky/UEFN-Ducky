@@ -15,6 +15,7 @@ pub mod lanes;
 pub mod paths;
 pub mod project_ops;
 pub mod tick_gate;
+pub mod tool_record;
 pub mod tools;
 pub mod verse_templates;
 pub mod watch;
@@ -140,6 +141,11 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
             None => json!({"ok": false, "error": "no such tool"}),
         },
         "diff" => json!(diff::line_delta_async(text(body, "before"), text(body, "after")).await),
+        // `tool_record`: `{name, args, text, run_id, program}` answers `{command, params, sidecar}` or null.
+        "tool_record" => match tool_record::plan(&text(body, "name"), &body["args"], &text(body, "text"), &text(body, "run_id"), &text(body, "program")) {
+            Some((command, params, sidecar)) => json!({"command": command, "params": params, "sidecar": sidecar}),
+            None => Value::Null,
+        },
         _ => json!({"ok": false, "error": format!("no probe {what}")}),
     }
 }
