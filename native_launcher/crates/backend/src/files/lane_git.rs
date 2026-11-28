@@ -27,7 +27,7 @@ async fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
 
 /// `_toplevel`: the repo holding `path` (its nearest existing folder).
 #[allow(clippy::disallowed_methods)] // one stat per lane base
-async fn toplevel(mut path: PathBuf) -> Option<String> {
+pub(super) async fn toplevel(mut path: PathBuf) -> Option<String> {
     while !path.is_dir() {
         path = path.parent()?.to_path_buf();
     }
@@ -38,7 +38,7 @@ async fn toplevel(mut path: PathBuf) -> Option<String> {
 
 /// `_bases`: the open project for relative globs, the literal prefix of full ones (a glob
 /// whose project left the list covers nothing).
-fn bases(env: &Env, lane: &[String]) -> Vec<PathBuf> {
+pub(super) fn bases(env: &Env, lane: &[String]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for glob in lane {
         let base = if lanes::is_abs(glob) {
@@ -72,12 +72,12 @@ pub fn shown(env: &Env, full: &str) -> String {
     }
 }
 
-fn covers(env: &Env, lane: &[String], full: &str) -> bool {
+pub(super) fn covers(env: &Env, lane: &[String], full: &str) -> bool {
     lanes::in_lane(env, lane, &shown(env, full), "", "")
 }
 
 /// `_repo_files`: full paths in the lane that the first git command that works lists, per repo.
-async fn repo_files(env: &Env, lane: &[String], commands: &[&[&str]], parse_status: bool) -> Vec<String> {
+pub(super) async fn repo_files(env: &Env, lane: &[String], commands: &[&[&str]], parse_status: bool) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     for top in tops(env, lane).await {
         let mut out = None;

@@ -14,6 +14,7 @@ pub mod lane_git;
 pub mod lanes;
 pub mod paths;
 pub mod project_ops;
+pub mod tick_gate;
 pub mod tools;
 pub mod verse_templates;
 pub mod watch;
@@ -106,6 +107,15 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
             let lane: Vec<String> = body["lane"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
             let since = body["since"].as_f64().unwrap_or(0.0);
             json!({"dirty": lane_git::lane_dirty_files(&env, &lane).await, "commits": lane_git::lane_commits(&env, &lane, since).await})
+        }
+        "tick_gate" => {
+            let roots: Vec<String> = body["roots"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+            let lane: Option<Vec<String>> = body["lane"].as_array().map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect());
+            match tick_gate::check_tick(&lanes::Env::new(roots, ""), lane.as_deref()).await {
+                tick_gate::Tick::Pass => json!({"tick": null}),
+                tick_gate::Tick::Refuse(why) => json!({"tick": why}),
+                tick_gate::Tick::Python => json!({"tick": "python"}),
+            }
         }
         "tool" => match tools::tools().get(body["name"].as_str().unwrap_or_default()) {
             Some(run) => run(body["args"].clone(), body["identity"].clone()).await,
