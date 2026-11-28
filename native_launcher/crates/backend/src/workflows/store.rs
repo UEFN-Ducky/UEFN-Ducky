@@ -1,0 +1,831 @@
+//! Saved workflows (`backend/automations/store.py`, `owned.py`, `versions.py`), database
+//! mode: each workflow is one sealed doc of the host data service under the reserved
+//! plugin id `ducky.automations`, the owner's folder list one more doc (`_folders`); the
+//! run log, last run and "Run on this PC" are per-PC rows (`store::workflows`), saved
+//! versions are `workflow_versions` rows (`store::automations`).
+//!
+//! The doc is stored exactly as Python stores it (`_DOC_FIELDS`, canonical JSON), so a
+//! workflow saved by either backend opens in the other with every node and wire.
+//! ponytail: Local only. An account that keeps a shared space's copy, or a PC whose old
+//! `automations` table is not claimed yet, is refused here ([`SPACES`], [`LEGACY`]): the
+//! spaces provider and the claim stay in the Python backend until they move.
+//! ponytail: `DUCKY_STORE_BACKEND=files` (the old JSON folder) is not read here.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::ser::{Formatter, Serializer};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+use super::catalog::{plugins, trigger_types};
+use super::graph::{folder_of, keep_runs, moved_path, normalize_folder, normalize_graph, signature_of, sort_folders, stripped, text, trigger_of};
+use crate::api::settings::failed;
+use crate::api::{uuid4, Api};
+use crate::store::account::{self, LOCAL as SIGNED_OUT, LOCKED};
+use crate::store::pyjson::{dumps, float, float_repr, sorted, truthy};
+use crate::store::{automations, now, plugin_data, seal, workflows as runtime, Store};
+
+type Doc = Map<String, Value>;
+type Fields = Map<String, Value>;
+
+pub const DOC_PLUGIN: &str = "ducky.automations";
+pub const LOCAL: &str = "local";
+const PERSONAL: &str = "personal";
+pub const FOLDERS_KEY: &str = "_folders";
+const FOLDERS_MAX: usize = 2000;
+const DOC_MAX_BYTES: usize = 1024 * 1024;
+const DOC_FIELDS: [&str; 8] = ["id", "name", "description", "enabled", "folder", "graph", "updated", "created_by"];
+pub const CODE_TYPE: &str = "code.js";
+const LOCKED_REASON: &str = "Waiting for your account's data key. Read-only until you're back online.";
+const STALE: &str = "This workflow was changed somewhere else (an agent or another window) after this copy was opened, so this change was not saved over it.";
+const BAD_ID: &str = "Workflow ids use lowercase letters, digits, '.', '_' and '-'.";
+pub const NOT_FOUND: &str = "workflow not found";
+pub const SPACES: &str = "Shared workflow spaces are still answered by the Python backend.";
+pub const LEGACY: &str = "Older workflows on this PC are still being moved into this account.";
+/// ponytail: Custom code nodes are checked by `code_check` (R6.2); until it is here, a save
+/// or copy holding one is refused rather than stored unchecked.
+pub const CODE_PENDING: &str = "Custom code nodes are saved by the Python backend for now.";
+
+/// One save at a time (`_SAVE_LOCK`): a read-merge-write never interleaves with another.
+pub(super) static SAVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// --------------------------------------------------------------------------- ids
+
+/// `scopes.valid_doc_key`: `[a-z0-9._-]{1,128}`, no leading dot, never `..`.
+pub fn valid_doc_key(key: &str) -> bool {
+    (1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)) && !key.starts_with('.') && !key.contains("..")
+}
+
+fn valid_space_id(space: &str) -> bool {
+    (1..=64).contains(&space.len()) && space.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) && space != PERSONAL && space != SIGNED_OUT
+}
+
+/// `json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)`: the
+/// bytes a doc is hashed and stored as (`scopes.encode_doc`).
+pub fn encode_doc(value: &Value) -> Vec<u8> {
+    struct Canonical;
+    impl Formatter for Canonical {
+        fn write_f64<W: ?Sized + std::io::Write>(&mut self, w: &mut W, value: f64) -> std::io::Result<()> {
+            w.write_all(float_repr(value).as_bytes())
+        }
+    }
+    let mut out = Vec::new();
+    let _ = serde::Serialize::serialize(&sorted(value), &mut Serializer::with_formatter(&mut out, Canonical));
+    out
+}
+
+fn sha256_hex(raw: &[u8]) -> String {
+    Sha256::digest(raw).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// --------------------------------------------------------------------------- owner
+
+/// The account's Local scope: who it is, and the secret its docs are sealed with (None
+/// while its data key is not on this PC: nothing opens, nothing is written).
+pub struct Scope {
+    pub account: String,
+    entropy: Option<Vec<u8>>,
+}
+
+impl Scope {
+    fn item(&self, key: &str) -> plugin_data::Item {
+        plugin_data::Item { account: self.account.clone(), scope: PERSONAL.into(), plugin: DOC_PLUGIN.into(), kind: "doc".into(), key: key.into() }
+    }
+
+    /// `owner_view(personal_scope)`.
+    pub fn owner(&self) -> Value {
+        let locked = self.entropy.is_none();
+        json!({"id": LOCAL, "kind": LOCAL, "label": "Local", "state": if locked { "locked" } else { "ok" }, "readOnly": locked, "reason": if locked { LOCKED_REASON } else { "" }})
+    }
+
+    /// `writable`: refused while the account's data key is not here.
+    fn writable(&self) -> Result<&[u8], String> {
+        self.entropy.as_deref().ok_or_else(|| LOCKED_REASON.to_string())
+    }
+
+    fn seal(&self, value: &str) -> Result<String, String> {
+        seal::seal_text(value, self.writable()?).map_err(failed)
+    }
+
+    /// A sealed JSON value of this account (None: locked, or not one of its own).
+    fn open(&self, stored: &str) -> Option<Value> {
+        serde_json::from_str(&seal::open_text(stored, self.entropy.as_deref()?).ok()?).ok()
+    }
+}
+
+pub async fn store(api: &Api) -> Result<&Store, String> {
+    api.repos.store().await.map_err(failed)
+}
+
+/// The account signed in now and its Local scope (`owned.account()` + `personal_scope`).
+pub async fn scope(api: &Api) -> Result<Scope, String> {
+    let s = store(api).await?;
+    let scope = match account::entropy(s, api.repos.data_dir()).await {
+        Ok((who, entropy)) => Scope { account: who.id, entropy: Some(entropy) },
+        Err(err) if err.0 == LOCKED => Scope { account: account::current(s).await.map_err(failed)?.id, entropy: None },
+        Err(err) => return Err(err.0),
+    };
+    if scope.account != SIGNED_OUT && runtime::synced_spaces(s, scope.account.clone()).await.map_err(failed)?.iter().any(|space| valid_space_id(space)) {
+        return Err(SPACES.into());
+    }
+    if automations::has_legacy(s).await.map_err(failed)? {
+        return Err(LEGACY.into());
+    }
+    Ok(scope)
+}
+
+/// `scope_for`: Local is the only owner here (`local`, or `personal`).
+pub(super) fn scope_for(owner: &str) -> Result<(), String> {
+    let key = if owner.is_empty() { LOCAL.to_string() } else { owner.trim().to_string() };
+    if key == LOCAL || key == PERSONAL { Ok(()) } else { Err(format!("unknown workflow owner: {key}")) }
+}
+
+pub fn owner_key(wf: &Value) -> String {
+    Some(text(wf.get("owner").and_then(|o| o.get("id")))).filter(|k| !k.is_empty()).unwrap_or_else(|| LOCAL.into())
+}
+
+pub(super) fn owner_arg(owner: &str) -> String {
+    Some(owner.trim().to_string()).filter(|o| !o.is_empty()).unwrap_or_else(|| LOCAL.into())
+}
+
+pub fn announce(api: &Api) {
+    api.publish(vec![json!({"type": "graphs_changed"})]);
+}
+
+// --------------------------------------------------------------------------- docs
+
+fn doc_of(row: Option<Doc>, scope: &Scope) -> Option<Doc> {
+    let row = row?;
+    if row.get("deleted").is_some_and(truthy) {
+        return None;
+    }
+    let mut doc = scope.open(row.get("value")?.as_str()?)?.as_object()?.clone();
+    doc.insert("id".into(), row.get("key")?.clone());
+    Some(doc)
+}
+
+async fn docs(s: &Store, scope: &Scope) -> Result<Vec<Doc>, String> {
+    let rows = plugin_data::rows(s, scope.item(""), true).await.map_err(failed)?;
+    Ok(rows.into_iter().filter(|r| r.get("key").and_then(Value::as_str) != Some(FOLDERS_KEY)).filter_map(|r| doc_of(Some(r), scope)).collect())
+}
+
+/// `owned.find`: this account's copy of a workflow.
+async fn find(s: &Store, scope: &Scope, workflow_id: &str) -> Result<Option<Doc>, String> {
+    let wid = workflow_id.trim();
+    if !valid_doc_key(wid) || wid == FOLDERS_KEY {
+        return Ok(None);
+    }
+    Ok(doc_of(plugin_data::get(s, scope.item(wid)).await.map_err(failed)?, scope))
+}
+
+/// `_body`: the synced part of a workflow (`created_by` only when set).
+fn body(doc: &Doc) -> Value {
+    let mut out = Doc::new();
+    for key in DOC_FIELDS {
+        if key != "created_by" || doc.get(key).is_some_and(truthy) {
+            out.insert(key.into(), doc.get(key).cloned().unwrap_or(Value::Null));
+        }
+    }
+    Value::Object(out)
+}
+
+/// `versions.snapshot` (+ its note).
+fn snapshot(doc: &Doc) -> Value {
+    let mut out: Doc = ["id", "name", "description", "enabled", "folder", "graph", "updated"].iter().map(|k| (k.to_string(), doc.get(*k).cloned().unwrap_or(Value::Null))).collect();
+    if doc.get("note").is_some_and(truthy) {
+        out.insert("note".into(), doc["note"].clone());
+    }
+    Value::Object(out)
+}
+
+/// `owned.write`: the doc's synced part, and the saved copies in `versions`, in one write.
+async fn write(s: &Store, scope: &Scope, doc: &Doc, versions: &[&Doc]) -> Result<(), String> {
+    let raw = encode_doc(&body(doc));
+    if raw.len() > DOC_MAX_BYTES {
+        return Err("This workflow is over 1 MB. Split it into smaller workflows.".into());
+    }
+    let wid = text(doc.get("id"));
+    put_doc(s, scope, &wid, raw, versions.iter().map(|v| (float(v.get("updated").unwrap_or(&Value::Null)).unwrap_or(0.0), dumps(&snapshot(v)))).collect()).await
+}
+
+async fn put_doc(s: &Store, scope: &Scope, key: &str, raw: Vec<u8>, versions: Vec<(f64, String)>) -> Result<(), String> {
+    let sha = sha256_hex(&raw);
+    let item = scope.item(key);
+    let old = plugin_data::get(s, item.clone()).await.map_err(failed)?;
+    let unchanged = old.is_some_and(|o| !o.get("deleted").is_some_and(truthy) && o.get("sha256").and_then(Value::as_str) == Some(sha.as_str()));
+    let plain = String::from_utf8(raw).map_err(|e| e.to_string())?;
+    let sealed = if unchanged { None } else { Some(scope.seal(&plain)?) };
+    let snaps: Vec<(f64, String)> = versions.into_iter().map(|(at, snap)| Ok((at, scope.seal(&snap)?))).collect::<Result<_, String>>()?;
+    let (wid, size) = (key.to_string(), plain.len() as i64);
+    s.writer
+        .write("workflows::write", move |conn| {
+            for (at, snap) in &snaps {
+                automations::archive_in(conn, &wid, *at, snap)?;
+            }
+            match sealed {
+                Some(value) => plugin_data::upsert_in(conn, &item, &plugin_data::Write { value: Some(value), size, sha256: sha, ..Default::default() }),
+                None => Ok(()),
+            }
+        })
+        .await
+        .map_err(failed)
+}
+
+async fn state(s: &Store, scope: &Scope, workflow_id: &str) -> Result<Value, String> {
+    let row = runtime::runtime_get(s, scope.account.clone(), workflow_id.into()).await.map_err(failed)?;
+    Ok(json!({"last_run": row["last_run"], "run_here": row["run_here"]}))
+}
+
+async fn runs(s: &Store, scope: &Scope, workflow_id: &str) -> Result<Vec<Value>, String> {
+    let row = runtime::runtime_get(s, scope.account.clone(), workflow_id.into()).await.map_err(failed)?;
+    let stored = text(row.get("runs"));
+    Ok(if stored.is_empty() { Vec::new() } else { scope.open(&stored).and_then(|v| v.as_array().cloned()).unwrap_or_default() })
+}
+
+async fn put_runtime(s: &Store, scope: &Scope, workflow_id: &str, fields: Value) -> Result<(), String> {
+    let fields = fields.as_object().cloned().unwrap_or_default();
+    runtime::runtime_put(s, scope.account.clone(), workflow_id.into(), fields).await.map_err(failed)
+}
+
+// --------------------------------------------------------------------------- views
+
+/// `_view`: a workflow as the editor reads it.
+pub fn view(doc: &Doc, owner: &Value, state: &Value, runs: Vec<Value>) -> Value {
+    let mut out = json!({
+        "id": text(doc.get("id")),
+        "name": text(doc.get("name")),
+        "description": text(doc.get("description")),
+        "enabled": !matches!(doc.get("enabled"), Some(enabled) if !truthy(enabled)),
+        "folder": normalize_folder(doc.get("folder")),
+        "graph": normalize_graph(doc.get("graph").unwrap_or(&Value::Null)),
+        "updated": float(doc.get("updated").unwrap_or(&Value::Null)).unwrap_or(0.0),
+        "keep_runs": keep_runs(Some(&Value::Object(doc.clone()))),
+        "runs": runs,
+        "last_run": float(&state["last_run"]).unwrap_or(0.0),
+        "run_here": truthy(&state["run_here"]),
+        "owner": owner,
+    });
+    if let Some(made) = doc.get("created_by").filter(|c| c.is_object()) {
+        out["created_by"] = made.clone();
+    }
+    out
+}
+
+/// `_summary`: one row of the list.
+pub fn summary(wf: &Value, triggers: &HashSet<String>) -> Value {
+    let nodes = wf["graph"]["nodes"].as_array().cloned().unwrap_or_default();
+    json!({
+        "id": wf["id"],
+        "name": text(wf.get("name")),
+        "description": text(wf.get("description")),
+        "enabled": truthy(&wf["enabled"]),
+        "folder": normalize_folder(wf.get("folder")),
+        "updated": float(&wf["updated"]).unwrap_or(0.0),
+        "last_run": float(&wf["last_run"]).unwrap_or(0.0),
+        "node_count": nodes.len(),
+        "owner": wf["owner"],
+        "run_here": truthy(&wf["run_here"]),
+        "trigger": trigger_of(&nodes, triggers),
+        "signature": signature_of(&nodes),
+    })
+}
+
+/// `all_workflows`: every workflow of the account (no run logs), newest first.
+pub async fn all_workflows(api: &Api) -> Result<Vec<Value>, String> {
+    let (s, scope) = (store(api).await?, scope(api).await?);
+    let owner = scope.owner();
+    let mut out = Vec::new();
+    for doc in docs(s, &scope).await? {
+        out.push(view(&doc, &owner, &state(s, &scope, &text(doc.get("id"))).await?, Vec::new()));
+    }
+    out.sort_by(|a, b| {
+        let (ua, ub) = (a["updated"].as_f64().unwrap_or(0.0), b["updated"].as_f64().unwrap_or(0.0));
+        ub.total_cmp(&ua).then_with(|| text(a.get("name")).cmp(&text(b.get("name"))))
+    });
+    Ok(out)
+}
+
+/// `get_workflow`: one workflow with its run log, None when this account has none by that id.
+pub async fn get_workflow(api: &Api, workflow_id: &str) -> Result<Option<Value>, String> {
+    let wid = workflow_id.trim();
+    if wid.is_empty() {
+        return Ok(None);
+    }
+    let (s, scope) = (store(api).await?, scope(api).await?);
+    let Some(doc) = find(s, &scope, wid).await? else { return Ok(None) };
+    Ok(Some(view(&doc, &scope.owner(), &state(s, &scope, wid).await?, runs(s, &scope, wid).await?)))
+}
+
+// --------------------------------------------------------------------------- saving
+
+/// `_with_code`: a graph without Custom code nodes is stored as it is.
+fn with_code(graph: Value) -> Result<Value, String> {
+    let code = graph["nodes"].as_array().is_some_and(|nodes| nodes.iter().any(|n| n["type"] == CODE_TYPE));
+    if code { Err(CODE_PENDING.into()) } else { Ok(graph) }
+}
+
+/// `_merge`: the fields a save sends, over the stored copy.
+fn merge(out: &mut Doc, doc: &Doc) -> Result<(), String> {
+    if doc.contains_key("name") {
+        let name = stripped(doc.get("name"));
+        if !name.is_empty() {
+            out.insert("name".into(), json!(name));
+        }
+    }
+    if doc.contains_key("description") {
+        out.insert("description".into(), json!(text(doc.get("description"))));
+    }
+    if doc.contains_key("enabled") {
+        out.insert("enabled".into(), json!(truthy(&doc["enabled"])));
+    }
+    if doc.contains_key("folder") {
+        out.insert("folder".into(), json!(normalize_folder(doc.get("folder"))));
+    }
+    if doc.contains_key("keep_runs") {
+        out.insert("keep_runs".into(), json!(keep_runs(Some(&Value::Object(doc.clone())))));
+    }
+    if let Some(made) = doc.get("created_by").and_then(Value::as_object) {
+        if !out.get("created_by").is_some_and(truthy) {
+            out.insert("created_by".into(), json!({"conv_id": text(made.get("conv_id")), "name": text(made.get("name"))}));
+        }
+    }
+    if doc.contains_key("graph") {
+        out.insert("graph".into(), with_code(normalize_graph(&doc["graph"]))?);
+    }
+    Ok(())
+}
+
+/// `empty_workflow`.
+fn empty_workflow(name: &str) -> Doc {
+    let name = Some(name.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Untitled".into());
+    let out = json!({"id": uuid4(), "name": name, "description": "", "enabled": true, "folder": "", "graph": {"nodes": [], "edges": []}, "updated": now()});
+    out.as_object().cloned().unwrap_or_default()
+}
+
+/// `_db_save`: create or update, in the doc's owner (a new one in `owner`).
+pub(super) async fn db_save(api: &Api, doc: &Doc, owner: &str, archive: bool) -> Result<Value, String> {
+    let (s, scope) = (store(api).await?, scope(api).await?);
+    let wid = stripped(doc.get("id"));
+    let existing = if wid.is_empty() { None } else { find(s, &scope, &wid).await? };
+    if existing.is_none() {
+        scope_for(owner)?;
+        if !wid.is_empty() && (!valid_doc_key(&wid) || wid == FOLDERS_KEY) {
+            return Err(BAD_ID.into());
+        }
+    }
+    scope.writable()?;
+    let mut out = existing.clone().unwrap_or_else(|| empty_workflow(&Some(text(doc.get("name"))).filter(|n| !n.is_empty()).unwrap_or_else(|| "Untitled".into())));
+    if !wid.is_empty() {
+        out.insert("id".into(), json!(wid));
+    }
+    merge(&mut out, doc)?;
+    if archive {
+        let before = existing.as_ref().and_then(|e| float(e.get("updated").unwrap_or(&Value::Null))).unwrap_or(0.0);
+        out.insert("updated".into(), json!(now().max(before + 1e-6)));
+    }
+    let wid = text(out.get("id"));
+    let mut first = None;
+    if let Some(e) = existing.as_ref().filter(|_| archive) {
+        if !automations::has_versions(s, wid.clone()).await.map_err(failed)? {
+            first = Some(e);
+        }
+    }
+    let versions: Vec<&Doc> = if archive { first.into_iter().chain([&out]).collect() } else { Vec::new() };
+    write(s, &scope, &out, &versions).await?;
+    Ok(view(&out, &scope.owner(), &state(s, &scope, &wid).await?, runs(s, &scope, &wid).await?))
+}
+
+/// `save_workflow`, as the panel calls it: `doc` and any other field sent beside it.
+pub async fn save_workflow(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let mut payload = args.get("doc").and_then(Value::as_object).cloned().unwrap_or_default();
+    for (key, value) in &args {
+        if key != "doc" && key != "owner" {
+            payload.insert(key.clone(), value.clone());
+        }
+    }
+    let owner = text(args.get("owner"));
+    let base = payload.remove("base_updated");
+    let saved = {
+        let _one = SAVE.lock().await;
+        let wid = stripped(payload.get("id"));
+        if let Some(base) = base.filter(|b| !b.is_null() && b != "") {
+            if !wid.is_empty() {
+                let Some(base) = float(&base) else { return refused(format!("could not convert string to float: {}", crate::store::pyjson::repr(&base))) };
+                let current = match get_workflow(&api, &wid).await {
+                    Ok(current) => current,
+                    Err(why) => return refused(why),
+                };
+                if let Some(current) = current {
+                    if float(&current["updated"]).unwrap_or(0.0) > base {
+                        return Ok(json!({"ok": false, "conflict": true, "error": STALE, "workflow": current}));
+                    }
+                }
+            }
+        }
+        match db_save(&api, &payload, &owner, true).await {
+            Ok(saved) => saved,
+            Err(why) => return refused(why),
+        }
+    };
+    announce(&api);
+    Ok(json!({"ok": true, "workflow": saved}))
+}
+
+pub fn refused(why: String) -> Result<Value, String> {
+    Ok(json!({"ok": false, "error": if why.is_empty() { "Not allowed".into() } else { why }}))
+}
+
+fn found(wf: Option<Value>) -> Value {
+    match wf {
+        Some(wf) => json!({"ok": true, "workflow": wf}),
+        None => json!({"ok": false, "error": NOT_FOUND}),
+    }
+}
+
+pub async fn list_workflows(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    let triggers = trigger_types(&plugins(&api).await);
+    let rows = match all_workflows(&api).await {
+        Ok(rows) => rows,
+        Err(why) => return refused(why),
+    };
+    Ok(json!({"ok": true, "workflows": rows.iter().map(|wf| summary(wf, &triggers)).collect::<Vec<_>>()}))
+}
+
+/// ponytail: Python also gives every picked file and run output a fresh media link
+/// (`media.refresh_links`); that link server moves with the media port (R6.2).
+pub async fn get_workflow_call(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    match get_workflow(&api, &text(args.get("workflow_id"))).await {
+        Ok(wf) => Ok(found(wf)),
+        Err(why) => refused(why),
+    }
+}
+
+pub async fn delete_workflow(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let wid = stripped(args.get("workflow_id"));
+    if wid.is_empty() {
+        return Ok(json!({"ok": false, "error": NOT_FOUND}));
+    }
+    let outcome = async {
+        let (s, scope) = (store(&api).await?, scope(&api).await?);
+        let Some(_) = find(s, &scope, &wid).await? else { return Ok(false) };
+        scope.writable()?;
+        let old = plugin_data::get(s, scope.item(&wid)).await.map_err(failed)?;
+        let ok = old.is_some_and(|o| !o.get("deleted").is_some_and(truthy));
+        if ok {
+            plugin_data::remove(s, scope.item(&wid), false, None, String::new()).await.map_err(failed)?;
+        }
+        runtime::runtime_delete(s, scope.account.clone(), vec![wid.clone()]).await.map_err(failed)?;
+        Ok::<bool, String>(ok)
+    }
+    .await;
+    match outcome {
+        // ponytail: Python also forgets the workflow's Custom code approvals; they move with R6.2.
+        Ok(true) => {
+            announce(&api);
+            Ok(json!({"ok": true}))
+        }
+        Ok(false) => Ok(json!({"ok": false, "error": NOT_FOUND})),
+        Err(why) => refused(why),
+    }
+}
+
+/// `bundles._discard`: undo one workflow an unfinished import wrote.
+pub(super) async fn discard(api: &Api, workflow_id: &str) {
+    if let (Ok(s), Ok(scope)) = (store(api).await, scope(api).await) {
+        let _ = plugin_data::remove(s, scope.item(workflow_id), false, None, String::new()).await;
+    }
+}
+
+/// `copy_workflow`: a copy (new id) or a move (same id) into Local.
+pub async fn copy_workflow(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let (wid, owner, moving) = (text(args.get("workflow_id")), text(args.get("owner")), args.get("move").is_some_and(truthy));
+    let outcome = async {
+        let _one = SAVE.lock().await;
+        let (s, scope) = (store(&api).await?, scope(&api).await?);
+        let Some(doc) = find(s, &scope, &wid).await? else { return Ok(None) };
+        scope_for(&owner)?;
+        scope.writable()?;
+        if moving {
+            return Ok(Some(get_workflow(&api, &wid).await?.unwrap_or_else(|| json!({}))));
+        }
+        with_code(doc.get("graph").cloned().unwrap_or(Value::Null))?;
+        let mut out = doc.clone();
+        out.insert("id".into(), json!(uuid4()));
+        out.insert("updated".into(), json!(now()));
+        write(s, &scope, &out, &[&out]).await?;
+        Ok(Some(get_workflow(&api, &text(out.get("id"))).await?.unwrap_or_else(|| json!({}))))
+    }
+    .await;
+    match outcome {
+        Ok(Some(wf)) => {
+            announce(&api);
+            Ok(json!({"ok": true, "workflow": wf}))
+        }
+        Ok(None) => Ok(json!({"ok": false, "error": NOT_FOUND})),
+        Err(why) => refused(why),
+    }
+}
+
+// --------------------------------------------------------------------------- folders
+
+pub(super) async fn listed_folders(api: &Api, owner: &str) -> Result<Vec<String>, String> {
+    if scope_for(owner).is_err() {
+        return Ok(Vec::new());
+    }
+    let (s, scope) = (store(api).await?, scope(api).await?);
+    let doc = doc_of(plugin_data::get(s, scope.item(FOLDERS_KEY)).await.map_err(failed)?, &scope).unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for path in doc.get("folders").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        let path = folder_of(path);
+        if !path.is_empty() && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+/// `_put_folders`: store the owner's folder list; false when it already was that.
+pub(super) async fn put_folders(api: &Api, owner: &str, paths: Vec<String>) -> Result<bool, String> {
+    let mut clean: Vec<String> = Vec::new();
+    for path in paths.iter().map(|p| folder_of(p)) {
+        if !path.is_empty() && !clean.contains(&path) {
+            clean.push(path);
+        }
+    }
+    if clean == listed_folders(api, owner).await? {
+        return Ok(false);
+    }
+    scope_for(owner)?;
+    let (s, scope) = (store(api).await?, scope(api).await?);
+    scope.writable()?;
+    clean.truncate(FOLDERS_MAX);
+    let raw = encode_doc(&json!({"folders": clean}));
+    if raw.len() > DOC_MAX_BYTES {
+        return Err("The folder list is over 1 MB. Use fewer or shorter folder names.".into());
+    }
+    put_doc(s, &scope, FOLDERS_KEY, raw, Vec::new()).await?;
+    Ok(true)
+}
+
+pub(super) async fn remember_folders(api: &Api, owner: &str, paths: &[String]) -> Result<bool, String> {
+    let listed = listed_folders(api, owner).await?;
+    let new: Vec<String> = paths.iter().map(|p| folder_of(p)).filter(|p| !p.is_empty() && !listed.contains(p)).collect();
+    if new.is_empty() {
+        return Ok(false);
+    }
+    put_folders(api, owner, listed.into_iter().chain(new).collect()).await
+}
+
+/// `folders_of`: the folder list and every folder a workflow is filed in, with the
+/// folders around them, sorted.
+pub async fn folders_of(api: &Api, owner: &str, rows: &[Value]) -> Result<Vec<String>, String> {
+    let key = owner_arg(owner);
+    let mut paths: HashSet<String> = listed_folders(api, &key).await?.into_iter().collect();
+    paths.extend(rows.iter().filter(|wf| owner_key(wf) == key).map(|wf| normalize_folder(wf.get("folder"))));
+    let mut out: HashSet<String> = HashSet::new();
+    for path in paths.iter().filter(|p| !p.is_empty()) {
+        let parts: Vec<&str> = path.split('/').collect();
+        out.extend((1..=parts.len()).map(|i| parts[..i].join("/")));
+    }
+    let mut out: Vec<String> = out.into_iter().collect();
+    sort_folders(&mut out);
+    Ok(out)
+}
+
+pub async fn add_workflow_folder(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let outcome = async {
+        let clean = normalize_folder(args.get("path"));
+        if clean.is_empty() {
+            return Err("Name the folder".to_string());
+        }
+        let key = owner_arg(&text(args.get("owner")));
+        let changed = {
+            let _one = SAVE.lock().await;
+            remember_folders(&api, &key, &[clean]).await?
+        };
+        if changed {
+            announce(&api);
+        }
+        folders_of(&api, &key, &all_workflows(&api).await?).await
+    }
+    .await;
+    match outcome {
+        Ok(folders) => Ok(json!({"ok": true, "folders": folders})),
+        Err(why) => refused(why),
+    }
+}
+
+/// `set_folder`: file one workflow in a folder of its owner (no saved version).
+pub async fn set_workflow_folder(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let wid = stripped(args.get("workflow_id"));
+    let outcome = async {
+        let Some(wf) = get_workflow(&api, &wid).await? else { return Ok(None) };
+        let doc = json!({"id": wid, "folder": normalize_folder(args.get("folder"))}).as_object().cloned().unwrap_or_default();
+        let key = owner_key(&wf);
+        let out = {
+            let _one = SAVE.lock().await;
+            let out = db_save(&api, &doc, &key, false).await?;
+            let old = normalize_folder(wf.get("folder"));
+            if !old.is_empty() && old != text(out.get("folder")) {
+                remember_folders(&api, &key, &[old]).await?;
+            }
+            out
+        };
+        announce(&api);
+        Ok(Some(out))
+    }
+    .await;
+    match outcome {
+        Ok(wf) => Ok(found(wf)),
+        Err(why) => refused(why),
+    }
+}
+
+/// `move_folder`: rename or move a folder and its subfolders inside one owner; moving
+/// it into its parent deletes it, keeping the workflows.
+pub async fn move_workflow_folder(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let outcome = async {
+        let (src, dst) = (normalize_folder(args.get("path")), normalize_folder(args.get("new_path")));
+        if src.is_empty() {
+            return Err("Choose a folder to move".to_string());
+        }
+        if dst == src || dst.starts_with(&format!("{src}/")) {
+            return if dst != src { Err("A folder can't move inside itself".into()) } else { Ok(0) };
+        }
+        let key = owner_arg(&text(args.get("owner")));
+        let mut moved = 0;
+        let changed = {
+            let _one = SAVE.lock().await;
+            for wf in all_workflows(&api).await? {
+                if owner_key(&wf) != key {
+                    continue;
+                }
+                let Some(folder) = moved_path(&normalize_folder(wf.get("folder")), &src, &dst) else { continue };
+                let doc = json!({"id": wf["id"], "folder": folder}).as_object().cloned().unwrap_or_default();
+                db_save(&api, &doc, &key, false).await?;
+                moved += 1;
+            }
+            let listed = listed_folders(&api, &key).await?;
+            let relisted: Vec<String> = listed.iter().map(|f| moved_path(f, &src, &dst).unwrap_or_else(|| f.clone())).collect();
+            relisted != listed && put_folders(&api, &key, relisted).await?
+        };
+        if moved > 0 || changed {
+            announce(&api);
+        }
+        Ok(moved)
+    }
+    .await;
+    match outcome {
+        Ok(moved) => Ok(json!({"ok": true, "moved": moved})),
+        Err(why) => refused(why),
+    }
+}
+
+// --------------------------------------------------------------------------- per-PC state
+
+pub async fn set_workflow_run_here(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let wid = text(args.get("workflow_id"));
+    let outcome = async {
+        let (s, scope) = (store(&api).await?, scope(&api).await?);
+        if find(s, &scope, &wid).await?.is_none() {
+            return Ok(None);
+        }
+        put_runtime(s, &scope, wid.trim(), json!({"run_here": args.get("on").is_some_and(truthy)})).await?;
+        announce(&api);
+        get_workflow(&api, &wid).await
+    }
+    .await;
+    match outcome {
+        Ok(wf) => Ok(found(wf)),
+        Err(why) => refused(why),
+    }
+}
+
+/// `files._safe`: a run or workflow id as one folder name.
+fn safe(raw: &str) -> String {
+    let cleaned: String = raw.trim().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(80).collect();
+    if cleaned.is_empty() { "run".into() } else { cleaned }
+}
+
+/// The files of runs the log no longer keeps (`files.drop_run_folders`).
+pub async fn drop_run_folders(data_dir: PathBuf, workflow_id: &str, runs: &[Value]) {
+    let folder = data_dir.join("workflow_media").join(safe(workflow_id));
+    let ids: Vec<String> = runs.iter().map(|r| text(r.get("run"))).filter(|r| !r.is_empty()).collect();
+    let _ = tokio::task::spawn_blocking(move || {
+        for id in ids {
+            #[allow(clippy::disallowed_methods)] // on a blocking thread
+            let _ = std::fs::remove_dir_all(folder.join(safe(&id)));
+        }
+    })
+    .await;
+}
+
+pub async fn clear_workflow_runs(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let wid = text(args.get("workflow_id"));
+    let outcome = async {
+        let (s, scope) = (store(&api).await?, scope(&api).await?);
+        let Some(doc) = find(s, &scope, &wid).await? else { return Ok(false) };
+        let id = text(doc.get("id"));
+        let dropped = runs(s, &scope, &id).await?;
+        put_runtime(s, &scope, &id, json!({"runs": ""})).await?;
+        drop_run_folders(api.repos.data_dir().to_path_buf(), &wid, &dropped).await;
+        Ok::<bool, String>(true)
+    }
+    .await;
+    match outcome {
+        Ok(true) => Ok(json!({"ok": true})),
+        Ok(false) => Ok(json!({"ok": false, "error": NOT_FOUND})),
+        Err(why) => refused(why),
+    }
+}
+
+// --------------------------------------------------------------------------- saved versions
+
+/// A saved copy this account may read: sealed for it, or legacy plaintext.
+fn open_version(stored: &str, scope: &Scope) -> Option<Doc> {
+    let doc = if seal::is_sealed(stored) { scope.open(stored)? } else { serde_json::from_str(stored).ok()? };
+    doc.as_object().cloned()
+}
+
+pub async fn list_workflow_versions(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let wid = text(args.get("workflow_id"));
+    let outcome = async {
+        let (s, scope) = (store(&api).await?, scope(&api).await?);
+        let rows = automations::version_rows(s, wid).await.map_err(failed)?;
+        Ok::<Vec<Value>, String>(
+            rows.iter()
+                .filter_map(|(id, stored)| {
+                    let doc = open_version(stored, &scope)?;
+                    let nodes = doc.get("graph").and_then(|g| g.get("nodes")).and_then(Value::as_array).map_or(0, Vec::len);
+                    Some(json!({"id": id, "name": doc.get("name").cloned().unwrap_or(json!("")), "saved_at": doc.get("updated").cloned().unwrap_or(json!(0)), "node_count": nodes, "note": text(doc.get("note"))}))
+                })
+                .collect(),
+        )
+    }
+    .await;
+    match outcome {
+        Ok(versions) => Ok(json!({"ok": true, "versions": versions})),
+        Err(why) => refused(why),
+    }
+}
+
+pub async fn get_workflow_version(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let (wid, vid) = (text(args.get("workflow_id")), text(args.get("version_id")));
+    let outcome = async {
+        let (s, scope) = (store(&api).await?, scope(&api).await?);
+        let stored = automations::version_row(s, wid, vid).await.map_err(failed)?;
+        Ok::<Option<Doc>, String>(stored.and_then(|stored| open_version(&stored, &scope)))
+    }
+    .await;
+    match outcome {
+        Ok(Some(doc)) => Ok(json!({"ok": true, "workflow": doc})),
+        Ok(None) => Ok(json!({"ok": false, "error": "Version not found"})),
+        Err(why) => refused(why),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_doc_is_encoded_as_python_encodes_it() {
+        let doc = json!({"name": "Ö", "id": "a", "updated": 1e-7, "graph": {"nodes": [], "edges": []}, "n": 2});
+        assert_eq!(String::from_utf8(encode_doc(&doc)).unwrap(), r#"{"graph":{"edges":[],"nodes":[]},"id":"a","n":2,"name":"Ö","updated":1e-07}"#);
+    }
+
+    #[test]
+    fn ids_are_checked_as_python_checks_them() {
+        assert!(valid_doc_key("3f2a-b.c_d"));
+        assert!(!valid_doc_key("Upper"));
+        assert!(!valid_doc_key(".hidden"));
+        assert!(!valid_doc_key("a..b"));
+        assert!(!valid_doc_key(""));
+        assert!(valid_space_id("Team_1"));
+        assert!(!valid_space_id("personal"));
+        assert_eq!(safe(" a/b "), "a_b");
+        assert_eq!(safe(""), "run");
+    }
+
+    #[test]
+    fn the_body_keeps_only_synced_fields() {
+        let doc = json!({"id": "a", "name": "n", "keep_runs": 5, "extra": 1, "created_by": {}}).as_object().cloned().unwrap();
+        let body = body(&doc);
+        assert_eq!(body.as_object().unwrap().keys().collect::<Vec<_>>(), ["id", "name", "description", "enabled", "folder", "graph", "updated"]);
+        assert_eq!(body["description"], Value::Null);
+    }
+
+    #[test]
+    fn a_view_reads_missing_fields_as_python_does() {
+        let doc = json!({"id": "a", "graph": {"nodes": [{"id": "s", "type": "start.chat"}]}}).as_object().cloned().unwrap();
+        let wf = view(&doc, &json!({"id": "local"}), &json!({"last_run": 0.0, "run_here": false}), Vec::new());
+        assert_eq!(wf["enabled"], true);
+        assert_eq!(wf["keep_runs"], 20);
+        let row = summary(&wf, &HashSet::new());
+        assert_eq!(row["trigger"], json!({"kind": "chat", "label": "Chat"}));
+        assert_eq!(row["signature"], Value::Null);
+        assert!(with_code(json!({"nodes": [{"type": CODE_TYPE}]})).is_err());
+    }
+}

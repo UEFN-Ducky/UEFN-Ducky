@@ -1,0 +1,2997 @@
+{
+ "categories": [
+  "Images",
+  "3D",
+  "Characters",
+  "Text & AI",
+  "Documents",
+  "Play tests",
+  "UEFN",
+  "Development"
+ ],
+ "templates": [
+  {
+   "id": "builtin:pipe-prompt-image",
+   "name": "Prompt to picture",
+   "label": "Prompt to picture",
+   "description": "Type a prompt, get a picture (Gemini by default; pick another backend in its details). Turn on Spend credits on the paid steps before the first run.",
+   "icon": "🖼️",
+   "kind": "builtin",
+   "category": "Images",
+   "requires_plugins": [
+    "studio3d"
+   ],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "q",
+      "type": "input.text",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {
+       "value": "A cute cartoon duck wearing a knight helmet, game asset, plain background"
+      },
+      "label": "Prompt",
+      "description": ""
+     },
+     {
+      "id": "gen",
+      "type": "image.generate",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "backend": "gemini25flash"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Picture",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "q",
+      "target": "gen",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "prompt"
+     },
+     {
+      "source": "gen",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-prompt-cutout",
+   "name": "Prompt to cut-out picture",
+   "label": "Prompt to cut-out picture",
+   "description": "A picture from your prompt with the background removed, ready for UI, cards or Image to 3D. Turn on Spend credits on the paid steps before the first run.",
+   "icon": "✂️",
+   "kind": "builtin",
+   "category": "Images",
+   "requires_plugins": [
+    "studio3d"
+   ],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "q",
+      "type": "input.text",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {
+       "value": "A golden trophy with a duck on top, game icon, plain background"
+      },
+      "label": "Prompt",
+      "description": ""
+     },
+     {
+      "id": "gen",
+      "type": "image.generate",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "backend": "gemini25flash"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "cut",
+      "type": "image.remove_bg",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 900.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Cut-out",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "q",
+      "target": "gen",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "prompt"
+     },
+     {
+      "source": "gen",
+      "target": "cut",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "image"
+     },
+     {
+      "source": "cut",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-upscale",
+   "name": "Upscale a picture",
+   "label": "Upscale a picture",
+   "description": "Pick a picture; get it bigger and sharper. Turn on Spend credits on the paid steps before the first run.",
+   "icon": "🔍",
+   "kind": "builtin",
+   "category": "Images",
+   "requires_plugins": [
+    "studio3d"
+   ],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "img",
+      "type": "input.image",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Picture",
+      "description": ""
+     },
+     {
+      "id": "up",
+      "type": "image.upscale",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Upscaled",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "img",
+      "target": "up",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "image"
+     },
+     {
+      "source": "up",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-sprite-sheet",
+   "name": "Sprite sheet from pictures",
+   "label": "Sprite sheet from pictures",
+   "description": "Pick several pictures; they are laid out in a grid as one sheet. Free, runs on this PC.",
+   "icon": "🧩",
+   "kind": "builtin",
+   "category": "Images",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "imgs",
+      "type": "input.images",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Pictures",
+      "description": ""
+     },
+     {
+      "id": "sheet",
+      "type": "image.concat",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "direction": "grid",
+       "gap": 8
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Sheet",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "imgs",
+      "target": "sheet",
+      "kind": "data",
+      "source_pin": "images",
+      "target_pin": "images"
+     },
+     {
+      "source": "sheet",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-title-card",
+   "name": "Title card",
+   "label": "Title card",
+   "description": "Text drawn onto a 1920×1080 picture for loading screens and signs. Free, runs on this PC.",
+   "icon": "🔤",
+   "kind": "builtin",
+   "category": "Images",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "q",
+      "type": "input.text",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {
+       "value": "WELCOME TO DUCK ISLAND"
+      },
+      "label": "Title",
+      "description": ""
+     },
+     {
+      "id": "card",
+      "type": "image.text",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "size": 120,
+       "width": 1920,
+       "height": 1080,
+       "color": "#ffd23f",
+       "background": "#101820"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Card",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "q",
+      "target": "card",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "text"
+     },
+     {
+      "source": "card",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-orm",
+   "name": "Pack an ORM texture",
+   "label": "Pack an ORM texture",
+   "description": "Occlusion, roughness and metallic maps packed into one texture (red, green, blue) the way UEFN materials read them. Free.",
+   "icon": "🎨",
+   "kind": "builtin",
+   "category": "Images",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "ao",
+      "type": "input.image",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Occlusion",
+      "description": ""
+     },
+     {
+      "id": "rough",
+      "type": "input.image",
+      "x": 0.0,
+      "y": 160.0,
+      "config": {},
+      "label": "Roughness",
+      "description": ""
+     },
+     {
+      "id": "metal",
+      "type": "input.image",
+      "x": 0.0,
+      "y": 320.0,
+      "config": {},
+      "label": "Metallic",
+      "description": ""
+     },
+     {
+      "id": "pack",
+      "type": "image.combine_channels",
+      "x": 300.0,
+      "y": 120.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": 120.0,
+      "config": {},
+      "label": "ORM",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "ao",
+      "target": "pack",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "red"
+     },
+     {
+      "source": "rough",
+      "target": "pack",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "green"
+     },
+     {
+      "source": "metal",
+      "target": "pack",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "blue"
+     },
+     {
+      "source": "pack",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-prompt-3d-uefn",
+   "name": "Prompt to 3D model in UEFN",
+   "label": "Prompt to 3D model in UEFN",
+   "description": "Prompt → textured 3D model (Meshy) → origin at the bottom center → imported into your open UEFN project. Turn on Spend credits on the paid steps before the first run.",
+   "icon": "🧊",
+   "kind": "builtin",
+   "category": "3D",
+   "requires_plugins": [
+    "meshy",
+    "uefn"
+   ],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "q",
+      "type": "input.text",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {
+       "value": "A stylized treasure chest, game-ready prop"
+      },
+      "label": "Prompt",
+      "description": ""
+     },
+     {
+      "id": "m",
+      "type": "mesh.generate",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "backend": "meshy_text_to_3d"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "o",
+      "type": "mesh.set_origin",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {
+       "x": "center",
+       "y": "min",
+       "z": "center"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "u",
+      "type": "uefn.import",
+      "x": 900.0,
+      "y": 0.0,
+      "config": {
+       "folder": "Ducky/Props"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 1200.0,
+      "y": 0.0,
+      "config": {},
+      "label": "In UEFN",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "q",
+      "target": "m",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "prompt"
+     },
+     {
+      "source": "m",
+      "target": "o",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "o",
+      "target": "u",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "file"
+     },
+     {
+      "source": "u",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "asset",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-image-3d-uefn",
+   "name": "Picture to 3D model in UEFN",
+   "label": "Picture to 3D model in UEFN",
+   "description": "One picture → 3D model (tries the next backend if one fails) → origin at the bottom → into UEFN. Turn on Spend credits on the paid steps before the first run.",
+   "icon": "📸",
+   "kind": "builtin",
+   "category": "3D",
+   "requires_plugins": [
+    "meshy",
+    "uefn"
+   ],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "img",
+      "type": "input.image",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Picture",
+      "description": ""
+     },
+     {
+      "id": "m",
+      "type": "mesh.from_image",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "backend": "meshy_image_to_3d",
+       "fallback": true
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "o",
+      "type": "mesh.set_origin",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {
+       "x": "center",
+       "y": "min",
+       "z": "center"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "u",
+      "type": "uefn.import",
+      "x": 900.0,
+      "y": 0.0,
+      "config": {
+       "folder": "Ducky/Props"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 1200.0,
+      "y": 0.0,
+      "config": {},
+      "label": "In UEFN",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "img",
+      "target": "m",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "image"
+     },
+     {
+      "source": "m",
+      "target": "o",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "o",
+      "target": "u",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "file"
+     },
+     {
+      "source": "u",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "asset",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-prompt-image-3d",
+   "name": "Prompt → picture → 3D → UEFN",
+   "label": "Prompt → picture → 3D → UEFN",
+   "description": "The full prop pipeline: a picture from your prompt, background removed, turned into a 3D model and imported into UEFN. Turn on Spend credits on the paid steps before the first run.",
+   "icon": "🚀",
+   "kind": "builtin",
+   "category": "3D",
+   "requires_plugins": [
+    "studio3d",
+    "meshy",
+    "uefn"
+   ],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "q",
+      "type": "input.text",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {
+       "value": "A wooden barrel with iron bands, stylized game prop, plain background"
+      },
+      "label": "Prompt",
+      "description": ""
+     },
+     {
+      "id": "gen",
+      "type": "image.generate",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "backend": "gemini25flash"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "cut",
+      "type": "image.remove_bg",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "m",
+      "type": "mesh.from_image",
+      "x": 900.0,
+      "y": 0.0,
+      "config": {
+       "backend": "meshy_image_to_3d",
+       "fallback": true
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "u",
+      "type": "uefn.import",
+      "x": 1200.0,
+      "y": 0.0,
+      "config": {
+       "folder": "Ducky/Props"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 1500.0,
+      "y": 0.0,
+      "config": {},
+      "label": "In UEFN",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "q",
+      "target": "gen",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "prompt"
+     },
+     {
+      "source": "gen",
+      "target": "cut",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "image"
+     },
+     {
+      "source": "cut",
+      "target": "m",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "image"
+     },
+     {
+      "source": "m",
+      "target": "u",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "file"
+     },
+     {
+      "source": "u",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "asset",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-game-ready",
+   "name": "Make a model game-ready",
+   "label": "Make a model game-ready",
+   "description": "Pick a model: fewer polygons, scaled to 1 m tall, origin at the bottom, then into UEFN. Turn on Spend credits on the paid steps before the first run.",
+   "icon": "🛠️",
+   "kind": "builtin",
+   "category": "3D",
+   "requires_plugins": [
+    "meshy",
+    "uefn"
+   ],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "mesh",
+      "type": "input.mesh",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Model",
+      "description": ""
+     },
+     {
+      "id": "r",
+      "type": "mesh.remesh",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "backend": "meshy_remesh",
+       "topology": "triangle",
+       "inputs": {
+        "polycount": 8000
+       }
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "f",
+      "type": "mesh.fit_box",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {
+       "inputs": {
+        "height": 1
+       }
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "o",
+      "type": "mesh.set_origin",
+      "x": 900.0,
+      "y": 0.0,
+      "config": {
+       "x": "center",
+       "y": "min",
+       "z": "center"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "u",
+      "type": "uefn.import",
+      "x": 1200.0,
+      "y": 0.0,
+      "config": {
+       "folder": "Ducky/Props"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 1500.0,
+      "y": 0.0,
+      "config": {},
+      "label": "In UEFN",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "mesh",
+      "target": "r",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "r",
+      "target": "f",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "f",
+      "target": "o",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "o",
+      "target": "u",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "file"
+     },
+     {
+      "source": "u",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "asset",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-restyle",
+   "name": "Restyle a model",
+   "label": "Restyle a model",
+   "description": "Pick a model and describe a look; it is painted again in that style (Meshy). Turn on Spend credits on the paid steps before the first run.",
+   "icon": "🖌️",
+   "kind": "builtin",
+   "category": "3D",
+   "requires_plugins": [
+    "meshy"
+   ],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "mesh",
+      "type": "input.mesh",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Model",
+      "description": ""
+     },
+     {
+      "id": "style",
+      "type": "input.text",
+      "x": 0.0,
+      "y": 160.0,
+      "config": {
+       "value": "hand-painted, bright cartoon colors"
+      },
+      "label": "Style",
+      "description": ""
+     },
+     {
+      "id": "rt",
+      "type": "mesh.retexture",
+      "x": 300.0,
+      "y": 60.0,
+      "config": {
+       "backend": "meshy_retexture"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": 60.0,
+      "config": {},
+      "label": "Restyled",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "mesh",
+      "target": "rt",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "style",
+      "target": "rt",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "prompt"
+     },
+     {
+      "source": "rt",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-extract-textures",
+   "name": "Pull the textures out of a model",
+   "label": "Pull the textures out of a model",
+   "description": "Pick a GLB; its base color, roughness, metallic and normal maps come out as pictures. Free.",
+   "icon": "🗂️",
+   "kind": "builtin",
+   "category": "3D",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "mesh",
+      "type": "input.mesh",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Model",
+      "description": ""
+     },
+     {
+      "id": "x",
+      "type": "mesh.textures_extract",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p1",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": -80.0,
+      "config": {},
+      "label": "Base color",
+      "description": ""
+     },
+     {
+      "id": "p2",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": 120.0,
+      "config": {},
+      "label": "Normal",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "mesh",
+      "target": "x",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "x",
+      "target": "p1",
+      "kind": "data",
+      "source_pin": "base_color",
+      "target_pin": "value"
+     },
+     {
+      "source": "x",
+      "target": "p2",
+      "kind": "data",
+      "source_pin": "normal",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-model-check",
+   "name": "Check a model's size",
+   "label": "Check a model's size",
+   "description": "Width, height, depth, triangles and whether it's rigged, before you import it. Free.",
+   "icon": "📏",
+   "kind": "builtin",
+   "category": "3D",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "mesh",
+      "type": "input.mesh",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Model",
+      "description": ""
+     },
+     {
+      "id": "i",
+      "type": "mesh.info",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Info",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "mesh",
+      "target": "i",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "i",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "info",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-blender-render",
+   "name": "Render a model in Blender",
+   "label": "Render a model in Blender",
+   "description": "A picture of the model from Blender (auto camera and light). Needs Blender open with its MCP add-on.",
+   "icon": "🎬",
+   "kind": "builtin",
+   "category": "3D",
+   "requires_plugins": [
+    "blender"
+   ],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "mesh",
+      "type": "input.mesh",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Model",
+      "description": ""
+     },
+     {
+      "id": "r",
+      "type": "blender.render",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "transparent": true,
+       "inputs": {
+        "size": 1024
+       }
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Render",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "mesh",
+      "target": "r",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "r",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-character-prompt",
+   "name": "Prompt → character → rig → animations → UEFN",
+   "label": "Prompt → character → rig → animations → UEFN",
+   "description": "A character from your prompt (Meshy), rigged (walk and run included), three animations (Idle, Wave, Victory), all imported into UEFN. Turn on Spend credits on the paid steps before the first run.",
+   "icon": "🕺",
+   "kind": "builtin",
+   "category": "Characters",
+   "requires_plugins": [
+    "meshy",
+    "uefn"
+   ],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "q",
+      "type": "input.text",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {
+       "value": "A cartoon duck adventurer, full body, T-pose, game character"
+      },
+      "label": "Character",
+      "description": ""
+     },
+     {
+      "id": "m",
+      "type": "mesh.generate",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "backend": "meshy_text_to_3d"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "r",
+      "type": "mesh.rig",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {
+       "inputs": {
+        "height": 1.7
+       }
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "a",
+      "type": "mesh.animate",
+      "x": 900.0,
+      "y": 0.0,
+      "config": {
+       "actions": "11, 28, 59"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "u",
+      "type": "uefn.import",
+      "x": 1200.0,
+      "y": 0.0,
+      "config": {
+       "folder": "Ducky/Characters"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 1500.0,
+      "y": 0.0,
+      "config": {},
+      "label": "In UEFN",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "q",
+      "target": "m",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "prompt"
+     },
+     {
+      "source": "m",
+      "target": "r",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "r",
+      "target": "a",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "a",
+      "target": "u",
+      "kind": "data",
+      "source_pin": "meshes",
+      "target_pin": "file"
+     },
+     {
+      "source": "u",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "assets",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-character-full",
+   "name": "Prompt → picture → character → rig → animations → UEFN",
+   "label": "Prompt → picture → character → rig → animations → UEFN",
+   "description": "The whole character pipeline: a concept picture from your prompt, background removed, made 3D, rigged, animated and imported into UEFN. Turn on Spend credits on the paid steps before the first run.",
+   "icon": "🦆",
+   "kind": "builtin",
+   "category": "Characters",
+   "requires_plugins": [
+    "studio3d",
+    "meshy",
+    "uefn"
+   ],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "q",
+      "type": "input.text",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {
+       "value": "A cartoon duck knight, full body, front view, T-pose, plain background"
+      },
+      "label": "Character",
+      "description": ""
+     },
+     {
+      "id": "gen",
+      "type": "image.generate",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "backend": "gemini25flash"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "cut",
+      "type": "image.remove_bg",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "m",
+      "type": "mesh.from_image",
+      "x": 900.0,
+      "y": 0.0,
+      "config": {
+       "backend": "meshy_image_to_3d"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "r",
+      "type": "mesh.rig",
+      "x": 1200.0,
+      "y": 0.0,
+      "config": {
+       "inputs": {
+        "height": 1.7
+       }
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "a",
+      "type": "mesh.animate",
+      "x": 1500.0,
+      "y": 0.0,
+      "config": {
+       "actions": "11, 28, 59"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "u",
+      "type": "uefn.import",
+      "x": 1800.0,
+      "y": 0.0,
+      "config": {
+       "folder": "Ducky/Characters"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 2100.0,
+      "y": 0.0,
+      "config": {},
+      "label": "In UEFN",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "q",
+      "target": "gen",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "prompt"
+     },
+     {
+      "source": "gen",
+      "target": "cut",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "image"
+     },
+     {
+      "source": "cut",
+      "target": "m",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "image"
+     },
+     {
+      "source": "m",
+      "target": "r",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "r",
+      "target": "a",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "a",
+      "target": "u",
+      "kind": "data",
+      "source_pin": "meshes",
+      "target_pin": "file"
+     },
+     {
+      "source": "u",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "assets",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-character-picture",
+   "name": "Picture → character → rig → animations → UEFN",
+   "label": "Picture → character → rig → animations → UEFN",
+   "description": "Your character art (full body, T-pose works best) made 3D, rigged, animated and imported into UEFN. Turn on Spend credits on the paid steps before the first run.",
+   "icon": "🧍",
+   "kind": "builtin",
+   "category": "Characters",
+   "requires_plugins": [
+    "meshy",
+    "uefn"
+   ],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "img",
+      "type": "input.image",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Character art",
+      "description": ""
+     },
+     {
+      "id": "m",
+      "type": "mesh.from_image",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "backend": "meshy_image_to_3d"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "r",
+      "type": "mesh.rig",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {
+       "inputs": {
+        "height": 1.7
+       }
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "a",
+      "type": "mesh.animate",
+      "x": 900.0,
+      "y": 0.0,
+      "config": {
+       "actions": "11, 28, 59"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "u",
+      "type": "uefn.import",
+      "x": 1200.0,
+      "y": 0.0,
+      "config": {
+       "folder": "Ducky/Characters"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 1500.0,
+      "y": 0.0,
+      "config": {},
+      "label": "In UEFN",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "img",
+      "target": "m",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "image"
+     },
+     {
+      "source": "m",
+      "target": "r",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "r",
+      "target": "a",
+      "kind": "data",
+      "source_pin": "mesh",
+      "target_pin": "mesh"
+     },
+     {
+      "source": "a",
+      "target": "u",
+      "kind": "data",
+      "source_pin": "meshes",
+      "target_pin": "file"
+     },
+     {
+      "source": "u",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "assets",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-describe-picture",
+   "name": "Describe a picture",
+   "label": "Describe a picture",
+   "description": "A model that can see describes the picture for a game artist (pick the model in its details).",
+   "icon": "👁️",
+   "kind": "builtin",
+   "category": "Text & AI",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "img",
+      "type": "input.image",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Picture",
+      "description": ""
+     },
+     {
+      "id": "v",
+      "type": "llm.vision",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "inputs": {
+        "prompt": "Describe this for a game artist: subject, style, colors and materials."
+       }
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Description",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "img",
+      "target": "v",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "image"
+     },
+     {
+      "source": "v",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-translate",
+   "name": "Translate text",
+   "label": "Translate text",
+   "description": "Text into another language (set it in the Translate node).",
+   "icon": "🌍",
+   "kind": "builtin",
+   "category": "Text & AI",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "q",
+      "type": "input.text",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {
+       "value": "Collect 10 golden eggs to open the gate!"
+      },
+      "label": "Text",
+      "description": ""
+     },
+     {
+      "id": "t",
+      "type": "llm.translate",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "language": "Spanish"
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Translation",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "q",
+      "target": "t",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "text"
+     },
+     {
+      "source": "t",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-extract-data",
+   "name": "Pull data out of text",
+   "label": "Pull data out of text",
+   "description": "A model reads the text and fills the fields you name; each field is its own output.",
+   "icon": "🧾",
+   "kind": "builtin",
+   "category": "Text & AI",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "q",
+      "type": "input.text",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {
+       "value": "Duck Knight is level 12 with 340 HP, carries a sword and shield and is rare."
+      },
+      "label": "Text",
+      "description": ""
+     },
+     {
+      "id": "x",
+      "type": "llm.extract",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "names": [
+        "name",
+        "level",
+        "health",
+        "items",
+        "rarity"
+       ]
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Data",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "q",
+      "target": "x",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "text"
+     },
+     {
+      "source": "x",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "data",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-find-pictures",
+   "name": "Find matching pictures",
+   "label": "Find matching pictures",
+   "description": "Pick a pile of pictures; a model keeps the ones that match what you ask (by their names).",
+   "icon": "🔎",
+   "kind": "builtin",
+   "category": "Text & AI",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "imgs",
+      "type": "input.images",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Pictures",
+      "description": ""
+     },
+     {
+      "id": "f",
+      "type": "llm.pick",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {
+       "inputs": {
+        "prompt": "pictures of ducks"
+       }
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Matches",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "imgs",
+      "target": "f",
+      "kind": "data",
+      "source_pin": "images",
+      "target_pin": "list"
+     },
+     {
+      "source": "f",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "list",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-pdf-summary",
+   "name": "Summarize a PDF",
+   "label": "Summarize a PDF",
+   "description": "The text of a PDF, summed up by the model you pick.",
+   "icon": "📄",
+   "kind": "builtin",
+   "category": "Documents",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "pdf",
+      "type": "input.pdf",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "PDF",
+      "description": ""
+     },
+     {
+      "id": "t",
+      "type": "pdf.text",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "a",
+      "type": "llm.ask",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {
+       "inputs": {
+        "prompt": "Summarize this document in five short bullet points."
+       }
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 900.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Summary",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "pdf",
+      "target": "t",
+      "kind": "data",
+      "source_pin": "pdf",
+      "target_pin": "pdf"
+     },
+     {
+      "source": "t",
+      "target": "a",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "context"
+     },
+     {
+      "source": "a",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "text",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:pipe-pdf-sheet",
+   "name": "PDF pictures to one sheet",
+   "label": "PDF pictures to one sheet",
+   "description": "Every picture inside a PDF, laid out on one sheet. Free.",
+   "icon": "📑",
+   "kind": "builtin",
+   "category": "Documents",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "pdf",
+      "type": "input.pdf",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "PDF",
+      "description": ""
+     },
+     {
+      "id": "x",
+      "type": "pdf.images",
+      "x": 300.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "sheet",
+      "type": "image.concat",
+      "x": 600.0,
+      "y": 0.0,
+      "config": {
+       "direction": "grid",
+       "gap": 8
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "p",
+      "type": "util.preview",
+      "x": 900.0,
+      "y": 0.0,
+      "config": {},
+      "label": "Sheet",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "pdf",
+      "target": "x",
+      "kind": "data",
+      "source_pin": "pdf",
+      "target_pin": "pdf"
+     },
+     {
+      "source": "x",
+      "target": "sheet",
+      "kind": "data",
+      "source_pin": "images",
+      "target_pin": "images"
+     },
+     {
+      "source": "sheet",
+      "target": "p",
+      "kind": "data",
+      "source_pin": "image",
+      "target_pin": "value"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:playtest-start",
+   "name": "Play test: open UEFN and start the game",
+   "label": "Play test: open UEFN and start the game",
+   "description": "Check UEFN first. Running: wait for the listener. Closed: open the project. Then start the session (skipped when one is already playing) and wait for a player.",
+   "icon": "🎮",
+   "kind": "builtin",
+   "category": "Play tests",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "s",
+      "type": "start.manual",
+      "x": 0.0,
+      "y": 120.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "c",
+      "type": "uefn.check",
+      "x": 240.0,
+      "y": 120.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "b",
+      "type": "flow.branch",
+      "x": 480.0,
+      "y": 120.0,
+      "config": {
+       "mode": "data",
+       "field": "running",
+       "op": "equals",
+       "equals": "true"
+      },
+      "label": "UEFN running?",
+      "description": ""
+     },
+     {
+      "id": "w",
+      "type": "uefn.wait_ready",
+      "x": 760.0,
+      "y": 0.0,
+      "config": {
+       "timeout": 180
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "o",
+      "type": "uefn.open_project",
+      "x": 760.0,
+      "y": 240.0,
+      "config": {
+       "project": "",
+       "timeout": 300
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "g",
+      "type": "uefn.game.start",
+      "x": 1040.0,
+      "y": 120.0,
+      "config": {
+       "skip_if_playing": true,
+       "wait_player": 90
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "f",
+      "type": "pipeline.finish",
+      "x": 1300.0,
+      "y": 120.0,
+      "config": {
+       "message": "Game session is running and a player is in."
+      },
+      "label": "",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "s",
+      "target": "c",
+      "kind": "main"
+     },
+     {
+      "source": "c",
+      "target": "b",
+      "kind": "main"
+     },
+     {
+      "source": "b",
+      "target": "w",
+      "kind": "true"
+     },
+     {
+      "source": "b",
+      "target": "o",
+      "kind": "false"
+     },
+     {
+      "source": "w",
+      "target": "g",
+      "kind": "main"
+     },
+     {
+      "source": "o",
+      "target": "g",
+      "kind": "main"
+     },
+     {
+      "source": "g",
+      "target": "f",
+      "kind": "main"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:stop-game",
+   "name": "Stop the game session",
+   "label": "Stop the game session",
+   "description": "End the play session. Does nothing when nothing is playing or UEFN is closed.",
+   "icon": "⏹",
+   "kind": "builtin",
+   "category": "Play tests",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "s",
+      "type": "start.manual",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "x",
+      "type": "uefn.game.stop",
+      "x": 240.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "f",
+      "type": "pipeline.finish",
+      "x": 480.0,
+      "y": 0.0,
+      "config": {
+       "message": "Game session stopped."
+      },
+      "label": "",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "s",
+      "target": "x",
+      "kind": "main"
+     },
+     {
+      "source": "x",
+      "target": "f",
+      "kind": "main"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:tycoon-first-purchase",
+   "name": "Tycoon test: compile, play, first purchase",
+   "label": "Tycoon test: compile, play, first purchase",
+   "description": "Open or reuse UEFN, compile Verse (stops on errors), start the game, wait for a player, then wait for the first '[Tycoon] purchase' log line. Your Verse must Print a '[Tycoon] …' line for the event: purchase lines mention purchase, bought or buy; income lines mention income, earned or tick.",
+   "icon": "🏭",
+   "kind": "builtin",
+   "category": "Play tests",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "s",
+      "type": "start.manual",
+      "x": 0.0,
+      "y": 120.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "c",
+      "type": "uefn.check",
+      "x": 240.0,
+      "y": 120.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "b",
+      "type": "flow.branch",
+      "x": 480.0,
+      "y": 120.0,
+      "config": {
+       "mode": "data",
+       "field": "running",
+       "op": "equals",
+       "equals": "true"
+      },
+      "label": "UEFN running?",
+      "description": ""
+     },
+     {
+      "id": "w",
+      "type": "uefn.wait_ready",
+      "x": 760.0,
+      "y": 0.0,
+      "config": {
+       "timeout": 180
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "o",
+      "type": "uefn.open_project",
+      "x": 760.0,
+      "y": 240.0,
+      "config": {
+       "project": "",
+       "timeout": 300
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "v",
+      "type": "tool.call",
+      "x": 1040.0,
+      "y": 120.0,
+      "config": {
+       "name": "workspace_compile_verse",
+       "arguments": {}
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "vb",
+      "type": "flow.branch",
+      "x": 1300.0,
+      "y": 120.0,
+      "config": {
+       "mode": "data",
+       "field": "data.hints",
+       "op": "exists"
+      },
+      "label": "Verse errors?",
+      "description": ""
+     },
+     {
+      "id": "fe",
+      "type": "pipeline.finish",
+      "x": 1580.0,
+      "y": 0.0,
+      "config": {
+       "message": "Verse has compile errors — fix them before the play test."
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "g",
+      "type": "uefn.game.start",
+      "x": 1580.0,
+      "y": 240.0,
+      "config": {
+       "skip_if_playing": true,
+       "wait_player": 90
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "e",
+      "type": "uefn.log.expect",
+      "x": 1840.0,
+      "y": 240.0,
+      "config": {
+       "regex": "\\[Tycoon\\].*(purchase|bought|buy)",
+       "timeout": 120
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "f",
+      "type": "pipeline.finish",
+      "x": 2100.0,
+      "y": 240.0,
+      "config": {
+       "message": "First purchase seen in the log."
+      },
+      "label": "",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "s",
+      "target": "c",
+      "kind": "main"
+     },
+     {
+      "source": "c",
+      "target": "b",
+      "kind": "main"
+     },
+     {
+      "source": "b",
+      "target": "w",
+      "kind": "true"
+     },
+     {
+      "source": "b",
+      "target": "o",
+      "kind": "false"
+     },
+     {
+      "source": "w",
+      "target": "v",
+      "kind": "main"
+     },
+     {
+      "source": "o",
+      "target": "v",
+      "kind": "main"
+     },
+     {
+      "source": "v",
+      "target": "vb",
+      "kind": "main"
+     },
+     {
+      "source": "vb",
+      "target": "fe",
+      "kind": "true"
+     },
+     {
+      "source": "vb",
+      "target": "g",
+      "kind": "false"
+     },
+     {
+      "source": "g",
+      "target": "e",
+      "kind": "main"
+     },
+     {
+      "source": "e",
+      "target": "f",
+      "kind": "main"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:tycoon-income-loop",
+   "name": "Tycoon test: income keeps ticking",
+   "label": "Tycoon test: income keeps ticking",
+   "description": "Open or reuse UEFN, start the game, wait for a player, idle 30 seconds, then expect a '[Tycoon] income' log line. Your Verse must Print a '[Tycoon] …' line for the event: purchase lines mention purchase, bought or buy; income lines mention income, earned or tick.",
+   "icon": "💰",
+   "kind": "builtin",
+   "category": "Play tests",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "s",
+      "type": "start.manual",
+      "x": 0.0,
+      "y": 120.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "c",
+      "type": "uefn.check",
+      "x": 240.0,
+      "y": 120.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "b",
+      "type": "flow.branch",
+      "x": 480.0,
+      "y": 120.0,
+      "config": {
+       "mode": "data",
+       "field": "running",
+       "op": "equals",
+       "equals": "true"
+      },
+      "label": "UEFN running?",
+      "description": ""
+     },
+     {
+      "id": "w",
+      "type": "uefn.wait_ready",
+      "x": 760.0,
+      "y": 0.0,
+      "config": {
+       "timeout": 180
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "o",
+      "type": "uefn.open_project",
+      "x": 760.0,
+      "y": 240.0,
+      "config": {
+       "project": "",
+       "timeout": 300
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "g",
+      "type": "uefn.game.start",
+      "x": 1040.0,
+      "y": 120.0,
+      "config": {
+       "skip_if_playing": true,
+       "wait_player": 90
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "i",
+      "type": "flow.wait",
+      "x": 1300.0,
+      "y": 120.0,
+      "config": {
+       "seconds": 30
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "e",
+      "type": "uefn.log.expect",
+      "x": 1560.0,
+      "y": 120.0,
+      "config": {
+       "regex": "\\[Tycoon\\].*(income|earned|tick)",
+       "timeout": 60
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "f",
+      "type": "pipeline.finish",
+      "x": 1820.0,
+      "y": 120.0,
+      "config": {
+       "message": "Income ticked while the player idled."
+      },
+      "label": "",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "s",
+      "target": "c",
+      "kind": "main"
+     },
+     {
+      "source": "c",
+      "target": "b",
+      "kind": "main"
+     },
+     {
+      "source": "b",
+      "target": "w",
+      "kind": "true"
+     },
+     {
+      "source": "b",
+      "target": "o",
+      "kind": "false"
+     },
+     {
+      "source": "w",
+      "target": "g",
+      "kind": "main"
+     },
+     {
+      "source": "o",
+      "target": "g",
+      "kind": "main"
+     },
+     {
+      "source": "g",
+      "target": "i",
+      "kind": "main"
+     },
+     {
+      "source": "i",
+      "target": "e",
+      "kind": "main"
+     },
+     {
+      "source": "e",
+      "target": "f",
+      "kind": "main"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:tycoon-ducky-playtest",
+   "name": "Tycoon play test by a ducky",
+   "label": "Tycoon play test by a ducky",
+   "description": "Open or reuse UEFN, start the game, wait for a player, then a ducky checks the tycoon loop (spawn, first purchase, income, collector, next tier) and reports PASS/FAIL.",
+   "icon": "🦆",
+   "kind": "builtin",
+   "category": "Play tests",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "s",
+      "type": "start.chat",
+      "x": 0.0,
+      "y": 120.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "c",
+      "type": "uefn.check",
+      "x": 240.0,
+      "y": 120.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "b",
+      "type": "flow.branch",
+      "x": 480.0,
+      "y": 120.0,
+      "config": {
+       "mode": "data",
+       "field": "running",
+       "op": "equals",
+       "equals": "true"
+      },
+      "label": "UEFN running?",
+      "description": ""
+     },
+     {
+      "id": "w",
+      "type": "uefn.wait_ready",
+      "x": 760.0,
+      "y": 0.0,
+      "config": {
+       "timeout": 180
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "o",
+      "type": "uefn.open_project",
+      "x": 760.0,
+      "y": 240.0,
+      "config": {
+       "project": "",
+       "timeout": 300
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "g",
+      "type": "uefn.game.start",
+      "x": 1040.0,
+      "y": 120.0,
+      "config": {
+       "skip_if_playing": true,
+       "wait_player": 90
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "a",
+      "type": "pipeline.agent",
+      "x": 1300.0,
+      "y": 120.0,
+      "config": {
+       "ducky": "",
+       "timeout_sec": 900,
+       "prompt": "A play session is already running with a player in it. You are play-testing a tycoon island. Use the tester tools only (session_status, actor_state_snapshot, actor_state_diff, get_editor_log, device_graph_snapshot, simulate_device_event, verse_test_results) — never restart UEFN, stop the session, or edit Verse in this run. Check in order: 1) the player spawned on a pad and the starting money / HUD value is the expected one; 2) the first purchase (buy button or dropper pad) is affordable from the start and fires — a '[Tycoon]' log line or a device trace; 3) income ticks up while the player idles for 30 seconds; 4) dropped items reach the collector / cash-in point; 5) a second tier or rebirth exists and is reachable. Reply with PASS or FAIL per item, the evidence (log lines, snapshot diffs), and one fix suggestion per FAIL."
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "f",
+      "type": "pipeline.finish",
+      "x": 1560.0,
+      "y": 120.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "s",
+      "target": "c",
+      "kind": "main"
+     },
+     {
+      "source": "c",
+      "target": "b",
+      "kind": "main"
+     },
+     {
+      "source": "b",
+      "target": "w",
+      "kind": "true"
+     },
+     {
+      "source": "b",
+      "target": "o",
+      "kind": "false"
+     },
+     {
+      "source": "w",
+      "target": "g",
+      "kind": "main"
+     },
+     {
+      "source": "o",
+      "target": "g",
+      "kind": "main"
+     },
+     {
+      "source": "g",
+      "target": "a",
+      "kind": "main"
+     },
+     {
+      "source": "a",
+      "target": "f",
+      "kind": "main"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:open-uefn-project",
+   "name": "Open UEFN project",
+   "label": "Open UEFN project",
+   "description": "Launch UEFN from closed and wait for your island. Choose a saved project on the Open UEFN project node.",
+   "icon": "📂",
+   "kind": "builtin",
+   "category": "UEFN",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "s",
+      "type": "start.chat",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "o",
+      "type": "uefn.open_project",
+      "x": 280.0,
+      "y": 0.0,
+      "config": {
+       "project": "",
+       "timeout": 180
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "f",
+      "type": "pipeline.finish",
+      "x": 560.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "s",
+      "target": "o",
+      "kind": "main"
+     },
+     {
+      "source": "o",
+      "target": "f",
+      "kind": "main"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:restart-uefn",
+   "name": "Restart UEFN into project",
+   "label": "Restart UEFN into project",
+   "description": "Close UEFN and reopen the current project, then wait until connected.",
+   "icon": "↻",
+   "kind": "builtin",
+   "category": "UEFN",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "s",
+      "type": "start.manual",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "r",
+      "type": "uefn.restart",
+      "x": 220.0,
+      "y": 0.0,
+      "config": {
+       "timeout": 180
+      },
+      "label": "",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "s",
+      "target": "r",
+      "kind": "main"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:publish-private",
+   "name": "Upload private version to code",
+   "label": "Upload private version to code",
+   "description": "Project > Upload to Private Version, press Copy, press OK, post the code.",
+   "icon": "↑",
+   "kind": "builtin",
+   "category": "UEFN",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "s",
+      "type": "start.chat",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "w",
+      "type": "uefn.wait_ready",
+      "x": 200.0,
+      "y": 0.0,
+      "config": {
+       "timeout": 180
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "a",
+      "type": "pipeline.agent",
+      "x": 420.0,
+      "y": 0.0,
+      "config": {
+       "ducky": "verse-coder",
+       "timeout_sec": 900,
+       "prompt": "Load skill_read_subskill('ducky', 'publish_private'). Do only Upload to Private Version. When 'Private version has been created!' is up, copy the island code, press OK to close the popup, and put the code in your reply."
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "f",
+      "type": "pipeline.finish",
+      "x": 660.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "s",
+      "target": "w",
+      "kind": "main"
+     },
+     {
+      "source": "w",
+      "target": "a",
+      "kind": "main"
+     },
+     {
+      "source": "a",
+      "target": "f",
+      "kind": "main"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:sandbox-verify",
+   "name": "Verify a change in a sandbox",
+   "label": "Verify a change in a sandbox",
+   "description": "A ducky builds the project's current commit in its sandbox, runs it, checks what you describe (Browser tab, windows, tools, tests) and reports with pictures. It commits and deploys nothing.",
+   "icon": "🧪",
+   "kind": "builtin",
+   "category": "Development",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "s",
+      "type": "start.chat",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "a",
+      "type": "pipeline.agent",
+      "x": 240.0,
+      "y": 0.0,
+      "config": {
+       "ducky": "verse-coder",
+       "timeout_sec": 3600,
+       "prompt": "Verify the change the person describes, end to end, in this chat's sandbox. First skill_read_subskill(pack_id=\"ducky\", subskill_id=\"sandbox\") and follow 'Verify a change before you push' (for UEFN Ducky itself, 'Ducky test build'). sandbox_worktree of the project at HEAD, install and build with sandbox_run, start it with sandbox_launch, then check exactly what the person asked: browser_open('localhost:<port>') + browser_capture + browser_read for a web app, sandbox_look(capture=true) for a window, sandbox_http / sandbox_mcp for an API or tools, the tests with sandbox_run. Open every picture with view_image. Reply with what you checked, each with its evidence (picture path, output lines), and what failed. Then sandbox_stop. Commit, push, release and deploy nothing."
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "f",
+      "type": "pipeline.finish",
+      "x": 480.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "s",
+      "target": "a",
+      "kind": "main"
+     },
+     {
+      "source": "a",
+      "target": "f",
+      "kind": "main"
+     }
+    ]
+   },
+   "workflow_count": 1
+  },
+  {
+   "id": "builtin:memory-calculation",
+   "name": "Launch memory calculation",
+   "label": "Launch memory calculation",
+   "description": "Set Launch on this PC, then Project > Launch Memory Calculation. If a private-code popup appears, Copy, post the code, and press OK.",
+   "icon": "▦",
+   "kind": "builtin",
+   "category": "UEFN",
+   "requires_plugins": [],
+   "shape": "workflow",
+   "graph": {
+    "nodes": [
+     {
+      "id": "s",
+      "type": "start.chat",
+      "x": 0.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "w",
+      "type": "uefn.wait_ready",
+      "x": 200.0,
+      "y": 0.0,
+      "config": {
+       "timeout": 180
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "a",
+      "type": "pipeline.agent",
+      "x": 420.0,
+      "y": 0.0,
+      "config": {
+       "ducky": "verse-coder",
+       "timeout_sec": 900,
+       "prompt": "Load skill_read_subskill('ducky', 'publish_private'). Do Launch Memory Calculation. First set the Launch Session menu to Launch on this PC if another platform is selected. If 'Private version has been created!' appears, copy the code, put it in your reply, and press OK so the client can start the calculation. Report the memory result when it returns."
+      },
+      "label": "",
+      "description": ""
+     },
+     {
+      "id": "f",
+      "type": "pipeline.finish",
+      "x": 660.0,
+      "y": 0.0,
+      "config": {},
+      "label": "",
+      "description": ""
+     }
+    ],
+    "edges": [
+     {
+      "source": "s",
+      "target": "w",
+      "kind": "main"
+     },
+     {
+      "source": "w",
+      "target": "a",
+      "kind": "main"
+     },
+     {
+      "source": "a",
+      "target": "f",
+      "kind": "main"
+     }
+    ]
+   },
+   "workflow_count": 1
+  }
+ ]
+}

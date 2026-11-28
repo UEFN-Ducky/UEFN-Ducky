@@ -1,0 +1,88 @@
+//! Workflows (`backend/automations/`): the saved graphs, their folders and versions, the
+//! node catalog and the templates. [`methods`] are their panel calls, for the route table;
+//! [`routes`] the parity tests' probes of the pure parts.
+
+pub mod bundles;
+pub mod catalog;
+pub mod graph;
+pub mod store;
+pub mod templates;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use axum::extract::Path;
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{json, Value};
+
+use crate::api::{Api, Method, Reach};
+
+/// Every workflow method this backend answers, by its name in `api_contract.json`.
+pub fn methods() -> HashMap<&'static str, Method> {
+    macro_rules! table {
+        ($($name:literal => $module:ident :: $function:ident,)*) => {
+            HashMap::from([$(($name, Method { run: |api, args| Box::pin($module::$function(api, args)), reach: Reach::Anyone }),)*])
+        };
+    }
+    table! {
+        "list_workflows" => store::list_workflows,
+        "get_workflow" => store::get_workflow_call,
+        "save_workflow" => store::save_workflow,
+        "delete_workflow" => store::delete_workflow,
+        "copy_workflow" => store::copy_workflow,
+        "set_workflow_folder" => store::set_workflow_folder,
+        "move_workflow_folder" => store::move_workflow_folder,
+        "add_workflow_folder" => store::add_workflow_folder,
+        "set_workflow_run_here" => store::set_workflow_run_here,
+        "clear_workflow_runs" => store::clear_workflow_runs,
+        "list_workflow_versions" => store::list_workflow_versions,
+        "get_workflow_version" => store::get_workflow_version,
+        "export_workflow_folder" => bundles::export_workflow_folder,
+        "import_workflow_bundle" => bundles::import_workflow_bundle,
+        "list_workflow_nodes" => catalog::list_workflow_nodes,
+        "list_workflow_templates" => templates::list_workflow_templates,
+        "save_workflow_template" => templates::save_workflow_template,
+        "use_workflow_template" => templates::use_workflow_template,
+        "delete_workflow_template" => templates::delete_workflow_template,
+    }
+}
+
+/// The pure parts on any input a parity test makes up: `/__rs/workflows/<what>`.
+pub fn probe(what: &str, body: &Value) -> Value {
+    let arg = &body["value"];
+    let enabled: HashSet<String> = body["enabled"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    let nodes = arg.as_array().cloned().unwrap_or_default();
+    match what {
+        "normalize_graph" => graph::normalize_graph(arg),
+        "normalize_folder" => json!(graph::normalize_folder(Some(arg))),
+        "signature_of" => graph::signature_of(&nodes),
+        "trigger_of" => graph::trigger_of(&nodes, &enabled),
+        "keep_runs" => json!(graph::keep_runs(Some(arg))),
+        "clean_pins" => graph::clean_pins(Some(arg)),
+        "encode_doc" => json!(String::from_utf8_lossy(&store::encode_doc(arg))),
+        "plugin_node" => catalog::plugin_node(arg, &enabled, body["role"].as_str().unwrap_or("action"), body["group"].as_str().unwrap_or_default()).unwrap_or(Value::Null),
+        "clean_bundle" => bundles::clean_bundle(arg).map_or_else(|why| json!({"error": why}), |clean| json!({"bundle": clean})),
+        "builtin_nodes" => json!(&*catalog::BUILTIN),
+        "builtin_templates" => templates::BUILTIN.clone(),
+        _ => json!({"error": format!("no probe {what}")}),
+    }
+}
+
+/// The probe routes, only under the parity tests (they mark their environment).
+pub fn routes(_api: Arc<Api>) -> Router {
+    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
+        return Router::new();
+    }
+    Router::new().route("/__rs/workflows/{what}", post(|Path(what): Path<String>, Json(body): Json<Value>| async move { Json(probe(&what, &body)) }))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_workflow_method_is_in_the_contract() {
+        for name in super::methods().keys() {
+            assert!(crate::api::router::in_contract(name), "{name} is not in api_contract.json");
+        }
+    }
+}
