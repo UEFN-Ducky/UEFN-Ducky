@@ -5,6 +5,8 @@
 //! ponytail: models, media, files, agents, tools, UEFN and plugin steps are not here;
 //! the runner fails them with [`PYTHON_ONLY`] until each one moves.
 
+pub mod files;
+
 use std::sync::LazyLock;
 
 use regex::Regex;

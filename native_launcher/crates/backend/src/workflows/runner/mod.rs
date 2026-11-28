@@ -9,10 +9,12 @@
 //!
 //! ponytail: what runs here is the graph walk and the node types of `nodes` and `code.js`;
 //! a step of any other type (models, media, agents, tools, UEFN, plugins) fails with
-//! `nodes::PYTHON_ONLY`. The cross-process run files (`live_runs`), the chat cards'
-//! artifact folders, failure alerts and usage counts stay with the Python backend.
+//! `nodes::PYTHON_ONLY`. Every run also has a file in [`live_runs`], so Stop from any
+//! process reaches it. The chat cards' artifact folders, failure alerts and usage counts
+//! stay with the Python backend.
 
 mod code;
+pub mod live_runs;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,8 +66,14 @@ pub fn has_active_runs() -> bool {
     active().values().any(|runs| !runs.is_empty())
 }
 
-/// `stop_workflow`: stop one run, or every run of the workflow. True when one was going.
-pub fn stop(workflow_id: &str, run_id: &str) -> bool {
+/// `stop_workflow`: stop one run, or every run of the workflow, in whichever process runs
+/// it. True when one was going.
+pub fn stop(data_dir: &std::path::Path, workflow_id: &str, run_id: &str) -> bool {
+    let elsewhere = live_runs::stop(data_dir, workflow_id.trim(), run_id);
+    stop_here(workflow_id, run_id) || elsewhere
+}
+
+fn stop_here(workflow_id: &str, run_id: &str) -> bool {
     let runs = active();
     let flags: Vec<&Arc<AtomicBool>> = runs.get(workflow_id.trim()).into_iter().flatten().filter(|(rid, _)| run_id.is_empty() || *rid == run_id).map(|(_, flag)| flag).collect();
     for flag in &flags {
@@ -74,7 +82,8 @@ pub fn stop(workflow_id: &str, run_id: &str) -> bool {
     !flags.is_empty()
 }
 
-fn register(wid: &str, run_id: &str, cancel: &Arc<AtomicBool>) {
+fn register(data_dir: &std::path::Path, wid: &str, run_id: &str, cancel: &Arc<AtomicBool>) {
+    live_runs::start(data_dir, wid, run_id);
     active().entry(wid.into()).or_default().insert(run_id.into(), cancel.clone());
 }
 
@@ -116,11 +125,21 @@ impl Runner {
         Runner { api, rt, cancel: Arc::new(AtomicBool::new(false)), specs, starters, stack: Vec::new(), live: None, output_parents: Vec::new(), person }
     }
 
+    /// Stop was pressed here, or in another process (its `.stop` file).
     pub fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
+        if self.cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Some((wid, run_id)) = &self.live else { return false };
+        let asked = live_runs::cancelled(self.api.repos.data_dir(), wid, run_id);
+        if asked {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+        asked
     }
 
-    pub fn push(&self, event: Value) {
+    pub fn push(&self, mut event: Value) {
+        live_runs::record(self.api.repos.data_dir(), &mut event);
         self.api.publish(vec![event]);
     }
 
@@ -354,17 +373,13 @@ impl Flow {
         }
     }
 
-    /// Each node's outputs for the panel: long text cut.
-    /// ponytail: a file ref goes without its `url` (the signed media links are the Python
-    /// backend's media server, as `with_url` leaves a ref whose link can't be made).
-    fn summary(&self) -> Value {
-        Value::Object(self.outputs.iter().map(|(nid, outs)| (nid.clone(), Value::Object(outs.as_object().into_iter().flatten().map(|(p, v)| (p.clone(), preview_value(v, 0))).collect()))).collect())
+    /// Each node's outputs for the panel: long text cut, file refs with a fresh link.
+    fn summary(&self, data_dir: &std::path::Path) -> Value {
+        Value::Object(self.outputs.iter().map(|(nid, outs)| (nid.clone(), Value::Object(outs.as_object().into_iter().flatten().map(|(p, v)| (p.clone(), preview_value(data_dir, v, 0))).collect()))).collect())
     }
 }
 
-fn is_file_ref(value: &Value) -> bool {
-    value.get("path").is_some_and(truthy) && value.get("kind").is_some_and(Value::is_string)
-}
+use super::nodes::files::is_file_ref;
 
 fn cut(text: &str, cap: usize) -> Value {
     if text.chars().count() <= cap {
@@ -374,19 +389,15 @@ fn cut(text: &str, cap: usize) -> Value {
     }
 }
 
-fn preview_value(value: &Value, depth: usize) -> Value {
+fn preview_value(data_dir: &std::path::Path, value: &Value, depth: usize) -> Value {
     if is_file_ref(value) {
-        let mut out = value.clone();
-        if let Some(fields) = out.as_object_mut() {
-            fields.remove("url");
-        }
-        return out;
+        return nodes::files::with_url(data_dir, value);
     }
     match value {
         Value::String(s) => cut(s, 4000),
-        Value::Array(items) => Value::Array(items.iter().take(50).map(|i| preview_value(i, depth + 1)).collect()),
+        Value::Array(items) => Value::Array(items.iter().take(50).map(|i| preview_value(data_dir, i, depth + 1)).collect()),
         Value::Object(_) if depth > 3 => json!("…"),
-        Value::Object(fields) => Value::Object(fields.iter().take(50).map(|(k, v)| (k.clone(), preview_value(v, depth + 1))).collect()),
+        Value::Object(fields) => Value::Object(fields.iter().take(50).map(|(k, v)| (k.clone(), preview_value(data_dir, v, depth + 1))).collect()),
         other => other.clone(),
     }
 }
@@ -949,7 +960,7 @@ pub fn run_workflow(api: Arc<Api>, rt: Handle, workflow_id: &str, start: Start) 
     run.stack.push(wid.clone());
     let run_id = Some(start.run_id).filter(|r| !r.is_empty()).unwrap_or_else(short_id);
     run.live = Some((wid.clone(), run_id.clone()));
-    register(&wid, &run_id, &run.cancel);
+    register(run.api.repos.data_dir(), &wid, &run_id, &run.cancel);
     let started = now();
     announce_run(&run, &wf, "working", "Running", &run_id, &caller);
     let plan = fill_labels(plan_steps(&run, &mut flow, &starts), &nodes, &ctx);
@@ -972,7 +983,7 @@ pub fn run_workflow(api: Arc<Api>, rt: Handle, workflow_id: &str, start: Start) 
     run.push(end);
     let detail = if stopped { STOPPED.to_string() } else if ok { Some(error.clone()).filter(|e| !e.is_empty()).unwrap_or_else(|| "Finished".into()) } else { Some(error.clone()).filter(|e| !e.is_empty()).unwrap_or_else(|| "Failed".into()) };
     announce_run(&run, &wf, if ok || stopped { "done" } else { "error" }, &detail, &run_id, &caller);
-    let node_outputs = flow.summary();
+    let node_outputs = flow.summary(run.api.repos.data_dir());
     let mut record = json!({"run": run_id, "started": started, "ended": now(), "ok": ok, "error": error, "trigger_id": start.trigger_id, "steps": steps, "node_outputs": node_outputs});
     let returned = ctx.get(RETURN_KEY).and_then(Value::as_object).cloned().unwrap_or_default();
     let title: String = expr::as_text(ctx.get("run_title").filter(|t| truthy(t)).or(returned.get("run_title")).unwrap_or(&Value::Null)).trim().chars().take(120).collect();
@@ -1168,7 +1179,7 @@ pub fn run_node(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &str, per
     run.stack.push(wid.clone());
     let run_id = short_id();
     run.live = Some((wid.clone(), run_id.clone()));
-    register(&wid, &run_id, &run.cancel);
+    register(run.api.repos.data_dir(), &wid, &run_id, &run.cancel);
     let started = now();
     run.push(json!({"type": "workflow_run", "id": wid, "run": run_id, "state": "started", "conv": "", "name": text(wf.get("name")),
         "plan": [{"node": nid, "label": flow.name(&nid), "type": text(node.get("type"))}]}));
@@ -1193,7 +1204,7 @@ pub fn run_node(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &str, per
         end["error"] = json!(error);
     }
     run.push(end);
-    let node_outputs = flow.summary();
+    let node_outputs = flow.summary(run.api.repos.data_dir());
     let steps = flow.order.clone();
     run.append_run(&wid, json!({"run": run_id, "started": started, "ended": now(), "ok": ok, "error": error, "trigger_id": format!("node:{nid}"), "steps": steps, "node_outputs": node_outputs}));
     let mut out = json!({"ok": ok, "error": error, "id": wid, "run": run_id, "steps": steps, "node_outputs": node_outputs});
@@ -1251,8 +1262,27 @@ pub async fn run_workflow_node(api: Arc<Api>, args: Fields) -> Result<Value, Str
     blocking(move |rt| run_node(api, rt, &wid, &nid, true)).await
 }
 
-pub async fn stop_workflow(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    Ok(json!({"ok": true, "stopped": stop(&text(args.get("workflow_id")), &text(args.get("run_id")))}))
+pub async fn stop_workflow(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let data_dir = api.repos.data_dir().to_path_buf();
+    let (wid, rid) = (text(args.get("workflow_id")), text(args.get("run_id")));
+    let stopped = tokio::task::spawn_blocking(move || stop(&data_dir, &wid, &rid)).await.unwrap_or(false);
+    Ok(json!({"ok": true, "stopped": stopped}))
+}
+
+/// The live events of every run of the last day, from any process, and the hidden cards.
+pub async fn workflow_run_snapshot(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    let data_dir = api.repos.data_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || json!({"ok": true, "events": live_runs::snapshot(&data_dir), "dismissed": live_runs::dismissed(&data_dir)})).await.map_err(|e| e.to_string())
+}
+
+pub async fn dismiss_workflow_run(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let data_dir = api.repos.data_dir().to_path_buf();
+    let (chat, rid) = (text(args.get("chat_id")), text(args.get("run_id")));
+    let done = tokio::task::spawn_blocking(move || live_runs::dismiss(&data_dir, &chat, &rid)).await.map_err(|e| e.to_string())?;
+    Ok(match done {
+        Ok(()) => json!({"ok": true}),
+        Err(why) => json!({"ok": false, "error": why}),
+    })
 }
 
 pub async fn emit_workflow_trigger(api: Arc<Api>, args: Fields) -> Result<Value, String> {
@@ -1296,10 +1326,12 @@ mod tests {
     #[test]
     fn stop_reaches_registered_runs() {
         let flag = Arc::new(AtomicBool::new(false));
-        register("wf-stop-test", "r1", &flag);
-        assert!(stop("wf-stop-test", ""));
+        let dir = std::env::temp_dir().join(format!("wf-stop-{}", uuid4()));
+        register(&dir, "wf-stop-test", "r1", &flag);
+        assert!(stop_here("wf-stop-test", ""));
         assert!(flag.load(Ordering::SeqCst));
         unregister("wf-stop-test", "r1");
-        assert!(!stop("wf-stop-test", ""));
+        assert!(!stop_here("wf-stop-test", ""));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

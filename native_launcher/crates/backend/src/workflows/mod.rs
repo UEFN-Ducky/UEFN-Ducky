@@ -3,6 +3,7 @@
 //! [`routes`] the parity tests' probes of the pure parts.
 
 pub mod bundles;
+pub mod services;
 pub mod catalog;
 pub mod expr;
 pub mod graph;
@@ -53,6 +54,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
         "run_workflow_node" => runner::run_workflow_node,
         "stop_workflow" => runner::stop_workflow,
         "emit_workflow_trigger" => runner::emit_workflow_trigger,
+        "workflow_run_snapshot" => runner::workflow_run_snapshot,
+        "dismiss_workflow_run" => runner::dismiss_workflow_run,
     }
 }
 
@@ -81,12 +84,31 @@ pub fn probe(what: &str, body: &Value) -> Value {
     }
 }
 
-/// The probe routes, only under the parity tests (they mark their environment).
-pub fn routes(_api: Arc<Api>) -> Router {
-    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
-        return Router::new();
+/// `/workflow-media/<sig>/<token>/<name>`: a file a run linked (`files.resolve_media`).
+/// ponytail: the whole file in one answer, no Range; add Range when long videos stutter.
+async fn workflow_media(api: Arc<Api>, sig: String, token: String) -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    let data_dir = api.repos.data_dir().to_path_buf();
+    let found = tokio::task::spawn_blocking(move || nodes::files::resolve_media(&data_dir, &sig, &token)).await.unwrap_or_else(|e| Err(e.to_string()));
+    let Ok(path) = found else { return (StatusCode::NOT_FOUND, "not found").into_response() };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, nodes::files::content_type(&path)), (header::CACHE_CONTROL, "no-store")], bytes).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
-    Router::new().route("/__rs/workflows/{what}", post(|Path(what): Path<String>, Json(body): Json<Value>| async move { Json(probe(&what, &body)) }))
+}
+
+/// The media links of run files, and (only under the parity tests, which mark their
+/// environment) the probes.
+pub fn routes(api: Arc<Api>) -> Router {
+    let media = Router::new().route(
+        "/workflow-media/{sig}/{token}/{name}",
+        axum::routing::get(move |Path((sig, token, _name)): Path<(String, String, String)>| workflow_media(api.clone(), sig, token)),
+    );
+    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
+        return media;
+    }
+    media.route("/__rs/workflows/{what}", post(|Path(what): Path<String>, Json(body): Json<Value>| async move { Json(probe(&what, &body)) }))
 }
 
 #[cfg(test)]

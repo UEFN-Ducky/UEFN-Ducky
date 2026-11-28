@@ -1,0 +1,240 @@
+//! Run state every process can see, and Stop across processes (`automations/live_runs.py`).
+//!
+//! Each run has `workflow-runs/<sha256(wid\0run)>.json` in AppData (its live events, its
+//! process); Stop from any process drops a `.stop` file beside it, which the running
+//! process sees at its next step boundary or wait tick.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::api::uuid4;
+use crate::store::now;
+
+const DAY_S: f64 = 86400.0;
+const KINDS: [&str; 3] = ["workflow_run", "workflow_step", "workflow_output"];
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn directory(data_dir: &Path) -> PathBuf {
+    data_dir.join("workflow-runs")
+}
+
+fn path(data_dir: &Path, workflow_id: &str, run_id: &str, suffix: &str) -> PathBuf {
+    let key: String = Sha256::digest(format!("{workflow_id}\0{run_id}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    directory(data_dir).join(key + suffix)
+}
+
+#[allow(clippy::disallowed_methods)] // the run's blocking thread
+fn write(path: &Path, data: &Value) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temporary = path.with_file_name(format!("{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), uuid4().replace('-', "")));
+    if std::fs::write(&temporary, serde_json::to_vec(data).unwrap_or_default()).is_ok() && std::fs::rename(&temporary, path).is_ok() {
+        return;
+    }
+    let _ = std::fs::remove_file(&temporary);
+}
+
+#[allow(clippy::disallowed_methods)]
+fn read(path: &Path) -> Option<Value> {
+    serde_json::from_slice::<Value>(&std::fs::read(path).ok()?).ok().filter(Value::is_object)
+}
+
+/// `psutil.Process().create_time()` of a process; None when it isn't running.
+#[cfg(windows)]
+fn process_started(pid: u32) -> Option<f64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: plain Win32 calls on a handle this function opens and closes.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        let mut code = 0u32;
+        let times = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        let alive = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE;
+        CloseHandle(handle);
+        if times == 0 || !alive {
+            return None;
+        }
+        let ticks = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+        Some(ticks as f64 / 1e7 - 11_644_473_600.0)
+    }
+}
+
+#[cfg(not(windows))]
+fn process_started(pid: u32) -> Option<f64> {
+    // ponytail: no start time off Windows; a live pid counts as the same process.
+    Path::new(&format!("/proc/{pid}")).exists().then_some(0.0)
+}
+
+fn own_start() -> f64 {
+    process_started(std::process::id()).unwrap_or(0.0)
+}
+
+/// `start`.
+pub fn start(data_dir: &Path, workflow_id: &str, run_id: &str) {
+    let _held = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    write(
+        &path(data_dir, workflow_id, run_id, ".json"),
+        &json!({"id": workflow_id, "run": run_id, "pid": std::process::id(), "process_started": own_start(), "started": now(), "state": "started", "events": []}),
+    );
+}
+
+/// `record`: a live event joins its run's file (one per step and kind; the start stays).
+pub fn record(data_dir: &Path, event: &mut Value) {
+    let kind = event.get("type").and_then(Value::as_str).unwrap_or_default().to_string();
+    if !KINDS.contains(&kind.as_str()) {
+        return;
+    }
+    let (wid, rid) = (event["id"].as_str().unwrap_or_default().to_string(), event["run"].as_str().unwrap_or_default().to_string());
+    if wid.is_empty() || rid.is_empty() {
+        return;
+    }
+    let file = path(data_dir, &wid, &rid, ".json");
+    let _held = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(mut data) = read(&file) else { return };
+    let sequence = data["sequence"].as_i64().unwrap_or(0) + 1;
+    data["sequence"] = json!(sequence);
+    event["workflow_sequence"] = json!(sequence);
+    let key = |e: &Value| (e["type"].clone(), e.get("node").cloned().unwrap_or(Value::Null), e.get("source").cloned().unwrap_or(Value::Null));
+    let mine = key(event);
+    let mut events: Vec<Value> = data["events"].as_array().cloned().unwrap_or_default();
+    events.retain(|e| key(e) != mine || (e["type"] == "workflow_run" && e["state"] == "started"));
+    events.push(event.clone());
+    data["events"] = Value::Array(events);
+    if kind == "workflow_run" {
+        data["state"] = event.get("state").cloned().unwrap_or(Value::Null);
+        if data["state"] != "started" {
+            data["ended"] = json!(now());
+        }
+    }
+    write(&file, &data);
+}
+
+fn alive(data: &Value) -> bool {
+    let (Some(pid), Some(started)) = (data["pid"].as_u64(), data["process_started"].as_f64()) else { return false };
+    process_started(pid as u32).is_some_and(|found| (found - started).abs() < 0.01 || cfg!(not(windows)))
+}
+
+/// `runs`: every run of the last day (of one workflow); one whose process ended shows stopped.
+#[allow(clippy::disallowed_methods)]
+pub fn runs(data_dir: &Path, workflow_id: &str) -> Vec<Value> {
+    let _held = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let Ok(entries) = std::fs::read_dir(directory(data_dir)) else { return Vec::new() };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let file = entry.path();
+        if file.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(mut data) = read(&file) else { continue };
+        let Some(started) = data["started"].as_f64() else { continue };
+        if data["ended"].as_f64().unwrap_or(started) < now() - DAY_S {
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(file.with_extension("stop"));
+            continue;
+        }
+        if !workflow_id.is_empty() && data["id"] != workflow_id {
+            continue;
+        }
+        if data["state"] == "started" && !alive(&data) {
+            data["state"] = json!("stopped");
+            data["ended"] = json!(now());
+            let stopped = json!({"type": "workflow_run", "id": data["id"], "run": data["run"], "state": "stopped", "error": "The process running this workflow ended."});
+            if let Some(events) = data["events"].as_array_mut() {
+                events.push(stopped);
+            }
+        }
+        found.push(data);
+    }
+    found.sort_by(|a, b| a["started"].as_f64().unwrap_or(0.0).total_cmp(&b["started"].as_f64().unwrap_or(0.0)));
+    found
+}
+
+/// `stop`: ask whichever process runs it to stop. True when one was going.
+#[allow(clippy::disallowed_methods)]
+pub fn stop(data_dir: &Path, workflow_id: &str, run_id: &str) -> bool {
+    let mut stopped = false;
+    for data in runs(data_dir, workflow_id) {
+        let rid = data["run"].as_str().unwrap_or_default();
+        if data["state"] == "started" && (run_id.is_empty() || rid == run_id) {
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(path(data_dir, workflow_id, rid, ".stop"));
+            stopped = true;
+        }
+    }
+    stopped
+}
+
+/// `cancelled`: another process asked this run to stop.
+#[allow(clippy::disallowed_methods)]
+pub fn cancelled(data_dir: &Path, workflow_id: &str, run_id: &str) -> bool {
+    path(data_dir, workflow_id, run_id, ".stop").exists()
+}
+
+/// `running`.
+pub fn running(data_dir: &Path, workflow_id: &str) -> bool {
+    runs(data_dir, workflow_id).iter().any(|d| d["state"] == "started")
+}
+
+/// `snapshot`: every live event of every run of the last day.
+pub fn snapshot(data_dir: &Path) -> Vec<Value> {
+    runs(data_dir, "").into_iter().flat_map(|d| d["events"].as_array().cloned().unwrap_or_default()).collect()
+}
+
+// --------------------------------------------------------------------------- chat cards
+
+fn dismissals(data_dir: &Path) -> PathBuf {
+    data_dir.join("workflow-card-dismissals")
+}
+
+/// `chat_cards.dismiss`: hide a run's card in a chat (every process sees it).
+pub fn dismiss(data_dir: &Path, chat_id: &str, run_id: &str) -> Result<(), String> {
+    if chat_id.is_empty() || run_id.is_empty() || chat_id.len() > 256 || run_id.len() > 256 {
+        return Err("A chat ID and run ID are required".into());
+    }
+    let key: String = Sha256::digest(crate::store::pyjson::dumps_ascii(&json!([chat_id, run_id])).as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    write(&dismissals(data_dir).join(key + ".json"), &json!({"chat_id": chat_id, "run_id": run_id}));
+    Ok(())
+}
+
+/// `chat_cards.dismissed`: every hidden card.
+#[allow(clippy::disallowed_methods)]
+pub fn dismissed(data_dir: &Path) -> Vec<Value> {
+    let Ok(entries) = std::fs::read_dir(dismissals(data_dir)) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+        .filter_map(|e| read(&e.path()))
+        .filter(|item| item["chat_id"].is_string() && item["run_id"].is_string())
+        .map(|item| json!({"chat_id": item["chat_id"], "run_id": item["run_id"]}))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_file_reaches_the_run() {
+        let dir = std::env::temp_dir().join(format!("wf-live-{}", uuid4()));
+        start(&dir, "wf", "r1");
+        let mut event = json!({"type": "workflow_step", "id": "wf", "run": "r1", "node": "n", "state": "running"});
+        record(&dir, &mut event);
+        assert_eq!(event["workflow_sequence"], 1);
+        assert!(running(&dir, "wf"));
+        assert!(!cancelled(&dir, "wf", "r1"));
+        assert!(stop(&dir, "wf", ""));
+        assert!(cancelled(&dir, "wf", "r1"));
+        assert_eq!(snapshot(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
