@@ -414,6 +414,20 @@ def test_changeset_revert_and_export_pass_through(project, rust_store) -> None:
         assert _as(rust_store, project, name, {"run_id": "r"}) == {"error": f"{name} is not a Rust tool"}
 
 
+def test_allow_everything_overrides_ask_before_changes(project, rust_store) -> None:
+    from backend.store.repos import kv
+
+    agent = {"conv_id": "c-ask-1", "run_id": "run-ask", "coding_agent": "codex"}
+    kv.set_doc("workspace_state", "agent_mode:c-ask-1", "ask")
+    kv.set_doc("workspace_state", "agent_allow:c-ask-1", ["*"])
+    try:
+        assert _as(rust_store, project, "workspace_write_file", {"relative_path": "allowed.txt", "content": "ok\n"}, **agent)["ok"] is True
+        assert (project / "allowed.txt").read_text() == "ok\n"
+    finally:
+        kv.delete_doc("workspace_state", "agent_allow:c-ask-1")
+        kv.delete_doc("workspace_state", "agent_mode:c-ask-1")
+
+
 def test_a_group_lists_its_runs_and_its_leader_archives_them(project, rust_store) -> None:
     member = {"conv_id": "c1", "run_id": "run-g", "group_id": "g1", "leader_conv_id": "l1"}
     _as(rust_store, project, "workspace_write_file", {"relative_path": "g.txt", "content": "hi\n"}, **member)

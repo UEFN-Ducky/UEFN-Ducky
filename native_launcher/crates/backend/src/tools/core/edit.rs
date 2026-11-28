@@ -50,14 +50,21 @@ async fn lane_for(conv_id: &str, env: &Env) -> Option<Vec<String>> {
     lanes::anchor_lane(env, Some(&lane), &field(member, "lane_root"))
 }
 
-/// The chat is set to "Ask before changes". A row that can't be read counts as asking:
-/// the person asked to be asked, so never write unasked.
+/// The chat is set to "Ask before changes" and no "Allow everything" covers it
+/// (`permission_mode == ask`). A row that can't be read counts as asking: the person asked
+/// to be asked, so never write unasked.
 async fn asks_first(conv_id: &str) -> bool {
     let Ok(store) = REPOS.store().await else { return true };
-    match crate::store::kv::get_doc(store, "workspace_state", format!("agent_mode:{conv_id}")).await {
+    let asks = match crate::store::kv::get_doc(store, "workspace_state", format!("agent_mode:{conv_id}")).await {
         Ok(doc) => doc.as_ref().and_then(Value::as_str) == Some("ask"),
         Err(_) => true,
+    };
+    if !asks {
+        return false;
     }
+    let (rows, conv) = (crate::tools::panel::permission::Kv::open().await, conv_id.to_string());
+    let everything = tokio::task::spawn_blocking(move || crate::tools::panel::permission::allows_everything(&rows, &conv));
+    !everything.await.unwrap_or(false)
 }
 
 /// The pipeline and who is writing, for one call.
