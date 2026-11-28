@@ -5,6 +5,7 @@ word (a member works alone, a lead uses its plan, archived or missing receivers)
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import pytest
@@ -54,7 +55,27 @@ _CALLS = [
     ("ducky_agent_send", {"to": "m2", "message": "status?", "sender": "m1"}),
     ("ducky_agent_send", {"to": "m1", "message": "also do X", "sender": "lead"}),
     ("ducky_agent_inbox", {"conv_id": "m1"}),
+    ("ducky_group_create", {"name": " Scouts "}),
+    ("ducky_create_folder", {"name": ""}),
+    ("ducky_group_add_member", {"group_id": "hub", "conv_id": "loner"}),
+    ("ducky_group_add_member", {"group_id": "loner", "conv_id": "m1"}),
+    ("ducky_group_add_member", {"group_id": "hub", "conv_id": "nobody"}),
+    ("ducky_group_invite", {"group_id": "hub", "ducky": "no-such-ducky"}),
+    ("ducky_group_invite", {"group_id": "hub", "ducky": "   "}),
+    ("ducky_team_status", {"plugin": "../bad"}),
+    ("ducky_team_lock", {"plugin": "../bad", "unit": "x"}),
+    ("ducky_agent_list", {"sender": "lead"}),
+    ("ducky_agent_list", {}),
+    ("ducky_agent_transcript", {"conv_id": " nobody "}),
+    ("ducky_agent_transcript", {"conv_id": "m1"}),
+    ("ducky_agent_stop", {"conv_id": "nobody"}),
+    ("ducky_agent_stop", {"conv_id": "m1", "cascade": True}),
+    ("ducky_append_chat_message", {"conv_id": "m1", "role": "assistant", "content": "   "}),
+    ("ducky_append_chat_message", {"conv_id": "nobody", "role": "user", "content": "note"}),
+    ("ducky_append_chat_message", {"conv_id": "m1", "role": "user", "content": "note"}),
 ]
+
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}")
 
 
 @pytest.fixture
@@ -73,6 +94,11 @@ def team(rust_store, python, account, tmp_path, monkeypatch):
     store._repo()
 
     def reset() -> None:
+        conn = db.connect()
+        with db.write_txn(conn):  # groups a call made, and notes it appended
+            conn.execute("DELETE FROM messages")
+            conn.execute("DELETE FROM conversations")
+            conn.execute("DELETE FROM folders")
         for doc in _CHATS:
             chats.conv_save(_LIST, json.loads(json.dumps(doc)), messages=None)
         conn = db.connect()
@@ -90,12 +116,26 @@ def _rust(rust: Any, name: str, args: dict) -> dict:
     return reply
 
 
+def _stable(value: Any) -> Any:
+    """New ids and times differ between the two runs; agent rows in id order."""
+    if isinstance(value, dict):
+        out = {k: ("<t>" if k in ("ts", "updated", "created") else _stable(v)) for k, v in value.items()}
+        if isinstance(out.get("agents"), list):
+            out["agents"] = sorted(out["agents"], key=lambda row: str(row.get("id")))
+        return out
+    if isinstance(value, list):
+        return [_stable(v) for v in value]
+    if isinstance(value, str):
+        return _UUID.sub("<id>", value)
+    return value
+
+
 def _shown(result: dict) -> Any:
     text = result["content"][0]["text"]
     try:
-        return [result.get("isError", False), json.loads(text)]
+        return [result.get("isError", False), _stable(json.loads(text))]
     except ValueError:
-        return [result.get("isError", False), text]
+        return [result.get("isError", False), _stable(text)]
 
 
 @pytest.mark.parametrize("call", _CALLS, ids=[f"{i}-{c[0]}" for i, c in enumerate(_CALLS)])
