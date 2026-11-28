@@ -1,13 +1,13 @@
 //! The context meter's parts (`frontend/ui_web/context_tokens.py`): what a message counts,
 //! the breakdown rows and their labels and colors.
 //!
-//! ponytail: counting is the `len / 3.2` fallback Python uses when tiktoken is missing.
-//! Python's exact counts (`cl100k_base`, per-model for OpenAI) need a BPE crate whose output
-//! equals tiktoken's; `count_tokens` is the one place it goes. The whole report
-//! (`compute_context_report`) also needs the system prompt and tool sets, which Python
-//! still builds, so the meter's methods stay on Python until both are here.
+//! Tokens are counted with `tiktoken-rs`, the same BPE ranks as Python's `tiktoken`.
+
+use std::sync::LazyLock;
 
 use serde_json::{json, Map, Value};
+use tiktoken_rs::tokenizer::{self, Tokenizer};
+use tiktoken_rs::CoreBPE;
 
 use super::format::{self, Fmt};
 use crate::store::pyjson::{dumps, pystr, truthy};
@@ -32,9 +32,36 @@ const ROWS: [(&str, &str, &str); 13] = [
     ("draft", "Draft", "#38bdf8"),
 ];
 
-/// `count_tokens`.
-pub fn count_tokens(text: &str, _model: &str, _provider: &str) -> i64 {
-    format::rough_tokens(text)
+static CL100K: LazyLock<Option<CoreBPE>> = LazyLock::new(|| tiktoken_rs::cl100k_base().ok());
+static O200K: LazyLock<Option<CoreBPE>> = LazyLock::new(|| tiktoken_rs::o200k_base().ok());
+static P50K: LazyLock<Option<CoreBPE>> = LazyLock::new(|| tiktoken_rs::p50k_base().ok());
+static R50K: LazyLock<Option<CoreBPE>> = LazyLock::new(|| tiktoken_rs::r50k_base().ok());
+
+/// `_encoding_for_model`: the model's own encoding for OpenAI models, else `cl100k_base`.
+fn encoding_for(model: &str, provider: &str) -> Option<&'static CoreBPE> {
+    let (m, p) = (model.to_lowercase(), provider.to_lowercase());
+    let openai = p == "openai" || m.contains("gpt") || m.starts_with("o1") || m.starts_with("o3");
+    let encoding = match openai.then(|| tokenizer::get_tokenizer(model)).flatten() {
+        Some(Tokenizer::O200kBase) => &O200K,
+        Some(Tokenizer::P50kBase | Tokenizer::P50kEdit) => &P50K,
+        Some(Tokenizer::R50kBase | Tokenizer::Gpt2) => &R50K,
+        _ => &CL100K,
+    };
+    encoding.as_ref().or(CL100K.as_ref())
+}
+
+/// `count_tokens`: tiktoken's count, or `len / 3.2` when no encoding loads.
+///
+/// ponytail: special-token text (`<|endoftext|>`) is counted as plain text; Python's
+/// `encode` raises on it, so the meter there fails where this counts.
+pub fn count_tokens(text: &str, model: &str, provider: &str) -> i64 {
+    if text.is_empty() {
+        return 0;
+    }
+    match encoding_for(model, provider) {
+        Some(bpe) => bpe.encode_ordinary(text).len() as i64,
+        None => format::rough_tokens(text),
+    }
 }
 
 /// Python's `str.splitlines()`: every line break it knows, none kept.

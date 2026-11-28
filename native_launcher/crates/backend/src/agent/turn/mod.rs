@@ -15,6 +15,8 @@ pub mod format;
 pub mod guard;
 pub mod guards;
 pub mod history;
+pub mod prompt;
+pub mod prompt_text;
 pub mod push;
 pub mod questions;
 pub mod run;
@@ -131,6 +133,48 @@ pub async fn probe(what: &str, body: &Value) -> Value {
             let raw = &body["raw"];
             let (failed, payloads) = evidence::result_payloads(raw);
             json!({"failed": failed, "payloads": payloads, "check": evidence::is_check_tool(&text(&body["name"]), &body["arguments"])})
+        }
+        "prompt" => {
+            let s = |key: &str| text(&body[key]);
+            let beta = body["beta"].as_array().map(|b| (b[0] == json!(true), b[1] == json!(true), text(&b[2])));
+            let memory = body["memory"].as_array().map(|m| (text(&m[0]), text(&m[1])));
+            let input = prompt::PromptInputs {
+                listener_port: body["listener_port"].as_u64().unwrap_or(4200) as u16,
+                project_root: s("project_root"),
+                folder_project: body["folder_project"] == json!(true),
+                beta,
+                skill_text: s("skill_text"),
+                compact_skill_text: body["compact_skill_text"].as_str().map(String::from),
+                mode_suffix: s("mode_suffix"),
+                ducky_name: s("ducky_name"),
+                ducky_personality: s("ducky_personality"),
+                local_slim: body["local_slim"] == json!(true),
+                memory,
+                plan_block: s("plan_block"),
+                plan_protocol: s("plan_protocol"),
+                mcp_instructions: s("mcp_instructions"),
+                desktop_plugins_block: s("desktop_plugins_block"),
+                mcp_plugins_block: s("mcp_plugins_block"),
+                needs_name: body["needs_name"] == json!(true),
+                tool_index_block: s("tool_index_block"),
+                strict_protection: body["strict_protection"] == json!(true),
+                toon: body["toon"] == json!(true),
+            };
+            let platform = match body["platform"].as_str() {
+                Some("linux") => prompt::Platform::Linux,
+                Some("mac") => prompt::Platform::Mac,
+                _ => prompt::Platform::Windows,
+            };
+            let parts = prompt::system_prompt_parts(&input, platform);
+            let omit: Vec<String> = body["omit"].as_array().map(|o| o.iter().map(text).collect()).unwrap_or_default();
+            let omit: Vec<&str> = omit.iter().map(String::as_str).collect();
+            let assembled = prompt::assemble_system_prompt(&parts, &omit, platform);
+            json!({"parts": parts, "prompt": assembled})
+        }
+        "tokens" => {
+            let (model, provider) = (text(&body["model"]), text(&body["provider"]));
+            let counts: Vec<i64> = body["texts"].as_array().into_iter().flatten().map(|t| context::count_tokens(&text(t), &model, &provider)).collect();
+            json!({"counts": counts})
         }
         "context" => {
             let messages = body["messages"].as_array().cloned().unwrap_or_default();

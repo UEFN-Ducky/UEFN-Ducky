@@ -1,6 +1,6 @@
-"""The context meter's parts: both backends read a message as the same text, count its
-images the same, and split a prompt block into the same rows (on the ``len / 3.2`` count;
-the tokenizer's exact counts come with the BPE port)."""
+"""The context meter's parts: both backends count the same tokens (tiktoken's encodings),
+read a message as the same text, count its images the same, and split a prompt block into
+the same rows."""
 
 from __future__ import annotations
 
@@ -19,8 +19,7 @@ _MARKDOWN = "intro line\n## Rules\n- one\r\n- two\n##Not a heading\n## \nlast\n\
 
 
 @pytest.mark.parametrize("fmt", ["toon", "json"])
-def test_meter_parts_read_the_same(rust_store, monkeypatch, fmt) -> None:
-    monkeypatch.setattr(context_tokens, "_encoding_for_model", lambda model, provider: None)
+def test_meter_parts_read_the_same(rust_store, fmt) -> None:
     status, reply = rust_store.request("/__rs/agent/turn/context", {"messages": _MESSAGES, "markdown": _MARKDOWN, "fmt": fmt})
     assert status == 200, reply
     rows = []
@@ -31,3 +30,15 @@ def test_meter_parts_read_the_same(rust_store, monkeypatch, fmt) -> None:
     assert reply["rows"] == rows
     assert reply["sections"] == context_tokens._split_sections(_MARKDOWN, model="", provider="", preamble_label="Preamble")
     assert reply["last_user"] == context_tokens._last_user_message(_MESSAGES)
+
+
+_TEXTS = ["", "hello world", "  indented\n\tcode() { return 1; }", "é ü 日本語 🦆 emoji", "x" * 5000,
+          '{"ok": true, "data": [1, 2.5, null]}', "word " * 300]
+_MODELS = [("", ""), ("claude-opus-5-5", "anthropic"), ("gpt-4o", "openai"), ("gpt-4", ""), ("o3-mini", ""),
+           ("text-davinci-003", "openai"), ("llama3", "ollama"), ("made-up", "openai")]
+
+
+@pytest.mark.parametrize(("model", "provider"), _MODELS)
+def test_token_counts_match_tiktoken(rust_store, model, provider) -> None:
+    status, reply = rust_store.request("/__rs/agent/turn/tokens", {"texts": _TEXTS, "model": model, "provider": provider})
+    assert status == 200 and reply["counts"] == [context_tokens.count_tokens(t, model, provider) for t in _TEXTS]
