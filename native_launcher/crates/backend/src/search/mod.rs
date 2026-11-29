@@ -8,6 +8,7 @@
 
 pub mod chunker;
 pub mod embedder;
+pub mod hints;
 pub mod indexer;
 pub mod query;
 pub mod verse_digests;
@@ -144,6 +145,11 @@ async fn probe(State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body)
                     Value::Array(rows.collect())
                 }))
                 .await
+            }
+            "skill_hint" => {
+                let conv = body["conv"].as_object().cloned();
+                let limit = match int(&body["limit"]) { n if n > 0 => n as usize, _ => 3 };
+                Ok(Value::String(hints::skill_hint(&api, &pystr(&body["text"]), conv.as_ref(), truthy(&body["from_workflow"]), limit).await))
             }
             _ => Err(format!("no probe {what}")),
         }
