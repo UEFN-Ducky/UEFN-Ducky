@@ -168,6 +168,7 @@ async fn probe(api: &Api, what: &str, body: &Value) -> Value {
         "tick_claim" => tick_claim::probe(api, body).await,
         "file_changes" => file_changes::probe(api, body).await,
         "runner_usage" => runner::usage::probe(body),
+        "runner_checkpoint" => runner::checkpoint::probe(body),
         "runner_prep" => {
             let body = body.clone();
             tokio::task::spawn_blocking(move || runner::prep::probe(&body)).await.unwrap_or_else(|err| json!({"ok": false, "error": err.to_string()}))
