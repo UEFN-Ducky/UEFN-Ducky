@@ -26,7 +26,28 @@ pub const DEFAULT_HOLD: Duration = Duration::from_secs(30);
 /// Paths the Rust backend answers: an entry ending in `/` is a prefix, any other the whole
 /// path (`/__panel_api/get_settings`). A call moves to Rust by adding its path here, and
 /// back to Python by removing it.
-pub const RUST_PATHS: &[&str] = &["/__rs/", "/__panel_api/get_appearance"];
+pub const RUST_PATHS: &[&str] = &[
+    "/__rs/",
+    "/__panel_api/get_appearance",
+    // The sidebar's folders and chats (R5.7): a move or delete stops the chat's agent.
+    "/__panel_api/list_folders",
+    "/__panel_api/list_conversations",
+    "/__panel_api/list_all_conversations",
+    "/__panel_api/list_conversations_for_file",
+    "/__panel_api/create_folder",
+    "/__panel_api/rename_folder",
+    "/__panel_api/rename_conversation",
+    "/__panel_api/set_muted",
+    "/__panel_api/delete_folder",
+    "/__panel_api/delete_conversation",
+    "/__panel_api/move_conversation",
+    "/__panel_api/apply_sidebar_layout",
+    "/__panel_api/group_set_leader",
+    "/__panel_api/group_remove",
+    "/__panel_api/list_local_chats",
+    "/__panel_api/adopt_local_chats",
+    "/__panel_api/delete_local_chats",
+];
 
 /// The question broker (`backend/src/panel_rest/ui_rpc.rs`) lives in one process: the
 /// tools' requests (`/__panel_rpc`) and the windows' answers to them move to Rust together,

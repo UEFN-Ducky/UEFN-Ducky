@@ -2,7 +2,7 @@
 //! `frontend/ui_web/chats/`): every ducky, group and folder is in one list.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -25,6 +25,8 @@ mod local;
 mod merge;
 mod messages;
 mod moves;
+mod notices;
+mod stop;
 mod teams;
 pub(crate) mod tools;
 
@@ -122,13 +124,67 @@ struct Sidebar<'a> {
     who: Who,
     /// The custom duckies that still have their picture.
     custom: HashSet<String>,
+    /// Each chat's placement as this call read it (`_held`): a save keeps what another
+    /// writer changed since in the fields this call left alone.
+    held: std::sync::Mutex<HashMap<String, Fields>>,
 }
 
 async fn sidebar(api: &Api) -> Result<Sidebar<'_>, String> {
     imported(api, "chats", "chats").await?;
     let custom = custom_duckies(api.repos.data_dir()).await;
     let roots = tokio::sync::OnceCell::new();
-    Ok(Sidebar { api, roots, chats: api.repos.chats().await.map_err(failed)?, who: api.repos.who().await.map_err(failed)?, custom })
+    Ok(Sidebar { api, roots, chats: api.repos.chats().await.map_err(failed)?, who: api.repos.who().await.map_err(failed)?, custom, held: Default::default() })
+}
+
+/// `_DUCKY_SETTINGS`: what a settings edit sets; a turn holds a copy loaded before it.
+const DUCKY_SETTINGS: [&str; 10] =
+    ["ducky_style", "ducky_name", "profile_id", "ducky_personality", "tts_voice", "tts_speed", "thinking_effort", "web_access_allowed", "web_access_denied", "web_fetch_urls"];
+/// `_PLACEMENT`: where a chat sits and what it's called (mute rides along).
+const PLACEMENT: [&str; 6] = ["title", "folder_id", "sort_order", "parent_conv_id", "leader_conv_id", "muted"];
+
+fn placement(chat: &Fields) -> Fields {
+    PLACEMENT.iter().map(|name| (name.to_string(), chat.get(*name).cloned().unwrap_or(Value::Null))).collect()
+}
+
+/// `_keep_newer_settings`: saving an older copy never puts back the voice, name or style
+/// the person changed since (`stored` normalised).
+fn keep_newer_settings(chat: &mut Fields, stored: &Fields) {
+    let edited = float(stored.get("settings_edited").unwrap_or(&Value::Null)).unwrap_or(0.0);
+    if edited <= float(chat.get("settings_edited").unwrap_or(&Value::Null)).unwrap_or(0.0) {
+        return;
+    }
+    for name in DUCKY_SETTINGS {
+        chat.insert(name.into(), stored.get(name).cloned().unwrap_or(Value::Null));
+    }
+    chat.insert("settings_edited".into(), json!(edited));
+}
+
+/// `_keep_newer_placement`: a field this copy didn't change but someone else did since it
+/// was read keeps their value.
+fn keep_newer_placement(chat: &mut Fields, held: &Fields, stored: &Fields) {
+    for name in PLACEMENT {
+        let (mine, theirs) = (chat.get(name).cloned().unwrap_or(Value::Null), stored.get(name).cloned().unwrap_or(Value::Null));
+        if held.get(name).unwrap_or(&Value::Null) == &mine && theirs != mine {
+            chat.insert(name.into(), theirs);
+        }
+    }
+}
+
+/// `keep_stored_lanes`: each member's lane fields from the newer of the two rosters
+/// (`lane_set_at`; the stored one on a tie). A member not stored yet keeps what it brings.
+fn keep_stored_lanes(incoming: &mut Value, stored: &Value) {
+    let id = |row: &Value| row.get("member_conv_id").map(pystr).unwrap_or_default();
+    let set_at = |row: &Value| float(&row["lane_set_at"]).unwrap_or(0.0);
+    let stored: Vec<&Value> = stored.as_array().into_iter().flatten().filter(|row| row.is_object()).collect();
+    for row in incoming.as_array_mut().into_iter().flatten().filter(|row| row.is_object()) {
+        let mid = id(row);
+        let Some(old) = stored.iter().rfind(|old| !mid.is_empty() && id(old) == mid) else { continue };
+        if set_at(row) <= set_at(old) {
+            for key in teams::LANE_KEYS {
+                row[key] = old.get(key).cloned().unwrap_or(Value::Null);
+            }
+        }
+    }
 }
 
 impl Sidebar<'_> {
@@ -174,18 +230,39 @@ impl Sidebar<'_> {
         self.chats.conv_list(self.who.clone(), ONE_LIST.into(), false).await.map_err(failed)
     }
 
+    /// Remember how this call read a chat ([`Sidebar::held`]).
+    fn hold(&self, chat: &Fields) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.insert(pystr(&chat["id"]), placement(chat));
+    }
+
     /// `load_conversation`, without its messages: the chat on any island, None when unknown.
     async fn chat(&self, conv_id: &str) -> Result<Option<Map<String, Value>>, String> {
         let stored = self.chats.conv_get(self.who.clone(), conv_id.to_string(), None, false).await.map_err(failed)?;
-        Ok(stored.map(|doc| normalise(&doc, &self.custom)))
+        let chat = stored.map(|doc| normalise(&doc, &self.custom));
+        if let Some(chat) = &chat {
+            self.hold(chat);
+        }
+        Ok(chat)
     }
 
     /// `save_conversation` for a chat read in this call: its names and placement are
-    /// stored where the chat is, its messages and counts are left alone.
-    /// ponytail: nothing is merged with a newer stored copy (`_keep_newer_settings`,
-    /// `_keep_newer_placement`, a newer lane in `_keep_stored_lanes`): those are for a
-    /// copy held across a turn, which the agent runner needs when it moves here.
+    /// stored where the chat is, its messages and counts are left alone. What another
+    /// writer stored since this call read it wins where this call changed nothing: newer
+    /// ducky settings, the placement fields, a newer member lane.
     async fn save_chat(&self, mut chat: Map<String, Value>, touch_updated: bool) -> Result<Map<String, Value>, String> {
+        let id = pystr(&chat["id"]);
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
+        let stored = self.chats.conv_get(self.who.clone(), id.clone(), None, false).await.map_err(failed)?;
+        if let Some(stored) = stored.as_ref().map(|doc| normalise(doc, &self.custom)) {
+            keep_newer_settings(&mut chat, &stored);
+            if let Some(held) = &held {
+                keep_newer_placement(&mut chat, held, &stored);
+            }
+            if chat["is_group"] == true {
+                keep_stored_lanes(&mut chat["group_members"], &stored["group_members"]);
+            }
+        }
         if chat["is_group"] == true {
             name_lanes(&mut chat["group_members"]);
         }
@@ -196,6 +273,7 @@ impl Sidebar<'_> {
         let project_id = stored_in.unwrap_or_else(|| ONE_LIST.to_string());
         let save = Save { project_id, doc: chat.clone(), messages: None, dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
         self.chats.conv_save(self.who.clone(), save).await.map_err(failed)?;
+        self.hold(&chat);
         Ok(chat)
     }
 
@@ -542,6 +620,32 @@ mod tests {
         name_lanes(&mut members);
         let last = json!({"member_conv_id": "a", "lane_set_at": 5.0, "write_allowed": null, "lane_set_by": null, "lane_root": null});
         assert_eq!(members, json!([{"member_conv_id": "a", "write_allowed": null, "lane_set_by": null, "lane_set_at": 5.0, "lane_root": null}, "junk", {"name": "no id"}, last]));
+    }
+
+    #[test]
+    fn a_save_keeps_what_another_writer_stored_since_the_chat_was_read() {
+        let fields = |v: Value| v.as_object().unwrap().clone();
+        // Settings: only a newer edit wins, and then all of them.
+        let mut chat = fields(json!({"ducky_name": "Old", "tts_voice": "a", "settings_edited": 5.0}));
+        keep_newer_settings(&mut chat, &fields(json!({"ducky_name": "New", "settings_edited": 4.0})));
+        assert_eq!(chat["ducky_name"], "Old");
+        keep_newer_settings(&mut chat, &fields(json!({"ducky_name": "New", "settings_edited": 9.0})));
+        assert_eq!((&chat["ducky_name"], &chat["tts_voice"], &chat["settings_edited"]), (&json!("New"), &json!(null), &json!(9.0)));
+        // Placement: a field this copy left as read takes the stored one; a changed one stays.
+        let held = fields(json!({"title": "T", "folder_id": "f1", "muted": false}));
+        let mut chat = fields(json!({"title": "T", "folder_id": "f2", "muted": false}));
+        keep_newer_placement(&mut chat, &held, &fields(json!({"title": "Renamed", "folder_id": "f3", "muted": true})));
+        assert_eq!((&chat["title"], &chat["folder_id"], &chat["muted"]), (&json!("Renamed"), &json!("f2"), &json!(true)));
+        // Lanes: the newer row wins, the stored one on a tie; a new member keeps its own.
+        let mut rows = json!([
+            {"member_conv_id": "a", "write_allowed": ["old"], "lane_set_at": 1.0},
+            {"member_conv_id": "b", "write_allowed": ["mine"], "lane_set_at": 9.0},
+            {"member_conv_id": "c", "write_allowed": ["new"]},
+        ]);
+        let stored = json!([{"member_conv_id": "a", "write_allowed": [], "lane_set_at": 1.0, "lane_set_by": "lead"}, {"member_conv_id": "b", "write_allowed": ["theirs"], "lane_set_at": 2.0}]);
+        keep_stored_lanes(&mut rows, &stored);
+        assert_eq!((&rows[0]["write_allowed"], &rows[0]["lane_set_by"]), (&json!([]), &json!("lead")));
+        assert_eq!((&rows[1]["write_allowed"], &rows[2]["write_allowed"]), (&json!(["mine"]), &json!(["new"])));
     }
 
     #[test]

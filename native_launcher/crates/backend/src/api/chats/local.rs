@@ -1,8 +1,6 @@
 //! Chats made on this PC before signing in (`panel_chats/local.py`): the signed-in
-//! person adds them to the account or deletes them for good.
-//!
-//! ponytail: a deleted chat's "Allow everything" and its sandbox are cleared by the
-//! Python backend, which answers these calls until the agent runner is in this process.
+//! person adds them to the account or deletes them for good, with their "Allow
+//! everything" and their sandbox.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -80,6 +78,8 @@ pub async fn delete_local_chats(api: Arc<Api>, args: Fields) -> Result<Value, St
         Ok(rows) => rows,
         Err(error) => return Ok(json!({"ok": false, "error": or(error.0, "Couldn't delete them."), "deleted": []})),
     };
+    let ids: Vec<String> = rows.iter().map(|(conv_id, _)| conv_id.clone()).collect();
+    super::stop::forget_deleted(&ids).await;
     let gone: Vec<PathBuf> = rows.iter().flat_map(|(conv_id, project)| folders(&api, conv_id, project)).collect();
     let cleared = tokio::task::spawn_blocking(move || gone.into_iter().filter_map(|folder| remove_chat_files(vec![folder]).err()).collect::<Vec<_>>());
     for left in cleared.await.unwrap_or_default() {

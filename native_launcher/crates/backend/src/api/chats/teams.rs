@@ -3,8 +3,8 @@
 //! group its folder is in and points its parent there; a group whose leader left gets
 //! the member that can take over.
 //!
-//! ponytail: the moved agents are not told (`nesting_notice`): their inboxes are the
-//! Python backend's until the agent runner is in this process.
+//! What changed for each moved chat is the answer of [`Teams::sync`]; [`super::notices`]
+//! tells the agents.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use super::{float, is_archive, pystr, text, truthy, Fields, Folder};
 
 const COLORS: [&str; 8] = ["#7aa2f7", "#9ece6a", "#e0af68", "#bb9af7", "#f7768e", "#7dcfff", "#ff9e64", "#c0caf5"];
-const LANE_KEYS: [&str; 4] = ["write_allowed", "lane_set_by", "lane_set_at", "lane_root"];
+pub(super) const LANE_KEYS: [&str; 4] = ["write_allowed", "lane_set_by", "lane_set_at", "lane_root"];
 
 /// `str(row.get(name) or "").strip()`.
 fn trimmed(row: &Value, name: &str) -> String {
@@ -256,7 +256,11 @@ impl Teams {
 
     /// `keep_hub`: the group the caller just added these chats to or made them lead;
     /// their place there stays as asked.
-    pub(super) fn sync(&mut self, conv_ids: &[String], keep_hub: &str) {
+    /// The answer is `(chat, {left, joined, leader_changed, team, old_leader, new_leader,
+    /// group_lead})` for each chat whose team or leader changed (`left` / `joined` are
+    /// group ids, "" for none), in the order asked: what [`super::notices`] tells.
+    pub(super) fn sync(&mut self, conv_ids: &[String], keep_hub: &str) -> Vec<(String, Value)> {
+        let mut moves = Vec::new();
         for conv_id in conv_ids {
             if !self.chats.contains_key(conv_id) || is_archive(&self.field(conv_id, "folder_id")) {
                 continue;
@@ -266,16 +270,28 @@ impl Teams {
             let mut touched: BTreeSet<String> = self.hub_folder.keys().filter(|hub| self.on_roster(hub, conv_id)).cloned().collect();
             touched.extend([team.clone(), parent.clone()].into_iter().filter(|hub| *hub == team || known(self, hub)));
             touched.remove("");
+            let before: HashMap<String, String> = touched.iter().map(|hub| (hub.clone(), self.leader(hub))).collect();
+            let mut left = String::new();
             for hub in &touched {
-                if [team.as_str(), conv_id.as_str(), keep_hub].contains(&hub.as_str()) || !self.on_roster(hub, conv_id) {
+                if [team.as_str(), conv_id.as_str(), keep_hub].contains(&hub.as_str()) {
                     continue;
                 }
-                // A lead stays on the groups it leads from outside, and on its subgroups.
-                let leads_from_outside = self.leader(hub) == *conv_id && parent != *hub && (team.is_empty() || self.inside(hub, &team));
-                if !leads_from_outside && !(!team.is_empty() && self.leader(&team) == *conv_id && self.inside(hub, &team)) {
+                if self.on_roster(hub, conv_id) {
+                    // A lead stays on the groups it leads from outside, and on its subgroups.
+                    let leads_from_outside = self.leader(hub) == *conv_id && parent != *hub && (team.is_empty() || self.inside(hub, &team));
+                    if leads_from_outside || (!team.is_empty() && self.leader(&team) == *conv_id && self.inside(hub, &team)) {
+                        continue;
+                    }
                     self.drop(hub, conv_id);
                 }
+                if left.is_empty() {
+                    left = hub.clone();
+                }
             }
+            if !parent.is_empty() && parent != team && known(self, &parent) {
+                left = parent.clone();
+            }
+            let mut joined = String::new();
             // A parent that is a group this chat left, or a chat that is gone, is let go.
             let parent_follows = parent != team && (known(self, &parent) || !self.chats.contains_key(&parent));
             if is_group {
@@ -283,8 +299,15 @@ impl Teams {
                 if !parent.is_empty() && parent_follows {
                     self.set(conv_id, "parent_conv_id", json!(team));
                 }
+                if !team.is_empty() && !left.is_empty() {
+                    joined = team.clone();
+                }
             } else if !team.is_empty() {
+                if !left.is_empty() {
+                    joined = team.clone();
+                }
                 if !self.on_roster(&team, conv_id) && self.chats.contains_key(&team) {
+                    joined = team.clone();
                     let rows = self.roster(&team);
                     let chat = &self.chats[conv_id];
                     let named = |name: &str| text(&chat[name]);
@@ -298,6 +321,7 @@ impl Teams {
                 }
                 if parent.is_empty() || parent_follows {
                     self.set(conv_id, "parent_conv_id", json!(team));
+                    joined = team.clone();
                 }
             } else if known(self, &parent) {
                 self.set(conv_id, "parent_conv_id", json!(""));
@@ -308,7 +332,21 @@ impl Teams {
                     self.drop(&hub, &leader);
                 }
             }
+            let leader_changed = before.iter().any(|(hub, lead)| self.leader(hub) != *lead);
+            if !left.is_empty() || !joined.is_empty() || leader_changed {
+                moves.push((
+                    conv_id.clone(),
+                    json!({
+                        "left": left, "joined": joined, "leader_changed": leader_changed, "team": team,
+                        "old_leader": if left.is_empty() { String::new() } else { before.get(&left).cloned().unwrap_or_default() },
+                        "new_leader": if team.is_empty() { String::new() } else { self.leader(&team) },
+                        // A moved group is no agent: its own lead hears where its team went.
+                        "group_lead": if is_group { self.leader(conv_id) } else { String::new() },
+                    }),
+                ));
+            }
         }
+        moves
     }
 
     /// The chats to save, a changed roster as `save_group_roster` stores it.
@@ -427,5 +465,34 @@ mod tests {
         teams.sync(&["m".to_string(), "inner".to_string()], "");
         let changed: HashMap<String, Fields> = teams.changed().into_iter().map(|chat| (text(&chat["id"]), chat)).collect();
         assert_eq!((&changed["m"]["parent_conv_id"], &changed["inner"]["parent_conv_id"], &changed["outer"]["group_members"]), (&json!(""), &json!(""), &json!([])));
+    }
+
+    #[test]
+    fn a_move_inside_the_same_group_changes_no_team_and_one_out_of_it_names_the_old_lead() {
+        let group = chat("A", "fA", json!({"is_group": true, "leader_conv_id": "la", "group_members": [{"member_conv_id": "la"}, {"member_conv_id": "m"}]}));
+        let folders = [folder("fA", "", "A"), folder("fA-sub", "fA", "")];
+        let lead = chat("la", "fA", json!({"parent_conv_id": "A"}));
+        // Dragged into a plain subfolder of its own group.
+        let inside = vec![group.clone(), lead.clone(), chat("m", "fA-sub", json!({"parent_conv_id": "A"}))];
+        assert!(Teams::new(inside, &folders, Vec::new()).sync(&["m".to_string()], "").is_empty());
+        let out = vec![group, lead, chat("m", "", json!({"parent_conv_id": "A"}))];
+        let moves = Teams::new(out, &folders, Vec::new()).sync(&["m".to_string()], "");
+        let wanted = json!({"left": "A", "joined": "", "leader_changed": false, "team": "", "old_leader": "la", "new_leader": "", "group_lead": ""});
+        assert_eq!(moves, vec![("m".to_string(), wanted)]);
+    }
+
+    #[test]
+    fn a_move_between_groups_reports_both_leads() {
+        let row = |id: &str| json!({"member_conv_id": id});
+        let chats = vec![
+            chat("A", "fA", json!({"is_group": true, "leader_conv_id": "la", "group_members": [row("la"), row("m")]})),
+            chat("B", "fB", json!({"is_group": true, "leader_conv_id": "lb", "group_members": [row("lb")]})),
+            chat("la", "fA", json!({"parent_conv_id": "A"})),
+            chat("lb", "fB", json!({"parent_conv_id": "B"})),
+            chat("m", "fB", json!({"parent_conv_id": "A"})),
+        ];
+        let moves = Teams::new(chats, &[folder("fA", "", "A"), folder("fB", "", "B")], Vec::new()).sync(&["m".to_string()], "");
+        let wanted = json!({"left": "A", "joined": "B", "leader_changed": false, "team": "B", "old_leader": "la", "new_leader": "lb", "group_lead": ""});
+        assert_eq!(moves, vec![("m".to_string(), wanted)]);
     }
 }

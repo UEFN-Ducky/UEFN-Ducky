@@ -4,9 +4,8 @@
 //! goes to Archive, with its duckies when asked, and comes back whole; a deleted chat
 //! takes the chats it started with it.
 //!
-//! ponytail: only what is stored changes here. A running agent, its terminals, its
-//! "Allow everything" and its sandbox are stopped and cleared by the Python backend,
-//! which answers these calls until the agent runner is in this process.
+//! What leaves for Archive or is deleted stops working ([`super::stop`]); the agents
+//! whose team a move changed are told ([`super::notices`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,6 +14,7 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
+use super::stop::{forget_deleted, stop_archived, stop_before_delete};
 use super::teams::Teams;
 use super::{failed, is_archive, normalise, pystr, sidebar, text, truthy, Api, Fields, Folder, Sidebar, ARCHIVE, ONE_LIST};
 use crate::store::pyjson::repr;
@@ -100,7 +100,9 @@ pub(super) fn chat_folder(data_dir: &Path, project: &str, conv_id: &str) -> Path
 impl Sidebar<'_> {
     /// Every chat as `Conversation.from_dict(...).to_dict()`, without its messages.
     pub(super) async fn docs(&self) -> Result<Vec<Fields>, String> {
-        Ok(self.chats().await?.iter().map(|doc| normalise(doc, &self.custom)).collect())
+        let docs: Vec<Fields> = self.chats().await?.iter().map(|doc| normalise(doc, &self.custom)).collect();
+        docs.iter().for_each(|doc| self.hold(doc));
+        Ok(docs)
     }
 
     /// `conversation_descendant_ids`: the chats this one started, and theirs, parents first.
@@ -111,7 +113,8 @@ impl Sidebar<'_> {
         Ok(tree(conv_id, children).split_off(1))
     }
 
-    /// `sync_membership`: the teams of these chats follow where they are filed now.
+    /// `sync_membership`: the teams of these chats follow where they are filed now, and
+    /// each agent whose team changed is told.
     pub(super) async fn sync_teams(&self, conv_ids: &[String], keep_hub: &str) -> Result<(), String> {
         let mut ids: Vec<String> = Vec::new();
         for id in conv_ids.iter().map(|id| id.trim()).filter(|id| !id.is_empty()) {
@@ -125,11 +128,14 @@ impl Sidebar<'_> {
         // The folders as stored: this read never adds Archive or numbers anything.
         let stored = self.chats.folders_get(self.who.clone(), ONE_LIST.into()).await.map_err(failed)?;
         let folders: Vec<Folder> = stored.iter().map(Folder::from).collect();
-        let mut teams = Teams::new(self.docs().await?, &folders, self.lane_roots().await?.to_vec());
-        teams.sync(&ids, keep_hub);
+        let docs = self.docs().await?;
+        let names: HashMap<String, String> = docs.iter().map(|chat| (field(chat, "id"), field(chat, "title"))).collect();
+        let mut teams = Teams::new(docs, &folders, self.lane_roots().await?.to_vec());
+        let moves = teams.sync(&ids, keep_hub);
         for chat in teams.changed() {
             self.save_chat(chat, true).await?;
         }
+        super::notices::tell_moves(self.api, &moves, names).await;
         Ok(())
     }
 
@@ -189,7 +195,9 @@ impl Sidebar<'_> {
         }
         if chat["is_group"] == true && archiving {
             if let Some(own) = self.folders().await?.into_iter().find(|folder| folder.group_hub_id == conv_id) {
-                return self.remove_folder(&own.id, true).await.map(|_| ());
+                let (hubs, members) = self.remove_folder(&own.id, true).await?;
+                stop_archived(self.api, &[hubs, members].concat());
+                return Ok(());
             }
         }
         let parent = field(&chat, "parent_conv_id").trim().to_string();
@@ -210,17 +218,18 @@ impl Sidebar<'_> {
         Ok(())
     }
 
-    /// `chats.folders.delete_folder`: gives the groups that went to Archive.
-    async fn remove_folder(&self, folder_id: &str, members_too: bool) -> Result<Vec<String>, String> {
+    /// `chats.folders.delete_folder`: the groups that went to Archive, and the other
+    /// chats that went with them.
+    async fn remove_folder(&self, folder_id: &str, members_too: bool) -> Result<(Vec<String>, Vec<String>), String> {
         if is_archive(folder_id) {
             return Err("Cannot delete the Archive folder".to_string());
         }
         let folders = self.folders().await?;
-        let Some(target) = folders.iter().find(|folder| folder.id == folder_id).cloned() else { return Ok(Vec::new()) };
+        let Some(target) = folders.iter().find(|folder| folder.id == folder_id).cloned() else { return Ok((Vec::new(), Vec::new())) };
         let mut gone = subtree(&folders, folder_id);
-        let archived = match members_too {
+        let (archived, members) = match members_too {
             true => self.archive_inside(folders, &gone).await?,
-            false => self.lift_out(&target, folders).await?,
+            false => (self.lift_out(&target, folders).await?, Vec::new()),
         };
         if !archived.is_empty() || members_too {
             gone.extend(self.drop_emptied(target.parent_id.trim().to_string()).await?);
@@ -228,7 +237,7 @@ impl Sidebar<'_> {
         // Marked deleted, so a stale folder list can't bring them back.
         let still: HashSet<String> = self.folders().await?.into_iter().map(|folder| folder.id).collect();
         self.chats.folders_mark_deleted(gone.into_iter().filter(|id| !still.contains(id)).collect()).await.map_err(failed)?;
-        Ok(archived)
+        Ok((archived, members))
     }
 
     /// The folder alone goes. What was in a plain folder surfaces at the top; what was in
@@ -265,7 +274,7 @@ impl Sidebar<'_> {
 
     /// The folders `gone` and all in them go to Archive and keep their shape there: a
     /// ducky stays linked to its group, a nested group to the group around it.
-    async fn archive_inside(&self, folders: Vec<Folder>, gone: &[String]) -> Result<Vec<String>, String> {
+    async fn archive_inside(&self, folders: Vec<Folder>, gone: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
         let by_id: HashMap<&str, &Folder> = folders.iter().map(|folder| (folder.id.as_str(), folder)).collect();
         // The group a folder of `gone` belongs to: itself or its nearest group around it.
         let container = |folder_id: &str| {
@@ -288,11 +297,13 @@ impl Sidebar<'_> {
         let parent = |chat: &Fields| field(chat, "parent_conv_id").trim().to_string();
         let mut seen: HashSet<String> = hubs.iter().cloned().collect();
         let mut queue: Vec<&Fields> = docs.iter().filter(|chat| gone.contains(&field(chat, "folder_id")) || hubs.contains(&parent(chat))).collect();
+        let mut members = Vec::new();
         while let Some(chat) = queue.pop() {
             let id = field(chat, "id");
             if !seen.insert(id.clone()) {
                 continue;
             }
+            members.push(id.clone());
             // The chats it started come along.
             queue.extend(docs.iter().filter(|other| parent(other) == id));
             let mut member = chat.clone();
@@ -312,7 +323,7 @@ impl Sidebar<'_> {
         let mut hubs = hubs;
         hubs.sort();
         hubs.dedup();
-        Ok(hubs)
+        Ok((hubs, members))
     }
 
     /// `_drop_emptied_parents`: plain folders that held only what was just archived go
@@ -350,9 +361,11 @@ pub async fn delete_folder(api: Arc<Api>, args: Fields) -> Result<Value, String>
         leaving.push(hub);
         leaving.extend(started);
     }
-    let archived = sidebar.remove_folder(&folder_id, members_too).await?;
+    let (archived, members) = sidebar.remove_folder(&folder_id, members_too).await?;
     let folders = if scope.is_empty() { vec![folder_id] } else { scope };
-    api.publish(vec![removed(&[archived.clone(), leaving].concat(), &folders)]);
+    let gone = [archived.clone(), leaving].concat();
+    stop_archived(&api, &[gone.clone(), members].concat());
+    api.publish(vec![removed(&gone, &folders)]);
     Ok(json!(archived))
 }
 
@@ -382,7 +395,9 @@ pub async fn move_conversation(api: Arc<Api>, args: Fields) -> Result<Value, Str
         leaving.retain(|id| seen.insert(id.clone()));
     }
     sidebar.place(&conv_id, &folder_id).await?;
-    if !archiving {
+    if archiving {
+        stop_archived(&api, &leaving);
+    } else {
         sidebar.sync_teams(std::slice::from_ref(&conv_id), "").await?;
     }
     api.publish(vec![removed(&leaving, &[])]);
@@ -403,9 +418,12 @@ pub async fn delete_conversation(api: Arc<Api>, args: Fields) -> Result<Value, S
         }
     }
     let doomed = [vec![conv_id.clone()], sidebar.descendants(&conv_id).await?].concat();
+    // Stopped before the files go: the stop reads the chat.
+    stop_before_delete(&api, &doomed).await;
     for id in doomed.iter().rev() {
         sidebar.chats.conv_delete(sidebar.who.id.clone(), id.clone()).await.map_err(failed)?;
     }
+    forget_deleted(&doomed).await;
     let folders = doomed.iter().filter(|id| safe_id(id)).map(|id| chat_folder(api.repos.data_dir(), ONE_LIST, id)).collect();
     tokio::task::spawn_blocking(move || remove_chat_files(folders)).await.map_err(|stopped| stopped.to_string())??;
     api.publish(vec![removed(&doomed, &[])]);
