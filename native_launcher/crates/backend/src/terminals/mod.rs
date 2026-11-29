@@ -6,9 +6,12 @@
 
 pub mod approval;
 pub mod commit_guard;
+pub mod focus_guard;
 pub mod manager;
 pub mod output;
+pub mod path_env;
 pub mod resource_guard;
+pub mod run_durations;
 pub mod session;
 pub mod shells;
 pub mod tools;
@@ -113,6 +116,7 @@ pub async fn terminal_request_command(api: Arc<Api>, args: Fields) -> Result<Val
                 number(&args, "approval_timeout_s", 120.0),
                 number(&args, "command_timeout_s", 300.0),
                 flag(&args, "auto_approve", false),
+                number(&args, "expect_minutes", 0.0),
             )
             .await;
         return Ok(out);
@@ -205,6 +209,28 @@ pub async fn probe(what: &str, body: &Value) -> Value {
             let before: std::collections::HashSet<i64> = ints("before").into_iter().collect();
             let flag = |name: &str| body[name].as_bool().unwrap_or_default();
             json!(session::background_alive_in(flag("ran_background"), flag("ps_runs_open"), &before, &procs, body["shell"].as_i64().unwrap_or_default()))
+        }
+        "path_env" => {
+            let base = body["base"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect();
+            let ffmpeg = body["ffmpeg"].as_array().filter(|pair| pair.len() == 2).map(|pair| (pair[0].as_str().unwrap_or_default().to_string(), pair[1].as_str().unwrap_or_default().to_string()));
+            let sep = field("sep").chars().next().unwrap_or(';');
+            let env: Map<String, Value> = path_env::fresh_env(base, &field("merged"), ffmpeg, || field("browser"), sep).into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+            let chunks: Vec<String> = body["chunks"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+            json!({
+                "env": env,
+                "windows": path_env::merge_windows(&field("machine"), &field("user")),
+                "posix": path_env::merge_posix(&chunks.iter().map(String::as_str).collect::<Vec<_>>(), sep),
+                "login": path_env::login_value(&field("stdout")),
+            })
+        }
+        "run_durations" => {
+            let mut data = body["data"].as_object().cloned().unwrap_or_default();
+            for run in body["runs"].as_array().into_iter().flatten() {
+                let key = run_durations::key(run[0].as_str().unwrap_or_default(), run[1].as_str().unwrap_or_default());
+                data = run_durations::recorded(data, &key, run[2].as_f64().unwrap_or_default());
+            }
+            let (expected, estimated) = run_durations::expected_in(&data, &run_durations::key(&field("tool"), &field("command")), body["expect_minutes"].as_f64().unwrap_or_default());
+            json!({"data": data, "expected_ms": expected, "estimated": estimated})
         }
         "auto_approved" => {
             use crate::workflows::grants::{hold, Grant, IDENTITY_KEY};

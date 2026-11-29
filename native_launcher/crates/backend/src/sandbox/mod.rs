@@ -246,7 +246,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
                 return Ok(fail(opened["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("The sandbox terminal did not open.")));
             }
             let run = if opened["reused"] == true { from_work(shell, &work, command) } else { command.to_string() };
-            result = MANAGER.run_agent_command(api, &session, &run, "sandbox_run", conv_id, false, true, 120.0, timeout, true).await;
+            result = MANAGER.run_agent_command(api, &session, &run, "sandbox_run", conv_id, false, true, 120.0, timeout, true, 0.0).await;
             result = stop_leftovers(&session, result).await;
             // The idle cleanup can close a reused shell just as it is handed out: once more in a new one.
             if result["error"] != "session not found" {
@@ -288,7 +288,7 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
     let (api, sid, conv, cmd, sandbox) = (Arc::clone(api), session.clone(), conv_id.to_string(), command.to_string(), sandbox.to_path_buf());
     let started = Instant::now();
     tokio::spawn(async move {
-        let result = MANAGER.run_agent_command(&api, &sid, &cmd, "sandbox_run", &conv, false, true, 120.0, timeout, true).await;
+        let result = MANAGER.run_agent_command(&api, &sid, &cmd, "sandbox_run", &conv, false, true, 120.0, timeout, true, 0.0).await;
         let result = if result.is_object() { stop_leftovers(&sid, result).await } else { fail("no result") };
         // One line in the terminal and the sandbox's record, then the terminal closes: its
         // output is kept here.

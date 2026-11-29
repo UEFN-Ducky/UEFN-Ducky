@@ -225,3 +225,65 @@ def test_a_terminal_opens_runs_reads_and_closes_the_same(rust_store, python, tmp
                                  len(busy["states"]), cards, rejected, again, closed, gone, nothing]))
     theirs, ours = seen
     assert ours == theirs, f"\n rust   {ours}\n python {theirs}"
+
+
+def test_a_terminals_path_ffmpeg_and_browser_are_pythons(rust_store, monkeypatch, tmp_path) -> None:
+    import contextlib
+    import os
+    import types
+
+    from backend.agent.video import ffmpeg_install
+    from frontend.ui_web.terminal import path_env
+
+    registry_merge = path_env.windows_merged_path
+    sep = os.pathsep
+    folder = str(tmp_path / "ff")
+    pair = (os.path.join(folder, "ffmpeg.exe"), os.path.join(folder, "ffprobe.exe"))
+    cases = (
+        ({"Path": "old", "HOME": "h"}, sep.join(["/a", "/b"]), pair, "chrome"),
+        ({"PATH": folder.upper() + " ", "BROWSER": "mine"}, "", pair, "chrome"),
+        ({"path": "x", "BROWSER": "  "}, "", None, ""),
+        ({}, "", pair, "edge"),
+    )
+    for base, merged, ffmpeg, browser in cases:
+        monkeypatch.setattr(path_env, "windows_merged_path", lambda merged=merged: merged)
+        monkeypatch.setattr(ffmpeg_install, "binaries", lambda ffmpeg=ffmpeg: ffmpeg)
+        monkeypatch.setattr(path_env, "_windows_browser_exe", lambda browser=browser: browser)
+        got = _probe(rust_store, "path_env", base=base, merged=merged, ffmpeg=list(ffmpeg) if ffmpeg else None, browser=browser, sep=sep)
+        assert got["env"] == path_env.env_with_fresh_path(base), base
+
+    chunks = [sep.join(["/a", "/b", ""]), sep.join(["/b", "/c", "/a"])]
+    monkeypatch.setattr(path_env, "_login_path", chunks[0])
+    monkeypatch.setattr(path_env.sys, "platform", "linux")
+    monkeypatch.setenv("PATH", chunks[1])
+    assert _probe(rust_store, "path_env", chunks=chunks, sep=sep)["posix"] == path_env._posix_merged_path()
+    for stdout in ("rc noise__DUCKY_PATH__/x:/y__DUCKY_PATH__", "a__DUCKY_PATH__1__DUCKY_PATH__b__DUCKY_PATH__2__DUCKY_PATH__", "no marks", ""):
+        monkeypatch.setattr(path_env, "_login_path", None)
+        monkeypatch.setattr(path_env.subprocess, "run", lambda *a, stdout=stdout, **k: types.SimpleNamespace(stdout=stdout))
+        assert _probe(rust_store, "path_env", stdout=stdout, sep=sep)["login"] == path_env.posix_login_path("bash"), stdout
+    if sys.platform == "win32":
+        import winreg
+
+        machine, user = r" C:\A ;c:\a;;C:\B", r"C:\b;C:\C; "
+        values = {winreg.HKEY_LOCAL_MACHINE: machine, winreg.HKEY_CURRENT_USER: user}
+        monkeypatch.setattr(winreg, "OpenKey", lambda root, subkey: contextlib.nullcontext(root))
+        monkeypatch.setattr(winreg, "QueryValueEx", lambda key, name: (values[key], winreg.REG_EXPAND_SZ))
+        assert _probe(rust_store, "path_env", machine=machine, user=user, sep=sep)["windows"] == registry_merge()
+
+
+def test_run_lengths_give_the_same_estimate(rust_store, monkeypatch, tmp_path) -> None:
+    import json
+
+    from frontend.ui_web.terminal import run_durations
+
+    monkeypatch.setattr(run_durations, "_path", lambda: tmp_path / "run_durations.json")
+    runs = [["ducky_terminal_run", " cargo test 12 ", 10.0], ["ducky_terminal_run", "cargo test 99", 20.004], ["sandbox_run", "npm ci", 3.0]]
+    runs += [["ducky_terminal_run", "cargo test", s] for s in (30.0, 40.5, 50.0, 61.125)]
+    runs += [["t", f"c{n}x", 1.0] for n in range(3)] + [["t", f"{'y' * 81}", 2.0]]
+    for tool, command, seconds in runs:
+        run_durations.record(tool, command, seconds)
+    data = json.loads((tmp_path / "run_durations.json").read_text(encoding="utf-8"))
+    for tool, command, minutes in (("ducky_terminal_run", "cargo test 7", 0.0), ("sandbox_run", "npm ci", 0.0), ("t", "c5x", 0.0), ("t", "none", 0.0), ("t", "none", 2.5), ("t", "y" * 90, 0.0)):
+        got = _probe(rust_store, "run_durations", runs=runs, tool=tool, command=command, expect_minutes=minutes)
+        assert got["data"] == data
+        assert (got["expected_ms"], got["estimated"]) == run_durations.expected_ms(tool, command, minutes), (tool, command, minutes)

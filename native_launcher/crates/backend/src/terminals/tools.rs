@@ -135,7 +135,8 @@ async fn ducky_terminal_run(args: Value, who: Value) -> Value {
     let wait = args.get("wait").is_none_or(|_| arg_bool(&args, "wait"));
     let approval = arg_f64(&args, "approval_timeout_s", 120.0).clamp(5.0, 600.0);
     let timeout = arg_f64(&args, "command_timeout_s", 300.0).clamp(5.0, 3600.0);
-    let mut out = MANAGER.run_agent_command(api, &session_id, &command, "ducky_terminal_run", &chat, background, wait, approval, timeout, auto).await;
+    let expect_minutes = arg_f64(&args, "expect_minutes", 0.0).max(0.0);
+    let mut out = MANAGER.run_agent_command(api, &session_id, &command, "ducky_terminal_run", &chat, background, wait, approval, timeout, auto, expect_minutes).await;
     if !auto && pystr(&out["error"]).contains("not approved") {
         out["asked_in_chat"] = json!(if chat.is_empty() { "(no chat: the call carried no chat identity)".to_string() } else { chat.clone() });
         out["chat_allows_everything"] = json!(chat_allows_everything(&chat).await);

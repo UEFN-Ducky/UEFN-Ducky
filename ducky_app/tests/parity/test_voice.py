@@ -78,6 +78,8 @@ def test_the_panel_methods_answer_the_same(rust_store, python) -> None:
         replies = []
         for method, args in (("voice_win_tts_poll", ("no-such-job",)), ("voice_win_tts_poll", ("",)), ("voice_win_tts_start", ("   ",)),
                              ("voice_open_windows_settings", ("ms-settings:anything",)), ("voice_whisper_installed", ()),
+                             ("voice_lane_settings", ()), ("save_voice_lane_settings", ({"voice_reply_length": "Detailed", "theme": "x"},)),
+                             ("save_voice_lane_settings", ({"voice_live_model": " gpt-x "},)), ("save_voice_lane_settings", ({},)),
                              ("voice_lane_settings", ())):
             status, reply = plain(backend.call(method, *args))
             assert status == 200 and reply["ok"] is True, f"{backend.name} {method}{args}: {reply}"

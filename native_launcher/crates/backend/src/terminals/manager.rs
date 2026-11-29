@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::watch;
 
 use super::session::{hex_id, now, Session};
-use super::{approval, commit_guard, shells};
+use super::{approval, commit_guard, path_env, run_durations, shells};
 use crate::api::Api;
 
 /// Terminals one chat may keep open.
@@ -168,18 +168,25 @@ impl Manager {
             }
         }
         let closed = if conv_id.is_empty() { Vec::new() } else { self.make_room(api, conv_id).await };
+        // Today's PATH (a program installed after Ducky started is found), the caller's env on top.
         let start = |label: String| {
+            let extra = env.to_vec();
             async move {
-                let argv = tokio::task::spawn_blocking(move || shells::resolve_shell(&label, agent)).await.map_err(|error| error.to_string())??;
-                Ok::<_, String>(argv)
+                let started = tokio::task::spawn_blocking(move || {
+                    let argv = shells::resolve_shell(&label, agent)?;
+                    let mut env = path_env::env_with_fresh_path(None);
+                    env.extend(extra);
+                    Ok::<_, String>((argv, env))
+                });
+                started.await.map_err(|error| error.to_string())?
             }
         };
-        let session = match start(shell_norm.clone()).await.and_then(|argv| Session::spawn(&argv, &shell_norm, &workdir, title, agent, false, env)) {
+        let session = match start(shell_norm.clone()).await.and_then(|(argv, env)| Session::spawn(&argv, &shell_norm, &workdir, title, agent, false, &env)) {
             Ok(session) => session,
             Err(first) if shell_norm == "bash" => {
                 shell_norm = "powershell".into();
                 fallback = true;
-                match start(shell_norm.clone()).await.and_then(|argv| Session::spawn(&argv, &shell_norm, &workdir, title, agent, false, env)) {
+                match start(shell_norm.clone()).await.and_then(|(argv, env)| Session::spawn(&argv, &shell_norm, &workdir, title, agent, false, &env)) {
                     Ok(session) => session,
                     Err(second) => return json!({"ok": false, "error": second, "hint": format!("bash failed ({first}); powershell also failed")}),
                 }
@@ -417,6 +424,7 @@ impl Manager {
         approval_timeout_s: f64,
         command_timeout_s: f64,
         auto_approve: bool,
+        expect_minutes: f64,
     ) -> Value {
         let runs_here = wait && !background;
         let known = self.get(session_id);
@@ -428,7 +436,7 @@ impl Manager {
             }
         }
         let warning = if known.is_some() { commit_guard::warn(command, Path::new(&cwd), conv_id).await } else { String::new() };
-        let mut out = self.approve_and_run(api, session_id, command, source, conv_id, background, runs_here, auto_approve, approval_timeout_s, command_timeout_s).await;
+        let mut out = self.approve_and_run(api, session_id, command, source, conv_id, background, runs_here, auto_approve, approval_timeout_s, command_timeout_s, expect_minutes).await;
         if !warning.is_empty() {
             out["commit_warning"] = json!(warning);
         }
@@ -448,6 +456,7 @@ impl Manager {
         auto_approve: bool,
         approval_timeout_s: f64,
         command_timeout_s: f64,
+        expect_minutes: f64,
     ) -> Value {
         let pending = match self.request(api, session_id, command, source, conv_id, background, !auto_approve, runs_here, command_timeout_s) {
             Ok(pending) => pending,
@@ -462,7 +471,22 @@ impl Manager {
         if !runs_here {
             return json!({"ok": true, "request_id": request_id, "session_id": session_id, "status": "running"});
         }
+        // The chat's progress bar: the length the agent named, else the median of past runs.
+        let (tool, line) = (source.to_string(), command.to_string());
+        let (expected, estimated) = tokio::task::spawn_blocking(move || run_durations::expected_ms(&tool, &line, expect_minutes)).await.unwrap_or_default();
+        let shows_bar = expected != 0 && !conv_id.is_empty();
+        if shows_bar {
+            publish(api, json!({"type": "run_expect", "conv_id": conv_id, "source": source, "expected_ms": expected, "estimated": estimated}));
+        }
+        let started = std::time::Instant::now();
         let ran = session.run_command(command.trim(), false, command_timeout_s).await;
+        if ran.get("exit_code").is_some() {
+            let (tool, line, seconds) = (source.to_string(), command.to_string(), started.elapsed().as_secs_f64());
+            let _ = tokio::task::spawn_blocking(move || run_durations::record(&tool, &line, seconds)).await;
+        }
+        if shows_bar {
+            publish(api, json!({"type": "run_expect", "conv_id": conv_id, "source": source, "expected_ms": 0, "estimated": false}));
+        }
         let mut out = json!({"ok": ran["ok"] == true, "request_id": request_id, "session_id": session_id, "output_tail": ran["output_tail"].as_str().unwrap_or_default()});
         if ran["ok"] != true {
             let error = ran["error"].as_str().filter(|error| !error.is_empty()).unwrap_or("command failed").to_string();

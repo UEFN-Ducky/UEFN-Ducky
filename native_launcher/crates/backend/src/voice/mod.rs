@@ -9,8 +9,11 @@
 //! `voice_lane_turn` and `voice_summarize_reply` take one completion from the voice model
 //! (`agent::providers::voice::complete_voice_text`).
 //!
-//! ponytail: `save_voice_lane_settings` stays on Python until the settings writer
-//! (`api::settings::set_fields`) is open to this module.
+//! `voice_live_model` and `voice_reply_length` are not Settings fields: Python's
+//! `PanelSettings` never declared them, so its save dropped them and they always read as
+//! "" and "short". `save_voice_lane_settings` keeps that: it only says the keys changed.
+//! ponytail: Python's save also re-validated and rewrote the other fields; that stays the
+//! settings writer's (`api::settings`) job.
 
 pub mod dictation;
 pub mod lane;
@@ -151,6 +154,21 @@ async fn voice_lane_settings(api: Arc<Api>, _args: Fields) -> Result<Value, Stri
     Ok(json!({"voice_live_model": field("voice_live_model"), "voice_reply_length": if length.is_empty() { "short".to_string() } else { length }}))
 }
 
+const LANE_KEYS: [&str; 2] = ["voice_live_model", "voice_reply_length"];
+
+/// The lane's keys in `patch`, in its order.
+fn lane_keys(patch: Option<&Value>) -> Vec<String> {
+    patch.and_then(Value::as_object).into_iter().flatten().map(|(key, _)| key.clone()).filter(|key| LANE_KEYS.contains(&key.as_str())).collect()
+}
+
+async fn save_voice_lane_settings(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let keys = lane_keys(args.get("patch"));
+    if !keys.is_empty() {
+        api.publish(vec![json!({"type": "settings_changed", "keys": keys})]);
+    }
+    voice_lane_settings(api, Fields::new()).await
+}
+
 /// `voice_lane_turn`: a quick spoken answer for one live turn, or a one-line hand-off to the
 /// chat's agent. Model: the one asked for, else Settings' live voice model, else the chat's.
 async fn voice_lane_turn(api: Arc<Api>, args: Fields) -> Result<Value, String> {
@@ -230,6 +248,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
     let mut out = HashMap::from(table! { Reach::Anyone =>
         voice_create_realtime_token,
         voice_lane_settings,
+        save_voice_lane_settings,
         voice_lane_turn,
         voice_summarize_reply,
         voice_transcribe_audio,
@@ -321,6 +340,13 @@ pub fn routes(_api: Arc<Api>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_lanes_keys_of_a_patch_count_in_its_order() {
+        let patch = json!({"voice_reply_length": "Detailed", "theme": "x", "voice_live_model": "m"});
+        assert_eq!(lane_keys(Some(&patch)), ["voice_reply_length", "voice_live_model"]);
+        assert!(lane_keys(Some(&json!({}))).is_empty() && lane_keys(None).is_empty());
+    }
 
     #[test]
     fn every_method_here_is_in_the_contract() {

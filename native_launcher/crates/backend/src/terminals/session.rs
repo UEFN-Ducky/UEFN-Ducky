@@ -317,6 +317,8 @@ impl Session {
             }
             wrap(&self.shell, command, &tag, background)
         };
+        // A window the command opens while the agent waits on it never takes the person's focus.
+        let _focus = (!background).then(super::focus_guard::NoFocusSteal::hold);
         if let Err(error) = self.write(&wrapped).await {
             self.state().busy = false;
             return json!({"ok": false, "error": error});
