@@ -31,7 +31,7 @@ fn quoted(text: &str) -> String {
 }
 
 /// `str.title()` for an id's words.
-fn title(text: &str) -> String {
+pub(crate) fn title(text: &str) -> String {
     let mut out = String::new();
     let mut start = true;
     for c in text.chars() {

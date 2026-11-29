@@ -1,6 +1,6 @@
 //! Skill packs (`backend/skills/`) and project memory (`backend/memory/project.py`).
 //!
-//! Panel methods: the Skills studio's ([`panel`]), `get_skill_pack_files`,
+//! Panel methods: the Skills studio's ([`panel`]) and its AI drafts ([`draft`]), `get_skill_pack_files`,
 //! `get_skill_pack_graph` and the project memory calls `list_memory_entries`,
 //! `get_memory_entry`, `save_memory_entry`, `delete_memory_entry`, `get_memory_settings`.
 
@@ -8,6 +8,7 @@ pub mod archive;
 pub mod authoring;
 pub mod catalog;
 pub mod discovery;
+pub mod draft;
 pub mod frontmatter;
 pub mod memory;
 pub mod panel;
@@ -37,6 +38,7 @@ type Fields = Map<String, Value>;
 
 pub fn methods() -> HashMap<&'static str, Method> {
     let mut all = panel::methods();
+    all.extend(draft::methods());
     all.extend([
         ("get_skill_pack_files", Method { run: |api, args| Box::pin(get_skill_pack_files(api, args)), reach: Reach::Anyone }),
         ("get_skill_pack_graph", Method { run: |api, args| Box::pin(get_skill_pack_graph(api, args)), reach: Reach::Anyone }),
@@ -230,6 +232,11 @@ async fn probe(State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body)
                 })
                 .await
             }
+            // A model's draft answer, read as the Skills studio reads it.
+            "parse_draft" => match body["fallback_label"].as_str() {
+                Some(label) => draft::parse_subskill_draft(&pystr(&body["text"]), label),
+                None => draft::parse_draft(&pystr(&body["text"])),
+            },
             "save_memory" => {
                 let [name, content, description, author, root] = ["name", "content", "description", "author", "project_root"].map(|k| pystr(&body[k]));
                 let private = body["private"].as_bool();
