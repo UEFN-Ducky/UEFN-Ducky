@@ -12,6 +12,8 @@ pub(super) mod notes;
 pub mod panel;
 #[path = "app_info_picker.rs"]
 pub mod picker;
+#[path = "app_info_translation.rs"]
+pub mod translation;
 
 use std::sync::Arc;
 use std::time::Duration;
