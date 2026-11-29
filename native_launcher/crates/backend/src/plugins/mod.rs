@@ -11,6 +11,7 @@ pub mod host_llm;
 pub mod ledger;
 mod mcp_tools;
 pub mod panel_methods;
+pub mod platform;
 pub mod releases;
 pub mod scopes;
 pub mod sidecar;
@@ -253,6 +254,7 @@ pub fn routes(api: Arc<Api>) -> Router {
         .route("/__rs/plugins/team/{function}", post(team))
         .route("/__rs/plugins/spaces/{function}", post(spaces))
         .route("/__rs/plugins/host_cache/{function}", post(host_cache))
+        .route("/__rs/plugins/platform/{function}", post(|Path(function): Path<String>, Json(body): Json<Value>| async move { Json(platform::probe(&function, &body)) }))
         .route("/__rs/plugins/host_llm/{function}", post(|Path(function): Path<String>, Json(body): Json<Value>| async move { Json(host_llm::probe(&function, &body).await) }))
         .route("/__rs/plugins/store/install", post(install))
         .route("/__rs/plugins/{op}", post(call))

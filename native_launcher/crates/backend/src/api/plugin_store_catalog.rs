@@ -256,56 +256,11 @@ fn words(raw: &Fields, name: &str, lower: bool) -> Vec<String> {
 
 // --------------------------------------------------------------------------- platforms
 
-fn os_label(os: &str) -> String {
-    match os {
-        "windows" => "Windows".into(),
-        "linux" => "Linux".into(),
-        "macos" => "macOS".into(),
-        other => other.into(),
-    }
-}
-
-/// `manifest_platform.norm_arch`.
-fn norm_arch(raw: &str) -> String {
-    let raw = raw.trim().to_lowercase();
-    match raw.as_str() {
-        "amd64" | "x86_64" | "x64" => "x86_64".into(),
-        "arm64" | "aarch64" => "aarch64".into(),
-        _ => raw,
-    }
-}
-
-/// The CPU as people on that OS call it: 'arm64' on a Mac.
-fn arch_label(os: &str, arch: &str) -> String {
-    let arch = norm_arch(arch);
-    if os == "macos" && arch == "aarch64" { "arm64".into() } else { arch }
-}
+use crate::plugins::platform::{arch_label, host_arch, host_os, manifest_target, os_label};
 
 /// This machine, as `manifest_platform.host_os` / `host_arch` name it.
 fn host() -> (String, String) {
-    (std::env::consts::OS.to_string(), norm_arch(std::env::consts::ARCH))
-}
-
-/// `manifest_target`: the (os, arch) a compiled build is for; none for a source plugin.
-fn manifest_target(manifest: &Value) -> Option<(String, String)> {
-    let abi = or_text(manifest.get("python_abi")).trim().to_lowercase();
-    let compiled = truthy(&manifest["compiled"]) || !abi.is_empty() || !or_text(manifest["backend"].get("compiled")).trim().is_empty();
-    if !compiled {
-        return None;
-    }
-    let target = |os: &str, arch: &str| (os.to_string(), arch.to_string());
-    if abi.is_empty() {
-        return Some(target("windows", "x86_64")); // builds before python_abi were all Windows
-    }
-    let known = [
-        ("-win_amd64", "windows", "x86_64"),
-        ("-win_arm64", "windows", "aarch64"),
-        ("-x86_64-linux-gnu", "linux", "x86_64"),
-        ("-aarch64-linux-gnu", "linux", "aarch64"),
-        ("-darwin-x86_64", "macos", "x86_64"),
-        ("-darwin-arm64", "macos", "aarch64"),
-    ];
-    Some(known.iter().find(|(tail, ..)| abi.ends_with(tail)).map_or_else(|| target("", ""), |(_, os, arch)| target(os, arch)))
+    (host_os(), host_arch())
 }
 
 /// `card_badge`: 'Windows only' for an installed build this machine can't load.
