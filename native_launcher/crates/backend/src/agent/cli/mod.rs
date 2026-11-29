@@ -59,7 +59,7 @@ fn object(value: &Value) -> Map<String, Value> {
 /// `config`: `{servers, conv_id, identity, extra, host_env}` → `{payload}`.
 /// `agents`: `{registry, saved, names, patch, modes}` → every name, label and settings answer.
 /// `which`: `{name, override}` → `{path}`. `git_locks`: `{repo, clean}` → `{top, locks, removed}`.
-async fn probe(api: &Api, what: &str, body: &Value) -> Value {
+async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
     match what {
         "run" | "start" => {
             let text = |name: &str| body[name].as_str().unwrap_or_default().to_string();
@@ -168,6 +168,7 @@ async fn probe(api: &Api, what: &str, body: &Value) -> Value {
         "tick_claim" => tick_claim::probe(api, body).await,
         "file_changes" => file_changes::probe(api, body).await,
         "runner_usage" => runner::usage::probe(body),
+        "runner_turn" => runner::probe(api, body).await,
         "runner_checkpoint" => runner::checkpoint::probe(body),
         "runner_prep" => {
             let body = body.clone();
