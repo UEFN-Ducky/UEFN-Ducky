@@ -231,6 +231,25 @@ def plugin_cache_where(plugin_id: str = "", every: bool = False) -> dict[str, An
         return {"ok": False, "error": str(exc)}
 
 
+def plugin_tts_work(plugin_id: str, text: str = "", voice_id: str = "") -> dict[str, Any]:
+    """One TTS job's work (the plugin's synthesizer); the job itself is Rust's (``host_llm.rs``)."""
+    from backend.uefn_plugins.plugin_host.llm import tts_work
+
+    return _caught(tts_work, plugin_id, text, voice_id)
+
+
+def plugin_tts_voices_work(plugin_id: str) -> dict[str, Any]:
+    from backend.uefn_plugins.plugin_host.llm import tts_voices_work
+
+    return _caught(tts_voices_work, plugin_id)
+
+
+def plugin_translate_batch_work(language: str, strings: Any = None, model: str = "") -> dict[str, Any]:
+    from backend.uefn_plugins.plugin_host.llm import translate_batch_work
+
+    return _caught(translate_batch_work, language, strings, model)
+
+
 def plugin_data(plugin_id: str, op: str, params: dict | None = None) -> dict[str, Any]:
     from backend.uefn_plugins.scopes import LockedOut, ReadOnlyScope, panel_call
 

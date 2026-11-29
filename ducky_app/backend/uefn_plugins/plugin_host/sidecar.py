@@ -19,6 +19,8 @@ Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
   "extras", "tool_plugins"}``: what the spaces provider and the tool registry add to the catalog
 - ``panel_method``: ``{"method", "args"}`` -> a Store, plugin data, scope, team or live panel
   method (``panel_methods.METHODS``), its pushes as event lines
+- ``complete``: ``{"model", "system", "prompt", "attachments", "usage_agent", "plugin_id"}`` ->
+  ``{"ok", "text", "provider", "model"}``: one answer from a gateway (``plugin_host.llm``)
 
 Each request runs on its own thread, so a slow tool never holds the next call. The plugin
 API (``register(api)``, ``api.tool()``, panel RPC, data scopes) is unchanged: plugins run
@@ -151,6 +153,12 @@ def _panel_method(req: dict[str, Any]) -> Any:
     return panel_methods.call(req)
 
 
+def _complete(req: dict[str, Any]) -> dict[str, Any]:
+    from backend.uefn_plugins.plugin_host.llm import complete
+
+    return complete(req)
+
+
 def _reload(_req: dict[str, Any]) -> dict[str, bool]:
     from backend.uefn_plugins.plugin_host.boot import reload_plugins
 
@@ -210,6 +218,7 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "reload": _reload,
         "store_catalog_fields": _store_catalog_fields,
         "panel_method": _panel_method,
+        "complete": _complete,
     }
 
 
