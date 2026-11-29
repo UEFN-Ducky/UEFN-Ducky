@@ -136,7 +136,9 @@ static TABLE: LazyLock<HashMap<&'static str, Run>> = LazyLock::new(table);
 /// that plugin's tools, so in neither `tool_contract.json` nor [`table`].
 /// Register: `tools_uefn::table()` extends itself with these once lib.rs joins it.
 pub fn uefn_tools() -> HashMap<&'static str, Run> {
-    verse::tools()
+    let mut tools = verse::tools();
+    tools.extend(tester::suite::tools());
+    tools
 }
 
 static UEFN_TOOLS: LazyLock<HashMap<&'static str, Run>> = LazyLock::new(uefn_tools);

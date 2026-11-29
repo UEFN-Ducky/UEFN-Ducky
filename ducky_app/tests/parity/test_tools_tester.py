@@ -237,3 +237,80 @@ def test_simulation_effects_compare_as_python(rust_store, sim, expect) -> None:
 
     _same(_probe(rust_store, {"fn": "compare_simulation_effects", "sim_result": sim, "expect_effects": expect}),
           compare_simulation_effects(sim, expect))
+
+
+# --- live_graph, session_play, suite --------------------------------------------------
+
+
+@pytest.mark.parametrize("raw", [
+    None, "", "not json", "  {\"nodes\": [1]}  ", "printed: {\"nodes\": [], \"source\": \"x\"} done", "[1, 2]", "} {",
+    {"returnValue": "{\"nodes\": [{\"id\": \"a\"}], \"edges\": null}"},
+    {"returnValue": {"result": {"nodes": [], "count": 9}}},
+    {"result": {"nodes": [1]}, "source": "kept"}, {"result": [1], "nodes": [2], "source": ""},
+    {"nodes": "many"}, {"count": 3, "nodes": [], "source": 0},
+])
+def test_snapshots_are_coerced_as_python(rust_store, raw) -> None:
+    from backend.testing.live_graph import _coerce_snapshot
+
+    _same(_probe(rust_store, {"fn": "coerce_snapshot", "raw": raw, "source": "listener"}), _coerce_snapshot(raw, source="listener"))
+
+
+@pytest.mark.parametrize("raw", [
+    {"playing": True, "player_count": 0, "hasPlayer": 1}, "{\"isPlaying\": 1, \"playerCount\": 0, \"numPlayers\": \"2\"}",
+    {"sessionActive": "yes", "player_count": None, "playerCount": 3.7}, {"in_session": 0, "player_count": "x"},
+    {"player_count": [1]}, "[]", "nope", 7, {"numPlayers": True},
+])
+def test_epic_session_status_reads_as_python(rust_store, raw) -> None:
+    from backend.tools.tester.session_play import _as_dict, _from_epic_status
+
+    _same(_probe(rust_store, {"fn": "from_epic_status", "raw": raw}), _from_epic_status(_as_dict(raw)))
+
+
+def _suite(monkeypatch, root, name: str, args: dict[str, Any]) -> Any:
+    from backend.tools.tester import suite
+
+    monkeypatch.setattr(suite, "_project_root", lambda: str(root))
+    return json.loads(getattr(suite, name)(**args))
+
+
+def _rust_tool(rust: Any, root, name: str, args: dict[str, Any]) -> Any:
+    from .test_tools_core import first_text, rust_call
+
+    reply = rust_call(rust, root, name, args)
+    assert reply.get("isError") is False, reply
+    return json.loads(first_text(reply))
+
+
+@pytest.mark.parametrize("name,args", [
+    ("simulate_device_event", {"device": "btn", "snapshot_json": json.dumps(CHAIN)}),
+    ("simulate_device_event", {"device": "trig", "event": "", "snapshot_json": json.dumps(CHAIN), "pretty": True}),
+    ("device_graph_audit", {"snapshot_json": json.dumps(CHAIN)}),
+    ("device_graph_audit", {"snapshot_json": json.dumps(LOOSE), "pretty": True}),
+    ("tester_run_simulation", {"device": "btn", "expect_effects": ["grant_item", "teleport"], "snapshot_json": json.dumps(CHAIN)}),
+    ("tester_run_simulation", {"device": "Granter", "event": "", "snapshot_json": json.dumps(CHAIN)}),
+    ("tester_run_simulation", {"snapshot_json": json.dumps(CHAIN)}),
+    ("tester_run_simulation", {"name": "missing", "snapshot_json": json.dumps(CHAIN)}),
+    ("tester_create_simulation", {"name": " ", "device": "btn"}),
+])
+def test_offline_tester_tools_answer_as_python(rust_store, monkeypatch, tmp_path, name, args) -> None:
+    py, rs = _both_roots(tmp_path)
+    _same(_rust_tool(rust_store, rs, name, args), _suite(monkeypatch, py, name, args))
+
+
+def test_saved_simulations_and_cases_round_trip_as_python(rust_store, monkeypatch, tmp_path) -> None:
+    py, rs = _both_roots(tmp_path)
+    steps = [
+        ("tester_create_simulation", {"name": "Grant check", "device": " btn ", "expect_effects": ["grant_item"]}),
+        ("tester_create_simulation", {"name": "Hud", "device": "grant", "event": "", "expect_effects": None}),
+        ("tester_list_tests", {}),
+        ("tester_run_simulation", {"name": "Grant_check", "snapshot_json": json.dumps(CHAIN)}),
+        ("tester_run_simulation", {"name": "sim:Hud", "device": "btn", "expect_effects": ["hud"], "snapshot_json": json.dumps(CHAIN)}),
+        ("verse_test_add_case", {"name": "math.sum", "actual": "1 + 1", "expected": "2"}),
+        ("verse_test_add_case", {"name": "flag", "kind": "true", "condition": "Ready?", "setup_line": "Ready := true"}),
+        ("verse_test_add_case", {"name": "bad", "kind": "loop"}),
+        ("verse_test_add_case", {"name": "  "}),
+        ("tester_list_tests", {"pretty": True}),
+    ]
+    for name, args in steps:
+        _same(_rust_tool(rust_store, rs, name, args), _suite(monkeypatch, py, name, args))
+        assert _files(rs) == _files(py), name

@@ -1,8 +1,12 @@
 //! The tester's helpers and tools (`backend/testing/`, `backend/tools/tester/`): the offline
-//! device-graph simulator and the Verse test harness.
+//! device-graph simulator, the Verse test harness, the live graph and play session, and
+//! the suite's MCP tools.
 
 pub mod device_sim;
 pub mod harness;
+pub mod live;
+pub mod session;
+pub mod suite;
 
 use serde_json::{json, Value};
 
@@ -37,6 +41,8 @@ pub fn probe(body: &Value) -> Value {
             done(harness::add_verse_test_case(&root, &arg("name"), body["kind"].as_str().unwrap_or("equal"), &case))
         }
         "compare_simulation_effects" => harness::compare_simulation_effects(&body["sim_result"], &list("expect_effects")),
+        "coerce_snapshot" => live::coerce_snapshot(&body["raw"], &arg("source")).unwrap_or(Value::Null),
+        "from_epic_status" => session::from_epic_status(&session::as_dict(&body["raw"])),
         other => json!({"error": format!("no probe {other}")}),
     }
 }
