@@ -16,6 +16,7 @@ pub mod file_changes;
 pub mod git_locks;
 pub mod mcp;
 pub mod pty;
+pub mod runner;
 pub mod session_refresh;
 pub mod shared;
 pub mod stall;
@@ -166,6 +167,10 @@ async fn probe(api: &Api, what: &str, body: &Value) -> Value {
         "session" => session_refresh::probe(api, body).await,
         "tick_claim" => tick_claim::probe(api, body).await,
         "file_changes" => file_changes::probe(api, body).await,
+        "runner_prep" => {
+            let body = body.clone();
+            tokio::task::spawn_blocking(move || runner::prep::probe(&body)).await.unwrap_or_else(|err| json!({"ok": false, "error": err.to_string()}))
+        }
         _ => json!({"ok": false, "error": format!("no probe {what}")}),
     }
 }
