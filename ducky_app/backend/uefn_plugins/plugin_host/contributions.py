@@ -174,7 +174,7 @@ _DEFAULT_ICON_FILES = (
 
 def _inline_asset_icon(rel: str, root: Path) -> str | None:
     """Turn ``assets/icon.png`` into a data URL, or None if missing/unsafe."""
-    from backend.uefn_plugins.webview import sanitize_entry
+    from backend.uefn_plugins.plugin_host.ui_panels import sanitize_entry
 
     entry = sanitize_entry(rel, root)
     if not entry:

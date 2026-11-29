@@ -190,7 +190,7 @@ class _PluginApi:
         """A plain folder on this PC for files the plugin can rebuild: media proxies, thumbnails,
         caches. Not synced and not encrypted (``data`` is for the plugin's real records); play a
         file from it with ``media_url(path)``. Erased with the plugin's data."""
-        from backend.uefn_plugins.panel_presence import plugin_local_dir
+        from backend.uefn_plugins.plugin_host.panel_presence import plugin_local_dir
 
         return str(plugin_local_dir(self.plugin_id, name))
 
@@ -205,7 +205,7 @@ class _PluginApi:
     def panel_state(self) -> dict[str, Any]:
         """Whether this plugin's panel is open and on screen: ``{open, visible, since, panels}``.
         Panel code runs only while its tab is the visible one; a tool that needs it can say so."""
-        from backend.uefn_plugins.panel_presence import panel_state
+        from backend.uefn_plugins.plugin_host.panel_presence import panel_state
 
         return panel_state(self.plugin_id)
 

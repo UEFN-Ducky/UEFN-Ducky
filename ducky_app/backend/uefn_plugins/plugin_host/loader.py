@@ -286,7 +286,7 @@ def _load_one(pid: str, root: Path, manifest: dict[str, Any], *, register: bool 
         _CONTRIBUTIONS["walkthroughs"].append(entry)
 
     # Plugin webview panels (Phase 2) — logic lives in webview.py.
-    from backend.uefn_plugins.webview import merge_ui_panels, sanitize_entry
+    from backend.uefn_plugins.plugin_host.ui_panels import merge_ui_panels, sanitize_entry
 
     ver_raw = manifest.get("version")
     ver = plugin_version_rank(ver_raw) if ver_raw is not None else None

@@ -11,6 +11,7 @@ pub mod host_llm;
 pub mod ledger;
 mod mcp_tools;
 pub mod panel_methods;
+pub mod panel_presence;
 pub mod platform;
 pub mod releases;
 pub mod scopes;
@@ -243,6 +244,12 @@ pub fn routes(api: Arc<Api>) -> Router {
             Err(error) => Json(json!({"ok": false, "error": error.to_string()})),
         }
     };
+    let panel_presence = |State(api): State<Arc<Api>>, Path(function): Path<String>, Json(body): Json<Value>| async move {
+        match api.repos.store().await {
+            Ok(store) => Json(panel_presence::probe(store, &api.repos.data_dir(), &function, &body).await),
+            Err(error) => Json(json!({"ok": false, "error": error.to_string()})),
+        }
+    };
     let team = |State(api): State<Arc<Api>>, Path(function): Path<String>, Json(body): Json<Value>| async move {
         match api.repos.store().await {
             Ok(store) => Json(team::probe(store, &function, &body).await),
@@ -252,6 +259,7 @@ pub fn routes(api: Arc<Api>) -> Router {
     Router::new()
         .route("/__rs/plugins/scopes/{function}", post(scopes))
         .route("/__rs/plugins/team/{function}", post(team))
+        .route("/__rs/plugins/panel_presence/{function}", post(panel_presence))
         .route("/__rs/plugins/spaces/{function}", post(spaces))
         .route("/__rs/plugins/host_cache/{function}", post(host_cache))
         .route("/__rs/plugins/platform/{function}", post(|Path(function): Path<String>, Json(body): Json<Value>| async move { Json(platform::probe(&function, &body)) }))

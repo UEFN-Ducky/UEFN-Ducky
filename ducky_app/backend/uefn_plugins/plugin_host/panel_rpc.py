@@ -9,7 +9,7 @@ from typing import Any
 def _with_panel_note(plugin_id: str, result: Any) -> Any:
     """An agent's first call to a plugin whose panels are all off screen says so."""
     try:
-        from backend.uefn_plugins.panel_presence import panel_note_once
+        from backend.uefn_plugins.plugin_host.panel_presence import panel_note_once
 
         note = panel_note_once(plugin_id)
     except Exception:
