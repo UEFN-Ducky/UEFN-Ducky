@@ -16,6 +16,7 @@ pub mod ducky_mirrors;
 pub mod events;
 pub mod history;
 pub mod http;
+pub mod importers;
 pub mod kv;
 pub mod ledger;
 mod local_chats;
