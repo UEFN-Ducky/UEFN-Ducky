@@ -16,6 +16,8 @@
 
 mod login;
 pub mod tools;
+#[path = "account_vault.rs"]
+pub mod vault;
 
 use std::process::{Command, Stdio};
 use std::sync::Arc;
