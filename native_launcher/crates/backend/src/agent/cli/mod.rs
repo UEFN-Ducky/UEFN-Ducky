@@ -2,7 +2,8 @@
 //! settings ([`agents`]), starting and stopping a chat's CLI ([`exec`]), the git locks a
 //! kill leaves ([`git_locks`]), the MCP config a CLI launches with ([`mcp`]) and what
 //! every CLI turn shares: its result, the tool trim, the tool-server wait ([`shared`]),
-//! the status a quiet turn shows ([`stall`]), and a CLI run in a panel terminal ([`pty`]).
+//! the status a quiet turn shows ([`stall`]), a CLI run in a panel terminal ([`pty`]) and
+//! the fresh session a too-big thread starts on ([`session_refresh`]).
 //!
 //! ponytail: each CLI's own argv, event reader and login live in its Store plugin
 //! (`register_coding_agent`), Python, as the plugin API stays the same.
@@ -12,6 +13,7 @@ pub mod exec;
 pub mod git_locks;
 pub mod mcp;
 pub mod pty;
+pub mod session_refresh;
 pub mod shared;
 pub mod stall;
 
@@ -37,7 +39,7 @@ pub fn routes(api: Arc<Api>) -> Router {
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
         return Router::new();
     }
-    let probe = |State(_api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(probe(&what, &body).await) };
+    let probe = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(probe(&api, &what, &body).await) };
     Router::new().route("/__rs/cli/{what}", post(probe)).with_state(api)
 }
 
@@ -52,7 +54,7 @@ fn object(value: &Value) -> Map<String, Value> {
 /// `config`: `{servers, conv_id, identity, extra, host_env}` → `{payload}`.
 /// `agents`: `{registry, saved, names, patch, modes}` → every name, label and settings answer.
 /// `which`: `{name, override}` → `{path}`. `git_locks`: `{repo, clean}` → `{top, locks, removed}`.
-async fn probe(what: &str, body: &Value) -> Value {
+async fn probe(api: &Api, what: &str, body: &Value) -> Value {
     match what {
         "run" | "start" => {
             let text = |name: &str| body[name].as_str().unwrap_or_default().to_string();
@@ -157,6 +159,7 @@ async fn probe(what: &str, body: &Value) -> Value {
         "shared" => shared::probe(body).await,
         "stall" => stall::probe(body),
         "pty" => pty::probe(body),
+        "session" => session_refresh::probe(api, body).await,
         _ => json!({"ok": false, "error": format!("no probe {what}")}),
     }
 }
