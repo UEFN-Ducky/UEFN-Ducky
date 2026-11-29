@@ -4,13 +4,15 @@
 //! every CLI turn shares: its result, the tool trim, the tool-server wait ([`shared`]),
 //! the status a quiet turn shows ([`stall`]), a CLI run in a panel terminal ([`pty`]) and
 //! the fresh session a too-big thread starts on ([`session_refresh`]), and the undo of plan
-//! ticks a turn that changed nothing claimed ([`tick_claim`]).
+//! ticks a turn that changed nothing claimed ([`tick_claim`]), and what an outside agent
+//! changed on disk ([`file_changes`]).
 //!
 //! ponytail: each CLI's own argv, event reader and login live in its Store plugin
 //! (`register_coding_agent`), Python, as the plugin API stays the same.
 
 pub mod agents;
 pub mod exec;
+pub mod file_changes;
 pub mod git_locks;
 pub mod mcp;
 pub mod pty;
@@ -163,6 +165,7 @@ async fn probe(api: &Api, what: &str, body: &Value) -> Value {
         "pty" => pty::probe(body),
         "session" => session_refresh::probe(api, body).await,
         "tick_claim" => tick_claim::probe(api, body).await,
+        "file_changes" => file_changes::probe(api, body).await,
         _ => json!({"ok": false, "error": format!("no probe {what}")}),
     }
 }

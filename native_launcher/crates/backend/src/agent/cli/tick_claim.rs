@@ -116,6 +116,7 @@ pub async fn completed_steps(api: &Api, chat_id: &str, root: &str) -> BTreeSet<S
     tree::flatten(tree::nodes_of(&plan)).into_iter().filter(|n| n["status"] == "completed").map(|n| pystr(&n["id"])).collect()
 }
 
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking (invented_files)
 fn verse_names(root: &Path) -> BTreeSet<String> {
     let (mut names, mut seen, mut stack) = (BTreeSet::new(), 0usize, vec![root.to_path_buf()]);
     while let Some(folder) = stack.pop() {
