@@ -115,3 +115,125 @@ def test_the_verse_device_scan_is_pythons(rust_store, tmp_path) -> None:
     _same(_probe(rust_store, {"fn": "scan_verse_devices_from_files", "root": root}), scan_verse_devices_from_files(root))
     missing = str(tmp_path / "missing")
     _same(_probe(rust_store, {"fn": "scan_verse_devices_from_files", "root": missing}), scan_verse_devices_from_files(missing))
+
+
+# --- verse_harness -------------------------------------------------------------------
+
+
+def _files(root) -> dict[str, bytes]:
+    return {str(p.relative_to(root)).replace("\\", "/"): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _both_roots(tmp_path):
+    py, rs = tmp_path / "py", tmp_path / "rs"
+    py.mkdir()
+    rs.mkdir()
+    return py, rs
+
+
+def test_the_scaffold_is_pythons(rust_store) -> None:
+    from backend.testing.verse_harness import scaffold_content
+
+    assert _probe(rust_store, {"fn": "scaffold_content"}) == scaffold_content()
+
+
+@pytest.mark.parametrize("lines", [
+    ["LogVerse: [DUCKY-TEST] PASS leveling.xp: got 100  \r", "[DUCKY-TEST] FAIL move.speed: expected 1 got 2",
+     "[DUCKY-TEST] SKIP net.x:", "[DUCKY-TEST] PASS summary: 1 passed, 1 failed", "[DUCKY-TEST] Summary pending",
+     "[DUCKY-TEST]PASS nospace: x", "noise", "[DUCKY-TEST] PASS a:b:c: d"],
+    [],
+])
+def test_log_results_parse_as_python(rust_store, lines) -> None:
+    from backend.testing.verse_harness import parse_test_results
+
+    _same(_probe(rust_store, {"fn": "parse_test_results", "lines": lines}), parse_test_results(lines))
+
+
+def _seed_tests(root) -> None:
+    tests = root / "Verse" / "DuckyTests"
+    tests.mkdir(parents=True)
+    (tests / "b_cases.verse").write_bytes(b'ExpectEqual("b.one", X, 1)\r\nExpectTrue( "b.two", Y)\nExpectInRangeF("b.three", Z, 0.0, 1.0)\n')
+    (tests / "A_empty.verse").write_text("# nothing here\n", encoding="utf-8")
+    scen = root / ".ducky" / "tests"
+    scen.mkdir(parents=True)
+    (scen / "z.json").write_text(json.dumps({"device": "btn", "expect_effects": ["grant_item"]}), encoding="utf-8")
+    (scen / "a.json").write_text(json.dumps({"name": "Alpha", "device": None, "event": "", "expect_effects": None}), encoding="utf-8")
+    (scen / "broken.json").write_text("{nope", encoding="utf-8")
+
+
+def test_harness_tests_are_listed_as_python(rust_store, tmp_path) -> None:
+    from backend.testing.verse_harness import list_harness_tests
+
+    _seed_tests(tmp_path)
+    root = str(tmp_path)
+    _same(_probe(rust_store, {"fn": "list_harness_tests", "root": root}), list_harness_tests(root))
+    _same(_probe(rust_store, {"fn": "list_harness_tests", "root": str(tmp_path / "none")}), [])
+
+
+@pytest.mark.parametrize("name", ["Button grants sword!", "  ", "été/../x"])
+def test_scenarios_save_and_load_as_python(rust_store, tmp_path, name) -> None:
+    from backend.testing.verse_harness import load_simulation_scenario, save_simulation_scenario
+
+    py, rs = _both_roots(tmp_path)
+    expected = save_simulation_scenario(str(py), name, "btn", "TriggeredEvent", ["grant_item", "hud"])
+    _same(_probe(rust_store, {"fn": "save_simulation_scenario", "root": str(rs), "name": name, "device": "btn",
+                              "event": "TriggeredEvent", "expect_effects": ["grant_item", "hud"]}), expected)
+    assert _files(rs) == _files(py)
+    stem = expected["path"].rsplit("/", 1)[-1][:-5]
+    for ask in [stem, f"sim:{stem}", expected["path"], f"{stem}.json", "missing", ""]:
+        _same(_probe(rust_store, {"fn": "load_simulation_scenario", "root": str(rs), "name_or_path": ask}),
+              load_simulation_scenario(str(py), ask))
+
+
+ADDS = [
+    {"name": "math.sum", "kind": "equal", "actual": "1 + 1", "expected": "2"},
+    {"name": "flag", "kind": "TRUE", "condition": "Ready?", "setup_line": "Ready := true   "},
+    {"name": "speed", "kind": "in-range", "actual": "600.0", "lo": "1.0"},
+    {"name": "leveling.xp_per_level", "kind": "equal"},
+    {"name": 'say "hi"', "kind": "eq"},
+    {"name": "bad", "kind": "loop"},
+]
+
+
+def test_verse_test_cases_are_added_as_python(rust_store, tmp_path) -> None:
+    from backend.testing.verse_harness import add_verse_test_case
+
+    py, rs = _both_roots(tmp_path)
+    for case in ADDS:
+        args = {k: v for k, v in case.items() if k not in ("name", "kind")}
+        try:
+            expected = add_verse_test_case(str(py), case["name"], case["kind"], **args)
+        except ValueError as exc:
+            expected = {"raised": str(exc)}
+        _same(_probe(rust_store, {"fn": "add_verse_test_case", "root": str(rs), **case}), expected)
+        assert _files(rs) == _files(py)
+
+
+@pytest.mark.parametrize("text", [
+    "x := class():\r\n    RunAllTests() : void =\r\n        Y := 1\r\n    OnBegin<override>()<suspends> : void =\r\n        RunAllTests()\r\n",
+    "no marker here\n\n\n",
+    "    OnBegin<override>() : void = {}\n",
+])
+def test_a_hand_written_harness_gets_the_case_as_python(rust_store, tmp_path, text) -> None:
+    from backend.testing.verse_harness import HARNESS_REL, add_verse_test_case
+
+    py, rs = _both_roots(tmp_path)
+    for root in (py, rs):
+        (root / HARNESS_REL).parent.mkdir(parents=True)
+        (root / HARNESS_REL).write_bytes(text.encode("utf-8"))
+    expected = add_verse_test_case(str(py), "n", "true", condition="Ok?")
+    _same(_probe(rust_store, {"fn": "add_verse_test_case", "root": str(rs), "name": "n", "kind": "true", "condition": "Ok?"}), expected)
+    assert _files(rs) == _files(py)
+
+
+@pytest.mark.parametrize("sim,expect", [
+    ({"ok": True, "effects": [{"kind": "hud"}, {"kind": "grant_item"}, {"kind": None}], "steps": 3}, ["grant_item", "", "score"]),
+    ({"effects": [{"kind": "hud"}]}, ["hud"]),
+    ({"ok": False, "effects": []}, []),
+    ({}, ["x", 1]),
+])
+def test_simulation_effects_compare_as_python(rust_store, sim, expect) -> None:
+    from backend.testing.verse_harness import compare_simulation_effects
+
+    _same(_probe(rust_store, {"fn": "compare_simulation_effects", "sim_result": sim, "expect_effects": expect}),
+          compare_simulation_effects(sim, expect))
