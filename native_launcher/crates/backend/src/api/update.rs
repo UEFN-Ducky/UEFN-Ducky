@@ -14,6 +14,8 @@ pub mod fetch;
 pub mod network;
 #[path = "update_sign.rs"]
 pub mod sign;
+#[path = "update_stage.rs"]
+pub mod stage;
 #[path = "update_swap.rs"]
 pub mod swap;
 #[path = "update_versions.rs"]
