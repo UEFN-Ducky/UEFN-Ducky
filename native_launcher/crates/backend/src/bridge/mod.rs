@@ -8,6 +8,7 @@
 
 pub mod bridge_version;
 pub mod deploy;
+pub mod dynamic_tools;
 pub mod editor_ops;
 pub mod editor_record;
 pub mod gateway;
@@ -156,7 +157,24 @@ pub fn routes(api: Arc<Api>) -> Router {
         let first = stuck_watch::first_check(inner, body["limit"].as_f64(), &body["arguments"]);
         Json(json!({"message": message, "payload": payload, "counts": counts, "first_check": first}))
     };
+    // The listener commands' passthrough tools, against a stand-in listener's port.
+    let dynamic = |Json(body): Json<Value>| async move {
+        if let Some(port) = body["port"].as_u64().and_then(|p| u16::try_from(p).ok()) {
+            listener::listener().set_port(port);
+        }
+        Json(match body["op"].as_str().unwrap_or_default() {
+            "never" => json!(dynamic_tools::NEVER_EXPOSE),
+            "manifest" => json!(dynamic_tools::manifest().await),
+            "listings" => {
+                let existing = body["existing"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+                json!(dynamic_tools::listings(body["manifest"].as_array().map(Vec::as_slice).unwrap_or_default(), &existing))
+            }
+            "call" => json!(dynamic_tools::call(&json!({}), body["command"].as_str().unwrap_or_default(), &body["args"], &body["params"]).await),
+            _ => Value::Null,
+        })
+    };
     Router::new()
+        .route("/__rs/bridge/dynamic", post(dynamic))
         .route("/__rs/bridge/version", post(version))
         .route("/__rs/bridge/stuck", post(stuck))
         .route("/__rs/bridge/status", post(status))
