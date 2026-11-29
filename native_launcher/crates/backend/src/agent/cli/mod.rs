@@ -1,7 +1,8 @@
 //! Coding-agent CLIs (`backend/agent/coding_agents/`): which agents there are and their
 //! settings ([`agents`]), starting and stopping a chat's CLI ([`exec`]), the git locks a
 //! kill leaves ([`git_locks`]), the MCP config a CLI launches with ([`mcp`]) and what
-//! every CLI turn shares: its result, the tool trim, the tool-server wait ([`shared`]).
+//! every CLI turn shares: its result, the tool trim, the tool-server wait ([`shared`]),
+//! and the status a quiet turn shows ([`stall`]).
 //!
 //! ponytail: each CLI's own argv, event reader and login live in its Store plugin
 //! (`register_coding_agent`), Python, as the plugin API stays the same.
@@ -11,6 +12,7 @@ pub mod exec;
 pub mod git_locks;
 pub mod mcp;
 pub mod shared;
+pub mod stall;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -152,6 +154,7 @@ async fn probe(what: &str, body: &Value) -> Value {
             json!({"ok": true, "payload": payload})
         }
         "shared" => shared::probe(body).await,
+        "stall" => stall::probe(body),
         _ => json!({"ok": false, "error": format!("no probe {what}")}),
     }
 }
