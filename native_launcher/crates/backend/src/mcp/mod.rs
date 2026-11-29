@@ -5,12 +5,14 @@
 //!
 //! A tool in `crate::tools::table()` runs here; any other passes through to Python.
 
+pub mod bridge_proxy;
 pub mod dispatch;
 pub mod gates;
 pub mod ide;
 pub mod limits;
 pub mod nested;
 pub mod passthrough;
+pub mod registry;
 pub mod server;
 
 use std::collections::HashMap;
@@ -74,8 +76,26 @@ pub fn routes(api: Arc<Api>) -> Router {
         let (ok, detail) = ide::probe_stdio(body["command"].as_str().unwrap_or_default(), &args, std::time::Duration::from_secs(15)).await;
         Json(json!({"ok": ok, "detail": detail}))
     };
+    // Which nested tools are listed, and the on-demand switch on the test's own store.
+    let stored = Arc::clone(&api);
+    let proxy = move |Json(body): Json<Value>| async move {
+        let servers = body["servers"].as_object().cloned().unwrap_or_default();
+        registry::rebuild(body["manifests"].as_array().map(Vec::as_slice).unwrap_or_default());
+        let hidden = bridge_proxy::on_demand_server_ids(&servers);
+        let tools = body["tools"].as_array().cloned().unwrap_or_default();
+        let mut out = json!({
+            "hidden": hidden.iter().collect::<std::collections::BTreeSet<_>>(),
+            "listed": bridge_proxy::listed_tools(tools, &hidden).iter().map(bridge_proxy::proxy_row).collect::<Vec<_>>(),
+        });
+        if let (Some(sid), Ok(store)) = (body["set"].as_str(), stored.repos.store().await) {
+            out["set"] = bridge_proxy::set_server_on_demand(store, sid, body["on_demand"] != false).await;
+            out["stored"] = json!(crate::store::misc::mcp_servers_get(store).await.unwrap_or_default());
+        }
+        Json(out)
+    };
     server::router(api).merge(
         Router::new()
+            .route("/__rs/mcp/proxy", post(proxy))
             .route("/__rs/mcp/ide_probe", post(probe))
             .route("/__rs/mcp/limit", post(limit))
             .route("/__rs/mcp/nested", post(nested))
