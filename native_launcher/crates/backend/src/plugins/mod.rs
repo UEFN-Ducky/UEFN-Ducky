@@ -6,6 +6,7 @@
 
 mod ai_drafts;
 mod general_tools;
+pub mod host_cache;
 pub mod ledger;
 mod mcp_tools;
 pub mod panel_methods;
@@ -183,6 +184,7 @@ fn with_etag(out: Value, since: Option<Value>) -> Value {
 /// The panel calls this area answers.
 pub fn methods() -> HashMap<&'static str, Method> {
     let mut out = panel_methods::methods();
+    out.extend(host_cache::methods()); // the cache + prefs rows here; the sidecar only names their scope
     out.insert("plugin_call", Method { run: |api, args| Box::pin(plugin_call(api, args)), reach: Reach::Anyone });
     out
 }
@@ -232,6 +234,12 @@ pub fn routes(api: Arc<Api>) -> Router {
             Err(error) => Json(json!({"ok": false, "error": error.to_string()})),
         }
     };
+    let host_cache = |State(api): State<Arc<Api>>, Path(function): Path<String>, Json(body): Json<Value>| async move {
+        match api.repos.store().await {
+            Ok(store) => Json(host_cache::probe(store, api.repos.data_dir(), &function, &body).await),
+            Err(error) => Json(json!({"ok": false, "error": error.to_string()})),
+        }
+    };
     let team = |State(api): State<Arc<Api>>, Path(function): Path<String>, Json(body): Json<Value>| async move {
         match api.repos.store().await {
             Ok(store) => Json(team::probe(store, &function, &body).await),
@@ -242,6 +250,7 @@ pub fn routes(api: Arc<Api>) -> Router {
         .route("/__rs/plugins/scopes/{function}", post(scopes))
         .route("/__rs/plugins/team/{function}", post(team))
         .route("/__rs/plugins/spaces/{function}", post(spaces))
+        .route("/__rs/plugins/host_cache/{function}", post(host_cache))
         .route("/__rs/plugins/store/install", post(install))
         .route("/__rs/plugins/{op}", post(call))
         .with_state(api)

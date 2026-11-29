@@ -203,6 +203,34 @@ def plugin_prefs_set(plugin_id: str, prefs: dict | None = None) -> dict[str, Any
         return {"ok": False, "error": str(exc)}
 
 
+def plugin_cache_where(plugin_id: str = "", every: bool = False) -> dict[str, Any]:
+    """Where a plugin's cache + prefs rows are (``plugin_host_api._where``), for the Rust
+    backend that reads and seals them (``plugins/host_cache.rs``): the account, the scope,
+    and ``closed`` when access to that space was lost. ``every``: the Local scope, and in
+    ``moved`` each plugin whose prefs come from another one (``_scoped_prefs``).
+    ``db: False`` on the files rollback: the caller sends the call here instead."""
+    from frontend.ui_web import plugin_host_api as host
+
+    try:
+        if not host._use_db():
+            return {"ok": True, "db": False}
+        if every:
+            from backend.store.repos import plugin_data as data
+            from backend.uefn_plugins.scopes import sandboxed_plugins
+
+            mine = host._mine()
+            moved: dict[str, Any] = {}
+            for pid in set(data.links(mine["account"])) | sandboxed_plugins():
+                where, closed = host._where(pid)
+                if where["scope"] != mine["scope"]:
+                    moved[pid] = {"scope": where["scope"], "closed": closed}
+            return {"ok": True, "db": True, **mine, "closed": False, "moved": moved}
+        where, closed = host._where(host._safe_plugin_id(str(plugin_id or "")))
+        return {"ok": True, "db": True, **where, "closed": closed}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 def plugin_data(plugin_id: str, op: str, params: dict | None = None) -> dict[str, Any]:
     from backend.uefn_plugins.scopes import LockedOut, ReadOnlyScope, panel_call
 
