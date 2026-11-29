@@ -13,6 +13,7 @@ pub mod ignore;
 pub mod journal;
 pub mod lane_git;
 pub mod lanes;
+pub mod media;
 pub mod paths;
 pub mod project_ops;
 pub mod session_files;
@@ -150,6 +151,12 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
         })
         .await
         .unwrap_or_else(|err| json!({"error": err.to_string()})),
+        "media" => tokio::task::spawn_blocking({
+            let body = body.clone();
+            move || media_probe(&body)
+        })
+        .await
+        .unwrap_or_else(|err| json!({"error": err.to_string()})),
         "session_files" => {
             let messages = body["messages"].as_array().cloned().unwrap_or_default();
             let per: Vec<Value> = messages.iter().map(|m| json!(session_files::message_stats(m))).collect();
@@ -186,6 +193,44 @@ fn generated_probe(body: &Value) -> Value {
         "note" => json!(generated_media::note_tool_images(&t("tool"), &body["result"], &t("conv_id"))),
         "kind" => json!(generated_media::media_kind(&t("name"))),
         "is_image_tool" => json!(generated_media::is_image_tool(&t("name"))),
+        other => json!({"error": format!("no step {other}")}),
+    }
+}
+
+/// `media`: `{what, ...}`: `safe` (`name`), `persist` (`conv_id`, `ts`, `attachments`),
+/// `hydrate` (`raw`, `conv_id`, `display`, `may_open`), `resolve_chat` (`conv_id`, `name`,
+/// `may_open`), `save_file` (`conv_id`, `name`, `raw_b64`), `resolve_capture` (`name`),
+/// `project_media` (`root`, `token`), `model_file` (`root`, `dir`, `name`). The policy is the
+/// built-in rules; `project_media` / `model_file` resolve tree paths inside `root` only.
+fn media_probe(body: &Value) -> Value {
+    use base64::Engine;
+    let t = |k: &str| text(body, k);
+    let policy = ignore::IgnorePolicy::new(ignore::BUILTIN_RULES.iter().map(|r| r.to_string()).collect(), Vec::new(), false);
+    let may_open = body["may_open"].as_bool().unwrap_or(true);
+    let path_or = |done: Result<PathBuf, String>| match done {
+        Ok(path) => json!({"path": path.to_string_lossy()}),
+        Err(err) => json!({"error": err}),
+    };
+    let root = paths::real_path(&PathBuf::from(t("root")));
+    let inside = move |p: &str| {
+        let target = paths::real_path(&root.join(p.trim_matches('/')));
+        if target.starts_with(&root) { Ok(target) } else { Err(format!("Path escapes project root: {p}")) }
+    };
+    match body["what"].as_str().unwrap_or_default() {
+        "safe" => json!(media::safe_attachment_filename(&t("name"))),
+        "persist" => {
+            let atts = body["attachments"].as_array().cloned().unwrap_or_default();
+            match media::persist_message_attachments(&t("conv_id"), body["ts"].as_f64().unwrap_or(0.0), &atts, &policy) {
+                Ok((rows, failed)) => json!({"rows": rows, "failed": failed, "line": media::failed_attachments_line(&failed)}),
+                Err(err) => json!({"error": err}),
+            }
+        }
+        "hydrate" => media::hydrate_attachment(&body["raw"], &t("conv_id"), body["display"].as_bool().unwrap_or(false), may_open, &policy),
+        "resolve_chat" => path_or(media::resolve_chat_attachment(&t("conv_id"), &t("name"), may_open)),
+        "save_file" => media::save_chat_file(&t("conv_id"), &t("name"), &base64::engine::general_purpose::STANDARD.decode(t("raw_b64")).unwrap_or_default(), &policy),
+        "resolve_capture" => path_or(media::resolve_tool_capture(&t("name"))),
+        "project_media" => path_or(media::resolve_project_media(&t("token"), &inside)),
+        "model_file" => path_or(media::resolve_model_file(&t("dir"), &t("name"), &inside)),
         other => json!({"error": format!("no step {other}")}),
     }
 }
@@ -284,9 +329,9 @@ mod tests {
         concat!(".write_", "all("),
     ];
 
-    /// The one sanctioned writer, and the template and generated-media stores, which write
-    /// only their own files in app data, never a project file.
-    const SANCTIONED: [&str; 3] = ["files/writer.rs", "files/verse_templates.rs", "files/generated_media.rs"];
+    /// The one sanctioned writer, and the template, generated-media and chat-attachment
+    /// stores, which write only their own files in app data, never a project file.
+    const SANCTIONED: [&str; 4] = ["files/writer.rs", "files/verse_templates.rs", "files/generated_media.rs", "files/media.rs"];
 
     fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {

@@ -1,0 +1,316 @@
+//! A chat's files on disk and the media the panel serves (`conversation_attachments.py`,
+//! `tool_captures.py`, `project_media.py`): attachments saved under
+//! `chats/projects/<project>/conversations/<chat>/attachments`, read back for the chat, and
+//! the checks behind `/chat-attachments/`, `/tool-captures/`, `/project-media/` and
+//! `/model-files/`. Saving a screenshot is `tools_window::save_capture`'s, not repeated here.
+#![allow(clippy::disallowed_methods)] // blocking file work: callers run it in spawn_blocking
+
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use regex::{Regex, RegexBuilder};
+use serde_json::{json, Map, Value};
+use unicode_normalization::UnicodeNormalization;
+
+use super::ignore::{IgnorePolicy, DENIED};
+use super::paths::real_path;
+
+pub const NO_CHAT_CAPTURE_ERROR: &str = "Screenshot was not saved: no active chat.";
+const VIDEO_MIME_EXT: [(&str, &str); 4] = [("video/mp4", ".mp4"), ("video/webm", ".webm"), ("video/quicktime", ".mov"), ("video/x-matroska", ".mkv")];
+const MEDIA_KINDS: [&str; 4] = ["image", "model", "audio", "video"];
+
+fn ci(pattern: &str) -> Regex {
+    RegexBuilder::new(pattern).case_insensitive(true).build().unwrap()
+}
+
+static UNSAFE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^A-Za-z0-9._-]+").unwrap());
+static CONV_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]{1,80}$").unwrap());
+static CHAT_FILE_RE: LazyLock<Regex> = LazyLock::new(|| ci(r"^[A-Za-z0-9._-]+\.(?:png|jpe?g|webp|mp4|webm|mov|mkv)$"));
+static CAPTURE_RE: LazyLock<Regex> = LazyLock::new(|| ci(r"^[A-Za-z0-9._-]+\.(?:png|jpe?g|webp)$"));
+
+fn name_of(path: &str) -> String {
+    Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn s(value: &Value, key: &str) -> String {
+    value.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+fn ms_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or_default()
+}
+
+/// `_safe_attachment_filename`: ASCII-folded, unsafe runs as `_`, at most 120 characters.
+pub fn safe_attachment_filename(name: &str) -> String {
+    let base = Some(name_of(name)).filter(|b| !b.is_empty()).unwrap_or_else(|| "attachment".into());
+    // Fold to ASCII so stored names always match the media-serving URL patterns.
+    let ascii: String = base.nfkd().filter(char::is_ascii).collect();
+    let safe = UNSAFE.replace_all(&ascii, "_");
+    let safe = safe.trim_matches(['.', '_']);
+    let safe = if safe.is_empty() { "attachment" } else { safe };
+    safe.chars().take(120).collect()
+}
+
+/// `get_conversations_dir`: the one chat list's conversations folder.
+pub fn conversations_dir() -> PathBuf {
+    crate::app_data_dir().join("chats").join("projects").join(crate::store::plans::ONE_LIST_PROJECT).join("conversations")
+}
+
+/// `chat_attachments_dir`: a valid chat id's attachments folder.
+pub fn chat_attachments_dir(conv_id: &str, create: bool) -> Option<PathBuf> {
+    let cid = conv_id.trim();
+    if !CONV_ID_RE.is_match(cid) {
+        return None;
+    }
+    let path = conversations_dir().join(cid).join("attachments");
+    if create {
+        std::fs::create_dir_all(&path).ok()?;
+    }
+    Some(path)
+}
+
+/// `persist_message_attachments`: write a message's attachments under the chat's folder.
+/// Answers the stored rows and the names of the pictures that could not be saved (the
+/// message goes out without them); a denied name or a video that can't be copied fails it.
+/// ponytail: the readable copy of a bundled/minified file (`attached_files`) is not made yet.
+pub fn persist_message_attachments(conv_id: &str, message_ts: f64, attachments: &[Value], policy: &IgnorePolicy) -> Result<(Vec<Value>, Vec<String>), String> {
+    let (mut rows, mut failed) = (Vec::new(), Vec::new());
+    if attachments.is_empty() {
+        return Ok((rows, failed));
+    }
+    let conv_path = conversations_dir().join(conv_id);
+    let att_dir = conv_path.join("attachments");
+    policy.require(&att_dir)?;
+    std::fs::create_dir_all(&att_dir).map_err(|e| e.to_string())?;
+    let ts_tag = (message_ts * 1000.0) as i64;
+    for (i, att) in attachments.iter().enumerate() {
+        let name = s(att, "name");
+        if policy.denied_hint(&name) {
+            return Err(DENIED.into());
+        }
+        let mut filename = format!("{ts_tag}_{i}_{}", safe_attachment_filename(&name));
+        let mut full = att_dir.join(&filename);
+        policy.require(&full)?;
+        let (kind, mime) = (s(att, "kind"), s(att, "mime"));
+        let b64 = s(att, "data_base64");
+        let file_path = s(att, "file_path");
+        if kind == "image" && !b64.is_empty() {
+            let saved = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).map_err(|e| e.to_string()).and_then(|raw| std::fs::write(&full, raw).map_err(|e| e.to_string()));
+            if saved.is_err() {
+                failed.push(name);
+                continue;
+            }
+            let mime = if mime.is_empty() { "image/png".to_string() } else { mime };
+            rows.push(json!({"kind": "image", "name": name, "mime": mime, "path": format!("attachments/{filename}")}));
+        } else if kind == "video" && !file_path.is_empty() {
+            let ext = VIDEO_MIME_EXT.iter().find(|(m, _)| *m == mime).map_or(".mp4", |(_, e)| *e);
+            let suffix = Path::new(&filename).extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
+            if !VIDEO_MIME_EXT.iter().any(|(_, e)| *e == suffix) {
+                filename.push_str(ext);
+                full = att_dir.join(&filename);
+            }
+            policy.require(Path::new(&file_path))?;
+            policy.require(&full)?;
+            std::fs::copy(&file_path, &full).map_err(|e| format!("Could not save video '{name}': {e}"))?;
+            let mut row = json!({"kind": "video", "name": name, "mime": mime, "path": format!("attachments/{filename}"), "size_bytes": att["size_bytes"].as_i64().unwrap_or(0)});
+            if crate::store::pyjson::truthy(&att["transcript"]) {
+                row["transcript"] = att["transcript"].clone();
+            }
+            rows.push(row);
+        } else if kind == "file" {
+            let text = s(att, "text");
+            std::fs::write(&full, &text).map_err(|e| e.to_string())?;
+            let mime = if mime.is_empty() { "text/plain".to_string() } else { mime };
+            rows.push(json!({"kind": "file", "name": name, "mime": mime, "path": format!("attachments/{filename}"), "size_bytes": text.len()}));
+        }
+    }
+    Ok((rows, failed))
+}
+
+/// `failed_attachments_line`.
+pub fn failed_attachments_line(failed: &[String]) -> String {
+    if failed.is_empty() { String::new() } else { format!("Could not attach: {}", failed.join(", ")) }
+}
+
+fn ignored(raw: &Value) -> Value {
+    json!({"kind": "ignored", "name": s(raw, "name")})
+}
+
+/// `hydrate_attachment_dict`: a stored attachment with its content (or, for `display`, a
+/// picture's URL). `may_open`: the signed-in account owns the chat (`_signed_in_account_may_open`).
+/// ponytail: sealed attachments (another account's key) are read as they are on disk; the
+/// store's `sealed_files` open is not ported yet.
+pub fn hydrate_attachment(raw: &Value, conv_id: &str, display: bool, may_open: bool, policy: &IgnorePolicy) -> Value {
+    if !raw.is_object() {
+        return raw.clone();
+    }
+    let kind = s(raw, "kind").trim().to_lowercase();
+    if crate::store::pyjson::truthy(&raw["generated"]) {
+        // A picture an agent made: kept once in Ducky's generated images folder.
+        return super::generated_media::hydrate(raw);
+    }
+    let path = s(raw, "path").trim().to_string();
+    if path.is_empty() {
+        return raw.clone();
+    }
+    let conv_path = conversations_dir().join(conv_id);
+    let full = conv_path.join(&path);
+    let full_name = full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let shown_name = Some(s(raw, "name")).filter(|n| !n.is_empty()).unwrap_or_else(|| full_name.clone());
+    if policy.denied(&full) || policy.denied_hint(&shown_name) {
+        return ignored(raw);
+    }
+    if !full.is_file() {
+        return raw.clone();
+    }
+    let mut out = raw.clone();
+    if display && kind == "image" && path == format!("attachments/{full_name}") && CHAT_FILE_RE.is_match(&full_name) {
+        if !may_open {
+            return ignored(raw);
+        }
+        if let Some(map) = out.as_object_mut() {
+            map.remove("data_base64");
+        }
+        out["stored_conv_id"] = json!(conv_id);
+        out["media_url"] = json!(crate::sandbox::attachment_url(conv_id, &full_name));
+        return out;
+    }
+    match kind.as_str() {
+        "image" => match std::fs::read(&full) {
+            Ok(bytes) => out["data_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
+            Err(_) => return raw.clone(),
+        },
+        "file" => match std::fs::read_to_string(&full) {
+            Ok(text) => out["text"] = json!(text),
+            Err(_) => return raw.clone(),
+        },
+        "video" => {
+            let frames: Vec<Value> = raw["frames"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|fr| {
+                    let rel = fr.get("path").filter(|p| crate::store::pyjson::truthy(p))?;
+                    let fp = conv_path.join(crate::store::pyjson::pystr(rel));
+                    if policy.denied(&fp) {
+                        return None;
+                    }
+                    let mut frame: Map<String, Value> = fr.as_object()?.clone();
+                    frame.insert("abs_path".into(), json!(fp.to_string_lossy()));
+                    frame.insert("media_url".into(), json!(crate::sandbox::attachment_url(conv_id, &fp.to_string_lossy())));
+                    Some(Value::Object(frame))
+                })
+                .collect();
+            out["abs_path"] = json!(full.to_string_lossy());
+            out["media_url"] = json!(crate::sandbox::attachment_url(conv_id, &full_name));
+            out["frames"] = json!(frames);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// `resolve_chat_attachment_path`: the file behind `/chat-attachments/<chat>/<name>`.
+pub fn resolve_chat_attachment(conv_id: &str, filename: &str, may_open: bool) -> Result<PathBuf, String> {
+    let (cid, name) = (name_of(conv_id), name_of(filename));
+    let invalid = || "Invalid attachment".to_string();
+    if cid != conv_id || !CONV_ID_RE.is_match(&cid) || !CHAT_FILE_RE.is_match(&name) || !may_open {
+        return Err(invalid());
+    }
+    let root = real_path(&chat_attachments_dir(&cid, false).ok_or_else(invalid)?);
+    let target = real_path(&root.join(&name));
+    if !target.starts_with(&root) {
+        return Err("Path escapes chat attachments".into());
+    }
+    if !target.is_file() {
+        return Err("Not a file".into());
+    }
+    Ok(target)
+}
+
+/// `save_chat_file`: a file the person hands an agent, kept in that chat's attachments.
+/// ponytail: no readable copy for bundles yet (see [`persist_message_attachments`]).
+pub fn save_chat_file(conv_id: &str, name: &str, raw: &[u8], policy: &IgnorePolicy) -> Value {
+    let Some(dir) = chat_attachments_dir(conv_id.trim(), true) else {
+        return json!({"ok": false, "error": "No chat to save the file in."});
+    };
+    if policy.denied_hint(name) {
+        return json!({"ok": false, "error": DENIED});
+    }
+    let path = dir.join(format!("{}_{}", ms_now(), safe_attachment_filename(name)));
+    if let Err(err) = policy.require(&path) {
+        return json!({"ok": false, "error": err});
+    }
+    if let Err(err) = std::fs::write(&path, raw) {
+        return json!({"ok": false, "error": err.to_string()});
+    }
+    json!({"ok": true, "name": name, "path": path.to_string_lossy(), "size_bytes": raw.len()})
+}
+
+/// `tool_captures_dir`.
+pub fn tool_captures_dir() -> PathBuf {
+    crate::app_data_dir().join("tool_captures")
+}
+
+/// `resolve_tool_capture_path`: the picture behind `/tool-captures/<name>`.
+pub fn resolve_tool_capture(filename: &str) -> Result<PathBuf, String> {
+    let name = name_of(filename);
+    let last = filename.replace('\\', "/").rsplit('/').next().unwrap_or_default().to_string();
+    if name.is_empty() || name != last || !CAPTURE_RE.is_match(&name) {
+        return Err("Invalid capture name".into());
+    }
+    let root = real_path(&tool_captures_dir());
+    let target = real_path(&root.join(&name));
+    if !target.starts_with(&root) {
+        return Err("Path escapes tool captures".into());
+    }
+    if !target.is_file() {
+        return Err("Not a file".into());
+    }
+    Ok(target)
+}
+
+fn media_kind_of(name: &str) -> bool {
+    MEDIA_KINDS.contains(&crate::api::file_kinds::classify(name, None)["kind"].as_str().unwrap_or_default())
+}
+
+/// `resolve_project_media_path`: the file behind `/project-media/<token>`. `resolve` is the
+/// Content pane's tree-path resolver (`_sandbox_resolve`: inside the project, a workspace
+/// folder, or a dropped `ext:` file).
+pub fn resolve_project_media(token: &str, resolve: &dyn Fn(&str) -> Result<PathBuf, String>) -> Result<PathBuf, String> {
+    let encoded = crate::tools_web::text::unquote(token);
+    if encoded.trim().is_empty() {
+        return Err("Empty media token".into());
+    }
+    let target = resolve(&encoded)?;
+    if !target.is_file() {
+        return Err("Not a file".into());
+    }
+    if !media_kind_of(&encoded) && !media_kind_of(&target.file_name().unwrap_or_default().to_string_lossy()) {
+        return Err("Not a media file".into());
+    }
+    Ok(target)
+}
+
+/// `resolve_model_files_path`: `/model-files/<dir>/<name>`, a file inside that folder only,
+/// so a model loads the textures beside it.
+pub fn resolve_model_file(dir_token: &str, name_token: &str, resolve: &dyn Fn(&str) -> Result<PathBuf, String>) -> Result<PathBuf, String> {
+    let encoded_dir = crate::tools_web::text::unquote(dir_token);
+    let encoded_dir = encoded_dir.trim_end_matches('/');
+    let filename = crate::tools_web::text::unquote(name_token);
+    if encoded_dir.is_empty() || filename.is_empty() || filename.contains(['/', '\\']) || filename == "." || filename == ".." {
+        return Err("Invalid model file path".into());
+    }
+    let target = resolve(&format!("{encoded_dir}/{filename}"))?;
+    if !target.is_file() {
+        return Err("Not a file".into());
+    }
+    let probe = resolve(&format!("{encoded_dir}/__ducky_dir_probe__"))?;
+    let parent = real_path(probe.parent().unwrap_or(Path::new("")));
+    if !real_path(&target).starts_with(&parent) {
+        return Err("Path escapes model directory".into());
+    }
+    Ok(target)
+}
