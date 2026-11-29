@@ -44,8 +44,11 @@ pub(crate) fn uuid4() -> String {
 /// then each area's own `methods()`. A name two tables give panics at start.
 pub fn methods() -> HashMap<&'static str, Method> {
     let mut all = own_methods();
-    let areas: [(&str, fn() -> HashMap<&'static str, Method>); 13] = [
+    let areas: [(&str, fn() -> HashMap<&'static str, Method>); 16] = [
         ("files", crate::files::methods),
+        ("ducky_link", crate::ducky_link::methods),
+        ("notify", crate::notify::methods),
+        ("tools_web", crate::tools_web::methods),
         ("search", crate::search::methods),
         ("skills", crate::skills::methods),
         ("mcp", crate::mcp::methods),
@@ -117,6 +120,7 @@ fn own_methods() -> HashMap<&'static str, Method> {
         project_files::fingerprint_project_dirs => Anyone,
         plugin_store::list_uefn_plugins => Anyone,
         plugin_store::duckyos_store_versions => Anyone,
+        plugin_store::duckyos_store_catalog => Anyone,
         app_info::get_version => Anyone,
         app_info::get_app_patch_notes => Anyone,
         app_info::get_whats_new => Anyone,

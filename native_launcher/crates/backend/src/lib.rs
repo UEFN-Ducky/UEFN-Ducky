@@ -21,8 +21,10 @@ pub mod verse_editor;
 // `routes(Arc<api::Api>) -> Router` (its test routes, merged under the parity tests).
 pub mod agent;
 pub mod bridge;
+pub mod ducky_link;
 pub mod files;
 pub mod mcp;
+pub mod notify;
 pub mod panel_rest;
 pub mod plugins;
 pub mod sandbox;
@@ -30,6 +32,9 @@ pub mod search;
 pub mod skills;
 pub mod terminals;
 pub mod tools;
+pub mod tools_uefn;
+pub mod tools_web;
+pub mod tools_window;
 pub mod voice;
 pub mod workflows;
 
@@ -81,7 +86,11 @@ fn routes(api: Arc<api::Api>) -> Router {
         .route("/__rs/health", get(health))
         .route("/__panel_api/{method}", post(api::router::call))
         .route("/__panel_event", post(api::router::publish))
-        .with_state(Arc::clone(&api));
+        .with_state(Arc::clone(&api))
+        // Keeps the app for the web tools' permission questions (its test routes too).
+        .merge(tools_web::routes(Arc::clone(&api)));
+    // An agent's `/mcp` session lives as long as the agent: outside the call limit.
+    let mut mcp = mcp::server::router(Arc::clone(&api));
     // The repo route opens sealed rows for whoever asks: only under the parity tests,
     // which mark their environment with this.
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() {
@@ -110,11 +119,15 @@ fn routes(api: Arc<api::Api>) -> Router {
         let watch = |State(api): State<Arc<api::Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(verse_editor::island_watch::probe(&api, &what, &body).await) };
         routes = routes.merge(Router::new().route("/__rs/island_watch/{what}", post(watch)).with_state(Arc::clone(&api)));
         // Each area's own test routes.
-        let areas: [fn(Arc<api::Api>) -> Router; 13] = [
+        // `mcp::routes` holds `/mcp` itself and the tests' MCP probes.
+        mcp = mcp::routes(Arc::clone(&api));
+        let areas: [fn(Arc<api::Api>) -> Router; 15] = [
             files::routes,
             search::routes,
             skills::routes,
-            mcp::routes,
+            ducky_link::routes,
+            notify::routes,
+            tools_uefn::routes,
             bridge::routes,
             tools::routes,
             agent::routes,
@@ -137,7 +150,14 @@ fn routes(api: Arc<api::Api>) -> Router {
         let call = move |api: State<Arc<api::Api>>, headers: HeaderMap, body: Bytes| own_limit(api, method, headers, body);
         waits = waits.route(&format!("/__panel_api/{method}"), post(call));
     }
-    guard::wrap(routes, guard::CALL_LIMIT).merge(waits.with_state(api))
+    guard::wrap(routes, guard::CALL_LIMIT).merge(waits.with_state(api)).merge(mcp)
+}
+
+/// The island watch's alert, as R6's notifications announce one.
+fn island_alert(title: &str, status: &str, detail: &str) {
+    if let Some(api) = bridge::island_host::app() {
+        notify::alert(api, notify::Alert { title: title.into(), status: status.into(), detail: detail.into(), ..Default::default() });
+    }
 }
 
 async fn own_limit(api: State<Arc<api::Api>>, method: &str, headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
@@ -264,6 +284,10 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     let repos = Arc::new(store::http::Repos::new(app_data_dir()));
     let perf = tokio::spawn(perf::run(Arc::clone(&repos)));
     let api = api::Api::new(Arc::clone(&repos), api::methods());
+    // This is the app process: its UEFN calls run the island watch, which alerts here.
+    bridge::island_host::install(Arc::clone(&api));
+    bridge::island_host::set_alert(island_alert);
+    tools::panel::ui::set_window_prepare(tools_window::spotlight::prepare_window_show);
     // ponytail: the Python backend sends the usage queue until its own sender goes (two
     // senders would send every row twice); the launcher names this one then.
     std::sync::LazyLock::force(&api::update::STARTED);

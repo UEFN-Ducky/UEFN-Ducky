@@ -44,7 +44,22 @@ fn main() -> ExitCode {
         println!("{line}");
         return if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
+    if args.first().is_some_and(|a| a == "mcp") {
+        return mcp_stdio();
+    }
     serve()
+}
+
+/// `Ducky-Backend mcp`: the MCP server on stdin/stdout, for an IDE's agent.
+#[tokio::main]
+async fn mcp_stdio() -> ExitCode {
+    match backend::mcp::server::serve_stdio().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("mcp: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[tokio::main]

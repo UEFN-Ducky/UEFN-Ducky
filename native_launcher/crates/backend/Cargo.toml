@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util", "fs", "io-std"] }
 serde = "1"
 # preserve_order: a JSON object keeps its keys in the order Python wrote them.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
@@ -44,6 +44,20 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 # UEFN's Verse.vsix, which holds the program when no copy of it is found.
 sha1 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# Ducky link's key agreement and the remote PCs' signed trust (ducky_link, panel_rest/remote_trust.rs).
+p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+# The context meter counts tokens as each provider does (agent/turn/context.rs).
+tiktoken-rs = "0.7"
+# The search embedder's tokenizer.json (search/embedder.rs); onig: the regexes Python's runs.
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+# Workflow code nodes run JavaScript (workflows/js.rs).
+deno_core = "0.350"
+# The workflow image, PDF and model nodes, and captures (workflows/nodes, tools_window).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+# Text drawn on an image by a workflow node (workflows/nodes/images.rs).
+ab_glyph = "0.2"
+# The workflow PDF node's pages and pictures (workflows/nodes/pdf.rs).
+lopdf = "0.36"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Shell"] }
