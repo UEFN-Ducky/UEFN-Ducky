@@ -46,7 +46,7 @@ fn text(value: &Value) -> String {
 }
 
 /// `list(x or [])`.
-fn list(value: &Value) -> Value {
+fn as_list(value: &Value) -> Value {
     match value {
         Value::Array(items) => Value::Array(items.clone()),
         Value::Object(map) => Value::Array(map.keys().map(|k| json!(k)).collect()),
@@ -339,7 +339,7 @@ fn catalog_ui_meta(manifest: &Value) -> Map<String, Value> {
         ("tool_prefix".to_string(), json!(text(&manifest["tool_prefix"]).trim())),
     ]);
     if truthy(&manifest["tags"]) {
-        out.insert("tags".into(), list(&manifest["tags"]));
+        out.insert("tags".into(), as_list(&manifest["tags"]));
     }
     if let Some(version) = Some(&manifest["version"]).filter(|v| !v.is_null()).and_then(|v| int_or(v, 0)) {
         out.insert("version".into(), json!(version));
@@ -411,12 +411,12 @@ pub fn manifest_from_block(pid: &str, block: &Value, catalog: Option<&Value>) ->
     json!({
         "id": pid, "label": label, "description": text(&block["description"]), "version": int(&block["version"], 1),
         "kind": if truthy(&block["kind"]) { pystr(&block["kind"]) } else { "custom".into() },
-        "tags": list(&block["tags"]), "server": conn,
+        "tags": as_list(&block["tags"]), "server": conn,
         "tool_prefix": if truthy(&block["tool_prefix"]) { pystr(&block["tool_prefix"]) } else { pid.to_string() },
-        "intents": list(&block["intents"]), "default_enabled": truthy(&block["default_enabled"]),
-        "requirements_note": text(&block["requirements_note"]), "setup_steps": list(&block["setup_steps"]),
+        "intents": as_list(&block["intents"]), "default_enabled": truthy(&block["default_enabled"]),
+        "requirements_note": text(&block["requirements_note"]), "setup_steps": as_list(&block["setup_steps"]),
         "health_probe_tool": block.get("health_probe_tool").cloned().unwrap_or(Value::Null),
-        "destructive_tools": list(&block["destructive_tools"]),
+        "destructive_tools": as_list(&block["destructive_tools"]),
     })
 }
 
@@ -452,9 +452,9 @@ pub fn rows(servers: &Map<String, Value>, catalog: &dyn Fn(&str) -> Option<Value
         let s = |key: &str, default: &str| if truthy(&manifest[key]) { pystr(&manifest[key]) } else { default.to_string() };
         out.push(json!({
             "id": sid, "label": s("label", sid), "description": s("description", ""), "version": int(&manifest["version"], 0),
-            "kind": s("kind", "custom"), "transport": manifest_transport(&manifest), "tags": list(&manifest["tags"]), "enabled": is_on,
+            "kind": s("kind", "custom"), "transport": manifest_transport(&manifest), "tags": as_list(&manifest["tags"]), "enabled": is_on,
             "default_enabled": truthy(&manifest["default_enabled"]), "requirements_note": s("requirements_note", ""),
-            "setup_steps": list(&manifest["setup_steps"]), "tool_prefix": s("tool_prefix", sid), "intents": list(&manifest["intents"]),
+            "setup_steps": as_list(&manifest["setup_steps"]), "tool_prefix": s("tool_prefix", sid), "intents": as_list(&manifest["intents"]),
             "path": path, "url": text(&block["url"]).trim(), "http_bind": bind.clone().unwrap_or_default(),
             "port_conflict": bind.as_ref().is_some_and(|b| conflicts.contains(b)) && is_on,
             "enable_blocked_by_port": !is_on && bind.is_some() && with.iter().any(|p| on.contains(p)),
@@ -605,12 +605,12 @@ pub fn new_block(pid: &str, label: &str, description: &str, command: &str, args:
         if url.trim().is_empty() {
             return Err("url is required for http/sse transport".into());
         }
-        json!({"type": ttype, "url": url.trim(), "headers": object(headers), "disabled": true, "kind": "custom", "label": label, "description": description.trim(), "tool_prefix": prefix, "intents": list(intents)})
+        json!({"type": ttype, "url": url.trim(), "headers": object(headers), "disabled": true, "kind": "custom", "label": label, "description": description.trim(), "tool_prefix": prefix, "intents": as_list(intents)})
     } else {
         if command.trim().is_empty() {
             return Err("command is required".into());
         }
-        json!({"type": "stdio", "command": command.trim(), "args": list(args), "env": object(env), "disabled": true, "kind": "custom", "label": label, "description": description.trim(), "tool_prefix": prefix, "intents": list(intents)})
+        json!({"type": "stdio", "command": command.trim(), "args": as_list(args), "env": object(env), "disabled": true, "kind": "custom", "label": label, "description": description.trim(), "tool_prefix": prefix, "intents": as_list(intents)})
     };
     Ok(block.as_object().cloned().unwrap_or_default())
 }
