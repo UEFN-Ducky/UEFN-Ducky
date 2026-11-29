@@ -103,7 +103,7 @@ pub async fn wait_channel(api: &Api, cursor: Option<i64>) -> Result<(bool, Optio
     Ok((parsed.get("messages").is_some_and(truthy), next.or(cursor)))
 }
 
-fn mailbox_call(event: &str, error_code: &'static str, timeout: u64) -> Collect<'_> {
+fn mailbox_call<'a>(event: &'a str, error_code: &'static str, timeout: u64) -> Collect<'a> {
     Collect { plugin: "uefn-ducky", event, unavailable_code: "rpc_unavailable", error_code, allow_anonymous: false, timeout: Duration::from_secs(timeout), retries: 0 }
 }
 

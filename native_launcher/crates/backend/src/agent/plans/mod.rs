@@ -216,7 +216,8 @@ pub async fn plan_add_node(api: Arc<Api>, args: Fields) -> Result<Value, String>
     let api2 = Arc::clone(&api);
     let root2 = root.clone();
     let parent2 = parent.clone();
-    let added = store::edit_step(&api, &text(&args, "chat_id"), &parent, &template_id, &root, move |mut doc: Doc, actor: Actor| async move {
+    let chat_id = text(&args, "chat_id");
+    let added = store::edit_step(&api, &chat_id, &parent, &template_id, &root, move |mut doc: Doc, actor: Actor| async move {
         let mut node = node;
         node["body_markdown"] = json!(store::cap_notes(&api2, &doc, &tree::id(&node), &s(&node["body_markdown"]), &root2).await?);
         rules::add_node(&mut doc, node, &parent2, index, None, &actor, crate::store::now())?;
@@ -238,7 +239,8 @@ pub async fn plan_update_node(api: Arc<Api>, args: Fields) -> Result<Value, Stri
         planned_assignee: None,
     };
     let (api2, root2, id2) = (Arc::clone(&api), root.clone(), node_id.clone());
-    let updated = store::edit_step(&api, &text(&args, "chat_id"), &node_id, &template_id, &root, move |mut doc: Doc, actor: Actor| async move {
+    let chat_id = text(&args, "chat_id");
+    let updated = store::edit_step(&api, &chat_id, &node_id, &template_id, &root, move |mut doc: Doc, actor: Actor| async move {
         let mut edit = edit;
         // Found before the notes are written, as Python looks it up first.
         if tree::index_path(tree::nodes_of(&Value::Object(doc.clone())), &id2).is_none() {
@@ -259,7 +261,8 @@ pub async fn plan_delete_node(api: Arc<Api>, args: Fields) -> Result<Value, Stri
     let (template_id, root) = edit_root(&api, &args).await?;
     let node_id = text(&args, "node_id");
     let id2 = node_id.clone();
-    let deleted = store::edit_step(&api, &text(&args, "chat_id"), &node_id, &template_id, &root, move |mut doc: Doc, actor: Actor| async move {
+    let chat_id = text(&args, "chat_id");
+    let deleted = store::edit_step(&api, &chat_id, &node_id, &template_id, &root, move |mut doc: Doc, actor: Actor| async move {
         rules::delete_node(&mut doc, &id2, &actor)?;
         Ok(doc)
     });

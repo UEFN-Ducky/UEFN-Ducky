@@ -274,7 +274,8 @@ async fn get_status(_args: &Value, _who: &Value) -> Out {
 }
 
 async fn get_local_project(_args: &Value, _who: &Value) -> Out {
-    Ok(projects(&app()?).await?.0)
+    let api = app()?;
+    Ok(projects(&api).await?.0)
 }
 
 /// `resolve_panel_project_ref`.

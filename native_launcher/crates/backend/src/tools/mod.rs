@@ -47,11 +47,6 @@ pub fn table() -> HashMap<&'static str, Run> {
     }
     // Its run, refused while a release workflow holds a release script's plugin.
     table.insert("ducky_terminal_run", |args, who| Box::pin(panel::release::ducky_terminal_run(args, who)));
-    // Joined once Integration declares their modules in lib.rs (each is one more row below):
-    //   web tools:                       ("tools_web", crate::tools_web::table()),
-    //   UEFN, world, VFX, listener tools: ("tools_uefn", crate::tools_uefn::table()),
-    //   window, popup, clipboard tools:   ("tools_window", crate::tools_window::table()),
-    //   and a Show me on a window:        panel::ui::set_window_prepare(crate::tools_window::spotlight::prepare_window_show);
     table
 }
 
@@ -94,6 +89,12 @@ pub fn tables() -> Vec<(&'static str, HashMap<&'static str, Run>)> {
         // Verse build and diagnostics.
         ("verse", crate::api::verse::tools()),
         ("voice", crate::voice::tools::tools()),
+        // web_search, web_fetch, web_video, web_github.
+        ("tools_web", crate::tools_web::table()),
+        // UEFN, world, VFX and listener tools.
+        ("tools_uefn", crate::tools_uefn::table()),
+        // Window, popup and clipboard tools.
+        ("tools_window", crate::tools_window::table()),
     ]
 }
 
@@ -210,15 +211,6 @@ mod tests {
 
     use serde_json::json;
 
-    /// Where the tables Integration has yet to join list their names (lib.rs declares no
-    /// module for them, so their `table()` can't be called here).
-    const NOT_JOINED: [(&str, &str); 4] = [
-        ("tools_web", include_str!("../tools_web/mod.rs")),
-        ("tools_uefn", include_str!("../tools_uefn/mod.rs")),
-        ("tools_uefn", include_str!("../tools_uefn/simple.rs")),
-        ("tools_window", include_str!("../tools_window/mod.rs")),
-    ];
-
     #[test]
     fn every_contract_tool_is_in_exactly_one_table() {
         let mut seen: HashMap<&str, &str> = HashMap::new();
@@ -231,8 +223,7 @@ mod tests {
             }
         }
         assert!(twice.is_empty(), "in two tables: {twice:?}");
-        let waiting = |name: &str| NOT_JOINED.iter().find(|(_, src)| src.contains(&format!("\"{name}\""))).map(|(area, _)| *area);
-        let mut missing: Vec<&str> = super::CONTRACT.keys().map(String::as_str).filter(|n| !seen.contains_key(*n) && waiting(n).is_none()).collect();
+        let mut missing: Vec<&str> = super::CONTRACT.keys().map(String::as_str).filter(|n| !seen.contains_key(*n)).collect();
         missing.sort_unstable();
         assert!(missing.is_empty(), "contract tools in no table: {missing:?}");
     }
@@ -264,7 +255,6 @@ mod tests {
         let table = super::table();
         for name in super::uefn_tools().keys() {
             assert!(!table.contains_key(name) && !super::CONTRACT.contains_key(*name), "{name}");
-            assert!(!NOT_JOINED.iter().any(|(_, src)| src.contains(&format!("\"{name}\""))), "{name} is ported twice");
         }
     }
 

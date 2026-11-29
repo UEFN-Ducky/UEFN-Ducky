@@ -75,7 +75,7 @@ pub async fn min_free_gb(api: &Api) -> f64 {
     match std::env::var("UEFN_DUCKY_AGENT_MIN_FREE_RAM_GB").ok().filter(|raw| !raw.is_empty()) {
         Some(raw) => gb = raw.trim().parse().unwrap_or(gb),
         None => {
-            if let Ok(loaded) = super::settings::load(api).await {
+            if let Ok(loaded) = crate::api::settings::load(api).await {
                 let value = loaded.fields.get("agent_min_free_ram_gb").and_then(Value::as_f64).filter(|v| *v != 0.0);
                 gb = value.unwrap_or(gb);
             }

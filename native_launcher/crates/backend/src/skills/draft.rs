@@ -19,7 +19,7 @@ use crate::store::pyjson::{pystr, truthy};
 
 type Fields = Map<String, Value>;
 
-const SYSTEM: &str = r#"You design Agent Skills packs for UEFN-Ducky (Fortnite UEFN AI assistant).
+const SYSTEM: &str = r##"You design Agent Skills packs for UEFN-Ducky (Fortnite UEFN AI assistant).
 
 Layout on disk:
 - SKILL.md — core operator guidance (frontmatter: name, description, metadata.label, metadata.version)
@@ -46,9 +46,9 @@ Rules:
 - core_markdown: actionable rules the agent follows every turn when pack is enabled
 - reference files: deeper guides (troubleshooting, workflows, examples)
 - Write concise, operator-focused markdown — not essays
-"#;
+"##;
 
-const SUBSKILL_SYSTEM: &str = r#"You write a single reference subskill file for an Agent Skills pack (UEFN-Ducky).
+const SUBSKILL_SYSTEM: &str = r##"You write a single reference subskill file for an Agent Skills pack (UEFN-Ducky).
 
 Return ONLY valid JSON (no markdown fences, no commentary) matching:
 {
@@ -62,7 +62,7 @@ Rules:
 - id: lowercase snake_case, a-z0-9_, max 48 chars, start with a letter
 - markdown: actionable operator guidance — not an essay
 - Do not duplicate SKILL.md; go deeper on the requested topic
-"#;
+"##;
 
 pub fn methods() -> HashMap<&'static str, Method> {
     HashMap::from([

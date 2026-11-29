@@ -165,17 +165,21 @@ pub async fn send_heartbeat(api: &Api, only_if_changed: bool) -> bool {
         return false;
     }
     let remote = remote_access(api).await;
+    // Read before the awaits below: the state's lock is never held across one.
+    let report = state().report.clone();
+    let label = if remote { project_label(api).await } else { String::new() };
+    let online = uefn_online().await;
     // The island's name only while remote access is on; never the usage install id
     // (it would tie the usage stats to the account).
     let body = json!({
         "source": "desktop",
         "email": text(&login["email"]).trim(),
-        "projectLabel": if remote { project_label(api).await } else { String::new() },
-        "uefnOnline": uefn_online().await,
+        "projectLabel": label,
+        "uefnOnline": online,
         "appVersion": site::app_version(),
         "direct": true,
         "directProtocol": 1,
-        "remoteDirect": state().report.clone(),
+        "remoteDirect": report,
     });
     let mut print: Map<String, Value> = ["email", "projectLabel", "uefnOnline", "appVersion", "remoteDirect"].iter().map(|k| (k.to_string(), body[*k].clone())).collect();
     print.insert("remoteAccess".into(), remote.into());
@@ -217,7 +221,13 @@ pub async fn publish_device_presence(api: &Api, live: Option<bool>) {
     note_live("device", answer.as_ref());
 }
 
-async fn beat_loop(api: Arc<Api>) {
+/// Boxed with a named `Send`: the beat signs in again (`account::save_login`), which starts
+/// the beat, and rustc can't prove `Send` through that cycle of opaque futures.
+fn beat_loop(api: Arc<Api>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(beat_forever(api))
+}
+
+async fn beat_forever(api: Arc<Api>) {
     let mut failures = 0;
     loop {
         let ok = send_heartbeat(&api, true).await;

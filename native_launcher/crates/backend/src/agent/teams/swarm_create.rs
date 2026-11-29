@@ -837,7 +837,7 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
         let record = json!({
             "id": root_id, "dir": out_dir, "goal": goal, "lead": lead, "plan_id": if plan_id.is_empty() { lead } else { plan_id },
             "root_group_id": root_id, "root_folder_id": root_folder, "outputs": format!("{out_dir}/outputs"),
-            "handovers": [list(&old["handovers"]), handovers.clone()].concat(), "waiting": [list(&old["waiting"]), ctx.waiting.clone()].concat(),
+            "handovers": ([list(&old["handovers"]), handovers.clone()].concat()), "waiting": ([list(&old["waiting"]), ctx.waiting.clone()].concat()),
         });
         // ponytail: with no open project there is no folder for the outputs and the record.
         if !root.is_empty() {

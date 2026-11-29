@@ -159,7 +159,7 @@ pub(crate) fn normalize_profile(raw: &Value, bundled: bool) -> Value {
         "disabled_packs": listed("disabled_packs"),
         "enabled_subskills": subskills,
         "disabled_tool_ids": listed("disabled_tool_ids"),
-        "favorite_models": favorites.map(|all| all.into_iter().take(1).collect()).unwrap_or_default(),
+        "favorite_models": favorites.map(|all| all.into_iter().take(1).collect::<Vec<_>>()).unwrap_or_default(),
         "kind": if bundled { "bundled".to_string() } else { or(text(get("kind")), "custom") },
     })
 }

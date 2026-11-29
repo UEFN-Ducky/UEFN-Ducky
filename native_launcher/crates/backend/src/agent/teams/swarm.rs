@@ -287,7 +287,7 @@ pub fn validate(tree: &mut [Value], env: &Env, root: &str) -> Vec<String> {
         fixed.dedup();
         seat["paths"] = json!(fixed);
         let sp = &seat["sub_plan"];
-        let ids = std::iter::once(s(&sp["id"])).chain(list(&sp["steps"]).iter().map(|st| s(&st["id"])));
+        let ids = std::iter::once(s(&sp["id"])).chain(list(&sp["steps"]).into_iter().map(|st| s(&st["id"])));
         for sid in ids.filter(|sid| !sid.is_empty()) {
             let held = owner.entry(sid.clone()).or_insert_with(|| name.clone());
             if *held != name {

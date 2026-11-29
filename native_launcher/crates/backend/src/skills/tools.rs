@@ -450,7 +450,7 @@ async fn project_memory_get(args: Value, _who: Value) -> Value {
         Ok(r) => (r, arg_str(&args, "name")),
         Err(e) => return error("project_memory_get", e),
     };
-    let found = async {
+    let found: Result<Value, String> = async {
         let store = store().await?;
         match memory::read_entry(store, &name, &root).await? {
             Some(entry) => Ok(Value::Object(entry)),

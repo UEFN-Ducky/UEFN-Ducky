@@ -116,10 +116,14 @@ fn archived_filter(value: &str) -> Result<Option<bool>, String> {
 /// off the async workers (the ledger waits on the store).
 async fn with_journal(identity: &Value, work: impl FnOnce(&Writing, &Ledger) -> Result<Value, String> + Send + 'static) -> Result<Value, String> {
     let writing = Writing::of(identity).await?;
-    let journal: Arc<Ledger> = writing.writer.journal.clone().ok_or("The change journal is disabled (Settings → Agent → Change journal).")?;
+    if writing.writer.journal.is_none() {
+        return Err("The change journal is disabled (Settings → Agent → Change journal).".into());
+    }
     if writing.writer.root.as_os_str().is_empty() {
         return Err("No UEFN project root configured.".into());
     }
+    let store = super::REPOS.store().await.map_err(|err| err.to_string())?.clone();
+    let journal: Arc<Ledger> = Ledger::new(store, tokio::runtime::Handle::current());
     tokio::task::spawn_blocking(move || work(&writing, &journal)).await.map_err(|stopped| stopped.to_string())?
 }
 

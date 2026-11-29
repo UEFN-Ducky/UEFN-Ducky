@@ -825,10 +825,10 @@ async fn run_workflow(args: &Value, who: &Value) -> Answer {
         running
     };
     if !wait {
-        let (api, wid, rid) = (api.clone(), wid.clone(), run_id.clone());
+        let (api, wid2, rid) = (api.clone(), wid.clone(), run_id.clone());
         tokio::spawn(async move {
-            let out = running.await.unwrap_or_else(|why| json!({"ok": false, "error": why.to_string(), "id": wid, "run": rid}));
-            tell_caller(&api, &caller, &wid, &out).await;
+            let out = running.await.unwrap_or_else(|why| json!({"ok": false, "error": why.to_string(), "id": wid2, "run": rid}));
+            tell_caller(&api, &caller, &wid2, &out).await;
         });
         return Ok(json!({"ok": true, "run_id": run_id, "status": "running", "workflow": wid}));
     }
@@ -887,7 +887,8 @@ async fn emit_workflow_trigger(args: &Value, who: &Value) -> Answer {
 // --------------------------------------------------------------------------- custom code
 
 async fn get_workflow_node_code(args: &Value, _who: &Value) -> Answer {
-    code_edit::node_code(&app()?, &arg_str(args, "workflow_id"), &arg_str(args, "node_id"), None, "").await
+    let api = app()?;
+    code_edit::node_code(&api, &arg_str(args, "workflow_id"), &arg_str(args, "node_id"), None, "").await
 }
 
 async fn edit_workflow_node_code(args: &Value, who: &Value) -> Answer {

@@ -44,7 +44,8 @@ pub fn recorded(mut data: Map<String, Value>, key: &str, seconds: f64) -> Map<St
     let runs = runs.split_off(runs.len().saturating_sub(KEEP));
     data.insert(key.to_string(), Value::Array(runs));
     while data.len() > MAX_KEYS {
-        data.shift_remove_index(0);
+        let Some(oldest) = data.keys().next().cloned() else { break };
+        data.shift_remove(&oldest);
     }
     data
 }

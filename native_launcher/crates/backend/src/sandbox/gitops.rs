@@ -169,7 +169,8 @@ pub async fn worktree(api: &Arc<Api>, conv_id: &str, repo_path: &str, commit: &s
     let sandbox = blocking(move || paths::sandbox_dir(&cid, true)).await??;
     let repo_name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let short: String = commit.chars().take(12).collect();
-    let target = sandbox.join("work").join(folder_name(if name.is_empty() { &format!("{repo_name}-{short}") } else { name }, "worktree"));
+    let default_name = format!("{repo_name}-{short}");
+    let target = sandbox.join("work").join(folder_name(if name.is_empty() { &default_name } else { name }, "worktree"));
     let there = target.clone();
     if blocking(move || there.exists()).await? {
         return Err(format!("{} already exists in the sandbox; pass another name.", target.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
@@ -189,7 +190,7 @@ pub async fn worktree(api: &Arc<Api>, conv_id: &str, repo_path: &str, commit: &s
         (copied, missing)
     })
     .await?;
-    let path = sandbox.join("work").join(folder_name(if name.is_empty() { &format!("{repo_name}-{short}") } else { name }, "worktree"));
+    let path = sandbox.join("work").join(folder_name(if name.is_empty() { &default_name } else { name }, "worktree"));
     Ok(json!({"ok": true, "path": path.to_string_lossy(), "commit": sha, "copied": copied, "missing": missing}))
 }
 

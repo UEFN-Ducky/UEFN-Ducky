@@ -399,7 +399,8 @@ pub async fn wait_for_answers(api: &Api, conv_id: &str) -> Result<(), String> {
         let first = {
             let mut broker = BROKER.lock().await;
             restore(api, &mut broker).await?;
-            broker.open_questions(conv_id).next().cloned()
+            let first = broker.open_questions(conv_id).next().cloned();
+            first
         };
         let Some(slot) = first else { return Ok(()) };
         slot.wait_done(Duration::from_millis(200)).await;
@@ -443,7 +444,8 @@ pub async fn question_gate(api: &Api, conv_id: &str, timeout: Duration) -> Resul
     let first = {
         let mut broker = BROKER.lock().await;
         restore(api, &mut broker).await?;
-        broker.open_questions(conv_id).next().cloned()
+        let first = broker.open_questions(conv_id).next().cloned();
+        first
     };
     if let Some(slot) = first {
         slot.wait_done(timeout).await;

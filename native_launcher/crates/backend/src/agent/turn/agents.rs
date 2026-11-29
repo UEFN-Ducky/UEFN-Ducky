@@ -484,13 +484,16 @@ pub async fn confirm(store: &Store, dir: &Path, conv_id: &str, prompt: &str, tit
         questions::drop_one(store, dir, &rid).await?;
         return Ok(false);
     }
-    tokio::select! {
-        got = answer.wait_for(Option::is_some) => Ok(said_yes(got.ok().as_deref().and_then(Option::as_ref))),
-        _ = cancel.wait() => {
-            questions::drop_one(store, dir, &rid).await?;
-            Ok(false)
-        }
+    // The answer guard is not Send: read it inside the select, await after it.
+    let answered = tokio::select! {
+        got = answer.wait_for(Option::is_some) => Some(said_yes(got.ok().as_deref().and_then(Option::as_ref))),
+        _ = cancel.wait() => None,
+    };
+    if let Some(yes) = answered {
+        return Ok(yes);
     }
+    questions::drop_one(store, dir, &rid).await?;
+    Ok(false)
 }
 
 /// The parity probe's pure parts.
@@ -505,6 +508,8 @@ pub fn probe(body: &Value) -> Value {
         .collect();
     let messages = list("messages");
     let max = body["max_chars"].as_u64().map_or(TRANSCRIPT_CHARS, |m| m as usize);
+    let b = Budget::default();
+    let budget = [b.handoff(180.0), b.handoff(10.0), b.reply(180.0), b.reply(1.0)];
     json!({
         "transcript": flatten_transcript(&messages, max),
         "states": states,
@@ -512,7 +517,7 @@ pub fn probe(body: &Value) -> Value {
         "twins": list("twins").iter().map(|t| twin_title(t.as_str().unwrap_or(""))).collect::<Vec<_>>(),
         "handoffs": list("handoffs").iter().map(|c| handoff_text(&c[0], c[1].as_f64().unwrap_or(0.0))).collect::<Vec<_>>(),
         "yes": list("answers").iter().map(|a| said_yes(Some(a))).collect::<Vec<_>>(),
-        "budget": {let b = Budget::default(); [b.handoff(180.0), b.handoff(10.0), b.reply(180.0), b.reply(1.0)]},
+        "budget": budget,
         "active": active_work_rows(&list("rows"), body["me"].as_str().unwrap_or(""), body["now"].as_f64().unwrap_or(0.0)),
         "notices": list("notices").iter().map(|c| {
             let a = |i: usize| c[i].as_str().unwrap_or("").to_string();

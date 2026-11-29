@@ -243,7 +243,8 @@ pub async fn drop_one(store: &Store, dir: &Path, rid: &str) -> Result<()> {
 pub async fn has_open(store: &Store, dir: &Path, conv_id: &str) -> Result<bool> {
     let mut book = BOOK.lock().await;
     book.restore(store, dir).await?;
-    Ok(book.of(conv_id).next().is_some())
+    let open = book.of(conv_id).next().is_some();
+    Ok(open)
 }
 
 /// The chat's oldest open question: `{request_id, text, since}`.
@@ -272,8 +273,9 @@ pub async fn wait_for_answers(store: &Store, dir: &Path, conv_id: &str, cancel: 
         let mut waiting = {
             let mut book = BOOK.lock().await;
             book.restore(store, dir).await?;
-            match book.of(conv_id).next() {
-                Some(s) => s.answer.subscribe(),
+            let next = book.of(conv_id).next().map(|s| s.answer.subscribe());
+            match next {
+                Some(waiting) => waiting,
                 None => return Ok(true),
             }
         };

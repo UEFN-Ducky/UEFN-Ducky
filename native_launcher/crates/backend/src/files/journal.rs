@@ -613,7 +613,7 @@ impl Ledger {
         }
         let revert_run_id = format!("revert:{}", crate::api::uuid4().replace('-', ""));
         let meta = Self::revert_meta(run, actor, &revert_run_id);
-        let (mut reverted, mut skipped, mut errors, mut touched, mut manual, mut blocked_by) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut reverted, mut skipped, mut errors, mut touched, mut manual, mut blocked_by) = (Vec::new(), Vec::new(), Vec::new(), Vec::<String>::new(), Vec::new(), Vec::new());
         // Newest first; one restore per path, to the state before its earliest entry.
         let mut sorted = picked;
         sorted.sort_by_key(|e| std::cmp::Reverse(int(&e["seq"])));
@@ -659,7 +659,7 @@ impl Ledger {
                     Ok("manual") => manual.push(super::editor_revert::manual_row(&name, newest, earliest)),
                     Ok(_) => {
                         reverted.extend(group.iter().map(|e| int(&e["seq"])));
-                        touched.push(key.clone());
+                        touched.push(key.to_string());
                     }
                     Err(crate::bridge::listener::BridgeError::Offline(why)) => {
                         errors.push(format!("{name}: {why}"));
@@ -1115,10 +1115,11 @@ impl Ledger {
         let cutoff = now() - (max_age_days.max(1) as f64) * 86400.0;
         let _held = self.guard();
         let mut runs = self.wait(ledger::runs_brief(&self.store, pid.clone()))?;
-        runs.sort_by(|a, b| float(&b["started"]).total_cmp(&float(&a["started"])));
+        let started = |run: &Value| float(&run["started"]).unwrap_or(0.0);
+        runs.sort_by(|a, b| started(b).total_cmp(&started(a)));
         let mut removed_runs = 0;
         for (i, run) in runs.iter().enumerate() {
-            if truthy(&run["archived"]) || run["status"] == STATUS_RUNNING || !(i >= keep_runs || float(&run["started"]) < cutoff) {
+            if truthy(&run["archived"]) || run["status"] == STATUS_RUNNING || !(i >= keep_runs || started(run) < cutoff) {
                 continue;
             }
             self.wait(ledger::run_delete(&self.store, pid.clone(), s(&run["run_id"])))?;

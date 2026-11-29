@@ -241,7 +241,7 @@ async fn approval_root(api: &Api) -> String {
         return raw;
     }
     match crate::api::settings::load(api).await {
-        Ok(settings) => pystr(settings.get("uefn_project_root").unwrap_or(&Value::Null)).trim().to_string(),
+        Ok(settings) => pystr(settings.get("uefn_project_root")).trim().to_string(),
         Err(_) => String::new(),
     }
 }

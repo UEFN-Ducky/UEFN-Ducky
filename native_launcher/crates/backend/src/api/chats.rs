@@ -26,7 +26,9 @@ mod merge;
 mod messages;
 mod moves;
 mod teams;
-mod tools;
+pub(crate) mod tools;
+
+pub(crate) use teams::member;
 pub(super) use moves::removed;
 pub use tools::tools;
 pub(crate) use tools::confirm;

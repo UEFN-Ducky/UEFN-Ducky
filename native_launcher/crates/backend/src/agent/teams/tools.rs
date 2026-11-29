@@ -255,7 +255,8 @@ async fn agent_inbox(args: &Value, who: &Value) -> Out {
     if me.is_empty() {
         return Err("conv_id required — pass your own chat id.".into());
     }
-    let messages = broker::shared(&app()?).await?.read_inbox(&me).await;
+    let api = app()?;
+    let messages = broker::shared(&api).await?.read_inbox(&me).await;
     Ok(json!({"conv_id": me, "messages": messages}))
 }
 

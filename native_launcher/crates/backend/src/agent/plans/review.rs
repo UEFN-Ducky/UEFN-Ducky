@@ -108,10 +108,11 @@ fn glob(path: &str, pattern: &str) -> bool {
 fn inside(path: &str, lane: &[String]) -> bool {
     lane.iter().any(|own| {
         let rooted = in_lane_root(path, own);
-        [path, rooted.as_str()].into_iter().filter(|p| !p.is_empty()).any(|p| {
+        let hit = [path, rooted.as_str()].into_iter().filter(|p| !p.is_empty()).any(|p| {
             let folder = format!("{}/", own.trim_end_matches('/'));
             glob(p, own) || same(p, own) || ((own.ends_with('/') || !FILE_EXT.is_match(own)) && (p.starts_with(&folder) || p.contains(&format!("/{folder}"))))
-        })
+        });
+        hit
     })
 }
 

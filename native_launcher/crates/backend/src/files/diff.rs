@@ -108,12 +108,14 @@ pub fn line_delta(before: &str, after: &str) -> (usize, usize) {
     }
     let (a, b) = (splitlines(before), splitlines(after));
     let mut ids: HashMap<&str, u32> = HashMap::new();
-    let mut id = |line: &str| {
-        let next = ids.len() as u32;
-        *ids.entry(line).or_insert(next)
-    };
-    let a: Vec<u32> = a.iter().map(|line| id(line)).collect();
-    let b: Vec<u32> = b.iter().map(|line| id(line)).collect();
+    let (mut a_ids, mut b_ids) = (Vec::with_capacity(a.len()), Vec::with_capacity(b.len()));
+    for (lines, out) in [(&a, &mut a_ids), (&b, &mut b_ids)] {
+        for &line in lines {
+            let next = ids.len() as u32;
+            out.push(*ids.entry(line).or_insert(next));
+        }
+    }
+    let (a, b): (Vec<u32>, Vec<u32>) = (a_ids, b_ids);
     let same = matched(&a, &b, ids.len());
     (b.len() - same, a.len() - same)
 }
