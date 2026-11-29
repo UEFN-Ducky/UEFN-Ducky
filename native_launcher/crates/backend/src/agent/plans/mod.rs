@@ -1,8 +1,8 @@
 //! Plans: a chat's tree of steps, its team's one plan, and templates. The panel's plan
 //! methods (`panel_api_settings.py` plan section, `panel_api_plan_progress.py`).
 //!
-//! ponytail: `plan_launch` and `plan_set_planned_assignee` seat agents; they stay on
-//! Python until the team broker runs here.
+//! `plan_launch` and `plan_set_planned_assignee` seat agents, so they are team methods
+//! (`agent::teams::swarm_create`).
 
 pub mod after;
 pub mod hooks;

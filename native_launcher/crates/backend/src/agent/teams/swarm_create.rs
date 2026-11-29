@@ -622,7 +622,8 @@ struct Made<'a> {
 
 type Step<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
-/// `seat_in`: a seat invited into its group, or left waiting on its `start_after` step.
+/// `seat_in`: a seat invited into its group (a launched plan's planned chat moved in with its
+/// lane), or left waiting on its `start_after` step.
 fn seat_in<'a>(group_id: String, seat: &'a mut Value, ctx: &'a mut Made<'_>) -> Step<'a> {
     Box::pin(async move {
         let after = s(&seat["start_after"]);
@@ -631,10 +632,21 @@ fn seat_in<'a>(group_id: String, seat: &'a mut Value, ctx: &'a mut Made<'_>) -> 
             ctx.waiting.push(json!({"after": after, "group_id": group_id, "seat": seat.clone()}));
             return Ok(());
         }
-        let lane = Some(seat["paths"].clone()).filter(truthy).unwrap_or(Value::Null);
-        let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "name": seat["name"], "model": seat["model"], "write_allowed": lane}), ctx.who).await?;
-        let cid = s(&res["member"]["member_conv_id"]);
-        ctx.made.push(cid.clone());
+        let existing = s(&seat["existing"]);
+        let cid = if existing.is_empty() {
+            let lane = Some(seat["paths"].clone()).filter(truthy).unwrap_or(Value::Null);
+            let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "name": seat["name"], "model": seat["model"], "write_allowed": lane}), ctx.who).await?;
+            let cid = s(&res["member"]["member_conv_id"]);
+            ctx.made.push(cid.clone());
+            cid
+        } else {
+            // Never in `made`: a moved-in chat is not archived on a roll back.
+            call("ducky_group_add_member", json!({"group_id": group_id, "conv_id": existing}), ctx.who).await?;
+            if truthy(&seat["paths"]) {
+                call("ducky_group_set_lane", json!({"group_id": group_id, "member_conv_id": existing, "write_allowed": seat["paths"]}), ctx.who).await?;
+            }
+            existing
+        };
         seat["conv_id"] = json!(cid);
         seat["created"] = json!(true);
         ctx.ready.push(cid);
@@ -716,13 +728,14 @@ async fn build_from_plan(api: &Arc<Api>, who: &Value, lead: &str, plan: &Value, 
     let goal = Some(s(&plan["title"]).trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Swarm".into());
     let mut tree = swarm::seats_from_plan(plan);
     worktree_lanes(&mut tree, plan, files);
-    build(api, who, lead, &goal, &s(&plan["id"]), tree, None, env, root).await
+    build(api, who, lead, &goal, &s(&plan["id"]), tree, None, None, env, root).await
 }
 
 /// `_build`: `tree` seated in a root group named `goal`. With a `preview` (a goal's jobs) its
-/// sub plans and steps are added to the lead's plan first, each seat's own section.
+/// sub plans and steps are added to the lead's plan first, each seat's own section. `known`:
+/// every section of the plan, the seats a `Hands over:` line may name (default: `tree`'s).
 #[allow(clippy::too_many_arguments)]
-async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &str, mut tree: Vec<Value>, preview: Option<&Value>, env: &Env, root: &str) -> Out {
+async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &str, mut tree: Vec<Value>, preview: Option<&Value>, known: Option<&[Value]>, env: &Env, root: &str) -> Out {
     if walk_seats(&tree).is_empty() {
         return Err("Nothing to seat: no section has steps.".into());
     }
@@ -731,7 +744,7 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
     if !errors.is_empty() {
         return Err(errors.join("; "));
     }
-    let wanted: Vec<(String, String)> = walk_seats(&tree).iter().filter(|x| s(&x["model"]).is_empty()).map(|x| (s(&x["name"]), s(&x["profile"]))).collect();
+    let wanted: Vec<(String, String)> = walk_seats(&tree).iter().filter(|x| s(&x["model"]).is_empty() && !truthy(&x["existing"])).map(|x| (s(&x["name"]), s(&x["profile"]))).collect();
     let mut models = HashMap::new();
     for (name, profile) in wanted {
         models.insert(name, seat_model(api, lead, &profile).await);
@@ -742,6 +755,7 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
         }
     });
     let seats: Vec<Value> = walk_seats(&tree).into_iter().cloned().collect();
+    let targets = known.unwrap_or(seats.as_slice());
     let mut handovers = Vec::new();
     for seat in &seats {
         let h = &seat["handover"];
@@ -749,7 +763,7 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
             continue;
         }
         let to = s(&h["to"]);
-        let Some(target) = seats.iter().find(|x| s(&x["name"]) == to).or_else(|| seats.iter().find(|x| s(&x["sub_plan"]["id"]) == to)) else {
+        let Some(target) = targets.iter().find(|x| s(&x["name"]) == to).or_else(|| targets.iter().find(|x| s(&x["sub_plan"]["id"]) == to)) else {
             return Err(format!("{}: hands over to {}, which is no seat", s(&seat["name"]), repr(&json!(to))));
         };
         handovers.push(json!({"from_section": seat["sub_plan"]["id"], "to_section": target["sub_plan"]["id"], "paths": h["paths"]}));
@@ -963,6 +977,114 @@ async fn from_plan(args: &Value, who: &Value) -> Out {
         Ok(built) => Ok(merged(json!({"status": "done", "goal": goal, "agents": preview["agents"]}), built)),
         Err(err) => Ok(json!({"status": "error", "goal": goal, "error": err, "tree": preview["tree"]})),
     }
+}
+
+// --------------------------------------------------------------------------- launch
+
+/// `launch_plan`'s `keep`: the sections with a planned owner and no assignee, in the groups
+/// that keep any; a planned chat (`chats`) joins as it is, any other name is the profile.
+fn keep_planned(nodes: Vec<Value>, chats: &HashSet<String>) -> Vec<Value> {
+    let mut out = Vec::new();
+    for mut n in nodes {
+        if n.get("group").is_some() {
+            n["seats"] = json!(keep_planned(list(&n["seats"]), chats));
+            n["groups"] = json!(keep_planned(list(&n["groups"]), chats));
+            if truthy(&n["seats"]) || truthy(&n["groups"]) {
+                out.push(n);
+            }
+        } else if truthy(&n["planned_assignee"]) && !truthy(&n["assignee"]) {
+            let planned = s(&n["planned_assignee"]);
+            n[if chats.contains(&planned) { "existing" } else { "profile" }] = json!(planned);
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// `anchor_in_repo`: each seat's relative Files made full paths in the plan's `Repo:` when
+/// that is not the open project.
+fn anchor_in_repo(tree: &mut [Value], repo: &str, open_root: &str) {
+    let r = repo.replace('\\', "/").trim_end_matches('/').to_string();
+    let o = open_root.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    if r.is_empty() || r.to_lowercase() == o {
+        return;
+    }
+    swarm::walk_seats_mut(tree, &mut |seat| {
+        let paths: Vec<String> = list(&seat["paths"]).iter().map(pystr).map(|p| {
+            let posix = p.replace('\\', "/");
+            if lanes::is_abs(&posix) { p } else { format!("{r}/{}", posix.strip_prefix("./").unwrap_or(&posix)) }
+        }).collect();
+        seat["paths"] = json!(paths);
+    });
+}
+
+/// `set_swarm_draft_trust(group_ids, True)`: the Build card's grant, so members'
+/// `ducky_plugin_test` never stops on needs_trust. The file Python's plugin host reads.
+#[allow(clippy::disallowed_methods)] // on a blocking thread
+fn trust_drafts(group_ids: &[String]) -> Result<(), String> {
+    let path = crate::app_data_dir().join("swarm_draft_trust.json");
+    let old: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).filter(Value::is_object).unwrap_or(json!({}));
+    let mut groups: BTreeSet<String> = list(&old["groups"]).iter().map(pystr).collect();
+    groups.extend(group_ids.iter().map(|g| g.trim().to_string()).filter(|g| !g.is_empty()));
+    let drafts: Map<String, Value> = old["drafts"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), json!(pystr(v)))).collect();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(&json!({"groups": groups, "drafts": drafts})).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| e.to_string())
+}
+
+/// `launch_plan`: every sub plan of `chat_id`'s plan with a `planned_assignee` and no
+/// `assignee` (any depth) seated through [`build`]: groups nested as the plan (reused when
+/// they exist), the planned ducky invited (or the planned chat moved in) with the section's
+/// Files lane, then started and assigned. A second launch seats nothing.
+async fn launch_plan(api: &Arc<Api>, chat_id: &str) -> Out {
+    let root = project_root(api).await;
+    let plan = load_plan(api, chat_id, &root).await?.map(Value::Object).unwrap_or(json!({}));
+    let tree = swarm::seats_from_plan(&plan);
+    let known: Vec<Value> = walk_seats(&tree).into_iter().cloned().collect();
+    let mut chats = HashSet::new();
+    for planned in known.iter().map(|x| s(&x["planned_assignee"])).filter(|p| !p.is_empty()) {
+        if !chats.contains(&planned) && chat(api, &planned).await.is_some() {
+            chats.insert(planned);
+        }
+    }
+    let mut tree = keep_planned(tree, &chats);
+    if tree.is_empty() {
+        return Ok(json!({"ok": true, "seated": [], "failed": []}));
+    }
+    let env = super::env(api).await?;
+    anchor_in_repo(&mut tree, &plan_repo(&plan, &env.roots), &root);
+    let goal = Some(s(&plan["title"]).trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Swarm".into());
+    // The person's launch: no calling chat, the plan's chat leads.
+    let who = json!({});
+    let built = build(api, &who, chat_id, &goal, &s(&plan["id"]), tree, None, Some(&known), &env, &root).await?;
+    let tree = list(&built["tree"]);
+    let mut groups = vec![s(&built["root_group_id"])];
+    groups.extend(walk_groups(&tree).iter().map(|g| s(&g["group_id"])).filter(|g| !g.is_empty()));
+    tokio::task::spawn_blocking(move || trust_drafts(&groups)).await.map_err(|e| e.to_string())??;
+    let seated: Vec<Value> = walk_seats(&tree).iter().filter(|x| x["status"] == "assigned").map(|x| x["name"].clone()).collect();
+    Ok(merged(json!({"ok": true, "seated": seated}), built))
+}
+
+/// `plan_launch` (panel): [`launch_plan`]'s answer, or `{ok: false, error, created}`.
+/// ponytail: `created` is 0 even when a roll back left chats it could not archive; the
+/// error names them.
+pub(super) async fn plan_launch(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    let chat_id = s(args.get("chat_id").unwrap_or(&Value::Null)).trim().to_string();
+    Ok(launch_plan(&api, &chat_id).await.unwrap_or_else(|err| json!({"ok": false, "error": err, "created": 0})))
+}
+
+/// `plan_set_planned_assignee` (panel): who launching the plan seats on this sub plan (a
+/// ducky profile or chat id; "" clears), over `ducky_plan_update_node` as Python's. Starts
+/// nobody: [`plan_launch`] does.
+pub(super) async fn plan_set_planned_assignee(_api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    let arg = |name: &str| s(args.get(name).unwrap_or(&Value::Null));
+    let ask = json!({"node_id": arg("node_id"), "chat_id": arg("chat_id"), "planned_assignee": arg("who").trim()});
+    Ok(match call("ducky_plan_update_node", ask, &json!({})).await {
+        Ok(res) => json!({"ok": true, "node": res.get("node").cloned().unwrap_or(Value::Null)}),
+        Err(err) => json!({"ok": false, "error": err}),
+    })
 }
 
 fn merged(mut base: Value, extra: Value) -> Value {
@@ -1181,7 +1303,7 @@ async fn from_goal(args: &Value, who: &Value) -> Out {
     }
     let root = project_root(&api).await;
     let env = super::env(&api).await?;
-    match build(&api, who, &lead, &goal, "", list(&preview["tree"]), Some(&preview), &env, &root).await {
+    match build(&api, who, &lead, &goal, "", list(&preview["tree"]), Some(&preview), None, &env, &root).await {
         Ok(built) => Ok(merged(json!({"status": "done", "goal": goal, "agents": preview["agents"]}), built)),
         // Chats made before the failure stay: say which so nobody seats them twice.
         Err(err) => Ok(json!({"status": "error", "goal": goal, "error": err, "tree": preview["tree"]})),
@@ -1271,5 +1393,32 @@ mod tests {
         assert_eq!(small["seats"].as_array().map(Vec::len), Some(3));
         assert_eq!(small["seats"][0], json!({"name": "A", "profile": "developer", "model": "", "coding_agent": "", "lane_count": 2, "steps": 1}));
         assert_eq!(slug(2, "Tools & Tests!"), "2-tools-tests");
+    }
+
+    #[test]
+    fn a_launch_keeps_only_planned_unassigned_sections_and_their_groups() {
+        let sec = |id: &str, planned: &str, assignee: &str| json!({"id": id, "content": id, "planned_assignee": planned, "assignee": assignee, "body_markdown": "Files: `src/a/**`", "children": [{"id": format!("{id}1"), "content": "go"}]});
+        let plan = json!({"nodes": [
+            sec("api", "developer", ""),
+            sec("taken", "developer", "c9"),
+            sec("loose", "", ""),
+            {"id": "g", "content": "Art", "children": [sec("mesh", "chat-7", ""), sec("tex", "", "")]},
+            {"id": "h", "content": "Empty", "children": [sec("x", "", "")]},
+        ]});
+        let kept = keep_planned(swarm::seats_from_plan(&plan), &HashSet::from(["chat-7".to_string()]));
+        let names: Vec<String> = walk_seats(&kept).iter().map(|x| s(&x["name"])).collect();
+        assert_eq!(names, ["api", "mesh"]);
+        assert_eq!((kept[0]["profile"].clone(), kept[0].get("existing").cloned()), (json!("developer"), None));
+        assert_eq!(kept[1]["seats"][0]["existing"], "chat-7", "a planned chat joins as it is");
+        assert_eq!(walk_groups(&kept).len(), 1, "a group with no planned section is left out");
+    }
+
+    #[test]
+    fn a_plan_in_another_repo_anchors_its_relative_lanes_there() {
+        let mut tree = vec![json!({"name": "A", "paths": ["src/**", "./docs/a.md", "D:/x/y.rs"]})];
+        anchor_in_repo(&mut tree, "C:/Repo/", "C:/Isle");
+        assert_eq!(tree[0]["paths"], json!(["C:/Repo/src/**", "C:/Repo/docs/a.md", "D:/x/y.rs"]));
+        anchor_in_repo(&mut tree, "c:/isle", "C:/Isle");
+        assert_eq!(tree[0]["paths"][0], "C:/Repo/src/**", "the open project anchors nothing");
     }
 }
