@@ -9,8 +9,8 @@
 //! What makes a start fast: `initialize` and `tools/list` are answered from the tool
 //! server's last answers, and the list is asked again beside the agent's turn; a new
 //! revision replaces the kept one (and a stdio agent hears `tools/list_changed`), as the
-//! stdio adapter does with its kept catalog. The list is Python's own lean list
-//! (`plugin_gate.lean_tool_list` + `lean_schema`), byte for byte.
+//! stdio adapter does with its kept catalog. In the app's process the list is built here
+//! ([`super::plugin_gate::tools_list`]); a stdio process alone passes Python's through.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,6 +139,7 @@ impl Session {
                 }
                 None => self.forward(&id, &method, &params, |init| kept(&token, |k| k.init = Some(init.clone()))).await,
             },
+            "tools/list" if self.api.is_some() => Ok(super::plugin_gate::tools_list(self.api.as_deref().expect("the app")).await),
             "tools/list" => match kept(&token, |k| k.tools.clone()) {
                 Some(list) => {
                     self.recheck_list(revision(&list).to_string());

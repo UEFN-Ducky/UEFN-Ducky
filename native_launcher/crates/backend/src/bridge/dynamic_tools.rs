@@ -133,7 +133,8 @@ pub async fn live_manifest() -> Option<Vec<Value>> {
     }
 }
 
-async fn kept_manifest() -> Option<Vec<Value>> {
+/// The manifest kept from the last fetch; nothing asks the listener.
+pub(crate) async fn kept_manifest() -> Option<Vec<Value>> {
     let store = REPOS.store().await.ok()?;
     let doc = crate::store::kv::get_doc(store, "cache_docs", CACHE_KEY.into()).await.ok().flatten()?;
     doc["commands"].as_array().cloned()

@@ -118,6 +118,23 @@ async fn server_tools(server: String, url: String) -> Vec<Value> {
     }
 }
 
+/// Each enabled HTTP nested server's tools as `{prefix}__{tool}` rows, for `tools/list`;
+/// every server lists at once, and one past [`LIST_WAIT`] gives its last list.
+pub(super) async fn nested_rows() -> Vec<Value> {
+    let listing: Vec<_> = nested_servers().await.into_iter().map(|(server, url, prefix)| (tokio::spawn(server_tools(server, url)), prefix)).collect();
+    let mut out = Vec::new();
+    for (work, prefix) in listing {
+        for mut row in work.await.unwrap_or_default() {
+            let Some(tool) = row["name"].as_str().filter(|t| !t.is_empty()).map(String::from) else { continue };
+            if row.is_object() {
+                row["name"] = json!(format!("{prefix}__{tool}"));
+                out.push(row);
+            }
+        }
+    }
+    out
+}
+
 async fn gather() -> Tools {
     let mut tools = Tools::default();
     for (name, tool) in crate::tools::CONTRACT.iter() {

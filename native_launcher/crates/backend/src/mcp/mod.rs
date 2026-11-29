@@ -15,6 +15,7 @@ pub mod limits;
 pub mod login_path;
 pub mod nested;
 pub mod passthrough;
+pub mod plugin_gate;
 pub mod registry;
 pub mod server;
 
@@ -135,8 +136,21 @@ pub fn routes(api: Arc<Api>) -> Router {
             "host_only": body["host_only"].as_array().into_iter().flatten().map(|n| catalog::is_host_only_tool(n.as_str().unwrap_or_default())).collect::<Vec<_>>(),
         }))
     };
+    // The lean `tools/list` over given rows, and what the tool server registers.
+    let lean = |Json(body): Json<Value>| async move {
+        let names = |key: &str| body[key].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect::<std::collections::HashSet<_>>();
+        let rows = |key: &str| body[key].as_array().cloned().unwrap_or_default();
+        registry::rebuild(body["manifests"].as_array().map(Vec::as_slice).unwrap_or_default());
+        let registered = plugin_gate::registered(rows("plugin_rows"), rows("nested"), &body["servers"].as_object().cloned().unwrap_or_default(), &rows("manifest"));
+        Json(json!({
+            "schema": plugin_gate::lean_schema(&body["schema"], body["optional"] == true),
+            "listed": plugin_gate::listed(rows("tools"), &names("plugin_tools"), body["strict"] == true),
+            "registered": registered,
+        }))
+    };
     server::router(api).merge(
         Router::new()
+            .route("/__rs/mcp/lean", post(lean))
             .route("/__rs/mcp/catalog", post(catalogued))
             .route("/__rs/mcp/epic_array", post(epic_array))
             .route("/__rs/mcp/login_path", post(login))
