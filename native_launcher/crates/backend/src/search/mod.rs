@@ -2,7 +2,8 @@
 //! ([`chunker`]), their vectors ([`embedder`]), keeping them current ([`indexer`]) and
 //! ranked queries ([`query`]). The rows live in `ducky.db` (`store::search`).
 //!
-//! Panel methods: `search_query`, `search_status`, `search_rebuild`. Agent tools
+//! Panel methods: `search_query`, `search_status`, `search_rebuild`, and Search in
+//! Files ([`workspace`]). Agent tools
 //! ([`tools`]): the Verse digest search ([`verse_digests`]).
 
 pub mod chunker;
@@ -10,6 +11,7 @@ pub mod embedder;
 pub mod indexer;
 pub mod query;
 pub mod verse_digests;
+pub mod workspace;
 
 pub use verse_digests::tools;
 
@@ -30,11 +32,13 @@ use crate::store::search as repo;
 type Fields = Map<String, Value>;
 
 pub fn methods() -> HashMap<&'static str, Method> {
-    HashMap::from([
+    let mut methods = HashMap::from([
         ("search_query", Method { run: |api, args| Box::pin(search_query(api, args)), reach: Reach::Anyone }),
         ("search_status", Method { run: |api, args| Box::pin(search_status(api, args)), reach: Reach::Anyone }),
         ("search_rebuild", Method { run: |api, args| Box::pin(search_rebuild(api, args)), reach: Reach::Anyone }),
-    ])
+    ]);
+    methods.extend(workspace::methods());
+    methods
 }
 
 fn text_arg(args: &Fields, name: &str) -> String {
