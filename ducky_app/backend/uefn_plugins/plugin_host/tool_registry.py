@@ -166,7 +166,7 @@ def sensitive_tool_block_reason(name: str, *, listing: bool = False) -> str:
     pid = sensitive_tool_plugin(name)
     if not pid:
         return ""
-    from backend.uefn_plugins.model_gate import block_reason
+    from backend.uefn_plugins.plugin_host.model_gate import block_reason
 
     return block_reason(pid, name, label=_plugin_label(pid), listing=listing)
 

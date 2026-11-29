@@ -231,6 +231,18 @@ def plugin_cache_where(plugin_id: str = "", every: bool = False) -> dict[str, An
         return {"ok": False, "error": str(exc)}
 
 
+def auto_storage_after_nested_tool(server_id: str, tool: str, result: Any = None, since: float = 0.0) -> dict[str, Any]:
+    """A nested MCP server's tool answered: keep the files it made (``auto_storage``), for the
+    Rust nested-MCP client. Copies in the background; answers at once."""
+    from backend.uefn_plugins.plugin_host.auto_storage import after_nested_tool
+
+    def _run() -> dict[str, Any]:
+        after_nested_tool(str(server_id or ""), str(tool or ""), result, float(since or 0.0))
+        return {"ok": True}
+
+    return _caught(_run)
+
+
 def plugin_tts_work(plugin_id: str, text: str = "", voice_id: str = "") -> dict[str, Any]:
     """One TTS job's work (the plugin's synthesizer); the job itself is Rust's (``host_llm.rs``)."""
     from backend.uefn_plugins.plugin_host.llm import tts_work

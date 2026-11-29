@@ -419,7 +419,7 @@ class _PluginApi:
                     _log.debug("could not keep %s pictures for the chat", tool_name, exc_info=True)
                 try:
                     # What the call made goes into Storage under this plugin (Local or the team).
-                    from backend.uefn_plugins.auto_storage import after_plugin_tool
+                    from backend.uefn_plugins.plugin_host.auto_storage import after_plugin_tool
 
                     after_plugin_tool(pid, tool_name, result, started)
                 except Exception:
@@ -458,7 +458,7 @@ class _PluginApi:
     def asset_pack_path(self, pack_id: str) -> str | None:
         """Folder of this plugin's unpacked asset pack ``pack_id`` (plugin.json
         ``asset_packs``), or None until it has downloaded, passed its sha256 and unpacked."""
-        from backend.uefn_plugins.asset_packs import asset_pack_path
+        from backend.uefn_plugins.plugin_host.asset_packs import asset_pack_path
 
         path = asset_pack_path(self.plugin_id, pack_id)
         return str(path) if path else None
@@ -466,14 +466,14 @@ class _PluginApi:
     def asset_packs(self) -> list[dict[str, Any]]:
         """Progress of this plugin's asset packs for its panel: one
         ``{id, bytes, state, done, total, error, path?}`` per pack this PC needs."""
-        from backend.uefn_plugins.asset_packs import status
+        from backend.uefn_plugins.plugin_host.asset_packs import status
 
         return status(self.plugin_id)
 
     def ensure_asset_packs(self) -> bool:
         """Fetch missing packs from the Store in the background (resuming a partial
         download). False when none are missing or a fetch is already running."""
-        from backend.uefn_plugins.asset_packs import start_install
+        from backend.uefn_plugins.plugin_host.asset_packs import start_install
         from backend.uefn_plugins.store import load_plugin_manifest
 
         manifest = load_plugin_manifest(self.plugin_id) or {}
