@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::toolsets::{resolve_invented_tool_name, Catalog};
+use crate::mcp::registry;
 use crate::store::pyjson::{float_repr, pystr, truthy};
 
 pub const DESC_MAX: i64 = 200;
@@ -125,21 +126,6 @@ when teaching connect; after the user picks Blender, model with \
 
 // ---- nested MCP servers ----
 
-/// `tool_prefix`, else the plugin id.
-pub fn tool_prefix(manifest: &Value) -> String {
-    let raw = manifest.get("tool_prefix").filter(|v| truthy(v)).or_else(|| manifest.get("id"));
-    text_or(raw, "").trim().to_string()
-}
-
-/// `prefix__tool`, unless it already carries this prefix.
-pub fn namespace_tool_name(manifest: &Value, tool: &str) -> String {
-    let prefix = tool_prefix(manifest);
-    if prefix.is_empty() || tool.starts_with(&format!("{prefix}__")) {
-        return tool.to_string();
-    }
-    format!("{prefix}__{tool}")
-}
-
 /// The "Enabled nested MCP servers" block for the run's enabled manifests.
 pub fn mcp_plugins_block(manifests: &[Value]) -> String {
     if manifests.is_empty() {
@@ -165,27 +151,14 @@ above (blender_*), not as nested MCP servers — never wait on nested MCP for th
     lines.join("\n") + "\n"
 }
 
-fn manifest_list<'a>(manifest: &'a Value, key: &str) -> impl Iterator<Item = String> + 'a {
-    let items = manifest.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-    items.iter().map(|item| pystr(item).trim().to_string()).filter(|name| !name.is_empty())
-}
-
 /// Every enabled manifest's `destructive_tools`, namespaced.
 pub fn plugin_destructive_tool_names(manifests: &[Value]) -> BTreeSet<String> {
-    manifests
-        .iter()
-        .flat_map(|m| manifest_list(m, "destructive_tools").map(move |name| namespace_tool_name(m, &name)))
-        .collect()
+    manifests.iter().flat_map(registry::destructive_tools).collect()
 }
 
 /// Every enabled manifest's `plan_tools` (bare names get the prefix).
 pub fn nested_mcp_plan_tool_names(manifests: &[Value]) -> BTreeSet<String> {
-    manifests
-        .iter()
-        .flat_map(|m| {
-            manifest_list(m, "plan_tools").map(move |name| if name.contains("__") { name } else { namespace_tool_name(m, &name) })
-        })
-        .collect()
+    manifests.iter().flat_map(registry::plan_tools).collect()
 }
 
 // ---- tool catalog ----

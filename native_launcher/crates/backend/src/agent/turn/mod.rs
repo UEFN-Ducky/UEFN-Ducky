@@ -10,6 +10,7 @@
 
 pub mod agents;
 pub mod blocks;
+pub mod capabilities;
 pub mod categories;
 pub mod chat;
 pub mod chat_tools;
@@ -176,6 +177,7 @@ pub async fn probe(what: &str, body: &Value) -> Value {
         "media" => media::probe(body),
         "categories" => categories::probe(body),
         "blocks" => blocks::probe(body),
+        "capabilities" => capabilities::probe(body),
         "guards" => {
             let message = &body["message"];
             let strings = |key: &str| -> Vec<String> { body[key].as_array().map(|a| a.iter().map(text).collect()).unwrap_or_default() };
