@@ -298,7 +298,7 @@ pub fn resolve_server_block(manifest: &Value, secret: &dyn Fn(&str) -> String) -
 }
 
 /// `_manifest_transport`.
-fn manifest_transport(manifest: &Value) -> &'static str {
+pub fn manifest_transport(manifest: &Value) -> &'static str {
     ["server", "server_windows", "server_unix"].iter().find_map(|k| manifest.get(*k).filter(|b| b.is_object())).map_or("stdio", |b| normalize_transport(&b["type"]).unwrap_or("stdio"))
 }
 

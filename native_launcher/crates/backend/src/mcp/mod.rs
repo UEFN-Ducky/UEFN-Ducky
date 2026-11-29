@@ -8,6 +8,7 @@
 pub mod bridge_proxy;
 pub mod catalog;
 pub mod dispatch;
+pub mod epic;
 pub mod epic_array_set;
 pub mod gates;
 pub mod ide;
@@ -19,6 +20,7 @@ pub mod plugin_gate;
 pub mod registry;
 pub mod server;
 pub mod servers;
+pub mod stdio;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -205,8 +207,60 @@ pub fn routes(api: Arc<Api>) -> Router {
         }
         Json(out)
     };
+    // Epic's probe decisions and words over what a test hands in.
+    let epic_probe = |Json(body): Json<Value>| async move {
+        let list = |key: &str| body[key].as_array().cloned().unwrap_or_default();
+        let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let decided: Vec<Value> = list("decide").iter().map(|d| {
+            let answers = d["answers"].as_object().cloned().unwrap_or_default();
+            epic::decide(&s(&d["expected"]), &s(&d["uefn"]), d["enabled"] == true, &mut |url| answers.get(url).and_then(|a| a.as_str().map(String::from)))
+        }).collect();
+        let roots: Vec<String> = list("roots").iter().map(s).collect();
+        let expected = tokio::task::spawn_blocking(move || roots.iter().map(|r| epic::expected_editor(r)).collect::<Vec<_>>()).await.unwrap_or_default();
+        Json(json!({
+            "decided": decided,
+            "steps": list("steps").iter().map(|a| epic::blocked_steps(&s(&a[0]), &s(&a[1]), &s(&a[2]), a[3].as_u64().unwrap_or(0) as u16, &s(&a[4]))).collect::<Vec<_>>(),
+            "editors": list("processes").iter().map(|p| epic::editor_of_process(&s(p))).collect::<Vec<_>>(),
+            "labels": list("processes").iter().map(|p| epic::editor_label(&s(p))).collect::<Vec<_>>(),
+            "host_ports": list("urls").iter().map(|u| epic::host_port(&s(u))).collect::<Vec<_>>(),
+            "with_port": list("urls").iter().map(|u| epic::with_port(&s(u), 8001)).collect::<Vec<_>>(),
+            "uefn_urls": list("urls").iter().map(|u| epic::uefn_url(&s(u))).collect::<Vec<_>>(),
+            "mutating": list("tools").iter().map(|t| epic::epic_tool_mutating(&s(&t[0]), &t[1])).collect::<Vec<_>>(),
+            "expected": expected,
+        }))
+    };
+    // A stdio server a test names, run through the pool (it starts a program: test backends only).
+    let stdio_server = |Json(body): Json<Value>| async move {
+        let hints: Vec<String> = body["hints"].as_array().into_iter().flatten().map(|h| stdio::hint_for_connect_error(h[0].as_str().unwrap_or_default(), h[1].as_str().unwrap_or_default())).collect();
+        if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
+            return Json(json!({"hints": hints}));
+        }
+        let (server, manifest, block) = (body["server"].as_str().unwrap_or_default(), &body["manifest"], &body["block"]);
+        let pair = |r: Result<Vec<Value>, String>| match r {
+            Ok(tools) => json!({"ok": tools}),
+            Err(e) => json!({"error": e}),
+        };
+        let out = match body["op"].as_str().unwrap_or_default() {
+            "list" => pair(stdio::pool().list_tools(server, manifest, block).await),
+            "list_live" => pair(stdio::pool().list_live(server, manifest, block).await),
+            "call" => match stdio::pool().call_tool(server, block, body["tool"].as_str().unwrap_or_default(), &body["arguments"]).await {
+                Ok(text) => json!({"ok": text}),
+                Err(e) => json!({"error": e}),
+            },
+            "test" => stdio::pool().test_server(server, manifest, block).await,
+            "evict" => json!(stdio::pool().evict_idle(body["max_idle"].as_f64().unwrap_or(stdio::IDLE_EVICT_S))),
+            "forget" => {
+                stdio::pool().forget(server);
+                Value::Null
+            }
+            _ => Value::Null,
+        };
+        Json(json!({"hints": hints, "out": out, "file": stdio::inventory_file(server, manifest).map(|(p, d)| json!([p.to_string_lossy(), d]))}))
+    };
     server::router(api).merge(
         Router::new()
+            .route("/__rs/mcp/epic", post(epic_probe))
+            .route("/__rs/mcp/stdio", post(stdio_server))
             .route("/__rs/mcp/servers", post(stored_servers))
             .route("/__rs/mcp/lean", post(lean))
             .route("/__rs/mcp/catalog", post(catalogued))
