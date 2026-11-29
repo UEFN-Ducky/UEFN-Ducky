@@ -8,6 +8,7 @@ pub mod access;
 pub mod diff;
 pub mod editor;
 pub mod editor_revert;
+pub mod generated_media;
 pub mod ignore;
 pub mod journal;
 pub mod lane_git;
@@ -143,6 +144,12 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
         },
         "diff" => json!(diff::line_delta_async(text(body, "before"), text(body, "after")).await),
         // `session_files`: `{messages}` answers each message's stats, the chat's and its files.
+        "generated_media" => tokio::task::spawn_blocking({
+            let body = body.clone();
+            move || generated_probe(&body)
+        })
+        .await
+        .unwrap_or_else(|err| json!({"error": err.to_string()})),
         "session_files" => {
             let messages = body["messages"].as_array().cloned().unwrap_or_default();
             let per: Vec<Value> = messages.iter().map(|m| json!(session_files::message_stats(m))).collect();
@@ -154,6 +161,32 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
             None => Value::Null,
         },
         _ => json!({"ok": false, "error": format!("no probe {what}")}),
+    }
+}
+
+/// `generated_media`: `{what, ...}`: `save` (`raw_b64`, `prompt`, `gateway`, `model`, `filename`,
+/// `mime`, `conv_id`), `list`, `resolve` (`name`), `turn` (`conv_id`, `since`), `hydrate` (`raw`),
+/// `note` (`tool`, `result`, `conv_id`), `kind` (`name`), `is_image_tool` (`name`).
+fn generated_probe(body: &Value) -> Value {
+    use base64::Engine;
+    let t = |k: &str| text(body, k);
+    match body["what"].as_str().unwrap_or_default() {
+        "save" => {
+            let raw = base64::engine::general_purpose::STANDARD.decode(t("raw_b64")).unwrap_or_default();
+            let (prompt, gateway, model, filename, mime, conv_id) = (t("prompt"), t("gateway"), t("model"), t("filename"), t("mime"), t("conv_id"));
+            generated_media::save(&raw, &generated_media::Meta { prompt: &prompt, gateway: &gateway, model: &model, filename: &filename, mime: &mime, conv_id: &conv_id })
+        }
+        "list" => json!(generated_media::list()),
+        "resolve" => match generated_media::resolve(&t("name")) {
+            Ok(path) => json!({"path": path.to_string_lossy()}),
+            Err(err) => json!({"error": err}),
+        },
+        "turn" => json!(generated_media::turn_attachments(&t("conv_id"), body["since"].as_f64().unwrap_or(0.0))),
+        "hydrate" => generated_media::hydrate(&body["raw"]),
+        "note" => json!(generated_media::note_tool_images(&t("tool"), &body["result"], &t("conv_id"))),
+        "kind" => json!(generated_media::media_kind(&t("name"))),
+        "is_image_tool" => json!(generated_media::is_image_tool(&t("name"))),
+        other => json!({"error": format!("no step {other}")}),
     }
 }
 
@@ -251,9 +284,9 @@ mod tests {
         concat!(".write_", "all("),
     ];
 
-    /// The one sanctioned writer, and the template store, which writes only its own JSON
-    /// files in app data, never a project file.
-    const SANCTIONED: [&str; 2] = ["files/writer.rs", "files/verse_templates.rs"];
+    /// The one sanctioned writer, and the template and generated-media stores, which write
+    /// only their own files in app data, never a project file.
+    const SANCTIONED: [&str; 3] = ["files/writer.rs", "files/verse_templates.rs", "files/generated_media.rs"];
 
     fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
