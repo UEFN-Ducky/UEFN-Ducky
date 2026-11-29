@@ -14,6 +14,7 @@ pub mod models;
 pub mod panel;
 pub mod secrets;
 pub mod thinking;
+pub mod usage_log;
 pub mod voice;
 pub mod wait;
 pub mod wrapper;
@@ -27,6 +28,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+use crate::agent::turn::pricing::{Gateways, Models};
 use crate::api::{Api, Method, Reach};
 
 /// The panel calls answered here, by their name in `api_contract.json`.
@@ -75,6 +77,9 @@ async fn probe(api: &Api, what: &str, body: &Value) -> Value {
     if what == "cache" {
         return cache_probe(body);
     }
+    if what == "usage_log" {
+        return usage_log_probe(body).await;
+    }
     if what == "models" {
         return match serde_json::from_value::<models::Catalog>(body["catalog"].clone()) {
             Ok(catalog) => {
@@ -119,6 +124,39 @@ fn cache_probe(body: &Value) -> Value {
         "gemini_usage": cache::parse_gemini_usage(&body["usage"]),
         "openai_usage": cache::parse_openai_usage(&body["usage"]),
     })
+}
+
+/// `usage_log`: `{now, calls, gateway: [{provider, model, usage, estimate_chars, given,
+/// context, cost_usd}], rows, chats, contributions, reports: [{provider, days}], duckies:
+/// [{name, profile_id, days}]}` → each call's ledger row and each report on `rows`.
+async fn usage_log_probe(body: &Value) -> Value {
+    let now = body["now"].as_f64().unwrap_or_else(crate::store::now);
+    let list = |name: &str| body[name].as_array().cloned().unwrap_or_default();
+    let who = |v: &Value| usage_log::Attribution {
+        agent: v["agent"].as_str().unwrap_or_default().into(),
+        conv_id: v["conv_id"].as_str().unwrap_or_default().into(),
+        ducky_label: v["ducky_label"].as_str().unwrap_or_default().into(),
+    };
+    let entries: Vec<Value> = list("calls").iter().map(|call| usage_log::entry(call, now).unwrap_or(Value::Null)).collect();
+    let mut gateway = Vec::new();
+    for g in list("gateway") {
+        let text = |name: &str| g[name].as_str().unwrap_or_default().to_string();
+        let make = || usage_log::gateway_call(&text("provider"), &text("model"), &g["usage"], g["estimate_chars"].as_i64().unwrap_or(0), &who(&g["given"]), g["cost_usd"].as_f64());
+        let call = if g["context"].is_object() { usage_log::with_context(who(&g["context"]), async { make() }).await } else { make() };
+        gateway.push(usage_log::entry(&call, now).unwrap_or(Value::Null));
+    }
+    let (rows, chats, contributions) = (list("rows"), list("chats"), list("contributions"));
+    let (models, gateways) = (Models::default(), Gateways::default());
+    let days = |v: &Value| v["days"].as_i64().unwrap_or(0);
+    let reports: Vec<Value> = list("reports")
+        .iter()
+        .map(|r| usage_log::usage_report(&rows, r["provider"].as_str().unwrap_or_default(), days(r), now, &chats, &contributions, &models, &gateways))
+        .collect();
+    let duckies: Vec<Value> = list("duckies")
+        .iter()
+        .map(|r| usage_log::ducky_usage_report(&rows, r["name"].as_str().unwrap_or_default(), r["profile_id"].as_str().unwrap_or_default(), days(r), now, &chats, &models, &gateways))
+        .collect();
+    json!({"ok": true, "entries": entries, "gateway": gateway, "reports": reports, "duckies": duckies})
 }
 
 async fn replay(api: &Api, body: &Value) -> Result<Value, String> {
