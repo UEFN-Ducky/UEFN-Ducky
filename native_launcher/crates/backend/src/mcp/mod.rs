@@ -7,9 +7,11 @@
 
 pub mod bridge_proxy;
 pub mod dispatch;
+pub mod epic_array_set;
 pub mod gates;
 pub mod ide;
 pub mod limits;
+pub mod login_path;
 pub mod nested;
 pub mod passthrough;
 pub mod registry;
@@ -93,8 +95,24 @@ pub fn routes(api: Arc<Api>) -> Router {
         }
         Json(out)
     };
+    // One Epic call as the calls Unreal accepts.
+    let epic_array = |Json(body): Json<Value>| async move { Json(json!(epic_array_set::expand_epic_call(body["mcp_tool"].as_str().unwrap_or_default(), &body["args"]))) };
+    // The login PATH for a test's own home and PATH, and a stdio block made runnable.
+    let login = |Json(body): Json<Value>| async move {
+        let out = tokio::task::spawn_blocking(move || {
+            let home = body["home"].as_str().map(std::path::PathBuf::from);
+            json!({
+                "dirs": login_path::login_dirs(home.as_deref()),
+                "path": login_path::login_path(body["path"].as_str(), home.as_deref()),
+                "block": body.get("block").map(login_path::posix_stdio_block),
+            })
+        });
+        Json(out.await.unwrap_or_default())
+    };
     server::router(api).merge(
         Router::new()
+            .route("/__rs/mcp/epic_array", post(epic_array))
+            .route("/__rs/mcp/login_path", post(login))
             .route("/__rs/mcp/proxy", post(proxy))
             .route("/__rs/mcp/ide_probe", post(probe))
             .route("/__rs/mcp/limit", post(limit))

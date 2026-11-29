@@ -176,9 +176,34 @@ impl NestedPool {
         })?;
         let uefn_call = epic && uefn;
         let limit = if uefn_call { Some(deadline.unwrap_or_else(|| epic_call_limit(crate::bridge::gateway::epic_tool_heavy(tool, arguments)))) } else if epic { None } else { Some(deadline.unwrap_or(TOOL_TIMEOUT_S)) };
-        let id = json!(format!("ducky-call-{}", crate::api::uuid4()));
-        let params = json!({"name": tool, "arguments": if arguments.is_object() { arguments.clone() } else { json!({}) }});
-        match self.rpc(&session, id, "tools/call", params, limit).await {
+        let arguments = if arguments.is_object() { arguments.clone() } else { json!({}) };
+        // An instance-array write is cleared first (`epic_array_set`); one deadline for all steps.
+        let sequence = if epic { super::epic_array_set::expand_epic_call(tool, &arguments) } else { vec![arguments] };
+        let begun = std::time::Instant::now();
+        let mut answer = Err(Failure::Late);
+        for (index, step) in sequence.iter().enumerate() {
+            let remaining = match limit {
+                Some(limit) if uefn_call => Some(limit - begun.elapsed().as_secs_f64()),
+                other => other,
+            };
+            if remaining.is_some_and(|r| r <= 0.0) {
+                answer = Err(Failure::Late);
+                break;
+            }
+            let id = json!(format!("ducky-call-{}", crate::api::uuid4()));
+            answer = self.rpc(&session, id, "tools/call", json!({"name": tool, "arguments": step}), remaining).await;
+            let stop = match &answer {
+                Ok(result) => {
+                    let text = content_text(&result["content"]);
+                    result["isError"] == true || text.contains("could not be set") || text.contains("ArrayAdd")
+                }
+                Err(_) => true,
+            };
+            if index + 1 == sequence.len() || stop {
+                break;
+            }
+        }
+        match answer {
             Err(Failure::Late) if uefn_call => {
                 // The editor's work goes on; the agent hears why it was not waited for.
                 let limit = limit.unwrap_or(EPIC_CALL_LIMIT_S);
