@@ -67,8 +67,8 @@ pub fn normalize_server_id(server_id: &str) -> Result<String, String> {
 }
 
 /// `set_server_on_demand`: list this server's tools (false) or keep them on demand (true).
-/// Hand-off: Python's save also refuses enabled HTTP servers sharing a port; that check
-/// is the servers store's (`mcp/servers.rs`).
+/// The save is the servers store's (`servers::save`): it refuses enabled HTTP servers
+/// sharing a port.
 pub async fn set_server_on_demand(store: &Store, server_id: &str, on_demand: bool) -> Value {
     let sid = match normalize_server_id(server_id) {
         Ok(sid) => sid,
@@ -81,8 +81,8 @@ pub async fn set_server_on_demand(store: &Store, server_id: &str, on_demand: boo
     } else {
         block.insert("on_demand".into(), json!(false));
     }
-    if let Err(e) = crate::store::misc::mcp_servers_replace(store, servers).await {
-        return json!({"ok": false, "error": e.0});
+    if let Err(e) = super::servers::save(store, &servers).await {
+        return json!({"ok": false, "error": e});
     }
     json!({"ok": true, "server_id": sid, "on_demand": on_demand})
 }

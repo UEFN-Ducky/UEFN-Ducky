@@ -18,13 +18,14 @@ pub mod passthrough;
 pub mod plugin_gate;
 pub mod registry;
 pub mod server;
+pub mod servers;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::routing::post;
 use axum::{Json, Router};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::api::{Api, Method};
 
@@ -148,8 +149,65 @@ pub fn routes(api: Arc<Api>) -> Router {
             "registered": registered,
         }))
     };
+    // The servers store's pure parts over given rows, and its saves on the test's own store.
+    let kept = Arc::clone(&api);
+    let stored_servers = move |Json(body): Json<Value>| async move {
+        let servers = body["servers"].as_object().cloned().unwrap_or_default();
+        let catalog = body["catalog"].as_array().cloned().unwrap_or_default();
+        let found = |sid: &str| servers::bundled_entry(&catalog, sid);
+        let keys = body["secrets"].as_object().cloned().unwrap_or_default();
+        let secret = |name: &str| keys.get(name).map(crate::store::pyjson::pystr).unwrap_or_default();
+        let mut healed = servers.clone();
+        let messages = servers::heal_conflicts(&mut healed);
+        let (ensured, changed) = servers::ensure(Some(servers.clone()), &catalog);
+        let (first, _) = servers::ensure(None, &catalog);
+        let strs = |key: &str| body[key].as_array().into_iter().flatten().map(crate::store::pyjson::pystr).collect::<Vec<_>>();
+        let mut out = json!({
+            "binds": strs("urls").iter().map(|u| servers::http_bind_key(u)).collect::<Vec<_>>(),
+            "conflicts": servers::find_conflicts(&servers),
+            "save_error": servers::conflict_save_error(&servers::find_conflicts(&servers)),
+            "healed": {"servers": healed, "messages": messages},
+            "messages": servers.keys().map(|sid| (sid.clone(), json!(servers::conflict_message(sid, &servers, true)))).collect::<Map<_, _>>(),
+            "rows": servers::rows(&servers, &found, "PATH"),
+            "ensured": {"servers": ensured, "changed": changed}, "first": first,
+            "manifests": servers.iter().map(|(sid, b)| (sid.clone(), servers::manifest_from_block(sid, b, found(sid).as_ref()))).collect::<Map<_, _>>(),
+            "masks": strs("masks").iter().map(|m| servers::mask(m)).collect::<Vec<_>>(),
+            "names": body["names"].as_array().into_iter().flatten().map(|p| servers::secret_name_for(p[0].as_str().unwrap_or_default(), p[1].as_str().unwrap_or_default())).collect::<Vec<_>>(),
+            "resolved": body.get("manifest").map(|m| match servers::resolve_server_block(m, &secret) { Ok(v) => json!({"ok": v}), Err(e) => json!({"error": e}) }),
+            "validated": body.get("config").map(|c| match servers::validate_config(c, body["resolve"] != false) { Ok(v) => json!({"ok": v}), Err(e) => json!({"error": e}) }),
+            "view": body.get("view").map(|m| servers::connection_view("srv", Some(m), &secret).unwrap_or_else(|e| json!({"error": e}))),
+            "plan": body.get("plan").map(|p| {
+                let args: Vec<String> = p["args"].as_array().into_iter().flatten().map(crate::store::pyjson::pystr).collect();
+                let values = p["values"].as_array().cloned().unwrap_or_default();
+                let s = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+                match servers::plan_connection("srv", p["manifest"].clone(), &s("transport"), &s("url"), &s("command"), &args, &values) {
+                    Ok((manifest, keys)) => json!({"manifest": manifest, "keys": keys}),
+                    Err(answer) => json!({"answer": answer}),
+                }
+            }),
+        });
+        if let (Some(op), Ok(store)) = (body["op"].as_str(), kept.repos.store().await) {
+            let a = &body["args"];
+            let s = |k: &str| a[k].as_str().unwrap_or_default().to_string();
+            let done = match op {
+                "replace" => crate::store::misc::mcp_servers_replace(store, servers.clone()).await.map(|_| Value::Null).map_err(|e| e.0),
+                "list" => servers::list(store).await.map(Value::from),
+                "set_enabled" => servers::set_enabled(store, &s("id"), a["enabled"] == true).await,
+                "create" => servers::create(store, &s("id"), &s("label"), &s("description"), &s("command"), &a["args"], &a["env"], &s("tool_prefix"), &a["intents"], &s("transport"), &s("url"), &a["headers"]).await.map(|_| Value::Null),
+                "delete" => servers::delete(store, &s("id")).await.map(Value::from),
+                _ => Err(format!("unknown op {op}")),
+            };
+            out["op"] = match done {
+                Ok(v) => json!({"ok": v}),
+                Err(e) => json!({"error": e}),
+            };
+            out["stored"] = json!(crate::store::misc::mcp_servers_get(store).await.unwrap_or_default());
+        }
+        Json(out)
+    };
     server::router(api).merge(
         Router::new()
+            .route("/__rs/mcp/servers", post(stored_servers))
             .route("/__rs/mcp/lean", post(lean))
             .route("/__rs/mcp/catalog", post(catalogued))
             .route("/__rs/mcp/epic_array", post(epic_array))
