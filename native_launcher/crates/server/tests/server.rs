@@ -351,3 +351,91 @@ fn closed_gate_answers_503_at_once() {
     assert!(get(srv.addr(), "GET /api/x HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 503"));
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+// ---- the remote sign-in, owned by the UI port ----
+
+/// A UI port that owns the remote sign-in, its data folder kept apart per test.
+fn remote_owned(name: &str) -> (Server, std::sync::Arc<server::remote::Auth>, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("ducky-server-remote-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let srv = Server::bind(0, fixtures().join("ui"), Duration::from_secs(30)).unwrap();
+    let auth = std::sync::Arc::new(server::remote::Auth::new(&dir));
+    srv.own_remote_auth(auth.clone());
+    (srv, auth, dir)
+}
+
+fn remote(addr: std::net::SocketAddr, line: &str, extra: &str) -> String {
+    get(addr, &format!("{line} HTTP/1.1\r\nHost: pc.example.test\r\n{extra}Content-Length: 0\r\n\r\n"))
+}
+
+#[test]
+fn a_remote_browser_signs_in_once_and_is_refused_after_sign_out_all() {
+    let (srv, auth, dir) = remote_owned("signin");
+    let addr = srv.addr();
+    // Not signed in: a call gets 403, a top-level page goes to the site.
+    assert!(remote(addr, "POST /__panel_api/get_settings", "").starts_with("HTTP/1.1 403"));
+    let page = remote(addr, "GET /", "Sec-Fetch-Dest: document\r\n");
+    assert!(page.starts_with("HTTP/1.1 302") && page.contains("Location: https://uefnducky.org/profile"), "{page}");
+    // A login code gives the cookie, once.
+    let code = auth.mint_login_token().unwrap();
+    let login = remote(addr, &format!("GET /__remote_login?t={code}"), "");
+    assert!(login.starts_with("HTTP/1.1 302"), "{login}");
+    let cookie = login.split("Set-Cookie: ").nth(1).unwrap().split(';').next().unwrap().to_string();
+    assert!(cookie.starts_with("ducky_remote=") && login.contains("HttpOnly; Secure; SameSite=None"));
+    assert!(remote(addr, &format!("GET /__remote_login?t={code}"), "").starts_with("HTTP/1.1 403"));
+    // A code is no use from this PC either.
+    let local_code = auth.mint_login_token().unwrap();
+    assert!(get(addr, &format!("GET /__remote_login?t={local_code} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).starts_with("HTTP/1.1 403"));
+    // Signed in: the call reaches the backend; the desktop's bridges still never do.
+    let (python, seen) = fake_backend();
+    srv.release_origin(&format!("http://{python}"));
+    let with_cookie = format!("Cookie: {cookie}\r\n");
+    assert!(remote(addr, "POST /__panel_api/get_settings", &with_cookie).contains("from-backend"));
+    assert!(first_line(seen).starts_with("POST /__panel_api/get_settings"));
+    assert!(remote(addr, "POST /__panel_rpc", &with_cookie).starts_with("HTTP/1.1 403"));
+    // Another PC never reads or ends the sessions; this PC does.
+    assert!(remote(addr, "GET /__remote/state", &with_cookie).starts_with("HTTP/1.1 403"));
+    let state = get(addr, "GET /__remote/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(state.contains(r#""sessions":1"#), "{state}");
+    assert!(get(addr, "POST /__remote/sign_out_all HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n").contains(r#"{"ok": true}"#));
+    assert!(remote(addr, "POST /__panel_api/get_settings", &with_cookie).starts_with("HTTP/1.1 403"));
+    assert!(get(addr, "GET /__remote/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").contains(r#""sessions":0"#));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_second_remote_view_viewer_kicks_the_first() {
+    let (srv, auth, dir) = remote_owned("viewers");
+    let cookie = format!("Cookie: ducky_remote={}\r\n", auth.issue_cookie("pc.example.test").unwrap());
+    // The backend takes both streams and keeps them open.
+    let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+    srv.release_origin(&format!("http://{}", backend.local_addr().unwrap()));
+    let held = thread::spawn(move || (0..2).filter_map(|_| backend.accept().ok().map(|(s, _)| s)).collect::<Vec<_>>());
+    let open = |addr| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!("GET /__window_stream?id=desktop HTTP/1.1\r\nHost: pc.example.test\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\n{cookie}\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        s
+    };
+    let mut first = open(srv.addr());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while auth.viewer_count() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _second = open(srv.addr());
+    first.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut seen = Vec::new();
+    let _ = first.read_to_end(&mut seen);
+    assert_eq!(seen, server::remote::ws_text(br#"{"type": "rtc", "kind": "kicked"}"#));
+    let _streams = held.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn until_the_port_owns_the_sign_in_another_host_is_tunnelled_as_before() {
+    let srv = Server::bind(0, fixtures().join("ui"), Duration::from_secs(30)).unwrap();
+    let (python, seen) = fake_backend();
+    srv.release_origin(&format!("http://{python}"));
+    assert!(remote(srv.addr(), "POST /__panel_api/get_settings", "").contains("from-backend"));
+    assert!(first_line(seen).starts_with("POST /__panel_api/get_settings"));
+}

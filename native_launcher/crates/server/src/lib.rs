@@ -11,6 +11,7 @@
 //! without it they go to the Python backend like every other path.
 
 pub mod port;
+pub mod remote;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -50,13 +51,16 @@ pub fn is_rust(path: &str) -> bool {
 }
 
 /// True when the Rust backend answers this request. It answers a panel call from this PC
-/// only: a phone or the website (any other Host) is signed in with the Python backend.
+/// only: a phone or the website (any other Host) is signed in with the Python backend,
+/// until this port owns the remote sign-in ([`Server::own_remote_auth`]).
 pub fn goes_to_rust(head: &Head) -> bool {
-    to_rust(RUST_PATHS, head)
+    to_rust(RUST_PATHS, head, false)
 }
 
-fn to_rust(paths: &[&str], head: &Head) -> bool {
-    routed(paths, &head.path) && (head.local || !head.path.starts_with("/__panel"))
+/// `remote_signed_in`: this port signed that other Host in itself, so its panel calls are
+/// the Rust backend's too (which still refuses it what only this PC may call).
+fn to_rust(paths: &[&str], head: &Head, remote_signed_in: bool) -> bool {
+    routed(paths, &head.path) && (head.local || remote_signed_in || !head.path.starts_with("/__panel"))
 }
 
 /// Where one `POST /__panel_rpc` goes once the broker moved: Rust, unless its method is
@@ -68,7 +72,7 @@ pub fn rpc_goes_to_rust(body: &[u8]) -> bool {
 }
 
 /// The Host header names this PC (`panel_httpd.host_is_local`).
-fn host_is_local(host: &str) -> bool {
+pub(crate) fn host_is_local(host: &str) -> bool {
     let host = host.split('/').next().unwrap_or_default().trim().to_lowercase();
     let name = if host.starts_with('[') {
         format!("{}]", host.split(']').next().unwrap_or_default())
@@ -162,6 +166,8 @@ pub fn origin_addr(origin: &str) -> Option<SocketAddr> {
 /// asset names are unique per build, so a page loaded from an older root keeps finding its
 /// chunks after [`Server::prefer_root`] puts the backend's own build first.
 type Roots = Arc<Mutex<Vec<PathBuf>>>;
+/// The remote sign-in, once this port owns it ([`Server::own_remote_auth`]).
+type RemoteSlot = Arc<Mutex<Option<Arc<remote::Auth>>>>;
 
 /// A running UI server.
 pub struct Server {
@@ -170,6 +176,7 @@ pub struct Server {
     rust: Arc<Gate>,
     stop: Arc<AtomicBool>,
     roots: Roots,
+    remote: RemoteSlot,
 }
 
 /// What one connection needs to route its request.
@@ -178,6 +185,7 @@ struct Routes {
     gate: Arc<Gate>,
     rust: Arc<Gate>,
     rust_paths: &'static [&'static str],
+    remote: Option<Arc<remote::Auth>>,
 }
 
 impl Server {
@@ -199,21 +207,30 @@ impl Server {
         let rust = Arc::new(Gate::new(Duration::ZERO));
         let stop = Arc::new(AtomicBool::new(false));
         let roots: Roots = Arc::new(Mutex::new(vec![root]));
-        let (g, rs, s, r) = (gate.clone(), rust.clone(), stop.clone(), roots.clone());
+        let remote: RemoteSlot = Arc::default();
+        let (g, rs, s, r, rm) = (gate.clone(), rust.clone(), stop.clone(), roots.clone(), remote.clone());
         thread::spawn(move || {
             for conn in listener.incoming() {
                 if s.load(Ordering::SeqCst) {
                     break;
                 }
                 if let Ok(stream) = conn {
-                    let routes = Routes { roots: r.lock().unwrap().clone(), gate: g.clone(), rust: rs.clone(), rust_paths };
+                    let routes = Routes { roots: r.lock().unwrap().clone(), gate: g.clone(), rust: rs.clone(), rust_paths, remote: rm.lock().unwrap().clone() };
                     thread::spawn(move || {
                         let _ = handle(stream, &routes);
                     });
                 }
             }
         });
-        Server { addr, gate, rust, stop, roots }
+        Server { addr, gate, rust, stop, roots, remote }
+    }
+
+    /// From now on this port signs remote browsers in and refuses the ones it did not
+    /// (`/__remote_login`, the cookie check, one Remote View viewer), before any backend
+    /// sees them. ponytail: the launcher calls this only once no backend checks remote
+    /// cookies of its own (R7.3 deletes Python's); until then Python keeps that state.
+    pub fn own_remote_auth(&self, auth: Arc<remote::Auth>) {
+        *self.remote.lock().unwrap() = Some(auth);
     }
 
     /// Serve `root` first from now on (the build the backend runs); earlier roots stay as
@@ -297,7 +314,6 @@ pub fn is_backend(head: &Head) -> bool {
 }
 
 fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
-    let (roots, gate, rust) = (&routes.roots, &routes.gate, &routes.rust);
     client.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -318,7 +334,8 @@ fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
         Some(h) => h,
         None => return respond(&mut client, 400, "text/plain", b"bad request", false),
     };
-    let mut to_rust = to_rust(routes.rust_paths, &head);
+    // A request that got this far past an owned remote sign-in was authorized by it.
+    let mut to_rust = to_rust(routes.rust_paths, &head, routes.remote.is_some());
     if to_rust && head.path == "/__panel_rpc" && head.method == "POST" {
         // The method picks the backend: read the whole (small) body first.
         let want = content_length(&buf[..end]).filter(|n| *n <= MAX_RPC_BODY).unwrap_or(0);
@@ -332,6 +349,23 @@ fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
         to_rust = rpc_goes_to_rust(&buf[end..]);
     }
     client.set_read_timeout(None)?;
+    let mut viewer = None;
+    if let Some(auth) = &routes.remote {
+        match remote_gate(&mut client, auth, &head, &buf[..end])? {
+            Remote::Answered => return Ok(()),
+            Remote::Viewer(id) => viewer = Some((auth, id)),
+            Remote::Pass => {}
+        }
+    }
+    let served = route(client, routes, &head, &buf, to_rust);
+    if let Some((auth, id)) = viewer {
+        auth.forget_viewer(id);
+    }
+    served
+}
+
+fn route(mut client: TcpStream, routes: &Routes, head: &Head, buf: &[u8], to_rust: bool) -> io::Result<()> {
+    let (roots, gate, rust) = (&routes.roots, &routes.gate, &routes.rust);
     // Rust down or mid-restart: the connect fails and Python answers, as before the move.
     if let Some(upstream) = rust.now().filter(|_| to_rust).and_then(connect) {
         if head.path == "/__panel_rpc" && head.method == "GET" {
@@ -360,6 +394,95 @@ fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
             None => respond(&mut client, 404, "text/plain", b"not found", false),
         },
     }
+}
+
+/// What the remote sign-in made of one request.
+enum Remote {
+    /// Refused, or answered here (a login, the sessions' state).
+    Answered,
+    /// A Remote View viewer, kept until its stream ends.
+    Viewer(u64),
+    Pass,
+}
+
+/// The remote sign-in's part of a request (`panel_httpd` `_remote_authorized`,
+/// `/__remote_login`, `/__window_stream`), and this PC's own `/__remote/*` calls: the
+/// backend's `remote_status` reads `GET /__remote/state`, and `remote_sign_out_all` /
+/// `remote_set_enabled(false)` post `/__remote/sign_out_all`.
+fn remote_gate(client: &mut TcpStream, auth: &Arc<remote::Auth>, head: &Head, raw: &[u8]) -> io::Result<Remote> {
+    let host = header(raw, "host").unwrap_or_default().trim().to_lowercase();
+    if !auth.request_is_authorized(&host, &head.path, header(raw, "cookie")) {
+        refuse(client, head, raw)?;
+        return Ok(Remote::Answered);
+    }
+    match head.path.as_str() {
+        "/__remote_login" if head.method == "GET" => {
+            let token = query_value(raw, "t").unwrap_or_default();
+            let cookie = (!head.local && auth.consume_login_token(&token)).then(|| auth.issue_cookie(&host)).flatten();
+            let Some(cookie) = cookie else {
+                refuse(client, head, raw)?;
+                return Ok(Remote::Answered);
+            };
+            let max_age = remote::COOKIE_IDLE_S;
+            let name = remote::COOKIE_NAME;
+            let out = format!("HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: {name}={cookie}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age={max_age}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            client.write_all(out.as_bytes())?;
+            let _ = client.shutdown(Shutdown::Write);
+            Ok(Remote::Answered)
+        }
+        "/__remote/state" if head.local => {
+            let state = serde_json::json!({"sessions": auth.session_count(), "session_list": auth.session_summaries(), "viewers": auth.viewer_count()});
+            respond(client, 200, "application/json", state.to_string().as_bytes(), false)?;
+            Ok(Remote::Answered)
+        }
+        "/__remote/sign_out_all" if head.local && head.method == "POST" => {
+            auth.sign_out_all();
+            respond(client, 200, "application/json", br#"{"ok": true}"#, false)?;
+            Ok(Remote::Answered)
+        }
+        path if path.starts_with("/__remote/") => {
+            respond(client, 403, "text/plain", b"forbidden", false)?;
+            Ok(Remote::Answered)
+        }
+        "/__window_stream" if head.websocket => Ok(Remote::Viewer(auth.add_viewer(client.try_clone()?))),
+        _ => Ok(Remote::Pass),
+    }
+}
+
+/// A refused request, as Python's `send_error(403)` answers it: the desktop's paths and
+/// fetches get the plain 403, a framed page an empty page, a top-level page the site.
+fn refuse(client: &mut TcpStream, head: &Head, raw: &[u8]) -> io::Result<()> {
+    let dest = header(raw, "sec-fetch-dest").unwrap_or_default().to_lowercase();
+    let accept = header(raw, "accept").unwrap_or_default().to_lowercase();
+    let desktop = head.path.starts_with("/__panel") || head.path.starts_with("/__window");
+    if desktop || !(dest == "document" || dest == "iframe" || accept.contains("text/html")) {
+        return respond(client, 403, "text/plain", b"forbidden", false);
+    }
+    if dest == "iframe" {
+        return respond(client, 403, "text/html; charset=utf-8", b"<!doctype html><meta charset=\"utf-8\">", false);
+    }
+    client.write_all(b"HTTP/1.1 302 Found\r\nLocation: https://uefnducky.org/profile\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+    let _ = client.shutdown(Shutdown::Write);
+    Ok(())
+}
+
+/// One header's value from a request head (the first of that name).
+fn header<'a>(raw: &'a [u8], name: &str) -> Option<&'a str> {
+    let text = std::str::from_utf8(raw).ok()?;
+    text.split("\r\n").skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// One query value from the request line, `%xx` and `+` decoded (`parse_qs`).
+fn query_value(raw: &[u8], name: &str) -> Option<String> {
+    let line = std::str::from_utf8(raw).ok()?.split("\r\n").next()?;
+    let query = line.split(' ').nth(1)?.split('#').next()?.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (key == name).then(|| percent_decode(&value.replace('+', " ")))?
+    })
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -491,6 +614,7 @@ fn serve_static(client: &mut TcpStream, root: &Path, head: &Head) -> io::Result<
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        302 => "Found",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",

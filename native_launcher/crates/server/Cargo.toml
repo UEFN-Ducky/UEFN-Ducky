@@ -7,3 +7,7 @@ description = "Static UI files plus a holding proxy for /api and websockets on D
 
 [dependencies]
 serde_json = "1"
+# The remote sign-in's cookie MAC and its codes (src/remote.rs).
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.2"
