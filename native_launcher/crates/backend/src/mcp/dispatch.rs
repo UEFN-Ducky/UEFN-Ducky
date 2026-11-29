@@ -278,16 +278,27 @@ fn miss_context(prefix: &str) -> Map<String, Value> {
     Map::from_iter([("hint".to_string(), json!(format!("{prefix}{MISS_HINT}{STATUS_UNKNOWN}"))), ("connection_status".to_string(), Value::Null)])
 }
 
-/// `build_mcp_diagnostics`' cached part: the nested servers and their last lists, nothing connected.
+/// `build_mcp_diagnostics`: the app's tool group and every stored nested server, with the
+/// lists this process already has; nothing connects.
+/// ponytail: no failure or session cache is kept here, so a nested server reads unknown, never
+/// offline or connected; desktop plugin groups are not listed.
 async fn diagnostics(server_id: &str, mode: &str) -> Value {
-    let listed = LISTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let servers: Vec<Value> = nested_servers()
-        .await
-        .into_iter()
-        .filter(|(id, ..)| server_id.is_empty() || id == server_id)
-        .map(|(id, url, prefix)| json!({"id": id, "url": url, "tool_prefix": prefix, "cached_tools": listed.get(&id).map(Vec::len)}))
-        .collect();
-    json!({"mode": mode, "servers": servers})
+    let observed = async {
+        let api = crate::bridge::island_host::app()?;
+        let settings = crate::api::settings::load(api).await.ok()?;
+        let disabled: Vec<String> = settings.get("disabled_builtin_toolsets").as_array().into_iter().flatten().map(pystr).collect();
+        let stored = crate::store::misc::mcp_servers_get(api.repos.store().await.ok()?).await.ok()?;
+        let mut inventories = LISTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut servers = crate::agent::turn::categories::builtin_group_rows(&disabled);
+        for row in &servers {
+            let group = pystr(&row["id"]);
+            let tools = crate::tools::CONTRACT.iter().filter(|(name, _)| crate::agent::turn::categories::builtin_group_for_tool(name) == Some(group.as_str()));
+            inventories.insert(group.clone(), tools.map(|(name, tool)| json!({"name": name, "description": tool["description"], "inputSchema": tool["input"]})).collect());
+        }
+        servers.extend(stored.into_iter().map(|(id, block)| json!({"id": id, "enabled": block["disabled"] != true, "kind": "mcp"})));
+        Some(super::catalog::Observed { servers, inventories, complete: crate::plugins::pool().is_some(), ..Default::default() })
+    };
+    super::catalog::diagnostics_report(observed.await, server_id, mode)
 }
 
 fn int_or(args: &Value, key: &str, default: i64) -> Result<i64, String> {

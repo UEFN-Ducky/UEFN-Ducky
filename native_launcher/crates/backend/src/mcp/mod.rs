@@ -6,6 +6,7 @@
 //! A tool in `crate::tools::table()` runs here; any other passes through to Python.
 
 pub mod bridge_proxy;
+pub mod catalog;
 pub mod dispatch;
 pub mod epic_array_set;
 pub mod gates;
@@ -109,8 +110,34 @@ pub fn routes(api: Arc<Api>) -> Router {
         });
         Json(out.await.unwrap_or_default())
     };
+    // The catalog's pure parts over what a test hands in.
+    let catalogued = |Json(body): Json<Value>| async move {
+        let names = |key: &str| body["observed"][key].as_array().into_iter().flatten().map(crate::store::pyjson::pystr).collect();
+        let observed = body["observed"].is_object().then(|| catalog::Observed {
+            servers: body["observed"]["servers"].as_array().cloned().unwrap_or_default(),
+            inventories: serde_json::from_value(body["observed"]["inventories"].clone()).unwrap_or_default(),
+            failures: names("failures"),
+            http_failures: names("http_failures"),
+            connected: names("connected"),
+            complete: body["observed"]["complete"] == true,
+        });
+        let set = |key: &str| body["plugins"][key].as_array().into_iter().flatten().map(crate::store::pyjson::pystr).collect();
+        let plugins = catalog::Plugins { plan: set("plan"), destructive: set("destructive"), groups: body["plugins"]["groups"].as_array().cloned().unwrap_or_default() };
+        registry::rebuild(body["manifests"].as_array().map(Vec::as_slice).unwrap_or_default());
+        let tools = body["tools"].as_object().cloned().unwrap_or_default();
+        let identities: Vec<String> = body["identities"].as_array().into_iter().flatten().map(|v| catalog::diagnostic_identity(v.as_str().unwrap_or_default())).collect();
+        Json(json!({
+            "parameters": catalog::schema_parameters(&body["schema"]),
+            "identities": identities,
+            "report": body.get("mode").map(|m| catalog::diagnostics_report(observed, body["server_id"].as_str().unwrap_or_default(), m.as_str().unwrap_or("agent"))),
+            "catalog": body.get("page").map(|page| catalog::catalog_from_tools(page, &tools, &plugins)),
+            "caps": body.get("full").map(|full| catalog::caps_catalog(full, body["installed"].as_array().map(Vec::as_slice).unwrap_or_default())),
+            "host_only": body["host_only"].as_array().into_iter().flatten().map(|n| catalog::is_host_only_tool(n.as_str().unwrap_or_default())).collect::<Vec<_>>(),
+        }))
+    };
     server::router(api).merge(
         Router::new()
+            .route("/__rs/mcp/catalog", post(catalogued))
             .route("/__rs/mcp/epic_array", post(epic_array))
             .route("/__rs/mcp/login_path", post(login))
             .route("/__rs/mcp/proxy", post(proxy))
