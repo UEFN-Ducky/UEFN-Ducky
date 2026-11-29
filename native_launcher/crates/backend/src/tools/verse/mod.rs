@@ -3,6 +3,7 @@
 
 pub mod compile_hints;
 pub mod template_verify;
+pub mod wire_preflight;
 
 use std::collections::HashMap;
 

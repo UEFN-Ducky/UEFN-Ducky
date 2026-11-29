@@ -197,6 +197,7 @@ pub fn routes(_api: Arc<Api>) -> Router {
         .route("/__rs/tools/list", get(|| async { Json(json!({"tools": catalog()})) }))
         .route("/__rs/tools/call/{name}", post(call))
         .route("/__rs/tools/verse/probe", post(|Json(body): Json<Value>| async move { Json(verse::probe(&body)) }))
+        .route("/__rs/tools/verse/retry", post(|Json(body): Json<Value>| async move { Json(verse::wire_preflight::probe(&body).await) }))
 }
 
 #[cfg(test)]
