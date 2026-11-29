@@ -28,7 +28,7 @@ def plugin_root(path: Path) -> Path | None:
 
 
 def manifest_issues(root: Path) -> list[str]:
-    from backend.uefn_plugins.plugin_lint import check_manifest
+    from backend.uefn_plugins.plugin_host.plugin_lint import check_manifest
 
     try:
         manifest = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
@@ -58,7 +58,7 @@ def manifest_issues(root: Path) -> list[str]:
 
 
 def file_issues(root: Path, path: Path) -> list[str]:
-    from backend.uefn_plugins.plugin_lint import _Backend
+    from backend.uefn_plugins.plugin_host.plugin_lint import _Backend
 
     rel = path.relative_to(root).as_posix()
     if path.suffix.lower() not in TEXT_SUFFIXES or not path.is_file():

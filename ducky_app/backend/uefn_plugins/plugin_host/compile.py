@@ -863,7 +863,7 @@ def build_plugin(
     if personal and release:
         # A published plugin would hand every user its author's account name and folders.
         raise CompileError(personal_path_message(personal))
-    from backend.uefn_plugins.plugin_lint import check_store_ready
+    from backend.uefn_plugins.plugin_host.plugin_lint import check_store_ready
 
     store_errors, store_warnings = check_store_ready(src, manifest, pid)
     if store_errors and release:
@@ -879,7 +879,7 @@ def build_plugin(
     final_pyd_name = f"{mod_name}.{MODULE_ABI}{MODULE_SUFFIX}"
     warnings: list[str] = ([personal_path_message(personal)] if personal else []) + store_errors + store_warnings
     try:
-        from backend.uefn_plugins.plugin_lint import check_findability
+        from backend.uefn_plugins.plugin_host.plugin_lint import check_findability
 
         find_errors, find_warnings = check_findability(src)
         warnings.extend(find_errors + find_warnings)

@@ -19,6 +19,7 @@
 - ``compile`` / ``one_module`` / ``cpu_check`` / ``release_platforms``: building a compiled
   plugin (Nuitka, one-module joins, binary CPU checks, per-platform releases). The old
   ``backend.uefn_plugins.<name>`` paths are aliases of these.
+- ``plugin_lint``: checking a plugin's source, manifest, panels and Store readiness (AST).
 
 Import each name from the module that owns it.
 """

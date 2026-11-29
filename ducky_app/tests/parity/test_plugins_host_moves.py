@@ -11,7 +11,7 @@ import pytest
 
 DUCKY_APP = Path(__file__).resolve().parents[2]
 
-MOVED = ["compile", "cpu_check", "one_module", "release_platforms"]
+MOVED = ["compile", "cpu_check", "one_module", "release_platforms", "plugin_lint"]
 
 
 @pytest.mark.parametrize("name", MOVED)
@@ -30,6 +30,14 @@ def test_from_import_and_monkeypatch_reach_the_host_module(monkeypatch):
     assert pe_machine is importlib.import_module("backend.uefn_plugins.plugin_host.cpu_check").pe_machine
     monkeypatch.setattr(old, "COMPILED_MIN_APP", "9.9.9")
     assert new.COMPILED_MIN_APP == "9.9.9"
+
+
+def test_plugin_lint_alias_keeps_private_names():
+    # tick_gate imports the private `_Backend` through the old path.
+    from backend.uefn_plugins.plugin_lint import _Backend, check_manifest
+    from backend.uefn_plugins.plugin_host import plugin_lint
+
+    assert _Backend is plugin_lint._Backend and check_manifest is plugin_lint.check_manifest
 
 
 def test_release_platforms_repo_root_is_still_the_repo():
