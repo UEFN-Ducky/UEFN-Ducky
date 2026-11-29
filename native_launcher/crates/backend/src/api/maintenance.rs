@@ -47,6 +47,22 @@ async fn on_disk<T: Send + 'static>(api: &Api, work: impl FnOnce(&Path) -> T + S
     tokio::task::spawn_blocking(move || work(&root)).await.map_err(|stopped| stopped.to_string())
 }
 
+/// Boot's one-time import of everything an older Ducky kept in files
+/// (`importers.boot.ensure_all_stores`): `{importer: report, or null when done before}`.
+/// Safe on every start: each importer runs once per database.
+pub async fn import_legacy_stores(api: &Api) -> std::result::Result<Fields, String> {
+    use crate::store::importers::{ensure_all_stores, phase2::Chat, Boot};
+    let repos = &api.repos;
+    let store = repos.store().await.map_err(|e| e.0)?;
+    let settings = repos.settings().await.map_err(|e| e.0)?;
+    let chats = repos.chats().await.map_err(|e| e.0)?;
+    let who = repos.who().await.map_err(|e| e.0)?;
+    let custom = super::chat_doc::custom_duckies(repos.data_dir()).await;
+    let canonical = move |doc: &Value| super::chat_doc::normalise(doc, &custom);
+    let boot = Boot { store, root: repos.data_dir(), settings, chat: Chat { chats, who, canonical: &canonical } };
+    Ok(ensure_all_stores(&boot).await)
+}
+
 /// The tables whose rows belong to a project.
 fn project_tables(conn: &Connection) -> rusqlite::Result<Vec<&'static str>> {
     let mut found = Vec::new();

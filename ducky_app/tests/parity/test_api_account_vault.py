@@ -89,3 +89,31 @@ def test_memory_mode_deletes_only_unlocked_logins(profile):
     cookies.write_bytes(b"sqlite")
     vault.forget_unlocked_logins()
     assert not cookies.exists() and "encrypted_key" not in _state(profile)["os_crypt"]
+
+
+@pytest.mark.parametrize(
+    "prefs, want",
+    [
+        ({"browser": {"keepLogins": True}}, True),
+        ({"browser": {"keepLogins": False}}, False),
+        ({"browser": {}}, False),
+        ({"other": {"keepLogins": True}}, False),
+        ({}, False),
+    ],
+)
+def test_keep_logins_is_the_browser_pref_or_false(monkeypatch, prefs, want):
+    # api/account_vault.rs keep_logins_is_the_browser_pref_or_false
+    from frontend.ui_web import plugin_host_api
+
+    monkeypatch.setattr(plugin_host_api, "prefs_plugin_get", lambda pid: prefs.get(pid, {}))
+    assert vault.keep_logins() is want
+
+
+def test_keep_logins_is_false_when_prefs_fail(monkeypatch):
+    from frontend.ui_web import plugin_host_api
+
+    def broken(pid):
+        raise RuntimeError("no prefs")
+
+    monkeypatch.setattr(plugin_host_api, "prefs_plugin_get", broken)
+    assert vault.keep_logins() is False

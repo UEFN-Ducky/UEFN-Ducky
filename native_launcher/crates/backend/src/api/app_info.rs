@@ -4,6 +4,8 @@
 //! ponytail: the feed has one extra try, DNS over HTTPS. Python's other one (its proxy
 //! opener with the Windows certificate store) is how every request here already goes.
 
+#[path = "app_info_drop.rs"]
+pub mod file_drop;
 #[path = "app_info_fonts.rs"]
 pub mod fonts;
 mod install;

@@ -275,15 +275,6 @@ pub async fn report_ui_crash(api: Arc<Api>, args: Fields) -> Result<Value, Strin
     })
 }
 
-/// The old log files' one-time import (`importers/phase4.import_logs`, meta
-/// `imported:logs`): each file's lines become rows, then the file moves to `legacy/logs/`.
-const LOG_KINDS: [(&str, &str, bool); 4] = [
-    ("errors.jsonl", "error", false),
-    ("activity.jsonl", "activity", false),
-    ("agent_crashes.jsonl", "agent_crash", true),
-    ("verse_error_stats.jsonl", "verse_stat", true),
-];
-const LOGS_IMPORTED: &str = "imported:logs";
 /// The error log's two files and their row kinds (`error_log._KIND`).
 const ERRORS: (&str, &str) = ("errors.jsonl", "error");
 const ACTIVITY: (&str, &str) = ("activity.jsonl", "activity");
@@ -307,16 +298,6 @@ mod logs {
         raw.lines().filter(|line| !line.trim().is_empty()).filter_map(object).collect()
     }
 
-    /// `phase1._move_to_legacy`: into `legacy/<store>/`, replacing an older copy.
-    pub fn move_to_legacy(root: &Path, source: &Path, store: &str) {
-        let folder = root.join("legacy").join(store);
-        let Some(name) = source.file_name() else { return };
-        if source.exists() && fs::create_dir_all(&folder).is_ok() {
-            let _ = fs::remove_file(folder.join(name));
-            let _ = fs::rename(source, folder.join(name));
-        }
-    }
-
     /// The file's lines; `None` when it is missing or empty.
     pub fn waiting(path: &Path) -> Option<Vec<Map<String, Value>>> {
         fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() > 0).then(|| rows(path))
@@ -327,41 +308,11 @@ mod logs {
     }
 }
 
-/// [`LOG_KINDS`]' import, once per database. A file that fails to import stays for the next try.
+/// The old log files' one-time import (`importers/phase4.import_logs`, meta
+/// `imported:logs`), here too in case a log is read before boot's import ran. A file that
+/// fails to import stays for the next try.
 async fn import_logs(store: &crate::store::Store) {
-    use crate::store::kv::{meta_get, meta_set};
-    if !matches!(meta_get(store, LOGS_IMPORTED.into()).await, Ok(None)) {
-        return;
-    }
-    let root = crate::app_data_dir();
-    let from = root.clone();
-    let Ok(found) = blocking(move || {
-        let present = LOG_KINDS.iter().filter(|(name, ..)| from.join(name).is_file());
-        present.map(|(name, kind, structured)| (*name, *kind, *structured, logs::rows(&from.join(name)))).collect::<Vec<_>>()
-    })
-    .await
-    else {
-        return;
-    };
-    let mut report = Map::new();
-    for (name, kind, structured, rows) in found {
-        let n = rows.len();
-        let pick = |row: Map<String, Value>| {
-            let ts = row.get("ts").cloned().unwrap_or(Value::Null);
-            if structured {
-                json!({"ts": ts, "payload": row})
-            } else {
-                json!({"ts": ts, "source": row.get("source"), "message": row.get("message")})
-            }
-        };
-        if events::insert_many(store, kind.to_string(), rows.into_iter().map(pick).collect()).await.is_err() {
-            return;
-        }
-        report.insert(kind.to_string(), json!(n));
-        let root = root.clone();
-        let _ = blocking(move || logs::move_to_legacy(&root, &root.join(name), "logs")).await;
-    }
-    let _ = meta_set(store, LOGS_IMPORTED.into(), crate::store::pyjson::dumps(&Value::Object(report))).await;
+    let _ = crate::store::importers::ensure(store, &crate::app_data_dir(), "logs").await;
 }
 
 /// `error_log._ingest_listener_file` and the trim each read does first.

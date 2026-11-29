@@ -1,26 +1,47 @@
-//! Legacy file → rows importers run once at boot (`backend/store/importers/boot.py`,
-//! `phase6.py`): mcp.json → `mcp_servers`, crash and plugin-load logs → `events`,
-//! tool_captures/ → `captures`, and the old cache trees parked under `legacy/`.
+//! Legacy file → rows importers run once at boot (`backend/store/importers/boot.py`):
+//! phase 1 (settings, secrets, recent projects, workspace state, cache docs, plugin kv),
+//! phase 2 (chats), phase 3 (ledger and file history), phase 4 (plan templates, memory,
+//! usage, logs) and phase 6 here (mcp.json → `mcp_servers`, crash and plugin-load logs →
+//! `events`, tool_captures/ → `captures`, the old cache trees parked under `legacy/`),
+//! then each recent project's `.ducky/` fold.
 //!
 //! Each importer runs once per database (`meta.imported:<name>`, written only after it
 //! succeeded), so boot and a later run are both safe. One that fails is reported and the
 //! rest still run.
-//! ponytail: phase 1-4 importers (settings, chats, ledger, memory, usage, per-project
-//! `.ducky/`) stay in Python: every PC that upgrades boots Python first, which imports them.
 #![allow(clippy::disallowed_methods)] // every file call below runs inside `blocking`
 
+pub mod phase1;
+pub mod phase2;
+pub mod phase3;
+pub mod phase4;
+
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
 use super::pyjson::{dumps, py_eq, truthy};
+use super::settings::Settings;
 use super::{blocking, events, kv, misc, projects, Error, Result, Store};
 
 pub const LEGACY_DIR: &str = "legacy";
 
+/// Boot's order: phase1.ALL, chats, ledger, phase4.ALL, then [`PHASE6`].
+pub const BEFORE_PHASE6: [&str; 12] =
+    ["settings", "secrets", "projects", "workspace_state", "cache_docs", "plugin_kv", "chats", "ledger", "plan_templates", "memory", "usage", "logs"];
+
 /// phase6.ALL, in its order.
 pub const PHASE6: [&str; 6] = ["mcp_servers", "more_logs", "captures", "verse_diagnostics", "perf_files", "json_backups"];
+
+/// What boot imports with: the database, the App Data folder, and the two repos that keep
+/// state of their own (settings snapshots, the account's chat key).
+pub struct Boot<'a> {
+    pub store: &'a Store,
+    pub root: &'a Path,
+    pub settings: &'a Settings,
+    pub chat: phase2::Chat<'a>,
+}
 
 /// Folders the old stores lived in; the empty parents importers leave behind go.
 const LEGACY_PARENTS: [&str; 14] = [
@@ -30,11 +51,18 @@ const LEGACY_PARENTS: [&str; 14] = [
 
 const DOT_DUCKY_RULES: [&str; 6] = [".ducky", ".ducky/", "/.ducky", "/.ducky/", "**/.ducky", "**/.ducky/"];
 
-/// `boot.ensure_all_stores`: `{importer: report, or null when done before}`.
-pub async fn ensure_all_stores(store: &Store, root: &Path) -> Map<String, Value> {
+/// `boot.ensure_all_stores`: `{importer: report, or null when done before}`, plus
+/// `project_dotducky:<path>` for each recent project folded now.
+pub async fn ensure_all_stores(boot: &Boot<'_>) -> Map<String, Value> {
+    let (store, root) = (boot.store, boot.root);
     let mut out = Map::new();
-    for name in PHASE6 {
-        let report = match ensure(store, root, name).await {
+    for name in BEFORE_PHASE6.into_iter().chain(PHASE6) {
+        let done = match name {
+            "settings" => once(store, name, phase1::import_settings(boot.settings, root)).await,
+            "chats" => once(store, name, phase2::import_chats(&boot.chat, root)).await,
+            _ => ensure(store, root, name).await,
+        };
+        let report = match done {
             Ok(report) => report.unwrap_or(Value::Null),
             Err(e) => {
                 eprintln!("store import {name} failed: {e}");
@@ -43,16 +71,25 @@ pub async fn ensure_all_stores(store: &Store, root: &Path) -> Map<String, Value>
         };
         out.insert(name.into(), report);
     }
-    // Per-project: a stray `Content/.ducky` moves out of what UEFN submits.
-    // ponytail: phase4.ensure_project (plans, tasks fold) stays Python's, see the top.
-    if let Ok(paths) = projects::recent_paths(store, 1000).await {
-        let _ = blocking(move || {
-            paths.iter().filter(|p| !p.is_empty()).for_each(|p| {
-                lift_content_dot_ducky(Path::new(p));
-            });
-            Ok(())
+    // Per-project: a stray `Content/.ducky` moves out of what UEFN submits, and a
+    // project's `.ducky/` plans and tasks become rows.
+    for path in projects::recent_paths(store, 1000).await.unwrap_or_default().into_iter().filter(|p| !p.is_empty()) {
+        let at = PathBuf::from(&path);
+        let has_dot = blocking(move || {
+            lift_content_dot_ducky(&at);
+            Ok(at.join(".ducky").is_dir())
         })
-        .await;
+        .await
+        .unwrap_or(false);
+        if has_dot {
+            match phase4::ensure_project(store, root, &path).await {
+                Ok(Some(report)) => {
+                    out.insert(format!("project_dotducky:{path}"), report);
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("per-project fold of {path} failed: {e}"),
+            }
+        }
     }
     let root = root.to_path_buf();
     let _ = blocking(move || {
@@ -63,24 +100,44 @@ pub async fn ensure_all_stores(store: &Store, root: &Path) -> Map<String, Value>
     out
 }
 
-/// `phase1.once` for a phase-6 importer: its report, or None when done before.
+/// `phase1.once`: `work`'s report, or None when this database had it done before. The
+/// flag is written only after `work` succeeded.
 /// ponytail: no in-process lock; boot is the one caller. Add one if a lazy caller appears.
-pub async fn ensure(store: &Store, root: &Path, name: &str) -> Result<Option<Value>> {
+async fn once(store: &Store, name: &str, work: impl Future<Output = Result<Value>>) -> Result<Option<Value>> {
     let flag = format!("imported:{name}");
     if kv::meta_get(store, flag.clone()).await?.is_some() {
         return Ok(None);
     }
-    let report = match name {
-        "mcp_servers" => import_mcp_servers(store, root).await?,
-        "more_logs" => import_more_logs(store, root).await?,
-        "captures" => import_captures(store, root).await?,
-        "verse_diagnostics" => park(root, "verse_diagnostics").await?,
-        "perf_files" => park(root, "perf").await?,
-        "json_backups" => park(root, "backups").await?,
-        _ => return Err(Error(format!("no importer named {name}"))),
-    };
+    let report = work.await?;
     kv::meta_set(store, flag, dumps(&report)).await?;
     Ok(Some(report))
+}
+
+/// One importer that needs only the database (every one but `settings` and `chats`, which
+/// need [`Boot`]), once.
+pub async fn ensure(store: &Store, root: &Path, name: &str) -> Result<Option<Value>> {
+    once(store, name, async move {
+        match name {
+            "secrets" => phase1::import_secrets(store, root).await,
+            "projects" => phase1::import_recent_projects(store, root).await,
+            "workspace_state" => phase1::import_workspace_state(store, root).await,
+            "cache_docs" => phase1::import_cache_docs(store, root).await,
+            "plugin_kv" => phase1::import_plugin_kv(store, root).await,
+            "ledger" => phase3::import_ledger_and_history(store, root).await,
+            "plan_templates" => phase4::import_templates(store, root).await,
+            "memory" => phase4::import_memory(store, root).await,
+            "usage" => phase4::import_usage(store, root).await,
+            "logs" => phase4::import_logs(store, root).await,
+            "mcp_servers" => import_mcp_servers(store, root).await,
+            "more_logs" => import_more_logs(store, root).await,
+            "captures" => import_captures(store, root).await,
+            "verse_diagnostics" => park(root, "verse_diagnostics").await,
+            "perf_files" => park(root, "perf").await,
+            "json_backups" => park(root, "backups").await,
+            _ => Err(Error(format!("no importer named {name}"))),
+        }
+    })
+    .await
 }
 
 /// mcp.json's servers become rows; the file stays as an export.
@@ -146,6 +203,47 @@ fn capture_files(dir: &Path) -> Vec<(String, i64)> {
         .collect();
     out.sort();
     out
+}
+
+/// `phase1._read_json`: the parsed file, or None (missing, not UTF-8, not JSON).
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+async fn load(path: PathBuf) -> Result<Option<Value>> {
+    blocking(move || Ok(read_json(&path))).await
+}
+
+/// [`move_to_legacy`] off the async workers.
+async fn to_legacy(root: &Path, source: PathBuf, store: &str) -> Result<()> {
+    let (root, store) = (root.to_path_buf(), store.to_string());
+    blocking(move || Ok(move_to_legacy(&root, &source, &store)?)).await
+}
+
+/// How Python sorts paths: Windows paths compare without case.
+fn sort_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) { text.to_lowercase() } else { text.into_owned() }
+}
+
+/// `sorted(dir.iterdir())`; nothing when `dir` is not a folder.
+fn children(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    out.sort_by_key(|p| sort_key(p));
+    out
+}
+
+fn has_ext(path: &Path, ext: &str) -> bool {
+    path.extension().is_some_and(|e| if cfg!(windows) { e.eq_ignore_ascii_case(ext) } else { e == ext })
+}
+
+/// `sorted(dir.glob("*.<ext>"))`, files only.
+fn with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
+    children(dir).into_iter().filter(|p| p.is_file() && has_ext(p, ext)).collect()
+}
+
+fn stem(path: &Path) -> String {
+    path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 /// `phase4._jsonl_rows`: each line that is a JSON object.

@@ -203,6 +203,21 @@ impl Sealer for OsSeal {
     }
 }
 
+/// The browser pref `keepLogins` in every plugin's prefs (`prefs_plugin_get("browser")`):
+/// false unless set.
+pub fn keeps_logins(prefs: &Value) -> bool {
+    crate::store::pyjson::truthy(&prefs["browser"]["keepLogins"])
+}
+
+/// `keep_logins`: the signed-in account's browser pref, false when it can't be read.
+pub async fn keep_logins(api: std::sync::Arc<crate::api::Api>) -> bool {
+    let Some(prefs) = crate::plugins::host_cache::methods().remove("plugin_prefs_get_all") else { return false };
+    match (prefs.run)(api, Map::new()).await {
+        Ok(answer) => keeps_logins(&answer["prefs"]),
+        Err(_) => false,
+    }
+}
+
 pub fn hello_available() -> bool {
     #[cfg(windows)]
     return hello::Hello::new().is_ok();
@@ -452,6 +467,16 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn keep_logins_is_the_browser_pref_or_false() {
+        use serde_json::json;
+        assert!(keeps_logins(&json!({"browser": {"keepLogins": true}})));
+        assert!(!keeps_logins(&json!({"browser": {"keepLogins": false}})));
+        assert!(!keeps_logins(&json!({"browser": {}})));
+        assert!(!keeps_logins(&json!({"other": {"keepLogins": true}})));
+        assert!(!keeps_logins(&json!({})));
+    }
 
     /// Stands in for Windows Hello: reversible, counts the unlocks it was asked for.
     #[derive(Default)]
