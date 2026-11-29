@@ -16,6 +16,9 @@
 - ``errors``: why a plugin didn't load.
 - ``api``: the ``register(api)`` surface a plugin receives.
 - ``testing``: for tests, swapping a name in every module that holds it.
+- ``compile`` / ``one_module`` / ``cpu_check`` / ``release_platforms``: building a compiled
+  plugin (Nuitka, one-module joins, binary CPU checks, per-platform releases). The old
+  ``backend.uefn_plugins.<name>`` paths are aliases of these.
 
 Import each name from the module that owns it.
 """
