@@ -320,7 +320,8 @@ mod tests {
         assert_eq!(auth.session_count(), 1);
         // Another Host, a changed MAC, a missing cookie: no.
         assert!(!auth.cookie_ok(Some(&cookie(&value)), "other.example.test"));
-        let forged = format!("{}0", &value[..value.len() - 1]);
+        let last = if value.ends_with('0') { '1' } else { '0' }; // always a different MAC
+        let forged = format!("{}{last}", &value[..value.len() - 1]);
         assert!(!auth.cookie_ok(Some(&cookie(&forged)), "pc.example.test"));
         assert!(!auth.cookie_ok(None, "pc.example.test") && !auth.cookie_ok(Some("ducky_remote=a.b"), "pc.example.test"));
         // The key is saved for the next start (a restart still ends sessions, as Python's do).

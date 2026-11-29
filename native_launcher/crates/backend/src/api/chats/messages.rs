@@ -2,13 +2,15 @@
 //! under `panel_chats/messages.py`): a page of rows, one tool row's whole result, and
 //! one tool row's file edits with their texts.
 //!
-//! ponytail: three things are still the Python backend's, which answers these calls
-//! until they are here. A running turn (its pending tools are one row and it is never
-//! "interrupted") needs the agent runner. An attachment stored as a file comes back as
-//! it is stored, not opened: its picture or text is checked against the ignore rules
-//! first. A tool row saved before edits were stored with it gets no file edit: that one
-//! is worked out from the editor's file cache and history.
+//! A chat with a turn running shows that turn as in progress: its pending tools are one
+//! row each and it is never "interrupted".
+//!
+//! ponytail: two things are still the Python backend's. An attachment stored as a file
+//! comes back as it is stored, not opened: its picture or text is checked against the
+//! ignore rules first. A tool row saved before edits were stored with it gets no file
+//! edit: that one is worked out from the editor's file cache and history.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -50,8 +52,31 @@ fn author(message: &Value) -> Option<Value> {
     }))
 }
 
-/// A tool call's two rows: the call, then how it ended.
-fn tool_rows(block: &Value, id: i64, out: &mut Vec<Value>) {
+/// The chat's running turn, when it has one: the live run ids and the last message's index.
+struct Live {
+    runs: HashSet<String>,
+    last: i64,
+}
+
+impl Live {
+    fn now(conv_id: &str, count: i64) -> Option<Self> {
+        use crate::agent::turn::state::RUNS;
+        RUNS.is_running(conv_id).then(|| Live { runs: RUNS.live_run_ids(), last: count - 1 })
+    }
+
+    /// A checkpoint of the running turn: by its run id, or the last message without one.
+    fn holds(live: Option<&Live>, index: i64, message: &Value) -> bool {
+        let Some(live) = live.filter(|_| truthy(&message["incomplete"])) else { return false };
+        match message["run_id"].as_str().filter(|run| !run.is_empty()) {
+            Some(run) => live.runs.contains(run),
+            None if truthy(&message["run_id"]) => false,
+            None => index == live.last,
+        }
+    }
+}
+
+/// A tool call's two rows: the call, then how it ended. One row for a tool still running.
+fn tool_rows(block: &Value, id: i64, in_flight: bool, out: &mut Vec<Value>) -> i64 {
     let name = block.get("name").cloned().unwrap_or(json!("?"));
     let args = if truthy(&block["arguments"]) { block["arguments"].clone() } else { json!({}) };
     let mut short = dumps(&args);
@@ -62,6 +87,9 @@ fn tool_rows(block: &Value, id: i64, out: &mut Vec<Value>) {
     let call_id = text(&block["id"]);
     out.push(json!({"id": id, "role": "tool", "text": line, "tool": {"id": call_id, "name": name, "arguments": args, "status": "pending"}}));
     let status = block.get("status").cloned().unwrap_or(json!("?"));
+    if in_flight && status == "pending" {
+        return 1;
+    }
     let ms = int(&block["duration_ms"]);
     let empty = json!({});
     let result = if block["result"].is_object() { &block["result"] } else { &empty };
@@ -88,10 +116,11 @@ fn tool_rows(block: &Value, id: i64, out: &mut Vec<Value>) {
     }
     let role = if status == "success" { "success" } else { "error" };
     out.push(json!({"id": id + 1, "role": role, "text": format!("{line} · {} · {ms}ms", pystr(&status)), "tool": done}));
+    2
 }
 
 /// One stored message as its rows, in order.
-fn convert(index: i64, message: &Value) -> Vec<Value> {
+fn convert(index: i64, message: &Value, live: Option<&Live>) -> Vec<Value> {
     let mut out = Vec::new();
     let mut id = index * ROW_ID_STEP;
     let role = message.get("role").cloned().unwrap_or(json!("user"));
@@ -108,12 +137,12 @@ fn convert(index: i64, message: &Value) -> Vec<Value> {
     if role != "assistant" {
         return out;
     }
+    let in_flight = Live::holds(live, index, message);
     for block in message["blocks"].as_array().into_iter().flatten() {
         let said = text(&block["text"]);
         let row = match block["type"].as_str() {
             Some("tool_call") => {
-                tool_rows(block, id, &mut out);
-                id += 2;
+                id += tool_rows(block, id, in_flight, &mut out);
                 continue;
             }
             _ if said.trim().is_empty() => continue,
@@ -154,13 +183,16 @@ fn convert(index: i64, message: &Value) -> Vec<Value> {
         row["author"] = author;
     }
     if incomplete {
-        if let Some(error) = message["error"].as_str().filter(|error| !error.trim().is_empty()) {
-            row["error"] = json!(error);
+        // A running turn is not interrupted; with nothing of its own it still says so (false).
+        if !in_flight || !shown {
+            if let Some(error) = message["error"].as_str().filter(|error| !error.trim().is_empty()) {
+                row["error"] = json!(error);
+            }
+            row["incomplete"] = json!(!in_flight);
         }
-        row["incomplete"] = json!(true);
         row["checkpoint"] = json!(true);
         row["run_id"] = message["run_id"].clone();
-        row["live_run"] = json!(false);
+        row["live_run"] = json!(in_flight);
     }
     out.push(row);
     out
@@ -205,13 +237,18 @@ fn trim_edits(tool: &mut Value) {
 impl Sidebar<'_> {
     /// The `limit` newest rows before `before` (every row without them), opening only
     /// the messages they come from. Nothing for a chat that is not this account's.
-    async fn rows(&self, conv_id: &str, before: Option<i64>, limit: Option<i64>) -> Result<Vec<Value>, String> {
+    /// `live`: a running turn shows as running (else every turn is read as ended).
+    async fn rows(&self, conv_id: &str, before: Option<i64>, limit: Option<i64>, live: bool) -> Result<Vec<Value>, String> {
+        let live = match live {
+            true => Live::now(conv_id, self.chats.messages_range(self.who.clone(), conv_id.to_string(), 0, Some(0)).await.map_err(super::failed)?.1),
+            false => None,
+        };
         let range = |start: i64, stop: Option<i64>| async move {
             self.chats.messages_range(self.who.clone(), conv_id.to_string(), start, stop).await.map_err(super::failed)
         };
         let stop = before.map(|before| (before.div_euclid(ROW_ID_STEP) + 1).max(0));
         let rows = |got: Vec<(i64, Value)>| {
-            let rows = got.iter().flat_map(|(seq, message)| convert(*seq, message));
+            let rows = got.iter().flat_map(|(seq, message)| convert(*seq, message, live.as_ref()));
             rows.filter(|row| before.is_none_or(|before| row["id"].as_i64().unwrap_or(0) < before)).collect::<Vec<_>>()
         };
         let Some(limit) = limit.filter(|limit| *limit > 0).map(|limit| limit as usize) else { return Ok(rows(range(0, stop).await?.0)) };
@@ -229,13 +266,13 @@ impl Sidebar<'_> {
     }
 
     /// The tool card of one row; the refusal when the chat or the row has none.
-    async fn tool(&self, args: &Fields, missing: &str) -> Result<Result<Value, Value>, String> {
+    async fn tool(&self, args: &Fields, missing: &str, live: bool) -> Result<Result<Value, Value>, String> {
         let conv_id = arg(args, "conv_id");
         if self.chat(&conv_id).await?.is_none() {
             return Ok(Err(refused("Chat not found")));
         }
         let row_id = args.get("row_id").map_or(0, int);
-        let rows = self.rows(&conv_id, Some(row_id + 1), Some(1)).await?;
+        let rows = self.rows(&conv_id, Some(row_id + 1), Some(1), live).await?;
         Ok(match rows.last().filter(|row| row["id"] == row_id && row["tool"].is_object()) {
             Some(row) => Ok(row["tool"].clone()),
             None => Err(refused(missing)),
@@ -249,7 +286,7 @@ impl Sidebar<'_> {
 pub async fn load_messages(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let sidebar = sidebar(&api).await?;
     let number = |name: &str| args.get(name).filter(|value| !value.is_null()).map(int);
-    let mut rows = sidebar.rows(&arg(&args, "conv_id"), number("before_id"), number("limit")).await?;
+    let mut rows = sidebar.rows(&arg(&args, "conv_id"), number("before_id"), number("limit"), true).await?;
     if !args.get("full_results").is_some_and(truthy) {
         for tool in rows.iter_mut().filter_map(|row| row.get_mut("tool")).filter(|tool| tool.is_object()) {
             cap_result(tool);
@@ -261,7 +298,7 @@ pub async fn load_messages(api: Arc<Api>, args: Fields) -> Result<Value, String>
 
 /// The whole result of one tool row that `load_messages` cut.
 pub async fn load_tool_result(api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    Ok(match sidebar(&api).await?.tool(&args, "No tool result in that row").await? {
+    Ok(match sidebar(&api).await?.tool(&args, "No tool result in that row", false).await? {
         Ok(tool) => json!({"ok": true, "result": text(&tool["result"])}),
         Err(refusal) => refusal,
     })
@@ -270,7 +307,8 @@ pub async fn load_tool_result(api: Arc<Api>, args: Fields) -> Result<Value, Stri
 /// One tool row's file edits with their before and after texts.
 pub async fn load_tool_file_edits(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     const MISSING: &str = "No file edit in that row";
-    let tool = match sidebar(&api).await?.tool(&args, MISSING).await? {
+    // Numbered as load_messages numbered the page: a running turn's pending tools are one row.
+    let tool = match sidebar(&api).await?.tool(&args, MISSING, true).await? {
         Ok(tool) => tool,
         Err(refusal) => return Ok(refusal),
     };
@@ -293,7 +331,7 @@ mod tests {
              "duration_ms": 12.9, "result": {"data": {"n": null}, "exit_code": 0}, "file_edits": [{"before": "a".repeat(4001), "after": ""}]},
             {"type": "user", "text": "wait"},
         ]});
-        let mut rows = convert(2, &turn);
+        let mut rows = convert(2, &turn, None);
         let ids: Vec<i64> = rows.iter().map(|row| row["id"].as_i64().unwrap() - 2 * ROW_ID_STEP).collect();
         assert_eq!(ids, [0, 1, 2, 3, 4]);
         let call = rows[1]["text"].as_str().unwrap();
@@ -308,7 +346,39 @@ mod tests {
         let mut tool = json!({"result": "é".repeat(TOOL_RESULT_CAP + 1)});
         cap_result(&mut tool);
         assert_eq!((tool["result"].as_str().unwrap().chars().count(), &tool["resultBytes"]), (TOOL_RESULT_CAP, &json!(2 * TOOL_RESULT_CAP + 2)));
-        assert_eq!(convert(0, &json!({"content": "hi"})), [json!({"id": 0, "role": "user", "text": "hi"})]);
-        assert_eq!(convert(0, &json!({"role": "system", "content": "hi"})), Vec::<Value>::new());
+        assert_eq!(convert(0, &json!({"content": "hi"}), None), [json!({"id": 0, "role": "user", "text": "hi"})]);
+        assert_eq!(convert(0, &json!({"role": "system", "content": "hi"}), None), Vec::<Value>::new());
+    }
+
+    fn checkpoint(run_id: Value, content: &str) -> Value {
+        json!({"role": "assistant", "content": content, "incomplete": true, "run_id": run_id, "error": "Provider disconnected", "blocks": [
+            {"type": "tool_call", "id": "a", "name": "Bash", "status": "error", "result": {"exit_code": 1, "data": "tests failed"}},
+            {"type": "tool_call", "id": "b", "name": "Bash", "status": "pending"},
+        ]})
+    }
+
+    #[test]
+    fn a_running_turn_shows_its_pending_tool_as_one_row_and_is_not_interrupted() {
+        let live = Live { runs: HashSet::from(["run-1".to_string()]), last: 3 };
+        let roles = |rows: &[Value]| rows.iter().map(|row| row["role"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+        // By its run id, anywhere in the chat; the tool that ended still shows how.
+        let rows = convert(1, &checkpoint(json!("run-1"), "so far"), Some(&live));
+        assert_eq!(roles(&rows), ["tool", "error", "tool", "assistant"]);
+        assert_eq!(rows[3], json!({"id": ROW_ID_STEP + 3, "role": "assistant", "text": "so far", "checkpoint": true, "run_id": "run-1", "live_run": true}));
+        // With nothing of its own to say, it still says it is not interrupted.
+        let rows = convert(1, &checkpoint(json!("run-1"), ""), Some(&live));
+        assert_eq!((&rows[3]["incomplete"], &rows[3]["live_run"], &rows[3]["error"]), (&json!(false), &json!(true), &json!("Provider disconnected")));
+
+        // Another run's checkpoint, or none running: interrupted, its pending tool failed.
+        for (run_id, live) in [(json!("other"), Some(&live)), (json!("run-1"), None), (json!(7), Some(&live))] {
+            let rows = convert(1, &checkpoint(run_id, "so far"), live);
+            assert_eq!(roles(&rows), ["tool", "error", "tool", "error", "assistant"]);
+            assert_eq!((&rows[4]["incomplete"], &rows[4]["live_run"], &rows[4]["error"]), (&json!(true), &json!(false), &json!("Provider disconnected")));
+        }
+
+        // No run id: only the chat's last message is the running turn.
+        assert_eq!(convert(3, &checkpoint(json!(null), ""), Some(&live)).len(), 4);
+        assert_eq!(convert(2, &checkpoint(json!(""), ""), Some(&live)).len(), 5);
     }
 }

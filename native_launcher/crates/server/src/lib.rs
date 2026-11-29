@@ -47,6 +47,10 @@ pub const RUST_PATHS: &[&str] = &[
     "/__panel_api/list_local_chats",
     "/__panel_api/adopt_local_chats",
     "/__panel_api/delete_local_chats",
+    // A chat's page (R5.6b): a turn running in this backend shows as running.
+    "/__panel_api/load_messages",
+    "/__panel_api/load_tool_result",
+    "/__panel_api/load_tool_file_edits",
 ];
 
 /// The question broker (`backend/src/panel_rest/ui_rpc.rs`) lives in one process: the
