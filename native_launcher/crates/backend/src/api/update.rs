@@ -9,9 +9,15 @@
 //! whose updater never started. What a window reports is kept, with the schedule and the
 //! idle rules the switch reads ([`swap`]).
 
+#[path = "update_fetch.rs"]
+pub mod fetch;
 pub mod network;
+#[path = "update_sign.rs"]
+pub mod sign;
 #[path = "update_swap.rs"]
 pub mod swap;
+#[path = "update_versions.rs"]
+pub mod versions;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};

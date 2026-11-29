@@ -46,6 +46,8 @@ sha1 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 # Ducky link's key agreement and the remote PCs' signed trust (ducky_link, panel_rest/remote_trust.rs).
 p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+# The Store's Ed25519 signature over an app update's manifest (api/update/sign.rs).
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 # The context meter counts tokens as each provider does (agent/turn/context.rs).
 tiktoken-rs = "0.7"
 # The search embedder's tokenizer.json (search/embedder.rs); onig: the regexes Python's runs.
