@@ -15,10 +15,11 @@ from .parity_harness import PythonBackend, RustBackend, backend_exe, check_same
 
 @pytest.fixture(autouse=True)
 def _no_running_app(monkeypatch):
-    """Neither backend sees the app it was started from: a Ducky terminal carries the
-    app's `UEFN_DUCKY_*` (its panel port, open project, child flags)."""
-    for name in [n for n in os.environ if n.upper().startswith("UEFN_DUCKY_")]:
-        monkeypatch.delenv(name)
+    """Neither backend reaches the app it was started from: a Ducky terminal carries the
+    app's panel port and open project. Its child flags stay: they keep Python's
+    background threads off, without them a full run runs out of threads."""
+    for name in ("UEFN_DUCKY_PANEL_PORT", "UEFN_DUCKY_PROJECT_ROOT"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
