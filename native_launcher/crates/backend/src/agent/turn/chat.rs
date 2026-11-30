@@ -3,18 +3,24 @@
 //! person's message and the turn's reply are rows of the chats store, each event is pushed
 //! as `run.py` pushes it, and a Stop is the run's own [`Cancel`].
 //!
-//! ponytail: `run.py`'s extras around the loop are not here yet: the token `usage` report,
-//! `agent_stopped`, the reply guards (delegation / write / verify / hand-off warnings) and
-//! auto-resume. The prompt is the rules with the project root; the skills, memory, plan and
-//! MCP blocks join once their gather is ported.
+//! `_run_agent_loop`'s extras are here too: each model call's `usage` (kept in the chat's
+//! `token_usage`), the reply guards (delegation / files written / verified / hand-off),
+//! one automatic Continue after a service hiccup, and `agent_stopped` when the turn ends.
+//!
+//! ponytail: no tick-claim undo (`_undo_unearned_ticks`), crash log, changeset close or
+//! end-of-run alert; the Ducky AI limit's switch to Claude Code is `panel_chats::errors`'.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
+use super::evidence;
+use super::guards::{self, TurnGuards};
 use super::prompt::{assemble_system_prompt, system_prompt_parts, Platform, PromptInputs};
+use super::usage;
 use super::push::to_push;
 use super::run::{self, AgentEvent, BoxFuture, Cancel, Model, StepRequest, StreamEvent, ToolResult, Tools, TurnConfig, TurnInput};
 use super::state::RUNS;
@@ -54,16 +60,23 @@ fn error_event(message: &str) -> StreamEvent {
 }
 
 /// `_crash_row`: the turn's partial reply, marked incomplete with its error, and after any
-/// tool ran one line saying so.
-/// ponytail: no auto-resume and no files-written list (the write guard is not ported).
-fn crash_row(partial: Option<&Value>, error: &str, tools_run: usize) -> Value {
+/// tool ran one line saying what ran, the files written and what happens next.
+fn crash_row(partial: Option<&Value>, error: &str, tools_run: usize, written: &BTreeSet<String>, auto_resume: bool) -> Value {
     let mut row = partial.and_then(Value::as_object).cloned().unwrap_or_else(|| {
         Map::from_iter([("role".to_string(), json!("assistant")), ("content".to_string(), json!("")), ("ts".to_string(), json!(now()))])
     });
     row.insert("incomplete".into(), json!(true));
     row.insert("error".into(), json!(error));
     if tools_run > 0 {
-        let line = format!("**Interrupted** ({error}) after {tools_run} tool call{}. Press Resume to continue.", if tools_run == 1 { "" } else { "s" });
+        let mut line = format!("**Interrupted** ({error}) after {tools_run} tool call{}", if tools_run == 1 { "" } else { "s" });
+        if written.is_empty() {
+            line.push_str("; no files written.");
+        } else {
+            let shown: Vec<String> = written.iter().take(8).map(|f| format!("`{f}`")).collect();
+            let more = if written.len() > 8 { format!(" and {} more", written.len() - 8) } else { String::new() };
+            line.push_str(&format!("; files written: {}{more}.", shown.join(", ")));
+        }
+        line.push_str(if auto_resume { " Resuming in 60 s." } else { " Press Resume to continue." });
         let prior = row.get("content").map(pystr).unwrap_or_default().trim_end().to_string();
         row.insert("content".into(), json!(if prior.is_empty() { line } else { format!("{prior}\n\n{line}") }));
     }
@@ -128,7 +141,8 @@ pub async fn run_chat_turn(
 }
 
 /// [`run_chat_turn`] with a resume or the person's files. The tool list is cut to the
-/// chat's tool groups (`builtin_toolsets`, `mcp_plugins`).
+/// chat's tool groups (`builtin_toolsets`, `mcp_plugins`). Every turn that starts ends with
+/// one `agent_stopped` push: "done", "cancelled" or "error" (its detail the error).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_chat_turn_with(
     api: &Api,
@@ -142,6 +156,96 @@ pub async fn run_chat_turn_with(
     cancel: Cancel,
     sink: Sink<'_>,
     extras: TurnExtras,
+) -> Result<(), String> {
+    let mut stop = ("error".to_string(), String::new());
+    let ran = turn_body(api, conv_id, run_id, mode, text, model, tools, tool_defs, cancel, sink, extras, &mut stop).await;
+    if let Err(e) = &ran {
+        stop.1 = e.clone();
+    }
+    let push = stopped_push(conv_id, run_id, &stop.0, &stop.1);
+    RUNS.note_activity(conv_id, run_id, &push);
+    sink(&AgentEvent { kind: "agent_stopped".into(), text: stop.0, ..AgentEvent::default() }, Some(&push));
+    ran
+}
+
+/// `_push_agent_stopped`'s event: why the turn ended, and for an error what it said.
+fn stopped_push(conv_id: &str, run_id: &str, reason: &str, detail: &str) -> Value {
+    let mut event = json!({"type": "agent_stopped", "conv_id": conv_id, "run_id": run_id, "reason": reason});
+    if !detail.is_empty() {
+        event["detail"] = json!(detail);
+    } else if reason == "error" {
+        event["detail"] = json!("Agent errored before finishing its reply");
+    }
+    event
+}
+
+/// The chat's prompt: its skills, memory, plan and the tool server's instructions.
+async fn system_prompt(api: &Api, conv: &Value, conv_id: &str, mode: &str, fields: &Map<String, Value>, tools: &dyn Tools) -> String {
+    let doc = conv.as_object().cloned().unwrap_or_default();
+    let instructions = tools.instructions().await;
+    let inputs = match super::chat_tools::turn_prompt_inputs(api, &doc, conv_id, mode, instructions.clone()).await {
+        Some(inputs) => inputs,
+        None => {
+            let root = fields.get("uefn_project_root").map(text_of).unwrap_or_default();
+            PromptInputs { folder_project: root.is_empty(), project_root: root, mcp_instructions: instructions, ..PromptInputs::default() }
+        }
+    };
+    assemble_system_prompt(&system_prompt_parts(&inputs, Platform::this()), &[], Platform::this())
+}
+
+/// `record_api_call` + `save_conversation`: one model call in the chat's `token_usage`, and
+/// the report its `usage` push shows. Only the counts, the gateway and the model are kept.
+async fn record_usage(api: &Api, conv_id: &str, call: &usage::Call) -> Option<Value> {
+    let (chats, who) = (api.repos.chats().await.ok()?, api.repos.who().await.ok()?);
+    // The chat as it is now (a rename during the turn stays), without its messages.
+    let mut doc = chats.conv_get(who, conv_id.to_string(), None, false).await.ok()??.as_object()?.clone();
+    let log = usage::record_api_call(doc.get("token_usage").unwrap_or(&Value::Null), call, now());
+    let report = usage::report(&log, &[]);
+    doc.insert("token_usage".into(), log);
+    super::chat_tools::save_doc(api, doc, None, false).await.ok()?;
+    Some(report)
+}
+
+/// `_schedule_auto_resume`: after a service hiccup in a turn that ran tools, one Continue
+/// in 60 s, unless the chat moved on meanwhile. False when none is due (the crash row says
+/// "Press Resume").
+fn schedule_resume(api: &Api, conv_id: &str, error: &str, tools_run: usize, mode: &str) -> bool {
+    use crate::panel_chats::errors;
+    if tools_run == 0 || !errors::is_transient(error) {
+        return false;
+    }
+    let Some(api) = api.handle() else { return false };
+    if !errors::RESUMES.lock().unwrap_or_else(|e| e.into_inner()).schedule(conv_id, now()) {
+        return false;
+    }
+    let (conv_id, error, mode) = (conv_id.to_string(), error.to_string(), if mode == "plan" { "plan" } else { "agent" });
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs_f64(errors::AUTO_RESUME_DELAY_S)).await;
+        let doc = match (api.repos.chats().await, api.repos.who().await) {
+            (Ok(chats), Ok(who)) => chats.conv_get(who, conv_id.clone(), None, true).await.ok().flatten(),
+            _ => None,
+        };
+        if doc.is_some_and(|doc| errors::still_due(&doc, &error)) {
+            let _ = crate::workflows::services::method(&api, "continue_interrupted", json!({"conv_id": conv_id, "mode": mode})).await;
+        }
+    });
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn turn_body(
+    api: &Api,
+    conv_id: &str,
+    run_id: &str,
+    mode: &str,
+    text: &str,
+    model: &dyn Model,
+    tools: &dyn Tools,
+    tool_defs: &[Value],
+    cancel: Cancel,
+    sink: Sink<'_>,
+    extras: TurnExtras,
+    stop: &mut (String, String),
 ) -> Result<(), String> {
     let err = |e: crate::store::Error| format!("{e:?}");
     let chats = api.repos.chats().await.map_err(err)?;
@@ -174,24 +278,62 @@ pub async fn run_chat_turn_with(
         (text.to_string(), stored)
     };
 
-    let root = fields.get("uefn_project_root").map(text_of).unwrap_or_default();
-    let inputs = PromptInputs { project_root: root.clone(), folder_project: root.is_empty(), ..PromptInputs::default() };
-    let system = assemble_system_prompt(&system_prompt_parts(&inputs, Platform::this()), &[], Platform::this());
+    let system = system_prompt(api, &conv, conv_id, mode, &fields, tools).await;
     let cfg = TurnConfig { provider: text_of(&conv["provider"]), model: text_of(&conv["model"]), fmt: None };
     let allowed = crate::tools::groups::honour_tool_groups(&conv, tool_defs);
     let input = TurnInput { user_text, user_attachments: stored, history, system, tools: select_tools(&allowed, mode == "plan"), resume: extras.resume, ..TurnInput::default() };
+
+    // The guards' inputs: the chat's role, and the checks this run passes (`gates::after`).
+    let toolsets: Option<Vec<String>> = conv["builtin_toolsets"].as_array().map(|ids| ids.iter().map(pystr).collect());
+    let delegator = guards::is_delegator(&guards::profile_details(&text_of(&conv["ducky_personality"]), &text_of(&conv["when_to_use"])), toolsets.as_deref());
+    let (app, scope) = (crate::app_data_dir(), (conv_id.to_string(), run_id.to_string()));
+    evidence::bind(&app, &scope).await;
 
     let bound = model.for_chat(&conv, conv_id);
     let model = bound.as_deref().unwrap_or(model);
     let (out, mut events) = mpsc::channel(64);
     let turn = run::run_turn(&cfg, input, model, tools, cancel, out);
     let save = async {
-        let mut tools_run = 0;
+        let mut watch = TurnGuards::default();
         while let Some(event) = events.recv().await {
+            // Pushes this event adds before its own: the guards' warnings, a call's usage.
+            let mut said: Vec<Value> = Vec::new();
             let row = match event.kind.as_str() {
-                "done" => event.assistant_message.clone(),
-                "error" if event.text == "Cancelled" => event.partial_message.clone(),
-                "error" => Some(crash_row(event.partial_message.as_ref(), if event.text.is_empty() { "LLM error" } else { &event.text }, tools_run)),
+                "done" => {
+                    *stop = ("done".into(), String::new());
+                    match &event.assistant_message {
+                        Some(msg) => {
+                            // ponytail: the compile counts as available, so a lone offline Verse scan is no proof.
+                            let has_evidence = evidence::has_evidence(&app, &scope, async { true }).await;
+                            let (msg, warnings) = watch.finish(msg, delegator, has_evidence, |_| None);
+                            said.extend(warnings.into_iter().map(|w| json!({"type": "delegation_warning", "text": w, "conv_id": conv_id})));
+                            Some(msg)
+                        }
+                        None => None,
+                    }
+                }
+                "error" if event.text == "Cancelled" => {
+                    *stop = ("cancelled".into(), String::new());
+                    event.partial_message.clone()
+                }
+                "error" => {
+                    let error = if event.text.is_empty() { "LLM error" } else { &event.text };
+                    *stop = ("error".into(), error.to_string());
+                    let auto = schedule_resume(api, conv_id, error, watch.tools_run, mode);
+                    Some(crash_row(event.partial_message.as_ref(), error, watch.tools_run, &watch.writes.written, auto))
+                }
+                "usage_step" => {
+                    let n = |k: &str| event.usage.get(k).and_then(Value::as_i64).unwrap_or(0);
+                    let call = usage::Call {
+                        input_tokens: n("input_tokens"), output_tokens: n("output_tokens"), step: event.step,
+                        cache_read_tokens: n("cache_read_tokens"), cache_write_tokens: n("cache_write_tokens"),
+                        provider: cfg.provider.clone(), model: cfg.model.clone(), cost_usd: None,
+                    };
+                    if let Some(report) = record_usage(api, conv_id, &call).await {
+                        said.push(usage::usage_event(conv_id, &report, call.input_tokens, call.output_tokens, event.step, &Value::Object(event.usage.clone())));
+                    }
+                    None
+                }
                 _ => None,
             };
             if let Some(Value::Object(mut row)) = row {
@@ -199,9 +341,17 @@ pub async fn run_chat_turn_with(
                 // A row that did not save still shows: the panel keeps the turn's pushes.
                 let _ = chats.upsert_run_message(who.clone(), conv_id.to_string(), run_id.to_string(), Value::Object(row), now(), None).await;
             }
+            for push in &said {
+                RUNS.note_activity(conv_id, run_id, push);
+                sink(&AgentEvent { kind: text_of(&push["type"]), text: text_of(&push["text"]), ..AgentEvent::default() }, Some(push));
+            }
             let file_edit = match (&event.kind[..], &event.tool) {
+                ("tool_start", Some(rec)) => {
+                    watch.tool_start(rec);
+                    None
+                }
                 ("tool_end", Some(rec)) => {
-                    tools_run += 1;
+                    watch.tool_end(rec);
                     tools.file_edit(&rec.name, &rec.arguments, &rec.result)
                 }
                 _ => None,
@@ -214,6 +364,7 @@ pub async fn run_chat_turn_with(
         }
     };
     tokio::join!(turn, save);
+    evidence::reset(&scope);
     Ok(())
 }
 
@@ -348,6 +499,14 @@ impl Tools for McpTools {
             mcp_result(&answer, started.elapsed().as_millis() as i64)
         })
     }
+
+    /// The server's `initialize` instructions, the prompt's MCP block.
+    fn instructions(&self) -> BoxFuture<'_, String> {
+        Box::pin(async move {
+            let answer = self.0.handle(json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})).await.unwrap_or_default();
+            text_of(&answer["result"]["instructions"])
+        })
+    }
 }
 
 /// No tool server: every call says so.
@@ -414,10 +573,13 @@ mod tests {
 
     #[test]
     fn rows_and_results() {
-        let row = crash_row(Some(&json!({"role": "assistant", "content": "half "})), "boom", 2);
-        assert_eq!(row["content"], "half\n\n**Interrupted** (boom) after 2 tool calls. Press Resume to continue.");
+        let none = BTreeSet::new();
+        let row = crash_row(Some(&json!({"role": "assistant", "content": "half "})), "boom", 2, &none, false);
+        assert_eq!(row["content"], "half\n\n**Interrupted** (boom) after 2 tool calls; no files written. Press Resume to continue.");
         assert_eq!((row["incomplete"].clone(), row["error"].clone()), (json!(true), json!("boom")));
-        assert_eq!(crash_row(None, "x", 0)["content"], "");
+        assert_eq!(crash_row(None, "x", 0, &none, false)["content"], "");
+        let written = BTreeSet::from(["a.verse".to_string()]);
+        assert_eq!(crash_row(None, "x", 1, &written, true)["content"], "**Interrupted** (x) after 1 tool call; files written: `a.verse`. Resuming in 60 s.");
         let ok = mcp_result(&json!({"result": {"content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}}), 3);
         assert_eq!((ok.ok, ok.data.as_str(), ok.duration_ms), (true, "a\nb", 3));
         assert!(!mcp_result(&json!({"result": {"isError": true, "content": [{"type": "text", "text": "bad"}]}}), 0).ok);
@@ -494,5 +656,115 @@ mod tests {
         assert_eq!(last_user_text(&chat).as_deref(), Some("build it"));
         assert_eq!(last_user_text(&[json!({"role": "user", "content": "only content"})]).as_deref(), Some("only content"));
         assert_eq!(last_user_text(&[json!({"role": "assistant"})]), None);
+    }
+
+    /// A store in a temp folder holding chat `id` on model "m".
+    async fn chat_api(id: &str) -> (Arc<Api>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ducky-turn-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let doc = json!({"id": id, "title": "t", "provider": "fake", "model": "m", "updated": 1.0});
+        super::super::chat_tools::save_doc(&api, doc.as_object().cloned().unwrap(), Some(Vec::new()), false).await.unwrap();
+        (api, dir)
+    }
+
+    /// One turn of `id` on `steps`; its pushes. `stopped`: the person pressed Stop first.
+    async fn pushes_of(api: &Api, id: &str, steps: Value, tools: &dyn Tools, stopped: bool) -> Vec<Value> {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let sink = |_: &AgentEvent, push: Option<&Value>| seen.lock().unwrap().extend(push.cloned());
+        let (stop, cancel) = Cancel::new();
+        if stopped {
+            let _ = stop.send(true);
+        }
+        let model = super::super::ScriptedModel::from_json(&steps);
+        run_chat_turn(api, id, &format!("run-{id}"), "agent", "go", &model, tools, &[], cancel, &sink).await.unwrap();
+        seen.into_inner().unwrap()
+    }
+
+    fn of_type<'a>(pushes: &'a [Value], kind: &str) -> Vec<&'a Value> {
+        pushes.iter().filter(|p| p["type"] == kind).collect()
+    }
+
+    async fn conv(api: &Api, id: &str) -> Value {
+        let (chats, who) = (api.repos.chats().await.unwrap(), api.repos.who().await.unwrap());
+        chats.conv_get(who, id.to_string(), None, true).await.unwrap().unwrap()
+    }
+
+    fn tool_step(name: &str) -> Value {
+        json!([{"kind": "tool_calls", "tool_calls": [{"id": "t1", "name": name, "arguments": {}}]}])
+    }
+
+    #[tokio::test]
+    async fn each_model_call_pushes_its_usage_and_keeps_its_tokens() {
+        let (api, dir) = chat_api("c-usage").await;
+        let steps = json!([[{"kind": "text_delta", "text": "hi"}, {"kind": "done", "usage": {"input_tokens": 7, "output_tokens": 2}}]]);
+        let pushes = pushes_of(&api, "c-usage", steps, &NoTools, false).await;
+        let usage = of_type(&pushes, "usage");
+        assert_eq!(usage.len(), 1, "{pushes:?}");
+        let kept = conv(&api, "c-usage").await["token_usage"].clone();
+        assert!(kept.to_string().contains('7'), "{kept}");
+        assert!(!kept.to_string().contains("account"), "no account data: {kept}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn every_turn_ends_with_agent_stopped() {
+        let (api, dir) = chat_api("c-stop").await;
+        let done = pushes_of(&api, "c-stop", json!([[{"kind": "done", "text": "ok"}]]), &NoTools, false).await;
+        assert_eq!(done.last().unwrap(), &json!({"type": "agent_stopped", "conv_id": "c-stop", "run_id": "run-c-stop", "reason": "done"}));
+        let stopped = pushes_of(&api, "c-stop", json!([[{"kind": "done", "text": "ok"}]]), &NoTools, true).await;
+        assert_eq!(stopped.last().unwrap()["reason"], "cancelled");
+        let failed = pushes_of(&api, "c-stop", json!([[{"kind": "error", "error": "boom"}]]), &NoTools, false).await;
+        assert_eq!((failed.last().unwrap()["reason"].clone(), failed.last().unwrap()["detail"].clone()), (json!("error"), json!("boom")));
+        assert_eq!(stopped_push("c", "r", "error", "")["detail"], "Agent errored before finishing its reply");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_hands_work_back_is_flagged() {
+        let (api, dir) = chat_api("c-guard").await;
+        let steps = json!([[{"kind": "text_delta", "text": "All verified and it compiles. Run the build to check it."}, {"kind": "done"}]]);
+        let pushes = pushes_of(&api, "c-guard", steps, &NoTools, false).await;
+        let warnings = of_type(&pushes, "delegation_warning");
+        assert!(warnings.len() >= 2, "verify + hand-off: {pushes:?}");
+        let rows = conv(&api, "c-guard").await["messages"].clone();
+        let reply = rows.as_array().unwrap().last().unwrap().clone();
+        assert!(reply["verify_warnings"].as_array().is_some_and(|w| w.len() >= 2), "{reply}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_hiccup_after_a_tool_resumes_by_itself_once() {
+        let (api, dir) = chat_api("c-resume").await;
+        let tools = super::super::ScriptedTools::default();
+        let steps = || json!([tool_step("ping"), [{"kind": "error", "error": "503 Service Unavailable"}]]);
+        pushes_of(&api, "c-resume", steps(), &tools, false).await;
+        let last = |doc: Value| doc["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or_default().to_string();
+        assert!(last(conv(&api, "c-resume").await).ends_with("after 1 tool call; no files written. Resuming in 60 s."));
+        pushes_of(&api, "c-resume", steps(), &tools, false).await;
+        assert!(last(conv(&api, "c-resume").await).ends_with("Press Resume to continue."), "once per chat per 10 min");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct Instructed;
+    impl Tools for Instructed {
+        fn execute<'a>(&'a self, _name: &'a str, _arguments: &'a Value, _cancel: Cancel) -> BoxFuture<'a, ToolResult> {
+            Box::pin(async { ToolResult::default() })
+        }
+        fn instructions(&self) -> BoxFuture<'_, String> {
+            Box::pin(async { "USE THE DUCKY TOOLS".to_string() })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_prompt_carries_the_tool_servers_instructions() {
+        let (api, dir) = chat_api("c-prompt").await;
+        let sink = |_: &AgentEvent, _: Option<&Value>| {};
+        let (_stop, cancel) = Cancel::new();
+        let model = super::super::ScriptedModel::from_json(&json!([[{"kind": "done", "text": "ok"}]]));
+        run_chat_turn(&api, "c-prompt", "r", "agent", "go", &model, &Instructed, &[], cancel, &sink).await.unwrap();
+        let system = model.requests.lock().unwrap()[0].system.clone();
+        assert!(system.contains("USE THE DUCKY TOOLS"), "{system}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -329,6 +329,22 @@ impl Meter {
     }
 }
 
+/// What a chat's turn builds its prompt from (`get_system_prompt_parts` with its `conv_id`):
+/// the meter's inputs (skills, memory, plan protocol), the chat's plan outline and the MCP
+/// server's instructions. None when the settings can't be read.
+///
+/// ponytail: the skill gate (`skill_gated`), the plugin and tool-index blocks and the local
+/// slim prompt are the meter's view only; they join once a turn reads the plugin manifests.
+pub(super) async fn turn_prompt_inputs(api: &Api, doc: &Map<String, Value>, conv_id: &str, mode: &str, mcp_instructions: String) -> Option<PromptInputs> {
+    let meter = Meter::load(api).await.ok()?;
+    let skill = meter.skills(api, doc).await;
+    let mut inputs = meter.inputs(api, doc, &skill, mode).await;
+    let plan = crate::agent::plans::team::load_plan_view(api, conv_id, &inputs.project_root).await.ok().flatten();
+    inputs.plan_block = plan.map(|plan| crate::agent::plans::ticks::prompt_block(&plan, 40)).unwrap_or_default();
+    inputs.mcp_instructions = mcp_instructions;
+    Some(inputs)
+}
+
 // ----------------------------------------------------------------------------- tools
 
 /// The tool floor the next call sends (`select_tools` of the chat's tool list), as schemas.

@@ -146,6 +146,11 @@ pub trait Tools: Send + Sync {
     fn count_tokens(&self, text: &str) -> i64 {
         format::rough_tokens(text)
     }
+
+    /// The tool server's own instructions, the prompt's MCP block (`mcp.instructions`).
+    fn instructions(&self) -> BoxFuture<'_, String> {
+        Box::pin(async { String::new() })
+    }
 }
 
 /// `runner.AgentEvent`.
