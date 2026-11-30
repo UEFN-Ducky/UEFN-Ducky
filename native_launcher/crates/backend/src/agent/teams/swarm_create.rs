@@ -412,7 +412,7 @@ fn flat_seats(nodes: &[Value], group: &str) -> Vec<Value> {
 }
 
 /// `card`: the `ui: swarm_builder` fields for a preview.
-fn card(status: &str, preview: &Value) -> Value {
+pub(crate) fn card(status: &str, preview: &Value) -> Value {
     let mut public = preview.clone();
     if let Some(p) = public.as_object_mut() {
         p.shift_remove("jobs");
@@ -1226,7 +1226,7 @@ pub fn suggest_swarm(plan: &Value) -> Option<Value> {
 /// `normalize_jobs`: the jobs with their route (kind, profile, suggested model) filled in.
 /// `picks` is Settings' `swarm_job_models` and `profiles` the available Duckies (None when
 /// they can't load); `lead_model` is what a job falls back to.
-fn normalize_jobs(jobs: &Value, picks: Option<&Value>, profiles: Option<&[Value]>, lead_model: &str) -> Vec<Value> {
+pub(crate) fn normalize_jobs(jobs: &Value, picks: Option<&Value>, profiles: Option<&[Value]>, lead_model: &str) -> Vec<Value> {
     let mut out = vec![];
     for raw in list(jobs).iter().filter(|j| j.is_object()) {
         let text = |k: &str| s(&raw[k]).trim().to_string();

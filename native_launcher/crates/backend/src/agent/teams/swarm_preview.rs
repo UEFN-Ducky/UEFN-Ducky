@@ -892,7 +892,7 @@ fn apply_card_edits(preview: &mut Value, edits: &[Map<String, Value>]) -> Result
 // --------------------------------------------------------------------------- the preview
 
 /// What the person answered: the agent count, the size limits and the detail level (1-4).
-pub(super) struct Answers<'a> {
+pub(crate) struct Answers<'a> {
     pub agents: &'a Value,
     pub max_agents: i64,
     pub per_group: i64,
@@ -903,7 +903,7 @@ pub(super) struct Answers<'a> {
 /// edit applied; Err names an edit that points at no seat, group or step.
 // ponytail: no PC seat cap (Python's `seat_queue.limit()` has no Rust twin): the peak is the
 // widest wave.
-pub(super) fn build_preview(goal: &str, jobs: &[Value], ask: &Answers, edits: &[Value], lead_model: &str) -> Result<Value, String> {
+pub(crate) fn build_preview(goal: &str, jobs: &[Value], ask: &Answers, edits: &[Value], lead_model: &str) -> Result<Value, String> {
     let edits: Vec<Map<String, Value>> = edits.iter().filter_map(|e| e.as_object().cloned()).collect();
     let agents = parse_agents(ask.agents);
     let jobs = fix_routes(jobs, lead_model);

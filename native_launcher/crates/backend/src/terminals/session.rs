@@ -106,6 +106,8 @@ pub fn wrap(shell: &str, command: &str, tag: &str, background: bool) -> String {
 #[derive(Default)]
 struct State {
     ring: Ring,
+    /// Characters kept since the start, the ring's dropped ones too: a reader's mark.
+    written: usize,
     busy: bool,
     alive: bool,
     exit_code: Option<i64>,
@@ -183,6 +185,7 @@ impl Session {
     fn keep(&self, text: &str) {
         let mut state = self.state();
         state.ring.keep(text);
+        state.written += text.chars().count();
         state.last_activity = now();
         let scan = format!("{}{text}", state.scan);
         if !state.ps_bg_tags.is_empty() {
@@ -231,6 +234,19 @@ impl Session {
 
     pub fn tail(&self, max_chars: usize) -> String {
         self.state().ring.tail(max_chars)
+    }
+
+    /// A streaming reader's next piece: the output after `mark` (from [`Session::output_since`]
+    /// before, 0 at first) and the new mark. What the ring already dropped is gone.
+    pub(crate) fn output_since(&self, mark: usize) -> (String, usize) {
+        let state = self.state();
+        let new = state.written.saturating_sub(mark).min(state.ring.chars());
+        (state.ring.tail(new), state.written)
+    }
+
+    /// Returns once more output was kept (or the shell ended); pair with `output_since`.
+    pub(crate) async fn changed(&self) {
+        self.changed.notified().await
     }
 
     pub fn run_tag(&self) -> String {
@@ -439,6 +455,20 @@ mod tests {
         // A process list that can't see the shell can't tell: never a reason to close.
         assert_eq!(background_alive_in(true, false, &before, &procs(&[]), 10), None);
         assert_eq!(BG_DONE.captures_iter("x __DUCKY_BGDONE_ab12__\r\n").map(|m| m[1].to_string()).collect::<Vec<_>>(), ["ab12"]);
+    }
+
+    #[tokio::test]
+    async fn a_reader_gets_each_piece_of_output_once() {
+        let (argv, label) = shell();
+        let session = Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap();
+        let (_, mark) = session.output_since(0);
+        session.note("one");
+        let (first, mark) = session.output_since(mark);
+        assert_eq!(first, "\r\none\r\n");
+        assert_eq!(session.output_since(mark), (String::new(), mark));
+        session.note("two");
+        assert_eq!(session.output_since(mark).0, "\r\ntwo\r\n");
+        session.kill();
     }
 
     fn shell() -> (Vec<String>, &'static str) {

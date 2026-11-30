@@ -26,6 +26,7 @@ pub mod files;
 pub mod live;
 pub mod mcp;
 pub mod notify;
+pub mod panel_misc;
 pub mod panel_rest;
 pub mod plugins;
 pub mod sandbox;
@@ -126,7 +127,7 @@ fn routes(api: Arc<api::Api>) -> Router {
         // Each area's own test routes.
         // `mcp::routes` holds `/mcp` itself and the tests' MCP probes.
         mcp = mcp::routes(Arc::clone(&api));
-        let areas: [fn(Arc<api::Api>) -> Router; 19] = [
+        let areas: [fn(Arc<api::Api>) -> Router; 20] = [
             files::routes,
             search::routes,
             skills::routes,
@@ -142,6 +143,7 @@ fn routes(api: Arc<api::Api>) -> Router {
             voice::routes,
             plugins::routes,
             panel_rest::routes,
+            panel_misc::routes,
             team_sync::routes,
             live::routes,
             sources::routes,
@@ -310,6 +312,11 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     // senders would send every row twice); the launcher names this one then.
     std::sync::LazyLock::force(&api::update::STARTED);
     let usage = std::env::var("DUCKY_USAGE_SENDER").is_ok_and(|who| who == "rust").then(|| tokio::spawn(api::usage::run(Arc::clone(&api))));
+    // ponytail: the same for the UEFN watch (it revives a crashed UEFN; two watches would
+    // each revive it): Rust's runs once the launcher names it.
+    if std::env::var("DUCKY_UEFN_WATCH").is_ok_and(|who| who == "rust") {
+        panel_misc::uefn_watch::start(Arc::clone(&api));
+    }
     let served = axum::serve(listener, routes(api)).with_graceful_shutdown(stop).await;
     perf.abort();
     if let Some(usage) = usage {
