@@ -77,6 +77,43 @@ def test_setup_progress_is_saved_the_same(rust_store, python, state, step):
     assert PanelSettings.load().first_run_setup == after_both
 
 
+def _after() -> tuple[str, bool]:
+    from frontend.settings import PanelSettings
+
+    settings = PanelSettings.load()
+    return settings.first_run_setup, bool(settings.welcome_ducky_offered)
+
+
+@pytest.mark.parametrize("offered", [False, True], ids=["new", "offered"])
+@pytest.mark.parametrize("state", ["", "open", "open:ai", "tour:1:c", "done"])
+def test_finish_setup_closes_the_same(rust_store, state, offered):
+    from frontend import starter_llm_gateways as starter
+
+    _set_state(state, welcome_ducky_offered=offered)
+    theirs = starter.finish_setup()
+    after_python = _after()
+    _set_state(state, welcome_ducky_offered=offered)
+    assert _probe(rust_store, "finish_setup") == {"ok": True, "make_welcome": theirs}
+    assert _after() == after_python
+
+
+def test_first_run_tour_starts_the_same(rust_store):
+    from frontend import starter_llm_gateways as starter
+
+    _set_state("done")
+    starter.start_first_run_tour("chat-1")
+    after_python = _after()
+    _set_state("done")
+    assert _probe(rust_store, "start_first_run_tour", chat_id="chat-1") == {"ok": True}
+    assert _after() == after_python == ("tour:0:chat-1", False)
+
+
+def test_welcome_ducky_says_the_same(rust_store):
+    from frontend import starter_llm_gateways as starter
+
+    assert _probe(rust_store, "welcome_ducky") == {"title": starter.WELCOME_DUCKY_TITLE, "text": starter.WELCOME_DUCKY_TEXT, "tours": list(starter.WELCOME_DUCKY_TOURS)}
+
+
 def test_remote_snapshot_reads_the_same(rust_store, python):
     from frontend.remote_snapshot import remote_snapshot
 

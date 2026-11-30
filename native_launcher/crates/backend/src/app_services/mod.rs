@@ -123,6 +123,15 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
             let dir = std::path::PathBuf::from(field("dir"));
             json!({"fresh": ship_newest::stamp_fresh(&dir, &field("version"), &field("exe"), number("at"))})
         }
+        "finish_setup" => match starter::finish_setup(api).await {
+            Ok(made) => json!({"ok": true, "make_welcome": made}),
+            Err(error) => json!({"ok": false, "error": error}),
+        },
+        "start_first_run_tour" => match starter::start_first_run_tour(api, &field("chat_id")).await {
+            Ok(()) => json!({"ok": true}),
+            Err(error) => json!({"ok": false, "error": error}),
+        },
+        "welcome_ducky" => json!({"title": starter::WELCOME_DUCKY_TITLE, "text": starter::WELCOME_DUCKY_TEXT, "tours": starter::WELCOME_DUCKY_TOURS}),
         "ship" => ship_newest::ship(api, truthy(&body["force_skills"]), truthy(&body["skip_if_recent"])).await.into(),
         "ship_skip_reason" => ship_newest::skip_reason().into(),
         _ => json!({"ok": false, "error": format!("unknown probe {what}")}),

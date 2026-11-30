@@ -45,6 +45,12 @@ const BUNDLE: [(&str, &str); 19] = [
 const SETUP_STEPS: [&str; 5] = ["welcome", "plugins", "ai", "defaults", "rating"];
 const GATEWAY_KEYS: [&str; 4] = ["llm.providers", "llm_providers", "llm.coding_agents", "llm_coding_agents"];
 
+/// The welcome ducky the finished setup opens (`WELCOME_DUCKY_*`): its first message, typed
+/// out with no model call, offers these app tours as buttons.
+pub(crate) const WELCOME_DUCKY_TITLE: &str = "Welcome to Ducky";
+pub(crate) const WELCOME_DUCKY_TOURS: [&str; 5] = ["chat.composer", "app.shell", "workflows.intro", "workflows.first_build", "settings.duckies"];
+pub(crate) const WELCOME_DUCKY_TEXT: &str = "## Hi, I'm Ducky!\n\nYou're all set. I'm your first ducky: ask me about your island, Verse, or anything in UEFN.\n\nWant a quick walkthrough? Pick one below, now or any time.";
+
 /// `_STATE`: one read-change-save of `first_run_setup` at a time.
 static STATE: Mutex<()> = Mutex::const_new(());
 
@@ -85,9 +91,34 @@ pub fn bundle(root: &Path) -> Vec<Value> {
     BUNDLE.iter().map(|(slug, label)| json!({"slug": slug, "label": label, "group": group(slug), "installed": installed(slug)})).collect()
 }
 
-async fn save(api: &Api, key: &str, value: Value) -> Result<(), String> {
+async fn save_all(api: &Api, fields: Fields) -> Result<(), String> {
     let settings = api.repos.settings().await.map_err(|e| e.0)?;
-    settings.save_fields(Fields::from_iter([(key.to_string(), value)]), Fields::new(), None).await.map(drop).map_err(|e| e.0)
+    settings.save_fields(fields, Fields::new(), None).await.map(drop).map_err(|e| e.0)
+}
+
+async fn save(api: &Api, key: &str, value: Value) -> Result<(), String> {
+    save_all(api, Fields::from_iter([(key.to_string(), value)])).await
+}
+
+/// `finish_setup`: the first-run setup closed for good. True once, when it was open and the
+/// welcome ducky is still to make: the caller makes it, then [`start_first_run_tour`].
+pub(crate) async fn finish_setup(api: &Api) -> Result<bool, String> {
+    let _held = STATE.lock().await;
+    let settings = load(api).await?;
+    let make_welcome = pystr(settings.get("first_run_setup")).starts_with("open") && !truthy(settings.get("welcome_ducky_offered"));
+    let mut fields = Fields::from_iter([("first_run_setup".to_string(), json!("done"))]);
+    if make_welcome {
+        fields.insert("welcome_ducky_offered".into(), json!(true));
+    }
+    save_all(api, fields).await?;
+    Ok(make_welcome)
+}
+
+/// `start_first_run_tour`: the welcome ducky `chat_id` is made; its tour is what a restart
+/// resumes until the tour ends.
+pub(crate) async fn start_first_run_tour(api: &Api, chat_id: &str) -> Result<(), String> {
+    let _held = STATE.lock().await;
+    save(api, "first_run_setup", json!(format!("tour:0:{chat_id}"))).await
 }
 
 /// `_setup_open_state`: "" never needed, "open" / "open:<step>", "tour:<n>:<chat>", "done".
