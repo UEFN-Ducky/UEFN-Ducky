@@ -914,7 +914,7 @@ def ai_plugin_data_scope(plugin_id: str, scope: str = "") -> dict[str, Any]:
     """Before a switch: the plugin's scope summary (no ``scope``), or the copy to switch to
     and its label for the Yes/No card (``{ok, scope_id, label}``). The Rust tool asks, then
     calls :func:`plugin_scope_set`."""
-    from backend.tools.panel.panel_plugin_data import _team_summary
+    from backend.tools.panel.panel_plugin_data import team_summary
     from backend.uefn_plugins import scopes
     from backend.uefn_plugins.spaces import provider
 
@@ -924,7 +924,7 @@ def ai_plugin_data_scope(plugin_id: str, scope: str = "") -> dict[str, Any]:
     want = str(scope or "").strip()
     if not want:
         try:
-            return {"ok": True, **_team_summary(pid)}
+            return {"ok": True, **team_summary(pid)}
         except Exception as exc:  # noqa: BLE001 — the scope alone still answers
             return {"ok": True, "scope": scopes.scope_view(scopes.active_scope(pid)), "note": f"status unavailable: {exc}"}
     scope_id = scopes.PERSONAL if want.lower() in ("local", "personal") else want
@@ -936,11 +936,11 @@ def ai_plugin_data_scope(plugin_id: str, scope: str = "") -> dict[str, Any]:
 
 def ai_plugin_team_status(plugin_id: str) -> dict[str, Any]:
     """``ducky_team_status``'s answer for a valid id (the Rust tool checks it first)."""
-    from backend.tools.panel.panel_plugin_data import _team_summary
+    from backend.tools.panel.panel_plugin_data import team_summary
 
     pid = str(plugin_id or "").strip()
     try:
-        return {"ok": True, "plugin": pid, **_team_summary(pid)}
+        return {"ok": True, "plugin": pid, **team_summary(pid)}
     except Exception as exc:  # noqa: BLE001 — the tool answers with it
         return {"ok": False, "error": str(exc)}
 

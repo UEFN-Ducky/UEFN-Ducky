@@ -163,7 +163,10 @@ def test_team_units_answer_as_the_python_tools(monkeypatch):
     rust = (BACKEND / "plugins/panel_methods.rs").read_text(encoding="utf-8")
     assert {"ai_plugin_team_status", "ai_plugin_team_lock"} <= set(re.findall(r'"(ai_plugin_\w+)"', rust)) <= set(panel_methods.METHODS)
     assert '"action must be acquire or release"' in rust and '"invalid plugin id: {}"' in rust
-    monkeypatch.setattr(panel_plugin_data, "_team_summary", lambda pid: {"scope": {"kind": "personal"}, "state": "ok"})
+    fake = lambda pid: {"scope": {"kind": "personal"}, "state": "ok"}  # noqa: E731
+    # The sidecar calls the public name, the app tool the private one: the same fake for both.
+    monkeypatch.setattr(panel_plugin_data, "team_summary", fake)
+    monkeypatch.setattr(panel_plugin_data, "_team_summary", fake)
     assert panel_methods.ai_plugin_team_status(" notes ") == {"ok": True, "plugin": "notes", "scope": {"kind": "personal"}, "state": "ok"}
     assert json.loads(panel_plugin_data.ducky_team_status("notes")) == panel_methods.ai_plugin_team_status("notes")
 

@@ -280,7 +280,7 @@ def has_panels(manifest: dict[str, Any]) -> bool:
 
 def check_ui(root: Path, manifest: dict[str, Any]) -> list[str]:
     """Color literals, unknown ``var(--x)``, and a focus style when there are panels."""
-    from backend.uefn_plugins.appearance_vars import NAMES
+    from backend.uefn_plugins.plugin_host.appearance_vars import NAMES
 
     scan = _Scan()
     for rel, path in ui_files(root, manifest):

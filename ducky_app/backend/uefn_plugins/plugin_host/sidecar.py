@@ -101,7 +101,7 @@ def _status(_req: dict[str, Any]) -> dict[str, bool]:
 
 def _account_changed(req: dict[str, Any]) -> dict[str, bool]:
     """What the app process's login funnel told the plugins (``_note_login_change``)."""
-    from frontend.duckyos_account import _tell_account_listeners
+    from frontend.duckyos_account import tell_account_listeners
 
     before, after = str(req.get("before") or ""), str(req.get("after") or "")
     try:
@@ -110,7 +110,7 @@ def _account_changed(req: dict[str, Any]) -> dict[str, bool]:
         forget_claims()
     except Exception:  # noqa: BLE001 — the listeners still hear it
         pass
-    _tell_account_listeners(before, after)
+    tell_account_listeners(before, after)
     if before != after:
         try:
             from backend.uefn_plugins.scopes import account_id_for

@@ -69,7 +69,7 @@ def test_the_complete_op_answers_a_plugin_with_its_gateway(monkeypatch) -> None:
 def test_a_workflow_complete_with_no_prompt_says_so(monkeypatch) -> None:
     from backend.automations import runner
 
-    monkeypatch.setattr(runner, "_model_choice", lambda cfg: ("openai", "gpt-test"))
+    monkeypatch.setattr(runner, "model_choice", lambda cfg: ("openai", "gpt-test"))
     out = llm.complete({"usage_agent": "workflow", "prompt": "  ", "attachments": [{"name": "a.png", "data_base64": ""}]})
     assert out == {"ok": False, "error": "prompt required", "provider": "openai", "model": "gpt-test"}
 

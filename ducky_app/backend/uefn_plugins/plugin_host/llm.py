@@ -28,12 +28,12 @@ def _plugin_complete(plugin_id: str, model: str, system: str, user: str) -> dict
 
 
 def _workflow_complete(model: str, system: str, prompt: str, attachments: list[dict[str, Any]]) -> dict[str, Any]:
-    """A workflow model step: the node's pick (``runner._model_choice``) and
+    """A workflow model step: the node's pick (``runner.model_choice``) and
     ``llm_complete.complete_prompt``, with the pictures already read and scaled by Rust."""
     from backend.automations import llm_complete
-    from backend.automations.runner import _model_choice
+    from backend.automations.runner import model_choice
 
-    provider, model_id = _model_choice({"model": model})
+    provider, model_id = model_choice({"model": model})
     if not attachments:
         out = llm_complete.complete_prompt(provider, prompt, model_id, system=system)
         return {**out, "provider": provider, "model": model_id}
