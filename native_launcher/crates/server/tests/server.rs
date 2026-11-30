@@ -85,7 +85,8 @@ fn routing_rules() {
     let call = |method: &str, host: &str| parse_head(format!("POST /__panel_api/{method} HTTP/1.1\r\nhost: {host}\r\n\r\n").as_bytes()).unwrap();
     for host in ["127.0.0.1:4199", "LocalHost", "[::1]:4199"] {
         assert!(goes_to_rust(&call("get_appearance", host)), "{host}");
-        assert!(!goes_to_rust(&call("get_appearance_x", host)) && !goes_to_rust(&call("send_message", host)), "{host}");
+        assert!(!goes_to_rust(&call("get_appearance_x", host)), "{host}");
+        assert!(goes_to_rust(&call("send_message", host)), "a person's turn runs in Rust by default: {host}");
     }
     for host in ["pc.uefnducky.org", "192.168.1.20:4199", "127.0.0.1.evil.org", ""] {
         assert!(!goes_to_rust(&call("get_appearance", host)), "{host}");

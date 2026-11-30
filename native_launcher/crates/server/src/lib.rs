@@ -102,9 +102,8 @@ pub const RUST_PATHS: &[&str] = &[
 ];
 
 /// A person's turns: send, Stop, steer, held messages, Continue, resend, restart from here.
-/// They go to Rust together and only where `DUCKY_AGENT_RUNNER=rust` names Rust the runner
-/// ([`rust_runs_chats`]); split, a Stop or a steer sent to one backend misses the turn the
-/// other runs.
+/// They go to Rust together, unless `DUCKY_AGENT_RUNNER=python` ([`rust_runs_chats`]); split,
+/// a Stop or a steer sent to one backend misses the turn the other runs.
 pub const TURN_PATHS: &[&str] = &[
     "/__panel_api/send_message",
     "/__panel_api/cancel_agent",
@@ -118,13 +117,17 @@ pub const TURN_PATHS: &[&str] = &[
     "/__panel_api/rewind_to_message",
 ];
 
-/// The launcher names the Rust backend the one that runs a person's turns (the backend
-/// reads the same variable). Read once.
-// ponytail: an env switch like DUCKY_UPDATER; it becomes the default once Rust's turns reach
-// the chat's gateway (agent/turn/chat.rs GatewayModel).
+/// The Rust backend runs a person's turns unless `DUCKY_AGENT_RUNNER=python` (the backend
+/// reads the same variable; its `agent_runner` setting hands a turn on to Python from
+/// there). Read once.
 pub fn rust_runs_chats() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DUCKY_AGENT_RUNNER").is_ok_and(|who| who == "rust"))
+    *ON.get_or_init(|| turns_on(std::env::var("DUCKY_AGENT_RUNNER").ok().as_deref()))
+}
+
+/// [`rust_runs_chats`] for this `DUCKY_AGENT_RUNNER`.
+fn turns_on(env: Option<&str>) -> bool {
+    !env.is_some_and(|who| who.trim().eq_ignore_ascii_case("python"))
 }
 
 /// `path` is one of [`TURN_PATHS`] and Rust runs the turns (`on`).
@@ -813,6 +816,13 @@ mod tests {
         assert!(turn_routed(true, "/__panel_api/send_message") && turn_routed(true, "/__panel_api/cancel_agent"));
         assert!(!turn_routed(false, "/__panel_api/send_message"));
         assert!(!turn_routed(true, "/__panel_api/list_changesets") && is_rust("/__panel_api/list_changesets"));
+    }
+
+    #[test]
+    fn a_turn_goes_to_rust_without_the_env_var() {
+        assert!(turn_routed(turns_on(None), "/__panel_api/send_message"));
+        assert!(turn_routed(turns_on(Some("rust")), "/__panel_api/steer_message"));
+        assert!(!turn_routed(turns_on(Some(" Python")), "/__panel_api/send_message"), "the escape hatch");
     }
 
     #[test]

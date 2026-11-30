@@ -220,7 +220,7 @@ pub fn run_request(conv_id: &str, text: &str, mode: &str, parent: &str) -> Value
     })
 }
 
-/// The chat's own runner, for [`start_message`]. With the setting `agent_runner` at "rust"
+/// The chat's own runner, for [`start_message`]. Unless the runner switch says "python"
 /// the turn runs here ([`super::chat::live_turn`]) and a Stop is this run's cancel. Else the
 /// panel's send (`/__panel_run`) runs the first message on the chat's saved profile, provider
 /// and model, this run lasts as long as that turn, and a Stop stops it (`cancel_agent`).

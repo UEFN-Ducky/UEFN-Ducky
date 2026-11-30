@@ -200,7 +200,7 @@ const RPC_ACK: Duration = Duration::from_millis(2500);
 /// `/__panel_rpc` methods the launcher keeps on the Python backend (`server::PYTHON_RPC`):
 /// the held messages, the workflow runs and the agent runs live there, and a desktop
 /// spotlight is drawn by its Tk window. The `steer_*` calls are Python's runner's own: they
-/// go when that runner does (with `DUCKY_AGENT_RUNNER=rust` nothing calls them).
+/// go when that runner does (only a turn handed on to Python's runner calls them).
 const PYTHON_RPC: [&str; 6] = ["steer_take", "steer_ack", "steer_pending", "workflow_start", "agent_runs", "window_show"];
 
 /// `panel_httpd.host_is_local`: only a caller on this PC reaches the broker.

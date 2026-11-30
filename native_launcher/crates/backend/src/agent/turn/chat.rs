@@ -1,4 +1,4 @@
-//! A chat's turn on the Rust runner, when the setting `agent_runner` says "rust": what the
+//! A chat's turn on the Rust runner (the default; `agent_runner` "python" opts out): what the
 //! panel's send does (`agent_turns/routing.run_message`, then `run._run_agent_loop`). The
 //! person's message and the turn's reply are rows of the chats store, each event is pushed
 //! as `run.py` pushes it, and a Stop is the run's own [`Cancel`].
@@ -44,16 +44,27 @@ fn text_of(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_string()
 }
 
-/// The one switch: "rust" runs chats here, anything else (default "python") in Python's runner.
-/// `DUCKY_AGENT_RUNNER=rust` is that switch too: the launcher then sends the person's turns,
-/// Stops and steers here (`server::TURN_PATHS`), so they must run here.
+/// The one switch: chats run here unless `DUCKY_AGENT_RUNNER=python` or the setting
+/// `agent_runner` "python" sends them to Python's runner (the escape hatch). The launcher
+/// sends the person's turns, Stops and steers here (`server::TURN_PATHS`) either way; a
+/// turn for Python's runner is handed on from here (`agents::chat_turn`).
 pub async fn rust_runs_chats(api: &Api) -> bool {
-    if std::env::var("DUCKY_AGENT_RUNNER").is_ok_and(|who| who == "rust") {
-        return true;
+    let env = std::env::var("DUCKY_AGENT_RUNNER").ok();
+    let setting = match api.repos.settings().await {
+        Ok(settings) => settings.load_fields().await.ok().and_then(|f| f.get(RUNNER_SETTING).map(pystr)).unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    runs_rust(env.as_deref(), &setting)
+}
+
+/// `DUCKY_AGENT_RUNNER` names the runner first, then the setting; Rust unless one says "python".
+fn runs_rust(env: Option<&str>, setting: &str) -> bool {
+    let python = |who: &str| who.trim().eq_ignore_ascii_case("python");
+    match env.map(str::trim).filter(|who| !who.is_empty()) {
+        Some(who) if python(who) => false,
+        Some(who) if who.eq_ignore_ascii_case("rust") => true,
+        _ => !python(setting),
     }
-    let Ok(settings) = api.repos.settings().await else { return false };
-    let Ok(fields) = settings.load_fields().await else { return false };
-    fields.get(RUNNER_SETTING).is_some_and(|v| pystr(v).trim().eq_ignore_ascii_case("rust"))
 }
 
 fn error_event(message: &str) -> StreamEvent {
@@ -904,6 +915,15 @@ mod tests {
         assert_eq!(got["status"], "error", "{got}");
         assert_eq!((changeset_status("done"), changeset_status("stopped"), changeset_status("timeout")), ("done", "cancelled", "error"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rust_runs_chats_unless_python_is_asked_for() {
+        assert!(runs_rust(None, ""), "the default");
+        assert!(!runs_rust(Some("python"), "") && !runs_rust(Some(" Python "), "rust"), "env=python");
+        assert!(!runs_rust(None, "python") && !runs_rust(Some(""), " PYTHON"), "setting=python");
+        assert!(runs_rust(Some("rust"), "python"), "env=rust wins over the setting");
+        assert!(runs_rust(None, "rust") && runs_rust(Some("other"), ""));
     }
 
     #[test]
