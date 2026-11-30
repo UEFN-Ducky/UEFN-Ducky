@@ -149,7 +149,6 @@ async fn require_gameplay() -> Result<(), String> {
 /// `_focus`: restore only a minimized client (SW_RESTORE on a fullscreen one resizes its
 /// swapchain), then foreground.
 async fn focus(hwnd: isize) -> Result<(), String> {
-    sys::restore_if_minimized(hwnd);
     if sys::foreground() != hwnd {
         sys::set_foreground(hwnd);
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -278,115 +277,28 @@ pub async fn client_move(key: &str, seconds: f64, conv_id: String) -> Answer {
 
 // ------------------------------------------------------------------ Win32
 
-/// ponytail: user32 bound here because `tools_window::win` (which has these calls) is a
-/// private module outside this lane; swap to it once it is `pub` and has a scan-code key.
 #[cfg(windows)]
-#[allow(non_snake_case)]
 mod sys {
-    type Hwnd = isize;
-    type EnumProc = unsafe extern "system" fn(Hwnd, isize) -> i32;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct KeyInput {
-        vk: u16,
-        scan: u16,
-        flags: u32,
-        time: u32,
-        extra: usize,
-    }
-
-    /// INPUT's union is MOUSEINPUT-sized (32 bytes on 64-bit).
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    union InputUnion {
-        ki: KeyInput,
-        _mouse: [u64; 4],
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Input {
-        kind: u32,
-        u: InputUnion,
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    const _: () = assert!(std::mem::size_of::<Input>() == 40);
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn EnumWindows(each: EnumProc, param: isize) -> i32;
-        fn IsWindowVisible(hwnd: Hwnd) -> i32;
-        fn IsIconic(hwnd: Hwnd) -> i32;
-        fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
-        fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
-        fn GetForegroundWindow() -> Hwnd;
-        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
-        fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
-        fn MapVirtualKeyW(code: u32, map: u32) -> u32;
-        fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
-    }
-
-    unsafe extern "system" fn collect(hwnd: Hwnd, found: isize) -> i32 {
-        // SAFETY: `found` is the `&mut Vec` `clients` passed, alive for the enumeration.
-        unsafe { (*(found as *mut Vec<Hwnd>)).push(hwnd) };
-        1
-    }
-
-    fn title(hwnd: Hwnd) -> String {
-        // SAFETY: a buffer of n + 1 u16s for a title of n.
-        unsafe {
-            let n = GetWindowTextLengthW(hwnd);
-            if n <= 0 {
-                return String::new();
-            }
-            let mut buf = vec![0u16; n as usize + 1];
-            let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), n + 1).max(0) as usize;
-            String::from_utf16_lossy(&buf[..got.min(n as usize)])
-        }
-    }
+    use crate::tools_window::win;
 
     /// Visible windows titled "Fortnite".
-    pub fn clients() -> Result<Vec<(Hwnd, String)>, String> {
-        let mut all: Vec<Hwnd> = Vec::new();
-        // SAFETY: EnumWindows calls `collect` synchronously, before it returns.
-        unsafe { EnumWindows(collect, &mut all as *mut Vec<Hwnd> as isize) };
-        // SAFETY: a plain query.
-        let shown = all.into_iter().filter(|h| unsafe { IsWindowVisible(*h) } != 0);
-        Ok(shown.map(|h| (h, title(h))).filter(|(_, t)| t.trim().to_lowercase() == "fortnite").collect())
+    pub fn clients() -> Result<Vec<(isize, String)>, String> {
+        let shown = win::top_windows().into_iter().filter(|h| win::visible(*h));
+        Ok(shown.map(|h| (h, win::text(h))).filter(|(_, t)| t.trim().to_lowercase() == "fortnite").collect())
     }
 
-    pub fn foreground() -> Hwnd {
-        // SAFETY: a plain query.
-        unsafe { GetForegroundWindow() }
+    pub fn foreground() -> isize {
+        win::foreground()
     }
 
-    pub fn set_foreground(hwnd: Hwnd) {
-        // SAFETY: a plain call on a window handle.
-        unsafe { SetForegroundWindow(hwnd) };
+    /// Foreground, restoring the window only when it is minimized (a shown window with no
+    /// box is minimized).
+    pub fn set_foreground(hwnd: isize) {
+        win::force_foreground(hwnd, win::visible(hwnd) && win::window_box(hwnd).is_none());
     }
 
-    pub fn restore_if_minimized(hwnd: Hwnd) {
-        // SAFETY: plain calls on a window handle.
-        unsafe {
-            if IsIconic(hwnd) != 0 {
-                ShowWindow(hwnd, 9); // SW_RESTORE
-            }
-        }
-    }
-
-    /// One key down or up by its scan code (games read scan codes, not virtual keys).
     pub fn send_scan_key(vk: u8, up: bool) -> Result<(), String> {
-        const KEYEVENTF_SCANCODE: u32 = 8;
-        const KEYEVENTF_KEYUP: u32 = 2;
-        // SAFETY: a plain query.
-        let scan = unsafe { MapVirtualKeyW(u32::from(vk), 0) } as u16;
-        let flags = KEYEVENTF_SCANCODE | if up { KEYEVENTF_KEYUP } else { 0 };
-        let input = Input { kind: 1, u: InputUnion { ki: KeyInput { vk: 0, scan, flags, time: 0, extra: 0 } } };
-        // SAFETY: one live INPUT of the size passed.
-        let sent = unsafe { SendInput(1, &input, std::mem::size_of::<Input>() as i32) };
-        if sent == 1 { Ok(()) } else { Err("Windows rejected the keyboard input".into()) }
+        win::send_key_scancode(vk, up)
     }
 }
 
@@ -399,7 +311,6 @@ mod sys {
         0
     }
     pub fn set_foreground(_hwnd: isize) {}
-    pub fn restore_if_minimized(_hwnd: isize) {}
     pub fn send_scan_key(_vk: u8, _up: bool) -> Result<(), String> {
         Err("Windows is required".into())
     }
