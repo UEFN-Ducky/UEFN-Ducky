@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::process::Stdio;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -138,6 +138,8 @@ pub struct Session {
     changed: Notify,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
+    /// Its tab's WebSocket (`panel_misc::ws::Bridge`), once the bridge listens.
+    ws_url: OnceLock<String>,
 }
 
 impl Session {
@@ -170,6 +172,7 @@ impl Session {
             changed: Notify::new(),
             stdin: tokio::sync::Mutex::new(child.stdin.take()),
             stop: Mutex::new(Some(stop)),
+            ws_url: OnceLock::new(),
         });
         if let Some(out) = child.stdout.take() {
             tokio::spawn(read(Arc::clone(&session), out));
@@ -295,10 +298,20 @@ impl Session {
         }
     }
 
+    /// The tab's WebSocket URL; "" before its bridge listens.
+    pub fn ws_url(&self) -> String {
+        self.ws_url.get().cloned().unwrap_or_default()
+    }
+
+    /// Set once, by the manager, when the session's bridge listens.
+    pub(crate) fn set_ws_url(&self, url: String) {
+        let _ = self.ws_url.set(url);
+    }
+
     pub fn to_dict(&self) -> Value {
         let state = self.state();
         json!({
-            "session_id": self.id, "shell": self.shell, "cwd": self.cwd, "title": self.title, "ws_url": "",
+            "session_id": self.id, "shell": self.shell, "cwd": self.cwd, "title": self.title, "ws_url": self.ws_url(),
             "busy": state.busy, "alive": state.alive, "exit_code": state.exit_code, "hidden": self.hidden, "owner": self.owner,
         })
     }

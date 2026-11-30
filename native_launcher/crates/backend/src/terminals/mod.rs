@@ -92,7 +92,16 @@ pub async fn terminal_busy_many(_api: Arc<Api>, args: Fields) -> Result<Value, S
     Ok(MANAGER.busy_many(&ids).await)
 }
 
+/// `set_visible_terminals`: the terminals a window shows now (`ids`, window `viewer_id`).
+pub async fn set_visible_terminals(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let ids: Vec<String> = args.get("ids").and_then(Value::as_array).into_iter().flatten().filter(|id| crate::store::pyjson::truthy(id)).map(crate::store::pyjson::pystr).collect();
+    MANAGER.set_visible_terminals(&ids, &text(&args, "viewer_id")).await;
+    Ok(json!(true))
+}
+
 /// ponytail: no pty to resize yet (`Needs: portable-pty`); the answer is Python's.
+/// Python's sessions run on a ConPTY (pywinpty) and resize it; these run on pipes, so the
+/// bridge's `resize` frame is read and dropped too.
 pub async fn terminal_resize(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
     Ok(match MANAGER.get(text(&args, "session_id").trim()) {
         Some(_) => json!({"ok": true}),
@@ -167,6 +176,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         terminal_approve_command,
         terminal_reject_command,
         terminal_read_output,
+        set_visible_terminals,
     }
 }
 

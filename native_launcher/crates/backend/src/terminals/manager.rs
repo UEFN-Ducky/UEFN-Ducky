@@ -4,7 +4,7 @@
 //! One manager per backend, as Python's `get_terminal_manager()`. Locks are std mutexes
 //! held for a lookup only, never across an await.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use super::session::{hex_id, now, Session};
 use super::{approval, commit_guard, path_env, run_durations, shells};
 use crate::api::Api;
+use crate::panel_misc::ws::Bridge;
 
 /// Terminals one chat may keep open.
 const MAX_CHAT_SHELLS: usize = 6;
@@ -65,6 +66,8 @@ struct Entry {
     reuse_key: Option<(String, String, String)>,
     /// A workflow run holds it: closed like an agent's once let go.
     run_owned: bool,
+    /// Its tab's WebSocket; dropped (and so stopped) with the entry.
+    bridge: Option<Arc<Bridge>>,
 }
 
 #[derive(Default)]
@@ -73,6 +76,21 @@ pub struct Manager {
     pending: Mutex<Vec<Arc<Pending>>>,
     held: Mutex<HashSet<String>>,
     reaping: Mutex<bool>,
+    /// The terminals each window shows (`set_visible_terminals`), by window id.
+    visible: Mutex<HashMap<String, HashSet<String>>>,
+}
+
+/// `_is_shown`: until a window reports what it shows, every terminal is shown.
+fn is_shown(visible: &HashMap<String, HashSet<String>>, session_id: &str) -> bool {
+    visible.is_empty() || visible.values().any(|shown| shown.contains(session_id))
+}
+
+/// The session's tab bridge (`TerminalBridge`), listening, its URL on the session.
+/// None when no loopback port could be had: the tab then gets no live output.
+async fn bridged(session: &Arc<Session>, shown: bool) -> Option<Arc<Bridge>> {
+    let bridge = Bridge::start(Arc::clone(session), shown).await.ok()?;
+    session.set_ws_url(bridge.ws_url());
+    Some(Arc::new(bridge))
 }
 
 fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -125,7 +143,7 @@ impl Manager {
     fn emit_open(api: &Api, session: &Session, conv_id: &str, activate: bool) {
         publish(api, json!({
             "type": "terminal_open", "session_id": session.id, "shell": session.shell, "title": session.title, "cwd": session.cwd,
-            "ws_url": "", "conv_id": conv_id, "owner": session.owner, "activate": activate,
+            "ws_url": session.ws_url(), "conv_id": conv_id, "owner": session.owner, "activate": activate,
         }));
     }
 
@@ -193,7 +211,9 @@ impl Manager {
             }
             Err(error) => return json!({"ok": false, "error": error}),
         };
-        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key, run_owned: from_agent && conv_id.is_empty() });
+        let shown = is_shown(&locked(&self.visible), &session.id);
+        let bridge = bridged(&session, shown).await;
+        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key, run_owned: from_agent && conv_id.is_empty(), bridge });
         let extra = if closed.is_empty() { json!({}) } else { json!({"closed": closed}) };
         if push_open {
             Self::emit_open(api, &session, conv_id, activate);
@@ -259,6 +279,21 @@ impl Manager {
             publish(api, json!({"type": "terminal_close", "session_id": session_id}));
         }
         json!({"ok": true, "session_id": session_id})
+    }
+
+    /// `set_visible_terminals`: the terminals window `viewer_id` shows now; output to the
+    /// others is held (one status frame a second) and replayed when one is shown.
+    pub async fn set_visible_terminals(&self, session_ids: &[String], viewer_id: &str) {
+        let viewer = if viewer_id.is_empty() { "main" } else { viewer_id };
+        let shown: Vec<(Arc<Bridge>, bool)> = {
+            let mut visible = locked(&self.visible);
+            visible.insert(viewer.to_string(), session_ids.iter().filter(|id| !id.is_empty()).cloned().collect());
+            let sessions = locked(&self.sessions);
+            sessions.iter().filter_map(|entry| entry.bridge.clone().map(|bridge| (bridge, is_shown(&visible, &entry.session.id)))).collect()
+        };
+        for (bridge, on) in shown {
+            bridge.set_visible(on).await;
+        }
     }
 
     pub fn hold(&self, session_id: &str) {
@@ -604,5 +639,63 @@ mod tests {
         for ((asked, force, ran, kids, busy, quiet), closes) in rows {
             assert_eq!(closes_for_team(asked, force, ran, kids, busy, quiet), closes, "{asked} {force} {ran:?} {kids} {busy} {quiet}");
         }
+    }
+
+    #[test]
+    fn a_terminal_is_shown_until_a_window_reports() {
+        let mut visible = std::collections::HashMap::new();
+        assert!(super::is_shown(&visible, "a"));
+        visible.insert("main".to_string(), std::collections::HashSet::from(["b".to_string()]));
+        assert!(!super::is_shown(&visible, "a") && super::is_shown(&visible, "b"));
+    }
+
+    /// One server frame (unmasked): its opcode and text.
+    async fn server_frame(from: &mut tokio::net::TcpStream) -> (u8, String) {
+        use tokio::io::AsyncReadExt;
+        let mut head = [0u8; 2];
+        from.read_exact(&mut head).await.unwrap();
+        let len = match head[1] & 0x7f {
+            126 => from.read_u16().await.unwrap() as usize,
+            127 => from.read_u64().await.unwrap() as usize,
+            n => n as usize,
+        };
+        let mut data = vec![0u8; len];
+        from.read_exact(&mut data).await.unwrap();
+        (head[0] & 0x0f, String::from_utf8_lossy(&data).into_owned())
+    }
+
+    #[tokio::test]
+    async fn a_session_bridge_shows_its_url_and_carries_the_output() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let argv: Vec<String> = if cfg!(windows) { ["cmd", "/c", "echo bridge-hello"] } else { ["sh", "-c", "echo bridge-hello"] }.map(String::from).to_vec();
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let session = super::Session::spawn(&argv, "probe", &cwd, "", false, true, &[]).unwrap();
+        let bridge = super::bridged(&session, true).await.expect("a loopback port");
+        let url = session.to_dict()["ws_url"].as_str().unwrap_or_default().to_string();
+        assert_eq!(url, bridge.ws_url());
+        assert!(url.starts_with("ws://127.0.0.1:"));
+
+        let mut tab = tokio::net::TcpStream::connect(url.trim_start_matches("ws://")).await.unwrap();
+        tab.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").await.unwrap();
+        // The upgrade answer, byte by byte: the frames right behind it stay unread.
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n\r\n") {
+            answer.push(tab.read_u8().await.unwrap());
+        }
+        assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 101"));
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let mut text = String::new();
+            while !text.contains("bridge-hello") {
+                let (_, frame) = server_frame(&mut tab).await;
+                let frame: serde_json::Value = serde_json::from_str(&frame).unwrap_or_default();
+                if frame["type"] == "output" {
+                    text.push_str(frame["data"].as_str().unwrap_or_default());
+                }
+            }
+            text
+        })
+        .await;
+        assert!(seen.is_ok_and(|text| text.contains("bridge-hello")));
+        session.kill();
     }
 }
