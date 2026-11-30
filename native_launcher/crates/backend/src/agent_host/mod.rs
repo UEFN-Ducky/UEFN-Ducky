@@ -4,9 +4,11 @@
 //! `batching` is the per-chat event batcher (`frontend/agent_host/batching.py`), `editor_prefs`
 //! the Workflows editor's settings file, `play` the play-test workflow nodes
 //! (`workflow_uefn_step`), `run_folders` the folders a workflow run lends its agents.
+//! `attachments` parses a message's attachments and sizes its file text.
 //! The agent-host process itself (pipe, supervisor, steer host, tool server) stays Python: Rust
 //! turns run as tasks in this process.
 
+pub mod attachments;
 pub mod batching;
 pub mod editor_prefs;
 pub mod play;
@@ -37,7 +39,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
     ])
 }
 
-/// The parity tests' probes, only under the tests: `/__rs/agent_host/batching`,
+/// The parity tests' probes, only under the tests: `/__rs/agent_host/attachments`,
+/// `/__rs/agent_host/batching`,
 /// `/__rs/agent_host/run_folders/{what}` and `/__rs/agent_host/method/{name}` (one of
 /// [`methods`], called directly).
 pub fn routes(api: Arc<Api>) -> Router {
@@ -63,6 +66,7 @@ pub fn routes(api: Arc<Api>) -> Router {
         }
     };
     Router::new()
+        .route("/__rs/agent_host/attachments", post(|Json(body): Json<Value>| async move { Json(attachments::probe(&body)) }))
         .route("/__rs/agent_host/batching", post(|Json(body): Json<Value>| async move { Json(batching::probe(&body)) }))
         .route("/__rs/agent_host/run_folders/{what}", post(folders))
         .route("/__rs/agent_host/method/{name}", post(method))
