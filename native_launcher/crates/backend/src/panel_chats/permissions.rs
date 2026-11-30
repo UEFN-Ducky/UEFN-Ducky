@@ -91,7 +91,8 @@ pub fn chat_permissions(rows: &dyn Rows, conv: &str, agent: &Agent) -> Value {
     let mut update = Value::Null;
     if !agent.modes.is_empty() && MODES.iter().any(|m| !honours(m)) && !agent.plugin.is_empty() {
         let p = |name: &str| agent.plugin.get(name).map(pystr).unwrap_or_default();
-        update = json!({"plugin_id": p("id"), "label": p("label"), "version": p("version"), "from_store": ["store", ""].contains(&p("source").as_str())});
+        let from_store = matches!(p("source").as_str(), "store" | "");
+        update = json!({"plugin_id": p("id"), "label": p("label"), "version": p("version"), "from_store": from_store});
     }
     let modes: Vec<Value> = MODES
         .iter()
