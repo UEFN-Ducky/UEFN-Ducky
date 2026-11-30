@@ -4,9 +4,11 @@
 //! The parity tests reach the helpers through `/__rs/panel_chats/{function}`.
 
 pub mod context_limit;
+pub mod errors;
 pub mod file_range;
 pub mod live_runs;
 pub mod permissions;
+pub mod saves;
 pub mod seat_queue;
 pub mod steer;
 
@@ -67,6 +69,21 @@ pub async fn probe(api: &Api, function: &str, body: &Value) -> Value {
         }
         "live_writer" => json!(live_runs::replay(&body["steps"])),
         "steer" => json!(steer::replay(&body["steps"])),
+        "auto_resume" => json!(errors::replay(&body["steps"])),
+        "still_due" => json!(errors::still_due(&body["doc"], &s("error"))),
+        "heal_orphans" | "heal_killed" => {
+            let healed = async {
+                let (who, chats) = (api.repos.who().await?, api.repos.chats().await?);
+                Ok::<Value, crate::store::Error>(match function {
+                    "heal_orphans" => json!(saves::heal_usage_orphaned_turns_for_project(chats, &who, &s("project_id"), body["sent_before"].as_f64()).await?),
+                    _ => json!(saves::heal_killed_coding_turn(chats, &who, &s("conv_id"), &s("run_id")).await?),
+                })
+            };
+            match healed.await {
+                Ok(result) => result,
+                Err(error) => return json!({"ok": false, "error": error.0}),
+            }
+        }
         "seat_queue" => json!(seat_queue::replay(&body["steps"], &body["fail"], n("pc_limit"))),
         "chat_permissions" => match permissions::probe(body).await {
             Ok(state) => state,
