@@ -159,6 +159,26 @@ def _complete(req: dict[str, Any]) -> dict[str, Any]:
     return complete(req)
 
 
+def _skills_dirs(_req: dict[str, Any]) -> dict[str, list[str]]:
+    """The skills folders this host's gateway plugins registered (``register_coding_agent``
+    ``skills_dir``, a path or a function giving one). A failing one adds nothing."""
+    from backend.uefn_plugins.plugin_host.gateways import (
+        get_coding_agent_registration,
+        registered_coding_agent_ids,
+    )
+
+    dirs: set[str] = set()
+    for aid in registered_coding_agent_ids():
+        skills = (get_coding_agent_registration(aid) or {}).get("skills_dir")
+        try:
+            text = str((skills() if callable(skills) else skills) or "").strip()
+        except Exception:  # noqa: BLE001 - one plugin's bad answer never hides the others
+            continue
+        if text:
+            dirs.add(text)
+    return {"dirs": sorted(dirs)}
+
+
 def _reload(_req: dict[str, Any]) -> dict[str, bool]:
     from backend.uefn_plugins.plugin_host.boot import reload_plugins
 
@@ -219,6 +239,7 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "store_catalog_fields": _store_catalog_fields,
         "panel_method": _panel_method,
         "complete": _complete,
+        "skills_dirs": _skills_dirs,
     }
 
 

@@ -56,6 +56,23 @@ def test_only_and_skip_filter_what_loads(monkeypatch) -> None:
     assert sidecar._ids(["--plugin-host", "--only", "Blender, unity"], "--only") == {"blender", "unity"}
 
 
+def test_skills_dirs_are_the_gateways_registered_folders(monkeypatch) -> None:
+    from backend.uefn_plugins.plugin_host import gateways
+
+    def broken() -> str:
+        raise OSError("no home")
+
+    monkeypatch.setattr(gateways, "_CODING_AGENT_FACTORIES", {
+        "claude": {"skills_dir": lambda: "/h/.claude/skills"},
+        "gemini": {"skills_dir": "/h/.claude/skills"},
+        "codex": {"skills_dir": "/h/.codex/skills"},
+        "bad": {"skills_dir": broken},
+        "none": {"skills_dir": None},
+    })
+    got = sidecar.handlers(set(), set())["skills_dirs"]({})
+    assert got == {"dirs": ["/h/.claude/skills", "/h/.codex/skills"]}
+
+
 def test_hello_names_the_protocol() -> None:
     hello = sidecar.handlers({"x"}, set())["hello"]({})
     assert hello["protocol"] == sidecar.PROTOCOL and hello["only"] == ["x"]

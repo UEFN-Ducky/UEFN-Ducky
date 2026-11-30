@@ -271,9 +271,51 @@ pub fn routes(api: Arc<Api>) -> Router {
         .with_state(api)
 }
 
+/// A host's `skills_dirs` answer, which is quick: it only reads the registrations.
+const SKILLS_DIRS_LIMIT: Duration = Duration::from_secs(10);
+
+/// The skills folders the enabled gateway plugins registered
+/// (`register_coding_agent(skills_dir=…)`; Python's `registered_coding_agent_skills_roots`,
+/// which `ship_newest` deployed to). The plugin code computes them, so every plugin host is
+/// asked. Before the hosts start, or from a host that fails, the answer is empty.
+pub(crate) async fn gateway_skills_dirs(_api: &Api) -> Vec<PathBuf> {
+    match pool() {
+        Some(pool) => skills_dirs_from(pool.broadcast("skills_dirs", json!({}), SKILLS_DIRS_LIMIT).await),
+        None => Vec::new(),
+    }
+}
+
+/// Every host's `{"dirs": [...]}` merged: sorted, each folder once, blanks dropped.
+fn skills_dirs_from(answers: Vec<Result<Value, String>>) -> Vec<PathBuf> {
+    let dirs: std::collections::BTreeSet<PathBuf> = answers
+        .iter()
+        .flatten()
+        .filter_map(|answer| answer.get("dirs")?.as_array())
+        .flatten()
+        .filter_map(|dir| dir.as_str().map(str::trim).filter(|d| !d.is_empty()).map(PathBuf::from))
+        .collect();
+    dirs.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skills_dirs_merge_every_host_once_and_a_failed_host_adds_none() {
+        let tmp = std::env::temp_dir().join(format!("ducky-gw-skills-{}", std::process::id()));
+        let (claude, codex) = (tmp.join(".claude/skills"), tmp.join(".codex/skills"));
+        let (c, x) = (claude.to_string_lossy().into_owned(), codex.to_string_lossy().into_owned());
+        let answers = vec![
+            Ok(json!({"dirs": [x, c, "  "]})),
+            Err("host stopped".to_string()),
+            Ok(json!({"dirs": [c, 7]})),
+            Ok(json!({})),
+        ];
+        let mut want = vec![claude, codex];
+        want.sort();
+        assert_eq!(skills_dirs_from(answers), want);
+    }
 
     #[tokio::test]
     async fn account_changes_arrive_in_order_and_a_hung_listener_is_left_behind() {
