@@ -92,11 +92,14 @@ def test_notices_and_run_requests_match(rust_store, monkeypatch) -> None:
 
 
 @pytest.fixture
-def fake_page(tmp_path):
+def fake_page(tmp_path, rust_store):
     """The page's `/__panel_run` and `/__panel_api/cancel_agent` on 127.0.0.1, named in
-    `panel_port.json` (the listener's port, one above the page's)."""
+    `panel_port.json` (the listener's port, one above the page's). Rust runs chats by
+    default, so the setting `agent_runner` "python" (the escape hatch) hands them here."""
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    rust_store.store("settings", "save_fields", new_values={"agent_runner": "python"}, defaults={})
 
     seen: list = []
     delay = {"run": 0.2}
@@ -125,6 +128,7 @@ def fake_page(tmp_path):
     (data / "panel_port.json").write_text(json.dumps({"port": server.server_address[1] + 1}), encoding="utf-8")
     yield seen, delay
     server.shutdown()
+    rust_store.store("settings", "save_fields", new_values={"agent_runner": ""}, defaults={})
 
 
 def test_chat_turn_runs_on_the_panels_send(rust_store, fake_page) -> None:

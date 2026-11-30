@@ -92,7 +92,8 @@ fn secs(value: f64) -> i64 {
 /// `classify`: `{state, since_s, detail}` from what the chat waits on. `question` is
 /// `{prompt, age_s}`, `approval` a pending terminal row, `tool` `{tool, age_s}`.
 pub fn classify(question: Option<&Value>, approval: Option<&Value>, tool: Option<&Value>, output_age_s: Option<f64>, now: f64) -> Value {
-    let age = |v: &Value| float(v).map(secs);
+    // `secs(None)` is None: a missing age is never 0 s.
+    let age = |v: &Value| if v.is_null() { None } else { float(v).map(secs) };
     if let Some(q) = question {
         return json!({"state": "needs_answer", "since_s": age(&q["age_s"]), "detail": if truthy(&q["prompt"]) { pystr(&q["prompt"]) } else { String::new() }});
     }
@@ -503,7 +504,7 @@ pub fn probe(body: &Value) -> Value {
         .iter()
         .map(|c| {
             let some = |v: &Value| (!v.is_null()).then(|| v.clone());
-            classify(some(&c[0]).as_ref(), some(&c[1]).as_ref(), some(&c[2]).as_ref(), float(&c[3]), float(&c[4]).unwrap_or(0.0))
+            classify(some(&c[0]).as_ref(), some(&c[1]).as_ref(), some(&c[2]).as_ref(), some(&c[3]).and_then(|a| float(&a)), float(&c[4]).unwrap_or(0.0))
         })
         .collect();
     let messages = list("messages");

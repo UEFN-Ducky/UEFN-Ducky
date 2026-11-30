@@ -38,7 +38,8 @@ def test_usage_log_matches(rust_store, monkeypatch, stored, calls) -> None:
     assert status == 200, ours
     conv = SimpleNamespace(id="c1", token_usage=stored, messages=_MESSAGES)
     for call in calls:
-        token_usage.record_api_call(conv, **call)
+        # Python's caller always names output_tokens; Rust reads a missing one as 0.
+        token_usage.record_api_call(conv, **{"output_tokens": 0, **call})
     pushed: list[dict] = []
     run._push_token_usage(conv, pushed.append, call_input=11, call_output=22, step=3, usage={"cache_read_tokens": 4, "cache_write_tokens": None})
     assert ours == {

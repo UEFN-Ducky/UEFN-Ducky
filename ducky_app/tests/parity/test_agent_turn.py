@@ -139,8 +139,8 @@ def test_a_stopped_turn_resumes_the_same(rust_store, chat) -> None:
 # --- whole turns ------------------------------------------------------------------------
 
 
-def _call(i: str, name: str, **args: Any) -> dict:
-    return {"id": i, "name": name, "arguments": args}
+def _call(i: str, tool: str, /, **args: Any) -> dict:
+    return {"id": i, "name": tool, "arguments": args}
 
 
 _TURNS = {

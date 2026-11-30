@@ -135,6 +135,10 @@ def test_a_rust_turn_saves_and_pushes_what_pythons_does(rust_store, fake_provide
 
     rows, pushes = _python_loop(monkeypatch, conv_id, text, ours["events"], run_id)
     assert _plain(ours["rows"]) == _plain(rows)
-    assert _plain(ours["pushes"]) == _plain(pushes)
-    kinds = [p["type"] for p in ours["pushes"]]
+    # The usage push and agent_stopped Python sends from elsewhere (patched out above).
+    shown = [p for p in ours["pushes"] if p.get("type") in _SHOWN]
+    assert _plain(shown) == _plain(pushes)
+    kinds = [p["type"] for p in shown]
     assert kinds[-1] == "assistant_done" and ("tool_done" in kinds) == (turn == "tool")
+    assert ours["pushes"][-1]["type"] == "agent_stopped" and ours["pushes"][-1]["reason"] == "done"
+    assert any(p["type"] == "usage" for p in ours["pushes"])

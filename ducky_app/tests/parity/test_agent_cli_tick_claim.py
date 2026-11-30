@@ -98,7 +98,7 @@ def test_pure_parts_match_python(rust, tmp_path, monkeypatch: pytest.MonkeyPatch
     from backend.agent.coding_agents import tick_claim_guard as guard
 
     root = _island(tmp_path)
-    written = ["Verse/pet_manager.verse"]
+    written = ["pet_manager.verse"]  # the reply's own path: a written file is never invented
     changed = []
     for entries in ENTRIES:
         _journal(monkeypatch, entries)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -11,6 +12,13 @@ import pytest
 
 from .parity_harness import PythonBackend, RustBackend, backend_exe, check_same
 
+
+@pytest.fixture(autouse=True)
+def _no_running_app(monkeypatch):
+    """Neither backend sees the app it was started from: a Ducky terminal carries the
+    app's `UEFN_DUCKY_*` (its panel port, open project, child flags)."""
+    for name in [n for n in os.environ if n.upper().startswith("UEFN_DUCKY_")]:
+        monkeypatch.delenv(name)
 
 
 @pytest.fixture
