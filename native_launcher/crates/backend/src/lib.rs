@@ -190,7 +190,8 @@ const RPC_LEG: Duration = Duration::from_secs(20);
 const RPC_ACK: Duration = Duration::from_millis(2500);
 /// `/__panel_rpc` methods the launcher keeps on the Python backend (`server::PYTHON_RPC`):
 /// the held messages, the workflow runs and the agent runs live there, and a desktop
-/// spotlight is drawn by its Tk window.
+/// spotlight is drawn by its Tk window. The `steer_*` calls are Python's runner's own: they
+/// go when that runner does (with `DUCKY_AGENT_RUNNER=rust` nothing calls them).
 const PYTHON_RPC: [&str; 6] = ["steer_take", "steer_ack", "steer_pending", "workflow_start", "agent_runs", "window_show"];
 
 /// `panel_httpd.host_is_local`: only a caller on this PC reaches the broker.
@@ -399,6 +400,46 @@ mod tests {
         assert_eq!(unknown, json!({"result": {"error": "unknown request_id"}}));
         assert!(["localhost", "[::1]:1", "LOCALHOST:4199"].iter().all(|h| from_this_pc(&HeaderMap::from_iter([(axum::http::header::HOST, h.parse().unwrap())]))));
         assert!(!from_this_pc(&HeaderMap::from_iter([(axum::http::header::HOST, "127.0.0.1.evil.org".parse().unwrap())])));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_sent_turn_runs_until_its_stop() {
+        let dir = std::env::temp_dir().join(format!("ducky-turn-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = api::Api::new(Arc::new(store::http::Repos::new(dir.clone())), panel_chats::methods());
+        // A model on 127.0.0.1 that takes each step and never answers: the turn runs until its Stop.
+        let model = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", model.local_addr().unwrap());
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = model.accept().await {
+                open.push(socket);
+            }
+        });
+        let (who, chats) = (api.repos.who().await.unwrap(), api.repos.chats().await.unwrap());
+        let doc = json!({"id": "live-rs", "title": "live", "folder_id": "", "created": 1.0, "updated": 2.0, "model": "m", "provider": "fake"});
+        let doc = doc.as_object().cloned().unwrap();
+        let save = store::chat_messages::Save { project_id: "_no_project".into(), doc, messages: None, dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
+        chats.conv_save(who, save).await.unwrap();
+        panel_chats::send::set_fake_provider(&url);
+        let call = |method: &str, args: Value| api::router::call(State(Arc::clone(&api)), Path(method.to_string()), local(), Bytes::from(json!({"args": args}).to_string()));
+        let running = |reply: &Value| reply["result"].as_array().is_some_and(|ids| ids.contains(&json!("live-rs")));
+
+        let Json(sent) = call("send_message", json!({"conv_id": "live-rs", "text": "Do the thing", "mode": "agent", "model": "m"})).await.1;
+        assert!(sent["result"]["run_id"].as_str().is_some_and(|id| !id.is_empty()), "{sent}");
+        let Json(listed) = call("list_running_agents", json!({})).await.1;
+        assert!(running(&listed), "{listed}");
+        let Json(stopped) = call("cancel_agent", json!({"conv_id": "live-rs"})).await.1;
+        assert_eq!(stopped["result"], json!(true), "{stopped}");
+        let Json(idle) = call("wait_for_agent_idle", json!({"conv_id": "live-rs", "timeout": 5.0})).await.1;
+        assert_eq!(idle["result"], json!(true), "{idle}");
+        let Json(listed) = call("list_running_agents", json!({})).await.1;
+        assert!(!running(&listed), "{listed}");
+
+        panel_chats::send::set_fake_provider("");
+        held.abort();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

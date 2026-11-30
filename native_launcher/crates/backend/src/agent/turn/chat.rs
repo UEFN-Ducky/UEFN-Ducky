@@ -36,7 +36,12 @@ fn text_of(value: &Value) -> String {
 }
 
 /// The one switch: "rust" runs chats here, anything else (default "python") in Python's runner.
+/// `DUCKY_AGENT_RUNNER=rust` is that switch too: the launcher then sends the person's turns,
+/// Stops and steers here (`server::TURN_PATHS`), so they must run here.
 pub async fn rust_runs_chats(api: &Api) -> bool {
+    if std::env::var("DUCKY_AGENT_RUNNER").is_ok_and(|who| who == "rust") {
+        return true;
+    }
     let Ok(settings) = api.repos.settings().await else { return false };
     let Ok(fields) = settings.load_fields().await else { return false };
     fields.get(RUNNER_SETTING).is_some_and(|v| pystr(v).trim().eq_ignore_ascii_case("rust"))

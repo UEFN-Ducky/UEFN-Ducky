@@ -58,7 +58,84 @@ pub const RUST_PATHS: &[&str] = &[
     "/__panel_api/draft_subskill",
     "/__panel_api/cache_font",
     "/__fonts/",
+    // A chat's permissions, duckies and setup (R7-G1): rows of the chats and settings stores.
+    "/__panel_api/set_agent_allow_everything",
+    "/__panel_api/get_agent_permissions",
+    "/__panel_api/set_agent_permission_mode",
+    "/__panel_api/remove_agent_permission_rule",
+    "/__panel_api/clear_agent_permission_rules",
+    "/__panel_api/list_saved_agent_permissions",
+    "/__panel_api/revoke_saved_agent_permission",
+    "/__panel_api/list_agent_profiles",
+    "/__panel_api/archive_agent_profile",
+    "/__panel_api/unarchive_agent_profile",
+    "/__panel_api/save_agent_profile",
+    "/__panel_api/save_agent_profile_override",
+    "/__panel_api/delete_agent_profile",
+    "/__panel_api/duplicate_agent_profile",
+    "/__panel_api/save_chat_file",
+    "/__panel_api/create_conversation",
+    "/__panel_api/finish_first_run_setup",
+    "/__panel_api/apply_ducky_config",
+    "/__panel_api/get_conversation_skills",
+    "/__panel_api/set_conversation_skills",
+    "/__panel_api/set_conversation_skill_selection",
+    "/__panel_api/set_default_skill_selection",
+    "/__panel_api/set_default_enabled_skills",
+    "/__panel_api/set_conversation_ducky_style",
+    "/__panel_api/list_ducky_catalog",
+    "/__panel_api/upload_custom_ducky",
+    "/__panel_api/delete_custom_ducky",
+    "/__panel_api/list_custom_verse_templates",
+    "/__panel_api/get_custom_verse_template",
+    "/__panel_api/save_custom_verse_template",
+    "/__panel_api/delete_custom_verse_template",
+    // The Changes drawer (R7-G2): the journal on disk, whichever backend wrote it.
+    "/__panel_api/list_changesets",
+    "/__panel_api/get_changeset",
+    "/__panel_api/get_changeset_entry_contents",
+    "/__panel_api/revert_changeset_entry",
+    "/__panel_api/revert_changeset",
+    "/__panel_api/archive_changesets",
+    "/__panel_api/delete_changeset_entries",
+    "/__panel_api/clear_changesets",
 ];
+
+/// A person's turns: send, Stop, steer, held messages, Continue, resend, restart from here.
+/// They go to Rust together and only where `DUCKY_AGENT_RUNNER=rust` names Rust the runner
+/// ([`rust_runs_chats`]); split, a Stop or a steer sent to one backend misses the turn the
+/// other runs.
+pub const TURN_PATHS: &[&str] = &[
+    "/__panel_api/send_message",
+    "/__panel_api/cancel_agent",
+    "/__panel_api/steer_message",
+    "/__panel_api/list_running_agents",
+    "/__panel_api/wait_for_agent_idle",
+    "/__panel_api/continue_interrupted",
+    "/__panel_api/resend_last_user_message",
+    "/__panel_api/run_held_messages",
+    "/__panel_api/held_for_model",
+    "/__panel_api/rewind_to_message",
+];
+
+/// The launcher names the Rust backend the one that runs a person's turns (the backend
+/// reads the same variable). Read once.
+// ponytail: an env switch like DUCKY_UPDATER; it becomes the default once Rust's turns reach
+// the chat's gateway (agent/turn/chat.rs GatewayModel).
+pub fn rust_runs_chats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DUCKY_AGENT_RUNNER").is_ok_and(|who| who == "rust"))
+}
+
+/// `path` is one of [`TURN_PATHS`] and Rust runs the turns (`on`).
+pub fn turn_routed(on: bool, path: &str) -> bool {
+    on && routed(TURN_PATHS, path)
+}
+
+/// The groups that move together, each on its switch.
+fn switched(path: &str) -> bool {
+    update_routed(rust_updates(), path) || turn_routed(rust_runs_chats(), path)
+}
 
 /// The app update's calls (R7.2j): the status, the background updater and the Setup
 /// download. They go to Rust together and only where `DUCKY_UPDATER=rust` names its
@@ -108,7 +185,7 @@ pub const PYTHON_RPC: &[&str] = &["steer_take", "steer_ack", "steer_pending", "w
 
 /// True when the Rust backend answers this path.
 pub fn is_rust(path: &str) -> bool {
-    routed(RUST_PATHS, path) || update_routed(rust_updates(), path)
+    routed(RUST_PATHS, path) || switched(path)
 }
 
 /// True when the Rust backend answers this request. It answers a panel call from this PC
@@ -121,7 +198,7 @@ pub fn goes_to_rust(head: &Head) -> bool {
 /// `remote_signed_in`: this port signed that other Host in itself, so its panel calls are
 /// the Rust backend's too (which still refuses it what only this PC may call).
 fn to_rust(paths: &[&str], head: &Head, remote_signed_in: bool) -> bool {
-    (routed(paths, &head.path) || update_routed(rust_updates(), &head.path)) && (head.local || remote_signed_in || !head.path.starts_with("/__panel"))
+    (routed(paths, &head.path) || switched(&head.path)) && (head.local || remote_signed_in || !head.path.starts_with("/__panel"))
 }
 
 /// Where one `POST /__panel_rpc` goes once the broker moved: Rust, unless its method is
@@ -733,6 +810,9 @@ mod tests {
         assert!(update_routed(true, "/__panel_api/get_auto_update_status"));
         assert!(!update_routed(false, "/__panel_api/apply_update"));
         assert!(!update_routed(true, "/__panel_api/get_settings"));
+        assert!(turn_routed(true, "/__panel_api/send_message") && turn_routed(true, "/__panel_api/cancel_agent"));
+        assert!(!turn_routed(false, "/__panel_api/send_message"));
+        assert!(!turn_routed(true, "/__panel_api/list_changesets") && is_rust("/__panel_api/list_changesets"));
     }
 
     #[test]

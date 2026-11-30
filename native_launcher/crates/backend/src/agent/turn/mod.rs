@@ -5,8 +5,9 @@
 //! which chats run a turn and what waits for them, `questions` the ask_user cards that
 //! outlive a restart, `push` what the panel is sent for each event.
 //!
-//! The runner switch is the setting `agent_runner` (default "python"): at "rust" a chat's
-//! turn started here (`agents::chat_turn`) runs in `chat`, else in Python's runner.
+//! The runner switch is the setting `agent_runner` (default "python") or
+//! `DUCKY_AGENT_RUNNER=rust`: at "rust" a chat's turn started here (`agents::chat_turn`)
+//! runs in `chat`, else in Python's runner.
 
 pub mod agents;
 pub mod blocks;
