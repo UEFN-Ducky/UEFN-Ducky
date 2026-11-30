@@ -367,20 +367,125 @@ fn read_deploy_stamp(dest: &Path) -> (String, f64) {
     }
 }
 
-/// `sync_listener_to_appdata`, file by file: `dest` made to match the source, copying only
-/// files whose bytes differ (mtimes kept, as `copy2` keeps them), then Python's `.deploy_stamp`.
-/// Newest wins: an unpinned source older than this version's tree already there is skipped.
-/// True when anything was written.
-/// ponytail: in place, not staged and swapped; Store plugin overlays under `listener/plugins/<id>/`
-/// stay as they are (Python's overlay step rebuilds them).
+/// `listener/plugins/__init__.py` when the source ships none (`_overlay_plugin_listeners`).
+const PLUGINS_INIT: &str = r#""""Store plugin listener handlers (populated by deploy overlay)."""
+from __future__ import annotations
+import importlib
+import pkgutil
+from pathlib import Path
+_ROOT = Path(__file__).resolve().parent
+for _info in pkgutil.iter_modules([str(_ROOT)]):
+    if not _info.name or _info.name.startswith('_'):
+        continue
+    try:
+        importlib.import_module(f'listener.plugins.{_info.name}')
+    except Exception:
+        pass
+"#;
+/// A plugin's package `__init__.py` when its `listener/` ships none.
+const PLUGIN_PKG_INIT: &str = "\"\"\"Plugin listener handlers \u{2014} import side effects register commands.\"\"\"\n";
+
+/// `from` copied to `to` when their bytes differ, its mtime kept (`copy2`). True when written.
 #[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
-fn sync_listener(dest: &Path, version: &str) -> std::io::Result<bool> {
-    let Some((src, bundled)) = listener_source() else { return Ok(false) };
+fn copy_changed(from: &Path, to: &Path) -> std::io::Result<bool> {
+    let bytes = std::fs::read(from)?;
+    if std::fs::read(to).is_ok_and(|have| have == bytes) {
+        return Ok(false);
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(to, &bytes)?;
+    std::fs::File::options().write(true).open(to)?.set_modified(std::fs::metadata(from)?.modified()?)?;
+    Ok(true)
+}
+
+/// `_mirror_overlay`: `dest` made to match `src` file by file; the package `__init__.py`
+/// added for a plugin that ships none stays. True when anything changed.
+/// ponytail: empty folders are neither copied nor removed (the listener imports files only).
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
+fn mirror(src: &Path, dest: &Path) -> std::io::Result<bool> {
+    let mut wanted = Vec::new();
+    walk(src, Path::new(""), &mut wanted);
+    let mut changed = false;
+    for rel in &wanted {
+        changed |= copy_changed(&src.join(rel), &dest.join(rel))?;
+    }
+    let mut have = Vec::new();
+    walk(dest, Path::new(""), &mut have);
+    for rel in have.iter().filter(|r| !wanted.contains(r) && r.as_os_str() != "__init__.py") {
+        changed |= std::fs::remove_file(dest.join(rel)).is_ok();
+    }
+    Ok(changed)
+}
+
+/// `_overlay_plugin_listeners`: each enabled plugin's `listener/` (under `plugins`) mirrored
+/// into `listener/plugins/<id, hyphens as underscores>/`, the loader package written when
+/// missing, and overlays of plugins no longer enabled dropped. True when anything changed.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
+fn overlay_plugins(dest: &Path, plugins: &Path, enabled: &[String]) -> std::io::Result<bool> {
+    let pkg = dest.join("listener").join("plugins");
+    std::fs::create_dir_all(&pkg)?;
+    let mut changed = false;
+    if !pkg.join("__init__.py").is_file() {
+        write_text(&pkg.join("__init__.py"), PLUGINS_INIT)?;
+        changed = true;
+    }
+    let mut wanted = std::collections::HashSet::new();
+    for pid in enabled {
+        let src = plugins.join(pid).join("listener");
+        if !src.is_dir() {
+            continue;
+        }
+        let name = pid.replace('-', "_");
+        wanted.insert(name.clone());
+        let to = pkg.join(&name);
+        // One plugin failing to copy leaves the others, as Python's `except OSError: continue`.
+        let one = || -> std::io::Result<bool> {
+            if to.exists() && !to.is_dir() {
+                std::fs::remove_file(&to)?;
+            }
+            std::fs::create_dir_all(&to)?;
+            let mut wrote = mirror(&src, &to)?;
+            if !to.join("__init__.py").is_file() {
+                write_text(&to.join("__init__.py"), PLUGIN_PKG_INIT)?;
+                wrote = true;
+            }
+            Ok(wrote)
+        };
+        changed |= one().unwrap_or(false);
+    }
+    for entry in std::fs::read_dir(&pkg).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) && !name.starts_with('_') && !wanted.contains(&name) {
+            changed |= std::fs::remove_dir_all(entry.path()).is_ok();
+        }
+    }
+    Ok(changed)
+}
+
+/// `sync_listener_to_appdata`: the core tree (`sync_core`), then the enabled Store plugins'
+/// listener overlays (`plugins` = the installed plugins folder, `enabled` their ids), which
+/// Python refreshes even when the core copy is skipped. No source: nothing is written.
+fn sync_listener(dest: &Path, version: &str, plugins: &Path, enabled: &[String]) -> std::io::Result<bool> {
+    let Some(core) = sync_core(dest, version)? else { return Ok(false) };
+    Ok(overlay_plugins(dest, plugins, enabled)? | core)
+}
+
+/// The core of `sync_listener_to_appdata`, file by file: `dest` made to match the source,
+/// copying only files whose bytes differ (mtimes kept, as `copy2` keeps them), then Python's
+/// `.deploy_stamp`. Newest wins: an unpinned source older than this version's tree already
+/// there is skipped. None when there is no source; else true when anything was written.
+/// ponytail: in place, not staged and swapped; the plugin overlays under `listener/plugins/`
+/// are left to `overlay_plugins`.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
+fn sync_core(dest: &Path, version: &str) -> std::io::Result<Option<bool>> {
+    let Some((src, bundled)) = listener_source() else { return Ok(None) };
     let pinned = std::env::var("UEFN_DUCKY_LISTENER_SRC").is_ok_and(|v| !v.trim().is_empty());
     let recency = source_recency(&src, bundled);
     let (stamp_version, dest_recency) = read_deploy_stamp(dest);
     if !pinned && stamp_version == version && dest_recency > recency + 0.001 {
-        return Ok(false);
+        return Ok(Some(false));
     }
     let mut wanted = Vec::new();
     walk(&src, Path::new(""), &mut wanted);
@@ -390,21 +495,12 @@ fn sync_listener(dest: &Path, version: &str) -> std::io::Result<bool> {
     }
     let mut changed = false;
     for rel in &wanted {
-        let (from, to) = (src.join(rel), dest.join(rel));
-        let bytes = std::fs::read(&from)?;
-        if std::fs::read(&to).is_ok_and(|have| have == bytes) {
-            continue;
-        }
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&to, &bytes)?;
-        std::fs::File::options().write(true).open(&to)?.set_modified(std::fs::metadata(&from)?.modified()?)?;
-        changed = true;
+        changed |= copy_changed(&src.join(rel), &dest.join(rel))?;
     }
     let mut have = Vec::new();
     walk(dest, Path::new(""), &mut have);
-    let overlay = |r: &Path| r.starts_with(Path::new("listener").join("plugins")) && r.components().count() > 3;
+    let plugins = Path::new("listener").join("plugins");
+    let overlay = |r: &Path| r.starts_with(&plugins) && (r.components().count() > 3 || *r == plugins.join("__init__.py"));
     for rel in have.iter().filter(|r| !wanted.contains(r) && r.as_os_str() != DEPLOY_STAMP && !overlay(r)) {
         changed |= std::fs::remove_file(dest.join(rel)).is_ok();
     }
@@ -413,7 +509,7 @@ fn sync_listener(dest: &Path, version: &str) -> std::io::Result<bool> {
         write_text(&dest.join(DEPLOY_STAMP), &stamp)?;
         changed = true;
     }
-    Ok(changed)
+    Ok(Some(changed))
 }
 
 /// `_should_auto_reload`: the running listener is stale and this reload is not a repeat.
@@ -450,10 +546,17 @@ async fn auto_reload(dest: &Path) -> bool {
 
 /// `ship_newest`'s listener step: the listener tree copied into AppData when its bytes changed,
 /// then a stale running listener reloaded. True when AppData changed.
-pub(crate) async fn ship_listener(_api: &Api) -> Result<bool, String> {
+pub(crate) async fn ship_listener(api: &Api) -> Result<bool, String> {
     let dest = crate::app_data_dir().join("listener");
     let (to, version) = (dest.clone(), crate::api::site::app_version().to_string());
-    let changed = tokio::task::spawn_blocking(move || sync_listener(&to, &version)).await.map_err(|e| e.to_string())?.map_err(|e| format!("listener sync failed: {e}"))?;
+    let setting = crate::api::settings::load(api).await.ok().and_then(|s| s.fields.get("enabled_uefn_plugins").cloned());
+    let data = api.repos.data_dir().to_path_buf();
+    let changed = tokio::task::spawn_blocking(move || {
+        let mut enabled: Vec<String> = crate::skills::discovery::enabled_plugins(&data, setting.as_ref()).into_iter().collect();
+        enabled.sort();
+        sync_listener(&to, &version, &data.join("uefn_plugins"), &enabled)
+    })
+    .await.map_err(|e| e.to_string())?.map_err(|e| format!("listener sync failed: {e}"))?;
     auto_reload(&dest).await;
     Ok(changed)
 }
@@ -633,6 +736,25 @@ mod tests {
         assert!(should_auto_reload("", "3:9", 1.0));
         assert!(!should_auto_reload("", "3:9", 2.0));
         assert!(should_auto_reload("", "3:9", 2.0 + AUTO_RELOAD_RETRY_S));
+    }
+
+    #[test]
+    fn enabled_plugin_listeners_are_overlaid_and_dropped() {
+        let dir = std::env::temp_dir().join(format!("ducky-overlay-{}", std::process::id()));
+        let (dest, plugins) = (dir.join("dest"), dir.join("plugins"));
+        std::fs::create_dir_all(plugins.join("my-tool").join("listener").join("__pycache__")).unwrap();
+        std::fs::write(plugins.join("my-tool").join("listener").join("h.py"), "H = 1\n").unwrap();
+        std::fs::write(plugins.join("my-tool").join("listener").join("__pycache__").join("h.pyc"), "x").unwrap();
+        std::fs::create_dir_all(dest.join("listener").join("plugins").join("gone")).unwrap();
+        let pkg = dest.join("listener").join("plugins");
+        assert!(overlay_plugins(&dest, &plugins, &["my-tool".into(), "no-listener".into()]).unwrap());
+        assert_eq!(read_text(&pkg.join("__init__.py")).unwrap(), PLUGINS_INIT);
+        assert_eq!(read_text(&pkg.join("my_tool").join("__init__.py")).unwrap(), PLUGIN_PKG_INIT);
+        assert!(pkg.join("my_tool").join("h.py").is_file() && !pkg.join("my_tool").join("__pycache__").exists());
+        assert!(!pkg.join("gone").exists());
+        assert!(!overlay_plugins(&dest, &plugins, &["my-tool".into()]).unwrap()); // nothing new
+        assert!(overlay_plugins(&dest, &plugins, &[]).unwrap() && !pkg.join("my_tool").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

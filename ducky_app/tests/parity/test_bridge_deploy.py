@@ -165,8 +165,10 @@ def test_a_folder_project_and_a_missing_folder_are_refused(both, tmp_path) -> No
 
 
 def _listener_tree(dest: Path) -> dict[str, tuple[bytes, float]]:
-    """Each file's bytes and mtime (the running listener's stamp is built from mtimes)."""
-    return {p.relative_to(dest).as_posix(): (p.read_bytes(), round(p.stat().st_mtime, 3))
+    """Each file's bytes and mtime (the running listener's stamp is built from mtimes). The
+    plugin loader ``listener/plugins/__init__.py`` is written, not copied: bytes only."""
+    written = "listener/plugins/__init__.py"
+    return {(rel := p.relative_to(dest).as_posix()): (p.read_bytes(), None if rel == written else round(p.stat().st_mtime, 3))
             for p in sorted(dest.rglob("*")) if p.is_file() and p.name != ".deploy_stamp"}
 
 
@@ -193,7 +195,6 @@ def test_ship_listener_copies_changed_bytes_and_reloads_a_stale_listener(monkeyp
     py_dest = tmp_path / "py-appdata" / "listener"
     monkeypatch.setattr(deploy, "appdata_listener_dir", lambda: py_dest)
     monkeypatch.setattr(deploy, "refresh_inits", lambda *a, **k: [])
-    monkeypatch.setattr(deploy, "_overlay_plugin_listeners", lambda root: False)
     monkeypatch.setattr(deploy, "_sweep_orphan_staging", lambda dest: 0)
 
     def ship() -> bool:
@@ -227,6 +228,7 @@ def test_ship_listener_copies_changed_bytes_and_reloads_a_stale_listener(monkeyp
             (dest / "listener" / "stale.py").write_text("old\n", encoding="utf-8")
         assert ship() is True
         same()
+        assert (rs_dest / "listener" / "plugins" / "__init__.py").is_file()
         assert not (rs_dest / "listener" / "stale.py").exists()
         assert reloads() == 2  # a new tree on disk: one more reload
     finally:
