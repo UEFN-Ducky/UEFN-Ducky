@@ -1,12 +1,12 @@
 //! The chat side of the panel that had no Rust port yet (`frontend/ui_web/panel_chats/`,
 //! `context_limit.py`, `file_range.py`, `live_agent_runs.py`): see each module.
 //!
-//! None of these answers a panel method of its own yet, so `methods()` is empty; the
-//! parity tests reach them through `/__rs/panel_chats/{function}`.
+//! The parity tests reach the helpers through `/__rs/panel_chats/{function}`.
 
 pub mod context_limit;
 pub mod file_range;
 pub mod live_runs;
+pub mod permissions;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,12 +16,20 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 
-use crate::api::{Api, Method};
+use crate::api::{Api, Method, Reach};
 use crate::store::pyjson::{int, pystr, truthy};
 
 /// The panel calls this area answers.
 pub fn methods() -> HashMap<&'static str, Method> {
-    HashMap::new()
+    HashMap::from([
+        ("set_agent_allow_everything", Method { run: |api, args| Box::pin(permissions::set_agent_allow_everything(api, args)), reach: Reach::Anyone }),
+        ("get_agent_permissions", Method { run: |api, args| Box::pin(permissions::get_agent_permissions(api, args)), reach: Reach::Anyone }),
+        ("set_agent_permission_mode", Method { run: |api, args| Box::pin(permissions::set_agent_permission_mode(api, args)), reach: Reach::Anyone }),
+        ("remove_agent_permission_rule", Method { run: |api, args| Box::pin(permissions::remove_agent_permission_rule(api, args)), reach: Reach::Anyone }),
+        ("clear_agent_permission_rules", Method { run: |api, args| Box::pin(permissions::clear_agent_permission_rules(api, args)), reach: Reach::Anyone }),
+        ("list_saved_agent_permissions", Method { run: |api, args| Box::pin(permissions::list_saved_agent_permissions(api, args)), reach: Reach::Anyone }),
+        ("revoke_saved_agent_permission", Method { run: |api, args| Box::pin(permissions::revoke_saved_agent_permission(api, args)), reach: Reach::Anyone }),
+    ])
 }
 
 /// Under the parity tests only: one function on the given body.
@@ -56,6 +64,10 @@ pub async fn probe(api: &Api, function: &str, body: &Value) -> Value {
             }
         }
         "live_writer" => json!(live_runs::replay(&body["steps"])),
+        "chat_permissions" => match permissions::probe(body).await {
+            Ok(state) => state,
+            Err(error) => return json!({"ok": false, "error": error}),
+        },
         _ => return json!({"ok": false, "error": format!("unknown function: {function}")}),
     };
     json!({"ok": true, "result": result})
@@ -72,7 +84,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn it_answers_no_panel_method_yet() {
-        assert!(methods().is_empty());
+    fn it_answers_the_approval_methods() {
+        assert!(methods().contains_key("get_agent_permissions"));
+        assert!(!methods().contains_key("update_agent_plugin"));
     }
 }
