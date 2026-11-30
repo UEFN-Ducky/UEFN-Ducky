@@ -466,7 +466,7 @@ pub fn projects(data_dir: &Path, opened: &[String], current: &str, rows: &Map<St
             }
         }
         let counted = rows.get(&slug).cloned().unwrap_or_else(|| json!({}));
-        if areas.is_empty() && !counted.as_object().is_some_and(|rows| !rows.is_empty()) {
+        if areas.is_empty() && counted.as_object().is_none_or(|rows| rows.is_empty()) {
             continue;
         }
         let path = paths.iter().find(|known| known.0 == slug).map(|known| known.1.clone()).unwrap_or_default();

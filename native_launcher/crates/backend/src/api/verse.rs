@@ -527,7 +527,7 @@ async fn push_verse_tool(args: &Value, _who: &Value) -> Out {
                     Verse and restart the session instead, or turn the toggle Off."
             .into());
     }
-    let verse_only = args.get("verse_only").map_or(true, |_| crate::tools::core::arg_bool(args, "verse_only"));
+    let verse_only = args.get("verse_only").is_none_or(|_| crate::tools::core::arg_bool(args, "verse_only"));
     let message = workflow::request(&api, "pushChanges", json!(verse_only), workflow::LIMIT).await?;
     Ok(json!({"message": pystr(&message), "status": workflow::status()}))
 }

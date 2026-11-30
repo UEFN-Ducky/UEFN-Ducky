@@ -96,7 +96,7 @@ fn filled(text: &str, typed: &Fields) -> String {
 /// `raw`: the step's arguments before the run's fields fill them. `typed`: the values typed
 /// into the Run workflow steps above it.
 pub fn typed_command(name: &str, cfg: &Fields, raw: &Value, typed: &Fields, local: bool) -> String {
-    if name != "ducky_terminal_run" || (cfg.get("arguments").map_or(true, Value::is_null) && !cfg.get("arguments_json").is_some_and(crate::store::pyjson::truthy)) {
+    if name != "ducky_terminal_run" || (cfg.get("arguments").is_none_or(Value::is_null) && !cfg.get("arguments_json").is_some_and(crate::store::pyjson::truthy)) {
         return String::new();
     }
     let Some(command) = raw.get("command").and_then(Value::as_str).filter(|c| !c.trim().is_empty()) else { return String::new() };

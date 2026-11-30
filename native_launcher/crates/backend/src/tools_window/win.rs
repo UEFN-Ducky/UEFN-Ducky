@@ -136,9 +136,7 @@ unsafe extern "system" {
     fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
     fn OpenClipboard(owner: Hwnd) -> i32;
     fn CloseClipboard() -> i32;
-    fn EmptyClipboard() -> i32;
     fn GetClipboardData(format: u32) -> Handle;
-    fn SetClipboardData(format: u32, data: Handle) -> Handle;
     fn GetDC(hwnd: Hwnd) -> Hdc;
     fn GetWindowDC(hwnd: Hwnd) -> Hdc;
     fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
@@ -160,10 +158,8 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn GetCurrentThreadId() -> u32;
     fn GetCurrentProcessId() -> u32;
-    fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
     fn GlobalLock(mem: Handle) -> *mut c_void;
     fn GlobalUnlock(mem: Handle) -> i32;
-    fn GlobalFree(mem: Handle) -> Handle;
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
     fn Process32FirstW(snap: Handle, entry: *mut ProcessEntry) -> i32;
     fn Process32NextW(snap: Handle, entry: *mut ProcessEntry) -> i32;
@@ -181,7 +177,6 @@ const WM_KEYUP: u32 = 0x0101;
 const VK_RETURN: u16 = 0x0D;
 const KEYEVENTF_KEYUP: u32 = 2;
 const CF_UNICODETEXT: u32 = 13;
-const GMEM_MOVEABLE: u32 = 2;
 /// MOVE | ABSOLUTE | VIRTUALDESK: a click at a pixel without SetCursorPos.
 const ABS: u32 = 0x0001 | 0x8000 | 0x4000;
 const RAISE_COOLDOWN: Duration = Duration::from_secs(15);
@@ -649,33 +644,4 @@ pub fn clipboard_text() -> String {
     }
 }
 
-/// `set_clipboard_text`.
-pub fn set_clipboard_text(text: &str) -> bool {
-    let payload: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    if !open_clipboard() {
-        return false;
-    }
-    // SAFETY: the clipboard is open; the moveable block holds exactly `payload`, and the
-    // system owns it once SetClipboardData takes it (freed here only when it does not).
-    unsafe {
-        EmptyClipboard();
-        let bytes = payload.len() * 2;
-        let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        let mut ok = false;
-        if !handle.is_null() {
-            let locked = GlobalLock(handle) as *mut u16;
-            if locked.is_null() {
-                GlobalFree(handle);
-            } else {
-                std::ptr::copy_nonoverlapping(payload.as_ptr(), locked, payload.len());
-                GlobalUnlock(handle);
-                ok = !SetClipboardData(CF_UNICODETEXT, handle).is_null();
-                if !ok {
-                    GlobalFree(handle);
-                }
-            }
-        }
-        CloseClipboard();
-        ok
-    }
-}
+// Setting the clipboard is `panel_rest::os::set_clipboard_text`.

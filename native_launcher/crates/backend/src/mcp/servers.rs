@@ -263,7 +263,7 @@ pub fn resolve_env_value(value: &str, secret: &dyn Fn(&str) -> String) -> String
 }
 
 /// The block for this OS: `server`, else `server_windows` / `server_unix`.
-fn os_block<'a>(manifest: &'a Value, server_first: bool) -> Option<&'a Value> {
+fn os_block(manifest: &Value, server_first: bool) -> Option<&Value> {
     let own = manifest.get(if WINDOWS { "server_windows" } else { "server_unix" }).filter(|b| b.is_object());
     let shared = manifest.get("server").filter(|b| b.is_object());
     if server_first {

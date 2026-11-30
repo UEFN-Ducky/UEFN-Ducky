@@ -11,8 +11,6 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 pub(crate) use super::teams::member;
-/// `group_find_or_create`, `group_create`, `group_add_member`: (Arc<Api>, Python's keyword args) -> its answer.
-pub(crate) use super::groups::{group_add_member, group_create, group_find_or_create};
 use super::{float, normalise, now, pystr, sidebar, text, truthy, uuid4, Api, Fields, Folder, Save, ONE_LIST};
 use crate::store::duckies;
 
@@ -209,7 +207,7 @@ fn archived_from(shipped: &[Value], rows: &[Value]) -> Vec<Value> {
             out.extend(profile_from(shipped, rows, &text(&template["id"])));
         }
     }
-    for row in rows.iter().filter(|row| row["kind"] == "custom" && archived(*row) && !shipped.iter().any(|t| t["id"] == row["id"])) {
+    for row in rows.iter().filter(|row| row["kind"] == "custom" && archived(row) && !shipped.iter().any(|t| t["id"] == row["id"])) {
         out.extend(profile_from(shipped, rows, &text(&row["id"])));
     }
     out
@@ -248,6 +246,7 @@ fn profile_from(shipped: &[Value], rows: &[Value], id: &str) -> Option<Value> {
 
 /// The profile's model pick (`favorite_models`, one at most); empty: the app's default.
 /// Turning it into a backend and model is `agent/providers`' job.
+#[cfg_attr(not(test), allow(dead_code))] // ponytail: no caller until agent/providers reads a profile's pick
 pub(crate) fn favorite_models(profile: &Value) -> Vec<String> {
     profile["favorite_models"].as_array().into_iter().flatten().map(pystr).filter(|model| !model.trim().is_empty()).collect()
 }

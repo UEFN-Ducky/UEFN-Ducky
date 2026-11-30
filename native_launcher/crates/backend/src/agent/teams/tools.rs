@@ -833,7 +833,7 @@ async fn send_chat_message(args: &Value, who: &Value) -> Out {
     let mode = mode_of(args);
     // ponytail: a busy chat always gets the message after its turn; Python lets the
     // person's own send (no calling chat) replace the running turn instead.
-    if args.get("wait_for_reply").map_or(true, truthy) {
+    if args.get("wait_for_reply").is_none_or(truthy) {
         // The wait ends; the agent does not: a long task never dies for outlasting it.
         let wait = number(args, "timeout_sec", 180.0).clamp(5.0, 600.0);
         let outcome = run_and_wait(&api, &conv_id, &text, &mode, "", wait, false).await;
@@ -977,7 +977,7 @@ async fn spawn_chat(args: &Value, who: &Value) -> Out {
     let parent = if me.is_empty() { hub.clone() } else { me.clone() };
     let mail = broker::shared(&api).await?;
     let timeout_sec = number(args, "timeout_sec", 180.0);
-    if args.get("wait_for_reply").map_or(true, truthy) {
+    if args.get("wait_for_reply").is_none_or(truthy) {
         // External coding agents run until they finish or the person stops them.
         let external = base["coding_agent"] != "ducky";
         let wait = if external { 0.0 } else { timeout_sec.clamp(5.0, 900.0) };
@@ -1050,7 +1050,7 @@ async fn recycle_member(args: &Value, who: &Value) -> Out {
         "coding_agent": Some(pystr_or(&member["coding_agent"])).filter(|a| !a.is_empty()).unwrap_or_else(|| "ducky".into()),
         "model": pystr_or(&member["model"]),
     });
-    if args.get("wait_for_reply").map_or(true, truthy) {
+    if args.get("wait_for_reply").is_none_or(truthy) {
         // Whatever the hand-off left of the call's budget; the member keeps working after.
         let outcome = run_and_wait(&api, &old_id, &spawn_text, &mode, &parent, budget.reply(timeout_sec), false).await;
         return Ok(merged(base, outcome));

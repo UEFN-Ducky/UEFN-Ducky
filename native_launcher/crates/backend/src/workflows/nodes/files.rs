@@ -58,7 +58,7 @@ pub fn file_ref(path: &str, kind: &str) -> Value {
 
 /// `is_file_ref`.
 pub fn is_file_ref(value: &Value) -> bool {
-    value.get("path").is_some_and(|p| super::super::expr::truthy(p)) && value.get("kind").is_some_and(Value::is_string)
+    value.get("path").is_some_and(super::super::expr::truthy) && value.get("kind").is_some_and(Value::is_string)
 }
 
 /// The path a wired value names: a file ref's `path`, or the text itself.
@@ -165,7 +165,7 @@ pub fn quote(text: &str) -> String {
 
 fn served(path: &str) -> bool {
     let ext = ext_of(path);
-    kind_of(path, "") != "" && !NOT_SERVED.contains(&ext.as_str())
+    !kind_of(path, "").is_empty() && !NOT_SERVED.contains(&ext.as_str())
 }
 
 /// `media_url`: the loopback link the editor shows this file through ("" when it can't be shown).

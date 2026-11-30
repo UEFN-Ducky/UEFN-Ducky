@@ -96,12 +96,12 @@ impl Registry {
     /// `normalize_coding_agent`: the agent id a name or alias means; "ducky" for none.
     pub fn normalize(&self, value: Option<&str>) -> String {
         let raw = value.filter(|v| !v.is_empty()).unwrap_or("ducky");
-        let mut key = raw.trim().to_lowercase().replace('-', "_").replace(' ', "_");
+        let mut key = raw.trim().to_lowercase().replace(['-', ' '], "_");
         if key == "embedded" || key == "default" {
             key = "ducky".into();
         }
         // One lookup in the alias table; a later agent's alias wins, as in Python's dict.
-        let aliased = self.registrations.iter().filter(|(_, reg)| reg.aliases.iter().any(|alias| truthy(alias) && agent_key(&pystr(alias)) == key)).last();
+        let aliased = self.registrations.iter().rfind(|(_, reg)| reg.aliases.iter().any(|alias| truthy(alias) && agent_key(&pystr(alias)) == key));
         if let Some((aid, _)) = aliased {
             key = aid.clone();
         }
@@ -224,7 +224,7 @@ pub fn coding_agents_dict(registry: &Registry, saved: &Value) -> Map<String, Val
                 merged.insert(field, value);
             }
         }
-        let enabled = merged.get("enabled").map_or(true, truthy);
+        let enabled = merged.get("enabled").is_none_or(truthy);
         merged.insert("enabled".into(), json!(enabled));
         let cli_path = merged.get("cli_path").filter(|v| truthy(v)).map(pystr).unwrap_or_default();
         merged.insert("cli_path".into(), json!(cli_path));

@@ -862,11 +862,10 @@ pub async fn announce_private_member_talk(api: &Api, member_id: &str) -> bool {
     let (mut origin, mut asked, mut reply) = (String::new(), String::new(), String::new());
     for msg in rows.iter().rev() {
         match msg["role"].as_str() {
-            Some("assistant") => {
-                if reply.is_empty() {
+            Some("assistant")
+                if reply.is_empty() => {
                     reply = [&msg["content"], &msg["text"]].into_iter().find(|v| truthy(v)).and_then(Value::as_str).unwrap_or_default().trim().to_string();
                 }
-            }
             Some("user") => {
                 let plain = message_plain_text(msg);
                 if reply.is_empty() || truthy(&msg["group_briefing"]) || plain.is_empty() {

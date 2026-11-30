@@ -537,7 +537,7 @@ impl Writer {
         Self::ask_first(&request, &lock_paths)?;
         let _held = self.lock_many(&lock_paths)?;
         if ai {
-            let lexical = |rel: &str| root.join(posix_full_path(rel).is_empty().then(|| normalize_rel(rel)).unwrap_or_else(|| rel.to_string()));
+            let lexical = |rel: &str| root.join(if posix_full_path(rel).is_empty() { normalize_rel(rel) } else { rel.to_string() });
             ignore::require_ai_mutation(&self.ignore, &self.protected, &lexical(&change.path))?;
             ignore::require_ai_mutation(&self.ignore, &self.protected, &full)?;
             if let (Some((_, src_full, _)), Some(from)) = (&source, change.op.source()) {

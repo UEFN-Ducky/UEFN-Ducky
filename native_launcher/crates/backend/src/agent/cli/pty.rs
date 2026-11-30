@@ -152,7 +152,7 @@ pub async fn run_cli_in_terminal(
                 ..Default::default()
             };
         };
-        let ok = info.get("ok").map_or(true, crate::store::pyjson::truthy);
+        let ok = info.get("ok").is_none_or(crate::store::pyjson::truthy);
         let error = info["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("agent exited with error").to_string();
         return done(ok, output, error);
     }

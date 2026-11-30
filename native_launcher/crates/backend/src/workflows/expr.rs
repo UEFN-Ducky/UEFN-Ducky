@@ -127,7 +127,7 @@ fn tokens(s: &[char]) -> Result<Vec<(Tok, usize)>, String> {
         if let Some(end) = number_end(s, start) {
             let raw: String = s[start..end].iter().collect();
             let value = if raw.contains(['.', 'e', 'E']) {
-                raw.parse::<f64>().ok().and_then(|f| serde_json::Number::from_f64(f)).map_or(Value::Null, Value::Number)
+                raw.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or(Value::Null, Value::Number)
             } else {
                 raw.parse::<i64>().map(Value::from).unwrap_or_else(|_| raw.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or(Value::Null, Value::Number))
             };
@@ -577,7 +577,7 @@ fn function(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
             }
             let n = as_number(&a0);
             let digits = arg(args, 1);
-            if args.len() > 1 && truthy(&digits) && digits != Value::from(0) {
+            if args.len() > 1 && truthy(&digits) && digits != 0 {
                 match (to_int(as_number(&digits)), n) {
                     (Err(why), _) => Err(format!("round(): {why}")),
                     (Ok(_), Num::I(i)) => Ok(Value::from(i)),

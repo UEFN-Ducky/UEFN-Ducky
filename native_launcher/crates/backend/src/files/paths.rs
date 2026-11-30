@@ -150,7 +150,7 @@ pub fn is_content_root(root: &Path) -> bool {
 /// Anywhere under `root`, any file type.
 pub fn require_inside_project(file_path: &Path, root: &Path) -> Result<(), String> {
     match rel_from_root(file_path, root) {
-        Some(rel) if rel != "." && !rel.split('/').next().is_some_and(|top| top == "..") => Ok(()),
+        Some(rel) if rel != "." && rel.split('/').next().is_none_or(|top| top != "..") => Ok(()),
         _ => Err(WRITE_OUTSIDE_PROJECT_FORBIDDEN.into()),
     }
 }

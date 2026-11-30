@@ -99,7 +99,7 @@ fn opened(chat: &Value, open_tab: bool) -> Value {
 pub async fn group_create(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let name = arg(&args, "name");
     let title = if name.trim().is_empty() { "Group" } else { name.trim() };
-    let open_tab = args.get("open_tab").map_or(true, truthy);
+    let open_tab = args.get("open_tab").is_none_or(truthy);
     let sidebar = sidebar(&api).await?;
     let made = {
         let _one = FOLDER_WRITE.lock().await;
@@ -156,7 +156,7 @@ pub async fn group_add_member(api: Arc<Api>, args: Fields) -> Result<Value, Stri
         return Ok(refused("Cannot add a group hub as a leaf member"));
     }
     let as_leader = args.get("as_leader").is_some_and(truthy);
-    let move_folder = args.get("move_folder").map_or(true, truthy);
+    let move_folder = args.get("move_folder").is_none_or(truthy);
     let folders = sidebar.folders().await?;
     let folder_id = group_folder(&group, &folders);
     if folder_id.is_empty() {

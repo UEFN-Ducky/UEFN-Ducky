@@ -74,8 +74,8 @@ struct Tools {
 impl Tools {
     fn add(&mut self, row: Value, home: Home) {
         let Some(name) = row["name"].as_str().filter(|n| !n.is_empty() && !EXCLUDED_TOOLS.contains(n)).map(str::to_string) else { return };
-        if !self.homes.contains_key(&name) {
-            self.homes.insert(name, home);
+        if let std::collections::hash_map::Entry::Vacant(e) = self.homes.entry(name) {
+            e.insert(home);
             self.rows.push(row);
         }
     }

@@ -3,7 +3,7 @@
 //! inside `spawn_blocking`, with the call's one [`Pass`].
 #![allow(clippy::disallowed_methods)] // the whole module runs inside spawn_blocking
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
@@ -53,7 +53,7 @@ fn pack_file(pass: &Pass, pid: &str) -> Result<PathBuf, String> {
     if path.is_file() { Ok(path) } else { Err(format!("Pack not found: {pid}")) }
 }
 
-fn rewrite(path: &PathBuf, edit: impl FnOnce(&mut Fields)) -> Result<(), String> {
+fn rewrite(path: &Path, edit: impl FnOnce(&mut Fields)) -> Result<(), String> {
     let (mut meta, body) = parse(&read(path).unwrap_or_default());
     edit(&mut meta);
     write_text(path, &serialize(&meta, &body)).map_err(io)

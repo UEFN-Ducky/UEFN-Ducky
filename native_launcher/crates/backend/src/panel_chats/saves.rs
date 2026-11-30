@@ -70,7 +70,7 @@ pub async fn heal_usage_orphaned_turn(chats: &Chats, who: &Who, doc: &Value, sen
 pub async fn heal_usage_orphaned_turns_for_project(chats: &Chats, who: &Who, project_id: &str, sent_before: Option<f64>) -> Result<Vec<String>> {
     let mut healed = Vec::new();
     for stub in chats.conv_list(who.clone(), project_id.to_string(), false).await? {
-        if !stub["token_usage"]["calls"].as_array().is_some_and(|c| !c.is_empty()) {
+        if stub["token_usage"]["calls"].as_array().is_none_or(|c| c.is_empty()) {
             continue;
         }
         let Some(doc) = chats.conv_get(who.clone(), pystr(&stub["id"]), Some(project_id.to_string()), true).await? else { continue };

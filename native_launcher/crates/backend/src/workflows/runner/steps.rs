@@ -529,10 +529,10 @@ pub fn agent_decides(said: &str, equals: &str) -> bool {
     let words: Vec<&str> = low.split_whitespace().collect();
     let padded = format!(" {low} ");
     let has = |t: &&str| words.contains(t) || padded.contains(&format!(" {t} "));
-    if NO.iter().any(|t| has(t)) {
+    if NO.iter().any(&has) {
         return false;
     }
-    if YES.iter().any(|t| has(t)) {
+    if YES.iter().any(has) {
         return true;
     }
     !low.is_empty()

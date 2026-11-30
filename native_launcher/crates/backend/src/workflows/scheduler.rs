@@ -91,7 +91,7 @@ fn field_match(pat: &str, value: i64) -> bool {
 /// `store.runs_here`: Local workflows run where they live, a shared one only where someone
 /// switched on "Run on this PC".
 fn runs_here(wf: &Value) -> bool {
-    wf["owner"].get("kind").map_or(true, |kind| *kind == LOCAL) || truthy(&wf["run_here"])
+    wf["owner"].get("kind").is_none_or(|kind| *kind == LOCAL) || truthy(&wf["run_here"])
 }
 
 /// `float(x or 0)`. ponytail: text that is no number reads 0 (Python's tick failed on it).

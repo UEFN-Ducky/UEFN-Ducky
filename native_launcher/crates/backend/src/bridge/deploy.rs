@@ -305,7 +305,7 @@ fn walk(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
         let r = rel.join(&name);
         if entry.file_type().is_ok_and(|t| t.is_dir()) {
             walk(root, &r, out);
-        } else if !r.extension().is_some_and(|x| x == "pyc") {
+        } else if r.extension().is_none_or(|x| x != "pyc") {
             out.push(r);
         }
     }

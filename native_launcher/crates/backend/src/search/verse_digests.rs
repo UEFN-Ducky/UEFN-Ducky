@@ -440,7 +440,7 @@ pub fn api(place: &Place, name: &str, max_chars: i64) -> Result<Value, String> {
                 }
             }
         }
-        suggestions.sort_by(|a, b| (a.chars().count(), a.to_lowercase()).cmp(&(b.chars().count(), b.to_lowercase())));
+        suggestions.sort_by_key(|a| (a.chars().count(), a.to_lowercase()));
     }
     let mut out = Map::new();
     out.insert("name".into(), json!(q));

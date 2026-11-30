@@ -26,7 +26,6 @@ pub const MAX_TRIES: u32 = 200;
 /// The host that worked is tried first this long.
 const ALT_KEEP_S: f64 = 24.0 * 3600.0;
 const ALT_PATHS: [&str; 1] = ["/api/v1/files/"];
-const CHUNK: usize = 256 * 1024;
 
 /// Why a download stopped.
 #[derive(Clone, Debug, PartialEq)]

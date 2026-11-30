@@ -76,7 +76,7 @@ fn launcher_exe() -> PathBuf {
 }
 
 fn versions(api: &Api) -> Versions {
-    Versions::of(&api.repos.data_dir())
+    Versions::of(api.repos.data_dir())
 }
 
 /// What a start of another version is: its program, arguments, folder and environment.

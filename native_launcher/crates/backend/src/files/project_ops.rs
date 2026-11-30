@@ -278,7 +278,7 @@ impl<'a> Ops<'a> {
             }
         }
         let name = file_name(rel);
-        stem_suffix(&name).1.is_empty().then(|| is_known_text_filename(&name)).unwrap_or(true)
+        if stem_suffix(&name).1.is_empty() { is_known_text_filename(&name) } else { true }
     }
 
     /// `create_project_folder`. ponytail: a folder is not a file, so it is made here and

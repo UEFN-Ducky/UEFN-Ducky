@@ -433,7 +433,7 @@ pub async fn pending_question(api: &Api, conv_id: &str) -> Result<Option<Value>,
         }
     }
     Ok(oldest.map(|(rid, slot)| {
-        let first = questions(slot).first().cloned().filter(|q| truthy(q)).unwrap_or_else(|| json!({}));
+        let first = questions(slot).first().cloned().filter(truthy).unwrap_or_else(|| json!({}));
         let text = [&first["prompt"], slot.params.get("title").unwrap_or(&Value::Null)].into_iter().find(|v| truthy(v)).map(pystr).unwrap_or_default();
         json!({"request_id": rid, "text": text, "since": slot.asked_at})
     }))

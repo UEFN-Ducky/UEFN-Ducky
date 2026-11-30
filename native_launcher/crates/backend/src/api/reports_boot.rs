@@ -304,7 +304,7 @@ fn earlier_faults(text: &str, starts: &[usize]) -> String {
             let stripped = FAULT_HEAD.replace_all(first, "");
             let stripped = stripped.trim_start_matches([' ', ':']);
             let fault = if stripped.is_empty() { first } else { stripped };
-            let frames = CRASHED_TOP.captures(dump).map(|top| top[1].lines().map(str::trim).filter(|frame| !frame.is_empty()).map(str::to_string).collect()).unwrap_or_else(Vec::new);
+            let frames: Vec<String> = CRASHED_TOP.captures(dump).map(|top| top[1].lines().map(str::trim).filter(|frame| !frame.is_empty()).map(str::to_string).collect()).unwrap_or_default();
             std::iter::once(fault.to_string()).chain(frames).collect::<Vec<_>>().join("; ")
         })
         .collect();
@@ -426,7 +426,7 @@ pub fn build_report(previous: &Fields, native: &str, restarted: bool, dumps: &[V
         let said = |name: &str| dump.get(name).map_or_else(|| "None".to_string(), pystr);
         lines.push(format!("Crash dump {}: {}", said("name"), said("summary")));
     }
-    if let Some(cause) = dumps.iter().filter_map(|dump| dump.get("cause").filter(|v| truthy(v))).last() {
+    if let Some(cause) = dumps.iter().filter_map(|dump| dump.get("cause").filter(|v| truthy(v))).next_back() {
         lines.push(format!("Why: {}", pystr(cause)));
     }
     if let Some(beat) = previous.get("heartbeat").and_then(Value::as_object).filter(|beat| beat.get("at").is_some_and(truthy)) {

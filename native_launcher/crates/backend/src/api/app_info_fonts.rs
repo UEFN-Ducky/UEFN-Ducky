@@ -74,7 +74,7 @@ pub async fn cache_google_font(family: &str) -> Value {
         Ok(None) => json!({"ok": true, "href": href, "cached": false}),
         Ok(Some(missing)) => json!({"ok": false, "error": missing}),
         Err(failed) => {
-            let _ = std::fs::remove_dir_all(&part);
+            let _ = tokio::fs::remove_dir_all(&part).await;
             json!({"ok": false, "error": format!("couldn't download {name}: {failed}")})
         }
     }
@@ -95,19 +95,19 @@ async fn download(name: &str, slug: &str, folder: &Path, part: &Path) -> Result<
     if urls.is_empty() || urls.len() > MAX_FILES {
         return Ok(Some(format!("Google Fonts has no font named '{name}'")));
     }
-    std::fs::create_dir_all(part).map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(part).await.map_err(|e| e.to_string())?;
     for (i, url) in urls.iter().enumerate() {
         if !url.starts_with(FONT_HOST) {
             continue;
         }
-        std::fs::write(part.join(format!("{i}.woff2")), get(&client, url, MAX_FONT_BYTES).await?).map_err(|e| e.to_string())?;
+        tokio::fs::write(part.join(format!("{i}.woff2")), get(&client, url, MAX_FONT_BYTES).await?).await.map_err(|e| e.to_string())?;
         css = css.replace(&format!("url({url})"), &format!("url(/__fonts/{slug}/{i}.woff2)"));
     }
-    std::fs::write(part.join("font.css"), css).map_err(|e| e.to_string())?;
+    tokio::fs::write(part.join("font.css"), css).await.map_err(|e| e.to_string())?;
     if folder.exists() {
-        let _ = std::fs::remove_dir_all(folder);
+        let _ = tokio::fs::remove_dir_all(folder).await;
     }
-    std::fs::rename(part, folder).map_err(|e| e.to_string())?;
+    tokio::fs::rename(part, folder).await.map_err(|e| e.to_string())?;
     Ok(None)
 }
 

@@ -47,6 +47,7 @@ pub fn fixed(scheme: &str) -> String {
 /// `getproxies_macosx_sysconf`: `scheme`'s proxy in `scutil --proxy`'s dictionary
 /// (`HTTPSEnable : 1`, `HTTPSProxy : host`, `HTTPSPort : 8443`), as `http://host:port`;
 /// empty when it is off or named nowhere. Only http and https, as Python reads.
+#[cfg(any(target_os = "macos", test))]
 pub fn from_scutil(text: &str, scheme: &str) -> String {
     let prefix = match scheme {
         "http" => "HTTP",

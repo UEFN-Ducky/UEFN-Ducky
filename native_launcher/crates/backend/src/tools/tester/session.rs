@@ -107,6 +107,7 @@ pub async fn session_probe(who: &Value) -> Value {
     Value::Object(out)
 }
 
+#[allow(clippy::manual_clamp)] // clamp passes NaN through, and from_secs_f64(NaN) panics; max/min give 1 s
 fn deadline(timeout_s: f64) -> Instant {
     Instant::now() + Duration::from_secs_f64(timeout_s.max(1.0).min(WAIT_CAP_S))
 }

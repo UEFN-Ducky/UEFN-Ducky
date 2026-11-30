@@ -112,9 +112,9 @@ mod tests {
             many = recorded(many, &format!("t|{n}"), 1.0);
         }
         assert_eq!(many.len(), MAX_KEYS);
-        assert!(!many.contains_key("t|0") && many.keys().last().map(String::as_str) == Some("t|200"));
+        assert!(!many.contains_key("t|0") && many.keys().next_back().map(String::as_str) == Some("t|200"));
         // A run recorded again moves to the end: it is the newest.
         let again = recorded(many, "t|1", 2.0);
-        assert_eq!(again.keys().last().map(String::as_str), Some("t|1"));
+        assert_eq!(again.keys().next_back().map(String::as_str), Some("t|1"));
     }
 }

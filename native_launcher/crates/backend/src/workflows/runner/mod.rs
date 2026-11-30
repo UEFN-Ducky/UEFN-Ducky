@@ -627,7 +627,7 @@ fn walk(run: &mut Runner, flow: &mut Flow, ctx: &mut Fields, starts: &[String], 
         let ntype = text(node.get("type"));
         let label = label_of(&node);
         run.live_step(&nid, "running", came_from.get(&nid).map(String::as_str).unwrap_or_default(), &label, "");
-        let mut follow = |queue: &mut VecDeque<String>, came_from: &mut HashMap<String, String>, targets: Vec<String>| {
+        let follow = |queue: &mut VecDeque<String>, came_from: &mut HashMap<String, String>, targets: Vec<String>| {
             for target in targets {
                 came_from.entry(target.clone()).or_insert_with(|| nid.clone());
                 queue.push_back(target);

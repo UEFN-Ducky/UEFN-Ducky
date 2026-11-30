@@ -98,7 +98,7 @@ pub async fn save_header_visibility(api: Arc<Api>, args: Fields) -> Result<Value
 
 /// What a Remote View viewer may not call (`sorted(REMOTE_DENY | OFF_PC_DENY)`).
 pub async fn remote_deny_methods(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
-    Ok(REMOTE_DENY_METHODS.iter().copied().collect::<Vec<_>>().into())
+    Ok(REMOTE_DENY_METHODS.to_vec().into())
 }
 
 /// `duckyos_account.REMOTE_DENY | OFF_PC_DENY`, sorted. `test_panel_rest_workspace` holds
@@ -311,7 +311,7 @@ pub async fn save_editor_workspace(api: Arc<Api>, args: Fields) -> Result<Value,
         Some(Value::Object(data)) => data.clone(),
         _ => Map::new(),
     };
-    let origin = data.shift_remove("origin").filter(|o| truthy(o)).map(|o| pystr(&o)).unwrap_or_default();
+    let origin = data.shift_remove("origin").filter(truthy).map(|o| pystr(&o)).unwrap_or_default();
     let slug = project_slug(&project_root(&api).await?);
     if slug != "_no_project" {
         let mut snapshot = normalize_snapshot(&Value::Object(data));

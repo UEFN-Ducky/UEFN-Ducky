@@ -536,7 +536,7 @@ fn declaration(raw: &Lit, chars: &[char]) -> (Value, Vec<Value>) {
         err(raw.key_at("kind"), "kind is \"step\" (white pins, runs in line) or \"value\" (runs when its value is needed).".into(), "error");
         kind = json!("step");
     }
-    let mut rows = |key: &str, err: &mut dyn FnMut(usize, String, &str)| -> Vec<(usize, Lit)> {
+    let rows = |key: &str, err: &mut dyn FnMut(usize, String, &str)| -> Vec<(usize, Lit)> {
         match raw.get(key) {
             None => Vec::new(),
             Some(Lit::Arr(_, items)) => items.clone(),
@@ -546,7 +546,7 @@ fn declaration(raw: &Lit, chars: &[char]) -> (Value, Vec<Value>) {
             }
         }
     };
-    let mut pins = |key: &str, err: &mut dyn FnMut(usize, String, &str)| -> Vec<Value> {
+    let pins = |key: &str, err: &mut dyn FnMut(usize, String, &str)| -> Vec<Value> {
         let mut out: Vec<Value> = Vec::new();
         for (index, row) in rows(key, err) {
             if !matches!(row, Lit::Obj(..)) {
@@ -654,7 +654,7 @@ fn declaration(raw: &Lit, chars: &[char]) -> (Value, Vec<Value>) {
         }
         settings.push(field);
     }
-    let mut names = |key: &str, sink: &mut dyn FnMut(usize, String, &str)| -> Vec<(usize, String)> {
+    let names = |key: &str, sink: &mut dyn FnMut(usize, String, &str)| -> Vec<(usize, String)> {
         let mut out: Vec<(usize, String)> = Vec::new();
         for (index, item) in rows(key, sink) {
             match item.plain() {

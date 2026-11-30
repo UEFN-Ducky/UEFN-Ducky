@@ -732,7 +732,7 @@ async fn release_plugin_of(api: &Api, workflow_id: &str, payload: &Fields) -> St
 
 /// `_failed_step_lines`: the failed step's name and the end of its output.
 fn failed_step_lines(steps: &Value) -> Vec<String> {
-    let Some(step) = steps.as_array().into_iter().flatten().filter(|s| s.is_object() && s["ok"] == false).last() else { return Vec::new() };
+    let Some(step) = steps.as_array().into_iter().flatten().rfind(|s| s.is_object() && s["ok"] == false) else { return Vec::new() };
     let name = [&step["label"], &step["type"], &step["id"]].into_iter().find(|v| truthy(v)).map(pystr).unwrap_or_else(|| "None".into());
     let mut lines = vec![format!("Failed step: {name}")];
     let (mut todo, mut tail) = (VecDeque::from([step.clone()]), String::new());

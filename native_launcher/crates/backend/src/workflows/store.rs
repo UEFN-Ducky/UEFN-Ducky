@@ -44,8 +44,8 @@ const BAD_ID: &str = "Workflow ids use lowercase letters, digits, '.', '_' and '
 pub const NOT_FOUND: &str = "workflow not found";
 pub const SPACES: &str = "Shared workflow spaces are still answered by the Python backend.";
 pub const LEGACY: &str = "Older workflows on this PC are still being moved into this account.";
-/// ponytail: Custom code nodes are checked by `code_check` (R6.2); until it is here, a save
-/// or copy holding one is refused rather than stored unchecked.
+// ponytail: Custom code nodes are checked by `code_check` (R6.2); until it is here, a save
+// or copy holding one is refused rather than stored unchecked.
 
 /// One save at a time (`_SAVE_LOCK`): a read-merge-write never interleaves with another.
 pub(super) static SAVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

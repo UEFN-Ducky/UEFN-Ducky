@@ -870,7 +870,7 @@ fn find(access: &Access, args: &Value) -> Result<String, String> {
     policy.require(&start)?;
     let deadline = Instant::now() + Duration::from_secs(SEARCH_SECONDS);
     let (mut found, mut note, mut seen, mut timed_out): (Vec<String>, String, Option<i64>, bool) = (Vec::new(), String::new(), None, false);
-    let mut take = |full: &Path, found: &mut Vec<String>, note: &mut String| -> bool {
+    let take = |full: &Path, found: &mut Vec<String>, note: &mut String| -> bool {
         if policy.denied(full) {
             return true;
         }

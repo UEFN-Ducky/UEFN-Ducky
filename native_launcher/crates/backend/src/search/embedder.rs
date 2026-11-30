@@ -107,7 +107,7 @@ impl Embedder {
     pub fn load(folder: &Path) -> Result<Embedder, String> {
         let (rows, dim, halves) = load_npy(&folder.join(MATRIX_FILE))?;
         let config: Value = read(&folder.join("config.json")).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
-        let normalize = config.get("normalize").map_or(true, crate::store::pyjson::truthy);
+        let normalize = config.get("normalize").is_none_or(crate::store::pyjson::truthy);
         let mut tokenizer = Tokenizer::from_file(folder.join(TOKENIZER_FILE)).map_err(|e| format!("Exception: {e}"))?;
         tokenizer.with_padding(None);
         let truncation = tokenizers::TruncationParams { max_length: MAX_TOKENS, ..Default::default() };

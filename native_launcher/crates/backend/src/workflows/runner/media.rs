@@ -478,10 +478,6 @@ fn is_ready(backend: &Backend, plugins: &Plugins, specs: &Fields) -> bool {
     plugins.enabled.contains(&backend.plugin_id)
 }
 
-fn why_not(backend: &Backend) -> String {
-    format!("Turn on the {} plugin in the Store and add its API key.", backend.plugin)
-}
-
 fn default_row<'a>(rows: &'a [Backend], mine: &str, plugins: &Plugins, specs: &Fields) -> &'a Backend {
     rows.iter().find(|r| !mine.is_empty() && r.plugin_id == mine && is_ready(r, plugins, specs)).or_else(|| rows.iter().find(|r| is_ready(r, plugins, specs))).unwrap_or(&rows[0])
 }

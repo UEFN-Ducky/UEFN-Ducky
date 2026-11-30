@@ -20,7 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use super::orchestrator::Teams;
@@ -136,7 +136,7 @@ impl State {
                 }
                 self.inbox.entry(e.receiver_conv_id.clone()).or_default().push(e);
             }
-            "ring" => self.to_ring(Envelope::from_json(&event["e"])),
+            "ring" => self.push_ring(Envelope::from_json(&event["e"])),
             "id" => self.remember(&s(&event["id"]), event["out"].clone()),
             "ack" => {
                 let receiver = s(&event["receiver"]);
@@ -149,7 +149,7 @@ impl State {
                     if e.is_report {
                         self.take_report(e.clone());
                     }
-                    self.to_ring(e);
+                    self.push_ring(e);
                 }
             }
             "report" => {
@@ -219,7 +219,7 @@ impl State {
         self.reports.get(lead).is_some_and(|kept| kept.iter().any(|r| r.envelope.sender_conv_id == member))
     }
 
-    fn to_ring(&mut self, e: Envelope) {
+    fn push_ring(&mut self, e: Envelope) {
         let ring = self.ring.entry(e.receiver_conv_id.clone()).or_default();
         ring.push_back(e);
         if ring.len() > RING_MAX {
@@ -303,6 +303,7 @@ fn ratio(a: &str, b: &str) -> f64 {
     let longest = |alo: usize, ahi: usize, blo: usize, bhi: usize| {
         let (mut bi, mut bj, mut size) = (alo, blo, 0usize);
         let mut j2len: HashMap<usize, usize> = HashMap::new();
+        #[allow(clippy::needless_range_loop)] // difflib's indices, as Python's
         for i in alo..ahi {
             let mut next = HashMap::new();
             for &j in b2j.get(&a[i]).into_iter().flatten() {

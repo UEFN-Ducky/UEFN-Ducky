@@ -374,7 +374,7 @@ pub fn suggest_entries(entries: &[Value], text: &str, limit: usize) -> Vec<Strin
 
 /// `estimate_tokens`: about four characters a token.
 pub fn estimate_tokens(text: &str) -> usize {
-    (chars(text) + 3) / 4
+    chars(text).div_ceil(4)
 }
 
 #[cfg(test)]
