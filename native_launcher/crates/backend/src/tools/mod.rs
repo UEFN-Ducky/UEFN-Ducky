@@ -139,6 +139,7 @@ static TABLE: LazyLock<HashMap<&'static str, Run>> = LazyLock::new(table);
 pub fn uefn_tools() -> HashMap<&'static str, Run> {
     let mut tools = verse::tools();
     tools.extend(tester::suite::tools());
+    tools.extend(crate::tools_ext::table());
     tools
 }
 

@@ -28,6 +28,7 @@ pub mod files;
 pub mod live;
 pub mod mcp;
 pub mod notify;
+pub mod panel_chats;
 pub mod panel_misc;
 pub mod panel_rest;
 pub mod plugins;
@@ -39,6 +40,7 @@ pub mod sources;
 pub mod team_sync;
 pub mod terminals;
 pub mod tools;
+pub mod tools_ext;
 pub mod tools_uefn;
 pub mod tools_web;
 pub mod tools_window;
@@ -129,7 +131,7 @@ fn routes(api: Arc<api::Api>) -> Router {
         // Each area's own test routes.
         // `mcp::routes` holds `/mcp` itself and the tests' MCP probes.
         mcp = mcp::routes(Arc::clone(&api));
-        let areas: [fn(Arc<api::Api>) -> Router; 22] = [
+        let areas: [fn(Arc<api::Api>) -> Router; 24] = [
             files::routes,
             search::routes,
             skills::routes,
@@ -145,7 +147,9 @@ fn routes(api: Arc<api::Api>) -> Router {
             voice::routes,
             plugins::routes,
             panel_rest::routes,
+            panel_chats::routes,
             panel_misc::routes,
+            tools_ext::routes,
             agent_host::routes,
             app_services::routes,
             team_sync::routes,

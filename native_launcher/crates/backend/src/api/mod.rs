@@ -23,6 +23,8 @@ pub mod shared;
 pub mod site;
 pub mod update;
 pub mod usage;
+/// The app's own usage events by the name Python gives them (`frontend/usage_events.py`).
+pub use usage::app_events as usage_events;
 pub mod verse;
 
 use std::collections::HashMap;
@@ -44,7 +46,7 @@ pub(crate) fn uuid4() -> String {
 /// then each area's own `methods()`. A name two tables give panics at start.
 pub fn methods() -> HashMap<&'static str, Method> {
     let mut all = own_methods();
-    let areas: [(&str, fn() -> HashMap<&'static str, Method>); 22] = [
+    let areas: [(&str, fn() -> HashMap<&'static str, Method>); 24] = [
         ("files", crate::files::methods),
         ("ducky_link", crate::ducky_link::methods),
         ("notify", crate::notify::methods),
@@ -61,7 +63,9 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ("voice", crate::voice::methods),
         ("plugins", crate::plugins::methods),
         ("panel_rest", crate::panel_rest::methods),
+        ("panel_chats", crate::panel_chats::methods),
         ("panel_misc", crate::panel_misc::methods),
+        ("tools_ext", crate::tools_ext::methods),
         ("agent_host", crate::agent_host::methods),
         ("app_services", crate::app_services::methods),
         ("team_sync", crate::team_sync::methods),
