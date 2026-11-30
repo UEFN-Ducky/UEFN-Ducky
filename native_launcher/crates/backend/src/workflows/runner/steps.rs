@@ -212,6 +212,7 @@ fn servers(run: &Runner, cfg: &Fields) -> Fields {
         }
         let end = (Instant::now() + Duration::from_secs_f64(every)).min(deadline);
         while Instant::now() < end && !run.cancelled() {
+            #[allow(clippy::disallowed_methods)] // a run is on its blocking thread
             std::thread::sleep(Duration::from_millis(200).min(end.saturating_duration_since(Instant::now())));
         }
     };

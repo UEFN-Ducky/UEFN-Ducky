@@ -9,10 +9,11 @@
 //! (`clippy.toml` lists the calls that are refused anywhere else).
 
 #![deny(clippy::await_holding_lock, clippy::disallowed_methods)]
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // test fixtures may block their own runtime
 // Shape lints, not bugs: the ports keep Python's signatures and return types.
 #![allow(clippy::type_complexity, clippy::too_many_arguments, clippy::result_large_err, clippy::large_enum_variant, clippy::result_unit_err)]
-// Conditions and sorts written as Python's are; clippy's rewrites (`!(a || b && c)`) read worse.
-#![allow(clippy::nonminimal_bool, clippy::unnecessary_sort_by)]
+// Conditions, loops and sorts written as Python's are; clippy's rewrites (`!(a || b && c)`) read worse.
+#![allow(clippy::nonminimal_bool, clippy::unnecessary_sort_by, clippy::needless_range_loop)]
 // ponytail: tools/core/window.rs, tools_window/win.rs and sandbox/programs.rs each declare the
 // Win32 calls they use (HWND as isize in one, a pointer in another: the same ABI on Windows).
 // One shared win32 module would let this go.

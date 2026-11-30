@@ -235,7 +235,7 @@ pub fn routes(api: Arc<Api>) -> Router {
     };
     let spaces = |State(api): State<Arc<Api>>, Path(function): Path<String>, Json(body): Json<Value>| async move {
         match api.repos.store().await {
-            Ok(store) => Json(spaces::probe(store, &api.repos.data_dir(), &function, &body).await),
+            Ok(store) => Json(spaces::probe(store, api.repos.data_dir(), &function, &body).await),
             Err(error) => Json(json!({"ok": false, "error": error.to_string()})),
         }
     };
@@ -247,7 +247,7 @@ pub fn routes(api: Arc<Api>) -> Router {
     };
     let panel_presence = |State(api): State<Arc<Api>>, Path(function): Path<String>, Json(body): Json<Value>| async move {
         match api.repos.store().await {
-            Ok(store) => Json(panel_presence::probe(store, &api.repos.data_dir(), &function, &body).await),
+            Ok(store) => Json(panel_presence::probe(store, api.repos.data_dir(), &function, &body).await),
             Err(error) => Json(json!({"ok": false, "error": error.to_string()})),
         }
     };
@@ -261,7 +261,7 @@ pub fn routes(api: Arc<Api>) -> Router {
         .route("/__rs/plugins/scopes/{function}", post(scopes))
         .route("/__rs/plugins/team/{function}", post(team))
         .route("/__rs/plugins/panel_presence/{function}", post(panel_presence))
-        .route("/__rs/plugins/model_gate/{function}", post(|State(api): State<Arc<Api>>, Path(function): Path<String>, Json(body): Json<Value>| async move { Json(model_gate::probe(&api.repos.data_dir(), &function, &body)) }))
+        .route("/__rs/plugins/model_gate/{function}", post(|State(api): State<Arc<Api>>, Path(function): Path<String>, Json(body): Json<Value>| async move { Json(model_gate::probe(api.repos.data_dir(), &function, &body)) }))
         .route("/__rs/plugins/spaces/{function}", post(spaces))
         .route("/__rs/plugins/host_cache/{function}", post(host_cache))
         .route("/__rs/plugins/platform/{function}", post(|Path(function): Path<String>, Json(body): Json<Value>| async move { Json(platform::probe(&function, &body)) }))

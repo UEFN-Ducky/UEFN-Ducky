@@ -9,6 +9,8 @@
 //! junctions). `ask_to_lend` (the person's Allow card) stays with `tools/panel/permission.rs`;
 //! its approved folders come in as `approved`.
 
+#![allow(clippy::disallowed_methods)] // sync file work only: async callers wrap it in spawn_blocking
+
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -27,15 +27,18 @@ fn init_text() -> String {
 }
 
 /// `Path.read_text`: universal newlines.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 fn read_text(path: &Path) -> std::io::Result<String> {
     Ok(std::fs::read_to_string(path)?.replace("\r\n", "\n"))
 }
 
 /// `Path.write_text`: Windows line ends on Windows.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 fn write_text(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, if cfg!(windows) { text.replace('\n', "\r\n") } else { text.to_string() })
 }
 
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 fn clear_python_cache(folder: &Path) {
     let cache = folder.join("__pycache__");
     if cache.is_dir() {
@@ -76,6 +79,7 @@ pub fn resolve_root(selection: &Path) -> Result<PathBuf, String> {
 
 /// `ignore_dot_ducky`: `.ducky` (one person's notes) added to the island's own `.loreignore`
 /// / `.urcignore`. Never creates either file. True when a file changed.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 fn ignore_dot_ducky(island: &Path) -> bool {
     let mut changed = false;
     for name in [".loreignore", ".urcignore"] {
@@ -128,6 +132,7 @@ fn dumps_tabs(value: &Value) -> String {
 
 /// The `.uefnproject` with Python turned on: `(file, its new text, its name)`; None when it
 /// is missing, unreadable or already on.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 fn python_flag_on(root: &Path) -> Option<(PathBuf, String, String)> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "uefnproject")).collect();
     files.sort();
@@ -295,6 +300,7 @@ fn mtime(path: &Path) -> Option<f64> {
 }
 
 /// Every file under `root/rel`, relative to `root`; bytecode caches skipped like the copy did.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 fn walk(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root.join(rel)) else { return };
     for entry in entries.flatten() {
@@ -367,6 +373,7 @@ fn read_deploy_stamp(dest: &Path) -> (String, f64) {
 /// True when anything was written.
 /// ponytail: in place, not staged and swapped; Store plugin overlays under `listener/plugins/<id>/`
 /// stay as they are (Python's overlay step rebuilds them).
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 fn sync_listener(dest: &Path, version: &str) -> std::io::Result<bool> {
     let Some((src, bundled)) = listener_source() else { return Ok(false) };
     let pinned = std::env::var("UEFN_DUCKY_LISTENER_SRC").is_ok_and(|v| !v.trim().is_empty());
@@ -461,6 +468,7 @@ static AUTO_START_OFF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::
 
 /// `ensure_editor_auto_start`: Epic MCP's Auto Start on in UEFN's Editor.ini. True when the
 /// file was written; a missing Editor.ini is left alone.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 pub fn ensure_editor_auto_start(ini: &Path) -> bool {
     let Ok(bytes) = std::fs::read(ini) else { return false };
     let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");

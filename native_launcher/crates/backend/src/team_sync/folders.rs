@@ -9,6 +9,8 @@
 //! `api::project_paths::island_mount_name`. `current_project_root` stays with the settings
 //! reader's callers.
 
+#![allow(clippy::disallowed_methods)] // sync file work only: async callers wrap it in spawn_blocking
+
 use std::path::Path;
 use std::sync::LazyLock;
 

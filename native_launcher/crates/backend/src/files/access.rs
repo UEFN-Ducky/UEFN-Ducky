@@ -5,6 +5,8 @@
 //! write says how to allow Ducky ([`refusal_hint`]) only when Defender's log (event 1123,
 //! readable without admin rights) shows it refused that folder.
 
+#![allow(clippy::disallowed_methods)] // sync: async callers wrap it in spawn_blocking
+
 use std::path::Path;
 
 pub const LOG: &str = "Microsoft-Windows-Windows Defender/Operational";

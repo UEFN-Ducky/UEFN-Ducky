@@ -379,6 +379,7 @@ impl Notifier {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // the watcher's own thread
 fn sleep(stop: &AtomicBool, seconds: f64) {
     let deadline = Instant::now() + Duration::from_secs_f64(seconds);
     while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {

@@ -179,6 +179,7 @@ fn texts(doc: Option<Value>) -> Vec<String> {
 /// What this chat said to always allow ("*" = everything). A read that failed is retried:
 /// counted as "no rules" at once, a team whose chats allowed everything had its commands
 /// wait on cards nobody saw (Oct 12 2026).
+#[allow(clippy::disallowed_methods)] // a short retry on a store read that blocks anyway
 pub fn rules(rows: &dyn Rows, conv: &str) -> Vec<String> {
     if conv.is_empty() {
         return Vec::new();

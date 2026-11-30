@@ -109,7 +109,7 @@ pub async fn session_probe(who: &Value) -> Value {
 
 #[allow(clippy::manual_clamp)] // clamp passes NaN through, and from_secs_f64(NaN) panics; max/min give 1 s
 fn deadline(timeout_s: f64) -> Instant {
-    Instant::now() + Duration::from_secs_f64(timeout_s.max(1.0).min(WAIT_CAP_S))
+    Instant::now() + Duration::from_secs_f64(timeout_s.clamp(1.0, WAIT_CAP_S))
 }
 
 /// `wait_for_player`: polls the session until a player is in, or the wait (1–120 s) ends.

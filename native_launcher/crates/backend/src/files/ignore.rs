@@ -330,8 +330,8 @@ mod tests {
     fn strict_mode_protects_the_app_data() {
         let policy = IgnorePolicy::new(Vec::new(), Vec::new(), true);
         let data = std::env::temp_dir().join(format!("ducky-data-{}", std::process::id()));
-        assert_eq!(require_ai_mutation(&policy, &[data.clone()], &data.join("x.json")), Err(PROTECTED.into()));
+        assert_eq!(require_ai_mutation(&policy, std::slice::from_ref(&data), &data.join("x.json")), Err(PROTECTED.into()));
         let loose = IgnorePolicy::new(Vec::new(), Vec::new(), false);
-        assert_eq!(require_ai_mutation(&loose, &[data.clone()], &data.join("x.json")), Ok(()));
+        assert_eq!(require_ai_mutation(&loose, std::slice::from_ref(&data), &data.join("x.json")), Ok(()));
     }
 }

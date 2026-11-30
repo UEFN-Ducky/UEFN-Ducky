@@ -115,6 +115,7 @@ pub fn plugin_local_dir(data_dir: &Path, plugin_id: &str, name: &str) -> Result<
     Ok(folder)
 }
 
+#[allow(clippy::disallowed_methods)] // sync: `probe` runs it in spawn_blocking
 pub fn erase_plugin_local(data_dir: &Path, plugin_id: &str) {
     let pid = local_name(&plugin_id.trim().to_lowercase(), "");
     if !pid.is_empty() {
@@ -135,7 +136,8 @@ pub async fn probe(store: &Store, data_dir: &Path, function: &str, body: &Value)
         "panel_state" => Ok(panel_state(store, &text("plugin_id")).await),
         "plugin_local_dir" => plugin_local_dir(data_dir, &text("plugin_id"), &text("name")).map(|p| json!(p.to_string_lossy())),
         "erase_plugin_local" => {
-            erase_plugin_local(data_dir, &text("plugin_id"));
+            let (dir, id) = (data_dir.to_path_buf(), text("plugin_id"));
+            let _ = tokio::task::spawn_blocking(move || erase_plugin_local(&dir, &id)).await;
             Ok(Value::Null)
         }
         _ => Err(format!("unknown function: {function}")),

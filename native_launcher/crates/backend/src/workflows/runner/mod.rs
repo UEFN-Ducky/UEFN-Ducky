@@ -544,6 +544,7 @@ fn exec_node(run: &mut Runner, node: &Value, ctx: &Fields, values: Fields) -> Va
                 if run.cancelled() {
                     return json!({"ok": false, "stopped": true, "id": node.get("id"), "type": ntype, "label": label, "error": STOPPED});
                 }
+                #[allow(clippy::disallowed_methods)] // a run is on its blocking thread (module doc)
                 std::thread::sleep(Duration::from_millis(50).min(until.saturating_duration_since(Instant::now())));
             }
             stamp([("ok".to_string(), json!(true)), ("result".to_string(), json!({"waited": secs}))].into_iter().collect())

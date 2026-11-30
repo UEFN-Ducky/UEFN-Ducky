@@ -53,6 +53,7 @@ fn testing() -> bool {
 
 /// Start `argv` without waiting (some openers return only when the window closes), or
 /// record it under the tests. `stdin`: text piped in (the clipboard).
+#[allow(clippy::disallowed_methods)] // a short spawn; it waits only for a stdin-fed helper (the clipboard)
 pub(crate) fn launch(argv: Vec<String>, stdin: Option<Vec<u8>>) -> bool {
     if testing() {
         kept().opened.push(argv);
@@ -62,7 +63,6 @@ pub(crate) fn launch(argv: Vec<String>, stdin: Option<Vec<u8>>) -> bool {
     let mut command = Command::new(program);
     command.args(rest).stdout(Stdio::null()).stderr(Stdio::null());
     command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
-    #[allow(clippy::disallowed_methods)] // a short spawn; the opener runs on its own
     let Ok(mut child) = command.spawn() else { return false };
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
         let wrote = pipe.write_all(&bytes).is_ok();

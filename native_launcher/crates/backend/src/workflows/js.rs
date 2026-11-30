@@ -249,6 +249,7 @@ impl Job {
         }
     }
 
+    #[allow(clippy::disallowed_methods)] // the script runs on a blocking thread
     fn sleep(&self, seconds: f64) -> Result<Value, String> {
         let wait = if seconds.is_finite() { seconds.clamp(0.0, MAX_SLEEP_S) } else { 0.0 };
         let until = Instant::now() + Duration::from_secs_f64(wait);

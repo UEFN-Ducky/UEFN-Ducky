@@ -23,7 +23,7 @@ fn number(n: &Number) -> String {
         return n.to_string();
     }
     match n.as_f64() {
-        Some(f) if f == 0.0 => "0".into(),
+        Some(0.0) => "0".into(),
         // Display never prints an exponent, and prints 1.0 as "1".
         Some(f) if f.is_finite() => format!("{f}"),
         _ => "null".into(),

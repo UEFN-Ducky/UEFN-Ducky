@@ -5,6 +5,8 @@
 //! registers that panel RPC; it returns `[{path, name, thumbnail_url?}]`. Rows land in the
 //! plugin's tab; a folder Ducky already lists moves to that tab.
 
+#![allow(clippy::disallowed_methods)] // sync file work only: async callers wrap it in spawn_blocking
+
 use std::path::Path;
 
 use serde_json::{json, Value};

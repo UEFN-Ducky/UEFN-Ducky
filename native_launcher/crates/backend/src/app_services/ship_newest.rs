@@ -35,12 +35,14 @@ fn exe() -> String {
 }
 
 /// `_recent_ship_stamp`: the stamp names this version and exe, and is under ten minutes old.
+#[allow(clippy::disallowed_methods)] // one tiny stamp file
 pub fn stamp_fresh(data_dir: &Path, version: &str, exe: &str, at: f64) -> bool {
     let Some(stamp) = std::fs::read_to_string(data_dir.join(STAMP_FILE)).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else { return false };
     pystr(&stamp["version"]) == version && pystr(&stamp["exe"]) == exe && at - stamp.get("at").and_then(float).unwrap_or(0.0) < STAMP_FRESH_S
 }
 
 /// `_write_ship_stamp`.
+#[allow(clippy::disallowed_methods)] // one tiny stamp file
 pub fn write_stamp(data_dir: &Path, version: &str, exe: &str, at: f64) {
     let _ = std::fs::create_dir_all(data_dir);
     let _ = std::fs::write(data_dir.join(STAMP_FILE), json!({"version": version, "exe": exe, "at": at}).to_string());
@@ -118,7 +120,11 @@ pub async fn ship(api: &Arc<Api>, force_skills: bool, skip_if_recent: bool) -> V
     let field = |key: &str| settings.get(key).filter(|v| !v.is_null()).map(pystr).unwrap_or_default();
     let (root, antigravity) = (field("uefn_project_root").trim().to_string(), field("antigravity_config_path"));
     let (data_dir, version, exe) = (api.repos.data_dir().to_path_buf(), crate::api::site::app_version(), exe());
-    if skip_if_recent && !force_skills && stamp_fresh(&data_dir, version, &exe, now()) {
+    let fresh = {
+        let (dir, version, exe) = (data_dir.clone(), version.to_string(), exe.clone());
+        skip_if_recent && !force_skills && tokio::task::spawn_blocking(move || stamp_fresh(&dir, &version, &exe, now())).await.unwrap_or(false)
+    };
+    if fresh {
         out.push("ship_newest: skipped (same exe/version shipped recently)".into());
         refresh_inits(api, root, &mut out).await; // Fortnite updates wipe the Engine hook
         return out;

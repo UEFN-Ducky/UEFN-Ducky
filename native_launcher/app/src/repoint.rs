@@ -233,6 +233,7 @@ pub fn sibling_stub(exe: &Path) -> PathBuf {
 /// `native_child` = started by `native_switch.run_native`, which already decided.
 /// Always this launcher's window (up in ~0.1 s, the Python window in 1-2 s): `_setting` and
 /// `_crash_loop_active` are never called, so no settings or crash-loop file is read here.
+#[allow(clippy::too_many_arguments)] // mirrors the Python launcher's call
 pub fn before_start(
     exe: &Path,
     args: &[OsString],

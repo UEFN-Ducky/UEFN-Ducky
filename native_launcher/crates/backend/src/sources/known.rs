@@ -26,6 +26,7 @@ use crate::store::pyjson::{pystr, truthy};
 
 /// `read_uefnproject`: the island's first `*.uefnproject` as JSON, `{}` when missing or
 /// unreadable.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 pub fn read_uefnproject(root: &Path) -> Value {
     let mut found: Vec<PathBuf> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("uefnproject"))).collect();
     found.sort();
@@ -112,6 +113,7 @@ pub fn listing(known: &Known, opened: &HashMap<String, f64>, current: &str, plug
 /// The page's port (`panel_bind.panel_port`), one below the listener's.
 /// ponytail: the rule of `sandbox::panel_port` and `api/project_files/disk.rs`'s, both
 /// private there.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 fn panel_port() -> i64 {
     let pinned = std::env::var("UEFN_DUCKY_PANEL_PORT").ok().and_then(|port| port.trim().parse::<i64>().ok()).filter(|port| *port != 0);
     let saved = || {

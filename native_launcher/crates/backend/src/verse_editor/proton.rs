@@ -5,6 +5,8 @@
 //! `Fortnite_Studio` manifest. An Epic manifest whose editor is on a drive the prefix
 //! does not map stops the lookup with that refusal, as Python's `ValueError` does.
 
+#![allow(clippy::disallowed_methods)] // sync file work only: async callers wrap it in spawn_blocking
+
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};

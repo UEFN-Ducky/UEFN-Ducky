@@ -85,6 +85,7 @@ fn is_uplugin(path: &Path) -> bool {
 /// `project_kind.is_island_identity` (both the status match and `_resolve_project_root_arg`):
 /// the live mount is one of the island's names (its `.uefnproject` plugins and title, its
 /// `.uplugin` stems, flat and under `Plugins/*/`, its folder). Blocking: it reads the island.
+#[allow(clippy::disallowed_methods)] // a few small reads of one island folder
 pub(crate) fn is_island_identity(root: &Path, mount: &str) -> bool {
     let needle = mount.trim().to_lowercase();
     let mut names = vec![root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()];

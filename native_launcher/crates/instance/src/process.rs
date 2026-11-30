@@ -78,7 +78,7 @@ pub fn is_ducky_name(name: &str) -> bool {
 /// `pid` is a running Ducky. Alive with a name we can't read counts as Ducky: not knowing
 /// its name is no reason to give up on it (`webview_app._ducky_process_alive`).
 pub fn is_ducky(pid: u32) -> bool {
-    pid_alive(pid) && image_name(pid).map_or(true, |n| is_ducky_name(&n))
+    pid_alive(pid) && image_name(pid).is_none_or(|n| is_ducky_name(&n))
 }
 
 #[cfg(test)]

@@ -357,6 +357,8 @@ async fn list_archive(_args: &Value, _who: &Value) -> Out {
 }
 
 /// `project_flavor`: what a project is, for its icon.
+// ponytail: one top-level listing per project on the async worker; spawn_blocking if lists grow
+#[allow(clippy::disallowed_methods)]
 fn flavor(known: &Known, root: &str) -> &'static str {
     if root.trim().is_empty() {
         return "";

@@ -133,6 +133,7 @@ pub fn server_block(settings: &Map<String, Value>, command: &str) -> Value {
 // ---- files ----
 
 /// A file written through a temp file beside it, then moved over it.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -166,6 +167,7 @@ fn pretty(value: &Value, ascii: bool) -> String {
 }
 
 /// `read_json_object`: `{}` for a missing, unreadable or non-object file.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 fn read_json_object(path: &Path) -> Map<String, Value> {
     std::fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
@@ -176,6 +178,7 @@ fn normal(block: &Value) -> String {
 }
 
 /// `uefn_block_matches`.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 pub fn uefn_block_matches(path: &Path, expected: &Value) -> (bool, String) {
     if !path.is_file() {
         return (false, format!("Config not found: {}", path.display()));
@@ -276,6 +279,7 @@ fn join_marked(outside: &str, block: &str) -> String {
 }
 
 /// `merge_codex_config`: the marked block replaced; true when written.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 pub fn merge_codex_config(path: &Path, block: &Value) -> std::io::Result<bool> {
     let body = render_codex_block(block);
     let marked = format!("{TOML_BEGIN}\n{OPT_IN}\n{}\n{TOML_END}\n", body.trim_end());
@@ -293,6 +297,7 @@ pub fn merge_codex_config(path: &Path, block: &Value) -> std::io::Result<bool> {
 }
 
 /// `person_hooked_up`: the person added Ducky to Codex themselves (Settings > Apply).
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 pub fn person_hooked_up(path: &Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|text| split_marked(&text).1.is_some_and(|block| block.contains(OPT_IN)))
 }
@@ -300,6 +305,7 @@ pub fn person_hooked_up(path: &Path) -> bool {
 /// `remove_unasked_block`: the Ducky server older Ducky wrote into Codex unasked taken out
 /// (the marked block, and an unmarked `[mcp_servers.uefn]` that runs a UEFN-Ducky exe); the
 /// person's other settings stay. True when the file changed.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 pub fn remove_unasked_block(path: &Path) -> std::io::Result<bool> {
     if person_hooked_up(path) {
         return Ok(false);
@@ -405,6 +411,7 @@ fn stable_args(args: &Value) -> Vec<String> {
 }
 
 /// `codex_block_matches`: a trailing `--ducky-run-id` and extra env still match.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 pub fn codex_block_matches(path: &Path, expected: &Value) -> (bool, String) {
     if !path.is_file() {
         return (false, format!("Config not found: {}", path.display()));
@@ -447,6 +454,7 @@ pub fn render_opencode_block(block: &Value) -> Value {
 }
 
 /// `opencode_mcp._read`: a file with comments (JSONC) is an error, never rewritten.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
 fn read_opencode(path: &Path) -> Result<Map<String, Value>, String> {
     if !path.is_file() {
         return Ok(Map::new());

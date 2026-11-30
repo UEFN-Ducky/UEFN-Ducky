@@ -4,6 +4,8 @@
 //!
 //! ponytail: plain file IO on the calling task (one small file).
 
+#![allow(clippy::disallowed_methods)] // sync file work only: async callers wrap it in spawn_blocking
+
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};

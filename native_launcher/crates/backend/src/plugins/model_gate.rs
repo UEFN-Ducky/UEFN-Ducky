@@ -4,6 +4,8 @@
 //! ponytail: `block_reason` reads the calling run's identity and stays in the sidecar; it
 //! reads the file this module writes.
 
+#![allow(clippy::disallowed_methods)] // sync file work only: async callers wrap it in spawn_blocking
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 

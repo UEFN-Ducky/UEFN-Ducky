@@ -93,7 +93,7 @@ pub async fn remove() -> Value {
     while INSTALLING.load(Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let _ = media::blocking(|| std::fs::remove_dir_all(tools_root())).await;
+    let _ = tokio::fs::remove_dir_all(tools_root()).await;
     set("missing", 0.0, String::new());
     ffmpeg_status().await
 }

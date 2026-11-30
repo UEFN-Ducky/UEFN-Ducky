@@ -161,10 +161,8 @@ fn menu_rows(items: &[MenuRow]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for item in items {
         match item {
-            MenuRow::Separator => {
-                if out.last().is_some_and(|r| r.get("separator").is_none()) {
-                    out.push(json!({"separator": true}));
-                }
+            MenuRow::Separator if out.last().is_some_and(|r| r.get("separator").is_none()) => {
+                out.push(json!({"separator": true}));
             }
             MenuRow::Command { name, label, id, enabled } if !MENU_DROP.contains(&name.as_str()) => {
                 let label = label.replace("&&", "\0").replace('&', "").replace('\0', "&");

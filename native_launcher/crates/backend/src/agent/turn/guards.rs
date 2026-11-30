@@ -131,7 +131,7 @@ fn clause_around(text: &str, start: usize, end: usize) -> String {
 }
 
 fn in_inventory(text: &str, pos: usize) -> bool {
-    let heading = splitlines(&text[..pos]).into_iter().filter(|line| line.trim_start().starts_with('#')).last().unwrap_or_default();
+    let heading = splitlines(&text[..pos]).into_iter().rfind(|line| line.trim_start().starts_with('#')).unwrap_or_default();
     INVENTORY.is_match(heading)
 }
 

@@ -244,13 +244,6 @@ fn profile_from(shipped: &[Value], rows: &[Value], id: &str) -> Option<Value> {
     Some(normalize_profile(&Value::Object(raw), false))
 }
 
-/// The profile's model pick (`favorite_models`, one at most); empty: the app's default.
-/// Turning it into a backend and model is `agent/providers`' job.
-#[cfg_attr(not(test), allow(dead_code))] // ponytail: no caller until agent/providers reads a profile's pick
-pub(crate) fn favorite_models(profile: &Value) -> Vec<String> {
-    profile["favorite_models"].as_array().into_iter().flatten().map(pystr).filter(|model| !model.trim().is_empty()).collect()
-}
-
 // --------------------------------------------------------------------------- group notes
 
 /// The shipped duckies' labels (`ducky_style_label`).
@@ -429,7 +422,6 @@ mod tests {
         assert_eq!(profile["disabled_packs"], json!(["v"]));
         assert_eq!(profile["enabled_subskills"], json!({"p": ["s"]}));
         assert_eq!(profile["kind"], "custom");
-        assert_eq!(favorite_models(&profile), vec!["a"]);
 
         let shipped = vec![normalize_profile(&json!({"id": "coder", "name": "Coder", "kind": "bundled"}), true)];
         let rows = vec![json!({"id": "coder", "kind": "bundled", "data": {"name": "Mine", "favorite_models": ["m"]}}), json!({"id": "c1", "kind": "custom", "data": {"name": "Custom"}})];

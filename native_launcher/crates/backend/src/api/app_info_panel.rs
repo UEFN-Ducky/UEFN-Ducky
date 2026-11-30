@@ -4,6 +4,8 @@
 //! A release carries `panel-dist.zip` beside the panel: stored (not deflated), so the
 //! installer's solid stream finds the same bytes and the copy costs nothing to download.
 
+#![allow(clippy::disallowed_methods)] // sync file work only: async callers wrap it in spawn_blocking
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};

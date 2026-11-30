@@ -160,10 +160,10 @@ impl Tasks {
         let dir: PathBuf = crate::app_data_dir().join("tasks").join(&self.project).join(task_id).join("artifacts");
         let path = dir.join(&safe);
         let target = path.clone();
-        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&target, content)))
+        tokio::fs::create_dir_all(&dir)
             .await
-            .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
+        tokio::fs::write(&target, content).await.map_err(|e| e.to_string())?;
         let entry = json!({"id": short_id(10), "name": safe, "kind": if kind.is_empty() { "spec" } else { kind }, "path": path.to_string_lossy(), "updated": now()});
         let mut artifacts: Vec<Value> = task.get("artifacts").and_then(Value::as_array).cloned().unwrap_or_default();
         artifacts.retain(|a| a.is_object() && a["name"] != json!(safe));
