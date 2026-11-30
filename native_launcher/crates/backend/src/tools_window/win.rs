@@ -125,6 +125,7 @@ unsafe extern "system" {
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, value: *mut c_void, ini: u32) -> i32;
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
+    fn MapVirtualKeyW(code: u32, map: u32) -> u32;
     fn VkKeyScanW(ch: u16) -> i16;
     fn GetSystemMetrics(index: i32) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
@@ -405,6 +406,20 @@ pub fn send_key(vk: u16, down: bool) {
 }
 
 /// `_vk_for_key`: a named key, F1..F24, or one character through the keyboard layout.
+/// One key down or up by its scan code (games read scan codes, not virtual keys).
+// ponytail: `tools_ext::fortnite_client` still has its own copy; it drops it for this.
+#[allow(dead_code)]
+pub fn send_key_scancode(vk: u8, up: bool) -> Result<(), String> {
+    const KEYEVENTF_SCANCODE: u32 = 8;
+    // SAFETY: a plain query.
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk), 0) } as u16;
+    let flags = KEYEVENTF_SCANCODE | if up { KEYEVENTF_KEYUP } else { 0 };
+    let input = Input { kind: 1, u: InputUnion { ki: KeyInput { vk: 0, scan, flags, time: 0, extra: 0 } } };
+    // SAFETY: one live INPUT of the size passed.
+    let sent = unsafe { SendInput(1, &input, std::mem::size_of::<Input>() as i32) };
+    if sent == 1 { Ok(()) } else { Err("Windows rejected the keyboard input".into()) }
+}
+
 pub fn vk_for_key(key: &str) -> u16 {
     if let Some(vk) = super::named_vk(key) {
         return vk;

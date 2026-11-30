@@ -14,7 +14,7 @@ pub mod spotlight;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod view_image;
 #[cfg(windows)]
-mod win;
+pub(crate) mod win;
 pub mod x11;
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
