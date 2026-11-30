@@ -316,8 +316,9 @@ mod tests {
 
     #[test]
     fn newer_openai_models_count_with_o200k_like_tiktoken() {
-        let o200k = |m: &str| std::ptr::eq(encoding_for(m, "").unwrap(), O200K.as_ref().unwrap());
-        assert!(o200k("gpt-5") && o200k("gpt-5-mini") && o200k("o4-mini") && o200k("gpt-4o"));
-        assert!(!o200k("gpt-4") && !o200k("claude-x"));
+        let o200k = |m: &str, p: &str| std::ptr::eq(encoding_for(m, p).unwrap(), O200K.as_ref().unwrap());
+        assert!(o200k("gpt-5", "") && o200k("gpt-5-mini", "") && o200k("o4-mini", "openai") && o200k("gpt-4o", ""));
+        // Like Python: with no provider, only gpt*/o1*/o3* count as OpenAI.
+        assert!(!o200k("o4-mini", "") && !o200k("gpt-4", "") && !o200k("claude-x", ""));
     }
 }
