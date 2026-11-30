@@ -40,6 +40,7 @@ pub mod notify;
 pub mod panel_chats;
 pub mod panel_misc;
 pub mod panel_rest;
+pub mod port_automations;
 pub mod plugins;
 pub mod sandbox;
 pub mod search;
@@ -96,7 +97,14 @@ pub fn app_data_dir() -> PathBuf {
 
 /// Every route, under the no-freeze guard. `data_dir` holds `ducky.db`.
 pub fn router(data_dir: PathBuf) -> Router {
-    routes(api::Api::new(Arc::new(store::http::Repos::new(data_dir)), api::methods()))
+    routes(api::Api::new(Arc::new(store::http::Repos::new(data_dir)), methods()))
+}
+
+/// `api::methods()` and the areas that keep their table next to their code.
+fn methods() -> std::collections::HashMap<&'static str, api::Method> {
+    let mut methods = api::methods();
+    methods.extend(port_automations::methods());
+    methods
 }
 
 fn routes(api: Arc<api::Api>) -> Router {
@@ -140,7 +148,7 @@ fn routes(api: Arc<api::Api>) -> Router {
         // Each area's own test routes.
         // `mcp::routes` holds `/mcp` itself and the tests' MCP probes.
         mcp = mcp::routes(Arc::clone(&api));
-        let areas: [fn(Arc<api::Api>) -> Router; 24] = [
+        let areas: [fn(Arc<api::Api>) -> Router; 25] = [
             files::routes,
             search::routes,
             skills::routes,
@@ -165,6 +173,7 @@ fn routes(api: Arc<api::Api>) -> Router {
             live::routes,
             sources::routes,
             signing::routes,
+            port_automations::routes,
         ];
         for area in areas {
             routes = routes.merge(area(Arc::clone(&api)));
@@ -317,11 +326,17 @@ pub fn hello_line(port: u16) -> String {
     .to_string()
 }
 
+/// Rust's workflow scheduler runs when `DUCKY_WORKFLOW_SCHEDULER` is unset, empty or `rust`;
+/// `scheduler.py::python_schedules` is Python's half (only `python`).
+fn rust_schedules(named: Option<&str>) -> bool {
+    matches!(named.map(str::trim).unwrap_or_default(), "" | "rust")
+}
+
 /// Serve until `stop` resolves; requests in flight finish first.
 pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send + 'static) -> io::Result<()> {
     let repos = Arc::new(store::http::Repos::new(app_data_dir()));
     let perf = tokio::spawn(perf::run(Arc::clone(&repos)));
-    let api = api::Api::new(Arc::clone(&repos), api::methods());
+    let api = api::Api::new(Arc::clone(&repos), methods());
     // This is the app process: its UEFN calls run the island watch, which alerts here.
     bridge::island_host::install(Arc::clone(&api));
     bridge::island_host::set_alert(island_alert);
@@ -339,6 +354,11 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     // loop): Python's run until the launcher names Rust's.
     if std::env::var("DUCKY_APP_SERVICES").is_ok_and(|who| who == "rust") {
         app_services::start(Arc::clone(&api));
+    }
+    // Two workflow schedulers would start each due workflow twice: Rust's runs by default,
+    // Python's only with `DUCKY_WORKFLOW_SCHEDULER=python` (`off`: neither, as in the parity tests).
+    if rust_schedules(std::env::var("DUCKY_WORKFLOW_SCHEDULER").ok().as_deref()) {
+        workflows::scheduler::start_scheduler(Arc::clone(&api));
     }
     let served = axum::serve(listener, routes(api)).with_graceful_shutdown(stop).await;
     perf.abort();
@@ -451,5 +471,12 @@ mod tests {
         panel_chats::send::set_fake_provider("");
         held.abort();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rust_schedules_by_default_and_steps_aside_for_python_or_off() {
+        for (named, rust) in [(None, true), (Some(""), true), (Some("rust"), true), (Some("python"), false), (Some("off"), false)] {
+            assert_eq!(rust_schedules(named), rust, "{named:?}");
+        }
     }
 }

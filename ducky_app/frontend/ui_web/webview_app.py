@@ -470,7 +470,8 @@ BACKGROUND_STARTERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("undo trash purge", "frontend.ui_web.project_files", ("purge_undo_trash",)),
     ("recent project deploy", "frontend.ui_web.project_deploy", ("deploy_all_recent_projects",)),
     ("plugin auto-update", "frontend.duckyos_account", ("auto_apply_store_updates", "start_store_update_retries")),
-    ("workflow scheduler", "backend.automations.scheduler", ("start_scheduler",)),
+    # Rust's scheduler runs by default; this one only with DUCKY_WORKFLOW_SCHEDULER=python.
+    ("workflow scheduler", "backend.automations.scheduler", ("start_scheduler_if_named",)),
     # Shared spaces sync in the background: after writes, on a timer, at start.
     ("shared-space sync", "backend.uefn_plugins.sync_scheduler", ("start",)),
     ("team keeper", "frontend.ui_web.team_keeper", ("start_team_keeper",)),

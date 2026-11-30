@@ -6,6 +6,7 @@ A shared workflow fires only on PCs where someone switched on "Run on this PC".
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from datetime import datetime
@@ -30,6 +31,18 @@ def start_scheduler() -> None:
         _STOP.clear()
         _THREAD = threading.Thread(target=_loop, daemon=True, name="workflow-scheduler")
         _THREAD.start()
+
+
+def python_schedules(named: str | None) -> bool:
+    """Python's scheduler only when ``DUCKY_WORKFLOW_SCHEDULER=python``: the Rust backend's
+    runs by default (``lib.rs::rust_schedules``), and two would start each workflow twice."""
+    return (named or "").strip() == "python"
+
+
+def start_scheduler_if_named() -> None:
+    """The app-start hook: :func:`start_scheduler` when this backend is the named one."""
+    if python_schedules(os.environ.get("DUCKY_WORKFLOW_SCHEDULER")):
+        start_scheduler()
 
 
 def stop_scheduler() -> None:
