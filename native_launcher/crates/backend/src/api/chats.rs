@@ -23,6 +23,38 @@ pub(crate) async fn normalize_ducky_style(data_dir: &std::path::Path, raw: &str)
     ducky_style(raw, &custom_duckies(data_dir).await)
 }
 
+/// `create_project_root`: the project a new chat made with `project_slug` is for. None keeps
+/// the open island, `Some("")` is no island, else a known project's root; an unknown slug is
+/// refused. Every chat is stored in the one list, so this names the project and nothing moves.
+pub(crate) fn create_project_root(slug: &str, current_root: &str, known_roots: &[String]) -> Result<Option<String>, String> {
+    use crate::api::project_paths::project_slug;
+    let target = slug.trim();
+    if target.is_empty() || project_slug(current_root) == target {
+        return Ok(None);
+    }
+    if target == ONE_LIST {
+        return Ok(Some(String::new()));
+    }
+    known_roots.iter().find(|root| project_slug(root) == target).map(|root| Some(root.clone())).ok_or_else(|| format!("Unknown project: {target}"))
+}
+
+/// [`create_project_root`] with the open island and the known projects read: what
+/// `create_conversation(project_slug=..)` checks before it makes the chat.
+pub(crate) async fn project_root_for_create(api: &Api, slug: &str) -> Result<Option<String>, String> {
+    if slug.trim().is_empty() {
+        return Ok(None);
+    }
+    let (settings, mut known) = crate::api::project_files::known(api).await?;
+    let current = if truthy(settings.get("uefn_project_root")) { pystr(settings.get("uefn_project_root")) } else { String::new() };
+    let roots = tokio::task::spawn_blocking(move || {
+        known.documents = crate::api::project_paths::documents_dir();
+        known.roots()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    create_project_root(slug, &current, &roots)
+}
+
 pub(crate) mod for_teams;
 mod groups;
 mod layout;
@@ -566,6 +598,18 @@ pub async fn list_local_chats(api: Arc<Api>, _args: Fields) -> Result<Value, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_chat_names_a_known_project_or_is_refused() {
+        use crate::api::project_paths::project_slug;
+        let (open, other) = ("C:/Islands/Open", "C:/Islands/Other");
+        let known = [open.to_string(), other.to_string()];
+        assert_eq!(create_project_root("", open, &known), Ok(None));
+        assert_eq!(create_project_root(&project_slug(open), open, &known), Ok(None));
+        assert_eq!(create_project_root(ONE_LIST, open, &known), Ok(Some(String::new())));
+        assert_eq!(create_project_root(&project_slug(other), open, &known), Ok(Some(other.to_string())));
+        assert_eq!(create_project_root("Nope_00", open, &known), Err("Unknown project: Nope_00".to_string()));
+    }
 
     fn folder(id: &str, parent: &str, sort_order: f64) -> Folder {
         Folder { id: id.into(), name: id.to_uppercase(), parent_id: parent.into(), sort_order, group_hub_id: String::new() }

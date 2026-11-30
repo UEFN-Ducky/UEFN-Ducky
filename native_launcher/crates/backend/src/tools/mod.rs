@@ -12,6 +12,7 @@
 //! only do the tool's own work.
 
 pub mod core;
+pub mod groups;
 pub mod panel;
 pub mod tester;
 pub mod verse;

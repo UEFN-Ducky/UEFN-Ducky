@@ -259,6 +259,18 @@ pub fn skill_read_subskill(pass: &Pass, pack_id: &str, subskill_id: &str, sectio
     Ok(format!("{heading}\n\n{}", fit_whole_sections(body.trim(), &pid, &sid)))
 }
 
+/// `conversation_skill_text(mutate=False)`: the skill index a chat is made with (its
+/// `skill_snapshot`). A snapshot given is kept; else the index of the installed packs minus
+/// `disabled_packs`, with `enabled_subskills`' allowlists.
+/// ponytail: no `_NEW_CHAT_SKILL_TEXT` cache; one index per new chat is cheap enough.
+pub(crate) fn conversation_skill_text(pass: &Pass, disabled_packs: Option<&Value>, enabled_subskills: Option<&Value>, skill_snapshot: &str) -> String {
+    if !skill_snapshot.trim().is_empty() {
+        return skill_snapshot.to_string();
+    }
+    let sel = super::selection::merge(None, enabled_subskills, disabled_packs, &pass.list_pack_ids());
+    build_skill_prompt(pass, &sel, &None, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +282,23 @@ mod tests {
         assert_eq!(grouped(1234567), "1,234,567");
         assert_eq!(grouped(999), "999");
         assert!(is_specialist("noir-style") && is_specialist("genre-rpg") && !is_specialist("verse"));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_new_chat_lists_its_packs_but_not_the_denied_ones() {
+        let dir = std::env::temp_dir().join(format!("ducky-skilltext-{}", std::process::id()));
+        for id in ["alpha", "beta"] {
+            let pack = dir.join(super::super::discovery::SKILL_PACKS_DIR).join(id);
+            std::fs::create_dir_all(&pack).unwrap();
+            std::fs::write(pack.join(super::super::discovery::PACK_FILE), format!("---\nname: {id} pack\n---\nbody")).unwrap();
+        }
+        let pass = Pass::with_bundled(&dir, &Default::default(), None);
+        let all = conversation_skill_text(&pass, None, None, "");
+        assert!(all.contains("`alpha`") && all.contains("`beta`"), "{all}");
+        let some = conversation_skill_text(&pass, Some(&serde_json::json!(["beta"])), None, "");
+        assert!(some.contains("`alpha`") && !some.contains("`beta`"), "{some}");
+        assert_eq!(conversation_skill_text(&pass, None, None, "frozen"), "frozen");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

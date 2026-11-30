@@ -119,7 +119,7 @@ async fn save(api: &Api, doc: Map<String, Value>, messages: Option<Vec<Value>>) 
 }
 
 /// `save_conversation(touch_updated=touch)`.
-async fn save_doc(api: &Api, mut doc: Map<String, Value>, messages: Option<Vec<Value>>, touch: bool) -> Result<(), String> {
+pub(super) async fn save_doc(api: &Api, mut doc: Map<String, Value>, messages: Option<Vec<Value>>, touch: bool) -> Result<(), String> {
     let chats = api.repos.chats().await.map_err(failed)?;
     let who = api.repos.who().await.map_err(failed)?;
     let project_id = chats.conv_project_id(who.id.clone(), pystr(field(&doc, "id"))).await.map_err(failed)?.unwrap_or_else(|| ONE_LIST.into());

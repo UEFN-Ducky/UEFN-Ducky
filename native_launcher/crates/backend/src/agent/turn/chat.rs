@@ -20,7 +20,7 @@ use super::run::{self, AgentEvent, BoxFuture, Cancel, Model, StepRequest, Stream
 use super::state::RUNS;
 use super::toolsets::select_tools;
 use crate::api::Api;
-use crate::store::pyjson::pystr;
+use crate::store::pyjson::{pystr, truthy};
 
 pub const RUNNER_SETTING: &str = "agent_runner";
 
@@ -65,6 +65,45 @@ fn crash_row(partial: Option<&Value>, error: &str, tools_run: usize) -> Value {
     Value::Object(row)
 }
 
+/// `clear_last_interrupt`: the interrupted reply loses its `incomplete` / `error` marks and
+/// keeps its partial text; an empty one, or an error row, goes, so a resume does not feed
+/// the model a blank assistant. True when the chat changed.
+fn clear_last_interrupt(messages: &mut Vec<Value>) -> bool {
+    let (error_row, empty) = {
+        let Some(last) = messages.last().and_then(Value::as_object) else { return false };
+        let error_row = last.get("role").is_some_and(|r| r == "error");
+        if !(last.get("incomplete").is_some_and(truthy) || error_row) {
+            return false;
+        }
+        let said = |k: &str| last.get(k).filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+        let content = Some(said("content")).filter(|c| !c.is_empty()).unwrap_or_else(|| said("text"));
+        (error_row, content.trim().is_empty() && said("thinking").trim().is_empty() && !last.get("blocks").is_some_and(truthy))
+    };
+    if empty || error_row {
+        messages.pop();
+    } else if let Some(last) = messages.last_mut().and_then(Value::as_object_mut) {
+        last.remove("incomplete");
+        last.remove("error");
+    }
+    true
+}
+
+/// `last_user_payload`'s text: the person's last message, the one a resume goes on from.
+fn last_user_text(messages: &[Value]) -> Option<String> {
+    let row = messages.iter().rev().find(|m| m["role"] == "user")?;
+    let text = row.get("text").filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+    Some(if text.is_empty() { row.get("content").filter(|v| v.is_string()).map(pystr).unwrap_or_default() } else { text })
+}
+
+/// What a turn carries besides its text.
+#[derive(Debug, Default, Clone)]
+pub struct TurnExtras {
+    /// `continue_interrupted`: go on from the last interrupted reply; no new person's row.
+    pub resume: bool,
+    /// The person's files, stored with `persist_message_attachments` on their row.
+    pub attachments: Vec<Value>,
+}
+
 /// One turn of `conv_id` on `model` and `tools`: the person's row first, then the reply
 /// row the run keeps (`upsert_in_flight_assistant`), each saved before its push goes out.
 #[allow(clippy::too_many_arguments)]
@@ -80,22 +119,62 @@ pub async fn run_chat_turn(
     cancel: Cancel,
     sink: Sink<'_>,
 ) -> Result<(), String> {
+    run_chat_turn_with(api, conv_id, run_id, mode, text, model, tools, tool_defs, cancel, sink, TurnExtras::default()).await
+}
+
+/// [`run_chat_turn`] with a resume or the person's files. The tool list is cut to the
+/// chat's tool groups (`builtin_toolsets`, `mcp_plugins`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_chat_turn_with(
+    api: &Api,
+    conv_id: &str,
+    run_id: &str,
+    mode: &str,
+    text: &str,
+    model: &dyn Model,
+    tools: &dyn Tools,
+    tool_defs: &[Value],
+    cancel: Cancel,
+    sink: Sink<'_>,
+    extras: TurnExtras,
+) -> Result<(), String> {
     let err = |e: crate::store::Error| format!("{e:?}");
     let chats = api.repos.chats().await.map_err(err)?;
     let who = api.repos.who().await.map_err(err)?;
     let conv = chats.conv_get(who.clone(), conv_id.to_string(), None, true).await.map_err(err)?.ok_or_else(|| format!("No chat {conv_id}"))?;
-    let history = conv["messages"].as_array().cloned().unwrap_or_default();
-    let user = json!({"role": "user", "content": text, "text": text, "ts": now()});
-    chats.upsert_run_message(who.clone(), conv_id.to_string(), String::new(), user, now(), None).await.map_err(err)?;
-
-    let root = match api.repos.settings().await {
-        Ok(settings) => settings.load_fields().await.ok().and_then(|f| f.get("uefn_project_root").map(text_of)).unwrap_or_default(),
-        Err(_) => String::new(),
+    let fields = match api.repos.settings().await {
+        Ok(settings) => settings.load_fields().await.unwrap_or_default(),
+        Err(_) => Map::new(),
     };
+    let mut history = conv["messages"].as_array().cloned().unwrap_or_default();
+    let (user_text, stored) = if extras.resume {
+        if clear_last_interrupt(&mut history) {
+            let doc = conv.as_object().cloned().unwrap_or_default();
+            super::chat_tools::save_doc(api, doc, Some(history.clone()), false).await?;
+        }
+        (last_user_text(&history).ok_or("Nothing to continue")?, Vec::new())
+    } else {
+        let ts = now();
+        let stored = if extras.attachments.is_empty() {
+            Vec::new()
+        } else {
+            let policy = crate::files::ignore::IgnorePolicy::from_settings(&fields, Vec::new())?;
+            crate::files::media::persist_message_attachments(conv_id, ts, &extras.attachments, &policy)?.0
+        };
+        let mut user = json!({"role": "user", "content": text, "text": text, "ts": ts});
+        if !stored.is_empty() {
+            user["attachments"] = json!(stored);
+        }
+        chats.upsert_run_message(who.clone(), conv_id.to_string(), String::new(), user, now(), None).await.map_err(err)?;
+        (text.to_string(), stored)
+    };
+
+    let root = fields.get("uefn_project_root").map(text_of).unwrap_or_default();
     let inputs = PromptInputs { project_root: root.clone(), folder_project: root.is_empty(), ..PromptInputs::default() };
     let system = assemble_system_prompt(&system_prompt_parts(&inputs, Platform::this()), &[], Platform::this());
     let cfg = TurnConfig { provider: text_of(&conv["provider"]), model: text_of(&conv["model"]), fmt: None };
-    let input = TurnInput { user_text: text.to_string(), history, system, tools: select_tools(tool_defs, mode == "plan"), ..TurnInput::default() };
+    let allowed = crate::tools::groups::honour_tool_groups(&conv, tool_defs);
+    let input = TurnInput { user_text, user_attachments: stored, history, system, tools: select_tools(&allowed, mode == "plan"), resume: extras.resume, ..TurnInput::default() };
 
     let (out, mut events) = mpsc::channel(64);
     let turn = run::run_turn(&cfg, input, model, tools, cancel, out);
@@ -285,5 +364,21 @@ mod tests {
         assert_eq!((ok.ok, ok.data.as_str(), ok.duration_ms), (true, "a\nb", 3));
         assert!(!mcp_result(&json!({"result": {"isError": true, "content": [{"type": "text", "text": "bad"}]}}), 0).ok);
         assert_eq!(mcp_result(&json!({"error": {"message": "gone"}}), 0).error, "gone");
+    }
+
+    #[test]
+    fn a_resume_goes_on_from_the_partial_reply() {
+        let user = json!({"role": "user", "text": "build it", "content": [{"type": "text"}]});
+        let mut chat = vec![user.clone(), json!({"role": "assistant", "content": "half", "incomplete": true, "error": "boom"})];
+        assert!(clear_last_interrupt(&mut chat));
+        assert_eq!(chat[1], json!({"role": "assistant", "content": "half"}));
+        assert!(!clear_last_interrupt(&mut chat), "a finished reply stays");
+        chat.push(json!({"role": "assistant", "content": "  ", "incomplete": true}));
+        chat.push(json!({"role": "error", "content": "x"}));
+        assert!(clear_last_interrupt(&mut chat) && clear_last_interrupt(&mut chat));
+        assert_eq!(chat.len(), 2);
+        assert_eq!(last_user_text(&chat).as_deref(), Some("build it"));
+        assert_eq!(last_user_text(&[json!({"role": "user", "content": "only content"})]).as_deref(), Some("only content"));
+        assert_eq!(last_user_text(&[json!({"role": "assistant"})]), None);
     }
 }
