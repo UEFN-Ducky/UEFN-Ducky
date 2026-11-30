@@ -4,6 +4,9 @@
 
 pub mod agent_crash_log;
 pub mod feedback;
+pub mod remote_snapshot;
+pub mod starter;
+pub mod support_dump;
 pub mod uefn_beta;
 pub mod uefn_events;
 
@@ -18,8 +21,19 @@ use serde_json::{json, Value};
 use crate::api::{Api, Method, Reach};
 use crate::store::pyjson::{float, int, pystr, truthy};
 
+/// This area's panel methods, by their names in `api_contract.json`.
 pub fn methods() -> HashMap<&'static str, Method> {
-    HashMap::from([("submit_feedback", Method { run: |api, args| Box::pin(feedback::submit_feedback(api, args)), reach: Reach::Anyone })])
+    macro_rules! table {
+        ($($module:ident :: $name:ident,)*) => {
+            HashMap::from([$((stringify!($name), Method { run: |api, args| Box::pin($module::$name(api, args)), reach: Reach::Anyone }),)*])
+        };
+    }
+    table! {
+        feedback::submit_feedback,
+        starter::starter_setup_status,
+        starter::save_first_run_progress,
+        support_dump::copy_support_dump,
+    }
 }
 
 /// Parity probe (`POST /__rs/app_services/{what}`): the rules on their own.
@@ -59,6 +73,12 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
         }
         "feedback_payload" => feedback::payload(&field("message"), &field("email"), &field("error_log"), &field("app_log"), &field("app_version"), &field("platform")),
         "redact" => feedback::redact(&field("text")).into(),
+        "remote_snapshot" => remote_snapshot::snapshot(api).await.unwrap_or_else(|error| json!({"ok": false, "error": error})),
+        "support_dump" => support_dump::dump(api, body.get("max_chars").map(int).unwrap_or(0).max(0) as usize).await.into(),
+        "starter_plugins" => {
+            let root = std::path::PathBuf::from(field("root"));
+            tokio::task::spawn_blocking(move || json!({"gateway_ids": starter::gateway_ids(&root), "plugins": starter::bundle(&root)})).await.unwrap_or(Value::Null)
+        }
         _ => json!({"ok": false, "error": format!("unknown probe {what}")}),
     }
 }
@@ -67,4 +87,14 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
 pub fn routes(api: Arc<Api>) -> Router {
     let run = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(probe(&api, &what, &body).await) };
     Router::new().route("/__rs/app_services/{what}", post(run)).with_state(api)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_method_here_is_in_the_contract() {
+        for name in super::methods().keys() {
+            assert!(crate::api::router::in_contract(name), "{name} is not in api_contract.json");
+        }
+    }
 }
