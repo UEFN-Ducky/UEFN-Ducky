@@ -45,6 +45,14 @@ def test_hello_status_and_refusals(host) -> None:
     assert refused["ok"] is False and "no_such_tool" in refused["error"]
 
 
+def test_gateway_connected_on_a_host_without_gateways(host) -> None:
+    # gateway_connected (plugins/mod.rs) reads this shape; no plugin here, no key saved.
+    got = _ask(host, {"id": 1, "op": "gateway_connected", "provider": "openai"})
+    assert got == {"id": 1, "ok": True, "result": {"connected": False, "registered": False}}
+    dirs = _ask(host, {"id": 2, "op": "skills_dirs"})
+    assert dirs == {"id": 2, "ok": True, "result": {"dirs": []}}
+
+
 def test_a_killed_host_ends_its_pipe(host) -> None:
     assert _ask(host, {"id": 1, "op": "hello"})["ok"]
     host.kill()

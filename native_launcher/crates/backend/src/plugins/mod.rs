@@ -297,9 +297,56 @@ fn skills_dirs_from(answers: Vec<Result<Value, String>>) -> Vec<PathBuf> {
     dirs.into_iter().collect()
 }
 
+/// `true` when a Ducky-agent turn on gateway `provider` has a credential (a saved key, the
+/// plugin's own, or a URL gateway's default): the pre-check of `agent_turns/routing.py`
+/// (`bool(resolve_gateway_credential(provider))`, and `get_key` when that failed). The
+/// resolver runs plugin code, so the plugin hosts are asked; the one that registered the
+/// gateway answers for it. `Err` only when the key store itself can't be read.
+pub(crate) async fn gateway_connected(api: &Api, provider: &str) -> Result<bool, String> {
+    let name = provider.trim().to_lowercase();
+    if name.is_empty() {
+        return Ok(false);
+    }
+    if let Some(pool) = pool() {
+        if let Some(found) = connected_from(&pool.broadcast("gateway_connected", json!({"provider": name}), SKILLS_DIRS_LIMIT).await) {
+            return Ok(found);
+        }
+    }
+    let store = api.repos.store().await.map_err(|e| e.to_string())?;
+    let key = crate::agent::providers::secrets::get_key(store, &name).await.map_err(|e| e.to_string())?;
+    Ok(key.is_some_and(|k| !k.trim().is_empty()))
+}
+
+/// The registering host's answer; else whether any host found a key; `None` when no host answered.
+fn connected_from(answers: &[Result<Value, String>]) -> Option<bool> {
+    let ok: Vec<&Value> = answers.iter().flatten().collect();
+    let says = |a: &Value| a.get("connected").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(owner) = ok.iter().find(|a| a.get("registered").and_then(Value::as_bool) == Some(true)) {
+        return Some(says(owner));
+    }
+    (!ok.is_empty()).then(|| ok.iter().any(|a| says(a)))
+}
+
+/// The turn's refusal text when [`gateway_connected`] is `false` (`label` = the gateway's name).
+pub(crate) fn not_connected_text(label: &str, model: &str) -> String {
+    format!("{label} isn't connected yet, so {model} can't answer. Connect {label} or pick another model below.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_registering_host_decides_connected_else_any_key_else_unknown() {
+        let host = |connected: bool, registered: bool| Ok(json!({"connected": connected, "registered": registered}));
+        // a shared host sees the raw saved key, the gateway's own host blanks it (normalize_secret)
+        assert_eq!(connected_from(&[host(true, false), host(false, true)]), Some(false));
+        assert_eq!(connected_from(&[host(false, false), Err("stopped".into()), host(true, false)]), Some(true));
+        assert_eq!(connected_from(&[host(false, false)]), Some(false));
+        assert_eq!(connected_from(&[Err("stopped".into())]), None);
+        assert_eq!(not_connected_text("OpenAI", "gpt-5"),
+                   "OpenAI isn't connected yet, so gpt-5 can't answer. Connect OpenAI or pick another model below.");
+    }
 
     #[test]
     fn skills_dirs_merge_every_host_once_and_a_failed_host_adds_none() {

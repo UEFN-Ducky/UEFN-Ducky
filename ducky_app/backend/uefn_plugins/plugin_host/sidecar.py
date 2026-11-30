@@ -179,6 +179,20 @@ def _skills_dirs(_req: dict[str, Any]) -> dict[str, list[str]]:
     return {"dirs": sorted(dirs)}
 
 
+def _gateway_connected(req: dict[str, Any]) -> dict[str, bool]:
+    """The turn pre-check of ``agent_turns/routing.py`` for ``provider``: ``connected`` when
+    it has a credential here, ``registered`` when this host holds the gateway (its answer
+    is the one that counts: only it runs the plugin's ``normalize_secret``)."""
+    from backend.uefn_plugins.plugin_host.gateways import (
+        get_llm_provider_registration,
+        resolve_gateway_credential,
+    )
+
+    name = str(req.get("provider") or "").strip().lower()
+    return {"connected": bool(resolve_gateway_credential(name)),
+            "registered": bool(name) and get_llm_provider_registration(name) is not None}
+
+
 def _reload(_req: dict[str, Any]) -> dict[str, bool]:
     from backend.uefn_plugins.plugin_host.boot import reload_plugins
 
@@ -240,6 +254,7 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "panel_method": _panel_method,
         "complete": _complete,
         "skills_dirs": _skills_dirs,
+        "gateway_connected": _gateway_connected,
     }
 
 

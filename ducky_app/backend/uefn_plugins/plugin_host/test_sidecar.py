@@ -73,6 +73,17 @@ def test_skills_dirs_are_the_gateways_registered_folders(monkeypatch) -> None:
     assert got == {"dirs": ["/h/.claude/skills", "/h/.codex/skills"]}
 
 
+def test_gateway_connected_is_the_routing_pre_check(monkeypatch) -> None:
+    from backend.uefn_plugins.plugin_host import gateways
+
+    monkeypatch.setattr(gateways, "resolve_gateway_credential", lambda name, **_k: "sk" if name == "openai" else "")
+    monkeypatch.setattr(gateways, "get_llm_provider_registration", lambda name: {} if name == "openai" else None)
+    ask = sidecar.handlers(set(), set())["gateway_connected"]
+    assert ask({"provider": " OpenAI "}) == {"connected": True, "registered": True}
+    assert ask({"provider": "google"}) == {"connected": False, "registered": False}
+    assert ask({}) == {"connected": False, "registered": False}
+
+
 def test_hello_names_the_protocol() -> None:
     hello = sidecar.handlers({"x"}, set())["hello"]({})
     assert hello["protocol"] == sidecar.PROTOCOL and hello["only"] == ["x"]
