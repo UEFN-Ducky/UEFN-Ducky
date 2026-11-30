@@ -4,10 +4,10 @@
 //! reach it. A turn runs on the chat's own runner (`agents::chat_turn`, the
 //! `agent_runner` switch), and what came in meanwhile runs right after it in the same run.
 //!
-//! ponytail: no Default Model adoption for a chat with no model (it holds the send), no
-//! gateway "not connected" check (the turn's own error says it), and a turn's attachments
-//! are not persisted yet (the text goes, the files don't). Continue reruns the last
-//! message: the partial reply is dropped until `run_chat_turn` takes a resume.
+//! ponytail: no gateway "not connected" check (no Rust credential resolver; the turn's own
+//! error says it), a one-chat turn's files are not stored on its row (`run_chat_turn`
+//! takes no attachments), and Continue reruns the last message, dropping the partial reply
+//! (`run_chat_turn` takes no resume). Each needs that turn API first.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -17,6 +17,8 @@ use serde_json::{json, Map, Value};
 
 use super::conversations::{chats_changed, load, save};
 use super::steer::STEER;
+use crate::agent::cli::agents::{agent_key, Registration, Registry};
+use crate::agent::providers::models::chat_model_choice;
 use crate::agent::teams::group_turn::{cancel_group_run, list_group_running_ids, run_group_turn};
 use crate::agent::turn::pricing::{Gateways, Models};
 use crate::agent::turn::run::Cancel;
@@ -54,11 +56,35 @@ fn field(doc: &Map<String, Value>, name: &str) -> String {
     doc.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
-/// `normalize_coding_agent` without the plugin host's aliases.
-/// ponytail: an alias ("Claude") stays as typed until the coding-agent registry is in Rust.
+/// `normalize_coding_agent` without the plugin hosts: the key as typed.
 fn agent_id(value: &str) -> String {
     let key = crate::agent::cli::agents::agent_key(value).replace(' ', "_");
     if key.is_empty() || key == "embedded" || key == "default" { "ducky".into() } else { key }
+}
+
+/// `normalize_coding_agent`: the agent a name or alias ("Claude") means, from the plugin
+/// hosts' coding-agent rows (`llm_coding_agents`, each with its `aliases`); an agent no
+/// enabled plugin offers is "ducky". With no plugin host, the key as typed.
+pub(super) async fn resolve_agent(value: &str) -> String {
+    let key = agent_id(value);
+    let Some(pool) = crate::plugins::pool().filter(|_| key != "ducky") else { return key };
+    let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
+    let contributions = crate::plugins::panel_methods::merge_contributions(pool.broadcast("panel_method", asked, Duration::from_secs(10)).await);
+    let rows = contributions["llm_coding_agents"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return key;
+    }
+    registry(rows).normalize(Some(value))
+}
+
+fn registry(rows: Vec<Value>) -> Registry {
+    let registrations = rows
+        .iter()
+        .map(|row| (agent_key(&field(row.as_object().unwrap_or(&Map::new()), "id")), row["aliases"].as_array().cloned().unwrap_or_default()))
+        .filter(|(id, _)| !id.is_empty())
+        .map(|(id, aliases)| (id, Registration { aliases, ..Registration::default() }))
+        .collect();
+    Registry { rows, registrations }
 }
 
 fn turn_model(model: &str) -> String {
@@ -70,7 +96,7 @@ fn turn_model(model: &str) -> String {
 /// turn starts (the picker's own save can lose to a turn saving a stale copy).
 async fn sync_composer_selection(api: &Api, conv_id: &str, model: &str, coding_agent: &str) -> Result<(), String> {
     let model = turn_model(model);
-    let agent = if coding_agent.trim().is_empty() { String::new() } else { agent_id(coding_agent) };
+    let agent = if coding_agent.trim().is_empty() { String::new() } else { resolve_agent(coding_agent).await };
     if model.is_empty() && agent.is_empty() {
         return Ok(());
     }
@@ -186,22 +212,27 @@ async fn turns(api: Arc<Api>, conv_id: String, mode: String, first: String, canc
 /// `run_message` for a person's send: the run id, "queued" (the chat runs), HELD_FOR_MODEL
 /// or "" (refused, its error pushed).
 async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, model: &str, attachments: Vec<Value>, resume: bool) -> Result<String, String> {
-    let Some((project_id, doc)) = load(api, conv_id, resume).await? else {
+    let Some((project_id, mut doc)) = load(api, conv_id, resume).await? else {
         error(api, conv_id, "Conversation not found");
         return Ok(String::new());
     };
     if RUNS.is_running(conv_id) {
         return Ok(queue_person_send(conv_id, text, mode, attachments));
     }
-    let chosen = turn_model(if model.trim().is_empty() { &field(&doc, "model") } else { model });
+    let mut chosen = turn_model(if model.trim().is_empty() { &field(&doc, "model") } else { model });
+    let mut why = String::new();
+    if chosen.is_empty() && agent_id(&field(&doc, "coding_agent")) == "ducky" {
+        (chosen, why) = take_chat_model(api, &project_id, &mut doc).await?;
+    }
     if chosen.is_empty() {
+        let why = if why.is_empty() { NO_MODEL.to_string() } else { why };
         if resume || text.trim().is_empty() {
-            error(api, conv_id, NO_MODEL);
+            error(api, conv_id, &why);
             return Ok(String::new());
         }
         let item = json!({"text": text, "mode": if mode.is_empty() { "agent" } else { mode }, "attachments": attachments, "parent": "", "started_by": null});
         let held = RUNS.hold_for_model(conv_id, item);
-        api.publish(vec![json!({"type": "model_needed", "conv_id": conv_id, "held": held, "text": NO_MODEL})]);
+        api.publish(vec![json!({"type": "model_needed", "conv_id": conv_id, "held": held, "text": why})]);
         return Ok(HELD_FOR_MODEL.into());
     }
     let text = if resume {
@@ -224,6 +255,34 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
         Ok(()) => Ok(run_id),
         Err(_) => Ok(queue_person_send(conv_id, &text, mode, attachments)),
     }
+}
+
+/// `_take_chat_model`: a Ducky chat with no model takes the Default Model, else a gateway's
+/// fallback model, saved and told to the window. `(model, why)`; with neither, model is "".
+async fn take_chat_model(api: &Api, project_id: &str, doc: &mut Map<String, Value>) -> Result<(String, String), String> {
+    let default_model = field(&super::conversations::settings(api).await?, "default_model").trim().to_string();
+    let (choice, why) = chat_model_choice(&super::conversations::model_catalog().await, &default_model, false);
+    let Some(choice) = choice else { return Ok((String::new(), why)) };
+    doc.insert("coding_agent".into(), json!(choice.coding_agent));
+    doc.insert("model".into(), json!(choice.model));
+    if !choice.provider.is_empty() || choice.coding_agent != "ducky" {
+        doc.insert("provider".into(), json!(choice.provider));
+    }
+    save(api, project_id, doc.clone(), None).await?;
+    chats_changed(api, doc);
+    api.publish(vec![json!({"type": "model_adopted", "conv_id": doc["id"], "model": choice.model, "coding_agent": choice.coding_agent, "provider": choice.provider})]);
+    Ok((choice.model, String::new()))
+}
+
+/// A group send's files, stored on the group chat's row (`_persist_group_attachments`).
+/// Err: why they could not be saved (the send is refused).
+async fn group_attachments(api: &Api, group_id: &str, attachments: &[Value]) -> Result<Vec<Value>, String> {
+    if attachments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fields = super::conversations::settings(api).await?;
+    let policy = crate::files::ignore::IgnorePolicy::from_settings(&fields, Vec::new())?;
+    crate::files::media::persist_message_attachments(group_id, now(), attachments, &policy).map(|(rows, _failed)| rows)
 }
 
 /// Stop this chat's turn and wait a moment for it; false when it is still stopping.
@@ -250,8 +309,14 @@ pub(super) async fn send_message(api: Arc<Api>, args: Map<String, Value>) -> Res
     sync_composer_selection(&api, &cid, &model, &s(&args, "coding_agent")).await?;
     let attachments = list(&args, "attachments");
     if load(&api, &cid, false).await?.is_some_and(|(_, doc)| doc.get("is_group").is_some_and(truthy)) {
-        // ponytail: a group send's files are not persisted yet (no stored rows to pass on).
-        let run_id = run_group_turn(Arc::clone(&api), &cid, &text, &mode, &model, GROUP_TIMEOUT_S, Vec::new()).await;
+        let stored = match group_attachments(&api, &cid, &attachments).await {
+            Ok(stored) => stored,
+            Err(why) => {
+                error(&api, &cid, &why);
+                return Ok(json!({"run_id": ""}));
+            }
+        };
+        let run_id = run_group_turn(Arc::clone(&api), &cid, &text, &mode, &model, GROUP_TIMEOUT_S, stored).await;
         return Ok(json!({"run_id": run_id}));
     }
     Ok(match run_message(&api, &cid, &text, &mode, &model, attachments, false).await?.as_str() {
@@ -445,5 +510,9 @@ mod tests {
         assert_eq!(agent_id("Default"), "ducky");
         assert_eq!(agent_id("claude-code"), "claude_code");
         assert_eq!(turn_model(" Default "), "");
+        let reg = registry(vec![json!({"id": "Claude-Code", "aliases": ["Claude"]}), json!({"id": "codex"}), json!({"label": "no id"})]);
+        assert_eq!(reg.normalize(Some("claude")), "claude_code");
+        assert_eq!(reg.normalize(Some("Codex")), "codex");
+        assert_eq!(reg.normalize(Some("ghost")), "ducky");
     }
 }
