@@ -102,9 +102,21 @@ def both(monkeypatch, tmp_path, listener, rust_exe):
     ("instantiate_prefab", {"prefab_path": "/Isle/Prefabs/EP_Sun", "translation": {"a": 1}}),
     # The stand-in returns no path: both answer the failed capture, no file is waited for.
     ("take_high_res_screenshot", {}),
+    # Refused before any window is looked at.
+    ("fortnite_client_move", {"key": "Q"}),
+    ("fortnite_client_move", {"key": " w ", "seconds": 5}),
 ])
 def test_sends_and_answers_as_python(both, listener, name, args) -> None:
     _same(both, listener, name, args)
+
+
+@pytest.fixture
+def no_ai_key(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+
+def test_ai_generate_python_without_a_key_says_how(no_ai_key, both, listener) -> None:
+    _same(both, listener, "ai_generate_python", {"goal": "list the actors", "run": True})
 
 
 @pytest.mark.parametrize("error", ["Listener error\n  Refused: still referenced by /Game/B ", "UEFN listener is offline"])

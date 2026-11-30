@@ -4,8 +4,10 @@
 //! the same way; every call still goes through the listener bridge
 //! ([`crate::tools_uefn::spec::send`]).
 
+pub mod ai;
 pub mod assets;
 pub mod editor;
+pub mod fortnite_client;
 pub mod level;
 pub mod scene;
 pub mod umg;
@@ -32,6 +34,8 @@ pub fn table() -> HashMap<&'static str, Run> {
     table.extend(umg::tools());
     table.extend(scene::tools());
     table.extend(editor::tools());
+    table.extend(ai::tools());
+    table.extend(fortnite_client::tools());
     table
 }
 
