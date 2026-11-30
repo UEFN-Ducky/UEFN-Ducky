@@ -308,12 +308,12 @@ pub fn write_beside_config(config: &Path, combined: &str) -> Option<PathBuf> {
     write_if_changed(&dest, combined.as_bytes()).ok()?.then_some(dest)
 }
 
-/// `sync_skill`'s deploy half (after the seed): the combined copy beside each config and
-/// every pack into each config's sibling `skills/` folder, on one pass.
-/// ponytail: no gateway plugins' own `skills_dir`s; those registrations are still Python's.
-pub fn sync_for_configs(pass: &Pass, configs: &[PathBuf], combined: &str) -> Vec<String> {
+/// `sync_skill`'s deploy half (after the seed): the combined copy beside each config, and
+/// every pack into each config's sibling `skills/` folder and each gateway plugin's
+/// `skills_dir` (`gateway_dirs`), on one pass.
+pub fn sync_for_configs(pass: &Pass, configs: &[PathBuf], gateway_dirs: &[PathBuf], combined: &str) -> Vec<String> {
     let mut logs = Vec::new();
-    let mut roots = BTreeSet::new();
+    let mut roots: BTreeSet<PathBuf> = gateway_dirs.iter().cloned().collect();
     for cfg in configs {
         if let Some(beside) = write_beside_config(cfg, combined) {
             logs.push(format!("Skill copy -> {}", beside.display()));

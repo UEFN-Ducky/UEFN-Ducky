@@ -1,10 +1,12 @@
 """App services against ``frontend/skill_deploy.py`` (skill packs copied into an agent's
-skills folder, on fixture packs in the shared temp app data) and ``frontend/ship_newest.py``'s
-cross-process ship stamp."""
+skills folder, on fixture packs in the shared temp app data) and ``frontend/ship_newest.py``
+(the ship itself, in a scratch home, Fortnite install and listener source, and its
+cross-process stamp). Nothing outside ``tmp_path`` is written and no real listener is asked."""
 
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -118,6 +120,61 @@ def test_a_pack_that_leaves_is_pruned_the_same(packs, tmp_path):
     ours = _probe(packs, "deploy_skills", root=str(rs_root))
     assert _shown(ours, rs_root) == _shown(theirs, py_root) == ["Skill folder pruned -> <root>\\fx_store" if sys.platform == "win32" else "Skill folder pruned -> <root>/fx_store"]
     assert _tree(rs_root) == _tree(py_root)
+
+
+@pytest.fixture
+def shipping(monkeypatch, tmp_path, request):
+    """Both backends in a scratch profile: home, Roaming, Fortnite install, listener source
+    and a listener port nothing answers on."""
+    from backend import bridge
+    from frontend import ship_newest
+
+    from .test_bridge import _free_port
+
+    home, src = tmp_path / "home", tmp_path / "listener_src"
+    _write(src, {"listener/__init__.py": "# listener\n", "listener/config.py": "X = 1\n", "listener/handlers/a.py": "A = 1\n"})
+    for var in ("USERPROFILE", "HOME"):
+        monkeypatch.setenv(var, str(home))
+    monkeypatch.setenv("APPDATA", str(home / "AppData" / "Roaming"))
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(home / ".config" / "opencode"))
+    for var in ("ProgramFiles", "ProgramFiles(x86)"):
+        monkeypatch.setenv(var, str(tmp_path / "no-program-files"))
+    monkeypatch.setenv("UEFN_DUCKY_FORTNITE_ROOT", str(tmp_path / "fortnite"))
+    monkeypatch.setenv("UEFN_DUCKY_LISTENER_SRC", str(src))
+    monkeypatch.setenv("PORT", str(_free_port()))  # Rust's listener client
+    monkeypatch.setenv("DUCKY_SEARCH_AUTOINDEX", "0")
+    monkeypatch.setattr(bridge, "listener_get_health", lambda *a, **k: None)  # Python's: offline
+    monkeypatch.setattr(ship_newest, "_last_ship_at", 0.0)
+    return request.getfixturevalue("rust_store"), home
+
+
+def _listener(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file() and p.name != ".deploy_stamp" and "__pycache__" not in p.parts}
+
+
+def test_ship_runs_pythons_steps_and_leaves_a_scratch_profiles_ides_alone(shipping):
+    from frontend import ship_newest
+    from frontend.deploy import appdata_listener_dir
+    from frontend.ide_apply import auto_apply_skip_reason
+
+    rust, home = shipping
+    listener = appdata_listener_dir()
+    theirs = ship_newest.ship_newest_everywhere()
+    copied = _listener(listener)
+    assert "listener/__init__.py" in copied and "listener/handlers/a.py" in copied
+    shutil.rmtree(listener)
+    ours = _probe(rust, "ship")
+    assert _listener(listener) == copied
+    # A scratch USERPROFILE: both name the same reason and leave every IDE alone.
+    reason = _probe(rust, "ship_skip_reason")
+    assert reason == auto_apply_skip_reason() != ""
+    assert f"IDE configs and skills left alone: {reason}" in ours
+    assert f"IDE configs and skills left alone: {reason}" in theirs
+    for rel in (".cursor", ".codex", ".gemini", ".claude", "AppData/Roaming/Claude", ".config/opencode"):
+        assert not (home / rel).exists(), rel
+    assert not any(line.startswith("Bridge → ") for line in ours)
+    # The stamp both wrote: a second ship that may skip does.
+    assert _probe(rust, "ship", skip_if_recent=True)[0] == "ship_newest: skipped (same exe/version shipped recently)"
 
 
 @pytest.mark.parametrize(

@@ -123,6 +123,8 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
             let dir = std::path::PathBuf::from(field("dir"));
             json!({"fresh": ship_newest::stamp_fresh(&dir, &field("version"), &field("exe"), number("at"))})
         }
+        "ship" => ship_newest::ship(api, truthy(&body["force_skills"]), truthy(&body["skip_if_recent"])).await.into(),
+        "ship_skip_reason" => ship_newest::skip_reason().into(),
         _ => json!({"ok": false, "error": format!("unknown probe {what}")}),
     }
 }

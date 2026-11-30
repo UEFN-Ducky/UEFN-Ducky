@@ -1,11 +1,11 @@
-//! The running build's bits pushed everywhere at start (`frontend/ship_newest.py`): Ducky's
-//! init on every island, the skill packs into AppData and into each IDE's skills folder,
-//! deduped across processes by `ship_stamp.json`.
+//! The running build's bits pushed everywhere at start (`frontend/ship_newest.py`), in
+//! Python's order: the listener tree into AppData (and a stale running listener reloaded),
+//! Ducky's init on every island, the skill packs into AppData, beside every IDE config and
+//! into the gateway plugins' skills folders, then every IDE's `uefn` entry re-pointed.
+//! Deduped across processes by `ship_stamp.json`.
 //!
-//! ponytail: three Python steps stay with their owners: the listener tree copy to AppData
-//! and its auto-reload (bridge/deploy has no forced copy yet), re-pointing the IDE MCP
-//! configs (`mcp::ide`'s; Codex's "only when hooked up" rule is not ported) and the
-//! conversation-cache wipe on a new version (Rust keeps no frozen prompt snapshots).
+//! ponytail: no conversation-cache wipe on a new version (Rust keeps no frozen prompt
+//! snapshots), and the listener reload runs with its copy, just before the init refresh.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -46,21 +46,58 @@ pub fn write_stamp(data_dir: &Path, version: &str, exe: &str, at: f64) {
     let _ = std::fs::write(data_dir.join(STAMP_FILE), json!({"version": version, "exe": exe, "at": at}).to_string());
 }
 
-/// `auto_apply_skip_reason`: why this copy must leave the person's IDE skill folders alone
-/// ("" = it may write them).
-/// ponytail: Python compares USERPROFILE / LOCALAPPDATA with the shell's own folders; this
-/// uses the rule `usage_events::registry::on` uses (a dev build, a test or a sandbox).
-pub fn skip_reason() -> String {
-    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    if cfg!(debug_assertions) {
-        "a development build".into()
-    } else if set("DUCKY_SANDBOX") {
-        "a sandboxed copy".into()
-    } else if set("PYTEST_CURRENT_TEST") || set("PYTEST_VERSION") {
-        "a test run".into()
-    } else {
-        String::new()
+/// The shell's path for a known folder ("" when it has none).
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> String {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY};
+    let mut out: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `id` is a valid GUID, no token (this user), and `out` receives a
+    // CoTaskMem string that is read up to its NUL and then freed.
+    unsafe {
+        let hr = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as _, std::ptr::null_mut(), &mut out);
+        let text = if hr == 0 && !out.is_null() {
+            let len = (0..).take_while(|&i| *out.add(i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(out, len))
+        } else {
+            String::new()
+        };
+        CoTaskMemFree(out as *const _);
+        text
     }
+}
+
+/// `_same_path`: equal after `normcase(normpath(...))`, else the same file on disk.
+fn same_path(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let norm = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    norm(a) == norm(b) || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// `foreign_profile_reason` (`auto_apply_skip_reason`): why this copy is not on the Windows
+/// user's own profile folders, so it leaves the person's IDE configs and skills alone
+/// ("" = it may write them). A sandboxed build or a test points LOCALAPPDATA (and often
+/// USERPROFILE) at a scratch folder; the shell answers from the logon token.
+pub fn skip_reason() -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Profile};
+        let env = |key: &str| std::env::var(key).unwrap_or_default();
+        let profile = known_folder(&FOLDERID_Profile);
+        if profile.is_empty() {
+            return String::new();
+        }
+        if !same_path(&env("USERPROFILE"), &profile) {
+            return "USERPROFILE is not this Windows user's own profile folder".into();
+        }
+        let local = known_folder(&FOLDERID_LocalAppData);
+        if !local.is_empty() && !same_path(&env("LOCALAPPDATA"), &local) {
+            return "LOCALAPPDATA is not this Windows user's own AppData\\Local".into();
+        }
+    }
+    String::new()
 }
 
 async fn refresh_inits(api: &Api, root: String, out: &mut Vec<String>) {
@@ -100,22 +137,28 @@ pub async fn ship(api: &Arc<Api>, force_skills: bool, skip_if_recent: bool) -> V
         refresh_inits(api, root, &mut out).await;
         return out;
     }
+    match crate::bridge::deploy::ship_listener(api).await {
+        Ok(true) => out.push(format!("listener → {}", crate::app_data_dir().join("listener").display())),
+        Ok(false) => out.push("listener sync skipped".into()),
+        Err(e) => out.push(e),
+    }
     refresh_inits(api, root, &mut out).await;
     let keep = skip_reason();
     if !keep.is_empty() {
         out.push(format!("IDE configs and skills left alone: {keep}"));
     }
+    let gateway_dirs = if keep.is_empty() { crate::plugins::gateway_skills_dirs(api).await } else { Vec::new() };
     let pass = crate::search::indexer::pass(&api.repos).await;
-    let version_owned = version.to_string();
+    let (version_owned, leave) = (version.to_string(), !keep.is_empty());
     let skills = tokio::task::spawn_blocking(move || {
         let (mut logs, changed) = seeding::seed_skill_packs(&pass, force_skills, &version_owned);
-        if keep.is_empty() {
+        if !leave {
             if pass.packs_dir().is_dir() {
                 let installed = pass.list_pack_ids();
                 let sel = selection::merge(None, None, Some(&json!([])), &installed);
                 let combined = skill_index::build_skill_prompt(&pass, &sel, &None, false);
                 let configs: Vec<PathBuf> = crate::mcp::ide::KINDS.iter().map(|k| crate::mcp::ide::path_for_ide(k, &antigravity)).collect();
-                logs.extend(skill_deploy::sync_for_configs(&pass, &configs, &combined));
+                logs.extend(skill_deploy::sync_for_configs(&pass, &configs, &gateway_dirs, &combined));
             } else {
                 logs.push("AppData skill_packs/ not written (bundled packs missing)".into());
             }
@@ -131,6 +174,9 @@ pub async fn ship(api: &Arc<Api>, force_skills: bool, skip_if_recent: bool) -> V
             }
         }
         Err(e) => out.push(format!("skill sync failed: {e}")),
+    }
+    if keep.is_empty() {
+        out.extend(crate::mcp::ide::repoint_ides(api).await.into_iter().map(|kind| format!("Bridge → {kind}")));
     }
     write_stamp(&data_dir, version, &exe, now());
     out
@@ -150,5 +196,12 @@ mod tests {
         assert!(!stamp_fresh(&dir, "1.1", "a.exe", 101.0));
         assert!(!stamp_fresh(&dir, "1.0", "b.exe", 101.0));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn same_path_ignores_case_slashes_and_a_trailing_separator() {
+        assert!(same_path("C:/Users/Me/", r"c:\users\me"));
+        assert!(!same_path("", r"c:\users\me"));
+        assert!(!same_path(r"C:\Users\Me\scratch", r"C:\Users\Me"));
     }
 }

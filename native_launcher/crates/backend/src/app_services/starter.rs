@@ -48,16 +48,6 @@ const GATEWAY_KEYS: [&str; 4] = ["llm.providers", "llm_providers", "llm.coding_a
 /// `_STATE`: one read-change-save of `first_run_setup` at a time.
 static STATE: Mutex<()> = Mutex::const_new(());
 
-/// `normalize_plugin_id`.
-/// ponytail: a copy of `api::plugin_store::installed::plugin_id`, private to `api`; point
-/// here at it once that module is `pub(crate)`.
-fn plugin_id(raw: &str) -> Option<String> {
-    let id = raw.trim().to_lowercase().replace(' ', "_");
-    let mut bytes = id.bytes();
-    let ok = bytes.next().is_some_and(|first| first.is_ascii_lowercase()) && id.len() <= 64 && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
-    ok.then_some(id)
-}
-
 fn manifest(folder: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(folder.join("plugin.json")).ok()?).ok()
 }
@@ -67,7 +57,7 @@ fn folders(root: &Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
     let mut found: Vec<(String, PathBuf)> = entries.flatten().map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path())).filter(|(_, path)| path.is_dir() && path.join("plugin.json").is_file()).collect();
     found.sort_by(|a, b| a.0.cmp(&b.0));
-    found.into_iter().filter_map(|(name, path)| Some((plugin_id(&name)?, path))).collect()
+    found.into_iter().filter_map(|(name, path)| Some((crate::plugins::store::normalize_plugin_id(&name).ok()?, path))).collect()
 }
 
 /// `installed_gateway_ids`: the installed plugins whose manifest registers an LLM gateway.
@@ -100,26 +90,9 @@ async fn save(api: &Api, key: &str, value: Value) -> Result<(), String> {
     settings.save_fields(Fields::from_iter([(key.to_string(), value)]), Fields::new(), None).await.map(drop).map_err(|e| e.0)
 }
 
-/// `starter_llm_onboard_pending`: a fresh install (no finished walkthrough, no plugin
-/// beyond the starter gateways). A used PC is saved as seeded so it is worked out once.
-/// ponytail: the same rule as `api::app_info::fresh_install`, which is private to `api`.
-async fn fresh(api: &Api, root: PathBuf) -> bool {
-    let Ok(settings) = load(api).await else { return false };
-    if truthy(settings.get("starter_llm_gateways_seeded")) {
-        return false;
-    }
-    let mut used: Vec<String> = settings.get("enabled_uefn_plugins").as_array().into_iter().flatten().map(|id| pystr(id).trim().to_lowercase()).filter(|id| !id.is_empty()).collect();
-    used.extend(tokio::task::spawn_blocking(move || folders(&root).into_iter().map(|(id, _)| id).collect::<Vec<_>>()).await.unwrap_or_default());
-    let fresh = !truthy(settings.get("walkthrough_completed")) && used.iter().all(|id| GATEWAYS.contains(&id.as_str()));
-    if !fresh {
-        let _ = save(api, "starter_llm_gateways_seeded", true.into()).await;
-    }
-    fresh
-}
-
 /// `_setup_open_state`: "" never needed, "open" / "open:<step>", "tour:<n>:<chat>", "done".
 async fn open_state(api: &Api) -> String {
-    let fresh = fresh(api, api.repos.data_dir().join("uefn_plugins")).await;
+    let fresh = crate::api::app_info::fresh_install(api).await;
     let _held = STATE.lock().await;
     let Ok(settings) = load(api).await else { return String::new() };
     let mut state = pystr(settings.get("first_run_setup"));
