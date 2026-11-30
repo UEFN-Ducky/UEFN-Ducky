@@ -1,27 +1,28 @@
-//! The V8 sandbox Custom code nodes run in (`automations/jsrt.py`, on `deno_core` instead
-//! of mini-racer).
+//! The sandbox Custom code nodes run in (`automations/jsrt.py`, on QuickJS through
+//! `rquickjs` instead of mini-racer).
 //!
-//! One isolate per run, on a thread of its own, always dropped. The code is the node's
-//! module with its two `export` keywords blanked in place, so line and column numbers in
-//! errors are the ones in the editor. No eval / new Function (a V8 flag set once per
-//! process, checked again in every isolate), no WebAssembly, timers, fetch, files or
-//! `Deno`: deno_core gives a script no file or network op, and the harness keeps the one
-//! op there is (`op_ducky`) inside the frozen `ducky` object, then deletes `Deno`.
+//! One runtime per run, on a thread of its own, always dropped. The code is the node's
+//! module, loaded as an ES module named [`FILE_NAME`] with its two `export` keywords
+//! blanked in place, so line and column numbers in errors are the ones in the editor.
+//! No eval / new Function (the harness replaces every way to reach them before the code
+//! loads, and checks they are gone), no WebAssembly, timers, fetch, files or modules to
+//! import: the runtime has no module loader and no host function but the one the harness
+//! keeps inside the frozen `ducky` object.
 //!
-//! Stop and the memory cap end a run from outside: `terminate_execution` on the
-//! isolate's thread-safe handle, which also breaks a `while (true)`.
-//! ponytail: every `ducky` call is a synchronous op that answers at once (the host side
-//! needs no thread of its own here); `ducky.sleep` blocks the isolate, waking every 50 ms
-//! for Stop.
+//! Stop and the memory cap end a run from inside the engine: an interrupt handler that
+//! reads the Stop flag (it also breaks a `while (true)`), and the runtime's memory limit.
+//! ponytail: every `ducky` call is a synchronous host call that answers at once (the host
+//! side needs no thread of its own here); `ducky.sleep` blocks the runtime, waking every
+//! 50 ms for Stop.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, LazyLock, Once};
+use std::sync::{mpsc, Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use deno_core::{op2, v8, JsRuntime, OpState, RuntimeOptions};
 use regex::Regex;
+use rquickjs::{Context, Ctx, Function, Module, Runtime};
 use serde_json::{json, Value};
 
 pub const FILE_NAME: &str = "ducky-node.js";
@@ -29,14 +30,12 @@ pub const MAX_RESULT_BYTES: usize = 1024 * 1024;
 pub const MAX_LOG_CHARS: usize = 16 * 1024;
 pub const MAX_SLEEP_S: f64 = 3600.0;
 pub const MEMORY_MB: usize = 256;
-const PREFIX: &str = "\"use strict\";";
 const STOP_GRACE: Duration = Duration::from_millis(1500);
 
-static FRAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"ducky-node\.js:(\d+):(\d+)").expect("frame pattern"));
+static FRAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"ducky-node\.js:(\d+)(?::(\d+))?").expect("frame pattern"));
 static NODE_EXPORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(export)\s+const\s+node\b").expect("export pattern"));
 static RUN_EXPORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(export\s+default)\s+(?:async\s+)?function\s*run\b").expect("export pattern"));
 static PATHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:[A-Za-z]:[\\/]|\\\\|/(?:Users|home|tmp|var|opt|private)/)[^\s'"<>|:*?]*"#).expect("path pattern"));
-static FLAGS: Once = Once::new();
 
 /// What one `ducky` call does on the host side: `(name, args)` → the value, or an error
 /// the JavaScript gets as an Error. `log` gets the whole log text after each line.
@@ -124,20 +123,13 @@ pub fn sanitize(message: &str, limit: usize) -> String {
     }
 }
 
-fn column(line: i64, col: i64) -> i64 {
-    if line == 1 {
-        (col - PREFIX.len() as i64).max(1)
-    } else {
-        col.max(1)
-    }
-}
-
 /// Line and column of the first frame in the user's code, as the editor counts them.
 fn place(text: &str) -> (Value, Value) {
     match FRAME.captures(text) {
         Some(c) => {
             let line: i64 = c[1].parse().unwrap_or(1);
-            (json!(line), json!(column(line, c[2].parse().unwrap_or(1))))
+            let col: i64 = c.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
+            (json!(line), json!(col.max(1)))
         }
         None => (Value::Null, Value::Null),
     }
@@ -150,7 +142,16 @@ fn failure(message: &str, line: Value, col: Value) -> Value {
 const HARNESS: &str = r#"
 ((inputJson, settingsJson, nodesJson, runJson) => {
   "use strict";
-  const op = Deno.core.ops.op_ducky;
+  const op = globalThis.__ducky_op;
+  delete globalThis.__ducky_op;
+  // No code from strings: eval, Function and every function kind's constructor refuse.
+  const refuse = function () { throw new EvalError("Code generation from strings is not allowed"); };
+  const locked = { configurable: false, enumerable: false, writable: false, value: refuse };
+  for (const kind of [function () {}, async function () {}, function* () {}, async function* () {}]) {
+    Object.defineProperty(Object.getPrototypeOf(kind), "constructor", locked);
+  }
+  Object.defineProperty(globalThis, "eval", locked);
+  Object.defineProperty(globalThis, "Function", locked);
   const send = (name, value) => JSON.parse(op(name, JSON.stringify(value === undefined ? null : value)));
   const state = { cancelled: false };
   const call = async (name, args) => {
@@ -188,6 +189,7 @@ const HARNESS: &str = r#"
   Object.defineProperty(globalThis, "__ducky_go", { ...fixed, value: async () => {
     let done;
     try {
+      const run = globalThis.__ducky_run;
       if (typeof run !== "function") throw new Error("The code needs: export default async function run(input, ducky)");
       const out = await run(JSON.parse(inputJson), ducky);
       if (out !== undefined && out !== null && (typeof out !== "object" || Array.isArray(out))) {
@@ -201,11 +203,13 @@ const HARNESS: &str = r#"
     send("done", done);
   } });
   globalThis.console = freeze({ log, info: log, warn: log, error: log, debug: log });
-  for (const name of ["Deno", "WebAssembly", "Atomics", "SharedArrayBuffer", "FinalizationRegistry", "WeakRef",
+  for (const name of ["WebAssembly", "Atomics", "SharedArrayBuffer", "FinalizationRegistry", "WeakRef",
                       "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask", "setImmediate"]) {
     try { delete globalThis[name]; } catch (e) { globalThis[name] = undefined; }
   }
-  send("eval_check", (function () { try { return (0, eval)("1") === 1; } catch (e) { return false; } })());
+  const works = (make) => { try { return make() === 1; } catch (e) { return false; } };
+  send("eval_check", works(() => (0, eval)("1")) || works(() => Function("return 1")())
+    || works(() => (function () {}).constructor("return 1")()) || works(() => Object.getPrototypeOf(function* () {}).constructor("yield 1")().next().value));
 })
 "#;
 
@@ -288,16 +292,6 @@ impl Job {
     }
 }
 
-#[op2]
-#[string]
-fn op_ducky(state: &mut OpState, #[string] name: String, #[string] args: String) -> String {
-    let job = state.borrow::<Rc<RefCell<Job>>>().clone();
-    let reply = job.borrow_mut().answer(&name, &args);
-    reply
-}
-
-deno_core::extension!(ducky_host, ops = [op_ducky]);
-
 /// A run's outcome: `{"ok", "value", "log", "error": {"message","line","col"} | None,
 /// "stopped", "ms"}`, `value` being what `run` returned (an object).
 pub struct Settings {
@@ -312,31 +306,43 @@ fn js_string(value: &Value) -> String {
     serde_json::to_string(&value.to_string()).unwrap_or_else(|_| "\"null\"".into())
 }
 
-/// The isolate's thread: set it up, run the code, report the outcome (once).
-fn work(code: String, setup: Settings, host: Box<dyn Host>, cancel: Arc<AtomicBool>, handle_tx: mpsc::Sender<v8::IsolateHandle>) -> (Value, String) {
-    FLAGS.call_once(|| {
-        let _ = deno_core::v8_set_flags(vec!["ducky".into(), "--disallow-code-generation-from-strings".into()]);
-    });
-    let memory = setup.memory_mb.max(16) * 1024 * 1024;
-    let job = Rc::new(RefCell::new(Job { host, cancel, log: Vec::new(), log_size: 0, log_sent: None, done: None, eval_on: true }));
-    let oom = Arc::new(AtomicBool::new(false));
-    let mut runtime = JsRuntime::new(RuntimeOptions {
-        extensions: vec![ducky_host::init()],
-        create_params: Some(v8::CreateParams::default().heap_limits(0, memory)),
-        ..Default::default()
-    });
-    runtime.op_state().borrow_mut().put(job.clone());
-    let handle = runtime.v8_isolate().thread_safe_handle();
-    let _ = handle_tx.send(handle.clone());
-    {
-        let (handle, oom) = (handle.clone(), oom.clone());
-        runtime.add_near_heap_limit_callback(move |current, _initial| {
-            oom.store(true, Ordering::SeqCst);
-            handle.terminate_execution();
-            current * 2 // room to unwind; the run is over
-        });
+/// What a failed engine call threw, as `Name: message` then its stack (or the thrown text).
+fn caught(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
+    if !matches!(error, rquickjs::Error::Exception) {
+        return error.to_string();
     }
-    let out_of_memory = || failure(&format!("Out of memory: custom code may use at most {} MB.", memory / (1024 * 1024)), Value::Null, Value::Null);
+    let thrown = ctx.catch();
+    if let Some(exception) = thrown.as_exception() {
+        let name: String = exception.get("name").unwrap_or_else(|_| "Error".into());
+        format!("{name}: {}\n{}", exception.message().unwrap_or_default(), exception.stack().unwrap_or_default())
+    } else if let Some(text) = thrown.as_string() {
+        text.to_string().unwrap_or_default()
+    } else {
+        "failed".into()
+    }
+}
+
+/// The promise jobs `run` queued (its awaits), until none is left or Stop.
+fn drain(ctx: &Ctx<'_>, cancel: &AtomicBool) {
+    while !cancel.load(Ordering::SeqCst) && ctx.execute_pending_job() {}
+}
+
+/// The runtime's thread: set it up, run the code, report the outcome (once).
+fn work(code: String, setup: Settings, host: Box<dyn Host>, cancel: Arc<AtomicBool>) -> (Value, String) {
+    let memory = setup.memory_mb.max(16) * 1024 * 1024;
+    let job = Rc::new(RefCell::new(Job { host, cancel: cancel.clone(), log: Vec::new(), log_size: 0, log_sent: None, done: None, eval_on: true }));
+    let quit = |why: String| (failure(&sanitize(&why, 300), Value::Null, Value::Null), String::new());
+    let runtime = match Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(why) => return quit(why.to_string()),
+    };
+    runtime.set_memory_limit(memory);
+    let stop = cancel.clone();
+    runtime.set_interrupt_handler(Some(Box::new(move || stop.load(Ordering::SeqCst))));
+    let context = match Context::full(&runtime) {
+        Ok(context) => context,
+        Err(why) => return quit(why.to_string()),
+    };
     let harness = format!(
         "{HARNESS}({}, {}, {}, {})",
         js_string(&setup.input),
@@ -344,38 +350,45 @@ fn work(code: String, setup: Settings, host: Box<dyn Host>, cancel: Arc<AtomicBo
         js_string(&setup.nodes),
         js_string(&setup.run_info)
     );
-    let script = format!("{PREFIX}{}\nvoid 0;\n//# sourceURL={FILE_NAME}", strip_exports(&code));
-    let tokio = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
-        Ok(rt) => rt,
-        Err(why) => return (failure(&sanitize(&why.to_string(), 300), Value::Null, Value::Null), String::new()),
-    };
-    let outcome = (|| {
-        // The harness says whether eval still works: it must not, or nothing runs.
-        runtime.execute_script("ducky-harness.js", harness).map_err(|e| e.to_string())?;
+    // The module's own lines first, so every line number is the editor's.
+    let script = format!("{}\n;globalThis.__ducky_run = typeof run === \"function\" ? run : undefined;", strip_exports(&code));
+    let outcome = context.with(|ctx| {
+        let host_job = job.clone();
+        let op = Function::new(ctx.clone(), move |name: String, args: String| host_job.borrow_mut().answer(&name, &args)).map_err(|e| caught(&ctx, e))?;
+        ctx.globals().set("__ducky_op", op).map_err(|e| caught(&ctx, e))?;
+        // The harness says whether code from strings still works: it must not, or nothing runs.
+        ctx.eval::<(), _>(harness).map_err(|e| caught(&ctx, e))?;
         if job.borrow().eval_on {
             return Ok(failure("Custom code can't run safely here: restart Ducky and try again.", Value::Null, Value::Null));
         }
-        runtime.execute_script(FILE_NAME, script).map_err(|e| e.to_string())?;
-        runtime.execute_script("ducky-go.js", "__ducky_go(); void 0".to_string()).map_err(|e| e.to_string())?;
-        tokio.block_on(runtime.run_event_loop(Default::default())).map_err(|e| e.to_string())?;
+        let (_, loaded) = Module::declare(ctx.clone(), FILE_NAME, script).and_then(|module| module.eval()).map_err(|e| caught(&ctx, e))?;
+        drain(&ctx, &cancel);
+        if let Some(Err(e)) = loaded.result::<rquickjs::Value>() {
+            return Err(caught(&ctx, e));
+        }
+        ctx.eval::<(), _>("__ducky_go(); void 0").map_err(|e| caught(&ctx, e))?;
+        drain(&ctx, &cancel);
         Ok::<Value, String>(Value::Null)
-    })();
+    });
     let job = job.borrow();
     let log = job.log_text();
     let result = match outcome {
-        _ if oom.load(Ordering::SeqCst) => out_of_memory(),
         _ if job.cancel.load(Ordering::SeqCst) => json!({"ok": false, "stopped": true, "error": {"message": "Stopped", "line": null, "col": null}}),
         Ok(Value::Object(refused)) => Value::Object(refused),
         Err(why) => {
             let (line, col) = place(&why);
-            let message = why.lines().next().unwrap_or("failed").trim_start_matches("Uncaught ").to_string();
+            let message = why.lines().next().unwrap_or("failed").trim_start_matches("Error: ").to_string();
             failure(&sanitize(&message, 300), line, col)
         }
         Ok(_) => result_of(job.done.as_ref()),
     };
+    // QuickJS throws a plain "out of memory" at the cap, in the code or the harness.
+    let out_of_memory = result["error"]["message"].as_str().is_some_and(|m| m.to_lowercase().contains("out of memory"));
+    if out_of_memory {
+        return (failure(&format!("Out of memory: custom code may use at most {} MB.", memory / (1024 * 1024)), Value::Null, Value::Null), log);
+    }
     (result, log)
 }
-
 /// `_Run._result`: what `run` handed back, or why it failed.
 fn result_of(done: Option<&Value>) -> Value {
     let Some(done) = done.filter(|d| d.is_object()) else { return failure("The code ended without a result.", Value::Null, Value::Null) };
@@ -394,21 +407,19 @@ fn result_of(done: Option<&Value>) -> Value {
     json!({"ok": true, "value": if value.is_object() { value } else { json!({}) }})
 }
 
-const PARSED: &str = "__ducky_parsed__";
-
-/// `jsrt.check_syntax`: syntax errors in a Custom code module, without running any of it.
-/// It is compiled as the script it runs as (a top-level `return` is an error here too),
-/// and a guard in front of it throws before any of it runs.
+/// `jsrt.check_syntax`: syntax errors in a Custom code module, without running any of it
+/// (it is compiled as the module it runs as, never evaluated).
 pub fn check_syntax(code: &str) -> Vec<Value> {
-    let guard = format!("throw \"{PARSED}\";");
-    let script = format!("{PREFIX}{guard}{}\nvoid 0;\n//# sourceURL={FILE_NAME}", strip_exports(code));
+    let script = strip_exports(code);
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("custom-code-check".into()).spawn(move || {
-        FLAGS.call_once(|| {
-            let _ = deno_core::v8_set_flags(vec!["ducky".into(), "--disallow-code-generation-from-strings".into()]);
-        });
-        let mut runtime = JsRuntime::new(RuntimeOptions::default());
-        let _ = tx.send(runtime.execute_script(FILE_NAME, script).err().map(|e| e.to_string()));
+        let compiled = || -> Result<Option<String>, rquickjs::Error> {
+            let runtime = Runtime::new()?;
+            runtime.set_memory_limit(64 * 1024 * 1024);
+            let context = Context::full(&runtime)?;
+            Ok(context.with(|ctx| Module::declare(ctx.clone(), FILE_NAME, script).err().map(|e| caught(&ctx, e))))
+        };
+        let _ = tx.send(compiled().unwrap_or_else(|e| Some(e.to_string())));
     });
     let slow = || vec![json!({"line": 1, "col": 1, "message": "Checking the code took too long.", "severity": "warning"})];
     if spawned.is_err() {
@@ -419,42 +430,32 @@ pub fn check_syntax(code: &str) -> Vec<Value> {
         Ok(Some(why)) => why,
         Err(_) => return slow(),
     };
-    if why.contains(PARSED) && !why.contains("SyntaxError") {
-        return Vec::new(); // it compiled, and the guard stopped it
-    }
     let (line, col) = place(&why);
-    let line = line.as_i64().unwrap_or(1).max(1);
-    let col = col.as_i64().unwrap_or(1);
-    let col = if line == 1 { (col - guard.len() as i64).max(1) } else { col.max(1) };
-    let message = why.lines().next().unwrap_or("failed").trim_start_matches("Uncaught ").to_string();
-    vec![json!({"line": line, "col": col, "message": sanitize(&message, 300), "severity": "error"})]
+    let message = why.lines().next().unwrap_or("failed").to_string();
+    vec![json!({"line": line.as_i64().unwrap_or(1).max(1), "col": col.as_i64().unwrap_or(1).max(1), "message": sanitize(&message, 300), "severity": "error"})]
 }
 
-/// `jsrt.run`: run a Custom code module's `run(input, ducky)` in a fresh isolate. Blocks
+/// `jsrt.run`: run a Custom code module's `run(input, ducky)` in a fresh runtime. Blocks
 /// the caller (a runner thread) until it ends; `cancel` set ends it within ~50 ms.
 pub fn run(code: &str, setup: Settings, host: Box<dyn Host>, cancel: Arc<AtomicBool>) -> Value {
     let started = Instant::now();
-    let (handle_tx, handle_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
     let code = code.to_string();
     let worker_cancel = cancel.clone();
     let spawned = std::thread::Builder::new().name("custom-code".into()).spawn(move || {
-        let _ = done_tx.send(work(code, setup, host, worker_cancel, handle_tx));
+        let _ = done_tx.send(work(code, setup, host, worker_cancel));
     });
     if let Err(why) = spawned {
         return json!({"ok": false, "value": null, "log": "", "error": {"message": sanitize(&why.to_string(), 300), "line": null, "col": null}, "stopped": false, "ms": 0});
     }
-    let handle = handle_rx.recv().ok();
     let mut stopped = false;
     let (outcome, log) = loop {
         match done_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(out) => break out,
             Err(mpsc::RecvTimeoutError::Disconnected) => break (failure("The code ended without a result.", Value::Null, Value::Null), String::new()),
+            // The interrupt handler sees the flag; a host call in progress ends on its own.
             Err(mpsc::RecvTimeoutError::Timeout) if cancel.load(Ordering::SeqCst) && !stopped => {
                 stopped = true;
-                if let Some(handle) = &handle {
-                    handle.terminate_execution();
-                }
                 match done_rx.recv_timeout(STOP_GRACE) {
                     Ok(out) => break out,
                     Err(_) => break (Value::Null, String::new()),
@@ -494,5 +495,78 @@ mod tests {
     #[test]
     fn messages_lose_paths() {
         assert_eq!(sanitize("can't open C:\\Users\\me\\x.txt", 500), "can't open …/x.txt");
+    }
+
+    /// `tool` answers its name and arguments; anything else fails.
+    struct Echo;
+
+    impl Host for Echo {
+        fn call(&mut self, name: &str, args: Vec<Value>) -> Result<Value, String> {
+            match name {
+                "tool" => Ok(json!({"tool": args[0], "args": args[1]})),
+                _ => Err(format!("no {name} here")),
+            }
+        }
+    }
+
+    fn go(code: &str) -> Value {
+        let setup = Settings { input: json!({"n": 2}), settings: json!({"k": "v"}), nodes: json!({}), run_info: json!({}), memory_mb: 32 };
+        run(code, setup, Box::new(Echo), Arc::new(AtomicBool::new(false)))
+    }
+
+    #[test]
+    fn a_script_returns_its_object_and_its_log() {
+        let out = go("export const node = {};\nexport default async function run(input, ducky) {\n  ducky.log('hi', {a: 1});\n  return { doubled: input.n * 2, k: ducky.settings.k };\n}");
+        assert_eq!(out["ok"], json!(true), "{out}");
+        assert_eq!(out["value"], json!({"doubled": 4, "k": "v"}));
+        assert_eq!(out["log"], json!("hi {\"a\":1}"));
+    }
+
+    #[test]
+    fn a_tool_call_goes_through_the_host() {
+        let out = go("export default async function run(input, ducky) {\n  const got = await ducky.tool('ping', {x: 1});\n  let refused = '';\n  try { await ducky.builtin('nope'); } catch (e) { refused = e.message; }\n  return { got, refused };\n}");
+        assert_eq!(out["value"], json!({"got": {"tool": "ping", "args": {"x": 1}}, "refused": "no builtin here"}), "{out}");
+    }
+
+    #[test]
+    fn a_thrown_error_names_its_line() {
+        let out = go("export default async function run() {\n  const a = 1;\n  throw new Error('broke here');\n}");
+        assert_eq!(out["ok"], json!(false));
+        assert_eq!(out["error"]["message"], json!("broke here"), "{out}");
+        assert_eq!(out["error"]["line"], json!(3), "{out}");
+    }
+
+    #[test]
+    fn code_from_strings_is_refused() {
+        let out = go("export default async function run() {\n  for (const make of [() => eval('1'), () => Function('return 1')(), () => (async function () {}).constructor('')]) {\n    try { make(); return { ran: true }; } catch (e) {}\n  }\n  return { ran: false };\n}");
+        assert_eq!(out["value"], json!({"ran": false}), "{out}");
+    }
+
+    #[test]
+    fn stop_ends_an_endless_loop() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let setup = Settings { input: json!({}), settings: json!({}), nodes: json!({}), run_info: json!({}), memory_mb: 32 };
+        let out = run("export default async function run() { while (true) {} }", setup, Box::new(Echo), cancel);
+        assert_eq!((out["ok"].clone(), out["stopped"].clone()), (json!(false), json!(true)), "{out}");
+    }
+
+    #[test]
+    fn the_memory_cap_ends_a_run() {
+        let out = go("export default async function run() { const all = []; while (true) all.push('x'.repeat(1 << 16) + all.length); }");
+        assert_eq!(out["error"]["message"], json!("Out of memory: custom code may use at most 32 MB."), "{out}");
+    }
+
+    #[test]
+    fn syntax_errors_name_their_place_and_nothing_runs() {
+        assert!(check_syntax("export default async function run() { return {}; }").is_empty());
+        let problems = check_syntax("export default async function run() {\n  return {;\n}");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0]["line"], json!(2), "{problems:?}");
+        assert_eq!(problems[0]["severity"], json!("error"));
     }
 }

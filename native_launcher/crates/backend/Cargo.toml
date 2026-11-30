@@ -52,8 +52,9 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 tiktoken-rs = "0.7"
 # The search embedder's tokenizer.json (search/embedder.rs); onig: the regexes Python's runs.
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
-# Workflow code nodes run JavaScript (workflows/js.rs).
-deno_core = "0.350"
+# Workflow code nodes run JavaScript on QuickJS (workflows/js.rs): builds with any C
+# compiler, on every target, with no prebuilt engine to download.
+rquickjs = "0.9"
 # The workflow image, PDF and model nodes, and captures (workflows/nodes, tools_window).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 # Text drawn on an image by a workflow node (workflows/nodes/images.rs).
