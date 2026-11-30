@@ -255,7 +255,10 @@ mod tests {
     #[test]
     fn a_failed_wait_backs_off_to_ten_seconds() {
         let mut pause = BACKOFF_MIN_S;
-        let seen: Vec<f64> = (0..5).map(|_| std::mem::replace(&mut pause, next_backoff(pause))).collect();
+        let seen: Vec<f64> = (0..5).map(|_| {
+            let next = next_backoff(pause);
+            std::mem::replace(&mut pause, next)
+        }).collect();
         assert_eq!(seen, [2.0, 4.0, 8.0, 10.0, 10.0]);
         assert_eq!(next_backoff(0.0), BACKOFF_MIN_S);
     }

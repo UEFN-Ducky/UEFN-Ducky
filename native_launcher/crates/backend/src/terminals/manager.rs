@@ -602,7 +602,7 @@ mod tests {
             ((false, true, Some(true), true, true, 0.0), true),       // forced: everything else closes
         ];
         for ((asked, force, ran, kids, busy, quiet), closes) in rows {
-            assert_eq!(closes_for_team(asked, force, ran, kids, busy, quiet), closes, "{asked} {force} {ran} {kids} {busy} {quiet}");
+            assert_eq!(closes_for_team(asked, force, ran, kids, busy, quiet), closes, "{asked} {force} {ran:?} {kids} {busy} {quiet}");
         }
     }
 }

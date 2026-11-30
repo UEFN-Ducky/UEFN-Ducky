@@ -1095,7 +1095,7 @@ mod tests {
         let here = Here { plugins, specs: Fields::new(), mine: String::new() };
         assert_eq!(pick("mesh.generate", "", &here).map(|b| b.id), Ok("tripo".into()));
         assert_eq!(pick("mesh.generate", "meshy", &here).map(|b| b.id), Ok("meshy_text_to_3d".into()));
-        assert!(pick("image.generate", "", &here).unwrap_err().starts_with("No direct image backend"));
+        assert!(pick("image.generate", "", &here).map(|b| b.id).unwrap_err().starts_with("No direct image backend"));
         assert_eq!(parse(&json!("Error: no key")), Err("no key".into()));
         assert_eq!(main_file(&["a.fbx".into(), "a.glb".into()], "mesh"), "a.glb");
     }
