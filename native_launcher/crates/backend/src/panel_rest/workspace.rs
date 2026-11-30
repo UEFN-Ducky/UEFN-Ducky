@@ -113,7 +113,7 @@ const REMOTE_DENY_METHODS: &[&str] = &[
     "ducky_sync_list", "ducky_sync_now", "get_mcp_config", "get_verse_lsp_status", "get_window_bounds",
     "hide_window", "inspect_project_folder", "is_window_maximized", "minimize_window", "native_capture_start",
     "native_capture_stop", "native_menu_pick", "open_devtools", "open_focus_window", "open_focus_window_at_point",
-    "open_focus_window_group", "pick_project_path", "raise_focus_window", "reload_uefn_plugin",
+    "open_focus_window_group", "pick_project_path", "queue_file_pick", "raise_focus_window", "reload_uefn_plugin",
     "remote_device_remove", "remote_devices_list", "remote_pair_decide", "report_update_ui", "rtc_event",
     "rtc_reply", "rtc_signal", "sandbox_apps", "sandbox_call", "sandbox_delete", "sandbox_open_folder",
     "sandbox_relaunch", "sandbox_status", "sandbox_stop_program", "set_mcp_config",

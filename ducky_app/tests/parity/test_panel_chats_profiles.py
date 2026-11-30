@@ -76,6 +76,6 @@ def test_the_duckies_library_answers_alike(rust_store, python) -> None:
     theirs = _run(python.call)
     _fresh()
     ours = _run(rust_store.call)
-    for a, b in zip(ours, theirs):
-        assert a == b
+    for step, (a, b) in enumerate(zip(ours, theirs)):
+        assert a == b, f"step {step}: {_script()[step] if step < len(_script()) else 'chat names'}"
     assert theirs[-1] == {"seat": "Yours 2", "lead": "Search lead", "other": "Mine"}

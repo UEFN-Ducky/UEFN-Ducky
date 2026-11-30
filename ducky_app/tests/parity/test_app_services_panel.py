@@ -114,9 +114,14 @@ def test_welcome_ducky_says_the_same(rust_store):
     assert _probe(rust_store, "welcome_ducky") == {"title": starter.WELCOME_DUCKY_TITLE, "text": starter.WELCOME_DUCKY_TEXT, "tours": list(starter.WELCOME_DUCKY_TOURS)}
 
 
-def test_remote_snapshot_reads_the_same(rust_store, python):
+def test_remote_snapshot_reads_the_same(rust_store, python, tmp_path):
     from frontend.remote_snapshot import remote_snapshot
 
+    # An open project: with none, either side's change journal refuses the ledger read
+    # ("No project selected."); the Python writer under test has no journal at all.
+    island = tmp_path / "island"
+    island.mkdir()
+    _set_state("done", uefn_project_root=str(island))
     assert _probe(rust_store, "remote_snapshot") == remote_snapshot()
     python.call("create_conversation", "")
     assert _probe(rust_store, "remote_snapshot") == remote_snapshot()

@@ -29,8 +29,13 @@ def _island(parent: Path, name: str, key_art: bool = True) -> Path:
 
 @pytest.fixture
 def port(monkeypatch) -> None:
-    """Both backends build the key-art URL on one port (set before the Rust one starts)."""
+    """Both backends build the key-art URL on one port (set before the Rust one starts).
+    Python's is pinned too: it reads ``settings.PANEL_LISTENER_PORT``, which another file's
+    test may have left elsewhere."""
+    from frontend import settings
+
     monkeypatch.setenv("UEFN_DUCKY_PANEL_PORT", "4321")
+    monkeypatch.setattr(settings, "PANEL_LISTENER_PORT", 4321)
 
 
 @pytest.fixture

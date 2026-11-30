@@ -133,6 +133,15 @@ CACHE_SWEEP_S = 15.0
 _CHATS = frozenset({"list_all_conversations", "group_members"})
 _PLUGINS = frozenset({"list_mcp_servers", "get_skill_info", "list_coding_agents", "list_agent_profiles", "plugin_data"})
 _TERMINALS = frozenset({"terminal_list", "terminal_busy_many"})
+# Writes whose next read must see them: the kept answers each one makes stale.
+_PROFILES = frozenset({"list_agent_profiles"})
+_WRITES_DROP: dict[str, frozenset[str]] = {
+    "plugin_data": frozenset({"plugin_data"}),
+    **dict.fromkeys((
+        "save_agent_profile", "save_agent_profile_override", "duplicate_agent_profile",
+        "archive_agent_profile", "unarchive_agent_profile", "delete_agent_profile",
+    ), _PROFILES),
+}
 
 LANE_WAIT_TRACE_S = 2.0
 # Calls running right now: {lane: {worker thread id: (method, started)}}. A traced wait names
@@ -340,12 +349,13 @@ def call_shared(method: str, func: Callable[..., Any], args: Any) -> str:
     params = list(args) if isinstance(args, (list, tuple)) else ([] if args is None else [args])
     cache = _cacheable(method, params)
     if not cache and method not in SINGLE_FLIGHT_ONLY:
-        if method == "plugin_data":
+        stale = _WRITES_DROP.get(method)
+        if stale:
             # A write: the next read sees it, not a cached copy from before.
             try:
                 return encode(func(*params))
             finally:
-                _drop_cached(frozenset({"plugin_data"}))
+                _drop_cached(stale)
         return encode(func(*params))
     try:
         key = (method, json.dumps(params, sort_keys=True))

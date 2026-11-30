@@ -434,7 +434,9 @@ pub fn studio_from_item(raw: &str) -> Option<(String, Vec<String>)> {
         return None;
     }
     let extra = split_words(data["LaunchCommand"].as_str().unwrap_or_default());
-    Some((Path::new(&loc).join(rel).to_string_lossy().into_owned(), extra))
+    // `str(Path(loc) / rel)`: Windows paths print with backslashes only.
+    let full = Path::new(&loc).join(rel).to_string_lossy().into_owned();
+    Some((if cfg!(windows) { full.replace('/', "\\") } else { full }, extra))
 }
 
 /// `fortnite_roots_from_launcher_dat`.

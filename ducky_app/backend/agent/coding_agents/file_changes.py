@@ -438,14 +438,19 @@ class TurnFileChanges:
         stamp = self.journal.index_stamp(relative, project_root=str(root)) or {}
         # MCP writes already went through ProjectWriter. Don't journal them twice.
         if stamp.get("run_id") != self.ctx.run_id or stamp.get("hash") != after.digest:
-            self.journal.record(WriteRecord(
-                op="write" if after.exists else "delete", path=relative, from_path="",
-                before=before.text, after=after.text, before_hash=before.digest,
-                after_hash=after.digest, existed_before=before.exists, tool=tool,
-                writer=self.ctx.as_writer(tool=tool), ctx=self.ctx, ts=time.time(),
-                lines_added=added, lines_removed=removed, decision=ALLOW,
-                project_root=str(root), abs_path=str(path),
-            ))
+            # ponytail: a run id belongs to one project in the ledger, so a turn's second
+            # project is refused there; its edit still shows. Per-project run ids if that matters.
+            try:
+                self.journal.record(WriteRecord(
+                    op="write" if after.exists else "delete", path=relative, from_path="",
+                    before=before.text, after=after.text, before_hash=before.digest,
+                    after_hash=after.digest, existed_before=before.exists, tool=tool,
+                    writer=self.ctx.as_writer(tool=tool), ctx=self.ctx, ts=time.time(),
+                    lines_added=added, lines_removed=removed, decision=ALLOW,
+                    project_root=str(root), abs_path=str(path),
+                ))
+            except ValueError:
+                log.warning("Could not journal %s in %s", relative, root, exc_info=True)
         self.roots.add(str(root))
         self._note_team_folders([path])
         # An absolute editor key works even when this repo is not the open project.

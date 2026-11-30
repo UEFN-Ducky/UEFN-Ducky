@@ -1103,7 +1103,7 @@ def _import_plugin_from_bytes(
         return {"ok": False, "error": f"zip exceeds max size ({MAX_PLUGIN_ZIP_BYTES} bytes)"}
     try:
         manifest = parse_plugin_manifest_from_zip(data)
-    except (ValueError, json.JSONDecodeError, KeyError) as exc:
+    except (ValueError, json.JSONDecodeError, KeyError, zipfile.BadZipFile) as exc:
         return {"ok": False, "error": str(exc)}
     try:
         pid = normalize_plugin_id(str(manifest.get("id") or ""))

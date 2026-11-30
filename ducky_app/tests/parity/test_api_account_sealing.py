@@ -55,7 +55,7 @@ def test_a_start_rebuilds_ducky_db_when_a_pass_asked_for_it(rust_store, monkeypa
     finally:
         again.close()
     assert not marker.exists()
-    assert db.data_fingerprint(db.connect()) == before and _sql("PRAGMA freelist_count") == [(0,)]
+    assert db.data_fingerprint(db.connect()) == before and [tuple(row) for row in _sql("PRAGMA freelist_count")] == [(0,)]
 
 
 def test_a_start_seals_the_plaintext_left_with_no_call(rust_store, account: str, monkeypatch) -> None:

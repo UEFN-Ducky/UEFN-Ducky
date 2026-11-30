@@ -35,15 +35,20 @@ def _repo(root: Path) -> Path:
 
 
 class _Journal:
-    """Python's side of the ledger: nobody wrote anything before, every record is kept."""
+    """Python's side of the ledger: nobody wrote anything before; like the real one, a run
+    belongs to the first project it wrote in and is refused in any other."""
 
     def __init__(self) -> None:
         self.rows: list[tuple[str, str, str]] = []
+        self.owner: dict[str, str] = {}
 
     def index_stamp(self, path, project_root=""):
         return None
 
     def record(self, rec) -> dict:
+        run = rec.writer.get("run_id") or ""
+        if run and self.owner.setdefault(run, rec.project_root) != rec.project_root:
+            raise ValueError("Changeset run belongs to another project.")
         self.rows.append((rec.op, rec.path, rec.tool))
         return {}
 

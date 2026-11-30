@@ -228,8 +228,12 @@ def test_a_save_through_one_backend_is_seen_by_the_other_within_one_call(python,
 def test_each_method_rust_answers_is_reached_as_python_allows(rust_store) -> None:
     status, reaches = rust_store.request("/__rs/api/methods")
     assert status == 200 and "get_appearance" in reaches
+    from frontend.ui_web.panel_api import PanelApi
+
     for method, reach in reaches.items():
         allowed = "window" if method in REMOTE_DENY else "this_pc" if method in OFF_PC_DENY else "anyone"
+        if not hasattr(PanelApi, method):
+            allowed = "window"  # Rust's own call (no Python method to compare): this PC's windows only
         assert reach == allowed, method
 
 

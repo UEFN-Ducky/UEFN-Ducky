@@ -103,14 +103,32 @@ class _ModeAware(_Fake):
 
 
 class _Changes:
+    """A turn that changed no file, told as the real ``TurnFileChanges`` tells it (and Rust's
+    does over the empty island): each finished call and its reply block get no edits."""
+
     def __init__(self, *a: Any, **k: Any) -> None:
-        pass
+        self.completed: list[dict[str, Any]] = []
 
     def wrap(self, push: Any) -> Any:
-        return push
+        def wrapped(event: dict[str, Any]) -> None:
+            tool = event.get("tool")
+            if event.get("type") == "tool_done" and isinstance(tool, dict):
+                tool.pop("fileEdit", None)
+                tool["fileEdits"] = []
+                self.completed.append({"name": tool.get("name"), "id": tool.get("id")})
+            push(event)
+        return wrapped
 
     def enrich_blocks(self, blocks: Any) -> None:
-        pass
+        pending = list(self.completed)
+        for block in blocks:
+            if block.get("type") != "tool_call":
+                continue
+            match = next((row for row in pending if (row["id"] == block.get("id") if row["id"] else row["name"] == block.get("name"))), None)
+            if match is not None:
+                pending.remove(match)
+                block.pop("file_edit", None)
+                block["file_edits"] = []
 
     def close(self, status: str) -> None:
         pass

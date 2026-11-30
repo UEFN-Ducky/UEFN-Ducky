@@ -132,15 +132,15 @@ def test_no_folder_is_created_inside_archive(seed, python, rust_store) -> None:
     assert plain(chats.folders_get(_LIST)) == before
 
 
-def test_rust_leaves_the_one_list_merge_to_python(seed, rust_store) -> None:
-    """Rows an older version stored per island move with their attachment folders, which
-    is still Python's: Rust says so instead of listing without them."""
+def test_chats_kept_per_island_join_the_one_list_alike(seed, python, rust_store) -> None:
+    """Rows an older version stored per island join the one list (Rust merges them since
+    dd6404a1); Python then lists the same chats."""
     seed(_FOLDERS, [_doc("x")])
     chats.conv_save("an-island", _doc("elsewhere"), messages=None)
-    for method in ("list_all_conversations", "list_folders"):
-        assert rust_store.call(method) == (200, {"ok": False, "error": "chats are not merged into one list yet"})
-    chats.conv_delete("elsewhere")
-    assert [row["id"] for row in rust_store.call("list_all_conversations")[1]["result"]] == ["x"]
+    ours = plain(rust_store.call("list_all_conversations"))
+    assert ours == plain(python.call("list_all_conversations"))
+    assert sorted(row["id"] for row in ours[1]["result"]) == ["elsewhere", "x"]
+    assert plain(rust_store.call("list_folders")) == plain(python.call("list_folders"))
 
 
 # --------------------------------------------------------------------------- saves

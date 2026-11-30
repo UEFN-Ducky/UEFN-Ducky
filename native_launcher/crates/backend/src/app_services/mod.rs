@@ -32,7 +32,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
             HashMap::from([$((stringify!($name), Method { run: |api, args| Box::pin($module::$name(api, args)), reach: Reach::Anyone }),)*])
         };
     }
-    table! {
+    let mut methods = table! {
         feedback::submit_feedback,
         starter::starter_setup_status,
         starter::save_first_run_progress,
@@ -44,7 +44,14 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ducky_sync::ducky_sync_copy,
         ducky_sync::ducky_sync_now,
         ducky_sync::ducky_sync_forget,
+    };
+    // `OFF_PC_DENY`: a phone or the website never uses this Ducky as a relay to the others.
+    for name in ["ducky_sync_list", "ducky_sync_copy", "ducky_sync_now", "ducky_sync_forget"] {
+        if let Some(method) = methods.get_mut(name) {
+            method.reach = Reach::ThisPc;
+        }
     }
+    methods
 }
 
 /// The services every app start runs (`session_services.start_session_services` and the

@@ -23,7 +23,9 @@ pub fn is_git(name: &str) -> bool {
 
 /// The folder holding `.git` at or above `start`.
 pub fn repo_top(start: &Path) -> Option<PathBuf> {
-    let start = std::fs::canonicalize(start).ok()?;
+    // Resolved as Python's `Path.resolve()`: no `\\?\` prefix.
+    std::fs::metadata(start).ok()?;
+    let start = crate::skills::discovery::resolved(start);
     start.ancestors().find(|folder| folder.join(".git").exists()).map(Path::to_path_buf)
 }
 

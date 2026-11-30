@@ -310,6 +310,21 @@ def test_plugin_data_reads_cached_writes_clear():
     assert json.loads(call_pools.call_shared("plugin_data", plugin_data, get))["value"] == 2
 
 
+def test_a_profile_write_clears_the_kept_library():
+    library = {"names": ["a"]}
+
+    def list_agent_profiles():
+        return {"profiles": list(library["names"])}
+
+    def save_agent_profile(name):
+        library["names"].append(name)
+        return {"ok": True}
+
+    assert json.loads(call_pools.call_shared("list_agent_profiles", list_agent_profiles, []))["profiles"] == ["a"]
+    call_pools.call_shared("save_agent_profile", save_agent_profile, ["b"])
+    assert json.loads(call_pools.call_shared("list_agent_profiles", list_agent_profiles, []))["profiles"] == ["a", "b"]
+
+
 def test_shared_error_reaches_every_caller():
     gate = threading.Event()
 

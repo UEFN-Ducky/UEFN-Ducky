@@ -621,7 +621,11 @@ impl TurnFileChanges {
         if stamp.get("run_id").map(pystr) != Some(self.ctx.run_id.clone()) || stamp.get("hash").map(pystr) != Some(after.digest.clone()) {
             let mut writer = self.writer.clone();
             writer.insert("tool".into(), json!(tool));
-            self.write_record(root, path, before, after, tool, writer, Some(self.ctx.clone()))?;
+            // ponytail: a run id belongs to one project in the ledger, so a turn's second
+            // project is refused there; its edit still shows. Per-project run ids if that matters.
+            if let Err(err) = self.write_record(root, path, before, after, tool, writer, Some(self.ctx.clone())) {
+                eprintln!("[file_changes] could not journal {} in {}: {err}", rel(path, root), root.display());
+            }
         }
         self.roots.insert(root.to_string_lossy().into_owned());
         let (added, removed) = line_delta(&before.text, &after.text);

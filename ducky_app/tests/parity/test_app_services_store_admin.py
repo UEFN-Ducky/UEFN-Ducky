@@ -11,6 +11,17 @@ from .parity_harness import check_same
 _MOVING = ("sqlite_version", "size_bytes", "wal_bytes")
 
 
+def _unstarted(rust_store) -> None:
+    """Rust's first open of the store runs the full check and stamps it in meta, as a
+    Python start does; the Python store under test never started."""
+    from backend.store import db
+
+    rust_store.call("store_table_preview", "meta")  # Rust's first open happens now
+    conn = db.connect()
+    with db.write_txn(conn):
+        conn.execute("DELETE FROM meta WHERE key=?", (db.FULL_CHECK_KEY,))
+
+
 def _seed_settings() -> None:
     from frontend.settings import PanelSettings
 
@@ -25,6 +36,7 @@ def test_overview_is_the_same(rust_store, python, tmp_path):
     legacy = db.app_root() / "legacy" / "chats"
     legacy.mkdir(parents=True, exist_ok=True)
     (legacy / "a.json").write_text("{}", encoding="utf-8")
+    _unstarted(rust_store)
     check_same(python, rust_store, "store_overview", ignore=_MOVING)
 
 
@@ -34,6 +46,7 @@ def test_overview_is_the_same(rust_store, python, tmp_path):
 ])
 def test_table_preview_is_the_same(rust_store, python, args):
     _seed_settings()
+    _unstarted(rust_store)
     check_same(python, rust_store, "store_table_preview", *args)
 
 

@@ -6,7 +6,9 @@ reads the ticks, the invented files, the journal rows and the reply line as
 from __future__ import annotations
 
 import json
+import shutil
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -143,6 +145,9 @@ def test_undo_reopens_the_same_steps(rust, tmp_path, monkeypatch: pytest.MonkeyP
     finally:
         plans.drain_after_save()
 
+    # Python kept this plan in files (above); Rust is handed the nodes and keeps plans in
+    # ducky.db, which refuses a project whose old plan files were never folded in.
+    shutil.rmtree(Path(root) / ".ducky", ignore_errors=True)
     done = [{**n, "status": "completed"} if n["id"] in DONE else n for n in NODES]
     done[3] = {**done[3], "children": [{**c, "status": "completed"} if c["id"] in DONE else c for c in NODES[3]["children"]]}
     status, body = rust.request("/__rs/cli/tick_claim", {"undo": {
