@@ -190,3 +190,7 @@ def ducky_team_lock(plugin: str, unit: str, action: str = "acquire", pretty: boo
         return tool_json(team_lock(pid, unit, action), pretty=pretty)
     except (ValueError, PermissionError) as exc:
         return tool_json({"ok": False, "error": str(exc)}, pretty=pretty)
+
+
+# Public name for other packages (the plugin host); the private one stays for this module.
+team_summary = _team_summary

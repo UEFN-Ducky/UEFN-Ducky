@@ -8,7 +8,7 @@ import { defaultFoundation } from "../src/theme/defaultTokens.ts";
 import { computeCssVars } from "../src/theme/tokenEngine.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const out = join(root, "../../../backend/uefn_plugins/appearance_vars.py");
+const out = join(root, "../../../backend/uefn_plugins/plugin_host/appearance_vars.py");
 const names = Object.keys(computeCssVars({ foundation: defaultFoundation(), overrides: {}, statusOverrides: {} })).sort();
 const content =
   '"""Appearance CSS variables every plugin panel gets (``var(--name)``): the keys of the\n' +

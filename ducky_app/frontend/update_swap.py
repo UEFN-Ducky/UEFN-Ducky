@@ -421,8 +421,11 @@ def check_soon() -> None:
 
 
 def start(*, api: Any, tk_root_holder: dict[str, Any], window_holder: dict[str, Any]) -> None:
-    """Start the background updater once per panel process (installed copies only)."""
+    """Start the background updater once per panel process (installed copies only).
+    Stands down when the Rust backend runs the updater (``DUCKY_UPDATER=rust``)."""
     global _thread
+    if os.environ.get("DUCKY_UPDATER") == "rust":
+        return
     with _lock:
         _holders.update(api=api, tk_root_holder=tk_root_holder, window_holder=window_holder)
         if _thread is not None:

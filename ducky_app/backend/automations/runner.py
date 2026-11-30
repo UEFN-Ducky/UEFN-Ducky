@@ -2815,3 +2815,7 @@ def _call_workflow(cfg: dict[str, Any], payload: dict[str, Any], wired: dict[str
     if _RETURN_KEY not in ctx and any(node.get("type") == "flow.output" for node in nodes.values()):
         out["stop"] = True  # no Return reached: the caller's path ends here too
     return out
+
+
+# Public name for other packages (the plugin host); the private one stays for this module.
+model_choice = _model_choice

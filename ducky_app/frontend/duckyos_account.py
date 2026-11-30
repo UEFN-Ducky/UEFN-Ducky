@@ -2717,3 +2717,7 @@ def auto_apply_store_updates(*, force: bool = False) -> dict[str, Any]:
             except Exception:
                 pass
         return {"ok": True, "updated": updated, "errors": errors}
+
+
+# Public name for other packages (the plugin host); the private one stays for this module.
+tell_account_listeners = _tell_account_listeners

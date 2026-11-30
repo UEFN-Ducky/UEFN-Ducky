@@ -324,3 +324,11 @@ def test_hard_exit_for_a_switch_leaves_other_ducky_processes_alone(monkeypatch) 
     calls.clear()
     shutdown.hard_exit()
     assert calls == ["reaper", "exit"]  # the reaper first: a slow step after it never costs it its start
+
+
+def test_the_python_updater_stands_down_when_rust_runs_it(monkeypatch):
+    monkeypatch.setenv("DUCKY_UPDATER", "rust")
+    monkeypatch.setattr(us, "_thread", None)
+    monkeypatch.setattr(us, "_auto_update_allowed", lambda: pytest.fail("checked updates with DUCKY_UPDATER=rust"))
+    us.start(api=object(), tk_root_holder={}, window_holder={})
+    assert us._thread is None and us._holders == {"window_holder": {"hidden": False}}
