@@ -137,7 +137,41 @@ def test_rust_lists_every_moved_method() -> None:
     """``panel_methods.rs``'s table and the host's METHODS name the same methods."""
     from backend.uefn_plugins.plugin_host import panel_methods
 
-    rust = (APP.parent / "native_launcher/crates/backend/src/plugins/panel_methods.rs").read_text(encoding="utf-8")
+    src = APP.parent / "native_launcher/crates/backend/src"
+    rust = (src / "plugins/panel_methods.rs").read_text(encoding="utf-8")
     table = rust.split("forwarded! {", 1)[1].split("\n}\n", 1)[0]
     names = {line.split('"')[1] for line in table.splitlines() if line.strip().startswith('"')}
-    assert names == set(panel_methods.METHODS)
+    assert names <= set(panel_methods.METHODS), sorted(names - set(panel_methods.METHODS))
+    # The rest are called by name from the Rust module that owns them (live/rtc.rs sends
+    # rtc_reply / rtc_event, ai_drafts.rs the ai_plugin_* work, host_cache.rs
+    # plugin_cache_where, panel_methods.rs's own wrappers outside the table such as
+    # tick_plugin_checks, ...): each must be named in Rust outside the table.
+    outside = rust.replace(table, "")
+    others = "\n".join([outside] + [p.read_text(encoding="utf-8") for p in src.rglob("*.rs") if p.name != "panel_methods.rs"])
+    # Not wired yet: the nested-MCP client (mcp/**, R4) is to call it after a nested tool.
+    waiting = {"auto_storage_after_nested_tool"}
+    unowned = sorted(m for m in set(panel_methods.METHODS) - names - waiting if f'"{m}"' not in others)
+    assert not unowned, f"host methods no Rust code calls: {unowned}"
+    assert '"rtc_reply"' in others and '"rtc_event"' in others
+
+
+def test_rtc_reply_and_event_reach_the_bridge(monkeypatch) -> None:
+    """``live/rtc.rs`` sends the window's answers and news to the host as these two methods."""
+    from backend.uefn_plugins import rtc
+    from backend.uefn_plugins.plugin_host import panel_methods
+
+    seen: list[tuple] = []
+
+    class Fake:
+        def reply(self, rid, result):
+            seen.append(("reply", rid, result))
+            return rid == "r1"
+
+        def event(self, peer, kind, payload):
+            seen.append(("event", peer, kind, payload))
+
+    monkeypatch.setattr(rtc, "bridge", lambda: Fake())
+    assert {"rtc_reply", "rtc_event"} <= set(panel_methods.METHODS)
+    assert panel_methods.rtc_reply("r1", {"ok": True}) is True and panel_methods.rtc_reply(None) is False
+    assert panel_methods.rtc_event("peer-a", "state", {"state": "open"}) is None
+    assert seen == [("reply", "r1", {"ok": True}), ("reply", "", None), ("event", "peer-a", "state", {"state": "open"})]

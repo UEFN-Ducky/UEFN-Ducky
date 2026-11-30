@@ -231,6 +231,20 @@ def plugin_cache_where(plugin_id: str = "", every: bool = False) -> dict[str, An
         return {"ok": False, "error": str(exc)}
 
 
+def rtc_reply(request_id: str, result: Any = None) -> bool:
+    """The window answered a live-editing request (Rust ``live/rtc.rs`` sends it here)."""
+    from backend.uefn_plugins import rtc
+
+    return rtc.bridge().reply(str(request_id or ""), result)
+
+
+def rtc_event(peer: str, kind: str, payload: Any = None) -> None:
+    """News from one of the window's peer connections (``message`` / ``state``)."""
+    from backend.uefn_plugins import rtc
+
+    rtc.bridge().event(str(peer or ""), str(kind or ""), payload)
+
+
 def auto_storage_after_nested_tool(server_id: str, tool: str, result: Any = None, since: float = 0.0) -> dict[str, Any]:
     """A nested MCP server's tool answered: keep the files it made (``auto_storage``), for the
     Rust nested-MCP client. Copies in the background; answers at once."""
