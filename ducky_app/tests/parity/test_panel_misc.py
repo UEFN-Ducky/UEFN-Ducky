@@ -60,6 +60,7 @@ def island(tmp_path, rust_store, monkeypatch):
     assert rust_store.request("/__panel_event", {"type": "project_changed"})[0] == 204
     writer = ProjectWriter(root_resolver=lambda: str(root), path_resolver=resolve_workspace_path, journal=FileChangeJournal(_changesets_storage))
     monkeypatch.setattr(changesets_api, "get_writer", lambda: writer)
+    monkeypatch.setattr("backend.workspace.runtime.get_writer", lambda: writer)  # the journal's revert asks here
     return root, writer, rust_store
 
 
@@ -84,6 +85,14 @@ def _ask(backend: Any, method: str, args: tuple[Any, ...]) -> Any:
         return plain(backend.call(method, *args))
     except Exception as exc:  # noqa: BLE001 - the refusal is the answer
         return {"error": str(exc)}
+
+
+def _result(backend: Any, method: str, args: tuple[Any, ...]) -> Any:
+    """The method's own answer: ``result`` of a served call, else the whole ``[status, reply]``."""
+    answer = _ask(backend, method, args)
+    if isinstance(answer, list) and len(answer) == 2 and isinstance(answer[1], dict) and answer[1].get("ok") is True and "result" in answer[1]:
+        return answer[1]["result"]
+    return answer
 
 
 @pytest.mark.parametrize("index", range(len(_CASES)))

@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from .conftest import FakeSite
-from .test_panel_misc import _ask
+from .test_panel_misc import _result as _ask
 
 _KEYS = ("video_max_mb", "video_frames_per_video", "max_images_per_message")
 _MP4 = base64.b64encode(b"\x00\x00\x00\x18ftypmp42" + bytes(64)).decode()

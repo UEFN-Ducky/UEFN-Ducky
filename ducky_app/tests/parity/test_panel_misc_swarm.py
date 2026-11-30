@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from .test_panel_misc import _ask
+from .test_panel_misc import _result as _ask
 
 _JOBS = [
     {"name": "Verse: combat", "purpose": "fight loop", "steps": ["Damage", "Respawn"], "paths": ["Content/Verse/Combat/**"]},

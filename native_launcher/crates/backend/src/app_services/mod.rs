@@ -75,7 +75,7 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
             "deadline" => vec![uefn_events::deadline(&field("reason"), truthy(&body["heavy"]), int(&body["steps"]))],
             "popup" => vec![uefn_events::popup(&field("title"), &field("during"))],
             "verse_build" => vec![uefn_events::verse_build(&field("result"), number("took_s"))],
-            "memory" => vec![uefn_events::memory(body.get("grown_gb").and_then(float), number("freed_gb"))],
+            "memory" => vec![uefn_events::memory(body.get("grown_gb").filter(|v| !v.is_null()).and_then(float), number("freed_gb"))],
             "lease" => uefn_events::lease(number("waited_s"), truthy(&body["gave_up"])).into_iter().collect(),
             "answer" => uefn_events::answer(&field("tool"), &field("text")),
             _ => Vec::new(),
@@ -86,7 +86,7 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
             let crash = agent_crash_log::Crash {
                 conv_id: &conv_id, provider: &provider, model: &model, error: &error,
                 thinking_chars: field("thinking").chars().count(), answer_chars: field("answer").chars().count(),
-                elapsed_s: number("elapsed_s"), first_token_s: body.get("first_token_s").and_then(float),
+                elapsed_s: number("elapsed_s"), first_token_s: body.get("first_token_s").filter(|v| !v.is_null()).and_then(float),
             };
             agent_crash_log::record_crash(api, crash).await;
             Value::Null

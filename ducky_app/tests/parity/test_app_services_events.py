@@ -47,7 +47,9 @@ _CALLS = [
 def test_each_helper_sends_the_same_event(rust_store, sent, helper, args):
     from frontend import uefn_events
 
-    getattr(uefn_events, helper)(**args)
+    # Python's ``deadline`` takes call_limits.stall_reason's dict; the probe takes its reason.
+    py_args = {**args, "why": {"reason": args["reason"]}} if helper == "deadline" else args
+    getattr(uefn_events, helper)(**{k: v for k, v in py_args.items() if not (helper == "deadline" and k == "reason")})
     assert _probe(rust_store, "event", helper=helper, **args) == sent
 
 

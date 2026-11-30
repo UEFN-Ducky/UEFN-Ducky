@@ -39,7 +39,7 @@ def test_a_space_reads_the_same_state(rust_store, monkeypatch, locked, provider)
     monkeypatch.setattr(spaces, "has_provider", lambda: provider)
     monkeypatch.setattr(spaces, "provider", lambda: Settles())
     for space, row in ROWS.items():
-        repo.sync_put("acct", space, row)
+        repo.sync_put("acct", space, **row)
     for space in (*ROWS, "never-seen"):
         mine = _rust(rust_store, "shared_scope", account="acct", space=space, locked=locked, has_provider=provider)
         assert mine == scopes.shared_scope("acct", space), space
@@ -66,7 +66,7 @@ def test_an_account_switch_restarts_the_same_plugins(rust_store, monkeypatch) ->
 
 
 def test_a_purged_space_leaves_nothing_behind(rust_store) -> None:
-    repo.sync_put("acct", "gone", {"label": "G", "state": "lost", "synced_at": 1.0})
+    repo.sync_put("acct", "gone", label="G", state="lost", synced_at=1.0)
     repo.link_set("acct", "board", "gone")
     plugin_kv.set(account="acct", scope="gone", plugin_id="board", key="k", value=1)
     folder = scopes.scopes_root("acct") / "gone" / "board"
