@@ -274,6 +274,64 @@ async fn agent_key_refusal(api: &Api, live: &Live, conv_id: &str, allowed: &[Str
     )
 }
 
+/// `group_set_member_model`: the model a member runs its turns on ("" = its Default
+/// Model); the member's chat and its roster row both take it.
+pub async fn group_set_member_model(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let gid = text(args.get("group_id"));
+    let mid = text(args.get("member_conv_id")).trim().to_string();
+    let wanted = text(args.get("model")).trim().to_string();
+    let Some(mut g) = group(&api, &gid).await else { return Ok(refused("Not a group chat".into())) };
+    let roots = chats::lane_roots(&api).await?;
+    if !members(&g, &roots).iter().any(|m| text(m.get("member_conv_id")) == mid) {
+        return Ok(refused("Member not in this group".into()));
+    }
+    let settings = crate::api::settings::load(&api).await?;
+    let favorites = if wanted.is_empty() { Value::Null } else { json!([wanted]) };
+    let choice = match models::resolve_model_strict(&live().await.catalog, &favorites, text(Some(settings.get("default_model"))).trim()) {
+        Ok(choice) => choice,
+        Err(refusal) => return Ok(refused(refusal.message)),
+    };
+    // `set_conversation_coding_agent` on the member's chat.
+    let Some(mut member) = chat(&api, &mid).await else { return Ok(refused("conversation not found".into())) };
+    member["coding_agent"] = json!(choice.coding_agent);
+    member["model"] = json!(choice.model);
+    if !choice.provider.is_empty() {
+        member["provider"] = json!(choice.provider);
+    } else if choice.coding_agent != "ducky" {
+        member["provider"] = json!("");
+    }
+    let repo = api.repos.chats().await.map_err(|e| e.to_string())?;
+    let who = api.repos.who().await.map_err(|e| e.to_string())?;
+    let project_id = repo.conv_project_id(who.id.clone(), mid.clone()).await.map_err(|e| e.to_string())?.unwrap_or_else(|| "_no_project".into());
+    let mut doc = member.as_object().cloned().unwrap_or_default();
+    doc.remove("messages");
+    let save = Save { project_id, doc, messages: None, dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
+    repo.conv_save(who, save).await.map_err(|e| e.to_string())?;
+    api.publish(vec![changed(&member)]);
+    if !choice.model.is_empty() && RUNS.held_for_model(&mid) > 0 {
+        if let Some(run) = crate::panel_chats::methods().get("run_held_messages").map(|m| m.run) {
+            let held = Fields::from_iter([("conv_id".to_string(), json!(mid)), ("model".into(), json!(choice.model)), ("coding_agent".into(), json!(choice.coding_agent))]);
+            run(Arc::clone(&api), held).await?;
+        }
+    }
+    let saved = {
+        let _one = ROSTER.lock().await;
+        let rows: Vec<Value> = members(&g, &roots)
+            .into_iter()
+            .map(|mut row| {
+                if text(row.get("member_conv_id")) == mid {
+                    row.insert("model".into(), json!(choice.selection));
+                    row.insert("coding_agent".into(), json!(choice.coding_agent));
+                }
+                Value::Object(row)
+            })
+            .collect();
+        save_roster(&api, &mut g, rows, &[]).await?
+    };
+    api.publish(vec![changed(&g)]);
+    Ok(json!({"ok": true, "group_members": saved}))
+}
+
 // --------------------------------------------------------------------------- seats
 
 /// `_copy_name`: the next free copy name for a profile already seated, "Verse Coder 2".

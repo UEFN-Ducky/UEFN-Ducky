@@ -28,7 +28,7 @@ use crate::files::lanes::{self, Env};
 use crate::store::pyjson::{pystr, truthy};
 use broker::Send;
 use groups::{group_members, group_stop};
-use seats::{group_invite, group_lane_authorities, group_seat_profile, group_set_member_lane, post_team_message};
+use seats::{group_invite, group_lane_authorities, group_seat_profile, group_set_member_lane, group_set_member_model, post_team_message};
 use swarm_create::{plan_launch, plan_set_planned_assignee};
 
 type Fields = Map<String, Value>;
@@ -42,7 +42,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
     }
     table! {
         agent_send, agent_broker_call, group_check_lane, group_get_lanes, group_members, group_stop,
-        group_invite, group_seat_profile, group_set_member_lane, group_lane_authorities, post_team_message,
+        group_invite, group_seat_profile, group_set_member_lane, group_set_member_model, group_lane_authorities, post_team_message,
         plan_launch, plan_set_planned_assignee,
     }
 }
