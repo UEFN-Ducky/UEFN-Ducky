@@ -2,6 +2,7 @@
 //! team folders' declarations and helpers ([`folders`], `team_folders.py`). The engine
 //! behind both (Ducky Account) is a Store plugin backend and stays in the sidecar.
 
+pub mod folders;
 pub mod scheduler;
 
 use std::collections::HashMap;
@@ -23,4 +24,5 @@ pub fn methods() -> HashMap<&'static str, Method> {
 pub fn routes(_api: Arc<Api>) -> Router {
     Router::new()
         .route("/__rs/team_sync/scheduler/{function}", post(|Path(function): Path<String>, Json(body): Json<Value>| async move { Json(scheduler::probe(&function, &body)) }))
+        .route("/__rs/team_sync/folders/{function}", post(|Path(function): Path<String>, Json(body): Json<Value>| async move { Json(folders::probe(&function, &body)) }))
 }
