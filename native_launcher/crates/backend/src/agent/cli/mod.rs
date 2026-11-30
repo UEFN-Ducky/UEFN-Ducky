@@ -44,7 +44,14 @@ pub fn routes(api: Arc<Api>) -> Router {
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
         return Router::new();
     }
-    let probe = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(probe(&api, &what, &body).await) };
+    // ponytail: some sub-probes keep `|v: &Value|` closures across awaits, so their futures
+    // are not Send for every lifetime; this test-only route drives them on a blocking
+    // thread. Make those closures fns if a probe ever serves the app.
+    let probe = |State(api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move {
+        let handle = tokio::runtime::Handle::current();
+        let answer = tokio::task::spawn_blocking(move || handle.block_on(probe(&api, &what, &body))).await;
+        Json(answer.unwrap_or_else(|_| serde_json::json!({"ok": false, "error": "probe panicked"})))
+    };
     Router::new().route("/__rs/cli/{what}", post(probe)).with_state(api)
 }
 
