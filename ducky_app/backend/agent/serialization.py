@@ -13,7 +13,7 @@ ToolResultFormat = Literal["toon", "json"]
 _DEFAULT_FORMAT: ToolResultFormat = "toon"
 _FORMAT_OVERRIDE: ToolResultFormat | None = None
 
-_TOON_ENCODE_OPTS = {"delimiter": "\t", "indent": 2}
+_TOON_ENCODE_OPTS = {"delimiter": "\t", "indent_size": 2}
 
 _MARKDOWN_TOOLS = frozenset({"uefn_skill"})
 # The mark must NOT instruct a blind retry: tools without pagination/filters
@@ -76,7 +76,7 @@ def _encode_toon(obj: dict[str, Any]) -> str:
         try:
             from toon_format import encode
 
-            out = encode(obj, _TOON_ENCODE_OPTS)
+            out = encode(obj, **_TOON_ENCODE_OPTS)  # the pinned toon_format takes keywords
             _LIB_ENCODE_OK = True
             return out
         except Exception:
@@ -89,14 +89,11 @@ def _decode_toon(text: str) -> Any:
     if _LIB_DECODE_OK is not False:
         try:
             from toon_format import decode
-            from toon_format.types import DecodeOptions
 
-            out = decode(text, DecodeOptions(strict=False))
+            out = decode(text, strict=False)
             _LIB_DECODE_OK = True
             return out
-        except NotImplementedError:
-            _LIB_DECODE_OK = False
-        except ImportError:
+        except (NotImplementedError, ImportError, TypeError):
             _LIB_DECODE_OK = False
     return _fallback_decode(text)
 
