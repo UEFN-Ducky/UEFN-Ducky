@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util", "fs", "io-std"] }
+# ponytail: only app_services' ship lines use it (already in Cargo.lock); no subscriber yet, so they go nowhere.
+tracing = "0.1"
 serde = "1"
 # preserve_order: a JSON object keeps its keys in the order Python wrote them.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

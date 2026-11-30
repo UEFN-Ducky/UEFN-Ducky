@@ -355,8 +355,18 @@ async fn dispatch(api: &Arc<Api>, method: &str, args: &Value) -> Value {
     if mailbox::WEBSITE_RPC.contains(&method) {
         return mailbox::dispatch(api, method, args).await;
     }
-    // ponytail: `remote_snapshot`, `uefn_ci_check` and `ducky_sync_*` have no Rust method
-    // yet; they answer NOT_HERE until their areas register them.
+    let answer = |out: Result<Value, String>| match out {
+        Ok(result) => json!({"ok": true, "result": result}),
+        Err(error) => refuse(&error),
+    };
+    if method == "remote_snapshot" {
+        return answer(crate::app_services::remote_snapshot::snapshot(api).await);
+    }
+    if let Some(out) = crate::app_services::ducky_sync::answer(api, method, args).await {
+        return answer(out);
+    }
+    // ponytail: `uefn_ci_check` has no Rust method yet; it answers NOT_HERE until its area
+    // registers it.
     let Some(found) = PANEL.get(method) else { return refuse(NOT_HERE) };
     match (found.run)(Arc::clone(api), args.as_object().cloned().unwrap_or_default()).await {
         Ok(result) => json!({"ok": true, "result": result}),

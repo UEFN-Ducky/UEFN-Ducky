@@ -406,6 +406,7 @@ dependencies = [
  "tiktoken-rs",
  "tokenizers",
  "tokio",
+ "tracing",
  "unicode-normalization",
  "unicode-properties",
  "windows-sys 0.59.0",

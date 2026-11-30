@@ -44,7 +44,7 @@ pub(crate) fn uuid4() -> String {
 /// then each area's own `methods()`. A name two tables give panics at start.
 pub fn methods() -> HashMap<&'static str, Method> {
     let mut all = own_methods();
-    let areas: [(&str, fn() -> HashMap<&'static str, Method>); 21] = [
+    let areas: [(&str, fn() -> HashMap<&'static str, Method>); 22] = [
         ("files", crate::files::methods),
         ("ducky_link", crate::ducky_link::methods),
         ("notify", crate::notify::methods),
@@ -63,6 +63,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ("panel_rest", crate::panel_rest::methods),
         ("panel_misc", crate::panel_misc::methods),
         ("agent_host", crate::agent_host::methods),
+        ("app_services", crate::app_services::methods),
         ("team_sync", crate::team_sync::methods),
         ("live", crate::live::methods),
         ("sources", crate::sources::methods),

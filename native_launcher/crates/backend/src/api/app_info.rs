@@ -161,7 +161,7 @@ pub async fn get_app_patch_notes(api: Arc<Api>, _args: Fields) -> Result<Value, 
 /// A PC that already used Ducky (a finished walkthrough, a plugin beyond the starter
 /// gateways) is not fresh.
 /// A used PC's answer is saved (`starter_llm_gateways_seeded`), so it is worked out once.
-async fn fresh_install(api: &Api) -> bool {
+pub(crate) async fn fresh_install(api: &Api) -> bool {
     let Ok(settings) = load(api).await else { return false };
     if truthy(settings.get("starter_llm_gateways_seeded")) {
         return false;

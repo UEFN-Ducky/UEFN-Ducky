@@ -18,6 +18,11 @@ use crate::store::duckies::Who;
 use crate::store::now;
 use crate::store::pyjson::{float, int, pystr, truthy};
 
+/// `normalize_ducky_style`: a bundled style, a custom one whose picture exists, else the default.
+pub(crate) async fn normalize_ducky_style(data_dir: &std::path::Path, raw: &str) -> String {
+    ducky_style(raw, &custom_duckies(data_dir).await)
+}
+
 pub(crate) mod for_teams;
 mod groups;
 mod layout;

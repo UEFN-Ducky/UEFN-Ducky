@@ -21,6 +21,7 @@ pub mod verse_editor;
 // `routes(Arc<api::Api>) -> Router` (its test routes, merged under the parity tests).
 pub mod agent;
 pub mod agent_host;
+pub mod app_services;
 pub mod bridge;
 pub mod ducky_link;
 pub mod files;
@@ -128,7 +129,7 @@ fn routes(api: Arc<api::Api>) -> Router {
         // Each area's own test routes.
         // `mcp::routes` holds `/mcp` itself and the tests' MCP probes.
         mcp = mcp::routes(Arc::clone(&api));
-        let areas: [fn(Arc<api::Api>) -> Router; 21] = [
+        let areas: [fn(Arc<api::Api>) -> Router; 22] = [
             files::routes,
             search::routes,
             skills::routes,
@@ -146,6 +147,7 @@ fn routes(api: Arc<api::Api>) -> Router {
             panel_rest::routes,
             panel_misc::routes,
             agent_host::routes,
+            app_services::routes,
             team_sync::routes,
             live::routes,
             sources::routes,
@@ -318,6 +320,11 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     // each revive it): Rust's runs once the launcher names it.
     if std::env::var("DUCKY_UEFN_WATCH").is_ok_and(|who| who == "rust") {
         panel_misc::uefn_watch::start(Arc::clone(&api));
+    }
+    // ponytail: the same for the session services (the newest-bits ship and the Ducky sync
+    // loop): Python's run until the launcher names Rust's.
+    if std::env::var("DUCKY_APP_SERVICES").is_ok_and(|who| who == "rust") {
+        app_services::start(Arc::clone(&api));
     }
     let served = axum::serve(listener, routes(api)).with_graceful_shutdown(stop).await;
     perf.abort();

@@ -23,7 +23,7 @@ struct File {
     content: String,
 }
 
-struct Entry {
+pub(crate) struct Entry {
     id: String,
     name: String,
     icon: String,
@@ -33,7 +33,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn to_dict(&self) -> Value {
+    pub(crate) fn to_dict(&self) -> Value {
         let mut out = json!({"id": self.id, "name": self.name, "icon": self.icon, "content": self.content, "kind": "custom"});
         if !self.folder.is_empty() {
             out["folder"] = json!(self.folder);
@@ -123,7 +123,7 @@ fn read_entry(path: &std::path::Path) -> Option<Entry> {
     Some(Entry { id, name, icon, content: text("content"), folder, files })
 }
 
-fn list() -> Vec<Entry> {
+pub(crate) fn list() -> Vec<Entry> {
     let mut entries: Vec<(String, Entry)> = fs::read_dir(dir())
         .into_iter()
         .flatten()
@@ -137,12 +137,12 @@ fn list() -> Vec<Entry> {
     entries.into_iter().map(|(_, e)| e).collect()
 }
 
-fn get(template_id: &str) -> Option<Entry> {
+pub(crate) fn get(template_id: &str) -> Option<Entry> {
     let path = dir().join(format!("{}.json", slug(template_id)?));
     path.is_file().then(|| read_entry(&path)).flatten()
 }
 
-fn list_answer() -> Value {
+pub(crate) fn list_answer() -> Value {
     let rows: Vec<Value> = list()
         .iter()
         .map(|e| {
@@ -154,7 +154,7 @@ fn list_answer() -> Value {
     json!({"ok": true, "count": rows.len(), "templates": rows})
 }
 
-fn get_answer(template_id: &str) -> Value {
+pub(crate) fn get_answer(template_id: &str) -> Value {
     match get(template_id) {
         Some(entry) => json!({"ok": true, "template": entry.to_dict()}),
         None => json!({"ok": false, "error": format!("Custom template not found: {template_id}. Only custom:… ids — Store/plugin templates use verse_template_get.")}),
@@ -162,7 +162,7 @@ fn get_answer(template_id: &str) -> Value {
 }
 
 /// `save_custom_verse_template`.
-fn save(args: &Value) -> Result<Entry, String> {
+pub(crate) fn save(args: &Value) -> Result<Entry, String> {
     // `_parse_files_json` runs first, as in the tool.
     let raw = arg_str(args, "files_json");
     let files_json = if raw.trim().is_empty() { Value::Null } else { serde_json::from_str(raw.trim()).map_err(|err| format!("invalid files_json: {err}"))? };
@@ -207,7 +207,7 @@ fn save(args: &Value) -> Result<Entry, String> {
     Ok(entry)
 }
 
-fn delete_answer(template_id: &str, confirm: bool) -> Value {
+pub(crate) fn delete_answer(template_id: &str, confirm: bool) -> Value {
     if !confirm {
         return json!({"ok": false, "error": "confirm=true required to delete"});
     }
