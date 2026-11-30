@@ -1258,7 +1258,7 @@ mod tests {
 
         /// Run `f` as a blocking caller does, off the runtime's workers.
         fn blocking<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
-            self.rt.block_on(tokio::task::spawn_blocking(f)).unwrap()
+            self.rt.block_on(self.rt.spawn_blocking(f)).unwrap()
         }
     }
 

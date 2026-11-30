@@ -40,7 +40,8 @@ pub fn lead_point(content: &str, body: &str) -> Option<Value> {
 /// owner, its parent).
 fn rows(nodes: &[Value], owner: &str, parent: &str, out: &mut HashMap<String, (Value, String, String)>) {
     for node in nodes {
-        let assigned = if pystr(&node["assignee"]).is_empty() { owner.to_string() } else { pystr(&node["assignee"]) };
+        // `n.get("assignee") or owner`: a missing assignee is the owner's, not "None".
+        let assigned = node.get("assignee").filter(|a| crate::store::pyjson::truthy(a)).map(pystr).unwrap_or_else(|| owner.to_string());
         let mut bare = node.clone();
         if let Some(row) = bare.as_object_mut() {
             row.shift_remove("children");

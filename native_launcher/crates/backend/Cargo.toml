@@ -58,7 +58,7 @@ tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 # compiler, on every target, with no prebuilt engine to download.
 rquickjs = "0.9"
 # The workflow image, PDF and model nodes, and captures (workflows/nodes, tools_window).
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
 # Text drawn on an image by a workflow node (workflows/nodes/images.rs).
 ab_glyph = "0.2"
 # The workflow PDF node's pages and pictures (workflows/nodes/pdf.rs).

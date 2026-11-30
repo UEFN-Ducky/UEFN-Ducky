@@ -184,7 +184,7 @@ mod tests {
         let one = write_prompt(&root, "conversation-123456", "hi").await.unwrap();
         let two = write_prompt(&root, "conversation-123456", "hi").await.unwrap();
         assert_ne!(one, two);
-        assert!(one.file_name().unwrap().to_string_lossy().starts_with("ducky-prompt-conversation-."));
+        assert!(one.file_name().unwrap().to_string_lossy().starts_with("ducky-prompt-conversation.")); // the id's first 12, as Python's
         #[allow(clippy::disallowed_methods)] // a test
         let _ = std::fs::remove_dir_all(root);
     }

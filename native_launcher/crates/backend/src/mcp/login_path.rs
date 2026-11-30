@@ -129,7 +129,7 @@ mod tests {
             std::fs::create_dir_all(home.join(d)).unwrap();
         }
         let dirs = login_dirs(Some(&home));
-        let s = |p: &str| home.join(p).to_string_lossy().into_owned();
+        let s = |p: &str| p.split('/').fold(home.clone(), |a, c| a.join(c)).to_string_lossy().into_owned();
         assert_eq!(&dirs[..3], &[s(".local/bin"), s(".nvm/versions/node/v20.3.0/bin"), s(".nvm/versions/node/v9.1.0/bin")]);
         if !cfg!(target_os = "macos") {
             let base = format!("/a{SEP}/a{SEP}{}", s(".local/bin"));
@@ -144,7 +144,8 @@ mod tests {
     fn a_windows_cmd_wrapper_is_unwrapped() {
         let out = posix_stdio_block(&json!({"command": "cmd", "args": ["/c", "npx.cmd", "-y", "pkg"], "env": {"A": "1"}, "label": "x"}));
         assert_eq!(out["args"], json!(["-y", "pkg"]));
-        assert!(out["command"].as_str().unwrap().ends_with("npx"));
+        // Windows resolves through PATHEXT (npx.cmd); the stem is what was unwrapped.
+        assert_eq!(Path::new(out["command"].as_str().unwrap()).file_stem().unwrap(), "npx");
         assert_eq!((out["env"]["A"].clone(), out["label"].clone()), (json!("1"), json!("x")));
         assert!(out["env"]["PATH"].is_string());
     }

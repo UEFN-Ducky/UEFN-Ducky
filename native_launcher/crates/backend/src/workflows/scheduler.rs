@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn a_cron_fires_once_in_its_minute() {
-        let at = 1_000_020.0;
+        let at = 1_000_030.0; // 30 s into its minute: `at - 10` is the same minute
         assert!(cron_due("30 9 * * 1-5", &MONDAY_0930, at, 0.0));
         assert!(!cron_due("30 9 * * 1-5", &MONDAY_0930, at, at - 10.0), "a run already in this minute");
         assert!(cron_due("30 9 * * 1-5", &MONDAY_0930, at, at - 70.0));

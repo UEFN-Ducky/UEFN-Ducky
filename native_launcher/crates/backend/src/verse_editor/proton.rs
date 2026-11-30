@@ -61,7 +61,8 @@ pub fn to_unix(pfx: &Path, windows: &str) -> Result<PathBuf, String> {
         return Ok(PathBuf::from(path));
     };
     let letter = letter.to_ascii_lowercase();
-    let link = pfx.join("dosdevices").join(format!("{letter}:"));
+    // One part, not `.join("c:")`: on Windows a lone `c:` part is a drive and replaces the path.
+    let link = pfx.join(format!("dosdevices/{letter}:"));
     let base = if link.exists() {
         link.canonicalize().unwrap_or(link)
     } else if letter == 'c' {

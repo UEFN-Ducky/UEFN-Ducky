@@ -725,7 +725,9 @@ mod tests {
 
     #[test]
     fn judges_answers() {
-        assert!(!agent_decides("No, it fails", ""));
+        assert!(!agent_decides("No it fails", ""));
+        // Python's quirk, kept: words split at spaces only, so "No," is not "no".
+        assert!(agent_decides("No, it fails", ""));
         assert!(agent_decides("Yes ship it", ""));
         assert!(agent_decides("anything", ""));
         assert!(agent_decides("PASSED", "pass"));

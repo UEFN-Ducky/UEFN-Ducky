@@ -344,7 +344,7 @@ mod tests {
             data[at + 8..at + 12].copy_from_slice(&rva.to_le_bytes());
         };
         entry(&mut data, 32, MODULE_LIST, 64);
-        entry(&mut data, 44, EXCEPTION, 200);
+        entry(&mut data, 44, EXCEPTION, 240); // past the module name (180..222)
         data[64..68].copy_from_slice(&1u32.to_le_bytes());
         data[68..76].copy_from_slice(&0x1000u64.to_le_bytes());
         data[76..80].copy_from_slice(&0x100u32.to_le_bytes());
@@ -352,11 +352,11 @@ mod tests {
         let name: Vec<u8> = "C:\\x\\KernelBase.dll".encode_utf16().flat_map(u16::to_le_bytes).collect();
         data[180..184].copy_from_slice(&(name.len() as u32).to_le_bytes());
         data[184..184 + name.len()].copy_from_slice(&name);
-        data[208..212].copy_from_slice(&code.to_le_bytes());
-        data[224..232].copy_from_slice(&0x1010u64.to_le_bytes());
-        data[232..236].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        data[248..252].copy_from_slice(&code.to_le_bytes());
+        data[264..272].copy_from_slice(&0x1010u64.to_le_bytes());
+        data[272..276].copy_from_slice(&(params.len() as u32).to_le_bytes());
         for (i, p) in params.iter().enumerate() {
-            data[240 + 8 * i..248 + 8 * i].copy_from_slice(&p.to_le_bytes());
+            data[280 + 8 * i..288 + 8 * i].copy_from_slice(&p.to_le_bytes());
         }
         data
     }

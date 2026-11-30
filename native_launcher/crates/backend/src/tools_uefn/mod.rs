@@ -266,8 +266,12 @@ mod tests {
             assert!(table.contains_key(name), "{name}");
         }
         assert_eq!(table.len(), simple::SIMPLE.len() + 6);
+        // tools::table() takes this table's contract tools, uefn_tools() the rest; neither
+        // may come from another area too.
+        let ext = crate::tools_ext::table();
+        let others: Vec<_> = crate::tools::tables().into_iter().filter(|(area, _)| *area != "tools_uefn").collect();
         for name in table.keys() {
-            assert!(!crate::tools::table().contains_key(name), "{name} is in both tables");
+            assert!(!ext.contains_key(name) && !others.iter().any(|(_, t)| t.contains_key(name)), "{name} is in two tables");
         }
     }
 

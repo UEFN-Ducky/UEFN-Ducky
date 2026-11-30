@@ -92,8 +92,8 @@ pub fn tables() -> Vec<(&'static str, HashMap<&'static str, Run>)> {
         ("voice", crate::voice::tools::tools()),
         // web_search, web_fetch, web_video, web_github.
         ("tools_web", crate::tools_web::table()),
-        // UEFN, world, VFX and listener tools.
-        ("tools_uefn", crate::tools_uefn::table()),
+        // UEFN, world, VFX and listener tools in the contract (the rest are [`uefn_tools`]).
+        ("tools_uefn", crate::tools_uefn::table().into_iter().filter(|(name, _)| CONTRACT.contains_key(*name)).collect()),
         // Window, popup and clipboard tools.
         ("tools_window", crate::tools_window::table()),
     ]
@@ -140,6 +140,7 @@ pub fn uefn_tools() -> HashMap<&'static str, Run> {
     let mut tools = verse::tools();
     tools.extend(tester::suite::tools());
     tools.extend(crate::tools_ext::table());
+    tools.extend(crate::tools_uefn::table().into_iter().filter(|(name, _)| !CONTRACT.contains_key(*name)));
     tools
 }
 

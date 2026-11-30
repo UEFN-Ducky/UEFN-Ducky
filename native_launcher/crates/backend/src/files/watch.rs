@@ -458,7 +458,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let ledger = Ledger::new(Store::open(&db).unwrap(), rt.handle().clone());
         let (l, r) = (ledger.clone(), root.clone());
-        let rows = rt.block_on(tokio::task::spawn_blocking(move || {
+        let rows = rt.block_on(rt.spawn_blocking(move || {
             let mut watch = HumanWatch::default();
             assert_eq!(watch.tick(&l, &r).unwrap(), 0); // the first scan only seeds the index
             for n in 0..5000 {

@@ -522,7 +522,7 @@ mod tests {
     #[test]
     fn local_state_bytes_are_pythons() {
         let state = serde_json::json!({"a": 1, "b": [2], "c": "é"});
-        assert_eq!(state_bytes(state.as_object().unwrap()), r#"{"a":1,"b":[2],"c":"é"}"#.as_bytes());
+        assert_eq!(state_bytes(state.as_object().unwrap()), format!(r#"{{"a":1,"b":[2],"c":"{}u00e9"}}"#, '\\').as_bytes()); // ensure_ascii, as Python
     }
 
     // DPAPI-backed, as Python's tests (skipped off Windows).

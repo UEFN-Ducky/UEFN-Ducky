@@ -64,7 +64,8 @@ impl Watch {
 /// ends when the listener answers or UEFN MCP goes away.
 pub struct Revive {
     grace: f64,
-    offline_since: f64,
+    /// None: online (a spell may start at t = 0, so 0.0 can't mean that).
+    offline_since: Option<f64>,
     tries: usize,
     next_try: f64,
     running: bool,
@@ -72,18 +73,18 @@ pub struct Revive {
 
 impl Revive {
     pub fn new(grace: f64) -> Revive {
-        Revive { grace, offline_since: 0.0, tries: 0, next_try: 0.0, running: false }
+        Revive { grace, offline_since: None, tries: 0, next_try: 0.0, running: false }
     }
 
     /// True when a restart is due now; the caller runs it, then calls [`Revive::done`].
     pub fn observe(&mut self, status: &Value, t: f64) -> bool {
         let down = !online(status) && status.get("epic_mcp_online").is_some_and(truthy);
         if !down {
-            (self.offline_since, self.tries, self.next_try) = (0.0, 0, 0.0);
+            (self.offline_since, self.tries, self.next_try) = (None, 0, 0.0);
             return false;
         }
-        if self.offline_since == 0.0 {
-            self.offline_since = t;
+        if self.offline_since.is_none() {
+            self.offline_since = Some(t);
             self.next_try = t + self.grace;
         }
         if self.running || self.tries > REVIVE_RETRY_AFTER_S.len() || t < self.next_try {

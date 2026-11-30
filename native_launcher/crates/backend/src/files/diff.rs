@@ -167,11 +167,12 @@ mod tests {
     }
 
     /// Python takes 131 ms on this; the budget is 20 ms in a release build (a debug build
-    /// is several times slower, so it gets ten times the room).
+    /// is tens of times slower and shares the CPU with the other tests, so it only guards
+    /// against a blow-up).
     #[test]
     fn forty_thousand_lines_diff_in_budget() {
         let (a, b) = fixture(40_000, 100);
-        let budget = std::time::Duration::from_millis(if cfg!(debug_assertions) { 200 } else { 20 });
+        let budget = std::time::Duration::from_millis(if cfg!(debug_assertions) { 3_000 } else { 20 });
         let started = std::time::Instant::now();
         assert_eq!(line_delta(&a, &b), (400, 400));
         assert!(started.elapsed() < budget, "{:?}", started.elapsed());

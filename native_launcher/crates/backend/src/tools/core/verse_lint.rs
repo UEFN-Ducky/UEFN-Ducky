@@ -852,7 +852,7 @@ my_device := class(creative_device):
     #[test]
     fn a_lookbehind_skips_a_member_call_but_finds_the_next_one() {
         let call = call_re(&BTreeSet::from(["Foo"]));
-        assert_eq!(all(&call, "x.Foo(1) + Foo(2) + Self.Foo(3) + aFoo(4)", Some(".")), ["Foo", "Foo", "Foo"]);
+        assert_eq!(all(&call, "x.Foo(1) + Foo(2) + Self.Foo(3) + aFoo(4)", Some(".")), ["Foo", "Foo"]); // Foo(2), Self.Foo(3): Python's lookbehind finds these two
         assert_eq!(all(&SHADOW_RE, "var Distance : float = 1.0", Some(".@?")), ["Distance"]);
         assert!(all(&SHADOW_RE, "X.Distance:", Some(".@?")).is_empty());
     }

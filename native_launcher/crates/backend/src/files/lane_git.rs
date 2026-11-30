@@ -178,7 +178,8 @@ mod tests {
         dirty.sort();
         assert_eq!(dirty, ["pkg/a.txt", "pkg/new.txt"]);
         assert_eq!(commits.len(), 1, "{commits:?}");
-        let later = rt.block_on(lane_commits(&env, &lane, 4_102_444_800.0)); // 2100: nothing yet
+        // An hour from now: nothing yet. (git reads a far-future `@epoch`, such as 2100, as no date.)
+        let later = rt.block_on(lane_commits(&env, &lane, crate::store::now() + 3600.0));
         assert!(later.is_empty());
         let outside = Env::new(Vec::<String>::new(), "");
         assert!(rt.block_on(lane_dirty_files(&outside, &lane)).is_empty());

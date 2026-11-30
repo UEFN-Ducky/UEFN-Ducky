@@ -927,10 +927,11 @@ mod tests {
         let log = format!(
             "Windows fatal exception: access violation\n\n{other}\n\nCurrent thread 0x1 (most recent call first):\n  File \"a.py\", line 9 in crash\n\n{other}\n\nThread 0x3 (most recent call first):\n  File \"main.py\", line 1 in <module>"
         );
-        let out = trim_native(&log, 3000);
+        // 2000: room for one of the two other threads (each capped at 1200), so one is dropped.
+        let out = trim_native(&log, 2000);
         assert!(out.starts_with("Windows fatal exception: access violation"));
         assert!(out.contains("Current thread 0x1") && out.contains("main.py") && out.contains("more thread"));
-        assert!(clen(&out) <= 3000);
+        assert!(clen(&out) <= 2000);
         assert_eq!(trim_native("Fatal Python error: x\nStack (most recent call first):\n  File \"a\"", 5000), "Fatal Python error: x\nStack (most recent call first):\n  File \"a\"");
     }
 

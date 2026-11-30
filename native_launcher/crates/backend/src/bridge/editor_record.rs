@@ -295,7 +295,8 @@ mod tests {
         let one = build("execute_python", &json!({}), &Value::Null, true, "", "run9").unwrap();
         let two = build("execute_python", &json!({}), &Value::Null, true, "", "run9").unwrap();
         assert_eq!((one.slot.as_str(), two.slot.as_str()), ("uefn://opaque/execute_python/run9-1", "uefn://opaque/execute_python/run9-2"));
-        assert_eq!(one.reason, "arbitrary Python in the editor; only a snapshot diff can say what it did");
+        // Its spec is auto (a snapshot names what it spawned); with no sidecar, manual, as Python's.
+        assert_eq!((one.revertable.as_str(), one.reason.as_str()), (REVERT_MANUAL, "the editor did not report how to undo this"));
     }
 
     #[test]

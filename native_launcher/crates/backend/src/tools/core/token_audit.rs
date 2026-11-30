@@ -248,7 +248,7 @@ mod tests {
     use super::*;
 
     const TS: &str = "2026-11-17T10:00:00Z";
-    const NOW: f64 = 1_794_996_000.0; // 2026-11-17T22:00Z
+    const NOW: f64 = 1_794_952_800.0; // 2026-11-17T22:00Z
 
     fn call(mid: &str, req: &str, read: i64, write: i64, one_hour: i64, model: &str, tools: Value) -> Value {
         let usage = json!({"input_tokens": 10, "output_tokens": 100, "cache_read_input_tokens": read, "cache_creation_input_tokens": write,

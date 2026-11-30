@@ -657,7 +657,8 @@ mod tests {
         assert_eq!(super::find_section(&pairs, "2.").map(|(n, _)| n), Some("2".into()));
         assert_eq!(super::find_section(&pairs, "ship").map(|(n, _)| n), Some("2".into()));
         assert!(super::find_section(&pairs, "build").is_none()); // two titles start so
-        assert_eq!(super::find_section(&pairs, "build t").map(|(n, _)| n), Some("1.1".into()));
+        assert!(super::find_section(&pairs, "build t").is_none()); // "build the thing" starts so too
+        assert_eq!(super::find_section(&pairs, "build te").map(|(n, _)| n), Some("1.1".into()));
     }
 
     #[test]
