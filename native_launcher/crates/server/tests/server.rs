@@ -1,5 +1,5 @@
 use server::port::{choose_listener_port, parse_saved_port, saved_port, PortChoice};
-use server::{goes_to_rust, is_backend, is_rust, origin_addr, parse_head, resolve_static, Server, QUESTION_BROKER};
+use server::{goes_to_rust, is_backend, is_rust, origin_addr, parse_head, resolve_static, Server, QUESTION_BROKER, RUST_METHODS};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -87,6 +87,9 @@ fn routing_rules() {
         assert!(goes_to_rust(&call("get_appearance", host)), "{host}");
         assert!(!goes_to_rust(&call("get_appearance_x", host)), "{host}");
         assert!(goes_to_rust(&call("send_message", host)), "a person's turn runs in Rust by default: {host}");
+        assert!(goes_to_rust(&call("apply_update", host)), "Rust's updater by default: {host}");
+        assert!(goes_to_rust(&call("ui_rpc_respond", host)), "the question broker: {host}");
+        assert!(goes_to_rust(&call("get_settings", host)), "a ported method, by the method list: {host}");
     }
     for host in ["pc.uefnducky.org", "192.168.1.20:4199", "127.0.0.1.evil.org", ""] {
         assert!(!goes_to_rust(&call("get_appearance", host)), "{host}");
@@ -275,17 +278,36 @@ fn a_re_poll_leg_goes_to_the_broker_that_gave_its_id() {
 }
 
 #[test]
-fn until_the_broker_moves_every_rpc_is_pythons() {
-    assert!(!is_rust("/__panel_rpc") || QUESTION_BROKER.iter().all(|p| is_rust(p)));
+fn the_real_server_sends_a_question_to_the_rust_broker() {
+    assert!(QUESTION_BROKER.iter().all(|p| is_rust(p)));
     let srv = Server::bind(0, fixtures().join("ui"), Duration::from_secs(30)).unwrap();
-    let (python, py_seen) = fake_answering("from-python");
-    let (rust, _rs) = fake_answering("from-rust");
+    let (python, _py) = fake_answering("from-python");
+    let (rust, rs_seen) = fake_answering("from-rust");
     srv.release_origin(&format!("http://{python}"));
     srv.rust_gate().release(rust);
-    if !is_rust("/__panel_rpc") {
-        assert!(rpc(srv.addr(), "127.0.0.1", r#"{"method": "ask_user", "params": {}}"#).ends_with("from-python"));
-        py_seen.join().unwrap();
+    assert!(rpc(srv.addr(), "127.0.0.1", r#"{"method": "ask_user", "params": {}}"#).ends_with("from-rust"));
+    rs_seen.join().unwrap();
+}
+
+#[test]
+fn every_contract_method_rust_serves_routes_to_rust() {
+    let contract = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ducky_app/frontend/ui_web/api_contract.json")).unwrap();
+    let contract: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&contract).unwrap();
+    let served: Vec<&str> = RUST_METHODS.lines().map(str::trim).filter(|m| !m.is_empty()).collect();
+    let (mut rust, mut python) = (0, Vec::new());
+    for name in contract.keys() {
+        let path = format!("/__panel_api/{name}");
+        if served.contains(&name.as_str()) {
+            assert!(is_rust(&path), "{name} is served by Rust but routed to Python");
+            rust += 1;
+        } else if !is_rust(&path) {
+            python.push(name.as_str());
+        }
     }
+    // Every method Rust serves routes there, the contract's or not (the switched groups by their default).
+    assert!(served.iter().all(|m| is_rust(&format!("/__panel_api/{m}"))));
+    println!("contract methods routed to Rust: {rust}; still on Python: {} {python:?}", python.len());
+    assert!(rust > 300, "the method list lost its names: {rust}");
 }
 
 #[test]

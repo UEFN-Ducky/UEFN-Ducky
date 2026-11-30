@@ -7,7 +7,8 @@
 //! to it byte for byte. Requests still held when the hold window (30 s from start) ends get
 //! a 503 (a missing file a 404).
 //!
-//! Paths under [`RUST_PATHS`] go to the Rust backend (`Ducky-Backend`) while it is up;
+//! Paths under [`RUST_PATHS`], the question broker and every panel method the Rust backend
+//! serves ([`RUST_METHODS`]) go to the Rust backend (`Ducky-Backend`) while it is up;
 //! without it they go to the Python backend like every other path.
 
 pub mod port;
@@ -23,9 +24,20 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_HOLD: Duration = Duration::from_secs(30);
 
-/// Paths the Rust backend answers: an entry ending in `/` is a prefix, any other the whole
-/// path (`/__panel_api/get_settings`). A call moves to Rust by adding its path here, and
-/// back to Python by removing it.
+/// Every `/__panel_api/<name>` the Rust backend serves, one name a line. The backend's test
+/// `api::router::tests::every_served_method_is_routed_to_rust` keeps it equal to its method
+/// table (this crate can't link that one), so a ported method routes to Rust by itself.
+pub const RUST_METHODS: &str = include_str!("rust_methods.txt");
+
+/// A panel method the Rust backend serves; the turn and update calls follow their switch.
+/// ponytail: a line scan of ~500 names per panel call; a set if it ever shows in a profile.
+pub fn ported(path: &str) -> bool {
+    let served = path.strip_prefix("/__panel_api/").is_some_and(|name| RUST_METHODS.lines().any(|m| m.trim() == name));
+    served && !routed(TURN_PATHS, path) && !routed(UPDATE_PATHS, path)
+}
+
+/// Paths the Rust backend answers besides its panel methods: an entry ending in `/` is a
+/// prefix, any other the whole path (`/__panel_api/get_settings`).
 pub const RUST_PATHS: &[&str] = &[
     "/__rs/",
     "/__panel_api/get_appearance",
@@ -125,7 +137,7 @@ pub fn rust_runs_chats() -> bool {
     *ON.get_or_init(|| turns_on(std::env::var("DUCKY_AGENT_RUNNER").ok().as_deref()))
 }
 
-/// [`rust_runs_chats`] for this `DUCKY_AGENT_RUNNER`.
+/// Rust unless this switch (`DUCKY_AGENT_RUNNER`, `DUCKY_UPDATER`) says `python`.
 fn turns_on(env: Option<&str>) -> bool {
     !env.is_some_and(|who| who.trim().eq_ignore_ascii_case("python"))
 }
@@ -135,15 +147,15 @@ pub fn turn_routed(on: bool, path: &str) -> bool {
     on && routed(TURN_PATHS, path)
 }
 
-/// The groups that move together, each on its switch.
+/// The broker, the ported methods, and the groups that move together on their switch.
 fn switched(path: &str) -> bool {
-    update_routed(rust_updates(), path) || turn_routed(rust_runs_chats(), path)
+    routed(QUESTION_BROKER, path) || ported(path) || update_routed(rust_updates(), path) || turn_routed(rust_runs_chats(), path)
 }
 
 /// The app update's calls (R7.2j): the status, the background updater and the Setup
-/// download. They go to Rust together and only where `DUCKY_UPDATER=rust` names its
-/// updater the one that runs ([`rust_updates`]): split, one backend would download while
-/// the other got the window's reports.
+/// download. They go to Rust together unless `DUCKY_UPDATER=python` names Python's updater
+/// the one that runs ([`rust_updates`]): split, one backend would download while the
+/// other got the window's reports.
 pub const UPDATE_PATHS: &[&str] = &[
     "/__panel_api/get_app_update_status",
     "/__panel_api/run_network_test",
@@ -157,11 +169,11 @@ pub const UPDATE_PATHS: &[&str] = &[
     "/__panel_api/launch_uninstall",
 ];
 
-/// The launcher names the Rust backend's updater the one that runs (it sets the same
-/// variable for its backends). Read once.
+/// The Rust backend's updater runs unless `DUCKY_UPDATER=python` (the backends read the
+/// same variable). Read once.
 pub fn rust_updates() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DUCKY_UPDATER").is_ok_and(|who| who == "rust"))
+    *ON.get_or_init(|| turns_on(std::env::var("DUCKY_UPDATER").ok().as_deref()))
 }
 
 /// `path` is one of [`UPDATE_PATHS`] and the Rust updater is the one (`on`).
@@ -170,9 +182,9 @@ pub fn update_routed(on: bool, path: &str) -> bool {
 }
 
 /// The question broker (`backend/src/panel_rest/ui_rpc.rs`) lives in one process: the
-/// tools' requests (`/__panel_rpc`) and the windows' answers to them move to Rust together,
-/// all of these in [`RUST_PATHS`] or none (a test checks it). An unanswered question is
-/// kept by whichever backend asked it, so it survives a reload or restart on either.
+/// tools' requests (`/__panel_rpc`) and the windows' answers to them go to Rust together
+/// (a test checks it). An unanswered question is kept by whichever backend asked it, so it
+/// survives a reload or restart on either.
 pub const QUESTION_BROKER: &[&str] = &[
     "/__panel_rpc",
     "/__panel_api/ui_rpc_respond",
@@ -792,8 +804,7 @@ mod tests {
 
     #[test]
     fn the_question_broker_moves_to_rust_as_one() {
-        let moved = QUESTION_BROKER.iter().filter(|path| is_rust(path)).count();
-        assert!(moved == 0 || moved == QUESTION_BROKER.len(), "move every QUESTION_BROKER path to RUST_PATHS, or none");
+        assert!(QUESTION_BROKER.iter().all(|path| is_rust(path)), "every QUESTION_BROKER path is Rust's");
     }
 
     #[test]
@@ -816,6 +827,10 @@ mod tests {
         assert!(turn_routed(true, "/__panel_api/send_message") && turn_routed(true, "/__panel_api/cancel_agent"));
         assert!(!turn_routed(false, "/__panel_api/send_message"));
         assert!(!turn_routed(true, "/__panel_api/list_changesets") && is_rust("/__panel_api/list_changesets"));
+        assert!(update_routed(turns_on(None), "/__panel_api/apply_update"), "Rust's updater by default");
+        assert!(!update_routed(turns_on(Some("python")), "/__panel_api/apply_update"), "the escape hatch");
+        // The switched groups never route by the method list, whatever their switch says.
+        assert!(!ported("/__panel_api/send_message") && !ported("/__panel_api/apply_update"));
     }
 
     #[test]
