@@ -18,6 +18,15 @@ from .test_tools_core import project  # noqa: F401 - project is a fixture
 CONTRACT = Path(__file__).resolve().parents[3] / "native_launcher/crates/backend/src/tools/panel/settings_schema.json"
 
 
+@pytest.fixture(autouse=True)
+def _same_port(monkeypatch):
+    """Python read ``PANEL_LISTENER_PORT`` at import (a Ducky terminal's own port, say):
+    the Rust backend, started after this, inherits that port so ``port`` reads the same."""
+    from frontend import settings as app_settings
+
+    monkeypatch.setenv("UEFN_DUCKY_PANEL_PORT", str(app_settings.PANEL_LISTENER_PORT))
+
+
 def schema() -> dict[str, Any]:
     """The schema as embedded: ``port``'s default is the running panel's, filled in at run time."""
     from frontend.settings_schema import settings_schema

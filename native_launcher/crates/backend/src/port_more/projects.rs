@@ -66,6 +66,7 @@ pub async fn delete_recent_project(api: Arc<Api>, args: Fields) -> Out {
 
 /// `remove_project_init`: Ducky's own `Content/Python/init_unreal.py` (islands only), its
 /// cache, and the folder when nothing else is left in it.
+#[allow(clippy::disallowed_methods)] // run by spawn_blocking
 fn remove_island_init(root: &Path) {
     if !has_uefnproject(root) {
         return;

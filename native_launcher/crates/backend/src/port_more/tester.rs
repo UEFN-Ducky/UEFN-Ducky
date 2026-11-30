@@ -98,10 +98,8 @@ pub(super) async fn tester_simulate(api: Arc<Api>, args: Fields) -> Out {
         None => {
             let listed = devices(&api).await;
             let mut snap = if truthy(&listed["live"]) { listed["live"].clone() } else { json!({"nodes": [], "edges": []}) };
-            if !nodes(&snap) {
-                if truthy(&listed["workspace"]) {
-                    snap = listed["workspace"].clone();
-                }
+            if !nodes(&snap) && truthy(&listed["workspace"]) {
+                snap = listed["workspace"].clone();
             }
             listener_online = truthy(&listed["listener_online"]);
             uefn_online = online(&listed);

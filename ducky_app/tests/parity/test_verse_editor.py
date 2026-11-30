@@ -383,6 +383,23 @@ def idle(monkeypatch):
     monkeypatch.setattr(bridge, "_IDLE_STOP_S", 0.3)
 
 
+def _stand_in(name: str) -> Path:
+    """The ``name`` example next to the backend under test, built there first when missing
+    (a fresh checkout or a shared target folder has the backend but not its examples)."""
+    import subprocess
+
+    exe = backend_exe()
+    fake = exe.parent / "examples" / f"{name}{exe.suffix}"
+    if not fake.is_file():
+        profile = [] if exe.parent.name == "debug" else ["--profile", exe.parent.name]
+        subprocess.run(
+            ["cargo", "build", "-p", "backend", "--example", name, "--target-dir", str(exe.parent.parent), *profile],
+            cwd=Path(__file__).resolve().parents[3] / "native_launcher", check=False,
+        )
+    assert fake.is_file(), f"the stand-in {name} is not built: run `cargo build -p backend --examples` in native_launcher/"
+    return fake
+
+
 @pytest.fixture
 def lsp(editor, monkeypatch):
     """``editor``, with the stand-in verse-lsp as the copy both backends find first (so
@@ -390,9 +407,7 @@ def lsp(editor, monkeypatch):
     from frontend.settings import default_app_data_dir
     from frontend.ui_web.verse_editor.lsp import detect
 
-    exe = backend_exe()
-    fake = exe.parent / "examples" / f"fake_verse_lsp{exe.suffix}"
-    assert fake.is_file(), "the stand-in verse-lsp is not built: run `cargo build -p backend --examples` in native_launcher/"
+    fake = _stand_in("fake_verse_lsp")
     cache = default_app_data_dir() / "verse-lsp"
     cache.mkdir(parents=True, exist_ok=True)
     shutil.copy(fake, cache / "verse-lsp.exe")
@@ -857,8 +872,7 @@ def revisions(tmp_path, monkeypatch, request):
     exe = backend_exe()
     if exe is None:
         pytest.skip("Ducky-Backend is not built: run `cargo build -p backend` in native_launcher/")
-    fake = exe.parent / "examples" / f"fake_cli{exe.suffix}"
-    assert fake.is_file(), "the stand-in lore.exe is not built: run `cargo build -p backend --examples` in native_launcher/"
+    fake = _stand_in("fake_cli")
     script = tmp_path / "tools" / "cli.json"
     script.parent.mkdir()
     for name, key in (("lore.exe", "LORE_CLI_LOCATION"), ("urc.exe", "URC_CLI_LOCATION")):
