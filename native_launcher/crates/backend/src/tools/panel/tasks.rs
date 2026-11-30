@@ -207,7 +207,7 @@ impl Tasks {
         let scope = (pystr(&who["conv_id"]).trim().to_string(), pystr(&who["run_id"]).trim().to_string());
         let app_data = crate::app_data_dir();
         let names = crate::agent::turn::evidence::names(&app_data, &scope).await;
-        if crate::agent::turn::evidence::has_evidence(&app_data, &scope, async { true }).await {
+        if crate::agent::turn::evidence::has_evidence(&app_data, &scope, crate::agent::turn::evidence::verse_build_available()).await {
             say("Minor", format!("Check tools this turn: {}", names.join(", ")));
         } else {
             say("Critical", NO_EVIDENCE.into());

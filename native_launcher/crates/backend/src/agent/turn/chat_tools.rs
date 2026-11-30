@@ -331,18 +331,50 @@ impl Meter {
 
 /// What a chat's turn builds its prompt from (`get_system_prompt_parts` with its `conv_id`):
 /// the meter's inputs (skills, memory, plan protocol), the chat's plan outline and the MCP
-/// server's instructions. None when the settings can't be read.
-///
-/// ponytail: the skill gate (`skill_gated`), the plugin and tool-index blocks and the local
-/// slim prompt are the meter's view only; they join once a turn reads the plugin manifests.
-pub(super) async fn turn_prompt_inputs(api: &Api, doc: &Map<String, Value>, conv_id: &str, mode: &str, mcp_instructions: String) -> Option<PromptInputs> {
+/// server's instructions, the plugin hosts' blocks ([`crate::plugins::prompt_extras`]), the
+/// tool index of `tool_defs`, the local slim prompt and strict protection. None when the
+/// settings can't be read. Python's turn never gates the skill index (`skill_gated` is the
+/// meter's view only), so neither does this.
+pub(super) async fn turn_prompt_inputs(api: &Api, doc: &Map<String, Value>, conv_id: &str, mode: &str, mcp_instructions: String, tool_defs: &[Value]) -> Option<PromptInputs> {
     let meter = Meter::load(api).await.ok()?;
     let skill = meter.skills(api, doc).await;
     let mut inputs = meter.inputs(api, doc, &skill, mode).await;
     let plan = crate::agent::plans::team::load_plan_view(api, conv_id, &inputs.project_root).await.ok().flatten();
     inputs.plan_block = plan.map(|plan| crate::agent::plans::ticks::prompt_block(&plan, 40)).unwrap_or_default();
     inputs.mcp_instructions = mcp_instructions;
+    let provider = s(field(doc, "provider"));
+    let extras = crate::plugins::prompt_extras(&provider).await;
+    inputs.local_slim = super::extras::provider_wants_local_slim(&provider, Some(&extras["registration"]));
+    if inputs.local_slim {
+        let (conv, settings) = (doc.clone(), meter.settings.clone());
+        let compact = crate::skills::on_pass(api, move |pass| {
+            let sel = crate::skills::selection::for_conversation(&conv, &settings, &pass.list_pack_ids());
+            crate::skills::skill_index::build_skill_prompt(pass, &sel, &None, true)
+        });
+        inputs.compact_skill_text = compact.await.ok();
+    }
+    plugin_blocks(&mut inputs, &extras, tool_defs).await;
+    // `current_policy()` fails closed: rules that can't be read count as strict.
+    inputs.strict_protection = crate::files::ignore::IgnorePolicy::from_settings(&meter.settings, Vec::new()).map_or(true, |policy| policy.strict);
     Some(inputs)
+}
+
+/// The desktop plugins', nested MCP servers' and tool index blocks. A tool's owner in the
+/// index is the desktop plugin listing it, else "ducky" (`plugin_for_tool(name) or "ducky"`).
+async fn plugin_blocks(inputs: &mut PromptInputs, extras: &Value, tool_defs: &[Value]) {
+    use super::blocks;
+    let rows = extras["desktop_rows"].as_array().cloned().unwrap_or_default();
+    let prefs = extras["blender_prefs"].clone();
+    let owners: std::collections::HashMap<String, String> = rows
+        .iter()
+        .flat_map(|row| row["tool_names"].as_array().into_iter().flatten().map(move |name| (pystr(name), pystr(&row["id"]))))
+        .collect();
+    // Blender's line checks its socket, so the block is built off the async workers.
+    let desktop = tokio::task::spawn_blocking(move || blocks::desktop_plugins_block(&rows, &|pid| blocks::live_status_for(pid, &prefs)));
+    inputs.desktop_plugins_block = desktop.await.unwrap_or_default();
+    inputs.mcp_plugins_block = blocks::mcp_plugins_block(extras["mcp_manifests"].as_array().map_or(&[], Vec::as_slice));
+    let desc_max = if inputs.local_slim { blocks::DESC_MAX_LOCAL } else { blocks::DESC_MAX };
+    inputs.tool_index_block = blocks::tool_index_prompt_block(Some(tool_defs), desc_max, &|name| owners.get(name).cloned().unwrap_or_else(|| "ducky".into()));
 }
 
 // ----------------------------------------------------------------------------- tools

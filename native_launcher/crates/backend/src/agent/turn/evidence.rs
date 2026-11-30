@@ -172,6 +172,17 @@ pub async fn has_evidence(app_data: &Path, scope: &Scope, verse_build_available:
     names.iter().any(|n| n == OFFLINE_VERSE_CHECK) && !verse_build_available.await
 }
 
+/// `verse_build_available`: UEFN's Verse workflow server is connected, or connects within 1 s.
+pub async fn verse_build_available() -> bool {
+    use crate::verse_editor::workflow;
+    if workflow::connected() {
+        return true;
+    }
+    let Some(api) = crate::bridge::island_host::app() else { return false };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), workflow::connect(api)).await;
+    workflow::connected()
+}
+
 /// `parse_tool_result_envelope`: a tool's text as its JSON or TOON object.
 ///
 /// ponytail: TOON is read for its top-level `key: value` lines only (ok, error, exit_code,

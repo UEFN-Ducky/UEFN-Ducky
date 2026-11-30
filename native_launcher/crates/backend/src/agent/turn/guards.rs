@@ -32,7 +32,7 @@ fn block_text(block: &Value) -> String {
 }
 
 /// The reply's words: its content and its text blocks.
-fn reply_text(message: &Value) -> String {
+pub(super) fn reply_text(message: &Value) -> String {
     let mut parts = vec![field(message, "content")];
     parts.extend(blocks(message).filter(|b| b["type"] == "text").map(block_text));
     parts.join("\n")

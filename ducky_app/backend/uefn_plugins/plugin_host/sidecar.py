@@ -200,6 +200,36 @@ def _gateway_connected(req: dict[str, Any]) -> dict[str, bool]:
             "registered": bool(name) and get_llm_provider_registration(name) is not None}
 
 
+def _prompt_extras(req: dict[str, Any]) -> dict[str, Any]:
+    """What a Rust turn's prompt needs from the plugins this host loaded: the agent tool rows
+    (desktop plugins block), the enabled nested MCP manifests, Blender's saved prefs, and the
+    ``slim_prompt`` / ``cache_mode`` of gateway ``provider`` when this host registered it."""
+    from backend.uefn_plugins.plugin_host.gateways import get_llm_provider_registration
+    from backend.uefn_plugins.plugin_host.tool_registry import uefn_agent_tool_rows
+
+    out: dict[str, Any] = {"desktop_rows": [], "mcp_manifests": [], "blender_prefs": {}, "registration": None}
+    try:
+        out["desktop_rows"] = json.loads(json.dumps(list(uefn_agent_tool_rows() or []), default=str))
+    except Exception:  # noqa: BLE001 - a missing block never stops a turn
+        pass
+    try:
+        from backend.agent.toolsets.mcp_plugins import _enabled_manifests
+
+        out["mcp_manifests"] = json.loads(json.dumps(_enabled_manifests(), default=str))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from frontend.ui_web.plugin_host_api import prefs_plugin_get
+
+        out["blender_prefs"] = json.loads(json.dumps(prefs_plugin_get("blender") or {}, default=str))
+    except Exception:  # noqa: BLE001
+        pass
+    reg = get_llm_provider_registration(str(req.get("provider") or "").strip().lower())
+    if isinstance(reg, dict):
+        out["registration"] = {"slim_prompt": reg.get("slim_prompt") is True, "cache_mode": str(reg.get("cache_mode") or "")}
+    return out
+
+
 def _provider_messages(rows: list[Any]) -> list[Any]:
     """The Rust ``StepRequest`` messages (``ProviderMessage`` as ``asdict`` gives it) back as dataclasses."""
     from dataclasses import fields
@@ -348,6 +378,7 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "complete": _complete,
         "skills_dirs": _skills_dirs,
         "gateway_connected": _gateway_connected,
+        "prompt_extras": _prompt_extras,
         "gateway_stream": _gateway_stream,
     }
 

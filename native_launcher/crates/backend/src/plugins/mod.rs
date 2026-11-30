@@ -384,9 +384,51 @@ pub(crate) fn not_connected_text(label: &str, model: &str) -> String {
     format!("{label} isn't connected yet, so {model} can't answer. Connect {label} or pick another model below.")
 }
 
+/// What a chat's prompt reads from the plugin hosts (the sidecar's `prompt_extras` op):
+/// the desktop plugins' agent rows, the enabled nested MCP manifests, Blender's prefs and
+/// `provider`'s gateway registration (`slim_prompt`, `cache_mode`). Empty with no hosts.
+pub(crate) async fn prompt_extras(provider: &str) -> Value {
+    let Some(pool) = pool() else { return merge_extras(Vec::new()) };
+    merge_extras(pool.broadcast("prompt_extras", json!({"provider": provider}), SKILLS_DIRS_LIMIT).await)
+}
+
+/// Every host's answer as one: rows and manifests once per id, the first registration and
+/// the first non-empty prefs.
+fn merge_extras(answers: Vec<Result<Value, String>>) -> Value {
+    let mut out = json!({"desktop_rows": [], "mcp_manifests": [], "blender_prefs": {}, "registration": null});
+    for answer in answers.into_iter().flatten() {
+        for key in ["desktop_rows", "mcp_manifests"] {
+            for row in answer[key].as_array().into_iter().flatten() {
+                let list = out[key].as_array_mut().expect("a list");
+                if !list.iter().any(|seen| seen["id"] == row["id"]) {
+                    list.push(row.clone());
+                }
+            }
+        }
+        if out["registration"].is_null() && answer["registration"].is_object() {
+            out["registration"] = answer["registration"].clone();
+        }
+        if out["blender_prefs"].as_object().is_none_or(Map::is_empty) && answer["blender_prefs"].as_object().is_some_and(|p| !p.is_empty()) {
+            out["blender_prefs"] = answer["blender_prefs"].clone();
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_extras_merge_every_hosts_answer() {
+        let shared = json!({"desktop_rows": [{"id": "blender"}], "mcp_manifests": [{"id": "vfx"}], "blender_prefs": {}, "registration": null});
+        let own = json!({"desktop_rows": [{"id": "blender"}, {"id": "godot"}], "mcp_manifests": [], "blender_prefs": {"port": 9876}, "registration": {"slim_prompt": true}});
+        let got = merge_extras(vec![Ok(shared), Err("down".into()), Ok(own)]);
+        assert_eq!(got["desktop_rows"], json!([{"id": "blender"}, {"id": "godot"}]));
+        assert_eq!(got["mcp_manifests"], json!([{"id": "vfx"}]));
+        assert_eq!((got["blender_prefs"]["port"].clone(), got["registration"]["slim_prompt"].clone()), (json!(9876), json!(true)));
+        assert_eq!(merge_extras(Vec::new())["registration"], Value::Null);
+    }
 
     #[test]
     fn the_registering_host_decides_connected_else_any_key_else_unknown() {

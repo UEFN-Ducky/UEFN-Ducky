@@ -5,10 +5,12 @@
 //!
 //! `_run_agent_loop`'s extras are here too: each model call's `usage` (kept in the chat's
 //! `token_usage`), the reply guards (delegation / files written / verified / hand-off),
-//! one automatic Continue after a service hiccup, and `agent_stopped` when the turn ends.
+//! one automatic Continue after a service hiccup, the plan ticks a reply with invented files
+//! did not earn reopened, a crash's log entry, and when the turn ends `agent_stopped`, its
+//! changeset closed and its alert.
 //!
-//! ponytail: no tick-claim undo (`_undo_unearned_ticks`), crash log, changeset close or
-//! end-of-run alert; the Ducky AI limit's switch to Claude Code is `panel_chats::errors`'.
+//! ponytail: the Ducky AI limit's switch to Claude Code is `panel_chats::errors`'. Every
+//! run here alerts as a person's own: none is started quiet (`_quiet_runs`) yet.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -18,6 +20,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
 use super::evidence;
+use crate::agent::cli::tick_claim;
 use super::guards::{self, TurnGuards};
 use super::prompt::{assemble_system_prompt, system_prompt_parts, Platform, PromptInputs};
 use super::usage;
@@ -157,6 +160,7 @@ pub async fn run_chat_turn_with(
     sink: Sink<'_>,
     extras: TurnExtras,
 ) -> Result<(), String> {
+    let started = Instant::now();
     let mut stop = ("error".to_string(), String::new());
     let ran = turn_body(api, conv_id, run_id, mode, text, model, tools, tool_defs, cancel, sink, extras, &mut stop).await;
     if let Err(e) = &ran {
@@ -164,8 +168,68 @@ pub async fn run_chat_turn_with(
     }
     let push = stopped_push(conv_id, run_id, &stop.0, &stop.1);
     RUNS.note_activity(conv_id, run_id, &push);
-    sink(&AgentEvent { kind: "agent_stopped".into(), text: stop.0, ..AgentEvent::default() }, Some(&push));
+    sink(&AgentEvent { kind: "agent_stopped".into(), text: stop.0.clone(), ..AgentEvent::default() }, Some(&push));
+    end_of_run(api, conv_id, run_id, &stop.0, &pystr(&push["detail"]), started.elapsed().as_secs_f64()).await;
     ran
+}
+
+/// `PHONE_PUSH_MIN_SECONDS`: a reply quicker than this was most likely watched: no alert.
+const ALERT_AFTER_S: f64 = 20.0;
+
+/// `close_changeset_run`'s status for a stop reason.
+fn changeset_status(reason: &str) -> &'static str {
+    use crate::files::journal::{STATUS_CANCELLED, STATUS_DONE, STATUS_ERROR};
+    match reason {
+        "done" => STATUS_DONE,
+        "cancelled" | "stopped" => STATUS_CANCELLED,
+        _ => STATUS_ERROR,
+    }
+}
+
+/// `_alert_after_run`'s alert: (status, level) for a failure, or a finish after long work;
+/// None for a team member's run (its hub announces) and the rest.
+fn run_alert(reason: &str, elapsed_s: f64, member: bool) -> Option<(&'static str, &'static str)> {
+    match reason {
+        _ if member => None,
+        "error" | "timeout" => Some(("Stopped with an error.", "error")),
+        "done" if elapsed_s >= ALERT_AFTER_S => Some(("Finished.", "ok")),
+        _ => None,
+    }
+}
+
+/// `_push_agent_stopped`'s tail: `close_changeset_run`, then `_alert_after_run` (the run's
+/// `chat.turn`, and its alert).
+async fn end_of_run(api: &Api, conv_id: &str, run_id: &str, reason: &str, detail: &str, elapsed_s: f64) {
+    let fields = match api.repos.settings().await {
+        Ok(settings) => settings.load_fields().await.unwrap_or_default(),
+        Err(_) => Map::new(),
+    };
+    let root = fields.get("uefn_project_root").map(pystr).unwrap_or_default();
+    close_changeset(api, root.trim(), run_id, reason).await;
+    crate::api::usage_events::run_end(api, run_id, reason, detail, "").await;
+    let doc = match (api.repos.chats().await, api.repos.who().await) {
+        (Ok(chats), Ok(who)) => chats.conv_get(who, conv_id.to_string(), None, false).await.ok().flatten(),
+        _ => None,
+    };
+    let Some(doc) = doc else { return };
+    if let Some((status, level)) = run_alert(reason, elapsed_s, !text_of(&doc["parent_conv_id"]).is_empty()) {
+        let title = Some(text_of(&doc["title"]).trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Your ducky".into());
+        let alert = crate::notify::Alert { title, status: status.into(), level: level.into(), kind: "chat".into(), target_id: conv_id.into(), detail: String::new() };
+        crate::notify::alert(api, alert);
+    }
+}
+
+/// `close_changeset_run`: the run's changeset in project `root` gets its last status; no
+/// project or no changeset: nothing.
+async fn close_changeset(api: &Api, root: &str, run_id: &str, reason: &str) {
+    if run_id.is_empty() || root.is_empty() {
+        return;
+    }
+    let Ok(store) = api.repos.store().await else { return };
+    let ledger = crate::files::journal::Ledger::new(store.clone(), tokio::runtime::Handle::current());
+    let (root, run_id, status) = (crate::files::paths::real_path(std::path::Path::new(root)), run_id.to_string(), changeset_status(reason));
+    // Bookkeeping never fails the stop.
+    let _ = tokio::task::spawn_blocking(move || ledger.end_run(&root, &run_id, status)).await;
 }
 
 /// `_push_agent_stopped`'s event: why the turn ended, and for an error what it said.
@@ -180,10 +244,10 @@ fn stopped_push(conv_id: &str, run_id: &str, reason: &str, detail: &str) -> Valu
 }
 
 /// The chat's prompt: its skills, memory, plan and the tool server's instructions.
-async fn system_prompt(api: &Api, conv: &Value, conv_id: &str, mode: &str, fields: &Map<String, Value>, tools: &dyn Tools) -> String {
+async fn system_prompt(api: &Api, conv: &Value, conv_id: &str, mode: &str, fields: &Map<String, Value>, tools: &dyn Tools, tool_defs: &[Value]) -> String {
     let doc = conv.as_object().cloned().unwrap_or_default();
     let instructions = tools.instructions().await;
-    let inputs = match super::chat_tools::turn_prompt_inputs(api, &doc, conv_id, mode, instructions.clone()).await {
+    let inputs = match super::chat_tools::turn_prompt_inputs(api, &doc, conv_id, mode, instructions.clone(), tool_defs).await {
         Some(inputs) => inputs,
         None => {
             let root = fields.get("uefn_project_root").map(text_of).unwrap_or_default();
@@ -278,7 +342,7 @@ async fn turn_body(
         (text.to_string(), stored)
     };
 
-    let system = system_prompt(api, &conv, conv_id, mode, &fields, tools).await;
+    let system = system_prompt(api, &conv, conv_id, mode, &fields, tools, tool_defs).await;
     let cfg = TurnConfig { provider: text_of(&conv["provider"]), model: text_of(&conv["model"]), fmt: None };
     let allowed = crate::tools::groups::honour_tool_groups(&conv, tool_defs);
     let input = TurnInput { user_text, user_attachments: stored, history, system, tools: select_tools(&allowed, mode == "plan"), resume: extras.resume, ..TurnInput::default() };
@@ -293,9 +357,16 @@ async fn turn_body(
     let model = bound.as_deref().unwrap_or(model);
     let (out, mut events) = mpsc::channel(64);
     let turn = run::run_turn(&cfg, input, model, tools, cancel, out);
+    let started = Instant::now();
     let save = async {
         let mut watch = TurnGuards::default();
+        // The plan ticks this turn made, and what was completed before its first one.
+        let (mut ticked, mut done_before): (Vec<String>, Option<BTreeSet<String>>) = (Vec::new(), None);
+        let mut first_token_s: Option<f64> = None;
         while let Some(event) = events.recv().await {
+            if first_token_s.is_none() && matches!(event.kind.as_str(), "text_delta" | "thinking") {
+                first_token_s = Some(started.elapsed().as_secs_f64());
+            }
             // Pushes this event adds before its own: the guards' warnings, a call's usage.
             let mut said: Vec<Value> = Vec::new();
             let row = match event.kind.as_str() {
@@ -304,8 +375,17 @@ async fn turn_body(
                     match &event.assistant_message {
                         Some(msg) => {
                             // ponytail: the compile counts as available, so a lone offline Verse scan is no proof.
-                            let has_evidence = evidence::has_evidence(&app, &scope, async { true }).await;
-                            let (msg, warnings) = watch.finish(msg, delegator, has_evidence, |_| None);
+                            let has_evidence = evidence::has_evidence(&app, &scope, evidence::verse_build_available()).await;
+                            let undone = match guards::fake_write_warning(msg, &watch.writes) {
+                                Some(_) => {
+                                    let before = done_before.take().unwrap_or_default();
+                                    let mine: Vec<String> = ticked.iter().filter(|s| !before.contains(*s)).cloned().collect();
+                                    let written: Vec<String> = watch.writes.written.iter().cloned().collect();
+                                    tick_claim::undo_unearned_ticks(api, conv_id, run_id, &mine, &guards::reply_text(msg), &written, "").await
+                                }
+                                None => None,
+                            };
+                            let (msg, warnings) = watch.finish(msg, delegator, has_evidence, |_| undone);
                             said.extend(warnings.into_iter().map(|w| json!({"type": "delegation_warning", "text": w, "conv_id": conv_id})));
                             Some(msg)
                         }
@@ -319,6 +399,13 @@ async fn turn_body(
                 "error" => {
                     let error = if event.text.is_empty() { "LLM error" } else { &event.text };
                     *stop = ("error".into(), error.to_string());
+                    let partial = event.partial_message.as_ref().unwrap_or(&Value::Null);
+                    let chars = |key: &str| partial[key].as_str().map_or(0, |t| t.chars().count());
+                    let crash = crate::app_services::agent_crash_log::Crash {
+                        conv_id, provider: &cfg.provider, model: &cfg.model, error, thinking_chars: chars("thinking"), answer_chars: chars("content"),
+                        elapsed_s: started.elapsed().as_secs_f64(), first_token_s,
+                    };
+                    crate::app_services::agent_crash_log::record_crash(api, crash).await;
                     let auto = schedule_resume(api, conv_id, error, watch.tools_run, mode);
                     Some(crash_row(event.partial_message.as_ref(), error, watch.tools_run, &watch.writes.written, auto))
                 }
@@ -348,10 +435,14 @@ async fn turn_body(
             let file_edit = match (&event.kind[..], &event.tool) {
                 ("tool_start", Some(rec)) => {
                     watch.tool_start(rec);
+                    if done_before.is_none() && tick_claim::is_tick_tool(&rec.name, &rec.arguments) {
+                        done_before = Some(tick_claim::completed_steps(api, conv_id, "").await);
+                    }
                     None
                 }
                 ("tool_end", Some(rec)) => {
                     watch.tool_end(rec);
+                    ticked.extend(tick_claim::ticked_steps(&rec.name, &rec.arguments, &rec.status, &rec.result));
                     tools.file_edit(&rec.name, &rec.arguments, &rec.result)
                 }
                 _ => None,
@@ -746,6 +837,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// `uefn_project_root` is `dir/Isle`, an empty island folder.
+    async fn with_island(api: &Api, dir: &std::path::Path) -> std::path::PathBuf {
+        let root = dir.join("Isle");
+        std::fs::create_dir_all(root.join("Content")).unwrap();
+        let fields = Map::from_iter([("uefn_project_root".to_string(), json!(root.to_string_lossy()))]);
+        api.repos.settings().await.unwrap().save_fields(fields, Map::new(), None).await.unwrap();
+        root
+    }
+
+    /// Ticks the chat's step `s1` for real when the model calls `ducky_plan_update_node`.
+    struct Ticker(Arc<Api>);
+    impl Tools for Ticker {
+        fn execute<'a>(&'a self, _name: &'a str, _arguments: &'a Value, _cancel: Cancel) -> BoxFuture<'a, ToolResult> {
+            Box::pin(async move {
+                use crate::agent::plans::store;
+                let mut plan = store::load_plan(&self.0, "c-tick", "").await.unwrap().unwrap();
+                plan["nodes"][0]["status"] = json!("completed");
+                store::save_plan(&self.0, plan, "", &Default::default()).await.unwrap();
+                ToolResult { ok: true, data: "{\"ok\": true}".into(), ..ToolResult::default() }
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tick_whose_reply_invents_files_is_undone() {
+        use crate::agent::plans::store;
+        let (api, dir) = chat_api("c-tick").await;
+        with_island(&api, &dir).await;
+        let new = store::NewPlan { title: "Plan".into(), nodes: Some(json!([{"id": "s1", "content": "Build", "status": "pending"}])), ..store::NewPlan::default() };
+        store::create_plan(&api, "c-tick", new, "", false).await.unwrap();
+        let tick = json!([{"kind": "tool_calls", "tool_calls": [{"id": "t1", "name": "ducky_plan_update_node", "arguments": {"node_id": "s1", "status": "completed"}}]}]);
+        let steps = json!([tick, [{"kind": "text_delta", "text": "I wrote `Content/Verse/ghost.verse`."}, {"kind": "done"}]]);
+        let pushes = pushes_of(&api, "c-tick", steps, &Ticker(Arc::clone(&api)), false).await;
+        let warnings: Vec<String> = of_type(&pushes, "delegation_warning").iter().map(|w| text_of(&w["text"])).collect();
+        assert!(warnings.iter().any(|w| w.contains("plan step ticked this turn was reopened")), "{warnings:?}");
+        let plan = store::load_plan(&api, "c-tick", "").await.unwrap().unwrap();
+        assert_eq!(plan["nodes"][0]["status"], "pending", "{plan:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_crash_is_logged_with_its_timing() {
+        let (api, dir) = chat_api("c-crash").await;
+        let steps = json!([[{"kind": "text_delta", "text": "half"}, {"kind": "error", "error": "boom"}]]);
+        pushes_of(&api, "c-crash", steps, &NoTools, false).await;
+        let crashes = crate::app_services::agent_crash_log::read_crashes(&api, 10).await;
+        let mine: Vec<&Value> = crashes.iter().filter(|c| c["conv_id"] == "c-crash").collect();
+        assert_eq!(mine.len(), 1, "{crashes:?}");
+        assert_eq!((mine[0]["error"].clone(), mine[0]["provider"].clone()), (json!("boom"), json!("fake")));
+        assert!(mine[0]["first_token_s"].is_number(), "{}", mine[0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_runs_changeset_closes_when_it_stops() {
+        use crate::files::journal::{project_id, Ledger};
+        let (api, dir) = chat_api("c-cs").await;
+        let root = crate::files::paths::real_path(&with_island(&api, &dir).await);
+        let store = api.repos.store().await.unwrap().clone();
+        let run = json!({"run_id": "run-c-cs", "conv_id": "c-cs", "status": "running", "entries": [], "started": now()});
+        crate::store::ledger::run_put(&store, project_id(&root), run).await.unwrap();
+        pushes_of(&api, "c-cs", json!([[{"kind": "error", "error": "boom"}]]), &NoTools, false).await;
+        let ledger = Ledger::new(store, tokio::runtime::Handle::current());
+        let got = tokio::task::spawn_blocking(move || ledger.get_run(&root, "run-c-cs")).await.unwrap().unwrap();
+        assert_eq!(got["status"], "error", "{got}");
+        assert_eq!((changeset_status("done"), changeset_status("stopped"), changeset_status("timeout")), ("done", "cancelled", "error"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failure_or_long_work_alerts_never_a_members() {
+        assert_eq!(run_alert("error", 1.0, false), Some(("Stopped with an error.", "error")));
+        assert_eq!(run_alert("timeout", 1.0, false), Some(("Stopped with an error.", "error")));
+        assert_eq!(run_alert("done", 25.0, false), Some(("Finished.", "ok")));
+        assert_eq!(run_alert("done", 5.0, false), None, "a quick reply was watched");
+        assert_eq!(run_alert("cancelled", 99.0, false), None);
+        assert_eq!(run_alert("error", 1.0, true), None, "the hub announces");
+    }
+
+    #[tokio::test]
+    async fn the_verse_build_is_not_available_without_uefn() {
+        // No app in this process and no workflow link: the offline scan stands as proof.
+        assert!(!evidence::verse_build_available().await);
+    }
+
     struct Instructed;
     impl Tools for Instructed {
         fn execute<'a>(&'a self, _name: &'a str, _arguments: &'a Value, _cancel: Cancel) -> BoxFuture<'a, ToolResult> {
@@ -762,9 +938,11 @@ mod tests {
         let sink = |_: &AgentEvent, _: Option<&Value>| {};
         let (_stop, cancel) = Cancel::new();
         let model = super::super::ScriptedModel::from_json(&json!([[{"kind": "done", "text": "ok"}]]));
-        run_chat_turn(&api, "c-prompt", "r", "agent", "go", &model, &Instructed, &[], cancel, &sink).await.unwrap();
+        let defs = [json!({"name": "zz_widget_spin", "description": "Spins the widget", "inputSchema": {"type": "object"}})];
+        run_chat_turn(&api, "c-prompt", "r", "agent", "go", &model, &Instructed, &defs, cancel, &sink).await.unwrap();
         let system = model.requests.lock().unwrap()[0].system.clone();
         assert!(system.contains("USE THE DUCKY TOOLS"), "{system}");
+        assert!(system.contains("zz_widget_spin"), "the tool index: {system}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

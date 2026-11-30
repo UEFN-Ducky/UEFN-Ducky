@@ -216,11 +216,11 @@ async fn finish(api: &Api, plan: Doc, payload: impl FnOnce(&Value) -> Value, cal
     with_tick(api, out, if is_template(&doc) { &Value::Null } else { &doc }, caller).await
 }
 
-/// A check passed this turn (`has_evidence`). ponytail: the offline Verse scan never counts
-/// here (`verse_build_available` is taken as true), so a Verify tick may get the note.
+/// A check passed this turn (`has_evidence`).
 async fn ran_a_check(who: &Value) -> bool {
+    use crate::agent::turn::evidence;
     let scope = (context(who), s(&who["run_id"]).trim().to_string());
-    !scope.0.is_empty() && crate::agent::turn::evidence::has_evidence(&crate::app_data_dir(), &scope, async { true }).await
+    !scope.0.is_empty() && evidence::has_evidence(&crate::app_data_dir(), &scope, evidence::verse_build_available()).await
 }
 
 async fn ducky_get_plan(args: Value, who: Value) -> Value {

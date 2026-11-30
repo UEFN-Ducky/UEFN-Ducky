@@ -85,6 +85,23 @@ def test_gateway_connected_is_the_routing_pre_check(monkeypatch) -> None:
     assert ask({}) == {"connected": False, "registered": False}
 
 
+def test_prompt_extras_are_the_plugins_rows_manifests_and_slim_flag(monkeypatch) -> None:
+    from backend.agent.toolsets import mcp_plugins
+    from backend.uefn_plugins.plugin_host import gateways, tool_registry
+
+    monkeypatch.setattr(tool_registry, "uefn_agent_tool_rows", lambda: [{"id": "blender", "tool_names": ["blender_x"]}])
+    monkeypatch.setattr(mcp_plugins, "_enabled_manifests", lambda: [{"id": "unity", "tool_prefix": "unity"}])
+    monkeypatch.setattr(gateways, "get_llm_provider_registration",
+                        lambda name: {"slim_prompt": True, "cache_mode": "local", "factory": object()} if name == "ducky" else None)
+    ask = sidecar.handlers(set(), set())["prompt_extras"]
+    got = ask({"provider": " Ducky "})
+    assert got["desktop_rows"] == [{"id": "blender", "tool_names": ["blender_x"]}]
+    assert got["mcp_manifests"] == [{"id": "unity", "tool_prefix": "unity"}]
+    assert got["registration"] == {"slim_prompt": True, "cache_mode": "local"}
+    json.dumps(got)  # the answer crosses the pipe as JSON
+    assert ask({"provider": "openai"})["registration"] is None
+
+
 def _fake_gateway(monkeypatch, *, hold: threading.Event | None = None) -> dict:
     from backend.agent import providers
     from backend.agent.providers.base import StreamEvent, StreamEventKind, ToolCallRequest
