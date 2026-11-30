@@ -165,6 +165,11 @@ pub async fn cancel_update(_api: Arc<Api>, _args: Fields) -> Result<Value, Strin
     Ok(setup::cancel())
 }
 
+/// `launch_uninstall`: open UEFN Ducky's own uninstaller.
+pub async fn launch_uninstall(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    Ok(setup::uninstall(&install_info(&api).await, &setup::Real).await)
+}
+
 /// `is_frozen_dev_exe`: the started program's name marks a dev build.
 fn dev_exe() -> bool {
     let named = std::env::var_os("UEFN_DUCKY_LAUNCHER_EXE").map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok());

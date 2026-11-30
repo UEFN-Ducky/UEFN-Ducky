@@ -27,16 +27,49 @@ fn from_environment(scheme: &str) -> String {
 }
 
 /// The fixed proxy `scheme` takes with no auto-config: the environment's, then Internet
-/// Options' (`urllib.request.getproxies`). Empty for none.
+/// Options' on Windows or System Settings' on macOS (`urllib.request.getproxies`). Empty
+/// for none.
 /// ponytail: the hosts a fixed proxy is bypassed for are the client's to follow, not
-/// named here; and macOS's System Settings proxy is not read (the client follows it).
+/// named here.
 pub fn fixed(scheme: &str) -> String {
     let named = from_environment(scheme);
     #[cfg(windows)]
     if named.is_empty() {
         return pick(&config().fixed, scheme);
     }
+    #[cfg(target_os = "macos")]
+    if named.is_empty() {
+        return from_scutil(mac_settings(), scheme);
+    }
     named
+}
+
+/// `getproxies_macosx_sysconf`: `scheme`'s proxy in `scutil --proxy`'s dictionary
+/// (`HTTPSEnable : 1`, `HTTPSProxy : host`, `HTTPSPort : 8443`), as `http://host:port`;
+/// empty when it is off or named nowhere. Only http and https, as Python reads.
+pub fn from_scutil(text: &str, scheme: &str) -> String {
+    let prefix = match scheme {
+        "http" => "HTTP",
+        "https" => "HTTPS",
+        _ => return String::new(),
+    };
+    let value = |key: String| text.lines().find_map(|line| line.split_once(':').filter(|(name, _)| name.trim() == key).map(|(_, value)| value.trim().to_string()));
+    let on = value(format!("{prefix}Enable")).is_some_and(|on| on.parse::<i64>().is_ok_and(|on| on != 0));
+    let host = value(format!("{prefix}Proxy")).unwrap_or_default();
+    if !on || host.is_empty() {
+        return String::new();
+    }
+    match value(format!("{prefix}Port")).and_then(|port| port.parse::<u16>().ok()).filter(|port| *port > 0) {
+        Some(port) => format!("http://{host}:{port}"),
+        None => format!("http://{host}"),
+    }
+}
+
+/// System Settings' proxies, read once like Python (a change is seen at the next start).
+#[cfg(target_os = "macos")]
+fn mac_settings() -> &'static str {
+    static SETTINGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(|| std::process::Command::new("/usr/sbin/scutil").arg("--proxy").output().map(|out| String::from_utf8_lossy(&out.stdout).to_string()).unwrap_or_default())
 }
 
 /// `none`, `static` or `pac`: how this PC reaches the internet (`net_access.proxy_mode`).
@@ -145,7 +178,18 @@ pub fn auto_config_answer(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::pick;
+    use super::{from_scutil, pick};
+
+    #[test]
+    fn the_macos_system_proxy_is_read_from_scutil() {
+        let settings = "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n  }\n  HTTPEnable : 1\n  HTTPPort : 8080\n  HTTPProxy : proxy.school.example\n  HTTPSEnable : 1\n  HTTPSProxy : secure.example\n  ProxyAutoConfigEnable : 0\n}";
+        assert_eq!(from_scutil(settings, "http"), "http://proxy.school.example:8080");
+        assert_eq!(from_scutil(settings, "https"), "http://secure.example");
+        assert_eq!(from_scutil(settings, "all"), "");
+        assert_eq!(from_scutil(&settings.replace("HTTPEnable : 1", "HTTPEnable : 0"), "http"), "");
+        assert_eq!(from_scutil("<dictionary> {\n  HTTPSEnable : 1\n}", "https"), "");
+        assert_eq!(from_scutil("", "http"), "");
+    }
 
     #[test]
     fn the_first_proxy_for_the_scheme_is_picked() {

@@ -438,6 +438,68 @@ pub async fn apply(api: Option<&Api>, installer: Arc<dyn Installer>, status: &Va
     result(true, None, "restarting")
 }
 
+/// `uninstaller_link.EXE_NAME`: UEFN Ducky's own uninstaller, in the install folder.
+const UNINSTALLER_EXE: &str = "Uninstall UEFN Ducky.exe";
+
+/// What `launch_uninstall` runs for an install (`get_install_info`): the command line, and
+/// whether it is Ducky's own uninstaller (its window can still keep Ducky, so the app
+/// stays open). Never the quiet command first: that is Inno's silent uninstall.
+pub fn uninstall_command(info: &Value) -> Result<(String, bool), String> {
+    if info["installed"] != true {
+        return Err("This copy is portable — nothing to uninstall.".into());
+    }
+    let location = info.get("install_location").filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+    let own = Path::new(&location).join(UNINSTALLER_EXE);
+    if !location.is_empty() && own.is_file() {
+        return Ok((format!("\"{}\"", own.to_string_lossy()), true));
+    }
+    let said = |key: &str| info.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+    let command = Some(said("uninstall_command")).filter(|c| !c.is_empty()).unwrap_or_else(|| said("quiet_uninstall_command"));
+    if command.is_empty() {
+        return Err("No uninstall command registered.".into());
+    }
+    Ok((command, false))
+}
+
+/// Start a full command line as Windows parses it (an UninstallString: a quoted EXE and
+/// its arguments).
+fn start_command_line(command: &str) -> Result<(), String> {
+    let command = command.trim();
+    let (program, rest) = match command.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"').unwrap_or((quoted, "")),
+        None => command.split_once(' ').unwrap_or((command, "")),
+    };
+    let mut started = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if !rest.trim().is_empty() {
+            started.raw_arg(rest.trim());
+        }
+    }
+    #[cfg(not(windows))]
+    started.args(rest.split_whitespace());
+    started.spawn().map(drop).map_err(|error| error.to_string())
+}
+
+/// `launch_uninstall`: open UEFN Ducky's uninstaller; only the registered command (an
+/// older all-users install) closes the app, as Inno's uninstaller needs it closed.
+pub async fn uninstall(info: &Value, installer: &dyn Installer) -> Value {
+    let (command, own_window) = match uninstall_command(info) {
+        Ok(found) => found,
+        Err(error) => return result(false, Some(error), "check"),
+    };
+    let line = command.clone();
+    match tokio::task::spawn_blocking(move || start_command_line(&line)).await.unwrap_or_else(|error| Err(error.to_string())) {
+        Err(error) => result(false, Some(error), "launch"),
+        Ok(()) if own_window => result(true, None, "opened"),
+        Ok(()) => {
+            installer.exit_soon();
+            result(true, None, "uninstalling")
+        }
+    }
+}
+
 /// The real places: %TEMP%\UEFN-Ducky and the app's logs folder.
 pub async fn places(api: &Api) -> Places {
     Places { cache: std::env::temp_dir().join("UEFN-Ducky"), logs: api.repos.data_dir().join("logs"), download_page: super::download_page(api).await }
@@ -489,6 +551,21 @@ mod tests {
         assert_eq!(sweep_cache(&places.cache, "2.0.0"), 3);
         assert!(installer_path(&places.cache, "3.0.0").exists());
         let _ = std::fs::remove_dir_all(places.cache.parent().unwrap());
+    }
+
+    #[test]
+    fn the_uninstaller_is_ducky_s_own_then_the_registered_command_never_the_quiet_one_first() {
+        let root = places("uninstall").cache.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        let info = |location: &str, loud: &str, quiet: &str| json!({"installed": true, "install_location": location, "uninstall_command": loud, "quiet_uninstall_command": quiet});
+        assert_eq!(uninstall_command(&json!({"installed": false})).unwrap_err(), "This copy is portable — nothing to uninstall.");
+        assert_eq!(uninstall_command(&info("", "", "")).unwrap_err(), "No uninstall command registered.");
+        assert_eq!(uninstall_command(&info("", "", "\"q.exe\" /SILENT")).unwrap(), ("\"q.exe\" /SILENT".to_string(), false));
+        let location = root.to_string_lossy().to_string();
+        assert_eq!(uninstall_command(&info(&location, "\"unins000.exe\"", "q")).unwrap(), ("\"unins000.exe\"".to_string(), false));
+        std::fs::write(root.join(UNINSTALLER_EXE), b"x").unwrap();
+        assert_eq!(uninstall_command(&info(&location, "\"unins000.exe\"", "q")).unwrap(), (format!("\"{}\"", root.join(UNINSTALLER_EXE).to_string_lossy()), true));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

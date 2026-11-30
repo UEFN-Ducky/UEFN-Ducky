@@ -53,6 +53,35 @@ pub const RUST_PATHS: &[&str] = &[
     "/__panel_api/load_tool_file_edits",
 ];
 
+/// The app update's calls (R7.2j): the status, the background updater and the Setup
+/// download. They go to Rust together and only where `DUCKY_UPDATER=rust` names its
+/// updater the one that runs ([`rust_updates`]): split, one backend would download while
+/// the other got the window's reports.
+pub const UPDATE_PATHS: &[&str] = &[
+    "/__panel_api/get_app_update_status",
+    "/__panel_api/run_network_test",
+    "/__panel_api/get_auto_update_status",
+    "/__panel_api/report_update_ui",
+    "/__panel_api/apply_auto_update_now",
+    "/__panel_api/check_auto_update_now",
+    "/__panel_api/apply_update",
+    "/__panel_api/get_update_progress",
+    "/__panel_api/cancel_update",
+    "/__panel_api/launch_uninstall",
+];
+
+/// The launcher names the Rust backend's updater the one that runs (it sets the same
+/// variable for its backends). Read once.
+pub fn rust_updates() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DUCKY_UPDATER").is_ok_and(|who| who == "rust"))
+}
+
+/// `path` is one of [`UPDATE_PATHS`] and the Rust updater is the one (`on`).
+pub fn update_routed(on: bool, path: &str) -> bool {
+    on && routed(UPDATE_PATHS, path)
+}
+
 /// The question broker (`backend/src/panel_rest/ui_rpc.rs`) lives in one process: the
 /// tools' requests (`/__panel_rpc`) and the windows' answers to them move to Rust together,
 /// all of these in [`RUST_PATHS`] or none (a test checks it). An unanswered question is
@@ -72,7 +101,7 @@ pub const PYTHON_RPC: &[&str] = &["steer_take", "steer_ack", "steer_pending", "w
 
 /// True when the Rust backend answers this path.
 pub fn is_rust(path: &str) -> bool {
-    routed(RUST_PATHS, path)
+    routed(RUST_PATHS, path) || update_routed(rust_updates(), path)
 }
 
 /// True when the Rust backend answers this request. It answers a panel call from this PC
@@ -85,7 +114,7 @@ pub fn goes_to_rust(head: &Head) -> bool {
 /// `remote_signed_in`: this port signed that other Host in itself, so its panel calls are
 /// the Rust backend's too (which still refuses it what only this PC may call).
 fn to_rust(paths: &[&str], head: &Head, remote_signed_in: bool) -> bool {
-    routed(paths, &head.path) && (head.local || remote_signed_in || !head.path.starts_with("/__panel"))
+    (routed(paths, &head.path) || update_routed(rust_updates(), &head.path)) && (head.local || remote_signed_in || !head.path.starts_with("/__panel"))
 }
 
 /// Where one `POST /__panel_rpc` goes once the broker moved: Rust, unless its method is
@@ -689,6 +718,14 @@ mod tests {
         assert!(!rpc_goes_to_rust(b"not json") && !rpc_goes_to_rust(b"[1]"));
         assert_eq!(content_length(b"POST / HTTP/1.1\r\ncontent-length: 12\r\n\r\n"), Some(12));
         assert_eq!(content_length(b"GET / HTTP/1.1\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn the_update_calls_go_to_rust_only_with_its_updater() {
+        assert!(update_routed(true, "/__panel_api/apply_update"));
+        assert!(update_routed(true, "/__panel_api/get_auto_update_status"));
+        assert!(!update_routed(false, "/__panel_api/apply_update"));
+        assert!(!update_routed(true, "/__panel_api/get_settings"));
     }
 
     #[test]
