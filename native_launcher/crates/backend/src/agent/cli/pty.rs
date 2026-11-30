@@ -156,7 +156,7 @@ pub async fn run_cli_in_terminal(
         let error = info["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("agent exited with error").to_string();
         return done(ok, output, error);
     }
-    let result = MANAGER.run_agent_command(api, &session_id, &full_cmd, "coding_agent", conv_id, false, true, 120.0, timeout_s, false).await;
+    let result = MANAGER.run_agent_command(api, &session_id, &full_cmd, "coding_agent", conv_id, false, true, 120.0, timeout_s, false, 0.0).await;
     let error = result["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("agent failed").to_string();
     done(crate::store::pyjson::truthy(&result["ok"]), result["output_tail"].as_str().unwrap_or_default().to_string(), error)
 }

@@ -198,7 +198,8 @@ pub async fn run(spec: Spec, mut on_line: impl FnMut(&str) + Send, mut cancel: w
                 None => reading = false,
             },
             status = child.wait() => break status.ok(),
-            Ok(_) = cancel.wait_for(|stop| *stop), if !stopping => {
+            // A bool, not the watch::Ref: holding the Ref across the await below is not Send.
+            true = async { cancel.wait_for(|stop| *stop).await.is_ok() }, if !stopping => {
                 stopping = true;
                 outcome.cancelled = true;
                 // The polite ask may block (it writes to the CLI); it gets its own thread.
