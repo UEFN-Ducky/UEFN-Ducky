@@ -722,6 +722,15 @@ pub async fn manifest(store: &Store, server_id: &str) -> Result<Option<Value>, S
     })
 }
 
+/// A server's manifest and its connection with its secrets read (`resolve_server_block`);
+/// None when there is no such server.
+pub async fn connection(store: &Store, server_id: &str) -> Result<Option<(Value, Value)>, String> {
+    let Some(found) = manifest(store, server_id).await? else { return Ok(None) };
+    let keys = secrets(store, pair_values(&found)).await;
+    let block = resolve_server_block(&found, &|name| keys.get(name).cloned().unwrap_or_default())?;
+    Ok(Some((found, block)))
+}
+
 /// `set_mcp_server_enabled`.
 pub async fn set_enabled(store: &Store, server_id: &str, on: bool) -> Result<Value, String> {
     let pid = normalize_server_id(server_id)?;
@@ -731,7 +740,9 @@ pub async fn set_enabled(store: &Store, server_id: &str, on: bool) -> Result<Val
     }
     if on {
         if let Some(conflict) = conflict_message(&pid, &servers, true) {
-            return Ok(json!({"ok": false, "error": conflict, "plugin_id": pid, "server_id": pid, "enabled": false, "port_conflict": true, "enabled_mcp_plugins": enabled_ids(&servers)}));
+            // Python reads the saved rows again (`get_enabled_plugin_ids`): their order, not the seeded one.
+            let saved = load(store).await?;
+            return Ok(json!({"ok": false, "error": conflict, "plugin_id": pid, "server_id": pid, "enabled": false, "port_conflict": true, "enabled_mcp_plugins": enabled_ids(&saved)}));
         }
         if let Some(block) = servers[pid.as_str()].as_object_mut() {
             block.remove("disabled");
