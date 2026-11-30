@@ -1,8 +1,10 @@
 //! Panel methods and background work the gap audit found with no Rust port (R7-G2):
-//! the Changes drawer ([`changesets`]) and the UEFN watch ([`uefn_watch`]).
+//! the Changes drawer ([`changesets`]), the UEFN watch ([`uefn_watch`]) and Settings → Videos
+//! with the ffmpeg install ([`video`]).
 
 pub mod changesets;
 pub mod uefn_watch;
+pub mod video;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,6 +32,12 @@ pub fn methods() -> HashMap<&'static str, Method> {
         changesets::archive_changesets => Anyone,
         changesets::delete_changeset_entries => Anyone,
         changesets::clear_changesets => Anyone,
+        video::stage_video_attachment => Anyone,
+        video::get_video_settings => Anyone,
+        video::set_video_settings => Anyone,
+        video::get_ffmpeg_status => Anyone,
+        video::install_ffmpeg => Anyone,
+        video::remove_ffmpeg => Anyone,
     }
 }
 
