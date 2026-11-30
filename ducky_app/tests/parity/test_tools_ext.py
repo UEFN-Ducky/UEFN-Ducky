@@ -74,6 +74,24 @@ def both(monkeypatch, tmp_path, listener, rust_exe):
     ("revision_push", {"description": "  "}),
     ("revision_push", {"description": "Level pass"}),
     ("revision_pull", {"force": True}),
+    # Verse @editable tools: the stand-in answers no error, so the build retry passes through.
+    ("get_verse_editables", {"actor_path": "Wallet"}),
+    ("get_verse_editables", {"actor_path": "Wallet", "include_wiring_hints": False, "pretty": True}),
+    ("inspect_verse_device", {"actor_path": "Wallet"}),
+    ("set_verse_editable", {"actor_path": "Wallet", "field": "Target", "target_path": "Button1"}),
+    ("set_verse_editable", {"actor_path": "Wallet", "field": "BaseName", "value": "North"}),
+    ("set_verse_editable", {"actor_path": "Wallet", "field": "Score", "value": 0}),
+    ("set_verse_texture_icon", {"actor_path": "Wallet", "icon_field": "CurrencyIcon", "texture_path": "T_Gold"}),
+    ("set_verse_texture_icon", {"actor_path": "Wallet", "icon_field": "Icon", "texture_path": "T_Gold", "array_field": "Rows", "entry_index": 2}),
+    ("wire_verse_device_ref", {"actor_path": "Wallet", "field": "NPCSpawner1", "target_path": "Spawner"}),
+    ("wire_verse_device_array", {"actor_path": "Wallet", "field": "Props", "target_paths": ["P1", "P2"], "replace": True}),
+    ("wire_verse_device_array", {"actor_path": "Wallet", "field": "Props", "target_path": "P0", "target_paths": ["P1"]}),
+    ("wire_verse_device_array", {"actor_path": "Wallet", "field": "Props", "replace": True}),
+    ("wire_verse_prop_assets", {"actor_path": "Wallet", "field": "Assets", "asset_path": "/Game/Props/SM_Crate.SM_Crate_C"}),
+    ("set_currency_config_entries", {"actor_path": "Wallet", "entries": [{"name": "Gold", "display_order": 0}]}),
+    ("set_currency_config_entries", {"actor_path": "Wallet", "count": 3}),
+    ("resize_verse_array", {"actor_path": "Wallet", "array_field": "Rows", "count": 4}),
+    ("patch_verse_array_entry", {"actor_path": "Wallet", "array_field": "Rows", "index": 1, "properties": {"CurrencyName": "Gold"}}),
 ])
 def test_sends_and_answers_as_python(both, listener, name, args) -> None:
     _same(both, listener, name, args)

@@ -6,6 +6,7 @@
 
 pub mod assets;
 pub mod level;
+pub mod verse_fields;
 pub mod verse_stats;
 
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ pub fn table() -> HashMap<&'static str, Run> {
     let mut table = HashMap::new();
     table.extend(assets::tools());
     table.extend(level::tools());
+    table.extend(verse_fields::tools());
     table
 }
 
