@@ -58,7 +58,7 @@ pub fn listing(sources: &[Value], replies: Vec<Result<Value, String>>, known: &K
 /// `project_flavor`: what a project is, for its icon.
 // ponytail: a copy of the private `chats::tools::flavor` (as `panel_rest::editor_tools`
 // has one); make that one `pub` and use it when its owner next touches it.
-fn flavor(known: &Known, root: &str) -> &'static str {
+pub(super) fn flavor(known: &Known, root: &str) -> &'static str {
     if root.trim().is_empty() {
         return "";
     }

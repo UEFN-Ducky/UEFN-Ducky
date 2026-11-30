@@ -1,9 +1,11 @@
 //! Rows plugins list into Ducky's own menus: Projects-window tabs ([`project`],
 //! `project_sources.py`) and live @ / / composer rows ([`reference`],
-//! `reference_sources.py`). The sources are the enabled plugins' `project_sources` /
+//! `reference_sources.py`); and the Projects window itself ([`known`],
+//! `known_projects.py`). The sources are the enabled plugins' `project_sources` /
 //! `reference_sources` contributions; each source's rows are its plugin's panel RPC,
 //! answered in the sidecar.
 
+pub mod known;
 pub mod project;
 pub mod reference;
 
@@ -71,7 +73,10 @@ async fn list_plugin_references() -> Result<Value, String> {
 
 /// The panel calls this area answers.
 pub fn methods() -> HashMap<&'static str, Method> {
-    HashMap::from([("list_plugin_references", Method { run: |_api, _args| Box::pin(list_plugin_references()), reach: Reach::Anyone })])
+    HashMap::from([
+        ("list_plugin_references", Method { run: |_api, _args| Box::pin(list_plugin_references()), reach: Reach::Anyone }),
+        ("list_known_projects", Method { run: |api, args| Box::pin(known::list_known_projects(api, args)), reach: Reach::Anyone }),
+    ])
 }
 
 /// Under the parity tests only: the row logic on given `sources`, each source's `rpc`
@@ -90,6 +95,7 @@ pub fn probe(function: &str, body: &Value) -> Value {
     let result = match function {
         "refresh_events" => json!(reference::refresh_events(&sources)),
         "references" => json!(reference::listing(&sources, replies)),
+        "thumbnail_path" => json!(known::thumbnail_path(&pystr(&body["root"]))),
         "projects" => {
             let (tabs, rows) = project::listing(&sources, replies, &Known::default());
             json!([tabs, rows])
