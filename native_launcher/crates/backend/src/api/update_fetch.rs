@@ -306,7 +306,7 @@ pub fn host_worked(link: &str, tried: &str, now: f64) {
 /// counted (which host, where it failed, `what` was fetched).
 /// ponytail: a loop in each caller, not a closure taking the try: an async closure over
 /// `&str` made the download future not `Send`, so no task could run it.
-async fn after_try<T>(api: Option<&Api>, link: &str, order: &[String], at: usize, tried: Result<T, Fail>) -> Result<Option<T>, Fail> {
+pub(super) async fn after_try<T>(api: Option<&Api>, link: &str, order: &[String], at: usize, tried: Result<T, Fail>) -> Result<Option<T>, Fail> {
     let fail = match tried {
         Ok(out) => {
             if order.len() > 1 {

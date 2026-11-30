@@ -11,6 +11,8 @@
 #[path = "update_fetch.rs"]
 pub mod fetch;
 pub mod network;
+#[path = "update_setup.rs"]
+pub mod setup;
 #[path = "update_sign.rs"]
 pub mod sign;
 #[path = "update_stage.rs"]
@@ -146,9 +148,21 @@ pub async fn check_auto_update_now(api: Arc<Api>, _args: Fields) -> Result<Value
 }
 
 /// `get_update_progress`: the Setup download's progress.
-/// ponytail: that download is the Python backend's, so nothing is ever in flight here.
 pub async fn get_update_progress(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
-    Ok(json!({"stage": "idle", "downloaded_bytes": 0, "total_bytes": 0, "error": null}))
+    Ok(setup::snapshot())
+}
+
+/// `apply_update`: download (or reuse) Setup, check it, start it silently, and close once
+/// the install is under way.
+pub async fn apply_update(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    let status = update_status(&api, &Value::Null).await;
+    let places = setup::places(&api).await;
+    Ok(setup::apply(Some(&api), Arc::new(setup::Real), &status, &places).await)
+}
+
+/// `cancel_update`.
+pub async fn cancel_update(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    Ok(setup::cancel())
 }
 
 /// `is_frozen_dev_exe`: the started program's name marks a dev build.
