@@ -13,8 +13,8 @@ def _rust(rust_store, method: str, *args):
     status, reply = rust_store.request(f"/__panel_api/{method}", {"args": list(args)})
     if status == 404:
         pytest.skip(f"{method} is not routed on the Rust backend yet")
-    assert status == 200, reply
-    return reply
+    assert status == 200 and reply.get("ok") is True, reply
+    return reply["result"]  # the panel's envelope; the method's own answer is compared
 
 
 def test_queue_file_pick_matches(rust_store, tmp_path):

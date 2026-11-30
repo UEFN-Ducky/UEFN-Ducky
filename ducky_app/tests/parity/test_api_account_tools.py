@@ -42,7 +42,7 @@ def window(rust_store, monkeypatch):
     from backend.tools.panel import panel_appearance
 
     def call(method: str, args: dict[str, Any] | None = None, timeout: float = 15.0) -> Any:
-        status, payload = rust_store.request(f"/__panel_api/{method}", {"args": [args or {}]})
+        status, payload = rust_store.request(f"/__panel_api/{method}", {"args": args or {}})
         if status != 200 or not isinstance(payload, dict) or not payload.get("ok", True):
             raise RuntimeError(str((payload or {}).get("error") if isinstance(payload, dict) else payload) or f"{method} failed")
         return payload.get("result", payload)
@@ -80,7 +80,14 @@ def test_a_custom_ducky_is_made_and_edited_the_same(rust_store) -> None:
         edited = body(python_call("ducky_profile_set", args) if side == "rust" else rust_call(rust_store, "ducky_profile_set", args))
         assert edited["ok"] is True and edited["profile"]["name"] == f"Renamed {side}"
     same(rust_store, "ducky_profile_list", {})
-    same(rust_store, "ducky_profile_duplicate", {"ducky_id": made["python"]["profile"]["id"]})
+    # Each side copies the other's ducky: one shared store would make the second copy "Copy 2".
+    copies = {
+        "rust": body(rust_call(rust_store, "ducky_profile_duplicate", {"ducky_id": made["python"]["profile"]["id"]})),
+        "python": body(python_call("ducky_profile_duplicate", {"ducky_id": made["rust"]["profile"]["id"]})),
+    }
+    assert copies["rust"]["profile"].pop("name") == "Renamed python Copy"
+    assert copies["python"]["profile"].pop("name") == "Renamed rust Copy"
+    assert copies["rust"] == copies["python"]
 
 
 # --------------------------------------------------------------------------- appearance
