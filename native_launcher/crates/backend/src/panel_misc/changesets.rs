@@ -5,8 +5,8 @@
 //! ponytail: the live runs are this backend's (`agent::turn::state::RUNS`). Route these
 //! methods here only once agent turns run here too: while turns run in Python, a list
 //! would close their open rows as orphans.
-//! ponytail: a closed orphan's chat is not healed (`chats.saves.heal_killed_coding_turn`
-//! is R7-G1's); the chat page still shows the turn as stopped.
+//! A closed orphan's chat is healed (`panel_chats::saves::heal_killed_coding_turn`): its
+//! page shows the turn as interrupted.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -134,12 +134,26 @@ pub async fn list_changesets(api: Arc<Api>, args: Fields) -> Result<Value, Strin
     project(&open)?;
     let groups = group_ids(&api, &text(&args, "group_id")).await;
     let live = live_run_ids();
-    blocking(move || {
+    let (closed, listed) = blocking(move || {
         // `_close_orphans`: a failed close never fails the list.
-        let _ = journal.close_orphan_runs(&open.root, &live);
-        journal.list_runs(&open.root, &conv_id, &groups, limit, Some(archived), true).map(Value::from)
+        let closed = journal.close_orphan_runs(&open.root, &live).unwrap_or_default();
+        Ok((closed, journal.list_runs(&open.root, &conv_id, &groups, limit, Some(archived), true)))
     })
-    .await
+    .await?;
+    heal(&api, &closed).await;
+    listed.map(Value::from)
+}
+
+/// `_close_orphans`' heal: each closed run's chat gets its interrupted row. Errors are
+/// ignored, as Python's.
+async fn heal(api: &Api, closed: &[Value]) {
+    if closed.is_empty() {
+        return;
+    }
+    let (Ok(chats), Ok(who)) = (api.repos.chats().await, api.repos.who().await) else { return };
+    for row in closed {
+        let _ = crate::panel_chats::saves::heal_killed_coding_turn(chats, &who, &pystr(&row["conv_id"]), &pystr(&row["run_id"])).await;
+    }
 }
 
 pub async fn get_changeset(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
