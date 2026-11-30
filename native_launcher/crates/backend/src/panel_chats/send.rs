@@ -276,7 +276,8 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
     if RUNS.is_running(conv_id) {
         return Ok(queue_person_send(conv_id, text, mode, attachments));
     }
-    let mut chosen = turn_model(if model.trim().is_empty() { &field(&doc, "model") } else { model });
+    let saved_model = field(&doc, "model");
+    let mut chosen = turn_model(if model.trim().is_empty() { &saved_model } else { model });
     let mut why = String::new();
     if chosen.is_empty() && agent_id(&field(&doc, "coding_agent")) == "ducky" {
         (chosen, why) = take_chat_model(api, &project_id, &mut doc).await?;
