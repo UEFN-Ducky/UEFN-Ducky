@@ -47,7 +47,7 @@ pub fn tools() -> HashMap<&'static str, Run> {
             HashMap::from([$((stringify!($name), (|args, who| Box::pin(async move { answer(&args, $name(&args, &who).await) })) as Run),)*])
         };
     }
-    table! {
+    let mut tools = table! {
         list_workflow_nodes,
         list_workflow_templates,
         list_workflows,
@@ -78,7 +78,31 @@ pub fn tools() -> HashMap<&'static str, Run> {
         edit_workflow_node_code,
         test_workflow_node,
         workflow_code_api,
-    }
+    };
+    // FastMCP checks `steps: list[dict]` before the tool runs: a step that isn't an object is a raised error.
+    tools.insert("tour_workflow", |args, who| {
+        Box::pin(async move {
+            match bad_step(&args["steps"]) {
+                Some(why) => crate::tools::core::error("tour_workflow", why),
+                None => answer(&args, tour_workflow(&args, &who).await),
+            }
+        })
+    });
+    tools
+}
+
+/// Pydantic's refusal of a `steps` entry that isn't a dict, or None.
+fn bad_step(steps: &Value) -> Option<String> {
+    let (at, step) = steps.as_array()?.iter().enumerate().find(|(_, s)| !s.is_object())?;
+    let kind = match step {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if n.is_f64() => "float",
+        Value::Number(_) => "int",
+        Value::String(_) => "str",
+        _ => "list",
+    };
+    Some(format!("1 validation error for tour_workflowArguments\nsteps.{at}\n  Input should be a valid dictionary [type=dict_type, input_value={step}, input_type={kind}]"))
 }
 
 // --------------------------------------------------------------------------- shared
@@ -665,7 +689,9 @@ async fn create_workflow_from_template(args: &Value, who: &Value) -> Answer {
     let call = json!({"template_id": arg_str(args, "template_id"), "owner": owner, "parent_path": folder, "name": arg_str(args, "name")});
     let out = templates::use_workflow_template(api.clone(), fields(&call)).await?;
     if out["ok"] != true {
-        return Ok(json!({"ok": false, "error": out["error"]}));
+        // The panel says it short; the agent is told where to look (`use_template`'s LookupError).
+        let error = if out["error"] == "template not found" { json!("template not found; list them with list_workflow_templates") } else { out["error"].clone() };
+        return Ok(json!({"ok": false, "error": error}));
     }
     if out["shape"] == "bundle" {
         let bundle: Fields = ["folder", "owner", "workflows", "outside"].iter().map(|k| (k.to_string(), out[*k].clone())).collect();
@@ -961,6 +987,8 @@ mod tests {
         ]);
         assert_eq!(tour_steps(&graph, &json!([{"node_ids": ["zz"]}])), Err("step 1: name node_ids or group_id from this workflow, or a target".into()));
         assert_eq!(tour_steps(&graph, &json!([1])), Err("each step must be an object".into()));
+        assert!(bad_step(&json!([{}, "x"])).is_some_and(|why| why.contains("steps.1\n") && why.ends_with("input_type=str]")));
+        assert_eq!(bad_step(&json!([{}])), None);
     }
 
     #[test]

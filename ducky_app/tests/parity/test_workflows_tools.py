@@ -46,6 +46,16 @@ def _body(result: dict[str, Any]) -> Any:
 def _same(rust: Any, name: str, args: dict[str, Any]) -> Any:
     ours, theirs = _rust(rust, name, args), _python(name, args)
     assert ours.get("isError") == theirs.get("isError"), (name, args, ours, theirs)
+    if theirs.get("isError"):  # a raised error is text, not JSON; pydantic's wording past the name is its own
+        said = [r["content"][0]["text"] for r in (ours, theirs)]
+        assert all(s.startswith(f"Error executing tool {name}:") for s in said), said
+        return said[0]
+    if name == "list_workflow_nodes":  # ponytail: the media nodes' backend dropdown moves with the media port (R6.2)
+        for result in (ours, theirs):
+            body = _body(result)
+            for node in body.get("nodes") or []:
+                node.pop("backends", None)
+            result["content"][0]["text"] = json.dumps(body)
     assert _body(ours) == _body(theirs), f"{name}{args}: rust {_body(ours)} != python {_body(theirs)}"
     return _body(ours)
 
@@ -164,7 +174,9 @@ def test_a_waited_run_of_value_nodes_is_alike(rust_store, account):
 def test_a_custom_code_edit_waits_for_review_unless_the_chat_allows_everything(rust_store, account):
     rust = rust_store
     _saved(rust)
-    edited = _body(_rust(rust, "edit_workflow_node_code", {"workflow_id": "wf-t", "node_id": "c", "edits": [{"old": "'hi'", "new": "'yo'"}]}))
+    # Declared, so the check passes and the review is what stops it.
+    edits = [{"old": "'hi'", "new": "'yo'"}, {"old": "export default", "new": "export const node = {};\nexport default"}]
+    edited = _body(_rust(rust, "edit_workflow_node_code", {"workflow_id": "wf-t", "node_id": "c", "edits": edits}))
     assert edited["ok"] is True and "workflow" not in edited
     code = _body(_rust(rust, "get_workflow_node_code", {"workflow_id": "wf-t", "node_id": "c"}))
     assert code["approved"] is False and "'yo'" in code["code"]

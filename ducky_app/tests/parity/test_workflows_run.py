@@ -33,7 +33,7 @@ def _data(a: str, pin_a: str, b: str, pin_b: str): return {"source": a, "target"
 
 
 _CODE = "export default async function run(input, ducky) {\n  ducky.log('half', input.n);\n  return { doubled: input.n * 2 };\n}\n"
-_LOOP = "export default async function run(input, ducky) {\n  while (true) {}\n}\n"
+_LOOP = "export const node = {};\nexport default async function run(input, ducky) {\n  while (true) {}\n}\n"
 
 
 def _code_node(nid: str, code: str, inputs: list[str], outputs: list[str]) -> dict[str, Any]:
@@ -108,7 +108,8 @@ def test_expressions_evaluate_alike(rust_store, source):
 
     scope = {"items": [1, "two", 3.5], "user": {"name": "Ö"}, "x": 1, "y": False}
     try:
-        theirs: Any = {"value": plain(evaluate(source, dict(scope)))}
+        value = evaluate(source, dict(scope))
+        theirs: Any = {"value": None if value != value else plain(value)}  # NaN: JSON carries it as null
     except ExprError as exc:
         theirs = {"error": str(exc)}
     status, reply = rust_store.request("/__rs/workflows/evaluate", {"value": source, "scope": scope})

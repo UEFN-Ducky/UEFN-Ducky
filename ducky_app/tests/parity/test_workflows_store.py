@@ -5,9 +5,12 @@ other with every node and wire. Tests taking ``account`` run signed out and sign
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import pytest
+
+from frontend.ui_web.call_pools import CACHE_TTL_S
 
 from .parity_harness import plain
 
@@ -182,6 +185,8 @@ def test_a_workflow_saved_by_one_opens_in_the_other(python, rust_store, account)
     made = _ok(rust, "save_workflow", {"name": "", "graph": {"nodes": [{"id": "c", "type": "start.chat"}]}})["workflow"]
     assert made["name"] == "Untitled"
     _both(python, rust, "get_workflow", made["id"])
+    # The app keeps a list read for a second (call_pools / api::shared); the harness's Python call skips it.
+    time.sleep(CACHE_TTL_S)
     _both(python, rust, "list_workflows")
 
 
@@ -277,9 +282,12 @@ def test_templates_save_use_and_delete_alike(python, rust_store, account):
     assert folder["shape"] == "bundle"
     _both(python, rust, "list_workflow_templates")
     tree = _ok(rust, "use_workflow_template", folder["id"], "local", "", "")
-    assert tree["shape"] == "bundle" and tree["folder"] == "Kept"
-    for refused in [("", ""), ("x", "", "", "{bad"), ("x", "", "", "", "builtin:1")]:
+    assert tree["shape"] == "bundle" and tree["folder"] == "Tests (2)"  # the folder's own name; "Kept" names the template
+    for refused in [("", ""), ("x", "", "", "", "builtin:1")]:
         _both(python, rust, "save_workflow_template", *refused)
+    # The JSON parser's own words follow the colon (serde vs json): both refuse alike up to there.
+    bad = [plain(b.call("save_workflow_template", "x", "", "", "{bad"))[1]["result"] for b in (python, rust)]
+    assert all(r["ok"] is False and r["error"].startswith("bad graph_json: ") for r in bad), bad
     _both(python, rust, "use_workflow_template", "nope")
     assert _ok(rust, "delete_workflow_template", row["id"]) == {"ok": True}
     _both(python, rust, "delete_workflow_template", row["id"])

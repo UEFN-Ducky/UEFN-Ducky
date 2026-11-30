@@ -4,6 +4,7 @@ answered alike by both backends. Tests taking ``account`` run signed out and sig
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
@@ -75,7 +76,14 @@ _CODE = [
 def test_code_checks_are_the_same(rust_store, code):
     from backend.automations.code_check import check
 
-    assert _probe(rust_store, "code_check", {"value": code}) == plain(check(code))
+    def engine_neutral(out: dict[str, Any]) -> dict[str, Any]:
+        # ponytail: QuickJS and V8 word and place syntax errors their own way; both must find one, on its line.
+        for p in out.get("problems") or []:
+            if re.match(r"\w*Error: ", p.get("message") or ""):
+                p.update(message="<engine error>", col=None)
+        return out
+
+    assert engine_neutral(_probe(rust_store, "code_check", {"value": code})) == engine_neutral(plain(check(code)))
 
 
 def test_wire_and_lock_rules_are_the_same(rust_store):
