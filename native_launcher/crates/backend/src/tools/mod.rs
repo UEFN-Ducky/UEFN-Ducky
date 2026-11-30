@@ -135,7 +135,6 @@ static TABLE: LazyLock<HashMap<&'static str, Run>> = LazyLock::new(table);
 
 /// The `uefn` plugin's tools ported here (`@plugin_mcp_tool("uefn")`): listed and gated as
 /// that plugin's tools, so in neither `tool_contract.json` nor [`table`].
-/// Register: `tools_uefn::table()` extends itself with these once lib.rs joins it.
 pub fn uefn_tools() -> HashMap<&'static str, Run> {
     let mut tools = verse::tools();
     tools.extend(tester::suite::tools());
@@ -168,13 +167,14 @@ pub fn runs_here(name: &str, args: &Value, _identity: &Value) -> bool {
     core::self_care::runs_here(name) && core::window::runs_here(name) && core::code::runs_here(name) && panel::ui::runs_here(name, args)
 }
 
-/// One call of a tool that runs here; `None` passes it through.
+/// One call of a tool that runs here (a contract tool, or one of the `uefn` plugin's
+/// [`uefn_tools`]); `None` passes it through.
 pub fn run(name: &str, args: &Value, identity: &Value) -> Option<Called> {
     let args = if args.is_object() { args.clone() } else { json!({}) };
     if !runs_here(name, &args, identity) {
         return None;
     }
-    TABLE.get(name).map(|run| run(args, identity.clone()))
+    TABLE.get(name).or_else(|| UEFN_TOOLS.get(name)).map(|run| run(args, identity.clone()))
 }
 
 /// The tools' panel methods: none, they are reached through MCP.
@@ -191,8 +191,7 @@ pub fn routes(_api: Arc<Api>) -> Router {
     let call = |Path(name): Path<String>, Json(body): Json<Value>| async move {
         let identity = body.get("identity").cloned().unwrap_or(json!({}));
         let args = if body["args"].is_object() { body["args"].clone() } else { json!({}) };
-        let called = run(&name, &args, &identity).or_else(|| UEFN_TOOLS.get(name.as_str()).map(|run| run(args, identity.clone())));
-        Json(match called {
+        Json(match run(&name, &args, &identity) {
             Some(called) => called.await,
             None => json!({"error": format!("{name} is not a Rust tool")}),
         })

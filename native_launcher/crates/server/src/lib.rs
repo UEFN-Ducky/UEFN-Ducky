@@ -51,6 +51,13 @@ pub const RUST_PATHS: &[&str] = &[
     "/__panel_api/load_messages",
     "/__panel_api/load_tool_result",
     "/__panel_api/load_tool_file_edits",
+    // Ports with no state of Python's (Wire 2): the workspace search, skill drafts, fonts.
+    "/__panel_api/search_workspace",
+    "/__panel_api/replace_workspace",
+    "/__panel_api/draft_skill_pack",
+    "/__panel_api/draft_subskill",
+    "/__panel_api/cache_font",
+    "/__fonts/",
 ];
 
 /// The app update's calls (R7.2j): the status, the background updater and the Setup

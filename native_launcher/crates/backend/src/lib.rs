@@ -84,6 +84,7 @@ pub fn router(data_dir: PathBuf) -> Router {
 fn routes(api: Arc<api::Api>) -> Router {
     let mut routes = Router::new()
         .route("/__rs/health", get(health))
+        .route("/__fonts/{slug}/{name}", get(font))
         .route("/__panel_api/{method}", post(api::router::call))
         .route("/__panel_event", post(api::router::publish))
         .with_state(Arc::clone(&api))
@@ -255,6 +256,15 @@ async fn panel_rpc_leg(headers: HeaderMap, uri: Uri) -> (StatusCode, Json<Value>
         return rpc_reply(StatusCode::BAD_REQUEST, json!({"error": "id required"}));
     }
     rpc_leg(&id, panel_rest::ui_rpc::wait(&id, RPC_LEG).await)
+}
+
+/// `GET /__fonts/<slug>/<file>`: a font Appearance cached (`panel_httpd`'s `_FONT_RE` route).
+async fn font(Path((slug, name)): Path<(String, String)>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(file) = api::app_info::fonts::font_file(&slug, &name) else { return StatusCode::NOT_FOUND.into_response() };
+    let Ok(data) = tokio::fs::read(&file).await else { return StatusCode::NOT_FOUND.into_response() };
+    let kind = if name.ends_with(".css") { "text/css" } else { "font/woff2" };
+    ([("content-type", kind), ("cache-control", "max-age=31536000, immutable")], data).into_response()
 }
 
 async fn health() -> Json<Value> {

@@ -3,6 +3,9 @@
 //!
 //! `Ducky-Backend migrate <ducky.db> [--to N]`: bring that database to this build's schema,
 //! print one JSON line and end.
+//!
+//! `Ducky-Backend --browser-relock <pid>`: once that process and its browser have exited,
+//! lock the saved browser logins again (`api::account::vault::start_watcher` starts it).
 
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
@@ -46,6 +49,11 @@ fn main() -> ExitCode {
     }
     if args.first().is_some_and(|a| a == "mcp") {
         return mcp_stdio();
+    }
+    if args.first().is_some_and(|a| a == "--browser-relock") {
+        let pid = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(0);
+        let code = backend::api::account::vault::relock_after(pid, std::time::Duration::from_secs(120));
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
     serve()
 }

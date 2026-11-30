@@ -75,6 +75,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
 }
 
 fn own_methods() -> HashMap<&'static str, Method> {
+    use app_info::{fonts, picker};
     macro_rules! table {
         ($($module:ident :: $name:ident => $reach:ident,)*) => {
             HashMap::from([$((stringify!($name), Method { run: |api, args| Box::pin($module::$name(api, args)), reach: Reach::$reach }),)*])
@@ -136,6 +137,9 @@ fn own_methods() -> HashMap<&'static str, Method> {
         update::apply_update => Anyone,
         update::cancel_update => Anyone,
         update::launch_uninstall => Anyone,
+        fonts::cache_font => Anyone,
+        // Python lets any caller queue it; the next picker answers with these files, so only this PC.
+        picker::queue_file_pick => ThisPc,
         account::duckyos_get_status => Anyone,
         account::duckyos_list_pcs => Anyone,
         account::duckyos_revoke_pc => Anyone,
