@@ -42,7 +42,11 @@ static R50K: LazyLock<Option<CoreBPE>> = LazyLock::new(|| tiktoken_rs::r50k_base
 fn encoding_for(model: &str, provider: &str) -> Option<&'static CoreBPE> {
     let (m, p) = (model.to_lowercase(), provider.to_lowercase());
     let openai = p == "openai" || m.contains("gpt") || m.starts_with("o1") || m.starts_with("o3");
-    let encoding = match openai.then(|| tokenizer::get_tokenizer(model)).flatten() {
+    // ponytail: the o200k models Python's tiktoken 0.13 knows and tiktoken-rs 0.7 doesn't;
+    // drop once tiktoken-rs lists them.
+    let newer = ["gpt-5-", "gpt-4.5-", "gpt-oss-"].iter().any(|p| model.starts_with(p)) || matches!(model, "gpt-5" | "o4-mini");
+    let known = if newer { Some(Tokenizer::O200kBase) } else { tokenizer::get_tokenizer(model) };
+    let encoding = match openai.then_some(known).flatten() {
         Some(Tokenizer::O200kBase) => &O200K,
         Some(Tokenizer::P50kBase | Tokenizer::P50kEdit) => &P50K,
         Some(Tokenizer::R50kBase | Tokenizer::Gpt2) => &R50K,
@@ -308,5 +312,12 @@ mod tests {
         assert!(breakdown_item("nope", 1, Extra::default()).is_none());
         assert_eq!((tool_server("mcp__uefn__ping"), tool_server("workspace_read"), tool_server("ping")), ("uefn", "workspace", "core"));
         assert_eq!(last_user_message(&[json!({"role": "user", "content": "hi"}), json!({"role": "user", "content": " "})]), "hi");
+    }
+
+    #[test]
+    fn newer_openai_models_count_with_o200k_like_tiktoken() {
+        let o200k = |m: &str| std::ptr::eq(encoding_for(m, "").unwrap(), O200K.as_ref().unwrap());
+        assert!(o200k("gpt-5") && o200k("gpt-5-mini") && o200k("o4-mini") && o200k("gpt-4o"));
+        assert!(!o200k("gpt-4") && !o200k("claude-x"));
     }
 }
