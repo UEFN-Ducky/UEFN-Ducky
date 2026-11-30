@@ -7,6 +7,8 @@ pub mod context_limit;
 pub mod file_range;
 pub mod live_runs;
 pub mod permissions;
+pub mod seat_queue;
+pub mod steer;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -64,6 +66,8 @@ pub async fn probe(api: &Api, function: &str, body: &Value) -> Value {
             }
         }
         "live_writer" => json!(live_runs::replay(&body["steps"])),
+        "steer" => json!(steer::replay(&body["steps"])),
+        "seat_queue" => json!(seat_queue::replay(&body["steps"], &body["fail"], n("pc_limit"))),
         "chat_permissions" => match permissions::probe(body).await {
             Ok(state) => state,
             Err(error) => return json!({"ok": false, "error": error}),
