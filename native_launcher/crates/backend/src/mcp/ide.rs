@@ -292,6 +292,35 @@ pub fn merge_codex_config(path: &Path, block: &Value) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// `person_hooked_up`: the person added Ducky to Codex themselves (Settings > Apply).
+pub fn person_hooked_up(path: &Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| split_marked(&text).1.is_some_and(|block| block.contains(OPT_IN)))
+}
+
+/// `remove_unasked_block`: the Ducky server older Ducky wrote into Codex unasked taken out
+/// (the marked block, and an unmarked `[mcp_servers.uefn]` that runs a UEFN-Ducky exe); the
+/// person's other settings stay. True when the file changed.
+pub fn remove_unasked_block(path: &Path) -> std::io::Result<bool> {
+    if person_hooked_up(path) {
+        return Ok(false);
+    }
+    let Ok(text) = std::fs::read_to_string(path) else { return Ok(false) };
+    let (mut outside, block) = split_marked(&text);
+    let command = uefn_table(&outside).and_then(|row| row.get("command").map(pystr)).unwrap_or_default();
+    if command.to_lowercase().contains("uefn-ducky") {
+        outside = strip_toml_tables(&outside, UEFN_TABLES);
+    }
+    if block.is_none() && outside == text {
+        return Ok(false);
+    }
+    let new = if outside.trim().is_empty() { String::new() } else { format!("{}\n", outside.trim()) };
+    if new == text {
+        return Ok(false);
+    }
+    std::fs::write(path, new)?;
+    Ok(true)
+}
+
 /// One TOML value of the forms a `[mcp_servers.uefn]` table holds: a basic string, a list
 /// of them, a number or a bool.
 /// ponytail: not a TOML parser; a hand-edited table in another form reads as missing.
@@ -491,6 +520,36 @@ pub fn apply(kind: &str, path: &Path, block: &Value) -> Result<(), String> {
     }
 }
 
+/// `apply_ide_bridge(kind, auto=True)`: one IDE re-pointed at `block`; true when its config
+/// changed. Codex is only refreshed when the person hooked it up (else an old unasked block
+/// is taken out); a config already up to date is never rewritten.
+fn auto_apply(kind: &str, path: &Path, block: &Value) -> Result<bool, String> {
+    match kind {
+        "codex" if !person_hooked_up(path) => remove_unasked_block(path).map_err(|e| e.to_string()),
+        "codex" if codex_block_matches(path, block).0 => Ok(false),
+        "codex" => merge_codex_config(path, block).map_err(|e| e.to_string()),
+        "opencode" if opencode_block_matches(path, block).0 => Ok(false),
+        "opencode" => merge_opencode_config(path, block),
+        _ => merge_uefn_into_config(path, block).map_err(|e| e.to_string()),
+    }
+}
+
+/// `apply_all_ide_bridges(auto=True)` over `kinds`: the kinds whose config changed. One bad
+/// IDE never stops the others.
+pub fn repoint(kinds: &[&str], block: &Value, antigravity: &str) -> Vec<String> {
+    kinds.iter().filter(|kind| auto_apply(kind, &path_for_ide(kind, antigravity), block).unwrap_or(false)).map(|kind| kind.to_string()).collect()
+}
+
+/// `ship_newest`'s IDE step: every host IDE's `uefn` entry pointed at this Ducky.
+/// ponytail: [`ALL_IDES`], not the Store gateways' `ide_hookups`; the skills beside each
+/// config are `ship_newest`'s own skill step.
+pub(crate) async fn repoint_ides(api: &Api) -> Vec<String> {
+    let settings = settings(api).await;
+    let block = server_block(&settings, &bridge_command());
+    let antigravity = antigravity(&settings);
+    tokio::task::spawn_blocking(move || repoint(ALL_IDES, &block, &antigravity)).await.unwrap_or_default()
+}
+
 /// `probe_stdio_mcp`: start the bridge, send `initialize`, expect its result.
 pub async fn probe_stdio(command: &str, args: &[String], timeout: Duration) -> (bool, String) {
     let line = format!("{command} {}", args.join(" "));
@@ -652,6 +711,23 @@ mod tests {
         assert_eq!(opencode_block_matches(&path, &block()), (true, "OK".into()));
         std::fs::write(&path, "{ // mine\n}").unwrap();
         assert!(merge_opencode_config(&path, &block()).unwrap_err().starts_with("Could not update"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn codex_is_left_alone_unless_hooked_up() {
+        let dir = temp("codex-auto");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "model = \"o3\"\n").unwrap();
+        assert!(!auto_apply("codex", &path, &block()).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "model = \"o3\"\n");
+        std::fs::write(&path, "model = \"o3\"\n\n[mcp_servers.uefn]\ncommand = \"C:/x/UEFN-Ducky.exe\"\n").unwrap();
+        assert!(auto_apply("codex", &path, &block()).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "model = \"o3\"\n");
+        merge_codex_config(&path, &block()).unwrap();
+        let mut other = block();
+        other["args"] = json!(["bridge", "--port", "4300"]);
+        assert!(auto_apply("codex", &path, &other).unwrap() && !auto_apply("codex", &path, &other).unwrap());
         let _ = std::fs::remove_dir_all(dir);
     }
 

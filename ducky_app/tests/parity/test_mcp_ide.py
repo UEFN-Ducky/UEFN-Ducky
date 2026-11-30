@@ -114,6 +114,52 @@ def test_statuses_say_what_python_says(rust, homes) -> None:
         assert check(path, _rust_block(kind, path)) == (True, "Up to date")
 
 
+AUTO = {**CONFIGS, "antigravity": Path(".gemini/antigravity/mcp_config.json")}
+del AUTO["opencode"]  # only when its Store gateway registers the hookup
+
+
+def test_ship_repoints_each_ide_and_leaves_an_unhooked_codex_alone(rust, homes, monkeypatch) -> None:
+    """``ship_newest``'s IDE step: Rust's ``ide::repoint_ides`` against Python's
+    ``apply_all_ide_bridges(auto=True)`` with the same bridge block."""
+    from frontend import ide_apply
+
+    rust_home, py_home = homes
+    for home in (rust_home, py_home):
+        (home / AUTO["antigravity"]).parent.mkdir(parents=True, exist_ok=True)
+    block: dict = {}
+    monkeypatch.setattr(ide_apply, "path_for_ide", lambda kind, _override="": py_home / AUTO[kind.value])
+    monkeypatch.setattr(ide_apply, "build_uefn_server_block", lambda _s: block)
+    monkeypatch.setattr(ide_apply, "sync_skill_for_ide", lambda _p: [])
+    monkeypatch.setattr(ide_apply, "_active_ide_kinds", lambda: ide_apply.ALL_IDES)
+
+    def ship() -> list[str]:
+        status, reply = rust.request("/__rs/mcp/repoint", {})
+        assert status == 200, reply
+        block.update(_rust_block("cursor", rust_home / AUTO["cursor"]))
+        ide_apply.apply_all_ide_bridges()
+        for kind, rel in AUTO.items():
+            assert (rust_home / rel).read_text(encoding="utf-8") == (py_home / rel).read_text(encoding="utf-8"), kind
+        return reply
+
+    def seed_codex(text: str) -> None:
+        for home in (rust_home, py_home):
+            (home / AUTO["codex"]).write_text(text, encoding="utf-8")
+
+    # The seeded Codex has a person's own `uefn` table and no Apply mark: never touched.
+    assert ship() == ["cursor", "claude", "antigravity"]
+    assert (rust_home / AUTO["codex"]).read_text(encoding="utf-8") == SEEDS["codex"]
+    assert json.loads((rust_home / AUTO["cursor"]).read_text(encoding="utf-8"))["mcpServers"]["other"] == {"command": "x"}
+    assert ship() == []  # all up to date: nothing rewritten
+    # A block older Ducky wrote unasked is taken out; the person's settings stay.
+    seed_codex('model = "o3"\n\n[mcp_servers.uefn]\ncommand = "C:/Apps/UEFN-Ducky.exe"\n')
+    assert ship() == ["codex"]
+    assert (rust_home / AUTO["codex"]).read_text(encoding="utf-8") == 'model = "o3"\n'
+    # Hooked up by the person and out of date: re-pointed.
+    seed_codex('# BEGIN UEFN-DUCKY\n# Added by Ducky Settings > Apply\n[mcp_servers.uefn]\ncommand = "old"\n# END UEFN-DUCKY\n')
+    assert ship() == ["codex"]
+    assert ship() == []
+
+
 def test_an_unknown_ide_is_refused(rust) -> None:
     status, reply = rust.call("apply_ide", "vim")
     assert reply["ok"] is False and "'vim' is not a valid IdeKind" in reply["error"]

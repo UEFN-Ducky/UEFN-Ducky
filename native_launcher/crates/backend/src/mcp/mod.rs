@@ -257,8 +257,12 @@ pub fn routes(api: Arc<Api>) -> Router {
         };
         Json(json!({"hints": hints, "out": out, "file": stdio::inventory_file(server, manifest).map(|(p, d)| json!([p.to_string_lossy(), d]))}))
     };
+    // `ship_newest`'s IDE step on the test's own homes (USERPROFILE / APPDATA).
+    let ides_api = Arc::clone(&api);
+    let repoint = move |Json(_body): Json<Value>| async move { Json(json!(ide::repoint_ides(&ides_api).await)) };
     server::router(api).merge(
         Router::new()
+            .route("/__rs/mcp/repoint", post(repoint))
             .route("/__rs/mcp/epic", post(epic_probe))
             .route("/__rs/mcp/stdio", post(stdio_server))
             .route("/__rs/mcp/servers", post(stored_servers))
