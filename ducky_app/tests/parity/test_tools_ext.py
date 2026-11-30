@@ -70,6 +70,10 @@ def both(monkeypatch, tmp_path, listener, rust_exe):
     # No island picked in either backend's settings: the stand-in's answer, no Lore step.
     ("delete_asset", {"asset_path": "/Game/Props/SM_Crate"}),
     ("delete_project_folder", {"directory": "/Isle/Characters/Foo", "pretty": True}),
+    # The stand-in names no island: each refuses before any Lore call.
+    ("revision_push", {"description": "  "}),
+    ("revision_push", {"description": "Level pass"}),
+    ("revision_pull", {"force": True}),
 ])
 def test_sends_and_answers_as_python(both, listener, name, args) -> None:
     _same(both, listener, name, args)
