@@ -284,6 +284,173 @@ pub fn refresh_inits(root: &Path, known: &[String]) -> Vec<String> {
     logs
 }
 
+const DEPLOY_STAMP: &str = ".deploy_stamp";
+/// Same (running, deployed) pair as the last reload sent: wait this long before another.
+const AUTO_RELOAD_RETRY_S: f64 = 10.0 * 60.0;
+static LAST_AUTO_RELOAD: std::sync::Mutex<Option<(String, String, f64)>> = std::sync::Mutex::new(None);
+
+fn mtime(path: &Path) -> Option<f64> {
+    let at = std::fs::metadata(path).ok()?.modified().ok()?;
+    Some(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64())
+}
+
+/// Every file under `root/rel`, relative to `root`; bytecode caches skipped like the copy did.
+fn walk(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(root.join(rel)) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == "__pycache__" {
+            continue;
+        }
+        let r = rel.join(&name);
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            walk(root, &r, out);
+        } else if !r.extension().is_some_and(|x| x == "pyc") {
+            out.push(r);
+        }
+    }
+}
+
+/// `_source_listener_dir`: `(tree, from the app's bundle)`. `UEFN_DUCKY_LISTENER_SRC` wins,
+/// then the app's `bundle/uefn_listener`, then the checkout's `ducky_app/uefn_listener`.
+fn listener_source() -> Option<(PathBuf, bool)> {
+    let has = |p: &Path| p.join("listener").is_dir();
+    if let Some(pin) = std::env::var("UEFN_DUCKY_LISTENER_SRC").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(pin);
+        if has(&p) {
+            return Some((p, false));
+        }
+        if p.file_name().is_some_and(|n| n == "listener") && p.is_dir() {
+            return p.parent().map(|q| (q.to_path_buf(), false));
+        }
+    }
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    let bundled = exe_dir.into_iter().flat_map(|d| [d.join("_internal").join("bundle").join("uefn_listener"), d.join("bundle").join("uefn_listener")]);
+    if let Some(p) = bundled.into_iter().find(|p| has(p)) {
+        return Some((p, true));
+    }
+    Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ducky_app/uefn_listener")).filter(|p| has(p)).map(|p| (p, false))
+}
+
+/// `_source_recency`: the newest `.py` in the tree; a bundled copy's is the exe's own mtime.
+fn source_recency(src: &Path, bundled: bool) -> f64 {
+    if bundled {
+        return std::env::current_exe().ok().and_then(|e| mtime(&e)).unwrap_or(0.0);
+    }
+    let mut files = Vec::new();
+    walk(src, Path::new(""), &mut files);
+    files.iter().filter(|r| r.extension().is_some_and(|x| x == "py")).filter_map(|r| mtime(&src.join(r))).fold(0.0, f64::max)
+}
+
+/// `listener_tree_stamp`: `"<py count>:<newest mtime>"` over `root/listener`, as the running
+/// listener reports it (`listener/source_stamp.py`).
+pub fn tree_stamp(root: &Path) -> String {
+    let mut files = Vec::new();
+    walk(root, Path::new("listener"), &mut files);
+    let times: Vec<f64> = files.iter().filter(|r| r.extension().is_some_and(|x| x == "py")).filter_map(|r| mtime(&root.join(r))).collect();
+    format!("{}:{:.0}", times.len(), times.iter().copied().fold(0.0, f64::max))
+}
+
+/// `_read_deploy_stamp`: `(version, recency)`; a missing or old-style stamp reads as no version.
+fn read_deploy_stamp(dest: &Path) -> (String, f64) {
+    let text = read_text(&dest.join(DEPLOY_STAMP)).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    match lines.as_slice() {
+        [version, recency, ..] => (version.to_string(), recency.parse().unwrap_or(0.0)),
+        _ => (String::new(), 0.0),
+    }
+}
+
+/// `sync_listener_to_appdata`, file by file: `dest` made to match the source, copying only
+/// files whose bytes differ (mtimes kept, as `copy2` keeps them), then Python's `.deploy_stamp`.
+/// Newest wins: an unpinned source older than this version's tree already there is skipped.
+/// True when anything was written.
+/// ponytail: in place, not staged and swapped; Store plugin overlays under `listener/plugins/<id>/`
+/// stay as they are (Python's overlay step rebuilds them).
+fn sync_listener(dest: &Path, version: &str) -> std::io::Result<bool> {
+    let Some((src, bundled)) = listener_source() else { return Ok(false) };
+    let pinned = std::env::var("UEFN_DUCKY_LISTENER_SRC").is_ok_and(|v| !v.trim().is_empty());
+    let recency = source_recency(&src, bundled);
+    let (stamp_version, dest_recency) = read_deploy_stamp(dest);
+    if !pinned && stamp_version == version && dest_recency > recency + 0.001 {
+        return Ok(false);
+    }
+    let mut wanted = Vec::new();
+    walk(&src, Path::new(""), &mut wanted);
+    let core: [PathBuf; 2] = [["listener", "__init__.py"].iter().collect(), ["listener", "config.py"].iter().collect()];
+    if !core.iter().all(|c| wanted.contains(c)) {
+        return Err(std::io::Error::other("Listener source copy is incomplete"));
+    }
+    let mut changed = false;
+    for rel in &wanted {
+        let (from, to) = (src.join(rel), dest.join(rel));
+        let bytes = std::fs::read(&from)?;
+        if std::fs::read(&to).is_ok_and(|have| have == bytes) {
+            continue;
+        }
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&to, &bytes)?;
+        std::fs::File::options().write(true).open(&to)?.set_modified(std::fs::metadata(&from)?.modified()?)?;
+        changed = true;
+    }
+    let mut have = Vec::new();
+    walk(dest, Path::new(""), &mut have);
+    let overlay = |r: &Path| r.starts_with(Path::new("listener").join("plugins")) && r.components().count() > 3;
+    for rel in have.iter().filter(|r| !wanted.contains(r) && r.as_os_str() != DEPLOY_STAMP && !overlay(r)) {
+        changed |= std::fs::remove_file(dest.join(rel)).is_ok();
+    }
+    let stamp = format!("{version}\n{recency:.3}\n");
+    if changed || read_text(&dest.join(DEPLOY_STAMP)).ok().as_deref() != Some(stamp.as_str()) {
+        write_text(&dest.join(DEPLOY_STAMP), &stamp)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// `_should_auto_reload`: the running listener is stale and this reload is not a repeat.
+fn should_auto_reload(running: &str, disk: &str, at: f64) -> bool {
+    if disk.is_empty() || running == disk {
+        return false;
+    }
+    let mut last = LAST_AUTO_RELOAD.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref().is_some_and(|(r, d, when)| r == running && d == disk && at - when < AUTO_RELOAD_RETRY_S) {
+        return false;
+    }
+    *last = Some((running.to_string(), disk.to_string(), at));
+    true
+}
+
+/// The listener that answers runs older code than AppData holds: `reload_listener` once.
+/// True when a reload was sent.
+async fn auto_reload(dest: &Path) -> bool {
+    let client = super::listener::listener();
+    if client.health(0.5).await.is_none() {
+        return false; // offline: nothing to refresh
+    }
+    let dir = dest.to_path_buf();
+    let disk = tokio::task::spawn_blocking(move || tree_stamp(&dir)).await.unwrap_or_default();
+    let Ok(pong) = client.send("", "ping", &json!({}), 4.0).await else { return false };
+    let running = pong["source_stamp"].as_str().unwrap_or_default().to_string();
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    if !should_auto_reload(&running, &disk, at) {
+        return false;
+    }
+    let _ = client.send("", "reload_listener", &json!({}), 6.0).await;
+    true
+}
+
+/// `ship_newest`'s listener step: the listener tree copied into AppData when its bytes changed,
+/// then a stale running listener reloaded. True when AppData changed.
+pub(crate) async fn ship_listener(_api: &Api) -> Result<bool, String> {
+    let dest = crate::app_data_dir().join("listener");
+    let (to, version) = (dest.clone(), crate::api::site::app_version().to_string());
+    let changed = tokio::task::spawn_blocking(move || sync_listener(&to, &version)).await.map_err(|e| e.to_string())?.map_err(|e| format!("listener sync failed: {e}"))?;
+    auto_reload(&dest).await;
+    Ok(changed)
+}
+
 /// UEFN's own Editor.ini (Epic MCP's settings live there).
 fn editor_ini() -> PathBuf {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
@@ -450,6 +617,14 @@ mod tests {
         assert!(read_text(&ini).unwrap().contains("bAutoStartServer=True") && !ensure_editor_auto_start(&ini));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(refused("init refresh failed for C:\\x: Access is denied. (os error 5)") && !refused("Installed init_unreal.py"));
+    }
+
+    #[test]
+    fn a_reload_is_sent_once_per_stale_pair() {
+        assert!(!should_auto_reload("3:9", "3:9", 0.0));
+        assert!(should_auto_reload("", "3:9", 1.0));
+        assert!(!should_auto_reload("", "3:9", 2.0));
+        assert!(should_auto_reload("", "3:9", 2.0 + AUTO_RELOAD_RETRY_S));
     }
 
     #[test]

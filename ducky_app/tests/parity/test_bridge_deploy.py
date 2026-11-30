@@ -11,7 +11,7 @@ import pytest
 
 from backend.mcp_plugins.epic import ensure_editor_auto_start as _real_auto_start  # the fixture stubs the module's
 
-from .test_bridge import _rust_backend
+from .test_bridge import FakeListener, _free_port, _rust_backend
 
 _TOOLSET = Path("Engine", "Plugins", "Experimental", "Toolsets", "EditorToolset", "Content", "Python")
 
@@ -162,3 +162,73 @@ def test_a_folder_project_and_a_missing_folder_are_refused(both, tmp_path) -> No
     assert not (folder / "Content").exists()
     gone = rust(tmp_path / "Gone")
     assert len(gone) == 1 and gone[0].startswith("Invalid project: Select your UEFN project folder")
+
+
+def _listener_tree(dest: Path) -> dict[str, tuple[bytes, float]]:
+    """Each file's bytes and mtime (the running listener's stamp is built from mtimes)."""
+    return {p.relative_to(dest).as_posix(): (p.read_bytes(), round(p.stat().st_mtime, 3))
+            for p in sorted(dest.rglob("*")) if p.is_file() and p.name != ".deploy_stamp"}
+
+
+def test_ship_listener_copies_changed_bytes_and_reloads_a_stale_listener(monkeypatch, tmp_path) -> None:
+    """``ship_newest``'s listener step: Rust's ``deploy::ship_listener`` against Python's
+    ``sync_listener_to_appdata``, both from one pinned source tree into their own AppData."""
+    import os
+
+    from frontend import deploy
+
+    src = tmp_path / "src"
+    (src / "listener" / "sub").mkdir(parents=True)
+    (src / "listener" / "__pycache__").mkdir()
+    (src / "listener" / "__init__.py").write_text("", encoding="utf-8")
+    (src / "listener" / "config.py").write_text("PORT = 4200\n", encoding="utf-8")
+    (src / "listener" / "sub" / "a.py").write_text("x = 'é'\n", encoding="utf-8")
+    (src / "listener" / "__pycache__" / "a.cpython-311.pyc").write_bytes(b"\0")
+    (src / "launch_listener.py").write_text("print('boot')\n", encoding="utf-8")
+    monkeypatch.setenv("UEFN_DUCKY_LISTENER_SRC", str(src))
+    monkeypatch.setenv("PORT", str(_free_port()))  # never the PC's real UEFN
+    fake = FakeListener()
+    backend = _rust_backend(monkeypatch, tmp_path / "rs-appdata")
+    rs_dest = tmp_path / "rs-appdata" / "UEFN-Ducky" / "listener"
+    py_dest = tmp_path / "py-appdata" / "listener"
+    monkeypatch.setattr(deploy, "appdata_listener_dir", lambda: py_dest)
+    monkeypatch.setattr(deploy, "refresh_inits", lambda *a, **k: [])
+    monkeypatch.setattr(deploy, "_overlay_plugin_listeners", lambda root: False)
+    monkeypatch.setattr(deploy, "_sweep_orphan_staging", lambda dest: 0)
+
+    def ship() -> bool:
+        status, reply = backend.request("/__rs/bridge/ship_listener", {"port": fake.port})
+        assert status == 200 and "error" not in reply, reply
+        assert deploy.sync_listener_to_appdata() == py_dest
+        return reply["changed"]
+
+    def reloads() -> int:
+        return sum(1 for c in fake.calls if c.get("command") == "reload_listener")
+
+    def same() -> None:
+        assert _listener_tree(rs_dest) == _listener_tree(py_dest)
+        rs_stamp = (rs_dest / ".deploy_stamp").read_text(encoding="utf-8").splitlines()
+        py_stamp = (py_dest / ".deploy_stamp").read_text(encoding="utf-8").splitlines()
+        assert rs_stamp[0] and rs_stamp[1:] == py_stamp[1:]  # line 0: each backend's own version
+        assert not any(rs_dest.rglob("*.pyc"))
+
+    try:
+        assert ship() is True
+        same()
+        assert reloads() == 1  # the stand-in reports no source_stamp: stale
+        # Nothing changed: nothing written, and no second reload for the same stale pair.
+        assert ship() is False
+        assert reloads() == 1
+        # A changed file is copied over and a leftover one goes; Python recopies the tree.
+        (src / "listener" / "sub" / "a.py").write_text("x = 2\n", encoding="utf-8")
+        later = os.path.getmtime(src / "listener" / "config.py") + 10
+        os.utime(src / "listener" / "sub" / "a.py", (later, later))
+        for dest in (rs_dest, py_dest):
+            (dest / "listener" / "stale.py").write_text("old\n", encoding="utf-8")
+        assert ship() is True
+        same()
+        assert not (rs_dest / "listener" / "stale.py").exists()
+        assert reloads() == 2  # a new tree on disk: one more reload
+    finally:
+        backend.close()
+        fake.close()

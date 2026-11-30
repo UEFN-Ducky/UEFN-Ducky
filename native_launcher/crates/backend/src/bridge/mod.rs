@@ -173,7 +173,22 @@ pub fn routes(api: Arc<Api>) -> Router {
             _ => Value::Null,
         })
     };
+    // `ship_newest`'s listener step against a stand-in listener's port.
+    let ship_api = Arc::clone(&api);
+    let ship = move |Json(body): Json<Value>| {
+        let api = Arc::clone(&ship_api);
+        async move {
+            if let Some(port) = body["port"].as_u64().and_then(|p| u16::try_from(p).ok()) {
+                listener::listener().set_port(port);
+            }
+            Json(match deploy::ship_listener(&api).await {
+                Ok(changed) => json!({"changed": changed}),
+                Err(e) => json!({"error": e}),
+            })
+        }
+    };
     Router::new()
+        .route("/__rs/bridge/ship_listener", post(ship))
         .route("/__rs/bridge/dynamic", post(dynamic))
         .route("/__rs/bridge/version", post(version))
         .route("/__rs/bridge/stuck", post(stuck))
