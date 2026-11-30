@@ -15,6 +15,8 @@
 mod disk;
 mod sweep;
 
+pub(crate) use disk::delete_project as delete_project_folders;
+
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;

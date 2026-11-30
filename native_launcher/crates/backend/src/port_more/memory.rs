@@ -21,6 +21,25 @@ fn s(value: &Value) -> String {
     if truthy(value) { pystr(value) } else { String::new() }
 }
 
+/// `set_memory_settings(patch)`: `save_agent_settings`'s clamps (its status ignored), then
+/// `get_memory_settings`.
+pub(super) async fn set_memory_settings(api: Arc<Api>, args: Fields) -> Out {
+    let patch = match args.get("patch").unwrap_or(&Value::Null) {
+        Value::Null => json!({}),
+        Value::Object(fields) => Value::Object(fields.clone()),
+        Value::String(text) if text.trim().is_empty() => json!({}),
+        Value::String(text) => match serde_json::from_str::<Value>(text.trim()) {
+            Ok(parsed @ Value::Object(_)) => parsed,
+            Ok(_) => return Err("memory settings patch must be a JSON object".into()),
+            Err(e) => return Err(e.to_string()),
+        },
+        _ => return Err("memory settings patch must be an object".into()),
+    };
+    let services = crate::workflows::services::method;
+    services(&api, "save_agent_settings", json!({"patch": patch})).await?;
+    services(&api, "get_memory_settings", json!({})).await
+}
+
 fn conv_id(args: &Fields) -> String {
     args.get("conv_id").map(s).unwrap_or_default().trim().to_string()
 }

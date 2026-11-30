@@ -60,9 +60,9 @@ fn put_back(moved: Vec<(PathBuf, PathBuf)>) {
     }
 }
 
-/// `(the chat's folder on its island, its folder in the one list)`.
-fn chat_moves(data_dir: &Path, home: &HashMap<String, String>, ids: &[String]) -> Vec<(PathBuf, PathBuf)> {
-    ids.iter().map(|id| (chat_folder(data_dir, &home[id], id), chat_folder(data_dir, ONE_LIST, id))).collect()
+/// `(the chat's folder on its island, its folder on `target`)`.
+fn chat_moves(data_dir: &Path, home: &HashMap<String, String>, ids: &[String], target: &str) -> Vec<(PathBuf, PathBuf)> {
+    ids.iter().map(|id| (chat_folder(data_dir, &home[id], id), chat_folder(data_dir, target, id))).collect()
 }
 
 /// `_folder_subtree`: these folders and every folder nested in them, parents first;
@@ -122,13 +122,88 @@ impl Sidebar<'_> {
         answer
     }
 
-    async fn merge(&self) -> Result<usize, String> {
+    async fn islands(&self) -> Result<Islands, String> {
         let mut islands = Islands { folders: Vec::new(), chats: Vec::new(), home: HashMap::new() };
         for (slug, rows) in self.chats.folders_list_all_projects(self.who.clone()).await.map_err(failed)? {
             islands.folders.push((slug, rows.iter().map(Folder::from).collect()));
         }
         islands.chats = self.chats.conv_list_all_projects(self.who.clone(), false).await.map_err(failed)?;
         islands.home = islands.chats.iter().map(|(slug, chat)| (pystr(&chat["id"]), slug.clone())).collect();
+        Ok(islands)
+    }
+
+    /// `move_chats_to_project`: duckies and folders (with everything nested in them, each
+    /// group's chat and every chat those started) onto `target`, into `dest` (a folder
+    /// there, or the top). Checked before any write; a failed write puts the chat folders back.
+    pub(super) async fn to_project(&self, chat_ids: &[String], folder_ids: &[String], target: &str, dest: &str) -> Result<(), String> {
+        if target.is_empty() {
+            return Err("target project is required".into());
+        }
+        if is_archive(dest) {
+            return Err("Cannot move into Archive".into());
+        }
+        let islands = self.islands().await?;
+        let mut moving: Vec<(String, Folder)> = Vec::new();
+        for id in folder_ids.iter().filter(|id| !id.is_empty() && !is_archive(id)) {
+            let Some((home, rows)) = islands.folders.iter().find(|(_, rows)| rows.iter().any(|folder| folder.id == *id)) else {
+                return Err(format!("Unknown folder: {id}"));
+            };
+            for folder in folder_subtree(rows, std::slice::from_ref(id)) {
+                if !moving.iter().any(|(_, seen)| seen.id == folder.id) {
+                    moving.push((home.clone(), folder));
+                }
+            }
+        }
+        let moving_ids: HashSet<String> = moving.iter().map(|(_, folder)| folder.id.clone()).collect();
+        if !dest.is_empty() && moving_ids.contains(dest) {
+            return Err("Cannot move a folder into itself".into());
+        }
+        let there: HashSet<&str> = islands.folders_of(target).iter().map(|folder| folder.id.as_str()).collect();
+        if !dest.is_empty() && !there.contains(dest) {
+            return Err(format!("Unknown folder: {dest}"));
+        }
+        if let Some((_, clash)) = moving.iter().find(|(_, folder)| there.contains(folder.id.as_str())) {
+            return Err(format!("Target already has folder: {}", clash.id));
+        }
+        let chat_ids: Vec<&String> = chat_ids.iter().filter(|id| !id.trim().is_empty()).collect();
+        if let Some(unknown) = chat_ids.iter().find(|id| !islands.home.contains_key(**id)) {
+            return Err(format!("Unknown conversation: {unknown}"));
+        }
+        let mut wanted: Vec<String> = moving.iter().filter(|(_, folder)| !folder.group_hub_id.is_empty()).map(|(_, folder)| folder.group_hub_id.clone()).collect();
+        wanted.extend(islands.chats.iter().filter(|(_, chat)| moving_ids.contains(&text(&chat["folder_id"]))).map(|(_, chat)| pystr(&chat["id"])));
+        wanted.extend(chat_ids.into_iter().cloned());
+        let mut chats: Vec<String> = Vec::new();
+        for id in wanted {
+            if !islands.home.contains_key(&id) || chats.contains(&id) {
+                continue;
+            }
+            chats.push(id.clone());
+            for child in self.descendants(&id).await? {
+                if islands.home.contains_key(&child) && !chats.contains(&child) {
+                    chats.push(child);
+                }
+            }
+        }
+        // Chats already on the target stay put; a folder already there is not moved again.
+        chats.retain(|id| islands.home[id] != target);
+        moving.retain(|(home, _)| home != target);
+        if chats.is_empty() && moving.is_empty() {
+            return Ok(());
+        }
+        for (_, folder) in moving.iter_mut().filter(|(_, folder)| !moving_ids.contains(&folder.parent_id)) {
+            folder.parent_id = dest.to_string();
+        }
+        let stored_folder = |id: &String| islands.chats.iter().find(|(_, chat)| pystr(&chat["id"]) == *id).map(|(_, chat)| text(&chat["folder_id"])).unwrap_or_default();
+        let rows: Vec<(String, String)> = chats.iter().map(|id| {
+            let folder = stored_folder(id);
+            (id.clone(), if moving_ids.contains(&folder) { folder } else { dest.to_string() })
+        }).collect();
+        let folders = moving.into_iter().map(|(home, folder)| (home, folder.id, folder.parent_id)).collect();
+        self.move_rows(chat_moves(self.api.repos.data_dir(), &islands.home, &chats, target), true, target, folders, rows).await
+    }
+
+    async fn merge(&self) -> Result<usize, String> {
+        let islands = self.islands().await?;
 
         let settings = load(self.api).await?;
         let open = settings.get("uefn_project_root");
@@ -231,19 +306,19 @@ impl Sidebar<'_> {
             (id.clone(), if moving_ids.contains(&folder) { folder } else { String::new() })
         }).collect();
         let folders = moving.into_iter().map(|folder| (slug.to_string(), folder.id, folder.parent_id)).collect();
-        self.move_rows(chat_moves(self.api.repos.data_dir(), &islands.home, &chats), true, folders, rows).await
+        self.move_rows(chat_moves(self.api.repos.data_dir(), &islands.home, &chats, ONE_LIST), true, ONE_LIST, folders, rows).await
     }
 
     /// `_move_archived_to_one_list`: archived duckies go to the list's Archive, their
     /// folders too (one already there stays as it is).
     async fn move_archived_in(&self, islands: &Islands, ids: &[String]) -> Result<(), String> {
         let rows = ids.iter().map(|id| (id.clone(), ARCHIVE.to_string())).collect();
-        self.move_rows(chat_moves(self.api.repos.data_dir(), &islands.home, ids), false, Vec::new(), rows).await
+        self.move_rows(chat_moves(self.api.repos.data_dir(), &islands.home, ids, ONE_LIST), false, ONE_LIST, Vec::new(), rows).await
     }
 
     /// The chat folders first, then the rows in one transaction; a failure puts the
     /// folders back.
-    async fn move_rows(&self, disk: Vec<(PathBuf, PathBuf)>, must_be_free: bool, folders: Vec<(String, String, String)>, chats: Vec<(String, String)>) -> Result<(), String> {
+    async fn move_rows(&self, disk: Vec<(PathBuf, PathBuf)>, must_be_free: bool, target: &str, folders: Vec<(String, String, String)>, chats: Vec<(String, String)>) -> Result<(), String> {
         let moved = match tokio::task::spawn_blocking(move || move_folders(disk, must_be_free)).await.map_err(|e| e.to_string())? {
             Ok(moved) => moved,
             Err((error, moved)) => {
@@ -251,7 +326,7 @@ impl Sidebar<'_> {
                 return Err(error);
             }
         };
-        let stored = self.chats.move_to_project(self.who.id.clone(), ONE_LIST.into(), folders, chats).await.map_err(failed);
+        let stored = self.chats.move_to_project(self.who.id.clone(), target.into(), folders, chats).await.map_err(failed);
         if stored.is_err() {
             let _ = tokio::task::spawn_blocking(move || put_back(moved)).await;
         }

@@ -84,6 +84,9 @@ pub fn methods() -> HashMap<&'static str, Method> {
         tester::tester_results => "tester_results",
         tester::tester_create_chat => "tester_create_chat",
         projects::set_project_root => "set_project_root",
+        projects::delete_recent_project => "delete_recent_project",
+        memory::set_memory_settings => "set_memory_settings",
+        crate::api::chats::move_chats_to_project => "move_chats_to_project",
     }
 }
 

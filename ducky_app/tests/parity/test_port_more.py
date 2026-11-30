@@ -272,3 +272,22 @@ def test_tester_while_the_uefn_plugin_is_off(rust_store, python, method, args) -
 
 def test_set_project_root_clears(rust_store, python) -> None:
     check_same(python, rust_store, "set_project_root", "")
+
+
+def test_delete_recent_project_needs_a_path(rust_store, python) -> None:
+    check_same(python, rust_store, "delete_recent_project", "")
+
+
+def test_set_memory_settings_needs_an_object(rust_store, python) -> None:
+    check_same(python, rust_store, "set_memory_settings", "[1]")
+
+
+@pytest.mark.parametrize("args", [
+    ([], [], "", ""),
+    (["no-such-chat"], [], "some_project", ""),
+    ([], ["no-such-folder"], "some_project", ""),
+    ([], [], "some_project", "no-such-folder"),
+    ([], [], "some_project", ""),
+])
+def test_move_chats_to_project_checks_first(rust_store, python, args) -> None:
+    check_same(python, rust_store, "move_chats_to_project", *args)

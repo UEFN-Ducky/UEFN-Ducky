@@ -587,6 +587,17 @@ pub async fn set_muted(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     Ok(json!({"ok": true, "id": chat["id"], "muted": chat["muted"], "is_group": chat["is_group"]}))
 }
 
+/// `move_chats_to_project(conv_ids, folder_ids, target_slug, folder_id)`: duckies and
+/// group folders onto another project; every open window reloads its list.
+pub async fn move_chats_to_project(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let list = |name: &str| args.get(name).and_then(Value::as_array).into_iter().flatten().map(pystr).collect::<Vec<String>>();
+    let arg = |name: &str| text(args.get(name).unwrap_or(&Value::Null));
+    let sidebar = sidebar(&api).await?;
+    sidebar.to_project(&list("conv_ids"), &list("folder_ids"), arg("target_slug").trim(), arg("folder_id").trim()).await?;
+    api.publish(vec![moves::removed(&[], &[])]);
+    Ok(Value::Null)
+}
+
 /// `{ok, chats: [{id, title, updated, chats, group}]}`: what was made on this PC signed
 /// out, for the account signed in now. Never an error: the sidebar section just isn't there.
 pub async fn list_local_chats(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
