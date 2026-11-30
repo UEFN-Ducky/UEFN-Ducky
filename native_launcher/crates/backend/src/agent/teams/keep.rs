@@ -84,7 +84,17 @@ pub async fn kept_plans(api: &Api, chats: &[Value], now: f64) -> Vec<Value> {
         return live;
     }
     let leaders = team_leaders(chats);
-    live.into_iter().filter(|p| leaders.contains(&s(&p["chat_id"]))).collect()
+    let mut kept: Vec<Value> = live.into_iter().filter(|p| leaders.contains(&s(&p["chat_id"]))).collect();
+    // `_spec(plan)`: the rows carry no description; the member's spec is the stored plan's.
+    for p in &mut kept {
+        // The stored doc, not `load_plan`: a load can save, and a save keeps its members again.
+        if let Ok(Some(doc)) = crate::agent::plans::store::stored_plan(api, &s(&p["chat_id"])).await {
+            for key in ["overview", "body_markdown"] {
+                p[key] = doc.get(key).cloned().unwrap_or(Value::Null);
+            }
+        }
+    }
+    kept
 }
 
 /// The keeper's world, read before a dispatch; `log` is what the dispatch did, in the

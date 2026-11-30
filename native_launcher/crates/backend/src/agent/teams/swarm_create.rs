@@ -1312,6 +1312,21 @@ async fn from_goal(args: &Value, who: &Value) -> Out {
 
 /// `ducky_swarm_create`: a goal with its jobs, or `from_plan=true`.
 pub(super) async fn swarm_create(args: &Value, who: &Value) -> Out {
+    // FastMCP checks `jobs: list[dict]` before the tool runs.
+    if let Some((at, job)) = args["jobs"].as_array().and_then(|jobs| jobs.iter().enumerate().find(|(_, j)| !j.is_object())) {
+        let kind = match job {
+            Value::Null => "NoneType",
+            Value::Bool(_) => "bool",
+            Value::Number(n) if n.is_f64() => "float",
+            Value::Number(_) => "int",
+            Value::String(_) => "str",
+            _ => "list",
+        };
+        return Err(format!(
+            "1 validation error for ducky_swarm_createArguments\njobs.{at}\n  Input should be a valid dictionary [type=dict_type, input_value={}, input_type={kind}]\n    For further information visit https://errors.pydantic.dev/2.13/v/dict_type",
+            crate::store::pyjson::repr(job)
+        ));
+    }
     let from = arg_bool(args, "from_plan");
     let full = arg_bool(args, "full_reply") || (from && truthy(&args["detail"]));
     let out = if from { from_plan(args, who).await? } else { from_goal(args, who).await? };

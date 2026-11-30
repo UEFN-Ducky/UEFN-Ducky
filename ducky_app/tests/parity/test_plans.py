@@ -75,7 +75,7 @@ _EDITS = [
     ("delete_plan", "other", ""),
 ]
 
-_STAMPS = ("updated_at", "nudged_at", "created_at", "lane_set_at", "enqueued_at")
+_STAMPS = ("updated_at", "nudged_at", "created_at", "lane_set_at", "set_at", "enqueued_at")
 _RANDOM_ID = re.compile(r'"[0-9a-f]{10}(?:[0-9a-f]{2})?"')
 
 
@@ -172,8 +172,12 @@ def test_a_finished_section_tells_its_lead_and_hands_over_the_same(seeded, pytho
     from backend.agent.coding_agents import plans
     from frontend.settings import PanelSettings
 
+    from frontend.ui_web.agent_turns import push
+
     monkeypatch.setattr(broker, "_kick_delivery", lambda conv_id: None)
     monkeypatch.setattr(broker, "_show_in_group_chat", lambda *a: None)
+    # Python's report goes to the window's broker; Rust is the window.
+    monkeypatch.setattr(push, "get_panel_push", lambda: (lambda *a, **k: None))
     island = tmp_path / "isle"
     (island / ".ducky" / "swarms" / "x").mkdir(parents=True)
     (island / ".ducky" / "swarms" / "x" / "swarm.json").write_text(json.dumps({"plan_id": "p1", "waiting": [], "handovers": [

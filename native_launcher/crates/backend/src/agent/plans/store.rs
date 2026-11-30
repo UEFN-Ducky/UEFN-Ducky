@@ -182,6 +182,11 @@ pub async fn cap_notes(api: &Api, doc: &Doc, node_id: &str, text: &str, root: &s
 
 // --------------------------------------------------------------------------- chat plans
 
+/// The chat's stored plan as it is: never healed or saved, for readers a save runs.
+pub async fn stored_plan(api: &Api, chat_id: &str) -> Res<Option<Value>> {
+    Ok(repo::plan_get(db(api).await?, ONE_LIST_PROJECT.into(), safe_id(chat_id, "")).await.map_err(failed)?.filter(Value::is_object))
+}
+
 /// `load_plan`: the chat's plan, a mangled one healed and saved again.
 pub async fn load_plan(api: &Api, chat_id: &str, root: &str) -> Res<Option<Doc>> {
     let key = safe_id(chat_id, "");
@@ -252,6 +257,8 @@ pub async fn save_plan(api: &Api, plan: Doc, root: &str, caller: &Caller) -> Res
     team_reports.drain(..skip);
     plan.insert("team_reports".into(), Value::Array(team_reports));
     repo::plan_put(db(api).await?, ONE_LIST_PROJECT.into(), key.clone(), "project".into(), Value::Object(plan.clone())).await.map_err(failed)?;
+    // The save answers with this plan: Python's hooks change it after its save returned.
+    let saved = plan.clone();
     let next = super::after::after_save(api, &previous, &Value::Object(plan.clone()), &reports, caller).await;
     if !next.points.is_empty() || !next.assign.is_empty() {
         // Python adds each point with `plans.add_node` and assigns each seat with
@@ -261,14 +268,20 @@ pub async fn save_plan(api: &Api, plan: Doc, root: &str, caller: &Caller) -> Res
             for (node_id, conv_id) in &next.assign {
                 assign(nodes, node_id, conv_id, now);
             }
-            nodes.extend(next.points.iter().filter_map(|(content, body)| super::after::lead_point(content, body)));
         }
+        for point in next.points.iter().filter_map(|(content, body)| super::after::lead_point(content, body)) {
+            let _ = super::rules::add_node(&mut plan, point, "", None, None, &Actor::default(), now);
+        }
+        // Each of those is a save of its own: the todos and the rolled-up statuses follow.
+        plan = normalize_doc(&Value::Object(plan), "project");
+        tree::roll_status(&mut plan);
         plan.insert("updated_at".into(), json!(crate::store::now()));
         repo::plan_put(db(api).await?, ONE_LIST_PROJECT.into(), key, "project".into(), Value::Object(plan.clone())).await.map_err(failed)?;
+        push_plan_updated(api, &plan);
     }
     tell_owners(api, &previous, &Value::Object(plan.clone())).await;
     crate::agent::teams::keep::keep_members(api, &Value::Object(plan.clone())).await;
-    Ok(plan)
+    Ok(saved)
 }
 
 /// A started seat's sub plan: its assignee, and the nudge a re-assignment stamps.

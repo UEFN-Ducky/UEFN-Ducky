@@ -1115,7 +1115,14 @@ async fn seat_lane(api: &Api, env: &crate::files::lanes::Env, conv: &Value) -> V
 /// and what is still uncommitted in its lanes.
 async fn finish_card(api: &Api, plan: &Value) -> Out {
     use crate::files::lane_git::{lane_commits, lane_dirty_files};
-    let env = super::env(api).await?;
+    let mut env = super::env(api).await?;
+    // `tick_gate._bases`: relative lane globs mean the open project itself, not an island's
+    // first workspace folder (its Content).
+    let open = project_root(api).await.replace('\\', "/").trim_end_matches('/').to_string();
+    if let Some(at) = env.roots.iter().position(|r| !open.is_empty() && r.eq_ignore_ascii_case(&open)) {
+        let root = env.roots.remove(at);
+        env.roots.insert(0, root);
+    }
     let since = plan["created_at"].as_f64().unwrap_or(0.0);
     let mut seats = Vec::new();
     let (mut commits, mut dirty) = (0, 0);

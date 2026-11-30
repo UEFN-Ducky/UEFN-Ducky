@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from typing import Any
 
 import pytest
@@ -94,6 +95,9 @@ _CALLS = [
     ("ducky_swarm_create", {"goal": "Ship", "jobs": [{"name": " "}, "x"]}),
 ]
 
+_TIMES = ("ts", "updated", "created", "observed_at", "lane_set_at", "set_at")
+# Python answers these from the window's broker and run list; Rust is the window.
+_WINDOW_CALLS = ("ducky_group_members", "ducky_agent_inbox")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}")
 
 
@@ -138,7 +142,7 @@ def _rust(rust: Any, name: str, args: dict) -> dict:
 def _stable(value: Any) -> Any:
     """New ids and times differ between the two runs; agent rows in id order."""
     if isinstance(value, dict):
-        out = {k: ("<t>" if k in ("ts", "updated", "created") else _stable(v)) for k, v in value.items()}
+        out = {k: ("<t>" if k in _TIMES else _stable(v)) for k, v in value.items()}
         if isinstance(out.get("agents"), list):
             out["agents"] = sorted(out["agents"], key=lambda row: str(row.get("id")))
         return out
@@ -158,10 +162,13 @@ def _shown(result: dict) -> Any:
 
 
 @pytest.mark.parametrize("call", _CALLS, ids=[f"{i}-{c[0]}" for i, c in enumerate(_CALLS)])
-def test_each_team_tool_answers_the_same(team, rust_store, call) -> None:
+def test_each_team_tool_answers_the_same(team, rust_store, call, monkeypatch) -> None:
     from backend.agent import a2a_broker as broker
+    from frontend.ui_web.agent_turns import push
 
     name, args = call
+    if name in _WINDOW_CALLS:
+        monkeypatch.setattr(push, "get_panel_push", lambda: (lambda *a, **k: None))
     seen = []
     for run in (lambda: python_call(name, dict(args)), lambda: _rust(rust_store, name, dict(args))):
         for state in ("_inbox", "_ring", "_threads", "_sent_log", "_closed_unanswered", "_held", "_reports"):
@@ -186,9 +193,15 @@ def test_a_ducky_is_invited_by_its_unique_name(team, rust_store) -> None:
     assert "No ducky named" not in json.dumps(ours), ours
 
 
-def test_the_finish_card_counts_a_seats_commits_and_open_files(team, rust_store, tmp_path) -> None:
+def test_the_finish_card_counts_a_seats_commits_and_open_files(team, rust_store, tmp_path, monkeypatch) -> None:
     """m1's lane in a temp git island: one commit since the plan began, one uncommitted file."""
+    from backend.workspace import lanes as lane_engine
+    from frontend.ui_web.lanes import RosterLaneProvider
+
     island = tmp_path / "isle"
+    # The window's lane reader and project list, as the app installs them.
+    monkeypatch.setattr(lane_engine, "_roots_source", lambda: [str(island)])
+    monkeypatch.setattr(lane_engine, "_providers", [RosterLaneProvider()])
     git = ["git", "-C", str(island), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
     subprocess.run([*git, "init", "-q"], check=True)
     (island / "Content" / "A").mkdir(parents=True)
@@ -197,12 +210,16 @@ def test_the_finish_card_counts_a_seats_commits_and_open_files(team, rust_store,
     subprocess.run([*git, "add", "-A"], check=True)
     subprocess.run([*git, "commit", "-q", "-m", "first"], check=True)
     (island / "Content" / "A" / "b.txt").write_text("open\n")
+    # The plan began an hour ago: git can't read a tiny `--since=@100` as a time.
+    began = {**json.loads(json.dumps(_PLAN)), "created_at": time.time() - 3600}
     seen = []
     for run in (lambda: python_call("ducky_finish_team", {"chat_id": "lead"}), lambda: _rust(rust_store, "ducky_finish_team", {"chat_id": "lead"})):
         team()
+        repo.plan_put(_LIST, "lead", "project", json.loads(json.dumps(began)))
         laned = [{**m, "write_allowed": ["Content/A/**"]} if m["member_conv_id"] == "m1" else m for m in _ROSTER]
         hub = next(c for c in _CHATS if c["id"] == "hub")
         chats.conv_save(_LIST, {**json.loads(json.dumps(hub)), "group_members": laned}, messages=None)
+        lane_engine.invalidate_lane_cache()
         seen.append(plain(_shown(run())))
     theirs, ours = seen
     assert ours == theirs, f"rust {ours} != python {theirs}"
@@ -263,7 +280,7 @@ def test_a_members_question_card_names_its_hubs_while_its_group_turn_runs(rust_s
             "conv_id": member, "payload": {"questions": [{"id": "q"}], "conv_id": member}})
         assert status == 200 and ours == theirs, f"rust {ours} != python {theirs}"
     status, ours = rust_store.request("/__rs/agent/teams/hub", {"conv_id": "m1", "payload": {"conv_id": "m1"}})
-    assert ours == python_card("m1") == {"conv_id": "m1"}, "a member in no group turn adds nothing"
+    assert go.lookup_member_hub("m1") is None and ours == {"conv_id": "m1"}, "a member in no group turn adds nothing"
 
 
 def test_the_refusals_are_pythons_words(team, rust_store) -> None:

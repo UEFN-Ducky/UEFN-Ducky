@@ -27,11 +27,19 @@ def _chat(conv_id: str, **fields: Any) -> dict:
 
 
 @pytest.fixture
-def team(rust_store, python, account, monkeypatch):
-    """A group (lead, m1, m2) with lanes, under fresh ids; Python's broker starts empty
-    and wakes nobody."""
+def team(rust_store, python, account, monkeypatch, tmp_path):
+    """A group (lead, m1, m2) with lanes, under fresh ids, on a temp island (never the
+    person's open project); Python's broker starts empty and wakes nobody."""
     from backend.agent import a2a_broker as broker
+    from frontend.settings import PanelSettings
     from frontend.ui_web.chats import store
+
+    island = tmp_path / "isle"
+    island.mkdir()
+    monkeypatch.setenv("UEFN_DUCKY_PROJECT_ROOT", str(island))
+    settings = PanelSettings.load()
+    settings.uefn_project_root = str(island)
+    settings.save()
 
     for name in ("_inbox", "_ring", "_threads", "_sent_log", "_closed_unanswered", "_held", "_reports"):
         getattr(broker, name).clear()
@@ -141,6 +149,7 @@ def test_agent_mail_gets_the_same_answers(team, python, rust_store) -> None:
         call("agent_broker_call", "open_threads_for_receiver", [b])
         call("agent_broker_call", "nope", [])
         # When each was sent differs by nature.
+        rows = json.loads(json.dumps(rows).replace(f"-{p}", "-BACKEND"))  # each backend's own senders
         seen[p] = [[{k: v for k, v in r.items() if k not in ("enqueued_at", "created_at")} for r in row["value"]] if isinstance(row.get("value"), list) else row for row in rows]
     assert seen["rust"] == seen["python"]
 
