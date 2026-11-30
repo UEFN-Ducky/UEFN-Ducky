@@ -407,8 +407,6 @@ pub fn send_key(vk: u16, down: bool) {
 
 /// `_vk_for_key`: a named key, F1..F24, or one character through the keyboard layout.
 /// One key down or up by its scan code (games read scan codes, not virtual keys).
-// ponytail: `tools_ext::fortnite_client` still has its own copy; it drops it for this.
-#[allow(dead_code)]
 pub fn send_key_scancode(vk: u8, up: bool) -> Result<(), String> {
     const KEYEVENTF_SCANCODE: u32 = 8;
     // SAFETY: a plain query.
