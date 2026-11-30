@@ -92,6 +92,16 @@ def both(monkeypatch, tmp_path, listener, rust_exe):
     ("set_currency_config_entries", {"actor_path": "Wallet", "count": 3}),
     ("resize_verse_array", {"actor_path": "Wallet", "array_field": "Rows", "count": 4}),
     ("patch_verse_array_entry", {"actor_path": "Wallet", "array_field": "Rows", "index": 1, "properties": {"CurrencyName": "Gold"}}),
+    ("add_verse_field", {"widget_path": "/Isle/UI/UW_Hud", "field_name": "Score", "field_type": "int"}),
+    ("add_verse_field", {"widget_path": "/Isle/UI/UW_Hud", "field_name": "Clicked", "field_type": "event", "event_parameters": ["int"], "mutable": False}),
+    ("edit_verse_field", {"widget_path": "/Isle/UI/UW_Hud", "field_name": "Score"}),
+    ("edit_verse_field", {"widget_path": "/Isle/UI/UW_Hud", "field_name": "Score", "default_value": "", "mutable": True, "event_parameters": [], "new_name": "Points"}),
+    ("instantiate_prefab", {"prefab_path": "/Isle/Prefabs/EP_Sun"}),
+    ("instantiate_prefab", {"prefab_path": "/Isle/Prefabs/EP_Sun", "name": "Sun", "translation": [100, 0, 50]}),
+    ("instantiate_prefab", {"prefab_path": "/Isle/Prefabs/EP_Sun", "translation": {"X": 1, "Y": 2, "Z": 3}}),
+    ("instantiate_prefab", {"prefab_path": "/Isle/Prefabs/EP_Sun", "translation": {"a": 1}}),
+    # The stand-in returns no path: both answer the failed capture, no file is waited for.
+    ("take_high_res_screenshot", {}),
 ])
 def test_sends_and_answers_as_python(both, listener, name, args) -> None:
     _same(both, listener, name, args)

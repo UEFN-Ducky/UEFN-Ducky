@@ -5,7 +5,10 @@
 //! ([`crate::tools_uefn::spec::send`]).
 
 pub mod assets;
+pub mod editor;
 pub mod level;
+pub mod scene;
+pub mod umg;
 pub mod verse_fields;
 pub mod verse_stats;
 
@@ -26,6 +29,9 @@ pub fn table() -> HashMap<&'static str, Run> {
     table.extend(assets::tools());
     table.extend(level::tools());
     table.extend(verse_fields::tools());
+    table.extend(umg::tools());
+    table.extend(scene::tools());
+    table.extend(editor::tools());
     table
 }
 
