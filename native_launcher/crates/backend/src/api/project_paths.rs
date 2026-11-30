@@ -262,7 +262,7 @@ fn clean(value: &Value) -> String {
 
 /// `island_mount_name`: the name UEFN mounts the island's content under (its root
 /// plugin), else its first `.uplugin`, else the folder's name.
-fn island_mount_name(root: &Path) -> String {
+pub(crate) fn island_mount_name(root: &Path) -> String {
     let base = project_root_path(&text(root)).unwrap_or_else(|_| root.to_path_buf());
     let project = named(&base, ".uefnproject").first().and_then(|file| std::fs::read(file).ok());
     // utf-8-sig: the file may start with a byte order mark.

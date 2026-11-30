@@ -5,9 +5,9 @@
 //!
 //! ponytail: the rest of the area (binding, switching, offers, the team copies) is the
 //! Ducky Account engine, a Store plugin backend that stays in the sidecar.
-//! `project_id_for` is [`project_id_from`] with the island's mount name passed in:
-//! `api::project_paths::island_mount_name` is private there, a `pub(crate)` on it lets a
-//! caller here read it. `current_project_root` stays with the settings reader's callers.
+//! [`project_id_for`] is [`project_id_from`] with the island's mount name read by
+//! `api::project_paths::island_mount_name`. `current_project_root` stays with the settings
+//! reader's callers.
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -271,6 +271,11 @@ fn key(path: &str) -> String {
         _ => path.to_string(),
     };
     normcase(&abs_path(Path::new(&plain)).to_string_lossy())
+}
+
+/// `project_id_for(project_root)`: the id an island's folder copies are kept under.
+pub fn project_id_for(project_root: &str) -> String {
+    project_id_from(&crate::api::project_paths::island_mount_name(Path::new(project_root)), project_root)
 }
 
 /// `project_id_for(project_root)` with the island's content mount name (`mount`, "" when
