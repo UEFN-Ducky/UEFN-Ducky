@@ -76,4 +76,5 @@ def test_offline_the_last_good_copy_is_served(store_copy, rust_store, python) ->
     assert ours["stale"] is True and ours["stale_error"]
     for answer in (theirs, ours):
         answer.pop("stale_error")  # each backend words its network error its own way
+        answer.pop("etag")  # a hash of the reply, that wording included
     assert ours == theirs

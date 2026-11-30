@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import pytest
@@ -128,8 +129,10 @@ def test_remote_snapshot_reads_the_same(rust_store, python, tmp_path):
 
 
 def _dump_lines(text: str) -> list[str]:
-    # The first line is the clock; the keys line differs on purpose (see support_dump.rs).
-    return [line for line in text.splitlines()[1:] if not line.startswith("Keys: ")]
+    # The first line is the clock; the keys line differs on purpose (see support_dump.rs);
+    # ducky.db's size on disk moves with each WAL checkpoint, between the two reads too.
+    lines = [line for line in text.splitlines()[1:] if not line.startswith("Keys: ")]
+    return [re.sub(r", \d+ KB$", ", N KB", line) if line.startswith("Database: ") else line for line in lines]
 
 
 def test_support_dump_says_the_same(rust_store):

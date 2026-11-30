@@ -41,6 +41,9 @@ pub mod panel_chats;
 pub mod panel_misc;
 pub mod panel_rest;
 pub mod port_automations;
+pub mod port_mcp;
+pub mod port_models;
+pub mod port_window;
 pub mod plugins;
 pub mod sandbox;
 pub mod search;
@@ -103,7 +106,19 @@ pub fn router(data_dir: PathBuf) -> Router {
 /// `api::methods()` and the areas that keep their table next to their code.
 fn methods() -> std::collections::HashMap<&'static str, api::Method> {
     let mut methods = api::methods();
-    methods.extend(port_automations::methods());
+    // ponytail: a name two tables give keeps the first copy (api's, then this order) and says
+    // so; the duplicate's owner deletes theirs.
+    for area in [port_automations::methods(), port_mcp::methods(), port_models::methods(), port_window::methods()] {
+        for (name, method) in area {
+            if methods.contains_key(name) {
+                eprintln!("method {name} is in two tables: the first one answers");
+            } else {
+                methods.insert(name, method);
+            }
+        }
+    }
+    // ponytail: written in api/maintenance.rs but missing from api's table; move it there.
+    methods.entry("appdata_open").or_insert(api::Method { run: |api, args| Box::pin(api::maintenance::appdata_open(api, args)), reach: api::Reach::Anyone });
     methods
 }
 
@@ -148,7 +163,7 @@ fn routes(api: Arc<api::Api>) -> Router {
         // Each area's own test routes.
         // `mcp::routes` holds `/mcp` itself and the tests' MCP probes.
         mcp = mcp::routes(Arc::clone(&api));
-        let areas: [fn(Arc<api::Api>) -> Router; 25] = [
+        let areas: [fn(Arc<api::Api>) -> Router; 26] = [
             files::routes,
             search::routes,
             skills::routes,
@@ -174,6 +189,7 @@ fn routes(api: Arc<api::Api>) -> Router {
             sources::routes,
             signing::routes,
             port_automations::routes,
+            port_window::routes,
         ];
         for area in areas {
             routes = routes.merge(area(Arc::clone(&api)));
@@ -360,6 +376,10 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     if rust_schedules(std::env::var("DUCKY_WORKFLOW_SCHEDULER").ok().as_deref()) {
         workflows::scheduler::start_scheduler(Arc::clone(&api));
     }
+    // Each gates itself: the data-key fetch and one sealing pass (presence when named),
+    // and the AppData sweep once the launcher names Rust's.
+    api::account::settle_at_start(Arc::clone(&api));
+    api::maintenance::sweep_at_start(Arc::clone(&api));
     let served = axum::serve(listener, routes(api)).with_graceful_shutdown(stop).await;
     perf.abort();
     if let Some(usage) = usage {
@@ -477,6 +497,14 @@ mod tests {
     fn rust_schedules_by_default_and_steps_aside_for_python_or_off() {
         for (named, rust) in [(None, true), (Some(""), true), (Some("rust"), true), (Some("python"), false), (Some("off"), false)] {
             assert_eq!(rust_schedules(named), rust, "{named:?}");
+        }
+    }
+
+    #[test]
+    fn every_area_table_is_served_once() {
+        let all = methods();
+        for name in ["workflow_sync", "claim_tab", "appdata_open"].into_iter().chain(port_mcp::methods().into_keys()).chain(port_models::methods().into_keys()) {
+            assert!(all.contains_key(name), "{name}");
         }
     }
 }

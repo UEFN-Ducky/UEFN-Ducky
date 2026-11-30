@@ -360,7 +360,8 @@ def test_a_report_of_this_pc_has_the_same_parts_and_reads_the_same_files(health,
     assert 1 <= ours["pc"]["cpus"] <= psutil.cpu_count() and ours["pc"]["memory_total_gb"] == theirs["pc"]["memory_total_gb"]
     assert abs(ours["pc"]["memory_used_percent"] - theirs["pc"]["memory_used_percent"]) < 10
     assert abs(ours["pc"]["processes"] - theirs["pc"]["processes"]) < 60 and ours["pc"]["top_apps"]
-    assert ours["ducky_total"]["parts"]["app"] > 1 and ours["ducky_total"]["idle"] is False
+    # No agent runs in either backend: both are idle.
+    assert ours["ducky_total"]["parts"]["app"] > 1 and ours["ducky_total"]["idle"] is theirs["ducky_total"]["idle"] is True
     assert all(list(found) == ["severity", "what", "why", "fix"] for found in ours["findings"])
     # No terminal is open in either backend: the same counts, by value.
     assert ours["terminals"] == {"open": 0, "agent_owned": 0}

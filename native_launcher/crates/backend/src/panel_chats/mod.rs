@@ -28,6 +28,21 @@ use crate::store::pyjson::{int, pystr, truthy};
 
 /// The panel calls this area answers.
 pub fn methods() -> HashMap<&'static str, Method> {
+    // A library write: the kept `list_agent_profiles` answer goes (`call_pools._WRITES_DROP`).
+    macro_rules! write {
+        ($function:path) => {
+            Method {
+                run: |api, args| {
+                    Box::pin(async move {
+                        let out = $function(Arc::clone(&api), args).await;
+                        api.shared.on_push("uefn_plugins_changed");
+                        out
+                    })
+                },
+                reach: Reach::Anyone,
+            }
+        };
+    }
     HashMap::from([
         ("set_agent_allow_everything", Method { run: |api, args| Box::pin(permissions::set_agent_allow_everything(api, args)), reach: Reach::Anyone }),
         ("get_agent_permissions", Method { run: |api, args| Box::pin(permissions::get_agent_permissions(api, args)), reach: Reach::Anyone }),
@@ -37,12 +52,12 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ("list_saved_agent_permissions", Method { run: |api, args| Box::pin(permissions::list_saved_agent_permissions(api, args)), reach: Reach::Anyone }),
         ("revoke_saved_agent_permission", Method { run: |api, args| Box::pin(permissions::revoke_saved_agent_permission(api, args)), reach: Reach::Anyone }),
         ("list_agent_profiles", Method { run: |api, args| Box::pin(profiles::list_agent_profiles(api, args)), reach: Reach::Anyone }),
-        ("archive_agent_profile", Method { run: |api, args| Box::pin(profiles::archive_agent_profile(api, args)), reach: Reach::Anyone }),
-        ("unarchive_agent_profile", Method { run: |api, args| Box::pin(profiles::unarchive_agent_profile(api, args)), reach: Reach::Anyone }),
-        ("save_agent_profile", Method { run: |api, args| Box::pin(profiles::save_agent_profile(api, args)), reach: Reach::Anyone }),
-        ("save_agent_profile_override", Method { run: |api, args| Box::pin(profiles::save_agent_profile_override(api, args)), reach: Reach::Anyone }),
-        ("delete_agent_profile", Method { run: |api, args| Box::pin(profiles::delete_agent_profile(api, args)), reach: Reach::Anyone }),
-        ("duplicate_agent_profile", Method { run: |api, args| Box::pin(profiles::duplicate_agent_profile(api, args)), reach: Reach::Anyone }),
+        ("archive_agent_profile", write!(profiles::archive_agent_profile)),
+        ("unarchive_agent_profile", write!(profiles::unarchive_agent_profile)),
+        ("save_agent_profile", write!(profiles::save_agent_profile)),
+        ("save_agent_profile_override", write!(profiles::save_agent_profile_override)),
+        ("delete_agent_profile", write!(profiles::delete_agent_profile)),
+        ("duplicate_agent_profile", write!(profiles::duplicate_agent_profile)),
         ("save_chat_file", Method { run: |api, args| Box::pin(conversations::save_chat_file(api, args)), reach: Reach::Anyone }),
         ("create_conversation", Method { run: |api, args| Box::pin(conversations::create_conversation(api, args)), reach: Reach::Anyone }),
         ("finish_first_run_setup", Method { run: |api, args| Box::pin(conversations::finish_first_run_setup(api, args)), reach: Reach::Anyone }),

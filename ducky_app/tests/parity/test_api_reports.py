@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -389,7 +390,7 @@ def _jsonl(*rows: Any) -> str:
 
 def test_the_error_log_reads_folds_and_clears_the_same(logs) -> None:
     home = str(Path.home())
-    at = 1_795_000_000.75
+    at = int(time.time()) - 600 + 0.75  # inside the 24 h the reads keep
 
     def fill(folder: Path) -> None:
         folder.mkdir(parents=True, exist_ok=True)
@@ -412,9 +413,11 @@ def test_the_error_log_reads_folds_and_clears_the_same(logs) -> None:
 
 
 def test_the_old_log_files_are_imported_once_the_same(logs) -> None:
+    recent = int(time.time()) - 60  # inside the 24 h the reads keep
+
     def fill(folder: Path) -> None:
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "errors.jsonl").write_text(_jsonl({"ts": 5, "source": "old", "message": "kept from before"}, "bad", {"message": "no time"}), encoding="utf-8")
+        (folder / "errors.jsonl").write_text(_jsonl({"ts": recent, "source": "old", "message": "kept from before"}, "bad", {"message": "no time"}), encoding="utf-8")
         (folder / "activity.jsonl").write_text(_jsonl({"ts": 6, "source": "panel", "message": "opened"}), encoding="utf-8")
         (folder / "agent_crashes.jsonl").write_text(_jsonl({"ts": 7, "agent": "claude", "code": 3}, {"x": 1}), encoding="utf-8")
         legacy = folder / "legacy" / "logs"
@@ -422,8 +425,9 @@ def test_the_old_log_files_are_imported_once_the_same(logs) -> None:
         (legacy / "agent_crashes.jsonl").write_text("an older copy\n", encoding="utf-8")
 
     _answers, rows, files, report = logs.each(fill, [("get_log_counts",), ("get_log_counts",)], imported=False)
-    assert json.loads(report) == {"error": 3, "activity": 1, "agent_crash": 2}
-    assert [row["message"] for row in rows["error"]] == ["kept from before", "no time"] and rows["agent_crash"][1]["payload"] == {"x": 1}
+    assert json.loads(report) == {"error": 2, "activity": 1, "agent_crash": 2}  # a line that is not JSON is skipped
+    # A row with no time is stored at 0 and goes with the read's 24 h trim.
+    assert [row["message"] for row in rows["error"]] == ["kept from before"] and rows["agent_crash"][1]["payload"] == {"x": 1}
     assert sorted(files) == ["legacy/logs/activity.jsonl", "legacy/logs/agent_crashes.jsonl", "legacy/logs/errors.jsonl"]
     assert files["legacy/logs/agent_crashes.jsonl"].startswith('{"ts": 7')
 
