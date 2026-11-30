@@ -117,8 +117,6 @@ fn methods() -> std::collections::HashMap<&'static str, api::Method> {
             }
         }
     }
-    // ponytail: written in api/maintenance.rs but missing from api's table; move it there.
-    methods.entry("appdata_open").or_insert(api::Method { run: |api, args| Box::pin(api::maintenance::appdata_open(api, args)), reach: api::Reach::Anyone });
     methods
 }
 

@@ -224,7 +224,7 @@ _NO_PARITY_TEST = set(
     "apply_auto_update_now apply_update cancel_update launch_uninstall move_to_linux "
     "close_uefn launch_uefn_project restart_uefn_project restart_listener get_listener_status reload_uefn_plugin "
     "sandbox_apps sandbox_open_folder sandbox_relaunch sandbox_stop_program test_ide search_rebuild "
-    "copy_support_dump save_chat_file "
+    "copy_support_dump save_chat_file import_skill_pack "
     "voice_create_realtime_token voice_whisper_install voice_whisper_transcribe voice_win_stt_cancel voice_win_stt_poll "
     "voice_win_stt_prewarm voice_win_stt_start voice_win_stt_stop voice_win_tts_voices_start "
     "ducky_link_call ducky_link_list ducky_link_open ducky_link_rtc_connect ducky_sync_now duckyos_store_download "
