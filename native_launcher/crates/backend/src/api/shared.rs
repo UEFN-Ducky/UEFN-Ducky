@@ -20,7 +20,6 @@ pub const CACHED: &[&str] = &[
     "terminal_list",
     "terminal_busy_many",
     "group_members",
-    "list_running_agents",
     "list_all_conversations",
     "get_skill_info",
     "list_project_file_paths",
@@ -32,14 +31,15 @@ pub const CACHED: &[&str] = &[
 ];
 /// `plugin_data` is cached only for these ops; any other op drops what was cached of it.
 const PLUGIN_DATA_READS: &[&str] = &["scope.get", "data.get", "data.list", "files.list"];
-/// Shared while one runs, never cached: these must always be fresh.
-pub const SINGLE_FLIGHT_ONLY: &[&str] = &["get_settings", "get_project_info", "get_listener_status"];
+/// Shared while one runs, never cached: these must always be fresh (a chat just sent or
+/// stopped is listed as it is now).
+pub const SINGLE_FLIGHT_ONLY: &[&str] = &["get_settings", "get_project_info", "get_listener_status", "list_running_agents"];
 pub const CACHE_TTL: Duration = Duration::from_secs(1);
 pub const CACHE_MAX: usize = 64;
 /// Total size kept; one answer over a quarter of it is never cached.
 pub const CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
-const CHATS: &[&str] = &["list_all_conversations", "group_members", "list_running_agents"];
+const CHATS: &[&str] = &["list_all_conversations", "group_members"];
 const PLUGINS: &[&str] = &["list_mcp_servers", "get_skill_info", "list_coding_agents", "list_agent_profiles", "plugin_data"];
 const TERMINALS: &[&str] = &["terminal_list", "terminal_busy_many"];
 

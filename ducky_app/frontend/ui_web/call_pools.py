@@ -105,7 +105,6 @@ CACHED = frozenset({
     "terminal_list",
     "terminal_busy_many",
     "group_members",
-    "list_running_agents",
     "list_all_conversations",
     "get_skill_info",
     "list_project_file_paths",
@@ -117,8 +116,9 @@ CACHED = frozenset({
 })
 # plugin_data is cached only for read ops (its second argument); any other op clears it.
 _PLUGIN_DATA_READS = frozenset({"scope.get", "data.get", "data.list", "files.list"})
-# Shared while one runs, never cached: these must always be fresh (D11).
-SINGLE_FLIGHT_ONLY = frozenset({"get_settings", "get_project_info", "get_listener_status"})
+# Shared while one runs, never cached: these must always be fresh (D11; a chat just sent or
+# stopped is listed as it is now).
+SINGLE_FLIGHT_ONLY = frozenset({"get_settings", "get_project_info", "get_listener_status", "list_running_agents"})
 CACHE_TTL_S = 1.0
 # fbw0 group B (app 0.3 -> 1.4 GB over 12 h): every key (get_skill_info per skill, plugin_data per
 # path, list reads per filter) stayed forever after its 1 s TTL, holding its encoded JSON result.
@@ -130,7 +130,7 @@ CACHE_MAX_BYTES = 8 * 1024 * 1024
 # polled (results live 1 s), all day.
 CACHE_SWEEP_S = 15.0
 
-_CHATS = frozenset({"list_all_conversations", "group_members", "list_running_agents"})
+_CHATS = frozenset({"list_all_conversations", "group_members"})
 _PLUGINS = frozenset({"list_mcp_servers", "get_skill_info", "list_coding_agents", "list_agent_profiles", "plugin_data"})
 _TERMINALS = frozenset({"terminal_list", "terminal_busy_many"})
 
