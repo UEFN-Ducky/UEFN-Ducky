@@ -6,6 +6,8 @@ pub mod agent_crash_log;
 pub mod ducky_sync;
 pub mod feedback;
 pub mod remote_snapshot;
+pub mod ship_newest;
+pub mod skill_deploy;
 pub mod starter;
 pub mod store_admin;
 pub mod support_dump;
@@ -43,6 +45,20 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ducky_sync::ducky_sync_now,
         ducky_sync::ducky_sync_forget,
     }
+}
+
+/// The services every app start runs (`session_services.start_session_services` and the
+/// ship it is preceded by): the ship of the newest bits, and the Ducky sync loop.
+/// ponytail: the other session services (ready mark, update swap, usage stats, UEFN watch,
+/// uninstaller link, crash dumps, heartbeat) are the launcher shell's and their owners'.
+pub fn start(api: Arc<Api>) {
+    let shipper = api.clone();
+    tokio::spawn(async move {
+        for line in ship_newest::ship(&shipper, false, true).await {
+            tracing::info!("ship_newest: {line}");
+        }
+    });
+    ducky_sync::start(api);
 }
 
 /// Parity probe (`POST /__rs/app_services/{what}`): the rules on their own.
@@ -94,6 +110,18 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
         "starter_plugins" => {
             let root = std::path::PathBuf::from(field("root"));
             tokio::task::spawn_blocking(move || json!({"gateway_ids": starter::gateway_ids(&root), "plugins": starter::bundle(&root)})).await.unwrap_or(Value::Null)
+        }
+        "skill_md" => {
+            let pack = field("pack_id");
+            crate::skills::on_pass(api, move |pass| skill_deploy::deployed_skill_md(pass, &pack)).await.ok().flatten().map_or(Value::Null, Value::from)
+        }
+        "deploy_skills" => {
+            let root = std::path::PathBuf::from(field("root"));
+            crate::skills::on_pass(api, move |pass| skill_deploy::deploy_skill_folders(pass, &root)).await.map_or(Value::Null, Value::from)
+        }
+        "ship_stamp" => {
+            let dir = std::path::PathBuf::from(field("dir"));
+            json!({"fresh": ship_newest::stamp_fresh(&dir, &field("version"), &field("exe"), number("at"))})
         }
         _ => json!({"ok": false, "error": format!("unknown probe {what}")}),
     }
