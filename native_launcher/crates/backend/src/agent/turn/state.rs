@@ -266,7 +266,8 @@ mod tests {
         runs.queue_pending("c", "b");
         assert!(runs.cancel("c", false));
         assert!(runs.wait_for_idle("c", Duration::from_secs(5)).await);
-        assert!(runs.live_run_ids().is_empty() && !runs.cancel("c", true));
+        // Not the person's Stop: that one drops what waited.
+        assert!(runs.live_run_ids().is_empty() && !runs.cancel("c", false));
         assert_eq!(runs.take_pending("c"), (Some("a\n\nb".into()), vec![]));
     }
 

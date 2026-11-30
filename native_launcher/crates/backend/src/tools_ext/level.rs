@@ -1,5 +1,6 @@
-//! `uefn/level_viewport.py`'s tools not in `tools_uefn/simple.rs`: the two plain reads, and
-//! Unreal Revision Control's push and pull with their Lore checks (`verse_editor/lore.rs`).
+//! `uefn/level_viewport.py`'s tools not in `tools_uefn/simple.rs` (it has the two plain
+//! reads, `get_project_info` and `get_level_info`): Unreal Revision Control's push and pull
+//! with their Lore checks (`verse_editor/lore.rs`).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -10,23 +11,15 @@ use crate::bridge::listener::{listener, BridgeError};
 use crate::store::pyjson::{pystr, truthy};
 use crate::tools::core::{answer, arg_bool, tool_json};
 use crate::tools::Run;
-use crate::tools_uefn::spec::{call, coerce, Arg, Simple, Ty};
+use crate::tools_uefn::spec::{coerce, Arg, Ty};
 use crate::verse_editor::lore;
 
 pub fn tools() -> HashMap<&'static str, Run> {
     HashMap::from([
-        ("get_project_info", (|args, who| Box::pin(call(&GET_PROJECT_INFO, args, who))) as Run),
-        ("get_level_info", |args, who| Box::pin(call(&GET_LEVEL_INFO, args, who))),
-        ("revision_push", |args, who| Box::pin(revision_push(args, who))),
+        ("revision_push", (|args, who| Box::pin(revision_push(args, who))) as Run),
         ("revision_pull", |args, who| Box::pin(revision_pull(args, who))),
     ])
 }
-
-const PRETTY: &[Arg] = &[Arg { name: "pretty", ty: Ty::Bool, nullable: false, default: Some("false") }];
-
-// The bridge's own per-command timeouts (`listener::timeout_for`) apply to both.
-static GET_PROJECT_INFO: Simple = Simple { name: "get_project_info", command: "get_project_info", timeout: None, args: PRETTY, params: &[] };
-static GET_LEVEL_INFO: Simple = Simple { name: "get_level_info", command: "get_level_info", timeout: None, args: PRETTY, params: &[] };
 
 /// `_REVISION_TIMEOUT`: saving, checking in and syncing run on the editor thread.
 const REVISION_TIMEOUT_S: f64 = 180.0;

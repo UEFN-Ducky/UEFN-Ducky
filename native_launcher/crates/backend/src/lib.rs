@@ -435,6 +435,8 @@ mod tests {
         assert_eq!(stopped["result"], json!(true), "{stopped}");
         let Json(idle) = call("wait_for_agent_idle", json!({"conv_id": "live-rs", "timeout": 5.0})).await.1;
         assert_eq!(idle["result"], json!(true), "{idle}");
+        // list_running_agents is a shared answer kept for a second (api::shared::CACHE_TTL).
+        tokio::time::sleep(Duration::from_millis(1200)).await;
         let Json(listed) = call("list_running_agents", json!({})).await.1;
         assert!(!running(&listed), "{listed}");
 
