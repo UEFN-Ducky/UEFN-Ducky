@@ -21,6 +21,12 @@ Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
   method (``panel_methods.METHODS``), its pushes as event lines
 - ``complete``: ``{"model", "system", "prompt", "attachments", "usage_agent", "plugin_id"}`` ->
   ``{"ok", "text", "provider", "model"}``: one answer from a gateway (``plugin_host.llm``)
+- ``gateway_stream``: ``{"provider", "model", "thinking_effort", "conv_id", "system", "messages",
+  "tools"}`` -> one step of a chat on the gateway: each ``StreamEvent`` (``dataclasses.asdict``)
+  as a line ``{"t": "stream", "stream": id, "event": {...}}``, then the answer ``{"streamed": n}``
+- ``cancel``: ``{"target": id}`` stops that request's stream (its provider's ``cancel_event``)
+
+A handler that returns a generator streams: each item is one ``stream`` line, before its answer.
 
 Each request runs on its own thread, so a slow tool never holds the next call. The plugin
 API (``register(api)``, ``api.tool()``, panel RPC, data scopes) is unchanged: plugins run
@@ -30,6 +36,7 @@ here exactly as they ran in the app process.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -193,6 +200,72 @@ def _gateway_connected(req: dict[str, Any]) -> dict[str, bool]:
             "registered": bool(name) and get_llm_provider_registration(name) is not None}
 
 
+def _provider_messages(rows: list[Any]) -> list[Any]:
+    """The Rust ``StepRequest`` messages (``ProviderMessage`` as ``asdict`` gives it) back as dataclasses."""
+    from dataclasses import fields
+
+    from backend.agent.message_attachment import MessageAttachment
+    from backend.agent.providers.base import ProviderMessage, ToolCallRequest
+
+    known = {f.name for f in fields(MessageAttachment)}
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        out.append(ProviderMessage(
+            role=str(row.get("role") or "user"),
+            content=str(row.get("content") or ""),
+            tool_call_id=str(row.get("tool_call_id") or ""),
+            tool_calls=[ToolCallRequest(id=str(c.get("id") or ""), name=str(c.get("name") or ""), arguments=c.get("arguments") if isinstance(c.get("arguments"), dict) else {})
+                        for c in row.get("tool_calls") or [] if isinstance(c, dict)],
+            attachments=[MessageAttachment(**{k: v for k, v in a.items() if k in known}) for a in row.get("attachments") or [] if isinstance(a, dict) and a.get("kind")],
+            thinking=str(row.get("thinking") or ""),
+            thinking_blocks=[b for b in row.get("thinking_blocks") or [] if isinstance(b, dict)],
+        ))
+    return out
+
+
+def _gateway_stream(req: dict[str, Any]) -> Any:
+    """One step of a Rust chat turn on gateway ``provider``: its ``stream_turn`` events, as the
+    Rust ``StreamEvent`` reads them. A gateway that is missing, disabled or fails ends with
+    one ``error`` event; Stop (``cancel``) ends the stream."""
+    import dataclasses
+
+    cancel = req.get("cancel_event") or threading.Event()
+    name = str(req.get("provider") or "").strip().lower()
+    loop = asyncio.new_event_loop()
+    stream = None
+    try:
+        from backend.agent.providers import make_provider
+        from backend.uefn_plugins.plugin_host.gateways import resolve_gateway_credential
+
+        conv_id = str(req.get("conv_id") or "")
+        gateway = make_provider(name, resolve_gateway_credential(name, conv_id=conv_id), str(req.get("model") or ""),
+                                thinking_effort=str(req.get("thinking_effort") or "off"), conv_id=conv_id)
+        stream = gateway.stream_turn(system=str(req.get("system") or ""), messages=_provider_messages(req.get("messages") or []),
+                                     tools=[t for t in req.get("tools") or [] if isinstance(t, dict)], cancel_event=cancel)
+    except Exception as exc:  # noqa: BLE001 - the turn shows it; the key never is in it
+        loop.close()
+        yield {"kind": "error", "error": str(exc) or f"The {name or 'chat'} gateway did not start"}
+        return
+    try:
+        while not cancel.is_set():
+            try:
+                ev = loop.run_until_complete(stream.__anext__())
+            except StopAsyncIteration:
+                break
+            except Exception as exc:  # noqa: BLE001
+                yield {"kind": "error", "error": str(exc) or type(exc).__name__}
+                break
+            yield {**dataclasses.asdict(ev), "kind": getattr(ev.kind, "value", ev.kind)}
+    finally:
+        try:
+            loop.run_until_complete(stream.aclose())
+        except Exception:  # noqa: BLE001
+            pass
+        loop.close()
+
+
 def _reload(_req: dict[str, Any]) -> dict[str, bool]:
     from backend.uefn_plugins.plugin_host.boot import reload_plugins
 
@@ -207,6 +280,7 @@ class Host:
         self.out = out
         self.handlers = handlers
         self._write = threading.Lock()
+        self._cancels: dict[Any, threading.Event] = {}
 
     def send(self, row: dict[str, Any]) -> None:
         line = json.dumps(row, default=str, separators=(",", ":"))
@@ -216,13 +290,30 @@ class Host:
 
     def answer(self, req: dict[str, Any]) -> None:
         rid = req.get("id")
-        handler = self.handlers.get(str(req.get("op") or ""))
+        op = str(req.get("op") or "")
+        if op == "cancel":
+            stop = self._cancels.get(req.get("target"))
+            if stop is not None:
+                stop.set()
+            self.send({"id": rid, "ok": True, "result": {"cancelled": stop is not None}})
+            return
+        handler = self.handlers.get(op)
+        self._cancels[rid] = req["cancel_event"] = req.get("cancel_event") or threading.Event()
         try:
             if handler is None:
                 raise ValueError(f"unknown op: {req.get('op')!r}")
-            self.send({"id": rid, "ok": True, "result": handler(req)})
+            result = handler(req)
+            if inspect.isgenerator(result):
+                sent = 0
+                for event in result:
+                    self.send({"t": "stream", "stream": rid, "event": event})
+                    sent += 1
+                result = {"streamed": sent}
+            self.send({"id": rid, "ok": True, "result": result})
         except BaseException as exc:  # noqa: BLE001 — every failure is the caller's answer
             self.send({"id": rid, "ok": False, "error": str(exc) or type(exc).__name__})
+        finally:
+            self._cancels.pop(rid, None)
 
     def serve(self, lines: IO[str]) -> None:
         """Until stdin closes. A line that is not JSON is answered once, without an id."""
@@ -237,6 +328,8 @@ class Host:
             except ValueError as exc:
                 self.send({"id": None, "ok": False, "error": f"bad request: {exc}"})
                 continue
+            if req.get("op") != "cancel":  # held before its thread runs: an early cancel still lands
+                self._cancels[req.get("id")] = req["cancel_event"] = threading.Event()
             threading.Thread(target=self.answer, args=(req,), daemon=True, name=f"plugin-host-{req.get('op')}").start()
 
 
@@ -255,6 +348,7 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "complete": _complete,
         "skills_dirs": _skills_dirs,
         "gateway_connected": _gateway_connected,
+        "gateway_stream": _gateway_stream,
     }
 
 

@@ -61,6 +61,11 @@ pub struct StepRequest {
 pub trait Model: Send + Sync {
     /// Streams one step (through `providers::wrapper`); the channel closes when it is over.
     fn stream(&self, request: StepRequest, cancel: Cancel) -> mpsc::Receiver<StreamEvent>;
+
+    /// This model as chat `conv` runs it (its gateway, model and account); None: as it is.
+    fn for_chat(&self, _conv: &Value, _conv_id: &str) -> Option<Box<dyn Model>> {
+        None
+    }
 }
 
 /// The chat's approval mode for one call (`permission_prompt.ducky_tool_gate`).

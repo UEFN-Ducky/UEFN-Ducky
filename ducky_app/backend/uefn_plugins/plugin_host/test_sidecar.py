@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import threading
@@ -82,6 +83,74 @@ def test_gateway_connected_is_the_routing_pre_check(monkeypatch) -> None:
     assert ask({"provider": " OpenAI "}) == {"connected": True, "registered": True}
     assert ask({"provider": "google"}) == {"connected": False, "registered": False}
     assert ask({}) == {"connected": False, "registered": False}
+
+
+def _fake_gateway(monkeypatch, *, hold: threading.Event | None = None) -> dict:
+    from backend.agent import providers
+    from backend.agent.providers.base import StreamEvent, StreamEventKind, ToolCallRequest
+    from backend.uefn_plugins.plugin_host import gateways
+
+    seen: dict = {}
+
+    class Fake:
+        async def stream_turn(self, *, system, messages, tools, cancel_event=None, cache=None):
+            seen.update(system=system, messages=messages, tools=tools)
+            yield StreamEvent(kind=StreamEventKind.TEXT_DELTA, text="hi")
+            if hold is not None:
+                while not cancel_event.is_set():
+                    await asyncio.sleep(0.01)
+                hold.set()
+                return
+            yield StreamEvent(kind=StreamEventKind.TOOL_CALLS, tool_calls=[ToolCallRequest(id="t1", name="read", arguments={"p": 1})])
+            yield StreamEvent(kind=StreamEventKind.DONE, usage={"input_tokens": 3})
+
+    def make(name, key, model="", **kw):
+        if name != "fake":
+            raise ValueError(f"Unknown provider {name!r} — install a gateway from Settings → Store → Gateways")
+        seen.update(key=key, model=model, **kw)
+        return Fake()
+
+    monkeypatch.setattr(providers, "make_provider", make)
+    monkeypatch.setattr(gateways, "resolve_gateway_credential", lambda name, **_k: "sk-secret")
+    return seen
+
+
+def test_gateway_stream_sends_each_event_then_its_answer(monkeypatch) -> None:
+    seen = _fake_gateway(monkeypatch)
+    out = _Out()
+    host = sidecar.Host(out, sidecar.handlers(set(), set()))
+    req = {"id": 5, "op": "gateway_stream", "provider": "Fake", "model": "m1", "conv_id": "c1", "system": "be brief",
+           "messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "a", "name": "x", "arguments": {}}]},
+                        {"role": "tool", "content": "ok", "tool_call_id": "a", "attachments": [{"kind": "image", "name": "p.png"}]}],
+           "tools": [{"name": "read"}]}
+    host.serve(io.StringIO(json.dumps(req) + "\n"))
+    rows = _wait(out, 4)
+    assert [r.get("t") for r in rows] == ["stream", "stream", "stream", None]
+    kinds = [r["event"]["kind"] for r in rows[:3]]
+    assert kinds == ["text_delta", "tool_calls", "done"] and rows[0]["event"]["text"] == "hi"
+    assert rows[1]["event"]["tool_calls"] == [{"id": "t1", "name": "read", "arguments": {"p": 1}}]
+    assert rows[3] == {"id": 5, "ok": True, "result": {"streamed": 3}}
+    assert seen["model"] == "m1" and seen["conv_id"] == "c1" and seen["system"] == "be brief"
+    assert seen["messages"][0].tool_calls[0].name == "x" and seen["messages"][1].attachments[0].name == "p.png"
+    assert "sk-secret" not in out.getvalue()
+
+
+def test_gateway_stream_missing_gateway_is_one_error_and_cancel_ends_it(monkeypatch) -> None:
+    held = threading.Event()
+    _fake_gateway(monkeypatch, hold=held)
+    out = _Out()
+    host = sidecar.Host(out, sidecar.handlers(set(), set()))
+    host.serve(io.StringIO('{"id": 1, "op": "gateway_stream", "provider": "nope", "model": "m"}\n'))
+    rows = _wait(out, 2)
+    assert rows[0]["event"]["kind"] == "error" and "nope" in rows[0]["event"]["error"]
+    out2 = _Out()
+    host2 = sidecar.Host(out2, sidecar.handlers(set(), set()))
+    host2.serve(io.StringIO('{"id": 2, "op": "gateway_stream", "provider": "fake", "model": "m"}\n'))
+    assert _wait(out2, 1)[0]["event"]["text"] == "hi"
+    host2.serve(io.StringIO('{"id": 3, "op": "cancel", "target": 2}\n'))
+    assert held.wait(5)
+    rows = {r.get("id"): r for r in _wait(out2, 3) if "id" in r}
+    assert rows[3]["result"] == {"cancelled": True} and rows[2]["result"] == {"streamed": 1}
 
 
 def test_hello_names_the_protocol() -> None:

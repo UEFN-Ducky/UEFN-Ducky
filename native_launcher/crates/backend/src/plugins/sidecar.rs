@@ -3,7 +3,8 @@
 //!
 //! A request is `{"id": n, "op": ..., ...}`; its answer `{"id": n, "ok": true, "result": ...}`
 //! or `{"id": n, "ok": false, "error": ...}`. A line without an id is the host's own event
-//! (`{"t": "event", "event": {...}}`, a plugin's UI push).
+//! (`{"t": "event", "event": {...}}`, a plugin's UI push), or one item of a streaming
+//! request (`{"t": "stream", "stream": n, "event": {...}}`, before its answer; [`Sidecar::stream`]).
 //!
 //! - It is started by [`Sidecar::start`] (after the window is drawn), and again by the
 //!   next call after it died: a call in flight when it dies gets an error, never a hang.
@@ -43,7 +44,20 @@ pub struct Pipes {
 pub type Spawn = Arc<dyn Fn() -> io::Result<Pipes> + Send + Sync>;
 pub type OnEvent = Arc<dyn Fn(Value) + Send + Sync>;
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+/// A request waiting for its answer, and for a streaming one its items.
+struct Waiter {
+    answer: oneshot::Sender<Result<Value, String>>,
+    items: Option<mpsc::UnboundedSender<Value>>,
+}
+
+type Pending = Arc<Mutex<HashMap<u64, Waiter>>>;
+
+/// A streaming request: its id (for `cancel`), its items, then its answer.
+pub struct Stream {
+    pub id: u64,
+    pub items: mpsc::UnboundedReceiver<Value>,
+    pub answer: oneshot::Receiver<Result<Value, String>>,
+}
 
 struct Link {
     lines: mpsc::UnboundedSender<String>,
@@ -102,24 +116,30 @@ impl Sidecar {
                     Some(id) => {
                         let answer = if row["ok"] == Value::Bool(true) { Ok(row["result"].clone()) } else { Err(row["error"].as_str().unwrap_or("the plugin host refused").to_string()) };
                         if let Some(waiter) = reads.lock().unwrap().remove(&id) {
-                            let _ = waiter.send(answer);
+                            let _ = waiter.answer.send(answer);
                         }
                     }
                     None if row["t"] == "event" => on_event(row["event"].clone()),
+                    None if row["t"] == "stream" => {
+                        let id = row["stream"].as_u64().unwrap_or(0);
+                        if let Some(items) = reads.lock().unwrap().get(&id).and_then(|w| w.items.as_ref()) {
+                            let _ = items.send(row["event"].clone());
+                        }
+                    }
                     None => {}
                 }
             }
             is_alive.store(false, Ordering::SeqCst);
             for (_, waiter) in reads.lock().unwrap().drain() {
-                let _ = waiter.send(Err(STOPPED.to_string()));
+                let _ = waiter.answer.send(Err(STOPPED.to_string()));
             }
         });
         *held = Some(Link { lines: lines.clone(), pending: Arc::clone(&pending), alive });
         Ok((lines, pending))
     }
 
-    /// One request; `fields` are the op's own (`name`, `arguments`, ...).
-    pub async fn call(&self, op: &str, fields: Value, limit: Duration) -> Result<Value, String> {
+    /// Send `op`; its answer (and its items, when `items` is given) come to the returned id.
+    fn send(&self, op: &str, fields: Value, items: Option<mpsc::UnboundedSender<Value>>) -> Result<(u64, Pending, oneshot::Receiver<Result<Value, String>>), String> {
         let (lines, pending) = self.connect()?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let mut request = match fields {
@@ -129,11 +149,24 @@ impl Sidecar {
         request.insert("id".into(), id.into());
         request.insert("op".into(), op.into());
         let (tell, answer) = oneshot::channel();
-        pending.lock().unwrap().insert(id, tell);
+        pending.lock().unwrap().insert(id, Waiter { answer: tell, items });
         if lines.send(format!("{}\n", Value::Object(request))).is_err() {
             pending.lock().unwrap().remove(&id);
             return Err(STOPPED.to_string());
         }
+        Ok((id, pending, answer))
+    }
+
+    /// A streaming request: no time limit (the caller's Stop sends `cancel` with its id).
+    pub fn stream(&self, op: &str, fields: Value) -> Result<Stream, String> {
+        let (tell, items) = mpsc::unbounded_channel();
+        let (id, _, answer) = self.send(op, fields, Some(tell))?;
+        Ok(Stream { id, items, answer })
+    }
+
+    /// One request; `fields` are the op's own (`name`, `arguments`, ...).
+    pub async fn call(&self, op: &str, fields: Value, limit: Duration) -> Result<Value, String> {
+        let (id, pending, answer) = self.send(op, fields, None)?;
         match tokio::time::timeout(limit, answer).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err(STOPPED.to_string()),
@@ -295,6 +328,24 @@ pub(crate) mod tests {
                                 Some("hang") => continue,
                                 Some("list_tools") => json!({"id": row["id"], "ok": true, "result": [{"name": format!("tool_{run}"), "plugin": "p"}]}),
                                 Some("boom") => json!({"id": row["id"], "ok": false, "error": "it broke"}),
+                                // "hi", a tool call when the model is "tools", then done
+                                Some("gateway_stream") => {
+                                    let mut events = vec![json!({"kind": "text_delta", "text": "hi"})];
+                                    if row["model"] == "tools" {
+                                        events.push(json!({"kind": "tool_calls", "tool_calls": [{"id": "t1", "name": "read", "arguments": {"p": 1}}]}));
+                                    }
+                                    events.push(json!({"kind": "done", "usage": {"input_tokens": 3, "output_tokens": 1}}));
+                                    for event in &events {
+                                        host_write.write_all(format!("{}\n", json!({"t": "stream", "stream": row["id"], "event": event})).as_bytes()).await.ok();
+                                        if row["model"] == "hang" {
+                                            break;
+                                        }
+                                    }
+                                    if row["model"] == "hang" {
+                                        continue; // until a cancel
+                                    }
+                                    json!({"id": row["id"], "ok": true, "result": {"streamed": events.len()}})
+                                }
                                 _ => json!({"id": row["id"], "ok": true, "result": {"run": run, "got": row}}),
                             };
                             host_write.write_all(format!("{answer}\n").as_bytes()).await.ok();

@@ -327,6 +327,58 @@ fn connected_from(answers: &[Result<Value, String>]) -> Option<bool> {
     (!ok.is_empty()).then(|| ok.iter().any(|a| says(a)))
 }
 
+/// The host holding gateway `provider`: an isolated one that registered it, else the shared one.
+async fn gateway_host(pool: &sidecar::Pool, provider: &str) -> Arc<sidecar::Sidecar> {
+    for host in pool.own.values() {
+        if host.call("gateway_connected", json!({"provider": provider}), SKILLS_DIRS_LIMIT).await.is_ok_and(|a| a["registered"] == true) {
+            return Arc::clone(host);
+        }
+    }
+    Arc::clone(&pool.shared)
+}
+
+/// One step of a chat on its gateway (the sidecar's `gateway_stream` op): `request` is
+/// `{provider, model, thinking_effort, conv_id, system, messages, tools}`, the events are the
+/// provider's `StreamEvent`s as JSON. A host that refuses or stops ends it with one error
+/// event; `stop` resolving (or the receiver dropped) sends the host `cancel`.
+pub(crate) fn gateway_stream(pool: &'static sidecar::Pool, request: Value, stop: impl std::future::Future<Output = ()> + Send + 'static) -> tokio::sync::mpsc::Receiver<Value> {
+    let (out, events) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(async move {
+        let provider = request["provider"].as_str().unwrap_or_default().trim().to_lowercase();
+        let host = gateway_host(pool, &provider).await;
+        let mut stream = match host.stream("gateway_stream", request) {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = out.send(json!({"kind": "error", "error": error})).await;
+                return;
+            }
+        };
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                item = stream.items.recv() => match item {
+                    Some(item) => {
+                        if out.send(item).await.is_err() {
+                            break;
+                        }
+                    }
+                    // the answer came (or the host went): the stream is over
+                    None => {
+                        if let Ok(Err(error)) = stream.answer.await {
+                            let _ = out.send(json!({"kind": "error", "error": error})).await;
+                        }
+                        return;
+                    }
+                },
+            }
+        }
+        let _ = host.call("cancel", json!({"target": stream.id}), SKILLS_DIRS_LIMIT).await;
+    });
+    events
+}
+
 /// The turn's refusal text when [`gateway_connected`] is `false` (`label` = the gateway's name).
 pub(crate) fn not_connected_text(label: &str, model: &str) -> String {
     format!("{label} isn't connected yet, so {model} can't answer. Connect {label} or pick another model below.")
@@ -346,6 +398,23 @@ mod tests {
         assert_eq!(connected_from(&[Err("stopped".into())]), None);
         assert_eq!(not_connected_text("OpenAI", "gpt-5"),
                    "OpenAI isn't connected yet, so gpt-5 can't answer. Connect OpenAI or pick another model below.");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_gateway_stream_tells_its_host_to_cancel() {
+        let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let host_seen = Arc::clone(&seen);
+        let pool: &'static sidecar::Pool = Box::leak(Box::new(sidecar::Pool::new(&[], move |_| sidecar::tests::fake_host(Arc::default(), Arc::default(), Arc::clone(&host_seen)), Arc::new(|_| {}))));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let mut events = gateway_stream(pool, json!({"provider": "fake", "model": "hang"}), async move {
+            let _ = stopped.await;
+        });
+        assert_eq!(events.recv().await.unwrap()["text"], "hi");
+        stop.send(()).unwrap();
+        assert!(events.recv().await.is_none(), "the stream ends on stop");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let rows = seen.lock().unwrap().clone();
+        assert_eq!(rows.last().map(|r| (r["op"].clone(), r["target"].clone())), Some((json!("cancel"), rows[0]["id"].clone())));
     }
 
     #[test]

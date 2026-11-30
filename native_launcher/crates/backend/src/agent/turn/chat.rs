@@ -181,6 +181,8 @@ pub async fn run_chat_turn_with(
     let allowed = crate::tools::groups::honour_tool_groups(&conv, tool_defs);
     let input = TurnInput { user_text, user_attachments: stored, history, system, tools: select_tools(&allowed, mode == "plan"), resume: extras.resume, ..TurnInput::default() };
 
+    let bound = model.for_chat(&conv, conv_id);
+    let model = bound.as_deref().unwrap_or(model);
     let (out, mut events) = mpsc::channel(64);
     let turn = run::run_turn(&cfg, input, model, tools, cancel, out);
     let save = async {
@@ -215,14 +217,65 @@ pub async fn run_chat_turn_with(
     Ok(())
 }
 
-/// The chat's provider. Its Store gateway streams only in the plugin sidecar, which has no
-/// op for it yet: each step ends with that error until it does.
+/// The chat's provider: [`run_chat_turn_with`] binds it to the chat as a [`ChatGateway`].
 pub struct GatewayModel;
 
 impl Model for GatewayModel {
-    fn stream(&self, _request: StepRequest, _cancel: Cancel) -> mpsc::Receiver<StreamEvent> {
-        let (send, events) = mpsc::channel(1);
-        let _ = send.try_send(error_event("The Rust runner can't reach the chat's gateway yet: the plugin sidecar has no gateway stream op."));
+    fn stream(&self, request: StepRequest, cancel: Cancel) -> mpsc::Receiver<StreamEvent> {
+        ChatGateway::default().stream(request, cancel)
+    }
+
+    fn for_chat(&self, conv: &Value, conv_id: &str) -> Option<Box<dyn Model>> {
+        Some(Box::new(ChatGateway::of(conv, conv_id)))
+    }
+}
+
+/// A chat's Store gateway: it streams in the plugin sidecar (`gateway_stream`), which
+/// resolves the key there, so no key passes through here.
+#[derive(Default)]
+pub struct ChatGateway {
+    pub provider: String,
+    pub model: String,
+    pub thinking_effort: String,
+    pub conv_id: String,
+    /// The plugin hosts; None: the app's ([`crate::plugins::pool`]).
+    pub pool: Option<&'static crate::plugins::sidecar::Pool>,
+}
+
+impl ChatGateway {
+    /// The gateway of chat `conv` (its `provider`, `model` and `thinking_effort`).
+    pub fn of(conv: &Value, conv_id: &str) -> ChatGateway {
+        let effort = text_of(&conv["thinking_effort"]);
+        ChatGateway {
+            provider: text_of(&conv["provider"]),
+            model: text_of(&conv["model"]),
+            thinking_effort: if effort.is_empty() { "off".into() } else { effort },
+            conv_id: conv_id.to_string(),
+            pool: None,
+        }
+    }
+}
+
+impl Model for ChatGateway {
+    fn stream(&self, request: StepRequest, cancel: Cancel) -> mpsc::Receiver<StreamEvent> {
+        let (send, events) = mpsc::channel(64);
+        let Some(pool) = self.pool.or_else(crate::plugins::pool) else {
+            let _ = send.try_send(error_event("The plugin host isn't running, so the chat's gateway can't answer. Restart Ducky and send again."));
+            return events;
+        };
+        let mut body = serde_json::to_value(&request).unwrap_or_else(|_| json!({}));
+        for (key, value) in [("provider", &self.provider), ("model", &self.model), ("thinking_effort", &self.thinking_effort), ("conv_id", &self.conv_id)] {
+            body[key] = json!(value);
+        }
+        let mut raw = crate::plugins::gateway_stream(pool, body, async move { cancel.wait().await });
+        tokio::spawn(async move {
+            while let Some(item) = raw.recv().await {
+                let event = serde_json::from_value(item).unwrap_or_else(|e| error_event(&format!("The gateway sent an event the runner can't read: {e}")));
+                if send.send(event).await.is_err() {
+                    return;
+                }
+            }
+        });
         events
     }
 }
@@ -369,6 +422,62 @@ mod tests {
         assert_eq!((ok.ok, ok.data.as_str(), ok.duration_ms), (true, "a\nb", 3));
         assert!(!mcp_result(&json!({"result": {"isError": true, "content": [{"type": "text", "text": "bad"}]}}), 0).ok);
         assert_eq!(mcp_result(&json!({"error": {"message": "gone"}}), 0).error, "gone");
+    }
+
+    fn fake_pool() -> &'static crate::plugins::sidecar::Pool {
+        use crate::plugins::sidecar::{tests::fake_host, Pool};
+        Box::leak(Box::new(Pool::new(&[], |_| fake_host(Arc::default(), Arc::default(), Arc::default()), Arc::new(|_| {}))))
+    }
+
+    fn gateway(model: &str) -> ChatGateway {
+        ChatGateway { provider: "fake".into(), model: model.into(), pool: Some(fake_pool()), ..ChatGateway::default() }
+    }
+
+    #[test]
+    fn the_gateway_binds_to_its_chat() {
+        let bound = ChatGateway::of(&json!({"provider": "openai", "model": "gpt"}), "c1");
+        assert_eq!((bound.provider.as_str(), bound.model.as_str(), bound.thinking_effort.as_str(), bound.conv_id.as_str()), ("openai", "gpt", "off", "c1"));
+        assert!(GatewayModel.for_chat(&json!({}), "c").is_some() && NoModel.for_chat(&json!({}), "c").is_none());
+    }
+
+    struct NoModel;
+    impl Model for NoModel {
+        fn stream(&self, _r: StepRequest, _c: Cancel) -> mpsc::Receiver<StreamEvent> {
+            mpsc::channel(1).1
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gateway_streams_its_events_in_order() {
+        let request = StepRequest { system: "s".into(), messages: Vec::new(), tools: Vec::new() };
+        let (_stop, cancel) = Cancel::new();
+        let mut events = gateway("tools").stream(request, cancel);
+        let mut kinds = Vec::new();
+        while let Some(event) = events.recv().await {
+            kinds.push(event.kind);
+            if event.kind == run::Kind::ToolCalls {
+                assert_eq!((event.tool_calls[0].name.as_str(), event.tool_calls[0].arguments["p"].clone()), ("read", json!(1)));
+            }
+        }
+        assert_eq!(kinds, vec![run::Kind::TextDelta, run::Kind::ToolCalls, run::Kind::Done]);
+    }
+
+    #[tokio::test]
+    async fn a_turn_on_a_gateway_that_says_hi_answers_hi() {
+        let (out, mut events) = mpsc::channel(64);
+        let cfg = TurnConfig { provider: "fake".into(), model: "m".into(), fmt: None };
+        let input = TurnInput { user_text: "hello".into(), ..TurnInput::default() };
+        let (_stop, cancel) = Cancel::new();
+        run::run_turn(&cfg, input, &gateway("m"), &NoTools, cancel, out).await;
+        let mut done = None;
+        while let Some(event) = events.recv().await {
+            if event.kind == "done" {
+                done = event.assistant_message;
+            }
+        }
+        let done = done.expect("a done event");
+        assert_eq!(done["content"], "hi");
+        assert_eq!(done["usage"]["input_tokens"], 3);
     }
 
     #[test]
