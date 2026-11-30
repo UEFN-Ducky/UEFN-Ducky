@@ -78,6 +78,13 @@ def both(monkeypatch, tmp_path):
     listener.close()
 
 
+@pytest.fixture
+def up(both):
+    """UEFN runs: both backends only read the listener then (``_uefn_closed``)."""
+    both[2]["uefn"] = True
+    return both
+
+
 def _island(tmp_path, folder: str, mount: str):
     root = tmp_path / folder
     root.mkdir()
@@ -94,8 +101,8 @@ def test_offline_with_uefn_closed_and_open(both) -> None:
     assert rs == py and rs["uefn_running"] is True
 
 
-def test_online_up_and_busy_and_held_by_a_popup(both) -> None:
-    fetch, listener, _running = both
+def test_online_up_and_busy_and_held_by_a_popup(up) -> None:
+    fetch, listener, _running = up
     listener.health = {"status": "ok", "uptime_sec": 65, "tick_age_sec": 0.2}
     py, rs = fetch()
     assert rs == py and rs["status_text"].startswith("Online · up 1m 05s")
@@ -107,8 +114,8 @@ def test_online_up_and_busy_and_held_by_a_popup(both) -> None:
     assert rs == py and "held by a UEFN popup for 5 s" in rs["status_text"]
 
 
-def test_a_stale_tick_twice_is_wedged(both) -> None:
-    fetch, listener, _running = both
+def test_a_stale_tick_twice_is_wedged(up) -> None:
+    fetch, listener, _running = up
     listener.health = {"status": "ok", "tick_age_sec": 30}
     first = fetch()
     second = fetch()
@@ -119,10 +126,10 @@ def test_a_stale_tick_twice_is_wedged(both) -> None:
     assert rs == py and rs["wedged"] is False
 
 
-def test_the_island_match_by_its_mount(both, tmp_path) -> None:
-    fetch, listener, _running = both
+def test_the_island_match_by_its_mount(up, tmp_path) -> None:
+    fetch, listener, _running = up
     island = _island(tmp_path, "MyIslandBJJ", "86ef2167-guid")
-    for name, match in (("86ef2167-guid", True), ("MyIslandBJJ", True), ("OtherIsland", False), ("Temp", True)):
+    for name, match in (("86ef2167-guid", True), ("MyIslandBJJ", True), ("OtherIsland", False), ("Temp", False)):  # Temp names no island: OtherIsland stands
         listener.health = {"status": "ok", "project_name": name}
         py, rs = fetch(str(island))
         assert rs == py and rs["project_match"] is match, name
@@ -131,9 +138,9 @@ def test_the_island_match_by_its_mount(both, tmp_path) -> None:
     assert rs == py and rs["project_match"] is True  # by path
 
 
-def test_a_nested_plugin_names_the_island(both, tmp_path) -> None:
+def test_a_nested_plugin_names_the_island(up, tmp_path) -> None:
     """The old layout's ``Plugins/<plugin>/<plugin>.uplugin`` stem is one of the island's names."""
-    fetch, listener, _running = both
+    fetch, listener, _running = up
     island = _island(tmp_path, "OldIsland", "root-mount")
     (island / "Plugins" / "DarkPlugin").mkdir(parents=True)
     (island / "Plugins" / "DarkPlugin" / "DarkPlugin.uplugin").write_text("{}", encoding="utf-8")
@@ -143,8 +150,8 @@ def test_a_nested_plugin_names_the_island(both, tmp_path) -> None:
         assert rs == py and rs["project_match"] is match, name
 
 
-def test_a_folder_project_is_never_a_mismatch_and_the_island_is_remembered(both, tmp_path) -> None:
-    fetch, listener, _running = both
+def test_a_folder_project_is_never_a_mismatch_and_the_island_is_remembered(up, tmp_path) -> None:
+    fetch, listener, _running = up
     folder = tmp_path / "Repo"
     folder.mkdir()
     listener.health = {"status": "ok", "project_name": "SomeIsland", "project_dir": str(folder)}

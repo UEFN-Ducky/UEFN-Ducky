@@ -62,7 +62,8 @@ def project(tmp_path, rust_store, monkeypatch):
 
 def _case(case: dict[str, Any], root: Path) -> dict[str, Any]:
     path = str(root.parent / "outside.txt") if case["path"] == "OUTSIDE" else case["path"]
-    return {"op": "write", "content": "", "from": "", "expected_hash": None, "tool": "", "mode": "enforce", "rules": [], "ctx": None, **case, "path": path}
+    return {"op": "write", "content": "", "from": "", "expected_hash": None, "tool": "", "mode": "enforce", "rules": [], "ctx": None, **case, "path": path,
+            "root": str(root)}  # Rust's probe writes in the project it is given
 
 
 def _python(case: dict[str, Any], root: Path, ai_ignore: Any, monkeypatch: Any) -> dict[str, Any]:

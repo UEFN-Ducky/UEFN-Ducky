@@ -88,7 +88,11 @@ def test_unreadable_observations_report_the_same(rust, monkeypatch) -> None:
 
 def test_the_settings_rows_and_permissions_list_match(rust, monkeypatch) -> None:
     import backend.uefn_plugins.plugin_host.tool_registry as tool_registry
+    from backend.agent.toolsets import plan_safe
 
+    # The real plugin lookups reload the installed plugins' prefixes, dropping MANIFESTS' mid-build.
+    monkeypatch.setattr(plan_safe, "_plugin_declared_plan_tools", lambda: frozenset())
+    monkeypatch.setattr(mcp_catalog, "is_plugin_tool", lambda name: name.split("__", 1)[0] == "blender" and "__" in name)
     monkeypatch.setattr(mcp_catalog, "plugin_destructive_tool_names", lambda: {"blender__render"})
     monkeypatch.setattr(tool_registry, "uefn_agent_tool_rows", lambda: [])
     monkeypatch.setattr(tool_registry, "uefn_plugin_tool_group_rows", lambda: GROUPS)

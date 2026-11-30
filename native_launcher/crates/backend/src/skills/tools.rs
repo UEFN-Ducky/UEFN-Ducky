@@ -81,8 +81,9 @@ async fn ducky_skills_open_in_studio(args: Value, _who: Value) -> Value {
     let mut params = Fields::new();
     params.insert("route".into(), json!("skills_studio"));
     params.insert("item_id".into(), json!(arg_str(&args, "pack_id").trim()));
+    // A window takes a navigate at once; with none open the wait is only how long "no" takes.
     let reply = match crate::bridge::island_host::app() {
-        Some(api) => crate::tools::panel::ui::panel_rpc(api, "navigate", params, std::time::Duration::from_secs(30)).await,
+        Some(api) => crate::tools::panel::ui::panel_rpc(api, "navigate", params, std::time::Duration::from_secs(10)).await,
         None => json!({"error": "panel not open"}),
     };
     out(&reply, &args)
@@ -378,16 +379,14 @@ fn selected(settings: &Fields) -> String {
     settings.get("uefn_project_root").filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
-/// `_read_root`: a folder as given, a known project's name or slug as its folder, else the
-/// selected project (what `""` means there).
+/// `_read_root`: a known project's path, name or slug as its folder, else the selected
+/// project (what `""` means there). A folder that is none of the person's projects is
+/// refused, as Python's is.
 async fn memory_root(args: &Value) -> Result<String, String> {
     let given = arg_str(args, "project");
     let key = given.trim().to_string();
     if key.is_empty() {
         return Ok(selected(&settings().await));
-    }
-    if Path::new(&key).is_dir() {
-        return Ok(key);
     }
     resolve_project(&given, key).await
 }

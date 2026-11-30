@@ -198,6 +198,7 @@ def test_archives_are_pythons(studio, python):
     exports = {pack: plain(python.call("export_skill_pack", pack)) for pack in ("own_pack", "ship_a", "nope_pack")}
     for pack, theirs in exports.items():
         assert _unzipped(plain(studio.rust.call("export_skill_pack", pack))) == _unzipped(theirs), pack
+    _put_back(studio.root, studio.start)  # exports write LICENSE.txt files; the imports below start alike
     blob = exports["own_pack"][1]["result"]["data_base64"]
     junk = base64.b64encode(b"not a zip").decode()
     steps = [
@@ -254,8 +255,13 @@ def test_skill_index_is_pythons(studio):
         selection.set_active_enabled_subskills(allow)
         try:
             for pack, sub, section in reads:
-                ours = _probe(studio.rust, "skill_read_subskill", pack_id=pack, subskill_id=sub, section=section, denied=denied, allow=allow)
-                assert ours == skill_index.skill_read_subskill(pack, sub, section), (pack, sub, section, denied, allow)
+                body = {"pack_id": pack, "subskill_id": sub, "section": section, "denied": denied, "allow": allow}
+                status, reply = studio.rust.request("/__rs/skills/skill_read_subskill", body)
+                try:
+                    theirs: Any = {"ok": True, "result": skill_index.skill_read_subskill(pack, sub, section)}
+                except ValueError as exc:  # a bad pack id raises; Rust answers it as an error
+                    theirs = {"ok": False, "error": str(exc)}
+                assert (status, reply) == (200, theirs), (pack, sub, section, denied, allow)
         finally:
             selection.set_active_disabled_packs(None)
             selection.set_active_enabled_subskills(None)

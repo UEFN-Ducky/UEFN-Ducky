@@ -31,8 +31,12 @@ def test_names_and_kinds(rust_store) -> None:
         assert _rs(rust_store, "is_image_tool", name=tool) == gi.is_image_tool(tool), tool
 
 
-def test_saved_media_lists_and_hydrates_alike(rust_store) -> None:
+def test_saved_media_lists_and_hydrates_alike(rust_store, monkeypatch) -> None:
+    from frontend import settings
     from frontend.ui_web import generated_images as gi
+
+    # Python's port is set once per process and an earlier test can move it; Rust's backend uses the default pair.
+    monkeypatch.setattr(settings, "PANEL_LISTENER_PORT", 4200)
 
     assert _rs(rust_store, "list") == gi.list_generated_images() == []
     first = _save(rust_store, PNG, prompt="a cät", gateway="openai.image", model="m1", filename="dir/a.png", mime="image/png", conv_id="c1")

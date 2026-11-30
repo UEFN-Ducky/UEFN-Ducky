@@ -176,7 +176,9 @@ pub async fn export_skill_pack(api: Arc<Api>, args: Fields) -> Answer {
 /// refused for its id; Python names it after its random temp file.
 pub async fn import_skill_pack_bytes(api: Arc<Api>, args: Fields) -> Answer {
     use base64::Engine;
-    let raw = match base64::engine::general_purpose::STANDARD.decode(text_arg(&args, "data_base64").trim()) {
+    // Python's `b64decode` drops every character outside the alphabet before decoding.
+    let kept: String = text_arg(&args, "data_base64").chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')).collect();
+    let raw = match base64::engine::general_purpose::STANDARD.decode(kept) {
         Ok(raw) => raw,
         Err(e) => return Ok(json!({"ok": false, "error": format!("Invalid file data: {e}")})),
     };

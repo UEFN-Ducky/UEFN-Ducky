@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from .test_files_tools import rust_tool
+from .test_files_tools import rust_tool, selected  # noqa: F401 - selected is a fixture
 from .test_tools_core import _files, _reset, project, python_call  # noqa: F401 - project is a fixture
 
 _ID = re.compile(r"custom:[0-9a-f]{12}")
@@ -102,7 +102,7 @@ def test_list_get_save_and_delete(project, rust_store, name, args) -> None:  # n
     {"template_id": "unknown"},
     {"template_id": "plugin:off-plugin:pack"},
 ], ids=lambda v: json.dumps(v)[:60])
-def test_apply(project, rust_store, args) -> None:  # noqa: F811 - the fixture
+def test_apply(project, selected, rust_store, args) -> None:  # noqa: F811 - the fixture
     _seed()
     (project / "Content" / "Verse").mkdir(parents=True)
     (project / "Content" / "Verse" / "Zebra_device.verse").write_text("taken\n", encoding="utf-8")

@@ -23,6 +23,16 @@ def _rust(rust: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 @pytest.fixture
+def memory_tools(monkeypatch):
+    """Python's project memory tools: the `uefn` Store plugin registers them and gates each call
+    on it, so they are imported here with the gate open, as with the plugin on."""
+    import backend.tools.uefn.memory  # noqa: F401 - registers project_memory_*
+    from backend.tools.support import plugin_gate
+
+    monkeypatch.setattr(plugin_gate, "require_plugin", lambda plugin_id: None)
+
+
+@pytest.fixture
 def seeded(studio):  # noqa: F811
     from backend.skills.seeding import seed_skill_packs
 
@@ -55,7 +65,7 @@ def test_setting_a_pack_for_one_chat_refuses_what_it_cannot_set(seeded) -> None:
         assert _rust(seeded.rust, "ducky_skills_set_pack", args) == python_call("ducky_skills_set_pack", args), args
 
 
-def test_memory_of_an_unknown_project_name_is_refused(rust_store) -> None:
+def test_memory_of_an_unknown_project_name_is_refused(rust_store, memory_tools) -> None:
     # The known-project names after the colon come from each backend's own store.
     for name, args in (("project_memory_list", {"project": "No Such Island 7c1 "}), ("project_memory_get", {"project": "No Such Island 7c1 ", "name": "x"})):
         ours, theirs = _rust(rust_store, name, args), python_call(name, args)
@@ -65,7 +75,7 @@ def test_memory_of_an_unknown_project_name_is_refused(rust_store) -> None:
         assert ours["content"][0]["text"].endswith(" — see ducky_list_projects.")
 
 
-def test_memory_of_an_island_named_by_its_content_mount(tmp_path, rust_store) -> None:
+def test_memory_of_an_island_named_by_its_content_mount(tmp_path, rust_store, memory_tools) -> None:
     # The fixture's Documents folder is where both backends look for islands.
     island = tmp_path / "Documents" / "Fortnite Projects" / "Island Folder"
     island.mkdir(parents=True)
@@ -149,10 +159,13 @@ def _memory_story(call, root: Path) -> list[Any]:
     return [_calm(call(name, args), root) for name, args in steps]
 
 
-def test_project_memory(tmp_path, rust_store) -> None:
-    theirs_root, ours_root = tmp_path / "python_proj", tmp_path / "rust_proj"
-    theirs_root.mkdir()
-    ours_root.mkdir()
+def test_project_memory(tmp_path, rust_store, memory_tools) -> None:
+    # Memory is only kept for the person's projects: two islands where both backends look.
+    islands = tmp_path / "Documents" / "Fortnite Projects"
+    theirs_root, ours_root = islands / "python_proj", islands / "rust_proj"
+    for root in (theirs_root, ours_root):
+        root.mkdir(parents=True)
+        (root / f"{root.name}.uefnproject").write_text(json.dumps({"title": root.name}), encoding="utf-8")
     theirs = _memory_story(python_call, theirs_root)
     ours = _memory_story(lambda name, args: _rust(rust_store, name, args), ours_root)
     assert ours == theirs

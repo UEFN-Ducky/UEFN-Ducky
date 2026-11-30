@@ -216,12 +216,16 @@ def test_lists_the_tool_servers_tools(client, tool_server) -> None:
     assert client.initialized["result"]["protocolVersion"] == "2025-06-18"
     for n in (1, 2):  # the second one may come from the kept list: the same rows
         listed = client.send([{"id": n, "method": "tools/list", "params": {}}], [n])[n]["result"]
-        assert listed["tools"] == tool_server.rows
+        if isinstance(client, StdioClient):
+            assert listed["tools"] == tool_server.rows
+        else:  # the app's Rust builds its list from the contract (plugin_gate::tools_list), not the stand-in's 30
+            assert {t["name"] for t in tool_server.rows} <= {t["name"] for t in listed["tools"]}
     assert tool_server.hellos[0]["identity"].get("conv_id") == "chat-1"
 
 
-CALLS = [("skill_search", {"query": f"verse {i}"}) for i in range(10)] + [
-    ("ducky_call_tool", {"name": "blender_render", "arguments": {"frame": i}}) for i in range(10)]
+# Not in Rust's table: Rust passes them through (skill_search and ducky_call_tool run in Rust now).
+CALLS = [("blender_scene_info", {"query": f"verse {i}"}) for i in range(10)] + [
+    ("blender_render", {"frame": i}) for i in range(10)]
 
 
 def test_twenty_calls_pass_through(client) -> None:

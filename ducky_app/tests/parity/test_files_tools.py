@@ -25,6 +25,18 @@ def rust_tool(rust: Any, root: Path, name: str, args: dict[str, Any], **who: str
     return reply
 
 
+@pytest.fixture
+def selected(project, monkeypatch):  # noqa: F811 - the fixture
+    """Python's file and template tools act on the project selected in Settings (Rust's get
+    it in the call's identity): the test's project is the selected one there. The write
+    pipeline keeps the test's env roots."""
+    from frontend.project_kind import project_root_path
+    from frontend.ui_web import project_files
+
+    monkeypatch.setattr(project_files, "_project_root", lambda: project_root_path(str(project)))
+    return project
+
+
 def _payload(result: dict[str, Any]) -> Any:
     text = result["content"][0]["text"]
     try:
@@ -45,7 +57,7 @@ def _payload(result: dict[str, Any]) -> Any:
     ("workspace_delete_file", {"relative_path": ".env"}),
     ("workspace_delete_file", {"relative_path": "missing.txt"}),
 ], ids=lambda v: v if isinstance(v, str) else json.dumps(v)[:60])
-def test_move_and_delete(project, rust_store, name, args) -> None:  # noqa: F811 - the fixture
+def test_move_and_delete(project, selected, rust_store, name, args) -> None:  # noqa: F811 - the fixture
     start = _files(project)
     theirs = python_call(name, args)
     python_disk = _files(project)
@@ -59,6 +71,7 @@ def test_move_and_delete(project, rust_store, name, args) -> None:  # noqa: F811
 def journaled(project, monkeypatch):  # noqa: F811 - the fixture
     """Python's changeset tools read the production ledger key through the runtime writer."""
     from backend.bridge.client import resolve_workspace_path
+    from backend.tools.core import changesets
     from backend.workspace import runtime
     from backend.workspace.journal import FileChangeJournal
     from backend.workspace.writer import ProjectWriter
@@ -66,6 +79,7 @@ def journaled(project, monkeypatch):  # noqa: F811 - the fixture
 
     writer = ProjectWriter(root_resolver=lambda: str(project), path_resolver=resolve_workspace_path, journal=FileChangeJournal(_changesets_storage))
     monkeypatch.setattr(runtime, "get_writer", lambda: writer)
+    monkeypatch.setattr(changesets, "get_writer", lambda: writer)  # bound by name there
     return project
 
 

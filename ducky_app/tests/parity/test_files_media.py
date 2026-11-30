@@ -31,9 +31,12 @@ def _err(call: Any) -> dict:
 
 @pytest.fixture
 def owned(monkeypatch):
+    from frontend import settings
     from frontend.ui_web import conversation_attachments as ca
 
     monkeypatch.setattr(ca, "_signed_in_account_may_open", lambda _cid: True)
+    # Python's port is set once per process and an earlier test can move it; Rust's backend uses the default pair.
+    monkeypatch.setattr(settings, "PANEL_LISTENER_PORT", 4200)
     return ca
 
 

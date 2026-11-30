@@ -9,7 +9,7 @@ point at it): never the person's real Cursor, Claude, Codex or OpenCode config.
 from __future__ import annotations
 
 import json
-import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -176,7 +176,7 @@ def test_the_probe_reads_a_stand_in_bridge(rust, tmp_path) -> None:
         "print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {}}), flush=True)\n",
         encoding="utf-8",
     )
-    python = shutil.which("python") or shutil.which("py")
+    python = sys.executable  # PATH's `python` may be the Store alias, which prints nothing
     assert probe_stdio_mcp(python, [str(script)]) == (True, "initialize OK")
     status, reply = rust.request("/__rs/mcp/ide_probe", {"command": python, "args": [str(script)]})
     assert status == 200 and reply == {"ok": True, "detail": "initialize OK"}

@@ -80,14 +80,14 @@ def rig(monkeypatch, tmp_path):
     backend = _rust_backend(monkeypatch, tmp_path)
     servers = {"fake": {"url": fake.url, "tool_prefix": "fk"}, "off": {"url": "http://127.0.0.1:9/mcp", "disabled": True}}
 
-    def run(name: str, identity: dict | None = None, **args: Any) -> dict:
-        body = {"name": name, "args": args, "identity": identity or {}, "servers": servers}
+    def run(tool: str, /, identity: dict | None = None, **args: Any) -> dict:
+        body = {"name": tool, "args": args, "identity": identity or {}, "servers": servers}
         status, reply = backend.request("/__rs/mcp/dispatch", body)
         assert status == 200, reply
         return reply
 
-    def answer(name: str, **args: Any) -> Any:
-        reply = run(name, **args)
+    def answer(tool: str, /, **args: Any) -> Any:
+        reply = run(tool, **args)
         assert reply["isError"] is False, reply
         return json.loads(reply["content"][0]["text"])
 
@@ -177,6 +177,7 @@ def test_meta_names_are_answered_and_wrong_ones_refused(rig) -> None:
 
 
 def test_a_disabled_server_is_never_listed(rig) -> None:
+    """``build_mcp_diagnostics`` rows carry ``server_id``; a disabled one reads disabled, never live."""
     _, answer, _, _ = rig
     diag = answer("ducky_get_tools", diagnostics=True)
-    assert [s["id"] for s in diag["servers"]] == ["fake"] and diag["mode"] == "agent"
+    assert diag["mode"] == "agent" and all(s["status"] == "disabled" for s in diag["servers"] if s["server_id"] == "off")

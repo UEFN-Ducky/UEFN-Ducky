@@ -5,8 +5,8 @@
 //! The upload itself is the agent providers' (`agent::providers::voice::transcribe_audio`):
 //! one copy of the key handling and the model fallback.
 //!
-//! ponytail: the "OpenAI gateway is enabled" check and the usage log line are the agent
-//! providers' (plugin registry, usage log); here a saved OpenAI key is what counts.
+//! As Python's `_openai_key`, a loaded OpenAI gateway plugin comes before the saved key.
+//! ponytail: the usage log line is the agent providers'.
 
 use std::time::Duration;
 
@@ -17,7 +17,26 @@ use crate::api::Api;
 
 const CLIENT_SECRETS_URL: &str = "https://api.openai.com/v1/realtime/client_secrets";
 
-use crate::agent::providers::voice::{openai_key, transcribe_audio};
+use crate::agent::providers::voice::transcribe_audio;
+use crate::store::pyjson::pystr;
+
+const NO_GATEWAY: &str = "OpenAI speech needs the OpenAI gateway. Live voice can use System default listen instead.";
+
+/// `"openai" in gateway_providers()`: a loaded plugin host contributes the OpenAI gateway.
+async fn openai_gateway() -> bool {
+    let Some(pool) = crate::plugins::pool() else { return false };
+    let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
+    let contributions = crate::plugins::panel_methods::merge_contributions(pool.broadcast("panel_method", asked, Duration::from_secs(10)).await);
+    contributions["llm_providers"].as_array().is_some_and(|rows| rows.iter().any(|row| pystr(&row["id"]).trim().eq_ignore_ascii_case("openai")))
+}
+
+/// `_openai_key`: the gateway first, then the saved key.
+async fn openai_key(api: &Api) -> Result<String, String> {
+    if !openai_gateway().await {
+        return Err(NO_GATEWAY.into());
+    }
+    crate::agent::providers::voice::openai_key(api).await
+}
 
 /// `_ext_for_mime`.
 pub fn ext_for_mime(mime: &str) -> &'static str {

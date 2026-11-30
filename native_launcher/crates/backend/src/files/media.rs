@@ -156,7 +156,8 @@ pub fn hydrate_attachment(raw: &Value, conv_id: &str, display: bool, may_open: b
         return raw.clone();
     }
     let conv_path = conversations_dir().join(conv_id);
-    let full = conv_path.join(&path);
+    // pathlib: `conv_path / path` writes every separator the Windows way.
+    let full: PathBuf = conv_path.join(&path).components().collect();
     let full_name = full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let shown_name = Some(s(raw, "name")).filter(|n| !n.is_empty()).unwrap_or_else(|| full_name.clone());
     if policy.denied(&full) || policy.denied_hint(&shown_name) {
@@ -193,7 +194,7 @@ pub fn hydrate_attachment(raw: &Value, conv_id: &str, display: bool, may_open: b
                 .flatten()
                 .filter_map(|fr| {
                     let rel = fr.get("path").filter(|p| crate::store::pyjson::truthy(p))?;
-                    let fp = conv_path.join(crate::store::pyjson::pystr(rel));
+                    let fp: PathBuf = conv_path.join(crate::store::pyjson::pystr(rel)).components().collect();
                     if policy.denied(&fp) {
                         return None;
                     }

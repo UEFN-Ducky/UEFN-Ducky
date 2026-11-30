@@ -136,7 +136,9 @@ fn project_from_health(health: &Value, selected_root: &str) -> (String, String, 
 /// are not read here.
 pub async fn fetch(selected_root: &str, epic_url: &str) -> Value {
     let client = listener();
-    let health = client.health(HEALTH_TIMEOUT_S).await.filter(|h| h["status"] == "ok");
+    let running = super::island_host::uefn_running().await;
+    // `listener_get_health`: no UEFN process, no connection.
+    let health = if running { client.health(HEALTH_TIMEOUT_S).await.filter(|h| h["status"] == "ok") } else { None };
     let h = health.clone().unwrap_or_default();
     let online = health.is_some();
     let busy = online && h["busy"].as_bool().unwrap_or(false);
@@ -151,7 +153,7 @@ pub async fn fetch(selected_root: &str, epic_url: &str) -> Value {
         false
     };
     let uptime = if online { h["uptime_sec"].as_f64().unwrap_or(0.0) } else { 0.0 };
-    let uefn_open = online || super::island_host::uefn_running().await;
+    let uefn_open = online || running;
     let epic_online = super::revive::epic_online(epic_url).await;
 
     let mut text = if wedged {

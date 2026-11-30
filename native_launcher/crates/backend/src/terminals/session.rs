@@ -401,12 +401,34 @@ async fn read(session: Arc<Session>, mut pipe: impl AsyncRead + Unpin) {
     }
 }
 
+/// The shell's whole tree ends when its watch is dropped unfinished (the runtime shutting
+/// down). `kill_on_drop` alone ends only Git Bash's launcher: the bash under it keeps the
+/// pipes open, the runtime's blocking pipe reads never return and the process never exits.
+struct EndTree(i64);
+
+impl Drop for EndTree {
+    fn drop(&mut self) {
+        if self.0 == 0 {
+            return;
+        }
+        let procs = crate::proc::table();
+        if let Some(name) = procs.get(&self.0).map(|proc| proc.name.clone()) {
+            crate::proc::terminate_tree(self.0, &name);
+        }
+    }
+}
+
 /// Wait for the shell to end, or end it (and its tree) when asked.
-async fn watch(session: Arc<Session>, mut child: Child, stop: oneshot::Receiver<()>) {
+async fn watch(session: Arc<Session>, child: Child, stop: oneshot::Receiver<()>) {
+    // Declared before the guard, so it drops after it: the launcher is still there to find
+    // the tree by.
+    let mut child = child;
+    let mut guard = EndTree(i64::from(session.pid));
     let ended = tokio::select! {
         ended = child.wait() => Some(ended),
         _ = stop => None,
     };
+    guard.0 = 0; // it ended, or the stop below ends its tree
     let code = match ended {
         Some(ended) => ended.ok().and_then(|status| status.code()),
         None => {

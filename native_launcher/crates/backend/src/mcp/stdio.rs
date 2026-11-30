@@ -237,7 +237,9 @@ pub fn pool() -> &'static StdioPool {
 impl StdioPool {
     fn live(&self, server: &str, block: &Value) -> Option<Arc<Child>> {
         let children = self.children.lock().unwrap_or_else(|e| e.into_inner());
-        children.get(server).filter(|c| c.alive.load(Ordering::SeqCst) && c.settings == *block).cloned()
+        // `settings` is the block's JSON text: `String == Value` would only match a JSON string.
+        let settings = block.to_string();
+        children.get(server).filter(|c| c.alive.load(Ordering::SeqCst) && c.settings == settings).cloned()
     }
 
     /// `server`'s running child, else a new one (one start at a time per server).

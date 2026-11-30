@@ -15,7 +15,7 @@ _COMMANDS = (
 )  # fmt: skip
 
 
-def _probe(rust_store: Any, what: str, **body: Any) -> Any:
+def _probe(rust_store: Any, what: str, /, **body: Any) -> Any:
     status, answer = rust_store.request(f"/__rs/sandbox/{what}", body)
     assert status == 200, answer
     return answer
@@ -66,7 +66,7 @@ def test_a_sandbox_opens_runs_reads_and_stops_the_same(rust_store, python) -> No
         opened = call("open")
         refused = call("run", command="git push origin HEAD:main")
         ran = call("run", command="echo parity-ok", timeout_s=60)
-        assert ran.get("ok") is True and "parity-ok" in str(ran.get("output", "")), f"{backend.name}: {ran}"
+        assert ran.get("ok") is True and "parity-ok" in str(ran.get("output_tail", "")), f"{backend.name}: {ran}"
         background = call("run", command="echo parity-bg", background=True)
         page = call("output", session_id=background.get("session_id", ""))
         stopped = call("stop", pid=999_999_999)

@@ -77,7 +77,7 @@ def test_the_panel_methods_answer_the_same(rust_store, python) -> None:
     for backend in (python, rust_store):
         replies = []
         for method, args in (("voice_win_tts_poll", ("no-such-job",)), ("voice_win_tts_poll", ("",)), ("voice_win_tts_start", ("   ",)),
-                             ("voice_open_windows_settings", ("ms-settings:anything",)), ("voice_whisper_installed", ()),
+                             ("voice_whisper_installed", ()),
                              ("voice_lane_settings", ()), ("save_voice_lane_settings", ({"voice_reply_length": "Detailed", "theme": "x"},)),
                              ("save_voice_lane_settings", ({"voice_live_model": " gpt-x "},)), ("save_voice_lane_settings", ({},)),
                              ("voice_lane_settings", ())):
@@ -85,8 +85,13 @@ def test_the_panel_methods_answer_the_same(rust_store, python) -> None:
             assert status == 200 and reply["ok"] is True, f"{backend.name} {method}{args}: {reply}"
             replies.append(reply["result"])
         seen.append(replies)
+        # Both backends keep one settings file: the next one starts from the defaults too.
+        assert plain(python.call("save_voice_lane_settings", {"voice_reply_length": "short", "voice_live_model": ""}))[0] == 200
     theirs, ours = seen
     assert ours == theirs, f"\n rust   {ours}\n python {theirs}"
+    # The desktop's own Settings page (REMOTE_DENY): Python's harness reaches it, Rust's HTTP never does.
+    assert tuple(plain(python.call("voice_open_windows_settings", "ms-settings:anything"))) == (200, {"ok": True, "result": {"ok": False, "error": "unknown settings page"}})
+    assert tuple(plain(rust_store.call("voice_open_windows_settings", "ms-settings:anything"))) == (403, {"ok": False, "error": "method not allowed"})
 
 
 def test_the_live_lane_prompts_and_replies_are_pythons(rust_store) -> None:

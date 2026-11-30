@@ -92,9 +92,9 @@ def test_a_table_tool_runs_in_rust_and_any_other_passes_through(setup) -> None:
     read = agent.call(1, "workspace_read_file", {"path": "notes.txt"})
     assert "hello from the island" in _text(read)
     assert "workspace_read_file" not in setup.server.called
-    echoed = agent.call(2, "skill_search", {"query": "verse"})
-    assert json.loads(_text(echoed)) == {"name": "skill_search", "arguments": {"query": "verse"}}
-    assert setup.server.called == ["skill_search"]
+    echoed = agent.call(2, "blender_scene_info", {"query": "verse"})
+    assert json.loads(_text(echoed)) == {"name": "blender_scene_info", "arguments": {"query": "verse"}}
+    assert setup.server.called == ["blender_scene_info"]
 
 
 def test_an_outside_agent_with_no_checkpoint_is_refused_with_pythons_words(setup) -> None:

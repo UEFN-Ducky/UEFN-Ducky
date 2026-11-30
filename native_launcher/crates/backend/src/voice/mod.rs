@@ -9,9 +9,7 @@
 //! `voice_lane_turn` and `voice_summarize_reply` take one completion from the voice model
 //! (`agent::providers::voice::complete_voice_text`).
 //!
-//! `voice_live_model` and `voice_reply_length` are not Settings fields: Python's
-//! `PanelSettings` never declared them, so its save dropped them and they always read as
-//! "" and "short". `save_voice_lane_settings` keeps that: it only says the keys changed.
+//! `save_voice_lane_settings` writes only `voice_live_model` and `voice_reply_length`.
 //! ponytail: Python's save also re-validated and rewrote the other fields; that stays the
 //! settings writer's (`api::settings`) job.
 
@@ -162,8 +160,23 @@ fn lane_keys(patch: Option<&Value>) -> Vec<String> {
 }
 
 async fn save_voice_lane_settings(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    use crate::store::pyjson::{pystr, truthy};
     let keys = lane_keys(args.get("patch"));
     if !keys.is_empty() {
+        crate::api::settings::load(&api).await?; // the first load imports the old settings file
+        let patch = &args["patch"];
+        let given = |key: &str| if truthy(&patch[key]) { pystr(&patch[key]) } else { String::new() };
+        let mut values = Fields::new();
+        for key in &keys {
+            let value = match key.as_str() {
+                "voice_live_model" => given(key).trim().to_string(),
+                _ => Some(given(key)).filter(|v| !v.is_empty()).unwrap_or_else(|| "short".into()).trim().to_lowercase(),
+            };
+            values.insert(key.clone(), json!(value));
+        }
+        let defaults = Fields::from_iter([("voice_live_model".to_string(), json!("")), ("voice_reply_length".to_string(), json!("short"))]);
+        let repo = api.repos.settings().await.map_err(|e| e.to_string())?;
+        repo.save_fields(values, defaults, None).await.map_err(|e| e.to_string())?;
         api.publish(vec![json!({"type": "settings_changed", "keys": keys})]);
     }
     voice_lane_settings(api, Fields::new()).await
