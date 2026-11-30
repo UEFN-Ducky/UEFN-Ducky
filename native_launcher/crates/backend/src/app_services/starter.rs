@@ -157,7 +157,9 @@ pub async fn starter_setup_status(api: Arc<Api>, _args: Fields) -> Result<Value,
         Err(error) => return Ok(json!({"ok": false, "pending_first_run": false, "gateway_ids": [], "error": error.to_string()})),
     };
     let mut out = json!({"ok": true, "pending_first_run": resume.contains_key("setup_step")});
-    out.as_object_mut().into_iter().for_each(|map| map.extend(resume));
+    if let Some(map) = out.as_object_mut() {
+        map.extend(resume);
+    }
     out["gateway_ids"] = gateway_ids.into();
     out["plugins"] = plugins.into();
     Ok(out)

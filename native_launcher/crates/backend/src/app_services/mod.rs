@@ -6,6 +6,7 @@ pub mod agent_crash_log;
 pub mod feedback;
 pub mod remote_snapshot;
 pub mod starter;
+pub mod store_admin;
 pub mod support_dump;
 pub mod uefn_beta;
 pub mod uefn_events;
@@ -33,6 +34,9 @@ pub fn methods() -> HashMap<&'static str, Method> {
         starter::starter_setup_status,
         starter::save_first_run_progress,
         support_dump::copy_support_dump,
+        store_admin::store_overview,
+        store_admin::store_table_preview,
+        store_admin::store_action,
     }
 }
 
