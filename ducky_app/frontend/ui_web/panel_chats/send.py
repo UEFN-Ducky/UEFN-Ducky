@@ -199,6 +199,7 @@ def rewind_to_message(self, conv_id: str, row_id: int, text: str = "") -> dict[s
     if not isinstance(msg, dict) or msg.get("role") != "user" or stored.strip() != (text or "").strip():
         return {"ok": False, "error": "This chat changed. Reload it and try again."}
     conv.messages = conv.messages[:index]
+    conv._cut = True  # kept as cut, even with no assistant row left
     if str(getattr(conv, "upstream_session_id", "") or "").strip():
         from backend.agent.coding_agents.session_refresh import mark_rewound
 

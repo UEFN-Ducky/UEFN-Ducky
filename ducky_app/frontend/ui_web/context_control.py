@@ -80,6 +80,7 @@ def clear_conversation_messages(conv: Conversation, project_root: str | None = N
     from backend.agent.prompt_cache import invalidate_conv_cache
 
     conv.messages = []
+    conv._cut = True  # the save writes the empty transcript, past the stub guard
     # Drop poisoned coding-agent resume sessions (e.g. huge screenshot base64).
     # Clearing messages alone left upstream_session_id and the next turn rehydrated
     # the broken Claude/Cursor session.

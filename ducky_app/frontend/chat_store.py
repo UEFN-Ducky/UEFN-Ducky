@@ -186,6 +186,9 @@ class Conversation:
     (:meth:`mark_dirty`). A save writes those below its tail by row, the tail whole."""
     _msg_rev = None
     """``conversations.msg_rev`` this copy last loaded or saved (None = unknown)."""
+    _cut = False
+    """The person cleared or cut the transcript on purpose (Reset, Restart from here): the
+    next save writes it as it is, past the stub guard that keeps stored rows."""
     _base_hashes = None
     """Each row's stored hash when this copy last read or saved it (``conv_save``'s
     ``base_hashes``; "" or None = unknown). Shared with the save snapshots, which the

@@ -64,7 +64,7 @@ def _prepare_queued(key: Any, item: tuple[Any, ...]) -> tuple[Any, ...]:
     if isinstance(key, tuple):  # a checkpoint: (payload, msgs, idx, n, now, origin)
         return (*item[:6], repo.prepare_run_message(item[0]))
     conv, project_root, origin = (*item, None)[:3]
-    messages = list(getattr(conv, "messages", None) or []) or None
+    messages = list(getattr(conv, "messages", None) or []) or ([] if conv._cut else None)
     prepared = repo.prepare_save(
         conv.to_dict(), messages, dirty_from=conv._dirty_from, dirty_rows=sorted(conv._dirty_rows),
         base_hashes=conv._base_hashes,
@@ -123,7 +123,7 @@ def _from_queue(conv: Conversation, *, with_messages: bool) -> Conversation:
     if not with_messages:
         return out
     mine = list(conv.messages or [])
-    if not mine or not any(_is_assistant(m) for m in mine):
+    if not conv._cut and (not mine or not any(_is_assistant(m) for m in mine)):
         stored = _store._repo().messages_get(conv.id)  # a stub save never blanks the stored rows
         if stored and (not mine or any(_is_assistant(m) for m in stored)):
             out.messages = stored  # rev unknown: its next save is whole
@@ -133,6 +133,7 @@ def _from_queue(conv: Conversation, *, with_messages: bool) -> Conversation:
     out.swap_messages(mine, None)
     out._dirty_from, out._msg_rev, out._base_hashes = conv._dirty_from, conv._msg_rev, conv._base_hashes
     out._dirty_rows = set(conv._dirty_rows)
+    out._cut = conv._cut  # a save of this copy keeps the clear
     return out
 
 
@@ -238,7 +239,7 @@ def _reload_if_stale(conv: Conversation) -> None:
     """A copy without the assistant rows another writer stored is given them, so its later
     saves build on them. A metadata stub (no messages) is never reloaded."""
     incoming = conv.messages or []
-    if not incoming or any(_is_assistant(m) for m in incoming):
+    if conv._cut or not incoming or any(_is_assistant(m) for m in incoming):
         return
     count, has_assistant = _store._repo().conv_message_summary(conv.id)
     if count and has_assistant and count != len(incoming):
@@ -319,7 +320,7 @@ def save_conversation(
                 if queued._msg_rev != snapshot._msg_rev:
                     snapshot._msg_rev = None  # two bases: write it whole
             snapshot._dirty_rows = {r for r in rows if r < snapshot._dirty_from}
-            if queued is not None and queued.messages and _keeps_stored_rows(snapshot.messages, queued.messages):
+            if queued is not None and queued.messages and not conv._cut and _keeps_stored_rows(snapshot.messages, queued.messages):
                 # The queued copy is what the store will hold: a stub replacing it in the
                 # queue (latest wins) must not drop its transcript.
                 snapshot.messages = list(queued.messages)
@@ -328,6 +329,7 @@ def save_conversation(
                 snapshot.messages = []  # a metadata save; loads read the host's rows
             writer = _writer()
             conv._dirty_from, conv._dirty_rows = None, set()  # the snapshot carries these changes now
+            conv._cut = False
             fut = writer.submit(conv.id, (snapshot, project_root, conv))
             _convs._held(conv)
             if wait:
@@ -352,7 +354,7 @@ def save_conversation(
                     _convs._keep_newer_placement(conv, existing)
                     _lanes._keep_stored_lanes(conv, existing)
                 disk_msgs = existing.get("messages") if isinstance(existing, dict) else None
-                if isinstance(disk_msgs, list) and disk_msgs:
+                if isinstance(disk_msgs, list) and disk_msgs and not conv._cut:
                     if not incoming_msgs:
                         conv.messages = disk_msgs
                     elif _disk_has_assistant_incoming_does_not(incoming_msgs, disk_msgs):
@@ -419,7 +421,9 @@ def _save_conversation_rows(
     incoming = list(getattr(conv, "messages", None) or [])
     messages: list[dict[str, Any]] | None = incoming
     stored_count = -1  # read only when a stub may lose rows: counting them is O(n)
-    if not incoming:
+    if conv._cut:
+        pass  # cleared or cut on purpose: the store takes it as it is
+    elif not incoming:
         messages = None  # nothing to sync (a stub, or a new chat): a metadata save
     elif not any(isinstance(m, dict) and m.get("role") == "assistant" for m in incoming):
         stored_count, stored_has_assistant = repo.conv_message_summary(conv.id)

@@ -28,6 +28,26 @@ def test_save_conversation_does_not_blank_existing_messages():
         assert fresh.messages[0]["text"] == "hello"
 
 
+def test_a_cleared_or_cut_transcript_is_saved_as_it_is():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = str(Path(tmp))
+        conv = create_conversation(PanelSettings.load(), "", title="Cut me", project_root=root)
+        conv.messages = [{"role": "user", "text": "a", "content": "a", "ts": 1}, {"role": "assistant", "content": "b"},
+                         {"role": "user", "text": "c", "content": "c", "ts": 2}]
+        save_conversation(conv, root, wait=True)
+
+        cut = load_conversation(conv.id, project_root=root)
+        cut.messages, cut._cut = cut.messages[:1], True  # Restart from here: no assistant row left
+        save_conversation(cut, root, wait=True)
+        assert [m["content"] for m in load_conversation(conv.id, project_root=root).messages] == ["a"]
+        assert cut._cut is False  # one save only
+
+        cleared = load_conversation(conv.id, project_root=root)
+        cleared.messages, cleared._cut = [], True  # Reset → conversation
+        save_conversation(cleared, root, wait=True)
+        assert load_conversation(conv.id, project_root=root).messages == []
+
+
 def test_a_running_turn_keeps_a_move_and_rename_made_while_it_works():
     from frontend.ui_web.chats.conversations import move_conversation, rename_conversation
     from frontend.ui_web.chats.folders import create_folder

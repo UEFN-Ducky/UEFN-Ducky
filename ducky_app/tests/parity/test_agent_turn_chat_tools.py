@@ -85,6 +85,11 @@ def chats(rust_store, monkeypatch):
     monkeypatch.setattr(push, "_resolve_push", lambda p=None: (lambda event: None))
     monkeypatch.setattr("backend.tools.panel.panel_ui._resolve_ask_user_conv_id", lambda: PY)
     monkeypatch.setattr(ducky_panel, "_resolve_sender", lambda sender="": PY)
+    # The shipped packs are in AppData as the app's start leaves them; Rust seeds them on a
+    # chat load, which would otherwise race Python's reset in this fresh folder.
+    from backend.skills.seeding import seed_skill_packs
+
+    seed_skill_packs()
     return rust_store
 
 
