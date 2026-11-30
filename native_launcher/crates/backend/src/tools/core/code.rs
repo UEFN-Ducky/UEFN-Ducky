@@ -411,7 +411,8 @@ fn open_file(access: &Access, args: &Value) -> Value {
     };
     let (line, column) = match (at("line"), at("column")) {
         (Ok(line), Ok(column)) => (line.max(1), column.max(1)),
-        (Err(err), _) | (_, Err(err)) => return json!({"ok": false, "error": err}),
+        // Checked in code_open_file first: pydantic refuses the call before the body runs.
+        _ => (1, 1),
     };
     let absolute = match access.resolve(&rel) {
         Ok(full) => shown(&full),
@@ -452,6 +453,13 @@ pub async fn code_list_errors(args: Value, identity: Value) -> Value {
 }
 
 pub async fn code_open_file(args: Value, identity: Value) -> Value {
+    for name in ["line", "column"] {
+        if !args.get(name).is_none_or(Value::is_null) {
+            if let Err(err) = arg_int(&args, name) {
+                return super::error("code_open_file", err);
+            }
+        }
+    }
     let call = args.clone();
     let out = with_access(&identity, move |access| open_file(access, &call)).await;
     answered("code_open_file", &args, out)

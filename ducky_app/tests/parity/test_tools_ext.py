@@ -59,8 +59,7 @@ def both(monkeypatch, tmp_path, listener, rust_exe):
 
 
 @pytest.mark.parametrize("name,args", [
-    ("get_project_info", {}),
-    ("get_level_info", {"pretty": True}),
+    # get_project_info / get_level_info are tools_uefn's Simple table (test_uefntools).
     ("list_assets", {}),
     ("list_assets", {"directory": "/Game/Props", "recursive": False, "limit": None, "fields": ["name"]}),
     ("list_assets", {"directory": "/Fortnite/"}),

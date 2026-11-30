@@ -53,6 +53,8 @@ def stand_in(monkeypatch):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
     monkeypatch.setenv("PORT", str(port))
+    # No UEFN runs here: Python would answer "offline" without connecting to the stand-in.
+    monkeypatch.setenv("UEFN_DUCKY_ALWAYS_PROBE_LISTENER", "1")
     from backend.bridge import client
 
     monkeypatch.setattr(client, "_pinned_port", port)

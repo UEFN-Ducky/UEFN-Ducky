@@ -170,7 +170,9 @@ pub fn audit_logs(files: &[PathBuf], since: f64) -> Value {
         .iter()
         .map(|b| {
             let spent = cost_by.get(b).copied().unwrap_or(0.0);
-            ((*b).to_string(), json!({"calls": calls_by.get(b).copied().unwrap_or(0), "cost_usd": round(spent, 2), "share": if total != 0.0 { round(spent / total, 3) } else { 0.0 }}))
+            // A `Counter` bucket nothing was added to is the int 0: `round(0, 2)` stays `0`.
+            let cost = if cost_by.contains_key(b) { json!(round(spent, 2)) } else { json!(0) };
+            ((*b).to_string(), json!({"calls": calls_by.get(b).copied().unwrap_or(0), "cost_usd": cost, "share": if total != 0.0 { round(spent / total, 3) } else { 0.0 }}))
         })
         .collect();
     // `sorted(key=-cost)` is stable: equal costs keep their order.
@@ -180,7 +182,7 @@ pub fn audit_logs(files: &[PathBuf], since: f64) -> Value {
         "chats": chats.len(),
         "calls": calls,
         "tokens": tokens,
-        "cost_usd": round(total, 2),
+        "cost_usd": if cost_by.is_empty() { json!(0) } else { json!(round(total, 2)) },
         "cost_by_context": by_context,
         "repeat_reads": {"repeats": repeats, "reads": reads, "share": if reads != 0 { round(repeats as f64 / reads as f64, 3) } else { 0.0 }},
         "top_chats": chats,
@@ -325,7 +327,7 @@ mod tests {
     fn unknown_models_are_counted_but_not_priced() {
         let d = dir("unpriced");
         let out = audit_logs(&[log(&d.0, &[call("m1", "r1", 10, 0, 0, "claude-future-9", json!([]))])], 0.0);
-        assert_eq!(out["cost_usd"], json!(0.0));
+        assert_eq!(out["cost_usd"], json!(0)); // Python's `sum()` of an empty Counter
         assert_eq!(out["unpriced_calls"], json!({"claude-future-9": 1}));
     }
 

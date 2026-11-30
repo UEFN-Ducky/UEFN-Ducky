@@ -151,9 +151,11 @@ def test_the_wiring_retry_is_pythons(rust_store, monkeypatch, case) -> None:
 
 
 def test_no_templates_answers_as_python(project, rust_store, monkeypatch) -> None:
+    from backend.tools.support import plugin_gate
     from backend.tools.verse import template_verify
 
     monkeypatch.setattr(template_verify, "_templates", lambda ids: [])  # no plugin host in the test
+    monkeypatch.setattr(plugin_gate, "require_plugin", lambda _pid: None)  # the app's uefn plugin is on
     args = {"template_ids": "no-such-template"}
     ours = rust_call(rust_store, project, "verse_template_verify", args)
     assert json.loads(first_text(ours)) == json.loads(template_verify.verse_template_verify(**args))

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import threading
 import time
 from typing import Any
@@ -58,10 +59,9 @@ def _scrub(value: Any, known: set[str]) -> Any:
     if isinstance(value, list):
         return [_scrub(v, known) for v in value]
     if isinstance(value, str):
-        for word in value.split("`"):
-            if len(word) == 10 and word.isalnum() and word not in known:
-                value = value.replace(word, "new")
-        return value
+        # A new step id inside text: `id` in a tick line, node_id="id" in its call.
+        return re.sub(r"(?<![0-9A-Za-z])[0-9A-Za-z]{10}(?![0-9A-Za-z])",
+                      lambda m: m[0] if m[0] in known or not any(c.isdigit() for c in m[0]) else "new", value)
     return value
 
 

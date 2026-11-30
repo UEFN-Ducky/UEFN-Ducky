@@ -174,7 +174,7 @@ pub fn save_simulation_scenario(project_root: &str, name: &str, device: &str, ev
     let path = dest_dir.join(format!("{}.json", if safe.is_empty() { "scenario" } else { &safe }));
     let payload = json!({"name": name, "device": device, "event": event, "expect_effects": expect_effects});
     let text = crate::plugins::store::manifest_text(payload.as_object().expect("an object"));
-    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    crate::skills::frontmatter::write_text(&path, &text).map_err(|e| e.to_string())?;
     Ok(json!({"ok": true, "path": rel(&path, root), "scenario": payload}))
 }
 

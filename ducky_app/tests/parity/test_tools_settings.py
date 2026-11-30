@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 
+from .test_tools_core import project  # noqa: F401 - project is a fixture
+
 CONTRACT = Path(__file__).resolve().parents[3] / "native_launcher/crates/backend/src/tools/panel/settings_schema.json"
 
 

@@ -62,7 +62,9 @@ class Site:
                 body = self.rfile.read(length) if length else b""
                 host, _, rest = self.path.lstrip("/").partition("/")
                 path = "/" + rest
-                site.seen.append({"host": host, "path": path, "method": self.command, "headers": dict(self.headers), "body": body})
+                site.seen.append({"host": host, "path": path, "method": self.command,
+                                  # Names are case-insensitive: Rust's client sends them lowercase.
+                                  "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body})
                 for want_host, prefix, data, refuse_from in site.blobs:
                     if host == want_host and path.startswith(prefix):
                         self._ranged(data, refuse_from)
@@ -228,7 +230,7 @@ def test_search_then_fetch_in_an_allowed_chat(rust, site) -> None:
     for request in site.seen:
         names = {k.lower() for k in request["headers"]}
         assert not names & {"cookie", "authorization", "x-ducky-account", "from"}, request
-        assert request["headers"]["User-Agent"].startswith("Mozilla/5.0"), request
+        assert request["headers"]["user-agent"].startswith("Mozilla/5.0"), request
         assert "Users" not in json.dumps(request["headers"]), request
 
 
@@ -267,7 +269,7 @@ def test_the_first_search_asks_and_remembers_allow(rust, site) -> None:
         time.sleep(0.1)
     assert rid, "the web_access question was not asked"
     assert not site.seen, "no web request before the answer"
-    _, answered = rust.request("/__rs/ui_rpc/respond", {"request_id": rid, "payload": {"answers": {"web_access": {"selected": ["allow"]}}}})
+    _, answered = rust.request("/__rs/ui_rpc/respond", {"request_id": rid, "payload": {"ok": True, "answers": {"web_access": {"selected": ["allow"]}}}})
     assert answered == {"ok": True, "result": True}, answered
     worker.join(timeout=20)
     assert got.get("ok") is True, got
@@ -301,7 +303,7 @@ def test_github_reads_a_repo_and_a_pull_request(rust, site) -> None:
     assert _call(rust, "web_github", {"action": "repo", "repo": "x/missing"}, "c-gh")["error"].startswith("Not found on GitHub")
     assert _call(rust, "web_github", {"action": "nope"}, "c-gh") == {"ok": False, "error": "action must be one of: search, repo, files, read, prs, pr."}
     for request in site.seen:
-        assert request["headers"]["User-Agent"] == "UEFN-Ducky" and "Cookie" not in request["headers"], request
+        assert request["headers"]["user-agent"] == "UEFN-Ducky" and "cookie" not in request["headers"], request
 
 
 def test_video_details_and_transcript(rust, site) -> None:
@@ -329,7 +331,7 @@ def test_video_details_and_transcript(rust, site) -> None:
     assert out["captions"] == {"lang": "en", "auto": True} and out["transcript_lines"] == 1
     assert "[0:01] Hello there. Second" in out["text"] and "Transcript (en, auto-generated captions):" in out["text"]
     posted = [r for r in site.seen if r["path"].startswith("/youtubei/")]
-    assert posted and "key=k1" in posted[0]["path"] and posted[0]["headers"]["X-Goog-Visitor-Id"] == "v1"
+    assert posted and "key=k1" in posted[0]["path"] and posted[0]["headers"]["x-goog-visitor-id"] == "v1"
     timed = [r for r in site.seen if r["path"].startswith("/api/timedtext")]
     assert timed and timed[0]["path"].endswith("&fmt=json3") and "fmt=srv3" not in timed[0]["path"]
 
@@ -416,8 +418,8 @@ def test_video_frames_come_from_single_segments(rust, site, tmp_path) -> None:
     late = _call(rust, "web_video", {"url": VID, "frames": [3.5]}, "c-frames")
     assert late["ok"] is False and late["error"].startswith("YouTube shares only about the first minute") and late["frames"] == []
     for request in (r for r in site.seen if r["host"] == "rr1.googlevideo.com"):
-        assert request["headers"]["Range"].startswith("bytes=") and "Cookie" not in request["headers"], request
-        assert request["headers"]["User-Agent"].startswith("com.google.android.youtube/"), request
+        assert request["headers"]["range"].startswith("bytes=") and "cookie" not in request["headers"], request
+        assert request["headers"]["user-agent"].startswith("com.google.android.youtube/"), request
 
 
 @needs_ffmpeg
@@ -476,8 +478,8 @@ def test_audio_is_transcribed_through_the_saved_key(rust, site, tmp_path) -> Non
     posted = [r for r in site.seen if r["host"] == "api.openai.com"]
     assert len(posted) == 1 and posted[0]["method"] == "POST"
     sent = posted[0]
-    assert sent["headers"]["Authorization"] == "Bearer sk-made-up-0" and sent["headers"]["User-Agent"] == "UEFN-Ducky"
+    assert sent["headers"]["authorization"] == "Bearer sk-made-up-0" and sent["headers"]["user-agent"] == "UEFN-Ducky"
     assert b'name="model"\r\n\r\ngpt-4o-mini-transcribe\r\n' in sent["body"] and b'filename="dictation.mp3"' in sent["body"]
-    assert "Users" not in json.dumps(sent["headers"]) and "Cookie" not in sent["headers"]
+    assert "Users" not in json.dumps(sent["headers"]) and "cookie" not in sent["headers"]
     cache = tmp_path / "UEFN-Ducky" / "cache" / "web_video"
     assert (cache / f"{VID}_140.audio").read_bytes() == data and not (cache / f"{VID}.transcribe.mp3").exists()

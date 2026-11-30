@@ -267,9 +267,11 @@ def test_epic_session_status_reads_as_python(rust_store, raw) -> None:
 
 
 def _suite(monkeypatch, root, name: str, args: dict[str, Any]) -> Any:
+    from backend.tools.support import plugin_gate
     from backend.tools.tester import suite
 
     monkeypatch.setattr(suite, "_project_root", lambda: str(root))
+    monkeypatch.setattr(plugin_gate, "require_plugin", lambda _pid: None)  # the app's uefn plugin is on
     return json.loads(getattr(suite, name)(**args))
 
 

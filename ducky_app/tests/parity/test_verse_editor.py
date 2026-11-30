@@ -1435,7 +1435,7 @@ def test_agent_sync_shows_an_agents_write_in_the_editor_and_its_file_edit(editor
     assert sum(action["type"] == "scroll_to" for action in theirs["diffs"][6]) == 12
     assert theirs["read"] == [None, "a := 1\n"] and theirs["read other"] == [None, None]
     batch, seeded = theirs["write"]
-    assert batch["conv_id"] == "c1" and batch["actions"][0] == {"type": "open_file", "path": "Content/a.verse", "activate": False} and seeded == write["content"]
+    assert batch["conv_id"] == "c1" and batch["actions"][0] == {"type": "open_file", "path": "Content/a.verse", "activate": False} and seeded == "a := 1\n# after\n"
     assert theirs["unchanged"]["actions"] == [{"type": "apply_content", "path": "Content/a.verse", "text": "same\n"}] and theirs["not verse"] is None
     assert [event["type"] for event in theirs["landed"]] == ["editor_batch", "file_sync"] and theirs["landed"][1]["path"] == "Content/Sub/B.verse"
     assert (theirs["landed meta"]["before"], theirs["landed meta"]["after"]) == ("b := 2\n", "b := 22\n")

@@ -10,10 +10,13 @@ use super::{arg_str, text};
 
 const SOURCE: &str = include_str!("../../../../../../ducky_app/backend/tools/core/editor_api_hints.py");
 
+/// The source as Python reads it: a Windows checkout's `\r\n` is `\n` in its strings.
+static NORMALIZED: LazyLock<String> = LazyLock::new(|| SOURCE.replace("\r\n", "\n"));
+
 /// `NAME = """..."""` blocks of the Python file, each `.strip()`ped.
 static HINTS: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
     let mut out = HashMap::new();
-    let mut rest = SOURCE;
+    let mut rest: &'static str = NORMALIZED.as_str();
     while let Some(at) = rest.find(" = \"\"\"") {
         let name = rest[..at].rsplit('\n').next().unwrap_or_default().trim();
         let body = &rest[at + 6..];

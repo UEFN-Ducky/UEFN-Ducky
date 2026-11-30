@@ -72,6 +72,15 @@ def first_text(result: dict[str, Any]) -> str:
     return result["content"][0]["text"]
 
 
+def same_refusal(ours: dict[str, Any], theirs: dict[str, Any], name: str, field: str) -> None:
+    """An argument pydantic refuses: both are errors of this tool naming the field (pydantic's own
+    wording carries its version and docs URL, which Rust does not copy)."""
+    for reply in (ours, theirs):
+        assert reply["isError"] is True, reply
+        assert first_text(reply).startswith(f"Error executing tool {name}: "), reply
+        assert field in first_text(reply), reply
+
+
 def test_rust_lists_its_tools_with_the_contract_schemas(rust_store) -> None:
     status, reply = rust_store.request("/__rs/tools/list")
     assert status == 200
@@ -320,6 +329,10 @@ def test_write_tools(project, rust_store, name, args) -> None:
     python_disk = _files(project)
     _reset(project, start)
     ours = rust_call(rust_store, project, name, args)
+    if args.get("edits") == ["junk"]:
+        same_refusal(ours, theirs, name, "edit")
+        assert _files(project) == python_disk
+        return
     # Only Rust's writer journals here (the Python one runs without the panel's adapters).
     drop = lambda r: {**r, "content": [{**b, "text": json.dumps({k: v for k, v in json.loads(b["text"]).items() if k != "changeset"}, ensure_ascii=False)} if not r["isError"] else b for b in r["content"]]}  # noqa: E731
     assert drop(ours) == drop(theirs)
@@ -378,6 +391,14 @@ def _as(rust: Any, root: Path, name: str, args: dict[str, Any], **who: str) -> A
     return json.loads(reply["content"][0]["text"]) if not reply.get("isError") and "content" in reply else reply
 
 
+def _end_run(project: Path, run_id: str) -> None:
+    """The agent turn's end, as the app records it in the ledger both backends share."""
+    from backend.workspace.journal import FileChangeJournal
+    from frontend.ui_web.workspace_bootstrap import _changesets_storage
+
+    FileChangeJournal(_changesets_storage).end_run(run_id, "done", project_root=str(project))
+
+
 def test_changesets_read_and_archive_an_agent_run(project, rust_store) -> None:
     agent = {"conv_id": "c1", "run_id": "run-1"}
     _as(rust_store, project, "workspace_write_file", {"relative_path": "new.txt", "content": "hello\n"}, **agent)
@@ -389,6 +410,7 @@ def test_changesets_read_and_archive_an_agent_run(project, rust_store) -> None:
     assert refused["isError"] and "Only the chat that made these changes" in refused["content"][0]["text"]
     bulk = _as(rust_store, project, "changeset_archive", {"conv_id": "c1"}, **agent)
     assert bulk["isError"] and "Bulk archive is for the user" in bulk["content"][0]["text"]
+    _end_run(project, "run-1")  # an open run is never archived: its turn ends first
     assert _as(rust_store, project, "changeset_archive", {"run_id": "run-1"}, **agent) == {"ok": True, "updated": 1}
     assert _as(rust_store, project, "changeset_list", {"archived": "live"})["runs"] == []
     assert _as(rust_store, project, "changeset_list", {"archived": "archived"})["runs"][0]["revert_locked"] is True
@@ -439,13 +461,17 @@ def test_code_open_file_refusals(project, rust_store, args) -> None:
     reply = _as(rust_store, project, "code_open_file", args)
     if reply == {"error": "code_open_file is not a Rust tool"}:
         return  # no app in this process: it passes through
-    assert reply == json.loads(first_text(python_call("code_open_file", args))) or reply.get("isError"), reply
+    assert reply.get("isError") or reply == json.loads(first_text(python_call("code_open_file", args))), reply
 
 
 # A project folder Claude Code has no logs for: nothing of the person's is read.
 @pytest.mark.parametrize("args", [{}, {"days": 0}, {"days": "3", "pretty": True}, {"days": "x"}])
 def test_token_audit_of_a_project_with_no_logs(project, rust_store, args) -> None:
-    same(rust_store, project, "ducky_token_audit", {"project": str(project / "no-logs-7c1f3"), **args})
+    call = {"project": str(project / "no-logs-7c1f3"), **args}
+    if args.get("days") == "x":
+        same_refusal(rust_call(rust_store, project, "ducky_token_audit", call), python_call("ducky_token_audit", call), "ducky_token_audit", "days")
+        return
+    same(rust_store, project, "ducky_token_audit", call)
 
 
 def test_the_other_seats_tools_join_the_rust_list(rust_store) -> None:
@@ -474,7 +500,8 @@ def test_an_agent_read_is_noted_for_its_run(project, rust_store) -> None:
     agent = {"conv_id": "c-read-1", "run_id": "run-read"}
     _as(rust_store, project, "workspace_write_file", {"relative_path": "seen.txt", "content": "one\n"}, **agent)
     (project / "seen.txt").write_text("two\n")
-    _as(rust_store, project, "workspace_read_file", {"relative_path": "seen.txt"}, **agent)
+    status, read = rust_store.request("/__rs/tools/call/workspace_read_file", {"args": {"relative_path": "seen.txt"}, "identity": {"project_root": str(project), **agent}})
+    assert status == 200 and read["isError"] is False, read
     run = FileChangeJournal(_changesets_storage).get_run("run-read", project_root=str(project))
     assert "seen.txt" in run.get("seen", {})
 
@@ -486,7 +513,8 @@ def test_allow_everything_overrides_ask_before_changes(project, rust_store) -> N
     kv.set_doc("workspace_state", "agent_mode:c-ask-1", "ask")
     kv.set_doc("workspace_state", "agent_allow:c-ask-1", ["*"])
     try:
-        assert _as(rust_store, project, "workspace_write_file", {"relative_path": "allowed.txt", "content": "ok\n"}, **agent)["ok"] is True
+        wrote = _as(rust_store, project, "workspace_write_file", {"relative_path": "allowed.txt", "content": "ok\n"}, **agent)
+        assert wrote.get("bytes_written") == 3 and wrote["changeset"]["outcome"] == "ok", wrote
         assert (project / "allowed.txt").read_text() == "ok\n"
     finally:
         kv.delete_doc("workspace_state", "agent_allow:c-ask-1")
@@ -500,6 +528,7 @@ def test_a_group_lists_its_runs_and_its_leader_archives_them(project, rust_store
     assert _as(rust_store, project, "changeset_list", {"group_id": " g2 "})["runs"] == []
     other = _as(rust_store, project, "changeset_archive", {"run_id": "run-g"}, conv_id="l2", leader_conv_id="l2", group_id="g2")
     assert other["isError"] and "Only the chat that made these changes" in other["content"][0]["text"]
+    _end_run(project, "run-g")
     lead = {"conv_id": "l1", "leader_conv_id": "l1", "group_id": "g1"}
     assert _as(rust_store, project, "changeset_archive", {"run_id": "run-g"}, **lead) == {"ok": True, "updated": 1}
 
