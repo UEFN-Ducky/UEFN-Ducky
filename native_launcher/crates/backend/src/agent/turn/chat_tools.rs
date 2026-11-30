@@ -114,12 +114,19 @@ async fn load(api: &Api, conv_id: &str) -> Result<Map<String, Value>, String> {
 }
 
 /// `save_conversation`; `messages: Some(vec![])` clears the transcript.
-async fn save(api: &Api, mut doc: Map<String, Value>, messages: Option<Vec<Value>>) -> Result<(), String> {
+async fn save(api: &Api, doc: Map<String, Value>, messages: Option<Vec<Value>>) -> Result<(), String> {
+    save_doc(api, doc, messages, true).await
+}
+
+/// `save_conversation(touch_updated=touch)`.
+async fn save_doc(api: &Api, mut doc: Map<String, Value>, messages: Option<Vec<Value>>, touch: bool) -> Result<(), String> {
     let chats = api.repos.chats().await.map_err(failed)?;
     let who = api.repos.who().await.map_err(failed)?;
     let project_id = chats.conv_project_id(who.id.clone(), pystr(field(&doc, "id"))).await.map_err(failed)?.unwrap_or_else(|| ONE_LIST.into());
     doc.remove("messages");
-    doc.insert("updated".into(), json!(crate::store::now()));
+    if touch {
+        doc.insert("updated".into(), json!(crate::store::now()));
+    }
     let save = Save { project_id, doc, messages, dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
     chats.conv_save(who, save).await.map_err(failed)?;
     Ok(())
@@ -178,7 +185,7 @@ fn setting(settings: &Map<String, Value>, name: &str, default: i64) -> i64 {
 }
 
 /// `should_compress(force=False)`; `limit` is the chat's model window when it is listed.
-fn should_compress(messages: &[Value], keep: i64, through: i64, summary: &str, settings: &Map<String, Value>, limit: Option<i64>) -> bool {
+pub(crate) fn should_compress(messages: &[Value], keep: i64, through: i64, summary: &str, settings: &Map<String, Value>, limit: Option<i64>) -> bool {
     let count = messages.len() as i64;
     let foldable = (count - keep).max(0);
     if foldable <= 0 || foldable <= through {
@@ -409,6 +416,39 @@ async fn get_chat_context(api: &Arc<Api>, args: &Value) -> Out {
         "has_context_summary": !summary.trim().is_empty(),
     }))
 }
+/// `compress_chat_context` (`compress_conversation(force=True)`): the chat's older turns
+/// folded into its rolling summary, saved on the chat where the meter reads it.
+pub(crate) async fn compress_chat(api: Arc<Api>, args: Map<String, Value>) -> Out {
+    let args = Value::Object(args);
+    let doc = match load(&api, arg_str(&args, "conv_id").trim()).await {
+        Ok(doc) => doc,
+        Err(error) => return Ok(json!({"ok": false, "error": error})),
+    };
+    let meter = Meter::load(&api).await?;
+    let window = meter.chat_window(&doc);
+    let use_llm = args.get("use_llm").is_none_or(|_| arg_bool(&args, "use_llm"));
+    compress_doc(&api, doc, &meter.settings, window, use_llm).await
+}
+
+/// [`compress_chat`] on a loaded chat.
+/// ponytail: no `_maybe_extract_durable` (project-memory notes from the digest) yet.
+async fn compress_doc(api: &Api, mut doc: Map<String, Value>, settings: &Map<String, Value>, window: Option<i64>, use_llm: bool) -> Out {
+    use crate::agent_host::context_memory::{compress, summary_model, Summary};
+    let messages = messages(&doc);
+    let keep = keep_last_messages(field(settings, "memory_keep_last_messages"));
+    let prior = Summary { text: s(field(&doc, "context_summary")), through: int(field(&doc, "context_summary_through")), tokens: int(field(&doc, "context_summary_tokens")) };
+    let should = should_compress(&messages, keep, prior.through, &prior.text, settings, window);
+    let model = use_llm.then(|| summary_model(settings));
+    let (saved, answer) = compress(&messages, keep, &prior, should, true, model.as_deref()).await;
+    if let Some(summary) = saved {
+        doc.insert("context_summary".into(), json!(summary.text));
+        doc.insert("context_summary_through".into(), json!(summary.through));
+        doc.insert("context_summary_tokens".into(), json!(summary.tokens));
+        save_doc(api, doc, None, false).await?;
+    }
+    Ok(answer)
+}
+
 /// `ducky_get_chat_context`'s answer: the chat, its `usage`, then its memory.
 #[allow(clippy::too_many_arguments)]
 fn with_memory(doc: &Map<String, Value>, usage: Map<String, Value>, messages: &[Value], keep: i64, summary: &str, through: i64, tokens: i64, settings: &Map<String, Value>, window: Option<i64>) -> Value {
@@ -661,5 +701,27 @@ mod tests {
         assert!(!should_compress(&long[..21], 20, 0, "", &settings, None));
         assert!(should_compress(&long, 20, 0, "", &settings, Some(1500)));
         assert_eq!(json_tokens(&json!({"a": "é"})), estimate("{\"a\": \"\\u00e9\"}".len()));
+    }
+
+    #[tokio::test]
+    async fn a_saved_summary_is_what_the_next_status_reads() {
+        let dir = std::env::temp_dir().join(format!("ducky-compress-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let rows: Vec<Value> = (0..45).map(|n| json!({"role": if n % 2 == 0 { "user" } else { "assistant" }, "content": format!("m{n}")})).collect();
+        let doc = json!({"id": "conv-compress", "title": "t", "updated": 1.0}).as_object().cloned().unwrap();
+        save_doc(&api, doc, Some(rows.clone()), false).await.unwrap();
+        let settings = Map::new();
+        let answer = compress_doc(&api, load(&api, "conv-compress").await.unwrap(), &settings, None, false).await.unwrap();
+        assert_eq!((answer["compressed"].clone(), answer["method"].clone()), (json!(true), json!("mechanical")), "{answer}");
+        let doc = load(&api, "conv-compress").await.unwrap();
+        let (summary, through) = (s(field(&doc, "context_summary")), int(field(&doc, "context_summary_through")));
+        assert!(summary.starts_with("Original goal: m0"), "{summary}");
+        assert_eq!(through, answer["context_summary_through"].as_i64().unwrap());
+        assert_eq!(int(field(&doc, "context_summary_tokens")), answer["context_summary_tokens"].as_i64().unwrap());
+        assert_eq!(field(&doc, "updated"), &json!(1.0), "a compress keeps the chat's updated time");
+        let status = with_memory(&doc, Map::new(), &messages(&doc), 20, &summary, through, 0, &settings, None);
+        assert_eq!((status["has_context_summary"].clone(), status["compress_recommended"].clone()), (json!(true), json!(false)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

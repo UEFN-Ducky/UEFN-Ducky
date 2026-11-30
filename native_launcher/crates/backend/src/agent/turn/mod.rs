@@ -53,7 +53,10 @@ use run::{BoxFuture, Cancel, Gate, Model, StepRequest, StreamEvent, ToolRecord, 
 
 /// The turn's panel methods: none yet (see the switch above).
 pub fn methods() -> HashMap<&'static str, Method> {
-    HashMap::new()
+    HashMap::from([(
+        "compress_chat_context",
+        Method { run: |api, args| Box::pin(chat_tools::compress_chat(api, args)), reach: crate::api::Reach::Anyone },
+    )])
 }
 
 /// The parity tests' probe (`/__rs/agent/turn/{what}`), only under the tests.

@@ -20,6 +20,7 @@ pub mod verse_editor;
 // The areas: each folder gives `methods()` (merged by `api::methods`) and
 // `routes(Arc<api::Api>) -> Router` (its test routes, merged under the parity tests).
 pub mod agent;
+pub mod agent_host;
 pub mod bridge;
 pub mod ducky_link;
 pub mod files;
@@ -127,7 +128,7 @@ fn routes(api: Arc<api::Api>) -> Router {
         // Each area's own test routes.
         // `mcp::routes` holds `/mcp` itself and the tests' MCP probes.
         mcp = mcp::routes(Arc::clone(&api));
-        let areas: [fn(Arc<api::Api>) -> Router; 20] = [
+        let areas: [fn(Arc<api::Api>) -> Router; 21] = [
             files::routes,
             search::routes,
             skills::routes,
@@ -144,6 +145,7 @@ fn routes(api: Arc<api::Api>) -> Router {
             plugins::routes,
             panel_rest::routes,
             panel_misc::routes,
+            agent_host::routes,
             team_sync::routes,
             live::routes,
             sources::routes,
