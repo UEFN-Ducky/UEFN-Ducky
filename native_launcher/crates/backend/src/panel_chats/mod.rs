@@ -45,6 +45,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ("duplicate_agent_profile", Method { run: |api, args| Box::pin(profiles::duplicate_agent_profile(api, args)), reach: Reach::Anyone }),
         ("save_chat_file", Method { run: |api, args| Box::pin(conversations::save_chat_file(api, args)), reach: Reach::Anyone }),
         ("create_conversation", Method { run: |api, args| Box::pin(conversations::create_conversation(api, args)), reach: Reach::Anyone }),
+        ("finish_first_run_setup", Method { run: |api, args| Box::pin(conversations::finish_first_run_setup(api, args)), reach: Reach::Anyone }),
         ("apply_ducky_config", Method { run: |api, args| Box::pin(conversations::apply_ducky_config(api, args)), reach: Reach::Anyone }),
         ("get_conversation_skills", Method { run: |api, args| Box::pin(conversations::get_conversation_skills(api, args)), reach: Reach::Anyone }),
         ("set_conversation_skills", Method { run: |api, args| Box::pin(conversations::set_conversation_skills(api, args)), reach: Reach::Anyone }),
@@ -122,6 +123,10 @@ pub async fn probe(api: &Api, function: &str, body: &Value) -> Value {
         }
         "fake_provider" => {
             send::set_fake_provider(&s("url"));
+            json!(true)
+        }
+        "fake_catalog" => {
+            conversations::set_fake_catalog(&body["catalog"]);
             json!(true)
         }
         "rewind" => send::probe_rewind(body),

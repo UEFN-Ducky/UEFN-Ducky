@@ -3,11 +3,6 @@
 //! chats run. Every turn is a run of `agent::turn::state::RUNS`, so a Stop and a steer
 //! reach it. A turn runs on the chat's own runner (`agents::chat_turn`, the
 //! `agent_runner` switch), and what came in meanwhile runs right after it in the same run.
-//!
-//! ponytail: no gateway "not connected" check (no Rust credential resolver; the turn's own
-//! error says it), a one-chat turn's files are not stored on its row (`run_chat_turn`
-//! takes no attachments), and Continue reruns the last message, dropping the partial reply
-//! (`run_chat_turn` takes no resume). Each needs that turn API first.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -21,7 +16,8 @@ use crate::agent::cli::agents::{agent_key, Registration, Registry};
 use crate::agent::providers::models::chat_model_choice;
 use crate::agent::teams::group_turn::{cancel_group_run, list_group_running_ids, run_group_turn};
 use crate::agent::turn::pricing::{Gateways, Models};
-use crate::agent::turn::run::Cancel;
+use crate::agent::turn::chat::{self as chat, TurnExtras};
+use crate::agent::turn::run::{AgentEvent, Cancel, Tools};
 use crate::agent::turn::state::{HELD_FOR_MODEL, RUNS};
 use crate::api::{uuid4, Api};
 use crate::store::pyjson::{float, pystr, truthy};
@@ -67,14 +63,53 @@ fn agent_id(value: &str) -> String {
 /// enabled plugin offers is "ducky". With no plugin host, the key as typed.
 pub(super) async fn resolve_agent(value: &str) -> String {
     let key = agent_id(value);
-    let Some(pool) = crate::plugins::pool().filter(|_| key != "ducky") else { return key };
-    let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
-    let contributions = crate::plugins::panel_methods::merge_contributions(pool.broadcast("panel_method", asked, Duration::from_secs(10)).await);
-    let rows = contributions["llm_coding_agents"].as_array().cloned().unwrap_or_default();
+    let rows = if key == "ducky" { Vec::new() } else { contributed("llm_coding_agents").await };
     if rows.is_empty() {
         return key;
     }
     registry(rows).normalize(Some(value))
+}
+
+/// One list of the plugin hosts' contributions (`get_contributions()[name]`); none with no host.
+async fn contributed(name: &str) -> Vec<Value> {
+    let Some(pool) = crate::plugins::pool() else { return Vec::new() };
+    let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
+    let contributions = crate::plugins::panel_methods::merge_contributions(pool.broadcast("panel_method", asked, Duration::from_secs(10)).await);
+    contributions[name].as_array().cloned().unwrap_or_default()
+}
+
+/// `_provider_label`: a gateway's name as Settings -> LLMs shows it (OpenAI, not openai).
+async fn provider_label(provider: &str) -> String {
+    let pid = provider.trim().to_lowercase();
+    let row = contributed("llm_providers").await.into_iter().find(|row| pystr(&row["id"]).trim().to_lowercase() == pid && !row["id"].is_null());
+    let label = row.map(|row| if truthy(&row["label"]) { pystr(&row["label"]).trim().to_string() } else { String::new() }).unwrap_or_default();
+    match (label.is_empty(), provider.is_empty()) {
+        (false, _) => label,
+        (true, false) => provider.to_string(),
+        (true, true) => "This model's AI service".into(),
+    }
+}
+
+/// A Ducky-agent turn's gateway, saved on the chat when it changed; false (its refusal
+/// pushed) when that gateway is not connected.
+async fn gateway_ready(api: &Api, project_id: &str, doc: &mut Map<String, Value>, model: &str) -> Result<bool, String> {
+    let recorded = field(doc, "provider").trim().to_string();
+    let mut provider = Models::load(api).await.resolve_provider(model, &recorded, &Gateways::default());
+    if provider.is_empty() {
+        provider = field(&super::conversations::settings(api).await?, "agent_provider");
+    }
+    if !provider.is_empty() && provider != recorded.to_lowercase() {
+        doc.insert("provider".into(), json!(provider));
+        save(api, project_id, doc.clone(), None).await?;
+    }
+    if crate::plugins::gateway_connected(api, &provider).await.unwrap_or(false) {
+        return Ok(true);
+    }
+    let label = provider_label(&provider).await;
+    let conv_id = field(doc, "id");
+    api.publish(vec![json!({"type": "provider_not_connected", "conv_id": conv_id, "provider": provider, "label": label, "model": model})]);
+    error(api, &conv_id, &crate::plugins::not_connected_text(&label, model));
+    Ok(false)
 }
 
 fn registry(rows: Vec<Value>) -> Registry {
@@ -167,7 +202,7 @@ fn queue_person_send(conv_id: &str, text: &str, mode: &str, attachments: Vec<Val
 
 /// What waited for the turn that just ended, as the next turns: the agents' messages and
 /// the person's texts the turn did not take as a steer (one turn), then each send with files.
-fn next_turns(conv_id: &str, mode: &str) -> Vec<(String, String)> {
+fn next_turns(conv_id: &str, mode: &str) -> Vec<(String, String, TurnExtras)> {
     let (agents, sends) = RUNS.take_pending(conv_id);
     let queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id).unwrap_or_default();
     let steer = STEER.lock().unwrap_or_else(|e| e.into_inner());
@@ -175,33 +210,55 @@ fn next_turns(conv_id: &str, mode: &str) -> Vec<(String, String)> {
     texts.extend(queued.into_iter().filter(|(sid, _)| !steer.was_delivered(conv_id, sid)).map(|(_, text)| text));
     let mut out = Vec::new();
     if !texts.is_empty() {
-        out.push((texts.join("\n\n"), mode.to_string()));
+        out.push((texts.join("\n\n"), mode.to_string(), TurnExtras::default()));
     }
-    out.extend(sends.iter().map(|send| (pystr(&send["text"]), pystr(&send["mode"]))));
+    out.extend(sends.iter().map(|send| {
+        let extras = TurnExtras { attachments: send["attachments"].as_array().cloned().unwrap_or_default(), ..TurnExtras::default() };
+        (pystr(&send["text"]), pystr(&send["mode"]), extras)
+    }));
     out
 }
 
+fn fake_provider() -> Option<String> {
+    FAKE_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The turn runs here (`run_chat_turn`): the probe's provider or the `agent_runner` switch.
+async fn runs_here(api: &Api) -> bool {
+    fake_provider().is_some() || chat::rust_runs_chats(api).await
+}
+
 /// One turn on the chat's runner, or on the probe's provider.
-async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, cancel: Cancel) {
-    let fake = FAKE_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let Some(url) = fake else {
+async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras: TurnExtras, cancel: Cancel) {
+    if !runs_here(api).await {
+        // ponytail: the Python runner's `/__panel_run` takes the text only, so a send's files
+        // reach it as the text alone; a Continue there was already cut back in `run_message`.
         return crate::agent::turn::agents::chat_turn(conv_id, "", mode)(text.to_string(), cancel).await;
-    };
+    }
     let run_id = RUNS.run_id(conv_id).unwrap_or_default();
-    let model = crate::agent::turn::chat::HttpModel { url };
-    let sink = |_: &crate::agent::turn::run::AgentEvent, push: Option<&Value>| api.publish(push.cloned().into_iter().collect());
-    let tools = crate::agent::turn::chat::NoTools;
-    if let Err(e) = crate::agent::turn::chat::run_chat_turn(api, conv_id, &run_id, mode, text, &model, &tools, &[], cancel, &sink).await {
+    let sink = |_: &AgentEvent, push: Option<&Value>| api.publish(push.cloned().into_iter().collect());
+    let ran = match fake_provider() {
+        Some(url) => chat::run_chat_turn_with(api, conv_id, &run_id, mode, text, &chat::HttpModel { url }, &chat::NoTools, &[], cancel, &sink, extras).await,
+        None => {
+            let opened = chat::McpTools::open(Arc::clone(api), conv_id, &run_id).await;
+            let (tools, defs): (&dyn Tools, Vec<Value>) = match &opened {
+                Some((tools, defs)) => (tools as &dyn Tools, defs.clone()),
+                None => (&chat::NoTools, Vec::new()),
+            };
+            chat::run_chat_turn_with(api, conv_id, &run_id, mode, text, &chat::GatewayModel, tools, &defs, cancel, &sink, extras).await
+        }
+    };
+    if let Err(e) = ran {
         error(api, conv_id, &e);
     }
 }
 
 /// The chat's run: its turn, then whatever came in meanwhile, until a Stop or nothing waits.
-async fn turns(api: Arc<Api>, conv_id: String, mode: String, first: String, cancel: Cancel) {
-    let mut queue = vec![(first, mode)];
+async fn turns(api: Arc<Api>, conv_id: String, mode: String, first: String, extras: TurnExtras, cancel: Cancel) {
+    let mut queue = vec![(first, mode, extras)];
     while !queue.is_empty() && !cancel.is_set() {
-        let (text, mode) = queue.remove(0);
-        one_turn(&api, &conv_id, &mode, &text, cancel.clone()).await;
+        let (text, mode, extras) = queue.remove(0);
+        one_turn(&api, &conv_id, &mode, &text, extras, cancel.clone()).await;
         if queue.is_empty() && !cancel.is_set() {
             queue = next_turns(&conv_id, &mode);
         }
@@ -235,23 +292,32 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
         api.publish(vec![json!({"type": "model_needed", "conv_id": conv_id, "held": held, "text": why})]);
         return Ok(HELD_FOR_MODEL.into());
     }
-    let text = if resume {
-        let mut messages = doc.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
-        let Some(last) = messages.iter().rposition(|m| m["role"] == "user") else {
-            error(api, conv_id, "Nothing to continue");
-            return Ok(String::new());
-        };
-        let again = pystr(&messages[last]["text"]);
-        let again = if again.is_empty() { pystr(&messages[last]["content"]) } else { again };
-        messages.truncate(last);
-        save(api, &project_id, doc, Some(messages)).await?;
-        again
-    } else {
-        text.to_string()
+    // The probe's provider needs no gateway (Python's tests stub the credential).
+    if agent_id(&field(&doc, "coding_agent")) == "ducky" && fake_provider().is_none() && !gateway_ready(api, &project_id, &mut doc, &chosen).await? {
+        return Ok(String::new());
+    }
+    let mut messages = doc.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+    let last_user = messages.iter().rposition(|m| m["role"] == "user");
+    if resume && last_user.is_none() {
+        error(api, conv_id, "Nothing to continue");
+        return Ok(String::new());
+    }
+    let here = runs_here(api).await;
+    let text = match last_user.filter(|_| resume && !here) {
+        // The Python runner has no resume: the last message runs again, the partial reply dropped.
+        Some(last) => {
+            let again = pystr(&messages[last]["text"]);
+            let again = if again.is_empty() { pystr(&messages[last]["content"]) } else { again };
+            messages.truncate(last);
+            save(api, &project_id, doc, Some(messages)).await?;
+            again
+        }
+        None => text.to_string(),
     };
+    let extras = TurnExtras { resume, attachments: if resume { Vec::new() } else { attachments.clone() } };
     let run_id = uuid4();
     let (api2, cid, mode2, first) = (Arc::clone(api), conv_id.to_string(), if mode.is_empty() { "agent".to_string() } else { mode.to_lowercase() }, text.clone());
-    match RUNS.start(conv_id, &run_id, move |cancel| turns(api2, cid, mode2, first, cancel)) {
+    match RUNS.start(conv_id, &run_id, move |cancel| turns(api2, cid, mode2, first, extras, cancel)) {
         Ok(()) => Ok(run_id),
         Err(_) => Ok(queue_person_send(conv_id, &text, mode, attachments)),
     }

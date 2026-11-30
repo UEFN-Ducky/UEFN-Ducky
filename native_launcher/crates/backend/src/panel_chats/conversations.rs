@@ -1,13 +1,9 @@
 //! `panel_chats/conversations.py`: one chat's own setup (create it, its ducky config,
-//! skills, style and files), the ducky catalog and custom Verse templates.
-//!
-//! ponytail: `finish_first_run_setup` stays Python (the starter gateway's `finish_setup`
-//! and welcome tour have no Rust port), a chat's `skill_snapshot` is saved empty (the
-//! runner builds the skill prompt then; Rust has no `conversation_skill_text`), and
-//! `disabled_tool_ids` is not applied (no Rust tool-group rows to deny yet).
+//! skills, style and files), the first-run welcome ducky, the ducky catalog and custom
+//! Verse templates.
 
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
@@ -61,8 +57,19 @@ pub(super) async fn settings(api: &Api) -> Result<Fields, String> {
     api.repos.settings().await.map_err(store_err)?.load_fields().await.map_err(store_err)
 }
 
+/// The parity probe's catalog: set, it stands in for the plugin hosts' `model_catalog`.
+static FAKE_CATALOG: Mutex<Option<Value>> = Mutex::new(None);
+
+/// The parity probe: `{catalog}` answers `model_catalog` (null clears it).
+pub fn set_fake_catalog(catalog: &Value) {
+    *FAKE_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = (!catalog.is_null()).then(|| catalog.clone());
+}
+
 /// What the plugin hosts know of the coding agents and gateways (as a team seat reads it).
 pub(super) async fn model_catalog() -> Catalog {
+    if let Some(fake) = FAKE_CATALOG.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return serde_json::from_value(fake).unwrap_or_default();
+    }
     let Some(pool) = crate::plugins::pool() else { return Catalog::default() };
     let answers = pool.broadcast("model_catalog", json!({}), Duration::from_secs(5)).await;
     answers.into_iter().flatten().find_map(|answer| serde_json::from_value(answer.get("catalog")?.clone()).ok()).unwrap_or_default()
@@ -83,6 +90,29 @@ async fn installed_packs(api: &Api) -> Result<(Vec<String>, Vec<Value>, String),
     .await
 }
 
+/// `merge_selection` of the given lists, the installed packs, the skills revision and the
+/// skill index a chat with that selection reads (`conversation_skill_text`).
+async fn snapshot(api: &Api, enabled_packs: Option<&Value>, subs: Option<&Value>, disabled: Option<&Value>) -> Result<(selection::Selection, Vec<String>, String, String), String> {
+    let version = crate::api::site::app_version().to_string();
+    let (enabled_packs, subs, disabled) = (enabled_packs.cloned(), subs.cloned(), disabled.cloned());
+    crate::skills::on_pass(api, move |pass| {
+        let _ = crate::skills::seeding::seed_skill_packs(pass, false, &version);
+        let installed = pass.list_pack_ids();
+        let sel = selection::merge(enabled_packs.as_ref(), subs.as_ref(), disabled.as_ref(), &installed);
+        let text = crate::skills::skill_index::conversation_skill_text(pass, Some(&json!(sel.disabled_packs)), Some(&json!(sel.enabled_subskills)), "");
+        (sel, installed, crate::skills::revision::skills_revision(pass), text)
+    })
+    .await
+}
+
+/// `_apply_disabled_tool_ids_to_conv`: the chat's tool groups, the ones on now minus `ids`.
+/// ponytail: no desktop-plugin tool rows here (they live in the plugin sidecar), so
+/// `uefn_plugins` stays null and follows the Store.
+async fn deny_tools(doc: &mut Map<String, Value>, ids: &Value) {
+    let ids: Vec<String> = ids.as_array().into_iter().flatten().map(pystr).collect();
+    crate::tools::groups::deny_tool_groups(doc, &crate::tools::groups::available(&[]).await, &ids);
+}
+
 /// `_conversation_row`.
 fn conversation_row(doc: &Map<String, Value>) -> Value {
     let f = |k: &str| text(doc.get(k));
@@ -98,19 +128,53 @@ fn conversation_row(doc: &Map<String, Value>) -> Value {
 
 /// The person's New chat: a ducky on the Default Model (or the profile's model), last in
 /// its folder, its tab opened.
-/// ponytail: `project_slug` (a chat made in another island's project) is not honoured;
-/// the chat goes to the open project, as every Rust-made chat does.
 pub(super) async fn create_conversation(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
     let cfg = args.get("config").and_then(Value::as_object).cloned().unwrap_or_default();
+    let doc = new_conversation(&api, &text(args.get("folder_id")), args.get("ducky_style"), &text(args.get("file_path")), &cfg).await?;
+    notify(&api, &doc, true); // the person's own New chat
+    Ok(conversation_row(&doc))
+}
+
+/// Finish the first-run setup and make the welcome ducky, whose first message offers the
+/// walkthroughs. Once per app data; every later call is `created: false`.
+pub(super) async fn finish_first_run_setup(api: Arc<Api>, _args: Map<String, Value>) -> Result<Value, String> {
+    use crate::app_services::starter;
+    let made = async {
+        if !starter::finish_setup(&api).await? {
+            return Ok(None);
+        }
+        let cfg = Map::from_iter([("title".to_string(), json!(starter::WELCOME_DUCKY_TITLE))]);
+        let doc = new_conversation(&api, "", None, "", &cfg).await?;
+        let message = json!({"role": "assistant", "content": starter::WELCOME_DUCKY_TEXT, "tours": starter::WELCOME_DUCKY_TOURS, "ts": crate::store::now()});
+        let (who, chats) = (api.repos.who().await.map_err(store_err)?, api.repos.chats().await.map_err(store_err)?);
+        chats.upsert_run_message(who, text(doc.get("id")), String::new(), message, crate::store::now(), None).await.map_err(store_err)?;
+        starter::start_first_run_tour(&api, &text(doc.get("id"))).await?;
+        Ok::<_, String>(Some(doc))
+    };
+    match made.await {
+        Ok(None) => Ok(json!({"ok": true, "created": false})),
+        Ok(Some(doc)) => {
+            // Told only now, so the tab never opens on an empty chat.
+            notify(&api, &doc, true);
+            let mut out = json!({"ok": true, "created": true});
+            out.as_object_mut().into_iter().for_each(|o| o.extend(conversation_row(&doc).as_object().cloned().unwrap_or_default()));
+            Ok(out)
+        }
+        Err(error) => Ok(json!({"ok": false, "created": false, "error": error})),
+    }
+}
+
+/// `_new_conversation`: the chat made and saved, not yet told to the windows.
+async fn new_conversation(api: &Api, folder_id: &str, ducky_style: Option<&Value>, file_path: &str, cfg: &Map<String, Value>) -> Result<Fields, String> {
     let c = |k: &str| text(cfg.get(k)).trim().to_string();
-    let mut style = match args.get("ducky_style") {
+    let mut style = match ducky_style {
         Some(Value::Null) | None => String::new(),
         Some(v) => pystr(v),
     };
     if cfg.get("ducky_style").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
         style = c("ducky_style");
     }
-    let fields = settings(&api).await?;
+    let fields = settings(api).await?;
     let default_model = text(fields.get("default_model")).trim().to_string();
     let catalog = model_catalog().await;
     let explicit = c("coding_agent");
@@ -143,13 +207,15 @@ pub(super) async fn create_conversation(api: Arc<Api>, args: Map<String, Value>)
             }
         }
     }
-    let (installed, _, revision) = installed_packs(&api).await?;
-    let sel = selection::merge(None, cfg.get("enabled_subskills").filter(|v| v.is_object()), cfg.get("disabled_packs").filter(|v| v.is_array()), &installed);
+    // A chat made for another project (`project_slug`): an unknown one is refused. Every
+    // chat is in the one list, so the project is only checked, nothing moves.
+    crate::api::chats::project_root_for_create(api, &c("project_slug")).await?;
+    let (sel, _, revision, skills) = snapshot(api, None, cfg.get("enabled_subskills").filter(|v| v.is_object()), cfg.get("disabled_packs").filter(|v| v.is_array())).await?;
     let data_dir = api.repos.data_dir().to_path_buf();
-    let new = Fields::from_iter([
-        ("folder_id".to_string(), json!(text(args.get("folder_id")))),
+    let mut new = Fields::from_iter([
+        ("folder_id".to_string(), json!(folder_id)),
         ("title".into(), json!(c("title"))),
-        ("skill_snapshot".into(), json!("")),
+        ("skill_snapshot".into(), json!(skills)),
         ("skill_snapshot_rev".into(), json!(revision)),
         ("disabled_packs".into(), json!(sel.disabled_packs)),
         ("enabled_subskills".into(), if sel.enabled_subskills.is_empty() { Value::Null } else { json!(sel.enabled_subskills) }),
@@ -160,21 +226,19 @@ pub(super) async fn create_conversation(api: Arc<Api>, args: Map<String, Value>)
         ("tts_voice".into(), json!(c("tts_voice"))),
         ("tts_speed".into(), json!(cfg.get("tts_speed").filter(|v| truthy(v)).and_then(float).unwrap_or(0.0))),
         ("thinking_effort".into(), json!(thinking_effort(&c("thinking_effort")))),
-        ("file_path".into(), json!(text(args.get("file_path")).trim().replace('\\', "/"))),
+        ("file_path".into(), json!(file_path.trim().replace('\\', "/"))),
         ("model".into(), json!(model)),
         ("provider".into(), json!(provider)),
         ("coding_agent".into(), json!(agent)),
     ]);
-    let doc = crate::api::chats::for_teams::create_conversation(&api, &new).await?;
-    notify(&api, &doc, true); // the person's own New chat
-    Ok(conversation_row(&doc))
+    deny_tools(&mut new, cfg.get("disabled_tool_ids").filter(|v| v.is_array()).unwrap_or(&json!([]))).await;
+    crate::api::chats::for_teams::create_conversation(api, &new).await
 }
 
 /// `set_conversation_skill_selection`: the deny-list and sub-skill allowlists, saved
 /// without touching `updated`.
 async fn save_selection(api: &Api, conv_id: &str, disabled: Option<&Value>, enabled_packs: Option<&Value>, subs: Option<&Value>) -> Result<(Vec<String>, Value), String> {
-    let (installed, _, revision) = installed_packs(api).await?;
-    let sel = selection::merge(enabled_packs, subs, disabled, &installed);
+    let (sel, installed, revision, skills) = snapshot(api, enabled_packs, subs, disabled).await?;
     let Some((project_id, mut doc)) = load(api, conv_id, false).await? else { return Ok((Vec::new(), json!({}))) };
     let subs = json!(sel.enabled_subskills);
     doc.extend([
@@ -182,7 +246,7 @@ async fn save_selection(api: &Api, conv_id: &str, disabled: Option<&Value>, enab
         ("enabled_packs".into(), Value::Null),
         ("enabled_subskills".into(), if sel.enabled_subskills.is_empty() { Value::Null } else { subs.clone() }),
         ("enabled_skills".into(), Value::Null),
-        ("skill_snapshot".into(), json!("")),
+        ("skill_snapshot".into(), json!(skills)),
         ("skill_snapshot_rev".into(), json!(revision)),
     ]);
     save(api, &project_id, doc, None).await?;
@@ -225,6 +289,9 @@ pub(super) async fn apply_ducky_config(api: Arc<Api>, args: Map<String, Value>) 
         save_selection(&api, &cid, Some(&disabled), None, Some(&subs)).await?;
         let Some((_, again)) = load(&api, &cid, false).await? else { return Ok(json!({"ok": true})) };
         doc = again;
+    }
+    if let Some(ids) = given("disabled_tool_ids") {
+        deny_tools(&mut doc, ids).await;
     }
     doc.insert("settings_edited".into(), json!(crate::store::now()));
     save(&api, &project_id, doc, None).await?;
