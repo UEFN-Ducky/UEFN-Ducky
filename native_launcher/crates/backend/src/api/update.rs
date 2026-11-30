@@ -2,12 +2,11 @@
 //! `frontend/update_swap.py`: `status`, `check_and_stage`'s check; `frontend/updater.py`:
 //! `linux_update_status`, `pick_asset`, `get_update_progress`), and the network test.
 //!
-//! ponytail: only the check is here. Getting a found version ready (the download),
-//! switching to it and the timer that does both are still the Python backend's. Until
-//! they move: no state here leaves `idle`, and a copy past its start grace says its
-//! background updater is not running, which offers Setup, as Python does for a copy
-//! whose updater never started. What a window reports is kept, with the schedule and the
-//! idle rules the switch reads ([`swap`]).
+//! The background updater ([`switch`]) gets a found version ready ([`stage`]) and switches
+//! to it once nothing would be cut off ([`swap`]). It runs only where the launcher names
+//! this backend the updater; elsewhere a copy past its start grace says its background
+//! updater is not running, which offers Setup, as Python does for a copy whose updater
+//! never started.
 
 #[path = "update_fetch.rs"]
 pub mod fetch;
@@ -18,6 +17,8 @@ pub mod sign;
 pub mod stage;
 #[path = "update_swap.rs"]
 pub mod swap;
+#[path = "update_switch.rs"]
+pub mod switch;
 #[path = "update_versions.rs"]
 pub mod versions;
 
@@ -46,14 +47,19 @@ const UPDATED_NOTE: Duration = Duration::from_secs(10 * 60);
 const SWITCHED_FROM: &str = "UEFN_DUCKY_SWITCHED_FROM";
 const META_RECOVERED: &str = "usage.update_check_recovered";
 
-/// The update row: `off` until a check ran here, then `checking` and `idle`.
+/// The update row: `off` until the updater starts or a check ran here, then `checking`,
+/// `idle`, `downloading`, `ready`, `failed` and `switching`.
 struct State {
     phase: &'static str,
     version: String,
     error: String,
+    done: u64,
+    total: u64,
+    /// Downloads in a row that got nothing.
+    failures: u32,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { phase: "off", version: String::new(), error: String::new() });
+static STATE: Mutex<State> = Mutex::new(State { phase: "off", version: String::new(), error: String::new(), done: 0, total: 0, failures: 0 });
 /// When this backend started (`serve` reads it first).
 pub static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// This session's first `update.check` was counted.
@@ -73,9 +79,29 @@ fn set(phase: &'static str, version: Option<String>, error: String) {
     }
 }
 
+/// A download's packed bytes done of its total.
+fn progress(done: u64, total: u64) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    (state.done, state.total) = (done, total);
+}
+
+/// A download ended: `None` it worked, else why it stopped. A try that moved the download
+/// forward does not count toward bringing back Setup.
+fn failed(error: Option<String>) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    match error {
+        None => state.failures = 0,
+        Some(error) => {
+            state.failures += u32::from(state.done == 0);
+            state.phase = "failed";
+            state.error = error;
+        }
+    }
+}
+
 /// `update_swap.status`: a start that came from a switch says so for a while.
 fn shown(state: &State, switched_from: &str, up: Duration) -> Value {
-    let mut out = json!({"phase": state.phase, "version": state.version, "done": 0, "total": 0, "error": state.error, "failures": 0});
+    let mut out = json!({"phase": state.phase, "version": state.version, "done": state.done, "total": state.total, "error": state.error, "failures": state.failures});
     if !switched_from.is_empty() && ["off", "idle", "checking"].contains(&state.phase) && up < UPDATED_NOTE {
         out["phase"] = "updated".into();
         out["version"] = app_version().into();
@@ -89,20 +115,31 @@ fn status() -> Value {
     shown(&STATE.lock().unwrap_or_else(|e| e.into_inner()), switched_from.trim(), STARTED.elapsed())
 }
 
-pub async fn get_auto_update_status(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
-    Ok(status())
+pub async fn get_auto_update_status(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    switch::ensure_started(&api);
+    let mut out = status();
+    if out["phase"] == "ready" {
+        out["waiting_for"] = switch::waiting_for(&api).await.into();
+    }
+    Ok(out)
 }
 
 /// `report_update_ui`: a window's word on whether Ducky is in use.
-pub async fn report_update_ui(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
+pub async fn report_update_ui(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    switch::ensure_started(&api);
     swap::report(args.get("state").and_then(Value::as_object).unwrap_or(&Map::new()), now());
     Ok(Value::Null)
+}
+
+/// `apply_auto_update_now`: the person's Update now.
+pub async fn apply_auto_update_now(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    Ok(switch::apply_now(&api, &switch::Real).await)
 }
 
 /// Settings' Check for updates: the state as it is, and a check started now.
 pub async fn check_auto_update_now(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
     let before = status();
-    if allowed(&api).await {
+    if !switch::check_soon() && allowed(&api).await {
         tokio::spawn(async move { check(&api).await });
     }
     Ok(before)
@@ -243,7 +280,10 @@ async fn this_copy(api: &Arc<Api>, named: &Value) -> Copy {
     Copy {
         channel: named["channel"].as_str().unwrap_or(channel(&install)).to_string(),
         install,
-        stuck: named["stuck"].as_bool().unwrap_or_else(|| STARTED.elapsed() > NOT_RUNNING_AFTER),
+        stuck: named["stuck"].as_bool().unwrap_or_else(|| {
+            let failures = STATE.lock().unwrap_or_else(|e| e.into_inner()).failures;
+            (!switch::RUNNING.load(Ordering::SeqCst) && STARTED.elapsed() > NOT_RUNNING_AFTER) || failures >= switch::FAILURES_FOR_SETUP
+        }),
         machine: named["machine"].as_str().unwrap_or(native_machine()).to_string(),
     }
 }
@@ -526,7 +566,7 @@ mod tests {
 
     #[test]
     fn a_start_from_a_switch_says_updated_for_ten_minutes() {
-        let state = |phase| State { phase, version: "9.9.9".to_string(), error: String::new() };
+        let state = |phase| State { phase, version: "9.9.9".to_string(), error: String::new(), done: 0, total: 0, failures: 0 };
         let plain = json!({"phase": "idle", "version": "9.9.9", "done": 0, "total": 0, "error": "", "failures": 0});
         assert_eq!(shown(&state("idle"), "", Duration::ZERO), plain);
         assert_eq!(shown(&state("idle"), "1.0.0", UPDATED_NOTE), plain);

@@ -1,5 +1,5 @@
 //! Update downloads that survive a bad network (`frontend/update_network.py`: `retryable`,
-//! `urlopen`'s content-checked fallback, `fetch_into`, `download_resumable`, `with_alt`;
+//! `urlopen`'s content-checked fallback, `fetch_into`, `download_resumable`, `with_alt` (as `after_try`);
 //! `frontend/app_stage.py`: `fetch`, `fetch_range`).
 //!
 //! A dropped connection asks for the rest only (`Range`), and a try that got new bytes
@@ -301,42 +301,53 @@ pub fn host_worked(link: &str, tried: &str, now: f64) {
     *ALT_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = if tried != link { now + ALT_KEEP_S } else { 0.0 };
 }
 
-/// `with_alt`: `run` on the usual link; when its connection keeps failing, once more on
-/// the second storage host (counted: which host, where it failed, `what` was fetched).
-pub async fn with_alt<T>(api: Option<&Api>, link: &str, what: &str, mut run: impl AsyncFnMut(&str) -> Result<T, Fail>) -> Result<T, Fail> {
-    let order = host_order(link, crate::store::now());
-    let first = run(&order[0]).await;
-    let fail = match first {
+/// `with_alt`, after a try on `order[at]`: `Ok` it worked (the host is remembered), or
+/// whether the second storage host is tried next. A first host that keeps failing is
+/// counted (which host, where it failed, `what` was fetched).
+/// ponytail: a loop in each caller, not a closure taking the try: an async closure over
+/// `&str` made the download future not `Send`, so no task could run it.
+async fn after_try<T>(api: Option<&Api>, link: &str, order: &[String], at: usize, tried: Result<T, Fail>) -> Result<Option<T>, Fail> {
+    let fail = match tried {
         Ok(out) => {
             if order.len() > 1 {
-                host_worked(link, &order[0], crate::store::now());
+                host_worked(link, &order[at], crate::store::now());
             }
-            return Ok(out);
+            return Ok(Some(out));
         }
-        Err(fail) if order.len() < 2 || !fail.retryable() => return Err(fail),
+        Err(fail) if at + 1 >= order.len() || !fail.retryable() => return Err(fail),
         Err(fail) => fail,
     };
     if let Some(api) = api {
-        let props = json!({"host": if order[0] != link { "alt" } else { "main" }, "stage": fail.stage(), "what": what});
+        let props = json!({"host": if order[at] != link { "alt" } else { "main" }, "stage": fail.stage(), "what": "pack"});
         track(api, "update.download_fail", props.as_object().expect("an object")).await;
     }
-    let out = run(&order[1]).await?;
-    host_worked(link, &order[1], crate::store::now());
-    Ok(out)
+    Ok(None)
 }
 
-/// `app_stage.fetch`: the whole of `link`, resumed after drops, on either storage host.
+/// `app_stage.fetch`: the whole of `link`, resumed after drops, on either storage host
+/// (the second goes on from the bytes the first got).
 pub async fn fetch(api: Option<&Api>, link: &str, plan: &Plan<'_>) -> Result<Vec<u8>, Fail> {
-    let mut buf = Vec::new();
-    with_alt(api, link, "pack", async |tried: &str| download_resumable(tried, &mut buf, plan).await).await?;
-    Ok(buf)
+    let (order, mut buf) = (host_order(link, crate::store::now()), Vec::new());
+    for at in 0..order.len() {
+        let tried = download_resumable(&order[at], &mut buf, plan).await;
+        if after_try(api, link, &order, at, tried).await?.is_some() {
+            return Ok(buf);
+        }
+    }
+    Err(Fail::Other("no storage host answered".into()))
 }
 
 /// `app_stage.fetch_range`: bytes `[start, end)` of `link`, or `None` when the server
 /// ignored the range.
 pub async fn fetch_range(api: Option<&Api>, link: &str, start: u64, end: u64, plan: &Plan<'_>) -> Result<Option<Vec<u8>>, Fail> {
-    let mut buf = Vec::new();
-    with_alt(api, link, "pack", async |tried: &str| range_into(tried, start, end, &mut buf, plan).await).await
+    let (order, mut buf) = (host_order(link, crate::store::now()), Vec::new());
+    for at in 0..order.len() {
+        let tried = range_into(&order[at], start, end, &mut buf, plan).await;
+        if let Some(got) = after_try(api, link, &order, at, tried).await? {
+            return Ok(got);
+        }
+    }
+    Err(Fail::Other("no storage host answered".into()))
 }
 
 #[cfg(test)]

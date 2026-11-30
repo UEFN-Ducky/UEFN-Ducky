@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 use super::fetch::{fetch, fetch_range, Plan};
 use super::sign::verify;
+use super::switch::failure_message;
 use super::versions::{discard, folder_version, in_use, is_ready, parse_version, Versions, APP_EXE, NEXT_DIR_NAME, PARTIAL_SUFFIX, PREVIOUS_DIR_NAME, READY_MARKER, STABLE_DIR_NAME};
 use crate::api::Api;
 use crate::store::pyjson::{pystr, truthy};
@@ -295,7 +296,7 @@ pub async fn stage(job: &Job<'_>, update: &Map<String, Value>) -> Result<PathBuf
     if !signature_ok(update, job.base_url, job.key) {
         return Err("the update's signature did not check out".into());
     }
-    let raw = fetch(job.api, &joined(job.base_url, &text(update, "manifestUrl")), &job.plan).await.map_err(|fail| fail.to_string())?;
+    let raw = fetch(job.api, &joined(job.base_url, &text(update, "manifestUrl")), &job.plan).await.map_err(|fail| failure_message(&fail))?;
     if sha256_hex(&raw) != text(update, "manifestSha256").to_lowercase() {
         return Err("the update's file list did not match its signature".into());
     }
@@ -330,7 +331,7 @@ pub async fn stage(job: &Job<'_>, update: &Map<String, Value>) -> Result<PathBuf
         let start = group[0].offset;
         let end = group[group.len() - 1].offset + group[group.len() - 1].csize;
         let ranged = match whole_pack {
-            None => fetch_range(job.api, &pack_url, start, end, &job.plan).await.map_err(|fail| fail.to_string())?,
+            None => fetch_range(job.api, &pack_url, start, end, &job.plan).await.map_err(|fail| failure_message(&fail))?,
             Some(_) => None,
         };
         // The server answered without ranges: read the pack once and take files from it.
@@ -338,7 +339,7 @@ pub async fn stage(job: &Job<'_>, update: &Map<String, Value>) -> Result<PathBuf
             Some(data) => (std::sync::Arc::new(data), start),
             None => {
                 if whole_pack.is_none() {
-                    whole_pack = Some(std::sync::Arc::new(fetch(job.api, &pack_url, &job.plan).await.map_err(|fail| fail.to_string())?));
+                    whole_pack = Some(std::sync::Arc::new(fetch(job.api, &pack_url, &job.plan).await.map_err(|fail| failure_message(&fail))?));
                 }
                 (whole_pack.clone().unwrap_or_default(), 0)
             }

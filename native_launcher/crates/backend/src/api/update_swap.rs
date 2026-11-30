@@ -4,10 +4,8 @@
 //!
 //! What a window reports is kept here; what only other services know (team and other
 //! running chats, workflows running or due, a phone connected) is given by the caller,
-//! `None` when it can't tell, which holds the switch as Python does.
-//! ponytail: the staging and the switch itself are not here yet: staging needs the
-//! manifest's Ed25519 signature and the EXEs' Authenticode check (crates not in the
-//! backend yet), and the switch stops the Python app's chats and closes its process.
+//! `None` when it can't tell, which holds the switch as Python does. The loop and the
+//! switch that read these are in [`super::switch`].
 
 use std::sync::Mutex;
 
