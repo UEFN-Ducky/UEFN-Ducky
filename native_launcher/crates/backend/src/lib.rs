@@ -23,13 +23,17 @@ pub mod agent;
 pub mod bridge;
 pub mod ducky_link;
 pub mod files;
+pub mod live;
 pub mod mcp;
 pub mod notify;
 pub mod panel_rest;
 pub mod plugins;
 pub mod sandbox;
 pub mod search;
+pub mod signing;
 pub mod skills;
+pub mod sources;
+pub mod team_sync;
 pub mod terminals;
 pub mod tools;
 pub mod tools_uefn;
@@ -122,7 +126,7 @@ fn routes(api: Arc<api::Api>) -> Router {
         // Each area's own test routes.
         // `mcp::routes` holds `/mcp` itself and the tests' MCP probes.
         mcp = mcp::routes(Arc::clone(&api));
-        let areas: [fn(Arc<api::Api>) -> Router; 15] = [
+        let areas: [fn(Arc<api::Api>) -> Router; 19] = [
             files::routes,
             search::routes,
             skills::routes,
@@ -138,6 +142,10 @@ fn routes(api: Arc<api::Api>) -> Router {
             voice::routes,
             plugins::routes,
             panel_rest::routes,
+            team_sync::routes,
+            live::routes,
+            sources::routes,
+            signing::routes,
         ];
         for area in areas {
             routes = routes.merge(area(Arc::clone(&api)));
