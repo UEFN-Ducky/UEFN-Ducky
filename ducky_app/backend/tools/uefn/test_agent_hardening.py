@@ -8,7 +8,6 @@ from backend.agent.hard_rules import AGENT_HARD_RULES
 from backend.agent.tools import compact_json_value
 from backend.tools.uefn.actors import _verse_device_spawn_hint
 from backend.tools.uefn.assets import _fortnite_ui_gallery_hint
-from backend.tools.uefn.device_focused import _filter_settings, _resolve_actor_path
 
 
 def _tool_source(rel: str, name: str) -> str:
@@ -53,24 +52,6 @@ def test_set_actor_transform_refuses_creative_device_scale(monkeypatch):
     set_transform("BP_Creative_Button_C_3", location=[0, 0, 100])
     set_transform("BP_Creative_Button_C_3", scale=[1, 1, 1])
     assert len(sent) == 3
-
-
-def test_resolve_actor_path_label_alias():
-    assert _resolve_actor_path("", "IslandSettings0") == "IslandSettings0"
-    assert _resolve_actor_path("Pad1", "ignored") == "Pad1"
-
-
-def test_filter_settings_keys():
-    raw = {
-        "settings": {
-            "MaxPlayers": {"type": "int", "value": 5},
-            "Noise": {"type": "bool", "value": True},
-        }
-    }
-    out = _filter_settings(raw, ["MaxPlayers"])
-    assert out["keys_filtered"] is True
-    assert list(out["settings"]) == ["MaxPlayers"]
-    assert "Noise" not in out["settings"]
 
 
 def test_compact_keeps_keyed_inspect():

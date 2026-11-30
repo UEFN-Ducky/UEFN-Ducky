@@ -35,8 +35,6 @@ _ALIASES: dict[str, str] = {
     "backend.tools.code_diagnostics": "backend.tools.core.code_diagnostics",
     "backend.tools.code_diagnostics_lib": "backend.tools.core.code_diagnostics_lib",
     "backend.tools.data_tables": "backend.tools.uefn.data_tables",
-    "backend.tools.device_editor": "backend.tools.uefn.device_editor",
-    "backend.tools.device_focused": "backend.tools.uefn.device_focused",
     "backend.tools.ducky_panel": "backend.tools.panel.ducky_panel",
     "backend.tools.editor": "backend.tools.uefn.editor",
     "backend.tools.fort": "backend.tools.world.fort",

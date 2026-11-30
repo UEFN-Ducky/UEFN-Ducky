@@ -121,11 +121,9 @@ def test_unreal_prefix_routes_to_plugin_id() -> None:
 
 def test_pruned_ducky_tools_are_not_registered() -> None:
     from backend.tools.scene import scene_graph
-    from backend.tools.uefn import device_focused, editor
+    from backend.tools.uefn import editor
 
-    leaked = EPIC_PRUNED_DUCKY_TOOLS & (
-        set(dir(scene_graph)) | set(dir(editor)) | set(dir(device_focused))
-    )
+    leaked = EPIC_PRUNED_DUCKY_TOOLS & (set(dir(scene_graph)) | set(dir(editor)))
     assert not leaked, leaked
     assert hasattr(scene_graph, "instantiate_prefab")
     assert hasattr(scene_graph, "create_empty_prefab")
