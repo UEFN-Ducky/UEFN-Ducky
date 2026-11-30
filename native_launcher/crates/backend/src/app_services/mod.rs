@@ -3,6 +3,7 @@
 //! tray, capture, installer, the Python process itself) stay Python.
 
 pub mod agent_crash_log;
+pub mod ducky_sync;
 pub mod feedback;
 pub mod remote_snapshot;
 pub mod starter;
@@ -37,6 +38,10 @@ pub fn methods() -> HashMap<&'static str, Method> {
         store_admin::store_overview,
         store_admin::store_table_preview,
         store_admin::store_action,
+        ducky_sync::ducky_sync_list,
+        ducky_sync::ducky_sync_copy,
+        ducky_sync::ducky_sync_now,
+        ducky_sync::ducky_sync_forget,
     }
 }
 
@@ -78,6 +83,13 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
         "feedback_payload" => feedback::payload(&field("message"), &field("email"), &field("error_log"), &field("app_log"), &field("app_version"), &field("platform")),
         "redact" => feedback::redact(&field("text")).into(),
         "remote_snapshot" => remote_snapshot::snapshot(api).await.unwrap_or_else(|error| json!({"ok": false, "error": error})),
+        "slim_rows" => ducky_sync::slim_rows(&body["rows"]).into(),
+        // A link call another Ducky would make of this one.
+        "sync_answer" => match ducky_sync::answer(api, &field("name"), &body["args"]).await {
+            Some(Ok(result)) => json!({"ok": true, "result": result}),
+            Some(Err(error)) => json!({"ok": false, "error": error}),
+            None => json!({"ok": false, "error": "not a sync call"}),
+        },
         "support_dump" => support_dump::dump(api, body.get("max_chars").map(int).unwrap_or(0).max(0) as usize).await.into(),
         "starter_plugins" => {
             let root = std::path::PathBuf::from(field("root"));
