@@ -171,6 +171,7 @@ fn own_methods() -> HashMap<&'static str, Method> {
         maintenance::appdata_projects => Anyone,
         maintenance::appdata_delete_project => Anyone,
         maintenance::appdata_clear_caches => Anyone,
+        maintenance::appdata_open => ThisPc,
         reports::crash_reports => Anyone,
         reports::crash_report_send => Anyone,
         reports::crash_report_delete => Anyone,

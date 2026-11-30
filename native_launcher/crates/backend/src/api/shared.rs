@@ -42,6 +42,19 @@ pub const CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const CHATS: &[&str] = &["list_all_conversations", "group_members"];
 const PLUGINS: &[&str] = &["list_mcp_servers", "get_skill_info", "list_coding_agents", "list_agent_profiles", "plugin_data"];
 const TERMINALS: &[&str] = &["terminal_list", "terminal_busy_many"];
+/// Writes whose next read must see them (`_WRITES_DROP`): the kept answers each makes stale.
+const PROFILE_WRITES: &[&str] = &[
+    "save_agent_profile", "save_agent_profile_override", "duplicate_agent_profile",
+    "archive_agent_profile", "unarchive_agent_profile", "delete_agent_profile",
+];
+
+fn write_drops(method: &str) -> Option<&'static [&'static str]> {
+    match method {
+        "plugin_data" => Some(&["plugin_data"]),
+        _ if PROFILE_WRITES.contains(&method) => Some(&["list_agent_profiles"]),
+        _ => None,
+    }
+}
 
 /// A method's answer, or what it refused with.
 pub type Outcome = Result<Arc<Value>, String>;
@@ -108,9 +121,9 @@ impl Shared {
         let cache = cacheable(method, args);
         if !cache && !SINGLE_FLIGHT_ONLY.contains(&method) {
             let out = run().await.map(Arc::new);
-            if method == "plugin_data" {
+            if let Some(stale) = write_drops(method) {
                 // A write: the next read sees it, not a copy kept from before.
-                self.drop_cached(Some(&["plugin_data"]));
+                self.drop_cached(Some(stale));
             }
             return out;
         }

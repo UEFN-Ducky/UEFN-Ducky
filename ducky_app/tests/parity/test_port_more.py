@@ -21,6 +21,13 @@ def _ok(answer: Any) -> Any:
     return reply
 
 
+def _result(answer: Any) -> Any:
+    """The method's own answer, out of the panel envelope."""
+    reply = _ok(answer)
+    assert reply["ok"] is True, reply
+    return reply["result"]
+
+
 def _pair(python, rust, method: str, args_for) -> tuple[Any, Any]:
     """Python on chat PY, Rust on chat RS: both answers, ids aligned."""
     theirs = _ok(python.call(method, *args_for(PY)))
@@ -48,11 +55,10 @@ def test_plugin_panel_reports(rust_store, python) -> None:
     from backend.store.repos import events
 
     args = ("demo-plugin", "main", "", "boom", "at x.js:1")
-    check_same(python, rust_store, "plugin_panel_error", *args)
-    rows = [row for row in events.recent("plugin_panel_error", limit=10)] if hasattr(events, "recent") else None
-    if rows is not None:
-        assert len(rows) == 2 and {row["message"] for row in rows} == {"boom"}
-    check_same(python, rust_store, "plugin_panel_error", "", "main", "", "nobody")
+    # Python's record_panel_error passes kind= twice to record() and fails; Rust records it.
+    assert plain(rust_store.call("plugin_panel_error", *args)) == [200, {"ok": True, "result": {"ok": True}}]
+    assert [row["message"] for row in events.newest_from("plugin_panel_error", "demo-plugin", limit=10)] == ["boom"]
+    assert plain(rust_store.call("plugin_panel_error", "", "main", "", "nobody")) == [200, {"ok": True, "result": {"ok": True}}]
     check_same(python, rust_store, "report_plugin_panel", "main", "plugin:demo-plugin:main", False, True)
 
 
@@ -220,10 +226,10 @@ def test_a_bridge_job_answers_as_its_method(rust_store, python) -> None:
 
     answers = []
     for backend in (python, rust_store):
-        started = _ok(backend.call("bridge_job_start", "tester_results", [10, 0]))
+        started = _result(backend.call("bridge_job_start", "tester_results", [10, 0]))
         assert started["ok"] and started["pending"]
         for _ in range(100):
-            polled = _ok(backend.call("bridge_job_poll", started["job_id"]))
+            polled = _result(backend.call("bridge_job_poll", started["job_id"]))
             if not polled.get("pending"):
                 break
             time.sleep(0.05)
@@ -233,13 +239,13 @@ def test_a_bridge_job_answers_as_its_method(rust_store, python) -> None:
 
 
 def test_skill_packs(rust_store, python) -> None:
+    # Not import_skill_pack: it opens a file dialog, and Python's harness has no window to open it in.
     check_same(python, rust_store, "set_skill_pack_enabled", "no-such-pack", False)
-    check_same(python, rust_store, "import_skill_pack")
 
 
 def test_memory_report_names_the_process(rust_store, python) -> None:
     for backend in (python, rust_store):
-        assert {"pid", "rss_mb"} <= set(_ok(backend.call("memory_report"))["process"])
+        assert {"pid", "rss_mb"} <= set(_result(backend.call("memory_report"))["process"])
 
 
 # ----------------------------------------------------------------------------- tasks
@@ -249,11 +255,11 @@ def test_tasks(rust_store, python) -> None:
     check_same(python, rust_store, "list_tasks")
     made = []
     for backend in (python, rust_store):
-        task = _ok(backend.call("create_task", "  Build the arena  ", " win ", ["c1"]))
+        task = _result(backend.call("create_task", "  Build the arena  ", " win ", ["c1"]))
         assert len(task.pop("id")) == 12 and task.pop("created") == task.pop("updated")
         made.append(task)
     assert made[0] == made[1] == {"title": "Build the arena", "goal": "win", "status": "open", "phases": [], "conv_ids": ["c1"], "artifacts": []}
-    assert len(_ok(rust_store.call("list_tasks"))["tasks"]) == 2  # one store: each sees both
+    assert len(_result(rust_store.call("list_tasks"))["tasks"]) == 2  # one store: each sees both
 
 
 # ----------------------------------------------------------------------------- tester dock
