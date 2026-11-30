@@ -391,7 +391,7 @@ fn project_row(known: &Known, path: &str, active: bool) -> Value {
 
 /// `list_panel_projects`: the opened projects newest first, then the islands on disk; the
 /// selected one first when it is neither.
-fn project_rows(known: &Known, current: &str) -> Vec<Value> {
+pub(crate) fn project_rows(known: &Known, current: &str) -> Vec<Value> {
     let mut seen: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for path in known.roots() {

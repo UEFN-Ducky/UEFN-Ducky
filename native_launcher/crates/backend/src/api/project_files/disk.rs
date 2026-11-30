@@ -171,7 +171,7 @@ fn quote(text: &str) -> String {
 /// (`UEFN_DUCKY_PANEL_PORT`, else the pair saved in `panel_port.json`, else 4200).
 /// ponytail: a pair this run moved without saving it (the default one was busy) is known
 /// to the launcher only; it has to hand the port over before these methods are routed.
-fn panel_port(data_dir: &Path) -> i64 {
+pub(crate) fn panel_port(data_dir: &Path) -> i64 {
     let pinned = std::env::var("UEFN_DUCKY_PANEL_PORT").ok().and_then(|port| port.trim().parse::<i64>().ok()).filter(|port| *port != 0);
     let saved = || {
         let file: Value = std::fs::read(data_dir.join("panel_port.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())?;

@@ -12,6 +12,9 @@ pub mod file_kinds;
 pub mod health;
 pub mod maintenance;
 pub mod plugin_store;
+// Its own folder (`src/port_more`), declared here so `lib.rs` stays as it is.
+#[path = "../port_more/mod.rs"]
+pub mod port_more;
 pub mod privacy;
 pub mod project_files;
 pub mod project_paths;
@@ -46,7 +49,7 @@ pub(crate) fn uuid4() -> String {
 /// then each area's own `methods()`. A name two tables give panics at start.
 pub fn methods() -> HashMap<&'static str, Method> {
     let mut all = own_methods();
-    let areas: [(&str, fn() -> HashMap<&'static str, Method>); 24] = [
+    let areas: [(&str, fn() -> HashMap<&'static str, Method>); 25] = [
         ("files", crate::files::methods),
         ("ducky_link", crate::ducky_link::methods),
         ("notify", crate::notify::methods),
@@ -71,6 +74,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ("team_sync", crate::team_sync::methods),
         ("live", crate::live::methods),
         ("sources", crate::sources::methods),
+        ("port_more", port_more::methods),
     ];
     let mut owner: HashMap<&'static str, &str> = all.keys().map(|name| (*name, "api")).collect();
     for (area, area_methods) in areas {

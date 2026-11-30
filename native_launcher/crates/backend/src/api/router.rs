@@ -110,7 +110,7 @@ pub fn in_contract(method: &str) -> bool {
 }
 
 /// `args` (an object, a positional list, or nothing) by parameter name.
-fn named(method: &str, args: Option<&Value>) -> Result<Map<String, Value>, String> {
+pub(crate) fn named(method: &str, args: Option<&Value>) -> Result<Map<String, Value>, String> {
     let params = CONTRACT.get(method).map(Vec::as_slice).unwrap_or_default();
     let mut out = Map::new();
     match args {

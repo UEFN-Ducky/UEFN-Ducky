@@ -9,6 +9,7 @@
 //! these methods are not routed.
 
 mod disk;
+pub(crate) use disk::panel_port;
 
 use std::sync::Arc;
 
