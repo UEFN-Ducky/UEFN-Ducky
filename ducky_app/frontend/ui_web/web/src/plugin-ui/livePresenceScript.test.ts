@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-/** The live script the host puts first in every panel page (backend/uefn_plugins/ui_kit.py
+/** The live script the host puts first in every panel page (backend/uefn_plugins/plugin_host/ui_kit.py
  * LIVE_PRESENCE_SCRIPT), run as a page would: what it sends while live, what it draws, the
  * controls it greys out while a teammate holds them, and pictures that aren't here yet. */
 import { readFileSync } from "node:fs";
@@ -10,7 +10,7 @@ const CHANNEL = "uefn-plugin-ui";
 
 /** The script's text from the Python source (a raw string). */
 function liveScript(): string {
-  const py = readFileSync(join(__dirname, "../../../../../backend/uefn_plugins/ui_kit.py"), "utf8");
+  const py = readFileSync(join(__dirname, "../../../../../backend/uefn_plugins/plugin_host/ui_kit.py"), "utf8");
   const open = 'LIVE_PRESENCE_SCRIPT = r"""';
   const start = py.indexOf(open) + open.length;
   return py.slice(start, py.indexOf('"""', start)).replace(/^<script>/, "").replace(/<\/script>$/, "");

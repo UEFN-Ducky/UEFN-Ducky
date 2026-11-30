@@ -24,7 +24,7 @@ const TABS = ["thumbs", "video", "rules"];
 
 function script(app: "now" | "1.2.433"): string {
   if (app === "1.2.433") return readFileSync(join(__dirname, "fixtures/livePresenceScript-1.2.433.js"), "utf8");
-  const py = readFileSync(join(__dirname, "../../../../../backend/uefn_plugins/ui_kit.py"), "utf8");
+  const py = readFileSync(join(__dirname, "../../../../../backend/uefn_plugins/plugin_host/ui_kit.py"), "utf8");
   const open = 'LIVE_PRESENCE_SCRIPT = r"""';
   const start = py.indexOf(open) + open.length;
   return py.slice(start, py.indexOf('"""', start)).replace(/^<script>/, "").replace(/<\/script>$/, "");
