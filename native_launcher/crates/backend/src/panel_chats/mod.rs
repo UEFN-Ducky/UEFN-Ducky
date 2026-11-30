@@ -8,6 +8,7 @@ pub mod errors;
 pub mod file_range;
 pub mod live_runs;
 pub mod permissions;
+pub mod profiles;
 pub mod saves;
 pub mod seat_queue;
 pub mod steer;
@@ -33,6 +34,13 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ("clear_agent_permission_rules", Method { run: |api, args| Box::pin(permissions::clear_agent_permission_rules(api, args)), reach: Reach::Anyone }),
         ("list_saved_agent_permissions", Method { run: |api, args| Box::pin(permissions::list_saved_agent_permissions(api, args)), reach: Reach::Anyone }),
         ("revoke_saved_agent_permission", Method { run: |api, args| Box::pin(permissions::revoke_saved_agent_permission(api, args)), reach: Reach::Anyone }),
+        ("list_agent_profiles", Method { run: |api, args| Box::pin(profiles::list_agent_profiles(api, args)), reach: Reach::Anyone }),
+        ("archive_agent_profile", Method { run: |api, args| Box::pin(profiles::archive_agent_profile(api, args)), reach: Reach::Anyone }),
+        ("unarchive_agent_profile", Method { run: |api, args| Box::pin(profiles::unarchive_agent_profile(api, args)), reach: Reach::Anyone }),
+        ("save_agent_profile", Method { run: |api, args| Box::pin(profiles::save_agent_profile(api, args)), reach: Reach::Anyone }),
+        ("save_agent_profile_override", Method { run: |api, args| Box::pin(profiles::save_agent_profile_override(api, args)), reach: Reach::Anyone }),
+        ("delete_agent_profile", Method { run: |api, args| Box::pin(profiles::delete_agent_profile(api, args)), reach: Reach::Anyone }),
+        ("duplicate_agent_profile", Method { run: |api, args| Box::pin(profiles::duplicate_agent_profile(api, args)), reach: Reach::Anyone }),
     ])
 }
 
