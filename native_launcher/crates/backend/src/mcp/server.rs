@@ -47,6 +47,23 @@ pub const PUBLISHED: &str = "rust_mcp.json";
 /// The token `/mcp` asks for, once [`publish`]ed.
 static TOKEN: Mutex<String> = Mutex::new(String::new());
 
+/// `backend/server.py`'s `instructions`: the app's `initialize` when no Python tool server runs.
+const INSTRUCTIONS: &str = "UEFN Ducky — tools for UEFN (Unreal Editor for Fortnite), project files and the Ducky app.\n\
+     Store-plugin tools (blender_*, discord_*, …) and nested servers ({prefix}__*) are not listed:\n\
+     find them with ducky_get_tools and run them with ducky_call_tool(name, arguments).\n\
+     Desktop-plugin tools do not need the UEFN listener.\n\
+     Keep responses compact (pretty=false) and page big lists (offset/limit/fields).\n\
+     Not sure which tool fits? skill_search, or ducky_get_tools.";
+
+/// Backend startup's one call: agents' MCP is served from this process from now on. Each
+/// `Ducky-Backend mcp` an agent starts relays to this `/mcp`, whose `tools/list` is the Rust
+/// registry (the built-in tools, the `uefn` plugin's, the plugin hosts') and whose calls run
+/// in the Rust table or on the plugin host's sidecar; only a tool neither has passes
+/// through to Python's tool server, while one runs.
+pub async fn start(origin: &str) -> std::io::Result<()> {
+    publish(origin).await
+}
+
 /// The app serves `/mcp` at `origin` (`http://127.0.0.1:<port>`): stdio agents relay to it.
 /// From then on `/mcp` answers only a caller with the token written beside it.
 pub async fn publish(origin: &str) -> std::io::Result<()> {
@@ -89,9 +106,10 @@ fn revision(list: &Value) -> &str {
 }
 
 /// One agent: its link to Python, and (stdio) where its notifications go. With the app's
-/// `api` the Rust tools run here; without it (a stdio process alone) every call passes through.
+/// `api` the Rust tools run here, and the link is optional (no Python tool server: the rest
+/// is refused with [`DOWN`]); without it (a stdio process alone) every call passes through.
 pub struct Session {
-    pub upstream: Arc<Upstream>,
+    pub upstream: Option<Arc<Upstream>>,
     notify: Option<mpsc::UnboundedSender<Value>>,
     identity: Value,
     api: Option<Arc<Api>>,
@@ -99,16 +117,20 @@ pub struct Session {
 
 impl Session {
     pub async fn open(identity: Value, notify: Option<mpsc::UnboundedSender<Value>>, api: Option<Arc<Api>>) -> std::io::Result<Arc<Session>> {
-        let upstream = Upstream::connect(&crate::app_data_dir(), identity.clone()).await?;
+        let upstream = match Upstream::connect(&crate::app_data_dir(), identity.clone()).await {
+            Ok(upstream) => Some(upstream),
+            Err(_) if api.is_some() => None,
+            Err(e) => return Err(e),
+        };
         let session = Arc::new(Session { upstream, notify, identity, api });
-        let mut notes = session.upstream.notes.subscribe();
+        let Some(mut notes) = session.upstream.as_ref().map(|u| u.notes.subscribe()) else { return Ok(session) };
         let weak = Arc::downgrade(&session);
         tokio::spawn(async move {
             while let Ok(note) = notes.recv().await {
                 let Some(session) = weak.upgrade() else { return };
                 let method = note["method"].as_str().unwrap_or_default();
                 if method == "notifications/tools/list_changed" {
-                    kept(&session.upstream.token, |k| k.tools = None);
+                    kept(&session.token(), |k| k.tools = None);
                 }
                 if let Some(out) = &session.notify {
                     let _ = out.send(json!({"jsonrpc": "2.0", "method": method, "params": note.get("params").cloned().unwrap_or(json!({}))}));
@@ -118,18 +140,46 @@ impl Session {
         Ok(session)
     }
 
+    /// The tool server's token; empty with none.
+    fn token(&self) -> String {
+        self.upstream.as_ref().map(|u| u.token.clone()).unwrap_or_default()
+    }
+
+    /// The tool server went away (a session with none never does).
+    pub fn is_closed(&self) -> bool {
+        self.upstream.as_ref().is_some_and(|u| u.is_closed())
+    }
+
+    /// Tell the tool server this agent is done.
+    pub async fn bye(&self) {
+        if let Some(upstream) = &self.upstream {
+            upstream.bye().await;
+        }
+    }
+
     /// The answer to one JSON-RPC message; None for a notification.
     pub async fn handle(self: &Arc<Self>, msg: Value) -> Option<Value> {
         let method = msg["method"].as_str().unwrap_or_default().to_string();
         let Some(id) = msg.get("id").filter(|id| !id.is_null()).cloned() else {
-            if method == "notifications/cancelled" {
-                self.upstream.cancel(&msg["params"]["requestId"]).await;
+            if let ("notifications/cancelled", Some(upstream)) = (method.as_str(), &self.upstream) {
+                upstream.cancel(&msg["params"]["requestId"]).await;
             }
             return None;
         };
         let params = msg.get("params").cloned().unwrap_or(json!({}));
-        let token = self.upstream.token.clone();
+        let token = self.token();
         let answer = match method.as_str() {
+            "initialize" if self.upstream.is_none() => Ok(json!({
+                "protocolVersion": params["protocolVersion"].as_str().filter(|p| !p.is_empty()).unwrap_or("2025-11-25"),
+                "capabilities": {"tools": {"listChanged": true}},
+                "serverInfo": {"name": "uefn-ducky", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": INSTRUCTIONS,
+            })),
+            "ping" | "resources/list" | "prompts/list" if self.upstream.is_none() => Ok(match method.as_str() {
+                "resources/list" => json!({"resources": []}),
+                "prompts/list" => json!({"prompts": []}),
+                _ => json!({}),
+            }),
             "initialize" => match kept(&token, |k| k.init.clone()) {
                 Some(mut init) => {
                     if let Some(protocol) = params["protocolVersion"].as_str().filter(|p| !p.is_empty()) {
@@ -157,7 +207,9 @@ impl Session {
     }
 
     async fn forward(&self, id: &Value, method: &str, params: &Value, keep: impl FnOnce(&Value)) -> Result<Value, Value> {
-        let frame = self.upstream.request(id, method, params).await.map_err(|_| json!({"code": -32000, "message": DOWN}))?;
+        let down = || json!({"code": -32000, "message": DOWN});
+        let upstream = self.upstream.as_ref().ok_or_else(down)?;
+        let frame = upstream.request(id, method, params).await.map_err(|_| down())?;
         if let Some(error) = frame.get("error").filter(|e| !e.is_null()) {
             return Err(error.clone());
         }
@@ -170,11 +222,12 @@ impl Session {
     fn recheck_list(self: &Arc<Self>, served: String) {
         let session = Arc::clone(self);
         tokio::spawn(async move {
+            let Some(upstream) = &session.upstream else { return };
             let id = json!(format!("ducky-rs-catalog-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed)));
-            let Ok(frame) = session.upstream.request(&id, "tools/list", &json!({})).await else { return };
+            let Ok(frame) = upstream.request(&id, "tools/list", &json!({})).await else { return };
             let Some(live) = frame.get("result").filter(|r| r["tools"].is_array()) else { return };
             if revision(live) != served {
-                kept(&session.upstream.token, |k| k.tools = Some(live.clone()));
+                kept(&upstream.token, |k| k.tools = Some(live.clone()));
                 if let Some(out) = &session.notify {
                     let _ = out.send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
                 }
@@ -189,15 +242,19 @@ impl Session {
             if let Some(result) = self.call_here(api, name, &arguments).await {
                 return result;
             }
+            if let Some(result) = self.call_plugin(api, name, &arguments).await {
+                return result;
+            }
         }
+        let Some(upstream) = &self.upstream else { return refusal(DOWN) };
         let inner = limits::inner_name(name, &arguments).to_string();
-        let work = self.upstream.request(id, "tools/call", params);
+        let work = upstream.request(id, "tools/call", params);
         let frame = match limits::call_limit(name, &inner, false) {
             Some(limit) => match tokio::time::timeout(Duration::from_secs_f64(limit + limits::BACKSTOP_S), work).await {
                 Ok(frame) => frame,
                 Err(_) => {
                     // Python never answered at its own deadline: stop waiting, as it would.
-                    self.upstream.forget(id);
+                    upstream.forget(id);
                     return refusal(&limits::timed_out_message(&inner, limit));
                 }
             },
@@ -229,6 +286,22 @@ impl Session {
             None => (refusal(&limits::timed_out_message(&inner, limit.unwrap_or_default())), true),
         };
         gates::after(api, name, arguments, &self.identity, &result, started, timed_out).await;
+        Some(result)
+    }
+
+    /// A tool a plugin host lists, on that host's sidecar, behind the same gates; None = no
+    /// host lists it (or none runs), so it passes through.
+    async fn call_plugin(&self, api: &Api, name: &str, arguments: &Value) -> Option<Value> {
+        let pool = crate::plugins::pool()?;
+        if !pool.for_tool(name).cached_tools().iter().any(|row| row["name"] == name) {
+            return None;
+        }
+        if let Some(why) = gates::before(api, name, &self.identity).await {
+            return Some(refusal(&why));
+        }
+        let started = Instant::now();
+        let result = super::dispatch::plugin_call(name.to_string(), arguments.clone()).await;
+        gates::after(api, name, arguments, &self.identity, &result, started, false).await;
         Some(result)
     }
 }
@@ -348,7 +421,7 @@ async fn serve_stdio_direct() -> std::io::Result<()> {
             }
         });
     }
-    session.upstream.bye().await;
+    session.bye().await;
     drop(out_tx);
     drop(session);
     writer.abort();
@@ -386,7 +459,7 @@ async fn post_mcp(State(Served { sessions, api }): State<Served>, headers: Heade
         let mut sessions = sessions.lock().unwrap_or_else(|e| e.into_inner());
         // A session whose tool server went away is ended: the client hears 404 and
         // initializes again, which joins the server that replaced it.
-        sessions.retain(|_, session| !session.upstream.is_closed());
+        sessions.retain(|_, session| !session.is_closed());
         sessions.get(&sid).cloned()
     };
     let (session, new_sid) = match found {
@@ -426,7 +499,7 @@ async fn delete_mcp(State(Served { sessions, .. }): State<Served>, headers: Head
     let gone = sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&session_id(&headers));
     match gone {
         Some(session) => {
-            session.upstream.bye().await;
+            session.bye().await;
             StatusCode::OK
         }
         None => StatusCode::NOT_FOUND,

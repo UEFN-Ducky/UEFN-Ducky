@@ -70,7 +70,7 @@ pub fn routes(api: Arc<Api>) -> Router {
     // servers to keep first).
     let dispatched = |Json(body): Json<Value>| async move { Json(dispatch::probe(&body).await) };
     let publish = |Json(body): Json<Value>| async move {
-        let done = server::publish(body["origin"].as_str().unwrap_or_default()).await;
+        let done = server::start(body["origin"].as_str().unwrap_or_default()).await;
         Json(json!({"ok": done.is_ok()}))
     };
     // The IDE check's handshake with a stand-in bridge a test names (it starts a program:

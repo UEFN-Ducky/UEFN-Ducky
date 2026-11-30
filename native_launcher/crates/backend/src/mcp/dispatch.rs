@@ -135,6 +135,11 @@ pub(super) async fn nested_rows() -> Vec<Value> {
     out
 }
 
+/// Every row `tools/list` gives: the app's tools, the desktop plugins', the HTTP nested servers'.
+pub async fn tool_rows() -> Vec<Value> {
+    gather().await.rows
+}
+
 async fn gather() -> Tools {
     let mut tools = Tools::default();
     for (name, tool) in crate::tools::CONTRACT.iter() {
@@ -299,7 +304,7 @@ fn miss_context(prefix: &str) -> Map<String, Value> {
 /// lists this process already has; nothing connects.
 /// ponytail: no failure or session cache is kept here, so a nested server reads unknown, never
 /// offline or connected; desktop plugin groups are not listed.
-async fn diagnostics(server_id: &str, mode: &str) -> Value {
+pub(crate) async fn diagnostics(server_id: &str, mode: &str) -> Value {
     let observed = async {
         let api = crate::bridge::island_host::app()?;
         let settings = crate::api::settings::load(api).await.ok()?;
@@ -379,7 +384,7 @@ fn failed(message: &str) -> Value {
     json!({"content": [{"type": "text", "text": message}], "isError": true})
 }
 
-async fn plugin_call(tool: String, args: Value) -> Value {
+pub(super) async fn plugin_call(tool: String, args: Value) -> Value {
     let Some(pool) = crate::plugins::pool() else { return failed("the plugin host is not running") };
     match pool.call_tool(&tool, args, crate::plugins::PANEL_LIMIT).await {
         Ok(Value::String(out)) => text(out),
