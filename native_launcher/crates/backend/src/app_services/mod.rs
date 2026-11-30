@@ -2,8 +2,10 @@
 //! G6): each file names the Python module it replaces. The desktop shell's modules (window,
 //! tray, capture, installer, the Python process itself) stay Python.
 
+pub mod agent_crash_log;
 pub mod feedback;
 pub mod uefn_beta;
+pub mod uefn_events;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,16 +16,43 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use crate::api::{Api, Method, Reach};
-use crate::store::pyjson::pystr;
+use crate::store::pyjson::{float, int, pystr, truthy};
 
 pub fn methods() -> HashMap<&'static str, Method> {
     HashMap::from([("submit_feedback", Method { run: |api, args| Box::pin(feedback::submit_feedback(api, args)), reach: Reach::Anyone })])
 }
 
 /// Parity probe (`POST /__rs/app_services/{what}`): the rules on their own.
-pub async fn probe(_api: &Arc<Api>, what: &str, body: &Value) -> Value {
+pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
     let field = |key: &str| body.get(key).map(pystr).unwrap_or_default();
+    let number = |key: &str| body.get(key).and_then(float).unwrap_or(0.0);
     match what {
+        "release_of" => {
+            let exe = field("exe");
+            tokio::task::spawn_blocking(move || uefn_events::release_of(std::path::Path::new(&exe))).await.unwrap_or_default().into()
+        }
+        // The event each helper would send, without sending it.
+        "event" => uefn_events::shown(match field("helper").as_str() {
+            "deadline" => vec![uefn_events::deadline(&field("reason"), truthy(&body["heavy"]), int(&body["steps"]))],
+            "popup" => vec![uefn_events::popup(&field("title"), &field("during"))],
+            "verse_build" => vec![uefn_events::verse_build(&field("result"), number("took_s"))],
+            "memory" => vec![uefn_events::memory(body.get("grown_gb").and_then(float), number("freed_gb"))],
+            "lease" => uefn_events::lease(number("waited_s"), truthy(&body["gave_up"])).into_iter().collect(),
+            "answer" => uefn_events::answer(&field("tool"), &field("text")),
+            _ => Vec::new(),
+        }),
+        "epic_status" => uefn_events::shown(uefn_events::epic_status(api, &field("reason")).await),
+        "record_crash" => {
+            let (conv_id, provider, model, error) = (field("conv_id"), field("provider"), field("model"), field("error"));
+            let crash = agent_crash_log::Crash {
+                conv_id: &conv_id, provider: &provider, model: &model, error: &error,
+                thinking_chars: field("thinking").chars().count(), answer_chars: field("answer").chars().count(),
+                elapsed_s: number("elapsed_s"), first_token_s: body.get("first_token_s").and_then(float),
+            };
+            agent_crash_log::record_crash(api, crash).await;
+            Value::Null
+        }
+        "read_crashes" => agent_crash_log::read_crashes(api, body.get("limit").map(int).unwrap_or(agent_crash_log::MAX_ENTRIES)).await.into(),
         "uefn_beta" => {
             let root = field("root");
             tokio::task::spawn_blocking(move || uefn_beta::read(&root)).await.unwrap_or(Value::Null)
