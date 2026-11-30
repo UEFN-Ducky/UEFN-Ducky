@@ -64,6 +64,8 @@ pub fn routes(_api: Arc<Api>) -> Router {
 fn probe(what: &str, body: &Value) -> Value {
     match what {
         "compile_entry" => verse_stats::compile_entry(&body["codes"], &body["files"], 0.0),
+        // The refusal answer asked twice in a row: `[first, second]` (null: no refusal).
+        "no_answer" => assets::probe_no_answer(body),
         other => json!({"error": format!("no probe {other}")}),
     }
 }

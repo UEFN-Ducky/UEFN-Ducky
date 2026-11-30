@@ -67,9 +67,22 @@ def both(monkeypatch, tmp_path, listener, rust_exe):
     ("search_assets", {"search": "Wall"}),
     ("search_assets", {"directory": "/fortnite/Props", "pretty": True}),
     ("search_assets", {"class_name": "StaticMesh", "offset": 5, "limit": 3, "fields": []}),
+    # No island picked in either backend's settings: the stand-in's answer, no Lore step.
+    ("delete_asset", {"asset_path": "/Game/Props/SM_Crate"}),
+    ("delete_project_folder", {"directory": "/Isle/Characters/Foo", "pretty": True}),
 ])
 def test_sends_and_answers_as_python(both, listener, name, args) -> None:
     _same(both, listener, name, args)
+
+
+@pytest.mark.parametrize("error", ["Listener error\n  Refused: still referenced by /Game/B ", "UEFN listener is offline"])
+def test_delete_asset_refusal_answer(both, error) -> None:
+    from backend.tools.uefn import assets
+
+    assets._said_no.clear()
+    want = [assets._no_answer("/Game/A", error, now=100.0), assets._no_answer("/Game/A", error, now=101.0)]
+    got = both[1].probe("no_answer", {"conv_id": f"parity-{len(error)}", "asset_path": "/Game/A", "error": error})
+    assert got == want
 
 
 def test_record_compile_writes_pythons_entry(both, monkeypatch) -> None:
