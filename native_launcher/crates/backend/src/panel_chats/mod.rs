@@ -12,6 +12,7 @@ pub mod permissions;
 pub mod profiles;
 pub mod saves;
 pub mod seat_queue;
+pub mod send;
 pub mod steer;
 
 use std::collections::HashMap;
@@ -43,6 +44,17 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ("delete_agent_profile", Method { run: |api, args| Box::pin(profiles::delete_agent_profile(api, args)), reach: Reach::Anyone }),
         ("duplicate_agent_profile", Method { run: |api, args| Box::pin(profiles::duplicate_agent_profile(api, args)), reach: Reach::Anyone }),
         ("set_muted", Method { run: |api, args| Box::pin(conversations::set_muted(api, args)), reach: Reach::Anyone }),
+        ("save_chat_file", Method { run: |api, args| Box::pin(conversations::save_chat_file(api, args)), reach: Reach::Anyone }),
+        ("send_message", Method { run: |api, args| Box::pin(send::send_message(api, args)), reach: Reach::Anyone }),
+        ("cancel_agent", Method { run: |api, args| Box::pin(send::cancel_agent(api, args)), reach: Reach::Anyone }),
+        ("steer_message", Method { run: |api, args| Box::pin(send::steer_message(api, args)), reach: Reach::Anyone }),
+        ("list_running_agents", Method { run: |api, args| Box::pin(send::list_running_agents(api, args)), reach: Reach::Anyone }),
+        ("wait_for_agent_idle", Method { run: |api, args| Box::pin(send::wait_for_agent_idle(api, args)), reach: Reach::Anyone }),
+        ("continue_interrupted", Method { run: |api, args| Box::pin(send::continue_interrupted(api, args)), reach: Reach::Anyone }),
+        ("resend_last_user_message", Method { run: |api, args| Box::pin(send::resend_last_user_message(api, args)), reach: Reach::Anyone }),
+        ("run_held_messages", Method { run: |api, args| Box::pin(send::run_held_messages(api, args)), reach: Reach::Anyone }),
+        ("held_for_model", Method { run: |api, args| Box::pin(send::held_for_model(api, args)), reach: Reach::Anyone }),
+        ("rewind_to_message", Method { run: |api, args| Box::pin(send::rewind_to_message(api, args)), reach: Reach::Anyone }),
     ])
 }
 
@@ -94,6 +106,11 @@ pub async fn probe(api: &Api, function: &str, body: &Value) -> Value {
                 Err(error) => return json!({"ok": false, "error": error.0}),
             }
         }
+        "fake_provider" => {
+            send::set_fake_provider(&s("url"));
+            json!(true)
+        }
+        "rewind" => send::probe_rewind(body),
         "seat_queue" => json!(seat_queue::replay(&body["steps"], &body["fail"], n("pc_limit"))),
         "chat_permissions" => match permissions::probe(body).await {
             Ok(state) => state,

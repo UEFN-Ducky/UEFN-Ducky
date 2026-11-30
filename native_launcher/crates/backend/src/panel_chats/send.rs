@@ -1,0 +1,449 @@
+//! `panel_chats/send.py`: the composer's send (its model pick applied first), held
+//! messages, continue, edit + resend, restart from a message, Stop, steering and which
+//! chats run. Every turn is a run of `agent::turn::state::RUNS`, so a Stop and a steer
+//! reach it. A turn runs on the chat's own runner (`agents::chat_turn`, the
+//! `agent_runner` switch), and what came in meanwhile runs right after it in the same run.
+//!
+//! ponytail: no Default Model adoption for a chat with no model (it holds the send), no
+//! gateway "not connected" check (the turn's own error says it), and a turn's attachments
+//! are not persisted yet (the text goes, the files don't). Continue reruns the last
+//! message: the partial reply is dropped until `run_chat_turn` takes a resume.
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+
+use super::conversations::{chats_changed, load, save};
+use super::steer::STEER;
+use crate::agent::teams::group_turn::{cancel_group_run, list_group_running_ids, run_group_turn};
+use crate::agent::turn::pricing::{Gateways, Models};
+use crate::agent::turn::run::Cancel;
+use crate::agent::turn::state::{HELD_FOR_MODEL, RUNS};
+use crate::api::{uuid4, Api};
+use crate::store::pyjson::{float, pystr, truthy};
+
+/// `chat_rows.ROW_ID_STEP`: a message's row id is its index times this.
+pub const ROW_ID_STEP: i64 = 1 << 32;
+const STOP_WAIT: Duration = Duration::from_secs(2);
+const CHANGED: &str = "This chat changed. Reload it and try again.";
+const NO_MODEL: &str = "This chat has no model. Pick a model below and your message runs.";
+/// `run_group_turn`'s default wait for each member.
+const GROUP_TIMEOUT_S: f64 = 180.0;
+
+/// The parity probe's provider: set, every turn streams from it with no tools.
+static FAKE_PROVIDER: Mutex<Option<String>> = Mutex::new(None);
+/// A person's texts sent into a running turn, by chat: (steer id, text). Each is offered
+/// to the turn as a steer; the ones it did not take run as the next turn.
+static QUEUED: LazyLock<Mutex<HashMap<String, Vec<(String, String)>>>> = LazyLock::new(Mutex::default);
+
+fn now() -> f64 {
+    crate::store::now()
+}
+
+fn s(args: &Map<String, Value>, name: &str) -> String {
+    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
+}
+
+fn list(args: &Map<String, Value>, name: &str) -> Vec<Value> {
+    args.get(name).and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+fn field(doc: &Map<String, Value>, name: &str) -> String {
+    doc.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
+}
+
+/// `normalize_coding_agent` without the plugin host's aliases.
+/// ponytail: an alias ("Claude") stays as typed until the coding-agent registry is in Rust.
+fn agent_id(value: &str) -> String {
+    let key = crate::agent::cli::agents::agent_key(value).replace(' ', "_");
+    if key.is_empty() || key == "embedded" || key == "default" { "ducky".into() } else { key }
+}
+
+fn turn_model(model: &str) -> String {
+    let model = model.trim();
+    if model.eq_ignore_ascii_case("default") { String::new() } else { model.to_string() }
+}
+
+/// `_sync_composer_selection`: the composer's model and agent go on this chat before its
+/// turn starts (the picker's own save can lose to a turn saving a stale copy).
+async fn sync_composer_selection(api: &Api, conv_id: &str, model: &str, coding_agent: &str) -> Result<(), String> {
+    let model = turn_model(model);
+    let agent = if coding_agent.trim().is_empty() { String::new() } else { agent_id(coding_agent) };
+    if model.is_empty() && agent.is_empty() {
+        return Ok(());
+    }
+    let Some((project_id, mut doc)) = load(api, conv_id, false).await? else { return Ok(()) };
+    let mut changed = false;
+    let mut current = agent_id(&field(&doc, "coding_agent"));
+    if !agent.is_empty() && agent != current {
+        doc.insert("coding_agent".into(), json!(agent));
+        if agent != "ducky" {
+            doc.insert("provider".into(), json!(""));
+        }
+        current = agent;
+        changed = true;
+    }
+    if !model.is_empty() && field(&doc, "model").trim() != model {
+        doc.insert("model".into(), json!(model));
+        changed = true;
+    }
+    if !model.is_empty() && current == "ducky" {
+        let recorded = field(&doc, "provider");
+        let resolved = Models::load(api).await.resolve_provider(&model, &recorded, &Gateways::default());
+        if !resolved.is_empty() && resolved != recorded.trim().to_lowercase() {
+            doc.insert("provider".into(), json!(resolved));
+            changed = true;
+        }
+    }
+    if changed {
+        save(api, &project_id, doc, None).await?;
+    }
+    Ok(())
+}
+
+/// `ensure_conversation_file_path`: a chat with no file yet takes the composer's.
+async fn ensure_file_path(api: &Api, conv_id: &str, file_path: &str) -> Result<(), String> {
+    let path = file_path.trim().replace('\\', "/");
+    if path.is_empty() {
+        return Ok(());
+    }
+    let Some((project_id, mut doc)) = load(api, conv_id, false).await? else { return Ok(()) };
+    if !field(&doc, "file_path").is_empty() {
+        return Ok(());
+    }
+    doc.insert("file_path".into(), json!(path));
+    save(api, &project_id, doc.clone(), None).await?;
+    chats_changed(api, &doc);
+    Ok(())
+}
+
+fn error(api: &Api, conv_id: &str, text: &str) {
+    api.publish(vec![json!({"type": "error", "conv_id": conv_id, "text": text})]);
+}
+
+/// `_queue_person_send`: a send into a running turn waits for it, never a Stop. Text is
+/// offered as a steer too; files make their own next turn.
+fn queue_person_send(conv_id: &str, text: &str, mode: &str, attachments: Vec<Value>) -> String {
+    if !attachments.is_empty() {
+        RUNS.queue_person_send(conv_id, text, mode, attachments);
+        return "queued".into();
+    }
+    if text.trim().is_empty() {
+        return String::new(); // a resume or an empty send: the running turn covers it
+    }
+    let sid = format!("send-{}", uuid4().replace('-', ""));
+    STEER.lock().unwrap_or_else(|e| e.into_inner()).post(conv_id, &sid, text, true, now());
+    QUEUED.lock().unwrap_or_else(|e| e.into_inner()).entry(conv_id.into()).or_default().push((sid, text.into()));
+    "queued".into()
+}
+
+/// What waited for the turn that just ended, as the next turns: the agents' messages and
+/// the person's texts the turn did not take as a steer (one turn), then each send with files.
+fn next_turns(conv_id: &str, mode: &str) -> Vec<(String, String)> {
+    let (agents, sends) = RUNS.take_pending(conv_id);
+    let queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id).unwrap_or_default();
+    let steer = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut texts: Vec<String> = agents.into_iter().collect();
+    texts.extend(queued.into_iter().filter(|(sid, _)| !steer.was_delivered(conv_id, sid)).map(|(_, text)| text));
+    let mut out = Vec::new();
+    if !texts.is_empty() {
+        out.push((texts.join("\n\n"), mode.to_string()));
+    }
+    out.extend(sends.iter().map(|send| (pystr(&send["text"]), pystr(&send["mode"]))));
+    out
+}
+
+/// One turn on the chat's runner, or on the probe's provider.
+async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, cancel: Cancel) {
+    let fake = FAKE_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(url) = fake else {
+        return crate::agent::turn::agents::chat_turn(conv_id, "", mode)(text.to_string(), cancel).await;
+    };
+    let run_id = RUNS.run_id(conv_id).unwrap_or_default();
+    let model = crate::agent::turn::chat::HttpModel { url };
+    let sink = |_: &crate::agent::turn::run::AgentEvent, push: Option<&Value>| api.publish(push.cloned().into_iter().collect());
+    let tools = crate::agent::turn::chat::NoTools;
+    if let Err(e) = crate::agent::turn::chat::run_chat_turn(api, conv_id, &run_id, mode, text, &model, &tools, &[], cancel, &sink).await {
+        error(api, conv_id, &e);
+    }
+}
+
+/// The chat's run: its turn, then whatever came in meanwhile, until a Stop or nothing waits.
+async fn turns(api: Arc<Api>, conv_id: String, mode: String, first: String, cancel: Cancel) {
+    let mut queue = vec![(first, mode)];
+    while !queue.is_empty() && !cancel.is_set() {
+        let (text, mode) = queue.remove(0);
+        one_turn(&api, &conv_id, &mode, &text, cancel.clone()).await;
+        if queue.is_empty() && !cancel.is_set() {
+            queue = next_turns(&conv_id, &mode);
+        }
+    }
+    STEER.lock().unwrap_or_else(|e| e.into_inner()).end_run(&conv_id);
+}
+
+/// `run_message` for a person's send: the run id, "queued" (the chat runs), HELD_FOR_MODEL
+/// or "" (refused, its error pushed).
+async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, model: &str, attachments: Vec<Value>, resume: bool) -> Result<String, String> {
+    let Some((project_id, doc)) = load(api, conv_id, resume).await? else {
+        error(api, conv_id, "Conversation not found");
+        return Ok(String::new());
+    };
+    if RUNS.is_running(conv_id) {
+        return Ok(queue_person_send(conv_id, text, mode, attachments));
+    }
+    let chosen = turn_model(if model.trim().is_empty() { &field(&doc, "model") } else { model });
+    if chosen.is_empty() {
+        if resume || text.trim().is_empty() {
+            error(api, conv_id, NO_MODEL);
+            return Ok(String::new());
+        }
+        let item = json!({"text": text, "mode": if mode.is_empty() { "agent" } else { mode }, "attachments": attachments, "parent": "", "started_by": null});
+        let held = RUNS.hold_for_model(conv_id, item);
+        api.publish(vec![json!({"type": "model_needed", "conv_id": conv_id, "held": held, "text": NO_MODEL})]);
+        return Ok(HELD_FOR_MODEL.into());
+    }
+    let text = if resume {
+        let mut messages = doc.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+        let Some(last) = messages.iter().rposition(|m| m["role"] == "user") else {
+            error(api, conv_id, "Nothing to continue");
+            return Ok(String::new());
+        };
+        let again = pystr(&messages[last]["text"]);
+        let again = if again.is_empty() { pystr(&messages[last]["content"]) } else { again };
+        messages.truncate(last);
+        save(api, &project_id, doc, Some(messages)).await?;
+        again
+    } else {
+        text.to_string()
+    };
+    let run_id = uuid4();
+    let (api2, cid, mode2, first) = (Arc::clone(api), conv_id.to_string(), if mode.is_empty() { "agent".to_string() } else { mode.to_lowercase() }, text.clone());
+    match RUNS.start(conv_id, &run_id, move |cancel| turns(api2, cid, mode2, first, cancel)) {
+        Ok(()) => Ok(run_id),
+        Err(_) => Ok(queue_person_send(conv_id, &text, mode, attachments)),
+    }
+}
+
+/// Stop this chat's turn and wait a moment for it; false when it is still stopping.
+async fn stop_and_wait(api: &Api, conv_id: &str) -> bool {
+    if !RUNS.is_running(conv_id) {
+        return true;
+    }
+    stop(api, conv_id).await;
+    RUNS.wait_for_idle(conv_id, STOP_WAIT).await
+}
+
+async fn stop(api: &Api, conv_id: &str) {
+    cancel_group_run(conv_id);
+    // Stop ends its open question cards too.
+    let settled = crate::panel_rest::ui_rpc::drop_for_conv(api, conv_id).await.unwrap_or_default();
+    api.publish(settled.into_iter().map(|rid| json!({"type": "ui_rpc_settled", "request_id": rid})).collect());
+    QUEUED.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id);
+    RUNS.cancel(conv_id, true);
+}
+
+pub(super) async fn send_message(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    let (cid, text, mode, model) = (s(&args, "conv_id"), s(&args, "text"), s(&args, "mode"), s(&args, "model"));
+    ensure_file_path(&api, &cid, &s(&args, "file_path")).await?;
+    sync_composer_selection(&api, &cid, &model, &s(&args, "coding_agent")).await?;
+    let attachments = list(&args, "attachments");
+    if load(&api, &cid, false).await?.is_some_and(|(_, doc)| doc.get("is_group").is_some_and(truthy)) {
+        // ponytail: a group send's files are not persisted yet (no stored rows to pass on).
+        let run_id = run_group_turn(Arc::clone(&api), &cid, &text, &mode, &model, GROUP_TIMEOUT_S, Vec::new()).await;
+        return Ok(json!({"run_id": run_id}));
+    }
+    Ok(match run_message(&api, &cid, &text, &mode, &model, attachments, false).await?.as_str() {
+        HELD_FOR_MODEL => json!({"run_id": "", "held_for_model": "1"}),
+        "queued" => json!({"ok": true, "queued": true, "note": "Sent — the agent takes it at its next step"}),
+        run_id => json!({"run_id": run_id}),
+    })
+}
+
+/// The composer picked a model for a chat whose messages waited for one: save the pick the
+/// way a send does, then run them in order.
+pub(super) async fn run_held_messages(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    let (cid, model) = (s(&args, "conv_id"), s(&args, "model"));
+    if turn_model(&model).is_empty() {
+        return Ok(json!({"ok": false, "error": "Pick a model first."}));
+    }
+    sync_composer_selection(&api, &cid, &model, &s(&args, "coding_agent")).await?;
+    let held = RUNS.release_held(&cid);
+    let ran = held.len();
+    tokio::spawn(async move {
+        for item in held {
+            let _ = run_message(&api, &cid, &pystr(&item["text"]), &pystr(&item["mode"]), "", item["attachments"].as_array().cloned().unwrap_or_default(), false).await;
+        }
+    });
+    Ok(json!({"ok": true, "ran": ran}))
+}
+
+pub(super) async fn held_for_model(_api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    Ok(json!({"ok": true, "held": RUNS.held_for_model(&s(&args, "conv_id"))}))
+}
+
+/// Resume the last interrupted turn without a new message.
+pub(super) async fn continue_interrupted(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    let cid = s(&args, "conv_id");
+    ensure_file_path(&api, &cid, &s(&args, "file_path")).await?;
+    sync_composer_selection(&api, &cid, &s(&args, "model"), &s(&args, "coding_agent")).await?;
+    match load(&api, &cid, false).await? {
+        Some((_, doc)) if !doc.get("is_group").is_some_and(truthy) => {}
+        _ => return Ok(json!({"run_id": ""})),
+    }
+    let run_id = run_message(&api, &cid, "", &s(&args, "mode"), &s(&args, "model"), Vec::new(), true).await?;
+    Ok(json!({"run_id": if run_id == "queued" || run_id == HELD_FOR_MODEL { String::new() } else { run_id }}))
+}
+
+/// Edit + resend: the last user message and everything after it go, then a normal send.
+pub(super) async fn resend_last_user_message(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    let cid = s(&args, "conv_id");
+    if load(&api, &cid, false).await?.is_none() || !stop_and_wait(&api, &cid).await {
+        return Ok(json!({"run_id": ""}));
+    }
+    let Some((project_id, doc)) = load(&api, &cid, true).await? else { return Ok(json!({"run_id": ""})) };
+    let mut messages = doc.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+    if let Some(last) = messages.iter().rposition(|m| m["role"] == "user") {
+        messages.truncate(last);
+        save(&api, &project_id, doc, Some(messages)).await?;
+    }
+    send_message(api, args).await
+}
+
+/// `rewind_to_message`'s check: the stored index `row_id` names, when it is still the
+/// user message with this text.
+pub fn rewind_index(messages: &[Value], row_id: &Value, text: &str) -> Result<usize, &'static str> {
+    let row = match row_id {
+        Value::Number(_) => row_id.as_i64().or_else(|| float(row_id).filter(|f| f.is_finite()).map(|f| f.trunc() as i64)),
+        Value::String(raw) => raw.trim().parse::<i64>().ok(),
+        Value::Bool(b) => Some(*b as i64),
+        _ => None,
+    }
+    .ok_or("Unknown message.")?;
+    if row.rem_euclid(ROW_ID_STEP) != 0 {
+        return Err(CHANGED);
+    }
+    let index = row.div_euclid(ROW_ID_STEP);
+    let msg = usize::try_from(index).ok().and_then(|i| messages.get(i)).filter(|m| m.is_object()).ok_or(CHANGED)?;
+    let stored = match msg.get("text") {
+        Some(v) => v,
+        None => msg.get("content").unwrap_or(&Value::Null),
+    };
+    let stored = if truthy(stored) { pystr(stored) } else { String::new() };
+    if msg["role"] != "user" || stored.trim() != text.trim() {
+        return Err(CHANGED);
+    }
+    Ok(index as usize)
+}
+
+/// Restart from here: this user message and everything after it go, as if never sent. A
+/// coding agent's resumed session still holds the erased turns, so it is dropped.
+pub(super) async fn rewind_to_message(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    let cid = s(&args, "conv_id");
+    if load(&api, &cid, false).await?.is_none() {
+        return Ok(json!({"ok": false, "error": "Chat not found."}));
+    }
+    if !stop_and_wait(&api, &cid).await {
+        return Ok(json!({"ok": false, "error": "The agent is still stopping. Try again in a moment."}));
+    }
+    let Some((project_id, doc)) = load(&api, &cid, true).await? else { return Ok(json!({"ok": false, "error": "Chat not found."})) };
+    let mut messages = doc.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+    let index = match rewind_index(&messages, args.get("row_id").unwrap_or(&Value::Null), &s(&args, "text")) {
+        Ok(index) => index,
+        Err(why) => return Ok(json!({"ok": false, "error": why})),
+    };
+    messages.truncate(index);
+    let mut conv = Value::Object(doc);
+    if !field(conv.as_object().unwrap_or(&Map::new()), "upstream_session_id").trim().is_empty() {
+        crate::agent::cli::session_refresh::mark_rewound(&api, &mut conv).await?;
+    }
+    // ponytail: no prompt cache to invalidate here; the Rust runner builds its prompt fresh.
+    save(&api, &project_id, conv.as_object().cloned().unwrap_or_default(), Some(messages)).await?;
+    Ok(json!({"ok": true, "kept": index}))
+}
+
+pub(super) async fn cancel_agent(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    let cid = s(&args, "conv_id");
+    if !cid.is_empty() {
+        stop(&api, &cid).await;
+    } else {
+        for gid in list_group_running_ids() {
+            cancel_group_run(&gid);
+        }
+        QUEUED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for running in RUNS.running() {
+            RUNS.cancel(&running, true);
+        }
+    }
+    Ok(json!(true))
+}
+
+/// Send now on a queued message: the running turn takes it at its next tool call. ok
+/// false: no turn runs (send it as a normal message); delivered: a turn already took it.
+pub(super) async fn steer_message(_api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    let (cid, sid) = (s(&args, "conv_id"), s(&args, "steer_id"));
+    let mut steer = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = steer.post(&cid, &sid, &s(&args, "text"), RUNS.is_running(&cid), now());
+    Ok(json!({"ok": ok, "delivered": steer.was_delivered(&cid, &sid)}))
+}
+
+pub(super) async fn list_running_agents(_api: Arc<Api>, _args: Map<String, Value>) -> Result<Value, String> {
+    let mut ids = RUNS.running();
+    for gid in list_group_running_ids() {
+        if !ids.contains(&gid) {
+            ids.push(gid);
+        }
+    }
+    Ok(json!(ids))
+}
+
+pub(super) async fn wait_for_agent_idle(_api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    let timeout = args.get("timeout").filter(|v| !v.is_null()).and_then(float).unwrap_or(2.0).clamp(0.0, 3600.0);
+    Ok(json!(RUNS.wait_for_idle(&s(&args, "conv_id"), Duration::from_secs_f64(timeout)).await))
+}
+
+/// The parity probe: `{url}` sets the fake provider ("" clears it).
+pub fn set_fake_provider(url: &str) {
+    *FAKE_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()) = (!url.is_empty()).then(|| url.to_string());
+}
+
+/// The rewind check over a list of cases, for the parity test.
+pub fn probe_rewind(body: &Value) -> Value {
+    let messages = body["messages"].as_array().cloned().unwrap_or_default();
+    let answers: Vec<Value> = body["cases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|case| match rewind_index(&messages, &case["row_id"], &pystr(&case["text"])) {
+            Ok(index) => json!(index),
+            Err(why) => json!(why),
+        })
+        .collect();
+    json!(answers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rewind_cuts_only_where_the_message_still_is() {
+        let messages = vec![json!({"role": "user", "text": "hi"}), json!({"role": "assistant", "content": "yo"}), json!({"role": "user", "content": " again "})];
+        assert_eq!(rewind_index(&messages, &json!(0), "hi"), Ok(0));
+        assert_eq!(rewind_index(&messages, &json!(2 * ROW_ID_STEP), "again"), Ok(2));
+        assert_eq!(rewind_index(&messages, &json!(ROW_ID_STEP + 1), "yo"), Err(CHANGED));
+        assert_eq!(rewind_index(&messages, &json!(ROW_ID_STEP), "yo"), Err(CHANGED));
+        assert_eq!(rewind_index(&messages, &json!(9 * ROW_ID_STEP), ""), Err(CHANGED));
+        assert_eq!(rewind_index(&messages, &json!("x"), "hi"), Err("Unknown message."));
+        assert_eq!(rewind_index(&messages, &Value::Null, "hi"), Err("Unknown message."));
+    }
+
+    #[test]
+    fn agent_ids() {
+        assert_eq!(agent_id(""), "ducky");
+        assert_eq!(agent_id("Default"), "ducky");
+        assert_eq!(agent_id("claude-code"), "claude_code");
+        assert_eq!(turn_model(" Default "), "");
+    }
+}
