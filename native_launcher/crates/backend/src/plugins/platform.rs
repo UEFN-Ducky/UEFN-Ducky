@@ -141,7 +141,10 @@ pub fn platform_problem(manifest: &Value, want: Option<(&str, &str)>) -> String 
 
 fn wanted(want: Option<(&str, &str)>) -> (String, String) {
     match want {
-        Some((os, arch)) => (if os.is_empty() { host_os() } else { os.to_string() }, norm_arch(if arch.is_empty() { &host_arch() } else { arch })),
+        Some((os, arch)) => {
+            let host = host_arch();
+            (if os.is_empty() { host_os() } else { os.to_string() }, norm_arch(if arch.is_empty() { &host } else { arch }))
+        }
         None => (host_os(), host_arch()),
     }
 }
