@@ -861,7 +861,7 @@ def ai_plugin_vendor(draft: str, package: str, version: str, files: list | None 
     """``draft``: the draft folder the Rust tool already found."""
     from pathlib import Path
 
-    from backend.uefn_plugins.vendor import vendor_npm
+    from backend.uefn_plugins.plugin_host.vendor import vendor_npm
 
     return _caught(vendor_npm, Path(str(draft or "")), str(package or ""), str(version or ""), files)
 

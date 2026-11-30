@@ -437,7 +437,7 @@ def shipped_files(src: Path) -> list[Path]:
 
 
 def shipped_personal_paths(src: Path) -> list[dict[str, object]]:
-    from backend.uefn_plugins.personal_paths import find_personal_paths
+    from backend.uefn_plugins.plugin_host.personal_paths import find_personal_paths
 
     return find_personal_paths(src, shipped_files(src))
 
@@ -857,7 +857,7 @@ def build_plugin(
     pkg_src = src / entry
     if not (pkg_src / "__init__.py").is_file():
         raise CompileError(f"backend entry {entry!r} is not a package under {src}")
-    from backend.uefn_plugins.personal_paths import personal_path_message
+    from backend.uefn_plugins.plugin_host.personal_paths import personal_path_message
 
     personal = shipped_personal_paths(src)
     if personal and release:

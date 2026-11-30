@@ -37,7 +37,7 @@ def _compiled_backend_pyd(root: Path, manifest: dict[str, Any], mod_name: str) -
     newest ``<mod_name>*.pyd`` for this ABI so a rename or missing field still loads.
     """
     if not _WINDOWS:
-        from backend.uefn_plugins.loader_platform import find_compiled
+        from backend.uefn_plugins.plugin_host.loader_platform import find_compiled
 
         return find_compiled(root, manifest, mod_name)
     backend = manifest.get("backend") if isinstance(manifest.get("backend"), dict) else {}
@@ -89,7 +89,7 @@ def _import_compiled_backend(pid: str, root: Path, manifest: dict[str, Any]) -> 
     if module_name in sys.modules:
         return sys.modules[module_name]
 
-    from backend.uefn_plugins.loader_platform import check_loadable
+    from backend.uefn_plugins.plugin_host.loader_platform import check_loadable
 
     check_loadable(manifest)  # PlatformError: 'This plugin has no Linux build yet'
     abi = str(manifest.get("python_abi") or "").strip()

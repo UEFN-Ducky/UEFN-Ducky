@@ -1,14 +1,6 @@
-"""Team sync's version engine ships with Ducky Account. This module path stays so every
-caller and plugin that imports it keeps working: each name forwards to
-:data:`backend.uefn_plugins.team_engine.vcs_engine` (a safe default without the engine).
-"""
+"""Moved to ``backend.uefn_plugins.plugin_host.vcs_engine``. This name is an alias of it."""
+import sys
 
-from __future__ import annotations
+from backend.uefn_plugins.plugin_host import vcs_engine as _moved
 
-from typing import Any
-
-from backend.uefn_plugins.team_engine import vcs_engine as _area
-
-
-def __getattr__(name: str) -> Any:
-    return getattr(_area, name)
+sys.modules[__name__] = _moved

@@ -20,7 +20,7 @@ def _folder_plugin_call(pid: str, tool_name: str, current: Callable[..., Any]) -
     actor, _ = caller("user" if is_app() else "agent")
     if actor == "agent":
         try:
-            from backend.uefn_plugins import vcs_engine
+            from backend.uefn_plugins.plugin_host import vcs_engine
 
             vcs_engine.apply_waiting(pid)
         except Exception:  # noqa: BLE001 — the call still runs; Update now stays on the bar

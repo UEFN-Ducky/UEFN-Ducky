@@ -11,7 +11,9 @@ import pytest
 
 DUCKY_APP = Path(__file__).resolve().parents[2]
 
-MOVED = ["compile", "cpu_check", "one_module", "release_platforms", "plugin_lint"]
+MOVED = ["compile", "cpu_check", "one_module", "release_platforms", "plugin_lint",
+         "plugin_app_events", "vendor", "personal_paths", "data_shape", "store_manifest",
+         "vcs_engine", "chat_view", "loader_platform"]
 
 
 @pytest.mark.parametrize("name", MOVED)

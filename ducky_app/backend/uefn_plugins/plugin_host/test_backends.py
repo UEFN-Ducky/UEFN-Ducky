@@ -122,7 +122,7 @@ def test_a_mac_build_loads_on_its_own_chip(tmp_path, monkeypatch, as_mac_arm) ->
 
 
 def test_an_intel_mac_build_on_apple_silicon_says_so(tmp_path, as_mac_arm) -> None:
-    from backend.uefn_plugins import loader_platform
+    from backend.uefn_plugins.plugin_host import loader_platform
 
     (tmp_path / "uefn_plugin_i.cpython-313-darwin.so").write_bytes(b"")
     intel = {"compiled": True, "python_abi": "cpython-313-darwin-x86_64"}
