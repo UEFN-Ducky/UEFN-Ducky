@@ -10,6 +10,7 @@ from typing import Any
 from frontend.ui_web.call_pools import CACHE_TTL_S
 
 from .parity_harness import plain
+from .test_port_window import shell  # noqa: F401 - the stand-in desktop shell fixture
 from .test_workflows_run import _summary
 
 
@@ -84,19 +85,90 @@ def test_folder_copy_and_move_are_alike(python, rust_store, account):
     _both(python, rust, "list_workflows")
 
 
-def test_pickers_answer_alike(python, rust_store, tmp_path):
+class _Window:
+    """A pywebview window whose dialog gives ``picked`` (or raises ``fails``)."""
+
+    def __init__(self, picked: Any = None, fails: str = "") -> None:
+        self.picked, self.fails = picked, fails
+
+    def create_file_dialog(self, *_: Any, **__: Any) -> Any:
+        if self.fails:
+            raise RuntimeError(self.fails)
+        return self.picked
+
+
+def test_pickers_ask_the_shell_and_answer_as_python(shell, python, rust_store, tmp_path, monkeypatch):
     rust = rust_store
-    _both(python, rust, "pick_workflow_folder")
-    _both(python, rust, "pick_workflow_files", "image", False)
-    shots = [tmp_path / "a.png", tmp_path / "b.glb"]
-    for shot in shots:
-        shot.write_bytes(b"x")
-    picked = []
+    shot = tmp_path / "a.png"
+    shot.write_bytes(b"x")
+    cases = [("pick_workflow_files", ["image", True], [str(shot)]), ("pick_workflow_folder", [], [str(tmp_path)])]
+    for method, args, picked in cases:
+        # The shell is the Python process with the window: its answer comes back as it gave it.
+        monkeypatch.setattr(python.api, "_window", _Window(picked), raising=False)
+        theirs = _ok(python, method, *args)
+        shell.calls.clear()
+        shell.answer, shell.refuse = theirs, ""
+        assert _ok(rust, method, *args) == theirs
+        names = {"pick_workflow_files": {"accept": "image", "multiple": True}, "pick_workflow_folder": {}}[method]
+        assert shell.calls == [(method, {"args": names})]
+        # A dialog that fails answers alike: ok false, the reason, nothing picked.
+        monkeypatch.setattr(python.api, "_window", _Window(fails="dialog failed"), raising=False)
+        theirs = plain(python.call(method, *args))
+        shell.refuse = "dialog failed"
+        assert plain(rust.call(method, *args)) == theirs and theirs[1]["result"]["ok"] is False
+    # An answer an agent queued is taken here, before the shell, as Python's own queue is.
+    shell.calls.clear()
     for backend in (python, rust):
-        _ok(backend, "queue_file_pick", [str(s) for s in shots], False)
-        files = _ok(backend, "pick_workflow_files", "any", True)["files"]
-        picked.append([{**f, "url": bool(f.get("url"))} for f in files])
-    assert picked[1] == picked[0] and [f["kind"] for f in picked[0]] == ["image", "mesh"]
+        _ok(backend, "queue_file_pick", [str(shot)], False)
+    picked = [[{**f, "url": bool(f.get("url"))} for f in _ok(b, "pick_workflow_files", "any", True)["files"]] for b in (python, rust)]
+    assert picked[1] == picked[0] and picked[0][0]["kind"] == "image" and shell.calls == []
+
+
+def _seed_signed_out(prefix: str) -> None:
+    """Workflows made while signed out: two docs (one with a saved version and a run log), a folder."""
+    from backend.automations import owned
+    from backend.store.repos import workflows as runtime
+    from backend.uefn_plugins import scopes
+
+    out = scopes.personal_scope(scopes.LOCAL)
+    for n, folder in ((1, f"{prefix}/Inner"), (2, "")):
+        doc = {"id": f"{prefix.lower()}-wf-{n}", "name": f"{prefix} {n}", "description": "d", "enabled": True, "folder": folder,
+               "graph": _cron_graph(0), "updated": 1000.0 + n}
+        owned.write(out, doc, versions=(doc,) if n == 1 else ())
+    run = {"id": "run-1", "ok": True, "outputs": {"answer": "ticked"}, "started": 5.0}
+    runtime.runtime_put(scopes.LOCAL, f"{prefix.lower()}-wf-1", runs=owned._seal([run], scopes.LOCAL), last_run=5.0, run_here=True)
+    owned.write_folders(out, [f"{prefix}/Empty"])
+
+
+def _imported(backend: Any, prefix: str) -> Any:
+    """What one import left, ids without their prefix: each workflow, its runs and versions, the folders."""
+    tag = f"{prefix.lower()}-"
+    rows = []
+    for n in (1, 2):
+        wf = _ok(backend, "get_workflow", f"{tag}wf-{n}")["workflow"]
+        versions = _ok(backend, "list_workflow_versions", f"{tag}wf-{n}")["versions"]
+        rows.append({"wf": {k: v for k, v in wf.items() if k not in ("id", "name", "folder", "updated")}, "folder": wf["folder"].replace(prefix, "X"),
+                     "versions": [{k: v for k, v in ver.items() if k not in ("id", "saved_at", "name")} for ver in versions]})
+    folders = [f.replace(prefix, "X") for f in _ok(backend, "workflow_owners", False)["owners"][0]["folders"] if f.startswith(prefix)]
+    return rows, folders
+
+
+def test_signed_out_workflows_move_into_the_account_alike(python, rust_store, account):
+    rust = rust_store
+    if account == "_local":
+        _both(python, rust, "import_local_workflows")  # nothing to move while signed out
+        return
+    _seed_signed_out("P")
+    assert _ok(python, "workflow_owners", False)["localImport"] == 2
+    theirs = _ok(python, "import_local_workflows")
+    _seed_signed_out("R")
+    assert _ok(rust, "workflow_owners", False)["localImport"] == 2
+    ours = _ok(rust, "import_local_workflows")
+    assert ours == theirs == {"ok": True, "moved": 2}
+    assert _imported(python, "R") == _imported(python, "P")  # Python reads what Rust moved as what it moved
+    assert _imported(rust, "R") == _imported(python, "P")
+    _both(python, rust, "workflow_owners", False)  # nothing left signed out: localImport 0
+    _both(python, rust, "import_local_workflows")
 
 
 def test_create_list_run_and_disable_alike(python, rust_store):
