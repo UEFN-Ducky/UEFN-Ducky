@@ -213,6 +213,9 @@ def get_ui_contributions() -> dict[str, Any]:
         for row in out["llm_providers"]
         if provider_visible(row.get("id"))
     ]
+    # Rust's sources::sources() reads these two from the host's contributions.
+    out["project_sources"] = get_project_sources()
+    out["reference_sources"] = get_reference_sources()
     return out
 
 

@@ -29,6 +29,22 @@ def test_project_sources_list_only_enabled_plugins(monkeypatch) -> None:
             state._CONTRIBUTIONS["project_sources"] = saved
 
 
+def test_ui_contributions_carry_enabled_project_and_reference_sources(monkeypatch) -> None:
+    monkeypatch.setattr(ui_registry, "is_plugin_enabled", lambda pid: pid == "on")
+    keys = ("project_sources", "reference_sources")
+    with state._LOCK:
+        saved = {k: list(state._CONTRIBUTIONS.get(k) or []) for k in keys}
+        for k in keys:
+            state._CONTRIBUTIONS[k] = [{"id": f"{k}-a", "plugin_id": "on"}, {"id": f"{k}-b", "plugin_id": "off"}]
+    try:
+        out = ui_registry.get_ui_contributions()
+        assert [r["id"] for r in out["project_sources"]] == ["project_sources-a"]
+        assert [r["id"] for r in out["reference_sources"]] == ["reference_sources-a"]
+    finally:
+        with state._LOCK:
+            state._CONTRIBUTIONS.update(saved)
+
+
 def test_ui_contributions_hide_a_gateway_its_plugin_hides(monkeypatch) -> None:
     monkeypatch.setattr(ui_registry, "get_enabled_plugin_ids", lambda: ["gw"])
     monkeypatch.setattr(ui_registry, "provider_visible", lambda pid: pid != "hidden")
