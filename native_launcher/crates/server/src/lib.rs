@@ -431,24 +431,24 @@ fn route(mut client: TcpStream, routes: &Routes, head: &Head, buf: &[u8], to_rus
     if let Some(upstream) = rust.now().filter(|_| to_rust).and_then(connect) {
         if head.path == "/__panel_rpc" && head.method == "GET" {
             // A re-poll leg of a request Python's broker gave (a desktop spotlight) is Python's.
-            if let Some(answer) = rust_leg(upstream, &buf) {
+            if let Some(answer) = rust_leg(upstream, buf) {
                 client.write_all(&answer)?;
                 let _ = client.shutdown(Shutdown::Both);
                 return Ok(());
             }
         } else {
-            return tunnel(client, upstream, &buf);
+            return tunnel(client, upstream, buf);
         }
     }
-    let backend = is_backend(&head);
+    let backend = is_backend(head);
     // The Python server answers more than /api and /__ (plugin panels' kit CSS/JS sat on 404:
     // every plugin drew as bare HTML), so anything without a file here is the backend's.
     let root = roots.iter().find(|r| resolve_static(r, &head.path).is_some_and(|f| f.is_file()));
     match root {
-        Some(root) if !backend => serve_static(&mut client, root, &head),
+        Some(root) if !backend => serve_static(&mut client, root, head),
         _ => match gate.wait() {
             Some(addr) => match connect(addr) {
-                Some(upstream) => tunnel(client, upstream, &buf),
+                Some(upstream) => tunnel(client, upstream, buf),
                 None => respond(&mut client, 502, "text/plain", b"Ducky backend unreachable", false),
             },
             None if backend => respond(&mut client, 503, "text/plain", b"Ducky backend not ready", false),
