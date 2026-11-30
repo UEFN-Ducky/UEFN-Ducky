@@ -1,0 +1,85 @@
+"""The `uefn` plugin tools ported to ``src/tools_ext`` against their Python bodies: the params
+each sends to a stand-in listener and the text it answers.
+
+Only a stand-in listener on 127.0.0.1 is reached, never a running UEFN or a real island.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from .parity_harness import RustBackend, backend_exe
+from .test_bridge import FakeListener
+from .test_uefntools import PythonTools, _same
+
+
+class RustExtTools:
+    def __init__(self, backend: RustBackend, listener: FakeListener) -> None:
+        self.backend, self.port = backend, listener.port
+
+    def call(self, name: str, args: dict) -> str:
+        status, reply = self.backend.request(f"/__rs/tools_ext/call/{name}", {"args": args, "port": self.port})
+        assert status == 200, reply
+        assert "error" not in reply, reply
+        return reply["content"][0]["text"]
+
+    def probe(self, what: str, body: dict) -> dict:
+        status, reply = self.backend.request(f"/__rs/tools_ext/probe/{what}", body)
+        assert status == 200, reply
+        return reply
+
+    def close(self) -> None:
+        self.backend.close()
+
+
+@pytest.fixture
+def listener():
+    fake = FakeListener()
+    yield fake
+    fake.close()
+
+
+@pytest.fixture
+def rust_exe():
+    exe = backend_exe()
+    if exe is None:
+        pytest.skip("Ducky-Backend is not built: run `cargo build -p backend` in native_launcher/")
+    return exe
+
+
+@pytest.fixture
+def both(monkeypatch, tmp_path, listener, rust_exe):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("DUCKY_TESTS_ISOLATED_APPDATA", "1")
+    python, rust = PythonTools(monkeypatch, listener), RustExtTools(RustBackend(rust_exe), listener)
+    yield python, rust
+    listener.release.set()
+    python.close()
+    rust.close()
+
+
+@pytest.mark.parametrize("name,args", [
+    ("get_project_info", {}),
+    ("get_level_info", {"pretty": True}),
+    ("list_assets", {}),
+    ("list_assets", {"directory": "/Game/Props", "recursive": False, "limit": None, "fields": ["name"]}),
+    ("list_assets", {"directory": "/Fortnite/"}),
+    ("search_assets", {"search": "Wall"}),
+    ("search_assets", {"directory": "/fortnite/Props", "pretty": True}),
+    ("search_assets", {"class_name": "StaticMesh", "offset": 5, "limit": 3, "fields": []}),
+])
+def test_sends_and_answers_as_python(both, listener, name, args) -> None:
+    _same(both, listener, name, args)
+
+
+def test_record_compile_writes_pythons_entry(both, monkeypatch) -> None:
+    from backend.tools.verse import verse_stats
+
+    kept: list[dict] = []
+    monkeypatch.setattr(verse_stats, "_append", kept.append)
+    codes = {"3512": 2, "3100": 1}
+    files = [f"Content/Verse/f{i}.verse" for i in range(55)]
+    verse_stats.record_compile(codes, files)
+    want = {k: v for k, v in kept[0].items() if k != "ts"}
+    got = {k: v for k, v in both[1].probe("compile_entry", {"codes": codes, "files": files}).items() if k != "ts"}
+    assert got == want
