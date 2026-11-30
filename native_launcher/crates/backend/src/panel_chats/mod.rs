@@ -4,6 +4,7 @@
 //! The parity tests reach the helpers through `/__rs/panel_chats/{function}`.
 
 pub mod context_limit;
+pub mod conversations;
 pub mod errors;
 pub mod file_range;
 pub mod live_runs;
@@ -41,6 +42,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ("save_agent_profile_override", Method { run: |api, args| Box::pin(profiles::save_agent_profile_override(api, args)), reach: Reach::Anyone }),
         ("delete_agent_profile", Method { run: |api, args| Box::pin(profiles::delete_agent_profile(api, args)), reach: Reach::Anyone }),
         ("duplicate_agent_profile", Method { run: |api, args| Box::pin(profiles::duplicate_agent_profile(api, args)), reach: Reach::Anyone }),
+        ("set_muted", Method { run: |api, args| Box::pin(conversations::set_muted(api, args)), reach: Reach::Anyone }),
     ])
 }
 
