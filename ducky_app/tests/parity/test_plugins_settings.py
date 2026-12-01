@@ -82,10 +82,11 @@ print("ROWS" + json.dumps({"app": app, "host": host, "info": info, "pushed": pus
 
 
 def test_settings_stay_on_this_pc() -> None:
-    """Rust forwards them ThisPc, and the off-PC deny list names each."""
+    """Rust forwards them to Ducky's own window only (Python's REMOTE_DENY), and the
+    off-PC deny list names each."""
     src = APP.parent / "native_launcher/crates/backend/src"
     rust = (src / "plugins/panel_methods.rs").read_text(encoding="utf-8")
     deny = (src / "panel_rest/workspace.rs").read_text(encoding="utf-8")
     for name in ("set_uefn_plugin_secret", "set_uefn_plugin_allowed_models", "test_uefn_plugin_secret"):
-        assert f'"{name}" => Plugin, ThisPc;' in rust, name
+        assert f'"{name}" => Plugin, Window;' in rust, name
         assert f'"{name}"' in deny, name

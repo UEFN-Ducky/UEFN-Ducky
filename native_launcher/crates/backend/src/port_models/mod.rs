@@ -60,7 +60,11 @@ pub fn methods() -> HashMap<&'static str, Method> {
     }
     macro_rules! forwarded {
         ($($name:literal,)*) => {
-            [$(($name, Method { run: |api, args| Box::pin(forward(api, $name, Route::Shared, args)), reach: Reach::Anyone }),)*]
+            [$(($name, Method {
+                run: |api, args| Box::pin(forward(api, $name, Route::Shared, args)),
+                // A key check sends the saved key out: Ducky's own window only (Python's REMOTE_DENY).
+                reach: if $name == "test_key" { Reach::Window } else { Reach::Anyone },
+            }),)*]
         };
     }
     let mut out = HashMap::from(own! {

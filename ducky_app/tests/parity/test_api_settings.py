@@ -230,11 +230,14 @@ def test_each_method_rust_answers_is_reached_as_python_allows(rust_store) -> Non
     assert status == 200 and "get_appearance" in reaches
     from frontend.ui_web.panel_api import PanelApi
 
+    wrong = {}
     for method, reach in reaches.items():
         allowed = "window" if method in REMOTE_DENY else "this_pc" if method in OFF_PC_DENY else "anyone"
         if not hasattr(PanelApi, method):
             allowed = "window"  # Rust's own call (no Python method to compare): this PC's windows only
-        assert reach == allowed, method
+        if reach != allowed:
+            wrong[method] = f"rust {reach}, python {allowed}"
+    assert wrong == {}
 
 
 def test_only_a_page_on_this_pc_is_answered(rust_store) -> None:

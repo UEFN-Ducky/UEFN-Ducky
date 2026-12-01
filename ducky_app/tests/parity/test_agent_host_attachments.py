@@ -36,15 +36,13 @@ def test_parse_matches_python(rust_store):
 
 
 def test_image_cap_and_protected_files_refuse(rust_store):
-    two = [{"kind": "image", "data_base64": "aGk="}] * 2
     from backend.agent.video.limits import media_limits_for
 
     cap = media_limits_for("", "").max_images_per_message
-    if cap >= 2:
-        pytest.skip("default image cap allows two")
+    over = [{"kind": "image", "data_base64": "aGk="}] * (cap + 1)
     with pytest.raises(ValueError) as caught:
-        py.parse_attachment_dicts(two, current=True, provider="", model="")
-    assert _rs(rust_store, {"op": "parse", "raw": two, "current": True, "max_images": cap}) == {"error": str(caught.value)}
+        py.parse_attachment_dicts(over, current=True, provider="", model="")
+    assert _rs(rust_store, {"op": "parse", "raw": over, "current": True, "max_images": cap}) == {"error": str(caught.value)}
 
 
 def test_protected_attachment(rust_store):

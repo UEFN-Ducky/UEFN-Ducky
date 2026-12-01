@@ -72,6 +72,11 @@ def chats(rust_store, monkeypatch):
     from frontend.ui_web.agent_turns import push
 
     monkeypatch.setattr(switch, "use_db", lambda table: True)
+    # Python's rules read the last run's tool format (a JSON run in test_agent_turn leaves
+    # it behind); Rust reads the settings. No run here: both use the setting's TOON.
+    from backend.agent import serialization
+    monkeypatch.setattr(serialization, "_FORMAT_OVERRIDE", None)
+    monkeypatch.delenv("UEFN_DUCKY_TOOL_FORMAT", raising=False)
     # The same listed models on both sides: Rust reads the cache doc, Python its capability cache.
     kv.set_doc("cache_docs", "models_cache", MODELS)
     monkeypatch.setattr(model_fetch, "_CAPABILITY_CACHE", {})

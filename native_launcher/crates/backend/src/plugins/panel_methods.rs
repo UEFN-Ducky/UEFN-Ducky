@@ -47,10 +47,10 @@ forwarded! {
     "get_uefn_plugin_contributions" => Every;
     "set_uefn_plugin_enabled" => Plugin;
     "get_uefn_plugin_secret_labels" => Plugin;
-    // Settings only: never from another device.
-    "set_uefn_plugin_secret" => Plugin, ThisPc;
-    "set_uefn_plugin_allowed_models" => Plugin, ThisPc;
-    "test_uefn_plugin_secret" => Plugin, ThisPc;
+    // Settings only: Ducky's own window, never over HTTP (Python's `REMOTE_DENY`).
+    "set_uefn_plugin_secret" => Plugin, Window;
+    "set_uefn_plugin_allowed_models" => Plugin, Window;
+    "test_uefn_plugin_secret" => Plugin, Window;
     "uninstall_uefn_plugin" => Plugin;
     "reload_uefn_plugin" => Plugin, ThisPc;
     // A plugin's cache, prefs and data service.
@@ -279,8 +279,9 @@ mod tests {
         let names: std::collections::HashSet<_> = TABLE.iter().map(|(name, ..)| *name).collect();
         assert_eq!(names.len(), TABLE.len());
         assert_eq!(methods().len(), TABLE.len());
-        for name in ["reload_uefn_plugin", "set_uefn_plugin_secret", "set_uefn_plugin_allowed_models", "test_uefn_plugin_secret"] {
-            assert_eq!(methods()[name].reach, Reach::ThisPc, "{name}");
+        assert_eq!(methods()["reload_uefn_plugin"].reach, Reach::ThisPc);
+        for name in ["set_uefn_plugin_secret", "set_uefn_plugin_allowed_models", "test_uefn_plugin_secret"] {
+            assert_eq!(methods()[name].reach, Reach::Window, "{name}");
         }
         assert_eq!(methods()["plugin_scope_set"].reach, Reach::Anyone);
     }
