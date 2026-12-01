@@ -354,6 +354,70 @@ def test_cache_root_is_under_localappdata(tmp_path: Path, monkeypatch) -> None:
     assert be.launcher_cache_root() == tmp_path / "UEFN-Ducky" / "build_cache" / "launcher"
 
 
+class _FakeBackendCargo:
+    def __init__(self, rc: int = 0) -> None:
+        self.calls: list[list[str]] = []
+        self.rc = rc
+
+    def __call__(self, cmd, cwd=None, env=None):
+        self.calls.append(list(cmd))
+        if self.rc == 0:
+            target = cmd[cmd.index("--target") + 1] if "--target" in cmd else ""
+            out = Path(cmd[cmd.index("--target-dir") + 1]) / target / "backend"
+            out.mkdir(parents=True, exist_ok=True)
+            (out / be.BACKEND_EXE).write_bytes(b"backend")
+
+        class _P:
+            returncode = self.rc
+
+        return _P()
+
+
+def test_backend_builds_once_per_source_and_migration(tmp_path: Path) -> None:
+    src = _launcher_src(tmp_path)
+    run = _FakeBackendCargo()
+    kw = dict(cache_root=tmp_path / "c", cargo="cargo", run=run)
+    first = be.build_backend(src, app_version="1.2.3", **kw)
+    assert first.read_bytes() == b"backend" and first.name == be.BACKEND_EXE
+    assert run.calls[0][1:6] == ["build", "--profile", "backend", "-p", "backend"]
+    assert be.build_backend(src, app_version="1.2.3", **kw) == first and len(run.calls) == 1
+    # A new schema step is built into the backend: a miss.
+    mig = tmp_path / "ducky_app" / "backend" / "store" / "migrations"
+    mig.mkdir(parents=True)
+    (mig / "0099_x.sql").write_text("select 1;", encoding="utf-8")
+    assert be.build_backend(src, app_version="1.2.3", **kw) != first and len(run.calls) == 2
+    linux = be.build_backend(src, target="x86_64-unknown-linux-gnu", **kw)
+    assert "backend-x86_64-unknown-linux-gnu" in linux.parts and run.calls[-1][-2:] == ["--target", "x86_64-unknown-linux-gnu"]
+
+
+def test_backend_failure_stops_the_build(tmp_path: Path) -> None:
+    src = _launcher_src(tmp_path)
+    assert "rc=101" in _fails(be.build_backend, src, cache_root=tmp_path / "c", cargo="cargo", run=_FakeBackendCargo(rc=101))
+    app = tmp_path / "app"
+    app.mkdir()
+    _fails(be.place_backend, None, app)
+    assert list(app.iterdir()) == []
+
+
+def test_backend_is_placed_beside_the_app_on_every_platform() -> None:
+    text = Path(be.__file__).read_text(encoding="utf-8")
+    win = text[text.index("def main() -> int:"):]
+    linux = text[text.index("def main_linux("): text.index("def mac_names(")]
+    mac = text[text.index("def main_macos("): text.index("def main() -> int:")]
+    for body in (win, linux, mac):
+        assert "build_backend(" in body and "place_backend(" in body
+    assert 'place_backend(backend, out / "Contents" / "MacOS")' in mac
+
+
+def test_backend_is_copied_into_the_app_folder(tmp_path: Path) -> None:
+    exe = tmp_path / "cached" / be.BACKEND_EXE
+    exe.parent.mkdir()
+    exe.write_bytes(b"backend")
+    app = tmp_path / "app"
+    app.mkdir()
+    assert be.place_backend(exe, app).read_bytes() == b"backend"
+
+
 # --- Linux build ---------------------------------------------------------------------
 BUILD = Path(__file__).resolve().parent
 SPEC_TEXT = (BUILD / "unified.spec").read_text(encoding="utf-8")
@@ -425,7 +489,7 @@ def test_linux_cache_root_follows_xdg(tmp_path: Path, monkeypatch) -> None:
 def test_linux_build_folder_check(tmp_path: Path) -> None:
     app, bridge = be.linux_names(dev_build=False)
     assert "uefn-ducky" in be.missing_linux_files(tmp_path, app, bridge)
-    for name in (app, bridge, be.LINUX_LAUNCHER, "_internal/libportaudio.so.2", "_internal/libXss.so.1",
+    for name in (app, bridge, be.LINUX_LAUNCHER, be.BACKEND_EXE, "_internal/libportaudio.so.2", "_internal/libXss.so.1",
                  *(f"_internal/models/search/{n}" for n in be.SEARCH_MODEL_FILES)):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_bytes(b"x")
@@ -575,7 +639,8 @@ def test_mac_names_keep_the_bridge_stem() -> None:
 def test_macos_app_check(tmp_path: Path) -> None:
     app = tmp_path / be.MAC_APP
     assert "Contents/MacOS/UEFN-Ducky" in be.missing_macos_files(app)
-    names = ["Contents/MacOS/UEFN-Ducky", "Contents/MacOS/UEFN-Ducky-Bridge", "Contents/Info.plist",
+    names = ["Contents/MacOS/UEFN-Ducky", "Contents/MacOS/UEFN-Ducky-Bridge", f"Contents/MacOS/{be.BACKEND_EXE}",
+             "Contents/Info.plist",
              "Contents/Frameworks/tools/ffmpeg/ffmpeg", "Contents/Frameworks/tools/ffmpeg/ffprobe",
              *(f"Contents/Frameworks/models/search/{n}" for n in be.SEARCH_MODEL_FILES)]
     for name in names:

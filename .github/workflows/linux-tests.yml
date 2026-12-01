@@ -62,6 +62,15 @@ jobs:
           python -m pip install "PyGObject<3.51" pycairo
           npm ci --prefix ducky_app/frontend/ui_web/web
 
+      # ducky.db's schema upgrades run in Ducky-Backend (`migrate`): the store tests need it.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: native_launcher }
+      - name: Ducky-Backend
+        run: |
+          cargo build --profile backend -p backend --manifest-path native_launcher/Cargo.toml
+          echo "DUCKY_BACKEND_EXE=${{ github.workspace }}/native_launcher/target/backend/Ducky-Backend" >> "$GITHUB_ENV"
+
       - name: pytest
         run: xvfb-run -a python -m pytest ducky_app -q -rfEs -n auto -p no:cacheprovider
 

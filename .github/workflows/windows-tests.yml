@@ -49,6 +49,16 @@ jobs:
           python -m pip install -r requirements-dev.txt
           npm ci --prefix ducky_app/frontend/ui_web/web
 
+      # ducky.db's schema upgrades run in Ducky-Backend (`migrate`): the store tests need it.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: native_launcher }
+      - name: Ducky-Backend
+        shell: bash
+        run: |
+          cargo build --profile backend -p backend --manifest-path native_launcher/Cargo.toml
+          echo "DUCKY_BACKEND_EXE=${{ github.workspace }}\native_launcher\target\backend\Ducky-Backend.exe" >> "$GITHUB_ENV"
+
       # A busy runner made one timing-bound test of ~7,770 miss its limit on most runs (a
       # different one each time). Only the tests that failed run once more, alone; one that
       # fails again fails the job, one that passes is listed as FLAKY in the summary (still

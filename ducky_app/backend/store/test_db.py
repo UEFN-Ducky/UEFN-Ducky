@@ -304,16 +304,6 @@ def test_upgrade_from_previous_schema_does_not_deadlock(tmp_path: Path) -> None:
     assert tuple(row) == ("", "personal")
 
 
-def test_split_statements_keeps_triggers_whole() -> None:
-    sql = (
-        "-- comment\n"
-        "CREATE TABLE a(x);\n\n"
-        "CREATE TRIGGER t AFTER INSERT ON a BEGIN\n  INSERT INTO a(x) VALUES (1);\nEND;\n"
-    )
-    parts = db._split_statements(sql)
-    assert len(parts) == 2 and parts[1].startswith("CREATE TRIGGER")
-
-
 def test_integrity_ok_and_snapshot_keeps_newest_three(tmp_path: Path) -> None:
     conn = db.connect()
     assert db.integrity_check(conn) == "ok"
@@ -736,46 +726,6 @@ def test_a_restore_swap_that_cannot_finish_puts_everything_back(tmp_path: Path, 
     assert [r[0] for r in db.connect().execute("SELECT x FROM notes")] == ["live"]
 
 
-def test_upgrade_retries_take_one_pre_migrate_copy(tmp_path: Path, monkeypatch) -> None:
-    conn = db.connect()
-    root = tmp_path / "UEFN-Ducky"
-    monkeypatch.setattr(db, "_premigrate_done", set())
-    db._pre_migrate_copy(conn, 7)
-    monkeypatch.setattr(db, "_premigrate_done", set())  # another process, or a retry after reset
-    db._pre_migrate_copy(conn, 7)
-    copies = list(db.snapshot_dir(root).glob("ducky-*-pre-migrate-v7*.db"))
-    assert len(copies) == 1
-
-
-def test_the_pre_migrate_copy_keeps_saying_it_is_still_copying(monkeypatch) -> None:
-    """The launcher ends a backend that is silent for 20 s; a 3.3 GB database copies for longer."""
-    import time
-
-    conn = db.connect()
-    ticks: list[int] = []
-    monkeypatch.setattr(db, "_premigrate_done", set())
-    monkeypatch.setattr(db, "COPY_TICK_S", 0.01)
-    monkeypatch.setattr(db, "still_copying", lambda: ticks.append(1))
-    monkeypatch.setattr(db, "_vacuum_into", lambda *a, **k: time.sleep(0.3))
-    db._pre_migrate_copy(conn, 7)
-    assert ticks
-    seen = len(ticks)
-    time.sleep(0.1)
-    assert len(ticks) <= seen + 1  # it stops with the copy
-
-
-def test_a_copy_its_process_never_finished_is_not_reused(tmp_path: Path, monkeypatch) -> None:
-    conn = db.connect()
-    folder = db.snapshot_dir(tmp_path / "UEFN-Ducky")
-    folder.mkdir(parents=True, exist_ok=True)
-    half = folder / "ducky-20261116-212514-pre-migrate-v7.db"
-    half.write_bytes(b"half")
-    half.with_name(half.name + "-journal").write_bytes(b"j")
-    monkeypatch.setattr(db, "_premigrate_done", set())
-    db._pre_migrate_copy(conn, 7)
-    assert len(list(folder.glob("ducky-*-pre-migrate-v7*.db"))) == 2
-
-
 def test_a_source_checkout_never_upgrades_the_real_database(tmp_path: Path, monkeypatch) -> None:
     # Oct 16 2026: repo code opened the owner's live ducky.db and took it from schema 15 to
     # 18; the installed app then refuses the file on its next start.
@@ -788,8 +738,7 @@ def test_a_source_checkout_never_upgrades_the_real_database(tmp_path: Path, monk
     for number, path in db.migration_files():
         if number > 15:
             break
-        for stmt in db._split_statements(path.read_text(encoding="utf-8")):
-            old.execute(stmt)
+        old.executescript(path.read_text(encoding="utf-8"))
     old.execute("PRAGMA user_version=15")
     old.close()
     monkeypatch.setenv("DUCKY_TESTS_REAL_APPDATA", "1")  # past the test guard: this checks the next one

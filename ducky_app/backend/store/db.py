@@ -2,9 +2,9 @@
 
 One connection per thread, WAL, ``busy_timeout``; writers use ``BEGIN
 IMMEDIATE`` through :func:`write_txn`. Schema version is ``PRAGMA
-user_version``; migrations are numbered SQL files under ``migrations/`` applied
-forward-only, one transaction each. A database written by a newer app is
-refused, never downgraded.
+user_version``; migrations are numbered SQL files under ``migrations/`` that
+Ducky-Backend (``migrate``) builds in and applies forward-only, one transaction
+each. A database written by a newer app is refused, never downgraded.
 
 This module is the only place in the tree allowed to import :mod:`sqlite3`
 (``test_fitness.py``).
@@ -951,41 +951,17 @@ def migrate(conn: sqlite3.Connection) -> int:
         return current
     if current > 0:
         _refuse_source_upgrade_of_real_db(conn, current, head)
+    # Ducky-Backend makes and upgrades the schema (copy first, one step per transaction).
     exe = rust_migrator()
-    if exe is not None:
-        return _rust_migrate(conn, [str(exe), "migrate"], head)
-    if current > 0:
-        # On the connection we already hold: snapshot() would re-enter connect()
-        # and deadlock on _guard (1.2.90 hung every upgraded panel at boot).
-        try:
-            _pre_migrate_copy(conn, current)
-        except Exception as exc:
-            # The upgrade still runs (a full disk must not keep the app from starting),
-            # but never silently: the log and a meta row the Database tab can show.
-            _log.warning("pre-migration backup failed", exc_info=True)
-            _record_backup_failure(conn, current, head, exc)
-    for number, path in migration_files():
-        if number <= current:
-            continue
-        sql = path.read_text(encoding="utf-8")
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            # Another process opening the same file may have applied this step while we
-            # waited for the write lock; re-running it would fail (ALTER TABLE ADD COLUMN).
-            if user_version(conn) < number:
-                # Not executescript(): it would COMMIT behind our back.
-                for statement in _split_statements(sql):
-                    conn.execute(statement)
-                conn.execute(f"PRAGMA user_version={number}")
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
-        conn.execute("COMMIT")
-        current = number
-    return current
+    if exe is None:
+        raise StoreError(
+            f"ducky.db needs schema {head} (it is at {current}) and only Ducky-Backend upgrades it: "
+            f"none beside this app, and {BACKEND_EXE_ENV} is not set. Reinstall UEFN Ducky, or build "
+            "it (`cargo build -p backend` in native_launcher/) and point DUCKY_BACKEND_EXE at it."
+        )
+    return _rust_migrate(conn, [str(exe), "migrate"], head)
 
 
-BACKUP_FAILED_KEY = "pre_migrate_backup_failed"
 BACKEND_EXE_ENV = "DUCKY_BACKEND_EXE"
 
 
@@ -1032,37 +1008,6 @@ def _rust_migrate(conn: sqlite3.Connection, command: list[str], head: int) -> in
     if current != head:
         raise StoreError(f"Ducky-Backend left ducky.db at schema {current}, not {head}")
     return current
-
-
-def _record_backup_failure(conn: sqlite3.Connection, current: int, head: int, exc: BaseException) -> None:
-    """Meta row ``pre_migrate_backup_failed``: no backup was made before this update."""
-    note = {"from": current, "to": head, "error": f"{type(exc).__name__}: {exc}", "ts": time.time()}
-    try:
-        with write_txn(conn):
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value, updated) VALUES (?, ?, ?)",
-                (BACKUP_FAILED_KEY, json.dumps(note), time.time()),
-            )
-    except sqlite3.Error:
-        _log.warning("could not record the failed pre-migration backup", exc_info=True)
-
-
-def _split_statements(sql: str) -> list[str]:
-    """Split a migration file into statements; ``sqlite3.complete_statement`` aware."""
-    out: list[str] = []
-    buf: list[str] = []
-    for line in sql.splitlines():
-        stripped = line.strip()
-        if not buf and (not stripped or stripped.startswith("--")):
-            continue
-        buf.append(line)
-        candidate = "\n".join(buf)
-        if sqlite3.complete_statement(candidate):
-            out.append(candidate.strip())
-            buf = []
-    if "".join(buf).strip():
-        raise StoreError("migration ends with an incomplete statement")
-    return out
 
 
 # --------------------------------------------------------------------------- health
@@ -1198,49 +1143,11 @@ def _refuse_source_upgrade_of_real_db(conn: sqlite3.Connection, current: int, he
         )
 
 
-_premigrate_done: set[tuple[str, int]] = set()
-# Called every COPY_TICK_S while the pre-upgrade copy runs. The launcher ends a backend that
-# says nothing for 20 s, and copying a 3.3 GB database took longer (Nov 16 2026: ended
-# mid-copy, a half-written snapshot left behind, and the start fell back to the Python window).
+# Called every COPY_TICK_S while Ducky-Backend upgrades (and first copies) the file. The
+# launcher ends a backend that says nothing for 20 s, and copying a 3.3 GB database took
+# longer (Nov 16 2026: ended mid-copy, and the start fell back to the Python window).
 still_copying: Callable[[], None] | None = None
 COPY_TICK_S = 5.0
-
-
-def _pre_migrate_copy(conn: sqlite3.Connection, current: int) -> None:
-    """One copy of the database before an upgrade from schema ``current``.
-
-    A first open that fails (busy) is retried, and the next process to take the open
-    lock migrates too: each used to add another copy of the same data, and keeping
-    three snapshots pushed every older restore point out. A recent copy for this
-    schema, made by this process or another, is reused.
-    """
-    folder = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
-    label = f"pre-migrate-v{current}"
-    mark = (str(folder), current)
-    if mark in _premigrate_done:
-        return
-    recent = [
-        p for p in snapshot_dir(folder).glob(f"ducky-*-{label}*.db")
-        if time.time() - p.stat().st_mtime < 2 * OPEN_LOCK_WAIT_S
-        and not p.with_name(p.name + "-journal").exists()  # a copy its process never finished
-    ]
-    if not recent:
-        done = threading.Event()
-
-        def tick() -> None:
-            while not done.wait(COPY_TICK_S):
-                try:
-                    if still_copying is not None:
-                        still_copying()
-                except Exception:
-                    pass
-
-        threading.Thread(target=tick, daemon=True, name="db-copy-tick").start()
-        try:
-            _vacuum_into(conn, folder, label=label)
-        finally:
-            done.set()
-    _premigrate_done.add(mark)
 
 
 def _vacuum_into(conn: sqlite3.Connection, root: Path, *, label: str = "") -> Path:

@@ -56,6 +56,15 @@ jobs:
           python -m pip install -r requirements-dev.txt
           npm ci --prefix ducky_app/frontend/ui_web/web
 
+      # ducky.db's schema upgrades run in Ducky-Backend (`migrate`): the store tests need it.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: native_launcher }
+      - name: Ducky-Backend
+        run: |
+          cargo build --profile backend -p backend --manifest-path native_launcher/Cargo.toml
+          echo "DUCKY_BACKEND_EXE=${{ github.workspace }}/native_launcher/target/backend/Ducky-Backend" >> "$GITHUB_ENV"
+
       # A stuck test fails at 120 s with every thread's stack (faulthandler at 110 s) instead of
       # hanging the job; a crashed worker is replaced and xdist names the test it was running.
       - name: pytest

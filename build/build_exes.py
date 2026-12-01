@@ -371,13 +371,15 @@ def launcher_source_files(src: Path) -> list[Path]:
 
 def launcher_source_hash(src: Path, app_version: str = "") -> str:
     """SHA-256 over every source file's relative path and bytes (``target/`` excluded),
-    plus the app version the launcher bakes in for ``--version``."""
+    the store migrations Ducky-Backend builds in, plus the app version the launcher
+    bakes in for ``--version``."""
     import hashlib
 
     h = hashlib.sha256()
     h.update(f"app_version={app_version}\0".encode("utf-8"))
-    for p in launcher_source_files(src):
-        h.update(p.relative_to(src).as_posix().encode("utf-8"))
+    migrations = sorted((src.parent / "ducky_app" / "backend" / "store" / "migrations").glob("*.sql"))
+    for p in [*launcher_source_files(src), *migrations]:
+        h.update(p.relative_to(src.parent if p in migrations else src).as_posix().encode("utf-8"))
         h.update(b"\0")
         h.update(p.read_bytes())
         h.update(b"\0")
@@ -464,6 +466,67 @@ def place_launcher(launcher: Path | None, app_dir: Path) -> Path:
     return dest
 
 
+# Ducky-Backend: the Rust server (ducky.db migrations, the update rollback's hello). Every
+# build ships it beside the app's EXE; a build without it stops like one without the launcher.
+BACKEND_EXE = "Ducky-Backend" + (".exe" if sys.platform == "win32" else "")
+
+
+def build_backend(
+    src: Path,
+    *,
+    app_version: str = "",
+    target: str | None = None,
+    cache_root: Path | None = None,
+    cargo: str | None = None,
+    run=subprocess.run,
+) -> Path:
+    """The cached ``Ducky-Backend`` for ``src`` (+ the migrations it builds in), running
+    ``cargo build --profile backend -p backend`` only on a miss."""
+    if not (src / "Cargo.toml").is_file():
+        raise launcher_missing(f"no {src / 'Cargo.toml'}")
+    cache_root = cache_root or (linux_cache_root() if sys.platform.startswith("linux") else launcher_cache_root())
+    digest = launcher_source_hash(src, app_version)
+    cached = cache_root / f"backend-{target or 'host'}" / digest / BACKEND_EXE
+    if cached.is_file():
+        print(f"{BACKEND_EXE}: cache hit {digest} ({cached})")
+        return cached
+    cargo = cargo or shutil.which("cargo")
+    if not cargo:
+        raise launcher_missing("cargo not found on PATH")
+    target_dir = cache_root / "target-backend"
+    cmd = [cargo, "build", "--profile", "backend", "-p", "backend",
+           "--manifest-path", str(src / "Cargo.toml"), "--target-dir", str(target_dir)]
+    if target:
+        cmd += ["--target", target]
+    print(f"{BACKEND_EXE}: cache miss {digest}")
+    print(">", " ".join(cmd))
+    try:
+        env = {**os.environ, "DUCKY_APP_VERSION": app_version} if app_version else None
+        proc = run(cmd, cwd=str(src), env=env)
+    except OSError as exc:
+        raise launcher_missing(f"cargo could not start ({exc})") from exc
+    built = target_dir / (target or "") / "backend" / BACKEND_EXE
+    if getattr(proc, "returncode", 1) != 0 or not built.is_file():
+        raise launcher_missing(f"cargo build -p backend failed (rc={getattr(proc, 'returncode', '?')})")
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cached.with_name(cached.name + ".tmp")
+    shutil.copy2(built, tmp)
+    os.replace(tmp, cached)
+    print(f"{BACKEND_EXE}: cached {cached}")
+    return cached
+
+
+def place_backend(backend: Path | None, app_dir: Path) -> Path:
+    """Copy ``Ducky-Backend`` into ``app_dir`` (beside ``UEFN-Ducky``), executable."""
+    if backend is None or not backend.is_file():
+        raise launcher_missing(f"{backend or BACKEND_EXE} missing")
+    dest = app_dir / BACKEND_EXE
+    shutil.copy2(backend, dest)
+    dest.chmod(0o755)
+    print(f"Placed {dest}")
+    return dest
+
+
 # --- Linux (ubuntu-22.04 builders: glibc 2.35 is the oldest distro the build runs on) ---
 # dist/uefn-ducky/: uefn-ducky (app), uefn-ducky-bridge (IDE MCP stdio), Ducky-Launcher
 # (native window, S02) and _internal/. build/linux/appimage/build_appimage.py packs it;
@@ -545,7 +608,7 @@ def build_linux_launcher(
 def missing_linux_files(app_dir: Path, app: str, bridge: str) -> list[str]:
     """What a Linux build folder must hold to start: both entry points, the launcher,
     PortAudio for the microphone, libXss for tkinter and the search model."""
-    need = [app, bridge, LINUX_LAUNCHER, "_internal/libportaudio.so.2", "_internal/libXss.so.1"]
+    need = [app, bridge, LINUX_LAUNCHER, BACKEND_EXE, "_internal/libportaudio.so.2", "_internal/libXss.so.1"]
     missing = [name for name in need if not (app_dir / name).is_file()]
     # The window: PyGObject's extension and the WebKit2 typelib (pywebview's GTK backend).
     if not any((app_dir / "_internal" / "gi").glob("_gi*.so")):
@@ -595,6 +658,7 @@ def main_linux(args: argparse.Namespace) -> int:
     launcher = build_linux_launcher(
         root / "native_launcher", app_version=app_version, target=linux_launcher_target()
     )
+    backend = build_backend(root / "native_launcher", app_version=app_version, target=linux_launcher_target())
 
     gi_req = here / "linux" / "appimage" / "requirements-gi.txt"
     pip = [sys.executable, "-m", "pip", "install", "--upgrade", "pyinstaller==6.22.3", "-r", str(req), "-r", str(gi_req)]
@@ -644,6 +708,7 @@ def main_linux(args: argparse.Namespace) -> int:
     shutil.copytree(dist_stage / app_name, out, symlinks=True)
     shutil.copy2(launcher, out / LINUX_LAUNCHER)
     (out / LINUX_LAUNCHER).chmod(0o755)
+    place_backend(backend, out)
     shutil.rmtree(dist_stage, ignore_errors=True)
 
     missing = missing_linux_files(out, app_name, bridge_name)
@@ -680,7 +745,7 @@ def mac_names(*, dev_build: bool) -> tuple[str, str]:
 def missing_macos_files(app: Path, exe: str = "UEFN-Ducky", bridge: str = "UEFN-Ducky-Bridge") -> list[str]:
     """What the .app must hold to start: both executables, Info.plist, PyObjC (the Cocoa
     window), ffmpeg and the search model."""
-    need = [f"Contents/MacOS/{exe}", f"Contents/MacOS/{bridge}", "Contents/Info.plist",
+    need = [f"Contents/MacOS/{exe}", f"Contents/MacOS/{bridge}", f"Contents/MacOS/{BACKEND_EXE}", "Contents/Info.plist",
             "Contents/Frameworks/tools/ffmpeg/ffmpeg", "Contents/Frameworks/tools/ffmpeg/ffprobe",
             *(f"Contents/Frameworks/models/search/{n}" for n in SEARCH_MODEL_FILES)]
     missing = [name for name in need if not (app / name).is_file()]
@@ -723,6 +788,7 @@ def main_macos(args: argparse.Namespace, run=subprocess.run) -> int:
     os.environ["UEFN_DUCKY_PANEL_DIST"] = str(panel_snap)
 
     app_version = _read_package_version(init_py) if args.no_bump else _bump_package_version(init_py)
+    backend = build_backend(root / "native_launcher", app_version=app_version, run=run)
 
     pip = [sys.executable, "-m", "pip", "install", "--upgrade", "pyinstaller==6.22.3", "-r", str(req)]
     stamp = pip_stamp([req, here / "build_exes.py"])
@@ -768,6 +834,7 @@ def main_macos(args: argparse.Namespace, run=subprocess.run) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(dist_stage / MAC_APP), str(out))  # a move keeps the bundle's symlinks
     shutil.rmtree(dist_stage, ignore_errors=True)
+    place_backend(backend, out / "Contents" / "MacOS")
 
     missing = missing_macos_files(out, app_name, bridge_name)
     if missing:
@@ -861,6 +928,7 @@ def main() -> int:
     # Required Rust launcher (stops the build when Rust is missing): cargo runs only when
     # native_launcher/ or the app version changed. After the bump, so --version matches.
     launcher_exe = build_launcher(root / "native_launcher", app_version=app_version)
+    backend_exe = build_backend(root / "native_launcher", app_version=app_version)
 
     # Deps first: write_ico below needs Pillow, so this must run before it.
     # --upgrade: a ">=" floor already met by an old, vulnerable copy would otherwise ship.
@@ -994,8 +1062,9 @@ def main() -> int:
 
     try:
         place_launcher(launcher_exe, wrote)
+        place_backend(backend_exe, wrote)
     except OSError as exc:
-        print(f"ERROR: could not copy {LAUNCHER_EXE} into {wrote} ({exc})", file=sys.stderr)
+        print(f"ERROR: could not copy {LAUNCHER_EXE} / {BACKEND_EXE} into {wrote} ({exc})", file=sys.stderr)
         return 1
 
     packaged_panel = wrote / "_internal" / "frontend" / "ui_web" / "web" / "dist"

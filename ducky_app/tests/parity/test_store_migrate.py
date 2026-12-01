@@ -1,4 +1,4 @@
-"""The schema upgrade: Rust's migrator against Python's, and Python handing the upgrade over."""
+"""The schema upgrade: only Ducky-Backend makes and upgrades ducky.db; Python hands it over."""
 
 from __future__ import annotations
 
@@ -46,12 +46,8 @@ def _copies(folder: Path) -> list[str]:
     return sorted(p.name.split("-", 3)[3] for p in db.snapshot_dir(folder).glob("ducky-*.db"))
 
 
-def _never(*_args, **_kwargs):
-    raise AssertionError("Python must not upgrade the schema itself")
-
-
 def test_every_older_schema_upgrades_to_the_same_database(exe: Path, tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv(db.BACKEND_EXE_ENV, raising=False)
+    monkeypatch.setenv(db.BACKEND_EXE_ENV, str(exe))
     files = db.migration_files()
     head = len(files)
     assert head >= 28
@@ -98,8 +94,6 @@ def test_python_hands_the_upgrade_to_the_rust_migrator(exe: Path, tmp_path: Path
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setenv("DUCKY_TESTS_ISOLATED_APPDATA", "1")
     monkeypatch.setenv(db.BACKEND_EXE_ENV, str(exe))
-    monkeypatch.setattr(db, "_split_statements", _never)
-    monkeypatch.setattr(db, "_pre_migrate_copy", _never)
     files = db.migration_files()
     head = len(files)
     db.reset_for_tests()
@@ -147,9 +141,16 @@ def test_python_keeps_saying_it_is_still_at_it_and_reports_a_failure(tmp_path: P
         raw.close()
 
 
-def test_without_the_rust_backend_python_still_upgrades(tmp_path: Path, monkeypatch) -> None:
+def test_without_the_rust_backend_nothing_is_upgraded(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv(db.BACKEND_EXE_ENV, str(tmp_path / "nope"))
     assert db.rust_migrator() is None
+    raw = sqlite3.connect(str(tmp_path / "fresh.db"), isolation_level=None)
+    try:
+        with pytest.raises(db.StoreError, match="only Ducky-Backend upgrades it"):
+            db.migrate(raw)
+        assert db.user_version(raw) == 0
+    finally:
+        raw.close()
     monkeypatch.delenv(db.BACKEND_EXE_ENV)
     assert db.rust_migrator() is None  # a source run only uses the one it is pointed at
     monkeypatch.setattr(sys, "frozen", True, raising=False)
@@ -180,7 +181,6 @@ def test_rust_makes_the_database_when_it_opens_it_first(exe: Path, tmp_path: Pat
     try:
         assert not db.db_path().exists()
         assert backend.store("account_rows", "claimer") == ""
-        monkeypatch.setattr(db, "_split_statements", _never)
         conn = db.connect()  # nothing left for Python to do
         assert db.user_version(conn) == db.head_version()
         assert conn.execute("SELECT count(*) FROM settings").fetchone()[0] == 0
