@@ -14,6 +14,7 @@ pub mod journal;
 pub mod lane_git;
 pub mod lanes;
 pub mod media;
+pub mod panel;
 pub mod paths;
 pub mod project_ops;
 pub mod session_files;
@@ -35,9 +36,9 @@ use serde_json::{json, Map, Value};
 
 use crate::api::{Api, Method};
 
-/// The panel methods this module answers (none yet: the callers move in R3.1b-d).
+/// The panel methods this module answers: the Content pane's file changes ([`panel`]).
 pub fn methods() -> HashMap<&'static str, Method> {
-    HashMap::new()
+    panel::methods()
 }
 
 /// Its own routes: only the parity tests' probe, under their environment.

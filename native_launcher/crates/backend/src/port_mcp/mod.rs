@@ -49,6 +49,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
         get_workflow_tools_catalog,
         get_uefn_plugin_secret_status,
         get_uefn_plugin_allowed_models,
+        get_mcp_config,
+        set_mcp_config,
     }
 }
 
@@ -317,6 +319,38 @@ pub async fn create_mcp_plugin(api: Arc<Api>, mut args: Fields) -> Result<Value,
 pub async fn delete_mcp_server(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let ok = servers::delete(store(&api).await?, &text(&args, "server_id")).await?;
     Ok(json!({"ok": ok}))
+}
+
+/// The raw `mcp.json` editor: the servers (seeded first) as `json.dumps(indent=2)`.
+pub async fn get_mcp_config(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    let store = store(&api).await?;
+    servers::load(store).await?;
+    // Python prints the rows as read back from ducky.db, in its order.
+    let rows = crate::store::misc::mcp_servers_get(store).await.map_err(|e| e.0)?;
+    let doc = Map::from_iter([("mcpServers".to_string(), Value::Object(rows))]);
+    let path = servers::config_path().to_string_lossy().into_owned();
+    Ok(json!({"ok": true, "path": path, "text": crate::plugins::store::manifest_text(&doc)}))
+}
+
+/// `set_mcp_config_text`: the editor's text checked and saved; a refusal is `{ok: false}`.
+/// ponytail: a JSON syntax error says serde's words after "Invalid JSON: ", not Python's.
+pub async fn set_mcp_config(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let data: Value = match serde_json::from_str(&text(&args, "text")) {
+        Ok(data) => data,
+        Err(err) => return Ok(json!({"ok": false, "error": format!("Invalid JSON: {err}")})),
+    };
+    let rows = match servers::validate_config(&data, false) {
+        Ok(rows) => rows,
+        Err(error) => return Ok(json!({"ok": false, "error": error})),
+    };
+    if let Err(error) = servers::save(store(&api).await?, &rows).await {
+        return Ok(json!({"ok": false, "error": error}));
+    }
+    // The next call opens each server with its new block.
+    for sid in rows.keys() {
+        crate::mcp::stdio::pool().forget(sid);
+    }
+    Ok(json!({"ok": true, "path": servers::config_path().to_string_lossy()}))
 }
 
 pub async fn delete_mcp_plugin(api: Arc<Api>, mut args: Fields) -> Result<Value, String> {

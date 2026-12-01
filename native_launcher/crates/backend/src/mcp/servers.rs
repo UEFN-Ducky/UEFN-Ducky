@@ -754,7 +754,9 @@ pub async fn set_enabled(store: &Store, server_id: &str, on: bool) -> Result<Val
     if !on {
         super::nested::pool().forget(&pid);
     }
-    Ok(json!({"ok": true, "plugin_id": pid, "server_id": pid, "enabled": on, "enabled_mcp_plugins": enabled_ids(&servers)}))
+    // Python reads the saved rows again here too: ducky.db's order, not the seeded one.
+    let saved = load(store).await?;
+    Ok(json!({"ok": true, "plugin_id": pid, "server_id": pid, "enabled": on, "enabled_mcp_plugins": enabled_ids(&saved)}))
 }
 
 /// `create_mcp_server`.
