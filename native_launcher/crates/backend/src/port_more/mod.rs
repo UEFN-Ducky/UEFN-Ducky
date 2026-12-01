@@ -9,6 +9,7 @@ mod calls;
 mod context;
 mod memory;
 mod panels;
+mod profiles;
 mod projects;
 mod remote;
 pub mod rtc;
@@ -101,6 +102,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         shell::read_import_drop_target => "read_import_drop_target",
         shell::starter_llm_onboard_pending => "starter_llm_onboard_pending",
         shell::open_project_file => "open_project_file",
+        profiles::get_agent_profile_editor_catalog => "get_agent_profile_editor_catalog",
     }
 }
 
