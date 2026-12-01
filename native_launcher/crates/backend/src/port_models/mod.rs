@@ -58,7 +58,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         };
     }
     let mut out = HashMap::from(own! {
-        set_model, get_provider_usage, get_ducky_usage, get_uefn_plugin_allowed_models,
+        set_model, get_provider_usage, get_ducky_usage,
         list_gateway_accounts, remove_gateway_account, login_gateway_account,
         adopt_default_model, set_conversation_coding_agent,
     });
@@ -138,18 +138,6 @@ pub async fn get_ducky_usage(api: Arc<Api>, args: Fields) -> Result<Value, Strin
         }
     }
     Ok(usage_log::ducky_report(&api, &name, &pid, days(&args)).await)
-}
-
-/// `get_uefn_plugin_allowed_models`: the models whose chats may use a plugin's sensitive tools.
-pub async fn get_uefn_plugin_allowed_models(api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    let pid = match crate::plugins::store::normalize_plugin_id(&arg(&args, "plugin_id")) {
-        Ok(pid) => pid,
-        Err(error) => return Ok(json!({"ok": false, "error": error, "models": []})),
-    };
-    let meta = contributions().await["agent_tools"][&pid].clone();
-    let sensitive = meta.is_object() && truthy(&meta["sensitive"]);
-    let models = crate::plugins::model_gate::allowed_models(api.repos.data_dir(), &pid);
-    Ok(json!({"ok": true, "plugin_id": pid, "sensitive": sensitive, "models": models}))
 }
 
 // --------------------------------------------------------------------------- accounts
@@ -264,7 +252,7 @@ pub async fn remove_gateway_account(api: Arc<Api>, args: Fields) -> Result<Value
     secrets::clear_key(store, &secret_name(&p, &id)).await.map_err(failed)?;
     let folder = api.repos.data_dir().join("coding_agents").join("accounts").join(&p).join(&id);
     // remove_dir_all removes links (junctions too) without following them, as `_remove_tree`.
-    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(folder)).await;
+    let _ = tokio::fs::remove_dir_all(folder).await;
     accounts_changed(&api, &p);
     Ok(json!({"ok": true}))
 }
@@ -429,6 +417,7 @@ pub async fn adopt_default_model(api: Arc<Api>, args: Fields) -> Result<Value, S
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // test setup, not an async worker
 mod tests {
     use super::*;
 
@@ -441,7 +430,7 @@ mod tests {
         for name in FORWARDED {
             assert!(table.contains_key(name), "{name} is not in methods()");
         }
-        assert_eq!(table.len(), 9 + FORWARDED.len());
+        assert_eq!(table.len(), 8 + FORWARDED.len());
     }
 
     #[test]
