@@ -48,7 +48,7 @@ def _same_opening(python, rust, opened, method: str, *args: Any) -> None:
     _rust_opened(rust)  # forget earlier ones
     opened.clear()
     assert plain(python.call(method, *args)) == plain(rust.call(method, *args)), method
-    assert _rust_opened(rust) == opened, method
+    assert _rust_opened(rust) == python.after(method, lambda: list(opened)), method
 
 
 def _island(tmp_path):

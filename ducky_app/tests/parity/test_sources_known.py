@@ -6,6 +6,7 @@ answers ``list_known_projects``."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -45,9 +46,14 @@ def docs(port, rust_store, tmp_path: Path) -> Path:
     return d
 
 
+_PYTHON: dict[str, PythonBackend] = {}
+
+
 def _both(rust_store) -> dict:
     known_projects.forget_cache()
-    theirs = PythonBackend().call("list_known_projects", False)
+    # one Python per test: its second call replays the second recorded answer
+    python = _PYTHON.setdefault(os.environ.get("PYTEST_CURRENT_TEST", ""), PythonBackend())
+    theirs = python.call("list_known_projects", False)
     status, ours = rust_store.call("list_known_projects", False)
     if status == 404 or (isinstance(ours, dict) and "unknown method" in str(ours.get("error", ""))):
         pytest.skip("Ducky-Backend does not answer list_known_projects yet")

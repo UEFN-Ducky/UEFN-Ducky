@@ -27,7 +27,6 @@ STEPS = {
 # The defining module (below ``frontend.ui_web.`` / ``backend.``) -> the step that ports it.
 OWNERS = {
     "panel_api": "R2.8",
-    "panel_api_project": "R2.4",
     "panel_api_settings": "R2.2",
     "panel_api_store": "R7.2",
     # The Python window's own calls go with it; the launcher's window crate covers them.

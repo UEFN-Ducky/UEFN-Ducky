@@ -712,7 +712,6 @@ def _coalesce_agent_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]
 from frontend.ui_web.panel_api_window import PanelApiWindowMixin  # noqa: E402
 from frontend.ui_web.panel_api_store import PanelApiStoreMixin  # noqa: E402
 from frontend.ui_web.panel_api_chats import PanelApiChatsMixin  # noqa: E402
-from frontend.ui_web.panel_api_project import PanelApiProjectMixin  # noqa: E402
 from frontend.ui_web.panel_api_settings import PanelApiSettingsMixin  # noqa: E402
 
 _shared_api_lock = threading.Lock()
@@ -788,7 +787,6 @@ class PanelApi(
     PanelApiWindowMixin,
     PanelApiStoreMixin,
     PanelApiChatsMixin,
-    PanelApiProjectMixin,
     PanelApiSettingsMixin,
 ):
     def __init__(self) -> None:
@@ -1005,6 +1003,22 @@ class PanelApi(
         """Tabs to reopen after a crash reload (once); [] on a normal load."""
         with _tabs_lock:
             return _restore_tabs.pop(window_id or "main", [])
+
+    def inspect_project_folder(self, path: str) -> dict[str, Any]:
+        """What Add project would open: root, kind, and any islands one level down."""
+        from frontend.project_kind import FOLDER, islands_inside, resolve_project_root
+
+        try:
+            root, kind = resolve_project_root(path)
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "path": str(root),
+            "name": root.name,
+            "kind": kind,
+            "islands": islands_inside(root) if kind == FOLDER else [],
+        }
 
     def report_ui_perf(self, entries: list[dict[str, Any]] | None = None) -> bool:
         """Receive longtask / frame-stall samples from the React perf monitor."""

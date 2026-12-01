@@ -21,7 +21,6 @@ SCAN_GLOBS = (
     "backend/testing/**/*.py",
     "backend/workspace/**/*.py",
     "frontend/ui_web/project_files.py",
-    "frontend/ui_web/panel_api_project.py",
     "frontend/ui_web/verse_editor/io.py",
 )
 
@@ -75,7 +74,6 @@ ALLOWLIST: dict[str, str] = {
     # the follow-up task "Fix tester harness root for Verse/DuckyTests"; remove when landed.
     "backend/testing/verse_harness.py::add_verse_test_case": "DEBT tester harness",
     "backend/testing/verse_harness.py::save_simulation_scenario": "DEBT tester harness (.ducky/tests)",
-    "frontend/ui_web/panel_api_project.py::tester_scaffold": "DEBT tester harness",
 }
 
 _SHUTIL_WRITES = {"move", "copy", "copy2", "copyfile", "copytree", "rmtree"}

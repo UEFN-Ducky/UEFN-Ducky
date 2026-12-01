@@ -70,6 +70,7 @@ def scan_js_api(panel_api: Path = PANEL_API) -> dict[str, str]:
 # A new public method on PanelApi or a mixin fails test_inventory until it is listed here.
 _JS_API: dict[str, str] = {
     "PanelApi": """
+        inspect_project_folder
         answer_late_question get_listener_status get_restore_tabs notify_activity report_open_tabs
         report_ui_perf restart_listener set_visible_chats set_visible_terminals ui_rpc_ack
         ui_rpc_active ui_rpc_claim ui_rpc_pending_questions ui_rpc_respond
@@ -174,28 +175,6 @@ _JS_API: dict[str, str] = {
         voice_win_stt_cancel voice_win_stt_poll voice_win_stt_prewarm voice_win_stt_start
         voice_win_stt_stop voice_win_tts_poll voice_win_tts_start voice_win_tts_voices_start
         wait_for_agent_idle
-    """,
-    "PanelApiProjectMixin": """
-        apply_ide archive_changesets classify_project_file clear_changesets
-        compile_verse_project connect_verse_workflow consume_pending_deep_links
-        consume_pending_open_files copy_project_entry create_project_file create_project_folder
-        create_project_verse_file delete_changeset_entries delete_project_entry
-        delete_recent_project deploy disconnect_verse_workflow
-        fingerprint_project_dirs get_changeset get_changeset_entry_contents
-        get_ide_statuses get_project_info get_urc_status get_verse_lsp_status
-        get_verse_workflow_status import_external_entries inspect_project_folder
-        is_verse_editor_enabled list_changesets list_file_history list_known_projects
-        list_plugin_references list_project_file_paths list_project_files list_recent_projects
-        list_workspace_roots load_verse_diagnostics_cache move_project_entry move_to_linux
-        open_asset_in_uefn open_project_file project_file_media_url push_verse_changes
-        read_file_history_entry read_import_drop_target read_project_file
-        record_external_file_change rename_project_entry replace_workspace
-        restore_trashed_entry revert_changeset revert_changeset_entry save_verse_file_cache
-        scan_verse_diagnostics search_workspace set_import_drop_target set_project_root
-        snapshot_file_history start_verse_lsp stat_project_file stop_verse_diagnostics_scan
-        stop_verse_lsp test_ide tester_create_chat tester_list_devices tester_list_tests
-        tester_results tester_run_tests tester_scaffold tester_simulate urc_commit urc_push
-        write_project_file
     """,
     "PanelApiSettingsMixin": """
         add_gateway_account adopt_default_model

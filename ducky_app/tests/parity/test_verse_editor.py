@@ -87,7 +87,10 @@ def editor(tmp_path, rust_store, python, monkeypatch):
 
     def each(story: Any) -> tuple[Any, list, list]:
         seen = []
-        for backend in (python, rust_store):
+        # Rust alone serves the Verse editor now: its run answers to the story's checks,
+        # which say what Python did.
+        alone = getattr(type(python.api), "load_verse_diagnostics_cache", None) is None
+        for backend in (rust_store,) if alone else (python, rust_store):
             running[0] = backend
             _write(island, _VERSE)
             _sql("DELETE FROM verse_diagnostics")
@@ -106,6 +109,8 @@ def editor(tmp_path, rust_store, python, monkeypatch):
             told = story(call)
             rows = plain(_sql("SELECT path, mtime_ns, size, errors, warnings, items FROM verse_diagnostics ORDER BY path"))
             seen.append((plain(told), rows, Editor.order(list(pushed) if backend is python else rust_events())))
+        if alone:
+            return seen[0]
         theirs, ours = seen
         for name, mine, yours in zip(("answers", "rows", "events"), ours, theirs):
             assert mine == yours, f"{name}:\n rust   {mine}\n python {yours}"
@@ -779,7 +784,7 @@ def test_a_build_goes_through_the_workflow_server_restarts_verse_lsp_and_starts_
     ]  # fmt: skip
     assert events[:4] == states[:4] and _phases(events[4:])[0] == "started" and len(rows) == 2
     asked = [("compileProject", {}), ("pushChanges", True), ("pushChanges", False), ("pushChanges", "é")]
-    assert workflow.asked == asked * 2
+    assert workflow.asked == asked * (2 if hasattr(type(scans.python.api), "compile_verse_project") else 1)
 
 
 def test_no_workflow_server_is_an_error_in_the_status(workflow, editor):

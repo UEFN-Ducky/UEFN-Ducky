@@ -123,12 +123,17 @@ MIRROR: list[Any] = []
 # Kept in the backend's own memory (mail bursts, the one queued pick, the settings it holds)
 # or asked of the shell, not only ducky.db: running them on Rust too would count twice.
 _NO_MIRROR = frozenset({"agent_send", "agent_broker_call", "queue_file_pick", "pick_workflow_files",
-                        "pick_workflow_folder", "set_video_settings"})
+                        "pick_workflow_folder", "set_video_settings", "consume_pending_open_files",
+                        "consume_pending_deep_links", "bridge_job_start", "bridge_job_poll",
+                        "open_project_file", "open_asset_in_uefn"})
 
 
 # a clock, or an id with an optional kind prefix (custom:<hex>, run-<uuid>)
-_FRESH = re.compile(r"\d{10}(\.\d+)?|\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:?\d\d)?|(?:[a-z][\w.-]*[:/_-])?(?:[0-9a-f]{12,64}|"
+_FRESH = re.compile(r"\d{10}(\.\d+)?|\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:?\d\d)?|(?:[A-Za-z][\w.-]*[:/_-])?(?:[0-9a-f]{12,64}|"
                     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+
+
+_TOKEN = re.compile(r"\d{10,19}|[0-9a-f]{12,64}|(?<=127\.0\.0\.1:)\d+")  # clocks, ids, local ports
 
 
 def _is_fresh(value: Any) -> bool:
@@ -136,7 +141,7 @@ def _is_fresh(value: Any) -> bool:
     if isinstance(value, bool):
         return False
     if isinstance(value, (int, float)):
-        return 1e9 < value < 1e10 or 1e12 < value < 1e13
+        return 1e9 < value < 1e10 or 1e12 < value < 1e13 or 1e18 < value < 1e19
     return isinstance(value, str) and bool(_FRESH.fullmatch(value))
 
 
@@ -158,6 +163,9 @@ def _fresh(golden: Any, live: Any) -> Any:
             out.append(_fresh(row, best))
         return out
     if golden != live and _is_fresh(golden) and _is_fresh(live):
+        return live
+    # a text holding clocks or ids (a fingerprint, a slugged URL): the live one when only they differ
+    if isinstance(golden, str) and isinstance(live, str) and _TOKEN.sub("#", golden) == _TOKEN.sub("#", live):
         return live
     return golden
 
