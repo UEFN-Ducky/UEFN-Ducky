@@ -162,7 +162,6 @@ get_key_status
 get_listener_status
 get_log
 get_log_counts
-get_mcp_config
 get_mcp_diagnostics
 get_mcp_server_connection
 get_mcp_server_tools
@@ -454,7 +453,6 @@ set_gateway_account
 set_gateway_account_key
 set_gateway_auto_switch
 set_import_drop_target
-set_mcp_config
 set_mcp_plugin_enabled
 set_mcp_server_enabled
 set_memory_settings
@@ -463,9 +461,7 @@ set_muted
 set_project_root
 set_sidebar_only_layout
 set_skill_pack_enabled
-set_uefn_plugin_allowed_models
 set_uefn_plugin_enabled
-set_uefn_plugin_secret
 set_video_settings
 set_visible_chats
 set_visible_terminals
@@ -504,10 +500,8 @@ terminal_request_command
 terminal_resize
 terminal_spawn
 test_ide
-test_key
 test_mcp_plugin
 test_mcp_server
-test_uefn_plugin_secret
 test_workflow_node
 tester_create_chat
 tester_list_devices

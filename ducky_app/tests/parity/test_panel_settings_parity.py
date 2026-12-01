@@ -6,6 +6,7 @@ the rows it left must match. No plugin host runs on either side."""
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import pytest
@@ -37,14 +38,16 @@ def _fields(keys: tuple[str, ...]) -> dict[str, Any]:
 
 
 def same(both, method: str, *args: Any, keys: tuple[str, ...] = (), setup=None) -> Any:
-    """Both backends from the same rows: equal answers and equal ``keys`` settings after."""
+    """Both backends from the same rows: equal answers and equal ``keys`` settings after.
+    A local URL is compared without its port: each backend serves on its own."""
     seen = []
     for backend in both:
         settings.replace_all({}, {})
         if setup:
             setup()
         status, reply = backend.call(method, *args)
-        seen.append(json.loads(json.dumps({"answer": [status, reply], "settings": _fields(keys)}, default=str)))
+        answer = re.sub(r"(http://(?:127\.0\.0\.1|localhost)):\d+", r"\1:<port>", json.dumps({"answer": [status, reply], "settings": _fields(keys)}, default=str))
+        seen.append(json.loads(answer))
     theirs, ours = seen
     assert ours == theirs, f"{method}{args}: rust {ours} != python {theirs}"
     return theirs["answer"][1]

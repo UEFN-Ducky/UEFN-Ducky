@@ -21,7 +21,6 @@ APP = Path(__file__).resolve().parents[2]
 CASES = [
     ("get_key_status", ()),
     ("has_any_api_key", ()),
-    ("test_key", ("no-such-gateway", "sk-made-up", "", False)),
     ("list_coding_agents", ()),
 ]
 
@@ -49,3 +48,12 @@ def test_keys_and_agents_answer_alike(rust_host, python, state, method, args) ->
         answers.append(answer)
     assert answers[0] == answers[1]
     assert "plugin host is not running" not in str(answers[1])
+
+
+def test_test_key_is_the_window_only_on_both_sides(rust_store) -> None:
+    """``test_key`` is in Python's ``REMOTE_DENY``: Rust refuses it over HTTP (the window's
+    call stays on Python), so only that refusal is compared."""
+    from frontend.duckyos_account import REMOTE_DENY
+
+    assert "test_key" in REMOTE_DENY
+    assert plain(rust_store.call("test_key", "no-such-gateway", "sk-made-up", "", False)) == [403, {"ok": False, "error": "method not allowed"}]
