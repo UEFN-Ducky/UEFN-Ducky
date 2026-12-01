@@ -3,6 +3,7 @@
 //!
 //! The parity tests reach the helpers through `/__rs/panel_chats/{function}`.
 
+pub mod agent_settings;
 pub mod context_limit;
 pub mod conversations;
 pub mod errors;
@@ -14,6 +15,8 @@ pub mod saves;
 pub mod seat_queue;
 pub mod send;
 pub mod steer;
+pub mod tool_view;
+pub mod visible;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -68,6 +71,10 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ("set_default_skill_selection", Method { run: |api, args| Box::pin(conversations::set_default_skill_selection(api, args)), reach: Reach::Anyone }),
         ("set_default_enabled_skills", Method { run: |api, args| Box::pin(conversations::set_default_enabled_skills(api, args)), reach: Reach::Anyone }),
         ("set_conversation_ducky_style", Method { run: |api, args| Box::pin(conversations::set_conversation_ducky_style(api, args)), reach: Reach::Anyone }),
+        ("chat_tool_view", Method { run: |api, args| Box::pin(tool_view::chat_tool_view(api, args)), reach: Reach::ThisPc }),
+        ("set_visible_chats", Method { run: |api, args| Box::pin(visible::set_visible_chats(api, args)), reach: Reach::Anyone }),
+        ("save_agent_settings", Method { run: |api, args| Box::pin(agent_settings::save_agent_settings(api, args)), reach: Reach::Anyone }),
+        ("set_conversation_thinking_effort", Method { run: |api, args| Box::pin(conversations::set_conversation_thinking_effort(api, args)), reach: Reach::Anyone }),
         ("list_ducky_catalog", Method { run: |api, args| Box::pin(conversations::list_ducky_catalog(api, args)), reach: Reach::Anyone }),
         ("upload_custom_ducky", Method { run: |api, args| Box::pin(conversations::upload_custom_ducky(api, args)), reach: Reach::Anyone }),
         ("delete_custom_ducky", Method { run: |api, args| Box::pin(conversations::delete_custom_ducky(api, args)), reach: Reach::Anyone }),

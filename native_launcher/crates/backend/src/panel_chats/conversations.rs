@@ -369,6 +369,18 @@ pub(super) async fn set_conversation_ducky_style(api: Arc<Api>, args: Map<String
     Ok(Value::Null)
 }
 
+/// `set_conversation_thinking_effort(conv_id, effort="off")`.
+pub(super) async fn set_conversation_thinking_effort(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    let Some((project_id, mut doc)) = load(&api, &text(args.get("conv_id")), false).await? else {
+        return Ok(json!({"ok": false, "error": "conversation not found"}));
+    };
+    let effort = args.get("effort").map_or_else(|| "off".to_string(), |v| text(Some(v)));
+    let effort = thinking_effort(&effort);
+    doc.insert("thinking_effort".into(), json!(effort));
+    save(&api, &project_id, doc, None).await?;
+    Ok(json!({"ok": true, "thinking_effort": effort}))
+}
+
 /// A file attached to an answer on an agent's question card, saved in that chat.
 pub(super) async fn save_chat_file(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
     let s = |k: &str| args.get(k).filter(|v| truthy(v)).map(pystr).unwrap_or_default();

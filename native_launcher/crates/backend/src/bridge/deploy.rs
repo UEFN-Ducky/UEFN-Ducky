@@ -703,6 +703,23 @@ async fn deploy(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String
     }
 }
 
+/// A settings save's deploy (`save_agent_settings`' `deploy-listener` thread): the listener
+/// into `root` off the caller's path, a failure reported once.
+pub fn deploy_in_background(api: Arc<Api>, root: PathBuf) {
+    tokio::spawn(async move {
+        let port = super::listener::listener().port();
+        let known = known_roots(&api).await;
+        let island = root.clone();
+        let Ok(done) = tokio::task::spawn_blocking(move || deploy_listener(&island, port, true, &known)).await else { return };
+        let island = shown(&root);
+        match done {
+            Ok(_) => deploy_worked(&island),
+            Err(e) if first_report(&island, &e) => crate::api::reports::record_error(&api, "deploy", &format!("Deploy failed for {island}: {e}")).await,
+            Err(_) => {}
+        }
+    });
+}
+
 pub fn methods() -> Vec<(&'static str, Method)> {
     vec![("deploy", Method { run: |api, args| Box::pin(deploy(api, args)), reach: Reach::Anyone })]
 }
