@@ -83,7 +83,8 @@ def test_apply_writes_what_python_writes(rust, homes, kind) -> None:
     rust_path, py_path = rust_home / CONFIGS[kind], py_home / CONFIGS[kind]
     assert reply["result"] == f"Applied → {rust_path}"
     block = _rust_block(kind, rust_path)
-    assert block["args"][:1] == ["bridge"] and block["env"]["UEFN_DUCKY_PORT"]
+    # IDE configs start Ducky-Backend.exe mcp, as Python's build_uefn_server_block writes.
+    assert block["args"][:1] == ["mcp"] and block["env"]["UEFN_DUCKY_PORT"]
     merge, matches = {
         "codex": (merge_codex_config, codex_block_matches),
         "opencode": (merge_opencode_config, opencode_block_matches),
