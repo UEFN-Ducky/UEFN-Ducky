@@ -1,5 +1,6 @@
 //! What the real `Ducky-Backend` starts by itself: the workflow scheduler and the `/mcp`
-//! that agents' `Ducky-Backend mcp` relays to.
+//! that agents' `Ducky-Backend mcp` relays to, and the plugin host.
+#![allow(clippy::disallowed_methods)] // sync tests: no async runtime here
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -43,6 +44,48 @@ fn startup_runs_the_scheduler_and_publishes_the_agents_mcp() {
     // Published: `/mcp` answers only a relay that shows the token.
     assert!(!request(&hello.origin, "POST /mcp HTTP/1.1").starts_with("HTTP/1.1 200"));
 
+    let _ = sup.shutdown("test");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A Python that runs (`$PYTHON`, then `py`, `python3`, `python`), as one program.
+fn python() -> String {
+    let named = std::env::var("PYTHON").ok().filter(|p| !p.trim().is_empty());
+    named.into_iter().chain(["py", "python3", "python"].map(String::from)).find(|p| std::process::Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success())).expect("no working Python; set $PYTHON")
+}
+
+#[test]
+fn startup_starts_the_plugin_host_and_its_methods_answer() {
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("plugin-host-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ducky_app");
+    let mut cfg = Config::helper(env!("CARGO_BIN_EXE_Ducky-Backend"), &tmp);
+    for name in ["LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME", "HOME"] {
+        cfg.env.push((name.into(), tmp.display().to_string()));
+    }
+    // The host inherits these: its own data folder, signed out, no site.
+    for (name, value) in [("DUCKY_TESTS_ISOLATED_APPDATA", "1"), ("DUCKYOS_BASE_URL", "https://127.0.0.1:9"), ("DUCKY_WORKFLOW_SCHEDULER", "off"), ("DUCKY_PLUGIN_HOST", "rust")] {
+        cfg.env.push((name.into(), value.into()));
+    }
+    cfg.env.push(("DUCKY_PLUGIN_PYTHON".into(), python()));
+    cfg.env.push(("DUCKY_APP_DIR".into(), app.display().to_string()));
+    let mut sup = Supervisor::start(cfg).unwrap();
+    let origin = sup.hello().unwrap().origin.clone();
+
+    // A forwarded method: the host answers it (no host would say "not running").
+    let mut s = TcpStream::connect(origin.strip_prefix("http://").unwrap()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let body = r#"{"args": ["missing"]}"#;
+    write!(s, "POST /__panel_api/get_uefn_plugin_secret_labels HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}", body.len()).unwrap();
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(!resp.contains("not running"), "{resp}");
+    assert!(resp.contains("\"labels\""), "{resp}");
+
+    let health = request(&origin, "GET /__rs/health HTTP/1.1");
+    assert!(health.contains("\"plugin_host\":true"), "{health}");
     let _ = sup.shutdown("test");
     let _ = std::fs::remove_dir_all(&tmp);
 }

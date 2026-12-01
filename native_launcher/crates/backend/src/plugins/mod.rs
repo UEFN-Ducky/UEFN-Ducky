@@ -49,9 +49,10 @@ pub fn pool() -> Option<&'static sidecar::Pool> {
     POOL.get()
 }
 
-/// Start the plugin hosts: `python` runs `ducky_app/` (`app_dir`). A plugin's UI push
-/// reaches the windows as any other event. Called once; a second call does nothing.
-pub async fn start(api: &Arc<Api>, python: PathBuf, app_dir: PathBuf) {
+/// Start the plugin hosts with `cmd`; `now`: their processes at once, else each on its first
+/// call. A plugin's UI push reaches the windows as any other event. Called once; a second
+/// call does nothing.
+pub async fn start(api: &Arc<Api>, cmd: sidecar::HostCommand, now: bool) {
     let plugins_dir = api.repos.data_dir().join("uefn_plugins");
     let isolated = tokio::task::spawn_blocking(move || sidecar::isolated_plugins(&plugins_dir)).await.unwrap_or_default();
     let push = Arc::downgrade(api);
@@ -60,12 +61,39 @@ pub async fn start(api: &Arc<Api>, python: PathBuf, app_dir: PathBuf) {
             api.push.publish([event]);
         }
     });
-    let pool = sidecar::Pool::new(&isolated, |args| sidecar::python_host(python.clone(), app_dir.clone(), args), on_event);
-    if POOL.set(pool).is_ok() {
+    let pool = sidecar::Pool::new(&isolated, |args| sidecar::host(cmd.clone(), args), on_event);
+    if POOL.set(pool).is_ok() && now {
         if let Some(pool) = POOL.get() {
             pool.start();
         }
     }
+}
+
+/// Stop the plugin hosts as the backend stops: their processes end with it.
+pub fn stop() {
+    if let Some(pool) = pool() {
+        pool.stop();
+    }
+}
+
+/// Whether the shared host's process runs now (`/__rs/health`).
+pub fn host_running() -> bool {
+    pool().is_some_and(|pool| pool.shared.running())
+}
+
+/// What starts the plugin host: `DUCKY_PLUGIN_PYTHON` running `DUCKY_APP_DIR` (a source run,
+/// named by whoever starts this backend), else the built app's `UEFN-Ducky.exe` beside this
+/// exe; none with `DUCKY_PLUGIN_HOST=off` or when neither is there.
+#[allow(clippy::disallowed_methods)] // once, before the server answers anything
+pub fn host_command(named: Option<&str>, python: Option<PathBuf>, app_dir: Option<PathBuf>, beside: Option<PathBuf>) -> Option<sidecar::HostCommand> {
+    if named.map(str::trim) == Some("off") {
+        return None;
+    }
+    if let (Some(python), Some(app_dir)) = (python, app_dir) {
+        return Some(sidecar::HostCommand::python(python, app_dir));
+    }
+    let app = beside?.with_file_name(if cfg!(windows) { "UEFN-Ducky.exe" } else { "UEFN-Ducky" });
+    app.is_file().then(|| sidecar::HostCommand::app(app))
 }
 
 /// One account change for the plugin hosts: `(before, after)` account keys.
@@ -419,6 +447,22 @@ fn merge_extras(answers: Vec<Result<Value, String>>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn the_host_runs_the_named_python_else_the_app_beside_this_exe() {
+        let tmp = std::env::temp_dir().join(format!("ducky-host-cmd-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (py, app, me) = (Some(PathBuf::from("py")), Some(PathBuf::from("ducky_app")), Some(tmp.join("Ducky-Backend.exe")));
+        assert_eq!(host_command(None, py.clone(), app.clone(), me.clone()), Some(sidecar::HostCommand::python("py".into(), "ducky_app".into())));
+        assert_eq!(host_command(Some(" off "), py.clone(), app.clone(), me.clone()), None);
+        // No Python named and no app beside it: no host.
+        assert_eq!(host_command(None, py, None, me.clone()), None);
+        let exe = tmp.join(if cfg!(windows) { "UEFN-Ducky.exe" } else { "UEFN-Ducky" });
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(host_command(Some("rust"), None, None, me), Some(sidecar::HostCommand::app(exe)));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn prompt_extras_merge_every_hosts_answer() {

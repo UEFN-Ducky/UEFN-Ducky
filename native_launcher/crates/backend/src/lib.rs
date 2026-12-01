@@ -326,6 +326,7 @@ async fn health() -> Json<Value> {
         "slow_calls": guard::SLOW_CALLS.load(Ordering::Relaxed),
         "scheduler": SCHEDULER.load(Ordering::Relaxed),
         "mcp": MCP.load(Ordering::Relaxed),
+        "plugin_host": plugins::host_running(),
     }))
 }
 
@@ -399,11 +400,20 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
         SCHEDULER.store(true, Ordering::Relaxed);
     }
     publish_mcp(&format!("http://127.0.0.1:{}", listener.local_addr()?.port())).await;
+    // The plugin host: its pool now, so the plugin methods reach it. Its processes start
+    // with the first call, or at once when the launcher names Rust's (`DUCKY_PLUGIN_HOST=rust`).
+    // ponytail: until then Python's app may load the same plugins in its own process.
+    let named = std::env::var("DUCKY_PLUGIN_HOST").ok();
+    let env_path = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(cmd) = plugins::host_command(named.as_deref(), env_path("DUCKY_PLUGIN_PYTHON"), env_path("DUCKY_APP_DIR"), std::env::current_exe().ok()) {
+        plugins::start(&api, cmd, named.as_deref().map(str::trim) == Some("rust")).await;
+    }
     // Each gates itself: the data-key fetch and one sealing pass (presence when named),
     // and the AppData sweep once the launcher names Rust's.
     api::account::settle_at_start(Arc::clone(&api));
     api::maintenance::sweep_at_start(Arc::clone(&api));
     let served = axum::serve(listener, routes(api)).with_graceful_shutdown(stop).await;
+    plugins::stop();
     perf.abort();
     if let Some(usage) = usage {
         usage.abort();

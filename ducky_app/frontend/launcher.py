@@ -388,6 +388,10 @@ def _host_started_fine() -> None:
         pass
 
 
+# `Ducky-Backend` starts its plugin host as `UEFN-Ducky.exe --plugin-host [--only|--skip ids]`.
+PLUGIN_HOST_ARG = "--plugin-host"
+
+
 def python_style_call(argv: list[str]) -> bool:
     """``-m pytest``, ``-c code``, ``-I``: the EXE was called as if it were python.exe."""
     first = argv[1] if len(argv) > 1 else ""
@@ -496,7 +500,7 @@ def main() -> None:
     from frontend import ssl_boot
 
     gui_launch = not (
-        is_bridge_exe() or (len(sys.argv) > 1 and sys.argv[1] in ("agent-host", "bridge", "db"))
+        is_bridge_exe() or (len(sys.argv) > 1 and sys.argv[1] in ("agent-host", "bridge", "db", PLUGIN_HOST_ARG))
     )
     if gui_launch:
         ssl_boot.inject_in_background()
@@ -518,6 +522,13 @@ def main() -> None:
         from frontend.agent_host.main import main as agent_host_main
 
         raise SystemExit(agent_host_main(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == PLUGIN_HOST_ARG:
+        # The Rust backend's plugin host (plugins/sidecar.rs; frozen: this EXE). stdin and
+        # stdout are its JSON lines: no window, hand-off or second app.
+        _ensure_repo_on_path()
+        from backend.uefn_plugins.plugin_host.sidecar import main as plugin_host_main
+
+        raise SystemExit(plugin_host_main(sys.argv[1:]))
     _sweep_stale_extracts()
     if is_bridge_exe() or (len(sys.argv) > 1 and sys.argv[1] == "bridge"):
         _check_install()

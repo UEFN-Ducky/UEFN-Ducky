@@ -205,12 +205,40 @@ impl Sidecar {
     }
 }
 
+/// How a real host starts: `program <lead> --plugin-host <args>`, in `dir` when given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostCommand {
+    pub program: PathBuf,
+    pub lead: Vec<String>,
+    pub dir: Option<PathBuf>,
+}
+
+impl HostCommand {
+    /// `python -m backend.uefn_plugins.plugin_host.sidecar` from `ducky_app/` (a source run).
+    pub fn python(python: PathBuf, app_dir: PathBuf) -> HostCommand {
+        HostCommand { program: python, lead: vec!["-m".into(), "backend.uefn_plugins.plugin_host.sidecar".into()], dir: Some(app_dir) }
+    }
+
+    /// The built app's own exe (`UEFN-Ducky.exe --plugin-host`, `frontend/__main__.py`).
+    pub fn app(exe: PathBuf) -> HostCommand {
+        HostCommand { program: exe, lead: Vec::new(), dir: None }
+    }
+}
+
 /// The real host: `python -m backend.uefn_plugins.plugin_host.sidecar --plugin-host ...`
 /// from `ducky_app/`, its stderr the app's log, no window of its own.
 pub fn python_host(python: PathBuf, app_dir: PathBuf, args: Vec<String>) -> Spawn {
+    host(HostCommand::python(python, app_dir), args)
+}
+
+/// A real host started by `cmd`, with this host's `--only` / `--skip` `args`.
+pub fn host(cmd: HostCommand, args: Vec<String>) -> Spawn {
     Arc::new(move || {
-        let mut command = tokio::process::Command::new(&python);
-        command.args(["-m", "backend.uefn_plugins.plugin_host.sidecar", "--plugin-host"]).args(&args).current_dir(&app_dir);
+        let mut command = tokio::process::Command::new(&cmd.program);
+        command.args(&cmd.lead).arg("--plugin-host").args(&args);
+        if let Some(dir) = &cmd.dir {
+            command.current_dir(dir);
+        }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -258,6 +286,14 @@ impl Pool {
         let _ = self.shared.start();
         for host in self.own.values() {
             let _ = host.start();
+        }
+    }
+
+    /// Stop every host (their processes end); a later call starts them again.
+    pub fn stop(&self) {
+        self.shared.stop();
+        for host in self.own.values() {
+            host.stop();
         }
     }
 

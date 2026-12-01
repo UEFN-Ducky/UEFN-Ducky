@@ -29,6 +29,27 @@ def test_agent_host_argv_runs_the_host_not_the_app(monkeypatch):
     assert got == [["--slot", "0", "--pipe", "p"]]
 
 
+def test_plugin_host_argv_runs_the_sidecar_not_the_app(monkeypatch):
+    """``Ducky-Backend`` starts its plugin host as ``UEFN-Ducky.exe --plugin-host``."""
+    from backend.uefn_plugins.plugin_host import sidecar
+
+    got = []
+    monkeypatch.setattr(sys, "argv", ["UEFN-Ducky.exe", "--plugin-host", "--skip", "blender"])
+    monkeypatch.setattr(sidecar, "main", lambda argv: got.append(argv) or 0)
+    monkeypatch.setattr(launcher, "scrub_pyinstaller_boot_env", lambda: None)
+    monkeypatch.setitem(sys.modules, "truststore", SimpleNamespace(inject_into_ssl=lambda: None))
+
+    def _app(*_a, **_k):
+        raise AssertionError("--plugin-host booted the app instead of the plugin host")
+
+    for name in ("_sweep_stale_extracts", "_wait_for_previous_version", "_hand_off_to_newest", "run_bridge"):
+        monkeypatch.setattr(launcher, name, _app)
+    with pytest.raises(SystemExit) as ended:
+        launcher.main()
+    assert ended.value.code == 0
+    assert got == [["--plugin-host", "--skip", "blender"]]
+
+
 @pytest.mark.parametrize("args", [["-m", "pytest", "-q"], ["-I", "-c", "print(1)"], ["-c", "x"]])
 def test_python_style_args_never_boot_a_second_ducky(monkeypatch, args):
     """The release check ran 'UEFN-Ducky.exe -m pytest': a second Ducky with its logo splash
