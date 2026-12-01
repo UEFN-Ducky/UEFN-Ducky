@@ -239,13 +239,8 @@ _JS_API: dict[str, str] = {
         workflow_code_api workflow_editor_prefs workflow_owners
         workflow_run_snapshot workflow_sync
     """,
-    "PanelApiVideoMixin": """
-        get_ffmpeg_status get_video_settings install_ffmpeg remove_ffmpeg
-        set_video_settings stage_video_attachment
-    """,
     "PanelApiVoiceLaneMixin": "save_voice_lane_settings voice_lane_settings voice_lane_turn",
     "PanelApiPlanProgressMixin": "plan_progress",
-    "PanelApiSwarmMixin": "plan_launch plan_set_planned_assignee swarm_preview swarm_suggest",
 }
 
 # Window work the launcher does itself (its own window, drag, dialogs): handler = launcher op.

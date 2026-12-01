@@ -34,8 +34,6 @@ OWNERS = {
     "panel_api_project": "R2.4",
     "panel_api_settings": "R2.2",
     "panel_api_store": "R7.2",
-    "panel_api_swarm": "R5.5",
-    "panel_api_video": "R5.6",
     # The Python window's own calls go with it; the launcher's window crate covers them.
     "panel_api_window": "R7.3",
     "panel_chats.conversations": "R2.3",

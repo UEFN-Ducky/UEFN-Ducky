@@ -119,7 +119,7 @@ def _replay(test_id: str, key: str, missing_ok: bool = False) -> Answer | None:
 class PythonBackend:
     """Python's answer. A method R7.3 deleted from Python (Rust serves it) answers from
     ``goldens/<test file>.json``: Python's own answers, recorded before the delete by a run
-    with ``PARITY_RECORD=<defining module>,...`` (e.g. ``panel_api_video``)."""
+    with ``PARITY_RECORD=<defining module>,...`` (e.g. ``panel_api_store``)."""
 
     name = "python"
 
