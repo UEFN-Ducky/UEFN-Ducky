@@ -218,6 +218,7 @@ mod tests {
             profile_dir: String::new(),
             pid: 7,
             handoff,
+            window_methods: vec![],
         }
     }
 

@@ -531,6 +531,9 @@ mod busy_tests {
         };
         assert!(h(r#"{"t":"hello","protocol":1,"port":4199,"pid":9,"handoff":true}"#).handoff);
         assert!(!h(r#"{"t":"hello","protocol":1,"port":4199}"#).handoff);
+        assert!(h(r#"{"t":"hello","protocol":1,"port":4199}"#).window_methods.is_empty());
+        let names = h(r#"{"t":"hello","protocol":1,"port":4199,"window_methods":["get_mcp_config",7]}"#).window_methods;
+        assert_eq!(names, ["get_mcp_config"]);
     }
 
     #[test]

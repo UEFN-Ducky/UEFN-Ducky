@@ -4,6 +4,7 @@
 //! messages would be lost in the move/resize and dialog modal loops).
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -51,6 +52,8 @@ const SUP_POLL: Duration = Duration::from_millis(10);
 enum ToUi {
     Started(Result<(Hello, Option<u32>), StartError>),
     Step(Step),
+    /// The Rust backend said hello with its window-only methods (None: it is gone).
+    Rust(Option<Vec<String>>),
 }
 
 enum ToSup {
@@ -86,6 +89,9 @@ struct Ui {
     tray: Option<tray::win::Tray>,
     tray_icon: *mut std::ffi::c_void,
     to_sup: Option<Sender<ToSup>>,
+    /// The Rust backend's stdin: page calls named in `rust_window` go there, never HTTP.
+    to_rust: Option<Sender<ToSup>>,
+    rust_window: HashSet<String>,
     from_sup: Option<Receiver<ToUi>>,
     sup_thread: Option<JoinHandle<()>>,
     started: Option<Result<(Hello, Option<u32>), StartError>>,
@@ -121,24 +127,75 @@ fn backend_exe() -> PathBuf {
 
 /// Start `Ducky-Backend.exe` (beside the Python backend's EXE) when this build ships it:
 /// its hello opens the UI server's Rust gate. Without it, or once it is given up on, the
-/// gate is shut and Python answers every path.
-fn start_rust_backend(app_data: PathBuf, gate: std::sync::Arc<server::Gate>) {
+/// gate is shut and Python answers every path. Returns its stdin, for the window-only calls.
+fn start_rust_backend(
+    app_data: PathBuf,
+    gate: std::sync::Arc<server::Gate>,
+    ui: Sender<ToUi>,
+    wake: isize,
+) -> Option<Sender<ToSup>> {
     let exe = backend_exe().with_file_name("Ducky-Backend.exe");
     if !exe.is_file() {
-        return;
+        return None;
     }
-    std::thread::spawn(move || {
-        let up = gate.clone();
-        supervisor::keep_alive(
-            supervisor::Config::helper(exe, app_data),
-            |hello| {
-                if let Some(addr) = server::origin_addr(&hello.origin) {
-                    up.release(addr);
+    let (tx, rx) = mpsc::channel();
+    let cfg = supervisor::Config::helper(exe, app_data);
+    std::thread::spawn(move || supervise_rust(cfg, gate, rx, ui, wake));
+    Some(tx)
+}
+
+/// `supervisor::keep_alive` plus page calls: drains `rx` into the helper's stdin and posts
+/// its results to the UI thread like the Python backend's.
+/// ponytail: calls in flight when the helper dies stay unanswered (the page times them out).
+fn supervise_rust(
+    cfg: supervisor::Config,
+    gate: std::sync::Arc<server::Gate>,
+    rx: Receiver<ToSup>,
+    ui: Sender<ToUi>,
+    wake: isize,
+) {
+    let post = |m: ToUi| {
+        let _ = ui.send(m);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(wake as _)), WM_WAKE, WPARAM(0), LPARAM(0));
+        }
+    };
+    let up = |hello: &Hello| {
+        if let Some(addr) = server::origin_addr(&hello.origin) {
+            gate.release(addr);
+        }
+        post(ToUi::Rust(Some(hello.window_methods.clone())));
+    };
+    if let Ok(mut sup) = Supervisor::start(cfg) {
+        if let Some(h) = sup.hello().cloned() {
+            up(&h);
+        }
+        'run: loop {
+            loop {
+                match rx.try_recv() {
+                    Ok(ToSup::Call { id, name, args }) => {
+                        if let Err(e) = sup.call(&id, &name, &args) {
+                            let msg = BackendMsg::Result { id, result: Err(format!("backend: {e}")) };
+                            post(ToUi::Step(Step::Msg(msg)));
+                        }
+                    }
+                    Ok(ToSup::Quit) | Err(TryRecvError::Disconnected) => {
+                        sup.shutdown("launcher exit");
+                        break 'run;
+                    }
+                    Err(TryRecvError::Empty) => break,
                 }
-            },
-            || gate.close(),
-        );
-    });
+            }
+            match sup.next(SUP_POLL) {
+                Step::Msg(msg @ BackendMsg::Result { .. }) => post(ToUi::Step(Step::Msg(msg))),
+                Step::Restarted(h) => up(&h),
+                Step::Exited | Step::Fatal(_) => break,
+                Step::Msg(_) | Step::Idle => {}
+            }
+        }
+    }
+    gate.close();
+    post(ToUi::Rust(None));
 }
 
 pub struct UiHost {
@@ -176,6 +233,8 @@ impl UiHost {
                 tray: None,
                 tray_icon: std::ptr::null_mut(),
                 to_sup: None,
+                to_rust: None,
+                rust_window: HashSet::new(),
                 from_sup: None,
                 sup_thread: None,
                 started: None,
@@ -282,8 +341,11 @@ impl Host for UiHost {
             u.app_data.clone()
         })
         .unwrap_or_default();
+        let (ui_tx, from_sup) = mpsc::channel();
+        let wake = msg_hwnd.0 as isize;
         if let Some(gate) = with(|u| u.server.as_ref().map(|s| s.rust_gate().clone())).flatten() {
-            start_rust_backend(app_data.clone(), gate);
+            let to_rust = start_rust_backend(app_data.clone(), gate, ui_tx.clone(), wake);
+            with(|u| u.to_rust = to_rust);
         }
         let mut cfg = supervisor::Config::ducky(backend_exe(), &plan.argv[1..], app_data);
         cfg.env = plan.backend_env.clone();
@@ -292,8 +354,6 @@ impl Host for UiHost {
             cfg.env.push((BACKEND_UI_PORT_ENV.to_string(), "0".to_string()));
         }
         let (to_sup, sup_rx) = mpsc::channel();
-        let (ui_tx, from_sup) = mpsc::channel();
-        let wake = msg_hwnd.0 as isize;
         let handle = std::thread::spawn(move || supervise(cfg, sup_rx, ui_tx, wake));
         with(|u| {
             u.to_sup = Some(to_sup);
@@ -446,6 +506,15 @@ fn drain_backend() {
                 with(|u| u.started = Some(r));
             }
             Some(ToUi::Step(step)) => on_step(step),
+            Some(ToUi::Rust(names)) => {
+                with(|u| match names {
+                    Some(names) => u.rust_window = names.into_iter().collect(),
+                    None => {
+                        u.rust_window.clear();
+                        u.to_rust = None;
+                    }
+                });
+            }
             None => return,
         }
     }
@@ -495,6 +564,7 @@ fn end_with(end: End) {
     with(|u| {
         u.end = Some(end);
         u.to_sup = None;
+        u.to_rust = None;
     });
     unsafe { PostQuitMessage(0) };
 }
@@ -547,9 +617,13 @@ pub(super) fn note_hidden(hidden: bool) {
 }
 
 fn send_call(id: String, name: String, args: Vec<Value>) -> bool {
-    with(|u| u.to_sup.as_ref().map(|tx| tx.send(ToSup::Call { id, name, args }).is_ok()))
-        .flatten()
-        .unwrap_or(false)
+    with(|u| {
+        // Window-only methods Rust named in its hello go to its stdin; Rust down: Python.
+        let rust = u.to_rust.as_ref().filter(|_| u.rust_window.contains(&name));
+        rust.or(u.to_sup.as_ref()).map(|tx| tx.send(ToSup::Call { id, name, args }).is_ok())
+    })
+    .flatten()
+    .unwrap_or(false)
 }
 
 // --- UI thread: the page ------------------------------------------------------------------

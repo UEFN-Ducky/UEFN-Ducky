@@ -17,6 +17,8 @@ pub struct Hello {
     pub pid: u32,
     /// Another Ducky took this launch; a `quit {reason:"handoff"}` event follows.
     pub handoff: bool,
+    /// Rust backend only: the methods the launcher's window may call on its stdin.
+    pub window_methods: Vec<String>,
 }
 
 impl Hello {
@@ -70,6 +72,11 @@ pub fn parse_line(line: &str) -> Option<BackendMsg> {
                 profile_dir: s(&v, "profile_dir"),
                 pid: v.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32,
                 handoff: v.get("handoff").and_then(Value::as_bool).unwrap_or(false),
+                window_methods: v
+                    .get("window_methods")
+                    .and_then(Value::as_array)
+                    .map(|n| n.iter().filter_map(Value::as_str).map(String::from).collect())
+                    .unwrap_or_default(),
             }))
         }
         Some("result") => {
