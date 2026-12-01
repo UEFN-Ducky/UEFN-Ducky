@@ -89,9 +89,9 @@ struct Ui {
     tray: Option<tray::win::Tray>,
     tray_icon: *mut std::ffi::c_void,
     to_sup: Option<Sender<ToSup>>,
-    /// The Rust backend's stdin: page calls named in `rust_window` go there, never HTTP.
+    /// The Rust backend's stdin: page calls named in `rust_names` go there.
     to_rust: Option<Sender<ToSup>>,
-    rust_window: HashSet<String>,
+    rust_names: HashSet<String>,
     from_sup: Option<Receiver<ToUi>>,
     sup_thread: Option<JoinHandle<()>>,
     started: Option<Result<(Hello, Option<u32>), StartError>>,
@@ -234,7 +234,7 @@ impl UiHost {
                 tray_icon: std::ptr::null_mut(),
                 to_sup: None,
                 to_rust: None,
-                rust_window: HashSet::new(),
+                rust_names: HashSet::new(),
                 from_sup: None,
                 sup_thread: None,
                 started: None,
@@ -508,9 +508,9 @@ fn drain_backend() {
             Some(ToUi::Step(step)) => on_step(step),
             Some(ToUi::Rust(names)) => {
                 with(|u| match names {
-                    Some(names) => u.rust_window = names.into_iter().collect(),
+                    Some(names) => u.rust_names = rust_names(names),
                     None => {
-                        u.rust_window.clear();
+                        u.rust_names.clear();
                         u.to_rust = None;
                     }
                 });
@@ -616,10 +616,19 @@ pub(super) fn note_hidden(hidden: bool) {
     }
 }
 
+/// What the bridge sends to Rust: the window-only methods from its hello plus every method
+/// the UI server routes to it over HTTP (`server::RUST_METHODS`).
+/// ponytail: an answer over 1 MiB is an error on this pipe (Python parked it as a
+/// `large result:` token); the big ones are `HTTP_ROUTED_METHODS` in the page, HTTP first.
+fn rust_names(window: Vec<String>) -> HashSet<String> {
+    let http = server::RUST_METHODS.lines().map(str::trim).filter(|m| !m.is_empty()).map(String::from);
+    window.into_iter().chain(http).collect()
+}
+
 fn send_call(id: String, name: String, args: Vec<Value>) -> bool {
     with(|u| {
-        // Window-only methods Rust named in its hello go to its stdin; Rust down: Python.
-        let rust = u.to_rust.as_ref().filter(|_| u.rust_window.contains(&name));
+        // Methods Rust serves go to its stdin; Rust down: Python.
+        let rust = u.to_rust.as_ref().filter(|_| u.rust_names.contains(&name));
         rust.or(u.to_sup.as_ref()).map(|tx| tx.send(ToSup::Call { id, name, args }).is_ok())
     })
     .flatten()
@@ -811,5 +820,15 @@ fn on_tray(event: tray::TrayEvent) {
                 post_page(&shim::event_message("toast_clicked", &json!({"kind": t.kind, "id": t.id})));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rust_gets_its_window_methods_and_every_http_method() {
+        let names = super::rust_names(vec!["get_mcp_config".into()]);
+        assert!(names.contains("get_mcp_config") && names.contains("get_settings"));
+        assert!(!names.contains("__window_hidden") && !names.contains(""));
     }
 }
