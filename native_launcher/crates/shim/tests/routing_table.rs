@@ -57,9 +57,11 @@ fn backend_names_are_not_window_names() {
 #[test]
 fn cacheable_names_are_python_getters_in_the_inventory() {
     let inv = repo_file("ducky_app/frontend/native_host/inventory.py");
-    let tokens: std::collections::HashSet<&str> = inv.split_whitespace().collect();
+    // A getter Python gave up when Rust took it is in Rust's method list instead.
+    let rust = repo_file("native_launcher/crates/server/src/rust_methods.txt");
+    let tokens: std::collections::HashSet<&str> = inv.split_whitespace().chain(rust.split_whitespace()).collect();
     for name in shim::cache::CACHEABLE {
-        assert!(tokens.contains(name), "{name} is not in native_host/inventory.py");
+        assert!(tokens.contains(name), "{name} is in neither native_host/inventory.py nor rust_methods.txt");
         assert!(!is_window_name(name), "{name}");
         assert!(!inv.contains(&format!("\"{name}\": \"")), "{name} is a launcher handler");
     }
