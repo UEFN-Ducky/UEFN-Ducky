@@ -118,6 +118,26 @@ pub async fn forward(_api: Arc<Api>, method: &str, route: Route, args: Map<Strin
     Ok(answer.unwrap_or_else(|error| json!({"ok": false, "error": error})))
 }
 
+/// `update_agent_plugin`: the permissions pop-up's Update. The shared host installs the
+/// Store's newest copy of the plugin that adds the agent (the composer's pick, else the
+/// chat's own); the answer is the pop-up again, with that agent's new modes.
+pub async fn update_agent_plugin(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    use crate::panel_chats::permissions::get_agent_permissions;
+    let text = |name: &str| args.get(name).filter(|v| crate::store::pyjson::truthy(v)).map(crate::store::pyjson::pystr).unwrap_or_default();
+    let conv = text("conv_id");
+    let mut agent = text("agent");
+    if agent.is_empty() {
+        let state = get_agent_permissions(api.clone(), Map::from_iter([("conv_id".to_string(), json!(conv))])).await?;
+        agent = crate::store::pyjson::pystr(&state["agent"]);
+    }
+    let asked = Map::from_iter([("agent".to_string(), json!(agent))]);
+    let done = forward(api.clone(), "update_agent_plugin", Route::Shared, asked).await?;
+    if done.get("ok") != Some(&Value::Bool(true)) {
+        return Err(done.get("error").map(crate::store::pyjson::pystr).unwrap_or_default());
+    }
+    get_agent_permissions(api, Map::from_iter([("conv_id".to_string(), json!(conv)), ("agent".to_string(), json!(agent))])).await
+}
+
 fn invalid(plugin: &str) -> Value {
     json!({"ok": false, "error": format!("invalid plugin id: {}", crate::store::pyjson::repr(&json!(plugin)))})
 }

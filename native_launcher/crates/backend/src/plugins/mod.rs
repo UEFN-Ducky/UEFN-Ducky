@@ -190,6 +190,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
     let mut out = panel_methods::methods();
     out.extend(host_cache::methods()); // the cache + prefs rows here; the sidecar only names their scope
     out.extend(host_llm::methods());
+    out.insert("update_agent_plugin", Method { run: |api, args| Box::pin(panel_methods::update_agent_plugin(api, args)), reach: Reach::Anyone });
     out.insert("plugin_call", Method { run: |api, args| Box::pin(plugin_call(api, args)), reach: Reach::Anyone });
     out
 }

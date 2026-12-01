@@ -51,6 +51,36 @@ def test_the_host_answers_and_pushes_as_the_app_did(tmp_path) -> None:
     assert host[6]["answer"]["ok"] is True and host[6]["pushed"] == [{"type": "uefn_plugins_changed"}]
 
 
+def test_an_agent_update_refuses_as_the_app_did(tmp_path) -> None:
+    """``update_agent_plugin`` with no plugin behind the agent: the app raised, the host
+    answers the same text as ``{ok: False}`` (Rust turns it back into the error)."""
+    driver = r"""
+import json
+import frontend.ui_web.panel_api  # noqa: F401 - it imports the mixins last
+from backend.uefn_plugins.plugin_host import panel_methods
+from frontend.ui_web.panel_chats import permissions
+try:
+    permissions.update_agent_plugin(None, "conv-1", "no-such-agent")
+    app = None
+except ValueError as exc:
+    app = str(exc)
+pushed = []
+panel_methods.emit = pushed.append
+host = panel_methods.call({"method": "update_agent_plugin", "args": {"agent": "no-such-agent"}})
+info = panel_methods.call({"method": "coding_agent_permission_info", "args": {"agent_id": "no-such-agent"}})
+print("ROWS" + json.dumps({"app": app, "host": host, "info": info, "pushed": pushed}))
+"""
+    done = subprocess.run([sys.executable, "-c", driver], cwd=APP, env=_env(tmp_path), capture_output=True, text=True, timeout=120)
+    line = next((ln for ln in done.stdout.splitlines() if ln.startswith("ROWS")), "")
+    assert line, done.stderr[-2000:]
+    got = json.loads(line[4:])
+    assert got["app"] == "Ducky can't tell which plugin adds this agent."
+    assert got["host"] == {"ok": False, "error": got["app"]}
+    assert got["info"] == {} and got["pushed"] == []
+    rust = (APP.parent / "native_launcher/crates/backend/src/plugins/mod.rs").read_text(encoding="utf-8")
+    assert '"update_agent_plugin", Method' in rust
+
+
 def test_settings_stay_on_this_pc() -> None:
     """Rust forwards them ThisPc, and the off-PC deny list names each."""
     src = APP.parent / "native_launcher/crates/backend/src"

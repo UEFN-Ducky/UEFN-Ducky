@@ -165,6 +165,35 @@ def test_uefn_plugin_secret(plugin_id: str, key: str, value: str = "") -> dict[s
     return run_secret_test(str(plugin_id or ""), str(key or ""), str(value or ""))
 
 
+def update_agent_plugin(agent: str) -> dict[str, Any]:
+    """The permissions pop-up's Update (Rust ``panel_methods::update_agent_plugin``): the
+    Store's newest copy of the plugin that adds ``agent``; a refusal is ``{ok: False, error}``."""
+    from backend.tools.panel.permission_prompt import update_agent_plugin as update
+
+    try:
+        out = update(str(agent or ""))
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    _push({"type": "uefn_plugins_changed"})
+    return out
+
+
+def coding_agent_permission_info(agent_id: str) -> dict[str, Any]:
+    """What the permissions pop-up needs of a plugin agent this host registered (Rust
+    ``panel_chats::permissions``): ``{label, modes, plugin, agents_that_ask}``; ``{}`` here
+    when another host has it.
+    ponytail: an agent no host registers answers ``{}`` everywhere, so Rust refuses where
+    Python showed "edits without asking"; ask the shared host for a fallback if that matters."""
+    from backend.agent.coding_agents.base import coding_agent_label
+    from backend.tools.panel import permission_prompt as prompt
+
+    aid = str(agent_id or "").strip().lower().replace("-", "_")
+    if not prompt._agent_registration(aid):
+        return {}
+    return {"label": coding_agent_label(aid), "modes": list(prompt._agent_modes(aid)),
+            "plugin": prompt._agent_plugin(aid), "agents_that_ask": prompt._agents_that_ask()}
+
+
 def uninstall_uefn_plugin(plugin_id: str, erase_data: bool = False) -> dict[str, Any]:
     try:
         from backend.uefn_plugins.store import uninstall_uefn_plugin as uninstall
