@@ -43,6 +43,12 @@ pub const FORWARDED: &[&str] = &[
     "gateway_account_status",
     "logout_gateway_account",
     "ensure_starter_llm_gateways",
+    // Keys and the coding-agent list read plugin state (gateway rows, resolve_gateway_credential,
+    // each gateway's own test_key, the CLI detect cache): the host answers them.
+    "get_key_status",
+    "has_any_api_key",
+    "test_key",
+    "list_coding_agents",
 ];
 
 /// The panel calls answered here, by their name in `api_contract.json`.
@@ -66,7 +72,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         "detect_coding_agent_cli", "coding_agent_login", "coding_agent_login_submit", "coding_agent_login_status",
         "coding_agent_login_cancel", "coding_agent_logout", "gateway_account_usage", "get_gateway_usage",
         "get_models", "get_models_catalog", "gateway_account_status", "logout_gateway_account",
-        "ensure_starter_llm_gateways",
+        "ensure_starter_llm_gateways", "get_key_status", "has_any_api_key", "test_key", "list_coding_agents",
     });
     out
 }

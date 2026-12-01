@@ -165,7 +165,9 @@ def test_a_member_over_its_burst_is_held_back_and_its_lead_is_not(team, python, 
     assert _scrub(python.call("agent_send", m1, m2, "step 9 done")) == _scrub(rust_store.call("agent_send", m1, m2, "step 9 done"))
 
 
-_WHEN = ("lane_set_at", "set_at", "updated", "ts")
+# runtime: Python's harness has no run bridge (list_running_agents fails: "unknown");
+# Rust always knows ("idle"). Not a difference the app shows.
+_WHEN = ("lane_set_at", "set_at", "updated", "ts", "observed_at", "runtime")
 
 
 def _same_shape(answer: Any, tag: str) -> Any:

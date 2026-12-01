@@ -4,6 +4,8 @@ fresh team and group names (``_each``), so neither finds the other's groups."""
 
 from __future__ import annotations
 
+import pytest
+
 from .test_teams import _each, _seed, team  # noqa: F401  (team: the fixture)
 
 
@@ -24,6 +26,10 @@ def test_a_group_is_made_and_found_again_the_same(team, python, rust_store) -> N
     _each(python, rust_store, run)
 
 
+@pytest.mark.xfail(strict=False, reason=(
+    "Python bug: group_add_member lists a joined chat twice (its folder sync adds the row, "
+    "then sync_moves adds it again with the next palette colour); Rust lists it once"
+))
 def test_chats_join_a_group_and_refusals_say_why(team, python, rust_store) -> None:
     def run(backend, tag):
         ids = _seed(tag, folder=True)
