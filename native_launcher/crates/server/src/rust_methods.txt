@@ -164,6 +164,7 @@ get_models
 get_models_catalog
 get_plan
 get_plan_template
+get_project_info
 get_provider_usage
 get_restore_tabs
 get_session_files
@@ -268,8 +269,16 @@ move_to_linux
 move_workflow_folder
 notify_activity
 notify_focus_tab_active
+open_appdata
+open_asset_in_uefn
+open_custom_duckies_folder
+open_download_page
 open_external_url
+open_mcp_plugins_folder
 open_path_in_explorer
+open_project_path_in_explorer
+open_skill_pack_folder
+open_uefn_plugins_folder
 pick_workflow_files
 pick_workflow_folder
 plan_add_node
@@ -335,6 +344,7 @@ push_appearance_live
 push_verse_changes
 queue_file_pick
 read_file_history_entry
+read_import_drop_target
 read_project_file
 record_external_file_change
 reload_uefn_plugin
@@ -422,6 +432,7 @@ set_default_skill_selection
 set_gateway_account
 set_gateway_account_key
 set_gateway_auto_switch
+set_import_drop_target
 set_mcp_plugin_enabled
 set_mcp_server_enabled
 set_memory_settings
@@ -440,6 +451,7 @@ snapshot_file_history
 space_reset_settle
 stage_video_attachment
 start_verse_lsp
+starter_llm_onboard_pending
 starter_setup_status
 stat_project_file
 steer_message

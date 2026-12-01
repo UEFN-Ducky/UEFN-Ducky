@@ -101,22 +101,6 @@ pub(super) async fn open_download_page(api: Arc<Api>, _args: Fields) -> Out {
     .await
 }
 
-/// `windows_speech.open_windows_settings`: only these pages, only on Windows.
-pub(super) async fn voice_open_windows_settings(_api: Arc<Api>, args: Fields) -> Out {
-    let uri = match text(&args, "page").trim() {
-        "speech_privacy" => "ms-settings:privacy-speech",
-        "mic_privacy" => "ms-settings:privacy-microphone",
-        "sound_input" => "ms-settings:sound",
-        "voice_download" => "ms-settings:speech",
-        _ => "",
-    };
-    if uri.is_empty() || !cfg!(windows) {
-        return Ok(json!({"ok": false, "error": "unknown settings page"}));
-    }
-    let opened = tokio::task::spawn_blocking(move || launch(vec!["explorer".into(), uri.into()], None)).await.unwrap_or(false);
-    Ok(if opened { json!({"ok": true}) } else { json!({"ok": false, "error": "could not open Windows Settings"}) })
-}
-
 /// Reveal a Content asset in UEFN's Content Browser, under the island's content root.
 pub(super) async fn open_asset_in_uefn(_api: Arc<Api>, args: Fields) -> Out {
     let package = crate::files::editor::content_package_rel(&text(&args, "relative_path"));

@@ -82,10 +82,8 @@ def test_a_project_path_is_shown_in_its_folder(rust_store, python, opened, tmp_p
         _same_opening(python, rust_store, opened, "open_project_path_in_explorer", rel)
 
 
-def test_the_download_page_and_windows_settings(rust_store, python, opened) -> None:
+def test_the_download_page(rust_store, python, opened) -> None:
     _same_opening(python, rust_store, opened, "open_download_page")
-    for page in ("speech_privacy", "mic_privacy", "sound_input", "voice_download", "nope", ""):
-        _same_opening(python, rust_store, opened, "voice_open_windows_settings", page)
 
 
 def test_open_asset_in_uefn_with_uefn_closed(rust_store, python, monkeypatch) -> None:
