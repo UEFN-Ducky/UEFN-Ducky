@@ -138,6 +138,22 @@ pub fn llm_request(args: &Fields) -> Result<(String, Value), Value> {
     Ok((pid, asked))
 }
 
+/// `is_plugin_enabled`'s refusal for a valid id that is off or not installed (an invalid id
+/// is the caller's own check to answer).
+async fn refused(api: &Api, args: &Fields) -> Option<Value> {
+    let pid = safe_plugin_id(&text(args, "plugin_id")).ok()?;
+    (!crate::api::port_more::plugin_on(api, &pid).await).then(|| failed(format!("Plugin '{pid}' disabled")))
+}
+
+/// `llm_start`'s checks in its order: the id, the plugin switched on, then a prompt.
+async fn llm_checked(api: &Api, args: &Fields) -> Result<(String, Value), Value> {
+    safe_plugin_id(&text(args, "plugin_id")).map_err(failed)?;
+    match refused(api, args).await {
+        Some(error) => Err(error),
+        None => llm_request(args),
+    }
+}
+
 /// One answer from the plugin host's `complete` op (`_llm_work`: disabled plugin, model
 /// resolve and the batch-model check are its).
 async fn llm_work(pid: String, asked: Value) -> Value {
@@ -149,8 +165,8 @@ async fn llm_work(pid: String, asked: Value) -> Value {
     }
 }
 
-async fn plugin_llm_start(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    Ok(match llm_request(&args) {
+async fn plugin_llm_start(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    Ok(match llm_checked(&api, &args).await {
         Ok((pid, asked)) => job_start(llm_work(pid, asked)),
         Err(error) => error,
     })
@@ -165,8 +181,8 @@ async fn plugin_llm_cancel(_api: Arc<Api>, args: Fields) -> Result<Value, String
 }
 
 /// `llm_complete`: the same, waited for (older callers; prefer start + poll).
-async fn plugin_llm_complete(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    let (pid, asked) = match llm_request(&args) {
+async fn plugin_llm_complete(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let (pid, asked) = match llm_checked(&api, &args).await {
         Ok(asked) => asked,
         Err(error) => return Ok(failed(error["error"].as_str().unwrap_or("LLM start failed"))),
     };
@@ -187,6 +203,9 @@ pub fn translate_check(args: &Fields) -> Result<(), Value> {
 
 async fn plugin_translate_batch_start(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     if let Err(error) = translate_check(&args) {
+        return Ok(error);
+    }
+    if let Some(error) = refused(&api, &args).await {
         return Ok(error);
     }
     let work = Map::from_iter([
@@ -305,5 +324,23 @@ mod tests {
         assert_eq!((pid.as_str(), &asked["usage_agent"]), ("p", &json!("plugin")));
         assert!(translate_check(&args(json!({"plugin_id": "translation"}))).is_ok());
         assert_eq!(translate_check(&args(json!({"plugin_id": "other"}))).unwrap_err()["error"], "translate_batch is only for the translation plugin");
+    }
+
+    #[tokio::test]
+    async fn a_plugin_that_is_off_or_missing_is_refused_before_any_job() {
+        let dir = std::env::temp_dir().join(format!("ducky-host-llm-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(dir.join("uefn_plugins").join("on")).unwrap();
+        std::fs::write(dir.join("uefn_plugins").join("on").join("plugin.json"), r#"{"id": "on"}"#).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let args = |v: Value| v.as_object().cloned().unwrap();
+        let off = json!({"ok": false, "error": "Plugin 'ghost' disabled"});
+        assert_eq!(plugin_llm_start(Arc::clone(&api), args(json!({"plugin_id": "ghost", "user": "hi"}))).await.unwrap(), off);
+        assert_eq!(plugin_llm_complete(Arc::clone(&api), args(json!({"plugin_id": "ghost", "user": "hi"}))).await.unwrap(), off);
+        // An installed plugin passes on to the prompt check; a bad id still answers its own error.
+        assert_eq!(plugin_llm_start(Arc::clone(&api), args(json!({"plugin_id": "on", "user": " "}))).await.unwrap()["error"], "user required");
+        assert_eq!(plugin_llm_start(Arc::clone(&api), args(json!({"plugin_id": "!", "user": "x"}))).await.unwrap()["error"], "plugin_id required");
+        let translate = plugin_translate_batch_start(api, args(json!({"plugin_id": "translation"}))).await.unwrap();
+        assert_eq!(translate["error"], "Plugin 'translation' disabled");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
