@@ -143,14 +143,11 @@ def test_a_plan_saved_by_one_backend_is_read_and_edited_by_the_other(seeded, pyt
         assert theirs[0] == 200 and theirs[1]["ok"] is True, theirs
         return theirs[1]["result"]
 
-    from frontend.ui_web import panel_api_plan_progress
-
     for chat_id in ("lead", "m1", "hub", "other", ""):
         same("get_plan", chat_id, "")
     view = same("get_plan", "m1", "")["plan"]
     assert view["title"] == "Your sub plan in “Ship é”" and view["assigned_from"]["chat_id"] == "lead"
     assert same("get_plan", "lead", "")["plan"]["nodes"][2]["assignee_inferred"] == "hub"
-    panel_api_plan_progress._cache.clear()
     same("plan_progress", ["lead", " m1 ", "other", "lead", ""], "")
     same("list_plans")
 
@@ -161,8 +158,12 @@ def test_a_plan_saved_by_one_backend_is_read_and_edited_by_the_other(seeded, pyt
     assert python.call("plan_add_node", "lead", "Python's", "s", None, "")[1]["result"]["ok"] is True
     plans.drain_after_save()
     assert [n["content"] for n in same("get_plan", "lead", "")["plan"]["nodes"][0]["children"]] == ["First", "Second", "Python's"]
-    panel_api_plan_progress._cache.clear()
-    same("plan_progress", ["lead", "m1"], "")
+    # updated_at is when this run edited it: Python's recorded answer was another run
+    progress = [plain(b.call("plan_progress", ["lead", "m1"], "")) for b in (python, rust_store)]
+    for _, reply in progress:
+        for row in reply["result"]["progress"].values():
+            assert row.pop("updated_at")
+    assert progress[1] == progress[0]
 
 
 def test_a_finished_section_tells_its_lead_and_hands_over_the_same(seeded, python, rust_store, tmp_path, monkeypatch) -> None:
