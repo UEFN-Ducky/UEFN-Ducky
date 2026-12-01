@@ -53,6 +53,7 @@ consume_pending_deep_links
 consume_pending_open_files
 continue_interrupted
 copy_plan
+copy_project_entry
 copy_support_dump
 copy_workflow
 copy_workflow_folder
@@ -65,6 +66,9 @@ create_mcp_plugin
 create_mcp_server
 create_plan
 create_plan_template
+create_project_file
+create_project_folder
+create_project_verse_file
 create_skill_node
 create_skill_pack
 create_subskill
@@ -82,6 +86,7 @@ delete_mcp_server
 delete_memory_entry
 delete_plan
 delete_plan_template
+delete_project_entry
 delete_recent_project
 delete_skill_pack
 delete_subskill
@@ -154,6 +159,7 @@ get_install_info
 get_listener_status
 get_log
 get_log_counts
+get_mcp_config
 get_mcp_diagnostics
 get_mcp_server_connection
 get_mcp_server_tools
@@ -190,7 +196,10 @@ get_workflow_node_code
 get_workflow_tools_catalog
 get_workflow_version
 get_workspace_dock
+group_add_member
 group_check_lane
+group_create
+group_find_or_create
 group_get_lanes
 group_invite
 group_lane_authorities
@@ -202,6 +211,7 @@ group_set_member_lane
 group_set_member_model
 group_stop
 held_for_model
+import_external_entries
 import_local_workflows
 import_skill_pack
 import_skill_pack_bytes
@@ -265,6 +275,7 @@ mark_whats_new_seen
 memory_report
 move_chats_to_project
 move_conversation
+move_project_entry
 move_to_linux
 move_workflow_folder
 notify_activity
@@ -359,6 +370,7 @@ rename_appearance_profile
 rename_conversation
 rename_folder
 rename_gateway_account
+rename_project_entry
 reorder_gateway_accounts
 replace_workspace
 report_editor_state
@@ -375,6 +387,7 @@ restart_listener
 restart_uefn_project
 restore_context
 restore_focus_windows
+restore_trashed_entry
 return_tab_to_main
 revert_changeset
 revert_changeset_entry
@@ -433,6 +446,7 @@ set_gateway_account
 set_gateway_account_key
 set_gateway_auto_switch
 set_import_drop_target
+set_mcp_config
 set_mcp_plugin_enabled
 set_mcp_server_enabled
 set_memory_settings
@@ -523,3 +537,4 @@ workflow_editor_prefs
 workflow_owners
 workflow_run_snapshot
 workflow_sync
+write_project_file
