@@ -305,7 +305,9 @@ def sync_membership(
     ids = [c for c in dict.fromkeys(str(x or "").strip() for x in conv_ids or []) if c]
     if not ids:
         return {}
-    for cid in ids:  # a move's own saves may still be queued
+    # A move's own saves may still be queued, and so may keep_hub's roster: read stale, the
+    # chat the caller just added would be added again.
+    for cid in [*ids, keep_hub] if keep_hub else ids:
         _saves.flush_chat_saves(cid, timeout=5.0)
     convs, folders = island_for_conversation(ids[0], root)
     by_id = {c.id: c for c in convs}

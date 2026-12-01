@@ -9,6 +9,7 @@ the windows is :func:`emit` (the sidecar sends it as an event line).
 
 from __future__ import annotations
 
+import functools
 import threading
 from typing import Any, Callable
 
@@ -1194,6 +1195,74 @@ def tick_plugin_checks(files: list | None = None) -> dict[str, Any]:
     from backend.uefn_plugins.plugin_host.tick_checks import plugin_issues
 
     return _caught(lambda: {"ok": True, "issues": plugin_issues(str(f) for f in (files or []))})
+
+
+# --- models, keys, coding agents and gateway accounts (Rust's port_models::FORWARDED)
+
+@functools.cache
+def _app() -> Any:
+    """The app's settings mixin, run here: its pushes go to :func:`emit`."""
+    import frontend.ui_web.panel_api as pa  # it imports the settings mixin last
+    from frontend.ui_web.panel_api_settings import PanelApiSettingsMixin
+    from frontend.ui_web.panel_api_store import PanelApiStoreMixin
+
+    class App(PanelApiSettingsMixin):
+        _coding_agent_reload_tried: set[str] = set()
+        ensure_starter_llm_gateways = PanelApiStoreMixin.ensure_starter_llm_gateways
+        _notify_plugins_ready = pa.PanelApi._notify_plugins_ready
+
+        def _push_panel(self, event: dict[str, Any]) -> None:
+            _push(event)
+
+    return App()
+
+
+def _on_app(name: str) -> Callable[..., Any]:
+    def run(**args: Any) -> Any:
+        return getattr(_app(), name)(**args)
+
+    run.__name__ = run.__qualname__ = name
+    return run
+
+
+for _name in (
+    "detect_coding_agent_cli", "coding_agent_login", "coding_agent_login_submit", "coding_agent_login_status",
+    "coding_agent_login_cancel", "coding_agent_logout", "gateway_account_usage", "get_gateway_usage",
+    "get_models", "get_models_catalog", "gateway_account_status", "logout_gateway_account",
+    "ensure_starter_llm_gateways", "get_key_status", "has_any_api_key", "test_key", "list_coding_agents",
+):
+    globals()[_name] = _on_app(_name)
+
+
+def gateway_login_statuses(provider: str, ids: list | None = None) -> dict[str, Any]:
+    """``list_gateway_accounts``' login rows: ``{statuses: {id: status | None}}``."""
+    from backend.agent import accounts
+
+    return {"statuses": accounts.login_statuses(str(provider or ""), [str(i) for i in ids or ()])}
+
+
+def gateway_account_login(provider: str, account: str) -> dict[str, Any]:
+    """The plugin's sign-in for one account: ``{ok, browser?, message?, code_modal?, argv?, env?}``."""
+    from backend.agent import accounts
+    from frontend.ui_web.panel_api_settings import _accounts_call
+
+    return _accounts_call(lambda p: accounts.account_login(p, account), provider)
+
+
+def gateway_default_logout(provider: str, kind: str = "") -> dict[str, Any]:
+    """Removing ``default``: a login row signs its CLI out of its own folder (remove_account)."""
+    from backend.agent import accounts
+
+    p = str(provider or "")
+    if (kind or accounts._default_kind(p)) != "login":
+        return {"ok": True, "logged_out": False}
+    fn = accounts._agent_reg(p).get("account_logout")
+    try:
+        if callable(fn):
+            fn(None)
+    except Exception as exc:  # noqa: BLE001 - the row is gone; its files stay
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "logged_out": callable(fn)}
 
 
 METHODS: dict[str, Callable[..., dict[str, Any]]] = {
