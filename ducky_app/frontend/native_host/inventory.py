@@ -238,7 +238,6 @@ _JS_API: dict[str, str] = {
         workflow_code_api workflow_editor_prefs workflow_owners
         workflow_run_snapshot workflow_sync
     """,
-    "PanelApiVoiceLaneMixin": "save_voice_lane_settings voice_lane_settings voice_lane_turn",
 }
 
 # Window work the launcher does itself (its own window, drag, dialogs): handler = launcher op.

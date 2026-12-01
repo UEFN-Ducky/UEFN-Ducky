@@ -26,7 +26,6 @@ STEPS = {
 
 # The defining module (below ``frontend.ui_web.`` / ``backend.``) -> the step that ports it.
 OWNERS = {
-    "voice.panel_mixin": "R6.4",
     "panel_api": "R2.8",
     "panel_api_automations": "R6.1",
     "panel_api_project": "R2.4",

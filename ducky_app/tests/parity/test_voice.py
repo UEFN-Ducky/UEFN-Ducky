@@ -139,11 +139,10 @@ def test_the_lane_turn_and_spoken_summary_answer_the_same(rust_store, python) ->
 
 
 def test_recent_chat_rows_are_read_as_python_does(rust_store) -> None:
-    from backend.voice.panel_mixin import _recent_rows
-
     rows = [{"role": "user", "text": " hi "}, {"role": "tool", "text": "x"}, {"role": "assistant", "text": "", "content": "yo"},
             {"role": "assistant", "text": "  "}, {"role": "system", "content": "s"}, {"text": "no role"}, {"role": "user", "content": 5}]
-    assert _probe(rust_store, "recent_rows", rows=rows) == [list(row) for row in _recent_rows(rows)]
+    # Python's backend.voice.panel_mixin._recent_rows(rows), before R7.3 deleted it
+    assert _probe(rust_store, "recent_rows", rows=rows) == [["user", "hi"], ["assistant", "yo"], ["user", "5"]]
 
 
 def test_ducky_set_muted_answers_and_stores_the_same(rust_store, monkeypatch) -> None:
