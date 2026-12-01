@@ -125,7 +125,7 @@ mod tests {
         std::fs::write(main.join(".git/worktrees/tree/commondir"), "../..\n").unwrap();
         std::fs::write(main.join(".git/worktrees/tree/index.lock"), "").unwrap();
 
-        assert_eq!(repo_top(&tree.join("src")).unwrap(), std::fs::canonicalize(&tree).unwrap());
+        assert_eq!(repo_top(&tree.join("src")).unwrap(), crate::skills::discovery::resolved(&tree));
         assert_eq!(lock_files(&main).len(), 2);
         assert_eq!(lock_files(&tree).len(), 3, "its own index lock and the common dir's two");
         assert!(is_git("git.exe") && is_git("GIT") && !is_git("gitk.exe"));
