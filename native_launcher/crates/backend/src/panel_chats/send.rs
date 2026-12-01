@@ -71,7 +71,7 @@ pub(super) async fn resolve_agent(value: &str) -> String {
 }
 
 /// One list of the plugin hosts' contributions (`get_contributions()[name]`); none with no host.
-pub(super) async fn contributed(name: &str) -> Vec<Value> {
+pub(crate) async fn contributed(name: &str) -> Vec<Value> {
     let Some(pool) = crate::plugins::pool() else { return Vec::new() };
     let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
     let contributions = crate::plugins::panel_methods::merge_contributions(pool.broadcast("panel_method", asked, Duration::from_secs(10)).await);

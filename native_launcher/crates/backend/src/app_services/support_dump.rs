@@ -41,16 +41,36 @@ async fn listener_line(api: &Arc<Api>) -> String {
     bits.join(" · ")
 }
 
-/// ponytail: Python lists the plugin-contributed `llm_providers` with `has_key`; here the
-/// panel's `get_key_status` (the same yes/no per provider, builtins included).
-async fn key_line(api: &Arc<Api>) -> String {
-    let Ok(Value::Object(status)) = method(api, "get_key_status", json!({})).await else { return "(unavailable)".into() };
-    let parts: Vec<String> = status.iter().filter(|(_, ready)| ready.is_boolean()).map(|(id, ready)| format!("{}={}", id.trim().to_lowercase(), if truthy(ready) { "yes" } else { "no" })).collect();
-    if parts.is_empty() {
-        "(none)".into()
-    } else {
-        parts.join(" ")
+/// `_key_line`'s providers: each plugin-contributed `llm_providers` row's id (else its
+/// `secret_key`), lower-cased, first of each kept.
+fn provider_ids(rows: &[Value]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for row in rows.iter().filter(|row| row.is_object()) {
+        let id = [text(row, "id"), text(row, "secret_key")].into_iter().find(|id| !id.is_empty()).unwrap_or_default().to_lowercase();
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
+        }
     }
+    ids
+}
+
+fn join_keys(parts: Vec<String>) -> String {
+    if parts.is_empty() { "(none)".into() } else { parts.join(" ") }
+}
+
+/// `_key_line`: `<provider>=yes|no` per plugin `llm_providers` row; "(none)" with none.
+async fn key_line(api: &Arc<Api>) -> String {
+    let ids = provider_ids(&crate::panel_chats::send::contributed("llm_providers").await);
+    if ids.is_empty() {
+        return join_keys(Vec::new());
+    }
+    let Ok(store) = api.repos.store().await else { return "(unavailable)".into() };
+    let mut parts = Vec::new();
+    for id in ids {
+        let Ok(key) = crate::agent::providers::secrets::get_key(store, &id).await else { return "(unavailable)".into() };
+        parts.push(format!("{id}={}", if key.is_some() { "yes" } else { "no" }));
+    }
+    join_keys(parts)
 }
 
 /// `_db_line`: schema version, integrity and size of `ducky.db`.
@@ -162,4 +182,17 @@ pub async fn dump(api: &Arc<Api>, max_chars: usize) -> String {
 
 pub async fn copy_support_dump(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
     Ok(dump(&api, SOFT_CAP).await.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_line_lists_each_contributed_provider_once() {
+        let rows = [json!({"id": " OpenAI "}), json!({"secret_key": "anthropic"}), json!({"id": "openai"}), json!({"label": "no id"}), json!("x")];
+        assert_eq!(provider_ids(&rows), vec!["openai".to_string(), "anthropic".into()]);
+        assert_eq!(join_keys(Vec::new()), "(none)");
+        assert_eq!(join_keys(vec!["openai=yes".into(), "anthropic=no".into()]), "openai=yes anthropic=no");
+    }
 }

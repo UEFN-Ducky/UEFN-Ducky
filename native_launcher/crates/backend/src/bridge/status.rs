@@ -40,8 +40,20 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> {
     CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The app's version (`frontend.__version__`), never this crate's.
 fn version() -> String {
-    std::env::var("UEFN_DUCKY_APP_VERSION").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").into())
+    std::env::var("UEFN_DUCKY_APP_VERSION").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| crate::api::site::app_version().into())
+}
+
+/// `attach_plugin_connections`' rows, empty when no plugin added any.
+/// ponytail: plugin rows (Blender, Adobe…, the team's people) come with the plugin host's port.
+fn with_plugin_rows(mut status: Value) -> Value {
+    for key in ["plugin_connections", "plugin_people"] {
+        if status.get(key).is_none() {
+            status[key] = json!([]);
+        }
+    }
+    status
 }
 
 /// Nothing checked UEFN yet: not "Offline".
@@ -221,10 +233,8 @@ pub fn refresh(api: Arc<Api>, epic_url: &'static str) {
     tokio::spawn(async move {
         loop {
             let root = settings_root(&api).await;
-            let mut result = fetch(&root, epic_url).await;
+            let result = with_plugin_rows(fetch(&root, epic_url).await);
             sweep_inits(&api, &root).await;
-            // ponytail: plugin rows (Blender, Adobe…) come with the plugin host's port.
-            result["plugin_connections"] = json!([]);
             crate::panel_rest::presence::note_listener_online(result["online"] == true);
             let again = {
                 let mut c = cache();
@@ -277,11 +287,7 @@ async fn get_listener_status(api: Arc<Api>, args: Map<String, Value>) -> Result<
     if crate::store::pyjson::truthy(args.get("refresh").unwrap_or(&Value::Null)) {
         refresh(Arc::clone(&api), crate::mcp::nested::EPIC_MCP_DEFAULT_URL);
     }
-    let mut status = last_status().unwrap_or_else(placeholder);
-    if status.get("plugin_connections").is_none() {
-        status["plugin_connections"] = json!([]);
-    }
-    Ok(status)
+    Ok(with_plugin_rows(last_status().unwrap_or_else(placeholder)))
 }
 
 pub fn methods() -> Vec<(&'static str, Method)> {
@@ -291,6 +297,16 @@ pub fn methods() -> Vec<(&'static str, Method)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_names_the_apps_version_and_empty_plugin_rows() {
+        let status = with_plugin_rows(json!({"version": crate::api::site::app_version(), "plugin_connections": [1]}));
+        assert_eq!((&status["plugin_connections"], &status["plugin_people"]), (&json!([1]), &json!([])));
+        assert_ne!(crate::api::site::app_version(), env!("CARGO_PKG_VERSION"));
+        if std::env::var("UEFN_DUCKY_APP_VERSION").is_err() {
+            assert_eq!(version(), crate::api::site::app_version());
+        }
+    }
 
     #[test]
     fn uptime_reads_like_python() {
