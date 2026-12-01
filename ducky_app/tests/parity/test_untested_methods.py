@@ -19,12 +19,14 @@ from __future__ import annotations
 import base64
 import sys
 import threading
+from pathlib import Path
 from typing import Any, Callable
 
 import pytest
 
 from .parity_harness import plain
 
+APP = Path(__file__).resolve().parents[2]
 _GONE = "no-such-chat"
 _PLUGIN = "no-such-plugin"
 
@@ -169,35 +171,31 @@ WINDOW_ONLY: list[tuple[str, tuple]] = [
     ("voice_win_stt_cancel", ("no-such-session",)),
 ]
 
-_NO_HOST = (
-    "R5: nothing calls plugins::start, so every plugin-host method answers "
-    "'the plugin host is not running' (plugins/panel_methods.rs forward)"
+_DISABLED = (
+    "R5 plugins/host_llm.rs: Python's llm_start refuses an unknown or disabled plugin at once "
+    "(\"Plugin '<id>' disabled\"); Rust starts a job and fails later on the model"
 )
-_HOST_FORWARDED = {
-    "duckyos_store_download", "reload_uefn_plugin", "plugin_data_copy_to_space", "plugin_data_open_web",
-    "plugin_team_overview", "space_reset_settle", "plugin_scope_status", "plugin_scope_choices",
-    "plugin_scope_sync", "plugin_scope_activity", "plugin_scope_lock", "plugin_scope_unlock",
-    "plugin_scope_break", "plugin_scope_ask", "plugin_scope_resolve", "plugin_scope_restore",
-    "plugin_scope_history", "plugin_scope_mode", "plugin_scope_push", "plugin_scope_pull",
-    "plugin_scope_save_unsent",
-}
 KNOWN_GAPS: dict[str, str] = {
-    **dict.fromkeys(_HOST_FORWARDED, _NO_HOST),
-    "plugin_call": _NO_HOST + "; Python refuses a disabled plugin before any host",
-    "plugin_llm_complete": _NO_HOST + "; Python refuses a disabled plugin first (llm_start)",
-    "plugin_llm_start": (
-        "R5: Python's llm_start refuses a disabled plugin at once; Rust's host_llm::llm_request "
-        "starts a job (and with no user answers 'user required' before the plugin check)"
-    ),
+    "plugin_llm_complete": _DISABLED,
+    "plugin_llm_start": _DISABLED,
     "get_listener_status": (
-        "R3-S: bridge/status.rs answers version '0.1.0' (the crate's, not the app's __version__) "
+        "R3-S bridge/status.rs: answers version '0.1.0' (the crate's, not the app's __version__) "
         "and leaves out Python's plugin_people"
     ),
     "copy_support_dump": (
         "app_services/support_dump.rs key_line: Python lists the plugins' llm_providers "
-        "('(none)' with none); Rust asks get_key_status, which fails here: '(unavailable)'"
+        "('(none)' with none); Rust asks get_key_status, which answers an error here: '(unavailable)'"
     ),
 }
+
+
+@pytest.fixture
+def rust_host(monkeypatch, request):
+    """``rust_store`` whose plugin-host forwards reach a real host (this Python running
+    ``ducky_app``), as ``test_port_models_keys`` does."""
+    monkeypatch.setenv("DUCKY_PLUGIN_PYTHON", sys.executable)
+    monkeypatch.setenv("DUCKY_APP_DIR", str(APP))
+    return request.getfixturevalue("rust_store")
 
 
 @pytest.fixture
@@ -231,11 +229,11 @@ def _params() -> list[Any]:
 
 
 @pytest.mark.parametrize(("method", "args", "guard", "ignore"), _params())
-def test_answers_alike(fake, windowless_python, rust_store, method, args, guard, ignore) -> None:
-    if guard is not None and (reason := guard(rust_store)):
+def test_answers_alike(fake, windowless_python, rust_host, method, args, guard, ignore) -> None:
+    if guard is not None and (reason := guard(rust_host)):
         pytest.skip(reason)
     theirs = _answer(windowless_python.call, method, args, ignore)
-    ours = _answer(rust_store.call, method, args, ignore)
+    ours = _answer(rust_host.call, method, args, ignore)
     assert ours == theirs, f"{method}{args}: rust {ours} != python {theirs}"
 
 
