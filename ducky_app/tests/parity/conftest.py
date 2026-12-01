@@ -12,6 +12,10 @@ import pytest
 
 from .parity_harness import PythonBackend, RustBackend, backend_exe, check_same
 
+# Every backend these tests start leaves the app's `rust_mcp.json` alone (and its `/mcp`
+# tokenless); the MCP tests publish by route, in their own data folder.
+os.environ.setdefault("DUCKY_MCP_PUBLISH", "off")
+
 
 @pytest.fixture(autouse=True)
 def _no_running_app(monkeypatch):

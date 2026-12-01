@@ -63,7 +63,7 @@ pub mod workflows;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -324,6 +324,8 @@ async fn health() -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
         "slow_calls": guard::SLOW_CALLS.load(Ordering::Relaxed),
+        "scheduler": SCHEDULER.load(Ordering::Relaxed),
+        "mcp": MCP.load(Ordering::Relaxed),
     }))
 }
 
@@ -344,6 +346,27 @@ pub fn hello_line(port: u16) -> String {
 /// `scheduler.py::python_schedules` is Python's half (only `python`).
 fn rust_schedules(named: Option<&str>) -> bool {
     matches!(named.map(str::trim).unwrap_or_default(), "" | "rust")
+}
+
+/// What startup started, for `/__rs/health`: the workflow scheduler, and the agents' `/mcp`.
+static SCHEDULER: AtomicBool = AtomicBool::new(false);
+static MCP: AtomicBool = AtomicBool::new(false);
+
+/// Agents' `Ducky-Backend mcp` relays to this process's `/mcp` once it is published. Not with
+/// `DUCKY_MCP_PUBLISH=off` or under the parity tests' own data folder: they call `/mcp`
+/// without the token publishing sets (they publish by route), and never touch the app's file.
+fn publishes_mcp(named: Option<&str>, isolated: bool) -> bool {
+    !isolated && named.map(str::trim) != Some("off")
+}
+
+async fn publish_mcp(origin: &str) {
+    if !publishes_mcp(std::env::var("DUCKY_MCP_PUBLISH").ok().as_deref(), std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some()) {
+        return;
+    }
+    match mcp::server::start(origin).await {
+        Ok(()) => MCP.store(true, Ordering::Relaxed),
+        Err(why) => eprintln!("agents' MCP not published: {why}"),
+    }
 }
 
 /// Serve until `stop` resolves; requests in flight finish first.
@@ -373,7 +396,9 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     // Python's only with `DUCKY_WORKFLOW_SCHEDULER=python` (`off`: neither, as in the parity tests).
     if rust_schedules(std::env::var("DUCKY_WORKFLOW_SCHEDULER").ok().as_deref()) {
         workflows::scheduler::start_scheduler(Arc::clone(&api));
+        SCHEDULER.store(true, Ordering::Relaxed);
     }
+    publish_mcp(&format!("http://127.0.0.1:{}", listener.local_addr()?.port())).await;
     // Each gates itself: the data-key fetch and one sealing pass (presence when named),
     // and the AppData sweep once the launcher names Rust's.
     api::account::settle_at_start(Arc::clone(&api));
@@ -495,6 +520,13 @@ mod tests {
     fn rust_schedules_by_default_and_steps_aside_for_python_or_off() {
         for (named, rust) in [(None, true), (Some(""), true), (Some("rust"), true), (Some("python"), false), (Some("off"), false)] {
             assert_eq!(rust_schedules(named), rust, "{named:?}");
+        }
+    }
+
+    #[test]
+    fn mcp_is_published_unless_off_or_in_the_parity_tests_folder() {
+        for (named, isolated, publish) in [(None, false, true), (Some(""), false, true), (Some("off"), false, false), (None, true, false)] {
+            assert_eq!(publishes_mcp(named, isolated), publish, "{named:?} {isolated}");
         }
     }
 

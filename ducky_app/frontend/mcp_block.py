@@ -162,8 +162,28 @@ def resolve_bridge_args(settings: PanelSettings) -> list[str]:
     return [str(entry), "bridge"] + port_args
 
 
+def _python_runs_agents(settings: PanelSettings) -> bool:
+    """The escape hatch back to Python (``DUCKY_AGENT_RUNNER=python`` or the ``agent_runner``
+    setting): its agents keep the Python bridge as their tool server too."""
+    named = os.environ.get("DUCKY_AGENT_RUNNER", "") or str(getattr(settings, "agent_runner", "") or "")
+    return named.strip().lower() == "python"
+
+
+def rust_mcp_command(settings: PanelSettings) -> str | None:
+    """``Ducky-Backend`` (it serves ``mcp`` on stdio), where this install has it and Rust
+    runs the agents; else None and the bridge stays."""
+    if _python_runs_agents(settings):
+        return None
+    from backend.store.db import rust_migrator
+
+    exe = rust_migrator()
+    return str(exe) if exe is not None else None
+
+
 def build_uefn_server_block(settings: PanelSettings, own_run: bool = False) -> dict:
-    """Return dict suitable for mcpServers['uefn'] (stdio). ``own_run``: see resolve_bridge_command."""
+    """Return dict suitable for mcpServers['uefn'] (stdio). ``own_run``: see resolve_bridge_command.
+    An own run's tool server is ``Ducky-Backend mcp`` where this install has it.
+    ponytail: IDE configs (not own runs) keep the bridge until `mcp/ide.rs` writes the same."""
     env = _base_os_env()
     env["UEFN_DUCKY_PORT"] = str(UEFN_LISTENER_PORT)
     for key in ("UEFN_VSCODE_WORKSPACE_FOLDERS", "UEFN_DUCKY_PROJECT_ROOT"):
@@ -173,6 +193,9 @@ def build_uefn_server_block(settings: PanelSettings, own_run: bool = False) -> d
     root = (getattr(settings, "uefn_project_root", "") or "").strip()
     if root and not env.get("UEFN_DUCKY_PROJECT_ROOT"):
         env["UEFN_DUCKY_PROJECT_ROOT"] = root
+    rust = rust_mcp_command(settings) if own_run else None
+    if rust is not None:
+        return {"type": "stdio", "command": rust, "args": ["mcp"], "env": env}
     return {
         "type": "stdio",
         "command": resolve_bridge_command(own_run),

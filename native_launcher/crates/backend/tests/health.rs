@@ -18,7 +18,13 @@ fn get(origin: &str, path: &str) -> String {
 
 #[test]
 fn the_supervisor_starts_it_health_answers_and_closing_stdin_ends_it() {
-    let cfg = Config::helper(env!("CARGO_BIN_EXE_Ducky-Backend"), Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let mut cfg = Config::helper(env!("CARGO_BIN_EXE_Ducky-Backend"), tmp);
+    // Startup publishes `/mcp` in the data folder: this run's own, never the real app's.
+    for name in ["LOCALAPPDATA", "XDG_DATA_HOME", "HOME"] {
+        cfg.env.push((name.into(), tmp.display().to_string()));
+    }
+    cfg.env.push(("DUCKY_WORKFLOW_SCHEDULER".into(), "off".into()));
     let mut sup = Supervisor::start(cfg).unwrap();
     let hello = sup.hello().unwrap().clone();
     assert!(hello.protocol_ok() && hello.port != 0, "{hello:?}");
