@@ -268,7 +268,7 @@ pub(super) async fn save_agent_settings(api: Arc<Api>, args: Fields) -> Result<V
     }
 
     let changed: Fields = out.into_iter().filter(|(key, value)| s.get(key) != value).collect();
-    let root = changed.get("uefn_project_root").map_or_else(|| text(s.get("uefn_project_root")), |v| text(v));
+    let root = changed.get("uefn_project_root").map_or_else(|| text(s.get("uefn_project_root")), text);
     if !changed.is_empty() {
         api.repos.settings().await.map_err(|e| e.0)?.save_fields(changed, Fields::new(), None).await.map_err(|e| e.0)?;
     }
