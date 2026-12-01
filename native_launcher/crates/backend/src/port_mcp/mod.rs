@@ -22,14 +22,15 @@ use crate::store::pyjson::{pystr, truthy};
 
 type Fields = Map<String, Value>;
 
-/// This area's methods, by their names in `api_contract.json` (any signed-in caller).
+/// This area's methods, by their names in `api_contract.json` (any signed-in caller, but
+/// the MCP config file only from Ducky's own window, as Python's `REMOTE_DENY`).
 pub fn methods() -> HashMap<&'static str, Method> {
     macro_rules! table {
         ($($name:ident,)*) => {
             HashMap::from([$((stringify!($name), Method { run: |api, args| Box::pin($name(api, args)), reach: Reach::Anyone }),)*])
         };
     }
-    table! {
+    let mut all = table! {
         list_mcp_servers,
         list_mcp_plugins,
         get_chat_mcp_plugins,
@@ -51,7 +52,13 @@ pub fn methods() -> HashMap<&'static str, Method> {
         get_uefn_plugin_allowed_models,
         get_mcp_config,
         set_mcp_config,
+    };
+    for name in ["get_mcp_config", "set_mcp_config"] {
+        if let Some(method) = all.get_mut(name) {
+            method.reach = Reach::Window;
+        }
     }
+    all
 }
 
 // ---- arguments and stores -------------------------------------------------------------
