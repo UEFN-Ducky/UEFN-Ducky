@@ -182,8 +182,7 @@ def rust_mcp_command(settings: PanelSettings) -> str | None:
 
 def build_uefn_server_block(settings: PanelSettings, own_run: bool = False) -> dict:
     """Return dict suitable for mcpServers['uefn'] (stdio). ``own_run``: see resolve_bridge_command.
-    An own run's tool server is ``Ducky-Backend mcp`` where this install has it.
-    ponytail: IDE configs (not own runs) keep the bridge until `mcp/ide.rs` writes the same."""
+    The tool server is ``Ducky-Backend mcp`` where this install has it, as `mcp/ide.rs` writes."""
     env = _base_os_env()
     env["UEFN_DUCKY_PORT"] = str(UEFN_LISTENER_PORT)
     for key in ("UEFN_VSCODE_WORKSPACE_FOLDERS", "UEFN_DUCKY_PROJECT_ROOT"):
@@ -193,7 +192,7 @@ def build_uefn_server_block(settings: PanelSettings, own_run: bool = False) -> d
     root = (getattr(settings, "uefn_project_root", "") or "").strip()
     if root and not env.get("UEFN_DUCKY_PROJECT_ROOT"):
         env["UEFN_DUCKY_PROJECT_ROOT"] = root
-    rust = rust_mcp_command(settings) if own_run else None
+    rust = rust_mcp_command(settings)
     if rust is not None:
         return {"type": "stdio", "command": rust, "args": ["mcp"], "env": env}
     return {
