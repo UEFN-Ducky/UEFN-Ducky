@@ -12,6 +12,7 @@ mod panels;
 mod projects;
 mod remote;
 pub mod rtc;
+mod shell;
 mod tasks;
 mod tester;
 mod uefn;
@@ -87,6 +88,19 @@ pub fn methods() -> HashMap<&'static str, Method> {
         projects::delete_recent_project => "delete_recent_project",
         memory::set_memory_settings => "set_memory_settings",
         crate::api::chats::move_chats_to_project => "move_chats_to_project",
+        shell::open_appdata => "open_appdata",
+        shell::open_custom_duckies_folder => "open_custom_duckies_folder",
+        shell::open_skill_pack_folder => "open_skill_pack_folder",
+        shell::open_uefn_plugins_folder => "open_uefn_plugins_folder",
+        shell::open_mcp_plugins_folder => "open_mcp_plugins_folder",
+        shell::open_project_path_in_explorer => "open_project_path_in_explorer",
+        shell::open_download_page => "open_download_page",
+        shell::voice_open_windows_settings => "voice_open_windows_settings",
+        shell::open_asset_in_uefn => "open_asset_in_uefn",
+        shell::get_project_info => "get_project_info",
+        shell::set_import_drop_target => "set_import_drop_target",
+        shell::read_import_drop_target => "read_import_drop_target",
+        shell::starter_llm_onboard_pending => "starter_llm_onboard_pending",
     }
 }
 

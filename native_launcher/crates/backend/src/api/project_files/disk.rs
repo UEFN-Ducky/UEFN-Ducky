@@ -394,7 +394,7 @@ impl Project {
     }
 
     /// `_resolve_file_path`: any tree path on disk.
-    fn resolve_file_path(&self, path: &str) -> Result<PathBuf, String> {
+    pub(super) fn resolve_file_path(&self, path: &str) -> Result<PathBuf, String> {
         let rel = clean(path);
         let rel = rel.trim_matches('/');
         if rel.is_empty() || rel.eq_ignore_ascii_case(ROOTS) {

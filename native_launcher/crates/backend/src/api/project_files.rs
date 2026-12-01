@@ -58,6 +58,11 @@ async fn on_disk<T: Send + 'static>(api: &Api, work: impl FnOnce(&Project) -> T 
     tokio::task::spawn_blocking(run).await.map_err(|stopped| stopped.to_string())
 }
 
+/// `resolve_project_file_path`: a tree path (`Content/…`, `ws:`, `abs:`) on disk.
+pub(crate) async fn resolve_file_path(api: &Api, path: String) -> Result<std::path::PathBuf, String> {
+    on_disk(api, move |project| project.resolve_file_path(&path)).await?
+}
+
 /// The folders a team member's full-path lane may be in (`lanes.project_roots`).
 pub async fn lane_roots(api: &Api) -> Result<Vec<String>, String> {
     on_disk(api, |project| project.lane_roots()).await
