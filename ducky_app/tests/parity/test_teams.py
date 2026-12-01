@@ -6,9 +6,10 @@ with no model of its own."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
-import uuid
 from typing import Any
 
 import pytest
@@ -20,6 +21,11 @@ from .parity_harness import check_same, plain
 _LIST = "_no_project"
 _RID = re.compile(r'"[0-9a-f]{12}"')
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _tag() -> str:
+    """Ids for this test alone, the same each run: Python's recorded answers name them."""
+    return hashlib.sha1(os.environ.get("PYTEST_CURRENT_TEST", "").encode()).hexdigest()[:6]
 
 
 def _chat(conv_id: str, **fields: Any) -> dict:
@@ -55,7 +61,7 @@ def team(rust_store, python, account, monkeypatch, tmp_path):
     monkeypatch.setattr(broker, "_show_in_group_chat", lambda *a: None)
 
     store._repo()
-    return _seed(uuid.uuid4().hex[:6])
+    return _seed(_tag())
 
 
 def _seed(tag: str, *, folder: bool = False, leader: bool = True) -> dict:
@@ -199,7 +205,7 @@ def _each(python, rust_store, run) -> None:
     """``run(backend, ids)`` on a fresh team per backend; their answers match."""
     seen = {}
     for backend in (python, rust_store):
-        tag = f"{uuid.uuid4().hex[:6]}{backend.name}"
+        tag = f"{_tag()}{backend.name}"
         seen[backend.name] = [_same_shape(a, tag) for a in run(backend, tag)]
     assert seen["rust"] == seen["python"]
 

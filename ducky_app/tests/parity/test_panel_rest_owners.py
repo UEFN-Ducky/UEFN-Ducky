@@ -28,7 +28,6 @@ STEPS = {
 OWNERS = {
     "voice.panel_mixin": "R6.4",
     "panel_api": "R2.8",
-    "panel_api_agents": "R5.5",
     "panel_api_automations": "R6.1",
     "panel_api_plan_progress": "R5.4",
     "panel_api_project": "R2.4",

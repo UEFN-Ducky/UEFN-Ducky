@@ -74,7 +74,6 @@ _JS_API: dict[str, str] = {
         report_ui_perf restart_listener set_visible_chats set_visible_terminals ui_rpc_ack
         ui_rpc_active ui_rpc_claim ui_rpc_pending_questions ui_rpc_respond
     """,
-    "PanelApiAgentsMixin": "agent_broker_call agent_send",
     "PanelApiWindowMixin": """
         adopt_tab_into_this_focus_window appdata_children appdata_clear appdata_clear_caches
         appdata_delete appdata_delete_project appdata_open appdata_overview appdata_projects

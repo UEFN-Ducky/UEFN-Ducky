@@ -1,6 +1,7 @@
 ﻿"""The window broker is mandatory for calls from external tool processes."""
 import io
 import json
+from dataclasses import asdict, is_dataclass
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,21 +9,32 @@ import pytest
 
 from backend.agent import a2a_broker, a2a_client
 from frontend.ui_web.agent_turns.testing import patch_turns
-from frontend.ui_web.panel_api import PanelApi
+
+
+def broker_call(operation, args=None, kwargs=None):
+    """The window's agent_broker_call (Rust serves it): one a2a_broker operation."""
+    try:
+        value = getattr(a2a_broker, operation)(*(args or []), **(kwargs or {}))
+        if is_dataclass(value):
+            value = asdict(value)
+        elif isinstance(value, list):
+            value = [asdict(item) if is_dataclass(item) else item for item in value]
+        return {'ok': True, 'value': value}
+    except (ValueError, TypeError) as exc:
+        return {'ok': False, 'error': str(exc)}
 
 
 @pytest.fixture
 def window(monkeypatch):
     patch_turns(monkeypatch, 'get_panel_push', lambda: None)
     calls = []
-    api = PanelApi()
     def urlopen(request, timeout):
         assert request.full_url.endswith('/__panel_api/agent_broker_call')
         args = json.loads(request.data)['args']
         calls.append(args)
-        return io.BytesIO(json.dumps({'ok': True, 'result': api.agent_broker_call(**args)}).encode())
+        return io.BytesIO(json.dumps({'ok': True, 'result': broker_call(**args)}).encode())
     monkeypatch.setattr('urllib.request.urlopen', urlopen)
-    return SimpleNamespace(calls=calls, api=api)
+    return SimpleNamespace(calls=calls)
 
 
 @pytest.mark.parametrize('name,args,kwargs,result', [
@@ -69,9 +81,6 @@ def test_remote_validation_error_is_returned(window, monkeypatch):
     with pytest.raises(RuntimeError, match='response_id is not open'):
         a2a_client.send(body='hello')
 
-
-def test_rpc_rejects_private_broker_methods(window):
-    assert window.api.agent_broker_call('_kick_delivery', args=['x'])['ok'] is False
 
 @pytest.mark.parametrize('started', ['queued', 'run1', ''])
 def test_direct_chat_message_acknowledges_only_when_accepted(monkeypatch, started):

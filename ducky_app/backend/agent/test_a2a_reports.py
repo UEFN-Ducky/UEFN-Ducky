@@ -119,9 +119,8 @@ def test_ack_after_timer_queued_drops_stale_redelivery(reports):
 
 @pytest.mark.parametrize('reply', [False, True])
 def test_two_tool_server_messages_both_start_window_turns(reports, tmp_path, reply):
-    from frontend.ui_web.panel_api_agents import PanelApiAgentsMixin
+    from backend.tools.panel.test_agent_forwarding import broker_call
     f, b = reports, reports.mod
-    api = PanelApiAgentsMixin()
     ids = [b.open_thread('coord', 'member', response_id=f'report{i}') for i in range(2)] if reply else ['', '']
     # open_thread coalesces a pair; close/reopen is done by the test server after each turn.
     if reply:
@@ -138,7 +137,7 @@ def test_two_tool_server_messages_both_start_window_turns(reports, tmp_path, rep
                     b.open_thread('coord', 'member', response_id='report1')
                 result = {'ok': True}
             else:
-                result = {'ok': True, 'result': api.agent_broker_call(**payload['args'])}
+                result = {'ok': True, 'result': broker_call(**payload['args'])}
             data = json.dumps(result).encode()
             self.send_response(200)
             self.send_header('Content-Length', str(len(data)))
