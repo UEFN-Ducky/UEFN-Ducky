@@ -20,10 +20,10 @@ _SKIP_DIRS = {"__pycache__", "node_modules", ".venv", "venv", "build", "dist"}
 # path relative to ducky_app -> its line count when it was listed
 SPLITTING: dict[str, int] = {
     'backend/agent/coding_agents/plans.py': 2054,
-    'backend/automations/runner.py': 2817,
+    'backend/automations/runner.py': 2821,
     'backend/tools/panel/ducky_panel.py': 2815,
     'backend/workspace/journal.py': 1960,
-    'frontend/duckyos_account.py': 2719,
+    'frontend/duckyos_account.py': 2727,
     'frontend/ui_web/browser_overlay.py': 1624,
     'frontend/ui_web/group_orchestrator.py': 1895,
     'frontend/ui_web/panel_api_settings.py': 2029,

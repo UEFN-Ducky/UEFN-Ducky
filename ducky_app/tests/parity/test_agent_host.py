@@ -171,7 +171,8 @@ def test_play_nodes_offline_match(rust_store) -> None:
 
     if not _offline():
         pytest.skip("UEFN is open on this PC: the play nodes would act on the person's session")
-    step = lambda ntype, config=None: _method(rust_store, "workflow_uefn_step", {"type": ntype, "config": config or {}, "payload": {}})
+    def step(ntype: str, config: dict | None = None) -> dict:
+        return _method(rust_store, "workflow_uefn_step", {"type": ntype, "config": config or {}, "payload": {}})
     assert step("uefn.check") == {"answer": play.check_uefn({})}
     assert step("uefn.check", {"project": str(Path.home() / "Nope")}) == {"answer": play.check_uefn({"project": str(Path.home() / "Nope")})}
     assert step("uefn.game.start", {"wait_player": 5}) == {"answer": play.start_game({"wait_player": 5})}

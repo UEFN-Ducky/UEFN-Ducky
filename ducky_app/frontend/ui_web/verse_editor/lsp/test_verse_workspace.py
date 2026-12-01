@@ -283,9 +283,9 @@ def test_every_panel_object_shares_one_verse_lsp_registry(monkeypatch):
     monkeypatch.setattr(panel_api.PanelApi, "_start_plugins_load_async", lambda self: None)
     monkeypatch.setattr("frontend.ui_web.project_files.invalidate_workspace_folders_cache", lambda: None)
 
-    panel_api.PanelApi().start_verse_lsp("C:/Island", "w1")
+    panel_api.PanelApi()._verse_editor.start_lsp("C:/Island", "w1")
     for _ in range(10):
-        assert panel_api.PanelApi().get_verse_lsp_status("w1")["running"] is True
+        assert panel_api.PanelApi()._verse_editor.get_lsp_status("w1")["running"] is True
     verse_api.refresh_editor_lsp_after_build()
     assert stopped == ["C:/Island"]
 

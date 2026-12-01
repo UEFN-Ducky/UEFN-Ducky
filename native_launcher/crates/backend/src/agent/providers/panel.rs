@@ -31,7 +31,7 @@ fn accounts(api: &Api) -> Accounts {
     Accounts::new(api.repos.data_dir())
 }
 
-/// `_accounts_call`: the provider named, then `work`; `changed` tells the windows.
+/// `accounts_call`: the provider named, then `work`; `changed` tells the windows.
 async fn call<F, Fut>(api: &Api, args: &Fields, changed: bool, work: F) -> Result<Value, String>
 where
     F: FnOnce(String) -> Fut,

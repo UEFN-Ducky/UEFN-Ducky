@@ -11,7 +11,7 @@ from unittest.mock import patch
 from backend.agent.model_fetch import ModelInfo
 from backend.uefn_plugins.plugin_host.testing import host_patched
 from frontend.ui_web import call_pools, gateway_accounts_changed, panel_api as pa
-from frontend.ui_web.panel_api_settings import _accounts_call
+from frontend.ui_web.panel_api_settings import accounts_call
 
 
 def _warm(*, registration: dict, credential: str = "", fetched=None) -> list[str]:
@@ -64,7 +64,7 @@ def test_a_change_to_accounts_refreshes_the_lists_and_tells_every_window(monkeyp
     monkeypatch.setattr(pa, "kick_model_refresh", lambda: kicks.append("models"))
     monkeypatch.setattr("backend.agent.coding_agents.base.kick_detect_refresh", lambda: kicks.append("logins"))
     api = _Api()
-    assert _accounts_call(lambda p: None, "Anthropic", api) == {"ok": True}
+    assert accounts_call(lambda p: None, "Anthropic", api) == {"ok": True}
     assert sorted(kicks) == ["logins", "models"]
     assert api.pushed == [{"type": "gateway_accounts_changed", "provider": "anthropic"}]
 
@@ -73,12 +73,12 @@ def test_a_read_or_a_refused_change_refreshes_nothing(monkeypatch) -> None:
     kicks: list[str] = []
     monkeypatch.setattr(pa, "kick_model_refresh", lambda: kicks.append("models"))
     api = _Api()
-    assert _accounts_call(lambda p: {"accounts": []}, "anthropic") == {"ok": True, "accounts": []}  # a read
+    assert accounts_call(lambda p: {"accounts": []}, "anthropic") == {"ok": True, "accounts": []}  # a read
 
     def refuse(provider: str) -> None:
         raise ValueError("no such account")
 
-    assert _accounts_call(refuse, "anthropic", api) == {"ok": False, "error": "no such account"}
+    assert accounts_call(refuse, "anthropic", api) == {"ok": False, "error": "no such account"}
     assert gateway_accounts_changed.accounts_changed(api, {"ok": False, "error": "x"}, "anthropic")["ok"] is False
     assert kicks == [] and api.pushed == []
 

@@ -90,7 +90,7 @@ def test_prompt_extras_are_the_plugins_rows_manifests_and_slim_flag(monkeypatch)
     from backend.uefn_plugins.plugin_host import gateways, tool_registry
 
     monkeypatch.setattr(tool_registry, "uefn_agent_tool_rows", lambda: [{"id": "blender", "tool_names": ["blender_x"]}])
-    monkeypatch.setattr(mcp_plugins, "_enabled_manifests", lambda: [{"id": "unity", "tool_prefix": "unity"}])
+    monkeypatch.setattr(mcp_plugins, "enabled_manifests", lambda: [{"id": "unity", "tool_prefix": "unity"}])
     monkeypatch.setattr(gateways, "get_llm_provider_registration",
                         lambda name: {"slim_prompt": True, "cache_mode": "local", "factory": object()} if name == "ducky" else None)
     ask = sidecar.handlers(set(), set())["prompt_extras"]

@@ -12,7 +12,7 @@ from frontend.ui_web.gateway_accounts_changed import accounts_changed as _accoun
 _log = logging.getLogger(__name__)
 
 
-def _accounts_call(fn: Callable[[str], Any], provider: str, changed: Any = None) -> dict[str, Any]:
+def accounts_call(fn: Callable[[str], Any], provider: str, changed: Any = None) -> dict[str, Any]:
     """One accounts RPC: ``{ok: True, **result}`` or ``{ok: False, error}``. ``changed`` (the API): it changed accounts."""
     p = str(provider or "").strip().lower()
     if not p:
@@ -1031,48 +1031,48 @@ class PanelApiSettingsMixin:
             return {"accounts": listed, "auto_switch": accounts.auto_switch_enabled(p),
                     "default": next((a["id"] for a in listed if a["active"]), "")}
 
-        return _accounts_call(rows, provider)
+        return accounts_call(rows, provider)
 
     def gateway_account_usage(self, provider: str, account_id: str, refresh: bool = False) -> dict[str, Any]:
         """``{ok, windows, notice?}``: how much one account has left. Never raises."""
         from backend.agent.model_fetch import fetch_account_usage
 
         try:
-            return _accounts_call(lambda p: fetch_account_usage(p, str(account_id or ""), force=bool(refresh)), provider)
+            return accounts_call(lambda p: fetch_account_usage(p, str(account_id or ""), force=bool(refresh)), provider)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
     def add_gateway_account(self, provider: str, label: str = "", kind: str = "key") -> dict[str, Any]:
         from backend.agent import accounts
 
-        return _accounts_call(lambda p: {"id": accounts.add_account(p, label, kind)}, provider, self)
+        return accounts_call(lambda p: {"id": accounts.add_account(p, label, kind)}, provider, self)
 
     def rename_gateway_account(self, provider: str, account: str, label: str) -> dict[str, Any]:
         from backend.agent import accounts
 
-        return _accounts_call(lambda p: accounts.rename_account(p, account, label), provider, self)
+        return accounts_call(lambda p: accounts.rename_account(p, account, label), provider, self)
 
     def remove_gateway_account(self, provider: str, account: str) -> dict[str, Any]:
         from backend.agent import accounts
 
-        return _accounts_call(lambda p: accounts.remove_account(p, account), provider, self)
+        return accounts_call(lambda p: accounts.remove_account(p, account), provider, self)
 
     def reorder_gateway_accounts(self, provider: str, ids: list[str] | None = None) -> dict[str, Any]:
         from backend.agent import accounts
 
-        return _accounts_call(lambda p: accounts.reorder_accounts(p, [str(i) for i in ids or ()]), provider, self)
+        return accounts_call(lambda p: accounts.reorder_accounts(p, [str(i) for i in ids or ()]), provider, self)
 
     def set_gateway_account(self, provider: str, account: str) -> dict[str, Any]:
         """The model picker's account switch: later turns run as this account."""
         from backend.agent import accounts
 
-        return _accounts_call(lambda p: accounts.set_active_account(p, account), provider, self)
+        return accounts_call(lambda p: accounts.set_active_account(p, account), provider, self)
 
     def set_chat_account(self, conv_id: str, provider: str, account_id: str = "") -> dict[str, Any]:
         """The model picker in a chat: this chat runs as ``account_id`` ("" = the default)."""
         from backend.agent import accounts
 
-        return _accounts_call(lambda p: accounts.set_chat_account(p, str(conv_id or ""), str(account_id or "")), provider)
+        return accounts_call(lambda p: accounts.set_chat_account(p, str(conv_id or ""), str(account_id or "")), provider)
 
     def get_chat_account(self, conv_id: str, provider: str) -> dict[str, Any]:
         """``{account, label, follows_default}``: the account this chat runs as."""
@@ -1084,18 +1084,18 @@ class PanelApiSettingsMixin:
             label = next((a["label"] for a in accounts.list_accounts(p) if a["id"] == account), "No account")
             return {"account": account, "label": label, "follows_default": mine is None}
 
-        return _accounts_call(get, provider)
+        return accounts_call(get, provider)
 
     def set_gateway_account_key(self, provider: str, account: str, key: str = "", base_url: str | None = None) -> dict[str, Any]:
         """``key`` "" keeps the saved key; ``base_url`` None keeps the saved URL, "" clears it."""
         from backend.agent import accounts
 
-        return _accounts_call(lambda p: accounts.save_key_account(p, account, str(key or ""), base_url), provider, self)
+        return accounts_call(lambda p: accounts.save_key_account(p, account, str(key or ""), base_url), provider, self)
 
     def set_gateway_auto_switch(self, provider: str, on: bool = True) -> dict[str, Any]:
         from backend.agent import accounts
 
-        return _accounts_call(lambda p: accounts.set_auto_switch(p, bool(on)), provider)
+        return accounts_call(lambda p: accounts.set_auto_switch(p, bool(on)), provider)
 
     def login_gateway_account(self, provider: str, account: str, conv_id: str = "") -> dict[str, Any]:
         """Open a listed terminal tab running the gateway's ``account_login`` command."""
@@ -1118,17 +1118,17 @@ class PanelApiSettingsMixin:
             return {"session_id": str(spawn.get("session_id") or spawn.get("id") or ""),
                     **({"ok": False, "error": spawn.get("error") or "terminal failed"} if not spawn.get("ok") else {})}
 
-        return _accounts_call(login, provider)
+        return accounts_call(login, provider)
 
     def logout_gateway_account(self, provider: str, account: str) -> dict[str, Any]:
         from backend.agent import accounts
 
-        return _accounts_call(lambda p: accounts.account_logout(p, account), provider, self)
+        return accounts_call(lambda p: accounts.account_logout(p, account), provider, self)
 
     def gateway_account_status(self, provider: str, account: str) -> dict[str, Any]:
         from backend.agent import accounts
 
-        return _accounts_call(lambda p: {"status": accounts.account_status(p, account)}, provider)
+        return accounts_call(lambda p: {"status": accounts.account_status(p, account)}, provider)
 
     def list_tasks(self) -> dict[str, Any]:
         from backend.agent.coding_agents.epic import list_tasks

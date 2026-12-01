@@ -15,7 +15,7 @@ from backend.mcp_plugins.store import (
 )
 
 
-def _enabled_manifests() -> list[dict[str, Any]]:
+def enabled_manifests() -> list[dict[str, Any]]:
     """Manifests for the current run's effective plugin set (per-chat aware)."""
     ensure_plugin_prefix_cache()
     out: list[dict[str, Any]] = []
@@ -27,7 +27,7 @@ def _enabled_manifests() -> list[dict[str, Any]]:
 
 
 def enabled_mcp_plugins_prompt_block() -> str:
-    manifests = _enabled_manifests()
+    manifests = enabled_manifests()
     if not manifests:
         return ""
     lines = [
@@ -49,7 +49,7 @@ def enabled_mcp_plugins_prompt_block() -> str:
 
 def plugin_destructive_tool_names() -> frozenset[str]:
     names: set[str] = set()
-    for manifest in _enabled_manifests():
+    for manifest in enabled_manifests():
         names.update(plugin_destructive_tools(manifest))
     return frozenset(names)
 
@@ -57,7 +57,7 @@ def plugin_destructive_tool_names() -> frozenset[str]:
 def nested_mcp_plan_tool_names() -> frozenset[str]:
     """Union of optional ``plan_tools`` from enabled nested MCP manifests."""
     names: set[str] = set()
-    for manifest in _enabled_manifests():
+    for manifest in enabled_manifests():
         names.update(plugin_plan_tools(manifest))
     return frozenset(names)
 

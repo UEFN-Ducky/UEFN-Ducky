@@ -213,9 +213,9 @@ def _prompt_extras(req: dict[str, Any]) -> dict[str, Any]:
     except Exception:  # noqa: BLE001 - a missing block never stops a turn
         pass
     try:
-        from backend.agent.toolsets.mcp_plugins import _enabled_manifests
+        from backend.agent.toolsets.mcp_plugins import enabled_manifests
 
-        out["mcp_manifests"] = json.loads(json.dumps(_enabled_manifests(), default=str))
+        out["mcp_manifests"] = json.loads(json.dumps(enabled_manifests(), default=str))
     except Exception:  # noqa: BLE001
         pass
     try:

@@ -620,8 +620,6 @@ def test_vision_attachments_from_capture_result(tmp_path):
 if __name__ == "__main__":
     test_verse_device_spawn_hint_teleporter()
     test_verse_device_spawn_hint_ignores_normal_class()
-    test_resolve_actor_path_label_alias()
-    test_filter_settings_keys()
     test_compact_keeps_keyed_inspect()
     test_compact_strips_huge_unkeyed_inspect()
     test_fortnite_directory_hint()

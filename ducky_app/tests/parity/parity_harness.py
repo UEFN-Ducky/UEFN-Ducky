@@ -223,7 +223,8 @@ class RustBackend:
     name = "rust"
 
     def __init__(self, exe: Path) -> None:
-        self.proc = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.proc = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                     encoding="utf-8", errors="replace")
         assert self.proc.stdout is not None
         self.origin = json.loads(self.proc.stdout.readline())["origin"]
 

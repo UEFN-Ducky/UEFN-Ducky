@@ -46,7 +46,7 @@ def test_tool_blocks_match(rust_store, monkeypatch) -> None:
     assert status == 200, ours
     assert ours["rows"] == [tool_index.tool_catalog_row(t) for t in _TOOLS]
     assert ours["revisions"] == [tool_index.catalog_revision(s) for s in [_TOOLS, _TOOLS[:3], []]]
-    assert ours["searches"] == [tool_index.search_tool_catalog(_TOOLS, q, offset=o, limit=l) for q, o, l in _SEARCHES]
+    assert ours["searches"] == [tool_index.search_tool_catalog(_TOOLS, q, offset=o, limit=n) for q, o, n in _SEARCHES]
     assert ours["truncs"] == [tool_index.truncate_desc(t, n) for t, n in _TRUNCS]
 
     monkeypatch.setattr(tool_index, "_plugin_owner", lambda name: _OWNERS.get(name, "ducky"))
@@ -75,7 +75,7 @@ def test_tool_blocks_match(rust_store, monkeypatch) -> None:
 
     mcp = []
     for manifests in _MCP:
-        monkeypatch.setattr(mcp_plugins, "_enabled_manifests", lambda m=manifests: m)
+        monkeypatch.setattr(mcp_plugins, "enabled_manifests", lambda m=manifests: m)
         mcp.append({
             "block": mcp_plugins.enabled_mcp_plugins_prompt_block(),
             "destructive": sorted(mcp_plugins.plugin_destructive_tool_names()),

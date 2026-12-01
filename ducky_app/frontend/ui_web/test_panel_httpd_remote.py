@@ -309,7 +309,8 @@ def test_phone_and_website_cannot_start_verse_lsp(panel_server, monkeypatch):
     calls: list[str] = []
     for name in ("get_verse_lsp_status", "start_verse_lsp", "stop_verse_lsp"):
         monkeypatch.setattr(
-            panel_api.PanelApi, name, lambda self, *a, _n=name, **k: calls.append(_n) or {"running": True}
+            panel_api.PanelApi, name, lambda self, *a, _n=name, **k: calls.append(_n) or {"running": True},
+            raising=False,  # Rust serves them now: the Python server's deny list still holds
         )
     remote = "u-abc.app.uefnducky.org"
     cookie = f"{httpd._COOKIE_NAME}={httpd.issue_remote_cookie(remote)}"

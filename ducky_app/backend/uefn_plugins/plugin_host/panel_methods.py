@@ -1244,9 +1244,9 @@ def gateway_login_statuses(provider: str, ids: list | None = None) -> dict[str, 
 def gateway_account_login(provider: str, account: str) -> dict[str, Any]:
     """The plugin's sign-in for one account: ``{ok, browser?, message?, code_modal?, argv?, env?}``."""
     from backend.agent import accounts
-    from frontend.ui_web.panel_api_settings import _accounts_call
+    from frontend.ui_web.panel_api_settings import accounts_call
 
-    return _accounts_call(lambda p: accounts.account_login(p, account), provider)
+    return accounts_call(lambda p: accounts.account_login(p, account), provider)
 
 
 def gateway_default_logout(provider: str, kind: str = "") -> dict[str, Any]:

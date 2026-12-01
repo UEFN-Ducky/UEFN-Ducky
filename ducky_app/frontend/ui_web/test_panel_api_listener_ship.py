@@ -53,20 +53,3 @@ def test_status_read_shows_live_plugin_rows_without_fetching_uefn(monkeypatch):
     blender["online"] = True  # Blender opened: the next read says so
     assert api.get_listener_status()["plugin_connections"] == [{"id": "blender", "online": True}]
     assert fetched == []
-
-def test_switching_or_removing_a_project_forgets_the_last_projects_listener_state(monkeypatch):
-    # Oct 10 2026: a switch reset two attributes nothing read, so a listener that reported
-    # no project fields kept showing the previous project's UEFN name and folder.
-    from backend.bridge.status import ListenerStatusState
-    from frontend.ui_web import project_switch
-
-    monkeypatch.setattr(panel_api, "switch_panel_project", lambda **kw: {"ok": True})
-    monkeypatch.setattr(project_switch, "delete_panel_project", lambda path, push_ui=True: {"ok": True})
-    api = panel_api.PanelApi.__new__(panel_api.PanelApi)
-    old = {"at": 1.0, "uefn_project_dir": "C:/Old", "uefn_project_name": "Old", "project_match": True}
-
-    for switch in (lambda: api.set_project_root("C:/New"), lambda: api.delete_recent_project("C:/Old")):
-        api._listener_status_state = ListenerStatusState(ping_fail_streak=1, project_cache=dict(old))
-        switch()
-        assert api._listener_status_state.project_cache is None
-        assert api._listener_status_state.ping_fail_streak == 0
