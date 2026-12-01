@@ -23,6 +23,7 @@ use std::sync::Arc;
 use axum::Router;
 use serde_json::{json, Map, Value};
 
+use crate::api::chats::{group_add_member, group_create, group_find_or_create};
 use crate::api::{Api, Method, Reach};
 use crate::files::lanes::{self, Env};
 use crate::store::pyjson::{pystr, truthy};
@@ -43,7 +44,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
     table! {
         agent_send, agent_broker_call, group_check_lane, group_get_lanes, group_members, group_stop,
         group_invite, group_seat_profile, group_set_member_lane, group_set_member_model, group_lane_authorities, post_team_message,
-        plan_launch, plan_set_planned_assignee,
+        plan_launch, plan_set_planned_assignee, group_create, group_find_or_create, group_add_member,
     }
 }
 
