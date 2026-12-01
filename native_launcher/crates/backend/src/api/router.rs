@@ -208,6 +208,23 @@ impl Api {
         Arc::new_cyclic(|me| Api { repos, shared: Arc::default(), push: Push::default(), methods, ledger: Mutex::default(), me: me.clone() })
     }
 
+    /// The methods only Ducky's own window may call, sorted (the launcher routes these here).
+    pub fn window_methods(&self) -> Vec<&'static str> {
+        let mut names: Vec<_> = self.methods.iter().filter(|(_, m)| m.reach == Reach::Window).map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// One call the launcher wrote to this process's stdin: only the launcher holds that pipe,
+    /// so this is Ducky's own window and every reach is open. Never reachable over HTTP.
+    pub async fn call_from_launcher(self: &Arc<Self>, method: &str, args: &Value) -> Result<Value, String> {
+        let found = self.methods.get(method).ok_or_else(|| "method not allowed".to_string())?;
+        let args = named(method, Some(args))?;
+        let (api, run, method) = (Arc::clone(self), found.run, method.to_string());
+        let work = async move { api.shared.call(&method, &args, || run(Arc::clone(&api), args.clone())).await };
+        finished(work).await.map(Arc::unwrap_or_clone)
+    }
+
     /// This API, for a task that outlives the call starting it.
     pub fn handle(&self) -> Option<Arc<Api>> {
         self.me.upgrade()
@@ -447,6 +464,18 @@ mod tests {
         // `**extra` takes nothing by name, and a method with only defaults needs no body.
         let (_, reply) = post(&api, "save_workflow", HeaderMap::new(), Value::Null).await;
         assert_eq!(reply["result"]["args"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn the_launchers_pipe_reaches_window_methods_that_http_refuses() {
+        let api = api();
+        assert_eq!(api.window_methods(), ["pick_project_path"]);
+        assert_eq!(post(&api, "pick_project_path", HeaderMap::new(), json!({"args": []})).await.0, 403);
+        let out = api.call_from_launcher("pick_project_path", &json!([])).await.unwrap();
+        assert_eq!(out["args"], json!({}));
+        assert!(api.call_from_launcher("pick_project_path", &json!([1])).await.unwrap_err().contains("positional"));
+        assert_eq!(api.call_from_launcher("no_such_method", &json!([])).await, Err("method not allowed".into()));
+        assert_eq!(api.call_from_launcher("rename_conversation", &json!(["c", "t"])).await, Err("boom".into()));
     }
 
     #[tokio::test]

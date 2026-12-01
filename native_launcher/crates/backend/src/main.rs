@@ -1,5 +1,6 @@
 //! `Ducky-Backend [--port N]`: bind loopback, say hello on stdout, serve until stdin closes
-//! (the launcher went away) or a `bye` line arrives.
+//! (the launcher went away) or a `bye` line arrives. A `call` line on stdin is the window's
+//! own call (`backend::serve` answers it on stdout).
 //!
 //! `Ducky-Backend migrate <ducky.db> [--to N]`: bring that database to this build's schema,
 //! print one JSON line and end.
@@ -23,21 +24,25 @@ fn port_arg() -> u16 {
     0
 }
 
-/// Resolves when the launcher says bye or its end of stdin closes.
-fn launcher_gone() -> oneshot::Receiver<()> {
+/// Resolves when the launcher says bye or its end of stdin closes; its `call` lines go to
+/// the second half.
+fn launcher_lines() -> (oneshot::Receiver<()>, backend::LauncherCalls) {
     let (tx, rx) = oneshot::channel();
+    let (calls_tx, calls) = tokio::sync::mpsc::unbounded_channel();
     // A plain thread: reading stdin blocks, and it has to outlive nothing.
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            let bye = serde_json::from_str::<serde_json::Value>(&line).is_ok_and(|v| v["t"] == "bye");
-            if bye {
-                break;
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            match msg["t"].as_str() {
+                Some("bye") => break,
+                Some("call") => drop(calls_tx.send(msg)),
+                _ => {}
             }
         }
         let _ = tx.send(());
     });
-    rx
+    (rx, calls)
 }
 
 fn main() -> ExitCode {
@@ -85,8 +90,8 @@ async fn serve() -> ExitCode {
         let _ = writeln!(out, "{}", backend::hello_line(port));
         let _ = out.flush();
     }
-    let gone = launcher_gone();
-    match backend::serve(listener, async move { drop(gone.await) }).await {
+    let (gone, calls) = launcher_lines();
+    match backend::serve(listener, async move { drop(gone.await) }, calls).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("serve: {e}");

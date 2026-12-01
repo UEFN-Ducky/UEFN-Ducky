@@ -330,8 +330,11 @@ async fn health() -> Json<Value> {
     }))
 }
 
-/// The line the supervisor waits for (`supervisor::protocol::Hello`).
+/// The line the supervisor waits for (`supervisor::protocol::Hello`). `window_methods`: the
+/// window-only methods the launcher sends here over stdin ([`answer_launcher`]).
 pub fn hello_line(port: u16) -> String {
+    let mut window: Vec<_> = methods().into_iter().filter(|(_, m)| m.reach == api::Reach::Window).map(|(name, _)| name).collect();
+    window.sort_unstable();
     json!({
         "t": "hello",
         "protocol": PROTOCOL,
@@ -339,8 +342,55 @@ pub fn hello_line(port: u16) -> String {
         "origin": format!("http://127.0.0.1:{port}"),
         "pid": std::process::id(),
         "app_version": env!("CARGO_PKG_VERSION"),
+        "window_methods": window,
     })
     .to_string()
+}
+
+/// `{"t":"call","id","name","args"}` lines the launcher wrote to stdin.
+pub type LauncherCalls = tokio::sync::mpsc::UnboundedReceiver<Value>;
+
+/// The supervisor's line cap: a longer result line would be dropped and its page call hang.
+const MAX_LINE: usize = 1024 * 1024;
+
+/// The contract's `result` line for one launcher call (an error when the answer is too big).
+fn result_line(id: &Value, out: Result<Value, String>) -> String {
+    let line = match out {
+        Ok(value) => json!({"t": "result", "id": id, "ok": true, "value": value}),
+        Err(error) => json!({"t": "result", "id": id, "ok": false, "error": error}),
+    }
+    .to_string();
+    if line.len() < MAX_LINE {
+        return line;
+    }
+    json!({"t": "result", "id": id, "ok": false, "error": format!("answer is {} bytes, over the bridge limit", line.len())}).to_string()
+}
+
+/// Answer each launcher call on its own task; results go out on stdout, one line each.
+async fn answer_launcher(api: Arc<api::Api>, mut calls: LauncherCalls, out: std::sync::mpsc::Sender<String>) {
+    while let Some(call) = calls.recv().await {
+        let (api, out) = (Arc::clone(&api), out.clone());
+        tokio::spawn(async move {
+            let name = call["name"].as_str().unwrap_or_default();
+            let answer = api.call_from_launcher(name, &call["args"]).await;
+            let _ = out.send(result_line(&call["id"], answer));
+        });
+    }
+}
+
+/// One thread writes stdout, so result lines never interleave.
+fn stdout_writer() -> std::sync::mpsc::Sender<String> {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        for line in rx {
+            let mut out = std::io::stdout().lock();
+            if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+                return;
+            }
+        }
+    });
+    tx
 }
 
 /// Rust's workflow scheduler runs when `DUCKY_WORKFLOW_SCHEDULER` is unset, empty or `rust`;
@@ -371,10 +421,11 @@ async fn publish_mcp(origin: &str) {
 }
 
 /// Serve until `stop` resolves; requests in flight finish first.
-pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send + 'static) -> io::Result<()> {
+pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send + 'static, calls: LauncherCalls) -> io::Result<()> {
     let repos = Arc::new(store::http::Repos::new(app_data_dir()));
     let perf = tokio::spawn(perf::run(Arc::clone(&repos)));
     let api = api::Api::new(Arc::clone(&repos), methods());
+    let launcher = tokio::spawn(answer_launcher(Arc::clone(&api), calls, stdout_writer()));
     // This is the app process: its UEFN calls run the island watch, which alerts here.
     bridge::island_host::install(Arc::clone(&api));
     bridge::island_host::set_alert(island_alert);
@@ -415,6 +466,7 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     let served = axum::serve(listener, routes(api)).with_graceful_shutdown(stop).await;
     plugins::stop();
     perf.abort();
+    launcher.abort();
     if let Some(usage) = usage {
         usage.abort();
     }
@@ -538,6 +590,31 @@ mod tests {
         for (named, isolated, publish) in [(None, false, true), (Some(""), false, true), (Some("off"), false, false), (None, true, false)] {
             assert_eq!(publishes_mcp(named, isolated), publish, "{named:?} {isolated}");
         }
+    }
+
+    #[test]
+    fn hello_names_the_window_methods_and_results_fit_the_pipe() {
+        let hello: Value = serde_json::from_str(&hello_line(4199)).unwrap();
+        let window = hello["window_methods"].as_array().unwrap();
+        assert!(window.contains(&json!("get_mcp_config")) && window.contains(&json!("test_key")), "{window:?}");
+        assert!(!window.contains(&json!("list_workflows")));
+        let ok: Value = serde_json::from_str(&result_line(&json!("js-1"), Ok(json!({"a": 1})))).unwrap();
+        assert_eq!(ok, json!({"t": "result", "id": "js-1", "ok": true, "value": {"a": 1}}));
+        let big: Value = serde_json::from_str(&result_line(&json!("js-2"), Ok(json!("x".repeat(MAX_LINE))))).unwrap();
+        assert_eq!((&big["ok"], big["error"].as_str().unwrap().contains("bridge limit")), (&json!(false), true));
+    }
+
+    #[tokio::test]
+    async fn a_launcher_call_is_answered_on_the_pipe() {
+        let (api, dir) = api_in("pipe");
+        let (tx, calls) = tokio::sync::mpsc::unbounded_channel();
+        let (out, lines) = std::sync::mpsc::channel();
+        let task = tokio::spawn(answer_launcher(api, calls, out));
+        tx.send(json!({"t": "call", "id": "js-7", "name": "no_such_method", "args": []})).unwrap();
+        let line = tokio::task::spawn_blocking(move || lines.recv_timeout(Duration::from_secs(5))).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"t": "result", "id": "js-7", "ok": false, "error": "method not allowed"}));
+        task.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
