@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from frontend.ui_web.panel_api_automations import PanelApiAutomationsMixin
+import frontend.ui_web.panel_api  # noqa: F401 - the mixins import it first
+from frontend.ui_web.panel_api_window import PanelApiWindowMixin
 
 
 def test_dropped_paths_are_handed_out_once_by_name(tmp_path, monkeypatch) -> None:
@@ -14,7 +15,7 @@ def test_dropped_paths_are_handed_out_once_by_name(tmp_path, monkeypatch) -> Non
     other = tmp_path / "notes.txt"
     other.write_bytes(b"y")
     monkeypatch.setattr(dom, "_dnd_state", {"num_listeners": 1, "paths": [("capture.mp4", str(clip)), ("notes.txt", str(other))]})
-    api = PanelApiAutomationsMixin()
+    api = PanelApiWindowMixin()
     got = api.consume_dropped_file_paths(["capture.mp4"])
     assert got["ok"] and [f["path"] for f in got["files"]] == [str(clip)]
     assert got["files"][0]["kind"] == "video" and got["files"][0]["name"] == "capture.mp4"

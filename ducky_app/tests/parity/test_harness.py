@@ -32,6 +32,18 @@ def test_a_golden_keeps_no_machine_path_and_replays_it(monkeypatch, tmp_path) ->
     assert h._replay("t.py::test_x", "m#1") == (200, reply)
 
 
+def test_a_replayed_answer_takes_only_clocks_and_new_ids_from_the_mirror() -> None:
+    from .parity_harness import _fresh
+
+    golden = {"updated": 1796156112.1, "name": "Kept", "rows": [{"id": "custom:aaaaaaaaaaaa", "name": "A"},
+                                                                {"id": "custom:bbbbbbbbbbbb", "name": "B"}]}
+    live = {"updated": 1796157615.5, "name": "Other", "rows": [{"id": "custom:dddddddddddd", "name": "B"},
+                                                               {"id": "custom:cccccccccccc", "name": "A"}]}
+    assert _fresh(golden, live) == {"updated": 1796157615.5, "name": "Kept", "rows": [
+        {"id": "custom:cccccccccccc", "name": "A"}, {"id": "custom:dddddddddddd", "name": "B"}]}
+    assert _fresh({"n": 3, "flag": True}, {"n": 4, "flag": False}) == {"n": 3, "flag": True}
+
+
 def test_rust_backend_starts_and_reports_health(rust) -> None:
     status, body = rust.request("/__rs/health")
     assert status == 200 and body["ok"] is True and body["pid"] == rust.proc.pid

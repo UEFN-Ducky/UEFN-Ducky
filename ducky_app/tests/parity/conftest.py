@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from .parity_harness import PythonBackend, RustBackend, backend_exe, check_same
+from .parity_harness import MIRROR, PythonBackend, RustBackend, backend_exe, check_same
 
 # Every backend these tests start leaves the app's `rust_mcp.json` alone (and its `/mcp`
 # tokenless); the MCP tests publish by route, in their own data folder.
@@ -54,7 +54,9 @@ def rust_store(tmp_path, monkeypatch):
     settings.reset_for_tests()
     db.connect()
     backend = RustBackend(exe)
+    MIRROR.append(backend)
     yield backend
+    MIRROR.remove(backend)
     backend.close()  # before the folder goes: it holds ducky.db open
     db.reset_for_tests()
     settings.reset_for_tests()

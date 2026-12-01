@@ -197,23 +197,13 @@ def test_finder_matches_a_folder_template_by_its_workflows():
     assert hit["shape"] == "bundle" and hit["workflow_count"] == 3
 
 
-def test_panel_and_agent_tools():
+def test_agent_tools():
+    from backend.automations.templates import save_custom
     from backend.tools.panel import panel_automations as tools
-    from frontend.ui_web.panel_api_automations import PanelApiAutomationsMixin
 
     game_folder()
-    api = PanelApiAutomationsMixin()
-    saved = api.save_workflow_template("Kit", "", "", "", "", "", "local", "Game")
-    assert saved["ok"] is True and saved["template"]["shape"] == "bundle"
-    assert api.save_workflow_template("Kit", "", "", "", "", "", "local", "Missing") == {"ok": False, "error": "folder not found"}
-    single = api.save_workflow_template("One", "", "⚡", json.dumps(graph()))
-    assert single["ok"] is True and single["template"]["shape"] == "workflow"
-
-    used = api.use_workflow_template(saved["template"]["id"], "local", "Mine")
-    assert used["ok"] is True and used["folder"] == "Mine/Game" and len(used["workflows"]) == 3 and used["main"]
-    assert api.use_workflow_template("custom:nope") == {"ok": False, "error": "template not found"}
-    one = api.use_workflow_template(single["template"]["id"], "local", "Mine")
-    assert one["ok"] is True and one["workflow"]["folder"] == "Mine"
+    single = {"template": save_custom("One", icon="⚡", graph=graph())}
+    assert single["template"]["shape"] == "workflow"
 
     agent = json.loads(tools.save_workflow_template(owner="local", folder="Game/Functions", category="Yours"))
     assert agent["ok"] is True and agent["template"]["name"] == "Functions" and agent["template"]["workflow_count"] == 2

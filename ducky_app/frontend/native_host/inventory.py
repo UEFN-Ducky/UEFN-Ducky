@@ -75,6 +75,7 @@ _JS_API: dict[str, str] = {
         ui_rpc_active ui_rpc_claim ui_rpc_pending_questions ui_rpc_respond
     """,
     "PanelApiWindowMixin": """
+        consume_dropped_file_paths
         adopt_tab_into_this_focus_window appdata_children appdata_clear appdata_clear_caches
         appdata_delete appdata_delete_project appdata_open appdata_overview appdata_projects
         appdata_sweep apply_auto_update_now apply_update begin_native_window_move
@@ -222,22 +223,6 @@ _JS_API: dict[str, str] = {
         submit_feedback team_keeper_status test_key update_active_appearance_profile
         update_plan update_plan_template usage_track
     """,
-    "PanelApiAutomationsMixin": """
-        add_workflow_folder approve_workflow_node_code check_workflow_expression
-        check_workflow_node_code clear_workflow_runs consume_dropped_file_paths copy_workflow
-        copy_workflow_folder delete_workflow delete_workflow_template dismiss_workflow_run
-        edit_workflow_node_code emit_workflow_trigger export_workflow_folder
-        get_workflow get_workflow_node_code
-        get_workflow_tools_catalog get_workflow_version import_local_workflows
-        import_workflow_bundle keep_workflow_preview list_generated_images list_media_makers
-        list_workflow_nodes
-        list_workflow_templates list_workflow_versions list_workflows move_workflow_folder
-        pick_workflow_files pick_workflow_folder queue_file_pick run_workflow run_workflow_node
-        save_workflow save_workflow_template set_workflow_editor_prefs set_workflow_folder
-        set_workflow_run_here stop_workflow test_workflow_node use_workflow_template
-        workflow_code_api workflow_editor_prefs workflow_owners
-        workflow_run_snapshot workflow_sync
-    """,
 }
 
 # Window work the launcher does itself (its own window, drag, dialogs): handler = launcher op.
@@ -256,8 +241,6 @@ LAUNCHER_HANDLERS: dict[str, str] = {
     "uses_native_window_chrome": "window.chrome",
     "open_devtools": "window.devtools",
     "pick_project_path": "dialog.folder",
-    "pick_workflow_files": "dialog.open_files",
-    "pick_workflow_folder": "dialog.folder",
 }
 
 # Not in the lean cut: the Python window binds these itself; the page never calls them.

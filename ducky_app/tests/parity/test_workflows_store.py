@@ -37,6 +37,11 @@ _DOC = {"id": "wf-1", "name": " First ", "description": "d", "enabled": True, "f
 def _both(python: Any, rust: Any, method: str, *args: Any) -> Any:
     """The answer to a call that changes nothing, equal from both."""
     theirs, ours = plain(python.call(method, *args)), plain(rust.call(method, *args))
+    for _, reply in (theirs, ours):
+        # custom templates list in file name order, and each name is a fresh id: sort by name
+        rows = (reply.get("result") or {}).get("templates") if isinstance(reply, dict) else None
+        if isinstance(rows, list):
+            rows.sort(key=lambda t: (not str(t.get("id", "")).startswith("custom:"), str(t.get("name"))))
     assert ours == theirs, f"{method}{args}: rust {ours} != python {theirs}"
     assert theirs[0] == 200, theirs
     return theirs[1]["result"]

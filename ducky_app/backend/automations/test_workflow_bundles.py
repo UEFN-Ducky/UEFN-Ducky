@@ -165,27 +165,15 @@ def test_empty_folders_persist_and_follow_renames():
         store.save_workflow({"id": "_folders", "name": "x", "graph": graph()})
 
 
-def test_panel_and_agent_tools():
+def test_agent_tools():
     import json
 
     from backend.tools.panel import panel_automations as tools
-    from frontend.ui_web.panel_api_automations import PanelApiAutomationsMixin
 
     made = brainrot()
-    api = PanelApiAutomationsMixin()
-    assert api.add_workflow_folder("local", "Inbox/Later")["folders"][:2] == ["BrainRot TCG", "BrainRot TCG/Art"]
-    assert api.add_workflow_folder("local", " / ")["ok"] is False
-    bundle = api.export_workflow_folder("local", "BrainRot TCG")["bundle"]
-    assert api.export_workflow_folder("local", "Missing") == {"ok": False, "error": "folder not found"}
-    out = api.import_workflow_bundle(bundle, "local", "", "Copy")
-    assert out["ok"] is True and out["folder"] == "Copy" and len(out["workflows"]) == 3
-    assert api.import_workflow_bundle({"workflows": "no"}, "local")["ok"] is False
-    copied = api.copy_workflow_folder("local", "BrainRot TCG/Functions", "local", "Inbox")
-    assert copied["ok"] is True and copied["folder"] == "Inbox/Functions"
-    assert api.copy_workflow_folder("local", "Nope", "local")["ok"] is False
-
     exported = json.loads(tools.export_workflow_folder("local", "BrainRot TCG"))
-    assert exported["ok"] is True and exported["bundle"]["folders"] == bundle["folders"]
+    bundle = exported["bundle"]
+    assert exported["ok"] is True and bundle["workflows"]
     imported = json.loads(tools.import_workflow_bundle(json.dumps(bundle), "local", "Agent"))
     assert imported["ok"] is True and imported["folder"] == "Agent/BrainRot TCG"
     assert json.loads(tools.add_workflow_folder("local", "Agent/Empty"))["ok"] is True

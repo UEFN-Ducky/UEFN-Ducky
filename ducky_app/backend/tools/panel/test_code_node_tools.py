@@ -10,7 +10,9 @@ import pytest
 from backend.automations import code_approval, code_check, runner, store
 from backend.automations.test_code_nodes import BLANK, install_code_api
 from backend.tools.panel import panel_automations as panel
-from frontend.ui_web.panel_api_automations import PanelApiAutomationsMixin
+
+# The panel's own calls (a person's save, review, Test) are Rust's since R7.3; its parity
+# tests (tests/parity/test_workflows_code.py) cover them. These cover the shared helpers.
 
 
 @pytest.fixture(autouse=True)
@@ -194,34 +196,13 @@ def test_agent_saves_do_not_approve_unless_the_chat_allows_everything(monkeypatc
     assert code_approval.approval(wid, "t", sha)["by"] == "chat"
 
 
-def test_panel_saves_and_edits_approve_as_a_person():
+def test_a_persons_edit_approves():
     wid = _workflow()
-    api = PanelApiAutomationsMixin()
-    out = api.edit_workflow_node_code(wid, "t", code=BLANK)
+    out = panel.edit_node_code(wid, "t", code=BLANK, person=True)
     assert out["ok"] and code_approval.approval(wid, "t", code_check.code_sha(BLANK))["by"] == "person"
-    changed = BLANK.replace("Got", "Saw")
-    wf = store.get_workflow(wid)
-    next(n for n in wf["graph"]["nodes"] if n["id"] == "t")["config"]["code"] = changed
-    assert api.save_workflow({"id": wid, "graph": wf["graph"]})["ok"]
-    assert code_approval.is_approved(wid, "t", code_check.code_sha(changed))
 
 
-def test_review_approves_only_the_code_on_screen():
-    wid = _workflow()
-    _call(panel.edit_workflow_node_code, wid, "t", code=BLANK)
-    api = PanelApiAutomationsMixin()
-    stale = api.approve_workflow_node_code(wid, "t", "0" * 64)
-    assert stale["ok"] is False and stale["code_sha"] == code_check.code_sha(BLANK)
-    assert api.approve_workflow_node_code(wid, "p", "x")["ok"] is False
-    assert api.approve_workflow_node_code(wid, "t", code_check.code_sha(BLANK)) == {
-        "ok": True, "approved": True, "code_sha": code_check.code_sha(BLANK)}
-    assert _call(panel.get_workflow_node_code, wid, "t")["approved"] is True
-
-
-def test_check_is_on_the_panel_only():
-    api = PanelApiAutomationsMixin()
-    out = api.check_workflow_node_code('export const node = { kind: "loop" };')
-    assert out["ok"] is False and out["problems"]
+def test_check_and_approve_are_no_agent_tools():
     for name in ("check_workflow_node_code", "approve_workflow_node_code"):
         assert not hasattr(panel, name)
 
@@ -240,7 +221,6 @@ def test_mcp_get_workflow_leaves_code_out_unless_asked_and_a_round_trip_keeps_it
     assert next(n for n in full["graph"]["nodes"] if n["id"] == "t")["config"]["code"] == custom
     assert _call(panel.save_workflow, graph=light["graph"], workflow_id=wid, name="Renamed")["ok"]
     assert _node(wid, "t")["config"]["code"] == custom
-    assert PanelApiAutomationsMixin().get_workflow(wid)["workflow"]["graph"]["nodes"][2]["config"]["code"] == custom
 
 
 # --------------------------------------------------------------------------- testing and running
@@ -259,21 +239,13 @@ def test_mcp_test_runs_a_dry_draft_as_an_agent(monkeypatch):
     assert seen == [("wf", "t", {"code": "x", "inputs": {"text": "hi"}, "settings": None, "dry_run": True, "person": False})]
     _call(panel.test_workflow_node, "wf", "t", dry_run=False)
     assert seen[-1][2]["dry_run"] is False and seen[-1][2]["person"] is False
-    PanelApiAutomationsMixin().test_workflow_node("wf", "t", settings={"k": 1})
-    assert seen[-1] == ("wf", "t", {"code": None, "inputs": None, "settings": {"k": 1}, "dry_run": False, "person": True})
 
 
-def test_panel_runs_are_started_by_a_person(monkeypatch):
+def test_an_agents_node_run_never_counts_as_a_persons(monkeypatch):
     calls = []
-    monkeypatch.setattr(runner, "run_workflow", lambda wid, **kw: calls.append(("run", wid, kw)) or {"ok": True})
     monkeypatch.setattr(runner, "run_node", lambda wid, nid, **kw: calls.append(("node", wid, nid, kw)) or {"ok": True})
-    api = PanelApiAutomationsMixin()
-    api.run_workflow("wf", payload={"x": 1})
-    api.run_workflow_node("wf", "n", approve_spend=True)
-    assert calls[0][2]["payload"] == {"x": 1, "_person_started": True}
-    assert calls[1] == ("node", "wf", "n", {"approve_spend": True, "person": True})
     _call(panel.run_workflow_node, "wf", "n")
-    assert calls[2] == ("node", "wf", "n", {})  # an agent's run never counts as a person's
+    assert calls == [("node", "wf", "n", {})]
 
 
 # --------------------------------------------------------------------------- the API reference
@@ -288,8 +260,6 @@ def test_workflow_code_api_hands_over_types_docs_and_tool_args():
     assert '"get_workflow": { workflow_id: string; include_code?: boolean }' in out["tools_dts"]
     assert "no_such_tool: no such tool here" in out["tools_dts"]
     assert _call(panel.workflow_code_api)["tools_dts"] == ""
-    assert PanelApiAutomationsMixin().workflow_code_api(["get_workflow"])["tools_dts"] == out["tools_dts"].replace(
-        "    // no_such_tool: no such tool here\n", "")
 
 
 def test_an_agents_run_never_counts_as_a_person_pressing_run(monkeypatch):
@@ -329,7 +299,7 @@ def test_agent_converts_a_terminal_step_and_it_waits_for_a_person_end_to_end(mon
     refused = _call(panel.run_workflow, wid, wait=True)
     assert refused["ok"] is False and "Review this code" in refused["error"] and ran == []
 
-    assert PanelApiAutomationsMixin().run_workflow(wid)["ok"]  # a person presses Test
+    assert runner.run_workflow(wid, payload={"_person_started": True})["ok"]  # a person presses Test
     assert ran == [("npm test", True)]  # written in approved code: no pop-up
     assert _call(panel.run_workflow, wid, wait=True)["ok"]  # approved now, so an agent's run goes too
 
@@ -343,49 +313,15 @@ def test_agent_converts_a_terminal_step_and_it_waits_for_a_person_end_to_end(mon
 # --------------------------------------------------------------------------- what a person's save approves
 
 
-def test_panel_saves_approve_only_code_the_person_changed():
-    """On/off, renaming or moving a node sends the whole workflow; agent code in it stays unreviewed."""
-    wid = _workflow()
-    _call(panel.edit_workflow_node_code, wid, "t", code=BLANK)
-    sha = code_check.code_sha(BLANK)
-    api = PanelApiAutomationsMixin()
-    doc = store.get_workflow(wid)
-    assert api.save_workflow({**doc, "enabled": not doc.get("enabled", True)})["ok"]
-    assert api.save_workflow({"id": wid, "name": "Renamed"})["ok"]
-    graph = store.get_workflow(wid)["graph"]
-    next(n for n in graph["nodes"] if n["id"] == "a")["x"] += 40
-    assert api.save_workflow({"id": wid, "graph": graph})["ok"]
-    assert not code_approval.is_approved(wid, "t", sha)
-    graph["nodes"].append({"id": "c2", "type": "code.js", "x": 900, "y": 0, "config": {"code": ""}})
-    assert api.save_workflow({"id": wid, "graph": graph})["ok"]
-    assert code_approval.approval(wid, "c2", sha)["by"] == "person"  # a node the person added
-    assert not code_approval.is_approved(wid, "t", sha)
-
-
 def test_a_persons_code_edit_approves_only_that_node():
     wid = _workflow()
     agent = BLANK.replace("Got", "Agent")
     graph = store.get_workflow(wid)["graph"]
     graph["nodes"].append({"id": "c2", "type": "code.js", "x": 900, "y": 0, "config": {"code": agent}})
     store.save_workflow({"id": wid, "graph": graph})
-    assert PanelApiAutomationsMixin().edit_workflow_node_code(wid, "t", code=BLANK)["ok"]
+    assert panel.edit_node_code(wid, "t", code=BLANK, person=True)["ok"]
     assert code_approval.is_approved(wid, "t", code_check.code_sha(BLANK))
     assert not code_approval.is_approved(wid, "c2", code_check.code_sha(agent))
-
-
-def test_a_duplicate_keeps_only_the_approvals_its_code_had():
-    wid = _workflow()
-    agent = BLANK.replace("Got", "Agent")
-    api = PanelApiAutomationsMixin()
-    assert api.edit_workflow_node_code(wid, "t", code=BLANK)["ok"]
-    graph = store.get_workflow(wid)["graph"]
-    graph["nodes"].append({"id": "c2", "type": "code.js", "x": 900, "y": 0, "config": {"code": agent}})
-    store.save_workflow({"id": wid, "graph": graph})  # an agent's node, not reviewed
-    doc = store.get_workflow(wid)
-    copy = api.save_workflow({**doc, "id": "", "name": "Greet copy", "owner": None})["workflow"]
-    assert copy["id"] != wid
-    assert code_approval.approval(copy["id"], "t", code_check.code_sha(BLANK))["by"] == "person"
-    assert not code_approval.is_approved(copy["id"], "c2", code_check.code_sha(agent))
 
 
 def test_copying_carries_over_only_approved_code(monkeypatch):
@@ -397,9 +333,7 @@ def test_copying_carries_over_only_approved_code(monkeypatch):
                        {"id": "new", "type": "code.js", "x": 300, "y": 0, "config": {"code": agent}}], "edges": []}
     src = store.save_workflow({"name": "Two", "graph": graph})
     code_approval.approve(src["id"], "ok", code_check.code_sha(BLANK), "person")
-    out = PanelApiAutomationsMixin().copy_workflow(src["id"], "local")
-    assert out["ok"], out
-    copied = out["workflow"]["id"]
+    copied = store.copy_workflow(src["id"], "local")["id"]
     assert copied != src["id"]
     assert code_approval.approval(copied, "ok", code_check.code_sha(BLANK))["by"] == "person"
     assert not code_approval.is_approved(copied, "new", code_check.code_sha(agent))
@@ -414,17 +348,20 @@ def test_copying_carries_over_only_approved_code(monkeypatch):
 def test_panel_code_tab_shows_the_draft_settings_and_asks_to_save_new_nodes():
     wid = _workflow()
     store.append_run(wid, {"started": 1, "steps": [{"id": "t", "ok": True, "inputs": {"name": "old"}}]})
-    api = PanelApiAutomationsMixin()
+
+    def code_tab(workflow_id, node_id, node=None):
+        return panel.node_code(workflow_id, node_id, draft=node, missing="Save the workflow first to see its code.")
+
     draft = {**_node(wid, "t"), "config": {"template": "Bye {{who}}", "names": ["who"]}}
-    out = api.get_workflow_node_code(wid, "t", node=draft)
+    out = code_tab(wid, "t", node=draft)
     assert out["ok"] and out["kind"] == "builtin" and '"Bye {{who}}"' in out["code"]
     assert [p["id"] for p in out["pins"]["inputs"]] == ["who"] and out["last_inputs"] == {"name": "old"}
     assert out["code_sha"] == code_check.code_sha(out["code"])
-    assert '"Hello {{name}}"' in api.get_workflow_node_code(wid, "t")["code"]  # no draft: the saved settings
+    assert '"Hello {{name}}"' in code_tab(wid, "t")["code"]  # no draft: the saved settings
     added = {"id": "n9", "type": "text.template", "config": {"template": "New {{x}}", "names": ["x"]}}
-    fresh = api.get_workflow_node_code(wid, "n9", node=added)
+    fresh = code_tab(wid, "n9", node=added)
     assert fresh["ok"] and '"New {{x}}"' in fresh["code"] and fresh["last_inputs"] == {}
-    assert api.get_workflow_node_code(wid, "n9") == {"ok": False, "error": "Save the workflow first to see its code."}
+    assert code_tab(wid, "n9") == {"ok": False, "error": "Save the workflow first to see its code."}
     assert _call(panel.get_workflow_node_code, wid, "n9") == {"ok": False, "error": "node not found: n9"}
 
 

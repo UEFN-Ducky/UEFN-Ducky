@@ -116,6 +116,52 @@ def _replay(test_id: str, key: str, missing_ok: bool = False) -> Answer | None:
     return status, reply
 
 
+# The test's Rust backend on the shared ducky.db (conftest's rust_store). A method gone from
+# Python is also run there, so what Python wrote (a saved workflow, a run log) is there for
+# the next call to read, as it was when Python ran it.
+MIRROR: list[Any] = []
+# Kept in the backend's own memory (mail bursts, the one queued pick, the settings it holds)
+# or asked of the shell, not only ducky.db: running them on Rust too would count twice.
+_NO_MIRROR = frozenset({"agent_send", "agent_broker_call", "queue_file_pick", "pick_workflow_files",
+                        "pick_workflow_folder", "set_video_settings"})
+
+
+# a clock, or an id with an optional kind prefix (custom:<hex>, run-<uuid>)
+_FRESH = re.compile(r"\d{10}(\.\d+)?|\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:?\d\d)?|(?:[a-z][\w.-]*[:/_-])?(?:[0-9a-f]{12,64}|"
+                    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+
+
+def _is_fresh(value: Any) -> bool:
+    """A clock (epoch seconds or ms, ISO time) or an id made on the spot (hex, uuid)."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return 1e9 < value < 1e10 or 1e12 < value < 1e13
+    return isinstance(value, str) and bool(_FRESH.fullmatch(value))
+
+
+def _fresh(golden: Any, live: Any) -> Any:
+    """Python's recorded answer, with each clock or new id the mirrored call made now in
+    its place: the recording's were made at recording time. Everything else stays Python's."""
+    if isinstance(golden, dict) and isinstance(live, dict):
+        return {k: _fresh(v, live[k]) if k in live else v for k, v in golden.items()}
+    if isinstance(golden, list) and isinstance(live, list) and len(golden) == len(live):
+        if not all(isinstance(row, dict) for row in golden + live):
+            return [_fresh(g, v) for g, v in zip(golden, live)]
+        # rows listed in fresh-id order come back in another order: pair each recorded row
+        # with the live row sharing the most equal fields (ponytail: O(n^2), lists are short)
+        left = list(live)
+        out = []
+        for row in golden:
+            best = max(left, key=lambda cand: sum(cand.get(k) == v for k, v in row.items()))
+            left.remove(best)
+            out.append(_fresh(row, best))
+        return out
+    if golden != live and _is_fresh(golden) and _is_fresh(live):
+        return live
+    return golden
+
+
 class PythonBackend:
     """Python's answer. A method R7.3 deleted from Python (Rust serves it) answers from
     ``goldens/<test file>.json``: Python's own answers, recorded before the delete by a run
@@ -142,6 +188,9 @@ class PythonBackend:
         fn = getattr(type(self.api), method, None)
         # no golden for a method Python never had: Python's own unknown-method answer
         if fn is None and (golden := _replay(self.test_id, key, missing_ok=True)) is not None:
+            if MIRROR and method not in _NO_MIRROR:
+                status, reply = _fresh(list(golden), list(MIRROR[-1].call(method, *args)))
+                return status, reply
             return golden
         answer = call_once(None, {"args": list(args)}, lambda: call_panel_method(self.api, method, list(args)))
         record = os.environ.get("PARITY_RECORD", "").split(",")

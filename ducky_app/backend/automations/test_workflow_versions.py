@@ -4,7 +4,6 @@ from copy import deepcopy
 import pytest
 from backend.automations import store, versions
 from backend.store import db
-from frontend.ui_web.panel_api_automations import PanelApiAutomationsMixin
 
 
 @pytest.fixture(params=[False, True], ids=["files", "database"])
@@ -63,14 +62,15 @@ def test_archives_preexisting_workflow_before_first_edit(storage):
     assert [row["name"] for row in versions.list_versions(baseline["id"])] == ["New", "Legacy"]
 
 
-def test_versions_are_scoped_and_panel_api_returns_missing_errors(storage):
+def test_versions_are_scoped_to_their_workflow(storage):
+    from backend.automations.versions import get_version, list_versions
+
     first = store.save_workflow(sample())
     second = store.save_workflow({"name": "Other"})
-    api = PanelApiAutomationsMixin()
-    version_id = api.list_workflow_versions(first["id"])["versions"][0]["id"]
-    assert api.get_workflow_version(first["id"], version_id)["workflow"]["id"] == first["id"]
-    assert api.get_workflow_version(second["id"], version_id)["ok"] is False
-    assert api.get_workflow_version(first["id"], "../../outside")["ok"] is False
+    version_id = list_versions(first["id"])[0]["id"]
+    assert get_version(first["id"], version_id)["id"] == first["id"]
+    assert not get_version(second["id"], version_id)
+    assert not get_version(first["id"], "../../outside")
 
 
 def test_no_rolling_retention_limit(storage):
