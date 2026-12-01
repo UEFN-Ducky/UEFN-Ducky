@@ -230,10 +230,13 @@ def test_each_method_rust_answers_is_reached_as_python_allows(rust_store) -> Non
     assert status == 200 and "get_appearance" in reaches
     from frontend.ui_web.panel_api import PanelApi
 
+    from .test_panel_rest_owners import _RUST_METHODS
+
+    moved = set(_RUST_METHODS.read_text(encoding="utf-8").split())  # Python's once, deleted when Rust took them
     wrong = {}
     for method, reach in reaches.items():
         allowed = "window" if method in REMOTE_DENY else "this_pc" if method in OFF_PC_DENY else "anyone"
-        if not hasattr(PanelApi, method):
+        if not hasattr(PanelApi, method) and method not in moved:
             allowed = "window"  # Rust's own call (no Python method to compare): this PC's windows only
         if reach != allowed:
             wrong[method] = f"rust {reach}, python {allowed}"

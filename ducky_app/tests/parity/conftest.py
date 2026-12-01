@@ -53,6 +53,10 @@ def rust_store(tmp_path, monkeypatch):
     db.reset_for_tests()
     settings.reset_for_tests()
     db.connect()
+    from backend.automations import files
+
+    # Python keeps the media signing key per process: this test's folder has its own
+    monkeypatch.setattr(files, "_key_cache", b"")
     backend = RustBackend(exe)
     MIRROR.append(backend)
     yield backend
