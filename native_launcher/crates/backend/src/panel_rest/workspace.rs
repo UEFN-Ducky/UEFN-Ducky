@@ -104,7 +104,7 @@ pub async fn remote_deny_methods(_api: Arc<Api>, _args: Fields) -> Result<Value,
 /// `duckyos_account.REMOTE_DENY | OFF_PC_DENY`, sorted. `test_panel_rest_workspace` holds
 /// it against Python's sets.
 const REMOTE_DENY_METHODS: &[&str] = &[
-    "adopt_tab_into_this_focus_window", "apply_auto_update_now", "begin_native_window_move",
+    "adopt_tab_into_this_focus_window", "appdata_open", "apply_auto_update_now", "begin_native_window_move",
     "begin_native_window_resize", "browser_clear_browsing_data", "browser_pane_close", "browser_pane_command",
     "browser_pane_hide_all", "browser_pane_list", "browser_pane_navigate", "browser_pane_open",
     "browser_pane_set_bounds", "browser_pane_snapshot", "browser_pane_state", "capture_list_shield",

@@ -45,7 +45,14 @@ def _feed(version: str = NEXT, **more: Any) -> dict[str, Any]:
 
 
 @pytest.fixture
-def update(fake, rust_store, python, monkeypatch):
+def _no_updater_loop(monkeypatch):
+    """Python's background updater does not run under the tests (its child flags keep it
+    off), so Rust's loop stays off too: both rows start "off". A check is still asked by hand."""
+    monkeypatch.setenv("DUCKY_UPDATER", "python")
+
+
+@pytest.fixture
+def update(fake, _no_updater_loop, rust_store, python, monkeypatch):
     """``update.both(ask_python, ask_rust)``: each backend's answer from the same start (a
     backend that just started, on a PC that kept nothing), with what it sent the site, the
     notes it kept and the usage events it queued."""

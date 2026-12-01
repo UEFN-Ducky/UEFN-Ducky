@@ -1268,6 +1268,8 @@ OFF_PC_DENY = frozenset(
         "chat_tool_view",
         # The next file picker answers with the queued paths: only this PC may queue them.
         "queue_file_pick",
+        # Opens a folder in this PC's file manager: nothing for a phone or the website.
+        "appdata_open",
     }
 )
 
