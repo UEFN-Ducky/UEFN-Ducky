@@ -700,7 +700,12 @@ pub async fn save(store: &Store, servers: &Map<String, Value>) -> Result<(), Str
     if !conflicts.is_empty() {
         return Err(conflict_save_error(&conflicts));
     }
-    write(store, &servers).await
+    write(store, &servers).await?;
+    // Python's follow-ups: the tool lists and the Epic probe are read again. `tools/list`
+    // reads the stored rows each time, so this is its nested-proxy sync.
+    super::dispatch::forget_lists();
+    super::epic::invalidate();
+    Ok(())
 }
 
 /// `list_mcp_servers`.

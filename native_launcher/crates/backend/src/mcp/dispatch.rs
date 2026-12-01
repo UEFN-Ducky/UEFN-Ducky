@@ -118,6 +118,11 @@ async fn server_tools(server: String, url: String) -> Vec<Value> {
     }
 }
 
+/// Drop the nested servers' last lists (`invalidate_tools_cache`): a saved config lists anew.
+pub(super) fn forget_lists() {
+    LISTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// Each enabled HTTP nested server's tools as `{prefix}__{tool}` rows, for `tools/list`;
 /// every server lists at once, and one past [`LIST_WAIT`] gives its last list.
 pub(super) async fn nested_rows() -> Vec<Value> {

@@ -52,10 +52,16 @@ def _state() -> Any:
 
 
 def same(both, method: str, *args: Any, servers: dict | None = None, ignore: tuple[str, ...] = ()) -> Any:
-    """Both backends from the same rows: equal answers (but for ``ignore``) and rows."""
+    """Both backends from the same rows: equal answers (but for ``ignore``) and rows.
+
+    The rows start seeded: Rust's Epic probe seeds the catalog in the background while a call
+    runs, so an unseeded start would differ by whether that probe ran."""
+    from backend.mcp_plugins.store import ensure_mcp_config
+
     seen = []
     for backend in both:
         misc.mcp_servers_replace(json.loads(json.dumps(SERVERS if servers is None else servers)))
+        ensure_mcp_config()
         settings.replace_all({}, {})
         status, reply = backend.call(method, *args)
         result = reply.get("result") if isinstance(reply, dict) else None
