@@ -117,6 +117,54 @@ def get_uefn_plugin_secret_labels(plugin_id: str) -> dict[str, Any]:
         return {"ok": False, "error": str(exc), "labels": [], "secret_keys": []}
 
 
+def set_uefn_plugin_secret(plugin_id: str, key: str, value: str) -> dict[str, Any]:
+    """Store an encrypted secret declared in the plugin's ``secret_keys`` (never another key)."""
+    from backend.agent.secrets import set_key
+    from backend.uefn_plugins.store import load_plugin_manifest, normalize_plugin_id
+
+    try:
+        pid = normalize_plugin_id(str(plugin_id or ""))
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    manifest = load_plugin_manifest(pid)
+    if manifest is None:
+        return {"ok": False, "error": f"UEFN plugin not found: {pid}"}
+    raw = manifest.get("secret_keys") if isinstance(manifest.get("secret_keys"), list) else []
+    allowed = {str(k).strip() for k in raw if str(k).strip()}
+    k = str(key or "").strip()
+    if k not in allowed:
+        return {"ok": False, "error": f"Key {k!r} is not declared in {pid} secret_keys"}
+    if k.lower() in {"duckyos_account"}:  # the DuckyOS device key is never a plugin's
+        return {"ok": False, "error": f"Key {k!r} is a reserved app credential and cannot be set by a plugin"}
+    try:
+        set_key(k, str(value or ""))
+    except Exception as exc:  # noqa: BLE001 — the panel answers with it
+        return {"ok": False, "error": f"Could not save key: {exc}"}
+    _push({"type": "uefn_plugins_changed"})
+    return {"ok": True, "plugin_id": pid, "key": k, "set": bool(str(value or "").strip())}
+
+
+def set_uefn_plugin_allowed_models(plugin_id: str, models: list | None = None) -> dict[str, Any]:
+    """Save the person's Allowed models list for a plugin's sensitive tools."""
+    from backend.uefn_plugins.model_gate import set_allowed_models
+    from backend.uefn_plugins.store import normalize_plugin_id
+
+    try:
+        pid = normalize_plugin_id(str(plugin_id or ""))
+        saved = set_allowed_models(pid, list(models or []))
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
+    _push({"type": "uefn_plugins_changed"})
+    return {"ok": True, "plugin_id": pid, "models": saved}
+
+
+def test_uefn_plugin_secret(plugin_id: str, key: str, value: str = "") -> dict[str, Any]:
+    """Settings → Test: the plugin's secret test against its vendor API."""
+    from backend.uefn_plugins.plugin_host.services import run_secret_test
+
+    return run_secret_test(str(plugin_id or ""), str(key or ""), str(value or ""))
+
+
 def uninstall_uefn_plugin(plugin_id: str, erase_data: bool = False) -> dict[str, Any]:
     try:
         from backend.uefn_plugins.store import uninstall_uefn_plugin as uninstall
