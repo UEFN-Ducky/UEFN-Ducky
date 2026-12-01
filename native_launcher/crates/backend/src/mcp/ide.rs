@@ -91,6 +91,29 @@ pub fn bridge_command() -> String {
     chosen.to_string_lossy().into_owned()
 }
 
+/// `rust_mcp_command`: `Ducky-Backend` (it serves `mcp` on stdio) where this install has it
+/// (`DUCKY_BACKEND_EXE`, else beside this backend); None when Python runs the agents
+/// (`DUCKY_AGENT_RUNNER`, else the `agent_runner` setting, says "python"): the bridge stays.
+pub fn backend_command(settings: &Map<String, Value>) -> Option<String> {
+    let named = env("DUCKY_AGENT_RUNNER");
+    let named = if named.is_empty() { settings.get("agent_runner").map(pystr).unwrap_or_default() } else { named };
+    let pinned = env("DUCKY_BACKEND_EXE");
+    let exe = if pinned.is_empty() { std::env::current_exe().ok()?.with_file_name(format!("Ducky-Backend{}", std::env::consts::EXE_SUFFIX)) } else { PathBuf::from(pinned) };
+    mcp_command(&named, &exe)
+}
+
+fn mcp_command(runner: &str, exe: &Path) -> Option<String> {
+    (!runner.trim().eq_ignore_ascii_case("python") && exe.is_file()).then(|| exe.to_string_lossy().into_owned())
+}
+
+/// The `uefn` entry every IDE config gets: `Ducky-Backend mcp`, else the bridge.
+pub fn ide_block(settings: &Map<String, Value>) -> Value {
+    match backend_command(settings) {
+        Some(rust) => server_block(settings, &rust),
+        None => server_block(settings, &bridge_command()),
+    }
+}
+
 /// `shared_mcp.enabled`.
 pub fn shared_mcp(settings: &Map<String, Value>) -> bool {
     match env("UEFN_DUCKY_SHARED_MCP").trim().to_lowercase().as_str() {
@@ -102,7 +125,8 @@ pub fn shared_mcp(settings: &Map<String, Value>) -> bool {
     (!slot.trim().is_empty() && slot.trim().chars().all(|c| c.is_ascii_digit())) || settings.get("shared_mcp").is_some_and(truthy)
 }
 
-/// `build_uefn_server_block`: the whole `mcpServers.uefn` object.
+/// `build_uefn_server_block`: the whole `mcpServers.uefn` object; `command` is the bridge,
+/// or `Ducky-Backend` (args `mcp`).
 pub fn server_block(settings: &Map<String, Value>, command: &str) -> Value {
     let mut env_map = Map::new();
     for key in REQUIRED_ENV_KEYS {
@@ -122,6 +146,10 @@ pub fn server_block(settings: &Map<String, Value>, command: &str) -> Value {
     let root = settings.get("uefn_project_root").map(pystr).unwrap_or_default();
     if !root.trim().is_empty() && !env_map.get("UEFN_DUCKY_PROJECT_ROOT").is_some_and(truthy) {
         env_map.insert("UEFN_DUCKY_PROJECT_ROOT".into(), json!(root.trim()));
+    }
+    let backend = Path::new(command).file_stem().is_some_and(|s| s.eq_ignore_ascii_case("Ducky-Backend"));
+    if backend {
+        return json!({"type": "stdio", "command": command, "args": ["mcp"], "env": env_map});
     }
     let mut args = vec![json!("bridge"), json!("--port"), json!(port)];
     if shared_mcp(settings) {
@@ -553,7 +581,7 @@ pub fn repoint(kinds: &[&str], block: &Value, antigravity: &str) -> Vec<String> 
 /// config are `ship_newest`'s own skill step.
 pub(crate) async fn repoint_ides(api: &Api) -> Vec<String> {
     let settings = settings(api).await;
-    let block = server_block(&settings, &bridge_command());
+    let block = ide_block(&settings);
     let antigravity = antigravity(&settings);
     tokio::task::spawn_blocking(move || repoint(ALL_IDES, &block, &antigravity)).await.unwrap_or_default()
 }
@@ -623,7 +651,7 @@ fn antigravity(settings: &Map<String, Value>) -> String {
 async fn apply_ide(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
     let kind = kind_of(&args.get("kind").map(pystr).unwrap_or_default())?;
     let settings = settings(&api).await;
-    let block = server_block(&settings, &bridge_command());
+    let block = ide_block(&settings);
     let path = path_for_ide(kind, &antigravity(&settings));
     let written = path.clone();
     tokio::task::spawn_blocking(move || apply(kind, &written, &block)).await.map_err(|e| e.to_string())??;
@@ -633,7 +661,7 @@ async fn apply_ide(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, Str
 /// `test_ide(kind)`: `{ok, detail}` from a handshake with the configured bridge.
 async fn test_ide(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
     kind_of(&args.get("kind").map(pystr).unwrap_or_default())?;
-    let block = server_block(&settings(&api).await, &bridge_command());
+    let block = ide_block(&settings(&api).await);
     let argv: Vec<String> = block["args"].as_array().into_iter().flatten().map(pystr).collect();
     let (ok, detail) = probe_stdio(&pystr(&block["command"]), &argv, Duration::from_secs(15)).await;
     Ok(json!({"ok": ok, "detail": detail}))
@@ -642,7 +670,7 @@ async fn test_ide(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, Stri
 /// `get_ide_statuses()`: `{kind: {ok, detail}}` for every host IDE.
 async fn get_ide_statuses(api: Arc<Api>, _args: Map<String, Value>) -> Result<Value, String> {
     let settings = settings(&api).await;
-    let block = server_block(&settings, &bridge_command());
+    let block = ide_block(&settings);
     let antigravity = antigravity(&settings);
     tokio::task::spawn_blocking(move || {
         let rows: Map<String, Value> = ALL_IDES.iter().map(|kind| (kind.to_string(), verify(kind, &path_for_ide(kind, &antigravity), &block))).collect();
@@ -736,6 +764,22 @@ mod tests {
         let mut other = block();
         other["args"] = json!(["bridge", "--port", "4300"]);
         assert!(auto_apply("codex", &path, &other).unwrap() && !auto_apply("codex", &path, &other).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ide_configs_start_ducky_backend_mcp_unless_python_runs_agents() {
+        let dir = temp("backend");
+        let exe = dir.join("Ducky-Backend.exe");
+        assert_eq!(mcp_command("", &exe), None, "no backend beside the app: the bridge stays");
+        std::fs::write(&exe, b"").unwrap();
+        let rust = mcp_command(" Rust ", &exe).unwrap();
+        assert_eq!(rust, exe.to_string_lossy());
+        assert_eq!(mcp_command("Python", &exe), None);
+        let block = server_block(&Map::new(), &rust);
+        assert_eq!((&block["command"], &block["args"]), (&json!(rust), &json!(["mcp"])));
+        assert!(block["env"]["UEFN_DUCKY_PORT"].is_string());
+        assert_eq!(server_block(&Map::new(), "C:/x/UEFN-Ducky-Bridge.exe")["args"][0], "bridge");
         let _ = std::fs::remove_dir_all(dir);
     }
 
