@@ -71,7 +71,8 @@ def test_the_video_settings_read_the_same(both, rows, args) -> None:
 def test_a_video_settings_patch_saves_the_same(both, patch) -> None:
     python, rust, _ = both
     _settings({"video_frames_per_video": 3})
-    theirs, their_rows = _ask(python, "set_video_settings", (patch,)), _kept()
+    theirs = _ask(python, "set_video_settings", (patch,))
+    their_rows = python.after("set_video_settings", _kept)
     _settings({"video_frames_per_video": 3})
     ours = _ask(rust, "set_video_settings", (patch,))
     if "error" in theirs:  # json.loads and serde word a parse error differently
@@ -88,9 +89,9 @@ def test_an_upload_is_staged_the_same(both, upload) -> None:
     python, rust, _ = both
     theirs, ours = _ask(python, "stage_video_attachment", ("c1", *upload)), _ask(rust, "stage_video_attachment", ("c1", *upload))
     staging = Path(resolve_app_data_dir()) / "video_staging"
-    for answer in (theirs, ours):
-        if answer.get("ok"):
-            assert (staging / answer.pop("staged_id")).is_file()
+    if ours.get("ok"):
+        assert (staging / ours.pop("staged_id")).is_file()
+    theirs.pop("staged_id", None)
     assert ours == theirs
 
 
@@ -119,7 +120,6 @@ def test_the_ffmpeg_status_and_remove_answer_the_same(both) -> None:
     assert _ask(rust, "get_ffmpeg_status", ()) == ready
     assert _ask(rust, "install_ffmpeg", ()) == _ask(python, "install_ffmpeg", ())
     theirs = _ask(python, "remove_ffmpeg", ())
-    assert not _install_dir().exists()
     _fake_install()
     fresh()
     assert _ask(rust, "remove_ffmpeg", ()) == theirs

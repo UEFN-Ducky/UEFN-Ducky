@@ -12,6 +12,26 @@ def test_python_answers_in_the_panel_api_envelope(python) -> None:
     assert python.call("no_such_method") == (404, {"ok": False, "error": "method not allowed"})
 
 
+def test_a_golden_keeps_no_machine_path_and_replays_it(monkeypatch, tmp_path) -> None:
+    import base64
+    import gzip
+
+    from . import parity_harness as h
+
+    monkeypatch.setattr(h, "_GOLDENS", tmp_path / "goldens")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "app"))
+    monkeypatch.setenv("DUCKY_TESTS_ISOLATED_APPDATA", "1")
+    shot = tmp_path / "a b.png"
+    b64 = base64.urlsafe_b64encode(str(shot).encode()).decode().rstrip("=")
+    reply = {"path": str(shot), "posix": shot.as_posix(), "repo": str(h._REPO / "x"),
+             "url": f"http://h/project-media/abs%3A{h.quote(shot.as_posix(), safe='')}",
+             "media": f"http://h/workflow-media/ab12/{b64}/a%20b.png"}
+    h._record("t.py::test_x", "m#1", (200, reply))
+    stored = gzip.decompress((tmp_path / "goldens" / "t.json.gz").read_bytes()).decode()
+    assert str(tmp_path.name) not in stored and h._REPO.name not in stored
+    assert h._replay("t.py::test_x", "m#1") == (200, reply)
+
+
 def test_rust_backend_starts_and_reports_health(rust) -> None:
     status, body = rust.request("/__rs/health")
     assert status == 200 and body["ok"] is True and body["pid"] == rust.proc.pid

@@ -3,6 +3,9 @@
 The web UI calls these methods by name, and any other backend that serves the window has
 to answer the same calls. After an intended change, regenerate api_contract.json from
 ducky_app/:  python -m frontend.ui_web.test_api_contract
+
+A method deleted from Python because Rust serves it (R7.3) stays in the contract: the
+web UI still calls it, and ``rust_methods.txt`` must list it.
 """
 
 from __future__ import annotations
@@ -40,9 +43,21 @@ def _contract() -> dict:
     return json.loads(CONTRACT.read_text(encoding="utf-8"))
 
 
+RUST_METHODS = Path(__file__).resolve().parents[3] / "native_launcher" / "crates" / "server" / "src" / "rust_methods.txt"
+
+
+def rust_only(contract: dict) -> dict[str, list[str]]:
+    """The contract's methods Python no longer has: each one Rust's to serve."""
+    return {name: params for name, params in contract.items() if not hasattr(PanelApi, name)}
+
+
 def test_surface_matches_the_contract() -> None:
-    d = diff(_contract(), surface())
+    contract = _contract()
+    gone = rust_only(contract)
+    d = diff({k: v for k, v in contract.items() if k not in gone}, surface())
     assert not any(d.values()), f"PanelApi changed: {d}. Regenerate: python -m frontend.ui_web.test_api_contract"
+    served = set(RUST_METHODS.read_text(encoding="utf-8").split())
+    assert sorted(set(gone) - served) == [], "gone from Python and not served by Rust"
 
 
 def test_an_added_removed_or_changed_method_is_named() -> None:
@@ -60,5 +75,5 @@ def test_a_new_method_on_the_class_shows_as_added() -> None:
 
 
 if __name__ == "__main__":
-    CONTRACT.write_text(json.dumps(surface(), indent=1) + "\n", encoding="utf-8")
+    CONTRACT.write_text(json.dumps(dict(sorted({**rust_only(_contract()), **surface()}.items())), indent=1) + "\n", encoding="utf-8")
     print(f"{CONTRACT.name}: {len(surface())} methods")

@@ -8,14 +8,18 @@ process; ``RustBackend`` posts it to a Ducky-Backend it started. Build that with
 
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, unquote
 
 _REPO = Path(__file__).resolve().parents[3]
 _EXE = "Ducky-Backend.exe" if sys.platform == "win32" else "Ducky-Backend"
@@ -32,19 +36,130 @@ def backend_exe() -> Path | None:
     return max(built, key=lambda p: p.stat().st_mtime, default=None)
 
 
+_GOLDENS = Path(__file__).resolve().parent / "goldens"
+
+
+def _golden_file(test_id: str) -> tuple[Path, str]:
+    path, _, name = test_id.partition("::")
+    return _GOLDENS / f"{Path(path).stem}.json.gz", name
+
+
+def _load(path: Path) -> dict:
+    return json.loads(gzip.decompress(path.read_bytes())) if path.is_file() else {}
+
+
+def _paths(raw: bool = False) -> list[tuple[str, str]]:
+    """(machine path as written in JSON, placeholder): no golden holds this PC's paths.
+    ``<BASE>`` is pytest's base temp folder, the parent of the test's app data folder.
+    ``raw``: the paths as plain text (not JSON), native and forward-slash only."""
+    roots = [(_REPO, "<REPO>")]
+    if os.environ.get("DUCKY_TESTS_ISOLATED_APPDATA"):
+        roots.insert(0, (Path(os.environ["LOCALAPPDATA"]).parent, "<BASE>"))
+    # one mark per spelling: native, forward slashes, and both URL-quoted (media links)
+    out: list[tuple[str, str]] = []
+    for root, mark in roots:
+        native, posix = str(root), root.as_posix()
+        spellings = ((native, ""), (posix, "/")) if raw else (
+            (native, ""), (posix, "/"), (quote(posix, safe=""), "%/"), (quote(native, safe=""), "%"))
+        for form, tag in spellings:
+            form = form if raw else json.dumps(form)[1:-1]
+            if all(form != seen for seen, _ in out):
+                out.append((form, f"{mark[:-1]}{tag}>"))
+    return out
+
+
+# /workflow-media/<token>/<base64url of the file's path>/: kept as b64:<quoted path with marks>
+_MEDIA = re.compile(r"(/workflow-media/[0-9a-f]+/)([A-Za-z0-9_-]+)(?=/)")
+_MEDIA_MARKED = re.compile(r"(/workflow-media/[0-9a-f]+/)b64:([^/\"]+)")
+
+
+def _mark_media(match: re.Match) -> str:
+    try:
+        path = base64.urlsafe_b64decode(match[2] + "=" * (-len(match[2]) % 4)).decode()
+    except ValueError:
+        return match[0]
+    for form, mark in _paths(raw=True):
+        path = path.replace(form, mark)
+    return f"{match[1]}b64:{quote(path, safe='')}"
+
+
+def _unmark_media(match: re.Match) -> str:
+    path = unquote(match[2])
+    for form, mark in _paths(raw=True):
+        path = path.replace(mark, form)
+    return match[1] + base64.urlsafe_b64encode(path.encode()).decode().rstrip("=")
+
+
+def _record(test_id: str, key: str, answer: Answer) -> None:
+    path, name = _golden_file(test_id)
+    goldens = _load(path)
+    text = _MEDIA.sub(_mark_media, json.dumps(list(answer), default=str))
+    for form, mark in _paths():
+        text = text.replace(form, mark)
+    goldens.setdefault(name, {})[key] = json.loads(text)
+    path.parent.mkdir(exist_ok=True)
+    data = (json.dumps(goldens, indent=1, sort_keys=True) + "\n").encode()
+    path.write_bytes(gzip.compress(data, mtime=0))  # mtime=0: same answers, same bytes
+
+
+def _replay(test_id: str, key: str, missing_ok: bool = False) -> Answer | None:
+    path, name = _golden_file(test_id)
+    goldens = _load(path)
+    if key not in goldens.get(name, {}):
+        if missing_ok:
+            return None
+        raise AssertionError(f"{test_id}: Python has no {key.partition('#')[0]} and no golden {key} in {path.name}")
+    text = json.dumps(goldens[name][key])
+    for form, mark in _paths():
+        text = text.replace(mark, form)
+    status, reply = json.loads(_MEDIA_MARKED.sub(_unmark_media, text))
+    return status, reply
+
+
 class PythonBackend:
+    """Python's answer. A method R7.3 deleted from Python (Rust serves it) answers from
+    ``goldens/<test file>.json``: Python's own answers, recorded before the delete by a run
+    with ``PARITY_RECORD=<defining module>,...`` (e.g. ``panel_api_video``)."""
+
     name = "python"
 
-    def __init__(self) -> None:
+    def __init__(self, test_id: str = "") -> None:
         from frontend.ui_web.panel_api import PanelApi
 
         self.api = PanelApi.__new__(PanelApi)  # no __init__: no plugins, models or window
+        # pytest's own name for the running test, "<file>::<test> (call)", when none is given
+        self.test_id = test_id or os.environ.get("PYTEST_CURRENT_TEST", "").rpartition(" ")[0]
+        self._calls: dict[str, int] = {}
 
     def call(self, method: str, *args: Any) -> Answer:
+        import inspect
+
         from frontend.duckyos_account import call_panel_method
         from frontend.ui_web.remote_link.requests import call_once
 
-        return call_once(None, {"args": list(args)}, lambda: call_panel_method(self.api, method, list(args)))
+        self._calls[method] = self._calls.get(method, 0) + 1
+        key = f"{method}#{self._calls[method]}"
+        fn = getattr(type(self.api), method, None)
+        # no golden for a method Python never had: Python's own unknown-method answer
+        if fn is None and (golden := _replay(self.test_id, key, missing_ok=True)) is not None:
+            return golden
+        answer = call_once(None, {"args": list(args)}, lambda: call_panel_method(self.api, method, list(args)))
+        record = os.environ.get("PARITY_RECORD", "").split(",")
+        if fn is not None and self.test_id and inspect.unwrap(fn).__module__.rpartition(".")[2] in record:
+            _record(self.test_id, key, answer)
+        return answer
+
+    def after(self, method: str, read: Any) -> Any:
+        """``read()`` of what Python's last ``method`` call left behind (rows, files), or its
+        golden once Python has no ``method``."""
+        self._calls[f"{method}:after"] = n = self._calls.get(f"{method}:after", 0) + 1
+        key = f"{method}:after#{n}"
+        if getattr(type(self.api), method, None) is None:
+            return _replay(self.test_id, key)[1]
+        value = read()
+        if os.environ.get("PARITY_RECORD") and self.test_id:
+            _record(self.test_id, key, (0, value))
+        return value
 
 
 class RustBackend:

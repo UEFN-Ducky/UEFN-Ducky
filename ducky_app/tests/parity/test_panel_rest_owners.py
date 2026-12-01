@@ -14,6 +14,7 @@ from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
 _CONTRACT = _HERE.parents[1] / "frontend" / "ui_web" / "api_contract.json"
+_RUST_METHODS = _HERE.parents[2] / "native_launcher" / "crates" / "server" / "src" / "rust_methods.txt"
 
 STEPS = {
     "R2.2", "R2.3", "R2.4", "R2.6a", "R2.6b", "R2.6c", "R2.6d", "R2.6e", "R2.6f", "R2.6g", "R2.6h",
@@ -198,14 +199,18 @@ def _module_key(module: str) -> str:
 
 
 def owner_table() -> dict[str, str]:
-    """Each contract method -> its owner step ("" when nothing owns it)."""
+    """Each contract method -> its owner step ("" when nothing owns it). A method R7.3
+    deleted from Python is R7.3's once Rust's method list has it."""
     from frontend.ui_web.panel_api import PanelApi
 
+    rust = set(_RUST_METHODS.read_text(encoding="utf-8").split())
     table = {}
     for name in json.loads(_CONTRACT.read_text(encoding="utf-8")):
         func = getattr(PanelApi, name, None)
-        module = _module_key(inspect.unwrap(func).__module__) if func is not None else ""
-        table[name] = BY_METHOD.get(name) or OWNERS.get(module, "")
+        if func is None:
+            table[name] = BY_METHOD.get(name) or ("R7.3" if name in rust else "")
+            continue
+        table[name] = BY_METHOD.get(name) or OWNERS.get(_module_key(inspect.unwrap(func).__module__), "")
     return table
 
 
