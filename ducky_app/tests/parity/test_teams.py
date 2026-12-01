@@ -26,6 +26,14 @@ def _chat(conv_id: str, **fields: Any) -> dict:
     return {"id": conv_id, "title": "Chat " + conv_id, "folder_id": "", "created": 10.0, "updated": 20.0, "sort_order": 1.0, **fields}
 
 
+@pytest.fixture(autouse=True)
+def _project_roots(monkeypatch):
+    """test_files_writer's lanes.reset_for_tests() leaves no project roots; put the app's back."""
+    from backend.workspace import lanes
+
+    monkeypatch.setattr(lanes, "_roots_source", lanes._default_project_roots)
+
+
 @pytest.fixture
 def team(rust_store, python, account, monkeypatch, tmp_path):
     """A group (lead, m1, m2) with lanes, under fresh ids, on a temp island (never the

@@ -42,6 +42,14 @@ _PLAN = {
                "children": [{"id": "a", "content": "First", "status": "pending", "kind": "step", "body_markdown": "", "children": []}]}],
 }
 
+@pytest.fixture(autouse=True)
+def _project_roots(monkeypatch):
+    """test_files_writer's lanes.reset_for_tests() leaves no project roots; put the app's back."""
+    from backend.workspace import lanes
+
+    monkeypatch.setattr(lanes, "_roots_source", lanes._default_project_roots)
+
+
 _CALLS = [
     ("ducky_group_members", {"group_id": " hub "}),
     ("ducky_group_members", {"group_id": "loner"}),
