@@ -17,6 +17,7 @@ fails again (and its mark goes) the day the answers agree.
 from __future__ import annotations
 
 import base64
+import re
 import sys
 import threading
 from pathlib import Path
@@ -171,22 +172,7 @@ WINDOW_ONLY: list[tuple[str, tuple]] = [
     ("voice_win_stt_cancel", ("no-such-session",)),
 ]
 
-_DISABLED = (
-    "R5 plugins/host_llm.rs: Python's llm_start refuses an unknown or disabled plugin at once "
-    "(\"Plugin '<id>' disabled\"); Rust starts a job and fails later on the model"
-)
-KNOWN_GAPS: dict[str, str] = {
-    "plugin_llm_complete": _DISABLED,
-    "plugin_llm_start": _DISABLED,
-    "get_listener_status": (
-        "R3-S bridge/status.rs: answers version '0.1.0' (the crate's, not the app's __version__) "
-        "and leaves out Python's plugin_people"
-    ),
-    "copy_support_dump": (
-        "app_services/support_dump.rs key_line: Python lists the plugins' llm_providers "
-        "('(none)' with none); Rust asks get_key_status, which answers an error here: '(unavailable)'"
-    ),
-}
+KNOWN_GAPS: dict[str, str] = {}
 
 
 @pytest.fixture
@@ -214,6 +200,8 @@ def windowless_python(python, monkeypatch):
 def _answer(call: Callable[..., Any], method: str, args: tuple, ignore: tuple[str, ...]) -> Any:
     status, reply = plain(call(method, *args))
     result = reply.get("result") if isinstance(reply, dict) else None
+    if isinstance(result, str):  # copy_support_dump's header clock: the two calls run seconds apart
+        reply = {**reply, "result": re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", "<when>", result)}
     if ignore and isinstance(result, dict):
         reply = {**reply, "result": {k: v for k, v in result.items() if k not in ignore}}
     return status, reply
