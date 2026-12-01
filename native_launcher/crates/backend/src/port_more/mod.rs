@@ -100,6 +100,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         shell::set_import_drop_target => "set_import_drop_target",
         shell::read_import_drop_target => "read_import_drop_target",
         shell::starter_llm_onboard_pending => "starter_llm_onboard_pending",
+        shell::open_project_file => "open_project_file",
     }
 }
 

@@ -82,6 +82,14 @@ def test_a_project_path_is_shown_in_its_folder(rust_store, python, opened, tmp_p
         _same_opening(python, rust_store, opened, "open_project_path_in_explorer", rel)
 
 
+def test_a_project_file_opens_with_its_program(rust_store, python, opened, tmp_path) -> None:
+    _island(tmp_path)
+    _same_opening(python, rust_store, opened, "open_project_file", "Content/Meshes/Rock.uasset")
+    # A folder, a missing file and a path out of the project are refused alike.
+    for rel in ("Content/Meshes", "Content/Nope.uasset", "../elsewhere.txt"):
+        _same_opening(python, rust_store, opened, "open_project_file", rel)
+
+
 def test_the_download_page(rust_store, python, opened) -> None:
     _same_opening(python, rust_store, opened, "open_download_page")
 

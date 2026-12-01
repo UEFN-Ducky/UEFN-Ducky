@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 use super::{project_root, text, Fields, Out};
 use crate::api::chats::tools::flavor;
 use crate::api::file_kinds::file_name;
-use crate::api::project_paths::{documents_dir, island_mount_name, normalize, project_slug, UEFN};
+use crate::api::project_paths::{documents_dir, island_mount_name, normalize, project_slug, under, UEFN};
+use crate::files::paths::pyrepr;
 use crate::api::Api;
 use crate::bridge::listener::listener;
 use crate::panel_rest::os::{explorer_argv, launch};
@@ -82,6 +83,28 @@ pub(super) async fn open_mcp_plugins_folder(api: Arc<Api>, _args: Fields) -> Out
 pub(super) async fn open_project_path_in_explorer(api: Arc<Api>, args: Fields) -> Out {
     let path = crate::api::project_files::resolve_file_path(&api, text(&args, "relative_path")).await?;
     blocking(move || reveal(&path.to_string_lossy())).await
+}
+
+/// `open_project_file`: a file in the open project (or an `abs:` workspace file) with its
+/// default program.
+pub(super) async fn open_project_file(api: Arc<Api>, args: Fields) -> Out {
+    let rel = text(&args, "relative_path");
+    let target = crate::api::project_files::resolve_file_path(&api, rel.clone()).await?;
+    let root = project_root(&api).await;
+    let abs = rel.trim().replace('\\', "/").to_lowercase().starts_with("abs:");
+    tokio::task::spawn_blocking(move || {
+        if !abs && (root.trim().is_empty() || !under(&target, Path::new(&root))) {
+            return Err(format!("Path is outside the project: {}", pyrepr(&rel)));
+        }
+        if !target.is_file() {
+            return Err(format!("Not a file: {rel}"));
+        }
+        let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        launch(vec![opener.into(), target.to_string_lossy().into_owned()], None);
+        Ok(Value::Null)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// `webbrowser.open(download_page_url())`.
