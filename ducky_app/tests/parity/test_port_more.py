@@ -221,21 +221,20 @@ def test_bridge_jobs(rust_store, python) -> None:
         check_same(python, rust_store, "bridge_job_poll", job_id)
 
 
-def test_a_bridge_job_answers_as_its_method(rust_store, python) -> None:
+def test_a_bridge_job_answers_as_its_method(rust_store) -> None:
+    """Rust alone runs the job (Python has no ``tester_results`` now): the job's last poll is
+    the method's own answer, which ``test_tools_tester.py`` holds against Python's."""
     import time
 
-    answers = []
-    for backend in (python, rust_store):
-        started = _result(backend.call("bridge_job_start", "tester_results", [10, 0]))
-        assert started["ok"] and started["pending"]
-        for _ in range(100):
-            polled = _result(backend.call("bridge_job_poll", started["job_id"]))
-            if not polled.get("pending"):
-                break
-            time.sleep(0.05)
-        polled.pop("job_id")
-        answers.append(polled)
-    assert answers[0] == answers[1]
+    started = _result(rust_store.call("bridge_job_start", "tester_results", [10, 0]))
+    assert started["ok"] and started["pending"]
+    for _ in range(100):
+        polled = _result(rust_store.call("bridge_job_poll", started["job_id"]))
+        if not polled.get("pending"):
+            break
+        time.sleep(0.05)
+    assert polled.pop("job_id") == started["job_id"] and polled.pop("pending") is False
+    assert polled == _result(rust_store.call("tester_results", 10, 0))
 
 
 def test_skill_packs(rust_store, python) -> None:
