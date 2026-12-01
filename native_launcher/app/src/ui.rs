@@ -141,7 +141,11 @@ fn start_rust_backend(
         return None;
     }
     let (tx, rx) = mpsc::channel();
-    let cfg = supervisor::Config::helper(exe, app_data);
+    let mut cfg = supervisor::Config::helper(exe, app_data);
+    // `lsp_detect::SHIPPED_ENV`: the verse-lsp this build ships, when it ships one.
+    if let Some(bin) = start::verse_lsp_bin(&backend_exe()) {
+        cfg.env.push(("DUCKY_VERSE_LSP_BIN".into(), bin.to_string_lossy().into_owned()));
+    }
     std::thread::spawn(move || supervise_rust(cfg, gate, rx, ui, wake));
     Some(tx)
 }

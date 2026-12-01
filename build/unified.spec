@@ -231,6 +231,14 @@ if _appearance_builtin_profiles.is_file():
 _bundled_agent_profiles = FRONTEND / "bundled_agent_profiles.json"
 if _bundled_agent_profiles.is_file():
     _datas.append((str(_bundled_agent_profiles), "frontend"))
+# Epic's verse-lsp, when the builder extracted it (scripts/extract_vscode_ext.py): the
+# launcher names this folder to Ducky-Backend (DUCKY_VERSE_LSP_BIN). Without it the app
+# takes the copy from the person's UEFN install, as before.
+_verse_lsp_bin = FRONTEND / "ui_web" / "verse_editor" / "lsp" / "bin" / "win64"
+if not LINUX and not MAC and _verse_lsp_bin.is_dir():
+    for path in sorted(_verse_lsp_bin.iterdir()):
+        if path.is_file():
+            _datas.append((str(path), "frontend/ui_web/verse_editor/lsp/bin/win64"))
 _panel_archive = os.environ.get("UEFN_DUCKY_PANEL_ARCHIVE", "").strip()
 if not _panel_archive or not Path(_panel_archive).is_file():
     raise RuntimeError("unified.spec: panel recovery archive missing; run build_exes.py")

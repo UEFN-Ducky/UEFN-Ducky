@@ -136,6 +136,14 @@ pub fn web_dist(backend_exe: &Path) -> Option<PathBuf> {
         .find(|d| d.join("index.html").is_file())
 }
 
+/// The verse-lsp folder a build ships (`verse_editor/lsp/detect.py`'s `_BUILTIN_BIN`), in the
+/// same layouts as [`web_dist`]: Ducky-Backend gets it as `DUCKY_VERSE_LSP_BIN`.
+pub fn verse_lsp_bin(backend_exe: &Path) -> Option<PathBuf> {
+    let dir = backend_exe.parent()?;
+    let rel = ["frontend", "ui_web", "verse_editor", "lsp", "bin", "win64"].iter().collect::<PathBuf>();
+    [dir.join("_internal").join(&rel), dir.join(&rel), dir.join("ducky_app").join(&rel)].into_iter().find(|d| d.is_dir())
+}
+
 /// A downloaded version's folder under app data: the one of `versions/app`, `app.next`
 /// and `app.previous` whose `.ready` names that version (`app_versions.version_dir`), else
 /// `versions/app-<v>` (1.2.529 and older).
@@ -293,6 +301,17 @@ mod tests {
 
     fn err(code: i32) -> Option<Result<Hello, StartError>> {
         Some(Err(StartError { code, reason: format!("code {code}") }))
+    }
+
+    #[test]
+    fn the_shipped_verse_lsp_folder_is_found_beside_the_backend() {
+        let root = std::env::temp_dir().join(format!("ducky-lsp-bin-{}", std::process::id()));
+        let exe = root.join("UEFN-Ducky.exe");
+        assert_eq!(verse_lsp_bin(&exe), None);
+        let bin = root.join("_internal/frontend/ui_web/verse_editor/lsp/bin/win64");
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(verse_lsp_bin(&exe), Some(bin));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
