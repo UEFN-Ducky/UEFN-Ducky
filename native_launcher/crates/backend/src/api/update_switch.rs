@@ -318,6 +318,10 @@ pub async fn check_and_stage(api: &Arc<Api>) -> bool {
         return false;
     };
     let version = pystr(&update["version"]).trim().to_string();
+    // A version rolled back from (its backend missed the hello) is never fetched again.
+    if versions.is_bad(&version) {
+        return false;
+    }
     set("downloading", Some(version.clone()), String::new());
     super::progress(0, 0);
     let base = update_base(api).await.unwrap_or_default();

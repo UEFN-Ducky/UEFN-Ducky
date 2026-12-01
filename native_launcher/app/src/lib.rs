@@ -9,6 +9,7 @@ pub mod exit;
 pub mod linux;
 pub mod page;
 pub mod repoint;
+pub mod rollback;
 pub mod start;
 pub mod starts;
 pub mod trim;

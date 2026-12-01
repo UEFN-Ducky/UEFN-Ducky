@@ -92,6 +92,8 @@ struct Ui {
     /// The Rust backend's stdin: page calls named in `rust_names` go there.
     to_rust: Option<Sender<ToSup>>,
     rust_names: HashSet<String>,
+    /// The Rust backend said hello at least once (a later loss is no failed update).
+    rust_seen: bool,
     from_sup: Option<Receiver<ToUi>>,
     sup_thread: Option<JoinHandle<()>>,
     started: Option<Result<(Hello, Option<u32>), StartError>>,
@@ -235,6 +237,7 @@ impl UiHost {
                 to_sup: None,
                 to_rust: None,
                 rust_names: HashSet::new(),
+                rust_seen: false,
                 from_sup: None,
                 sup_thread: None,
                 started: None,
@@ -507,16 +510,41 @@ fn drain_backend() {
             }
             Some(ToUi::Step(step)) => on_step(step),
             Some(ToUi::Rust(names)) => {
-                with(|u| match names {
-                    Some(names) => u.rust_names = rust_names(names),
+                let missed = with(|u| match names {
+                    Some(names) => {
+                        u.rust_seen = true;
+                        u.rust_names = rust_names(names);
+                        false
+                    }
                     None => {
                         u.rust_names.clear();
                         u.to_rust = None;
+                        // (a launcher already ending stopped it itself)
+                        !u.rust_seen && u.end.is_none()
                     }
                 });
+                if missed == Some(true) {
+                    roll_back_update();
+                }
             }
             None => return,
         }
+    }
+}
+
+/// The Rust backend missed its hello: a start right after an update goes back to the
+/// version it came from (marked good, this one bad) and this launcher exits.
+fn roll_back_update() {
+    let from = std::env::var(crate::rollback::SWITCHED_FROM_ENV).unwrap_or_default();
+    let app_data = with(|u| u.app_data.clone()).unwrap_or_default();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let Some(spawn) = crate::rollback::plan(&app_data, &from, crate::APP_VERSION, std::process::id(), &args) else {
+        return;
+    };
+    let started = spawn.start().is_ok();
+    with(|u| u.record.stage(if started { "rolled_back" } else { "roll_back_failed" }));
+    if started {
+        end_with(End::Exited);
     }
 }
 
