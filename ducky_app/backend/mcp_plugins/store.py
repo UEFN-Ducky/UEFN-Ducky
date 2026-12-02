@@ -9,6 +9,7 @@ in bundled ``frontend/mcp_plugins/*/plugin.json``. Legacy per-folder
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -251,8 +252,10 @@ def _read_servers() -> dict[str, Any] | None:
     return None
 
 
-def _write_servers(servers: dict[str, Any]) -> None:
-    _rows().mcp_servers_replace({str(k): dict(v) for k, v in servers.items() if isinstance(v, dict)})
+def _write_servers(servers: dict[str, Any], **expect: Any) -> None:
+    """``expect=<rows read>`` (None: none yet): saved only if the rows are still those."""
+    if not _rows().mcp_servers_replace({str(k): dict(v) for k, v in servers.items() if isinstance(v, dict)}, **expect):
+        return
     # Projection for support / Open folder; never read back.
     try:
         _write_json(mcp_config_path(), {"mcpServers": servers})
@@ -489,6 +492,7 @@ def ensure_mcp_config() -> Path:
     if current is not None:
         if True:
             servers = current
+            read = copy.deepcopy(current)
             before = json.dumps(servers, sort_keys=True)
             _seed_catalog_into_servers(servers)
             _retire_moved_to_desktop_plugin_mcp(servers)
@@ -504,7 +508,7 @@ def ensure_mcp_config() -> Path:
                     del servers[sid]
             heal_http_port_conflicts(servers)
             if json.dumps(servers, sort_keys=True) != before:
-                _write_servers(servers)
+                _write_servers(servers, expect=read)
             return path
 
     # First-time: migrate legacy folders, then seed catalog.
@@ -513,7 +517,7 @@ def ensure_mcp_config() -> Path:
     _seed_catalog_into_servers(servers)
     _retire_moved_to_desktop_plugin_mcp(servers)
     heal_http_port_conflicts(servers)
-    _write_servers(servers)
+    _write_servers(servers, expect=None)
     return path
 
 

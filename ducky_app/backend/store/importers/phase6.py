@@ -18,6 +18,9 @@ def import_mcp_servers(root: Path) -> dict[str, Any]:
     from backend.mcp_plugins.store import mcp_config_path
 
     path = mcp_config_path()
+    # Rows already saved: the file is their export, and importing it could only undo a save.
+    if misc.mcp_servers_present():
+        return {"source": str(path), "found": False, "kept_rows": True}
     data = _read_json(path)
     servers = data.get("mcpServers") if isinstance(data, dict) else None
     if not isinstance(servers, dict):

@@ -145,6 +145,10 @@ pub async fn ensure(store: &Store, root: &Path, name: &str) -> Result<Option<Val
 async fn import_mcp_servers(store: &Store, root: &Path) -> Result<Value> {
     let path = root.join("mcp.json");
     let source = path.to_string_lossy().into_owned();
+    // Rows already saved: the file is their export, and importing it could only undo a save.
+    if misc::mcp_servers_present(store).await? {
+        return Ok(json!({"source": source, "found": false, "kept_rows": true}));
+    }
     let data = blocking(move || Ok(std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()))).await?;
     let Some(Value::Object(servers)) = data.as_ref().and_then(|d| d.get("mcpServers")).cloned() else {
         return Ok(json!({"source": source, "found": false}));

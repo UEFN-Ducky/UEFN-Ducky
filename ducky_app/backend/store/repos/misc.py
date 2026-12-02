@@ -22,11 +22,19 @@ def mcp_servers_get() -> dict[str, dict[str, Any]]:
     return out
 
 
-def mcp_servers_replace(servers: dict[str, dict[str, Any]]) -> None:
+_ANY: Any = object()
+
+
+def mcp_servers_replace(servers: dict[str, dict[str, Any]], expect: Any = _ANY) -> bool:
+    """Save the rows; False (nothing saved) when ``expect`` is given and the stored rows
+    (None: none saved yet) are no longer what it says: the caller's read is stale, and its
+    save would undo the one that landed in between."""
     conn = db.connect()
-    current = mcp_servers_get()
     now = time.time()
     with db.write_txn(conn):
+        current = mcp_servers_get()
+        if expect is not _ANY and (current if mcp_servers_present() else None) != expect:
+            return False
         # "A config exists" even when it holds zero servers — the old file could be
         # ``{"mcpServers": {}}``; without this every boot would re-seed the catalog.
         conn.execute(
@@ -43,6 +51,7 @@ def mcp_servers_replace(servers: dict[str, dict[str, Any]]) -> None:
                 "ON CONFLICT(id) DO UPDATE SET block=excluded.block, updated=excluded.updated",
                 (sid, json.dumps(block, ensure_ascii=False), now),
             )
+    return True
 
 
 def mcp_servers_present() -> bool:

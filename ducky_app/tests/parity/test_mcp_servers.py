@@ -62,7 +62,7 @@ def test_the_seed_and_the_settings_rows_match(rust, py, monkeypatch) -> None:
     for current, key in ((copy.deepcopy(SERVERS), "ensured"), (None, "first")):
         written = {}
         monkeypatch.setattr(py, "_read_servers", lambda current=current: current)
-        monkeypatch.setattr(py, "_write_servers", lambda s: written.update(servers=copy.deepcopy(s)))
+        monkeypatch.setattr(py, "_write_servers", lambda s, **_expect: written.update(servers=copy.deepcopy(s)))
         monkeypatch.setattr(py, "_migrate_legacy_folders_into_config", lambda: {"mcpServers": {}})
         py.ensure_mcp_config()
         if key == "first":

@@ -62,6 +62,9 @@ def _no_running_app(monkeypatch):
     background threads off, without them a full run runs out of threads."""
     for name in ("UEFN_DUCKY_PANEL_PORT", "UEFN_DUCKY_PROJECT_ROOT"):
         monkeypatch.delenv(name, raising=False)
+    # ponytail: off Windows Python hides UEFN-only tools when no UEFN can run here; Rust lists
+    # them all (no Proton / linked-PC route yet). Both answer as with a local UEFN.
+    monkeypatch.setenv("UEFN_DUCKY_UEFN_ROUTE", "local")
 
 
 @pytest.fixture

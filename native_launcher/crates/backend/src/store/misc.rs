@@ -27,31 +27,54 @@ pub async fn mcp_servers_get(store: &Store) -> Result<Map<String, Value>> {
     store.readers.read(mcp_servers).await
 }
 
+fn put_mcp_servers(conn: &Connection, current: &Map<String, Value>, servers: &Map<String, Value>) -> rusqlite::Result<()> {
+    let now = now();
+    // "A config exists" even when it holds zero servers; without this every boot
+    // would seed the catalog again.
+    conn.execute(
+        "INSERT INTO meta(key, value, updated) VALUES ('mcp_servers_seeded', '1', ?1) ON CONFLICT(key) DO NOTHING",
+        [now],
+    )?;
+    for id in current.keys().filter(|id| !servers.contains_key(*id)) {
+        conn.execute("DELETE FROM mcp_servers WHERE id=?1", [id])?;
+    }
+    for (id, block) in servers {
+        if current.get(id).is_some_and(|have| py_eq(have, block)) {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO mcp_servers(id, block, updated) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(id) DO UPDATE SET block=excluded.block, updated=excluded.updated",
+            params![id, dumps(block), now],
+        )?;
+    }
+    Ok(())
+}
+
 pub async fn mcp_servers_replace(store: &Store, servers: Map<String, Value>) -> Result<()> {
     store
         .writer
-        .write("misc::mcp_servers_replace", move |conn| {
-            let (current, now) = (mcp_servers(conn)?, now());
-            // "A config exists" even when it holds zero servers; without this every boot
-            // would seed the catalog again.
-            conn.execute(
-                "INSERT INTO meta(key, value, updated) VALUES ('mcp_servers_seeded', '1', ?1) ON CONFLICT(key) DO NOTHING",
-                [now],
-            )?;
-            for id in current.keys().filter(|id| !servers.contains_key(*id)) {
-                conn.execute("DELETE FROM mcp_servers WHERE id=?1", [id])?;
+        .write("misc::mcp_servers_replace", move |conn| put_mcp_servers(conn, &mcp_servers(conn)?, &servers))
+        .await
+}
+
+/// The rows read, changed and saved in one write transaction: `change` gets the stored rows
+/// and answers the rows to save (None: keep them) and what to return. A read, then a
+/// separate save, would put back rows read before a save that landed in between.
+pub async fn mcp_servers_update<T, F>(store: &Store, change: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Map<String, Value>) -> (Option<Map<String, Value>>, T) + Send + 'static,
+{
+    store
+        .writer
+        .write("misc::mcp_servers_update", move |conn| {
+            let current = mcp_servers(conn)?;
+            let (save, out) = change(current.clone());
+            if let Some(servers) = save {
+                put_mcp_servers(conn, &current, &servers)?;
             }
-            for (id, block) in &servers {
-                if current.get(id).is_some_and(|have| py_eq(have, block)) {
-                    continue;
-                }
-                conn.execute(
-                    "INSERT INTO mcp_servers(id, block, updated) VALUES (?1, ?2, ?3) \
-                     ON CONFLICT(id) DO UPDATE SET block=excluded.block, updated=excluded.updated",
-                    params![id, dumps(block), now],
-                )?;
-            }
-            Ok(())
+            Ok(out)
         })
         .await
 }

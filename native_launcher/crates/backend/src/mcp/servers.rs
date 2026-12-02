@@ -675,21 +675,34 @@ fn pair_values(manifest: &Value) -> Vec<Value> {
 }
 
 /// `load_mcp_config`: the rows, seeded and healed (and saved when that changed them).
+/// Read, seed and save in one write transaction: a save that lands meanwhile is never undone.
 pub async fn load(store: &Store) -> Result<Map<String, Value>, String> {
-    let current = crate::store::misc::mcp_servers_get(store).await.map_err(|e| e.0)?;
-    let (servers, changed) = ensure(Some(current), &catalog().await);
+    let catalog: Vec<Value> = catalog().await.to_vec();
+    let (servers, changed) = crate::store::misc::mcp_servers_update(store, move |current| {
+        let (servers, changed) = ensure(Some(current), &catalog);
+        (changed.then(|| object_rows(&servers)), (servers, changed))
+    })
+    .await
+    .map_err(|e| e.0)?;
     if changed {
-        write(store, &servers).await?;
+        export(&servers).await;
     }
     Ok(validate_config(&json!({"mcpServers": servers}), false).unwrap_or_default())
 }
 
-async fn write(store: &Store, servers: &Map<String, Value>) -> Result<(), String> {
-    let rows: Map<String, Value> = servers.iter().filter(|(_, b)| b.is_object()).map(|(k, v)| (k.clone(), v.clone())).collect();
-    crate::store::misc::mcp_servers_replace(store, rows).await.map_err(|e| e.0)?;
-    // The export for support and Open folder; never read back.
+fn object_rows(servers: &Map<String, Value>) -> Map<String, Value> {
+    servers.iter().filter(|(_, b)| b.is_object()).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// The export for support and Open folder; never read back.
+async fn export(servers: &Map<String, Value>) {
     let doc = Map::from_iter([("mcpServers".to_string(), Value::Object(servers.clone()))]);
     let _ = tokio::fs::write(config_path(), crate::plugins::store::manifest_text(&doc)).await;
+}
+
+async fn write(store: &Store, servers: &Map<String, Value>) -> Result<(), String> {
+    crate::store::misc::mcp_servers_replace(store, object_rows(servers)).await.map_err(|e| e.0)?;
+    export(servers).await;
     Ok(())
 }
 
@@ -725,6 +738,13 @@ pub async fn manifest(store: &Store, server_id: &str) -> Result<Option<Value>, S
         Some(block) => Some(manifest_from_block(&pid, block, entry.as_ref())),
         None => entry,
     })
+}
+
+/// `list_mcp_plugin_manifests`: every stored server's manifest, sorted by id.
+pub async fn manifests(store: &Store) -> Result<Vec<Value>, String> {
+    let servers = load(store).await?;
+    let catalog = catalog().await;
+    Ok(servers.iter().filter(|(_, b)| b.is_object()).map(|(pid, block)| manifest_from_block(pid, block, bundled_entry(&catalog, pid).as_ref())).collect())
 }
 
 /// A server's manifest and its connection with its secrets read (`resolve_server_block`);

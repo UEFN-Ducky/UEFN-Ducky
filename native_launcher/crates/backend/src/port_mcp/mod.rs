@@ -451,6 +451,10 @@ async fn catalog_plugins(api: &Arc<Api>, desktop: &Desktop) -> catalog::Plugins 
     let mut plugins = catalog::Plugins { groups: desktop.groups(&plugins_dir(api)), ..Default::default() };
     let Ok(store) = store(api).await else { return plugins };
     let Ok(stored) = servers::load(store).await else { return plugins };
+    // `ensure_plugin_prefix_cache`: which `prefix__tool` names are nested servers' tools.
+    if let Ok(all) = servers::manifests(store).await {
+        registry::rebuild(&all);
+    }
     for sid in servers::enabled_ids(&stored) {
         if let Ok(Some(manifest)) = servers::manifest(store, &sid).await {
             plugins.plan.extend(registry::plan_tools(&manifest));

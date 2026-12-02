@@ -147,6 +147,9 @@ def site(places, rust_store, python):
         if _windows_only(args):
             return plain(theirs)  # still asked: the recorded answers after it keep their numbers
         root = settings.load_fields().get("uefn_project_root")
+        if method == "fingerprint_project_dirs" and args and isinstance(args[0], list):
+            # one answer per path: a Windows-only path's (above) is left out of both
+            ours, theirs = (_fingerprints_without_windows_only(answer) for answer in (ours, theirs))
         assert plain(ours) == plain(theirs), f"{method}{str(args)[:300]} in {root!r} {_differs(plain(ours), plain(theirs))}"
         return plain(theirs)
 
@@ -172,6 +175,14 @@ def _windows_only(args: tuple) -> bool:
     # an all-caps path found its file on NTFS, which ignores case; ext4 does not
     off_windows = one.startswith(("c:", "/")) or one.endswith(".exe") or given.isupper()
     return one.endswith(".ts") or (sys.platform != "win32" and off_windows)
+
+
+def _fingerprints_without_windows_only(answer: Any) -> Any:
+    status, reply = plain(answer)
+    prints = ((reply or {}).get("result") or {}).get("fingerprints") if isinstance(reply, dict) else None
+    if isinstance(prints, dict):
+        reply["result"]["fingerprints"] = {k: v for k, v in prints.items() if not _windows_only((k,))}
+    return [status, reply]
 
 
 def _walk(site: Any, path: str = "", depth: int = 0) -> list[str]:
