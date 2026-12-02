@@ -42,6 +42,9 @@ def host(monkeypatch, tmp_path):
     monkeypatch.setenv(process_role.ENV, "agent_host")
     monkeypatch.setattr("frontend.settings.default_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(tool_server, "_server", HostMcp)
+    from backend.store import db
+
+    db.connect()  # ducky.db's schema comes from a Ducky-Backend process: made before Popen is barred
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("started a tool-server process"))
     shared_mcp.reset_for_tests()
     yield tmp_path

@@ -144,6 +144,7 @@ def test_python_keeps_saying_it_is_still_at_it_and_reports_a_failure(tmp_path: P
 def test_without_the_rust_backend_nothing_is_upgraded(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv(db.BACKEND_EXE_ENV, str(tmp_path / "nope"))
     assert db.rust_migrator() is None
+    monkeypatch.setattr(db, "_source_migrator", lambda: None)  # no cargo build in this checkout either
     raw = sqlite3.connect(str(tmp_path / "fresh.db"), isolation_level=None)
     try:
         with pytest.raises(db.StoreError, match="only Ducky-Backend upgrades it"):

@@ -12,16 +12,6 @@ import pytest
 if sys.platform == "darwin":
     os.environ.setdefault("PYTHON_KEYRING_BACKEND", "keyring.backends.fail.Keyring")
 
-# ducky.db's schema is made and upgraded only by Ducky-Backend (`migrate`): a source run
-# uses the one it is pointed at, so point tests at the newest local cargo build (CI pins it).
-if not os.environ.get("DUCKY_BACKEND_EXE"):
-    from pathlib import Path
-
-    _exe = "Ducky-Backend.exe" if sys.platform == "win32" else "Ducky-Backend"
-    _built = [p for p in (Path(__file__).resolve().parent.parent / "native_launcher" / "target").glob(f"*/{_exe}")]
-    if _built:
-        os.environ["DUCKY_BACKEND_EXE"] = str(max(_built, key=lambda p: p.stat().st_mtime))
-
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "windows_only(reason): test calls Windows APIs; skipped off Windows")

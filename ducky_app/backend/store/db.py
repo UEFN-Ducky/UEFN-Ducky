@@ -952,14 +952,17 @@ def migrate(conn: sqlite3.Connection) -> int:
     if current > 0:
         _refuse_source_upgrade_of_real_db(conn, current, head)
     # Ducky-Backend makes and upgrades the schema (copy first, one step per transaction).
-    exe = rust_migrator()
+    exe = rust_migrator() or _source_migrator()
     if exe is None:
         raise StoreError(
             f"ducky.db needs schema {head} (it is at {current}) and only Ducky-Backend upgrades it: "
             f"none beside this app, and {BACKEND_EXE_ENV} is not set. Reinstall UEFN Ducky, or build "
             "it (`cargo build -p backend` in native_launcher/) and point DUCKY_BACKEND_EXE at it."
         )
-    return _rust_migrate(conn, [str(exe), "migrate"], head)
+    version = _rust_migrate(conn, [str(exe), "migrate"], head)
+    # this connection kept the migrator's writes in the WAL: fold them into ducky.db now
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return version
 
 
 BACKEND_EXE_ENV = "DUCKY_BACKEND_EXE"
@@ -975,6 +978,17 @@ def rust_migrator() -> Path | None:
         return None
     exe = Path(sys.executable).with_name("Ducky-Backend.exe" if os.name == "nt" else "Ducky-Backend")
     return exe if exe.is_file() else None
+
+
+def _source_migrator() -> Path | None:
+    """A source checkout's newest cargo build (``native_launcher/target/*/Ducky-Backend``),
+    for schema upgrades only: :func:`rust_migrator` stays what IDE configs are told to run."""
+    if getattr(sys, "frozen", False):
+        return None
+    name = "Ducky-Backend.exe" if os.name == "nt" else "Ducky-Backend"
+    target = Path(__file__).resolve().parents[3] / "native_launcher" / "target"
+    built = [p for p in target.glob(f"*/{name}") if p.is_file()]
+    return max(built, key=lambda p: p.stat().st_mtime, default=None)
 
 
 def _rust_migrate(conn: sqlite3.Connection, command: list[str], head: int) -> int:

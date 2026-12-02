@@ -644,6 +644,9 @@ def test_the_app_starts_the_daemon_outside_any_agent(monkeypatch) -> None:
     monkeypatch.setattr(shared_mcp, "_spawned_at", 0.0)
     monkeypatch.setattr(shared_mcp, "_daemon_answers", lambda: False)
     started: list[tuple[list[str], dict]] = []
+    from backend.store import db
+
+    db.connect()  # ducky.db's schema comes from a Ducky-Backend process: made before Popen is faked
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: started.append((cmd, kw["env"])))
 
     assert shared_mcp.start_daemon_from_app() == {"ok": True, "started": True}
@@ -1262,6 +1265,9 @@ def test_host_agents_only_ever_start_their_hosts_daemon(monkeypatch, tmp_path) -
     monkeypatch.setattr(shared_mcp, "_spawned_at", 0.0)
     monkeypatch.setattr(shared_mcp, "_daemon_answers", lambda: False)
     started: list[dict] = []
+    from backend.store import db
+
+    db.connect()  # ducky.db's schema comes from a Ducky-Backend process: made before Popen is faked
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: started.append(kw["env"]))
     monkeypatch.setattr(ad, "_ask_app_to_start", lambda: pytest.fail("asked the app"))
     monkeypatch.setattr(ad.subprocess, "Popen", lambda cmd, **kw: started.append(kw["env"]))

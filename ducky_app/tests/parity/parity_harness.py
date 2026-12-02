@@ -110,6 +110,12 @@ def _replay(test_id: str, key: str, missing_ok: bool = False) -> Answer | None:
             return None
         raise AssertionError(f"{test_id}: Python has no {key.partition('#')[0]} and no golden {key} in {path.name}")
     text = json.dumps(goldens[name][key])
+    if os.environ.get("DUCKY_TESTS_ISOLATED_APPDATA"):
+        # pytest numbers a test's folder by run order (test_x0, test_x1, one per worker):
+        # the recording's number is the one this run gave the same test.
+        here = Path(os.environ["LOCALAPPDATA"]).name
+        stem = re.escape(re.sub(r"\d+$", "", here))
+        text = re.sub(rf"(<BASE[^>]*>(?:\\\\|/|%2F|%5C)){stem}\d+(?![\w-])", lambda m: m[1] + here, text)
     for form, mark in _paths():
         text = text.replace(mark, form)
     status, reply = json.loads(_MEDIA_MARKED.sub(_unmark_media, text))
@@ -223,8 +229,9 @@ class RustBackend:
     name = "rust"
 
     def __init__(self, exe: Path) -> None:
+        # the folder Python's goldens were recorded in: a relative path resolves the same
         self.proc = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                     encoding="utf-8", errors="replace")
+                                     encoding="utf-8", errors="replace", cwd=_REPO / "ducky_app")
         assert self.proc.stdout is not None
         self.origin = json.loads(self.proc.stdout.readline())["origin"]
 

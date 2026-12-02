@@ -66,10 +66,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: native_launcher }
+      # db.migrate finds a source checkout's native_launcher/target/*/Ducky-Backend itself.
       - name: Ducky-Backend
-        run: |
-          cargo build --profile backend -p backend --manifest-path native_launcher/Cargo.toml
-          echo "DUCKY_BACKEND_EXE=${{ github.workspace }}/native_launcher/target/backend/Ducky-Backend" >> "$GITHUB_ENV"
+        run: cargo build --profile backend -p backend --manifest-path native_launcher/Cargo.toml
 
       - name: pytest
         run: xvfb-run -a python -m pytest ducky_app -q -rfEs -n auto -p no:cacheprovider
