@@ -6,12 +6,10 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 
 pub const IS_POSIX: bool = !cfg!(windows);
-const PATH_MARK: &str = "__DUCKY_PATH__";
 /// macOS: Homebrew's folders (Apple Silicon, Intel).
 const MAC_EXTRA_PATH: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 const SEP: char = if cfg!(windows) { ';' } else { ':' };
@@ -45,29 +43,10 @@ pub fn login_dirs(home: Option<&Path>) -> Vec<String> {
     dirs.into_iter().filter(|d| Path::new(d).is_dir()).collect()
 }
 
-/// `path_env.posix_login_path`: PATH as the person's interactive login shell sets it ("" when
-/// it can't say), read once.
+/// `path_env.posix_login_path(path_env._login_shell())`: one read, shared with the terminals
+/// (its own session, stderr dropped, 10 s at most, as Python's).
 fn shell_login_path() -> &'static str {
-    static READ: OnceLock<String> = OnceLock::new();
-    READ.get_or_init(|| {
-        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
-        let mut cmd = std::process::Command::new(shell);
-        cmd.args(["-ilc", &format!("printf \"{PATH_MARK}%s{PATH_MARK}\" \"$PATH\"")]).stdin(std::process::Stdio::null());
-        #[cfg(unix)]
-        {
-            // Its own session: an interactive shell takes over a controlling terminal it shares.
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        // ponytail: no 10 s limit as Python has; a login shell that hangs holds this blocking thread.
-        let out = cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let parts: Vec<&str> = out.split(PATH_MARK).collect();
-        if parts.len() >= 3 {
-            parts[parts.len() - 2].to_string()
-        } else {
-            String::new()
-        }
-    })
+    crate::terminals::path_env::posix_login_path(&crate::terminals::path_env::login_shell())
 }
 
 /// `login_path`: `path` (default: this process's PATH) with [`login_dirs`] appended once.

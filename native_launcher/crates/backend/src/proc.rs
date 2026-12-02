@@ -479,7 +479,8 @@ mod unix {
         let stat = said("vm_stat", &[]);
         // "Mach Virtual Memory Statistics: (page size of 16384 bytes)".
         let page = stat.split("page size of ").nth(1).and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(4096);
-        (total, (listed(&stat, "Pages free:") + listed(&stat, "Pages inactive:")) * page)
+        // psutil's available: inactive + free_count, which counts the speculative pages vm_stat lists apart.
+        (total, (listed(&stat, "Pages free:") + listed(&stat, "Pages speculative:") + listed(&stat, "Pages inactive:")) * page)
     }
 }
 
