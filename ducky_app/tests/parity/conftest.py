@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -15,6 +16,14 @@ from .parity_harness import MIRROR, PythonBackend, RustBackend, backend_exe, che
 # Every backend these tests start leaves the app's `rust_mcp.json` alone (and its `/mcp`
 # tokenless); the MCP tests publish by route, in their own data folder.
 os.environ.setdefault("DUCKY_MCP_PUBLISH", "off")
+
+if sys.platform == "win32":
+    import mimetypes
+
+    # Python reads extra types from this PC's registry; some Windows images map .ts to an
+    # MPEG stream. The backend keeps one table: these tests compare with that table.
+    mimetypes.init()
+    mimetypes.add_type("text/plain", ".ts")
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +66,15 @@ def rust_store(tmp_path, monkeypatch):
 
     # Python keeps the media signing key per process: this test's folder has its own
     monkeypatch.setattr(files, "_key_cache", b"")
+    if sys.platform != "win32":
+        # Linux / macOS seal under a master key, which Python keeps for the whole process: the
+        # backend reads this test's key file (it wins over the keyring), so both seal alike.
+        from backend.agent import secrets
+
+        key_file = secrets.master_key_path()
+        key_file.parent.mkdir(parents=True, exist_ok=True)
+        key_file.write_bytes(secrets._linux_master_key())
+        key_file.chmod(0o600)
     backend = RustBackend(exe)
     MIRROR.append(backend)
     yield backend

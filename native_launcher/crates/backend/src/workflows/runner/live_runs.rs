@@ -73,7 +73,14 @@ fn process_started(pid: u32) -> Option<f64> {
 #[cfg(not(windows))]
 fn process_started(pid: u32) -> Option<f64> {
     // ponytail: no start time off Windows; a live pid counts as the same process.
-    Path::new(&format!("/proc/{pid}")).exists().then_some(0.0)
+    // kill(pid, 0) asks without signalling (macOS has no /proc); EPERM is alive too.
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let pid = i32::try_from(pid).ok().filter(|p| *p > 0)?;
+    // SAFETY: signal 0 only asks whether the process is there.
+    let found = unsafe { kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1);
+    found.then_some(0.0)
 }
 
 fn own_start() -> f64 {

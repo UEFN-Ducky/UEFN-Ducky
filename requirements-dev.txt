@@ -1,5 +1,10 @@
 -r requirements.txt
-pytest>=7.0
+# The parity tests compare with Python's recorded answers: pytest's parameter ids name
+# them, pydantic's errors carry its version, and tiktoken counts the tokens (without it
+# Python guesses). Pinned to the versions they were recorded with.
+pytest==9.0.3
+pydantic==2.13.3
+tiktoken==0.13.0
 # The release runs the suite on every core (-n auto): about 3 minutes instead of 11 to 19.
 pytest-xdist>=3.6
 # A stuck test fails after 10 minutes (pytest.ini timeout = 600) (with its stack) instead of hanging the release.

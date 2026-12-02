@@ -11,3 +11,9 @@
 433f3ef36d562aa04c0fc78dc3cda8b965c4969e:ducky_app/tests/parity/test_api_reports.py:aws-access-token:37
 433f3ef36d562aa04c0fc78dc3cda8b965c4969e:ducky_app/tests/parity/test_api_reports.py:gcp-api-key:37
 433f3ef36d562aa04c0fc78dc3cda8b965c4969e:ducky_app/tests/parity/test_api_reports.py:jwt:38
+
+# MCP tests' made-up env values ("abcdefghij9f2c") that the backends must mask.
+2660fc3f612f13c3c6cd94d290cb409dc14fe47b:ducky_app/tests/parity/test_port_mcp.py:generic-api-key:126
+3cde2b3b89bd86a9e98e7da2b7ad195ee77c3d9c:ducky_app/tests/parity/test_mcp_servers.py:generic-api-key:29
+# terminals/manager.rs test: RFC 6455's sample Sec-WebSocket-Key nonce ("the sample nonce").
+9c3fe6d0940d94c8264cef809a25597bfed4f0a9:native_launcher/crates/backend/src/terminals/manager.rs:generic-api-key:679
