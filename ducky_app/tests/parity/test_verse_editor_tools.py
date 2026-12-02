@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import socket
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,9 @@ from backend.store.repos import settings
 
 from .test_tools_core import first_text
 from .test_verse_editor import _WorkflowServer
+
+# A Mac has no UEFN: its Verse tools point the person at their PC's Ducky.
+pytestmark = pytest.mark.skipif(sys.platform == "darwin", reason="UEFN runs on Windows; a Mac points at the PC")
 
 TOOLS = ("workspace_list_verse_errors", "workspace_open_verse_file", "workspace_compile_verse", "workspace_push_verse_changes")
 NOT_CONNECTED = "UEFN Workflow Server not connected — open the project in UEFN, then retry once"

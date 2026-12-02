@@ -249,6 +249,7 @@ def test_no_project_and_a_missing_project_answer_the_same(site):
 
 
 @pytest.mark.parametrize(("which", "hidden"), _PROJECTS)
+@pytest.mark.skipif(sys.platform == "darwin", reason="a Mac's random temp folder name ('...dmd...') fuzzy-matches 'md' in the digests' full paths")
 def test_quick_open_finds_the_same_paths(site, which, hidden):
     site.open(getattr(site, which), hidden)
     everything = site.same("list_project_file_paths")

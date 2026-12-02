@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import sys
 import threading
 import time
 from typing import Any
@@ -428,6 +429,7 @@ BOX = {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}
     {"box": BOX},
     {"target": "a", "title": "t", "steps": [{"box": BOX, "title": "t"}]},
 ])
+@pytest.mark.skipif(sys.platform == "darwin", reason="Python's window lookup is Windows/X11 only (ctypes.windll); Rust answers")
 def test_a_show_on_another_window_refuses_as_python(project, rust_store, args) -> None:
     """No real window matches, so neither backend draws or captures anything."""
     status, reply = rust_store.request("/__rs/tools/call/ducky_ui_show", {"args": args})

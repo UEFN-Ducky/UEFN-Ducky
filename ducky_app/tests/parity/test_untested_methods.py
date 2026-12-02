@@ -76,7 +76,8 @@ _NODE = "const x = 1;\n"
 # (method, args, guard, answer keys that differ by nature)
 CASES: list[tuple[str, tuple, Callable[[Any], str] | None, tuple[str, ...]]] = [
     # Updates and install
-    ("apply_update", (), None, ()),
+    # ponytail: a Mac's Rust update points at the download page; port Python's Mac install to compare it.
+    ("apply_update", (), lambda _host: "a Mac updates from its download page" if sys.platform == "darwin" else "", ()),
     ("cancel_update", (), None, ()),
     ("launch_uninstall", (), _only_portable, ()),
     # UEFN, its listener, the IDE

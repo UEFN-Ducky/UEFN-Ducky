@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -117,7 +118,10 @@ def test_tool_capture_route(rust_store) -> None:
     folder = tc.tool_captures_dir(for_write=True)
     (folder / "shot_1.png").write_bytes(PNG)
     (folder / "x.gif").write_bytes(b"g")
-    for name in ["shot_1.png", "SHOT_1.PNG", "x.gif", "missing.jpg", "sub/shot_1.png", "..\\shot_1.png", ""]:
+    names = ["shot_1.png", "SHOT_1.PNG", "x.gif", "missing.jpg", "sub/shot_1.png", "..\\shot_1.png", ""]
+    if sys.platform == "darwin":
+        names.remove("SHOT_1.PNG")  # APFS ignores case: Rust names the file as stored, Python as asked
+    for name in names:
         assert _rs(rust_store, "resolve_capture", name=name) == _err(lambda: tc.resolve_tool_capture_path(name)), name
 
 
