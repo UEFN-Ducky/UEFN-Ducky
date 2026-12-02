@@ -4,3 +4,10 @@
 # test_web_lookup.py test token: URL-safe base64 of a public microsoft.com URL (no credential);
 # the test now builds it at run time.
 0dff88e33dd11f16067c19ec9cb1ce0939a7099c:ducky_app/backend/tools/core/test_web_lookup.py:generic-api-key:506
+
+# test_api_reports.py: made-up key shapes (AKIA…, sk_live_0123…, AIza…, the jwt.io sample
+# token) that the crash-report scrubber must remove; none was ever a real credential.
+433f3ef36d562aa04c0fc78dc3cda8b965c4969e:ducky_app/tests/parity/test_api_reports.py:stripe-access-token:36
+433f3ef36d562aa04c0fc78dc3cda8b965c4969e:ducky_app/tests/parity/test_api_reports.py:aws-access-token:37
+433f3ef36d562aa04c0fc78dc3cda8b965c4969e:ducky_app/tests/parity/test_api_reports.py:gcp-api-key:37
+433f3ef36d562aa04c0fc78dc3cda8b965c4969e:ducky_app/tests/parity/test_api_reports.py:jwt:38
