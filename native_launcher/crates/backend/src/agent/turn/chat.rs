@@ -366,13 +366,16 @@ async fn turn_body(
 
     let bound = model.for_chat(&conv, conv_id);
     let model = bound.as_deref().unwrap_or(model);
+    // The steps completed before this turn, read before it starts: read at its first tick's
+    // tool_start instead, a tool that finishes first counted its own tick as done before.
+    let done_before = tick_claim::completed_steps(api, conv_id, "").await;
     let (out, mut events) = mpsc::channel(64);
     let turn = run::run_turn(&cfg, input, model, tools, cancel, out);
     let started = Instant::now();
     let save = async {
         let mut watch = TurnGuards::default();
-        // The plan ticks this turn made, and what was completed before its first one.
-        let (mut ticked, mut done_before): (Vec<String>, Option<BTreeSet<String>>) = (Vec::new(), None);
+        // The plan ticks this turn made.
+        let mut ticked: Vec<String> = Vec::new();
         let mut first_token_s: Option<f64> = None;
         while let Some(event) = events.recv().await {
             if first_token_s.is_none() && matches!(event.kind.as_str(), "text_delta" | "thinking") {
@@ -389,8 +392,7 @@ async fn turn_body(
                             let has_evidence = evidence::has_evidence(&app, &scope, evidence::verse_build_available()).await;
                             let undone = match guards::fake_write_warning(msg, &watch.writes) {
                                 Some(_) => {
-                                    let before = done_before.take().unwrap_or_default();
-                                    let mine: Vec<String> = ticked.iter().filter(|s| !before.contains(*s)).cloned().collect();
+                                    let mine: Vec<String> = ticked.iter().filter(|s| !done_before.contains(*s)).cloned().collect();
                                     let written: Vec<String> = watch.writes.written.iter().cloned().collect();
                                     tick_claim::undo_unearned_ticks(api, conv_id, run_id, &mine, &guards::reply_text(msg), &written, "").await
                                 }
@@ -446,9 +448,6 @@ async fn turn_body(
             let file_edit = match (&event.kind[..], &event.tool) {
                 ("tool_start", Some(rec)) => {
                     watch.tool_start(rec);
-                    if done_before.is_none() && tick_claim::is_tick_tool(&rec.name, &rec.arguments) {
-                        done_before = Some(tick_claim::completed_steps(api, conv_id, "").await);
-                    }
                     None
                 }
                 ("tool_end", Some(rec)) => {
