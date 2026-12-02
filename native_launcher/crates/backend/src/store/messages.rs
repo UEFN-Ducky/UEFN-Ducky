@@ -6,11 +6,12 @@
 //! compressed and sealed, and the row keeps a reference to it (`fmt` 1). Reads put the
 //! fields back, so callers always see the message exactly as it was saved.
 //!
-//! ponytail: no opened-row or opened-part cache as Python keeps; every read opens its
-//! rows. Add one when loading a long chat shows up in a trace.
+//! Opened values are kept ([`opened`]): listing plans or teams reads every chat's title and
+//! state, and each open is a DPAPI call.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
+use std::sync::{LazyLock, Mutex};
 
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -47,13 +48,33 @@ fn chars(text: &str) -> usize {
     text.chars().count()
 }
 
+/// (account, sealed text) → its plaintext, and the bytes kept. A sealed text is new on every
+/// seal, so a kept one never goes stale; another account opens it with its own entropy.
+/// ponytail: emptied whole past OPENED_MAX_BYTES; an LRU if a big account keeps refilling it.
+static OPENED: LazyLock<Mutex<(HashMap<(String, String), String>, usize)>> = LazyLock::new(Default::default);
+const OPENED_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 /// Plaintext of a stored value: sealed ones are opened, rows from before pass as they are.
 pub(super) fn opened(stored: &str, who: &Who) -> Result<String> {
-    if seal::is_sealed(stored) {
-        seal::open_text(stored, &who.entropy)
-    } else {
-        Ok(stored.to_string())
+    if !seal::is_sealed(stored) {
+        return Ok(stored.to_string());
     }
+    let key = (who.id.clone(), stored.to_string());
+    if let Some(plain) = OPENED.lock().unwrap_or_else(|e| e.into_inner()).0.get(&key) {
+        return Ok(plain.clone());
+    }
+    let plain = seal::open_text(stored, &who.entropy)?;
+    let size = key.1.len() + plain.len();
+    if size <= OPENED_MAX_BYTES / 16 {
+        let mut kept = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.1 + size > OPENED_MAX_BYTES {
+            *kept = Default::default();
+        }
+        if kept.0.insert(key, plain.clone()).is_none() {
+            kept.1 += size;
+        }
+    }
+    Ok(plain)
 }
 
 /// `text` sealed for the account; an empty value stays empty (nothing to hide).
@@ -497,4 +518,22 @@ pub fn sync(conn: &Connection, chat: &Chat, messages: &[Value], start: i64, trun
         "dirty_hashes": dirty_hashes, "theirs": theirs,
     });
     Ok(stats.as_object().cloned().unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kept_open_is_the_accounts_own() {
+        let alice = Who { id: "opened-test-alice".into(), entropy: b"alice".to_vec() };
+        let bob = Who { id: "opened-test-bob".into(), entropy: b"bob".to_vec() };
+        let stored = seal::seal_text("a chat title", &alice.entropy).unwrap();
+        assert_eq!(opened(&stored, &alice).unwrap(), "a chat title");
+        assert_eq!(opened(&stored, &alice).unwrap(), "a chat title"); // kept
+        assert!(OPENED.lock().unwrap().0.contains_key(&(alice.id.clone(), stored.clone())));
+        // Alice's open is not Bob's: his entropy does not open her text.
+        assert!(opened(&stored, &bob).is_err());
+        assert_eq!(opened("plain row", &bob).unwrap(), "plain row");
+    }
 }
