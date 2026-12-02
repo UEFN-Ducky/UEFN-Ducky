@@ -77,10 +77,12 @@
     ],
     "requirements-dev.txt": [
       "jsonschema",
+      "pydantic",
       "pytest",
       "pytest-timeout",
       "pytest-xdist",
-      "ruff"
+      "ruff",
+      "tiktoken"
     ]
   },
   "pytest": {

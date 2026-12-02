@@ -167,6 +167,10 @@ def test_ship_runs_pythons_steps_and_leaves_a_scratch_profiles_ides_alone(shippi
     assert _listener(listener) == copied
     # A scratch USERPROFILE: both name the same reason and leave every IDE alone.
     reason = _probe(rust, "ship_skip_reason")
+    if sys.platform != "win32":
+        # the scratch-profile check reads Windows' known folders; elsewhere both may apply
+        assert reason == auto_apply_skip_reason() == ""
+        return
     assert reason == auto_apply_skip_reason() != ""
     assert f"IDE configs and skills left alone: {reason}" in ours
     assert f"IDE configs and skills left alone: {reason}" in theirs

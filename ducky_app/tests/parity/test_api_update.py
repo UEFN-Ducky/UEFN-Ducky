@@ -56,7 +56,7 @@ def update(fake, _no_updater_loop, rust_store, python, monkeypatch):
     """``update.both(ask_python, ask_rust)``: each backend's answer from the same start (a
     backend that just started, on a PC that kept nothing), with what it sent the site, the
     notes it kept and the usage events it queued."""
-    from frontend import app_stage, update_swap, usage_stats, version_check
+    from frontend import app_stage, update_swap, updater, usage_stats, version_check
 
     # Neither backend may get a version ready here: that is a download.
     monkeypatch.setattr(app_stage, "stage", lambda *args, **kwargs: pytest.fail("the check started a download"))
@@ -66,6 +66,8 @@ def update(fake, _no_updater_loop, rust_store, python, monkeypatch):
         monkeypatch.setattr(version_check, "last_net_stage", "")
         monkeypatch.setattr(version_check, "last_fallback", "")
         monkeypatch.setattr(update_swap, "_state", dict(_OFF))
+        # an earlier test's apply_update on this worker left its progress behind
+        monkeypatch.setattr(updater, "_progress", {"stage": "idle", "downloaded_bytes": 0, "total_bytes": 0, "error": None})
         monkeypatch.setattr(usage_stats, "_update_check_sent", False)
         monkeypatch.setattr(usage_stats, "_net_fail_sent", set())
         monkeypatch.setattr(usage_stats, "_update_checks_done", 0)

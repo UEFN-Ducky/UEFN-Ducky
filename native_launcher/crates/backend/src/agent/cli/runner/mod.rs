@@ -270,7 +270,7 @@ async fn run_turn(
         })
     };
     let cwd = if root.is_empty() { ".".to_string() } else { root.clone() };
-    let cli_path = s(&setup.cfg["cli_path"]);
+    let mut cli_path = s(&setup.cfg["cli_path"]);
     let mut prompt = req.text.clone();
 
     stall.set_step("loading the chat session", true);
@@ -346,7 +346,16 @@ async fn run_turn(
         extra.extend(session_refresh::team_cache_env(setup.team).into_iter().map(|(k, v)| (k, json!(v))));
     }
     extra.extend(setup.account_env.clone());
-    let env = super::mcp::launch_env(prompt_path.as_deref().unwrap_or(std::path::Path::new("")), &conv_id, &root, Some(&setup.identity), &extra);
+    let mut env = super::mcp::launch_env(prompt_path.as_deref().unwrap_or(std::path::Path::new("")), &conv_id, &root, Some(&setup.identity), &extra);
+    if crate::mcp::login_path::IS_POSIX {
+        // Python's linux_cli: a desktop-launched app finds claude/codex/gemini on the login PATH (nvm, ~/.local/bin, Homebrew).
+        let path = crate::mcp::login_path::login_path(env.get("PATH").and_then(Value::as_str), None);
+        if cli_path.is_empty() {
+            let name = match agent_id.as_str() { "claude_code" | "claude" => "claude", "gemini_cli" => "gemini", other => other };
+            cli_path = crate::mcp::login_path::which(name, Some(&path));
+        }
+        env.insert("PATH".into(), json!(path));
+    }
     // The CLI is next: from here a quiet stream is the model or a tool, never a stuck setup.
     stall.set_step("", true);
 

@@ -63,8 +63,8 @@ def _paths(raw: bool = False) -> list[tuple[str, str]]:
             (native, ""), (posix, "/"), (quote(posix, safe=""), "%/"), (quote(native, safe=""), "%"))
         for form, tag in spellings:
             form = form if raw else json.dumps(form)[1:-1]
-            if all(form != seen for seen, _ in out):
-                out.append((form, f"{mark[:-1]}{tag}>"))
+            # every mark stays: on Linux native == posix, and a Windows golden's <BASE/> must still fill in
+            out.append((form, f"{mark[:-1]}{tag}>"))
     return out
 
 
@@ -116,6 +116,9 @@ def _replay(test_id: str, key: str, missing_ok: bool = False) -> Answer | None:
         here = Path(os.environ["LOCALAPPDATA"]).name
         stem = re.escape(re.sub(r"\d+$", "", here))
         text = re.sub(rf"(<BASE[^>]*>(?:\\\\|/|%2F|%5C)){stem}\d+(?![\w-])", lambda m: m[1] + here, text)
+    if sys.platform != "win32":
+        # a Windows recording's path after a native mark: off Windows its separators are "/"
+        text = re.sub(r'(<(?:BASE|REPO)>)((?:\\\\[^\\"]*)+)', lambda m: m[1] + m[2].replace("\\\\", "/"), text)
     for form, mark in _paths():
         text = text.replace(mark, form)
     status, reply = json.loads(_MEDIA_MARKED.sub(_unmark_media, text))
@@ -187,6 +190,8 @@ class PythonBackend:
         from frontend.ui_web.panel_api import PanelApi
 
         self.api = PanelApi.__new__(PanelApi)  # no __init__: no plugins, models or window
+        # and no pushes: a window an earlier test left open would reach __init__'s push lock
+        self.api._all_windows = lambda: []
         # pytest's own name for the running test, "<file>::<test> (call)", when none is given
         self.test_id = test_id or os.environ.get("PYTEST_CURRENT_TEST", "").rpartition(" ")[0]
         self._calls: dict[str, int] = {}

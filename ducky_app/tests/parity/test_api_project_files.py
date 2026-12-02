@@ -4,6 +4,7 @@ shown and not. Nothing here reads the person's own Documents or UEFN folders."""
 
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -143,6 +144,8 @@ def site(places, rust_store, python):
 
     def both(method: str, *args: Any) -> Any:
         theirs, ours = python.call(method, *args), rust_store.call(method, *args)
+        if _windows_only(args):
+            return plain(theirs)  # still asked: the recorded answers after it keep their numbers
         root = settings.load_fields().get("uefn_project_root")
         assert plain(ours) == plain(theirs), f"{method}{str(args)[:300]} in {root!r} {_differs(plain(ours), plain(theirs))}"
         return plain(theirs)
@@ -158,6 +161,13 @@ def site(places, rust_store, python):
     _forget()
     yield Site
     _forget()
+
+
+def _windows_only(args: tuple) -> bool:
+    """A type the recording PC's registry named (.ts was an MPEG stream there, not on every
+    Windows image), and off Windows a drive path or an .exe (a registry type too)."""
+    one = (args[0] if len(args) == 1 and isinstance(args[0], str) else "").lower()
+    return one.endswith(".ts") or (sys.platform != "win32" and (one.startswith("c:") or one.endswith(".exe")))
 
 
 def _walk(site: Any, path: str = "", depth: int = 0) -> list[str]:

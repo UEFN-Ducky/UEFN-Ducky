@@ -32,7 +32,15 @@ def both(python, rust_store, monkeypatch):
     # The app's registry, as the running app has it: a built-in group's Test counts its tools.
     import backend.tools  # noqa: F401
     import backend.server  # noqa: F401
+    from backend.server import mcp
 
+    # Tests on this worker before this one may have registered their own tools: the app's only.
+    def _app_tool(tool) -> bool:
+        module = getattr(getattr(tool, "fn", None), "__module__", "") or ""
+        leaf = module.rpartition(".")[2]
+        return not leaf.startswith("test_") and leaf != "conftest"
+
+    monkeypatch.setattr(mcp._tool_manager, "_tools", {k: v for k, v in mcp._tool_manager._tools.items() if _app_tool(v)})
     monkeypatch.setattr(boot, "plugins_ready", lambda: False)
     monkeypatch.setattr(boot, "ensure_plugins_loaded_async", lambda **_: None)
     # No plugin host loads under test (Rust's has no pool either): nothing to wait for.

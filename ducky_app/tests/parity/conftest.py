@@ -17,13 +17,26 @@ from .parity_harness import MIRROR, PythonBackend, RustBackend, backend_exe, che
 # tokenless); the MCP tests publish by route, in their own data folder.
 os.environ.setdefault("DUCKY_MCP_PUBLISH", "off")
 
-if sys.platform == "win32":
-    import mimetypes
+@pytest.fixture(autouse=True)
+def _one_mime_table():
+    """Python reads extra types from this PC's registry; some Windows images map .ts to an
+    MPEG stream. The backend keeps one table: these tests compare with that table. Per
+    test: another test on this worker may have run ``mimetypes.init()`` again."""
+    if sys.platform == "win32":
+        import mimetypes
 
-    # Python reads extra types from this PC's registry; some Windows images map .ts to an
-    # MPEG stream. The backend keeps one table: these tests compare with that table.
-    mimetypes.init()
-    mimetypes.add_type("text/plain", ".ts")
+        if not mimetypes.inited:
+            mimetypes.init()
+        mimetypes.add_type("text/plain", ".ts")
+
+
+@pytest.fixture(autouse=True)
+def _default_lane_roots(monkeypatch):
+    """Full-path lanes are read against the app's own project list. Some other tests install
+    their own list with ``set_project_roots_source`` and leave it for the next test on the worker."""
+    from backend.workspace import lanes
+
+    monkeypatch.setattr(lanes, "_roots_source", lanes._default_project_roots)
 
 
 @pytest.fixture(autouse=True)

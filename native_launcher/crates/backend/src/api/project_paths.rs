@@ -203,7 +203,10 @@ impl Known {
         parents.extend(roots.iter().map(Path::new).filter(|root| has_uefnproject(root)).filter_map(Path::parent).map(Path::to_path_buf));
         let mut seen = HashSet::new();
         for parent in parents.into_iter().filter(|parent| seen.insert(key(&resolve(parent)))) {
-            for child in std::fs::read_dir(parent).into_iter().flatten().flatten().map(|entry| entry.path()) {
+            let mut children: Vec<PathBuf> = std::fs::read_dir(parent).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+            // NTFS lists by name; ext4 and APFS in their own order: one order everywhere
+            children.sort_by_key(|child| child.to_string_lossy().to_lowercase());
+            for child in children {
                 let island = text(&resolve(&child));
                 if child.is_dir() && has_uefnproject(&child) && !removed.contains(&key(Path::new(&island))) && !roots.contains(&island) {
                     roots.push(island);

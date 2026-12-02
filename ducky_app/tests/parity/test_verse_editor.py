@@ -720,6 +720,9 @@ class _WorkflowServer:
                 self.links.pop().shutdown(socket.SHUT_RDWR)
 
     def close(self) -> None:
+        # Linux keeps a socket listening while a thread waits in accept(): shutdown ends that
+        with contextlib.suppress(OSError):
+            self.listener.shutdown(socket.SHUT_RDWR)
         self.listener.close()
         self.drop()
 
