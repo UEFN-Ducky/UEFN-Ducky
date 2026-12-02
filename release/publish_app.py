@@ -1369,6 +1369,20 @@ def run_cargo_tests(manifest: Path | None = None) -> None:
         raise SystemExit(f"cargo test failed (exit {proc.returncode})")
 
 
+def build_test_backend(manifest: Path | None = None, run=subprocess.run) -> None:
+    """Build Ducky-Backend before pytest, as CI does: only it upgrades ducky.db's schema, and
+    db.migrate finds a checkout's ``native_launcher/target/*/Ducky-Backend``. Without it a
+    fresh release worktree fails every store test ("ducky.db needs schema N")."""
+    manifest = NATIVE_MANIFEST if manifest is None else manifest
+    cargo = shutil.which("cargo")
+    if not cargo:
+        raise SystemExit("cargo not found: the tests need Ducky-Backend (it upgrades ducky.db)")
+    print("=== Ducky-Backend (cargo build --profile backend -p backend) ===")
+    proc = run([cargo, "build", "--profile", "backend", "-p", "backend", "--manifest-path", str(manifest)], cwd=str(ROOT))
+    if proc.returncode != 0:
+        raise SystemExit(f"cargo build -p backend failed (exit {proc.returncode})")
+
+
 def rerun_failed_argv(failed: list[str]) -> list[str]:
     """The one re-run of a full run's failed tests. Their ids come from pytest's own cache
     (``--lf``): on the command line they hit Windows' 32K limit ([WinError 206]) once enough
@@ -1438,6 +1452,8 @@ def run_regression_tests() -> None:
         )
     with timed("ruff"):
         run_ruff()
+    with timed("Ducky-Backend"):
+        build_test_backend()
     web = ROOT / "ducky_app" / "frontend" / "ui_web" / "web"
     npm = shutil.which("npm")
     if not npm:

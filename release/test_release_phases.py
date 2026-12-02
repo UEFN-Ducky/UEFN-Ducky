@@ -38,6 +38,19 @@ class _Done:
         self.returncode = code
 
 
+def test_the_test_phase_builds_ducky_backend_the_way_ci_does(pa, monkeypatch):
+    calls: list[list[str]] = []
+    monkeypatch.setattr(pa.shutil, "which", lambda name: "cargo")
+    pa.build_test_backend(run=lambda cmd, **_kw: calls.append([str(c) for c in cmd]) or _Done())
+    assert calls[0][:6] == ["cargo", "build", "--profile", "backend", "-p", "backend"]
+
+    with pytest.raises(SystemExit, match="cargo build -p backend failed"):
+        pa.build_test_backend(run=lambda cmd, **_kw: _Done(101))
+    monkeypatch.setattr(pa.shutil, "which", lambda name: None)
+    with pytest.raises(SystemExit, match="cargo not found"):
+        pa.build_test_backend(run=lambda cmd, **_kw: _Done())
+
+
 def _record_runs(pa, monkeypatch, *, cargo: str | None = "cargo", cargo_exit: int = 0) -> list[list[str]]:
     calls: list[list[str]] = []
 
@@ -47,6 +60,7 @@ def _record_runs(pa, monkeypatch, *, cargo: str | None = "cargo", cargo_exit: in
         return _Done(cargo_exit if cmd[:2] == ["cargo", "test"] else 0)
 
     monkeypatch.setattr(pa, "uefn_open", lambda names=None: False)
+    monkeypatch.setattr(pa, "build_test_backend", lambda: None)  # pinned by its own test above
     monkeypatch.setattr(pa.shutil, "which", lambda name: cargo if name == "cargo" else name)
     monkeypatch.setattr(pa.subprocess, "run", fake_run)
     monkeypatch.setattr(pa.os, "cpu_count", lambda: 8)
