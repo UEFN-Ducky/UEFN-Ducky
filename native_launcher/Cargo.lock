@@ -1141,6 +1141,7 @@ name = "ducky-launcher"
 version = "0.1.0"
 dependencies = [
  "autostart",
+ "base64 0.22.1",
  "bounds",
  "dialogs",
  "ducky-instance",

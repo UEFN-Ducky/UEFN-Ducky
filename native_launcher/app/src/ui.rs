@@ -35,6 +35,8 @@ use crate::LOCK_WAIT;
 #[path = "windows.rs"]
 mod wins;
 use wins::{create_main, create_msg_window, hide_all, native_op, show_main};
+#[path = "browser_pane.rs"]
+mod panes;
 
 const WM_WAKE: u32 = WM_APP + 1;
 const TITLE: &str = "UEFN Ducky";
@@ -708,6 +710,10 @@ fn run_actions(actions: Vec<Action>) {
                 }
             },
             Action::Backend { id, name, args } => {
+                // The in-app browser's panes live in these windows: answered here.
+                if panes::call(&id, &name, &args) {
+                    continue;
+                }
                 let page_call = id.starts_with(shim::PAGE_ID_PREFIX);
                 if !send_call(id.clone(), name, args) && page_call {
                     post_page(&shim::result_message(&id, Err("backend is not running".into())));
@@ -715,6 +721,33 @@ fn run_actions(actions: Vec<Action>) {
             }
         }
     }
+}
+
+/// A page call's answer, to the window that made it (a pop-out's id is tagged).
+fn answer(id: &str, outcome: Result<Value, String>) {
+    match shim::untag_id(id) {
+        (Some(wid), orig) => post_to(wid, &shim::result_message(orig, outcome)),
+        (None, _) => post_page(&shim::result_message(id, outcome)),
+    }
+}
+
+/// The launcher window `wid` ("main": the main one) and its page, once loaded.
+fn window_of(wid: &str) -> Option<(HWND, Option<ICoreWebView2>)> {
+    with(|u| match wid {
+        "" | "main" => u.main.map(|h| (h, u.webview.clone())),
+        _ => u.extras.get(wid).map(|e| (e.hwnd, e.webview.clone())),
+    })
+    .flatten()
+}
+
+fn app_data() -> PathBuf {
+    with(|u| u.app_data.clone()).unwrap_or_default()
+}
+
+/// The port the page is served on (0 before it is known): a browser pane never shows it.
+fn ui_port() -> u16 {
+    let url = with(|u| u.url.clone()).flatten().unwrap_or_default();
+    url.split("://").nth(1).and_then(|rest| rest.split('/').next()).and_then(|auth| auth.rsplit_once(':')).and_then(|(_, p)| p.parse().ok()).unwrap_or(0)
 }
 
 /// The first (about:blank) navigation finished: install the shim and the page handlers,
@@ -857,6 +890,13 @@ fn on_tray(event: tray::TrayEvent) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_pane_calls_are_never_sent_to_a_backend() {
+        // An unknown name is left to the backends; a pane name is the launcher's own.
+        assert!(!super::panes::call("js-1", "get_settings", &[]));
+        assert!(super::panes::METHODS.contains(&"browser_pane_set_bounds"));
+    }
+
     #[test]
     fn rust_gets_its_window_methods_and_every_http_method() {
         let names = super::rust_names(vec!["get_mcp_config".into()]);

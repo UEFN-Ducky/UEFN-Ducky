@@ -26,6 +26,7 @@ supervisor = { path = "../crates/supervisor" }
 tray = { path = "../crates/tray" }
 window = { path = "../crates/window" }
 serde_json = "1"
+base64 = "0.22"
 
 # The same versions as crates/window, so the EXE links one `windows` crate.
 [target.'cfg(windows)'.dependencies]
