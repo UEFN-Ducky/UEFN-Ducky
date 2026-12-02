@@ -222,7 +222,11 @@ def test_ship_listener_copies_changed_bytes_and_reloads_a_stale_listener(monkeyp
         assert reloads() == 1
         # A changed file is copied over and a leftover one goes; Python recopies the tree.
         (src / "listener" / "sub" / "a.py").write_text("x = 2\n", encoding="utf-8")
-        later = os.path.getmtime(src / "listener" / "config.py") + 10
+        # Newer than every file shipped so far: a slow first start (CI Macs) wrote the plugin
+        # loader more than 10 s after the source tree was made.
+        import time
+
+        later = time.time() + 10
         os.utime(src / "listener" / "sub" / "a.py", (later, later))
         for dest in (rs_dest, py_dest):
             (dest / "listener" / "stale.py").write_text("old\n", encoding="utf-8")

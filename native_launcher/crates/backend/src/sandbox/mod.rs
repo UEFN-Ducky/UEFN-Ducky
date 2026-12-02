@@ -515,8 +515,20 @@ async fn picture(api: &Arc<Api>, conv_id: &str, win: capture::Window) -> Value {
 }
 
 /// Stop the chat's programs, remove its worktrees, delete its sandbox folder.
-async fn clear(conv_id: &str) -> Result<Value, String> {
+async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     programs::stop(conv_id, 0).await;
+    // Its background runs end first: one that finished mid-delete wrote its record into the
+    // folder and the delete failed (seen on CI Macs). Each run records, then says it is done.
+    let running = |cid: &str| -> Vec<String> { locked(&BACKGROUND).iter().filter(|(_, run)| run.conv_id == cid && run.result.is_none()).map(|(id, _)| id.clone()).collect() };
+    for sid in running(conv_id) {
+        MANAGER.kill(api, &sid, true);
+    }
+    for _ in 0..50 {
+        if running(conv_id).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let cid = conv_id.to_string();
     let removed = if blocking(move || paths::exists(&cid)).await? { gitops::remove_worktrees(conv_id).await } else { Vec::new() };
     let sandbox = paths::sandbox_dir(conv_id, false)?;
@@ -744,7 +756,7 @@ async fn prune_now_and_then(api: &Arc<Api>) {
     .await
     .unwrap_or_default();
     for id in stale {
-        let _ = clear(&id).await;
+        let _ = clear(api, &id).await;
     }
 }
 
@@ -775,7 +787,7 @@ pub async fn call(api: &Arc<Api>, name: &str, args: &Fields) -> Value {
             Ok(look(api, &conv_id, pid, crate::store::pyjson::truthy(args.get("capture_window").unwrap_or(&Value::Null)), int("hwnd"), tail).await)
         }
         "stop" => Ok(programs::stop(&conv_id, pid).await),
-        "clear" => clear(&conv_id).await,
+        "clear" => clear(api, &conv_id).await,
         "http" => {
             let headers = args.get("headers").and_then(Value::as_object).cloned().unwrap_or_default();
             let path = Some(text(args, "path")).filter(|path| !path.is_empty()).unwrap_or_else(|| "/".into());

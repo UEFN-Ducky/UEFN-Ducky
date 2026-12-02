@@ -144,7 +144,7 @@ def test_chat_turn_runs_on_the_panels_send(rust_store, fake_page) -> None:
 def test_a_stop_of_the_run_stops_the_panels_turn(rust_store, fake_page) -> None:
     seen, delay = fake_page
     delay["run"] = 5.0
-    status, ours = rust_store.request("/__rs/agent/turn/chat_turn", {"conv_id": "m2", "text": "long", "stop_ms": 300})
+    status, ours = rust_store.request("/__rs/agent/turn/chat_turn", {"conv_id": "m2", "text": "long", "stop_ms": 1500})  # the run (5 s) has started by then, even on a slow CI Mac
     assert status == 200, ours
     assert ours["running"] is False
     assert [path for path, _ in seen] == ["/__panel_run", "/__panel_api/cancel_agent"]
