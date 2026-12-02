@@ -167,8 +167,11 @@ def _windows_only(args: tuple) -> bool:
     """A type the recording PC's registry named (.ts was an MPEG stream there, not on every
     Windows image), and off Windows a drive path, a bare full path (Windows' answer is that of a
     drive path; here it is project-relative, as Python's is) or an .exe (a registry type too)."""
-    one = (args[0] if len(args) == 1 and isinstance(args[0], str) else "").lower()
-    return one.endswith(".ts") or (sys.platform != "win32" and (one.startswith(("c:", "/")) or one.endswith(".exe")))
+    given = args[0] if len(args) == 1 and isinstance(args[0], str) else ""
+    one = given.lower()
+    # an all-caps path found its file on NTFS, which ignores case; ext4 does not
+    off_windows = one.startswith(("c:", "/")) or one.endswith(".exe") or given.isupper()
+    return one.endswith(".ts") or (sys.platform != "win32" and off_windows)
 
 
 def _walk(site: Any, path: str = "", depth: int = 0) -> list[str]:

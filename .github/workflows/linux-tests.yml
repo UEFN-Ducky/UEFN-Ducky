@@ -71,7 +71,13 @@ jobs:
         run: cargo build --profile backend -p backend --manifest-path native_launcher/Cargo.toml
 
       - name: pytest
-        run: xvfb-run -a python -m pytest ducky_app -q -rfEs -n auto -p no:cacheprovider
+        run: xvfb-run -a python -m pytest ducky_app -q -rfEs -n auto -p no:cacheprovider --ignore=ducky_app/tests/parity
+
+      # The parity suite runs Python and Rust side by side in one process: on its own, so no
+      # cache another test left in that process (prompts, lanes, link keys) changes Python's side.
+      - name: pytest parity
+        if: ${{ !cancelled() }}
+        run: xvfb-run -a python -m pytest ducky_app/tests/parity -q -rfEs -n auto -p no:cacheprovider
 
       # CI has no UEFN: the Verse editor's grammar imports get empty stand-ins (as in windows-tests).
       - name: Verse language stand-ins

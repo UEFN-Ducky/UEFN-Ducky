@@ -137,8 +137,11 @@ def team(rust_store, python, account, tmp_path, monkeypatch):
             conn.execute("DELETE FROM plans WHERE kind='project'")
         repo.plan_put(_LIST, "lead", "project", json.loads(json.dumps(_PLAN)))
         from backend.workspace import lanes
+        from frontend.ui_web.chats.conversations import invalidate_all_projects_conversation_caches
 
-        lanes.invalidate_lane_cache()  # a lane the last run set is not this roster's
+        # A lane the last run set is not this roster's: Python's cached chats and lanes forget it.
+        invalidate_all_projects_conversation_caches()
+        lanes.invalidate_lane_cache()
 
     reset()
     return reset

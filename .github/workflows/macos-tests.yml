@@ -69,15 +69,25 @@ jobs:
       - name: pytest
         run: >-
           python -m pytest ducky_app -q -rfEs -n auto -p no:cacheprovider
+          --ignore=ducky_app/tests/parity
           --timeout=120 --timeout-method=thread -o faulthandler_timeout=110
           --max-worker-restart=50 --junitxml=junit-${{ matrix.arch }}.xml
+
+      # The parity suite runs Python and Rust side by side in one process: on its own, so no
+      # cache another test left in that process (prompts, lanes, link keys) changes Python's side.
+      - name: pytest parity
+        if: ${{ !cancelled() }}
+        run: >-
+          python -m pytest ducky_app/tests/parity -q -rfEs -n auto -p no:cacheprovider
+          --timeout=120 --timeout-method=thread -o faulthandler_timeout=110
+          --max-worker-restart=50 --junitxml=junit-parity-${{ matrix.arch }}.xml
 
       - name: Upload junit
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: macos-tests-junit-${{ matrix.arch }}
-          path: junit-${{ matrix.arch }}.xml
+          path: junit-*${{ matrix.arch }}.xml
           if-no-files-found: warn
 
       # CI has no UEFN: the Verse editor's grammar imports get empty stand-ins (as in linux-tests).
