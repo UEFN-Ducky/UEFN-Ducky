@@ -70,6 +70,7 @@ fn known_folder(id: &windows_sys::core::GUID) -> String {
 }
 
 /// `_same_path`: equal after `normcase(normpath(...))`, else the same file on disk.
+#[cfg(any(windows, test))]
 fn same_path(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;

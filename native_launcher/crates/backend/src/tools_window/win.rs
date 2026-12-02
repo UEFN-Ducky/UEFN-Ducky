@@ -350,7 +350,7 @@ fn painted(width: i32, height: i32, draw: impl FnOnce(Hdc) -> bool) -> Option<Pi
         DeleteObject(bitmap);
         DeleteDC(memory);
         ReleaseDC(0, screen);
-        ok.then(|| Picture { width: width as u32, height: height as u32, rgb: px.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect() })
+        ok.then(|| Picture { width: width as u32, height: height as u32, rgb: px.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect() })
     }
 }
 

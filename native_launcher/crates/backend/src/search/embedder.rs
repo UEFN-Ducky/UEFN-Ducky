@@ -88,7 +88,7 @@ fn load_npy(path: &Path) -> Result<(usize, usize, Vec<u16>), String> {
     if data.len() < rows * dim * 2 {
         return Err("ValueError: matrix data is short".into());
     }
-    Ok((rows, dim, data.chunks_exact(2).take(rows * dim).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()))
+    Ok((rows, dim, data.as_chunks::<2>().0.iter().take(rows * dim).map(|b| u16::from_le_bytes(*b)).collect()))
 }
 
 /// One loaded model.

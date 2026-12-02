@@ -68,6 +68,7 @@ pub fn from_scutil(text: &str, scheme: &str) -> String {
 
 /// System Settings' proxies, read once like Python (a change is seen at the next start).
 #[cfg(target_os = "macos")]
+#[allow(clippy::disallowed_methods)] // ponytail: one short scutil run per process; spawn_blocking it if a call site turns hot
 fn mac_settings() -> &'static str {
     static SETTINGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SETTINGS.get_or_init(|| std::process::Command::new("/usr/sbin/scutil").arg("--proxy").output().map(|out| String::from_utf8_lossy(&out.stdout).to_string()).unwrap_or_default())

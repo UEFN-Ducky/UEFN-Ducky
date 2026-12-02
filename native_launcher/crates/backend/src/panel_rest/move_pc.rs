@@ -154,7 +154,7 @@ pub fn scrypt(pass: &[u8], salt: &[u8], n: u64, r: u32, p: u32) -> Result<[u8; 3
     }
     let (n, r, p) = (n as usize, r as usize, p as usize);
     let bytes = pbkdf2_once(pass, salt, p * 128 * r);
-    let mut words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     for block in words.chunks_exact_mut(32 * r) {
         ro_mix(block, n, r);
     }

@@ -21,7 +21,9 @@ use serde_json::{Map, Value};
 
 use crate::store::seal;
 
+#[cfg(windows)]
 const KEY_LEAF: &str = "UEFN-Ducky/Browser/Logins";
+#[cfg(windows)]
 const PROMPT: &str = "Unlock your saved Browser logins in UEFN Ducky";
 const LEGACY_LOGIN_FILES: [&str; 8] = [
     "Network/Cookies", "Network/Cookies-journal", "Cookies", "Cookies-journal",

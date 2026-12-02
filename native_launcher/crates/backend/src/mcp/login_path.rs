@@ -22,8 +22,13 @@ fn home_dir() -> PathBuf {
 
 /// `_nvm_bins`: each installed node's `bin`, newest version first.
 fn nvm_bins(home: &Path) -> Vec<String> {
-    let root = std::env::var_os("NVM_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".nvm")).join("versions").join("node");
-    let Ok(entries) = std::fs::read_dir(&root) else { return Vec::new() };
+    let nvm = std::env::var_os("NVM_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".nvm"));
+    node_bins(&nvm)
+}
+
+/// Each `<nvm>/versions/node/*/bin`, newest version first.
+fn node_bins(nvm: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(nvm.join("versions").join("node")) else { return Vec::new() };
     let key = |p: &Path| -> Vec<u64> { p.file_name().unwrap_or_default().to_string_lossy().trim_start_matches('v').split('.').map(|x| if !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()) { x.parse().unwrap_or(0) } else { 0 }).collect() };
     let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.join("bin").is_dir()).collect();
     versions.sort_by_key(|p| std::cmp::Reverse(key(p)));
@@ -130,7 +135,9 @@ mod tests {
         }
         let dirs = login_dirs(Some(&home));
         let s = |p: &str| p.split('/').fold(home.clone(), |a, c| a.join(c)).to_string_lossy().into_owned();
-        assert_eq!(&dirs[..3], &[s(".local/bin"), s(".nvm/versions/node/v20.3.0/bin"), s(".nvm/versions/node/v9.1.0/bin")]);
+        assert_eq!(dirs[0], s(".local/bin"));
+        // A runner's own NVM_DIR wins over ~/.nvm, so the order is checked on the folder itself.
+        assert_eq!(node_bins(&home.join(".nvm")), [s(".nvm/versions/node/v20.3.0/bin"), s(".nvm/versions/node/v9.1.0/bin")]);
         if !cfg!(target_os = "macos") {
             let base = format!("/a{SEP}/a{SEP}{}", s(".local/bin"));
             let joined = login_path(Some(&base), Some(&home));

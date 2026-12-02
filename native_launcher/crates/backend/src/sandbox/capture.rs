@@ -349,7 +349,7 @@ mod win {
     }
 
     fn rgb(bgra: &[u8]) -> Vec<u8> {
-        bgra.chunks_exact(4).flat_map(|px| [px[2], px[1], px[0]]).collect()
+        bgra.as_chunks::<4>().0.iter().flat_map(|px| [px[2], px[1], px[0]]).collect()
     }
 
     pub fn capture(hwnd: i64) -> Result<Picture, String> {
@@ -371,7 +371,7 @@ mod win {
         }
         // SAFETY: PrintWindow draws into the memory DC `painted` made.
         let printed = painted(width, height, |hdc| unsafe { PrintWindow(handle, hdc, PW_RENDERFULLCONTENT) != 0 });
-        let blank = |px: &Vec<u8>| px.chunks_exact(4).all(|p| p[..3] == px[..3]);
+        let blank = |px: &Vec<u8>| px.as_chunks::<4>().0.iter().all(|p| p[..3] == px[..3]);
         let (fw, fh) = (frame.right - frame.left, frame.bottom - frame.top);
         match printed.filter(|px| !blank(px)) {
             Some(px) => {

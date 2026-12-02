@@ -86,7 +86,7 @@ fn sized(data: &[u8], rva: usize) -> Result<&[u8], Truncated> {
 /// MINIDUMP_STRING: byte length, then UTF-16LE (a bad unit reads as U+FFFD).
 fn utf16(data: &[u8], rva: usize) -> Result<String, Truncated> {
     let raw = sized(data, rva)?;
-    let units: Vec<u16> = raw.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
     let mut text = String::from_utf16_lossy(&units);
     if raw.len() % 2 == 1 {
         text.push('\u{FFFD}');

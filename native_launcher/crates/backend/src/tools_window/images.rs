@@ -52,7 +52,7 @@ fn round4(v: f64) -> f64 {
 /// PIL's `convert("L").getextrema()`.
 pub fn luma_extrema(p: &Picture) -> (i32, i32) {
     let (mut lo, mut hi) = (255, 0);
-    for c in p.rgb.chunks_exact(3) {
+    for c in p.rgb.as_chunks::<3>().0 {
         let l = ((u32::from(c[0]) * 19595 + u32::from(c[1]) * 38470 + u32::from(c[2]) * 7471 + 0x8000) >> 16) as i32;
         lo = lo.min(l);
         hi = hi.max(l);

@@ -67,6 +67,14 @@ lopdf = "0.36"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Shell"] }
 
+# The sealing master key, where Python's `keyring` keeps it (store/seal.rs): the Keychain
+# on macOS, Secret Service over D-Bus (pure Rust, no libdbus) on Linux.
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+keyring = { version = "3.6", features = ["async-secret-service", "async-io", "crypto-rust"] }
+
 [dev-dependencies]
 supervisor = { path = "../supervisor" }
 tokio = { version = "1", features = ["io-util"] }

@@ -411,12 +411,11 @@ mod posix {
         // SAFETY: only async-signal-safe calls between fork and exec.
         unsafe {
             command.pre_exec(move || {
+                // The outer `unsafe` covers this closure: an inner block is an unused_unsafe error.
                 #[cfg(target_os = "linux")]
-                unsafe {
-                    prctl(1, 9, 0, 0, 0); // PR_SET_PDEATHSIG, SIGKILL
-                }
+                prctl(1, 9, 0, 0, 0); // PR_SET_PDEATHSIG, SIGKILL
                 if cap > 0 {
-                    unsafe { setrlimit(RLIMIT_AS, &[cap, cap]) };
+                    setrlimit(RLIMIT_AS, &[cap, cap]);
                 }
                 Ok(())
             });

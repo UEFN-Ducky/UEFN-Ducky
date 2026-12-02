@@ -125,17 +125,66 @@ fn os_seal(data: &[u8], entropy: Option<&[u8]>, protect: bool) -> Result<Vec<u8>
     }
 }
 
-/// The master key file. Python keeps the key in the system keyring (Secret Service,
-/// Keychain) and only falls back to this file; a file that exists always wins there.
-/// ponytail: the keyring is not read here, and no file is ever made here: a new file
-/// would win over the keyring in Python and lock away everything sealed with it. Read
-/// the keyring the way Python's `keyring` does before a Linux or macOS path moves.
+/// This process's master key (`secrets._linux_master_key`), found once. The unit tests
+/// use a fixed key: they never touch the person's keyring or data folder.
 #[cfg(not(windows))]
 fn master_key() -> Result<[u8; 32]> {
-    static KEY: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
-    #[allow(clippy::disallowed_methods)] // 32 bytes, once per process, on a blocking thread
-    let read = || std::fs::read(crate::app_data_dir().join("master.key")).ok()?.try_into().ok();
-    KEY.get_or_init(read).ok_or_else(|| Error("this PC's master key is in the system keyring, which is not read here yet".into()))
+    static KEY: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+    let mut slot = KEY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.is_none() {
+        *slot = Some(if cfg!(test) { [42; 32] } else { load_master_key(&crate::app_data_dir().join("master.key"), keyring_master_key)? });
+    }
+    Ok(slot.expect("set above"))
+}
+
+/// A key file that already exists wins (blobs sealed while the keyring was down stay
+/// readable, as in Python); else the keyring; else a new 0600 key file.
+#[cfg(not(windows))]
+fn load_master_key(path: &std::path::Path, keyring: impl FnOnce() -> Option<[u8; 32]>) -> Result<[u8; 32]> {
+    if path.is_file() {
+        return file_master_key(path);
+    }
+    keyring().map_or_else(|| file_master_key(path), Ok)
+}
+
+/// `_file_master_key`: the file's 32 bytes, or a new key written there (0600, atomically).
+#[cfg(not(windows))]
+#[allow(clippy::disallowed_methods)] // 32 bytes, once per process, on a blocking thread
+fn file_master_key(path: &std::path::Path) -> Result<[u8; 32]> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(key) = std::fs::read(path).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) {
+        return Ok(key);
+    }
+    let fail = |e: std::io::Error| Error(format!("master key file: {e}"));
+    std::fs::create_dir_all(path.parent().unwrap_or(path)).map_err(fail)?;
+    let key: [u8; 32] = Aes256Gcm::generate_key(&mut OsRng).into();
+    let tmp = path.with_extension(format!("key.{}.tmp", std::process::id()));
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(&key)).map_err(fail)?;
+    std::fs::rename(&tmp, path).map_err(fail)?;
+    Ok(key)
+}
+
+/// `_keyring_master_key`: service "UEFN-Ducky", user "master-key", base64, the entry
+/// Python's `keyring` reads and writes. None when no keyring answers (no D-Bus, a
+/// locked collection), as Python treats any keyring error.
+#[cfg(not(windows))]
+fn keyring_master_key() -> Option<[u8; 32]> {
+    let entry = keyring::Entry::new("UEFN-Ducky", "master-key").ok()?;
+    match entry.get_password() {
+        Ok(stored) => {
+            if let Some(key) = BASE64.decode(stored.trim()).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) {
+                return Some(key);
+            }
+        }
+        Err(keyring::Error::NoEntry) => {}
+        Err(_) => return None,
+    }
+    let key: [u8; 32] = Aes256Gcm::generate_key(&mut OsRng).into();
+    let text = BASE64.encode(key);
+    entry.set_password(&text).ok()?;
+    // Read back: some backends accept a write and keep nothing.
+    (entry.get_password().ok()? == text).then_some(key)
 }
 
 fn aad(entropy: Option<&[u8]>) -> Vec<u8> {
@@ -195,6 +244,24 @@ mod tests {
         assert!(a != b && a.len() == 1 + 12 + 4 + 16 && a[0] == 1);
         assert_eq!(aead_open(&key, &a, Some(b"local")).unwrap(), b"duck");
         assert!(aead_open(&[8u8; 32], &a, Some(b"local")).is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_key_file_wins_then_the_keyring_then_a_new_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ducky-seal-{}", std::process::id()));
+        let path = dir.join("master.key");
+        // No file: the keyring's key, and no file is made.
+        assert_eq!(load_master_key(&path, || Some([3; 32])).unwrap(), [3; 32]);
+        assert!(!path.exists());
+        // No keyring: a new 0600 file, read back the next time.
+        let made = load_master_key(&path, || None).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), made);
+        // A file that exists wins over the keyring.
+        assert_eq!(load_master_key(&path, || Some([3; 32])).unwrap(), made);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
