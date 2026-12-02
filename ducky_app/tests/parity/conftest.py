@@ -30,6 +30,22 @@ def _one_mime_table():
         mimetypes.add_type("text/plain", ".ts")
 
 
+@pytest.fixture
+def tmp_path(tmp_path):
+    """macOS hands out /var/folders/..., a link to /private/var: Rust reads the real path,
+    as it does for a person's own folders. Both sides start from the real one."""
+    return tmp_path.resolve() if sys.platform == "darwin" else tmp_path
+
+
+@pytest.fixture(autouse=True)
+def _no_perf_ticks(monkeypatch):
+    """An earlier test on this worker may have started the perf writer thread: its tick would store
+    rows and a report in the middle of a comparison."""
+    from frontend import perf_trace
+
+    monkeypatch.setattr(perf_trace, "_report_if_changed", lambda: None)
+
+
 @pytest.fixture(autouse=True)
 def _default_lane_roots(monkeypatch):
     """Full-path lanes are read against the app's own project list. Some other tests install

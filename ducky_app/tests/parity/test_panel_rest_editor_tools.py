@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,9 @@ import pytest
 from backend.store.repos import settings
 
 from .test_tools_core import first_text, python_call, rust_call
+
+# A Mac has no UEFN: both backends point the person at their PC's Ducky instead.
+pytestmark = pytest.mark.skipif(sys.platform == "darwin", reason="UEFN runs on Windows; a Mac points at the PC")
 
 TOOLS = ("ducky_get_status", "ducky_get_local_project", "ducky_set_project", "ducky_sync_project_to_uefn",
          "ducky_launch_uefn", "ducky_close_uefn", "ducky_restart_uefn", "ducky_wait_uefn_ready",

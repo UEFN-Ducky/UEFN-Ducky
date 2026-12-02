@@ -192,7 +192,11 @@ pub async fn coerce_project_path(api: &Api, path: &str) -> String {
         return String::new();
     }
     let norm = raw.replace('\\', "/");
-    if norm.chars().nth(1) != Some(':') && !norm.starts_with("//") {
+    // Off Windows a full path starts with "/" too: its first folder (/home, /tmp, /Users) is on
+    // disk, a project's "/Content" is not.
+    let top = norm.trim_start_matches('/').split('/').next().unwrap_or_default();
+    let full = !cfg!(windows) && norm.starts_with('/') && !top.is_empty() && std::path::Path::new("/").join(top).exists();
+    if !full && norm.chars().nth(1) != Some(':') && !norm.starts_with("//") {
         return norm.trim_start_matches('/').to_string();
     }
     let Ok(settings) = load(api).await else { return norm };

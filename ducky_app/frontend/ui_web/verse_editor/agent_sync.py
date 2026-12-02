@@ -67,8 +67,11 @@ def _coerce_project_path(path: str) -> str:
     if not raw:
         return ""
     norm = _norm_path(raw)
-    # Already project-relative or encoded.
-    if not (len(norm) >= 2 and norm[1] == ":") and not norm.startswith("//"):
+    # Already project-relative or encoded. Off Windows a full path starts with "/" too: its
+    # first folder (/home, /tmp, /Users) is on disk, a project's "/Content" is not.
+    top = norm.lstrip("/").split("/", 1)[0]
+    full = os.name != "nt" and norm.startswith("/") and bool(top) and os.path.exists("/" + top)
+    if not full and not (len(norm) >= 2 and norm[1] == ":") and not norm.startswith("//"):
         return norm.lstrip("/")
     try:
         from frontend.ui_web import project_files as pf

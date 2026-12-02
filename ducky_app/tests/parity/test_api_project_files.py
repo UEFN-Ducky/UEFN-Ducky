@@ -165,9 +165,10 @@ def site(places, rust_store, python):
 
 def _windows_only(args: tuple) -> bool:
     """A type the recording PC's registry named (.ts was an MPEG stream there, not on every
-    Windows image), and off Windows a drive path or an .exe (a registry type too)."""
+    Windows image), and off Windows a drive path, a bare full path (Windows' answer is that of a
+    drive path; here it is project-relative, as Python's is) or an .exe (a registry type too)."""
     one = (args[0] if len(args) == 1 and isinstance(args[0], str) else "").lower()
-    return one.endswith(".ts") or (sys.platform != "win32" and (one.startswith("c:") or one.endswith(".exe")))
+    return one.endswith(".ts") or (sys.platform != "win32" and (one.startswith(("c:", "/")) or one.endswith(".exe")))
 
 
 def _walk(site: Any, path: str = "", depth: int = 0) -> list[str]:

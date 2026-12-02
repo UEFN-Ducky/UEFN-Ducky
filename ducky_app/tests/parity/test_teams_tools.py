@@ -136,6 +136,9 @@ def team(rust_store, python, account, tmp_path, monkeypatch):
         with db.write_txn(conn):
             conn.execute("DELETE FROM plans WHERE kind='project'")
         repo.plan_put(_LIST, "lead", "project", json.loads(json.dumps(_PLAN)))
+        from backend.workspace import lanes
+
+        lanes.invalidate_lane_cache()  # a lane the last run set is not this roster's
 
     reset()
     return reset

@@ -242,7 +242,8 @@ def test_scan_does_not_resolve_every_file_each_poll(env, monkeypatch):
     real = os.path.realpath
 
     def counting(path, *args, **kwargs):
-        calls.append(str(path))
+        if str(path).startswith(str(island)):  # other threads resolve the app's data folder
+            calls.append(str(path))
         return real(path, *args, **kwargs)
 
     monkeypatch.setattr(os.path, "realpath", counting)

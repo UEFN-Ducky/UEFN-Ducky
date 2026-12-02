@@ -7,7 +7,12 @@ No server is reached: the nested servers named here do not run."""
 
 from __future__ import annotations
 
+import functools
 import json
+import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -35,12 +40,8 @@ def both(python, rust_store, monkeypatch):
     from backend.server import mcp
 
     # Tests on this worker before this one may have registered their own tools: the app's only.
-    def _app_tool(tool) -> bool:
-        module = getattr(getattr(tool, "fn", None), "__module__", "") or ""
-        leaf = module.rpartition(".")[2]
-        return not leaf.startswith("test_") and leaf != "conftest"
-
-    monkeypatch.setattr(mcp._tool_manager, "_tools", {k: v for k, v in mcp._tool_manager._tools.items() if _app_tool(v)})
+    app = _fresh_tool_names()
+    monkeypatch.setattr(mcp._tool_manager, "_tools", {k: v for k, v in mcp._tool_manager._tools.items() if k in app})
     monkeypatch.setattr(boot, "plugins_ready", lambda: False)
     monkeypatch.setattr(boot, "ensure_plugins_loaded_async", lambda **_: None)
     # No plugin host loads under test (Rust's has no pool either): nothing to wait for.
@@ -52,6 +53,17 @@ def both(python, rust_store, monkeypatch):
     python.api._push_panel = lambda event: None
     python.api._notify_plugins_ready = lambda: None
     return python, rust_store
+
+
+@functools.cache
+def _fresh_tool_names() -> frozenset[str]:
+    """The tools a fresh app process registers (this worker's may carry other tests' tools)."""
+    code = "import json, backend.tools, backend.server; from backend.server import mcp; print(json.dumps(sorted(mcp._tool_manager._tools)))"
+    with tempfile.TemporaryDirectory() as home:  # its own data folder: never this test's database
+        env = {**os.environ, "DUCKY_TESTS_ISOLATED_APPDATA": "1", "UEFN_DUCKY_DOCUMENTS_DIR": home,
+               **{name: home for name in ("LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "HOME")}}
+        out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2], env=env, capture_output=True, text=True, check=True)
+    return frozenset(json.loads(out.stdout.strip().splitlines()[-1]))
 
 
 def _state() -> Any:

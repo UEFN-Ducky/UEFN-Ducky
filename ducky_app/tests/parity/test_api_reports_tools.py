@@ -41,6 +41,10 @@ def _rows() -> None:
 
 @pytest.fixture
 def rows(rust_store):
+    from frontend import perf_trace
+
+    with perf_trace._lock:  # rows earlier tests queued: Python's next call would store them mid-comparison
+        perf_trace._pending_rows.clear()
     _rows()
     return rust_store
 
