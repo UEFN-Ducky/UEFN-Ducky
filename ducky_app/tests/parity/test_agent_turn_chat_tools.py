@@ -104,7 +104,11 @@ def _attachments(conv_id: str) -> Path:
 
 def _make(conv_id: str, n_messages: int = 3, **doc: Any) -> None:
     from backend.store.repos import chats as repo
+    from frontend.ui_web.chats.saves import flush_chat_saves
 
+    # The last test's Python save may still wait in its writer queue: written after this
+    # row, it would put the old chat back (seen on CI Linux).
+    flush_chat_saves()
     said = doc.pop("said", "m")
     result = doc.pop("tool_result", "")
     messages = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"{said}{i}", "ts": float(i)} for i in range(n_messages)]
