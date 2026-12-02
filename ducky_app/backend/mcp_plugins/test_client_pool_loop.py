@@ -82,3 +82,14 @@ def test_run_sync_from_running_loop_does_not_asyncio_run() -> None:
         assert asyncio.run(outer()) == 42
     finally:
         pool.shutdown_sync()
+
+
+def test_app_exit_survives_a_nested_server_that_will_not_close(monkeypatch) -> None:
+    from backend.mcp_plugins import client_pool
+
+    class Stuck:
+        def shutdown_sync(self) -> None:
+            raise ExceptionGroup("Nested MCP cleanup failed", [TimeoutError("unreal-mcp")])
+
+    monkeypatch.setattr(client_pool, "_pool", Stuck())
+    client_pool.shutdown_plugin_pool()  # logged, not raised into the launcher's crash dialog

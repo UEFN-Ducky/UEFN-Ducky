@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { ScopedCss, useScopedClass } from "../../utils/scopedCss";
 import { useDuckyCatalogOptional } from "./DuckyCatalogContext";
 
@@ -19,6 +20,9 @@ const DUCKY_SIZE_CLASS: Record<number, string> = {
   56: "ducky-avatar--56",
 };
 
+const MAX_RETRIES = 3;
+const RETRY_MS = 500;
+
 interface DuckyAvatarProps {
   styleId?: string | null;
   size?: number;
@@ -37,6 +41,12 @@ export function DuckyAvatar({
   const label = title ?? catalog?.labelFor(styleId) ?? "Ducky";
   const presetClass = DUCKY_SIZE_CLASS[size];
   const scopeClass = useScopedClass("ducky-avatar");
+  // A picture that failed (the page server restarting, a file briefly locked) is asked for
+  // again a few times; the browser never retries a failed <img> by itself.
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => setAttempt(0), [url]);
+  const src = attempt ? `${url}${url.includes("?") ? "&" : "?"}retry=${attempt}` : url;
+  const retry = () => window.setTimeout(() => setAttempt((n) => n + 1), RETRY_MS * (attempt + 1));
 
   const sizeRules = presetClass
     ? null
@@ -50,7 +60,7 @@ export function DuckyAvatar({
 
   const avatarClass = `ducky-avatar ${presetClass ?? scopeClass} ${className ?? ""}`.trim();
 
-  if (!url) {
+  if (!url || attempt > MAX_RETRIES) {
     return (
       <>
         {sizeRules ? <ScopedCss selector={`.${scopeClass}`} rules={sizeRules} /> : null}
@@ -64,7 +74,8 @@ export function DuckyAvatar({
       {sizeRules ? <ScopedCss selector={`.${scopeClass}`} rules={sizeRules} /> : null}
       <img
         className={avatarClass}
-        src={url}
+        src={src}
+        onError={retry}
         width={size}
         height={size}
         alt={label}

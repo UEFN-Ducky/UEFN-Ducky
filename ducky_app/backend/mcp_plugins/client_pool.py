@@ -976,8 +976,14 @@ def get_plugin_pool() -> PluginClientPool:
 
 
 def shutdown_plugin_pool() -> None:
-    """Stop an existing pool without creating a new thread during app shutdown."""
+    """Stop an existing pool without creating a new thread during app shutdown.
+
+    Best effort: the process is exiting, so a nested server that won't close in time
+    (``unreal-mcp`` with UEFN busy) is logged, never raised into a crash dialog."""
     with _singleton_lock:
         pool = _pool
     if pool is not None:
-        pool.shutdown_sync()
+        try:
+            pool.shutdown_sync()
+        except Exception:
+            log.warning("plugin pool shutdown incomplete", exc_info=True)
