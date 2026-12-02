@@ -3,7 +3,7 @@
 //!
 //! A store error reads as "no such chat", as Python's `except Exception` does here.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{json, Value};
 
@@ -28,6 +28,13 @@ pub async fn all_chats(api: &Api) -> Vec<Value> {
     let Ok(who) = api.repos.who().await else { return Vec::new() };
     let Ok(chats) = api.repos.chats().await else { return Vec::new() };
     chats.conv_list_all_projects(who, false).await.map(|rows| rows.into_iter().map(|(_, chat)| chat).collect()).unwrap_or_default()
+}
+
+/// Every chat's title by id, for the account signed in now; nothing else of them is read.
+pub async fn chat_titles(api: &Api) -> HashMap<String, String> {
+    let Ok(who) = api.repos.who().await else { return HashMap::new() };
+    let Ok(chats) = api.repos.chats().await else { return HashMap::new() };
+    chats.conv_titles(who).await.map(|rows| rows.into_iter().map(|(id, title)| (id, title.trim().to_string())).collect()).unwrap_or_default()
 }
 
 fn field(chat: Option<&Value>, key: &str) -> String {

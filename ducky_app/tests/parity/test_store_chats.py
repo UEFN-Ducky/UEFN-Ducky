@@ -197,6 +197,9 @@ def test_chat_lists_and_lookups_are_pythons(rust_store, account) -> None:
             )
     assert [c["id"] for c in rust_store.store("chats", "conv_list", project_id="p1")] == ["c2", "c1"]
     assert rust_store.store("chats", "conv_list_all_projects") == plain(chats.conv_list_all_projects())
+    # the titles alone (what a plans list names chats by), opened as the whole rows are
+    titles = sorted(map(tuple, rust_store.store("chats", "conv_titles")))
+    assert titles == sorted((c["id"], c["title"]) for _, c in chats.conv_list_all_projects()), titles
     assert rust_store.store("chats", "conv_max_sort_order", project_id="p2", folder_id="f1") == 7.0
     assert rust_store.store("chats", "conv_max_sort_order", project_id="p2", folder_id="") == -1.0
 

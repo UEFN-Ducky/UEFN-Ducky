@@ -407,7 +407,7 @@ pub async fn list_plans(api: &Api, root: &str) -> Res<Vec<Value>> {
     let root = root.trim();
     ready(api, root).await?;
     let docs = repo::plan_docs(db(api).await?, ONE_LIST_PROJECT.into(), "project".into()).await.map_err(failed)?;
-    let titles: HashMap<String, String> = team::all_chats(api).await.iter().map(|c| (s(&c["id"]), s(&c["title"]).trim().to_string())).collect();
+    let titles = team::chat_titles(api).await;
     let project_name = if root.is_empty() {
         "No project".to_string()
     } else {

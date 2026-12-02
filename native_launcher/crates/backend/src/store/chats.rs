@@ -391,6 +391,18 @@ impl Chats {
             .await
     }
 
+    /// `[(chat id, title), ...]` of every chat of the account: what a list naming chats needs.
+    pub async fn conv_titles(&self, who: Who) -> Result<Vec<(String, String)>> {
+        self.store
+            .readers
+            .read(move |conn| {
+                conn.prepare("SELECT id, title FROM conversations WHERE account_id=?1")?
+                    .query_map([&who.id], |r| Ok((text(r, "id")?, opened(&text(r, "title")?, &who)?)))?
+                    .collect()
+            })
+            .await
+    }
+
     /// `[(project id, chat), ...]`.
     pub async fn conv_list_all_projects(&self, who: Who, with_messages: bool) -> Result<Vec<(String, Value)>> {
         self.store

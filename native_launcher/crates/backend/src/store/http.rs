@@ -168,6 +168,7 @@ async fn chats(open: &Open, data_dir: &std::path::Path, function: &str, a: &Valu
         }
         "conv_list" => json!(c.conv_list(who(s, data_dir).await?, project, flag("with_messages")).await?),
         "conv_list_all_projects" => json!(c.conv_list_all_projects(who(s, data_dir).await?, flag("with_messages")).await?),
+        "conv_titles" => json!(c.conv_titles(who(s, data_dir).await?).await?),
         "conv_save" => {
             let save = Save {
                 project_id: project,
