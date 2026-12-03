@@ -300,6 +300,8 @@ impl Host for UiHost {
         let Ok(srv) = server::Server::bind(port, dist, server::DEFAULT_HOLD) else {
             return false;
         };
+        // A Remote View viewer's mouse and keys go to the same input lane as `window_input`.
+        server::window_stream::set_input(capture::input);
         with(|u| {
             u.server = Some(srv);
             u.url = Some(format!("http://127.0.0.1:{port}/"));

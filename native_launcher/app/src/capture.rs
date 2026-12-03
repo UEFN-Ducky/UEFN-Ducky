@@ -948,7 +948,7 @@ fn handle_event(view: &str, ev: &Value) {
 }
 
 /// `window_input(hwnd, event)`: in order, on one input thread (a raise or a double tap waits).
-fn input(view: String, event: Value) {
+pub(crate) fn input(view: String, event: Value) {
     static LANE: OnceLock<Mutex<mpsc::Sender<(String, Value)>>> = OnceLock::new();
     let lane = LANE.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<(String, Value)>();
