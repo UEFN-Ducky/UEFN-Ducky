@@ -8,9 +8,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# One group per push sha: GitHub keeps one pending run per group, so a ref-wide group
+# cancelled every queued push. A PR's newer push still replaces its older run.
 concurrency:
-  group: windows-tests-${{ github.ref }}
-  cancel-in-progress: false
+  group: windows-tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

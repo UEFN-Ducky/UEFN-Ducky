@@ -9,10 +9,10 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A new push to a PR replaces its older run. Pushes to main each finish: a cancelled run
-# counts as a failure in GitHub's mail, so back-to-back commits sent one per push.
+# A new push to a PR replaces its older run. Pushes to main each finish, in a group per sha:
+# GitHub keeps one pending run per group, so a ref-wide group cancelled every queued push.
 concurrency:
-  group: linux-tests-${{ github.ref }}
+  group: linux-tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
