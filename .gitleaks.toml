@@ -20,6 +20,14 @@ regexes = [
   '''^\s*"[\w.-]+\.(json|safetensors|md)": "[0-9a-f]{64}",$''',
   '''^\s*GOLDEN_KEYS = "[0-9a-f]{64}"\s*$''',
   '''^\s*_CLAUDE_OAUTH_CLIENT = "[0-9a-f-]{36}"\s*$''',
+  # Made-up key shapes the crash-report scrubber must remove (test_api_reports.py), the jwt.io
+  # sample token, the MCP tests' fake env value, and RFC 6455's sample Sec-WebSocket-Key.
+  # .gitleaksignore fingerprints carry a commit id, which a single-commit publish clone never matches.
+  '''"sk-proj-AAAAAAAAAAAAAAAAAAAA sk-ant-short sk_live_0123456789abcdef0123 ''',
+  '''"AKIAABCDEFGHIJKLMNOP AKIAABCDEFGHIJKLMNOPQ AIzaSyA0123456789abcdefghijklmnopqrstuv ''',
+  '''"eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"''',
+  '''"abcdefghij9f2c"''',
+  '''Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==''',
 ]
 paths = [
   '''vendor/chrome-devtools-mcp/build/''',
