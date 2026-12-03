@@ -36,6 +36,7 @@ def test_mac_app_writes_the_bridge_inside_the_bundle(tmp_path: Path, monkeypatch
     monkeypatch.setattr(mcp_block, "is_packaged_runtime", lambda: True)
     monkeypatch.setattr(mcp_block.sys, "executable", str(macos / "UEFN-Ducky"))
     monkeypatch.setattr(mcp_block, "IS_MAC", True)
+    monkeypatch.setattr(mcp_block, "rust_mcp_command", lambda: None)  # an install without Ducky-Backend
     monkeypatch.setattr(mcp_inject.shutil, "which", lambda *_: None)  # no Windows node wrapper (a Mac has none)
     uefn = mcp_inject.build_uefn_mcp_servers(settings=mcp_block.PanelSettings())["uefn"]
     assert uefn["command"] == str((macos / "UEFN-Ducky-Bridge").resolve())

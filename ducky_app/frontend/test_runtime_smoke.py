@@ -9,7 +9,11 @@ from frontend import runtime_smoke
 
 
 def test_report_is_written_even_when_the_smoke_fails(tmp_path, monkeypatch) -> None:
+    from backend.uefn_plugins import plugin_host
+
     monkeypatch.setitem(sys.modules, "backend.uefn_plugins.plugin_host.sidecar", None)  # its import now raises
+    # An earlier test in this worker may have imported it: `from pkg import x` reads the attribute first.
+    monkeypatch.delattr(plugin_host, "sidecar", raising=False)
     out = tmp_path / "smoke.json"
     assert runtime_smoke.run(str(out)) == 1
     report = json.loads(out.read_text(encoding="utf-8"))

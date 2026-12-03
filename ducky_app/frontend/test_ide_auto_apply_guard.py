@@ -12,7 +12,7 @@ import os
 
 import pytest
 
-from frontend import app_paths, ide_apply, ship_newest
+from frontend import app_paths, ide_apply, mcp_block, ship_newest
 
 windows_only = pytest.mark.skipif(os.name != "nt", reason="known folders are Windows-only")
 
@@ -58,6 +58,7 @@ def test_a_moved_panel_still_heals_ide_configs(monkeypatch):
     # The person's own app on 4299/4300 must re-point IDEs that an older version left on --port 4300.
     monkeypatch.setattr(app_paths, "foreign_profile_reason", lambda: "")
     monkeypatch.setattr(ide_apply, "PANEL_LISTENER_PORT", 4300)
+    monkeypatch.setattr(mcp_block, "rust_mcp_command", lambda: None)  # the bridge block carries --port
     assert ide_apply.auto_apply_skip_reason() == ""
     block = ide_apply.build_uefn_server_block(ide_apply.PanelSettings(port=4300))
     assert block["args"][block["args"].index("--port") + 1] == "4200"

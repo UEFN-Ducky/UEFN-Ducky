@@ -97,7 +97,7 @@ _JS_API: dict[str, str] = {
         open_project_path_in_explorer pick_project_path remote_deny_methods
         report_editor_state report_plugin_panel report_ui_crash
         report_ui_error restart_uefn_project
-        rtc_event rtc_reply rtc_signal save_editor_workspace
+        rtc_event rtc_reply save_editor_workspace
         save_workspace_dock search_query search_rebuild search_status
         set_sidebar_only_layout set_window_bounds snip_screen
         terminal_approve_command terminal_busy terminal_busy_many

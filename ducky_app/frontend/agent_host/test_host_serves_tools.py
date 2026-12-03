@@ -40,6 +40,8 @@ def host(monkeypatch, tmp_path):
     monkeypatch.delenv("UEFN_DUCKY_SHARED_MCP", raising=False)
     monkeypatch.setenv(shared_mcp.SLOT_ENV, "4")
     monkeypatch.setenv(process_role.ENV, "agent_host")
+    # Off Windows with no UEFN route, unknown tool names count as UEFN-only and are refused.
+    monkeypatch.setenv("UEFN_DUCKY_UEFN_ROUTE", "local")
     monkeypatch.setattr("frontend.settings.default_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(tool_server, "_server", HostMcp)
     from backend.store import db

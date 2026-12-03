@@ -155,11 +155,9 @@ def test_native_backend_starts_heartbeat_after_hello_with_live_agent_count(backe
 
 
 def test_run_signatures_unchanged() -> None:
-    from frontend.ui_web import run as run_module
     from frontend.ui_web import webview_app
 
     assert list(inspect.signature(webview_app.run).parameters) == []
-    assert list(inspect.signature(run_module.run).parameters) == []
 
 
 def test_shared_server_start_is_a_module_function() -> None:
@@ -168,18 +166,6 @@ def test_shared_server_start_is_a_module_function() -> None:
     for name in ("start_panel_server", "boot_panel_api", "make_background_work", "install_workspace_services"):
         assert callable(getattr(webview_app, name))
     assert "start_panel_server()" in inspect.getsource(webview_app._run_panel)
-
-
-def test_run_diverts_to_backend(monkeypatch) -> None:
-    from frontend.ui_web import run as run_module
-    from frontend.ui_web import webview_app
-
-    monkeypatch.setattr(sys, "argv", ["UEFN-Ducky.exe", "--backend"])
-    monkeypatch.setattr(headless, "run_backend", lambda: 7)
-    monkeypatch.setattr(webview_app, "run", lambda: pytest.fail("the window must not start"))
-    with pytest.raises(SystemExit) as stop:
-        run_module.run()
-    assert stop.value.code == 7
 
 
 def test_flags_come_out_and_files_and_links_stay(tmp_path) -> None:

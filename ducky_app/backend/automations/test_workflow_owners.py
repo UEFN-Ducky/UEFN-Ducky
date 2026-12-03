@@ -16,7 +16,7 @@ from backend.store.repos import plugin_data as repo
 from backend.store.repos import workflows as runtime
 from backend.uefn_plugins import scopes, spaces
 from backend.uefn_plugins import test_scopes
-from backend.uefn_plugins.test_scopes import FakeSpaces, _Who
+from backend.uefn_plugins.test_scopes import FakeSpaces
 
 # The account switcher and data keys of the plugin-data checks.
 account_keys = test_scopes.account_keys
@@ -56,7 +56,7 @@ def quiet(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(store, "_announce_graphs_changed", lambda: None)
 
 
-def join(fake: FakeWorkflowSpaces, who: _Who, email: str, space: str = "spaceT", *, editor: bool = True) -> str:
+def join(fake: FakeWorkflowSpaces, who, email: str, space: str = "spaceT", *, editor: bool = True) -> str:
     """Sign in as ``email`` with ``space`` on this PC, pulled once (its folder opens for writes)."""
     aid = who.be(email)
     fake.spaces[space] = "Alpha Studio" if space == "spaceT" else "Other Space"

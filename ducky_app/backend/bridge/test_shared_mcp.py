@@ -23,6 +23,8 @@ from frontend.settings import PanelSettings
 def _outside_any_agent_host(monkeypatch):
     """Run from an agent host's shell, the slot env would point every state file at h<slot>."""
     monkeypatch.delenv(shared_mcp.SLOT_ENV, raising=False)
+    # Off Windows with no UEFN route, UEFN-only names (the fake `ping`) are hidden and refused.
+    monkeypatch.setenv("UEFN_DUCKY_UEFN_ROUTE", "local")
 
 
 def _fake_tools() -> list[SimpleNamespace]:
