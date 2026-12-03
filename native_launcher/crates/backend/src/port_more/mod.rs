@@ -31,7 +31,8 @@ pub(crate) type Fields = Map<String, Value>;
 pub(crate) type Out = Result<Value, String>;
 
 /// Every method here, by its name in `api_contract.json`. All are `Anyone`, as Python's
-/// deny lists leave them, but `inspect_project_folder` (this PC only: it reads its disk).
+/// deny lists leave them, but `inspect_project_folder` (this PC only: it reads its disk)
+/// and `rtc_signal` (only this PC's window answers a Remote View viewer).
 pub fn methods() -> HashMap<&'static str, Method> {
     macro_rules! table {
         ($($path:path => $name:literal,)*) => {
@@ -107,6 +108,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
     };
     let inspect = Method { run: |api, args| -> Answer { Box::pin(projects::inspect_project_folder(api, args)) }, reach: Reach::ThisPc };
     methods.insert("inspect_project_folder", inspect);
+    let signal = Method { run: |api, args| -> Answer { Box::pin(remote::rtc_signal(api, args)) }, reach: Reach::ThisPc };
+    methods.insert("rtc_signal", signal);
     methods
 }
 

@@ -312,7 +312,7 @@ async fn plugin_ui(api: &Arc<Api>, headers: &HeaderMap, rel: &str) -> Reply {
     let Some(found) = PLUGIN_UI.captures(rel) else { return not_found() };
     let id = found[1].trim().to_lowercase();
     let parts: Vec<String> = unquote(&found[2]).replace('\\', "/").split('/').filter(|p| !p.is_empty() && *p != ".").map(str::to_string).collect();
-    if !PLUGIN_ID.is_match(&id) || parts.is_empty() || parts.iter().any(|p| p == "..") || !plugin_on(api, &id).await {
+    if !PLUGIN_ID.is_match(&id) || parts.is_empty() || parts.iter().any(|p| p == "..") || !crate::api::port_more::plugin_on(api, &id).await {
         return plugin_error();
     }
     let root = api.repos.data_dir().join("uefn_plugins").join(&id);
@@ -328,13 +328,6 @@ async fn plugin_ui(api: &Arc<Api>, headers: &HeaderMap, rel: &str) -> Reply {
         data = with_panel_head(&data);
     }
     plugin_bytes(headers, data, kind)
-}
-
-/// `is_plugin_enabled`: switched on in Settings and installed.
-async fn plugin_on(api: &Api, id: &str) -> bool {
-    let setting = crate::api::settings::load(api).await.ok().and_then(|s| s.fields.get("enabled_uefn_plugins").cloned());
-    let (data, id) = (api.repos.data_dir().to_path_buf(), id.to_string());
-    tokio::task::spawn_blocking(move || crate::skills::discovery::enabled_plugins(&data, setting.as_ref()).contains(&id)).await.unwrap_or(false)
 }
 
 fn plugin_bytes(headers: &HeaderMap, data: Vec<u8>, kind: &str) -> Reply {

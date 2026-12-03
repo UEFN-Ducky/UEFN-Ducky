@@ -402,6 +402,7 @@ revoke_saved_agent_permission
 rewind_to_message
 rtc_event
 rtc_reply
+rtc_signal
 run_held_messages
 run_network_test
 run_workflow

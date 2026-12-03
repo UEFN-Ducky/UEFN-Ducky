@@ -1,18 +1,19 @@
 //! Ducky's UI port, served by the launcher.
 //!
-//! Static UI files come straight from the version folder, so the page paints before the
-//! Python backend is up. Backend paths (`/api/*`, `/__*`), websocket upgrades and every
-//! path with no file here (plugin panels under `/plugin-ui/`, fonts, chat attachments,
-//! generated images) are held until the backend's hello gives its origin, then tunnelled
-//! to it byte for byte. Requests still held when the hold window (30 s from start) ends get
-//! a 503 (a missing file a 404).
+//! Static UI files come straight from the version folder (`/remote-ducky/` is the same
+//! build), so the page paints before any backend is up. This port signs remote browsers in
+//! ([`remote`]) and holds Remote View's stream itself ([`window_stream`]).
 //!
-//! Paths under [`RUST_PATHS`], the question broker and every panel method the Rust backend
-//! serves ([`RUST_METHODS`]) go to the Rust backend (`Ducky-Backend`) while it is up;
-//! without it they go to the Python backend like every other path.
+//! Paths under [`RUST_PATHS`] (the page's media and plugin panels among them), the question
+//! broker and every panel method the Rust backend serves ([`RUST_METHODS`]) are tunnelled
+//! byte for byte to the Rust backend (`Ducky-Backend`) while it is up. Any other backend
+//! path (`/api/*`, `/__*`, websockets, a path with no file here) is held until the Python
+//! backend's hello gives its origin; requests still held when the hold window (30 s from
+//! start) ends get a 503 (a missing file a 404).
 
 pub mod port;
 pub mod remote;
+pub mod window_stream;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -110,6 +111,19 @@ pub const RUST_PATHS: &[&str] = &[
     "/__panel_api/archive_changesets",
     "/__panel_api/delete_changeset_entries",
     "/__panel_api/clear_changesets",
+    // The page's files that are not the UI build (`backend/src/files/serve.rs`) and its
+    // boot report.
+    "/duckies/custom/",
+    "/generated-images/",
+    "/chat-attachments/",
+    "/workflow-media/",
+    "/tool-captures/",
+    "/project-thumb/",
+    "/project-media/",
+    "/model-files/",
+    "/plugin-ui/",
+    "/user-sounds/",
+    "/__panel_boot",
 ];
 
 /// A person's turns: send, Stop, steer, held messages, Continue, resend, restart from here.
@@ -314,7 +328,7 @@ impl Server {
         let rust = Arc::new(Gate::new(Duration::ZERO));
         let stop = Arc::new(AtomicBool::new(false));
         let roots: Roots = Arc::new(Mutex::new(vec![root]));
-        let remote: RemoteSlot = Arc::default();
+        let remote: RemoteSlot = Arc::new(Mutex::new(Some(Arc::new(remote::Auth::new(app_data_dir())))));
         let (g, rs, s, r, rm) = (gate.clone(), rust.clone(), stop.clone(), roots.clone(), remote.clone());
         thread::spawn(move || {
             for conn in listener.incoming() {
@@ -332,10 +346,9 @@ impl Server {
         Server { addr, gate, rust, stop, roots, remote }
     }
 
-    /// From now on this port signs remote browsers in and refuses the ones it did not
-    /// (`/__remote_login`, the cookie check, one Remote View viewer), before any backend
-    /// sees them. ponytail: the launcher calls this only once no backend checks remote
-    /// cookies of its own (R7.3 deletes Python's); until then Python keeps that state.
+    /// This port signs remote browsers in and refuses the ones it did not (`/__remote_login`,
+    /// the cookie check, one Remote View viewer), before any backend sees them. It starts
+    /// with the sign-in kept in Ducky's data folder; this swaps it (tests: their own folder).
     pub fn own_remote_auth(&self, auth: Arc<remote::Auth>) {
         *self.remote.lock().unwrap() = Some(auth);
     }
@@ -444,19 +457,31 @@ fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
     // A request that got this far past an owned remote sign-in was authorized by it.
     let to_rust = to_rust(routes.rust_paths, &head, routes.remote.is_some());
     client.set_read_timeout(None)?;
-    let mut viewer = None;
+    let mut signed_in = false;
     if let Some(auth) = &routes.remote {
-        match remote_gate(&mut client, auth, &head, &buf[..end])? {
-            Remote::Answered => return Ok(()),
-            Remote::Viewer(id) => viewer = Some((auth, id)),
-            Remote::Pass => {}
+        if remote_gate(&mut client, auth, routes, &head, &buf, end)? {
+            return Ok(());
         }
+        let host = header(&buf[..end], "host").unwrap_or_default().trim().to_lowercase();
+        signed_in = !head.local && auth.cookie_ok(header(&buf[..end], "cookie"), &host);
     }
-    let served = route(client, routes, &head, &buf, to_rust);
-    if let Some((auth, id)) = viewer {
-        auth.forget_viewer(id);
+    route(client, routes, &head, &marked(&buf, end, signed_in), to_rust)
+}
+
+/// Set on a request from another Host whose remote cookie this port checked, so the Rust
+/// backend answers it as a signed-in caller (`backend::api::router::REMOTE_MARK`).
+pub const REMOTE_MARK: &str = "x-ducky-remote-signed-in";
+
+/// The request with any [`REMOTE_MARK`] the browser sent dropped, and ours added when
+/// `signed_in`.
+fn marked(buf: &[u8], end: usize, signed_in: bool) -> Vec<u8> {
+    let head = String::from_utf8_lossy(&buf[..end - 2]);
+    let mut out: String = head.split_inclusive("\r\n").filter(|line| !line.split(':').next().unwrap_or_default().trim().eq_ignore_ascii_case(REMOTE_MARK)).collect();
+    if signed_in {
+        out.push_str(&format!("{REMOTE_MARK}: 1\r\n"));
     }
-    served
+    out.push_str("\r\n");
+    [out.as_bytes(), &buf[end..]].concat()
 }
 
 fn route(mut client: TcpStream, routes: &Routes, head: &Head, buf: &[u8], to_rust: bool) -> io::Result<()> {
@@ -482,24 +507,17 @@ fn route(mut client: TcpStream, routes: &Routes, head: &Head, buf: &[u8], to_rus
     }
 }
 
-/// What the remote sign-in made of one request.
-enum Remote {
-    /// Refused, or answered here (a login, the sessions' state).
-    Answered,
-    /// A Remote View viewer, kept until its stream ends.
-    Viewer(u64),
-    Pass,
-}
-
 /// The remote sign-in's part of a request (`panel_httpd` `_remote_authorized`,
-/// `/__remote_login`, `/__window_stream`), and this PC's own `/__remote/*` calls: the
-/// backend's `remote_status` reads `GET /__remote/state`, and `remote_sign_out_all` /
-/// `remote_set_enabled(false)` post `/__remote/sign_out_all`.
-fn remote_gate(client: &mut TcpStream, auth: &Arc<remote::Auth>, head: &Head, raw: &[u8]) -> io::Result<Remote> {
+/// `/__remote_login`), Remote View's `/__window_stream`, and this PC's own `/__remote/*`
+/// calls: the backend's `remote_status` reads `GET /__remote/state`, `remote_sign_out_all`
+/// and `remote_set_enabled(false)` post `/__remote/sign_out_all`, and `rtc_signal` posts
+/// `/__remote/rtc_signal`. True when it answered (or refused) the request here.
+fn remote_gate(client: &mut TcpStream, auth: &Arc<remote::Auth>, routes: &Routes, head: &Head, buf: &[u8], end: usize) -> io::Result<bool> {
+    let raw = &buf[..end];
     let host = header(raw, "host").unwrap_or_default().trim().to_lowercase();
     if !auth.request_is_authorized(&host, &head.path, header(raw, "cookie")) {
         refuse(client, head, raw)?;
-        return Ok(Remote::Answered);
+        return Ok(true);
     }
     match head.path.as_str() {
         "/__remote_login" if head.method == "GET" => {
@@ -507,32 +525,79 @@ fn remote_gate(client: &mut TcpStream, auth: &Arc<remote::Auth>, head: &Head, ra
             let cookie = (!head.local && auth.consume_login_token(&token)).then(|| auth.issue_cookie(&host)).flatten();
             let Some(cookie) = cookie else {
                 refuse(client, head, raw)?;
-                return Ok(Remote::Answered);
+                return Ok(true);
             };
             let max_age = remote::COOKIE_IDLE_S;
             let name = remote::COOKIE_NAME;
             let out = format!("HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: {name}={cookie}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age={max_age}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             client.write_all(out.as_bytes())?;
             let _ = client.shutdown(Shutdown::Write);
-            Ok(Remote::Answered)
+            Ok(true)
         }
         "/__remote/state" if head.local => {
             let state = serde_json::json!({"sessions": auth.session_count(), "session_list": auth.session_summaries(), "viewers": auth.viewer_count()});
             respond(client, 200, "application/json", state.to_string().as_bytes(), false)?;
-            Ok(Remote::Answered)
+            Ok(true)
         }
         "/__remote/sign_out_all" if head.local && head.method == "POST" => {
             auth.sign_out_all();
             respond(client, 200, "application/json", br#"{"ok": true}"#, false)?;
-            Ok(Remote::Answered)
+            Ok(true)
+        }
+        // `{"session_id", "payload"}`: the window's signaling to its viewer.
+        "/__remote/rtc_signal" if head.local && head.method == "POST" => {
+            let body = read_body(client, raw, &buf[end..])?;
+            let ask: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let sent = window_stream::signal(ask["session_id"].as_str().unwrap_or_default(), &ask["payload"]);
+            respond(client, 200, "application/json", serde_json::json!({"ok": sent}).to_string().as_bytes(), false)?;
+            Ok(true)
         }
         path if path.starts_with("/__remote/") => {
             respond(client, 403, "text/plain", b"forbidden", false)?;
-            Ok(Remote::Answered)
+            Ok(true)
         }
-        "/__window_stream" if head.websocket => Ok(Remote::Viewer(auth.add_viewer(client.try_clone()?))),
-        _ => Ok(Remote::Pass),
+        "/__window_stream" if head.websocket => {
+            window_stream::serve(client, raw, auth, &routes.rust)?;
+            Ok(true)
+        }
+        "/__window_stream" => {
+            respond(client, 400, "text/plain", b"bad request", false)?;
+            Ok(true)
+        }
+        _ => Ok(false),
     }
+}
+
+/// A small request body (`Content-Length`, at most 4 MiB): `already` read with the head,
+/// the rest from the socket.
+fn read_body(client: &mut TcpStream, raw: &[u8], already: &[u8]) -> io::Result<Vec<u8>> {
+    let want = header(raw, "content-length").and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(0).min(4 << 20);
+    let mut body = already[..already.len().min(want)].to_vec();
+    if body.len() < want {
+        client.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut rest = vec![0u8; want - body.len()];
+        client.read_exact(&mut rest)?;
+        body.extend_from_slice(&rest);
+    }
+    Ok(body)
+}
+
+/// Ducky's data folder (`%LOCALAPPDATA%/UEFN-Ducky` and its macOS/Linux places), as the
+/// Rust backend finds it (`backend::app_data_dir`): the remote sign-in's secret lives there.
+pub fn app_data_dir() -> PathBuf {
+    let dir = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let home = || dir("HOME").or_else(|| dir("USERPROFILE")).unwrap_or_default();
+    let test_dir = || dir("LOCALAPPDATA").filter(|_| std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some());
+    let base = if cfg!(windows) {
+        dir("LOCALAPPDATA").or_else(|| dir("APPDATA")).unwrap_or_else(|| home().join("AppData").join("Local"))
+    } else if let Some(test) = test_dir() {
+        test
+    } else if cfg!(target_os = "macos") {
+        home().join("Library").join("Application Support")
+    } else {
+        dir("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local").join("share"))
+    };
+    base.join("UEFN-Ducky")
 }
 
 /// A refused request, as Python's `send_error(403)` answers it: the desktop's paths and
@@ -619,6 +684,9 @@ fn percent_decode(path: &str) -> Option<String> {
 pub fn resolve_static(root: &Path, url_path: &str) -> Option<PathBuf> {
     let decoded = percent_decode(url_path)?;
     let rel = decoded.trim_start_matches('/');
+    // A window showing another UEFN Ducky loads this same build under its own path (so its
+    // Service Worker scope never covers this Ducky's windows: `bundle_rel`).
+    let rel = if rel == "remote-ducky" { "" } else { rel.strip_prefix("remote-ducky/").unwrap_or(rel) };
     let rel = if rel.is_empty() || rel.ends_with('/') { format!("{rel}index.html") } else { rel.to_string() };
     let rel_path = Path::new(&rel);
     if rel.contains('\\') || rel_path.components().any(|c| !matches!(c, Component::Normal(_))) {

@@ -65,3 +65,13 @@ pub(super) async fn remote_sign_out_all(api: Arc<Api>, _args: Fields) -> Out {
     kick_all(&api).await;
     remote_status(api, Fields::new()).await
 }
+
+/// `rtc_signal(session_id, payload)`: the window's SDP/ICE to a Remote View viewer, over
+/// its `/__window_stream`, which the page's server holds. True when it was sent.
+pub(super) async fn rtc_signal(_api: Arc<Api>, args: Fields) -> Out {
+    let body = json!({"session_id": super::text(&args, "session_id"), "payload": args.get("payload").cloned().unwrap_or(Value::Null)});
+    let post = reqwest::Client::new().post(server("/__remote/rtc_signal")).body(body.to_string()).timeout(Duration::from_secs(3)).send();
+    let said = async { post.await?.bytes().await };
+    let sent = said.await.ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).is_some_and(|v| v["ok"] == true);
+    Ok(json!(sent))
+}

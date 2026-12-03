@@ -11,3 +11,6 @@ serde_json = "1"
 hmac = "0.12"
 sha2 = "0.10"
 getrandom = "0.2"
+# Remote View's websocket handshake (src/window_stream.rs).
+sha1 = "0.10"
+base64 = "0.22"

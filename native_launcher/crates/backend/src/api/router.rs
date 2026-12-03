@@ -153,16 +153,24 @@ fn host_is_local(headers: &HeaderMap) -> bool {
     ["127.0.0.1", "localhost", "::1", "[::1]"].contains(&name.as_str())
 }
 
-/// True for a caller this backend may answer: the Host names this PC, and a browser's
-/// Origin (when it sends one) is that same host, so no other site's page can call in
-/// (`panel_httpd.request_is_authorized`, `webview.panel_post_origin_allowed`).
-/// ponytail: a signed-in phone or website (a non-local Host with the remote cookie) is
-/// refused here; the launcher sends those to the Python backend, which knows the
-/// sessions. Check the cookie here when the remote link moves.
+/// The page's server (the launcher's UI port) adds this header to a request from another
+/// Host whose remote cookie it checked, and strips it from every request it did not sign
+/// in (`server::REMOTE_MARK`). This backend listens on 127.0.0.1 only, so no other PC
+/// can send it.
+pub const REMOTE_MARK: &str = "x-ducky-remote-signed-in";
+
+/// This PC, or a phone or website the page's server signed in ([`REMOTE_MARK`]).
+fn signed_in(headers: &HeaderMap) -> bool {
+    host_is_local(headers) || headers.contains_key(REMOTE_MARK)
+}
+
+/// True for a caller this backend may answer: this PC or a signed-in remote browser, and
+/// a browser's Origin (when it sends one) is that same host, so no other site's page can
+/// call in (`panel_httpd.request_is_authorized`, `webview.panel_post_origin_allowed`).
 fn caller_ok(headers: &HeaderMap) -> bool {
     let header = |name: &str| headers.get(name).and_then(|h| h.to_str().ok()).map(|h| h.trim().to_lowercase());
     let same_host = |origin: String| origin.split_once("://").is_some_and(|(_, at)| Some(at) == header("host").as_deref());
-    host_is_local(headers) && (!headers.contains_key("origin") || header("origin").is_some_and(same_host))
+    signed_in(headers) && (!headers.contains_key("origin") || header("origin").is_some_and(same_host))
 }
 
 impl Reach {
@@ -335,7 +343,7 @@ pub async fn call(
 
 /// `GET /__panel_events?since=N`: a window's long-poll.
 pub async fn events(State(api): State<Arc<Api>>, headers: HeaderMap, uri: Uri) -> (StatusCode, Json<Value>) {
-    if !host_is_local(&headers) {
+    if !signed_in(&headers) {
         return refused(StatusCode::FORBIDDEN, "forbidden");
     }
     let since = uri.query().and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("since=")));

@@ -252,16 +252,15 @@ fn a_question_goes_to_the_rust_broker_and_its_answer_comes_back() {
 }
 
 #[test]
-fn every_rpc_from_this_pc_goes_to_rust_and_other_pcs_stay_on_python() {
+fn every_rpc_from_this_pc_goes_to_rust_and_other_pcs_are_refused() {
     for body in [r#"{"method": "steer_take", "args": ["c1"]}"#, r#"{"method": "window_show", "params": {}}"#, "not json"] {
         let (srv, _py, rs_seen) = broker_moved("from-rust");
         assert!(rpc(srv.addr(), "127.0.0.1:4199", body).ends_with("from-rust"), "{body}");
         assert!(String::from_utf8(rs_seen.join().unwrap()).unwrap().ends_with(body), "{body}");
     }
-    let body = r#"{"method": "ask_user", "params": {}}"#;
-    let (srv, py_seen, _rs) = broker_moved("from-rust");
-    assert!(rpc(srv.addr(), "pc.uefnducky.org", body).ends_with("from-python"));
-    assert!(String::from_utf8(py_seen.join().unwrap()).unwrap().ends_with(body));
+    // The question broker is this PC's bridge: another Host never reaches it, cookie or not.
+    let (srv, _py, _rs) = broker_moved("from-rust");
+    assert!(rpc(srv.addr(), "pc.uefnducky.org", r#"{"method": "ask_user", "params": {}}"#).starts_with("HTTP/1.1 403"));
 }
 
 #[test]
@@ -425,10 +424,6 @@ fn a_remote_browser_signs_in_once_and_is_refused_after_sign_out_all() {
 fn a_second_remote_view_viewer_kicks_the_first() {
     let (srv, auth, dir) = remote_owned("viewers");
     let cookie = format!("Cookie: ducky_remote={}\r\n", auth.issue_cookie("pc.example.test").unwrap());
-    // The backend takes both streams and keeps them open.
-    let backend = TcpListener::bind("127.0.0.1:0").unwrap();
-    srv.release_origin(&format!("http://{}", backend.local_addr().unwrap()));
-    let held = thread::spawn(move || (0..2).filter_map(|_| backend.accept().ok().map(|(s, _)| s)).collect::<Vec<_>>());
     let open = |addr| {
         let mut s = TcpStream::connect(addr).unwrap();
         let req = format!("GET /__window_stream?id=desktop HTTP/1.1\r\nHost: pc.example.test\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\n{cookie}\r\n");
@@ -444,16 +439,46 @@ fn a_second_remote_view_viewer_kicks_the_first() {
     first.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut seen = Vec::new();
     let _ = first.read_to_end(&mut seen);
-    assert_eq!(seen, server::remote::ws_text(br#"{"type": "rtc", "kind": "kicked"}"#));
-    let _streams = held.join().unwrap();
+    // This port answers the handshake itself, then the newer viewer's arrival kicks this one.
+    let text = String::from_utf8_lossy(&seen);
+    assert!(text.starts_with("HTTP/1.1 101") && text.contains("Sec-WebSocket-Accept: "), "{text}");
+    assert!(seen.ends_with(&server::remote::ws_text(br#"{"type": "rtc", "kind": "kicked"}"#)), "{text}");
+    // No viewer to watch, or no key: refused.
+    let bad = format!("GET /__window_stream?id=0 HTTP/1.1\r\nHost: pc.example.test\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\n{cookie}\r\n");
+    assert!(get(srv.addr(), &bad).starts_with("HTTP/1.1 400"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn until_the_port_owns_the_sign_in_another_host_is_tunnelled_as_before() {
+fn the_port_owns_the_sign_in_from_the_start() {
     let srv = Server::bind(0, fixtures().join("ui"), Duration::from_secs(30)).unwrap();
-    let (python, seen) = fake_backend();
+    let (python, _seen) = fake_backend();
     srv.release_origin(&format!("http://{python}"));
-    assert!(remote(srv.addr(), "POST /__panel_api/get_settings", "").contains("from-backend"));
-    assert!(first_line(seen).starts_with("POST /__panel_api/get_settings"));
+    assert!(remote(srv.addr(), "POST /__panel_api/get_settings", "").starts_with("HTTP/1.1 403"));
+}
+
+#[test]
+fn a_signed_in_remote_call_reaches_rust_marked_and_a_forged_mark_is_dropped() {
+    let (srv, auth, dir) = remote_owned("mark");
+    let cookie = format!("Cookie: ducky_remote={}\r\n", auth.issue_cookie("pc.example.test").unwrap());
+    let (rust, seen) = fake_backend();
+    srv.rust_gate().release(rust);
+    assert!(remote(srv.addr(), "POST /__panel_api/get_settings", &cookie).ends_with("from-backend"));
+    let sent = String::from_utf8(seen.join().unwrap()).unwrap();
+    assert_eq!(sent.matches(server::REMOTE_MARK).count(), 1, "{sent}");
+    // From this PC the browser's own mark never gets through.
+    let (rust, seen) = fake_backend();
+    srv.rust_gate().release(rust);
+    let forged = format!("POST /__panel_api/get_settings HTTP/1.1\r\nHost: 127.0.0.1\r\n{}: 1\r\nContent-Length: 0\r\n\r\n", server::REMOTE_MARK);
+    assert!(get(srv.addr(), &forged).ends_with("from-backend"));
+    assert!(!String::from_utf8(seen.join().unwrap()).unwrap().contains(server::REMOTE_MARK));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_window_shows_another_ducky_from_the_same_build() {
+    let root = fixtures().join("ui");
+    assert_eq!(resolve_static(&root, "/remote-ducky/"), Some(root.join("index.html")));
+    assert_eq!(resolve_static(&root, "/remote-ducky/assets/a.js"), Some(root.join("assets/a.js")));
+    assert!(server::is_rust("/plugin-ui/forge/index.html") && server::is_rust("/chat-attachments/c1/a.png"));
 }
