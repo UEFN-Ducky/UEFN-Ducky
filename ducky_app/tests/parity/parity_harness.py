@@ -144,7 +144,7 @@ _FRESH = re.compile(r"\d{10}(\.\d+)?|\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:?\d\d)?|
                     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 
 
-_TOKEN = re.compile(r"\d{10,19}|[0-9a-f]{10,64}|(?<=127\.0\.0\.1:)\d+")  # clocks, ids, local ports
+_TOKEN = re.compile(r"\d{4}-\d\d-\d\d(?:[ T]\d\d:\d\d:\d\d)?|\d{10,19}|[0-9a-f]{10,64}|(?<=127\.0\.0\.1:)\d+")  # clocks, ids, local ports
 
 
 def _is_fresh(value: Any) -> bool:
@@ -181,6 +181,24 @@ def _fresh(golden: Any, live: Any) -> Any:
     return golden
 
 
+_SHORT_ID = re.compile(r"[0-9a-f]{4,9}")
+
+
+def _short_ids(golden: Any, live: Any, out: dict[str, str]) -> None:
+    """``out[golden id] = live id`` for each ``id`` field made on the spot but too short to
+    look fresh by itself (a gateway account's 4-hex id)."""
+    if isinstance(golden, dict) and isinstance(live, dict):
+        for k, v in golden.items():
+            w = live.get(k)
+            if k == "id" and isinstance(v, str) and isinstance(w, str) and v != w and _SHORT_ID.fullmatch(v) and _SHORT_ID.fullmatch(w):
+                out[v] = w
+            else:
+                _short_ids(v, w, out)
+    elif isinstance(golden, list) and isinstance(live, list) and len(golden) == len(live):
+        for g, v in zip(golden, live):
+            _short_ids(g, v, out)
+
+
 class PythonBackend:
     """Python's answer, from ``goldens/<test file>.json``: Python's own answers, recorded by a
     run with ``PARITY_RECORD=<defining module>,...`` (e.g. ``panel_api_store``). The Python
@@ -193,6 +211,7 @@ class PythonBackend:
         # pytest's own name for the running test, "<file>::<test> (call)", when none is given
         self.test_id = test_id or os.environ.get("PYTEST_CURRENT_TEST", "").rpartition(" ")[0]
         self._calls: dict[str, int] = {}
+        self._ids: dict[str, str] = {}  # a recorded short id -> the one the mirror made now
 
     @property
     def api(self) -> Any:
@@ -212,7 +231,12 @@ class PythonBackend:
         live = recording and getattr(type(self.api), method, None) is not None
         if not live and (golden := _replay(self.test_id, key, missing_ok=True)) is not None:
             if MIRROR and method not in _NO_MIRROR:
-                status, reply = _fresh(list(golden), list(MIRROR[-1].call(method, *args)))
+                live = list(MIRROR[-1].call(method, *args))
+                _short_ids(list(golden), live, self._ids)
+                text = json.dumps(list(golden))
+                for old, new in self._ids.items():
+                    text = text.replace(f'"{old}"', f'"{new}"')
+                status, reply = _fresh(json.loads(text), live)
                 return status, reply
             return golden
         import inspect

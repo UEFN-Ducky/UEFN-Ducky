@@ -79,7 +79,7 @@ def acct(fake, rust_store, python, login, monkeypatch):
         settings: dict = {}
 
         @staticmethod
-        def each(blob: dict, run: Any, arm: Any = None, settled: Any = None) -> tuple[Any, list, dict, list, bool]:
+        def each(blob: dict, run: Any, arm: Any = None, settled: Any = None, noise: tuple = ()) -> tuple[Any, list, dict, list, bool]:
             seen = []
             for backend in (python, rust_store):
                 if blob:
@@ -103,10 +103,12 @@ def acct(fake, rust_store, python, login, monkeypatch):
                 deadline = time.monotonic() + 10
                 while settled and not settled() and time.monotonic() < deadline:
                     time.sleep(0.02)
-                events = list(pushed) if backend is python else rust_events()
+                # a Python call replayed from its golden ran on Rust too (the mirror): its events are there
+                events = (list(pushed) if backend is python else []) + rust_events()
                 forget()
                 row = json.loads(secrets.get_key_fresh(LOGIN_NAME) or "{}")
-                seen.append((_comparable(answer), list(fake.calls), row, events, copy.exists(), plain(settings.load_fields())))
+                calls = [call for call in fake.calls if call["path"] not in noise]
+                seen.append((_comparable(answer), calls, row, events, copy.exists(), plain(settings.load_fields())))
             theirs, ours = seen
             for name, mine, yours in zip(("answer", "calls", "login row", "events", "data key copy", "settings"), ours, theirs):
                 assert mine == yours, f"{name}:\n rust   {mine}\n python {yours}"
@@ -331,7 +333,8 @@ def test_signing_in_shows_a_code_and_pairs_this_pc(acct, prior):
         acct.site.says(_CODES, path=_START)
         acct.site.says_in_turn(_POLL, {"status": "pending"}, _APPROVED)
 
-    status, calls, row, events, copy = acct.both({**prior, **_WHO}, "duckyos_login", arm=arm)
+    # noise: the background agent-limits fetch after a sign-in lands in whichever turn it reaches
+    status, calls, row, events, copy = acct.both({**prior, **_WHO}, "duckyos_login", arm=arm, noise=(_CAPS,))
     secure = _secure(acct)
     assert status["ok"] is True and status["logged_in"] is True and status["device_key_active"] is True and status["email"] == "New@Example.com"
     # The answer is made while the code still shows.
@@ -467,5 +470,5 @@ def test_a_page_of_the_site_opens_at_the_accounts_address(acct):
         acct.browser.clear()
         answer, calls, _, events, _ = acct.both(blob, "duckyos_open_site", *args)
         assert answer == {"ok": True, "url": url} and (calls, events) == ([], [])
-        # The Python backend asked for the browser once; under the tests the Rust one opens nothing.
-        assert acct.browser == [url]
+        # Python's answer replays from its golden; under the tests the Rust one opens nothing.
+        assert acct.browser == []
