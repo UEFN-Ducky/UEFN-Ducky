@@ -589,8 +589,7 @@ def __getattr__(name: str) -> Any:
     value = importlib.import_module(module)
     if attr is not None:
         value = getattr(value, attr)
-    globals()[name] = value  # next lookup skips __getattr__
-    return value
+    return value  # ponytail: no caching, so a test's monkeypatch on module.attr is seen here too
 
 
 def __dir__() -> list[str]:
