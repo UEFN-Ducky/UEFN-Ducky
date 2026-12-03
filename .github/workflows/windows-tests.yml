@@ -27,7 +27,8 @@ jobs:
   windows-tests:
     name: windows-tests
     runs-on: windows-latest
-    timeout-minutes: 60
+    # A cold Ducky-Backend build is ~23 min and pytest ~28 min: 60 cut the rerun off.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
@@ -51,8 +52,9 @@ jobs:
 
       # ducky.db's schema upgrades run in Ducky-Backend (`migrate`): the store tests need it.
       - uses: dtolnay/rust-toolchain@stable
+      # Saved even when the tests fail: a red run still leaves the next build warm.
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: native_launcher }
+        with: { workspaces: native_launcher, cache-on-failure: true }
       # db.migrate reads DUCKY_BACKEND_EXE; a failed build stops the job here, before pytest.
       - name: Build Ducky-Backend for the Python tests
         shell: bash
@@ -76,7 +78,9 @@ jobs:
         id: pytest_rerun
         if: ${{ !cancelled() && steps.pytest.outcome == 'failure' }}
         continue-on-error: true
-        run: python -m pytest ducky_app -q --last-failed --last-failed-no-failures none --junitxml="${{ runner.temp }}/pytest-rerun.xml"
+        # Alone, a hung test (pytest.ini's 600 s) outlived the job: here it fails at 120 s.
+        timeout-minutes: 15
+        run: python -m pytest ducky_app -q --timeout=120 --last-failed --last-failed-no-failures none --junitxml="${{ runner.temp }}/pytest-rerun.xml"
 
       - name: pytest gate
         if: ${{ !cancelled() && steps.pytest.outcome == 'failure' && steps.pytest_rerun.outcome != 'success' }}
