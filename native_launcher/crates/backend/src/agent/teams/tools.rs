@@ -773,7 +773,7 @@ async fn last_reply(api: &Api, conv_id: &str) -> String {
 
 /// `run_message_and_wait` on the chat's runner, with the reply text when it finished.
 async fn run_and_wait(api: &Api, conv_id: &str, text: &str, mode: &str, parent: &str, timeout_sec: f64, cancel_on_timeout: bool) -> Value {
-    let mut outcome = agents::start_and_wait(conv_id, text, parent, timeout_sec, cancel_on_timeout, agents::chat_turn(conv_id, parent, mode)).await;
+    let mut outcome = agents::start_and_wait(conv_id, text, parent, timeout_sec, cancel_on_timeout, agents::chat_turn(conv_id, mode)).await;
     if outcome["status"] == "done" {
         outcome["assistant_text"] = json!(last_reply(api, conv_id).await);
     }
@@ -782,7 +782,7 @@ async fn run_and_wait(api: &Api, conv_id: &str, text: &str, mode: &str, parent: 
 
 /// `run_message(..., queue_if_busy=True)` on the chat's runner: "running" or "queued".
 fn run(conv_id: &str, text: &str, mode: &str, parent: &str) -> &'static str {
-    agents::start_message(conv_id, text, parent, agents::chat_turn(conv_id, parent, mode))
+    agents::start_message(conv_id, text, parent, agents::chat_turn(conv_id, mode))
 }
 
 fn mode_of(args: &Value) -> String {

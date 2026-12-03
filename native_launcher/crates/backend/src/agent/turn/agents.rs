@@ -200,53 +200,16 @@ where
     json!({"status": "timeout", "conv_id": conv_id, "error": format!("No reply within {}s", float_repr(timeout_sec))})
 }
 
-/// The page's address, one port below the listener's (`panel_bind.panel_port`:
-/// `UEFN_DUCKY_PANEL_PORT`, else the pair in `panel_port.json`, else 4200).
-#[allow(clippy::disallowed_methods)] // one small file, read when a chat's turn starts
-fn panel_base() -> String {
-    let pinned = std::env::var("UEFN_DUCKY_PANEL_PORT").ok().and_then(|p| p.trim().parse::<i64>().ok()).filter(|p| *p != 0);
-    let saved = || {
-        let file: Value = std::fs::read(crate::app_data_dir().join("panel_port.json")).ok().and_then(|b| serde_json::from_slice(&b).ok())?;
-        file["port"].as_i64().filter(|p| (1026..65535).contains(p))
-    };
-    format!("http://127.0.0.1:{}", pinned.or_else(saved).unwrap_or(4200) - 1)
-}
-
-/// What `run_message_and_wait(..., queue_if_busy=True)` posts to `/__panel_run` from outside
-/// the panel: no wall clock (the run ends when the chat's turn does), no cancel on timeout.
-pub fn run_request(conv_id: &str, text: &str, mode: &str, parent: &str) -> Value {
-    json!({
-        "conv_id": conv_id, "text": text, "mode": if mode.is_empty() { "agent" } else { mode }, "model": "", "wait": true,
-        "queue_if_busy": true, "timeout_sec": 0.0, "cancel_on_timeout": false, "parent_conv_id": parent, "attachments": null,
-    })
-}
-
-/// The chat's own runner, for [`start_message`]. Unless the runner switch says "python"
-/// the turn runs here ([`super::chat::live_turn`]) and a Stop is this run's cancel. Else the
-/// panel's send (`/__panel_run`) runs the first message on the chat's saved profile, provider
-/// and model, this run lasts as long as that turn, and a Stop stops it (`cancel_agent`).
-pub fn chat_turn(conv_id: &str, parent: &str, mode: &str) -> impl FnOnce(String, Cancel) -> super::run::BoxFuture<'static, ()> + Send + 'static {
-    let (conv_id, parent, mode) = (conv_id.to_string(), parent.to_string(), mode.to_string());
+/// The chat's own runner, for [`start_message`]: the turn runs here
+/// ([`super::chat::live_turn`]) and a Stop is this run's cancel. Without the backend's app
+/// (a bare test process) there is nothing to run it, and the turn ends at once.
+pub fn chat_turn(conv_id: &str, mode: &str) -> impl FnOnce(String, Cancel) -> super::run::BoxFuture<'static, ()> + Send + 'static {
+    let (conv_id, mode) = (conv_id.to_string(), mode.to_string());
     move |text: String, cancel: Cancel| -> super::run::BoxFuture<'static, ()> {
         Box::pin(async move {
-            if let Some(api) = crate::bridge::island_host::app() {
-                if super::chat::rust_runs_chats(api).await {
-                    return super::chat::live_turn(std::sync::Arc::clone(api), &conv_id, &mode, &text, cancel).await;
-                }
-            }
-            let base = panel_base();
-            let client = reqwest::Client::new();
-            let body = run_request(&conv_id, &text, &mode, &parent).to_string();
-            let run = async {
-                let reply = client.post(format!("{base}/__panel_run")).header("Content-Type", "application/json").body(body).send().await?;
-                reply.text().await
-            };
-            tokio::select! {
-                _ = run => {}
-                _ = cancel.wait() => {
-                    let stop = json!({"args": {"conv_id": conv_id}}).to_string();
-                    let _ = client.post(format!("{base}/__panel_api/cancel_agent")).header("Content-Type", "application/json").body(stop).timeout(Duration::from_secs(10)).send().await;
-                }
+            match crate::bridge::island_host::app() {
+                Some(api) => super::chat::live_turn(std::sync::Arc::clone(api), &conv_id, &mode, &text, cancel).await,
+                None => eprintln!("chat {conv_id}: no backend app to run its turn"),
             }
         })
     }
@@ -254,12 +217,12 @@ pub fn chat_turn(conv_id: &str, parent: &str, mode: &str) -> impl FnOnce(String,
 
 /// `run_message(conv_id, text, parent=…, queue_if_busy=True)` on the chat's own runner.
 pub fn start_chat(conv_id: &str, text: &str, parent: &str) -> &'static str {
-    start_message(conv_id, text, parent, chat_turn(conv_id, parent, "agent"))
+    start_message(conv_id, text, parent, chat_turn(conv_id, "agent"))
 }
 
 /// `run_message_and_wait(..., queue_if_busy=True)` on the chat's own runner.
 pub async fn start_chat_and_wait(conv_id: &str, text: &str, parent: &str, timeout_sec: f64, cancel_on_timeout: bool) -> Value {
-    start_and_wait(conv_id, text, parent, timeout_sec, cancel_on_timeout, chat_turn(conv_id, parent, "agent")).await
+    start_and_wait(conv_id, text, parent, timeout_sec, cancel_on_timeout, chat_turn(conv_id, "agent")).await
 }
 
 // ---- a group member's turn -----------------------------------------------------------
@@ -306,7 +269,7 @@ where
 pub async fn group_member_chat_and_wait(
     member_id: &str, group_id: &str, badge: &Value, author: &Value, text: &str, mode: &str, timeout_sec: f64, cancel_on_timeout: bool,
 ) -> Value {
-    let turn = chat_turn(member_id, "", mode);
+    let turn = chat_turn(member_id, mode);
     group_member_turn_and_wait(member_id, group_id, badge, author, text, timeout_sec, cancel_on_timeout, turn).await
 }
 
@@ -524,11 +487,10 @@ pub fn probe(body: &Value) -> Value {
             let a = |i: usize| c[i].as_str().unwrap_or("").to_string();
             format_agent_notice(&a(0), &a(1), &a(2), &a(3), &a(4), &a(5))
         }).collect::<Vec<_>>(),
-        "run_requests": list("run_requests").iter().map(|c| run_request(c[0].as_str().unwrap_or(""), c[1].as_str().unwrap_or(""), c[2].as_str().unwrap_or(""), c[3].as_str().unwrap_or(""))).collect::<Vec<_>>(),
     })
 }
 
-/// The runner probe: one `start_chat_and_wait` against the page at `panel_port.json`, stopped
+/// The runner probe: one `start_chat_and_wait` on the chat's own runner, stopped
 /// by a person after `stop_ms` when given; then whether the chat still runs.
 pub async fn chat_probe(body: &Value) -> Value {
     let (conv_id, text, parent) = (pystr(&body["conv_id"]), pystr(&body["text"]), pystr(&body["parent"]));

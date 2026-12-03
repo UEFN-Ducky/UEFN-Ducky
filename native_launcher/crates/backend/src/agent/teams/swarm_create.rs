@@ -864,7 +864,7 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
                 text = swarm::ping_text(seat);
             }
         });
-        agents::start_message(cid, &text, "", agents::chat_turn(cid, "", "agent"));
+        agents::start_message(cid, &text, "", agents::chat_turn(cid, "agent"));
         started.insert(cid.clone());
     }
     let assign: Vec<(String, String)> = walk_seats(&tree).iter().filter(|x| started.contains(&s(&x["conv_id"]))).map(|x| (s(&x["sub_plan"]["id"]), s(&x["conv_id"]))).collect();

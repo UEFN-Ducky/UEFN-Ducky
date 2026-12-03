@@ -8,10 +8,9 @@
 //! saved), writes the handover, starts the new version with `--after-update <pid>` and
 //! closes this backend: a `quit` event tells the launcher the exit is no crash.
 //!
-//! The loop runs unless `DUCKY_UPDATER=python` names the Python backend's updater the one
-//! (the UI server routes the update calls by the same variable); two would download and
-//! switch twice. Window placement (maximized) is the launcher's, so the
-//! handover says only hidden or not, from the main window's report.
+//! This loop is the only updater: there is no Python one to hand it to. Window placement
+//! (maximized) is the launcher's, so the handover says only hidden or not, from the main
+//! window's report.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -349,11 +348,9 @@ pub async fn check_and_stage(api: &Arc<Api>) -> bool {
     }
 }
 
-/// Start the background updater once (installed copies, and only where this backend is
-/// the updater; see the module note).
+/// Start the background updater once (installed copies only).
 pub fn ensure_started(api: &Arc<Api>) {
-    let python = std::env::var("DUCKY_UPDATER").is_ok_and(|who| who.trim().eq_ignore_ascii_case("python"));
-    if python || ASKED.swap(true, Ordering::SeqCst) {
+    if ASKED.swap(true, Ordering::SeqCst) {
         return;
     }
     let api = Arc::clone(api);

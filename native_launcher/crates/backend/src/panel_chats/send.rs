@@ -223,18 +223,8 @@ fn fake_provider() -> Option<String> {
     FAKE_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// The turn runs here (`run_chat_turn`): the probe's provider or the `agent_runner` switch.
-async fn runs_here(api: &Api) -> bool {
-    fake_provider().is_some() || chat::rust_runs_chats(api).await
-}
-
 /// One turn on the chat's runner, or on the probe's provider.
 async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras: TurnExtras, cancel: Cancel) {
-    if !runs_here(api).await {
-        // ponytail: the Python runner's `/__panel_run` takes the text only, so a send's files
-        // reach it as the text alone; a Continue there was already cut back in `run_message`.
-        return crate::agent::turn::agents::chat_turn(conv_id, "", mode)(text.to_string(), cancel).await;
-    }
     let run_id = RUNS.run_id(conv_id).unwrap_or_default();
     let sink = |_: &AgentEvent, push: Option<&Value>| api.publish(push.cloned().into_iter().collect());
     let ran = match fake_provider() {
@@ -297,24 +287,12 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
     if agent_id(&field(&doc, "coding_agent")) == "ducky" && fake_provider().is_none() && !gateway_ready(api, &project_id, &mut doc, &chosen).await? {
         return Ok(String::new());
     }
-    let mut messages = doc.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
-    let last_user = messages.iter().rposition(|m| m["role"] == "user");
-    if resume && last_user.is_none() {
+    let has_user = doc.get("messages").and_then(Value::as_array).is_some_and(|m| m.iter().any(|m| m["role"] == "user"));
+    if resume && !has_user {
         error(api, conv_id, "Nothing to continue");
         return Ok(String::new());
     }
-    let here = runs_here(api).await;
-    let text = match last_user.filter(|_| resume && !here) {
-        // The Python runner has no resume: the last message runs again, the partial reply dropped.
-        Some(last) => {
-            let again = pystr(&messages[last]["text"]);
-            let again = if again.is_empty() { pystr(&messages[last]["content"]) } else { again };
-            messages.truncate(last);
-            save(api, &project_id, doc, Some(messages)).await?;
-            again
-        }
-        None => text.to_string(),
-    };
+    let text = text.to_string();
     let extras = TurnExtras { resume, attachments: if resume { Vec::new() } else { attachments.clone() } };
     let run_id = uuid4();
     let (api2, cid, mode2, first) = (Arc::clone(api), conv_id.to_string(), if mode.is_empty() { "agent".to_string() } else { mode.to_lowercase() }, text.clone());

@@ -92,23 +92,20 @@ pub fn bridge_command() -> String {
 }
 
 /// `rust_mcp_command`: `Ducky-Backend` (it serves `mcp` on stdio) where this install has it
-/// (`DUCKY_BACKEND_EXE`, else beside this backend); None when Python runs the agents
-/// (`DUCKY_AGENT_RUNNER`, else the `agent_runner` setting, says "python"): the bridge stays.
-pub fn backend_command(settings: &Map<String, Value>) -> Option<String> {
-    let named = env("DUCKY_AGENT_RUNNER");
-    let named = if named.is_empty() { settings.get("agent_runner").map(pystr).unwrap_or_default() } else { named };
+/// (`DUCKY_BACKEND_EXE`, else beside this backend); None: the bridge stays.
+pub fn backend_command() -> Option<String> {
     let pinned = env("DUCKY_BACKEND_EXE");
     let exe = if pinned.is_empty() { std::env::current_exe().ok()?.with_file_name(format!("Ducky-Backend{}", std::env::consts::EXE_SUFFIX)) } else { PathBuf::from(pinned) };
-    mcp_command(&named, &exe)
+    mcp_command(&exe)
 }
 
-fn mcp_command(runner: &str, exe: &Path) -> Option<String> {
-    (!runner.trim().eq_ignore_ascii_case("python") && exe.is_file()).then(|| exe.to_string_lossy().into_owned())
+fn mcp_command(exe: &Path) -> Option<String> {
+    exe.is_file().then(|| exe.to_string_lossy().into_owned())
 }
 
 /// The `uefn` entry every IDE config gets: `Ducky-Backend mcp`, else the bridge.
 pub fn ide_block(settings: &Map<String, Value>) -> Value {
-    match backend_command(settings) {
+    match backend_command() {
         Some(rust) => server_block(settings, &rust),
         None => server_block(settings, &bridge_command()),
     }
@@ -768,14 +765,13 @@ mod tests {
     }
 
     #[test]
-    fn ide_configs_start_ducky_backend_mcp_unless_python_runs_agents() {
+    fn ide_configs_start_ducky_backend_mcp_where_it_is_installed() {
         let dir = temp("backend");
         let exe = dir.join("Ducky-Backend.exe");
-        assert_eq!(mcp_command("", &exe), None, "no backend beside the app: the bridge stays");
+        assert_eq!(mcp_command(&exe), None, "no backend beside the app: the bridge stays");
         std::fs::write(&exe, b"").unwrap();
-        let rust = mcp_command(" Rust ", &exe).unwrap();
+        let rust = mcp_command(&exe).unwrap();
         assert_eq!(rust, exe.to_string_lossy());
-        assert_eq!(mcp_command("Python", &exe), None);
         let block = server_block(&Map::new(), &rust);
         assert_eq!((&block["command"], &block["args"]), (&json!(rust), &json!(["mcp"])));
         assert!(block["env"]["UEFN_DUCKY_PORT"].is_string());

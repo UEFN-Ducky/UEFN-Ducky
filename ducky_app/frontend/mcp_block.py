@@ -162,18 +162,9 @@ def resolve_bridge_args(settings: PanelSettings) -> list[str]:
     return [str(entry), "bridge"] + port_args
 
 
-def _python_runs_agents(settings: PanelSettings) -> bool:
-    """The escape hatch back to Python (``DUCKY_AGENT_RUNNER=python`` or the ``agent_runner``
-    setting): its agents keep the Python bridge as their tool server too."""
-    named = os.environ.get("DUCKY_AGENT_RUNNER", "") or str(getattr(settings, "agent_runner", "") or "")
-    return named.strip().lower() == "python"
-
-
-def rust_mcp_command(settings: PanelSettings) -> str | None:
-    """``Ducky-Backend`` (it serves ``mcp`` on stdio), where this install has it and Rust
-    runs the agents; else None and the bridge stays."""
-    if _python_runs_agents(settings):
-        return None
+def rust_mcp_command() -> str | None:
+    """``Ducky-Backend`` (it serves ``mcp`` on stdio), where this install has it; else None
+    and the bridge stays."""
     from backend.store.db import rust_migrator
 
     exe = rust_migrator()
@@ -192,7 +183,7 @@ def build_uefn_server_block(settings: PanelSettings, own_run: bool = False) -> d
     root = (getattr(settings, "uefn_project_root", "") or "").strip()
     if root and not env.get("UEFN_DUCKY_PROJECT_ROOT"):
         env["UEFN_DUCKY_PROJECT_ROOT"] = root
-    rust = rust_mcp_command(settings)
+    rust = rust_mcp_command()
     if rust is not None:
         return {"type": "stdio", "command": rust, "args": ["mcp"], "env": env}
     return {
