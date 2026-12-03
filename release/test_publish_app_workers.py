@@ -124,6 +124,8 @@ def test_the_suite_and_build_use_the_scaled_settings(monkeypatch) -> None:
     monkeypatch.setattr(pa.shutil, "which", lambda name: "npm")
     monkeypatch.setattr(pa.subprocess, "run", fake_run)
     monkeypatch.setattr(pa.os, "cpu_count", lambda: 16)
+    # build_test_backend bound the real subprocess.run as its default; its own test covers it.
+    monkeypatch.setattr(pa, "build_test_backend", lambda: None)
     monkeypatch.syspath_prepend(str(RELEASE))  # publish_app imports retry_scope by name
     import retry_scope
 

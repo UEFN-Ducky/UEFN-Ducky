@@ -25,14 +25,9 @@ pytestmark = [
 ]
 
 MB = 1024 * 1024
-# Budgets (private bytes). Measured from source, no plugins installed: shared daemon 84 MB
-# at ready without the search model (2026-11-05; 566 MB before the bridge capped OpenBLAS
-# at one thread) and 95-97 MB with it (2026-11-06, build/search-model fetched as on the
-# release PC; mapped matrix, no tokenizers thread pool), agent host 15 MB at ready (idle,
-# no turn run yet). The daemon guard holds the with-model size under 105 MB so growth
-# fails the release; DAEMON_TARGET_MB is the 1.5 GB idle plan's share.
-DAEMON_BUDGET_MB = 105
-DAEMON_TARGET_MB = 250
+# Budgets (private bytes). Measured from source, no plugins installed: agent host 15 MB at
+# ready (idle, no turn run yet). The old shared daemon process is gone (bf593e2d): agents'
+# tools run on an agent host thread and ``Ducky-Backend mcp`` only relays to it.
 AGENT_HOST_BUDGET_MB = 300
 SOAK_GROWTH_MB = 50
 SOAK_CALLS = 100
@@ -123,93 +118,7 @@ def _report(role: str, value: float, budget: float) -> None:
     print(f"{role}: {value:.0f} MB private (budget {budget:.0f} MB)")
 
 
-# ── shared daemon (the agents' tool server) ──────────────────────────────────────────────
-
-
-class _DaemonClient:
-    def __init__(self, sock: Any) -> None:
-        from frontend import shared_mcp_adapter as adapter
-
-        self._adapter = adapter
-        self._sock = sock
-        self._next = 0
-
-    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        self._next += 1
-        rid = self._next
-        self._adapter._write_frame(self._sock, {"op": "mcp", "id": rid, "method": method, "params": params or {}})
-        while True:
-            frame = self._adapter._read_frame(self._sock)
-            if frame.get("op") == "mcp" and frame.get("id") == rid:
-                return frame
-
-    def close(self) -> None:
-        try:
-            self._sock.close()
-        except OSError:
-            pass
-
-
-def _start_daemon(tmp_path: Path) -> tuple[subprocess.Popen[bytes], _DaemonClient]:
-    from frontend import __version__
-    from frontend import shared_mcp_adapter as adapter
-
-    env = _child_env()
-    proc = _spawn(["bridge", "--shared-daemon"], env, tmp_path / "daemon.log")
-    deadline = time.monotonic() + READY_TIMEOUT_S
-    os.environ["UEFN_DUCKY_APP_VERSION"] = str(__version__)
-    try:
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                pytest.fail(f"shared daemon exited ({proc.returncode}):\n{_tail(tmp_path / 'daemon.log')}")
-            state = adapter._read_state()
-            sock = adapter._try_hello(state) if state else None
-            if sock is not None:
-                client = _DaemonClient(sock)
-                listed = client.request("tools/list")  # waits for the plugin gate: ready
-                assert "result" in listed, listed
-                return proc, client
-            time.sleep(0.2)
-    finally:
-        os.environ.pop("UEFN_DUCKY_APP_VERSION", None)
-    _stop(proc)
-    pytest.fail(f"shared daemon never answered:\n{_tail(tmp_path / 'daemon.log')}")
-
-
-def test_shared_daemon_idle_budget(tmp_path: Path) -> None:
-    proc, client = _start_daemon(tmp_path)
-    try:
-        time.sleep(IDLE_S)
-        ready = private_mb(proc.pid)
-        _report("shared daemon at ready", ready, DAEMON_BUDGET_MB)
-        assert ready <= DAEMON_BUDGET_MB, f"daemon {ready:.0f} MB > {DAEMON_BUDGET_MB} MB"
-
-        for i in range(SOAK_CALLS):  # fake tool calls: a missing tool, then a catalog read
-            client.request("tools/call", {"name": "budget_probe_missing_tool", "arguments": {"i": i}})
-            if i % 10 == 0:
-                client.request("tools/list")
-        time.sleep(2.0)
-        after = private_mb(proc.pid)
-        _report(f"shared daemon after {SOAK_CALLS} calls", after, ready + SOAK_GROWTH_MB)
-        assert after <= ready + SOAK_GROWTH_MB, f"daemon grew {after - ready:.0f} MB over {SOAK_CALLS} calls"
-    finally:
-        client.close()
-        _stop(proc)
-
-
-def test_shared_daemon_meets_the_target(tmp_path: Path) -> None:
-    proc, client = _start_daemon(tmp_path)
-    try:
-        time.sleep(IDLE_S)
-        ready = private_mb(proc.pid)
-        _report("shared daemon vs target", ready, DAEMON_TARGET_MB)
-        assert ready <= DAEMON_TARGET_MB, f"daemon {ready:.0f} MB > {DAEMON_TARGET_MB} MB"
-    finally:
-        client.close()
-        _stop(proc)
-
-
-# ── agent host ───────────────────────────────────────────────────────────────────────────
+# ── agent host (it also serves its agents' Ducky tools: frontend/agent_host/tool_server.py) ──
 
 
 def _start_agent_host(tmp_path: Path) -> tuple[subprocess.Popen[bytes], Any]:

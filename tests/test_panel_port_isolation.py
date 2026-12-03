@@ -160,10 +160,8 @@ def test_automation_session_sends_zero_requests_to_fake_owner(tmp_path):
                        LOCALAPPDATA=str(child_appdata),
                        APPDATA=str(child_appdata / "Roaming"))
             result = subprocess.run([sys.executable, "-c", _AUTOMATION_PROOF, str(port),
-                "ducky_app/backend/automations/test_automations.py",
-                "ducky_app/backend/automations/test_workflow_functions.py",
-                "ducky_app/backend/automations/test_workflow_groups.py",
-                "ducky_app/backend/automations/test_workflow_dataflow.py", "-q"],
+                "ducky_app/backend/automations/test_code_nodes.py",
+                "ducky_app/backend/automations/test_workflow_owners.py", "-q"],
                 cwd=ROOT, env=env, capture_output=True, text=True, timeout=240)
         finally:
             server.shutdown()

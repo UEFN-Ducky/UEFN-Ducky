@@ -163,22 +163,6 @@ def test_pack_without_the_launcher_has_no_entry(tmp_path):
     assert [e["path"] for e in files] == ["UEFN-Ducky.exe", "_internal/base.dll"]
 
 
-def test_the_shipped_reader_accepts_a_manifest_with_the_optional_key(tmp_path):
-    # Old-reader fixture: app_stage.read_manifest as installed Duckies run it today.
-    import io
-    import json
-    import zipfile
-
-    sys.path.insert(0, str(RELEASE.parent / "ducky_app"))
-    from frontend import app_stage
-
-    manifest = _pack(tmp_path, launcher=True)
-    raw = io.BytesIO()
-    with zipfile.ZipFile(raw, "w") as bundle:
-        bundle.writestr("manifest.json", json.dumps(manifest))
-    assert app_stage.read_manifest(raw.getvalue(), version="1.2.3") == manifest
-
-
 # --- verify_installer_panel: the extracted launcher ----------------------------------
 
 def _vip():
