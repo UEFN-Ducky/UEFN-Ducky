@@ -3,7 +3,7 @@
 //! (`uefn-ducky --backend`) and `Ducky-Backend` beside it answers every method it serves
 //! (`server::RUST_METHODS`, over HTTP and over this bridge), as `ui.rs` does on Windows.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -15,9 +15,9 @@ use serde_json::{json, Value};
 use supervisor::protocol::{BackendMsg, Hello};
 use supervisor::{StartError, Step, Supervisor};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::run_return::EventLoopExtRunReturn;
-use tao::window::{ResizeDirection, Window, WindowBuilder};
+use tao::window::{ResizeDirection, Window, WindowBuilder, WindowId};
 use wry::WebView;
 
 use crate::page::{Action, Bridge};
@@ -44,8 +44,8 @@ const WRY_ADAPTER_JS: &str = r#"(function () {
 })();"#;
 
 enum UserEvent {
-    /// One `postMessage` text from the page.
-    Page(String),
+    /// One `postMessage` text from the main page (None) or pop-out `wid`.
+    Page(Option<String>, String),
     /// The Python backend's first hello, or why it never came.
     Started(Result<Hello, StartError>),
     /// A later line or end from either backend.
@@ -56,21 +56,18 @@ enum UserEvent {
     Dropped(Vec<PathBuf>),
 }
 
-/// Focus (pop-out) window calls. No pop-out windows here yet, so the launcher answers them
-/// itself: a tab dragged out stays in the main window (`open_focus_window_at_point` false),
-/// the others do nothing.
-// ponytail: pop-outs on Mac/Linux are a second wry window per focus id, when asked for.
-const FOCUS_NAMES: &[&str] = &[
-    "open_focus_window",
-    "open_focus_window_at_point",
-    "open_focus_window_group",
-    "raise_focus_window",
-    "adopt_tab_into_this_focus_window",
-];
+/// A pop-out (focus) window the backend opened (`window_open`), as `windows.rs` `Extra`.
+struct Extra {
+    window: Window,
+    webview: WebView,
+}
 
-/// The launcher's own answer to a focus window call.
-fn focus_answer(name: &str) -> Option<Value> {
-    FOCUS_NAMES.contains(&name).then(|| if name == "open_focus_window_at_point" { json!(false) } else { Value::Null })
+/// `window_open` data: the size (`w`/`h`, else 720x520 as `focus_windows.py`) and the
+/// position when both `x` and `y` are given.
+fn extra_bounds(data: &Value) -> ((f64, f64), Option<(f64, f64)>) {
+    let num = |k: &str| data.get(k).and_then(Value::as_f64);
+    let size = (num("w").unwrap_or(720.0), num("h").unwrap_or(520.0));
+    (size, num("x").zip(num("y")))
 }
 
 enum ToSup {
@@ -212,6 +209,9 @@ struct App {
     to_py: Option<Sender<ToSup>>,
     to_rust: Option<Sender<ToSup>>,
     rust_names: HashSet<String>,
+    /// The pop-out windows by the backend's window id.
+    extras: HashMap<String, Extra>,
+    proxy: EventLoopProxy<UserEvent>,
     /// Dropped file paths no panel has taken yet.
     dropped: Vec<String>,
     /// Set when the loop should end: the exit code, and whether to open the Python window.
@@ -220,7 +220,66 @@ struct App {
 
 impl App {
     fn post_page(&self, msg: &str) {
-        let _ = self.webview.evaluate_script(&format!("window.__duckyPost&&window.__duckyPost({msg})"));
+        post(&self.webview, msg);
+    }
+
+    /// To the pop-out `wid`; gone: dropped.
+    fn post_to(&self, wid: &str, msg: &str) {
+        if let Some(e) = self.extras.get(wid) {
+            post(&e.webview, msg);
+        }
+    }
+
+    /// A page call's answer, to the window that made it (a pop-out's id is tagged).
+    fn answer(&self, id: &str, outcome: Result<Value, String>) {
+        match shim::untag_id(id) {
+            (Some(wid), orig) => self.post_to(wid, &shim::result_message(orig, outcome)),
+            (None, _) => self.post_page(&shim::result_message(id, outcome)),
+        }
+    }
+
+    /// `window_open`: a second window on this event loop with the same shim; one already
+    /// open for `wid` is raised instead (`windows.rs` `open_extra`).
+    fn open_extra(&mut self, wid: &str, data: &Value, target: &EventLoopWindowTarget<UserEvent>) {
+        if self.extras.contains_key(wid) {
+            return self.raise_extra(wid);
+        }
+        let Some(url) = data.get("url").and_then(Value::as_str) else {
+            return;
+        };
+        let title = data.get("title").and_then(Value::as_str).unwrap_or(TITLE);
+        let ((w, h), at) = extra_bounds(data);
+        let mut builder = WindowBuilder::new()
+            .with_title(title)
+            .with_inner_size(tao::dpi::LogicalSize::new(w, h))
+            .with_min_inner_size(tao::dpi::LogicalSize::new(360.0, 280.0));
+        if let Some((x, y)) = at {
+            builder = builder.with_position(tao::dpi::LogicalPosition::new(x, y));
+        }
+        let Ok(window) = builder.build(target) else {
+            return;
+        };
+        if let Ok(webview) = build_webview(&window, url, Some(wid.to_string()), self.proxy.clone()) {
+            self.extras.insert(wid.to_string(), Extra { window, webview });
+        }
+    }
+
+    fn raise_extra(&self, wid: &str) {
+        if let Some(e) = self.extras.get(wid) {
+            e.window.set_visible(true);
+            e.window.set_minimized(false);
+            e.window.set_focus();
+        }
+    }
+
+    /// The person closed a window: the main one ends Ducky, a pop-out is forgotten (the
+    /// next `window_open` for it makes it again, as Alt+F4 on Windows).
+    fn on_close(&mut self, id: WindowId) {
+        if id == self.window.id() {
+            self.end = Some((exit::OK, false));
+        } else {
+            self.extras.retain(|_, e| e.window.id() != id);
+        }
     }
 
     fn send_call(&self, id: String, name: String, args: Vec<Value>) -> bool {
@@ -233,36 +292,39 @@ impl App {
         for action in actions {
             match action {
                 Action::Page(msg) => self.post_page(&msg),
-                // ponytail: no pop-out windows here yet; their answers have no page.
-                Action::PageTo { .. } => {}
+                Action::PageTo { wid, msg } => self.post_to(&wid, &msg),
                 Action::Native { id, op } => {
+                    let (window, webview) = match shim::untag_id(&id).0 {
+                        Some(wid) => match self.extras.get(wid) {
+                            Some(e) => (&e.window, &e.webview),
+                            None => continue,
+                        },
+                        None => (&self.window, &self.webview),
+                    };
                     let value = match op {
                         shim::NativeOp::OpenDevtools => {
-                            self.webview.open_devtools();
+                            webview.open_devtools();
                             json!({"ok": true})
                         }
                         shim::NativeOp::DroppedFiles { names } => {
                             let taken = shim::take_dropped(&mut self.dropped, &names);
                             json!({"ok": true, "files": taken.iter().map(|p| shim::dropped_file_ref(p)).collect::<Vec<_>>()})
                         }
-                        op => native_op(&self.window, op),
+                        op => native_op(window, op),
                     };
-                    self.post_page(&shim::result_message(&id, Ok(value)));
-                }
-                Action::Backend { id, name, .. } if focus_answer(&name).is_some() => {
-                    self.post_page(&shim::result_message(&id, Ok(focus_answer(&name).unwrap_or_default())));
+                    self.answer(&id, Ok(value));
                 }
                 Action::Backend { id, name, args } => {
-                    let page_call = id.starts_with(shim::PAGE_ID_PREFIX);
+                    let page_call = shim::untag_id(&id).1.starts_with(shim::PAGE_ID_PREFIX);
                     if !self.send_call(id.clone(), name, args) && page_call {
-                        self.post_page(&shim::result_message(&id, Err("backend is not running".into())));
+                        self.answer(&id, Err("backend is not running".into()));
                     }
                 }
             }
         }
     }
 
-    fn on_event(&mut self, name: &str, data: Value) {
+    fn on_event(&mut self, name: &str, data: Value, target: &EventLoopWindowTarget<UserEvent>) {
         match name {
             "quit" => self.window.set_visible(false),
             "show" => {
@@ -280,16 +342,26 @@ impl App {
                     self.send_call(id, "__dialog_result".into(), vec![value]);
                 }
             }
-            // ponytail: no tray or pop-out windows on Mac/Linux yet.
-            "toast" | "window_open" | "window_close" | "window_raise" => {}
+            "window_open" | "window_close" | "window_raise" => {
+                let Some(wid) = data.get("wid").and_then(Value::as_str).filter(|w| !w.is_empty()).map(str::to_string) else {
+                    return;
+                };
+                match name {
+                    "window_open" => self.open_extra(&wid, &data, target),
+                    "window_close" => drop(self.extras.remove(&wid)),
+                    _ => self.raise_extra(&wid),
+                }
+            }
+            // ponytail: no tray on Mac/Linux yet.
+            "toast" => {}
             _ => self.post_page(&shim::event_message(name, &data)),
         }
     }
 
-    fn on_user(&mut self, e: UserEvent) {
+    fn on_user(&mut self, e: UserEvent, target: &EventLoopWindowTarget<UserEvent>) {
         match e {
-            UserEvent::Page(text) => {
-                let actions = self.bridge.on_page_message(&text);
+            UserEvent::Page(wid, text) => {
+                let actions = self.bridge.on_page_message_from(wid.as_deref(), &text);
                 self.run_actions(actions);
             }
             UserEvent::Started(Ok(hello)) => {
@@ -312,7 +384,7 @@ impl App {
                 let actions = self.bridge.on_result(&id, &result);
                 self.run_actions(actions);
             }
-            UserEvent::Step(Step::Msg(BackendMsg::Event { name, data })) => self.on_event(&name, data),
+            UserEvent::Step(Step::Msg(BackendMsg::Event { name, data })) => self.on_event(&name, data, target),
             UserEvent::Step(Step::Restarted(h)) => self.bridge.on_hello(&h),
             UserEvent::Step(Step::Exited) => self.end = Some((exit::OK, false)),
             UserEvent::Step(Step::Fatal(e)) => self.end = Some((start::contract_code(e.code), false)),
@@ -330,7 +402,12 @@ impl App {
     }
 }
 
-fn build_webview(window: &Window, url: &str, proxy: EventLoopProxy<UserEvent>) -> wry::Result<WebView> {
+fn post(webview: &WebView, msg: &str) {
+    let _ = webview.evaluate_script(&format!("window.__duckyPost&&window.__duckyPost({msg})"));
+}
+
+/// The page in `window`: the main one (`wid` None) or pop-out `wid`, its calls tagged so.
+fn build_webview(window: &Window, url: &str, wid: Option<String>, proxy: EventLoopProxy<UserEvent>) -> wry::Result<WebView> {
     let drops = proxy.clone();
     let builder = wry::WebViewBuilder::new()
         .with_url(url)
@@ -338,7 +415,7 @@ fn build_webview(window: &Window, url: &str, proxy: EventLoopProxy<UserEvent>) -
         .with_initialization_script(WRY_ADAPTER_JS)
         .with_initialization_script(shim::SHIM_JS)
         .with_ipc_handler(move |req: wry::http::Request<String>| {
-            let _ = proxy.send_event(UserEvent::Page(req.into_body()));
+            let _ = proxy.send_event(UserEvent::Page(wid.clone(), req.into_body()));
         })
         // false: the page still gets its DOM drop; the paths wait for `consume_dropped_file_paths`.
         .with_drag_drop_handler(move |e| {
@@ -380,7 +457,7 @@ pub fn run(args: &[OsString]) -> Option<u8> {
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0))
         .build(&event_loop)
         .ok()?;
-    let webview = build_webview(&window, &format!("http://127.0.0.1:{port}/"), event_loop.create_proxy()).ok()?;
+    let webview = build_webview(&window, &format!("http://127.0.0.1:{port}/"), None, event_loop.create_proxy()).ok()?;
 
     let mut threads = Vec::new();
     let rust_exe = launcher.with_file_name(RUST_BACKEND);
@@ -408,14 +485,16 @@ pub fn run(args: &[OsString]) -> Option<u8> {
         to_py: Some(to_py),
         to_rust,
         rust_names: HashSet::new(),
+        extras: HashMap::new(),
+        proxy: event_loop.create_proxy(),
         dropped: Vec::new(),
         end: None,
     };
-    event_loop.run_return(|event, _, flow| {
+    event_loop.run_return(|event, target, flow| {
         *flow = ControlFlow::Wait;
         match event {
-            Event::UserEvent(e) => app.on_user(e),
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => app.end = Some((exit::OK, false)),
+            Event::UserEvent(e) => app.on_user(e, target),
+            Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => app.on_close(window_id),
             _ => {}
         }
         if app.end.is_some() {
@@ -450,10 +529,9 @@ mod tests {
     }
 
     #[test]
-    fn focus_window_calls_are_answered_here() {
-        assert_eq!(focus_answer("open_focus_window_at_point"), Some(json!(false)));
-        assert_eq!(focus_answer("raise_focus_window"), Some(Value::Null));
-        assert_eq!(focus_answer("get_settings"), None);
+    fn pop_out_bounds_follow_focus_windows_py() {
+        assert_eq!(extra_bounds(&json!({"w": 800, "h": 600, "x": 10, "y": 20})), ((800.0, 600.0), Some((10.0, 20.0))));
+        assert_eq!(extra_bounds(&json!({"x": null, "y": 5})), ((720.0, 520.0), None));
     }
 
     #[test]
