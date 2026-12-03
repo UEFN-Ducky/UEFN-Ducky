@@ -840,6 +840,10 @@ class PanelApi(
             pass
         if models_boot:
             kick_model_refresh_if_stale()
+        # The Python window's Ducky-Backend (rust_forward.start) answers the methods it serves.
+        from frontend.ui_web import rust_forward
+
+        rust_forward.install(self)
 
     def _notify_plugins_ready(self) -> None:
         try:

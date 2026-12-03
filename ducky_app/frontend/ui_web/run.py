@@ -25,8 +25,11 @@ def run() -> None:
         from frontend.native_host.headless import run_backend
 
         raise SystemExit(run_backend())
+    from frontend.ui_web import rust_forward
     from frontend.ui_web.webview_app import run as _run
 
+    # The Python window (Mac, Linux, Windows' fallback): Ducky-Backend answers what it serves.
+    rust_forward.start()
     _run()
 
 

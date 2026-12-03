@@ -1453,6 +1453,11 @@ def call_panel_method(api: Any, name: str, args: Any = None) -> Any:
     import inspect
     import json as _json
 
+    from frontend.ui_web import rust_forward
+
+    if rust_forward.serves(name):
+        # Ducky-Backend takes the arguments by position or by name itself.
+        return rust_forward.call(name, args)
     fn = getattr(api, name, None)
     if not callable(fn):
         raise AttributeError(name)

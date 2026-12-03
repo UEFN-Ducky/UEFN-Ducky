@@ -243,6 +243,10 @@ _panel_archive = os.environ.get("UEFN_DUCKY_PANEL_ARCHIVE", "").strip()
 if not _panel_archive or not Path(_panel_archive).is_file():
     raise RuntimeError("unified.spec: panel recovery archive missing; run build_exes.py")
 _datas.append((_panel_archive, "frontend/ui_web"))
+# The UI port's route lists: the Python window forwards the same methods (ui_web/rust_forward.py).
+_server_src = ROOT / "native_launcher" / "crates" / "server" / "src"
+for _name in ("rust_methods.txt", "lib.rs"):
+    _datas.append((str(_server_src / _name), "frontend/ui_web/rust_routes"))
 
 # Snapshot from build_exes. A later npm rebuild rewrites hashed filenames in the
 # live dist; packaging that moving tree ships index.html without its JS.
