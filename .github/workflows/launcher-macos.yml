@@ -1,9 +1,7 @@
 # The native launcher on macOS: cargo tests, then a release build, on native runners for both arches.
 name: launcher-macos
+# Manual or PR only: a push to main starts nothing (each run costs CI credits).
 on:
-  push:
-    branches: [main]
-    paths: ["native_launcher/**", ".github/workflows/launcher-macos.yml"]
   pull_request:
     paths: ["native_launcher/**"]
   workflow_dispatch:

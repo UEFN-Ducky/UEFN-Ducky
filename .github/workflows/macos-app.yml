@@ -5,17 +5,8 @@
 #   artifact uefn-ducky-macos-<arch>: uefn-ducky-macos.tar (the .app; tar keeps its symlinks)
 name: macos-app
 
+# Manual only: a push to main starts nothing (each run costs CI credits).
 on:
-  push:
-    branches: [main]
-    paths:
-      - "build/unified.spec"
-      - "build/build_exes.py"
-      - "build/macos/**"
-      - "release/sign_macos.py"
-      - "native_launcher/**"
-      - "requirements.txt"
-      - ".github/workflows/macos-app.yml"
   workflow_dispatch:
 
 concurrency:

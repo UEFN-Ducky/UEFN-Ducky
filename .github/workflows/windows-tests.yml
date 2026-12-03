@@ -3,16 +3,14 @@
 # the panel's vitest. The summary compares the pass count with today's baseline.
 name: windows-tests
 
+# Manual only: a push to main starts nothing (each run costs CI credits).
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
-# One group per push sha: GitHub keeps one pending run per group, so a ref-wide group
-# cancelled every queued push. A PR's newer push still replaces its older run.
+# A newer run on the same ref replaces the older one.
 concurrency:
-  group: windows-tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: windows-tests-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

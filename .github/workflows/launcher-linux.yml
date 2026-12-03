@@ -1,11 +1,10 @@
 # The native launcher on Linux: cargo tests, then a release build, on native runners for both arches.
 name: launcher-linux
+# Manual or PR only: a push to main starts nothing (each run costs CI credits).
 on:
-  push:
-    branches: [main]
-    paths: ["native_launcher/**", "build/app_icon.ico", ".github/workflows/launcher-linux.yml"]
   pull_request:
     paths: ["native_launcher/**"]
+  workflow_dispatch:
 jobs:
   build:
     strategy:

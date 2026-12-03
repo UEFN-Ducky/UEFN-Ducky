@@ -8,14 +8,6 @@ on:
     workflows: [linux-appimage]
     types: [completed]
     branches: [main]
-  push:
-    branches: [main]
-    paths:
-      - "build/linux/deb/**"
-      - "build/linux/rpm/**"
-      - "build/linux/flatpak/**"
-      - "build/linux/aur/**"
-      - ".github/workflows/linux-packages.yml"
   workflow_dispatch:
     inputs:
       run_id:

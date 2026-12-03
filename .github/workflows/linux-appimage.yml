@@ -4,17 +4,8 @@
 #   artifact uefn-ducky-linux-<arch>: dist/uefn-ducky.tar (the one-dir build)
 name: linux-appimage
 
+# Manual only: a push to main starts nothing (each run costs CI credits).
 on:
-  push:
-    branches: [main]
-    paths:
-      - "build/unified.spec"
-      - "build/build_exes.py"
-      - "build/linux/**"
-      - "release/sign_linux.py"
-      - "native_launcher/**"
-      - "requirements.txt"
-      - ".github/workflows/linux-appimage.yml"
   workflow_dispatch:
 
 concurrency:

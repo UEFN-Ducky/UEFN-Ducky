@@ -5,10 +5,8 @@
 #   gh run download -n UEFN-Ducky-Installer-macos
 name: macos-quick-installer
 
+# Manual only: a push to main starts nothing (each run costs CI credits).
 on:
-  push:
-    branches: [main]
-    paths: ["build/macos/quick_installer/**", ".github/workflows/macos-quick-installer.yml"]
   workflow_dispatch:
 
 permissions:
