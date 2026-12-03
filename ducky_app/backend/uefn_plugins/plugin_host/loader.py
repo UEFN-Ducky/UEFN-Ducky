@@ -56,6 +56,26 @@ def _wait_tools_import() -> None:
     import backend.tools  # noqa: F401
 
 
+_TOOLS_IMPORT = re.compile(r"\bbackend\.(?:server|tools)\b|\bfrom\s+backend\s+import\b[^\n]*\b(?:server|tools)\b")
+
+
+def _imports_backend_tools(root: Path) -> bool:
+    """True when a ``.py`` file of the plugin names ``backend.server`` or ``backend.tools``: only
+    those loads need :func:`_wait_tools_import`. The rest (Discord, most plugins) never import
+    the tool server at all.
+    ponytail: a text match, as scripts/plugin_imports.py lists app imports; an app module that
+    imports backend.tools for the plugin is not followed."""
+    for path in root.rglob("*.py"):
+        if "node_modules" in path.parts:
+            continue
+        try:
+            if _TOOLS_IMPORT.search(path.read_text(encoding="utf-8", errors="replace")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 _PLUGIN_LOAD_LOCKS: dict[str, threading.RLock] = {}
 _PLUGIN_LOAD_LOCKS_GUARD = threading.Lock()
 
@@ -720,7 +740,9 @@ def _load_one(pid: str, root: Path, manifest: dict[str, Any], *, register: bool 
         # registers anything (a broken junction is repaired).
         folder_epoch = _bind_folders(pid)
         marker = _load_marker_begin(pid, version)
-        _wait_tools_import()
+        # A compiled backend's imports can't be read: it waits like a plugin that names them.
+        if _manifest_is_compiled(manifest) or _imports_backend_tools(root):
+            _wait_tools_import()
         try:
             if _manifest_is_compiled(manifest):
                 mod = _import_compiled_backend(pid, root, manifest)
