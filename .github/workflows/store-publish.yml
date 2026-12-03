@@ -613,6 +613,7 @@ jobs:
           name: linux-repo
           path: dist/linux-repo
 
+      # Every shipped file must exist (one per kind below); then checksums, kept as a run artifact.
       - name: Dry run (uploads nothing)
         if: inputs.dry_run
         shell: bash
@@ -620,6 +621,27 @@ jobs:
           ls -la dist/*.exe dist/linux dist/macos
           find dist/linux-repo -type f | sort
           .venv/Scripts/python -c "import sys; sys.path.insert(0, 'release'); import publish_app as p; v = p.read_version(); print([(a['os'], a['arch'], a['package'], a['path'].name, a['sig'] and a['sig'].name) for a in p.linux_artifacts(v)]); print(sorted(p.linux_repo_files())); print([(a['os'], a['arch'], a['package'], a['path'].name) for a in p.macos_artifacts(v)])"
+          v="$(.venv/Scripts/python -c "import sys; sys.path.insert(0, 'release'); import publish_app as p; print(p.read_version())")"
+          shopt -s nullglob
+          files=()
+          for glob in "dist/UEFN-Ducky-Setup-$v.exe" "dist/UEFN-Ducky-Setup-$v-arm64.exe" \
+            "dist/macos/UEFN-Ducky-$v-macos-arm64.dmg" "dist/macos/UEFN-Ducky-$v-macos-x64.dmg" \
+            "dist/linux/UEFN-Ducky-$v-x86_64.AppImage" "dist/linux/UEFN-Ducky-$v-aarch64.AppImage" \
+            "dist/linux/*$v*.deb" "dist/linux/*$v*.rpm" "dist/linux/*$v*.flatpak"; do
+            hits=($glob)
+            [ ${#hits[@]} -gt 0 ] || { echo "dry run: missing $glob"; exit 1; }
+            files+=("${hits[@]}")
+          done
+          sha256sum "${files[@]}" dist/macos/uefn-ducky-update-* | tee dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        if: inputs.dry_run
+        with:
+          name: windows-dist
+          path: |
+            dist/UEFN-Ducky-Setup-*.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload to the Store
         if: ${{ !inputs.dry_run }}
