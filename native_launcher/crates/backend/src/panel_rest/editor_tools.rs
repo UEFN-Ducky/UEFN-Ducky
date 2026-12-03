@@ -1018,4 +1018,15 @@ mod tests {
         let argv = launch_argv("C:/F/x.exe", Some(Path::new("C:/I/I.uefnproject")), &["-a".into(), " ".into()]);
         assert_eq!(argv, ["C:/F/x.exe", "-a", "-ValkyrieProject=C:/I/I.uefnproject"]);
     }
+
+    /// launch/close/launch_project/restart all start with this: only a Mac points at the PC.
+    #[test]
+    fn only_a_mac_sends_uefn_to_the_pc() {
+        let away = uefn_on_pc();
+        if cfg!(target_os = "macos") {
+            assert_eq!(away.unwrap()["error"], json!(UEFN_ON_PC));
+        } else {
+            assert!(away.is_none(), "{away:?}");
+        }
+    }
 }
