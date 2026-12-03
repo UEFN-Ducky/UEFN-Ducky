@@ -1388,10 +1388,9 @@ def test_the_cached_list_is_byte_identical(monkeypatch) -> None:
     _listed_bytes(mcp)  # its first imports may move the revision once
     first = _listed_bytes(mcp)  # built
     built = []
-    monkeypatch.setattr(shared_mcp, "_tool_row", lambda t: built.append(t) or {})
-    assert _listed_bytes(mcp) == first and built == []  # served from the cache, same bytes
-    monkeypatch.undo()
-    monkeypatch.setattr(ai_ignore, "current_policy", lambda: SimpleNamespace(strict=False))
+    with monkeypatch.context() as m:  # not undo(): that also drops the fixture's UEFN route
+        m.setattr(shared_mcp, "_tool_row", lambda t: built.append(t) or {})
+        assert _listed_bytes(mcp) == first and built == []  # served from the cache, same bytes
     shared_mcp.reset_for_tests()
     assert _listed_bytes(mcp) == first  # and a fresh build matches it
     # A policy change moves no revision, yet the list follows it.
