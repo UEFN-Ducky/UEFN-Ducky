@@ -196,20 +196,6 @@ def test_two_seats_never_share_a_name(monkeypatch):
     assert out["ok"] is False and "already called 'Search lead'" in out["error"]
 
 
-def test_profile_rename_keeps_role_names(monkeypatch):
-    chats = {
-        "a": SimpleNamespace(id="a", profile_id="verse-coder", ducky_name="Verse Coder", title="a", folder_id=""),
-        "b": SimpleNamespace(id="b", profile_id="verse-coder", ducky_name="Verse Coder 2", title="b", folder_id=""),
-        "c": SimpleNamespace(id="c", profile_id="verse-coder", ducky_name="Search lead", title="c", folder_id=""),
-    }
-    monkeypatch.setattr(pa, "list_all_conversation_metadata", lambda: list(chats.values()))
-    monkeypatch.setattr(pa, "load_conversation", lambda cid, *a, **k: chats[cid])
-    monkeypatch.setattr(pa, "save_conversation", lambda conv, **k: None)
-    monkeypatch.setattr(pa, "notify_chats_changed", lambda *a, **k: None)
-    _api()._sync_chats_for_profile({"id": "verse-coder", "name": "Code Ducky"}, "Verse Coder")
-    assert [c.ducky_name for c in chats.values()] == ["Code Ducky", "Code Ducky 2", "Search lead"]
-
-
 def test_spawn_from_a_group_member_joins_that_group(monkeypatch):
     from backend.tools.panel import ducky_panel
 

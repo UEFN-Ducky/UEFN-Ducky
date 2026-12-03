@@ -88,7 +88,7 @@ _JS_API: dict[str, str] = {
         close_uefn crash_report_delete crash_report_send
         crash_reports direct_rtc_answer direct_rtc_connect
         exit_all focus_tab get_app_patch_notes
-        get_app_update_status get_auto_update_status get_editor_workspace get_header_visibility
+        get_app_update_status get_auto_update_status get_editor_workspace
         get_install_info get_sidebar_only_saved_bounds get_tab_owner get_update_progress
         get_version get_whats_new get_window_bounds get_workspace_dock hide_window
         is_window_maximized launch_uefn launch_uefn_project launch_uninstall
@@ -100,31 +100,30 @@ _JS_API: dict[str, str] = {
         report_editor_state report_plugin_panel report_ui_crash
         report_ui_error report_update_ui restart_uefn_project
         rtc_event rtc_reply rtc_signal run_network_test save_editor_workspace
-        save_header_visibility save_workspace_dock search_query search_rebuild search_status
-        set_sidebar_only_layout set_window_bounds snip_screen store_action store_overview
-        store_table_preview terminal_approve_command terminal_busy terminal_busy_many
+        save_workspace_dock search_query search_rebuild search_status
+        set_sidebar_only_layout set_window_bounds snip_screen
+        terminal_approve_command terminal_busy terminal_busy_many
         terminal_hold terminal_kill terminal_let_go terminal_list terminal_pending_commands
         terminal_read_output terminal_reject_command terminal_request_command terminal_resize
         terminal_spawn toggle_maximize uses_native_window_chrome window_box
         window_input window_spotlight_replay window_text_focus
     """,
     "PanelApiStoreMixin": """
-        bridge_job_poll bridge_job_start create_mcp_plugin create_mcp_server
-        create_skill_node create_skill_pack create_subskill delete_mcp_plugin delete_mcp_server
+        bridge_job_poll bridge_job_start
+        create_skill_node create_skill_pack create_subskill
         delete_skill_pack delete_subskill draft_skill_pack draft_subskill
         ducky_link_call ducky_link_list ducky_link_open ducky_sync_copy
         ducky_sync_forget ducky_sync_list ducky_sync_now
         duckyos_cancel_login duckyos_get_status duckyos_list_pcs
         duckyos_login duckyos_open_site duckyos_revoke_pc
         duckyos_store_catalog duckyos_store_download duckyos_store_versions
-        ensure_starter_llm_gateways export_skill_pack get_chat_mcp_plugins get_mcp_config
-        get_mcp_diagnostics get_mcp_server_connection get_mcp_server_tools
-        get_mcp_tools_catalog get_skill_info get_skill_pack_files get_skill_pack_graph
+        ensure_starter_llm_gateways export_skill_pack get_mcp_config
+        get_skill_info get_skill_pack_files get_skill_pack_graph
         get_uefn_plugin_allowed_models get_uefn_plugin_contributions
         get_uefn_plugin_secret_labels get_uefn_plugin_secret_status import_skill_pack
-        import_skill_pack_bytes install_uefn_plugin_bytes list_mcp_plugins list_mcp_servers
+        import_skill_pack_bytes install_uefn_plugin_bytes
         list_uefn_plugins live_overview live_team_invite live_team_join live_team_leave
-        open_mcp_plugins_folder open_skill_pack_folder
+        open_skill_pack_folder
         open_uefn_plugins_folder plugin_cache_clear plugin_cache_get
         plugin_cache_set plugin_call plugin_data plugin_data_copy_to_space
         plugin_data_open_web plugin_live_hold plugin_live_holds plugin_live_join
@@ -140,35 +139,35 @@ _JS_API: dict[str, str] = {
         plugin_translate_batch_start plugin_tts_poll plugin_tts_start plugin_tts_voices_poll
         plugin_tts_voices_start prompt_save_skill_pack_export reload_uefn_plugin
         reset_skill_pack
-        save_first_run_progress save_mcp_server_connection save_pack_manifest
+        save_first_run_progress save_pack_manifest
         save_skill_layout save_skill_node save_subskill set_mcp_config
-        set_mcp_plugin_enabled set_mcp_server_enabled set_skill_pack_enabled
+        set_skill_pack_enabled
         set_uefn_plugin_allowed_models set_uefn_plugin_enabled set_uefn_plugin_secret
-        space_reset_settle starter_llm_onboard_pending starter_setup_status test_mcp_plugin
-        test_mcp_server test_uefn_plugin_secret uninstall_uefn_plugin
+        space_reset_settle starter_llm_onboard_pending starter_setup_status
+        test_uefn_plugin_secret uninstall_uefn_plugin
     """,
     "PanelApiChatsMixin": """
-        adopt_local_chats apply_ducky_config apply_sidebar_layout archive_agent_profile cancel_agent chat_tool_view
-        clear_agent_permission_rules continue_interrupted create_conversation create_folder
-        delete_agent_profile delete_conversation delete_custom_ducky
-        delete_custom_verse_template delete_folder delete_local_chats duplicate_agent_profile
-        finish_first_run_setup get_agent_permissions get_agent_profile_editor_catalog
+        adopt_local_chats apply_ducky_config apply_sidebar_layout cancel_agent chat_tool_view
+        continue_interrupted create_conversation create_folder
+        delete_conversation delete_custom_ducky
+        delete_custom_verse_template delete_folder delete_local_chats
+        finish_first_run_setup
         get_context_usage get_conversation_skills get_custom_verse_template get_session_files
         group_add_member group_check_lane group_create group_find_or_create group_get_lanes
         group_invite group_lane_authorities group_members group_remove group_seat_profile
         group_set_leader group_set_member_lane group_set_member_model group_stop
-        held_for_model list_agent_profiles list_all_conversations list_conversations
+        held_for_model list_all_conversations list_conversations
         list_conversations_for_file list_custom_verse_templates list_ducky_catalog
-        list_folders list_local_chats list_running_agents list_saved_agent_permissions load_messages
+        list_folders list_local_chats list_running_agents load_messages
         load_tool_file_edits load_tool_result move_chats_to_project move_conversation open_custom_duckies_folder
-        post_team_message remove_agent_permission_rule rename_conversation rename_folder
-        resend_last_user_message reset_context restore_context revoke_saved_agent_permission
-        rewind_to_message run_held_messages save_agent_profile save_agent_profile_override
-        save_chat_file save_custom_verse_template send_message set_agent_allow_everything
-        set_agent_permission_mode set_conversation_ducky_style
+        post_team_message rename_conversation rename_folder
+        resend_last_user_message reset_context restore_context
+        rewind_to_message run_held_messages
+        save_chat_file save_custom_verse_template send_message
+        set_conversation_ducky_style
         set_conversation_skill_selection set_conversation_skills set_default_enabled_skills
-        set_default_skill_selection set_muted steer_message unarchive_agent_profile
-        update_agent_plugin upload_custom_ducky voice_create_realtime_token
+        set_default_skill_selection set_muted steer_message
+        upload_custom_ducky voice_create_realtime_token
         voice_open_windows_settings voice_summarize_reply voice_transcribe_audio
         voice_whisper_install voice_whisper_installed voice_whisper_transcribe
         voice_win_stt_cancel voice_win_stt_poll voice_win_stt_prewarm voice_win_stt_start
@@ -180,25 +179,25 @@ _JS_API: dict[str, str] = {
         clear_chat_context_summary clear_errors clear_log coding_agent_login
         coding_agent_login_cancel coding_agent_login_status coding_agent_login_submit
         coding_agent_logout compress_chat_context copy_plan copy_support_dump copy_text
-        create_plan create_plan_template create_task delete_appearance_profile
+        create_plan create_plan_template create_task
         delete_memory_entry delete_plan delete_plan_template detect_coding_agent_cli
         discord_list_bots discord_list_channels discord_list_members ducky_health_snapshot ducky_self_care_run
-        gateway_account_status gateway_account_usage get_appearance get_chat_account
+        gateway_account_status gateway_account_usage get_chat_account
         get_chat_context_memory get_ducky_usage get_errors get_gateway_usage get_key_status
-        get_log get_log_counts get_memory_entry get_memory_settings get_models
-        get_models_catalog get_plan get_plan_template get_provider_usage get_settings
+        get_log get_log_counts get_memory_entry get_models
+        get_models_catalog get_plan get_plan_template get_provider_usage
         has_any_api_key import_sound_file instantiate_plan_template list_coding_agents
         list_gateway_accounts list_memory_entries list_plan_templates list_plans list_tasks
-        load_appearance_profile login_gateway_account logout_gateway_account memory_report
+        login_gateway_account logout_gateway_account memory_report
         plan_add_node plan_delete_node plan_update_node pull_editor_log
-        push_appearance_live remove_gateway_account rename_appearance_profile
+        remove_gateway_account
         rename_gateway_account reorder_gateway_accounts sandbox_apps sandbox_call
         sandbox_delete sandbox_open_folder sandbox_relaunch sandbox_status
-        sandbox_stop_program save_agent_settings save_appearance save_appearance_profile
+        sandbox_stop_program
         save_memory_entry save_plan_as_template set_chat_account
         set_conversation_coding_agent set_conversation_thinking_effort set_gateway_account
-        set_gateway_account_key set_gateway_auto_switch set_memory_settings set_model
-        submit_feedback team_keeper_status test_key update_active_appearance_profile
+        set_gateway_account_key set_gateway_auto_switch set_model
+        submit_feedback team_keeper_status test_key
         update_plan update_plan_template usage_track
     """,
 }

@@ -478,23 +478,6 @@ class PanelApiWindowMixin:
             return
         save_window(window_id, snapshot)
 
-    def get_header_visibility(self) -> dict[str, Any]:
-        from frontend.ui_web.workspace_dock import load_header
-
-        return load_header()
-
-    def save_header_visibility(self, payload: dict[str, Any] | str | None) -> None:
-        from frontend.ui_web.workspace_dock import save_header
-
-        data = _pa._coerce_mapping(payload, label="header visibility")
-
-        def ids(key: str) -> list[str]:
-            raw = data.get(key)
-            return [str(x) for x in raw if str(x).strip()] if isinstance(raw, list) else []
-
-        # applied: default-hidden buttons already hidden once, so turning one back on sticks.
-        save_header({"hidden": ids("hidden"), "applied": ids("applied")})
-
     def report_editor_state(self, relative_path: str, state: dict[str, Any]) -> None:
         from frontend.ui_web.verse_editor.editor_state_registry import report_state
 
@@ -815,22 +798,6 @@ class PanelApiWindowMixin:
         from frontend.appdata_maintenance import appdata_clear_caches
 
         return appdata_clear_caches()
-
-    # ADR 0003 — Settings → General → App Data → Database.
-    def store_overview(self) -> dict:
-        from frontend.store_admin import overview
-
-        return overview()
-
-    def store_table_preview(self, table: str, limit: int = 50, offset: int = 0) -> dict:
-        from frontend.store_admin import table_preview
-
-        return table_preview(table or "", limit, offset)
-
-    def store_action(self, action: str, arg: str = "") -> dict:
-        from frontend.store_admin import action as run_action
-
-        return run_action(action or "", arg or "")
 
     # Skill and tool search index (backend/search): Database tab card, studio and picker boxes.
     def search_status(self) -> dict:

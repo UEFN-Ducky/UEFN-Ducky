@@ -40,15 +40,19 @@ def _fields(keys: tuple[str, ...]) -> dict[str, Any]:
 def same(both, method: str, *args: Any, keys: tuple[str, ...] = (), setup=None) -> Any:
     """Both backends from the same rows: equal answers and equal ``keys`` settings after.
     A local URL is compared without its port: each backend serves on its own."""
+    python, rust = both
     seen = []
-    for backend in both:
+    # Rust first: a replayed Python call runs on Rust too, and Rust skips a save its own copy
+    # already holds. Python's settings after are its recorded ones once it has no ``method``.
+    for backend in (rust, python):
         settings.replace_all({}, {})
         if setup:
             setup()
         status, reply = backend.call(method, *args)
-        answer = re.sub(r"(http://(?:127\.0\.0\.1|localhost)):\d+", r"\1:<port>", json.dumps({"answer": [status, reply], "settings": _fields(keys)}, default=str))
+        fields = python.after(method, lambda: _fields(keys)) if backend is python else _fields(keys)
+        answer = re.sub(r"(http://(?:127\.0\.0\.1|localhost)):\d+", r"\1:<port>", json.dumps({"answer": [status, reply], "settings": fields}, default=str))
         seen.append(json.loads(answer))
-    theirs, ours = seen
+    ours, theirs = seen
     assert ours == theirs, f"{method}{args}: rust {ours} != python {theirs}"
     return theirs["answer"][1]
 

@@ -259,31 +259,18 @@ def test_requests_go_to_the_window_in_use():
     assert ui_rpc.claim("unknown") is False
 
 
-def test_settings_switches_save_and_read_back():
-    from frontend.ui_web.panel_api import PanelApi
-    from frontend.settings import PanelSettings
-
-    assert PanelSettings().first_open_tours is True and PanelSettings().show_me_autoplay is True
-    api = PanelApi.__new__(PanelApi)
-    api.save_agent_settings({"first_open_tours": False, "show_me_autoplay": False})
-    got = api.get_settings()
-    assert got["first_open_tours"] is False and got["show_me_autoplay"] is False
-    api.save_agent_settings({"first_open_tours": True})
-    assert api.get_settings()["first_open_tours"] is True
-
-
-def test_the_pc_memory_warnings_switch_saves_reads_back_and_reaches_the_warning_code(monkeypatch):
+def test_the_pc_memory_warnings_switch_reaches_the_warning_code(monkeypatch):
     from frontend import low_memory
     from frontend.settings import PanelSettings
-    from frontend.ui_web.panel_api import PanelApi
 
-    api = PanelApi.__new__(PanelApi)
-    assert PanelSettings().pc_memory_warnings is True and api.get_settings()["pc_memory_warnings"] is True
-    api.save_agent_settings({"pc_memory_warnings": False})
-    assert api.get_settings()["pc_memory_warnings"] is False
-    assert PanelSettings.load().pc_memory_warnings is False  # kept on disk, not only in this object
+    s = PanelSettings.load()
+    assert s.pc_memory_warnings is True
+    s.pc_memory_warnings = False
+    s.save()
     monkeypatch.setattr(low_memory, "_warnings_on", (0.0, True))
     assert low_memory.warnings_on() is False
-    api.save_agent_settings({"pc_memory_warnings": True})
+    s = PanelSettings.load()  # a save writes only what changed since its own load
+    s.pc_memory_warnings = True
+    s.save()
     monkeypatch.setattr(low_memory, "_warnings_on", (0.0, False))
     assert low_memory.warnings_on() is True

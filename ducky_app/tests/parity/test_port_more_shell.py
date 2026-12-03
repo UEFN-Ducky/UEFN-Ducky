@@ -65,12 +65,17 @@ def _island(tmp_path):
 
 
 def test_data_folders_open_alike(rust_store, python, opened) -> None:
+    from backend.store import db
+
+    # Python's opener wrote mcp.json before showing it; with mcp.json there both select the file.
+    mcp = db.app_root() / "mcp.json"
+    if not mcp.exists():
+        mcp.write_text("{}", encoding="utf-8")
     for method, args in (
         ("open_appdata", ()),
         ("open_custom_duckies_folder", ()),
         ("open_skill_pack_folder", ("verse",)),
         ("open_uefn_plugins_folder", ()),
-        # Python seeds mcp.json first, so both select the file.
         ("open_mcp_plugins_folder", ()),
     ):
         _same_opening(python, rust_store, opened, method, *args)

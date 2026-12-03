@@ -59,8 +59,10 @@ def _paths(raw: bool = False) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     for root, mark in roots:
         native, posix = str(root), root.as_posix()
+        # "2": a path inside a JSON text that is itself a string (a meta row's value)
         spellings = ((native, ""), (posix, "/")) if raw else (
-            (native, ""), (posix, "/"), (quote(posix, safe=""), "%/"), (quote(native, safe=""), "%"))
+            (json.dumps(native)[1:-1], "2"), (native, ""), (posix, "/"), (quote(posix, safe=""), "%/"),
+            (quote(native, safe=""), "%"))
         for form, tag in spellings:
             form = form if raw else json.dumps(form)[1:-1]
             # every mark stays: on Linux native == posix, and a Windows golden's <BASE/> must still fill in
@@ -115,7 +117,7 @@ def _replay(test_id: str, key: str, missing_ok: bool = False) -> Answer | None:
         # the recording's number is the one this run gave the same test.
         here = Path(os.environ["LOCALAPPDATA"]).name
         stem = re.escape(re.sub(r"\d+$", "", here))
-        text = re.sub(rf"(<BASE[^>]*>(?:\\\\|/|%2F|%5C)){stem}\d+(?![\w-])", lambda m: m[1] + here, text)
+        text = re.sub(rf"(<BASE[^>]*>(?:\\\\\\\\|\\\\|/|%2F|%5C)){stem}\d+(?![\w-])", lambda m: m[1] + here, text)
     if sys.platform != "win32":
         # a Windows recording's path after a native mark: off Windows its separators are "/"
         text = re.sub(r'(<(?:BASE|REPO)>)((?:\\\\[^\\"]*)+)', lambda m: m[1] + m[2].replace("\\\\", "/"), text)
@@ -134,7 +136,7 @@ MIRROR: list[Any] = []
 _NO_MIRROR = frozenset({"agent_send", "agent_broker_call", "queue_file_pick", "pick_workflow_files",
                         "pick_workflow_folder", "set_video_settings", "consume_pending_open_files",
                         "consume_pending_deep_links", "bridge_job_start", "bridge_job_poll",
-                        "open_project_file", "open_asset_in_uefn"})
+                        "open_project_file", "open_asset_in_uefn", "open_mcp_plugins_folder"})
 
 
 # a clock, or an id with an optional kind prefix (custom:<hex>, run-<uuid>)

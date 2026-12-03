@@ -44,12 +44,17 @@ class _Both:
 
     def call(self, rows: dict, method: str, *args: Any, same_ids: bool = True) -> tuple[Any, dict, list]:
         seen = []
-        for backend in (self.python, self.rust):
+        # Rust alone serves a call Python no longer has: its run answers to the tests' checks,
+        # which say what Python did.
+        alone = getattr(type(self.python.api), method, None) is None
+        for backend in (self.rust,) if alone else (self.python, self.rust):
             settings.replace_all(rows, {})
             self.pushed.clear()
             answer = backend.call(method, *args)
             events = list(self.pushed) if backend is self.python else self._rust_events()
             seen.append(json.loads(json.dumps((answer, settings.load_fields(), events))))
+        if alone:
+            return tuple(seen[0])
         theirs, ours = seen
         if not same_ids:  # a new profile's id is random: Rust's is read as Python's
             ours = json.loads(json.dumps(ours).replace(ours[0][1]["result"]["id"], theirs[0][1]["result"]["id"]))
@@ -112,9 +117,12 @@ def test_get_settings_is_the_same_from_defaults_and_from_odd_rows(both) -> None:
 
 def test_rust_leaves_settings_python_has_not_imported_yet(python, rust_store) -> None:
     (db.app_root() / "panel_settings.json").write_text(json.dumps({"appearance_skin_id": "glass"}), encoding="utf-8")
+    from frontend.settings import PanelSettings
+
     assert rust_store.call("get_appearance") == (200, {"ok": False, "error": "settings are not imported yet"})
-    theirs = python.call("get_appearance")  # Python's first load imports the file
-    assert theirs[1]["result"]["skin_id"] == "glass" and rust_store.call("get_appearance") == theirs
+    assert PanelSettings.load().appearance_skin_id == "glass"  # Python's first load imports the file
+    status, ours = rust_store.call("get_appearance")
+    assert status == 200 and ours["result"]["skin_id"] == "glass"
 
 
 # --------------------------------------------------------------------------- appearance

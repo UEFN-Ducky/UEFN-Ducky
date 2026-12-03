@@ -6,7 +6,7 @@ as ``self``; binding it here keeps its name and signature on the JS API.
 
 from __future__ import annotations
 
-from frontend.ui_web.panel_chats import conversations, folders, groups, local, messages, permissions, profiles, send, voice
+from frontend.ui_web.panel_chats import conversations, folders, groups, local, messages, send, voice
 from frontend.ui_web.panel_chats.send import _sync_composer_selection  # noqa: F401
 from frontend.ui_web.panel_chats.messages import TOOL_RESULT_CAP, _cap_tool_results  # noqa: F401
 from frontend.ui_web.panel_chats.groups import _copy_name, _leader_agent_ok  # noqa: F401
@@ -86,28 +86,6 @@ class PanelApiChatsMixin:
     group_members = groups.group_members
     _filed_with_group = staticmethod(groups._filed_with_group)
     group_stop = groups.group_stop
-
-    # -- ducky profiles (panel_chats/profiles.py) -------------------------------
-    list_agent_profiles = profiles.list_agent_profiles
-    archive_agent_profile = profiles.archive_agent_profile
-    unarchive_agent_profile = profiles.unarchive_agent_profile
-    save_agent_profile = profiles.save_agent_profile
-    save_agent_profile_override = profiles.save_agent_profile_override
-    _profile_name = staticmethod(profiles._profile_name)
-    _sync_chats_for_profile = profiles._sync_chats_for_profile
-    delete_agent_profile = profiles.delete_agent_profile
-    duplicate_agent_profile = profiles.duplicate_agent_profile
-    get_agent_profile_editor_catalog = profiles.get_agent_profile_editor_catalog
-
-    # -- agent approvals (panel_chats/permissions.py) ---------------------------
-    set_agent_allow_everything = permissions.set_agent_allow_everything
-    get_agent_permissions = permissions.get_agent_permissions
-    update_agent_plugin = permissions.update_agent_plugin
-    set_agent_permission_mode = permissions.set_agent_permission_mode
-    remove_agent_permission_rule = permissions.remove_agent_permission_rule
-    clear_agent_permission_rules = permissions.clear_agent_permission_rules
-    list_saved_agent_permissions = permissions.list_saved_agent_permissions
-    revoke_saved_agent_permission = permissions.revoke_saved_agent_permission
 
     # -- messages and context (panel_chats/messages.py) -------------------------
     load_messages = messages.load_messages

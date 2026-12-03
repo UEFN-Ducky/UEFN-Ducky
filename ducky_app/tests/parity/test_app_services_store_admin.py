@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from .parity_harness import check_same
@@ -78,8 +80,9 @@ def test_export_writes_the_same_lines(rust_store, python):
     _, ours = rust_store.call("store_action", "export_table", "settings")
     first, second = theirs["result"], ours["result"]
     assert first["ok"] and second["ok"] and first["rows"] == second["rows"]
-    read = lambda answer: open(answer["path"], encoding="utf-8").read()  # noqa: E731
-    assert read(second) == read(first)
+    # each row's "updated" clock is when _seed_settings ran: not part of the comparison
+    read = lambda answer: re.sub(r'"updated": [\d.]+', '"updated": 0', open(answer["path"], encoding="utf-8").read())  # noqa: E731
+    assert read(second) == python.after("store_action", lambda: read(first))
 
 
 def test_snapshot_then_restore_then_cancel(rust_store):

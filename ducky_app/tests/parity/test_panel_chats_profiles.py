@@ -72,10 +72,13 @@ def test_the_duckies_library_answers_alike(rust_store, python) -> None:
     status, _ = rust_store.call("list_agent_profiles")
     if status == 404:
         pytest.skip("Ducky-Backend does not serve list_agent_profiles yet")
-    _fresh()
-    theirs = _run(python.call)
+    # Rust first: a replayed Python call runs on Rust too, after Rust's own run. The chat
+    # names Python left are its recorded ones once it has no profile methods.
     _fresh()
     ours = _run(rust_store.call)
+    _fresh()
+    theirs = _run(python.call)
+    theirs[-1] = python.after("list_agent_profiles", lambda: theirs[-1])
     for step, (a, b) in enumerate(zip(ours, theirs)):
         assert a == b, f"step {step}: {_script()[step] if step < len(_script()) else 'chat names'}"
     assert theirs[-1] == {"seat": "Yours 2", "lead": "Search lead", "other": "Mine"}

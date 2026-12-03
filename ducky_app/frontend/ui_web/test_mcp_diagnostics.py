@@ -99,7 +99,7 @@ def test_bounded_details_preserve_full_counts(observations):
 def test_agent_and_settings_report_parity_without_discovery_connect(observations, monkeypatch):
     from backend.agent import run_context, tools
     from backend.tools.panel import ducky_panel
-    from frontend.ui_web.panel_api_store import PanelApiStoreMixin
+    from frontend.ui_web.mcp_catalog import build_mcp_diagnostics
     monkeypatch.setattr(tools, "list_mcp_tools", lambda **kw: pytest.fail("diagnostics must not discover/connect"))
     observations["failures"].add("docs")
     token = run_context.set_mode("ask")
@@ -107,7 +107,7 @@ def test_agent_and_settings_report_parity_without_discovery_connect(observations
         agent = json.loads(asyncio.run(ducky_panel.ducky_get_tools(diagnostics=True, server_id="docs")))
     finally:
         run_context.reset_mode(token)
-    ui = PanelApiStoreMixin.get_mcp_diagnostics(NS(), "docs", "ask")
+    ui = build_mcp_diagnostics("docs", "ask")
     assert agent.pop("correlation_id") != ui.pop("correlation_id")
     assert agent == ui and agent["mode"] == "ask"
     # The rendered UI tests consume this same public contract, not a second DTO.
