@@ -201,7 +201,10 @@ fn routes(api: Arc<api::Api>) -> Router {
         let call = move |api: State<Arc<api::Api>>, headers: HeaderMap, body: Bytes| own_limit(api, method, headers, body);
         waits = waits.route(&format!("/__panel_api/{method}"), post(call));
     }
-    guard::wrap(routes, guard::CALL_LIMIT).merge(waits.with_state(api)).merge(mcp)
+    // The page's media and plugin files stream (a video plays for minutes): no call limit.
+    // The page's boot report was only Python's log line.
+    let files = files::serve::routes(Arc::clone(&api)).route("/__panel_boot", post(|| async { Json(json!({"ok": true})) }));
+    guard::wrap(routes, guard::CALL_LIMIT).merge(waits.with_state(api)).merge(files).merge(mcp)
 }
 
 /// The island watch's alert, as R6's notifications announce one.

@@ -17,6 +17,7 @@ pub mod media;
 pub mod panel;
 pub mod paths;
 pub mod project_ops;
+pub mod serve;
 pub mod session_files;
 pub mod tick_gate;
 pub mod tool_record;

@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util", "fs", "io-std"] }
+# The page's videos stream from disk in chunks (files/serve.rs).
+futures-util = { version = "0.3", default-features = false }
 # ponytail: only app_services' ship lines use it (already in Cargo.lock); no subscriber yet, so they go nowhere.
 tracing = "0.1"
 serde = "1"

@@ -63,6 +63,22 @@ pub(crate) async fn resolve_file_path(api: &Api, path: String) -> Result<std::pa
     on_disk(api, move |project| project.resolve_file_path(&path)).await?
 }
 
+/// `work` with the tree-path resolver (`project_media._sandbox_resolve`), off the async
+/// workers: `/project-media/` and `/model-files/` resolve their files with it.
+pub(crate) async fn with_resolver<T: Send + 'static>(api: &Api, work: impl FnOnce(&dyn Fn(&str) -> Result<std::path::PathBuf, String>) -> T + Send + 'static) -> Result<T, String> {
+    on_disk(api, move |project| work(&|path: &str| project.resolve_file_path(path))).await
+}
+
+/// `work` with every project Ducky knows (`known_projects`), off the async workers.
+pub(crate) async fn with_known<T: Send + 'static>(api: &Api, work: impl FnOnce(&Known) -> T + Send + 'static) -> Result<T, String> {
+    let (_settings, mut known) = known(api).await?;
+    let run = move || {
+        known.documents = documents_dir();
+        work(&known)
+    };
+    tokio::task::spawn_blocking(run).await.map_err(|stopped| stopped.to_string())
+}
+
 /// The folders a team member's full-path lane may be in (`lanes.project_roots`).
 pub async fn lane_roots(api: &Api) -> Result<Vec<String>, String> {
     on_disk(api, |project| project.lane_roots()).await

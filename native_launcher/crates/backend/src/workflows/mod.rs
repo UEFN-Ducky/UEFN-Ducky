@@ -150,29 +150,11 @@ fn text_of(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_string()
 }
 
-/// `/workflow-media/<sig>/<token>/<name>`: a file a run linked (`files.resolve_media`).
-/// ponytail: the whole file in one answer, no Range; add Range when long videos stutter.
-async fn workflow_media(api: Arc<Api>, sig: String, token: String) -> axum::response::Response {
-    use axum::http::{header, StatusCode};
-    use axum::response::IntoResponse;
-    let data_dir = api.repos.data_dir().to_path_buf();
-    let found = tokio::task::spawn_blocking(move || nodes::files::resolve_media(&data_dir, &sig, &token)).await.unwrap_or_else(|e| Err(e.to_string()));
-    let Ok(path) = found else { return (StatusCode::NOT_FOUND, "not found").into_response() };
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, nodes::files::content_type(&path)), (header::CACHE_CONTROL, "no-store")], bytes).into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
-    }
-}
-
-/// The media links of run files, and (only under the parity tests, which mark their
-/// environment) the probes.
-pub fn routes(api: Arc<Api>) -> Router {
-    let media = Router::new().route(
-        "/workflow-media/{sig}/{token}/{name}",
-        axum::routing::get(move |Path((sig, token, _name)): Path<(String, String, String)>| workflow_media(api.clone(), sig, token)),
-    );
+/// The probes, only under the parity tests (which mark their environment). Run files'
+/// `/workflow-media/` links are served by `files::serve`.
+pub fn routes(_api: Arc<Api>) -> Router {
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
-        return media;
+        return Router::new();
     }
     // `{"args": {...}, "identity": {...}}` to one agent tool here, before `tools::table()` lists them.
     let tool = |Path(name): Path<String>, Json(body): Json<Value>| async move {
@@ -183,7 +165,7 @@ pub fn routes(api: Arc<Api>) -> Router {
             None => json!({"error": format!("{name} is not a workflow tool")}),
         })
     };
-    media
+    Router::new()
         .route(
             "/__rs/workflows/{what}",
             post(|Path(what): Path<String>, Json(body): Json<Value>| async move {
