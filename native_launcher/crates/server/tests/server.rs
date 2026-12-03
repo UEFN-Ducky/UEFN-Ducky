@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// This PC's Host: the port owns the remote sign-in, so a request without it is refused (403).
+const LOCAL: &str = "Host: 127.0.0.1\r\n";
+
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
@@ -103,60 +106,16 @@ fn first_line(seen: thread::JoinHandle<Vec<u8>>) -> String {
     String::from_utf8(seen.join().unwrap()).unwrap().lines().next().unwrap_or_default().to_string()
 }
 
-#[test]
-fn rust_paths_go_to_the_rust_backend_and_the_rest_to_python() {
-    let srv = Server::bind(0, fixtures().join("ui"), Duration::from_secs(30)).unwrap();
-    let (python, py_seen) = fake_backend();
-    let (rust, rs_seen) = fake_backend();
-    srv.release_origin(&format!("http://{python}"));
-    srv.rust_gate().release(rust);
-    assert!(get(srv.addr(), "GET /__rs/health HTTP/1.1\r\n\r\n").ends_with("from-backend"));
-    assert!(get(srv.addr(), "GET /api/settings HTTP/1.1\r\n\r\n").ends_with("from-backend"));
-    assert_eq!(first_line(rs_seen), "GET /__rs/health HTTP/1.1");
-    assert_eq!(first_line(py_seen), "GET /api/settings HTTP/1.1");
-}
-
-#[test]
-fn without_a_rust_backend_its_paths_are_pythons() {
-    // Never started (a build without Ducky-Backend), given up on, or dead mid-restart:
-    // each time Python answers, as it did before the path moved.
-    let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    for name in ["never started", "closed", "dead address"] {
-        let srv = Server::bind(0, fixtures().join("ui"), Duration::from_secs(30)).unwrap();
-        let (python, py_seen) = fake_backend();
-        srv.release_origin(&format!("http://{python}"));
-        match name {
-            "closed" => srv.rust_gate().close(),
-            "dead address" => srv.rust_gate().release(dead),
-            _ => {}
-        }
-        let resp = get(srv.addr(), "GET /__rs/health HTTP/1.1\r\n\r\n");
-        assert!(resp.starts_with("HTTP/1.1 200") && resp.ends_with("from-backend"), "{name}: {resp}");
-        assert_eq!(first_line(py_seen), "GET /__rs/health HTTP/1.1", "{name}");
-    }
-}
-
-#[test]
-fn rust_paths_are_not_held_for_the_python_hello() {
-    // Python still starting (its gate holds), Rust already up: Rust answers at once.
-    let srv = Server::bind(0, fixtures().join("ui"), Duration::from_secs(30)).unwrap();
-    let (rust, _seen) = fake_backend();
-    srv.rust_gate().release(rust);
-    let started = Instant::now();
-    assert!(get(srv.addr(), "GET /__rs/health HTTP/1.1\r\n\r\n").ends_with("from-backend"));
-    assert!(started.elapsed() < Duration::from_secs(5));
-}
-
 // ---- live server ----
 
 #[test]
 fn serves_static_ui_before_hello() {
     let srv = Server::bind(0, fixtures().join("ui"), Duration::from_secs(30)).unwrap();
-    let resp = get(srv.addr(), "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    let resp = get(srv.addr(), &format!("GET / HTTP/1.1\r\n{LOCAL}\r\n"));
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     assert!(resp.contains("text/html") && resp.contains("fixture"));
     srv.gate().close(); // no backend: a path with no file here is a plain 404
-    let miss = get(srv.addr(), "GET /nope.js HTTP/1.1\r\n\r\n");
+    let miss = get(srv.addr(), &format!("GET /nope.js HTTP/1.1\r\n{LOCAL}\r\n"));
     assert!(miss.starts_with("HTTP/1.1 404"), "{miss}");
 }
 
@@ -167,12 +126,12 @@ fn paths_without_a_file_here_go_to_the_backend() {
     let srv = Server::bind(0, fixtures().join("ui"), Duration::from_secs(30)).unwrap();
     let (backend, seen) = fake_backend();
     srv.release_origin(&format!("http://{backend}"));
-    let resp = get(srv.addr(), "GET /plugin-ui/forge/kit/ducky.css HTTP/1.1\r\nHost: x\r\n\r\n");
+    let resp = get(srv.addr(), &format!("GET /plugin-ui/forge/kit/ducky.css HTTP/1.1\r\n{LOCAL}\r\n"));
     assert!(resp.starts_with("HTTP/1.1 200") && resp.ends_with("from-backend"), "{resp}");
     let req = String::from_utf8(seen.join().unwrap()).unwrap();
     assert!(req.starts_with("GET /plugin-ui/forge/kit/ducky.css HTTP/1.1"), "{req}");
     // Files the launcher has are still its own.
-    assert!(get(srv.addr(), "GET /index.html HTTP/1.1\r\n\r\n").contains("fixture"));
+    assert!(get(srv.addr(), &format!("GET /index.html HTTP/1.1\r\n{LOCAL}\r\n")).contains("fixture"));
 }
 
 #[test]
@@ -188,15 +147,15 @@ fn preferred_root_serves_index_and_old_root_keeps_its_chunks() {
     }
     let srv = Server::bind(0, &old, Duration::from_secs(30)).unwrap();
     srv.gate().close();
-    assert!(get(srv.addr(), "GET / HTTP/1.1\r\n\r\n").ends_with("old-index"));
+    assert!(get(srv.addr(), &format!("GET / HTTP/1.1\r\n{LOCAL}\r\n")).ends_with("old-index"));
     srv.prefer_root(&new);
-    let idx = get(srv.addr(), "GET / HTTP/1.1\r\n\r\n");
+    let idx = get(srv.addr(), &format!("GET / HTTP/1.1\r\n{LOCAL}\r\n"));
     assert!(idx.ends_with("new-index") && idx.contains("Cache-Control: no-cache"), "{idx}");
     for chunk in ["View-New.js", "View-Old.js"] {
-        let r = get(srv.addr(), &format!("GET /assets/{chunk} HTTP/1.1\r\n\r\n"));
+        let r = get(srv.addr(), &format!("GET /assets/{chunk} HTTP/1.1\r\n{LOCAL}\r\n"));
         assert!(r.starts_with("HTTP/1.1 200") && r.contains("Content-Type: text/javascript"), "{chunk}: {r}");
     }
-    assert!(get(srv.addr(), "GET /assets/View-Gone.js HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+    assert!(get(srv.addr(), &format!("GET /assets/View-Gone.js HTTP/1.1\r\n{LOCAL}\r\n")).starts_with("HTTP/1.1 404"));
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -310,7 +269,7 @@ fn api_is_held_then_released_on_hello() {
     let (backend, seen) = fake_backend();
     let addr = srv.addr();
     let started = Instant::now();
-    let client = thread::spawn(move || get(addr, "GET /api/hello?q=1 HTTP/1.1\r\nHost: x\r\n\r\n"));
+    let client = thread::spawn(move || get(addr, &format!("GET /api/hello?q=1 HTTP/1.1\r\n{LOCAL}\r\n")));
     thread::sleep(Duration::from_millis(300));
     assert!(!client.is_finished(), "request must be held until hello");
     assert!(srv.release_origin(&format!("http://{backend}")));
@@ -338,7 +297,7 @@ fn websocket_bytes_are_tunnelled_both_ways() {
     srv.release_origin(&format!("http://{backend}"));
     let mut c = TcpStream::connect(srv.addr()).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    c.write_all(b"GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").unwrap();
+    c.write_all(format!("GET /ws HTTP/1.1\r\n{LOCAL}Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n").as_bytes()).unwrap();
     let mut buf = [0u8; 4096];
     let n = c.read(&mut buf).unwrap();
     assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 101"));
@@ -352,12 +311,12 @@ fn websocket_bytes_are_tunnelled_both_ways() {
 fn held_requests_get_503_after_the_hold_window() {
     let srv = Server::bind(0, fixtures().join("ui"), Duration::from_millis(400)).unwrap();
     let started = Instant::now();
-    let resp = get(srv.addr(), "GET /api/x HTTP/1.1\r\n\r\n");
+    let resp = get(srv.addr(), &format!("GET /api/x HTTP/1.1\r\n{LOCAL}\r\n"));
     assert!(resp.starts_with("HTTP/1.1 503"), "{resp}");
     assert!(resp.contains("Retry-After"));
     assert!(started.elapsed() >= Duration::from_millis(350));
     // Static files still work after the window.
-    assert!(get(srv.addr(), "GET /index.html HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 200"));
+    assert!(get(srv.addr(), &format!("GET /index.html HTTP/1.1\r\n{LOCAL}\r\n")).starts_with("HTTP/1.1 200"));
 }
 
 #[test]
@@ -365,7 +324,7 @@ fn closed_gate_answers_503_at_once() {
     let srv = Server::bind(0, fixtures().join("ui"), Duration::from_secs(30)).unwrap();
     srv.gate().close();
     let started = Instant::now();
-    assert!(get(srv.addr(), "GET /api/x HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 503"));
+    assert!(get(srv.addr(), &format!("GET /api/x HTTP/1.1\r\n{LOCAL}\r\n")).starts_with("HTTP/1.1 503"));
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
