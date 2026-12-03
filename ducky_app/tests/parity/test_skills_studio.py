@@ -112,11 +112,14 @@ def test_seeding_is_pythons_in_one_walk(studio):
 
 
 def test_skill_info_seeds_first(studio, python):
+    # Python's answer replays from its golden and runs on Rust too (the mirror): Rust seeds
+    # once per process, so the tree here is Rust's seeding, checked on what it must have done.
     theirs = plain(python.call("get_skill_info"))
-    their_tree = _tree(studio.root)
-    _put_back(studio.root, studio.start)
+    tree = _tree(studio.root)
+    assert b"version: 2.0.0" in tree["ship_a/SKILL.md"]  # the shipped pack's newer version
+    assert "vfx/SKILL.md" not in tree  # the moved pack's leftover is gone
     assert plain(studio.rust.call("get_skill_info")) == theirs
-    assert _tree(studio.root) == their_tree
+    assert _tree(studio.root) == tree
 
 
 def _authoring_story(call) -> list[Any]:

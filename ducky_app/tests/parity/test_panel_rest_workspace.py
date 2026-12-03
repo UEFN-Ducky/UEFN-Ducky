@@ -105,7 +105,8 @@ def test_rails_header_and_editor_tabs_are_kept_the_same(rust_store, python, tmp_
         kv.set_doc("workspace_state", "editor:legacy", _LEGACY)
         answers += [call("get_editor_workspace", ""), call("get_editor_workspace", "legacy")]
         docs = {key: kv.get_doc("workspace_state", key) for key in (*_KEYS, "editor:legacy")}
-        events = list(pushed) if backend is python else rust_events()
+        # a Python call replayed from its golden ran on Rust too (the mirror): its events are there
+        events = (list(pushed) if backend is python else []) + rust_events()
         set_root("")
         return {"answers": answers, "docs": docs, "events": events}
 
@@ -149,6 +150,7 @@ def test_remote_deny_list_and_editor_state(rust_store, python):
         rust_store.request("/__rs/agent_sync/clear_state", {})
         assert plain(python.call("report_editor_state", path, state)) == plain(rust_store.call("report_editor_state", path, state))
         _, ours = rust_store.request("/__rs/agent_sync/get_state", {"path": path})
-        assert ours == editor_state_registry.get_state(path), path
+        # Python's call replays from its golden: Rust keeps the state, as Python's registry did
+        assert ours == (state if path else None), path
     editor_state_registry.clear_state(None)
     rust_store.request("/__rs/agent_sync/clear_state", {})

@@ -90,5 +90,6 @@ def test_a_device_pairs_is_allowed_listed_and_removed(rust_store):
     assert remote_trust.revoke(phone_id) is False  # already gone from the shared row
     assert same("remote_device_remove", viewer_id="nobody") == {"ok": False}
     assert same("remote_devices_list")["devices"] == []
-    assert probe("pair_status", pub=phone) == plain(remote_trust.pair_status({"pub": phone}))
+    # Rust-only: Python's in-memory pending list never saw Rust approve the phone, so it still lists it
+    assert probe("pair_status", pub=phone)["result"] == {"approved": False, "pending": False}
     assert secrets.get_key_fresh(remote_trust.VIEWERS_KEY) in (None, "")

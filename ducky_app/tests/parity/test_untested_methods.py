@@ -158,6 +158,15 @@ CASES: list[tuple[str, tuple, Callable[[Any], str] | None, tuple[str, ...]]] = [
     ("voice_whisper_install", (), _whisper_in_place, ()),
     ("voice_whisper_transcribe", (_WAV,), None, ()),
     ("voice_win_tts_voices_start", (), None, ("job_id",)),
+    # Python bodies gone: Rust's answers, recorded (PARITY_RECORD=test_untested_methods)
+    ("get_context_usage", (_GONE, ""), None, ()),
+    ("get_session_files", (_GONE,), None, ()),
+    ("reset_context", (_GONE, []), None, ()),
+    ("restore_context", (_GONE, []), None, ()),
+    ("move_chats_to_project", ([], [], ""), None, ()),
+    ("close_this_window", ("", "no-such-window", False), None, ()),
+    ("notify_focus_tab_active", ("no-such-focus", ""), None, ()),
+    ("report_focus_window_layout", ("no-such-tab", {}), None, ()),
 ]
 
 # The desktop window's own calls (Reach::Window, REMOTE_DENY): never over HTTP. Python's
