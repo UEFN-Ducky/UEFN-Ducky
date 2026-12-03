@@ -24,6 +24,7 @@ env:
     vim kanban ducktactoe tripo meshy elevenlabs higgsfield translation typesafe light
     galaxycraft warcraft studio3d artstudio agent-skills
     googledrive browser hacker ducky-auto store-test
+    kimi ollama openai forge playtester uasset-preview account
 
 jobs:
   smoke:
