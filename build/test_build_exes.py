@@ -559,15 +559,11 @@ def test_spec_linux_bundles_pygobject_and_keeps_the_host_gtk() -> None:
             encoding="utf-8")
 
 
-def test_runtime_smoke_builds_a_webview_on_linux_only() -> None:
+def test_runtime_smoke_boots_the_plugin_host() -> None:
     smoke = (BUILD.parent / "ducky_app" / "frontend" / "runtime_smoke.py").read_text(encoding="utf-8")
-    check = smoke[smoke.index("def _check_gtk_window"):smoke.index("def check_panel_recovery")]
-    for name in ('require_version("Gtk", "3.0")', 'require_version("WebKit2", "4.1")', "WebKit2.WebView()",
-                 "import webview.platforms.gtk"):
-        assert name in check, name
-    assert 'if platform_info.IS_LINUX:\n        report["window"] = _check_gtk_window()' in smoke
+    assert "sidecar.handlers(" in smoke and "ensure_plugins_loaded(" in smoke
     container = (BUILD / "linux" / "appimage" / "smoke_container.sh").read_text(encoding="utf-8")
-    assert 'r.get("window")' in container and "GTK cannot be loaded" in container
+    assert 'r.get("plugin_host")' in container
 
 
 def test_main_sends_linux_to_its_own_build_and_windows_runs_as_before() -> None:

@@ -68,7 +68,7 @@ def launcher() -> dict:
     """Running from source (``python -m frontend``, the EXE's own ``launcher.py``): its modes."""
     text = (REPO / "ducky_app" / "frontend" / "launcher.py").read_text(encoding="utf-8")
     modes = set(re.findall(r'sys\.argv\[1\] == "([^"]+)"', text))
-    for group in re.findall(r"sys\.argv\[1\] in \(([^)]*)\)", text):
+    for group in re.findall(r"(?:sys\.argv\[1\] in|_PROBES =) \(([^)]*)\)", text):
         modes.update(re.findall(r'"([^"]+)"', group))
     modes.update(m for m in ("--after-update", "--adapter", "--port", "--shared-daemon") if f'"{m}"' in text)
     return {

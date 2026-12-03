@@ -29,17 +29,11 @@
   "launcher": {
     "from_source": true,
     "modes": [
-      "--adapter",
-      "--after-update",
-      "--browser-relock",
-      "--panel-recovery-smoke",
       "--port",
       "--runtime-smoke",
-      "--shared-daemon",
+      "--update-probe",
       "--verify-panel",
-      "agent-host",
-      "bridge",
-      "db"
+      "bridge"
     ]
   },
   "requirements": {

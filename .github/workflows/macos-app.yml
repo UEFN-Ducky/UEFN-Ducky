@@ -91,7 +91,7 @@ jobs:
       - name: Starts (runtime smoke)
         run: |
           "dist/UEFN Ducky.app/Contents/MacOS/UEFN-Ducky" --runtime-smoke "$RUNNER_TEMP/smoke.json"
-          python -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['ok'] and r['panel']['all_assets_verified'] and r['window'], r; print(r['window'])" "$RUNNER_TEMP/smoke.json"
+          python -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['ok'] and r['plugin_host'], r; print(r['plugin_host'])" "$RUNNER_TEMP/smoke.json"
       - name: Pack the .app
         run: tar -C dist -cf dist/uefn-ducky-macos.tar "UEFN Ducky.app"
       - uses: actions/upload-artifact@v4

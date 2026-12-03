@@ -105,9 +105,8 @@ def verify(extractor: Path, engine: Path, *, version: str = "", signed: bool | N
         panel = root / "app" / "_internal" / "frontend" / "ui_web" / "web" / "dist"
         output = root / "result.json"
         run_check(exe, "--verify-panel", output, succeeds=True)
-        run_check(exe, "--panel-recovery-smoke", output, succeeds=True, recovered=False)
         run_check(exe, "--runtime-smoke", output, succeeds=True)
-        print("PASS: extracted installer, strict asset check and frozen runtime", flush=True)
+        print("PASS: extracted installer, strict asset check and frozen plugin host", flush=True)
         check_launcher(root / "app", version, signed=expect_signed(root / "app", signed))
 
         index = panel / "index.html"
@@ -130,28 +129,9 @@ def verify(extractor: Path, engine: Path, *, version: str = "", signed: bool | N
                 else:
                     damaged.unlink()
                 run_check(exe, "--verify-panel", output, succeeds=False)
-                run_check(exe, "--panel-recovery-smoke", output,
-                          succeeds=True, recovered=True)
-                if corrupt:
-                    assert damaged.read_bytes() != original
-                else:
-                    assert not damaged.exists()
-                print(f"PASS: {label} rejected by installer and recovered by app", flush=True)
+                print(f"PASS: {label} rejected by installer", flush=True)
             finally:
                 damaged.write_bytes(original)
-        # A listener install failure must not disable the separate panel recovery.
-        listener = root / "app" / "_internal" / "bundle" / "uefn_listener"
-        held_listener = listener.with_name("uefn_listener-proof-held")
-        listener.rename(held_listener)
-        original = entry.read_bytes()
-        try:
-            entry.unlink()
-            run_check(exe, "--panel-recovery-smoke", output,
-                      succeeds=True, recovered=True)
-            print("PASS: panel HTTP startup recovers with listener payload absent", flush=True)
-        finally:
-            entry.write_bytes(original)
-            held_listener.rename(listener)
         run_check(exe, "--verify-panel", output, succeeds=True)
         print("PASS: restored installer payload", flush=True)
 

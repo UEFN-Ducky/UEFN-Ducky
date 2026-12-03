@@ -121,7 +121,7 @@ jobs:
           mkdir -p out
           bin="/Applications/UEFN Ducky.app/Contents/MacOS/UEFN-Ducky"
           "$bin" --runtime-smoke "$PWD/out/smoke.json"
-          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['ok'] and r['window'], r" out/smoke.json
+          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['ok'] and r['plugin_host'], r" out/smoke.json
           "$bin" > out/stdout.log 2>&1 &
           sleep 25
           screencapture -x "out/install-${ARCH}.png" || true

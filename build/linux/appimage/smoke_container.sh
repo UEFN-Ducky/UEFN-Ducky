@@ -55,8 +55,8 @@ xvfb-run -a "$app" --runtime-smoke "$report" 2>&1 | tee "$report.log" \
 python3 - "$report" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1]))
-assert r.get("ok") and r.get("panel", {}).get("all_assets_verified") and r.get("window"), r
-print("runtime-smoke ok:", r.get("python"), r.get("versions"), r["window"])
+assert r.get("ok") and r.get("plugin_host"), r
+print("runtime-smoke ok:", r.get("python"), r["plugin_host"])
 PY
 # Menu integration round trip in a throwaway HOME: user data stays, everything else goes.
 export HOME="$(mktemp -d)"

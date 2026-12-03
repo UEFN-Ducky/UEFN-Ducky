@@ -23,7 +23,7 @@ def test_plugin_host_argv_runs_the_sidecar_not_the_app(monkeypatch):
     def _app(*_a, **_k):
         raise AssertionError("--plugin-host booted the app instead of the plugin host")
 
-    for name in ("_sweep_stale_extracts", "_start_launcher", "_hand_off_to_newest", "run_bridge"):
+    for name in ("_start_launcher", "_hand_off_to_newest", "run_bridge"):
         monkeypatch.setattr(launcher, name, _app)
     with pytest.raises(SystemExit) as ended:
         launcher.main()
@@ -40,11 +40,30 @@ def test_python_style_args_never_boot_a_second_ducky(monkeypatch, args):
     def _app(*_a, **_k):
         raise AssertionError("a python-style call started Ducky")
 
-    for name in ("scrub_pyinstaller_boot_env", "_sweep_stale_extracts", "_hand_off_to_newest", "run_bridge"):
+    for name in ("scrub_pyinstaller_boot_env", "_hand_off_to_newest", "run_bridge"):
         monkeypatch.setattr(launcher, name, _app)
     with pytest.raises(SystemExit) as ended:
         launcher.main()
     assert ended.value.code == 2
+
+
+def test_old_bridge_configs_run_ducky_backend_mcp(tmp_path, monkeypatch):
+    """IDE configs still naming ``UEFN-Ducky(-Bridge).exe bridge --port N`` get Rust's MCP server."""
+    import subprocess
+
+    backend = tmp_path / "Ducky-Backend.exe"
+    backend.write_bytes(b"MZ")
+    monkeypatch.setenv("DUCKY_BACKEND_EXE", str(backend))
+    monkeypatch.setattr(sys, "argv", ["UEFN-Ducky-Bridge.exe", "bridge", "--port", "4201", "--adapter",
+                                      "--ducky-run-id", "run-a"])
+    ran = []
+    monkeypatch.setattr(subprocess, "call", lambda cmd, env: ran.append((cmd, env)) or 0)
+    assert launcher.run_bridge() == 0
+    (cmd, env), = ran
+    assert cmd == [str(backend), "mcp"]
+    assert env["UEFN_DUCKY_PORT"] == "4201" and env["DUCKY_RUN_ID"] == "run-a"
+    backend.unlink()
+    assert launcher.run_bridge() == 1  # no Ducky-Backend: a clear failure, never the old Python bridge
 
 
 def test_ducky_options_and_files_are_not_python_style():

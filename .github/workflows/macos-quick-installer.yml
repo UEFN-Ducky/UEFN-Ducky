@@ -70,7 +70,7 @@ jobs:
           if xattr -p com.apple.quarantine "$app" 2>/dev/null; then echo "the installed app is quarantined"; exit 1; fi
           codesign --verify --deep "$app"
           "$app/Contents/MacOS/UEFN-Ducky" --runtime-smoke "$PWD/out/smoke.json"
-          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['ok'] and r['window'], r" out/smoke.json
+          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['ok'] and r['plugin_host'], r" out/smoke.json
           # Again over the installed copy: it is replaced, not nested or refused.
           "./UEFN Ducky Installer.app/Contents/MacOS/UEFN Ducky Installer" --headless --dest ~/Applications | grep -q "^ok $version $ARCH"
           test ! -e "$app/UEFN Ducky.app"

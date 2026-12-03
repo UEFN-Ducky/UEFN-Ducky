@@ -10,6 +10,9 @@
 //!
 //! `Ducky-Backend --update-probe <out.json>`: the update check (and on CI a Restart) the
 //! Mac install check drives.
+//!
+//! `Ducky-Backend --verify-panel <out.json>`: the installer's gate, the packaged panel
+//! (`_internal/frontend/ui_web`) matches its recovery archive.
 
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
@@ -65,6 +68,12 @@ fn main() -> ExitCode {
     }
     if args.first().is_some_and(|a| a == "--update-probe") {
         return update_probe(args.get(1).map_or("update-probe.json", String::as_str));
+    }
+    if args.first().is_some_and(|a| a == "--verify-panel") {
+        let data = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("_internal"))).filter(|dir| dir.is_dir());
+        let output = std::path::Path::new(args.get(1).map_or("panel-check.json", String::as_str));
+        let code = backend::api::app_info::panel::check_installed_panel(output, data.as_deref());
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
     serve()
 }

@@ -1,4 +1,5 @@
-"""Single entry: GUI (default) or ``bridge`` for IDE-spawned MCP stdio.
+"""``UEFN-Ducky.exe``: the plugin host (``--plugin-host``) and its ``--runtime-smoke``. A plain
+start opens ``Ducky-Launcher``; ``bridge`` and the installer probes hand over to ``Ducky-Backend``.
 
 Frozen builds are PyInstaller **one-file**: code and data live inside ``UEFN-Ducky.exe`` and are
 unpacked to a temp directory (``sys._MEIPASS``) at startup. You do **not** ship or place
@@ -71,290 +72,37 @@ def _ensure_repo_on_path() -> str:
     return root
 
 
-def _is_stdio_disconnect(exc: BaseException) -> bool:
-    """True when Cursor/IDE closed the MCP stdio pipe (normal on reconnect)."""
-    if isinstance(exc, RuntimeError) and "cancel scope" in str(exc).lower():
-        # anyio/mcp race on reconnect: RequestResponder.__exit__ vs cancelled task.
-        return True
-    name = exc.__class__.__name__
-    if name in ("BrokenResourceError", "BrokenPipeError", "EOFError", "ConnectionResetError"):
-        return True
-    if isinstance(exc, OSError):
-        # Windows often reports Errno 22 (EINVAL) or 9 (EBADF) when the parent
-        # closes the redirected stdout pipe — not a real bridge failure.
-        if getattr(exc, "errno", None) in (9, 22, 32):  # EBADF, EINVAL, EPIPE
-            return True
-        msg = str(exc).lower()
-        if "invalid argument" in msg or "broken pipe" in msg:
-            return True
-    if name in ("ExceptionGroup", "BaseExceptionGroup"):
-        subs = getattr(exc, "exceptions", ()) or ()
-        return bool(subs) and all(_is_stdio_disconnect(sub) for sub in subs)
-    # Unwrap nested causes (anyio / TaskGroup wrappers)
-    cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
-    if cause is not None and cause is not exc:
-        return _is_stdio_disconnect(cause)
-    return False
+def _backend_exe() -> Path:
+    """``Ducky-Backend`` beside this EXE (``DUCKY_BACKEND_EXE`` pins it in a dev run)."""
+    pinned = os.environ.get("DUCKY_BACKEND_EXE", "").strip()
+    if pinned:
+        return Path(pinned)
+    suffix = ".exe" if os.name == "nt" else ""
+    return Path(sys.executable).with_name(f"Ducky-Backend{suffix}")
 
 
-def _patch_mcp_request_responder_idempotent() -> None:
-    """Cancel-after-handler must not kill the stdio TaskGroup (mcp SDK race).
-
-    Upstream: python-sdk#2416 / #2949 — ``notifications/cancelled`` can set
-    ``_completed`` before ``respond()``; the assert then crashes the bridge.
-    Reconnect also trips anyio ``cancel scope`` on ``RequestResponder.__exit__``.
-    """
-    try:
-        import inspect
-
-        from mcp.shared.session import RequestResponder
-        from mcp.types import ErrorData
-    except Exception:
-        return
-
-    if not getattr(RequestResponder, "_ducky_cancel_scope_exit", False):
-        orig_exit = getattr(RequestResponder, "__exit__", None)
-
-        def _exit(self, exc_type, exc, tb):  # type: ignore[no-untyped-def]
-            try:
-                if orig_exit is not None:
-                    return orig_exit(self, exc_type, exc, tb)
-            except RuntimeError as err:
-                if "cancel scope" in str(err).lower():
-                    return False
-                raise
-            return False
-
-        try:
-            RequestResponder.__exit__ = _exit  # type: ignore[method-assign]
-            RequestResponder._ducky_cancel_scope_exit = True  # type: ignore[attr-defined]
-        except Exception:
-            pass
-
-    if getattr(RequestResponder, "_ducky_idempotent_respond", False):
-        return
-
-    try:
-        respond_src = inspect.getsource(RequestResponder.respond)
-    except Exception:
-        respond_src = ""
-    if "assert not self._completed" not in respond_src and "if self._completed" in respond_src:
-        return
-
-    async def _respond(self, response):  # type: ignore[no-untyped-def]
-        if not getattr(self, "_entered", False):
-            raise RuntimeError("RequestResponder must be used as a context manager")
-        # Already completed (e.g. concurrent cancellation) — skip silently.
-        if getattr(self, "_completed", False):
-            return
-        if not getattr(self, "cancelled", False):
-            self._completed = True
-            await self._session._send_response(  # type: ignore[attr-defined]
-                request_id=self.request_id, response=response
-            )
-
-    async def _cancel(self):  # type: ignore[no-untyped-def]
-        if not getattr(self, "_entered", False):
-            raise RuntimeError("RequestResponder must be used as a context manager")
-        scope = getattr(self, "_cancel_scope", None)
-        if scope is None:
-            raise RuntimeError("No active cancel scope")
-        scope.cancel()
-        # Handler already responded — do not send a second JSON-RPC error.
-        if getattr(self, "_completed", False):
-            return
-        self._completed = True
-        await self._session._send_response(  # type: ignore[attr-defined]
-            request_id=self.request_id,
-            response=ErrorData(code=0, message="Request cancelled", data=None),
-        )
-
-    try:
-        RequestResponder.respond = _respond  # type: ignore[method-assign]
-        RequestResponder.cancel = _cancel  # type: ignore[method-assign]
-        RequestResponder._ducky_idempotent_respond = True  # type: ignore[attr-defined]
-    except Exception:
-        pass
+def bridge_env(args: list[str]) -> dict[str, str]:
+    """The old bridge's flags as ``Ducky-Backend mcp`` reads them: env, not argv."""
+    env = dict(os.environ)
+    for i, arg in enumerate(args[:-1]):
+        if arg == "--port":
+            env["UEFN_DUCKY_PORT"] = args[i + 1]
+        elif arg == "--ducky-run-id":
+            env["DUCKY_RUN_ID"] = args[i + 1]
+    return env
 
 
-def run_bridge() -> None:
-    """Stdio MCP server for IDE-spawned MCP (``py -m frontend bridge``).
+def run_bridge() -> int:
+    """``UEFN-Ducky.exe bridge [--port N] [--ducky-run-id R]``: IDE configs written before
+    Ducky-Backend served MCP. Ducky-Backend repoints them at start (``repoint_ides``); until
+    then this hands the stdio session to ``Ducky-Backend mcp`` unchanged."""
+    import subprocess
 
-    Critical path must reach ``mcp.run()`` in under a second. Loading 27 Store
-    plugins + ship_newest + listener describe used to block ~20–30s before any
-    tool answered — Cursor cancelled in-flight calls (``Interrupted: Cancelled``).
-    Core ``backend.tools`` (workspace_*, etc.) register at import; plugins and
-    dynamic listener tools join in a background thread.
-    """
-    _ensure_repo_on_path()
-    # Plugin register() skips IDE mcp.json rewrites in this mode (reconnect loop).
-    from backend.process_role import set_role
-
-    set_role("tool_server")  # also sets UEFN_DUCKY_MCP_BRIDGE=1
-
-    if "--adapter" in sys.argv[2:]:
-        # Shared MCP (flag-on installs): stdlib relay to the one daemon. Runs before
-        # any FastMCP import so this process stays ~10 MB. No daemon → dedicated below.
-        from frontend import __version__
-        from frontend.shared_mcp_adapter import run as run_adapter
-
-        os.environ["UEFN_DUCKY_APP_VERSION"] = str(__version__)
-
-        sys.argv = [a for a in sys.argv if a != "--adapter"]
-        if run_adapter(sys.argv[2:]):
-            return
-
-    _patch_mcp_request_responder_idempotent()
-
-    from backend import bridge
-    from backend.server import mcp
-
-    import backend.tools  # noqa: F401 — core MCP tools before plugins
-
-    try:
-        from frontend.ui_web.workspace_bootstrap import install as install_workspace_adapters
-
-        install_workspace_adapters()  # file history + follow-code for writes made from here
-    except Exception:
-        pass
-
-    args = sys.argv[2:] if len(sys.argv) > 2 else []
-    run_id_arg = ""
-    shared_daemon = False
-    for i, arg in enumerate(args):
-        if arg == "--port" and i + 1 < len(args):
-            bridge.set_port_override(int(args[i + 1]))
-        elif arg == "--ducky-run-id" and i + 1 < len(args):
-            run_id_arg = str(args[i + 1] or "").strip()
-        elif arg == "--shared-daemon":
-            shared_daemon = True
-    # Dedicated stdio only: process env is that client's identity. The shared
-    # daemon binds RunContext per connection instead.
-    if run_id_arg and not shared_daemon:
-        from backend.workspace.identity import ENV_RUN_ID
-
-        os.environ[ENV_RUN_ID] = run_id_arg
-
-    def _bridge_warmup() -> None:
-        try:
-            from backend.uefn_plugins.plugin_host.boot import ensure_plugins_loaded
-
-            ensure_plugins_loaded()
-        except Exception:
-            pass
-        try:
-            # Drop early tools/list cache so IDE clients see Discord/etc.
-            from backend.bridge.plugin_gate import clear_mcp_tool_cache
-
-            clear_mcp_tool_cache(mcp)
-        except Exception:
-            pass
-        try:
-            from frontend.ship_newest import ship_newest_everywhere
-
-            # apply_ides=False: rewriting Cursor mcp.json from the bridge process
-            # kills this stdio session mid-handshake.
-            ship_newest_everywhere(
-                apply_ides=False,
-                force_skills=False,
-                skip_if_recently_shipped=True,
-            )
-        except Exception:
-            pass
-        try:
-            from frontend.appdata_maintenance import start_appdata_maintenance_async
-
-            start_appdata_maintenance_async(count_boot=False)  # the panel counts the boot
-        except Exception:
-            pass
-        try:
-            from backend.bridge.dynamic_tools import register_dynamic_listener_tools
-
-            register_dynamic_listener_tools()
-        except Exception:
-            pass
-        try:
-            from backend.mcp_plugins.bridge_proxy import (
-                schedule_nested_proxy_retries,
-                sync_nested_mcp_proxies,
-            )
-
-            sync_nested_mcp_proxies()
-            schedule_nested_proxy_retries()
-        except Exception:
-            pass
-
-    import threading
-
-    try:
-        from backend.bridge.plugin_gate import install_bridge_plugin_gate
-
-        # Keep mcp.run() instant; wait happens inside tools/list + tools/call.
-        install_bridge_plugin_gate(mcp)
-    except Exception:
-        pass
-
-    try:
-        # On Windows numpy's first import hangs for good while another thread is blocked
-        # reading stdin (OpenBLAS's DLL init waits on the C runtime lock that read holds),
-        # and the stdio server always has one: search would freeze the bridge. Load it now.
-        import numpy  # noqa: F401
-    except ImportError:
-        pass
-    threading.Thread(target=_bridge_warmup, daemon=True, name="bridge-warmup").start()
-    try:
-        if shared_daemon:
-            from backend.bridge.shared_mcp import serve_daemon
-
-            serve_daemon(mcp)
-            # Idle exit must be prompt: warmup/plugin threads may be non-daemon.
-            from backend.mcp_plugins.client_pool import shutdown_plugin_pool
-
-            shutdown_plugin_pool()
-            os._exit(0)
-        mcp.run()
-    except KeyboardInterrupt:
-        raise
-    except BaseException as exc:
-        if _is_stdio_disconnect(exc):
-            return
-        raise
-    finally:
-        from backend.mcp_plugins.client_pool import shutdown_plugin_pool
-
-        shutdown_plugin_pool()
-
-
-def _sweep_stale_extracts() -> None:
-    """Reclaim extraction dirs from killed runs (one-file EXE only).
-
-    An IDE shuts the MCP bridge down by killing it, so its ~120 MB extraction
-    directory is never cleaned up and %TEMP% grows without bound. Runs on a
-    daemon thread and never blocks startup.
-    """
-    if not getattr(sys, "frozen", False):
-        return
-    try:
-        _ensure_repo_on_path()
-        from frontend.temp_cleanup import start_background_sweep
-
-        start_background_sweep()
-    except Exception:
-        pass
-
-
-def is_bridge_exe() -> bool:
-    """True when running as the bridge binary rather than the app binary.
-
-    Both EXEs in the one-dir bundle share this entry point; the IDE-facing one
-    is named ``…-Bridge.exe`` purely so Windows shows it under its own
-    FileDescription. Honouring the name means launching it never opens a panel,
-    whatever argv says.
-    """
-    try:
-        return Path(sys.executable).stem.lower().endswith("-bridge")
-    except Exception:
-        return False
+    backend = _backend_exe()
+    if not backend.is_file():
+        sys.stderr.write(f"bridge: {backend.name} is missing beside this app\n")
+        return 1
+    return subprocess.call([str(backend), "mcp"], env=bridge_env(sys.argv[2:]))
 
 
 def _hand_off_to_newest(*, bridge: bool) -> None:
@@ -390,6 +138,8 @@ def _host_started_fine() -> None:
 
 # `Ducky-Backend` starts its plugin host as `UEFN-Ducky.exe --plugin-host [--only|--skip ids]`.
 PLUGIN_HOST_ARG = "--plugin-host"
+# `UEFN-Ducky.exe <probe> <out.json>` runs `Ducky-Backend <probe> <out.json>`.
+BACKEND_PROBES = ("--verify-panel", "--update-probe")
 
 
 def python_style_call(argv: list[str]) -> bool:
@@ -424,44 +174,21 @@ def _start_launcher() -> int:
 
 
 def main() -> None:
-    if len(sys.argv) == 3 and sys.argv[1] == "--verify-panel":
-        _ensure_repo_on_path()
-        from frontend.ui_web.panel_assets import check_installed_panel
+    if len(sys.argv) == 3 and sys.argv[1] in BACKEND_PROBES:
+        # The installer's panel gate and the update probe are Ducky-Backend's; installers and
+        # CI that still name this EXE get the same answer.
+        import subprocess
 
-        raise SystemExit(check_installed_panel(sys.argv[2]))
-    if len(sys.argv) == 3 and sys.argv[1] == "--panel-recovery-smoke":
-        _ensure_repo_on_path()
-        from frontend.runtime_smoke import check_panel_recovery
-
-        raise SystemExit(check_panel_recovery(sys.argv[2]))
+        backend = _backend_exe()
+        if not backend.is_file():
+            sys.stderr.write(f"{sys.argv[1]}: {backend.name} is not beside this app\n")
+            raise SystemExit(1)
+        raise SystemExit(subprocess.call([str(backend), sys.argv[1], sys.argv[2]]))
     if len(sys.argv) == 3 and sys.argv[1] == "--runtime-smoke":
         _ensure_repo_on_path()
         from frontend.runtime_smoke import run as run_runtime_smoke
 
         raise SystemExit(run_runtime_smoke(sys.argv[2]))
-    if len(sys.argv) == 3 and sys.argv[1] == "--update-probe":
-        # The update check and Restart are Ducky-Backend's (older releases kept the probe here).
-        _ensure_repo_on_path()
-        import subprocess
-
-        from backend.store.db import rust_migrator
-
-        backend = rust_migrator()
-        if backend is None:
-            sys.stderr.write("update-probe: Ducky-Backend is not beside this app\n")
-            raise SystemExit(1)
-        raise SystemExit(subprocess.call([str(backend), "--update-probe", sys.argv[2]]))
-    if len(sys.argv) == 3 and sys.argv[1] in ("--tcc-probe", "--base-url-probe"):
-        _ensure_repo_on_path()
-        from frontend import ci_probe
-
-        probe = {"--tcc-probe": ci_probe.tcc, "--base-url-probe": ci_probe.base_url}
-        raise SystemExit(probe[sys.argv[1]](sys.argv[2]))
-    if len(sys.argv) == 3 and sys.argv[1] == "--remote-uefn-probe":
-        _ensure_repo_on_path()
-        from frontend import ci_probe
-
-        raise SystemExit(ci_probe.remote_uefn(sys.argv[2]))
     if python_style_call(sys.argv):
         # Code that took sys.executable for Python ("UEFN-Ducky.exe -m pytest") booted a whole
         # second Ducky: its logo splash, a hand-off to the open window exiting 0 (read as passed).
@@ -494,13 +221,11 @@ def main() -> None:
         from backend.uefn_plugins.plugin_host.sidecar import main as plugin_host_main
 
         raise SystemExit(plugin_host_main(sys.argv[1:]))
-    _sweep_stale_extracts()
-    if is_bridge_exe() or (len(sys.argv) > 1 and sys.argv[1] == "bridge"):
+    if len(sys.argv) > 1 and sys.argv[1] == "bridge":
         _check_install()
         _hand_off_to_newest(bridge=True)
-        run_bridge()
-    else:
-        raise SystemExit(_start_launcher())
+        raise SystemExit(run_bridge())
+    raise SystemExit(_start_launcher())
 
 
 if __name__ == "__main__":

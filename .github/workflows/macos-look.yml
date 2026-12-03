@@ -5,7 +5,6 @@
 #   gh run watch
 #   gh run download -n macos-look-arm64      (then view the PNGs)
 # ref blank = the latest green macos-app artifact; ref set = a fresh build of that ref.
-# TCC prompts (mic, Screen Recording) can't be clicked here; the screenshots show their text.
 name: macos-look
 
 on:
@@ -32,12 +31,6 @@ on:
         required: false
         default: "40"
         type: string
-      mode:
-        description: "look = start + screenshots; remote-uefn = signed in (DUCKY_TEST_ACCOUNT_TOKEN), script drives the linked PC; tcc = denied run, then TCC grants and a granted run; telemetry = usage to staging (DUCKYOS_STAGING_URL)"
-        required: false
-        default: look
-        type: choice
-        options: [look, remote-uefn, tcc, telemetry]
 
 permissions:
   contents: read
@@ -45,12 +38,12 @@ permissions:
 
 env:
   PYTHONUTF8: "1"
-  # A runner is never a user: usage_stats skips sending. Only the telemetry input lifts it (staging).
+  # A runner is never a user: usage_stats skips sending.
   DUCKY_SANDBOX: "1"
 
 jobs:
   look:
-    name: ${{ inputs.mode }} (${{ inputs.arch }})
+    name: look (${{ inputs.arch }})
     runs-on: ${{ inputs.arch == 'x64' && 'macos-15-intel' || 'macos-26' }}
     timeout-minutes: 60
     steps:
@@ -107,10 +100,7 @@ jobs:
         env:
           SCRIPT: ${{ inputs.script }}
           SECONDS_TO_RUN: ${{ inputs.seconds }}
-          MODE: ${{ inputs.mode }}
           ARCH: ${{ inputs.arch }}
-          STAGING_URL: ${{ secrets.DUCKYOS_STAGING_URL }}
-          DUCKY_TEST_ACCOUNT_TOKEN: ${{ secrets.DUCKY_TEST_ACCOUNT_TOKEN }}
         run: |
           out="$PWD/look"
           mkdir -p "$out"
@@ -136,122 +126,8 @@ jobs:
             sleep 3
             kill -9 "$pid" 2>/dev/null || true
           }
-          case "$MODE" in
-            telemetry)
-              # The only mode that sends usage, and only to the staging Store.
-              [ -n "$STAGING_URL" ] || { echo "telemetry needs the DUCKYOS_STAGING_URL secret (never production)"; exit 1; }
-              unset DUCKY_SANDBOX
-              export DUCKYOS_BASE_URL="$STAGING_URL"
-              # Guard: the URL this profile resolves (account + usage) must be staging, never production.
-              "$bin" --base-url-probe "$out/base-url.txt" || { echo "--base-url-probe failed"; exit 1; }
-              want="$(python3 -c 'import sys, urllib.parse as u; t = sys.argv[1].strip().rstrip("/"); t = t if "://" in t else "https://" + t; print("https://" + u.urlparse(t).netloc)' "$STAGING_URL")"
-              got="$(tr -d '\n' < "$out/base-url.txt")"
-              [ "$got" = "$want" ] || { echo "::error::the app resolves its Store to a URL that isn't DUCKYOS_STAGING_URL: telemetry not run"; exit 1; }
-              run_app telemetry
-              grep -rhi "usage" "$out"/stdout-telemetry.log ~/Library/Logs/UEFN-Ducky 2>/dev/null | tail -n 20 || true
-              ;;
-            remote-uefn)
-              if [ -z "$DUCKY_TEST_ACCOUNT_TOKEN" ]; then
-                echo "::notice::no DUCKY_TEST_ACCOUNT_TOKEN secret: remote-uefn skipped"
-                run_app look
-              else
-                # The probe signs in from the secret (memory only, never on disk) and has the
-                # account's online PC run ping, a Verse build and a viewport screenshot through
-                # the Ducky link: remote.json + remote-screenshot.png in the artifact.
-                set +e
-                "$bin" --remote-uefn-probe "$out" > "$out/stdout-remote-uefn.log" 2>&1
-                rc=$?
-                set -e
-                cat "$out/stdout-remote-uefn.log" "$out/remote.json" || true
-                [ "$rc" = 0 ] || { echo "::error::remote-uefn probe failed (see remote.json)"; exit 1; }
-                grep -q "^Open " "$out/stdout-remote-uefn.log" || { echo "::error::no 'Open <PC>' hand-off"; exit 1; }
-              fi
-              ;;
-            tcc)
-              # tcc_set <auth_value>: 0 denied, 2 allowed, for mic, Screen Recording and Automation
-              # (System Events), so neither run waits on a prompt nobody can click.
-              tcc_set() {
-                local now svc row
-                now="$(date +%s)"
-                for svc in kTCCServiceMicrophone kTCCServiceScreenCapture kTCCServiceAppleEvents; do
-                  if [ "$svc" = kTCCServiceAppleEvents ]; then
-                    row="'$svc','online.uefnducky.Ducky',0,$1,4,1,NULL,NULL,0,'com.apple.systemevents',NULL,0,$now,NULL,NULL,'UNUSED',0"
-                  else
-                    row="'$svc','online.uefnducky.Ducky',0,$1,4,1,NULL,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',0"
-                  fi
-                  sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "INSERT OR REPLACE INTO access VALUES($row);" \
-                    || echo "::warning::user TCC.db insert for $svc failed"
-                  sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "INSERT OR REPLACE INTO access VALUES($row);" \
-                    || echo "::warning::system TCC.db insert for $svc failed"
-                done
-                sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" \
-                  "SELECT service, client, auth_value FROM access WHERE client='online.uefnducky.Ducky';" | tee "$out/tcc-$2.txt"
-              }
-              # tcc_probe <denied|granted>: launched by LaunchServices so macOS asks about the .app
-              # itself (a child of this shell would be judged as the runner), then checked.
-              tcc_probe() {
-                rm -f "$out/tcc-$1.json"
-                open -W -n --env DUCKY_SANDBOX=1 "dist/UEFN Ducky.app" --args --tcc-probe "$out/tcc-$1.json" \
-                  || echo "::warning::open -W exited non-zero"
-                [ -s "$out/tcc-$1.json" ] || { echo "::error::--tcc-probe wrote no report ($1): the app died"; exit 1; }
-                cat "$out/tcc-$1.json"
-                python3 - "$out/tcc-$1.json" "$1" "$MIC_UNTESTABLE" <<'EOF'
-          import json, sys
-          report, run, mic_why = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
-          bad, seen = [], []
-          for name in ("snip", "osascript", "mic"):
-              got = report.get(name) or {}
-              message = "Privacy & Security" in str(got.get("message", ""))
-              if run == "denied" and message:
-                  seen.append(f"{name} msg ✓")
-              elif run == "denied" and name == "mic" and mic_why:
-                  # The runner image lets every app use the mic (or has none): a denial can't show.
-                  seen.append(f"mic: {mic_why}, denial not testable (skipped)")
-              elif run == "denied":
-                  bad.append(f"{name}: no System Settings > Privacy & Security message ({got})")
-              elif message:
-                  bad.append(f"{name}: still refused after the grant ({got['message']})")
-              elif name == "mic" and not (got.get("ok") and float(got.get("seconds") or 0) >= 0.9):
-                  bad.append(f"mic: no 1.0 s capture after the grant ({got})")
-              elif not got.get("ok"):
-                  print(f"::warning::{name}: {got.get('error')}")
-          if run == "denied":
-              print("denied: " + " ".join(seen))
-          else:
-              print("granted: mic {} s, snip {}, osascript {}".format(
-                  report.get("mic", {}).get("seconds", "-"), report.get("snip", {}).get("size", "-"),
-                  "ok" if report.get("osascript", {}).get("ok") else "-"))
-          for line in bad:
-              print(f"::error::{line}")
-          sys.exit(1 if bad else 0)
-          EOF
-              }
-              # Read before tcc_set writes anything: a mic the image already allows (for this app or
-              # any client) or no input device at all means the mic denial can't be seen here.
-              MIC_UNTESTABLE=""
-              pre="$( { sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" \
-                        "SELECT client FROM access WHERE service='kTCCServiceMicrophone' AND auth_value=2;"
-                      sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" \
-                        "SELECT client FROM access WHERE service='kTCCServiceMicrophone' AND auth_value=2;"; } 2>/dev/null \
-                    | sort -u | tr '\n' ' ')"
-              [ -n "$pre" ] && MIC_UNTESTABLE="runner pre-granted" && echo "mic allowed on the image for: $pre"
-              system_profiler SPAudioDataType 2>/dev/null | grep -q "Input Channels" \
-                || MIC_UNTESTABLE="${MIC_UNTESTABLE:-runner has no audio input}"
-              [ -z "$MIC_UNTESTABLE" ] || echo "mic: $MIC_UNTESTABLE, denial not testable"
-              tcc_set 0 denied
-              tcc_probe denied | tee "$out/tcc-denied-summary.txt"
-              [ "${PIPESTATUS[0]}" = 0 ] || exit 1
-              run_app tcc-denied
-              [ "$APP_EXITED" = 0 ] || { echo "::error::the app stopped during the denied run"; exit 1; }
-              tcc_set 2 granted
-              tcc_probe granted | tee "$out/tcc-granted-summary.txt"
-              [ "${PIPESTATUS[0]}" = 0 ] || exit 1
-              run_app tcc-granted
-              ;;
-            *)
-              run_app look
-              ;;
-          esac
+          # ponytail: the remote-uefn, tcc and telemetry modes needed probes from the retired Python app.
+          run_app look
           ls -la "$out"
           ls "$out"/*.png >/dev/null 2>&1 || { echo "no screenshot taken"; exit 1; }
 
