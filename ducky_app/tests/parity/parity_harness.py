@@ -182,52 +182,64 @@ def _fresh(golden: Any, live: Any) -> Any:
 
 
 class PythonBackend:
-    """Python's answer. A method R7.3 deleted from Python (Rust serves it) answers from
-    ``goldens/<test file>.json``: Python's own answers, recorded before the delete by a run
-    with ``PARITY_RECORD=<defining module>,...`` (e.g. ``panel_api_store``)."""
+    """Python's answer, from ``goldens/<test file>.json``: Python's own answers, recorded by a
+    run with ``PARITY_RECORD=<defining module>,...`` (e.g. ``panel_api_store``). The Python
+    panel is imported only to record, or for a call that has no golden yet."""
 
     name = "python"
 
     def __init__(self, test_id: str = "") -> None:
-        from frontend.ui_web.panel_api import PanelApi
-
-        self.api = PanelApi.__new__(PanelApi)  # no __init__: no plugins, models or window
-        # and no pushes: a window an earlier test left open would reach __init__'s push lock
-        self.api._all_windows = lambda: []
+        self._panel: Any = None
         # pytest's own name for the running test, "<file>::<test> (call)", when none is given
         self.test_id = test_id or os.environ.get("PYTEST_CURRENT_TEST", "").rpartition(" ")[0]
         self._calls: dict[str, int] = {}
 
+    @property
+    def api(self) -> Any:
+        if self._panel is None:
+            from frontend.ui_web.panel_api import PanelApi
+
+            self._panel = PanelApi.__new__(PanelApi)  # no __init__: no plugins, models or window
+            # and no pushes: a window an earlier test left open would reach __init__'s push lock
+            self._panel._all_windows = lambda: []
+        return self._panel
+
     def call(self, method: str, *args: Any) -> Answer:
+        self._calls[method] = self._calls.get(method, 0) + 1
+        key = f"{method}#{self._calls[method]}"
+        # recording: Python answers live, except a method it no longer has
+        recording = bool(os.environ.get("PARITY_RECORD")) and bool(self.test_id)
+        live = recording and getattr(type(self.api), method, None) is not None
+        if not live and (golden := _replay(self.test_id, key, missing_ok=True)) is not None:
+            if MIRROR and method not in _NO_MIRROR:
+                status, reply = _fresh(list(golden), list(MIRROR[-1].call(method, *args)))
+                return status, reply
+            return golden
         import inspect
 
         from frontend.duckyos_account import call_panel_method
         from frontend.ui_web.remote_link.requests import call_once
 
-        self._calls[method] = self._calls.get(method, 0) + 1
-        key = f"{method}#{self._calls[method]}"
         fn = getattr(type(self.api), method, None)
-        # no golden for a method Python never had: Python's own unknown-method answer
-        if fn is None and (golden := _replay(self.test_id, key, missing_ok=True)) is not None:
-            if MIRROR and method not in _NO_MIRROR:
-                status, reply = _fresh(list(golden), list(MIRROR[-1].call(method, *args)))
-                return status, reply
-            return golden
+        if fn is None:
+            _replay(self.test_id, key)  # raises: Python has neither the method nor its golden
         answer = call_once(None, {"args": list(args)}, lambda: call_panel_method(self.api, method, list(args)))
         record = os.environ.get("PARITY_RECORD", "").split(",")
-        if fn is not None and self.test_id and inspect.unwrap(fn).__module__.rpartition(".")[2] in record:
+        if recording and inspect.unwrap(fn).__module__.rpartition(".")[2] in record:
             _record(self.test_id, key, answer)
         return answer
 
     def after(self, method: str, read: Any) -> Any:
         """``read()`` of what Python's last ``method`` call left behind (rows, files), or its
-        golden once Python has no ``method``."""
+        golden when one was recorded."""
         self._calls[f"{method}:after"] = n = self._calls.get(f"{method}:after", 0) + 1
         key = f"{method}:after#{n}"
-        if getattr(type(self.api), method, None) is None:
-            return _replay(self.test_id, key)[1]
+        recording = bool(os.environ.get("PARITY_RECORD")) and bool(self.test_id)
+        live = recording and getattr(type(self.api), method, None) is not None
+        if not live and (golden := _replay(self.test_id, key, missing_ok=True)) is not None:
+            return golden[1]
         value = read()
-        if os.environ.get("PARITY_RECORD") and self.test_id:
+        if live:
             _record(self.test_id, key, (0, value))
         return value
 
