@@ -53,9 +53,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: native_launcher }
-      # db.migrate finds a source checkout's native_launcher/target/*/Ducky-Backend itself.
-      - name: Ducky-Backend
-        run: cargo build --profile backend -p backend --manifest-path native_launcher/Cargo.toml
+      # db.migrate reads DUCKY_BACKEND_EXE; a failed build stops the job here, before pytest.
+      - name: Build Ducky-Backend for the Python tests
+        shell: bash
+        env:
+          EXE: ${{ github.workspace }}/native_launcher/target/backend/Ducky-Backend.exe
+        run: |
+          cargo build --profile backend -p backend --bin Ducky-Backend --manifest-path native_launcher/Cargo.toml
+          test -f "$EXE" || { echo "::error::Ducky-Backend was not built at $EXE"; exit 1; }
+          echo "DUCKY_BACKEND_EXE=$EXE" >> "$GITHUB_ENV"
 
       # A busy runner made one timing-bound test of ~7,770 miss its limit on most runs (a
       # different one each time). Only the tests that failed run once more, alone; one that
