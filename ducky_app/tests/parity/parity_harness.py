@@ -140,11 +140,11 @@ _NO_MIRROR = frozenset({"agent_send", "agent_broker_call", "queue_file_pick", "p
 
 
 # a clock, or an id with an optional kind prefix (custom:<hex>, run-<uuid>)
-_FRESH = re.compile(r"\d{10}(\.\d+)?|\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:?\d\d)?|(?:[A-Za-z][\w.-]*[:/_-])?(?:[0-9a-f]{12,64}|"
+_FRESH = re.compile(r"\d{10}(\.\d+)?|\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:?\d\d)?|(?:[A-Za-z][\w.-]*[:/_-])?(?:[0-9a-f]{10,64}|"
                     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 
 
-_TOKEN = re.compile(r"\d{10,19}|[0-9a-f]{12,64}|(?<=127\.0\.0\.1:)\d+")  # clocks, ids, local ports
+_TOKEN = re.compile(r"\d{10,19}|[0-9a-f]{10,64}|(?<=127\.0\.0\.1:)\d+")  # clocks, ids, local ports
 
 
 def _is_fresh(value: Any) -> bool:

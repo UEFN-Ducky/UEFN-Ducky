@@ -204,6 +204,8 @@ def test_a_finished_section_tells_its_lead_and_hands_over_the_same(seeded, pytho
     for backend in (python, rust_store):
         for name in ("_inbox", "_ring", "_threads", "_sent_log", "_closed_unanswered", "_held", "_reports"):
             getattr(broker, name).clear()
+        # Rust's inbox keeps what Python's replayed tick filed there (the mirror): skip those
+        before = len(rust_store.call("agent_broker_call", "read_inbox", ["lead"])[1]["result"]["value"]) if backend is rust_store else 0
         for doc in team:
             chats.conv_save(_LIST, dict(doc), messages=None)
         seeded()
@@ -212,6 +214,7 @@ def test_a_finished_section_tells_its_lead_and_hands_over_the_same(seeded, pytho
         plans.drain_after_save()
         lanes = backend.call("group_get_lanes", "hub")
         inbox = plain(backend.call("agent_broker_call", "read_inbox", ["lead"]))
+        inbox[1]["result"]["value"] = inbox[1]["result"]["value"][before:]
         seen.append(_scrub([answer, _rows(), lanes, inbox]))
     theirs, ours = seen
     assert ours == theirs, f"rust {ours} != python {theirs}"
@@ -225,7 +228,7 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 
 def _new_ids(value: Any) -> Any:
     """``value`` with each new chat's uuid as ``new0``, ``new1``... in the order it first shows."""
-    text = json.dumps(value)
+    text = json.dumps(value, sort_keys=True)  # as Python's golden was saved: both number alike
     for n, found in enumerate(dict.fromkeys(_UUID.findall(text))):
         text = text.replace(found, f"new{n}")
     return json.loads(text)

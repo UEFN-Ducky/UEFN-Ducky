@@ -187,7 +187,8 @@ _WHEN = ("lane_set_at", "set_at", "updated", "ts", "observed_at", "runtime")
 def _same_shape(answer: Any, tag: str) -> Any:
     """An answer with this backend's ids as placeholders: its tag, then each new chat's
     uuid in the order it first shows; and no times."""
-    text = json.dumps(plain(answer)).replace(tag, "TAG")
+    # sorted keys: Python's answer replays from a golden saved that way, so both number alike
+    text = json.dumps(plain(answer), sort_keys=True).replace(tag, "TAG")
     for n, found in enumerate(dict.fromkeys(_UUID.findall(text))):
         text = text.replace(found, f"new{n}")
 
