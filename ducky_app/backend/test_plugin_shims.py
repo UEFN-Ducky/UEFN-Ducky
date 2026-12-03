@@ -32,6 +32,22 @@ def test_agent_modes_names():
     assert all(map(callable, (is_agent_running, push_ui_event, run_message)))
 
 
+def test_host_names():
+    from backend.uefn_plugins import host
+
+    for name in ("get_contributions", "media_generators", "get_tts_synthesizer", "get_tts_voices_lister",
+                 "is_plugin_enabled", "reload_single_plugin", "get_coding_agent_registration",
+                 "resolve_gateway_credential", "provider_visible", "_notify_uefn_plugins_changed",
+                 "_automation_template_row", "_LOCK", "_CONTRIBUTIONS"):
+        assert getattr(host, name) is not None, name
+
+
+def test_update_network_names():
+    from frontend.update_network import download_resumable, retry_delay
+
+    assert callable(download_resumable) and retry_delay(0) >= 0
+
+
 def test_project_chats_names():
     from frontend.ui_web.project_chats import load_conversation_meta, project_slug
 

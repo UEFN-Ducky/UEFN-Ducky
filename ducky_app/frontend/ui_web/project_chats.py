@@ -1,6 +1,16 @@
-"""Kept for Store plugins (playtester, roguelike-design-platform, uasset-preview): old import path of ``chats``."""
+"""Kept for Store plugins (playtester, roguelike-design-platform, uasset-preview): old import path of ``chats/*``."""
 
-from frontend.ui_web.chats.conversations import load_conversation_meta
-from frontend.ui_web.chats.store import project_slug
+from __future__ import annotations
 
-__all__ = ["load_conversation_meta", "project_slug"]
+import importlib
+from typing import Any
+
+_PARTS = ("store", "saves", "conversations", "folders", "groups", "lanes")
+
+
+def __getattr__(name: str) -> Any:
+    for part in _PARTS:
+        found = vars(importlib.import_module(f"frontend.ui_web.chats.{part}"))
+        if name in found:
+            return found[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
