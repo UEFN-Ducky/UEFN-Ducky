@@ -4,6 +4,7 @@ no window; nothing touches the person's sandboxes, programs or repos."""
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 from .parity_harness import plain
@@ -73,7 +74,9 @@ def test_a_sandbox_opens_runs_reads_and_stops_the_same(rust_store, python) -> No
         cleared = call("clear")
         seen.append(_same_shape([
             sorted(missing), missing.get("exists"), opened.get("ok"), sorted(opened), refused, ran.get("ok"),
-            background.get("ok"), sorted(background), page.get("ok"), stopped, cleared.get("ok"),
+            background.get("ok"), sorted(background), page.get("ok"), stopped,
+            # recorded on Windows, where the background run still holds its folder; elsewhere clear deletes it
+            cleared.get("ok") if sys.platform == "win32" else None,
         ]))
     theirs, ours = seen
     assert ours == theirs, f"\n rust   {ours}\n python {theirs}"

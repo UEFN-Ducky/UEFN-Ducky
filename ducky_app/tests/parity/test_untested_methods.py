@@ -69,6 +69,11 @@ def _whisper_in_place(_rust: Any) -> str:
     return ""
 
 
+def _uefn_off_windows(_rust: Any) -> str:
+    """UEFN runs only on Windows: elsewhere Rust says it isn't installed before it asks for a project."""
+    return "" if sys.platform == "win32" else "golden recorded on Windows; UEFN is Windows-only"
+
+
 _WAV = base64.b64encode(b"not a wav").decode()
 # Valid script and module code: the node checks, not either JS engine's syntax wording.
 _NODE = "const x = 1;\n"
@@ -77,13 +82,13 @@ _NODE = "const x = 1;\n"
 CASES: list[tuple[str, tuple, Callable[[Any], str] | None, tuple[str, ...]]] = [
     # Updates and install
     # ponytail: a Mac's Rust update points at the download page; port Python's Mac install to compare it.
-    ("apply_update", (), lambda _host: "a Mac updates from its download page" if sys.platform == "darwin" else "", ()),
+    ("apply_update", (), lambda _host: "golden recorded on Windows; off Windows the update path is the OS's own" if sys.platform != "win32" else "", ()),
     ("cancel_update", (), None, ()),
     ("launch_uninstall", (), _only_portable, ()),
     # UEFN, its listener, the IDE
-    ("launch_uefn_project", (), None, ()),
+    ("launch_uefn_project", (), lambda _host: _uefn_off_windows(_host), ()),
     ("close_uefn", (), _not_while_uefn_runs, ()),
-    ("restart_uefn_project", (), _not_while_uefn_runs, ()),
+    ("restart_uefn_project", (), lambda host: _uefn_off_windows(host) or _not_while_uefn_runs(host), ()),
     ("get_listener_status", (), None, ()),
     ("restart_listener", (), _not_while_uefn_runs, ()),
     ("test_ide", ("no-such-ide",), None, ()),

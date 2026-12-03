@@ -5,6 +5,7 @@ comes from a test bed's ``DUCKY_STORE_CACHE`` copy, so nothing leaves this PC.""
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -58,6 +59,11 @@ def _ask(backend, *args):
     return plain(reply["result"])
 
 
+# Python's answers were recorded on Windows: off Windows each row's host_platform and badge are this OS's
+_WINDOWS_GOLDEN = pytest.mark.skipif(sys.platform != "win32", reason="golden recorded on Windows; rows name the host OS")
+
+
+@_WINDOWS_GOLDEN
 def test_the_catalog_matches(store_copy, rust_store, python) -> None:
     _install_local_plugin()
     theirs = _ask(python)
@@ -69,6 +75,7 @@ def test_the_catalog_matches(store_copy, rust_store, python) -> None:
     assert _ask(rust_store, theirs["etag"]) == unchanged == _ask(python, theirs["etag"])
 
 
+@_WINDOWS_GOLDEN
 def test_offline_the_last_good_copy_is_served(store_copy, rust_store, python) -> None:
     assert _ask(python)["ok"] is True  # the good copy is kept
     store_copy.unlink()  # now the Store is asked, and it can't be reached

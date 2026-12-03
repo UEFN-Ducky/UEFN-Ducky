@@ -49,12 +49,14 @@ def test_an_account_switch_restarts_the_same_plugins(rust_store, monkeypatch) ->
     import threading
 
     from backend.store.repos import folder_files
-    from frontend.ui_web.agent_turns import push
+    from backend.uefn_plugins.plugin_host import events
 
     for account, plugin, space in (("a1", "board", "team1"), ("a1", "notes", "personal"), ("a2", "cards", "team2"), ("_local", "x", "team3")):
         repo.link_set(account, plugin, space)
     told: list = []
-    monkeypatch.setattr(push, "push_ui_event", told.append)
+    # spaces' worker imports push_ui_event from events when it sends: the real one starts a
+    # sender thread, which the inline Thread below would run forever
+    monkeypatch.setattr(events, "push_ui_event", told.append)
     monkeypatch.setattr(threading, "Thread", lambda target, **kw: type("T", (), {"start": lambda self: target()})())
     monkeypatch.setattr("backend.uefn_plugins.store.get_enabled_plugin_ids", lambda: [])
     folders = sorted({lk["plugin_id"] for lk in folder_files.links() if lk["account_id"] != folder_files.LOCAL_ACCOUNT})

@@ -130,6 +130,8 @@ def _both(python: Any, rust: Any, reset: Any, method: str, *args: Any) -> list:
 @pytest.mark.parametrize("edit", _EDITS, ids=[f"{i}-{e[0]}" for i, e in enumerate(_EDITS)])
 def test_every_plan_edit_is_the_same(seeded, python, rust_store, edit) -> None:
     theirs, ours = _both(python, rust_store, seeded, *edit)
+    # long notes keep as much text as fits beside the notes file's path, whose length is the OS temp folder's
+    theirs, ours = (json.loads(re.sub(r"x{100,}", "x…", json.dumps(side))) for side in (theirs, ours))
     assert ours == theirs, f"{edit[0]}{str(edit[1:])[:200]}: rust {ours} != python {theirs}"
     assert theirs[0][0] == 200, theirs
 

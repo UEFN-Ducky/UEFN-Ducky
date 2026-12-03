@@ -87,6 +87,9 @@ def _mark_media(match: re.Match) -> str:
 
 def _unmark_media(match: re.Match) -> str:
     path = unquote(match[2])
+    if sys.platform != "win32":
+        # a Windows recording's path after a mark: off Windows its separators are "/"
+        path = re.sub(r"(<(?:BASE|REPO)[^>]*>)(.*)", lambda m: m[1] + m[2].replace("\\", "/"), path)
     for form, mark in _paths(raw=True):
         path = path.replace(mark, form)
     return match[1] + base64.urlsafe_b64encode(path.encode()).decode().rstrip("=")
@@ -120,7 +123,8 @@ def _replay(test_id: str, key: str, missing_ok: bool = False) -> Answer | None:
         text = re.sub(rf"(<BASE[^>]*>(?:\\\\\\\\|\\\\|/|%2F|%5C)){stem}\d+(?![\w-])", lambda m: m[1] + here, text)
     if sys.platform != "win32":
         # a Windows recording's path after a native mark: off Windows its separators are "/"
-        text = re.sub(r'(<(?:BASE|REPO)>)((?:\\\\[^\\"]*)+)', lambda m: m[1] + m[2].replace("\\\\", "/"), text)
+        # ("2" mark: a path in a JSON text kept as a string, its separators escaped twice)
+        text = re.sub(r'(<(?:BASE|REPO)2?>)((?:(?:\\\\)+[^\\"]*)+)', lambda m: m[1] + re.sub(r"(?:\\\\)+", "/", m[2]), text)
     for form, mark in _paths():
         text = text.replace(mark, form)
     status, reply = json.loads(_MEDIA_MARKED.sub(_unmark_media, text))

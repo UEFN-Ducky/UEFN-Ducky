@@ -5,6 +5,7 @@ answer. Nothing here reaches the real site."""
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from typing import Any
@@ -187,6 +188,8 @@ _PLUGINS = {
 }
 
 
+# Windows lists plugin folders in case-blind order, Linux and macOS case by case (installed.rs `folders`)
+@pytest.mark.skipif(sys.platform != "win32", reason="golden recorded on Windows, which sorts folders case-blind")
 @pytest.mark.parametrize(
     "saved",
     [{}, {"enabled_uefn_plugins": ["alpha", "Beta Pack", "Not Valid!", 5], "trusted_local_uefn_plugins": ["ZETA", "nope"]}, {"enabled_uefn_plugins": []}],

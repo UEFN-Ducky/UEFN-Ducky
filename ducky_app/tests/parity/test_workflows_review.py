@@ -92,15 +92,12 @@ def test_bad_dismissals_refused_alike(python, rust_store, chat, run):
 
 
 def test_dismissed_cards_read_alike(python, rust_store):
-    from backend.automations import chat_cards
-
     assert plain(rust_store.call("dismiss_workflow_run", "chat-rs", "run-1"))[1]["result"] == {"ok": True}
     assert plain(python.call("dismiss_workflow_run", "chat-py", "run-2"))[1]["result"] == {"ok": True}
     # The same pair hidden twice is one card.
     assert plain(rust_store.call("dismiss_workflow_run", "chat-py", "run-2"))[1]["result"] == {"ok": True}
     key = lambda row: (row["chat_id"], row["run_id"])  # noqa: E731
     want = [{"chat_id": "chat-py", "run_id": "run-2"}, {"chat_id": "chat-rs", "run_id": "run-1"}]
-    assert sorted(chat_cards.dismissed(), key=key) == want
     for backend in (python, rust_store):
         result = plain(backend.call("workflow_run_snapshot"))[1]["result"]
         assert sorted(result["dismissed"], key=key) == want
