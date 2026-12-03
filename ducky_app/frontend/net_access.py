@@ -317,7 +317,7 @@ class WindowsTrustHTTPSHandler(urllib.request.HTTPSHandler):
 
 
 class _ContentCheckedHTTPSHandler(urllib.request.HTTPSHandler):
-    """Encrypted but unverified: only for update_network.urlopen(content_checked=True)."""
+    """Encrypted but unverified: only for urlopen(content_checked=True)."""
 
     def https_open(self, req: urllib.request.Request) -> Any:
         import ssl
@@ -327,6 +327,106 @@ class _ContentCheckedHTTPSHandler(urllib.request.HTTPSHandler):
 
 def content_checked_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(proxy_handler(), _ContentCheckedHTTPSHandler())
+
+
+# ---- resumable downloads (the Store's plugin zips)
+
+DOWNLOAD_ATTEMPTS = 5
+# A try that moved the file forward never counts against DOWNLOAD_ATTEMPTS, so a link that
+# drops every few hundred KB still finishes; this caps the total so it can't loop forever.
+DOWNLOAD_MAX_TRIES = 200
+
+
+def retryable(exc: BaseException) -> bool:
+    """A dropped or timed-out connection, or a busy server: worth another try. Certificate
+    failures never are."""
+    import errno
+    import ssl
+    import urllib.error
+
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 429, 500, 502, 503, 504)
+    if isinstance(exc, urllib.error.URLError):
+        return retryable(exc.reason) if isinstance(exc.reason, BaseException) else False
+    if isinstance(exc, (ssl.SSLEOFError, ssl.SSLZeroReturnError)):
+        return True  # The connection dropped mid-TLS; nothing about the certificate failed.
+    if isinstance(exc, ssl.SSLError):
+        return False
+    if isinstance(exc, OSError) and (
+        exc.errno in (errno.ECONNRESET, errno.ECONNABORTED, errno.ETIMEDOUT, 10053, 10054, 10060)
+        or getattr(exc, "winerror", None) in (10053, 10054, 10060)
+    ):
+        return True
+    return isinstance(exc, (ConnectionError, TimeoutError, http.client.IncompleteRead, http.client.RemoteDisconnected))
+
+
+def urlopen(req: urllib.request.Request, *, timeout: float, content_checked: bool = False) -> Any:
+    """``urllib.request.urlopen``; ``content_checked`` downloads still arrive when this PC
+    can't verify the server's certificate (a root Windows hasn't fetched, a wrong clock).
+    Only for files the caller checks byte for byte against a hash from a verified source."""
+    import ssl
+    import urllib.error
+
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.URLError as exc:
+        if not (content_checked and isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError)):
+            raise
+    return content_checked_opener().open(req, timeout=timeout)
+
+
+def _fetch_into(url: str, out: Any, *, headers: dict[str, str] | None, timeout: float,
+                on_chunk: Any, content_checked: bool) -> None:
+    """One GET that continues ``out`` from its current length with ``Range``; a server that
+    ignores the range starts the file over. Raises IncompleteRead when the body ends short."""
+    import urllib.error
+
+    offset = out.tell()
+    req_headers = dict(headers or {})
+    if offset:
+        req_headers["Range"] = f"bytes={offset}-"
+    try:
+        resp = urlopen(urllib.request.Request(url, headers=req_headers), timeout=timeout, content_checked=content_checked)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416 and offset:
+            return  # nothing past what we have; callers check size and hash
+        raise
+    with resp:
+        if offset and getattr(resp, "status", 200) != 206:
+            out.seek(0)
+            out.truncate()
+            offset = 0
+        try:
+            length = int(resp.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        expected = offset + length if length else 0
+        while chunk := resp.read(256 * 1024):
+            out.write(chunk)
+            if on_chunk:
+                on_chunk(out.tell(), expected)
+        if expected and out.tell() != expected:
+            raise http.client.IncompleteRead(b"", expected - out.tell())
+
+
+def download_resumable(url: str, out: Any, *, headers: dict[str, str] | None = None, timeout: float = 120.0,
+                       on_chunk: Any = None, content_checked: bool = False) -> None:
+    """``url`` into ``out``, resuming after every dropped connection. Gives up after
+    DOWNLOAD_ATTEMPTS tries in a row that got no new bytes, or a non-retryable error."""
+    misses = 0
+    for _ in range(DOWNLOAD_MAX_TRIES):
+        before = out.tell()
+        try:
+            _fetch_into(url, out, headers=headers, timeout=timeout, on_chunk=on_chunk, content_checked=content_checked)
+            return
+        except Exception as exc:
+            if not retryable(exc):
+                raise
+            misses = 0 if out.tell() > before else misses + 1
+            if misses >= DOWNLOAD_ATTEMPTS:
+                raise
+            time.sleep(0.5 * (misses + 1))
+    raise http.client.IncompleteRead(b"")
 
 
 class Answer(tuple):

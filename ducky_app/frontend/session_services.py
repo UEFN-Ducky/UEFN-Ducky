@@ -23,7 +23,7 @@ def _mark_ready(ctx: dict[str, Any]) -> None:
     from frontend import app_versions
 
     app_versions.mark_ready(str(__version__))
-    # UEFN Ducky.app swaps under the same watchdog as the AppImage (updater_macos): without
+    # UEFN Ducky.app swaps under the same watchdog as the AppImage (Ducky-Backend): without
     # this a Mac update that started fine was still rolled back after HEALTHY_WITHIN_S.
     if sys.platform.startswith("linux") or sys.platform == "darwin":
         _confirm_appimage_swap_at_page_started(str(__version__))
@@ -41,13 +41,6 @@ def _confirm_appimage_swap_at_page_started(version: str) -> None:
     boot_report.on_stage(on_stage)
     if boot_report._page.get("started"):  # the page beat this step (backend-only start)
         app_versions.confirm_appimage_swap(version)
-
-
-def _update_swap(ctx: dict[str, Any]) -> None:
-    from frontend import update_swap
-
-    update_swap.start(api=ctx["api"], tk_root_holder=ctx["tk_root_holder"], window_holder=ctx["window_holder"])
-    update_swap.continue_chats((ctx["handover"] or {}).get("chats"))  # the chats the switch stopped
 
 
 def _usage_stats(ctx: dict[str, Any]) -> None:
@@ -90,7 +83,6 @@ def _heartbeat(ctx: dict[str, Any]) -> None:
 
 SERVICES: tuple[tuple[str, Callable[[dict[str, Any]], None]], ...] = (
     ("mark ready", _mark_ready),
-    ("auto-update", _update_swap),
     ("usage stats", _usage_stats),
     ("UEFN watch", _uefn_watch),
     ("uninstaller link", _uninstaller_link),

@@ -503,87 +503,10 @@ class PanelApiWindowMixin:
     def get_version(self) -> str:
         return _pa.__version__
 
-    def get_app_update_status(self) -> dict[str, Any]:
-        from frontend.version_check import get_app_update_status
-
-        return get_app_update_status()
-
-    def run_network_test(self) -> dict[str, Any]:
-        """Settings → App Info "Test network": DNS, IPv4, IPv6, proxy and HTTPS to the site, and
-        a secure connection to the storage host the update downloads come from."""
-        from frontend.net_access import diagnose
-        from frontend.version_check import update_base_url
-
-        base = update_base_url()
-        return diagnose(base + "/", download_url=base + "/api/v1/files/app-release/latest")
-
-    def get_app_patch_notes(self) -> dict[str, Any]:
-        from frontend.version_check import get_app_patch_notes
-
-        return get_app_patch_notes()
-
-    def get_auto_update_status(self) -> dict[str, Any]:
-        from frontend.update_swap import status
-
-        return status()
-
-    def report_update_ui(self, state: dict[str, Any] | None = None) -> None:
-        from frontend.update_swap import report_ui
-
-        report_ui(state)
-
-    def apply_auto_update_now(self) -> dict[str, Any]:
-        from frontend.update_swap import apply_now
-
-        return apply_now()
-
-    def check_auto_update_now(self) -> dict[str, Any]:
-        from frontend.update_swap import check_soon, status
-
-        check_soon()
-        return status()
-
-    def get_whats_new(self) -> dict[str, Any]:
-        from frontend.whats_new import get_whats_new
-
-        return get_whats_new()
-
-    def mark_whats_new_seen(self, version: str = "") -> dict[str, Any]:
-        from frontend.whats_new import mark_whats_new_seen
-
-        return mark_whats_new_seen(version)
-
     def get_install_info(self) -> dict[str, Any]:
         from frontend.install_info import get_install_info
 
         return get_install_info()
-
-    def apply_update(self) -> dict[str, Any]:
-        from frontend.updater import apply_update
-
-        return apply_update()
-
-    def get_update_progress(self) -> dict[str, Any]:
-        from frontend.updater import get_update_progress
-
-        return get_update_progress()
-
-    def cancel_update(self) -> dict[str, Any]:
-        from frontend.updater import cancel_update
-
-        return cancel_update()
-
-    def launch_uninstall(self) -> dict[str, Any]:
-        from frontend.updater import launch_uninstall
-
-        return launch_uninstall()
-
-    def open_download_page(self) -> None:
-        import webbrowser
-
-        from frontend.version_check import download_page_url
-
-        webbrowser.open(download_page_url())
 
     def native_menu_pick(self, token: str = "", command_id: int = -1) -> dict[str, Any]:
         """The Ducky-styled right-click menu over typed text answered: run WebView2's own

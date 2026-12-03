@@ -1,13 +1,13 @@
-//! The in-app update through the Setup installer (`frontend/updater.py`: `apply_update`,
-//! `get_update_progress`, `cancel_update`, `installer_url_allowed`, the installer cache,
-//! `_download`, `_verify_sha256`, `_launch_setup_until_handoff`). Installed Windows copies.
+//! The in-app update through the Setup installer (`apply_update`, `get_update_progress`,
+//! `cancel_update`, `installer_url_allowed`, the installer cache, the resumed download,
+//! the sha256 check, `_launch_setup_until_handoff`). Installed Windows copies; Linux and
+//! macOS go to [`super::unix`].
 //!
 //! Setup is downloaded (or a verified earlier download reused), checked against the feed's
 //! sha256, started silently, and this backend closes once the install is under way. A
 //! declined UAC prompt leaves the app running with the cached installer.
 //!
-//! ponytail: Linux and macOS updates are not here (the Python app runs them). The IDE
-//! bridges are not stopped first: Setup's /FORCECLOSEAPPLICATIONS closes them.
+//! ponytail: the IDE bridges are not stopped first: Setup's /FORCECLOSEAPPLICATIONS closes them.
 #![allow(clippy::disallowed_methods)] // the disk and process work runs in `spawn_blocking`
 
 use std::path::{Path, PathBuf};
@@ -46,7 +46,7 @@ fn progress() -> std::sync::MutexGuard<'static, Progress> {
     PROGRESS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn stage(name: &'static str) {
+pub(super) fn stage(name: &'static str) {
     let mut state = progress();
     state.stage = name;
     state.error = None;
@@ -68,7 +68,7 @@ fn cancelled() -> bool {
     CANCEL.load(Ordering::SeqCst)
 }
 
-fn result(ok: bool, error: Option<String>, name: &'static str) -> Value {
+pub(super) fn result(ok: bool, error: Option<String>, name: &'static str) -> Value {
     {
         let mut state = progress();
         state.stage = name;
@@ -93,7 +93,7 @@ pub fn installer_path(cache: &Path, version: &str) -> PathBuf {
     cache.join(format!("Setup-{}.exe", if safe.is_empty() { "latest" } else { &safe }))
 }
 
-fn sha256_of(path: &Path) -> std::io::Result<String> {
+pub(super) fn sha256_of(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let (mut file, mut digest, mut buf) = (std::fs::File::open(path)?, Sha256::new(), vec![0u8; 1024 * 1024]);
     loop {
@@ -104,7 +104,7 @@ fn sha256_of(path: &Path) -> std::io::Result<String> {
     }
 }
 
-fn mismatch(expected: &str, actual: &str) -> Option<String> {
+pub(super) fn mismatch(expected: &str, actual: &str) -> Option<String> {
     (actual != expected.trim().to_lowercase()).then(|| format!("SHA256 mismatch: expected {expected}, got {actual}"))
 }
 
@@ -305,7 +305,7 @@ fn download_error(fail: &Fail, page: &str) -> String {
 }
 
 /// `_download`: the installer, resumed after drops, on either storage host.
-async fn download(api: Option<&Api>, url: &str, page: &str) -> Result<Vec<u8>, String> {
+pub(super) async fn download(api: Option<&Api>, url: &str, page: &str) -> Result<Vec<u8>, String> {
     let on_chunk = |done: u64, total: u64| {
         let mut state = progress();
         (state.done, state.total) = (done, total);
@@ -327,21 +327,12 @@ async fn download(api: Option<&Api>, url: &str, page: &str) -> Result<Vec<u8>, S
     Err("Update download failed.".into())
 }
 
-/// Python's `apply_linux_update` up to its install step, from `linux_update_status`'s answer.
-// ponytail: no AppImage swap or deb/rpm install here yet; an available update points at the download page.
-fn linux_check(status: &Value) -> Value {
-    let text = |key: &str| status.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default();
-    if text("channel") == "dev" {
-        return result(false, Some("Dev builds cannot self-update — only production installs update from the Store.".into()), "check");
+/// Agent runs stop before an update replaces this program.
+pub(super) fn stop_agents() {
+    stage("stopping_agents");
+    for conv_id in RUNS.running() {
+        RUNS.cancel(&conv_id, false);
     }
-    if status["update_available"] != true {
-        let error = text("error");
-        return result(false, Some(if error.is_empty() { "No update available.".into() } else { error }), "check");
-    }
-    if text("install_kind") == "aur" {
-        return result(false, Some("Update with your AUR helper, e.g. yay -Syu uefn-ducky.".into()), "check");
-    }
-    result(false, Some(format!("This copy can't update itself — get the new version from {}.", text("download_url"))), "check")
 }
 
 /// `apply_update` for the given update `status` (`get_app_update_status`'s answer).
@@ -352,11 +343,8 @@ pub async fn apply(api: Option<&Api>, installer: Arc<dyn Installer>, status: &Va
         *state = Progress { stage: "check", done: 0, total: 0, error: None };
     }
     let text = |key: &str| status.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default();
-    if cfg!(target_os = "linux") && !cfg!(test) {
-        return linux_check(status);
-    }
     if !cfg!(windows) && !cfg!(test) {
-        return result(false, Some("This copy updates from its download page.".into()), "check");
+        return super::unix::apply(api, status, &places.download_page, installer, cfg!(target_os = "macos")).await;
     }
     let channel = text("channel");
     if channel == "dev" {
@@ -380,10 +368,7 @@ pub async fn apply(api: Option<&Api>, installer: Arc<dyn Installer>, status: &Va
         return result(false, Some("Update feed is missing installerSha256 — refusing to install.".into()), "check");
     }
 
-    stage("stopping_agents");
-    for conv_id in RUNS.running() {
-        RUNS.cancel(&conv_id, false);
-    }
+    stop_agents();
     if cancelled() {
         return result(false, Some(CANCELLED.into()), "stopping_agents");
     }

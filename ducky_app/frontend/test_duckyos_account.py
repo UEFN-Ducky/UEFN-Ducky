@@ -1296,7 +1296,7 @@ def test_the_catalog_gets_a_minute_and_a_test_bed_keeps_it(tmp_path, monkeypatch
 
 def test_store_zips_download_even_when_the_certificate_cant_be_verified(monkeypatch) -> None:
     from frontend import duckyos_account as acc
-    from frontend import update_network
+    from frontend import net_access
 
     seen: dict = {}
 
@@ -1304,7 +1304,7 @@ def test_store_zips_download_even_when_the_certificate_cant_be_verified(monkeypa
         seen.update(kwargs)
         out.write(b"zip")
 
-    monkeypatch.setattr(update_network, "download_resumable", fake)
+    monkeypatch.setattr(net_access, "download_resumable", fake)
     assert acc._fetch_store_zip_url("https://bucket.example/p.zip", 3) == b"zip"
     assert seen["content_checked"] is True  # store_zip_bytes checks the Store's sha256
 

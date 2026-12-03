@@ -776,7 +776,7 @@ def _run_panel(api_holder: dict[str, object]) -> None:
     from frontend.ui_web import window_bounds
 
     saved = window_bounds.get_bounds("main")
-    # Just switched from an older version (frontend/update_swap.py): open the way it was left.
+    # Just switched from an older version (Ducky-Backend's switch): open the way it was left.
     from frontend.app_versions import take_handover
 
     handover = take_handover()

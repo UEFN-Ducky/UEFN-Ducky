@@ -542,14 +542,7 @@ def maintain_appdata(app_root: Path | None = None, *, count_boot: bool = True) -
     removed_dirs = prune_empty_project_dirs(app_root)
     removed_dirs += prune_empty_leftover_dirs(app_root)
     removed_dirs += heal_plugin_runtime_homes(app_root)
-    # Successful in-app upgrades leave Setup-*.exe under %TEMP%/UEFN-Ducky until
-    # the relaunched panel starts — drop anything not newer than this build.
-    try:
-        from frontend.updater import sweep_installer_cache
-
-        removed_installers = sweep_installer_cache()
-    except Exception:
-        removed_installers = 0
+    removed_installers = 0  # the Setup-*.exe sweep went with the Python updater; Rust reports 0 too
     try:
         retired_tunnel = retire_cloudflare_tunnel(app_root)
     except Exception:

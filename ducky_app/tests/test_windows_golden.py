@@ -143,40 +143,6 @@ def test_settings_file_imports(monkeypatch: pytest.MonkeyPatch) -> None:
     assert {k: getattr(s, k) for k in g.FILE_SETTINGS} == g.FILE_SETTINGS
 
 
-def _feed() -> dict:
-    return json.loads((GOLDEN / "update_feed.json").read_text(encoding="utf-8"))
-
-
-def test_old_update_record_reads() -> None:
-    from frontend import app_stage, version_check
-
-    payload = version_check.unwrap_collect_payload({"payload": {"handled": True, "payload": _feed()}})
-    assert version_check._extract_remote_version(payload) == g.FEED["currentVersion"]
-    pack = app_stage.feed_update(payload, current=g.GOLDEN_VERSION)
-    assert pack is not None and pack["packUrl"] == g.FEED["update"]["packUrl"]
-
-
-def test_old_update_record_picks_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Today's record has no per-platform fields: an installed Windows copy still gets
-    the record's installer and its hash."""
-    from frontend import install_info, version_check
-
-    monkeypatch.setenv(version_check.UPDATE_BASE_URL_ENV, "https://uefnducky.org")
-    monkeypatch.setattr(version_check, "__version__", g.GOLDEN_VERSION)
-    monkeypatch.setattr(version_check, "fetch_remote_payload", lambda **_: (_feed(), None))
-    monkeypatch.setattr(version_check, "update_channel", lambda *, installed: "installed")
-    monkeypatch.setattr(version_check, "is_packaged_runtime", lambda: True)
-    monkeypatch.setattr(version_check, "_background_update_stuck", lambda: False)
-    monkeypatch.setattr(install_info, "get_install_info", lambda: {
-        "installed": True, "install_location": r"C:\GoldenPC\UEFN-Ducky", "install_scope": "user",
-    })
-    status = version_check._app_update_status()
-    assert status["feed_status"] == "update_available" and status["update_available"] is True
-    assert status["remote_version"] == g.FEED["currentVersion"]
-    assert status["installer_url"] == "https://uefnducky.org" + g.FEED["installerUrl"]
-    assert status["installer_sha256"] == g.FEED["installerSha256"]
-
-
 def test_golden_db_names_no_person() -> None:
     assert g.personal_hits(GOLDEN / "ducky.db") == []
 

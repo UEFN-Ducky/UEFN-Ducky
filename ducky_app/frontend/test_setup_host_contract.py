@@ -1,7 +1,9 @@
-"""Installer host / engine names must survive the panel process sweep."""
+"""Installer host / engine names must survive the panel process sweep, and the host takes
+the in-app update's argv (Ducky-Backend, api/update_setup.rs) silently."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,10 @@ from frontend.app_paths import (
     kill_process_ps_filter,
     process_name_matches,
 )
+
+ROOT = Path(__file__).resolve().parents[2]
+HOST = ROOT / "release" / "installer" / "host"
+SETUP_RS = ROOT / "native_launcher" / "crates" / "backend" / "src" / "api" / "update_setup.rs"
 
 
 def test_panel_exe_still_matches() -> None:
@@ -54,6 +60,43 @@ def test_setup_host_source_forwards_silent_flags() -> None:
     assert "CmdLineSwitch('/NOLAUNCH')" in iss
     assert "setup-progress.txt" in iss
     assert "UEFN-Ducky-Setup-" not in iss.split("OutputBaseFilename", 1)[1][:80]
+
+
+def test_host_treats_updater_argv_as_silent_and_forwards_it() -> None:
+    """HostArgs.IsSilent keys on /VERYSILENT; Run() passes the args through untouched."""
+    host_args = (HOST / "HostArgs.cs").read_text(encoding="utf-8")
+    program = (HOST / "Program.cs").read_text(encoding="utf-8")
+    engine = (HOST / "Engine.cs").read_text(encoding="utf-8")
+    assert '"/VERYSILENT"' in host_args and '"/SILENT"' in host_args
+    assert "OrdinalIgnoreCase" in host_args
+    # Silent branch is taken before any window, WebView2 or message box.
+    main = program.split("static int Main", 1)[1].split("static int Silent", 1)[0]
+    assert main.index("HostArgs.IsSilent(args)") < main.index("AssemblyResolve")
+    silent = program.split("static int Silent", 1)[1].split("static int Go", 1)[0]
+    assert "MessageBox" not in silent and "Engine.Run(args)" in silent
+    run = engine.split("public static int Run(", 1)[1].split("public static Process Start(", 1)[0]
+    assert "Wait(Start(path, args), path)" in run
+    assert "Arguments = HostArgs.Join(args)" in engine
+    assert '"/VERYSILENT"' in SETUP_RS.read_text(encoding="utf-8")
+
+
+def test_same_appid_everywhere() -> None:
+    from frontend.install_info import INNO_APP_ID, UNINSTALL_KEY
+
+    iss = (ROOT / "release" / "installer" / "UEFN-Ducky.iss").read_text(encoding="utf-8")
+    engine = (HOST / "Engine.cs").read_text(encoding="utf-8")
+    guid = re.search(r'#define MyAppId "([0-9A-F-]+)"', iss).group(1)
+    assert INNO_APP_ID == "{" + guid + "}"
+    assert UNINSTALL_KEY.split("\\")[-1] == "{" + guid + "}_is1"
+    assert "{" + guid + "}_is1" in engine
+    assert guid == "EAD694ED-E221-40B0-909B-AFFD7F683C9E"  # never changes
+
+
+def test_handoff_event_name_matches_host() -> None:
+    engine = (HOST / "Engine.cs").read_text(encoding="utf-8")
+    m = re.search(r'HandoffEventName\(int hostPid\) => @"([^"]+)" \+ hostPid', engine)
+    assert m, "host must name the event as the update expects"
+    assert f'format!("{m.group(1)}{{pid}}")'.replace("\\", "\\\\") in SETUP_RS.read_text(encoding="utf-8")
 
 
 def _dotnet() -> str | None:

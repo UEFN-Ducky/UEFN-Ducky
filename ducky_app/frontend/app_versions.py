@@ -456,7 +456,7 @@ def mark_ready(version: str) -> None:
     clear_starts(version)
 
 
-# --- Linux AppImage self-update (frontend.updater) ------------------------------------
+# --- Linux AppImage self-update (Ducky-Backend) ---------------------------------------
 APPIMAGE_SWAP_FILE = "appimage_swap.json"
 
 

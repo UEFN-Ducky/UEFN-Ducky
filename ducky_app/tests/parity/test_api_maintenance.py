@@ -67,10 +67,8 @@ def data(rust_store, python, tmp_path, monkeypatch):
     """``data.base`` is the data folder both backends use; ``data.reset()`` empties it (but
     for ducky.db) and fills it again; ``data.both(method, *args)`` asks both backends."""
     from backend.store.importers.boot import ensure_all_stores
-    from frontend import appdata_maintenance, updater
+    from frontend import appdata_maintenance
 
-    # That sweep also stops the programs of an older install: never from a test.
-    monkeypatch.setattr(updater, "sweep_installer_cache", lambda **_kw: 0)
     ensure_all_stores()  # a new install has nothing to import: later files are no old stores
 
     class Data:

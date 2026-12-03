@@ -7,6 +7,9 @@
 //!
 //! `Ducky-Backend --browser-relock <pid>`: once that process and its browser have exited,
 //! lock the saved browser logins again (`api::account::vault::start_watcher` starts it).
+//!
+//! `Ducky-Backend --update-probe <out.json>`: the update check (and on CI a Restart) the
+//! Mac install check drives.
 
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
@@ -60,7 +63,17 @@ fn main() -> ExitCode {
         let code = backend::api::account::vault::relock_after(pid, std::time::Duration::from_secs(120));
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
+    if args.first().is_some_and(|a| a == "--update-probe") {
+        return update_probe(args.get(1).map_or("update-probe.json", String::as_str));
+    }
     serve()
+}
+
+/// `Ducky-Backend --update-probe <out.json>`: the update row's state, and with
+/// DUCKY_UPDATE_APPLY=1 on a CI runner a Restart (`backend::api::update::cli_probe`).
+#[tokio::main]
+async fn update_probe(output: &str) -> ExitCode {
+    ExitCode::from(backend::api::update::cli_probe(std::path::Path::new(output)).await)
 }
 
 /// `Ducky-Backend mcp`: the MCP server on stdin/stdout, for an IDE's agent.

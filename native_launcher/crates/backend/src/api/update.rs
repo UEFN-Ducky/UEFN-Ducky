@@ -21,6 +21,8 @@ pub mod stage;
 pub mod swap;
 #[path = "update_switch.rs"]
 pub mod switch;
+#[path = "update_unix.rs"]
+pub mod unix;
 #[path = "update_versions.rs"]
 pub mod versions;
 
@@ -155,7 +157,8 @@ pub async fn get_update_progress(_api: Arc<Api>, _args: Fields) -> Result<Value,
 /// `apply_update`: download (or reuse) Setup, check it, start it silently, and close once
 /// the install is under way.
 pub async fn apply_update(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
-    let status = update_status(&api, &Value::Null).await;
+    // A Mac's app updates as Linux's AppImage does: from the feed's `app` asset.
+    let status = if cfg!(target_os = "macos") { linux_status(&api, "app", None).await } else { update_status(&api, &Value::Null).await };
     let places = setup::places(&api).await;
     Ok(setup::apply(Some(&api), Arc::new(setup::Real), &status, &places).await)
 }
@@ -563,6 +566,52 @@ pub async fn check(api: &Api) -> Option<Fields> {
     let update = feed_update(&payload, app_version()).cloned();
     set("idle", update.as_ref().map(|update| stripped(update.get("version"))), String::new());
     update
+}
+
+/// The update probe's report keys (macos-install-check's update and rollback jobs read them).
+const PROBE_KEYS: [&str; 6] = ["local_version", "remote_version", "update_available", "feed_status", "error", "last_failure"];
+const UPDATE_APPLY_ENV: &str = "DUCKY_UPDATE_APPLY";
+
+/// The probe's apply: the app is not closed, so the report is still written.
+struct StayOpen;
+
+impl setup::Installer for StayOpen {
+    fn launch(&self, _exe: &std::path::Path, _args: &[String], _machine: bool) -> (i32, bool) {
+        (1, false)
+    }
+
+    fn exit_soon(&self) {}
+}
+
+/// `Ducky-Backend --update-probe <out.json>`: what the update row reads (this copy's version,
+/// the feed's, last_failure). With DUCKY_UPDATE_APPLY=1 on a CI runner it also presses
+/// Restart (download, verify, swap, watchdog). DUCKY_UPDATE_BASE_URL points it at a test feed.
+/// The exit code: 1 when the apply failed.
+pub async fn cli_probe(output: &std::path::Path) -> u8 {
+    let api = Api::new(Arc::new(crate::store::http::Repos::new(crate::app_data_dir())), std::collections::HashMap::new());
+    let status = linux_status(&api, "app", None).await;
+    let mut report: Fields = PROBE_KEYS.iter().map(|key| (key.to_string(), status[*key].clone())).collect();
+    if std::env::var(UPDATE_APPLY_ENV).as_deref() == Ok("1") {
+        let ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") && std::env::var("DUCKY_SANDBOX").as_deref() == Ok("1");
+        let applied = match ci {
+            true => unix::apply(Some(&api), &status, &download_page(&api).await, Arc::new(StayOpen), cfg!(target_os = "macos")).await,
+            false => json!({"ok": false, "error": format!("{UPDATE_APPLY_ENV} works only on a CI runner (GITHUB_ACTIONS, DUCKY_SANDBOX=1)")}),
+        };
+        report.insert("apply".into(), applied);
+    }
+    #[allow(clippy::disallowed_methods)] // a CLI run, nothing else on this runtime
+    let written = std::fs::write(output, serde_json::to_string_pretty(&report).unwrap_or_default());
+    if let Err(error) = written {
+        eprintln!("update-probe: {}: {error}", output.display());
+        return 1;
+    }
+    let word = |key: &str| report[key].as_str().map_or_else(|| "None".to_string(), str::to_string);
+    let applied = report.get("apply").map(|apply| match apply["ok"] == true {
+        true => ", apply ok".to_string(),
+        false => format!(", apply FAILED: {}", apply["error"].as_str().unwrap_or("None")),
+    });
+    println!("update-probe: {} -> {}{}", word("local_version"), word("remote_version"), applied.as_deref().unwrap_or(""));
+    u8::from(report.get("apply").is_some_and(|apply| apply["ok"] != true))
 }
 
 /// The parity tests' way in (`/__rs/update/<what>`): a check now, and the status of a

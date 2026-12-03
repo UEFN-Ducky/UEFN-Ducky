@@ -2425,7 +2425,7 @@ def _fetch_store_zip_url(url: str, size: int, *, timeout: float = 120.0) -> byte
     """
     from urllib.parse import urlparse
 
-    from frontend.update_network import download_resumable
+    from frontend.net_access import download_resumable
 
     if urlparse(url).scheme not in ("https", "http"):
         raise DuckyOSAccountError("Store download link is not a web address", code="store_bad_url")

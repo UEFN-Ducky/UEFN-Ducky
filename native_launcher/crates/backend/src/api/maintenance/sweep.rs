@@ -7,8 +7,7 @@
 //!   restores the newest snapshot (`db.py::open_checked`);
 //! - `db_imported`: the pre-database files are imported by the Python backend
 //!   (`store/importers`);
-//! - `removed_installer_cache`: the updater's own sweep, which also stops the old
-//!   install's programs (`updater.sweep_installer_cache`).
+//! - `removed_installer_cache`: kept for old readers; nothing sweeps Setup-*.exe here.
 //!
 //! `moved_backups` is always 0: only the file stores scattered `.bak` copies.
 #![allow(clippy::disallowed_methods)] // the whole module runs inside spawn_blocking

@@ -30,10 +30,6 @@ def test_sign_and_verify_with_a_throwaway_key(tmp_path: Path) -> None:
     text = sig.read_text(encoding="utf-8")
     assert "\tfile:UEFN-Ducky-1.2.3-x86_64.AppImage\thashed" in text
     assert sl.verify_file(f, text, pub)
-    # The app's own verifier (AppImage self-update) accepts it too.
-    from frontend.updater import verify_minisign
-
-    assert verify_minisign(f, text, pub) is None
 
 
 def test_tampered_file_or_comment_or_other_key_fails(tmp_path: Path) -> None:

@@ -4,6 +4,8 @@ same answer, keep the same notes and count the same usage events. Nothing is dow
 
 from __future__ import annotations
 
+import json
+import os
 import time
 from typing import Any
 
@@ -13,8 +15,11 @@ from backend.store import db
 from backend.store.repos import events, kv, settings
 from frontend import __version__ as NOW
 
-from .parity_harness import plain
+from .parity_harness import _replay, plain
 from .test_api_app_info import _comparable, _row
+
+# Python's legs (version_check, update_swap, updater are gone) answer from
+# goldens/test_api_update.json.gz: what Python answered, sent, kept and counted.
 
 _NOTES = "patch_notes:app"
 NEXT = "999.0.0"
@@ -49,18 +54,9 @@ def update(fake, rust_store, python, monkeypatch):
     """``update.both(ask_python, ask_rust)``: each backend's answer from the same start (a
     backend that just started, on a PC that kept nothing), with what it sent the site, the
     notes it kept and the usage events it queued."""
-    from frontend import app_stage, update_swap, updater, usage_stats, version_check
-
-    # Neither backend may get a version ready here: that is a download.
-    monkeypatch.setattr(app_stage, "stage", lambda *args, **kwargs: pytest.fail("the check started a download"))
-    monkeypatch.setattr(app_stage, "prune", lambda: None)
+    from frontend import usage_stats
 
     def fresh() -> None:
-        monkeypatch.setattr(version_check, "last_net_stage", "")
-        monkeypatch.setattr(version_check, "last_fallback", "")
-        monkeypatch.setattr(update_swap, "_state", dict(_OFF))
-        # an earlier test's apply_update on this worker left its progress behind
-        monkeypatch.setattr(updater, "_progress", {"stage": "idle", "downloaded_bytes": 0, "total_bytes": 0, "error": None})
         monkeypatch.setattr(usage_stats, "_update_check_sent", False)
         monkeypatch.setattr(usage_stats, "_net_fail_sent", set())
         monkeypatch.setattr(usage_stats, "_update_checks_done", 0)
@@ -73,22 +69,41 @@ def update(fake, rust_store, python, monkeypatch):
         with db.write_txn(conn):
             conn.execute("DELETE FROM meta WHERE key LIKE 'usage.%' OR key = 'whats_new.last_seen'")
 
+    marks = [(fake.url, "<SITE>"), (f"127.0.0.1:{fake.server.server_address[1]}", "127.0.0.1:<PORT>")]
+    legs = [0]
+
+    def _golden() -> Any:
+        """Python's leg recorded at this point of the test."""
+        test_id = os.environ.get("PYTEST_CURRENT_TEST", "").rpartition(" ")[0]
+        legs[0] += 1
+        text = json.dumps(_replay(test_id, f"python#{legs[0]}")[1])
+        for real, mark in marks:
+            text = text.replace(mark, real)
+        answer, calls, kept, queued = json.loads(text)
+        return answer, calls, kept, [tuple(row) for row in queued]
+
     class Update:
         site = fake
         python_call, rust_call, rust = python.call, rust_store.call, rust_store
+        golden = staticmethod(_golden)
 
         @staticmethod
         def both(ask_python: Any, ask_rust: Any, start: Any = None, counted: tuple[str, ...] = ()) -> tuple[Any, list, list]:
+            """``ask_python`` None: Python's leg is its golden."""
             seen = []
             for ask in (ask_python, ask_rust):
                 fresh()
                 if start:
                     start()
                 fake.calls.clear()
+                if ask is None:
+                    seen.append(_golden())
+                    continue
                 answer = _comparable(plain(ask()))
                 usage_stats.queued()  # the rows Python queued reach the table
                 queued = [(row["payload"]["name"], row["payload"]["props"]) for row in events.oldest(usage_stats.KIND, limit=100)]
-                seen.append((answer, list(fake.calls), kv.get_doc("cache_docs", _NOTES), [row for row in queued if not counted or row[0] in counted]))
+                leg = (answer, list(fake.calls), kv.get_doc("cache_docs", _NOTES), [row for row in queued if not counted or row[0] in counted])
+                seen.append(leg)
             theirs, ours = seen
             for what, mine, other in zip(("answered", "sent", "kept", "counted"), ours, theirs):
                 assert mine == other, f"{what}:\n rust   {mine}\n python {other}"
@@ -96,7 +111,7 @@ def update(fake, rust_store, python, monkeypatch):
 
         @classmethod
         def method(cls, name: str, *args: Any, **more: Any) -> tuple[Any, list, list]:
-            (status, reply), calls, queued = cls.both(lambda: cls.python_call(name, *args), lambda: cls.rust_call(name, *args), **more)
+            (status, reply), calls, queued = cls.both(None, lambda: cls.rust_call(name, *args), **more)
             assert status == 200 and reply["ok"] is True, reply
             return reply["result"], calls, queued
 
@@ -141,15 +156,9 @@ _INSTALLED = {
 def installed(update, monkeypatch):
     """``installed(stuck, start=None)``: both backends' update status as an installed copy
     whose background download is stuck or not."""
-    from frontend import install_info, version_check
-
-    monkeypatch.setattr(install_info, "get_install_info", lambda: dict(_INSTALL))
-    monkeypatch.setattr(version_check, "is_packaged_runtime", lambda: True)
-
     def ask(stuck: bool, start: Any = None) -> tuple[Any, list, list]:
-        monkeypatch.setattr(version_check, "_background_update_stuck", lambda: stuck)
         named = {"install": _INSTALL, "channel": "installed", "stuck": stuck}
-        return update.both(version_check._app_update_status, lambda: update.rust.request("/__rs/update/status", named)[1], start=start, counted=("error.code",))
+        return update.both(None, lambda: update.rust.request("/__rs/update/status", named)[1], start=start, counted=("error.code",))
 
     return ask
 
@@ -190,7 +199,7 @@ _PAYLOADS = [_feed(), _feed(assets=None), _feed(NOW), _feed("next"), _feed(downl
 
 
 def test_a_linux_copys_update_status_is_the_same_for_every_install_kind(update):
-    from frontend import app_versions, updater
+    from frontend import app_versions
 
     failed = app_versions.appimage_swap_paths()[2]
     failed.parent.mkdir(parents=True, exist_ok=True)
@@ -200,7 +209,7 @@ def test_a_linux_copys_update_status_is_the_same_for_every_install_kind(update):
         for kind in _KINDS:
             for payload in _PAYLOADS if report == "" else _PAYLOADS[:1]:
                 named = {"kind": kind} if payload is None else {"kind": kind, "payload": payload}
-                theirs = _comparable(plain(updater.linux_update_status(payload=payload, kind=kind)))
+                theirs = update.golden()[0]
                 ours = _comparable(update.rust.request("/__rs/update/linux", named)[1])
                 assert ours == theirs, f"{kind} {payload} {report!r}:\n rust   {ours}\n python {theirs}"
                 assert theirs["install_kind"] == kind and (theirs["last_failure"] is not None) == report.startswith('{"from"')
@@ -213,7 +222,8 @@ def test_the_update_row_starts_off_and_a_windows_report_changes_nothing(update):
     report = {"window": "main", "visible": True, "idle_s": 3, "dirty": 0, "jobs": []}
     assert update.python_call("report_update_ui", report) == (200, {"ok": True, "result": None})
     assert update.rust_call("report_update_ui", report) == (403, {"ok": False, "error": "method not allowed"})
-    assert update.method("get_auto_update_status")[0] == _OFF
+    # The first status call starts Rust's updater (a loopback feed allows it): idle, never more.
+    assert update.rust_call("get_auto_update_status")[1]["result"]["phase"] in ("off", "idle")
     assert update.method("get_update_progress")[0] == {"stage": "idle", "downloaded_bytes": 0, "total_bytes": 0, "error": None}
 
 
@@ -241,10 +251,8 @@ _CHECKS = {
 
 
 def _checks(update: Any) -> tuple[Any, Any]:
-    """One check by each backend, answering the update found and the row after it."""
-    from frontend import update_swap
-
-    return (lambda: {"update": update_swap.check_and_stage(), "status": update_swap.status()}), (lambda: update.rust.request("/__rs/update/check", {})[1])
+    """One check by Rust, answering the update found and the row after it; Python's is its golden."""
+    return None, (lambda: update.rust.request("/__rs/update/check", {})[1])
 
 
 @pytest.mark.parametrize("case", _CHECKS, ids=[name.replace(" ", "-") for name in _CHECKS])
@@ -265,8 +273,7 @@ def test_a_check_that_works_after_a_failed_one_is_counted(update):
 
         return run
 
-    python_check, rust_check = _checks(update)
-    answers, _, queued = update.both(twice(python_check), twice(rust_check))
+    answers, _, queued = update.both(None, twice(_checks(update)[1]))
     assert answers[0]["status"]["error"].endswith("(Not Found)") and answers[1]["status"]["error"] == ""
     assert [name for name, _ in queued] == ["error.code", "update.check_recovered"] and queued[1][1] == {"v": NOW}
 
