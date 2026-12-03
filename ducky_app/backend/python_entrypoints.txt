@@ -1,0 +1,63 @@
+# Python entry points for test_python_reachable.py: one module per line, '#' starts a comment.
+# Top section: modules started without a Python import (PyInstaller hidden imports in
+# build/unified.spec, the plugin host's coding-agent helpers, the native window panes).
+frontend
+frontend.launcher
+frontend.ide_apply
+frontend.ui_web
+frontend.ui_web.panel_api
+frontend.appearance_builtin_profiles
+frontend.ui_web.agent_modes
+frontend.ui_web.webview_app
+frontend.ui_web.win_frameless
+frontend.ui_web.recent_projects
+frontend.ui_web.context_tokens
+frontend.ui_web.project_deploy
+frontend.ui_web.shutdown
+frontend.ui_web.terminal
+frontend.ui_web.terminal.manager
+frontend.ui_web.terminal.session
+frontend.ui_web.terminal.bridge
+frontend.chat_store
+frontend.tray_icon
+frontend.frozen_process
+frontend.native_host.gtk_panes
+frontend.native_host.cocoa_panes
+backend.search.embedder
+backend.search.query
+backend.search.indexer
+backend.store
+backend.store.db
+backend.agent.prompt
+backend.agent.runner
+backend.agent.hard_rules
+backend.agent.coding_agents.cli_shared
+backend.agent.coding_agents.cli_pty
+backend.agent.coding_agents.proc_exec
+backend.agent.coding_agents.mcp_inject
+backend.agent.coding_agents.settings_helpers
+
+# keep: loaded some other way (also walked as entry points)
+launch_listener  # UEFN: Tools > Execute Python Script runs it by path
+frontend.init_unreal  # shipped as data (unified.spec), copied into the island's Content/Python
+frontend.__main__  # UEFN-Ducky.exe --plugin-host / --backend (Rust sidecar.rs)
+
+# pending-delete: no entry point imports these (re-checked at 9fc214ab)
+backend.agent.no_gates  # docstring only
+backend.store.migrate_export  # Rust panel_rest/move_pc.rs serves move_to_linux
+backend.store.repos.local_chats  # Rust api/chats.rs serves list/adopt/delete_local_chats
+backend.tools.apps  # empty file
+backend.uefn_plugins.appearance_vars  # old-path alias; no plugin repo imports it
+backend.uefn_plugins.chat_view  # old-path alias; no plugin repo imports it
+backend.uefn_plugins.json_merge
+backend.uefn_plugins.one_module  # old-path alias; no plugin repo imports it
+backend.uefn_plugins.plugin_app_events  # old-path alias; no plugin repo imports it
+backend.uefn_plugins.reference_sources
+backend.uefn_plugins.release_platforms  # old-path alias; no plugin repo imports it
+frontend.native_host.inventory
+frontend.native_host.protocol
+frontend.remote_tunnel
+frontend.shared_mcp_adapter  # Rust mcp/passthrough.rs replaced it
+frontend.soak_budget
+frontend.store_cli
+impacted_tests  # dev tool, no CI or script runs it
