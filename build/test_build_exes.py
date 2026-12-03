@@ -675,3 +675,17 @@ def test_portaudio_hook_finds_the_bundled_library(tmp_path: Path, monkeypatch) -
         assert ctypes.util.find_library("portaudio") == str(tmp_path / "libportaudio.so.2")
     finally:
         ctypes.util.find_library = real
+
+
+def test_spec_hidden_imports_name_modules_that_exist() -> None:
+    root = Path(__file__).resolve().parent.parent
+    spec_text = (root / "build" / "unified.spec").read_text(encoding="utf-8")
+    assert be.missing_hidden_imports(spec_text, root / "ducky_app") == []
+
+
+def test_a_deleted_hidden_import_fails_the_check(tmp_path: Path) -> None:
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / "__init__.py").write_text("")
+    (tmp_path / "frontend" / "launcher.py").write_text("")
+    spec_text = '["frontend", "frontend.launcher", "frontend.updater", "numpy"]'
+    assert be.missing_hidden_imports(spec_text, tmp_path) == ["frontend.updater"]

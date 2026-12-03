@@ -92,6 +92,24 @@ def _validate_listener_source(listener_root: Path) -> None:
             raise SystemExit(1)
 
 
+# Quoted first-party module names in unified.spec ("frontend.x", "backend.y.z").
+_SPEC_APP_MODULE = re.compile(r"""["']((?:frontend|backend)(?:\.\w+)*)["']""")
+
+
+def missing_hidden_imports(spec_text: str, app_root: Path) -> list[str]:
+    """App modules the spec names that have no .py or package under ``app_root``.
+
+    PyInstaller only warns on a missing hidden import, so a deleted module would
+    ship silently and fail at runtime instead of at build time.
+    """
+    missing = []
+    for name in dict.fromkeys(_SPEC_APP_MODULE.findall(spec_text)):
+        base = app_root.joinpath(*name.split("."))
+        if not (base.with_suffix(".py").is_file() or (base / "__init__.py").is_file()):
+            missing.append(name)
+    return missing
+
+
 def node_modules_current(web_dir: Path) -> bool:
     """npm's own record of the installed tree (node_modules/.package-lock.json) is at least as
     new as package-lock.json: an install would change nothing. The release's fresh worktree
@@ -889,6 +907,11 @@ def main() -> int:
     init_py = root / "ducky_app" / "frontend" / "__init__.py"
     if not init_py.is_file():
         print(f"Missing {init_py}", file=sys.stderr)
+        return 1
+
+    stale = missing_hidden_imports(spec.read_text(encoding="utf-8"), root / "ducky_app")
+    if stale:
+        print(f"ERROR: {spec.name} names modules that do not exist: {', '.join(stale)}", file=sys.stderr)
         return 1
 
     _validate_listener_source(root / "ducky_app" / "uefn_listener")  # spec bundles plaintext uefn_listener/ → bundle/uefn_listener
