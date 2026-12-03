@@ -87,7 +87,7 @@ CASES: list[tuple[str, tuple, Callable[[Any], str] | None, tuple[str, ...]]] = [
     ("launch_uninstall", (), _only_portable, ()),
     # UEFN, its listener, the IDE
     ("launch_uefn_project", (), lambda _host: _uefn_off_windows(_host), ()),
-    ("close_uefn", (), _not_while_uefn_runs, ()),
+    ("close_uefn", (), lambda rust: _uefn_off_windows(rust) or _not_while_uefn_runs(rust), ()),
     ("restart_uefn_project", (), lambda host: _uefn_off_windows(host) or _not_while_uefn_runs(host), ()),
     ("get_listener_status", (), None, ()),
     ("restart_listener", (), _not_while_uefn_runs, ()),

@@ -92,7 +92,13 @@ def _unmark_media(match: re.Match) -> str:
         path = re.sub(r"(<(?:BASE|REPO)[^>]*>)(.*)", lambda m: m[1] + m[2].replace("\\", "/"), path)
     for form, mark in _paths(raw=True):
         path = path.replace(mark, form)
-    return match[1] + base64.urlsafe_b64encode(path.encode()).decode().rstrip("=")
+    head = match[1]
+    if sys.platform != "win32":
+        # the link's sig is an HMAC of the path: re-sign the path this OS spells
+        from backend.automations import files
+
+        head = f"/workflow-media/{files._sign(path)}/"
+    return head + base64.urlsafe_b64encode(path.encode()).decode().rstrip("=")
 
 
 def _record(test_id: str, key: str, answer: Answer) -> None:

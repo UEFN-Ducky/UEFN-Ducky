@@ -223,7 +223,8 @@ def test_turn_matches(rust, monkeypatch, tmp_path, name, doc, model, mode, scrip
         for key in ("prompt", "system_prompt", "cwd", "conv_id", "model", "extra_args", "cli_path", "session_id", "run_id", "image_paths", "timeout_s"):
             assert mine[key] == seen[key], key
         assert mine["mode"] == seen.get("mode")
-        assert {k: mine["env"].get(k) for k in seen["env"]} == seen["env"]
+        # PATH is the host's: Python adds the OS's login PATH (macOS), Rust passes its own
+        assert {k: mine["env"].get(k) for k in seen["env"] if k != "PATH"} == {k: v for k, v in seen["env"].items() if k != "PATH"}
     if name == "resumed":
         assert seen["session_id"] == "s0" and conv.upstream_session_id == "claude_code:s1" and answer["ok"] is True
     if name == "history_plan":

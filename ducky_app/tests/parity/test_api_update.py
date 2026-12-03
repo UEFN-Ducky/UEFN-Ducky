@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import sys
 import time
 from typing import Any
@@ -80,6 +81,9 @@ def update(fake, rust_store, python, monkeypatch):
         text = json.dumps(_replay(test_id, f"python#{legs[0]}")[1])
         for real, mark in marks:
             text = text.replace(mark, real)
+        if platform.machine().lower() in ("arm64", "aarch64"):
+            # recorded on an x64 PC: the asset picked is the host's own arch
+            text = text.replace("x64", "arm64")
         answer, calls, kept, queued = json.loads(text)
         return answer, calls, kept, [tuple(row) for row in queued]
 
