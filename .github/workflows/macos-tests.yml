@@ -31,7 +31,7 @@ jobs:
           - { runner: macos-26, arch: arm64 }
           - { runner: macos-15-intel, arch: x64 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90  # a cold Ducky-Backend build on macos-15-intel takes ~30 min
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
@@ -59,7 +59,7 @@ jobs:
       # ducky.db's schema upgrades run in Ducky-Backend (`migrate`): the store tests need it.
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: native_launcher }
+        with: { workspaces: native_launcher, cache-on-failure: true }
       # db.migrate reads DUCKY_BACKEND_EXE; a failed build stops the job here, before pytest.
       - name: Build Ducky-Backend for the Python tests
         env:

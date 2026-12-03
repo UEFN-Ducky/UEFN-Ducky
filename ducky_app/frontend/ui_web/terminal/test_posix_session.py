@@ -43,8 +43,9 @@ def test_printf_hi_and_exit_codes(bash):
 
 def test_resize_reaches_the_pty(bash):
     bash.resize(100, 40)
-    out = bash.run_command("stty size", timeout_s=20)
-    assert out["output_tail"] == "40 100", out
+    seen: list = []
+    # a slow macOS x64 runner read the old size once right after the resize (CI, Dec 3 2026)
+    assert _wait(lambda: seen.append(bash.run_command("stty size", timeout_s=20)) or seen[-1]["output_tail"] == "40 100"), seen
 
 
 def test_a_timed_out_sleep_is_stopped(bash):
