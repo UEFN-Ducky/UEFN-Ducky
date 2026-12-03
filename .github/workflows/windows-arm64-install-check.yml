@@ -44,14 +44,24 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # The Store release feed the app's updater reads (same as macos-install-check.yml):
+      # one row per (os, arch, package). The site page no longer links the arm64 Setup.
       - name: Download the live x64 and arm64 Setups
         shell: pwsh
         run: |
-          $page = (Invoke-WebRequest "$env:SITE/" -UseBasicParsing).Content
-          $m = [regex]::Match($page, 'data-uds-win-pkg="arm64"\s*>\s*<a href="([^"]+)"')
-          if (-not $m.Success) { throw "the download page lists no Windows on Arm Setup" }
-          Invoke-WebRequest "$env:SITE/api/v1/files/app-release/latest" -OutFile x64.exe -UseBasicParsing
-          Invoke-WebRequest ($env:SITE + $m.Groups[1].Value) -OutFile arm64.exe -UseBasicParsing
+          # The Store answers 403 without the app's Origin + User-Agent.
+          $h = @{ Origin = $env:SITE; 'User-Agent' = 'UEFN-Ducky/install-check' }
+          $doc = Invoke-RestMethod "$env:SITE/api/v1/plugins/uefn-ducky-store/collect/app-version" -Method Post -Body '{}' -ContentType 'application/json' -Headers $h
+          $feed = if ($doc.payload) { $doc.payload } else { $doc }
+          "feed version $($feed.currentVersion)"
+          foreach ($arch in 'x64', 'arm64') {
+            $row = $feed.assets | Where-Object { $_.os -eq 'windows' -and $_.arch -eq $arch -and $_.package -eq 'setup' } | Select-Object -First 1
+            if (-not $row) { throw "the release feed lists no Windows $arch Setup" }
+            $url = if ($row.url -like 'https://*') { $row.url } else { $env:SITE + $row.url }
+            Invoke-WebRequest $url -OutFile "$arch.exe" -Headers @{ 'User-Agent' = $h['User-Agent'] } -UseBasicParsing
+            $got = (Get-FileHash "$arch.exe" -Algorithm SHA256).Hash.ToLower()
+            if ($got -ne "$($row.sha256)".ToLower()) { throw "$arch Setup sha256 $got != $($row.sha256)" }
+          }
           Get-Item x64.exe, arm64.exe | Format-Table Name, Length
 
       - name: x64 installs (arm64 runner - the arm64 Setup upgrades it in place)
