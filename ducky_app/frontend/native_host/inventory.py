@@ -70,7 +70,6 @@ def scan_js_api(panel_api: Path = PANEL_API) -> dict[str, str]:
 # A new public method on PanelApi or a mixin fails test_inventory until it is listed here.
 _JS_API: dict[str, str] = {
     "PanelApi": """
-        inspect_project_folder
         answer_late_question get_listener_status get_restore_tabs notify_activity report_open_tabs
         report_ui_perf restart_listener set_visible_chats set_visible_terminals ui_rpc_ack
         ui_rpc_active ui_rpc_claim ui_rpc_pending_questions ui_rpc_respond
@@ -79,27 +78,26 @@ _JS_API: dict[str, str] = {
         consume_dropped_file_paths
         appdata_children appdata_clear appdata_clear_caches
         appdata_delete appdata_delete_project appdata_open appdata_overview appdata_projects
-        appdata_sweep apply_auto_update_now apply_update begin_native_window_move
+        appdata_sweep begin_native_window_move
         begin_native_window_resize bind_tk_root bind_window browser_clear_browsing_data
         browser_pane_close browser_pane_command browser_pane_hide_all browser_pane_list
         browser_pane_navigate browser_pane_open browser_pane_set_bounds browser_pane_snapshot
-        browser_pane_state browser_runtime_info browser_site_security cache_font cancel_update
-        capture_list_shield check_auto_update_now claim_tab
+        browser_pane_state browser_runtime_info browser_site_security cache_font
+        capture_list_shield claim_tab
         close_uefn crash_report_delete crash_report_send
         crash_reports direct_rtc_answer direct_rtc_connect
-        exit_all focus_tab get_app_patch_notes
-        get_app_update_status get_auto_update_status get_editor_workspace
-        get_install_info get_sidebar_only_saved_bounds get_tab_owner get_update_progress
-        get_version get_whats_new get_window_bounds get_workspace_dock hide_window
-        is_window_maximized launch_uefn launch_uefn_project launch_uninstall
-        list_window_views mark_whats_new_seen minimize_window
+        exit_all focus_tab get_editor_workspace
+        get_install_info get_sidebar_only_saved_bounds get_tab_owner
+        get_version get_window_bounds get_workspace_dock hide_window
+        is_window_maximized launch_uefn launch_uefn_project
+        list_window_views minimize_window
         native_capture_start native_capture_stop native_menu_pick
-        open_appdata open_devtools open_download_page open_external_url
+        open_appdata open_devtools open_external_url
         open_path_in_explorer
         open_project_path_in_explorer pick_project_path remote_deny_methods
         report_editor_state report_plugin_panel report_ui_crash
-        report_ui_error report_update_ui restart_uefn_project
-        rtc_event rtc_reply rtc_signal run_network_test save_editor_workspace
+        report_ui_error restart_uefn_project
+        rtc_event rtc_reply rtc_signal save_editor_workspace
         save_workspace_dock search_query search_rebuild search_status
         set_sidebar_only_layout set_window_bounds snip_screen
         terminal_approve_command terminal_busy terminal_busy_many
@@ -137,7 +135,7 @@ _JS_API: dict[str, str] = {
         plugin_scope_save_unsent plugin_scope_set plugin_scope_set_all plugin_scope_status
         plugin_scope_sync plugin_scope_unlock plugin_team_overview plugin_translate_batch_poll
         plugin_translate_batch_start plugin_tts_poll plugin_tts_start plugin_tts_voices_poll
-        plugin_tts_voices_start prompt_save_skill_pack_export reload_uefn_plugin
+        plugin_tts_voices_start reload_uefn_plugin
         reset_skill_pack
         save_first_run_progress save_pack_manifest
         save_skill_layout save_skill_node save_subskill set_mcp_config
@@ -147,27 +145,16 @@ _JS_API: dict[str, str] = {
         test_uefn_plugin_secret uninstall_uefn_plugin
     """,
     "PanelApiChatsMixin": """
-        adopt_local_chats apply_ducky_config apply_sidebar_layout cancel_agent chat_tool_view
-        continue_interrupted create_conversation create_folder
-        delete_conversation delete_custom_ducky
-        delete_custom_verse_template delete_folder delete_local_chats
-        finish_first_run_setup
-        get_context_usage get_conversation_skills get_custom_verse_template get_session_files
+        cancel_agent continue_interrupted
+        delete_conversation delete_folder
         group_add_member group_check_lane group_create group_find_or_create group_get_lanes
-        group_invite group_lane_authorities group_members group_remove group_seat_profile
-        group_set_leader group_set_member_lane group_set_member_model group_stop
-        held_for_model list_all_conversations list_conversations
-        list_conversations_for_file list_custom_verse_templates list_ducky_catalog
-        list_folders list_local_chats list_running_agents load_messages
-        load_tool_file_edits load_tool_result move_chats_to_project move_conversation open_custom_duckies_folder
-        post_team_message rename_conversation rename_folder
-        resend_last_user_message reset_context restore_context
-        rewind_to_message run_held_messages
-        save_chat_file save_custom_verse_template send_message
-        set_conversation_ducky_style
-        set_conversation_skill_selection set_conversation_skills set_default_enabled_skills
-        set_default_skill_selection set_muted steer_message
-        upload_custom_ducky voice_create_realtime_token
+        group_invite group_lane_authorities group_members group_seat_profile
+        group_set_leader group_set_member_lane group_stop
+        held_for_model list_all_conversations list_running_agents load_messages
+        move_conversation
+        resend_last_user_message rewind_to_message run_held_messages
+        send_message set_muted steer_message
+        voice_create_realtime_token
         voice_open_windows_settings voice_summarize_reply voice_transcribe_audio
         voice_whisper_install voice_whisper_installed voice_whisper_transcribe
         voice_win_stt_cancel voice_win_stt_poll voice_win_stt_prewarm voice_win_stt_start
