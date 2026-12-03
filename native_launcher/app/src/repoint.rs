@@ -1,12 +1,10 @@
 //! Repoint: shortcuts start `<install root>/Ducky-Launcher.exe` directly, so the launcher
 //! does what the `UEFN-Ducky.exe` stub did before showing a window:
 //! - root mode: hop to the current version's own launcher (`versions/current.json`), or,
-//!   when that pointer is missing or broken, once to the root stub with NO_NATIVE (the
-//!   Python window, which never starts a launcher again);
-//! - always this launcher's window (the old `native_launcher` setting is not read);
-//! - a start that fails with 20–24 opens the Python window, so the user still gets one.
+//!   when that pointer is missing or broken, run the root's own install here;
+//! - always this launcher's window (the old `native_launcher` setting is not read).
 //!
-//! A launch started by `native_switch` (NATIVE_CHILD) never hops, and a hopped launch
+//! A launch started as a launcher's child (NATIVE_CHILD) never hops, and a hopped launch
 //! (HOP) never hops again: no chain is longer than one hop. Argv passes through unchanged.
 
 use std::ffi::OsString;
@@ -52,8 +50,6 @@ pub enum Root {
     RunHere,
     /// The install root and the pointer names another version: that version's launcher.
     Exec(PathBuf),
-    /// The install root without a usable pointer: the stub, once, with NO_NATIVE.
-    Stub(PathBuf),
 }
 
 /// What `current.json` points at: the launcher EXE and the version it names.
@@ -80,7 +76,7 @@ pub fn pointer_launcher(file: &Path, base: &Path) -> Option<Pointer> {
 }
 
 /// A zero-filled or cut-short EXE makes Windows say "This app can't run on your PC": never
-/// hop to one, the root's own stub (the Python window) starts instead.
+/// hop to one, the root runs its own install instead.
 fn looks_like_exe(p: &Path) -> bool {
     use std::io::Read;
     let mut head = [0u8; 2];
@@ -148,7 +144,8 @@ pub fn root_decision(exe: &Path, hopped: bool, app_data: &Path, own_version: &st
         Some(p) if older(&p.version, own_version) => Root::RunHere,
         // A newer version (an in-place update): its own launcher.
         Some(p) => Root::Exec(p.exe),
-        None => Root::Stub(root.join(STUB_EXE)),
+        // No usable pointer: the root holds a complete install (its stub is there).
+        None => Root::RunHere,
     }
 }
 
@@ -179,6 +176,8 @@ impl Spawn {
     }
 
     /// To a stub as the Python window: NO_NATIVE, so it never starts a launcher again.
+    // ponytail: only ui.rs `fallback` and linux.rs `python_window` still call this; it goes
+    // with their hand-offs (an error dialog instead of the Python window).
     pub fn python(exe: PathBuf, args: &[OsString], why: &str) -> Spawn {
         let env = vec![
             (NO_NATIVE_ENV.into(), "1".into()),
@@ -230,7 +229,7 @@ pub fn sibling_stub(exe: &Path) -> PathBuf {
 }
 
 /// Before anything else: the process to start instead of running Ducky here, if any.
-/// `native_child` = started by `native_switch.run_native`, which already decided.
+/// `native_child` = started as a launcher's child, which already decided.
 /// Always this launcher's window (up in ~0.1 s, the Python window in 1-2 s): `_setting` and
 /// `_crash_loop_active` are never called, so no settings or crash-loop file is read here.
 #[allow(clippy::too_many_arguments)] // mirrors the Python launcher's call
@@ -244,16 +243,13 @@ pub fn before_start(
     _setting: impl FnOnce() -> String,
     _crash_loop_active: impl FnOnce() -> bool,
 ) -> Option<Spawn> {
-    // First: Python started us and decided. Hopping from here is what looped (root stub →
-    // native_switch → root launcher → stub ...).
+    // First: started by another launcher that already decided; never hop again.
     if native_child {
         return None;
     }
     match root_decision(exe, hopped, app_data, own_version) {
         Root::RunHere => None,
         Root::Exec(target) => Some(Spawn::hop(target, args)),
-        // No usable pointer: one Python window, never a launcher again.
-        Root::Stub(stub) => Some(Spawn::python(stub, args, "no_pointer")),
     }
 }
 
@@ -352,7 +348,7 @@ mod tests {
         let l = Layout::new("zeros");
         l.pointer(r#"{"version":"1.2.472","dir":"versions/app-1.2.472"}"#);
         std::fs::write(&l.version, [0u8; 64]).unwrap();
-        assert_eq!(l.decide(false), Root::Stub(l.root.join(STUB_EXE)));
+        assert_eq!(l.decide(false), Root::RunHere);
         l.drop_all();
     }
 
@@ -392,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn every_root_failure_is_one_python_window() {
+    fn every_root_failure_runs_the_root_here() {
         for (name, text) in [
             ("missing", None),
             ("broken", Some("{not json")),
@@ -403,12 +399,9 @@ mod tests {
             if let Some(t) = text {
                 l.pointer(t);
             }
-            let s = l.start(&args(), false, false, "on").expect(name);
-            assert_eq!(s, Spawn::python(l.root.join(STUB_EXE), &args(), "no_pointer"), "{name}");
-            assert!(s.env.contains(&(NO_NATIVE_WHY_ENV.to_string(), "no_pointer".to_string())), "{name}");
-            assert!(s.env.contains(&(NO_NATIVE_ENV.to_string(), "1".to_string())), "{name}");
-            // Started again in the chain (by native_switch, or after a hop): runs here, no
-            // second stub start, so the old loop can't happen.
+            // No Python window: the root's own install starts here.
+            assert!(l.start(&args(), false, false, "on").is_none(), "{name}");
+            assert_eq!(l.decide(false), Root::RunHere, "{name}");
             assert!(l.start(&args(), false, true, "on").is_none(), "{name}");
             assert!(l.start(&args(), true, false, "on").is_none(), "{name}");
             l.drop_all();

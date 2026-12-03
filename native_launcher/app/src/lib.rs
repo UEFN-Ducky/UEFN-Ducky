@@ -76,11 +76,9 @@ pub fn run(args: Vec<OsString>) -> u8 {
         || repoint::native_setting(&app_data),
         || supervisor::policy::CrashLoop::load(&app_data).active(supervisor::policy::unix_now()),
     );
-    if let Some(spawn) = instead {
-        // A hop that can't start still gets the user a window: the Python one beside us.
-        let started =
-            spawn.start().or_else(|_| repoint::Spawn::python(repoint::sibling_stub(&exe), &args, "hop_failed").start());
-        return if started.is_ok() { exit::OK } else { exit::START_ERROR };
+    // A hop that can't start runs this root's own install here instead.
+    if instead.is_some_and(|spawn| spawn.start().is_ok()) {
+        return exit::OK;
     }
     // Before any WebView2 starts, and inherited by the backend (its browser panes).
     let note = std::fs::read_to_string(app_data.join("launcher").join("gpu.json")).unwrap_or_default();
