@@ -221,10 +221,15 @@ class PythonBackend:
         from frontend.ui_web.remote_link.requests import call_once
 
         fn = getattr(type(self.api), method, None)
-        if fn is None:
-            _replay(self.test_id, key)  # raises: Python has neither the method nor its golden
-        answer = call_once(None, {"args": list(args)}, lambda: call_panel_method(self.api, method, list(args)))
         record = os.environ.get("PARITY_RECORD", "").split(",")
+        if fn is None:
+            # Python's body is gone: PARITY_RECORD=<this test file> records Rust's answer as the golden
+            if recording and MIRROR and _golden_file(self.test_id)[0].name.split(".")[0] in record:
+                answer = MIRROR[-1].call(method, *args)
+                _record(self.test_id, key, answer)
+                return answer
+            return 404, {"ok": False, "error": "method not allowed"}  # PanelApi's answer to a name it lacks
+        answer = call_once(None, {"args": list(args)}, lambda: call_panel_method(self.api, method, list(args)))
         if recording and inspect.unwrap(fn).__module__.rpartition(".")[2] in record:
             _record(self.test_id, key, answer)
         return answer
