@@ -75,12 +75,15 @@ def test_data_folders_open_alike(rust_store, python, opened) -> None:
         mcp.write_text("{}", encoding="utf-8")
     for method, args in (
         ("open_appdata", ()),
-        ("open_custom_duckies_folder", ()),
         ("open_skill_pack_folder", ("verse",)),
         ("open_uefn_plugins_folder", ()),
         ("open_mcp_plugins_folder", ()),
     ):
         _same_opening(python, rust_store, opened, method, *args)
+    # Python's opener is gone: Rust shows the duckies folder in app data
+    _rust_opened(rust_store)
+    assert plain(rust_store.call("open_custom_duckies_folder")) == [200, {"ok": True, "result": None}]
+    assert _rust_opened(rust_store) == [["explorer", str(db.app_root() / "duckies")]]
 
 
 def test_a_project_path_is_shown_in_its_folder(rust_store, python, opened, tmp_path) -> None:

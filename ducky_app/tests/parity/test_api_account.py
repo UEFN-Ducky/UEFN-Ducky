@@ -332,6 +332,9 @@ def test_signing_in_shows_a_code_and_pairs_this_pc(acct, prior):
     def arm() -> None:
         acct.site.says(_CODES, path=_START)
         acct.site.says_in_turn(_POLL, {"status": "pending"}, _APPROVED)
+        # Rust's background agent-limits fetch saves the login it read before asking; a late
+        # one rewrote the next turn's login (https, so "Network error"). Refused, it saves nothing.
+        acct.site.says({}, status=404, path=_CAPS)
 
     # noise: the background agent-limits fetch after a sign-in lands in whichever turn it reaches
     status, calls, row, events, copy = acct.both({**prior, **_WHO}, "duckyos_login", arm=arm, noise=(_CAPS,))

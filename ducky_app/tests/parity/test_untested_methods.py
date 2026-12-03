@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 import pytest
 
-from .parity_harness import plain
+from .parity_harness import plain, uefn_installed
 
 APP = Path(__file__).resolve().parents[2]
 _GONE = "no-such-chat"
@@ -69,9 +69,9 @@ def _whisper_in_place(_rust: Any) -> str:
     return ""
 
 
-def _uefn_off_windows(_rust: Any) -> str:
-    """UEFN runs only on Windows: elsewhere Rust says it isn't installed before it asks for a project."""
-    return "" if sys.platform == "win32" else "golden recorded on Windows; UEFN is Windows-only"
+def _no_uefn(_rust: Any) -> str:
+    """No UEFN here (a CI runner, any PC off Windows): Rust says so before it asks for a project."""
+    return "" if uefn_installed() else "golden recorded on a PC with UEFN; none is installed here"
 
 
 _WAV = base64.b64encode(b"not a wav").decode()
@@ -86,9 +86,9 @@ CASES: list[tuple[str, tuple, Callable[[Any], str] | None, tuple[str, ...]]] = [
     ("cancel_update", (), None, ()),
     ("launch_uninstall", (), _only_portable, ()),
     # UEFN, its listener, the IDE
-    ("launch_uefn_project", (), lambda _host: _uefn_off_windows(_host), ()),
-    ("close_uefn", (), lambda rust: _uefn_off_windows(rust) or _not_while_uefn_runs(rust), ()),
-    ("restart_uefn_project", (), lambda host: _uefn_off_windows(host) or _not_while_uefn_runs(host), ()),
+    ("launch_uefn_project", (), _no_uefn, ()),
+    ("close_uefn", (), lambda rust: _no_uefn(rust) or _not_while_uefn_runs(rust), ()),
+    ("restart_uefn_project", (), lambda host: _no_uefn(host) or _not_while_uefn_runs(host), ()),
     ("get_listener_status", (), None, ()),
     ("restart_listener", (), _not_while_uefn_runs, ()),
     ("test_ide", ("no-such-ide",), None, ()),

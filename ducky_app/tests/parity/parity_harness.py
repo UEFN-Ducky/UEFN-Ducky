@@ -36,6 +36,28 @@ def backend_exe() -> Path | None:
     return max(built, key=lambda p: p.stat().st_mtime, default=None)
 
 
+def uefn_installed() -> bool:
+    """Whether Rust's ``editor_launch_in`` finds an editor here. Without one (a CI runner, any
+    PC off Windows) Rust answers "not found" before anything a UEFN-PC golden recorded."""
+    if sys.platform != "win32":
+        return False
+    data = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "Epic"
+    roots = [Path(os.environ.get("PROGRAMFILES") or r"C:\Program Files") / "Epic Games" / "Fortnite"]
+    # ponytail: install folders from Epic's manifests and launcher lists, not Studio's own exe line
+    for item in (data / "EpicGamesLauncher" / "Data" / "Manifests").glob("*.item"):
+        try:
+            roots.append(Path(json.loads(item.read_text(encoding="utf-8", errors="replace"))["InstallLocation"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    for dat in (data / "UnrealEngineLauncher" / "LauncherInstalled.dat", data / "EpicGamesLauncher" / "Data" / "LauncherInstalled.dat"):
+        try:
+            roots += [Path(row["InstallLocation"]) for row in json.loads(dat.read_text(encoding="utf-8", errors="replace"))["InstallationList"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    exes = ("FortniteGame/Binaries/Win64/UnrealEditorFortnite-Win64-Shipping.exe", "Engine/Binaries/Win64/UnrealEditorFortnite.exe")
+    return any((root / exe).is_file() for root in roots for exe in exes)
+
+
 _GOLDENS = Path(__file__).resolve().parent / "goldens"
 
 

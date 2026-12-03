@@ -152,9 +152,10 @@ def test_a_group_round_is_pythons(group, rust_store, monkeypatch, request, case)
     group_id, text, replies, busy = case
     any_order = text == "Who's here?"
     if any_order and sys.platform == "linux":
-        request.applymarker(pytest.mark.xfail(strict=True, reason=(
-            "Rust on Linux asks the members after Art Team's reply is in the transcript; "
-            "Python asks every member with the same transcript (linux-tests run 47136497868)")))
+        # not strict: it failed in linux-tests run 47136497868 and passed in 47156144294 (a race)
+        request.applymarker(pytest.mark.xfail(strict=False, reason=(
+            "Rust on Linux can ask the members after Art Team's reply is in the transcript; "
+            "Python asks every member with the same transcript")))
     group()
     theirs = _seen(_python_round(monkeypatch, group_id, text, replies, busy), group_id, any_order)
     group()

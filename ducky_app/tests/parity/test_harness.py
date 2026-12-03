@@ -29,6 +29,11 @@ def test_a_golden_keeps_no_machine_path_and_replays_it(monkeypatch, tmp_path) ->
     h._record("t.py::test_x", "m#1", (200, reply))
     stored = gzip.decompress((tmp_path / "goldens" / "t.json.gz").read_bytes()).decode()
     assert str(tmp_path.name) not in stored and h._REPO.name not in stored
+    if h.sys.platform != "win32":
+        # off Windows the replay re-signs the media link for the path as this OS spells it
+        from backend.automations import files
+
+        reply["media"] = reply["media"].replace("/ab12/", f"/{files._sign(str(shot))}/")
     assert h._replay("t.py::test_x", "m#1") == (200, reply)
 
 

@@ -7,12 +7,11 @@ Not called here: `close_uefn` and `restart_uefn_project` (they end the UEFN on t
 from __future__ import annotations
 
 import json
-import sys
 from typing import Any
 
 import pytest
 
-from .parity_harness import check_same, plain
+from .parity_harness import check_same, plain, uefn_installed
 from .test_agent_turn_chat_tools import PY, RS, _make, _without_tools, chats  # noqa: F401 - fixture
 
 
@@ -78,7 +77,7 @@ def test_pull_editor_log(rust_store, python, monkeypatch) -> None:
 # ----------------------------------------------------------------------------- UEFN
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="golden recorded on Windows; UEFN is Windows-only, elsewhere Rust says it isn't installed")
+@pytest.mark.skipif(not uefn_installed(), reason="golden recorded on a PC with UEFN; with none Rust says it isn't installed")
 def test_launch_uefn(rust_store, python, monkeypatch) -> None:
     from frontend import window_view
 

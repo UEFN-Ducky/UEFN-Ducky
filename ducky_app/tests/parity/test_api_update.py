@@ -219,6 +219,9 @@ def test_a_linux_copys_update_status_is_the_same_for_every_install_kind(update):
                 if sys.platform != "win32":
                     # recorded on Windows: the asset picked is the host's own build
                     theirs = json.loads(json.dumps(theirs).replace("windows", "macos" if sys.platform == "darwin" else "linux"))
+                if (sys.platform != "win32" or platform.machine().lower() in ("arm64", "aarch64")) and str((theirs.get("asset") or {}).get("url", "")).endswith("/old/setup.exe"):
+                    # the feed's old installerUrl is a Windows x64 setup.exe: nothing for another build
+                    theirs = {**theirs, "asset": None, "installer_url": None, "installer_sha256": None}
                 ours = _comparable(update.rust.request("/__rs/update/linux", named)[1])
                 assert ours == theirs, f"{kind} {payload} {report!r}:\n rust   {ours}\n python {theirs}"
                 assert theirs["install_kind"] == kind and (theirs["last_failure"] is not None) == report.startswith('{"from"')
