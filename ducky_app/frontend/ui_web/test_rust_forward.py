@@ -95,6 +95,68 @@ def test_the_names_are_the_ui_port_s_rust_routes(monkeypatch):
     assert "list_folders" in names
 
 
+def test_backend_events_reach_the_page_in_order_and_a_dropped_poll_reconnects():
+    polls: list[str] = []
+    events = [
+        {"type": "agent_delta", "text": "Hel"},
+        {"type": "ui_rpc_request", "request_id": "q1"},
+    ]
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            polls.append(self.path)
+            if len(polls) == 1:
+                self.close_connection = True  # dropped: no answer at all
+                return
+            since = int(self.path.rsplit("since=", 1)[-1])
+            data = json.dumps(
+                {"cursor": 2, "events": events if since == 0 else [], "head": 0}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    got: list[dict] = []
+    done = threading.Event()
+
+    def page_push(event: dict) -> None:
+        got.append(event)
+        if len(got) == 2:
+            done.set()
+
+    stop = threading.Event()
+    relay = threading.Thread(
+        target=rust_forward.relay_events,
+        args=(f"http://127.0.0.1:{server.server_address[1]}",),
+        kwargs={"push": lambda: page_push, "stop": stop, "backoff_s": 0.01},
+        daemon=True,
+    )
+    relay.start()
+    try:
+        assert done.wait(10)
+        assert got == events
+        # Dropped, read again from the start, then on from the cursor.
+        while len(polls) < 3:
+            threading.Event().wait(0.01)
+        assert polls[:3] == [
+            "/__panel_events?since=0",
+            "/__panel_events?since=0",
+            "/__panel_events?since=2",
+        ]
+    finally:
+        stop.set()
+        relay.join(5)
+        server.shutdown()
+    assert not relay.is_alive()
+    assert got == events
+
+
 def test_under_the_windows_launcher_nothing_starts(monkeypatch):
     monkeypatch.setenv(rust_forward.NATIVE_CHILD_ENV, "1")
     assert rust_forward.start() is False

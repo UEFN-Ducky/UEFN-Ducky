@@ -8,8 +8,14 @@ forwarded when the launcher's port would route it to Rust: ``rust_methods.txt`` 
 turn and update calls when ``DUCKY_AGENT_RUNNER`` / ``DUCKY_UPDATER`` say ``python``.
 Window-only methods (Reach::Window, never served over HTTP) stay on Python.
 
-ponytail: the forwarded methods' push events (Rust's ``/__panel_event`` stream) don't reach
-this page; a pywebview page hears this process only. Add a relay when one goes missing.
+The events those methods publish (streamed text, tool cards, plan ticks, questions) reach
+this page through :func:`relay_events`: it long-polls Ducky-Backend's ``/__panel_events``
+and hands each one to this process's page push, as Python's own ``/__panel_event`` does.
+
+ponytail: a question a Python tool asks (Python's ``/__panel_rpc``) is answered through the
+forwarded ``ui_rpc_respond``, which only Ducky-Backend's broker knows; Rust-run turns ask
+Rust's broker, so those come through. Split ``ui_rpc_respond`` by request id if Python
+tools still ask questions here.
 """
 
 from __future__ import annotations
@@ -23,7 +29,7 @@ import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 NATIVE_CHILD_ENV = "UEFN_DUCKY_NATIVE_CHILD"
 _HERE = Path(__file__).resolve().parent
@@ -36,6 +42,9 @@ _lock = threading.Lock()
 _origin = ""
 _names: frozenset[str] = frozenset()
 _proc: subprocess.Popen[str] | None = None
+_relay_stop = threading.Event()
+# A long poll waits up to 20 s (push.rs POLL_WAIT); a dead connection gives up after this.
+_POLL_TIMEOUT_S = 60
 
 
 def _const(text: str, name: str) -> list[str]:
@@ -117,7 +126,54 @@ def start() -> bool:
     ).start()
     atexit.register(stop)
     use(str(hello["origin"]), names)
+    _relay_stop.clear()
+    threading.Thread(
+        target=relay_events,
+        args=(str(hello["origin"]),),
+        daemon=True,
+        name="ducky-backend-events",
+    ).start()
     return True
+
+
+def _page_push() -> Callable[[dict[str, Any]], Any] | None:
+    from frontend.ui_web.agent_turns.push import get_panel_push
+
+    return get_panel_push()
+
+
+def relay_events(
+    origin: str,
+    push: Callable[[], Callable[[dict[str, Any]], Any] | None] = _page_push,
+    stop: threading.Event = _relay_stop,
+    backoff_s: float = 1.0,
+) -> None:
+    """Ducky-Backend's events, in order, onto this process's page push until ``stop``.
+    A dropped poll is tried again after ``backoff_s``; a backend whose numbers went back
+    (it restarted) is read from its start."""
+    since = 0
+    while not stop.is_set():
+        sink = push()
+        if sink is None:  # the page's push is not up yet: read nothing until it is
+            stop.wait(backoff_s)
+            continue
+        try:
+            with _OPENER.open(
+                f"{origin.rstrip('/')}/__panel_events?since={since}",
+                timeout=_POLL_TIMEOUT_S,
+            ) as resp:
+                page = json.loads(resp.read() or b"{}")
+            cursor = int(page.get("cursor") or 0)
+        except (OSError, ValueError, TypeError):
+            stop.wait(backoff_s)
+            continue
+        if cursor < since:
+            since = 0
+            continue
+        since = cursor
+        for event in page.get("events") or []:
+            if isinstance(event, dict) and not stop.is_set():
+                sink(event)
 
 
 def stop() -> None:
@@ -125,6 +181,7 @@ def stop() -> None:
     global _proc
     with _lock:
         proc, _proc = _proc, None
+    _relay_stop.set()
     use("", frozenset())
     if proc is None:
         return
