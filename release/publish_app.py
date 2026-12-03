@@ -1764,6 +1764,10 @@ def main() -> None:
     from commit_before_store import commit_and_push_before_publish
 
     commit_and_push_before_publish(ROOT, args.notes or f"Release desktop {version}.")
+    if phase == "upload":
+        # That commit (and its rebase onto main) moved HEAD: the same build still uploads
+        # when 'finish after a failed upload' runs this phase again.
+        _record_phase("built", version=str(built.get("version")), exe=str(built.get("exe")))
 
     exe_path = find_setup_exe(version, args.exe)
     # --no-bump / --exe: sign the Setup we are about to upload (payload already baked in).
