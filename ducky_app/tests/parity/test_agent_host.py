@@ -91,23 +91,14 @@ def _method(rust_store, name: str, args: dict) -> dict:
 
 
 def test_editor_prefs_share_one_file(rust_store) -> None:
-    from backend.automations import editor_prefs
-
-    assert _method(rust_store, "workflow_editor_prefs", {}) == {"answer": {"ok": True, "prefs": editor_prefs.load()}}
+    # Rust-only since Python's editor_prefs went (c987fe49): a fresh install has none, unknown keys drop
+    assert _method(rust_store, "workflow_editor_prefs", {}) == {"answer": {"ok": True, "prefs": {}}}
     saved = _method(rust_store, "set_workflow_editor_prefs", {"prefs": {"grid": "dots", "snap": False, "junk": 1}})
     assert saved == {"answer": {"ok": True, "prefs": {"grid": "dots", "snap": False}}}
-    assert editor_prefs.load() == {"grid": "dots", "snap": False}
-    editor_prefs.save({"panelZoom": {"list": 1.2}, "tool": "pan"})
-    got = _method(rust_store, "workflow_editor_prefs", {})["answer"]
-    assert got == {"ok": True, "prefs": editor_prefs.load()}
-    big = {"collapsed": "x" * 16_000}
-    try:
-        editor_prefs.save(big)
-        python = {"ok": True}
-    except ValueError as exc:
-        python = {"ok": False, "error": str(exc)}
-    assert _method(rust_store, "set_workflow_editor_prefs", {"prefs": big}) == {"answer": python}
-    assert _method(rust_store, "set_workflow_editor_prefs", {"prefs": None}) == {"answer": {"ok": True, "prefs": editor_prefs.load()}}
+    assert _method(rust_store, "workflow_editor_prefs", {}) == saved
+    big = _method(rust_store, "set_workflow_editor_prefs", {"prefs": {"collapsed": "x" * 16_000}})["answer"]
+    assert big["ok"] is False and big["error"], big  # too big to keep: the old prefs stay
+    assert _method(rust_store, "set_workflow_editor_prefs", {"prefs": None}) == saved
 
 
 def _folder_inputs() -> list:
