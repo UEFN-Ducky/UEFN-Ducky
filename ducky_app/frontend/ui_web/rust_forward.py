@@ -195,24 +195,10 @@ def stop() -> None:
 
 def call(name: str, args: Any) -> Any:
     """One panel call answered by Ducky-Backend: its ``result``; raises when it refused."""
-    body = json.dumps({"args": args if args is not None else []}).encode("utf-8")
-    req = urllib.request.Request(
-        f"{_origin}/__panel_api/{name}",
-        data=body,
-        method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with _OPENER.open(req) as resp:
-            reply = json.loads(resp.read() or b"{}")
-    except urllib.error.HTTPError as exc:
-        try:
-            reply = json.loads(exc.read() or b"{}")
-        except ValueError:
-            reply = {"ok": False, "error": f"HTTP {exc.code}"}
-    if not reply.get("ok"):
-        raise RuntimeError(str(reply.get("error") or f"{name} failed"))
-    return reply.get("result")
+    from backend.uefn_plugins.plugin_host import rust
+
+    # ponytail: no timeout, as before (a turn's call may run long).
+    return rust.call(name, args, at=_origin, timeout=None)
 
 
 def _forwarder(name: str) -> Any:

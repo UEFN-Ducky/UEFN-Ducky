@@ -43,6 +43,9 @@ pub(crate) const PANEL_LIMIT: Duration = Duration::from_secs(120);
 pub const LISTENER_LIMIT: Duration = Duration::from_secs(10);
 
 static POOL: OnceLock<sidecar::Pool> = OnceLock::new();
+/// This backend's own origin: the plugin hosts get it as `DUCKY_BACKEND_ORIGIN`
+/// (`plugin_host/rust.py` calls its panel methods there).
+pub static ORIGIN: OnceLock<String> = OnceLock::new();
 
 /// The sidecars, once [`start`] ran.
 pub fn pool() -> Option<&'static sidecar::Pool> {

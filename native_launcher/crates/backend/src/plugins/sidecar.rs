@@ -239,6 +239,9 @@ pub fn host(cmd: HostCommand, args: Vec<String>) -> Spawn {
         if let Some(dir) = &cmd.dir {
             command.current_dir(dir);
         }
+        if let Some(origin) = super::ORIGIN.get() {
+            command.env("DUCKY_BACKEND_ORIGIN", origin);
+        }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW

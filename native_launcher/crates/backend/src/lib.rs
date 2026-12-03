@@ -555,7 +555,9 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
         workflows::scheduler::start_scheduler(Arc::clone(&api));
         SCHEDULER.store(true, Ordering::Relaxed);
     }
-    publish_mcp(&format!("http://127.0.0.1:{}", listener.local_addr()?.port())).await;
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let _ = plugins::ORIGIN.set(origin.clone());
+    publish_mcp(&origin).await;
     // The plugin host: its pool now, so the plugin methods reach it. Its processes start
     // with the first call, or at once when the launcher names Rust's (`DUCKY_PLUGIN_HOST=rust`).
     // ponytail: until then Python's app may load the same plugins in its own process.
