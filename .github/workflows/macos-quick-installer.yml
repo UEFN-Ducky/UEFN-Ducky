@@ -58,7 +58,13 @@ jobs:
       - name: Headless install into ~/Applications
         run: |
           mkdir -p out
-          "./UEFN Ducky Installer.app/Contents/MacOS/UEFN Ducky Installer" --headless --dest ~/Applications | tee out/headless.txt
+          # A runner's network hiccup (a TLS reset to the file host) is not the installer failing:
+          # retry the download; a refusal (checksum, paused, no build) fails the same way every time.
+          for i in 1 2 3; do
+            "./UEFN Ducky Installer.app/Contents/MacOS/UEFN Ducky Installer" --headless --dest ~/Applications | tee out/headless.txt || true
+            grep -q "^failed: The download didn't finish" out/headless.txt || break
+            sleep 15
+          done
           read -r ok version chip _ < out/headless.txt
           test "$ok" = ok
           test "$chip" = "$ARCH"
