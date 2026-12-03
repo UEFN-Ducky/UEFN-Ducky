@@ -1,7 +1,8 @@
-"""Remote devices (``panel_remote.py``, ``remote_trust.py``): a device asks to pair, this
-PC's window allows or denies it, lists and removes the approved ones. Both backends share
-one ducky.db, so the same PC key and the same approved devices; each keeps its own
-waiting requests, as each process does."""
+"""Remote devices (Rust's ``panel_rest/remote.rs``, Python's ``remote_trust.py``): a device
+asks to pair, this PC's window allows or denies it, lists and removes the approved ones.
+Both share one ducky.db, so the same PC key and the same approved devices; each keeps its
+own waiting requests, as each process does. The window methods are Rust's alone: their
+answers are held to what Python's twin gave."""
 
 from __future__ import annotations
 
@@ -19,7 +20,7 @@ def _viewer(curve=None) -> str:
     return base64.b64encode(der).decode("ascii")
 
 
-def test_a_device_pairs_is_allowed_listed_and_removed(rust_store, python):
+def test_a_device_pairs_is_allowed_listed_and_removed(rust_store):
     from cryptography.hazmat.primitives.asymmetric import ec
 
     from backend.agent import secrets
@@ -36,10 +37,9 @@ def test_a_device_pairs_is_allowed_listed_and_removed(rust_store, python):
         return reply
 
     def same(method: str, **args):
-        theirs = plain(python.call(method, *args.values()))
-        assert theirs[0] == 200
-        assert probe(method, **args) == theirs[1], method
-        return theirs[1]["result"]
+        reply = probe(method, **args)
+        assert reply["ok"] is True, method
+        return reply["result"]
 
     probe("reset")
     pc = remote_trust.pc_pub_b64()
@@ -62,7 +62,7 @@ def test_a_device_pairs_is_allowed_listed_and_removed(rust_store, python):
     assert remote_trust.pair_request({"pub": _viewer(ec.SECP384R1())}) == {"ok": False, "error": "not a P-256 key"}
 
     listed = same("remote_devices_list")
-    assert listed["devices"] == []
+    assert listed["devices"] == [] and listed["protection"] == remote_trust.key_protection()
     assert [(row["label"], len(row["code"])) for row in listed["pending"]] == [("my phone", 6), ("L" * 40, 6)]
     # Only this PC's own window approves or removes a device: never a call over HTTP.
     for method in ("remote_devices_list", "remote_device_remove", "remote_pair_decide"):
@@ -77,18 +77,17 @@ def test_a_device_pairs_is_allowed_listed_and_removed(rust_store, python):
         "ok": False,
         "error": "That request expired. Ask the device to connect again.",
     }
-    theirs = plain(python.call("remote_devices_list"))[1]["result"]
-    ours = probe("remote_devices_list")["result"]
-    for listed in (theirs, ours):
-        assert [{k: v for k, v in row.items() if k != "added"} for row in listed["devices"]] == [
-            {"id": phone_id, "label": "my phone"}
-        ]
-        assert listed["pending"] == []
+    listed = same("remote_devices_list")
+    assert [{k: v for k, v in row.items() if k != "added"} for row in listed["devices"]] == [
+        {"id": phone_id, "label": "my phone"}
+    ]
+    assert listed["pending"] == []
+    assert list(remote_trust.approved()) == [phone_id]  # Python reads the same row
     assert probe("pair_request", pub=phone) == plain(remote_trust.pair_request({"pub": phone}))
     assert probe("pair_status", pub=phone)["result"] == {"approved": True, "pending": False}
 
     assert probe("remote_device_remove", viewer_id=phone_id)["result"] == {"ok": True}
-    assert plain(python.call("remote_device_remove", phone_id))[1]["result"] == {"ok": False}
+    assert remote_trust.revoke(phone_id) is False  # already gone from the shared row
     assert same("remote_device_remove", viewer_id="nobody") == {"ok": False}
     assert same("remote_devices_list")["devices"] == []
     assert probe("pair_status", pub=phone) == plain(remote_trust.pair_status({"pub": phone}))

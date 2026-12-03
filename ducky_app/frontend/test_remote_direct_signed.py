@@ -76,33 +76,6 @@ def test_a_tampered_offer_fails_and_a_good_answer_verifies() -> None:
     assert not rt.check_answer(rt.pc_pub_b64(), args, swapped)
 
 
-def test_opening_another_pc_pairs_first_then_checks_its_answer(monkeypatch) -> None:
-    """PanelApiStoreMixin.ducky_link_rtc_connect: unpaired -> pair_request + pin + 'approve'
-    message; paired -> the answer must carry the pinned PC's signature."""
-    from frontend import ducky_link
-    from frontend.ui_web.panel_api_store import PanelApiStoreMixin as api
-
-    other = {"approved": False}
-
-    def fake_call(to, method, args=None, timeout=30.0):
-        if not other["approved"]:  # what ducky_link.call says on first contact
-            return {"ok": False, "pair": True, "error": "Approve this PC on the other UEFN Ducky (code ABC123), then try again."}
-        return acc.dispatch_desktop_rpc(method, args)
-
-    monkeypatch.setattr(ducky_link, "call", fake_call)
-    with pytest.raises(RuntimeError, match="Approve this PC"):
-        api.ducky_link_rtc_connect(None, {"to": "k2", "session": "s3", "offer": OFFER, "protocol": 1})
-    rt.pin_pc("k2", rt.pc_pub_b64())
-    rt.approve(rt.pc_pub_b64(), "UEFN Ducky PC")
-    other["approved"] = True
-    got = api.ducky_link_rtc_connect(None, {"to": "k2", "session": "s4", "offer": OFFER, "protocol": 1})
-    assert got["answer"] == ANSWER
-    rt.pin_pc("k2", base64.b64encode(ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
-        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)).decode("ascii"))
-    with pytest.raises(RuntimeError, match="could not be verified"):
-        api.ducky_link_rtc_connect(None, {"to": "k2", "session": "s5", "offer": OFFER, "protocol": 1})
-
-
 def test_another_pc_signs_its_own_offer_once_approved() -> None:
     rt.approve(rt.pc_pub_b64(), "UEFN Ducky PC")  # the same key plays both PCs here
     args = rt.sign_offer({"session": "s2", "offer": OFFER, "protocol": 1})

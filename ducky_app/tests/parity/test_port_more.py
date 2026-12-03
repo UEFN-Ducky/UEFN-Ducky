@@ -176,11 +176,20 @@ def no_page(monkeypatch):
     monkeypatch.setenv("UEFN_DUCKY_PANEL_PORT", "1")
 
 
-def test_remote_access(no_page, rust_store, python) -> None:
-    check_same(python, rust_store, "remote_status")
+def test_remote_access(no_page, rust_store) -> None:
+    """Rust's alone (Python's `panel_remote.py` is gone): what Python answered, held as is."""
+    from frontend import remote_trust
+
+    def status(on: bool) -> tuple[int, dict]:
+        return 200, {"ok": True, "result": {
+            "ok": True, "enabled": on, "running": on, "error": "", "site_update_pending": False,
+            "sessions": 0, "session_list": [], "devices": [], "key_protection": remote_trust.key_protection(),
+        }}
+
+    assert rust_store.call("remote_status") == status(False)
     for on in (True, False):
-        check_same(python, rust_store, "remote_set_enabled", on)
-    check_same(python, rust_store, "remote_sign_out_all")
+        assert rust_store.call("remote_set_enabled", on) == status(on)
+    assert rust_store.call("remote_sign_out_all") == status(False)
 
 
 # ----------------------------------------------------------------------------- direct Remote View

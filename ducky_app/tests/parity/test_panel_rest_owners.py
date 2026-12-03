@@ -40,7 +40,6 @@ OWNERS = {
     "panel_chats.profiles": "R2.3",
     "panel_chats.send": "R5.6b",
     "panel_chats.voice": "R6.4",
-    "panel_remote": "R2.8",
 }
 
 
@@ -98,6 +97,8 @@ BY_METHOD = {
         "apply_ide test_ide get_ide_statuses deploy move_to_linux consume_pending_deep_links "
         "consume_pending_open_files copy_text import_sound_file ducky_link_call ducky_link_list ducky_link_open "
         "remote_deny_methods rtc_event rtc_reply rtc_signal direct_rtc_answer direct_rtc_connect "
+        "remote_status remote_set_enabled remote_sign_out_all remote_pair_decide remote_devices_list "
+        "remote_device_remove ducky_link_rtc_connect "
         "get_editor_workspace save_editor_workspace get_workspace_dock save_workspace_dock get_header_visibility "
         "save_header_visibility report_editor_state open_external_url open_path_in_explorer "
         "open_project_path_in_explorer pick_project_path",

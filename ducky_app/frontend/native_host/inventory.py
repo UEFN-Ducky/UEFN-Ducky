@@ -112,9 +112,8 @@ _JS_API: dict[str, str] = {
         bridge_job_poll bridge_job_start create_mcp_plugin create_mcp_server
         create_skill_node create_skill_pack create_subskill delete_mcp_plugin delete_mcp_server
         delete_skill_pack delete_subskill draft_skill_pack draft_subskill
-        ducky_link_call ducky_link_list ducky_link_open ducky_link_rtc_connect ducky_sync_copy
+        ducky_link_call ducky_link_list ducky_link_open ducky_sync_copy
         ducky_sync_forget ducky_sync_list ducky_sync_now
-        remote_device_remove remote_devices_list remote_pair_decide
         duckyos_cancel_login duckyos_get_status duckyos_list_pcs
         duckyos_login duckyos_open_site duckyos_revoke_pc
         duckyos_store_catalog duckyos_store_download duckyos_store_versions
@@ -140,7 +139,7 @@ _JS_API: dict[str, str] = {
         plugin_scope_sync plugin_scope_unlock plugin_team_overview plugin_translate_batch_poll
         plugin_translate_batch_start plugin_tts_poll plugin_tts_start plugin_tts_voices_poll
         plugin_tts_voices_start prompt_save_skill_pack_export reload_uefn_plugin
-        remote_set_enabled remote_sign_out_all remote_status reset_skill_pack
+        reset_skill_pack
         save_first_run_progress save_mcp_server_connection save_pack_manifest
         save_skill_layout save_skill_node save_subskill set_mcp_config
         set_mcp_plugin_enabled set_mcp_server_enabled set_skill_pack_enabled

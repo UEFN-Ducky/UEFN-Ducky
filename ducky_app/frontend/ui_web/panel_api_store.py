@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 import frontend.ui_web.panel_api as _pa
-from frontend.ui_web import panel_remote
 from frontend.ui_web.plugin_reply_trace import trace_big_plugin_reply as _trace_big_plugin_reply
 from frontend.ui_web.reply_etag import encode_reply as _encode_reply
 from frontend.ui_web.reply_etag import reply_etag
@@ -215,11 +214,6 @@ class PanelApiStoreMixin:
 
         return call(str(to or ""), str(method or ""), args if isinstance(args, dict) else {})
 
-    ducky_link_rtc_connect = panel_remote.ducky_link_rtc_connect
-    remote_pair_decide = panel_remote.remote_pair_decide
-    remote_devices_list = panel_remote.remote_devices_list
-    remote_device_remove = panel_remote.remote_device_remove
-
     def ducky_link_open(self, key_id: str = "", name: str = "", chat_id: str = "") -> dict[str, Any]:
         """Open another of your UEFN Duckies in its own window here (at ``chat_id``, one of its chats)."""
         import re
@@ -294,10 +288,6 @@ class PanelApiStoreMixin:
             return {"ok": False, "error": exc.message, "code": exc.code}
         except Exception as exc:
             return {"ok": False, "error": str(exc), "code": "error"}
-
-    remote_status = panel_remote.remote_status
-    remote_set_enabled = panel_remote.remote_set_enabled
-    remote_sign_out_all = panel_remote.remote_sign_out_all
 
     def duckyos_store_catalog(self, etag: str = "") -> dict[str, Any]:
         """The Store catalog with its ``etag``. A caller that passes the etag of the copy it

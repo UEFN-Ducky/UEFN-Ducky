@@ -109,7 +109,6 @@ CASES: list[tuple[str, tuple, Callable[[Any], str] | None, tuple[str, ...]]] = [
     ("ducky_link_call", ("", "", {}), None, ()),
     ("ducky_link_open", ("", "", ""), None, ()),
     ("ducky_link_open", ("key-1", "", "bad chat id!"), None, ()),
-    ("ducky_link_rtc_connect", ({},), None, ()),
     ("ducky_sync_now", (), None, ()),
     # The Store and plugins
     ("duckyos_store_download", ("", "", False), None, ()),

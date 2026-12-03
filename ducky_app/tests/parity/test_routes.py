@@ -37,7 +37,6 @@ SAMPLES: list[tuple[str, tuple[Any, ...]]] = [
     ("list_recent_projects", ()),
     ("starter_setup_status", ()),
     ("get_log", ()),
-    ("remote_status", ()),
     ("list_plans", ()),
     ("list_plan_templates", ()),
     ("list_media_makers", ()),
