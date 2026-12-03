@@ -96,7 +96,8 @@ def test_long_polls_do_not_delay_a_chat_load(server):
         t0 = time.monotonic()
         status, name = _post(server)
         assert status == 200 and name.startswith("http-chat_")
-        assert time.monotonic() - t0 < 0.1
+        # Queued behind a long-poll it would take its 3 s; 0.5 s leaves a slow CI VM room (Intel Mac read 0.111).
+        assert time.monotonic() - t0 < 0.5
     finally:
         for s in socks:
             s.close()

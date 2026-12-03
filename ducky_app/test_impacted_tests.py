@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -201,6 +202,11 @@ def test_the_real_repo_terminal_manager_reaches_the_panel_forwarding_test() -> N
 
 def _git_repo(tmp_path: Path) -> Path:
     repo = _select_repo(tmp_path)
+    # Files written in the same instant as the index are "racily clean" and git may list them as
+    # changed (seen on macOS: 3 untouched empty files). Backdated, the base commit is cleanly clean.
+    old = time.time() - 60
+    for path in repo.rglob("*.py"):
+        os.utime(path, (old, old))
     for args in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"],
                  ["add", "-A"], ["commit", "-qm", "base"], ["branch", "base"]):
         subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
