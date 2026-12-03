@@ -98,11 +98,14 @@ def rust_store(tmp_path, monkeypatch):
 
     # Python keeps the media signing key per process: this test's folder has its own
     monkeypatch.setattr(files, "_key_cache", b"")
+    from backend.agent import secrets
+
+    # Python also keeps the secrets it read per process: an earlier test's PC key would win
+    # over the one the backend saves in this test's ducky.db (test_ducky_link on macOS).
+    secrets.clear_memory_cache()
     if sys.platform != "win32":
         # Linux / macOS seal under a master key, which Python keeps for the whole process: the
         # backend reads this test's key file (it wins over the keyring), so both seal alike.
-        from backend.agent import secrets
-
         key_file = secrets.master_key_path()
         key_file.parent.mkdir(parents=True, exist_ok=True)
         key_file.write_bytes(secrets._linux_master_key())

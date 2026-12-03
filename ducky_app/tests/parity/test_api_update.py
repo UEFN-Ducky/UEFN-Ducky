@@ -244,12 +244,14 @@ def test_check_for_updates_answers_at_once_and_checks_behind(update):
     assert update.method("check_auto_update_now")[0] == _OFF
     # The Rust backend's own check then asks the feed (a rehearsal feed on this PC), and
     # leaves the found version in the row without getting it ready.
+    # The row turns idle before the feed answers (seen on slow macOS runners): wait for both.
+    want = {**_OFF, "phase": "idle", "version": NEXT}
     deadline = time.monotonic() + 20
     row = {}
-    while row.get("phase") != "idle" and time.monotonic() < deadline:
+    while row != want and time.monotonic() < deadline:
         time.sleep(0.05)
         row = update.rust_call("get_auto_update_status")[1]["result"]
-    assert row == {**_OFF, "phase": "idle", "version": NEXT} and update.site.calls
+    assert row == want and update.site.calls
 
 
 _CHECKS = {

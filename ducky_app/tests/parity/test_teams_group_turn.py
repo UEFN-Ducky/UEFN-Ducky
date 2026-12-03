@@ -6,7 +6,7 @@ member's own turn leaves in its groups."""
 from __future__ import annotations
 
 import json
-import sys
+import re
 import threading
 from typing import Any
 
@@ -120,6 +120,9 @@ def _seen(round_: dict, group_id: str, any_order: bool) -> Any:
     seen = {"run_id": round_["run_id"], "asked": round_["asked"], "events": events, "chats": _transcripts()}
     seen = plain(_stable(seen))
     if any_order:  # a roll call's members answer in any order
+        # Members are asked at once: a teammate's "<Name> here." may already be in the
+        # transcript one of them is shown, on either backend (a race, seen on Linux and macOS).
+        seen["asked"] = [[a[0], re.sub(r"(?m)^[^\n:]+: [^\n]* here\.\n", "", a[1]), *a[2:]] for a in seen["asked"]]
         key = lambda v: json.dumps(v, sort_keys=True)  # noqa: E731
         seen["asked"] = sorted(seen["asked"], key=key)
         seen["events"] = sorted(seen["events"], key=key)
@@ -148,14 +151,9 @@ _ROUNDS = [
 
 
 @pytest.mark.parametrize("case", _ROUNDS, ids=[f"{i}-{c[1].strip() or 'blank'}" for i, c in enumerate(_ROUNDS)])
-def test_a_group_round_is_pythons(group, rust_store, monkeypatch, request, case) -> None:
+def test_a_group_round_is_pythons(group, rust_store, monkeypatch, case) -> None:
     group_id, text, replies, busy = case
     any_order = text == "Who's here?"
-    if any_order and sys.platform == "linux":
-        # not strict: it failed in linux-tests run 47136497868 and passed in 47156144294 (a race)
-        request.applymarker(pytest.mark.xfail(strict=False, reason=(
-            "Rust on Linux can ask the members after Art Team's reply is in the transcript; "
-            "Python asks every member with the same transcript")))
     group()
     theirs = _seen(_python_round(monkeypatch, group_id, text, replies, busy), group_id, any_order)
     group()
