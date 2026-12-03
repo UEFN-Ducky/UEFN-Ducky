@@ -846,6 +846,21 @@ def linux_repo_files(folder: Path = LINUX_REPO) -> dict[str, Path]:
     return files
 
 
+def _stamp_release(named: Path, rel: str, version: str) -> None:
+    """Give the two repo files whose bytes never change a line naming this release. core
+    keys its upload job by sha256 and answers an old finished job (no fileId) for bytes it
+    saw before whose file is gone, so an unchanged file never lands again."""
+    # ponytail: fixes the two known unchanging files; core forgetting old jobs is the real fix.
+    stamp = f"UEFN Ducky {version}"
+    if rel == "rpm/uefn-ducky.repo":
+        with named.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(f"# {stamp}\n")
+    elif rel == "uefn-ducky.gpg":
+        head = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n"
+        data = named.read_bytes().replace(b"\r\n", b"\n")
+        named.write_bytes(head + f"Comment: {stamp}\n".encode() + data[len(head):])
+
+
 def publish_linux_repo(base: str, api_key: str, version: str, folder: Path = LINUX_REPO,
                        channel: str = "stable") -> dict | None:
     """Upload each repo file under a name unique to this release, then swap the live repo
@@ -868,6 +883,7 @@ def publish_linux_repo(base: str, api_key: str, version: str, folder: Path = LIN
             if named.exists():
                 raise SystemExit(f"linux repo path {rel!r}: its Store name {named.name} is taken by another file")
             shutil.copyfile(path, named)
+            _stamp_release(named, rel, version)
             print(f"  uploading repo file {rel}")
             url = _uploaded_url(upload_app_release(base, api_key, named), named, sha256_file(named))
             ids[rel] = url.split("/")[-2]

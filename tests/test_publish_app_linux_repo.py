@@ -84,6 +84,23 @@ def test_one_swap_with_every_path_and_unique_names(tmp_path):
     assert all(n.startswith(f"linux-repo-{VERSION}-") and "/" not in n for n in store.uploaded)
 
 
+def test_the_unchanging_repo_and_key_files_get_bytes_unique_to_the_release(tmp_path):
+    pub, sent = _load(), {}
+
+    def upload(base, key, path: Path) -> dict:
+        sent[path.name] = path.read_bytes()
+        return {"fileId": "id", "sha256": ""}
+
+    pub.upload_app_release, pub.mcp_call = upload, FakeStore().mcp
+    root = _repo(tmp_path)
+    pub.publish_linux_repo("https://uefnducky.org", "k", VERSION, root)
+    key = sent[f"linux-repo-{VERSION}-uefn-ducky.gpg"]
+    assert key.startswith(b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nComment: UEFN Ducky 1.2.601\n\nmQ\n")
+    repo = sent[f"linux-repo-{VERSION}-rpm-uefn-ducky.repo"].decode()
+    assert repo == SITE_REPO + "# UEFN Ducky 1.2.601\n"
+    assert (root / "uefn-ducky.gpg").read_bytes() == ARMORED  # the built repo is left as it is
+
+
 def test_a_failed_upload_swaps_nothing(tmp_path):
     pub, store = _load(), FakeStore(fail_on="rpm-repodata-repomd.xml")
     _wire(pub, store)
