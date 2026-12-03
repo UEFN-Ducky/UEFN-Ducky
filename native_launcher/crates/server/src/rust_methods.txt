@@ -220,6 +220,7 @@ import_skill_pack
 import_skill_pack_bytes
 import_sound_file
 import_workflow_bundle
+inspect_project_folder
 install_ffmpeg
 install_uefn_plugin_bytes
 instantiate_plan_template
@@ -355,6 +356,7 @@ plugin_tts_voices_poll
 plugin_tts_voices_start
 post_team_message
 project_file_media_url
+prompt_save_skill_pack_export
 pull_editor_log
 push_appearance_live
 push_verse_changes

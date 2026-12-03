@@ -230,13 +230,6 @@ def _panel_runs(cancel: str = "", by_user: bool = True) -> dict[str, Any] | None
     return state
 
 
-def run_state(cancel: str = "", by_user: bool = True) -> dict[str, Any]:
-    """This process's runs for the bridge's ``agent_runs`` request, after an optional stop."""
-    if cancel:
-        _cancel_here(cancel, by_user=by_user)
-    return {"running": _running_here_all(), "parents": dict(_linked_parents)}
-
-
 def _running_here_all() -> list[str]:
     with _admission_lock:
         candidates = set(_sessions) | set(_admissions)

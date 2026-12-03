@@ -220,11 +220,11 @@ async fn own_limit(api: State<Arc<api::Api>>, method: &str, headers: HeaderMap, 
 const RPC_LEG: Duration = Duration::from_secs(20);
 /// The window the person last used takes a Show me within this, else any window may.
 const RPC_ACK: Duration = Duration::from_millis(2500);
-/// `/__panel_rpc` methods the launcher keeps on the Python backend (`server::PYTHON_RPC`):
-/// the held messages, the workflow runs and the agent runs live there, and a desktop
-/// spotlight is drawn by its Tk window. The `steer_*` calls are Python's runner's own: they
-/// go when that runner does (only a turn handed on to Python's runner calls them).
-const PYTHON_RPC: [&str; 6] = ["steer_take", "steer_ack", "steer_pending", "workflow_start", "agent_runs", "window_show"];
+/// Positional `args` names of the steer calls (they also take `params`).
+const STEER_ARGS: [(&str, &[&str]); 3] = [("steer_take", &["conv_id"]), ("steer_ack", &["conv_id", "lease_id"]), ("steer_pending", &["conv_id"])];
+
+/// Request ids of the `window_show`s the window shell took: their re-poll legs are its too.
+static SHELL_LEGS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
 
 /// `panel_httpd.host_is_local`: only a caller on this PC reaches the broker.
 fn from_this_pc(headers: &HeaderMap) -> bool {
@@ -264,11 +264,15 @@ async fn panel_rpc(State(api): State<Arc<api::Api>>, headers: HeaderMap, body: B
     }
     let payload: Value = serde_json::from_slice(&body).unwrap_or_default();
     let method = payload["method"].as_str().unwrap_or_default().trim().to_string();
-    let Some(params) = payload["params"].as_object().cloned().filter(|_| !method.is_empty()) else {
+    let positional = STEER_ARGS.iter().find(|(m, _)| *m == method).filter(|_| payload["params"].is_null()).and_then(|(_, names)| {
+        let args = payload["args"].as_array()?;
+        Some(names.iter().zip(args).map(|(n, v)| (n.to_string(), v.clone())).collect::<serde_json::Map<_, _>>())
+    });
+    let Some(params) = positional.or_else(|| payload["params"].as_object().cloned()).filter(|_| !method.is_empty()) else {
         return rpc_reply(StatusCode::BAD_REQUEST, json!({"error": "method and params required"}));
     };
-    if PYTHON_RPC.contains(&method.as_str()) {
-        return rpc_reply(StatusCode::NOT_FOUND, json!({"error": format!("{method} is answered by the Python backend")}));
+    if let Some(answer) = own_rpc(&api, &method, &params).await {
+        return answer;
     }
     let failed = |error: String| rpc_reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": error}));
     if method == "question_gate" {
@@ -306,7 +310,74 @@ async fn panel_rpc_leg(headers: HeaderMap, uri: Uri) -> (StatusCode, Json<Value>
     if id.is_empty() {
         return rpc_reply(StatusCode::BAD_REQUEST, json!({"error": "id required"}));
     }
+    if SHELL_LEGS.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) {
+        let base = port_window::shell::shell_base();
+        return shell_rpc(SHELL.get(format!("{base}/__panel_rpc?id={id}")), Some(&id)).await;
+    }
     rpc_leg(&id, panel_rest::ui_rpc::wait(&id, RPC_LEG).await)
+}
+
+static SHELL: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(reqwest::Client::new);
+
+/// The `/__panel_rpc` calls this backend answers itself, not through a window: the held
+/// messages (`steer_*`, `panel_httpd._steer_rpc`), an agent's workflow run, the agent runs,
+/// and the desktop spotlight (drawn by the window shell). None: the broker's.
+async fn own_rpc(api: &Arc<api::Api>, method: &str, params: &serde_json::Map<String, Value>) -> Option<(StatusCode, Json<Value>)> {
+    use panel_chats::steer::STEER;
+    let text = |name: &str| params.get(name).map(store::pyjson::pystr).unwrap_or_default().trim().to_string();
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let ok = |result: Value| Some(rpc_reply(StatusCode::OK, json!({"result": result})));
+    let conv_id = text("conv_id");
+    match method {
+        "steer_take" => ok(STEER.lock().unwrap_or_else(|e| e.into_inner()).take(&conv_id, now(), api::uuid4())),
+        "steer_ack" => {
+            let shown = STEER.lock().unwrap_or_else(|e| e.into_inner()).ack(&conv_id, &text("lease_id"));
+            if !shown.is_empty() {
+                api.publish(shown);
+            }
+            Some(rpc_reply(StatusCode::OK, json!({"ok": true, "result": {"ok": true}})))
+        }
+        "steer_pending" => ok(json!({"pending": STEER.lock().unwrap_or_else(|e| e.into_inner()).has_queued(&conv_id, now())})),
+        "workflow_start" => {
+            workflows::tools::start_background_run(Arc::clone(api), params.clone());
+            ok(json!({"ok": true}))
+        }
+        "agent_runs" => {
+            let runs = &agent::turn::state::RUNS;
+            let cancel = text("cancel");
+            if !cancel.is_empty() {
+                runs.cancel(&cancel, params.get("by_user").is_none_or(store::pyjson::truthy));
+            }
+            ok(runs.snapshot())
+        }
+        "window_show" => {
+            let body = json!({"method": method, "params": params}).to_string();
+            let base = port_window::shell::shell_base();
+            Some(shell_rpc(SHELL.post(format!("{base}/__panel_rpc")).header("Content-Type", "application/json").body(body), None).await)
+        }
+        _ => None,
+    }
+}
+
+/// One `window_show` leg at the window shell, whose Tk overlay draws the spotlight and
+/// answers when the person closes it. A `{pending}` answer keeps its id the shell's.
+async fn shell_rpc(request: reqwest::RequestBuilder, leg: Option<&str>) -> (StatusCode, Json<Value>) {
+    let reply = match request.timeout(RPC_LEG * 3).send().await {
+        Ok(resp) => match resp.bytes().await {
+            Ok(body) => serde_json::from_slice(&body).unwrap_or_else(|e| json!({"result": {"error": e.to_string()}})),
+            Err(e) => json!({"result": {"error": e.to_string()}}),
+        },
+        Err(e) if e.is_connect() => json!({"result": {"error": "panel not open"}}),
+        Err(e) => json!({"result": {"error": e.to_string()}}),
+    };
+    // ponytail: a pending id nobody asks again stays in the set (a few bytes each).
+    let mut legs = SHELL_LEGS.lock().unwrap_or_else(|e| e.into_inner());
+    match reply["request_id"].as_str().filter(|_| reply["pending"] == true) {
+        Some(id) => legs.insert(id.to_string()),
+        None => leg.is_some_and(|id| legs.remove(id)),
+    };
+    drop(legs);
+    rpc_reply(StatusCode::OK, reply)
 }
 
 /// `GET /__fonts/<slug>/<file>`: a font Appearance cached (`panel_httpd`'s `_FONT_RE` route).
@@ -526,7 +597,10 @@ mod tests {
         assert_eq!(panel_rpc_leg(remote, "/__panel_rpc?id=x".parse().unwrap()).await.0, StatusCode::FORBIDDEN);
         assert_eq!(post(local(), json!({"method": "ask_user"})).await.0, StatusCode::BAD_REQUEST);
         assert_eq!(post(local(), json!({"method": "", "params": {}})).await.0, StatusCode::BAD_REQUEST);
-        assert_eq!(post(local(), json!({"method": "steer_take", "params": {"conv_id": "c"}})).await.0, StatusCode::NOT_FOUND);
+        let (status, Json(lease)) = post(local(), json!({"method": "steer_take", "args": ["c"]})).await;
+        assert_eq!((status, &lease["result"]["lease_id"]), (StatusCode::OK, &json!("")));
+        let Json(pending) = post(local(), json!({"method": "steer_pending", "params": {"conv_id": "c"}})).await.1;
+        assert_eq!(pending, json!({"result": {"pending": false}}));
         let (status, Json(no_id)) = panel_rpc_leg(local(), "/__panel_rpc".parse().unwrap()).await;
         assert_eq!((status, no_id), (StatusCode::BAD_REQUEST, json!({"error": "id required"})));
         // An id this broker never gave (Python's, or gone) answers at once.

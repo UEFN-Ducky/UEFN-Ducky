@@ -121,6 +121,46 @@ pub(super) async fn import_skill_pack(_api: Arc<Api>, _args: Fields) -> Out {
     Ok(json!({"ok": false, "cancelled": true}))
 }
 
+/// `prompt_save_skill_pack_export(filename, data_base64)`: the system save box for an
+/// exported pack, then the file (always `.ducky-skill-pack` unless a `.zip` was asked for).
+/// ponytail: the box has no owner window (it may open behind Ducky); pass the main
+/// window's handle if that is ever reported.
+pub(super) async fn prompt_save_skill_pack_export(_api: Arc<Api>, args: Fields) -> Out {
+    let (filename, data) = (text(&args, "filename"), text(&args, "data_base64"));
+    tokio::task::spawn_blocking(move || save_pack(&filename, &data)).await.map_err(|e| e.to_string())
+}
+
+#[allow(clippy::disallowed_methods)] // run by spawn_blocking: the dialog and the write block
+fn save_pack(filename: &str, data_base64: &str) -> Value {
+    use base64::Engine;
+    let mut box_ = dialogs::DialogRequest::new(dialogs::DialogKind::Save);
+    box_.save_filename = filename.to_string();
+    // pywebview only allows \w in extensions: `*.ducky-skill-pack` is no filter.
+    box_.filters = ["Skill packs (*.zip)", "All files (*.*)"].iter().filter_map(|f| dialogs::parse_file_type(f).ok()).collect();
+    let dest = match dialogs::show(0, &box_) {
+        Ok(Some(paths)) if !paths.is_empty() => std::path::PathBuf::from(&paths[0]),
+        Ok(_) => return json!({"ok": false, "cancelled": true}),
+        Err(error) => return json!({"ok": false, "error": error}),
+    };
+    let ext = dest.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let mut out = dest;
+    if ext != "zip" && ext != "ducky-skill-pack" || ext == "zip" && filename.ends_with(".ducky-skill-pack") {
+        out.set_extension("ducky-skill-pack");
+    }
+    // Python's `b64decode` drops every character outside the alphabet before decoding.
+    let kept: String = data_base64.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')).collect();
+    let written = base64::engine::general_purpose::STANDARD.decode(kept).map_err(|e| e.to_string()).and_then(|bytes| {
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&out, bytes).map_err(|e| e.to_string())
+    });
+    match written {
+        Ok(()) => json!({"ok": true, "path": out.to_string_lossy(), "filename": out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()}),
+        Err(e) => json!({"ok": false, "error": format!("Save failed: {e}")}),
+    }
+}
+
 /// `memory_report`: this process's memory (`ducky_memory_report`).
 /// ponytail: Python's gc / tracemalloc sections are its own heap's; this process has none.
 pub(super) async fn memory_report(_api: Arc<Api>, _args: Fields) -> Out {

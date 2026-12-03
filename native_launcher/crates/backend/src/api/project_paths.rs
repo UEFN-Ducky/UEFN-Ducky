@@ -111,6 +111,11 @@ pub fn has_uefnproject(root: &Path) -> bool {
     has_file(root, ".uefnproject")
 }
 
+/// A `*.uproject` in `root`: an Unreal project, never an island.
+pub fn has_uproject(root: &Path) -> bool {
+    has_file(root, ".uproject")
+}
+
 /// `project_root_path`: the project root for a pick (the folder, an island's `Content/`
 /// or its `.uefnproject` file).
 pub fn project_root_path(selection: &str) -> Result<PathBuf, String> {

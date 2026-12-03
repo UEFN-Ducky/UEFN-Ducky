@@ -1008,22 +1008,6 @@ class PanelApi(
         with _tabs_lock:
             return _restore_tabs.pop(window_id or "main", [])
 
-    def inspect_project_folder(self, path: str) -> dict[str, Any]:
-        """What Add project would open: root, kind, and any islands one level down."""
-        from frontend.project_kind import FOLDER, islands_inside, resolve_project_root
-
-        try:
-            root, kind = resolve_project_root(path)
-        except (OSError, ValueError) as exc:
-            return {"ok": False, "error": str(exc)}
-        return {
-            "ok": True,
-            "path": str(root),
-            "name": root.name,
-            "kind": kind,
-            "islands": islands_inside(root) if kind == FOLDER else [],
-        }
-
     def report_ui_perf(self, entries: list[dict[str, Any]] | None = None) -> bool:
         """Receive longtask / frame-stall samples from the React perf monitor."""
         try:

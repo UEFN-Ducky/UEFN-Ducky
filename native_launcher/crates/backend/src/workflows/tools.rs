@@ -865,6 +865,37 @@ async fn run_workflow(args: &Value, who: &Value) -> Answer {
     Ok(review_hint(&api, out, &wid, &[]).await)
 }
 
+/// `start_background_run` (`workflow_start` on `/__panel_rpc`): a tool server outside this
+/// process hands an agent's run here, so it lives as long as the app. The caller chat hears
+/// when it ends; one run id starts once.
+pub fn start_background_run(api: Arc<Api>, params: Fields) {
+    static STARTED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+    let s = |name: &str| params.get(name).map(pystr).unwrap_or_default();
+    let (wid, run_id, caller) = (s("workflow_id"), s("run_id"), s("caller"));
+    if !run_id.is_empty() && !STARTED.lock().unwrap_or_else(|e| e.into_inner()).insert(run_id.clone()) {
+        return;
+    }
+    let payload: Fields = params.get("payload").and_then(Value::as_object).into_iter().flatten().filter(|(k, _)| !matches!(k.as_str(), "_person_started" | "_spend_approved")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let start = Start {
+        trigger_id: s("trigger_id"),
+        payload,
+        prompt: s("prompt"),
+        files: params.get("files").filter(|f| f.is_array()).cloned(),
+        caller_conv_id: caller.clone(),
+        run_id: run_id.clone(),
+        // The chat whose ducky called run_workflow: the run's commands go under its say-so.
+        run_chat: s("started_by"),
+        ..Start::default()
+    };
+    let rt = Handle::current();
+    tokio::spawn(async move {
+        let (worker, id) = (api.clone(), wid.clone());
+        let out = tokio::task::spawn_blocking(move || runner::run_workflow(worker, rt, &id, start)).await;
+        let out = out.unwrap_or_else(|why| json!({"ok": false, "error": why.to_string(), "id": wid, "run": run_id}));
+        tell_caller(&api, &caller, &wid, &out).await;
+    });
+}
+
 /// `_record_release_run`'s wait: true once the run started just now is in the live runs
 /// (`release_busy` reads them), false when it ended first or never showed up.
 async fn release_run_seen<T>(workflow_id: &str, run_id: &str, running: &tokio::task::JoinHandle<T>) -> bool {

@@ -24,7 +24,7 @@ def server(monkeypatch):
     calls, fail = [], {"ack": False}
 
     def fake_panel(method, params=None, *, timeout=30.0):
-        # The panel's steer RPCs (panel_httpd._steer_rpc), answered in-process.
+        # The panel's steer RPCs (Ducky-Backend's `/__panel_rpc`), answered in-process.
         calls.append((method, timeout))
         if method == "steer_take":
             return steer.take(params["conv_id"])

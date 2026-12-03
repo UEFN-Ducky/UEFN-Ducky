@@ -31,14 +31,14 @@ pub(crate) type Fields = Map<String, Value>;
 pub(crate) type Out = Result<Value, String>;
 
 /// Every method here, by its name in `api_contract.json`. All are `Anyone`, as Python's
-/// deny lists leave them.
+/// deny lists leave them, but `inspect_project_folder` (this PC only: it reads its disk).
 pub fn methods() -> HashMap<&'static str, Method> {
     macro_rules! table {
         ($($path:path => $name:literal,)*) => {
             HashMap::from([$(($name, Method { run: |api, args| -> Answer { Box::pin($path(api, args)) }, reach: Reach::Anyone }),)*])
         };
     }
-    table! {
+    let mut methods = table! {
         // Settings → Errors / Log: written in `api::reports`, never registered until now.
         reports::get_errors => "get_errors",
         reports::get_log => "get_log",
@@ -103,7 +103,11 @@ pub fn methods() -> HashMap<&'static str, Method> {
         shell::starter_llm_onboard_pending => "starter_llm_onboard_pending",
         shell::open_project_file => "open_project_file",
         profiles::get_agent_profile_editor_catalog => "get_agent_profile_editor_catalog",
-    }
+        calls::prompt_save_skill_pack_export => "prompt_save_skill_pack_export",
+    };
+    let inspect = Method { run: |api, args| -> Answer { Box::pin(projects::inspect_project_folder(api, args)) }, reach: Reach::ThisPc };
+    methods.insert("inspect_project_folder", inspect);
+    methods
 }
 
 /// `str(args[name] or "")`.

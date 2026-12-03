@@ -6,7 +6,7 @@
 //! - `ducky_ui_show` with a `box` (a desktop spotlight on another program's window), until
 //!   [`set_window_prepare`] is given `tools_window::spotlight::prepare_window_show`.
 //!   Hand-off: `tools/mod.rs` `table()` makes that call once lib.rs declares `tools_window`.
-//!   The overlay itself is drawn by the window process (`window_show` stays in `PYTHON_RPC`).
+//!   The overlay itself is drawn by the window process (Ducky-Backend's `/__panel_rpc` relays `window_show` to it).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

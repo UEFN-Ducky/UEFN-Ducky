@@ -1594,39 +1594,6 @@ class PanelApiStoreMixin:
             "data_base64": payload.get("data_base64"),
         }
 
-    def prompt_save_skill_pack_export(self, filename: str, data_base64: str) -> dict[str, Any]:
-        import base64
-
-        win = self._resolve_window()
-        if win is None:
-            return {"ok": False, "error": "No window available"}
-
-        # pywebview only allows \w in extensions — hyphens in *.ducky-skill-pack
-        # raise ValueError before the dialog opens (looked like an instant cancel).
-        dest = self._pick_save_file_webview(
-            win,
-            default_name=filename,
-            file_types=(
-                "Skill packs (*.zip)",
-                "All files (*.*)",
-            ),
-        )
-        if not dest:
-            return {"ok": False, "cancelled": True}
-
-        try:
-            out = _pa.Path(dest)
-            # Prefer the pack extension even when the dialog filter is *.zip.
-            if out.suffix.lower() not in (".zip", ".ducky-skill-pack"):
-                out = out.with_suffix(".ducky-skill-pack")
-            elif out.suffix.lower() == ".zip" and str(filename or "").endswith(".ducky-skill-pack"):
-                out = out.with_suffix(".ducky-skill-pack")
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(base64.b64decode(data_base64 or ""))
-            return {"ok": True, "path": str(out), "filename": out.name}
-        except Exception as e:
-            return {"ok": False, "error": f"Save failed: {e}"}
-
     def import_skill_pack(self, pack_id: str = "", replace: bool = False) -> dict[str, Any]:
         """Legacy path-based import (file dialog). Prefer import_skill_pack_bytes from the UI."""
 

@@ -252,29 +252,24 @@ fn a_question_goes_to_the_rust_broker_and_its_answer_comes_back() {
 }
 
 #[test]
-fn pythons_rpc_methods_and_other_pcs_stay_on_python() {
-    for (host, body) in [
-        ("127.0.0.1:4199", r#"{"method": "steer_take", "args": ["c1"]}"#),
-        ("127.0.0.1:4199", r#"{"method": "window_show", "params": {}}"#),
-        ("127.0.0.1:4199", "not json"),
-        ("pc.uefnducky.org", r#"{"method": "ask_user", "params": {}}"#),
-    ] {
-        let (srv, py_seen, _rs) = broker_moved("from-rust");
-        assert!(rpc(srv.addr(), host, body).ends_with("from-python"), "{host} {body}");
-        assert!(String::from_utf8(py_seen.join().unwrap()).unwrap().ends_with(body), "{body}");
+fn every_rpc_from_this_pc_goes_to_rust_and_other_pcs_stay_on_python() {
+    for body in [r#"{"method": "steer_take", "args": ["c1"]}"#, r#"{"method": "window_show", "params": {}}"#, "not json"] {
+        let (srv, _py, rs_seen) = broker_moved("from-rust");
+        assert!(rpc(srv.addr(), "127.0.0.1:4199", body).ends_with("from-rust"), "{body}");
+        assert!(String::from_utf8(rs_seen.join().unwrap()).unwrap().ends_with(body), "{body}");
     }
+    let body = r#"{"method": "ask_user", "params": {}}"#;
+    let (srv, py_seen, _rs) = broker_moved("from-rust");
+    assert!(rpc(srv.addr(), "pc.uefnducky.org", body).ends_with("from-python"));
+    assert!(String::from_utf8(py_seen.join().unwrap()).unwrap().ends_with(body));
 }
 
 #[test]
-fn a_re_poll_leg_goes_to_the_broker_that_gave_its_id() {
+fn a_re_poll_leg_goes_to_the_rust_broker() {
     let (srv, _py, rs_seen) = broker_moved(r#"{"pending": true, "request_id": "r1"}"#);
     let resp = get(srv.addr(), "GET /__panel_rpc?id=r1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(resp.starts_with("HTTP/1.1 200") && resp.ends_with(r#""request_id": "r1"}"#), "{resp}");
     assert!(String::from_utf8(rs_seen.join().unwrap()).unwrap().starts_with("GET /__panel_rpc?id=r1"));
-    // Rust never gave this id (a desktop spotlight's): Python answers the leg.
-    let (srv, py_seen, _rs) = broker_moved(r#"{"result": {"error": "unknown request_id"}}"#);
-    assert!(get(srv.addr(), "GET /__panel_rpc?id=py1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").ends_with("from-python"));
-    assert!(String::from_utf8(py_seen.join().unwrap()).unwrap().starts_with("GET /__panel_rpc?id=py1"));
 }
 
 #[test]

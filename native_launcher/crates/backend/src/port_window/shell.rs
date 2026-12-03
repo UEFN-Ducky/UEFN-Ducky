@@ -20,7 +20,7 @@ static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 /// The shell's address (`panel_bind.panel_port` less one: `UEFN_DUCKY_PANEL_PORT`, else
 /// the pair in `panel_port.json`, else 4200).
 #[allow(clippy::disallowed_methods)] // one small file, read per window call
-fn shell_base() -> String {
+pub fn shell_base() -> String {
     let pinned = std::env::var("UEFN_DUCKY_PANEL_PORT").ok().and_then(|p| p.trim().parse::<i64>().ok()).filter(|p| *p != 0);
     let saved = || {
         let file: Value = std::fs::read(crate::app_data_dir().join("panel_port.json")).ok().and_then(|b| serde_json::from_slice(&b).ok())?;

@@ -135,39 +135,27 @@ def test_an_agent_waiting_on_a_busy_chat_queues_instead_of_replacing_its_turn(mo
     assert sent[0]["queue_if_busy"] is True and not sent[0].get("force")
 
 
-def test_the_bridge_asks_the_panel_which_chats_run_and_stops_them_there(monkeypatch, tmp_path) -> None:
+def test_the_bridge_asks_the_panel_which_chats_run_and_stops_them_there(monkeypatch) -> None:
     # Oct 21 2026: from the MCP bridge a Codex lead saw its busy member as idle and sent all its
     # parallel work into it, and ducky_agent_stop stopped nothing: the agents run in the panel.
-    from backend.panel import rpc
-    from frontend.ui_web import panel_httpd
-
-    monkeypatch.setattr(panel_httpd, "_server", None)
-    monkeypatch.setattr(panel_httpd, "_root", None)
-    monkeypatch.setattr(panel_httpd, "PANEL_UI_HTTP_PORT", 0)
-    monkeypatch.setattr(panel_httpd, "verify_panel_dist", lambda _root: None)
-    panel_httpd.start_panel_ui_server(tmp_path)
-    server = panel_httpd._server
-    monkeypatch.setattr(rpc, "_RPC_URL", f"http://127.0.0.1:{server.server_address[1]}/__panel_rpc")
+    # The panel side (`agent_runs` on /__panel_rpc) is Ducky-Backend's.
     asked: list[str] = []
 
-    def panel_state(cancel="", by_user=True):
-        asked.append(cancel)
-        return {"running": [] if cancel else ["member"], "parents": {"member": "lead"}}
+    def panel(method, params, timeout=30.0):
+        assert method == "agent_runs"
+        asked.append(params["cancel"])
+        return {"running": [] if params["cancel"] else ["member"], "parents": {"member": "lead"}}
 
-    patch_turns(monkeypatch, "run_state", panel_state)
+    monkeypatch.setattr("backend.panel.rpc.panel_rpc", panel)
     patch_turns(monkeypatch, "_panel_runs_cache", (float("-inf"), None))
-    try:
-        assert not state.is_agent_running("member")  # not the bridge: this process's own runs
-        assert asked == []
-        monkeypatch.setenv("UEFN_DUCKY_MCP_BRIDGE", "1")
-        assert state.is_agent_running("member") and state.list_running_agents() == ["member"]
-        assert state.linked_children_of("lead") == ["member"] and state.linked_parent_of("member") == "lead"
-        assert asked == [""]  # one question, kept for a second
-        state.cancel_agent("member")
-        assert asked == ["", "member"] and not state.is_agent_running("member")
-    finally:
-        server.shutdown()
-        server.server_close()
+    assert not state.is_agent_running("member")  # not the bridge: this process's own runs
+    assert asked == []
+    monkeypatch.setenv("UEFN_DUCKY_MCP_BRIDGE", "1")
+    assert state.is_agent_running("member") and state.list_running_agents() == ["member"]
+    assert state.linked_children_of("lead") == ["member"] and state.linked_parent_of("member") == "lead"
+    assert asked == [""]  # one question, kept for a second
+    state.cancel_agent("member")
+    assert asked == ["", "member"] and not state.is_agent_running("member")
 
 
 def test_a_picture_send_parked_behind_a_stopped_turn_runs_once_idle(monkeypatch) -> None:

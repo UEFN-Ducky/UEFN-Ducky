@@ -162,10 +162,6 @@ pub const QUESTION_BROKER: &[&str] = &[
     "/__panel_api/ui_rpc_active",
 ];
 
-/// `/__panel_rpc` methods that are not the broker's: they stay on the Python backend even
-/// when the broker moved (the held messages, workflow and agent runs, the Tk spotlight).
-pub const PYTHON_RPC: &[&str] = &["steer_take", "steer_ack", "steer_pending", "workflow_start", "agent_runs", "window_show"];
-
 /// True when the Rust backend answers this path.
 pub fn is_rust(path: &str) -> bool {
     routed(RUST_PATHS, path) || switched(path)
@@ -182,14 +178,6 @@ pub fn goes_to_rust(head: &Head) -> bool {
 /// the Rust backend's too (which still refuses it what only this PC may call).
 fn to_rust(paths: &[&str], head: &Head, remote_signed_in: bool) -> bool {
     (routed(paths, &head.path) || switched(&head.path)) && (head.local || remote_signed_in || !head.path.starts_with("/__panel"))
-}
-
-/// Where one `POST /__panel_rpc` goes once the broker moved: Rust, unless its method is
-/// one of [`PYTHON_RPC`] (or the body is no JSON object, which Python refuses as before).
-pub fn rpc_goes_to_rust(body: &[u8]) -> bool {
-    let payload: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-    let method = payload["method"].as_str().map(str::trim).unwrap_or_default();
-    payload.is_object() && !PYTHON_RPC.contains(&method)
 }
 
 /// The Host header names this PC (`panel_httpd.host_is_local`).
@@ -209,8 +197,6 @@ fn routed(paths: &[&str], path: &str) -> bool {
     paths.iter().any(|p| if p.ends_with('/') { path.starts_with(p) } else { path == *p })
 }
 const MAX_HEAD: usize = 64 * 1024;
-/// A `/__panel_rpc` body read whole to pick its backend (a question with its options).
-const MAX_RPC_BODY: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GateState {
@@ -456,19 +442,7 @@ fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
         None => return respond(&mut client, 400, "text/plain", b"bad request", false),
     };
     // A request that got this far past an owned remote sign-in was authorized by it.
-    let mut to_rust = to_rust(routes.rust_paths, &head, routes.remote.is_some());
-    if to_rust && head.path == "/__panel_rpc" && head.method == "POST" {
-        // The method picks the backend: read the whole (small) body first.
-        let want = content_length(&buf[..end]).filter(|n| *n <= MAX_RPC_BODY).unwrap_or(0);
-        while buf.len() < end + want {
-            let n = client.read(&mut chunk)?;
-            if n == 0 {
-                return Ok(());
-            }
-            buf.extend_from_slice(&chunk[..n]);
-        }
-        to_rust = rpc_goes_to_rust(&buf[end..]);
-    }
+    let to_rust = to_rust(routes.rust_paths, &head, routes.remote.is_some());
     client.set_read_timeout(None)?;
     let mut viewer = None;
     if let Some(auth) = &routes.remote {
@@ -489,16 +463,7 @@ fn route(mut client: TcpStream, routes: &Routes, head: &Head, buf: &[u8], to_rus
     let (roots, gate, rust) = (&routes.roots, &routes.gate, &routes.rust);
     // Rust down or mid-restart: the connect fails and Python answers, as before the move.
     if let Some(upstream) = rust.now().filter(|_| to_rust).and_then(connect) {
-        if head.path == "/__panel_rpc" && head.method == "GET" {
-            // A re-poll leg of a request Python's broker gave (a desktop spotlight) is Python's.
-            if let Some(answer) = rust_leg(upstream, buf) {
-                client.write_all(&answer)?;
-                let _ = client.shutdown(Shutdown::Both);
-                return Ok(());
-            }
-        } else {
-            return tunnel(client, upstream, buf);
-        }
+        return tunnel(client, upstream, buf);
     }
     let backend = is_backend(head);
     // The Python server answers more than /api and /__ (plugin panels' kit CSS/JS sat on 404:
@@ -608,37 +573,6 @@ fn query_value(raw: &[u8], name: &str) -> Option<String> {
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
-}
-
-/// The `Content-Length` of a request or response head.
-fn content_length(head: &[u8]) -> Option<usize> {
-    std::str::from_utf8(head).ok()?.split("\r\n").find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim().eq_ignore_ascii_case("content-length").then(|| value.trim().parse().ok())?
-    })
-}
-
-/// The Rust backend's whole answer to a `/__panel_rpc` re-poll leg, or None when it never
-/// gave that id (`unknown request_id`) or did not answer: then Python's broker has it.
-fn rust_leg(mut upstream: TcpStream, request: &[u8]) -> Option<Vec<u8>> {
-    // A leg waits 20 s at most for its answer.
-    upstream.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
-    upstream.write_all(request).ok()?;
-    let (mut answer, mut chunk) = (Vec::new(), [0u8; 4096]);
-    let end = loop {
-        if let Some(i) = find(&answer, b"\r\n\r\n") {
-            break i + 4;
-        }
-        let n = upstream.read(&mut chunk).ok().filter(|n| *n > 0)?;
-        answer.extend_from_slice(&chunk[..n]);
-    };
-    let want = end + content_length(&answer[..end])?;
-    while answer.len() < want {
-        let n = upstream.read(&mut chunk).ok().filter(|n| *n > 0)?;
-        answer.extend_from_slice(&chunk[..n]);
-    }
-    let _ = upstream.shutdown(Shutdown::Both);
-    find(&answer[end..], b"unknown request_id").is_none().then_some(answer)
 }
 
 fn connect(addr: SocketAddr) -> Option<TcpStream> {
@@ -773,17 +707,6 @@ mod tests {
     #[test]
     fn the_question_broker_moves_to_rust_as_one() {
         assert!(QUESTION_BROKER.iter().all(|path| is_rust(path)), "every QUESTION_BROKER path is Rust's");
-    }
-
-    #[test]
-    fn an_rpc_goes_to_rust_unless_python_keeps_its_method() {
-        assert!(rpc_goes_to_rust(br#"{"method": "ask_user", "params": {}}"#));
-        assert!(rpc_goes_to_rust(br#"{"method": "question_gate", "params": {"conv_id": "c"}}"#));
-        assert!(!rpc_goes_to_rust(br#"{"method": " steer_take ", "args": ["c"]}"#));
-        assert!(!rpc_goes_to_rust(br#"{"method": "window_show", "params": {}}"#));
-        assert!(!rpc_goes_to_rust(b"not json") && !rpc_goes_to_rust(b"[1]"));
-        assert_eq!(content_length(b"POST / HTTP/1.1\r\ncontent-length: 12\r\n\r\n"), Some(12));
-        assert_eq!(content_length(b"GET / HTTP/1.1\r\n\r\n"), None);
     }
 
     #[test]

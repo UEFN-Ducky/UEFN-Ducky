@@ -387,6 +387,7 @@ dependencies = [
  "base64 0.22.1",
  "blake2",
  "caseless",
+ "dialogs",
  "ed25519-dalek",
  "flate2",
  "hkdf",

@@ -775,58 +775,6 @@ async def _record_release_run(plugin: str, workflow_id: str, known: set[str], ru
         await asyncio.sleep(0.05)
 
 
-# run_id -> the thread running it here: a start request asked again (its first answer came
-# late) finds the run it already started. ponytail: ids are kept for the app's life (a few
-# per session); prune finished ones if that ever grows.
-_STARTED: dict[str, threading.Thread] = {}
-_STARTED_LOCK = threading.Lock()
-
-
-def start_background_run(workflow_id: str, run_id: str, caller: str, *, prompt: str = "",
-                         files: list[Any] | None = None, payload: dict[str, Any] | None = None,
-                         trigger_id: str = "", started_by: str = "") -> threading.Thread:
-    """Run a workflow on its own thread in this process; the caller chat hears when it ends.
-    The app calls this for agents (``workflow_start`` on ``/__panel_rpc``): a run inside the
-    shared tool server died with it ("The process running this workflow ended") whenever that
-    server restarted or idled out, Nov 3 2026, five releases in one morning.
-
-    One run id starts once: asked again, it returns the thread already running it."""
-    from backend.automations.runner import public_payload
-    from backend.automations.runner import run_workflow as _run
-
-    def work() -> None:
-        # The chat whose ducky called run_workflow (the tool server's own identity, never a
-        # chat named in the call): the run's commands go under its say-so. Without it the app
-        # thread had no chat, and a release's filled-in command waited on a card nobody saw
-        # (Nov 6 2026, run b9e7b5512e59).
-        token = None
-        if started_by:
-            from backend.workspace.identity import RunContext, bind
-
-            token = bind(RunContext(run_id=run_id, conv_id=started_by))
-        try:
-            out = _run(workflow_id, trigger_id=trigger_id, payload=public_payload(payload), prompt=prompt,
-                       files=files, caller_conv_id=caller, run_id=run_id)
-        except Exception as exc:
-            out = {"ok": False, "error": str(exc), "id": workflow_id, "run": run_id}
-        finally:
-            if token is not None:
-                from backend.workspace.identity import reset
-
-                reset(token)
-        _tell_caller(caller, workflow_id, out)
-
-    with _STARTED_LOCK:
-        if run_id and run_id in _STARTED:
-            return _STARTED[run_id]
-        thread = threading.Thread(target=contextvars.copy_context().run, args=(work,),
-                                  name=f"workflow-{workflow_id}-{run_id}", daemon=True)
-        if run_id:
-            _STARTED[run_id] = thread
-        thread.start()
-    return thread
-
-
 # How long each ask waits: a late first answer is asked again (the app starts a run id once).
 _APP_START_WAITS = (10.0, 30.0)
 
