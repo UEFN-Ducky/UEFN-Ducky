@@ -1,7 +1,8 @@
 //! Linux and macOS launch: one launcher per user, through a Unix socket in `$XDG_RUNTIME_DIR`. A second
-//! launch sends `focus` and its argv there and exits; the first starts the Python app the way
-//! `fallback()` does (`repoint::Spawn::python`) and stays to answer later launches until the
-//! app exits. A later launch's argv goes on to the living panel over the same loopback
+//! launch sends `focus` and its argv there and exits; the first opens the launcher's own
+//! window with the Python app headless behind it (`unix_ui`), or, when that can't start,
+//! the Python window (`repoint::Spawn::python`), and stays to answer later launches until
+//! the app exits. A later launch's argv goes on to the living panel over the same loopback
 //! hand-off Windows uses (`ducky_instance::decide_launch`), which also raises its window.
 
 use std::ffi::{OsStr, OsString};
@@ -162,8 +163,16 @@ pub fn run(args: Vec<OsString>) -> u8 {
             return exit::OK;
         }
     }
+    if let Some(code) = crate::unix_ui::run(&args) {
+        return code;
+    }
+    python_window(&args)
+}
+
+/// The Python app with its own window, the launcher waiting on it (the splash meanwhile).
+fn python_window(args: &[OsString]) -> u8 {
     let exe = std::env::current_exe().unwrap_or_default();
-    let mut cmd = repoint::Spawn::python(repoint::sibling_stub(&exe), &args, "linux_launcher").command();
+    let mut cmd = repoint::Spawn::python(repoint::sibling_stub(&exe), args, "linux_launcher").command();
     let me = std::process::id();
     cmd.env(SPLASH_PID_ENV, me.to_string());
     let Ok(mut child) = cmd.spawn() else {

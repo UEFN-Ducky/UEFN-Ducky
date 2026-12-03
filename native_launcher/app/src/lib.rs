@@ -17,6 +17,8 @@ pub mod trim;
 mod spell;
 #[cfg(windows)]
 mod ui;
+#[cfg(unix)]
+mod unix_ui;
 
 use std::ffi::OsString;
 use std::time::Duration;

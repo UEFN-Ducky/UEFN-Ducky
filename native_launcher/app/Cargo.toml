@@ -29,6 +29,11 @@ serde_json = "1"
 base64 = "0.22"
 png = "0.18"
 
+# The Mac and Linux window (`unix_ui.rs`): WKWebView / WebKitGTK.
+[target.'cfg(unix)'.dependencies]
+tao = "0.34"
+wry = "0.53"
+
 # The same versions as crates/window, so the EXE links one `windows` crate.
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.38"

@@ -1,0 +1,411 @@
+//! The Mac and Linux window: a wry WebView (WebKitGTK / WKWebView) on the launcher's UI
+//! port, with `shim.js` as on Windows. The Python app runs headless behind it
+//! (`uefn-ducky --backend`) and `Ducky-Backend` beside it answers every method it serves
+//! (`server::RUST_METHODS`, over HTTP and over this bridge), as `ui.rs` does on Windows.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use supervisor::protocol::{BackendMsg, Hello};
+use supervisor::{StartError, Step, Supervisor};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::run_return::EventLoopExtRunReturn;
+use tao::window::{ResizeDirection, Window, WindowBuilder};
+use wry::WebView;
+
+use crate::page::{Action, Bridge};
+use crate::{exit, repoint, start};
+
+const TITLE: &str = "UEFN Ducky";
+const RUST_BACKEND: &str = "Ducky-Backend";
+/// Same names as `ui.rs`: the Python backend binds an internal port behind this one.
+const BACKEND_EXE_ENV: &str = "UEFN_DUCKY_BACKEND_EXE";
+const BACKEND_UI_PORT_ENV: &str = "UEFN_DUCKY_BACKEND_UI_PORT";
+const SUP_POLL: Duration = Duration::from_millis(10);
+
+/// `shim.js` talks to `window.chrome.webview` (WebView2); wry gives `window.ipc` and
+/// `evaluate_script`. Injected before the shim.
+const WRY_ADAPTER_JS: &str = r#"(function () {
+  if (window.chrome && window.chrome.webview) return;
+  var ls = [];
+  window.chrome = window.chrome || {};
+  window.chrome.webview = {
+    postMessage: function (s) { window.ipc.postMessage(typeof s === "string" ? s : JSON.stringify(s)); },
+    addEventListener: function (t, f) { if (t === "message") ls.push(f); },
+  };
+  window.__duckyPost = function (m) { ls.forEach(function (f) { f({ data: m }); }); };
+})();"#;
+
+enum UserEvent {
+    /// One `postMessage` text from the page.
+    Page(String),
+    /// The Python backend's first hello, or why it never came.
+    Started(Result<Hello, StartError>),
+    /// A later line or end from either backend.
+    Step(Step),
+    /// `Ducky-Backend` said hello with its window-only methods (None: it is gone).
+    Rust(Option<Vec<String>>),
+}
+
+enum ToSup {
+    Call { id: String, name: String, args: Vec<Value> },
+}
+
+/// What the bridge sends to Rust: its window-only methods plus every method the UI port
+/// routes to it (`server::RUST_METHODS`), the same set as on Windows.
+pub fn rust_names(window: Vec<String>) -> HashSet<String> {
+    let http = server::RUST_METHODS.lines().map(str::trim).filter(|m| !m.is_empty()).map(String::from);
+    window.into_iter().chain(http).collect()
+}
+
+/// `UEFN_DUCKY_BACKEND_EXE`, else the `uefn-ducky` stub beside this launcher.
+fn python_exe(launcher: &Path) -> PathBuf {
+    std::env::var_os(BACKEND_EXE_ENV).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| repoint::sibling_stub(launcher))
+}
+
+/// One backend kept alive on its own thread: page calls from `rx` go to its stdin, its
+/// results and (for the Python one, `primary`) events come back as [`UserEvent`]s, and
+/// each hello opens `gate` to its origin.
+fn supervise(cfg: supervisor::Config, gate: Arc<server::Gate>, rx: Receiver<ToSup>, ui: EventLoopProxy<UserEvent>) {
+    let primary = cfg.primary;
+    let post = |e: UserEvent| {
+        let _ = ui.send_event(e);
+    };
+    let open = |h: &Hello| {
+        if let Some(addr) = server::origin_addr(&h.origin) {
+            gate.release(addr);
+        }
+    };
+    let gone = |end: Step| {
+        gate.close();
+        post(if primary { UserEvent::Step(end) } else { UserEvent::Rust(None) });
+    };
+    let mut sup = match Supervisor::start(cfg) {
+        Ok(s) => s,
+        Err(e) if primary => return post(UserEvent::Started(Err(e))),
+        Err(e) => return gone(Step::Fatal(e)),
+    };
+    let hello = sup.hello().cloned().expect("started supervisor has a hello");
+    open(&hello);
+    post(if primary { UserEvent::Started(Ok(hello)) } else { UserEvent::Rust(Some(hello.window_methods)) });
+    loop {
+        loop {
+            match rx.try_recv() {
+                Ok(ToSup::Call { id, name, args }) => {
+                    if let Err(e) = sup.call(&id, &name, &args) {
+                        post(UserEvent::Step(Step::Msg(BackendMsg::Result { id, result: Err(format!("backend: {e}")) })));
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    sup.shutdown("launcher exit");
+                    return gate.close();
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        match sup.next(SUP_POLL) {
+            Step::Idle => {}
+            Step::Msg(msg @ BackendMsg::Result { .. }) => post(UserEvent::Step(Step::Msg(msg))),
+            Step::Msg(msg @ BackendMsg::Event { .. }) if primary => post(UserEvent::Step(Step::Msg(msg))),
+            Step::Msg(_) => {}
+            Step::Restarted(h) => {
+                gate.hold();
+                open(&h);
+                post(if primary { UserEvent::Step(Step::Restarted(h)) } else { UserEvent::Rust(Some(h.window_methods)) });
+            }
+            end @ (Step::Exited | Step::Fatal(_)) => return gone(end),
+        }
+    }
+}
+
+fn start_backend(cfg: supervisor::Config, gate: Arc<server::Gate>, ui: EventLoopProxy<UserEvent>) -> (Sender<ToSup>, JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel();
+    (tx, std::thread::spawn(move || supervise(cfg, gate, rx, ui)))
+}
+
+fn resize_direction(edge: &str) -> Option<ResizeDirection> {
+    Some(match edge.trim().to_ascii_lowercase().as_str() {
+        "n" | "top" => ResizeDirection::North,
+        "s" | "bottom" => ResizeDirection::South,
+        "e" | "right" => ResizeDirection::East,
+        "w" | "left" => ResizeDirection::West,
+        "ne" => ResizeDirection::NorthEast,
+        "nw" => ResizeDirection::NorthWest,
+        "se" => ResizeDirection::SouthEast,
+        "sw" => ResizeDirection::SouthWest,
+        _ => return None,
+    })
+}
+
+/// A window call the launcher answers itself (the same answers as `windows.rs`).
+/// ponytail: the system's own title bar and frame stay (no page-drawn chrome), so the
+/// caption menu and the text menu pick are no-ops here.
+fn native_op(w: &Window, op: shim::NativeOp) -> Value {
+    use shim::NativeOp::*;
+    match op {
+        GetWindowBounds => {
+            let (p, s) = (w.outer_position().unwrap_or_default(), w.outer_size());
+            json!({"x": p.x, "y": p.y, "width": s.width, "height": s.height, "scale": w.scale_factor()})
+        }
+        SetWindowBounds { x, y, width, height } => {
+            w.set_outer_position(tao::dpi::PhysicalPosition::new(x, y));
+            w.set_inner_size(tao::dpi::PhysicalSize::new(width.max(1) as u32, height.max(1) as u32));
+            Value::Null
+        }
+        UsesNativeWindowChrome => json!(false),
+        BeginMove => json!(w.drag_window().is_ok()),
+        BeginResize { edge, .. } => json!(resize_direction(&edge).is_some_and(|d| w.drag_resize_window(d).is_ok())),
+        ShowMenu => json!(false),
+        IsMaximized => json!(w.is_maximized()),
+        ToggleMaximize => {
+            let to = !w.is_maximized();
+            w.set_maximized(to);
+            json!(to)
+        }
+        Minimize => {
+            w.set_minimized(true);
+            Value::Null
+        }
+        Hide => {
+            w.set_visible(false);
+            Value::Null
+        }
+        MenuPick { .. } => json!({"ok": false}),
+    }
+}
+
+/// Everything the event loop owns.
+struct App {
+    window: Window,
+    webview: WebView,
+    server: server::Server,
+    app_data: PathBuf,
+    bridge: Bridge,
+    to_py: Option<Sender<ToSup>>,
+    to_rust: Option<Sender<ToSup>>,
+    rust_names: HashSet<String>,
+    /// Set when the loop should end: the exit code, and whether to open the Python window.
+    end: Option<(u8, bool)>,
+}
+
+impl App {
+    fn post_page(&self, msg: &str) {
+        let _ = self.webview.evaluate_script(&format!("window.__duckyPost&&window.__duckyPost({msg})"));
+    }
+
+    fn send_call(&self, id: String, name: String, args: Vec<Value>) -> bool {
+        // Methods Rust serves go to its stdin; Rust down: Python.
+        let rust = self.to_rust.as_ref().filter(|_| self.rust_names.contains(&name));
+        rust.or(self.to_py.as_ref()).is_some_and(|tx| tx.send(ToSup::Call { id, name, args }).is_ok())
+    }
+
+    fn run_actions(&self, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::Page(msg) => self.post_page(&msg),
+                // ponytail: no pop-out windows here yet; their answers have no page.
+                Action::PageTo { .. } => {}
+                Action::Native { id, op } => self.post_page(&shim::result_message(&id, Ok(native_op(&self.window, op)))),
+                Action::Backend { id, name, args } => {
+                    let page_call = id.starts_with(shim::PAGE_ID_PREFIX);
+                    if !self.send_call(id.clone(), name, args) && page_call {
+                        self.post_page(&shim::result_message(&id, Err("backend is not running".into())));
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_event(&mut self, name: &str, data: Value) {
+        match name {
+            "quit" => self.window.set_visible(false),
+            "show" => {
+                self.window.set_visible(true);
+                self.window.set_minimized(false);
+                self.window.set_focus();
+            }
+            "title" => {
+                if let Some(t) = data.get("title").and_then(Value::as_str) {
+                    self.window.set_title(t);
+                }
+            }
+            "dialog" => {
+                if let Some((id, value)) = crate::dialog::answer(&data, |req| dialogs::show(0, req)) {
+                    self.send_call(id, "__dialog_result".into(), vec![value]);
+                }
+            }
+            // ponytail: no tray or pop-out windows on Mac/Linux yet.
+            "toast" | "window_open" | "window_close" | "window_raise" => {}
+            _ => self.post_page(&shim::event_message(name, &data)),
+        }
+    }
+
+    fn on_user(&mut self, e: UserEvent) {
+        match e {
+            UserEvent::Page(text) => {
+                let actions = self.bridge.on_page_message(&text);
+                self.run_actions(actions);
+            }
+            UserEvent::Started(Ok(hello)) => {
+                if hello.handoff {
+                    // Another Ducky took this launch.
+                    self.end = Some((exit::OK, false));
+                    return;
+                }
+                self.bridge.on_hello(&hello);
+                // A version newer than current.json (downloaded since): its own UI first.
+                if let Some(dist) = start::hello_dist(&self.app_data, &hello.app_version) {
+                    self.server.prefer_root(dist);
+                }
+            }
+            UserEvent::Started(Err(e)) => {
+                let code = start::contract_code(e.code);
+                self.end = Some((code, repoint::is_fallback_code(code)));
+            }
+            UserEvent::Step(Step::Msg(BackendMsg::Result { id, result })) => {
+                let actions = self.bridge.on_result(&id, &result);
+                self.run_actions(actions);
+            }
+            UserEvent::Step(Step::Msg(BackendMsg::Event { name, data })) => self.on_event(&name, data),
+            UserEvent::Step(Step::Restarted(h)) => self.bridge.on_hello(&h),
+            UserEvent::Step(Step::Exited) => self.end = Some((exit::OK, false)),
+            UserEvent::Step(Step::Fatal(e)) => self.end = Some((start::contract_code(e.code), false)),
+            UserEvent::Step(_) => {}
+            UserEvent::Rust(Some(names)) => self.rust_names = rust_names(names),
+            UserEvent::Rust(None) => {
+                self.rust_names.clear();
+                self.to_rust = None;
+            }
+        }
+    }
+}
+
+fn build_webview(window: &Window, url: &str, proxy: EventLoopProxy<UserEvent>) -> wry::Result<WebView> {
+    let builder = wry::WebViewBuilder::new()
+        .with_url(url)
+        .with_initialization_script(WRY_ADAPTER_JS)
+        .with_initialization_script(shim::SHIM_JS)
+        .with_ipc_handler(move |req: wry::http::Request<String>| {
+            let _ = proxy.send_event(UserEvent::Page(req.into_body()));
+        });
+    #[cfg(target_os = "macos")]
+    return builder.build(window);
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = window.default_vbox().ok_or(wry::Error::MessageSender)?;
+        builder.build_gtk(vbox)
+    }
+}
+
+/// Run Ducky in this window. `None`: this start can't (no built UI, the UI port taken, no
+/// window): the caller opens the Python window instead. `Some(code)` with the exit code.
+pub fn run(args: &[OsString]) -> Option<u8> {
+    let launcher = std::env::current_exe().unwrap_or_default();
+    let app_data = ducky_instance::Config::from_env().map(|c| c.app_data).unwrap_or_default();
+    let py_exe = python_exe(&launcher);
+    let dist = start::ui_dist(&py_exe, &app_data)?;
+    let port = server::port::pick_panel_port(&app_data).ui_port();
+    let server = server::Server::bind(port, dist, server::DEFAULT_HOLD).ok()?;
+
+    let mut argv = vec![repoint::LAUNCHER_EXE.to_string()];
+    argv.extend(args.iter().map(|a| a.to_string_lossy().into_owned()));
+    let hidden = std::env::var(autostart::START_HIDDEN_ENV).ok();
+    let plan = autostart::plan(&argv, hidden.as_deref());
+
+    let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let window = WindowBuilder::new()
+        .with_title(TITLE)
+        .with_visible(plan.show_window)
+        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0))
+        .build(&event_loop)
+        .ok()?;
+    let webview = build_webview(&window, &format!("http://127.0.0.1:{port}/"), event_loop.create_proxy()).ok()?;
+
+    let mut threads = Vec::new();
+    let rust_exe = launcher.with_file_name(RUST_BACKEND);
+    let to_rust = rust_exe.is_file().then(|| {
+        let (tx, t) = start_backend(supervisor::Config::helper(rust_exe, &app_data), server.rust_gate().clone(), event_loop.create_proxy());
+        threads.push(t);
+        tx
+    });
+    let mut cfg = supervisor::Config::ducky(&py_exe, &plan.argv[1..], &app_data);
+    cfg.env = plan.backend_env.clone();
+    cfg.env.push((repoint::NATIVE_CHILD_ENV.into(), "1".into()));
+    cfg.env.push((BACKEND_UI_PORT_ENV.into(), "0".into()));
+    if std::env::var_os(repoint::LAUNCHER_ENV).is_none() {
+        cfg.env.push((repoint::LAUNCHER_ENV.into(), launcher.to_string_lossy().into_owned()));
+    }
+    let (to_py, t) = start_backend(cfg, server.gate().clone(), event_loop.create_proxy());
+    threads.push(t);
+
+    let mut app = App {
+        window,
+        webview,
+        server,
+        app_data,
+        bridge: Bridge::new(shim::cache::default_path().map(|p| shim::cache::StartupCache::load(p, crate::APP_VERSION))),
+        to_py: Some(to_py),
+        to_rust,
+        rust_names: HashSet::new(),
+        end: None,
+    };
+    event_loop.run_return(|event, _, flow| {
+        *flow = ControlFlow::Wait;
+        match event {
+            Event::UserEvent(e) => app.on_user(e),
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => app.end = Some((exit::OK, false)),
+            _ => {}
+        }
+        if app.end.is_some() {
+            *flow = ControlFlow::Exit;
+        }
+    });
+    let (code, python_window) = app.end.unwrap_or((exit::OK, false));
+    // Closing the call channels is each backend's bye; wait for both to stop.
+    app.window.set_visible(false);
+    drop(app);
+    for t in threads {
+        let _ = t.join();
+    }
+    if python_window {
+        return None;
+    }
+    Some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_gets_its_window_methods_and_every_http_method() {
+        let names = rust_names(vec!["get_mcp_config".into()]);
+        assert!(names.contains("get_mcp_config") && names.contains("get_settings"));
+        assert!(!names.contains("__window_hidden") && !names.contains(""));
+        // The bridge sends Rust every method the UI port does (the same list as Windows).
+        let http = server::RUST_METHODS.lines().map(str::trim).filter(|m| !m.is_empty());
+        assert!(http.clone().count() > 400 && http.clone().all(|m| names.contains(m)));
+    }
+
+    #[test]
+    fn resize_edges_map_to_directions() {
+        assert!(matches!(resize_direction("se"), Some(ResizeDirection::SouthEast)));
+        assert!(matches!(resize_direction(" N "), Some(ResizeDirection::North)));
+        assert!(resize_direction("middle").is_none());
+    }
+
+    #[test]
+    fn the_adapter_runs_before_the_shim_and_feeds_it() {
+        assert!(WRY_ADAPTER_JS.contains("window.ipc.postMessage") && WRY_ADAPTER_JS.contains("__duckyPost"));
+        assert!(shim::SHIM_JS.contains("window.chrome && window.chrome.webview"));
+    }
+}
