@@ -1145,6 +1145,7 @@ dependencies = [
  "bounds",
  "dialogs",
  "ducky-instance",
+ "png",
  "report",
  "serde_json",
  "server",

@@ -223,7 +223,7 @@ fn web_error_name(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> String {
     name.to_string()
 }
 
-fn arg_str(args: &[Value], i: usize) -> String {
+pub(super) fn arg_str(args: &[Value], i: usize) -> String {
     match args.get(i) {
         Some(Value::String(s)) => s.trim().to_string(),
         Some(Value::Null) | None => String::new(),
@@ -231,7 +231,7 @@ fn arg_str(args: &[Value], i: usize) -> String {
     }
 }
 
-fn arg_f64(args: &[Value], i: usize) -> f64 {
+pub(super) fn arg_f64(args: &[Value], i: usize) -> f64 {
     match args.get(i) {
         Some(Value::String(s)) => s.trim().parse().unwrap_or(0.0),
         Some(v) => v.as_f64().filter(|f| f.is_finite()).unwrap_or(0.0),
@@ -240,7 +240,7 @@ fn arg_f64(args: &[Value], i: usize) -> f64 {
 }
 
 /// Python's `bool(x)` with a default for a missing argument.
-fn arg_bool(args: &[Value], i: usize, default: bool) -> bool {
+pub(super) fn arg_bool(args: &[Value], i: usize, default: bool) -> bool {
     match args.get(i) {
         None => default,
         Some(Value::Bool(b)) => *b,

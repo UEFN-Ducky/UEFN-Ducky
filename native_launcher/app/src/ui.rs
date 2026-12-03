@@ -37,6 +37,8 @@ mod wins;
 use wins::{create_main, create_msg_window, hide_all, native_op, show_main};
 #[path = "browser_pane.rs"]
 mod panes;
+#[path = "capture.rs"]
+mod capture;
 
 const WM_WAKE: u32 = WM_APP + 1;
 const TITLE: &str = "UEFN Ducky";
@@ -508,6 +510,7 @@ fn supervise(cfg: supervisor::Config, rx: Receiver<ToSup>, ui: Sender<ToUi>, wak
 // --- UI thread: backend lines ------------------------------------------------------------
 
 fn drain_backend() {
+    capture::run_queued();
     loop {
         let item = with(|u| u.from_sup.as_ref().map(|rx| rx.try_recv().ok())).flatten().flatten();
         match item {
@@ -711,7 +714,7 @@ fn run_actions(actions: Vec<Action>) {
             },
             Action::Backend { id, name, args } => {
                 // The in-app browser's panes live in these windows: answered here.
-                if panes::call(&id, &name, &args) {
+                if panes::call(&id, &name, &args) || capture::call(&id, &name, &args) {
                     continue;
                 }
                 let page_call = id.starts_with(shim::PAGE_ID_PREFIX);
@@ -742,6 +745,11 @@ fn window_of(wid: &str) -> Option<(HWND, Option<ICoreWebView2>)> {
 
 fn app_data() -> PathBuf {
     with(|u| u.app_data.clone()).unwrap_or_default()
+}
+
+/// The message window that wakes the UI thread (`WM_WAKE`).
+fn wake_hwnd() -> isize {
+    with(|u| u.msg_hwnd.0 as isize).unwrap_or(0)
 }
 
 /// The port the page is served on (0 before it is known): a browser pane never shows it.
@@ -894,6 +902,7 @@ mod tests {
     fn browser_pane_calls_are_never_sent_to_a_backend() {
         // An unknown name is left to the backends; a pane name is the launcher's own.
         assert!(!super::panes::call("js-1", "get_settings", &[]));
+        assert!(!super::capture::call("js-1", "get_settings", &[]));
         assert!(super::panes::METHODS.contains(&"browser_pane_set_bounds"));
     }
 
