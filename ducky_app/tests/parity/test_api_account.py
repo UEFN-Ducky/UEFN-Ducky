@@ -408,14 +408,14 @@ def test_a_waiting_sign_in_shows_its_code_to_a_second_one_and_can_be_cancelled(a
             time.sleep(0.02)
         second, stopped = call("duckyos_login"), call("duckyos_cancel_login")
         waiting.join(15)
-        del acct.site.calls[2:]  # how many polls fit before the cancel is timing
+        del acct.site.calls[1:]  # whether any poll (and how many) fits before the cancel is timing
         return shown, second, stopped, first
 
     (shown, second, stopped, first), calls, row, events, _ = acct.each({**_DEVICE, **_WHO}, run)
     assert shown["user_code"] == second["user_code"] == "ABCD-1234" and second["ok"] is True and second["browser_pending"] is True
     assert stopped["browser_pending"] is False and stopped["logged_in"] is True
     assert first == [{**_REFUSED, "error": "Browser login cancelled", "code": "cancelled"}]
-    assert [call["path"] for call in calls] == [_START, _POLL] and row["device_key"] == "device-token-1" and events == []
+    assert [call["path"] for call in calls] == [_START] and row["device_key"] == "device-token-1" and events == []
 
 
 # --------------------------------------------------------------------------- agent limits
