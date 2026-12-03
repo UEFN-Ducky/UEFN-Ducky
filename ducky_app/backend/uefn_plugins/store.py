@@ -939,7 +939,7 @@ def _uninstall_uefn_plugin(plugin_id: str, *, erase_data: bool, wait: bool) -> d
     def _teardown() -> None:
         def _notify() -> None:
             try:
-                from frontend.ui_web.agent_turns.push import push_ui_event
+                from backend.uefn_plugins.plugin_host.events import push_ui_event
 
                 push_ui_event({"type": "uefn_plugins_changed"})
             except Exception:
@@ -973,13 +973,6 @@ def _reload_in_app_process(pid: str) -> None:
     """An agent's tool server installs in its own process. The app's panels call the
     plugin's RPCs in the app process, so it loads the new copy too; until it does,
     panels keep calling the code that was there before."""
-    try:
-        from frontend.ui_web.agent_turns import push as agent_push
-
-        if not agent_push._in_bridge_process():
-            return
-    except Exception:
-        return
 
     def run() -> None:
         import urllib.request

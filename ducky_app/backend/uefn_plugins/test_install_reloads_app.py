@@ -14,7 +14,6 @@ import zipfile
 from pathlib import Path
 
 from backend.uefn_plugins import store
-from frontend.ui_web.agent_turns.testing import patch_turns
 
 
 class _SyncThread:
@@ -44,7 +43,6 @@ def _capture_posts(monkeypatch) -> list[tuple[str, list]]:
 
 def test_tool_server_install_asks_the_app_to_reload(monkeypatch) -> None:
     posts = _capture_posts(monkeypatch)
-    patch_turns(monkeypatch, "_in_bridge_process", lambda: True)
     store._reload_in_app_process("island-media-kit")
     assert len(posts) == 1
     url, args = posts[0]
@@ -68,7 +66,6 @@ def _app_on(monkeypatch, live_ui_port: int | None) -> list[str]:
 
     monkeypatch.setattr("urllib.request.urlopen", _urlopen)
     monkeypatch.setattr(threading, "Thread", _SyncThread)
-    patch_turns(monkeypatch, "_in_bridge_process", lambda: True)
     return tried
 
 
@@ -91,13 +88,6 @@ def test_a_reload_that_reaches_no_app_says_so(monkeypatch, caplog) -> None:
     with caplog.at_level("WARNING", logger=store.__name__):
         store._reload_in_app_process("road-network")
     assert "did not load the new copy" in caplog.text and "4299" in caplog.text and "4199" in caplog.text
-
-
-def test_the_app_itself_does_not_call_itself(monkeypatch) -> None:
-    posts = _capture_posts(monkeypatch)
-    patch_turns(monkeypatch, "_in_bridge_process", lambda: False)
-    store._reload_in_app_process("island-media-kit")
-    assert posts == []
 
 
 APP_DIR = str(Path(__file__).resolve().parents[2])

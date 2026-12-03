@@ -404,13 +404,10 @@ def main(argv: list[str] | None = None) -> int:
     from backend.uefn_plugins.plugin_host import panel_methods
 
     panel_methods.emit = lambda event: host.send({"t": "event", "event": event})
-    try:
-        from frontend.ui_web.agent_turns import push
+    from backend.uefn_plugins.plugin_host import events
 
-        # A plugin's UI pushes reach the windows through the Rust backend.
-        push.push_ui_event = lambda event: host.send({"t": "event", "event": event})
-    except Exception:  # noqa: BLE001 — tools still work without pushes
-        pass
+    # A plugin's UI pushes reach the windows through the Rust backend.
+    events.push_ui_event = lambda event: host.send({"t": "event", "event": event})
     from backend.uefn_plugins.plugin_host.boot import ensure_plugins_loaded_async
 
     ensure_plugins_loaded_async()

@@ -1,0 +1,51 @@
+"""UI events from plugin code to Ducky's windows.
+
+In the plugin host, ``sidecar.main`` points ``push_ui_event`` at the Rust backend's
+event stream. Any other process (an agent's tool server, a test) forwards each event to
+Ducky-Backend's loopback ``/__panel_event``; a single daemon sender batches bursts.
+Callers import ``push_ui_event`` when they send, so the host's swap reaches them.
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import urllib.request
+from typing import Any
+
+_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=4000)
+_started = False
+_lock = threading.Lock()
+
+
+def _sender() -> None:
+    from frontend.settings import PANEL_LISTENER_PORT
+
+    url = f"http://127.0.0.1:{PANEL_LISTENER_PORT - 1}/__panel_event"
+    while True:
+        batch = [_queue.get()]
+        try:
+            while len(batch) < 250:
+                batch.append(_queue.get_nowait())
+        except queue.Empty:
+            pass
+        try:
+            data = json.dumps(batch, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+            urllib.request.urlopen(req, timeout=2.0).close()
+        except Exception:  # noqa: BLE001 — Ducky closed or not listening yet: drop this batch
+            pass
+
+
+def push_ui_event(event: dict[str, Any]) -> None:
+    """Send one UI event (``{"type": ...}``) to the windows; never blocks, drops when full."""
+    global _started
+    with _lock:
+        if not _started:
+            _started = True
+            threading.Thread(target=_sender, name="plugin-ui-events", daemon=True).start()
+    try:
+        _queue.put_nowait(dict(event))
+    except queue.Full:
+        pass
