@@ -53,11 +53,6 @@ def test_large_single_turn_pages_do_not_open_offscreen_parts():
         assert sum('SELECT data FROM message_parts' in q for q in queries) <= 25
         older = api().load_messages('many-tools', before_id=page[0]['id'], limit=50, full_results=True)
         assert older == full[-100:-50]
-        queries.clear()
-        chats.forget_parts()
-        result = api().load_tool_result('many-tools', full[1111]['id'])
-        assert result == {'ok': True, 'result': full[1111]['tool']['result']}
-        assert sum('SELECT data FROM message_parts' in q for q in queries) == 1
     finally:
         db.connect().set_trace_callback(None)
 

@@ -5,13 +5,15 @@ to answer the same calls. After an intended change, regenerate api_contract.json
 ducky_app/:  python -m frontend.ui_web.test_api_contract
 
 A method deleted from Python because Rust serves it (R7.3) stays in the contract: the
-web UI still calls it, and ``rust_methods.txt`` must list it.
+web UI still calls it, and Rust must serve it: ``rust_methods.txt``, a ``/__panel_api/<name>``
+route in the UI port's ``lib.rs``, or a Ducky-Backend ``module::name => Window`` method.
 """
 
 from __future__ import annotations
 
 import inspect
 import json
+import re
 from pathlib import Path
 
 from frontend.ui_web.panel_api import PanelApi
@@ -43,7 +45,17 @@ def _contract() -> dict:
     return json.loads(CONTRACT.read_text(encoding="utf-8"))
 
 
-RUST_METHODS = Path(__file__).resolve().parents[3] / "native_launcher" / "crates" / "server" / "src" / "rust_methods.txt"
+_CRATES = Path(__file__).resolve().parents[3] / "native_launcher" / "crates"
+RUST_METHODS = _CRATES / "server" / "src" / "rust_methods.txt"
+
+
+def rust_served() -> set[str]:
+    """Every panel method Rust answers: the UI port's lists plus the backend's window-lane methods."""
+    served = set(RUST_METHODS.read_text(encoding="utf-8").split())
+    served |= set(re.findall(r'"/__panel_api/(\w+)"', (_CRATES / "server" / "src" / "lib.rs").read_text(encoding="utf-8")))
+    for rs in (_CRATES / "backend" / "src").rglob("*.rs"):
+        served |= set(re.findall(r"\b\w+::(\w+)\s*=>\s*Window\b", rs.read_text(encoding="utf-8")))
+    return served
 
 
 def rust_only(contract: dict) -> dict[str, list[str]]:
@@ -56,8 +68,7 @@ def test_surface_matches_the_contract() -> None:
     gone = rust_only(contract)
     d = diff({k: v for k, v in contract.items() if k not in gone}, surface())
     assert not any(d.values()), f"PanelApi changed: {d}. Regenerate: python -m frontend.ui_web.test_api_contract"
-    served = set(RUST_METHODS.read_text(encoding="utf-8").split())
-    assert sorted(set(gone) - served) == [], "gone from Python and not served by Rust"
+    assert sorted(set(gone) - rust_served()) == [], "gone from Python and not served by Rust"
 
 
 def test_an_added_removed_or_changed_method_is_named() -> None:
