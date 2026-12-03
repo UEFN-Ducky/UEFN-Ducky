@@ -202,6 +202,14 @@ def test_an_expired_ticket_still_gets_three_tries_and_other_errors_none(monkeypa
     assert len(failures) == 1
 
 
+def test_the_ticket_rate_limit_waits_for_the_next_minute(monkeypatch) -> None:
+    pa = _load()
+    limited = SystemExit("POST /api/v1/files/app-release/ticket HTTP 429: too many requests")
+    waits = _flaky_upload(pa, monkeypatch, [limited, limited])
+    assert pa.upload_app_release("https://x", "k", Path("Setup.exe")) == {"ok": True}
+    assert len(waits) == 2 and all(1 <= w <= 61 for w in waits)
+
+
 def test_a_reset_during_the_send_is_a_drop_and_never_completes(tmp_path, monkeypatch) -> None:
     pa = _load()
     setup = tmp_path / "Setup.exe"

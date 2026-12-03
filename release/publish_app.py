@@ -1011,6 +1011,7 @@ def _api_json(
 UPLOAD_TRIES = 3
 UPLOAD_DROP_TRIES = 5
 UPLOAD_DROP_WAIT_S = 15
+UPLOAD_RATE_TRIES = 10
 
 
 class UploadDropped(Exception):
@@ -1023,6 +1024,7 @@ def upload_app_release(base: str, api_key: str, exe_path: Path) -> dict:
     fresh ticket usually goes through (1.2.418's first pack and 1.2.419's first Setup didn't)."""
     expired = 0
     drops = 0
+    limited = 0
     while True:
         try:
             return _upload_app_release_once(base, api_key, exe_path)
@@ -1038,6 +1040,15 @@ def upload_app_release(base: str, api_key: str, exe_path: Path) -> dict:
             print(f"  {exe_path.name}: connection dropped ({exc}), try {drops + 1} of {UPLOAD_DROP_TRIES} in {wait}s")
             time.sleep(wait)
         except SystemExit as exc:
+            if "HTTP 429" in str(exc):
+                # core allows 10 upload tickets a minute per key; the Linux repo has more files.
+                limited += 1
+                if limited >= UPLOAD_RATE_TRIES:
+                    raise
+                wait = 61 - int(time.time()) % 60
+                print(f"  {exe_path.name}: ticket rate limit, waiting {wait}s for the next minute")
+                time.sleep(wait)
+                continue
             expired += 1
             if "ticket expired" not in str(exc) or expired >= UPLOAD_TRIES:
                 raise
