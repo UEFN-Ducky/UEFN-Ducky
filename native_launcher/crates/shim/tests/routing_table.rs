@@ -117,8 +117,10 @@ fn pop_out_window_calls_keep_their_window() {
     // the launcher adds no `wid` argument.
     let page = repo_file("ducky_app/frontend/ui_web/web/src/hooks/useFocusWindowTabs.ts");
     assert!(page.contains("return_tab_to_main(tabId, closing.name, WINDOW_ID)"));
-    let api = repo_file("ducky_app/frontend/ui_web/panel_api_window.py");
-    assert!(api.contains("def return_tab_to_main(self, focus_id: str, title: str, wid: str = \"\")"));
+    // Rust answers it now (port_window::focus) and reads that window id from its `wid` argument.
+    let api = repo_file("native_launcher/crates/backend/src/port_window/focus.rs");
+    let handler = api.split("pub async fn return_tab_to_main(").nth(1).expect("return_tab_to_main moved out of port_window/focus.rs");
+    assert!(handler.split("\npub ").next().unwrap_or_default().contains("text(&args, \"wid\")"));
 }
 
 #[test]
