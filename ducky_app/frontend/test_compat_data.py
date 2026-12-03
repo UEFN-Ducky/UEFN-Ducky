@@ -118,9 +118,6 @@ def test_launcher_activity_leaves_the_db_schema_alone(monkeypatch: pytest.Monkey
     s = PanelSettings.load()
     s.native_launcher = "auto"
     s.save()
-    ns = pytest.importorskip("frontend.native_switch")
-    ns.record_start("python", None, None, "no_hello")
-    ns.note_failure()
     assert _schema() == before
 
 

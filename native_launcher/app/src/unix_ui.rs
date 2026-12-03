@@ -1,9 +1,8 @@
 //! The Mac and Linux window: a wry WebView (WebKitGTK / WKWebView) on the launcher's UI
-//! port, with `shim.js` as on Windows. The Python app runs headless behind it
-//! (`uefn-ducky --backend`) and `Ducky-Backend` beside it answers every method it serves
-//! (`server::RUST_METHODS`, over HTTP and over this bridge), as `ui.rs` does on Windows.
+//! port, with `shim.js` as on Windows. `Ducky-Backend` beside it is the backend, as
+//! `ui.rs` runs it on Windows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -25,9 +24,8 @@ use crate::{exit, repoint, start};
 
 const TITLE: &str = "UEFN Ducky";
 const RUST_BACKEND: &str = "Ducky-Backend";
-/// Same names as `ui.rs`: the Python backend binds an internal port behind this one.
+/// Same name as `ui.rs`: the install's anchor EXE (its UI build sits beside it).
 const BACKEND_EXE_ENV: &str = "UEFN_DUCKY_BACKEND_EXE";
-const BACKEND_UI_PORT_ENV: &str = "UEFN_DUCKY_BACKEND_UI_PORT";
 const SUP_POLL: Duration = Duration::from_millis(10);
 
 /// `shim.js` talks to `window.chrome.webview` (WebView2); wry gives `window.ipc` and
@@ -46,12 +44,10 @@ const WRY_ADAPTER_JS: &str = r#"(function () {
 enum UserEvent {
     /// One `postMessage` text from the main page (None) or pop-out `wid`.
     Page(Option<String>, String),
-    /// The Python backend's first hello, or why it never came.
+    /// The backend's first hello, or why it never came.
     Started(Result<Hello, StartError>),
-    /// A later line or end from either backend.
+    /// A later line or end from the backend.
     Step(Step),
-    /// `Ducky-Backend` said hello with its window-only methods (None: it is gone).
-    Rust(Option<Vec<String>>),
     /// Files dropped on the window, for `consume_dropped_file_paths`.
     Dropped(Vec<PathBuf>),
 }
@@ -79,52 +75,42 @@ fn contains(w: &Window, (x, y): (f64, f64)) -> bool {
     width > 0.0 && height > 0.0 && (left..left + width).contains(&x) && (top..top + height).contains(&y)
 }
 
-/// The window events `Ducky-Backend` sends (its focus windows); its other events are Python's.
-fn rust_window_event(msg: &BackendMsg) -> bool {
-    matches!(msg, BackendMsg::Event { name, .. } if name.starts_with("window_"))
-}
-
 enum ToSup {
     Call { id: String, name: String, args: Vec<Value> },
 }
 
-/// What the bridge sends to Rust: its window-only methods plus every method the UI port
-/// routes to it (`server::RUST_METHODS`), the same set as on Windows.
-pub fn rust_names(window: Vec<String>) -> HashSet<String> {
-    let http = server::RUST_METHODS.lines().map(str::trim).filter(|m| !m.is_empty()).map(String::from);
-    window.into_iter().chain(http).collect()
-}
-
-/// `UEFN_DUCKY_BACKEND_EXE`, else the `uefn-ducky` stub beside this launcher.
-fn python_exe(launcher: &Path) -> PathBuf {
+/// `UEFN_DUCKY_BACKEND_EXE`, else the `uefn-ducky` stub beside this launcher: the anchor
+/// the UI build is found from.
+fn anchor_exe(launcher: &Path) -> PathBuf {
     std::env::var_os(BACKEND_EXE_ENV).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| repoint::sibling_stub(launcher))
 }
 
-/// One backend kept alive on its own thread: page calls from `rx` go to its stdin, its
-/// results and (for the Python one, `primary`) events come back as [`UserEvent`]s, and
-/// each hello opens `gate` to its origin.
-fn supervise(cfg: supervisor::Config, gate: Arc<server::Gate>, rx: Receiver<ToSup>, ui: EventLoopProxy<UserEvent>) {
-    let primary = cfg.primary;
+/// The backend kept alive on its own thread: page calls from `rx` go to its stdin, its
+/// results and events come back as [`UserEvent`]s, and each hello opens both gates of the
+/// UI port to its origin.
+fn supervise(cfg: supervisor::Config, gates: [Arc<server::Gate>; 2], rx: Receiver<ToSup>, ui: EventLoopProxy<UserEvent>) {
     let post = |e: UserEvent| {
         let _ = ui.send_event(e);
     };
     let open = |h: &Hello| {
         if let Some(addr) = server::origin_addr(&h.origin) {
-            gate.release(addr);
+            gates.iter().for_each(|g| g.release(addr));
         }
     };
     let gone = |end: Step| {
-        gate.close();
-        post(if primary { UserEvent::Step(end) } else { UserEvent::Rust(None) });
+        gates.iter().for_each(|g| g.close());
+        post(UserEvent::Step(end));
     };
     let mut sup = match Supervisor::start(cfg) {
         Ok(s) => s,
-        Err(e) if primary => return post(UserEvent::Started(Err(e))),
-        Err(e) => return gone(Step::Fatal(e)),
+        Err(e) => {
+            gates.iter().for_each(|g| g.close());
+            return post(UserEvent::Started(Err(e)));
+        }
     };
     let hello = sup.hello().cloned().expect("started supervisor has a hello");
     open(&hello);
-    post(if primary { UserEvent::Started(Ok(hello)) } else { UserEvent::Rust(Some(hello.window_methods)) });
+    post(UserEvent::Started(Ok(hello)));
     loop {
         loop {
             match rx.try_recv() {
@@ -135,29 +121,36 @@ fn supervise(cfg: supervisor::Config, gate: Arc<server::Gate>, rx: Receiver<ToSu
                 }
                 Err(TryRecvError::Disconnected) => {
                     sup.shutdown("launcher exit");
-                    return gate.close();
+                    return gates.iter().for_each(|g| g.close());
                 }
                 Err(TryRecvError::Empty) => break,
             }
         }
         match sup.next(SUP_POLL) {
             Step::Idle => {}
-            Step::Msg(msg @ BackendMsg::Result { .. }) => post(UserEvent::Step(Step::Msg(msg))),
-            Step::Msg(msg @ BackendMsg::Event { .. }) if primary || rust_window_event(&msg) => post(UserEvent::Step(Step::Msg(msg))),
+            Step::Msg(msg @ (BackendMsg::Result { .. } | BackendMsg::Event { .. })) => post(UserEvent::Step(Step::Msg(msg))),
             Step::Msg(_) => {}
             Step::Restarted(h) => {
-                gate.hold();
+                gates[0].hold();
                 open(&h);
-                post(if primary { UserEvent::Step(Step::Restarted(h)) } else { UserEvent::Rust(Some(h.window_methods)) });
+                post(UserEvent::Step(Step::Restarted(h)));
             }
             end @ (Step::Exited | Step::Fatal(_)) => return gone(end),
         }
     }
 }
 
-fn start_backend(cfg: supervisor::Config, gate: Arc<server::Gate>, ui: EventLoopProxy<UserEvent>) -> (Sender<ToSup>, JoinHandle<()>) {
+fn start_backend(cfg: supervisor::Config, gates: [Arc<server::Gate>; 2], ui: EventLoopProxy<UserEvent>) -> (Sender<ToSup>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
-    (tx, std::thread::spawn(move || supervise(cfg, gate, rx, ui)))
+    (tx, std::thread::spawn(move || supervise(cfg, gates, rx, ui)))
+}
+
+/// The launcher's error dialog: the start failed and nothing else will show a window.
+fn error_box(text: &str) {
+    #[cfg(target_os = "linux")]
+    dialogs::portal::message(TITLE, text, false);
+    #[cfg(not(target_os = "linux"))]
+    crate::console::print_line(text);
 }
 
 fn resize_direction(edge: &str) -> Option<ResizeDirection> {
@@ -220,16 +213,18 @@ struct App {
     server: server::Server,
     app_data: PathBuf,
     bridge: Bridge,
-    to_py: Option<Sender<ToSup>>,
-    to_rust: Option<Sender<ToSup>>,
-    rust_names: HashSet<String>,
+    to_sup: Option<Sender<ToSup>>,
+    /// This launch's arguments, handed to the backend once it said hello.
+    args: Vec<OsString>,
     /// The pop-out windows by the backend's window id.
     extras: HashMap<String, Extra>,
     proxy: EventLoopProxy<UserEvent>,
     /// Dropped file paths no panel has taken yet.
     dropped: Vec<String>,
-    /// Set when the loop should end: the exit code, and whether to open the Python window.
-    end: Option<(u8, bool)>,
+    /// Set when the loop should end: the exit code.
+    end: Option<u8>,
+    /// Why the start failed, for the error dialog.
+    failed: Option<String>,
 }
 
 impl App {
@@ -290,7 +285,7 @@ impl App {
     /// back to the main window (`close_this_window`, as `focus_windows.py` on an OS close).
     fn on_close(&mut self, id: WindowId) {
         if id == self.window.id() {
-            self.end = Some((exit::OK, false));
+            self.end = Some(exit::OK);
             return;
         }
         let Some(wid) = self.extras.iter().find(|(_, e)| e.window.id() == id).map(|(wid, _)| wid.clone()) else {
@@ -333,9 +328,7 @@ impl App {
     }
 
     fn send_call(&self, id: String, name: String, args: Vec<Value>) -> bool {
-        // Methods Rust serves go to its stdin; Rust down: Python.
-        let rust = self.to_rust.as_ref().filter(|_| self.rust_names.contains(&name));
-        rust.or(self.to_py.as_ref()).is_some_and(|tx| tx.send(ToSup::Call { id, name, args }).is_ok())
+        self.to_sup.as_ref().is_some_and(|tx| tx.send(ToSup::Call { id, name, args }).is_ok())
     }
 
     fn run_actions(&mut self, actions: Vec<Action>) {
@@ -424,18 +417,19 @@ impl App {
             UserEvent::Started(Ok(hello)) => {
                 if hello.handoff {
                     // Another Ducky took this launch.
-                    self.end = Some((exit::OK, false));
+                    self.end = Some(exit::OK);
                     return;
                 }
                 self.bridge.on_hello(&hello);
+                start::claim_instance(&self.args, &hello.origin);
                 // A version newer than current.json (downloaded since): its own UI first.
                 if let Some(dist) = start::hello_dist(&self.app_data, &hello.app_version) {
                     self.server.prefer_root(dist);
                 }
             }
             UserEvent::Started(Err(e)) => {
-                let code = start::contract_code(e.code);
-                self.end = Some((code, repoint::is_fallback_code(code)));
+                self.end = Some(start::contract_code(e.code));
+                self.failed = Some(e.reason);
             }
             UserEvent::Step(Step::Msg(BackendMsg::Result { id, result })) => {
                 let actions = self.bridge.on_result(&id, &result);
@@ -443,14 +437,9 @@ impl App {
             }
             UserEvent::Step(Step::Msg(BackendMsg::Event { name, data })) => self.on_event(&name, data, target),
             UserEvent::Step(Step::Restarted(h)) => self.bridge.on_hello(&h),
-            UserEvent::Step(Step::Exited) => self.end = Some((exit::OK, false)),
-            UserEvent::Step(Step::Fatal(e)) => self.end = Some((start::contract_code(e.code), false)),
+            UserEvent::Step(Step::Exited) => self.end = Some(exit::OK),
+            UserEvent::Step(Step::Fatal(e)) => self.end = Some(start::contract_code(e.code)),
             UserEvent::Step(_) => {}
-            UserEvent::Rust(Some(names)) => self.rust_names = rust_names(names),
-            UserEvent::Rust(None) => {
-                self.rust_names.clear();
-                self.to_rust = None;
-            }
             UserEvent::Dropped(paths) => {
                 // ponytail: kept until a panel asks; a drop no panel claims stays until the next.
                 self.dropped = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -492,15 +481,28 @@ fn build_webview(window: &Window, url: &str, wid: Option<String>, proxy: EventLo
     }
 }
 
-/// Run Ducky in this window. `None`: this start can't (no built UI, the UI port taken, no
-/// window): the caller opens the Python window instead. `Some(code)` with the exit code.
-pub fn run(args: &[OsString]) -> Option<u8> {
+/// Run Ducky in this window; returns the exit code. A start that fails shows the error
+/// dialog.
+pub fn run(args: &[OsString]) -> u8 {
+    match run_window(args) {
+        Ok(code) => code,
+        Err(why) => {
+            error_box(&format!("UEFN Ducky could not start.\n\n{why}"));
+            exit::START_ERROR
+        }
+    }
+}
+
+fn run_window(args: &[OsString]) -> Result<u8, String> {
     let launcher = std::env::current_exe().unwrap_or_default();
     let app_data = ducky_instance::Config::from_env().map(|c| c.app_data).unwrap_or_default();
-    let py_exe = python_exe(&launcher);
-    let dist = start::ui_dist(&py_exe, &app_data)?;
+    let rust_exe = launcher.with_file_name(RUST_BACKEND);
+    if !rust_exe.is_file() {
+        return Err(format!("{RUST_BACKEND} is missing beside the launcher"));
+    }
+    let dist = start::ui_dist(&anchor_exe(&launcher), &app_data).ok_or("no built UI beside the launcher")?;
     let port = server::port::pick_panel_port(&app_data).ui_port();
-    let server = server::Server::bind(port, dist, server::DEFAULT_HOLD).ok()?;
+    let server = server::Server::bind(port, dist, server::DEFAULT_HOLD).map_err(|e| format!("UI port {port}: {e}"))?;
 
     let mut argv = vec![repoint::LAUNCHER_EXE.to_string()];
     argv.extend(args.iter().map(|a| a.to_string_lossy().into_owned()));
@@ -513,25 +515,17 @@ pub fn run(args: &[OsString]) -> Option<u8> {
         .with_visible(plan.show_window)
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0))
         .build(&event_loop)
-        .ok()?;
-    let webview = build_webview(&window, &format!("http://127.0.0.1:{port}/"), None, event_loop.create_proxy()).ok()?;
+        .map_err(|e| format!("window: {e}"))?;
+    let webview = build_webview(&window, &format!("http://127.0.0.1:{port}/"), None, event_loop.create_proxy()).map_err(|e| format!("web view: {e}"))?;
 
-    let mut threads = Vec::new();
-    let rust_exe = launcher.with_file_name(RUST_BACKEND);
-    let to_rust = rust_exe.is_file().then(|| {
-        let (tx, t) = start_backend(supervisor::Config::helper(rust_exe, &app_data), server.rust_gate().clone(), event_loop.create_proxy());
-        threads.push(t);
-        tx
-    });
-    let mut cfg = supervisor::Config::ducky(&py_exe, &plan.argv[1..], &app_data);
+    let mut cfg = supervisor::Config::helper(rust_exe, &app_data);
+    cfg.primary = true;
     cfg.env = plan.backend_env.clone();
-    cfg.env.push((repoint::NATIVE_CHILD_ENV.into(), "1".into()));
-    cfg.env.push((BACKEND_UI_PORT_ENV.into(), "0".into()));
     if std::env::var_os(repoint::LAUNCHER_ENV).is_none() {
         cfg.env.push((repoint::LAUNCHER_ENV.into(), launcher.to_string_lossy().into_owned()));
     }
-    let (to_py, t) = start_backend(cfg, server.gate().clone(), event_loop.create_proxy());
-    threads.push(t);
+    let gates = [server.gate().clone(), server.rust_gate().clone()];
+    let (to_sup, thread) = start_backend(cfg, gates, event_loop.create_proxy());
 
     let mut app = App {
         window,
@@ -539,13 +533,13 @@ pub fn run(args: &[OsString]) -> Option<u8> {
         server,
         app_data,
         bridge: Bridge::new(shim::cache::default_path().map(|p| shim::cache::StartupCache::load(p, crate::APP_VERSION))),
-        to_py: Some(to_py),
-        to_rust,
-        rust_names: HashSet::new(),
+        to_sup: Some(to_sup),
+        args: args.to_vec(),
         extras: HashMap::new(),
         proxy: event_loop.create_proxy(),
         dropped: Vec::new(),
         end: None,
+        failed: None,
     };
     event_loop.run_return(|event, target, flow| {
         *flow = ControlFlow::Wait;
@@ -558,32 +552,22 @@ pub fn run(args: &[OsString]) -> Option<u8> {
             *flow = ControlFlow::Exit;
         }
     });
-    let (code, python_window) = app.end.unwrap_or((exit::OK, false));
-    // Closing the call channels is each backend's bye; wait for both to stop.
+    let code = app.end.unwrap_or(exit::OK);
+    let failed = app.failed.take();
+    // Closing the call channel is the backend's bye; wait for it to stop.
     app.window.set_visible(false);
     drop(app);
-    for t in threads {
-        let _ = t.join();
+    let _ = thread.join();
+    start::release_instance();
+    match failed {
+        Some(why) => Err(why),
+        None => Ok(code),
     }
-    if python_window {
-        return None;
-    }
-    Some(code)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rust_gets_its_window_methods_and_every_http_method() {
-        let names = rust_names(vec!["get_mcp_config".into()]);
-        assert!(names.contains("get_mcp_config") && names.contains("get_settings"));
-        assert!(!names.contains("__window_hidden") && !names.contains(""));
-        // The bridge sends Rust every method the UI port does (the same list as Windows).
-        let http = server::RUST_METHODS.lines().map(str::trim).filter(|m| !m.is_empty());
-        assert!(http.clone().count() > 400 && http.clone().all(|m| names.contains(m)));
-    }
 
     #[test]
     fn pop_out_bounds_follow_focus_windows_py() {

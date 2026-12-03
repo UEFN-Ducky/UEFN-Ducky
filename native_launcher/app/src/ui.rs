@@ -4,7 +4,6 @@
 //! messages would be lost in the move/resize and dialog modal loops).
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -27,7 +26,7 @@ use windows::Win32::UI::Shell::ExtractIconW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::page::{Action, Bridge};
-use crate::{dialog, repoint};
+use crate::dialog;
 use crate::start::{self, End, Host};
 use crate::LOCK_WAIT;
 
@@ -43,10 +42,8 @@ mod capture;
 const WM_WAKE: u32 = WM_APP + 1;
 const TITLE: &str = "UEFN Ducky";
 const BACKEND_EXE_ENV: &str = "UEFN_DUCKY_BACKEND_EXE";
-const NATIVE_CHILD_ENV: &str = "UEFN_DUCKY_NATIVE_CHILD";
-/// `headless.BACKEND_UI_PORT_ENV`: the backend binds here (0 = any free port) while the
-/// launcher serves the public UI port.
-const BACKEND_UI_PORT_ENV: &str = "UEFN_DUCKY_BACKEND_UI_PORT";
+/// The backend: the Rust one, beside `UEFN-Ducky.exe`.
+const BACKEND_EXE: &str = "Ducky-Backend.exe";
 /// A Vite dev URL replaces the bundled page: no static UI from here then.
 const WEB_DEV_ENV: &str = "UEFN_DUCKY_WEB_DEV";
 /// How often the supervisor thread looks for page calls between backend lines.
@@ -56,8 +53,6 @@ const SUP_POLL: Duration = Duration::from_millis(10);
 enum ToUi {
     Started(Result<(Hello, Option<u32>), StartError>),
     Step(Step),
-    /// The Rust backend said hello with its window-only methods (None: it is gone).
-    Rust(Option<Vec<String>>),
 }
 
 enum ToSup {
@@ -86,18 +81,11 @@ struct Ui {
     bridge: Bridge,
     ready_written: bool,
     painted_ms: Option<u64>,
-    /// Started by `native_switch.run_native`: the ready file waits for hello too.
-    ready_needs_hello: bool,
     window_ms: u64,
     title: String,
     tray: Option<tray::win::Tray>,
     tray_icon: *mut std::ffi::c_void,
     to_sup: Option<Sender<ToSup>>,
-    /// The Rust backend's stdin: page calls named in `rust_names` go there.
-    to_rust: Option<Sender<ToSup>>,
-    rust_names: HashSet<String>,
-    /// The Rust backend said hello at least once (a later loss is no failed update).
-    rust_seen: bool,
     from_sup: Option<Receiver<ToUi>>,
     sup_thread: Option<JoinHandle<()>>,
     started: Option<Result<(Hello, Option<u32>), StartError>>,
@@ -122,7 +110,8 @@ fn ms_since(t0: Instant) -> u64 {
     t0.elapsed().as_millis() as u64
 }
 
-/// `UEFN_DUCKY_BACKEND_EXE` (set by `native_switch`), else `UEFN-Ducky.exe` beside this EXE.
+/// `UEFN_DUCKY_BACKEND_EXE`, else `UEFN-Ducky.exe` beside this EXE: the install's anchor
+/// (its icon, UI build and `Ducky-Backend.exe` sit beside it).
 fn backend_exe() -> PathBuf {
     if let Some(p) = std::env::var_os(BACKEND_EXE_ENV).filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
@@ -131,83 +120,20 @@ fn backend_exe() -> PathBuf {
     dir.join("UEFN-Ducky.exe")
 }
 
-/// Start `Ducky-Backend.exe` (beside the Python backend's EXE) when this build ships it:
-/// its hello opens the UI server's Rust gate. Without it, or once it is given up on, the
-/// gate is shut and Python answers every path. Returns its stdin, for the window-only calls.
-fn start_rust_backend(
-    app_data: PathBuf,
-    gate: std::sync::Arc<server::Gate>,
-    ui: Sender<ToUi>,
-    wake: isize,
-) -> Option<Sender<ToSup>> {
-    let exe = backend_exe().with_file_name("Ducky-Backend.exe");
-    if !exe.is_file() {
-        return None;
+/// Both gates of the UI port to the backend at `origin`: every backend path, and the ones
+/// Remote View's stream forwards. False when `origin` does not parse.
+fn release_gates(srv: &server::Server, origin: &str) -> bool {
+    if let Some(addr) = server::origin_addr(origin) {
+        srv.rust_gate().release(addr);
     }
-    let (tx, rx) = mpsc::channel();
-    let mut cfg = supervisor::Config::helper(exe, app_data);
-    // `lsp_detect::SHIPPED_ENV`: the verse-lsp this build ships, when it ships one.
-    if let Some(bin) = start::verse_lsp_bin(&backend_exe()) {
-        cfg.env.push(("DUCKY_VERSE_LSP_BIN".into(), bin.to_string_lossy().into_owned()));
-    }
-    std::thread::spawn(move || supervise_rust(cfg, gate, rx, ui, wake));
-    Some(tx)
+    srv.release_origin(origin)
 }
 
-/// `supervisor::keep_alive` plus page calls: drains `rx` into the helper's stdin and posts
-/// its results to the UI thread like the Python backend's.
-/// ponytail: calls in flight when the helper dies stay unanswered (the page times them out).
-fn supervise_rust(
-    cfg: supervisor::Config,
-    gate: std::sync::Arc<server::Gate>,
-    rx: Receiver<ToSup>,
-    ui: Sender<ToUi>,
-    wake: isize,
-) {
-    let post = |m: ToUi| {
-        let _ = ui.send(m);
-        unsafe {
-            let _ = PostMessageW(Some(HWND(wake as _)), WM_WAKE, WPARAM(0), LPARAM(0));
-        }
-    };
-    let up = |hello: &Hello| {
-        if let Some(addr) = server::origin_addr(&hello.origin) {
-            gate.release(addr);
-        }
-        post(ToUi::Rust(Some(hello.window_methods.clone())));
-    };
-    if let Ok(mut sup) = Supervisor::start(cfg) {
-        if let Some(h) = sup.hello().cloned() {
-            up(&h);
-        }
-        'run: loop {
-            loop {
-                match rx.try_recv() {
-                    Ok(ToSup::Call { id, name, args }) => {
-                        if let Err(e) = sup.call(&id, &name, &args) {
-                            let msg = BackendMsg::Result { id, result: Err(format!("backend: {e}")) };
-                            post(ToUi::Step(Step::Msg(msg)));
-                        }
-                    }
-                    Ok(ToSup::Quit) | Err(TryRecvError::Disconnected) => {
-                        sup.shutdown("launcher exit");
-                        break 'run;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                }
-            }
-            match sup.next(SUP_POLL) {
-                Step::Msg(msg @ BackendMsg::Result { .. }) => post(ToUi::Step(Step::Msg(msg))),
-                // Its focus windows (`port_window::focus`).
-                Step::Msg(msg @ BackendMsg::Event { .. }) if matches!(&msg, BackendMsg::Event { name, .. } if name.starts_with("window_")) => post(ToUi::Step(Step::Msg(msg))),
-                Step::Restarted(h) => up(&h),
-                Step::Exited | Step::Fatal(_) => break,
-                Step::Msg(_) | Step::Idle => {}
-            }
-        }
+/// The launcher's error dialog: the start failed and nothing else will show a window.
+fn error_box(text: &str) {
+    unsafe {
+        let _ = MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(TITLE), MB_OK | MB_ICONERROR);
     }
-    gate.close();
-    post(ToUi::Rust(None));
 }
 
 pub struct UiHost {
@@ -239,15 +165,11 @@ impl UiHost {
                 ),
                 ready_written: false,
                 painted_ms: None,
-                ready_needs_hello: std::env::var(NATIVE_CHILD_ENV).is_ok_and(|v| v.trim() == "1"),
                 window_ms: 0,
                 title: TITLE.to_string(),
                 tray: None,
                 tray_icon: std::ptr::null_mut(),
                 to_sup: None,
-                to_rust: None,
-                rust_names: HashSet::new(),
-                rust_seen: false,
                 from_sup: None,
                 sup_thread: None,
                 started: None,
@@ -318,9 +240,10 @@ impl Host for UiHost {
             if let Some(dist) = start::hello_dist(&u.app_data, &hello.app_version) {
                 srv.prefer_root(dist);
             }
-            Some(srv.release_origin(&hello.origin))
+            Some(release_gates(srv, &hello.origin))
         })
         .flatten();
+        start::claim_instance(&self.args, &hello.origin);
         match released {
             Some(false) => Err(format!("backend origin does not parse: {}", hello.origin)),
             _ => Ok(()),
@@ -358,15 +281,16 @@ impl Host for UiHost {
         .unwrap_or_default();
         let (ui_tx, from_sup) = mpsc::channel();
         let wake = msg_hwnd.0 as isize;
-        if let Some(gate) = with(|u| u.server.as_ref().map(|s| s.rust_gate().clone())).flatten() {
-            let to_rust = start_rust_backend(app_data.clone(), gate, ui_tx.clone(), wake);
-            with(|u| u.to_rust = to_rust);
+        let exe = backend_exe().with_file_name(BACKEND_EXE);
+        if !exe.is_file() {
+            return Err(format!("{BACKEND_EXE} is missing beside the launcher"));
         }
-        let mut cfg = supervisor::Config::ducky(backend_exe(), &plan.argv[1..], app_data);
+        let mut cfg = supervisor::Config::helper(exe, app_data);
+        cfg.primary = true;
         cfg.env = plan.backend_env.clone();
-        cfg.env.push((NATIVE_CHILD_ENV.to_string(), "1".to_string()));
-        if with(|u| u.server.is_some()).unwrap_or(false) {
-            cfg.env.push((BACKEND_UI_PORT_ENV.to_string(), "0".to_string()));
+        // `lsp_detect::SHIPPED_ENV`: the verse-lsp this build ships, when it ships one.
+        if let Some(bin) = start::verse_lsp_bin(&backend_exe()) {
+            cfg.env.push(("DUCKY_VERSE_LSP_BIN".into(), bin.to_string_lossy().into_owned()));
         }
         let (to_sup, sup_rx) = mpsc::channel();
         let handle = std::thread::spawn(move || supervise(cfg, sup_rx, ui_tx, wake));
@@ -447,21 +371,19 @@ impl Host for UiHost {
     }
 
     fn fallback(&mut self, code: u8, error: &str) {
-        // The rollout numbers first, as `native_switch` does before its Python window.
         let app_data = with(|u| u.app_data.clone()).unwrap_or_default();
         let reason = crate::starts::fallback_reason(code, error);
         let _ = crate::starts::record(&app_data, false, None, None, &reason);
-        let exe = std::env::current_exe().unwrap_or_default();
-        // The reason word rides along (native_switch counts launcher_python.start_failed.<reason>).
-        let why = format!("start_failed.{}", crate::starts::why_word(code, error));
-        let started = repoint::Spawn::python(repoint::sibling_stub(&exe), &self.args, &why).start();
-        with(|u| {
-            u.record.stage(if started.is_ok() { "fallback_python" } else { "fallback_python_failed" });
-            u.record.stage(&format!("fallback_code_{code}"));
-        });
+        with(|u| u.record.stage(&format!("fallback_code_{code}")));
+        // A start right after an update goes back to the version it came from instead.
+        if roll_back_update() {
+            return;
+        }
+        error_box(&format!("UEFN Ducky could not start ({reason}).\n\n{error}"));
     }
 
     fn finish(&mut self, code: u8, error: &str) {
+        start::release_instance();
         with(|u| {
             let exit = report::Exit::from_code(code as i32).unwrap_or(report::Exit::StartError);
             u.record.finish(exit, error);
@@ -522,43 +444,23 @@ fn drain_backend() {
                 with(|u| u.started = Some(r));
             }
             Some(ToUi::Step(step)) => on_step(step),
-            Some(ToUi::Rust(names)) => {
-                let missed = with(|u| match names {
-                    Some(names) => {
-                        u.rust_seen = true;
-                        u.rust_names = rust_names(names);
-                        false
-                    }
-                    None => {
-                        u.rust_names.clear();
-                        u.to_rust = None;
-                        // (a launcher already ending stopped it itself)
-                        !u.rust_seen && u.end.is_none()
-                    }
-                });
-                if missed == Some(true) {
-                    roll_back_update();
-                }
-            }
             None => return,
         }
     }
 }
 
-/// The Rust backend missed its hello: a start right after an update goes back to the
-/// version it came from (marked good, this one bad) and this launcher exits.
-fn roll_back_update() {
+/// The backend never said hello: a start right after an update goes back to the version
+/// it came from (marked good, this one bad). True when that version started.
+fn roll_back_update() -> bool {
     let from = std::env::var(crate::rollback::SWITCHED_FROM_ENV).unwrap_or_default();
     let app_data = with(|u| u.app_data.clone()).unwrap_or_default();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let Some(spawn) = crate::rollback::plan(&app_data, &from, crate::APP_VERSION, std::process::id(), &args) else {
-        return;
+        return false;
     };
     let started = spawn.start().is_ok();
     with(|u| u.record.stage(if started { "rolled_back" } else { "roll_back_failed" }));
-    if started {
-        end_with(End::Exited);
-    }
+    started
 }
 
 fn on_step(step: Step) {
@@ -577,7 +479,7 @@ fn on_step(step: Step) {
                 u.bridge.on_hello(&hello);
                 if let Some(s) = &u.server {
                     s.gate().hold();
-                    s.release_origin(&hello.origin);
+                    release_gates(s, &hello.origin);
                 }
                 // The new backend knows nothing of the window: tell it again.
                 u.hidden_told = None;
@@ -598,14 +500,18 @@ fn on_step(step: Step) {
 }
 
 fn close_gate() {
-    with(|u| u.server.as_ref().map(|s| s.gate().close()));
+    with(|u| {
+        if let Some(s) = &u.server {
+            s.gate().close();
+            s.rust_gate().close();
+        }
+    });
 }
 
 fn end_with(end: End) {
     with(|u| {
         u.end = Some(end);
         u.to_sup = None;
-        u.to_rust = None;
     });
     unsafe { PostQuitMessage(0) };
 }
@@ -657,23 +563,11 @@ pub(super) fn note_hidden(hidden: bool) {
     }
 }
 
-/// What the bridge sends to Rust: the window-only methods from its hello plus every method
-/// the UI server routes to it over HTTP (`server::RUST_METHODS`).
-/// ponytail: an answer over 1 MiB is an error on this pipe (Python parked it as a
-/// `large result:` token); the big ones are `HTTP_ROUTED_METHODS` in the page, HTTP first.
-fn rust_names(window: Vec<String>) -> HashSet<String> {
-    let http = server::RUST_METHODS.lines().map(str::trim).filter(|m| !m.is_empty()).map(String::from);
-    window.into_iter().chain(http).collect()
-}
-
+/// A call to the backend's stdin.
+/// ponytail: an answer over 1 MiB is an error on this pipe; the big ones are
+/// `HTTP_ROUTED_METHODS` in the page, HTTP first.
 fn send_call(id: String, name: String, args: Vec<Value>) -> bool {
-    with(|u| {
-        // Methods Rust serves go to its stdin; Rust down: Python.
-        let rust = u.to_rust.as_ref().filter(|_| u.rust_names.contains(&name));
-        rust.or(u.to_sup.as_ref()).map(|tx| tx.send(ToSup::Call { id, name, args }).is_ok())
-    })
-    .flatten()
-    .unwrap_or(false)
+    with(|u| u.to_sup.as_ref().map(|tx| tx.send(ToSup::Call { id, name, args }).is_ok())).flatten().unwrap_or(false)
 }
 
 // --- UI thread: the page ------------------------------------------------------------------
@@ -870,20 +764,18 @@ fn on_page_painted() {
     write_ready_once();
 }
 
-/// `ready-<pid>.json` once the page has painted (a hidden start: once hello came). Under
-/// `run_native` it also waits for hello: Python lets go at this file, and a backend that
-/// never says hello must still reach Python's fallback.
+/// The start's `starts.json` row once the page has painted (a hidden start: once hello came).
 fn write_ready_once() {
     with(|u| {
         if u.ready_written || (u.main.is_some() && u.painted_ms.is_none()) {
             return;
         }
-        if (u.ready_needs_hello || u.main.is_none()) && !u.hello_seen {
+        if u.main.is_none() && !u.hello_seen {
             return;
         }
         u.ready_written = true;
         let painted = u.painted_ms.unwrap_or_else(|| ms_since(u.t0));
-        let _ = start::on_ready(&u.app_data, u.ready_needs_hello, std::process::id(), u.window_ms, painted);
+        let _ = start::on_ready(&u.app_data, false, std::process::id(), u.window_ms, painted);
     });
 }
 
@@ -910,10 +802,4 @@ mod tests {
         assert!(super::panes::METHODS.contains(&"browser_pane_set_bounds"));
     }
 
-    #[test]
-    fn rust_gets_its_window_methods_and_every_http_method() {
-        let names = super::rust_names(vec!["get_mcp_config".into()]);
-        assert!(names.contains("get_mcp_config") && names.contains("get_settings"));
-        assert!(!names.contains("__window_hidden") && !names.contains(""));
-    }
 }

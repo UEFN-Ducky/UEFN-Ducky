@@ -52,7 +52,7 @@ DROPPED: Buckets = ((0, "0"), (5, "1-5"), (None, "more"))
 GPU_TOTAL_GB: Buckets = ((4, "4gb"), (6, "6gb"), (8, "8gb"), (10, "10gb"), (12, "12gb"), (16, "16gb"), (None, "more"))
 GPU_UEFN_GB: Buckets = ((1.99, "<2gb"), (3.99, "<4gb"), (5.99, "<6gb"), (7.99, "<8gb"), (None, "more"))
 GPU_DUCKY_GB: Buckets = ((0.249, "<0.25gb"), (0.499, "<0.5gb"), (0.999, "<1gb"), (None, "more"))
-# Ducky-Launcher.exe (frontend/native_switch.py): page painted against the 1.1 s goal and
+# Ducky-Launcher.exe: page painted against the 1.1 s goal and
 # its 1.3 s outer limit; the bare window shown against the 0.1 s goal.
 VERSE_BUILD_S: Buckets = ((30, "30s"), (60, "1m"), (180, "3m"), (None, "more"))
 # UEFN memory (GB): growth since its island loaded, or RAM given back.
@@ -62,11 +62,12 @@ LEASE_S: Buckets = ((5, "5s"), (30, "30s"), (90, "90s"), (None, "more"))
 ANSWER_CHARS: Buckets = ((10000, "10k"), (50000, "50k"), (150000, "150k"), (None, "more"))
 PAINTED_MS: Buckets = ((500, "500ms"), (1100, "1100ms"), (1300, "1300ms"), (2000, "2000ms"), (None, "more"))
 WINDOW_MS: Buckets = ((100, "100ms"), (300, "300ms"), (1000, "1000ms"), (None, "more"))
-# Why a launch ran the Python window, "none" when it did not. Built from native_switch so the
-# two lists can't drift (its top level is stdlib only).
-from frontend.native_switch import FALLBACK_REASONS as _FALLBACK_REASONS  # noqa: E402
-
-LAUNCHER_FALLBACKS = ("none", *_FALLBACK_REASONS)
+# Why an older launch ran the Python window, "none" when it did not (old events still arrive).
+LAUNCHER_FALLBACKS = (
+    "none", "webview2", "protocol", "crash_loop", "no_hello", "start_error",
+    "timeout", "spawn_error", "no_exe", "crash_loop_active", "launcher_fallback", "exit_other", "other",
+    *(f"crash_loop.{s}" for s in ("port_blocked", "import_error", "permission", "memory", "other")),
+)
 # Every remote.* event: which viewer, on what network, which viewer build.
 REMOTE_COMMON: dict[str, Any] = {
     "client": ("android_app", "phone_web", "tablet_web", "desktop_web"),

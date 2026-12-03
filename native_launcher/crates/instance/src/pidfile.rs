@@ -1,7 +1,22 @@
 //! `panel.pid`: the panel's process id as plain text (`frozen_process.claim_panel_process`
-//! writes `str(os.getpid())`). Read only; the launcher never writes or clears it.
+//! writes `str(os.getpid())`). The launcher claims it for itself once its backend said hello.
 
 use std::path::Path;
+
+/// Claim `panel.pid` for `pid`: later launches hand off to that process.
+pub fn write_panel_pid(path: &Path, pid: u32) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, pid.to_string())
+}
+
+/// Clear `panel.pid` when it still names `pid` (a newer Ducky's claim stays).
+pub fn clear_panel_pid(path: &Path, pid: u32) {
+    if read_panel_pid(path) == Some(pid) {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 /// The pid in `panel.pid`, or None when it is missing, unreadable or not a positive number
 /// (`int(text.strip())`, as `open_files.read_living_panel_pid` reads it).

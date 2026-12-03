@@ -67,22 +67,6 @@ def _since_boot_ms() -> float:
         return 0.0
 
 
-def write_splash_ready(window_ms: float, painted_ms: float) -> Path | None:
-    """Linux: tell the launcher's splash the panel painted (``launcher/ready-<pid>.json``).
-
-    The Linux launcher passes its pid as ``UEFN_DUCKY_SPLASH_PID`` and closes the splash when
-    this file appears. No pid: nothing to tell, returns None.
-    """
-    pid = os.environ.get("UEFN_DUCKY_SPLASH_PID", "").strip()
-    if not pid.isdigit():
-        return None
-    from frontend import native_switch
-
-    path = native_switch.ready_path(int(pid))
-    native_switch._write_json(path, {"window_ms": window_ms, "painted_ms": painted_ms})
-    return path
-
-
 def _web_root() -> Path:
     if is_packaged_runtime():
         base = packaged_data_root()
@@ -821,16 +805,6 @@ def _run_panel(api_holder: dict[str, object]) -> None:
     _boot_trace("create_window", t_window)
     _start_boot_meters()
 
-    if platform_info.IS_LINUX:
-        window_ms = _since_boot_ms()
-
-        def _on_loaded_splash() -> None:
-            try:
-                write_splash_ready(window_ms, _since_boot_ms())
-            except Exception:
-                pass
-
-        window.events.loaded += _on_loaded_splash
 
     # Copy files dropped from Explorer onto the Content tree (hooks window.events.loaded).
     try:

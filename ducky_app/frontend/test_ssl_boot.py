@@ -144,14 +144,10 @@ def test_packaged_smoke_refuses_an_exe_without_windows_https():
     assert "isinstance(https_context(), truststore.SSLContext)" in inspect.getsource(runtime_smoke._run)
 
 
-def test_window_launch_threads_it_and_every_https_user_waits():
-    from frontend import boot_report, launcher
+def test_every_https_user_waits():
+    from frontend import boot_report
     from frontend.ui_web import webview_app
 
-    main_src = inspect.getsource(launcher.main)
-    assert "ssl_boot.inject_in_background()" in main_src
-    assert "ssl_boot.inject_now()" in main_src  # agent host, bridge, db: right away
-    assert "truststore.inject_into_ssl()" not in main_src
     # The window and --backend both build the panel API through boot_panel_api.
     assert "api = boot_panel_api()" in inspect.getsource(webview_app._run_panel)
     panel_src = inspect.getsource(webview_app.boot_panel_api)

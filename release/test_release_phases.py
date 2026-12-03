@@ -140,7 +140,6 @@ def test_the_full_pytest_run_collects_every_test_folder(pa, tmp_path, monkeypatc
     for folder in ("ducky_app", "tests", "release"):
         assert folder in full
         assert (ROOT / folder).is_dir()
-    # The launcher's Python side (frontend/native_switch.py and its tests) lives under ducky_app.
     assert full[full.index("-n") + 1] == "8"  # every core of the test's 8
 
 

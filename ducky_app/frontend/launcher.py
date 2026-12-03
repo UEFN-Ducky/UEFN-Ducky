@@ -398,21 +398,6 @@ def python_style_call(argv: list[str]) -> bool:
     return first.startswith("-") and not first.startswith("--") and len(first) > 1
 
 
-def _hidden_by_hand_off(argv: list[str] | None = None) -> bool:
-    """A sign-in start that an older version handed to this one. Its hand-off took
-    ``--background`` out of argv but kept ``UEFN_DUCKY_START_HIDDEN=1`` in the environment it
-    passed on, along with ``UEFN_DUCKY_LAUNCHER_EXE``. A version switch (``--after-update``)
-    brings its own window state, so it never counts."""
-    from frontend.app_versions import AFTER_UPDATE_ARG, LAUNCHER_ENV, START_HIDDEN_ENV
-
-    args = sys.argv if argv is None else argv
-    return (
-        os.environ.get(START_HIDDEN_ENV) == "1"
-        and bool((os.environ.get(LAUNCHER_ENV) or "").strip())
-        and AFTER_UPDATE_ARG not in args[1:]
-    )
-
-
 def _check_install() -> None:
     """What changed in the install folder while Ducky was off; a broken root launcher back."""
     try:
@@ -423,30 +408,19 @@ def _check_install() -> None:
         pass
 
 
-def _drop_stale_launcher_mark(argv: list[str] | None = None) -> bool:
-    """Only ``--backend`` is the native launcher's child. A window start that still carries
-    the launcher's marks inherited them: 1.2.494 and 1.2.495 pass their whole environment to
-    the version they switch to, and that version then skipped its own launcher and ran the
-    slow Python window (seen on 1.2.495, Nov 11 2026). Dropped here, so a version switched
-    to by one of those still starts its launcher. True when something was dropped."""
-    from frontend.app_versions import drop_inherited_launcher_marks
+def _start_launcher() -> int:
+    """A window start (a shortcut or an older version's hand-off naming this EXE): the window
+    is Ducky-Launcher.exe's now, so start the one beside this EXE with the same argv."""
+    import subprocess
 
-    return drop_inherited_launcher_marks(argv)
+    from frontend.frozen_process import LAUNCHER_EXE
 
-
-def _wait_for_previous_version() -> None:
-    """``--after-update <pid>``: the version that switched to this one is still closing."""
-    if "--after-update" not in sys.argv:
-        return
-    i = sys.argv.index("--after-update")
-    pid_text = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
-    del sys.argv[i : i + 2]
-    try:
-        from frontend.app_versions import wait_for_exit
-
-        wait_for_exit(int(pid_text))
-    except (ValueError, Exception):
-        pass
+    launcher = Path(sys.executable).with_name(LAUNCHER_EXE)
+    if not launcher.is_file():
+        sys.stderr.write(f"UEFN-Ducky.exe opens no window: {LAUNCHER_EXE} is missing beside it\n")
+        return 2
+    subprocess.Popen([str(launcher), *sys.argv[1:]], close_fds=True)
+    return 0
 
 
 def main() -> None:
@@ -506,18 +480,10 @@ def main() -> None:
     # panel and bridge modes both fork children.
     scrub_pyinstaller_boot_env()
     _ensure_repo_on_path()
-    # Windows certificate store for SSL (frontend/ssl_boot.py). The window launch does the
-    # ~0.1 s import on a thread while it looks for a running Ducky; _run_panel waits for it
-    # before the panel API loads. Every other mode (agent host, bridge, db) does it now.
+    # Windows certificate store for SSL (frontend/ssl_boot.py).
     from frontend import ssl_boot
 
-    gui_launch = not (
-        is_bridge_exe() or (len(sys.argv) > 1 and sys.argv[1] in ("agent-host", "bridge", "db", PLUGIN_HOST_ARG))
-    )
-    if gui_launch:
-        ssl_boot.inject_in_background()
-    else:
-        ssl_boot.inject_now()
+    ssl_boot.inject_now()
     # Same idea for the route: the PC's proxy auto-config and a fast IPv4 fallback, as in Edge.
     # Kept synchronous: the hand-off to a running Ducky is a loopback urllib call.
     try:
@@ -553,91 +519,7 @@ def main() -> None:
 
         raise SystemExit(store_main(sys.argv[1:]))
     else:
-        # Remote Deploy needs HTTP bundle on listener_port+1000. The IDE bridge also starts this,
-        # but users who only open the panel EXE must still serve the zip so UEFN can fetch it.
-        # Ship/skills/IDE sync runs async inside _run_panel so the window paints immediately.
-        import time as _time
-
-        # Wall clock from process entry — webview_app boot traces use this for total_ms.
-        os.environ["UEFN_DUCKY_BOOT_T0"] = str(_time.perf_counter())
-        _ensure_repo_on_path()
-        # Windows sign-in start (frontend/autostart.py): open hidden in the tray.
-        # Taken out of argv so it is never read as a file to open.
-        from frontend.autostart import START_HIDDEN_ENV, take_background_flag
-
-        start_hidden = take_background_flag(sys.argv) or _hidden_by_hand_off()
-        if start_hidden:
-            os.environ[START_HIDDEN_ENV] = "1"
-        else:
-            os.environ.pop(START_HIDDEN_ENV, None)
-        # Before panel_httpd reads the port: WinError 10013 (a Windows-reserved port) used to stop startup.
-        try:
-            from frontend.settings import pick_panel_port
-
-            pick_panel_port()
-        except Exception:
-            pass
-        _wait_for_previous_version()
-        _check_install()
-        _drop_stale_launcher_mark()
-        _hand_off_to_newest(bridge=False)
-        # Every window launch: Ducky-Launcher.exe draws the window and this process exits.
-        # No launcher, no WebView2 or any launcher failure runs the Python window below.
-        try:
-            from frontend.native_switch import maybe_start_native
-
-            native = maybe_start_native(sys.argv, start_hidden=start_hidden)
-        except Exception:
-            native = False
-        if native:
-            raise SystemExit(0)
-        # Ducky-Launcher.exe's backend (--backend): the launcher draws the window and waits for
-        # this process's hello, as python -m frontend's backend start (__main__.py). Nothing
-        # here may wait for the person before hello: 20 s silent and the launcher ends it.
-        from frontend.app_versions import backend_mode
-
-        backend = backend_mode()
-        # Before the crash recorder starts, so a Cancel here never reads as a crash next time.
-        if not backend:
-            try:
-                from frontend.low_memory import check_at_launch
-
-                if not check_at_launch():
-                    raise SystemExit(0)
-            except SystemExit:
-                raise
-            except Exception:
-                pass
-        # Before anything that could crash: send the last launch's crash report, if any,
-        # and start recording this one. The backend asks after its hello (headless.py).
-        try:
-            from frontend import __version__ as _version
-            from frontend import boot_report
-
-            boot_report.begin(str(_version), ask=not backend)
-        except Exception:
-            pass
-        from frontend.ui_web.run import run
-
-        try:
-            run()
-        except (KeyboardInterrupt, SystemExit):
-            # SystemExit(0) is the normal second-launch handoff path
-            # (webview_app raises it after forwarding Open-with / deep links).
-            raise
-        except BaseException as exc:
-            # A version Ducky downloaded that can't start: go back to the one before it.
-            try:
-                from frontend import __version__ as _failed_version
-                from frontend.app_versions import fall_back_after_failed_start
-
-                if fall_back_after_failed_start(str(_failed_version), f"{type(exc).__name__}: {exc}"):
-                    os._exit(1)
-            except Exception:
-                pass
-            from frontend.ui_web.shutdown import fatal_error_and_exit
-
-            fatal_error_and_exit(exc)
+        raise SystemExit(_start_launcher())
 
 
 if __name__ == "__main__":

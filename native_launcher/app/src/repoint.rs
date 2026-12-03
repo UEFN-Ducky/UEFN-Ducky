@@ -21,15 +21,9 @@ pub const STUB_EXE: &str = "UEFN-Ducky.exe";
 pub const LAUNCHER_EXE: &str = "Ducky-Launcher";
 #[cfg(not(windows))]
 pub const STUB_EXE: &str = "uefn-ducky";
-/// Tells `UEFN-Ducky.exe` to use the Python window and never start a launcher.
-pub const NO_NATIVE_ENV: &str = "UEFN_DUCKY_NO_NATIVE";
-/// Why this launcher started the Python window instead (`native_switch.NO_NATIVE_WHY_ENV`):
-/// no_pointer | hop_failed | start_failed. Nov 16 2026: 7 of 14 launches were
-/// "launcher_fallback" and nothing said which of these it was.
-pub const NO_NATIVE_WHY_ENV: &str = "UEFN_DUCKY_NO_NATIVE_WHY";
 /// Set by `native_switch.run_native`: Python decided and handles any fallback itself.
 pub const NATIVE_CHILD_ENV: &str = "UEFN_DUCKY_NATIVE_CHILD";
-/// Set on every hop: the next launcher runs here (or the Python window), never hops again.
+/// Set on every hop: the next launcher runs here, never hops again.
 pub const HOP_ENV: &str = "UEFN_DUCKY_LAUNCHER_HOP";
 /// `app_versions.LAUNCHER_ENV`: the EXE that was started before any hop.
 pub const LAUNCHER_ENV: &str = "UEFN_DUCKY_LAUNCHER_EXE";
@@ -156,7 +150,7 @@ pub fn native_setting(_app_data: &Path) -> String {
     DEFAULT_NATIVE_LAUNCHER.to_string()
 }
 
-/// A started-directly launch that ended with one of these opens the Python window.
+/// A started-directly launch that ended with one of these rolls back or shows the error dialog.
 pub fn is_fallback_code(code: u8) -> bool {
     (20..=24).contains(&code)
 }
@@ -175,24 +169,12 @@ impl Spawn {
         Spawn { exe, args: args.to_vec(), env: vec![(HOP_ENV.into(), "1".into())] }
     }
 
-    /// To a stub as the Python window: NO_NATIVE, so it never starts a launcher again.
-    // ponytail: only ui.rs `fallback` and linux.rs `python_window` still call this; it goes
-    // with their hand-offs (an error dialog instead of the Python window).
-    pub fn python(exe: PathBuf, args: &[OsString], why: &str) -> Spawn {
-        let env = vec![
-            (NO_NATIVE_ENV.into(), "1".into()),
-            (HOP_ENV.into(), "1".into()),
-            (NO_NATIVE_WHY_ENV.into(), why.into()),
-        ];
-        Spawn { exe, args: args.to_vec(), env }
-    }
-
     /// Start it and let it run on its own (this launcher exits right after).
     pub fn start(&self) -> std::io::Result<()> {
         self.command().spawn().map(drop)
     }
 
-    /// The process [`Self::start`] starts, for a caller that waits on it (Linux).
+    /// The process [`Self::start`] starts.
     pub fn command(&self) -> std::process::Command {
         let mut cmd = std::process::Command::new(&self.exe);
         cmd.args(&self.args)
@@ -502,16 +484,6 @@ mod tests {
         }
         let args: Vec<OsString> =
             ["--background", "C:/a b.verse", "uefn-ducky://x?y=1", "--after-update", "42"].map(OsString::from).to_vec();
-        let p = Spawn::python(PathBuf::from("C:/v/UEFN-Ducky.exe"), &args, "start_failed");
-        assert_eq!(p.args, args);
-        assert_eq!(
-            p.env,
-            [
-                (NO_NATIVE_ENV.to_string(), "1".to_string()),
-                (HOP_ENV.to_string(), "1".to_string()),
-                (NO_NATIVE_WHY_ENV.to_string(), "start_failed".to_string()),
-            ]
-        );
         let h = Spawn::hop(PathBuf::from("C:/v/Ducky-Launcher.exe"), &args);
         assert_eq!(h.args, args);
         assert_eq!(h.env, [(HOP_ENV.to_string(), "1".to_string())]);

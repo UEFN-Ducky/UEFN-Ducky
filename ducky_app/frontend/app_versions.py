@@ -650,7 +650,7 @@ def hand_off_env() -> dict[str, str]:
     return env
 
 
-# What Ducky-Launcher.exe sets for its own backend (native_switch.NATIVE_CHILD_ENV /
+# What Ducky-Launcher.exe sets for its own backend (NATIVE_CHILD_ENV /
 # BACKEND_EXE_ENV, headless.BACKEND_UI_PORT_ENV). A version started on its own must not
 # inherit them: after a switch under the launcher the new version took itself for a
 # launcher's backend, never started its own launcher and ran the slow Python window.

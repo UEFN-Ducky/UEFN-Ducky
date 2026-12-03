@@ -99,9 +99,9 @@ def gpu_back(share: float, alert: Any = None) -> bool:
 
 
 def note_path() -> Path:
-    from frontend.native_switch import launcher_dir
+    from frontend.app_paths import resolve_app_data_dir
 
-    return launcher_dir() / "gpu.json"
+    return resolve_app_data_dir() / "launcher" / "gpu.json"
 
 
 def gpu_was_full(now: float | None = None) -> bool:

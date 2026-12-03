@@ -535,8 +535,7 @@ class PanelSettings:
     """Agent-opened files land in a tab group beside the chat."""
 
     native_launcher: str = "auto"
-    """Not read: every launch starts Ducky-Launcher.exe and falls back to the Python window
-    on a launcher error (frontend/native_switch.py). Kept so old rows still load."""
+    """Not read: every launch starts Ducky-Launcher.exe. Kept so old rows still load."""
 
     def validate(self) -> None:
         from backend.workspace.ai_ignore import normalize_rules

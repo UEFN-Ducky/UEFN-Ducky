@@ -1,8 +1,7 @@
 //! Linux and macOS launch: one launcher per user, through a Unix socket in `$XDG_RUNTIME_DIR`. A second
 //! launch sends `focus` and its argv there and exits; the first opens the launcher's own
-//! window with the Python app headless behind it (`unix_ui`), or, when that can't start,
-//! the Python window (`repoint::Spawn::python`), and stays to answer later launches until
-//! the app exits. A later launch's argv goes on to the living panel over the same loopback
+//! window with `Ducky-Backend` behind it (`unix_ui`) and stays to answer later launches
+//! until the app exits. A later launch's argv goes on to the living panel over the same loopback
 //! hand-off Windows uses (`ducky_instance::decide_launch`), which also raises its window.
 
 use std::ffi::{OsStr, OsString};
@@ -14,19 +13,13 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::{exit, repoint};
+use crate::exit;
 
 pub const SOCKET_DIR: &str = "uefn-ducky";
 pub const SOCKET_NAME: &str = "launcher.sock";
 /// How long either side waits on the other's line.
 pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(2);
 const REPLY_OK: &str = "ok";
-/// The Python app writes `launcher/ready-<this pid>.json` (`start::write_ready`'s file, the
-/// one the Windows launcher writes on first paint) once its window has painted: the splash
-/// closes then.
-pub const SPLASH_PID_ENV: &str = "UEFN_DUCKY_SPLASH_PID";
-/// A panel that never says ready still loses the splash after this.
-pub const SPLASH_CAP: Duration = Duration::from_secs(30);
 
 /// `$XDG_RUNTIME_DIR/uefn-ducky/launcher.sock`; without one (a bare ssh session),
 /// `/tmp/uefn-ducky-<uid>/launcher.sock`.
@@ -157,41 +150,13 @@ pub fn run(args: Vec<OsString>) -> u8 {
         serve(l, |a| forward(&a));
         SocketFile(path)
     });
-    // A Ducky started without this launcher (the Python app directly) takes the launch.
+    // A Ducky already up under another launcher takes the launch.
     if let Some(cfg) = ducky_instance::Config::from_env() {
         if ducky_instance::decide_launch(&args, &cfg, &ducky_instance::RealSystem) != ducky_instance::Launch::StartFresh {
             return exit::OK;
         }
     }
-    if let Some(code) = crate::unix_ui::run(&args) {
-        return code;
-    }
-    python_window(&args)
-}
-
-/// The Python app with its own window, the launcher waiting on it (the splash meanwhile).
-fn python_window(args: &[OsString]) -> u8 {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let mut cmd = repoint::Spawn::python(repoint::sibling_stub(&exe), args, "linux_launcher").command();
-    let me = std::process::id();
-    cmd.env(SPLASH_PID_ENV, me.to_string());
-    let Ok(mut child) = cmd.spawn() else {
-        return exit::START_ERROR;
-    };
-    let app_data = ducky_instance::Config::from_env().map(|c| c.app_data).unwrap_or_default();
-    let ready = crate::start::ready_path(&app_data, me);
-    // ponytail: no splash on macOS; the Python window paints its own. Native one in l-native if slow.
-    #[cfg(target_os = "linux")]
-    {
-        let mut exited = || matches!(child.try_wait(), Ok(Some(_)));
-        splash::linux::show_until(splash::Splash::from_env(), || ready.exists() || exited(), SPLASH_CAP);
-    }
-    let waited = child.wait();
-    let _ = std::fs::remove_file(&ready);
-    match waited {
-        Ok(_) => exit::OK,
-        Err(_) => exit::START_ERROR,
-    }
+    crate::unix_ui::run(&args)
 }
 
 #[cfg(test)]

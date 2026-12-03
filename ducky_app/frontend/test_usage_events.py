@@ -55,12 +55,6 @@ def test_launcher_start_is_kept_and_bucketed() -> None:
     assert ev.validate("launcher.start", {"mode": "rust", "fallback": "C:/Users/x"}) == {}
 
 
-def test_launcher_fallbacks_match_native_switch() -> None:
-    from frontend import native_switch
-
-    assert set(native_switch.FALLBACK_REASONS) | {"none"} == set(ev.LAUNCHER_FALLBACKS)
-
-
 def test_track_keeps_launcher_start(monkeypatch: pytest.MonkeyPatch) -> None:
     from frontend import usage_stats as us
 

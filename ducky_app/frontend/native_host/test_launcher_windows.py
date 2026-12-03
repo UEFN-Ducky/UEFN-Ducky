@@ -5,8 +5,8 @@ from __future__ import annotations
 import time
 
 from frontend.native_host import inventory, launcher_windows
-from frontend.native_switch import NATIVE_CHILD_ENV
 from frontend.ui_web import focus_windows, window_bounds
+from frontend.ui_web.rust_forward import NATIVE_CHILD_ENV
 
 
 class _Broker:

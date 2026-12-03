@@ -1,7 +1,6 @@
 """An update that ships Ducky-Launcher.exe keeps every entry point.
 
-Every launch tries the launcher (fallback in test_compat_fallback.py): the ``native_launcher``
-setting no longer turns it off, so a saved ``off`` or a bad value starts it too.
+Every launch starts the launcher: the ``native_launcher`` setting is no longer read.
 
 Pins what every older version and every Windows entry point relies on: the EXE names, the
 Run key, Open with and ``uefn-ducky://`` (names unchanged; the command starts the launcher
@@ -20,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from frontend import autostart, native_switch, open_files, settings
+from frontend import autostart, open_files, settings
 from frontend.app_paths import exe_name_matches, process_name_matches, resolve_app_data_dir
 from frontend.frozen_process import is_uefn_ducky_executable, panel_pid_path
 
@@ -113,7 +112,6 @@ def files_backend(monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_exe_names_are_pinned() -> None:
-    assert native_switch.LAUNCHER_EXE_NAME == LAUNCHER
     for name in ("UEFN-Ducky.exe", "UEFN-Ducky-1.2.470.exe", "UEFN-Ducky-Bridge.exe"):
         assert exe_name_matches(name) and is_uefn_ducky_executable(name)
     # Old versions sweep UEFN-Ducky*: the launcher's name must never match them.
@@ -121,12 +119,6 @@ def test_exe_names_are_pinned() -> None:
     assert not is_uefn_ducky_executable(Path("C:/x") / LAUNCHER)
     assert not process_name_matches("Ducky-Launcher")
     assert not exe_name_matches("UEFN-Ducky-Setup-1.2.470.exe")
-
-
-def test_launcher_is_looked_up_next_to_the_app_exe(monkeypatch: pytest.MonkeyPatch, install_dir: Path) -> None:
-    monkeypatch.delenv(native_switch.LAUNCHER_EXE_ENV, raising=False)
-    monkeypatch.setattr(sys, "executable", str(install_dir / "UEFN-Ducky.exe"))
-    assert native_switch.launcher_exe() == (install_dir / LAUNCHER).resolve()
 
 
 # --- 2. Run 'UEFN Ducky' ----------------------------------------------------------------
@@ -266,27 +258,7 @@ def test_panel_pid_path_and_handoff_read() -> None:
     assert not (resolve_app_data_dir() / "launcher").exists()
 
 
-# --- 7. the default is auto; every value starts Ducky-Launcher.exe -----------------------
-# There is no turning the launcher off (its window is up in ~0.1 s, the Python window in
-# 1-2 s): a saved off or a bad value still starts it. Python only when it can't run.
-
-
-@pytest.fixture
-def launcher_ready(monkeypatch: pytest.MonkeyPatch, install_dir: Path) -> list[object]:
-    """The launcher is present and paints: each start is recorded here instead of spawned."""
-    started: list[object] = []
-    exe = install_dir / LAUNCHER
-    exe.write_bytes(b"MZ")
-    monkeypatch.setenv(native_switch.LAUNCHER_EXE_ENV, str(exe))
-    monkeypatch.delenv(native_switch.NATIVE_CHILD_ENV, raising=False)
-    monkeypatch.setattr(native_switch, "webview2_ok", lambda: True)
-    monkeypatch.setattr(native_switch, "run_native", lambda argv, timeout_s, exe=None: started.append(argv))
-    monkeypatch.setattr(native_switch, "record_start", lambda *a: None)
-    monkeypatch.setattr(native_switch, "record_start_soon", lambda *a: None)
-    return started
-
-
-ARGV = ["UEFN-Ducky.exe", "uefn-ducky://store/install?id=x"]
+# --- 7. the old setting still loads -----------------------------------------------------
 
 
 def test_the_default_is_auto() -> None:
@@ -313,33 +285,3 @@ def test_saved_off_survives_a_reload(files_backend: Path) -> None:
     s.native_launcher = "off"
     s.save()
     assert settings.PanelSettings.load().native_launcher == "off"
-
-
-@pytest.mark.parametrize("raw", ["off", "OFF", "garbage", "", 0])
-def test_off_or_bad_value_still_starts_the_launcher(
-    files_backend: Path, launcher_ready: list[object], raw: object
-) -> None:
-    files_backend.write_text(json.dumps({"web_access": "on", "native_launcher": raw}), encoding="utf-8")
-    assert native_switch.maybe_start_native(list(ARGV)) is True
-    assert launcher_ready == [list(ARGV)]
-
-
-def test_decide_is_python_only_when_the_launcher_cannot_run() -> None:
-    assert native_switch.decide(True, True) == "native"
-    assert native_switch.decide(False, True) == "python"
-    assert native_switch.decide(True, False) == "python"
-
-
-def test_launcher_py_runs_the_hook_before_the_python_window() -> None:
-    """The only launch hook is native_switch.maybe_start_native, after the hand-off to a running
-    Ducky and before the Python window; it is wrapped so any error runs the Python window."""
-    src = (Path(__file__).resolve().parent / "launcher.py").read_text(encoding="utf-8")
-    main = src[src.index("def main()"):]
-    hook = main.index("maybe_start_native(sys.argv, start_hidden=start_hidden)")
-    assert main.index("pick_panel_port()") < main.index("_hand_off_to_newest(bridge=False)") < hook
-    assert hook < main.index("boot_report.begin(") < main.index("from frontend.ui_web.run import run")
-    block = main[main.rindex("try:", 0, hook):main.index("raise SystemExit(0)", hook)]
-    assert "except Exception:" in block and "native = False" in block
-    # No other spawn of the launcher anywhere in launcher.py.
-    code = "\n".join(line.split("#", 1)[0] for line in src.splitlines())
-    assert LAUNCHER not in code and "run_native" not in code and "Popen" not in code

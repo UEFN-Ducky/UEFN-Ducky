@@ -203,8 +203,27 @@ fn routes(api: Arc<api::Api>) -> Router {
     }
     // The page's media and plugin files stream (a video plays for minutes): no call limit.
     // The page's boot report was only Python's log line.
-    let files = files::serve::routes(Arc::clone(&api)).route("/__panel_boot", post(|| async { Json(json!({"ok": true})) }));
+    let files = files::serve::routes(Arc::clone(&api))
+        .route("/__panel_boot", post(|| async { Json(json!({"ok": true})) }))
+        .route("/__panel_open_files", post(open_files));
     guard::wrap(routes, guard::CALL_LIMIT).merge(waits.with_state(api)).merge(files).merge(mcp)
+}
+
+/// `POST /__panel_open_files` (`ducky_instance::HANDOFF_PATH`): a launch's files and
+/// `uefn-ducky://` links for the page's queue. A second launch also raises the window;
+/// `?show=0` is the launcher handing over its own first launch, which raises nothing.
+async fn open_files(uri: Uri, headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
+    if !from_this_pc(&headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error": "forbidden"})));
+    }
+    let ask: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let strings = |key: &str| -> Vec<String> { ask[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() };
+    if uri.query() != Some("show=0") {
+        launcher_event("show", json!({}));
+    }
+    panel_rest::os::enqueue_open_paths(&strings("paths"));
+    panel_rest::os::enqueue_deep_links(&strings("links"));
+    (StatusCode::OK, Json(json!({"ok": true})))
 }
 
 /// The island watch's alert, as R6's notifications announce one.

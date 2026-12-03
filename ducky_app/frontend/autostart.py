@@ -49,9 +49,9 @@ def start_exe(stub: Path) -> Path:
     the stub heals to the launcher on the next start. A launcher that is not a whole Windows
     program counts as missing: sign-in would say "This app can't run on your PC"."""
     from frontend.install_health import starts_with_mz
-    from frontend.native_switch import LAUNCHER_EXE_NAME
+    from frontend.frozen_process import LAUNCHER_EXE
 
-    launcher = Path(stub).parent / LAUNCHER_EXE_NAME
+    launcher = Path(stub).parent / LAUNCHER_EXE
     return launcher if launcher.is_file() and starts_with_mz(launcher) else Path(stub)
 
 

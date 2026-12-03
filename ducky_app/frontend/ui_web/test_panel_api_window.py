@@ -8,9 +8,9 @@ import threading
 
 from frontend import window_view
 from frontend.native_host import inventory, launcher_windows, lifecycle
-from frontend.native_switch import NATIVE_CHILD_ENV
 from frontend.ui_web import panel_api  # noqa: F401  (loads panel_api_window as the app does)
 from frontend.ui_web import panel_api_window, webview_native_menu
+from frontend.ui_web.rust_forward import NATIVE_CHILD_ENV
 
 
 class _Api(panel_api_window.PanelApiWindowMixin):

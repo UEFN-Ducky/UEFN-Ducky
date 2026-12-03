@@ -43,7 +43,7 @@ pub trait Host {
     fn stage(&mut self, name: &str);
     /// Bye to the backend and wait for it (so a fallback window doesn't hand off to it).
     fn stop_backend(&mut self);
-    /// Started directly and failed with 20–24: open the Python window instead.
+    /// Started directly and failed with 20–24: roll back an update or show the error dialog.
     fn fallback(&mut self, code: u8, error: &str);
     /// Write the crash report with the final code.
     fn finish(&mut self, code: u8, error: &str);
@@ -183,6 +183,25 @@ pub fn hello_dist(app_data: &Path, app_version: &str) -> Option<PathBuf> {
         return None;
     }
     web_dist(&version_folder(app_data, app_version).join(crate::repoint::STUB_EXE))
+}
+
+/// The backend at `origin` said hello: this launcher is the living Ducky now. `panel.pid`
+/// names it (later launches hand off to it), and its own files and links go to the
+/// backend's queue as a second launch's do, without raising the window (`?show=0`).
+pub fn claim_instance(args: &[std::ffi::OsString], origin: &str) {
+    let Some(cfg) = ducky_instance::Config::from_env() else { return };
+    let _ = ducky_instance::pidfile::write_panel_pid(&cfg.panel_pid_path(), std::process::id());
+    let Some(port) = server::origin_addr(origin).map(|a| a.port()) else { return };
+    let body = ducky_instance::payload::handoff_body(args, cfg.home.as_deref());
+    let path = format!("{}?show=0", ducky_instance::HANDOFF_PATH);
+    std::thread::spawn(move || ducky_instance::http::post_json(port, &path, &body, std::time::Duration::from_secs(5)));
+}
+
+/// This launcher is ending: `panel.pid` no longer names it.
+pub fn release_instance() {
+    if let Some(cfg) = ducky_instance::Config::from_env() {
+        ducky_instance::pidfile::clear_panel_pid(&cfg.panel_pid_path(), std::process::id());
+    }
 }
 
 /// The page is up. Under `native_switch` (`native_child`): the ready file it waits for (it

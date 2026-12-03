@@ -21,7 +21,7 @@ def test_agent_host_argv_runs_the_host_not_the_app(monkeypatch):
     def _app(*_a, **_k):
         raise AssertionError("agent-host booted the app (splash, hand-off) instead of the host")
 
-    for name in ("_sweep_stale_extracts", "_wait_for_previous_version", "_hand_off_to_newest", "run_bridge"):
+    for name in ("_sweep_stale_extracts", "_start_launcher", "_hand_off_to_newest", "run_bridge"):
         monkeypatch.setattr(launcher, name, _app)
     with pytest.raises(SystemExit) as ended:
         launcher.main()
@@ -42,7 +42,7 @@ def test_plugin_host_argv_runs_the_sidecar_not_the_app(monkeypatch):
     def _app(*_a, **_k):
         raise AssertionError("--plugin-host booted the app instead of the plugin host")
 
-    for name in ("_sweep_stale_extracts", "_wait_for_previous_version", "_hand_off_to_newest", "run_bridge"):
+    for name in ("_sweep_stale_extracts", "_start_launcher", "_hand_off_to_newest", "run_bridge"):
         monkeypatch.setattr(launcher, name, _app)
     with pytest.raises(SystemExit) as ended:
         launcher.main()

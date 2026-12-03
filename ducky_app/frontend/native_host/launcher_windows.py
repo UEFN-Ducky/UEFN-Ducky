@@ -15,9 +15,7 @@ SendEvent = Callable[[str, dict[str, Any]], Any]
 
 def active() -> bool:
     """True in ``--backend`` under the launcher (it sets ``UEFN_DUCKY_NATIVE_CHILD=1``)."""
-    from frontend.native_switch import NATIVE_CHILD_ENV
-
-    return os.environ.get(NATIVE_CHILD_ENV) == "1"
+    return os.environ.get("UEFN_DUCKY_NATIVE_CHILD") == "1"
 
 
 def sender_of(main_window: Any) -> SendEvent | None:

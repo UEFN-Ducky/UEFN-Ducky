@@ -70,9 +70,11 @@ pub fn image_name(pid: u32) -> Option<String> {
     }
 }
 
-/// `UEFN-Ducky*` names (the panel EXE and its versioned copies), as `_ducky_process_alive`.
+/// `UEFN-Ducky*` names (the panel EXE and its versioned copies), as `_ducky_process_alive`,
+/// and the launcher, which owns `panel.pid` now that it runs the Rust backend.
 pub fn is_ducky_name(name: &str) -> bool {
-    name.to_ascii_lowercase().starts_with("uefn-ducky")
+    let name = name.to_ascii_lowercase();
+    name.starts_with("uefn-ducky") || name.starts_with("ducky-launcher")
 }
 
 /// `pid` is a running Ducky. Alive with a name we can't read counts as Ducky: not knowing
@@ -116,7 +118,7 @@ mod tests {
     fn ducky_names() {
         assert!(is_ducky_name("UEFN-Ducky.exe"));
         assert!(is_ducky_name("uefn-ducky-1.2.471.exe"));
-        assert!(!is_ducky_name("Ducky-Launcher.exe"));
+        assert!(is_ducky_name("Ducky-Launcher.exe"));
         assert!(!is_ducky_name("python.exe"));
     }
 }

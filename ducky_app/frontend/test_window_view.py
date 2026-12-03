@@ -844,29 +844,6 @@ def test_monitors_survive_another_modules_monitorinfo_argtypes():
 # --- Linux main window host (ui_web/webview_app.py on pywebview GTK) --------------------
 
 
-def test_splash_ready_file(monkeypatch, tmp_path) -> None:
-    import json
-
-    from frontend import native_switch
-    from frontend.ui_web import webview_app
-
-    monkeypatch.setattr(native_switch, "launcher_dir", lambda: tmp_path / "launcher")
-    monkeypatch.setenv("UEFN_DUCKY_SPLASH_PID", "4242")
-    target = webview_app.write_splash_ready(120.5, 480.0)
-    assert target == tmp_path / "launcher" / "ready-4242.json"
-    assert json.loads(target.read_text(encoding="utf-8")) == {"window_ms": 120.5, "painted_ms": 480.0}
-    assert list((tmp_path / "launcher").iterdir()) == [target]
-
-
-def test_no_splash_pid_writes_nothing(monkeypatch, tmp_path) -> None:
-    from frontend import native_switch
-    from frontend.ui_web import webview_app
-
-    monkeypatch.setattr(native_switch, "launcher_dir", lambda: tmp_path / "launcher")
-    monkeypatch.delenv("UEFN_DUCKY_SPLASH_PID", raising=False)
-    assert webview_app.write_splash_ready(1.0, 2.0) is None
-    assert not (tmp_path / "launcher").exists()
-
 
 def test_pure_wayland_skips_tk_without_importing_it(monkeypatch) -> None:
     from frontend import platform_info
