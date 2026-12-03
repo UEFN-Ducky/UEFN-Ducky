@@ -182,25 +182,6 @@ def test_moves_inside_a_project_still_save(backend: str, tmp_path: Path) -> None
     assert (rows[shelf.id].parent_id or "") == ""
 
 
-def test_global_agents_layout_saves_to_the_no_island_bucket(backend: str, tmp_path: Path, monkeypatch, pushes) -> None:
-    island = _island(tmp_path)
-    _open_island(monkeypatch, island)
-    box = chat_folders.create_folder("Global box", project_root="")
-    loose = chat_convs.create_conversation(title="Loose", project_root="")
-
-    PanelApiChatsMixin().apply_sidebar_layout(
-        {
-            "folders": [{"id": box.id, "parent_id": "", "sort_order": 0}],
-            "chats": [{"id": loose.id, "folder_id": box.id, "sort_order": 0}],
-            "project_slug": "_no_project",
-        }
-    )
-
-    assert chat_convs.load_conversation(loose.id, "").folder_id == box.id
-    assert chat_convs.conversation_project_slug(loose.id) == "_no_project"
-    assert pushes and pushes[-1].get("open_tab") is False
-
-
 def test_layout_for_an_unknown_island_is_refused(monkeypatch) -> None:
     monkeypatch.setattr(chat_store, "project_root_for_slug", lambda slug: None)
     with pytest.raises(ValueError, match="Unknown project"):
@@ -278,9 +259,6 @@ def test_global_agents_folders_rename_and_delete_from_any_island(tmp_path: Path,
     api = PanelApiChatsMixin()
     crew = api.group_create("Crew", "", False, "_no_project")
     folder_id = next(f.id for f in chat_folders.load_folders("") if f.group_hub_id == crew["id"])
-
-    api.rename_folder(folder_id, "Crew 2")
-    assert next(f.name for f in chat_folders.load_folders("") if f.id == folder_id) == "Crew 2"
 
     api.delete_folder(folder_id, True)
     assert folder_id not in {f.id for f in chat_folders.load_folders("")}

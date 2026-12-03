@@ -15,16 +15,6 @@ def test_a_second_seat_gets_the_next_free_copy_name():
     assert groups._copy_name({}, []) == "Ducky 2"
 
 
-def test_group_rpcs_refuse_a_chat_that_is_not_a_group(monkeypatch):
-    monkeypatch.setattr(_pa, "load_conversation", lambda *a, **kw: SimpleNamespace(is_group=False))
-    api = PanelApiChatsMixin()
-    for call in (lambda: api.group_set_leader("g", "m"), lambda: api.group_remove("g", "m"),
-                 lambda: api.group_get_lanes("g"), lambda: api.group_add_member("g", "m")):
-        assert call() == {"ok": False, "error": "Not a group chat"}
-    assert api.group_check_lane("g", "m", None)["errors"] == ["Not a group chat"]
-    assert api.group_lane_authorities("g") == []
-
-
 def test_a_member_counts_where_it_is_filed(monkeypatch):
     hub = SimpleNamespace(is_group=True)
     monkeypatch.setattr(_pa, "load_conversation", lambda cid: hub if cid == "other-team" else None)

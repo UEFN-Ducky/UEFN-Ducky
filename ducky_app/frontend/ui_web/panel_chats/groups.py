@@ -392,15 +392,6 @@ def group_invite(
     }
 
 
-def post_team_message(self, sender_id: str, receiver_id: str, body: str = "") -> dict[str, Any]:
-    """Show a message one team member sent another in their group chat (from the tool server)."""
-    from frontend.ui_web.agent_turns.push import get_panel_push
-    from frontend.ui_web.group_orchestrator import post_team_message
-
-    posted = post_team_message(str(sender_id or ""), str(receiver_id or ""), str(body or ""), push=get_panel_push())
-    return {"ok": True, "posted": posted}
-
-
 def group_set_leader(self, group_id: str, member_conv_id: str) -> dict[str, Any]:
     """Designate the spokesperson for a group (cross-group / nested routing)."""
     from frontend.ui_web.group_orchestrator import group_members
@@ -551,45 +542,6 @@ def _lane_row_in_other_group(member: Any, group_id: str) -> dict[str, Any] | Non
     return row if row and row.get("write_allowed") is not None else None
 
 
-def group_set_member_model(
-    self, group_id: str, member_conv_id: str, model: str = ""
-) -> dict[str, Any]:
-    """Set the model a group member uses for their turns."""
-    from frontend.favorite_models import ResolveErr
-    from frontend.ui_web.group_orchestrator import group_members, normalize_member
-
-    group = _pa.load_conversation(group_id)
-    if not group or not getattr(group, "is_group", False):
-        return {"ok": False, "error": "Not a group chat"}
-    mid = (member_conv_id or "").strip()
-    members = group_members(group)
-    if not any(m.get("member_conv_id") == mid for m in members):
-        return {"ok": False, "error": "Member not in this group"}
-    settings = _pa.PanelSettings.load()
-    override = (model or "").strip()
-    result = _pa.resolve_model_selection([override] if override else None, settings)
-    if isinstance(result, ResolveErr):
-        return {"ok": False, "error": result.message}
-    agent_res = self.set_conversation_coding_agent(
-        mid,
-        result.coding_agent,
-        result.model,
-        result.provider or "",
-    )
-    if not agent_res.get("ok"):
-        return {"ok": False, "error": agent_res.get("error") or "Failed to set model"}
-    next_members = []
-    for i, m in enumerate(members):
-        row = dict(m)
-        if row.get("member_conv_id") == mid:
-            row["model"] = result.selection.qualified
-            row["coding_agent"] = result.coding_agent
-        next_members.append(normalize_member(row, index=i))
-    next_members = self._save_roster(group, next_members)
-    _pa.notify_chats_changed(group.id, group.title, group.folder_id, open_tab=False)
-    return {"ok": True, "group_members": next_members}
-
-
 def _save_roster(group: Any, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Every roster save: never puts back a teammate's older lane (Oct 24 2026)."""
     from frontend.ui_web.group_orchestrator import save_group_roster
@@ -695,28 +647,6 @@ def group_check_lane(
     proposed[(member_conv_id or "").strip()] = lane
     verdict = lane_engine.check_lane_set(proposed)
     return {"ok": not verdict["errors"], "normalized": lane, **verdict}
-
-
-def group_remove(self, group_id: str, member_conv_id: str) -> dict[str, Any]:
-    from frontend.ui_web.group_orchestrator import evict_member_from_group, group_members
-
-    group = _pa.load_conversation(group_id)
-    if not group or not getattr(group, "is_group", False):
-        return {"ok": False, "error": "Not a group chat"}
-    mid = (member_conv_id or "").strip()
-    kept = [m for m in group_members(group) if m.get("member_conv_id") != mid]
-    leader = (getattr(group, "leader_conv_id", None) or "").strip()
-    if leader and leader == mid:
-        group.leader_conv_id = str(kept[0].get("member_conv_id") or "") if kept else ""
-    # Persist leader/roster first so a later folder-sync cannot pull this member back.
-    self._save_roster(group, kept)
-    evict_member_from_group(mid)
-    _pa.notify_chats_changed(group.id, group.title, group.folder_id, open_tab=False)
-    return {
-        "ok": True,
-        "group_members": kept,
-        "leader_conv_id": (getattr(group, "leader_conv_id", None) or "").strip(),
-    }
 
 
 def group_members(self, group_id: str) -> dict[str, Any]:

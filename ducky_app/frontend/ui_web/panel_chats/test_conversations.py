@@ -28,17 +28,3 @@ def test_mute_stores_the_flag_and_reloads_the_sidebar(monkeypatch):
     assert api.set_muted("x", True)["ok"] is False
 
 
-def test_a_config_that_is_not_an_object_is_refused():
-    assert PanelApiChatsMixin().apply_ducky_config("c", "nope") == {"ok": False, "error": "config must be an object"}
-
-
-def test_an_unreadable_chat_file_is_refused():
-    assert PanelApiChatsMixin().save_chat_file("c", "a.txt", "not base64!") == {
-        "ok": False, "error": "The file could not be read."}
-
-
-def test_bad_template_files_json_is_refused():
-    import pytest
-
-    with pytest.raises(ValueError, match="invalid files_json"):
-        PanelApiChatsMixin().save_custom_verse_template("n", "i", files_json="{nope")

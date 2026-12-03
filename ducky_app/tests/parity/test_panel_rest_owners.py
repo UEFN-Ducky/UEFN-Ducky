@@ -34,7 +34,6 @@ OWNERS = {
     "panel_chats.conversations": "R2.3",
     "panel_chats.folders": "R2.3",
     "panel_chats.groups": "R5.5b",
-    "panel_chats.local": "R2.3",
     "panel_chats.messages": "R2.3",
     "panel_chats.send": "R5.6b",
     "panel_chats.voice": "R6.4",

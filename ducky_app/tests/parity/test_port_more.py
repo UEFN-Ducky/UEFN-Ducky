@@ -87,61 +87,6 @@ def test_launch_uefn(rust_store, python, monkeypatch) -> None:
 # ----------------------------------------------------------------------------- a chat's context
 
 
-@pytest.mark.parametrize("n_messages,doc", [
-    (3, {}),
-    (45, {"context_summary": "older turns", "context_summary_through": 30}),
-    (3, {"model": "gpt-5"}),
-])
-def test_get_context_usage(chats, python, n_messages, doc) -> None:  # noqa: F811
-    _make(PY, n_messages, **doc)
-    _make(RS, n_messages, **doc)
-    ours, theirs = _pair(python, chats, "get_context_usage", lambda cid: (cid, "", "agent"))
-    for answer in (ours, theirs):
-        _without_tools(answer["result"])
-    assert ours == theirs
-
-
-def test_get_context_usage_of_a_missing_chat(chats, python) -> None:  # noqa: F811
-    check_same(python, chats, "get_context_usage", "nope", "", "agent")
-
-
-@pytest.mark.parametrize("method,segments", [
-    ("reset_context", ["rules"]), ("reset_context", ["bogus"]), ("restore_context", ["rules"]),
-])
-def test_reset_and_restore_context(chats, python, method, segments) -> None:  # noqa: F811
-    _make(PY)
-    _make(RS)
-    ours, theirs = _pair(python, chats, method, lambda cid: (cid, segments, "agent", "gpt-5"))
-    for answer in (ours, theirs):
-        result = answer.get("result")
-        if isinstance(result, dict):
-            _without_tools(result)
-            for key in ("cleared", "restored", "omitted"):
-                if key in result:
-                    result[key] = sorted(result[key])
-    assert ours == theirs
-
-
-def _with_writes(conv_id: str) -> None:
-    from backend.store.repos import chats as repo
-
-    blocks = [
-        {"type": "tool_call", "name": "workspace_write_file", "status": "success", "arguments": {"path": "a\\b.txt", "content": "x\ny"}},
-        {"type": "tool_call", "name": "workspace_move_file", "status": "success", "arguments": {"relative_path": "c.txt"}},
-        {"type": "tool_call", "name": "workspace_edit_file", "status": "error", "arguments": {"path": "d.txt"}},
-    ]
-    messages = [{"role": "user", "content": "go", "ts": 1.0}, {"role": "assistant", "content": "", "blocks": blocks, "ts": 2.0}]
-    repo.conv_save("_no_project", {"id": conv_id, "title": "w", "created": 1.0, "updated": 1.0}, messages=messages)
-
-
-def test_get_session_files(chats, python) -> None:  # noqa: F811
-    _with_writes(PY)
-    _with_writes(RS)
-    ours, theirs = _pair(python, chats, "get_session_files", lambda cid: (cid,))
-    assert ours == theirs and len(theirs["result"]) == 2
-    check_same(python, chats, "get_session_files", "missing")
-
-
 @pytest.mark.parametrize("doc", [{}, {"context_summary": "older", "context_summary_through": 30, "n": 45}])
 def test_chat_context_memory(chats, python, doc) -> None:  # noqa: F811
     doc = dict(doc)
@@ -294,14 +239,3 @@ def test_delete_recent_project_needs_a_path(rust_store, python) -> None:
 
 def test_set_memory_settings_needs_an_object(rust_store, python) -> None:
     check_same(python, rust_store, "set_memory_settings", "[1]")
-
-
-@pytest.mark.parametrize("args", [
-    ([], [], "", ""),
-    (["no-such-chat"], [], "some_project", ""),
-    ([], ["no-such-folder"], "some_project", ""),
-    ([], [], "some_project", "no-such-folder"),
-    ([], [], "some_project", ""),
-])
-def test_move_chats_to_project_checks_first(rust_store, python, args) -> None:
-    check_same(python, rust_store, "move_chats_to_project", *args)

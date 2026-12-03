@@ -16,25 +16,6 @@ _FOLDER_WRITE_LOCK = threading.RLock()
 GLOBAL_SLUG = "_no_project"
 
 
-def _folder_sidebar_row(
-    f: Any,
-    *,
-    project_slug: str = "",
-    project_name: str = "",
-) -> dict[str, str | float]:
-    row: dict[str, str | float] = {
-        "id": f.id,
-        "name": f.name,
-        "parent_id": f.parent_id,
-        "sort_order": f.sort_order,
-        "group_hub_id": getattr(f, "group_hub_id", "") or "",
-    }
-    if project_slug:
-        row["project_slug"] = project_slug
-        row["project_name"] = project_name or project_slug
-    return row
-
-
 def _one_list() -> None:
     """Duckies are one list, whatever project is selected; older per-project rows move
     into it the first time the sidebar loads."""
@@ -46,21 +27,6 @@ def _one_list() -> None:
         pass
 
 
-def list_folders(self, all_projects: bool = False) -> list[dict[str, str | float]]:
-    """The one Duckies list's folders (``all_projects`` is ignored: there is one list)."""
-    del all_projects
-    self._one_list()
-    _pa.ensure_group_folder_hubs()
-    return [self._folder_sidebar_row(f) for f in _pa.load_folders()]
-
-
-def list_conversations(self, folder_id: str) -> list[dict[str, str | float | int]]:
-    return [
-        self._conversation_sidebar_row(c)
-        for c in _pa.list_conversations(folder_id)
-    ]
-
-
 def list_all_conversations(self, all_projects: bool = False) -> list[dict[str, str | float | int | bool]]:
     """Every ducky in the one list, in one call (metadata only) for the sidebar."""
     del all_projects
@@ -68,13 +34,6 @@ def list_all_conversations(self, all_projects: bool = False) -> list[dict[str, s
     convs = list(_pa.list_all_conversation_metadata())
     group_ids = {c.id for c in convs if getattr(c, "is_group", False)}
     return [self._conversation_sidebar_row(c, group_ids=group_ids) for c in convs]
-
-
-def list_conversations_for_file(self, file_path: str) -> list[dict[str, str | float | int]]:
-    return [
-        self._conversation_sidebar_row(c)
-        for c in _pa.list_conversations_for_file(file_path)
-    ]
 
 
 def _sidebar_context_tokens(c: Any) -> int:
@@ -148,11 +107,6 @@ def _conversation_sidebar_row(
     return row
 
 
-def create_folder(self, name: str, parent_id: str = "") -> dict[str, str]:
-    f = _pa.create_folder(name, parent_id)
-    return {"id": f.id, "name": f.name}
-
-
 def _folder_root(self, folder_id: str) -> str | None:
     """Where a folder lives (None: the open island). The sidebar lists Global Agents and,
     with every island shown, other islands' folders too."""
@@ -163,10 +117,6 @@ def _folder_root(self, folder_id: str) -> str | None:
         return self._layout_project_root(slug) if slug else None
     except ValueError:
         return None
-
-
-def rename_folder(self, folder_id: str, name: str) -> None:
-    _pa.rename_folder(folder_id, name, self._folder_root(folder_id))
 
 
 def delete_folder(self, folder_id: str, archive_members: bool = False) -> list[str]:
@@ -201,33 +151,6 @@ def delete_folder(self, folder_id: str, archive_members: bool = False) -> list[s
         removed_folder_ids=scope or [folder_id],
     )
     return removed
-
-
-def rename_conversation(self, conv_id: str, title: str) -> None:
-    conv = _pa.load_conversation(conv_id)
-    if conv:
-        conv.title = title.strip() or conv.title
-        _pa.save_conversation(conv)
-        # Other windows, @ mentions and search show the new name at once.
-        _pa.notify_chats_changed(conv.id, conv.title, conv.folder_id, open_tab=False)
-
-
-def move_chats_to_project(
-    self,
-    conv_ids: list[str],
-    folder_ids: list[str],
-    target_slug: str,
-    folder_id: str = "",
-) -> None:
-    from frontend.ui_web.chats.folders import move_chats_to_project
-
-    move_chats_to_project(
-        [str(cid) for cid in (conv_ids or [])],
-        [str(fid) for fid in (folder_ids or [])],
-        str(target_slug or ""),
-        str(folder_id or ""),
-    )
-    _pa.notify_chats_changed(open_tab=False)
 
 
 def _chat_root(self, conv_id: str) -> str | None:
@@ -311,22 +234,3 @@ def _layout_project_root(slug: str) -> str | None:
     return root
 
 
-def apply_sidebar_layout(self, payload: dict[str, Any]) -> None:
-    folders = payload.get("folders")
-    chats = payload.get("chats")
-    if not isinstance(folders, list) or not isinstance(chats, list):
-        raise ValueError("layout payload must include folders and chats arrays")
-    project_root = self._layout_project_root(str(payload.get("project_slug") or ""))
-    # Unknown ids (deleted elsewhere) are skipped, never re-created.
-    _pa.apply_sidebar_layout(folders=folders, chats=chats, project_root=project_root)
-    from frontend.ui_web.chats.groups import sync_membership
-
-    moved = [str(c.get("id") or "") for c in chats if isinstance(c, dict)]
-    moved += [str(f.get("group_hub_id") or "") for f in folders if isinstance(f, dict)]
-    try:  # dragging in or out of a group folder changes its team, leader and parent
-        sync_membership(project_root, [cid for cid in moved if cid])
-    except Exception:  # noqa: BLE001 - the layout is saved; the next re-nest syncs again
-        pass
-    # Drag in/out of a group folder is a roster change — refresh IN THIS CHAT
-    # after disk is saved (the optimistic tree is too early to fetch against).
-    _pa.notify_chats_changed(open_tab=False)

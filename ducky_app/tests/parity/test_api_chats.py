@@ -212,10 +212,16 @@ class _Both:
             self.seed(folders, docs)
             self.before()
             self.pushed.clear()
+            if backend is self.rust:
+                self._rust_events()  # skip what Python's replayed call mirrored onto this backend
             started = time.time()
             answer = backend.call(method, *args)
-            events = list(self.pushed) if backend is self.python else self._rust_events()
-            seen.append(self._seen(answer, events, started))
+            if backend is self.python:
+                # what Python left behind, or its recording once Python has no ``method``
+                pushed = list(self.pushed)
+                seen.append(self.python.after(method, lambda: self._seen(answer, pushed, started)))
+            else:
+                seen.append(self._seen(answer, self._rust_events(), started))
         theirs, ours = seen
         for name, mine, yours in zip(("answer", "events", "folders", "chats", "deleted", "after"), ours, theirs):
             assert mine == yours, f"{method}{args} {name}: rust != python: {_differences(mine, yours)}"
@@ -316,7 +322,8 @@ def test_chats_made_signed_out_are_added_or_deleted_the_same(both, seed, python,
         bare = lambda seen: json.loads(json.dumps(plain(seen)).replace('"p-', '"').replace('"r-', '"'))  # noqa: E731
         both.pushed.clear()
         theirs = python.call(method, [f"p-{name}" for name in names])
-        pushed = list(both.pushed)
+        pushed = python.after(method, lambda: list(both.pushed))
+        both._rust_events()  # skip what Python's replayed call mirrored onto Rust
         ours, events = rust_store.call(method, [f"r-{name}" for name in names]), both._rust_events()
         assert (bare(ours), bare(events)) == (bare(theirs), bare(pushed)), (ours, events, theirs, pushed)
         return bare(theirs)[1]["result"], bare(pushed)
@@ -667,7 +674,8 @@ def test_a_full_path_lane_is_kept_only_inside_one_of_the_projects(both, tmp_path
     settings.replace_all({"uefn_project_root": str(opened)}, {})
     known_projects.forget_cache()
     project_kind.forget_cached_kind()
-    inside = [str(opened / "src"), str(known).replace("\\", "/") + "/*.py", str(found / "Content").upper(), "rel/x"]
+    # "CONTENT": another case than on disk (the rest of the path stays as recorded goldens mark it)
+    inside = [str(opened / "src"), str(known).replace("\\", "/") + "/*.py", str(found / "CONTENT"), "rel/x"]
     roster = [
         {"member_conv_id": "lead", "write_allowed": [*inside, str(outside / "src")]},
         {"member_conv_id": "m1", "write_allowed": [str(outside), str(tmp_path)]},
@@ -693,16 +701,22 @@ def test_chats_that_were_never_ordered_are_numbered_newest_first(seed, python, r
         _doc("a", sort_order=0, updated=1.0), _doc("b", sort_order=0, updated=9.0), _doc("c", sort_order=0, updated=5.0),
         _doc("kept", folder_id="f1", sort_order=0), _doc("d", folder_id="f2", sort_order=0), _doc("e", folder_id="f2", sort_order=4.0),
     ]
+    def stored() -> dict:
+        return {doc["id"]: [doc["sort_order"], doc["updated"]] for doc in chats.conv_list(_LIST, with_messages=False)}
+
     listed = []
-    for backend in (python, rust_store):
+    # Rust first: Python's recorded answer is replayed through Rust too (MIRROR), and a
+    # renumbered list is not renumbered again by the same backend.
+    for backend in (rust_store, python):
         saves._forget_saved()
         conversations._sort_migrated_slugs.clear()
         seed(_FOLDERS, docs)
         status, reply = backend.call("list_conversations", None)
         assert (status, reply["ok"]) == (200, True), reply
         saves.flush_chat_saves()
-        stored = {doc["id"]: (doc["sort_order"], doc["updated"]) for doc in chats.conv_list(_LIST, with_messages=False)}
-        listed.append((plain(reply["result"]), stored))
+        kept = python.after("list_conversations", stored) if backend is python else stored()
+        listed.append((plain(reply["result"]), {k: tuple(v) for k, v in kept.items()}))
+    listed.reverse()  # (python, rust)
     assert listed[1] == listed[0]
     assert listed[0][1] == {"b": (0.0, 9.0), "c": (1.0, 5.0), "a": (2.0, 1.0), "kept": (0.0, 20.0), "d": (0.0, 20.0), "e": (4.0, 20.0)}
 
