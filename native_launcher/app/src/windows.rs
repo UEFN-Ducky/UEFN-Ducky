@@ -376,7 +376,7 @@ pub(super) fn native_op(op: NativeOp, h: Option<HWND>) -> Value {
                 let wv = with(|u| if u.main == Some(h) { u.webview.clone() } else { u.extras.by_wid.values().find(|e| e.hwnd == h).and_then(|e| e.webview.clone()) }).flatten();
                 let opened = wv.is_some_and(|wv| {
                     if let Ok(settings) = wv.Settings() {
-                        let _ = settings.SetAreDevToolsEnabled(true.into());
+                        let _ = settings.SetAreDevToolsEnabled(true);
                     }
                     wv.OpenDevToolsWindow().is_ok()
                 });

@@ -1,4 +1,5 @@
 //! `Ducky-Backend --ensure-panel <dist>`: the launcher serves the folder it prints.
+#![allow(clippy::disallowed_methods)] // blocking setup in a test process is fine
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
