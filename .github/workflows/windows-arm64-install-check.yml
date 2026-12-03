@@ -1,21 +1,49 @@
-# The live Windows Setups on a real Windows on Arm PC (GitHub's arm64 runner): the x64
-# Setup installs, the arm64 Setup upgrades it in place (same folder, one uninstall entry,
-# now a native ARM64 exe), and the installed app passes its packaged runtime smoke.
+# The live Windows Setups on clean GitHub runners. x64 (windows-latest): the x64 Setup
+# installs. arm64 (windows-11-arm, a real Windows on Arm PC): the x64 Setup installs, the
+# arm64 Setup upgrades it in place (same folder, one uninstall entry, now a native ARM64
+# exe). On both, the installed app passes its runtime smoke and strict panel check, and
+# the Store plugins install and register (build/plugin_smoke.py).
+#   gh workflow run windows-arm64-install-check.yml
 name: windows arm64 install check
 
 on:
   workflow_dispatch:
+    inputs:
+      plugins:
+        description: "Space-separated plugin ids for the plugin smoke (blank = the list below)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: "1"
+  # A runner is never a user: usage_stats skips sending in a test copy.
+  DUCKY_SANDBOX: "1"
+  PLUGINS: >-
+    vim kanban ducktactoe tripo meshy elevenlabs higgsfield translation typesafe light
+    galaxycraft warcraft studio3d artstudio agent-skills
+    googledrive browser hacker ducky-auto store-test
+
 jobs:
   check:
-    runs-on: windows-11-arm
-    timeout-minutes: 30
+    name: install (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-latest, arch: x64 }
+          - { runner: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     env:
       SITE: https://uefnducky.org
+      ARCH: ${{ matrix.arch }}
     steps:
+      - uses: actions/checkout@v5
+
       - name: Download the live x64 and arm64 Setups
         shell: pwsh
         run: |
@@ -26,7 +54,7 @@ jobs:
           Invoke-WebRequest ($env:SITE + $m.Groups[1].Value) -OutFile arm64.exe -UseBasicParsing
           Get-Item x64.exe, arm64.exe | Format-Table Name, Length
 
-      - name: x64 installs, arm64 upgrades it in place
+      - name: x64 installs (arm64 runner - the arm64 Setup upgrades it in place)
         shell: pwsh
         run: |
           $key = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{EAD694ED-E221-40B0-909B-AFFD7F683C9E}_is1'
@@ -37,25 +65,61 @@ jobs:
           function Install($setup) {
             $p = Start-Process ".\$setup" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/NOLAUNCH' -Wait -PassThru
             if ($p.ExitCode -ne 0) { throw "$setup exited $($p.ExitCode)" }
-            Stop-Process -Name UEFN-Ducky, UEFN-Ducky-Bridge, Ducky-Launcher -Force -ErrorAction SilentlyContinue
+            Stop-Process -Name UEFN-Ducky, UEFN-Ducky-Bridge, Ducky-Launcher, Ducky-Backend -Force -ErrorAction SilentlyContinue
             $dir = (Get-ItemProperty "HKCU:\$key").InstallLocation.TrimEnd('\')
             [pscustomobject]@{ Dir = $dir; Machine = Machine "$dir\UEFN-Ducky.exe"; Version = (Get-ItemProperty "HKCU:\$key").DisplayVersion }
           }
           $x64 = Install x64.exe;   $x64 | Format-List
           if ($x64.Machine -ne '0x8664') { throw "x64 Setup installed $($x64.Machine)" }
-          $arm = Install arm64.exe; $arm | Format-List
-          if ($arm.Machine -ne '0xAA64') { throw "after the arm64 Setup UEFN-Ducky.exe is $($arm.Machine), not ARM64" }
-          if ($arm.Dir -ne $x64.Dir) { throw "arm64 installed to $($arm.Dir), not over $($x64.Dir)" }
+          $dir = $x64.Dir
+          if ($env:ARCH -eq 'arm64') {
+            $arm = Install arm64.exe; $arm | Format-List
+            if ($arm.Machine -ne '0xAA64') { throw "after the arm64 Setup UEFN-Ducky.exe is $($arm.Machine), not ARM64" }
+            if ($arm.Dir -ne $x64.Dir) { throw "arm64 installed to $($arm.Dir), not over $($x64.Dir)" }
+            $dir = $arm.Dir
+          }
           $entries = @('HKCU:', 'HKLM:') | ForEach-Object {
             Get-ChildItem "$_\Software\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue |
               Where-Object { (Get-ItemProperty $_.PSPath).DisplayName -eq 'UEFN Ducky' } }
           if (@($entries).Count -ne 1) { throw "$(@($entries).Count) UEFN Ducky uninstall entries, expected 1" }
-          "INSTALL_DIR=$($arm.Dir)" >> $env:GITHUB_ENV
+          "INSTALL_DIR=$dir" >> $env:GITHUB_ENV
 
-      - name: The installed arm64 app passes its runtime smoke
+      - name: The installed app passes its runtime smoke
         shell: pwsh
         run: |
           $out = "$env:RUNNER_TEMP\smoke.json"
           $p = Start-Process "$env:INSTALL_DIR\UEFN-Ducky.exe" -ArgumentList '--runtime-smoke', $out -Wait -PassThru
           Get-Content $out
           if ($p.ExitCode -ne 0 -or -not (Get-Content $out | ConvertFrom-Json).ok) { throw "runtime smoke failed ($($p.ExitCode))" }
+
+      # Setup's own gate (release/installer/UEFN-Ducky.iss): UEFN-Ducky.exe hands
+      # --verify-panel to Ducky-Backend (frontend/launcher.py BACKEND_PROBES).
+      - name: The installed panel passes the strict check
+        shell: pwsh
+        run: |
+          $out = "$env:RUNNER_TEMP\panel.json"
+          $p = Start-Process "$env:INSTALL_DIR\UEFN-Ducky.exe" -ArgumentList '--verify-panel', $out -Wait -PassThru
+          Get-Content $out
+          if ($p.ExitCode -ne 0 -or -not (Get-Content $out | ConvertFrom-Json).ok) { throw "panel check failed ($($p.ExitCode))" }
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: ${{ matrix.arch }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Store plugins install and register
+        shell: bash
+        env:
+          ONLY: ${{ inputs.plugins }}
+        run: |
+          python -m pip install -r requirements.txt
+          # shellcheck disable=SC2086 — ids are words
+          python build/plugin_smoke.py ${ONLY:-$PLUGINS} --out "plugins-$ARCH.json"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: windows-install-${{ matrix.arch }}
+          path: plugins-${{ matrix.arch }}.json
+          if-no-files-found: warn
+          retention-days: 14
