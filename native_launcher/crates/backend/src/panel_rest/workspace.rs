@@ -304,8 +304,7 @@ pub async fn get_editor_workspace(api: Arc<Api>, args: Fields) -> Result<Value, 
 }
 
 /// Save the tabs, then tell every other page (the PC window, a phone) to reload them.
-/// ponytail: Python merges the live focus windows its own window has open; there are none
-/// in this backend, so a save keeps none (as Python does with none open).
+/// The live focus windows (`port_window::focus`) replace the page's, as `_merge_live_focus_windows`.
 pub async fn save_editor_workspace(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let mut data = match args.get("payload") {
         Some(Value::Object(data)) => data.clone(),
@@ -314,9 +313,15 @@ pub async fn save_editor_workspace(api: Arc<Api>, args: Fields) -> Result<Value,
     let origin = data.shift_remove("origin").filter(truthy).map(|o| pystr(&o)).unwrap_or_default();
     let slug = project_slug(&project_root(&api).await?);
     if slug != "_no_project" {
+        let live = crate::port_window::focus::export_snapshot();
+        let none_live = live.is_empty();
+        if !none_live {
+            data.insert("focusWindows".into(), live.into());
+        }
         let mut snapshot = normalize_snapshot(&Value::Object(data));
-        // `_merge_live_focus_windows` with no live focus window: only those go.
-        snapshot["focusWindows"] = json!([]);
+        if none_live {
+            snapshot["focusWindows"] = json!([]);
+        }
         let store = api.repos.store().await.map_err(failed)?;
         kv::set_doc(store, TABLE, format!("editor:{slug}"), snapshot).await.map_err(failed)?;
     }

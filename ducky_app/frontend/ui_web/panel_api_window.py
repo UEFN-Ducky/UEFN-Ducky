@@ -156,11 +156,6 @@ class PanelApiWindowMixin:
     def get_sidebar_only_saved_bounds(self) -> dict[str, int | float] | None:
         return self._sidebar_only_saved_bounds
 
-    def dock_focus_window_beside_main(self) -> None:
-        from frontend.ui_web import focus_windows
-
-        focus_windows.dock_focus_window_beside_main()
-
     def uses_native_window_chrome(self) -> bool:
         return _pa.sys.platform == "win32"
 
@@ -213,43 +208,6 @@ class PanelApiWindowMixin:
         w = self._resolve_window()
         if w:
             w.minimize()
-
-    def open_focus_window(self, focus_id: str, title: str, solo: bool = False) -> None:
-        from frontend.ui_web import focus_windows
-
-        focus_windows.open_focus_window(focus_id, title, solo=bool(solo))
-
-    def open_focus_window_group(self, tabs: list | None = None) -> None:
-        """Move a batch of tabs into ONE focus window (sidebar-only hand-off)."""
-        from frontend.ui_web import focus_windows
-
-        focus_windows.open_focus_window_group(list(tabs or []))
-
-    def list_focus_tab_ids(self) -> list[str]:
-        """Tab ids currently hosted by any focus window."""
-        from frontend.ui_web import focus_windows
-
-        return focus_windows.list_focus_window_ids()
-
-    def open_focus_window_at_point(self, focus_id: str, title: str, screen_x: int, screen_y: int) -> bool:
-        """False when the drop landed back in the main window — caller keeps the tab."""
-        from frontend.ui_web import focus_windows
-
-        return focus_windows.open_focus_window_at_point(focus_id, title, int(screen_x), int(screen_y))
-
-    def adopt_tab_into_this_focus_window(self, focus_id: str, title: str, wid: str = "") -> None:
-        from frontend.ui_web import focus_windows
-
-        # A drop target is not activated by the drag — the active window is the source.
-        w = focus_windows.window_for_wid(str(wid or "")) or self._resolve_window()
-        if w is None:
-            raise RuntimeError("no window")
-        focus_windows.adopt_tab_into_focus_window(focus_id, title, w)
-
-    def raise_focus_window(self, focus_id: str) -> None:
-        from frontend.ui_web import focus_windows
-
-        focus_windows.raise_focus_window(focus_id)
 
     def list_window_views(self) -> list[dict[str, Any]]:
         from frontend.window_view import list_window_views
@@ -486,31 +444,6 @@ class PanelApiWindowMixin:
 
         return tab_registry.find_tab_owner(tab_id)
 
-    def notify_focus_tab_active(self, focus_id: str, title: str) -> None:
-        from frontend.ui_web import focus_windows
-
-        focus_windows.notify_focus_tab_active(focus_id, title)
-
-    def report_focus_window_layout(self, birth_tab_id: str, layout: dict) -> None:
-        from frontend.ui_web import focus_windows
-
-        focus_windows.report_focus_window_layout(birth_tab_id, layout if isinstance(layout, dict) else {})
-
-    def return_tab_to_main(self, focus_id: str, title: str, wid: str = "") -> bool:
-        from frontend.ui_web import focus_windows
-
-        return bool(focus_windows.return_tab_to_main(focus_id, title, window_id=str(wid or "")))
-
-    def close_focus_window(self, focus_id: str, reason: str = "", wid: str = "") -> None:
-        from frontend.ui_web import focus_windows
-
-        focus_windows.close_focus_window(focus_id, reason=str(reason or ""), window_id=str(wid or ""))
-
-    def close_all_focus_windows(self) -> None:
-        from frontend.ui_web import focus_windows
-
-        focus_windows.close_all_focus_windows()
-
     def get_editor_workspace(self, slug: str = "") -> dict[str, Any]:
         from frontend.ui_web.editor_workspace import load_editor_workspace
 
@@ -562,31 +495,10 @@ class PanelApiWindowMixin:
         # applied: default-hidden buttons already hidden once, so turning one back on sticks.
         save_header({"hidden": ids("hidden"), "applied": ids("applied")})
 
-    def restore_focus_windows(self, groups: list | None = None) -> None:
-        from frontend.ui_web import focus_windows
-
-        focus_windows.restore_groups(list(groups or []))
-
     def report_editor_state(self, relative_path: str, state: dict[str, Any]) -> None:
         from frontend.ui_web.verse_editor.editor_state_registry import report_state
 
         report_state(relative_path, state)
-
-    def close_this_window(self, reason: str = "", wid: str = "", return_tabs: bool = False) -> None:
-        from frontend.ui_web import focus_windows
-
-        # The JS API is shared by every window, so "active window" is whichever
-        # one has focus — not the caller. The caller's wid names it exactly.
-        w = focus_windows.window_for_wid(str(wid or "")) or self._resolve_window()
-        if w is None or w is self._window:
-            return
-        focus_windows.close_window(w, reason=str(reason or ""), return_tabs=bool(return_tabs))
-
-    def is_focus_window(self) -> bool:
-        from frontend.ui_web import focus_windows
-
-        w = self._resolve_window()
-        return w is not None and focus_windows.is_focus_window(w)
 
     def get_version(self) -> str:
         return _pa.__version__

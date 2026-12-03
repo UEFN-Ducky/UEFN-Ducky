@@ -198,6 +198,8 @@ fn supervise_rust(
             }
             match sup.next(SUP_POLL) {
                 Step::Msg(msg @ BackendMsg::Result { .. }) => post(ToUi::Step(Step::Msg(msg))),
+                // Its focus windows (`port_window::focus`).
+                Step::Msg(msg @ BackendMsg::Event { .. }) if matches!(&msg, BackendMsg::Event { name, .. } if name.starts_with("window_")) => post(ToUi::Step(Step::Msg(msg))),
                 Step::Restarted(h) => up(&h),
                 Step::Exited | Step::Fatal(_) => break,
                 Step::Msg(_) | Step::Idle => {}
@@ -634,7 +636,7 @@ fn on_event(name: &str, data: Value) {
                 send_call(id, "__dialog_result".into(), vec![value]);
             }
         }
-        "window_open" | "window_close" | "window_raise" => wins::on_window_event(name, &data),
+        "window_open" | "window_close" | "window_raise" | "window_js" => wins::on_window_event(name, &data),
         _ => post_page(&shim::event_message(name, &data)),
     }
 }

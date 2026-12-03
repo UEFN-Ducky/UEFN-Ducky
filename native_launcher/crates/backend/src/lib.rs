@@ -449,6 +449,17 @@ async fn answer_launcher(api: Arc<api::Api>, mut calls: LauncherCalls, out: std:
     }
 }
 
+/// The stdout line writer once [`serve`] runs (launcher events go out beside the results).
+static LAUNCHER_OUT: std::sync::OnceLock<std::sync::mpsc::Sender<String>> = std::sync::OnceLock::new();
+
+/// One `{"t":"event"}` line for the launcher (`window_open`, `window_js`, ...); dropped
+/// before [`serve`] runs.
+pub fn launcher_event(name: &str, data: Value) {
+    if let Some(out) = LAUNCHER_OUT.get() {
+        let _ = out.send(json!({"t": "event", "name": name, "data": data}).to_string());
+    }
+}
+
 /// One thread writes stdout, so result lines never interleave.
 fn stdout_writer() -> std::sync::mpsc::Sender<String> {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -496,7 +507,8 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     let repos = Arc::new(store::http::Repos::new(app_data_dir()));
     let perf = tokio::spawn(perf::run(Arc::clone(&repos)));
     let api = api::Api::new(Arc::clone(&repos), methods());
-    let launcher = tokio::spawn(answer_launcher(Arc::clone(&api), calls, stdout_writer()));
+    let out = LAUNCHER_OUT.get_or_init(stdout_writer).clone();
+    let launcher = tokio::spawn(answer_launcher(Arc::clone(&api), calls, out));
     // This is the app process: its UEFN calls run the island watch, which alerts here.
     bridge::island_host::install(Arc::clone(&api));
     bridge::island_host::set_alert(island_alert);

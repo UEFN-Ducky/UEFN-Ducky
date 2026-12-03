@@ -1,18 +1,16 @@
 //! The window, its focus windows and their tabs (`panel_api_window.py`, `tab_registry.py`,
 //! `focus_windows.py`, `window_view.text_focus`).
 //!
-//! Rust keeps what is only state: which window owns a tab ([`tabs`]), and answers what
-//! needs no window object (a window's text caret). Everything that closes, restores or
-//! lists a live pywebview window is the desktop shell's: those calls go to the shell over
-//! its own `/__panel_api` port ([`shell::forward`]), with the same method name and
-//! arguments the page sent.
+//! Rust keeps which window owns a tab ([`tabs`]) and the focus windows' tab groups
+//! ([`focus`]: the launcher draws them on its events), and answers what needs no window
+//! object (a window's text caret). The rest that lists or lays out a live pywebview window
+//! is the desktop shell's: those calls go to it over its own `/__panel_api` port
+//! ([`shell::forward`]), with the same method name and arguments the page sent.
 //!
-//! Not here, and staying in the shell: the window's own calls (Python's `REMOTE_DENY`:
-//! bounds, move/resize, maximise, minimise, hide, devtools, open/raise/adopt a focus
-//! window, the native-chrome flag). They are never served over HTTP (`Reach::Window` is
-//! refused by the router), only through pywebview's own bridge, so a Rust copy could never
-//! be called. `bind_window` and `bind_tk_root` take the shell's window objects at start-up.
+//! Open/raise/adopt a focus window are `Reach::Window`: never served over HTTP, only to
+//! the launcher's own pages over its pipe.
 
+pub mod focus;
 pub mod shell;
 pub mod tabs;
 
@@ -52,21 +50,26 @@ pub fn methods() -> HashMap<&'static str, Method> {
         tabs::get_tab_owner => Anyone,
         tabs::focus_tab => Anyone,
         self::window_text_focus => Anyone,
+        focus::open_focus_window => Window,
+        focus::open_focus_window_at_point => Window,
+        focus::open_focus_window_group => Window,
+        focus::adopt_tab_into_this_focus_window => Window,
+        focus::raise_focus_window => Window,
+        focus::dock_focus_window_beside_main => Anyone,
+        focus::list_focus_tab_ids => Anyone,
+        focus::notify_focus_tab_active => Anyone,
+        focus::report_focus_window_layout => Anyone,
+        focus::return_tab_to_main => Anyone,
+        focus::close_focus_window => Anyone,
+        focus::close_all_focus_windows => Anyone,
+        focus::restore_focus_windows => Anyone,
+        focus::close_this_window => Anyone,
+        focus::is_focus_window => Anyone,
     };
     let forwarded = shell! {
         window_spotlight_replay => Anyone,
         set_sidebar_only_layout => Anyone,
         get_sidebar_only_saved_bounds => Anyone,
-        dock_focus_window_beside_main => Anyone,
-        list_focus_tab_ids => Anyone,
-        notify_focus_tab_active => Anyone,
-        report_focus_window_layout => Anyone,
-        return_tab_to_main => Anyone,
-        close_focus_window => Anyone,
-        close_all_focus_windows => Anyone,
-        restore_focus_windows => Anyone,
-        close_this_window => Anyone,
-        is_focus_window => Anyone,
         list_window_views => Anyone,
         exit_all => Anyone,
     };

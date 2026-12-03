@@ -70,6 +70,20 @@ fn extra_bounds(data: &Value) -> ((f64, f64), Option<(f64, f64)>) {
     (size, num("x").zip(num("y")))
 }
 
+/// Does logical screen point `(x, y)` fall in `w`? (Wayland gives no position: never.)
+fn contains(w: &Window, (x, y): (f64, f64)) -> bool {
+    let (Ok(p), s, k) = (w.outer_position(), w.outer_size(), w.scale_factor()) else {
+        return false;
+    };
+    let (left, top, width, height) = (p.x as f64 / k, p.y as f64 / k, s.width as f64 / k, s.height as f64 / k);
+    width > 0.0 && height > 0.0 && (left..left + width).contains(&x) && (top..top + height).contains(&y)
+}
+
+/// The window events `Ducky-Backend` sends (its focus windows); its other events are Python's.
+fn rust_window_event(msg: &BackendMsg) -> bool {
+    matches!(msg, BackendMsg::Event { name, .. } if name.starts_with("window_"))
+}
+
 enum ToSup {
     Call { id: String, name: String, args: Vec<Value> },
 }
@@ -129,7 +143,7 @@ fn supervise(cfg: supervisor::Config, gate: Arc<server::Gate>, rx: Receiver<ToSu
         match sup.next(SUP_POLL) {
             Step::Idle => {}
             Step::Msg(msg @ BackendMsg::Result { .. }) => post(UserEvent::Step(Step::Msg(msg))),
-            Step::Msg(msg @ BackendMsg::Event { .. }) if primary => post(UserEvent::Step(Step::Msg(msg))),
+            Step::Msg(msg @ BackendMsg::Event { .. }) if primary || rust_window_event(&msg) => post(UserEvent::Step(Step::Msg(msg))),
             Step::Msg(_) => {}
             Step::Restarted(h) => {
                 gate.hold();
@@ -272,13 +286,49 @@ impl App {
         }
     }
 
-    /// The person closed a window: the main one ends Ducky, a pop-out is forgotten (the
-    /// next `window_open` for it makes it again, as Alt+F4 on Windows).
+    /// The person closed a window: the main one ends Ducky; a pop-out goes and its tabs go
+    /// back to the main window (`close_this_window`, as `focus_windows.py` on an OS close).
     fn on_close(&mut self, id: WindowId) {
         if id == self.window.id() {
             self.end = Some((exit::OK, false));
-        } else {
-            self.extras.retain(|_, e| e.window.id() != id);
+            return;
+        }
+        let Some(wid) = self.extras.iter().find(|(_, e)| e.window.id() == id).map(|(wid, _)| wid.clone()) else {
+            return;
+        };
+        self.extras.remove(&wid);
+        self.send_call(format!("launcher-close-{wid}"), "close_this_window".into(), vec![json!("os close"), json!(wid), json!(true)]);
+    }
+
+    /// `open_focus_window_at_point`: a tab let go over a pop-out joins it (true), over the
+    /// main window stays where it was (false); anywhere else the backend tears off a window.
+    /// The drop point first, then the cursor (the drop point is zero when it left the page).
+    fn drop_tab(&mut self, id: String, args: Vec<Value>) {
+        let num = |i: usize| args.get(i).and_then(Value::as_f64).unwrap_or(0.0);
+        let mut points = Vec::new();
+        if num(2) != 0.0 || num(3) != 0.0 {
+            points.push((num(2), num(3)));
+        }
+        if let Ok(c) = self.window.cursor_position() {
+            let k = self.window.scale_factor();
+            points.push((c.x / k, c.y / k));
+        }
+        let hit = self.extras.iter().find(|(_, e)| points.iter().any(|p| contains(&e.window, *p))).map(|(wid, _)| wid.clone());
+        if let Some(wid) = hit {
+            let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
+            self.send_call(format!("launcher-adopt-{wid}"), "adopt_tab_into_this_focus_window".into(), vec![arg(0), arg(1), json!(wid)]);
+            return self.answer(&id, Ok(json!(true)));
+        }
+        if points.iter().any(|p| contains(&self.window, *p)) {
+            return self.answer(&id, Ok(json!(false)));
+        }
+        self.backend_call(id, "open_focus_window_at_point".into(), args);
+    }
+
+    fn backend_call(&self, id: String, name: String, args: Vec<Value>) {
+        let page_call = shim::untag_id(&id).1.starts_with(shim::PAGE_ID_PREFIX);
+        if !self.send_call(id.clone(), name, args) && page_call {
+            self.answer(&id, Err("backend is not running".into()));
         }
     }
 
@@ -314,12 +364,8 @@ impl App {
                     };
                     self.answer(&id, Ok(value));
                 }
-                Action::Backend { id, name, args } => {
-                    let page_call = shim::untag_id(&id).1.starts_with(shim::PAGE_ID_PREFIX);
-                    if !self.send_call(id.clone(), name, args) && page_call {
-                        self.answer(&id, Err("backend is not running".into()));
-                    }
-                }
+                Action::Backend { id, name, args } if name == "open_focus_window_at_point" => self.drop_tab(id, args),
+                Action::Backend { id, name, args } => self.backend_call(id, name, args),
             }
         }
     }
@@ -340,6 +386,17 @@ impl App {
             "dialog" => {
                 if let Some((id, value)) = crate::dialog::answer(&data, |req| dialogs::show(0, req)) {
                     self.send_call(id, "__dialog_result".into(), vec![value]);
+                }
+            }
+            // A focus window's page hook (`window.__uefnFocusTabOpen(...)`), or the main page's.
+            "window_js" => {
+                let js = data.get("js").and_then(Value::as_str).unwrap_or_default();
+                let webview = match data.get("wid").and_then(Value::as_str).unwrap_or_default() {
+                    "" | "main" => Some(&self.webview),
+                    wid => self.extras.get(wid).map(|e| &e.webview),
+                };
+                if let Some(webview) = webview.filter(|_| !js.is_empty()) {
+                    let _ = webview.evaluate_script(js);
                 }
             }
             "window_open" | "window_close" | "window_raise" => {

@@ -77,29 +77,29 @@ _JS_API: dict[str, str] = {
     """,
     "PanelApiWindowMixin": """
         consume_dropped_file_paths
-        adopt_tab_into_this_focus_window appdata_children appdata_clear appdata_clear_caches
+        appdata_children appdata_clear appdata_clear_caches
         appdata_delete appdata_delete_project appdata_open appdata_overview appdata_projects
         appdata_sweep apply_auto_update_now apply_update begin_native_window_move
         begin_native_window_resize bind_tk_root bind_window browser_clear_browsing_data
         browser_pane_close browser_pane_command browser_pane_hide_all browser_pane_list
         browser_pane_navigate browser_pane_open browser_pane_set_bounds browser_pane_snapshot
         browser_pane_state browser_runtime_info browser_site_security cache_font cancel_update
-        capture_list_shield check_auto_update_now claim_tab close_all_focus_windows
-        close_focus_window close_this_window close_uefn crash_report_delete crash_report_send
+        capture_list_shield check_auto_update_now claim_tab
+        close_uefn crash_report_delete crash_report_send
         crash_reports direct_rtc_answer direct_rtc_connect
-        dock_focus_window_beside_main exit_all focus_tab get_app_patch_notes
+        exit_all focus_tab get_app_patch_notes
         get_app_update_status get_auto_update_status get_editor_workspace get_header_visibility
         get_install_info get_sidebar_only_saved_bounds get_tab_owner get_update_progress
         get_version get_whats_new get_window_bounds get_workspace_dock hide_window
-        is_focus_window is_window_maximized launch_uefn launch_uefn_project launch_uninstall
-        list_focus_tab_ids list_window_views mark_whats_new_seen minimize_window
-        native_capture_start native_capture_stop native_menu_pick notify_focus_tab_active
-        open_appdata open_devtools open_download_page open_external_url open_focus_window
-        open_focus_window_at_point open_focus_window_group open_path_in_explorer
-        open_project_path_in_explorer pick_project_path raise_focus_window remote_deny_methods
-        report_editor_state report_focus_window_layout report_plugin_panel report_ui_crash
-        report_ui_error report_update_ui restart_uefn_project restore_focus_windows
-        return_tab_to_main rtc_event rtc_reply rtc_signal run_network_test save_editor_workspace
+        is_window_maximized launch_uefn launch_uefn_project launch_uninstall
+        list_window_views mark_whats_new_seen minimize_window
+        native_capture_start native_capture_stop native_menu_pick
+        open_appdata open_devtools open_download_page open_external_url
+        open_path_in_explorer
+        open_project_path_in_explorer pick_project_path remote_deny_methods
+        report_editor_state report_plugin_panel report_ui_crash
+        report_ui_error report_update_ui restart_uefn_project
+        rtc_event rtc_reply rtc_signal run_network_test save_editor_workspace
         save_header_visibility save_workspace_dock search_query search_rebuild search_status
         set_sidebar_only_layout set_window_bounds snip_screen store_action store_overview
         store_table_preview terminal_approve_command terminal_busy terminal_busy_many
@@ -214,7 +214,6 @@ LAUNCHER_HANDLERS: dict[str, str] = {
     "toggle_maximize": "window.maximize",
     "minimize_window": "window.minimize",
     "hide_window": "window.hide",
-    "close_this_window": "window.close",
     "exit_all": "window.quit",
     "uses_native_window_chrome": "window.chrome",
     "open_devtools": "window.devtools",

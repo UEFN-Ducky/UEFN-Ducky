@@ -64,6 +64,6 @@ def test_python_window_path_is_unchanged(monkeypatch):
     assert launcher_windows.sender_of(object()) is None
 
 
-def test_focus_window_calls_are_in_the_lean_cut():
+def test_focus_window_calls_left_python():
     for name in ("open_focus_window", "close_focus_window", "raise_focus_window", "open_focus_window_at_point"):
-        assert inventory.INVENTORY[name]["handler"] == "python", name
+        assert name not in inventory.INVENTORY, name

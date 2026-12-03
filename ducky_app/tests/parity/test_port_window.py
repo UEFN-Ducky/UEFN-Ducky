@@ -1,7 +1,7 @@
 """The window, focus windows and tabs in Rust (``port_window/``): tab ownership matches
 ``tab_registry.py`` and ``PanelApi.focus_tab``/``claim_tab``; a window's text caret matches
-``window_view.text_focus``; every call that touches a live pywebview window goes on to the
-desktop shell's ``/__panel_api`` with the page's method and arguments, and its answer comes
+``window_view.text_focus``; focus windows keep their tab groups in Rust; every call that
+touches a live pywebview window goes on to the desktop shell's ``/__panel_api`` with the page's method and arguments, and its answer comes
 back as the shell gave it. The shell here is a stand-in that records what it was sent."""
 
 from __future__ import annotations
@@ -21,19 +21,21 @@ FORWARDED: dict[str, list[Any]] = {
     "window_spotlight_replay": [{"target": "header.settings", "title": "Settings"}],
     "set_sidebar_only_layout": [True],
     "get_sidebar_only_saved_bounds": [],
-    "dock_focus_window_beside_main": [],
-    "list_focus_tab_ids": [],
-    "notify_focus_tab_active": ["chat:a", "Chat A"],
-    "report_focus_window_layout": ["chat:a", {"root": {"type": "group", "groupId": "g"}}],
-    "return_tab_to_main": ["chat:a", "Chat A", "focus-1"],
-    "close_focus_window": ["chat:a", "closed", "focus-1"],
-    "close_all_focus_windows": [],
-    "restore_focus_windows": [[{"birthTabId": "chat:a", "tabIds": ["chat:a"]}]],
-    "close_this_window": ["user", "focus-1", True],
-    "is_focus_window": [],
     "list_window_views": [],
     "exit_all": [],
 }
+
+# Rust's own focus-window calls (``port_window/focus.rs``): any page may make these.
+FOCUS = (
+    "dock_focus_window_beside_main list_focus_tab_ids notify_focus_tab_active report_focus_window_layout "
+    "return_tab_to_main close_focus_window close_all_focus_windows restore_focus_windows close_this_window "
+    "is_focus_window"
+).split()
+# Only the launcher's own pages make these (over its pipe, never HTTP).
+FOCUS_WINDOW_ONLY = [
+    "open_focus_window", "open_focus_window_at_point", "open_focus_window_group",
+    "adopt_tab_into_this_focus_window", "raise_focus_window",
+]
 
 
 class FakeShell:
@@ -188,11 +190,11 @@ def test_window_calls_go_to_the_shell_as_sent(shell, rust_store):
 
 def test_a_shell_refusal_or_no_shell_is_an_error(shell, rust_store):
     shell.refuse = "no window"
-    status, reply = rust_store.call("list_focus_tab_ids")
+    status, reply = rust_store.call("list_window_views")
     assert status == 200 and reply == {"ok": False, "error": "no window"}
     shell.server.shutdown()
     shell.server.server_close()
-    status, reply = rust_store.call("close_all_focus_windows")
+    status, reply = rust_store.call("get_sidebar_only_saved_bounds")
     assert status == 200 and reply == {"ok": False, "error": "Ducky's window is not running"}
     assert _result(rust_store.call("exit_all")) is True
 
@@ -202,7 +204,29 @@ def test_reach_matches_pythons_deny_lists(rust_store):
 
     status, reaches = rust_store.request("/__rs/api/methods")
     assert status == 200
-    ours = [*FORWARDED, "claim_tab", "get_tab_owner", "focus_tab", "window_text_focus"]
+    ours = [*FORWARDED, *FOCUS, "claim_tab", "get_tab_owner", "focus_tab", "window_text_focus"]
     for method in ours:
         assert method not in REMOTE_DENY | OFF_PC_DENY
         assert reaches.get(method) == "anyone", method
+    for method in FOCUS_WINDOW_ONLY:
+        assert method in REMOTE_DENY
+        assert reaches.get(method) == "window", method
+
+
+def test_focus_windows_keep_their_tab_groups(rust_store):
+    """``focus_windows.py``'s groups: restore, close a tab, hand one back, close them all."""
+
+    def call(method: str, *args: Any) -> Any:
+        return _result(rust_store.call(method, *args))
+
+    call("close_all_focus_windows")
+    call("restore_focus_windows", [{"birthTabId": "file:b", "tabIds": ["chat:a", "file:b", "terminal:t"], "titles": {"chat:a": "A"}}])
+    assert call("list_focus_tab_ids") == ["file:b", "chat:a", "terminal:t"]
+    assert call("return_tab_to_main", "terminal:t", "T", "") is False
+    assert call("return_tab_to_main", "chat:a", "A", "focus-other") is False
+    assert call("return_tab_to_main", "chat:a", "A", "") is True
+    assert call("close_focus_window", "file:b", "", "") is None
+    assert call("list_focus_tab_ids") == ["terminal:t"]
+    assert (call("is_focus_window"), call("dock_focus_window_beside_main")) == (False, None)
+    call("close_all_focus_windows")
+    assert call("list_focus_tab_ids") == []

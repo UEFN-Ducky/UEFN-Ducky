@@ -53,6 +53,11 @@ BY_METHOD = {
     **_each("R6.3", "set_visible_terminals"),
     # The window's crash reload goes with the window; the listener status with the bridge's fetch.
     **_each("R7.3", "report_open_tabs get_restore_tabs"),
+    # Rust's window-only focus calls (the launcher's pipe; not in the HTTP method list).
+    **_each(
+        "R7.3",
+        "open_focus_window open_focus_window_at_point open_focus_window_group adopt_tab_into_this_focus_window raise_focus_window",
+    ),
     **_each("R4.3", "get_listener_status restart_listener"),
     # panel_api_automations: the runner
     **_each(

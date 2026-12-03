@@ -52,7 +52,7 @@ fn report_at(window_id: &str, tab_ids: &[String], at: f64) {
     registry().window_tabs.insert(wid.to_string(), (at, tabs));
 }
 
-fn claim(tab_id: &str, window_id: &str) {
+pub(crate) fn claim(tab_id: &str, window_id: &str) {
     let mut reg = registry();
     reg.claims.insert(tab_id.to_string(), window_id.to_string());
     let mut tabs = reg.window_tabs.get(window_id).map(|(_, tabs)| tabs.clone()).unwrap_or_default();

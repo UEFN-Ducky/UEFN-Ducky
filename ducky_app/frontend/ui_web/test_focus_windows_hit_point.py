@@ -1,4 +1,4 @@
-"""focus_windows — drop hit points; close_this_window closes the CALLER, not the active window."""
+"""focus_windows — drop hit points; closing a window hands its tabs back only when asked."""
 
 from __future__ import annotations
 
@@ -25,29 +25,6 @@ def test_nonzero_x_alone_is_a_real_drop_point():
 
 def test_cursor_matching_the_drop_point_is_not_duplicated():
     assert drop_hit_points(400, 200, (400, 200)) == [(400, 200)]
-
-
-def test_close_this_window_closes_the_caller_even_when_another_window_is_active(monkeypatch):
-    from frontend.ui_web.panel_api_window import PanelApiWindowMixin
-
-    caller, active = object(), object()
-    groups = [
-        focus_windows._FocusGroup(window=caller, tabs={"file:a.verse": "a"}, wid="focus-caller"),
-        focus_windows._FocusGroup(window=active, tabs={"chat:b": "b"}, wid="focus-active"),
-    ]
-    destroyed: list[object] = []
-    monkeypatch.setattr(focus_windows, "_focus_groups", groups)
-    monkeypatch.setattr(focus_windows, "_destroy_window", destroyed.append)
-    monkeypatch.setattr(focus_windows, "_drop_registry_window", lambda _wid: None)
-    monkeypatch.setattr(focus_windows, "_log_close", lambda *_a: None)
-
-    api = PanelApiWindowMixin()
-    api._window = object()  # main
-    api._resolve_window = lambda: active  # type: ignore[method-assign]
-    api.close_this_window("test", "focus-caller")
-
-    assert destroyed == [caller]
-    assert [g.wid for g in focus_windows._focus_groups] == ["focus-active"]
 
 
 def test_model_change_does_not_ask_main_to_open_the_chat(monkeypatch):
@@ -100,8 +77,6 @@ def test_destroy_stops_bridge_dispatch_before_disposing_native_window(monkeypatc
 
 def test_header_close_hands_the_tabs_back_and_other_closes_do_not(monkeypatch):
     """The focus window's own close button must not lose its tabs (an OS close never did)."""
-    from frontend.ui_web.panel_api_window import PanelApiWindowMixin
-
     windows = [object(), object()]
     monkeypatch.setattr(focus_windows, "_focus_groups", [
         focus_windows._FocusGroup(window=windows[0], tabs={"workflows:main": "Workflows", "chat:c": "C"}, wid="focus-a"),
@@ -113,10 +88,8 @@ def test_header_close_hands_the_tabs_back_and_other_closes_do_not(monkeypatch):
     monkeypatch.setattr(focus_windows, "_drop_registry_window", lambda _wid: None)
     monkeypatch.setattr(focus_windows, "_log_close", lambda *_a: None)
 
-    api = PanelApiWindowMixin()
-    api._window = object()  # main
-    api.close_this_window("header close button", "focus-a", True)
-    api.close_this_window("last tab closed", "focus-b")
+    focus_windows.close_window(windows[0], reason="header close button", return_tabs=True)
+    focus_windows.close_window(windows[1], reason="last tab closed")
 
     assert returned == [{"workflows:main": "Workflows", "chat:c": "C"}]
     assert focus_windows._focus_groups == []

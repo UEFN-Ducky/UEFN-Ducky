@@ -62,7 +62,8 @@ impl Registry {
     }
 }
 
-/// `window_open` / `window_close` / `window_raise` from the backend.
+/// `window_open` / `window_close` / `window_raise` / `window_js` (a script for that page,
+/// "main": the main one) from the backend.
 pub(super) fn on_window_event(name: &str, data: &Value) {
     let Some(wid) = data.get("wid").and_then(Value::as_str).filter(|w| !w.is_empty()) else {
         return;
@@ -73,6 +74,15 @@ pub(super) fn on_window_event(name: &str, data: &Value) {
             if let Some(e) = with(|u| u.extras.remove(wid)).flatten() {
                 unsafe {
                     let _ = DestroyWindow(e.hwnd);
+                }
+            }
+        }
+        "window_js" => {
+            let js = data.get("js").and_then(Value::as_str).unwrap_or_default();
+            if let Some((_, Some(page))) = super::window_of(wid).filter(|_| !js.is_empty()) {
+                let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                unsafe {
+                    let _ = page.ExecuteScript(&HSTRING::from(js), &done);
                 }
             }
         }
