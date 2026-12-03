@@ -174,7 +174,49 @@ pub fn ui_dist(backend_exe: &Path, app_data: &Path) -> Option<PathBuf> {
         web_dist(&p.exe.with_file_name(crate::repoint::STUB_EXE))
     };
     let install_root = dir.join("_internal").is_dir() && !dir.starts_with(app_data.join(crate::repoint::VERSIONS_DIR));
-    install_root.then(pointed).flatten().or_else(|| web_dist(backend_exe))
+    install_root.then(pointed).flatten().or_else(|| web_dist(backend_exe)).map(whole_dist)
+}
+
+/// `dist`, or when a file of it is gone or changed since install, the copy
+/// `Ducky-Backend --ensure-panel` rebuilt from its `panel-dist.zip`. Any failure (no
+/// Ducky-Backend beside this launcher, no archive, 10 s gone): `dist` as it is.
+/// ponytail: one process per start; the rebuilt copy is new each start of a damaged install.
+pub fn whole_dist(dist: PathBuf) -> PathBuf {
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    let Some(backend) = std::env::current_exe().ok().map(|exe| exe.with_file_name(format!("Ducky-Backend{suffix}"))) else {
+        return dist;
+    };
+    ensure_with(&backend, dist)
+}
+
+fn ensure_with(backend: &Path, dist: PathBuf) -> PathBuf {
+    use std::process::{Command, Stdio};
+    if !backend.is_file() {
+        return dist;
+    }
+    let mut cmd = Command::new(backend);
+    cmd.arg("--ensure-panel").arg(&dist).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let Ok(mut child) = cmd.spawn() else { return dist };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                return dist;
+            }
+        }
+    }
+    let mut out = String::new();
+    let _ = std::io::Read::read_to_string(&mut child.stdout.take().expect("piped"), &mut out);
+    let got = PathBuf::from(out.trim());
+    if got.join("index.html").is_file() { got } else { dist }
 }
 
 /// The UI of the version that said hello (`versions/app-<v>`), when that folder has one.
@@ -182,7 +224,7 @@ pub fn hello_dist(app_data: &Path, app_version: &str) -> Option<PathBuf> {
     if app_version.trim().is_empty() {
         return None;
     }
-    web_dist(&version_folder(app_data, app_version).join(crate::repoint::STUB_EXE))
+    web_dist(&version_folder(app_data, app_version).join(crate::repoint::STUB_EXE)).map(whole_dist)
 }
 
 /// The backend at `origin` said hello: this launcher is the living Ducky now. `panel.pid`
@@ -472,6 +514,15 @@ mod tests {
         assert!(blocks_navigation(true, "about:blank"));
         assert!(blocks_navigation(true, "About:Blank#x"));
         assert!(!blocks_navigation(true, "http://127.0.0.1:4199/"));
+    }
+
+    #[test]
+    fn whole_dist_falls_back_to_the_dist() {
+        let dist = PathBuf::from("C:/no/such/dist");
+        assert_eq!(ensure_with(Path::new("C:/no/Ducky-Backend.exe"), dist.clone()), dist);
+        // A program that fails is no answer either.
+        let fails = std::env::current_exe().unwrap();
+        assert_eq!(ensure_with(&fails, dist.clone()), dist);
     }
 
     #[test]

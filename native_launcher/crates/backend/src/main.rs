@@ -13,6 +13,9 @@
 //!
 //! `Ducky-Backend --verify-panel <out.json>`: the installer's gate, the packaged panel
 //! (`_internal/frontend/ui_web`) matches its recovery archive.
+//!
+//! `Ducky-Backend --ensure-panel <dist>`: print the folder to serve that UI from: `dist`
+//! when it matches its `panel-dist.zip`, else a copy rebuilt from it (the launcher asks).
 
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
@@ -74,6 +77,19 @@ fn main() -> ExitCode {
         let output = std::path::Path::new(args.get(1).map_or("panel-check.json", String::as_str));
         let code = backend::api::app_info::panel::check_installed_panel(output, data.as_deref());
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
+    if args.first().is_some_and(|a| a == "--ensure-panel") {
+        let dist = std::path::Path::new(args.get(1).map_or("", String::as_str));
+        return match backend::api::app_info::panel::ensure_panel_dist(dist, None) {
+            Ok(dir) => {
+                println!("{}", dir.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("--ensure-panel: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     serve()
 }
