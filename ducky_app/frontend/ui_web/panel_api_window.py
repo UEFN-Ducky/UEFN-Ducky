@@ -234,11 +234,6 @@ class PanelApiWindowMixin:
 
         return restart_uefn_project()
 
-    def rtc_signal(self, session_id: str, payload: object) -> bool:
-        from frontend.ui_web.panel_httpd import rtc_signal
-
-        return bool(rtc_signal(str(session_id or ""), payload))
-
     # ── Direct (tunnel-free) Remote View ────────────────────────────────
 
     def direct_rtc_answer(
