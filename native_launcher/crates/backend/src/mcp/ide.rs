@@ -79,20 +79,8 @@ pub fn listener_port() -> u16 {
     env("UEFN_DUCKY_LISTENER_PORT").trim().parse().unwrap_or(crate::bridge::listener::DEFAULT_PORT)
 }
 
-/// `resolve_bridge_command`: the `UEFN-Ducky-Bridge` beside the app, else the app itself.
-/// ponytail: the app folder is this backend's own folder (it ships beside the app); a dev
-/// tree (`dist/` builds, `python launcher.py`) is Python's to point at.
-pub fn bridge_command() -> String {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-    let suffix = std::env::consts::EXE_SUFFIX;
-    let (app, bridge) = (dir.join(format!("UEFN-Ducky{suffix}")), dir.join(format!("UEFN-Ducky-Bridge{suffix}")));
-    let chosen = if bridge.is_file() { bridge } else if app.is_file() { app } else { exe };
-    chosen.to_string_lossy().into_owned()
-}
-
 /// `rust_mcp_command`: `Ducky-Backend` (it serves `mcp` on stdio) where this install has it
-/// (`DUCKY_BACKEND_EXE`, else beside this backend); None: the bridge stays.
+/// (`DUCKY_BACKEND_EXE`, else beside this backend).
 pub fn backend_command() -> Option<String> {
     let pinned = env("DUCKY_BACKEND_EXE");
     let exe = if pinned.is_empty() { std::env::current_exe().ok()?.with_file_name(format!("Ducky-Backend{}", std::env::consts::EXE_SUFFIX)) } else { PathBuf::from(pinned) };
@@ -103,12 +91,11 @@ fn mcp_command(exe: &Path) -> Option<String> {
     exe.is_file().then(|| exe.to_string_lossy().into_owned())
 }
 
-/// The `uefn` entry every IDE config gets: `Ducky-Backend mcp`, else the bridge.
+/// The `uefn` entry every IDE config gets: `Ducky-Backend mcp` (this process's own EXE when
+/// no `Ducky-Backend` sits beside it, as in a test run).
 pub fn ide_block(settings: &Map<String, Value>) -> Value {
-    match backend_command() {
-        Some(rust) => server_block(settings, &rust),
-        None => server_block(settings, &bridge_command()),
-    }
+    let rust = backend_command().unwrap_or_else(|| std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned());
+    server_block(settings, &rust)
 }
 
 /// `shared_mcp.enabled`.

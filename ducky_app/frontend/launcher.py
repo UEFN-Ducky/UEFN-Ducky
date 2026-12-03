@@ -434,11 +434,6 @@ def main() -> None:
         from frontend.runtime_smoke import check_panel_recovery
 
         raise SystemExit(check_panel_recovery(sys.argv[2]))
-    if len(sys.argv) == 3 and sys.argv[1] == "--browser-relock":
-        _ensure_repo_on_path()
-        from frontend.ui_web.browser_vault import relock_after
-
-        raise SystemExit(relock_after(int(sys.argv[2])))
     if len(sys.argv) == 3 and sys.argv[1] == "--runtime-smoke":
         _ensure_repo_on_path()
         from frontend.runtime_smoke import run as run_runtime_smoke
@@ -492,14 +487,6 @@ def main() -> None:
         net_access.install()
     except Exception:
         pass
-    if len(sys.argv) > 1 and sys.argv[1] == "agent-host":
-        # The supervisor's child (frozen: this EXE). Falling through to the GUI booted a whole
-        # second app on every agent turn: hand-off to the open window, no host.
-        _ensure_repo_on_path()
-        _host_started_fine()
-        from frontend.agent_host.main import main as agent_host_main
-
-        raise SystemExit(agent_host_main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == PLUGIN_HOST_ARG:
         # The Rust backend's plugin host (plugins/sidecar.rs; frozen: this EXE). stdin and
         # stdout are its JSON lines: no window, hand-off or second app.
@@ -512,12 +499,6 @@ def main() -> None:
         _check_install()
         _hand_off_to_newest(bridge=True)
         run_bridge()
-    elif len(sys.argv) > 1 and sys.argv[1] == "db":
-        # ADR 0003: `UEFN-Ducky.exe db check|vacuum|snapshot|stats|export <table>` for support.
-        _ensure_repo_on_path()
-        from frontend.store_cli import main as store_main
-
-        raise SystemExit(store_main(sys.argv[1:]))
     else:
         raise SystemExit(_start_launcher())
 
