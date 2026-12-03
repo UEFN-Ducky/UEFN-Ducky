@@ -41,6 +41,7 @@ backend.agent.coding_agents.settings_helpers
 launch_listener  # UEFN: Tools > Execute Python Script runs it by path
 frontend.init_unreal  # shipped as data (unified.spec), copied into the island's Content/Python
 frontend.__main__  # UEFN-Ducky.exe --plugin-host / --backend (Rust sidecar.rs)
+backend.plugin_api  # the stable API Store plugins import from
 
 # pending-delete: no entry point imports these (re-checked at 9fc214ab)
 backend.agent.no_gates  # docstring only
