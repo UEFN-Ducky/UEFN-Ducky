@@ -52,6 +52,25 @@ enum UserEvent {
     Step(Step),
     /// `Ducky-Backend` said hello with its window-only methods (None: it is gone).
     Rust(Option<Vec<String>>),
+    /// Files dropped on the window, for `consume_dropped_file_paths`.
+    Dropped(Vec<PathBuf>),
+}
+
+/// Focus (pop-out) window calls. No pop-out windows here yet, so the launcher answers them
+/// itself: a tab dragged out stays in the main window (`open_focus_window_at_point` false),
+/// the others do nothing.
+// ponytail: pop-outs on Mac/Linux are a second wry window per focus id, when asked for.
+const FOCUS_NAMES: &[&str] = &[
+    "open_focus_window",
+    "open_focus_window_at_point",
+    "open_focus_window_group",
+    "raise_focus_window",
+    "adopt_tab_into_this_focus_window",
+];
+
+/// The launcher's own answer to a focus window call.
+fn focus_answer(name: &str) -> Option<Value> {
+    FOCUS_NAMES.contains(&name).then(|| if name == "open_focus_window_at_point" { json!(false) } else { Value::Null })
 }
 
 enum ToSup {
@@ -178,6 +197,8 @@ fn native_op(w: &Window, op: shim::NativeOp) -> Value {
             Value::Null
         }
         MenuPick { .. } => json!({"ok": false}),
+        // The webview's own: answered in `App::run_actions`.
+        OpenDevtools | DroppedFiles { .. } => Value::Null,
     }
 }
 
@@ -191,6 +212,8 @@ struct App {
     to_py: Option<Sender<ToSup>>,
     to_rust: Option<Sender<ToSup>>,
     rust_names: HashSet<String>,
+    /// Dropped file paths no panel has taken yet.
+    dropped: Vec<String>,
     /// Set when the loop should end: the exit code, and whether to open the Python window.
     end: Option<(u8, bool)>,
 }
@@ -206,13 +229,29 @@ impl App {
         rust.or(self.to_py.as_ref()).is_some_and(|tx| tx.send(ToSup::Call { id, name, args }).is_ok())
     }
 
-    fn run_actions(&self, actions: Vec<Action>) {
+    fn run_actions(&mut self, actions: Vec<Action>) {
         for action in actions {
             match action {
                 Action::Page(msg) => self.post_page(&msg),
                 // ponytail: no pop-out windows here yet; their answers have no page.
                 Action::PageTo { .. } => {}
-                Action::Native { id, op } => self.post_page(&shim::result_message(&id, Ok(native_op(&self.window, op)))),
+                Action::Native { id, op } => {
+                    let value = match op {
+                        shim::NativeOp::OpenDevtools => {
+                            self.webview.open_devtools();
+                            json!({"ok": true})
+                        }
+                        shim::NativeOp::DroppedFiles { names } => {
+                            let taken = shim::take_dropped(&mut self.dropped, &names);
+                            json!({"ok": true, "files": taken.iter().map(|p| shim::dropped_file_ref(p)).collect::<Vec<_>>()})
+                        }
+                        op => native_op(&self.window, op),
+                    };
+                    self.post_page(&shim::result_message(&id, Ok(value)));
+                }
+                Action::Backend { id, name, .. } if focus_answer(&name).is_some() => {
+                    self.post_page(&shim::result_message(&id, Ok(focus_answer(&name).unwrap_or_default())));
+                }
                 Action::Backend { id, name, args } => {
                     let page_call = id.starts_with(shim::PAGE_ID_PREFIX);
                     if !self.send_call(id.clone(), name, args) && page_call {
@@ -283,17 +322,30 @@ impl App {
                 self.rust_names.clear();
                 self.to_rust = None;
             }
+            UserEvent::Dropped(paths) => {
+                // ponytail: kept until a panel asks; a drop no panel claims stays until the next.
+                self.dropped = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            }
         }
     }
 }
 
 fn build_webview(window: &Window, url: &str, proxy: EventLoopProxy<UserEvent>) -> wry::Result<WebView> {
+    let drops = proxy.clone();
     let builder = wry::WebViewBuilder::new()
         .with_url(url)
+        .with_devtools(true)
         .with_initialization_script(WRY_ADAPTER_JS)
         .with_initialization_script(shim::SHIM_JS)
         .with_ipc_handler(move |req: wry::http::Request<String>| {
             let _ = proxy.send_event(UserEvent::Page(req.into_body()));
+        })
+        // false: the page still gets its DOM drop; the paths wait for `consume_dropped_file_paths`.
+        .with_drag_drop_handler(move |e| {
+            if let wry::DragDropEvent::Drop { paths, .. } = e {
+                let _ = drops.send_event(UserEvent::Dropped(paths));
+            }
+            false
         });
     #[cfg(target_os = "macos")]
     return builder.build(window);
@@ -356,6 +408,7 @@ pub fn run(args: &[OsString]) -> Option<u8> {
         to_py: Some(to_py),
         to_rust,
         rust_names: HashSet::new(),
+        dropped: Vec::new(),
         end: None,
     };
     event_loop.run_return(|event, _, flow| {
@@ -394,6 +447,13 @@ mod tests {
         // The bridge sends Rust every method the UI port does (the same list as Windows).
         let http = server::RUST_METHODS.lines().map(str::trim).filter(|m| !m.is_empty());
         assert!(http.clone().count() > 400 && http.clone().all(|m| names.contains(m)));
+    }
+
+    #[test]
+    fn focus_window_calls_are_answered_here() {
+        assert_eq!(focus_answer("open_focus_window_at_point"), Some(json!(false)));
+        assert_eq!(focus_answer("raise_focus_window"), Some(Value::Null));
+        assert_eq!(focus_answer("get_settings"), None);
     }
 
     #[test]

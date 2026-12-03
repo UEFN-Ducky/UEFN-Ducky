@@ -362,6 +362,19 @@ pub(super) fn native_op(op: NativeOp, h: Option<HWND>) -> Value {
                 Value::Null
             }
             NativeOp::MenuPick { .. } => Value::Null,
+            NativeOp::OpenDevtools => {
+                let wv = with(|u| if u.main == Some(h) { u.webview.clone() } else { u.extras.by_wid.values().find(|e| e.hwnd == h).and_then(|e| e.webview.clone()) }).flatten();
+                let opened = wv.is_some_and(|wv| {
+                    if let Ok(settings) = wv.Settings() {
+                        let _ = settings.SetAreDevToolsEnabled(true.into());
+                    }
+                    wv.OpenDevToolsWindow().is_ok()
+                });
+                json!({"ok": opened})
+            }
+            // ponytail: WebView2's FilesDropped paths are not kept here yet, so a panel drop
+            // gets no real paths (as the Python backend answered behind this launcher).
+            NativeOp::DroppedFiles { .. } => json!({"ok": true, "files": []}),
         }
     }
 }

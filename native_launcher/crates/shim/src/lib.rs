@@ -38,6 +38,9 @@ pub const WINDOW_NAMES: &[&str] = &[
     "hide_window",
     // The right-click menu over typed text answers the launcher's own WebView2 event.
     "native_menu_pick",
+    // The launcher's own webview: its inspector and the files dropped on it.
+    "open_devtools",
+    "consume_dropped_file_paths",
 ];
 
 /// A window call the launcher runs itself.
@@ -56,6 +59,11 @@ pub enum NativeOp {
     Hide,
     /// The page's pick in WebView2's menu `token`: its command id, or -1 for none.
     MenuPick { token: String, command_id: i32 },
+    /// The webview's inspector: `{"ok": bool}`.
+    OpenDevtools,
+    /// Real paths of files just dropped on the window whose names a panel saw (all when
+    /// empty), each given once: `{"ok": true, "files": [dropped_file_ref(..)]}`.
+    DroppedFiles { names: Vec<String> },
 }
 
 /// A page call, as posted by `shim.js`.
@@ -152,9 +160,44 @@ pub fn native_op(name: &str, args: &[Value]) -> Option<Result<NativeOp, String>>
             token: args.first().and_then(Value::as_str).unwrap_or_default().to_string(),
             command_id: arg_i32(args, 1, "command_id").unwrap_or(-1),
         }),
+        "open_devtools" => Ok(NativeOp::OpenDevtools),
+        "consume_dropped_file_paths" => Ok(NativeOp::DroppedFiles {
+            names: args.first().and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|n| !n.is_empty()).map(String::from).collect(),
+        }),
         _ => return None,
     };
     Some(op)
+}
+
+/// `with_url(file_ref(path, kind_of(path)))` without the link (it needs the backend's
+/// signing key): `{kind, path, name}`, kind by extension as `automations.files.KIND_BY_EXT`.
+// ponytail: no `url`, so a dropped image shows no preview until the backend signs links here.
+pub fn dropped_file_ref(path: &str) -> Value {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    let kind = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tga" | "tif" | "tiff" | "exr" => "image",
+        "glb" | "gltf" | "fbx" | "obj" | "usd" | "usda" | "usdz" | "stl" | "ply" => "mesh",
+        "mp3" | "wav" | "ogg" | "m4a" | "flac" => "audio",
+        "mp4" | "mov" | "webm" | "mkv" => "video",
+        _ => "file",
+    };
+    json!({"kind": kind, "path": path, "name": name})
+}
+
+/// The dropped paths a [`NativeOp::DroppedFiles`] call takes from `pending` (removed there):
+/// those whose file name is in `names`, or every one when `names` is empty.
+pub fn take_dropped(pending: &mut Vec<String>, names: &[String]) -> Vec<String> {
+    let base = |p: &String| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string();
+    let (taken, kept): (Vec<String>, Vec<String>) = pending.drain(..).partition(|p| names.is_empty() || names.contains(&base(p)));
+    *pending = kept;
+    let mut out: Vec<String> = Vec::new();
+    for p in taken {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// The contract `call` line for the backend (no trailing newline).
@@ -304,6 +347,19 @@ mod tests {
         assert_eq!(r, Route::Native { id: "js-14".into(), op: NativeOp::MenuPick { token: "m3".into(), command_id: 50161 } });
         let r = route_message(r#"{"t":"call","id":"js-15","name":"native_menu_pick","args":[]}"#).unwrap();
         assert_eq!(r, Route::Native { id: "js-15".into(), op: NativeOp::MenuPick { token: String::new(), command_id: -1 } });
+    }
+
+    #[test]
+    fn devtools_and_dropped_files_are_answered_natively() {
+        let r = route_message(r#"{"t":"call","id":"js-16","name":"open_devtools","args":[]}"#).unwrap();
+        assert_eq!(r, Route::Native { id: "js-16".into(), op: NativeOp::OpenDevtools });
+        let r = route_message(r#"{"t":"call","id":"js-17","name":"consume_dropped_file_paths","args":[["a.png",""]]}"#).unwrap();
+        assert_eq!(r, Route::Native { id: "js-17".into(), op: NativeOp::DroppedFiles { names: vec!["a.png".into()] } });
+        let mut pending = vec!["/x/a.png".to_string(), "/x/b.txt".to_string(), "/x/a.png".to_string()];
+        assert_eq!(take_dropped(&mut pending, &["a.png".into()]), vec!["/x/a.png".to_string()]);
+        assert_eq!(pending, vec!["/x/b.txt".to_string()]);
+        assert_eq!(take_dropped(&mut pending, &[]), vec!["/x/b.txt".to_string()]);
+        assert_eq!(dropped_file_ref("C:\\d\\m.GLB"), json!({"kind": "mesh", "path": "C:\\d\\m.GLB", "name": "m.GLB"}));
     }
 
     #[test]
