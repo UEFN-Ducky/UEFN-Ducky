@@ -1276,6 +1276,12 @@ def _record_phase(name: str, **fields: str) -> None:
     _PHASES.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
 
+def _passed_here(name: str) -> dict:
+    """The phase's record when it passed on this very commit, else {}."""
+    done = _phase_state().get(name)
+    return done if isinstance(done, dict) and done.get("sha") == _head() else {}
+
+
 def _require_phase(name: str, before: str) -> dict:
     done = _phase_state().get(name)
     head = _head()
@@ -1669,6 +1675,10 @@ def main() -> None:
     if phase and phase != "build" and (args.set_version or "").strip():
         raise SystemExit("--set-version goes with --phase build (the step that writes the version).")
     built: dict = {}
+    if phase == "test" and _passed_here("tested"):
+        # A release run again after a later step failed: its tests already passed on this commit.
+        print(f"TESTED={_head()} (already passed on this commit)")
+        return
     if phase == "test":
         with timed("security gate"):
             run_security_gate()
@@ -1679,6 +1689,11 @@ def main() -> None:
         return
     if phase == "build":
         _require_phase("tested", "test")
+        if (done := _passed_here("built")) and Path(str(done.get("exe"))).is_file():
+            # Same commit, Setup still on disk: the version the reset took back is put back.
+            write_version(str(done["version"]))
+            print(f"BUILT={done['version']} {done['exe']} (already built on this commit)")
+            return
     elif phase == "upload":
         built = _require_phase("built", "build")
     else:

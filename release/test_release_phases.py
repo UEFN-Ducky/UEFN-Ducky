@@ -231,6 +231,16 @@ def test_a_new_commit_needs_every_phase_again(pa, phases) -> None:
         pa._require_phase("built", "build")
 
 
+def test_a_rerun_skips_only_what_passed_on_this_commit(pa, phases) -> None:
+    assert pa._passed_here("tested") == {}
+    pa._record_phase("tested")
+    pa._record_phase("built", version="1.2.3", exe="Setup.exe")
+    assert pa._passed_here("tested")["sha"] == phases["sha"]
+    assert pa._passed_here("built")["version"] == "1.2.3"
+    phases["sha"] = "b" * 40
+    assert pa._passed_here("tested") == {} and pa._passed_here("built") == {}
+
+
 def test_a_new_test_run_drops_the_old_build(pa, phases) -> None:
     pa._record_phase("tested")
     pa._record_phase("built", version="1.2.3", exe="Setup.exe")
