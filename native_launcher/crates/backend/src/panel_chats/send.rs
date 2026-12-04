@@ -412,6 +412,12 @@ pub(super) async fn held_for_model(_api: Arc<Api>, args: Map<String, Value>) -> 
     Ok(json!({"ok": true, "held": RUNS.held_for_model(&s(&args, "conv_id"))}))
 }
 
+/// Continue a chat an update switch stopped (`update_swap.continue_chats`): its saved turn
+/// resumes in `mode` with the chat's own model.
+pub async fn continue_after_update(api: &Arc<Api>, conv_id: &str, mode: &str) -> Result<String, String> {
+    run_message(api, conv_id, "", mode, "", Vec::new(), true).await
+}
+
 /// Resume the last interrupted turn without a new message.
 pub(super) async fn continue_interrupted(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
     let cid = s(&args, "conv_id");

@@ -236,8 +236,8 @@ async fn relaunch(api: &Arc<Api>, seam: &dyn Seam, exe: &Path, version: Option<&
     let webview = std::env::var(WEBVIEW_ARGS_ENV).ok();
     let start = launch(exe, &versions, version.map(|_| app_version()), hidden, std::process::id(), webview.as_deref(), &launcher);
     if !seam.start(&start) {
-        // ponytail: Python continues the stopped chats here; Rust's turn resume comes with
-        // the chat routing. Their saved turns stay, so a Continue picks them up.
+        let api = Arc::clone(api);
+        tokio::spawn(async move { continue_chats(&api, chats).await });
         return json!({"ok": false, "error": format!("{} could not be started.", version.unwrap_or(app_version()))});
     }
     if let Some(version) = version {
@@ -348,13 +348,33 @@ pub async fn check_and_stage(api: &Arc<Api>) -> bool {
     }
 }
 
-/// Start the background updater once (installed copies only).
+/// `continue_chats`: continue the chats a switch stopped (the new version after a switch,
+/// or this one when the switch failed).
+async fn continue_chats(api: &Arc<Api>, chats: Vec<Value>) {
+    for chat in chats {
+        let conv_id = pystr(&chat["conv_id"]);
+        if conv_id.is_empty() {
+            continue;
+        }
+        let mode = Some(pystr(&chat["mode"])).filter(|m| !m.is_empty()).unwrap_or_else(|| "agent".into());
+        if let Err(error) = crate::panel_chats::send::continue_after_update(api, &conv_id, &mode).await {
+            eprintln!("chat {conv_id} did not continue after the update: {error}");
+        }
+    }
+}
+
+/// Start the background updater once (installed copies only), and continue the chats the
+/// previous version stopped for its switch: the first status poll means the panel is up.
 pub fn ensure_started(api: &Arc<Api>) {
     if ASKED.swap(true, Ordering::SeqCst) {
         return;
     }
     let api = Arc::clone(api);
     tokio::spawn(async move {
+        let versions = versions(&api);
+        #[allow(clippy::disallowed_methods)] // inside spawn_blocking
+        let chats = tokio::task::spawn_blocking(move || versions.take_handover_chats()).await.unwrap_or_default();
+        continue_chats(&api, chats).await;
         if !allowed(&api).await {
             return;
         }

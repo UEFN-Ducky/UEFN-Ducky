@@ -209,6 +209,17 @@ impl Versions {
         write_json(&self.root.join(HANDOVER_FILE), &Value::Object(state))
     }
 
+    /// `take_handover`'s chats: the chats the previous version stopped for its switch, read
+    /// once (the rest of the handover stays for the window). None past two minutes.
+    pub fn take_handover_chats(&self) -> Vec<Value> {
+        let path = self.root.join(HANDOVER_FILE);
+        let Some(mut state) = read_json(&path) else { return Vec::new() };
+        let Some(chats) = state.remove("chats") else { return Vec::new() };
+        let _ = write_json(&path, &Value::Object(state.clone()));
+        let fresh = now() - state.get("at").and_then(Value::as_f64).unwrap_or(0.0) < 120.0;
+        if fresh { chats.as_array().cloned().unwrap_or_default() } else { Vec::new() }
+    }
+
     /// `write_current`: point current.json at `version`'s folder when it is ready and not
     /// bad, else at the installed EXE's folder (`installed_dir`). Never fails.
     pub fn write_current(&self, version: &str, installed: &str, installed_dir: &Path) {
@@ -281,6 +292,17 @@ pub(crate) mod tests {
         versions.write_current("2.0.0", "", &installed); // bad: the install it is
         let current = read_json(&versions.root.join(CURRENT_FILE)).unwrap();
         assert_eq!((&current["version"], &current["dir"]), (&json!("1.0.0"), &json!(installed.to_string_lossy())));
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    #[test]
+    fn the_stopped_chats_are_taken_once_and_the_window_state_stays() {
+        let versions = temp("handover");
+        assert!(versions.take_handover_chats().is_empty());
+        versions.write_handover(&json!({"hidden": true, "chats": [{"conv_id": "c1", "mode": "agent"}]})).unwrap();
+        assert_eq!(versions.take_handover_chats(), [json!({"conv_id": "c1", "mode": "agent"})]);
+        assert!(versions.take_handover_chats().is_empty(), "read once");
+        assert_eq!(read_json(&versions.root.join(HANDOVER_FILE)).unwrap()["hidden"], true);
         let _ = fs::remove_dir_all(versions.root.parent().unwrap());
     }
 }

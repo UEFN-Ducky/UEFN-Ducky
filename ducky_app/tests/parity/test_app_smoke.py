@@ -124,6 +124,22 @@ def test_mail_wakes_an_idle_agent_and_its_sender_hears_back(app_env, rust_store)
     assert any("finished its turn without replying" in t for t in told), told
 
 
+def test_a_chat_stopped_by_an_update_continues_in_the_new_version(app_env, rust_store) -> None:
+    # The switch stops running chats and lists them in handover.json; the new version's
+    # first status poll must continue each one (Python did, 1.2.534's Rust never read it).
+    _claude_chat("upd")
+    chats.conv_save("_no_project", chats.conv_get("upd"), messages=[{"role": "user", "text": "Build the gate"}])
+    versions = app_env / "UEFN-Ducky" / "versions"
+    versions.mkdir(parents=True, exist_ok=True)
+    handover = {"hidden": False, "from": "1.0.0", "at": time.time(), "chats": [{"conv_id": "upd", "mode": "agent"}]}
+    (versions / "handover.json").write_text(json.dumps(handover), encoding="utf-8")
+    status, answer = rust_store.call("get_auto_update_status")
+    assert status == 200, answer
+    replies = _wait(lambda: [r for r in _replies("upd") if r.strip()], 90, "the stopped chat to continue")
+    assert REPLY in replies[-1], replies
+    assert "chats" not in json.loads((versions / "handover.json").read_text(encoding="utf-8"))
+
+
 FIRST_SCREEN = ("get_settings", "list_all_conversations", "list_agent_profiles", "list_coding_agents")
 
 
