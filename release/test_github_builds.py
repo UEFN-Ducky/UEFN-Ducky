@@ -1,0 +1,50 @@
+"""github_builds: a platform that passed is never built again; a failed one only after a fix."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import github_builds as gb  # noqa: E402
+
+
+def job(name: str, status: str = "completed", conclusion: str = "success") -> dict:
+    return {"name": name, "status": status, "conclusion": conclusion}
+
+
+def test_each_job_counts_for_its_platform() -> None:
+    assert gb.platform_of("linux build (x86_64)") == "linux"
+    assert gb.platform_of("linux flatpak (x86_64)") == "linux"
+    assert gb.platform_of("apt + dnf repos") == "linux"
+    assert gb.platform_of("macos build (arm64)") == "macos"
+    assert gb.platform_of("windows build (arm64)") == "windows"
+    assert gb.platform_of("release version") is None
+
+
+def test_one_failed_job_fails_only_its_platform() -> None:
+    jobs = [job("release version"), job("linux build (x86_64)", conclusion="cancelled"),
+            job("linux build (aarch64)", conclusion="failure"), job("macos build (arm64)"),
+            job("macos build (x64)", "in_progress", ""), job("windows build (arm64)"),
+            job("linux flatpak (x86_64)", conclusion="skipped")]
+    assert gb.platform_results(jobs) == {"linux": "failed", "macos": "running", "windows": "ok"}
+
+
+def test_a_run_for_one_platform_says_nothing_of_the_others() -> None:
+    jobs = [job("release version"), job("linux build (x86_64)"), job("macos build (arm64)", conclusion="skipped")]
+    assert gb.platform_results(jobs) == {"linux": "ok"}
+
+
+def test_the_version_job_failing_fails_the_run() -> None:
+    jobs = [job("release version", conclusion="failure"), job("linux build (x86_64)", conclusion="skipped")]
+    assert set(gb.platform_results(jobs).values()) == {"failed"}
+
+
+def test_passed_is_kept_and_failed_is_rebuilt_only_after_a_fix() -> None:
+    state = {"platforms": {
+        "linux": {"run": "3", "sha": "a", "result": "failed"},
+        "macos": {"run": "3", "sha": "a", "result": "ok"},
+        "windows": {"run": "3", "sha": "a", "result": "running"},
+    }}
+    assert gb.to_dispatch(state, "a") == []  # no fix yet: never the same failure again
+    assert gb.to_dispatch(state, "b") == ["linux"]  # the fix: Linux alone
+    assert gb.to_dispatch({"platforms": {}}, "a") == list(gb.PLATFORMS)

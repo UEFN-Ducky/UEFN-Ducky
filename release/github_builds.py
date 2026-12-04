@@ -1,0 +1,190 @@
+"""The release's GitHub builds (Linux, macOS, Windows arm64), one platform at a time.
+
+    py -3 release/github_builds.py start <version>   # dispatch what has no good build yet
+    py -3 release/github_builds.py wait <version>    # wait; download them all, or name what failed
+
+A platform that passed stays passed for the whole release: it is never built again. A failed
+one is built again only once a fix is on main (its run's commit is not main any more), and
+then on its own. Nothing is retried blindly: the release's fix step mends the failure first.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+STATE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "UEFN-Ducky" / "release-builds.json"
+LINUX_RUN = STATE.with_name("release-linux-run")
+PLATFORMS = ("linux", "macos", "windows")
+ARTIFACTS = {
+    "linux": [("linux-dist-x86_64", "dist/linux"), ("linux-dist-aarch64", "dist/linux"),
+              ("linux-dist-flatpak", "dist/linux"), ("linux-repo", "dist/linux-repo")],
+    "macos": [("macos-dist-arm64", "dist/macos"), ("macos-dist-x64", "dist/macos")],
+    "windows": [("windows-arm64-onedir", "dist/arm64/UEFN-Ducky-{version}")],
+}
+
+
+def platform_of(job_name: str) -> str | None:
+    """The platform a store-publish job builds (None: the version job and later steps)."""
+    if job_name.startswith(("linux build", "linux flatpak", "apt + dnf")):
+        return "linux"
+    if job_name.startswith("macos build"):
+        return "macos"
+    if job_name.startswith("windows build"):
+        return "windows"
+    return None
+
+
+def platform_results(jobs: list[dict]) -> dict[str, str]:
+    """ok / failed / running for each platform these jobs build. The version job failing
+    fails them all; a skipped job is one this run was not asked to build."""
+    out: dict[str, str] = {}
+    version_failed = any(j["name"] == "release version" and j.get("conclusion") not in (None, "", "success") for j in jobs)
+    for job in jobs:
+        platform = platform_of(job["name"])
+        if not platform or job.get("conclusion") == "skipped":
+            continue
+        if job.get("status") != "completed":
+            state = "running"
+        elif job.get("conclusion") == "success":
+            state = "ok"
+        else:
+            state = "failed"
+        before = out.get(platform)
+        if before == "failed" or state == "failed":
+            out[platform] = "failed"
+        elif before == "running" or state == "running":
+            out[platform] = "running"
+        else:
+            out[platform] = "ok"
+    if version_failed:
+        out = {platform: "failed" for platform in out} or {platform: "failed" for platform in PLATFORMS}
+    return out
+
+
+def to_dispatch(state: dict, main_sha: str) -> list[str]:
+    """Platforms to build now: never built, or failed with a fix on main since."""
+    todo = []
+    for platform in PLATFORMS:
+        mine = state["platforms"].get(platform)
+        if not mine or (mine.get("result") == "failed" and mine.get("sha") != main_sha):
+            todo.append(platform)
+    return todo
+
+
+def gh(*args: str) -> str:
+    return subprocess.run(["gh", *args], cwd=ROOT, check=True, capture_output=True, text=True, encoding="utf-8").stdout
+
+
+def load(version: str) -> dict:
+    try:
+        state = json.loads(STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    if state.get("version") != version:
+        state = {"version": version, "platforms": {}}
+    return state
+
+
+def save(state: dict) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+
+def run_ids() -> set[str]:
+    listed = gh("run", "list", "-w", "store-publish.yml", "-e", "workflow_dispatch", "-L", "20", "--json", "databaseId")
+    return {str(run["databaseId"]) for run in json.loads(listed)}
+
+
+def start(version: str) -> None:
+    state = load(version)
+    main_sha = gh("api", "repos/{owner}/{repo}/commits/main", "--jq", ".sha").strip()
+    todo = to_dispatch(state, main_sha)
+    for platform in PLATFORMS:
+        if platform not in todo:
+            mine = state["platforms"][platform]
+            print(f"{platform}: keeping run {mine['run']} ({mine.get('result', 'running')})")
+    if not todo:
+        return
+    before = run_ids()
+    gh("workflow", "run", "store-publish.yml", "--ref", "main", "-f", "mode=linux-packages",
+       "-f", f"set_version={version}", "-f", f"platforms={','.join(todo)}")
+    for _ in range(24):
+        time.sleep(5)
+        new = run_ids() - before
+        if new:
+            run = max(new, key=int)
+            break
+    else:
+        raise SystemExit("GitHub started no store-publish run")
+    for platform in todo:
+        state["platforms"][platform] = {"run": run, "sha": main_sha, "result": "running"}
+    save(state)
+    print(f"{', '.join(todo)}: building in run {run} on {main_sha[:9]}")
+
+
+def failure_lines(run: str, platform: str) -> str:
+    """The failing job's errors: test names, panics, assertion text and the step's last lines."""
+    jobs = json.loads(gh("run", "view", run, "--json", "jobs"))["jobs"]
+    out = []
+    for job in jobs:
+        if platform_of(job["name"]) != platform or job.get("conclusion") in ("success", "skipped", None, ""):
+            continue
+        log = subprocess.run(["gh", "run", "view", "--job", str(job["databaseId"]), "--log-failed"], cwd=ROOT,
+                             capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+        lines = [line.split("Z ", 1)[-1] for line in log.splitlines()]
+        keep = [line for line in lines if re.search(r"FAILED|panicked|assert|Error|error:|##\[error\]|left:|right:", line)]
+        out.append(f"--- {job['name']} ({job['conclusion']}) ---\n" + "\n".join(keep[-60:] + ["..."] + lines[-30:]))
+    return "\n".join(out)
+
+
+def wait(version: str) -> int:
+    state = load(version)
+    if set(state["platforms"]) != set(PLATFORMS):
+        raise SystemExit(f"run `start {version}` first")
+    while True:
+        for run in sorted({mine["run"] for mine in state["platforms"].values() if mine["result"] == "running"}):
+            results = platform_results(json.loads(gh("run", "view", run, "--json", "jobs"))["jobs"])
+            for platform, mine in state["platforms"].items():
+                if mine["run"] == run and mine["result"] == "running" and results.get(platform, "running") != "running":
+                    mine["result"] = results[platform]
+                    print(f"{platform}: {mine['result']} (run {run})", flush=True)
+        save(state)
+        failed = [p for p, mine in state["platforms"].items() if mine["result"] == "failed"]
+        if failed:
+            # Straight away, while the rest keep building: the fix starts now.
+            for platform in failed:
+                print(failure_lines(state["platforms"][platform]["run"], platform))
+            print(f"GITHUB_FAILED={','.join(failed)}")
+            return 1
+        if all(mine["result"] == "ok" for mine in state["platforms"].values()):
+            break
+        time.sleep(30)
+    for platform in PLATFORMS:
+        for _, folder in ARTIFACTS[platform]:
+            shutil.rmtree(ROOT / folder.format(version=version), ignore_errors=True)
+    for platform in PLATFORMS:
+        run = state["platforms"][platform]["run"]
+        for name, folder in ARTIFACTS[platform]:
+            gh("run", "download", run, "-n", name, "-D", folder.format(version=version))
+    for path in (ROOT / "dist" / "macos").iterdir():
+        if not re.fullmatch(rf"(UEFN-Ducky-{re.escape(version)}-macos-|uefn-ducky-update-{re.escape(version)}-macos-).*", path.name):
+            raise SystemExit(f"{path} is not {version}")
+    LINUX_RUN.write_text(f"{state['platforms']['linux']['run']} {version}\n", encoding="utf-8")
+    print(f"GITHUB_BUILDS_OK {version}: " + ", ".join(f"{p} run {state['platforms'][p]['run']}" for p in PLATFORMS))
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] not in ("start", "wait"):
+        raise SystemExit(__doc__)
+    if sys.argv[1] == "start":
+        start(sys.argv[2])
+    else:
+        sys.exit(wait(sys.argv[2]))
