@@ -353,9 +353,7 @@ async fn release_held(api: &Arc<Api>, conv_id: &str, model: &str, agent: &str) -
 
 /// The plugin hosts' model catalog (their `model_catalog` op); empty with none.
 async fn catalog() -> Catalog {
-    let Some(pool) = crate::plugins::pool() else { return Catalog::default() };
-    let answers = pool.broadcast("model_catalog", json!({}), Duration::from_secs(5)).await;
-    answers.into_iter().flatten().find_map(|answer| serde_json::from_value(answer.get("catalog")?.clone()).ok()).unwrap_or_default()
+    crate::agent::providers::models::live_catalog().await
 }
 
 /// `normalize_coding_agent`: the agent a name or alias means; one no enabled plugin offers

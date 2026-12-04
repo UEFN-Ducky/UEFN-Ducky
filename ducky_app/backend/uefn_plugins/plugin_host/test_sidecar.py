@@ -195,3 +195,32 @@ def test_catalog_fields_come_from_the_provider_and_a_failing_one_is_public(monke
     assert got == {"has_provider": True, "items": [{"audience_id": "t1", "mine": True}, {}], "extras": {"audiences": True}, "tool_plugins": ["tools"]}
     monkeypatch.setattr(spaces, "has_provider", lambda: False)
     assert sidecar._store_catalog_fields({"items": [{"slug": "a"}]})["items"] == [{}]
+
+
+def test_model_catalog_is_what_the_rust_resolver_reads(monkeypatch) -> None:
+    from backend.uefn_plugins.plugin_host import gateways
+    from frontend import favorite_models as fm
+    from frontend.settings import PanelSettings
+
+    def agents(_settings, backend="", signed_in_only=False):
+        return {"claude_code": {"claude-opus-5-5", "auto"}} | ({} if signed_in_only else {"codex": {"gpt-6"}})
+
+    monkeypatch.setattr(PanelSettings, "load", classmethod(lambda cls: cls()))
+    monkeypatch.setattr(fm, "_available_agent_models", agents)
+    monkeypatch.setattr(fm, "coding_agent_backends", lambda: frozenset({"claude_code", "codex"}))
+    monkeypatch.setattr(fm, "api_backends", lambda: frozenset({"openai"}))
+    monkeypatch.setattr(fm, "_available_api_models", lambda: {"openai": {"gpt-6-mini"}})
+    monkeypatch.setattr(gateways, "registered_coding_agent_ids", lambda: ["claude_code", "codex"])
+    monkeypatch.setattr(gateways, "get_coding_agent_registration", lambda aid: {"normalize_model": lambda m: "auto" if m == "default" else m} if aid == "claude_code" else {})
+    monkeypatch.setattr(gateways, "registered_providers", lambda: ["openai"])
+    monkeypatch.setattr(gateways, "provider_option", lambda p, key: {"fallback_model": "gpt-6-mini", "billing": "api_key"}.get(key))
+    monkeypatch.setattr(gateways, "provider_visible", lambda p: True)
+    assert sidecar.handlers(set(), set())["model_catalog"]({}) == {"catalog": {
+        "coding_agents": ["claude_code", "codex"],
+        "api_backends": ["openai"],
+        "agents": {"claude_code": {"models": ["auto", "claude-opus-5-5"], "logged_in": True}, "codex": {"models": ["gpt-6"], "logged_in": False}},
+        "api_models": {"openai": ["gpt-6-mini"]},
+        "aliases": {"claude_code": {"default": "auto"}},
+        "fallbacks": [{"provider": "openai", "model": "gpt-6-mini", "visible": True}],
+        "billing": {"openai": "api_key"},
+    }}

@@ -154,12 +154,10 @@ struct Live {
     billing: BTreeMap<String, String>,
 }
 
-/// ponytail: until the plugin host answers `model_catalog`, nothing is known: a profile
-/// with no model gets a chat with none, a named model is refused as unknown.
+/// With no plugin host answering, nothing is known: a profile with no model gets a chat
+/// with none, a named model is refused as unknown.
 async fn live() -> Live {
-    let Some(pool) = crate::plugins::pool() else { return Live::default() };
-    let answers = pool.broadcast("model_catalog", json!({}), Duration::from_secs(5)).await;
-    answers.into_iter().flatten().find_map(|answer| serde_json::from_value(answer).ok()).unwrap_or_default()
+    models::live_catalog().await
 }
 
 /// `billing_kind`: "subscription", "local", "account", "api_key" or "" (no provider).

@@ -516,9 +516,7 @@ fn notify_changed(api: &Api) {
 
 /// The model catalog the plugin hosts know (as a team seat reads it).
 async fn catalog() -> Catalog {
-    let Some(pool) = crate::plugins::pool() else { return Catalog::default() };
-    let answers = pool.broadcast("model_catalog", json!({}), Duration::from_secs(5)).await;
-    answers.into_iter().flatten().find_map(|answer| serde_json::from_value(answer.get("catalog")?.clone()).ok()).unwrap_or_default()
+    crate::agent::providers::models::live_catalog().await
 }
 
 /// `_exact_model`: a bare model id is saved as the exact pick it resolves to.

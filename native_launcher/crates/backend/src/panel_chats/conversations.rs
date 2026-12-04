@@ -4,7 +4,6 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
 
 use base64::Engine;
 use serde_json::{json, Map, Value};
@@ -70,9 +69,7 @@ pub(super) async fn model_catalog() -> Catalog {
     if let Some(fake) = FAKE_CATALOG.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return serde_json::from_value(fake).unwrap_or_default();
     }
-    let Some(pool) = crate::plugins::pool() else { return Catalog::default() };
-    let answers = pool.broadcast("model_catalog", json!({}), Duration::from_secs(5)).await;
-    answers.into_iter().flatten().find_map(|answer| serde_json::from_value(answer.get("catalog")?.clone()).ok()).unwrap_or_default()
+    models::live_catalog().await
 }
 
 fn thinking_effort(value: &str) -> String {

@@ -26,6 +26,8 @@ Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
   as a line ``{"t": "stream", "stream": id, "event": {...}}``, then the answer ``{"streamed": n}``
 - ``coding_agent_turn``: ``{"conv_id", "run_id", "text", "model", "mode"}`` -> one coding agent
   turn of a chat (Claude Code, Codex, ...): ``run_coding_agent_message``, its pushes as event lines
+- ``model_catalog``: ``{}`` -> ``{"catalog": {...}}``: the coding agents, gateways and their models
+  this host knows (``crates/backend/src/agent/providers/models.rs`` ``Catalog``, plus ``billing``)
 - ``cancel``: ``{"target": id}`` stops that request's stream (its provider's ``cancel_event``)
 
 A handler that returns a generator streams: each item is one ``stream`` line, before its answer.
@@ -298,6 +300,45 @@ def _gateway_stream(req: dict[str, Any]) -> Any:
         loop.close()
 
 
+def _model_catalog(_req: dict[str, Any]) -> dict[str, Any]:
+    """What the Rust model resolver needs (``Catalog``): every contributed coding agent and
+    gateway, each available agent's live models and sign-in, the cached gateway model lists,
+    each agent's name for ``default``, the gateways' ``fallback_model`` and ``billing``."""
+    from backend.uefn_plugins.plugin_host.gateways import (
+        get_coding_agent_registration,
+        provider_option,
+        provider_visible,
+        registered_coding_agent_ids,
+        registered_providers,
+    )
+    from frontend import favorite_models as fm
+    from frontend.settings import PanelSettings
+
+    settings = PanelSettings.load()
+    every = fm._available_agent_models(settings)
+    signed_in = fm._available_agent_models(settings, signed_in_only=True)
+    aliases: dict[str, dict[str, str]] = {}
+    for aid in registered_coding_agent_ids():
+        norm = (get_coding_agent_registration(aid) or {}).get("normalize_model")
+        try:
+            to = str(norm("default") or "").strip() if callable(norm) else ""
+        except Exception:  # noqa: BLE001 - one plugin's bad answer never hides the others
+            continue
+        if to and to != "default":
+            aliases[aid] = {"default": to}
+    providers = list(registered_providers())
+    return {"catalog": {
+        "coding_agents": sorted(fm.coding_agent_backends()),
+        "api_backends": sorted(fm.api_backends()),
+        "agents": {aid: {"models": sorted(ids), "logged_in": aid in signed_in} for aid, ids in every.items()},
+        "api_models": {p: sorted(ids) for p, ids in fm._available_api_models().items()},
+        "aliases": aliases,
+        "fallbacks": [{"provider": p, "model": str(provider_option(p, "fallback_model")).strip(), "visible": bool(provider_visible(p))}
+                      for p in providers if str(provider_option(p, "fallback_model") or "").strip()],
+        "billing": {p: str(provider_option(p, "billing")) for p in providers if provider_option(p, "billing")},
+    }}
+
+
 def _coding_agent_turn(req: dict[str, Any]) -> Any:
     """One coding agent turn of chat ``conv_id``, as the agent host ran it: the Rust backend
     saved the person's row, its pushes reach the windows as event lines, Stop is ``cancel``."""
@@ -426,6 +467,7 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "prompt_extras": _prompt_extras,
         "gateway_stream": _gateway_stream,
         "coding_agent_turn": _coding_agent_turn,
+        "model_catalog": _model_catalog,
     }
 
 

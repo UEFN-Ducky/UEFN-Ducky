@@ -50,6 +50,35 @@ pub struct Catalog {
     pub fallbacks: Vec<Fallback>,
 }
 
+/// The plugin hosts' `model_catalog` answers (`{"catalog": {...}}` each) as one catalog
+/// object: lists joined, maps keyed by the first host that names a key.
+pub fn merged_catalog(answers: Vec<Result<Value, String>>) -> Value {
+    let mut out = serde_json::Map::new();
+    for answer in answers.into_iter().flatten() {
+        let Some(Value::Object(catalog)) = answer.get("catalog").cloned() else { continue };
+        for (key, value) in catalog {
+            match (out.get_mut(&key), value) {
+                (Some(Value::Array(have)), Value::Array(more)) => have.extend(more),
+                (Some(Value::Object(have)), Value::Object(more)) => {
+                    for (k, v) in more {
+                        have.entry(k).or_insert(v);
+                    }
+                }
+                (None, value) => drop(out.insert(key, value)),
+                _ => {}
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// The catalog every plugin host knows together; empty with no host or no answer.
+pub async fn live_catalog<T: serde::de::DeserializeOwned + Default>() -> T {
+    let Some(pool) = crate::plugins::pool() else { return T::default() };
+    let answers = pool.broadcast("model_catalog", json!({}), std::time::Duration::from_secs(5)).await;
+    serde_json::from_value(merged_catalog(answers)).unwrap_or_default()
+}
+
 impl Catalog {
     fn is_agent(&self, backend: &str) -> bool {
         self.coding_agents.contains(backend)
@@ -279,6 +308,18 @@ mod tests {
         assert_eq!((blank.coding_agent.as_str(), blank.provider.as_str(), blank.selection.as_str()), ("ducky", "openai", "openai:gpt-6-mini"));
         // `default` maps to the agent's own name for it.
         assert_eq!(resolve_model_strict(&c, &json!(["claude_code:default"]), "").unwrap().model, "auto");
+    }
+
+    #[test]
+    fn every_hosts_answer_counts() {
+        // The shared host knows the gateways, an isolated one Claude Code; a failed host adds nothing.
+        let shared = json!({"catalog": {"coding_agents": ["codex"], "api_backends": ["openai"], "agents": {"codex": {"models": ["gpt"]}}, "billing": {"openai": "api_key"}}});
+        let own = json!({"catalog": {"coding_agents": ["claude_code"], "agents": {"claude_code": {"models": ["claude-opus-5-5"]}}}});
+        let c: Catalog = serde_json::from_value(merged_catalog(vec![Ok(shared), Err("down".into()), Ok(own), Ok(json!({}))])).unwrap();
+        let mine = resolve_model_strict(&c, &json!(["claude-code:claude-opus-5-5"]), "").unwrap();
+        assert_eq!((mine.coding_agent.as_str(), mine.model.as_str()), ("claude_code", "claude-opus-5-5"));
+        assert!(c.is_agent("codex") && c.api_backends.contains("openai"));
+        assert_eq!(serde_json::from_value::<Catalog>(merged_catalog(vec![])).unwrap().coding_agents.len(), 0);
     }
 
     #[test]
