@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -16,6 +17,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 LAUNCHER = "Ducky-Launcher.exe"
 LOADER_DLL = "WebView2Loader.dll"  # loaded at start: the launcher cannot run without it
+BACKEND = "Ducky-Backend.exe"
+# Run against the Ducky-Backend this installer ships: every method the panel calls is
+# served, every forwarded one has a handler, and a chat answers. 1.2.534 passed its own
+# tests and still answered the panel with 404s.
+SHIPPED_BACKEND_TESTS = ("tests/parity/test_no_orphan_methods.py", "tests/parity/test_app_smoke.py")
 
 
 def app_version(root: Path = REPO) -> str:
@@ -49,6 +55,23 @@ def check_launcher(app: Path, version: str, *, signed: bool,
     if result.returncode != 0 or printed != version:
         raise RuntimeError(f"{LAUNCHER} --version: exit={result.returncode}, printed {printed!r}, want {version!r}")
     print(f"PASS: {LAUNCHER} + {LOADER_DLL} present{', signed' if signed else ''}, --version {version}", flush=True)
+
+
+def check_backend(app: Path, run=subprocess.run) -> None:
+    exe = (app / BACKEND).resolve()  # pytest runs in ducky_app/
+    if not exe.is_file():
+        raise RuntimeError(f"{BACKEND} missing from the installer payload")
+    result = run(
+        [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", *SHIPPED_BACKEND_TESTS],
+        cwd=REPO / "ducky_app", env={**os.environ, "DUCKY_BACKEND_EXE": str(exe)},
+        capture_output=True, text=True, timeout=900, check=False,
+    )
+    out = (result.stdout or "") + (result.stderr or "")
+    print(out, flush=True)
+    # A skip means the shipped backend was never asked: as bad as a failure here.
+    if result.returncode != 0 or "skipped" in out:
+        raise RuntimeError(f"the shipped {BACKEND} failed its app checks (exit {result.returncode})")
+    print(f"PASS: shipped {BACKEND} serves every panel method and runs a chat", flush=True)
 
 
 ISS = REPO / "release" / "installer" / "UEFN-Ducky.iss"
@@ -108,6 +131,7 @@ def verify(extractor: Path, engine: Path, *, version: str = "", signed: bool | N
         run_check(exe, "--runtime-smoke", output, succeeds=True)
         print("PASS: extracted installer, strict asset check and frozen plugin host", flush=True)
         check_launcher(root / "app", version, signed=expect_signed(root / "app", signed))
+        check_backend(root / "app")
 
         index = panel / "index.html"
         match = re.search(r'(?:src|href)=["\'](?:\./|/)?(assets/[^"\']+\.js)["\']',

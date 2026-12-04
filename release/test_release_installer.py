@@ -174,10 +174,11 @@ def _vip():
 
 class _Ran:
     def __init__(self, stdout: str, code: int = 0):
-        self.stdout, self.returncode, self.calls = stdout, code, []
+        self.stdout, self.stderr, self.returncode, self.calls, self.env = stdout, "", code, [], {}
 
     def __call__(self, cmd, **kw):
         self.calls.append(cmd)
+        self.env = kw.get("env") or {}
         return self
 
 
@@ -188,6 +189,21 @@ def _extracted(tmp_path: Path, launcher: bool) -> Path:
         _touch(app / "Ducky-Launcher.exe")
         _touch(app / "WebView2Loader.dll")
     return app
+
+
+def test_the_shipped_backend_runs_the_app_checks(tmp_path):
+    vip, app = _vip(), _extracted(tmp_path, True)
+    with pytest.raises(RuntimeError, match="Ducky-Backend.exe missing"):
+        vip.check_backend(app, run=_Ran("3 passed"))
+    _touch(app / "Ducky-Backend.exe")
+    run = _Ran("9 passed")
+    vip.check_backend(app, run=run)
+    assert run.env["DUCKY_BACKEND_EXE"] == str(app / "Ducky-Backend.exe")
+    assert all(t in run.calls[0] for t in vip.SHIPPED_BACKEND_TESTS)
+    # A failure, or a skip (the backend was never asked), stops the upload.
+    for ran in (_Ran("1 failed", 1), _Ran("2 passed, 1 skipped")):
+        with pytest.raises(RuntimeError, match="app checks"):
+            vip.check_backend(app, run=ran)
 
 
 def test_launcher_without_its_dll_fails(tmp_path):
