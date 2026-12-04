@@ -479,8 +479,10 @@ fn read(session: Arc<Session>, mut pipe: Box<dyn Read + Send>) {
 
 /// The shell's whole tree ends when its watch is dropped unfinished (the runtime shutting
 /// down): ending only Git Bash's launcher leaves the bash under it holding the pty, and the
-/// runtime's blocking wait never returns, so the process never exits.
-struct EndTree(i64);
+/// runtime's blocking wait never returns, so the process never exits. The shell itself ends
+/// through its pty killer: an interactive sh ignores the plain `kill` (SIGTERM), so a Linux
+/// test that failed before its own `kill()` hung forever (Dec 2026).
+struct EndTree(i64, Box<dyn portable_pty::ChildKiller + Send + Sync>);
 
 impl Drop for EndTree {
     fn drop(&mut self) {
@@ -491,12 +493,13 @@ impl Drop for EndTree {
         if let Some(name) = procs.get(&self.0).map(|proc| proc.name.clone()) {
             crate::proc::terminate_tree(self.0, &name);
         }
+        let _ = self.1.kill();
     }
 }
 
 /// Wait for the shell to end, or end it (and its tree) when asked.
 async fn watch(session: Arc<Session>, child: Box<dyn portable_pty::Child + Send + Sync>, stop: oneshot::Receiver<()>) {
-    let mut guard = EndTree(i64::from(session.pid));
+    let mut guard = EndTree(i64::from(session.pid), child.clone_killer());
     let mut killer = child.clone_killer();
     let mut waiting = tokio::task::spawn_blocking(move || {
         let mut child = child;
