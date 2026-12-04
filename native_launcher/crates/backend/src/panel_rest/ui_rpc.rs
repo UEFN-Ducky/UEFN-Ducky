@@ -359,7 +359,12 @@ pub async fn respond(api: &Api, request_id: &str, payload: &Value, free_text: &s
         if !typed.is_empty() {
             payload = with_free_text(&questions(&slot), &payload, typed);
         }
-        if !answers_all(&slot, &payload) {
+        // Cancel ends the question too: its card is gone, so waiting on would hang the turn.
+        let cancelled = typed.is_empty() && payload.get("cancelled").is_some_and(truthy);
+        if cancelled {
+            payload.insert("ok".into(), false.into());
+            payload.insert("error".into(), "The person cancelled this question and won't answer it.".into());
+        } else if !answers_all(&slot, &payload) {
             return Ok(false);
         }
         // Saved before the caller wakes: a failed save never grants approval.
@@ -488,6 +493,23 @@ mod tests {
         assert!(!answered(json!({"ok": false, "answers": {"a": {"selected": ["x"]}, "b": {}}})));
         assert!(!answered(json!({"ok": true, "answers": {"a": {"selected": ["x"]}}})));
         assert!(!answered(json!({"ok": true, "answers": {}})));
+    }
+
+    #[tokio::test]
+    async fn cancel_ends_the_question_so_its_turn_moves_on() {
+        let dir = std::env::temp_dir().join(format!("ducky-ask-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = crate::api::Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let params = as_object(&json!({"conv_id": "cancel-me", "questions": [{"id": "a", "prompt": "Pick?"}]}));
+        let (rid, _) = submit(&api, "ask_user", &params).await.unwrap();
+        let skipped = json!({"ok": true, "answers": {"a": {"selected": [], "text": "", "skipped": true}}, "skipped_all": true});
+        assert!(!respond(&api, &rid, &skipped, "").await.unwrap(), "skipping is not an answer");
+        let cancelled = json!({"ok": true, "answers": {"a": {"selected": [], "text": "", "skipped": true}}, "skipped_all": true, "cancelled": true});
+        assert!(respond(&api, &rid, &cancelled, "").await.unwrap());
+        let out = wait(&rid, Duration::from_secs(1)).await.unwrap();
+        assert_eq!((out["ok"].clone(), out["cancelled"].clone()), (json!(false), json!(true)));
+        assert!(pending_question(&api, "cancel-me").await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -283,6 +283,14 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
         return Ok(String::new());
     };
     if RUNS.is_running(conv_id) {
+        // A turn waiting on a question takes no queued message until it is answered: a send
+        // while one is open answers it (the window may have lost its card).
+        if let Some(rid) = open_question(api, conv_id).await.filter(|_| !text.trim().is_empty() && attachments.is_empty()) {
+            if crate::panel_rest::ui_rpc::respond(api, &rid, &json!({}), text).await? {
+                api.publish(vec![json!({"type": "ui_rpc_settled", "request_id": rid})]);
+                return Ok("queued".into());
+            }
+        }
         return Ok(queue_person_send(conv_id, text, mode, attachments));
     }
     let saved_model = field(&doc, "model");
@@ -347,6 +355,12 @@ async fn group_attachments(api: &Api, group_id: &str, attachments: &[Value]) -> 
     let fields = super::conversations::settings(api).await?;
     let policy = crate::files::ignore::IgnorePolicy::from_settings(&fields, Vec::new())?;
     crate::files::media::persist_message_attachments(group_id, now(), attachments, &policy).map(|(rows, _failed)| rows)
+}
+
+/// The chat's oldest open question's request id.
+async fn open_question(api: &Api, conv_id: &str) -> Option<String> {
+    let question = crate::panel_rest::ui_rpc::pending_question(api, conv_id).await.ok()??;
+    question["request_id"].as_str().map(str::to_string)
 }
 
 /// Stop this chat's turn and wait a moment for it; false when it is still stopping.
