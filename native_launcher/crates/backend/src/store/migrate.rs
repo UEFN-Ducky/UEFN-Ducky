@@ -31,6 +31,12 @@ pub const BACKUP_FAILED_KEY: &str = "pre_migrate_backup_failed";
 /// store), so a start runs the quick check and the full one only this often.
 const FULL_CHECK_EVERY_S: f64 = 7.0 * 24.0 * 3600.0;
 const FULL_CHECK_KEY: &str = "last_full_integrity";
+/// `{"result", "ts"}` of the last check (this one, the daily sweep, the Database tab).
+const LAST_CHECK_KEY: &str = "last_integrity";
+/// The quick check reads every page too: 17 s on a 4.3 GB store, every start, with each
+/// read of the app waiting behind it (1.2.534's empty sidebar). One that passed this
+/// recently is trusted; a failed one writes no "ok", so the next start checks again.
+const QUICK_CHECK_EVERY_S: f64 = 24.0 * 3600.0;
 /// Meta row: which snapshot replaced a damaged file, and why.
 pub const LAST_RESTORE_KEY: &str = "last_restore";
 
@@ -240,7 +246,14 @@ fn busy(err: &rusqlite::Error) -> bool {
 /// last full one is a week old. "ok" or the failing result.
 fn startup_check(conn: &Connection) -> rusqlite::Result<String> {
     let ask = |pragma: &str| conn.query_row(pragma, [], |row| row.get::<_, String>(0));
+    if recently_checked(conn) {
+        return Ok("ok".into());
+    }
     let quick = ask("PRAGMA quick_check")?;
+    if quick == "ok" {
+        let at = now();
+        let _ = conn.execute("INSERT OR REPLACE INTO meta(key, value, updated) VALUES (?1, ?2, ?3)", (LAST_CHECK_KEY, json!({"result": "ok", "ts": at}).to_string(), at));
+    }
     // A value that is not a number, or no meta table yet: the full check is due.
     let last = conn.query_row("SELECT CAST(value AS REAL) FROM meta WHERE key=?1", [FULL_CHECK_KEY], |row| row.get::<_, f64>(0));
     if quick == "ok" && last.is_ok_and(|at| now() - at < FULL_CHECK_EVERY_S) {
@@ -252,6 +265,15 @@ fn startup_check(conn: &Connection) -> rusqlite::Result<String> {
         let _ = conn.execute("INSERT OR REPLACE INTO meta(key, value, updated) VALUES (?1, ?2, ?3)", (FULL_CHECK_KEY, super::pyjson::float_repr(at), at));
     }
     Ok(full)
+}
+
+/// The last check passed less than [`QUICK_CHECK_EVERY_S`] ago.
+/// ponytail: a page damaged since then shows as SQLITE_CORRUPT on the read that meets it
+/// until the next daily check restores a snapshot.
+fn recently_checked(conn: &Connection) -> bool {
+    let Ok(saved) = conn.query_row("SELECT value FROM meta WHERE key=?1", [LAST_CHECK_KEY], |row| row.get::<_, String>(0)) else { return false };
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap_or_default();
+    saved["result"] == "ok" && saved["ts"].as_f64().is_some_and(|at| (0.0..QUICK_CHECK_EVERY_S).contains(&(now() - at)))
 }
 
 /// Why the file at `path` is damaged, or `None` when its check passes. A file another
@@ -564,6 +586,23 @@ mod tests {
         fs::write(&marker, "{}").unwrap();
         vacuum_if_requested(&dir.0.join("none.db"));
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_start_skips_the_page_scan_for_a_day_after_a_passing_check() {
+        let dir = Dir::new("checked");
+        ensure(&dir.db()).unwrap();
+        let conn = Connection::open(dir.db()).unwrap();
+        assert!(!recently_checked(&conn), "a new file has no check on record");
+        assert_eq!(startup_check(&conn).unwrap(), "ok");
+        assert!(recently_checked(&conn), "a passing start check is recorded");
+        let record = |result: &str, ago: f64| {
+            conn.execute("UPDATE meta SET value=?1 WHERE key=?2", (json!({"result": result, "ts": now() - ago}).to_string(), LAST_CHECK_KEY)).unwrap();
+        };
+        record("ok", QUICK_CHECK_EVERY_S + 60.0);
+        assert!(!recently_checked(&conn), "a day old: check again");
+        record("*** in database main ***", 60.0);
+        assert!(!recently_checked(&conn), "a failed check is never trusted");
     }
 
     #[test]
