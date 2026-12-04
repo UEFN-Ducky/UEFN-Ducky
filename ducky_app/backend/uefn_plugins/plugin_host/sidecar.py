@@ -441,6 +441,13 @@ def main(argv: list[str] | None = None) -> int:
     """``--plugin-host [--only a,b] [--skip c]``. stdout is the contract's: what a plugin
     prints goes to stderr instead."""
     argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        # Before any thread: numpy's first import loads OpenBLAS, which starts threads under
+        # the Windows loader lock. Raced with another thread's DLL load (sqlite3 in the plugin
+        # load), both hung, and the first coding agent turn (its skill search) never answered.
+        import numpy  # noqa: F401
+    except ImportError:
+        pass
     only, skip = _ids(argv, "--only"), _ids(argv, "--skip")
     out = sys.stdout
     sys.stdout = sys.stderr

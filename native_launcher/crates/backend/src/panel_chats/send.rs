@@ -181,6 +181,7 @@ async fn ensure_file_path(api: &Api, conv_id: &str, file_path: &str) -> Result<(
 }
 
 fn error(api: &Api, conv_id: &str, text: &str) {
+    eprintln!("chat {conv_id}: {text}");
     api.publish(vec![json!({"type": "error", "conv_id": conv_id, "text": text})]);
 }
 
@@ -251,6 +252,7 @@ async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras:
 }
 
 /// The chat's run: its turn, then whatever came in meanwhile, until a Stop or nothing waits.
+/// Once the chat is idle, its senders and its team hear the run ended.
 async fn turns(api: Arc<Api>, conv_id: String, mode: String, first: String, extras: TurnExtras, cancel: Cancel) {
     let mut queue = vec![(first, mode, extras)];
     while !queue.is_empty() && !cancel.is_set() {
@@ -261,6 +263,16 @@ async fn turns(api: Arc<Api>, conv_id: String, mode: String, first: String, extr
         }
     }
     STEER.lock().unwrap_or_else(|e| e.into_inner()).end_run(&conv_id);
+    let reason = if cancel.is_set() { "cancelled" } else { "done" };
+    tokio::spawn(async move {
+        RUNS.wait_for_idle(&conv_id, std::time::Duration::from_secs(30)).await;
+        crate::agent::teams::deliver::on_agent_stopped(&api, &conv_id, reason).await;
+    });
+}
+
+/// An agent's or the keeper's start of a chat (`start_chat`): the same run as a person's send.
+pub async fn agent_turns(api: Arc<Api>, conv_id: String, mode: String, first: String, cancel: Cancel) {
+    turns(api, conv_id, mode, first, TurnExtras::default(), cancel).await;
 }
 
 /// `run_message` for a person's send: the run id, "queued" (the chat runs), HELD_FOR_MODEL

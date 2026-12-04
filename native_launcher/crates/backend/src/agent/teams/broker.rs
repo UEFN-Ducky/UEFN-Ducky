@@ -11,10 +11,10 @@
 //! writes to that member or changes that member's part of the plan
 //! ([`Broker::acknowledge_reports`]); [`Broker::redeliver_reports`] queues them again.
 //!
-//! ponytail: waking the receiver (`_kick_delivery`, cooldowns, `on_agent_stopped` notices,
-//! the 30 s report timer and the owner's notice after three redeliveries) is the agent
-//! runner's; it reads [`Broker::pending`], [`Broker::fyi_wait`] and calls
-//! [`Broker::redeliver_reports`].
+//! Every queued mail kicks its receiver ([`super::deliver::kick`]).
+//!
+//! ponytail: the 30 s report timer and the owner's notice after three redeliveries are
+//! not here; [`Broker::redeliver_reports`] is called by nothing yet.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -410,6 +410,9 @@ impl Broker {
         let (path, text) = (self.path.clone(), lines(&events));
         tokio::task::spawn_blocking(move || append(&path, &text)).await.map_err(failed)?.map_err(failed)?;
         events.iter().for_each(|e| state.apply(e));
+        for e in events.iter().filter(|e| e["op"] == "enqueue") {
+            super::deliver::kick(e["e"]["receiver_conv_id"].as_str().unwrap_or_default());
+        }
         Ok(())
     }
 
@@ -581,6 +584,16 @@ impl Broker {
             self.commit(&mut state, again).await?;
         }
         Ok(n)
+    }
+
+    /// `stats`: the mail waiting, the open requests and the reports not acted on.
+    pub async fn stats(&self) -> Value {
+        let state = self.state.lock().await;
+        let queued: serde_json::Map<String, Value> = state.inbox.iter().filter(|(_, q)| !q.is_empty()).map(|(k, q)| (k.clone(), json!(q.len()))).collect();
+        let report = |r: &Report| json!({"response_id": r.envelope.response_id, "from": r.envelope.sender_conv_id, "body": r.envelope.body, "redeliveries": r.redeliveries});
+        let reports: serde_json::Map<String, Value> = state.reports.iter().map(|(lead, rs)| (lead.clone(), rs.iter().map(report).collect())).collect();
+        let threads: Vec<Value> = state.threads.iter().map(Thread::to_json).collect();
+        json!({"unanswered_reports": reports, "held": {}, "stopped": [], "cooldowns": {}, "queued": queued, "open_threads": threads})
     }
 
     /// `_fyi_wait`: seconds an inbox of nothing but FYIs still waits for more (0 = now).

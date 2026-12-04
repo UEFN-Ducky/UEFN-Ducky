@@ -200,15 +200,15 @@ where
     json!({"status": "timeout", "conv_id": conv_id, "error": format!("No reply within {}s", float_repr(timeout_sec))})
 }
 
-/// The chat's own runner, for [`start_message`]: the turn runs here
-/// ([`super::chat::live_turn`]) and a Stop is this run's cancel. Without the backend's app
-/// (a bare test process) there is nothing to run it, and the turn ends at once.
+/// The chat's own runner, for [`start_message`]: the turn and whatever waits for it run
+/// here ([`crate::panel_chats::send::agent_turns`]) and a Stop is this run's cancel. Without
+/// the backend's app (a bare test process) there is nothing to run it, and the turn ends at once.
 pub fn chat_turn(conv_id: &str, mode: &str) -> impl FnOnce(String, Cancel) -> super::run::BoxFuture<'static, ()> + Send + 'static {
     let (conv_id, mode) = (conv_id.to_string(), mode.to_string());
     move |text: String, cancel: Cancel| -> super::run::BoxFuture<'static, ()> {
         Box::pin(async move {
             match crate::bridge::island_host::app() {
-                Some(api) => super::chat::live_turn(std::sync::Arc::clone(api), &conv_id, &mode, &text, cancel).await,
+                Some(api) => crate::panel_chats::send::agent_turns(std::sync::Arc::clone(api), conv_id, mode, text, cancel).await,
                 None => eprintln!("chat {conv_id}: no backend app to run its turn"),
             }
         })
@@ -275,7 +275,7 @@ pub async fn group_member_chat_and_wait(
 
 // ---- a Stop --------------------------------------------------------------------------
 
-fn sender_label(conv_id: &str, title: &str, coding_agent: &str) -> String {
+pub fn sender_label(conv_id: &str, title: &str, coding_agent: &str) -> String {
     let name = if title.trim().is_empty() { format!("chat {conv_id}") } else { format!("{title} (chat {conv_id})") };
     let agent = coding_agent.trim();
     if !agent.is_empty() && coding_agent != "ducky" { format!("{name} [{coding_agent}]") } else { name }
@@ -323,7 +323,7 @@ pub async fn on_agent_cancelled_by_user(api: &crate::api::Api, conv_id: &str) ->
 }
 
 /// `_conv_meta`: the chat's title and coding agent ("" when it is gone).
-async fn chat_meta(api: &crate::api::Api, conv_id: &str) -> (String, String) {
+pub async fn chat_meta(api: &crate::api::Api, conv_id: &str) -> (String, String) {
     let conv = async {
         let repo = api.repos.chats().await.ok()?;
         let who = api.repos.who().await.ok()?;

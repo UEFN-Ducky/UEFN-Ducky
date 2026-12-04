@@ -9,8 +9,7 @@
 //! - `work_blocked`: Hand-off: agent/turn — `automatic_work_blocked` (Stop, cooldowns,
 //!   held chats live in the runner); false until then.
 //! - `last_reply`: ported (`chat_rows.last_reply`, read before the dispatch).
-//! - `wake`: ported, false when it runs; the task text waits as its next turn's message.
-//!   Hand-off: agent/turn — a public start of an idle chat's turn (`run_message`).
+//! - `wake`: ported, false when it runs; an idle chat starts its turn (`start_chat`).
 //! - `inherit_lead`: ported (`note_started_by`).
 //! - `resume`: Hand-off: agent/turn — `resume_by_user` (the runner's Stop set); logged only.
 //! - `name`: ported (`ducky_name`, else title, else the id).
@@ -184,7 +183,9 @@ async fn carry_out(api: &Api, log: &[Value]) {
     for row in log {
         let at = |i: usize| pystr(&row[i]);
         match row[0].as_str().unwrap_or_default() {
-            "wake" => RUNS.queue_pending(&at(1), &at(2)),
+            "wake" => {
+                crate::agent::turn::agents::start_chat(&at(1), &at(2), "");
+            }
             "inherit" => {
                 let (rows, member, lead) = (Kv::open().await, at(1), at(2));
                 let _ = tokio::task::spawn_blocking(move || note_started_by(&rows, &member, &lead)).await;

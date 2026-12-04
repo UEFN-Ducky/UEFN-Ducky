@@ -640,32 +640,6 @@ pub async fn coding_agent_turn(api: &Api, conv_id: &str, run_id: &str, mode: &st
     Ok(true)
 }
 
-/// The chat's run as the switch sends it here: its gateway, its tools, pushes to the windows.
-pub async fn live_turn(api: Arc<Api>, conv_id: &str, mode: &str, text: &str, cancel: Cancel) {
-    let run_id = RUNS.run_id(conv_id).unwrap_or_default();
-    match coding_agent_turn(&api, conv_id, &run_id, mode, text, &TurnExtras::default(), cancel.clone()).await {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(e) => {
-            api.publish(vec![json!({"type": "error", "text": e, "conv_id": conv_id})]);
-            return;
-        }
-    }
-    let opened = McpTools::open(Arc::clone(&api), conv_id, &run_id).await;
-    let (tools, defs): (&dyn Tools, Vec<Value>) = match &opened {
-        Some((tools, defs)) => (tools as &dyn Tools, defs.clone()),
-        None => (&NoTools, Vec::new()),
-    };
-    let sink = |_: &AgentEvent, push: Option<&Value>| {
-        if let Some(push) = push {
-            api.publish(vec![push.clone()]);
-        }
-    };
-    if let Err(e) = run_chat_turn(&api, conv_id, &run_id, mode, text, &GatewayModel, tools, &defs, cancel, &sink).await {
-        api.publish(vec![json!({"type": "error", "text": e, "conv_id": conv_id})]);
-    }
-}
-
 /// The probe: one `start_and_wait` of a Rust turn on the fake provider at `provider_url` and
 /// the scripted tools of `body`; what it pushed, its turn events and the chat's rows.
 pub async fn probe(api: Arc<Api>, body: &Value) -> Value {

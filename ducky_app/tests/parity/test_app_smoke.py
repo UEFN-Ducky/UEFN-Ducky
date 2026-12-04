@@ -78,18 +78,50 @@ def _replies(cid: str) -> list[str]:
     return [str(m.get("text") or m.get("content") or "") for m in rows if m.get("role") == "assistant"]
 
 
-def test_a_claude_code_chat_answers(app_env, rust_store) -> None:
+def _claude_chat(cid: str) -> None:
     from frontend.ui_web.chats import store
 
     store._repo()
-    chats.conv_save("_no_project", {"id": "cc", "title": "cc", "folder_id": "", "created": 1.0, "updated": 2.0,
+    chats.conv_save("_no_project", {"id": cid, "title": cid, "folder_id": "", "created": 1.0, "updated": 2.0,
                                      "sort_order": 1.0, "coding_agent": "claude_code", "model": "claude-opus-5-5",
                                      "provider": ""}, messages=[])
-    status, sent = rust_store.call("send_message", "cc", "hi", "agent", "claude-opus-5-5")
+
+
+def test_a_claude_code_chat_answers(app_env, rust_store) -> None:
+    _claude_chat("cc")
+    # Two lines: long enough for the skill hint's search, whose numpy import deadlocked the
+    # plugin host against its other threads' DLL loads (a one-word "hi" never searched).
+    status, sent = rust_store.call("send_message", "cc", "line one\nline two", "agent", "claude-opus-5-5")
     assert status == 200 and sent.get("ok"), sent
     replies = _wait(lambda: [r for r in _replies("cc") if r.strip()], 90, "the coding agent's reply")
     assert REPLY in replies[-1], replies
     assert not any("No LLM provider" in r for r in replies), replies
+
+
+def test_mail_wakes_an_idle_agent_and_its_sender_hears_back(app_env, rust_store) -> None:
+    # 1.2.534: agent_send queued mail that no Rust code ever delivered; teams never started.
+    _claude_chat("mail-lead")
+    _claude_chat("mail-member")
+    status, sent = rust_store.call("agent_send", "mail-lead", "mail-member", "Build the door", True, "")
+    assert status == 200 and sent["ok"], sent
+    try:
+        replies = _wait(lambda: [r for r in _replies("mail-member") if r.strip()], 90, "the member's turn on its mail")
+    except AssertionError as e:
+        rows = (chats.conv_get("mail-member", with_messages=True) or {}).get("messages") or []
+        running = rust_store.call("list_running_agents")
+        raise AssertionError(f"{e}; running: {running}; mail: {rust_store.call('agent_broker_call', 'stats', [])}; rows: {rows}") from None
+    assert REPLY in replies[-1], replies
+    from frontend.ui_web.chats import saves
+
+    saves.flush_chat_saves("mail-member")
+    rows = (chats.conv_get("mail-member", with_messages=True) or {}).get("messages") or []
+    asked = [str(m.get("text") or m.get("content")) for m in rows if m.get("role") == "user"]
+    assert any("Build the door" in t and "A reply is expected" in t for t in asked), asked
+    # The member ended without ducky_agent_send: the lead is told, as its own next turn.
+    _wait(lambda: [r for r in _replies("mail-lead") if r.strip()], 90, "the lead's turn on the notice")
+    rows = (chats.conv_get("mail-lead", with_messages=True) or {}).get("messages") or []
+    told = [str(m.get("text") or m.get("content")) for m in rows if m.get("role") == "user"]
+    assert any("finished its turn without replying" in t for t in told), told
 
 
 FIRST_SCREEN = ("get_settings", "list_all_conversations", "list_agent_profiles", "list_coding_agents")

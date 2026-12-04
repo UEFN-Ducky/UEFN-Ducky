@@ -143,13 +143,13 @@ def _meaning(
     vec_key: bytes | None = None,
 ) -> list[tuple[int, float]]:
     """Top ``limit`` rows by cosine; ``only`` restricts candidates to these row ids first."""
-    import numpy as np
-
     from backend.search.embedder import get_embedder
 
     emb = get_embedder()
     if emb is None:
         return []
+    import numpy as np
+
     ids, doc_kinds, matrix = _matrix(emb.model_id, account, vec_key)
     if not len(ids) or matrix.shape[1] != emb.dim:
         return []

@@ -1,10 +1,9 @@
 //! Teams: mail between agents ([`broker`]), who leads whom ([`orchestrator`]) and each
 //! member's write lane (the rules are `files::lanes`; the lanes live on the group's roster).
-//!
-//! ponytail: the agent runner still wakes receivers in Python, so `agent_send` and
-//! `agent_broker_call` answer here only once the runner reads [`broker::Broker::pending`].
+//! Queued mail wakes its receiver and a turn's end answers its senders ([`deliver`]).
 
 pub mod broker;
+pub mod deliver;
 pub mod group_turn;
 pub mod groups;
 pub mod hubs;
@@ -122,8 +121,6 @@ fn param<'a>(args: &'a [Value], kwargs: &'a Fields, index: Option<usize>, name: 
 }
 
 /// `agent_broker_call`: the tool server's broker calls.
-/// ponytail: `stats`, `on_agent_stopped` and `on_agent_cancelled_by_user` are the runner's;
-/// they answer an error until it moves here.
 async fn agent_broker_call(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let operation = text(args.get("operation"));
     let positional = args.get("args").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -148,7 +145,13 @@ async fn agent_broker_call(api: Arc<Api>, args: Fields) -> Result<Value, String>
             let plan = |i, name| param(&positional, &kwargs, Some(i), name).cloned().unwrap_or(Value::Null);
             crate::agent::plans::after::acknowledge_plan_changes(&api, &plan(0, "previous"), &plan(1, "plan"), &arg(Some(2), "actor_id")).await.map(|()| Value::Null)
         }
-        other => Err(format!("{other} is not in the Rust broker yet")),
+        "stats" => deliver::stats(&api).await,
+        "on_agent_stopped" => {
+            deliver::on_agent_stopped(&api, &arg(Some(0), "conv_id"), &arg(Some(1), "reason")).await;
+            Ok(Value::Null)
+        }
+        "on_agent_cancelled_by_user" => crate::agent::turn::agents::on_agent_cancelled_by_user(&api, &arg(Some(0), "conv_id")).await.map(|()| Value::Null),
+        other => Err(format!("{other} is not a broker operation")),
     };
     Ok(match value {
         Ok(value) => json!({"ok": true, "value": value}),
