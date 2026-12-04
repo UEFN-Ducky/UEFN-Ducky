@@ -351,7 +351,11 @@ class RustBackend:
     def close(self) -> None:
         if self.proc.stdin is not None:
             self.proc.stdin.close()  # the backend's signal to quit
-        self.proc.wait(timeout=10)
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:  # a slow CI runner still stopping its terminals
+            self.proc.kill()
+            self.proc.wait(timeout=10)
 
 
 def callers(rust_store: Any, repo: str, module: Any) -> tuple[Any, Any]:

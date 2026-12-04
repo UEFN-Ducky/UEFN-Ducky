@@ -14,14 +14,15 @@ _MOVING = ("sqlite_version", "size_bytes", "wal_bytes")
 
 
 def _unstarted(rust_store) -> None:
-    """Rust's first open of the store runs the full check and stamps it in meta, as a
-    Python start does; the Python store under test never started."""
+    """Rust's first open of the store runs the checks and stamps them in meta (the full one,
+    and the quick one a start within a day then skips), as a Python start does; the Python
+    store under test never started."""
     from backend.store import db
 
     rust_store.call("store_table_preview", "meta")  # Rust's first open happens now
     conn = db.connect()
     with db.write_txn(conn):
-        conn.execute("DELETE FROM meta WHERE key=?", (db.FULL_CHECK_KEY,))
+        conn.execute("DELETE FROM meta WHERE key IN (?, 'last_integrity')", (db.FULL_CHECK_KEY,))
 
 
 def _seed_settings() -> None:
