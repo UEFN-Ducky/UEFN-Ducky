@@ -68,7 +68,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -119,6 +119,10 @@ fn methods() -> std::collections::HashMap<&'static str, api::Method> {
     }
     methods
 }
+
+/// The biggest call a window sends: a message's files go inline as base64, a video up to
+/// `VIDEO_MAX_MB_RANGE`'s top (200 MB, 4/3 bigger as base64). axum's own 2 MB refused them.
+pub const PANEL_BODY_MAX: usize = 300 * 1024 * 1024;
 
 fn routes(api: Arc<api::Api>) -> Router {
     let mut routes = Router::new()
@@ -206,7 +210,7 @@ fn routes(api: Arc<api::Api>) -> Router {
     let files = files::serve::routes(Arc::clone(&api))
         .route("/__panel_boot", post(|| async { Json(json!({"ok": true})) }))
         .route("/__panel_open_files", post(open_files));
-    guard::wrap(routes, guard::CALL_LIMIT).merge(waits.with_state(api)).merge(files).merge(mcp)
+    guard::wrap(routes, guard::CALL_LIMIT).merge(waits.with_state(api)).merge(files).merge(mcp).layer(DefaultBodyLimit::max(PANEL_BODY_MAX))
 }
 
 /// `POST /__panel_open_files` (`ducky_instance::HANDOFF_PATH`): a launch's files and
@@ -621,6 +625,20 @@ mod tests {
         let gate = json!({"method": "question_gate", "params": {"conv_id": "chat-rpc-1"}});
         let (_, Json(open)) = tokio::time::timeout(Duration::from_secs(5), panel_rpc(State(Arc::clone(&api)), local(), Bytes::from(gate.to_string()))).await.unwrap();
         assert_eq!(open, json!({"result": {"blocked": false}}));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_call_carrying_a_photo_is_not_refused_for_its_size() {
+        let (api, dir) = api_in("big-body");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/__panel_api/ui_rpc_respond", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes(api)).await });
+        // Over axum's own 2 MB: a phone photo as base64.
+        let body = json!({"args": {"request_id": "none", "payload": {"photo": "A".repeat(3 * 1024 * 1024)}}}).to_string();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let reply = client.post(&url).header("content-type", "application/json").body(body).send().await.unwrap();
+        assert_eq!(reply.status(), reqwest::StatusCode::OK);
         let _ = std::fs::remove_dir_all(dir);
     }
 
