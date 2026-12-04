@@ -89,6 +89,8 @@ def rust_store(tmp_path, monkeypatch):
     monkeypatch.setenv("DUCKY_TESTS_ISOLATED_APPDATA", "1")
     # Neither backend's scheduler loop runs: the tests tick by hand.
     monkeypatch.setenv("DUCKY_WORKFLOW_SCHEDULER", "off")
+    # No agent is woken with a team note: Python's tests send none either.
+    monkeypatch.setenv("DUCKY_TEAM_NOTICES", "off")
     # Neither backend looks for islands in the person's own Documents folder.
     monkeypatch.setenv("UEFN_DUCKY_DOCUMENTS_DIR", str(tmp_path / "Documents"))
     db.reset_for_tests()

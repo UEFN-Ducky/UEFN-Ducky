@@ -63,7 +63,17 @@ _GOLDENS = Path(__file__).resolve().parent / "goldens"
 
 def _golden_file(test_id: str) -> tuple[Path, str]:
     path, _, name = test_id.partition("::")
-    return _GOLDENS / f"{Path(path).stem}.json.gz", name
+    return _GOLDENS / f"{Path(path).stem}.json.gz", name.replace(_version(), _VERSION)
+
+
+# The app's version in a golden: a release bump must not turn every recorded answer stale.
+_VERSION = "<VERSION>"
+
+
+def _version() -> str:
+    from frontend import __version__
+
+    return __version__
 
 
 def _load(path: Path) -> dict:
@@ -129,7 +139,7 @@ def _record(test_id: str, key: str, answer: Answer) -> None:
     text = _MEDIA.sub(_mark_media, json.dumps(list(answer), default=str))
     for form, mark in _paths():
         text = text.replace(form, mark)
-    goldens.setdefault(name, {})[key] = json.loads(text)
+    goldens.setdefault(name, {})[key] = json.loads(text.replace(_version(), _VERSION))
     path.parent.mkdir(exist_ok=True)
     data = (json.dumps(goldens, indent=1, sort_keys=True) + "\n").encode()
     path.write_bytes(gzip.compress(data, mtime=0))  # mtime=0: same answers, same bytes
@@ -155,6 +165,7 @@ def _replay(test_id: str, key: str, missing_ok: bool = False) -> Answer | None:
         text = re.sub(r'(<(?:BASE|REPO)2?>)((?:(?:\\\\)+[^\\"]*)+)', lambda m: m[1] + re.sub(r"(?:\\\\)+", "/", m[2]), text)
     for form, mark in _paths():
         text = text.replace(mark, form)
+    text = text.replace(_VERSION, _version())
     status, reply = json.loads(_MEDIA_MARKED.sub(_unmark_media, text))
     return status, reply
 

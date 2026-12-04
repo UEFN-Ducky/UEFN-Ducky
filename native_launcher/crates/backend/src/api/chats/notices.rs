@@ -127,7 +127,8 @@ async fn plan_title(api: &Api, conv_id: &str) -> String {
 /// `tell_moves`: send each note for these moves into the agents' inboxes. A failed note
 /// never fails the move: the agent sees its team on its next turn anyway.
 pub(super) async fn tell_moves(api: &Api, moves: &[(String, Value)], names: HashMap<String, String>) {
-    if moves.is_empty() {
+    // DUCKY_TEAM_NOTICES=off: tests compare the move alone, no agent woken behind it.
+    if moves.is_empty() || std::env::var("DUCKY_TEAM_NOTICES").is_ok_and(|v| v == "off") {
         return;
     }
     let mut known = Known { names, ..Known::default() };
