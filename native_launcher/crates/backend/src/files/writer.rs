@@ -484,9 +484,9 @@ impl Writer {
         if decision.allow { Ok(decision) } else { Err(WriteError::Denied(decision)) }
     }
 
-    /// "Ask before changes" for a coding agent changing files through Ducky's tools.
-    /// ponytail: the approval card is still the Python backend's; here such a change is
-    /// refused (fail closed) until the card moves.
+    /// "Ask before changes" for a coding agent changing files through Ducky's tools: it waits
+    /// for the person's OK on a card in its chat, before the file lock so nothing else waits
+    /// on the person. Ducky's own agent asks before it calls the tool, so never twice here.
     fn ask_first(request: &Request, full_paths: &[&Path]) -> Result<(), WriteError> {
         let Some(ctx) = request.ctx.as_ref().filter(|ctx| ctx.is_agent() && !ctx.conv_id.is_empty()) else { return Ok(()) };
         if full_paths.iter().all(|p| is_sandbox_path(p, &ctx.conv_id)) {
@@ -494,6 +494,10 @@ impl Writer {
         }
         let agent = if ctx.coding_agent.trim().is_empty() { "ducky".to_string() } else { ctx.coding_agent.trim().to_lowercase() };
         if agent == "ducky" || !ctx.ask_before_changes {
+            return Ok(());
+        }
+        let paths: Vec<String> = full_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        if crate::tools::panel::ask::approve_agent_change(&ctx.conv_id, &request.op, &paths) {
             return Ok(());
         }
         let decision = Decision { allow: false, reason: NOT_APPROVED.into(), policy: "ask_before_changes".into(), ..Decision::allow() };

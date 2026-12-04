@@ -217,6 +217,27 @@ async fn remember_web_permission(conv: &str, out: &Value) {
     let _ = saved.await;
 }
 
+/// `approve_agent_change`: "Ask before changes" for a coding agent (Codex, Claude Code,
+/// Cursor) changing a file through Ducky's tools: the card `ducky_permission_prompt` shows,
+/// for the matching workspace tool. Blocking: call it off the async workers (the writer's
+/// `apply_now`). No app or runtime to show a card in: a no.
+pub fn approve_agent_change(conv: &str, op: &str, paths: &[String]) -> bool {
+    let (Some(api), Ok(handle)) = (app(), tokio::runtime::Handle::try_current()) else { return false };
+    let last = paths.last().cloned().unwrap_or_default();
+    let (tool, input) = match op {
+        "delete" => ("workspace_delete_file", json!({"path": last})),
+        "rename" | "move" if paths.len() > 1 => ("workspace_move_file", json!({"path": paths[0], "destination": last})),
+        _ => ("workspace_write_file", json!({"path": last})),
+    };
+    let kv = handle.block_on(Kv::open());
+    let root = handle.block_on(approval_root(api));
+    let card = |questions: Value, title: &str| match normalize(&questions) {
+        Ok(cleaned) => handle.block_on(ask(api, cleaned, title, conv)),
+        Err(err) => json!({"error": err}),
+    };
+    decide(&kv, tool, &input, conv, &root, &card)["behavior"] == "allow"
+}
+
 fn app() -> Option<&'static std::sync::Arc<Api>> {
     crate::bridge::island_host::app()
 }

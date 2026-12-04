@@ -300,6 +300,27 @@ def test_the_approval_card_allows_only_on_an_allow(rust_store, picked, behavior)
         assert out["updatedInput"] == BASH["input"]
 
 
+@pytest.mark.parametrize("picked,written", [(["once"], True), (["deny"], False)])
+def test_ask_before_changes_shows_a_card_for_a_coding_agents_write(project, rust_store, picked, written) -> None:
+    # 1.2.534 refused every such write outright: the card was left to a Python that no longer ran.
+    from backend.store.repos import kv
+
+    conv = f"c-askw-{picked[0]}"
+    kv.set_doc("workspace_state", f"agent_mode:{conv}", "ask")
+    try:
+        worker, got = _in_thread(rust_store, "workspace_write_file", {"relative_path": "asked.txt", "content": "ok\n"}, conv,
+                                 {"project_root": str(project), "run_id": "run-askw", "coding_agent": "codex"})
+        rid = _asked(rust_store, conv)
+        assert _respond(rust_store, rid, {"ok": True, "answers": {"agent_permission": {"selected": picked}}}) is True
+        worker.join(timeout=20)
+        assert not worker.is_alive(), "the write did not end"
+        assert (project / "asked.txt").is_file() is written, got["reply"]
+        if not written:
+            assert "did not approve" in first_text(got["reply"]), got["reply"]
+    finally:
+        kv.delete_doc("workspace_state", f"agent_mode:{conv}")
+
+
 def test_a_stopped_approval_card_denies(rust_store) -> None:
     worker, got = _in_thread(rust_store, "ducky_permission_prompt", BASH, "c-perm-2")
     _asked(rust_store, "c-perm-2")
