@@ -1322,11 +1322,13 @@ def start_daemon_from_app() -> dict[str, Any]:
             return {"ok": True, "started": False, "starting": True}
         import subprocess
 
-        from frontend.mcp_block import build_uefn_server_block
+        from frontend.mcp_block import build_uefn_server_block, resolve_bridge_args, resolve_bridge_command
         from frontend.settings import PanelSettings
 
-        block = build_uefn_server_block(PanelSettings.load())
-        args = [a for a in block["args"] if a != "--adapter"] + ["--shared-daemon"]
+        settings = PanelSettings.load()
+        # The daemon is the Python bridge, even where agents' configs name Ducky-Backend mcp.
+        block = {**build_uefn_server_block(settings), "command": resolve_bridge_command()}
+        args = [a for a in resolve_bridge_args(settings) if a != "--adapter"] + ["--shared-daemon"]
         # No agent identity, and no PyInstaller boot vars (the child would reuse our extract dir).
         env = {
             k: v

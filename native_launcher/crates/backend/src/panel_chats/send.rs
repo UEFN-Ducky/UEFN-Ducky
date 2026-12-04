@@ -226,6 +226,13 @@ fn fake_provider() -> Option<String> {
 /// One turn on the chat's runner, or on the probe's provider.
 async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras: TurnExtras, cancel: Cancel) {
     let run_id = RUNS.run_id(conv_id).unwrap_or_default();
+    if fake_provider().is_none() {
+        match chat::coding_agent_turn(api, conv_id, &run_id, mode, text, &extras, cancel.clone()).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => return error(api, conv_id, &e),
+        }
+    }
     let sink = |_: &AgentEvent, push: Option<&Value>| api.publish(push.cloned().into_iter().collect());
     let ran = match fake_provider() {
         Some(url) => chat::run_chat_turn_with(api, conv_id, &run_id, mode, text, &chat::HttpModel { url }, &chat::NoTools, &[], cancel, &sink, extras).await,

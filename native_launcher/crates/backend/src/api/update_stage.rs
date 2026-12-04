@@ -416,7 +416,8 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// `prune`: keep app, app.next while it is newer than the running version, its download,
+/// `prune`: keep app, app.next while it is the running version or newer (the window may serve
+/// its files until the next start), its download,
 /// and app.previous while it is older (the rollback); drop everything else under versions\
 /// (`app-<v>` folders of 1.2.529 and older, a swap's leftovers). A folder a Ducky program
 /// still runs from is left for later. Blocking.
@@ -433,7 +434,7 @@ pub fn prune(versions: &Versions, running: &str) -> Vec<String> {
         }
         let keep = if name == NEXT_DIR_NAME {
             let version = folder_version(&path);
-            key(&version) > mine && !versions.is_bad(&version)
+            key(&version) >= mine && !versions.is_bad(&version)
         } else if name == format!("{NEXT_DIR_NAME}{PARTIAL_SUFFIX}") {
             fs::read_to_string(path.join(PARTIAL_FOR)).is_ok_and(|owner| key(owner.trim()) > mine)
         } else if name.starts_with(&format!("{STABLE_DIR_NAME}-")) && !name.ends_with(PARTIAL_SUFFIX) {
@@ -618,6 +619,16 @@ mod tests {
         removed.sort();
         assert_eq!(removed, ["app-1.0.0", "app.next"]);
         assert!(versions.previous().exists() && versions.stable().exists() && versions.root.join("app.next.partial").exists() && versions.root.join("other").exists());
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    #[test]
+    fn prune_keeps_the_running_versions_own_folder() {
+        let versions = temp("prune-running");
+        ready(&versions.stable(), "1.0.0");
+        ready(&versions.next(), "2.0.0"); // the version running now: its window may serve these files
+        assert!(prune(&versions, "2.0.0").is_empty());
+        assert!(versions.next().exists());
         let _ = fs::remove_dir_all(versions.root.parent().unwrap());
     }
 }

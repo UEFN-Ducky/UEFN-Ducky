@@ -411,6 +411,28 @@ pub(crate) fn gateway_stream(pool: &'static sidecar::Pool, request: Value, stop:
     events
 }
 
+/// A coding agent's turn of a chat (the sidecar's `coding_agent_turn` op, Python's
+/// `run_coding_agent_message`): `request` is `{conv_id, run_id, text, model, mode}`. Its pushes
+/// reach the windows as the host's events; `stop` resolving sends the host `cancel`.
+pub(crate) async fn coding_agent_turn(pool: &'static sidecar::Pool, request: Value, stop: impl std::future::Future<Output = ()> + Send) -> Result<(), String> {
+    let host = Arc::clone(&pool.shared);
+    let stream = host.stream("coding_agent_turn", request)?;
+    let (id, mut answer) = (stream.id, stream.answer);
+    tokio::pin!(stop);
+    tokio::select! {
+        biased;
+        _ = &mut stop => {
+            let _ = host.call("cancel", json!({"target": id}), SKILLS_DIRS_LIMIT).await;
+            Ok(())
+        }
+        done = &mut answer => match done {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err("The plugin host stopped during the turn. Restart Ducky and send again.".into()),
+        },
+    }
+}
+
 /// The turn's refusal text when [`gateway_connected`] is `false` (`label` = the gateway's name).
 pub(crate) fn not_connected_text(label: &str, model: &str) -> String {
     format!("{label} isn't connected yet, so {model} can't answer. Connect {label} or pick another model below.")

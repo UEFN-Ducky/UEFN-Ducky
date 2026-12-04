@@ -24,6 +24,8 @@ Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
 - ``gateway_stream``: ``{"provider", "model", "thinking_effort", "conv_id", "system", "messages",
   "tools"}`` -> one step of a chat on the gateway: each ``StreamEvent`` (``dataclasses.asdict``)
   as a line ``{"t": "stream", "stream": id, "event": {...}}``, then the answer ``{"streamed": n}``
+- ``coding_agent_turn``: ``{"conv_id", "run_id", "text", "model", "mode"}`` -> one coding agent
+  turn of a chat (Claude Code, Codex, ...): ``run_coding_agent_message``, its pushes as event lines
 - ``cancel``: ``{"target": id}`` stops that request's stream (its provider's ``cancel_event``)
 
 A handler that returns a generator streams: each item is one ``stream`` line, before its answer.
@@ -296,6 +298,49 @@ def _gateway_stream(req: dict[str, Any]) -> Any:
         loop.close()
 
 
+def _coding_agent_turn(req: dict[str, Any]) -> Any:
+    """One coding agent turn of chat ``conv_id``, as the agent host ran it: the Rust backend
+    saved the person's row, its pushes reach the windows as event lines, Stop is ``cancel``."""
+    from backend.agent.coding_agents.runner import checkpoint_coding_turn, run_coding_agent_message
+    from backend.uefn_plugins.plugin_host import events
+    from frontend.settings import PanelSettings, apply_workspace_env
+    from frontend.ui_web.chats.conversations import load_conversation
+
+    conv_id, run_id = str(req.get("conv_id") or ""), str(req.get("run_id") or "")
+    mode = str(req.get("mode") or "agent")
+
+    def push(event: dict[str, Any]) -> None:
+        events.push_ui_event({"conv_id": conv_id, "run_id": run_id, **event})
+
+    apply_workspace_env(PanelSettings.load().uefn_project_root)
+    conv = load_conversation(conv_id)
+    if conv is None:
+        raise RuntimeError("Conversation not found")
+    try:
+        return run_coding_agent_message(conv, str(req.get("text") or ""), model=str(req.get("model") or ""),
+                                        push=push, run_id=run_id, cancel=req["cancel_event"], mode=mode)
+    except Exception as exc:
+        partial = next((m for m in reversed(conv.messages) if m.get("role") == "assistant" and m.get("run_id") == run_id), {})
+        checkpoint_coding_turn(conv, agent_id=str(getattr(conv, "coding_agent", "") or ""), run_id=run_id,
+                               blocks=partial.get("blocks"), reply=partial.get("text", ""), error=str(exc) or type(exc).__name__,
+                               requested_mode=mode, effective_mode="")
+        raise
+
+
+def _start_tool_server() -> None:
+    """The Python tool server, served on a thread here (as an agent host does): Ducky-Backend's MCP
+    passes every tool it doesn't run itself to it (``mcp/passthrough.rs``). A separate
+    ``bridge --shared-daemon`` process can't: ``launcher.py bridge`` now hands off to Ducky-Backend."""
+    try:
+        from backend.bridge import shared_mcp
+        from frontend.agent_host import tool_server
+
+        os.environ.setdefault(shared_mcp._ENV, "1")
+        print(f"tool server: {tool_server.start()}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - tools Rust runs still work without it
+        print(f"tool server did not start: {exc}", file=sys.stderr)
+
+
 def _reload(_req: dict[str, Any]) -> dict[str, bool]:
     from backend.uefn_plugins.plugin_host.boot import reload_plugins
 
@@ -380,6 +425,7 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "gateway_connected": _gateway_connected,
         "prompt_extras": _prompt_extras,
         "gateway_stream": _gateway_stream,
+        "coding_agent_turn": _coding_agent_turn,
     }
 
 
@@ -411,6 +457,8 @@ def main(argv: list[str] | None = None) -> int:
     from backend.uefn_plugins.plugin_host.boot import ensure_plugins_loaded_async
 
     ensure_plugins_loaded_async()
+    if not only:
+        threading.Thread(target=_start_tool_server, daemon=True, name="plugin-host-tool-server").start()
     host.serve(sys.stdin)
     return 0
 

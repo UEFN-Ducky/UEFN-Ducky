@@ -173,6 +173,20 @@ def _start_launcher() -> int:
     return 0
 
 
+def _wait_for_previous_version() -> None:
+    """``--after-update <pid>``: the version that switched to this one is still closing. Wait
+    for it here, or Ducky-Launcher.exe hands its start to that closing Ducky and none is left."""
+    if "--after-update" not in sys.argv:
+        return
+    i = sys.argv.index("--after-update")
+    try:
+        from frontend.app_versions import wait_for_exit
+
+        wait_for_exit(int(sys.argv[i + 1]))
+    except Exception:
+        pass
+
+
 def main() -> None:
     if len(sys.argv) == 3 and sys.argv[1] in BACKEND_PROBES:
         # The installer's panel gate and the update probe are Ducky-Backend's; installers and
@@ -225,6 +239,7 @@ def main() -> None:
         _check_install()
         _hand_off_to_newest(bridge=True)
         raise SystemExit(run_bridge())
+    _wait_for_previous_version()
     raise SystemExit(_start_launcher())
 
 

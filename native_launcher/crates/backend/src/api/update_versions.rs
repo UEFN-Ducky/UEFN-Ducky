@@ -33,7 +33,7 @@ const CURRENT_FILE: &str = "current.json";
 /// A version started this many times without reaching ready is bad: starts skip it.
 const MAX_UNREADY_STARTS: i64 = 2;
 /// The programs an app folder runs; a running one keeps the folder from being swapped.
-const EXE_NAMES: [&str; 3] = [APP_EXE, "UEFN-Ducky-Bridge.exe", "Ducky-Launcher.exe"];
+const EXE_NAMES: [&str; 4] = [APP_EXE, "UEFN-Ducky-Bridge.exe", "Ducky-Launcher.exe", "Ducky-Backend.exe"];
 
 /// `parse_version`: `major.minor.patch`, nothing else.
 pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {

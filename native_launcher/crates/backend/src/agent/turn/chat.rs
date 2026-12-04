@@ -594,9 +594,63 @@ impl Tools for NoTools {
     }
 }
 
+/// A chat run by a coding agent (Claude Code, Codex, Cursor...): the person's row is saved
+/// here, then the turn runs in the plugin host (`coding_agent_turn`, Python's
+/// `run_coding_agent_message`), whose pushes reach the windows as the host's events.
+/// `Ok(false)`: the chat is Ducky's own, so the caller runs it on its gateway.
+pub async fn coding_agent_turn(api: &Api, conv_id: &str, run_id: &str, mode: &str, text: &str, extras: &TurnExtras, cancel: Cancel) -> Result<bool, String> {
+    let err = |e: crate::store::Error| format!("{e:?}");
+    let chats = api.repos.chats().await.map_err(err)?;
+    let who = api.repos.who().await.map_err(err)?;
+    let conv = chats.conv_get(who.clone(), conv_id.to_string(), None, true).await.map_err(err)?.ok_or_else(|| format!("No chat {conv_id}"))?;
+    let agent = crate::agent::cli::agents::agent_key(&text_of(&conv["coding_agent"])).replace(' ', "_");
+    if agent.is_empty() || agent == "ducky" || agent == "embedded" || agent == "default" {
+        return Ok(false);
+    }
+    let Some(pool) = crate::plugins::pool() else {
+        return Err("The plugin host isn't running, so this chat's coding agent can't start. Restart Ducky and send again.".into());
+    };
+    let turn_text = if extras.resume {
+        let mut history = conv["messages"].as_array().cloned().unwrap_or_default();
+        if clear_last_interrupt(&mut history) {
+            super::chat_tools::save_doc(api, conv.as_object().cloned().unwrap_or_default(), Some(history), false).await?;
+        }
+        "Continue.".to_string()
+    } else {
+        let ts = now();
+        let stored = if extras.attachments.is_empty() {
+            Vec::new()
+        } else {
+            let fields = match api.repos.settings().await {
+                Ok(settings) => settings.load_fields().await.unwrap_or_default(),
+                Err(_) => Map::new(),
+            };
+            let policy = crate::files::ignore::IgnorePolicy::from_settings(&fields, Vec::new())?;
+            crate::files::media::persist_message_attachments(conv_id, ts, &extras.attachments, &policy)?.0
+        };
+        let mut user = json!({"role": "user", "content": text, "text": text, "ts": ts});
+        if !stored.is_empty() {
+            user["attachments"] = json!(stored);
+        }
+        chats.upsert_run_message(who, conv_id.to_string(), String::new(), user, now(), None).await.map_err(err)?;
+        text.to_string()
+    };
+    let body = json!({"conv_id": conv_id, "run_id": run_id, "text": turn_text, "model": text_of(&conv["model"]), "mode": mode});
+    crate::plugins::coding_agent_turn(pool, body, async move { cancel.wait().await }).await?;
+    Ok(true)
+}
+
 /// The chat's run as the switch sends it here: its gateway, its tools, pushes to the windows.
 pub async fn live_turn(api: Arc<Api>, conv_id: &str, mode: &str, text: &str, cancel: Cancel) {
     let run_id = RUNS.run_id(conv_id).unwrap_or_default();
+    match coding_agent_turn(&api, conv_id, &run_id, mode, text, &TurnExtras::default(), cancel.clone()).await {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            api.publish(vec![json!({"type": "error", "text": e, "conv_id": conv_id})]);
+            return;
+        }
+    }
     let opened = McpTools::open(Arc::clone(&api), conv_id, &run_id).await;
     let (tools, defs): (&dyn Tools, Vec<Value>) = match &opened {
         Some((tools, defs)) => (tools as &dyn Tools, defs.clone()),
