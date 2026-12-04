@@ -16,6 +16,11 @@
 //!
 //! `Ducky-Backend --ensure-panel <dist>`: print the folder to serve that UI from: `dist`
 //! when it matches its `panel-dist.zip`, else a copy rebuilt from it (the launcher asks).
+//!
+//! No console on Windows: agent CLIs start `Ducky-Backend mcp` without hiding it, and a
+//! console EXE opens a window for every chat. Its pipes still carry stdin/stdout; the
+//! console programs it starts pass CREATE_NO_WINDOW themselves.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
