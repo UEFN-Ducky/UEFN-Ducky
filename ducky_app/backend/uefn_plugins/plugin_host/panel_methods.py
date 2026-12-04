@@ -166,6 +166,13 @@ def test_uefn_plugin_secret(plugin_id: str, key: str, value: str = "") -> dict[s
     return run_secret_test(str(plugin_id or ""), str(key or ""), str(value or ""))
 
 
+def media_makers(kind: str = "") -> dict[str, Any]:
+    """Settings → Default models: this host's ``{id, label, ready}`` makers of ``kind``."""
+    from backend.uefn_plugins.plugin_host.services import media_makers as rows
+
+    return {"rows": rows(str(kind or ""))}
+
+
 def update_agent_plugin(agent: str) -> dict[str, Any]:
     """The permissions pop-up's Update (Rust ``panel_methods::update_agent_plugin``): the
     Store's newest copy of the plugin that adds ``agent``; a refusal is ``{ok: False, error}``."""
