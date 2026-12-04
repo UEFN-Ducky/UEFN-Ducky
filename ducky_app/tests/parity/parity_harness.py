@@ -187,7 +187,8 @@ _FRESH = re.compile(r"\d{10}(\.\d+)?|\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:?\d\d)?|
                     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 
 
-_TOKEN = re.compile(r"\d{4}-\d\d-\d\d(?:[ T]\d\d:\d\d:\d\d)?|\d{10,19}|[0-9a-f]{10,64}|(?<=127\.0\.0\.1:)\d+")  # clocks, ids, local ports
+# clocks, ids, local ports; hex before digits, or a hash that starts with 10 digits leaves its tail
+_TOKEN = re.compile(r"\d{4}-\d\d-\d\d(?:[ T]\d\d:\d\d:\d\d)?|[0-9a-f]{10,64}|\d{10,19}|(?<=127\.0\.0\.1:)\d+")
 
 
 def _is_fresh(value: Any) -> bool:

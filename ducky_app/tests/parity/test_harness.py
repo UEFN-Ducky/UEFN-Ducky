@@ -47,6 +47,9 @@ def test_a_replayed_answer_takes_only_clocks_and_new_ids_from_the_mirror() -> No
     assert _fresh(golden, live) == {"updated": 1796157615.5, "name": "Kept", "rows": [
         {"id": "custom:cccccccccccc", "name": "A"}, {"id": "custom:dddddddddddd", "name": "B"}]}
     assert _fresh({"n": 3, "flag": True}, {"n": 4, "flag": False}) == {"n": 3, "flag": True}
+    # a slugged URL whose new hash starts with 10+ digits (Mac x64 CI)
+    url = "http://127.0.0.1:4320/project-thumb/One_"
+    assert _fresh(url + "6e9b65efea51c768", url + "1605302659861a37") == url + "1605302659861a37"
 
 
 def test_rust_backend_starts_and_reports_health(rust) -> None:
