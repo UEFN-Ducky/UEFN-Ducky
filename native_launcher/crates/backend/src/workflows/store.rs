@@ -6,9 +6,9 @@
 //!
 //! The doc is stored exactly as Python stores it (`_DOC_FIELDS`, canonical JSON), so a
 //! workflow saved by either backend opens in the other with every node and wire.
-//! ponytail: Local only. An account that keeps a shared space's copy, or a PC whose old
-//! `automations` table is not claimed yet, is refused here ([`SPACES`], [`LEGACY`]): the
-//! spaces provider and the claim stay in the Python backend until they move.
+//! ponytail: Local only. A shared space's copy is not listed here (its Local workflows
+//! are, whatever spaces the account syncs); a space owner lands when the spaces provider
+//! moves. A PC whose old `automations` table is not claimed yet is refused ([`LEGACY`]).
 //! ponytail: `DUCKY_STORE_BACKEND=files` (the old JSON folder) is not read here.
 
 use std::collections::HashSet;
@@ -23,7 +23,7 @@ use super::catalog::{plugins, trigger_types};
 use super::graph::{folder_of, keep_runs, moved_path, normalize_folder, normalize_graph, signature_of, sort_folders, stripped, text, trigger_of};
 use crate::api::settings::failed;
 use crate::api::{uuid4, Api};
-use crate::store::account::{self, LOCAL as SIGNED_OUT, LOCKED};
+use crate::store::account::{self, LOCKED};
 use crate::store::pyjson::{dumps, float, float_repr, sorted, truthy};
 use crate::store::{automations, now, plugin_data, seal, workflows as runtime, Store};
 
@@ -42,7 +42,6 @@ const LOCKED_REASON: &str = "Waiting for your account's data key. Read-only unti
 const STALE: &str = "This workflow was changed somewhere else (an agent or another window) after this copy was opened, so this change was not saved over it.";
 const BAD_ID: &str = "Workflow ids use lowercase letters, digits, '.', '_' and '-'.";
 pub const NOT_FOUND: &str = "workflow not found";
-pub const SPACES: &str = "Shared workflow spaces are still answered by the Python backend.";
 pub const LEGACY: &str = "Older workflows on this PC are still being moved into this account.";
 /// One save at a time (`_SAVE_LOCK`): a read-merge-write never interleaves with another.
 pub(super) static SAVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -52,10 +51,6 @@ pub(super) static SAVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 /// `scopes.valid_doc_key`: `[a-z0-9._-]{1,128}`, no leading dot, never `..`.
 pub fn valid_doc_key(key: &str) -> bool {
     (1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)) && !key.starts_with('.') && !key.contains("..")
-}
-
-fn valid_space_id(space: &str) -> bool {
-    (1..=64).contains(&space.len()) && space.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) && space != PERSONAL && space != SIGNED_OUT
 }
 
 /// `json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)`: the
@@ -123,9 +118,6 @@ pub async fn scope(api: &Api) -> Result<Scope, String> {
         Err(err) if err.0 == LOCKED => Scope { account: account::current(s).await.map_err(failed)?.id, entropy: None },
         Err(err) => return Err(err.0),
     };
-    if scope.account != SIGNED_OUT && runtime::synced_spaces(s, scope.account.clone()).await.map_err(failed)?.iter().any(|space| valid_space_id(space)) {
-        return Err(SPACES.into());
-    }
     if automations::has_legacy(s).await.map_err(failed)? {
         return Err(LEGACY.into());
     }
@@ -897,8 +889,6 @@ mod tests {
         assert!(!valid_doc_key(".hidden"));
         assert!(!valid_doc_key("a..b"));
         assert!(!valid_doc_key(""));
-        assert!(valid_space_id("Team_1"));
-        assert!(!valid_space_id("personal"));
         assert_eq!(safe(" a/b "), "a_b");
         assert_eq!(safe(""), "run");
     }
