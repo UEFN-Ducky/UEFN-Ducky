@@ -686,7 +686,9 @@ mod tests {
     #[tokio::test]
     async fn a_session_bridge_shows_its_url_and_carries_the_output() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let argv: Vec<String> = if cfg!(windows) { ["cmd", "/c", "echo bridge-hello"] } else { ["sh", "-c", "echo bridge-hello"] }.map(String::from).to_vec();
+        // The Unix shell stays up: one that ended at once could close its pty before its line
+        // was read (an arm64 CI runner lost it, Dec 2026).
+        let argv: Vec<String> = if cfg!(windows) { ["cmd", "/c", "echo bridge-hello"] } else { ["sh", "-c", "echo bridge-hello; sleep 30"] }.map(String::from).to_vec();
         let cwd = std::env::temp_dir().to_string_lossy().to_string();
         let session = super::Session::spawn(&argv, "probe", &cwd, "", false, true, &[]).unwrap();
         let bridge = super::bridged(&session, true).await.expect("a loopback port");
