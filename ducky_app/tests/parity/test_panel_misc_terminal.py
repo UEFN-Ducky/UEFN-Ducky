@@ -161,7 +161,8 @@ def test_a_real_shells_bridge_types_echoes_reattaches_and_exits(rust_store) -> N
         attach = _until(first, lambda seen: seen[-1]["type"] == "status")
         assert attach[-1]["alive"] is True and "ws_url" not in attach[-1], attach
         _send(first, {"type": "resize", "cols": 100, "rows": 30})
-        _send(first, {"type": "input", "data": "hello\n"})
+        # Enter as xterm.js types it: the shell runs on a pty (ConPTY), where a line ends at \r.
+        _send(first, {"type": "input", "data": "hello\r"})
         assert "got:hello" in _text(_until(first, lambda seen: "got:hello" in _text(seen)))
 
         # A remounted tab: the newest client gets the whole history; the one before is closed.
@@ -174,14 +175,14 @@ def test_a_real_shells_bridge_types_echoes_reattaches_and_exits(rust_store) -> N
                 parse_ws_frame_ex(first)
 
         _ok(rust_store, "/__rs/terminal_ws/visible", {"session_id": sid, "value": False})
-        _send(second, {"type": "input", "data": "hidden\n"})
+        _send(second, {"type": "input", "data": "hidden\r"})
         hidden = _until(second, lambda seen: seen[-1]["type"] == "status" and "hidden_output_chars" in seen[-1])
         assert _text(hidden) == "", hidden
         _ok(rust_store, "/__rs/terminal_ws/visible", {"session_id": sid, "value": True})
         shown = _until(second, lambda seen: "got:hidden" in _text(seen))
         assert _text(shown).startswith("\x1bc"), shown
 
-        _send(second, {"type": "input", "data": "quit\n"})
+        _send(second, {"type": "input", "data": "quit\r"})
         ended = _until(second, lambda seen: seen[-1]["type"] == "exit")
         assert ended[-1]["code"] == 0, ended
         late = _connect(url)

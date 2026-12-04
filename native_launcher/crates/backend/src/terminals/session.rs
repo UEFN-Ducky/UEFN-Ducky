@@ -1,22 +1,19 @@
 //! One terminal: a shell, its output kept in a capped ring, and the agent command it runs
 //! (`frontend/ui_web/terminal/session.py`).
 //!
-//! The shell is a tokio child; its output is read as it comes by two tasks and kept in the
-//! ring, so a command printing 100 MB holds at most the ring's cap and no caller waits on it.
-//! An agent command is typed wrapped in begin and done markers carrying the run's tag; the
-//! done marker gives its exit code.
-//!
-//! ponytail: pipes, not a pty (`Needs: portable-pty` for ConPTY, resize and the window's
-//! websocket stream): until then these terminal paths stay on Python.
+//! The shell runs on a pty (ConPTY on Windows), as a person's console: a prompt, resize and
+//! Ctrl+C. Its output is read as it comes by a thread and kept in the ring, so a command
+//! printing 100 MB holds at most the ring's cap and no caller waits on it. An agent command
+//! is typed wrapped in begin and done markers carrying the run's tag; the done marker gives
+//! its exit code.
 
 use std::collections::HashSet;
-use std::process::Stdio;
+use std::io::{Read, Write};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Notify};
 
 use super::output::{agent_command_output, Decoder, Ring, DONE, RING_CHARS};
@@ -48,6 +45,24 @@ fn under(procs: &crate::proc::Table, shell_pid: i64) -> HashSet<i64> {
 
 /// An agent's command never waits on a pager or an editor (Oct 22 2026).
 const AGENT_ENV: [(&str, &str); 4] = [("GIT_PAGER", "cat"), ("GH_PAGER", "cat"), ("GIT_EDITOR", "true"), ("GH_PROMPT_DISABLED", "1")];
+/// Git for Windows runs node, python2.7 and a few others through winpty in a terminal named
+/// xterm; on a ConPTY winpty outlives its program, waiting on input (Oct 31 2026: every
+/// `node ...` an agent ran waited out its timeout). Only aliases to winpty go.
+const DROP_WINPTY: &str =
+    "for __d in node ipython php php5 psql python2.7 winget; do [[ ${BASH_ALIASES[$__d]} == winpty\\ * ]] && unalias \"$__d\"; done; unset __d";
+/// A new terminal's size until its tab says its own.
+const COLS: u16 = 120;
+const ROWS: u16 = 30;
+
+/// Enter as the shell's console reads it: a bare carriage return in a Windows PowerShell
+/// ("\r\n" leaves a `>>` continuation prompt), "\r\n" for Git Bash, "\n" on a Unix pty.
+fn enter(shell: &str) -> &'static str {
+    match (cfg!(windows), shell) {
+        (true, "powershell") => "\r",
+        (true, _) => "\r\n",
+        _ => "\n",
+    }
+}
 
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs_f64()).unwrap_or_default()
@@ -84,23 +99,24 @@ pub fn sh_quote(text: &str) -> String {
 /// matches.
 pub fn wrap(shell: &str, command: &str, tag: &str, background: bool) -> String {
     let cmd = command.trim_end_matches(['\r', '\n']);
+    let end = enter(shell);
     if shell == "powershell" {
         let set = AGENT_ENV.iter().map(|(k, v)| format!("$env:{k} = '{v}';")).collect::<Vec<_>>().join(" ");
         if background {
-            return format!("{set} Invoke-Expression {}; Write-Output (\"__DUCKY_{{0}}__\" -f \"BGDONE_{tag}\")\n", ps_literal(cmd));
+            return format!("{set} Invoke-Expression {}; Write-Output (\"__DUCKY_{{0}}__\" -f \"BGDONE_{tag}\"){end}", ps_literal(cmd));
         }
         let run = format!("$__duckyOk = $false; Invoke-Expression ({} + \"`n`$__duckyOk = `$?\")", ps_literal(cmd));
         return format!(
             "Write-Output (\"__DUCKY_{{0}}__\" -f \"BEGIN_{tag}\"); {set} $global:LASTEXITCODE = 0; {run}; \
-             Write-Output (\"__DUCKY_DONE_{tag}__{{0}}__\" -f $(if ($LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($__duckyOk) {{ 0 }} else {{ 1 }}))\n"
+             Write-Output (\"__DUCKY_DONE_{tag}__{{0}}__\" -f $(if ($LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($__duckyOk) {{ 0 }} else {{ 1 }})){end}"
         );
     }
     let env = AGENT_ENV.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
     let run = format!("{env} eval {}", sh_quote(cmd));
     if background {
-        return format!("({run}) &\n");
+        return format!("({run}) &{end}");
     }
-    format!("printf '__DUCKY_%s__\\n' BEGIN_{tag}; {run}; echo __DUCKY_DONE_{tag}__$?__\n")
+    format!("printf '__DUCKY_%s__\\n' BEGIN_{tag}; {run}; echo __DUCKY_DONE_{tag}__$?__{end}")
 }
 
 #[derive(Default)]
@@ -123,7 +139,11 @@ struct State {
     ps_bg_tags: HashSet<String>,
     /// Processes under the shell before its first background command: not that command's.
     bg_before: HashSet<i64>,
+    /// Git Bash's winpty aliases were dropped for agent commands.
+    winpty_dropped: bool,
 }
+
+type Writer = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
 
 pub struct Session {
     pub id: String,
@@ -136,7 +156,12 @@ pub struct Session {
     pub pid: u32,
     state: Mutex<State>,
     changed: Notify,
-    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    /// The pty's input; None once the shell ended. Written from `spawn_blocking`.
+    writer: Writer,
+    /// Keeps writes in the order they were asked for.
+    write_order: tokio::sync::Mutex<()>,
+    /// The pty itself, for resize; dropped once the shell ended (that closes the ConPTY).
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
     /// Its tab's WebSocket (`panel_misc::ws::Bridge`), once the bridge listens.
     ws_url: OnceLock<String>,
@@ -147,16 +172,31 @@ impl Session {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Start `argv` in `cwd`, `env` set over this process's own. The shell ends with the
-    /// backend (`kill_on_drop`).
+    /// Start `argv` on a new pty in `cwd`, `env` set over this process's own. The shell ends
+    /// with the backend (its watch's [`EndTree`]).
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(argv: &[String], shell: &str, cwd: &str, title: &str, agent: bool, hidden: bool, env: &[(String, String)]) -> Result<Arc<Session>, String> {
         let (program, args) = argv.split_first().ok_or("no shell to start")?;
-        let mut command = tokio::process::Command::new(program);
-        command.args(args).envs(env.iter().map(|(k, v)| (k, v))).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: a terminal never opens a window
-        let mut child = command.spawn().map_err(|error| error.to_string())?;
+        let pty = portable_pty::native_pty_system().openpty(PtySize { rows: ROWS, cols: COLS, pixel_width: 0, pixel_height: 0 }).map_err(|error| error.to_string())?;
+        let mut command = CommandBuilder::new(program);
+        command.args(args);
+        command.cwd(cwd);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let has = |name: &str| env.iter().any(|(key, _)| key == name) || std::env::var_os(name).is_some();
+        if !cfg!(windows) && !has("TERM") {
+            command.env("TERM", "xterm-256color"); // a desktop app often has none; the tab is an xterm.js
+        }
+        if cfg!(windows) && shell == "bash" && !has("PROMPT_COMMAND") {
+            // Runs once, before the first prompt, after the profile scripts made the aliases.
+            command.env("PROMPT_COMMAND", format!("{DROP_WINPTY}; unset PROMPT_COMMAND"));
+        }
+        ctrl_c_on_for_children();
+        let child = pty.slave.spawn_command(command).map_err(|error| error.to_string())?;
+        drop(pty.slave); // the shell holds its end: its exit ends the output
+        let reader = pty.master.try_clone_reader().map_err(|error| error.to_string())?;
+        let writer = pty.master.take_writer().map_err(|error| error.to_string())?;
         let title: String = if title.trim().is_empty() { shell.to_string() } else { title.trim().chars().take(80).collect() };
         let (stop, stopped) = oneshot::channel();
         let session = Arc::new(Session {
@@ -167,21 +207,26 @@ impl Session {
             hidden,
             agent,
             owner: String::new(),
-            pid: child.id().unwrap_or_default(),
+            pid: child.process_id().unwrap_or_default(),
             state: Mutex::new(State { alive: true, last_activity: now(), ..State::default() }),
             changed: Notify::new(),
-            stdin: tokio::sync::Mutex::new(child.stdin.take()),
+            writer: Arc::new(Mutex::new(Some(writer))),
+            write_order: tokio::sync::Mutex::new(()),
+            master: Mutex::new(Some(pty.master)),
             stop: Mutex::new(Some(stop)),
             ws_url: OnceLock::new(),
         });
-        if let Some(out) = child.stdout.take() {
-            tokio::spawn(read(Arc::clone(&session), out));
-        }
-        if let Some(err) = child.stderr.take() {
-            tokio::spawn(read(Arc::clone(&session), err));
-        }
+        let reading = Arc::clone(&session);
+        std::thread::Builder::new().name(format!("pty-{}", session.id)).spawn(move || read(reading, reader)).map_err(|error| error.to_string())?;
         tokio::spawn(watch(Arc::clone(&session), child, stopped));
         Ok(session)
+    }
+
+    /// The tab's size: `cols` 20..500, `rows` 5..200.
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        let size = PtySize { cols: cols.clamp(20, 500), rows: rows.clamp(5, 200), pixel_width: 0, pixel_height: 0 };
+        let master = self.master.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        master.as_ref().ok_or("the terminal's shell has ended")?.resize(size).map_err(|error| error.to_string())
     }
 
     /// Output arrived: kept, and a done marker for the current run noted.
@@ -278,10 +323,15 @@ impl Session {
     }
 
     pub async fn write(&self, data: &str) -> Result<(), String> {
-        let mut stdin = self.stdin.lock().await;
-        let pipe = stdin.as_mut().ok_or("the terminal's shell has ended")?;
-        pipe.write_all(data.as_bytes()).await.map_err(|error| error.to_string())?;
-        pipe.flush().await.map_err(|error| error.to_string())?;
+        let _order = self.write_order.lock().await;
+        let (writer, bytes) = (Arc::clone(&self.writer), data.as_bytes().to_vec());
+        tokio::task::spawn_blocking(move || {
+            let mut writer = writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let pty = writer.as_mut().ok_or_else(|| "the terminal's shell has ended".to_string())?;
+            pty.write_all(&bytes).and_then(|()| pty.flush()).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())??;
         let mut state = self.state();
         state.last_activity = now();
         if data.contains('\x03') {
@@ -344,7 +394,9 @@ impl Session {
             if background && self.shell == "powershell" {
                 state.ps_bg_tags.insert(tag.clone());
             }
-            wrap(&self.shell, command, &tag, background)
+            // eval reads the command after this, so the aliases are gone for it already.
+            let first = cfg!(windows) && self.shell == "bash" && !std::mem::replace(&mut state.winpty_dropped, true);
+            format!("{}{}", if first { format!("{DROP_WINPTY}; ") } else { String::new() }, wrap(&self.shell, command, &tag, background))
         };
         // A window the command opens while the agent waits on it never takes the person's focus.
         let _focus = (!background).then(super::focus_guard::NoFocusSteal::hold);
@@ -386,15 +438,39 @@ impl Session {
     }
 }
 
-/// Read one of the shell's pipes into the ring until it closes. Each read is 64 KB at most,
-/// so a fast writer is held back by the pipe itself, never by memory.
-async fn read(session: Arc<Session>, mut pipe: impl AsyncRead + Unpin) {
-    let (mut decoder, mut buffer) = (Decoder::default(), vec![0u8; 64 * 1024]);
+/// Windows: a child starts with Ctrl+C on. Ducky's launchers start it with
+/// CREATE_NEW_PROCESS_GROUP, which makes a process ignore Ctrl+C, and every shell inherited
+/// that: Ctrl+C never stopped anything in a terminal (Oct 22 2026). The backend has no console
+/// of its own, so it never gets a Ctrl+C itself.
+fn ctrl_c_on_for_children() {
+    #[cfg(windows)]
+    // SAFETY: a null handler with FALSE only clears this process's ignore-Ctrl+C flag.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+    }
+}
+
+/// Read the pty into the ring until it closes (on its own thread: the read blocks). Each read
+/// is 64 KB at most, so a fast writer is held back by the pty itself, never by memory.
+///
+/// A ConPTY opened to inherit the cursor first asks where it is (`ESC[6n`) and prints
+/// nothing until answered: an agent's terminal has no tab to answer, so the first ask is
+/// answered here and kept out of the output (a tab that answered too would type junk).
+fn read(session: Arc<Session>, mut pipe: Box<dyn Read + Send>) {
+    const CURSOR_QUERY: &str = "\x1b[6n";
+    let (mut decoder, mut buffer, mut answered) = (Decoder::default(), vec![0u8; 64 * 1024], false);
     loop {
-        match pipe.read(&mut buffer).await {
+        match pipe.read(&mut buffer) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let text = decoder.push(&buffer[..n]);
+                let mut text = decoder.push(&buffer[..n]);
+                if !answered && text.contains(CURSOR_QUERY) {
+                    answered = true;
+                    text = text.replacen(CURSOR_QUERY, "", 1);
+                    if let Some(writer) = session.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
+                        let _ = writer.write_all(b"\x1b[1;1R").and_then(|()| writer.flush());
+                    }
+                }
                 session.keep(&text);
             }
         }
@@ -402,8 +478,8 @@ async fn read(session: Arc<Session>, mut pipe: impl AsyncRead + Unpin) {
 }
 
 /// The shell's whole tree ends when its watch is dropped unfinished (the runtime shutting
-/// down). `kill_on_drop` alone ends only Git Bash's launcher: the bash under it keeps the
-/// pipes open, the runtime's blocking pipe reads never return and the process never exits.
+/// down): ending only Git Bash's launcher leaves the bash under it holding the pty, and the
+/// runtime's blocking wait never returns, so the process never exits.
 struct EndTree(i64);
 
 impl Drop for EndTree {
@@ -419,19 +495,17 @@ impl Drop for EndTree {
 }
 
 /// Wait for the shell to end, or end it (and its tree) when asked.
-async fn watch(session: Arc<Session>, child: Child, stop: oneshot::Receiver<()>) {
-    // Declared before the guard, so it drops after it: the launcher is still there to find
-    // the tree by.
-    let mut child = child;
+async fn watch(session: Arc<Session>, child: Box<dyn portable_pty::Child + Send + Sync>, stop: oneshot::Receiver<()>) {
     let mut guard = EndTree(i64::from(session.pid));
-    let ended = tokio::select! {
-        ended = child.wait() => Some(ended),
-        _ = stop => None,
-    };
-    guard.0 = 0; // it ended, or the stop below ends its tree
-    let code = match ended {
-        Some(ended) => ended.ok().and_then(|status| status.code()),
-        None => {
+    let mut killer = child.clone_killer();
+    let mut waiting = tokio::task::spawn_blocking(move || {
+        let mut child = child;
+        // Windows exit codes can be negative (an NTSTATUS).
+        child.wait().ok().map(|status| i64::from(status.exit_code() as i32))
+    });
+    let code = tokio::select! {
+        code = &mut waiting => code.ok().flatten(),
+        _ = stop => {
             let pid = i64::from(session.pid);
             // The shell's children first: a test run it started must not outlive it.
             let _ = tokio::task::spawn_blocking(move || {
@@ -441,16 +515,20 @@ async fn watch(session: Arc<Session>, child: Child, stop: oneshot::Receiver<()>)
                 }
             })
             .await;
-            let _ = child.start_kill();
-            child.wait().await.ok().and_then(|status| status.code())
+            let _ = killer.kill();
+            waiting.await.ok().flatten()
         }
     };
-    *session.stdin.lock().await = None;
+    guard.0 = 0;
+    *session.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    // Closing the pty ends the reader (a ConPTY gives no end of output until it is closed).
+    let master = session.master.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    let _ = tokio::task::spawn_blocking(move || drop(master)).await;
     {
         let mut state = session.state();
         state.alive = false;
         state.busy = false;
-        state.exit_code = code.map(i64::from);
+        state.exit_code = code;
     }
     session.changed.notify_waiters();
 }
@@ -464,12 +542,13 @@ mod tests {
         let line = wrap("bash", "echo 'hi' # note", "ab12cd34", false);
         assert_eq!(
             line,
-            "printf '__DUCKY_%s__\\n' BEGIN_ab12cd34; GIT_PAGER=cat GH_PAGER=cat GIT_EDITOR=true GH_PROMPT_DISABLED=1 eval 'echo '\"'\"'hi'\"'\"' # note'; echo __DUCKY_DONE_ab12cd34__$?__\n"
+            format!("printf '__DUCKY_%s__\\n' BEGIN_ab12cd34; GIT_PAGER=cat GH_PAGER=cat GIT_EDITOR=true GH_PROMPT_DISABLED=1 eval 'echo '\"'\"'hi'\"'\"' # note'; echo __DUCKY_DONE_ab12cd34__$?__{}", enter("bash"))
         );
         assert!(!DONE.is_match(&line));
         let ps = wrap("powershell", "Write-Host ‘x’", "ab", false);
         assert!(ps.contains("'Write-Host ‘‘x’’'") && ps.contains("-f \"BEGIN_ab\"") && !ps.contains("__DUCKY_BEGIN_ab__"));
-        assert_eq!(wrap("bash", "sleep 5", "t", true), "(GIT_PAGER=cat GH_PAGER=cat GIT_EDITOR=true GH_PROMPT_DISABLED=1 eval 'sleep 5') &\n");
+        assert_eq!(wrap("bash", "sleep 5", "t", true), format!("(GIT_PAGER=cat GH_PAGER=cat GIT_EDITOR=true GH_PROMPT_DISABLED=1 eval 'sleep 5') &{}", enter("bash")));
+        assert!(ps.ends_with(enter("powershell")));
         assert_eq!(sh_quote("plain-word_1.txt"), "plain-word_1.txt");
     }
 
@@ -533,6 +612,41 @@ mod tests {
         }
         assert!(!session.is_alive());
         assert_eq!(session.write("x\n").await, Err("the terminal's shell has ended".into()));
+    }
+
+    #[tokio::test]
+    async fn the_shell_is_interactive_on_a_pty_that_takes_the_tabs_size() {
+        // 1.2.534 ran shells on pipes: no prompt, no resize, Ctrl+C did nothing.
+        let (argv, label) = shell();
+        let session = Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap();
+        session.resize(100, 40).unwrap();
+        let (ask, want) = if label == "powershell" { ("$Host.UI.RawUI.WindowSize.Width", "100") } else { ("stty size", "40 100") };
+        let ran = session.run_command(ask, false, 60.0).await;
+        assert_eq!(ran["output_tail"], want, "{ran}");
+        let prompt = if label == "powershell" { "PS " } else { "$ " };
+        for _ in 0..100 {
+            if session.tail(4000).contains(prompt) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(session.tail(4000).contains(prompt), "no prompt: {:?}", session.tail(4000));
+        session.kill();
+    }
+
+    #[tokio::test]
+    async fn git_bash_runs_an_agent_command_on_its_pty() {
+        // The default agent shell on Windows: a login bash under ConPTY, Enter as "\r\n".
+        if !cfg!(windows) || super::super::shells::git_bash().is_none() {
+            return;
+        }
+        let argv = super::super::shells::resolve_shell("bash", true).unwrap();
+        let session = Session::spawn(&argv, "bash", ".", "", true, true, &[]).unwrap();
+        let ran = session.run_command("echo one && stty size", false, 60.0).await;
+        assert_eq!((ran["exit_code"].clone(), ran["output_tail"].clone()), (json!(0), json!("one\n30 120")), "{ran}");
+        let failed = session.run_command("false", false, 60.0).await;
+        assert_eq!(failed["exit_code"], 1, "{failed}");
+        session.kill();
     }
 
     #[tokio::test]

@@ -68,9 +68,11 @@ ab_glyph = "0.2"
 lopdf = "0.36"
 # The system save box of a skill-pack export (port_more/calls.rs).
 dialogs = { path = "../dialogs" }
+# Terminals run their shell on a ConPTY (Windows) or a pty: prompts, resize, Ctrl+C (terminals/session.rs).
+portable-pty = "0.9"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Shell"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Shell"] }
 
 # The sealing master key, where Python's `keyring` keeps it (store/seal.rs): the Keychain
 # on macOS, Secret Service over D-Bus (pure Rust, no libdbus) on Linux.

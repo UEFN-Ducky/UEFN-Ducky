@@ -91,10 +91,7 @@ pub fn available_shells() -> Vec<String> {
     std::iter::once("bash".to_string()).chain(["zsh", "fish", "powershell"].into_iter().filter(|s| posix_exe(s).is_some()).map(str::to_string)).collect()
 }
 
-/// The argv a terminal starts. `agent`: start it light.
-///
-/// ponytail: the shell reads its commands from a pipe until a pty lands (`Needs:
-/// portable-pty`), so bash starts without `--login -i` and PowerShell reads `-Command -`.
+/// The argv a terminal starts on its pty. `agent`: start it light.
 pub fn resolve_shell(shell: &str, agent: bool) -> Result<Vec<String>, String> {
     let text = |path: PathBuf| path.to_string_lossy().into_owned();
     let label = shell_label(shell);
@@ -108,11 +105,11 @@ pub fn resolve_shell(shell: &str, agent: bool) -> Result<Vec<String>, String> {
             })
         };
         let exe = exe.ok_or_else(|| if posix() { "pwsh not found on PATH".to_string() } else { "PowerShell not found on PATH".to_string() })?;
-        let mut argv = vec![text(exe), "-NoLogo".into()];
+        // -NoExit keeps the interactive shell alive under ConPTY.
+        let mut argv = vec![text(exe), "-NoLogo".into(), "-NoExit".into()];
         if agent {
-            argv.extend(PS_AGENT_ARGS[..1].iter().map(|s| s.to_string()));
+            argv.extend(PS_AGENT_ARGS.iter().map(|s| s.to_string()));
         }
-        argv.extend(["-Command".into(), "-".into()]);
         return Ok(argv);
     }
     if posix() {
@@ -126,7 +123,9 @@ pub fn resolve_shell(shell: &str, agent: bool) -> Result<Vec<String>, String> {
         return Ok(std::iter::once(text(exe)).chain(light.iter().map(|s| s.to_string())).collect());
     }
     let exe = git_bash().ok_or("Git Bash not found. Install Git for Windows or add bash.exe to PATH.")?;
-    let light: &[&str] = if agent { &["--noprofile", "--norc"] } else { &[] };
+    // A login shell: plain -i can exit at once under some ConPTY attach sequences. An agent's
+    // skips the profiles: Git's bash.exe wrapper sets PATH (usr/bin, mingw64) itself.
+    let light: &[&str] = if agent { &["--login", "--noprofile", "--norc"] } else { &["--login"] };
     Ok(std::iter::once(text(exe)).chain(light.iter().map(|s| s.to_string())).collect())
 }
 

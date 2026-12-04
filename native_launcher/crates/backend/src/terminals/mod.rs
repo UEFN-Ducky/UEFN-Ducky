@@ -99,12 +99,14 @@ pub async fn set_visible_terminals(_api: Arc<Api>, args: Fields) -> Result<Value
     Ok(json!(true))
 }
 
-/// ponytail: no pty to resize yet (`Needs: portable-pty`); the answer is Python's.
-/// Python's sessions run on a ConPTY (pywinpty) and resize it; these run on pipes, so the
-/// bridge's `resize` frame is read and dropped too.
+/// The tab's size for its shell's pty (its bridge's `resize` frame does the same).
 pub async fn terminal_resize(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let size = |name: &str, default: f64| number(&args, name, default).clamp(1.0, 1000.0) as u16;
     Ok(match MANAGER.get(text(&args, "session_id").trim()) {
-        Some(_) => json!({"ok": true}),
+        Some(session) => match session.resize(size("cols", 120.0), size("rows", 30.0)) {
+            Ok(()) => json!({"ok": true}),
+            Err(error) => json!({"ok": false, "error": error}),
+        },
         None => json!({"ok": false, "error": "session not found"}),
     })
 }

@@ -5,8 +5,6 @@
 //!
 //! ponytail: the framing copies `verse_editor::lsp`'s private `frame`/`send`; one shared
 //! module when a third WebSocket appears.
-//! ponytail: `resize` is read and ignored: `terminals::session` runs the shell on pipes, not
-//! a ConPTY.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -279,6 +277,11 @@ async fn client_loop(socket: tokio::net::TcpStream, shared: Arc<Shared>) {
                 shared.send(&[json!({"type": "status", "alive": false, "exit_code": status.get("exit_code")})]).await;
             } else {
                 let _ = shared.session.write(text).await;
+            }
+        } else if message["type"] == "resize" {
+            let size = |name: &str| message[name].as_u64().unwrap_or(0).min(1000) as u16;
+            if size("cols") > 0 && size("rows") > 0 {
+                let _ = shared.session.resize(size("cols"), size("rows"));
             }
         }
     }
