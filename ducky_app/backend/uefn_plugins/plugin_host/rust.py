@@ -34,10 +34,11 @@ def call(name: str, args: Any = None, *, at: str | None = None, timeout: float |
         with _OPENER.open(req, timeout=timeout) as resp:
             reply = json.loads(resp.read() or b"{}")
     except urllib.error.HTTPError as exc:
-        try:
-            reply = json.loads(exc.read() or b"{}")
-        except ValueError:
-            reply = {"ok": False, "error": f"HTTP {exc.code}"}
+        with exc:  # it holds the connection open until closed
+            try:
+                reply = json.loads(exc.read() or b"{}")
+            except ValueError:
+                reply = {"ok": False, "error": f"HTTP {exc.code}"}
     if not reply.get("ok"):
         raise RuntimeError(str(reply.get("error") or f"{name} failed"))
     return reply.get("result")

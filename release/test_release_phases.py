@@ -91,6 +91,16 @@ def test_cargo_test_runs_after_vitest_and_pytest(pa, tmp_path, monkeypatch) -> N
     cargo = next(i for i, c in enumerate(calls) if c[:2] == ["cargo", "test"])
     assert vitest < pytest_run < cargo
     assert calls[cargo] == ["cargo", "test", "--manifest-path", str(manifest)]
+    # Any Rust warning fails the release, before the tests run.
+    assert calls[cargo - 1] == ["cargo", "clippy", "--manifest-path", str(manifest), "--workspace", "--all-targets", "--", "-D", "warnings"]
+
+
+def test_a_clippy_warning_fails_the_test_phase(pa, tmp_path, monkeypatch) -> None:
+    _manifest(pa, tmp_path, monkeypatch)
+    _record_runs(pa, monkeypatch)
+    monkeypatch.setattr(pa.subprocess, "run", lambda cmd, **_kw: _Done(1 if cmd[1:2] == ["clippy"] else 0))
+    with pytest.raises(SystemExit, match="cargo clippy found warnings"):
+        pa.run_regression_tests()
 
 
 def test_a_cargo_failure_fails_the_test_phase(pa, tmp_path, monkeypatch) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -783,12 +784,31 @@ def shared_panel_api() -> PanelApi:
         return _shared_api
 
 
+@functools.cache
+def _rust_method_names() -> frozenset[str]:
+    from frontend.ui_web import rust_forward
+
+    try:
+        return rust_forward.method_names(rust_forward.routes_folder())
+    except OSError:
+        return frozenset()
+
+
 class PanelApi(
     PanelApiWindowMixin,
     PanelApiStoreMixin,
     PanelApiChatsMixin,
     PanelApiSettingsMixin,
 ):
+    def __getattr__(self, name: str) -> Any:
+        """A panel method Ducky-Backend serves now (it left Python): a plugin in the plugin
+        host still calls it here (``PanelApi().remote_status()``), so Ducky-Backend answers."""
+        from backend.uefn_plugins.plugin_host import rust
+
+        if not name.startswith("_") and rust.origin() and name in _rust_method_names():
+            return lambda *args: rust.call(name, list(args))
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
     def __init__(self) -> None:
         self._window: Any = None
         self._hide_callback: Any = None

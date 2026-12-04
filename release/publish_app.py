@@ -1396,6 +1396,13 @@ def run_cargo_tests(manifest: Path | None = None) -> None:
     if not cargo:
         print("WARNING: cargo not found, so the native launcher's Rust tests did not run.")
         return
+    print("=== cargo clippy (no warnings) ===")
+    lint = subprocess.run(
+        [cargo, "clippy", "--manifest-path", str(manifest), "--workspace", "--all-targets", "--", "-D", "warnings"],
+        cwd=str(ROOT),
+    )
+    if lint.returncode != 0:
+        raise SystemExit(f"cargo clippy found warnings (exit {lint.returncode}): fix them, a release ships none")
     print("=== cargo test (native launcher) ===")
     proc = subprocess.run([cargo, "test", "--manifest-path", str(manifest)], cwd=str(ROOT))
     if proc.returncode != 0:

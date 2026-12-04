@@ -47,6 +47,7 @@ def backend():
     yield got
     rust_forward.use("", frozenset())
     server.shutdown()
+    server.server_close()
 
 
 def test_the_window_s_methods_reach_ducky_backend_and_the_rest_stay_on_python(backend):
@@ -63,6 +64,23 @@ def test_the_window_s_methods_reach_ducky_backend_and_the_rest_stay_on_python(ba
     assert getattr(api.get_key_status, "__self__", None) is api
     with pytest.raises(RuntimeError, match="method not allowed"):
         api.refuse_me()
+
+
+def test_a_plugin_s_call_to_a_method_that_moved_to_rust_reaches_ducky_backend(backend, monkeypatch):
+    # The plugin host: no window, Ducky-Backend named by DUCKY_BACKEND_ORIGIN, a fresh PanelApi per call.
+    from backend.uefn_plugins.plugin_host import rust
+    from frontend.ui_web.panel_api import PanelApi
+
+    origin = rust_forward._origin
+    rust_forward.use("", frozenset())
+    api = object.__new__(PanelApi)
+    with pytest.raises(AttributeError, match="remote_status"):
+        api.remote_status()  # no backend named: still Python's own error
+    monkeypatch.setenv(rust.ORIGIN_ENV, origin)
+    assert api.remote_status() == [{"id": "f1", "args": []}]
+    assert backend == [("remote_status", {"args": []})]
+    with pytest.raises(AttributeError, match="no_such_method"):
+        api.no_such_method()
 
 
 def test_phone_and_http_calls_forward_arguments_by_name(backend):
@@ -153,6 +171,7 @@ def test_backend_events_reach_the_page_in_order_and_a_dropped_poll_reconnects():
         stop.set()
         relay.join(5)
         server.shutdown()
+        server.server_close()
     assert not relay.is_alive()
     assert got == events
 
