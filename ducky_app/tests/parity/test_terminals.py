@@ -121,6 +121,37 @@ def test_a_workflows_typed_command_needs_no_card_and_nothing_else_does(rust_stor
     assert _probe(rust_store, "auto_approved", made_up="not-a-grant", command="npm test", chat="") is False
 
 
+def test_always_allow_on_a_card_is_kept_for_the_chat(rust_store, tmp_path) -> None:
+    """1.2.534 ran the command and forgot the answer: the next run asked again."""
+    from backend.tools.panel import permission_prompt, terminal_approval
+
+    def call(method: str, *args: Any) -> Any:
+        status, reply = plain(rust_store.call(method, *args))
+        assert status == 200 and reply["ok"] is True, f"{method}{args}: {reply}"
+        return reply["result"]
+
+    sids: list[str] = []
+
+    def answer(conv: str, command: str, scope: str) -> str:
+        # One terminal per card: an approved command runs and keeps its terminal busy.
+        sids.append(call("terminal_spawn", _SHELL, str(tmp_path), "Always")["session_id"])
+        card = call("terminal_request_command", sids[-1], command, "test", conv)
+        assert card.get("request_id"), card
+        return call("terminal_approve_command", card["request_id"], scope, "")["saved"]
+
+    try:
+        assert answer("chat-always", "git status", "always") == "always"
+        assert answer("chat-all", "git log --oneline", "all") == "all"
+        assert answer("chat-push", "git push", "always") == "once"  # never remembered: a push asks every time
+        assert terminal_approval.allows("chat-always", "git status") is True
+        assert _probe(rust_store, "auto_approved", made_up="", command="git status", chat="chat-always") is True
+        assert _probe(rust_store, "auto_approved", made_up="", command="git diff", chat="chat-always") is False
+        assert permission_prompt.allows_everything("chat-all") is True
+    finally:
+        for sid in sids:
+            call("terminal_kill", sid)
+
+
 _IGNORE = ("session_id", "tab_id", "ws_url", "request_id", "cwd", "created_at")
 
 

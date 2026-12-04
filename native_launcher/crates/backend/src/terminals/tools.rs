@@ -17,7 +17,7 @@ use super::output::plain_terminal_text;
 use crate::api::Api;
 use crate::store::pyjson::{pystr, truthy};
 use crate::tools::core::{arg_bool, arg_int, arg_str, text, tool_json};
-use crate::tools::panel::permission::{allows_everything, Kv};
+use crate::tools::panel::permission::{allows_everything, rules, Kv};
 use crate::tools::Run;
 
 /// Pipes that hold every line back until the command ends.
@@ -98,11 +98,21 @@ pub async fn chat_allows_everything(conv: &str) -> bool {
     tokio::task::spawn_blocking(move || allows_everything(&kv, &conv)).await.unwrap_or(false)
 }
 
+/// The chat said "Always allow" for this command (`terminal_approval.allows`).
+pub async fn chat_always_allows(conv: &str, command: &str) -> bool {
+    let rule = super::approval::rule_for(command);
+    if conv.is_empty() || rule.is_empty() {
+        return false;
+    }
+    let (kv, conv) = (Kv::open().await, conv.to_string());
+    tokio::task::spawn_blocking(move || rules(&kv, &conv).contains(&rule)).await.unwrap_or(false)
+}
+
 /// `auto` in `ducky_terminal_run`: the run needs no card. An unknown or finished grant
 /// approves nothing.
 pub async fn auto_approved(who: &Value, chat: &str, command: &str) -> bool {
     use crate::workflows::grants;
-    if grants::typed_command_approved(who, command) || chat_allows_everything(chat).await {
+    if grants::typed_command_approved(who, command) || chat_allows_everything(chat).await || chat_always_allows(chat, command).await {
         return true;
     }
     grants::in_workflow(who) && chat_allows_everything(&grants::run_chat(who)).await

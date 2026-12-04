@@ -27,6 +27,26 @@ const AGENT_STALE_CLOSE_S: f64 = 600.0;
 const AGENT_IDLE_CLOSE_S: f64 = 60.0;
 const REAP_EVERY: Duration = Duration::from_secs(5);
 
+/// `terminal_approval.remember`: the card's answer kept on the chat; what was saved.
+async fn remember_choice(conv: &str, command: &str, scope: &str) -> &'static str {
+    use crate::tools::panel::permission::{remember, set_allow_everything, Kv};
+    let rule = approval::rule_for(command);
+    if conv.is_empty() || !(scope == "all" || (scope == "always" && !rule.is_empty())) {
+        return "once";
+    }
+    let (kv, conv, all) = (Kv::open().await, conv.to_string(), scope == "all");
+    let saved = tokio::task::spawn_blocking(move || {
+        if all {
+            set_allow_everything(&kv, &conv, true);
+            "all"
+        } else {
+            remember(&kv, &conv, &rule);
+            "always"
+        }
+    });
+    saved.await.unwrap_or("once")
+}
+
 /// An approve or a reject: (approved, why not).
 type Decision = Option<(bool, String)>;
 
@@ -395,13 +415,12 @@ impl Manager {
         rows.iter().map(|p| p.card(&p.source)).collect()
     }
 
-    /// scope: once, always or all.
-    /// ponytail: "always" and "all" are saved by Python's permission_prompt (the chat's rules);
-    /// here the command runs and `saved` says once, so these paths stay on Python until the
-    /// chat rules have a Rust home.
-    pub async fn approve(&'static self, api: &Arc<Api>, request_id: &str, _scope: &str) -> Value {
+    /// scope: once, always (this command, in its chat) or all (everything, in its chat).
+    /// ponytail: saved on the command's own chat; a lead's card answering for a member saves
+    /// on the member (Python saved it on the lead).
+    pub async fn approve(&'static self, api: &Arc<Api>, request_id: &str, scope: &str) -> Value {
         let Some(pending) = self.take(api, request_id) else { return json!({"ok": false, "error": "request not found or already decided"}) };
-        let saved = "once";
+        let saved = remember_choice(&pending.conv_id, &pending.command, scope).await;
         let Some(session) = self.get(&pending.session_id) else {
             pending.decided.send_replace(Some((false, "session not found".into())));
             return json!({"ok": false, "error": "session not found"});
@@ -443,8 +462,8 @@ impl Manager {
     }
 
     /// An agent's command: the commit guard, the card (or auto-approve), then the run.
-    /// ponytail: no early return when the person writes (the steer inbox is Python's) and no
-    /// "Always allow" lookup; the commit guard knows no file's writer until the change
+    /// ponytail: no early return when the person writes (the steer inbox is Python's); the
+    /// "Always allow" lookup is the caller's `auto_approve` (`tools::auto_approved`); the commit guard knows no file's writer until the change
     /// journal's index is read here, so it refuses nothing yet and only warns.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_agent_command(
