@@ -465,20 +465,36 @@ fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
         let host = header(&buf[..end], "host").unwrap_or_default().trim().to_lowercase();
         signed_in = !head.local && auth.cookie_ok(header(&buf[..end], "cookie"), &host);
     }
-    route(client, routes, &head, &marked(&buf, end, signed_in), to_rust)
+    route(client, routes, &head, &marked(&buf, end, signed_in, head.websocket), to_rust)
 }
 
 /// Set on a request from another Host whose remote cookie this port checked, so the Rust
 /// backend answers it as a signed-in caller (`backend::api::router::REMOTE_MARK`).
 pub const REMOTE_MARK: &str = "x-ducky-remote-signed-in";
 
+/// Hop-by-hop headers a tunnelled request loses: it always asks the backend to close.
+const KEEP_ALIVE_HEADERS: [&str; 3] = ["connection", "keep-alive", "proxy-connection"];
+
 /// The request with any [`REMOTE_MARK`] the browser sent dropped, and ours added when
-/// `signed_in`.
-fn marked(buf: &[u8], end: usize, signed_in: bool) -> Vec<u8> {
+/// `signed_in`. A tunnel pipes the whole connection, so a kept-alive one would carry the
+/// browser's next request (a UI file) to the backend, which has none: every request but a
+/// websocket's says `Connection: close`, and the next one comes back to this port.
+fn marked(buf: &[u8], end: usize, signed_in: bool, websocket: bool) -> Vec<u8> {
     let head = String::from_utf8_lossy(&buf[..end - 2]);
-    let mut out: String = head.split_inclusive("\r\n").filter(|line| !line.split(':').next().unwrap_or_default().trim().eq_ignore_ascii_case(REMOTE_MARK)).collect();
+    let mut out: String = head
+        .split_inclusive("\r\n")
+        .enumerate()
+        .filter(|(i, line)| {
+            let name = line.split(':').next().unwrap_or_default().trim();
+            *i == 0 || !(name.eq_ignore_ascii_case(REMOTE_MARK) || !websocket && KEEP_ALIVE_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h)))
+        })
+        .map(|(_, line)| line)
+        .collect();
     if signed_in {
         out.push_str(&format!("{REMOTE_MARK}: 1\r\n"));
+    }
+    if !websocket {
+        out.push_str("Connection: close\r\n");
     }
     out.push_str("\r\n");
     [out.as_bytes(), &buf[end..]].concat()

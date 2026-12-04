@@ -135,6 +135,27 @@ fn paths_without_a_file_here_go_to_the_backend() {
 }
 
 #[test]
+fn a_tunnelled_request_closes_so_the_next_ui_file_comes_back_here() {
+    // 1.2.535's window: the browser kept the tunnelled connection alive and sent its next
+    // requests (/assets/*.css, fonts, chunks) down it to Ducky-Backend, which 404'd them all.
+    let srv = Server::bind(0, fixtures().join("ui"), Duration::from_secs(30)).unwrap();
+    let (rust, seen) = fake_backend();
+    srv.rust_gate().release(rust);
+    let call = format!("GET /__rs/health HTTP/1.1\r\n{LOCAL}Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n");
+    assert!(get(srv.addr(), &call).ends_with("from-backend"));
+    let sent = String::from_utf8(seen.join().unwrap()).unwrap().to_lowercase();
+    assert_eq!(sent.matches("connection:").count(), 1, "{sent}");
+    assert!(sent.contains("connection: close\r\n") && !sent.contains("keep-alive"), "{sent}");
+    assert!(sent.starts_with("get /__rs/health http/1.1\r\nhost: 127.0.0.1\r\n") && sent.ends_with("\r\n\r\n"), "{sent}");
+    // A websocket keeps its upgrade: it is one long connection by design.
+    let (rust, seen) = fake_backend();
+    srv.rust_gate().release(rust);
+    get(srv.addr(), &format!("GET /__rs/ws HTTP/1.1\r\n{LOCAL}Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"));
+    let sent = String::from_utf8(seen.join().unwrap()).unwrap();
+    assert!(sent.contains("Connection: Upgrade\r\n") && !sent.contains("close"), "{sent}");
+}
+
+#[test]
 fn preferred_root_serves_index_and_old_root_keeps_its_chunks() {
     // The launcher started on the install root's (older) UI; hello names the version the
     // backend runs: its build comes first, and a page already loaded keeps its chunks.
