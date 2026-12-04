@@ -118,3 +118,28 @@ def test_the_tool_server_starts_with_the_app(app_env, rust_store) -> None:
 
     assert json.loads(shared.read_text(encoding="utf-8")).get("port"), shared.read_text(encoding="utf-8")
     _wait(shared_mcp._daemon_answers, 30, "the tool server to answer a hello")
+
+
+# The UEFN tools Rust leaves to Python (tools/core/listener.rs): with no UEFN open they must
+# answer from Python's tool server, never "unknown tool" or "tool server not running".
+PYTHON_TOOLS = ("execute_python", "listener_command", "reload_listener")
+
+
+def test_tools_rust_leaves_to_python_answer(app_env, rust_store) -> None:
+    import os
+
+    from .parity_harness import backend_exe
+    from .test_mcp_stdio import INIT, Stdio, _text
+
+    _wait((app_env / "UEFN-Ducky" / "shared_mcp.json").is_file, 90, "the tool server")
+    status, reply = rust_store.request("/__rs/mcp/publish", {"origin": rust_store.origin})
+    assert status == 200 and reply["ok"] is True, reply
+    agent = Stdio(backend_exe(), dict(os.environ))
+    try:
+        agent.ask(0, INIT["method"], INIT["params"])
+        args = {"execute_python": {"code": "print(1)"}, "listener_command": {"command": "ping"}}
+        for n, name in enumerate(PYTHON_TOOLS, start=1):
+            text = _text(agent.ask(n, "tools/call", {"name": name, "arguments": args.get(name, {})})["result"])
+            assert "listener offline" in text, (name, text)  # Python's own answer with no UEFN
+    finally:
+        agent.close()
