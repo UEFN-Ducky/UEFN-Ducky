@@ -108,8 +108,11 @@ fn revision(list: &Value) -> &str {
 /// One agent: its link to Python, and (stdio) where its notifications go. With the app's
 /// `api` the Rust tools run here, and the link is optional (no Python tool server: the rest
 /// is refused with [`DOWN`]); without it (a stdio process alone) every call passes through.
+/// A link that is missing or went away is joined again on the next call that needs it, so
+/// an agent outlives the tool server's restarts.
 pub struct Session {
-    pub upstream: Option<Arc<Upstream>>,
+    upstream: Mutex<Option<Arc<Upstream>>>,
+    data_dir: std::path::PathBuf,
     notify: Option<mpsc::UnboundedSender<Value>>,
     identity: Value,
     api: Option<Arc<Api>>,
@@ -117,14 +120,44 @@ pub struct Session {
 
 impl Session {
     pub async fn open(identity: Value, notify: Option<mpsc::UnboundedSender<Value>>, api: Option<Arc<Api>>) -> std::io::Result<Arc<Session>> {
-        let upstream = match Upstream::connect(&crate::app_data_dir(), identity.clone()).await {
+        Self::open_in(crate::app_data_dir(), identity, notify, api).await
+    }
+
+    async fn open_in(data_dir: std::path::PathBuf, identity: Value, notify: Option<mpsc::UnboundedSender<Value>>, api: Option<Arc<Api>>) -> std::io::Result<Arc<Session>> {
+        let upstream = match Upstream::connect(&data_dir, identity.clone()).await {
             Ok(upstream) => Some(upstream),
             Err(_) if api.is_some() => None,
             Err(e) => return Err(e),
         };
-        let session = Arc::new(Session { upstream, notify, identity, api });
-        let Some(mut notes) = session.upstream.as_ref().map(|u| u.notes.subscribe()) else { return Ok(session) };
-        let weak = Arc::downgrade(&session);
+        let session = Arc::new(Session { upstream: Mutex::new(None), data_dir, notify, identity, api });
+        if let Some(upstream) = upstream {
+            session.adopt(upstream);
+        }
+        Ok(session)
+    }
+
+    /// The link as it is now, joining nothing.
+    fn current(&self) -> Option<Arc<Upstream>> {
+        self.upstream.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The live link, joining the tool server again when there is none or it went away.
+    /// ponytail: two calls racing a rejoin may both connect; the last kept wins, the other
+    /// link closes once its one call is answered.
+    async fn link(self: &Arc<Self>) -> Option<Arc<Upstream>> {
+        if let Some(upstream) = self.current().filter(|u| !u.is_closed()) {
+            return Some(upstream);
+        }
+        let upstream = Upstream::connect(&self.data_dir, self.identity.clone()).await.ok()?;
+        self.adopt(Arc::clone(&upstream));
+        Some(upstream)
+    }
+
+    /// Keep `upstream` as this session's link and pass its notifications on.
+    fn adopt(self: &Arc<Self>, upstream: Arc<Upstream>) {
+        let mut notes = upstream.notes.subscribe();
+        *self.upstream.lock().unwrap_or_else(|e| e.into_inner()) = Some(upstream);
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             while let Ok(note) = notes.recv().await {
                 let Some(session) = weak.upgrade() else { return };
@@ -137,22 +170,16 @@ impl Session {
                 }
             }
         });
-        Ok(session)
     }
 
     /// The tool server's token; empty with none.
     fn token(&self) -> String {
-        self.upstream.as_ref().map(|u| u.token.clone()).unwrap_or_default()
-    }
-
-    /// The tool server went away (a session with none never does).
-    pub fn is_closed(&self) -> bool {
-        self.upstream.as_ref().is_some_and(|u| u.is_closed())
+        self.current().map(|u| u.token.clone()).unwrap_or_default()
     }
 
     /// Tell the tool server this agent is done.
     pub async fn bye(&self) {
-        if let Some(upstream) = &self.upstream {
+        if let Some(upstream) = self.current() {
             upstream.bye().await;
         }
     }
@@ -161,21 +188,22 @@ impl Session {
     pub async fn handle(self: &Arc<Self>, msg: Value) -> Option<Value> {
         let method = msg["method"].as_str().unwrap_or_default().to_string();
         let Some(id) = msg.get("id").filter(|id| !id.is_null()).cloned() else {
-            if let ("notifications/cancelled", Some(upstream)) = (method.as_str(), &self.upstream) {
+            if let ("notifications/cancelled", Some(upstream)) = (method.as_str(), self.current()) {
                 upstream.cancel(&msg["params"]["requestId"]).await;
             }
             return None;
         };
         let params = msg.get("params").cloned().unwrap_or(json!({}));
         let token = self.token();
+        let alone = self.current().is_none();
         let answer = match method.as_str() {
-            "initialize" if self.upstream.is_none() => Ok(json!({
+            "initialize" if alone => Ok(json!({
                 "protocolVersion": params["protocolVersion"].as_str().filter(|p| !p.is_empty()).unwrap_or("2025-11-25"),
                 "capabilities": {"tools": {"listChanged": true}},
                 "serverInfo": {"name": "uefn-ducky", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": INSTRUCTIONS,
             })),
-            "ping" | "resources/list" | "prompts/list" if self.upstream.is_none() => Ok(match method.as_str() {
+            "ping" | "resources/list" | "prompts/list" if alone => Ok(match method.as_str() {
                 "resources/list" => json!({"resources": []}),
                 "prompts/list" => json!({"prompts": []}),
                 _ => json!({}),
@@ -206,9 +234,9 @@ impl Session {
         })
     }
 
-    async fn forward(&self, id: &Value, method: &str, params: &Value, keep: impl FnOnce(&Value)) -> Result<Value, Value> {
+    async fn forward(self: &Arc<Self>, id: &Value, method: &str, params: &Value, keep: impl FnOnce(&Value)) -> Result<Value, Value> {
         let down = || json!({"code": -32000, "message": DOWN});
-        let upstream = self.upstream.as_ref().ok_or_else(down)?;
+        let upstream = self.link().await.ok_or_else(down)?;
         let frame = upstream.request(id, method, params).await.map_err(|_| down())?;
         if let Some(error) = frame.get("error").filter(|e| !e.is_null()) {
             return Err(error.clone());
@@ -222,7 +250,7 @@ impl Session {
     fn recheck_list(self: &Arc<Self>, served: String) {
         let session = Arc::clone(self);
         tokio::spawn(async move {
-            let Some(upstream) = &session.upstream else { return };
+            let Some(upstream) = session.current() else { return };
             let id = json!(format!("ducky-rs-catalog-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed)));
             let Ok(frame) = upstream.request(&id, "tools/list", &json!({})).await else { return };
             let Some(live) = frame.get("result").filter(|r| r["tools"].is_array()) else { return };
@@ -235,7 +263,7 @@ impl Session {
         });
     }
 
-    async fn call(&self, id: &Value, params: &Value) -> Value {
+    async fn call(self: &Arc<Self>, id: &Value, params: &Value) -> Value {
         let name = params["name"].as_str().unwrap_or_default();
         let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
         if let Some(api) = &self.api {
@@ -246,7 +274,7 @@ impl Session {
                 return result;
             }
         }
-        let Some(upstream) = &self.upstream else { return refusal(DOWN) };
+        let Some(upstream) = self.link().await else { return refusal(DOWN) };
         let inner = limits::inner_name(name, &arguments).to_string();
         let work = upstream.request(id, "tools/call", params);
         let frame = match limits::call_limit(name, &inner, false) {
@@ -456,11 +484,7 @@ async fn post_mcp(State(Served { sessions, api }): State<Served>, headers: Heade
     };
     let sid = session_id(&headers);
     let found = {
-        let mut sessions = sessions.lock().unwrap_or_else(|e| e.into_inner());
-        // A session whose tool server went away is ended: the client hears 404 and
-        // initializes again, which joins the server that replaced it.
-        sessions.retain(|_, session| !session.is_closed());
-        sessions.get(&sid).cloned()
+        sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&sid).cloned()
     };
     let (session, new_sid) = match found {
         Some(session) => (session, None),
@@ -503,5 +527,44 @@ async fn delete_mcp(State(Served { sessions, .. }): State<Served>, headers: Head
             StatusCode::OK
         }
         None => StatusCode::NOT_FOUND,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::passthrough::{read_frame, state_name, write_frame};
+    use super::*;
+
+    /// A tool server that answers each agent's hello and every call with `{"ok": true}`.
+    async fn tool_server(dir: &std::path::Path) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(dir.join(state_name()), json!({"port": port, "token": "t"}).to_string()).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _hello = read_frame(&mut stream).await.unwrap();
+                    write_frame(&mut stream, &json!({"op": "hello_ok"})).await.unwrap();
+                    while let Ok(frame) = read_frame(&mut stream).await {
+                        write_frame(&mut stream, &json!({"op": "mcp", "id": frame["id"], "result": {"ok": true}})).await.unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_started_before_the_tool_server_joins_it_once_it_runs() {
+        let dir = std::env::temp_dir().join(format!("ducky-mcp-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let session = Session::open_in(dir.clone(), json!({}), None, Some(api)).await.unwrap();
+        let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "python/only"});
+        let down = session.handle(ask.clone()).await.unwrap();
+        assert_eq!(down["error"]["message"], DOWN);
+        tool_server(&dir).await;
+        let answer = session.handle(ask).await.unwrap();
+        assert_eq!(answer["result"]["ok"], true, "{answer}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
