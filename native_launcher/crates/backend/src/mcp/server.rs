@@ -338,9 +338,9 @@ fn refusal(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
 
-/// The app's published `/mcp` (url, token), when its process is alive.
-async fn published() -> Option<(String, String)> {
-    let raw = tokio::fs::read_to_string(crate::app_data_dir().join(PUBLISHED)).await.ok()?;
+/// The app's published `/mcp` (url, token) in `dir`, when its process is alive.
+async fn published(dir: &std::path::Path) -> Option<(String, String)> {
+    let raw = tokio::fs::read_to_string(dir.join(PUBLISHED)).await.ok()?;
     let state: Value = serde_json::from_str(&raw).ok()?;
     let pid = state["pid"].as_i64()?;
     let alive = tokio::task::spawn_blocking(move || crate::proc::table().contains_key(&pid)).await.unwrap_or(false);
@@ -348,84 +348,144 @@ async fn published() -> Option<(String, String)> {
     alive.then_some((url, token))
 }
 
-/// Serve one agent on this process's stdin/stdout until stdin closes: through the app's
-/// `/mcp` when it is published, else straight to the Python tool server.
-pub async fn serve_stdio() -> std::io::Result<()> {
-    match published().await {
-        Some((url, token)) => relay_stdio(url, token).await,
-        None => serve_stdio_direct().await,
-    }
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Each stdin line is one POST to the app's `/mcp`, its answer one stdout line.
+/// The [`DOWN`] error for a request; None for a notification.
+fn down(msg: &Value) -> Option<Value> {
+    let id = msg.get("id").filter(|id| !id.is_null())?;
+    Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": DOWN}}))
+}
+
+/// The app's `/mcp` went away (closed port, new token, ended session): look it up again.
+struct Lost;
+
+/// One stdio agent's way to Ducky, chosen again for each message: the app's `/mcp` while it
+/// is published, else the Python tool server. An app that restarted is found again and
+/// joined with the agent's own `initialize`, so the agent never needs restarting.
 /// ponytail: no server notifications reach a relayed agent (progress, list_changed); a
 /// relay that needs them holds an SSE stream open on `GET /mcp`.
-async fn relay_stdio(url: String, token: String) -> std::io::Result<()> {
-    let client = reqwest::Client::builder().no_proxy().build().map_err(std::io::Error::other)?;
-    // A header is ASCII: a path or ducky name outside it goes as JSON's `\uXXXX`.
-    let identity: String = identity_from_env()
-        .to_string()
-        .encode_utf16()
-        .map(|unit| if unit < 0x80 { char::from(unit as u8).to_string() } else { format!("\\u{unit:04x}") })
-        .collect();
-    let sid: Arc<Mutex<String>> = Arc::default();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-    let writer = tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some(msg) = out_rx.recv().await {
-            let mut line = msg.to_string().into_bytes();
-            line.push(b'\n');
-            if stdout.write_all(&line).await.is_err() || stdout.flush().await.is_err() {
-                return;
-            }
-        }
-    });
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { continue };
-        if !msg.is_object() {
-            continue;
-        }
-        let (client, url, token, identity, sid, out) = (client.clone(), url.clone(), token.clone(), identity.clone(), Arc::clone(&sid), out_tx.clone());
-        tokio::spawn(async move {
-            let current = sid.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut request = client
-                .post(&url)
-                .header(TOKEN_HEADER, &token)
-                .header(IDENTITY_HEADER, &identity)
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(msg.to_string());
-            if !current.is_empty() {
-                request = request.header(SESSION_HEADER, &current);
-            }
-            let answer = match request.send().await {
-                Ok(response) => {
-                    if let Some(new) = response.headers().get(SESSION_HEADER).and_then(|v| v.to_str().ok()) {
-                        *sid.lock().unwrap_or_else(|e| e.into_inner()) = new.to_string();
-                    }
-                    if response.status() == StatusCode::ACCEPTED {
-                        return;
-                    }
-                    response.bytes().await.ok().and_then(|body| serde_json::from_slice::<Value>(&body).ok())
-                }
-                Err(_) => None,
-            };
-            let Some(id) = msg.get("id").filter(|id| !id.is_null()).cloned() else { return };
-            let _ = out.send(answer.unwrap_or_else(|| json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": DOWN}})));
-        });
-    }
-    let current = sid.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if !current.is_empty() {
-        let _ = client.delete(&url).header(TOKEN_HEADER, &token).header(SESSION_HEADER, &current).send().await;
-    }
-    drop(out_tx);
-    let _ = writer.await;
-    Ok(())
+struct Stdio {
+    data_dir: std::path::PathBuf,
+    client: reqwest::Client,
+    /// The identity header: ASCII, so a path or ducky name outside it goes as JSON's `\uXXXX`.
+    identity: String,
+    notify: mpsc::UnboundedSender<Value>,
+    app: Mutex<Option<(String, String)>>,
+    sid: Mutex<String>,
+    init: Mutex<Option<Value>>,
+    direct: tokio::sync::Mutex<Option<Arc<Session>>>,
 }
 
-async fn serve_stdio_direct() -> std::io::Result<()> {
+impl Stdio {
+    fn new(data_dir: std::path::PathBuf, notify: mpsc::UnboundedSender<Value>) -> std::io::Result<Stdio> {
+        let identity = identity_from_env()
+            .to_string()
+            .encode_utf16()
+            .map(|unit| if unit < 0x80 { char::from(unit as u8).to_string() } else { format!("\\u{unit:04x}") })
+            .collect();
+        let client = reqwest::Client::builder().no_proxy().build().map_err(std::io::Error::other)?;
+        Ok(Stdio { data_dir, client, identity, notify, app: Mutex::default(), sid: Mutex::default(), init: Mutex::default(), direct: Default::default() })
+    }
+
+    async fn answer(&self, msg: Value) -> Option<Value> {
+        if msg["method"] == "initialize" {
+            *lock(&self.init) = Some(msg.clone());
+        }
+        for _ in 0..2 {
+            let Some((url, token)) = self.app().await else { break };
+            match self.post(&url, &token, &msg).await {
+                Ok(answer) => return answer,
+                Err(Lost) => {
+                    *lock(&self.app) = None;
+                    lock(&self.sid).clear();
+                }
+            }
+        }
+        self.direct(msg).await
+    }
+
+    async fn app(&self) -> Option<(String, String)> {
+        let kept = lock(&self.app).clone();
+        if kept.is_some() {
+            return kept;
+        }
+        let found = published(&self.data_dir).await?;
+        *lock(&self.app) = Some(found.clone());
+        Some(found)
+    }
+
+    /// `msg` on the app, joining it first with the agent's `initialize` when this is a new app.
+    async fn post(&self, url: &str, token: &str, msg: &Value) -> Result<Option<Value>, Lost> {
+        let init = lock(&self.init).clone().filter(|_| lock(&self.sid).is_empty() && msg["method"] != "initialize");
+        if let Some(init) = init {
+            self.send(url, token, &init).await?;
+            self.send(url, token, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await?;
+        }
+        self.send(url, token, msg).await
+    }
+
+    async fn send(&self, url: &str, token: &str, msg: &Value) -> Result<Option<Value>, Lost> {
+        let current = lock(&self.sid).clone();
+        let mut request = self
+            .client
+            .post(url)
+            .header(TOKEN_HEADER, token)
+            .header(IDENTITY_HEADER, &self.identity)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(msg.to_string());
+        if !current.is_empty() {
+            request = request.header(SESSION_HEADER, &current);
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            // Only a call that never got there runs again: one cut off may have run.
+            Err(e) if e.is_connect() => return Err(Lost),
+            Err(_) => return Ok(down(msg)),
+        };
+        if matches!(response.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+            return Err(Lost);
+        }
+        if let Some(new) = response.headers().get(SESSION_HEADER).and_then(|v| v.to_str().ok()) {
+            *lock(&self.sid) = new.to_string();
+        }
+        if response.status() == StatusCode::ACCEPTED {
+            return Ok(None);
+        }
+        Ok(response.bytes().await.ok().and_then(|body| serde_json::from_slice::<Value>(&body).ok()).or_else(|| down(msg)))
+    }
+
+    /// No app: straight to the Python tool server, joined once it runs.
+    async fn direct(&self, msg: Value) -> Option<Value> {
+        let session = {
+            let mut direct = self.direct.lock().await;
+            if direct.is_none() {
+                *direct = Session::open_in(self.data_dir.clone(), identity_from_env(), Some(self.notify.clone()), None).await.ok();
+            }
+            direct.clone()
+        };
+        match session {
+            Some(session) => session.handle(msg).await,
+            None => down(&msg),
+        }
+    }
+
+    async fn close(&self) {
+        let (app, sid) = (lock(&self.app).clone(), lock(&self.sid).clone());
+        if let (Some((url, token)), false) = (app, sid.is_empty()) {
+            let _ = self.client.delete(&url).header(TOKEN_HEADER, &token).header(SESSION_HEADER, &sid).send().await;
+        }
+        if let Some(session) = self.direct.lock().await.take() {
+            session.bye().await;
+        }
+    }
+}
+
+/// Serve one agent on this process's stdin/stdout until stdin closes ([`Stdio`]).
+pub async fn serve_stdio() -> std::io::Result<()> {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-    let session = Session::open(identity_from_env(), Some(out_tx.clone()), None).await?;
+    let stdio = Arc::new(Stdio::new(crate::app_data_dir(), out_tx.clone())?);
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(msg) = out_rx.recv().await {
@@ -442,16 +502,14 @@ async fn serve_stdio_direct() -> std::io::Result<()> {
         if !msg.is_object() {
             continue;
         }
-        let (session, out) = (Arc::clone(&session), out_tx.clone());
+        let (stdio, out) = (Arc::clone(&stdio), out_tx.clone());
         tokio::spawn(async move {
-            if let Some(answer) = session.handle(msg).await {
+            if let Some(answer) = stdio.answer(msg).await {
                 let _ = out.send(answer);
             }
         });
     }
-    session.bye().await;
-    drop(out_tx);
-    drop(session);
+    stdio.close().await;
     writer.abort();
     Ok(())
 }
@@ -565,6 +623,29 @@ mod tests {
         tool_server(&dir).await;
         let answer = session.handle(ask).await.unwrap();
         assert_eq!(answer["result"]["ok"], true, "{answer}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_stdio_agent_that_started_before_the_app_moves_to_it_once_it_runs() {
+        let dir = std::env::temp_dir().join(format!("ducky-stdio-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (notify, _notes) = mpsc::unbounded_channel();
+        let stdio = Stdio::new(dir.clone(), notify).unwrap();
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}});
+        assert_eq!(stdio.answer(init).await.unwrap()["error"]["message"], DOWN, "no app, no tool server");
+
+        // The app comes up: the agent's next call joins it with the agent's own initialize.
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(api)).await });
+        let state = json!({"url": url, "token": lock(&TOKEN).clone(), "pid": std::process::id()});
+        std::fs::write(dir.join(PUBLISHED), state.to_string()).unwrap();
+        let answer = stdio.answer(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"})).await.unwrap();
+        assert_eq!(answer["result"], json!({}), "{answer}");
+        assert!(!lock(&stdio.sid).is_empty());
+        stdio.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
