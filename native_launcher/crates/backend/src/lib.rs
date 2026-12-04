@@ -120,10 +120,6 @@ fn methods() -> std::collections::HashMap<&'static str, api::Method> {
     methods
 }
 
-/// The biggest call a window sends: a message's files go inline as base64, a video up to
-/// `VIDEO_MAX_MB_RANGE`'s top (200 MB, 4/3 bigger as base64). axum's own 2 MB refused them.
-pub const PANEL_BODY_MAX: usize = 300 * 1024 * 1024;
-
 fn routes(api: Arc<api::Api>) -> Router {
     let mut routes = Router::new()
         .route("/__rs/health", get(health))
@@ -210,7 +206,9 @@ fn routes(api: Arc<api::Api>) -> Router {
     let files = files::serve::routes(Arc::clone(&api))
         .route("/__panel_boot", post(|| async { Json(json!({"ok": true})) }))
         .route("/__panel_open_files", post(open_files));
-    guard::wrap(routes, guard::CALL_LIMIT).merge(waits.with_state(api)).merge(files).merge(mcp).layer(DefaultBodyLimit::max(PANEL_BODY_MAX))
+    guard::wrap(routes, guard::CALL_LIMIT).merge(waits.with_state(api)).merge(files).merge(mcp)
+        // A message's files go inline as base64, any size: axum's own 2 MB cap refused them.
+        .layer(DefaultBodyLimit::disable())
 }
 
 /// `POST /__panel_open_files` (`ducky_instance::HANDOFF_PATH`): a launch's files and
