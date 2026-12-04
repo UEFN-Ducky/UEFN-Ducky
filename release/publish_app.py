@@ -1421,6 +1421,19 @@ def build_test_backend(manifest: Path | None = None, run=subprocess.run) -> None
     proc = run([cargo, "build", "--profile", "backend", "-p", "backend", "--manifest-path", str(manifest)], cwd=str(ROOT))
     if proc.returncode != 0:
         raise SystemExit(f"cargo build -p backend failed (exit {proc.returncode})")
+    exe = manifest.parent / "target" / "backend" / "Ducky-Backend.exe"
+    if os.name == "nt" and exe.is_file() and pe_subsystem(exe) != PE_WINDOWS_GUI:
+        raise SystemExit(f"{exe} is a console EXE: every agent and IDE that starts it opens a black window")
+
+
+PE_WINDOWS_GUI = 2
+
+
+def pe_subsystem(exe: Path) -> int:
+    """A Windows EXE's subsystem (2 windowless, 3 console), from its PE optional header."""
+    data = exe.read_bytes()[:4096]
+    header = int.from_bytes(data[0x3C:0x40], "little")
+    return int.from_bytes(data[header + 92 : header + 94], "little")
 
 
 def rerun_failed_argv(failed: list[str]) -> list[str]:

@@ -51,6 +51,19 @@ def test_the_test_phase_builds_ducky_backend_the_way_ci_does(pa, monkeypatch):
         pa.build_test_backend(run=lambda cmd, **_kw: _Done())
 
 
+def test_pe_subsystem_tells_a_console_exe_from_a_windowless_one(pa, tmp_path):
+    def exe(subsystem: int) -> Path:
+        data = bytearray(512)
+        data[0x3C:0x40] = (0x80).to_bytes(4, "little")
+        data[0x80 + 92 : 0x80 + 94] = subsystem.to_bytes(2, "little")
+        path = tmp_path / f"{subsystem}.exe"
+        path.write_bytes(bytes(data))
+        return path
+
+    assert pa.pe_subsystem(exe(2)) == pa.PE_WINDOWS_GUI
+    assert pa.pe_subsystem(exe(3)) == 3
+
+
 def _record_runs(pa, monkeypatch, *, cargo: str | None = "cargo", cargo_exit: int = 0) -> list[list[str]]:
     calls: list[list[str]] = []
 
