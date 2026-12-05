@@ -157,6 +157,13 @@ fn workspace_roots(identity: &Value, settings: &Map<String, Value>) -> Vec<PathB
     unique
 }
 
+/// The calling chat's own sandbox (`sandbox_open`'s folders): its file tools reach it like a
+/// project. Another chat's sandbox stays out.
+fn own_sandbox(identity: &Value) -> Option<PathBuf> {
+    let conv_id = identity["conv_id"].as_str().map(str::trim).filter(|id| !id.is_empty())?;
+    crate::sandbox::paths::sandbox_dir(conv_id, false).ok()
+}
+
 impl Access {
     /// The caller's access, or the error every file tool answers when the rules can't be
     /// read (the ignore rules fail closed).
@@ -167,10 +174,12 @@ impl Access {
         let opened = projects::opened_rows(store).await.map_err(failed)?.into_iter().map(|(path, _)| path).collect();
         let removed = projects::removed_paths(store).await.map_err(failed)?;
         let roots = workspace_roots(identity, &settings);
+        let sandbox = own_sandbox(identity);
         tokio::task::spawn_blocking(move || {
             let known = Known { opened, removed, documents: documents_dir(), ..Known::default() };
             let mut others: Vec<PathBuf> = roots.iter().skip(1).cloned().collect();
             others.extend(known.roots().iter().map(|root| real_path(Path::new(root))));
+            others.extend(sandbox.filter(|dir| dir.is_dir()).map(|dir| real_path(&dir)));
             let root = roots.first().cloned().unwrap_or_default();
             let all: Vec<PathBuf> = roots.iter().chain(&others).cloned().collect();
             let ignore = IgnorePolicy::from_settings(&settings, all)?;
@@ -249,5 +258,14 @@ mod tests {
         assert!(super::arg_int(&json!({"n": "x"}), "n").is_err());
         assert!(super::arg_bool(&args, "b"));
         assert_eq!(super::arg_str(&args, "s"), "5");
+    }
+
+    #[test]
+    fn a_chat_reaches_its_own_sandbox_and_no_other() {
+        let mine = super::own_sandbox(&json!({"conv_id": "chat-1"})).expect("a chat's sandbox");
+        assert_eq!(mine, crate::files::paths::sandboxes_root().join("chat-1"));
+        for nobody in [json!({}), json!({"conv_id": " "}), json!({"conv_id": ".."}), json!({"conv_id": "../chat-2"})] {
+            assert_eq!(super::own_sandbox(&nobody), None, "{nobody}");
+        }
     }
 }

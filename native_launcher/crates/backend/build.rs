@@ -1,9 +1,12 @@
 //! Builds in ducky.db's schema steps (`ducky_app/backend/store/migrations/NNNN_name.sql`,
-//! the files the Python backend applies) as `store::migrate::MIGRATIONS`.
+//! the files the Python backend applies) as `store::migrate::MIGRATIONS`, and links the
+//! EXE's icon and version info (`win_resources.rs`).
 #![allow(clippy::disallowed_methods)] // a build script: nothing waits on it
 
 use std::path::PathBuf;
 use std::{env, fs};
+
+include!("../../win_resources.rs");
 
 fn main() {
     let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../../ducky_app/backend/store/migrations");
@@ -20,4 +23,7 @@ fn main() {
     }
     out += "]\n";
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("migrations.rs"), out).unwrap();
+    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../..");
+    let version = ducky_app_version(&root.join("ducky_app/frontend/__init__.py"));
+    embed_resources(root.join("build/app_icon.ico"), &version, "Ducky-Backend");
 }
