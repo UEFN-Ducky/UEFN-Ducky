@@ -167,11 +167,12 @@ fn settle_later(api: Arc<Api>) {
     tokio::spawn(settle(api));
 }
 
-/// The launcher says which backend runs the presence beat and reads the mailbox
-/// (`DUCKY_PRESENCE_OWNER=rust`), set with the routing of the account methods here:
-/// two backends must never both read the mailbox.
+/// This backend runs the presence beat and reads the mailbox: the only backend since the
+/// Python one went (nothing set `DUCKY_PRESENCE_OWNER`, so no PC showed online from
+/// 1.2.534). Isolated tests opt in with `DUCKY_PRESENCE_OWNER=rust`: the beat calls the site.
 fn owns_presence() -> bool {
-    std::env::var("DUCKY_PRESENCE_OWNER").is_ok_and(|who| who == "rust")
+    let tests = std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some();
+    !tests || std::env::var("DUCKY_PRESENCE_OWNER").is_ok_and(|who| who == "rust")
 }
 
 /// The backend has started (Python: `appdata_maintenance` at boot): off the start-up
@@ -458,6 +459,12 @@ pub async fn duckyos_open_site(api: Arc<Api>, args: Fields) -> Result<Value, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_installed_backend_runs_the_presence_beat() {
+        // No launcher sets DUCKY_PRESENCE_OWNER: an install must still show this PC online.
+        assert!(std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() || owns_presence());
+    }
 
     #[test]
     fn an_answers_cookies_land_in_the_login() {
