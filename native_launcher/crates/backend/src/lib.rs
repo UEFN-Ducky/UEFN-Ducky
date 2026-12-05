@@ -537,6 +537,24 @@ fn rust_schedules(named: Option<&str>) -> bool {
     matches!(named.map(str::trim).unwrap_or_default(), "" | "rust")
 }
 
+/// Whether this backend runs a background service the Python backend used to own (presence,
+/// usage sender, UEFN watch, app services, start sweep). This is the only backend now, so
+/// unset means on: nothing set these flags, and each service was silently off from
+/// 1.2.534. `<name>=rust` turns one on, any other value turns it off. Under the isolated
+/// tests a service runs only when the test opts in with `rust`, because each one calls the
+/// site or touches UEFN.
+pub fn owns_service(name: &str) -> bool {
+    owns(std::env::var(name).ok().as_deref(), std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some())
+}
+
+fn owns(named: Option<&str>, isolated: bool) -> bool {
+    match named.map(str::trim).unwrap_or_default() {
+        "rust" => true,
+        "" => !isolated,
+        _ => false,
+    }
+}
+
 /// What startup started, for `/__rs/health`: the workflow scheduler, and the agents' `/mcp`.
 static SCHEDULER: AtomicBool = AtomicBool::new(false);
 static MCP: AtomicBool = AtomicBool::new(false);
@@ -569,18 +587,14 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     bridge::island_host::install(Arc::clone(&api));
     bridge::island_host::set_alert(island_alert);
     tools::panel::ui::set_window_prepare(tools_window::spotlight::prepare_window_show);
-    // ponytail: the Python backend sends the usage queue until its own sender goes (two
-    // senders would send every row twice); the launcher names this one then.
     std::sync::LazyLock::force(&api::update::STARTED);
-    let usage = std::env::var("DUCKY_USAGE_SENDER").is_ok_and(|who| who == "rust").then(|| tokio::spawn(api::usage::run(Arc::clone(&api))));
-    // ponytail: the same for the UEFN watch (it revives a crashed UEFN; two watches would
-    // each revive it): Rust's runs once the launcher names it.
-    if std::env::var("DUCKY_UEFN_WATCH").is_ok_and(|who| who == "rust") {
+    let usage = owns_service("DUCKY_USAGE_SENDER").then(|| tokio::spawn(api::usage::run(Arc::clone(&api))));
+    // The UEFN watch revives a crashed UEFN.
+    if owns_service("DUCKY_UEFN_WATCH") {
         panel_misc::uefn_watch::start(Arc::clone(&api));
     }
-    // ponytail: the same for the session services (the newest-bits ship and the Ducky sync
-    // loop): Python's run until the launcher names Rust's.
-    if std::env::var("DUCKY_APP_SERVICES").is_ok_and(|who| who == "rust") {
+    // The session services: the newest-bits ship and the Ducky sync loop between your PCs.
+    if owns_service("DUCKY_APP_SERVICES") {
         app_services::start(Arc::clone(&api));
     }
     // Two workflow schedulers would start each due workflow twice: Rust's runs by default,
@@ -741,6 +755,37 @@ mod tests {
         for (named, rust) in [(None, true), (Some(""), true), (Some("rust"), true), (Some("python"), false), (Some("off"), false)] {
             assert_eq!(rust_schedules(named), rust, "{named:?}");
         }
+    }
+
+    #[test]
+    fn a_service_runs_unless_turned_off_or_in_the_isolated_tests() {
+        for (named, isolated, runs) in [(None, false, true), (Some(""), false, true), (Some("rust"), false, true), (Some("off"), false, false), (Some("python"), false, false), (None, true, false), (Some("rust"), true, true)] {
+            assert_eq!(owns(named, isolated), runs, "{named:?} {isolated}");
+        }
+    }
+
+    /// Six services sat behind an opt-in `DUCKY_X=rust` flag no launcher ever set, so the
+    /// installed app never ran them (offline PC, no remote connect, no sync). A new
+    /// background service goes through `owns_service` instead.
+    #[test]
+    fn no_service_waits_for_a_flag_nobody_sets() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src];
+        let mut found = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    if text.contains(concat!("is_ok_and(|who| who == ", "\"rust\")")) {
+                        found.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "opt-in service gates: {found:?}");
     }
 
     #[test]

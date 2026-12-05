@@ -171,8 +171,7 @@ fn settle_later(api: Arc<Api>) {
 /// Python one went (nothing set `DUCKY_PRESENCE_OWNER`, so no PC showed online from
 /// 1.2.534). Isolated tests opt in with `DUCKY_PRESENCE_OWNER=rust`: the beat calls the site.
 fn owns_presence() -> bool {
-    let tests = std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some();
-    !tests || std::env::var("DUCKY_PRESENCE_OWNER").is_ok_and(|who| who == "rust")
+    crate::owns_service("DUCKY_PRESENCE_OWNER")
 }
 
 /// The backend has started (Python: `appdata_maintenance` at boot): off the start-up

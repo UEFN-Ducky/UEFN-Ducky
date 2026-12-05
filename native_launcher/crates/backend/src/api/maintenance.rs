@@ -203,11 +203,10 @@ pub async fn appdata_open(api: Arc<Api>, args: Fields) -> std::result::Result<Va
     Ok(Value::Null)
 }
 
-/// The backend has started: one sweep off the start-up path, when the launcher hands
-/// this backend the sweep (`DUCKY_START_SWEEP_OWNER=rust`), never under the tests.
+/// The backend has started: one sweep off the start-up path ([`crate::owns_service`]),
+/// never under the isolated tests.
 pub fn sweep_at_start(api: Arc<Api>) {
-    let ours = std::env::var("DUCKY_START_SWEEP_OWNER").is_ok_and(|who| who == "rust");
-    if !ours || std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() {
+    if !crate::owns_service("DUCKY_START_SWEEP_OWNER") || std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() {
         return;
     }
     tokio::spawn(async move {

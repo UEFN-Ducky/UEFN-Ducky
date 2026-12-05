@@ -25,6 +25,10 @@ fn the_supervisor_starts_it_health_answers_and_closing_stdin_ends_it() {
         cfg.env.push((name.into(), tmp.display().to_string()));
     }
     cfg.env.push(("DUCKY_WORKFLOW_SCHEDULER".into(), "off".into()));
+    // Not the app's background services: no site calls, no UEFN revived from a test.
+    for name in ["DUCKY_PRESENCE_OWNER", "DUCKY_USAGE_SENDER", "DUCKY_UEFN_WATCH", "DUCKY_APP_SERVICES", "DUCKY_START_SWEEP_OWNER"] {
+        cfg.env.push((name.into(), "off".into()));
+    }
     let mut sup = Supervisor::start(cfg).unwrap();
     let hello = sup.hello().unwrap().clone();
     assert!(hello.protocol_ok() && hello.port != 0, "{hello:?}");

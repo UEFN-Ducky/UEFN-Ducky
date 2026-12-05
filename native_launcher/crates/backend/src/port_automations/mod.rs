@@ -47,14 +47,6 @@ pub fn methods() -> HashMap<&'static str, Method> {
     }
 }
 
-/// `scheduler.start_scheduler` at app start. Two schedulers would start each due workflow
-/// twice, so Rust's runs only once the launcher names it (`DUCKY_WORKFLOW_SCHEDULER=rust`).
-pub fn start(api: Arc<Api>) {
-    if std::env::var("DUCKY_WORKFLOW_SCHEDULER").is_ok_and(|who| who == "rust") {
-        scheduler::start_scheduler(api);
-    }
-}
-
 /// Under the parity tests only: `/__rs/automations/tick` runs one scheduler tick now.
 pub fn routes(api: Arc<Api>) -> Router {
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
