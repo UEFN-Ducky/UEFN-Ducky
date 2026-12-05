@@ -478,7 +478,7 @@ pub fn hello_line(port: u16) -> String {
 pub type LauncherCalls = tokio::sync::mpsc::UnboundedReceiver<Value>;
 
 /// The supervisor's line cap: a longer result line would be dropped and its page call hang.
-const MAX_LINE: usize = 1024 * 1024;
+const MAX_LINE: usize = 64 * 1024 * 1024;
 
 /// The contract's `result` line for one launcher call (an error when the answer is too big).
 fn result_line(id: &Value, out: Result<Value, String>) -> String {

@@ -12,8 +12,9 @@ pub const DEFAULT_BACKGROUND_COLOR: &str = "FF0A0A0A";
 /// `webview_app.py` sets this as the default WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS.
 pub const DEFAULT_ENV_BROWSER_ARGS: &str =
     "--auto-select-desktop-capture-source=creen --disable-features=WebRtcHideLocalIpsWithMdns";
-/// pywebview's edgechromium backend always puts this in the environment options.
-pub const PYWEBVIEW_OPTIONS_ARGS: &str = "--disable-features=ElasticOverscroll";
+/// pywebview's edgechromium backend always puts the first in the environment options. The
+/// app's own sounds (a chat done, an alert) play before the first click: no AudioContext warning.
+pub const PYWEBVIEW_OPTIONS_ARGS: &str = "--disable-features=ElasticOverscroll --autoplay-policy=no-user-gesture-required";
 /// Env var that opens a DevTools port, as in `webview_app.py`.
 pub const DEBUG_PORT_ENV: &str = "UEFN_DUCKY_WEBVIEW_DEBUG_PORT";
 
@@ -147,11 +148,9 @@ mod tests {
 
     #[test]
     fn browser_args_match_pywebview() {
-        assert_eq!(options_browser_args(None), "--disable-features=ElasticOverscroll");
-        assert_eq!(
-            options_browser_args(Some(9333)),
-            "--disable-features=ElasticOverscroll --remote-debugging-port=9333"
-        );
+        assert_eq!(options_browser_args(None), PYWEBVIEW_OPTIONS_ARGS);
+        assert!(PYWEBVIEW_OPTIONS_ARGS.contains("--autoplay-policy=no-user-gesture-required"));
+        assert_eq!(options_browser_args(Some(9333)), format!("{PYWEBVIEW_OPTIONS_ARGS} --remote-debugging-port=9333"));
         let d = browser_env_defaults();
         assert_eq!(d[0], ("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "FF0A0A0A"));
         assert_eq!(

@@ -19,7 +19,7 @@ pub const SHIM_JS: &str = include_str!("shim.js");
 
 /// The backend contract's line cap (`supervisor::protocol::MAX_LINE`): the backend drops a
 /// longer line unanswered, so the page would wait forever.
-pub const MAX_CALL_LINE: usize = 1024 * 1024;
+pub const MAX_CALL_LINE: usize = 64 * 1024 * 1024;
 
 /// Call ids minted by `shim.js`. Backend results with this prefix belong to the page.
 pub const PAGE_ID_PREFIX: &str = "js-";

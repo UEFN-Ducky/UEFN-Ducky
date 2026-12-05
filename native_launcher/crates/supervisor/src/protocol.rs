@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 
 pub const PROTOCOL_MIN: i64 = 1;
 pub const PROTOCOL_MAX: i64 = 1;
-pub const MAX_LINE: usize = 1024 * 1024;
+/// Only a guard against a runaway line: big chats and lists (1.3 MB seen) must pass.
+pub const MAX_LINE: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hello {
