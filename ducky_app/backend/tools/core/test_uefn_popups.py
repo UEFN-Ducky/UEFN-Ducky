@@ -20,7 +20,9 @@ _PC = pytest.mark.pc_only("UEFN's popups are pressed on the PC")
 
 
 def _img(name: str) -> Image.Image:
-    return Image.open(_FIX / f"{name}.png")
+    with Image.open(_FIX / f"{name}.png") as img:
+        img.load()
+    return img
 
 
 def _fake_clicks(monkeypatch, inject_pointer) -> None:

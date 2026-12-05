@@ -357,6 +357,8 @@ class RustBackend:
         except subprocess.TimeoutExpired:  # a slow CI runner still stopping its terminals
             self.proc.kill()
             self.proc.wait(timeout=10)
+        if self.proc.stdout is not None:
+            self.proc.stdout.close()
 
 
 def callers(rust_store: Any, repo: str, module: Any) -> tuple[Any, Any]:

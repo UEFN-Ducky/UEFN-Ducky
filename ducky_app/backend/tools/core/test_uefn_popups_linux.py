@@ -25,7 +25,8 @@ PID, MAIN, DIALOG = 4242, 0x400001, 0x400007
 
 @pytest.fixture
 def wine(monkeypatch):
-    img = Image.open(_FIX / "data_loss_warning.png").convert("RGB")
+    with Image.open(_FIX / "data_loss_warning.png") as src:
+        img = src.convert("RGB")
     w, h = img.size
     windows = [
         {"xid": MAIN, "pid": PID, "title": "Unreal Editor for Fortnite", "cls": "x", "transient_for": 0, "modal": False,
@@ -64,7 +65,8 @@ def test_press_clicks_the_numbered_button_through_xtest(wine, monkeypatch) -> No
         wine["windows"].pop(1)  # the dialog closes
 
     monkeypatch.setattr(app_popups, "_x11_click", click)
-    buttons = popups.find_buttons(Image.open(_FIX / "data_loss_warning.png"))
+    with Image.open(_FIX / "data_loss_warning.png") as src:
+        buttons = popups.find_buttons(src)
     out = popups.press_button(DIALOG, 2)
     assert out["ok"] and out["closed"] and out["pressed"] == 2
     assert clicks == [(DIALOG, buttons[1]["nx"])]

@@ -19,7 +19,9 @@ _FIX = Path(__file__).resolve().parent / "testdata" / "popups"
 
 
 def _img(name: str) -> Image.Image:
-    return Image.open(_FIX / f"{name}.png")
+    with Image.open(_FIX / f"{name}.png") as img:
+        img.load()
+    return img
 
 
 def _popup(title: str, *, blocking: bool = True) -> dict:
@@ -46,7 +48,7 @@ def test_uefn_dialogs_still_read_the_same() -> None:
     for path in sorted(_FIX.glob("*.png")):
         if path.stem.startswith("premiere"):
             continue
-        img = Image.open(path)
+        img = _img(path.stem)
         assert len(ap.find_buttons_any(img)) == len(uefn_popups.find_buttons(img)), path.stem
 
 
