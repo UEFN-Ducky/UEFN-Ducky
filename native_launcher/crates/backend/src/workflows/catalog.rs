@@ -78,7 +78,8 @@ pub fn fields(raw: Option<&Value>) -> Value {
             for opt in opts {
                 match opt {
                     Value::Object(o) if o.get("id").is_some_and(truthy) || o.get("value").is_some_and(truthy) => {
-                        let oid = text(Some(o.get("id").filter(|v| truthy(v)).unwrap_or(&o["value"])));
+                        // `o["value"]` on a Map panics when the key is missing (1.2.538).
+                        let oid = text(o.get("id").filter(|v| truthy(v)).or(o.get("value")));
                         let label = Some(text(o.get("label"))).filter(|l| !l.is_empty()).unwrap_or_else(|| oid.clone());
                         clean.push(json!({"id": oid, "label": label}));
                     }
@@ -228,6 +229,12 @@ mod tests {
         assert_eq!(node["exec"], false);
         assert_eq!(node["outputs"], json!([{"id": "x", "label": "x", "type": "image"}]));
         assert!(plugin_node(&row, &HashSet::new(), "action", "").is_none());
+    }
+
+    #[test]
+    fn an_option_with_an_id_and_no_value_is_read() {
+        let out = fields(Some(&json!([{"id": "size", "options": [{"id": "1024x1024", "label": "1024×1024"}, {"id": "", "value": "v"}]}])));
+        assert_eq!(out[0]["options"], json!([{"id": "1024x1024", "label": "1024×1024"}, {"id": "v", "label": "v"}]));
     }
 
     #[test]
