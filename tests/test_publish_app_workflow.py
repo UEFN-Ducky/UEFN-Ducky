@@ -74,8 +74,8 @@ def test_verse_grammar_unpacks_and_a_real_release_needs_the_secret(tmp_path):
     import pytest
 
     bash = shutil.which("bash")
-    if not bash:
-        pytest.skip("no bash")
+    if not bash or "system32" in bash.lower():
+        pytest.skip("no bash (System32's is WSL's, which can't read a Windows path)")
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         data = b'{"scopeName": "source.verse"}'

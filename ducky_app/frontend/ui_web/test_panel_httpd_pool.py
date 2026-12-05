@@ -117,7 +117,6 @@ def test_chat_load_answers_while_normal_pool_is_busy(server):
         for f in futures:
             f.result()
         busy.shutdown()
-        busy.server_close()
 
 
 def test_silent_client_does_not_block_new_connections(server):

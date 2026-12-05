@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import io
 import json
 import os
 import sys
@@ -508,7 +509,14 @@ def main(argv: list[str] | None = None) -> int:
     ensure_plugins_loaded_async()
     if not only:
         threading.Thread(target=_start_tool_server, daemon=True, name="plugin-host-tool-server").start()
-    host.serve(sys.stdin)
+    # The request pipe on a descriptor of its own, standard input on NUL: a child process
+    # (a coding agent turn's `git status`) inherited the pipe the main thread sits reading,
+    # and on Windows hung until the next request came. Dec 4 2026: every coding agent turn
+    # in a git folder sat on it forever.
+    from frontend.native_host.headless import _private_stdin
+
+    pipe = _private_stdin()
+    host.serve(io.TextIOWrapper(pipe, encoding="utf-8") if pipe is not None else sys.stdin)
     return 0
 
 
