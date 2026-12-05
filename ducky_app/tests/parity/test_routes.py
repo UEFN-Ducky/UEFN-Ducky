@@ -51,6 +51,8 @@ SAMPLES: list[tuple[str, tuple[Any, ...]]] = [
     ("list_workspace_roots", ()),
     ("ui_rpc_pending_questions", ()),
 ]
+# Python's bodies are gone (Rust serves them alone): Rust must answer, Python must not.
+RUST_ONLY = {"list_folders", "list_conversations", "list_agent_profiles", "list_custom_verse_templates", "list_saved_agent_permissions"}
 
 
 def _ui_port_exe() -> Path | None:
@@ -121,7 +123,12 @@ def _call(origin: str, method: str, args: tuple[Any, ...]) -> tuple[int, Any, st
 def test_a_ported_method_is_answered_by_rust_as_python_would(ui_port, python, method, args) -> None:
     status, reply, tag = _call(ui_port, method, args)
     assert tag is None, f"{method} went to Python"
-    assert [status, reply] == plain(python.call(method, *args)), method
+    theirs = plain(python.call(method, *args))
+    if method in RUST_ONLY:
+        assert theirs[0] == 404, f"{method} is back in Python: compare it again"
+        assert status == 200 and isinstance(reply, dict), (method, status, reply)
+        return
+    assert [status, reply] == theirs, method
 
 
 def served_over_http(rust_store) -> list[str]:

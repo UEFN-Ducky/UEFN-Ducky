@@ -67,10 +67,14 @@ def test_boot_trace_names_the_slowest_plugin() -> None:
 
     traced: list[dict] = []
     ids = ["quickone", "slowone"]
+    # An earlier test's load thread can trace its own plugins_load late, into this patch.
+    def ours(row: dict) -> bool:
+        return row["name"] == "plugins_load" and "slowone" in row.get("slowest", {})
+
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         _write_plugin(root, "quickone", "def register(api):\n    pass\n")
-        _write_plugin(root, "slowone", "def register(api):\n    import time\n    time.sleep(0.3)\n")
+        _write_plugin(root, "slowone", "def register(api):\n    import time\n    time.sleep(1.5)\n")
         with (
             patch.object(boot, "appdata_uefn_plugins_dir", lambda: root),
             patch.object(boot, "get_enabled_plugin_ids", lambda: ids),
@@ -91,14 +95,14 @@ def test_boot_trace_names_the_slowest_plugin() -> None:
             try:
                 assert boot.ensure_plugins_loaded(timeout=20.0) is True
                 deadline = time.monotonic() + 5  # the trace is written just after the load is marked done
-                while not traced and time.monotonic() < deadline:
+                while not any(ours(t) for t in traced) and time.monotonic() < deadline:
                     time.sleep(0.01)
             finally:
                 state._REGISTERED.difference_update(ids)
-    row = next(t for t in traced if t["name"] == "plugins_load")
+    row = next(t for t in traced if ours(t))
     assert list(row["slowest"]) == ["slowone", "quickone"]
-    assert row["slowest"]["slowone"] >= 300 > row["slowest"]["quickone"]
-    assert row["register_ms"] >= 300 and row["import_ms"] >= 0
+    assert row["slowest"]["slowone"] >= 1500 > row["slowest"]["quickone"]
+    assert row["register_ms"] >= 1500 and row["import_ms"] >= 0
     assert row["duration_ms"] >= row["register_ms"]
 
 
