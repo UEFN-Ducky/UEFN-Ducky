@@ -493,7 +493,7 @@ _QUIET_PIPE_CHILD = textwrap.dedent(
         done.set()
 
     threading.Thread(target=work, daemon=True).start()
-    stream = headless._private_stdin()
+    stream = headless.private_stdin()
     out["moved"] = stream is not None
     t0 = time.perf_counter()
     line = (stream or sys.stdin.buffer).readline()
@@ -542,6 +542,6 @@ def test_a_silent_launcher_pipe_holds_no_library_load_and_no_thread_start(tmp_pa
 
 def test_the_backend_reads_the_launcher_through_the_private_pipe() -> None:
     source = inspect.getsource(headless.run_backend)
-    assert "_private_stdin() or _std_binary(\"stdin\")" in source
+    assert "private_stdin() or _std_binary(\"stdin\")" in source
     if sys.platform != "win32":
-        assert headless._private_stdin() is None
+        assert headless.private_stdin() is None

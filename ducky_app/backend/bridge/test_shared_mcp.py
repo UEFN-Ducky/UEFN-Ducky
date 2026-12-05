@@ -748,8 +748,9 @@ def test_an_adapter_reconnects_when_the_daemon_dies(monkeypatch, tmp_path) -> No
 
     in_r, in_w = os.pipe()
     out_r, out_w = os.pipe()
-    monkeypatch.setattr(ad.sys, "stdin", SimpleNamespace(buffer=os.fdopen(in_r, "rb", buffering=0)))
-    monkeypatch.setattr(ad.sys, "stdout", SimpleNamespace(buffer=os.fdopen(out_w, "wb", buffering=0)))
+    stdin, stdout = os.fdopen(in_r, "rb", buffering=0), os.fdopen(out_w, "wb", buffering=0)
+    monkeypatch.setattr(ad.sys, "stdin", SimpleNamespace(buffer=stdin))
+    monkeypatch.setattr(ad.sys, "stdout", SimpleNamespace(buffer=stdout))
     writer = os.fdopen(in_w, "wb", buffering=0)
     reader = os.fdopen(out_r, "rb", buffering=0)
     replies: list[dict] = []
@@ -762,7 +763,8 @@ def test_an_adapter_reconnects_when_the_daemon_dies(monkeypatch, tmp_path) -> No
                 line, buf = buf.split(b"\n", 1)
                 replies.append(json.loads(line))
 
-    threading.Thread(target=_read_replies, daemon=True).start()
+    replying = threading.Thread(target=_read_replies, daemon=True)
+    replying.start()
     relay = threading.Thread(target=ad.run, args=(["--port", "4200"],), daemon=True)
     relay.start()
 
@@ -792,6 +794,10 @@ def test_an_adapter_reconnects_when_the_daemon_dies(monkeypatch, tmp_path) -> No
     finally:
         writer.close()
         relay.join(timeout=5)
+        stdin.close()
+        stdout.close()  # the reader sees the end
+        replying.join(timeout=5)
+        reader.close()
         for daemon in replacements:
             daemon.kill()
     assert not relay.is_alive()
@@ -821,8 +827,9 @@ def test_an_adapter_outlives_a_long_ducky_restart(monkeypatch, tmp_path) -> None
 
     in_r, in_w = os.pipe()
     out_r, out_w = os.pipe()
-    monkeypatch.setattr(ad.sys, "stdin", SimpleNamespace(buffer=os.fdopen(in_r, "rb", buffering=0)))
-    monkeypatch.setattr(ad.sys, "stdout", SimpleNamespace(buffer=os.fdopen(out_w, "wb", buffering=0)))
+    stdin, stdout = os.fdopen(in_r, "rb", buffering=0), os.fdopen(out_w, "wb", buffering=0)
+    monkeypatch.setattr(ad.sys, "stdin", SimpleNamespace(buffer=stdin))
+    monkeypatch.setattr(ad.sys, "stdout", SimpleNamespace(buffer=stdout))
     writer = os.fdopen(in_w, "wb", buffering=0)
     reader = os.fdopen(out_r, "rb", buffering=0)
     replies: list[dict] = []
@@ -835,7 +842,8 @@ def test_an_adapter_outlives_a_long_ducky_restart(monkeypatch, tmp_path) -> None
                 line, buf = buf.split(b"\n", 1)
                 replies.append(json.loads(line))
 
-    threading.Thread(target=_read_replies, daemon=True).start()
+    replying = threading.Thread(target=_read_replies, daemon=True)
+    replying.start()
     relay = threading.Thread(target=ad.run, args=(["--port", "4200"],), daemon=True)
     relay.start()
 
@@ -872,6 +880,10 @@ def test_an_adapter_outlives_a_long_ducky_restart(monkeypatch, tmp_path) -> None
     finally:
         writer.close()
         relay.join(timeout=5)
+        stdin.close()
+        stdout.close()  # the reader sees the end
+        replying.join(timeout=5)
+        reader.close()
         if second is not None:
             second.kill()
     assert not relay.is_alive()
@@ -909,8 +921,9 @@ def test_an_adapter_keeps_asking_a_running_app_that_said_starting(monkeypatch, t
 
     in_r, in_w = os.pipe()
     out_r, out_w = os.pipe()
-    monkeypatch.setattr(ad.sys, "stdin", SimpleNamespace(buffer=os.fdopen(in_r, "rb", buffering=0)))
-    monkeypatch.setattr(ad.sys, "stdout", SimpleNamespace(buffer=os.fdopen(out_w, "wb", buffering=0)))
+    stdin, stdout = os.fdopen(in_r, "rb", buffering=0), os.fdopen(out_w, "wb", buffering=0)
+    monkeypatch.setattr(ad.sys, "stdin", SimpleNamespace(buffer=stdin))
+    monkeypatch.setattr(ad.sys, "stdout", SimpleNamespace(buffer=stdout))
     writer = os.fdopen(in_w, "wb", buffering=0)
     reader = os.fdopen(out_r, "rb", buffering=0)
     replies: list[dict] = []
@@ -923,7 +936,8 @@ def test_an_adapter_keeps_asking_a_running_app_that_said_starting(monkeypatch, t
                 line, buf = buf.split(b"\n", 1)
                 replies.append(json.loads(line))
 
-    threading.Thread(target=_read_replies, daemon=True).start()
+    replying = threading.Thread(target=_read_replies, daemon=True)
+    replying.start()
     relay = threading.Thread(target=ad.run, args=(["--port", "4200"],), daemon=True)
     relay.start()
     try:
@@ -940,6 +954,10 @@ def test_an_adapter_keeps_asking_a_running_app_that_said_starting(monkeypatch, t
     finally:
         writer.close()
         relay.join(timeout=5)
+        stdin.close()
+        stdout.close()  # the reader sees the end
+        replying.join(timeout=5)
+        reader.close()
         for daemon in replacements:
             daemon.kill()
     assert len(asks) == 3 and len(replacements) == 1  # joined as soon as the app started one

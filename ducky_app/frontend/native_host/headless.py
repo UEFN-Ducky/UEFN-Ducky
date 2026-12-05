@@ -251,7 +251,7 @@ def _std_binary(which: str) -> IO[bytes] | None:
         return None
 
 
-def _private_stdin() -> IO[bytes] | None:
+def private_stdin() -> IO[bytes] | None:
     """The launcher's pipe on a descriptor of its own, with standard input pointed at NUL.
 
     The main thread sits in a read on that pipe for as long as the launcher is quiet (it
@@ -428,7 +428,7 @@ def run_backend(
 
     out = stdout if stdout is not None else _std_binary("stdout")
     # No stdout: stop before stdin's pipe is moved, or the moved pipe is left open behind us.
-    inp = None if out is None else stdin if stdin is not None else (_private_stdin() or _std_binary("stdin"))
+    inp = None if out is None else stdin if stdin is not None else (private_stdin() or _std_binary("stdin"))
     if out is None or inp is None:
         _log.error("--backend needs the launcher's stdin and stdout pipes")
         return EXIT_START_FAILED

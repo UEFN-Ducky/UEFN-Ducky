@@ -148,6 +148,8 @@ class _PanelServer(ThreadingHTTPServer):
             else:
                 handler.serve_next()
                 handler.finish()
+        except ConnectionError:  # the client hung up a kept-alive connection: not an error
+            handler = None
         except Exception:
             self.handle_error(request, client_address)
             handler = None
