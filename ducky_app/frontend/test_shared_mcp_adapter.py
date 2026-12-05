@@ -156,8 +156,9 @@ def test_progress_from_the_daemon_reaches_the_cli(monkeypatch, app_data) -> None
     threading.Thread(target=_daemon, daemon=True).start()
     in_r, in_w = os.pipe()
     out_r, out_w = os.pipe()
-    monkeypatch.setattr(ad.sys, "stdin", SimpleNamespace(buffer=os.fdopen(in_r, "rb", buffering=0)))
-    monkeypatch.setattr(ad.sys, "stdout", SimpleNamespace(buffer=os.fdopen(out_w, "wb", buffering=0)))
+    stdin, stdout = os.fdopen(in_r, "rb", buffering=0), os.fdopen(out_w, "wb", buffering=0)
+    monkeypatch.setattr(ad.sys, "stdin", SimpleNamespace(buffer=stdin))
+    monkeypatch.setattr(ad.sys, "stdout", SimpleNamespace(buffer=stdout))
     writer, reader = os.fdopen(in_w, "wb", buffering=0), os.fdopen(out_r, "rb", buffering=0)
     relay = threading.Thread(target=ad.run, args=(["--port", "4200"],), daemon=True)
     relay.start()
@@ -180,6 +181,8 @@ def test_progress_from_the_daemon_reaches_the_cli(monkeypatch, app_data) -> None
         writer.close()
         relay.join(timeout=5)
         listen.close()
+        for f in (stdin, stdout, reader):
+            f.close()
 
 
 def test_each_dedicated_fallback_is_counted(monkeypatch, app_data) -> None:
@@ -259,8 +262,9 @@ class _Agent:
 
         in_r, in_w = os.pipe()
         out_r, out_w = os.pipe()
-        monkeypatch.setattr(ad.sys, "stdin", SimpleNamespace(buffer=os.fdopen(in_r, "rb", buffering=0)))
-        monkeypatch.setattr(ad.sys, "stdout", SimpleNamespace(buffer=os.fdopen(out_w, "wb", buffering=0)))
+        self._ends = (os.fdopen(in_r, "rb", buffering=0), os.fdopen(out_w, "wb", buffering=0))
+        monkeypatch.setattr(ad.sys, "stdin", SimpleNamespace(buffer=self._ends[0]))
+        monkeypatch.setattr(ad.sys, "stdout", SimpleNamespace(buffer=self._ends[1]))
         self._writer = os.fdopen(in_w, "wb", buffering=0)
         self._lines: queue.Queue = queue.Queue()
         self.result: list = []
@@ -268,11 +272,12 @@ class _Agent:
 
         def _read() -> None:
             buf = b""
-            while chunk := reader.read(65536):
-                buf += chunk
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    self._lines.put(line)
+            with reader:
+                while chunk := reader.read(65536):
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        self._lines.put(line)
 
         threading.Thread(target=_read, daemon=True).start()
         self._relay = threading.Thread(target=lambda: self.result.append(ad.run(["--port", "4200"])), daemon=True)
@@ -299,6 +304,8 @@ class _Agent:
     def close(self) -> None:
         self._writer.close()
         self._relay.join(timeout=5)
+        for end in self._ends:  # stdout's close is the reader's EOF: it closes its own end
+            end.close()
 
 
 def _host(app_data, serve_conn, slot: str = "0"):

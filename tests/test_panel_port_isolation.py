@@ -165,6 +165,7 @@ def test_automation_session_sends_zero_requests_to_fake_owner(tmp_path):
                 cwd=ROOT, env=env, capture_output=True, text=True, timeout=240)
         finally:
             server.shutdown()
+            server.server_close()
             thread.join(timeout=5)
     assert result.returncode == 0, result.stdout + result.stderr
     assert requests == [], requests

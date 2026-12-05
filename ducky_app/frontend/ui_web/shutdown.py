@@ -407,11 +407,12 @@ def watch_logind(on_exit: Callable[[], None], cmd: list[str] | None = None) -> N
     except OSError:
         return
     assert proc.stdout is not None
-    for line in proc.stdout:
-        if _prepare_for_shutdown(line):
-            proc.kill()
-            on_exit()
-            return
+    with proc:  # closes the pipe and reaps the monitor however this ends
+        for line in proc.stdout:
+            if _prepare_for_shutdown(line):
+                proc.kill()
+                on_exit()
+                return
 
 
 def start_tk_pump(make_root: Callable[[], Any]) -> Any:

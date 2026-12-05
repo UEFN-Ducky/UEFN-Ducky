@@ -70,6 +70,7 @@ def test_killing_the_app_kills_its_hosts(tmp_path):
     finally:
         app.kill()
         app.wait(10)
+        app.stdout.close()  # type: ignore[union-attr]
 
 
 class _Recorder:

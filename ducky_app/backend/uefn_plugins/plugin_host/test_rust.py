@@ -33,6 +33,7 @@ def backend(monkeypatch):
     monkeypatch.setenv(rust.ORIGIN_ENV, f"http://127.0.0.1:{srv.server_port}/")
     yield srv
     srv.shutdown()
+    srv.server_close()
 
 
 def test_call_returns_the_result(backend):

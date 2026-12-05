@@ -107,6 +107,7 @@ def site():
     s = Site()
     yield s
     s.server.shutdown()
+    s.server.server_close()
 
 
 @pytest.fixture

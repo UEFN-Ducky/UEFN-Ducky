@@ -83,7 +83,8 @@ def test_hicolor_icons_are_square_pngs():
 
     for size in (16, 32, 48, 64, 128, 256):
         icon = PACKAGING / "icons" / "hicolor" / f"{size}x{size}" / "apps" / "uefn-ducky.png"
-        assert PngImageFile(str(icon)).size == (size, size)
+        with PngImageFile(str(icon)) as png:
+            assert png.size == (size, size)
 
 
 def test_scheme_handler_args_parse():

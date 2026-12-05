@@ -206,6 +206,7 @@ def test_two_installs_started_at_once_from_two_processes_take_turns(monkeypatch,
     finally:
         other.kill()
         other.wait(10)
+        other.stdout.close()
     assert theirs["ok"] and here["ok"], (theirs, here)
     # This install started writing only once the other had finished writing, never in the middle.
     assert mine["in"] > theirs["out"], (mine, theirs)

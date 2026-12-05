@@ -99,7 +99,9 @@ def ui_port(rust_store, python, tmp_path):
     yield f"http://{addr}"
     proc.stdin.close()
     proc.wait(timeout=10)
+    proc.stdout.close()
     py_server.shutdown()
+    py_server.server_close()
 
 
 def _call(origin: str, method: str, args: tuple[Any, ...]) -> tuple[int, Any, str | None]:

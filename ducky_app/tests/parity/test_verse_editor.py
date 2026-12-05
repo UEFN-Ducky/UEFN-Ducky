@@ -692,8 +692,7 @@ class _WorkflowServer:
                 threading.Thread(target=self._serve, args=(link,), daemon=True).start()
 
     def _serve(self, link: socket.socket) -> None:
-        reader = link.makefile("rb")
-        with contextlib.suppress(OSError, ValueError, IndexError):
+        with link.makefile("rb") as reader, contextlib.suppress(OSError, ValueError, IndexError):
             while head := reader.readline():
                 reader.readline()
                 ask = json.loads(reader.read(int(head.split(b":")[1])))
@@ -716,8 +715,10 @@ class _WorkflowServer:
     def drop(self) -> None:
         """Every connection ends, as when UEFN closes."""
         while self.links:
+            link = self.links.pop()
             with contextlib.suppress(OSError):
-                self.links.pop().shutdown(socket.SHUT_RDWR)
+                link.shutdown(socket.SHUT_RDWR)
+            link.close()
 
     def close(self) -> None:
         # Linux keeps a socket listening while a thread waits in accept(): shutdown ends that

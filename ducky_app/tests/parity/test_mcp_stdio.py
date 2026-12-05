@@ -69,6 +69,8 @@ class Stdio:
         if self.proc.stdin is not None:
             self.proc.stdin.close()
         self.proc.wait(timeout=20)
+        if self.proc.stdout is not None:
+            self.proc.stdout.close()
 
 
 @pytest.fixture

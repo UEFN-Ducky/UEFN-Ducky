@@ -156,7 +156,8 @@ class Mcp:
     def close(self) -> None:
         try:
             self.proc.kill()
-        except OSError:
+            self.proc.communicate(timeout=10)  # reaps it and closes its pipes
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
 

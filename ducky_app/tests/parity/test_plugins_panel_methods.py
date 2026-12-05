@@ -90,13 +90,12 @@ def test_the_host_answers_and_pushes_as_the_app_did(tmp_path) -> None:
 
 @pytest.fixture
 def sidecar(tmp_path):
-    proc = subprocess.Popen(
+    with subprocess.Popen(
         [sys.executable, "-m", "backend.uefn_plugins.plugin_host.sidecar", "--plugin-host", "--skip", "nothing"],
         cwd=APP, env=_env(tmp_path), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-    )
-    yield proc
-    proc.kill()
-    proc.wait(10)
+    ) as proc:  # its exit closes the pipes and reaps it
+        yield proc
+        proc.kill()
 
 
 def _ask(proc, request: dict, events: list[dict]) -> dict:

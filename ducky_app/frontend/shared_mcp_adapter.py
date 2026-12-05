@@ -551,8 +551,13 @@ def _end_child(proc: subprocess.Popen) -> None:
     except (subprocess.TimeoutExpired, OSError):
         try:
             proc.kill()
-        except OSError:
+            proc.wait(5.0)
+        except (subprocess.TimeoutExpired, OSError):
             pass
+    try:
+        proc.stdout.close()  # type: ignore[union-attr]  # the child is gone: its reader sees EOF
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 def _start_child(bridge_args: list[str], client_init: dict | None) -> subprocess.Popen | None:

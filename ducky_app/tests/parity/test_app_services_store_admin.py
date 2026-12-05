@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import pytest
 
@@ -82,7 +83,7 @@ def test_export_writes_the_same_lines(rust_store, python):
     first, second = theirs["result"], ours["result"]
     assert first["ok"] and second["ok"] and first["rows"] == second["rows"]
     # each row's "updated" clock is when _seed_settings ran: not part of the comparison
-    read = lambda answer: re.sub(r'"updated": [\d.]+', '"updated": 0', open(answer["path"], encoding="utf-8").read())  # noqa: E731
+    read = lambda answer: re.sub(r'"updated": [\d.]+', '"updated": 0', Path(answer["path"]).read_text(encoding="utf-8"))  # noqa: E731
     assert read(second) == python.after("store_action", lambda: read(first))
 
 

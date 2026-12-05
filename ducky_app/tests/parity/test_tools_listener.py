@@ -61,6 +61,7 @@ def stand_in(monkeypatch):
     monkeypatch.setattr(client, "_discovered_port", port)
     yield port
     server.shutdown()
+    server.server_close()
 
 
 def _rust(rust: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:

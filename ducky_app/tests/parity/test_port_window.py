@@ -76,6 +76,7 @@ def shell(monkeypatch):
     monkeypatch.setenv("UEFN_DUCKY_PANEL_PORT", str(fake.port + 1))
     yield fake
     fake.server.shutdown()
+    fake.server.server_close()
 
 
 def _probe(rust, what: str, **body: Any) -> Any:

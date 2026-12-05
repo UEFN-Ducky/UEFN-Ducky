@@ -156,6 +156,7 @@ def test_cli_streams_reply_without_launching_the_app(tmp_path: Path) -> None:
         _quiet_after(server)
     finally:
         server.shutdown()
+        server.server_close()
 
 
 def test_reply_error_exits_and_stops_polling(tmp_path: Path) -> None:
@@ -170,6 +171,7 @@ def test_reply_error_exits_and_stops_polling(tmp_path: Path) -> None:
         _quiet_after(server)
     finally:
         server.shutdown()
+        server.server_close()
 
 
 def test_missing_reply_exits_without_a_tight_loop(tmp_path: Path) -> None:
@@ -188,6 +190,7 @@ def test_missing_reply_exits_without_a_tight_loop(tmp_path: Path) -> None:
         _quiet_after(server)
     finally:
         server.shutdown()
+        server.server_close()
 
 
 def test_closed_port_starts_the_app_once_then_exits(tmp_path: Path, closed_panel_port: int) -> None:
@@ -224,3 +227,4 @@ def test_repl_exit_does_not_poll(tmp_path: Path) -> None:
         _quiet_after(server)
     finally:
         server.shutdown()
+        server.server_close()

@@ -186,3 +186,4 @@ def test_the_real_windows_calls_reach_a_real_process(monkeypatch) -> None:
         assert busy_pc.raise_window_priority() in (0, 1)  # 0 inside a job that pins the priority
     finally:
         child.kill()
+        child.wait(10)

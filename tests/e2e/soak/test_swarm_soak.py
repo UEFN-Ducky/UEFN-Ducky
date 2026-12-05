@@ -471,3 +471,4 @@ def test_core_pinner_pins_the_root_and_children_started_later():
             p.kill()
         root.kill()
         root.wait(10)
+        root.stdout.close()

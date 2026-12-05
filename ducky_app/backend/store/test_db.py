@@ -537,7 +537,12 @@ def test_500_new_threads_connect_at_once_as_fast_as_sqlite_opens() -> None:
     # lazy and SELECT 1 never touches the file. On Linux that first read (WAL header, -shm map,
     # locks) is ~0.48 ms against 0.03 ms for the lazy open, so SELECT 1 measured no open at all
     # and the store looked 10x slower than SQLite (CI, Nov 23 2026); Windows' open is the slow part.
-    raw = _burst(lambda: sqlite3.connect(path, check_same_thread=False).execute("PRAGMA journal_mode").fetchone())
+    def plain_open() -> None:
+        conn = sqlite3.connect(path, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode").fetchone()
+        conn.close()
+
+    raw = _burst(plain_open)
     took = _burst(lambda: db.connect().execute("SELECT 1").fetchone())
     # 2x: the two bursts run apart, and a loaded Mac runner read 1.72 s against 0.97 s. The scan it
     # guards against held 74 threads for seconds.

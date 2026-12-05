@@ -156,8 +156,10 @@ def test_a_real_shells_bridge_types_echoes_reattaches_and_exits(rust_store) -> N
     started = _ok(rust_store, "/__rs/terminal_ws/start", {"argv": [sys.executable, "-u", "-c", _ECHO], "visible": True})
     assert "ws_url" in started, started
     sid, url = started["session_id"], started["ws_url"]
+    socks = []
     try:
         first = _connect(url)
+        socks.append(first)
         attach = _until(first, lambda seen: seen[-1]["type"] == "status")
         assert attach[-1]["alive"] is True and "ws_url" not in attach[-1], attach
         _send(first, {"type": "resize", "cols": 100, "rows": 30})
@@ -167,6 +169,7 @@ def test_a_real_shells_bridge_types_echoes_reattaches_and_exits(rust_store) -> N
 
         # A remounted tab: the newest client gets the whole history; the one before is closed.
         second = _connect(url)
+        socks.append(second)
         again = _until(second, lambda seen: seen[-1]["type"] == "status")
         assert [m["type"] for m in again] == ["output", "status"] and "got:hello" in again[0]["data"], again
         first.settimeout(5)
@@ -186,6 +189,9 @@ def test_a_real_shells_bridge_types_echoes_reattaches_and_exits(rust_store) -> N
         ended = _until(second, lambda seen: seen[-1]["type"] == "exit")
         assert ended[-1]["code"] == 0, ended
         late = _connect(url)
+        socks.append(late)
         assert [m["type"] for m in _until(late, lambda seen: seen[-1]["type"] == "exit")][-2:] == ["status", "exit"]
     finally:
+        for sock in socks:
+            sock.close()
         _ok(rust_store, "/__rs/terminal_ws/stop", {"session_id": sid})

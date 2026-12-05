@@ -427,7 +427,8 @@ def run_backend(
         pass
 
     out = stdout if stdout is not None else _std_binary("stdout")
-    inp = stdin if stdin is not None else (_private_stdin() or _std_binary("stdin"))
+    # No stdout: stop before stdin's pipe is moved, or the moved pipe is left open behind us.
+    inp = None if out is None else stdin if stdin is not None else (_private_stdin() or _std_binary("stdin"))
     if out is None or inp is None:
         _log.error("--backend needs the launcher's stdin and stdout pipes")
         return EXIT_START_FAILED

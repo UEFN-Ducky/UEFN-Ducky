@@ -63,6 +63,7 @@ def fake_provider():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_address[1]}/", steps, sent
     server.shutdown()
+    server.server_close()
 
 
 def _event(e: dict) -> SimpleNamespace:

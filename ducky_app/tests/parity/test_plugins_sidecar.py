@@ -18,13 +18,12 @@ APP = Path(__file__).resolve().parents[2]
 @pytest.fixture
 def host(tmp_path):
     env = {**os.environ, "LOCALAPPDATA": str(tmp_path), "DUCKY_TESTS_ISOLATED_APPDATA": "1", "PYTHONPATH": str(APP)}
-    proc = subprocess.Popen(
+    with subprocess.Popen(
         [sys.executable, "-m", "backend.uefn_plugins.plugin_host.sidecar", "--plugin-host", "--skip", "nothing"],
         cwd=APP, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-    )
-    yield proc
-    proc.kill()
-    proc.wait(10)
+    ) as proc:  # its exit closes the pipes and reaps it
+        yield proc
+        proc.kill()
 
 
 def _ask(proc, request: dict) -> dict:

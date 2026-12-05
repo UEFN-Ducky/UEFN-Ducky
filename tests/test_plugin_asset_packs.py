@@ -110,6 +110,7 @@ def test_300mb_pack_resumes_after_interrupt_and_unpacks(tmp_path, monkeypatch):
         second = asset_packs.ensure_packs("webx", manifest, lambda p: url)
     finally:
         server.shutdown()
+        server.server_close()
     assert second["ok"], second
     assert seen == ["", f"bytes={100 * 1024 * 1024}-"]
     folder = asset_packs.asset_pack_path("webx", "toolchain-win64")
@@ -140,6 +141,7 @@ def test_wrong_hash_is_refused_and_deleted(tmp_path):
         out = asset_packs.ensure_packs("webx", manifest, lambda p: url)
     finally:
         server.shutdown()
+        server.server_close()
     assert not out["ok"]
     assert "sha256" in out["error"]
     assert out["packs"][0]["state"] == "failed"
@@ -158,6 +160,7 @@ def test_zip_pack_lands_and_other_platforms_are_skipped(tmp_path):
         out = asset_packs.ensure_packs("webx", manifest, lambda p: url)
     finally:
         server.shutdown()
+        server.server_close()
     assert out["ok"] and [r["id"] for r in out["packs"]] == ["sdk"]
     folder = asset_packs.asset_pack_path("webx", "sdk")
     assert (folder / "bin" / "slangc.txt").read_text() == "slangc 2025.1"

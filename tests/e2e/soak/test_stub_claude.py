@@ -161,6 +161,7 @@ def test_a_control_request_interrupt_ends_the_turn_marked_interrupted(world):
         rest, _ = proc.communicate(timeout=15)
     finally:
         proc.kill()
+        proc.communicate(timeout=10)  # reaps it and closes its pipes
     lines += rest.splitlines()
     parsed = [json.loads(x) for x in lines if x.strip()]
     assert any(p["type"] == "control_response" and p["response"]["request_id"] == "r1" for p in parsed)
@@ -243,7 +244,7 @@ def test_memory_knob_holds_the_memory(world):
         assert max(p.memory_info().rss for p in [root, *root.children(recursive=True)]) > 64 * 1024 * 1024
     finally:
         proc.kill()
-        proc.wait(10)
+        proc.communicate(timeout=10)  # reaps it and closes its pipes
 
 
 def test_sleep_command_runs_the_stubs_own_python_in_powershell():
