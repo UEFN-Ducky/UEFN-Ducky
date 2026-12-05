@@ -7,10 +7,10 @@
 //! was closed; an interval fires once as soon as its time has passed since the last run
 //! (however long ago), and at once on a workflow that never ran.
 //!
-//! ponytail: the store here is Local only, so `shared.background` (a round for shared
-//! spaces this PC runs schedules of) has nothing to do; it comes with the spaces provider.
+//! Every 15 minutes a space whose scheduled or triggered workflows run on this PC gets a
+//! sync round ([`background_rounds`]), so an edit made on another PC arrives here.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -18,7 +18,8 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use super::graph::text;
+use super::catalog::{plugins, trigger_types};
+use super::graph::{text, trigger_of};
 use super::runner::{self, live_runs, Start};
 use super::store::{self, LOCAL};
 use crate::api::Api;
@@ -186,10 +187,50 @@ fn start(api: &Arc<Api>, workflow_id: &str, starter_id: &str) -> bool {
     true
 }
 
+/// `shared.BACKGROUND_EVERY_S`.
+const BACKGROUND_EVERY: f64 = 15.0 * 60.0;
+static LAST_BACKGROUND: Mutex<Option<HashMap<String, f64>>> = Mutex::new(None);
+
+/// `shared.background`: the spaces due a round now (each every 15 minutes) among those
+/// this PC runs an enabled scheduled or triggered shared workflow of.
+fn background_due(workflows: &[Value], triggers: &std::collections::HashSet<String>, now: f64) -> Vec<String> {
+    let spaces: BTreeSet<String> = workflows
+        .iter()
+        .filter(|wf| wf["owner"]["kind"] == "shared" && truthy(&wf["enabled"]) && truthy(&wf["run_here"]))
+        .filter(|wf| matches!(trigger_of(wf["graph"]["nodes"].as_array().map_or(&[][..], Vec::as_slice), triggers)["kind"].as_str(), Some("schedule" | "event")))
+        .map(|wf| text(wf["owner"].get("id")))
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut last = LAST_BACKGROUND.lock().unwrap_or_else(|e| e.into_inner());
+    let last = last.get_or_insert_with(HashMap::new);
+    let due: Vec<String> = spaces.into_iter().filter(|s| now - last.get(s).copied().unwrap_or(0.0) >= BACKGROUND_EVERY).collect();
+    for space in &due {
+        last.insert(space.clone(), now);
+    }
+    due
+}
+
+/// [`background_due`]'s rounds, in the background; the editor hears when one changed something.
+async fn background_rounds(api: &Arc<Api>, workflows: &[Value], now: f64) {
+    if !workflows.iter().any(|wf| wf["owner"]["kind"] == "shared" && truthy(&wf["run_here"])) {
+        return;
+    }
+    let due = background_due(workflows, &trigger_types(&plugins(api).await), now);
+    if !due.is_empty() {
+        let api = api.clone();
+        tokio::spawn(async move {
+            if store::sync_rounds(&due, false).await.0 {
+                store::announce(&api);
+            }
+        });
+    }
+}
+
 /// `_tick`: start every workflow whose schedule is due; gives the ids it started.
 pub async fn tick(api: &Arc<Api>) -> Result<Vec<String>, String> {
     let workflows = store::all_workflows(api).await?;
     let now = crate::store::now();
+    background_rounds(api, &workflows, now).await;
     let due = tokio::task::spawn_blocking(move || due_starts(&workflows, now, &local_clock)).await.map_err(|e| e.to_string())?;
     let api = api.clone();
     // The live-runs read is a file read: off the async threads.
@@ -226,6 +267,18 @@ mod tests {
     use serde_json::json;
 
     const MONDAY_0930: Clock = Clock { minute: 30, hour: 9, day: 3, month: 11, dow: 1 };
+
+    #[test]
+    fn a_space_this_pc_runs_schedules_of_syncs_every_15_minutes() {
+        let cron = json!({"nodes": [{"id": "c", "type": "start.cron", "config": {"interval_seconds": 60}}]});
+        let wf = |space: &str, run_here: bool| json!({"owner": {"id": space, "kind": "shared"}, "enabled": true, "run_here": run_here, "graph": cron});
+        let manual = json!({"owner": {"id": "bg-manual", "kind": "shared"}, "enabled": true, "run_here": true, "graph": {"nodes": [{"id": "m", "type": "start.manual"}]}});
+        let all = [wf("bg-a", true), wf("bg-b", false), manual];
+        let none = std::collections::HashSet::new();
+        assert_eq!(background_due(&all, &none, 10_000.0), ["bg-a"]);
+        assert!(background_due(&all, &none, 10_000.0 + 60.0).is_empty());
+        assert_eq!(background_due(&all, &none, 10_000.0 + BACKGROUND_EVERY), ["bg-a"]);
+    }
 
     #[test]
     fn fields_read_as_crons_do() {

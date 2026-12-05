@@ -1,8 +1,7 @@
 //! Folder bundles (`backend/automations/bundles.py`): a folder of workflows, nested and
 //! empty folders included, as one value, so a tree can be exported, kept as a template
-//! and made again with every Run workflow step pointing at the right workflow.
-//! ponytail: `copy_workflow_folder` (mostly a move to or from a shared space) stays on the
-//! Python backend with the spaces.
+//! and made again with every Run workflow step pointing at the right workflow, and a
+//! folder copied or moved between owners (Local, shared spaces).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -11,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use super::catalog::{node_specs, plugins};
 use super::graph::{folder_of, normalize_folder, normalize_graph, stripped, text};
-use super::store::{all_workflows, announce, db_save, discard, folders_of, listed_folders, owner_arg, owner_key, put_folders, refused, remember_folders, scope_for, LOCAL, SAVE};
+use super::store::{self, all_workflows, announce, db_save, discard, folders_of, has_code, is_local, listed_folders, owner_arg, owner_key, put_folders, refused, remember_folders, scope_for, LOCAL, SAVE, SHARED_REFUSAL};
 use crate::api::{uuid4, Api};
 use crate::store::pyjson::{py_eq, pystr, repr, truthy};
 
@@ -81,7 +80,7 @@ fn root_name(raw: Option<&Value>) -> String {
     folder_of(&text(raw).replace(['/', '\\'], " "))
 }
 
-fn join(parent: &str, rel: &str) -> String {
+pub(super) fn join(parent: &str, rel: &str) -> String {
     folder_of(&if !parent.is_empty() && !rel.is_empty() { format!("{parent}/{rel}") } else if parent.is_empty() { rel.to_string() } else { parent.to_string() })
 }
 
@@ -198,6 +197,9 @@ pub async fn import_bundle(api: &Api, bundle: &Value, owner: &str, parent_path: 
     let parent = folder_of(parent_path);
     scope_for(&key)?;
     let rows = clean["workflows"].as_array().cloned().unwrap_or_default();
+    if !is_local(&key)? && rows.iter().any(|row| has_code(&row["graph"])) {
+        return Err(SHARED_REFUSAL.into());
+    }
     let idmap: HashMap<String, String> = rows.iter().map(|row| (text(row.get("key")), uuid4())).collect();
     let fields = workflow_fields(api).await;
     let outside: BTreeSet<String> = rows.iter().flat_map(|row| calls_of(&row["graph"], &fields)).filter(|r| mapped(&json!(r), &idmap).is_none()).collect();
@@ -230,6 +232,51 @@ pub async fn import_bundle(api: &Api, bundle: &Value, owner: &str, parent_path: 
     announce(api);
     let made: Vec<Value> = rows.iter().map(|row| json!({"key": row["key"], "id": idmap[&text(row.get("key"))], "name": row["name"]})).collect();
     Ok(json!({"folder": root, "owner": key, "outside": outside, "workflows": made}))
+}
+
+/// `copy_folder`: folder `path` of `owner_from` with everything in it, nested as it is,
+/// into `owner_to`/`parent_path`. A copy gets new ids with its Run workflow steps
+/// re-pointed and its code approvals carried; a move to another owner keeps every id
+/// ([`store::move_tree`]); inside one owner a move is a folder move. [`import_bundle`]'s
+/// shape plus `moved`.
+pub async fn copy_folder(api: &Arc<Api>, owner_from: &str, path: &str, owner_to: &str, parent_path: &str, moving: bool) -> Result<Value, String> {
+    let (from, to) = (owner_arg(owner_from), owner_arg(owner_to));
+    store::check_owner(api, &from).await?;
+    store::check_owner(api, &to).await?;
+    let src = folder_of(path);
+    if src.is_empty() {
+        return Err("Choose a folder to copy".into());
+    }
+    let parent = folder_of(parent_path);
+    if moving && from == to {
+        if parent == src.rsplit_once('/').map_or("", |(head, _)| head) {
+            return Ok(json!({"folder": src, "owner": to, "outside": [], "workflows": [], "moved": 0}));
+        }
+        let dst = free_folder(api, &to, &parent, src.rsplit('/').next().unwrap_or_default()).await?;
+        let args = json!({"path": src, "new_path": dst, "owner": from}).as_object().cloned().unwrap_or_default();
+        let moved = store::move_workflow_folder(api.clone(), args).await?;
+        if moved["ok"] != true {
+            return Err(text(moved.get("error")));
+        }
+        return Ok(json!({"folder": dst, "owner": to, "outside": [], "workflows": [], "moved": moved["moved"]}));
+    }
+    let Some(bundle) = export_folder(api, &from, &src).await? else { return Err("folder not found".into()) };
+    if moving {
+        return store::move_tree(api, &bundle, &from, &src, &to, &parent).await;
+    }
+    let mut out = import_bundle(api, &bundle, &to, &parent, None).await?;
+    for row in out["workflows"].as_array().cloned().unwrap_or_default() {
+        let (old, new) = (text(row.get("key")), text(row.get("id")));
+        let Some(copied) = store::get_workflow(api, &new).await? else { continue };
+        for node in copied["graph"]["nodes"].as_array().into_iter().flatten().filter(|n| n["type"] == store::CODE_TYPE) {
+            let (nid, sha) = (text(node.get("id")), text(node["config"].get("code_sha")));
+            if !sha.is_empty() && store::code_approved(api, &old, &nid, &sha).await {
+                store::approve_code(api, &new, &nid, &sha, "copy").await?;
+            }
+        }
+    }
+    out["moved"] = json!(0);
+    Ok(out)
 }
 
 pub async fn export_workflow_folder(api: Arc<Api>, args: Fields) -> Result<Value, String> {

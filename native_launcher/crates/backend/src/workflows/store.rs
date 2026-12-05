@@ -7,9 +7,10 @@
 //! The doc is stored exactly as Python stores it (`_DOC_FIELDS`, canonical JSON), so a
 //! workflow saved by either backend opens in the other with every node and wire.
 //! Owners are Local and every shared space this PC keeps a copy of ([`owners`]). Every
-//! read happens here. A write that lands in a space (save, folder list, delete, copy) goes
-//! to the plugin host's store ([`in_space`]): it holds the spaces provider, the space's
-//! locks and write groups, and the sync that sends the change. The old `automations`
+//! read and write happens here. A write to a space's copy is queued to push (`dirty`) and
+//! goes through the team engine's checks around it ([`team_write`]): the plugin host holds
+//! the space's locks, write groups, presence and sync, so with no host a space's workflows
+//! can't change (its reads still work). The old `automations`
 //! table is claimed by the first unlocked account ([`claim_legacy`]); while the account is
 //! locked it is refused ([`LEGACY`]).
 //! ponytail: `DUCKY_STORE_BACKEND=files` (the old JSON folder) is not read here.
@@ -26,7 +27,7 @@ use super::catalog::{plugins, trigger_types};
 use super::graph::{folder_of, keep_runs, moved_path, normalize_folder, normalize_graph, signature_of, sort_folders, stripped, text, trigger_of};
 use crate::api::settings::failed;
 use crate::api::{uuid4, Api};
-use crate::plugins::scopes::valid_space_id;
+use crate::plugins::scopes::{valid_space_id, SHARED_SEAL_OVERHEAD};
 use crate::plugins::spaces::shared_scope_from;
 use crate::store::account::{self, LOCAL as SIGNED_OUT, LOCKED};
 use crate::store::pyjson::{dumps, float, float_repr, sorted, truthy};
@@ -44,7 +45,10 @@ const DOC_MAX_BYTES: usize = 1024 * 1024;
 const DOC_FIELDS: [&str; 8] = ["id", "name", "description", "enabled", "folder", "graph", "updated", "created_by"];
 pub const CODE_TYPE: &str = "code.js";
 const LOCKED_REASON: &str = "Waiting for your account's data key. Read-only until you're back online.";
-const NO_PERMISSION: &str = "This account can't change these workflows.";
+pub const NO_PERMISSION: &str = "This account can't change these workflows.";
+pub const SHARED_REFUSAL: &str = "Custom code runs in Local workflows for now.";
+const AMBIGUOUS: &str = "More than one copy on this PC has this workflow's id, so it isn't clear which one you mean. Restart UEFN Ducky and try again.";
+const NO_HOST: &str = "The plugin host is not running, so shared spaces can't change right now.";
 /// Space states whose workflows are locked on this PC (not listed, never run).
 const UNLISTED: [&str; 2] = ["unavailable", "lost"];
 const STALE: &str = "This workflow was changed somewhere else (an agent or another window) after this copy was opened, so this change was not saved over it.";
@@ -126,8 +130,19 @@ impl Scope {
         self.entropy.as_deref().ok_or_else(|| LOCKED_REASON.to_string())
     }
 
+    /// Sealed for this account. Whether the owner may change is the caller's check
+    /// ([`allowed`]): this PC's run log of a read-only space's workflow is still sealed.
     fn seal(&self, value: &str) -> Result<String, String> {
-        seal::seal_text(value, self.writable()?).map_err(failed)
+        seal::seal_text(value, self.entropy.as_deref().ok_or(LOCKED_REASON)?).map_err(failed)
+    }
+
+    /// `_max_bytes`: a shared copy's limit is what still fits once sealed for the server.
+    fn max_bytes(&self) -> usize {
+        DOC_MAX_BYTES - if self.shared() { SHARED_SEAL_OVERHEAD } else { 0 }
+    }
+
+    fn too_big(&self) -> &'static str {
+        if self.shared() { "too big to share" } else { "over 1 MB" }
     }
 
     /// A sealed JSON value of this account (None: locked, or not one of its own).
@@ -240,7 +255,7 @@ async fn held_unlisted(s: &Store, local: &Scope, workflow_id: &str) -> Result<Op
 }
 
 /// `scope_for`'s first question: is `owner` Local (`local`, `personal`, none)? A space id
-/// is not (the plugin host's store answers for it); anything else is no owner.
+/// is not; anything else is no owner.
 pub fn is_local(owner: &str) -> Result<bool, String> {
     let key = owner.trim();
     if key.is_empty() || key == LOCAL || key == PERSONAL {
@@ -256,28 +271,95 @@ pub(super) fn scope_for(owner: &str) -> Result<(), String> {
     is_local(owner).map(|_| ())
 }
 
-/// `owned.scope_for`: is `owner` Local? A space this PC keeps a copy of is not (one the
-/// list leaves out refuses with why); any other id is no owner.
-pub async fn owner_is_local(api: &Api, owner: &str) -> Result<bool, String> {
-    if is_local(owner)? {
-        return Ok(true);
+/// `owned.scope_for`: the index in `owners` of `owner` (Local first). A space this PC
+/// keeps a copy of that the list leaves out refuses with why; any other id is no owner.
+async fn owner_index(s: &Store, owners: &[Scope], owner: &str) -> Result<usize, String> {
+    let key = owner_arg(owner);
+    if is_local(&key)? {
+        return Ok(0);
     }
-    let (s, local, key) = (store(api).await?, scope(api).await?, owner.trim());
-    match space_scopes(s, &local).await?.into_iter().find(|(scope, _)| scope.id == key) {
-        Some((_, true)) => Ok(false),
-        Some((scope, false)) => Err(text(scope.view.get("reason"))),
+    if let Some(i) = owners.iter().position(|o| o.is(&key)) {
+        return Ok(i);
+    }
+    match space_scopes(s, &owners[0]).await?.into_iter().find(|(scope, _)| scope.id == key) {
+        Some((scope, _)) => Err(text(scope.view.get("reason"))),
         None => Err(format!("unknown workflow owner: {key}")),
     }
 }
 
-/// One call to the plugin host's side of a shared space's workflows (`workflow_space`).
-/// `{ok: false, error}` comes back as the error.
-pub(crate) async fn in_space(op: &str, args: Value) -> Result<Value, String> {
-    let pool = crate::plugins::pool().ok_or_else(|| "The plugin host is not running, so shared spaces can't change right now.".to_string())?;
-    let asked = json!({"method": "workflow_space", "args": {"op": op, "args": args}});
-    let out = pool.shared.call("panel_method", asked, crate::plugins::PANEL_LIMIT).await?;
+/// `owned.writable`: refused while the owner is read-only here. A member who may not
+/// change a space's workflows reads the provider's own reason.
+async fn allowed(scope: &Scope) -> Result<(), String> {
+    match scope.writable() {
+        Err(why) if why == NO_PERMISSION && scope.shared() => {
+            let told = host_call("workflow_spaces", json!({})).await.ok().map(|out| text(out["refusals"].get(scope.id.as_str())));
+            Err(told.filter(|t| !t.is_empty()).unwrap_or(why))
+        }
+        other => other.map(|_| ()),
+    }
+}
+
+/// One method of the plugin host (`panel_methods.py`): it holds the spaces provider and
+/// the team engine. `{ok: false, error}` comes back as the error.
+pub(crate) async fn host_call(method: &str, args: Value) -> Result<Value, String> {
+    let pool = crate::plugins::pool().ok_or_else(|| NO_HOST.to_string())?;
+    let out = pool.shared.call("panel_method", json!({"method": method, "args": args}), crate::plugins::PANEL_LIMIT).await?;
     if out.get("ok") == Some(&Value::Bool(false)) {
         return Err(Some(text(out.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| "Not allowed".into()));
+    }
+    Ok(out)
+}
+
+tokio::task_local! {
+    /// Who writes inside [`as_agent`]: (`agent`, the ducky's name).
+    static WRITER: (String, String);
+}
+
+/// Writes made inside `run` are an agent's in a space's history and presence (`ducky`: its
+/// name); any other write is the person's (a panel call).
+pub async fn as_agent<F: std::future::Future>(ducky: String, run: F) -> F::Output {
+    WRITER.scope(("agent".into(), ducky), run).await
+}
+
+fn writer() -> (String, String) {
+    WRITER.try_with(Clone::clone).unwrap_or_else(|_| ("user".into(), String::new()))
+}
+
+/// `owned._team_write`: a write to a space's copy goes through the team engine's checks
+/// (refused while someone else holds the item's lock or the space is paused), in one
+/// write group whose id the row keeps, and presence says who edits it. A Local write is
+/// just `write` (no group).
+async fn team_write<T, F, Fut>(scope: &Scope, key: &str, message: &str, write: F) -> Result<T, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    if !scope.shared() {
+        return write(String::new()).await;
+    }
+    let (actor, ducky) = writer();
+    let item = json!({"space_id": scope.id, "plugin": DOC_PLUGIN, "kind": "doc", "key": key, "actor": actor, "ducky": ducky});
+    let mut asked = item.clone();
+    asked["message"] = json!(message.chars().take(200).collect::<String>());
+    let group = host_call("space_write_begin", asked).await?["group"].clone();
+    let out = write(group.as_str().unwrap_or_default().to_string()).await;
+    let mut done = item;
+    (done["group"], done["wrote"]) = (group, json!(out.is_ok()));
+    if let Err(why) = host_call("space_write_end", done).await {
+        // ponytail: the engine closes groups left open; the write itself landed or failed above.
+        eprintln!("finishing the write of {key} in {} failed: {why}", scope.id);
+    }
+    out
+}
+
+/// `owned.holders`: the owners holding a workflow under this id (more than one only for a
+/// duplicate id, which a delete or move by id alone must not guess at).
+async fn holders(s: &Store, owners: &[Scope], workflow_id: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for (i, scope) in owners.iter().enumerate() {
+        if find(s, scope, workflow_id).await?.is_some() {
+            out.push(i);
+        }
     }
     Ok(out)
 }
@@ -286,12 +368,34 @@ pub fn owner_key(wf: &Value) -> String {
     Some(text(wf.get("owner").and_then(|o| o.get("id")))).filter(|k| !k.is_empty()).unwrap_or_else(|| LOCAL.into())
 }
 
+/// Refuses an owner that isn't Local or a space on this PC's list, as `owner_index` does.
+pub(super) async fn check_owner(api: &Api, owner: &str) -> Result<(), String> {
+    let (s, owners) = (store(api).await?, owners(api).await?);
+    owner_index(s, &owners, owner).await.map(|_| ())
+}
+
 pub(super) fn owner_arg(owner: &str) -> String {
     Some(owner.trim().to_string()).filter(|o| !o.is_empty()).unwrap_or_else(|| LOCAL.into())
 }
 
 pub fn announce(api: &Api) {
     api.publish(vec![json!({"type": "graphs_changed"})]);
+}
+
+/// `shared._round`: one sync round of each space now (the plugin host's sync, for the
+/// account signed in there). Whether anything changed, and each failure.
+pub async fn sync_rounds(spaces: &[String], force: bool) -> (bool, Vec<String>) {
+    let (mut changed, mut errors) = (false, Vec::new());
+    for space in spaces {
+        match host_call("space_sync_round", json!({"space_id": space, "force": force})).await {
+            Ok(out) => {
+                changed |= truthy(&out["changed"]) || !truthy(&out["skipped"]);
+                errors.extend(Some(text(out.get("error"))).filter(|e| !e.is_empty()));
+            }
+            Err(why) => errors.push(why),
+        }
+    }
+    (changed, errors)
 }
 
 // --------------------------------------------------------------------------- docs
@@ -366,14 +470,17 @@ fn snapshot(doc: &Doc) -> Value {
 /// `owned.write`: the doc's synced part, and the saved copies in `versions`, in one write.
 async fn write(s: &Store, scope: &Scope, doc: &Doc, versions: &[&Doc]) -> Result<(), String> {
     let raw = encode_doc(&body(doc));
-    if raw.len() > DOC_MAX_BYTES {
-        return Err("This workflow is over 1 MB. Split it into smaller workflows.".into());
+    if raw.len() > scope.max_bytes() {
+        return Err(format!("This workflow is {}. Split it into smaller workflows.", scope.too_big()));
     }
     let wid = text(doc.get("id"));
-    put_doc(s, scope, &wid, raw, versions.iter().map(|v| (float(v.get("updated").unwrap_or(&Value::Null)).unwrap_or(0.0), dumps(&snapshot(v)))).collect()).await
+    let message = format!("Workflow {}", Some(text(doc.get("name"))).filter(|n| !n.is_empty()).unwrap_or_else(|| wid.clone()));
+    put_doc(s, scope, &wid, raw, versions.iter().map(|v| (float(v.get("updated").unwrap_or(&Value::Null)).unwrap_or(0.0), dumps(&snapshot(v)))).collect(), &message).await
 }
 
-async fn put_doc(s: &Store, scope: &Scope, key: &str, raw: Vec<u8>, versions: Vec<(f64, String)>) -> Result<(), String> {
+/// One doc (and saved copies) written, unless it is unchanged; a space's copy is queued
+/// to push in its write group ([`team_write`]).
+async fn put_doc(s: &Store, scope: &Scope, key: &str, raw: Vec<u8>, versions: Vec<(f64, String)>, message: &str) -> Result<(), String> {
     let sha = sha256_hex(&raw);
     let item = scope.item(key);
     let old = plugin_data::get(s, item.clone()).await.map_err(failed)?;
@@ -381,19 +488,38 @@ async fn put_doc(s: &Store, scope: &Scope, key: &str, raw: Vec<u8>, versions: Ve
     let plain = String::from_utf8(raw).map_err(|e| e.to_string())?;
     let sealed = if unchanged { None } else { Some(scope.seal(&plain)?) };
     let snaps: Vec<(f64, String)> = versions.into_iter().map(|(at, snap)| Ok((at, scope.seal(&snap)?))).collect::<Result<_, String>>()?;
-    let (wid, size) = (key.to_string(), plain.len() as i64);
-    s.writer
-        .write("workflows::write", move |conn| {
-            for (at, snap) in &snaps {
-                automations::archive_in(conn, &wid, *at, snap)?;
-            }
-            match sealed {
-                Some(value) => plugin_data::upsert_in(conn, &item, &plugin_data::Write { value: Some(value), size, sha256: sha, ..Default::default() }),
-                None => Ok(()),
-            }
-        })
-        .await
-        .map_err(failed)
+    let (wid, size, dirty, changes) = (key.to_string(), plain.len() as i64, scope.shared(), sealed.is_some());
+    let put = |group_id: String| async move {
+        s.writer
+            .write("workflows::write", move |conn| {
+                for (at, snap) in &snaps {
+                    automations::archive_in(conn, &wid, *at, snap)?;
+                }
+                match sealed {
+                    Some(value) => plugin_data::upsert_in(conn, &item, &plugin_data::Write { value: Some(value), size, sha256: sha, dirty, group_id, ..Default::default() }),
+                    None => Ok(()),
+                }
+            })
+            .await
+            .map_err(failed)
+    };
+    if !changes {
+        return put(String::new()).await;
+    }
+    team_write(scope, key, message, put).await
+}
+
+/// `owned.remove`: false when the owner holds no live copy. Always a tombstone in a
+/// space's copy: the server may hold it even at rev 0 (a push in flight, a lost answer),
+/// and a delete of an item it never had is harmless.
+async fn remove_doc(s: &Store, scope: &Scope, key: &str) -> Result<bool, String> {
+    let item = scope.item(key);
+    if !plugin_data::get(s, item.clone()).await.map_err(failed)?.is_some_and(|o| !o.get("deleted").is_some_and(truthy)) {
+        return Ok(false);
+    }
+    let tombstone = scope.shared();
+    team_write(scope, key, &format!("Deleted workflow {key}"), |group| async move { plugin_data::remove(s, item, tombstone, None, group).await.map_err(failed) }).await?;
+    Ok(true)
 }
 
 async fn state(s: &Store, scope: &Scope, workflow_id: &str) -> Result<Value, String> {
@@ -485,17 +611,25 @@ pub async fn get_workflow(api: &Api, workflow_id: &str) -> Result<Option<Value>,
 
 // --------------------------------------------------------------------------- saving
 
+pub fn has_code(graph: &Value) -> bool {
+    graph["nodes"].as_array().is_some_and(|nodes| nodes.iter().any(|n| n["type"] == CODE_TYPE))
+}
+
 /// `_with_code`: Custom code nodes checked and filled in (V8 checks the syntax, so it runs
-/// on a blocking thread); a graph without them is stored as it is.
-async fn with_code(graph: Value, before: Value) -> Result<Value, String> {
-    if !graph["nodes"].as_array().is_some_and(|nodes| nodes.iter().any(|n| n["type"] == CODE_TYPE)) {
+/// on a blocking thread); a graph without them is stored as it is. A shared workflow
+/// holds no code.
+async fn with_code(graph: Value, before: Value, shared: bool) -> Result<Value, String> {
+    if !has_code(&graph) {
         return Ok(graph);
+    }
+    if shared {
+        return Err(SHARED_REFUSAL.into());
     }
     tokio::task::spawn_blocking(move || super::code_check::with_code(graph, &before)).await.map_err(|e| e.to_string())?
 }
 
 /// `_merge`: the fields a save sends, over the stored copy.
-async fn merge(out: &mut Doc, doc: &Doc) -> Result<(), String> {
+async fn merge(out: &mut Doc, doc: &Doc, shared: bool) -> Result<(), String> {
     if doc.contains_key("name") {
         let name = stripped(doc.get("name"));
         if !name.is_empty() {
@@ -521,7 +655,7 @@ async fn merge(out: &mut Doc, doc: &Doc) -> Result<(), String> {
     }
     if doc.contains_key("graph") {
         let before = out.get("graph").cloned().unwrap_or(Value::Null);
-        out.insert("graph".into(), with_code(normalize_graph(&doc["graph"]), before).await?);
+        out.insert("graph".into(), with_code(normalize_graph(&doc["graph"]), before, shared).await?);
     }
     Ok(())
 }
@@ -533,40 +667,33 @@ fn empty_workflow(name: &str) -> Doc {
     out.as_object().cloned().unwrap_or_default()
 }
 
-/// `_db_save`: create or update, in the doc's owner (a new one in `owner`). One that
-/// lands in a shared space is saved by the plugin host's store.
+/// `_db_save`: create or update, in the doc's owner (a new one in `owner`, Local or a
+/// shared space). A new shared workflow runs on the PC of the member who made it.
 pub(super) async fn db_save(api: &Api, doc: &Doc, owner: &str, archive: bool) -> Result<Value, String> {
     let (s, mut owners) = (store(api).await?, owners(api).await?);
     let wid = stripped(doc.get("id"));
     let hit = if wid.is_empty() { None } else { find_in(s, &owners, &wid, owner).await? };
-    let local_target = match &hit {
-        Some((i, _)) => !owners[*i].shared(),
+    let (existing, scope) = match hit {
+        Some((i, found)) => (Some(found), owners.swap_remove(i)),
         None => {
             if !wid.is_empty() {
                 if let Some(why) = held_unlisted(s, &owners[0], &wid).await? {
                     return Err(why);
                 }
             }
-            owner_is_local(api, owner).await?
+            let i = owner_index(s, &owners, owner).await?;
+            (None, owners.swap_remove(i))
         }
-    };
-    if !local_target {
-        let out = in_space("save", json!({"doc": doc, "owner": owner, "archive": archive})).await?;
-        return Ok(out["workflow"].clone());
-    }
-    let (existing, scope) = match hit {
-        Some((i, found)) => (Some(found), owners.swap_remove(i)),
-        None => (None, owners.swap_remove(0)),
     };
     if existing.is_none() && !wid.is_empty() && (!valid_doc_key(&wid) || wid == FOLDERS_KEY) {
         return Err(BAD_ID.into());
     }
-    scope.writable()?;
+    allowed(&scope).await?;
     let mut out = existing.clone().unwrap_or_else(|| empty_workflow(&Some(text(doc.get("name"))).filter(|n| !n.is_empty()).unwrap_or_else(|| "Untitled".into())));
     if !wid.is_empty() {
         out.insert("id".into(), json!(wid));
     }
-    merge(&mut out, doc).await?;
+    merge(&mut out, doc, scope.shared()).await?;
     if archive {
         let before = existing.as_ref().and_then(|e| float(e.get("updated").unwrap_or(&Value::Null))).unwrap_or(0.0);
         out.insert("updated".into(), json!(now().max(before + 1e-6)));
@@ -580,6 +707,9 @@ pub(super) async fn db_save(api: &Api, doc: &Doc, owner: &str, archive: bool) ->
     }
     let versions: Vec<&Doc> = if archive { first.into_iter().chain([&out]).collect() } else { Vec::new() };
     write(s, &scope, &out, &versions).await?;
+    if existing.is_none() && scope.shared() {
+        put_runtime(s, &scope, &wid, json!({"run_here": true})).await?;
+    }
     Ok(view(&out, &scope.owner(), &state(s, &scope, &wid).await?, runs(s, &scope, &wid).await?))
 }
 
@@ -658,17 +788,15 @@ pub async fn delete_workflow(api: Arc<Api>, args: Fields) -> Result<Value, Strin
         return Ok(json!({"ok": false, "error": NOT_FOUND}));
     }
     let outcome = async {
-        let s = store(&api).await?;
-        let Some((scope, _)) = locate(&api, &wid).await? else { return Ok(false) };
-        if scope.shared() {
-            return Ok(in_space("delete", json!({"workflow_id": wid})).await?["deleted"] == true);
+        let (s, owners) = (store(&api).await?, owners(&api).await?);
+        let held = holders(s, &owners, &wid).await?;
+        if held.len() > 1 {
+            return Err(AMBIGUOUS.to_string());
         }
-        scope.writable()?;
-        let old = plugin_data::get(s, scope.item(&wid)).await.map_err(failed)?;
-        let ok = old.is_some_and(|o| !o.get("deleted").is_some_and(truthy));
-        if ok {
-            plugin_data::remove(s, scope.item(&wid), false, None, String::new()).await.map_err(failed)?;
-        }
+        let Some(&i) = held.first() else { return Ok(false) };
+        let scope = &owners[i];
+        allowed(scope).await?;
+        let ok = remove_doc(s, scope, &wid).await?;
         runtime::runtime_delete(s, scope.account.clone(), vec![wid.clone()]).await.map_err(failed)?;
         Ok::<bool, String>(ok)
     }
@@ -686,45 +814,56 @@ pub async fn delete_workflow(api: Arc<Api>, args: Fields) -> Result<Value, Strin
 
 /// `bundles._discard`: undo one workflow an unfinished import wrote.
 pub(super) async fn discard(api: &Api, workflow_id: &str) {
-    match (store(api).await, locate(api, workflow_id).await) {
-        (_, Ok(Some((scope, _)))) if scope.shared() => {
-            let _ = in_space("delete", json!({"workflow_id": workflow_id})).await;
-        }
-        (Ok(s), Ok(Some((scope, _)))) => {
-            let _ = plugin_data::remove(s, scope.item(workflow_id), false, None, String::new()).await;
-        }
-        _ => {}
+    if let (Ok(s), Ok(Some((scope, _)))) = (store(api).await, locate(api, workflow_id).await) {
+        let _ = remove_doc(s, &scope, workflow_id).await;
     }
 }
 
-/// `copy_workflow`: a copy (new id) or a move (same id) to Local or a shared space (the
-/// plugin host's store does any that touches a space).
+/// `copy_workflow`: a copy (new id) or a move (same id) to Local or a shared space. A
+/// copy's Custom code may run on its own only where the original's could; a shared
+/// workflow holds no code.
 pub async fn copy_workflow(api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    let (wid, owner, moving) = (text(args.get("workflow_id")), text(args.get("owner")), args.get("move").is_some_and(truthy));
+    let (wid, owner, moving) = (stripped(args.get("workflow_id")), text(args.get("owner")), args.get("move").is_some_and(truthy));
     let outcome = async {
         let _one = SAVE.lock().await;
-        let s = store(&api).await?;
-        let Some((scope, doc)) = locate(&api, &wid).await? else { return Ok(None) };
-        if scope.shared() || !owner_is_local(&api, &owner).await? {
-            return Ok(Some(in_space("copy", json!({"workflow_id": wid, "owner": owner, "move": moving})).await?["workflow"].clone()));
+        let (s, owners) = (store(&api).await?, owners(&api).await?);
+        let held = holders(s, &owners, &wid).await?;
+        if moving && held.len() > 1 {
+            return Err(AMBIGUOUS.to_string());
         }
-        scope.writable()?;
+        let Some((src, doc)) = find_in(s, &owners, &wid, "").await? else { return Ok(None) };
+        let dst = owner_index(s, &owners, &owner).await?;
+        allowed(&owners[dst]).await?;
+        if owners[dst].shared() && doc.get("graph").is_some_and(has_code) {
+            return Err(SHARED_REFUSAL.to_string());
+        }
         if moving {
-            return Ok(Some(get_workflow(&api, &wid).await?.unwrap_or_else(|| json!({}))));
-        }
-        let mut out = doc.clone();
-        out.insert("id".into(), json!(uuid4()));
-        out.insert("updated".into(), json!(now()));
-        write(s, &scope, &out, &[&out]).await?;
-        // `carry_approvals`: the copy's code runs on its own where the same node's same code could.
-        let new_id = text(out.get("id"));
-        for node in doc.get("graph").and_then(|g| g["nodes"].as_array()).into_iter().flatten().filter(|n| n["type"] == CODE_TYPE) {
-            let (nid, sha) = (text(node.get("id")), text(node["config"].get("code_sha")));
-            if !sha.is_empty() && code_approved(&api, &wid, &nid, &sha).await {
-                approve_code(&api, &new_id, &nid, &sha, "copy").await?;
+            allowed(&owners[src]).await?;
+            if src == dst {
+                return Ok(Some(get_workflow(&api, &wid).await?.unwrap_or_else(|| json!({}))));
             }
         }
-        Ok(Some(get_workflow(&api, &text(out.get("id"))).await?.unwrap_or_else(|| json!({}))))
+        let mut out = doc.clone();
+        out.insert("id".into(), json!(if moving { text(doc.get("id")) } else { uuid4() }));
+        out.insert("updated".into(), json!(now()));
+        let new_id = text(out.get("id"));
+        write(s, &owners[dst], &out, &[&out]).await?;
+        if moving {
+            remove_doc(s, &owners[src], &new_id).await?;
+        }
+        if owners[dst].shared() {
+            put_runtime(s, &owners[dst], &new_id, json!({"run_here": true})).await?;
+        }
+        if !moving {
+            // `carry_approvals`: the copy's code runs on its own where the same node's same code could.
+            for node in doc.get("graph").and_then(|g| g["nodes"].as_array()).into_iter().flatten().filter(|n| n["type"] == CODE_TYPE) {
+                let (nid, sha) = (text(node.get("id")), text(node["config"].get("code_sha")));
+                if !sha.is_empty() && code_approved(&api, &wid, &nid, &sha).await {
+                    approve_code_held(s, &new_id, &nid, &sha, "copy").await?;
+                }
+            }
+        }
+        Ok(Some(get_workflow(&api, &new_id).await?.unwrap_or_else(|| json!({}))))
     }
     .await;
     match outcome {
@@ -765,19 +904,76 @@ pub(super) async fn put_folders(api: &Api, owner: &str, paths: Vec<String>) -> R
     if clean == listed_folders(api, owner).await? {
         return Ok(false);
     }
-    if !owner_is_local(api, owner).await? {
-        in_space("folders", json!({"owner": owner, "paths": clean})).await?;
-        return Ok(true);
-    }
-    let (s, scope) = (store(api).await?, scope(api).await?);
-    scope.writable()?;
+    let (s, owners) = (store(api).await?, owners(api).await?);
+    let scope = &owners[owner_index(s, &owners, owner).await?];
+    allowed(scope).await?;
     clean.truncate(FOLDERS_MAX);
     let raw = encode_doc(&json!({"folders": clean}));
-    if raw.len() > DOC_MAX_BYTES {
-        return Err("The folder list is over 1 MB. Use fewer or shorter folder names.".into());
+    if raw.len() > scope.max_bytes() {
+        return Err(format!("The folder list is {}. Use fewer or shorter folder names.", scope.too_big()));
     }
-    put_doc(s, &scope, FOLDERS_KEY, raw, Vec::new()).await?;
+    put_doc(s, scope, FOLDERS_KEY, raw, Vec::new(), "Workflow folders").await?;
     Ok(true)
+}
+
+/// `bundles._move_tree`: folder `src_path`'s tree (`bundle`, as exported) moved to another
+/// owner with the same ids, so calls from outside keep working. The whole tree lands in
+/// `dst_key`/`parent` first (undone if any of it fails), then the source goes.
+pub(super) async fn move_tree(api: &Api, bundle: &Value, src_key: &str, src_path: &str, dst_key: &str, parent: &str) -> Result<Value, String> {
+    use super::bundles::{calls_of, free_folder, join, workflow_fields};
+    let rows = bundle["workflows"].as_array().cloned().unwrap_or_default();
+    let (s, owners) = (store(api).await?, owners(api).await?);
+    let (src, dst) = (owner_index(s, &owners, src_key).await?, owner_index(s, &owners, dst_key).await?);
+    let (src, dst) = (&owners[src], &owners[dst]);
+    allowed(src).await?;
+    allowed(dst).await?;
+    if dst.shared() && rows.iter().any(|row| has_code(&row["graph"])) {
+        return Err(SHARED_REFUSAL.into());
+    }
+    let fields = workflow_fields(api).await;
+    let ids: HashSet<String> = rows.iter().map(|row| text(row.get("key"))).collect();
+    let outside: std::collections::BTreeSet<String> = rows.iter().flat_map(|row| calls_of(&row["graph"], &fields)).filter(|r| !ids.contains(r)).collect();
+    let (root, moved) = {
+        let _one = SAVE.lock().await;
+        let root = free_folder(api, dst_key, parent, &text(bundle.get("root"))).await?;
+        let before = listed_folders(api, dst_key).await?;
+        let wanted: Vec<String> = std::iter::once(root.clone()).chain(bundle["folders"].as_array().into_iter().flatten().map(|f| join(&root, &text(Some(f))))).collect();
+        remember_folders(api, dst_key, &wanted).await?;
+        let mut written: Vec<String> = Vec::new();
+        for row in &rows {
+            let wid = text(row.get("key"));
+            let doc = json!({"id": wid, "name": row["name"], "description": row["description"], "enabled": row["enabled"], "folder": join(&root, &text(row.get("folder"))), "graph": row["graph"], "updated": now()});
+            let doc = doc.as_object().cloned().unwrap_or_default();
+            if let Err(why) = write(s, dst, &doc, &[&doc]).await {
+                for wid in &written {
+                    let _ = remove_doc(s, dst, wid).await;
+                }
+                let _ = put_folders(api, dst_key, before).await;
+                return Err(why);
+            }
+            written.push(wid);
+        }
+        for wid in written.iter().filter(|_| dst.shared()) {
+            put_runtime(s, dst, wid, json!({"run_here": true})).await?;
+        }
+        for wid in &written {
+            remove_doc(s, src, wid).await?;
+        }
+        drop_folders(api, src_key, src_path).await?;
+        (root, written.len())
+    };
+    announce(api);
+    let made: Vec<Value> = rows.iter().map(|row| json!({"key": row["key"], "id": row["key"], "name": row["name"]})).collect();
+    Ok(json!({"folder": root, "owner": owner_arg(dst_key), "outside": outside, "moved": moved, "workflows": made}))
+}
+
+/// `drop_folders`: forget a folder and everything under it in the owner's folder list
+/// (its workflows are not touched). False when nothing was listed there.
+pub(super) async fn drop_folders(api: &Api, owner: &str, path: &str) -> Result<bool, String> {
+    let src = folder_of(path);
+    let listed = listed_folders(api, owner).await?;
+    let kept: Vec<String> = if src.is_empty() { Vec::new() } else { listed.iter().filter(|f| moved_path(f, &src, &src).is_none()).cloned().collect() };
+    Ok(kept != listed && put_folders(api, owner, kept).await?)
 }
 
 pub(super) async fn remember_folders(api: &Api, owner: &str, paths: &[String]) -> Result<bool, String> {
@@ -1017,12 +1213,16 @@ pub async fn code_approved(api: &Api, workflow_id: &str, node_id: &str, sha: &st
 
 /// `code_approval.approve`: remember it (the newest 8 versions of each node).
 pub async fn approve_code(api: &Api, workflow_id: &str, node_id: &str, sha: &str, by: &str) -> Result<(), String> {
+    let _one = SAVE.lock().await;
+    approve_code_held(store(api).await?, workflow_id, node_id, sha, by).await
+}
+
+/// [`approve_code`] for a caller that already holds [`SAVE`].
+async fn approve_code_held(s: &Store, workflow_id: &str, node_id: &str, sha: &str, by: &str) -> Result<(), String> {
     let (wid, nid) = (workflow_id.trim(), node_id.trim());
     if wid.is_empty() || nid.is_empty() || sha.is_empty() {
         return Ok(());
     }
-    let _one = SAVE.lock().await;
-    let s = store(api).await?;
     let key = format!("code_approval:{wid}");
     let mut doc = crate::store::kv::get_doc(s, APPROVALS, key.clone()).await.map_err(failed)?.and_then(|d| d.as_object().cloned()).unwrap_or_default();
     let mut node = doc.get(nid).and_then(Value::as_object).cloned().unwrap_or_default();
@@ -1081,6 +1281,14 @@ pub async fn get_workflow_version(api: Arc<Api>, args: Fields) -> Result<Value, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A doc as a pull lands it: stored as [`write`] stores it, with no team checks.
+    async fn plant(s: &Store, scope: &Scope, doc: &Doc) {
+        let raw = encode_doc(&body(doc));
+        let plain = String::from_utf8(raw.clone()).unwrap();
+        let landed = plugin_data::Write { value: Some(scope.seal(&plain).unwrap()), size: raw.len() as i64, sha256: sha256_hex(&raw), ..Default::default() };
+        plugin_data::put(s, scope.item(&text(doc.get("id"))), landed).await.unwrap();
+    }
 
     #[test]
     #[allow(clippy::disallowed_methods)]
@@ -1141,11 +1349,9 @@ mod tests {
             assert_eq!(by("new1").0.owner()["reason"], "Waiting for New's data. Read-only until it arrives.");
             let doc = |name: &str| json!({"id": "wf1", "name": name}).as_object().cloned().unwrap();
             write(&s, &local, &doc("Mine"), &[]).await.unwrap();
-            write(&s, &by("team1").0, &doc("Team's"), &[]).await.unwrap();
-            // Written while it was still listed (a lost space refuses writes).
-            let gone = &by("gone1").0;
-            let was = Scope { account: gone.account.clone(), entropy: gone.entropy.clone(), id: gone.id.clone(), view: json!({}) };
-            write(&s, &was, &json!({"id": "wf2"}).as_object().cloned().unwrap(), &[]).await.unwrap();
+            // A space's copies as its sync lands them (a write there needs the plugin host).
+            plant(&s, &by("team1").0, &doc("Team's")).await;
+            plant(&s, &by("gone1").0, &json!({"id": "wf2"}).as_object().cloned().unwrap()).await;
             let owners: Vec<Scope> = std::iter::once(local).chain(spaces.into_iter().filter(|(_, listed)| *listed).map(|(scope, _)| scope)).collect();
             let (i, found) = find_in(&s, &owners, "wf1", "").await.unwrap().unwrap();
             assert_eq!((owners[i].id.as_str(), found["name"].clone()), ("team1", json!("Team's")));
@@ -1160,6 +1366,74 @@ mod tests {
         assert!(is_local(" local ").unwrap());
         assert!(!is_local("team1").unwrap());
         assert!(is_local("a/b").is_err());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_space_write_needs_the_team_checks_and_keeps_its_rules() {
+        let dir = std::env::temp_dir().join(format!("ducky-space-writes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ducky.db");
+        crate::store::migrate::ensure(&db).unwrap();
+        let s = Store::open(&db).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let sync = |label: &str, state: &str| json!({"label": label, "state": state, "synced_at": 5.0}).as_object().cloned().unwrap();
+            plugin_data::sync_put(&s, "acc".into(), "team1".into(), sync("Team", "ok")).await.unwrap();
+            plugin_data::sync_put(&s, "acc".into(), "view1".into(), sync("Viewers", "ok")).await.unwrap();
+            plugin_data::sync_put(&s, "acc".into(), "gone1".into(), sync("Gone", "lost")).await.unwrap();
+            runtime::meta_put(&s, "acc".into(), "team1".into(), true, String::new()).await.unwrap();
+            let local = Scope::local("acc".into(), Some(b"adk:test".to_vec()));
+            let owners: Vec<Scope> = std::iter::once(local).chain(space_scopes(&s, &Scope::local("acc".into(), Some(b"adk:test".to_vec()))).await.unwrap().into_iter().filter(|(_, listed)| *listed).map(|(scope, _)| scope)).collect();
+            let at = |key: &'static str| owner_index(&s, &owners, key);
+            let (team, viewers) = (&owners[at("team1").await.unwrap()], &owners[at("view1").await.unwrap()]);
+            assert_eq!(at("local").await.unwrap(), 0);
+            assert_eq!(at("gone1").await.unwrap_err(), "You no longer have access to Gone. Its workflows on this PC are locked.");
+            assert_eq!(at("nope1").await.unwrap_err(), "unknown workflow owner: nope1");
+            // A member who may not change them is refused (the provider's text needs the host).
+            assert_eq!(allowed(viewers).await.unwrap_err(), NO_PERMISSION);
+            assert!(allowed(team).await.is_ok());
+            // This PC's run log of a read-only space's workflow is still sealed.
+            assert!(viewers.seal("[]").is_ok());
+
+            // No plugin host here: a space's write is refused before anything lands.
+            let doc = json!({"id": "wf1", "name": "Team flow"}).as_object().cloned().unwrap();
+            assert_eq!(write(&s, team, &doc, &[&doc]).await.unwrap_err(), NO_HOST);
+            assert!(plugin_data::get(&s, team.item("wf1")).await.unwrap().is_none());
+            assert!(!automations::has_versions(&s, "wf1".into()).await.unwrap());
+            // An unchanged doc writes nothing, so it asks for no team checks.
+            plant(&s, team, &doc).await;
+            write(&s, team, &doc, &[]).await.unwrap();
+            assert_eq!(find(&s, team, "wf1").await.unwrap().unwrap()["name"], "Team flow");
+            // A delete there needs them too; a Local delete just removes the row.
+            assert_eq!(remove_doc(&s, team, "wf1").await.unwrap_err(), NO_HOST);
+            assert!(find(&s, team, "wf1").await.unwrap().is_some());
+            write(&s, &owners[0], &doc, &[]).await.unwrap();
+            assert!(remove_doc(&s, &owners[0], "wf1").await.unwrap());
+            assert!(plugin_data::get(&s, owners[0].item("wf1")).await.unwrap().is_none());
+            assert!(!remove_doc(&s, &owners[0], "wf1").await.unwrap());
+            assert_eq!(holders(&s, &owners, "wf1").await.unwrap(), [1]);
+
+            // What a shared copy holds: less than 1 MB once sealed, and no Custom code.
+            assert_eq!((owners[0].max_bytes() - team.max_bytes(), team.too_big()), (SHARED_SEAL_OVERHEAD, "too big to share"));
+            let big = json!({"id": "big1", "description": "x".repeat(DOC_MAX_BYTES - 110)}).as_object().cloned().unwrap();
+            // 99 bytes of the rest of the body: under 1 MB, over what a shared copy holds.
+            assert!((team.max_bytes()..=DOC_MAX_BYTES).contains(&encode_doc(&body(&big)).len()));
+            assert_eq!(write(&s, team, &big, &[]).await.unwrap_err(), "This workflow is too big to share. Split it into smaller workflows.");
+            let code = json!({"nodes": [{"id": "c", "type": CODE_TYPE, "config": {}}], "edges": []});
+            assert!(has_code(&code) && !has_code(&json!({"nodes": []})));
+            assert_eq!(with_code(code, Value::Null, true).await.unwrap_err(), SHARED_REFUSAL);
+        });
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tool_call_writes_as_its_agent() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert_eq!(writer(), ("user".to_string(), String::new()));
+        assert_eq!(rt.block_on(as_agent("Dev".into(), async { writer() })), ("agent".to_string(), "Dev".to_string()));
     }
 
     #[test]

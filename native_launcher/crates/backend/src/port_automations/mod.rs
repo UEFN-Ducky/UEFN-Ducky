@@ -1,6 +1,6 @@
 //! Workflow panel methods that were still Python-only (`panel_api_automations.py`), and the
-//! scheduler's start. The owner list, sync rounds and anything that changes a shared
-//! space go to the plugin host's store ([`store::in_space`]): it holds the spaces provider.
+//! scheduler's start. The spaces provider's answers and a space's sync rounds come from the
+//! plugin host ([`store::host_call`]); everything else happens here.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,9 +19,9 @@ use crate::store::account::{self, LOCAL as SIGNED_OUT, LOCKED};
 use crate::store::plugin_data::{self, Item, Write};
 use crate::store::pyjson::{dumps, truthy};
 use crate::store::{automations, seal, workflows as runtime, Store};
-use crate::workflows::graph::{normalize_folder, text};
+use crate::workflows::graph::text;
 use crate::workflows::nodes::files::{file_ref, kind_of, with_url};
-use crate::workflows::store::{self, refused, DOC_PLUGIN, FOLDERS_KEY, LOCAL};
+use crate::workflows::store::{self, refused, DOC_PLUGIN, FOLDERS_KEY, NO_PERMISSION};
 use crate::workflows::{bundles, scheduler};
 
 type Fields = Map<String, Value>;
@@ -88,42 +88,95 @@ async fn local_import_count(api: &Api, account: &str) -> Result<usize, String> {
     Ok(rows.iter().filter(|row| text(row.get("key")) != FOLDERS_KEY).count())
 }
 
-/// `shared.owners` / `refresh_spaces`: the plugin host's answer (sync lines, the
-/// provider's labels). While no host answers: every owner this PC lists, with its folders.
+/// What the spaces provider says about workflow owners (`workflow_spaces` in the plugin
+/// host). With no host running no provider is loaded: spaces off, its default labels.
+async fn provider_info(refresh: bool) -> Value {
+    store::host_call("workflow_spaces", json!({"refresh": refresh}))
+        .await
+        .unwrap_or_else(|_| json!({"enabled": false, "kindLabel": "space", "pausedLabel": "Paused", "refusals": {}, "resetContents": {}}))
+}
+
+/// `shared.owners` / `refresh_spaces`: Local, then each shared space with its folders,
+/// its sync line and its web page.
 async fn workflow_owners(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     answer(
         async {
+            let info = provider_info(args.get("refresh").is_some_and(truthy)).await;
+            let s = store::store(&api).await?;
             let scope = store::scope(&api).await?;
-            if let Ok(out) = store::in_space("owners", json!({"refresh": args.get("refresh").is_some_and(truthy)})).await {
-                return Ok(out);
-            }
             let mut owners = Vec::new();
             for owner in store::owners(&api).await? {
                 let mut view = owner.owner();
-                view["folders"] = json!(store::folders_of(&api, &text(view.get("id")), &[]).await?);
+                let id = text(view.get("id"));
+                view["folders"] = json!(store::folders_of(&api, &id, &[]).await?);
+                if view["kind"] == "shared" {
+                    let refusal = text(info["refusals"].get(id.as_str()));
+                    if view["reason"] == NO_PERMISSION && !refusal.is_empty() {
+                        view["reason"] = json!(refusal);
+                    }
+                    (view["kindLabel"], view["pausedLabel"]) = (info["kindLabel"].clone(), info["pausedLabel"].clone());
+                    let sync = plugin_data::sync_get(s, owner.account.clone(), id.clone()).await.map_err(failed)?;
+                    let at = sync.get("synced_at").and_then(Value::as_f64).unwrap_or(0.0);
+                    view["sync"] = json!({
+                        "state": view["state"],
+                        "error": text(sync.get("error")),
+                        "syncedAt": if at > 0.0 { json!(at) } else { Value::Null },
+                        "pending": plugin_data::count_dirty(s, owner.account.clone(), id.clone(), None).await.map_err(failed)?,
+                        "members": sync.get("members").and_then(Value::as_i64).unwrap_or(0),
+                    });
+                    view["slug"] = json!(runtime::web_slug(s, owner.account.clone(), id.clone()).await.map_err(failed)?);
+                    if view["state"] == "reset" {
+                        view["resetContents"] = info["resetContents"].get(id.as_str()).cloned().unwrap_or_else(|| json!([]));
+                    }
+                }
                 owners.push(view);
             }
             let count = local_import_count(&api, &scope.account).await?;
-            Ok(json!({"ok": true, "owners": owners, "signedIn": scope.account != SIGNED_OUT, "spacesEnabled": false, "kindLabel": "space", "localImport": count}))
+            Ok(json!({"ok": true, "owners": owners, "signedIn": scope.account != SIGNED_OUT, "spacesEnabled": truthy(&info["enabled"]), "kindLabel": info["kindLabel"], "localImport": count}))
         }
         .await,
     )
 }
 
-/// `shared.sync`: the plugin host's rounds. With no host running nothing can sync.
+/// `shared.sync`: one round per listed space. A named space (Save, Update online) runs now
+/// and queues that space's workflows first, so a saved copy goes up even when an earlier
+/// round had given up on it; otherwise the rounds run in the background.
 async fn workflow_sync(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     answer(
         async {
-            store::scope(&api).await?;
-            if crate::plugins::pool().is_none() {
-                return Ok(if text(args.get("space_id")).trim().is_empty() {
-                    json!({"ok": true, "started": false})
-                } else {
-                    json!({"ok": false, "started": false, "error": "That space isn't on this PC."})
-                });
+            let s = store::store(&api).await?;
+            let mut targets: Vec<(String, String)> = store::owners(&api).await?.iter().filter(|o| o.owner()["kind"] == "shared").map(|o| (o.account.clone(), text(o.owner().get("id")))).collect();
+            let want = text(args.get("space_id")).trim().to_string();
+            if !want.is_empty() {
+                targets.retain(|(_, space)| *space == want);
+                if targets.is_empty() {
+                    return Ok(json!({"ok": false, "started": false, "error": "That space isn't on this PC."}));
+                }
             }
-            let asked = json!({"force": args.get("force").is_some_and(truthy), "space_id": text(args.get("space_id")), "upload": args.get("upload").is_some_and(truthy)});
-            Ok(store::in_space("sync", asked).await.unwrap_or_else(|why| json!({"ok": false, "started": false, "error": why})))
+            if targets.is_empty() {
+                return Ok(json!({"ok": true, "started": false}));
+            }
+            if want.is_empty() && !args.get("upload").is_some_and(truthy) {
+                let (api, force) = (api.clone(), args.get("force").is_some_and(truthy));
+                let spaces: Vec<String> = targets.into_iter().map(|(_, space)| space).collect();
+                tokio::spawn(async move {
+                    if store::sync_rounds(&spaces, force).await.0 {
+                        store::announce(&api);
+                    }
+                });
+                return Ok(json!({"ok": true, "started": true}));
+            }
+            for (account, space) in &targets {
+                // A reset copy stays as it is until the person picks Upload or Clear my copy.
+                if text(plugin_data::sync_get(s, account.clone(), space.clone()).await.map_err(failed)?.get("state")) != "reset" {
+                    plugin_data::mark_plugin_dirty(s, account.clone(), space.clone(), DOC_PLUGIN.into()).await.map_err(failed)?;
+                }
+            }
+            let spaces: Vec<String> = targets.into_iter().map(|(_, space)| space).collect();
+            let (_, errors) = store::sync_rounds(&spaces, true).await;
+            store::announce(&api);
+            let message = errors.join("; ");
+            Ok(json!({"ok": message.is_empty(), "started": true, "error": message}))
         }
         .await,
     )
@@ -238,77 +291,14 @@ async fn import_local(s: &Store, aid: &str, mine: &[u8]) -> Result<usize, String
     Ok(moved)
 }
 
-/// `_owner_key` + `owned.scope_for`: Local (`local`, `personal`) or a space id.
-fn owner_key(raw: Option<&Value>) -> Result<String, String> {
-    let key = Some(text(raw).trim().to_string()).filter(|k| !k.is_empty()).unwrap_or_else(|| LOCAL.into());
-    store::is_local(&key).map(|_| key)
-}
-
-fn join(parent: &str, rel: &str) -> String {
-    let raw = if !parent.is_empty() && !rel.is_empty() { format!("{parent}/{rel}") } else if parent.is_empty() { rel.to_string() } else { parent.to_string() };
-    normalize_folder(Some(&json!(raw)))
-}
-
-/// `bundles.free_folder`: `parent/name`, or `parent/name (2)` and so on when it is taken.
-async fn free_folder(api: &Api, owner: &str, parent: &str, name: &str) -> Result<String, String> {
-    let taken = store::folders_of(api, owner, &store::all_workflows(api).await?).await?;
-    let base = Some(normalize_folder(Some(&json!(name.replace(['/', '\\'], " "))))).filter(|b| !b.is_empty()).unwrap_or_else(|| "Imported".into());
-    let mut path = join(parent, &base);
-    let mut n = 2;
-    while taken.contains(&path) {
-        let suffix = format!(" ({n})");
-        let head: String = base.chars().take(64usize.saturating_sub(suffix.chars().count())).collect();
-        path = join(parent, &format!("{}{suffix}", head.trim_end()));
-        n += 1;
-    }
-    Ok(path)
-}
-
 /// `bundles.copy_folder`: a whole folder tree copied (new ids, Run workflow steps
-/// re-pointed, code approvals carried) or moved inside Local.
+/// re-pointed, code approvals carried) or moved, between any owners.
 async fn copy_workflow_folder(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     answer(
         async {
-            let (from, to) = (owner_key(args.get("owner_from"))?, owner_key(args.get("owner_to"))?);
-            let src = normalize_folder(args.get("path"));
-            if src.is_empty() {
-                return Err("Choose a folder to copy".to_string());
-            }
-            let parent = normalize_folder(args.get("parent_path"));
-            if !store::owner_is_local(&api, &from).await? || !store::owner_is_local(&api, &to).await? {
-                let asked = json!({"owner_from": from, "path": src, "owner_to": to, "parent_path": parent, "move": args.get("move").is_some_and(truthy)});
-                let out = store::in_space("copy_folder", asked).await?;
-                store::announce(&api);
-                return Ok(out);
-            }
-            if args.get("move").is_some_and(truthy) && from == to {
-                let here = src.rsplit_once('/').map_or("", |(head, _)| head);
-                if parent == here {
-                    return Ok(json!({"ok": true, "folder": src, "owner": to, "outside": [], "workflows": [], "moved": 0}));
-                }
-                let dst = free_folder(&api, &to, &parent, src.rsplit('/').next().unwrap_or_default()).await?;
-                let moved = store::move_workflow_folder(api.clone(), json!({"path": src, "new_path": dst, "owner": from}).as_object().cloned().unwrap_or_default()).await?;
-                if moved["ok"] != true {
-                    return Ok(moved);
-                }
-                return Ok(json!({"ok": true, "folder": dst, "owner": to, "outside": [], "workflows": [], "moved": moved["moved"]}));
-            }
-            let Some(bundle) = bundles::export_folder(&api, &from, &src).await? else {
-                return Ok(json!({"ok": false, "error": "folder not found"}));
-            };
-            let mut out = bundles::import_bundle(&api, &bundle, &to, &parent, None).await?;
-            for row in out["workflows"].as_array().cloned().unwrap_or_default() {
-                let (old, new) = (text(row.get("key")), text(row.get("id")));
-                let Some(copied) = store::get_workflow(&api, &new).await? else { continue };
-                for node in copied["graph"]["nodes"].as_array().into_iter().flatten().filter(|n| n["type"] == store::CODE_TYPE) {
-                    let (nid, sha) = (text(node.get("id")), text(node["config"].get("code_sha")));
-                    if !sha.is_empty() && store::code_approved(&api, &old, &nid, &sha).await {
-                        store::approve_code(&api, &new, &nid, &sha, "copy").await?;
-                    }
-                }
-            }
+            let arg = |name: &str| text(args.get(name));
+            let mut out = bundles::copy_folder(&api, &arg("owner_from"), &arg("path"), &arg("owner_to"), &arg("parent_path"), args.get("move").is_some_and(truthy)).await?;
             out["ok"] = json!(true);
-            out["moved"] = json!(0);
             Ok(out)
         }
         .await,
@@ -349,12 +339,12 @@ mod tests {
     }
 
     #[test]
-    fn owners_are_local_or_a_space() {
-        assert_eq!(owner_key(None).unwrap(), "local");
-        assert_eq!(owner_key(Some(&json!(" personal "))).unwrap(), "personal");
-        assert_eq!(owner_key(Some(&json!("space-1"))).unwrap(), "space-1");
-        assert_eq!(owner_key(Some(&json!("no/space"))).unwrap_err(), "unknown workflow owner: no/space");
-        assert_eq!(join("", "A"), "A");
-        assert_eq!(join("A", "B"), "A/B");
+    fn with_no_plugin_host_no_provider_answers() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let info = rt.block_on(provider_info(true));
+        assert_eq!((info["enabled"].clone(), info["kindLabel"].clone(), info["refusals"].clone()), (json!(false), json!("space"), json!({})));
+        let (changed, errors) = rt.block_on(store::sync_rounds(&["team1".into()], true));
+        assert!(!changed);
+        assert_eq!(errors, ["The plugin host is not running, so shared spaces can't change right now."]);
     }
 }

@@ -1272,43 +1272,93 @@ def gateway_default_logout(provider: str, kind: str = "") -> dict[str, Any]:
     return {"ok": True, "logged_out": callable(fn)}
 
 
-def workflow_space(op: str, args: dict | None = None) -> dict[str, Any]:
-    """A shared space's side of the workflow store. The Rust store reads every owner's
-    workflows itself and sends here what needs the spaces provider, the space's locks and
-    write groups: the owner list, sync rounds, and saves, folder lists, deletes and copies
-    that touch a space. ``{ok: False, error}`` when it is refused."""
-    from backend.automations import bundles, owned, shared, store
+# --- shared-space writes the Rust backend makes itself (workflows): the team engine's side
 
-    a = args if isinstance(args, dict) else {}
+def _space_scope(space_id: str) -> dict[str, Any]:
+    from backend.uefn_plugins import scopes
 
-    def arg(name: str) -> str:
-        return str(a.get(name) or "")
+    sid = str(space_id or "")
+    if not scopes.valid_space_id(sid):
+        raise ValueError(f"unknown workflow owner: {sid}")
+    return scopes.shared_scope(scopes.account_id(), sid)
+
+
+def space_write_begin(space_id: str, plugin: str, kind: str, key: str, name: str = "", message: str = "",
+                      actor: str = "user", ducky: str = "") -> dict[str, Any]:
+    """Before the backend writes one item of a shared space: the team checks (someone else's
+    lock, a paused space, a lock the item needs) and the write group it goes in.
+    ``{ok, group}``: the group id, None on the older sync (no groups or presence there);
+    ``{ok: False, error}`` when the write is refused."""
+    import uuid
+
+    from backend.store.repos import space_vcs
+    from backend.uefn_plugins import scopes
 
     try:
-        if op == "owners":
-            return shared.refresh_spaces() if a.get("refresh") else shared.owners()
-        if op == "sync":
-            return shared.sync(force=bool(a.get("force")), space_id=arg("space_id"), upload=bool(a.get("upload")))
-        if op == "save":
-            doc = a.get("doc") if isinstance(a.get("doc"), dict) else {}
-            return {"ok": True, "workflow": store.save_in_owner(doc, arg("owner"), archive=a.get("archive") is not False)}
-        if op == "folders":
-            scope = owned.writable(owned.scope_for(arg("owner")))
-            owned.write_folders(scope, [str(p) for p in a.get("paths") or [] if isinstance(p, str)])
-            return {"ok": True}
-        if op == "delete":
-            return {"ok": True, "deleted": store.delete_workflow(arg("workflow_id"))}
-        if op == "copy":
-            return {"ok": True, "workflow": store.copy_workflow(arg("workflow_id"), arg("owner"), move=bool(a.get("move")))}
-        if op == "copy_folder":
-            out = bundles.copy_folder(arg("owner_from"), arg("path"), arg("owner_to"), arg("parent_path"),
-                                      move=bool(a.get("move")))
-            return {"ok": True, **out}
-    except KeyError as exc:
-        return {"ok": False, "error": str(exc.args[0]) if exc.args else "workflow not found"}
-    except Exception as exc:  # noqa: BLE001 - the refusal goes back to the panel as its answer
-        return {"ok": False, "error": str(exc) or type(exc).__name__}
-    return {"ok": False, "error": f"unknown workflow space op: {op}"}
+        group = scopes._team_write(_space_scope(space_id), str(plugin), str(kind), str(key), str(name or ""))
+        if group == "":  # the new sync, no group open in this call: one for this write
+            group = uuid.uuid4().hex
+            space_vcs.group_open(group, str(plugin), actor=actor if actor in ("user", "agent") else "user",
+                                 ducky=str(ducky or "")[:80], message=str(message or "")[:200])
+    except (PermissionError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "group": group}
+
+
+def space_write_end(space_id: str, plugin: str, kind: str, key: str, group: str | None = None,
+                    actor: str = "user", ducky: str = "", wrote: bool = True) -> dict[str, Any]:
+    """After the write :func:`space_write_begin` allowed (``wrote``: it landed): presence
+    says who edits the item, its group closes, and the space's sync wakes to send it."""
+    from backend.store.repos import space_vcs
+    from backend.uefn_plugins import sync_scheduler
+
+    scope = _space_scope(space_id)
+    if group is not None and wrote:
+        space_vcs.activity_note(scope["account"], scope["id"], str(plugin), f"{kind}:{key}",
+                                actor=actor if actor in ("user", "agent") else "user", ducky=str(ducky or "")[:80])
+    if group:
+        space_vcs.group_close(str(group))
+    sync_scheduler.wake(scope["account"], scope["id"])
+    return {"ok": True}
+
+
+def workflow_spaces(refresh: bool = False) -> dict[str, Any]:
+    """What the spaces provider says about workflow owners (``refresh``: it asks the service
+    which spaces the account has first, recording labels and editors): whether spaces are
+    on, its labels, why each space's workflows can't be changed here ('' when they can),
+    and what a reset space's copy holds here."""
+    from backend.store.repos import workflows as runtime
+    from backend.uefn_plugins import scopes
+    from backend.uefn_plugins.spaces import provider, space_contents
+
+    p = provider()
+    if refresh:
+        try:
+            p.refresh_workflow_spaces()
+        except Exception:  # noqa: BLE001 - the list still shows what this PC knows
+            pass
+    account = scopes.account_id()
+    refusals: dict[str, str] = {}
+    reset: dict[str, list[str]] = {}
+    for sid in runtime.synced_spaces(account) if account != scopes.LOCAL else []:
+        if not scopes.valid_space_id(sid):
+            continue
+        scope = scopes.shared_scope(account, sid)
+        refusals[sid] = str(p.workflow_edit_refusal(account, sid, scope["label"]) or "")
+        if scope["state"] == "reset":
+            reset[sid] = space_contents(account, sid)
+    return {"ok": True, "enabled": bool(p.enabled()), "kindLabel": p.kind_label, "pausedLabel": p.paused_label,
+            "refusals": refusals, "resetContents": reset}
+
+
+def space_sync_round(space_id: str, force: bool = False) -> dict[str, Any]:
+    """One sync round of a shared space now: ``{ok, changed, skipped, error}``."""
+    from backend.uefn_plugins.sync_scheduler import run_round
+
+    scope = _space_scope(space_id)
+    out = run_round(scope["account"], scope["id"], force=bool(force)) or {}
+    return {"ok": True, "changed": bool(out.get("changed")), "skipped": bool(out.get("skipped")),
+            "error": str(out.get("error") or "")}
 
 
 METHODS: dict[str, Callable[..., dict[str, Any]]] = {

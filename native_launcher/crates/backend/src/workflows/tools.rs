@@ -16,7 +16,7 @@ use tokio::runtime::Handle;
 use super::catalog::{filter_nodes, list_nodes, node_specs, plugins, trigger_types};
 use super::code_check::code_sha;
 use super::code_edit::{self, changed_nodes, check_wires, group_members, locked_changes, Edit};
-use super::graph::{normalize_folder, text};
+use super::graph::text;
 use super::runner::{self, DraftRun, Start};
 use super::store::{self, CODE_TYPE, LOCAL, NOT_FOUND};
 use super::{bundles, codegen, finder, grants, templates};
@@ -44,7 +44,8 @@ const RELEASE_SEEN_WAIT: Duration = Duration::from_secs(10);
 pub fn tools() -> HashMap<&'static str, Run> {
     macro_rules! table {
         ($($name:ident,)*) => {
-            HashMap::from([$((stringify!($name), (|args, who| Box::pin(async move { answer(&args, $name(&args, &who).await) })) as Run),)*])
+            // A write a tool makes in a shared space is the agent's (history, presence).
+            HashMap::from([$((stringify!($name), (|args, who| Box::pin(async move { answer(&args, store::as_agent(text(who.get("ducky_name")), $name(&args, &who)).await) })) as Run),)*])
         };
     }
     let mut tools = table! {
@@ -576,48 +577,11 @@ async fn import_workflow_bundle(args: &Value, _who: &Value) -> Answer {
 }
 
 /// `bundles.copy_folder`: a whole folder copied (new ids, Run workflow steps re-pointed) or
-/// moved (a folder move inside one owner) into `owner_to`/`parent_path`.
+/// moved into `owner_to`/`parent_path`.
 async fn copy_workflow_folder(args: &Value, _who: &Value) -> Answer {
     let api = app()?;
-    let (src_key, dst_key) = (store::owner_arg(&arg_str(args, "owner_from")), store::owner_arg(&arg_str(args, "owner_to")));
-    let src = normalize_folder(args.get("path"));
-    if src.is_empty() {
-        return Ok(json!({"ok": false, "error": "Choose a folder to copy"}));
-    }
-    let parent = normalize_folder(args.get("parent_path"));
-    if !store::owner_is_local(&api, &src_key).await? || !store::owner_is_local(&api, &dst_key).await? {
-        let asked = json!({"owner_from": src_key, "path": src, "owner_to": dst_key, "parent_path": parent, "move": arg_bool(args, "move")});
-        let out = store::in_space("copy_folder", asked).await?;
-        store::announce(&api);
-        return Ok(out);
-    }
-    if arg_bool(args, "move") {
-        let up = src.rsplit_once('/').map_or("", |(head, _)| head);
-        if parent == up {
-            return Ok(json!({"ok": true, "folder": src, "owner": dst_key, "outside": [], "workflows": [], "moved": 0}));
-        }
-        let dst = bundles::free_folder(&api, &dst_key, &parent, src.rsplit('/').next().unwrap_or_default()).await?;
-        let moved = store::move_workflow_folder(api.clone(), fields(&json!({"owner": src_key, "path": src, "new_path": dst}))).await?;
-        if moved["ok"] != true {
-            return Ok(moved);
-        }
-        return Ok(json!({"ok": true, "folder": dst, "owner": dst_key, "outside": [], "workflows": [], "moved": moved["moved"]}));
-    }
-    let Some(bundle) = bundles::export_folder(&api, &src_key, &src).await? else { return Ok(json!({"ok": false, "error": "folder not found"})) };
-    let mut out = bundles::import_bundle(&api, &bundle, &dst_key, &parent, None).await?;
-    // `carry_approvals`: a copy's code runs on its own where the same node's same code could.
-    for made in out["workflows"].as_array().cloned().unwrap_or_default() {
-        let (old, new) = (pystr(&made["key"]), pystr(&made["id"]));
-        let Some(copied) = store::get_workflow(&api, &new).await? else { continue };
-        for node in code_nodes(&copied) {
-            let (nid, sha) = (pystr(&node["id"]), text(node["config"].get("code_sha")));
-            if !sha.is_empty() && store::code_approved(&api, &old, &nid, &sha).await {
-                store::approve_code(&api, &new, &nid, &sha, "copy").await?;
-            }
-        }
-    }
+    let mut out = bundles::copy_folder(&api, &arg_str(args, "owner_from"), &arg_str(args, "path"), &arg_str(args, "owner_to"), &arg_str(args, "parent_path"), arg_bool(args, "move")).await?;
     out["ok"] = json!(true);
-    out["moved"] = json!(0);
     Ok(out)
 }
 
