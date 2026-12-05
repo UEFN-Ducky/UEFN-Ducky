@@ -186,12 +186,21 @@ fn error(api: &Api, conv_id: &str, text: &str) {
 }
 
 /// `_queue_person_send`: a send into a running turn waits for it, never a Stop. Text is
-/// offered as a steer too; files make their own next turn.
-fn queue_person_send(conv_id: &str, text: &str, mode: &str, attachments: Vec<Value>) -> String {
+/// offered as a steer too; its files are saved in the chat first and named in that text
+/// (Dec 4 2026: a screenshot sent mid-turn waited for the whole turn to end). Files that
+/// can't be saved make their own next turn.
+async fn queue_person_send(api: &Api, conv_id: &str, text: &str, mode: &str, attachments: Vec<Value>) -> String {
+    let mut text = text.to_string();
     if !attachments.is_empty() {
-        RUNS.queue_person_send(conv_id, text, mode, attachments);
-        return "queued".into();
+        match saved_paths(api, conv_id, &attachments).await {
+            Some(paths) => text = with_files(&text, &paths),
+            None => {
+                RUNS.queue_person_send(conv_id, &text, mode, attachments);
+                return "queued".into();
+            }
+        }
     }
+    let text = text.as_str();
     if text.trim().is_empty() {
         return String::new(); // a resume or an empty send: the running turn covers it
     }
@@ -199,6 +208,29 @@ fn queue_person_send(conv_id: &str, text: &str, mode: &str, attachments: Vec<Val
     STEER.lock().unwrap_or_else(|e| e.into_inner()).post(conv_id, &sid, text, true, now());
     QUEUED.lock().unwrap_or_else(|e| e.into_inner()).entry(conv_id.into()).or_default().push((sid, text.into()));
     "queued".into()
+}
+
+/// A send's files saved in the chat's attachments folder: their full paths, or None when
+/// the AI-ignore policy or the disk refused one (the send then waits as its own turn).
+async fn saved_paths(api: &Api, conv_id: &str, attachments: &[Value]) -> Option<Vec<String>> {
+    let fields = match api.repos.settings().await {
+        Ok(settings) => settings.load_fields().await.unwrap_or_default(),
+        Err(_) => Map::new(),
+    };
+    let policy = crate::files::ignore::IgnorePolicy::from_settings(&fields, Vec::new()).ok()?;
+    let (rows, failed) = crate::files::media::persist_message_attachments(conv_id, now(), attachments, &policy).ok()?;
+    if !failed.is_empty() || rows.is_empty() {
+        return None;
+    }
+    let folder = crate::files::media::conversations_dir().join(conv_id);
+    Some(rows.iter().map(|row| folder.join(pystr(&row["path"])).to_string_lossy().into_owned()).collect())
+}
+
+/// The person's text with the files they sent, for a steer: the agent opens them itself.
+fn with_files(text: &str, paths: &[String]) -> String {
+    let list: Vec<String> = paths.iter().map(|path| format!("- {path}")).collect();
+    let files = format!("The person attached these files (open pictures with view_image, other files with workspace_read_file):\n{}", list.join("\n"));
+    if text.trim().is_empty() { files } else { format!("{}\n\n{files}", text.trim()) }
 }
 
 /// What waited for the turn that just ended, as the next turns: the agents' messages and
@@ -291,7 +323,7 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
                 return Ok("queued".into());
             }
         }
-        return Ok(queue_person_send(conv_id, text, mode, attachments));
+        return Ok(queue_person_send(api, conv_id, text, mode, attachments).await);
     }
     let saved_model = field(&doc, "model");
     let mut chosen = turn_model(if model.trim().is_empty() { &saved_model } else { model });
@@ -325,7 +357,7 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
     let (api2, cid, mode2, first) = (Arc::clone(api), conv_id.to_string(), if mode.is_empty() { "agent".to_string() } else { mode.to_lowercase() }, text.clone());
     match RUNS.start(conv_id, &run_id, move |cancel| turns(api2, cid, mode2, first, extras, cancel)) {
         Ok(()) => Ok(run_id),
-        Err(_) => Ok(queue_person_send(conv_id, &text, mode, attachments)),
+        Err(_) => Ok(queue_person_send(api, conv_id, &text, mode, attachments).await),
     }
 }
 
@@ -575,6 +607,13 @@ pub fn probe_rewind(body: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_steer_names_the_files_sent_with_it() {
+        let paths = vec!["C:/chats/c1/attachments/1_0_shot.png".to_string()];
+        assert_eq!(with_files(" look ", &paths), "look\n\nThe person attached these files (open pictures with view_image, other files with workspace_read_file):\n- C:/chats/c1/attachments/1_0_shot.png");
+        assert!(with_files("", &paths).starts_with("The person attached"));
+    }
 
     #[test]
     fn a_rewind_cuts_only_where_the_message_still_is() {
