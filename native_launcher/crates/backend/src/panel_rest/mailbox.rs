@@ -13,11 +13,10 @@
 //! link. Two backends must never both read this mailbox: a command answered by the one
 //! that cannot run it is lost, so this starts only where the Python waiter does not.
 //!
-//! ponytail: `rtc_connect` hands the offer to the window's page and waits for its answer
-//! (`remote_direct.rtc_connect`, `direct_rtc_answer`); that rendezvous stays with the
-//! window's WebRTC, so here a signed offer gets "desktop did not answer in time". A
-//! command from another UEFN Ducky of the account (`from`) is sealed both ways by
-//! [`crate::ducky_link::answer`].
+//! `rtc_connect` (`remote_trust.serve`): an approved device's offer goes to the window's
+//! page ([`crate::api::port_more::rtc::connect`]), and the page's answer comes back signed by
+//! this PC, so the site relaying both can't sit in the middle. A command from another UEFN
+//! Ducky of the account (`from`) is sealed both ways by [`crate::ducky_link::answer`].
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -164,9 +163,27 @@ pub async fn dispatch(api: &Arc<Api>, method: &str, args: &Value) -> Value {
             if !why.is_empty() {
                 return json!({"ok": false, "error": why, "result": {"error": why, "pair": true}});
             }
-            let error = "desktop did not answer in time";
-            json!({"ok": false, "error": error, "result": {"error": error, "version": site::app_version(), "protocol": 1}})
+            let raw = args.as_object().cloned().unwrap_or_default();
+            let out = crate::api::port_more::rtc::connect(api, &raw).await;
+            signed_answer(store, args, out).await
         }
+    }
+}
+
+/// The page's answer to an approved offer, signed by this PC (`remote_trust.serve`).
+async fn signed_answer(store: &crate::store::Store, args: &Value, mut out: Value) -> Value {
+    if truthy(&out["error"]) && !truthy(&out["answer"]) {
+        return json!({"ok": false, "error": pystr(&out["error"]), "result": out});
+    }
+    let sdp = |v: &Value| v.get("sdp").and_then(Value::as_str).unwrap_or_default().to_string();
+    let msg = remote_trust::answer_message(&text(&args["session"]), &sdp(&args["offer"]), &sdp(&out["answer"]));
+    match (remote_trust::sign(store, &msg).await, remote_trust::pc_pub_b64(store).await) {
+        (Ok(sig), Ok(public)) => {
+            out["pcSig"] = sig.into();
+            out["pcPub"] = public.into();
+            json!({"ok": true, "result": out})
+        }
+        (Err(why), _) | (_, Err(why)) => json!({"ok": false, "error": why}),
     }
 }
 
@@ -261,6 +278,32 @@ mod tests {
         }).collect();
         assert_eq!(seen, [2.0, 4.0, 8.0, 10.0, 10.0]);
         assert_eq!(next_backoff(0.0), BACKOFF_MIN_S);
+    }
+
+    #[tokio::test]
+    async fn an_approved_offer_reaches_the_page_and_comes_back_signed() {
+        let dir = std::env::temp_dir().join(format!("ducky-mailbox-rtc-{}", std::process::id()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let store = api.repos.store().await.unwrap();
+        // The same key plays both ends here: this PC approves itself and signs its own offer.
+        let public = remote_trust::pc_pub_b64(store).await.unwrap();
+        remote_trust::approve(store, &public, "test PC").await.unwrap();
+        let offer = json!({"session": "mbx1", "offer": {"type": "offer", "sdp": "v=0\r\n"}, "protocol": 1});
+        let args = Value::Object(remote_trust::sign_offer(store, offer.as_object().unwrap()).await.unwrap());
+        let waiting = tokio::spawn({
+            let (api, args) = (Arc::clone(&api), args.clone());
+            async move { dispatch(&api, "rtc_connect", &args).await }
+        });
+        let answer = json!({"type": "answer", "sdp": "v=0\r\na=answer\r\n"});
+        while !crate::api::port_more::rtc::resolve("mbx1", Some(&answer), "", "fp") {
+            tokio::task::yield_now().await;
+        }
+        let out = waiting.await.unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        assert!(remote_trust::check_answer(&public, &args, &out["result"]), "{out}");
+        let unsigned = dispatch(&api, "rtc_connect", &offer).await;
+        assert_eq!((unsigned["ok"].clone(), unsigned["result"]["pair"].clone()), (json!(false), json!(true)));
+        drop(std::fs::remove_dir_all(dir));
     }
 
     #[tokio::test]
