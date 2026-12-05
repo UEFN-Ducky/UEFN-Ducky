@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -51,6 +51,12 @@ struct Waiter {
 }
 
 type Pending = Arc<Mutex<HashMap<u64, Waiter>>>;
+
+/// A lock that outlives a panic elsewhere: what it guards (a link, a table, a list) stays
+/// whole, and a poisoned one made every later call to this host panic (1.2.537).
+fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A streaming request: its id (for `cancel`), its items, then its answer.
 pub struct Stream {
@@ -86,12 +92,12 @@ impl Sidecar {
     }
 
     pub fn running(&self) -> bool {
-        self.link.lock().unwrap().as_ref().is_some_and(|link| link.alive.load(Ordering::SeqCst))
+        held(&self.link).as_ref().is_some_and(|link| link.alive.load(Ordering::SeqCst))
     }
 
     fn connect(&self) -> Result<(mpsc::UnboundedSender<String>, Pending), String> {
-        let mut held = self.link.lock().unwrap();
-        if let Some(link) = held.as_ref().filter(|link| link.alive.load(Ordering::SeqCst)) {
+        let mut link_slot = held(&self.link);
+        if let Some(link) = link_slot.as_ref().filter(|link| link.alive.load(Ordering::SeqCst)) {
             return Ok((link.lines.clone(), Arc::clone(&link.pending)));
         }
         let Pipes { reader, mut writer, child } = (self.spawn)().map_err(|error| format!("the plugin host did not start: {error}"))?;
@@ -115,14 +121,14 @@ impl Sidecar {
                 match row.get("id").and_then(Value::as_u64) {
                     Some(id) => {
                         let answer = if row["ok"] == Value::Bool(true) { Ok(row["result"].clone()) } else { Err(row["error"].as_str().unwrap_or("the plugin host refused").to_string()) };
-                        if let Some(waiter) = reads.lock().unwrap().remove(&id) {
+                        if let Some(waiter) = held(&reads).remove(&id) {
                             let _ = waiter.answer.send(answer);
                         }
                     }
                     None if row["t"] == "event" => on_event(row["event"].clone()),
                     None if row["t"] == "stream" => {
                         let id = row["stream"].as_u64().unwrap_or(0);
-                        if let Some(items) = reads.lock().unwrap().get(&id).and_then(|w| w.items.as_ref()) {
+                        if let Some(items) = held(&reads).get(&id).and_then(|w| w.items.as_ref()) {
                             let _ = items.send(row["event"].clone());
                         }
                     }
@@ -130,11 +136,11 @@ impl Sidecar {
                 }
             }
             is_alive.store(false, Ordering::SeqCst);
-            for (_, waiter) in reads.lock().unwrap().drain() {
+            for (_, waiter) in held(&reads).drain() {
                 let _ = waiter.answer.send(Err(STOPPED.to_string()));
             }
         });
-        *held = Some(Link { lines: lines.clone(), pending: Arc::clone(&pending), alive });
+        *link_slot = Some(Link { lines: lines.clone(), pending: Arc::clone(&pending), alive });
         Ok((lines, pending))
     }
 
@@ -149,9 +155,9 @@ impl Sidecar {
         request.insert("id".into(), id.into());
         request.insert("op".into(), op.into());
         let (tell, answer) = oneshot::channel();
-        pending.lock().unwrap().insert(id, Waiter { answer: tell, items });
+        held(&pending).insert(id, Waiter { answer: tell, items });
         if lines.send(format!("{}\n", Value::Object(request))).is_err() {
-            pending.lock().unwrap().remove(&id);
+            held(&pending).remove(&id);
             return Err(STOPPED.to_string());
         }
         Ok((id, pending, answer))
@@ -171,7 +177,7 @@ impl Sidecar {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err(STOPPED.to_string()),
             Err(_) => {
-                pending.lock().unwrap().remove(&id);
+                held(&pending).remove(&id);
                 Err(format!("the plugin host did not answer {op} in {} s", limit.as_secs()))
             }
         }
@@ -180,20 +186,20 @@ impl Sidecar {
     /// The host's tools; while it is still loading (or restarting), the last list.
     pub async fn list_tools(&self) -> Vec<Value> {
         if let Ok(Value::Array(rows)) = self.call("list_tools", json!({}), LIST_WAIT).await {
-            if !rows.is_empty() || self.tools.lock().unwrap().is_empty() {
-                *self.tools.lock().unwrap() = rows;
+            if !rows.is_empty() || held(&self.tools).is_empty() {
+                *held(&self.tools) = rows;
             }
         }
-        self.tools.lock().unwrap().clone()
+        held(&self.tools).clone()
     }
 
     /// The list a host answered last (or one kept from the run before).
     pub fn cached_tools(&self) -> Vec<Value> {
-        self.tools.lock().unwrap().clone()
+        held(&self.tools).clone()
     }
 
     pub fn seed_tools(&self, rows: Vec<Value>) {
-        let mut tools = self.tools.lock().unwrap();
+        let mut tools = held(&self.tools);
         if tools.is_empty() {
             *tools = rows;
         }
@@ -201,7 +207,7 @@ impl Sidecar {
 
     /// Stop the host (its process is killed); the next call starts a new one.
     pub fn stop(&self) {
-        *self.link.lock().unwrap() = None;
+        *held(&self.link) = None;
     }
 }
 
@@ -426,6 +432,21 @@ pub(crate) mod tests {
         let next = host.call("echo", json!({}), Duration::from_secs(5)).await.unwrap();
         assert_eq!(next["run"], 2);
         assert_eq!(host.starts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_panicked_does_not_break_every_later_call() {
+        let (tries, inner) = (Arc::new(AtomicU64::new(0)), fake_host(Arc::default(), Arc::default(), Arc::default()));
+        let counted = Arc::clone(&tries);
+        let spawn: Spawn = Arc::new(move || {
+            assert!(counted.fetch_add(1, Ordering::SeqCst) > 0, "first start blows up");
+            inner()
+        });
+        let host = Sidecar::new(spawn, Arc::new(|_| {}));
+        let first = Arc::clone(&host);
+        assert!(tokio::spawn(async move { first.start() }).await.is_err(), "the panic poisons the link lock");
+        assert!(host.call("echo", json!({}), Duration::from_secs(5)).await.is_ok());
+        assert!(host.running());
     }
 
     #[tokio::test]

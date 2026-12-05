@@ -150,7 +150,7 @@ impl Shared {
                         // the flight always leaves the table.
                         let out = match tokio::spawn(running).await {
                             Ok(out) => out.map(Arc::new),
-                            Err(_) => Err("the call panicked".to_string()),
+                            Err(e) => Err(crate::panicked(e)),
                         };
                         let mut inner = shared.inner();
                         inner.flights.remove(&key);
@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(shared.call("get_settings", &Map::new(), counted(&runs, 0)).await, Ok(Arc::new(json!(1))));
         // A method that panics answers too, and its flight is gone afterwards.
         let panics = || async { panic!("boom") };
-        assert_eq!(shared.call("get_settings", &Map::new(), panics).await, Err("the call panicked".to_string()));
+        assert_eq!(shared.call("get_settings", &Map::new(), panics).await, Err("the call panicked: boom".to_string()));
         assert_eq!(shared.call("get_settings", &Map::new(), counted(&runs, 0)).await, Ok(Arc::new(json!(2))));
     }
 

@@ -120,6 +120,7 @@ async fn mcp_stdio() -> ExitCode {
 
 #[tokio::main]
 async fn serve() -> ExitCode {
+    backend::log_panics();
     let listener = match TcpListener::bind(("127.0.0.1", port_arg())).await {
         Ok(l) => l,
         Err(e) => {

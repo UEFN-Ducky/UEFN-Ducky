@@ -208,7 +208,7 @@ fn refused(status: StatusCode, error: &str) -> (StatusCode, Json<Value>) {
 
 /// `work` as its own task; a panic in it is an answer too.
 async fn finished(work: impl Future<Output = Outcome> + Send + 'static) -> Outcome {
-    tokio::spawn(work).await.unwrap_or_else(|_| Err("the call panicked".to_string()))
+    tokio::spawn(work).await.unwrap_or_else(|e| Err(crate::panicked(e)))
 }
 
 impl Api {

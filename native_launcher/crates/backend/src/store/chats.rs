@@ -57,7 +57,7 @@ pub struct Chats {
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err(Error("the call panicked".into())))
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| Err(Error(crate::panicked(e))))
 }
 
 /// A column as JSON, the way Python's sqlite3 hands it over.

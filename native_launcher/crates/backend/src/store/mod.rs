@@ -73,7 +73,7 @@ impl From<std::io::Error> for Error {
 
 /// Work that blocks (a file, a system call), off the async workers.
 pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err(Error("the call panicked".into())))
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| Err(Error(crate::panicked(e))))
 }
 
 /// A store refusal raised inside a database closure (a row that would not open): it

@@ -98,6 +98,38 @@ pub fn app_data_dir() -> PathBuf {
     base.join("UEFN-Ducky")
 }
 
+/// What a panic said (its `&str` / `String` payload), for the caller's error.
+pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload.downcast_ref::<&str>().map(|s| (*s).to_string()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_default()
+}
+
+/// "the call panicked", with the panic's own words when it had any.
+pub fn panicked(err: tokio::task::JoinError) -> String {
+    let said = err.try_into_panic().map(|payload| panic_text(&*payload)).unwrap_or_default();
+    if said.is_empty() { "the call panicked".to_string() } else { format!("the call panicked: {said}") }
+}
+
+/// Every panic also goes to `logs/backend-panics.log` (where and what), since the
+/// launcher keeps only the backend's last stderr line.
+#[allow(clippy::disallowed_methods)] // the hook runs on the panicking thread, sync by nature
+pub fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        let line = format!("{} {at} {}\n", unix_now(), panic_text(info.payload()));
+        let dir = app_data_dir().join("logs");
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("backend-panics.log")) {
+            let _ = std::io::Write::write_all(&mut f, line.as_bytes());
+        }
+        default(info);
+    }));
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 /// Every route, under the no-freeze guard. `data_dir` holds `ducky.db`.
 pub fn router(data_dir: PathBuf) -> Router {
     routes(api::Api::new(Arc::new(store::http::Repos::new(data_dir)), methods()))
