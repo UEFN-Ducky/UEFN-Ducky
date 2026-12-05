@@ -29,5 +29,8 @@ describe("reloadForStaleChunk", () => {
     expect(reloadForStaleChunk(new TypeError("Importing a module script failed."), memStorage(), reload)).toBe(true);
     expect(reloadForStaleChunk(chunkError, null, reload)).toBe(false);
     expect(reload).toHaveBeenCalledTimes(1);
+    const css = new Error("Unable to preload CSS for http://127.0.0.1:4399/assets/AutomationsView-CTk3Bo6g.css");
+    expect(reloadForStaleChunk(css, memStorage(), reload)).toBe(true);
+    expect(reload).toHaveBeenCalledTimes(2);
   });
 });

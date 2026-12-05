@@ -180,6 +180,24 @@ fn preferred_root_serves_index_and_old_root_keeps_its_chunks() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn a_removed_root_falls_back_to_the_install() {
+    let base = std::env::temp_dir().join(format!("ducky-fallback-{}", std::process::id()));
+    let (picked, own) = (base.join("picked"), base.join("own"));
+    for (d, idx) in [(&picked, "picked-index"), (&own, "own-index")] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("index.html"), idx).unwrap();
+    }
+    let srv = Server::bind(0, &picked, Duration::from_secs(30)).unwrap();
+    srv.gate().close();
+    srv.fallback_root(&own);
+    srv.fallback_root(&own);
+    assert!(get(srv.addr(), &format!("GET / HTTP/1.1\r\n{LOCAL}\r\n")).ends_with("picked-index"));
+    std::fs::remove_dir_all(&picked).unwrap();
+    assert!(get(srv.addr(), &format!("GET / HTTP/1.1\r\n{LOCAL}\r\n")).ends_with("own-index"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A fake backend that answers one request with its own path, echoing the request bytes.
 fn fake_backend() -> (std::net::SocketAddr, thread::JoinHandle<Vec<u8>>) {
     fake_answering("from-backend")

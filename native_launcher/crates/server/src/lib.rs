@@ -362,6 +362,16 @@ impl Server {
         roots.insert(0, root);
     }
 
+    /// Serve `root` last: what's left when the folders picked at start are gone (a version
+    /// folder removed or promoted while the window stays open).
+    pub fn fallback_root(&self, root: impl Into<PathBuf>) {
+        let root = root.into();
+        let mut roots = self.roots.lock().unwrap();
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }

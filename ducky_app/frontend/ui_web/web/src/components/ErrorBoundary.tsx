@@ -49,7 +49,7 @@ function openExternal(url: string): void {
 }
 
 const STALE_CHUNK_RE =
-  /Failed to fetch dynamically imported module|error loading dynamically imported module|Importing a module script failed/i;
+  /Failed to fetch dynamically imported module|error loading dynamically imported module|Importing a module script failed|Unable to preload CSS/i;
 const STALE_CHUNK_KEY = "ducky.staleChunkReloadAt";
 /** Reloads closer together than this are a loop: show the error instead. */
 const STALE_CHUNK_GAP_MS = 60_000;

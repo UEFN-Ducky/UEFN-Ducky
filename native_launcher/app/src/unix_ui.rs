@@ -503,6 +503,9 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
     let dist = start::ui_dist(&anchor_exe(&launcher), &app_data).ok_or("no built UI beside the launcher")?;
     let port = server::port::pick_panel_port(&app_data).ui_port();
     let server = server::Server::bind(port, dist, server::DEFAULT_HOLD).map_err(|e| format!("UI port {port}: {e}"))?;
+    if let Some(own) = start::web_dist(&anchor_exe(&launcher)) {
+        server.fallback_root(own);
+    }
 
     let mut argv = vec![repoint::LAUNCHER_EXE.to_string()];
     argv.extend(args.iter().map(|a| a.to_string_lossy().into_owned()));

@@ -222,6 +222,9 @@ impl Host for UiHost {
         let Ok(srv) = server::Server::bind(port, dist, server::DEFAULT_HOLD) else {
             return false;
         };
+        if let Some(own) = start::web_dist(&backend_exe()) {
+            srv.fallback_root(own);
+        }
         // A Remote View viewer's mouse and keys go to the same input lane as `window_input`.
         server::window_stream::set_input(capture::input);
         with(|u| {
