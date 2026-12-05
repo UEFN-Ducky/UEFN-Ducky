@@ -19,8 +19,7 @@
 //! ponytail: `agent_hosts` stays empty (turns run in this process, no host processes);
 //! agents in the window, the window's last hour and auto-heal (the Python window), the
 //! graphics card (`frontend/gpu_memory.py`) and when a plugin was last called (the
-//! Python plugin pool) are empty until those are answered here; `free_uefn_memory` (the
-//! editor gateway) answers that it is not here.
+//! Python plugin pool) are empty until those are answered here.
 
 #[path = "health_admission.rs"]
 pub mod admission;
@@ -52,8 +51,7 @@ const UEFN_NAMES: [&str; 2] = ["unrealeditorfortnite", "unrealeditor"];
 const SHELLS: [&str; 7] = ["bash.exe", "sh.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "wsl.exe", "openconsole.exe"];
 const AGENT_CLIS: [&str; 4] = ["claude", "codex", "cursor-agent", "gemini"];
 pub const ACTIONS: [&str; 8] = ["stop_sandbox", "close_idle_terminals", "stop_orphan_bridges", "trim_caches", "prune_sandboxes", "collect_garbage", "free_ducky_memory", "free_uefn_memory"];
-/// The actions whose service is still answered by the Python backend.
-const NOT_HERE: [&str; 1] = ["free_uefn_memory"];
+const FREE_UEFN_NOTE: &str = "Moved UEFN's idle memory out of RAM (Windows EmptyWorkingSet): the PC gets that RAM back, UEFN pages back in what it touches. UEFN's private bytes stay the same; only reopening UEFN lowers them. The undo history is left as it is.";
 /// `agent_state`: a Ducky tool running longer than this is named; output this fresh is working.
 const TOOL_SLOW_S: f64 = 30.0;
 const OUTPUT_FRESH_S: f64 = 60.0;
@@ -905,11 +903,30 @@ fn free_ducky_memory(base: &Path, terminals_closed: usize) -> Fields {
     Fields::from_iter([("freed_mb".to_string(), round_to(freed, 1).into()), ("did".to_string(), did.into())])
 }
 
+/// `editor_gateway.free_uefn_memory`: trim the biggest UEFN's working set. Never touches
+/// its objects, level or undo history, so it is safe while UEFN works.
+fn free_uefn_memory() -> Value {
+    let procs = proc::table();
+    let Some(uefn) = procs.values().filter(|p| UEFN_NAMES.iter().any(|name| p.name.to_lowercase().starts_with(name))).max_by_key(|p| p.private) else {
+        return json!({"ok": false, "error": "UEFN isn't running."});
+    };
+    if !proc::trim(uefn.pid) {
+        return json!({"ok": false, "error": "Windows refused to trim UEFN's memory."});
+    }
+    let after = proc::table().get(&uefn.pid).map_or(uefn.rss, |p| p.rss) as f64;
+    let before = uefn.rss as f64;
+    json!({
+        "ok": true, "freed_gb": round_to((before - after).max(0.0) / GB, 1), "at": now(), "pid": uefn.pid, "why": "on request",
+        "working_set_gb": {"before": round_to(before / GB, 1), "after": round_to(after / GB, 1)},
+        "private_gb": round_to(uefn.private as f64 / GB, 1), "note": FREE_UEFN_NOTE,
+    })
+}
+
 /// One self-care action, on a blocking thread. `closed`: the agent terminals the caller
 /// closed first, for the actions that close them.
 fn care(base: &Path, action: &str, closed: Vec<String>) -> Value {
-    if NOT_HERE.contains(&action) {
-        return json!({"ok": false, "error": format!("{action} is not answered by this backend yet.")});
+    if action == "free_uefn_memory" {
+        return free_uefn_memory();
     }
     let before = own_rss();
     let mut done = Fields::from_iter([("ok".to_string(), true.into()), ("action".to_string(), action.into())]);

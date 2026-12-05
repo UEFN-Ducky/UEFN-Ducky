@@ -113,6 +113,15 @@ fn kill(pid: i64) -> bool {
     return unix::kill(pid);
 }
 
+/// Give the PC back the RAM `pid` holds but isn't using (Windows only; elsewhere the OS
+/// pages idle memory out by itself, so false).
+pub fn trim(pid: i64) -> bool {
+    #[cfg(windows)]
+    return windows::trim(pid);
+    #[cfg(not(windows))]
+    return { let _ = pid; false };
+}
+
 /// Stop `pid` if it is still the program called `name` (its pid may have gone to another).
 pub fn terminate(pid: i64, name: &str) -> bool {
     table().get(&pid).is_some_and(|proc| proc.name.eq_ignore_ascii_case(name)) && kill(pid)
@@ -142,6 +151,7 @@ mod windows {
     const SYSTEM_PROCESS_INFORMATION: u32 = 5;
     const PROCESS_COMMAND_LINE: u32 = 60;
     const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
     #[repr(C)]
@@ -208,6 +218,7 @@ mod windows {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn TerminateProcess(process: *mut c_void, code: u32) -> i32;
+        fn SetProcessWorkingSetSize(process: *mut c_void, min: usize, max: usize) -> i32;
         fn QueryFullProcessImageNameW(process: *mut c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
         fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
@@ -331,6 +342,12 @@ mod windows {
         // SAFETY: CommandLineToArgvW's answer is one LocalAlloc block.
         unsafe { LocalFree(args.cast()) };
         (out, exe)
+    }
+
+    /// `EmptyWorkingSet`: (-1, -1) pages out what the process isn't touching now.
+    pub fn trim(pid: i64) -> bool {
+        // SAFETY: the handle is ours until `Handle` drops.
+        open(pid, PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION).is_some_and(|process| unsafe { SetProcessWorkingSetSize(process.0, usize::MAX, usize::MAX) } != 0)
     }
 
     pub fn kill(pid: i64) -> bool {
@@ -490,6 +507,12 @@ mod tests {
 
     fn proc(pid: i64, ppid: i64, started: f64) -> (i64, Proc) {
         (pid, Proc { pid, ppid, started, ..Proc::default() })
+    }
+
+    #[test]
+    fn this_process_trims_its_idle_memory() {
+        assert_eq!(trim(i64::from(std::process::id())), cfg!(windows));
+        assert!(!trim(-1));
     }
 
     #[test]

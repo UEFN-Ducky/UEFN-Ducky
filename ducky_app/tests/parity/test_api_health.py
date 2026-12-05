@@ -413,8 +413,9 @@ def test_self_care_frees_the_same_and_refuses_the_same(health, rust_store):
     # The terminals are this backend's: none is open, so none closes, and the answer reads the same.
     closing = care("close_idle_terminals")
     assert list(closing) == list(health.py.self_care("close_idle_terminals")) and closing["closed"] == []
-    # UEFN's own memory is the editor gateway's to free: asked here, it says so and does nothing.
-    assert care("free_uefn_memory") == {"ok": False, "error": "free_uefn_memory is not answered by this backend yet."}
+    # UEFN's idle RAM: trimmed when UEFN runs, else it says UEFN isn't running.
+    freed = care("free_uefn_memory")
+    assert freed == {"ok": False, "error": "UEFN isn't running."} or (freed["ok"] is True and freed["freed_gb"] >= 0 and "working_set_gb" in freed)
 
 
 def test_sandbox_self_care_answers_the_same(health, rust_store):
