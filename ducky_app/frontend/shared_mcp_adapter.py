@@ -829,8 +829,14 @@ def run(bridge_args: list[str]) -> bool:
             lost = list(pending.values())
             pending.clear()
         starting.clear()
+        # Its output ended (it exited, was killed, or the agent left): reap it and close the
+        # pipe this thread alone read, else every dead child left an open handle behind.
+        _end_child(child)
+        try:
+            child.stdout.close()  # type: ignore[union-attr]
+        except (OSError, ValueError):
+            pass
         if closing.is_set():
-            _end_child(child)  # the agent left while it was still starting
             return
         for request in lost:
             _emit(_cannot_run(request, _DOWN))
