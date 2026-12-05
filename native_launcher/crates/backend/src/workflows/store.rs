@@ -8,7 +8,8 @@
 //! workflow saved by either backend opens in the other with every node and wire.
 //! ponytail: Local only. A shared space's copy is not listed here (its Local workflows
 //! are, whatever spaces the account syncs); a space owner lands when the spaces provider
-//! moves. A PC whose old `automations` table is not claimed yet is refused ([`LEGACY`]).
+//! moves. The old `automations` table is claimed by the first unlocked account
+//! ([`claim_legacy`]); while the account is locked it is refused ([`LEGACY`]).
 //! ponytail: `DUCKY_STORE_BACKEND=files` (the old JSON folder) is not read here.
 
 use std::collections::HashSet;
@@ -119,9 +120,44 @@ pub async fn scope(api: &Api) -> Result<Scope, String> {
         Err(err) => return Err(err.0),
     };
     if automations::has_legacy(s).await.map_err(failed)? {
-        return Err(LEGACY.into());
+        if scope.entropy.is_none() {
+            return Err(LEGACY.into());
+        }
+        let _one = CLAIM.lock().await;
+        claim_legacy(s, &scope).await?;
     }
     Ok(scope)
+}
+
+/// One claim at a time; a second caller finds the table empty when it gets the lock.
+static CLAIM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `owned._claim_legacy`: rows of the old shared `automations` table join the account
+/// that opens workflows first, sealed for it (runs, last run and saved versions too).
+async fn claim_legacy(s: &Store, scope: &Scope) -> Result<(), String> {
+    for row in automations::list_all(s).await.map_err(failed)? {
+        let old_id = text(row.get("id"));
+        let wid = if valid_doc_key(&old_id) && old_id != FOLDERS_KEY { old_id.clone() } else { uuid4() };
+        let mut doc = row.as_object().cloned().unwrap_or_default();
+        doc.insert("id".into(), Value::String(wid.clone()));
+        write(s, scope, &doc, &[]).await?;
+        let all = row["runs"].as_array().cloned().unwrap_or_default();
+        let kept = &all[all.len().saturating_sub(super::graph::RUN_CAP as usize)..];
+        let runs = if kept.is_empty() { String::new() } else { scope.seal(&dumps(&Value::Array(kept.to_vec())))? };
+        put_runtime(s, scope, &wid, json!({"runs": runs, "last_run": float(&row["last_run"]).unwrap_or(0.0)})).await?;
+        let mut converted = Vec::new();
+        for (version_id, stored) in automations::version_rows(s, old_id.clone()).await.map_err(failed)? {
+            if seal::is_sealed(&stored) {
+                continue;
+            }
+            if let Ok(plain) = serde_json::from_str::<Value>(&stored) {
+                converted.push((version_id, scope.seal(&dumps(&plain))?));
+            }
+        }
+        automations::reseal_versions(s, old_id.clone(), wid, converted).await.map_err(failed)?;
+        automations::delete(s, old_id).await.map_err(failed)?;
+    }
+    Ok(())
 }
 
 /// `scope_for`: Local is the only owner here (`local`, or `personal`).
@@ -875,6 +911,41 @@ pub async fn get_workflow_version(api: Arc<Api>, args: Fields) -> Result<Value, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn old_workflows_move_into_the_account() {
+        let dir = std::env::temp_dir().join(format!("ducky-claim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ducky.db");
+        crate::store::migrate::ensure(&db).unwrap();
+        let s = Store::open(&db).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let log: Vec<Value> = (0..25).map(|n| json!({"n": n})).collect();
+            automations::put(&s, json!({"id": "Old Flow", "name": "Old", "graph": {"nodes": [], "edges": []}, "runs": log, "last_run": 5.0})).await.unwrap();
+            automations::put(&s, json!({"id": "keep.me", "name": "Kept"})).await.unwrap();
+            automations::archive(&s, "Old Flow".into(), 1.0, r#"{"name":"Old v1"}"#.into()).await.unwrap();
+            let scope = Scope { account: "acc".into(), entropy: Some(b"adk:test".to_vec()) };
+            claim_legacy(&s, &scope).await.unwrap();
+            assert!(!automations::has_legacy(&s).await.unwrap());
+            let all = docs(&s, &scope).await.unwrap();
+            assert_eq!(all.len(), 2);
+            assert!(find(&s, &scope, "keep.me").await.unwrap().is_some());
+            let moved = all.iter().find(|d| d["name"] == "Old").unwrap();
+            let wid = text(moved.get("id"));
+            assert_ne!(wid, "Old Flow");
+            let kept = runs(&s, &scope, &wid).await.unwrap();
+            assert_eq!((kept.len(), kept[0]["n"].clone()), (20, json!(5)));
+            assert_eq!(state(&s, &scope, &wid).await.unwrap()["last_run"], 5.0);
+            let versions = automations::version_rows(&s, wid).await.unwrap();
+            assert_eq!(versions.len(), 1);
+            assert_eq!(scope.open(&versions[0].1).unwrap()["name"], "Old v1");
+        });
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_doc_is_encoded_as_python_encodes_it() {
