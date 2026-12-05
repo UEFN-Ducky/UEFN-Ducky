@@ -318,6 +318,8 @@ try:
     # then die instantly with STATUS_CONTROL_C_EXIT (shown as exit 130).
     if not LINUX and not MAC:
         _pty_datas, _pty_bins, _pty_hidden = collect_all("winpty")
+        # Its metadata names the distribution too, which no import finds (a build ERROR line).
+        _pty_hidden = [name for name in _pty_hidden if name != "pywinpty"]
 except Exception:
     pass
 if not LINUX and not MAC and not _pty_bins and not _pty_datas:
@@ -448,7 +450,6 @@ a = Analysis(
         "PIL.ImageColor",
         "pypdf",
         "toon_format",
-        "toon_format.types",
         # Skill and tool search: imported lazily, so name them for the analysis.
         "numpy",
         "tokenizers",
