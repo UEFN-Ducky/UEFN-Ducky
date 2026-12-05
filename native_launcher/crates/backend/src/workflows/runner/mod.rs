@@ -1358,8 +1358,8 @@ pub fn run_code_draft(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &st
     out
 }
 
-/// `emit_trigger`: run every enabled workflow here whose trigger node matches.
-/// ponytail: Local workflows only (they always run where they live), so no `run_here` check.
+/// `emit_trigger`: run every enabled workflow here whose trigger node matches (a shared
+/// one only where "Run on this PC" is on).
 /// `run_chat`: the chat whose ducky fired it ('' for the panel); each run it starts runs for
 /// that chat, as Python's outermost run takes the calling chat.
 pub fn emit_trigger(api: Arc<Api>, rt: Handle, trigger_id: &str, payload: Fields, run_chat: &str) -> Value {
@@ -1370,7 +1370,7 @@ pub fn emit_trigger(api: Arc<Api>, rt: Handle, trigger_id: &str, payload: Fields
     let payload: Fields = payload.into_iter().filter(|(k, _)| !PERSON_KEYS.contains(&k.as_str())).collect();
     let every = rt.block_on(store::all_workflows(&api)).unwrap_or_default();
     let mut runs = Vec::new();
-    for wf in every.iter().filter(|wf| wf.get("enabled").is_some_and(truthy)) {
+    for wf in every.iter().filter(|wf| wf.get("enabled").is_some_and(truthy) && super::scheduler::runs_here(wf)) {
         let wid = text(wf.get("id"));
         let Some(full) = rt.block_on(store::runnable(&api, &wid)) else { continue };
         if full["graph"]["nodes"].as_array().into_iter().flatten().filter(|n| n.is_object()).any(|n| matches_trigger(n, &tid, &payload)) {

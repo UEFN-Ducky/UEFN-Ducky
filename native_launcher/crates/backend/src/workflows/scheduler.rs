@@ -90,7 +90,7 @@ fn field_match(pat: &str, value: i64) -> bool {
 
 /// `store.runs_here`: Local workflows run where they live, a shared one only where someone
 /// switched on "Run on this PC".
-fn runs_here(wf: &Value) -> bool {
+pub(super) fn runs_here(wf: &Value) -> bool {
     wf["owner"].get("kind").is_none_or(|kind| *kind == LOCAL) || truthy(&wf["run_here"])
 }
 

@@ -348,9 +348,13 @@ async fn summaries(api: &Api) -> Result<Vec<Value>, String> {
 async fn list_workflows(_args: &Value, _who: &Value) -> Answer {
     let api = app()?;
     let rows = summaries(&api).await?;
-    let mut owner = store::scope(&api).await?.owner();
-    owner["folders"] = json!(store::folders_of(&api, LOCAL, &[]).await?);
-    Ok(json!({"ok": true, "workflows": rows.iter().map(row).collect::<Vec<_>>(), "owners": [owner]}))
+    let mut owners = Vec::new();
+    for owner in store::owners(&api).await? {
+        let mut view = owner.owner();
+        view["folders"] = json!(store::folders_of(&api, &text(view.get("id")), &[]).await?);
+        owners.push(view);
+    }
+    Ok(json!({"ok": true, "workflows": rows.iter().map(row).collect::<Vec<_>>(), "owners": owners}))
 }
 
 async fn get_workflow(args: &Value, _who: &Value) -> Answer {
@@ -581,8 +585,12 @@ async fn copy_workflow_folder(args: &Value, _who: &Value) -> Answer {
         return Ok(json!({"ok": false, "error": "Choose a folder to copy"}));
     }
     let parent = normalize_folder(args.get("parent_path"));
-    store::scope_for(&src_key)?;
-    store::scope_for(&dst_key)?;
+    if !store::owner_is_local(&api, &src_key).await? || !store::owner_is_local(&api, &dst_key).await? {
+        let asked = json!({"owner_from": src_key, "path": src, "owner_to": dst_key, "parent_path": parent, "move": arg_bool(args, "move")});
+        let out = store::in_space("copy_folder", asked).await?;
+        store::announce(&api);
+        return Ok(out);
+    }
     if arg_bool(args, "move") {
         let up = src.rsplit_once('/').map_or("", |(head, _)| head);
         if parent == up {

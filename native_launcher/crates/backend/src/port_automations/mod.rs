@@ -1,7 +1,6 @@
 //! Workflow panel methods that were still Python-only (`panel_api_automations.py`), and the
-//! scheduler's start. Local workflows only, like [`crate::workflows::store`]: an account
-//! that keeps a shared space's copy is refused by `store::scope` (the spaces provider is
-//! still Python's).
+//! scheduler's start. The owner list, sync rounds and anything that changes a shared
+//! space go to the plugin host's store ([`store::in_space`]): it holds the spaces provider.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -89,31 +88,42 @@ async fn local_import_count(api: &Api, account: &str) -> Result<usize, String> {
     Ok(rows.iter().filter(|row| text(row.get("key")) != FOLDERS_KEY).count())
 }
 
-/// `shared.owners` / `refresh_spaces`: Local with its folders. ponytail: no spaces
-/// provider here, so `spacesEnabled` is false and `kindLabel` the stand-in's "space".
-async fn workflow_owners(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+/// `shared.owners` / `refresh_spaces`: the plugin host's answer (sync lines, the
+/// provider's labels). While no host answers: every owner this PC lists, with its folders.
+async fn workflow_owners(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     answer(
         async {
             let scope = store::scope(&api).await?;
-            let mut local = scope.owner();
-            local["folders"] = json!(store::folders_of(&api, LOCAL, &[]).await?);
+            if let Ok(out) = store::in_space("owners", json!({"refresh": args.get("refresh").is_some_and(truthy)})).await {
+                return Ok(out);
+            }
+            let mut owners = Vec::new();
+            for owner in store::owners(&api).await? {
+                let mut view = owner.owner();
+                view["folders"] = json!(store::folders_of(&api, &text(view.get("id")), &[]).await?);
+                owners.push(view);
+            }
             let count = local_import_count(&api, &scope.account).await?;
-            Ok(json!({"ok": true, "owners": [local], "signedIn": scope.account != SIGNED_OUT, "spacesEnabled": false, "kindLabel": "space", "localImport": count}))
+            Ok(json!({"ok": true, "owners": owners, "signedIn": scope.account != SIGNED_OUT, "spacesEnabled": false, "kindLabel": "space", "localImport": count}))
         }
         .await,
     )
 }
 
-/// `shared.sync`: with no shared space on this PC there is nothing to sync.
+/// `shared.sync`: the plugin host's rounds. With no host running nothing can sync.
 async fn workflow_sync(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     answer(
         async {
             store::scope(&api).await?;
-            if text(args.get("space_id")).trim().is_empty() {
-                Ok(json!({"ok": true, "started": false}))
-            } else {
-                Ok(json!({"ok": false, "started": false, "error": "That space isn't on this PC."}))
+            if crate::plugins::pool().is_none() {
+                return Ok(if text(args.get("space_id")).trim().is_empty() {
+                    json!({"ok": true, "started": false})
+                } else {
+                    json!({"ok": false, "started": false, "error": "That space isn't on this PC."})
+                });
             }
+            let asked = json!({"force": args.get("force").is_some_and(truthy), "space_id": text(args.get("space_id")), "upload": args.get("upload").is_some_and(truthy)});
+            Ok(store::in_space("sync", asked).await.unwrap_or_else(|why| json!({"ok": false, "started": false, "error": why})))
         }
         .await,
     )
@@ -228,10 +238,10 @@ async fn import_local(s: &Store, aid: &str, mine: &[u8]) -> Result<usize, String
     Ok(moved)
 }
 
-/// `_owner_key` + `owned.scope_for`: Local is the only owner here.
+/// `_owner_key` + `owned.scope_for`: Local (`local`, `personal`) or a space id.
 fn owner_key(raw: Option<&Value>) -> Result<String, String> {
     let key = Some(text(raw).trim().to_string()).filter(|k| !k.is_empty()).unwrap_or_else(|| LOCAL.into());
-    if key == LOCAL || key == "personal" { Ok(key) } else { Err(format!("unknown workflow owner: {key}")) }
+    store::is_local(&key).map(|_| key)
 }
 
 fn join(parent: &str, rel: &str) -> String {
@@ -265,6 +275,12 @@ async fn copy_workflow_folder(api: Arc<Api>, args: Fields) -> Result<Value, Stri
                 return Err("Choose a folder to copy".to_string());
             }
             let parent = normalize_folder(args.get("parent_path"));
+            if !store::owner_is_local(&api, &from).await? || !store::owner_is_local(&api, &to).await? {
+                let asked = json!({"owner_from": from, "path": src, "owner_to": to, "parent_path": parent, "move": args.get("move").is_some_and(truthy)});
+                let out = store::in_space("copy_folder", asked).await?;
+                store::announce(&api);
+                return Ok(out);
+            }
             if args.get("move").is_some_and(truthy) && from == to {
                 let here = src.rsplit_once('/').map_or("", |(head, _)| head);
                 if parent == here {
@@ -280,7 +296,6 @@ async fn copy_workflow_folder(api: Arc<Api>, args: Fields) -> Result<Value, Stri
             let Some(bundle) = bundles::export_folder(&api, &from, &src).await? else {
                 return Ok(json!({"ok": false, "error": "folder not found"}));
             };
-            // ponytail: a move to another owner needs a second owner, and Local is the only one here.
             let mut out = bundles::import_bundle(&api, &bundle, &to, &parent, None).await?;
             for row in out["workflows"].as_array().cloned().unwrap_or_default() {
                 let (old, new) = (text(row.get("key")), text(row.get("id")));
@@ -334,10 +349,11 @@ mod tests {
     }
 
     #[test]
-    fn owners_are_local_only() {
+    fn owners_are_local_or_a_space() {
         assert_eq!(owner_key(None).unwrap(), "local");
         assert_eq!(owner_key(Some(&json!(" personal "))).unwrap(), "personal");
-        assert_eq!(owner_key(Some(&json!("space-1"))).unwrap_err(), "unknown workflow owner: space-1");
+        assert_eq!(owner_key(Some(&json!("space-1"))).unwrap(), "space-1");
+        assert_eq!(owner_key(Some(&json!("no/space"))).unwrap_err(), "unknown workflow owner: no/space");
         assert_eq!(join("", "A"), "A");
         assert_eq!(join("A", "B"), "A/B");
     }

@@ -294,6 +294,13 @@ def save_workflow(doc: dict[str, Any], *, owner: str = "") -> dict[str, Any]:
     return out
 
 
+def save_in_owner(doc: dict[str, Any], owner: str = "", *, archive: bool = True) -> dict[str, Any]:
+    """One database save under the save lock, without telling the editor: the Rust store
+    sends a shared space's saves here (this process holds the space's team checks)."""
+    with _SAVE_LOCK:
+        return _db_save(dict(doc), owner, archive=archive)
+
+
 def save_quietly(doc: dict[str, Any], owner: str = "") -> dict[str, Any]:
     """:func:`save_workflow` without telling the editor (a caller saving many tells it once)."""
     return _files_save(doc) if not use_db("automations") else _db_save(doc, owner)

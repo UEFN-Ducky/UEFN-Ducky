@@ -6,10 +6,12 @@
 //!
 //! The doc is stored exactly as Python stores it (`_DOC_FIELDS`, canonical JSON), so a
 //! workflow saved by either backend opens in the other with every node and wire.
-//! ponytail: Local only. A shared space's copy is not listed here (its Local workflows
-//! are, whatever spaces the account syncs); a space owner lands when the spaces provider
-//! moves. The old `automations` table is claimed by the first unlocked account
-//! ([`claim_legacy`]); while the account is locked it is refused ([`LEGACY`]).
+//! Owners are Local and every shared space this PC keeps a copy of ([`owners`]). Every
+//! read happens here. A write that lands in a space (save, folder list, delete, copy) goes
+//! to the plugin host's store ([`in_space`]): it holds the spaces provider, the space's
+//! locks and write groups, and the sync that sends the change. The old `automations`
+//! table is claimed by the first unlocked account ([`claim_legacy`]); while the account is
+//! locked it is refused ([`LEGACY`]).
 //! ponytail: `DUCKY_STORE_BACKEND=files` (the old JSON folder) is not read here.
 
 use std::collections::HashSet;
@@ -24,7 +26,9 @@ use super::catalog::{plugins, trigger_types};
 use super::graph::{folder_of, keep_runs, moved_path, normalize_folder, normalize_graph, signature_of, sort_folders, stripped, text, trigger_of};
 use crate::api::settings::failed;
 use crate::api::{uuid4, Api};
-use crate::store::account::{self, LOCKED};
+use crate::plugins::scopes::valid_space_id;
+use crate::plugins::spaces::shared_scope_from;
+use crate::store::account::{self, LOCAL as SIGNED_OUT, LOCKED};
 use crate::store::pyjson::{dumps, float, float_repr, sorted, truthy};
 use crate::store::{automations, now, plugin_data, seal, workflows as runtime, Store};
 
@@ -40,6 +44,9 @@ const DOC_MAX_BYTES: usize = 1024 * 1024;
 const DOC_FIELDS: [&str; 8] = ["id", "name", "description", "enabled", "folder", "graph", "updated", "created_by"];
 pub const CODE_TYPE: &str = "code.js";
 const LOCKED_REASON: &str = "Waiting for your account's data key. Read-only until you're back online.";
+const NO_PERMISSION: &str = "This account can't change these workflows.";
+/// Space states whose workflows are locked on this PC (not listed, never run).
+const UNLISTED: [&str; 2] = ["unavailable", "lost"];
 const STALE: &str = "This workflow was changed somewhere else (an agent or another window) after this copy was opened, so this change was not saved over it.";
 const BAD_ID: &str = "Workflow ids use lowercase letters, digits, '.', '_' and '-'.";
 pub const NOT_FOUND: &str = "workflow not found";
@@ -74,26 +81,48 @@ fn sha256_hex(raw: &[u8]) -> String {
 
 // --------------------------------------------------------------------------- owner
 
-/// The account's Local scope: who it is, and the secret its docs are sealed with (None
-/// while its data key is not on this PC: nothing opens, nothing is written).
+/// One owner of the account's workflows: who it is, the secret its docs are sealed with
+/// (None while its data key is not on this PC: nothing opens, nothing is written), the
+/// scope its docs live in (`personal`, or a space id) and how the list shows it.
 pub struct Scope {
     pub account: String,
     entropy: Option<Vec<u8>>,
+    id: String,
+    view: Value,
 }
 
 impl Scope {
+    fn local(account: String, entropy: Option<Vec<u8>>) -> Scope {
+        let locked = entropy.is_none();
+        let view = json!({"id": LOCAL, "kind": LOCAL, "label": "Local", "state": if locked { "locked" } else { "ok" }, "readOnly": locked, "reason": if locked { LOCKED_REASON } else { "" }});
+        Scope { account, entropy, id: PERSONAL.into(), view }
+    }
+
     fn item(&self, key: &str) -> plugin_data::Item {
-        plugin_data::Item { account: self.account.clone(), scope: PERSONAL.into(), plugin: DOC_PLUGIN.into(), kind: "doc".into(), key: key.into() }
+        plugin_data::Item { account: self.account.clone(), scope: self.id.clone(), plugin: DOC_PLUGIN.into(), kind: "doc".into(), key: key.into() }
     }
 
-    /// `owner_view(personal_scope)`.
+    fn shared(&self) -> bool {
+        self.id != PERSONAL
+    }
+
+    /// `_is_owner`: this owner's key (a space id; `local` or `personal` for Local).
+    fn is(&self, key: &str) -> bool {
+        let key = key.trim();
+        if self.shared() { self.id == key } else { key == LOCAL || key == PERSONAL }
+    }
+
+    /// `owner_view`.
     pub fn owner(&self) -> Value {
-        let locked = self.entropy.is_none();
-        json!({"id": LOCAL, "kind": LOCAL, "label": "Local", "state": if locked { "locked" } else { "ok" }, "readOnly": locked, "reason": if locked { LOCKED_REASON } else { "" }})
+        self.view.clone()
     }
 
-    /// `writable`: refused while the account's data key is not here.
+    /// `writable`: refused while the owner is read-only here (the view says why).
     fn writable(&self) -> Result<&[u8], String> {
+        let reason = text(self.view.get("reason"));
+        if !reason.is_empty() {
+            return Err(reason);
+        }
         self.entropy.as_deref().ok_or_else(|| LOCKED_REASON.to_string())
     }
 
@@ -115,8 +144,8 @@ pub async fn store(api: &Api) -> Result<&Store, String> {
 pub async fn scope(api: &Api) -> Result<Scope, String> {
     let s = store(api).await?;
     let scope = match account::entropy(s, api.repos.data_dir()).await {
-        Ok((who, entropy)) => Scope { account: who.id, entropy: Some(entropy) },
-        Err(err) if err.0 == LOCKED => Scope { account: account::current(s).await.map_err(failed)?.id, entropy: None },
+        Ok((who, entropy)) => Scope::local(who.id, Some(entropy)),
+        Err(err) if err.0 == LOCKED => Scope::local(account::current(s).await.map_err(failed)?.id, None),
         Err(err) => return Err(err.0),
     };
     if automations::has_legacy(s).await.map_err(failed)? {
@@ -160,10 +189,97 @@ async fn claim_legacy(s: &Store, scope: &Scope) -> Result<(), String> {
     Ok(())
 }
 
-/// `scope_for`: Local is the only owner here (`local`, or `personal`).
+/// `owned._space_scopes`: every shared space this account keeps a copy of, and whether
+/// the list shows it (a space whose access was lost, or that isn't available now, is left
+/// out: its workflows stay locked here until it is back or the copy goes).
+async fn space_scopes(s: &Store, local: &Scope) -> Result<Vec<(Scope, bool)>, String> {
+    if local.account == SIGNED_OUT {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for space in runtime::synced_spaces(s, local.account.clone()).await.map_err(failed)? {
+        if !valid_space_id(&space) {
+            continue;
+        }
+        let sync = plugin_data::sync_get(s, local.account.clone(), space.clone()).await.map_err(failed)?;
+        let scope = shared_scope_from(&local.account, &space, &sync, local.entropy.is_none(), true, None);
+        let (state, label, why) = (text(scope.get("state")), text(scope.get("label")), text(scope.get("reason")));
+        let reason = match state.as_str() {
+            "lost" => format!("You no longer have access to {label}. Its workflows on this PC are locked."),
+            "unavailable" => format!("{label} isn't available right now{}. Its workflows can't change until it's back.", if why.is_empty() { String::new() } else { format!(" ({why})") }),
+            "locked" => LOCKED_REASON.into(),
+            "waiting" => format!("Waiting for {label}'s data. Read-only until it arrives."),
+            "reset" => format!("{label}'s data was reset on the server. Read-only until you choose what to do with this PC's copy."),
+            _ => String::new(),
+        };
+        // ponytail: the provider's own refusal text stays in the plugin host (its writes say it).
+        let reason = if reason.is_empty() && !runtime::workflows_writable(s, local.account.clone(), space.clone()).await.map_err(failed)? { NO_PERMISSION.to_string() } else { reason };
+        let listed = !UNLISTED.contains(&state.as_str());
+        let view = json!({"id": space, "kind": "shared", "label": label, "state": state, "readOnly": !reason.is_empty(), "reason": reason, "kindLabel": "space"});
+        out.push((Scope { account: local.account.clone(), entropy: local.entropy.clone(), id: space, view }, listed));
+    }
+    Ok(out)
+}
+
+/// `owned.owner_scopes`: Local first, then every listed shared space.
+pub async fn owners(api: &Api) -> Result<Vec<Scope>, String> {
+    let (s, local) = (store(api).await?, scope(api).await?);
+    let spaces = space_scopes(s, &local).await?;
+    Ok(std::iter::once(local).chain(spaces.into_iter().filter(|(_, listed)| *listed).map(|(scope, _)| scope)).collect())
+}
+
+/// `owned.held_unlisted`: why a left-out space that still holds this id refuses a save
+/// (a Local copy under its id would shadow the space's copy once it is back).
+async fn held_unlisted(s: &Store, local: &Scope, workflow_id: &str) -> Result<Option<String>, String> {
+    for (scope, listed) in space_scopes(s, local).await? {
+        if !listed && plugin_data::get(s, scope.item(workflow_id)).await.map_err(failed)?.is_some_and(|row| !row.get("deleted").is_some_and(truthy)) {
+            return Ok(Some(text(scope.view.get("reason"))));
+        }
+    }
+    Ok(None)
+}
+
+/// `scope_for`'s first question: is `owner` Local (`local`, `personal`, none)? A space id
+/// is not (the plugin host's store answers for it); anything else is no owner.
+pub fn is_local(owner: &str) -> Result<bool, String> {
+    let key = owner.trim();
+    if key.is_empty() || key == LOCAL || key == PERSONAL {
+        Ok(true)
+    } else if valid_space_id(key) {
+        Ok(false)
+    } else {
+        Err(format!("unknown workflow owner: {key}"))
+    }
+}
+
 pub(super) fn scope_for(owner: &str) -> Result<(), String> {
-    let key = if owner.is_empty() { LOCAL.to_string() } else { owner.trim().to_string() };
-    if key == LOCAL || key == PERSONAL { Ok(()) } else { Err(format!("unknown workflow owner: {key}")) }
+    is_local(owner).map(|_| ())
+}
+
+/// `owned.scope_for`: is `owner` Local? A space this PC keeps a copy of is not (one the
+/// list leaves out refuses with why); any other id is no owner.
+pub async fn owner_is_local(api: &Api, owner: &str) -> Result<bool, String> {
+    if is_local(owner)? {
+        return Ok(true);
+    }
+    let (s, local, key) = (store(api).await?, scope(api).await?, owner.trim());
+    match space_scopes(s, &local).await?.into_iter().find(|(scope, _)| scope.id == key) {
+        Some((_, true)) => Ok(false),
+        Some((scope, false)) => Err(text(scope.view.get("reason"))),
+        None => Err(format!("unknown workflow owner: {key}")),
+    }
+}
+
+/// One call to the plugin host's side of a shared space's workflows (`workflow_space`).
+/// `{ok: false, error}` comes back as the error.
+pub(crate) async fn in_space(op: &str, args: Value) -> Result<Value, String> {
+    let pool = crate::plugins::pool().ok_or_else(|| "The plugin host is not running, so shared spaces can't change right now.".to_string())?;
+    let asked = json!({"method": "workflow_space", "args": {"op": op, "args": args}});
+    let out = pool.shared.call("panel_method", asked, crate::plugins::PANEL_LIMIT).await?;
+    if out.get("ok") == Some(&Value::Bool(false)) {
+        return Err(Some(text(out.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| "Not allowed".into()));
+    }
+    Ok(out)
 }
 
 pub fn owner_key(wf: &Value) -> String {
@@ -195,13 +311,36 @@ async fn docs(s: &Store, scope: &Scope) -> Result<Vec<Doc>, String> {
     Ok(rows.into_iter().filter(|r| r.get("key").and_then(Value::as_str) != Some(FOLDERS_KEY)).filter_map(|r| doc_of(Some(r), scope)).collect())
 }
 
-/// `owned.find`: this account's copy of a workflow.
+/// One owner's copy of a workflow.
 async fn find(s: &Store, scope: &Scope, workflow_id: &str) -> Result<Option<Doc>, String> {
     let wid = workflow_id.trim();
     if !valid_doc_key(wid) || wid == FOLDERS_KEY {
         return Ok(None);
     }
     Ok(doc_of(plugin_data::get(s, scope.item(wid)).await.map_err(failed)?, scope))
+}
+
+/// `owned.find`: the owner holding a workflow, and its copy. An id held by more than one
+/// owner resolves to the first space's copy (this PC follows the team's), `owner`'s copy
+/// first when it holds one.
+async fn find_in(s: &Store, owners: &[Scope], workflow_id: &str, owner: &str) -> Result<Option<(usize, Doc)>, String> {
+    let mut order: Vec<usize> = (0..owners.len()).collect();
+    order.sort_by_key(|&i| !owners[i].shared());
+    if !owner.trim().is_empty() {
+        order.sort_by_key(|&i| !owners[i].is(owner));
+    }
+    for i in order {
+        if let Some(doc) = find(s, &owners[i], workflow_id).await? {
+            return Ok(Some((i, doc)));
+        }
+    }
+    Ok(None)
+}
+
+/// [`find_in`] over the account's owners now.
+async fn locate(api: &Api, workflow_id: &str) -> Result<Option<(Scope, Doc)>, String> {
+    let (s, mut owners) = (store(api).await?, owners(api).await?);
+    Ok(find_in(s, &owners, workflow_id, "").await?.map(|(i, doc)| (owners.swap_remove(i), doc)))
 }
 
 /// `_body`: the synced part of a workflow (`created_by` only when set).
@@ -318,11 +457,13 @@ pub fn summary(wf: &Value, triggers: &HashSet<String>) -> Value {
 
 /// `all_workflows`: every workflow of the account (no run logs), newest first.
 pub async fn all_workflows(api: &Api) -> Result<Vec<Value>, String> {
-    let (s, scope) = (store(api).await?, scope(api).await?);
-    let owner = scope.owner();
+    let (s, owners) = (store(api).await?, owners(api).await?);
     let mut out = Vec::new();
-    for doc in docs(s, &scope).await? {
-        out.push(view(&doc, &owner, &state(s, &scope, &text(doc.get("id"))).await?, Vec::new()));
+    for scope in &owners {
+        let owner = scope.owner();
+        for doc in docs(s, scope).await? {
+            out.push(view(&doc, &owner, &state(s, scope, &text(doc.get("id"))).await?, Vec::new()));
+        }
     }
     out.sort_by(|a, b| {
         let (ua, ub) = (a["updated"].as_f64().unwrap_or(0.0), b["updated"].as_f64().unwrap_or(0.0));
@@ -337,8 +478,8 @@ pub async fn get_workflow(api: &Api, workflow_id: &str) -> Result<Option<Value>,
     if wid.is_empty() {
         return Ok(None);
     }
-    let (s, scope) = (store(api).await?, scope(api).await?);
-    let Some(doc) = find(s, &scope, wid).await? else { return Ok(None) };
+    let s = store(api).await?;
+    let Some((scope, doc)) = locate(api, wid).await? else { return Ok(None) };
     Ok(Some(view(&doc, &scope.owner(), &state(s, &scope, wid).await?, runs(s, &scope, wid).await?)))
 }
 
@@ -392,16 +533,33 @@ fn empty_workflow(name: &str) -> Doc {
     out.as_object().cloned().unwrap_or_default()
 }
 
-/// `_db_save`: create or update, in the doc's owner (a new one in `owner`).
+/// `_db_save`: create or update, in the doc's owner (a new one in `owner`). One that
+/// lands in a shared space is saved by the plugin host's store.
 pub(super) async fn db_save(api: &Api, doc: &Doc, owner: &str, archive: bool) -> Result<Value, String> {
-    let (s, scope) = (store(api).await?, scope(api).await?);
+    let (s, mut owners) = (store(api).await?, owners(api).await?);
     let wid = stripped(doc.get("id"));
-    let existing = if wid.is_empty() { None } else { find(s, &scope, &wid).await? };
-    if existing.is_none() {
-        scope_for(owner)?;
-        if !wid.is_empty() && (!valid_doc_key(&wid) || wid == FOLDERS_KEY) {
-            return Err(BAD_ID.into());
+    let hit = if wid.is_empty() { None } else { find_in(s, &owners, &wid, owner).await? };
+    let local_target = match &hit {
+        Some((i, _)) => !owners[*i].shared(),
+        None => {
+            if !wid.is_empty() {
+                if let Some(why) = held_unlisted(s, &owners[0], &wid).await? {
+                    return Err(why);
+                }
+            }
+            owner_is_local(api, owner).await?
         }
+    };
+    if !local_target {
+        let out = in_space("save", json!({"doc": doc, "owner": owner, "archive": archive})).await?;
+        return Ok(out["workflow"].clone());
+    }
+    let (existing, scope) = match hit {
+        Some((i, found)) => (Some(found), owners.swap_remove(i)),
+        None => (None, owners.swap_remove(0)),
+    };
+    if existing.is_none() && !wid.is_empty() && (!valid_doc_key(&wid) || wid == FOLDERS_KEY) {
+        return Err(BAD_ID.into());
     }
     scope.writable()?;
     let mut out = existing.clone().unwrap_or_else(|| empty_workflow(&Some(text(doc.get("name"))).filter(|n| !n.is_empty()).unwrap_or_else(|| "Untitled".into())));
@@ -500,8 +658,11 @@ pub async fn delete_workflow(api: Arc<Api>, args: Fields) -> Result<Value, Strin
         return Ok(json!({"ok": false, "error": NOT_FOUND}));
     }
     let outcome = async {
-        let (s, scope) = (store(&api).await?, scope(&api).await?);
-        let Some(_) = find(s, &scope, &wid).await? else { return Ok(false) };
+        let s = store(&api).await?;
+        let Some((scope, _)) = locate(&api, &wid).await? else { return Ok(false) };
+        if scope.shared() {
+            return Ok(in_space("delete", json!({"workflow_id": wid})).await?["deleted"] == true);
+        }
         scope.writable()?;
         let old = plugin_data::get(s, scope.item(&wid)).await.map_err(failed)?;
         let ok = old.is_some_and(|o| !o.get("deleted").is_some_and(truthy));
@@ -525,19 +686,28 @@ pub async fn delete_workflow(api: Arc<Api>, args: Fields) -> Result<Value, Strin
 
 /// `bundles._discard`: undo one workflow an unfinished import wrote.
 pub(super) async fn discard(api: &Api, workflow_id: &str) {
-    if let (Ok(s), Ok(scope)) = (store(api).await, scope(api).await) {
-        let _ = plugin_data::remove(s, scope.item(workflow_id), false, None, String::new()).await;
+    match (store(api).await, locate(api, workflow_id).await) {
+        (_, Ok(Some((scope, _)))) if scope.shared() => {
+            let _ = in_space("delete", json!({"workflow_id": workflow_id})).await;
+        }
+        (Ok(s), Ok(Some((scope, _)))) => {
+            let _ = plugin_data::remove(s, scope.item(workflow_id), false, None, String::new()).await;
+        }
+        _ => {}
     }
 }
 
-/// `copy_workflow`: a copy (new id) or a move (same id) into Local.
+/// `copy_workflow`: a copy (new id) or a move (same id) to Local or a shared space (the
+/// plugin host's store does any that touches a space).
 pub async fn copy_workflow(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let (wid, owner, moving) = (text(args.get("workflow_id")), text(args.get("owner")), args.get("move").is_some_and(truthy));
     let outcome = async {
         let _one = SAVE.lock().await;
-        let (s, scope) = (store(&api).await?, scope(&api).await?);
-        let Some(doc) = find(s, &scope, &wid).await? else { return Ok(None) };
-        scope_for(&owner)?;
+        let s = store(&api).await?;
+        let Some((scope, doc)) = locate(&api, &wid).await? else { return Ok(None) };
+        if scope.shared() || !owner_is_local(&api, &owner).await? {
+            return Ok(Some(in_space("copy", json!({"workflow_id": wid, "owner": owner, "move": moving})).await?["workflow"].clone()));
+        }
         scope.writable()?;
         if moving {
             return Ok(Some(get_workflow(&api, &wid).await?.unwrap_or_else(|| json!({}))));
@@ -570,11 +740,10 @@ pub async fn copy_workflow(api: Arc<Api>, args: Fields) -> Result<Value, String>
 // --------------------------------------------------------------------------- folders
 
 pub(super) async fn listed_folders(api: &Api, owner: &str) -> Result<Vec<String>, String> {
-    if scope_for(owner).is_err() {
-        return Ok(Vec::new());
-    }
-    let (s, scope) = (store(api).await?, scope(api).await?);
-    let doc = doc_of(plugin_data::get(s, scope.item(FOLDERS_KEY)).await.map_err(failed)?, &scope).unwrap_or_default();
+    let key = owner_arg(owner);
+    let (s, owners) = (store(api).await?, owners(api).await?);
+    let Some(scope) = owners.iter().find(|o| o.is(&key)) else { return Ok(Vec::new()) };
+    let doc = doc_of(plugin_data::get(s, scope.item(FOLDERS_KEY)).await.map_err(failed)?, scope).unwrap_or_default();
     let mut out: Vec<String> = Vec::new();
     for path in doc.get("folders").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         let path = folder_of(path);
@@ -596,7 +765,10 @@ pub(super) async fn put_folders(api: &Api, owner: &str, paths: Vec<String>) -> R
     if clean == listed_folders(api, owner).await? {
         return Ok(false);
     }
-    scope_for(owner)?;
+    if !owner_is_local(api, owner).await? {
+        in_space("folders", json!({"owner": owner, "paths": clean})).await?;
+        return Ok(true);
+    }
     let (s, scope) = (store(api).await?, scope(api).await?);
     scope.writable()?;
     clean.truncate(FOLDERS_MAX);
@@ -727,10 +899,8 @@ pub async fn move_workflow_folder(api: Arc<Api>, args: Fields) -> Result<Value, 
 pub async fn set_workflow_run_here(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let wid = text(args.get("workflow_id"));
     let outcome = async {
-        let (s, scope) = (store(&api).await?, scope(&api).await?);
-        if find(s, &scope, &wid).await?.is_none() {
-            return Ok(None);
-        }
+        let s = store(&api).await?;
+        let Some((scope, _)) = locate(&api, &wid).await? else { return Ok(None) };
         put_runtime(s, &scope, wid.trim(), json!({"run_here": args.get("on").is_some_and(truthy)})).await?;
         announce(&api);
         get_workflow(&api, &wid).await
@@ -764,8 +934,8 @@ pub async fn drop_run_folders(data_dir: PathBuf, workflow_id: &str, runs: &[Valu
 pub async fn clear_workflow_runs(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let wid = text(args.get("workflow_id"));
     let outcome = async {
-        let (s, scope) = (store(&api).await?, scope(&api).await?);
-        let Some(doc) = find(s, &scope, &wid).await? else { return Ok(false) };
+        let s = store(&api).await?;
+        let Some((scope, doc)) = locate(&api, &wid).await? else { return Ok(false) };
         let id = text(doc.get("id"));
         let dropped = runs(s, &scope, &id).await?;
         put_runtime(s, &scope, &id, json!({"runs": ""})).await?;
@@ -815,8 +985,8 @@ fn for_log(run: &Value) -> Value {
 /// `store.append_run`: add a run to this PC's log, keep the newest `keep_runs`, and drop
 /// the files of the runs that went. A workflow this account has no copy of logs nothing.
 pub async fn append_run(api: &Api, workflow_id: &str, run: Value) -> Result<(), String> {
-    let (s, scope) = (store(api).await?, scope(api).await?);
-    let Some(doc) = find(s, &scope, workflow_id).await? else { return Ok(()) };
+    let s = store(api).await?;
+    let Some((scope, doc)) = locate(api, workflow_id).await? else { return Ok(()) };
     let id = text(doc.get("id"));
     let at = float(run.get("ended").unwrap_or(&Value::Null)).or_else(|| float(run.get("started").unwrap_or(&Value::Null))).unwrap_or_else(now);
     let mut every: Vec<Value> = runs(s, &scope, &id).await?.iter().map(for_log).collect();
@@ -927,7 +1097,7 @@ mod tests {
             automations::put(&s, json!({"id": "Old Flow", "name": "Old", "graph": {"nodes": [], "edges": []}, "runs": log, "last_run": 5.0})).await.unwrap();
             automations::put(&s, json!({"id": "keep.me", "name": "Kept"})).await.unwrap();
             automations::archive(&s, "Old Flow".into(), 1.0, r#"{"name":"Old v1"}"#.into()).await.unwrap();
-            let scope = Scope { account: "acc".into(), entropy: Some(b"adk:test".to_vec()) };
+            let scope = Scope::local("acc".into(), Some(b"adk:test".to_vec()));
             claim_legacy(&s, &scope).await.unwrap();
             assert!(!automations::has_legacy(&s).await.unwrap());
             let all = docs(&s, &scope).await.unwrap();
@@ -945,6 +1115,51 @@ mod tests {
         });
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn shared_spaces_are_owners_and_their_copy_wins() {
+        let dir = std::env::temp_dir().join(format!("ducky-spaces-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ducky.db");
+        crate::store::migrate::ensure(&db).unwrap();
+        let s = Store::open(&db).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let sync = |label: &str, state: &str, at: f64| json!({"label": label, "state": state, "synced_at": at}).as_object().cloned().unwrap();
+            plugin_data::sync_put(&s, "acc".into(), "team1".into(), sync("Team", "ok", 5.0)).await.unwrap();
+            plugin_data::sync_put(&s, "acc".into(), "gone1".into(), sync("Gone", "lost", 5.0)).await.unwrap();
+            plugin_data::sync_put(&s, "acc".into(), "new1".into(), sync("New", "ok", 0.0)).await.unwrap();
+            runtime::meta_put(&s, "acc".into(), "team1".into(), true, String::new()).await.unwrap();
+            let local = Scope::local("acc".into(), Some(b"adk:test".to_vec()));
+            let spaces = space_scopes(&s, &local).await.unwrap();
+            let by = |id: &str| spaces.iter().find(|(scope, _)| scope.id == id).unwrap();
+            assert_eq!((by("team1").1, by("gone1").1, by("new1").1), (true, false, true));
+            assert_eq!(by("team1").0.owner()["readOnly"], false);
+            assert_eq!(by("new1").0.owner()["reason"], "Waiting for New's data. Read-only until it arrives.");
+            let doc = |name: &str| json!({"id": "wf1", "name": name}).as_object().cloned().unwrap();
+            write(&s, &local, &doc("Mine"), &[]).await.unwrap();
+            write(&s, &by("team1").0, &doc("Team's"), &[]).await.unwrap();
+            // Written while it was still listed (a lost space refuses writes).
+            let gone = &by("gone1").0;
+            let was = Scope { account: gone.account.clone(), entropy: gone.entropy.clone(), id: gone.id.clone(), view: json!({}) };
+            write(&s, &was, &json!({"id": "wf2"}).as_object().cloned().unwrap(), &[]).await.unwrap();
+            let owners: Vec<Scope> = std::iter::once(local).chain(spaces.into_iter().filter(|(_, listed)| *listed).map(|(scope, _)| scope)).collect();
+            let (i, found) = find_in(&s, &owners, "wf1", "").await.unwrap().unwrap();
+            assert_eq!((owners[i].id.as_str(), found["name"].clone()), ("team1", json!("Team's")));
+            let (i, found) = find_in(&s, &owners, "wf1", "local").await.unwrap().unwrap();
+            assert_eq!((owners[i].id.as_str(), found["name"].clone()), ("personal", json!("Mine")));
+            assert!(find_in(&s, &owners, "wf2", "").await.unwrap().is_none());
+            let held = held_unlisted(&s, &owners[0], "wf2").await.unwrap().unwrap();
+            assert_eq!(held, "You no longer have access to Gone. Its workflows on this PC are locked.");
+        });
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(is_local(" local ").unwrap());
+        assert!(!is_local("team1").unwrap());
+        assert!(is_local("a/b").is_err());
     }
 
     #[test]

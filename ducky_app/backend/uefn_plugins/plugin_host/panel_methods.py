@@ -1272,6 +1272,45 @@ def gateway_default_logout(provider: str, kind: str = "") -> dict[str, Any]:
     return {"ok": True, "logged_out": callable(fn)}
 
 
+def workflow_space(op: str, args: dict | None = None) -> dict[str, Any]:
+    """A shared space's side of the workflow store. The Rust store reads every owner's
+    workflows itself and sends here what needs the spaces provider, the space's locks and
+    write groups: the owner list, sync rounds, and saves, folder lists, deletes and copies
+    that touch a space. ``{ok: False, error}`` when it is refused."""
+    from backend.automations import bundles, owned, shared, store
+
+    a = args if isinstance(args, dict) else {}
+
+    def arg(name: str) -> str:
+        return str(a.get(name) or "")
+
+    try:
+        if op == "owners":
+            return shared.refresh_spaces() if a.get("refresh") else shared.owners()
+        if op == "sync":
+            return shared.sync(force=bool(a.get("force")), space_id=arg("space_id"), upload=bool(a.get("upload")))
+        if op == "save":
+            doc = a.get("doc") if isinstance(a.get("doc"), dict) else {}
+            return {"ok": True, "workflow": store.save_in_owner(doc, arg("owner"), archive=a.get("archive") is not False)}
+        if op == "folders":
+            scope = owned.writable(owned.scope_for(arg("owner")))
+            owned.write_folders(scope, [str(p) for p in a.get("paths") or [] if isinstance(p, str)])
+            return {"ok": True}
+        if op == "delete":
+            return {"ok": True, "deleted": store.delete_workflow(arg("workflow_id"))}
+        if op == "copy":
+            return {"ok": True, "workflow": store.copy_workflow(arg("workflow_id"), arg("owner"), move=bool(a.get("move")))}
+        if op == "copy_folder":
+            out = bundles.copy_folder(arg("owner_from"), arg("path"), arg("owner_to"), arg("parent_path"),
+                                      move=bool(a.get("move")))
+            return {"ok": True, **out}
+    except KeyError as exc:
+        return {"ok": False, "error": str(exc.args[0]) if exc.args else "workflow not found"}
+    except Exception as exc:  # noqa: BLE001 - the refusal goes back to the panel as its answer
+        return {"ok": False, "error": str(exc) or type(exc).__name__}
+    return {"ok": False, "error": f"unknown workflow space op: {op}"}
+
+
 METHODS: dict[str, Callable[..., dict[str, Any]]] = {
     name: fn for name, fn in globals().items()
     if callable(fn) and not name.startswith("_") and getattr(fn, "__module__", "") == __name__
