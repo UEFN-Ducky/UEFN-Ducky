@@ -386,21 +386,26 @@ pub async fn stage(job: &Job<'_>, update: &Map<String, Value>) -> Result<PathBuf
         }
     }
     let marker = json!({"version": version, "files": wanted.len(), "downloaded": total, "at": crate::store::now()}).to_string();
+    let beside = versions.root.join(format!("{STABLE_DIR_NAME}-{version}"));
     disk(move || {
         write(&partial.join(READY_MARKER), marker.as_bytes()).map_err(|error| format!("the update could not be saved ({error})"))?;
         let _ = fs::remove_file(partial.join(PARTIAL_FOR));
-        if final_dir.exists() {
+        // app.next runs this very version after a switch until the next full start: the new
+        // one goes beside it. Dec 4 2026: 1.2.535 ran from app.next and refused 1.2.536 at
+        // every try ("still starting"), downloading it again each time.
+        let dest = if in_use(&final_dir) { beside } else { final_dir };
+        if dest.exists() {
             // An update downloaded before this one and never switched to.
-            if in_use(&final_dir) {
+            if in_use(&dest) {
                 return Err("the update before this one is still starting".into());
             }
-            discard(&final_dir);
-            if final_dir.exists() {
+            discard(&dest);
+            if dest.exists() {
                 return Err("the update before this one could not be removed".into());
             }
         }
-        fs::rename(&partial, &final_dir).map_err(|error| format!("the update could not be moved in ({error})"))?;
-        Ok(final_dir)
+        fs::rename(&partial, &dest).map_err(|error| format!("the update could not be moved in ({error})"))?;
+        Ok(dest)
     })
     .await
 }
@@ -587,6 +592,29 @@ mod tests {
         wrong.insert("manifestSha256".into(), json!("00"));
         discard(&versions.next());
         assert_eq!(stage(&job, &wrong).await.unwrap_err(), "the update's file list did not match its signature");
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_update_goes_beside_the_app_next_this_version_runs_from() {
+        let versions = temp("stage-running");
+        ready(&versions.next(), "1.0.0");
+        // A program running from app.next, as the version a switch started does.
+        let backend = versions.next().join("Ducky-Backend.exe");
+        fs::copy(r"C:\Windows\System32\PING.EXE", &backend).unwrap();
+        let mut running = std::process::Command::new(&backend).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let (pack_bytes, manifest) = pack("2.0.0", &[(APP_EXE, b"new exe".as_slice())]);
+        let (base, _) = server(pack_bytes, manifest.clone(), true).await;
+        let job = Job { api: None, versions: &versions, base_url: &base, key: "", sources: vec![], plan: quick(), progress: None };
+
+        let folder = stage(&job, &update("2.0.0", &manifest)).await;
+        let _ = running.kill();
+        let _ = running.wait();
+        let folder = folder.unwrap();
+        assert_eq!(folder, versions.root.join("app-2.0.0"));
+        assert_eq!(versions.version_dir("2.0.0"), folder, "the switch finds it there");
+        assert_eq!(folder_version(&versions.next()), "1.0.0", "the running folder is left alone");
         let _ = fs::remove_dir_all(versions.root.parent().unwrap());
     }
 
