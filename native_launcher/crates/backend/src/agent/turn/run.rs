@@ -187,6 +187,9 @@ pub struct TurnConfig {
 #[derive(Clone, Debug, Default)]
 pub struct TurnInput {
     pub user_text: String,
+    /// What the model reads as the person's message (the text with its files pasted and
+    /// video hints); empty: `user_text`.
+    pub user_content: String,
     pub user_attachments: Vec<Value>,
     /// The chat so far, compacted.
     pub history: Vec<Value>,
@@ -371,7 +374,8 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
     let tail = with_user_request(&input.dynamic, &input.user_text);
     let mut history = input.history;
     if !input.resume {
-        history.push(json!({"role": "user", "content": input.user_text, "attachments": input.user_attachments, "ts": now()}));
+        let content = if input.user_content.is_empty() { &input.user_text } else { &input.user_content };
+        history.push(json!({"role": "user", "content": content, "attachments": input.user_attachments, "ts": now()}));
     } else if history.last().and_then(|m| m.get("role")).and_then(Value::as_str) == Some("assistant") {
         // ponytail: providers reject a trailing assistant; not persisted
         history.push(json!({"role": "user", "content": "Continue.", "ts": now()}));

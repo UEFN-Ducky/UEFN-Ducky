@@ -470,6 +470,7 @@ fn input_of(body: &Value) -> TurnInput {
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
     TurnInput {
         user_text: text(&body["user_text"]),
+        user_content: text(&body["user_content"]),
         user_attachments: list(&body["user_attachments"]),
         history: list(&body["history"]),
         system: text(&body["system"]),

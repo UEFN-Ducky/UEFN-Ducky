@@ -71,9 +71,55 @@ pub fn chat_attachments_dir(conv_id: &str, create: bool) -> Option<PathBuf> {
     Some(path)
 }
 
+const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// The file behind a composer video (`_parse_video`): its upload (`staged_id`), a copy Ducky
+/// keeps (`abs_path`: staging or a chat's attachments) or a caller's own `file_path`.
+fn video_source(att: &Value, name: &str, policy: &IgnorePolicy) -> Result<PathBuf, String> {
+    let file_path = s(att, "file_path");
+    if !file_path.is_empty() {
+        return Ok(PathBuf::from(file_path));
+    }
+    let app = crate::app_data_dir();
+    let staged = s(att, "staged_id");
+    if !staged.trim().is_empty() {
+        return crate::agent::turn::video::resolve_staged(&app, policy, &staged);
+    }
+    let abs = s(att, "abs_path");
+    let suffixes: Vec<&str> = VIDEO_MIME_EXT.iter().map(|(_, e)| *e).collect();
+    let kept = if abs.trim().is_empty() { None } else { crate::agent::turn::video::safe_media_path(&app, policy, abs.trim(), &suffixes)? };
+    kept.ok_or_else(|| format!("Video {} is no longer available — attach it again.", crate::store::pyjson::repr(&json!(name))))
+}
+
+/// A picture's bytes: sent inline (`data_base64`), or one this chat or another already saved
+/// (`stored_conv_id` + `attachments/<name>`, a re-sent picture). None: nothing to save.
+fn image_bytes(att: &Value, name: &str, policy: &IgnorePolicy) -> Result<Option<Vec<u8>>, String> {
+    let b64 = s(att, "data_base64");
+    if !b64.is_empty() {
+        let body = crate::agent_host::attachments::strip_data_url_prefix(&b64);
+        // Unreadable base64 is empty bytes: the caller names it as not attached.
+        return Ok(Some(base64::engine::general_purpose::STANDARD.decode(body.as_bytes()).unwrap_or_default()));
+    }
+    let from = s(att, "stored_conv_id");
+    if from.is_empty() {
+        return Ok(None);
+    }
+    let path = s(att, "path");
+    if path != format!("attachments/{}", name_of(&path)) {
+        return Err("Invalid attachment reference".into());
+    }
+    let full = resolve_chat_attachment(&from, &name_of(&path), true)?;
+    policy.require(&full)?;
+    if std::fs::metadata(&full).map_err(|e| e.to_string())?.len() > MAX_IMAGE_BYTES {
+        return Err(format!("Image {} exceeds 20MB limit", crate::store::pyjson::repr(&json!(name))));
+    }
+    std::fs::read(&full).map(Some).map_err(|e| e.to_string())
+}
+
 /// `persist_message_attachments`: write a message's attachments under the chat's folder.
 /// Answers the stored rows and the names of the pictures that could not be saved (the
-/// message goes out without them); a denied name or a video that can't be copied fails it.
+/// message goes out without them); a denied name, a video whose upload is gone or that
+/// can't be copied fails it, so no video is dropped without a word.
 /// ponytail: the readable copy of a bundled/minified file (`attached_files`) is not made yet.
 pub fn persist_message_attachments(conv_id: &str, message_ts: f64, attachments: &[Value], policy: &IgnorePolicy) -> Result<(Vec<Value>, Vec<String>), String> {
     let (mut rows, mut failed) = (Vec::new(), Vec::new());
@@ -94,17 +140,21 @@ pub fn persist_message_attachments(conv_id: &str, message_ts: f64, attachments: 
         let mut full = att_dir.join(&filename);
         policy.require(&full)?;
         let (kind, mime) = (s(att, "kind"), s(att, "mime"));
-        let b64 = s(att, "data_base64");
-        let file_path = s(att, "file_path");
-        if kind == "image" && !b64.is_empty() {
-            let saved = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).map_err(|e| e.to_string()).and_then(|raw| std::fs::write(&full, raw).map_err(|e| e.to_string()));
-            if saved.is_err() {
+        if kind == "image" {
+            let Some(raw) = image_bytes(att, &name, policy)? else { continue };
+            if raw.is_empty() || std::fs::write(&full, raw).is_err() {
                 failed.push(name);
                 continue;
             }
-            let mime = if mime.is_empty() { "image/png".to_string() } else { mime };
+            let mime = if mime.starts_with("image/") { mime } else { "image/png".to_string() };
             rows.push(json!({"kind": "image", "name": name, "mime": mime, "path": format!("attachments/{filename}")}));
-        } else if kind == "video" && !file_path.is_empty() {
+        } else if kind == "video" {
+            let source = video_source(att, &name, policy)?;
+            let file_path = source.to_string_lossy().into_owned();
+            let mime = crate::agent::turn::video::normalize_video_mime(&mime, &name)
+                .or_else(|| crate::agent::turn::video::normalize_video_mime("", &file_path))
+                .unwrap_or("video/mp4")
+                .to_string();
             let ext = VIDEO_MIME_EXT.iter().find(|(m, _)| *m == mime).map_or(".mp4", |(_, e)| *e);
             let suffix = Path::new(&filename).extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
             if !VIDEO_MIME_EXT.iter().any(|(_, e)| *e == suffix) {
@@ -113,8 +163,8 @@ pub fn persist_message_attachments(conv_id: &str, message_ts: f64, attachments: 
             }
             policy.require(Path::new(&file_path))?;
             policy.require(&full)?;
-            std::fs::copy(&file_path, &full).map_err(|e| format!("Could not save video '{name}': {e}"))?;
-            let mut row = json!({"kind": "video", "name": name, "mime": mime, "path": format!("attachments/{filename}"), "size_bytes": att["size_bytes"].as_i64().unwrap_or(0)});
+            let copied = std::fs::copy(&file_path, &full).map_err(|e| format!("Could not save video '{name}': {e}"))?;
+            let mut row = json!({"kind": "video", "name": name, "mime": mime, "path": format!("attachments/{filename}"), "size_bytes": copied});
             if crate::store::pyjson::truthy(&att["transcript"]) {
                 row["transcript"] = att["transcript"].clone();
             }
@@ -127,6 +177,40 @@ pub fn persist_message_attachments(conv_id: &str, message_ts: f64, attachments: 
         }
     }
     Ok((rows, failed))
+}
+
+/// A stored attachment as a model step takes it (`MessageAttachment`'s fields, as
+/// `runtime_video_dict` and `parse_attachment_dict` made them): a picture's bytes, a file's
+/// text, a video's file on disk with its frames as `[path, seconds]`. None: its file is gone.
+pub fn for_model(raw: &Value, conv_id: &str, policy: &IgnorePolicy) -> Option<Value> {
+    let att = hydrate_attachment(raw, conv_id, false, true, policy);
+    let (name, mime) = (s(&att, "name"), s(&att, "mime"));
+    match s(&att, "kind").as_str() {
+        "image" if !s(&att, "data_base64").is_empty() => Some(json!({"kind": "image", "name": name, "mime": mime, "data_base64": att["data_base64"]})),
+        "file" if att["text"].is_string() => Some(json!({"kind": "file", "name": name, "mime": mime, "text": att["text"]})),
+        "video" if !s(&att, "abs_path").is_empty() => {
+            let frames: Vec<Value> = att["frames"].as_array().into_iter().flatten().map(|f| json!([f["abs_path"], f["t_s"].as_f64().unwrap_or(0.0)])).collect();
+            Some(json!({
+                "kind": "video", "name": name, "mime": mime, "file_path": att["abs_path"], "size_bytes": att["size_bytes"].as_i64().unwrap_or(0),
+                "transcript": s(&att, "transcript"), "frames": frames,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// `external_video_hint`: a saved video as a coding agent gets it, by its path.
+pub fn video_hint(row: &Value, conv_id: &str) -> String {
+    let path = conversations_dir().join(conv_id).join(s(row, "path")).components().collect::<PathBuf>();
+    let path = path.to_string_lossy();
+    let mut hint = format!(
+        "Video file: {path} (referenced, not sent to you). Only if the request needs what is in it: web_video(url=\"{path}\", overview=8) for contact sheets, 8 frames per picture, or frames=[seconds]."
+    );
+    let transcript = s(row, "transcript");
+    if !transcript.is_empty() {
+        hint.push_str(&format!("\nTranscript of video:\n{transcript}"));
+    }
+    hint
 }
 
 /// `failed_attachments_line`.

@@ -5,10 +5,11 @@
 //! A chat with a turn running shows that turn as in progress: its pending tools are one
 //! row each and it is never "interrupted".
 //!
-//! ponytail: two things are still the Python backend's. An attachment stored as a file
-//! comes back as it is stored, not opened: its picture or text is checked against the
-//! ignore rules first. A tool row saved before edits were stored with it gets no file
-//! edit: that one is worked out from the editor's file cache and history.
+//! Saved attachments come back as the chat draws them ([`with_media`]: a picture's or
+//! video's URL, checked against the ignore rules).
+//!
+//! ponytail: a tool row saved before edits were stored with it gets no file edit: that one
+//! is still worked out from the editor's file cache and history by the Python backend.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -286,14 +287,40 @@ impl Sidebar<'_> {
 pub async fn load_messages(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let sidebar = sidebar(&api).await?;
     let number = |name: &str| args.get(name).filter(|value| !value.is_null()).map(int);
-    let mut rows = sidebar.rows(&arg(&args, "conv_id"), number("before_id"), number("limit"), true).await?;
+    let conv_id = arg(&args, "conv_id");
+    let mut rows = sidebar.rows(&conv_id, number("before_id"), number("limit"), true).await?;
     if !args.get("full_results").is_some_and(truthy) {
         for tool in rows.iter_mut().filter_map(|row| row.get_mut("tool")).filter(|tool| tool.is_object()) {
             cap_result(tool);
             trim_edits(tool);
         }
     }
-    Ok(Value::Array(rows))
+    Ok(Value::Array(with_media(&api, &conv_id, rows).await))
+}
+
+/// The rows' saved attachments as the chat draws them (`hydrate_attachment_dicts(display=True)`):
+/// a picture's or video's `media_url`, a video's `abs_path`. The rows are this account's chat
+/// (`messages_range` reads only its own), so its files may open.
+async fn with_media(api: &Api, conv_id: &str, rows: Vec<Value>) -> Vec<Value> {
+    if !rows.iter().any(|row| row["attachments"].as_array().is_some_and(|a| !a.is_empty())) {
+        return rows;
+    }
+    let fields = match api.repos.settings().await {
+        Ok(settings) => settings.load_fields().await.unwrap_or_default(),
+        Err(_) => Default::default(),
+    };
+    let Ok(policy) = crate::files::ignore::IgnorePolicy::from_settings(&fields, Vec::new()) else { return rows };
+    let (conv_id, fallback) = (conv_id.to_string(), rows.clone());
+    let hydrated = tokio::task::spawn_blocking(move || {
+        let mut rows = rows;
+        for atts in rows.iter_mut().filter_map(|row| row.get_mut("attachments")).filter_map(Value::as_array_mut) {
+            for att in atts.iter_mut() {
+                *att = crate::files::media::hydrate_attachment(att, &conv_id, true, true, &policy);
+            }
+        }
+        rows
+    });
+    hydrated.await.unwrap_or(fallback)
 }
 
 /// The whole result of one tool row that `load_messages` cut.

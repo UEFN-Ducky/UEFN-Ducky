@@ -226,10 +226,10 @@ fn routes(api: Arc<api::Api>) -> Router {
         }
     }
     // A window's poll waits 20 s by design, a sign-in waits for the person to approve its
-    // code, and a Verse build or push takes UEFN up to two minutes: each sets its own
-    // limit, and is no slow call.
+    // code, a Verse build or push takes UEFN up to two minutes, and a video upload is up to
+    // 200 MB (Settings → Videos) as base64: each sets its own limit, and is no slow call.
     let mut waits = Router::new().route("/__panel_events", get(api::router::events)).route("/__panel_rpc", post(panel_rpc).get(panel_rpc_leg));
-    for method in ["duckyos_login", "compile_verse_project", "push_verse_changes"] {
+    for method in ["duckyos_login", "compile_verse_project", "push_verse_changes", "stage_video_attachment"] {
         let call = move |api: State<Arc<api::Api>>, headers: HeaderMap, body: Bytes| own_limit(api, method, headers, body);
         waits = waits.route(&format!("/__panel_api/{method}"), post(call));
     }

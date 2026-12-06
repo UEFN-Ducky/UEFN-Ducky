@@ -111,6 +111,68 @@ pub struct TurnExtras {
     pub attachments: Vec<Value>,
 }
 
+/// A new turn's person row (`routing.py`'s send): the files saved under the chat
+/// (`persist_message_attachments`, a video's upload resolved there), the text the model reads
+/// (each file pasted, a coding agent's video hints, the pictures that could not be saved) and
+/// the attachments as a gateway step takes them ([`crate::files::media::for_model`]).
+/// ponytail: files are pasted whole (Python's rule when the model's window is unknown); by
+/// path once this knows the model's window.
+pub async fn person_turn(conv_id: &str, text: &str, attachments: &[Value], fields: &Map<String, Value>, coding_agent: bool) -> Result<(Value, String, Vec<Value>), String> {
+    use crate::files::media;
+    let ts = now();
+    if attachments.is_empty() {
+        return Ok((json!({"role": "user", "content": text, "text": text, "ts": ts}), text.to_string(), Vec::new()));
+    }
+    let policy = crate::files::ignore::IgnorePolicy::from_settings(fields, Vec::new())?;
+    let (conv_id, text, raw) = (conv_id.to_string(), text.to_string(), attachments.to_vec());
+    let made = tokio::task::spawn_blocking(move || {
+        let (mut stored, failed) = media::persist_message_attachments(&conv_id, ts, &raw, &policy)?;
+        let files: Vec<Value> = raw.iter().filter(|a| a["kind"] == "file").map(|a| json!({"kind": "file", "name": a["name"], "text": a["text"]})).collect();
+        let dir = media::conversations_dir().join(&conv_id).to_string_lossy().into_owned();
+        let mut content = crate::agent_host::attachments::add_file_blocks(&text, &files, &mut stored, &dir, 0, &|t| t.len() as i64 / 4);
+        let mut extra: Vec<String> = Vec::new();
+        if coding_agent {
+            extra.extend(stored.iter().filter(|r| r["kind"] == "video").map(|r| media::video_hint(r, &conv_id)));
+        }
+        extra.push(media::failed_attachments_line(&failed));
+        for line in extra.into_iter().filter(|l| !l.is_empty()) {
+            content = if content.is_empty() { line } else { format!("{content}\n\n{line}") };
+        }
+        let runtime: Vec<Value> = stored.iter().filter(|r| r["kind"] != "file").filter_map(|r| media::for_model(r, &conv_id, &policy)).collect();
+        let mut user = json!({"role": "user", "content": content, "text": text, "ts": ts});
+        if !stored.is_empty() {
+            user["attachments"] = json!(stored);
+        }
+        Ok::<_, String>((user, content, runtime))
+    });
+    made.await.map_err(|e| e.to_string())?
+}
+
+/// The chat so far with each person's saved files as a model step takes them (pictures'
+/// bytes, videos' files on disk): stored rows only name their file under the chat.
+async fn with_model_attachments(conv_id: &str, history: Vec<Value>, fields: &Map<String, Value>) -> Vec<Value> {
+    let has_files = |m: &Value| m["role"] == "user" && m["attachments"].as_array().is_some_and(|a| !a.is_empty());
+    if !history.iter().any(has_files) {
+        return history;
+    }
+    let Ok(policy) = crate::files::ignore::IgnorePolicy::from_settings(fields, Vec::new()) else { return history };
+    let conv_id = conv_id.to_string();
+    let fallback = history.clone();
+    let hydrated = tokio::task::spawn_blocking(move || {
+        history
+            .into_iter()
+            .map(|mut m| {
+                if has_files(&m) {
+                    let atts: Vec<Value> = m["attachments"].as_array().into_iter().flatten().filter_map(|a| crate::files::media::for_model(a, &conv_id, &policy)).collect();
+                    m["attachments"] = json!(atts);
+                }
+                m
+            })
+            .collect()
+    });
+    hydrated.await.unwrap_or(fallback)
+}
+
 /// One turn of `conv_id` on `model` and `tools`: the person's row first, then the reply
 /// row the run keeps (`upsert_in_flight_assistant`), each saved before its push goes out.
 #[allow(clippy::too_many_arguments)]
@@ -306,32 +368,23 @@ async fn turn_body(
         Err(_) => Map::new(),
     };
     let mut history = conv["messages"].as_array().cloned().unwrap_or_default();
-    let (user_text, stored) = if extras.resume {
+    let (user_text, user_content, stored) = if extras.resume {
         if clear_last_interrupt(&mut history) {
             let doc = conv.as_object().cloned().unwrap_or_default();
             super::chat_tools::save_doc(api, doc, Some(history.clone()), false).await?;
         }
-        (last_user_text(&history).ok_or("Nothing to continue")?, Vec::new())
+        (last_user_text(&history).ok_or("Nothing to continue")?, String::new(), Vec::new())
     } else {
-        let ts = now();
-        let stored = if extras.attachments.is_empty() {
-            Vec::new()
-        } else {
-            let policy = crate::files::ignore::IgnorePolicy::from_settings(&fields, Vec::new())?;
-            crate::files::media::persist_message_attachments(conv_id, ts, &extras.attachments, &policy)?.0
-        };
-        let mut user = json!({"role": "user", "content": text, "text": text, "ts": ts});
-        if !stored.is_empty() {
-            user["attachments"] = json!(stored);
-        }
+        let (user, content, runtime) = person_turn(conv_id, text, &extras.attachments, &fields, false).await?;
         chats.upsert_run_message(who.clone(), conv_id.to_string(), String::new(), user, now(), None).await.map_err(err)?;
-        (text.to_string(), stored)
+        (text.to_string(), content, runtime)
     };
+    let history = with_model_attachments(conv_id, history, &fields).await;
 
     let system = system_prompt(api, &conv, conv_id, mode, &fields, tools, tool_defs).await;
     let cfg = TurnConfig { provider: text_of(&conv["provider"]), model: text_of(&conv["model"]), fmt: None };
     let allowed = crate::tools::groups::honour_tool_groups(&conv, tool_defs);
-    let input = TurnInput { user_text, user_attachments: stored, history, system, tools: select_tools(&allowed, mode == "plan"), resume: extras.resume, ..TurnInput::default() };
+    let input = TurnInput { user_text, user_content, user_attachments: stored, history, system, tools: select_tools(&allowed, mode == "plan"), resume: extras.resume, ..TurnInput::default() };
 
     // The guards' inputs: the chat's role, and the checks this run passes (`gates::after`).
     let toolsets: Option<Vec<String>> = conv["builtin_toolsets"].as_array().map(|ids| ids.iter().map(pystr).collect());
@@ -617,23 +670,14 @@ pub async fn coding_agent_turn(api: &Api, conv_id: &str, run_id: &str, mode: &st
         }
         "Continue.".to_string()
     } else {
-        let ts = now();
-        let stored = if extras.attachments.is_empty() {
-            Vec::new()
-        } else {
-            let fields = match api.repos.settings().await {
-                Ok(settings) => settings.load_fields().await.unwrap_or_default(),
-                Err(_) => Map::new(),
-            };
-            let policy = crate::files::ignore::IgnorePolicy::from_settings(&fields, Vec::new())?;
-            crate::files::media::persist_message_attachments(conv_id, ts, &extras.attachments, &policy)?.0
+        let fields = match api.repos.settings().await {
+            Ok(settings) => settings.load_fields().await.unwrap_or_default(),
+            Err(_) => Map::new(),
         };
-        let mut user = json!({"role": "user", "content": text, "text": text, "ts": ts});
-        if !stored.is_empty() {
-            user["attachments"] = json!(stored);
-        }
+        // The agent reads its videos and big files itself: their paths ride in the text.
+        let (user, content, _runtime) = person_turn(conv_id, text, &extras.attachments, &fields, true).await?;
         chats.upsert_run_message(who, conv_id.to_string(), String::new(), user, now(), None).await.map_err(err)?;
-        text.to_string()
+        content
     };
     let body = json!({"conv_id": conv_id, "run_id": run_id, "text": turn_text, "model": text_of(&conv["model"]), "mode": mode});
     crate::plugins::coding_agent_turn(pool, body, async move { cancel.wait().await }).await?;
