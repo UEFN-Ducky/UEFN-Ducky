@@ -30,6 +30,7 @@ import { useStoreUpdateBadge } from "../hooks/useStoreUpdateBadge";
 import {
   headerButtonCatalog,
   pluginHeaderButtonId,
+  pluginHeaderMenuId,
   pluginHeaderTargetId,
 } from "../workspace/headerVisibilityStorage";
 import {
@@ -388,9 +389,16 @@ export function Header({
       ),
     [headerBtnVisible, listedHeaderButtons],
   );
+  const allPluginHeaderMenus = useMemo(
+    () => (isFocus ? [] : sortPluginHeaderButtons(pluginContrib.header_menus ?? [])),
+    [isFocus, pluginContrib.header_menus],
+  );
   const pluginHeaderMenus = useMemo(
-    () => sortPluginHeaderButtons(pluginContrib.header_menus ?? []),
-    [pluginContrib.header_menus],
+    () =>
+      allPluginHeaderMenus.filter((menu) =>
+        headerBtnVisible(pluginHeaderMenuId(menu.plugin_id || menu.id, menu.id)),
+      ),
+    [allPluginHeaderMenus, headerBtnVisible],
   );
   const headerMenu = useContextMenuState<null>();
   const compactHeader = narrowHeader;
@@ -445,41 +453,93 @@ export function Header({
   const rightRailToggle = RIGHT_RAIL_TOGGLE_META[rightRailShown ? "open" : "closed"];
   const RightRailToggleIcon = rightRailToggle.Icon;
   const rightSidebarEnabled = hasRightPanels;
+  const showWorkflow = !!(workflowAction?.connected && isOnline);
   const showNavButtons = showNav && headerBtnVisible("nav");
   const showSearch = !!showQuickOpen && headerBtnVisible("search");
   const showLeftSidebarToggle = leftRailEnabled && headerBtnVisible("leftSidebar");
   const showRightSidebarToggle = rightRailEnabled && headerBtnVisible("rightSidebar");
-  // Right-click on the icon area: a switch per header button, hidden ones included,
-  // the same list as Appearance → Header. Built-ins that can't show here are left out.
+  const showProblemsBtn = headerBtnVisible("problems");
+  const showTerminalBtn = headerBtnVisible("terminal");
+  const showSandboxBtn = headerBtnVisible("sandbox");
+  const showWorkflowsBtn = headerBtnVisible("workflows");
+  const showLedgerBtn = showChanges && headerBtnVisible("ledger");
+  const showActivityBtn = headerBtnVisible("activity");
+  const hasVisibleTrailingTools =
+    (showProblemsBtn && Boolean(problemsAction || (showWorkflow && workflowAction))) ||
+    (showTerminalBtn && Boolean(terminalAction)) ||
+    showSandboxBtn ||
+    showWorkflowsBtn ||
+    showLedgerBtn ||
+    Boolean(saveAction) ||
+    pluginHeaderMenus.length > 0 ||
+    showActivityBtn;
+  // Right-click anywhere on the header bar / icon areas: a switch per header button
+  // (left/center, right-side toolbar, plugin buttons and plugin menus), hidden ones included,
+  // matching Appearance → Header. Built-ins that can't show here are left out.
   const builtinApplies: Record<string, boolean> = {
     nav: showNav,
     leftSidebar: leftRailEnabled,
     rightSidebar: rightRailEnabled,
     search: !!showQuickOpen,
+    problems: Boolean(problemsAction || (showWorkflow && workflowAction)),
+    terminal: Boolean(terminalAction),
+    sandbox: true,
+    workflows: true,
+    ledger: showChanges,
+    activity: true,
   };
   const builtinIcons: Record<string, JSX.Element> = {
     nav: <Icons.ChevronLeft />,
     leftSidebar: <Icons.PanelLeft />,
     rightSidebar: <Icons.PanelRight />,
     search: <Icons.Search />,
+    problems: <Icons.AlertTriangle />,
+    terminal: <Icons.Terminal />,
+    sandbox: <Icons.Grid />,
+    workflows: <Icons.GitBranch />,
+    ledger: <Icons.Diff />,
+    activity: <Icons.Inbox />,
   };
-  const pluginIcons = new Map(
-    listedHeaderButtons.map((btn) => [pluginHeaderButtonId(btn.plugin_id || btn.id, btn.id), btn.icon]),
+  const pluginIcons = new Map<string, string | undefined>([
+    ...listedHeaderButtons.map((btn): [string, string | undefined] => [
+      pluginHeaderButtonId(btn.plugin_id || btn.id, btn.id),
+      btn.icon,
+    ]),
+    ...allPluginHeaderMenus.map((menu): [string, string | undefined] => [
+      pluginHeaderMenuId(menu.plugin_id || menu.id, menu.id),
+      menu.icon,
+    ]),
+  ]);
+  const catalogEntries = headerButtonCatalog(listedHeaderButtons, allPluginHeaderMenus).filter(
+    (row) => builtinApplies[row.id] ?? true,
   );
-  const headerMenuItems: ContextMenuItem[] = headerButtonCatalog(listedHeaderButtons)
-    .filter((row) => builtinApplies[row.id] ?? true)
-    .map((row) => {
-      const on = headerBtnVisible(row.id);
-      return {
-        id: row.id,
-        label: row.label,
-        icon: builtinIcons[row.id] ?? (pluginIcons.has(row.id) ? resolvePluginHeaderIcon(pluginIcons.get(row.id)) : <Icons.Puzzle />),
-        switch: true,
-        checked: on,
-        keepOpen: true,
-        onClick: () => setHeaderBtnVisible(row.id, !on),
-      };
+  const headerMenuItems: ContextMenuItem[] = [];
+  let prevSection: string | undefined;
+  for (const row of catalogEntries) {
+    const section = row.section ?? row.group;
+    if (prevSection && section !== prevSection) {
+      headerMenuItems.push({ id: `sep-${section}`, label: "", separator: true });
+    }
+    prevSection = section;
+    const on = headerBtnVisible(row.id);
+    headerMenuItems.push({
+      id: row.id,
+      label: row.label,
+      icon:
+        builtinIcons[row.id] ??
+        (pluginIcons.has(row.id) ? resolvePluginHeaderIcon(pluginIcons.get(row.id)) : <Icons.Puzzle />),
+      switch: true,
+      checked: on,
+      keepOpen: true,
+      onClick: () => setHeaderBtnVisible(row.id, !on),
     });
+  }
+  const handleHeaderContextMenu = (e: React.MouseEvent) => {
+    if (isFocus || headerMenuItems.length === 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest(".window-controls, input, textarea, [contenteditable='true']")) return;
+    headerMenu.open(e, null);
+  };
   const onCycleLayout = () => {
     if (compactHeader) {
       toggleOverlayRail("left");
@@ -526,7 +586,6 @@ export function Header({
     </div>
   ) : null;
 
-  const showWorkflow = !!(workflowAction?.connected && isOnline);
   // Phones: these tools sit in the Ducky menu, not the header.
   const phoneTools =
     compactHeader && !isFocus
@@ -545,14 +604,14 @@ export function Header({
             onToggleRight={onToggleRight}
             rightEnabled={rightSidebarEnabled}
             showRightToggle={showRightSidebarToggle}
-            showWorkflow={showWorkflow}
+            showWorkflow={showWorkflow && showProblemsBtn}
             onCompile={workflowAction?.onCompile}
             onPush={workflowAction?.onPush}
             canPush={workflowAction?.canPush}
             compileBusy={workflowAction?.busy || workflowAction?.buildState === 3}
-            onProblems={problemsAction ? () => setProblemsMenuOpen(true) : undefined}
+            onProblems={showProblemsBtn && problemsAction ? () => setProblemsMenuOpen(true) : undefined}
             onTerminal={
-              terminalAction
+              showTerminalBtn && terminalAction
                 ? () => {
                     const active = terminalAction.terminals.find((t) => t.active);
                     if (active) terminalAction.onGotoTerminal(active.id);
@@ -560,8 +619,8 @@ export function Header({
                   }
                 : undefined
             }
-            onLedger={showChanges ? () => requestOpenChangesTab() : undefined}
-            onAutomations={() => requestOpenWorkflowsTab()}
+            onLedger={showLedgerBtn ? () => requestOpenChangesTab() : undefined}
+            onAutomations={showWorkflowsBtn ? () => requestOpenWorkflowsTab() : undefined}
             showSearch={showSearch}
             onSearch={showSearch ? () => openPalette("file") : undefined}
           />
@@ -593,6 +652,7 @@ export function Header({
     <header
       ref={headerTargetRef}
       data-platform={mac ? "mac" : undefined}
+      onContextMenu={handleHeaderContextMenu}
       className={`glass-panel app-header${isFocus ? " app-header--focus" : ""} drag-region app-drag-surface${compactHeader ? " app-header--compact" : ""}${isRemote() ? " app-header--remote" : ""}${streaming ? " app-header--streaming" : ""}${mac ? " app-header--mac" : ""}`}
     >
       <div id="ducky-skin-header" className="ducky-skin-slot ducky-skin-slot--header" aria-hidden="true" />
@@ -652,7 +712,6 @@ export function Header({
           ref={centerRef}
           className="app-header-center drag-region app-drag-surface"
           data-header-menu
-          onContextMenu={(e) => headerMenu.open(e, null)}
         >
           {compactHeader ? null : (
             <>
@@ -688,12 +747,12 @@ export function Header({
         </div>
       ) : null}
 
-      <div className="app-header-trailing">
+      <div className="app-header-trailing" data-header-menu>
         {/* Watching a PC window: team and notifications are Ducky's, so they wait until you're back. */}
         {streaming ? null : (
         <>
         <span className="app-header-editor-actions">
-          {showWorkflow && workflowAction && !problemsAction ? (
+          {showProblemsBtn && showWorkflow && workflowAction && !problemsAction ? (
             <div
               className="app-header-verse-workflow no-drag"
               title={workflowAction.lastLog || "Verse workflow"}
@@ -720,7 +779,7 @@ export function Header({
               ) : null}
             </div>
           ) : null}
-          {problemsAction ? (
+          {showProblemsBtn && problemsAction ? (
             <span className="app-header-problems">
               <VerseProblemsDropdown
                 {...problemsAction}
@@ -729,23 +788,25 @@ export function Header({
               />
             </span>
           ) : null}
-          {terminalAction ? (
+          {showTerminalBtn && terminalAction ? (
             <span className="app-header-terminal">
               <TerminalHeaderDropdown {...terminalAction} />
             </span>
           ) : null}
-          <SandboxAppsDropdown />
-          <button
-              ref={workflowsTargetRef}
-              type="button"
-              className="icon-btn no-drag"
-              title="Workflows"
-              aria-label="Open Workflows"
-              onClick={() => requestOpenWorkflowsTab()}
-            >
-              <Icons.GitBranch />
-          </button>
-          {showChanges ? (
+          {showSandboxBtn ? <SandboxAppsDropdown /> : null}
+          {showWorkflowsBtn ? (
+            <button
+                ref={workflowsTargetRef}
+                type="button"
+                className="icon-btn no-drag"
+                title="Workflows"
+                aria-label="Open Workflows"
+                onClick={() => requestOpenWorkflowsTab()}
+              >
+                <Icons.GitBranch />
+            </button>
+          ) : null}
+          {showLedgerBtn ? (
             <button
               ref={changesTargetRef}
               type="button"
@@ -775,9 +836,9 @@ export function Header({
             <PluginMenuButton menu={menu} />
           </PluginSurfaceBoundary>
         ))}
-        <BackgroundActivityDropdown />
+        {showActivityBtn ? <BackgroundActivityDropdown /> : null}
 
-        <div className="app-header-divider" />
+        {hasVisibleTrailingTools ? <div className="app-header-divider" /> : null}
         </>
         )}
 

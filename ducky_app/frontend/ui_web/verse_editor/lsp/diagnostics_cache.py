@@ -233,15 +233,21 @@ def fingerprint(abs_path: Path) -> tuple[int, int]:
     return int(st.st_mtime_ns), int(st.st_size)
 
 
+def should_skip_dir(name: str) -> bool:
+    """Folders under Content/ that never hold user .verse files."""
+    low = name.lower()
+    return low.startswith("__external") or low.startswith(".") or low == "node_modules"
+
+
 def _disk_files(project_root: str) -> dict[str, Path]:
     content = Path(project_root) / "Content"
     if not content.is_dir():
         return {}
     out: dict[str, Path] = {}
     # os.walk, and never into __ExternalActors__ / __ExternalObjects__ (one .uasset per actor,
-    # no Verse): rglob over a big island was still running when a build's 2-minute mark came.
+    # no Verse), hidden dirs, or node_modules: rglob over a big island took minutes.
     for folder, dirs, names in os.walk(content):
-        dirs[:] = [d for d in dirs if not d.startswith("__External")]
+        dirs[:] = [d for d in dirs if not should_skip_dir(d)]
         for name in names:
             if name.lower().endswith(".verse"):
                 path = Path(folder) / name
@@ -257,26 +263,54 @@ def is_fresh(entry: dict[str, Any], abs_path: Path) -> bool:
     return entry.get("mtime_ns") == mtime_ns and entry.get("size") == size
 
 
-def stale_keys(project_root: str, cache: dict[str, Any] | None = None) -> list[str]:
+def stale_keys(
+    project_root: str,
+    cache: dict[str, Any] | None = None,
+    *,
+    clean_build_ns: int | None = None,
+) -> list[str]:
     """Keys that need a verse-lsp recheck.
 
-    Unchanged clean files stay fresh (mtime+size). Cached *problems* are never
-    sticky: a flaky/false-positive diagnosis used to pin red Problems forever
-    because the file's fingerprint never changed and incremental scans skipped it
-    — while UEFN's real compile stayed green. Always revalidate error/warning
-    entries so the next open/edit/rescan can clear ghosts.
+    - Any new or modified file (fingerprint mismatch) is always stale.
+    - When at least one Verse file in the project changed, previously flagged
+      files (errors/warnings) are also revalidated so cross-file fixes clear
+      them — except error-only lsp_only files verified by a newer clean build.
+    - When NO Verse file changed on disk, already-scanned unchanged files are
+      NOT marked stale, avoiding endless background re-scan loops.
     """
     cache = cache if cache is not None else load(project_root)
     cached = cache.get("files") or {}
     disk = _disk_files(project_root)
-    stale: list[str] = []
+    states: list[tuple[str, tuple[int, int] | None, dict[str, Any] | None, bool]] = []
     for key, path in disk.items():
         entry = cached.get(key)
-        if not isinstance(entry, dict) or not is_fresh(entry, path):
+        entry_dict = entry if isinstance(entry, dict) else None
+        try:
+            fp: tuple[int, int] | None = fingerprint(path)
+        except OSError:
+            fp = None
+        fresh = (
+            entry_dict is not None
+            and fp is not None
+            and entry_dict.get("mtime_ns") == fp[0]
+            and entry_dict.get("size") == fp[1]
+        )
+        states.append((key, fp, entry_dict, fresh))
+    any_disk_changed = any(not fresh for _, _, _, fresh in states)
+    stale: list[str] = []
+    for key, fp, entry_dict, fresh in states:
+        if not fresh:
             stale.append(key)
             continue
-        if int(entry.get("errors") or 0) > 0 or int(entry.get("warnings") or 0) > 0:
-            stale.append(key)
+        if not any_disk_changed or entry_dict is None:
+            continue
+        errors = int(entry_dict.get("errors") or 0)
+        warnings = int(entry_dict.get("warnings") or 0)
+        if errors == 0 and warnings == 0:
+            continue
+        if warnings == 0 and clean_build_ns is not None and fp is not None and fp[0] < clean_build_ns:
+            continue
+        stale.append(key)
     return stale
 
 

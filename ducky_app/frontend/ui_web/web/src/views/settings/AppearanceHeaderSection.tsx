@@ -2,7 +2,7 @@ import { AppearanceAccordionSplit } from "./AppearanceAccordionSplit";
 import { SettingsToggleRow } from "./SettingsToggleRow";
 import { useHeaderVisibility } from "../../hooks/useHeaderVisibility";
 import { usePluginContributions } from "../../hooks/usePluginContributions";
-import { listedPluginHeaderButtons } from "../../hooks/pluginHeaderActions";
+import { listedPluginHeaderButtons, sortPluginHeaderButtons } from "../../hooks/pluginHeaderActions";
 import {
   BUILTIN_HEADER_BUTTONS,
   headerButtonCatalog,
@@ -64,7 +64,10 @@ function HeaderToggleList({
 
 export function AppearanceHeaderSectionBlock() {
   const contrib = usePluginContributions();
-  const catalog = headerButtonCatalog(listedPluginHeaderButtons(contrib.header_buttons));
+  const catalog = headerButtonCatalog(
+    listedPluginHeaderButtons(contrib.header_buttons),
+    sortPluginHeaderButtons(contrib.header_menus ?? []),
+  );
   const builtins = catalog.filter((row) => row.group === "builtin");
   const plugins = catalog.filter((row) => row.group === "plugin");
 

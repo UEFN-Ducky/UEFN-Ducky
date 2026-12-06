@@ -5,31 +5,41 @@ export const HEADER_VISIBILITY_KEY = "uefn-header-visibility";
 export const HEADER_VISIBILITY_EVENT = "uefn-header-visibility";
 
 export type HeaderButtonGroup = "builtin" | "plugin";
+export type HeaderButtonSection = "navigation" | "toolbar" | "plugin";
 
 export type HeaderCatalogEntry = {
   id: string;
   label: string;
   group: HeaderButtonGroup;
+  section?: HeaderButtonSection;
   description?: string;
 };
 
 // The sidebar rows only hide the header button; Appearance → Sidebar has the switch
 // that turns a sidebar itself off, so the two must not read the same.
 export const BUILTIN_HEADER_BUTTONS: HeaderCatalogEntry[] = [
-  { id: "nav", label: "Back and forward", group: "builtin" },
+  { id: "nav", label: "Back and forward", group: "builtin", section: "navigation" },
   {
     id: "leftSidebar",
     label: "Left sidebar button",
     group: "builtin",
+    section: "navigation",
     description: "Only the header button. To turn the left sidebar itself off, use Sidebar below.",
   },
   {
     id: "rightSidebar",
     label: "Right sidebar button",
     group: "builtin",
+    section: "navigation",
     description: "Only the header button. To turn the right sidebar itself off, use Sidebar below.",
   },
-  { id: "search", label: "Search", group: "builtin" },
+  { id: "search", label: "Search", group: "builtin", section: "navigation" },
+  { id: "problems", label: "Problems", group: "builtin", section: "toolbar" },
+  { id: "terminal", label: "Terminals", group: "builtin", section: "toolbar" },
+  { id: "sandbox", label: "Sandbox apps", group: "builtin", section: "toolbar" },
+  { id: "workflows", label: "Workflows", group: "builtin", section: "toolbar" },
+  { id: "ledger", label: "Ledger", group: "builtin", section: "toolbar" },
+  { id: "activity", label: "Background activity", group: "builtin", section: "toolbar" },
 ];
 
 export type HeaderVisibilitySnapshot = {
@@ -43,6 +53,10 @@ export const DEFAULT_HIDDEN = ["composer:context", "composer:changes", "composer
 
 export function pluginHeaderButtonId(pluginId: string, buttonId: string): string {
   return `plugin:${(pluginId || buttonId).trim().toLowerCase()}:${buttonId}`;
+}
+
+export function pluginHeaderMenuId(pluginId: string, menuId: string): string {
+  return `plugin-menu:${(pluginId || menuId).trim().toLowerCase()}:${menuId}`;
 }
 
 /** Show me / tour target id of a plugin's header button: `header.button.<plugin>.<button>`
@@ -156,11 +170,19 @@ export function withHeaderButtonVisible(
 
 export function headerButtonCatalog(
   pluginButtons: Array<{ id: string; title?: string; plugin_id?: string }>,
+  pluginMenus: Array<{ id: string; title?: string; plugin_id?: string }> = [],
 ): HeaderCatalogEntry[] {
-  const plugins = pluginButtons.map((btn) => ({
+  const plugins: HeaderCatalogEntry[] = pluginButtons.map((btn) => ({
     id: pluginHeaderButtonId(btn.plugin_id || btn.id, btn.id),
     label: (btn.title || btn.id).trim() || btn.id,
-    group: "plugin" as const,
+    group: "plugin",
+    section: "plugin",
   }));
-  return [...BUILTIN_HEADER_BUTTONS, ...plugins];
+  const menus: HeaderCatalogEntry[] = pluginMenus.map((menu) => ({
+    id: pluginHeaderMenuId(menu.plugin_id || menu.id, menu.id),
+    label: (menu.title || menu.id).trim() || menu.id,
+    group: "plugin",
+    section: "plugin",
+  }));
+  return [...BUILTIN_HEADER_BUTTONS, ...plugins, ...menus];
 }

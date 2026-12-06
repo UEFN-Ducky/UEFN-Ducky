@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -132,10 +133,20 @@ def _collect_verse_files(project_root: str) -> list[tuple[str, str]]:
     content = Path(project_root) / "Content"
     if not content.is_dir():
         return []
+    found: list[Path] = []
+    for folder, dirs, names in os.walk(content):
+        dirs[:] = [
+            d
+            for d in dirs
+            if not diagnostics_cache.should_skip_dir(d) and not (Path(folder) / d).is_symlink()
+        ]
+        for name in names:
+            if name.lower().endswith(".verse"):
+                path = Path(folder) / name
+                if path.is_file():
+                    found.append(path)
     out: list[tuple[str, str]] = []
-    for path in sorted(content.rglob("*.verse")):
-        if not path.is_file():
-            continue
+    for path in sorted(found):
         rel = str(path.relative_to(Path(project_root))).replace("\\", "/")
         try:
             text = path.read_text(encoding="utf-8")
@@ -175,17 +186,19 @@ def _refresh_document_diagnostics(
     doc_uri: str,
     content: str,
     *,
+    version: int = 2,
     settle_s: float = 0.35,
 ) -> list[dict[str, Any]] | None:
     """Re-analyze one doc after batch didOpen.
 
     verse-lsp often publishes a false empty diagnostic set for files opened after
-    the first in a batch; a didChange (same text) forces the real parse result.
+    the first in a batch; a didChange (same text, strictly increasing version) forces
+    the real parse result.
     """
     session.notify(
         "textDocument/didChange",
         {
-            "textDocument": {"uri": doc_uri, "version": 2},
+            "textDocument": {"uri": doc_uri, "version": version},
             "contentChanges": [{"text": content}],
         },
     )
@@ -235,13 +248,15 @@ def _pull_file_diagnostics(
 
 
 def list_verse_scan_paths(project_root: str, *, full: bool = True) -> list[str]:
-    """Relative registry keys for UI progress (all files or stale-only when incremental)."""
+    """Relative registry keys for UI progress in newest-first scan order."""
     root = normalize_verse_lsp_project_root(project_root)
     if not root:
         return []
-    if full:
-        return [_registry_key(rel) for rel, _ in _collect_verse_files(root)]
-    return diagnostics_cache.stale_keys(root)
+    files = _collect_verse_files(root)
+    real_rel = {_registry_key(rel): rel for rel, _ in files}
+    keys = [_registry_key(rel) for rel, _ in files] if full else sorted(diagnostics_cache.stale_keys(root))
+    keys.sort(key=lambda k: -_mtime(Path(root) / real_rel.get(k, k)))
+    return list(dict.fromkeys(keys))
 
 
 def _cached_file_result(key: str, entry: dict[str, Any]) -> dict[str, Any]:
@@ -479,10 +494,10 @@ def _run_scan(
             ready = session.diagnostic_uri_count()
             prog(
                 phase="analyzing",
-                index=min(batch_start + len(batch_uris), total_scan),
+                index=pull_index,
                 total=total_scan,
                 path="",
-                message=f"Analyzing {min(batch_start + len(batch_uris), total_scan)}/{total_scan}…",
+                message=f"Analyzing {len(batch_uris)} files…",
             )
             _wait_for_diagnostics(
                 session,
@@ -515,7 +530,7 @@ def _run_scan(
                         results.append(file_result)
                         prog(phase="file", index=pull_index, total=total_scan, path=key, file=file_result)
                     else:
-                        prog(phase="file", index=pull_index, total=total_scan, path=key)
+                        prog(phase="file", index=pull_index, total=total_scan, path=key, skipped=True)
                     continue
                 analyzed += 1
                 items = _diagnostics_to_items(diags)
@@ -523,14 +538,15 @@ def _run_scan(
                 warnings = sum(1 for i in items if i["severity"] == "warning")
                 # verse-lsp intermittently emits false positives (named-arg / literal
                 # tuple mismatches) that UEFN's compiler rejects. A second didChange
-                # pass on the same text usually comes back clean — don't pin Problems
-                # on a one-shot flake. Transport death mid-confirm keeps the first read.
+                # pass on the same text (version 3) usually comes back clean — don't pin
+                # Problems on a one-shot flake. Transport death mid-confirm keeps the first read.
                 if (errors or warnings) and session.is_alive():
                     try:
                         diags2 = _refresh_document_diagnostics(
                             session,
                             doc_uri,
                             content,
+                            version=3,
                             settle_s=refresh_settle_s,
                         )
                     except Exception:

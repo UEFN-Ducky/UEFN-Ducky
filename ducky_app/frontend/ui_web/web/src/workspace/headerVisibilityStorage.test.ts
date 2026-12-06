@@ -6,6 +6,7 @@ import {
   isHeaderButtonVisible,
   normalizeHeaderVisibility,
   pluginHeaderButtonId,
+  pluginHeaderMenuId,
   readHeaderVisibility,
   withHeaderButtonVisible,
 } from "./headerVisibilityStorage";
@@ -67,18 +68,28 @@ describe("header visibility", () => {
     ]);
   });
 
-  it("lists builtins then contributed plugin buttons", () => {
-    const catalog = headerButtonCatalog([
-      { id: "discord", title: "Discord Ducky", plugin_id: "discord" },
-      { id: "rainbow", title: "Rainbow", plugin_id: "rainbow" },
-    ]);
+  it("lists all builtins (navigation + right-side toolbar) then contributed plugin buttons and menus", () => {
+    const catalog = headerButtonCatalog(
+      [
+        { id: "discord", title: "Discord Ducky", plugin_id: "discord" },
+        { id: "rainbow", title: "Rainbow", plugin_id: "rainbow" },
+      ],
+      [{ id: "team", title: "Team", plugin_id: "team-sync" }],
+    );
     expect(catalog.map((row) => row.id)).toEqual([
       "nav",
       "leftSidebar",
       "rightSidebar",
       "search",
+      "problems",
+      "terminal",
+      "sandbox",
+      "workflows",
+      "ledger",
+      "activity",
       pluginHeaderButtonId("discord", "discord"),
       pluginHeaderButtonId("rainbow", "rainbow"),
+      pluginHeaderMenuId("team-sync", "team"),
     ]);
   });
 });

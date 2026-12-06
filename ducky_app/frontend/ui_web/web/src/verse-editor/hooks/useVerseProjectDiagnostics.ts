@@ -90,6 +90,7 @@ export function useVerseProjectDiagnostics(projectPath: string, onChange: () => 
           paths?: string[];
           message?: string;
           file?: ScanFilePayload;
+          skipped?: boolean;
         };
         if (ev.project_root) {
           if (normProjectRoot(ev.project_root) !== normProjectRoot(projectRef.current)) return;

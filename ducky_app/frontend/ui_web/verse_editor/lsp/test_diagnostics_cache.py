@@ -53,8 +53,9 @@ def test_mtime_change_marks_stale(tmp_path: Path):
     assert diagnostics_cache.stale_keys(str(root), cache) == ["content/ok.verse"]
 
 
-def test_cached_errors_always_stale_even_when_mtime_fresh(tmp_path: Path):
-    """False-positive Problems must not pin forever on an unchanged fingerprint."""
+def test_unchanged_errors_do_not_loop_but_revalidate_on_sibling_edit(tmp_path: Path):
+    """Unchanged flagged files must not re-scan endlessly when nothing changed,
+    but DO revalidate when a sibling .verse file changes (unless cleared by a newer clean build)."""
     root = _make_project(tmp_path, ["bad.verse", "ok.verse"])
     diagnostics_cache.clear(str(root))
     cache = diagnostics_cache.load(str(root))
@@ -78,7 +79,16 @@ def test_cached_errors_always_stale_even_when_mtime_fresh(tmp_path: Path):
         diagnostics_cache.fingerprint(ok),
         {"errors": 0, "warnings": 0, "items": []},
     )
-    assert diagnostics_cache.stale_keys(str(root), cache) == ["content/bad.verse"]
+    # Nothing changed on disk -> no endless re-scan loop.
+    assert diagnostics_cache.stale_keys(str(root), cache) == []
+
+    # Editing ok.verse revalidates both ok.verse and previously flagged bad.verse.
+    ok.write_text("# edited ok\n", encoding="utf-8")
+    assert sorted(diagnostics_cache.stale_keys(str(root), cache)) == ["content/bad.verse", "content/ok.verse"]
+
+    # A clean UEFN build newer than bad.verse skips bad.verse (lsp_only).
+    clean_build_ns = diagnostics_cache.fingerprint(bad)[0] + 1_000_000_000
+    assert diagnostics_cache.stale_keys(str(root), cache, clean_build_ns=clean_build_ns) == ["content/ok.verse"]
 
 
 def test_load_for_ui_prunes_deleted(tmp_path: Path):

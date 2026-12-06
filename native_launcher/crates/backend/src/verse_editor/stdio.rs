@@ -23,6 +23,8 @@ pub const NOT_RUNNING: &str = "LSP process not running";
 struct Inbox {
     /// The diagnostics last published per document, in the order first published.
     published: Map<String, Value>,
+    /// Publish counter per normalized document URI (increments on every publishDiagnostics).
+    publish_seq: HashMap<String, u64>,
     /// The last publish per document that held a syntax error.
     syntax: Map<String, Value>,
     /// Requests waiting for their answer.
@@ -36,6 +38,7 @@ pub struct Session {
     root: String,
     stdin: Stdin,
     inbox: Arc<Mutex<Inbox>>,
+    pub_notify: Arc<Notify>,
     kill: Arc<Notify>,
     next_id: AtomicI64,
 }
@@ -118,21 +121,21 @@ impl Session {
         let mut child = lsp::command(found["path"].as_str().unwrap_or_default(), root).spawn().map_err(|failed| failed.to_string())?;
         let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let (Some(stdin), Some(stdout), Some(stderr)) = pipes else { return Err("verse-lsp started without its pipes".into()) };
-        let session = Session { root: root.to_string(), stdin: Arc::new(tokio::sync::Mutex::new(stdin)), inbox: Arc::default(), kill: Arc::default(), next_id: AtomicI64::new(1) };
+        let session = Session { root: root.to_string(), stdin: Arc::new(tokio::sync::Mutex::new(stdin)), inbox: Arc::default(), pub_notify: Arc::default(), kill: Arc::default(), next_id: AtomicI64::new(1) };
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).split(b'\n');
             while let Ok(Some(_)) = lines.next_segment().await {}
         });
-        let (inbox, stdin) = (Arc::clone(&session.inbox), Arc::clone(&session.stdin));
+        let (inbox, stdin, pub_notify) = (Arc::clone(&session.inbox), Arc::clone(&session.stdin), Arc::clone(&session.pub_notify));
         tokio::spawn(async move {
             let mut stdout = BufReader::new(stdout);
             while let Some(raw) = lsp::message(&mut stdout).await {
                 if let Ok(Value::Object(message)) = serde_json::from_slice(&raw) {
-                    read(&inbox, &stdin, message).await;
+                    read(&inbox, &stdin, &pub_notify, message).await;
                 }
             }
         });
-        let (inbox, kill) = (Arc::clone(&session.inbox), Arc::clone(&session.kill));
+        let (inbox, kill, pub_notify) = (Arc::clone(&session.inbox), Arc::clone(&session.kill), Arc::clone(&session.pub_notify));
         tokio::spawn(async move {
             tokio::select! {
                 _ = child.wait() => {}
@@ -142,6 +145,8 @@ impl Session {
             inbox.ended = true;
             // Whoever waits for an answer hears now that none comes.
             inbox.waiting.clear();
+            drop(inbox);
+            pub_notify.notify_waiters();
         });
         Ok(session)
     }
@@ -163,6 +168,7 @@ impl Session {
     pub fn stop(&self) {
         lock(&self.inbox).ended = true;
         self.kill.notify_one();
+        self.pub_notify.notify_waiters();
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
@@ -218,6 +224,21 @@ impl Session {
     pub fn published_count(&self) -> usize {
         lock(&self.inbox).published.len()
     }
+
+    /// How many times verse-lsp has published diagnostics for this URI (0 if never).
+    pub fn publish_seq(&self, uri: &str) -> u64 {
+        let key = norm_uri(uri);
+        lock(&self.inbox).publish_seq.get(&key).copied().unwrap_or(0)
+    }
+
+    /// Wait until any publishDiagnostics arrives, the process stops, or `timeout` elapses.
+    pub async fn wait_publish_change(&self, timeout: Duration) {
+        let notified = self.pub_notify.notified();
+        if !self.is_alive() {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, notified).await;
+    }
 }
 
 impl Drop for Session {
@@ -233,7 +254,7 @@ fn find(by_uri: &Map<String, Value>, uri: &str) -> Option<Vec<Value>> {
 }
 
 /// `_dispatch`: one message from verse-lsp.
-async fn read(inbox: &Mutex<Inbox>, stdin: &Stdin, message: Map<String, Value>) {
+async fn read(inbox: &Mutex<Inbox>, stdin: &Stdin, pub_notify: &Notify, message: Map<String, Value>) {
     let method = message.get("method").filter(|method| truthy(method)).map(pystr);
     let id = message.get("id").filter(|id| !id.is_null());
     let answered = message.contains_key("result") || message.contains_key("error");
@@ -241,18 +262,27 @@ async fn read(inbox: &Mutex<Inbox>, stdin: &Stdin, message: Map<String, Value>) 
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let _ = write(stdin, &json!({"jsonrpc": "2.0", "id": id, "result": answer(method, &params)})).await;
     }
-    let mut inbox = lock(inbox);
-    if method.as_deref() == Some("textDocument/publishDiagnostics") {
-        let uri = message.get("params").map(|params| &params["uri"]).filter(|uri| truthy(uri)).map(pystr).unwrap_or_default();
-        if let Some(diags) = message.get("params").and_then(|params| params["diagnostics"].as_array()).filter(|_| !uri.is_empty()) {
-            if diags.iter().any(is_syntax_error) {
-                inbox.syntax.insert(uri.clone(), json!(diags));
+    let mut published_now = false;
+    {
+        let mut inbox = lock(inbox);
+        if method.as_deref() == Some("textDocument/publishDiagnostics") {
+            let uri = message.get("params").map(|params| &params["uri"]).filter(|uri| truthy(uri)).map(pystr).unwrap_or_default();
+            if let Some(diags) = message.get("params").and_then(|params| params["diagnostics"].as_array()).filter(|_| !uri.is_empty()) {
+                if diags.iter().any(is_syntax_error) {
+                    inbox.syntax.insert(uri.clone(), json!(diags));
+                }
+                let seq = inbox.publish_seq.entry(norm_uri(&uri)).or_insert(0);
+                *seq += 1;
+                inbox.published.insert(uri, json!(diags));
+                published_now = true;
             }
-            inbox.published.insert(uri, json!(diags));
+        }
+        if let Some(waiter) = id.filter(|_| answered).and_then(Value::as_i64).and_then(|id| inbox.waiting.remove(&id)) {
+            let _ = waiter.send(Value::Object(message));
         }
     }
-    if let Some(waiter) = id.filter(|_| answered).and_then(Value::as_i64).and_then(|id| inbox.waiting.remove(&id)) {
-        let _ = waiter.send(Value::Object(message));
+    if published_now {
+        pub_notify.notify_waiters();
     }
 }
 

@@ -23,7 +23,7 @@ export type FileProblemsGroup = {
 
 export type DiagnosticsScanPhase = "idle" | "scanning" | "ready";
 
-export type ScanFileStatus = "pending" | "active" | "done";
+export type ScanFileStatus = "pending" | "opening" | "active" | "done" | "skipped";
 
 export type ScanProgressPhase = "opening" | "analyzing" | "checking" | "done" | "error" | "idle";
 
@@ -33,6 +33,7 @@ export type ScanProgressState = {
   phase: ScanProgressPhase;
   currentPath: string;
   message: string;
+  startedAt: number;
   paths: readonly string[];
   fileStatuses: ReadonlyMap<string, ScanFileStatus>;
 };
@@ -69,7 +70,16 @@ function notify(): void {
   }
 }
 
-/** Count files in a given scan status — used so parallel scans report accurate done/active totals. */
+/** Count files that have completed checking (done or skipped). */
+function countCompleted(statuses: ReadonlyMap<string, ScanFileStatus>): number {
+  let n = 0;
+  for (const v of statuses.values()) {
+    if (v === "done" || v === "skipped") n += 1;
+  }
+  return n;
+}
+
+/** Count files currently in a given scan status. */
 function countStatus(statuses: ReadonlyMap<string, ScanFileStatus>, status: ScanFileStatus): number {
   let n = 0;
   for (const v of statuses.values()) if (v === status) n += 1;
@@ -229,6 +239,7 @@ export const fileDiagnosticRegistry = {
       phase: "opening",
       currentPath: "",
       message: full ? "Starting full project scan…" : "Starting scan…",
+      startedAt: Date.now(),
       paths: [],
       fileStatuses: new Map(),
     };
@@ -302,6 +313,7 @@ export const fileDiagnosticRegistry = {
     paths?: string[];
     message?: string;
     file?: ScanFilePayload;
+    skipped?: boolean;
   }): void {
     const phase = String(payload.phase || "");
     const eventScanId = typeof payload.scan_id === "number" ? payload.scan_id : 0;
@@ -314,7 +326,15 @@ export const fileDiagnosticRegistry = {
     if (eventScanId) serverScanId = eventScanId;
     scanLastActivityAt = Date.now();
     if (phase === "started") {
-      const paths = Array.isArray(payload.paths) ? payload.paths.map((p) => registryKey(p)) : [];
+      const seen = new Set<string>();
+      const paths: string[] = [];
+      for (const raw of Array.isArray(payload.paths) ? payload.paths : []) {
+        const key = registryKey(raw);
+        if (key && !seen.has(key)) {
+          seen.add(key);
+          paths.push(key);
+        }
+      }
       const statuses = new Map<string, ScanFileStatus>();
       for (const p of paths) statuses.set(p, "pending");
       scanPhase = "scanning";
@@ -323,7 +343,8 @@ export const fileDiagnosticRegistry = {
         done: 0,
         phase: "opening",
         currentPath: "",
-        message: paths.length ? `Found ${paths.length} Verse files` : "No Verse files in project",
+        message: paths.length ? `Preparing ${paths.length} Verse file${paths.length === 1 ? "" : "s"}…` : "No Verse files in project",
+        startedAt: scanProgress?.startedAt ?? Date.now(),
         paths,
         fileStatuses: statuses,
       };
@@ -331,25 +352,59 @@ export const fileDiagnosticRegistry = {
       return;
     }
 
-    if (phase === "opening" || phase === "checking") {
+    if (phase === "opening") {
       if (!scanProgress) return;
       const path = registryKey(payload.path || "");
-      // Additive: many files are checked in parallel, so keep every in-flight file marked
-      // "active" instead of demoting to a single current file.
       const statuses = new Map(scanProgress.fileStatuses);
-      if (path) statuses.set(path, "active");
+      if (path) {
+        const prev = statuses.get(path);
+        if (prev !== "done" && prev !== "skipped" && prev !== "active") {
+          statuses.set(path, "opening");
+        }
+      }
       const total = payload.total ?? scanProgress.total;
-      const doneCount = countStatus(statuses, "done");
-      const activeCount = countStatus(statuses, "active");
+      const doneCount = countCompleted(statuses);
+      const openingCount = countStatus(statuses, "opening");
       scanProgress = {
         ...scanProgress,
+        total,
         done: doneCount,
-        phase: phase as ScanProgressPhase,
-        currentPath: path,
+        phase: "opening",
+        currentPath: path || scanProgress.currentPath,
         message:
-          activeCount > 1
-            ? `Checking ${activeCount} files… (${doneCount}/${total})`
-            : `Checking ${Math.min(doneCount + 1, total)}/${total}${path ? ` — ${path.split("/").pop()}` : ""}`,
+          openingCount > 1
+            ? `Opening ${openingCount} files… (${doneCount}/${total})`
+            : `Opening${path ? ` ${path.split("/").pop()}` : "…"} (${doneCount}/${total})`,
+        fileStatuses: statuses,
+      };
+      notify();
+      return;
+    }
+
+    if (phase === "checking") {
+      if (!scanProgress) return;
+      const path = registryKey(payload.path || "");
+      const statuses = new Map(scanProgress.fileStatuses);
+      // Backend checks files serially inside each batch: only the file currently being
+      // verified is "active" (prevents misleading "Checking 12 files…" labels).
+      for (const [k, st] of statuses) {
+        if (st === "active" && k !== path) {
+          statuses.set(k, "opening");
+        }
+      }
+      if (path) statuses.set(path, "active");
+      const total = payload.total ?? scanProgress.total;
+      const doneCount = countCompleted(statuses);
+      const fileName = path ? path.split("/").pop() || path : "";
+      scanProgress = {
+        ...scanProgress,
+        total,
+        done: doneCount,
+        phase: "checking",
+        currentPath: path,
+        message: fileName
+          ? `Checking ${fileName} (${doneCount}/${total})`
+          : `Checking ${Math.min(doneCount + 1, total)}/${total}`,
         fileStatuses: statuses,
       };
       notify();
@@ -358,37 +413,39 @@ export const fileDiagnosticRegistry = {
 
     if (phase === "analyzing") {
       if (!scanProgress) return;
-      const index = payload.index ?? scanProgress.done;
       const total = payload.total ?? scanProgress.total;
+      const doneCount = countCompleted(scanProgress.fileStatuses);
       scanProgress = {
         ...scanProgress,
-        done: Math.max(scanProgress.done, Math.max(0, index - 1)),
+        done: doneCount,
         total,
         phase: "analyzing",
         currentPath: "",
-        message: payload.message || `Analyzing ${index}/${total}…`,
+        message: payload.message || `Analyzing… (${doneCount}/${total})`,
       };
       notify();
       return;
     }
 
-    if (phase === "file" && payload.file) {
-      applyFileResult(payload.file);
+    if (phase === "file") {
+      if (payload.file) {
+        applyFileResult(payload.file);
+      }
       if (scanProgress) {
-        const key = registryKey(payload.file.path);
+        const key = registryKey(payload.file?.path || payload.path || "");
         const statuses = new Map(scanProgress.fileStatuses);
-        statuses.set(key, "done");
-        const doneCount = countStatus(statuses, "done");
-        const activeCount = countStatus(statuses, "active");
+        if (key) {
+          statuses.set(key, payload.file ? "done" : payload.skipped ? "skipped" : "done");
+        }
+        const total = payload.total ?? scanProgress.total;
+        const doneCount = countCompleted(statuses);
         scanProgress = {
           ...scanProgress,
+          total,
           done: doneCount,
           phase: "checking",
-          currentPath: key,
-          message:
-            activeCount > 0
-              ? `Checking ${activeCount} files… (${doneCount}/${scanProgress.total})`
-              : `${doneCount}/${scanProgress.total} files`,
+          currentPath: key || scanProgress.currentPath,
+          message: `Checked ${doneCount}/${total} file${total === 1 ? "" : "s"}`,
           fileStatuses: statuses,
         };
       }
@@ -396,16 +453,28 @@ export const fileDiagnosticRegistry = {
       return;
     }
 
+    if (phase === "stopped") {
+      scanPhase = "ready";
+      fullScanActive = false;
+      scanProgress = null;
+      notify();
+      return;
+    }
+
     if (phase === "error") {
       scanPhase = "ready";
       fullScanActive = false;
-      scanProgress = scanProgress
-        ? {
-            ...scanProgress,
-            phase: "error",
-            message: payload.message || "Scan failed",
-          }
-        : null;
+      const msg = payload.message || "Scan failed";
+      scanProgress =
+        msg === "Scan stopped"
+          ? null
+          : scanProgress
+            ? {
+                ...scanProgress,
+                phase: "error",
+                message: msg,
+              }
+            : null;
       notify();
       return;
     }

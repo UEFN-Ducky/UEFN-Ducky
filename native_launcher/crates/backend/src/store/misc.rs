@@ -201,6 +201,62 @@ pub async fn diag_replace(store: &Store, project_id: String, files: Map<String, 
         .await
 }
 
+/// Upsert a batch of scanned file entries in one transaction without reading or touching
+/// unrelated rows for the project.
+pub async fn diag_upsert_batch(store: &Store, project_id: String, entries: Map<String, Value>) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    store
+        .writer
+        .write("misc::diag_upsert_batch", move |conn| {
+            let now = now();
+            let mut stmt = conn.prepare(
+                "INSERT INTO verse_diagnostics(project_id, path, mtime_ns, size, errors, warnings, items, updated) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(project_id, path) DO UPDATE SET \
+                 mtime_ns=excluded.mtime_ns, size=excluded.size, errors=excluded.errors, \
+                 warnings=excluded.warnings, items=excluded.items, updated=excluded.updated",
+            )?;
+            for (path, entry) in &entries {
+                if !entry.is_object() {
+                    continue;
+                }
+                let items = if truthy(&entry["items"]) { entry["items"].clone() } else { json!([]) };
+                stmt.execute(params![
+                    project_id,
+                    path,
+                    int(&entry["mtime_ns"]),
+                    int(&entry["size"]),
+                    int(&entry["errors"]),
+                    int(&entry["warnings"]),
+                    dumps(&items),
+                    now
+                ])?;
+            }
+            Ok(())
+        })
+        .await
+}
+
+/// Delete rows for files no longer present in `keep_keys` without rewriting existing rows.
+pub async fn diag_prune(store: &Store, project_id: String, keep_keys: std::collections::HashSet<String>) -> Result<()> {
+    store
+        .writer
+        .write("misc::diag_prune", move |conn| {
+            let mut stmt = conn.prepare("SELECT path FROM verse_diagnostics WHERE project_id=?1")?;
+            let existing: Vec<String> = stmt
+                .query_map([&project_id], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            for path in existing {
+                if !keep_keys.contains(&path) {
+                    conn.execute("DELETE FROM verse_diagnostics WHERE project_id=?1 AND path=?2", [&project_id, &path])?;
+                }
+            }
+            Ok(())
+        })
+        .await
+}
+
 /// Changes whenever any process rewrote this project's rows: (newest write in µs, rows).
 pub async fn diag_stamp(store: &Store, project_id: String) -> Result<Option<(i64, i64)>> {
     let (rows, newest): (i64, f64) = store

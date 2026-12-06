@@ -1,4 +1,4 @@
-import { createContext, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { getApi } from "../hooks/usePanelApi";
 import { onApiReady } from "../hooks/onApiReady";
 import { syncVerseDiagnosticsSettings } from "../verse-editor/diagnostics/verseDiagnosticsSettings";
@@ -75,5 +75,9 @@ export function VerseDiagnosticsSettingsProvider({ children }: { children: React
       {children}
     </VerseDiagnosticsSettingsContext.Provider>
   );
+}
+
+export function useVerseDiagnosticsSettings(): VerseDiagnosticsSettingsContextValue | null {
+  return useContext(VerseDiagnosticsSettingsContext);
 }
 

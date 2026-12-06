@@ -139,3 +139,100 @@ describe("fileDiagnosticRegistry live vs cache", () => {
     expect(group?.items[0]?.column).toBe(31);
   });
 });
+
+describe("fileDiagnosticRegistry scan progress", () => {
+  it("distinguishes opening from active checking and never fake-bumps done on analyzing", () => {
+    fileDiagnosticRegistry.endScan();
+    fileDiagnosticRegistry.applyScanProgress({
+      phase: "started",
+      scan_id: 10,
+      total: 3,
+      paths: ["content/c.verse", "content/a.verse", "content/b.verse"],
+    });
+    expect(fileDiagnosticRegistry.getScanProgress()?.paths).toEqual([
+      "content/c.verse",
+      "content/a.verse",
+      "content/b.verse",
+    ]);
+
+    fileDiagnosticRegistry.applyScanProgress({ phase: "opening", scan_id: 10, total: 3, path: "content/c.verse" });
+    fileDiagnosticRegistry.applyScanProgress({ phase: "opening", scan_id: 10, total: 3, path: "content/a.verse" });
+    const afterOpen = fileDiagnosticRegistry.getScanProgress();
+    expect(afterOpen?.fileStatuses.get("content/c.verse")).toBe("opening");
+    expect(afterOpen?.fileStatuses.get("content/a.verse")).toBe("opening");
+    expect(afterOpen?.message).toContain("Opening 2 files");
+
+    // Analyzing must NOT jump done ahead to index - 1.
+    fileDiagnosticRegistry.applyScanProgress({
+      phase: "analyzing",
+      scan_id: 10,
+      index: 3,
+      total: 3,
+      message: "Analyzing batch 1/1 (3 files)…",
+    });
+    expect(fileDiagnosticRegistry.getScanProgress()?.done).toBe(0);
+
+    // Checking marks only the current file active.
+    fileDiagnosticRegistry.applyScanProgress({ phase: "checking", scan_id: 10, total: 3, path: "content/c.verse" });
+    const checking = fileDiagnosticRegistry.getScanProgress();
+    expect(checking?.fileStatuses.get("content/c.verse")).toBe("active");
+    expect(checking?.fileStatuses.get("content/a.verse")).toBe("opening");
+    expect(checking?.message).toBe("Checking c.verse (0/3)");
+  });
+
+  it("marks a file skipped when phase=file has no file payload so progress never sticks", () => {
+    fileDiagnosticRegistry.endScan();
+    fileDiagnosticRegistry.applyScanProgress({
+      phase: "started",
+      scan_id: 11,
+      total: 2,
+      paths: ["content/a.verse", "content/b.verse"],
+    });
+    fileDiagnosticRegistry.applyScanProgress({ phase: "checking", scan_id: 11, total: 2, path: "content/a.verse" });
+    fileDiagnosticRegistry.applyScanProgress({
+      phase: "file",
+      scan_id: 11,
+      total: 2,
+      path: "content/a.verse",
+      skipped: true,
+    });
+    const mid = fileDiagnosticRegistry.getScanProgress();
+    expect(mid?.fileStatuses.get("content/a.verse")).toBe("skipped");
+    expect(mid?.done).toBe(1);
+
+    fileDiagnosticRegistry.applyScanProgress({
+      phase: "file",
+      scan_id: 11,
+      total: 2,
+      path: "content/b.verse",
+      file: { path: "content/b.verse", errors: 0, warnings: 0, items: [] },
+    });
+    const end = fileDiagnosticRegistry.getScanProgress();
+    expect(end?.fileStatuses.get("content/b.verse")).toBe("done");
+    expect(end?.done).toBe(2);
+  });
+
+  it("clears scanProgress cleanly on phase=stopped or error='Scan stopped'", () => {
+    fileDiagnosticRegistry.endScan();
+    fileDiagnosticRegistry.applyScanProgress({
+      phase: "started",
+      scan_id: 12,
+      total: 1,
+      paths: ["content/a.verse"],
+    });
+    expect(fileDiagnosticRegistry.isScanInProgress()).toBe(true);
+    fileDiagnosticRegistry.applyScanProgress({ phase: "stopped", scan_id: 12, message: "Scan stopped" });
+    expect(fileDiagnosticRegistry.isScanInProgress()).toBe(false);
+    expect(fileDiagnosticRegistry.getScanProgress()).toBeNull();
+
+    fileDiagnosticRegistry.applyScanProgress({
+      phase: "started",
+      scan_id: 13,
+      total: 1,
+      paths: ["content/a.verse"],
+    });
+    fileDiagnosticRegistry.applyScanProgress({ phase: "error", scan_id: 13, message: "Scan stopped" });
+    expect(fileDiagnosticRegistry.isScanInProgress()).toBe(false);
+    expect(fileDiagnosticRegistry.getScanProgress()).toBeNull();
+  });
+});

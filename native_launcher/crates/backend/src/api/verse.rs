@@ -112,7 +112,10 @@ pub async fn load_verse_diagnostics_cache(api: Arc<Api>, args: Fields) -> Result
         return Ok(json!({"files": [], "stale_count": 0, "from_cache": false}));
     }
     let files = stored(&api, &place.slug).await?;
-    tokio::task::spawn_blocking(move || diagnostics::for_ui(Path::new(&place.root), files)).await.map_err(|stopped| stopped.to_string())
+    let clean_build_ns = last_clean_build_ns(&place.root);
+    tokio::task::spawn_blocking(move || diagnostics::for_ui_with_build(Path::new(&place.root), files, clean_build_ns))
+        .await
+        .map_err(|stopped| stopped.to_string())
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
@@ -122,8 +125,8 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 /// The island's rows as the Problems list shows them, told to every window as the
 /// whole truth (a file that was fixed, deleted or moved goes from their lists).
 async fn sync(api: &Api, root: &str, slug: &str) -> Result<Vec<Value>, String> {
-    let (files, at) = (stored(api, slug).await?, root.to_string());
-    let shown = blocking(move || diagnostics::for_ui(Path::new(&at), files)).await?;
+    let (files, at, clean_build_ns) = (stored(api, slug).await?, root.to_string(), last_clean_build_ns(root));
+    let shown = blocking(move || diagnostics::for_ui_with_build(Path::new(&at), files, clean_build_ns)).await?;
     let files = shown["files"].as_array().cloned().unwrap_or_default();
     api.publish(vec![json!({"type": "verse_diagnostics_sync", "files": files, "replace": true, "project_root": root})]);
     Ok(files)
@@ -140,13 +143,11 @@ pub async fn scan_verse_diagnostics(api: Arc<Api>, args: Fields) -> Result<Value
         return Ok(json!({"ok": true, "pending": false, "files": [], "scanned": 0, "folder_project": true}));
     }
     let full = args.get("full").is_some_and(truthy);
+    let clean_build_ns = last_clean_build_ns(&place.root);
     let (files, at) = (stored(&api, &place.slug).await?, place.root.clone());
-    let listed = move || {
-        let root = Path::new(&at);
-        (diagnostics::stale_keys(root, &files), if full { scan::all_keys(root) } else { Vec::new() })
-    };
-    let (stale, all) = blocking(listed).await?;
-    if !full && stale.is_empty() {
+    // Single filtered disk walk returning paths in the exact newest-first scan order.
+    let paths = blocking(move || scan::plan_paths(Path::new(&at), &files, full, clean_build_ns)).await?;
+    if !full && paths.is_empty() {
         let files = sync(&api, &place.root, &place.slug).await?;
         let with = |name: &str| files.iter().filter(|file| truthy(&file[name])).count();
         return Ok(json!({"ok": true, "pending": false, "scanned": 0, "with_errors": with("errors"), "with_warnings": with("warnings"), "files": files}));
@@ -156,11 +157,10 @@ pub async fn scan_verse_diagnostics(api: Arc<Api>, args: Fields) -> Result<Value
     // one's events keep feeding the windows.
     let announced = !scan::is_active(&place.root);
     if announced {
-        let paths = if full { all } else { stale };
         api.publish(vec![json!({"type": "verse_diagnostics_progress", "project_root": place.root, "phase": "started", "scan_id": scan_id, "total": paths.len(), "paths": paths, "index": 0, "path": ""})]);
     }
     tokio::spawn(async move {
-        let ask = scan::Ask { root: place.root, slug: place.slug, full, announced, scan_id };
+        let ask = scan::Ask { root: place.root, slug: place.slug, full, announced, scan_id, clean_build_ns };
         if let Err(message) = scan::scan(&api, &ask).await {
             api.publish(vec![json!({"type": "verse_diagnostics_progress", "project_root": ask.root, "phase": "error", "scan_id": scan_id, "message": message})]);
         }
@@ -174,7 +174,7 @@ pub async fn stop_verse_diagnostics_scan(api: Arc<Api>, args: Fields) -> Result<
     let place = place(&api, &args).await?;
     let session = scan::unhook();
     if !place.root.is_empty() {
-        api.publish(vec![json!({"type": "verse_diagnostics_progress", "project_root": place.root, "phase": "error", "message": "Scan stopped"})]);
+        api.publish(vec![json!({"type": "verse_diagnostics_progress", "project_root": place.root, "phase": "stopped", "message": "Scan stopped"})]);
         sync(&api, &place.root, &place.slug).await?;
     }
     // Last, as Python's stopped scan says its last words after these.
@@ -204,6 +204,11 @@ pub async fn compile_verse_project(api: Arc<Api>, _args: Fields) -> Result<Value
     let Value::Object(mut built) = workflow::request(&api, "compileProject", json!({}), workflow::LIMIT).await? else {
         return Err("Unexpected compileProject result".into());
     };
+    if let Ok((place, _)) = named(&api, &Fields::new()).await {
+        if !place.root.is_empty() {
+            record_compile(&place.root, int(&built.get("numErrors").cloned().unwrap_or(Value::Null)));
+        }
+    }
     workflow::after_build().await;
     built.insert("diagnostics_scan".into(), scan_verse_diagnostics(Arc::clone(&api), Fields::new()).await?);
     Ok(Value::Object(built))
@@ -255,6 +260,16 @@ const AGENT_SCAN: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Island root to (seconds of its last real UEFN build, its error count).
 static LAST_COMPILE: std::sync::Mutex<Option<HashMap<String, (f64, i64)>>> = std::sync::Mutex::new(None);
+
+fn record_compile(root: &str, errors: i64) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default();
+    LAST_COMPILE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(root.to_string(), (now, errors));
+}
+
+fn last_clean_build_ns(root: &str) -> Option<i64> {
+    let (at, errors) = LAST_COMPILE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(root).copied()?;
+    (errors == 0).then_some((at * 1e9) as i64)
+}
 
 type Out = Result<Value, String>;
 
@@ -314,11 +329,9 @@ fn diagnostics_on_pc() -> Option<Value> {
 /// [`AGENT_SCAN`]; true when the scan finished. One that runs over is stopped.
 async fn scan_within_limit(api: &Arc<Api>, place: &Place, full: bool) -> bool {
     let scan_id = scan::next_id();
-    let announced = !scan::is_active(&place.root);
-    if announced {
-        api.publish(vec![json!({"type": "verse_diagnostics_progress", "project_root": place.root, "phase": "started", "scan_id": scan_id, "index": 0, "path": ""})]);
-    }
-    let ask = scan::Ask { root: place.root.clone(), slug: place.slug.clone(), full, announced, scan_id };
+    let clean_build_ns = last_clean_build_ns(&place.root);
+    // Let scan::scan emit `started` with the exact newest-first `paths` list.
+    let ask = scan::Ask { root: place.root.clone(), slug: place.slug.clone(), full, announced: false, scan_id, clean_build_ns };
     let app = Arc::clone(api);
     let mut job = tokio::spawn(async move { scan::scan(&app, &ask).await });
     if tokio::time::timeout(AGENT_SCAN, &mut job).await.is_ok() {
@@ -332,8 +345,8 @@ async fn scan_within_limit(api: &Arc<Api>, place: &Place, full: bool) -> bool {
 }
 
 async fn stale_now(api: &Api, place: &Place) -> Result<Vec<String>, String> {
-    let (files, at) = (stored(api, &place.slug).await?, place.root.clone());
-    let mut stale = blocking(move || diagnostics::stale_keys(Path::new(&at), &files)).await?;
+    let (files, at, clean_build_ns) = (stored(api, &place.slug).await?, place.root.clone(), last_clean_build_ns(&place.root));
+    let mut stale = blocking(move || diagnostics::stale_keys_with_build(Path::new(&at), &files, clean_build_ns)).await?;
     stale.sort();
     Ok(stale)
 }
@@ -391,8 +404,8 @@ async fn list_verse_errors(args: &Value, who: &Value) -> Out {
     if rescan && (full || !stale_now(&api, &place).await?.is_empty()) {
         finished = scan_within_limit(&api, &place, full).await;
     }
-    let (files, at) = (stored(&api, &place.slug).await?, place.root.clone());
-    let mut payload = blocking(move || diagnostics::for_ui(Path::new(&at), files)).await?;
+    let (files, at, clean_build_ns) = (stored(&api, &place.slug).await?, place.root.clone(), last_clean_build_ns(&place.root));
+    let mut payload = blocking(move || diagnostics::for_ui_with_build(Path::new(&at), files, clean_build_ns)).await?;
     let shown = payload["files"].clone();
     api.publish(vec![json!({"type": "verse_diagnostics_sync", "files": shown, "replace": true, "project_root": place.root})]);
     payload["project_root"] = json!(place.root);
@@ -475,8 +488,7 @@ async fn compile_verse(_args: &Value, who: &Value) -> Out {
     let errors = int(&result["numErrors"]);
     let (place, _) = agent_place(&api, who).await?;
     if !place.root.is_empty() && result.is_object() {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default();
-        LAST_COMPILE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(place.root.clone(), (now, errors));
+        record_compile(&place.root, errors);
     }
     workflow::after_build().await;
     let mut scan_said = json!({});
