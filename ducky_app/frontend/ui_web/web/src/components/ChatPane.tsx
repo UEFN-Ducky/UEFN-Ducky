@@ -53,6 +53,7 @@ import {
   type AskUserSession,
 } from "../ask-user";
 import { useHasTerminalApprovals } from "../terminal/TerminalApprovalCard";
+import { managedChatIdsFor } from "../terminal/chatTerminals";
 import { useChatColumnWidth } from "../hooks/useChatColumnWidth";
 import { isModelsCatalogReady, getCachedModels, subscribeModelsCatalog } from "../hooks/modelsCatalogCache";
 import { getCachedCodingAgents, subscribeCodingAgents } from "../hooks/codingAgentsCache";
@@ -356,6 +357,10 @@ function ChatPaneView({
     [chat.isGroup, roster, chat.groupMembers],
   );
   const leaderConvId = chat.isGroup ? roster?.leaderConvId ?? chat.leaderConvId ?? "" : "";
+  const managedChatIds = useMemo(
+    () => managedChatIdsFor(chat.id, allChats, [...groupMembers.map((m) => m.member_conv_id), ...linkedAgents.map((a) => a.childConvId)]),
+    [chat.id, allChats, groupMembers, linkedAgents],
+  );
   const handleMembersChange = useCallback((members: GroupMemberDto[]) => setRoster(chat.id, members), [chat.id]);
   const [liveVoice, setLiveVoice] = useState(false);
   const [liveVoiceHandlers, setLiveVoiceHandlers] = useState<LiveVoiceUiHandlers | null>(null);
@@ -1300,6 +1305,7 @@ function ChatPaneView({
           onOpenFile={handleOpenFile}
           onOpenChat={onOpenChat}
           groupMemberCount={groupMembers.length}
+          managedChatIds={managedChatIds}
           agentRunning={agentRunning}
           noModelsAvailable={noModelsAvailable}
           modelsUnavailable={modelsUnavailable}

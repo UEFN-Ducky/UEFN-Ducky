@@ -65,6 +65,8 @@ export interface HeaderTerminalItem {
   name: string;
   /** The ducky (chat) that opened it; empty for the person's own. */
   owner?: string;
+  /** The chat id that owns it; empty for the person's own. */
+  convId?: string;
   shell: string;
   active: boolean;
   /** True when the tab is closed but the shell is still alive (reopen from header). */

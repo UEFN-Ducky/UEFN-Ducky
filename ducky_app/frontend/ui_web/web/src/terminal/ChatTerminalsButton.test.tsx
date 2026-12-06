@@ -1,0 +1,108 @@
+// @vitest-environment jsdom
+import { useEffect, useState } from "react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  AppHeaderActionsProvider,
+  useRegisterAppHeaderActions,
+  type HeaderTerminalAction,
+  type HeaderTerminalItem,
+} from "../contexts/AppHeaderActionsContext";
+import { COMPOSER_BUTTONS } from "../components/ChatComposer";
+import { ChatTerminalsButton } from "./ChatTerminalsButton";
+import { managedChatIdsFor, terminalsForChat } from "./chatTerminals";
+
+afterEach(cleanup);
+
+function press(element: Element) {
+  fireEvent.pointerDown(element);
+  fireEvent.mouseDown(element);
+  fireEvent.pointerUp(element);
+  fireEvent.mouseUp(element);
+  fireEvent.click(element);
+}
+
+const term = (id: string, convId: string, over: Partial<HeaderTerminalItem> = {}): HeaderTerminalItem => ({
+  id: `terminal:${id}`, sessionId: id, name: id, convId, shell: "bash", active: false, running: false, runner: null, ...over,
+});
+
+it("manages the chat, its spawned chats (nested) and its linked members, nothing else", () => {
+  const chats = [
+    { id: "lead" }, { id: "child", parentConvId: "lead" }, { id: "grandchild", parentConvId: "child" },
+    { id: "member" }, { id: "member-kid", parentConvId: "member" }, { id: "stranger" }, { id: "stranger-kid", parentConvId: "stranger" },
+  ];
+  expect([...managedChatIdsFor("lead", chats, ["member", ""])].sort()).toEqual(["child", "grandchild", "lead", "member", "member-kid"]);
+  expect([...managedChatIdsFor("child", chats)].sort()).toEqual(["child", "grandchild"]);
+});
+
+it("lists only managed chats' terminals, never the person's own", () => {
+  const all = [term("a", "lead"), term("b", "child"), term("c", ""), term("d", "stranger"), term("e", "")];
+  expect(terminalsForChat(all, new Set(["lead", "child"])).map((t) => t.sessionId)).toEqual(["a", "b"]);
+  expect(terminalsForChat(all, new Set(["", "lead"])).map((t) => t.sessionId)).toEqual(["a"]);
+});
+
+it("is a composer button the right-click menu can hide", () => {
+  expect(COMPOSER_BUTTONS.map((b) => b.id)).toContain("terminals");
+});
+
+function Seed({ action }: { action: HeaderTerminalAction | null }) {
+  const { setHeaderActions } = useRegisterAppHeaderActions();
+  useEffect(() => setHeaderActions({ terminal: action }), [action, setHeaderActions]);
+  return null;
+}
+
+function Host({ initial, onGoto }: { initial: HeaderTerminalItem[]; onGoto: (id: string) => void }) {
+  const [terminals, setTerminals] = useState(initial);
+  const [action] = useState(() => ({ defaultShell: "bash" as const, onShellChange: vi.fn(), onNewTerminal: vi.fn(), onGotoTerminal: onGoto }));
+  const full: HeaderTerminalAction = {
+    ...action,
+    terminals,
+    onCloseTerminal: (id) => setTerminals((list) => list.filter((t) => t.id !== id)),
+  };
+  return (
+    <AppHeaderActionsProvider>
+      <Seed action={full} />
+      <ChatTerminalsButton managedIds={new Set(["lead", "child"])} />
+    </AppHeaderActionsProvider>
+  );
+}
+
+it("counts this chat's terminals, opens one from the menu and deletes others with the menu open", () => {
+  const onGoto = vi.fn();
+  render(<Host onGoto={onGoto} initial={[
+    term("one", "lead"), term("two", "child", { owner: "Child Chat", running: true, runner: "mcp" }), term("three", "lead"), term("mine", ""),
+  ]} />);
+  const button = screen.getByRole("button", { name: "This chat's terminals (3)" });
+  expect(screen.getByTestId("chat-terminals-badge").textContent).toBe("3");
+  expect(screen.getByTestId("chat-terminals-badge").className).toContain("is-running");
+  press(button);
+  expect(screen.queryByText("mine")).toBeNull();
+  expect(screen.getByTitle("Opened by Child Chat")).toBeTruthy();
+  expect(screen.getByText("MCP")).toBeTruthy();
+
+  press(screen.getByRole("button", { name: "Delete three" }));
+  expect(screen.queryByText("three")).toBeNull();
+  expect(screen.getByRole("button", { name: "Delete one" })).toBeTruthy();
+
+  press(screen.getByText("one"));
+  expect(onGoto).toHaveBeenCalledExactlyOnceWith("terminal:one");
+});
+
+it("Close all deletes only the listed terminals and shows the empty state", () => {
+  render(<Host onGoto={vi.fn()} initial={[term("one", "lead"), term("two", "child"), term("mine", "")]} />);
+  press(screen.getByRole("button", { name: "This chat's terminals (2)" }));
+  press(screen.getByRole("button", { name: "Close all" }));
+  expect(screen.getByText("No terminals for this chat")).toBeTruthy();
+  expect(screen.queryByTestId("chat-terminals-badge")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Close all" })).toBeNull();
+});
+
+it("hides while integrated terminals are off", () => {
+  render(
+    <AppHeaderActionsProvider>
+      <Seed action={null} />
+      <ChatTerminalsButton managedIds={new Set(["lead"])} />
+    </AppHeaderActionsProvider>,
+  );
+  expect(screen.queryByRole("button")).toBeNull();
+});

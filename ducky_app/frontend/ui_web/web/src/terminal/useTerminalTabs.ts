@@ -23,13 +23,14 @@ function dtoToTab(dto: TerminalSessionDto): EditorTab {
     terminalWsUrl: dto.ws_url,
     terminalCwd: dto.cwd,
     terminalOwner: dto.owner || "",
+    terminalConvId: dto.conv_id || "",
   };
 }
 
 function sameParkedTab(a: EditorTab, b: EditorTab): boolean {
   return a.id === b.id && a.name === b.name && a.terminalSessionId === b.terminalSessionId
     && a.terminalShell === b.terminalShell && a.terminalWsUrl === b.terminalWsUrl && a.terminalCwd === b.terminalCwd
-    && a.terminalOwner === b.terminalOwner;
+    && a.terminalOwner === b.terminalOwner && a.terminalConvId === b.terminalConvId;
 }
 
 function sessionRecordToDto(session: Record<string, unknown>): TerminalSessionDto | null {
@@ -44,6 +45,7 @@ function sessionRecordToDto(session: Record<string, unknown>): TerminalSessionDt
     title: String(session.title || shell),
     ws_url: wsUrl,
     owner: String(session.owner || ""),
+    conv_id: String(session.conv_id || ""),
   };
 }
 
@@ -77,6 +79,7 @@ export function useTerminalTabs(
       title: tab.name,
       ws_url: tab.terminalWsUrl,
       owner: tab.terminalOwner,
+      conv_id: tab.terminalConvId,
     };
     rememberSession(dto);
     setParkedTabs((prev) => {
@@ -151,6 +154,8 @@ export function useTerminalTabs(
           cwd: parked.terminalCwd || "",
           title: parked.name,
           ws_url: parked.terminalWsUrl,
+          owner: parked.terminalOwner,
+          conv_id: parked.terminalConvId,
         } satisfies TerminalSessionDto);
       openTerminalTab(dto, { activate: true });
       return true;
@@ -181,6 +186,8 @@ export function useTerminalTabs(
         cwd: result.cwd || "",
         title: result.title || tab.name || actualShell,
         ws_url: result.ws_url,
+        owner: tab.terminalOwner,
+        conv_id: tab.terminalConvId,
       };
       rememberSession(dto);
       const newTabId = terminalTabId(result.session_id);
@@ -195,6 +202,7 @@ export function useTerminalTabs(
                 terminalShell: actualShell,
                 terminalWsUrl: dto.ws_url,
                 terminalCwd: dto.cwd,
+                terminalConvId: dto.conv_id,
               }
             : t,
         ),
@@ -275,6 +283,7 @@ export function useTerminalTabs(
           title: event.title || event.shell || "terminal",
           ws_url: event.ws_url,
           owner: event.owner || "",
+          conv_id: event.conv_id || "",
         };
         // An agent's terminal and the login one wait in the header list: opening them as a
         // tab took the person away from the chat (and unmounted the Settings login popup).

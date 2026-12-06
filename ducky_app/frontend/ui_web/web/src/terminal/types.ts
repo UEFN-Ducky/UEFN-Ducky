@@ -8,6 +8,8 @@ export interface TerminalSessionDto {
   ws_url: string;
   /** Title of the ducky (chat) that opened it; empty for the person's own. */
   owner?: string;
+  /** The chat that opened it (or started the workflow run that did); empty for the person's own. */
+  conv_id?: string;
   busy?: boolean;
   alive?: boolean;
   tab_id?: string;

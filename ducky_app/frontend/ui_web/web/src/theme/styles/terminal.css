@@ -529,3 +529,59 @@
   flex-shrink: 0;
   padding-right: 8px;
 }
+
+/* The composer's terminals button and its menu (ChatTerminalsButton). */
+.chat-terminals-btn {
+  position: relative;
+}
+
+.chat-terminals-btn.is-open {
+  color: var(--text-primary);
+}
+
+.chat-terminals-badge {
+  position: absolute;
+  top: 2px;
+  right: 1px;
+  min-width: 12px;
+  height: 12px;
+  padding: 0 3px;
+  border-radius: 6px;
+  background: var(--border);
+  color: var(--text-primary);
+  font-size: 8px;
+  font-weight: 600;
+  line-height: 12px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.chat-terminals-badge.is-running {
+  background: var(--accent);
+  color: var(--fg-inverse);
+}
+
+.chat-terminals-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-primary);
+}
+
+.chat-terminals-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-terminals-close-all {
+  background: transparent;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+.chat-terminals-close-all:hover {
+  color: var(--text-primary);
+  border-color: var(--border);
+}

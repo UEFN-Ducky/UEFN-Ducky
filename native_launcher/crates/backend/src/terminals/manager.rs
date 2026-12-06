@@ -90,6 +90,8 @@ struct Entry {
     reuse_key: Option<(String, String, String)>,
     /// A workflow run holds it: closed like an agent's once let go.
     run_owned: bool,
+    /// The chat that started that workflow run ('' when none): listed as its `conv_id` only.
+    run_chat: String,
     /// Its tab's WebSocket; dropped (and so stopped) with the entry.
     bridge: Option<Arc<Bridge>>,
 }
@@ -203,8 +205,23 @@ impl Manager {
         locked(&self.sessions).iter().find(|entry| entry.session.id == session_id).map(|entry| Arc::clone(&entry.session))
     }
 
+    /// Each shown terminal with `conv_id`: the chat that opened it (or started the workflow
+    /// run that did), '' for the person's own.
     pub fn list(&self) -> Vec<Value> {
-        locked(&self.sessions).iter().filter(|entry| !entry.session.hidden).map(|entry| entry.session.to_dict()).collect()
+        locked(&self.sessions).iter().filter(|entry| !entry.session.hidden).map(Self::listed).collect()
+    }
+
+    fn listed(entry: &Entry) -> Value {
+        let mut row = entry.session.to_dict();
+        row["conv_id"] = json!(if entry.chat.is_empty() { &entry.run_chat } else { &entry.chat });
+        row
+    }
+
+    /// A workflow run's terminal names the chat that started the run (`grants::run_chat`).
+    pub fn set_run_chat(&self, session_id: &str, chat: &str) {
+        if let Some(entry) = locked(&self.sessions).iter_mut().find(|entry| entry.session.id == session_id && entry.chat.is_empty()) {
+            entry.run_chat = chat.to_string();
+        }
     }
 
     /// `(open, agent_owned)` across non-hidden sessions: agent-owned means opened by a chat
@@ -375,7 +392,7 @@ impl Manager {
         };
         let shown = is_shown(&locked(&self.visible), &session.id);
         let bridge = bridged(&session, shown).await;
-        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key, run_owned: from_agent && conv_id.is_empty(), bridge });
+        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key, run_owned: from_agent && conv_id.is_empty(), run_chat: String::new(), bridge });
         let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());
         session.set_on_busy(Arc::new(move |busy| {
             if let Some(api) = api_weak.upgrade() {
@@ -897,6 +914,24 @@ mod tests {
         for ((asked, force, ran, kids, busy, quiet), closes) in rows {
             assert_eq!(closes_for_team(asked, force, ran, kids, busy, quiet), closes, "{asked} {force} {ran:?} {kids} {busy} {quiet}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_listed_terminal_names_its_chat() {
+        let argv: Vec<String> = if cfg!(windows) { ["cmd", "/c", "echo"] } else { ["sh", "-c", "echo"] }.map(String::from).to_vec();
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let manager = super::Manager::default();
+        let mut sessions = Vec::new();
+        for chat in ["chat-1", "", ""] {
+            let session = super::Session::spawn(&argv, "probe", &cwd, chat, false, false, &[]).unwrap();
+            super::locked(&manager.sessions).push(super::Entry { session: session.clone(), chat: chat.into(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge: None });
+            sessions.push(session);
+        }
+        manager.set_run_chat(&sessions[2].id, "chat-2");
+        manager.set_run_chat(&sessions[0].id, "other"); // its own chat stays
+        let listed: Vec<String> = manager.list().iter().map(|row| row["conv_id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(listed, ["chat-1", "", "chat-2"]);
+        sessions.iter().for_each(|session| session.kill());
     }
 
     #[test]

@@ -143,6 +143,9 @@ async fn ducky_terminal_open(args: Value, who: Value) -> Value {
         String::new()
     };
     let out = MANAGER.spawn_with_owner(api, &shell, &arg_str(&args, "cwd"), &arg_str(&args, "title"), true, &conv_id, true, false, true, &owner_hint, &[]).await;
+    if conv_id.is_empty() {
+        MANAGER.set_run_chat(out["session_id"].as_str().unwrap_or_default(), &crate::workflows::grants::run_chat(&who));
+    }
     reply(&args, &out)
 }
 

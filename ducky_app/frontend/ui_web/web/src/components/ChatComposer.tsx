@@ -48,6 +48,7 @@ import { VoiceOverlay } from "../voice/VoiceOverlay";
 import { SnipButton } from "./SnipButton";
 import { AttachMenuButton } from "./AttachMenuButton";
 import { ChatChangesButton, ChatChangesSlide } from "./ChatChangesDrawer";
+import { ChatTerminalsButton } from "../terminal/ChatTerminalsButton";
 import { captureSnipFile } from "./snipCapture";
 import { ComposerDraft, composerCaret, composerSetCaret, enterInsertsNewline } from "./ComposerDraft";
 import { SlashCommandMenu } from "./SlashCommandMenu";
@@ -114,6 +115,7 @@ export const COMPOSER_BUTTONS: { id: string; label: string; Icon: () => JSX.Elem
   { id: "context", label: "Context", Icon: Icons.Brain },
   { id: "model", label: "Model", Icon: Icons.Sparkles },
   { id: "changes", label: "Changes", Icon: Icons.Clock },
+  { id: "terminals", label: "Terminals", Icon: Icons.Terminal },
   { id: "snip", label: "Snip", Icon: Icons.Crop },
   { id: "attach", label: "Attach", Icon: Icons.Paperclip },
   { id: "voice", label: "Voice", Icon: Icons.Mic },
@@ -374,6 +376,8 @@ export interface ChatComposerProps {
   onOpenFile: OpenFile;
   onOpenChat: (chat: ChatTab) => void;
   groupMemberCount: number;
+  /** This chat and the chats it runs (members, spawned chats): whose terminals it lists. */
+  managedChatIds: Set<string>;
   agentRunning: boolean;
   noModelsAvailable: boolean;
   modelsUnavailable: boolean;
@@ -447,6 +451,7 @@ export const ChatComposer = memo(function ChatComposer({
   onOpenFile,
   onOpenChat,
   groupMemberCount,
+  managedChatIds,
   agentRunning,
   noModelsAvailable,
   modelsUnavailable,
@@ -1079,6 +1084,7 @@ export const ChatComposer = memo(function ChatComposer({
               {!chat.isGroup && composerBtnShown("changes") ? (
                 <ChatChangesButton open={changesOpen} onClick={onToggleChanges} />
               ) : null}
+              {composerBtnShown("terminals") ? <ChatTerminalsButton managedIds={managedChatIds} /> : null}
             </div>
 
             <div className="chat-pane-input-toolbar-right">

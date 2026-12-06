@@ -634,7 +634,7 @@ class TerminalManager:
 
     def list_sessions(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [e.session.to_dict() for e in self._sessions.values() if not e.session.hidden]
+            return [{**e.session.to_dict(), "conv_id": e.chat} for e in self._sessions.values() if not e.session.hidden]
 
     def get_session(self, session_id: str) -> TerminalSession | None:
         with self._lock:

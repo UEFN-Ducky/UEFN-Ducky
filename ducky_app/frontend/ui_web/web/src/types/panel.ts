@@ -346,6 +346,8 @@ export interface EditorTab {
   terminalCwd?: string;
   /** The ducky (chat) that opened this terminal; empty for the person's own. */
   terminalOwner?: string;
+  /** The chat id that owns this terminal; empty for the person's own. */
+  terminalConvId?: string;
 }
 
 export interface AutomationGraphNodeDto {

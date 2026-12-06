@@ -146,6 +146,7 @@ export function TerminalHeaderBridge({
         sessionId,
         name: t.name,
         owner: t.terminalOwner || "",
+        convId: t.terminalConvId || "",
         shell: t.terminalShell ?? "bash",
         active: isOpen && t.id === focusedActiveTabId,
         parked: !isOpen,
