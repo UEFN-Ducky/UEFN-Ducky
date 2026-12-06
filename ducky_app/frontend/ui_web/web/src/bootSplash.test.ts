@@ -93,4 +93,10 @@ describe("boot splash", () => {
     expect(m && Math.round(Number(m[1]) * 1000)).toBe(FADE_MS);
     expect(indexHtml).toMatch(/prefers-reduced-motion: reduce\)\s*\{\s*#boot-splash \{ transition: none; \}/);
   });
+
+  it("index.html runs no inline script: the site's plugin CSP blocks it (public/boot.js instead)", () => {
+    const inline = [...indexHtml.matchAll(/<script\b([^>]*)>/g)].filter((m) => !/\bsrc=/.test(m[1]));
+    expect(inline).toEqual([]);
+    expect(indexHtml).toContain('<script src="./boot.js"></script>');
+  });
 });

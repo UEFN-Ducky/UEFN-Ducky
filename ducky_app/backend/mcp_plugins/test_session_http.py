@@ -55,13 +55,10 @@ def test_real_network_session_reconnects_and_shuts_down(monkeypatch, transport):
         finally:
             server.should_exit = True
             server.force_exit = True
-            try:
-                sock.close()
-            except OSError:
-                pass
-            deadline = time.monotonic() + 8
-            while thread.is_alive() and time.monotonic() < deadline:
-                time.sleep(0.05)
+            # uvicorn closes its listening socket itself; closing it first leaves its
+            # shutdown on fd -1 (Linux: ValueError in the server thread).
+            thread.join(8)
+            sock.close()
     # ponytail: Windows ProactorEventLoop can leave uvicorn's daemon accept
     # thread alive after should_exit (WinError 10054). Thread is daemon=True.
     # Upgrade: spawn uvicorn in a subprocess.

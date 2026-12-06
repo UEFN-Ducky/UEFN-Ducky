@@ -18,6 +18,7 @@ from backend.tools.core import app_popups, uefn_modal
 from backend.tools.core import uefn_popups as popups
 from backend.tools.uefn import proton
 from frontend import native_capture
+from frontend.test_native_capture_linux import x_listening
 
 _FIX = Path(__file__).resolve().parent / "testdata" / "popups"
 PID, MAIN, DIALOG = 4242, 0x400001, 0x400007
@@ -137,6 +138,9 @@ def test_fake_wine_windows_under_xvfb(monkeypatch) -> None:
         for _ in range(50):
             if xvfb.poll() is not None:
                 break
+            if not x_listening(n):
+                time.sleep(0.1)
+                continue
             try:
                 d = display.Display(disp)
                 break

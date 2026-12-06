@@ -404,6 +404,7 @@ def _post_json_locked(
                     return json.loads(resp.read().decode())
         except urllib.error.HTTPError as e:
             if e.code == 503:
+                e.close()  # a retried 503 kept its response socket open until GC
                 last_http = e
                 if busy_started is None:
                     busy_started = time.time()

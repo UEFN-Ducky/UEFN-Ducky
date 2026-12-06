@@ -105,6 +105,19 @@ def _xvfb_ready() -> bool:
     return True
 
 
+def x_listening(n: int | str) -> bool:
+    """The X server on display ``n`` accepts connections. Xlib leaks the sockets of a failed
+    connect (an unclosed-socket warning), so a fixture dials it only once this is true."""
+    import socket
+
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.connect(f"/tmp/.X11-unix/X{n}")
+        except OSError:
+            return False
+    return True
+
+
 @pytest.fixture
 def xvfb(monkeypatch):
     if not _xvfb_ready():
@@ -118,6 +131,9 @@ def xvfb(monkeypatch):
     from Xlib import display
 
     for _ in range(50):
+        if not x_listening(disp[1:]):
+            time.sleep(0.1)
+            continue
         try:
             d = display.Display(disp)
             break

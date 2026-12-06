@@ -34,7 +34,7 @@ pywinpty>=2.0.13; platform_system == "Windows"
 ptyprocess>=0.7.0; sys_platform != "win32"
 keyring>=25.0; sys_platform != "win32"
 sounddevice>=0.5.0; sys_platform != "win32"
-mss>=9.0; sys_platform != "win32"
+mss>=10.2; sys_platform != "win32"
 # Linux only: X11 windows and capture, and D-Bus portals (Wayland capture, notifications).
 # PyGObject comes from the distro (python3-gi), never pip.
 python-xlib>=0.33; sys_platform == "linux"

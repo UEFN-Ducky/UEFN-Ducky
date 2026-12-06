@@ -107,8 +107,7 @@ def rust(monkeypatch, tmp_path):
     monkeypatch.setenv(ROLE, "agent-host")  # both backends' CLIs must lose it
     backend = RustBackend(exe)
     yield backend
-    if backend.proc.poll() is None:
-        backend.close()
+    backend.close()  # a backend a test crashed still has its pipes open
 
 
 def _python(case: dict[str, Any], cwd: Path, conv_id: str) -> dict[str, Any]:

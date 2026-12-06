@@ -1,5 +1,6 @@
 """Installed releases recover missing entrypoints and lazy assets safely."""
 import json
+import os
 import shutil
 import zipfile
 
@@ -131,6 +132,9 @@ def test_new_archive_invalidates_the_stamp(panel, stamp, monkeypatch):
     root, archive = panel
     assert pa.ensure_panel_dist(root) == root.resolve()
     pa.create_panel_archive(root, archive)  # an update ships a new archive
+    # Linux stamps files from a coarse (~4 ms) clock: a rewrite in the same tick kept the mtime.
+    ns = archive.stat().st_mtime_ns + 10**9
+    os.utime(archive, ns=(ns, ns))
     calls = []
     original = pa._matches
     monkeypatch.setattr(pa, "_matches", lambda *a: calls.append(1) or original(*a))

@@ -43,7 +43,7 @@ def test_grabber_falls_back_to_mss_without_screencapturekit(monkeypatch):
         def close(self):
             grabs.append("closed")
 
-    monkeypatch.setitem(sys.modules, "mss", types.SimpleNamespace(mss=_Mss))
+    monkeypatch.setitem(sys.modules, "mss", types.SimpleNamespace(MSS=_Mss))
     g = nc.MacGrabber()
     assert g.grab(10, 20, 3, 2) == b"\x01\x02\x03\xff" * 6
     g.close()

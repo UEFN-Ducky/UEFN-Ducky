@@ -426,11 +426,12 @@ def test_old_rows_are_looked_for_once_per_account_and_again_after_a_restore(who:
     assert not _looks_for_old_rows(_statements_of(account_rows.current))
 
 
-def test_search_tokens_match_like_the_words_did() -> None:
+def test_search_tokens_match_like_the_words_did(request) -> None:
     key = b"k" * 32
     text = account_rows.blind_text("Spawner wiring for goblin_needle, Café déjà vu", key)
     assert "goblin" not in text and "spawner" not in text
     conn = sqlite3.connect(":memory:")
+    request.addfinalizer(conn.close)
     conn.execute("CREATE VIRTUAL TABLE t USING fts5(text, tokenize='unicode61')")
     conn.execute("INSERT INTO t(rowid, text) VALUES (1, ?)", (text,))
 

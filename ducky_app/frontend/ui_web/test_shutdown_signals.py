@@ -43,17 +43,20 @@ _CHILD = textwrap.dedent(
 def test_a_signal_runs_the_exit_and_closes_the_db(tmp_path: Path, name: str) -> None:
     sig = getattr(signal, name)
     db_path = tmp_path / "ducky.db"
-    child = subprocess.Popen([sys.executable, "-c", _CHILD, str(_APP_ROOT), str(db_path)],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        assert child.stdout.readline().strip() == "ready", child.stderr.read()
-        child.send_signal(sig)
-        assert child.wait(10) == 0, child.stderr.read()
-    finally:
-        child.kill()
+    with subprocess.Popen([sys.executable, "-c", _CHILD, str(_APP_ROOT), str(db_path)],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+        try:
+            assert child.stdout.readline().strip() == "ready", child.stderr.read()
+            child.send_signal(sig)
+            assert child.wait(10) == 0, child.stderr.read()
+        finally:
+            child.kill()
     assert not Path(str(db_path) + "-wal").exists()  # last connection closed: WAL checkpointed away
-    rows = sqlite3.connect(db_path).execute("SELECT text FROM drafts").fetchall()
-    assert rows == [("unsaved draft",)]
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("SELECT text FROM drafts").fetchall() == [("unsaved draft",)]
+    finally:
+        conn.close()
 
 
 def test_logind_prepare_for_shutdown_runs_the_exit() -> None:

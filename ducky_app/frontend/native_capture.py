@@ -180,7 +180,7 @@ class MssGrabber:
     def __init__(self) -> None:
         import mss
 
-        self._s = mss.mss()
+        self._s = mss.MSS()
 
     def grab(self, left: int, top: int, w: int, h: int) -> bytes:
         return bytes(self._s.grab({"left": left, "top": top, "width": w, "height": h}).raw)
@@ -463,7 +463,7 @@ class MacGrabber:
         if self._mss is None:
             import mss
 
-            self._mss = mss.mss()
+            self._mss = mss.MSS()
         shot = self._mss.grab({"left": left, "top": top, "width": w, "height": h})
         return _sized_bgra(shot.raw, tuple(shot.size), int(shot.size[0]) * 4, w, h)
 
