@@ -185,7 +185,9 @@ def test_unchanged_store_catalog_is_not_rewritten(monkeypatch) -> None:
 
     writes: list[str] = []
     real_set_doc = kv.set_doc
-    monkeypatch.setattr(kv, "set_doc", lambda t, key, v: (writes.append(key), real_set_doc(t, key, v)))
+    # Only catalog writes: perf_trace's report thread, left running by earlier tests, writes too.
+    monkeypatch.setattr(kv, "set_doc", lambda t, key, v: (
+        key.startswith("store_catalog") and writes.append(key), real_set_doc(t, key, v)))
     for _ in range(3):
         pas._cache_store_catalog({"ok": True, "items": [{"slug": "anthropic", "version": "1.0.0"}]}, "site|ana")
     assert writes == ["store_catalog"]

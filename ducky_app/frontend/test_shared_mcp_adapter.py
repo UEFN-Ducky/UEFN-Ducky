@@ -328,7 +328,11 @@ def _host(app_data, serve_conn, slot: str = "0"):
             except OSError:
                 return
             n += 1
-            threading.Thread(target=serve_conn, args=(n, conn), daemon=True).start()
+            threading.Thread(target=_serve, args=(n, conn), daemon=True).start()
+
+    def _serve(n: int, conn) -> None:
+        with conn:  # a dropped conn is an unclosed-socket warning in whatever test runs next
+            serve_conn(n, conn)
 
     threading.Thread(target=_accept, daemon=True).start()
     return listen
