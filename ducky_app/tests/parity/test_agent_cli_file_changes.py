@@ -56,6 +56,21 @@ class _Journal:
         return None
 
 
+def _rebase_over_foreign(repo: Path, tag: str) -> Callable[[], None]:
+    """Someone else's commits on `upstream`, then the current branch rebased onto them."""
+    def run() -> None:
+        here = subprocess.run(["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+                              check=True, capture_output=True).stdout.decode().strip()
+        _git(repo, "checkout", "-q", "-B", "upstream")
+        for n in range(3):
+            (repo / f"foreign-{tag}{n}.txt").write_text(f"theirs {n}\n", encoding="utf-8")
+            _git(repo, "add", f"foreign-{tag}{n}.txt")
+            _git(repo, "commit", "-q", "-m", f"foreign {tag}{n}")
+        _git(repo, "checkout", "-q", here)
+        _git(repo, "rebase", "-q", "upstream")
+    return run
+
+
 def _event(kind: str, name: str, args: dict[str, Any], call: str) -> dict[str, Any]:
     return {"type": kind, "tool": {"id": call, "name": name, "arguments": args, "status": "success"}}
 
@@ -78,6 +93,16 @@ def _steps(repo: Path, folder: Path, lone: Path) -> list[tuple[Callable[[], None
         (write(folder / "notes.txt", b"n\n"), _event("tool_done", "apply_patch", {"input": "*** Begin Patch\n*** Add File: notes.txt\n+n\n*** End Patch"}, "5")),
         (write(repo / "ignored.txt", b"x\n"), _event("tool_done", "Bash", {"command": "echo x > ignored.txt", "cwd": str(repo)}, "6")),
         (lambda: (folder / "f.txt").unlink(), _event("tool_done", "shell", {"command": "del f.txt", "cwd": str(folder)}, "7")),
+        # Line endings only (a build or git flipping them): no edit.
+        (write(repo / "a.txt", b"three\r\n"), _event("tool_done", "Bash", {"command": "npm run build", "cwd": str(repo)}, "10")),
+        # git putting a file back, then pulling in other people's commits: no edit.
+        (lambda: _git(repo, "checkout", "--", "a.txt"),
+         _event("tool_done", "Bash", {"command": "git checkout -- a.txt && git status", "cwd": str(repo)}, "11")),
+        (_rebase_over_foreign(repo, "a"),
+         _event("tool_done", "Bash", {"command": "git fetch origin && git rebase origin/main", "cwd": str(repo)}, "12")),
+        # A rebase chained with a real write: only the write.
+        (both(_rebase_over_foreign(repo, "b"), write(repo / "real.txt", b"hi\n")),
+         _event("tool_done", "Bash", {"command": "git rebase upstream && echo hi > real.txt", "cwd": str(repo)}, "13")),
         (None, _event("tool", "Edit", {"file_path": str(lone)}, "8")),
         (write(lone, b"lone after\n"), _event("tool_done", "Edit", {"file_path": str(lone)}, "8")),
         (write(folder / "bin.png", b"\x89PNG"), _event("tool_done", "Bash", {"command": "make"}, "9")),

@@ -39,6 +39,158 @@ class Snapshot:
         return content_hash(self.text) if self.exists else ""
 
 
+def is_meaningful_change(before: Snapshot, after: Snapshot) -> bool:
+    """A real edit: not the same bytes, not only line endings (a build or git flipping
+    CRLF/LF showed an "unchanged" card and a journal row). Creating or deleting a file,
+    an empty one too, always is."""
+    if before.digest == after.digest:
+        return False
+    if before.exists != after.exists:
+        return True
+    return before.text.splitlines() != after.text.splitlines()
+
+
+# git subcommands that move the working tree to other commits or throw edits away: what
+# they change is git's history (often other people's commits), never the agent's edit.
+GIT_VCS_SYNC = frozenset({"rebase", "pull", "checkout", "restore", "reset", "merge", "switch",
+                          "cherry-pick", "stash", "clean", "revert", "am", "submodule", "bisect"})
+_SHELL_BENIGN = frozenset({"cd", "pushd", "popd", "set-location", "sl", "pwd", "echo", "printf", "true",
+                           "false", "export", "unset", "test", "[", "cat", "head", "tail", "grep", "egrep",
+                           "fgrep", "rg", "wc", "sort", "uniq", "cut", "tr"})
+_SHELL_WRAPPERS = frozenset({"env", "command", "nohup", "time"})
+# A shell started on one command string (Codex runs `pwsh -Command '...'`, `bash -lc '...'`).
+_SHELL_HOSTS = frozenset({"bash", "sh", "zsh", "pwsh", "powershell", "cmd"})
+_SHELL_HOST_FLAGS = frozenset({"-c", "-lc", "-command", "/c"})
+_GIT_VALUE_FLAGS = frozenset({"-C", "--git-dir", "--work-tree", "-c", "--namespace", "--super-prefix",
+                              "--config-env"})
+_NULL_TARGETS = frozenset({"/dev/null", "nul"})
+_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _shell_segments(command: str) -> list[tuple[list[str], bool]]:
+    """(words, writes_a_file) per command between `&&`, `||`, `;`, `|`, `&` and newlines,
+    outside quotes. `>`/`>>` to a file marks its command; `2>&1` or `> /dev/null` doesn't.
+    A backslash outside single quotes keeps the next character literal (and itself)."""
+    segments: list[tuple[list[str], bool]] = []
+    words: list[str] = []
+    word, started, quote, redirected = "", False, "", False
+    pending = ""  # "target": the next word is a redirect's target
+
+    def end_word() -> None:
+        nonlocal word, started, pending, redirected
+        if started:
+            if pending:
+                redirected = redirected or word.lower() not in _NULL_TARGETS
+                pending = ""
+            else:
+                words.append(word)
+        word, started = "", False
+
+    def end_segment() -> None:
+        nonlocal words, redirected, pending
+        end_word()
+        if pending:  # `>` with no target
+            redirected, pending = True, ""
+        if words or redirected:
+            segments.append((words, redirected))
+        words, redirected = [], False
+
+    i, n = 0, len(command)
+    while i < n:
+        c = command[i]
+        if quote:
+            if c == quote:
+                quote = ""
+            elif c == "\\" and quote == '"' and i + 1 < n:
+                word += c + command[i + 1]
+                i += 1
+            else:
+                word += c
+            i += 1
+            continue
+        if c in "'\"":
+            quote, started = c, True
+        elif c == "\\" and i + 1 < n:
+            word += c + command[i + 1]
+            started = True
+            i += 1
+        elif c in " \t\r":
+            end_word()
+        elif c in ";\n":
+            end_segment()
+        elif c in "&|":
+            end_segment()
+            if i + 1 < n and command[i + 1] == c:
+                i += 1
+        elif c == ">":
+            fd_only = started and word.isdigit()
+            if fd_only:
+                word, started = "", False
+            else:
+                end_word()
+            if i + 1 < n and command[i + 1] == ">":
+                i += 1
+            if i + 1 < n and command[i + 1] == "&":  # `>&2`, `2>&1`: a stream, not a file
+                i += 2
+                while i < n and command[i].isdigit():
+                    i += 1
+                continue
+            pending = "target"
+        else:
+            word += c
+            started = True
+        i += 1
+    end_segment()
+    return segments
+
+
+def _exe_name(word: str) -> str:
+    name = re.split(r"[\\/]", word)[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def classify_shell_vcs(command: str) -> tuple[bool, bool]:
+    """(has_vcs_sync, is_pure_vcs_sync) for a shell command. Pure: it only runs git and
+    harmless commands (cd, echo, grep ...) and writes no file through a redirect."""
+    has_sync, benign = _classify(command, 0)
+    return has_sync, has_sync and benign
+
+
+def _classify(command: str, depth: int) -> tuple[bool, bool]:
+    """(runs a git sync, runs only git and harmless commands)."""
+    has_sync, pure = False, True
+    for words, redirected in _shell_segments(command):
+        words = list(words)
+        if words:
+            words[0] = words[0].lstrip("(")
+            words[-1] = words[-1].rstrip(")")
+        words = [w for w in words if w]
+        i = 0
+        while i < len(words) and (_ENV_ASSIGN.match(words[i]) or _exe_name(words[i]) in _SHELL_WRAPPERS):
+            i += 1
+        if i >= len(words):
+            pure = pure and not redirected
+            continue
+        exe = _exe_name(words[i])
+        if exe in _SHELL_HOSTS and depth < 2:
+            flag = next((j for j in range(i + 1, len(words)) if words[j].lower() in _SHELL_HOST_FLAGS), None)
+            if flag is not None and flag + 1 < len(words):
+                inner_sync, inner_pure = _classify(" ".join(words[flag + 1:]), depth + 1)
+                has_sync = has_sync or inner_sync
+                pure = pure and inner_pure and not redirected
+                continue
+        if exe == "git":
+            j = i + 1
+            while j < len(words) and words[j].startswith("-"):
+                j += 2 if words[j] in _GIT_VALUE_FLAGS else 1
+            if j < len(words) and words[j] in GIT_VCS_SYNC:
+                has_sync = True
+            pure = pure and not redirected
+        else:
+            pure = pure and not redirected and exe in _SHELL_BENIGN
+    return has_sync, pure
+
+
 def _decode(data: bytes) -> Snapshot | None:
     if len(data) > MAX_BYTES or b"\x00" in data:
         return None
@@ -96,11 +248,20 @@ def _ignored(root: Path, names: set[str]) -> set[str]:
 class _Repository:
     def __init__(self, root: Path) -> None:
         self.root = root
-        try:
-            self.head = _git(root, "rev-parse", "HEAD").decode().strip()
-        except subprocess.CalledProcessError:
-            self.head = ""
+        self.head = self._current_head()
         self.previous = {name: _read(root / name) for name in _dirty(root)}
+
+    def _current_head(self) -> str:
+        try:
+            return _git(self.root, "rev-parse", "HEAD").decode().strip()
+        except subprocess.CalledProcessError:
+            return ""
+
+    def sync_baseline(self) -> None:
+        """After a pure git sync/discard (`git pull`, `git checkout -- f`): the repo as it
+        is now is the baseline. Nothing in it was the agent's edit."""
+        self.head = self._current_head()
+        self.previous = {name: _read(self.root / name) for name in _dirty(self.root)}
 
     def baseline(self, name: str) -> Snapshot | None:
         if name in self.previous:
@@ -116,9 +277,18 @@ class _Repository:
         except subprocess.CalledProcessError:
             return Snapshot()
 
-    def changes(self) -> list[tuple[Path, Snapshot, Snapshot]]:
-        names = _dirty(self.root) | self.previous.keys()
-        if self.head:
+    def changes(self, absorb_vcs_history: bool = False) -> list[tuple[Path, Snapshot, Snapshot]]:
+        """`absorb_vcs_history`: the call also ran a git sync (`git rebase x && cargo test`):
+        the commits it brought in are not edits, only what is dirty now can be."""
+        current = self._current_head()
+        dirty = _dirty(self.root)
+        if absorb_vcs_history and current != self.head:
+            self.head = current
+            # Clean now = at the new HEAD (or put back): absorbed. Dirty files keep their
+            # last seen text, or diff against the new HEAD.
+            self.previous = {name: snap for name, snap in self.previous.items() if name in dirty}
+        names = dirty | self.previous.keys()
+        if self.head and self.head != current:
             # A shell tool may edit AND commit; status alone would miss it.
             names |= {os.fsdecode(p) for p in _git(
                 self.root, "diff", "--name-only", "-z", self.head, "HEAD"
@@ -130,9 +300,10 @@ class _Repository:
             if not path.resolve().is_relative_to(self.root) or ".git" in Path(name).parts:
                 continue
             before, after = self.baseline(name), _read(path)
-            if before is not None and after is not None and before.digest != after.digest:
+            if before is not None and after is not None and is_meaningful_change(before, after):
                 edits.append((path, before, after))
             self.previous[name] = after
+        self.head = current  # never diffed from a stale HEAD again
         return edits
 
 
@@ -217,7 +388,7 @@ class _Folder:
                 self.stats[rel] = new
                 if after is not None:
                     self.texts[rel] = after
-            if before is not None and after is not None and before.digest != after.digest:
+            if before is not None and after is not None and is_meaningful_change(before, after):
                 edits.append((path, before, after))
         return edits
 
@@ -374,6 +545,13 @@ class TurnFileChanges:
             isinstance(arguments.get(key), str) and arguments[key].strip() for key in _SHELL_KEYS)
 
     @staticmethod
+    def _command(arguments: Any) -> str:
+        if not isinstance(arguments, dict):
+            return ""
+        return next((arguments[key] for key in _SHELL_KEYS
+                     if isinstance(arguments.get(key), str) and arguments[key].strip()), "")
+
+    @staticmethod
     def _call_key(tool: dict[str, Any]) -> str:
         return str(tool.get("id") or tool.get("name") or "")
 
@@ -491,8 +669,13 @@ class TurnFileChanges:
             # ponytail: a pathless native edit after such calls also sees changes made during
             # them; scan reads too if that attribution ever matters.
             can_write = shell or name in _NATIVE_EDIT_TOOLS or bool(self._absolute(tool.get("arguments") or {}))
-            for root, repo in (self.repos.items() if can_write else ()):
-                for path, before, after in repo.changes():
+            has_sync, pure_sync = classify_shell_vcs(self._command(tool.get("arguments"))) if shell else (False, False)
+            if pure_sync:
+                # `git checkout -- f`, `git pull`, `git rebase`: git's own history, not an edit.
+                for repo in self.repos.values():
+                    repo.sync_baseline()
+            for root, repo in (self.repos.items() if can_write and not pure_sync else ()):
+                for path, before, after in repo.changes(absorb_vcs_history=has_sync):
                     if not owns(path, root, after):
                         continue
                     if shell and self._not_this_call(root, path, after, pre):
@@ -505,7 +688,7 @@ class TurnFileChanges:
                         edits.append(self._record(root, path, before, after, str(tool.get("name") or "tool")))
             for path, before in (self.files.items() if can_write else ()):
                 after = _read(path)
-                if before is not None and after is not None and before.digest != after.digest and owns(path, path.parent, after):
+                if before is not None and after is not None and is_meaningful_change(before, after) and owns(path, path.parent, after):
                     edits.append(self._record(path.parent, path, before, after, str(tool.get("name") or "tool")))
                 self.files[path] = after
             # These snapshots are authoritative, including no-change and skip cases.

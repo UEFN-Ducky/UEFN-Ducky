@@ -222,6 +222,136 @@ def test_edit_and_commit_in_same_command_is_still_recorded(env):
     assert done["tool"]["fileEdit"]["before"] == "before\r\nkeep\r\n"
 
 
+def test_meaningful_change_ignores_line_endings_but_never_a_create_or_delete():
+    from backend.agent.coding_agents.file_changes import Snapshot, is_meaningful_change
+
+    assert not is_meaningful_change(Snapshot("a\r\nb\r\n", True), Snapshot("a\nb\n", True))
+    assert not is_meaningful_change(Snapshot("a\n", True), Snapshot("a\n", True))
+    assert is_meaningful_change(Snapshot("a\n", True), Snapshot("b\n", True))
+    assert is_meaningful_change(Snapshot(), Snapshot("", True))  # an empty file made
+    assert is_meaningful_change(Snapshot("", True), Snapshot())  # an empty file deleted
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("git status", (False, False)),
+    ("git commit -am edit", (False, False)),
+    ("git checkout -- file.txt && git status", (True, True)),
+    ("git -C 'C:/a b' --no-pager pull --rebase", (True, True)),
+    ("cd repo; git.exe rebase origin/main 2>&1", (True, True)),
+    ("git fetch origin && git rebase origin/main > /dev/null", (True, True)),
+    ("git rebase origin/main && cargo test", (True, False)),
+    ("git pull && echo hi > foo.txt", (True, False)),
+    ("git stash > out.txt", (True, False)),
+    ("echo 'git pull'", (False, False)),
+    ("GIT_EDITOR=true env git -c core.x=1 merge main", (True, True)),
+    ("bash -lc 'git checkout -- a.txt && git status'", (True, True)),
+    ("pwsh -Command 'git pull; Set-Content x.txt 1'", (True, False)),
+    ("bash -c 'echo hi' && git pull", (True, True)),
+    ("(cd sub && C:\\Git\\bin\\git.exe --git-dir=.git reset --hard) >nul", (True, True)),
+    ("git pull | tee log.txt", (True, False)),
+    ("git pull \\> x", (True, True)),
+])
+def test_shell_vcs_classifier(command, expected):
+    from backend.agent.coding_agents.file_changes import classify_shell_vcs
+
+    assert classify_shell_vcs(command) == expected
+
+
+def _foreign_commits(root, count=3):
+    """Commits someone else pushed: on a side branch the current one is rebased onto."""
+    here = git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.decode().strip()
+    git(root, "checkout", "-q", "-B", "upstream")
+    for n in range(count):
+        (root / f"foreign{n}.txt").write_text(f"theirs {n}\n", encoding="utf-8")
+        git(root, "add", f"foreign{n}.txt")
+        git(root, "commit", "-q", "-m", f"foreign {n}")
+    git(root, "checkout", "-q", here)
+
+
+def _head(root):
+    return git(root, "rev-parse", "HEAD").stdout.decode().strip()
+
+
+def test_a_line_ending_flip_is_no_edit_and_the_next_edit_diffs_from_it(env):
+    root, ledger, ctx = env
+    tracker = TurnFileChanges(str(root), ctx, ledger)
+    (root / "file.txt").write_bytes(b"before\nkeep\n")
+    build = event("tool_done", "command_execution", {"command": "npm run build"}, id="build")
+    tracker.process(build)
+    assert build["tool"]["fileEdits"] == [] and "fileEdit" not in build["tool"]
+    assert ledger.list_runs(project_root=str(root)) == []
+    (root / "file.txt").write_bytes(b"after\nkeep\n")
+    edit = event("tool_done", "command_execution", {"command": "npm run gen"}, id="gen")
+    tracker.process(edit)
+    assert edit["tool"]["fileEdit"]["before"] == "before\nkeep\n"
+    assert (edit["tool"]["fileEdit"]["linesAdded"], edit["tool"]["fileEdit"]["linesRemoved"]) == (1, 1)
+
+
+def test_git_checkout_discarding_edits_is_no_edit(env):
+    root, ledger, ctx = env
+    (root / "file.txt").write_text("someone's dirty edit\n", encoding="utf-8")
+    tracker = TurnFileChanges(str(root), ctx, ledger)
+    git(root, "checkout", "--", "file.txt")
+    done = event("tool_done", "command_execution", {"command": "git checkout -- file.txt && git status"})
+    tracker.process(done)
+    assert done["tool"]["fileEdits"] == []
+    assert ledger.list_runs(project_root=str(root)) == []
+
+
+def test_a_rebase_over_foreign_commits_is_absorbed(env):
+    root, ledger, ctx = env
+    _foreign_commits(root)
+    tracker = TurnFileChanges(str(root), ctx, ledger)
+    git(root, "rebase", "-q", "upstream")
+    done = event("tool_done", "command_execution", {"command": "git fetch origin && git rebase origin/main"})
+    tracker.process(done)
+    assert done["tool"]["fileEdits"] == []
+    assert ledger.list_runs(project_root=str(root)) == []
+    assert next(iter(tracker.repos.values())).head == _head(root)
+    status = event("tool_done", "command_execution", {"command": "git status"}, id="status")
+    tracker.process(status)
+    assert status["tool"]["fileEdits"] == []
+
+
+def test_a_rebase_chained_with_a_write_keeps_only_the_write(env):
+    root, ledger, ctx = env
+    _foreign_commits(root)
+    tracker = TurnFileChanges(str(root), ctx, ledger)
+    git(root, "rebase", "-q", "upstream")
+    (root / "real.txt").write_text("hi\n", encoding="utf-8")
+    done = event("tool_done", "command_execution", {"command": "git rebase upstream && echo hi > real.txt"})
+    tracker.process(done)
+    assert [Path(e["path"][4:]).name for e in done["tool"]["fileEdits"]] == ["real.txt"]
+    assert done["tool"]["fileEdit"]["kind"] == "create"
+    assert [e["path"] for e in ledger.get_run("turn", project_root=str(root))["entries"]] == ["real.txt"]
+    assert next(iter(tracker.repos.values())).head == _head(root)
+
+
+def test_an_edit_then_its_commit_is_one_edit_and_head_moves(env):
+    root, ledger, ctx = env
+    tracker = TurnFileChanges(str(root), ctx, ledger)
+    (root / "file.txt").write_text("edited\n", encoding="utf-8")
+    edit = event("tool_done", "Edit", {"file_path": "file.txt"}, id="edit")
+    tracker.process(edit)
+    assert len(edit["tool"]["fileEdits"]) == 1
+    git(root, "commit", "-q", "-am", "edit")
+    commit = event("tool_done", "command_execution", {"command": "git commit -am edit"}, id="commit")
+    tracker.process(commit)
+    assert commit["tool"]["fileEdits"] == []
+    assert next(iter(tracker.repos.values())).head == _head(root)
+    assert len(ledger.get_run("turn", project_root=str(root))["entries"]) == 1
+
+
+def test_a_shell_redirect_write_is_still_an_edit(env):
+    root, ledger, ctx = env
+    tracker = TurnFileChanges(str(root), ctx, ledger)
+    (root / "foo.txt").write_text("hi\n", encoding="utf-8")
+    done = event("tool_done", "command_execution", {"command": "echo hi > foo.txt"})
+    tracker.process(done)
+    assert [Path(e["path"][4:]).name for e in done["tool"]["fileEdits"]] == ["foo.txt"]
+    assert [e["path"] for e in ledger.get_run("turn", project_root=str(root))["entries"]] == ["foo.txt"]
+
+
 def test_checkpoint_receives_enriched_cards_before_persisting(env, monkeypatch):
     from backend.agent.coding_agents import runner
     from types import SimpleNamespace

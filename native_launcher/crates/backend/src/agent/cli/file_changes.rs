@@ -66,6 +66,195 @@ impl Snapshot {
     }
 }
 
+/// `is_meaningful_change`: a real edit, not the same bytes and not only line endings (a
+/// build or git flipping CRLF/LF showed an "unchanged" card and a journal row). Creating or
+/// deleting a file, an empty one too, always is.
+pub fn is_meaningful_change(before: &Snapshot, after: &Snapshot) -> bool {
+    if before.digest == after.digest {
+        return false;
+    }
+    if before.exists != after.exists {
+        return true;
+    }
+    crate::files::diff::splitlines(&before.text) != crate::files::diff::splitlines(&after.text)
+}
+
+/// git subcommands that move the working tree to other commits or throw edits away: what
+/// they change is git's history (often other people's commits), never the agent's edit.
+pub const GIT_VCS_SYNC: &[&str] = &["rebase", "pull", "checkout", "restore", "reset", "merge", "switch", "cherry-pick", "stash", "clean", "revert", "am", "submodule", "bisect"];
+const SHELL_BENIGN: &[&str] = &["cd", "pushd", "popd", "set-location", "sl", "pwd", "echo", "printf", "true", "false", "export", "unset", "test", "[", "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "sort", "uniq", "cut", "tr"];
+const SHELL_WRAPPERS: &[&str] = &["env", "command", "nohup", "time"];
+/// A shell started on one command string (Codex runs `pwsh -Command '...'`, `bash -lc '...'`).
+const SHELL_HOSTS: &[&str] = &["bash", "sh", "zsh", "pwsh", "powershell", "cmd"];
+const SHELL_HOST_FLAGS: &[&str] = &["-c", "-lc", "-command", "/c"];
+const GIT_VALUE_FLAGS: &[&str] = &["-C", "--git-dir", "--work-tree", "-c", "--namespace", "--super-prefix", "--config-env"];
+const NULL_TARGETS: &[&str] = &["/dev/null", "nul"];
+static ENV_ASSIGN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").expect("env"));
+
+/// `_shell_segments`: (words, writes_a_file) per command between `&&`, `||`, `;`, `|`, `&`
+/// and newlines, outside quotes. `>`/`>>` to a file marks its command; `2>&1` or
+/// `> /dev/null` doesn't. A backslash outside single quotes keeps the next character
+/// literal (and itself).
+fn shell_segments(command: &str) -> Vec<(Vec<String>, bool)> {
+    struct State {
+        segments: Vec<(Vec<String>, bool)>,
+        words: Vec<String>,
+        word: String,
+        started: bool,
+        redirected: bool,
+        pending: bool,
+    }
+    impl State {
+        fn end_word(&mut self) {
+            if self.started {
+                let word = std::mem::take(&mut self.word);
+                if self.pending {
+                    self.redirected |= !NULL_TARGETS.contains(&word.to_lowercase().as_str());
+                    self.pending = false;
+                } else {
+                    self.words.push(word);
+                }
+            }
+            self.word.clear();
+            self.started = false;
+        }
+        fn end_segment(&mut self) {
+            self.end_word();
+            if self.pending {
+                self.redirected = true;
+                self.pending = false;
+            }
+            if !self.words.is_empty() || self.redirected {
+                self.segments.push((std::mem::take(&mut self.words), self.redirected));
+            }
+            self.redirected = false;
+        }
+    }
+    let mut s = State { segments: Vec::new(), words: Vec::new(), word: String::new(), started: false, redirected: false, pending: false };
+    let chars: Vec<char> = command.chars().collect();
+    let (mut i, n, mut quote) = (0, chars.len(), None::<char>);
+    while i < n {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' && i + 1 < n {
+                s.word.push(c);
+                s.word.push(chars[i + 1]);
+                i += 1;
+            } else {
+                s.word.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                s.started = true;
+            }
+            '\\' if i + 1 < n => {
+                s.word.push(c);
+                s.word.push(chars[i + 1]);
+                s.started = true;
+                i += 1;
+            }
+            ' ' | '\t' | '\r' => s.end_word(),
+            ';' | '\n' => s.end_segment(),
+            '&' | '|' => {
+                s.end_segment();
+                if i + 1 < n && chars[i + 1] == c {
+                    i += 1;
+                }
+            }
+            '>' => {
+                if s.started && !s.word.is_empty() && s.word.chars().all(|d| d.is_ascii_digit()) {
+                    s.word.clear();
+                    s.started = false;
+                } else {
+                    s.end_word();
+                }
+                if i + 1 < n && chars[i + 1] == '>' {
+                    i += 1;
+                }
+                if i + 1 < n && chars[i + 1] == '&' {
+                    // `>&2`, `2>&1`: a stream, not a file.
+                    i += 2;
+                    while i < n && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                s.pending = true;
+            }
+            _ => {
+                s.word.push(c);
+                s.started = true;
+            }
+        }
+        i += 1;
+    }
+    s.end_segment();
+    s.segments
+}
+
+fn exe_name(word: &str) -> String {
+    let name = word.rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
+    name.strip_suffix(".exe").map_or(name.clone(), str::to_string)
+}
+
+/// `classify_shell_vcs`: (has_vcs_sync, is_pure_vcs_sync) for a shell command. Pure: it only
+/// runs git and harmless commands (cd, echo, grep ...) and writes no file through a redirect.
+pub fn classify_shell_vcs(command: &str) -> (bool, bool) {
+    let (has_sync, benign) = classify_at(command, 0);
+    (has_sync, has_sync && benign)
+}
+
+/// (runs a git sync, runs only git and harmless commands).
+fn classify_at(command: &str, depth: u8) -> (bool, bool) {
+    let (mut has_sync, mut pure) = (false, true);
+    for (mut words, redirected) in shell_segments(command) {
+        if let Some(first) = words.first_mut() {
+            *first = first.trim_start_matches('(').to_string();
+        }
+        if let Some(last) = words.last_mut() {
+            *last = last.trim_end_matches(')').to_string();
+        }
+        words.retain(|w| !w.is_empty());
+        let mut i = 0;
+        while i < words.len() && (ENV_ASSIGN.is_match(&words[i]) || SHELL_WRAPPERS.contains(&exe_name(&words[i]).as_str())) {
+            i += 1;
+        }
+        if i >= words.len() {
+            pure &= !redirected;
+            continue;
+        }
+        let exe = exe_name(&words[i]);
+        if SHELL_HOSTS.contains(&exe.as_str()) && depth < 2 {
+            let flag = (i + 1..words.len()).find(|j| SHELL_HOST_FLAGS.contains(&words[*j].to_lowercase().as_str()));
+            if let Some(flag) = flag.filter(|f| f + 1 < words.len()) {
+                let (inner_sync, inner_pure) = classify_at(&words[flag + 1..].join(" "), depth + 1);
+                has_sync |= inner_sync;
+                pure &= inner_pure && !redirected;
+                continue;
+            }
+        }
+        if exe == "git" {
+            let mut j = i + 1;
+            while j < words.len() && words[j].starts_with('-') {
+                j += if GIT_VALUE_FLAGS.contains(&words[j].as_str()) { 2 } else { 1 };
+            }
+            if j < words.len() && GIT_VCS_SYNC.contains(&words[j].as_str()) {
+                has_sync = true;
+            }
+            pure &= !redirected;
+        } else {
+            pure &= !redirected && SHELL_BENIGN.contains(&exe.as_str());
+        }
+    }
+    (has_sync, pure)
+}
+
 fn decode(data: Vec<u8>) -> Option<Snapshot> {
     if data.len() as u64 > MAX_BYTES || data.contains(&0) {
         return None;
@@ -211,9 +400,20 @@ struct Repository {
 
 impl Repository {
     fn new(root: PathBuf) -> Repository {
-        let head = git(&root, &["rev-parse", "HEAD"]).map(|out| text(&out).trim().to_string()).unwrap_or_default();
-        let previous = dirty(&root).unwrap_or_default().into_iter().map(|name| (name.clone(), read(&root.join(&name)))).collect();
-        Repository { root, head, previous }
+        let mut repo = Repository { root, head: String::new(), previous: HashMap::new() };
+        repo.sync_baseline();
+        repo
+    }
+
+    fn current_head(&self) -> String {
+        git(&self.root, &["rev-parse", "HEAD"]).map(|out| text(&out).trim().to_string()).unwrap_or_default()
+    }
+
+    /// After a pure git sync/discard (`git pull`, `git checkout -- f`): the repo as it is
+    /// now is the baseline. Nothing in it was the agent's edit.
+    fn sync_baseline(&mut self) {
+        self.head = self.current_head();
+        self.previous = dirty(&self.root).unwrap_or_default().into_iter().map(|name| (name.clone(), read(&self.root.join(&name)))).collect();
     }
 
     fn baseline(&self, name: &str) -> Option<Snapshot> {
@@ -235,10 +435,19 @@ impl Repository {
         }
     }
 
-    fn changes(&mut self) -> Result<Edits, String> {
+    /// `absorb_vcs_history`: the call also ran a git sync (`git rebase x && cargo test`): the
+    /// commits it brought in are not edits, only what is dirty now can be.
+    fn changes(&mut self, absorb_vcs_history: bool) -> Result<Edits, String> {
+        let current = self.current_head();
         let mut names = dirty(&self.root)?;
+        if absorb_vcs_history && current != self.head {
+            self.head = current.clone();
+            // Clean now = at the new HEAD (or put back): absorbed. Dirty files keep their
+            // last seen text, or diff against the new HEAD.
+            self.previous.retain(|name, _| names.contains(name));
+        }
         names.extend(self.previous.keys().cloned());
-        if !self.head.is_empty() {
+        if !self.head.is_empty() && self.head != current {
             // A shell tool may edit AND commit; status alone would miss it.
             let moved = git(&self.root, &["diff", "--name-only", "-z", &self.head, "HEAD"])?;
             names.extend(moved.split(|b| *b == 0).filter(|p| !p.is_empty()).map(text));
@@ -254,12 +463,13 @@ impl Repository {
             }
             let (before, after) = (self.baseline(&name), read(&path));
             if let (Some(before), Some(after)) = (&before, &after) {
-                if before.digest != after.digest {
+                if is_meaningful_change(before, after) {
                     edits.push((path, before.clone(), after.clone()));
                 }
             }
             self.previous.insert(name, after);
         }
+        self.head = current; // never diffed from a stale HEAD again
         Ok(edits)
     }
 }
@@ -357,7 +567,7 @@ impl Folder {
                 }
             }
             if let (Some(before), Some(after)) = (before, after) {
-                if before.digest != after.digest {
+                if is_meaningful_change(&before, &after) {
                     edits.push((path, before, after));
                 }
             }
@@ -414,7 +624,11 @@ fn names_of(arguments: &Value, skip_folders: bool) -> Vec<String> {
 }
 
 fn is_shell(arguments: &Value) -> bool {
-    SHELL_KEYS.iter().any(|k| arguments.get(*k).and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty()))
+    !shell_command(arguments).is_empty()
+}
+
+fn shell_command(arguments: &Value) -> &str {
+    SHELL_KEYS.iter().filter_map(|k| arguments.get(*k).and_then(Value::as_str)).find(|v| !v.trim().is_empty()).unwrap_or_default()
 }
 
 /// Per-turn baselines, tool-row metadata and the change journal (`TurnFileChanges`).
@@ -663,11 +877,16 @@ impl TurnFileChanges {
         // them; scan reads too if that attribution ever matters.
         let can_write = shell || NATIVE_EDIT_TOOLS.contains(&label.as_str()) || !self.absolute(&arguments).is_empty();
         let mut edits = Vec::new();
+        let (has_sync, pure_sync) = if shell { classify_shell_vcs(shell_command(&arguments)) } else { (false, false) };
+        if pure_sync {
+            // `git checkout -- f`, `git pull`, `git rebase`: git's own history, not an edit.
+            self.repos.iter_mut().for_each(Repository::sync_baseline);
+        }
         if can_write {
             let mut repos = std::mem::take(&mut self.repos);
             let mut seen = Vec::new();
-            for repo in &mut repos {
-                seen.push((repo.root.clone(), repo.changes()));
+            for repo in repos.iter_mut().filter(|_| !pure_sync) {
+                seen.push((repo.root.clone(), repo.changes(has_sync)));
             }
             self.repos = repos;
             for (root, changes) in seen {
@@ -697,7 +916,7 @@ impl TurnFileChanges {
                 let after = read(&path);
                 if let (Some(before), Some(after)) = (&before, &after) {
                     let parent = path.parent().map_or_else(|| path.clone(), Path::to_path_buf);
-                    if before.digest != after.digest && reaches(&path) && !self.theirs(&parent, &path, after) {
+                    if is_meaningful_change(before, after) && reaches(&path) && !self.theirs(&parent, &path, after) {
                         edits.push(self.record(&parent, &path, before, after, &label)?);
                     }
                 }
@@ -832,5 +1051,130 @@ mod tests {
     #[test]
     fn suffix_is_pythons() {
         assert_eq!((suffix("a.txt"), suffix(".bashrc"), suffix("a."), suffix("dir.d/name")), (".txt".into(), String::new(), String::new(), String::new()));
+    }
+
+    #[test]
+    fn a_line_ending_flip_is_not_a_change_but_a_create_or_delete_always_is() {
+        let of = |t: &str| Snapshot::of(t.into());
+        assert!(!is_meaningful_change(&of("a\r\nb\r\n"), &of("a\nb\n")));
+        assert!(!is_meaningful_change(&of("a\n"), &of("a\n")));
+        assert!(is_meaningful_change(&of("a\n"), &of("b\n")));
+        assert!(is_meaningful_change(&Snapshot::default(), &of("")), "an empty file made");
+        assert!(is_meaningful_change(&of(""), &Snapshot::default()), "an empty file deleted");
+    }
+
+    #[test]
+    fn shell_vcs_classifier_matches_pythons_table() {
+        for (command, expected) in [
+            ("git status", (false, false)),
+            ("git commit -am edit", (false, false)),
+            ("git checkout -- file.txt && git status", (true, true)),
+            ("git -C 'C:/a b' --no-pager pull --rebase", (true, true)),
+            ("cd repo; git.exe rebase origin/main 2>&1", (true, true)),
+            ("git fetch origin && git rebase origin/main > /dev/null", (true, true)),
+            ("git rebase origin/main && cargo test", (true, false)),
+            ("git pull && echo hi > foo.txt", (true, false)),
+            ("git stash > out.txt", (true, false)),
+            ("echo 'git pull'", (false, false)),
+            ("GIT_EDITOR=true env git -c core.x=1 merge main", (true, true)),
+            ("bash -lc 'git checkout -- a.txt && git status'", (true, true)),
+            ("pwsh -Command 'git pull; Set-Content x.txt 1'", (true, false)),
+            ("bash -c 'echo hi' && git pull", (true, true)),
+            ("(cd sub && C:\\Git\\bin\\git.exe --git-dir=.git reset --hard) >nul", (true, true)),
+            ("git pull | tee log.txt", (true, false)),
+            ("git pull \\> x", (true, true)),
+        ] {
+            assert_eq!(classify_shell_vcs(command), expected, "{command}");
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)] // a test's own repo, blocking is fine
+    fn run_git(root: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(root).args(args).output().expect("git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        text(&out.stdout).trim().to_string()
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn temp_repo(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ducky-file-changes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for args in [&["init", "-q"][..], &["config", "user.name", "Test"], &["config", "user.email", "test@example.invalid"], &["config", "core.autocrlf", "false"]] {
+            run_git(&root, args);
+        }
+        std::fs::write(root.join("a.txt"), b"one\r\nkeep\r\n").unwrap();
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "-q", "-m", "initial"]);
+        real_path(&root)
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_crlf_flip_is_no_edit_and_the_next_edit_diffs_from_it() {
+        let root = temp_repo("crlf");
+        let mut repo = Repository::new(root.clone());
+        std::fs::write(root.join("a.txt"), b"one\nkeep\n").unwrap();
+        assert!(repo.changes(false).unwrap().is_empty());
+        std::fs::write(root.join("a.txt"), b"two\nkeep\n").unwrap();
+        let edits = repo.changes(false).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!((edits[0].1.text.as_str(), edits[0].2.text.as_str()), ("one\nkeep\n", "two\nkeep\n"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn git_checkout_discarding_an_edit_resets_the_baseline() {
+        let root = temp_repo("checkout");
+        std::fs::write(root.join("a.txt"), b"dirty\n").unwrap();
+        let mut repo = Repository::new(root.clone());
+        run_git(&root, &["checkout", "--", "a.txt"]);
+        assert_eq!(classify_shell_vcs("git checkout -- a.txt && git status"), (true, true));
+        repo.sync_baseline();
+        assert!(repo.previous.is_empty());
+        assert!(repo.changes(false).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_rebase_over_foreign_commits_is_absorbed_and_a_chained_write_kept() {
+        let root = temp_repo("rebase");
+        let here = run_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        run_git(&root, &["checkout", "-q", "-B", "upstream"]);
+        for n in 0..3 {
+            std::fs::write(root.join(format!("foreign{n}.txt")), format!("theirs {n}\n")).unwrap();
+            run_git(&root, &["add", "."]);
+            run_git(&root, &["commit", "-q", "-m", "foreign"]);
+        }
+        run_git(&root, &["checkout", "-q", &here]);
+        let mut repo = Repository::new(root.clone());
+        run_git(&root, &["rebase", "-q", "upstream"]);
+        std::fs::write(root.join("real.txt"), b"hi\n").unwrap();
+        let (has_sync, pure) = classify_shell_vcs("git rebase upstream && echo hi > real.txt");
+        assert_eq!((has_sync, pure), (true, false));
+        let edits = repo.changes(has_sync && !pure).unwrap();
+        let names: Vec<String> = edits.iter().map(|(p, _, _)| rel(p, &root)).collect();
+        assert_eq!(names, vec!["real.txt"]);
+        assert!(!edits[0].1.exists);
+        assert_eq!(repo.head, run_git(&root, &["rev-parse", "HEAD"]));
+        assert!(repo.changes(false).unwrap().is_empty(), "nothing scanned again");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn an_edit_and_commit_in_one_command_is_still_an_edit_and_head_moves() {
+        let root = temp_repo("commit");
+        let mut repo = Repository::new(root.clone());
+        std::fs::write(root.join("a.txt"), b"committed edit\n").unwrap();
+        run_git(&root, &["commit", "-q", "-am", "edit"]);
+        assert_eq!(classify_shell_vcs("git commit -am edit"), (false, false));
+        let edits = repo.changes(false).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].1.text, "one\r\nkeep\r\n");
+        assert_eq!(repo.head, run_git(&root, &["rev-parse", "HEAD"]));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
