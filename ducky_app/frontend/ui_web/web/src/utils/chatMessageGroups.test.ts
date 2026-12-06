@@ -102,6 +102,34 @@ describe("coalesceActivityRows", () => {
     expect(rows[1]).toMatchObject({ kind: "tool", id: "edit" });
   });
 
+  describe("a command's file edits", () => {
+    const changed = { path: "C:/repo/a.txt", before: "a\n", after: "b\n", linesAdded: 1, linesRemoved: 1, kind: "write" as const };
+    const unchanged = { ...changed, path: "C:/repo/crlf.txt", before: "x\r\n", after: "x\n", linesAdded: 0, linesRemoved: 0 };
+    const run = (id: string, name: string, extra: Partial<NonNullable<ChatMessage["tool"]>>): ChatRow => ({
+      kind: "tool",
+      id,
+      intent: { id, role: "tool", text: "", tool: { name, arguments: {}, status: "success" } },
+      result: { id: `${id}-r`, role: "success", text: "ok", tool: { name, arguments: {}, status: "success", ...extra } },
+    });
+    const kinds = (row: ChatRow) => coalesceActivityRows([tool("1"), row, tool("2")]).map((r) => r.kind);
+
+    it.each(["ducky_terminal_run", "Bash"])("%s whose edits changed nothing stays in the accordion", (name) => {
+      expect(kinds(run("x", name, { fileEdits: [unchanged, { ...unchanged, path: "C:/repo/b.txt" }] }))).toEqual(["activity"]);
+    });
+
+    it("an authoritative empty list wins over a legacy fileEdit", () => {
+      expect(kinds(run("x", "ducky_terminal_run", { fileEdit: changed, fileEdits: [] }))).toEqual(["activity"]);
+    });
+
+    it.each([
+      ["a changed line", { fileEdits: [unchanged, changed] }],
+      ["a new empty file", { fileEdits: [{ ...unchanged, kind: "create" as const }] }],
+      ["a legacy single edit", { fileEdit: changed }],
+    ])("%s stays standalone", (_label, extra) => {
+      expect(kinds(run("x", "ducky_terminal_run", extra))).toEqual(["activity", "tool", "activity"]);
+    });
+  });
+
   it("keeps an interrupted thinking bubble out of the accordion", () => {
     const rows = coalesceActivityRows([
       tool("1"),

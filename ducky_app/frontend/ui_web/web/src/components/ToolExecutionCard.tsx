@@ -37,6 +37,7 @@ import {
 import { formatToolDuration, humanToolLabel, isWebLookupTool, webToolDetail, webToolLabel } from "../utils/agentActivity";
 import { fmtCompactTokens } from "../utils/contextFormat";
 import { unwrapCodingAgentTool } from "../utils/unwrapCodingAgentTool";
+import { effectiveFileEdits } from "../utils/fileEditDiff";
 
 /** Reads one file edit whole for a card whose page came without the edit's texts
  *  (`contentOmitted`). Undefined for rows that aren't saved yet: those carry their texts. */
@@ -84,6 +85,8 @@ function FullResultButton({ convId, rowId, bytes, onLoaded }: {
 
 /** Shell commands that may change files: their row stays above the file cards. */
 const COMMAND_TOOL = /(^|__)(command_execution|bash|shell|powershell|run_terminal_cmd|ducky_terminal_run|sandbox_run)$/i;
+/** A command that changed more files than this shows one folded "N files changed" bar. */
+const BULK_SHELL_EDIT_THRESHOLD = 4;
 
 interface ToolExecutionCardProps {
   intent: ChatMessage;
@@ -225,7 +228,11 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
     resolveChatTab(childConvId, title, allChats);
 
   const hideRawResult = Boolean(chatList);
-  const fileEdits = !isRunning ? (meta.fileEdits ?? (meta.fileEdit ? [meta.fileEdit] : [])) : [];
+  // Edits that changed nothing (0/0, not a new file) get no card.
+  const fileEdits = useMemo(
+    () => (!isRunning ? effectiveFileEdits(result?.tool, intent.tool) : []),
+    [isRunning, result?.tool, intent.tool],
+  );
   // Any tool with fileEdit meta (workspace_write_file, Cursor Edit/Write/StrReplace, …).
   const showInlineDiff = fileEdits.length > 0;
   const hideArgsForFileEdit = showInlineDiff && !meta.fileEdits;
@@ -261,6 +268,8 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
   const collapseScope = useChatCollapseScope();
   const [expanded, setExpanded] = useChatCollapseState(chatCollapseKey(collapseScope, "tool-card"), false);
   const [minimized, setMinimized] = useChatCollapseState(chatCollapseKey(collapseScope, "tool-card-min"), false);
+  const [bulkOpen, setBulkOpen] = useChatCollapseState(chatCollapseKey(collapseScope, "bulk-file-edits"), false);
+  const bulkEdits = COMMAND_TOOL.test(meta.name) && fileEdits.length > BULK_SHELL_EDIT_THRESHOLD;
 
   useEffect(() => {
     if (target?.toolId !== toolId) return;
@@ -336,17 +345,48 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
   const exitCode = toolExitCode(meta);
   const exitLabel = exitCode === undefined ? "" : ` \u00b7 exit ${exitCode}`;
 
+  const editCards = fileEdits.map((edit) => (
+    <ToolFileEditDiff
+      key={edit.path}
+      edit={edit}
+      onOpenFile={onOpenFile}
+      loadFull={edit.contentOmitted ? fullEditLoader(convId, result?.id, edit.path) : undefined}
+    />
+  ));
+
   return (
     <div data-tool-activity-id={toolId} className={`tool-execution-card-wrap${embedded ? " tool-execution-card-wrap--embedded" : ""}`}>
-      {/* Diff always mounts above the tool bar — never buried behind expand/accordion. */}
-      {fileEdits.map((edit) => (
-        <ToolFileEditDiff
-          key={edit.path}
-          edit={edit}
-          onOpenFile={onOpenFile}
-          loadFull={edit.contentOmitted ? fullEditLoader(convId, result?.id, edit.path) : undefined}
-        />
-      ))}
+      {/* Diff always mounts above the tool bar — never buried behind expand/accordion.
+          A command that changed many files (a rebase, a codegen) shows one folded bar. */}
+      {bulkEdits ? (
+        <div className="tool-bulk-file-edits">
+          <button
+            type="button"
+            className="tool-bulk-file-edits-toggle"
+            aria-expanded={bulkOpen}
+            onClick={() => setBulkOpen((v) => !v)}
+          >
+            <span className="tool-file-edit-diff-header-icon">
+              <Icons.File />
+            </span>
+            <span className="tool-bulk-file-edits-label">{fileEdits.length} files changed</span>
+            <span className="tool-file-edit-diff-stats">
+              <span className="tool-file-edit-diff-stat tool-file-edit-diff-stat--add">
+                +{fileEdits.reduce((sum, e) => sum + e.linesAdded, 0)}
+              </span>
+              <span className="tool-file-edit-diff-stat tool-file-edit-diff-stat--remove">
+                -{fileEdits.reduce((sum, e) => sum + e.linesRemoved, 0)}
+              </span>
+            </span>
+            <span className={`tool-file-edit-diff-chevron${bulkOpen ? " tool-file-edit-diff-chevron--expanded" : ""}`}>
+              <Icons.ChevronDown />
+            </span>
+          </button>
+          {bulkOpen ? <div className="tool-bulk-file-edits-list">{editCards}</div> : null}
+        </div>
+      ) : (
+        editCards
+      )}
       {hideShellForFileEdit ? null : (
       <div
         className={[

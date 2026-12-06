@@ -1,3 +1,20 @@
+import type { FileEditData, ToolCallData } from "../types/panel";
+
+/** An edit that changed something: lines in or out, or a new file. A 0/0 rewrite (CRLF churn,
+ *  a checkout putting a file back) is no change and gets no card. */
+export function isEffectiveFileEdit(edit: FileEditData | null | undefined): edit is FileEditData {
+  return Boolean(edit && (edit.linesAdded > 0 || edit.linesRemoved > 0 || edit.kind === "create"));
+}
+
+/** A tool's real edits: its `fileEdits` list when it has one (an empty list wins over a
+ *  legacy `fileEdit`), else its single `fileEdit`; no-change edits left out. */
+export function effectiveFileEdits(doneTool?: ToolCallData | null, startTool?: ToolCallData | null): FileEditData[] {
+  const list = doneTool?.fileEdits ?? startTool?.fileEdits;
+  if (list) return list.filter(isEffectiveFileEdit);
+  const single = doneTool?.fileEdit ?? startTool?.fileEdit;
+  return isEffectiveFileEdit(single) ? [single] : [];
+}
+
 export type FileDiffLine =
   | { kind: "context"; line: number; text: string }
   | { kind: "add"; line: number; text: string }

@@ -1,5 +1,6 @@
 import { isStandaloneToolCard } from "../components/tool-cards/toolCategories";
 import type { ChatMessage } from "../types/panel";
+import { effectiveFileEdits } from "./fileEditDiff";
 import { unwrapCodingAgentTool } from "./unwrapCodingAgentTool";
 
 export type ActivityItem =
@@ -54,10 +55,10 @@ function toolFromRow(row: Extract<ChatRow, { kind: "tool" }>): { name: string; a
   );
 }
 
-/** File-edit diffs must never fold into the "N tools" accordion. */
+/** File-edit diffs must never fold into the "N tools" accordion; edits that changed
+ *  nothing (0/0, not a new file) are no diff and fold like any tool. */
 function toolHasFileEdit(row: Extract<ChatRow, { kind: "tool" }>): boolean {
-  return Boolean(row.intent.tool?.fileEdit || row.result?.tool?.fileEdit
-    || row.intent.tool?.fileEdits?.length || row.result?.tool?.fileEdits?.length);
+  return effectiveFileEdits(row.result?.tool, row.intent.tool).length > 0;
 }
 
 /** Tools + thinking coalesce into the accordion; writes/diffs/ask stay standalone. */
