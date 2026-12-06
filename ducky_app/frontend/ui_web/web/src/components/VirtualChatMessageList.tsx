@@ -63,6 +63,8 @@ interface VirtualChatMessageListProps {
   showActivityPanel: boolean;
   activityHeaderOnly: boolean;
   activityStatusText?: string;
+  /** Persistent phase/focus title for the active turn (survives tool calls). */
+  activityFocusText?: string;
   /** Show frozen "Took Xm" footer after the turn finishes. */
   showIdleTurnTimer?: boolean;
   isWaitingOnLinked: boolean;
@@ -202,6 +204,7 @@ interface ChatRowEnv {
   linkedAgents: LinkedAgent[];
   chatPlan: ChatPlan | null;
   chatPlanProgress: PlanProgress | null;
+  activityFocusText: string;
   onOpenPlan?: () => void;
   onStopTrackingPlan?: () => void | Promise<void>;
 }
@@ -299,6 +302,7 @@ const ChatRowView = memo(function ChatRowView({
         author={row.author}
         convId={env.convId}
         captureAskKeys={env.captureAskKeys}
+        focusText={env.activityFocusText}
         onOpenChat={env.onOpenChat}
         onStopLinked={env.onStopLinked}
         onOpenFile={env.onOpenFile}
@@ -314,6 +318,8 @@ const ChatRowView = memo(function ChatRowView({
         text={row.text}
         isStreaming={row.isStreaming}
         thinking={row.thinking}
+        thinkingDurationMs={row.thinkingDurationMs}
+        thinkingStartedAt={row.thinkingStartedAt}
         incomplete={row.incomplete}
         error={row.error}
         author={row.author}
@@ -487,6 +493,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
       showActivityPanel,
       activityHeaderOnly,
       activityStatusText = "",
+      activityFocusText = "",
       showIdleTurnTimer = false,
       isWaitingOnLinked,
       waitingLinked,
@@ -969,6 +976,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
         linkedAgents,
         chatPlan,
         chatPlanProgress,
+        activityFocusText,
         onOpenPlan,
         onStopTrackingPlan,
       }),
@@ -991,6 +999,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
         linkedAgents,
         chatPlan,
         chatPlanProgress,
+        activityFocusText,
         onOpenPlan,
         onStopTrackingPlan,
       ],
@@ -1077,7 +1086,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
                     waitingTitle={waitingLinked.length === 1 ? waitingLinked[0].title : undefined}
                     waitingCount={waitingLinked.length}
                     autoExpand={!showIdleTurnTimer}
-                    statusText={activityStatusText}
+                    statusText={activityStatusText || activityFocusText}
                     chatId={convId}
                     showIdleTimer={showIdleTurnTimer}
                   />

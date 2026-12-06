@@ -38,6 +38,11 @@ pub enum Save {
 #[derive(Default, Clone)]
 pub struct Blocks(pub Vec<Value>);
 
+fn thinking_duration_ms(ev: &Value) -> i64 {
+    let d = int(&ev["duration_ms"]);
+    if d > 0 { d } else { int(&ev["durationMs"]) }
+}
+
 impl Blocks {
     /// `_ingest`: one live event into the blocks.
     pub fn ingest(&mut self, ev: &Value, run_id: &str) -> Save {
@@ -45,11 +50,36 @@ impl Blocks {
         let text = ev["text"].as_str().unwrap_or_default();
         let blocks = &mut self.0;
         match kind {
-            "thinking" | "text_delta" | "text" if !text.is_empty() => {
-                let kind = if kind == "thinking" { "thinking" } else { "text" };
-                match blocks.last_mut().filter(|b| b["type"] == kind) {
+            "thinking" => {
+                let duration = thinking_duration_ms(ev);
+                if !text.is_empty() {
+                    match blocks.last_mut().filter(|b| b["type"] == "thinking") {
+                        Some(last) => {
+                            last["text"] = json!(s(&last["text"]) + text);
+                            if duration > 0 {
+                                last["duration_ms"] = json!(duration);
+                            }
+                        }
+                        None => {
+                            let mut block = json!({"type": "thinking", "text": text});
+                            if duration > 0 {
+                                block["duration_ms"] = json!(duration);
+                            }
+                            blocks.push(block);
+                        }
+                    }
+                } else if duration > 0 {
+                    if let Some(last) = blocks.last_mut().filter(|b| b["type"] == "thinking") {
+                        last["duration_ms"] = json!(duration);
+                    }
+                }
+                // ponytail: tokens stay in memory; a save while the model writes stalls it.
+                Save::No
+            }
+            "text_delta" | "text" if !text.is_empty() => {
+                match blocks.last_mut().filter(|b| b["type"] == "text") {
                     Some(last) => last["text"] = json!(s(&last["text"]) + text),
-                    None => blocks.push(json!({"type": kind, "text": text})),
+                    None => blocks.push(json!({"type": "text", "text": text})),
                 }
                 // ponytail: tokens stay in memory; a save while the model writes stalls it.
                 Save::No

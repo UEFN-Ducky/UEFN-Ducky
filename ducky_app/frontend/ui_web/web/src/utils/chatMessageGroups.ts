@@ -8,6 +8,8 @@ export type ActivityItem =
       kind: "thinking";
       id: string;
       text: string;
+      durationMs?: number;
+      startedAt?: number;
       isStreaming?: boolean;
       incomplete?: boolean;
       author?: ChatMessage["author"];
@@ -24,6 +26,8 @@ export type ChatRow =
       tours?: ChatMessage["tours"];
       isStreaming?: boolean;
       thinking?: string;
+      thinkingDurationMs?: number;
+      thinkingStartedAt?: number;
       incomplete?: boolean;
       error?: string;
       run_id?: string;
@@ -89,6 +93,8 @@ function toActivityItem(row: ChatRow): ActivityItem | null {
       kind: "thinking",
       id: row.id,
       text: row.thinking!,
+      durationMs: row.thinkingDurationMs,
+      startedAt: row.thinkingStartedAt,
       isStreaming: row.isStreaming,
       incomplete: row.incomplete,
       author: row.author,
@@ -111,6 +117,8 @@ function flushActivityBuffer(buffer: ActivityItem[]): ChatRow | null {
       role: "assistant",
       text: "",
       thinking: th.text,
+      thinkingDurationMs: th.durationMs,
+      thinkingStartedAt: th.startedAt,
       isStreaming: th.isStreaming,
       incomplete: th.incomplete,
       author,
@@ -241,6 +249,7 @@ export function groupChatMessages(messages: ChatMessage[]): ChatRow[] {
         attachments: msg.attachments,
         ...(msg.tours?.length ? { tours: msg.tours } : {}),
         thinking: msg.thinking,
+        ...(msg.thinkingDurationMs ? { thinkingDurationMs: msg.thinkingDurationMs } : {}),
         incomplete: msg.incomplete || msg.checkpoint,
         run_id: msg.run_id,
         live_run: msg.live_run,
@@ -257,6 +266,8 @@ export function appendStreamRow(
   streamBuffer: string,
   isStreaming = false,
   streamThinking = "",
+  streamThinkingStartedAt?: number | null,
+  streamThinkingDurationMs?: number | null,
 ): ChatRow[] {
   // Show the live bubble when there's answer text OR reasoning still streaming,
   // so the "Thinking…" section appears even before any visible answer arrives.
@@ -270,6 +281,8 @@ export function appendStreamRow(
       text: streamBuffer,
       isStreaming: isStreaming || undefined,
       thinking: streamThinking || undefined,
+      thinkingStartedAt: streamThinkingStartedAt ?? undefined,
+      thinkingDurationMs: streamThinkingDurationMs ?? undefined,
     },
   ];
 }

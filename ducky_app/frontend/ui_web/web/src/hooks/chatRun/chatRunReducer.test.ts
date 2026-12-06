@@ -643,6 +643,56 @@ describe("chatRunReducer — status / thinking footer", () => {
     const withThink = chatRunReducer(s, ev({ type: "thinking", text: "hmm" }));
     expect(withThink.statusAuthor).toBeNull();
   });
+
+  it("tracks thinking duration across streaming and preserves focusText across tools", () => {
+    const start = chatRunReducer(initialRunState, { type: "send", text: "inspect" });
+    const withFocus = chatRunReducer(
+      start,
+      ev({ type: "status", text: "Inspecting Verse project checker", focus: true }),
+    );
+    expect(withFocus.focusText).toBe("Inspecting Verse project checker");
+
+    const withThink = chatRunReducer(
+      withFocus,
+      ev({ type: "thinking", text: "checking `Header.tsx`", duration_ms: 6200 }),
+    );
+    expect(withThink.thinkingStartedAt).not.toBeNull();
+    expect(withThink.thinkingDurationMs).toBe(6200);
+    expect(withThink.focusText).toBe("Inspecting Verse project checker");
+
+    const afterTool = chatRunReducer(
+      withThink,
+      ev({ type: "tool", text: "Read", tool: { name: "workspace_read_file", arguments: { path: "Header.tsx" } } }),
+    );
+    expect(afterTool.messages[1].thinkingDurationMs).toBe(6200);
+    expect(afterTool.thinkingStartedAt).toBeNull();
+    expect(afterTool.thinkingDurationMs).toBeNull();
+    // Persistent phase/focus survives tool calls!
+    expect(afterTool.focusText).toBe("Inspecting Verse project checker");
+
+    // update_steps tool call updates focusText to the active in_progress step
+    const afterSteps = chatRunReducer(
+      afterTool,
+      ev({
+        type: "tool",
+        text: "update_steps",
+        tool: {
+          name: "update_steps",
+          arguments: {
+            steps: [
+              { title: "Done step", status: "done" },
+              { title: "Wiring header dropdown", status: "in_progress" },
+            ],
+          },
+        },
+      }),
+    );
+    expect(afterSteps.focusText).toBe("Wiring header dropdown");
+
+    // Turn end clears focusText
+    const ended = chatRunReducer(afterSteps, ev({ type: "agent_stopped", reason: "done" }));
+    expect(ended.focusText).toBe("");
+  });
 });
 
 describe("chatRunReducer — Send now into a running turn", () => {

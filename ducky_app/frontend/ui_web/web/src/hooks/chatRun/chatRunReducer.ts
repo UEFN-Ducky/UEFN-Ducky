@@ -53,10 +53,16 @@ export interface RunState {
   stream: string;
   /** Live reasoning text streaming in for the current turn. */
   thinking: string;
+  /** Wall-clock ms when the current live thinking segment started. */
+  thinkingStartedAt: number | null;
+  /** Frozen or gateway-provided duration (ms) of the current live thinking segment. */
+  thinkingDurationMs: number | null;
   /** Last backend status line (e.g. "Starting Cursor…") for the activity footer. */
   statusText: string;
   /** Group feed: which member last wrote statusText. */
   statusAuthor: MessageAuthorDto | null;
+  /** Persistent phase/focus title for the live turn (survives tool calls until replaced or turn ends). */
+  focusText: string;
   atBottom: boolean;
   hasNewBelow: boolean;
   /** Bumped whenever a transition wants the wrapping hook to reload from backend. */
@@ -96,8 +102,11 @@ export const initialRunState: RunState = {
   messages: [],
   stream: "",
   thinking: "",
+  thinkingStartedAt: null,
+  thinkingDurationMs: null,
   statusText: "",
   statusAuthor: null,
+  focusText: "",
   atBottom: true,
   hasNewBelow: false,
   reloadToken: 0,
@@ -234,6 +243,55 @@ function markNewBelow(state: RunState): boolean {
   return state.atBottom ? state.hasNewBelow : true;
 }
 
+function eventThinkingDurationMs(event: AgentEvent): number | null {
+  const raw = event.duration_ms ?? event.durationMs;
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+}
+
+function resolveThinkingDurationMs(state: RunState): number | undefined {
+  if (state.thinkingDurationMs !== null && state.thinkingDurationMs > 0) {
+    return Math.round(state.thinkingDurationMs);
+  }
+  if (state.thinkingStartedAt !== null) {
+    const elapsed = Math.max(0, Date.now() - state.thinkingStartedAt);
+    return elapsed > 0 ? elapsed : undefined;
+  }
+  return undefined;
+}
+
+const TRANSIENT_STATUS_RX = /^(starting\b|resumed\b|working\b|thinking\b|stopping\b|writing\b.*\bkb\b)/i;
+
+function isPersistentFocusStatus(event: AgentEvent, text: string): boolean {
+  if (event.heartbeat) return false;
+  if (event.focus || event.phase) return true;
+  if (TRANSIENT_STATUS_RX.test(text)) return false;
+  return text.length >= 4;
+}
+
+function focusFromToolCall(tool: AgentEvent["tool"]): string {
+  if (!tool) return "";
+  const bare = (tool.name || "").replace(/^mcp__[^_]+__/i, "").toLowerCase();
+  const args = tool.arguments && typeof tool.arguments === "object" && !Array.isArray(tool.arguments)
+    ? (tool.arguments as Record<string, unknown>)
+    : null;
+  if (!args) return "";
+  if (bare === "update_focus") {
+    for (const k of ["title", "focus", "text", "summary"]) {
+      const v = args[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+  }
+  if (bare === "update_steps" && Array.isArray(args.steps)) {
+    const active = args.steps.find(
+      (s) => s && typeof s === "object" && (s as Record<string, unknown>).status === "in_progress",
+    ) as Record<string, unknown> | undefined;
+    if (active && typeof active.title === "string" && active.title.trim()) {
+      return active.title.trim();
+    }
+  }
+  return "";
+}
+
 /** Fold live stream/thinking into a committed bubble so Stop keeps what was on screen. */
 function flushPartialToMessages(
   state: RunState,
@@ -243,11 +301,13 @@ function flushPartialToMessages(
     return { messages: state.messages, idSeq: state.idSeq };
   }
   const seq = state.idSeq;
+  const thinkingDurationMs = state.thinking.trim() ? resolveThinkingDurationMs(state) : undefined;
   const row: ChatMessage = {
     id: optId(seq),
     role: "assistant",
     text: state.stream,
     thinking: state.thinking || undefined,
+    ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
     incomplete: true,
     error: opts?.error,
   };
@@ -329,7 +389,10 @@ function startTurn(state: RunState, messages: ChatMessage[]): RunState {
     stopped: false,
     stream: "",
     thinking: "",
+    thinkingStartedAt: null,
+    thinkingDurationMs: null,
     statusText: "",
+    focusText: "",
   });
 }
 
@@ -345,21 +408,32 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
     case "context_changed":
       return reset(state, { reloadToken: state.reloadToken + 1 });
 
-    case "text_delta":
+    case "text_delta": {
+      const freezeDuration =
+        state.thinking.trim() && state.thinkingDurationMs === null && state.thinkingStartedAt !== null
+          ? Math.max(1, Date.now() - state.thinkingStartedAt)
+          : state.thinkingDurationMs;
       return reset(state, {
         status: "running",
         stream: state.stream + (event.text ?? ""),
+        thinkingDurationMs: freezeDuration,
         statusText: "",
         hasNewBelow: markNewBelow(state),
       });
+    }
 
-    case "thinking":
+    case "thinking": {
+      const explicitMs = eventThinkingDurationMs(event);
+      const startedAt = state.thinkingStartedAt ?? Date.now();
       return reset(state, {
         status: "running",
         thinking: state.thinking + (event.text ?? ""),
+        thinkingStartedAt: startedAt,
+        thinkingDurationMs: explicitMs ?? state.thinkingDurationMs,
         statusText: "",
         hasNewBelow: markNewBelow(state),
       });
+    }
 
     case "status": {
       const text = (event.text ?? "").trim();
@@ -368,6 +442,7 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
         status: state.status === "idle" ? "running" : state.status,
         statusText: text,
         statusAuthor: event.author ?? null,
+        ...(isPersistentFocusStatus(event, text) ? { focusText: text } : {}),
       });
     }
 
@@ -378,18 +453,30 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
       let seq = state.idSeq;
       const author = event.author ? { author: event.author } : {};
       if (state.thinking.trim()) {
-        flushed.push({ id: optId(seq++), role: "assistant", text: "", thinking: state.thinking, ...author });
+        const thinkingDurationMs = resolveThinkingDurationMs(state);
+        flushed.push({
+          id: optId(seq++),
+          role: "assistant",
+          text: "",
+          thinking: state.thinking,
+          ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+          ...author,
+        });
       }
       if (state.stream.trim()) {
         flushed.push({ id: optId(seq++), role: "assistant", text: state.stream, ...author });
       }
+      const toolFocus = focusFromToolCall(event.tool);
       const toolRow: ChatMessage = { id: optId(seq++), role: "tool", text: event.text ?? "", tool: event.tool ? { ...event.tool, startedAt: event.tool.startedAt ?? Date.now() } : undefined, ...author };
       return reset(state, {
         status: "running",
         messages: [...state.messages, ...flushed, toolRow],
         stream: "",
         thinking: "",
+        thinkingStartedAt: null,
+        thinkingDurationMs: null,
         statusText: "",
+        ...(toolFocus ? { focusText: toolFocus } : {}),
         idSeq: seq,
         hasNewBelow: markNewBelow(state),
       });
@@ -402,13 +489,24 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
       if (!text) return state;
       const rows: ChatMessage[] = [];
       let seq = state.idSeq;
-      if (state.thinking.trim()) rows.push({ id: optId(seq++), role: "assistant", text: "", thinking: state.thinking });
+      if (state.thinking.trim()) {
+        const thinkingDurationMs = resolveThinkingDurationMs(state);
+        rows.push({
+          id: optId(seq++),
+          role: "assistant",
+          text: "",
+          thinking: state.thinking,
+          ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+        });
+      }
       if (state.stream.trim()) rows.push({ id: optId(seq++), role: "assistant", text: state.stream });
       rows.push({ id: optId(seq++), role: "user", text, steered: true });
       return reset(state, {
         messages: [...state.messages, ...rows],
         stream: "",
         thinking: "",
+        thinkingStartedAt: null,
+        thinkingDurationMs: null,
         idSeq: seq,
         hasNewBelow: markNewBelow(state),
       });
@@ -472,21 +570,33 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
       // text_delta (or after a missed delta) — prefer stream, fall back to event.text.
       const answer = state.stream.trim() || (event.text ?? "").trim();
       if (!answer && !state.thinking.trim()) {
-        return reset(state, { stream: "", thinking: "", statusText: "" });
+        return reset(state, {
+          stream: "",
+          thinking: "",
+          thinkingStartedAt: null,
+          thinkingDurationMs: null,
+          statusText: "",
+          focusText: "",
+        });
       }
       const seq = state.idSeq;
+      const thinkingDurationMs = state.thinking.trim() ? resolveThinkingDurationMs(state) : undefined;
       const row: ChatMessage = {
         id: optId(seq),
         role: "assistant",
         text: answer || state.stream,
         thinking: state.thinking || undefined,
+        ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
         ...(event.author ? { author: event.author } : {}),
       };
       return reset(state, {
         messages: [...state.messages, row],
         stream: "",
         thinking: "",
+        thinkingStartedAt: null,
+        thinkingDurationMs: null,
         statusText: "",
+        focusText: "",
         idSeq: seq + 1,
         hasNewBelow: markNewBelow(state),
       });
@@ -500,7 +610,10 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
         runId: null,
         stream: "",
         thinking: "",
+        thinkingStartedAt: null,
+        thinkingDurationMs: null,
         statusText: "",
+        focusText: "",
         ...(flushed ? { messages: flushed.messages, idSeq: flushed.idSeq } : {}),
       });
       if (reason === "cancelled") {
@@ -528,7 +641,10 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
           messages: flushed.messages,
           stream: "",
           thinking: "",
+          thinkingStartedAt: null,
+          thinkingDurationMs: null,
           statusText: "",
+          focusText: "",
           idSeq: flushed.idSeq,
         });
       }
@@ -536,11 +652,13 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
       // reserved for tool results and was invisible as a standalone chat row.
       const errText = event.text ?? "Error";
       const seq = state.idSeq;
+      const thinkingDurationMs = state.thinking.trim() ? resolveThinkingDurationMs(state) : undefined;
       const row: ChatMessage = {
         id: optId(seq),
         role: "assistant",
         text: state.stream,
         thinking: state.thinking || undefined,
+        ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
         incomplete: true,
         error: errText,
       };
@@ -550,7 +668,10 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
         messages: [...state.messages, row],
         stream: "",
         thinking: "",
+        thinkingStartedAt: null,
+        thinkingDurationMs: null,
         statusText: "",
+        focusText: "",
         idSeq: seq + 1,
         hasNewBelow: markNewBelow(state),
       });
@@ -627,7 +748,10 @@ export function chatRunReducer(state: RunState, action: RunAction): RunState {
         messages: flushed.messages,
         stream: "",
         thinking: "",
+        thinkingStartedAt: null,
+        thinkingDurationMs: null,
         statusText: "",
+        focusText: "",
         idSeq: flushed.idSeq,
       });
     }
@@ -636,7 +760,14 @@ export function chatRunReducer(state: RunState, action: RunAction): RunState {
       return reset(state, { stopped: true, runId: null });
 
     case "clearStream":
-      return reset(state, { stream: "", thinking: "", statusText: "" });
+      return reset(state, {
+        stream: "",
+        thinking: "",
+        thinkingStartedAt: null,
+        thinkingDurationMs: null,
+        statusText: "",
+        focusText: "",
+      });
 
     case "agentEvent":
       return applyAgentEvent(state, action.event);
@@ -647,7 +778,17 @@ export function chatRunReducer(state: RunState, action: RunAction): RunState {
       const settled = Boolean(state.settling) && state.status === "idle" && !state.stopped;
       return (isInFlight(state) && !settled) || state.stopped
         ? reset(state, { messages: mergeCommitted(state.messages, action.rows) })
-        : reset(state, { messages: action.rows, stream: "", thinking: "", statusText: "", hasNewBelow: false, settling: false });
+        : reset(state, {
+            messages: action.rows,
+            stream: "",
+            thinking: "",
+            thinkingStartedAt: null,
+            thinkingDurationMs: null,
+            statusText: "",
+            focusText: "",
+            hasNewBelow: false,
+            settling: false,
+          });
     }
 
     case "older": {
@@ -676,7 +817,10 @@ export function chatRunReducer(state: RunState, action: RunAction): RunState {
         runId: null,
         stream: "",
         thinking: "",
+        thinkingStartedAt: null,
+        thinkingDurationMs: null,
         statusText: "",
+        focusText: "",
         reloadToken: state.reloadToken + 1,
       });
     }

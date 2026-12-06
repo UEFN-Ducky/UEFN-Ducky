@@ -7,6 +7,20 @@ from pathlib import Path
 from typing import Any
 
 
+def _positive_ms(mapping: dict[str, Any], *keys: str) -> int:
+    for key in keys:
+        raw = mapping.get(key)
+        if raw is None:
+            continue
+        try:
+            ms = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if ms > 0:
+            return ms
+    return 0
+
+
 def _tool_result_text(result: dict[str, Any] | None) -> str:
     if not result:
         return ""
@@ -96,7 +110,11 @@ def _messages_to_ui(
                     # Per-step reasoning, shown inline between tools (Cursor-style).
                     seg = str(block.get("text") or "")
                     if seg.strip():
-                        out.append({"id": i, "role": "assistant", "text": "", "thinking": seg})
+                        row_th: dict[str, Any] = {"id": i, "role": "assistant", "text": "", "thinking": seg}
+                        ms = _positive_ms(block, "duration_ms", "durationMs")
+                        if ms > 0:
+                            row_th["thinkingDurationMs"] = ms
+                        out.append(row_th)
                         i += 1
                     continue
                 if btype == "text":
@@ -193,6 +211,9 @@ def _messages_to_ui(
                     row_asst["attachments"] = hydrate_attachment_dicts(pictures, conv.id, conv_dir, root, display=display_attachments)
                 if isinstance(thinking, str) and thinking.strip():
                     row_asst["thinking"] = thinking
+                    ms = _positive_ms(m, "thinking_duration_ms", "thinkingDurationMs")
+                    if ms > 0:
+                        row_asst["thinkingDurationMs"] = ms
                 if author:
                     row_asst["author"] = {
                         "name": str(author.get("name") or "").strip(),

@@ -321,7 +321,10 @@ function ChatPaneView({
     loadError,
     streamBuffer,
     streamThinking,
+    streamThinkingStartedAt,
+    streamThinkingDurationMs,
     streamStatus,
+    streamFocus,
     agentRunning,
     activeRunId,
     hasNewBelow,
@@ -385,6 +388,8 @@ function ChatPaneView({
     activeRunId,
     streamBuffer,
     streamThinking,
+    streamThinkingStartedAt,
+    streamThinkingDurationMs,
   });
   // Keep the footer clock after the turn ends so we can see how long it took.
   const showIdleTurnTimer = !agentRunning && turnTimer.hasTimer && !turnTimer.running;
@@ -1152,6 +1157,7 @@ function ChatPaneView({
               showActivityPanel: showFooterActivity,
               activityHeaderOnly: hasInlineTurnContent,
               activityStatusText: agentRunning ? streamStatus : "",
+              activityFocusText: agentRunning ? streamFocus : "",
               showIdleTurnTimer,
               isWaitingOnLinked,
               waitingLinked,

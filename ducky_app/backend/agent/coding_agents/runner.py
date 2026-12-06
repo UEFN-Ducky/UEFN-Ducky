@@ -560,14 +560,37 @@ class _TurnCheckpoint:
             project_root=self.project_root,
         )
 
+    @staticmethod
+    def _thinking_duration_ms(ev: dict[str, Any]) -> int:
+        for key in ("duration_ms", "durationMs"):
+            raw = ev.get(key)
+            if raw is None:
+                continue
+            try:
+                ms = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if ms > 0:
+                return ms
+        return 0
+
     def _ingest(self, ev: dict[str, Any]) -> None:
         t = ev.get("type")
         text = ev.get("text") if isinstance(ev.get("text"), str) else ""
-        if t == "thinking" and text:
-            if self.blocks and self.blocks[-1].get("type") == "thinking":
-                self.blocks[-1]["text"] = (self.blocks[-1].get("text") or "") + text
-            else:
-                self.blocks.append({"type": "thinking", "text": text})
+        if t == "thinking":
+            duration = self._thinking_duration_ms(ev)
+            if text:
+                if self.blocks and self.blocks[-1].get("type") == "thinking":
+                    self.blocks[-1]["text"] = (self.blocks[-1].get("text") or "") + text
+                    if duration > 0:
+                        self.blocks[-1]["duration_ms"] = duration
+                else:
+                    block: dict[str, Any] = {"type": "thinking", "text": text}
+                    if duration > 0:
+                        block["duration_ms"] = duration
+                    self.blocks.append(block)
+            elif duration > 0 and self.blocks and self.blocks[-1].get("type") == "thinking":
+                self.blocks[-1]["duration_ms"] = duration
             # ponytail: keep tokens in RAM. Disk flush during generate stalls Ollama/MCP.
         elif t == "user_steered" and text:
             # The person's message, handed over with the last tool's result (steer.py).

@@ -1013,6 +1013,8 @@ export interface ChatMessage {
   tool?: ToolCallData;
   attachments?: MessageAttachmentDto[];
   thinking?: string;
+  /** Duration of the thinking step in milliseconds (live or persisted). */
+  thinkingDurationMs?: number;
   /** True when the turn crashed/stalled mid-stream and this is the kept partial. */
   incomplete?: boolean;
   /** Error text for an interrupted message (shown as a footer on the bubble). */
@@ -2176,6 +2178,11 @@ export interface AgentEvent {
   expected_ms?: number;
   /** status: the once-a-second line of a chat not on screen (not proof the turn still runs). */
   heartbeat?: boolean;
+  /** thinking: optional duration in milliseconds emitted by a gateway or persisted block. */
+  duration_ms?: number;
+  durationMs?: number;
+  /** status: true when this text names the current task phase/focus (persists across tools). */
+  focus?: boolean;
   /** status from a router gateway (Ducky Auto): "gateway:model" that runs this step. */
   routed_model?: string;
   /** status heartbeat: seconds the turn (or its running tool) has run. */

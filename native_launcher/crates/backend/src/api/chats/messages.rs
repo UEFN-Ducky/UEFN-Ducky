@@ -148,7 +148,17 @@ fn convert(index: i64, message: &Value, live: Option<&Live>) -> Vec<Value> {
             }
             _ if said.trim().is_empty() => continue,
             // Per-step reasoning, shown between the tools.
-            Some("thinking") => json!({"id": id, "role": "assistant", "text": "", "thinking": said}),
+            Some("thinking") => {
+                let mut row = json!({"id": id, "role": "assistant", "text": "", "thinking": said});
+                let ms = {
+                    let d = int(&block["duration_ms"]);
+                    if d > 0 { d } else { int(&block["durationMs"]) }
+                };
+                if ms > 0 {
+                    row["thinkingDurationMs"] = json!(ms);
+                }
+                row
+            }
             // What the model said between tool calls, kept in order.
             Some("text") => json!({"id": id, "role": "assistant", "text": said}),
             // A message the person sent into this turn, where it landed.
@@ -173,6 +183,13 @@ fn convert(index: i64, message: &Value, live: Option<&Live>) -> Vec<Value> {
         }
         if let Some(thinking) = thinking {
             row["thinking"] = json!(thinking);
+            let ms = {
+                let d = int(&message["thinking_duration_ms"]);
+                if d > 0 { d } else { int(&message["thinkingDurationMs"]) }
+            };
+            if ms > 0 {
+                row["thinkingDurationMs"] = json!(ms);
+            }
         }
         // Walkthroughs this message offers as buttons.
         let tours: Vec<String> = message["tours"].as_array().into_iter().flatten().map(pystr).filter(|tour| !tour.trim().is_empty()).collect();
@@ -407,5 +424,24 @@ mod tests {
         // No run id: only the chat's last message is the running turn.
         assert_eq!(convert(3, &checkpoint(json!(null), ""), Some(&live)).len(), 4);
         assert_eq!(convert(2, &checkpoint(json!(""), ""), Some(&live)).len(), 5);
+    }
+
+    #[test]
+    fn thinking_blocks_preserve_optional_duration_ms() {
+        let turn = json!({
+            "role": "assistant",
+            "content": "Final",
+            "thinking": "top",
+            "thinking_duration_ms": 4200,
+            "blocks": [
+                {"type": "thinking", "text": "step 1", "duration_ms": 6400},
+                {"type": "thinking", "text": "step 2"}
+            ]
+        });
+        let rows = convert(0, &turn, None);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["thinkingDurationMs"], json!(6400));
+        assert!(rows[1].get("thinkingDurationMs").is_none());
+        assert_eq!(rows[2]["thinkingDurationMs"], json!(4200));
     }
 }

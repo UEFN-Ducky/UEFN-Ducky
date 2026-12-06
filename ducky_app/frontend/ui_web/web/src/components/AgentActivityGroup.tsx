@@ -2,16 +2,20 @@ import { toolActivityId, useToolActivityTarget } from "../navigation/toolActivit
 import { memo, useMemo, useEffect } from "react";
 import { Icons } from "../icons/Icons";
 import {
+  ChatCollapseScopeProvider,
   chatCollapseKey,
   useChatCollapseScope,
   useChatCollapseState,
 } from "../hooks/useChatCollapseState";
 import { ToolExecutionCard } from "./ToolExecutionCard";
+import { ThinkingBlock } from "./ThinkingBlock";
+import { formatThoughtSeconds, ThoughtText } from "./ThoughtText";
 import { ToolViewStrip } from "./tool-cards/ToolInlineView";
 import type { ActivityItem } from "../utils/chatMessageGroups";
 import type { ChatTab, LinkedAgent, MessageAuthorDto } from "../types/panel";
 import { replayShowMe, showMeLabel, showMeRequestFromTool } from "./tool-cards/bodies/ShowMeBody";
 import { unwrapCodingAgentTool } from "../utils/unwrapCodingAgentTool";
+import { useNow } from "../utils/sharedClock";
 import type { ShowMeRequest } from "../showme/ShowMeService";
 
 interface AgentActivityGroupProps {
@@ -19,6 +23,8 @@ interface AgentActivityGroupProps {
   author?: MessageAuthorDto;
   convId?: string;
   captureAskKeys?: boolean;
+  /** Persistent phase/focus title while this activity group is live. */
+  focusText?: string;
   onOpenChat?: (chat: ChatTab) => void;
   onStopLinked?: (childConvId: string) => void;
   onOpenFile?: (path: string, name: string, options?: { line?: number }) => void;
@@ -33,9 +39,51 @@ function toolRunning(item: Extract<ActivityItem, { kind: "tool" }>): boolean {
   return !item.result;
 }
 
-function activityGroupLabel(items: ActivityItem[], live: boolean): string {
+function findLiveThinking(items: ActivityItem[]): Extract<ActivityItem, { kind: "thinking" }> | null {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "thinking" && item.isStreaming && item.text.trim()) return item;
+  }
+  return null;
+}
+
+function totalThinkingDurationMs(items: ActivityItem[]): number {
+  let total = 0;
+  for (const item of items) {
+    if (item.kind === "thinking" && typeof item.durationMs === "number" && item.durationMs > 0) {
+      total += item.durationMs;
+    }
+  }
+  return total;
+}
+
+function activityGroupLabel(
+  items: ActivityItem[],
+  live: boolean,
+  focusText?: string,
+  liveThinking?: Extract<ActivityItem, { kind: "thinking" }> | null,
+  liveElapsedMs = 0,
+): string {
   const toolCount = items.reduce((n, i) => n + (i.kind === "tool" ? 1 : 0), 0);
   const thinkCount = items.length - toolCount;
+  const totalThinkMs = totalThinkingDurationMs(items);
+  const thoughtSummary =
+    totalThinkMs >= 1000
+      ? `Thought for ${formatThoughtSeconds(Math.round(totalThinkMs / 1000))}`
+      : "Thought process";
+
+  const focus = (focusText || "").trim();
+  if (live && focus) {
+    return focus;
+  }
+  if (live && liveThinking) {
+    const secs = liveElapsedMs >= 1000 ? Math.floor(liveElapsedMs / 1000) : 0;
+    const thinkLabel = secs >= 1 ? `Thinking… ${formatThoughtSeconds(secs)}` : "Thinking…";
+    if (toolCount > 0) {
+      return `${thinkLabel} · ${toolCount === 1 ? "1 tool" : `${toolCount} tools`}`;
+    }
+    return thinkLabel;
+  }
   if (live && thinkCount > 0 && toolCount === 0) return "Thinking…";
   if (live && toolCount > 0) {
     const done = items.filter(
@@ -44,11 +92,11 @@ function activityGroupLabel(items: ActivityItem[], live: boolean): string {
     return done < toolCount
       ? `Running tools… ${done}/${toolCount}`
       : thinkCount > 0
-        ? `Thought process · ${toolCount} tools`
-        : `${toolCount} tools`;
+        ? `${thoughtSummary} · ${toolCount === 1 ? "1 tool" : `${toolCount} tools`}`
+        : `${toolCount === 1 ? "1 tool" : `${toolCount} tools`}`;
   }
   const parts: string[] = [];
-  if (thinkCount > 0) parts.push("Thought process");
+  if (thinkCount > 0) parts.push(thoughtSummary);
   if (toolCount === 1) parts.push("1 tool");
   else if (toolCount > 1) parts.push(`${toolCount} tools`);
   return parts.join(" · ") || "Activity";
@@ -81,8 +129,9 @@ function speakerParts(author?: MessageAuthorDto): { path: string[]; name: string
 }
 
 /**
- * Cursor-style accordion: consecutive thoughts + tools share one collapsed header
- * so a long agent ladder doesn't eat the whole viewport.
+ * Antigravity-grade activity accordion: consecutive per-step collapsible thoughts
+ * (`Thought for 6s ⌄`) and rich tool rows (`Read file Header.tsx #L1-450`) share
+ * one clean collapsible group, with live phase/focus header and live thinking preview.
  *
  * Open state is sticky (user click only). New tools / live↔idle must not
  * auto-expand or auto-collapse — that caused constant open/close flicker.
@@ -92,6 +141,7 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
   author,
   convId = "",
   captureAskKeys = false,
+  focusText = "",
   onOpenChat,
   onStopLinked,
   onOpenFile,
@@ -103,16 +153,19 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
   const collapseScope = useChatCollapseScope();
   const openKey = chatCollapseKey(collapseScope, "activity-group");
 
+  const liveThinking = useMemo(() => findLiveThinking(items), [items]);
   const live = useMemo(
-    () => items.some((i) => i.kind === "tool" && toolRunning(i)),
-    [items],
+    () => Boolean(liveThinking) || items.some((i) => i.kind === "tool" && toolRunning(i)),
+    [items, liveThinking],
   );
+  const now = useNow(1000, Boolean(liveThinking?.startedAt));
+  const liveElapsedMs = liveThinking?.startedAt ? Math.max(0, now - liveThinking.startedAt) : 0;
 
   const [open, setOpen] = useChatCollapseState(openKey, false);
   const targetInside = !!target && items.some((i) => i.kind === "tool" && toolActivityId(i.intent.tool) === target.toolId);
   useEffect(() => { if (targetInside) setOpen(true); }, [target, targetInside, setOpen]);
   const toolCount = items.reduce((n, i) => n + (i.kind === "tool" ? 1 : 0), 0);
-  const label = activityGroupLabel(items, live);
+  const label = activityGroupLabel(items, live, focusText, liveThinking, liveElapsedMs);
   const speaker = speakerParts(author);
   const shows = useMemo(() => showMeButtons(items), [items]);
 
@@ -144,13 +197,18 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
               {speaker.name}
             </span>
           ) : null}
-          <span className="agent-activity-group-label">{label}</span>
+          <span className="agent-activity-group-label" title={label}>{label}</span>
           {!open && toolCount > 0 ? (
             <span className="agent-activity-group-meta">{toolCount}</span>
           ) : null}
           {live ? <span className="agent-activity-group-pulse" aria-hidden="true" /> : null}
         </button>
       </div>
+      {!open && liveThinking ? (
+        <div className="agent-activity-group-live-thought" onClick={() => setOpen(true)}>
+          <ThoughtText text={liveThinking.text} />
+        </div>
+      ) : null}
       {shows.length ? (
         <div className="agent-activity-group-showme" role="group" aria-label="Show me">
           {shows.map(({ id, request }) => (
@@ -166,12 +224,18 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
         <div className="agent-activity-group-body">
           {items.map((item) =>
             item.kind === "thinking" ? (
-              <div
-                key={item.id}
-                className={`agent-activity-group-thought${item.isStreaming ? " agent-activity-group-thought--streaming" : ""}`}
-              >
-                {item.text.trim()}
-              </div>
+              <ChatCollapseScopeProvider key={item.id} scope={`${collapseScope}:thought:${item.id}`}>
+                <div className="agent-activity-group-thought-row">
+                  <ThinkingBlock
+                    text={item.text}
+                    durationMs={item.durationMs}
+                    startedAt={item.startedAt}
+                    isStreaming={item.isStreaming}
+                    interrupted={item.incomplete}
+                    compact
+                  />
+                </div>
+              </ChatCollapseScopeProvider>
             ) : (
               <ToolExecutionCard
                 key={item.id}

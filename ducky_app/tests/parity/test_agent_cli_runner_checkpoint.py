@@ -15,8 +15,9 @@ TS = 1_800_000_123.5
 MODES = {"requested": "agent", "effective": "plan"}
 
 EVENTS = [
-    {"type": "thinking", "text": "hm"}, {"type": "thinking", "text": " ok"}, {"type": "thinking", "text": ""},
+    {"type": "thinking", "text": "hm"}, {"type": "thinking", "text": " ok"}, {"type": "thinking", "text": "", "duration_ms": 6200},
     {"type": "text_delta", "text": "Hel"}, {"type": "text", "text": "lo"},
+    {"type": "thinking", "text": "again", "durationMs": 1400},
     {"type": "tool", "tool": {"id": "t1", "name": "read", "arguments": {"path": "a"}}},
     {"type": "tool", "tool": {"name": "grep", "arguments": "bad"}},
     {"type": "tool", "tool": "not a dict"},

@@ -729,7 +729,7 @@ _TURNS = [
         "role": "assistant", "content": "Done é", "thinking": "plan", "tours": ["intro", " ", 3],
         "author": {"name": " Dev ", "tts_speed": "1.5", "color": None},
         "blocks": [
-            {"type": "thinking", "text": "first"}, {"type": "text", "text": "  "}, {"type": "text", "text": "Looking"},
+            {"type": "thinking", "text": "first", "duration_ms": 6400}, {"type": "text", "text": "  "}, {"type": "text", "text": "Looking"},
             {"type": "tool_call", "id": "t1", "name": "ducky_find", "arguments": {"query": "x" * 200}, "status": "success",
              "duration_ms": 12, "result": {"data": "é" * 8001, "hint": "narrow it", "exit_code": 0}, "llm_tokens": 40},
             {"type": "user", "text": "also this"},
@@ -760,6 +760,7 @@ def test_a_chats_messages_are_the_same_rows_page_by_page(seed, python, rust_stor
         "user", "assistant", "assistant", "tool", "success", "user", "tool", "error", "tool", "success", "assistant",
         "user", "tool", "error", "assistant", "assistant",
     ]
+    assert rows[1]["thinkingDurationMs"] == 6400
     found = rows[4]["tool"]
     assert (len(found["result"]), found["resultTruncated"], found["resultBytes"], found["exitCode"]) == (8000, True, 16002, 0)
     assert rows[7]["tool"]["fileEdits"][0]["contentOmitted"] is True and rows[7]["tool"]["fileEdit"]["before"] == ""

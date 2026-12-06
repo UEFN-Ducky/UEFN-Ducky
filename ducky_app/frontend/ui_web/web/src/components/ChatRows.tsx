@@ -15,12 +15,16 @@ export function useChatRowModel({
   activeRunId,
   streamBuffer,
   streamThinking,
+  streamThinkingStartedAt = null,
+  streamThinkingDurationMs = null,
 }: {
   messages: Messages;
   agentRunning: boolean;
   activeRunId: Parameters<typeof buildCommittedChatRows>[3];
   streamBuffer: string;
   streamThinking: string;
+  streamThinkingStartedAt?: number | null;
+  streamThinkingDurationMs?: number | null;
 }) {
   const { committed, turnMessages } = useMemo(
     () => splitTurnMessages(messages, agentRunning),
@@ -37,10 +41,17 @@ export function useChatRowModel({
     () =>
       agentRunning
         ? coalesceActivityRows(
-            appendStreamRow(committedRows, streamBuffer, true, streamThinking),
+            appendStreamRow(
+              committedRows,
+              streamBuffer,
+              true,
+              streamThinking,
+              streamThinkingStartedAt,
+              streamThinkingDurationMs,
+            ),
           )
         : committedRows,
-    [committedRows, streamBuffer, streamThinking, agentRunning],
+    [committedRows, streamBuffer, streamThinking, streamThinkingStartedAt, streamThinkingDurationMs, agentRunning],
   );
 
   // Only the most recent user message is editable/resendable (Cursor: edit mid-answer).

@@ -21,6 +21,8 @@ interface MessageBubbleProps {
   text: string;
   isStreaming?: boolean;
   thinking?: string;
+  thinkingDurationMs?: number;
+  thinkingStartedAt?: number;
   incomplete?: boolean;
   error?: string;
   onOpenFile?: OpenFileHandler;
@@ -157,6 +159,8 @@ export const MessageBubble = memo(function MessageBubble({
   text: fullText,
   isStreaming: streaming,
   thinking,
+  thinkingDurationMs,
+  thinkingStartedAt,
   incomplete,
   error,
   onOpenFile,
@@ -239,6 +243,8 @@ export const MessageBubble = memo(function MessageBubble({
         {thinking ? (
           <ThinkingBlock
             text={thinking}
+            durationMs={thinkingDurationMs}
+            startedAt={thinkingStartedAt}
             isStreaming={isStreaming && !text}
             interrupted={incomplete && !isStreaming}
             onStop={isStreaming ? onStop : undefined}

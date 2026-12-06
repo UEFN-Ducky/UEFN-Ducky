@@ -68,15 +68,25 @@ const TOOL_ACTIVITY_LABELS: Record<string, string> = {
   get_level_bounds: "Level Bounds",
   Skill: "Agent Knowledge Retrieval",
   read: "Read file",
+  read_file: "Read file",
+  view_file: "Read file",
+  view_file_outline: "File outline",
+  view_code_item: "Read symbol",
   edit: "Edit file",
+  edit_file: "Edit file",
   write: "Write file",
+  write_file: "Write file",
   Glob: "Glob Scan",
   Grep: "Search File Content",
+  grep_search: "Search File Content",
+  find_by_name: "Find files",
+  list_dir: "List Directories",
   ls: "List Directories",
   grep: "Search File Content",
   glob: "Glob Scan",
   semSearch: "Semantic Search",
   shell: "Bash Shell",
+  run_command: "Run command",
   ToolSearch: "Tool Registry Search",
   Bash: "Bash Shell",
   PowerShell: "PowerShell",
@@ -215,15 +225,307 @@ const SHELL_ACTIVITY: Array<[RegExp, string]> = [
   [/\b(python|py|node|deno|bun)\b/i, "Running a script"],
 ];
 
+const SHELL_WRAPPER_RX = /^\s*"?[^"\s]*(powershell|pwsh|bash|cmd|sh)(\.exe)?"?\s+(-NoProfile\s+)?(-Command|-c|-lc|\/c)\s+/i;
+
 export function shellActivityText(command: string, description?: unknown): string {
   const said = typeof description === "string" ? description.trim() : "";
   if (said) return said.length > 80 ? `${said.slice(0, 77)}…` : said;
   // Look past the wrapper (`powershell.exe -Command "..."`, `bash -lc '...'`) at what it runs.
-  const inner = command.replace(/^\s*"?[^"\s]*(powershell|pwsh|bash|cmd|sh)(\.exe)?"?\s+(-NoProfile\s+)?(-Command|-c|-lc|\/c)\s+/i, "");
+  const inner = command.replace(SHELL_WRAPPER_RX, "");
   for (const [rx, label] of SHELL_ACTIVITY) {
     if (rx.test(inner)) return label;
   }
   return "Running a command";
+}
+
+function cleanStr(v: unknown): string {
+  return typeof v === "string" ? v.trim() : "";
+}
+
+function posInt(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v) && v > 0) return Math.floor(v);
+  if (typeof v === "string" && /^\s*\d+\s*$/.test(v)) {
+    const n = Number(v.trim());
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+  }
+  return null;
+}
+
+function pickToolPath(args: Record<string, unknown>): string {
+  return (
+    cleanStr(args.relative_path) ||
+    cleanStr(args.file_path) ||
+    cleanStr(args.path) ||
+    cleanStr(args.Path) ||
+    cleanStr(args.AbsolutePath) ||
+    cleanStr(args.absolute_path) ||
+    cleanStr(args.TargetFile) ||
+    cleanStr(args.target_file) ||
+    cleanStr(args.file) ||
+    cleanStr(args.dir_path) ||
+    cleanStr(args.DirectoryPath) ||
+    cleanStr(args.SearchPath) ||
+    cleanStr(args.search_path) ||
+    cleanStr(args.SearchDirectory) ||
+    cleanStr(args.directory) ||
+    cleanStr(args.repo_path)
+  );
+}
+
+/** Format `#Lstart-end` / `#Lstart` from start_line/end_line, StartLine/EndLine, or offset/limit. */
+export function formatLineRange(args: Record<string, unknown>): string {
+  const start = posInt(args.start_line ?? args.StartLine ?? args.line_start);
+  const end = posInt(args.end_line ?? args.EndLine ?? args.line_end);
+  if (start !== null && end !== null) {
+    return end > start ? `#L${start}-${end}` : `#L${start}`;
+  }
+  if (start !== null) return `#L${start}`;
+  if (end !== null) return `#L1-${end}`;
+
+  const offset = posInt(args.offset);
+  const limit = posInt(args.limit);
+  if (offset !== null && limit !== null) {
+    return limit > 1 ? `#L${offset}-${offset + limit - 1}` : `#L${offset}`;
+  }
+  if (offset !== null) return `#L${offset}`;
+  if (limit !== null) return `#L1-${limit}`;
+  return "";
+}
+
+const FILE_READ_TOOLS = new Set([
+  "read",
+  "read_file",
+  "view_file",
+  "view_file_outline",
+  "view_code_item",
+  "workspace_read_file",
+  "workspace_file_outline",
+  "workspace_open_verse_file",
+  "code_open_file",
+  "ducky_plugin_read_file",
+]);
+
+const MULTI_READ_TOOLS = new Set(["workspace_read_files", "read_files"]);
+
+const SEARCH_DETAIL_TOOLS = new Set([
+  "workspace_search",
+  "grep",
+  "grep_search",
+  "ripgrep",
+  "semsearch",
+  "search_verse_digest",
+  "search_assets",
+  "search_unreal_api",
+  "ducky_find",
+  "skill_search",
+  "find_workflows",
+  "toolsearch",
+]);
+
+const FIND_LIST_TOOLS = new Set([
+  "glob",
+  "find_by_name",
+  "workspace_find",
+  "workspace_list_dir",
+  "workspace_tree",
+  "list_dir",
+  "ls",
+  "list_assets",
+]);
+
+const SHELL_DETAIL_TOOLS = new Set([
+  "bash",
+  "powershell",
+  "shell",
+  "run_command",
+  "run_terminal_cmd",
+  "command_execution",
+  "ducky_terminal_run",
+  "sandbox_run",
+  "sandbox_launch",
+]);
+
+const FILE_EDIT_TOOLS = new Set([
+  "edit",
+  "edit_file",
+  "write",
+  "write_file",
+  "strreplace",
+  "applypatch",
+  "workspace_edit_file",
+  "workspace_multi_edit",
+  "workspace_replace_lines",
+  "workspace_write_file",
+  "workspace_move_file",
+  "workspace_delete_file",
+  "ducky_plugin_edit_file",
+  "ducky_plugin_write_file",
+  "ducky_plugin_delete_file",
+]);
+
+/** Concise target detail shown inline on EVERY ToolExecutionCard row (running & finished):
+ *  `Header.tsx #L1-450`, `"pattern" in src`, `git status`, `media.png`, etc. */
+export function toolCardDetail(name: string, args: Record<string, unknown>): string {
+  const bare = name.replace(/^mcp__uefn__/i, "").replace(/^mcp__[^_]+__/i, "");
+  const lower = bare.toLowerCase();
+
+  if (isWebLookupTool(bare)) {
+    return webToolDetail(bare, args);
+  }
+
+  if (FILE_READ_TOOLS.has(lower)) {
+    const p = pickToolPath(args);
+    if (!p) return "";
+    const range = formatLineRange(args);
+    return range ? `${shortPathName(p)} ${range}` : shortPathName(p);
+  }
+
+  if (MULTI_READ_TOOLS.has(lower)) {
+    const rawList = Array.isArray(args.paths) ? args.paths : Array.isArray(args.files) ? args.files : [];
+    const items = rawList
+      .map((entry) => {
+        if (typeof entry === "string") return entry.trim();
+        if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+          return pickToolPath(entry as Record<string, unknown>);
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (items.length === 0) return "";
+    const first = shortPathName(items[0]);
+    return items.length > 1 ? `${first} +${items.length - 1} more` : first;
+  }
+
+  if (lower === "view_image") {
+    const p = pickToolPath(args);
+    return p ? shortPathName(p) : "";
+  }
+
+  if (SEARCH_DETAIL_TOOLS.has(lower)) {
+    const q =
+      cleanStr(args.pattern) ||
+      cleanStr(args.query) ||
+      cleanStr(args.Query) ||
+      cleanStr(args.q) ||
+      cleanStr(args.text) ||
+      cleanStr(args.name);
+    const inPath =
+      cleanStr(args.path) ||
+      cleanStr(args.relative_path) ||
+      cleanStr(args.SearchPath) ||
+      cleanStr(args.search_path) ||
+      cleanStr(args.SearchDirectory) ||
+      cleanStr(args.directory) ||
+      cleanStr(args.glob);
+    const scope = inPath && inPath !== "." ? shortPathName(inPath) : "";
+    if (q && scope) return `"${shortText(q, 42)}" in ${scope}`;
+    if (q) return `"${shortText(q, 60)}"`;
+    return scope;
+  }
+
+  if (FIND_LIST_TOOLS.has(lower)) {
+    const pat = cleanStr(args.pattern) || cleanStr(args.Pattern) || cleanStr(args.glob);
+    const p =
+      cleanStr(args.path) ||
+      cleanStr(args.relative_path) ||
+      cleanStr(args.dir_path) ||
+      cleanStr(args.DirectoryPath) ||
+      cleanStr(args.SearchDirectory);
+    const dir = p && p !== "." ? shortPathName(p) : p === "." ? "." : "";
+    if (pat && dir && dir !== ".") return `${shortText(pat, 36)} in ${dir}`;
+    if (pat) return shortText(pat, 60);
+    return dir;
+  }
+
+  if (SHELL_DETAIL_TOOLS.has(lower)) {
+    const desc = cleanStr(args.description) || cleanStr(args.toolSummary) || cleanStr(args.title);
+    if (desc) return shortText(desc, 64);
+    const rawCmd =
+      typeof args.command === "string"
+        ? args.command.trim()
+        : Array.isArray(args.command)
+          ? args.command.map(String).join(" ").trim()
+          : typeof args.cmd === "string"
+            ? args.cmd.trim()
+            : cleanStr(args.CommandLine);
+    if (!rawCmd) return "";
+    const inner = rawCmd.replace(SHELL_WRAPPER_RX, "").replace(/^["']|["']$/g, "").trim();
+    return inner ? shortText(inner, 64) : shellActivityText(rawCmd, args.description);
+  }
+
+  if (lower === "workspace_git") {
+    const sub = cleanStr(args.command);
+    const gitArgs = Array.isArray(args.args) ? args.args.map(String).join(" ").trim() : "";
+    const combined = [sub, gitArgs].filter(Boolean).join(" ");
+    return combined ? shortText(combined, 60) : "";
+  }
+
+  if (lower === "skill_read_subskill" || lower === "uefn_skill" || lower === "skill") {
+    const parts = [
+      cleanStr(args.pack_id) || cleanStr(args.pack) || cleanStr(args.skill),
+      cleanStr(args.subskill_id) || cleanStr(args.subskill),
+      cleanStr(args.section),
+    ].filter(Boolean);
+    return parts.length ? shortText(parts.join(" / "), 64) : "";
+  }
+
+  if (
+    lower === "ducky_create_plan" ||
+    lower === "ducky_update_plan" ||
+    lower === "ducky_plan_update_node" ||
+    lower === "ducky_plan_add_node" ||
+    lower === "ducky_get_plan"
+  ) {
+    const detail =
+      cleanStr(args.title) ||
+      cleanStr(args.section) ||
+      cleanStr(args.node_id) ||
+      cleanStr(args.content) ||
+      cleanStr(args.status);
+    return detail ? shortText(detail, 60) : "";
+  }
+
+  if (lower === "sandbox_worktree" || lower === "sandbox_clone" || lower === "sandbox_setup") {
+    const target = cleanStr(args.name) || (cleanStr(args.repo_path) ? shortPathName(cleanStr(args.repo_path)) : "");
+    const ref = cleanStr(args.branch) || cleanStr(args.commit);
+    const combined = [target, ref].filter(Boolean).join(" @ ");
+    return combined ? shortText(combined, 60) : "";
+  }
+
+  if (
+    lower === "ducky_spawn_chat" ||
+    lower === "ducky_send_chat_message" ||
+    lower === "ducky_read_chat" ||
+    lower === "ducky_group_create" ||
+    lower === "ducky_agent_send" ||
+    lower === "ducky_agent_inbox"
+  ) {
+    const label = cleanStr(args.title) || cleanStr(args.name) || cleanStr(args.ducky);
+    if (label) return shortText(label, 60);
+    const id = cleanStr(args.conv_id) || cleanStr(args.to);
+    return id ? id.slice(0, 8) : "";
+  }
+
+  if (FILE_EDIT_TOOLS.has(lower)) {
+    const p = pickToolPath(args);
+    if (!p) return "";
+    const range = formatLineRange(args);
+    return range ? `${shortPathName(p)} ${range}` : shortPathName(p);
+  }
+
+  const fallbackPath = pickToolPath(args);
+  if (fallbackPath) {
+    const range = formatLineRange(args);
+    return range ? `${shortPathName(fallbackPath)} ${range}` : shortPathName(fallbackPath);
+  }
+  const fallbackText =
+    cleanStr(args.query) ||
+    cleanStr(args.pattern) ||
+    cleanStr(args.title) ||
+    cleanStr(args.name) ||
+    cleanStr(args.target) ||
+    cleanStr(args.url);
+  return fallbackText ? shortText(fallbackText, 60) : "";
 }
 
 function toolLineText(msg: ChatMessage, completed = false): string {
@@ -239,20 +541,22 @@ function toolLineText(msg: ChatMessage, completed = false): string {
   if (name) {
     const label = isWebLookupTool(name)
       ? webToolLabel(name, args, !completed) : humanToolLabel(name);
-    const path = args.relative_path ?? args.path;
-    if (typeof path === "string" && path.trim()) {
+    const path = pickToolPath(args);
+    if (path) {
       const bare = name.replace(/^mcp__uefn__/i, "").replace(/^mcp__[^_]+__/i, "");
       const verb = completed ? "" : TOOL_RUNNING_VERBS[bare];
-      return verb ? `${verb} ${shortPathName(path)}` : `${label} · ${shortPathName(path)}`;
+      const range = formatLineRange(args);
+      const target = range ? `${shortPathName(path)} ${range}` : shortPathName(path);
+      return verb ? `${verb} ${target}` : `${label} · ${target}`;
     }
-    const command = args.command ?? args.cmd;
+    const command = args.command ?? args.cmd ?? args.CommandLine;
     if (typeof command === "string" && command.trim()) {
-      return shellActivityText(command, args.description);
+      return shellActivityText(command, args.description ?? args.toolSummary);
     }
     if (Array.isArray(command) && command.length) {
-      return shellActivityText(command.map(String).join(" "), args.description);
+      return shellActivityText(command.map(String).join(" "), args.description ?? args.toolSummary);
     }
-    const query = args.query ?? args.q;
+    const query = args.pattern ?? args.query ?? args.Query ?? args.q;
     if (typeof query === "string" && query.trim()) {
       return `${label} · ${shortText(query)}`;
     }

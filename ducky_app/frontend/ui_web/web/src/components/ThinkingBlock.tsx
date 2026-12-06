@@ -7,7 +7,9 @@ import {
   useChatCollapseState,
   writeChatCollapseFlag,
 } from "../hooks/useChatCollapseState";
+import { useNow } from "../utils/sharedClock";
 import { InlineStopButton } from "./InlineStopButton";
+import { formatThoughtLabel, ThoughtText } from "./ThoughtText";
 
 interface ThinkingBlockProps {
   text: string;
@@ -15,16 +17,30 @@ interface ThinkingBlockProps {
   isStreaming?: boolean;
   /** True when the turn crashed/stalled mid-thought — keep the reasoning shown. */
   interrupted?: boolean;
+  /** Completed (or gateway-provided) thought duration in milliseconds. */
+  durationMs?: number;
+  /** Wall-clock ms when this live thought segment began streaming. */
+  startedAt?: number;
+  /** Embedded inside an AgentActivityGroup — compact Antigravity-style row. */
+  compact?: boolean;
   /** Stop the live run (visible on the collapsed header while thinking). */
   onStop?: () => void;
 }
 
 /**
- * Cursor-style collapsible reasoning panel. Auto-expands while the model is
- * thinking, collapses to a one-line summary once the answer starts / finishes.
- * The raw reasoning is preserved so it can be re-expanded later.
+ * Antigravity-style collapsible reasoning panel (`Thought for 6s ⌄`).
+ * Auto-expands while the model is thinking, collapses to a one-line summary once
+ * finished, and formats inline code/bold cleanly without raw HTML injection.
  */
-export function ThinkingBlock({ text, isStreaming, interrupted, onStop }: ThinkingBlockProps) {
+export function ThinkingBlock({
+  text,
+  isStreaming,
+  interrupted,
+  durationMs,
+  startedAt,
+  compact = false,
+  onStop,
+}: ThinkingBlockProps) {
   const collapseScope = useChatCollapseScope();
   const openKey = chatCollapseKey(collapseScope, "thinking");
   const userToggledKey = chatCollapseKey(collapseScope, "thinking-user");
@@ -32,6 +48,7 @@ export function ThinkingBlock({ text, isStreaming, interrupted, onStop }: Thinki
   const [open, setOpen] = useChatCollapseState(openKey, defaultOpen);
   const userToggled = useRef(readChatCollapseFlag(userToggledKey));
   const bodyRef = useRef<HTMLDivElement>(null);
+  const now = useNow(1000, Boolean(isStreaming && startedAt));
 
   useEffect(() => {
     if (userToggled.current) return;
@@ -48,8 +65,19 @@ export function ThinkingBlock({ text, isStreaming, interrupted, onStop }: Thinki
   const trimmed = text.trim();
   if (!trimmed) return null;
 
+  const elapsedMs = isStreaming && startedAt ? Math.max(0, now - startedAt) : undefined;
+  const label = formatThoughtLabel({ isStreaming, interrupted, durationMs, elapsedMs });
+
   return (
-    <div className={`thinking-block${isStreaming ? " thinking-block--streaming" : ""}`}>
+    <div
+      className={[
+        "thinking-block",
+        isStreaming ? "thinking-block--streaming" : "",
+        compact ? "thinking-block--compact" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
       <div className="thinking-block-header-row">
         <button
           type="button"
@@ -64,16 +92,14 @@ export function ThinkingBlock({ text, isStreaming, interrupted, onStop }: Thinki
           <span className={`thinking-block-caret${open ? " is-open" : ""}`}>
             <Icons.ChevronDown />
           </span>
-          <span className="thinking-block-label">
-            {isStreaming ? "Thinking…" : interrupted ? "Thought process (interrupted)" : "Thought process"}
-          </span>
+          <span className="thinking-block-label">{label}</span>
           {isStreaming ? <span className="thinking-block-pulse" aria-hidden="true" /> : null}
         </button>
         {isStreaming && onStop ? <InlineStopButton onClick={onStop} /> : null}
       </div>
       {open ? (
         <div ref={bodyRef} className="thinking-block-body">
-          {trimmed}
+          <ThoughtText text={trimmed} />
         </div>
       ) : null}
     </div>

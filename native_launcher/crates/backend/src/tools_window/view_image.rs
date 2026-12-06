@@ -1,13 +1,15 @@
 //! `view_image` (`workspace_code.view_image` + `model_picture`): a picture the person sent,
 //! a capture Ducky saved, or an image in a project, handed to the model.
 
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageFormat};
 use serde_json::{json, Value};
 
-use super::images::{scaled, thumb_size, MAX_BYTES, MODEL_SIDE};
-use crate::sandbox::capture::{png, read_own_png};
+use super::images::{thumb_size, MAX_BYTES, MODEL_SIDE};
 use crate::skills::discovery::resolved;
 use crate::store::pyjson::repr;
 use crate::tools::core::{arg_bool, arg_str, error, text, tool_json, Access};
@@ -89,17 +91,35 @@ fn mime(suffix: &str) -> &'static str {
 }
 
 /// `model_picture`: (bytes, mime) — the file itself when it already fits, else scaled to
-/// `side` as PNG. ponytail: only Ducky's own PNGs (8-bit RGB) are scaled; any other picture
-/// that needs scaling is refused until the backend has an image decoder (`Needs: image`).
+/// `side` as PNG (falling back to JPEG quality 85 if the PNG still exceeds `MAX_BYTES`).
 pub fn model_picture(raw: &[u8], suffix: &str, name: &str, side: u32) -> Result<(Vec<u8>, &'static str), String> {
     let side = side.clamp(1, MAX_SIDE);
     let Some((w, h)) = header_size(raw) else { return Err(format!("Not a picture Ducky can open: {name}")) };
     if AS_IS.contains(&suffix) && raw.len() <= MAX_BYTES && w.max(h) <= side {
         return Ok((raw.to_vec(), mime(suffix)));
     }
-    let Some(p) = read_own_png(raw) else { return Err(format!("Ducky can't scale this picture yet ({w}x{h}): {name}")) };
-    let (tw, th) = thumb_size(p.width, p.height, side);
-    Ok((png(&scaled(&p, tw, th)), "image/png"))
+    let mut img = image::load_from_memory(raw).map_err(|_| format!("Not a picture Ducky can open: {name}"))?;
+    let (tw, th) = thumb_size(img.width(), img.height(), side);
+    if tw < img.width() || th < img.height() {
+        img = img.resize_exact(tw, th, FilterType::Lanczos3);
+    }
+    let encoded = if img.color().has_alpha() {
+        DynamicImage::ImageRgba8(img.to_rgba8())
+    } else {
+        DynamicImage::ImageRgb8(img.to_rgb8())
+    };
+    let mut png_bytes = Vec::new();
+    encoded
+        .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .map_err(|_| format!("Not a picture Ducky can open: {name}"))?;
+    if png_bytes.len() <= MAX_BYTES {
+        return Ok((png_bytes, "image/png"));
+    }
+    let mut jpg_bytes = Vec::new();
+    let rgb = DynamicImage::ImageRgb8(img.to_rgb8());
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_bytes, 85);
+    enc.encode_image(&rgb).map_err(|_| format!("Not a picture Ducky can open: {name}"))?;
+    Ok((jpg_bytes, "image/jpeg"))
 }
 
 /// `_capture_file`: a picture straight inside Ducky's tool_captures folder.
@@ -182,7 +202,7 @@ pub async fn view_image(args: Value, who: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::capture::Picture;
+    use crate::sandbox::capture::{png, Picture};
 
     fn picture(w: u32, h: u32) -> Vec<u8> {
         png(&Picture { width: w, height: h, rgb: vec![90; (w * h * 3) as usize] })
@@ -211,5 +231,29 @@ mod tests {
         let (full, _) = model_picture(&picture(2000, 1000), ".png", "b.png", 5000).unwrap();
         assert_eq!(header_size(&full), Some((1920, 960)));
         assert_eq!(model_picture(b"junk", ".png", "c.png", MODEL_SIDE).unwrap_err(), "Not a picture Ducky can open: c.png");
+    }
+
+    #[test]
+    fn scales_rgba_png_jpeg_and_converts_bmp() {
+        // RGBA screenshot PNG > MODEL_SIDE (previously failed read_own_png).
+        let rgba = image::RgbaImage::from_pixel(2000, 1000, image::Rgba([40, 80, 120, 200]));
+        let mut rgba_png = Vec::new();
+        DynamicImage::ImageRgba8(rgba).write_to(&mut Cursor::new(&mut rgba_png), ImageFormat::Png).unwrap();
+        let (scaled_rgba, mime) = model_picture(&rgba_png, ".png", "shot.png", MODEL_SIDE).unwrap();
+        assert_eq!((header_size(&scaled_rgba), mime), (Some((1280, 640)), "image/png"));
+
+        // Large JPEG > MODEL_SIDE scales to PNG.
+        let rgb = image::RgbImage::from_pixel(1600, 800, image::Rgb([100, 140, 180]));
+        let mut jpg = Vec::new();
+        DynamicImage::ImageRgb8(rgb.clone()).write_to(&mut Cursor::new(&mut jpg), ImageFormat::Jpeg).unwrap();
+        let (scaled_jpg, mime) = model_picture(&jpg, ".jpg", "photo.jpg", MODEL_SIDE).unwrap();
+        assert_eq!((header_size(&scaled_jpg), mime), (Some((1280, 640)), "image/png"));
+
+        // BMP converts to PNG even when small.
+        let small_bmp_img = image::RgbImage::from_pixel(40, 20, image::Rgb([10, 20, 30]));
+        let mut bmp = Vec::new();
+        DynamicImage::ImageRgb8(small_bmp_img).write_to(&mut Cursor::new(&mut bmp), ImageFormat::Bmp).unwrap();
+        let (out_bmp, mime) = model_picture(&bmp, ".bmp", "icon.bmp", MODEL_SIDE).unwrap();
+        assert_eq!((header_size(&out_bmp), mime), (Some((40, 20)), "image/png"));
     }
 }

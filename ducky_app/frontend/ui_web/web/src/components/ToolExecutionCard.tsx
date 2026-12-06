@@ -34,7 +34,7 @@ import {
   linkedAgentFromToolResult,
   pendingLinkedFromChatTool,
 } from "../utils/linkedAgents";
-import { formatToolDuration, humanToolLabel, isWebLookupTool, webToolDetail, webToolLabel } from "../utils/agentActivity";
+import { formatToolDuration, humanToolLabel, isWebLookupTool, toolCardDetail, webToolLabel } from "../utils/agentActivity";
 import { fmtCompactTokens } from "../utils/contextFormat";
 import { unwrapCodingAgentTool } from "../utils/unwrapCodingAgentTool";
 import { effectiveFileEdits } from "../utils/fileEditDiff";
@@ -323,20 +323,21 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
     !isRunning && !isGuardBlocked && llmTokens > 0 ? ` · ${fmtCompactTokens(llmTokens)} tok` : "";
   const ms = meta.durationMs ?? 0;
   const startedAt = meta.startedAt ?? getBackgroundJobs().find((j) => j.convId === convId && j.toolId === toolId)?.startedAt;
+  const displayName =
+    isWebLookup
+      ? webToolLabel(meta.name, meta.arguments || {}, isRunning)
+      : category.label?.(meta.name) ?? humanToolLabel(meta.name);
+  const detail = toolCardDetail(meta.name, meta.arguments || {});
   const relPath = meta.arguments?.relative_path ?? meta.arguments?.path;
   const runningSubtitle = liveAsk
     ? "paused — answer in chat, then Submit…"
     : isAskUser && isRunning
       ? "paused — waiting for Submit…"
-      : typeof relPath === "string" && relPath.trim()
-        ? relPath.trim().replace(/\\/g, "/")
-        : "running…";
-
-  const displayName =
-    isWebLookup
-      ? webToolLabel(meta.name, meta.arguments || {}, isRunning)
-      : category.label?.(meta.name) ?? humanToolLabel(meta.name);
-  const webDetail = isWebLookup ? webToolDetail(meta.name, meta.arguments || {}) : "";
+      : detail
+        ? "running…"
+        : typeof relPath === "string" && relPath.trim()
+          ? relPath.trim().replace(/\\/g, "/")
+          : "running…";
 
   // Chat tools + inline file diffs keep their specialized chrome; category accent
   // only applies to ordinary tool cards.
@@ -423,7 +424,11 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
             <span className="tool-execution-card-toggle-name">
               {displayName}
             </span>
-            {webDetail ? <span className="tool-execution-card-toggle-detail">{webDetail}</span> : null}
+            {detail ? (
+              <span className="tool-execution-card-toggle-detail" title={detail}>
+                {detail}
+              </span>
+            ) : null}
             <span className="tool-execution-card-toggle-status">
               {isRunning && isChatTool && linkedAgent
                 ? `waiting for ${linkedAgent.title}…`
