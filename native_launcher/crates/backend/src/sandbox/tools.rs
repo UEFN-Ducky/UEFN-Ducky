@@ -355,7 +355,7 @@ mod tests {
     #[tokio::test]
     async fn a_workflow_grant_never_skips_the_sandbox_card() {
         use crate::workflows::grants::{hold, Grant};
-        let held = hold(Grant { typed_command: "npm test".into(), run_chat: String::new() });
+        let held = hold(Grant { typed_command: "npm test".into(), ..Default::default() });
         assert!(!super::skips_card(&held.identity()).await);
         assert_eq!(super::approved(&held.identity(), "Run a command", "npm test").await, super::NO_CHAT);
     }

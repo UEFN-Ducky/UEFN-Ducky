@@ -107,7 +107,7 @@ pub async fn run_cli_in_terminal(
     timeout_s: f64,
     skip_approval: bool,
 ) -> LaunchResult {
-    let spawn = MANAGER.spawn(api, "powershell", cwd, title, true, conv_id, false, false, false, &[]).await;
+    let spawn = MANAGER.spawn(api, "powershell", cwd, title, true, conv_id, false, false, true, &[]).await;
     if spawn["ok"] != true {
         let error = spawn["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("failed to open terminal");
         return LaunchResult { error: error.into(), ..Default::default() };

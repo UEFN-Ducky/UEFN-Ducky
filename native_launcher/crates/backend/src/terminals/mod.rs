@@ -248,7 +248,7 @@ pub async fn probe(what: &str, body: &Value) -> Value {
             use crate::workflows::grants::{hold, Grant, IDENTITY_KEY};
             let grant = body["grant"].as_object().map(|g| {
                 let of = |key: &str| g.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-                hold(Grant { typed_command: of("typed_command"), run_chat: of("run_chat") })
+                hold(Grant { typed_command: of("typed_command"), run_chat: of("run_chat"), ..Default::default() })
             });
             let who = grant.as_ref().map_or_else(|| json!({ IDENTITY_KEY: field("made_up") }), |held| held.identity());
             json!(tools::auto_approved(&who, &field("chat"), &field("command")).await)

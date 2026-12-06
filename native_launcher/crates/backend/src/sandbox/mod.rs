@@ -240,7 +240,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
     } else {
         let (mut session, mut result) = (String::new(), Value::Null);
         for reuse in [true, false] {
-            let opened = MANAGER.spawn(api, shell, &work, "sandbox", true, conv_id, reuse, false, false, &changed).await;
+            let opened = MANAGER.spawn(api, shell, &work, "sandbox", true, conv_id, reuse, false, true, &changed).await;
             session = opened["session_id"].as_str().unwrap_or_default().to_string();
             if session.is_empty() {
                 return Ok(fail(opened["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("The sandbox terminal did not open.")));
@@ -272,7 +272,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
 /// A new sandbox terminal runs `command` on its own task; the answer comes at once.
 async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command: &str, shell: &str, timeout: f64, changed: &[(String, String)]) -> Value {
     let work = sandbox.join("work").to_string_lossy().into_owned();
-    let opened = MANAGER.spawn(api, shell, &work, "sandbox", true, conv_id, false, false, false, changed).await;
+    let opened = MANAGER.spawn(api, shell, &work, "sandbox", true, conv_id, false, false, true, changed).await;
     let session = opened["session_id"].as_str().unwrap_or_default().to_string();
     if session.is_empty() {
         return fail(opened["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("The sandbox terminal did not open."));
@@ -940,7 +940,7 @@ async fn probe_async(what: &str, body: &Value) -> Value {
         "skips_card" => {
             use crate::workflows::grants::{hold, Grant};
             let field = |name: &str| body[name].as_str().unwrap_or_default().to_string();
-            let held = hold(Grant { typed_command: field("command"), run_chat: field("conv_id") });
+            let held = hold(Grant { typed_command: field("command"), run_chat: field("conv_id"), ..Default::default() });
             let mut who = held.identity();
             who["conv_id"] = json!(field("conv_id"));
             json!(tools::skips_card(&who).await)

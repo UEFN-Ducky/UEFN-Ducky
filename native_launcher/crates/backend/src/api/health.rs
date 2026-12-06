@@ -632,9 +632,8 @@ fn mac_threads(pid: i64) -> u32 {
 
 /// `_terminals`: the terminals this backend runs, and how many an agent owns.
 fn terminals() -> Value {
-    let rows = crate::terminals::manager::MANAGER.list();
-    let agent_owned = rows.iter().filter(|row| truthy(&row["conv_id"]) || truthy(&row["chat"])).count();
-    json!({"open": rows.len(), "agent_owned": agent_owned})
+    let (open, agent_owned) = crate::terminals::manager::MANAGER.counts();
+    json!({"open": open, "agent_owned": agent_owned})
 }
 
 /// `_perf`: the last saved perf report, or an excerpt of it when it is long.
@@ -1080,5 +1079,27 @@ mod tests {
         start_core_wait();
         let meter = METER.lock().unwrap();
         assert!(meter.running && meter.until.is_some());
+    }
+
+    #[tokio::test]
+    async fn health_terminals_reports_real_agent_owned_count() {
+        use crate::terminals::manager::MANAGER;
+        let dir = std::env::temp_dir().join(format!("health-terms-{}", crate::api::uuid4()));
+        let api = crate::api::Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+
+        let chat_t = MANAGER.spawn(&api, "bash", &cwd, "h-chat", false, "health-chat", false, false, true, &[]).await;
+        let run_t = MANAGER.spawn(&api, "bash", &cwd, "h-run", false, "", false, false, true, &[]).await;
+        let user_t = MANAGER.spawn(&api, "bash", &cwd, "h-user", false, "", false, false, false, &[]).await;
+        let ids: Vec<String> = [&chat_t, &run_t, &user_t].iter().map(|v| v["session_id"].as_str().unwrap().to_string()).collect();
+
+        let report = terminals();
+        assert!(report["open"].as_u64().unwrap_or(0) >= 3, "{report}");
+        assert!(report["agent_owned"].as_u64().unwrap_or(0) >= 2, "{report}");
+
+        for sid in ids {
+            let _ = MANAGER.kill(&api, &sid, false);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

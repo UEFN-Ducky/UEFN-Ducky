@@ -19,13 +19,17 @@ use crate::panel_misc::ws::Bridge;
 
 /// Terminals one chat may keep open.
 const MAX_CHAT_SHELLS: usize = 6;
-/// An agent's terminal quiet this long with nothing running closes.
-/// ponytail: Python closes at 60 s once its chat stops; whether a chat runs is Python's
-/// to say, so here only its stale limit applies.
-const AGENT_STALE_CLOSE_S: f64 = 600.0;
-/// A chat's terminal whose command printed this recently stays when its team is closed.
+/// A finished chat's (or unattached run's) idle terminal closes after 10 s.
+const DONE_IDLE_CLOSE_S: f64 = 10.0;
+/// A running chat's terminal stays up to 60 s of quiet (also the grace when closing a team).
 const AGENT_IDLE_CLOSE_S: f64 = 60.0;
+/// Quiet this long, even a running chat's or hung-child terminal closes.
+const AGENT_STALE_CLOSE_S: f64 = 600.0;
+/// A background command from a finished chat with no output for an hour closes.
+const ORPHAN_BACKGROUND_CLOSE_S: f64 = 3600.0;
 const REAP_EVERY: Duration = Duration::from_secs(5);
+/// Coalesce rapid `terminal_busy` flips within this window (matching Python's `_BUSY_PUSH_GAP_S`).
+const BUSY_PUSH_GAP: Duration = Duration::from_millis(500);
 
 /// `terminal_approval.remember`: the card's answer kept on the chat; what was saved.
 async fn remember_choice(conv: &str, command: &str, scope: &str) -> &'static str {
@@ -90,6 +94,13 @@ struct Entry {
     bridge: Option<Arc<Bridge>>,
 }
 
+struct BusyPush {
+    sent: bool,
+    value: bool,
+    last_sent: Option<std::time::Instant>,
+    scheduled: bool,
+}
+
 #[derive(Default)]
 pub struct Manager {
     sessions: Mutex<Vec<Entry>>,
@@ -98,6 +109,8 @@ pub struct Manager {
     reaping: Mutex<bool>,
     /// The terminals each window shows (`set_visible_terminals`), by window id.
     visible: Mutex<HashMap<String, HashSet<String>>>,
+    /// Coalesced `terminal_busy` push state per session.
+    busy_push: Mutex<HashMap<String, BusyPush>>,
 }
 
 /// `_is_shown`: until a window reports what it shows, every terminal is shown.
@@ -124,16 +137,54 @@ fn publish(api: &Api, event: Value) {
 }
 
 /// Whether a command the person typed runs: a process under the shell that is not its
-/// console host. Blocking (a process table): call inside `spawn_blocking`.
+/// console host or Git Bash's thin `bin\bash.exe` -> `usr\bin\bash.exe` launcher shim.
+/// Matches Python's `shell_has_foreground_child`. Blocking (a process table): call inside `spawn_blocking`.
 fn running_under(procs: &crate::proc::Table, pid: u32) -> bool {
-    crate::proc::tree(procs, i64::from(pid))
-        .into_iter()
-        .skip(1)
-        .any(|kid| procs.get(&kid).is_some_and(|proc| !["conhost.exe", "openconsole.exe"].contains(&proc.name.to_lowercase().as_str())))
+    let mut cur = i64::from(pid);
+    for _ in 0..8 {
+        let Some(parent) = procs.get(&cur) else { return false };
+        let kids = super::session::non_console_children(procs, cur);
+        if kids.is_empty() {
+            return false;
+        }
+        if kids.len() == 1 && procs.get(&kids[0]).is_some_and(|kid| !parent.name.is_empty() && kid.name.eq_ignore_ascii_case(&parent.name)) {
+            cur = kids[0];
+            continue;
+        }
+        return true;
+    }
+    true
 }
 
 async fn table() -> crate::proc::Table {
     tokio::task::spawn_blocking(crate::proc::table).await.unwrap_or_default()
+}
+
+/// Whether `close_idle` closes an agent/run-owned terminal (matching Python's
+/// `close_idle_agent_terminals`): always keeps Allow cards and workflow holds; closes
+/// after `DONE_IDLE_CLOSE_S` (10 s) when its chat is done or `AGENT_IDLE_CLOSE_S` (60 s)
+/// while running; keeps busy/child/running-chat terminals until `AGENT_STALE_CLOSE_S` (600 s);
+/// keeps live background jobs until `ORPHAN_BACKGROUND_CLOSE_S` (3600 s) once done.
+pub(crate) fn should_close_idle(asked: bool, held: bool, done: bool, quiet: f64, busy: bool, background: Option<bool>, children: bool) -> bool {
+    if asked || held {
+        return false;
+    }
+    if quiet < if done { DONE_IDLE_CLOSE_S } else { AGENT_IDLE_CLOSE_S } {
+        return false;
+    }
+    if busy && !(done && quiet >= AGENT_STALE_CLOSE_S) {
+        return false;
+    }
+    if background != Some(false) && !(done && quiet >= ORPHAN_BACKGROUND_CLOSE_S) {
+        return false;
+    }
+    if quiet < AGENT_STALE_CLOSE_S && !done {
+        return false;
+    }
+    if quiet < AGENT_STALE_CLOSE_S && children {
+        return false;
+    }
+    true
 }
 
 /// Whether `close_chat_terminals` closes a terminal (Python's rule): one waiting on an Allow
@@ -154,6 +205,78 @@ impl Manager {
 
     pub fn list(&self) -> Vec<Value> {
         locked(&self.sessions).iter().filter(|entry| !entry.session.hidden).map(|entry| entry.session.to_dict()).collect()
+    }
+
+    /// `(open, agent_owned)` across non-hidden sessions: agent-owned means opened by a chat
+    /// or an agent/workflow run (`run_owned`), never user-opened terminals.
+    pub fn counts(&self) -> (usize, usize) {
+        let sessions = locked(&self.sessions);
+        let mut open = 0;
+        let mut agent_owned = 0;
+        for entry in sessions.iter().filter(|entry| !entry.session.hidden) {
+            open += 1;
+            if !entry.chat.is_empty() || entry.run_owned {
+                agent_owned += 1;
+            }
+        }
+        (open, agent_owned)
+    }
+
+    async fn resolve_owner(api: &Api, conv_id: &str, owner_hint: &str) -> String {
+        if !conv_id.trim().is_empty() {
+            if let Some(chat) = crate::agent::plans::team::chat(api, conv_id).await {
+                if let Some(title) = chat.get("title").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
+                    return title.chars().take(80).collect();
+                }
+            }
+        }
+        owner_hint.trim().chars().take(80).collect()
+    }
+
+    fn busy_changed(&'static self, api: &Arc<Api>, session_id: &str, busy: bool) {
+        let wait = {
+            if !locked(&self.sessions).iter().any(|e| e.session.id == session_id) {
+                return;
+            }
+            let mut map = locked(&self.busy_push);
+            let state = map.entry(session_id.to_string()).or_insert(BusyPush { sent: false, value: false, last_sent: None, scheduled: false });
+            state.value = busy;
+            if state.scheduled {
+                return;
+            }
+            let wait = state.last_sent.map(|at| BUSY_PUSH_GAP.saturating_sub(at.elapsed())).unwrap_or(Duration::ZERO);
+            if !wait.is_zero() {
+                state.scheduled = true;
+            }
+            wait
+        };
+        if !wait.is_zero() {
+            let (api, sid) = (Arc::clone(api), session_id.to_string());
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    self.flush_busy(&api, &sid);
+                });
+                return;
+            }
+        }
+        self.flush_busy(api, session_id);
+    }
+
+    fn flush_busy(&self, api: &Api, session_id: &str) {
+        let value = {
+            let alive = locked(&self.sessions).iter().any(|e| e.session.id == session_id);
+            let mut map = locked(&self.busy_push);
+            let Some(state) = map.get_mut(session_id) else { return };
+            state.scheduled = false;
+            if !alive || state.value == state.sent {
+                return;
+            }
+            state.sent = state.value;
+            state.last_sent = Some(std::time::Instant::now());
+            state.value
+        };
+        publish(api, json!({"type": "terminal_busy", "session_id": session_id, "busy": value}));
     }
 
     fn asked_sessions(&self) -> HashSet<String> {
@@ -181,6 +304,24 @@ impl Manager {
         from_agent: bool,
         env: &[(String, String)],
     ) -> Value {
+        self.spawn_with_owner(api, shell, cwd, title, push_open, conv_id, reuse_idle, activate, from_agent, "", env).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_with_owner(
+        &'static self,
+        api: &Arc<Api>,
+        shell: &str,
+        cwd: &str,
+        title: &str,
+        push_open: bool,
+        conv_id: &str,
+        reuse_idle: bool,
+        activate: bool,
+        from_agent: bool,
+        owner_hint: &str,
+        env: &[(String, String)],
+    ) -> Value {
         let agent = !conv_id.is_empty() || from_agent;
         let (asked, cwd_given) = (shell.to_string(), cwd.trim().to_string());
         let picked = tokio::task::spawn_blocking(move || {
@@ -206,6 +347,7 @@ impl Manager {
             }
         }
         let closed = if conv_id.is_empty() { Vec::new() } else { self.make_room(api, conv_id).await };
+        let owner = Self::resolve_owner(api, conv_id, owner_hint).await;
         // Today's PATH (a program installed after Ducky started is found), the caller's env on top.
         let start = |label: String| {
             let extra = env.to_vec();
@@ -219,12 +361,12 @@ impl Manager {
                 started.await.map_err(|error| error.to_string())?
             }
         };
-        let session = match start(shell_norm.clone()).await.and_then(|(argv, env)| Session::spawn(&argv, &shell_norm, &workdir, title, agent, false, &env)) {
+        let session = match start(shell_norm.clone()).await.and_then(|(argv, env)| Session::spawn_with_owner(&argv, &shell_norm, &workdir, title, agent, false, &owner, &env)) {
             Ok(session) => session,
             Err(first) if shell_norm == "bash" => {
                 shell_norm = "powershell".into();
                 fallback = true;
-                match start(shell_norm.clone()).await.and_then(|(argv, env)| Session::spawn(&argv, &shell_norm, &workdir, title, agent, false, &env)) {
+                match start(shell_norm.clone()).await.and_then(|(argv, env)| Session::spawn_with_owner(&argv, &shell_norm, &workdir, title, agent, false, &owner, &env)) {
                     Ok(session) => session,
                     Err(second) => return json!({"ok": false, "error": second, "hint": format!("bash failed ({first}); powershell also failed")}),
                 }
@@ -234,6 +376,12 @@ impl Manager {
         let shown = is_shown(&locked(&self.visible), &session.id);
         let bridge = bridged(&session, shown).await;
         locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key, run_owned: from_agent && conv_id.is_empty(), bridge });
+        let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());
+        session.set_on_busy(Arc::new(move |busy| {
+            if let Some(api) = api_weak.upgrade() {
+                self.busy_changed(&api, &sid, busy);
+            }
+        }));
         let extra = if closed.is_empty() { json!({}) } else { json!({"closed": closed}) };
         if push_open {
             Self::emit_open(api, &session, conv_id, activate);
@@ -262,7 +410,11 @@ impl Manager {
         let key = key?;
         let candidates: Vec<Arc<Session>> = locked(&self.sessions).iter().filter(|entry| entry.reuse_key.as_ref() == Some(key)).map(|entry| Arc::clone(&entry.session)).collect();
         let procs = table().await;
-        candidates.into_iter().find(|session| session.is_alive() && !session.is_busy() && !running_under(&procs, session.pid))
+        let found = candidates.into_iter().find(|session| session.is_alive() && !session.is_busy() && !running_under(&procs, session.pid) && session.background_alive(&procs) == Some(false));
+        if let Some(session) = &found {
+            session.touch();
+        }
+        found
     }
 
     /// Close the chat's oldest idle terminals so a new one keeps it within the cap.
@@ -273,7 +425,10 @@ impl Manager {
             return Vec::new();
         }
         let (asked, procs) = (self.asked_sessions(), table().await);
-        let mut idle: Vec<Arc<Session>> = mine.into_iter().filter(|s| !asked.contains(&s.id) && !s.is_busy() && !running_under(&procs, s.pid)).collect();
+        let mut idle: Vec<Arc<Session>> = mine
+            .into_iter()
+            .filter(|s| !asked.contains(&s.id) && !s.is_busy() && !running_under(&procs, s.pid) && s.background_alive(&procs) == Some(false))
+            .collect();
         idle.sort_by_key(|session| session.is_alive()); // ended shells first, then open order
         let closed: Vec<String> = idle.iter().take(excess).map(|session| session.id.clone()).collect();
         for id in &closed {
@@ -295,6 +450,7 @@ impl Manager {
         }
         entry.session.kill();
         locked(&self.held).remove(session_id);
+        locked(&self.busy_push).remove(session_id);
         if push_close {
             publish(api, json!({"type": "terminal_close", "session_id": session_id}));
         }
@@ -325,6 +481,34 @@ impl Manager {
 
     pub fn let_go(&self, session_id: &str) {
         locked(&self.held).remove(session_id);
+    }
+
+    pub fn is_held(&self, session_id: &str) -> bool {
+        locked(&self.held).contains(session_id)
+    }
+
+    /// Release a workflow's hold on `session_id` and close the terminal.
+    /// When `force_cancel` is true (Stop pressed), kills unconditionally so no command
+    /// keeps running. Otherwise keeps only terminals waiting on an Allow card or running
+    /// a live background job (leaving them `run_owned` for the idle reaper).
+    pub fn release_workflow_terminal(&self, api: &Api, session_id: &str, force_cancel: bool) -> bool {
+        self.let_go(session_id);
+        if force_cancel {
+            return self.kill(api, session_id, true)["ok"] == true;
+        }
+        if self.asked_sessions().contains(session_id) {
+            return false;
+        }
+        let Some(session) = self.get(session_id) else {
+            return false;
+        };
+        if session.ran_background() {
+            let procs = crate::proc::table();
+            if session.background_alive(&procs) != Some(false) {
+                return false;
+            }
+        }
+        self.kill(api, session_id, true)["ok"] == true
     }
 
     pub fn busy_state(&self, session_id: &str, procs: &crate::proc::Table) -> Value {
@@ -585,14 +769,69 @@ impl Manager {
     }
 
     pub async fn close_idle(&self, api: &Api, at: f64) -> Vec<String> {
-        let agents: Vec<Arc<Session>> = locked(&self.sessions).iter().filter(|e| !e.chat.is_empty() || e.run_owned).map(|e| Arc::clone(&e.session)).collect();
-        let (asked, held) = (self.asked_sessions(), locked(&self.held).clone());
+        let has_agents = locked(&self.sessions).iter().any(|e| !e.chat.is_empty() || e.run_owned);
+        if !has_agents {
+            return Vec::new();
+        }
+        let running: HashSet<String> = crate::agent::turn::state::RUNS.running().into_iter().collect();
         let procs = table().await;
+        self.close_idle_with(api, at, &running, &procs)
+    }
+
+    pub(crate) fn close_idle_with(&self, api: &Api, at: f64, running: &HashSet<String>, procs: &crate::proc::Table) -> Vec<String> {
+        let agents: Vec<(Arc<Session>, String)> = locked(&self.sessions)
+            .iter()
+            .filter(|e| !e.chat.is_empty() || e.run_owned)
+            .map(|e| (Arc::clone(&e.session), e.chat.clone()))
+            .collect();
+        let (asked, held) = (self.asked_sessions(), locked(&self.held).clone());
         let mut closed = Vec::new();
-        for session in agents {
+        for (session, chat) in agents {
             let quiet = at - session.last_activity();
-            let stays = asked.contains(&session.id) || held.contains(&session.id) || quiet < AGENT_STALE_CLOSE_S || session.is_busy() || running_under(&procs, session.pid);
-            if !stays && self.kill(api, &session.id, true)["ok"] == true {
+            let done = chat.is_empty() || !running.contains(&chat);
+            let background = session.background_alive(procs);
+            let children = session.is_alive() && running_under(procs, session.pid);
+            let closes = should_close_idle(asked.contains(&session.id), held.contains(&session.id), done, quiet, session.is_busy(), background, children);
+            if closes && self.kill(api, &session.id, true)["ok"] == true {
+                closed.push(session.id.clone());
+            }
+        }
+        closed
+    }
+
+    /// Close terminals opened by `conv_id` once its turn finishes (matching Python's
+    /// `close_for_turn_end`). Keeps terminals waiting on an Allow card, held by a running
+    /// workflow, or running a live background job; user-opened terminals (empty `chat`) are
+    /// never touched.
+    pub async fn close_for_turn_end(&self, api: &Api, conv_id: &str) -> Vec<String> {
+        let cid = conv_id.trim();
+        if cid.is_empty() {
+            return Vec::new();
+        }
+        let has_any = locked(&self.sessions).iter().any(|e| e.chat == cid);
+        if !has_any {
+            return Vec::new();
+        }
+        let procs = table().await;
+        self.close_for_turn_end_with(api, cid, &procs)
+    }
+
+    pub(crate) fn close_for_turn_end_with(&self, api: &Api, conv_id: &str, procs: &crate::proc::Table) -> Vec<String> {
+        let cid = conv_id.trim();
+        if cid.is_empty() {
+            return Vec::new();
+        }
+        let mine: Vec<Arc<Session>> = locked(&self.sessions).iter().filter(|e| e.chat == cid).map(|e| Arc::clone(&e.session)).collect();
+        if mine.is_empty() {
+            return Vec::new();
+        }
+        let (asked, held) = (self.asked_sessions(), locked(&self.held).clone());
+        let mut closed = Vec::new();
+        for session in mine {
+            if asked.contains(&session.id) || held.contains(&session.id) || session.background_alive(procs) != Some(false) {
+                continue;
+            }
+            if self.kill(api, &session.id, true)["ok"] == true {
                 closed.push(session.id.clone());
             }
         }
@@ -658,6 +897,184 @@ mod tests {
         for ((asked, force, ran, kids, busy, quiet), closes) in rows {
             assert_eq!(closes_for_team(asked, force, ran, kids, busy, quiet), closes, "{asked} {force} {ran:?} {kids} {busy} {quiet}");
         }
+    }
+
+    #[test]
+    fn running_under_collapses_git_bash_shim_and_detects_real_children() {
+        let table = |rows: &[(i64, i64, &str, f64)]| -> crate::proc::Table {
+            rows.iter()
+                .map(|&(pid, ppid, name, started)| (pid, crate::proc::Proc { pid, ppid, name: name.into(), started, ..Default::default() }))
+                .collect()
+        };
+        // Idle Git Bash: Git\bin\bash.exe -> Git\usr\bin\bash.exe + conhost.exe / OpenConsole.exe.
+        let idle_git_bash = table(&[
+            (10, 1, "bash.exe", 10.0),
+            (20, 10, "bash.exe", 10.1),
+            (21, 10, "conhost.exe", 10.0),
+            (22, 20, "OpenConsole.exe", 10.1),
+        ]);
+        assert!(!super::running_under(&idle_git_bash, 10));
+
+        // Git Bash running a foreground command (`cargo.exe` under `usr\bin\bash.exe`).
+        let busy_git_bash = table(&[
+            (10, 1, "bash.exe", 10.0),
+            (20, 10, "bash.exe", 10.1),
+            (30, 20, "cargo.exe", 15.0),
+        ]);
+        assert!(super::running_under(&busy_git_bash, 10));
+
+        // Two child bash processes (e.g. a pipeline or background subshell) count as busy.
+        let two_subshells = table(&[
+            (10, 1, "bash.exe", 10.0),
+            (20, 10, "bash.exe", 10.1),
+            (30, 20, "bash.exe", 15.0),
+            (31, 20, "bash.exe", 15.1),
+        ]);
+        assert!(super::running_under(&two_subshells, 10));
+
+        // Idle PowerShell with conhost.exe -> false; running python.exe -> true.
+        let idle_ps = table(&[(50, 1, "powershell.exe", 10.0), (51, 50, "conhost.exe", 10.0)]);
+        assert!(!super::running_under(&idle_ps, 50));
+        let busy_ps = table(&[(50, 1, "powershell.exe", 10.0), (52, 50, "python.exe", 12.0)]);
+        assert!(super::running_under(&busy_ps, 50));
+
+        // Reused PID (started earlier than parent) is ignored; missing shell is false.
+        let reused_pid = table(&[(60, 1, "powershell.exe", 100.0), (61, 60, "unrelated.exe", 50.0)]);
+        assert!(!super::running_under(&reused_pid, 60));
+        assert!(!super::running_under(&reused_pid, 404));
+    }
+
+    #[test]
+    fn should_close_idle_matches_full_policy() {
+        use super::should_close_idle;
+        // (asked, held, done, quiet, busy, background, children) -> closes
+        let rows = [
+            // Done chat: closes after 10 s idle, stays before 10 s.
+            ((false, false, true, 9.0, false, Some(false), false), false),
+            ((false, false, true, 10.5, false, Some(false), false), true),
+            // Running chat: stays while running until 600 s stale override.
+            ((false, false, false, 120.0, false, Some(false), false), false),
+            ((false, false, false, 601.0, false, Some(false), false), true),
+            // Hung child / stuck busy on a done chat: stays < 600 s, overridden at >= 600 s.
+            ((false, false, true, 100.0, false, Some(false), true), false),
+            ((false, false, true, 601.0, false, Some(false), true), true),
+            ((false, false, true, 100.0, true, Some(false), false), false),
+            ((false, false, true, 601.0, true, Some(false), false), true),
+            // Live background job: stays < 3600 s even when done; closes at >= 3600 s when done.
+            ((false, false, true, 1800.0, false, Some(true), true), false),
+            ((false, false, true, 3601.0, false, Some(true), true), true),
+            // Unknown background state (None): treated like live background.
+            ((false, false, true, 1800.0, false, None, false), false),
+            // Allow card or workflow hold always keeps the terminal.
+            ((true, false, true, 9999.0, false, Some(false), false), false),
+            ((false, true, true, 9999.0, false, Some(false), false), false),
+        ];
+        for ((asked, held, done, quiet, busy, bg, kids), want) in rows {
+            assert_eq!(should_close_idle(asked, held, done, quiet, busy, bg, kids), want, "{asked} {held} {done} {quiet} {busy} {bg:?} {kids}");
+        }
+    }
+
+    #[tokio::test]
+    async fn close_idle_and_turn_end_respect_user_terminals_holds_cards_and_running_chats() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("term-mgr-policy-{}", crate::api::uuid4()));
+        let api = crate::api::Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+
+        // User-opened terminal (no chat, from_agent = false): NEVER closed by close_idle or close_for_turn_end.
+        let user = mgr.spawn(&api, "bash", &cwd, "user", false, "", false, false, false, &[]).await;
+        let sid_user = user["session_id"].as_str().unwrap().to_string();
+        // Run-owned terminal (no chat, from_agent = true): closed after 10 s when not held.
+        let run_term = mgr.spawn(&api, "bash", &cwd, "wf", false, "", false, false, true, &[]).await;
+        let sid_run = run_term["session_id"].as_str().unwrap().to_string();
+        // Chat-owned terminals: one idle, one held, one with Allow card.
+        let chat_idle = mgr.spawn(&api, "bash", &cwd, "c1", false, "chat-a", false, false, true, &[]).await;
+        let sid_chat_idle = chat_idle["session_id"].as_str().unwrap().to_string();
+        let chat_held = mgr.spawn(&api, "bash", &cwd, "c2", false, "chat-a", false, false, true, &[]).await;
+        let sid_chat_held = chat_held["session_id"].as_str().unwrap().to_string();
+        mgr.hold(&sid_chat_held);
+        let chat_card = mgr.spawn(&api, "bash", &cwd, "c3", false, "chat-a", false, false, true, &[]).await;
+        let sid_chat_card = chat_card["session_id"].as_str().unwrap().to_string();
+        let pending = mgr.request(&api, &sid_chat_card, "echo hi", "ducky_terminal_run", "chat-a", false, true, true, 30.0).unwrap();
+
+        let empty_procs = crate::proc::Table::new();
+        let future_15s = super::now() + 15.0;
+        let running = HashSet::from(["chat-a".to_string()]);
+        // While chat-a is running, chat-a's idle terminal stays at +15 s, while unheld run_owned closes.
+        let closed = mgr.close_idle_with(&api, future_15s, &running, &empty_procs);
+        assert_eq!(closed, vec![sid_run.clone()]);
+        assert!(mgr.get(&sid_user).is_some());
+        assert!(mgr.get(&sid_chat_idle).is_some());
+
+        // Turn-end closes chat-a's idle terminal immediately, while keeping held, Allow card, and user terminal.
+        let ended = mgr.close_for_turn_end_with(&api, "chat-a", &empty_procs);
+        assert_eq!(ended, vec![sid_chat_idle.clone()]);
+        assert!(mgr.get(&sid_chat_idle).is_none());
+        assert!(mgr.get(&sid_chat_held).is_some());
+        assert!(mgr.get(&sid_chat_card).is_some());
+        assert!(mgr.get(&sid_user).is_some());
+
+        // Even 2 hours later, user-opened terminal is NEVER touched by close_idle.
+        let closed_later = mgr.close_idle_with(&api, super::now() + 7200.0, &HashSet::new(), &empty_procs);
+        assert!(closed_later.is_empty());
+        assert!(mgr.get(&sid_user).is_some());
+
+        // Clean up test sessions.
+        let _ = mgr.reject(&api, &pending.request_id, "done");
+        mgr.let_go(&sid_chat_held);
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn spawn_populates_owner_counts_agent_owned_and_emits_terminal_busy() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("term-mgr-meta-{}", crate::api::uuid4()));
+        let api = crate::api::Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+
+        let mut cursor = api.push.head();
+        let user = mgr.spawn(&api, "bash", &cwd, "user", false, "", false, false, false, &[]).await;
+        let wf = mgr.spawn_with_owner(&api, "bash", &cwd, "wf", false, "", false, false, true, "Workflow: Release", &[]).await;
+        let chat = mgr.spawn_with_owner(&api, "bash", &cwd, "agent", false, "chat-x", false, false, true, "Fallback Owner", &[]).await;
+
+        assert_eq!(user["owner"], "");
+        assert_eq!(wf["owner"], "Workflow: Release");
+        assert_eq!(chat["owner"], "Fallback Owner");
+        assert_eq!(mgr.counts(), (3, 2));
+
+        // Running a foreground command flips busy true -> false and emits terminal_busy events.
+        let sid = wf["session_id"].as_str().unwrap().to_string();
+        let session = mgr.get(&sid).unwrap();
+        let ran = session.run_command("echo busy-check", false, 30.0).await;
+        assert_eq!(ran["ok"], true, "{ran}");
+
+        let mut saw_true = false;
+        let mut saw_false = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !(saw_true && saw_false) && tokio::time::Instant::now() < deadline {
+            let page = api.push.poll(cursor, std::time::Duration::from_millis(200)).await;
+            cursor = page.cursor;
+            for ev in page.events {
+                if ev["type"] == "terminal_busy" && ev["session_id"] == sid {
+                    if ev["busy"] == true {
+                        saw_true = true;
+                    } else if ev["busy"] == false {
+                        saw_false = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_true, "expected terminal_busy(true) push event");
+        assert!(saw_false, "expected terminal_busy(false) push event");
+
+        mgr.shutdown_all(&api);
+        assert_eq!(mgr.counts(), (0, 0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -380,7 +380,8 @@ fn linux_table(root: &std::path::Path) -> Table {
         let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else { continue };
         let mut name = stat[open + 1..close].to_string();
         let f: Vec<&str> = stat[close + 1..].split_whitespace().collect();
-        if f.len() < 22 {
+        // Skip defunct/zombie processes (`Z`): they have already exited and must not look like running children.
+        if f.len() < 22 || f[0] == "Z" {
             continue;
         }
         if name.len() == 15 {
@@ -555,6 +556,12 @@ mod tests {
         std::fs::write(dir.join("stat"), format!("42 (a (long) name12) {fields}\n")).unwrap();
         std::fs::write(dir.join("status"), "Name:\ta (long) name12\nVmRSS:\t    2048 kB\nRssAnon:\t    1024 kB\n").unwrap();
         std::fs::write(dir.join("cmdline"), "/opt/x/a (long) name1234\0--flag\0").unwrap();
+        // A zombie process (`Z`) must be excluded so it cannot hold a shell open as a live child.
+        let zombie = root.join("43");
+        std::fs::create_dir_all(&zombie).unwrap();
+        let zfields = "Z 42 42 42 0 -1 4194304 100 0 0 0 0 0 0 0 20 0 1 0 510 0 0 18446744073709551615";
+        std::fs::write(zombie.join("stat"), format!("43 (defunct-cmd) {zfields}\n")).unwrap();
+        std::fs::write(zombie.join("status"), "Name:\tdefunct-cmd\nState:\tZ (zombie)\n").unwrap();
         let procs = linux_table(&root);
         std::fs::remove_dir_all(&root).unwrap();
         let expected = Proc { pid: 42, ppid: 7, name: "a (long) name1234".into(), rss: 2_097_152, private: 1_048_576, threads: 3, handles: 0, cpu_s: 3.0, started: 1005.0 };

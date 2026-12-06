@@ -139,6 +139,7 @@ fn call_tool(run: &Runner, cfg: &Fields, payload: &Fields) -> Fields {
     }
     let typed = super::super::grants::typed_command(&name, cfg, &raw, &run.typed_args, run.running_local());
     let mut called = invoke_tool(&run.rt, &name, template(&raw, payload), run.grant(typed));
+    super::track_opened_terminal(&run.terminals, &name, &called);
     let result = called.get("result").cloned().unwrap_or(Value::Null);
     let shown = match result.get("text") {
         Some(Value::String(t)) => t.clone(),

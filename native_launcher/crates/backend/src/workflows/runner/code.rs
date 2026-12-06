@@ -62,6 +62,8 @@ struct CodeHost {
     targets: Vec<(String, String, String)>,
     counter: usize,
     run_chat: String,
+    workflow_name: String,
+    terminals: super::TerminalStack,
     /// `_typed`: the plain string literals of this approved Local code; a
     /// `ducky_terminal_run` command that is one of them runs without the card.
     literals: std::collections::HashSet<String>,
@@ -159,8 +161,9 @@ impl Host for CodeHost {
                     Some(command) if tool == "ducky_terminal_run" && !command.trim().is_empty() && self.literals.contains(command) => command.to_string(),
                     _ => String::new(),
                 };
-                let grant = crate::workflows::grants::Grant { typed_command: typed, run_chat: self.run_chat.clone() };
+                let grant = crate::workflows::grants::Grant { typed_command: typed, run_chat: self.run_chat.clone(), workflow_name: self.workflow_name.clone() };
                 let called = super::steps::invoke_tool(&self.rt, &tool, Value::Object(args), grant);
+                super::track_opened_terminal(&self.terminals, &tool, &called);
                 if called.get("ok") != Some(&Value::Bool(true)) {
                     return Err(Some(text(called.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| format!("{tool} failed")));
                 }
@@ -271,6 +274,8 @@ fn run_code(run: &mut Runner, node: &Value, ctx: &Fields, inputs: &Fields, draft
         targets: run.log_targets(&nid),
         counter: 0,
         run_chat: run.run_chat.clone(),
+        workflow_name: run.current_workflow_name(),
+        terminals: run.terminals.clone(),
         literals,
     };
     let setup = Settings {

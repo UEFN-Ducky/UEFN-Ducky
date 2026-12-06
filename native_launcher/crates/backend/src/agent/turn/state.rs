@@ -50,6 +50,8 @@ struct State {
 pub struct Runs {
     state: Mutex<State>,
     idle: Notify,
+    #[cfg(test)]
+    test_api: Mutex<Option<Arc<crate::api::Api>>>,
 }
 
 pub static RUNS: LazyLock<Arc<Runs>> = LazyLock::new(Arc::default);
@@ -92,14 +94,28 @@ impl Runs {
     }
 
     fn finished(&self, conv_id: &str, run_id: &str) {
-        {
+        let close_terminals = {
             let mut state = self.lock();
             state.live.remove(run_id);
-            if state.sessions.get(conv_id).is_some_and(|s| s.run_id == run_id) {
+            let ended = state.sessions.get(conv_id).is_some_and(|s| s.run_id == run_id);
+            if ended {
                 state.sessions.remove(conv_id);
             }
-        }
+            ended && !state.pending.contains_key(conv_id) && !state.person_sends.contains_key(conv_id)
+        };
         self.idle.notify_waiters();
+        if close_terminals {
+            #[cfg(test)]
+            let api = self.test_api.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| crate::bridge::island_host::app().cloned());
+            #[cfg(not(test))]
+            let api = crate::bridge::island_host::app().cloned();
+            if let Some(api) = api {
+                let conv = conv_id.to_string();
+                tokio::spawn(async move {
+                    crate::terminals::manager::MANAGER.close_for_turn_end(&api, &conv).await;
+                });
+            }
+        }
     }
 
     pub fn is_running(&self, conv_id: &str) -> bool {
@@ -286,5 +302,42 @@ mod tests {
         assert_eq!(runs.hold_for_model("d", json!({"text": "m11"})), HELD_MAX);
         assert_eq!(runs.release_held("d")[0]["text"], "m2");
         runs.cancel("c", true);
+    }
+
+    #[tokio::test]
+    async fn turn_end_closes_chat_terminals_unless_another_turn_is_queued() {
+        use crate::terminals::manager::MANAGER;
+        let dir = std::env::temp_dir().join(format!("turn-end-term-{}", crate::api::uuid4()));
+        let api = crate::api::Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let runs = Arc::new(Runs::default());
+        *runs.test_api.lock().unwrap() = Some(api.clone());
+
+        // 1) Normal turn end with no queued turns closes the chat's terminal automatically.
+        let conv1 = format!("turn-end-{}", crate::api::uuid4());
+        let t1 = MANAGER.spawn(&api, "bash", &cwd, "t1", false, &conv1, false, false, true, &[]).await;
+        let sid1 = t1["session_id"].as_str().unwrap().to_string();
+        runs.start(&conv1, "r1", |_| async {}).unwrap();
+        assert!(runs.wait_for_idle(&conv1, Duration::from_secs(5)).await);
+        for _ in 0..50 {
+            if MANAGER.get(&sid1).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(MANAGER.get(&sid1).is_none(), "terminal should close on turn end");
+
+        // 2) Turn end with a queued follow-up turn keeps the chat's terminal open.
+        let conv2 = format!("turn-queued-{}", crate::api::uuid4());
+        let t2 = MANAGER.spawn(&api, "bash", &cwd, "t2", false, &conv2, false, false, true, &[]).await;
+        let sid2 = t2["session_id"].as_str().unwrap().to_string();
+        runs.start(&conv2, "r2", |cancel| async move { cancel.wait().await }).unwrap();
+        runs.queue_pending(&conv2, "follow up");
+        runs.cancel(&conv2, false);
+        assert!(runs.wait_for_idle(&conv2, Duration::from_secs(5)).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(MANAGER.get(&sid2).is_some(), "queued turn must keep terminal open");
+        let _ = MANAGER.kill(&api, &sid2, false);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -55,10 +55,19 @@ const ACTION_TYPES: [&str; 28] = [
     "uefn.player.wait", "uefn.log.expect", "fortnite.servers", "notify.message", "ui.spotlight", "code.js",
 ];
 
-/// The runs of this process still going: workflow id → run id → its Stop flag.
-static ACTIVE: LazyLock<Mutex<HashMap<String, HashMap<String, Arc<AtomicBool>>>>> = LazyLock::new(Default::default);
+pub(super) type HeldTerminals = Arc<Mutex<Vec<String>>>;
+pub(super) type TerminalStack = Arc<Mutex<Vec<HeldTerminals>>>;
 
-fn active() -> std::sync::MutexGuard<'static, HashMap<String, HashMap<String, Arc<AtomicBool>>>> {
+struct ActiveRun {
+    cancel: Arc<AtomicBool>,
+    api: Option<Arc<Api>>,
+    terminals: Option<TerminalStack>,
+}
+
+/// The runs of this process still going: workflow id → run id → its Stop handle.
+static ACTIVE: LazyLock<Mutex<HashMap<String, HashMap<String, ActiveRun>>>> = LazyLock::new(Default::default);
+
+fn active() -> std::sync::MutexGuard<'static, HashMap<String, HashMap<String, ActiveRun>>> {
     ACTIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -74,18 +83,45 @@ pub fn stop(data_dir: &std::path::Path, workflow_id: &str, run_id: &str) -> bool
     stop_here(workflow_id, run_id) || elsewhere
 }
 
-fn stop_here(workflow_id: &str, run_id: &str) -> bool {
-    let runs = active();
-    let flags: Vec<&Arc<AtomicBool>> = runs.get(workflow_id.trim()).into_iter().flatten().filter(|(rid, _)| run_id.is_empty() || *rid == run_id).map(|(_, flag)| flag).collect();
-    for flag in &flags {
-        flag.store(true, Ordering::SeqCst);
+fn drain_tracked_terminals(stack: &TerminalStack) -> Vec<String> {
+    let frames: Vec<HeldTerminals> = stack.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let mut ids = Vec::new();
+    for frame in frames {
+        let mut held = frame.lock().unwrap_or_else(|p| p.into_inner());
+        ids.extend(held.drain(..));
     }
-    !flags.is_empty()
+    ids
 }
 
-fn register(data_dir: &std::path::Path, wid: &str, run_id: &str, cancel: &Arc<AtomicBool>) {
+fn stop_here(workflow_id: &str, run_id: &str) -> bool {
+    let to_kill: Vec<(Arc<Api>, Vec<String>)>;
+    let found = {
+        let runs = active();
+        let matched: Vec<&ActiveRun> = runs.get(workflow_id.trim()).into_iter().flatten().filter(|(rid, _)| run_id.is_empty() || *rid == run_id).map(|(_, active)| active).collect();
+        let mut kills = Vec::new();
+        for entry in &matched {
+            entry.cancel.store(true, Ordering::SeqCst);
+            if let (Some(api), Some(stack)) = (&entry.api, &entry.terminals) {
+                let ids = drain_tracked_terminals(stack);
+                if !ids.is_empty() {
+                    kills.push((api.clone(), ids));
+                }
+            }
+        }
+        to_kill = kills;
+        !matched.is_empty()
+    };
+    for (api, ids) in to_kill {
+        for sid in ids {
+            crate::terminals::manager::MANAGER.release_workflow_terminal(&api, &sid, true);
+        }
+    }
+    found
+}
+
+fn register_run(data_dir: &std::path::Path, wid: &str, run_id: &str, cancel: &Arc<AtomicBool>, api: Option<Arc<Api>>, terminals: Option<TerminalStack>) {
     live_runs::start(data_dir, wid, run_id);
-    active().entry(wid.into()).or_default().insert(run_id.into(), cancel.clone());
+    active().entry(wid.into()).or_default().insert(run_id.into(), ActiveRun { cancel: cancel.clone(), api, terminals });
 }
 
 fn unregister(wid: &str, run_id: &str) {
@@ -94,6 +130,78 @@ fn unregister(wid: &str, run_id: &str) {
         of.remove(run_id);
         if of.is_empty() {
             runs.remove(wid);
+        }
+    }
+}
+
+/// Track a terminal opened by `ducky_terminal_open` in the active workflow/sub-workflow scope
+/// and hold it in [`crate::terminals::manager::MANAGER`] so the idle reaper never closes it
+/// mid-run. If an enclosing scope already owns `session_id` (e.g. reused), leave ownership there.
+pub(super) fn track_terminal_in(stack: &TerminalStack, session_id: &str) {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    crate::terminals::manager::MANAGER.hold(sid);
+    let frames = stack.lock().unwrap_or_else(|p| p.into_inner());
+    let already_tracked = frames.iter().any(|frame| frame.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|id| id == sid));
+    if already_tracked {
+        return;
+    }
+    if let Some(top) = frames.last() {
+        top.lock().unwrap_or_else(|p| p.into_inner()).push(sid.to_string());
+    }
+}
+
+/// Intercept successful `ducky_terminal_open` tool outputs from `tool.call` and `code.js`.
+pub(super) fn track_opened_terminal(stack: &TerminalStack, tool: &str, called: &Fields) {
+    if tool != "ducky_terminal_open" || called.get("ok") != Some(&Value::Bool(true)) {
+        return;
+    }
+    let sid = called
+        .get("result")
+        .and_then(|r| r.get("data"))
+        .and_then(|d| d.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !sid.is_empty() {
+        track_terminal_in(stack, sid);
+    }
+}
+
+/// Drop-safe scope for terminals opened during one workflow, sub-workflow, single-node, or
+/// code-draft run. Releases holds and closes terminals on success, failure, panic, or Stop.
+pub(super) struct TerminalScopeGuard {
+    api: Arc<Api>,
+    cancel: Arc<AtomicBool>,
+    stack: TerminalStack,
+    frame: HeldTerminals,
+}
+
+impl TerminalScopeGuard {
+    fn enter(run: &Runner) -> Self {
+        let frame = Arc::new(Mutex::new(Vec::new()));
+        run.terminals.lock().unwrap_or_else(|p| p.into_inner()).push(frame.clone());
+        Self { api: run.api.clone(), cancel: run.cancel.clone(), stack: run.terminals.clone(), frame }
+    }
+}
+
+impl Drop for TerminalScopeGuard {
+    fn drop(&mut self) {
+        {
+            let mut stack = self.stack.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) = stack.iter().rposition(|f| Arc::ptr_eq(f, &self.frame)) {
+                stack.remove(pos);
+            }
+        }
+        let ids: Vec<String> = {
+            let mut held = self.frame.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *held)
+        };
+        let cancelled = self.cancel.load(Ordering::SeqCst);
+        for sid in ids {
+            crate::terminals::manager::MANAGER.release_workflow_terminal(&self.api, &sid, cancelled);
         }
     }
 }
@@ -109,6 +217,8 @@ pub struct Runner {
     starters: HashSet<String>,
     /// Workflows running, outermost first (a Run workflow step adds one).
     pub stack: Vec<String>,
+    /// Display names corresponding to `stack`, outermost first.
+    pub workflow_names: Vec<String>,
     /// The (workflow, run) whose editor lights up the step running now.
     pub live: Option<(String, String)>,
     output_parents: Vec<(String, String, String)>,
@@ -120,6 +230,8 @@ pub struct Runner {
     pub run_chat: String,
     /// `_TYPED_ARGS`: the values typed into the Run workflow steps this run is inside.
     pub typed_args: Fields,
+    /// Per-scope terminals opened via `ducky_terminal_open` (held and auto-closed on scope exit).
+    pub(super) terminals: TerminalStack,
 }
 
 impl Runner {
@@ -129,7 +241,7 @@ impl Runner {
         let mut starters: HashSet<String> = super::catalog::BUILTIN.iter().filter(|n| n.get("role").and_then(Value::as_str) == Some("starter")).map(|n| text(n.get("type"))).collect();
         starters.extend(BUILTIN_STARTERS.iter().filter(|t| **t != "flow.input").map(|t| t.to_string()));
         starters.extend(trigger_types(&found));
-        Runner { api, rt, cancel: Arc::new(AtomicBool::new(false)), specs, starters, stack: Vec::new(), live: None, output_parents: Vec::new(), person, seats: Fields::new(), run_chat: String::new(), typed_args: Fields::new() }
+        Runner { api, rt, cancel: Arc::new(AtomicBool::new(false)), specs, starters, stack: Vec::new(), workflow_names: Vec::new(), live: None, output_parents: Vec::new(), person, seats: Fields::new(), run_chat: String::new(), typed_args: Fields::new(), terminals: Arc::new(Mutex::new(Vec::new())) }
     }
 
     /// `_running_local`: the workflow running now is a Local one.
@@ -137,9 +249,14 @@ impl Runner {
         self.stack.last().and_then(|wid| self.workflow(wid)).is_some_and(|wf| Some(text(wf["owner"].get("kind"))).filter(|k| !k.is_empty()).unwrap_or_else(|| store::LOCAL.into()) == store::LOCAL)
     }
 
+    /// Current workflow display name ('' if none).
+    pub fn current_workflow_name(&self) -> String {
+        self.workflow_names.last().cloned().unwrap_or_default()
+    }
+
     /// What a tool call this run makes now may skip the card for.
     pub fn grant(&self, typed_command: String) -> super::grants::Grant {
-        super::grants::Grant { typed_command, run_chat: self.run_chat.clone() }
+        super::grants::Grant { typed_command, run_chat: self.run_chat.clone(), workflow_name: self.current_workflow_name() }
     }
 
     /// Stop was pressed here, or in another process (its `.stop` file).
@@ -980,21 +1097,26 @@ pub fn run_workflow(api: Arc<Api>, rt: Handle, workflow_id: &str, start: Start) 
     }
     ctx.entry("files").or_insert_with(|| json!([]));
     run.stack.push(wid.clone());
+    run.workflow_names.push(text(wf.get("name")));
     let run_id = Some(start.run_id).filter(|r| !r.is_empty()).unwrap_or_else(short_id);
     run.live = Some((wid.clone(), run_id.clone()));
-    register(run.api.repos.data_dir(), &wid, &run_id, &run.cancel);
+    register_run(run.api.repos.data_dir(), &wid, &run_id, &run.cancel, Some(run.api.clone()), Some(run.terminals.clone()));
     let started = now();
     announce_run(&run, &wf, "working", "Running", &run_id, &caller);
     let plan = fill_labels(plan_steps(&run, &mut flow, &starts), &nodes, &ctx);
     run.push(json!({"type": "workflow_run", "id": wid, "run": run_id, "state": "started", "conv": caller, "name": text(wf.get("name")), "plan": plan}));
-    let (_walked, mut ok, mut error, _seen) = if starts.is_empty() { (Vec::new(), true, String::new(), 0) } else { walk(&mut run, &mut flow, &mut ctx, &starts, "", 0, "") };
-    if ok {
-        (ok, error) = flow.run_sinks(&mut run, &mut ctx);
-    }
-    if !ok && !run.cancelled() {
-        let ran: HashSet<String> = flow.order.iter().map(|st| text(st.get("id"))).collect();
-        steps::on_failure(&run, &flow.nodes, &ran, &flow.order, &error, &ctx);
-    }
+    let (ok, error) = {
+        let _terminal_scope = TerminalScopeGuard::enter(&run);
+        let (_walked, mut ok, mut error, _seen) = if starts.is_empty() { (Vec::new(), true, String::new(), 0) } else { walk(&mut run, &mut flow, &mut ctx, &starts, "", 0, "") };
+        if ok {
+            (ok, error) = flow.run_sinks(&mut run, &mut ctx);
+        }
+        if !ok && !run.cancelled() {
+            let ran: HashSet<String> = flow.order.iter().map(|st| text(st.get("id"))).collect();
+            steps::on_failure(&run, &flow.nodes, &ran, &flow.order, &error, &ctx);
+        }
+        (ok, error)
+    };
     let mut steps = flow.order.clone();
     if !flow.warnings.is_empty() {
         let joined = flow.warnings.join(" ");
@@ -1104,14 +1226,19 @@ fn call_workflow(run: &mut Runner, cfg: &Fields, payload: &Fields, wired: &Field
     let typed = super::grants::typed_args(&args, wired, &run.typed_args, run.running_local());
     let outer_typed = std::mem::replace(&mut run.typed_args, typed);
     run.stack.push(wid.clone());
+    run.workflow_names.push(text(wf.get("name")));
     let parent = run.live.clone();
     let run_id = short_id();
     run.live = Some((wid.clone(), run_id.clone()));
     let started = now();
-    let (_walked, mut ok, mut error, _seen) = if starts.is_empty() { (Vec::new(), true, String::new(), 0) } else { walk(run, &mut flow, &mut ctx, &starts, "", 0, "") };
-    if ok {
-        (ok, error) = flow.run_sinks(run, &mut ctx);
-    }
+    let (_walked, mut ok, mut error, _seen) = {
+        let _terminal_scope = TerminalScopeGuard::enter(run);
+        let (walked, mut ok, mut error, seen) = if starts.is_empty() { (Vec::new(), true, String::new(), 0) } else { walk(run, &mut flow, &mut ctx, &starts, "", 0, "") };
+        if ok {
+            (ok, error) = flow.run_sinks(run, &mut ctx);
+        }
+        (walked, ok, error, seen)
+    };
     let steps = flow.order.clone();
     if ok && !ctx.contains_key(RETURN_KEY) && has_return {
         error = ended_failed(&steps, &flow);
@@ -1119,6 +1246,7 @@ fn call_workflow(run: &mut Runner, cfg: &Fields, payload: &Fields, wired: &Field
     }
     run.live = parent.clone();
     run.stack.pop();
+    run.workflow_names.pop();
     run.typed_args = outer_typed;
     let mut record = json!({"run": run_id, "started": started, "ended": now(), "ok": ok, "error": error, "trigger_id": "workflow.call", "steps": steps});
     if let Some((pw, pr)) = &parent {
@@ -1211,24 +1339,28 @@ pub fn run_node(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &str, per
     ctx.insert("files".into(), json!([]));
     ctx.insert("nodes".into(), Value::Object(flow.outputs.clone()));
     run.stack.push(wid.clone());
+    run.workflow_names.push(text(wf.get("name")));
     let run_id = short_id();
     run.live = Some((wid.clone(), run_id.clone()));
-    register(run.api.repos.data_dir(), &wid, &run_id, &run.cancel);
+    register_run(run.api.repos.data_dir(), &wid, &run_id, &run.cancel, Some(run.api.clone()), Some(run.terminals.clone()));
     let started = now();
     run.push(json!({"type": "workflow_run", "id": wid, "run": run_id, "state": "started", "conv": "", "name": text(wf.get("name")),
         "plan": [{"node": nid, "label": flow.name(&nid), "type": text(node.get("type"))}]}));
-    let step = if flow.is_step(&run, &nid) {
-        run.live_step(&nid, "running", "", &flow.name(&nid), "");
-        let step = match flow.resolve(&mut run, &node, &mut ctx) {
-            Err(why) => failed_step(&nid, &text(node.get("type")), &flow.name(&nid), &why),
-            Ok(inputs) => exec(&mut run, &node, &ctx, inputs),
-        };
-        flow.order.push(step.clone());
-        flow.record(&run, &nid, &step, &mut ctx);
-        run.live_step(&nid, if ok_of(&step) { "ok" } else { "error" }, "", "", &error_of(&step));
-        step
-    } else {
-        flow.run_data(&mut run, &nid, &mut ctx)
+    let step = {
+        let _terminal_scope = TerminalScopeGuard::enter(&run);
+        if flow.is_step(&run, &nid) {
+            run.live_step(&nid, "running", "", &flow.name(&nid), "");
+            let step = match flow.resolve(&mut run, &node, &mut ctx) {
+                Err(why) => failed_step(&nid, &text(node.get("type")), &flow.name(&nid), &why),
+                Ok(inputs) => exec(&mut run, &node, &ctx, inputs),
+            };
+            flow.order.push(step.clone());
+            flow.record(&run, &nid, &step, &mut ctx);
+            run.live_step(&nid, if ok_of(&step) { "ok" } else { "error" }, "", "", &error_of(&step));
+            step
+        } else {
+            flow.run_data(&mut run, &nid, &mut ctx)
+        }
     };
     let ok = ok_of(&step);
     let error = if ok { String::new() } else { format!("{}: {}", flow.name(&nid), Some(error_of(&step)).filter(|e| !e.is_empty()).unwrap_or_else(|| "failed".into())) };
@@ -1339,9 +1471,13 @@ pub fn run_code_draft(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &st
     ctx.insert("files".into(), json!([]));
     let inputs = draft.inputs.clone().unwrap_or_else(|| last_inputs(&wf, &nid));
     run.stack.push(wid.clone());
+    run.workflow_names.push(text(wf.get("name")));
     let run_id = short_id();
-    register(run.api.repos.data_dir(), &wid, &run_id, &run.cancel);
-    let (step, calls) = code::step_with(&mut run, &node, &ctx, &inputs, &code::Draft { code: draft.code, settings: draft.settings, dry_run: draft.dry_run });
+    register_run(run.api.repos.data_dir(), &wid, &run_id, &run.cancel, Some(run.api.clone()), Some(run.terminals.clone()));
+    let (step, calls) = {
+        let _terminal_scope = TerminalScopeGuard::enter(&run);
+        code::step_with(&mut run, &node, &ctx, &inputs, &code::Draft { code: draft.code, settings: draft.settings, dry_run: draft.dry_run })
+    };
     unregister(&wid, &run_id);
     let ok = step.get("ok") == Some(&Value::Bool(true));
     let error = if ok {
@@ -1494,11 +1630,109 @@ mod tests {
     fn stop_reaches_registered_runs() {
         let flag = Arc::new(AtomicBool::new(false));
         let dir = std::env::temp_dir().join(format!("wf-stop-{}", uuid4()));
-        register(&dir, "wf-stop-test", "r1", &flag);
+        register_run(&dir, "wf-stop-test", "r1", &flag, None, None);
         assert!(stop_here("wf-stop-test", ""));
         assert!(flag.load(Ordering::SeqCst));
         unregister("wf-stop-test", "r1");
         assert!(!stop_here("wf-stop-test", ""));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn workflow_terminal_scopes_hold_close_nest_and_cancel() {
+        use crate::terminals::manager::MANAGER;
+        let make_run = |api: Arc<Api>| Runner {
+            api,
+            rt: Handle::current(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            specs: Fields::new(),
+            starters: HashSet::new(),
+            stack: Vec::new(),
+            workflow_names: Vec::new(),
+            live: None,
+            output_parents: Vec::new(),
+            person: true,
+            seats: Fields::new(),
+            run_chat: String::new(),
+            typed_args: Fields::new(),
+            terminals: Arc::new(Mutex::new(Vec::new())),
+        };
+        let dir = std::env::temp_dir().join(format!("wf-term-scope-{}", uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+
+        // 1) Normal scope exit releases hold and closes tracked terminal (as opened by tool.call / code.js).
+        let run = make_run(api.clone());
+        let opened = MANAGER.spawn(&api, "bash", &cwd, "wf-normal", false, "", false, false, true, &[]).await;
+        let sid_normal = opened["session_id"].as_str().unwrap().to_string();
+        let tool_out: Fields = serde_json::from_value(json!({"ok": true, "result": {"data": {"ok": true, "session_id": sid_normal}}})).unwrap();
+        {
+            let _scope = TerminalScopeGuard::enter(&run);
+            track_opened_terminal(&run.terminals, "ducky_terminal_open", &tool_out);
+            assert!(MANAGER.is_held(&sid_normal));
+            assert!(MANAGER.get(&sid_normal).is_some());
+        }
+        assert!(!MANAGER.is_held(&sid_normal));
+        assert!(MANAGER.get(&sid_normal).is_none());
+
+        // 2) Nested sub-workflow scope: inner terminal closes when inner exits, outer stays held
+        //    (even if inner re-tracks the outer terminal ID), and outer closes when outer exits.
+        let outer = MANAGER.spawn(&api, "bash", &cwd, "wf-outer", false, "", false, false, true, &[]).await;
+        let inner = MANAGER.spawn(&api, "bash", &cwd, "wf-inner", false, "", false, false, true, &[]).await;
+        let sid_outer = outer["session_id"].as_str().unwrap().to_string();
+        let sid_inner = inner["session_id"].as_str().unwrap().to_string();
+        {
+            let _outer_scope = TerminalScopeGuard::enter(&run);
+            track_terminal_in(&run.terminals, &sid_outer);
+            {
+                let _inner_scope = TerminalScopeGuard::enter(&run);
+                track_terminal_in(&run.terminals, &sid_outer); // reused from outer: must stay owned by outer
+                track_terminal_in(&run.terminals, &sid_inner);
+                assert!(MANAGER.is_held(&sid_outer) && MANAGER.is_held(&sid_inner));
+            }
+            // Inner closed, outer still open and held.
+            assert!(MANAGER.get(&sid_inner).is_none());
+            assert!(MANAGER.get(&sid_outer).is_some() && MANAGER.is_held(&sid_outer));
+        }
+        assert!(MANAGER.get(&sid_outer).is_none() && !MANAGER.is_held(&sid_outer));
+
+        // 3) Panic inside scope still drops guard and closes terminal.
+        let panic_term = MANAGER.spawn(&api, "bash", &cwd, "wf-panic", false, "", false, false, true, &[]).await;
+        let sid_panic = panic_term["session_id"].as_str().unwrap().to_string();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _scope = TerminalScopeGuard::enter(&run);
+            track_terminal_in(&run.terminals, &sid_panic);
+            assert!(MANAGER.is_held(&sid_panic));
+            panic!("boom");
+        }));
+        assert!(panic_res.is_err());
+        assert!(MANAGER.get(&sid_panic).is_none() && !MANAGER.is_held(&sid_panic));
+
+        // 4) Normal exit preserves a terminal waiting on an Allow card (releasing only the hold),
+        //    whereas Stop (`stop_here`) force-closes it immediately.
+        let card_term = MANAGER.spawn(&api, "bash", &cwd, "wf-card", false, "", false, false, true, &[]).await;
+        let sid_card = card_term["session_id"].as_str().unwrap().to_string();
+        let pending = MANAGER.request(&api, &sid_card, "echo hi", "ducky_terminal_run", "", false, true, true, 30.0).unwrap();
+        {
+            let _scope = TerminalScopeGuard::enter(&run);
+            track_terminal_in(&run.terminals, &sid_card);
+        }
+        assert!(!MANAGER.is_held(&sid_card));
+        assert!(MANAGER.get(&sid_card).is_some(), "Allow card must keep terminal on normal exit");
+        let _ = MANAGER.reject(&api, &pending.request_id, "test cleanup");
+        let _ = MANAGER.kill(&api, &sid_card, false);
+
+        // 5) Stop (`stop_here`) immediately kills held terminals even if an Allow card is pending.
+        let cancel_run = make_run(api.clone());
+        let stop_term = MANAGER.spawn(&api, "bash", &cwd, "wf-stop", false, "", false, false, true, &[]).await;
+        let sid_stop = stop_term["session_id"].as_str().unwrap().to_string();
+        let _ = MANAGER.request(&api, &sid_stop, "echo hi", "ducky_terminal_run", "", false, true, true, 30.0).unwrap();
+        let _scope = TerminalScopeGuard::enter(&cancel_run);
+        track_terminal_in(&cancel_run.terminals, &sid_stop);
+        register_run(&dir, "wf-cancel-term", "r-stop", &cancel_run.cancel, Some(api.clone()), Some(cancel_run.terminals.clone()));
+        assert!(stop_here("wf-cancel-term", "r-stop"));
+        assert!(MANAGER.get(&sid_stop).is_none(), "Stop must force-kill held workflow terminals immediately");
+        unregister("wf-cancel-term", "r-stop");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

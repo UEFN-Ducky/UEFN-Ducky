@@ -124,7 +124,25 @@ async fn ducky_terminal_open(args: Value, who: Value) -> Value {
         Err(out) => return reply(&args, &out),
     };
     let shell = Some(arg_str(&args, "shell")).filter(|s| !s.is_empty()).unwrap_or_else(|| "bash".into());
-    let out = MANAGER.spawn(api, &shell, &arg_str(&args, "cwd"), &arg_str(&args, "title"), true, &chat(&args, &who), true, false, true, &[]).await;
+    let conv_id = chat(&args, &who);
+    let owner_hint = if conv_id.is_empty() && crate::workflows::grants::in_workflow(&who) {
+        let run_chat = crate::workflows::grants::run_chat(&who);
+        let chat_title = if !run_chat.is_empty() {
+            crate::agent::plans::team::chat(api, &run_chat)
+                .await
+                .and_then(|c| c.get("title").and_then(Value::as_str).map(|t| t.trim().to_string()))
+                .filter(|t| !t.is_empty())
+        } else {
+            None
+        };
+        chat_title.unwrap_or_else(|| {
+            let wf = crate::workflows::grants::workflow_name(&who);
+            if wf.trim().is_empty() { "Workflow".into() } else { format!("Workflow: {}", wf.trim()) }
+        })
+    } else {
+        String::new()
+    };
+    let out = MANAGER.spawn_with_owner(api, &shell, &arg_str(&args, "cwd"), &arg_str(&args, "title"), true, &conv_id, true, false, true, &owner_hint, &[]).await;
     reply(&args, &out)
 }
 
@@ -206,7 +224,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_typed_command_of_a_held_grant_skips_the_card() {
         use crate::workflows::grants::{hold, Grant};
-        let held = hold(Grant { typed_command: "npm test".into(), run_chat: String::new() });
+        let held = hold(Grant { typed_command: "npm test".into(), ..Default::default() });
         assert!(super::auto_approved(&held.identity(), "", "npm test").await);
         assert!(!super::auto_approved(&held.identity(), "", "npm run build").await);
         let who = held.identity();

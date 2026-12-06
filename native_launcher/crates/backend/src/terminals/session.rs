@@ -43,6 +43,59 @@ fn under(procs: &crate::proc::Table, shell_pid: i64) -> HashSet<i64> {
     crate::proc::tree(procs, shell_pid).into_iter().skip(1).collect()
 }
 
+pub(crate) fn is_console_host(name: &str) -> bool {
+    name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("openconsole.exe")
+}
+
+/// Direct children of `pid` that started at or after it, excluding Windows console hosts.
+pub(crate) fn non_console_children(procs: &crate::proc::Table, pid: i64) -> Vec<i64> {
+    let Some(parent) = procs.get(&pid) else { return Vec::new() };
+    procs
+        .values()
+        .filter(|proc| proc.ppid == pid && proc.pid != pid && proc.started >= parent.started && !is_console_host(&proc.name))
+        .map(|proc| proc.pid)
+        .collect()
+}
+
+/// Follow a same-name launcher -> shell shim chain (e.g. Git for Windows'
+/// `Git\bin\bash.exe` -> `Git\usr\bin\bash.exe`), ignoring console hosts.
+/// Bounded to 8 hops, matching Python's `shell_has_foreground_child`.
+pub(crate) fn real_shell_pid(procs: &crate::proc::Table, pid: i64) -> i64 {
+    let mut cur = pid;
+    for _ in 0..8 {
+        let Some(parent) = procs.get(&cur) else { break };
+        let kids = non_console_children(procs, cur);
+        if kids.len() == 1 && procs.get(&kids[0]).is_some_and(|kid| !parent.name.is_empty() && kid.name.eq_ignore_ascii_case(&parent.name)) {
+            cur = kids[0];
+            continue;
+        }
+        break;
+    }
+    cur
+}
+
+/// Topmost non-console processes started under `shell_pid` that a timed-out command left
+/// running, never returning the launcher shim or the real interactive shell itself.
+pub(crate) fn stop_left_running_roots(procs: &crate::proc::Table, shell_pid: i64, before: Option<&HashSet<i64>>) -> Vec<i64> {
+    if let Some(before) = before {
+        let mut roots = Vec::new();
+        for pid in crate::proc::tree(procs, shell_pid).into_iter().skip(1) {
+            if before.contains(&pid) {
+                continue;
+            }
+            let Some(proc) = procs.get(&pid) else { continue };
+            if is_console_host(&proc.name) {
+                continue;
+            }
+            if proc.ppid == shell_pid || before.contains(&proc.ppid) {
+                roots.push(pid);
+            }
+        }
+        return roots;
+    }
+    non_console_children(procs, real_shell_pid(procs, shell_pid))
+}
+
 /// An agent's command never waits on a pager or an editor (Oct 22 2026).
 const AGENT_ENV: [(&str, &str); 4] = [("GIT_PAGER", "cat"), ("GH_PAGER", "cat"), ("GIT_EDITOR", "true"), ("GH_PROMPT_DISABLED", "1")];
 /// Git for Windows runs node, python2.7 and a few others through winpty in a terminal named
@@ -139,11 +192,14 @@ struct State {
     ps_bg_tags: HashSet<String>,
     /// Processes under the shell before its first background command: not that command's.
     bg_before: HashSet<i64>,
+    /// Processes under the shell right before the latest foreground command started.
+    cmd_before: Option<HashSet<i64>>,
     /// Git Bash's winpty aliases were dropped for agent commands.
     winpty_dropped: bool,
 }
 
 type Writer = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+type BusyCallback = Arc<dyn Fn(bool) + Send + Sync>;
 
 pub struct Session {
     pub id: String,
@@ -165,6 +221,8 @@ pub struct Session {
     stop: Mutex<Option<oneshot::Sender<()>>>,
     /// Its tab's WebSocket (`panel_misc::ws::Bridge`), once the bridge listens.
     ws_url: OnceLock<String>,
+    /// Optional listener notified whenever `state.busy` flips.
+    on_busy: OnceLock<BusyCallback>,
 }
 
 impl Session {
@@ -176,6 +234,12 @@ impl Session {
     /// with the backend (its watch's [`EndTree`]).
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(argv: &[String], shell: &str, cwd: &str, title: &str, agent: bool, hidden: bool, env: &[(String, String)]) -> Result<Arc<Session>, String> {
+        Self::spawn_with_owner(argv, shell, cwd, title, agent, hidden, "", env)
+    }
+
+    /// Start `argv` on a new pty in `cwd` with an explicit `owner` label (chat title or workflow name).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_owner(argv: &[String], shell: &str, cwd: &str, title: &str, agent: bool, hidden: bool, owner: &str, env: &[(String, String)]) -> Result<Arc<Session>, String> {
         let (program, args) = argv.split_first().ok_or("no shell to start")?;
         let pty = portable_pty::native_pty_system().openpty(PtySize { rows: ROWS, cols: COLS, pixel_width: 0, pixel_height: 0 }).map_err(|error| error.to_string())?;
         let mut command = CommandBuilder::new(program);
@@ -198,6 +262,7 @@ impl Session {
         let reader = pty.master.try_clone_reader().map_err(|error| error.to_string())?;
         let writer = pty.master.take_writer().map_err(|error| error.to_string())?;
         let title: String = if title.trim().is_empty() { shell.to_string() } else { title.trim().chars().take(80).collect() };
+        let owner: String = owner.trim().chars().take(80).collect();
         let (stop, stopped) = oneshot::channel();
         let session = Arc::new(Session {
             id: hex_id(12),
@@ -206,7 +271,7 @@ impl Session {
             title,
             hidden,
             agent,
-            owner: String::new(),
+            owner,
             pid: child.process_id().unwrap_or_default(),
             state: Mutex::new(State { alive: true, last_activity: now(), ..State::default() }),
             changed: Notify::new(),
@@ -215,11 +280,23 @@ impl Session {
             master: Mutex::new(Some(pty.master)),
             stop: Mutex::new(Some(stop)),
             ws_url: OnceLock::new(),
+            on_busy: OnceLock::new(),
         });
         let reading = Arc::clone(&session);
         std::thread::Builder::new().name(format!("pty-{}", session.id)).spawn(move || read(reading, reader)).map_err(|error| error.to_string())?;
         tokio::spawn(watch(Arc::clone(&session), child, stopped));
         Ok(session)
+    }
+
+    /// Register a callback fired whenever `state.busy` transitions.
+    pub(crate) fn set_on_busy(&self, cb: BusyCallback) {
+        let _ = self.on_busy.set(cb);
+    }
+
+    fn emit_busy(&self, busy: bool) {
+        if let Some(cb) = self.on_busy.get() {
+            cb(busy);
+        }
     }
 
     /// The tab's size: `cols` 20..500, `rows` 5..200.
@@ -260,6 +337,11 @@ impl Session {
 
     pub fn last_activity(&self) -> f64 {
         self.state().last_activity
+    }
+
+    /// Record activity now (e.g. when an idle session is reused) so the reaper does not close it.
+    pub fn touch(&self) {
+        self.state().last_activity = now();
     }
 
     pub fn ran_background(&self) -> bool {
@@ -308,12 +390,14 @@ impl Session {
 
     /// End what a timed-out agent command left running under this shell (the shell stays);
     /// what that was, by name, "" when nothing was left. Call from `spawn_blocking`, right
-    /// after the timeout: everything under the shell then is the command's.
+    /// after the timeout: collapses Git Bash's launcher shim so the real shell is never killed.
     pub fn stop_left_running(&self) -> String {
+        let before = self.state().cmd_before.take();
         let procs = crate::proc::table();
         let shell = i64::from(self.pid);
         let mut names = std::collections::BTreeSet::new();
-        for kid in procs.values().filter(|proc| proc.ppid == shell && proc.pid != shell) {
+        for root in stop_left_running_roots(&procs, shell, before.as_ref()) {
+            let Some(kid) = procs.get(&root) else { continue };
             let under: Vec<String> = crate::proc::tree(&procs, kid.pid).iter().filter_map(|pid| procs.get(pid)).map(|proc| proc.name.clone()).collect();
             if crate::proc::terminate_tree(kid.pid, &kid.name) {
                 names.extend(under.into_iter().filter(|name| !name.is_empty()));
@@ -369,24 +453,27 @@ impl Session {
     /// Type an agent command and, unless `background`, wait for its done marker.
     /// `timeout_s <= 0`: wait until the shell says done.
     pub async fn run_command(&self, command: &str, background: bool, timeout_s: f64) -> Value {
-        let before = if background && !self.ran_background() {
+        let before = if !background || !self.ran_background() {
             let shell = i64::from(self.pid);
             Some(tokio::task::spawn_blocking(move || under(&crate::proc::table(), shell)).await.unwrap_or_default())
         } else {
             None
         };
-        let wrapped = {
+        let (wrapped, became_busy) = {
             let mut state = self.state();
             if state.busy && !background {
                 return json!({"ok": false, "error": "session busy", "hint": "Wait for the current command or open another terminal."});
             }
+            let mut became_busy = false;
             if !background {
                 state.run_tag = hex_id(8);
+                became_busy = !state.busy;
                 state.busy = true;
                 state.done = None;
                 state.scan.clear();
+                state.cmd_before = before.clone();
             }
-            if let Some(before) = before.filter(|_| !state.ran_background) {
+            if let Some(before) = before.filter(|_| background && !state.ran_background) {
                 state.bg_before = before;
             }
             state.ran_background |= background;
@@ -396,12 +483,21 @@ impl Session {
             }
             // eval reads the command after this, so the aliases are gone for it already.
             let first = cfg!(windows) && self.shell == "bash" && !std::mem::replace(&mut state.winpty_dropped, true);
-            format!("{}{}", if first { format!("{DROP_WINPTY}; ") } else { String::new() }, wrap(&self.shell, command, &tag, background))
+            (format!("{}{}", if first { format!("{DROP_WINPTY}; ") } else { String::new() }, wrap(&self.shell, command, &tag, background)), became_busy)
         };
+        if became_busy {
+            self.emit_busy(true);
+        }
         // A window the command opens while the agent waits on it never takes the person's focus.
         let _focus = (!background).then(super::focus_guard::NoFocusSteal::hold);
         if let Err(error) = self.write(&wrapped).await {
-            self.state().busy = false;
+            let cleared = {
+                let mut state = self.state();
+                std::mem::replace(&mut state.busy, false)
+            };
+            if cleared {
+                self.emit_busy(false);
+            }
             return json!({"ok": false, "error": error});
         }
         if background {
@@ -413,7 +509,17 @@ impl Session {
             None => Some(self.until_done().await),
         };
         let output = || agent_command_output(&self.tail(RING_CHARS), &self.run_tag());
-        self.state().busy = false;
+        let cleared = {
+            let mut state = self.state();
+            let was = std::mem::replace(&mut state.busy, false);
+            if finished.is_some() {
+                state.cmd_before = None;
+            }
+            was
+        };
+        if cleared {
+            self.emit_busy(false);
+        }
         match finished {
             None => json!({"ok": false, "error": "command timed out", "output_tail": output()}),
             Some(None) => json!({"ok": false, "error": "The terminal's shell ended before the command finished.", "output_tail": output()}),
@@ -527,11 +633,15 @@ async fn watch(session: Arc<Session>, child: Box<dyn portable_pty::Child + Send 
     // Closing the pty ends the reader (a ConPTY gives no end of output until it is closed).
     let master = session.master.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
     let _ = tokio::task::spawn_blocking(move || drop(master)).await;
-    {
+    let cleared = {
         let mut state = session.state();
         state.alive = false;
-        state.busy = false;
+        let was = std::mem::replace(&mut state.busy, false);
         state.exit_code = code;
+        was
+    };
+    if cleared {
+        session.emit_busy(false);
     }
     session.changed.notify_waiters();
 }
@@ -557,6 +667,42 @@ mod tests {
 
     fn procs(rows: &[(i64, i64)]) -> crate::proc::Table {
         rows.iter().map(|&(pid, ppid)| (pid, crate::proc::Proc { pid, ppid, ..Default::default() })).collect()
+    }
+
+    fn named_procs(rows: &[(i64, i64, &str, f64)]) -> crate::proc::Table {
+        rows.iter()
+            .map(|&(pid, ppid, name, started)| (pid, crate::proc::Proc { pid, ppid, name: name.into(), started, ..Default::default() }))
+            .collect()
+    }
+
+    #[test]
+    fn real_shell_pid_and_stop_left_running_preserve_git_bash_shim() {
+        // Idle Git Bash: Git\bin\bash.exe (10) -> Git\usr\bin\bash.exe (20) + conhost.exe (21).
+        let idle = named_procs(&[(10, 1, "bash.exe", 10.0), (20, 10, "bash.exe", 10.1), (21, 10, "conhost.exe", 10.0)]);
+        assert_eq!(real_shell_pid(&idle, 10), 20);
+        assert!(stop_left_running_roots(&idle, 10, None).is_empty());
+
+        // Timed-out command: bash.exe (10) -> bash.exe (20) -> cargo.exe (30) -> rustc.exe (31).
+        let busy = named_procs(&[
+            (10, 1, "bash.exe", 10.0),
+            (20, 10, "bash.exe", 10.1),
+            (21, 10, "conhost.exe", 10.0),
+            (30, 20, "cargo.exe", 15.0),
+            (31, 30, "rustc.exe", 16.0),
+        ]);
+        assert_eq!(real_shell_pid(&busy, 10), 20);
+        // Without a before-snapshot, only the command root (30) is targeted — never bash (20).
+        assert_eq!(stop_left_running_roots(&busy, 10, None), vec![30]);
+        // With a before-snapshot containing bash (20) and conhost (21), only 30 is targeted.
+        let before: HashSet<i64> = [20, 21].into();
+        assert_eq!(stop_left_running_roots(&busy, 10, Some(&before)), vec![30]);
+        // A subshell started by the timed-out command (bash.exe 32 under 20) is targeted when in delta.
+        let subshell = named_procs(&[
+            (10, 1, "bash.exe", 10.0),
+            (20, 10, "bash.exe", 10.1),
+            (32, 20, "bash.exe", 15.0),
+        ]);
+        assert_eq!(stop_left_running_roots(&subshell, 10, Some(&before)), vec![32]);
     }
 
     #[test]

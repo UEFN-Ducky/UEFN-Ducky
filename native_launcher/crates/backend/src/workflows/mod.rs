@@ -115,7 +115,7 @@ pub fn probe(what: &str, body: &Value) -> Value {
         }
         "typed_command_approved" => {
             let commands: Vec<&str> = body["commands"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            let held = grants::hold(grants::Grant { typed_command: text_of(&body["typed_command"]), run_chat: text_of(&body["run_chat"]) });
+            let held = grants::hold(grants::Grant { typed_command: text_of(&body["typed_command"]), run_chat: text_of(&body["run_chat"]), ..Default::default() });
             let who = held.identity();
             let approved: Vec<bool> = commands.iter().map(|c| grants::typed_command_approved(&who, c)).collect();
             let chat = grants::run_chat(&who);

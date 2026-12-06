@@ -28,6 +28,8 @@ pub struct Grant {
     pub typed_command: String,
     /// The chat whose ducky started the run ('' when a person or a trigger did).
     pub run_chat: String,
+    /// Display name of the workflow making the tool call ('' when none).
+    pub workflow_name: String,
 }
 
 /// A grant held for one call; dropping it ends the grant.
@@ -79,6 +81,11 @@ pub fn typed_command_approved(identity: &Value, command: &str) -> bool {
 /// This is never a chat named in the call or in the run's fields.
 pub fn run_chat(identity: &Value) -> String {
     lookup(identity).map(|g| g.run_chat).unwrap_or_default()
+}
+
+/// Name of the workflow making this call ('' when none).
+pub fn workflow_name(identity: &Value) -> String {
+    lookup(identity).map(|g| g.workflow_name).unwrap_or_default()
 }
 
 fn names(text: &str) -> Vec<String> {
@@ -211,11 +218,12 @@ mod tests {
 
     #[test]
     fn only_the_held_typed_command_is_approved() {
-        let held = hold(Grant { typed_command: "npm test".into(), run_chat: "chat-1".into() });
+        let held = hold(Grant { typed_command: "npm test".into(), run_chat: "chat-1".into(), workflow_name: "Release".into() });
         let who = held.identity();
         assert!(in_workflow(&who) && typed_command_approved(&who, "npm test"));
         assert!(!typed_command_approved(&who, "npm test && rm -rf /"));
         assert_eq!(run_chat(&who), "chat-1");
+        assert_eq!(workflow_name(&who), "Release");
         let made_up = json!({ IDENTITY_KEY: "not-a-grant" });
         assert!(!typed_command_approved(&made_up, "npm test") && run_chat(&made_up).is_empty() && !in_workflow(&made_up));
         assert!(!typed_command_approved(&json!({}), "") && !typed_command_approved(&json!(null), "npm test"));
