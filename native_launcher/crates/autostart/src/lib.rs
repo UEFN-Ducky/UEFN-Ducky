@@ -82,7 +82,8 @@ impl RunKey for WindowsRunKey {
     fn read(&self, name: &str) -> Option<String> {
         // `reg query` keeps this crate free of registry bindings; the launcher reads it only
         // for status, never on the window's path.
-        let out = std::process::Command::new("reg")
+        // CREATE_NO_WINDOW: reg.exe is a console program and the launcher has no console.
+        let out = std::os::windows::process::CommandExt::creation_flags(&mut std::process::Command::new("reg"), 0x0800_0000)
             .args(["query", &format!(r"HKCU\{RUN_KEY}"), "/v", name])
             .output()
             .ok()?;

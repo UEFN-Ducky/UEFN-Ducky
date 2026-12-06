@@ -573,7 +573,11 @@ pub(crate) async fn repoint_ides(api: &Api) -> Vec<String> {
 /// `probe_stdio_mcp`: start the bridge, send `initialize`, expect its result.
 pub async fn probe_stdio(command: &str, args: &[String], timeout: Duration) -> (bool, String) {
     let line = format!("{command} {}", args.join(" "));
-    let mut child = match tokio::process::Command::new(command).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn() {
+    let mut probe = tokio::process::Command::new(command);
+    probe.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    probe.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: an IDE's node / npx / python server
+    let mut child = match probe.spawn() {
         Ok(child) => child,
         Err(e) => return (false, format!("spawn failed: {e}\nCommand: {line}")),
     };

@@ -27,12 +27,27 @@ def coding_agents_tmp_dir() -> Path:
     return d
 
 
+def _windowless_exe(command: str) -> bool:
+    """``command`` is a GUI-subsystem EXE (PE subsystem 2): Windows never gives it a console,
+    so it needs no node.exe in front of it (node is a console EXE: its own window flashes)."""
+    try:
+        with open(command, "rb") as f:
+            data = f.read(4096)
+        header = int.from_bytes(data[0x3C:0x40], "little")
+        return data[header:header + 4] == b"PE\0\0" and int.from_bytes(data[header + 92:header + 94], "little") == 2
+    except (OSError, ValueError):
+        return False
+
+
 def _windows_hidden_bridge_block(base: dict[str, Any]) -> dict[str, Any]:
     """Wrap the UEFN stdio bridge so Windows does not flash a console window."""
     command = str(base.get("command") or "")
     if Path(command).stem.lower() == "node":
         return base
     if os.name != "nt":
+        return base
+    # Ducky-Backend / UEFN-Ducky(-Bridge) are windowless builds: started as they are.
+    if _windowless_exe(command):
         return base
     # In an agent host the CLI already runs with a hidden console (proc_exec CREATE_NO_WINDOW),
     # which the bridge inherits: no flash, so no node process per agent in front of it.

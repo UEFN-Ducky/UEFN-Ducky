@@ -54,6 +54,8 @@ def _run(
         timeout=timeout,
         env=env,
         shell=False,
+        stdin=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # tsc.cmd / eslint.cmd / cargo: console EXEs
     )
 
 

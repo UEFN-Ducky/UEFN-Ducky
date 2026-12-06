@@ -225,6 +225,28 @@ def test_agents_in_one_host_start_one_bridge_each(monkeypatch) -> None:
     assert commands == [bridge["command"]] * 6  # one process per agent: the bridge itself
 
 
+def test_a_windowless_bridge_is_never_wrapped_in_node(monkeypatch, tmp_path) -> None:
+    """Every chat flashed a console: Ducky-Backend.exe (a GUI EXE) ran behind node.exe (a console EXE)."""
+    from backend.agent.coding_agents import mcp_inject
+
+    def exe(subsystem: int) -> str:
+        data = bytearray(512)
+        data[0x3C:0x40] = (0x80).to_bytes(4, "little")
+        data[0x80:0x84] = b"PE\0\0"
+        data[0x80 + 92:0x80 + 94] = subsystem.to_bytes(2, "little")
+        path = tmp_path / f"{subsystem}.exe"
+        path.write_bytes(bytes(data))
+        return str(path)
+
+    monkeypatch.setattr(mcp_inject.shutil, "which", lambda name: "C:/node/node.exe")
+    monkeypatch.setattr(mcp_inject.os, "name", "nt")
+    monkeypatch.delenv("UEFN_DUCKY_SHARED_MCP_SLOT", raising=False)
+    gui = {"type": "stdio", "command": exe(2), "args": ["mcp"], "env": {}}
+    assert mcp_inject._windows_hidden_bridge_block(dict(gui)) == gui
+    console = {"type": "stdio", "command": exe(3), "args": ["mcp"], "env": {}}
+    assert mcp_inject._windows_hidden_bridge_block(console)["command"] == "C:/node/node.exe"
+
+
 def test_bridge_adapter_imports_no_backend_or_engines() -> None:
     import subprocess
     import sys

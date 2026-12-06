@@ -63,6 +63,8 @@ pub(crate) fn launch(argv: Vec<String>, stdin: Option<Vec<u8>>) -> bool {
     let mut command = Command::new(program);
     command.args(rest).stdout(Stdio::null()).stderr(Stdio::null());
     command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    #[cfg(windows)] // clip.exe is a console program: without this every Copy flashed a window
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
     let Ok(mut child) = command.spawn() else { return false };
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
         let wrote = pipe.write_all(&bytes).is_ok();
