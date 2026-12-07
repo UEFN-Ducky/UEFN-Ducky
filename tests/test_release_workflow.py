@@ -87,5 +87,3 @@ def test_iced_x86_pin_per_platform():
     assert pin("win32", "AMD64") == ["==1.22.0"]
     assert pin("linux", "x86_64") == pin("linux", "aarch64") == ["==1.22.0"]
     assert pin("win32", "ARM64") == []  # no win_arm64 wheel, as before
-    for wf in ("plugin-macos.yml", "plugin-linux-arm64.yml"):
-        assert "-r \"$RUNNER_TEMP/iced.txt\"" in (WF.parent / wf).read_text(encoding="utf-8")

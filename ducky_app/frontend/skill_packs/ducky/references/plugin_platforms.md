@@ -54,40 +54,32 @@ A draft that works on Windows can still fail to even load on Linux. Check every 
 ## Release Windows, Linux x86_64 and Linux arm64 together
 
 This applies to a plugin with its own repo and these scripts:
-
-- `scripts/build_zip.py` with `build_compiled_zip(release=True, target="")`. `target`
-  is `""` for Windows, or `linux-x86_64` / `linux-arm64` on that Linux machine. Each
+- `scripts/build_zip.py` with `build_compiled_zip(release=True, target="")`. Each
   build writes `deploy/<id>-<version>[-<target>]-compiled.ducky-plugin.zip`.
-- `scripts/release.py`, which uploads (`upload_with_ticket`, `mcp_call`).
-- `scripts/commit_before_store.py`, which commits and pushes before the release.
+- `.github/workflows/release.yml`, which calls the shared
+  `UEFN-Ducky/plugin-build/.github/workflows/build-plugin.yml`. It builds all six
+  targets (Windows x64/arm64, Linux x86_64/arm64, macOS arm64/x64) in the plugin's own
+  GitHub Actions with its built-in token. No secrets, no PATs.
 
-1. **Raise `version`** in `plugin.json`. The Store never takes the same number twice, a
-   failed upload's included.
-2. **Start Docker Desktop** (`docker desktop start`). The Linux builds run in
-   `python:3.13-bookworm` containers, and arm64 runs under QEMU.
-3. **Run it** from UEFN Ducky's repo, with `DUCKYOS_API_KEY` set:
+1. **Raise `version`** in `plugin.json`, then commit and push. The Store never takes the
+   same number twice, including a number from a failed upload.
+2. **Run it** with the "Release a desktop Store plugin" workflow, or from UEFN Ducky's
+   repo with `DUCKYOS_API_KEY` set:
    ```bash
    cd <UEFN-Ducky>/ducky_app
    python -m backend.uefn_plugins.release_platforms <plugin repo> --publish --changelog "What changed"
    ```
-   It builds Windows on this PC, then Linux x86_64 and arm64 in Docker. It uploads all
-   three and publishes one release that lists every build. If any build fails, nothing
-   uploads.
-4. **Run one release at a time.** Two at once run the PC out of memory. A plugin takes
-   10–20 min; a big one on arm64 takes up to an hour. Run it with `background=true`.
+   It runs the plugin repo's `release.yml` once on the pushed commit and watches it.
+   Then it downloads the six zips and publishes one release that lists every build. A
+   failed run uploads nothing and is never retried. A plugin with no GitHub remote or
+   no `release.yml` builds Windows x64 only, on this PC.
 
-## Linux build failures and their fixes
+## Build failures and their fixes
 
 | Error | Fix |
 |---|---|
-| `failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine` | Docker Desktop isn't running (an app update or restart closes it). Run `docker desktop start`, then release again. |
-| `exec format error` in the arm64 build | Docker lost its arm64 emulation (it goes when Docker restarts). The release registers it again before each arm64 build: release again. |
-| `the build wrote no *-linux-x86_64-compiled.ducky-plugin.zip` | The plugin's `build_compiled_zip` ignores `target`, or names the zip differently. Copy `target=` handling and the zip name from a plugin that has them (Google's `scripts/build_zip.py`). |
-| `--target linux-arm64 builds on a linux-arm64 machine` | A Linux build ran on the wrong machine. Build Linux only through `release_platforms`, never `build_zip --target` on Windows. |
-| `No module named iced_x86` | An old copy of UEFN Ducky's repo: pull `main` (the release installs it in the container now). |
-| `no UEFN-Ducky` / the build kit isn't found | Run from UEFN Ducky's `ducky_app` folder; the release sets `DUCKY_REPO` for the plugin's build. |
+| `build failed: https://github.com/...` | Open the run link. If the commit isn't on GitHub, push it and release again. |
 | `Build failed: The build does not load…` with `ImportError: winreg` or `ctypes.windll` | A Windows-only import at module level: move it inside `if sys.platform == "win32":`. |
-| Inno Setup `Out of memory`, or Nuitka / LLVM killed | Another release or build is running: let it finish, then run this one alone. |
 | `version already exists` | Raise `version` and release again. |
 
 After a release, the Store card shows every platform and no **Windows only** badge. On

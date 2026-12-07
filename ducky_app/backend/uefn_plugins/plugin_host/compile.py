@@ -675,8 +675,7 @@ def _run_nuitka_linux(kpy: Path, work: Path, mod_name: str, out_dir: Path) -> tu
 
 def codesign_module(so: Path) -> None:
     """Sign a macOS module before it is zipped (arm64 refuses to map unsigned code): ad-hoc,
-    or with ``DUCKY_CODESIGN_IDENTITY`` (the Developer ID plugin-macos.yml imports into
-    ``DUCKY_CODESIGN_KEYCHAIN``) when set."""
+    or with ``DUCKY_CODESIGN_IDENTITY`` (a Developer ID in ``DUCKY_CODESIGN_KEYCHAIN``) when set."""
     identity = os.environ.get("DUCKY_CODESIGN_IDENTITY", "").strip() or "-"
     cmd = ["codesign", "--force", "--sign", identity]
     if identity != "-":
