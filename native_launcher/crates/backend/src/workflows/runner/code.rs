@@ -162,7 +162,7 @@ impl Host for CodeHost {
                     _ => String::new(),
                 };
                 let grant = crate::workflows::grants::Grant { typed_command: typed, run_chat: self.run_chat.clone(), workflow_name: self.workflow_name.clone() };
-                let called = super::steps::invoke_tool(&self.rt, &tool, Value::Object(args), grant);
+                let called = super::steps::invoke_tool_shown(&self.rt, &self.api, &self.targets, &tool, Value::Object(args), grant);
                 super::track_opened_terminal(&self.terminals, &tool, &called);
                 if called.get("ok") != Some(&Value::Bool(true)) {
                     return Err(Some(text(called.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| format!("{tool} failed")));

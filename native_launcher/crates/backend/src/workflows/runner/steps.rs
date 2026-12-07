@@ -116,9 +116,52 @@ pub fn invoke_tool(rt: &Handle, name: &str, arguments: Value, grant: super::supe
     }
 }
 
+/// How much of a terminal a step's card shows (the card keeps the last 16,000 characters).
+const TERMINAL_TAIL_CHARS: i64 = 16_000;
+
+/// One `workflow_output` per card the step shows on: its terminal's text, as it prints.
+pub fn terminal_output_events(targets: &[(String, String, String)], session: &str, output: &str) -> Vec<Value> {
+    targets.iter().map(|(wid, run, node)| json!({"type": "workflow_output", "id": wid, "run": run, "node": node, "source": "terminal", "session_id": session, "output": output})).collect()
+}
+
+/// [`invoke_tool`], and while a `ducky_terminal_run` waits, its terminal's output goes to the
+/// step's cards as it prints (the Python runner's live tail; the Rust port sent none, so a
+/// long release step showed only a timer).
+pub fn invoke_tool_shown(rt: &Handle, api: &std::sync::Arc<Api>, targets: &[(String, String, String)], name: &str, arguments: Value, grant: super::super::grants::Grant) -> Fields {
+    let session = if name == "ducky_terminal_run" { text(arguments.get("session_id")).trim().to_string() } else { String::new() };
+    if session.is_empty() || targets.is_empty() {
+        return invoke_tool(rt, name, arguments, grant);
+    }
+    let send = {
+        let (api, targets, session) = (std::sync::Arc::clone(api), targets.to_vec(), session);
+        move |last: &mut String| {
+            let output = text(crate::terminals::manager::MANAGER.read_output(&session, TERMINAL_TAIL_CHARS).get("output"));
+            if output != *last {
+                api.publish(terminal_output_events(&targets, &session, &output));
+                *last = output;
+            }
+        }
+    };
+    let watcher = rt.spawn({
+        let send = send.clone();
+        async move {
+            let mut last = String::new();
+            loop {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                send(&mut last);
+            }
+        }
+    });
+    let called = invoke_tool(rt, name, arguments, grant);
+    watcher.abort();
+    // The last lines, printed after the final poll.
+    send(&mut String::new());
+    called
+}
+
 /// `tool.call`. A `ducky_terminal_run` command typed into this Local workflow is held as
 /// its typed command, which `ducky_terminal_run` reads back (`grants::typed_command_approved`).
-fn call_tool(run: &Runner, cfg: &Fields, payload: &Fields) -> Fields {
+fn call_tool(run: &Runner, nid: &str, cfg: &Fields, payload: &Fields) -> Fields {
     let name = first(&[cfg.get("name"), payload.get("tool")]);
     if name.is_empty() {
         return fail("tool name required");
@@ -138,7 +181,7 @@ fn call_tool(run: &Runner, cfg: &Fields, payload: &Fields) -> Fields {
         return fail(STOPPED);
     }
     let typed = super::super::grants::typed_command(&name, cfg, &raw, &run.typed_args, run.running_local());
-    let mut called = invoke_tool(&run.rt, &name, template(&raw, payload), run.grant(typed));
+    let mut called = invoke_tool_shown(&run.rt, &run.api, &run.log_targets(nid), &name, template(&raw, payload), run.grant(typed));
     super::track_opened_terminal(&run.terminals, &name, &called);
     let result = called.get("result").cloned().unwrap_or(Value::Null);
     let shown = match result.get("text") {
@@ -669,7 +712,7 @@ pub fn run_step(run: &mut Runner, node: &Value, ntype: &str, cfg: &Fields, ctx: 
         return Some(media);
     }
     Some(match ntype {
-        "tool.call" => call_tool(run, cfg, ctx),
+        "tool.call" => call_tool(run, &nid, cfg, ctx),
         "fortnite.servers" => servers(run, cfg),
         "notify.message" => message_me(run, cfg, values, ctx),
         "pipeline.finish" => pipeline_finish(run, cfg, ctx),
@@ -719,6 +762,16 @@ mod tests {
         assert_eq!(fortnite_status(&summary), json!({"up": false, "status": "Down — Matchmaking: major outage", "down": ["Matchmaking: major outage"]}));
         let empty = fortnite_status(&json!({}));
         assert_eq!(empty["status"], "Down — Fortnite isn't on the status page");
+    }
+
+    #[test]
+    fn a_terminal_step_tells_each_card_its_output() {
+        // The chat card drops `source: "log"` (a code step's log) and keeps the rest per node.
+        let targets = [("wf".to_string(), "r1".to_string(), "tests".to_string()), ("parent".to_string(), "r0".to_string(), "call".to_string())];
+        let events = terminal_output_events(&targets, "s1", "3 passed");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], json!({"type": "workflow_output", "id": "wf", "run": "r1", "node": "tests", "source": "terminal", "session_id": "s1", "output": "3 passed"}));
+        assert_eq!(events[1]["node"], "call");
     }
 
     #[test]
