@@ -249,6 +249,10 @@ impl Scan<'_> {
 
     /// Drop rows of files gone from disk, using the already-walked `disk_keys` set.
     async fn prune_missing(&self, disk_keys: HashSet<String>) {
+        // A walk that found no Verse file at all (Content gone or unreadable) keeps the rows.
+        if disk_keys.is_empty() {
+            return;
+        }
         let Ok(store) = self.api.repos.store().await else { return };
         let _ = misc::diag_prune(store, self.ask.slug.clone(), disk_keys).await;
     }

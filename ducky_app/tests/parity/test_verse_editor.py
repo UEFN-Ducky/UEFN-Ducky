@@ -163,8 +163,8 @@ def test_the_problems_cache_keeps_each_checked_file(editor):
         {"path": "content/a.verse", "errors": 2, "warnings": 1, "items": [_ITEM, {"line": 9}]},
         {"path": "content/sub/b.verse", "errors": 0, "warnings": 0, "items": []},
     ]
-    # A file that had problems is always checked again.
-    assert (both["stale_count"], edited["stale_count"], deleted["stale_count"]) == (1, 2, 1)
+    # A file with problems is checked again only once some Verse file changed (no endless re-scans).
+    assert (both["stale_count"], edited["stale_count"], deleted["stale_count"]) == (0, 2, 1)
     assert [row["path"] for row in deleted["files"]] == ["content/sub/b.verse"] and again["ok"] is True
     assert [row[0] for row in rows] == ["content/sub/b.verse"] and rows[0][4] == 3
     assert len(events) == 5 and all(event["type"] == "verse_diagnostics_sync" and event["live"] is True for event in events)
@@ -585,7 +585,8 @@ def test_a_scan_checks_the_stale_files_and_a_second_one_waits_for_it(scans):
     told, rows, events = scans.each(story)
     assert told[:2] == [_PENDING, _PENDING]
     files = {row["path"]: row for row in told[2]["files"]}
-    assert len(files) == 17 and told[2]["stale_count"] == 5 and len(rows) == 17
+    # Nothing changed since the scans: the files with problems wait for the next edit.
+    assert len(files) == 17 and told[2]["stale_count"] == 0 and len(rows) == 17
     assert files["content/err.verse"]["items"] == [_error(2, 3, "Unknown identifier `é`"), {"line": 3, "column": 1, "message": "unused", "severity": "warning"}]
     assert files["content/twice.verse"]["items"] == [_error(1, 5, "said twice")]  # once, at its leftmost place
     assert files["content/syntax.verse"]["items"] == [_error(2, 4, "vErr:S77: Expected expression")]  # said once, and stands
@@ -593,15 +594,16 @@ def test_a_scan_checks_the_stale_files_and_a_second_one_waits_for_it(scans):
     assert files["content/pull.verse"]["items"] == [_error(1, 3, "from the pull"), _error(7, 1, "bare")]
     clean = [path for path, row in files.items() if not row["items"]]
     assert len(clean) == 12 and {"content/flake.verse", "content/await.verse"} < set(clean)
-    # The first scan, then the second: each says what it checks, each file, and its end.
-    first, second = [at for at, event in enumerate(events) if event.get("phase") == "started"]
-    one, two = events[first:second], events[second:]
+    # The first scan says what it checks, each file, and its end. The second, at its turn,
+    # finds nothing changed since and only tells the windows the whole list again.
+    [first] = [at for at, event in enumerate(events) if event.get("phase") == "started"]
+    one, last = events[first:-1], events[-1]
     assert one[0]["total"] == 17 and one[0]["scan_id"] == 1 and sorted(one[0]["paths"]) == sorted(files)
     assert [event["path"] for event in one if event.get("phase") == "opening"][:2] == ["content/sub/b.verse", "content/a.verse"]  # the newest first
     assert _phases(one).count("analyzing") == 2 and _phases(one).count("file") == 17
     assert one[-2:] == [{**one[-2], "phase": "done", "index": 17, "total": 17}, {**one[-1], "replace": True, "files": one[-1]["files"]}]
-    assert two[0]["total"] == 5 and two[0]["scan_id"] == 2 and _phases(two).count("file") == 5
-    assert two[-2]["phase"] == "done" and two[-2]["total"] == 17 and two[-1]["files"] == told[2]["files"]
+    assert not any(event.get("scan_id") == 2 for event in events)
+    assert last["replace"] is True and last["files"] == told[2]["files"]
     assert all(Path(event["project_root"]) == island for event in events)
 
 
@@ -631,10 +633,10 @@ def test_a_scan_with_nothing_to_check_answers_at_once_and_a_full_one_checks_ever
     assert told[6] == {"error": "No project root set", "files": [], "scanned": 0} and told[7] == {"ok": True}
     assert [row[0] for row in rows] == ["content/a.verse", "content/sub/b.verse"]  # a scan of no files writes nothing
     full = [event for event in events if event.get("scan_id") == 2]
-    # A full scan checks the file the list does not cover too, and never keeps it.
-    assert sorted(full[0]["paths"]) == ["content/__externalactors__/x.verse", "content/a.verse", "content/sub/b.verse"]
-    assert _phases(full).count("file") == 3 and full[-1]["phase"] == "done" and full[-1]["total"] == 3
-    stopped = events.index({"type": "verse_diagnostics_progress", "project_root": events[0]["project_root"], "phase": "error", "message": "Scan stopped"})
+    # A full scan checks every file the list covers; __ExternalActors__ is never walked.
+    assert sorted(full[0]["paths"]) == ["content/a.verse", "content/sub/b.verse"]
+    assert _phases(full).count("file") == 2 and full[-1]["phase"] == "done" and full[-1]["total"] == 2
+    stopped = events.index({"type": "verse_diagnostics_progress", "project_root": events[0]["project_root"], "phase": "stopped", "message": "Scan stopped"})
     assert events[stopped + 1]["files"] == checked
     assert [(event["phase"], event["total"]) for event in events if event.get("scan_id") == 3] == [("started", 0), ("done", 0)]
     assert events[-1]["files"] == [] and _phases(events).count("sync") == 5
@@ -664,7 +666,7 @@ def test_a_stopped_scan_keeps_what_it_checked_and_a_file_that_gets_no_answer_kee
     assert told[3]["files"] == [{"path": "content/a.verse", "errors": 0, "warnings": 0, "items": []}, known] and told[3]["stale_count"] == 2
     assert [row[0] for row in rows] == ["content/a.verse", "content/hang.verse", "content/sub/b.verse"] and rows[1][3] == 1
     phases = _phases(events)
-    assert phases[:10] == ["sync", "started", "opening", "opening", "opening", "analyzing", "checking", "file", "checking", "error"]
+    assert phases[:10] == ["sync", "started", "opening", "opening", "opening", "analyzing", "checking", "file", "checking", "stopped"]
     assert events[9]["message"] == "Scan stopped" and phases[10:14] == ["sync", "file", "done", "sync"]
     # Never a false "0 errors": the file that got no answer is told with what was known.
     assert events[11]["file"] == known and events[12]["total"] == 2
