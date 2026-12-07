@@ -17,6 +17,7 @@ const DAY_S: f64 = 86400.0;
 const KINDS: [&str; 3] = ["workflow_run", "workflow_step", "workflow_output"];
 
 static LOCK: Mutex<()> = Mutex::new(());
+pub const PROCESS_ENDED: &str = "The process running this workflow ended.";
 
 fn directory(data_dir: &Path) -> PathBuf {
     data_dir.join("workflow-runs")
@@ -156,7 +157,7 @@ pub fn runs(data_dir: &Path, workflow_id: &str) -> Vec<Value> {
         if data["state"] == "started" && !alive(&data) {
             data["state"] = json!("stopped");
             data["ended"] = json!(now());
-            let stopped = json!({"type": "workflow_run", "id": data["id"], "run": data["run"], "state": "stopped", "error": "The process running this workflow ended."});
+            let stopped = json!({"type": "workflow_run", "id": data["id"], "run": data["run"], "state": "stopped", "error": PROCESS_ENDED});
             if let Some(events) = data["events"].as_array_mut() {
                 events.push(stopped);
             }
@@ -164,6 +165,37 @@ pub fn runs(data_dir: &Path, workflow_id: &str) -> Vec<Value> {
         found.push(data);
     }
     found.sort_by(|a, b| a["started"].as_f64().unwrap_or(0.0).total_cmp(&b["started"].as_f64().unwrap_or(0.0)));
+    found
+}
+
+/// Runs whose process ended before they did (Ducky closed or restarted mid-run), each
+/// given once: the file is then marked stopped and `told`. (workflow id, run id, the chat
+/// that started it: its `workflow_run` start event's `conv`, '' for none).
+#[allow(clippy::disallowed_methods)]
+pub fn orphans(data_dir: &Path) -> Vec<(String, String, String)> {
+    let _held = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let Ok(entries) = std::fs::read_dir(directory(data_dir)) else { return Vec::new() };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let file = entry.path();
+        if file.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(mut data) = read(&file) else { continue };
+        if data["state"] != "started" || data["told"] == true || alive(&data) {
+            continue;
+        }
+        let caller = data["events"].as_array().into_iter().flatten().find(|e| e["type"] == "workflow_run" && e["state"] == "started").and_then(|e| e["conv"].as_str()).unwrap_or_default().to_string();
+        let stopped = json!({"type": "workflow_run", "id": data["id"], "run": data["run"], "state": "stopped", "error": PROCESS_ENDED});
+        if let Some(events) = data["events"].as_array_mut() {
+            events.push(stopped);
+        }
+        data["state"] = json!("stopped");
+        data["ended"] = json!(now());
+        data["told"] = json!(true);
+        write(&file, &data);
+        found.push((data["id"].as_str().unwrap_or_default().to_string(), data["run"].as_str().unwrap_or_default().to_string(), caller));
+    }
     found
 }
 
@@ -242,6 +274,26 @@ mod tests {
         assert!(stop(&dir, "wf", ""));
         assert!(cancelled(&dir, "wf", "r1"));
         assert_eq!(snapshot(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_run_whose_process_ended_is_told_to_its_chat_once() {
+        let dir = std::env::temp_dir().join(format!("wf-orphan-{}", uuid4()));
+        start(&dir, "wf", "dead");
+        start(&dir, "wf", "live");
+        for rid in ["dead", "live"] {
+            record(&dir, &mut json!({"type": "workflow_run", "id": "wf", "run": rid, "state": "started", "conv": "chat-1"}));
+        }
+        // The dead run's process is gone: a pid no process has.
+        let file = path(&dir, "wf", "dead", ".json");
+        let mut data = read(&file).unwrap();
+        data["pid"] = json!(u32::MAX - 1);
+        write(&file, &data);
+        assert_eq!(orphans(&dir), [("wf".to_string(), "dead".to_string(), "chat-1".to_string())]);
+        assert!(orphans(&dir).is_empty(), "told once");
+        let states: Vec<Value> = runs(&dir, "wf").iter().map(|d| d["state"].clone()).collect();
+        assert!(states.contains(&json!("stopped")) && states.contains(&json!("started")));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -231,6 +231,7 @@ pub async fn tick(api: &Arc<Api>) -> Result<Vec<String>, String> {
     let workflows = store::all_workflows(api).await?;
     let now = crate::store::now();
     background_rounds(api, &workflows, now).await;
+    super::tools::tell_orphans(api).await;
     let due = tokio::task::spawn_blocking(move || due_starts(&workflows, now, &local_clock)).await.map_err(|e| e.to_string())?;
     let api = api.clone();
     // The live-runs read is a file read: off the async threads.

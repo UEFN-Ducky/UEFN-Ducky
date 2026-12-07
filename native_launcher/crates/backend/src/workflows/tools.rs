@@ -779,6 +779,16 @@ async fn tell_caller(api: &Api, chat: &str, workflow_id: &str, out: &Value) {
     }
 }
 
+/// A run whose process ended mid-run (Ducky closed or restarted) never reaches
+/// `tell_caller`: the scheduler's tick finds it and tells the chat that started it, once.
+pub(crate) async fn tell_orphans(api: &Api) {
+    let ended = tokio::task::spawn_blocking(|| runner::live_runs::orphans(&crate::app_data_dir())).await.unwrap_or_default();
+    for (wid, rid, chat) in ended {
+        let why = format!("{} Ducky closed or restarted before it finished; nothing after the last finished step ran.", runner::live_runs::PROCESS_ENDED);
+        tell_caller(api, &chat, &wid, &json!({"ok": false, "error": why, "id": wid, "run": rid})).await;
+    }
+}
+
 /// `run_workflow`: starts the run on its own thread (it lives as long as the app, whatever
 /// the tool call does) and answers at once; `wait` answers with the whole result.
 async fn run_workflow(args: &Value, who: &Value) -> Answer {
