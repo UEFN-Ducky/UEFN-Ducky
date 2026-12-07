@@ -106,9 +106,13 @@ async fn plugin_lines(api: &Arc<Api>) -> Vec<String> {
 }
 
 async fn agent_lines(api: &Arc<Api>) -> Vec<String> {
-    // ponytail: with no `list_coding_agents` served here, the built-in agent alone is listed
-    // (Python's `detect_all` with no plugin agents); serve the method to list those too.
-    let payload = method(api, "list_coding_agents", json!({})).await.unwrap_or_else(|_| json!({"agents": [crate::agent::cli::agents::ducky_row()]}));
+    // ponytail: `list_coding_agents` goes to the plugin host; when it fails or answers without an
+    // `agents` list (no host running), the built-in agent alone is listed, as Python's `detect_all`.
+    let payload = method(api, "list_coding_agents", json!({}))
+        .await
+        .ok()
+        .filter(|answer| answer["agents"].is_array())
+        .unwrap_or_else(|| json!({"agents": [crate::agent::cli::agents::ducky_row()]}));
     let out: Vec<String> = payload["agents"]
         .as_array()
         .into_iter()
