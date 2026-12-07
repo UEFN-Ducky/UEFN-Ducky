@@ -722,7 +722,7 @@ function AgentRow({
       </span>
       {connected ? null : (state === "logged_out" || state === "missing") && canConnect ? (
         <button type="button" className="setup-wizard-btn is-primary" disabled={!!busy} onClick={() => void connect()}>
-          {busy === "connect" ? "Connecting…" : "Connect"}
+          {busy === "connect" ? "Connecting…" : agent.id === ANTIGRAVITY ? "Sign in with Antigravity" : "Connect"}
         </button>
       ) : ok ? (
         <button type="button" className="setup-wizard-btn is-primary" disabled={!!busy} onClick={() => void setUpMcp()}>
@@ -795,9 +795,12 @@ function openKeyPage(url: string) {
   else window.open(url, "_blank", "noopener");
 }
 
+/** Google's sign-in in setup: Antigravity (`agy`), the route the google plugin's chats use. */
+const ANTIGRAVITY = "antigravity";
+
 function ProviderRow({
   provider,
-  agents,
+  agents: allAgents,
   ide,
   ideReady,
   saved,
@@ -846,7 +849,10 @@ function ProviderRow({
 
   // The plugin says the key is the way that works for most people (Google: Gemini CLI refuses
   // personal accounts; 9 of 12 Setup checks on Nov 10 2026 found Gemini not signed in).
-  const keyFirst = Boolean(provider.key_first) && provider.kind === "secret";
+  // Antigravity signs a Google account in, so it alone is the plan, ahead of the key.
+  const agy = allAgents.find((a) => a.id === ANTIGRAVITY);
+  const agents = agy ? [agy] : allAgents;
+  const keyFirst = !agy && Boolean(provider.key_first) && provider.kind === "secret";
   // The provider refused sign-in for this account (Google: personal accounts): no dead-end
   // sign-in, its reason above the key field instead.
   const refused = agents.length > 0 && agents.every((a) => a.sign_in_unavailable);

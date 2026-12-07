@@ -630,6 +630,39 @@ describe("SetupWizard", () => {
     expect(fake.api.open_external_url).toHaveBeenCalledWith("https://aistudio.google.com/apikey");
   });
 
+  it("Google signs in through Antigravity: no Gemini CLI, plan before key, signed in after", async () => {
+    fake.providers = [{
+      id: "gemini", label: "Google", kind: "secret" as const, secret_key: "gemini", plugin_id: "google", order: 30,
+      key_url: "https://aistudio.google.com/apikey", key_first: true,
+    }];
+    let loggedIn = false;
+    fake.api.list_coding_agents.mockImplementation(() =>
+      Promise.resolve({
+        agents: [
+          { id: "gemini_cli", label: "Gemini CLI", plugin_id: "google", available: true, logged_in: false, enabled: true, status: "" },
+          { id: "antigravity", label: "Antigravity", plugin_id: "google", available: true, logged_in: loggedIn, enabled: true,
+            status: "", can_login: true, one_click_login: true },
+        ],
+      }),
+    );
+    fake.api.list_gateway_accounts.mockResolvedValue({ ok: true, accounts: [{ id: "default", label: "Default", kind: "login", active: true }], default: "default", auto_switch: true });
+    fake.api.login_gateway_account.mockResolvedValue({ ok: true, waiting: true, message: "Sign in to Google in the browser tab that just opened…" });
+    fake.api.gateway_account_status.mockImplementation(() => {
+      loggedIn = true;
+      return Promise.resolve({ ok: true, status: { loggedIn: true } });
+    });
+    fake.api.detect_coding_agent_cli.mockResolvedValue({ ok: true, available: true });
+    wizard({ step: "ai" });
+    const plan = await screen.findByRole("region", { name: "Google: your plan", hidden: true });
+    const key = screen.getByRole("region", { name: "Google: API key", hidden: true });
+    expect(plan.compareDocumentPosition(key) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(plan.textContent).not.toContain("Gemini CLI");
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with Antigravity", hidden: true }));
+    await waitFor(() => expect(screen.getByLabelText("Antigravity: Logged in")).toBeTruthy(), { timeout: 8000 });
+    expect(fake.api.login_gateway_account).toHaveBeenCalledWith("antigravity", "default");
+    expect(fake.api.coding_agent_login).not.toHaveBeenCalled();
+  }, 15000);
+
   it("asks for an AI before a default can be picked", async () => {
     const props = wizard({ step: "defaults" });
     expect(await screen.findByText("AI: not connected")).toBeTruthy();
