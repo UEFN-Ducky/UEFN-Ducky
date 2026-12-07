@@ -2,6 +2,7 @@
 
     py -3 release/github_builds.py start <version>   # dispatch what has no good build yet
     py -3 release/github_builds.py wait <version>    # wait; download them all, or name what failed
+    py -3 release/github_builds.py cancel <version>  # the local tests failed: stop what still builds
 
 A platform that passed stays passed for the whole release: it is never built again. A failed
 one is built again only once a fix is on main (its run's commit is not main any more), and
@@ -149,7 +150,7 @@ def wait(version: str) -> int:
     if set(state["platforms"]) != set(PLATFORMS):
         raise SystemExit(f"run `start {version}` first")
     while True:
-        for run in sorted({mine["run"] for mine in state["platforms"].values() if mine["result"] == "running"}):
+        for run in running_runs(state):
             results = platform_results(json.loads(gh("run", "view", run, "--json", "jobs"))["jobs"])
             for platform, mine in state["platforms"].items():
                 if mine["run"] == run and mine["result"] == "running" and results.get(platform, "running") != "running":
@@ -181,10 +182,34 @@ def wait(version: str) -> int:
     return 0
 
 
+def running_runs(state: dict) -> list[str]:
+    """The runs this release still waits on."""
+    return sorted({mine["run"] for mine in state["platforms"].values() if mine.get("result") == "running"})
+
+
+def forget_runs(state: dict, runs: list[str]) -> None:
+    """A cancelled platform is one never built: the next `start` dispatches it, same commit or not."""
+    state["platforms"] = {p: mine for p, mine in state["platforms"].items() if mine["run"] not in runs}
+
+
+def cancel(version: str) -> None:
+    """The builds start beside the local tests; when those fail, nothing ships, so the GitHub
+    runs stop too (no failure mail, no runner minutes). Their platforms build again next time."""
+    state = load(version)
+    runs = running_runs(state)
+    for run in runs:
+        done = subprocess.run(["gh", "run", "cancel", run], cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+        print(f"run {run}: {'cancelled' if done.returncode == 0 else (done.stderr.strip() or 'already ended')}")
+    forget_runs(state, runs)
+    save(state)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("start", "wait"):
+    if len(sys.argv) != 3 or sys.argv[1] not in ("start", "wait", "cancel"):
         raise SystemExit(__doc__)
     if sys.argv[1] == "start":
         start(sys.argv[2])
+    elif sys.argv[1] == "cancel":
+        cancel(sys.argv[2])
     else:
         sys.exit(wait(sys.argv[2]))

@@ -48,3 +48,16 @@ def test_passed_is_kept_and_failed_is_rebuilt_only_after_a_fix() -> None:
     assert gb.to_dispatch(state, "a") == []  # no fix yet: never the same failure again
     assert gb.to_dispatch(state, "b") == ["linux"]  # the fix: Linux alone
     assert gb.to_dispatch({"platforms": {}}, "a") == list(gb.PLATFORMS)
+
+
+def test_a_cancelled_build_is_dispatched_again_on_the_same_commit() -> None:
+    """The local tests failed and cancelled the runs still building; a re-run builds them again."""
+    state = {"platforms": {
+        "linux": {"run": "4", "sha": "a", "result": "running"},
+        "macos": {"run": "3", "sha": "a", "result": "ok"},
+        "windows": {"run": "4", "sha": "a", "result": "running"},
+    }}
+    runs = gb.running_runs(state)
+    assert runs == ["4"]
+    gb.forget_runs(state, runs)
+    assert gb.to_dispatch(state, "a") == ["linux", "windows"]  # macOS passed and is kept

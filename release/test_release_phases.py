@@ -2,8 +2,8 @@
 
 The workflow (and .github/workflows/store-publish.yml) calls publish_app.py --phase test,
 --phase build and --phase upload --notes-from-git, with verify_installer_panel.py
---extractor between build and upload. Each phase refuses unless the one before passed on
-the same commit. The test phase runs vitest, pytest, then the native launcher's cargo test.
+--extractor between build and upload. The test and build phases may run side by side; the
+upload refuses unless both passed on its commit. The test phase runs vitest, pytest, then the native launcher's cargo test.
 """
 
 from __future__ import annotations
@@ -222,21 +222,23 @@ def test_verify_installer_panel_needs_extractor(monkeypatch, tmp_path) -> None:
 @pytest.fixture
 def phases(pa, tmp_path, monkeypatch):
     monkeypatch.setattr(pa, "_PHASES", tmp_path / "dist" / "release-phases.json")
+    monkeypatch.setattr(pa, "_TESTED", tmp_path / "appdata" / "release-tested.json")
     head = {"sha": "a" * 40}
     monkeypatch.setattr(pa, "_head", lambda: head["sha"])
     return head
 
 
-def test_build_refuses_before_test_passed(pa, phases) -> None:
+def test_the_test_pass_is_shared_by_every_worktree(pa, phases) -> None:
     with pytest.raises(SystemExit) as exc:
-        pa._require_phase("tested", "test")
+        pa._require_tested()
     assert "--phase test has not passed" in str(exc.value)
-    pa._record_phase("tested")
-    assert pa._require_phase("tested", "test")["sha"] == phases["sha"]
+    pa._record_tested()  # in the test worktree
+    pa._require_tested()  # read back in the build worktree: same file, same commit
+    assert pa._tested_sha() == phases["sha"]
 
 
 def test_upload_refuses_before_build_passed(pa, phases) -> None:
-    pa._record_phase("tested")
+    pa._record_tested()
     with pytest.raises(SystemExit) as exc:
         pa._require_phase("built", "build")
     assert "--phase build has not passed" in str(exc.value)
@@ -245,38 +247,63 @@ def test_upload_refuses_before_build_passed(pa, phases) -> None:
 
 
 def test_a_new_commit_needs_every_phase_again(pa, phases) -> None:
-    pa._record_phase("tested")
+    pa._record_tested()
     pa._record_phase("built", version="1.2.3", exe="Setup.exe")
     phases["sha"] = "b" * 40
     with pytest.raises(SystemExit):
-        pa._require_phase("tested", "test")
+        pa._require_tested()
     with pytest.raises(SystemExit):
         pa._require_phase("built", "build")
 
 
 def test_a_rerun_skips_only_what_passed_on_this_commit(pa, phases) -> None:
-    assert pa._passed_here("tested") == {}
-    pa._record_phase("tested")
     pa._record_phase("built", version="1.2.3", exe="Setup.exe")
-    assert pa._passed_here("tested")["sha"] == phases["sha"]
     assert pa._passed_here("built")["version"] == "1.2.3"
     phases["sha"] = "b" * 40
-    assert pa._passed_here("tested") == {} and pa._passed_here("built") == {}
+    assert pa._passed_here("built") == {}
 
 
-def test_a_new_test_run_drops_the_old_build(pa, phases) -> None:
-    pa._record_phase("tested")
-    pa._record_phase("built", version="1.2.3", exe="Setup.exe")
-    pa._record_phase("tested")
-    with pytest.raises(SystemExit):
-        pa._require_phase("built", "build")
-
-
-def test_main_build_phase_refuses_without_a_test_run(pa, phases, monkeypatch) -> None:
+def test_main_build_phase_runs_beside_the_tests(pa, phases, monkeypatch, tmp_path) -> None:
+    """No test pass needed to build: the workflow builds while the tests run, and the upload
+    refuses unless both passed on its commit."""
     monkeypatch.setattr(pa, "preflight_store_signing_key", lambda: None)
     monkeypatch.setattr(pa, "preflight_signing", lambda require: None)
-    monkeypatch.setattr(pa, "build_setup", lambda **kw: pytest.fail("built without a test run"))
+    monkeypatch.setattr(pa, "_load_dotenv", lambda: None)
+    monkeypatch.setattr(pa, "ensure_store_env", lambda require_key=True: ("https://uefnducky.org", ""))
+    monkeypatch.setattr(pa, "sync_local_at_least_store", lambda base: None)
+    monkeypatch.setattr(pa, "read_version", lambda: "1.2.3")
+    monkeypatch.setattr(pa, "build_setup", lambda **kw: "1.2.4")
+    setup = tmp_path / "UEFN-Ducky-Setup-1.2.4.exe"
+    setup.write_bytes(b"x")
+    monkeypatch.setattr(pa, "find_setup_exe", lambda version, override: setup)
     monkeypatch.setattr(sys, "argv", ["publish_app.py", "--phase", "build"])
+    pa.main()
+    assert pa._passed_here("built")["version"] == "1.2.4"
+    assert pa._tested_sha() == ""  # built, not tested: the upload still refuses
+    with pytest.raises(SystemExit, match="--phase test has not passed"):
+        pa._require_tested()
+
+
+def test_the_build_runs_below_normal_priority(pa, monkeypatch) -> None:
+    flags: list[int] = []
+
+    def first_run(cmd, **kw):
+        flags.append(kw.get("creationflags", 0))
+        raise RuntimeError("stop after build_exes")
+
+    monkeypatch.setattr(pa, "uefn_open", lambda names=None: False)
+    monkeypatch.setattr(pa.subprocess, "run", first_run)
+    with pytest.raises(RuntimeError):
+        pa.build_setup()
+    assert flags[0] == pa._BELOW_NORMAL_PRIORITY_CLASS
+
+
+def test_main_upload_phase_refuses_without_a_test_run(pa, phases, monkeypatch) -> None:
+    monkeypatch.setattr(pa, "commit_subjects_since_release", lambda: [])
+    monkeypatch.setattr(pa, "notes_from_git", lambda: "")
+    monkeypatch.setattr(pa, "upload_app_release", lambda *a: pytest.fail("uploaded without a test run"))
+    pa._record_phase("built", version="1.2.3", exe="Setup.exe")
+    monkeypatch.setattr(sys, "argv", ["publish_app.py", "--phase", "upload", "--notes-from-git"])
     with pytest.raises(SystemExit) as exc:
         pa.main()
     assert "--phase test" in str(exc.value)
@@ -295,7 +322,7 @@ def test_main_upload_phase_refuses_without_a_build(pa, phases, monkeypatch) -> N
     monkeypatch.setattr(pa, "commit_subjects_since_release", lambda: [])
     monkeypatch.setattr(pa, "notes_from_git", lambda: "")
     monkeypatch.setattr(pa, "upload_app_release", lambda *a: pytest.fail("uploaded without a build"))
-    pa._record_phase("tested")
+    pa._record_tested()
     monkeypatch.setattr(sys, "argv", ["publish_app.py", "--phase", "upload", "--notes-from-git"])
     with pytest.raises(SystemExit) as exc:
         pa.main()

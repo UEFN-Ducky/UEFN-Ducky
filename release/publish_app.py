@@ -27,8 +27,9 @@ Usage:
   py release/publish_app.py --require-sign   # refuse unsigned (Chrome/SmartScreen)
   py release/publish_app.py --no-bump --exe dist/UEFN-Ducky-Setup-1.0.450.exe
   py release/publish_app.py --phase test      # the same release in steps (a workflow):
-  py release/publish_app.py --phase build     #   each refuses unless the step before
-  py release/publish_app.py --phase upload    #   passed on this same commit
+  py release/publish_app.py --phase build     #   test and build may run side by side (in two
+  py release/publish_app.py --phase upload    #   worktrees); upload refuses unless both passed
+                                              #   on this same commit
 
 A release (the app's "UEFN Ducky Release" workflow, and the GitHub Actions
 store-publish.yml) runs exactly RELEASE_STEPS below, signing included.
@@ -466,9 +467,10 @@ def build_setup(*, require_sign: bool = False, bump: bool = True) -> str:
     cmd = [sys.executable, str(ROOT / "build" / "build_exes.py")]
     if not bump:
         cmd.append("--no-bump")
-    flags = 0
+    # Below normal (idle with UEFN open), inherited by the cargo and npm it starts: the release
+    # tests run beside this build on every core, and they and UEFN keep the CPU first.
+    flags = _BELOW_NORMAL_PRIORITY_CLASS
     if uefn_open():
-        # Idle priority (inherited by what it starts): UEFN keeps the CPU while it builds.
         print("UEFN is open: the EXE build runs at idle priority")
         flags = _IDLE_PRIORITY_CLASS
     with timed("build_exes (panel + PyInstaller)"):
@@ -1250,8 +1252,11 @@ def _self_check() -> None:
 
 
 # --phase: a release in steps (a workflow shows each one). Every step records the
-# commit it ran on, and the next refuses unless the step before passed on that commit.
+# commit it ran on; the upload refuses unless the tests and the build passed on its commit.
 _PHASES = ROOT / "dist" / "release-phases.json"
+# The test phase's pass, shared by every worktree of this repo on this PC: the release tests
+# in one worktree while the installer builds in another, and the upload checks both.
+_TESTED = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "UEFN-Ducky" / "release-tested.json"
 
 
 def _head() -> str:
@@ -1268,9 +1273,26 @@ def _phase_state() -> dict:
     return state if isinstance(state, dict) else {}
 
 
+def _tested_sha() -> str:
+    try:
+        return str(json.loads(_TESTED.read_text(encoding="utf-8")).get("sha") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def _record_tested() -> None:
+    _TESTED.parent.mkdir(parents=True, exist_ok=True)
+    _TESTED.write_text(json.dumps({"sha": _head()}) + "\n", encoding="utf-8")
+
+
+def _require_tested() -> None:
+    head = _head()
+    if _tested_sha() != head:
+        raise SystemExit(f"Refusing: --phase test has not passed on this commit ({head[:9]}). Run it first.")
+
+
 def _record_phase(name: str, **fields: str) -> None:
-    # A new test run starts a new release: what an earlier build recorded no longer counts.
-    state = {} if name == "tested" else _phase_state()
+    state = _phase_state()
     state[name] = {"sha": _head(), **fields}
     _PHASES.parent.mkdir(parents=True, exist_ok=True)
     _PHASES.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
@@ -1319,6 +1341,7 @@ def timed(label: str):
 
 
 _IDLE_PRIORITY_CLASS = 0x00000040 if os.name == "nt" else 0
+_BELOW_NORMAL_PRIORITY_CLASS = 0x00004000 if os.name == "nt" else 0
 _UEFN_EXE_PREFIX = "unrealeditorfortnite"
 
 
@@ -1695,7 +1718,7 @@ def main() -> None:
     if phase and phase != "build" and (args.set_version or "").strip():
         raise SystemExit("--set-version goes with --phase build (the step that writes the version).")
     built: dict = {}
-    if phase == "test" and _passed_here("tested"):
+    if phase == "test" and _tested_sha() == _head():
         # A release run again after a later step failed: its tests already passed on this commit.
         print(f"TESTED={_head()} (already passed on this commit)")
         return
@@ -1704,17 +1727,18 @@ def main() -> None:
             run_security_gate()
         with timed("tests (all)"):
             run_regression_tests()
-        _record_phase("tested")
+        _record_tested()
         print(f"TESTED={_head()}")
         return
     if phase == "build":
-        _require_phase("tested", "test")
+        # No test guard here: the build runs beside the tests, and the upload checks both.
         if (done := _passed_here("built")) and Path(str(done.get("exe"))).is_file():
             # Same commit, Setup still on disk: the version the reset took back is put back.
             write_version(str(done["version"]))
             print(f"BUILT={done['version']} {done['exe']} (already built on this commit)")
             return
     elif phase == "upload":
+        _require_tested()
         built = _require_phase("built", "build")
     else:
         run_security_gate()
@@ -1803,6 +1827,7 @@ def main() -> None:
         # That commit (and its rebase onto main) moved HEAD: the same build still uploads
         # when 'finish after a failed upload' runs this phase again.
         _record_phase("built", version=str(built.get("version")), exe=str(built.get("exe")))
+        _record_tested()
 
     exe_path = find_setup_exe(version, args.exe)
     # --no-bump / --exe: sign the Setup we are about to upload (payload already baked in).
