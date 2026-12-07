@@ -372,8 +372,11 @@ class PanelApiStoreMixin:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def ensure_starter_llm_gateways(self, force: bool = False) -> dict[str, Any]:
+    def ensure_starter_llm_gateways(self, force: bool = False, ids: list | None = None) -> dict[str, Any]:
+        """The starter bundle; ``ids`` = only these of it (setup's ticked plugins), None = all."""
         from frontend.starter_llm_gateways import ensure_popular_plugins
+
+        slugs = None if ids is None else [str(i) for i in ids if str(i or "").strip()]
 
         def _progress(payload: dict[str, Any]) -> None:
             self._push_panel(payload)
@@ -381,7 +384,7 @@ class PanelApiStoreMixin:
                 self._push_panel({"type": "uefn_plugins_changed"})
 
         try:
-            result = ensure_popular_plugins(force=bool(force), on_progress=_progress)
+            result = ensure_popular_plugins(force=bool(force), on_progress=_progress, slugs=slugs)
             if result.get("installed"):
                 self._push_panel({"type": "uefn_plugins_changed"})
             return result

@@ -441,6 +441,17 @@ mod tests {
         assert_eq!(table.len(), 8 + FORWARDED.len());
     }
 
+    /// Setup sends only the ticked plugins: `ids` reaches the plugin host by name, and an old
+    /// caller's `[force]` still means the whole bundle (no `ids`).
+    #[test]
+    fn the_starter_install_forwards_only_the_ticked_ids() {
+        use crate::api::router::named;
+        let picked = named("ensure_starter_llm_gateways", Some(&json!([true, ["anthropic", "uefn"]]))).unwrap();
+        assert_eq!(Value::Object(picked), json!({"force": true, "ids": ["anthropic", "uefn"]}));
+        let all = named("ensure_starter_llm_gateways", Some(&json!([true]))).unwrap();
+        assert_eq!(Value::Object(all), json!({"force": true}));
+    }
+
     #[test]
     fn a_removed_account_takes_its_chats_and_the_default_moves_on() {
         let root = std::env::temp_dir().join(format!("ducky-port-models-{}", crate::api::uuid4()));

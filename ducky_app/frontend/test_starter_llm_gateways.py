@@ -76,6 +76,28 @@ def test_first_run_downloads_popular_bundle_once(isolated_appdata, monkeypatch) 
     assert downloaded == list(POPULAR_PLUGIN_SLUGS)
 
 
+def test_setup_installs_only_the_ticked_plugins(isolated_appdata, monkeypatch) -> None:
+    """Setup page 2 sends the ticked slugs: only those download (bundle order), none = nothing."""
+    from frontend.ui_web.panel_api_store import PanelApiStoreMixin
+
+    downloaded: list[str] = []
+
+    def _fake_download(slug: str, **_kwargs):
+        downloaded.append(slug)
+        _write_plugin(isolated_appdata, slug)
+        return {"ok": True, "kind": "plugin", "id": slug}
+
+    monkeypatch.setattr("frontend.duckyos_account.store_download_and_install", _fake_download)
+    app = PanelApiStoreMixin.__new__(PanelApiStoreMixin)
+    app._push_panel = lambda _event: None  # type: ignore[attr-defined]
+    picked = [POPULAR_PLUGIN_SLUGS[2], POPULAR_PLUGIN_SLUGS[0], "not-in-the-bundle"]
+    out = app.ensure_starter_llm_gateways(True, picked)
+    assert downloaded == [POPULAR_PLUGIN_SLUGS[0], POPULAR_PLUGIN_SLUGS[2]]
+    assert out["installed"] == downloaded and out["errors"] == []
+    assert app.ensure_starter_llm_gateways(True, [])["installed"] == []
+    assert downloaded == [POPULAR_PLUGIN_SLUGS[0], POPULAR_PLUGIN_SLUGS[2]]
+
+
 def test_already_present_gateway_is_skipped(isolated_appdata, monkeypatch) -> None:
     _write_plugin(isolated_appdata, "anthropic")
     downloaded: list[str] = []

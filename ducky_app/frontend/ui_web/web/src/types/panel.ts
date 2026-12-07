@@ -3653,7 +3653,7 @@ export interface PanelApi {
     plugins?: StarterPluginDto[];
     error?: string;
   }>;
-  ensure_starter_llm_gateways?(force?: boolean): Promise<{
+  ensure_starter_llm_gateways?(force?: boolean, ids?: string[]): Promise<{
     ok?: boolean;
     first_run?: boolean;
     grandfathered?: boolean;

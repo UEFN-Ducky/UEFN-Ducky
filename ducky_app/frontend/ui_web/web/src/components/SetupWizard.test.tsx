@@ -237,8 +237,32 @@ describe("SetupWizard", () => {
     expect(screen.getByLabelText("UEFN: Installed")).toBeTruthy();
     expect(screen.getByText("1 of 2")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Skip/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Install 1 plugin$/ }));
-    expect(props.onInstall).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /Install 1 selected/ }));
+    expect(props.onInstall).toHaveBeenCalledWith(["openai"]);
+  });
+
+  it("downloads only the ticked plugins; none ticked turns Install into Skip", () => {
+    const plugins: StarterPluginDto[] = [
+      ...PLUGINS,
+      { slug: "blender", label: "Blender", group: "create", installed: false },
+    ];
+    const ready = { phase: "ready" as const };
+    const props = wizard({ step: "plugins", plugins, rows: { openai: ready, uefn: ready, blender: ready } });
+    expect(screen.getByRole("button", { name: /Install 3 selected/ })).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Download UEFN"));
+    fireEvent.click(screen.getByLabelText("Download Blender"));
+    expect(document.querySelectorAll(".setup-wizard-plugin.is-unpicked")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: /Install 1 selected/ }));
+    expect(props.onInstall).toHaveBeenCalledWith(["openai"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Select none" }));
+    expect(screen.queryByRole("button", { name: /Install \d/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Skip/ }));
+    expect(props.onStep).toHaveBeenCalledWith("ai");
+    expect(props.onInstall).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    expect(screen.getByRole("button", { name: /Install 3 selected/ })).toBeTruthy();
   });
 
   it("waits while the AI plugins install, then lets you go on as the rest finish", () => {

@@ -191,8 +191,8 @@ describe("GatewaySetupNotice", () => {
     render(<GatewaySetupNotice />);
     fireEvent.click(await screen.findByRole("button", { name: /Get started/ }));
     pause();
-    fireEvent.click(screen.getByRole("button", { name: /Install 2 plugins/ }));
-    expect(fake.ensurePopularPlugins).toHaveBeenCalledWith(true);
+    fireEvent.click(screen.getByRole("button", { name: /Install 2 selected/ }));
+    expect(fake.ensurePopularPlugins).toHaveBeenCalledWith(true, ["openai", "uefn"]);
     act(() => {
       fake.push.listener?.({ type: "starter_plugins_progress", slug: "openai", label: "OpenAI", setup_phase: "installing" });
     });
@@ -210,7 +210,7 @@ describe("GatewaySetupNotice", () => {
     render(<GatewaySetupNotice />);
     fireEvent.click(await screen.findByRole("button", { name: /Get started/ }));
     pause();
-    fireEvent.click(screen.getByRole("button", { name: /Install 2 plugins/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Install 2 selected/ }));
     expect(await screen.findByText("Store is offline")).toBeTruthy();
     expect(document.querySelector(".setup-wizard-plugin.is-error")?.textContent).toContain("UEFN");
     expect(screen.getByRole("button", { name: /Try again/ })).toBeTruthy();

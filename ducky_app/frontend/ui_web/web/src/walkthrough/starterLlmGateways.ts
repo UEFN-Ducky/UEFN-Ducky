@@ -41,12 +41,12 @@ async function whenPanelApiReady(): Promise<void> {
   });
 }
 
-/** One bundle job. A second call waits for the job already running. */
-export function ensurePopularPlugins(force = false): Promise<StarterInstallResult> {
+/** One bundle job (only `ids` when given). A second call waits for the job already running. */
+export function ensurePopularPlugins(force = false, ids?: string[]): Promise<StarterInstallResult> {
   if (popularInflight) return popularInflight;
   popularInflight = (async () => {
     await whenPanelApiReady();
-    return runBridgeJob<StarterInstallResult>("ensure_starter_llm_gateways", [force], 1_200_000);
+    return runBridgeJob<StarterInstallResult>("ensure_starter_llm_gateways", ids ? [force, ids] : [force], 1_200_000);
   })().finally(() => {
     popularInflight = null;
   });

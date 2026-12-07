@@ -326,15 +326,21 @@ def _count_plugin(slug: str, ok: bool) -> None:
         pass
 
 
-def _install_missing(on_progress: Callable[[dict[str, Any]], None] | None) -> tuple[list[str], list[str], list[dict[str, str]]]:
+def _install_missing(
+    on_progress: Callable[[dict[str, Any]], None] | None,
+    slugs: list[str] | None = None,
+) -> tuple[list[str], list[str], list[dict[str, str]]]:
     from backend.uefn_plugins.store import is_plugin_installed
     from frontend.duckyos_account import DuckyOSAccountError, store_download_and_install
 
     installed: list[str] = []
     skipped: list[str] = []
     errors: list[dict[str, str]] = []
-    total = len(POPULAR_PLUGIN_SLUGS)
-    for index, slug in enumerate(POPULAR_PLUGIN_SLUGS, start=1):
+    # The setup's ticked plugins only (bundle order kept); None = the whole bundle.
+    wanted = None if slugs is None else {str(s) for s in slugs}
+    bundle = [s for s in POPULAR_PLUGIN_SLUGS if wanted is None or s in wanted]
+    total = len(bundle)
+    for index, slug in enumerate(bundle, start=1):
         label = STARTER_PLUGIN_LABELS.get(slug, slug)
         if is_plugin_installed(slug):
             skipped.append(slug)
@@ -435,8 +441,10 @@ def ensure_popular_plugins(
     *,
     force: bool = False,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
+    slugs: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Install the bundle in :data:`POPULAR_PLUGIN_SLUGS` order (gateways first).
+    """Install the bundle in :data:`POPULAR_PLUGIN_SLUGS` order (gateways first), or only
+    the bundle's ``slugs`` when given (the ones the setup left ticked).
 
     The auto path (``force=False``) runs once and skips machines that already
     used Ducky. The setup passes ``force=True`` so a missing bundle still
@@ -461,7 +469,7 @@ def ensure_popular_plugins(
         _ACTIVE = True
 
     try:
-        installed, skipped, errors = _install_missing(on_progress)
+        installed, skipped, errors = _install_missing(on_progress, slugs)
     finally:
         with _STATE:
             _ACTIVE = False
@@ -487,6 +495,7 @@ def ensure_starter_llm_gateways(
     *,
     force: bool = False,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
+    slugs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Popular bundle. Same entry the panel and the first-run popup call."""
-    return ensure_popular_plugins(force=force, on_progress=on_progress)
+    return ensure_popular_plugins(force=force, on_progress=on_progress, slugs=slugs)

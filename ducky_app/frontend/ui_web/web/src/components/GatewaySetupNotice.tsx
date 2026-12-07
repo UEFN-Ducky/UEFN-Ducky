@@ -264,7 +264,7 @@ export function GatewaySetupNotice() {
     if (decided.current) reportFirstRunSetup(wizard !== null || rating || welcoming);
   }, [wizard, rating, welcoming]);
 
-  const install = useCallback(() => {
+  const install = useCallback((ids?: string[]) => {
     setBusy(true);
     setError("");
     setRows((prev) =>
@@ -272,7 +272,7 @@ export function GatewaySetupNotice() {
         Object.entries(prev).map(([slug, row]) => [slug, row.phase === "error" ? { phase: "ready" } : row]),
       ) as Record<string, InstallRow>,
     );
-    void ensurePopularPlugins(true)
+    void ensurePopularPlugins(true, ids)
       .then((result) => {
         // The job's own list of failures: a progress event can be missed (the event
         // stream reconnecting), and a failed plugin must not look ready to install.
