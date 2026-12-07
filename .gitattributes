@@ -7,6 +7,12 @@
 # bash scripts run on the Windows runner too (Git Bash): CRLF breaks them.
 *.sh text eol=lf
 
+# Written by the frontend prebuild with LF: a CRLF checkout shows them modified after every build.
+ducky_app/backend/uefn_plugins/plugin_host/appearance_vars.py text eol=lf
+ducky_app/frontend/bundled_duckies.json text eol=lf
+ducky_app/frontend/ui_web/web/src/generated/*.ts text eol=lf
+ducky_app/frontend/ui_web/web/src/theme/styles/critical.css text eol=lf
+
 # Never touch binaries.
 *.png binary
 *.ico binary
