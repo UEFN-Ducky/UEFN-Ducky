@@ -180,6 +180,22 @@ def test_the_launcher_is_built_after_the_version_bump() -> None:
     assert main.index("_bump_package_version(init_py)") < main.index("build_launcher(")
 
 
+def test_cargo_runs_beside_pyinstaller_and_is_waited_for_before_placing() -> None:
+    text = Path(be.__file__).read_text(encoding="utf-8")
+    main = text[text.index("def main() -> int:"):]
+    assert main.index("rust_pool.submit(_rust)") < main.index("_run_pyinstaller()\n    except")
+    assert main.index("rust.result()") < main.index("place_launcher(launcher_exe, wrote)")
+
+
+def test_a_failed_cargo_on_its_thread_still_stops_the_build() -> None:
+    def boom() -> None:
+        raise be.launcher_missing("cargo build --release failed (rc=1)")
+
+    with be.ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(SystemExit):
+            pool.submit(boom).result()
+
+
 def test_launcher_hash_ignores_target_and_tracks_sources(tmp_path: Path) -> None:
     src = _launcher_src(tmp_path)
     first = be.launcher_source_hash(src)

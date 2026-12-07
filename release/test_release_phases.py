@@ -298,6 +298,20 @@ def test_the_build_runs_below_normal_priority(pa, monkeypatch) -> None:
     assert flags[0] == pa._BELOW_NORMAL_PRIORITY_CLASS
 
 
+def test_the_tests_backend_skips_lto_but_keeps_the_shipped_profile(pa, monkeypatch, tmp_path) -> None:
+    calls: list[tuple[list[str], dict]] = []
+
+    class _Done:
+        returncode = 0
+
+    monkeypatch.setattr(pa.shutil, "which", lambda name: "cargo")
+    pa.build_test_backend(tmp_path / "Cargo.toml", run=lambda cmd, **kw: calls.append((cmd, kw)) or _Done())
+    cmd, kw = calls[0]
+    assert cmd[1:5] == ["build", "--profile", "backend", "-p"]
+    assert kw["env"]["CARGO_PROFILE_BACKEND_LTO"] == "off"
+    assert kw["env"]["CARGO_PROFILE_BACKEND_INCREMENTAL"] == "true"
+
+
 def test_main_upload_phase_refuses_without_a_test_run(pa, phases, monkeypatch) -> None:
     monkeypatch.setattr(pa, "commit_subjects_since_release", lambda: [])
     monkeypatch.setattr(pa, "notes_from_git", lambda: "")

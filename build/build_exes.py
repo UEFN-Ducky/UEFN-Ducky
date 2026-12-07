@@ -36,7 +36,19 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+
+
+@contextmanager
+def timed(label: str):
+    """Print ``[time] <label>: Ns`` when the block ends, like publish_app's."""
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        print(f"[time] {label}: {time.monotonic() - start:.0f}s", flush=True)
 
 
 def _read_package_version(init_py: Path) -> str:
@@ -926,7 +938,8 @@ def main() -> int:
 
     ensure_search_model()
 
-    _build_react_panel(root)
+    with timed("npm run build (panel)"):
+        _build_react_panel(root)
     # Freeze the panel before PyInstaller. npm rebuilds during Analysis replace
     # hashed assets, and PyInstaller then skips the missing files.
     panel_live = root / "ducky_app" / "frontend" / "ui_web" / "web" / "dist"
@@ -950,8 +963,15 @@ def main() -> int:
 
     # Required Rust launcher (stops the build when Rust is missing): cargo runs only when
     # native_launcher/ or the app version changed. After the bump, so --version matches.
-    launcher_exe = build_launcher(root / "native_launcher", app_version=app_version)
-    backend_exe = build_backend(root / "native_launcher", app_version=app_version)
+    # Both are fat-LTO builds that every release's version bump misses; they run on their own
+    # thread beside pip and PyInstaller (mostly one core) instead of before them.
+    def _rust() -> tuple[Path, Path]:
+        with timed("cargo (launcher + Ducky-Backend)"):
+            return (build_launcher(root / "native_launcher", app_version=app_version),
+                    build_backend(root / "native_launcher", app_version=app_version))
+
+    rust_pool = ThreadPoolExecutor(max_workers=1)
+    rust = rust_pool.submit(_rust)
 
     # Deps first: write_ico below needs Pillow, so this must run before it.
     # --upgrade: a ">=" floor already met by an old, vulnerable copy would otherwise ship.
@@ -962,7 +982,8 @@ def main() -> int:
         print(f"pip: same requirements installed under a day ago ({stamp.name}): skipped")
     else:
         print(">", " ".join(pip))
-        subprocess.run(pip, check=True, cwd=str(root))
+        with timed("pip (requirements)"):
+            subprocess.run(pip, check=True, cwd=str(root))
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
     from runtime_versions import validate as validate_runtime_versions
@@ -1043,6 +1064,7 @@ def main() -> int:
         (work / "unified").mkdir(parents=True, exist_ok=True)
         subprocess.run(cmd, check=True, cwd=str(root), env=env)
 
+    pyi_start = time.monotonic()
     try:
         _run_pyinstaller()
     except subprocess.CalledProcessError:
@@ -1055,6 +1077,7 @@ def main() -> int:
         except OSError:
             pass
         _run_pyinstaller()
+    print(f"[time] PyInstaller: {time.monotonic() - pyi_start:.0f}s", flush=True)
 
     # One-dir: PyInstaller writes a folder (EXEs + their payload), not a single file.
     staged = dist_stage / exe_stem
@@ -1083,6 +1106,9 @@ def main() -> int:
         )
         return 1
 
+    with timed("waiting for cargo after PyInstaller"):
+        launcher_exe, backend_exe = rust.result()  # re-raises the build's SystemExit
+    rust_pool.shutdown()
     try:
         place_launcher(launcher_exe, wrote)
         place_backend(backend_exe, wrote)
@@ -1115,7 +1141,9 @@ def main() -> int:
         return 1
 
     smoke_exe = wrote / f"{exe_stem}.exe"
-    if _run_runtime_smoke(smoke_exe) != 0:
+    with timed("runtime smoke"):
+        smoke_rc = _run_runtime_smoke(smoke_exe)
+    if smoke_rc != 0:
         return 1
 
     # Guarantee "always NEW": dist/ must contain exactly the EXE we just built. Sweep older

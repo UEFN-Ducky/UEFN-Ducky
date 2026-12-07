@@ -482,23 +482,28 @@ def build_setup(*, require_sign: bool = False, bump: bool = True) -> str:
     if _signing_on():
         from build_web_setup import build_uninstaller
 
-        build_uninstaller(ROOT / "dist" / f"UEFN-Ducky-{version}")
+        with timed("uninstaller"):
+            build_uninstaller(ROOT / "dist" / f"UEFN-Ducky-{version}")
     # Sign the app EXEs before Inno packs them, so the installed copies are signed.
     cmd = [sys.executable, str(ROOT / "release" / "sign_windows.py")]
     if require_sign:
         cmd.append("--require")
     cmd.extend(str(p) for p in payload_exes(version))
     print("=== Authenticode sign (payload) ===")
-    subprocess.run(cmd, check=True, cwd=str(ROOT))
+    with timed("sign payload"):
+        subprocess.run(cmd, check=True, cwd=str(ROOT))
     # The pack carries the signed EXEs, so it is made after signing.
     from update_pack import build_update_pack
 
     print("=== Update pack (installed copies update from it without Setup) ===")
-    pack, _, manifest = build_update_pack(ROOT / "dist" / f"UEFN-Ducky-{version}", version, ROOT / "dist")
+    with timed("update pack"):
+        pack, _, manifest = build_update_pack(ROOT / "dist" / f"UEFN-Ducky-{version}", version, ROOT / "dist")
     print(f"  {pack.name}: {len(manifest['files'])} files, {manifest['pack']['size']} bytes")
-    package_setup(ROOT / "dist" / f"UEFN-Ducky-Setup-{version}.exe", require_sign=require_sign)
+    with timed("x64 Setup (Inno, host, signing)"):
+        package_setup(ROOT / "dist" / f"UEFN-Ducky-Setup-{version}.exe", require_sign=require_sign)
     if arm64_app_dir(version) is not None:
-        build_arm64_setup(version, require_sign=require_sign)
+        with timed("arm64 Setup"):
+            build_arm64_setup(version, require_sign=require_sign)
     return version
 
 
@@ -1432,6 +1437,16 @@ def run_cargo_tests(manifest: Path | None = None) -> None:
         raise SystemExit(f"cargo test failed (exit {proc.returncode})")
 
 
+def backend_test_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """The backend profile without fat LTO, for the tests only: the same optimized, GUI-subsystem
+    build in target/backend, but incremental (15+ minutes of LTO per release down to a few).
+    Linux CI and the installer build keep the shipped LTO settings."""
+    env = dict(os.environ if base is None else base)
+    env.update(CARGO_PROFILE_BACKEND_LTO="off", CARGO_PROFILE_BACKEND_CODEGEN_UNITS="256",
+               CARGO_PROFILE_BACKEND_INCREMENTAL="true")
+    return env
+
+
 def build_test_backend(manifest: Path | None = None, run=subprocess.run) -> None:
     """Build Ducky-Backend before pytest, as CI does: only it upgrades ducky.db's schema, and
     db.migrate finds a checkout's ``native_launcher/target/*/Ducky-Backend``. Without it a
@@ -1440,8 +1455,9 @@ def build_test_backend(manifest: Path | None = None, run=subprocess.run) -> None
     cargo = shutil.which("cargo")
     if not cargo:
         raise SystemExit("cargo not found: the tests need Ducky-Backend (it upgrades ducky.db)")
-    print("=== Ducky-Backend (cargo build --profile backend -p backend) ===")
-    proc = run([cargo, "build", "--profile", "backend", "-p", "backend", "--manifest-path", str(manifest)], cwd=str(ROOT))
+    print("=== Ducky-Backend (cargo build --profile backend -p backend, no LTO) ===")
+    proc = run([cargo, "build", "--profile", "backend", "-p", "backend", "--manifest-path", str(manifest)],
+               cwd=str(ROOT), env=backend_test_env())
     if proc.returncode != 0:
         raise SystemExit(f"cargo build -p backend failed (exit {proc.returncode})")
     exe = manifest.parent / "target" / "backend" / "Ducky-Backend.exe"
