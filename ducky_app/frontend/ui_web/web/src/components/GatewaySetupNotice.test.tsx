@@ -205,6 +205,23 @@ describe("GatewaySetupNotice", () => {
     expect(screen.getByText("Offline")).toBeTruthy();
   });
 
+  it("a rejected install shows its error, frees the page, and one plugin still installs alone", async () => {
+    fake.ensurePopularPlugins.mockRejectedValue(new Error("unknown method: 'ensure_starter_llm_gateways'"));
+    render(<GatewaySetupNotice />);
+    fireEvent.click(await screen.findByRole("button", { name: /Get started/ }));
+    pause();
+    fireEvent.click(screen.getByRole("button", { name: /Install 2 selected/ }));
+    expect((await screen.findByRole("alert")).textContent).toContain("unknown method");
+    // Not busy any more: the buttons work again.
+    pause();
+    fireEvent.click(screen.getByRole("button", { name: "Install OpenAI" }));
+    expect(fake.ensurePopularPlugins).toHaveBeenLastCalledWith(true, ["openai"]);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Skip for now" })).toBeTruthy());
+    pause();
+    fireEvent.click(screen.getByRole("button", { name: "Skip for now" }));
+    expect(await screen.findByRole("button", { name: /Next/ })).toBeTruthy();
+  });
+
   it("marks a plugin failed from the job's result even when its progress event was missed", async () => {
     fake.ensurePopularPlugins.mockResolvedValue({ ok: false, errors: [{ slug: "uefn", error: "Store is offline" }] });
     render(<GatewaySetupNotice />);

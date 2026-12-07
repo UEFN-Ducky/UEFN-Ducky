@@ -295,6 +295,7 @@ function PluginTile({
   picked,
   locked,
   onPick,
+  onInstallOne,
 }: {
   plugin: StarterPluginDto;
   row: InstallRow | undefined;
@@ -302,6 +303,7 @@ function PluginTile({
   picked: boolean;
   locked: boolean;
   onPick: (slug: string, on: boolean) => void;
+  onInstallOne: (slug: string) => void;
 }) {
   const icon = item?.icon_data_url;
   const name = item?.name || plugin.label;
@@ -330,6 +332,17 @@ function PluginTile({
         {row?.phase === "installing" ? <span className="setup-wizard-plugin-slow">Still downloading…</span> : null}
       </span>
       {desc ? <HelpTip label={`About ${name}`} text={desc} /> : null}
+      {pickable && !locked ? (
+        // One plugin on its own: works even when the bundle install failed.
+        <button
+          type="button"
+          className="setup-wizard-link setup-wizard-plugin-one"
+          aria-label={`Install ${name}`}
+          onClick={() => onInstallOne(plugin.slug)}
+        >
+          {phase === "error" ? "Retry" : "Install"}
+        </button>
+      ) : null}
       <StatusIcon row={row} name={name} />
     </li>
   );
@@ -344,11 +357,13 @@ function PluginsStep({
   unpicked,
   onPick,
   onPickAll,
+  onInstallOne,
 }: Pick<SetupWizardProps, "plugins" | "rows" | "installing" | "installError"> & {
   items: Record<string, DuckyOSStoreItemDto>;
   unpicked: ReadonlySet<string>;
   onPick: (slug: string, on: boolean) => void;
   onPickAll: (on: boolean) => void;
+  onInstallOne: (slug: string) => void;
 }) {
   const done = plugins.filter((p) => rows[p.slug]?.phase === "installed").length;
   const open = plugins.some((p) => {
@@ -386,7 +401,11 @@ function PluginsStep({
           {done} of {plugins.length}
         </span>
       </div>
-      {installError ? <p className="setup-wizard-error">{installError}</p> : null}
+      {installError ? (
+        <p className="setup-wizard-error" role="alert">
+          {installError} Retry, install plugins one at a time, or skip for now and add them later in Settings → Store.
+        </p>
+      ) : null}
       {GROUPS.map((g) => {
         const list = plugins.filter((p) => p.group === g.id);
         if (!list.length) return null;
@@ -405,6 +424,7 @@ function PluginsStep({
                   picked={!unpicked.has(p.slug)}
                   locked={installing}
                   onPick={onPick}
+                  onInstallOne={onInstallOne}
                 />
               ))}
             </ul>
@@ -676,6 +696,9 @@ function AgentRow({
       // Its row reads Logged in from a fresh look at the program.
       await api.detect_coding_agent_cli?.(agent.id).catch(() => undefined);
       void refreshModelsCatalog();
+    } catch (err) {
+      // A failed call shows here; the row and the step's Next stay usable.
+      if (alive.current) setNote(err instanceof Error ? err.message : "Couldn't connect. Try again.");
     } finally {
       if (alive.current) {
         setBusy("");
@@ -1323,6 +1346,9 @@ export function SetupWizard(props: SetupWizardProps) {
     [plugins],
   );
   const installChosen = () => onInstall(chosen.map((p) => p.slug));
+  const installOne = useCallback((slug: string) => onInstall([slug]), [onInstall]);
+  // A failed install never traps the page: Skip goes on, plugins can be added later in the Store.
+  const stuck = !installing && (Boolean(props.installError) || failed);
   // One AI plugin is enough to go on: the rest keep installing behind the next steps.
   const aiReady = plugins.some((p) => p.group === "ai" && rows[p.slug]?.phase === "installed");
   const canNext = missing.length === 0 || (aiReady && (installing || failed));
@@ -1381,7 +1407,8 @@ export function SetupWizard(props: SetupWizardProps) {
     } else {
       primary = (
         <button type="button" className="setup-wizard-btn is-primary" onClick={settled(installChosen)}>
-          <Icons.Download /> {failed ? "Try again" : `Install ${chosen.length} selected`}
+          <Icons.Download />{" "}
+          {failed ? "Try again" : props.installError ? `Retry ${chosen.length} selected` : `Install ${chosen.length} selected`}
         </button>
       );
     }
@@ -1397,6 +1424,11 @@ export function SetupWizard(props: SetupWizardProps) {
           {failed && aiReady && !installing ? (
             <button type="button" className="setup-wizard-btn is-ghost" onClick={installChosen}>
               Try again
+            </button>
+          ) : null}
+          {stuck && !canNext && chosen.length > 0 ? (
+            <button type="button" className="setup-wizard-btn is-ghost" onClick={() => onStep("ai")}>
+              Skip for now
             </button>
           ) : null}
           {primary}
@@ -1454,6 +1486,7 @@ export function SetupWizard(props: SetupWizardProps) {
               unpicked={unpicked}
               onPick={pick}
               onPickAll={pickAll}
+              onInstallOne={installOne}
             />
           ) : null}
           {onScreen === "ai" ? <AiStep onInstallStep={() => onStep("plugins")} /> : null}

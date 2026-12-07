@@ -515,6 +515,11 @@
   cursor: pointer;
 }
 
+.setup-wizard-plugin-one {
+  flex: 0 0 auto;
+  font-size: 12px;
+}
+
 .setup-wizard-pick-all {
   display: flex;
   gap: 12px;

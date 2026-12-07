@@ -241,6 +241,24 @@ describe("SetupWizard", () => {
     expect(props.onInstall).toHaveBeenCalledWith(["openai"]);
   });
 
+  it("a failed install never traps the page: Retry, Skip for now, and one plugin on its own", () => {
+    const ready = { phase: "ready" as const };
+    const props = wizard({
+      step: "plugins",
+      installError: "unknown method: 'ensure_starter_llm_gateways'",
+      rows: { openai: ready, uefn: ready },
+    });
+    expect(screen.getByRole("alert").textContent).toContain("unknown method");
+    const retry = screen.getByRole("button", { name: /Retry 2 selected/ });
+    expect(retry).toHaveProperty("disabled", false);
+    fireEvent.click(screen.getByRole("button", { name: "Install UEFN" }));
+    expect(props.onInstall).toHaveBeenLastCalledWith(["uefn"]);
+    fireEvent.click(retry);
+    expect(props.onInstall).toHaveBeenLastCalledWith(["openai", "uefn"]);
+    fireEvent.click(screen.getByRole("button", { name: "Skip for now" }));
+    expect(props.onStep).toHaveBeenCalledWith("ai");
+  });
+
   it("downloads only the ticked plugins; none ticked turns Install into Skip", () => {
     const plugins: StarterPluginDto[] = [
       ...PLUGINS,
