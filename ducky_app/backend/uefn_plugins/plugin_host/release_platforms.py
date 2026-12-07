@@ -25,6 +25,7 @@ so a release never half-ships.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import importlib.util
 import json
@@ -106,6 +107,9 @@ def github_run(plugin: Path, workflow: str, title: str, target: str) -> str | No
     if not slug:
         print(f"WARNING: {plugin.name} has no GitHub remote: no {target} build on GitHub")
         return None
+    if not github_can_read(slug):
+        raise SystemExit(f"{target}: {slug} is private and {DUCKY_GH} has no PLUGIN_REPO_TOKEN secret "
+                         "(contents:read on the plugin repos): not dispatching a build that can't check it out")
     request = f"{plugin.name}-{sha[:12]}-{uuid.uuid4().hex[:8]}"
     print(f"building {target} on GitHub ({DUCKY_GH} {workflow}, {slug}@{sha[:12]})")
     _out(["gh", "workflow", "run", workflow, "-R", DUCKY_GH,
@@ -124,6 +128,19 @@ def github_run(plugin: Path, workflow: str, title: str, target: str) -> str | No
         raise SystemExit(f"{target} build failed: https://github.com/{DUCKY_GH}/actions/runs/{run_id} "
                          "(is the commit pushed? a private repo needs the PLUGIN_REPO_TOKEN secret)")
     return run_id
+
+
+@functools.cache
+def github_can_read(slug: str) -> bool:
+    """False when ``slug`` is private and DUCKY_GH has no PLUGIN_REPO_TOKEN secret: its build
+    would fail at checkout (each failed run emails the repo's owners). True when gh can't tell."""
+    try:
+        if _out(["gh", "repo", "view", slug, "--json", "visibility", "-q", ".visibility"]).upper() == "PUBLIC":
+            return True
+        names = _out(["gh", "secret", "list", "-R", DUCKY_GH, "--json", "name", "-q", ".[].name"]).split()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return True
+    return "PLUGIN_REPO_TOKEN" in names
 
 
 def github_download(run_id: str, artifact: str, target: str, hold: Path) -> Path:

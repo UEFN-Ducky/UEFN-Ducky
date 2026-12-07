@@ -222,7 +222,7 @@ def test_a_failed_github_build_fails_the_release(plugin):
         rp.build(plugin, run=run, linux_arm64=broken)
 
 
-def fake_gh(monkeypatch, fail_watch=False):
+def fake_gh(monkeypatch, fail_watch=False, visibility="PUBLIC", secrets=""):
     """Stands in for git + gh: a pushed plugin, a plugin-macos.yml run, and its two artifacts."""
     import zipfile
 
@@ -233,6 +233,10 @@ def fake_gh(monkeypatch, fail_watch=False):
             return "https://github.com/UEFN-Ducky/uefn-plugin-fake.git"
         if cmd[:2] == ["git", "rev-parse"]:
             return "a" * 40
+        if cmd[:3] == ["gh", "repo", "view"]:
+            return visibility
+        if cmd[:3] == ["gh", "secret", "list"]:
+            return secrets
         if cmd[:3] == ["gh", "workflow", "run"]:
             seen["dispatch"].append(cmd[3])
             seen["request"] = next(a.split("=", 1)[1] for a in cmd if a.startswith("request="))
@@ -250,6 +254,7 @@ def fake_gh(monkeypatch, fail_watch=False):
             return ""
         raise AssertionError(cmd)
 
+    rp.github_can_read.cache_clear()
     monkeypatch.setattr(rp, "_out", out)
     monkeypatch.setattr(rp.time, "sleep", lambda s: None)
     monkeypatch.setattr(rp.subprocess, "run", lambda cmd, **kw: type("R", (), {"returncode": int(fail_watch)})())
@@ -293,6 +298,16 @@ def test_a_failed_mac_run_fails_the_release(plugin, monkeypatch):
     fake_gh(monkeypatch, fail_watch=True)
     with pytest.raises(SystemExit, match="macos build failed"):
         _real_macos_builds(plugin, plugin)
+
+
+def test_a_private_plugin_with_no_repo_token_dispatches_nothing(plugin, monkeypatch):
+    seen = fake_gh(monkeypatch, visibility="PRIVATE", secrets="MINISIGN_SECRET_KEY")
+    with pytest.raises(SystemExit, match="no PLUGIN_REPO_TOKEN"):
+        _real_macos_builds(plugin, plugin)
+    assert seen["dispatch"] == []
+    seen = fake_gh(monkeypatch, visibility="PRIVATE", secrets="MINISIGN_SECRET_KEY\nPLUGIN_REPO_TOKEN")
+    assert len(_real_macos_builds(plugin, plugin)) == 2
+    assert seen["dispatch"] == ["plugin-macos.yml"]
 
 
 def test_github_slug_reads_https_and_ssh_remotes():
