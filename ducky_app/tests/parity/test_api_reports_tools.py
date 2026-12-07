@@ -66,7 +66,7 @@ SUMMARY_KEYS = ["ok", "session_id", "generated_at", "generated_at_iso", "ring_si
                 "ui_stall_count", "slowest", "hints"]
 
 
-def test_clear_empties_the_ring_on_both(rust_store) -> None:
+def test_clear_empties_the_ring_on_both(uefn_closed, rust_store) -> None:
     ours = text_of(rust_call(rust_store, "ducky_perf_report", {"clear": True}))
     theirs = text_of(python_call("ducky_perf_report", {"clear": True}))
     for report in (ours, theirs):

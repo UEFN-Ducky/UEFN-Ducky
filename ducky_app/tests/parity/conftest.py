@@ -17,6 +17,18 @@ from .parity_harness import MIRROR, PythonBackend, RustBackend, backend_exe, che
 # tokenless); the MCP tests publish by route, in their own data folder.
 os.environ.setdefault("DUCKY_MCP_PUBLISH", "off")
 
+
+def _closed_port() -> str:
+    """A loopback port nothing listens on (bound, then let go)."""
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return str(sock.getsockname()[1])
+
+
+_CLOSED_PORT = _closed_port()
+
 @pytest.fixture(autouse=True)
 def _one_mime_table():
     """Python reads extra types from this PC's registry; some Windows images map .ts to an
@@ -65,6 +77,16 @@ def _no_running_app(monkeypatch):
     # ponytail: off Windows Python hides UEFN-only tools when no UEFN can run here; Rust lists
     # them all (no Proton / linked-PC route yet). Both answer as with a local UEFN.
     monkeypatch.setenv("UEFN_DUCKY_UEFN_ROUTE", "local")
+
+
+@pytest.fixture
+def uefn_closed(monkeypatch):
+    """The person's open UEFN answers on 4200, which both backends try by default (Rust's listener
+    reads PORT, a started tool server UEFN_DUCKY_LISTENER_PORT): a closed port reads as "UEFN closed".
+    ponytail: only for tests that need UEFN closed; Python's in-process modules keep 4200, so
+    tests comparing the port itself would differ if this were autouse."""
+    monkeypatch.setenv("PORT", _CLOSED_PORT)
+    monkeypatch.setenv("UEFN_DUCKY_LISTENER_PORT", _CLOSED_PORT)
 
 
 @pytest.fixture

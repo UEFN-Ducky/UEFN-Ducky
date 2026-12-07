@@ -104,7 +104,7 @@ def test_the_download_page(rust_store, python, opened) -> None:
     _same_opening(python, rust_store, opened, "open_download_page")
 
 
-def test_open_asset_in_uefn_with_uefn_closed(rust_store, python, monkeypatch) -> None:
+def test_open_asset_in_uefn_with_uefn_closed(uefn_closed, rust_store, python, monkeypatch) -> None:
     import backend.bridge as bridge
 
     def offline(*_a: Any, **_k: Any) -> Any:

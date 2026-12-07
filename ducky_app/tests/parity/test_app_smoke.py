@@ -173,7 +173,7 @@ def test_the_tool_server_starts_with_the_app(app_env, rust_store) -> None:
 PYTHON_TOOLS = ("execute_python", "listener_command", "reload_listener")
 
 
-def test_tools_rust_leaves_to_python_answer(app_env, rust_store) -> None:
+def test_tools_rust_leaves_to_python_answer(uefn_closed, app_env, rust_store) -> None:
     import os
 
     from .parity_harness import backend_exe
