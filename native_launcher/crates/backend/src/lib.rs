@@ -132,24 +132,7 @@ fn unix_now() -> u64 {
 
 /// Every route, under the no-freeze guard. `data_dir` holds `ducky.db`.
 pub fn router(data_dir: PathBuf) -> Router {
-    routes(api::Api::new(Arc::new(store::http::Repos::new(data_dir)), methods()))
-}
-
-/// `api::methods()` and the areas that keep their table next to their code.
-fn methods() -> std::collections::HashMap<&'static str, api::Method> {
-    let mut methods = api::methods();
-    // ponytail: a name two tables give keeps the first copy (api's, then this order) and says
-    // so; the duplicate's owner deletes theirs.
-    for area in [port_automations::methods(), port_mcp::methods(), port_models::methods(), port_window::methods()] {
-        for (name, method) in area {
-            if methods.contains_key(name) {
-                eprintln!("method {name} is in two tables: the first one answers");
-            } else {
-                methods.insert(name, method);
-            }
-        }
-    }
-    methods
+    routes(api::Api::new(Arc::new(store::http::Repos::new(data_dir)), api::methods()))
 }
 
 fn routes(api: Arc<api::Api>) -> Router {
@@ -460,7 +443,7 @@ async fn health() -> Json<Value> {
 /// The line the supervisor waits for (`supervisor::protocol::Hello`). `window_methods`: the
 /// window-only methods the launcher sends here over stdin ([`answer_launcher`]).
 pub fn hello_line(port: u16) -> String {
-    let mut window: Vec<_> = methods().into_iter().filter(|(_, m)| m.reach == api::Reach::Window).map(|(name, _)| name).collect();
+    let mut window: Vec<_> = api::methods().into_iter().filter(|(_, m)| m.reach == api::Reach::Window).map(|(name, _)| name).collect();
     window.sort_unstable();
     json!({
         "t": "hello",
@@ -580,7 +563,7 @@ async fn publish_mcp(origin: &str) {
 pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send + 'static, calls: LauncherCalls) -> io::Result<()> {
     let repos = Arc::new(store::http::Repos::new(app_data_dir()));
     let perf = tokio::spawn(perf::run(Arc::clone(&repos)));
-    let api = api::Api::new(Arc::clone(&repos), methods());
+    let api = api::Api::new(Arc::clone(&repos), api::methods());
     let out = LAUNCHER_OUT.get_or_init(stdout_writer).clone();
     let launcher = tokio::spawn(answer_launcher(Arc::clone(&api), calls, out));
     // This is the app process: its UEFN calls run the island watch, which alerts here.
@@ -822,9 +805,29 @@ mod tests {
 
     #[test]
     fn every_area_table_is_served_once() {
-        let all = methods();
+        let all = api::methods();
         for name in ["workflow_sync", "claim_tab", "appdata_open"].into_iter().chain(port_mcp::methods().into_keys()).chain(port_models::methods().into_keys()) {
             assert!(all.contains_key(name), "{name}");
         }
+    }
+
+    /// Setup's "Install" runs `ensure_starter_llm_gateways` as a bridge job; bridge jobs and
+    /// workflow steps look names up in `api::methods()`, which once lacked the port_* tables.
+    #[tokio::test]
+    async fn a_bridge_job_finds_every_port_method() {
+        let (api, dir) = api_in("bridge-job");
+        let started = crate::workflows::services::method(
+            &api,
+            "bridge_job_start",
+            json!({"name": "ensure_starter_llm_gateways", "args": [false]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started["ok"], json!(true), "{started}");
+        assert!(started["job_id"].as_str().is_some_and(|id| !id.is_empty()), "{started}");
+        // A workflow step reaches the forwarded port_models calls the same way.
+        let answer = crate::workflows::services::method(&api, "has_any_api_key", json!({})).await;
+        assert!(!answer.as_ref().is_err_and(|e| e.starts_with(crate::workflows::services::NOT_HERE)), "{answer:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -46,8 +46,33 @@ pub(crate) fn uuid4() -> String {
 }
 
 /// Every method this backend answers, by its name in `api_contract.json`: this table,
-/// then each area's own `methods()`. A name two tables give panics at start.
+/// then each area's own `methods()`, then the `port_*` tables. Bridge jobs, workflow steps
+/// and Ducky Link look names up here, so a table left out answers "unknown method" there
+/// (setup's `ensure_starter_llm_gateways` bridge job did).
 pub fn methods() -> HashMap<&'static str, Method> {
+    let mut all = area_methods();
+    // ponytail: a name two tables give keeps the first copy (the areas', then this order) and
+    // says so; the duplicate's owner deletes theirs.
+    let ports = [
+        crate::port_automations::methods(),
+        crate::port_mcp::methods(),
+        crate::port_models::methods(),
+        crate::port_window::methods(),
+    ];
+    for area in ports {
+        for (name, method) in area {
+            if all.contains_key(name) {
+                eprintln!("method {name} is in two tables: the first one answers");
+            } else {
+                all.insert(name, method);
+            }
+        }
+    }
+    all
+}
+
+/// This table, then each area's own `methods()`. A name two tables give panics at start.
+fn area_methods() -> HashMap<&'static str, Method> {
     let mut all = own_methods();
     let areas: [(&str, fn() -> HashMap<&'static str, Method>); 25] = [
         ("files", crate::files::methods),

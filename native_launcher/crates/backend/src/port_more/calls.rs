@@ -166,3 +166,16 @@ fn save_pack(filename: &str, data_base64: &str) -> Value {
 pub(super) async fn memory_report(_api: Arc<Api>, _args: Fields) -> Out {
     tool("ducky_memory_report", json!({})).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A job the page may start is one this backend answers (setup's starter install once
+    /// failed with "unknown method: 'ensure_starter_llm_gateways'").
+    #[test]
+    fn every_job_method_is_known() {
+        let missing: Vec<_> = JOB_METHODS.iter().filter(|name| !KNOWN.contains(**name)).collect();
+        assert!(missing.is_empty(), "bridge jobs this backend doesn't answer: {missing:?}");
+    }
+}
