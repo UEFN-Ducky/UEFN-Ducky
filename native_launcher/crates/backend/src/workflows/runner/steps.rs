@@ -286,10 +286,7 @@ fn notify_post(run: &Runner, said: &str, cfg: &Fields, payload: &Fields) -> Resu
     let body = if !name.is_empty() && cfg.get("heading") != Some(&Value::Bool(false)) { format!("**{name}**\n\n{said}") } else { said.to_string() };
     let caller = run_chat(payload);
     let title = Some(s(cfg.get("chat"))).filter(|c| !c.is_empty()).unwrap_or_else(|| REPORTS_CHAT.into());
-    let found = run.block_on(services::method(&run.api, "post_workflow_message", json!({"caller_conv_id": caller, "chat_title": title, "text": body, "said": said, "workflow_name": name})))?;
-    if found.get("ok") == Some(&Value::Bool(false)) {
-        return Err(Some(s(found.get("error"))).filter(|e| !e.is_empty()).unwrap_or_else(|| "Message me failed".into()));
-    }
+    let found = run.block_on(super::seat::report(&run.api, &caller, &title, &body))?;
     Ok(json!({"message_chat_id": found["conv_id"], "message_chat": found["title"], "new_chat": found["created"] == true}))
 }
 

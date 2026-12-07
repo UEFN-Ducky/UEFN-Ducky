@@ -30,6 +30,29 @@ pub async fn post(api: &Api, conv_id: &str, message: Value) -> Result<bool, Stri
     crate::agent::teams::tools::append_message(api, conv_id, message).await
 }
 
+/// The newest chat (not a group) titled `title` among sidebar rows.
+fn titled(rows: &Value, title: &str) -> Option<String> {
+    rows.as_array()?.iter().find(|r| s(r, "title") == title && !truthy(&r["is_group"])).map(|r| s(r, "id"))
+}
+
+/// `post_workflow_message`: `text` into the caller's chat, else into the chat titled `title`
+/// (made the first time). `{conv_id, title, created}`.
+pub async fn report(api: &Arc<Api>, caller: &str, title: &str, text: &str) -> Result<Value, String> {
+    let message = json!({"role": "assistant", "content": text, "text": text, "ts": crate::store::now()});
+    if !caller.is_empty() && post(api, caller, message.clone()).await? {
+        return Ok(json!({"conv_id": caller, "title": "", "created": false}));
+    }
+    let rows = crate::api::chats::list_conversations(Arc::clone(api), Fields::new()).await?;
+    let (id, created) = match titled(&rows, title) {
+        Some(id) => (id, false),
+        None => (crate::api::chats::for_teams::create_conversation(api, &fields([("title", json!(title))])).await?.get("id").map(pystr).unwrap_or_default(), true),
+    };
+    if id.is_empty() || !post(api, &id, message).await? {
+        return Err(format!("Could not post into the {title} chat"));
+    }
+    Ok(json!({"conv_id": id, "title": title, "created": created}))
+}
+
 /// `_caller_group`: (hub, its folder) of the group the calling chat is or sits in.
 async fn caller_group(api: &Api, caller: &str) -> Option<(String, String)> {
     let conv = chat(api, caller).await?;
@@ -117,5 +140,27 @@ mod tests {
         assert_eq!(s(&v, "missing"), "");
         assert_eq!(s(&v, "i"), "3");
         assert_eq!(refused("no")["ok"], false);
+    }
+
+    #[test]
+    fn reports_go_to_the_chat_with_that_title_never_a_group() {
+        let rows = json!([
+            {"id": "g", "title": "Workflow reports", "is_group": true},
+            {"id": "other", "title": "Something else"},
+            {"id": "r", "title": "Workflow reports", "is_group": false},
+        ]);
+        assert_eq!(titled(&rows, "Workflow reports").as_deref(), Some("r"));
+        assert_eq!(titled(&rows, "Missing"), None);
+        assert_eq!(titled(&json!(null), "Workflow reports"), None);
+    }
+
+    /// The installed apps before this answered none of these panel methods, so a step
+    /// that called them failed with "This backend doesn't answer this yet".
+    #[test]
+    fn workflow_steps_call_no_unanswered_chat_methods() {
+        let steps = include_str!("steps.rs");
+        for name in ["seat_workflow_ducky", "run_message_and_wait", "append_chat_message", "post_workflow_message"] {
+            assert!(!steps.contains(&format!("\"{name}\"")), "steps.rs still calls the panel method {name}");
+        }
     }
 }
