@@ -56,7 +56,29 @@ fn py_dumps(fields: &[(&str, Value)]) -> String {
 
 struct Session {
     url: String,
+    /// The server's own `headers` (auth), secrets read: a site MCP answers 401 without them.
+    headers: Vec<(String, String)>,
     id: Mutex<Option<String>>,
+}
+
+/// A resolved connection block's `headers` as pairs; empty values dropped.
+fn header_pairs(block: &Value) -> Vec<(String, String)> {
+    block["headers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), crate::store::pyjson::pystr(v)))
+        .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+        .collect()
+}
+
+/// `server`'s configured headers (`resolve_server_block`); none for an unknown server.
+async fn configured_headers(server: &str) -> Vec<(String, String)> {
+    let Ok(store) = crate::tools::core::REPOS.store().await else { return Vec::new() };
+    match super::servers::connection(store, server).await {
+        Ok(Some((_, block))) => header_pairs(&block),
+        _ => Vec::new(),
+    }
 }
 
 pub struct NestedPool {
@@ -92,6 +114,9 @@ impl NestedPool {
             body["id"] = id.clone();
         }
         let mut req = self.http.post(&session.url).header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream").body(body.to_string());
+        for (key, value) in &session.headers {
+            req = req.header(key.as_str(), value.as_str());
+        }
         if let Some(sid) = session.id.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             req = req.header("Mcp-Session-Id", sid);
         }
@@ -135,7 +160,7 @@ impl NestedPool {
         if let Some(found) = found {
             return Ok(found);
         }
-        let session = Arc::new(Session { url: url.to_string(), id: Mutex::new(None) });
+        let session = Arc::new(Session { url: url.to_string(), headers: configured_headers(server).await, id: Mutex::new(None) });
         let init = json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "uefn-ducky", "version": env!("CARGO_PKG_VERSION")}});
         self.rpc(&session, json!("ducky-init"), "initialize", init, Some(TOOL_TIMEOUT_S)).await.map_err(|f| match f {
             Failure::Late => "timed out".to_string(),
@@ -259,5 +284,12 @@ mod tests {
         assert!(epic_not_found("Toolset 'X.Y' not found"));
         assert!(!epic_not_found("log: Toolset 'X.Y' not found"));
         assert_eq!(py_dumps(&[("ok", json!(false)), ("m", json!("é"))]), "{\"ok\": false, \"m\": \"\\u00e9\"}");
+    }
+
+    #[test]
+    fn a_servers_headers_go_with_its_requests() {
+        let block = json!({"type": "http", "url": "https://x/mcp", "headers": {"Authorization": "Bearer t", "X-Empty": ""}});
+        assert_eq!(header_pairs(&block), vec![("Authorization".to_string(), "Bearer t".to_string())]);
+        assert!(header_pairs(&json!({"type": "http"})).is_empty());
     }
 }

@@ -27,7 +27,7 @@ TOOLS = [
 class FakeServer:
     """A nested MCP server that lists ``TOOLS`` and echoes each call's arguments."""
 
-    def __init__(self) -> None:
+    def __init__(self, auth: str = "") -> None:
         self.calls: list[dict[str, Any]] = []
         fake = self
 
@@ -36,6 +36,11 @@ class FakeServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 msg = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
+                if auth and self.headers.get("Authorization") != auth:
+                    self.send_response(401)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if "id" not in msg:
                     self.send_response(202)
                     self.send_header("Content-Length", "0")
@@ -174,6 +179,24 @@ def test_meta_names_are_answered_and_wrong_ones_refused(rig) -> None:
     assert refusal(name="shutdown") == "Error executing tool ducky_call_tool: tool excluded: shutdown"
     unknown = answer("ducky_call_tool", name="zzqx_frobnicate", arguments={})
     assert unknown == {"ok": False, "tool": "zzqx_frobnicate", "error": "Unknown tool: zzqx_frobnicate", "hint": "", "fail": "not_found"}
+
+
+def test_a_hyphenated_server_that_needs_its_headers_runs_through_call_tool(monkeypatch, tmp_path) -> None:
+    """duckyos.org's MCP answers 401 without its Authorization header: its tools were never
+    listed, so ``duckyos-site__site_brand_get`` read "Unknown tool"."""
+    site = FakeServer(auth="Bearer t-1")
+    backend = _rust_backend(monkeypatch, tmp_path)
+    servers = {"duckyos-site": {"type": "http", "url": site.url, "headers": {"Authorization": "Bearer t-1"}}}
+    try:
+        body = {"name": "ducky_call_tool", "args": {"name": "duckyos-site__echo", "arguments": {"a": 1}},
+                "identity": {}, "servers": servers}
+        status, reply = backend.request("/__rs/mcp/dispatch", body)
+        assert status == 200 and reply["isError"] is False, reply
+        assert json.loads(reply["content"][0]["text"]) == {"a": 1}
+        assert site.calls[-1] == {"name": "echo", "arguments": {"a": 1}}
+    finally:
+        backend.close()
+        site.close()
 
 
 def test_a_disabled_server_is_never_listed(rig) -> None:
