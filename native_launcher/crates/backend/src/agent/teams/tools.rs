@@ -693,6 +693,16 @@ async fn append_chat_message(args: &Value, _who: &Value) -> Out {
     Ok(json!({"id": id, "title": title, "message_count": count}))
 }
 
+/// The workflow runner's `_post_to_chat`: `message` appended as it is. False: the chat is gone.
+pub(crate) async fn append_message(api: &Api, conv_id: &str, message: Value) -> Result<bool, String> {
+    let Some(conv) = chat_with_messages(api, conv_id.trim()).await? else { return Ok(false) };
+    let mut messages = conv["messages"].as_array().cloned().unwrap_or_default();
+    let from = messages.len() as i64;
+    messages.push(message);
+    save_doc(api, conv, Some((messages, from))).await?;
+    Ok(true)
+}
+
 // --------------------------------------------------------------------------- running chats
 
 pub const LEAD_NEEDS_PLAN: &str = "Not sent: your team works from your plan and you have none yet. Write it first with \
@@ -772,7 +782,7 @@ async fn last_reply(api: &Api, conv_id: &str) -> String {
 }
 
 /// `run_message_and_wait` on the chat's runner, with the reply text when it finished.
-async fn run_and_wait(api: &Api, conv_id: &str, text: &str, mode: &str, parent: &str, timeout_sec: f64, cancel_on_timeout: bool) -> Value {
+pub(crate) async fn run_and_wait(api: &Api, conv_id: &str, text: &str, mode: &str, parent: &str, timeout_sec: f64, cancel_on_timeout: bool) -> Value {
     let mut outcome = agents::start_and_wait(conv_id, text, parent, timeout_sec, cancel_on_timeout, agents::chat_turn(conv_id, mode)).await;
     if outcome["status"] == "done" {
         outcome["assistant_text"] = json!(last_reply(api, conv_id).await);

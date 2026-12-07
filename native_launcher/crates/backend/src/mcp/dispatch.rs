@@ -2,8 +2,8 @@
 //! name or words, and `ducky_call_tool` runs one by name.
 //!
 //! The catalog is every built-in tool (`tools::CONTRACT`, Python's and Rust's alike), each
-//! Store plugin's tools (the plugin sidecars) and each enabled HTTP nested MCP server's tools
-//! as `{prefix}__{tool}`, listed when a call asks.
+//! Store plugin's tools (the plugin sidecars) and each enabled nested MCP server's tools
+//! (HTTP and stdio) as `{prefix}__{tool}`, listed when a call asks.
 //!
 //! A call runs where its tool lives: the Rust tool table, a plugin sidecar or a nested
 //! server, each behind the gates a direct call passes (`gates::before_with` / `after`); the
@@ -36,6 +36,8 @@ const HIDDEN_ALIASES: [(&str, &str); 2] = [("ducky_find_tools", GET), ("ducky_re
 const INLINE_MAX: usize = 12_000;
 /// A nested server's list waits this long, then its last list stands in.
 const LIST_WAIT: Duration = Duration::from_secs(5);
+/// A stdio server that has never listed starts first; its saved list answers at once after.
+const STDIO_LIST_WAIT: Duration = Duration::from_secs(30);
 
 const EMPTY_HINT: &str = "Pass name= or pattern= ? empty catalog dumps stall the IDE. Then invoke only if allowed in the current mode.";
 const CALL_HINT: &str = "Call with ducky_call_tool(name, arguments). Always pass arguments.";
@@ -62,6 +64,8 @@ enum Home {
     Builtin,
     Plugin,
     Nested { server: String, url: String, tool: String },
+    /// A stdio nested server, run by [`super::stdio::pool`]; `block` is its connection.
+    Stdio { server: String, block: Value, tool: String },
 }
 
 /// The catalog: rows in order, and where each runs.
@@ -90,7 +94,7 @@ impl Tools {
 }
 
 /// The enabled HTTP nested servers: (id, url, tool prefix).
-/// ponytail: stdio servers are the Python sidecar's (`client_pool`), not listed here.
+/// Stdio servers are [`stdio_servers`].
 async fn nested_servers() -> Vec<(String, String, String)> {
     let Ok(store) = crate::tools::core::REPOS.store().await else { return Vec::new() };
     let Ok(servers) = crate::store::misc::mcp_servers_get(store).await else { return Vec::new() };
@@ -115,6 +119,36 @@ async fn server_tools(server: String, url: String) -> Vec<Value> {
             tools
         }
         _ => LISTED.lock().unwrap_or_else(|e| e.into_inner()).get(&server).cloned().unwrap_or_default(),
+    }
+}
+
+/// The enabled stdio nested servers: (id, manifest, connection with its secrets read).
+async fn stdio_servers() -> Vec<(String, Value, Value)> {
+    let Ok(store) = crate::tools::core::REPOS.store().await else { return Vec::new() };
+    let Ok(servers) = crate::store::misc::mcp_servers_get(store).await else { return Vec::new() };
+    let mut out = Vec::new();
+    for (id, block) in servers {
+        let kind = block["type"].as_str().unwrap_or_default().trim().to_lowercase();
+        if block["disabled"] == Value::Bool(true) || kind != "stdio" {
+            continue;
+        }
+        if let Ok(Some((manifest, block))) = super::servers::connection(store, &id).await {
+            let sid = Some(pystr(&manifest["id"])).filter(|s| !s.is_empty()).unwrap_or(id);
+            out.push((sid, manifest, block));
+        }
+    }
+    out
+}
+
+/// A stdio row's own tool name: `{prefix}__` taken off.
+fn stdio_tool(prefix: &str, name: &str) -> String {
+    name.strip_prefix(&format!("{prefix}__")).filter(|_| !prefix.is_empty()).unwrap_or(name).to_string()
+}
+
+async fn stdio_call(server: String, block: Value, tool: String, args: Value) -> Value {
+    match super::stdio::pool().call_tool(&server, &block, &tool, &args).await {
+        Ok(out) => text(out),
+        Err(why) => failed(&why),
     }
 }
 
@@ -165,6 +199,29 @@ async fn gather() -> Tools {
             }
             row["name"] = json!(format!("{prefix}__{tool}"));
             tools.add(row, Home::Nested { server: server.clone(), url: url.clone(), tool });
+        }
+    }
+    // Stdio servers (the Python sidecar's `client_pool` before): their rows are named already.
+    let listing: Vec<_> = stdio_servers()
+        .await
+        .into_iter()
+        .map(|(server, manifest, block)| {
+            let (sid, m, b) = (server.clone(), manifest.clone(), block.clone());
+            let work = tokio::spawn(async move { tokio::time::timeout(STDIO_LIST_WAIT, super::stdio::pool().list_tools(&sid, &m, &b)).await });
+            (work, server, super::registry::tool_prefix(&manifest), block)
+        })
+        .collect();
+    for (work, server, prefix, block) in listing {
+        let rows = match work.await {
+            Ok(Ok(Ok(rows))) => rows,
+            _ => Vec::new(),
+        };
+        for row in rows {
+            let name = pystr(&row["name"]);
+            if name.is_empty() || !row.is_object() {
+                continue;
+            }
+            tools.add(row, Home::Stdio { server: server.clone(), block: block.clone(), tool: stdio_tool(&prefix, &name) });
         }
     }
     tools
@@ -528,6 +585,7 @@ pub async fn ducky_call_tool(args: Value, who: Value) -> Value {
         Home::Builtin => crate::tools::run(&ran, &a, &who),
         Home::Plugin => Some(Box::pin(plugin_call(ran.clone(), a.clone())) as Called),
         Home::Nested { server, url, tool } => Some(Box::pin(nested_call(server, url, tool, a.clone())) as Called),
+        Home::Stdio { server, block, tool } => Some(Box::pin(stdio_call(server, block, tool, a.clone())) as Called),
     };
     let Some(work) = work else { return shaped(python_call(&ran, &a, &who).await, &ran, &note, pretty).await };
     let api = crate::bridge::island_host::app();
@@ -622,5 +680,12 @@ mod tests {
         assert_eq!(with_note("{\"a\":1}".into(), "n"), "{\"a\":1,\"tool_note\":\"n\"}");
         assert_eq!(with_note("[1]".into(), "n"), "[1]");
         assert_eq!(with_note("{\"a\":1}".into(), ""), "{\"a\":1}");
+    }
+
+    #[test]
+    fn a_stdio_row_calls_its_server_by_the_bare_tool_name() {
+        assert_eq!(stdio_tool("duckyos-site", "duckyos-site__marketplace_upload_ticket"), "marketplace_upload_ticket");
+        assert_eq!(stdio_tool("", "__x"), "__x");
+        assert_eq!(stdio_tool("a", "b__x"), "b__x");
     }
 }

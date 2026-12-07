@@ -262,8 +262,7 @@ fn post_to_chat(run: &Runner, conv_id: &str, text_: &str, files: Option<&Value>)
     if !pictures.is_empty() {
         message["attachments"] = json!(pictures);
     }
-    let out = run.block_on(services::method(&run.api, "append_chat_message", json!({"conv_id": conv_id, "message": message})))?;
-    Ok(out.get("ok") != Some(&Value::Bool(false)))
+    run.block_on(super::seat::post(&run.api, conv_id, message))
 }
 
 fn pipeline_finish(run: &Runner, cfg: &Fields, payload: &Fields) -> Fields {
@@ -450,7 +449,7 @@ fn pipeline_agent(run: &Runner, cfg: &Fields, payload: &mut Fields) -> Fields {
     } else {
         let asked = json!({"ducky": ducky, "title": s(cfg.get("title")), "model": s(cfg.get("model")), "workflow_name": s(payload.get("workflow_name")),
             "caller_conv_id": run_chat(payload), "group_id": s(payload.get("group_id")), "group_folder_id": s(payload.get("group_folder_id"))});
-        run.block_on(services::method(&run.api, "seat_workflow_ducky", asked))
+        run.block_on(super::seat::seat(&run.api, &asked))
     };
     let seat = match seat {
         Ok(seat) if seat.get("ok") != Some(&Value::Bool(false)) => seat,
@@ -485,7 +484,7 @@ fn pipeline_agent(run: &Runner, cfg: &Fields, payload: &mut Fields) -> Fields {
         "allow_web": matches!(cfg.get("allow_web"), Some(Value::Bool(true))) || ["true", "yes"].contains(&text(cfg.get("allow_web")).as_str()),
         "artifact_dir": s(payload.get("artifact_dir")),
     });
-    let answered = match until_stopped(run, services::method(&run.api, "run_message_and_wait", wait)) {
+    let answered = match until_stopped(run, super::seat::run_and_wait(&run.api, &wait)) {
         Some(answer) => answer,
         None => {
             // Stop stops the ducky too, not only the wait.
