@@ -576,6 +576,11 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     if owns_service("DUCKY_UEFN_WATCH") {
         panel_misc::uefn_watch::start(Arc::clone(&api));
     }
+    // The team keeper's minute tick: members and leads left idle with open steps go on.
+    // `DUCKY_TEAM_KEEPER=python` hands it to Python's `team_keeper` (one keeper, never two).
+    if owns_service("DUCKY_TEAM_KEEPER") {
+        agent::teams::keep::start_ticker(Arc::clone(&api));
+    }
     // The session services: the newest-bits ship and the Ducky sync loop between your PCs.
     if owns_service("DUCKY_APP_SERVICES") {
         app_services::start(Arc::clone(&api));

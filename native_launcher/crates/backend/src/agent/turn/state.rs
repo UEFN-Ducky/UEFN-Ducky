@@ -43,6 +43,8 @@ struct State {
     held: HashMap<String, Vec<Value>>,
     /// Chats a sub-agent run was started from: child → parent.
     parents: HashMap<String, String>,
+    /// Chats the person stopped: no automatic wake until the person sends again.
+    stopped: HashSet<String>,
 }
 
 /// Every chat's run in this backend.
@@ -148,10 +150,23 @@ impl Runs {
         match state.sessions.get(conv_id) {
             Some(session) => {
                 let _ = session.stop.send(true);
+                if by_user {
+                    state.stopped.insert(conv_id.into());
+                }
                 true
             }
             None => false,
         }
+    }
+
+    /// The person stopped this chat and hasn't sent since (`automatic_work_blocked`).
+    pub fn stopped_by_person(&self, conv_id: &str) -> bool {
+        self.lock().stopped.contains(conv_id)
+    }
+
+    /// `resume_by_user`: a person's send (or an assignment the person or lead made) lifts the Stop.
+    pub fn resume_by_person(&self, conv_id: &str) {
+        self.lock().stopped.remove(conv_id);
     }
 
     /// True once the chat has no run, within `timeout`.

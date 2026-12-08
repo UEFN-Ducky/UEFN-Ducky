@@ -20,15 +20,22 @@ use crate::store::pyjson::{pystr, truthy};
 
 pub const MEMBER_IDLE_S: f64 = 90.0;
 pub const MEMBER_TRIES: u32 = 2;
+/// After its tries, a member is retried slowly (10 min, doubling, at most an hour), never dropped.
+const STALL_BACKOFF_S: f64 = 600.0;
+const STALL_BACKOFF_MAX_S: f64 = 3600.0;
+/// A `WAITING: <run>` reply holds its continue this long: the run's end wakes it first.
+const WAITING_S: f64 = 1800.0;
 const TASK_BYTES: usize = 14_000;
 const BRIEF_BYTES: usize = 3900;
 const READ_FIRST_MAX: usize = 5;
-const PERSON: &[&str] = &["person", "user", "owner", "you", "me", "human"];
+pub const PERSON: &[&str] = &["person", "user", "owner", "you", "me", "human"];
 
 const ONE_AT_A_TIME: &str = "Work one point at a time: mark it in_progress when you start it, and tick it completed with its notes the moment its change and tests are done, before starting the next point. Never save ticks for the end.";
 pub const UNTICKED_TEXT: &str = "You finished work without ticking: tick the points you completed now.";
+const KEEP_GOING: &str = "A background run (tests, builds) is not a reason to end your turn while other points can start: start them. If it is the only thing left, end with one line WAITING: <the run> and Ducky starts you when it ends. A context checkpoint is not a reason to stop: answer it and carry on.";
 
 static BLOCKED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^[\s>*_`-]*BLOCKED\s*[:\-]\s*(.+)$").unwrap());
+static WAITING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^[\s>*_`-]*WAITING\s*[:\-]\s*(.+)$").unwrap());
 static COMMITTED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)\bcommit\w*\b.*?\b[0-9a-f]{7,40}\b").unwrap());
 static FULL_NOTES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"…full notes: (\.ducky/plans/[\w-]+/notes/[\w-]+\.md)\s*$").unwrap());
 static READ_FIRST_LINE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)\bread first:\**\s*([^\n]+)").unwrap());
@@ -81,6 +88,8 @@ struct Member {
     nudged: f64,
     woke_at: f64,
     done_at_wake: Option<i64>,
+    /// When its tries ran out and its lead was told (slow retries since).
+    stalled_at: Option<f64>,
 }
 
 /// The keeper's member memory, kept between dispatches.
@@ -384,7 +393,7 @@ pub fn task_text(plan: &Value, work: &Work, team: &mut dyn Team) -> String {
     let about = if about.is_empty() { about } else { about + "\n" };
     format!(
         "[Ducky] Your task: the sub plan “{section}” in the plan “{plan}”.\n{read}{spec}{about}Points:\n{pts}\n\n\
-Work like a sub-agent: alone, writing the code, until every point is ticked. Send no messages to teammates or your lead (Ducky refuses them). Everything you need is above: don't search workflows or skills (find_workflows, skill reads) for this task and don't browse folders; open only the files you change or use. {ONE_AT_A_TIME} A point is done when its change is made and its tests pass: tick it then with ducky_plan_update_node(node_id=..., status=\"completed\", body_markdown=\"<what you changed and how you tested it>\"). Never stop for bookkeeping or for checks your tools can't do (change-ledger read-backs, live panel captures, the person's own files): write what is still unchecked in the point's notes and tick it. Ticking the last point tells your lead. A point that waits for a teammate's step (`after`) is not yours yet: finish the others and end your turn; Ducky starts you again when it can start. Only when the code itself can't go on (a decision, access, a teammate's change), end your turn with one line: BLOCKED: <what you need>.",
+Work like a sub-agent: alone, writing the code, until every point is ticked. Send no messages to teammates or your lead (Ducky refuses them). Everything you need is above: don't search workflows or skills (find_workflows, skill reads) for this task and don't browse folders; open only the files you change or use. {ONE_AT_A_TIME} A point is done when its change is made and its tests pass: tick it then with ducky_plan_update_node(node_id=..., status=\"completed\", body_markdown=\"<what you changed and how you tested it>\"). Never stop for bookkeeping or for checks your tools can't do (change-ledger read-backs, live panel captures, the person's own files): write what is still unchecked in the point's notes and tick it. Ticking the last point tells your lead. A point that waits for a teammate's step (`after`) is not yours yet: finish the others and end your turn; Ducky starts you again when it can start. {KEEP_GOING} Only when the code itself can't go on (a decision, access, a teammate's change), end your turn with one line: BLOCKED: <what you need>.",
         section = section_title(work),
         plan = if title.is_empty() { "Plan".to_string() } else { title },
         read = read_first(plan, work, team),
@@ -393,7 +402,7 @@ Work like a sub-agent: alone, writing the code, until every point is ticked. Sen
 
 fn continue_text(work: &Work) -> String {
     format!(
-        "[Ducky] Points left in your sub plan “{}”:\n{}\nContinue with the code. {ONE_AT_A_TIME} Tick a point when its change is made and its tests pass; note checks your tools can't do and tick it anyway. Ticking the last one tells your lead. Only if the code can't go on, end your turn with one line: BLOCKED: <what you need>.",
+        "[Ducky] Points left in your sub plan “{}”:\n{}\nContinue with the code. {ONE_AT_A_TIME} Tick a point when its change is made and its tests pass; note checks your tools can't do and tick it anyway. Ticking the last one tells your lead. {KEEP_GOING} Only if the code can't go on, end your turn with one line: BLOCKED: <what you need>.",
         section_title(work),
         points(&work.points, false, ""),
     )
@@ -404,6 +413,14 @@ pub fn blocked_text(who: &str, section: &str, reason: &str) -> String {
     format!(
         "[Team plan] {who} is blocked on “{section}”: {reason}\n\
 Decide once, then end your turn and wait. If it needs something only the person can see or do (the live panel on screen, a real file of theirs, a decision), ask the person with ducky_ask_user; never add a step that asks for the same thing again. Otherwise give what it needs to whoever can provide it as one point (with `after`), or change its points. Don't message the member: Ducky starts it again when the plan changes. If it blocks again without finishing a point, Ducky asks the person, not you."
+    )
+}
+
+/// The lead's notice when a member's tries ran out with its points still open.
+pub fn no_progress_text(who: &str, section: &str, tries: u32, open: &str, said: &str) -> String {
+    format!(
+        "[Team plan] {who} made no progress in {tries} turns on “{section}”. Still open:\n{open}\nLast said: {said}\n\
+Ducky keeps retrying it slowly (10 min, then up to hourly). Decide now: change or split its points, give it what it needs as a point (with `after`), or ask the person with ducky_ask_user if only they can unblock it."
     )
 }
 
@@ -448,7 +465,7 @@ impl Keeper {
                     lead: String::new(), owner: String::new(), idle_since: Some(now), tries: 0, next: 0.0,
                     moves: plan_moves.clone(), task: String::new(), blocked: String::new(), blocked_text: None,
                     cleared: String::new(), cleared_mark: 0, told_done: None, nudged: 0.0, woke_at: f64::NEG_INFINITY,
-                    done_at_wake: None,
+                    done_at_wake: None, stalled_at: None,
                 });
                 st.lead = lead.clone();
                 st.owner = owner.clone();
@@ -499,7 +516,14 @@ impl Keeper {
                     movable.insert(lead.clone());
                     continue;
                 }
-                let idle_since = *st.idle_since.get_or_insert(now);
+                if st.idle_since.is_none() {
+                    // Seen busy, now idle: its turn just ended with points left, so it goes on now.
+                    st.idle_since = Some(now - MEMBER_IDLE_S);
+                    if st.tries < MEMBER_TRIES {
+                        st.next = 0.0;
+                    }
+                }
+                let idle_since = st.idle_since.unwrap_or(now);
                 if team.work_blocked(&member) {
                     continue;
                 }
@@ -557,11 +581,28 @@ impl Keeper {
                     self.lead_told.insert(lead.clone(), plan_moves.clone());
                     continue;
                 }
-                if st.tries >= MEMBER_TRIES {
+                if WAITING_RE.is_match(&said) && now - idle_since < WAITING_S {
+                    // It waits on a background run whose end wakes it: no try is spent.
+                    movable.insert(lead.clone());
                     continue;
                 }
-                movable.insert(lead.clone());
-                if now - idle_since < MEMBER_IDLE_S || now < st.next {
+                if st.tries < MEMBER_TRIES {
+                    st.stalled_at = None;
+                    movable.insert(lead.clone());
+                    if now - idle_since < MEMBER_IDLE_S || now < st.next {
+                        continue;
+                    }
+                } else if st.stalled_at.is_none() {
+                    // Its tries ran out with points open: the lead hears it once, then slow retries.
+                    st.stalled_at = Some(now);
+                    st.next = now + STALL_BACKOFF_S;
+                    let who = team.name(&member);
+                    let short: String = said.chars().take(300).collect();
+                    let open = points(&work.points, false, "");
+                    team.notice(&member, &lead, &no_progress_text(&who, &section_title(&work), st.tries, &open, &short));
+                    self.lead_told.insert(lead.clone(), plan_moves.clone());
+                    continue;
+                } else if now < st.next {
                     continue;
                 }
                 let done = done_points(work.section.as_ref());
@@ -580,7 +621,11 @@ impl Keeper {
                 st.woke_at = now;
                 st.tries += 1;
                 st.idle_since = Some(now);
-                st.next = now + MEMBER_IDLE_S * 2.0;
+                st.next = if st.tries > MEMBER_TRIES {
+                    now + (STALL_BACKOFF_S * 2f64.powi((st.tries - MEMBER_TRIES) as i32)).min(STALL_BACKOFF_MAX_S)
+                } else {
+                    now + MEMBER_IDLE_S * 2.0
+                };
                 woke.push(member.clone());
             }
         }
@@ -704,6 +749,51 @@ mod tests {
         keeper.dispatch_members(&[plan()], &busy, 400.0, &mut world);
         assert_eq!(world.log.last().unwrap(), "notice builder coord");
         assert_eq!(keeper.blocked_owners("coord"), BTreeSet::from(["builder".to_string()]));
+    }
+
+    #[test]
+    fn turn_end_after_own_tick_continues() {
+        // Its own plan tick ran a dispatch mid-turn; the turn's end must still continue it.
+        let (mut keeper, mut world) = (Keeper::default(), World::default());
+        keeper.dispatch_members(&[plan()], &BTreeSet::new(), 0.0, &mut world);
+        let busy = BTreeSet::from(["builder".to_string()]);
+        assert!(keeper.dispatch_members(&[plan()], &busy, 50.0, &mut world).0.is_empty());
+        assert_eq!(keeper.dispatch_members(&[plan()], &BTreeSet::new(), 60.0, &mut world).0, ["builder"]);
+        assert!(world.log.last().unwrap().contains("Points left"));
+        // A continued turn that ends quickly is continued again, not held for `next`.
+        keeper.dispatch_members(&[plan()], &busy, 70.0, &mut world);
+        assert_eq!(keeper.dispatch_members(&[plan()], &BTreeSet::new(), 80.0, &mut world).0, ["builder"]);
+    }
+
+    #[test]
+    fn tries_run_out_tell_the_lead_then_retry_slowly() {
+        let (mut keeper, mut world, busy) = (Keeper::default(), World::default(), BTreeSet::new());
+        world.reply = ("still compiling".into(), 1);
+        for now in [0.0, 100.0, 280.0] {
+            keeper.dispatch_members(&[plan()], &busy, now, &mut world);
+        }
+        assert_eq!(world.log.iter().filter(|l| l.starts_with("wake")).count(), 3);
+        assert!(keeper.dispatch_members(&[plan()], &busy, 500.0, &mut world).0.is_empty());
+        assert_eq!(world.log.last().unwrap(), "notice builder coord");
+        assert!(keeper.dispatch_members(&[plan()], &busy, 1000.0, &mut world).0.is_empty());
+        assert_eq!(keeper.dispatch_members(&[plan()], &busy, 1100.0, &mut world).0, ["builder"]);
+        assert!(keeper.dispatch_members(&[plan()], &busy, 2000.0, &mut world).0.is_empty());
+        assert_eq!(world.log.iter().filter(|l| l.starts_with("notice")).count(), 1);
+    }
+
+    #[test]
+    fn waiting_reply_spends_no_try() {
+        let (mut keeper, mut world, busy) = (Keeper::default(), World::default(), BTreeSet::new());
+        keeper.dispatch_members(&[plan()], &busy, 0.0, &mut world);
+        world.reply = ("h1 runs\nWAITING: cargo test -p backend".into(), 1);
+        assert!(keeper.dispatch_members(&[plan()], &busy, 100.0, &mut world).0.is_empty());
+        assert_eq!(keeper.dispatch_members(&[plan()], &busy, 1900.0, &mut world).0, ["builder"]);
+        assert!(task_text_has_keep_going());
+    }
+
+    fn task_text_has_keep_going() -> bool {
+        let work = Work { section: None, points: vec![json!({"id": "a", "content": "A"})] };
+        continue_text(&work).contains("WAITING: <the run>") && continue_text(&work).contains("context checkpoint")
     }
 
     #[test]
