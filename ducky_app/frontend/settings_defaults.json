@@ -46,6 +46,8 @@
  "memory_compress_messages": 40,
  "memory_compress_tokens": 80000,
  "context_limit_tokens": 0,
+ "context_checkpoints": true,
+ "context_checkpoint_shares": "30,50,70",
  "memory_index_max_chars": 8000,
  "memory_summary_model": "",
  "chat_auto_title": true,

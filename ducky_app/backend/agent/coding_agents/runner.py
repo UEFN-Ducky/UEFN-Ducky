@@ -855,6 +855,7 @@ def run_coding_agent_message(
     timeout_s: float = 0.0,
     cancel: threading.Event | None = None,
     mode: str = "agent",
+    compact_first: bool = False,
 ) -> dict[str, Any]:
     from backend.workspace.ai_ignore import current_policy, protection_lock
     from frontend.ui_web.live_agent_runs import add_live_run_id, discard_live_run_id
@@ -908,6 +909,7 @@ def run_coding_agent_message(
         outcome = _run_coding_agent_message(
             conv, user_text, model=model, push=push, run_id=rid,
             timeout_s=timeout_s, cancel=stop_event, mode=mode, stall=stall,
+            compact_first=compact_first,
         )
         return {"effective_mode": "", **outcome, "requested_mode": mode}
     finally:
@@ -926,6 +928,7 @@ def _run_coding_agent_message(
     cancel: threading.Event | None = None,
     mode: str = "agent",
     stall: Any = None,
+    compact_first: bool = False,
 ) -> dict[str, Any]:
     """Execute one external coding-agent turn; persist assistant reply on conv.
 
@@ -973,6 +976,12 @@ def _run_coding_agent_message(
     original_push = push
 
     def push(event: dict[str, Any]) -> None:
+        if event.get("type") == "context_tokens":
+            # The session size after a step: for the mid-turn context checkpoint, not the panel.
+            from backend.agent.coding_agents.session_refresh import note_live_tokens
+
+            note_live_tokens(conv.id, event.get("tokens"))
+            return
         original_push({**event, "requested_mode": mode, "effective_mode": effective_mode})
 
     ckpt = _TurnCheckpoint(conv, agent_id, rid, project_root=project_root or None,
@@ -1038,9 +1047,27 @@ def _run_coding_agent_message(
                   "conv_id": conv.id, "run_id": rid})
     cold_compact = False
     if adapter.capabilities.resume and not fresh_handoff:
-        from backend.agent.coding_agents.session_refresh import needs_cold_compact
+        from backend.agent.coding_agents.session_refresh import needs_cold_compact, take_agent_request
 
-        cold_compact = needs_cold_compact(conv)
+        # The agent's own ducky_fresh_session / ducky_compact_session, or Ducky's compact
+        # after an unanswered context checkpoint (compact_first).
+        fresh_handoff, asked_compact = take_agent_request(conv)
+        if fresh_handoff:
+            start_fresh(conv)
+            push({"type": "status", "text": "Starting a fresh session, as the agent asked.",
+                  "conv_id": conv.id, "run_id": rid})
+        elif asked_compact or compact_first:
+            if agent_id == "claude_code":
+                cold_compact = True
+            else:  # only Claude Code compacts in place: the others start clean
+                from backend.agent.coding_agents.session_refresh import asked_fresh_text
+
+                fresh_handoff = asked_fresh_text("Your session was compacted to free room; read the plan and its notes to carry on.", conv)
+                start_fresh(conv)
+            push({"type": "status", "text": "Compacting the session before this turn.",
+                  "conv_id": conv.id, "run_id": rid})
+        else:
+            cold_compact = needs_cold_compact(conv)
     session_id = (
         drop_dead_claude_session(conv, agent_id, project_root)
         if adapter.capabilities.resume

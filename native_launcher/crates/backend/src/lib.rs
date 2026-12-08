@@ -377,6 +377,10 @@ async fn own_rpc(api: &Arc<api::Api>, method: &str, params: &serde_json::Map<Str
             Some(rpc_reply(StatusCode::OK, json!({"ok": true, "result": {"ok": true}})))
         }
         "steer_pending" => ok(json!({"pending": STEER.lock().unwrap_or_else(|e| e.into_inner()).has_queued(&conv_id, now())})),
+        "context_checkpoint_take" => {
+            let n = |name: &str| params.get(name).and_then(Value::as_i64).unwrap_or(0);
+            ok(json!({"note": panel_chats::context_checkpoint::take_mid_turn(api, &conv_id, n("tokens"), n("window")).await}))
+        }
         "workflow_start" => {
             workflows::tools::start_background_run(Arc::clone(api), params.clone());
             ok(json!({"ok": true}))

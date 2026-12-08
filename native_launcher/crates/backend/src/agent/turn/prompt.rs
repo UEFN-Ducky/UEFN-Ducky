@@ -141,6 +141,7 @@ Every turn resends the whole chat, so turns are the cost, not calls.
 - **Evidence of done (HARD):** done / verified / compiles / wired / PASS is only true if a check tool returned ok this turn: Verse → `workspace_compile_verse`; `@editable` → `get_verse_editables`; device → `GetDeviceProperties`; layout → `take_high_res_screenshot`; asset → `validate_uefn_asset`; swarm → `changeset_list`.
 - **Banned hand-off phrases:** never end with "run X to check", "confirm it compiles", "tell me to continue", "playtest and", "build Verse", "drag in Details", or ask the user to restart. Finish the turn yourself.
 - **Never stop with asked work left (HARD):** end a turn only when everything the person asked for is done, or the rest is blocked on something only they can do (then ask it with `ducky_ask_user`). A message they send mid-turn adds to the task: do it, then go back to the unfinished work. Before ending, check each thing they asked for this turn. A background run or a context checkpoint is no reason to stop: start other work, or end with one line `WAITING: <the run>` and Ducky starts you when it ends.
+- **Context checkpoints (HARD):** a `[Ducky context checkpoint]` note comes first: answer it with `ducky_compact_session()`, `ducky_fresh_session(handoff)` or one line `CONTEXT: keep - <reason>`. Prefer the smaller session; tick finished steps and note open findings first.
 "###;
 
 pub const ISLAND_RULES: &str = r###"

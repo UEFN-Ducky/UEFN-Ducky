@@ -408,7 +408,25 @@
    "tab": "Memory",
    "settable": true,
    "restart_required": false,
-   "description": "An agent past this many context tokens writes a handoff and starts a fresh session in the same chat between turns. 0 = 60% of the model's window."
+   "description": "An agent past this many context tokens writes a handoff and starts a fresh session in the same chat between turns. 0 = 95% of the model's window."
+  },
+  "context_checkpoints": {
+   "type": "bool",
+   "default": true,
+   "label": "Context checkpoints",
+   "tab": "Memory",
+   "settable": true,
+   "restart_required": false,
+   "description": "Ask agents to compact or start fresh at 30/50/70% of their context window. With no answer at the last one, Ducky compacts; at 95% the session compacts by itself."
+  },
+  "context_checkpoint_shares": {
+   "type": "str",
+   "default": "30,50,70",
+   "label": "Checkpoint shares (%)",
+   "tab": "Memory",
+   "settable": true,
+   "restart_required": false,
+   "description": "Where the checkpoints sit, as percents of the window, e.g. 30,50,70. Bad input uses 30,50,70."
   },
   "memory_index_max_chars": {
    "type": "int",

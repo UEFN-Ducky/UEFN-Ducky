@@ -95,6 +95,10 @@ CORE_RULES = (
     "to the unfinished work. Before ending, check each thing they asked for this turn. "
     "A background run or a context checkpoint is no reason to stop: start other work, or end "
     "with one line `WAITING: <the run>` and Ducky starts you when it ends.\n"
+    "- **Context checkpoints (HARD):** a `[Ducky context checkpoint]` note comes first: answer "
+    "it with `ducky_compact_session()`, `ducky_fresh_session(handoff)` or one line "
+    "`CONTEXT: keep - <reason>`. Prefer the smaller session; tick finished steps and note open "
+    "findings first.\n"
 )
 
 ISLAND_RULES = (

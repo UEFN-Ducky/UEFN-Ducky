@@ -167,7 +167,16 @@ FIELD_META: dict[str, FieldMeta] = {
         "Memory",
         settable=True,
         description="An agent past this many context tokens writes a handoff and starts a fresh "
-        "session in the same chat between turns. 0 = 60% of the model's window.",
+        "session in the same chat between turns. 0 = 95% of the model's window.",
+    ),
+    "context_checkpoints": FieldMeta(
+        "Context checkpoints", "Memory", settable=True,
+        description="Ask agents to compact or start fresh at 30/50/70% of their context window. "
+        "With no answer at the last one, Ducky compacts; at 95% the session compacts by itself.",
+    ),
+    "context_checkpoint_shares": FieldMeta(
+        "Checkpoint shares (%)", "Memory", settable=True,
+        description="Where the checkpoints sit, as percents of the window, e.g. 30,50,70. Bad input uses 30,50,70.",
     ),
     "memory_index_max_chars": FieldMeta(
         "Memory index max chars",
