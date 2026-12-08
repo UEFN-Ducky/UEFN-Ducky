@@ -66,6 +66,7 @@ pub fn tools() -> std::collections::HashMap<&'static str, Run> {
         tool!("ducky_reset_chat_context"),
         tool!("ducky_restore_chat_context"),
         tool!("ducky_fresh_session"),
+        tool!("ducky_compact_session"),
         tool!("ducky_rename_self"),
     ])
 }
@@ -77,6 +78,7 @@ pub async fn call(api: Arc<Api>, name: &str, args: &Value, who: &Value) -> Value
         "ducky_reset_chat_context" => reset(&api, args).await,
         "ducky_restore_chat_context" => restore(&api, args).await,
         "ducky_fresh_session" => fresh_session(&api, args, who).await,
+        "ducky_compact_session" => compact_session(&api, args, who).await,
         "ducky_rename_self" => rename_self(api, args, who).await,
         _ => return json!({"error": format!("{name} is not a Rust tool")}),
     };
@@ -676,7 +678,21 @@ async fn fresh_session(api: &Api, args: &Value, who: &Value) -> Out {
     }
     let store = api.repos.store().await.map_err(failed)?;
     kv::set_doc(store, "workspace_state", format!("fresh_session:{me}"), json!({"handoff": text, "at": crate::store::now()})).await.map_err(failed)?;
+    crate::panel_chats::context_checkpoint::mark_answered(store, &me, "fresh", "").await;
     Ok(json!({"status": "after_this_turn", "conv_id": me, "handoff_chars": text.chars().count()}))
+}
+
+/// `request_compact`: the next turn starts by compacting this chat's session.
+async fn compact_session(api: &Api, args: &Value, who: &Value) -> Out {
+    let me = caller(who);
+    if me.is_empty() {
+        return Err("No calling chat: only an agent can compact its own session.".into());
+    }
+    let reason = arg_str(args, "reason").trim().to_string();
+    let store = api.repos.store().await.map_err(failed)?;
+    kv::set_doc(store, "workspace_state", format!("compact_session:{me}"), json!({"reason": reason, "at": crate::store::now()})).await.map_err(failed)?;
+    crate::panel_chats::context_checkpoint::mark_answered(store, &me, "compact", &reason).await;
+    Ok(json!({"status": "before_next_turn", "conv_id": me}))
 }
 
 async fn rename_self(api: Arc<Api>, args: &Value, who: &Value) -> Out {

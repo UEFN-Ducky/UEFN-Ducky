@@ -194,6 +194,16 @@ def take_steer_messages(conv_id: str) -> tuple[str, list[str]]:
     return str(response.get("lease_id") or ""), texts
 
 
+def take_context_checkpoint(conv_id: str, tokens: int, window: int = 0) -> str:
+    """The context checkpoint note when the running turn's session (``tokens``) just crossed
+    one (``panel_chats/context_checkpoint.rs``), else ""."""
+    try:
+        response = panel_rpc("context_checkpoint_take", {"conv_id": conv_id, "tokens": tokens, "window": window}, timeout=5.0)
+    except Exception:  # noqa: BLE001 - no note this call; the turn start checks again
+        return ""
+    return str(response.get("note") or "") if isinstance(response, dict) else ""
+
+
 def ack_steer(conv_id: str, lease_id: str) -> None:
     """The leased messages are in a tool result the agent gets: the panel drops them."""
     if lease_id:

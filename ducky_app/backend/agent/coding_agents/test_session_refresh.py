@@ -9,6 +9,17 @@ import pytest
 from backend.agent.coding_agents import session_refresh as sr
 
 
+def test_live_tokens_are_taken_once_per_change():
+    sr._LIVE.pop("live-1", None)
+    assert sr.take_live_tokens("live-1") == 0
+    sr.note_live_tokens("live-1", 310_000)
+    assert sr.take_live_tokens("live-1") == 310_000
+    assert sr.take_live_tokens("live-1") == 0
+    sr.note_live_tokens("live-1", "junk")
+    sr.note_live_tokens("live-1", 320_000)
+    assert sr.take_live_tokens("live-1") == 320_000
+
+
 def _conv(tokens: int, session: str = "thread-1") -> SimpleNamespace:
     return SimpleNamespace(
         id="lead",

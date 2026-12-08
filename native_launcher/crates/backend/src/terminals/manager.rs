@@ -785,6 +785,16 @@ impl Manager {
         });
     }
 
+    /// Chats with a background command still running (the keeper's `_long_job_chats`).
+    pub async fn background_chats(&self) -> std::collections::BTreeSet<String> {
+        let mine: Vec<(Arc<Session>, String)> = locked(&self.sessions).iter().filter(|e| !e.chat.is_empty()).map(|e| (Arc::clone(&e.session), e.chat.clone())).collect();
+        if mine.is_empty() {
+            return Default::default();
+        }
+        let procs = table().await;
+        mine.into_iter().filter(|(session, _)| session.background_alive(&procs) == Some(true)).map(|(_, chat)| chat).collect()
+    }
+
     pub async fn close_idle(&self, api: &Api, at: f64) -> Vec<String> {
         let has_agents = locked(&self.sessions).iter().any(|e| !e.chat.is_empty() || e.run_owned);
         if !has_agents {

@@ -314,6 +314,8 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
         error(api, conv_id, "Conversation not found");
         return Ok(String::new());
     };
+    RUNS.resume_by_person(conv_id);
+    crate::agent::teams::deliver::person_wrote(conv_id);
     if RUNS.is_running(conv_id) {
         // A turn waiting on a question takes no queued message until it is answered: a send
         // while one is open answers it (the window may have lost its card).

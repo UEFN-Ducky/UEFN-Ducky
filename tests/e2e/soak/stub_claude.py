@@ -46,7 +46,7 @@ _VALUE_FLAGS = frozenset({
     "--output-format", "--input-format", "--mcp-config", "--tools", "--allowedTools", "--allowed-tools",
     "--disallowedTools", "--disallowed-tools", "--permission-mode", "--permission-prompt-tool", "--resume",
     "--model", "--append-system-prompt-file", "--append-system-prompt", "--system-prompt", "--add-dir",
-    "--setting-sources", "--session-id", "--fallback-model", "--max-turns", "--settings",
+    "--setting-sources", "--session-id", "--fallback-model", "--max-turns", "--settings", "--thinking-display",
 })
 _WORDS = ("the plan step reads the file then checks its tests and writes the change "
           "before the next tool call lands in the fixture repo while the swarm keeps working").split()

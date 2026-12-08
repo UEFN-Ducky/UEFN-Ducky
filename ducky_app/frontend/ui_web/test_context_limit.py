@@ -55,15 +55,15 @@ def test_the_settings_default_beats_the_model_window(settings, window):
     assert cl.resolve_limit(Conversation(id="c", model="m")) == 300_000
 
 
-def test_default_is_60_percent_of_the_model_window(settings, window):
+def test_default_is_95_percent_of_the_model_window(settings, window):
     window["tokens"] = 1_000_000
-    assert cl.resolve_limit(Conversation(id="c", model="m")) == 600_000
+    assert cl.resolve_limit(Conversation(id="c", model="m")) == 950_000
     window["tokens"] = 200_000
-    assert cl.resolve_limit(Conversation(id="c", model="claude-x", coding_agent="claude_code")) == 120_000
+    assert cl.resolve_limit(Conversation(id="c", model="claude-x", coding_agent="claude_code")) == 190_000
 
 
-def test_default_falls_back_to_600k_when_the_window_is_unknown(settings, window):
-    assert cl.resolve_limit(Conversation(id="c", model="unknown")) == cl.FALLBACK_TOKENS == 600_000
+def test_default_falls_back_to_950k_when_the_window_is_unknown(settings, window):
+    assert cl.resolve_limit(Conversation(id="c", model="unknown")) == cl.FALLBACK_TOKENS == 950_000
 
 
 def test_the_chats_limit_is_kept_on_the_chat(monkeypatch):
@@ -198,10 +198,11 @@ def test_a_fresh_session_request_is_kept_until_used(monkeypatch):
 def test_fresh_session_tool_asks_for_the_calling_chat(monkeypatch):
     import json
 
-    from backend.tools.panel import ducky_panel as panel
+    from backend.tools.panel import ducky_panel
+    from backend.tools.panel import panel_sessions as panel
 
     asked = []
-    monkeypatch.setattr(panel, "_resolve_sender", lambda sender: "m1")
+    monkeypatch.setattr(ducky_panel, "_resolve_sender", lambda sender: "m1")
     monkeypatch.setattr(cl, "request_fresh", lambda cid, text: asked.append((cid, text)))
     out = json.loads(panel.ducky_fresh_session("  Done A; next B.  "))
     assert out["status"] == "after_this_turn" and asked == [("m1", "Done A; next B.")]

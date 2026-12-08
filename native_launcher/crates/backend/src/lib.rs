@@ -377,6 +377,10 @@ async fn own_rpc(api: &Arc<api::Api>, method: &str, params: &serde_json::Map<Str
             Some(rpc_reply(StatusCode::OK, json!({"ok": true, "result": {"ok": true}})))
         }
         "steer_pending" => ok(json!({"pending": STEER.lock().unwrap_or_else(|e| e.into_inner()).has_queued(&conv_id, now())})),
+        "context_checkpoint_take" => {
+            let n = |name: &str| params.get(name).and_then(Value::as_i64).unwrap_or(0);
+            ok(json!({"note": panel_chats::context_checkpoint::take_mid_turn(api, &conv_id, n("tokens"), n("window")).await}))
+        }
         "workflow_start" => {
             workflows::tools::start_background_run(Arc::clone(api), params.clone());
             ok(json!({"ok": true}))
@@ -575,6 +579,11 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     // The UEFN watch revives a crashed UEFN.
     if owns_service("DUCKY_UEFN_WATCH") {
         panel_misc::uefn_watch::start(Arc::clone(&api));
+    }
+    // The team keeper's minute tick: members and leads left idle with open steps go on.
+    // `DUCKY_TEAM_KEEPER=python` hands it to Python's `team_keeper` (one keeper, never two).
+    if owns_service("DUCKY_TEAM_KEEPER") {
+        agent::teams::keep::start_ticker(Arc::clone(&api));
     }
     // The session services: the newest-bits ship and the Ducky sync loop between your PCs.
     if owns_service("DUCKY_APP_SERVICES") {

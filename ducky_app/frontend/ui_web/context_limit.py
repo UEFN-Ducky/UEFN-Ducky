@@ -1,8 +1,9 @@
 """Context limit: an agent past its token limit starts a fresh session between turns.
 
 The limit comes from, first to last: a ``Context: 200k`` line in the plan step it works, the
-chat's own ``context_limit_tokens``, the ``context_limit_tokens`` setting, then 60% of the
-model's context window (600k when the window is unknown).
+chat's own ``context_limit_tokens``, the ``context_limit_tokens`` setting, then 95% of the
+model's context window (950k when the window is unknown). Before that the context checkpoints
+(30/50/70%, ``panel_chats/context_checkpoint.rs``) ask the agent to compact or start fresh.
 
 Over the limit with work left, the chat writes a short handoff, its session is reset (history,
 plan, lane, seat and approvals stay), and its next turn starts with the handoff and its task.
@@ -17,8 +18,8 @@ import re
 import time
 from typing import Any
 
-DEFAULT_SHARE = 0.6
-FALLBACK_TOKENS = 600_000
+DEFAULT_SHARE = 0.95
+FALLBACK_TOKENS = 950_000
 HANDOFF_SHARE = 0.03  # the handoff's budget, as a share of the limit
 _IDLE_WAIT_S = 600.0
 _TABLE = "workspace_state"
@@ -46,7 +47,7 @@ def step_limit(step: Any) -> int:
 
 
 def default_limit(conv: Any) -> int:
-    """The settings default, else 60% of the chat's model window, else 600k."""
+    """The settings default, else 95% of the chat's model window, else 950k."""
     from frontend.settings import PanelSettings
 
     try:
@@ -135,7 +136,7 @@ def _fresh_base(conv_id: str, used: int) -> int:
         return 0
 
 
-def _measure_base_next(conv_id: str) -> None:
+def measure_base_next(conv_id: str) -> None:
     """After a reset: the next check records the fresh session's size as its base."""
     try:
         from backend.store.repos import kv
@@ -154,6 +155,13 @@ def request_fresh(conv_id: str, handoff: str) -> None:
     from backend.store.repos import kv
 
     kv.set_doc(_TABLE, _fresh_key(conv_id), {"handoff": str(handoff), "at": time.time()})
+
+
+def request_compact(conv_id: str, reason: str = "") -> None:
+    """The agent asked to compact its session before its next turn."""
+    from backend.store.repos import kv
+
+    kv.set_doc(_TABLE, f"compact_session:{conv_id}", {"reason": str(reason), "at": time.time()})
 
 
 def requested_handoff(conv_id: str) -> str | None:
@@ -232,7 +240,7 @@ def start_fresh(conv_id: str, next_text: str, *, used: int = 0, limit: int = 0, 
     except Exception:
         go_on(next_text)
         return False
-    _measure_base_next(conv_id)
+    measure_base_next(conv_id)
     cap = max(4_000, int(limit * HANDOFF_SHARE) * 4)  # chars: about 4 per token
     text = (build_recycle_spawn_message(handoff[:cap], next_text, max_chars=cap + len(next_text) + 1_000)
             if handoff.strip() else next_text)

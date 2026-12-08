@@ -600,7 +600,7 @@ mod tests {
         assert_eq!(last["partial_message"]["content"], "half");
         assert_eq!(last["partial_message"]["incomplete"], true);
         let (events, _out) = turn(json!({"user_text": "go"})).await;
-        assert_eq!(events[0]["text"], "No model selected. Test your API key in Settings to load models from the provider.");
+        assert_eq!(events[0]["text"], run::NO_MODEL);
     }
 
     #[tokio::test]

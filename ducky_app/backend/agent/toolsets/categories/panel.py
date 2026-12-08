@@ -10,6 +10,7 @@ _DELEGATION_TOOLS = frozenset(
         "ducky_recycle_subagent",
         "ducky_recycle_member",
         "ducky_fresh_session",
+        "ducky_compact_session",
         "ducky_read_chat",
         "ducky_group_create",
         "ducky_group_invite",

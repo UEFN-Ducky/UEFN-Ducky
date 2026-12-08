@@ -89,7 +89,7 @@ def test_the_fresh_session_base_and_request_are_shared(rust_store, monkeypatch) 
     _rust(rust_store, "measure_base_next", {"conv_id": "c1"})
     assert ours(166_000, 77_000) is None  # records the fresh session's size as its base
     assert theirs(250_000, 77_000) == ours(250_000, 77_000) == [250_000, 77_000]
-    context_limit._measure_base_next("c1")
+    context_limit.measure_base_next("c1")
     assert theirs(166_000, 77_000) is None
     assert ours(200_000, 77_000) == theirs(200_000, 77_000) is None
 

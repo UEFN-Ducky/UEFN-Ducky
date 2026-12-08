@@ -4,6 +4,7 @@
 //! The parity tests reach the helpers through `/__rs/panel_chats/{function}`.
 
 pub mod agent_settings;
+pub mod context_checkpoint;
 pub mod context_limit;
 pub mod conversations;
 pub mod errors;

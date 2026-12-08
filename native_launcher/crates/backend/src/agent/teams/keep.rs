@@ -6,23 +6,26 @@
 //! Each `Team` method, against Python:
 //! - `member_chat`: ported (archived chat or group lead = nobody; a group's lead works it).
 //! - `waiting`: ported as "runs a turn now" (`RUNS`); the seat queue is the runner's.
-//! - `work_blocked`: Hand-off: agent/turn — `automatic_work_blocked` (Stop, cooldowns,
-//!   held chats live in the runner); false until then.
+//! - `work_blocked`: ported as the person's Stop (`RUNS.stopped_by_person`); account
+//!   cooldowns are the runner's own retry.
 //! - `last_reply`: ported (`chat_rows.last_reply`, read before the dispatch).
 //! - `wake`: ported, false when it runs; an idle chat starts its turn (`start_chat`).
 //! - `inherit_lead`: ported (`note_started_by`).
-//! - `resume`: Hand-off: agent/turn — `resume_by_user` (the runner's Stop set); logged only.
+//! - `resume`: ported (`RUNS.resume_by_person`).
 //! - `name`: ported (`ducky_name`, else title, else the id).
 //! - `notice`: ported (`broker.notice`).
-//! - `alert`: Hand-off: lib.rs — declare `pub mod notify`, then call `notify::alert`
-//!   (level "ask", kind "chat"); logged only until then.
+//! - `alert`: ported (`notify::alert`, level "ask", kind "chat").
 //! - `memory_names`: Hand-off: memory — `suggest_entries`; none until then.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use super::broker;
+use super::lead_wake::{Act, Seen, LEADS};
 use crate::agent::plans::store::list_plans;
 use crate::agent::plans::team::all_chats;
 use crate::agent::plans::tree::{flatten, nodes_of, s};
@@ -34,6 +37,10 @@ use crate::tools::panel::permission::{note_started_by, Kv};
 
 const FINISHED: [&str; 3] = ["finished", "completed", "archived"];
 const DORMANT_S: f64 = 2.0 * 3600.0;
+/// The keeper's tick (`team_keeper._TICK_S`): a dispatch skipped at a turn's end or a plan
+/// save is never final.
+const TICK_S: u64 = 60;
+static TICKING: AtomicBool = AtomicBool::new(false);
 
 fn archived(chat: &Value) -> bool {
     s(&chat["folder_id"]).trim() == "archive"
@@ -61,17 +68,28 @@ pub(super) fn team_leaders(chats: &[Value]) -> BTreeSet<String> {
         .collect()
 }
 
-/// `kept_plans`: open, recently touched plans whose lead has a live team.
+/// The lead, every owner and each owning group's lead: the chats that can work a plan.
+fn team_chats(plan: &Value, chats: &[Value]) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = flatten(nodes_of(plan)).into_iter().map(|n| s(&n["assignee"])).filter(|o| !o.is_empty()).collect();
+    out.insert(s(&plan["chat_id"]));
+    let leads: Vec<String> = chats.iter().filter(|c| truthy(&c["is_group"]) && out.contains(&s(&c["id"]))).map(|g| s(&g["leader_conv_id"])).collect();
+    out.extend(leads);
+    out
+}
+
+/// `kept_plans`: open, recently touched plans whose lead has a live team. A plan untouched
+/// for [`DORMANT_S`] is dormant only while none of its chats runs a turn or a background job
+/// (`active`): a 3-hour test run saves no plan, and its team must not be dropped.
 /// ponytail: the open project only; Python also scans the recent projects (one list of
 /// plans either way, so only `project_root` differs).
-pub async fn kept_plans(api: &Api, chats: &[Value], now: f64) -> Vec<Value> {
+pub async fn kept_plans(api: &Api, chats: &[Value], now: f64, active: &BTreeSet<String>) -> Vec<Value> {
     let root = crate::api::settings::load(api).await.map(|st| pystr(st.get("uefn_project_root")).trim().to_string()).unwrap_or_default();
     if root.is_empty() {
         return Vec::new();
     }
     let dormant = |p: &Value| {
         let updated = float(&p["updated_at"]).unwrap_or(0.0);
-        updated > 0.0 && now - updated > DORMANT_S
+        updated > 0.0 && now - updated > DORMANT_S && !active.contains("*") && team_chats(p, chats).is_disjoint(active)
     };
     let live: Vec<Value> = list_plans(api, &root)
         .await
@@ -103,6 +121,8 @@ pub struct World {
     pub chats: HashMap<String, Value>,
     pub running: BTreeSet<String>,
     pub replies: HashMap<String, (String, i64)>,
+    /// Chats the person stopped.
+    pub stopped: BTreeSet<String>,
     pub log: Vec<Value>,
 }
 
@@ -132,8 +152,8 @@ impl Team for World {
     fn waiting(&mut self, member: &str) -> bool {
         self.running.contains(member)
     }
-    fn work_blocked(&mut self, _: &str) -> bool {
-        false
+    fn work_blocked(&mut self, member: &str) -> bool {
+        self.stopped.contains(member)
     }
     fn last_reply(&mut self, member: &str) -> (String, i64) {
         self.replies.get(member).cloned().unwrap_or_default()
@@ -169,6 +189,7 @@ impl Team for World {
 /// The world as it is now: every chat, the chats running a turn, the members' last replies.
 async fn world(api: &Api, chats: Vec<Value>, plans: &[Value]) -> World {
     let mut world = World { chats: chats.into_iter().map(|c| (s(&c["id"]), c)).collect(), running: RUNS.running().into_iter().collect(), ..World::default() };
+    world.stopped = world.chats.keys().filter(|c| RUNS.stopped_by_person(c)).cloned().collect();
     let (Ok(who), Ok(rows)) = (api.repos.who().await, api.repos.chats().await) else { return world };
     for member in world.members(plans) {
         if let Ok(reply) = rows.last_reply(who.clone(), member.clone()).await {
@@ -195,32 +216,124 @@ async fn carry_out(api: &Api, log: &[Value]) {
                     let _ = mail.notice(&at(1), &at(2), &at(3), crate::store::now()).await;
                 }
             }
-            _ => {} // resume, alert: the Hand-offs above
+            "resume" => RUNS.resume_by_person(&at(1)),
+            "alert" => {
+                let alert = crate::notify::Alert { title: at(1), status: at(2), level: "ask".into(), kind: "chat".into(), target_id: at(3), detail: at(4) };
+                crate::notify::alert(api, alert);
+            }
+            _ => {}
         }
     }
 }
 
+/// Chats with a background terminal command still running, and "*" while any workflow run
+/// runs (`_long_job_chats`): their time is not idle and not a circle.
+async fn long_jobs() -> BTreeSet<String> {
+    let mut out = crate::terminals::manager::MANAGER.background_chats().await;
+    let data_dir = crate::app_data_dir();
+    let workflow = tokio::task::spawn_blocking(move || crate::workflows::runner::live_runs::runs(&data_dir, "").iter().any(|run| run["state"] == "started"));
+    if workflow.await.unwrap_or(false) {
+        out.insert("*".into());
+    }
+    out
+}
+
 /// After a plan save (`plan_updated`), and so after a newly seated member is assigned:
 /// a finished plan's members are forgotten, then every kept plan's members start or wait.
-/// ponytail: reads every chat on each save; a cached roster when saves get hot.
 pub async fn keep_members(api: &Api, saved: &Value) {
     if FINISHED.contains(&s(&saved["status"]).trim().to_lowercase().as_str()) {
-        KEEPER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).forget(&s(&saved["chat_id"]));
+        forget(&s(&saved["chat_id"]));
     }
+    keep(api).await;
+}
+
+/// One keeper pass: members start or continue, then a lead whose team can't move is woken.
+/// Runs after a plan save, at a turn's end and every [`TICK_S`].
+/// ponytail: reads every chat on each pass; a cached roster when saves get hot.
+pub async fn keep(api: &Api) {
     let (now, chats) = (crate::store::now(), all_chats(api).await);
-    let plans = kept_plans(api, &chats, now).await;
+    let jobs = long_jobs().await;
+    let mut active: BTreeSet<String> = RUNS.running().into_iter().collect();
+    active.extend(jobs.iter().cloned());
+    let plans = kept_plans(api, &chats, now, &active).await;
     if plans.is_empty() {
+        LEADS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
         return;
     }
     let mut world = world(api, chats, &plans).await;
     let busy = world.running.clone();
-    start_members(&plans, &busy, now, &mut world);
-    carry_out(api, &world.log).await;
+    let members: HashMap<String, BTreeSet<String>> = plans.iter().map(|p| (s(&p["chat_id"]), world.members(std::slice::from_ref(p)))).collect();
+    let acts = {
+        let mut keeper = KEEPER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keeper = &mut *keeper;
+        let (_, movable) = keeper.dispatch_members(&plans, &busy, now, &mut world);
+        let blocked: HashMap<String, BTreeSet<String>> = plans.iter().map(|p| s(&p["chat_id"])).map(|lead| (lead.clone(), keeper.blocked_owners(&lead))).collect();
+        let orphaned = |owner: &str| world.chats.get(owner).is_none_or(archived);
+        let stopped = |chat: &str| world.stopped.contains(chat);
+        let seen = Seen { busy: &busy, movable: &movable, jobs: &jobs, members: &members, blocked: &blocked, orphaned: &orphaned, stopped: &stopped };
+        LEADS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).tick(&plans, now, &seen, &keeper.lead_told, &mut keeper.person_told)
+    };
+    // The runaway guard: each automatic start spends from its plan's budget.
+    let budget = super::runaway::budget(api).await;
+    let plan_of = |chat: &str| plans.iter().find(|p| s(&p["chat_id"]) == chat || members.get(&s(&p["chat_id"])).is_some_and(|m| m.contains(chat)));
+    let mut parked = BTreeSet::new();
+    let mut log = Vec::new();
+    for row in std::mem::take(&mut world.log) {
+        if row[0] == "wake" {
+            if let Some(plan) = plan_of(&pystr(&row[1])) {
+                let key = s(&plan["chat_id"]);
+                if parked.contains(&key) || !super::runaway::allow(api, plan, budget).await {
+                    parked.insert(key);
+                    continue;
+                }
+            }
+        }
+        log.push(row);
+    }
+    carry_out(api, &log).await;
+    for act in acts {
+        match act {
+            Act::Wake(lead, text) => {
+                if let Some(plan) = plan_of(&lead) {
+                    let key = s(&plan["chat_id"]);
+                    if parked.contains(&key) || !super::runaway::allow(api, plan, budget).await {
+                        parked.insert(key);
+                        continue;
+                    }
+                }
+                crate::agent::turn::agents::start_chat(&lead, &text, "");
+            }
+            Act::Tell(lead, status) => {
+                let title = world.name(&lead);
+                crate::notify::alert(api, crate::notify::Alert { title, status, level: "info".into(), kind: "chat".into(), target_id: lead, detail: String::new() });
+            }
+        }
+    }
+}
+
+/// The keeper's tick, once per backend (`team_keeper.start`): every [`TICK_S`] a pass over
+/// the kept plans, so a member or lead left idle is picked up even when nothing else happens.
+pub fn start_ticker(api: Arc<Api>) {
+    if TICKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let api = Arc::downgrade(&api);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(TICK_S));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await; // the first tick is immediate: give the app a minute to settle
+        loop {
+            tick.tick().await;
+            let Some(api) = api.upgrade() else { break };
+            keep(&api).await;
+        }
+    });
 }
 
 /// A deleted plan's members are forgotten (`_stored_finished`: a gone plan is finished).
 pub fn forget(lead: &str) {
     KEEPER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).forget(lead);
+    LEADS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).forget(lead);
 }
 
 /// The parity probe (`/__rs/agent/teams/keep`): the real kept plans and chats, with fake
@@ -232,7 +345,7 @@ pub async fn probe(api: &Api, body: &Value) -> Value {
     }
     let now = float(&body["now"]).filter(|t| *t > 0.0).unwrap_or_else(crate::store::now);
     let chats = all_chats(api).await;
-    let plans = kept_plans(api, &chats, now).await;
+    let plans = kept_plans(api, &chats, now, &BTreeSet::new()).await;
     let mut world = World { chats: chats.into_iter().map(|c| (s(&c["id"]), c)).collect(), ..World::default() };
     world.running = body["running"].as_array().into_iter().flatten().map(pystr).collect();
     for (member, reply) in body["replies"].as_object().into_iter().flatten() {
@@ -257,6 +370,16 @@ mod tests {
             json!({"id": "old", "is_group": true, "folder_id": "archive", "leader_conv_id": "x", "group_members": [{"member_conv_id": "m"}]}),
         ];
         assert_eq!(team_leaders(&chats), BTreeSet::from(["lead".to_string()]));
+    }
+
+    #[test]
+    fn team_chats_name_the_lead_owners_and_group_leads() {
+        let plan = json!({"chat_id": "lead", "nodes": [{"id": "s", "assignee": "g", "children": [{"id": "a", "assignee": "m"}]}]});
+        let chats = [json!({"id": "g", "is_group": true, "leader_conv_id": "gl"}), json!({"id": "m"})];
+        let got = team_chats(&plan, &chats);
+        assert_eq!(got, BTreeSet::from(["lead", "g", "gl", "m"].map(String::from)));
+        // A dormant plan stays kept while one of these chats runs.
+        assert!(!got.is_disjoint(&BTreeSet::from(["gl".to_string()])));
     }
 
     #[test]

@@ -818,7 +818,8 @@ class AgentRunner:
         if not (self.config.model or "").strip():
             yield AgentEvent(
                 kind="error",
-                text="No model selected. Test your API key in Settings to load models from the provider.",
+                text="This chat has no model and no Ducky. Pick a Ducky or model on this chat, "
+                     "or set Settings → LLMs → Default Model.",
             )
             return
 

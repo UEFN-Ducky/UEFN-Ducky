@@ -29,6 +29,7 @@ to the person, or their members are BLOCKED) wakes its lead once, then waits for
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -570,6 +571,11 @@ _ONE_AT_A_TIME = (
     "save ticks for the end."
 )
 UNTICKED_TEXT = "You finished work without ticking: tick the points you completed now."
+_KEEP_GOING = (
+    "A background run (tests, builds) is not a reason to end your turn while other points can start: "
+    "start them. If it is the only thing left, end with one line WAITING: <the run> and Ducky starts "
+    "you when it ends. A context checkpoint is not a reason to stop: answer it and carry on."
+)
 TASK_TEXT = (
     "[Ducky] Your task: the sub plan “{section}” in the plan “{plan}”.\n{read_first}{spec}{about}"
     "Points:\n{points}\n\n"
@@ -582,15 +588,15 @@ TASK_TEXT = (
     "checks your tools can't do (change-ledger read-backs, live panel captures, the person's own "
     "files): write what is still unchecked in the point's notes and tick it. Ticking the last point "
     "tells your lead. A point that waits for a teammate's step (`after`) is not yours yet: finish the "
-    "others and end your turn; Ducky starts you again when it can start. Only when the code itself "
-    "can't go on (a decision, access, a teammate's change), end your turn with one line: "
+    "others and end your turn; Ducky starts you again when it can start. " + _KEEP_GOING + " Only when the "
+    "code itself can't go on (a decision, access, a teammate's change), end your turn with one line: "
     "BLOCKED: <what you need>."
 )
 CONTINUE_TEXT = (
     "[Ducky] Points left in your sub plan “{section}”:\n{points}\nContinue with the code. "
     + _ONE_AT_A_TIME + " Tick a point when its change is made and its tests pass; note checks your tools can't do and tick it "
-    "anyway. Ticking the last one tells your lead. Only if the code can't go on, end your turn with "
-    "one line: BLOCKED: <what you need>."
+    "anyway. Ticking the last one tells your lead. " + _KEEP_GOING + " Only if the code can't go on, end "
+    "your turn with one line: BLOCKED: <what you need>."
 )
 BLOCKED_TEXT = (
     "[Team plan] {who} is blocked on “{section}”: {reason}\n"
@@ -602,7 +608,17 @@ BLOCKED_TEXT = (
     "the person, not you."
 )
 _MEMBER_IDLE_S = 90.0  # a member idle this long with points left gets its next turn
-_MEMBER_TRIES = 2  # turns that move nothing in the plan: wait for the plan to move
+_MEMBER_TRIES = 2  # turns that move nothing in the plan: then the lead hears it and retries slow down
+_STALL_BACKOFF_S = 600.0  # after its tries a member is retried every 10 min, doubling, never dropped
+_STALL_BACKOFF_MAX_S = 3600.0
+_WAITING_S = 1800.0  # a "WAITING: <run>" reply holds its continue this long: the run's end wakes it
+_WAITING_RE = re.compile(r"(?im)^[\s>*_`-]*WAITING\s*[:\-]\s*(.+)$")
+NO_PROGRESS_TEXT = (
+    "[Team plan] {who} made no progress in {tries} turns on “{section}”. Still open:\n{open}\nLast said: {said}\n"
+    "Ducky keeps retrying it slowly (10 min, then up to hourly). Decide now: change or split its points, "
+    "give it what it needs as a point (with `after`), or ask the person with ducky_ask_user if only they "
+    "can unblock it."
+)
 # ponytail: reads the member's last reply for a commit and its hash, not git; members are told
 # to report their commit, so this holds until one commits silently.
 _COMMITTED_RE = re.compile(r"(?is)\bcommit\w*\b.*?\b[0-9a-f]{7,40}\b")
@@ -837,14 +853,27 @@ def _said_committed(member: str) -> bool:
     return bool(_COMMITTED_RE.search(_last_reply(member)[0]))
 
 
-def _tell_lead(plan: dict[str, Any], member: str, work: dict[str, Any], reason: str) -> None:
-    from backend.agent.a2a_client import send_notice
+def _member_name(member: str) -> str:
     from frontend.ui_web.chats.conversations import load_conversation
 
     conv = load_conversation(member)
-    who = str(getattr(conv, "ducky_name", "") or getattr(conv, "title", "") or member) if conv else member
+    return str(getattr(conv, "ducky_name", "") or getattr(conv, "title", "") or member) if conv else member
+
+
+def _tell_lead(plan: dict[str, Any], member: str, work: dict[str, Any], reason: str) -> None:
+    from backend.agent.a2a_client import send_notice
+
     send_notice(sender_conv_id=member, receiver_conv_id=str(plan.get("chat_id") or ""),
-                body=BLOCKED_TEXT.format(who=who, section=_section_title(work), reason=reason))
+                body=BLOCKED_TEXT.format(who=_member_name(member), section=_section_title(work), reason=reason))
+
+
+def _tell_lead_stalled(plan: dict[str, Any], member: str, work: dict[str, Any], tries: int, said: str) -> None:
+    """A member's tries ran out with points open: the lead hears it once (it used to hear nothing)."""
+    from backend.agent.a2a_client import send_notice
+
+    send_notice(sender_conv_id=member, receiver_conv_id=str(plan.get("chat_id") or ""),
+                body=NO_PROGRESS_TEXT.format(who=_member_name(member), section=_section_title(work), tries=tries,
+                                             open=_points(work["points"], bodies=False), said=said[:300]))
 
 
 def _done_points(section: dict[str, Any] | None) -> int:
@@ -969,7 +998,10 @@ def _dispatch_members(plans: list[dict[str, Any]], busy: set[str], now: float,
                 movable.add(lead)
                 continue
             if st["idle_since"] is None:
-                st["idle_since"] = now
+                # Seen busy, now idle: its turn just ended with points left, so it goes on now.
+                st["idle_since"] = now - _MEMBER_IDLE_S
+                if st["tries"] < _MEMBER_TRIES:
+                    st["next"] = 0.0
             if automatic_work_blocked(member):
                 continue
             # The sub plan's text is in the key: a member first woken before its steps existed gets
@@ -1016,10 +1048,23 @@ def _dispatch_members(plans: list[dict[str, Any]], busy: set[str], now: float,
                 st["told_done"] = done
                 _lead_told[lead] = moves
                 continue
-            if st["tries"] >= _MEMBER_TRIES:
+            if _WAITING_RE.search(_last_reply(member)[0]) and now - st["idle_since"] < _WAITING_S:
+                movable.add(lead)  # it waits on a background run whose end wakes it: no try is spent
                 continue
-            movable.add(lead)
-            if now - st["idle_since"] < _MEMBER_IDLE_S or now < st["next"]:
+            if st["tries"] < _MEMBER_TRIES:
+                st["stalled_at"] = None
+                movable.add(lead)
+                if now - st["idle_since"] < _MEMBER_IDLE_S or now < st["next"]:
+                    continue
+            elif st.get("stalled_at") is None:
+                st["stalled_at"], st["next"] = now, now + _STALL_BACKOFF_S
+                try:
+                    _tell_lead_stalled(plan, member, work, st["tries"], _last_reply(member)[0])
+                except Exception:
+                    pass
+                _lead_told[lead] = moves
+                continue
+            elif now < st["next"]:
                 continue
             _inherit_lead(member, lead)
             done = _done_points(work.get("section"))
@@ -1035,7 +1080,8 @@ def _dispatch_members(plans: list[dict[str, Any]], busy: set[str], now: float,
             st["woke_at"] = now
             st["tries"] += 1
             st["idle_since"] = now
-            st["next"] = now + _MEMBER_IDLE_S * 2
+            over = st["tries"] - _MEMBER_TRIES
+            st["next"] = now + (min(_STALL_BACKOFF_S * 2 ** over, _STALL_BACKOFF_MAX_S) if over > 0 else _MEMBER_IDLE_S * 2)
             woke.append(member)
     _had_work.clear()
     _had_work.update(with_work)
@@ -1153,8 +1199,16 @@ def _loop() -> None:
             pass
 
 
+def python_keeps(named: str | None) -> bool:
+    """Python's keeper only when ``DUCKY_TEAM_KEEPER=python``: the Rust backend's keeper
+    (``keep::start_ticker``) runs by default, and two would wake each member twice."""
+    return (named or "").strip() == "python"
+
+
 def start_team_keeper() -> None:
     global _thread
+    if not python_keeps(os.environ.get("DUCKY_TEAM_KEEPER")):
+        return
     with _lock:
         if _thread is not None and _thread.is_alive():
             return

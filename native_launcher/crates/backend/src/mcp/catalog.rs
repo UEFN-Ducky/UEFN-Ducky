@@ -32,7 +32,7 @@ const HOST_ONLY_TOOLS: &[&str] = &[
     "ducky_list_archive", "ducky_read_chat", "ducky_create_chat", "ducky_create_folder", "ducky_group_create", "ducky_group_invite",
     "ducky_set_muted", "ducky_group_stop", "ducky_group_members", "ducky_group_set_leader", "ducky_group_add_member", "ducky_rename_chat",
     "ducky_move_chat", "ducky_send_chat_message", "ducky_list_duckies", "ducky_spawn_chat", "ducky_recycle_member", "ducky_recycle_subagent",
-    "ducky_fresh_session", "ducky_agent_list", "ducky_agent_send", "ducky_agent_inbox", "ducky_agent_transcript", "ducky_agent_stop",
+    "ducky_fresh_session", "ducky_compact_session", "ducky_agent_list", "ducky_agent_send", "ducky_agent_inbox", "ducky_agent_transcript", "ducky_agent_stop",
     "ducky_append_chat_message", "ducky_get_chat_context", "ducky_reset_chat_context", "ducky_restore_chat_context", "ducky_terminal_open",
     "ducky_terminal_run", "ducky_terminal_read_output", "ducky_terminal_list", "ducky_terminal_close", "ducky_read_tool_spill", "web_search",
     "web_fetch", "web_video", "web_github", "sandbox_open", "sandbox_fetch", "sandbox_clone", "sandbox_worktree", "sandbox_setup",

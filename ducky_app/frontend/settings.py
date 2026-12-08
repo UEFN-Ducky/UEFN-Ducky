@@ -243,6 +243,12 @@ class PanelSettings:
     terminals_enabled: bool = True
     """When false, hide terminal UI and block opening new terminal tabs."""
 
+    auto_continue_plans: bool = True
+    """When true, a chat whose own plan still has startable steps goes on by itself at turn end."""
+
+    auto_continue_budget: int = 12
+    """Automatic turns a plan may take with no step finished before it is paused (0 = no limit)."""
+
     appearance_foundation: dict[str, str] = field(default_factory=dict)
     """Foundation colors: accent, bg, surface, text, border."""
 
@@ -329,7 +335,13 @@ class PanelSettings:
 
     context_limit_tokens: int = 0
     """Past this many context tokens an agent starts a fresh session between turns
-    (handoff, then a new session in the same chat). 0 = 60% of the model's window."""
+    (handoff, then a new session in the same chat). 0 = 95% of the model's window."""
+
+    context_checkpoints: bool = True
+    """Ask agents to compact or start fresh at the checkpoint shares of their window."""
+
+    context_checkpoint_shares: str = "30,50,70"
+    """Where the context checkpoints sit, as percents of the window."""
 
     memory_index_max_chars: int = MEMORY_INDEX_DEFAULT_CHARS
     """Max chars for the filtered project-memory index in the system prompt."""
@@ -679,6 +691,10 @@ class PanelSettings:
             or not self.verse_diagnostics_cache_enabled
             or not self.verse_diagnostics_auto_check
             or not self.changeset_journal_enabled
+            or not self.auto_continue_plans
+            or self.auto_continue_budget != 12
+            or not self.context_checkpoints
+            or self.context_checkpoint_shares != "30,50,70"
             or self.write_lanes_mode != "enforce"
             or not self.editor_tracking_enabled
             or self.ai_ignore_patterns

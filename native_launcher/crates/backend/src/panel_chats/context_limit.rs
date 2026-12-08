@@ -2,8 +2,9 @@
 //! starts a fresh session between turns.
 //!
 //! The limit comes from, first to last: a `Context: 200k` line in the plan step it works,
-//! the chat's own `context_limit_tokens`, the `context_limit_tokens` setting, then 60% of
-//! the model's context window (600k when the window is unknown). Only growth past a fresh
+//! the chat's own `context_limit_tokens`, the `context_limit_tokens` setting, then 95% of
+//! the model's context window (950k when the window is unknown). Before that the context
+//! checkpoints (`context_checkpoint.rs`) ask the agent to compact or start fresh. Only growth past a fresh
 //! session's first size (its base) counts toward it.
 //!
 //! The `fresh_session:` request itself is written by `ducky_fresh_session`
@@ -22,8 +23,8 @@ use crate::agent::turn::agents::HANDOFF_PROMPT;
 use crate::store::pyjson::{int, pystr, truthy};
 use crate::store::{kv, Store};
 
-pub const DEFAULT_SHARE: f64 = 0.6;
-pub const FALLBACK_TOKENS: i64 = 600_000;
+pub const DEFAULT_SHARE: f64 = 0.95;
+pub const FALLBACK_TOKENS: i64 = 950_000;
 /// The handoff's budget, as a share of the limit.
 pub const HANDOFF_SHARE: f64 = 0.03;
 const TABLE: &str = "workspace_state";
@@ -57,7 +58,7 @@ pub fn step_limit(step: &Value) -> i64 {
     STEP.captures(&said).map_or(0, |m| parse_tokens(&format!("{}{}", &m[1], m.get(2).map_or("", |g| g.as_str()))))
 }
 
-/// `default_limit`: the setting, else 60% of the chat's model window, else 600k.
+/// `default_limit`: the setting, else 95% of the chat's model window, else 950k.
 /// `model_window(agent, model, provider)` is the listed window (0 when unknown).
 pub fn default_limit(conv: &Value, settings_limit: i64, model_window: impl FnOnce(&str, &str, &str) -> i64) -> i64 {
     if settings_limit > 0 {
@@ -175,8 +176,8 @@ mod tests {
         assert_eq!(resolve_limit(&conv, &json!("Context: 10k"), 0, none), 10_000);
         assert_eq!(resolve_limit(&conv, &Value::Null, 0, none), 90_000);
         assert_eq!(resolve_limit(&json!({}), &Value::Null, 50_000, none), 50_000);
-        assert_eq!(resolve_limit(&json!({"model": "m"}), &Value::Null, 0, |a, _, _| if a == "ducky" { 200_000 } else { 0 }), 120_000);
-        assert_eq!(resolve_limit(&json!({"coding_agent_stats": {"context_limit": 1_000_000}}), &Value::Null, 0, none), 600_000);
+        assert_eq!(resolve_limit(&json!({"model": "m"}), &Value::Null, 0, |a, _, _| if a == "ducky" { 200_000 } else { 0 }), 190_000);
+        assert_eq!(resolve_limit(&json!({"coding_agent_stats": {"context_limit": 1_000_000}}), &Value::Null, 0, none), 950_000);
         assert_eq!(resolve_limit(&json!({}), &Value::Null, 0, none), FALLBACK_TOKENS);
     }
 

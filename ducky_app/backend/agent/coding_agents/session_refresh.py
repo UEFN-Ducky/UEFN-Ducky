@@ -16,14 +16,36 @@ from typing import Any
 FRESH_SESSION_TOKENS = 2_000_000
 # A solo chat on an agent whose ``context_tokens`` is the last step's window (not a thread
 # total like Codex's ``cumulative_thread``) starts fresh past this. Claude Code is left to its
-# own auto-compact (the Anthropic plugin defaults it to 300K); Nov 17 2026 audit: 56% of spend
-# was turns re-reading 400K+.
+# own auto-compact (the Anthropic plugin defaults it to 950K) and the context checkpoints;
+# Nov 17 2026 audit: 56% of spend was turns re-reading 400K+.
 SOLO_FRESH_TOKENS = 350_000
 _WINDOW_AGENTS = frozenset({"cursor"})
 # Below this a cold resume costs little; compacting would lose more than it saves.
 COLD_COMPACT_TOKENS = 200_000
 _LAST_REPLIES = 5
 _REPLY_CHARS = 1200
+# The running turn's session size per chat: {conv: [tokens now, tokens last asked about]}.
+# The adapter reports it after each step (a ``context_tokens`` event); the tool server asks
+# the backend whether a context checkpoint is due when it changed.
+_LIVE: dict[str, list[int]] = {}
+
+
+def note_live_tokens(conv_id: str, tokens: Any) -> None:
+    try:
+        n = int(tokens or 0)
+    except (TypeError, ValueError):
+        return
+    if conv_id and n > 0:
+        _LIVE.setdefault(conv_id, [0, 0])[0] = n
+
+
+def take_live_tokens(conv_id: str) -> int:
+    """The session size when it changed since the last call, else 0."""
+    row = _LIVE.get(conv_id)
+    if not row or row[0] == row[1]:
+        return 0
+    row[1] = row[0]
+    return row[0]
 
 
 def _team_chat(conv_id: str) -> bool:
@@ -181,6 +203,49 @@ def fresh_session_handoff(conv: Any) -> str:
         "",
     ]
     return "\n".join(parts)
+
+
+def asked_fresh_text(handoff: str, conv: Any) -> str:
+    """The text before this turn's message when the agent asked for a fresh session itself."""
+    parts = [
+        "## Fresh session",
+        "You asked for a fresh session (ducky_fresh_session). Every message is still in this chat.",
+        "",
+        "Your handoff:",
+        handoff.strip(),
+    ]
+    files, _ = _recent_work(conv)
+    if files:
+        parts += ["", "Files you changed (newest first; read one again only if you need its text):",
+                  *[f"- {path}" for path in files]]
+    outline = _plan_outline(str(getattr(conv, "id", "") or ""))
+    if outline:
+        parts += ["", "Your plan:", *outline]
+    parts += ["", "Carry on from the handoff.", ""]
+    return "\n".join(parts)
+
+
+def take_agent_request(conv: Any) -> tuple[str, bool]:
+    """The agent's own ask for this turn: ``(fresh session text, compact first)``.
+
+    ``ducky_fresh_session`` wins over ``ducky_compact_session``; both requests are used up."""
+    from backend.store.repos import kv
+    from frontend.ui_web.context_limit import clear_request, measure_base_next, requested_handoff
+
+    conv_id = str(getattr(conv, "id", "") or "")
+    compact_key = f"compact_session:{conv_id}"
+    try:
+        compact = kv.get_doc(_REWOUND_TABLE, compact_key) is not None
+        if compact:
+            kv.delete_doc(_REWOUND_TABLE, compact_key)
+    except Exception:
+        compact = False
+    handoff = requested_handoff(conv_id)
+    if handoff is None:
+        return "", compact
+    clear_request(conv_id)
+    measure_base_next(conv_id)
+    return asked_fresh_text(handoff, conv), False
 
 
 def start_fresh(conv: Any) -> None:

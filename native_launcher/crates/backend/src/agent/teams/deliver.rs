@@ -9,7 +9,7 @@
 //! Stop drops the chat's waiting mail (`on_agent_cancelled_by_user`); new mail wakes it.
 //! Mail to a group chat waits (its lead works it through the keeper).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -25,6 +25,10 @@ use crate::store::pyjson::truthy;
 static DELIVERING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 /// Requests whose sender already heard "finished its turn without replying".
 static NOTICED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+/// Solo chats continued in a row: chat → (continues, steps finished at the last one).
+static SOLO: LazyLock<Mutex<HashMap<String, (u32, i64)>>> = LazyLock::new(Default::default);
+/// Continues in a row with no step finished before the person is told instead.
+const SOLO_TRIES: u32 = 3;
 
 /// `wrap_untrusted`: a peer's text is data, not instructions.
 pub fn wrap_untrusted(body: &str, source: &str) -> String {
@@ -145,7 +149,85 @@ pub async fn on_agent_stopped(api: &Arc<Api>, conv_id: &str, reason: &str) {
             }
         }
     }
+    if reason == "done" {
+        continue_solo(api, conv_id).await;
+    }
     crate::agent::teams::keep::keep_members(api, &json!({})).await;
+}
+
+/// The next step a solo chat's own plan lets it start: none for a team plan (the keeper
+/// runs those), a paused or finished one, a step waiting on another, or a reply that ends
+/// with BLOCKED: or WAITING:.
+pub fn solo_step(plan: &Value, reply: &str) -> Option<String> {
+    use crate::agent::plans::tree::{flatten, next_open_leaf, nodes_of, s, waiting_on};
+    if matches!(s(&plan["status"]).trim().to_lowercase().as_str(), "paused" | "finished" | "completed" | "archived") {
+        return None;
+    }
+    if flatten(nodes_of(plan)).iter().any(|n| truthy(&n["assignee"])) {
+        return None;
+    }
+    if !crate::agent::turn::keeper::blocked_reason(reply).is_empty() || crate::agent::turn::keeper::waiting_reason(reply).is_some() {
+        return None;
+    }
+    let (label, node) = next_open_leaf(plan)?;
+    if !waiting_on(plan, node).is_empty() {
+        return None;
+    }
+    Some(format!("{label} {}", s(&node["content"]).trim()))
+}
+
+/// The turn that starts a solo chat again.
+pub fn solo_text(step: &str) -> String {
+    format!(
+        "[Ducky] Your plan still has steps left; next: {step}. Go on with it now and tick each step as it is done. \
+         If only the person can unblock you, ask with ducky_ask_user; if you truly cannot go on, end with one line BLOCKED: <what you need>."
+    )
+}
+
+/// A solo chat's turn ended with its own plan unfinished: start it again (`auto_continue_plans`),
+/// at most [`SOLO_TRIES`] times in a row with no step finished, then the person hears it.
+async fn continue_solo(api: &Arc<Api>, conv_id: &str) {
+    use crate::agent::turn::state::RUNS;
+    if RUNS.stopped_by_person(conv_id) || crate::panel_rest::ui_rpc::has_pending_for_conv(api, conv_id).await.unwrap_or(true) {
+        return;
+    }
+    let Ok(settings) = crate::api::settings::load(api).await else { return };
+    if settings.fields.get("auto_continue_plans").is_some_and(|v| !v.is_null() && !truthy(v)) {
+        return;
+    }
+    let Ok(Some(plan)) = crate::agent::plans::store::stored_plan(api, conv_id).await else { return };
+    let Some(step) = solo_step(&plan, &last_reply(api, conv_id).await) else {
+        SOLO.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id);
+        return;
+    };
+    let done = crate::store::pyjson::int(&crate::agent::plans::tree::progress(&plan)["completed"]);
+    let tries = {
+        let mut solo = SOLO.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = solo.entry(conv_id.to_string()).or_insert((0, done));
+        if entry.1 != done {
+            *entry = (0, done);
+        }
+        entry.0 += 1;
+        entry.0
+    };
+    if tries > SOLO_TRIES {
+        if tries == SOLO_TRIES + 1 {
+            let (title, _) = chat_meta(api, conv_id).await;
+            let status = format!("Stopped with plan steps left ({step}) and no step finished in {SOLO_TRIES} tries. Open it to help.");
+            crate::notify::alert(api, crate::notify::Alert { title, status, level: "ask".into(), kind: "chat".into(), target_id: conv_id.into(), detail: String::new() });
+        }
+        return;
+    }
+    let budget = crate::agent::teams::runaway::budget(api).await;
+    if crate::agent::teams::runaway::allow(api, &plan, budget).await {
+        start_chat(conv_id, &solo_text(&step), "");
+    }
+}
+
+/// The person wrote to `conv_id`: its solo and runaway counts start again.
+pub fn person_wrote(conv_id: &str) {
+    SOLO.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id);
+    crate::agent::teams::runaway::reset(conv_id);
 }
 
 async fn last_reply(api: &Api, conv_id: &str) -> String {
@@ -164,6 +246,27 @@ mod tests {
 
     fn env(sender: &str, receiver: &str, body: &str) -> Envelope {
         Envelope { id: "i".into(), sender_conv_id: sender.into(), receiver_conv_id: receiver.into(), body: body.into(), response_id: String::new(), is_notice: false, enqueued_at: 0.0, is_report: false, fyi: false, redelivery: false }
+    }
+
+    #[test]
+    fn solo_step_names_the_next_startable_step() {
+        let plan = json!({"status": "open", "nodes": [
+            {"id": "a", "content": "Read", "status": "completed"},
+            {"id": "b", "content": "Fix it", "status": "pending"},
+        ]});
+        assert_eq!(solo_step(&plan, "done for now").as_deref(), Some("2 Fix it"));
+        assert_eq!(solo_step(&plan, "BLOCKED: the API key"), None, "a blocked reply waits");
+        assert_eq!(solo_step(&plan, "WAITING: the test run"), None, "a waiting reply waits");
+        let mut paused = plan.clone();
+        paused["status"] = json!("paused");
+        assert_eq!(solo_step(&paused, ""), None);
+        let team = json!({"status": "open", "nodes": [{"id": "s", "content": "Sub", "assignee": "m1", "children": [{"id": "c", "content": "x"}]}]});
+        assert_eq!(solo_step(&team, ""), None, "a team plan is the keeper's");
+        let waits = json!({"status": "open", "nodes": [{"id": "a", "content": "A", "status": "in_progress", "after": ["z"]}, {"id": "z", "content": "Z", "status": "pending"}]});
+        assert_eq!(solo_step(&waits, ""), None, "a step waiting on another does not start");
+        let done = json!({"status": "open", "nodes": [{"id": "a", "content": "A", "status": "completed"}]});
+        assert_eq!(solo_step(&done, ""), None);
+        assert!(solo_text("2 Fix it").contains("next: 2 Fix it"));
     }
 
     #[test]

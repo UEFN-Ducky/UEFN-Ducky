@@ -10,16 +10,21 @@ import anyio
 
 def _with_steer(result, texts: list[str]):
     """Hand the person's mid-turn messages to the agent with this tool's result."""
-    import json
-
-    from mcp.types import TextContent
-
-    note = TextContent(type="text", text=(
+    return _with_note(result, (
         "[The person just sent this while you were working. It adds to your task; it replaces "
         "or cancels earlier work only where it says so. Do what it asks, then finish everything "
         "else they asked for earlier in this turn. Keep the turn going unless it asks you to stop.]\n"
         + "\n\n".join(texts)
     ))
+
+
+def _with_note(result, text: str):
+    """This tool's result with ``text`` added for the agent."""
+    import json
+
+    from mcp.types import TextContent
+
+    note = TextContent(type="text", text=text)
     if hasattr(result, "content"):  # a protocol CallToolResult
         result.content = [*result.content, note]
         return result
@@ -243,6 +248,16 @@ class ProtectedFastMCP(FastMCP):
                 # Only now is the message in what the agent gets. A failed ack is harmless:
                 # the lease runs out and the next tool call carries the message.
                 await asyncio.to_thread(ack_steer, ctx.conv_id, lease_id)
+            from backend.agent.coding_agents.session_refresh import take_live_tokens
+
+            # ponytail: only tools this server runs carry it; the next turn start checks too.
+            tokens = take_live_tokens(ctx.conv_id)
+            if tokens:
+                from backend.panel.rpc import take_context_checkpoint
+
+                note = await asyncio.to_thread(take_context_checkpoint, ctx.conv_id, tokens)
+                if note:
+                    result = _with_note(result, note)
         return result
 
 

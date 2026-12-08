@@ -95,6 +95,15 @@ FIELD_META: dict[str, FieldMeta] = {
     ),
     "show_hidden_project_files": FieldMeta("Show hidden project files", "General", settable=True),
     "terminals_enabled": FieldMeta("Terminals enabled", "General", settable=False),
+    "auto_continue_plans": FieldMeta(
+        "Keep going until the plan is done", "Agent", settable=True,
+        description="A chat whose own plan still has startable steps continues by itself when its turn ends.",
+    ),
+    "auto_continue_budget": FieldMeta(
+        "Automatic turns without progress", "Agent", settable=True,
+        description="Automatic turns a plan may take with no step finished before Ducky pauses it and tells you. 0 = no limit.",
+        value_range=(0, 200),
+    ),
     "appearance_foundation": FieldMeta("Appearance foundation colors", "Appearance"),
     "appearance_overrides": FieldMeta("Appearance token overrides", "Appearance"),
     "appearance_status_overrides": FieldMeta("Appearance status colors", "Appearance"),
@@ -158,7 +167,16 @@ FIELD_META: dict[str, FieldMeta] = {
         "Memory",
         settable=True,
         description="An agent past this many context tokens writes a handoff and starts a fresh "
-        "session in the same chat between turns. 0 = 60% of the model's window.",
+        "session in the same chat between turns. 0 = 95% of the model's window.",
+    ),
+    "context_checkpoints": FieldMeta(
+        "Context checkpoints", "Memory", settable=True,
+        description="Ask agents to compact or start fresh at 30/50/70% of their context window. "
+        "With no answer at the last one, Ducky compacts; at 95% the session compacts by itself.",
+    ),
+    "context_checkpoint_shares": FieldMeta(
+        "Checkpoint shares (%)", "Memory", settable=True,
+        description="Where the checkpoints sit, as percents of the window, e.g. 30,50,70. Bad input uses 30,50,70.",
     ),
     "memory_index_max_chars": FieldMeta(
         "Memory index max chars",

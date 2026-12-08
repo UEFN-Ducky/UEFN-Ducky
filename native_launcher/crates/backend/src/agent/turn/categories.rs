@@ -122,7 +122,7 @@ const PANEL: &[&str] = &[
     "ducky_verse_template_get", "ducky_find_tools",
     // delegation
     "ducky_list_duckies", "ducky_spawn_chat", "ducky_send_chat_message", "ducky_recycle_subagent", "ducky_recycle_member",
-    "ducky_fresh_session", "ducky_read_chat", "ducky_group_create", "ducky_group_invite", "ducky_set_muted", "ducky_group_stop",
+    "ducky_fresh_session", "ducky_compact_session", "ducky_read_chat", "ducky_group_create", "ducky_group_invite", "ducky_set_muted", "ducky_group_stop",
     "ducky_group_members", "ducky_group_set_leader", "ducky_group_add_member", "ducky_agent_list", "ducky_agent_send", "ducky_agent_inbox",
     // the Store
     "ducky_store_categories", "ducky_store_search", "ducky_store_get", "ducky_store_install", "ducky_store_update",

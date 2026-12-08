@@ -13,6 +13,17 @@ _REAL_ORPHANED = keeper._orphaned
 PLAN = {"chat_id": "coord", "status": "open", "progress": {"pending": 3, "in_progress": 1, "completed": 2}}
 
 
+def test_python_keeper_starts_only_when_named(monkeypatch):
+    """The Rust keeper runs by default; two keepers would wake each member twice."""
+    assert keeper.python_keeps("python") and keeper.python_keeps(" python ")
+    assert not keeper.python_keeps(None) and not keeper.python_keeps("rust") and not keeper.python_keeps("")
+    started = []
+    monkeypatch.setattr(keeper.threading, "Thread", lambda **kw: started.append(kw) or pytest.fail("no thread"))
+    monkeypatch.delenv("DUCKY_TEAM_KEEPER", raising=False)
+    keeper.start_team_keeper()
+    assert started == []
+
+
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     keeper.reset_for_tests()
@@ -330,21 +341,20 @@ def test_a_member_whose_turn_ends_with_points_left_is_started_again(monkeypatch)
     member = lambda: [cid for cid, _ in woke if cid == "builder"]  # noqa: E731
     _run(0, [], woke, plans=[SUB])
     _run(60, ["builder"], woke, plans=[SUB])
-    _run(120, [], woke, plans=[SUB])  # its turn ended
-    _run(200, [], woke, plans=[SUB])
-    assert member() == ["builder"]  # idle 80 s: not yet
-    _run(215, [], woke, plans=[SUB])
+    _run(120, [], woke, plans=[SUB])  # its turn ended: it goes on at once, no idle wait
     assert member() == ["builder", "builder"]
     assert "Points left in your sub plan “Effects”" in woke[-1][1] and "`blur` Blur (pending)" in woke[-1][1]
+    _run(200, [], woke, plans=[SUB])
+    assert len(member()) == 2  # the next continue waits 3 min
     for minute in range(4, 40):
         _run(minute * MIN, [], woke, plans=[SUB])
-    assert len(member()) == 3  # started again twice, then it waits for the plan to move
-    assert "coord" in [cid for cid, _ in woke]  # nothing can move on its own: now the lead decides
+    # Two continues, the lead told at 8 min, then slow retries (10 min, 20 min): never dropped.
+    assert len(member()) == 5
     moved = {**SUB, "nodes": [{**SUB["nodes"][0], "children": [
         {**SUB["nodes"][0]["children"][0], "status": "completed"}, SUB["nodes"][0]["children"][1]]},
         SUB["nodes"][1]]}
     _run(41 * MIN, [], woke, plans=[moved])
-    assert len(member()) == 4
+    assert len(member()) == 6  # the plan moved: fresh tries, it goes on at once
 
 
 def test_a_blocked_member_is_left_alone_and_its_lead_told_once(monkeypatch, _world) -> None:
@@ -926,9 +936,9 @@ def test_a_leads_notes_on_an_open_point_wake_a_member_out_of_tries(_stopped) -> 
     member = lambda: [cid for cid, _ in woke if cid == "builder"]  # noqa: E731
     for minute in range(0, 30):
         _run(minute * MIN, [], woke, plans=[SUB])
-    assert len(member()) == 3  # its task, then two "continue": out of tries
+    assert len(member()) == 4  # its task, two "continue", then one slow retry (at 18 min)
     _run(30 * MIN, [], woke, plans=[_nudged(SUB, "fx", 1800.0)])  # the lead rewrote the in_progress point
-    assert len(member()) == 4 and "Points left" in woke[-1][1]
+    assert len(member()) == 5 and "Points left" in woke[-1][1]
 
 
 def test_a_turn_ducky_did_not_start_gives_the_member_fresh_tries(_stopped) -> None:
@@ -938,11 +948,11 @@ def test_a_turn_ducky_did_not_start_gives_the_member_fresh_tries(_stopped) -> No
     member = lambda: [cid for cid, _ in woke if cid == "builder"]  # noqa: E731
     for minute in range(0, 30):
         _run(minute * MIN, [], woke, plans=[SUB])
-    assert len(member()) == 3
+    assert len(member()) == 4
     _run(30 * MIN, ["builder"], woke, plans=[SUB])  # the recycle's turn
     for minute in range(31, 36):
         _run(minute * MIN, [], woke, plans=[SUB])
-    assert len(member()) == 4
+    assert len(member()) == 6  # fresh tries: a continue as the turn ends, another 3 min later
 
 
 def test_the_last_reply_is_read_from_the_rows_not_the_whole_chat(monkeypatch) -> None:
