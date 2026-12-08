@@ -24,7 +24,7 @@ import pytest
 
 MODULE = Path(__file__).resolve().parent / "registry" / "editor_control.py"
 
-# Smallest valid PNG (1x1). Stands in for the base64 CaptureViewport returns.
+# Smallest valid PNG (1x1). Stands in for the base64 CaptureEditorViewport returns.
 PNG_BYTES = base64.b64decode(
     b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
@@ -201,8 +201,8 @@ def test_viewport_capture_never_falls_back_to_the_shot_console_command(monkeypat
     assert console == [], f"'Shot' writes nothing in the UEFN editor: {console}"
     assert registry.calls, "capture must go through the toolset registry"
     toolset, tool, _ = registry.calls[0]
-    assert tool == "CaptureViewport"
-    assert "EditorAppToolset" in toolset
+    assert tool == "CaptureEditorViewport"  # UEFN 44 (verified live; 43.x: EditorAppToolset.CaptureViewport)
+    assert "SceneCaptureToolset" in toolset
 
 
 def test_capture_never_writes_into_the_uefn_project_folder(monkeypatch, tmp_path):

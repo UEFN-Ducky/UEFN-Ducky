@@ -176,7 +176,7 @@ pub fn removed_tool_hint(args: &Value) -> String {
     let Some(object) = args.as_object() else { return String::new() };
     let (toolset, tool, _qualified) = split(object);
     let instead = match tool.replace('_', "").to_lowercase().as_str() {
-        "placedevice" => format!("place the device with {LEVEL}.AddToSceneFromAsset (AssetPath from {CREATIVE_DEVICES}.ListDeviceAssets, Name, Xform)"),
+        "placedevice" => format!("place the device with {LEVEL}.AddToSceneFromAsset (assetPath from {CREATIVE_DEVICES}.ListDeviceAssets, name, xform with translation)"),
         "listdeviceproperties" | "getdeviceproperties" => read_options(),
         "setdeviceproperty" => format!(
             "set a classic device's option with {CREATIVE_DEVICES}.SetClassicDeviceOption, any other property (a Verse device's \

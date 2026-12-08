@@ -117,3 +117,37 @@ def test_code_block_script_is_wrapped_in_place():
 def test_legacy_snake_case_name_still_splits():
     legacy = {**_SEAT, "tool_name": "set_properties"}
     assert len(expand_epic_call("call_tool", legacy)) == 2
+
+
+_PY44 = """
+import json
+data = [{"transform": {"wPlane": {"x": 4933.5, "y": 3354, "z": 7050, "w": 1}}}]
+await call_tool("EditorToolset.ObjectToolset.SetProperties",
+                instance={"refPath": "/ExampleProject1/PersistentLevel.Stadium_Seat_Instances"},
+                values=json.dumps({"perInstanceSMData": data}))
+len(data)
+"""
+
+
+def test_an_execute_python_script_clears_instance_arrays_before_writing() -> None:
+    """UEFN 44 scripts call tools with ``await call_tool(name, **kwargs)``: run the wrapped
+    script against a stand-in and check the array is emptied first, then written."""
+    args = {"toolset_name": "editor_toolset.toolsets.python_scripting.PythonScriptingTools",
+            "tool_name": "execute_python", "arguments": {"script": {"content": _PY44, "language": "Python"}}}
+    [call] = expand_epic_call("call_tool", args)
+    source = call["arguments"]["script"]["content"]
+    assert source.startswith("# ducky:instance-array-clear\n") and source.endswith(_PY44)
+
+    sent: list[dict] = []
+
+    async def call_tool(name, **kwargs):
+        sent.append(json.loads(kwargs["values"]))
+        return {"returnValue": True}
+
+    # Top-level await in a fresh namespace, the way execute_python runs a script.
+    import ast
+
+    scope: dict = {"call_tool": call_tool}
+    code = compile(source, "script", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    asyncio.run(eval(code, scope))
+    assert [list(v["perInstanceSMData"]) == [] for v in sent] == [True, False]

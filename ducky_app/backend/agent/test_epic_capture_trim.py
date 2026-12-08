@@ -13,6 +13,11 @@ def test_detects_epic_capture_calls_only():
     assert tools.is_epic_capture_call(
         "mcp__unreal__call_tool", {"tool_name": "EditorToolset.EditorAppToolset.CaptureViewport"}
     )
+    assert tools.is_epic_capture_call(  # UEFN 44
+        "unreal__call_tool",
+        {"toolset_name": "SceneCaptureToolset.SceneCaptureToolset", "tool_name": "CaptureEditorViewport"},
+    )
+    assert not tools.is_epic_capture_call("unreal__call_tool", {"tool_name": "CaptureEditorImage"})  # the windows, not the viewport
     assert not tools.is_epic_capture_call("unreal__call_tool", {"tool_name": "SetCameraTransform"})
     assert not tools.is_epic_capture_call("unreal__describe_toolset", {"tool_name": "CaptureViewport"})
     assert not tools.is_epic_capture_call("take_high_res_screenshot", {})

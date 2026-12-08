@@ -165,7 +165,7 @@ def _execute_python_blocked(code: str) -> str | None:
     if "set_material(" in compact:
         return (
             "STOP: execute_python blocked — never assign materials from Python. "
-            "Use assign_material_to_mesh or Epic MaterialTools via unreal__call_tool."
+            "Use assign_material_to_mesh or Epic EditorToolset.MaterialToolset via unreal__call_tool."
         )
     if "for name in dir(unreal)" in compact:
         return (
@@ -229,7 +229,7 @@ def _execute_python_blocked(code: str) -> str | None:
     if "get_all_toolset_json_schemas" in compact or "get_toolset_json_schema" in compact:
         return (
             "STOP: execute_python blocked — ToolsetRegistry.get_all_toolset_json_schemas / "
-            "get_toolset_json_schema dumps the UMGToolSet schema (~50KB+) through Python and "
+            "get_toolset_json_schema dumps a UMG toolset schema (~50KB+) through Python and "
             "hard-crashes UnrealEditorFortnite (EXCEPTION_ACCESS_VIOLATION). Use the umg_* "
             "tools (umg_capabilities, get_widget_blueprint_info, add_widget_to_tree, …) which "
             "call execute_tool with small known payloads only."

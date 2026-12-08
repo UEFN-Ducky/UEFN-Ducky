@@ -10,7 +10,7 @@ Composable primitives:
 
 HARD RULES (UEFN crash avoidance):
   - NEVER call ToolsetRegistry.get_all_toolset_json_schemas() or
-    get_toolset_json_schema() — dumping the ~50KB+ UMGToolSet schema through
+    get_toolset_json_schema() — dumping the ~50KB+ UMG toolset schema through
     Python hard-crashes UnrealEditorFortnite (EXCEPTION_ACCESS_VIOLATION).
   - Tree edits go through ToolsetRegistry.execute_tool with SMALL known tool
     names + tiny JSON payloads only.
@@ -40,7 +40,7 @@ _UMG_CLASSES = (
     "MVVMEditorSubsystem",
     "BlueprintEditorLibrary",
     "ToolsetRegistry",
-    "UMGToolSet",
+    "WidgetBlueprintEditorSubsystem",
     "WidgetAnimation",
     "WidgetAnimationToolset",
     "VerseFieldsToolset",
@@ -51,24 +51,26 @@ _UMG_CLASSES = (
 
 _HARD_LIST_CAP = 200
 
-# ToolsetRegistry names are "<Class>.<Class>" (verified live). Short "UMGToolSet"
-# alone returns "Toolset not found". NEVER dump get_*_json_schema — crashes UEFN.
-_UMG_TOOLSET = "UMGToolSet.UMGToolSet"
+# ToolsetRegistry names are "<Module>.<Class>" (verified live). UEFN 44 moved the UMG tools
+# from UMGToolSet.UMGToolSet (gone) to this editor subsystem; AddWidget became
+# CreateAndAddWidget. NEVER dump get_*_json_schema — crashes UEFN.
+_UMG_TOOLSET = "UMGEditor.WidgetBlueprintEditorSubsystem"
 # Renamed in 43.00 from editor_toolset.toolsets.object.ObjectTools (snake_case tools).
 # Arguments: instance + values (a JSON string).
 _OBJECT_TOOLSET = "EditorToolset.ObjectToolset"
 _KNOWN_UMG_TOOLS = (
     "GetWidgets",
-    "GetWidgetDescription",
     "ListWidgetClasses",
     "GetWidgetClassInfo",
-    "AddWidget",
+    "CreateAndAddWidget",
     "RemoveWidget",
+    "RenameWidget",
+    "MoveWidget",
     "WrapWidgets",
     "SetNamedSlotContent",
     "GetNamedSlots",
-    "ToggleWidgetAsVariable",
     "ReplaceWidgetWithTemplate",
+    "CompileWidgetBlueprint",
 )
 
 _KNOWN_OBJECT_TOOLS = (
@@ -77,7 +79,7 @@ _KNOWN_OBJECT_TOOLS = (
     "SetProperties",
 )
 
-# The palette "Text Block" (ListWidgetClasses). AddWidget whitelists it but cannot
+# The palette "Text Block" (ListWidgetClasses). CreateAndAddWidget (43.x AddWidget) whitelists it but cannot
 # construct it ("classe non prise en charge"); TextBlock and UEFNTextBlockBase are
 # "not permitted". ReplaceWidgetWithTemplate on a placeholder Image works — verified
 # live in UEFN, Oct 5 2026. Its text property is `text`.
@@ -88,19 +90,19 @@ _PLACEHOLDER_CLASS = "/Script/UMG.Image"
 
 
 def add_widget(payload: dict) -> dict:
-    """UMGToolSet.AddWidget, routing template-only classes through an Image placeholder."""
+    """CreateAndAddWidget, routing template-only classes through an Image placeholder."""
     class_ref = payload["widgetClass"]["refPath"]
     if class_ref not in _TEMPLATE_ONLY_CLASSES:
-        return _execute_tool(_UMG_TOOLSET, "AddWidget", payload)
+        return _execute_tool(_UMG_TOOLSET, "CreateAndAddWidget", payload)
     added = _execute_tool(
-        _UMG_TOOLSET, "AddWidget", {**payload, "widgetClass": {"refPath": _PLACEHOLDER_CLASS}}
+        _UMG_TOOLSET, "CreateAndAddWidget", {**payload, "widgetClass": {"refPath": _PLACEHOLDER_CLASS}}
     )
     info = added.get("result") or {}
     if isinstance(info, dict) and isinstance(info.get("returnValue"), dict):
         info = info["returnValue"]
     widget_ref = (info.get("widget") or {}).get("refPath") if isinstance(info, dict) else None
     if not widget_ref:
-        raise ValueError(f"AddWidget placeholder for {class_ref} returned no widget: {added}")
+        raise ValueError(f"CreateAndAddWidget placeholder for {class_ref} returned no widget: {added}")
     replaced = _execute_tool(
         _UMG_TOOLSET,
         "ReplaceWidgetWithTemplate",
@@ -117,7 +119,7 @@ def add_widget(payload: dict) -> dict:
         raise ValueError(f"ReplaceWidgetWithTemplate({class_ref}) failed: {report}")
     if isinstance(info, dict):
         info = {**info, "widgetClassPath": {"refPath": class_ref}}
-    return {**added, "result": info, "tool": "AddWidget+ReplaceWidgetWithTemplate"}
+    return {**added, "result": info, "tool": "CreateAndAddWidget+ReplaceWidgetWithTemplate"}
 
 
 def _capabilities() -> dict:
@@ -176,7 +178,7 @@ def _execute_tool(toolset_name: str, tool_name: str, payload: dict) -> dict:
     if not reg.is_available():
         raise ValueError("ToolsetRegistry.is_available() is False (editor not ready?).")
 
-    # Class stems: "UMGToolSet.UMGToolSet" → UMGToolSet
+    # Class stems: "EditorToolset.ObjectToolset" → EditorToolset (registered when unreal has it)
     stem = toolset_name.split(".")[0]
     _ensure_toolset_registered(reg, stem)
 
@@ -292,7 +294,7 @@ def umg_capabilities() -> dict:
         "schema_dump_banned": True,
     }
     if reg is not None:
-        _ensure_toolset_registered(reg, "UMGToolSet")
+        _ensure_toolset_registered(reg, "WidgetBlueprintEditorSubsystem")
         try:
             toolset["umg_toolset_registered_by_name"] = bool(reg.is_toolset_registered(_UMG_TOOLSET))
         except Exception as exc:  # noqa: BLE001
@@ -319,11 +321,11 @@ def umg_capabilities() -> dict:
         "mvvm": {"available": mvvm_ok, "conversion_functions_note": conversion_fns},
         "notes": [
             "create_widget_blueprint uses WidgetBlueprintFactory (proven in UEFN).",
-            "WidgetTree/RootWidget editor properties are PROTECTED — use GetWidgets via UMGToolSet.",
+            "WidgetTree/RootWidget editor properties are PROTECTED — use GetWidgets via UMGEditor.WidgetBlueprintEditorSubsystem.",
             "NEVER call get_all_toolset_json_schemas / get_toolset_json_schema — dumps crash UEFN (AV).",
             "Full trees: build_widget_tree (slots + properties, one compile). "
             "Animations: WidgetAnimationToolset. Verse fields: VerseFieldsToolset.AddVerseField. "
-            "Bindings: MVVMToolset.create_view_binding / create_view_event_binding.",
+            "Bindings: MVVMToolset CreateViewBinding / CreateViewEventBinding (unreal: create_view_binding / create_view_event_binding).",
             "Verse fields reach the Assets digest (UW_* type members) only once the widget's asset editor "
             "has been opened this session; the Verse-field tools do that themselves (verse_ready), then build Verse.",
             "UMG event fields are Verse event(): Await them in a loop — no Subscribe on an event until 43.00 (never add your own Subscribe extension).",
@@ -369,7 +371,7 @@ def list_widget_blueprints(search: str = "", offset: int = 0, limit: int = 50) -
 
 
 def get_widget_blueprint_info(widget_path: str) -> dict:
-    """Inspect a WidgetBlueprint: member vars, event dispatchers, tree (via UMGToolSet)."""
+    """Inspect a WidgetBlueprint: member vars, event dispatchers, tree (via WidgetBlueprintEditorSubsystem)."""
     wbp = _load_asset(widget_path)
     if not isinstance(wbp, _require("WidgetBlueprint")):
         # Some loads return the generated class fallback — still try path.
@@ -402,8 +404,8 @@ def get_widget_blueprint_info(widget_path: str) -> dict:
     except Exception as exc:  # noqa: BLE001
         info["event_dispatchers_error"] = str(exc)[:200]
 
-    # Tree via UMGToolSet.GetWidgets — small execute_tool call only.
-    if _capabilities().get("ToolsetRegistry") and _capabilities().get("UMGToolSet"):
+    # Tree via WidgetBlueprintEditorSubsystem.GetWidgets — small execute_tool call only.
+    if _capabilities().get("ToolsetRegistry") and _capabilities().get("WidgetBlueprintEditorSubsystem"):
         try:
             tree = _execute_tool(
                 _UMG_TOOLSET,
@@ -412,7 +414,7 @@ def get_widget_blueprint_info(widget_path: str) -> dict:
             )
             # GetWidgets returns {returnValue: {info, widgets}}
             info["tree"] = tree.get("result")
-            info["tree_source"] = "UMGToolSet.GetWidgets"
+            info["tree_source"] = "WidgetBlueprintEditorSubsystem.GetWidgets"
         except Exception as exc:  # noqa: BLE001
             info["tree_error"] = str(exc)[:300]
             info["tree_note"] = (
@@ -420,7 +422,7 @@ def get_widget_blueprint_info(widget_path: str) -> dict:
                 "(open_asset_in_uefn) or retry after umg_capabilities."
             )
     else:
-        info["tree_note"] = "UMGToolSet / ToolsetRegistry not available — tree dump skipped."
+        info["tree_note"] = "WidgetBlueprintEditorSubsystem / ToolsetRegistry not available — tree dump skipped."
 
     # MVVM view bindings (best-effort)
     if _capabilities().get("MVVMEditorSubsystem"):
@@ -486,7 +488,7 @@ def add_widget_to_tree(
     widget_name: str,
     parent_ref_path: str = "",
 ) -> dict:
-    """Add a widget under a panel via UMGToolSet.AddWidget (capability-gated).
+    """Add a widget under a panel via WidgetBlueprintEditorSubsystem.CreateAndAddWidget (capability-gated).
 
     ``widget_class`` is an unreal class name (e.g. Text, CanvasPanel, Image)
     or a soft class path; Text resolves to the palette UEFN_TextBlock_C.
@@ -512,7 +514,7 @@ def add_widget_to_tree(
 
 
 def remove_widget_from_tree(widget_path: str, widget_ref_path: str) -> dict:
-    """Remove a widget instance from the tree via UMGToolSet.RemoveWidget."""
+    """Remove a widget instance from the tree via WidgetBlueprintEditorSubsystem.RemoveWidget."""
     wbp = _load_asset(widget_path)
     result = _execute_tool(
         _UMG_TOOLSET,
@@ -568,12 +570,13 @@ def _json_value(raw: Any) -> Any:
 
 def list_object_properties(ref_path: str) -> dict:
     """{name: value format} for any object (ObjectToolset.ListProperties, cut down)."""
-    # 43.00 lists bare names by default; bGenerateSchema gives the old {name: schema} map
-    # as a JSON string under returnValue (verified live on UEFN 43.00, Nov 1 2026).
+    # ListProperties lists bare names; UEFN 44 refuses its old bGenerateSchema flag.
+    # GetPropertySchema gives the {name: schema} map as a JSON string under returnValue
+    # (verified live on UEFN 44, Dec 8 2026).
     listed = _execute_tool(
         _OBJECT_TOOLSET,
-        "ListProperties",
-        {"instance": {"refPath": ref_path}, "bGenerateSchema": True, "maxDepth": 1},
+        "GetPropertySchema",
+        {"instance": {"refPath": ref_path}, "maxDepth": 1},
     )
     result = _json_value(listed.get("result"))
     if isinstance(result, dict) and "returnValue" in result:

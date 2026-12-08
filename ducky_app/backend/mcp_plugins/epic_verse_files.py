@@ -101,7 +101,7 @@ def delete_package(project_root: Path, entry: Path) -> str:
 
 
 def delete(package: str, project_root: Path, entry: Path) -> bool:
-    """``VerseToolset.Delete``. True when the entry is gone from disk."""
+    """``VerseSourceEditorSubsystem.Delete``. True when the entry is gone from disk."""
     try:
         _call(
             "Delete",
@@ -114,7 +114,7 @@ def delete(package: str, project_root: Path, entry: Path) -> bool:
 
 
 def move(project_root: Path, source: Path, dest: Path) -> bool:
-    """``VerseToolset.Move`` when the toolset takes the entry. True when it landed at ``dest``.
+    """``VerseSourceEditorSubsystem.Move`` when the toolset takes the entry. True when it landed at ``dest``.
 
     False leaves both paths as they were, for the disk step.
     """

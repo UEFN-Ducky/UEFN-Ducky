@@ -28,6 +28,11 @@ _CASES = [
     ("unreal__call_tool", {"tool_name": "PlaceDevice", "arguments": {"label": "Btn"}},
      '{"actor_path": "/Game/L.L:Btn_1", "guid": "AB", "label": "Btn 1"}'),
     ("unreal__call_tool", {"tool_name": "CreateEntity", "arguments": {"entity_path": "/e"}}, "not json"),
+    # UEFN 44 placement (result shape seen live, Dec 8 2026)
+    ("unreal__call_tool", {"toolset_name": "EditorToolset.LevelToolset", "tool_name": "AddToSceneFromAsset",
+                           "arguments": {"assetPath": "/CreativeCoreDevices/SetupAssets/PID_Device_Button.PID_Device_Button", "name": "Btn_Start"}},
+     '{"returnValue":{"refPath":"/Isle/Isle.Isle:PersistentLevel.Device_Button_C_UAID_1"}}'),
+    ("unreal__call_tool", {"toolset_name": "EditorToolset.LevelToolset", "tool_name": "AddToSceneFromClass", "arguments": {"name": "Crate"}}, "{}"),
     ("unreal__call_tool", {"tool_name": "SpawnActor", "arguments": {}}, "{}"),
     ("unreal__call_tool", {"tool_name": "execute_tool_script", "arguments": {"script": "print(1)"}}, ""),
     ("unreal__call_tool", {"tool_name": "execute_tool_script", "arguments": {"script": {"content": "x", "language": "py"}}}, ""),

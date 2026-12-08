@@ -21,11 +21,13 @@ def _editor_world():
     return unreal.EditorLevelLibrary.get_editor_world()
 
 
-#: Epic's in-process toolset API. ``CaptureViewport`` reads back the level
+#: Epic's in-process toolset API. ``CaptureEditorViewport`` reads back the level
 #: viewport and hands us the PNG directly — no file hunt, no console command,
-#: and it completes on the calling frame.
-_CAPTURE_TOOLSET = "EditorToolset.EditorAppToolset"
-_CAPTURE_TOOL = "CaptureViewport"
+#: and it completes on the calling frame (verified live on UEFN 44, Dec 8 2026; 43.x
+#: had it as ``EditorAppToolset.CaptureViewport``, same ``returnValue.image`` shape).
+#: Not ``EditorAppToolset.CaptureEditorImage``: that one is the editor's windows.
+_CAPTURE_TOOLSET = "SceneCaptureToolset.SceneCaptureToolset"
+_CAPTURE_TOOL = "CaptureEditorViewport"
 
 
 def _capture_viewport_png() -> bytes:
@@ -116,7 +118,7 @@ def take_high_res_screenshot(
     either: that one is a *game* viewport command and writes nothing at all in
     the editor, which is how captures used to "start" and never produce a PNG.
 
-    Goes through Epic's ``EditorAppToolset.CaptureViewport``, which reads the
+    Goes through Epic's ``SceneCaptureToolset.CaptureEditorViewport``, which reads the
     viewport back on the calling frame. The PNG is written to a file (``save_dir``,
     the chat's attachments folder, when the host passes it) and the reply carries
     only ``path``, ``width`` and ``height``; the host builds the image block from

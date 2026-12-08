@@ -17,7 +17,10 @@ from backend.workspace.identity import current_writer
 
 # ducky_permission_prompt only answers an approval card; the approved call records itself.
 _SKIP = frozenset({"ducky_call_tool", "ducky_permission_prompt"})
-_EPIC_CREATE = frozenset({"PlaceDevice", "SpawnActor", "CreateEntity", "InstantiatePrefab"})
+# UEFN 44 places actors and devices with LevelToolset.AddToSceneFromAsset / AddToSceneFromClass.
+_EPIC_CREATE = frozenset({"PlaceDevice", "SpawnActor", "CreateEntity", "InstantiatePrefab",
+                          "AddToSceneFromAsset", "AddToSceneFromClass"})
+_EPIC_SPAWNS = frozenset({"PlaceDevice", "SpawnActor", "AddToSceneFromAsset", "AddToSceneFromClass"})
 # 43.x ProgrammaticToolset; 44.00 PythonScriptingTools (unsandboxed, chains call_tool).
 _EPIC_SCRIPTS = frozenset({"execute_tool_script", "execute_python"})
 _READ_PREFIXES = ("Get", "List", "Describe", "Find", "Query", "Is", "Has", "Can")
@@ -171,7 +174,7 @@ def _record_epic(args: dict[str, Any], text: str, *, ok: bool) -> None:
             "program": "uefn",
             "summary": f"placed {label}",
         }
-        command = "spawn_actor" if tool in {"PlaceDevice", "SpawnActor"} else tool
+        command = "spawn_actor" if tool in _EPIC_SPAWNS else tool
         record(command, inner, {"_ducky": sidecar}, ok=ok)
         return
 
@@ -252,16 +255,18 @@ def _epic_kind_facet(tool: str) -> tuple[str, str]:
 
 def _epic_created_targets(text: str, inner: dict[str, Any]) -> list[dict[str, str]]:
     blob = _parse_json(text)
+    returned = blob.get("returnValue")
     path = str(
         blob.get("actor_path")
         or blob.get("path")
         or blob.get("ActorPath")
         or blob.get("entity_path")
+        or (returned.get("refPath") if isinstance(returned, dict) else "")  # 44: {"returnValue": {"refPath": …}}
         or inner.get("label")
         or inner.get("name")
         or "",
     ).strip()
-    label = str(blob.get("label") or blob.get("name") or inner.get("label") or path).strip()
+    label = str(blob.get("label") or blob.get("name") or inner.get("label") or inner.get("name") or path).strip()
     guid = str(blob.get("guid") or blob.get("Guid") or "").strip()
     if not path and not label:
         return []

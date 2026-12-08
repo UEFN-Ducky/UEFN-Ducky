@@ -69,8 +69,8 @@ _EXECUTE_PYTHON = (
 # Folded tool name (case and underscores dropped) -> what 44.00 has instead.
 _REMOVED_TOOLS = {
     "placedevice": (
-        f"place the device with {LEVEL}.AddToSceneFromAsset (AssetPath from "
-        f"{CREATIVE_DEVICES}.ListDeviceAssets, Name, Xform)"
+        f"place the device with {LEVEL}.AddToSceneFromAsset (assetPath from "
+        f"{CREATIVE_DEVICES}.ListDeviceAssets, name, xform with translation)"
     ),
     "listdeviceproperties": _READ_OPTIONS,
     "getdeviceproperties": _READ_OPTIONS,

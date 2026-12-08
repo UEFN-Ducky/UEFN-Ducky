@@ -60,6 +60,37 @@ async def execute_tool(name, args=None, *a, **k):
 )
 
 
+# UEFN 44: execute_python scripts call tools with ``await call_tool(name, **kwargs)``.
+_CALL_TOOL_PREAMBLE = (
+    _MARKER
+    + """import json as _json
+
+_ducky_orig_call_tool = call_tool
+
+def _ducky_instance_array(key):
+    return str(key).replace("_", "").lower() in ("perinstancesmdata", "perinstancesmcustomdata")
+
+async def call_tool(name, *a, **k):
+    if "setproperties" not in str(name).replace("_", "").lower() or "values" not in k:
+        return await _ducky_orig_call_tool(name, *a, **k)
+    values = k["values"]
+    encoded = isinstance(values, str)
+    try:
+        parsed = _json.loads(values) if encoded else values
+    except Exception:
+        parsed = None
+    if not isinstance(parsed, dict):
+        return await _ducky_orig_call_tool(name, *a, **k)
+    keys = [key for key, val in parsed.items() if _ducky_instance_array(key) and isinstance(val, list) and val]
+    if not keys:
+        return await _ducky_orig_call_tool(name, *a, **k)
+    empty = {key: [] for key in keys}
+    await _ducky_orig_call_tool(name, *a, **{**k, "values": _json.dumps(empty) if encoded else empty})
+    return await _ducky_orig_call_tool(name, *a, **k)
+"""
+)
+
+
 def _is_instance_array_key(key: object) -> bool:
     return str(key).replace("_", "").lower() in _INSTANCE_ARRAYS
 
@@ -78,14 +109,15 @@ def _leaf(tool_name: str) -> str:
     return tool_name.rsplit(".", 1)[-1].replace("_", "").lower()
 
 
-def guard_instance_array_script(script: str) -> str:
-    """Prepend a set_properties wrapper when a script writes instance arrays."""
+def guard_instance_array_script(script: str, *, call_tool: bool = False) -> str:
+    """Prepend a set_properties wrapper when a script writes instance arrays (``call_tool``:
+    44's execute_python, else 43.x's execute_tool_script)."""
     if _MARKER in script:
         return script
     flat = script.replace("_", "").lower()
     if "setproperties" not in flat or "perinstancesmdata" not in flat:
         return script
-    return _PREAMBLE + script
+    return (_CALL_TOOL_PREAMBLE if call_tool else _PREAMBLE) + script
 
 
 def _clear_values(values: Any) -> Any | None:
@@ -128,13 +160,13 @@ def expand_epic_call(mcp_tool: str, args: dict[str, Any]) -> list[dict[str, Any]
     inner, inner_encoded = _loads_maybe(args.get("arguments"))
     if not isinstance(inner, dict):
         return [args]
-    if leaf == "executetoolscript":
+    if leaf in ("executetoolscript", "executepython"):
         script = inner.get("script")
         block = script if isinstance(script, dict) else None  # 43.00: {content, language}
         source = block.get("content") if block else script
         if not isinstance(source, str):
             return [args]
-        guarded = guard_instance_array_script(source)
+        guarded = guard_instance_array_script(source, call_tool=leaf == "executepython")
         if guarded == source:
             return [args]
         copied_inner = dict(inner)

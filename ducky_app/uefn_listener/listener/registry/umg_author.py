@@ -1,6 +1,6 @@
 """Widget tree, slots, animations, and Verse fields.
 
-Uses UMGToolSet / WidgetAnimationToolset / VerseFieldsToolset / MVVMToolset.
+Uses WidgetBlueprintEditorSubsystem (UEFN 44; was UMGToolSet) / WidgetAnimationToolset / VerseFieldsToolset / MVVMToolset.
 Never dumps toolset JSON schemas. Never patches .uasset bytes.
 """
 
@@ -20,22 +20,22 @@ from listener.registry.umg_spec import (
     validate_widget_tree_spec,
 )
 
-_UMG = "UMGToolSet.UMGToolSet"
+_UMG = "UMGEditor.WidgetBlueprintEditorSubsystem"  # UEFN 44 (UMGToolSet.UMGToolSet is gone)
 _VERSE_FIELDS = "VerseFieldsToolset.VerseFieldsToolset"
 
-# Short names agents pass. Resolved to unreal classes AddWidget accepted live.
+# Short names agents pass. Resolved to unreal classes CreateAndAddWidget (43.x AddWidget) accepted live.
 # Text / TextBlock resolve to the palette UEFN_TextBlock_C (umg.add_widget places it).
 _CLASS_ALIASES = {
     "CustomButton": "UIFrameworkCustomButtonWidget",
 }
 
 _NO_TEXT = (
-    "AddWidget rejects CommonTextBlock, RichTextBlock, UIFrameworkTextBlock, and "
+    "CreateAndAddWidget rejects CommonTextBlock, RichTextBlock, UIFrameworkTextBlock, and "
     "VerseFortniteUIFrameworkTextBlock. Use class 'Text' (palette UEFN_TextBlock_C); "
     "set its label with properties.text."
 )
 _NO_PRESET_BUTTON = (
-    "AddWidget rejects VerseFortniteUIFrameworkButton_Loud, _Quiet, and _Regular. "
+    "CreateAndAddWidget rejects VerseFortniteUIFrameworkButton_Loud, _Quiet, and _Regular. "
     "The palette button is CustomButton (UIFrameworkCustomButtonWidget)."
 )
 _REJECTED_WIDGET_CLASSES = {
@@ -177,7 +177,7 @@ def _ref_of(node: Any) -> str:
 
 
 def list_widget_classes() -> dict:
-    """Palette classes from UMGToolSet.ListWidgetClasses (no schema dump)."""
+    """Palette classes from WidgetBlueprintEditorSubsystem.ListWidgetClasses (no schema dump)."""
     result = _execute(_UMG, "ListWidgetClasses", {})
     payload = result.get("result")
     rows = payload if isinstance(payload, list) else []
@@ -369,7 +369,7 @@ def _place_node(wbp, spec: dict, parent_ref: str) -> dict:
         rows = _widgets(wbp)
         existing = _find_widget(rows, name)
     if existing is None:
-        raise ValueError(f"AddWidget did not produce {name}")
+        raise ValueError(f"CreateAndAddWidget did not produce {name}")
     widget_ref = _ref_of(existing.get("widget"))
     slot_ref = _ref_of(existing.get("slot"))
     notes: List[str] = []
@@ -549,7 +549,10 @@ def set_named_slot_content(
     content_class: str = "",
     content_widget_name: str = "",
 ) -> dict:
-    """Place a new class or an existing widget into a NamedSlot."""
+    """Place a new class or an existing widget into a NamedSlot.
+
+    UEFN 44: SetNamedSlotContent takes widgetClass + widgetName ("find or create"), so an
+    existing widget goes in by its name and class."""
     if not slot_name:
         raise ValueError("slot_name is required")
     wbp = _load_wbp(widget_path)
@@ -563,7 +566,15 @@ def set_named_slot_content(
         row = _find_widget(_widgets(wbp), content_widget_name)
         if row is None:
             raise ValueError(f"No widget named {content_widget_name}")
-        payload["contentWidget"] = {"refPath": _ref_of(row.get("widget"))}
+        payload["widgetName"] = content_widget_name
+        if "widgetClass" not in payload:
+            row_class = _ref_of(row.get("widgetClass"))
+            if not row_class:
+                raise ValueError(f"Pass content_class: the class of {content_widget_name} is not listed")
+            payload["widgetClass"] = {"refPath": row_class}
+    if "widgetClass" not in payload:
+        raise ValueError("content_class or content_widget_name is required")
+    payload.setdefault("widgetName", f"{slot_name}Content")
     result = _execute(_UMG, "SetNamedSlotContent", payload)
     _compile(wbp)
     return {"widget_path": _ref(wbp), "slot_name": slot_name, "result": result.get("result")}
@@ -772,7 +783,7 @@ def list_widget_animations(widget_path: str) -> dict:
 
 
 def _compile_checked(wbp) -> dict:
-    """UMGToolSet compile (reports binding errors), then save. Never raises on a compile error."""
+    """WidgetBlueprintEditorSubsystem compile (reports binding errors), then save. Never raises on a compile error."""
     try:
         _execute(_UMG, "CompileWidgetBlueprint", {"widgetBlueprint": {"refPath": _ref(wbp)}})
         compiled, error = True, ""

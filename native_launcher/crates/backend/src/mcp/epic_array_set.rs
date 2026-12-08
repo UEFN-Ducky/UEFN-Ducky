@@ -51,6 +51,33 @@ async def execute_tool(name, args=None, *a, **k):
     return await _ducky_orig_execute_tool(name, args, *a, **k)
 "#;
 
+/// The `call_tool` wrapper for UEFN 44's `execute_python` scripts (`_CALL_TOOL_PREAMBLE`).
+pub const CALL_TOOL_PREAMBLE_BODY: &str = r#"import json as _json
+
+_ducky_orig_call_tool = call_tool
+
+def _ducky_instance_array(key):
+    return str(key).replace("_", "").lower() in ("perinstancesmdata", "perinstancesmcustomdata")
+
+async def call_tool(name, *a, **k):
+    if "setproperties" not in str(name).replace("_", "").lower() or "values" not in k:
+        return await _ducky_orig_call_tool(name, *a, **k)
+    values = k["values"]
+    encoded = isinstance(values, str)
+    try:
+        parsed = _json.loads(values) if encoded else values
+    except Exception:
+        parsed = None
+    if not isinstance(parsed, dict):
+        return await _ducky_orig_call_tool(name, *a, **k)
+    keys = [key for key, val in parsed.items() if _ducky_instance_array(key) and isinstance(val, list) and val]
+    if not keys:
+        return await _ducky_orig_call_tool(name, *a, **k)
+    empty = {key: [] for key in keys}
+    await _ducky_orig_call_tool(name, *a, **{**k, "values": _json.dumps(empty) if encoded else empty})
+    return await _ducky_orig_call_tool(name, *a, **k)
+"#;
+
 fn fold(text: &str) -> String {
     text.replace('_', "").to_lowercase()
 }
@@ -75,8 +102,9 @@ fn encode(value: Value, encoded: bool) -> Value {
     }
 }
 
-/// `guard_instance_array_script`: the wrapper first when a script writes instance arrays.
-pub fn guard_instance_array_script(script: &str) -> String {
+/// `guard_instance_array_script`: the wrapper first when a script writes instance arrays
+/// (`call_tool`: 44's `execute_python`, else 43.x's `execute_tool_script`).
+pub fn guard_instance_array_script(script: &str, call_tool: bool) -> String {
     if script.contains(MARKER) {
         return script.to_string();
     }
@@ -84,7 +112,7 @@ pub fn guard_instance_array_script(script: &str) -> String {
     if !flat.contains("setproperties") || !flat.contains("perinstancesmdata") {
         return script.to_string();
     }
-    format!("{MARKER}{PREAMBLE_BODY}{script}")
+    format!("{MARKER}{}{script}", if call_tool { CALL_TOOL_PREAMBLE_BODY } else { PREAMBLE_BODY })
 }
 
 /// `_clear_values`: the values with each non-empty instance array as `[]`, or None.
@@ -117,14 +145,14 @@ pub fn expand_epic_call(mcp_tool: &str, args: &Value) -> Vec<Value> {
     let leaf = fold(tool.rsplit('.').next().unwrap_or_default());
     let (inner, inner_encoded) = loads_maybe(args.get("arguments").unwrap_or(&Value::Null));
     let Some(inner) = inner.filter(Value::is_object) else { return vec![args.clone()] };
-    if leaf == "executetoolscript" {
+    if leaf == "executetoolscript" || leaf == "executepython" {
         let block = inner["script"].as_object().cloned(); // 43.00: {content, language}
         let source = match &block {
             Some(block) => block.get("content").and_then(Value::as_str),
             None => inner["script"].as_str(),
         };
         let Some(source) = source else { return vec![args.clone()] };
-        let guarded = guard_instance_array_script(source);
+        let guarded = guard_instance_array_script(source, leaf == "executepython");
         if guarded == source {
             return vec![args.clone()];
         }
@@ -180,7 +208,7 @@ mod tests {
         let content = out[0]["arguments"]["script"]["content"].as_str().unwrap();
         assert!(content.starts_with(MARKER) && content.ends_with(script));
         assert_eq!(out[0]["arguments"]["script"]["language"], "python");
-        assert_eq!(guard_instance_array_script(content), content);
-        assert_eq!(guard_instance_array_script("print(1)"), "print(1)");
+        assert_eq!(guard_instance_array_script(content, false), content);
+        assert_eq!(guard_instance_array_script("print(1)", false), "print(1)");
     }
 }

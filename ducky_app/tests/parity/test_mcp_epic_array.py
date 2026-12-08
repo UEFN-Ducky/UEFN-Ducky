@@ -23,6 +23,8 @@ CASES = [
     ("call_tool", {"tool_name": "execute_tool_script", "arguments": {"script": SCRIPT}}),
     ("call_tool", {"tool_name": "ExecuteToolScript", "arguments": json.dumps({"script": {"content": SCRIPT, "language": "Python"}})}),
     ("call_tool", {"tool_name": "execute_tool_script", "arguments": {"script": "print(1)"}}),
+    ("call_tool", {"toolset_name": "editor_toolset.toolsets.python_scripting.PythonScriptingTools", "tool_name": "execute_python",
+                   "arguments": {"script": {"content": "await call_tool('EditorToolset.ObjectToolset.SetProperties', values='{\"perInstanceSMData\": [1]}')", "language": "Python"}}}),
     ("call_tool", {"tool_name": "SetProperties", "arguments": "not json"}),
     ("list_toolsets", {"tool_name": "SetProperties", "arguments": {"values": {"perInstanceSMData": [1]}}}),
     # 44.00 renames (epic_renames): Verse toolset, Grep, DestPath, the moved device tools.

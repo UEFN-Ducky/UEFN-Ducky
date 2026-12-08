@@ -1,6 +1,6 @@
 """Let the editor give render memory back after off-screen work.
 
-A viewport capture (Epic's ``EditorAppToolset.CaptureViewport``) allocates large
+A viewport capture (Epic's ``SceneCaptureToolset.CaptureEditorViewport``) allocates large
 transient render targets. Unreal's render-target pool frees an element only after
 it has gone unused for a few dozen *rendered* frames, and the pool is ticked only
 while a viewport draws. Editor viewports are not realtime by default, so after a

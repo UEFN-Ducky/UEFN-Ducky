@@ -393,7 +393,7 @@ async def call_epic_tool(tool_name: str, arguments: dict[str, Any] | None, fn: A
 
 def epic_tool_heavy(tool_name: str, arguments: dict[str, Any] | None = None) -> bool:
     """True for an Epic call the gateway's memory guard checks: for ``call_tool`` the inner
-    tool (``VerseToolset...Build``, an unfiltered ``FindActors``...) and its own arguments."""
+    tool (``VerseSourceEditorSubsystem.BuildAll``, an unfiltered ``FindActors``...) and its own arguments."""
     from backend.bridge import editor_gateway
 
     if tool_name != "call_tool":

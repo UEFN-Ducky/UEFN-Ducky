@@ -206,14 +206,14 @@ pub fn delete_package(editor: &dyn Editor, root: &Path, entry: &Path) -> String 
     if toolset_takes(entry) { island_package(editor, root) } else { String::new() }
 }
 
-/// `delete`: `VerseToolset.Delete`. True when the entry is gone from disk.
+/// `delete`: `VerseSourceEditorSubsystem.Delete`. True when the entry is gone from disk.
 pub fn delete(editor: &dyn Editor, package: &str, root: &Path, entry: &Path) -> bool {
     let args = json!({"path": verse_path(package, root, entry), "bRecursive": entry.is_dir()});
     let _ = editor.verse_tool("Delete", args, CHANGE_TIMEOUT_S);
     !entry.exists()
 }
 
-/// `move`: `VerseToolset.Move` when the toolset takes the entry. True when it landed at
+/// `move`: `VerseSourceEditorSubsystem.Move` when the toolset takes the entry. True when it landed at
 /// `dest`; false leaves both paths as they were, for the disk step.
 pub fn move_verse(editor: &dyn Editor, root: &Path, source: &Path, dest: &Path) -> Result<bool, String> {
     if source.is_file() && !is_verse(dest) {

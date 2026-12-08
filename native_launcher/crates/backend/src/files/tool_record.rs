@@ -12,7 +12,9 @@ use crate::store::pyjson::{dumps, truthy};
 
 // ducky_permission_prompt only answers an approval card; the approved call records itself.
 const SKIP: [&str; 2] = ["ducky_call_tool", "ducky_permission_prompt"];
-const EPIC_CREATE: [&str; 4] = ["PlaceDevice", "SpawnActor", "CreateEntity", "InstantiatePrefab"];
+/// UEFN 44 places actors and devices with LevelToolset.AddToSceneFromAsset / AddToSceneFromClass.
+const EPIC_CREATE: [&str; 6] = ["PlaceDevice", "SpawnActor", "CreateEntity", "InstantiatePrefab", "AddToSceneFromAsset", "AddToSceneFromClass"];
+const EPIC_SPAWNS: [&str; 4] = ["PlaceDevice", "SpawnActor", "AddToSceneFromAsset", "AddToSceneFromClass"];
 const READ_PREFIXES: [&str; 8] = ["Get", "List", "Describe", "Find", "Query", "Is", "Has", "Can"];
 // Plan mode allowlists these so agents can tick a plan; they still change Ducky.
 const PLAN_MUTATORS: [&str; 9] = [
@@ -127,8 +129,8 @@ fn epic(args: &Value, text: &str, run_id: &str) -> Option<(String, Value, Value)
     let blob = parse(text);
 
     if EPIC_CREATE.contains(&tool.as_str()) {
-        let path = first(&[(&blob, "actor_path"), (&blob, "path"), (&blob, "ActorPath"), (&blob, "entity_path"), (&inner, "label"), (&inner, "name")]);
-        let label = Some(first(&[(&blob, "label"), (&blob, "name"), (&inner, "label")])).filter(|l| !l.is_empty()).unwrap_or_else(|| path.clone());
+        let path = first(&[(&blob, "actor_path"), (&blob, "path"), (&blob, "ActorPath"), (&blob, "entity_path"), (&blob["returnValue"], "refPath"), (&inner, "label"), (&inner, "name")]);
+        let label = Some(first(&[(&blob, "label"), (&blob, "name"), (&inner, "label"), (&inner, "name")])).filter(|l| !l.is_empty()).unwrap_or_else(|| path.clone());
         let guid = first(&[(&blob, "guid"), (&blob, "Guid")]);
         let created: Vec<Value> = if path.is_empty() && label.is_empty() {
             Vec::new()
@@ -144,7 +146,7 @@ fn epic(args: &Value, text: &str, run_id: &str) -> Option<(String, Value, Value)
             "created": created, "targets": created, "kind": kind, "facet": "exists",
             "revertable": if created.is_empty() { "manual" } else { "auto" }, "program": "uefn", "summary": format!("placed {label}"),
         });
-        let command = if tool == "PlaceDevice" || tool == "SpawnActor" { "spawn_actor".to_string() } else { tool };
+        let command = if EPIC_SPAWNS.contains(&tool.as_str()) { "spawn_actor".to_string() } else { tool };
         return Some((command, inner, side));
     }
 
