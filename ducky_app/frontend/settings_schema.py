@@ -95,6 +95,15 @@ FIELD_META: dict[str, FieldMeta] = {
     ),
     "show_hidden_project_files": FieldMeta("Show hidden project files", "General", settable=True),
     "terminals_enabled": FieldMeta("Terminals enabled", "General", settable=False),
+    "auto_continue_plans": FieldMeta(
+        "Keep going until the plan is done", "Agent", settable=True,
+        description="A chat whose own plan still has startable steps continues by itself when its turn ends.",
+    ),
+    "auto_continue_budget": FieldMeta(
+        "Automatic turns without progress", "Agent", settable=True,
+        description="Automatic turns a plan may take with no step finished before Ducky pauses it and tells you. 0 = no limit.",
+        value_range=(0, 200),
+    ),
     "appearance_foundation": FieldMeta("Appearance foundation colors", "Appearance"),
     "appearance_overrides": FieldMeta("Appearance token overrides", "Appearance"),
     "appearance_status_overrides": FieldMeta("Appearance status colors", "Appearance"),

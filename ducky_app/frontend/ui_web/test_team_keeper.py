@@ -13,6 +13,17 @@ _REAL_ORPHANED = keeper._orphaned
 PLAN = {"chat_id": "coord", "status": "open", "progress": {"pending": 3, "in_progress": 1, "completed": 2}}
 
 
+def test_python_keeper_starts_only_when_named(monkeypatch):
+    """The Rust keeper runs by default; two keepers would wake each member twice."""
+    assert keeper.python_keeps("python") and keeper.python_keeps(" python ")
+    assert not keeper.python_keeps(None) and not keeper.python_keeps("rust") and not keeper.python_keeps("")
+    started = []
+    monkeypatch.setattr(keeper.threading, "Thread", lambda **kw: started.append(kw) or pytest.fail("no thread"))
+    monkeypatch.delenv("DUCKY_TEAM_KEEPER", raising=False)
+    keeper.start_team_keeper()
+    assert started == []
+
+
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     keeper.reset_for_tests()

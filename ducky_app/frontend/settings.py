@@ -243,6 +243,12 @@ class PanelSettings:
     terminals_enabled: bool = True
     """When false, hide terminal UI and block opening new terminal tabs."""
 
+    auto_continue_plans: bool = True
+    """When true, a chat whose own plan still has startable steps goes on by itself at turn end."""
+
+    auto_continue_budget: int = 12
+    """Automatic turns a plan may take with no step finished before it is paused (0 = no limit)."""
+
     appearance_foundation: dict[str, str] = field(default_factory=dict)
     """Foundation colors: accent, bg, surface, text, border."""
 
@@ -679,6 +685,8 @@ class PanelSettings:
             or not self.verse_diagnostics_cache_enabled
             or not self.verse_diagnostics_auto_check
             or not self.changeset_journal_enabled
+            or not self.auto_continue_plans
+            or self.auto_continue_budget != 12
             or self.write_lanes_mode != "enforce"
             or not self.editor_tracking_enabled
             or self.ai_ignore_patterns

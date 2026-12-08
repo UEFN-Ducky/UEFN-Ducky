@@ -273,10 +273,34 @@ pub async fn keep(api: &Api) {
         let seen = Seen { busy: &busy, movable: &movable, jobs: &jobs, members: &members, blocked: &blocked, orphaned: &orphaned, stopped: &stopped };
         LEADS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).tick(&plans, now, &seen, &keeper.lead_told, &mut keeper.person_told)
     };
-    carry_out(api, &world.log).await;
+    // The runaway guard: each automatic start spends from its plan's budget.
+    let budget = super::runaway::budget(api).await;
+    let plan_of = |chat: &str| plans.iter().find(|p| s(&p["chat_id"]) == chat || members.get(&s(&p["chat_id"])).is_some_and(|m| m.contains(chat)));
+    let mut parked = BTreeSet::new();
+    let mut log = Vec::new();
+    for row in std::mem::take(&mut world.log) {
+        if row[0] == "wake" {
+            if let Some(plan) = plan_of(&pystr(&row[1])) {
+                let key = s(&plan["chat_id"]);
+                if parked.contains(&key) || !super::runaway::allow(api, plan, budget).await {
+                    parked.insert(key);
+                    continue;
+                }
+            }
+        }
+        log.push(row);
+    }
+    carry_out(api, &log).await;
     for act in acts {
         match act {
             Act::Wake(lead, text) => {
+                if let Some(plan) = plan_of(&lead) {
+                    let key = s(&plan["chat_id"]);
+                    if parked.contains(&key) || !super::runaway::allow(api, plan, budget).await {
+                        parked.insert(key);
+                        continue;
+                    }
+                }
                 crate::agent::turn::agents::start_chat(&lead, &text, "");
             }
             Act::Tell(lead, status) => {

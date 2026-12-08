@@ -29,6 +29,7 @@ to the person, or their members are BLOCKED) wakes its lead once, then waits for
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -1153,8 +1154,16 @@ def _loop() -> None:
             pass
 
 
+def python_keeps(named: str | None) -> bool:
+    """Python's keeper only when ``DUCKY_TEAM_KEEPER=python``: the Rust backend's keeper
+    (``keep::start_ticker``) runs by default, and two would wake each member twice."""
+    return (named or "").strip() == "python"
+
+
 def start_team_keeper() -> None:
     global _thread
+    if not python_keeps(os.environ.get("DUCKY_TEAM_KEEPER")):
+        return
     with _lock:
         if _thread is not None and _thread.is_alive():
             return

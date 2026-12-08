@@ -424,6 +424,11 @@ Ducky keeps retrying it slowly (10 min, then up to hourly). Decide now: change o
     )
 }
 
+/// The "WAITING: …" line of a reply: it waits on a background run.
+pub fn waiting_reason(reply: &str) -> Option<String> {
+    WAITING_RE.captures(reply).map(|c| c[1].trim().to_string())
+}
+
 /// The "BLOCKED: …" line of a reply, at most 500 characters.
 pub fn blocked_reason(reply: &str) -> String {
     BLOCKED_RE.captures(reply).map(|c| c[1].trim().chars().take(500).collect()).unwrap_or_default()

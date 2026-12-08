@@ -174,7 +174,8 @@ def test_coding_agents_get_one_fixed_uefn_line(monkeypatch, folder, online):
 # no memory). It reached about 9,000 tokens with nobody deciding it should. Smaller always passes;
 # raise a number only when the new text is worth sending on every call.
 # +347 (Nov 22 2026): the "Never stop with asked work left" core rule (hard_rules.CORE_RULES).
-PROMPT_CEILING_CHARS = {"island": 34_272, "folder": 27_910}
+# +170 (Dec 8 2026): WAITING: for a background run, so agents stop ending turns on one.
+PROMPT_CEILING_CHARS = {"island": 34_442, "folder": 28_080}
 
 
 @pytest.mark.parametrize("kind", ["island", "folder"])

@@ -152,6 +152,26 @@
    "settable": false,
    "restart_required": false
   },
+  "auto_continue_plans": {
+   "type": "bool",
+   "default": true,
+   "label": "Keep going until the plan is done",
+   "tab": "Agent",
+   "settable": true,
+   "restart_required": false,
+   "description": "A chat whose own plan still has startable steps continues by itself when its turn ends."
+  },
+  "auto_continue_budget": {
+   "type": "int",
+   "default": 12,
+   "label": "Automatic turns without progress",
+   "tab": "Agent",
+   "settable": true,
+   "restart_required": false,
+   "min": 0,
+   "max": 200,
+   "description": "Automatic turns a plan may take with no step finished before Ducky pauses it and tells you. 0 = no limit."
+  },
   "appearance_foundation": {
    "type": "dict",
    "default": {},
