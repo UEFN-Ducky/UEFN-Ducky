@@ -125,6 +125,13 @@ fn register_run(data_dir: &std::path::Path, wid: &str, run_id: &str, cancel: &Ar
     active().entry(wid.into()).or_default().insert(run_id.into(), ActiveRun { cancel: cancel.clone(), api, terminals });
 }
 
+/// A run that pushes no `workflow_run` end event (a code-node Test) still ends in its live
+/// file: else the file says "started" for as long as Ducky runs and holds the update switch.
+fn end_quiet_run(data_dir: &std::path::Path, wid: &str, run_id: &str, state: &str) {
+    unregister(wid, run_id);
+    live_runs::record(data_dir, &mut json!({"type": "workflow_run", "id": wid, "run": run_id, "state": state}));
+}
+
 fn unregister(wid: &str, run_id: &str) {
     let mut runs = active();
     if let Some(of) = runs.get_mut(wid) {
@@ -1479,8 +1486,8 @@ pub fn run_code_draft(api: Arc<Api>, rt: Handle, workflow_id: &str, node_id: &st
         let _terminal_scope = TerminalScopeGuard::enter(&run);
         code::step_with(&mut run, &node, &ctx, &inputs, &code::Draft { code: draft.code, settings: draft.settings, dry_run: draft.dry_run })
     };
-    unregister(&wid, &run_id);
     let ok = step.get("ok") == Some(&Value::Bool(true));
+    end_quiet_run(run.api.repos.data_dir(), &wid, &run_id, if run.cancel.load(Ordering::SeqCst) { "stopped" } else if ok { "done" } else { "error" });
     let error = if ok {
         Value::Null
     } else {
@@ -1636,6 +1643,17 @@ mod tests {
         assert!(flag.load(Ordering::SeqCst));
         unregister("wf-stop-test", "r1");
         assert!(!stop_here("wf-stop-test", ""));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_quiet_run_ends_in_its_live_file() {
+        let dir = std::env::temp_dir().join(format!("wf-quiet-{}", uuid4()));
+        register_run(&dir, "wf-quiet", "r1", &Arc::new(AtomicBool::new(false)), None, None);
+        assert!(live_runs::running(&dir, "wf-quiet"), "our own process: the file counts as running");
+        end_quiet_run(&dir, "wf-quiet", "r1", "done");
+        assert!(!live_runs::running(&dir, "wf-quiet"), "a Test must not hold the update switch");
+        assert!(!stop_here("wf-quiet", ""));
         let _ = std::fs::remove_dir_all(dir);
     }
 
