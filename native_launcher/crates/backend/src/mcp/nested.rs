@@ -10,11 +10,14 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
 use serde_json::{json, Value};
 
 use super::limits;
+
+const MAX_MCP_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 pub const EPIC_MCP_SERVER_ID: &str = "unreal-mcp";
 pub const EPIC_MCP_DEFAULT_URL: &str = "http://127.0.0.1:8000/mcp";
@@ -45,6 +48,76 @@ pub fn content_text(content: &Value) -> String {
             .join("\n"),
         other => other.to_string(),
     }
+}
+
+fn image_ext_for_mime(mime: &str) -> &'static str {
+    match mime.split(';').next().unwrap_or_default().trim().to_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => ".jpg",
+        "image/webp" => ".webp",
+        "image/gif" => ".gif",
+        _ => ".png",
+    }
+}
+
+fn safe_prefix(prefix: &str) -> String {
+    let cleaned: String = prefix.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(40).collect();
+    if cleaned.is_empty() { "mcp_image".into() } else { cleaned }
+}
+
+/// `mcp_content.save_mcp_images`: save MCP `type == "image"` blocks into `tool_captures/` so
+/// agents can inspect them with `view_image(path)` (e.g. Epic Canvas `GetCardImages`).
+pub async fn save_mcp_images(content: &Value, prefix: &str) -> Vec<(String, String)> {
+    save_mcp_images_to(content, prefix, &crate::files::media::tool_captures_dir()).await
+}
+
+async fn save_mcp_images_to(content: &Value, prefix: &str, dir: &std::path::Path) -> Vec<(String, String)> {
+    let Some(blocks) = content.as_array() else { return Vec::new() };
+    let mut created_dir = false;
+    let safe = safe_prefix(prefix);
+    let mut saved = Vec::new();
+    for block in blocks {
+        if block["type"] != "image" {
+            continue;
+        }
+        let Some(b64) = block["data"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        let clean: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&clean) else { continue };
+        if raw.is_empty() || raw.len() > MAX_MCP_IMAGE_BYTES {
+            continue;
+        }
+        if !created_dir {
+            if tokio::fs::create_dir_all(dir).await.is_err() {
+                return saved;
+            }
+            created_dir = true;
+        }
+        let ext = image_ext_for_mime(block["mimeType"].as_str().unwrap_or("image/png"));
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
+        let uid: String = crate::api::uuid4().chars().take(8).collect();
+        let path = dir.join(format!("{safe}_{ts}_{uid}{ext}"));
+        if tokio::fs::write(&path, &raw).await.is_err() {
+            continue;
+        }
+        let uri = block.get("_meta").or_else(|| block.get("meta")).and_then(|m| m["uri"].as_str()).map(str::trim).unwrap_or_default().to_string();
+        saved.push((path.to_string_lossy().replace('\\', "/"), uri));
+    }
+    saved
+}
+
+/// `mcp_content.format_saved_mcp_images`: compact footer listing saved image paths for `view_image`.
+pub fn format_saved_mcp_images(saved: &[(String, String)]) -> String {
+    if saved.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec!["[Saved MCP images — open with view_image(path):]".to_string()];
+    for (path, uri) in saved {
+        if uri.is_empty() {
+            lines.push(format!("- {path}"));
+        } else {
+            lines.push(format!("- {path} (uri: {uri})"));
+        }
+    }
+    lines.join("\n")
 }
 
 /// Python's `json.dumps` (", " and ": " separators, ASCII only) for a flat object.
@@ -208,7 +281,12 @@ impl NestedPool {
                 // The editor's work goes on; the agent hears why it was not waited for.
                 let limit = limit.unwrap_or(EPIC_CALL_LIMIT_S);
                 let op = format!("unreal__{tool}");
-                Err(py_dumps(&[("ok", json!(false)), ("reason", json!("no_answer")), ("message", json!(limits::no_answer_message(&op, limit)))]))
+                let message = if crate::bridge::gateway::is_canvas_billed_run(tool, &arguments) {
+                    limits::canvas_billed_no_answer_message(&op, limit)
+                } else {
+                    limits::no_answer_message(&op, limit)
+                };
+                Err(py_dumps(&[("ok", json!(false)), ("reason", json!("no_answer")), ("message", json!(message))]))
             }
             Err(Failure::Late) => Err(format!(
                 "Nested MCP '{server}' tool '{tool}' timed out after {:.0}s — server reachable but unresponsive. If the app this \
@@ -232,7 +310,13 @@ impl NestedPool {
                     let trimmed: String = text.trim().chars().take(4000).collect();
                     return Err(format!("{server} {tool} failed: {trimmed}"));
                 }
-                Ok(text)
+                let saved_images = save_mcp_images(&result["content"], &format!("{server}_{tool}")).await;
+                if saved_images.is_empty() {
+                    Ok(text)
+                } else {
+                    let footer = format_saved_mcp_images(&saved_images);
+                    Ok(if text.is_empty() { footer } else { format!("{text}\n\n{footer}") })
+                }
             }
         }
     }
@@ -261,5 +345,24 @@ mod tests {
         assert!(!epic_not_found("log: Toolset 'X.Y' not found"));
         assert!(epic_not_found("Function \"PlaceDevice\" is no longer available."));
         assert_eq!(py_dumps(&[("ok", json!(false)), ("m", json!("é"))]), "{\"ok\": false, \"m\": \"\\u00e9\"}");
+        let footer = format_saved_mcp_images(&[("C:/cap/a.png".into(), "canvas://1".into()), ("C:/cap/b.jpg".into(), String::new())]);
+        assert_eq!(footer, "[Saved MCP images — open with view_image(path):]\n- C:/cap/a.png (uri: canvas://1)\n- C:/cap/b.jpg");
+    }
+
+    #[tokio::test]
+    async fn saves_mcp_image_blocks_with_uri() {
+        let dir = std::env::temp_dir().join(format!("ducky-mcp-img-{}", crate::api::uuid4()));
+        let content = json!([
+            {"type": "text", "text": "ok"},
+            {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png", "_meta": {"uri": "canvas://1"}},
+            {"type": "image", "data": "!!!not-base64!!!", "mimeType": "image/png"},
+        ]);
+        let saved = save_mcp_images_to(&content, "unreal_call_tool", &dir).await;
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].0.ends_with(".png"));
+        assert_eq!(saved[0].1, "canvas://1");
+        let bytes = tokio::fs::read(&saved[0].0).await.unwrap();
+        assert_eq!(bytes, b"\x89PNG\r\n\x1a\n");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

@@ -817,10 +817,22 @@ class PluginClientPool:
             with _watchdog() as pressed:
                 raw = await _invoke(session)
         except _EpicDeadline as late:
-            from backend.bridge.call_limits import EPIC_CALL_LIMIT_S, stall_reason_bounded
+            from backend.bridge.call_limits import (
+                EPIC_CALL_LIMIT_S,
+                canvas_billed_no_answer_message,
+                stall_reason_bounded,
+            )
+            from backend.mcp_plugins.epic import is_canvas_billed_run
             from frontend import uefn_events
 
             why = await asyncio.to_thread(stall_reason_bounded, namespaced_name, late.limit)
+            if is_canvas_billed_run(original_name, args):
+                if why.get("reason") == "popup":
+                    why["message"] = (
+                        f"{why.get('message', '')} Do NOT rerun the Card — Canvas generation may already be billed."
+                    ).strip()
+                else:
+                    why["message"] = canvas_billed_no_answer_message(namespaced_name, late.limit)
             uefn_events.deadline(why, late.limit > EPIC_CALL_LIMIT_S, late.steps)
             if late.steps > 1:
                 why["steps_finished"] = f"{late.done} of {late.steps}"
@@ -867,6 +879,12 @@ class PluginClientPool:
             # property that does not exist answers isError=true ("... could not be set"); this
             # method returned that text as a success 98 times in 30 days.
             raise RuntimeError(f"{plugin_id} {original_name} failed: {text.strip()[:4000]}")
+        from backend.agent.mcp_content import format_saved_mcp_images, save_mcp_images
+
+        saved_images = save_mcp_images(raw.content if hasattr(raw, "content") else raw, prefix=f"{plugin_id}_{original_name}")
+        if saved_images:
+            footer = format_saved_mcp_images(saved_images)
+            text = f"{text}\n\n{footer}" if text else footer
         if epic_call:
             from frontend import uefn_events
 

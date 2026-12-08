@@ -6,6 +6,8 @@ import json
 
 from backend.mcp_plugins.epic_array_set import expand_epic_call
 from backend.mcp_plugins.epic_renames import (
+    CANVAS,
+    CANVAS_CARDS,
     CREATIVE_DEVICES,
     VERSE_SOURCE,
     removed_tool_hint,
@@ -81,3 +83,35 @@ def test_a_verse_build_in_its_own_toolset_is_heavy() -> None:
 
     assert epic_tool_heavy("call_tool", {"toolset_name": "SolarisEditor.VerseSourceEditorSubsystem", "tool_name": "BuildAll"})
     assert not epic_tool_heavy("call_tool", {"toolset_name": "SolarisEditor.VerseSourceEditorSubsystem", "tool_name": "ReadFile"})
+
+
+def test_canvas_snake_case_aliases_rewrite_to_44_toolsets() -> None:
+    cards = rename_epic_call({"tool_name": "canvas_card_toolset.ListCards", "arguments": '{"canvasPath": ""}'})
+    assert cards == {"toolset_name": CANVAS_CARDS, "tool_name": "ListCards", "arguments": {"canvasPath": ""}}
+    canvas = rename_epic_call({"toolset_name": "canvas_toolset", "tool_name": "CreateCanvas", "arguments": {"name": "A", "path": "/P"}})
+    assert canvas == {"toolset_name": CANVAS, "tool_name": "CreateCanvas", "arguments": {"name": "A", "path": "/P"}}
+
+
+def test_canvas_runs_are_heavy_and_billed_and_export_graph_is_read_only() -> None:
+    from backend.bridge.call_limits import canvas_billed_no_answer_message
+    from backend.mcp_plugins.epic import epic_tool_heavy, epic_tool_mutating, is_canvas_billed_run
+
+    assert epic_tool_heavy("call_tool", {"toolset_name": CANVAS_CARDS, "tool_name": "RunCard"})
+    assert epic_tool_heavy("call_tool", {"tool_name": "canvas_card_toolset.RefineCard"})
+    assert epic_tool_heavy("call_tool", {"toolset_name": CANVAS_CARDS, "tool_name": "SaveCardToContent"})
+    assert epic_tool_heavy("call_tool", {"toolset_name": CANVAS, "tool_name": "Run"})
+    assert not epic_tool_heavy("call_tool", {"toolset_name": "OtherToolset", "tool_name": "Run"})
+    assert not epic_tool_heavy("call_tool", {"toolset_name": CANVAS_CARDS, "tool_name": "ListCards"})
+
+    assert is_canvas_billed_run("call_tool", {"toolset_name": CANVAS_CARDS, "tool_name": "RunCard"})
+    assert is_canvas_billed_run("call_tool", {"tool_name": "CanvasToolset.CanvasCardToolset.RefineCard"})
+    assert is_canvas_billed_run("call_tool", {"toolset_name": CANVAS, "tool_name": "Run"})
+    assert not is_canvas_billed_run("call_tool", {"toolset_name": CANVAS_CARDS, "tool_name": "SaveCardToContent"})
+    assert not is_canvas_billed_run("call_tool", {"toolset_name": "OtherToolset", "tool_name": "Run"})
+
+    assert not epic_tool_mutating("call_tool", {"toolset_name": CANVAS, "tool_name": "ExportGraph"})
+    assert not epic_tool_mutating("call_tool", {"tool_name": "CanvasToolset.CanvasToolset.ExportGraph"})
+    assert epic_tool_mutating("call_tool", {"toolset_name": CANVAS_CARDS, "tool_name": "RunCard"})
+
+    msg = canvas_billed_no_answer_message("unreal__call_tool", 300.0)
+    assert "Do NOT rerun" in msg and "ListCards" in msg and "GetItemResult" in msg

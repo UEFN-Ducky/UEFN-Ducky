@@ -137,7 +137,8 @@ def _record_generic(name: str, args: dict[str, Any], text: str, *, ok: bool) -> 
 
 
 def _is_epic_read(tool: str) -> bool:
-    return any(tool.startswith(prefix) for prefix in _READ_PREFIXES)
+    leaf = tool.rsplit(".", 1)[-1]
+    return leaf == "ExportGraph" or any(tool.startswith(prefix) for prefix in _READ_PREFIXES)
 
 
 def _opaque_slot(run_id: str, leaf: str, *, kind: str = "epic", program: str = "uefn") -> str:
@@ -225,6 +226,8 @@ def _epic_target_ident(inner: dict[str, Any], text: str) -> str:
             "entity_path",
             "device",
             "asset_path",
+            "destPath",
+            "canvasPath",
             "path",
             "ActorPath",
             "label",
@@ -238,6 +241,9 @@ def _epic_target_ident(inner: dict[str, Any], text: str) -> str:
 
 def _epic_kind_facet(tool: str) -> tuple[str, str]:
     low = tool.lower()
+    if "canvas" in low or "card" in low:
+        facet = "asset" if low in ("createcanvas", "savecardtocontent", "promoteresult") else "props"
+        return "canvas", facet
     if "material" in low:
         return "material", "props"
     if "niagara" in low or "particle" in low:

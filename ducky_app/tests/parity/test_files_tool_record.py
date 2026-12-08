@@ -43,6 +43,11 @@ _CASES = [
     ("unreal__call_tool", {"tool_name": "SetDeviceProperty", "arguments": {}}, '{"device": "D1"}'),
     ("unreal__call_tool", {"tool_name": "SetTransform", "toolset_name": "Level", "arguments": {}}, ""),
     ("unreal__call_tool", {"tool_name": "AddNiagara"}, ""),
+    # UEFN 44 Canvas: ExportGraph is a read; Canvas mutations track canvasPath / destPath under kind=canvas.
+    ("unreal__call_tool", {"toolset_name": "CanvasToolset.CanvasToolset", "tool_name": "ExportGraph", "arguments": {"canvasPath": "/Game/C.C"}}, "{}"),
+    ("unreal__call_tool", {"toolset_name": "CanvasToolset.CanvasToolset", "tool_name": "CreateCanvas", "arguments": {"path": "/Game/Canvas", "name": "Hero"}}, '"/Game/Canvas/Hero.Hero"'),
+    ("unreal__call_tool", {"toolset_name": "CanvasToolset.CanvasCardToolset", "tool_name": "SaveCardToContent", "arguments": {"canvasPath": "/Game/Canvas/Hero.Hero", "cardGuid": "G1", "destPath": "/Game/Props/Chair"}}, "[]"),
+    ("unreal__call_tool", {"toolset_name": "CanvasToolset.CanvasCardToolset", "tool_name": "RunCard", "arguments": {"canvasPath": "/Game/Canvas/Hero.Hero", "cardGuid": "G1"}}, '{"status":"ok"}'),
 ]
 
 

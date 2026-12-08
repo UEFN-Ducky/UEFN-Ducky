@@ -67,6 +67,15 @@ pub fn no_answer_message(op: &str, limit: f64) -> String {
     )
 }
 
+/// `call_limits.canvas_billed_no_answer_message`: never suggests retrying a billed Canvas run.
+pub fn canvas_billed_no_answer_message(op: &str, limit: f64) -> String {
+    format!(
+        "{op} did not answer in {limit:.0} s: Canvas generation continues in UEFN and may already be billed. \
+         Call uefn_popups first (a sign-in or terms dialog may be waiting). Do NOT rerun the Card while it is \
+         still running — check CanvasToolset.CanvasCardToolset.ListCards or CanvasToolset.CanvasToolset.GetItemResult instead."
+    )
+}
+
 /// What the agent hears when a call is stopped at its limit (`call_limits.timed_out_message`).
 /// An editor call's reason (popup, busy editor) needs the listener bridge; until a caller
 /// passes one, it hears `no_answer`, which `stall_reason_bounded` also falls back to.
@@ -100,5 +109,7 @@ mod tests {
         assert_eq!(call_limit("ducky_ask_user", "ducky_ask_user", false), None);
         assert!(timed_out_message("workspace_find", 30.0).starts_with("workspace_find did not answer within 30 s"));
         assert!(timed_out_message("unreal__call_tool", 450.0).contains("Call uefn_popups first"));
+        let billed = canvas_billed_no_answer_message("unreal__call_tool", 300.0);
+        assert!(billed.contains("Do NOT rerun") && billed.contains("ListCards") && billed.contains("GetItemResult"));
     }
 }

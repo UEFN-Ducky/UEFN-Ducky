@@ -121,7 +121,8 @@ fn first(keys: &[(&Value, &str)]) -> String {
 
 fn epic(args: &Value, text: &str, run_id: &str) -> Option<(String, Value, Value)> {
     let tool = s(args, "tool_name");
-    if tool.is_empty() || READ_PREFIXES.iter().any(|p| tool.starts_with(p)) {
+    let leaf = tool.rsplit('.').next().unwrap_or(&tool);
+    if tool.is_empty() || leaf == "ExportGraph" || READ_PREFIXES.iter().any(|p| tool.starts_with(p)) {
         return None;
     }
     let inner = if args["arguments"].is_object() { args["arguments"].clone() } else { json!({}) };
@@ -164,7 +165,7 @@ fn epic(args: &Value, text: &str, run_id: &str) -> Option<(String, Value, Value)
         return Some((tool, inner, side));
     }
 
-    let keys = ["actor_path", "entity_path", "device", "asset_path", "path", "ActorPath", "label", "name"];
+    let keys = ["actor_path", "entity_path", "device", "asset_path", "destPath", "canvasPath", "path", "ActorPath", "label", "name"];
     let ident = [&blob, &inner].iter().flat_map(|src| keys.iter().map(move |k| src.get(*k).and_then(Value::as_str).map(str::trim).unwrap_or_default())).find(|v| !v.is_empty()).unwrap_or_default().to_string();
     let (kind, facet) = epic_kind_facet(&tool);
     let slot = if ident.is_empty() {
@@ -183,7 +184,10 @@ fn epic(args: &Value, text: &str, run_id: &str) -> Option<(String, Value, Value)
 fn epic_kind_facet(tool: &str) -> (&'static str, &'static str) {
     let low = tool.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
-    if has(&["material"]) {
+    if has(&["canvas", "card"]) {
+        let facet = if matches!(low.as_str(), "createcanvas" | "savecardtocontent" | "promoteresult") { "asset" } else { "props" };
+        ("canvas", facet)
+    } else if has(&["material"]) {
         ("material", "props")
     } else if has(&["niagara", "particle"]) {
         ("niagara", "props")
@@ -217,6 +221,11 @@ mod tests {
         assert!(plan("ducky_call_tool", &json!({}), "", "r", "ducky").is_none());
         assert!(plan("workspace_write_file", &json!({}), "", "r", "ducky").is_none());
         assert!(plan("unreal__call_tool", &json!({"tool_name": "GetActors"}), "", "r", "uefn").is_none());
+        assert!(plan("unreal__call_tool", &json!({"toolset_name": "CanvasToolset.CanvasToolset", "tool_name": "ExportGraph"}), "", "r", "uefn").is_none());
+        let (_, _, canvas_side) = plan("unreal__call_tool", &json!({"toolset_name": "CanvasToolset.CanvasCardToolset", "tool_name": "SaveCardToContent", "arguments": {"destPath": "/Game/Chair"}}), "", "r1", "uefn").unwrap();
+        assert_eq!(canvas_side["kind"], "canvas");
+        assert_eq!(canvas_side["facet"], "asset");
+        assert_eq!(canvas_side["slot"], "uefn://canvas/Game/Chair/asset");
         let (_, _, side) = plan("meshy_rig", &json!({"a": 1}), "done", "r1", "meshy").unwrap();
         assert_eq!(side["slot"], "meshy://tool/meshy_rig/r1-1");
         assert_eq!(side["summary"], "meshy_rig {\"a\": 1}");

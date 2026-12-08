@@ -167,6 +167,16 @@ def _no_answer(op: str, limit: float) -> dict[str, Any]:
                        "a second miss use the Ducky fallback tool."}
 
 
+def canvas_billed_no_answer_message(op: str, limit: float) -> str:
+    """Deadline message for a billed Canvas run (RunCard / RefineCard / Canvas Run): never
+    suggests retrying, because UEFN keeps running the job and a second run bills again."""
+    return (
+        f"{op} did not answer in {limit:.0f} s: Canvas generation continues in UEFN and may already be billed. "
+        "Call uefn_popups first (a sign-in or terms dialog may be waiting). Do NOT rerun the Card while it is "
+        "still running — check CanvasToolset.CanvasCardToolset.ListCards or CanvasToolset.CanvasToolset.GetItemResult instead."
+    )
+
+
 # How long the deadline answer may spend finding out why (window list, listener health, ping).
 STALL_LOOK_S = 10.0
 

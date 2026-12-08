@@ -361,6 +361,9 @@ def probe_epic_mcp(*, ttl_sec: float = _PROBE_CACHE_SEC, project_root: str | Non
 # Epic tools that only look: discovery tools, and inner tools named like reads.
 _EPIC_READ_TOOLS = frozenset({"list_toolsets", "describe_toolset", "describe_toolsets", "describe_tools"})  # 44.00: plural + describe_tools
 _EPIC_READ_PREFIXES = ("list", "get", "describe", "find", "search", "query", "is", "has", "does")
+_EPIC_READ_INNER = frozenset({"ExportGraph"})
+_CANVAS_HEAVY_TOOLS = frozenset({"runcard", "refinecard", "run", "savecardtocontent"})
+_CANVAS_BILLED_TOOLS = frozenset({"runcard", "refinecard", "run"})
 
 
 def epic_tool_mutating(tool_name: str, arguments: dict[str, Any] | None = None) -> bool:
@@ -374,6 +377,8 @@ def epic_tool_mutating(tool_name: str, arguments: dict[str, Any] | None = None) 
     leaf = re.split(r"[.:/]", name)[-1].strip()
     if not leaf:
         return True
+    if leaf in _EPIC_READ_INNER:
+        return False
     word = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", leaf).lower().split("_", 1)[0]
     return word not in _EPIC_READ_PREFIXES
 
@@ -391,13 +396,8 @@ async def call_epic_tool(tool_name: str, arguments: dict[str, Any] | None, fn: A
     )
 
 
-def epic_tool_heavy(tool_name: str, arguments: dict[str, Any] | None = None) -> bool:
-    """True for an Epic call the gateway's memory guard checks: for ``call_tool`` the inner
-    tool (``VerseSourceEditorSubsystem.BuildAll``, an unfiltered ``FindActors``...) and its own arguments."""
-    from backend.bridge import editor_gateway
-
-    if tool_name != "call_tool":
-        return editor_gateway.is_heavy_op(tool_name, arguments)
+def _split_epic_call(arguments: dict[str, Any] | None) -> tuple[str, str, dict[str, Any]]:
+    """(toolset, leaf_tool, inner_arguments) for an Epic ``call_tool`` payload."""
     args = arguments or {}
     inner = args.get("arguments")
     if isinstance(inner, str):
@@ -407,10 +407,42 @@ def epic_tool_heavy(tool_name: str, arguments: dict[str, Any] | None = None) -> 
             inner = json.loads(inner)
         except ValueError:
             inner = {}
-    tool = str(args.get("tool_name") or "")
+    toolset = str(args.get("toolset_name") or "").strip()
+    tool = str(args.get("tool_name") or "").strip()
+    if not toolset and "." in tool:
+        toolset, tool = tool.rsplit(".", 1)
+    elif toolset and tool.startswith(toolset + "."):
+        tool = tool[len(toolset) + 1:]
+    return toolset, tool, inner if isinstance(inner, dict) else {}
+
+
+def is_canvas_billed_run(tool_name: str, arguments: dict[str, Any] | None = None) -> bool:
+    """True for a Canvas generation call (RunCard, RefineCard, Canvas Run) that bills per run
+    and keeps running in UEFN even if the client stops waiting."""
+    if tool_name != "call_tool":
+        return False
+    toolset, tool, _inner = _split_epic_call(arguments)
+    low = tool.lower()
+    if low in ("runcard", "refinecard"):
+        return True
+    return low == "run" and "canvas" in toolset.lower()
+
+
+def epic_tool_heavy(tool_name: str, arguments: dict[str, Any] | None = None) -> bool:
+    """True for an Epic call the gateway's memory guard checks: for ``call_tool`` the inner
+    tool (``VerseSourceEditorSubsystem.BuildAll``, Canvas runs, an unfiltered ``FindActors``...) and its own arguments."""
+    from backend.bridge import editor_gateway
+
+    if tool_name != "call_tool":
+        return editor_gateway.is_heavy_op(tool_name, arguments)
+    toolset, tool, inner = _split_epic_call(arguments)
+    toolset_low = toolset.lower()
+    tool_low = tool.lower()
     # 44.00: Verse's BuildAll sits in SolarisEditor.VerseSourceEditorSubsystem, named apart from the tool.
-    verse_build = "verse" in str(args.get("toolset_name") or "").lower() and "build" in tool.lower()
-    return verse_build or editor_gateway.is_heavy_op(tool, inner if isinstance(inner, dict) else {})
+    verse_build = "verse" in toolset_low and "build" in tool_low
+    # 44.00: Canvas generation (~2 min for meshes) and mesh export need the 300 s heavy budget.
+    canvas_heavy = tool_low in _CANVAS_HEAVY_TOOLS and (tool_low != "run" or "canvas" in toolset_low)
+    return verse_build or canvas_heavy or editor_gateway.is_heavy_op(tool, inner)
 
 
 def invalidate_epic_mcp_probe() -> None:

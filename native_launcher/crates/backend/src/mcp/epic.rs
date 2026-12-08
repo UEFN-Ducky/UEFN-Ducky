@@ -55,6 +55,7 @@ pub const EPIC_PRUNED_DUCKY_TOOLS: [&str; 23] = [
 /// 43.x `describe_toolset`; 44.00 `describe_toolsets` and `describe_tools`.
 const EPIC_READ_TOOLS: [&str; 4] = ["list_toolsets", "describe_toolset", "describe_toolsets", "describe_tools"];
 const EPIC_READ_PREFIXES: [&str; 9] = ["list", "get", "describe", "find", "search", "query", "is", "has", "does"];
+const EPIC_READ_INNER: [&str; 1] = ["ExportGraph"];
 
 /// A URL's parts as `urlparse` splits them: (scheme, netloc, the rest).
 fn split_url(url: &str) -> (&str, &str, &str) {
@@ -242,6 +243,9 @@ pub fn epic_tool_mutating(tool: &str, arguments: &Value) -> bool {
     if leaf.is_empty() {
         return true;
     }
+    if EPIC_READ_INNER.contains(&leaf) {
+        return false;
+    }
     // The first word: up to the first `_` or lower-to-upper step.
     let chars: Vec<char> = leaf.chars().collect();
     let end = (1..chars.len()).find(|&i| chars[i] == '_' || (chars[i].is_ascii_uppercase() && (chars[i - 1].is_ascii_lowercase() || chars[i - 1].is_ascii_digit()))).unwrap_or(chars.len());
@@ -361,6 +365,8 @@ mod tests {
         assert_eq!(with_port("http://u:p@LocalHost:8000/mcp?a=1", 8001), "http://localhost:8001/mcp?a=1");
         assert_eq!(uefn_url("http://127.0.0.1:8001/mcp"), "http://127.0.0.1:8000/mcp");
         assert!(!epic_tool_mutating("call_tool", &json!({"tool_name": "EditorToolset.LevelToolset.GetActors"})));
+        assert!(!epic_tool_mutating("call_tool", &json!({"toolset_name": "CanvasToolset.CanvasToolset", "tool_name": "ExportGraph"})));
+        assert!(epic_tool_mutating("call_tool", &json!({"toolset_name": "CanvasToolset.CanvasCardToolset", "tool_name": "RunCard"})));
         assert!(epic_tool_mutating("call_tool", &json!({"tool_name": "AddToSceneFromClass"})));
         assert!(!epic_tool_mutating("isReady", &json!({})));
         assert_eq!(editor_of_process("UnrealEditorFortnite-Win64-Shipping.exe"), EDITOR_UEFN);

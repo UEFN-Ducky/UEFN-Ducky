@@ -25,6 +25,14 @@ LEVEL = "EditorToolset.LevelToolset"
 OBJECT = "EditorToolset.ObjectToolset"
 SCENE_GRAPH = "EntityEditor.SceneGraphEditorSubsystem"
 PYTHON_SCRIPTING = "editor_toolset.toolsets.python_scripting.PythonScriptingTools"
+CANVAS = "CanvasToolset.CanvasToolset"
+CANVAS_CARDS = "CanvasToolset.CanvasCardToolset"
+
+# Epic's own CanvasCardWorkflowSkill names these in snake_case; 44.00 MCP registers PascalCase.
+_CANVAS_ALIASES = {
+    "canvas_toolset": CANVAS,
+    "canvas_card_toolset": CANVAS_CARDS,
+}
 
 _OLD_VERSE = frozenset({"VerseToolset.VerseToolset", "ValkyrieToolset.VerseToolset"})
 _OLD_DEVICES = frozenset({"ValkyrieFortniteToolset.DeviceToolset", "ValkyrieToolset.DeviceToolset"})
@@ -138,6 +146,8 @@ def rename_epic_call(args: Any) -> Any:
         toolset = CREATIVE_DEVICES
     elif toolset in _OLD_SCENE and tool in _SCENE_TOOLS:
         toolset, tool = SCENE_GRAPH, _SCENE_TOOLS[tool]
+    elif toolset in _CANVAS_ALIASES:
+        toolset = _CANVAS_ALIASES[toolset]
     out = dict(args)
     if toolset:
         out["toolset_name"] = toolset

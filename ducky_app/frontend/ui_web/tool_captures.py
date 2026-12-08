@@ -126,11 +126,15 @@ def copy_png_to_ducky_captures(raw: bytes, *, prefix: str = "capture", filename:
         return ""
 
 
-def save_tool_capture_png(raw: bytes, *, prefix: str = "capture") -> dict[str, object]:
-    """Persist PNG bytes under AppData; return short metadata (no base64)."""
+_CAPTURE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+
+
+def save_tool_capture_bytes(raw: bytes, *, ext: str = ".png", prefix: str = "capture") -> dict[str, object]:
+    """Persist image bytes under AppData tool_captures; return short metadata (no base64)."""
+    clean_ext = ext.lower() if ext.lower() in _CAPTURE_EXTS else ".png"
     directory = tool_captures_dir(for_write=True)
     safe_prefix = _safe_capture_prefix(prefix)
-    name = f"{safe_prefix}_{int(time.time())}_{uuid.uuid4().hex[:8]}.png"
+    name = f"{safe_prefix}_{int(time.time())}_{uuid.uuid4().hex[:8]}{clean_ext}"
     path = directory / name
     path.write_bytes(raw)
     _record_capture(name, safe_prefix, len(raw))
@@ -140,8 +144,13 @@ def save_tool_capture_png(raw: bytes, *, prefix: str = "capture") -> dict[str, o
         "filename": name,
         "media_url": build_tool_capture_url(name),
         "bytes": len(raw),
-        "format": "png",
+        "format": clean_ext.lstrip("."),
     }
+
+
+def save_tool_capture_png(raw: bytes, *, prefix: str = "capture") -> dict[str, object]:
+    """Persist PNG bytes under AppData; return short metadata (no base64)."""
+    return save_tool_capture_bytes(raw, ext=".png", prefix=prefix)
 
 
 def save_capture_for_agents(raw: bytes, *, prefix: str = "capture", conv_id: str = "") -> dict[str, object]:

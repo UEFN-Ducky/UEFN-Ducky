@@ -20,6 +20,17 @@ const LEVEL: &str = "EditorToolset.LevelToolset";
 const OBJECT: &str = "EditorToolset.ObjectToolset";
 const SCENE_GRAPH: &str = "EntityEditor.SceneGraphEditorSubsystem";
 const PYTHON_SCRIPTING: &str = "editor_toolset.toolsets.python_scripting.PythonScriptingTools";
+pub const CANVAS: &str = "CanvasToolset.CanvasToolset";
+pub const CANVAS_CARDS: &str = "CanvasToolset.CanvasCardToolset";
+
+/// Epic's own CanvasCardWorkflowSkill names these in snake_case; 44.00 MCP registers PascalCase.
+fn canvas_alias(toolset: &str) -> Option<&'static str> {
+    match toolset {
+        "canvas_toolset" => Some(CANVAS),
+        "canvas_card_toolset" => Some(CANVAS_CARDS),
+        _ => None,
+    }
+}
 
 const OLD_VERSE: [&str; 2] = ["VerseToolset.VerseToolset", "ValkyrieToolset.VerseToolset"];
 const OLD_DEVICES: [&str; 2] = ["ValkyrieFortniteToolset.DeviceToolset", "ValkyrieToolset.DeviceToolset"];
@@ -143,6 +154,8 @@ pub fn rename_epic_call(args: &Value) -> Value {
         let renamed = renamed.to_string();
         toolset = SCENE_GRAPH.to_string();
         tool = renamed;
+    } else if let Some(canonical) = canvas_alias(&toolset) {
+        toolset = canonical.to_string();
     }
     let mut out = object.clone();
     if !toolset.is_empty() {
@@ -223,5 +236,9 @@ mod tests {
         assert_eq!(rename_epic_call(&placed), placed);
         assert!(removed_tool_hint(&placed).contains("AddToSceneFromAsset"));
         assert_eq!(removed_tool_hint(&json!({"toolset_name": "EditorToolset.LevelToolset", "tool_name": "AddToSceneFromAsset"})), "");
+        let cards = rename_epic_call(&json!({"tool_name": "canvas_card_toolset.ListCards", "arguments": "{\"canvasPath\": \"\"}"}));
+        assert_eq!(cards, json!({"toolset_name": CANVAS_CARDS, "tool_name": "ListCards", "arguments": {"canvasPath": ""}}));
+        let canvas = rename_epic_call(&json!({"toolset_name": "canvas_toolset", "tool_name": "CreateCanvas", "arguments": {"name": "A", "path": "/P"}}));
+        assert_eq!(canvas["toolset_name"], CANVAS);
     }
 }
