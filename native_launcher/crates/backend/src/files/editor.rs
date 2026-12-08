@@ -22,7 +22,8 @@ use super::paths::{normcase, real_path, rel_from_root};
 use crate::api::project_paths::has_uefnproject;
 use crate::bridge::listener::BridgeError;
 
-pub const VERSE_TOOLSET: &str = "VerseToolset.VerseToolset";
+/// 44.00 name (43.x: `VerseToolset.VerseToolset`, which 44.00 answers "not found").
+pub const VERSE_TOOLSET: &str = "SolarisEditor.VerseSourceEditorSubsystem";
 pub const LIST_TIMEOUT_S: f64 = 10.0;
 pub const CHANGE_TIMEOUT_S: f64 = 60.0;
 
@@ -221,7 +222,7 @@ pub fn move_verse(editor: &dyn Editor, root: &Path, source: &Path, dest: &Path) 
     if package.is_empty() {
         return Ok(false);
     }
-    let args = json!({"sourcePath": verse_path(&package, root, source), "destPath": verse_path(&package, root, dest)});
+    let args = json!({"sourcePath": verse_path(&package, root, source), "destinationPath": verse_path(&package, root, dest)});
     let _ = editor.verse_tool("Move", args, CHANGE_TIMEOUT_S);
     match (dest.exists(), source.exists()) {
         (true, false) => Ok(true),
@@ -342,7 +343,7 @@ pub mod tests {
             match tool {
                 "ListFiles" => Ok(format!("{} [Ducky: note]", json!({"returnValue": [{"name": "/Verse.org (Verse)"}, {"name": self.package}]}))),
                 "Move" => {
-                    let (from, to) = (self.disk(arguments["sourcePath"].as_str().unwrap()), self.disk(arguments["destPath"].as_str().unwrap()));
+                    let (from, to) = (self.disk(arguments["sourcePath"].as_str().unwrap()), self.disk(arguments["destinationPath"].as_str().unwrap()));
                     fs::create_dir_all(to.parent().unwrap()).unwrap();
                     let moved = if self.partway { fs::copy(from, to).map(drop) } else { fs::rename(from, to) };
                     moved.map(|()| "{}".into()).map_err(|e| e.to_string())

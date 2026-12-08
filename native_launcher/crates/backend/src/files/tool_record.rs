@@ -148,15 +148,16 @@ fn epic(args: &Value, text: &str, run_id: &str) -> Option<(String, Value, Value)
         return Some((command, inner, side));
     }
 
-    if tool == "execute_tool_script" {
+    // 43.x ProgrammaticToolset; 44.00 PythonScriptingTools (unsandboxed, chains call_tool).
+    if tool == "execute_tool_script" || tool == "execute_python" {
         let script = match &inner["script"] {
-            Value::Object(o) => o.get("content").cloned().unwrap_or(Value::Null), // 43.00: {content, language}
+            Value::Object(o) => o.get("content").cloned().unwrap_or(Value::Null), // 43.00+: {content, language}
             other => other.clone(),
         };
         let before = script.as_str().filter(|c| !c.trim().is_empty()).map(|c| json!({"code": c})).unwrap_or(Value::Null);
         let side = json!({
-            "program": "uefn", "kind": "world", "facet": "opaque", "slot": opaque_slot(run_id, "execute_tool_script", "epic", "uefn"),
-            "revertable": "manual", "summary": "execute_tool_script", "reason": "Epic programmatic script — effects are not modelled", "before": before,
+            "program": "uefn", "kind": "world", "facet": "opaque", "slot": opaque_slot(run_id, &tool, "epic", "uefn"),
+            "revertable": "manual", "summary": tool, "reason": "Epic script — effects are not modelled", "before": before,
         });
         return Some((tool, inner, side));
     }

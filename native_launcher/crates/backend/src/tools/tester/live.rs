@@ -11,8 +11,9 @@ use crate::store::pyjson::{pystr, truthy};
 
 const LISTENER_SNAPSHOT_TIMEOUT_S: f64 = 12.0;
 const EPIC_CALL_TIMEOUT_S: f64 = 8.0;
-/// The ProgrammaticToolset sandbox refuses `import unreal`, so the census is one Epic
-/// PythonScriptingTools call printing JSON.
+/// One Epic PythonScriptingTools call (ProgrammaticToolset refused `import unreal` and 44.00
+/// removed it). 44.00's execute_python answers the script's last expression; print only
+/// reaches the Output Log, so the JSON is the last line's value.
 const PYTHON_SCRIPTING: &str = "editor_toolset.toolsets.python_scripting.PythonScriptingTools";
 const EPIC_CENSUS_SCRIPT: &str = r#"
 import json
@@ -36,7 +37,7 @@ for actor in list(actor_sub.get_all_level_actors() or []):
     nodes.append({"id": path, "label": label, "class": cls, "kind": kind, "path": path, "placed": True})
     if len(nodes) >= 100:
         break
-print(json.dumps({"nodes": nodes, "edges": [], "count": len(nodes), "source": "epic"}))
+json.dumps({"nodes": nodes, "edges": [], "count": len(nodes), "source": "epic"})
 "#;
 
 /// `tester_uefn_status`: Epic's TCP port and the listener's health GET, nothing heavier.

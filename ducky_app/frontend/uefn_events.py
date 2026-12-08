@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 _RELEASE_TTL_S = 300.0
 _release_cache: dict[str, Any] = {"at": 0.0, "value": ""}
-_DESCRIBE_TOOLS = ("list_toolsets", "describe_toolset")
+_DESCRIBE_TOOLS = ("list_toolsets", "describe_toolset", "describe_toolsets", "describe_tools")  # 44.00: the last two
 _status_day: dict[str, str] = {}  # state -> UTC day already sent, so a probe reads no db
 
 

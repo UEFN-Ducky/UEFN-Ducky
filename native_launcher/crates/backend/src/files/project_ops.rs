@@ -581,7 +581,7 @@ mod tests {
         // Verse to another type is a disk rename; the toolset only takes .verse names.
         assert_eq!(ops.rename("Content/Verse/Renamed/c.verse", "c.txt").unwrap(), json!({"path": "Content/Verse/Renamed/c.txt", "via": "disk"}));
         let calls = ed.calls.lock().unwrap().iter().filter(|c| !c.starts_with("ListFiles")).cloned().collect::<Vec<_>>();
-        assert_eq!(calls, [r#"Move {"sourcePath":"/Isle/Verse/Probe/a.verse","destPath":"/Isle/Verse/Probe/c.verse"}"#, r#"Move {"sourcePath":"/Isle/Verse/Probe","destPath":"/Isle/Verse/Renamed"}"#]);
+        assert_eq!(calls, [r#"Move {"sourcePath":"/Isle/Verse/Probe/a.verse","destinationPath":"/Isle/Verse/Probe/c.verse"}"#, r#"Move {"sourcePath":"/Isle/Verse/Probe","destinationPath":"/Isle/Verse/Renamed"}"#]);
         // Delete: a .verse-only folder goes through UEFN, the trash keeps the undo copy.
         fs::remove_file(root.join("Content/Verse/Renamed/c.txt")).unwrap();
         let gone = ops.delete("Content/Verse/Renamed").unwrap();

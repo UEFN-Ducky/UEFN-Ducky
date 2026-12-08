@@ -12,11 +12,11 @@ def test_record_ok_only_check_tools():
         assert ve.evidence_names() == []
         ve.record_ok("workspace_compile_verse")
         ve.record_ok("ducky_call_tool", {"name": "get_verse_editables"})
-        ve.record_ok("unreal__call_tool", {"tool_name": "GetDeviceProperties"})
+        ve.record_ok("unreal__call_tool", {"tool_name": "ListClassicDeviceOptions"})
         assert ve.evidence_names() == [
             "workspace_compile_verse",
             "get_verse_editables",
-            "GetDeviceProperties",
+            "ListClassicDeviceOptions",
         ]
         assert ve.has_evidence()
     finally:

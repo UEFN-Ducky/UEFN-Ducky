@@ -134,6 +134,14 @@ def test_census_script_is_top_level_python():
     assert "def run" not in lg._EPIC_CENSUS_SCRIPT
 
 
+def test_census_script_ends_with_its_json_as_an_expression():
+    # 44.00's execute_python answers the last expression; print only reaches the Output Log.
+    import ast
+
+    last = ast.parse(lg._EPIC_CENSUS_SCRIPT).body[-1]
+    assert isinstance(last, ast.Expr) and not (isinstance(last.value, ast.Call) and getattr(last.value.func, "id", "") == "print")
+
+
 def test_timed_out_deep_snapshot_comes_back_as_the_device_list(monkeypatch):
     """bridge_timeout.device_graph_snapshot on 3 PCs (Nov 2 2026): the dock got nothing."""
     import backend.bridge as bridge

@@ -10,7 +10,7 @@ import sys
 
 import pytest
 
-from backend.mcp_plugins import epic_array_set, login_path
+from backend.mcp_plugins import epic_array_set, epic_renames, login_path
 
 from .test_bridge import _rust_backend
 
@@ -25,6 +25,23 @@ CASES = [
     ("call_tool", {"tool_name": "execute_tool_script", "arguments": {"script": "print(1)"}}),
     ("call_tool", {"tool_name": "SetProperties", "arguments": "not json"}),
     ("list_toolsets", {"tool_name": "SetProperties", "arguments": {"values": {"perInstanceSMData": [1]}}}),
+    # 44.00 renames (epic_renames): Verse toolset, Grep, DestPath, the moved device tools.
+    ("call_tool", {"toolset_name": "VerseToolset.VerseToolset", "tool_name": "Move", "arguments": {"sourcePath": "/a", "destPath": "/b"}}),
+    ("call_tool", {"tool_name": "VerseToolset.VerseToolset.Grep", "arguments": json.dumps({"Pattern": "é", "DestPath": "/b"})}),
+    ("call_tool", {"toolset_name": "SolarisEditor.VerseSourceEditorSubsystem", "tool_name": "Copy", "arguments": "not json"}),
+    ("call_tool", {"toolset_name": "ValkyrieFortniteToolset.DeviceToolset", "tool_name": "AddEventBinding", "arguments": {}}),
+    ("call_tool", {"toolset_name": "ValkyrieFortniteToolset.DeviceToolset", "tool_name": "PlaceDevice", "arguments": {}}),
+]
+HINTS = [
+    {"toolset_name": "ValkyrieFortniteToolset.DeviceToolset", "tool_name": "PlaceDevice"},
+    {"tool_name": "Devices.GetDeviceProperties"},
+    {"tool_name": "set_device_property"},
+    {"toolset_name": "editor_toolset.toolsets.programmatic.ProgrammaticToolset", "tool_name": "execute_tool_script"},
+    {"toolset_name": "editor_toolset.toolsets.programmatic.ProgrammaticToolset", "tool_name": "other"},
+    {"toolset_name": "ValkyrieToolset.PrefabToolset", "tool_name": "Spawn"},
+    {"toolset_name": "EditorToolset.LevelToolset", "tool_name": "AddToSceneFromAsset"},
+    {},
+    "text",
 ]
 
 
@@ -38,6 +55,11 @@ def rust(monkeypatch, tmp_path):
 @pytest.mark.parametrize("mcp_tool,args", CASES)
 def test_the_same_calls_go_to_unreal(rust, mcp_tool, args) -> None:
     assert rust("/__rs/mcp/epic_array", {"mcp_tool": mcp_tool, "args": args}) == epic_array_set.expand_epic_call(mcp_tool, args)
+
+
+@pytest.mark.parametrize("args", HINTS)
+def test_the_same_hint_for_a_removed_tool(rust, args) -> None:
+    assert rust("/__rs/mcp/epic_removed_hint", {"args": args}) == epic_renames.removed_tool_hint(args)
 
 
 @pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="the login PATH is Linux's (macOS reads a login shell)")

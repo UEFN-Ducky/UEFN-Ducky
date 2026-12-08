@@ -21,7 +21,7 @@ pub const CHECK_TOOLS: [&str; 19] = [
     "get_verse_editables",
     "inspect_verse_device",
     "device_graph_audit",
-    "GetDeviceProperties",
+    "ListClassicDeviceOptions",
     "take_high_res_screenshot",
     "verse_test_run",
     "verse_test_results",
@@ -355,7 +355,7 @@ mod tests {
         assert!(result_payloads(&json!("Error: no")).0);
         let toon = parse_envelope("ok: false\nerror: \"bad\"\ndata:\n  x: 1").unwrap();
         assert_eq!(Value::Object(toon), json!({"ok": false, "error": "bad"}));
-        assert!(is_check_tool("unreal__call_tool", &json!({"tool_name": "X.GetDeviceProperties"})));
+        assert!(is_check_tool("unreal__call_tool", &json!({"tool_name": "X.ListClassicDeviceOptions"})));
         assert!(is_check_tool("mcp__uefn__workspace_compile_verse", &json!({})));
     }
 

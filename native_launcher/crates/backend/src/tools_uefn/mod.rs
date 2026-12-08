@@ -218,7 +218,7 @@ async fn spawn_actor(args: Value, identity: Value) -> Value {
     answer("spawn_actor", out.await)
 }
 
-const CREATIVE_DEVICE_SCALE_REFUSED: &str = "Refused: Creative devices break when scaled. Resize with SetDeviceProperty Width/Height/Depth.";
+const CREATIVE_DEVICE_SCALE_REFUSED: &str = "Refused: Creative devices break when scaled. Resize with SetClassicDeviceOption Width/Height/Depth.";
 
 /// An actor path or class that names a Creative device (`FortCreative*`, `BP_Creative_*`, `*_device`).
 fn is_creative_device_name(actor_path: &str) -> bool {

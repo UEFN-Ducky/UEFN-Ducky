@@ -52,7 +52,8 @@ pub const EPIC_PRUNED_DUCKY_TOOLS: [&str; 23] = [
     "play_in_editor", "stop_pie",
 ];
 
-const EPIC_READ_TOOLS: [&str; 2] = ["list_toolsets", "describe_toolset"];
+/// 43.x `describe_toolset`; 44.00 `describe_toolsets` and `describe_tools`.
+const EPIC_READ_TOOLS: [&str; 4] = ["list_toolsets", "describe_toolset", "describe_toolsets", "describe_tools"];
 const EPIC_READ_PREFIXES: [&str; 9] = ["list", "get", "describe", "find", "search", "query", "is", "has", "does"];
 
 /// A URL's parts as `urlparse` splits them: (scheme, netloc, the rest).

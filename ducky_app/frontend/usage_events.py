@@ -278,7 +278,7 @@ EVENTS: dict[str, dict[str, Any]] = {
     # A chat that waited for another chat's editor lease, and whether it got it.
     "editor.lease": {"outcome": ("waited", "gave_up"), "waited": ("bucket", LEASE_S, "waited_s")},
     # Learning Epic's tools: how big a list_toolsets / describe_toolset answer was.
-    "epic.describe": {"tool": ("list_toolsets", "describe_toolset"),
+    "epic.describe": {"tool": ("list_toolsets", "describe_toolset", "describe_toolsets", "describe_tools"),
                       "size": ("bucket", ANSWER_CHARS, "chars_n"), "uefn": ("slug",)},
     # Epic answers that read as success but are not: an empty property read, a Verse string
     # Python can't read.

@@ -157,7 +157,8 @@ def _execute_python_blocked(code: str) -> str | None:
         return (
             "STOP: execute_python blocked — never spawn actors from Python. "
             "FIRST ducky_get_status; when epic_mcp_online use nested Epic unreal__* "
-            "(EditorToolset.LevelToolset / ValkyrieFortniteToolset.DeviceToolset / ProgrammaticToolset execute_tool_script for 5+). "
+            "(EditorToolset.LevelToolset / CreativeDeviceTools.CreativeDeviceSubsystem; for 5+, one Epic "
+            "PythonScriptingTools execute_python script chaining call_tool). "
             "Listener fallback: foliage_scatter, spawn_actor(..., label=..., folder=...). "
             "skill_read_subskill(\"uefn\", \"epic_mcp\")."
         )

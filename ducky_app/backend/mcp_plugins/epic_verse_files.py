@@ -5,7 +5,7 @@ events to update it. A folder renamed or moved in one step on disk (the undo tra
 a deleted folder out of Content, too) reports only the folder: its files stay on the list
 where they were, and every later build fails with Script error 3000 "Error getting text
 contents of snippet …"; files that arrive inside a moved folder are never compiled.
-``VerseToolset.Delete`` / ``Move`` update the list, so Ducky's file operations use them
+``Delete`` / ``Move`` of that toolset (44.00: ``SolarisEditor.VerseSourceEditorSubsystem``) update the list, so Ducky's file operations use them
 whenever Epic MCP is online for the panel's island and the toolset takes the entry whole
 (a .verse file, or a folder holding only .verse files). Everything else stays a disk
 step, file by file for a folder that holds .verse files
@@ -19,7 +19,8 @@ import os
 from pathlib import Path
 from typing import Any
 
-VERSE_TOOLSET = "VerseToolset.VerseToolset"  # 43.00 name; ValkyrieToolset.VerseToolset answers "not found"
+# 44.00 name (43.x: VerseToolset.VerseToolset, which 44.00 answers "not found").
+VERSE_TOOLSET = "SolarisEditor.VerseSourceEditorSubsystem"
 _LIST_TIMEOUT_SEC = 10.0
 _CHANGE_TIMEOUT_SEC = 60.0
 
@@ -126,7 +127,7 @@ def move(project_root: Path, source: Path, dest: Path) -> bool:
             "Move",
             {
                 "sourcePath": verse_path(package, project_root, source),
-                "destPath": verse_path(package, project_root, dest),
+                "destinationPath": verse_path(package, project_root, dest),
             },
             _CHANGE_TIMEOUT_SEC,
         )

@@ -18,7 +18,7 @@ use crate::store::pyjson::{int, pystr, sorted, truthy};
 const PRICES: [(&str, (f64, f64, f64)); 2] = [("claude-opus-5-5", (4.0, 20.0, 0.40)), ("claude-fable-5-2", (8.0, 40.0, 0.20))];
 const BUCKETS: [(i64, &str); 4] = [(50_000, "<50K"), (100_000, "50-100K"), (200_000, "100-200K"), (400_000, "200-400K")];
 const ORDER: [&str; 5] = ["<50K", "50-100K", "100-200K", "200-400K", "400K+"];
-const READS: [&str; 8] = ["workspace_read_file", "workspace_read_files", "view_image", "skill_read_subskill", "unreal__describe_toolset", "ducky_read_tool_spill", "get_verse_api", "search_verse_digest"];
+const READS: [&str; 10] = ["workspace_read_file", "workspace_read_files", "view_image", "skill_read_subskill", "unreal__describe_toolset", "unreal__describe_toolsets", "unreal__describe_tools", "ducky_read_tool_spill", "get_verse_api", "search_verse_digest"];
 
 /// Claude Code keeps a project's sessions in `~/.claude/projects/<path, : \ / space as ->`.
 pub fn claude_log_dir(project_root: &str, home: &Path) -> PathBuf {

@@ -1,0 +1,164 @@
+//! Epic UEFN MCP names that 44.00 changed (`backend/mcp_plugins/epic_renames.py`).
+//!
+//! UEFN 44.00 (Dec 5 2026) renamed `VerseToolset.VerseToolset` to
+//! `SolarisEditor.VerseSourceEditorSubsystem` (`Grep` became `SearchFiles`; `Copy` and `Move`
+//! take `DestinationPath` for `DestPath`) and moved the classic-device tools of
+//! `ValkyrieFortniteToolset.DeviceToolset` to `CreativeDeviceTools.CreativeDeviceSubsystem`
+//! with the same arguments. Agents and skills still send the old names and 44.00 refuses
+//! them, so [`rename_epic_call`] rewrites such a call before it goes out. Tools removed with
+//! no same-shape replacement get [`removed_tool_hint`] after Epic's "not found".
+
+use serde_json::{Map, Value};
+
+use crate::store::pyjson::{dumps_ascii, pystr};
+
+pub const VERSE_SOURCE: &str = "SolarisEditor.VerseSourceEditorSubsystem";
+pub const CREATIVE_DEVICES: &str = "CreativeDeviceTools.CreativeDeviceSubsystem";
+const LEVEL: &str = "EditorToolset.LevelToolset";
+const OBJECT: &str = "EditorToolset.ObjectToolset";
+const SCENE_GRAPH: &str = "EntityEditor.SceneGraphEditorSubsystem";
+const PYTHON_SCRIPTING: &str = "editor_toolset.toolsets.python_scripting.PythonScriptingTools";
+
+const OLD_VERSE: [&str; 2] = ["VerseToolset.VerseToolset", "ValkyrieToolset.VerseToolset"];
+const OLD_DEVICES: [&str; 2] = ["ValkyrieFortniteToolset.DeviceToolset", "ValkyrieToolset.DeviceToolset"];
+const MOVED_DEVICE_TOOLS: [&str; 8] = [
+    "ListDeviceAssets",
+    "ListClassicDeviceOptions",
+    "GetClassicDeviceOptionValues",
+    "SetClassicDeviceOption",
+    "GetBindingOptions",
+    "ListEventBindings",
+    "AddEventBinding",
+    "RemoveEventBinding",
+];
+
+fn verse_tool(tool: &str) -> &str {
+    if tool == "Grep" { "SearchFiles" } else { tool }
+}
+
+fn verse_arg(key: &str) -> Option<&'static str> {
+    match key {
+        "destPath" => Some("destinationPath"),
+        "DestPath" => Some("DestinationPath"),
+        _ => None,
+    }
+}
+
+fn text(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => pystr(other),
+    }
+}
+
+/// `_split`: (toolset, tool, qualified); a lone `tool_name` may be `Toolset.Tool`.
+fn split(args: &Map<String, Value>) -> (String, String, bool) {
+    let toolset = text(args.get("toolset_name"));
+    let tool = text(args.get("tool_name"));
+    if toolset.is_empty() {
+        if let Some((set, leaf)) = tool.rsplit_once('.') {
+            return (set.to_string(), leaf.to_string(), true);
+        }
+    }
+    (toolset, tool, false)
+}
+
+/// `_rename_keys`: the arguments with `DestPath` keys renamed in place; JSON text stays text.
+fn rename_keys(arguments: Option<&Value>) -> Option<Value> {
+    let (parsed, encoded) = match arguments? {
+        Value::String(s) => (serde_json::from_str::<Value>(s).ok()?, true),
+        other => (other.clone(), false),
+    };
+    let object = parsed.as_object()?;
+    if !object.keys().any(|key| verse_arg(key).is_some()) {
+        return None;
+    }
+    let renamed: Map<String, Value> = object.iter().map(|(key, value)| (verse_arg(key).map_or_else(|| key.clone(), str::to_string), value.clone())).collect();
+    let renamed = Value::Object(renamed);
+    Some(if encoded { Value::String(dumps_ascii(&renamed)) } else { renamed })
+}
+
+/// `rename_epic_call`: `call_tool` arguments naming a 43.x toolset, tool or argument, in 44.00's names.
+pub fn rename_epic_call(args: &Value) -> Value {
+    let Some(object) = args.as_object() else { return args.clone() };
+    let (toolset, tool, qualified) = split(object);
+    let (new_toolset, new_tool, new_arguments) = if OLD_VERSE.contains(&toolset.as_str()) || toolset == VERSE_SOURCE {
+        (VERSE_SOURCE, verse_tool(&tool).to_string(), rename_keys(object.get("arguments")))
+    } else if OLD_DEVICES.contains(&toolset.as_str()) && MOVED_DEVICE_TOOLS.contains(&tool.as_str()) {
+        (CREATIVE_DEVICES, tool.clone(), None)
+    } else {
+        return args.clone();
+    };
+    if new_toolset == toolset && new_tool == tool && new_arguments.is_none() {
+        return args.clone();
+    }
+    let mut out = object.clone();
+    if qualified {
+        out.insert("tool_name".into(), Value::String(format!("{new_toolset}.{new_tool}")));
+    } else {
+        out.insert("toolset_name".into(), Value::String(new_toolset.into()));
+        out.insert("tool_name".into(), Value::String(new_tool));
+    }
+    if let Some(arguments) = new_arguments {
+        out.insert("arguments".into(), arguments);
+    }
+    Value::Object(out)
+}
+
+fn read_options() -> String {
+    format!(
+        "read a classic device's options with {CREATIVE_DEVICES}.ListClassicDeviceOptions, any other property (a Verse device's \
+         settings are on its Script sub-object) with {OBJECT}.GetProperties"
+    )
+}
+
+fn execute_python() -> String {
+    format!(
+        "run Python with {PYTHON_SCRIPTING}.execute_python (read_me first): the script's last expression is the result, print \
+         goes to the Output Log, and `await call_tool(\"Toolset.Tool\", **kwargs)` calls a tool"
+    )
+}
+
+/// `removed_tool_hint`: what to call instead of a tool or toolset 44.00 removed, "" when it is not one.
+pub fn removed_tool_hint(args: &Value) -> String {
+    let Some(object) = args.as_object() else { return String::new() };
+    let (toolset, tool, _qualified) = split(object);
+    let instead = match tool.replace('_', "").to_lowercase().as_str() {
+        "placedevice" => format!("place the device with {LEVEL}.AddToSceneFromAsset (AssetPath from {CREATIVE_DEVICES}.ListDeviceAssets, Name, Xform)"),
+        "listdeviceproperties" | "getdeviceproperties" => read_options(),
+        "setdeviceproperty" => format!(
+            "set a classic device's option with {CREATIVE_DEVICES}.SetClassicDeviceOption, any other property (a Verse device's \
+             settings are on its Script sub-object) with {OBJECT}.SetProperties"
+        ),
+        "executetoolscript" => execute_python(),
+        "getexecutionenvironment" => format!("read {PYTHON_SCRIPTING}.read_me"),
+        _ => match toolset.as_str() {
+            "editor_toolset.toolsets.programmatic.ProgrammaticToolset" => execute_python(),
+            "ValkyrieToolset.EntityToolset" | "ValkyrieToolset.PrefabToolset" => format!("use {SCENE_GRAPH}"),
+            _ => return String::new(),
+        },
+    };
+    let gone = if !toolset.is_empty() && !tool.is_empty() { format!("{toolset}.{tool}") } else if tool.is_empty() { toolset } else { tool };
+    format!("{gone} was removed in UEFN 44.00: {instead}.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn old_verse_and_device_calls_go_out_in_44_names() {
+        let out = rename_epic_call(&json!({"toolset_name": "VerseToolset.VerseToolset", "tool_name": "Move", "arguments": {"sourcePath": "/a.verse", "destPath": "/b.verse"}}));
+        assert_eq!(out, json!({"toolset_name": VERSE_SOURCE, "tool_name": "Move", "arguments": {"sourcePath": "/a.verse", "destinationPath": "/b.verse"}}));
+        let grep = rename_epic_call(&json!({"tool_name": "VerseToolset.VerseToolset.Grep", "arguments": "{\"pattern\": \"x\"}"}));
+        assert_eq!(grep, json!({"tool_name": format!("{VERSE_SOURCE}.SearchFiles"), "arguments": "{\"pattern\": \"x\"}"}));
+        let device = rename_epic_call(&json!({"toolset_name": "ValkyrieFortniteToolset.DeviceToolset", "tool_name": "SetClassicDeviceOption", "arguments": {}}));
+        assert_eq!(device["toolset_name"], CREATIVE_DEVICES);
+        let placed = json!({"toolset_name": "ValkyrieFortniteToolset.DeviceToolset", "tool_name": "PlaceDevice", "arguments": {}});
+        assert_eq!(rename_epic_call(&placed), placed);
+        assert!(removed_tool_hint(&placed).contains("AddToSceneFromAsset"));
+        assert_eq!(removed_tool_hint(&json!({"toolset_name": "EditorToolset.LevelToolset", "tool_name": "AddToSceneFromAsset"})), "");
+    }
+}

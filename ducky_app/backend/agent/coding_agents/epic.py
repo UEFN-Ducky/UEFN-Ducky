@@ -246,7 +246,7 @@ def verify_against_plan(
                 "severity": "Critical",
                 "text": (
                     "No check tool returned ok this turn. Run workspace_compile_verse, "
-                    "get_verse_editables, GetDeviceProperties, verse_test_run, "
+                    "get_verse_editables, ListClassicDeviceOptions, verse_test_run, "
                     "validate_uefn_asset, take_high_res_screenshot, or changeset_list "
                     "before claiming verified."
                 ),

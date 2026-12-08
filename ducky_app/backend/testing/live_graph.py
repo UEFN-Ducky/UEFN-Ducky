@@ -12,8 +12,9 @@ from typing import Any
 
 _LISTENER_SNAPSHOT_TIMEOUT_SEC = 12.0
 _EPIC_CALL_TIMEOUT_SEC = 8.0
-# 43.00: the ProgrammaticToolset sandbox refuses `import unreal` (only copy/datetime/time/
-# math/json/re), so the census is one Epic PythonScriptingTools call printing JSON.
+# One Epic PythonScriptingTools call (ProgrammaticToolset refused `import unreal` and 44.00
+# removed it). 44.00's execute_python answers the script's last expression; print only
+# reaches the Output Log, so the JSON is the last line's value.
 _PYTHON_SCRIPTING = "editor_toolset.toolsets.python_scripting.PythonScriptingTools"
 _EPIC_CENSUS_SCRIPT = """
 import json
@@ -37,7 +38,7 @@ for actor in list(actor_sub.get_all_level_actors() or []):
     nodes.append({"id": path, "label": label, "class": cls, "kind": kind, "path": path, "placed": True})
     if len(nodes) >= 100:
         break
-print(json.dumps({"nodes": nodes, "edges": [], "count": len(nodes), "source": "epic"}))
+json.dumps({"nodes": nodes, "edges": [], "count": len(nodes), "source": "epic"})
 """
 
 
@@ -89,7 +90,7 @@ def _coerce_snapshot(raw: Any, *, source: str) -> dict[str, Any] | None:
                 return None
     if not isinstance(raw, dict):
         return None
-    if isinstance(raw.get("returnValue"), str):  # execute_python: printed JSON
+    if isinstance(raw.get("returnValue"), str):  # execute_python: the script's JSON text
         return _coerce_snapshot(raw["returnValue"], source=source)
     if isinstance(raw.get("returnValue"), dict):
         raw = raw["returnValue"]

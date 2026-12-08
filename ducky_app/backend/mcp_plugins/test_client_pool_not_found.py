@@ -52,8 +52,15 @@ def test_normal_replies_pass() -> None:
     assert not epic_not_found("line 1\nUnknown tool Foo was logged")
 
 
-def test_callers_use_43_00_toolset_names() -> None:
-    # 43.00 renamed these; the old ValkyrieToolset.* names answer "not found".
+def test_callers_use_44_00_toolset_names() -> None:
+    # 43.00 renamed SessionToolset; 44.00 renamed VerseToolset.VerseToolset. Old names answer "not found".
     assert session_play._SESSION == "ValkyrieFortniteToolset.SessionToolset"
-    assert session_play._DEVICE == "ValkyrieFortniteToolset.DeviceToolset"
-    assert epic_verse_files.VERSE_TOOLSET == "VerseToolset.VerseToolset"
+    assert epic_verse_files.VERSE_TOOLSET == "SolarisEditor.VerseSourceEditorSubsystem"
+
+
+def test_44_00_wording_counts_as_not_found_and_lists_closest_toolsets() -> None:
+    assert epic_not_found('Function "PlaceDevice" is no longer available.')
+    # 44.00's registry lists "Closest registered toolsets" where the MCP server says "Available".
+    reply = ("Toolset 'NiagaraTools' not found. Closest registered toolsets: "
+             "NiagaraToolsets.NiagaraToolset_Info, PCGToolset.PCGToolset")
+    assert epic_not_found_hint(reply) == "Closest available: NiagaraToolsets.NiagaraToolset_Info."

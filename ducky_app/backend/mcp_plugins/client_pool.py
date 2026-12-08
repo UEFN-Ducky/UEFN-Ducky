@@ -88,9 +88,12 @@ _TOGGLE_HINT = (
     "toggle this MCP (Settings → MCPs, or ducky_mcp_set_plugin) when the task is done."
 )
 # Epic answers an unknown toolset/tool name with plain text, not an error: "Toolset
-# 'ValkyrieToolset.SessionToolset' not found" / "Unknown tool X" (both live, 43.00).
+# 'ValkyrieToolset.SessionToolset' not found" / "Unknown tool X" (both live, 43.00); 44.00
+# adds 'Function "X" is no longer available.' for a tool it retired.
 # Anchored: a log line or file that merely mentions it is a normal reply.
-_EPIC_NOT_FOUND = re.compile(r"\s*(?:Error:\s*)?(?:(?:Toolset|Tool) '[^']+' not found|Unknown tool \S+)")
+_EPIC_NOT_FOUND = re.compile(
+    r"\s*(?:Error:\s*)?(?:(?:Toolset|Tool) '[^']+' not found|Unknown tool \S+|Function \"[^\"]+\" is no longer available)"
+)
 
 
 def epic_not_found(text: str) -> bool:
@@ -98,19 +101,22 @@ def epic_not_found(text: str) -> bool:
     return bool(_EPIC_NOT_FOUND.match(str(text or "")))
 
 
-# 42.40 toolset names agents still send, and what 43.00 calls them (uefn skill: epic_toolsets).
+# 42.40 / 43.x toolset names agents still send, and what 44.00 calls them (uefn skill: epic_toolsets).
 _EPIC_RENAMED = {
     "editor_toolset.toolsets.scene.SceneTools": "EditorToolset.LevelToolset",
     "editor_toolset.toolsets.actor.ActorTools": "EditorToolset.ActorToolset",
     "editor_toolset.toolsets.asset.AssetTools": "EditorToolset.AssetToolset",
     "editor_toolset.toolsets.static_mesh.StaticMeshTools": "EditorToolset.StaticMeshToolset",
-    "ValkyrieToolset.DeviceToolset": "ValkyrieFortniteToolset.DeviceToolset",
+    "ValkyrieToolset.DeviceToolset": "CreativeDeviceTools.CreativeDeviceSubsystem",
+    "ValkyrieFortniteToolset.DeviceToolset": "CreativeDeviceTools.CreativeDeviceSubsystem",
     "ValkyrieToolset.SessionToolset": "ValkyrieFortniteToolset.SessionToolset",
-    "ValkyrieToolset.VerseToolset": "VerseToolset.VerseToolset",
+    "ValkyrieToolset.VerseToolset": "SolarisEditor.VerseSourceEditorSubsystem",
+    "VerseToolset.VerseToolset": "SolarisEditor.VerseSourceEditorSubsystem",
     "EditorToolset.LogsToolset": "ConsoleToolset.LogsToolset",
 }
 _EPIC_TOOLSET_MISSING = re.compile(r"Toolset '([^']+)' not found")
-_EPIC_AVAILABLE = re.compile(r"Available toolsets:\s*(.+)", re.S)
+# 44.00 registry: "Closest registered toolsets: ..."; MCP server: "Available toolsets: ...".
+_EPIC_AVAILABLE = re.compile(r"(?:Available|Closest registered) toolsets:\s*(.+)", re.S)
 
 
 def epic_not_found_hint(text: str) -> str:
@@ -126,7 +132,7 @@ def epic_not_found_hint(text: str) -> str:
     parts: list[str] = []
     renamed = _EPIC_RENAMED.get(wanted, "")
     if renamed:
-        parts.append(f"Renamed: use {renamed} (PascalCase tool names; unreal__describe_toolset lists them).")
+        parts.append(f"Renamed: use {renamed} (PascalCase tool names; unreal__describe_toolsets lists them).")
     else:
         # "…scene.SceneTools" -> "scene": the listed toolsets that are about the same thing.
         stem = re.sub(r"(Toolset|Tools)$", "", wanted.rsplit(".", 1)[-1]).lower()
@@ -150,7 +156,7 @@ def mcp_http_client(headers: dict[str, Any] | None = None, timeout: Any = None, 
 
 
 def _http_transport_kwargs(block: dict[str, Any]) -> dict[str, Any]:
-    """Epic PlaceDevice / execute_tool_script regularly outlive the SDK 30s default."""
+    """Epic AddToSceneFromAsset / execute_python regularly outlive the SDK 30s default."""
     return {
         "headers": block.get("headers") or None,
         "timeout": _TOOL_TIMEOUT_SEC,
@@ -851,7 +857,9 @@ class PluginClientPool:
         if epic_call and epic_not_found(text):
             # Fail loudly so callers fall back instead of treating "not found" as success.
             # Keep the "Available toolsets: ..." list: it is how the agent finds the right name.
-            hint = epic_not_found_hint(text)
+            from backend.mcp_plugins.epic_renames import removed_tool_hint
+
+            hint = removed_tool_hint(args) or epic_not_found_hint(text)
             raise RuntimeError(f"Epic MCP: {text.strip()[:4000]}" + (f"\nHint: {hint}" if hint else ""))
         if getattr(raw, "isError", False):
             # The server marked the call as failed: the agent must see a failure, not text that

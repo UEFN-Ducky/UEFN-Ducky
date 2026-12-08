@@ -1795,7 +1795,9 @@
    "tool": [
     "enum",
     "list_toolsets",
-    "describe_toolset"
+    "describe_toolset",
+    "describe_toolsets",
+    "describe_tools"
    ],
    "size": [
     "bucket",

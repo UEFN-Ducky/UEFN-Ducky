@@ -1,0 +1,132 @@
+"""Epic UEFN MCP names that 44.00 changed: old calls sent the new way, removed tools named.
+
+UEFN 44.00 (Dec 5 2026) renamed ``VerseToolset.VerseToolset`` to
+``SolarisEditor.VerseSourceEditorSubsystem`` (``Grep`` became ``SearchFiles``; ``Copy`` and
+``Move`` take ``DestinationPath`` for ``DestPath``) and moved the classic-device tools of
+``ValkyrieFortniteToolset.DeviceToolset`` to ``CreativeDeviceTools.CreativeDeviceSubsystem``
+with the same arguments. Agents and skills still send the old names, and 44.00 refuses them,
+unknown arguments included, so ``rename_epic_call`` rewrites such a call before it goes out.
+
+Tools 44.00 removed with no same-shape replacement (``PlaceDevice``, the generic device
+property tools, ``ProgrammaticToolset``) are not guessed at: Epic answers "not found" and
+``removed_tool_hint`` names what to call instead. Rust: ``src/mcp/epic_renames.rs``.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+VERSE_SOURCE = "SolarisEditor.VerseSourceEditorSubsystem"
+CREATIVE_DEVICES = "CreativeDeviceTools.CreativeDeviceSubsystem"
+LEVEL = "EditorToolset.LevelToolset"
+OBJECT = "EditorToolset.ObjectToolset"
+SCENE_GRAPH = "EntityEditor.SceneGraphEditorSubsystem"
+PYTHON_SCRIPTING = "editor_toolset.toolsets.python_scripting.PythonScriptingTools"
+
+_OLD_VERSE = frozenset({"VerseToolset.VerseToolset", "ValkyrieToolset.VerseToolset"})
+_OLD_DEVICES = frozenset({"ValkyrieFortniteToolset.DeviceToolset", "ValkyrieToolset.DeviceToolset"})
+_MOVED_DEVICE_TOOLS = frozenset({
+    "ListDeviceAssets",
+    "ListClassicDeviceOptions",
+    "GetClassicDeviceOptionValues",
+    "SetClassicDeviceOption",
+    "GetBindingOptions",
+    "ListEventBindings",
+    "AddEventBinding",
+    "RemoveEventBinding",
+})
+_VERSE_TOOLS = {"Grep": "SearchFiles"}
+_VERSE_ARGS = {"destPath": "destinationPath", "DestPath": "DestinationPath"}
+
+_READ_OPTIONS = (
+    f"read a classic device's options with {CREATIVE_DEVICES}.ListClassicDeviceOptions, "
+    f"any other property (a Verse device's settings are on its Script sub-object) with {OBJECT}.GetProperties"
+)
+_SET_OPTION = (
+    f"set a classic device's option with {CREATIVE_DEVICES}.SetClassicDeviceOption, "
+    f"any other property (a Verse device's settings are on its Script sub-object) with {OBJECT}.SetProperties"
+)
+_EXECUTE_PYTHON = (
+    f"run Python with {PYTHON_SCRIPTING}.execute_python (read_me first): the script's last "
+    "expression is the result, print goes to the Output Log, and "
+    "`await call_tool(\"Toolset.Tool\", **kwargs)` calls a tool"
+)
+# Folded tool name (case and underscores dropped) -> what 44.00 has instead.
+_REMOVED_TOOLS = {
+    "placedevice": (
+        f"place the device with {LEVEL}.AddToSceneFromAsset (AssetPath from "
+        f"{CREATIVE_DEVICES}.ListDeviceAssets, Name, Xform)"
+    ),
+    "listdeviceproperties": _READ_OPTIONS,
+    "getdeviceproperties": _READ_OPTIONS,
+    "setdeviceproperty": _SET_OPTION,
+    "executetoolscript": _EXECUTE_PYTHON,
+    "getexecutionenvironment": f"read {PYTHON_SCRIPTING}.read_me",
+}
+_REMOVED_TOOLSETS = {
+    "editor_toolset.toolsets.programmatic.ProgrammaticToolset": _EXECUTE_PYTHON,
+    "ValkyrieToolset.EntityToolset": f"use {SCENE_GRAPH}",
+    "ValkyrieToolset.PrefabToolset": f"use {SCENE_GRAPH}",
+}
+
+
+def _split(args: dict[str, Any]) -> tuple[str, str, bool]:
+    """(toolset, tool, qualified): a lone ``tool_name`` may be ``Toolset.Tool``."""
+    toolset = str(args.get("toolset_name") or "")
+    tool = str(args.get("tool_name") or "")
+    if not toolset and "." in tool:
+        toolset, tool = tool.rsplit(".", 1)
+        return toolset, tool, True
+    return toolset, tool, False
+
+
+def _rename_keys(arguments: Any) -> Any:
+    """The arguments with ``DestPath`` keys renamed in place; JSON text stays JSON text."""
+    encoded = isinstance(arguments, str)
+    if encoded:
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return None
+    if not isinstance(arguments, dict) or not any(key in _VERSE_ARGS for key in arguments):
+        return None
+    renamed = {_VERSE_ARGS.get(key, key): value for key, value in arguments.items()}
+    return json.dumps(renamed) if encoded else renamed
+
+
+def rename_epic_call(args: Any) -> Any:
+    """``call_tool`` arguments naming a 43.x toolset, tool or argument, in 44.00's names."""
+    if not isinstance(args, dict):
+        return args
+    toolset, tool, qualified = _split(args)
+    if toolset in _OLD_VERSE or toolset == VERSE_SOURCE:
+        new_toolset, new_tool = VERSE_SOURCE, _VERSE_TOOLS.get(tool, tool)
+        new_arguments = _rename_keys(args.get("arguments"))
+    elif toolset in _OLD_DEVICES and tool in _MOVED_DEVICE_TOOLS:
+        new_toolset, new_tool, new_arguments = CREATIVE_DEVICES, tool, None
+    else:
+        return args
+    if (new_toolset, new_tool) == (toolset, tool) and new_arguments is None:
+        return args
+    out = dict(args)
+    if qualified:
+        out["tool_name"] = f"{new_toolset}.{new_tool}"
+    else:
+        out["toolset_name"] = new_toolset
+        out["tool_name"] = new_tool
+    if new_arguments is not None:
+        out["arguments"] = new_arguments
+    return out
+
+
+def removed_tool_hint(args: Any) -> str:
+    """What to call instead of a tool or toolset 44.00 removed, "" when it is not one."""
+    if not isinstance(args, dict):
+        return ""
+    toolset, tool, _qualified = _split(args)
+    instead = _REMOVED_TOOLS.get(tool.replace("_", "").lower()) or _REMOVED_TOOLSETS.get(toolset, "")
+    if not instead:
+        return ""
+    gone = f"{toolset}.{tool}" if toolset and tool else (tool or toolset)
+    return f"{gone} was removed in UEFN 44.00: {instead}."

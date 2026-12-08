@@ -48,7 +48,7 @@ class FakeVerseToolset:
             path = self._disk(arguments["path"])
             shutil.rmtree(path) if path.is_dir() else path.unlink()
         elif tool == "Move":
-            self._disk(arguments["sourcePath"]).rename(self._disk(arguments["destPath"]))
+            self._disk(arguments["sourcePath"]).rename(self._disk(arguments["destinationPath"]))
         return json.dumps({"returnValue": None})
 
     def changes(self) -> list[tuple[str, dict]]:
@@ -180,7 +180,7 @@ def test_online_move_goes_through_the_toolset(island) -> None:
     out = pf.move_project_entry("Content/Verse/Probe", "Content/Verse/Other")
     assert out == {"path": "Content/Verse/Other/Probe", "via": "uefn"}
     assert island.epic.changes() == [
-        ("Move", {"sourcePath": "/Isle/Verse/Probe", "destPath": "/Isle/Verse/Other/Probe"})
+        ("Move", {"sourcePath": "/Isle/Verse/Probe", "destinationPath": "/Isle/Verse/Other/Probe"})
     ]
     assert _files(island.content / "Verse" / "Other" / "Probe") == ["Sub/b.verse", "a.verse"]
     assert island.lore == [["Content/Verse/Probe"]]
@@ -200,8 +200,8 @@ def test_online_rename_of_a_verse_file_and_folder(island) -> None:
     assert pf.rename_project_entry("Content/Verse/Probe/a.verse", "c.verse")["via"] == "uefn"
     assert pf.rename_project_entry("Content/Verse/Probe", "Renamed")["via"] == "uefn"
     assert island.epic.changes() == [
-        ("Move", {"sourcePath": "/Isle/Verse/Probe/a.verse", "destPath": "/Isle/Verse/Probe/c.verse"}),
-        ("Move", {"sourcePath": "/Isle/Verse/Probe", "destPath": "/Isle/Verse/Renamed"}),
+        ("Move", {"sourcePath": "/Isle/Verse/Probe/a.verse", "destinationPath": "/Isle/Verse/Probe/c.verse"}),
+        ("Move", {"sourcePath": "/Isle/Verse/Probe", "destinationPath": "/Isle/Verse/Renamed"}),
     ]
     assert _files(island.content / "Verse" / "Renamed") == ["Sub/b.verse", "c.verse"]
 

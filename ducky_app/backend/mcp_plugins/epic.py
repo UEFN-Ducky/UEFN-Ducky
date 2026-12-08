@@ -359,7 +359,7 @@ def probe_epic_mcp(*, ttl_sec: float = _PROBE_CACHE_SEC, project_root: str | Non
 
 
 # Epic tools that only look: discovery tools, and inner tools named like reads.
-_EPIC_READ_TOOLS = frozenset({"list_toolsets", "describe_toolset"})
+_EPIC_READ_TOOLS = frozenset({"list_toolsets", "describe_toolset", "describe_toolsets", "describe_tools"})  # 44.00: plural + describe_tools
 _EPIC_READ_PREFIXES = ("list", "get", "describe", "find", "search", "query", "is", "has", "does")
 
 

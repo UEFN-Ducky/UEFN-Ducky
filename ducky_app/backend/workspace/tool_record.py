@@ -18,6 +18,8 @@ from backend.workspace.identity import current_writer
 # ducky_permission_prompt only answers an approval card; the approved call records itself.
 _SKIP = frozenset({"ducky_call_tool", "ducky_permission_prompt"})
 _EPIC_CREATE = frozenset({"PlaceDevice", "SpawnActor", "CreateEntity", "InstantiatePrefab"})
+# 43.x ProgrammaticToolset; 44.00 PythonScriptingTools (unsandboxed, chains call_tool).
+_EPIC_SCRIPTS = frozenset({"execute_tool_script", "execute_python"})
 _READ_PREFIXES = ("Get", "List", "Describe", "Find", "Query", "Is", "Has", "Can")
 # Plan-mode allowlists these so agents can tick a plan; they still mutate Ducky.
 _PLAN_MUTATORS = frozenset({
@@ -173,21 +175,21 @@ def _record_epic(args: dict[str, Any], text: str, *, ok: bool) -> None:
         record(command, inner, {"_ducky": sidecar}, ok=ok)
         return
 
-    if tool == "execute_tool_script":
+    if tool in _EPIC_SCRIPTS:
         script = inner.get("script") if isinstance(inner, dict) else ""
-        if isinstance(script, dict):  # 43.00: {content, language}
+        if isinstance(script, dict):  # 43.00+: {content, language}
             script = script.get("content")
         sidecar = {
             "program": "uefn",
             "kind": "world",
             "facet": "opaque",
-            "slot": _opaque_slot(run_id, "execute_tool_script"),
+            "slot": _opaque_slot(run_id, tool),
             "revertable": "manual",
-            "summary": "execute_tool_script",
-            "reason": "Epic programmatic script — effects are not modelled",
+            "summary": tool,
+            "reason": "Epic script — effects are not modelled",
             "before": {"code": script} if isinstance(script, str) and script.strip() else None,
         }
-        record("execute_tool_script", inner, {"_ducky": sidecar}, ok=ok)
+        record(tool, inner, {"_ducky": sidecar}, ok=ok)
         return
 
     ident = _epic_target_ident(inner, text)

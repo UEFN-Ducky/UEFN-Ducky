@@ -248,7 +248,7 @@ pub fn fake_verify_warning(message: &Value, has_evidence: bool) -> Option<&'stat
     if !truthy(message) || !VERIFY_CLAIM.is_match(&reply_text(message)) || has_evidence {
         return None;
     }
-    Some("This reply claims the work is verified / compiled / wired / PASS, but no check tool returned ok this turn. Run workspace_compile_verse, get_verse_editables, GetDeviceProperties, verse_test_run, validate_uefn_asset, take_high_res_screenshot, or changeset_list first.")
+    Some("This reply claims the work is verified / compiled / wired / PASS, but no check tool returned ok this turn. Run workspace_compile_verse, get_verse_editables, ListClassicDeviceOptions, verse_test_run, validate_uefn_asset, take_high_res_screenshot, or changeset_list first.")
 }
 
 fn is_destructive_question(text: &str, start: usize, end: usize) -> bool {

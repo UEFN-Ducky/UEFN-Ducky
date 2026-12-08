@@ -26,6 +26,6 @@ def refuse_if_creative_device_scale(kind: str, scale) -> None:
             "volumes, barriers, pads, granters, Island Settings). Actor scale / "
             "set_actor_scale3d breaks them. Location and rotation are fine. "
             "Resize via Details properties (Width / Height / Depth / zone / tiles) "
-            "with SetDeviceProperty — names from GetDeviceProperties. Scale is for "
+            "with SetClassicDeviceOption — names from ListClassicDeviceOptions. Scale is for "
             "props, meshes, and custom assets only."
         )

@@ -8,7 +8,6 @@ from typing import Any
 
 # 43.00 moved these from ValkyrieToolset.* (the old names answer "not found").
 _SESSION = "ValkyrieFortniteToolset.SessionToolset"
-_DEVICE = "ValkyrieFortniteToolset.DeviceToolset"
 _WAIT_CAP_S = 120.0
 
 

@@ -32,6 +32,8 @@ _CASES = [
     ("unreal__call_tool", {"tool_name": "execute_tool_script", "arguments": {"script": "print(1)"}}, ""),
     ("unreal__call_tool", {"tool_name": "execute_tool_script", "arguments": {"script": {"content": "x", "language": "py"}}}, ""),
     ("unreal__call_tool", {"tool_name": "execute_tool_script", "arguments": {"script": "  "}}, ""),
+    ("unreal__call_tool", {"toolset_name": "editor_toolset.toolsets.python_scripting.PythonScriptingTools",
+                           "tool_name": "execute_python", "arguments": {"script": {"content": "1", "language": "Python"}}}, '{"returnValue": "1"}'),
     ("unreal__call_tool", {"tool_name": "SetMaterialParam", "toolset_name": "Mat", "arguments": {"asset_path": " /M "}}, ""),
     ("unreal__call_tool", {"tool_name": "SetDeviceProperty", "arguments": {}}, '{"device": "D1"}'),
     ("unreal__call_tool", {"tool_name": "SetTransform", "toolset_name": "Level", "arguments": {}}, ""),

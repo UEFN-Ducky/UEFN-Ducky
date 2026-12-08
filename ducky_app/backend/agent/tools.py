@@ -131,7 +131,7 @@ def _hint_for_error(tool: str, text: str) -> str:
         )
     if tool.startswith("unreal__") or "unreal__" in low:
         return (
-            "Epic toolset error: retry ONCE (unreal__describe_toolset then "
+            "Epic toolset error: retry ONCE (unreal__describe_toolsets then "
             "unreal__call_tool). If it fails again, degrade to the closest Ducky "
             "listener tool and finish the task."
         )

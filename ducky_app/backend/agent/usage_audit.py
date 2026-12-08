@@ -24,7 +24,7 @@ PRICES: dict[str, tuple[float, float, float]] = {
 }
 BUCKETS = ((50_000, "<50K"), (100_000, "50-100K"), (200_000, "100-200K"), (400_000, "200-400K"))
 _READS = ("workspace_read_file", "workspace_read_files", "view_image", "skill_read_subskill",
-          "unreal__describe_toolset", "ducky_read_tool_spill", "get_verse_api", "search_verse_digest")
+          "unreal__describe_toolset", "unreal__describe_toolsets", "unreal__describe_tools", "ducky_read_tool_spill", "get_verse_api", "search_verse_digest")
 
 
 def claude_log_dir(project_root: str, home: str = "") -> Path:

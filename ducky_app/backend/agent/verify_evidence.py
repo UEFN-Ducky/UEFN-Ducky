@@ -28,7 +28,7 @@ CHECK_TOOLS = frozenset(
         "get_verse_editables",
         "inspect_verse_device",
         "device_graph_audit",
-        "GetDeviceProperties",
+        "ListClassicDeviceOptions",
         "take_high_res_screenshot",
         "verse_test_run",
         "verse_test_results",
@@ -359,7 +359,7 @@ def fake_verify_warning(assistant_message: dict[str, Any] | None) -> str | None:
     return (
         "This reply claims the work is verified / compiled / wired / PASS, but no "
         "check tool returned ok this turn. Run workspace_compile_verse, "
-        "get_verse_editables, GetDeviceProperties, verse_test_run, "
+        "get_verse_editables, ListClassicDeviceOptions, verse_test_run, "
         "validate_uefn_asset, take_high_res_screenshot, or changeset_list first."
     )
 

@@ -22,7 +22,7 @@ use crate::tools::Run;
 
 type Task = Map<String, Value>;
 
-const NO_EVIDENCE: &str = "No check tool returned ok this turn. Run workspace_compile_verse, get_verse_editables, GetDeviceProperties, verse_test_run, validate_uefn_asset, take_high_res_screenshot, or changeset_list before claiming verified.";
+const NO_EVIDENCE: &str = "No check tool returned ok this turn. Run workspace_compile_verse, get_verse_editables, ListClassicDeviceOptions, verse_test_run, validate_uefn_asset, take_high_res_screenshot, or changeset_list before claiming verified.";
 
 /// The tools here, in `tools::table()`'s shape.
 pub fn tools() -> HashMap<&'static str, Run> {

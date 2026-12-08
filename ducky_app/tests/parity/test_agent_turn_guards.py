@@ -85,8 +85,8 @@ def test_reply_guards_match(rust_store, monkeypatch, reply, turn, undone) -> Non
 _RESULTS = [
     ("workspace_compile_verse", {}, {"content": [{"type": "text", "text": "{\"ok\": true, \"data\": \"built\"}"}]}),
     ("workspace_compile_verse", {}, {"content": [{"type": "text", "text": "ok: false\nerror: \"3 errors\""}], "isError": False}),
-    ("ducky_call_tool", {"name": "GetDeviceProperties"}, "Error: no device"),
-    ("unreal__call_tool", {"tool_name": "Devices.GetDeviceProperties"}, {"result": "{\"ok\": true}"}),
+    ("ducky_call_tool", {"name": "ListClassicDeviceOptions"}, "Error: no device"),
+    ("unreal__call_tool", {"tool_name": "Devices.ListClassicDeviceOptions"}, {"result": "{\"ok\": true}"}),
     ("ducky_terminal_run", {}, [{"ok": True, "exit_code": 0}, {"type": "text", "text": "{\"ok\": true, \"exit_code\": 2}"}]),
     ("ping", {}, {"isError": True, "content": []}),
 ]

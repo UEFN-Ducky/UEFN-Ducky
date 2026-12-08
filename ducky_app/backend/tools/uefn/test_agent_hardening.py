@@ -96,7 +96,7 @@ def test_hard_rules_place_like_content_drawer():
 
 def test_agents_clean_their_own_scratch_and_commit_as_they_go() -> None:
     assert "Clean your own scratch (HARD)" in AGENT_HARD_RULES
-    assert "VerseToolset.VerseToolset.Delete" in AGENT_HARD_RULES
+    assert "SolarisEditor.VerseSourceEditorSubsystem.Delete" in AGENT_HARD_RULES  # 44.00 name
     assert "never a chore for the person" in AGENT_HARD_RULES
     assert "commit and push each repo as you finish" in AGENT_HARD_RULES
     # Fortnite catalog is allowed; the cook bug is placement method, not the folder.
@@ -110,8 +110,11 @@ def test_hard_rules_verse_devices_stay_hidden():
 
 def test_hard_rules_never_scale_fortnite_devices():
     assert "Never scale Fortnite Creative devices" in AGENT_HARD_RULES
-    assert "SetDeviceProperty" in AGENT_HARD_RULES
+    assert "SetClassicDeviceOption" in AGENT_HARD_RULES
     assert "Width" in AGENT_HARD_RULES
+    # 44.00 removed these; an agent that reads them gets "not found".
+    for gone in ("SetDeviceProperty", "GetDeviceProperties", "PlaceDevice", "execute_tool_script"):
+        assert gone not in AGENT_HARD_RULES
     # Enforced in code: the MCP tool refuses named devices, the listener checks the class.
     assert "CREATIVE_DEVICE_SCALE_REFUSED" in _tool_source("uefn/actors.py", "set_actor_transform")
     actors = (

@@ -178,7 +178,7 @@ impl NestedPool {
         let limit = if uefn_call { Some(deadline.unwrap_or_else(|| epic_call_limit(crate::bridge::gateway::epic_tool_heavy(tool, arguments)))) } else if epic { None } else { Some(deadline.unwrap_or(TOOL_TIMEOUT_S)) };
         let arguments = if arguments.is_object() { arguments.clone() } else { json!({}) };
         // An instance-array write is cleared first (`epic_array_set`); one deadline for all steps.
-        let sequence = if epic { super::epic_array_set::expand_epic_call(tool, &arguments) } else { vec![arguments] };
+        let sequence = if epic { super::epic_array_set::expand_epic_call(tool, &arguments) } else { vec![arguments.clone()] };
         let begun = std::time::Instant::now();
         let mut answer = Err(Failure::Late);
         for (index, step) in sequence.iter().enumerate() {
@@ -225,7 +225,8 @@ impl NestedPool {
                 let text = content_text(&result["content"]);
                 if epic && epic_not_found(&text) {
                     let trimmed: String = text.trim().chars().take(4000).collect();
-                    return Err(format!("Epic MCP: {trimmed}"));
+                    let hint = super::epic_renames::removed_tool_hint(&arguments);
+                    return Err(if hint.is_empty() { format!("Epic MCP: {trimmed}") } else { format!("Epic MCP: {trimmed}\nHint: {hint}") });
                 }
                 if result["isError"] == true {
                     let trimmed: String = text.trim().chars().take(4000).collect();
@@ -245,7 +246,7 @@ impl Default for NestedPool {
 
 /// `client_pool._EPIC_NOT_FOUND`: Epic's plain-text answer for an unknown toolset or tool.
 fn epic_not_found(text: &str) -> bool {
-    static RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\s*(?:Error:\s*)?(?:(?:Toolset|Tool) '[^']+' not found|Unknown tool \S+)").expect("pattern"));
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"^\s*(?:Error:\s*)?(?:(?:Toolset|Tool) '[^']+' not found|Unknown tool \S+|Function "[^"]+" is no longer available)"#).expect("pattern"));
     RE.is_match(text)
 }
 
@@ -258,6 +259,7 @@ mod tests {
         assert_eq!(content_text(&json!([{"type": "text", "text": "a"}, {"type": "image", "data": "x"}, {"type": "text", "text": "b"}])), "a\nb");
         assert!(epic_not_found("Toolset 'X.Y' not found"));
         assert!(!epic_not_found("log: Toolset 'X.Y' not found"));
+        assert!(epic_not_found("Function \"PlaceDevice\" is no longer available."));
         assert_eq!(py_dumps(&[("ok", json!(false)), ("m", json!("é"))]), "{\"ok\": false, \"m\": \"\\u00e9\"}");
     }
 }

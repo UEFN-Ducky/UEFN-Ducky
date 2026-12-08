@@ -13,7 +13,7 @@ DEFAULT_QUERY_LIMIT = 200
 
 CREATIVE_DEVICE_SCALE_REFUSED = (
     "Refused: Creative devices break when scaled. "
-    "Resize with SetDeviceProperty Width/Height/Depth."
+    "Resize with SetClassicDeviceOption Width/Height/Depth."
 )
 # Last path segment, minus the Blueprint ``_C`` and Outliner ``_N`` suffixes.
 _ACTOR_SUFFIX = re.compile(r"(_C)?(_\d+)?$", re.IGNORECASE)
@@ -172,12 +172,12 @@ def set_actor_transform(
     scale: Optional[list[float]] = None,
     pretty: bool = False,
 ) -> str:
-    """Move, rotate or scale an actor. Never scales Creative devices (resize with SetDeviceProperty).
+    """Move, rotate or scale an actor. Never scales Creative devices (resize with SetClassicDeviceOption).
 
     Scale is for props, meshes, and custom assets only. Fortnite Creative
     devices (buttons, triggers, volumes, barriers, pads, granters, Island
     Settings) refuse scale — resize those via Details Width/Height/zone
-    with SetDeviceProperty. Location and rotation are fine on devices.
+    with SetClassicDeviceOption. Location and rotation are fine on devices.
     """
     # The listener checks the real class too; this catches the named cases without a round-trip.
     if _is_rescale(scale) and _is_creative_device_name(actor_path):

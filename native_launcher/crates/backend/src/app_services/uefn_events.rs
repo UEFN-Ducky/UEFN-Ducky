@@ -19,7 +19,8 @@ use crate::store::kv;
 type Fields = Map<String, Value>;
 
 const RELEASE_TTL: Duration = Duration::from_secs(300);
-const DESCRIBE_TOOLS: [&str; 2] = ["list_toolsets", "describe_toolset"];
+/// 43.x `describe_toolset`; 44.00 `describe_toolsets` and `describe_tools`.
+const DESCRIBE_TOOLS: [&str; 4] = ["list_toolsets", "describe_toolset", "describe_toolsets", "describe_tools"];
 
 static RELEASE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 /// state -> the UTC day already sent, so a probe reads no database.
