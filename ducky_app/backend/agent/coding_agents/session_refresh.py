@@ -230,7 +230,7 @@ def take_agent_request(conv: Any) -> tuple[str, bool]:
 
     ``ducky_fresh_session`` wins over ``ducky_compact_session``; both requests are used up."""
     from backend.store.repos import kv
-    from frontend.ui_web.context_limit import _measure_base_next, clear_request, requested_handoff
+    from frontend.ui_web.context_limit import clear_request, measure_base_next, requested_handoff
 
     conv_id = str(getattr(conv, "id", "") or "")
     compact_key = f"compact_session:{conv_id}"
@@ -244,7 +244,7 @@ def take_agent_request(conv: Any) -> tuple[str, bool]:
     if handoff is None:
         return "", compact
     clear_request(conv_id)
-    _measure_base_next(conv_id)
+    measure_base_next(conv_id)
     return asked_fresh_text(handoff, conv), False
 
 

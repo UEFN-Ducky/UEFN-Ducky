@@ -198,10 +198,11 @@ def test_a_fresh_session_request_is_kept_until_used(monkeypatch):
 def test_fresh_session_tool_asks_for_the_calling_chat(monkeypatch):
     import json
 
-    from backend.tools.panel import ducky_panel as panel
+    from backend.tools.panel import ducky_panel
+    from backend.tools.panel import panel_sessions as panel
 
     asked = []
-    monkeypatch.setattr(panel, "_resolve_sender", lambda sender: "m1")
+    monkeypatch.setattr(ducky_panel, "_resolve_sender", lambda sender: "m1")
     monkeypatch.setattr(cl, "request_fresh", lambda cid, text: asked.append((cid, text)))
     out = json.loads(panel.ducky_fresh_session("  Done A; next B.  "))
     assert out["status"] == "after_this_turn" and asked == [("m1", "Done A; next B.")]

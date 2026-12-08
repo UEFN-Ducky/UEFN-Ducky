@@ -136,7 +136,7 @@ def _fresh_base(conv_id: str, used: int) -> int:
         return 0
 
 
-def _measure_base_next(conv_id: str) -> None:
+def measure_base_next(conv_id: str) -> None:
     """After a reset: the next check records the fresh session's size as its base."""
     try:
         from backend.store.repos import kv
@@ -240,7 +240,7 @@ def start_fresh(conv_id: str, next_text: str, *, used: int = 0, limit: int = 0, 
     except Exception:
         go_on(next_text)
         return False
-    _measure_base_next(conv_id)
+    measure_base_next(conv_id)
     cap = max(4_000, int(limit * HANDOFF_SHARE) * 4)  # chars: about 4 per token
     text = (build_recycle_spawn_message(handoff[:cap], next_text, max_chars=cap + len(next_text) + 1_000)
             if handoff.strip() else next_text)
