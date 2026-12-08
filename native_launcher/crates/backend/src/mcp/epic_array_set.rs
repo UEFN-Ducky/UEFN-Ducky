@@ -162,10 +162,12 @@ mod tests {
         let calls = expand_epic_call("call_tool", &args);
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0]["arguments"]["values"], json!({"PerInstanceSMData": []}));
-        assert_eq!(calls[1], args);
-        // Encoded arguments stay encoded, as Python's json.dumps writes them.
+        // The write itself, in the shape 44.00 takes (toolset apart from the tool).
+        assert_eq!(calls[1], json!({"tool_name": "SetProperties", "toolset_name": "EditorToolset", "arguments": args["arguments"]}));
+        // JSON-text arguments go out as an object (44.00 refuses text); encoded values stay
+        // encoded, as Python's json.dumps writes them.
         let encoded = json!({"tool_name": "set_properties", "arguments": "{\"values\": \"{\\\"perInstanceSMData\\\": [1]}\"}"});
-        assert_eq!(expand_epic_call("call_tool", &encoded)[0]["arguments"], json!("{\"values\": \"{\\\"perInstanceSMData\\\": []}\"}"));
+        assert_eq!(expand_epic_call("call_tool", &encoded)[0]["arguments"], json!({"values": "{\"perInstanceSMData\": []}"}));
         assert_eq!(expand_epic_call("call_tool", &json!({"tool_name": "SetProperties", "arguments": {"values": {"PerInstanceSMData": []}}})).len(), 1);
         assert_eq!(expand_epic_call("list_toolsets", &args), vec![args.clone()]);
     }

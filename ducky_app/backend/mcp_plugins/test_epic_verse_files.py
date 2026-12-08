@@ -245,6 +245,15 @@ def test_island_package_is_empty_for_a_folder_project_or_a_dead_session(island, 
     assert evf.island_package(island.root) == ""
 
 
+def test_the_44_root_listing_finds_the_package_after_read_only_entries(island, monkeypatch) -> None:
+    # Live 44.00 (Dec 8 2026): the root lists the GUID package, its read-only Assets view and the digests.
+    rows = [{"name": "/Built-in Digests", "type": "Directory"},
+            {"name": "/me@fortnite.com/Isle (Isle/Assets)", "type": "Directory"},
+            {"name": "/Isle", "type": "Directory"}]
+    monkeypatch.setattr(evf, "_call", lambda tool, arguments, timeout: json.dumps({"returnValue": rows}))
+    assert evf.island_package(island.root) == "/Isle"
+
+
 def test_verse_paths_are_content_relative_under_the_package(island) -> None:
     assert evf.verse_path("/Isle", island.root, island.probe / "Sub" / "b.verse") == "/Isle/Verse/Probe/Sub/b.verse"
 

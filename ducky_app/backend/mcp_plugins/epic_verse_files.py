@@ -82,9 +82,10 @@ def island_package(project_root: Path) -> str:
         return ""
     for row in listing if isinstance(listing, list) else []:
         name = str((row or {}).get("name") or "") if isinstance(row, dict) else ""
-        # The island's own package; read-only digests are named like "/Verse.org (Verse)".
-        if name.startswith("/") and " (" not in name:
-            return name if is_island_identity(project_root, name.strip("/")) else ""
+        # The island's own package (44.00: its GUID, the .uplugin stem); read-only entries are
+        # "/<verse path> (<guid>/Assets)" and "/Built-in Digests" (43.x: "/Verse.org (Verse)").
+        if name.startswith("/") and " (" not in name and is_island_identity(project_root, name.strip("/")):
+            return name
     return ""
 
 

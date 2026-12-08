@@ -6,7 +6,8 @@ UEFN 44.00 (Dec 5 2026) renamed ``VerseToolset.VerseToolset`` to
 ``ValkyrieFortniteToolset.DeviceToolset`` to ``CreativeDeviceTools.CreativeDeviceSubsystem``
 with the same arguments, and folded ``ValkyrieToolset.EntityToolset`` / ``PrefabToolset`` into
 ``EntityEditor.SceneGraphEditorSubsystem`` (``FindEntities`` became ``ListEntities``). Agents and skills still send the old names, and 44.00 refuses them,
-unknown arguments included, so ``rename_epic_call`` rewrites such a call before it goes out.
+unknown arguments included, so ``rename_epic_call`` rewrites such a call before it goes out. It
+also sends every call the way 44.00 takes it (short ``tool_name``, ``arguments`` an object).
 
 Tools 44.00 removed with no same-shape replacement (``PlaceDevice``, the generic device
 property tools, the component property tools, ``ProgrammaticToolset``) are not guessed at: Epic answers "not found" and
@@ -103,44 +104,48 @@ def _split(args: dict[str, Any]) -> tuple[str, str, bool]:
 
 
 def _rename_keys(arguments: Any) -> Any:
-    """The arguments with ``DestPath`` keys renamed in place; JSON text stays JSON text."""
-    encoded = isinstance(arguments, str)
-    if encoded:
-        try:
-            arguments = json.loads(arguments)
-        except ValueError:
-            return None
+    """The arguments with ``DestPath`` keys renamed in place; anything else as it is."""
     if not isinstance(arguments, dict) or not any(key in _VERSE_ARGS for key in arguments):
-        return None
-    renamed = {_VERSE_ARGS.get(key, key): value for key, value in arguments.items()}
-    return json.dumps(renamed) if encoded else renamed
+        return arguments
+    return {_VERSE_ARGS.get(key, key): value for key, value in arguments.items()}
+
+
+def _as_object(arguments: Any) -> Any:
+    """JSON text that holds an object, as that object (44.00: "Expected object parameter: arguments")."""
+    if not isinstance(arguments, str):
+        return arguments
+    try:
+        parsed = json.loads(arguments)
+    except ValueError:
+        return arguments
+    return parsed if isinstance(parsed, dict) else arguments
 
 
 def rename_epic_call(args: Any) -> Any:
-    """``call_tool`` arguments naming a 43.x toolset, tool or argument, in 44.00's names."""
+    """``call_tool`` arguments as 44.00 takes them: 43.x toolset, tool and argument names in
+    44.00's, ``tool_name`` short with its toolset in ``toolset_name`` (44.00 answers "Tool
+    'Toolset.Tool' not found" otherwise) and ``arguments`` an object, not JSON text."""
     if not isinstance(args, dict):
         return args
-    toolset, tool, qualified = _split(args)
+    toolset, tool, _qualified = _split(args)
+    if toolset and tool.startswith(toolset + "."):
+        tool = tool[len(toolset) + 1:]
+    arguments = _as_object(args.get("arguments"))
     if toolset in _OLD_VERSE or toolset == VERSE_SOURCE:
-        new_toolset, new_tool = VERSE_SOURCE, _VERSE_TOOLS.get(tool, tool)
-        new_arguments = _rename_keys(args.get("arguments"))
+        toolset, tool = VERSE_SOURCE, _VERSE_TOOLS.get(tool, tool)
+        arguments = _rename_keys(arguments)
     elif toolset in _OLD_DEVICES and tool in _MOVED_DEVICE_TOOLS:
-        new_toolset, new_tool, new_arguments = CREATIVE_DEVICES, tool, None
+        toolset = CREATIVE_DEVICES
     elif toolset in _OLD_SCENE and tool in _SCENE_TOOLS:
-        new_toolset, new_tool, new_arguments = SCENE_GRAPH, _SCENE_TOOLS[tool], None
-    else:
-        return args
-    if (new_toolset, new_tool) == (toolset, tool) and new_arguments is None:
-        return args
+        toolset, tool = SCENE_GRAPH, _SCENE_TOOLS[tool]
     out = dict(args)
-    if qualified:
-        out["tool_name"] = f"{new_toolset}.{new_tool}"
-    else:
-        out["toolset_name"] = new_toolset
-        out["tool_name"] = new_tool
-    if new_arguments is not None:
-        out["arguments"] = new_arguments
-    return out
+    if toolset:
+        out["toolset_name"] = toolset
+    if tool or "tool_name" in args:
+        out["tool_name"] = tool
+    if "arguments" in args:
+        out["arguments"] = arguments
+    return args if out == args else out
 
 
 def removed_tool_hint(args: Any) -> str:

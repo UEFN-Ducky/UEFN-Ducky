@@ -190,8 +190,9 @@ pub fn island_package(editor: &dyn Editor, root: &Path) -> String {
     }
     let Ok(text) = editor.verse_tool("ListFiles", json!({"path": "", "bRecursive": false}), LIST_TIMEOUT_S) else { return String::new() };
     let rows = return_value(&text);
-    // The island's own package; read-only digests are named like "/Verse.org (Verse)".
-    let name = rows.as_array().into_iter().flatten().filter_map(|row| row["name"].as_str()).find(|name| name.starts_with('/') && !name.contains(" ("));
+    // The island's own package (44.00: its GUID); read-only entries are "/<verse path> (<guid>/Assets)"
+    // and "/Built-in Digests" (43.x: "/Verse.org (Verse)").
+    let name = rows.as_array().into_iter().flatten().filter_map(|row| row["name"].as_str()).find(|name| name.starts_with('/') && !name.contains(" (") && *name != "/Built-in Digests");
     name.unwrap_or_default().to_string()
 }
 

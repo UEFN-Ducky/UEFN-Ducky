@@ -12,7 +12,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::store::pyjson::{dumps_ascii, pystr};
+use crate::store::pyjson::pystr;
 
 pub const VERSE_SOURCE: &str = "SolarisEditor.VerseSourceEditorSubsystem";
 pub const CREATIVE_DEVICES: &str = "CreativeDeviceTools.CreativeDeviceSubsystem";
@@ -101,45 +101,57 @@ fn split(args: &Map<String, Value>) -> (String, String, bool) {
     (toolset, tool, false)
 }
 
-/// `_rename_keys`: the arguments with `DestPath` keys renamed in place; JSON text stays text.
-fn rename_keys(arguments: Option<&Value>) -> Option<Value> {
-    let (parsed, encoded) = match arguments? {
-        Value::String(s) => (serde_json::from_str::<Value>(s).ok()?, true),
-        other => (other.clone(), false),
-    };
-    let object = parsed.as_object()?;
+/// `_rename_keys`: the arguments with `DestPath` keys renamed in place; anything else as it is.
+fn rename_keys(arguments: Value) -> Value {
+    let Some(object) = arguments.as_object() else { return arguments };
     if !object.keys().any(|key| verse_arg(key).is_some()) {
-        return None;
+        return arguments;
     }
-    let renamed: Map<String, Value> = object.iter().map(|(key, value)| (verse_arg(key).map_or_else(|| key.clone(), str::to_string), value.clone())).collect();
-    let renamed = Value::Object(renamed);
-    Some(if encoded { Value::String(dumps_ascii(&renamed)) } else { renamed })
+    Value::Object(object.iter().map(|(key, value)| (verse_arg(key).map_or_else(|| key.clone(), str::to_string), value.clone())).collect())
 }
 
-/// `rename_epic_call`: `call_tool` arguments naming a 43.x toolset, tool or argument, in 44.00's names.
+/// `_as_object`: JSON text that holds an object, as that object (44.00: "Expected object parameter: arguments").
+fn as_object(arguments: &Value) -> Value {
+    match arguments {
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(parsed) if parsed.is_object() => parsed,
+            _ => arguments.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// `rename_epic_call`: `call_tool` arguments as 44.00 takes them: 43.x toolset, tool and argument
+/// names in 44.00's, `tool_name` short with its toolset in `toolset_name` (44.00 answers "Tool
+/// 'Toolset.Tool' not found" otherwise) and `arguments` an object, not JSON text.
 pub fn rename_epic_call(args: &Value) -> Value {
     let Some(object) = args.as_object() else { return args.clone() };
-    let (toolset, tool, qualified) = split(object);
-    let (new_toolset, new_tool, new_arguments) = if OLD_VERSE.contains(&toolset.as_str()) || toolset == VERSE_SOURCE {
-        (VERSE_SOURCE, verse_tool(&tool).to_string(), rename_keys(object.get("arguments")))
+    let (mut toolset, mut tool, _qualified) = split(object);
+    if !toolset.is_empty() {
+        if let Some(short) = tool.strip_prefix(&format!("{toolset}.")) {
+            tool = short.to_string();
+        }
+    }
+    let mut arguments = object.get("arguments").map(as_object);
+    if OLD_VERSE.contains(&toolset.as_str()) || toolset == VERSE_SOURCE {
+        toolset = VERSE_SOURCE.to_string();
+        tool = verse_tool(&tool).to_string();
+        arguments = arguments.map(rename_keys);
     } else if OLD_DEVICES.contains(&toolset.as_str()) && MOVED_DEVICE_TOOLS.contains(&tool.as_str()) {
-        (CREATIVE_DEVICES, tool.clone(), None)
+        toolset = CREATIVE_DEVICES.to_string();
     } else if let Some(renamed) = OLD_SCENE.contains(&toolset.as_str()).then(|| scene_tool(&tool)).flatten() {
-        (SCENE_GRAPH, renamed.to_string(), None)
-    } else {
-        return args.clone();
-    };
-    if new_toolset == toolset && new_tool == tool && new_arguments.is_none() {
-        return args.clone();
+        let renamed = renamed.to_string();
+        toolset = SCENE_GRAPH.to_string();
+        tool = renamed;
     }
     let mut out = object.clone();
-    if qualified {
-        out.insert("tool_name".into(), Value::String(format!("{new_toolset}.{new_tool}")));
-    } else {
-        out.insert("toolset_name".into(), Value::String(new_toolset.into()));
-        out.insert("tool_name".into(), Value::String(new_tool));
+    if !toolset.is_empty() {
+        out.insert("toolset_name".into(), Value::String(toolset));
     }
-    if let Some(arguments) = new_arguments {
+    if !tool.is_empty() || object.contains_key("tool_name") {
+        out.insert("tool_name".into(), Value::String(tool));
+    }
+    if let Some(arguments) = arguments {
         out.insert("arguments".into(), arguments);
     }
     Value::Object(out)
@@ -197,7 +209,9 @@ mod tests {
         let out = rename_epic_call(&json!({"toolset_name": "VerseToolset.VerseToolset", "tool_name": "Move", "arguments": {"sourcePath": "/a.verse", "destPath": "/b.verse"}}));
         assert_eq!(out, json!({"toolset_name": VERSE_SOURCE, "tool_name": "Move", "arguments": {"sourcePath": "/a.verse", "destinationPath": "/b.verse"}}));
         let grep = rename_epic_call(&json!({"tool_name": "VerseToolset.VerseToolset.Grep", "arguments": "{\"pattern\": \"x\"}"}));
-        assert_eq!(grep, json!({"tool_name": format!("{VERSE_SOURCE}.SearchFiles"), "arguments": "{\"pattern\": \"x\"}"}));
+        assert_eq!(grep, json!({"tool_name": "SearchFiles", "arguments": {"pattern": "x"}, "toolset_name": VERSE_SOURCE}));
+        let doubled = rename_epic_call(&json!({"toolset_name": "EditorToolset.LevelToolset", "tool_name": "EditorToolset.LevelToolset.FindActors"}));
+        assert_eq!(doubled, json!({"toolset_name": "EditorToolset.LevelToolset", "tool_name": "FindActors"}));
         let device = rename_epic_call(&json!({"toolset_name": "ValkyrieFortniteToolset.DeviceToolset", "tool_name": "SetClassicDeviceOption", "arguments": {}}));
         assert_eq!(device["toolset_name"], CREATIVE_DEVICES);
         let found = rename_epic_call(&json!({"toolset_name": "ValkyrieToolset.EntityToolset", "tool_name": "FindEntities", "arguments": {}}));
