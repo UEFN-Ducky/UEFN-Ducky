@@ -174,7 +174,9 @@ def test_coding_agents_get_one_fixed_uefn_line(monkeypatch, folder, online):
 # no memory). It reached about 9,000 tokens with nobody deciding it should. Smaller always passes;
 # raise a number only when the new text is worth sending on every call.
 # +347 (Nov 22 2026): the "Never stop with asked work left" core rule (hard_rules.CORE_RULES).
-PROMPT_CEILING_CHARS = {"island": 34_272, "folder": 27_910}
+# +191 island / +20 folder (Dec 8 2026): UEFN 44.00's longer Epic tool names in the rules
+# (SolarisEditor.VerseSourceEditorSubsystem, ListClassicDeviceOptions, execute_python chaining).
+PROMPT_CEILING_CHARS = {"island": 34_463, "folder": 27_930}
 
 
 @pytest.mark.parametrize("kind", ["island", "folder"])
