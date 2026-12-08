@@ -52,3 +52,21 @@ def test_removed_tools_name_their_replacement() -> None:
     assert "SceneGraphEditorSubsystem" in removed_tool_hint({"toolset_name": "ValkyrieToolset.EntityToolset", "tool_name": "X"})
     assert removed_tool_hint({"toolset_name": "EditorToolset.LevelToolset", "tool_name": "AddToSceneFromAsset"}) == ""
     assert removed_tool_hint("not a dict") == ""
+
+
+def test_old_entity_and_prefab_calls_go_to_the_scene_graph_subsystem() -> None:
+    found = rename_epic_call({"toolset_name": "ValkyrieToolset.EntityToolset", "tool_name": "FindEntities", "arguments": {}})
+    assert (found["toolset_name"], found["tool_name"]) == ("EntityEditor.SceneGraphEditorSubsystem", "ListEntities")
+    prefab = rename_epic_call({"tool_name": "ValkyrieToolset.PrefabToolset.GetPrefab", "arguments": {}})
+    assert prefab["tool_name"] == "EntityEditor.SceneGraphEditorSubsystem.GetPrefab"
+    # Component properties moved to ObjectToolset with other arguments: sent as they are, then a hint.
+    prop = {"toolset_name": "ValkyrieToolset.EntityToolset", "tool_name": "SetComponentProperty", "arguments": {}}
+    assert rename_epic_call(prop) is prop
+    assert "EditorToolset.ObjectToolset.SetProperties" in removed_tool_hint(prop)
+
+
+def test_a_verse_build_in_its_own_toolset_is_heavy() -> None:
+    from backend.mcp_plugins.epic import epic_tool_heavy
+
+    assert epic_tool_heavy("call_tool", {"toolset_name": "SolarisEditor.VerseSourceEditorSubsystem", "tool_name": "BuildAll"})
+    assert not epic_tool_heavy("call_tool", {"toolset_name": "SolarisEditor.VerseSourceEditorSubsystem", "tool_name": "ReadFile"})

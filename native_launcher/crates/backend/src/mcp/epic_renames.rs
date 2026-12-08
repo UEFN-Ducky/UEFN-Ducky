@@ -4,7 +4,9 @@
 //! `SolarisEditor.VerseSourceEditorSubsystem` (`Grep` became `SearchFiles`; `Copy` and `Move`
 //! take `DestinationPath` for `DestPath`) and moved the classic-device tools of
 //! `ValkyrieFortniteToolset.DeviceToolset` to `CreativeDeviceTools.CreativeDeviceSubsystem`
-//! with the same arguments. Agents and skills still send the old names and 44.00 refuses
+//! with the same arguments, and folded `ValkyrieToolset.EntityToolset` / `PrefabToolset` into
+//! `EntityEditor.SceneGraphEditorSubsystem` (`FindEntities` became `ListEntities`). Agents and
+//! skills still send the old names and 44.00 refuses
 //! them, so [`rename_epic_call`] rewrites such a call before it goes out. Tools removed with
 //! no same-shape replacement get [`removed_tool_hint`] after Epic's "not found".
 
@@ -31,6 +33,41 @@ const MOVED_DEVICE_TOOLS: [&str; 8] = [
     "AddEventBinding",
     "RemoveEventBinding",
 ];
+
+const OLD_SCENE: [&str; 2] = ["ValkyrieToolset.EntityToolset", "ValkyrieToolset.PrefabToolset"];
+/// Entity / Prefab tools 44.00's Scene Graph subsystem has under the same name.
+const SCENE_SAME: [&str; 19] = [
+    "AddComponent",
+    "CreateEntity",
+    "DeleteEntity",
+    "GetComponents",
+    "GetEntityTransform",
+    "ListComponentClasses",
+    "ListEntityClasses",
+    "RemoveComponent",
+    "RenameEntity",
+    "ReparentEntity",
+    "SetEntityTransform",
+    "ApplyPrefabEdits",
+    "BreakPrefabInstance",
+    "CreatePrefab",
+    "CreatePrefabFromEntities",
+    "GetPrefab",
+    "GetPrefabForEntity",
+    "GetPrefabOverrides",
+    "ResetPrefabInstance",
+];
+
+/// `_SCENE_TOOLS`: the 44.00 name of an Entity / Prefab tool, None when it has none.
+fn scene_tool(tool: &str) -> Option<&str> {
+    if tool == "FindEntities" {
+        Some("ListEntities")
+    } else if SCENE_SAME.contains(&tool) {
+        Some(tool)
+    } else {
+        None
+    }
+}
 
 fn verse_tool(tool: &str) -> &str {
     if tool == "Grep" { "SearchFiles" } else { tool }
@@ -87,6 +124,8 @@ pub fn rename_epic_call(args: &Value) -> Value {
         (VERSE_SOURCE, verse_tool(&tool).to_string(), rename_keys(object.get("arguments")))
     } else if OLD_DEVICES.contains(&toolset.as_str()) && MOVED_DEVICE_TOOLS.contains(&tool.as_str()) {
         (CREATIVE_DEVICES, tool.clone(), None)
+    } else if let Some(renamed) = OLD_SCENE.contains(&toolset.as_str()).then(|| scene_tool(&tool)).flatten() {
+        (SCENE_GRAPH, renamed.to_string(), None)
     } else {
         return args.clone();
     };
@@ -133,6 +172,11 @@ pub fn removed_tool_hint(args: &Value) -> String {
         ),
         "executetoolscript" => execute_python(),
         "getexecutionenvironment" => format!("read {PYTHON_SCRIPTING}.read_me"),
+        "getcomponentproperty" => format!("read it with {OBJECT}.GetProperties on the component (handles from {SCENE_GRAPH}.GetComponents)"),
+        "setcomponentproperty" => {
+            format!("set it with {OBJECT}.SetProperties on the component (values as JSON text; handles from {SCENE_GRAPH}.GetComponents)")
+        }
+        "listcomponentproperties" => format!("list them with {OBJECT}.ListProperties on the component"),
         _ => match toolset.as_str() {
             "editor_toolset.toolsets.programmatic.ProgrammaticToolset" => execute_python(),
             "ValkyrieToolset.EntityToolset" | "ValkyrieToolset.PrefabToolset" => format!("use {SCENE_GRAPH}"),
@@ -156,6 +200,11 @@ mod tests {
         assert_eq!(grep, json!({"tool_name": format!("{VERSE_SOURCE}.SearchFiles"), "arguments": "{\"pattern\": \"x\"}"}));
         let device = rename_epic_call(&json!({"toolset_name": "ValkyrieFortniteToolset.DeviceToolset", "tool_name": "SetClassicDeviceOption", "arguments": {}}));
         assert_eq!(device["toolset_name"], CREATIVE_DEVICES);
+        let found = rename_epic_call(&json!({"toolset_name": "ValkyrieToolset.EntityToolset", "tool_name": "FindEntities", "arguments": {}}));
+        assert_eq!((found["toolset_name"].as_str(), found["tool_name"].as_str()), (Some(SCENE_GRAPH), Some("ListEntities")));
+        let property = json!({"toolset_name": "ValkyrieToolset.EntityToolset", "tool_name": "SetComponentProperty", "arguments": {}});
+        assert_eq!(rename_epic_call(&property), property);
+        assert!(removed_tool_hint(&property).contains("ObjectToolset.SetProperties"));
         let placed = json!({"toolset_name": "ValkyrieFortniteToolset.DeviceToolset", "tool_name": "PlaceDevice", "arguments": {}});
         assert_eq!(rename_epic_call(&placed), placed);
         assert!(removed_tool_hint(&placed).contains("AddToSceneFromAsset"));

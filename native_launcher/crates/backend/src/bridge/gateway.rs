@@ -154,7 +154,10 @@ pub fn epic_tool_heavy(tool: &str, arguments: &Value) -> bool {
         Value::Object(_) => arguments["arguments"].clone(),
         _ => json!({}),
     };
-    is_heavy_op(arguments["tool_name"].as_str().unwrap_or_default(), &inner)
+    let tool = arguments["tool_name"].as_str().unwrap_or_default();
+    // 44.00: Verse's BuildAll sits in SolarisEditor.VerseSourceEditorSubsystem, named apart from the tool.
+    let verse_build = arguments["toolset_name"].as_str().unwrap_or_default().to_lowercase().contains("verse") && tool.to_lowercase().contains("build");
+    verse_build || is_heavy_op(tool, &inner)
 }
 
 #[cfg(test)]
@@ -165,6 +168,8 @@ mod tests {
     fn heavy_ops() {
         assert!(is_heavy_op("execute_python", &json!({})));
         assert!(is_heavy_op("VerseToolset.Build", &json!({})));
+        assert!(epic_tool_heavy("call_tool", &json!({"toolset_name": "SolarisEditor.VerseSourceEditorSubsystem", "tool_name": "BuildAll"})));
+        assert!(!epic_tool_heavy("call_tool", &json!({"toolset_name": "SolarisEditor.VerseSourceEditorSubsystem", "tool_name": "ReadFile"})));
         assert!(is_heavy_op("FindActors", &json!({"limit": 5})));
         assert!(!is_heavy_op("FindActors", &json!({"class": "Light"})));
         assert!(!is_heavy_op("get_level_info", &json!({})));

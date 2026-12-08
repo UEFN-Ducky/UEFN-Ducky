@@ -4,11 +4,12 @@ UEFN 44.00 (Dec 5 2026) renamed ``VerseToolset.VerseToolset`` to
 ``SolarisEditor.VerseSourceEditorSubsystem`` (``Grep`` became ``SearchFiles``; ``Copy`` and
 ``Move`` take ``DestinationPath`` for ``DestPath``) and moved the classic-device tools of
 ``ValkyrieFortniteToolset.DeviceToolset`` to ``CreativeDeviceTools.CreativeDeviceSubsystem``
-with the same arguments. Agents and skills still send the old names, and 44.00 refuses them,
+with the same arguments, and folded ``ValkyrieToolset.EntityToolset`` / ``PrefabToolset`` into
+``EntityEditor.SceneGraphEditorSubsystem`` (``FindEntities`` became ``ListEntities``). Agents and skills still send the old names, and 44.00 refuses them,
 unknown arguments included, so ``rename_epic_call`` rewrites such a call before it goes out.
 
 Tools 44.00 removed with no same-shape replacement (``PlaceDevice``, the generic device
-property tools, ``ProgrammaticToolset``) are not guessed at: Epic answers "not found" and
+property tools, the component property tools, ``ProgrammaticToolset``) are not guessed at: Epic answers "not found" and
 ``removed_tool_hint`` names what to call instead. Rust: ``src/mcp/epic_renames.rs``.
 """
 
@@ -36,6 +37,18 @@ _MOVED_DEVICE_TOOLS = frozenset({
     "AddEventBinding",
     "RemoveEventBinding",
 })
+_OLD_SCENE = frozenset({"ValkyrieToolset.EntityToolset", "ValkyrieToolset.PrefabToolset"})
+# Entity / Prefab tools 44.00's Scene Graph subsystem has under the same name (or renamed).
+_SCENE_TOOLS = {
+    **{name: name for name in (
+        "AddComponent", "CreateEntity", "DeleteEntity", "GetComponents", "GetEntityTransform",
+        "ListComponentClasses", "ListEntityClasses", "RemoveComponent", "RenameEntity", "ReparentEntity",
+        "SetEntityTransform", "ApplyPrefabEdits", "BreakPrefabInstance", "CreatePrefab",
+        "CreatePrefabFromEntities", "GetPrefab", "GetPrefabForEntity", "GetPrefabOverrides",
+        "ResetPrefabInstance",
+    )},
+    "FindEntities": "ListEntities",
+}
 _VERSE_TOOLS = {"Grep": "SearchFiles"}
 _VERSE_ARGS = {"destPath": "destinationPath", "DestPath": "DestinationPath"}
 
@@ -63,6 +76,14 @@ _REMOVED_TOOLS = {
     "setdeviceproperty": _SET_OPTION,
     "executetoolscript": _EXECUTE_PYTHON,
     "getexecutionenvironment": f"read {PYTHON_SCRIPTING}.read_me",
+    "getcomponentproperty": (
+        f"read it with {OBJECT}.GetProperties on the component (handles from {SCENE_GRAPH}.GetComponents)"
+    ),
+    "setcomponentproperty": (
+        f"set it with {OBJECT}.SetProperties on the component (values as JSON text; handles from "
+        f"{SCENE_GRAPH}.GetComponents)"
+    ),
+    "listcomponentproperties": f"list them with {OBJECT}.ListProperties on the component",
 }
 _REMOVED_TOOLSETS = {
     "editor_toolset.toolsets.programmatic.ProgrammaticToolset": _EXECUTE_PYTHON,
@@ -105,6 +126,8 @@ def rename_epic_call(args: Any) -> Any:
         new_arguments = _rename_keys(args.get("arguments"))
     elif toolset in _OLD_DEVICES and tool in _MOVED_DEVICE_TOOLS:
         new_toolset, new_tool, new_arguments = CREATIVE_DEVICES, tool, None
+    elif toolset in _OLD_SCENE and tool in _SCENE_TOOLS:
+        new_toolset, new_tool, new_arguments = SCENE_GRAPH, _SCENE_TOOLS[tool], None
     else:
         return args
     if (new_toolset, new_tool) == (toolset, tool) and new_arguments is None:

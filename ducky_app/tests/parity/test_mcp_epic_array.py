@@ -31,6 +31,9 @@ CASES = [
     ("call_tool", {"toolset_name": "SolarisEditor.VerseSourceEditorSubsystem", "tool_name": "Copy", "arguments": "not json"}),
     ("call_tool", {"toolset_name": "ValkyrieFortniteToolset.DeviceToolset", "tool_name": "AddEventBinding", "arguments": {}}),
     ("call_tool", {"toolset_name": "ValkyrieFortniteToolset.DeviceToolset", "tool_name": "PlaceDevice", "arguments": {}}),
+    ("call_tool", {"toolset_name": "ValkyrieToolset.EntityToolset", "tool_name": "FindEntities", "arguments": {"nameFilter": "x"}}),
+    ("call_tool", {"tool_name": "ValkyrieToolset.PrefabToolset.CreatePrefab", "arguments": "{}"}),
+    ("call_tool", {"toolset_name": "ValkyrieToolset.EntityToolset", "tool_name": "GetComponentProperty", "arguments": {}}),
 ]
 HINTS = [
     {"toolset_name": "ValkyrieFortniteToolset.DeviceToolset", "tool_name": "PlaceDevice"},
@@ -39,6 +42,8 @@ HINTS = [
     {"toolset_name": "editor_toolset.toolsets.programmatic.ProgrammaticToolset", "tool_name": "execute_tool_script"},
     {"toolset_name": "editor_toolset.toolsets.programmatic.ProgrammaticToolset", "tool_name": "other"},
     {"toolset_name": "ValkyrieToolset.PrefabToolset", "tool_name": "Spawn"},
+    {"toolset_name": "ValkyrieToolset.EntityToolset", "tool_name": "SetComponentProperty"},
+    {"tool_name": "list_component_properties"},
     {"toolset_name": "EditorToolset.LevelToolset", "tool_name": "AddToSceneFromAsset"},
     {},
     "text",

@@ -407,7 +407,10 @@ def epic_tool_heavy(tool_name: str, arguments: dict[str, Any] | None = None) -> 
             inner = json.loads(inner)
         except ValueError:
             inner = {}
-    return editor_gateway.is_heavy_op(str(args.get("tool_name") or ""), inner if isinstance(inner, dict) else {})
+    tool = str(args.get("tool_name") or "")
+    # 44.00: Verse's BuildAll sits in SolarisEditor.VerseSourceEditorSubsystem, named apart from the tool.
+    verse_build = "verse" in str(args.get("toolset_name") or "").lower() and "build" in tool.lower()
+    return verse_build or editor_gateway.is_heavy_op(tool, inner if isinstance(inner, dict) else {})
 
 
 def invalidate_epic_mcp_probe() -> None:
