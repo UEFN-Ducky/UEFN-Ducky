@@ -54,7 +54,7 @@ pub fn checkpoints(window: i64, shares: &[f64]) -> Vec<i64> {
 
 /// The highest checkpoint with `used >= checkpoint > last_told`: (level, tokens).
 pub fn crossed(used: i64, window: i64, last_told: i64, shares: &[f64]) -> Option<(usize, i64)> {
-    checkpoints(window, shares).into_iter().enumerate().filter(|(_, at)| used >= *at && *at > last_told).last()
+    checkpoints(window, shares).into_iter().enumerate().rfind(|(_, at)| used >= *at && *at > last_told)
 }
 
 /// `CONTEXT: keep - <reason>` in a reply, when the reason says something.
