@@ -173,6 +173,31 @@ def test_test_mcp_plugin(both) -> None:
     same(both, "test_mcp_plugin", "nope")
 
 
+def test_the_panel_test_sends_the_saved_key_and_a_new_one(rust_store) -> None:
+    """Settings → MCPs → Test connection read HTTP 401 for duckyos-site: Rust's session sent
+    no headers. A saved key goes with it, and a key saved later replaces it."""
+    from backend.agent.secrets import set_key
+    from backend.mcp_plugins.store import ensure_mcp_config
+
+    from .test_mcp_dispatch import FakeServer
+
+    site = FakeServer(auth="Bearer good")
+    try:
+        set_key("SITE_KEY", "good")
+        misc.mcp_servers_replace({"duckyos-site": {"type": "http", "url": site.url, "kind": "custom",
+                                                   "headers": {"Authorization": "Bearer ${SECRET:SITE_KEY}"}}})
+        ensure_mcp_config()
+        status, reply = rust_store.call("test_mcp_plugin", "duckyos-site")
+        assert status == 200 and reply["result"]["ok"] is True and reply["result"]["tool_count"] == 3, reply
+        saved = rust_store.call("save_mcp_server_connection", "duckyos-site", "http", site.url, "", None,
+                                [{"name": "Authorization", "value": "Bearer other"}])
+        assert saved[1]["result"]["ok"] is True, saved
+        status, reply = rust_store.call("test_mcp_plugin", "duckyos-site")
+        assert reply["result"]["ok"] is False and "401" in reply["result"]["error"], reply
+    finally:
+        site.close()
+
+
 @pytest.mark.parametrize("sid", ["nope", "web"])
 def test_get_mcp_diagnostics(both, sid) -> None:
     out = same(both, "get_mcp_diagnostics", sid, "agent", ignore=("correlation_id",))
