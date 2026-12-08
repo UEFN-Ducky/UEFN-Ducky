@@ -503,7 +503,7 @@ async fn store_context_limit(api: &Api, conv_id: &str, value: &str) -> Result<()
 
 /// `_resolve_ducky_profile`: by profile id, else by its unique case-insensitive name.
 /// Duplicate names are refused: never guess which of two same-named duckies.
-pub(super) async fn resolve_ducky_profile(api: &Api, ducky: &str) -> Result<Option<Value>, String> {
+pub(crate) async fn resolve_ducky_profile(api: &Api, ducky: &str) -> Result<Option<Value>, String> {
     let key = ducky.trim();
     if key.is_empty() {
         return Ok(None);
@@ -889,6 +889,12 @@ async fn find_or_make_group(api: &Arc<Api>, name: &str, folder_id: &str) -> Resu
     Ok(field(&made, "id"))
 }
 
+/// The group a workflow's chats are seated in.
+fn workflow_group_name(workflow: &str) -> String {
+    let workflow = workflow.trim();
+    if workflow.is_empty() { "Workflow runs".into() } else { format!("{workflow} runs") }
+}
+
 async fn spawn_chat(args: &Value, who: &Value) -> Out {
     let text = truncate(arg_str(args, "message").trim(), MAX_MESSAGE_CHARS);
     if text.is_empty() {
@@ -928,18 +934,26 @@ async fn spawn_chat(args: &Value, who: &Value) -> Out {
         let title = Some(field(conv, "title")).filter(|t| !t.is_empty()).unwrap_or_else(|| "Group".into());
         hub = find_or_make_group(&api, &title, &field(conv, "folder_id")).await?;
     }
-    if hub.is_empty() {
-        return Err("No group to seat this ducky in.".into());
+    // A workflow step with no chat: its chats go in one "<workflow> runs" group, reused per run.
+    let from_workflow = caller_conv.is_none() && crate::workflows::grants::in_workflow(who);
+    if hub.is_empty() && from_workflow {
+        hub = find_or_make_group(&api, &workflow_group_name(&crate::workflows::grants::workflow_name(who)), "").await?;
     }
-    require_own_team(&api, &hub, &me).await?;
+    if hub.is_empty() {
+        return Err("No group to seat this ducky in: pass group_id or folder_name.".into());
+    }
     let name = trimmed(args, "name");
     let as_leader = arg_bool(args, "as_leader");
     let lead_seat = as_leader || name.to_lowercase().starts_with("lead:");
-    if !lead_seat {
-        lead_if_leaderless(&api, &hub, &me).await?;
-    }
-    if spawn_needs_plan(&api, &me, &hub, &root).await {
-        return Ok(json!({"status": "not_sent", "sender": me, "reason": LEAD_NEEDS_PLAN}));
+    // A workflow is no team lead and has no plan.
+    if !from_workflow {
+        require_own_team(&api, &hub, &me).await?;
+        if !lead_seat {
+            lead_if_leaderless(&api, &hub, &me).await?;
+        }
+        if spawn_needs_plan(&api, &me, &hub, &root).await {
+            return Ok(json!({"status": "not_sent", "sender": me, "reason": LEAD_NEEDS_PLAN}));
+        }
     }
     let Some(profile) = resolve_ducky_profile(&api, &ducky).await? else {
         return Err(format!("No ducky named {}. Call ducky_list_duckies to see available duckies.", repr(&json!(ducky))));
@@ -1258,5 +1272,11 @@ mod tests {
         assert_eq!(sender(" a ", &json!({"conv_id": "me"})), "a");
         assert_eq!(sender("", &json!({"conv_id": "me"})), "me");
         assert_eq!(sender("", &json!({})), "");
+    }
+
+    #[test]
+    fn a_workflows_chats_share_one_group_per_workflow() {
+        assert_eq!(workflow_group_name(" Run until it passes "), "Run until it passes runs");
+        assert_eq!(workflow_group_name(""), "Workflow runs");
     }
 }

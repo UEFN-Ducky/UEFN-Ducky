@@ -137,9 +137,24 @@ async fn read_chat(args: &Value, _who: &Value) -> Out {
 
 async fn create_chat(args: &Value, _who: &Value) -> Out {
     let api = app()?;
-    let asked = fields([("folder_id", json!(arg_str(args, "folder_id"))), ("title", json!(arg_str(args, "title").trim()))]);
+    let mut asked = fields([("folder_id", json!(arg_str(args, "folder_id"))), ("title", json!(arg_str(args, "title").trim()))]);
+    let (ducky, model) = (arg_str(args, "ducky").trim().to_string(), arg_str(args, "model").trim().to_string());
+    if ducky.is_empty() && model.is_empty() {
+        let chat = Value::Object(for_teams::create_conversation(&api, &asked).await?);
+        return Ok(json!({"id": chat["id"], "title": chat["title"], "folder_id": chat["folder_id"]}));
+    }
+    // A chat for a ducky or a model never starts bare: an unknown one is refused before any chat exists.
+    let profile = if ducky.is_empty() {
+        None
+    } else {
+        Some(crate::agent::teams::tools::resolve_ducky_profile(&api, &ducky).await?.ok_or_else(|| format!("No ducky named {}. Call ducky_list_duckies to see available duckies.", crate::store::pyjson::repr(&json!(ducky))))?)
+    };
+    asked.extend(crate::agent::teams::seats::chat_fields(&api, profile.as_ref(), &model).await?);
     let chat = Value::Object(for_teams::create_conversation(&api, &asked).await?);
-    Ok(json!({"id": chat["id"], "title": chat["title"], "folder_id": chat["folder_id"]}))
+    Ok(json!({
+        "id": chat["id"], "title": chat["title"], "folder_id": chat["folder_id"],
+        "ducky_name": chat.get("ducky_name").cloned().unwrap_or(json!("")), "coding_agent": chat["coding_agent"], "model": chat["model"],
+    }))
 }
 
 async fn rename_chat(args: &Value, _who: &Value) -> Out {

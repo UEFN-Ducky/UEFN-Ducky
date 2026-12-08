@@ -1017,12 +1017,22 @@
   }
  },
  "ducky_create_chat": {
-  "description": "Create a new panel chat in the given folder (empty folder_id = sidebar root).",
+  "description": "Create a new panel chat in the given folder (empty folder_id = sidebar root).\n\n``ducky`` (profile name or id) and ``model`` (e.g. ``claude_code:claude-opus-5-5``) seat it:\nthe model wins over the ducky's own. An unknown ducky or model is refused, no chat made.",
   "input": {
    "properties": {
+    "ducky": {
+     "default": "",
+     "title": "Ducky",
+     "type": "string"
+    },
     "folder_id": {
      "default": "",
      "title": "Folder Id",
+     "type": "string"
+    },
+    "model": {
+     "default": "",
+     "title": "Model",
      "type": "string"
     },
     "pretty": {

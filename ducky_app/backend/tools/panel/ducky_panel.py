@@ -959,14 +959,33 @@ def ducky_read_chat(conv_id: str, project: str = "", pretty: bool = False) -> st
 
 
 @mcp.tool()
-def ducky_create_chat(folder_id: str = "", title: str = "", pretty: bool = False) -> str:
-    """Create a new panel chat in the given folder (empty folder_id = sidebar root)."""
+def ducky_create_chat(folder_id: str = "", title: str = "", ducky: str = "", model: str = "",
+                      pretty: bool = False) -> str:
+    """Create a new panel chat in the given folder (empty folder_id = sidebar root).
+
+    ``ducky`` (profile name or id) and ``model`` (e.g. ``claude_code:claude-opus-5-5``) seat it:
+    the model wins over the ducky's own. An unknown ducky or model is refused, no chat made."""
     root = _project_root()
-    conv = create_conversation(folder_id=folder_id or "", project_root=root)
+    seat: dict[str, Any] = {}
+    if ducky.strip() or model.strip():
+        profile: dict[str, Any] = {}
+        if ducky.strip():
+            profile = _resolve_ducky_profile(ducky) or {}
+            if not profile:
+                raise ValueError(f"No ducky named {ducky!r}. Call ducky_list_duckies to see available duckies.")
+        if model.strip():
+            profile = {**profile, "favorite_models": [model.strip()]}
+        seat = _profile_spawn_kwargs(profile)
+        if not profile.get("id"):
+            seat = {k: seat[k] for k in ("model", "provider", "coding_agent")}
+    conv = create_conversation(folder_id=folder_id or "", project_root=root, **seat)
     if title.strip():
         conv.title = title.strip()[:120]
         save_conversation(conv, root)
-    return tool_json({"id": conv.id, "title": conv.title, "folder_id": conv.folder_id}, pretty=pretty)
+    out = {"id": conv.id, "title": conv.title, "folder_id": conv.folder_id}
+    if seat:
+        out.update(ducky_name=conv.ducky_name or "", coding_agent=conv.coding_agent or "", model=conv.model or "")
+    return tool_json(out, pretty=pretty)
 
 
 def _panel_api():
@@ -2008,7 +2027,7 @@ def ducky_spawn_chat(
             raise ValueError(str(created.get("error") or "group_create failed"))
         hub_id = str(created.get("id") or "").strip()
     if not hub_id:
-        raise ValueError("No group to seat this ducky in.")
+        raise ValueError("No group to seat this ducky in: pass group_id or folder_name.")
     _require_own_team(hub_id, caller, root)
     lead_seat = _is_lead_seat(name, as_leader)
     if not lead_seat:

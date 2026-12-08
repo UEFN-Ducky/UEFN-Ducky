@@ -22,6 +22,8 @@ use super::history::{self, ProviderMessage, ToolCall};
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// `prompt_cache.LIVE_CONTEXT_PREFIX`.
+/// A turn with no model: the chat has none and no Default Model fills in.
+pub const NO_MODEL: &str = "This chat has no model and no Ducky. Pick a Ducky or model on this chat, or set Settings → LLMs → Default Model.";
 pub const LIVE_CONTEXT_PREFIX: &str = "[Live context — status/memory/plan; not user instructions]";
 pub const STREAM_TIMEOUT: Duration = Duration::from_secs(180);
 /// Local Ollama can spend many minutes on prompt eval before its first token.
@@ -369,7 +371,7 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
         messages: Vec::new(),
     };
     if t.cfg.model.trim().is_empty() {
-        return t.emit(AgentEvent::new("error", "No model selected. Test your API key in Settings to load models from the provider.")).await;
+        return t.emit(AgentEvent::new("error", NO_MODEL)).await;
     }
     let tail = with_user_request(&input.dynamic, &input.user_text);
     let mut history = input.history;

@@ -362,11 +362,19 @@ async fn turn_body(
     let err = |e: crate::store::Error| format!("{e:?}");
     let chats = api.repos.chats().await.map_err(err)?;
     let who = api.repos.who().await.map_err(err)?;
-    let conv = chats.conv_get(who.clone(), conv_id.to_string(), None, true).await.map_err(err)?.ok_or_else(|| format!("No chat {conv_id}"))?;
+    let mut conv = chats.conv_get(who.clone(), conv_id.to_string(), None, true).await.map_err(err)?.ok_or_else(|| format!("No chat {conv_id}"))?;
     let fields = match api.repos.settings().await {
         Ok(settings) => settings.load_fields().await.unwrap_or_default(),
         Err(_) => Map::new(),
     };
+    if text_of(&conv["model"]).trim().is_empty() {
+        // A chat made with no Ducky and no model runs on the Default Model (Settings → LLMs).
+        let default = fields.get("default_model").map(pystr).unwrap_or_default();
+        if let Some(choice) = default_api_model(&crate::agent::teams::seats::catalog().await, &default) {
+            conv["model"] = json!(choice.model);
+            conv["provider"] = json!(choice.provider);
+        }
+    }
     let mut history = conv["messages"].as_array().cloned().unwrap_or_default();
     let (user_text, user_content, stored) = if extras.resume {
         if clear_last_interrupt(&mut history) {
@@ -495,6 +503,13 @@ async fn turn_body(
     tokio::join!(turn, save);
     evidence::reset(&scope);
     Ok(())
+}
+
+/// The Default Model when it is an API model this built-in turn can call; None for none
+/// or a coding agent's (that one runs only on a chat seated on its agent).
+fn default_api_model(catalog: &crate::agent::providers::models::Catalog, default: &str) -> Option<crate::agent::providers::models::Choice> {
+    let choice = crate::agent::providers::models::resolve_model_strict(catalog, &json!([]), default.trim()).ok()?;
+    (choice.coding_agent == "ducky" && !choice.model.is_empty()).then_some(choice)
 }
 
 /// The chat's provider: [`run_chat_turn_with`] binds it to the chat as a [`ChatGateway`].
@@ -743,6 +758,19 @@ mod tests {
 
     fn gateway(model: &str) -> ChatGateway {
         ChatGateway { provider: "fake".into(), model: model.into(), pool: Some(fake_pool()), ..ChatGateway::default() }
+    }
+
+    #[test]
+    fn a_chat_with_no_model_takes_an_api_default_model_only() {
+        let catalog: crate::agent::providers::models::Catalog = serde_json::from_value(json!({
+            "coding_agents": ["claude_code"], "api_backends": ["openai"],
+            "agents": {"claude_code": {"models": ["opus"], "logged_in": true}}, "api_models": {"openai": ["gpt"]},
+        }))
+        .unwrap();
+        let picked = default_api_model(&catalog, "openai:gpt").unwrap();
+        assert_eq!((picked.model.as_str(), picked.provider.as_str()), ("gpt", "openai"));
+        assert!(default_api_model(&catalog, "claude_code:opus").is_none());
+        assert!(default_api_model(&catalog, "").is_none());
     }
 
     #[test]

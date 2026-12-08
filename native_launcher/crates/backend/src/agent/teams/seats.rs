@@ -160,6 +160,11 @@ async fn live() -> Live {
     models::live_catalog().await
 }
 
+/// The models the plugin hosts offer now.
+pub(crate) async fn catalog() -> Catalog {
+    live().await.catalog
+}
+
 /// `billing_kind`: "subscription", "local", "account", "api_key" or "" (no provider).
 /// ponytail: a gateway with no `billing` option counts its local names only (Python also
 /// asks the model list whether one model is local), so a doubt refuses an agent, never pays.
@@ -465,6 +470,34 @@ pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &
     // The sidebar only: telling the member's id would open its tab.
     api.publish(vec![changed(&g)]);
     Ok(json!({"ok": true, "member": row, "group_members": saved, "leader_conv_id": field(&g, "leader_conv_id")}))
+}
+
+/// A plain chat's ducky and model (`ducky_create_chat` with `ducky` / `model`): the
+/// profile's look and persona, and its model picked like a seat's (`model` wins over the
+/// profile's favorites, then the Default Model). A model nobody offers is refused.
+pub(crate) async fn chat_fields(api: &Api, profile: Option<&Value>, model: &str) -> Result<Fields, String> {
+    let settings = crate::api::settings::load(api).await?;
+    let favorites = if model.trim().is_empty() { profile.map(|p| p["favorite_models"].clone()).unwrap_or(json!([])) } else { json!([model.trim()]) };
+    let choice = models::resolve_model_strict(&live().await.catalog, &favorites, text(Some(settings.get("default_model"))).trim()).map_err(|r| r.message)?;
+    let mut out = Fields::from_iter([
+        ("model".to_string(), json!(choice.model)),
+        ("provider".into(), json!(choice.provider)),
+        ("coding_agent".into(), json!(choice.coding_agent)),
+    ]);
+    if let Some(profile) = profile {
+        out.insert("profile_id".into(), json!(field(profile, "id")));
+        out.insert("ducky_name".into(), json!(field(profile, "name")));
+        out.insert("ducky_style".into(), profile["ducky_style"].clone());
+        out.insert("ducky_personality".into(), json!(text(profile.get("ducky_personality"))));
+        out.insert("tts_voice".into(), json!(field(profile, "tts_voice")));
+        out.insert("tts_speed".into(), json!(float(&profile["tts_speed"]).unwrap_or(0.0)));
+        for key in ["disabled_packs", "enabled_subskills"] {
+            if profile[key].is_array() || profile[key].is_object() {
+                out.insert(key.into(), profile[key].clone());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `group_seat_profile`: seat a ducky, reusing its idle seat first. `name` names the seat
