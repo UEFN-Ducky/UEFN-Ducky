@@ -46,8 +46,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: native_launcher }
       - name: System packages
-        # ripgrep: the panel's prebuild (scripts/check-shipped-ui.mjs) greps with rg.
-        run: brew install portaudio ripgrep
+        # ripgrep: the panel's prebuild (scripts/check-shipped-ui.mjs) greps with rg. From cargo:
+        # Homebrew has no Intel bottles, and its source build (asciidoctor) outruns the job limit.
+        run: |
+          brew install portaudio
+          cargo install ripgrep --locked
       - name: Dependencies
         run: |
           python -m pip install -r requirements-dev.txt

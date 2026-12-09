@@ -75,7 +75,8 @@ jobs:
       - name: Build ${{ inputs.ref }}
         if: inputs.ref != ''
         run: |
-          brew install portaudio ripgrep
+          brew install portaudio
+          cargo install ripgrep --locked
           python -m pip install -r requirements-dev.txt
           npm ci --prefix ducky_app/frontend/ui_web/web
           python - <<'EOF'

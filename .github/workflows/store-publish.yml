@@ -406,7 +406,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Dependencies
         run: |
-          brew install portaudio ripgrep
+          # ripgrep from cargo: Homebrew has no Intel bottles, and its source build (asciidoctor) outruns the 2 h limit.
+          brew install portaudio
+          cargo install ripgrep --locked
           python -m pip install -r requirements-dev.txt
           npm ci --prefix ducky_app/frontend/ui_web/web
       # Same as linux-build: build_exes.py bumps patch, so it starts one below the release.
