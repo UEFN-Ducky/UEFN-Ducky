@@ -294,6 +294,8 @@ def snapshot(detail: bool = False) -> dict[str, Any]:
         "running_agents": running,
         "agent_hosts": hosts,
         "ducky_total": footprint,
+        "backend": {"pid": me_pid, "cpu_percent": cpu.get(me_pid, 0.0), "threads": me.threads},
+        "plugin_host": {"pids": [], "threads": 0, "tcp": 0},  # plugins run in this process here
         "gpu": _gpu(procs),
         "agents_in_window": agents_in_window(),
         "ui_last_hour": _ui_last_hour(),
@@ -582,6 +584,33 @@ def _storage() -> dict[str, Any]:
             out[name.replace(".", "_").replace("-", "_") + "_mb"] = _mb((base / name).stat().st_size)
         except OSError:
             pass
+    if out.get("ducky_db_mb"):
+        out.update(_db_stats(base / "ducky.db", out["ducky_db_mb"]))
+    return out
+
+
+_BLOBS_MAX_MB, _DB_MAX_MB = 600.0, 1536.0  # api/health/findings.rs BLOBS_MAX_MB, DB_MAX_MB
+
+
+def _db_stats(path: Path, db_mb: float) -> dict[str, Any]:
+    """ducky.db's share of free pages, and its file history (blobs) when the size alone doesn't
+    decide it (``db_stats`` in api/health.rs). Read-only; nothing when it can't be opened."""
+    import sqlite3
+
+    out: dict[str, Any] = {}
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return out
+    try:
+        free, pages = conn.execute("PRAGMA freelist_count").fetchone()[0], conn.execute("PRAGMA page_count").fetchone()[0]
+        out["ducky_db_free_share"] = round(free / pages if pages else 0.0, 3)
+        if _BLOBS_MAX_MB < db_mb <= _DB_MAX_MB:
+            out["blobs_mb"] = _mb(conn.execute("SELECT coalesce(SUM(size), 0) FROM blobs").fetchone()[0])
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
     return out
 
 
@@ -806,7 +835,10 @@ def findings(snap: dict[str, Any]) -> list[dict[str, str]]:
 
 
 ACTIONS = ("stop_sandbox", "close_idle_terminals", "stop_orphan_bridges", "trim_caches", "prune_sandboxes", "collect_garbage",
-           "free_ducky_memory", "free_uefn_memory")
+           "free_ducky_memory", "free_uefn_memory", "restart_plugin_host", "compact_history")
+# ponytail: Ducky-Backend (api/health.rs) runs these two; this app has no plugin host and no history retention pass
+_RUST_ONLY = {"restart_plugin_host": "No plugin host runs in this backend.",
+              "compact_history": "compact_history runs in Ducky-Backend only."}
 
 
 def self_care(action: str, target: str = "") -> dict[str, Any]:
@@ -814,6 +846,8 @@ def self_care(action: str, target: str = "") -> dict[str, Any]:
 
     before = psutil.Process(os.getpid()).memory_info().rss
     act = (action or "").strip()
+    if act in _RUST_ONLY:
+        return {"ok": False, "error": _RUST_ONLY[act]}
     done: dict[str, Any] = {"ok": True, "action": act}
     if act == "stop_sandbox":
         from backend.sandbox import service

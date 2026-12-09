@@ -38,7 +38,8 @@ def _ask(proc, request: dict) -> dict:
 def test_hello_status_and_refusals(host) -> None:
     hello = _ask(host, {"id": 1, "op": "hello"})
     assert hello["ok"] and hello["result"]["protocol"] == 1 and hello["result"]["skip"] == ["nothing"]
-    assert set(_ask(host, {"id": 2, "op": "status"})["result"]) == {"ui_ready", "ready"}
+    # asked right after start: the tool server's thread may still be importing (sidecar._status)
+    assert set(_ask(host, {"id": 2, "op": "status"})["result"]) == {"ui_ready", "ready", "tools_idle_s", "busy", "keep_alive"}
     assert _ask(host, {"id": 3, "op": "nope"}) == {"id": 3, "ok": False, "error": "unknown op: 'nope'"}
     refused = _ask(host, {"id": 4, "op": "call_tool", "name": "no_such_tool", "arguments": {}})
     assert refused["ok"] is False and "no_such_tool" in refused["error"]

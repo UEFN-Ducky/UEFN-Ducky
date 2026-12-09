@@ -13,7 +13,7 @@ from .test_store_chats import _sql
 
 _TABLES = {
     "runs": "*", "run_entries": "*", "run_seen": "*", "path_index": "*", "watch_index": "*",
-    "blobs": "hash, text, size",  # not when it was made
+    "blobs": "hash, text, size, codec",  # not when it was made
 }
 
 
@@ -158,10 +158,14 @@ def test_blobs_are_named_kept_and_swept_the_same(rust_store) -> None:
         assert name == ledger.blob_put(text) and len(name) == 16  # the second put is ignored
         assert rust_store.store("ledger", "blob_get", digest=name) == ledger.blob_get(name) == text
         assert rust_store.store("ledger", "blob_exists", digest=name) is True
-    ours = _snapshot()["blobs"]
+    # the text each row reads back as: Python's zlib and Rust's flate2 pack the same text in other bytes
+    def unpacked(rows: list) -> list:
+        return [(digest, ledger.blob_text(text, codec), codec) for digest, text, _size, codec in rows]
+
+    ours = unpacked(_snapshot()["blobs"])
     for text in texts:
         ledger.blob_put(text)
-    assert _snapshot(clear=False)["blobs"] == ours
+    assert unpacked(_snapshot(clear=False)["blobs"]) == ours
     assert rust_store.store("ledger", "blob_put", text="named", digest="mine") == "mine" == ledger.blob_put("ignored", digest="mine")
     assert rust_store.store("ledger", "blob_put", text="empty name", digest="") == ledger.blob_put("empty name", digest="")
     assert ledger.blob_get("mine") == "named"
