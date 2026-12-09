@@ -257,6 +257,17 @@ const OFFLINE_SCAN_NOTE: &str = "Offline LSP scan. It does NOT detect effect (no
                                  errors. Run workspace_compile_verse before wire_*/set_verse_editable/set_npc_definition_behavior.";
 const WORKFLOW_NOT_CONNECTED: &str = "UEFN Workflow Server not connected — open the project in UEFN, then retry once";
 const AGENT_SCAN: std::time::Duration = std::time::Duration::from_secs(90);
+/// `workspace_compile_verse` answers within this, whole (save, build, scan): its steps'
+/// own limits added up to ~4.5 min and the agent read as stuck.
+const COMPILE_BUDGET: std::time::Duration = std::time::Duration::from_secs(150);
+/// The scan after a build gets what is left of [`COMPILE_BUDGET`] (at least 10 s), never
+/// its own [`AGENT_SCAN`] on top.
+fn scan_budget(elapsed: std::time::Duration) -> std::time::Duration {
+    COMPILE_BUDGET.saturating_sub(elapsed).clamp(std::time::Duration::from_secs(10), AGENT_SCAN)
+}
+
+const STILL_BUILDING: &str = "UEFN is still building Verse (over 2 min). Do not build again now: wait about 30 s, then call \
+                              workspace_list_verse_errors, or workspace_compile_verse once more.";
 
 /// Island root to (seconds of its last real UEFN build, its error count).
 static LAST_COMPILE: std::sync::Mutex<Option<HashMap<String, (f64, i64)>>> = std::sync::Mutex::new(None);
@@ -326,15 +337,15 @@ fn diagnostics_on_pc() -> Option<Value> {
 }
 
 /// `_scan_within_limit`: the island's stale files (all with `full`) checked, at most
-/// [`AGENT_SCAN`]; true when the scan finished. One that runs over is stopped.
-async fn scan_within_limit(api: &Arc<Api>, place: &Place, full: bool) -> bool {
+/// `limit`; true when the scan finished. One that runs over is stopped.
+async fn scan_within_limit(api: &Arc<Api>, place: &Place, full: bool, limit: std::time::Duration) -> bool {
     let scan_id = scan::next_id();
     let clean_build_ns = last_clean_build_ns(&place.root);
     // Let scan::scan emit `started` with the exact newest-first `paths` list.
     let ask = scan::Ask { root: place.root.clone(), slug: place.slug.clone(), full, announced: false, scan_id, clean_build_ns };
     let app = Arc::clone(api);
     let mut job = tokio::spawn(async move { scan::scan(&app, &ask).await });
-    if tokio::time::timeout(AGENT_SCAN, &mut job).await.is_ok() {
+    if tokio::time::timeout(limit, &mut job).await.is_ok() {
         return true;
     }
     if let Some(session) = scan::unhook() {
@@ -402,7 +413,7 @@ async fn list_verse_errors(args: &Value, who: &Value) -> Out {
     let (full, rescan) = (on("full", false), on("rescan", true));
     let mut finished = true;
     if rescan && (full || !stale_now(&api, &place).await?.is_empty()) {
-        finished = scan_within_limit(&api, &place, full).await;
+        finished = scan_within_limit(&api, &place, full, AGENT_SCAN).await;
     }
     let (files, at, clean_build_ns) = (stored(&api, &place.slug).await?, place.root.clone(), last_clean_build_ns(&place.root));
     let mut payload = blocking(move || diagnostics::for_ui_with_build(Path::new(&at), files, clean_build_ns)).await?;
@@ -481,10 +492,13 @@ async fn compile_verse(_args: &Value, who: &Value) -> Out {
              Problems diagnostics (works offline). Detail: {detail}"
         ));
     }
+    let started = std::time::Instant::now();
     let build = workflow::request(&api, "compileProject", json!({}), workflow::LIMIT);
-    let result = crate::bridge::save_first::around("compileProject", build)
-        .await
-        .map_err(|failed| format!("{failed}. UEFN may be behind a popup: call uefn_popups, press its button with uefn_popup_press(hwnd, n), then build again."))?;
+    let result = match crate::bridge::save_first::around("compileProject", build).await {
+        Ok(result) => result,
+        Err(failed) if failed.contains("timed out") => return Ok(json!({"status": "still_building", "next": STILL_BUILDING})),
+        Err(failed) => return Err(format!("{failed}. UEFN may be behind a popup: call uefn_popups, press its button with uefn_popup_press(hwnd, n), then build again.")),
+    };
     let errors = int(&result["numErrors"]);
     let (place, _) = agent_place(&api, who).await?;
     if !place.root.is_empty() && result.is_object() {
@@ -493,7 +507,8 @@ async fn compile_verse(_args: &Value, who: &Value) -> Out {
     workflow::after_build().await;
     let mut scan_said = json!({});
     if !place.root.is_empty() && !place.folder {
-        let complete = if stale_now(&api, &place).await?.is_empty() { true } else { scan_within_limit(&api, &place, false).await };
+        let left = scan_budget(started.elapsed());
+        let complete = if stale_now(&api, &place).await?.is_empty() { true } else { scan_within_limit(&api, &place, false, left).await };
         let shown = sync(&api, &place.root, &place.slug).await?;
         let with = |name: &str| shown.iter().filter(|f| truthy(&f[name])).count();
         let flagged: Vec<&Value> = shown.iter().filter(|f| truthy(&f["errors"]) || truthy(&f["warnings"])).collect();
@@ -572,4 +587,17 @@ pub async fn save_verse_file_cache(api: Arc<Api>, args: Fields) -> Result<Value,
     let _ = misc::diag_replace(store, place.slug, files).await;
     api.publish(vec![json!({"type": "verse_diagnostics_sync", "files": [result], "replace": false, "project_root": place.root, "live": true})]);
     Ok(json!({"ok": true, "path": key}))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    #[test]
+    fn a_compile_answers_within_its_budget() {
+        // A build that used its 120 s leaves the scan 30 s, not 90 s more.
+        assert_eq!(super::scan_budget(Duration::from_secs(120)), Duration::from_secs(30));
+        assert_eq!(super::scan_budget(Duration::from_secs(5)), super::AGENT_SCAN);
+        assert_eq!(super::scan_budget(Duration::from_secs(200)), Duration::from_secs(10));
+    }
 }
