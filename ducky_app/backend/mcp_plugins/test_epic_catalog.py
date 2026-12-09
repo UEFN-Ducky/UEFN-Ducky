@@ -1,0 +1,151 @@
+"""Epic names come from the live catalog only: made-up names here, no real Epic toolset."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+from backend.mcp_plugins import epic
+from backend.mcp_plugins.client_pool import PluginClientPool
+from backend.mcp_plugins.epic import EPIC_MCP_SERVER_ID
+from backend.mcp_plugins.epic_catalog import normalize_call, read_catalog, resolve, tools_of, toolset_names
+from backend.mcp_plugins.registry import rebuild_plugin_prefix_cache
+
+LISTED = json.dumps({"returnValue": json.dumps({"toolsets": [
+    {"name": "NewSet.Files", "description": "Reads files. Also see Old.Thing"},
+    {"name": "Other.Devices", "description": "Devices"},
+]})})
+DESCRIBED = json.dumps({"toolsets": [
+    {"name": "NewSet.Files", "tools": [
+        {"name": "SearchText", "inputSchema": {"properties": {"Pattern": {}, "DestinationPath": {}}}},
+        {"name": "Copy", "inputSchema": {"properties": {"SourcePath": {}}}},
+    ]},
+    {"name": "Other.Devices", "tools": [{"name": "Other.Devices.ListAssets", "inputSchema": {"properties": {}}}]},
+]})
+CATALOG = {"NewSet.Files.SearchText": ["Pattern", "DestinationPath"], "NewSet.Files.Copy": ["SourcePath"],
+           "Other.Devices.ListAssets": []}
+
+
+def test_toolsets_and_tools_are_read_from_the_live_answers() -> None:
+    assert toolset_names(LISTED) == ["NewSet.Files", "Other.Devices"]  # a description's names are not toolsets
+    assert tools_of(DESCRIBED, ["NewSet.Files", "Other.Devices"]) == CATALOG
+
+
+def test_a_tool_that_moved_toolset_is_sent_where_it_lives_now() -> None:
+    fixed, close = resolve(CATALOG, {"toolset_name": "OldSet.Devices", "tool_name": "ListAssets", "arguments": "{}"})
+    assert fixed == {"toolset_name": "Other.Devices", "tool_name": "ListAssets", "arguments": {}}
+    assert close == ["Other.Devices.ListAssets"]
+
+
+def test_argument_keys_and_case_fold_to_the_live_schema() -> None:
+    fixed, _ = resolve(CATALOG, {"tool_name": "NewSet.Files.search_text",
+                                 "arguments": {"pattern": "x", "destination_path": "/a", "Extra": 1}})
+    assert fixed["tool_name"] == "SearchText"
+    assert fixed["arguments"] == {"Pattern": "x", "DestinationPath": "/a", "Extra": 1}
+
+
+def test_an_unknown_name_gets_the_closest_live_names_and_no_retry() -> None:
+    fixed, close = resolve(CATALOG, {"toolset_name": "NewSet.Files", "tool_name": "SearchTex"})
+    assert fixed is None and close[0] == "NewSet.Files.SearchText"
+    assert resolve({}, {"tool_name": "X"}) == (None, [])
+
+
+def test_the_same_call_is_never_retried() -> None:
+    assert resolve(CATALOG, {"toolset_name": "NewSet.Files", "tool_name": "Copy"}) == (None, ["NewSet.Files.Copy"])
+
+
+def test_the_call_goes_out_short_with_an_object_and_no_name_changed() -> None:
+    assert normalize_call({"tool_name": "A.B.Tool", "arguments": '{"k": 1}'}) == {
+        "toolset_name": "A.B", "tool_name": "Tool", "arguments": {"k": 1}}
+    plain = {"tool_name": "list_toolsets", "arguments": "not json"}
+    assert normalize_call(plain) is plain
+
+
+def test_the_describe_tool_and_its_arguments_come_from_tools_list() -> None:
+    sent: list[tuple[str, dict]] = []
+
+    async def call(name, arguments):
+        sent.append((name, arguments))
+        return LISTED if name == "list_toolsets" else DESCRIBED
+
+    many = SimpleNamespace(name="describe_toolsets", inputSchema={"properties": {
+        "toolset_names": {"type": "array"}, "include_schemas": {"type": "boolean"}}})
+    assert asyncio.run(read_catalog([many], call)) == CATALOG
+    assert sent[1] == ("describe_toolsets", {"toolset_names": ["NewSet.Files", "Other.Devices"],
+                                             "include_schemas": True})
+    sent.clear()
+    one = SimpleNamespace(name="describe_toolset", inputSchema={"properties": {"toolset_name": {"type": "string"}}})
+    asyncio.run(read_catalog([one], call))
+    assert [a for _, a in sent[1:]] == [{"toolset_name": n} for n in ("NewSet.Files", "Other.Devices")]
+    assert asyncio.run(read_catalog([], call)) == {}
+
+
+def _pool(monkeypatch, sessions: list) -> PluginClientPool:
+    import backend.mcp_plugins.client_pool as cp
+
+    rebuild_plugin_prefix_cache([{"id": EPIC_MCP_SERVER_ID, "tool_prefix": "unreal"}])
+    monkeypatch.setattr(cp, "ensure_plugin_prefix_cache", lambda: None)
+    monkeypatch.setattr(epic, "probe_epic_mcp", lambda **_k: {"epic_mcp_online": True, "epic_mcp_editor": "unreal"})
+    pool = PluginClientPool()
+    conn = cp.PluginConnection(plugin_id=EPIC_MCP_SERVER_ID, manifest={})
+
+    async def _conn(_pid):
+        return conn
+
+    async def _session(_conn):
+        return sessions[0]
+
+    monkeypatch.setattr(pool, "_get_or_create", _conn)
+    monkeypatch.setattr(pool, "_ensure_session", _session)
+    return pool
+
+
+class _Epic:
+    """A fake Epic session: knows CATALOG, answers 'not found' for anything else."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, dict]] = []
+
+    async def list_tools(self):
+        return SimpleNamespace(tools=[SimpleNamespace(name="describe_toolsets", inputSchema={"properties": {
+            "toolset_names": {"type": "array"}}})])
+
+    async def call_tool(self, name, args):
+        self.sent.append((name, args))
+        if name == "list_toolsets":
+            return LISTED
+        if name == "describe_toolsets":
+            return DESCRIBED
+        qualified = f"{args.get('toolset_name')}.{args.get('tool_name')}"
+        return "done" if qualified in CATALOG else f"Toolset '{args.get('toolset_name')}' not found"
+
+
+def test_a_not_found_call_runs_once_more_under_its_live_name(monkeypatch) -> None:
+    session = _Epic()
+    pool = _pool(monkeypatch, [session])
+    text = asyncio.run(pool.call_tool("unreal__call_tool", {"toolset_name": "OldSet.Devices", "tool_name": "ListAssets"}))
+    assert text.endswith("done") and "called Other.Devices.ListAssets" in text
+    calls = [a for n, a in session.sent if n == "call_tool"]
+    assert len(calls) == 2 and calls[1]["toolset_name"] == "Other.Devices"
+
+
+def test_an_unknown_call_fails_with_the_closest_live_names(monkeypatch) -> None:
+    import pytest
+
+    pool = _pool(monkeypatch, [_Epic()])
+    with pytest.raises(RuntimeError, match="Closest live tools: NewSet.Files.SearchText"):
+        asyncio.run(pool.call_tool("unreal__call_tool", {"toolset_name": "NewSet.Files", "tool_name": "SearchTex"}))
+
+
+def test_a_new_session_reads_the_catalog_again(monkeypatch) -> None:
+    first, second = _Epic(), _Epic()
+    sessions = [first]
+    pool = _pool(monkeypatch, sessions)
+    moved = {"toolset_name": "OldSet.Devices", "tool_name": "ListAssets"}
+    asyncio.run(pool.call_tool("unreal__call_tool", moved))
+    asyncio.run(pool.call_tool("unreal__call_tool", moved))
+    assert [n for n, _ in first.sent].count("list_toolsets") == 1  # cached for the session
+    sessions[0] = second
+    asyncio.run(pool.call_tool("unreal__call_tool", moved))
+    assert [n for n, _ in second.sent].count("list_toolsets") == 1

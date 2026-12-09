@@ -101,28 +101,14 @@ def epic_not_found(text: str) -> bool:
     return bool(_EPIC_NOT_FOUND.match(str(text or "")))
 
 
-# 42.40 / 43.x toolset names agents still send, and what 44.00 calls them (uefn skill: epic_toolsets).
-_EPIC_RENAMED = {
-    "editor_toolset.toolsets.scene.SceneTools": "EditorToolset.LevelToolset",
-    "editor_toolset.toolsets.actor.ActorTools": "EditorToolset.ActorToolset",
-    "editor_toolset.toolsets.asset.AssetTools": "EditorToolset.AssetToolset",
-    "editor_toolset.toolsets.static_mesh.StaticMeshTools": "EditorToolset.StaticMeshToolset",
-    "ValkyrieToolset.DeviceToolset": "CreativeDeviceTools.CreativeDeviceSubsystem",
-    "ValkyrieFortniteToolset.DeviceToolset": "CreativeDeviceTools.CreativeDeviceSubsystem",
-    "ValkyrieToolset.SessionToolset": "ValkyrieFortniteToolset.SessionToolset",
-    "ValkyrieToolset.VerseToolset": "SolarisEditor.VerseSourceEditorSubsystem",
-    "VerseToolset.VerseToolset": "SolarisEditor.VerseSourceEditorSubsystem",
-    "EditorToolset.LogsToolset": "ConsoleToolset.LogsToolset",
-}
 _EPIC_TOOLSET_MISSING = re.compile(r"Toolset '([^']+)' not found")
 # 44.00 registry: "Closest registered toolsets: ..."; MCP server: "Available toolsets: ...".
 _EPIC_AVAILABLE = re.compile(r"(?:Available|Closest registered) toolsets:\s*(.+)", re.S)
 
 
 def epic_not_found_hint(text: str) -> str:
-    """One line naming what to call instead of a toolset Epic does not have, "" when nothing
-    close is known. Nov 12 2026: a Codex scene capture named the 42.40
-    ``editor_toolset.toolsets.scene.SceneTools`` and the agent had only Epic's long list to go on."""
+    """One line naming the toolsets in Epic's own "not found" reply that are about the same thing,
+    "" when none is. Names come from the reply only, never from Ducky."""
     missing = _EPIC_TOOLSET_MISSING.search(str(text or ""))
     if not missing:
         return ""
@@ -130,15 +116,11 @@ def epic_not_found_hint(text: str) -> str:
     listed = _EPIC_AVAILABLE.search(text)
     names = [n.strip() for n in listed.group(1).split(",") if "." in n and " " not in n.strip()] if listed else []
     parts: list[str] = []
-    renamed = _EPIC_RENAMED.get(wanted, "")
-    if renamed:
-        parts.append(f"Renamed: use {renamed} (PascalCase tool names; unreal__describe_toolsets lists them).")
-    else:
-        # "…scene.SceneTools" -> "scene": the listed toolsets that are about the same thing.
-        stem = re.sub(r"(Toolset|Tools)$", "", wanted.rsplit(".", 1)[-1]).lower()
-        close = [n for n in names if stem and stem in n.lower()][:3]
-        if close:
-            parts.append(f"Closest available: {', '.join(close)}.")
+    # "…scene.SceneTools" -> "scene": the listed toolsets that are about the same thing.
+    stem = re.sub(r"(Toolset|Tools)$", "", wanted.rsplit(".", 1)[-1]).lower()
+    close = [n for n in names if stem and stem in n.lower()][:3]
+    if close:
+        parts.append(f"Closest available: {', '.join(close)}.")
     if any(word in wanted.lower() for word in ("scene", "capture", "screenshot")):
         parts.append("For a picture of the level, take_high_res_screenshot (Ducky's own tool) needs no Epic toolset.")
     return " ".join(parts)
@@ -626,6 +608,26 @@ class PluginClientPool:
             self.invalidate_tools_cache()
         return evicted
 
+    async def _live_epic_catalog(self, session: Any) -> dict[str, list[str]]:
+        """Epic's ``{"Toolset.Tool": [argument keys]}`` as this session's editor has it, read once
+        per session (a reconnect reads it again). Empty when the editor cannot say."""
+        cached = getattr(self, "_epic_catalog", None)
+        if cached and cached[0] is session:
+            return cached[1]
+        from backend.mcp_plugins.epic_catalog import read_catalog
+
+        async def call(name: str, arguments: dict[str, Any]) -> str:
+            reply = await asyncio.wait_for(session.call_tool(name, arguments), timeout=_CONNECT_TIMEOUT_SEC)
+            return _content_to_text(reply.content if hasattr(reply, "content") else reply)
+
+        try:
+            meta = await asyncio.wait_for(session.list_tools(), timeout=_CONNECT_TIMEOUT_SEC)
+            catalog = await read_catalog(list(meta.tools or []), call)
+        except Exception:  # noqa: BLE001 — no catalog: the call fails with Epic's own words
+            return {}
+        self._epic_catalog = (session, catalog)
+        return catalog
+
     @_pool_loop_bound
     async def list_tools_for_plugin(self, plugin_id: str) -> list[Tool]:
         conn = await self._get_or_create(plugin_id)
@@ -866,12 +868,33 @@ class PluginClientPool:
             ) from None
         conn.last_used = time.time()
         text = _content_to_text(raw.content if hasattr(raw, "content") else raw)
+        if epic_call and epic_not_found(text) and original_name == "call_tool" and isinstance(args, dict):
+            # "Not found" means nothing ran: look the name up in what this editor has now and,
+            # when exactly one live tool fits, send it once more under that name.
+            from backend.mcp_plugins.epic_array_set import expand_epic_call
+            from backend.mcp_plugins.epic_catalog import resolve, split_call
+
+            catalog = await self._live_epic_catalog(session)
+            retry, close = resolve(catalog, args)
+            if retry is not None:
+                for step in expand_epic_call(original_name, retry):
+                    raw = await asyncio.wait_for(session.call_tool(original_name, step),
+                                                 timeout=deadline if uefn_call else _TOOL_TIMEOUT_SEC)
+                text = _content_to_text(raw.content if hasattr(raw, "content") else raw)
+                if not epic_not_found(text):
+                    toolset, tool = split_call(args)
+                    text = (f"[Ducky: {toolset}.{tool} is not in this editor; called {close[0]}, "
+                            f"its live name.]\n{text}")
         if epic_call and epic_not_found(text):
             # Fail loudly so callers fall back instead of treating "not found" as success.
             # Keep the "Available toolsets: ..." list: it is how the agent finds the right name.
-            from backend.mcp_plugins.epic_renames import removed_tool_hint
+            hint = epic_not_found_hint(text)
+            if original_name == "call_tool" and isinstance(args, dict):
+                from backend.mcp_plugins.epic_catalog import resolve
 
-            hint = removed_tool_hint(args) or epic_not_found_hint(text)
+                _, close = resolve(await self._live_epic_catalog(session), args)
+                if close:
+                    hint = f"Closest live tools: {', '.join(close)}. {hint}".strip()
             raise RuntimeError(f"Epic MCP: {text.strip()[:4000]}" + (f"\nHint: {hint}" if hint else ""))
         if getattr(raw, "isError", False):
             # The server marked the call as failed: the agent must see a failure, not text that

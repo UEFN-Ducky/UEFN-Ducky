@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from backend.mcp_plugins.epic_renames import rename_epic_call
+from backend.mcp_plugins.epic_catalog import normalize_call
 
 _MARKER = "# ducky:instance-array-clear\n"
 _INSTANCE_ARRAYS = frozenset({"perinstancesmdata", "perinstancesmcustomdata"})
@@ -150,11 +150,11 @@ def expand_epic_call(mcp_tool: str, args: dict[str, Any]) -> list[dict[str, Any]
 
     ``set_properties`` with a non-empty instance array becomes clear-then-set.
     ``execute_tool_script`` scripts that do the same get a wrapper prepended.
-    A 43.x toolset, tool or argument name goes out in 44.00's (``epic_renames``).
+    The call goes out the way Epic takes it (``epic_catalog.normalize_call``); names unchanged.
     """
     if mcp_tool != "call_tool" or not isinstance(args, dict):
         return [args]
-    args = rename_epic_call(args)
+    args = normalize_call(args)
     tool = str(args.get("tool_name") or "")
     leaf = _leaf(tool)
     inner, inner_encoded = _loads_maybe(args.get("arguments"))
