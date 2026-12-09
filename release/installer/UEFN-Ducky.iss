@@ -339,7 +339,10 @@ var
 begin
   for I := 1 to 5 do
   begin
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM UEFN-Ducky.exe /IM UEFN-Ducky-Bridge.exe /IM Ducky-Launcher.exe',
+    // Ducky-Backend.exe too: up to 1.2.542 the backend ran as its own image, and one left
+    // running (Dec 9 2026) kept the old keeper and tool server alive for an hour after an
+    // update, so every agent turn's tool bridge closed at start ("Ducky's tools didn't connect").
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM UEFN-Ducky.exe /IM UEFN-Ducky-Bridge.exe /IM Ducky-Launcher.exe /IM Ducky-Backend.exe',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     // taskkill returns 128 when nothing with those names is running.
     if ResultCode = 128 then

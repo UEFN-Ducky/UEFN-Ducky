@@ -92,7 +92,8 @@ def test_launcher_is_optional_no_named_file_entry():
 
 def test_close_kills_the_launcher_with_the_app_and_bridge():
     kill = next(l for l in ISS.splitlines() if "taskkill.exe" in l)
-    for name in ("UEFN-Ducky.exe", "UEFN-Ducky-Bridge.exe", "Ducky-Launcher.exe"):
+    # Ducky-Backend.exe: an old backend left running kept the old tool server for an hour
+    for name in ("UEFN-Ducky.exe", "UEFN-Ducky-Bridge.exe", "Ducky-Launcher.exe", "Ducky-Backend.exe"):
         assert f"/IM {name}" in kill
     assert "/T" not in kill.split("'")[3]  # never the process tree: Setup is Ducky's child
 
@@ -128,7 +129,8 @@ def test_signer_gets_the_python_app_in_host_too(tmp_path, monkeypatch):
     app = tmp_path / "dist" / "UEFN-Ducky-1.2.3"
     for name in ("UEFN-Ducky.exe", "Ducky-Launcher.exe", "Ducky-Backend.exe", "host/UEFN-Ducky.exe", "host/UEFN-Ducky-Bridge.exe"):
         _touch(app / name)
-    assert [p.relative_to(app).as_posix() for p in pub.payload_exes("1.2.3")] == [
+    # sorted here: WindowsPath sorts without case, PosixPath with it; the signer needs no order
+    assert sorted(p.relative_to(app).as_posix() for p in pub.payload_exes("1.2.3")) == [
         "Ducky-Backend.exe", "Ducky-Launcher.exe", "UEFN-Ducky.exe", "host/UEFN-Ducky-Bridge.exe", "host/UEFN-Ducky.exe",
     ]
 
