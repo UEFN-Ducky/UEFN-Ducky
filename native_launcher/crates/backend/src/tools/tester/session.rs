@@ -1,4 +1,4 @@
-//! Live UEFN play helpers (`backend/tools/tester/session_play.py`): Epic's SessionToolset
+//! Live UEFN play helpers (`backend/tools/tester/session_play.py`): Epic's session tools
 //! first, the listener second.
 
 use std::time::{Duration, Instant};
@@ -9,7 +9,8 @@ use super::live::{call_epic_tool, tester_uefn_status};
 use crate::bridge::listener::{listener, REQUEST_TIMEOUT_S};
 use crate::store::pyjson::{int, pystr, truthy};
 
-const SESSION: &str = "ValkyrieFortniteToolset.SessionToolset";
+/// The start tools live in the toolset that has this one, found live.
+const STATUS: &str = "GetSessionStatus";
 const WAIT_CAP_S: f64 = 120.0;
 
 async fn send(who: &Value, command: &str, params: Value) -> Result<Value, String> {
@@ -35,7 +36,7 @@ fn object(value: Value) -> Map<String, Value> {
 pub async fn start_game(who: &Value) -> Value {
     if tester_uefn_status().await["epic_mcp_online"] == true {
         for tool in ["StartGame", "StartSession"] {
-            if let Ok(raw) = call_epic_tool(SESSION, tool, json!({})).await {
+            if let Ok(raw) = call_epic_tool(tool, json!({}), &[STATUS]).await {
                 return json!({"ok": true, "playing": true, "source": "epic", "tool": tool, "raw": raw});
             }
         }
@@ -71,7 +72,7 @@ pub fn from_epic_status(parsed: &Map<String, Value>) -> Value {
 pub async fn session_probe(who: &Value) -> Value {
     let mut out = object(json!({"ok": true, "playing": false, "has_player": false, "player_count": 0}));
     if tester_uefn_status().await["epic_mcp_online"] == true {
-        match call_epic_tool(SESSION, "GetSessionStatus", json!({})).await {
+        match call_epic_tool(STATUS, json!({}), &[]).await {
             Ok(raw) => {
                 out = merged(out, &from_epic_status(&as_dict(&json!(raw))));
                 out.insert("source".into(), json!("epic"));

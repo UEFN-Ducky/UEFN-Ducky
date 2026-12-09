@@ -51,10 +51,10 @@ def test_normal_replies_pass() -> None:
     assert not epic_not_found("line 1\nUnknown tool Foo was logged")
 
 
-def test_callers_use_44_00_toolset_names() -> None:
-    # 43.00 renamed SessionToolset; 44.00 renamed VerseToolset.VerseToolset. Old names answer "not found".
-    assert session_play._SESSION == "ValkyrieFortniteToolset.SessionToolset"
-    assert epic_verse_files.VERSE_TOOLSET == "SolarisEditor.VerseSourceEditorSubsystem"
+def test_callers_name_tools_never_toolsets() -> None:
+    # The pool finds the toolset live (epic_catalog.fill_toolset): no toolset name in the callers.
+    assert session_play._STATUS == "GetSessionStatus"
+    assert epic_verse_files.VERSE_TOOLS == ("ListFiles", "Delete", "Move")
 
 
 def test_44_00_wording_counts_as_not_found_and_lists_closest_toolsets() -> None:

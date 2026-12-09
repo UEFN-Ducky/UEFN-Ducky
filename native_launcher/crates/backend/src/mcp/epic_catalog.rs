@@ -199,6 +199,40 @@ pub fn tools_of(reply: &str, toolsets: &[String]) -> Catalog {
     out
 }
 
+/// `needs_toolset`: a `call_tool` that names no toolset (Ducky's own calls never do).
+pub fn needs_toolset(args: &Value) -> bool {
+    args.as_object().is_some_and(|o| split_call(o).0.is_empty())
+}
+
+/// `fill_toolset`: Ducky's own calls name the tool (and in `ducky_with` other tools of the same
+/// toolset), never the toolset: the one live toolset that has them all goes in `toolset_name`.
+/// None or several: it goes out without one, and Epic's "not found" names what there is.
+pub fn fill_toolset(catalog: &Catalog, args: &Value) -> Value {
+    let Some(object) = args.as_object() else { return args.clone() };
+    let mut out = object.clone();
+    out.shift_remove("ducky_with");
+    let (toolset, tool) = split_call(&out);
+    if !toolset.is_empty() || tool.is_empty() {
+        return Value::Object(out);
+    }
+    let with = object.get("ducky_with").and_then(Value::as_array).cloned().unwrap_or_default();
+    let want: Vec<String> = std::iter::once(fold(&tool)).chain(with.iter().map(|t| fold(&text(Some(t))))).collect();
+    let mut sets: Vec<(String, Vec<String>)> = Vec::new();
+    for (q, _) in catalog {
+        let (name, leaf) = q.rsplit_once('.').unwrap_or(("", q));
+        match sets.iter_mut().find(|(s, _)| s == name) {
+            Some(row) => row.1.push(fold(leaf)),
+            None => sets.push((name.to_string(), vec![fold(leaf)])),
+        }
+    }
+    let hits: Vec<&String> = sets.iter().filter(|(_, have)| want.iter().all(|w| have.contains(w))).map(|(s, _)| s).collect();
+    if let [only] = hits.as_slice() {
+        out.insert("toolset_name".into(), Value::String((*only).clone()));
+        out.insert("tool_name".into(), Value::String(tool));
+    }
+    Value::Object(out)
+}
+
 /// `read_catalog`'s describe calls: (tool, arguments, the toolsets its answer covers), from the
 /// describe tool `tools/list` names and its argument shape. Empty when there is none.
 pub fn describe_calls(meta_tools: &[Value], toolsets: &[String]) -> Vec<(String, Value, Vec<String>)> {
@@ -320,6 +354,15 @@ mod tests {
         assert!(fixed.is_none());
         assert_eq!(close[0], "NewSet.Files.SearchText");
         assert_eq!(resolve(&catalog(), &json!({"toolset_name": "NewSet.Files", "tool_name": "Copy"})), (None, vec!["NewSet.Files.Copy".to_string()]));
+    }
+
+    #[test]
+    fn fills_the_live_toolset_from_the_tool_and_its_siblings() {
+        let filled = fill_toolset(&catalog(), &json!({"tool_name": "Copy", "ducky_with": ["SearchText"], "arguments": {}}));
+        assert_eq!(filled, json!({"tool_name": "Copy", "arguments": {}, "toolset_name": "NewSet.Files"}));
+        assert_eq!(fill_toolset(&catalog(), &json!({"tool_name": "Copy", "ducky_with": ["ListAssets"]})), json!({"tool_name": "Copy"}));
+        assert!(!needs_toolset(&json!({"tool_name": "A.B.Copy"})));
+        assert!(needs_toolset(&json!({"tool_name": "Copy"})));
     }
 
     #[test]

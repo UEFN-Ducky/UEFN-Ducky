@@ -12,10 +12,8 @@ from typing import Any
 
 _LISTENER_SNAPSHOT_TIMEOUT_SEC = 12.0
 _EPIC_CALL_TIMEOUT_SEC = 8.0
-# One Epic PythonScriptingTools call (ProgrammaticToolset refused `import unreal` and 44.00
-# removed it). 44.00's execute_python answers the script's last expression; print only
-# reaches the Output Log, so the JSON is the last line's value.
-_PYTHON_SCRIPTING = "editor_toolset.toolsets.python_scripting.PythonScriptingTools"
+# One Epic execute_python call (its toolset found live). It answers the script's last
+# expression; print only reaches the Output Log, so the JSON is the last line's value.
 _EPIC_CENSUS_SCRIPT = """
 import json
 import unreal
@@ -60,15 +58,12 @@ def tester_uefn_status() -> dict[str, Any]:
     }
 
 
-def _call_epic_tool(toolset_name: str, tool_name: str, arguments: dict[str, Any] | None = None) -> str:
-    """Sync nested `unreal__call_tool`. Patchable in tests."""
+def _call_epic_tool(tool_name: str, arguments: dict[str, Any] | None = None, with_tools: tuple[str, ...] = ()) -> str:
+    """Sync nested `unreal__call_tool`; the pool finds the live toolset that has ``tool_name``
+    and ``with_tools`` (``epic_catalog.fill_toolset``). Patchable in tests."""
     from backend.mcp_plugins.client_pool import get_plugin_pool
 
-    args = {
-        "toolset_name": toolset_name,
-        "tool_name": tool_name,
-        "arguments": arguments or {},
-    }
+    args = {"tool_name": tool_name, "ducky_with": list(with_tools), "arguments": arguments or {}}
     pool = get_plugin_pool()
     return pool.run_sync(pool.call_tool("unreal__call_tool", args), timeout=_EPIC_CALL_TIMEOUT_SEC)
 
@@ -108,12 +103,8 @@ def _coerce_snapshot(raw: Any, *, source: str) -> dict[str, Any] | None:
 
 
 def try_epic_snapshot() -> dict[str, Any] | None:
-    """UEFN MCP census: one Epic PythonScriptingTools call (never the listener's execute_python)."""
-    text = _call_epic_tool(
-        _PYTHON_SCRIPTING,
-        "execute_python",
-        {"script": {"content": _EPIC_CENSUS_SCRIPT, "language": "Python"}},
-    )
+    """UEFN MCP census: one Epic execute_python call (never the listener's execute_python)."""
+    text = _call_epic_tool("execute_python", {"script": {"content": _EPIC_CENSUS_SCRIPT, "language": "Python"}})
     return _coerce_snapshot(text, source="epic")
 
 

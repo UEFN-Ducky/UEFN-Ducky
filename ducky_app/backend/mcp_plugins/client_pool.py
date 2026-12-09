@@ -476,9 +476,10 @@ class PluginClientPool:
         from backend.mcp_plugins.epic import UNREAL_EDITOR_MCP_PORT
 
         props = {"serverPortNumber": UNREAL_EDITOR_MCP_PORT, "bAutoStartServer": True}
+        from backend.mcp_plugins.epic_catalog import fill_toolset
+
         try:
-            await session.call_tool("call_tool", {
-                "toolset_name": "ConfigSettingsToolset.ConfigSettingsToolset",
+            await session.call_tool("call_tool", fill_toolset(await self._live_epic_catalog(session), {
                 "tool_name": "SetSectionProperties",
                 "arguments": {
                     "containerName": "Editor",
@@ -486,9 +487,9 @@ class PluginClientPool:
                     "sectionName": "ModelContextProtocolSettings",
                     "propertiesJson": json.dumps(props),
                 },
-            })
+            }))
         except Exception as exc:
-            # Without All Toolsets there is no ConfigSettingsToolset; the note still tells the person.
+            # Without All Toolsets the editor has no config tool; the note still tells the person.
             log.info("could not move Unreal Editor's MCP port: %s", exc)
 
     async def _close_connection_unlocked(self, conn: PluginConnection) -> None:
@@ -751,6 +752,13 @@ class PluginClientPool:
                 f"'{original_name}': {detail}. The server may answer TCP but have a "
                 f"dead MCP session — use the Ducky fallback tool for this step; {_TOGGLE_HINT}"
             ) from e
+        if epic_call and original_name == "call_tool" and isinstance(args, dict) and (
+                "ducky_with" in args or not args.get("toolset_name")):
+            from backend.mcp_plugins.epic_catalog import fill_toolset, needs_toolset
+
+            # Ducky names the tool only: the toolset comes from what this editor has now.
+            catalog = await self._live_epic_catalog(session) if needs_toolset(args) else {}
+            args = fill_toolset(catalog, args)
         uefn_call = epic_call and epic_editor != EDITOR_UNREAL
         call_timeout = None if epic_call else _TOOL_TIMEOUT_SEC
         if uefn_call:
@@ -891,7 +899,8 @@ class PluginClientPool:
                 text = _content_to_text(raw.content if hasattr(raw, "content") else raw)
                 if not epic_not_found(text):
                     toolset, tool = split_call(args)
-                    text = (f"[Ducky: {toolset}.{tool} is not in this editor; called {close[0]}, "
+                    asked = f"{toolset}.{tool}" if toolset else tool
+                    text = (f"[Ducky: {asked} is not in this editor; called {close[0]}, "
                             f"its live name.]\n{text}")
         if epic_call and epic_not_found(text):
             # Fail loudly so callers fall back instead of treating "not found" as success.

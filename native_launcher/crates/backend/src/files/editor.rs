@@ -22,8 +22,8 @@ use super::paths::{normcase, real_path, rel_from_root};
 use crate::api::project_paths::has_uefnproject;
 use crate::bridge::listener::BridgeError;
 
-/// 44.00 name (43.x: `VerseToolset.VerseToolset`, which 44.00 answers "not found").
-pub const VERSE_TOOLSET: &str = "SolarisEditor.VerseSourceEditorSubsystem";
+/// `epic_verse_files.VERSE_TOOLS`: the pool finds the one live toolset that has all of these.
+pub const VERSE_TOOLS: [&str; 3] = ["ListFiles", "Delete", "Move"];
 pub const LIST_TIMEOUT_S: f64 = 10.0;
 pub const CHANGE_TIMEOUT_S: f64 = 60.0;
 
@@ -31,7 +31,7 @@ pub const CHANGE_TIMEOUT_S: f64 = 60.0;
 pub trait Editor: Send + Sync {
     /// The island folder UEFN has open, "" when none.
     fn open_island(&self) -> String;
-    /// One `VerseToolset` tool: its text.
+    /// One of Epic's Verse source tools: its text.
     fn verse_tool(&self, tool: &str, arguments: Value, timeout_s: f64) -> Result<String, String>;
     /// One listener command: its `result`.
     fn listener(&self, command: &str, params: Value, timeout_s: f64) -> Result<Value, BridgeError>;
@@ -85,7 +85,7 @@ impl Editor for Uefn {
     /// ponytail: Epic's MCP at its default address; a moved port comes with the MCP settings' reader.
     fn verse_tool(&self, tool: &str, arguments: Value, timeout_s: f64) -> Result<String, String> {
         use crate::mcp::nested::{pool, EPIC_MCP_DEFAULT_URL, EPIC_MCP_SERVER_ID};
-        let args = json!({"toolset_name": VERSE_TOOLSET, "tool_name": tool, "arguments": arguments});
+        let args = json!({"tool_name": tool, "ducky_with": VERSE_TOOLS, "arguments": arguments});
         self.rt.block_on(pool().call_tool(EPIC_MCP_SERVER_ID, EPIC_MCP_DEFAULT_URL, "call_tool", &args, true, Some(timeout_s)))
     }
 

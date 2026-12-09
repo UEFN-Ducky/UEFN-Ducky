@@ -11,10 +11,8 @@ use crate::store::pyjson::{pystr, truthy};
 
 const LISTENER_SNAPSHOT_TIMEOUT_S: f64 = 12.0;
 const EPIC_CALL_TIMEOUT_S: f64 = 8.0;
-/// One Epic PythonScriptingTools call (ProgrammaticToolset refused `import unreal` and 44.00
-/// removed it). 44.00's execute_python answers the script's last expression; print only
-/// reaches the Output Log, so the JSON is the last line's value.
-const PYTHON_SCRIPTING: &str = "editor_toolset.toolsets.python_scripting.PythonScriptingTools";
+/// One Epic execute_python call (its toolset found live). It answers the script's last
+/// expression; print only reaches the Output Log, so the JSON is the last line's value.
 const EPIC_CENSUS_SCRIPT: &str = r#"
 import json
 import unreal
@@ -48,9 +46,10 @@ pub async fn tester_uefn_status() -> Value {
     json!({"epic_mcp_online": epic, "listener_online": online, "uefn_online": epic || online, "epic_mcp_url": EPIC_MCP_DEFAULT_URL, "epic_mcp_reason": ""})
 }
 
-/// `_call_epic_tool`: one toolset tool through Epic's `call_tool`.
-pub async fn call_epic_tool(toolset: &str, tool: &str, arguments: Value) -> Result<String, String> {
-    let args = json!({"toolset_name": toolset, "tool_name": tool, "arguments": arguments});
+/// `_call_epic_tool`: one tool through Epic's `call_tool`; the pool finds the live toolset that
+/// has `tool` and `with` ([`crate::mcp::epic_catalog::fill_toolset`]).
+pub async fn call_epic_tool(tool: &str, arguments: Value, with: &[&str]) -> Result<String, String> {
+    let args = json!({"tool_name": tool, "ducky_with": with, "arguments": arguments});
     pool().call_tool(EPIC_MCP_SERVER_ID, EPIC_MCP_DEFAULT_URL, "call_tool", &args, true, Some(EPIC_CALL_TIMEOUT_S)).await
 }
 
@@ -99,7 +98,7 @@ pub fn coerce_snapshot(raw: &Value, source: &str) -> Option<Value> {
 
 /// `try_epic_snapshot`: the Epic census.
 pub async fn try_epic_snapshot() -> Result<Option<Value>, String> {
-    let text = call_epic_tool(PYTHON_SCRIPTING, "execute_python", json!({"script": {"content": EPIC_CENSUS_SCRIPT, "language": "Python"}})).await?;
+    let text = call_epic_tool("execute_python", json!({"script": {"content": EPIC_CENSUS_SCRIPT, "language": "Python"}}), &[]).await?;
     Ok(coerce_snapshot(&json!(text), "epic"))
 }
 

@@ -276,10 +276,16 @@ impl NestedPool {
             self.rpc(session, id, "tools/call", json!({"name": name, "arguments": arguments}), Some(TOOL_TIMEOUT_S)).await.ok().map(|r| content_text(&r["content"]))
         };
         let Ok(meta) = self.rpc(session, json!("ducky-list"), "tools/list", json!({}), Some(TOOL_TIMEOUT_S)).await else { return Arc::default() };
+        let meta = meta["tools"].as_array().cloned().unwrap_or_default();
+        let mut catalog = super::epic_catalog::Catalog::new();
+        if !meta.iter().any(|t| t["name"].as_str().is_some_and(|n| n.starts_with("describe_toolset"))) {
+            let kept = Arc::new(catalog);
+            *session.catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&kept));
+            return kept;
+        }
         let Some(listed) = ask("list_toolsets".into(), json!({})).await else { return Arc::default() };
         let toolsets = toolset_names(&listed);
-        let mut catalog = super::epic_catalog::Catalog::new();
-        for (name, arguments, sets) in describe_calls(meta["tools"].as_array().map(Vec::as_slice).unwrap_or_default(), &toolsets) {
+        for (name, arguments, sets) in describe_calls(&meta, &toolsets) {
             let Some(reply) = ask(name, arguments).await else { return Arc::default() };
             for (q, keys) in tools_of(&reply, &sets) {
                 match catalog.iter_mut().find(|(have, _)| *have == q) {
@@ -305,7 +311,12 @@ impl NestedPool {
         })?;
         let uefn_call = epic && uefn;
         let limit = if uefn_call { Some(deadline.unwrap_or_else(|| epic_call_limit(crate::bridge::gateway::epic_tool_heavy(tool, arguments)))) } else if epic { None } else { Some(deadline.unwrap_or(TOOL_TIMEOUT_S)) };
-        let arguments = if arguments.is_object() { arguments.clone() } else { json!({}) };
+        let mut arguments = if arguments.is_object() { arguments.clone() } else { json!({}) };
+        if epic && tool == "call_tool" && (arguments.get("ducky_with").is_some() || !arguments["toolset_name"].as_str().is_some_and(|s| !s.is_empty())) {
+            // Ducky names the tool only: the toolset comes from what this editor has now.
+            let catalog = if super::epic_catalog::needs_toolset(&arguments) { self.live_epic_catalog(&session).await } else { Arc::default() };
+            arguments = super::epic_catalog::fill_toolset(&catalog, &arguments);
+        }
         // An instance-array write is cleared first (`epic_array_set`); one deadline for all steps.
         let sequence = if epic { super::epic_array_set::expand_epic_call(tool, &arguments) } else { vec![arguments.clone()] };
         let begun = std::time::Instant::now();
@@ -375,7 +386,8 @@ impl NestedPool {
                         text = content_text(&again["content"]);
                         if !epic_not_found(&text) {
                             let (toolset, name) = super::epic_catalog::split_call(&arguments.as_object().cloned().unwrap_or_default());
-                            text = format!("[Ducky: {toolset}.{name} is not in this editor; called {}, its live name.]\n{text}", close[0]);
+                            let asked = if toolset.is_empty() { name } else { format!("{toolset}.{name}") };
+                            text = format!("[Ducky: {asked} is not in this editor; called {}, its live name.]\n{text}", close[0]);
                         }
                         result = again;
                     }

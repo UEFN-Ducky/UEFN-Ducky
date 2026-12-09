@@ -1,11 +1,11 @@
-"""Delete and move .verse files through Epic's VerseToolset while UEFN has the island open.
+"""Delete and move .verse files through Epic's Verse source tools while UEFN has the island open.
 
 UEFN's Verse build keeps its own list of the island's .verse files and follows file
 events to update it. A folder renamed or moved in one step on disk (the undo trash moving
 a deleted folder out of Content, too) reports only the folder: its files stay on the list
 where they were, and every later build fails with Script error 3000 "Error getting text
 contents of snippet …"; files that arrive inside a moved folder are never compiled.
-``Delete`` / ``Move`` of that toolset (44.00: ``SolarisEditor.VerseSourceEditorSubsystem``) update the list, so Ducky's file operations use them
+Epic's Verse source ``Delete`` / ``Move`` (the toolset that also has ``ListFiles``, found live) update the list, so Ducky's file operations use them
 whenever Epic MCP is online for the panel's island and the toolset takes the entry whole
 (a .verse file, or a folder holding only .verse files). Everything else stays a disk
 step, file by file for a folder that holds .verse files
@@ -19,18 +19,18 @@ import os
 from pathlib import Path
 from typing import Any
 
-# 44.00 name (43.x: VerseToolset.VerseToolset, which 44.00 answers "not found").
-VERSE_TOOLSET = "SolarisEditor.VerseSourceEditorSubsystem"
+# The pool finds the one live toolset that has all of these (``epic_catalog.fill_toolset``).
+VERSE_TOOLS = ("ListFiles", "Delete", "Move")
 _LIST_TIMEOUT_SEC = 10.0
 _CHANGE_TIMEOUT_SEC = 60.0
 
 
 def _call(tool: str, arguments: dict[str, Any], timeout: float) -> str:
-    """Nested ``unreal__call_tool`` on the VerseToolset. Patched in tests."""
+    """Nested ``unreal__call_tool`` on Epic's Verse source tools. Patched in tests."""
     from backend.mcp_plugins.client_pool import get_plugin_pool
 
     pool = get_plugin_pool()
-    args = {"toolset_name": VERSE_TOOLSET, "tool_name": tool, "arguments": arguments}
+    args = {"tool_name": tool, "ducky_with": list(VERSE_TOOLS), "arguments": arguments}
     return pool.run_sync(pool.call_tool("unreal__call_tool", args), timeout=timeout)
 
 
@@ -101,7 +101,7 @@ def delete_package(project_root: Path, entry: Path) -> str:
 
 
 def delete(package: str, project_root: Path, entry: Path) -> bool:
-    """``VerseSourceEditorSubsystem.Delete``. True when the entry is gone from disk."""
+    """Epic's Verse ``Delete``. True when the entry is gone from disk."""
     try:
         _call(
             "Delete",
@@ -114,7 +114,7 @@ def delete(package: str, project_root: Path, entry: Path) -> bool:
 
 
 def move(project_root: Path, source: Path, dest: Path) -> bool:
-    """``VerseSourceEditorSubsystem.Move`` when the toolset takes the entry. True when it landed at ``dest``.
+    """Epic's Verse ``Move`` when it takes the entry. True when it landed at ``dest``.
 
     False leaves both paths as they were, for the disk step.
     """

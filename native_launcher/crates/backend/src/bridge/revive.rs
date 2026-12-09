@@ -14,10 +14,9 @@ use super::listener::listener;
 use crate::api::{Api, Method, Reach};
 use crate::mcp::nested::{pool, EPIC_MCP_DEFAULT_URL, EPIC_MCP_SERVER_ID};
 
-const PYTHON_TOOLSET: &str = "ValkyrieToolset.ValkyriePythonToolset";
-/// ProgrammaticToolset scripts may only import a few modules, so the boot runs through Epic's
-/// unsandboxed Python tool (its script is a `{content, language}` block).
-const PYTHON_SCRIPTING_TOOLSET: &str = "editor_toolset.toolsets.python_scripting.PythonScriptingTools";
+/// Epic's Python switch tools sit in one toolset, found live. The boot runs through Epic's
+/// unsandboxed `execute_python` (its script is a `{content, language}` block).
+const PYTHON_SWITCH: [&str; 2] = ["IsPythonReadyForMainProject", "EnablePythonForMainProject"];
 const EPIC_CALL_TIMEOUT_S: f64 = 20.0;
 /// A cold or Verse-building editor can take well past 20 s to answer health after the boot.
 pub const BOOT_WAIT: Duration = Duration::from_secs(60);
@@ -28,10 +27,12 @@ const LAUNCH_HINT: &str = "In UEFN: Tools → Execute Python Script → %LOCALAP
 
 static RETURN_VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"returnValue\\?"\s*:\s*(true|false)"#).expect("return value"));
 
-/// `_call_epic_tool`: Epic's `call_tool` on one toolset tool. A pooled session can be dead
-/// while Epic answers TCP (UEFN switched island under it): drop it and try once more.
-async fn call_epic(url: &str, tool: &str, toolset: &str, arguments: Value) -> Result<String, String> {
-    let args = json!({"toolset_name": toolset, "tool_name": tool, "arguments": arguments});
+/// `_call_epic_tool`: Epic's `call_tool` on the live toolset that has `tool` and `with`. A
+/// pooled session can be dead while Epic answers TCP (UEFN switched island under it): drop it
+/// and try once more.
+async fn call_epic(url: &str, tool: &str, with: &[&str], arguments: Value) -> Result<String, String> {
+    let with: Vec<&str> = with.iter().copied().filter(|t| *t != tool).collect();
+    let args = json!({"tool_name": tool, "ducky_with": with, "arguments": arguments});
     match pool().call_tool(EPIC_MCP_SERVER_ID, url, "call_tool", &args, true, Some(EPIC_CALL_TIMEOUT_S)).await {
         Err(e) if crate::api::usage::words::kind_of(&e) == "session_dead" => {}
         done => return done,
@@ -69,7 +70,7 @@ pub fn boot_script(listener_dir: &str) -> String {
 async fn start_in_editor(url: &str, boot_wait: Duration) -> String {
     let dir = crate::app_data_dir().join("listener");
     let script = json!({"script": {"content": boot_script(&dir.to_string_lossy()), "language": "Python"}});
-    if call_epic(url, "execute_python", PYTHON_SCRIPTING_TOOLSET, script).await.is_err() {
+    if call_epic(url, "execute_python", &[], script).await.is_err() {
         // Python names the exception's type; a tool's refusal there is a RuntimeError.
         return "refused: RuntimeError".into();
     }
@@ -111,7 +112,7 @@ pub async fn revive(epic_url: &str, reload_if_online: bool, boot_wait: Duration)
     let _ = tokio::task::spawn_blocking(|| (super::deploy::install_toolset_boot().ok(), super::deploy::install_user_init().ok())).await;
     // ponytail: no `_port_held_by_uefn` (stale_socket) yet; it comes with a port-owner lookup.
     let tried = async {
-        let text = call_epic(epic_url, "IsPythonReadyForMainProject", PYTHON_TOOLSET, json!({})).await?;
+        let text = call_epic(epic_url, "IsPythonReadyForMainProject", &PYTHON_SWITCH, json!({})).await?;
         let enabled = RETURN_VALUE.captures(&text).map(|m| &m[1] == "true");
         if enabled == Some(true) {
             let why = start_in_editor(epic_url, boot_wait).await;
@@ -122,7 +123,7 @@ pub async fn revive(epic_url: &str, reload_if_online: bool, boot_wait: Duration)
             let message = format!("Python is on in UEFN but the listener did not start ({why}). {LAUNCH_HINT}");
             return Ok(json!({"ok": false, "action": "python_already_on", "step": step, "message": message}));
         }
-        call_epic(epic_url, "EnablePythonForMainProject", PYTHON_TOOLSET, json!({})).await?;
+        call_epic(epic_url, "EnablePythonForMainProject", &PYTHON_SWITCH, json!({})).await?;
         Ok::<Value, String>(json!({"ok": true, "action": "python_enabled", "message": "Python enabled in UEFN — the listener starts in a few seconds."}))
     };
     match tried.await {

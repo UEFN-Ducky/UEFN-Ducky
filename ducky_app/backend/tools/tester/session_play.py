@@ -1,4 +1,4 @@
-"""Live UEFN play helpers — Epic SessionToolset first, listener second."""
+"""Live UEFN play helpers — Epic's session tools first, listener second."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ import json
 import time
 from typing import Any
 
-# 43.00 moved these from ValkyrieToolset.* (the old names answer "not found").
-_SESSION = "ValkyrieFortniteToolset.SessionToolset"
+# The start tools live in the toolset that has GetSessionStatus, found live.
+_STATUS = "GetSessionStatus"
 _WAIT_CAP_S = 120.0
 
 
@@ -19,7 +19,7 @@ def start_game() -> dict[str, Any]:
     if status.get("epic_mcp_online"):
         for tool in ("StartGame", "StartSession"):
             try:
-                raw = _call_epic_tool(_SESSION, tool, {})
+                raw = _call_epic_tool(tool, {}, (_STATUS,))
                 return {"ok": True, "playing": True, "source": "epic", "tool": tool, "raw": raw}
             except Exception:
                 continue
@@ -40,7 +40,7 @@ def session_probe() -> dict[str, Any]:
     status = tester_uefn_status()
     if status.get("epic_mcp_online"):
         try:
-            raw = _call_epic_tool(_SESSION, "GetSessionStatus", {})
+            raw = _call_epic_tool(_STATUS, {})
             parsed = _as_dict(raw)
             out.update(_from_epic_status(parsed))
             out["source"] = "epic"

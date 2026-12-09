@@ -110,7 +110,8 @@ pub fn routes(api: Arc<Api>) -> Router {
         let (fixed, close) = epic_catalog::resolve(&catalog, &body["args"]);
         let meta = body["meta"].as_array().cloned().unwrap_or_default();
         let calls: Vec<Value> = epic_catalog::describe_calls(&meta, &toolsets).into_iter().map(|(n, a, s)| json!([n, a, s])).collect();
-        Json(json!({"toolsets": toolsets, "catalog": catalog, "resolve": [fixed, close], "describe": calls}))
+        let filled = epic_catalog::fill_toolset(&catalog, &body["args"]);
+        Json(json!({"toolsets": toolsets, "catalog": catalog, "resolve": [fixed, close], "describe": calls, "fill": filled}))
     };
     // The login PATH for a test's own home and PATH, and a stdio block made runnable.
     let login = |Json(body): Json<Value>| async move {

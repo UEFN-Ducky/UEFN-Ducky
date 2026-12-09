@@ -60,6 +60,9 @@ _ARGS = [
     {"toolset_name": "NewSet.Files", "tool_name": "Copy"},
     {"tool_name": "Zzz"},
     {"tool_name": "Cpy"},
+    {"tool_name": "Copy", "ducky_with": ["search_text"], "arguments": {}},
+    {"tool_name": "ListAssets", "ducky_with": ["Copy"]},
+    {"toolset_name": "X.Y", "tool_name": "Copy", "ducky_with": []},
 ]
 _META = [{"name": "describe_toolsets", "inputSchema": {"properties": {"toolset_names": {"type": "array"},
                                                                      "include_schemas": {"type": "boolean"}}}}]
@@ -93,7 +96,7 @@ def test_the_same_live_lookup(rust, listed, described, args) -> None:
     describe = [[n, a, toolsets] for n, a in sent[1:]]
     out = rust("/__rs/mcp/epic_catalog", {"listed": listed, "described": described, "args": args, "meta": _META})
     assert out == {"toolsets": toolsets, "catalog": [[q, k] for q, k in catalog.items()],
-                   "resolve": [fixed, close], "describe": describe}
+                   "resolve": [fixed, close], "describe": describe, "fill": epic_catalog.fill_toolset(catalog, args)}
 
 
 @pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="the login PATH is Linux's (macOS reads a login shell)")

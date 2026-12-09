@@ -153,12 +153,38 @@ def tools_of(reply: str, toolsets: list[str]) -> dict[str, list[str]]:
     return out
 
 
+def needs_toolset(args: Any) -> bool:
+    """A ``call_tool`` that names no toolset (Ducky's own calls never do)."""
+    return isinstance(args, dict) and not split_call(args)[0]
+
+
+def fill_toolset(catalog: dict[str, list[str]], args: dict[str, Any]) -> dict[str, Any]:
+    """Ducky's own calls name the tool (and in ``ducky_with`` other tools of the same toolset),
+    never the toolset: the one live toolset that has them all goes in ``toolset_name``. None or
+    several: it goes out without one, and Epic's "not found" names what there is."""
+    out = {k: v for k, v in args.items() if k != "ducky_with"}
+    toolset, tool = split_call(out)
+    if toolset or not tool:
+        return out
+    want = [fold(t) for t in (tool, *(args.get("ducky_with") or []))]
+    sets: dict[str, set[str]] = {}
+    for q in catalog:
+        name, _, leaf = q.rpartition(".")
+        sets.setdefault(name, set()).add(fold(leaf))
+    hits = [name for name, have in sets.items() if all(w in have for w in want)]
+    if len(hits) == 1:
+        out["toolset_name"], out["tool_name"] = hits[0], tool
+    return out
+
+
 async def read_catalog(meta_tools: list[Any], call: Any) -> dict[str, list[str]]:
     """The live catalog. ``meta_tools``: the server's ``tools/list`` (it names the describe tool
     this build has and its argument shape); ``call(name, arguments)``: its answer as text."""
-    toolsets = toolset_names(await call("list_toolsets", {}))
     describe = next((t for t in meta_tools if str(getattr(t, "name", "")).startswith("describe_toolset")), None)
-    if describe is None or not toolsets:
+    if describe is None:
+        return {}
+    toolsets = toolset_names(await call("list_toolsets", {}))
+    if not toolsets:
         return {}
     props = (getattr(describe, "inputSchema", None) or {}).get("properties") or {}
     many = next((k for k, v in props.items() if isinstance(v, dict) and v.get("type") == "array"), "")

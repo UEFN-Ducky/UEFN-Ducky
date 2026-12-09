@@ -9,7 +9,14 @@ from types import SimpleNamespace
 from backend.mcp_plugins import epic
 from backend.mcp_plugins.client_pool import PluginClientPool
 from backend.mcp_plugins.epic import EPIC_MCP_SERVER_ID
-from backend.mcp_plugins.epic_catalog import normalize_call, read_catalog, resolve, tools_of, toolset_names
+from backend.mcp_plugins.epic_catalog import (
+    fill_toolset,
+    normalize_call,
+    read_catalog,
+    resolve,
+    tools_of,
+    toolset_names,
+)
 from backend.mcp_plugins.registry import rebuild_plugin_prefix_cache
 
 LISTED = json.dumps({"returnValue": json.dumps({"toolsets": [
@@ -60,6 +67,22 @@ def test_the_call_goes_out_short_with_an_object_and_no_name_changed() -> None:
         "toolset_name": "A.B", "tool_name": "Tool", "arguments": {"k": 1}}
     plain = {"tool_name": "list_toolsets", "arguments": "not json"}
     assert normalize_call(plain) is plain
+
+
+def test_ducky_names_the_tool_and_the_live_toolset_is_filled_in() -> None:
+    assert fill_toolset(CATALOG, {"tool_name": "Copy", "ducky_with": ["SearchText"], "arguments": {}}) == {
+        "tool_name": "Copy", "arguments": {}, "toolset_name": "NewSet.Files"}
+    assert fill_toolset(CATALOG, {"tool_name": "Copy", "ducky_with": ["ListAssets"]}) == {"tool_name": "Copy"}
+    assert fill_toolset(CATALOG, {"toolset_name": "A.B", "tool_name": "Copy", "ducky_with": []}) == {
+        "toolset_name": "A.B", "tool_name": "Copy"}
+
+
+def test_a_call_with_no_toolset_goes_to_the_live_one(monkeypatch) -> None:
+    session = _Epic()
+    pool = _pool(monkeypatch, [session])
+    assert asyncio.run(pool.call_tool("unreal__call_tool", {"tool_name": "ListAssets", "ducky_with": []})) == "done"
+    calls = [a for n, a in session.sent if n == "call_tool"]
+    assert calls == [{"tool_name": "ListAssets", "toolset_name": "Other.Devices"}]
 
 
 def test_the_describe_tool_and_its_arguments_come_from_tools_list() -> None:

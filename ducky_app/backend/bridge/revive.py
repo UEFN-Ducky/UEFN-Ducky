@@ -13,10 +13,9 @@ import threading
 import time
 from typing import Any
 
-_PYTHON_TOOLSET = "ValkyrieToolset.ValkyriePythonToolset"
-# 43.00: ProgrammaticToolset scripts may only import copy/datetime/time/math/json/re, so the
-# boot runs through Epic's unsandboxed Python tool (script is a {content, language} block).
-_PYTHON_SCRIPTING_TOOLSET = "editor_toolset.toolsets.python_scripting.PythonScriptingTools"
+# Epic's Python switch tools sit in one toolset, found live. The boot runs through Epic's
+# unsandboxed execute_python (script is a {content, language} block).
+_PYTHON_SWITCH = ("IsPythonReadyForMainProject", "EnablePythonForMainProject")
 _EPIC_CALL_TIMEOUT_SEC = 20.0
 # A cold or Verse-building editor can take well past 20 s to answer health after the
 # bootstrap (no_health); polled each second, so a quick start still returns at once.
@@ -32,8 +31,9 @@ _LAUNCH_HINT = (
 )
 
 
-def _call_epic_tool(tool_name: str, toolset: str = _PYTHON_TOOLSET, arguments: dict[str, Any] | None = None) -> str:
-    """Sync nested ``unreal__call_tool`` (the Python toolset unless told). Patchable in tests.
+def _call_epic_tool(tool_name: str, arguments: dict[str, Any] | None = None, with_tools: tuple[str, ...] = _PYTHON_SWITCH) -> str:
+    """Sync nested ``unreal__call_tool``; the pool finds the live toolset with ``tool_name`` and
+    ``with_tools``. Patchable in tests.
 
     A pooled session can be dead while Epic MCP answers TCP (UEFN switched island under
     it): "Could not enable Python ... session unavailable" was most auto restart errors
@@ -44,7 +44,7 @@ def _call_epic_tool(tool_name: str, toolset: str = _PYTHON_TOOLSET, arguments: d
     from backend.mcp_plugins.epic import EPIC_MCP_SERVER_ID
     from frontend.usage_events import kind_of
 
-    args = {"toolset_name": toolset, "tool_name": tool_name, "arguments": arguments or {}}
+    args = {"tool_name": tool_name, "ducky_with": [t for t in with_tools if t != tool_name], "arguments": arguments or {}}
     pool = get_plugin_pool()
     try:
         return str(pool.run_sync(pool.call_tool("unreal__call_tool", args), timeout=_EPIC_CALL_TIMEOUT_SEC) or "")
@@ -95,7 +95,7 @@ def _start_listener_in_editor(port: int) -> str:
 
     try:
         script = {"content": _boot_script(str(appdata_listener_dir())), "language": "Python"}
-        _call_epic_tool("execute_python", _PYTHON_SCRIPTING_TOOLSET, {"script": script})
+        _call_epic_tool("execute_python", {"script": script}, ())
     except Exception as exc:
         return f"refused: {type(exc).__name__}"
     deadline = time.monotonic() + _BOOT_WAIT_SEC
