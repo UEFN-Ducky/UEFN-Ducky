@@ -33,6 +33,12 @@ pub fn tools_root() -> PathBuf {
     crate::app_data_dir().join("tools").join("sandbox")
 }
 
+/// One Rust build folder for every sandbox: a target per worktree filled the disk (20-40 GB each).
+// ponytail: cargo locks it, so parallel sandbox builds queue; per-sandbox targets if that wait hurts.
+pub fn cargo_target_root() -> PathBuf {
+    crate::app_data_dir().join("cargo-target")
+}
+
 pub fn valid_conv(conv_id: &str) -> Result<String, String> {
     let cid = conv_id.trim();
     if !CONV_ID.is_match(cid) || cid == "." || cid == ".." {
@@ -331,6 +337,7 @@ pub fn sandbox_env(sandbox: &Path, extra: &Map<String, Value>) -> BTreeMap<Strin
         ("npm_config_cache", at("appdata/Local/npm-cache")),
         ("npm_config_prefix", at("appdata/Roaming/npm")),
         ("CARGO_HOME", at("home/.cargo")),
+        ("CARGO_TARGET_DIR", cargo_target_root().to_string_lossy().into_owned()),
         ("GOPATH", at("home/go")),
         ("GIT_CONFIG_NOSYSTEM", "1".into()),
         // Deep node_modules trees pass Windows' 260-character limit; git refuses them unless told.
@@ -385,6 +392,15 @@ mod tests {
         assert!(is_sandbox_path(&inside, "chat-sbx-1"));
         assert!(!is_sandbox_path(&inside, "other-chat"));
         assert!(!is_sandbox_path(&root().join("..").join("elsewhere"), ""));
+    }
+
+    #[test]
+    fn every_sandbox_shares_one_cargo_target() {
+        let none = Map::new();
+        let a = sandbox_env(&root().join("chat-a"), &none);
+        let b = sandbox_env(&root().join("chat-b"), &none);
+        assert_eq!(a["CARGO_TARGET_DIR"], cargo_target_root().to_string_lossy());
+        assert_eq!(a["CARGO_TARGET_DIR"], b["CARGO_TARGET_DIR"]);
     }
 
     #[test]
