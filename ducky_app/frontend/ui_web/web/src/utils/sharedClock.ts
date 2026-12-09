@@ -18,9 +18,12 @@ type Listener = (now: number) => void;
 type Beat = { listeners: Set<Listener>; stop: () => void };
 
 const beats = new Map<number, Beat>();
+/** No on-screen clock moves faster than once a second: each tick redraws the window. */
+export const MIN_TICK_MS = 1000;
 
-/** Calls `listener(now)` every `ms` while the window is shown. Returns the canceller. */
-export function subscribeClock(ms: number, listener: Listener): () => void {
+/** Calls `listener(now)` every `ms` (at least MIN_TICK_MS) while the window is shown. Returns the canceller. */
+export function subscribeClock(period: number, listener: Listener): () => void {
+  const ms = Math.max(period, MIN_TICK_MS);
   let beat = beats.get(ms);
   if (!beat) {
     const listeners = new Set<Listener>();

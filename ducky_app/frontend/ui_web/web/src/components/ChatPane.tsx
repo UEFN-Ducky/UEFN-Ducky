@@ -1103,7 +1103,7 @@ function ChatPaneView({
       ) : null}
       <div
         ref={setPaneHost}
-        className={`chat-pane-root ${paneScopeClass}${visible ? "" : " chat-pane-root--hidden"}${isDragOver ? " chat-pane-root--drag-over" : ""}${isPopup ? " chat-pane-root--popup" : ""}`}
+        className={`chat-pane-root ${paneScopeClass}${visible ? "" : " chat-pane-root--hidden"}${agentRunning ? " chat-pane-root--running" : ""}${isDragOver ? " chat-pane-root--drag-over" : ""}${isPopup ? " chat-pane-root--popup" : ""}`}
         {...{ [CHAT_ATTACH_DROP_ATTR]: "" }}
         onPointerDownCapture={handleEngage}
         onKeyDownCapture={handleEngage}
@@ -1133,6 +1133,7 @@ function ChatPaneView({
             chatId={chat.id}
             isFocus={isFocus}
             isPopup={isPopup}
+            visible={visible}
             hydrated={hydrated}
             loadError={loadError}
             messageCount={messages.length}

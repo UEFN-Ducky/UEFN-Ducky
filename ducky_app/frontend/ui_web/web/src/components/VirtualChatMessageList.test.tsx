@@ -464,6 +464,32 @@ describe("chat scroll intent during layout changes", () => {
 });
 
 
+it("mounts at most 60 replies of a 500-message turn and adds 60 when the sentinel scrolls into view", () => {
+  const observers: Array<{ cb: IntersectionObserverCallback; el?: Element }> = [];
+  vi.stubGlobal("IntersectionObserver", class {
+    entry: { cb: IntersectionObserverCallback; el?: Element };
+    constructor(cb: IntersectionObserverCallback) { this.entry = { cb }; observers.push(this.entry); }
+    observe(el: Element) { this.entry.el = el; }
+    disconnect() { observers.splice(observers.indexOf(this.entry), 1); }
+  });
+  Object.defineProperty(HTMLElement.prototype, "scrollTo", { value: noop, configurable: true });
+  const rows: ChatRow[] = [{ kind: "bubble", id: "q", role: "user", text: "swarm" }];
+  for (let i = 0; i < 500; i++) rows.push({ kind: "bubble", id: `a${i}`, role: "assistant", text: `reply ${i}` });
+  render(<VirtualChatMessageList {...listProps(rows)} />);
+  const replies = () => document.querySelectorAll(".virtual-chat-turn-response > .virtual-chat-message-list-row").length;
+  expect(replies()).toBe(60);
+  expect(document.querySelector("[data-show-earlier]")?.textContent).toContain("440");
+  const fire = (isIntersecting: boolean) => act(() => {
+    for (const o of [...observers]) o.cb([{ isIntersecting, target: o.el } as IntersectionObserverEntry], {} as IntersectionObserver);
+  });
+  fire(true); // initial mount report: ignored
+  expect(replies()).toBe(60);
+  fire(true); // reader scrolled up to it
+  expect(replies()).toBe(120);
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
 it("opens an offscreen tool's chunk when activity is requested before history loads", () => {
   const rows = buildHistory(40);
   const activity = rows.find((row) => row.kind === "activity");

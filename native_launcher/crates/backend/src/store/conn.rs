@@ -14,8 +14,10 @@ pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 const WAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 const WRITER_CACHE_KIB: i64 = 32768;
 const READER_CACHE_KIB: i64 = 2048;
-/// Read connections kept open between calls.
-const IDLE_READERS: usize = 8;
+/// Read connections kept open between calls; each holds its own page cache.
+const IDLE_READERS: usize = 2;
+/// An idle reader unused this long is closed on the next read.
+const IDLE_READER_TTL: Duration = Duration::from_secs(60);
 
 pub(crate) fn is_busy(err: &rusqlite::Error) -> bool {
     matches!(err.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
@@ -77,7 +79,7 @@ fn open_reader(path: &Path) -> Result<Connection> {
 /// Read-only connections, one per read in flight; in WAL they never wait for the writer.
 pub struct Readers {
     path: PathBuf,
-    idle: Mutex<Vec<Connection>>,
+    idle: Mutex<Vec<(Connection, Instant)>>,
 }
 
 impl Readers {
@@ -93,19 +95,71 @@ impl Readers {
     {
         let pool = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let kept = pool.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let kept = {
+                let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+                idle.retain(|(_, since)| since.elapsed() < IDLE_READER_TTL);
+                idle.pop()
+            };
             let conn = match kept {
-                Some(conn) => conn,
+                Some((conn, _)) => conn,
                 None => open_reader(&pool.path)?,
             };
             let out = f(&conn)?;
             let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
             if idle.len() < IDLE_READERS {
-                idle.push(conn);
+                idle.push((conn, Instant::now()));
             }
             Ok(out)
         })
         .await
         .unwrap_or_else(|_| Err(Error("the read panicked".into())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn idle_count(pool: &Readers) -> usize {
+        pool.idle.lock().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn idle_readers_capped_and_expired() {
+        let dir = std::env::temp_dir().join(format!("ducky-readers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ducky.db");
+        drop(open_writer(&path, BUSY_TIMEOUT).unwrap());
+        let pool = Arc::new(Readers::new(&path));
+
+        // Ten reads in flight at once open ten connections; only two stay idle.
+        let gate = Arc::new(Barrier::new(10));
+        let reads: Vec<_> = (0..10)
+            .map(|_| {
+                let (pool, gate) = (Arc::clone(&pool), Arc::clone(&gate));
+                tokio::spawn(async move {
+                    pool.read(move |c| {
+                        gate.wait();
+                        c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+                    })
+                    .await
+                })
+            })
+            .collect();
+        for read in reads {
+            assert_eq!(read.await.unwrap().unwrap(), 1);
+        }
+        assert_eq!(idle_count(&pool), IDLE_READERS);
+
+        // Readers idle past the TTL are closed by the next read.
+        for (_, since) in pool.idle.lock().unwrap().iter_mut() {
+            *since = Instant::now().checked_sub(IDLE_READER_TTL + Duration::from_secs(1)).unwrap();
+        }
+        pool.read(|c| c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))).await.unwrap();
+        assert_eq!(idle_count(&pool), 1);
+
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

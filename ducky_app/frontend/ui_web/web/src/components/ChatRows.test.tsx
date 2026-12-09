@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 vi.mock("./DuckyParade", () => ({ DuckyParadeOverlay: ({ label }: { label: string }) => <div>{label}</div> }));
 vi.mock("./VirtualChatMessageList", () => ({ VirtualChatMessageList: () => <div>message list</div> }));
 vi.mock("./ChatPaneEmptyState", () => ({ ChatPaneEmptyState: () => <div>empty chat</div> }));
 import type { ChatMessage } from "../types/panel";
 import { chatRunReducer, initialRunState } from "../hooks/chatRun/chatRunReducer";
-import { ChatRows, useChatRowModel, type ChatRowsProps } from "./ChatRows";
+import { ChatRows, PARK_HIDDEN_MS, useChatRowModel, type ChatRowsProps } from "./ChatRows";
 
 const base = {
   chatId: "rows-chat",
@@ -41,6 +41,21 @@ it("offers Retry on a load error and the empty state for an empty chat", () => {
   expect(onRetry).toHaveBeenCalledTimes(1);
   rerender(<ChatRows {...base} isEmpty showEmptyState />);
   expect(screen.getByText("empty chat")).toBeTruthy();
+});
+
+it("unmounts the message list of a tab hidden for 5 minutes and remounts it when shown", () => {
+  vi.useFakeTimers();
+  try {
+    const { rerender } = render(<ChatRows {...base} visible={false} />);
+    act(() => { vi.advanceTimersByTime(PARK_HIDDEN_MS - 1000); });
+    expect(screen.queryByText("message list")).toBeTruthy();
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(screen.queryByText("message list")).toBeNull();
+    rerender(<ChatRows {...base} visible />);
+    expect(screen.queryByText("message list")).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 // Row ids are message index * 1000 + row index (chat_rows.ROW_ID_STEP), so they have gaps.

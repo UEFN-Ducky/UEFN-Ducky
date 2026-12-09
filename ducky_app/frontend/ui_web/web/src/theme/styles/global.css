@@ -136,6 +136,13 @@ body.native-caption-input-ready .app-header .drag-region {
 :root.app-hidden *::after {
   animation-play-state: paused !important;
 }
+/* Out of focus for 30 s (utils/appIdle `app-idle`): every endless animation holds its frame
+   too. A spinner nobody looks at kept the GPU process at ~40% (Dec 2026). */
+:root.app-idle *,
+:root.app-idle *::before,
+:root.app-idle *::after {
+  animation-play-state: paused !important;
+}
 /* The graphics card is full, or the window is drawn without it (utils/lightDraw `app-light`).
    Nothing is blurred behind panels: a radius of 0 keeps each panel's own layer, so what is
    placed inside it stays where it is. Animations move in steps, about ten a second, so a

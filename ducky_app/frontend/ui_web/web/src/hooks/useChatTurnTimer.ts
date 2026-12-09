@@ -9,7 +9,7 @@ import {
   type ChatTurnTimer,
 } from "./chatTurnTimer";
 
-const TICK_MS = 250;
+const TICK_MS = 1000;
 
 function subscribe(listener: () => void) {
   return subscribeChatTurnTimers(listener);

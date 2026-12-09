@@ -108,6 +108,23 @@ it("many running clocks draw in one pass a second, and none ticks once nothing r
   expect([...view.container.querySelectorAll("span")].map((el) => el.textContent)).toEqual(shown);
 });
 
+it("a running clock hook stops ticking while hidden, and never ticks faster than 1 Hz", () => {
+  let renders = 0;
+  function Card() {
+    useNow(250, true);
+    renders += 1;
+    return null;
+  }
+  render(<Card />);
+  act(() => { vi.advanceTimersByTime(1000); });
+  expect(renders).toBe(2); // one tick in a second, not four
+  show(false);
+  act(() => { vi.advanceTimersByTime(30_000); });
+  expect(renders).toBe(2);
+  act(() => show(true));
+  expect(renders).toBe(3); // catches up once on the way back
+});
+
 it("a clock turned on again reads the time at once", () => {
   function Card({ running }: { running: boolean }) {
     return <span>{useNow(1000, running)}</span>;

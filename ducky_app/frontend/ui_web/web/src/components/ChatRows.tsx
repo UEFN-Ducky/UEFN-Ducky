@@ -1,4 +1,4 @@
-import { useMemo, type ComponentPropsWithoutRef, type Ref } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type Ref } from "react";
 import { ChatPaneEmptyState } from "./ChatPaneEmptyState";
 import { CtrlWheelZoomRoot } from "./CtrlWheelZoomRoot";
 import { DuckyParadeOverlay } from "./DuckyParade";
@@ -96,6 +96,63 @@ export interface ChatRowsProps {
   onZoomChange: (zoom: number) => void;
   listRef: Ref<VirtualChatMessageListHandle>;
   list: ChatRowsListProps;
+  /** A tab hidden longer than PARK_HIDDEN_MS unmounts its messages (rows stay in memory). */
+  visible?: boolean;
+}
+
+export const PARK_HIDDEN_MS = 5 * 60_000;
+
+/**
+ * True once the pane has been hidden for PARK_HIDDEN_MS. Tracks the reader's
+ * distance from the bottom while shown and restores it when the list remounts.
+ */
+function useParkedList(visible: boolean) {
+  const [parked, setParked] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const fromBottomRef = useRef(0);
+
+  useEffect(() => {
+    if (visible) {
+      setParked(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setParked(true), PARK_HIDDEN_MS);
+    return () => window.clearTimeout(timer);
+  }, [visible]);
+
+  // Scroll events do not bubble; listen in the capture phase for the list's scroller.
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const onScroll = (event: Event) => {
+      const el = event.target as HTMLElement;
+      if (el.clientHeight > 0) fromBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight;
+    };
+    root.addEventListener("scroll", onScroll, true);
+    return () => root.removeEventListener("scroll", onScroll, true);
+  }, []);
+
+  // Remounted after parking: put the reader back where they were, measured from
+  // the bottom (the list opens on its tail). ponytail: estimate-height windows can
+  // land a few px off; a saved anchor row id would be exact if that ever matters.
+  const wasParked = useRef(false);
+  useLayoutEffect(() => {
+    if (parked) {
+      wasParked.current = true;
+      return;
+    }
+    if (!wasParked.current || !visible) return;
+    wasParked.current = false;
+    const fromBottom = fromBottomRef.current;
+    if (fromBottom <= 24) return;
+    const frame = requestAnimationFrame(() => {
+      const scroller = rootRef.current?.querySelector<HTMLElement>(".virtual-chat-message-list-scroller");
+      if (scroller) scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight - fromBottom);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [parked, visible]);
+
+  return { parked, rootRef };
 }
 
 /** The message area: Loading, a load error, the empty state, or the message list. */
@@ -113,9 +170,12 @@ export function ChatRows({
   onZoomChange,
   listRef,
   list,
+  visible = true,
 }: ChatRowsProps) {
+  const { parked, rootRef } = useParkedList(visible);
   return (
     <div
+      ref={rootRef}
       className={`selectable-text chat-pane-content${isFocus ? " chat-pane-content--focus" : ""}${isPopup ? " chat-pane-content--popup" : ""}`}
     >
       <CtrlWheelZoomRoot
@@ -134,7 +194,7 @@ export function ChatRows({
           </div>
         ) : showEmptyState ? (
           <ChatPaneEmptyState {...emptyState} />
-        ) : (
+        ) : parked ? null : (
           <VirtualChatMessageList ref={listRef} {...list} />
         )}
       </CtrlWheelZoomRoot>

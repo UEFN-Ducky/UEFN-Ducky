@@ -52,6 +52,22 @@ describe("infinite CSS animations", () => {
     expect(bad).toEqual([]);
   });
 
+  it("pause under :root.app-idle and :root.app-hidden (one global rule each)", () => {
+    const anyInfinite = cssFiles(SRC).some((file) => scan(readFileSync(file, "utf-8")).infinite.size > 0);
+    expect(anyInfinite).toBe(true);
+    const global = readFileSync(join(SRC, "theme", "styles", "global.css"), "utf-8");
+    for (const cls of ["app-idle", "app-hidden"]) {
+      const rule = new RegExp(`:root\\.${cls} \\*,\\s*:root\\.${cls} \\*::before,\\s*:root\\.${cls} \\*::after\\s*\\{([^}]*)\\}`);
+      expect(global.match(rule)?.[1], cls).toMatch(/animation-play-state:\s*paused\s*!important/);
+    }
+  });
+
+  it("the composer flame flickers only while its chat runs", () => {
+    const css = readFileSync(join(SRC, "theme", "styles", "components-inline.css"), "utf-8");
+    expect(css).toMatch(/\.model-selector-btn-fire > span \{[^}]*animation-play-state:\s*paused/);
+    expect(css).toMatch(/\.chat-pane-root--running \.model-selector-btn-fire > span \{[^}]*animation-play-state:\s*running/);
+  });
+
   it("the guard sees a content keyframe", () => {
     const { frames, infinite } = scan("a::after{animation: dots 1s steps(4) infinite}@keyframes dots{0%{content:''}100%{content:'...'}}");
     expect(infinite.has("dots") && PAGE_THREAD.test(frames.get("dots")!)).toBe(true);

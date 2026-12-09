@@ -132,6 +132,9 @@ const OVERSCAN_CHUNKS = 1;
  *  only grows as real heights land — never shrinks from back-fill. */
 const ESTIMATE_CHUNK_PX = 800;
 
+/** Replies mounted per turn; a long swarm turn shows its tail and loads more on scroll-up. */
+export const TURN_ROW_PAGE = 60;
+
 export function resetChatListMountCache(): void {
   /* height cache is per-list instance; kept so existing tests can call it */
 }
@@ -376,6 +379,15 @@ const ChatTurnView = memo(function ChatTurnView({
   const env = useChatRowEnv();
   const [planOpen, setPlanOpen] = useState(false);
   const plan = showPlan ? env.chatPlan : null;
+  const [shownRows, setShownRows] = useState(TURN_ROW_PAGE);
+  // A requested tool card above the mounted tail pulls the window up to it.
+  const toolTarget = useToolActivityTarget(env.convId);
+  const targetIndex = toolTarget
+    ? turn.responses.findIndex((row) => rowHasTool(row, toolTarget.toolId))
+    : -1;
+  const need = targetIndex >= 0 ? turn.responses.length - targetIndex : 0;
+  const firstShown = Math.max(0, turn.responses.length - Math.max(shownRows, need));
+  const showEarlier = useCallback(() => setShownRows((n) => n + TURN_ROW_PAGE), []);
   const queryClass =
     "virtual-chat-message-list-row virtual-chat-turn-query" +
     (plan ? " has-plan" : "") +
@@ -405,7 +417,8 @@ const ChatTurnView = memo(function ChatTurnView({
       ) : null}
       {turn.responses.length > 0 ? (
         <div className="virtual-chat-turn-response" data-chat-turn-response={turn.id}>
-          {turn.responses.map((row) => (
+          {firstShown > 0 ? <ShowEarlierSentinel hidden={firstShown} onShow={showEarlier} /> : null}
+          {turn.responses.slice(firstShown).map((row) => (
             <div
               key={`row-${row.id}${row.kind === "bubble" && row.isStreaming ? "-s" : ""}`}
               className="virtual-chat-message-list-row"
@@ -423,6 +436,35 @@ const ChatTurnView = memo(function ChatTurnView({
     </div>
   );
 });
+
+/** Loads TURN_ROW_PAGE more replies when it scrolls into view (or is clicked). */
+function ShowEarlierSentinel({ hidden, onShow }: { hidden: number; onShow: () => void }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    // The first callback reports the mount position (top of a not-yet-scrolled
+    // list), not the reader scrolling up to it, so only later ones load more.
+    let primed = false;
+    const io = new IntersectionObserver((entries) => {
+      if (primed && entries.some((e) => e.isIntersecting)) onShow();
+      primed = true;
+    });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [hidden, onShow]);
+  return (
+    <button ref={ref} type="button" className="virtual-chat-show-earlier" data-show-earlier onClick={onShow}>
+      Show earlier ({hidden})
+    </button>
+  );
+}
+
+function rowHasTool(row: ChatRow, toolId: string): boolean {
+  return row.kind === "tool"
+    ? toolActivityId(row.intent.tool) === toolId
+    : row.kind === "activity" && row.items.some((item) => item.kind === "tool" && toolActivityId(item.intent.tool) === toolId);
+}
 
 /** Index of the last turn whose responses contain `rowId` (reverse scan, early exit). */
 function turnIndexOfResponse(turns: ChatTurn[], rowId: string | null): number {
@@ -905,9 +947,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
       if (!toolTarget || handledToolTarget.current === toolTarget.serial) return;
       let index = -1;
       for (let i = turns.length - 1; i >= 0; i--) {
-        if (turns[i].responses.some((row) => row.kind === "tool"
-          ? toolActivityId(row.intent.tool) === toolTarget.toolId
-          : row.kind === "activity" && row.items.some((item) => item.kind === "tool" && toolActivityId(item.intent.tool) === toolTarget.toolId))) {
+        if (turns[i].responses.some((row) => rowHasTool(row, toolTarget.toolId))) {
           index = i; break;
         }
       }

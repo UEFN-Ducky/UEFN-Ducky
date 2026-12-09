@@ -769,7 +769,7 @@
   position: relative;
   box-shadow: none;
   transition: border-color 0.2s ease;
-  backdrop-filter: var(--blur-md);
+  /* No backdrop-filter: anything animating under or inside the composer re-blurred it every frame. */
   container-type: inline-size;
   container-name: chat-composer;
 }
@@ -2656,7 +2656,6 @@
 .virtual-chat-turn-query .message-bubble-user-content {
   background-color: var(--input-bg);
   border: 1px solid var(--border);
-  backdrop-filter: var(--blur-md);
 }
 
 /* An expanded plan panel must paint above the next turn's sticky query.
@@ -2702,6 +2701,19 @@
 .virtual-chat-turn-response > .virtual-chat-message-list-row {
   content-visibility: auto;
   contain-intrinsic-size: auto 200px;
+}
+
+/* Older replies of a long turn stay unmounted until this scrolls into view. */
+.virtual-chat-show-earlier {
+  align-self: center;
+  margin: 6px 0;
+  padding: 4px 10px;
+  border: none;
+  background: transparent;
+  color: var(--fg-muted, inherit);
+  font: inherit;
+  cursor: pointer;
+  overflow-anchor: none;
 }
 
 .virtual-chat-window-spacer {
@@ -7161,7 +7173,6 @@
   padding: 8px 24px 8px 24px;
   max-height: min(40vh, 320px);
   background: color-mix(in srgb, var(--bg, #1a1a1a) 92%, transparent);
-  backdrop-filter: var(--blur-md, blur(8px));
   border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.06));
 }
 

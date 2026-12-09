@@ -2624,6 +2624,11 @@ html.window-maximized .window-resize-grip {
   );
   transform-origin: 50% 100%;
   animation: model-btn-flicker 1.6s ease-in-out infinite alternate;
+  /* Still while the chat is idle: it sat in every composer and flickered forever. */
+  animation-play-state: paused;
+}
+.chat-pane-root--running .model-selector-btn-fire > span {
+  animation-play-state: running;
 }
 .model-selector-btn-fire > span:nth-child(1) {
   width: 24px;
