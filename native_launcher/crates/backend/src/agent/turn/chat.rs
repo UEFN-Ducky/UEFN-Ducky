@@ -488,6 +488,11 @@ async fn turn_body(
                 }
                 ("tool_end", Some(rec)) => {
                     watch.tool_end(rec);
+                    // The turn's `chat.turn` counts every call, and its failures besides.
+                    crate::api::usage_events::turn_tool(run_id, false);
+                    if rec.status != "success" {
+                        crate::api::usage_events::turn_tool(run_id, true);
+                    }
                     ticked.extend(tick_claim::ticked_steps(&rec.name, &rec.arguments, &rec.status, &rec.result));
                     tools.file_edit(&rec.name, &rec.arguments, &rec.result)
                 }
