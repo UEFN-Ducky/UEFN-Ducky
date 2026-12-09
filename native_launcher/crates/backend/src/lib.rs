@@ -576,10 +576,16 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     tools::panel::ui::set_window_prepare(tools_window::spotlight::prepare_window_show);
     std::sync::LazyLock::force(&api::update::STARTED);
     let usage = owns_service("DUCKY_USAGE_SENDER").then(|| tokio::spawn(api::usage::run(Arc::clone(&api))));
-    // `app.open` (and `update.installed`, a new PC's first batch at once): nothing else sends it.
-    if usage.is_some() {
-        let api = Arc::clone(&api);
-        tokio::spawn(async move { api::usage_events::app_opened(&api, "", "", None).await });
+    // The run's boot record (Setup's "did it open" check and the crash reports read it),
+    // then `app.open` with how the run before ended (a new PC's first batch goes at once).
+    {
+        let (api, sends) = (Arc::clone(&api), usage.is_some());
+        tokio::spawn(async move {
+            let before = tokio::task::spawn_blocking(|| api::reports::boot::begin(api::site::app_version())).await.unwrap_or_default();
+            if sends {
+                api::usage_events::app_opened(&api, &before.end, &before.how, None).await;
+            }
+        });
     }
     let closing = Arc::clone(&api);
     // The UEFN watch revives a crashed UEFN.
@@ -617,6 +623,8 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     api::account::settle_at_start(Arc::clone(&api));
     api::maintenance::sweep_at_start(Arc::clone(&api));
     let served = axum::serve(listener, routes(api)).with_graceful_shutdown(stop).await;
+    // Stopped on purpose: the next start must not read this run as a crash.
+    api::reports::boot::mark("closed", "");
     plugins::stop();
     perf.abort();
     launcher.abort();

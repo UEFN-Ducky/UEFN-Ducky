@@ -47,6 +47,15 @@ fn startup_runs_the_scheduler_and_publishes_the_agents_mcp() {
     assert!(state["token"].as_str().is_some_and(|t| !t.is_empty()), "{state}");
     // Published: `/mcp` answers only a relay that shows the token.
     assert!(!request(&hello.origin, "POST /mcp HTTP/1.1").starts_with("HTTP/1.1 200"));
+    // Setup's "did the app open" check reads this run's boot record (Dec 2026: never written).
+    let boot = ["UEFN-Ducky", "Library/Application Support/UEFN-Ducky", ".local/share/UEFN-Ducky"].iter().map(|d| tmp.join(d).join("crash").join("boot.json"));
+    let boot: Vec<_> = boot.collect();
+    let record = (0..50).find_map(|_| boot.iter().find_map(|p| std::fs::read(p).ok()).or_else(|| {
+        std::thread::sleep(Duration::from_millis(100));
+        None
+    }));
+    let record: serde_json::Value = serde_json::from_slice(&record.expect("crash/boot.json")).unwrap();
+    assert_eq!((&record["state"], &record["pid"]), (&"ok".into(), &hello.pid.into()), "{record}");
 
     let _ = sup.shutdown("test");
     let _ = std::fs::remove_dir_all(&tmp);
