@@ -47,6 +47,10 @@ _STARTUP_GRACE_S = 60.0
 # ``_clients`` above 0, so the idle timer never ran: a 415 MB daemon lived 34 hours with no tool
 # call. With no real traffic for this long it stops anyway; adapters reconnect to a fresh one.
 _STUCK_IDLE_S = 4 * 3600.0
+# One agent link with no frame and no call running for this long is closed here; the agent's
+# next call joins again (mcp/server.rs ``Session::link``). Dec 8 2026: the plugin host's embedded
+# server (no stuck exit) held 262 links, two threads each, 586 threads in all.
+_CONN_IDLE_S = 60.0
 _STUCK_CHECK_S = 60.0
 # Handshake must finish while another tool call is still running. A cold
 # plugin load may wait this long; a ready load does not wait at all.
@@ -993,6 +997,8 @@ def _client_loop(mcp: Any, handle: int, token: str, key: dict[str, str], conn_id
     closed = threading.Event()
     last_revision: str | None = None
     real = False  # sent an MCP request: an agent, not a readiness hello
+    running = [0]  # calls of this link still running: an idle close waits for them
+    running_lock = threading.Lock()
 
     def _send(payload: dict[str, Any]) -> None:
         with write_lock:
@@ -1018,6 +1024,8 @@ def _client_loop(mcp: Any, handle: int, token: str, key: dict[str, str], conn_id
             _send({"op": "mcp", "id": req_id, "error": {"code": -32000, "message": str(exc)}})
         finally:
             beat.set()
+            with running_lock:
+                running[0] -= 1
 
     def _watch_catalog() -> None:
         nonlocal last_revision
@@ -1055,8 +1063,16 @@ def _client_loop(mcp: Any, handle: int, token: str, key: dict[str, str], conn_id
         ident = identity_from_payload(hello.get("identity") if isinstance(hello.get("identity"), dict) else {})
         write_frame(handle, {"op": "hello_ok"})
         threading.Thread(target=_watch_catalog, daemon=True, name=f"shared-mcp-catalog-{conn_id}").start()
+        handle.settimeout(_CONN_IDLE_S)
         while True:
-            msg = read_frame(handle)
+            try:
+                msg = read_frame(handle)
+            except TimeoutError:
+                # ponytail: a frame cut by the timeout mid-way is not resumed; local frames arrive whole.
+                with running_lock:
+                    if running[0] > 0:
+                        continue
+                return
             op = str(msg.get("op") or "")
             if op == "bye":
                 _send({"op": "bye"})
@@ -1077,6 +1093,8 @@ def _client_loop(mcp: Any, handle: int, token: str, key: dict[str, str], conn_id
                 continue
             real = True
             _note_traffic()
+            with running_lock:
+                running[0] += 1
             threading.Thread(
                 target=_dispatch, args=(msg,), daemon=True, name=f"shared-mcp-call-{conn_id}"
             ).start()
