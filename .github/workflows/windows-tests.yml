@@ -3,12 +3,10 @@
 # the panel's vitest. The summary compares the pass count with today's baseline.
 name: windows-tests
 
-# The full suite is manual only (each run costs CI credits); a push starts nothing. The
-# perf-budgets job also runs nightly: it reports, it never fails a run or blocks a merge.
+# Manual only: both jobs run from Run workflow; a push or a clock starts nothing (each run
+# costs CI credits). perf-budgets reports, it never fails a run or blocks a merge.
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "0 4 * * *"
 
 # A newer run on the same ref replaces the older one.
 concurrency:
@@ -94,7 +92,6 @@ jobs:
 
   windows-tests:
     name: windows-tests
-    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: windows-latest
     # A cold Ducky-Backend build is ~23 min and pytest ~28 min: 60 cut the rerun off.
     timeout-minutes: 90
