@@ -145,13 +145,22 @@ def failure_lines(run: str, platform: str) -> str:
     return "\n".join(out)
 
 
+def poll(run: str) -> dict:
+    """The run's platform results; {} (all still running) when GitHub doesn't answer this time."""
+    try:
+        return platform_results(json.loads(gh("run", "view", run, "--json", "jobs"))["jobs"])
+    except (subprocess.CalledProcessError, ValueError, KeyError) as err:
+        print(f"run {run}: GitHub did not answer ({err}), asking again", flush=True)
+        return {}
+
+
 def wait(version: str) -> int:
     state = load(version)
     if set(state["platforms"]) != set(PLATFORMS):
         raise SystemExit(f"run `start {version}` first")
     while True:
         for run in running_runs(state):
-            results = platform_results(json.loads(gh("run", "view", run, "--json", "jobs"))["jobs"])
+            results = poll(run)
             for platform, mine in state["platforms"].items():
                 if mine["run"] == run and mine["result"] == "running" and results.get(platform, "running") != "running":
                     mine["result"] = results[platform]

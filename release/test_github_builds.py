@@ -39,6 +39,16 @@ def test_the_version_job_failing_fails_the_run() -> None:
     assert set(gb.platform_results(jobs).values()) == {"failed"}
 
 
+def test_a_failed_poll_keeps_waiting(monkeypatch) -> None:
+    """One `gh run view` error is a GitHub blip, not a build result: the wait asks again."""
+    def down(*args: str) -> str:
+        raise gb.subprocess.CalledProcessError(1, ["gh", *args])
+    monkeypatch.setattr(gb, "gh", down)
+    assert gb.poll("7") == {}
+    monkeypatch.setattr(gb, "gh", lambda *a: '{"jobs": [{"name": "linux build (x86_64)", "status": "completed", "conclusion": "success"}]}')
+    assert gb.poll("7") == {"linux": "ok"}
+
+
 def test_passed_is_kept_and_failed_is_rebuilt_only_after_a_fix() -> None:
     state = {"platforms": {
         "linux": {"run": "3", "sha": "a", "result": "failed"},
