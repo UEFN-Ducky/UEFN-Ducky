@@ -32,6 +32,7 @@ pub const PERSON: &[&str] = &["person", "user", "owner", "you", "me", "human"];
 
 const ONE_AT_A_TIME: &str = "Work one point at a time: mark it in_progress when you start it, and tick it completed with its notes the moment its change and tests are done, before starting the next point. Never save ticks for the end.";
 pub const UNTICKED_TEXT: &str = "You finished work without ticking: tick the points you completed now.";
+pub const REWRITTEN_TEXT: &str = "[Ducky] Your lead rewrote your sub plan since you last read it. Work from this text, not the old one.";
 const KEEP_GOING: &str = "A background run (tests, builds) is not a reason to end your turn while other points can start: start them. If it is the only thing left, end with one line WAITING: <the run> and Ducky starts you when it ends. A context checkpoint is not a reason to stop: answer it and carry on.";
 
 static BLOCKED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^[\s>*_`-]*BLOCKED\s*[:\-]\s*(.+)$").unwrap());
@@ -90,6 +91,8 @@ struct Member {
     done_at_wake: Option<i64>,
     /// When its tries ran out and its lead was told (slow retries since).
     stalled_at: Option<f64>,
+    /// Its sub plan and points as last sent to it ([`node_texts`]): a rewrite since goes out whole.
+    sent: HashMap<String, String>,
 }
 
 /// The keeper's member memory, kept between dispatches.
@@ -165,6 +168,14 @@ fn work_text(work: &Work) -> String {
         .map(|n| format!("{}\0{}\0{}\0{}", pystr(&n["id"]), text_of(&n["content"]), text_of(&n["body_markdown"]), after_text(n)))
         .collect();
     crc_hex(&rows.join("\0"))
+}
+
+/// The sub plan and each open point as written, by id. A ticked point just drops out, so only
+/// a node whose own text changed reads as rewritten.
+fn node_texts(work: &Work) -> HashMap<String, String> {
+    work.section.iter().chain(&work.points)
+        .map(|n| (pystr(&n["id"]), format!("{}\0{}\0{}", text_of(&n["content"]), text_of(&n["body_markdown"]), after_text(n))))
+        .collect()
 }
 
 /// `_section_text`: the sub plan's shape (ids, titles, `after`), not its ticks or notes.
@@ -470,7 +481,7 @@ impl Keeper {
                     lead: String::new(), owner: String::new(), idle_since: Some(now), tries: 0, next: 0.0,
                     moves: plan_moves.clone(), task: String::new(), blocked: String::new(), blocked_text: None,
                     cleared: String::new(), cleared_mark: 0, told_done: None, nudged: 0.0, woke_at: f64::NEG_INFINITY,
-                    done_at_wake: None, stalled_at: None,
+                    done_at_wake: None, stalled_at: None, sent: HashMap::new(),
                 });
                 st.lead = lead.clone();
                 st.owner = owner.clone();
@@ -556,6 +567,7 @@ impl Keeper {
                         st.told_done = None;
                     }
                     st.done_at_wake = Some(done_points(work.section.as_ref()));
+                    st.sent = node_texts(&work);
                     woke.push(member.clone());
                     movable.insert(lead.clone());
                     continue;
@@ -612,17 +624,22 @@ impl Keeper {
                 }
                 let done = done_points(work.section.as_ref());
                 let done_at_wake = st.done_at_wake;
+                // Its lead rewrote the sub plan's text (a new folder, an answer to its BLOCKED):
+                // the titles alone would hide that, so the whole task goes out again.
+                let now_texts = node_texts(&work);
+                let rewritten = now_texts.iter().any(|(id, t)| st.sent.get(id).is_some_and(|old| old != t));
                 team.inherit_lead(&member, &lead);
-                let mut nudge = continue_text(&work);
-                if done_at_wake.is_some_and(|at| done <= at) && COMMITTED_RE.is_match(&team.last_reply(&member).0) {
+                let full = task_text(plan, &work, team);
+                let mut nudge = if rewritten { format!("{REWRITTEN_TEXT}\n{full}") } else { continue_text(&work) };
+                if !rewritten && done_at_wake.is_some_and(|at| done <= at) && COMMITTED_RE.is_match(&team.last_reply(&member).0) {
                     nudge = nudge.replacen("[Ducky] ", &format!("[Ducky] {UNTICKED_TEXT}\n"), 1);
                 }
-                let full = task_text(plan, &work, team);
                 if !team.wake(&member, &nudge, &full, false) {
                     continue;
                 }
                 let st = self.members.get_mut(&member).expect("seated above");
                 st.done_at_wake = Some(done);
+                st.sent = now_texts;
                 st.woke_at = now;
                 st.tries += 1;
                 st.idle_since = Some(now);
@@ -799,6 +816,26 @@ mod tests {
     fn task_text_has_keep_going() -> bool {
         let work = Work { section: None, points: vec![json!({"id": "a", "content": "A"})] };
         continue_text(&work).contains("WAITING: <the run>") && continue_text(&work).contains("context checkpoint")
+    }
+
+    #[test]
+    fn a_rewritten_sub_plan_goes_out_whole() {
+        let (mut keeper, mut world, busy) = (Keeper::default(), World::default(), BTreeSet::new());
+        keeper.dispatch_members(&[plan()], &busy, 0.0, &mut world);
+        world.reply = ("BLOCKED: can't write that folder".into(), 1);
+        keeper.dispatch_members(&[plan()], &busy, 100.0, &mut world);
+        assert_eq!(world.log.last().unwrap(), "notice builder coord");
+        // The lead answers by rewriting a point's notes: same ids and titles, new text.
+        let mut fixed = plan();
+        fixed["nodes"][0]["children"][0]["body_markdown"] = json!("Write into .ducky/swarms/livecheck instead.");
+        assert_eq!(keeper.dispatch_members(&[fixed.clone()], &busy, 400.0, &mut world).0, ["builder"]);
+        let woke = world.log.last().unwrap();
+        assert!(woke.contains(REWRITTEN_TEXT.lines().next().unwrap()), "{woke}");
+        // Unchanged since, and a point ticked (it drops out): the next nudge is the short one.
+        world.reply = ("working".into(), 2);
+        fixed["nodes"][0]["children"][1]["status"] = json!("completed");
+        keeper.dispatch_members(&[fixed.clone()], &busy, 700.0, &mut world);
+        assert!(world.log.last().unwrap().contains("Points left"), "{:?}", world.log);
     }
 
     #[test]

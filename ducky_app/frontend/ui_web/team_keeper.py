@@ -255,6 +255,14 @@ def _work_text(work: dict[str, Any]) -> str:
     return f"{zlib.crc32(text.encode('utf-8', 'replace')):08x}"
 
 
+def _node_texts(work: dict[str, Any]) -> dict[str, str]:
+    """The sub plan and each open point as written, by id. A ticked point just drops out, so
+    only a node whose own text changed reads as rewritten."""
+    rows = [work.get("section") or {}, *(work.get("points") or [])]
+    return {str(n.get("id")): f"{n.get('content') or ''}\0{n.get('body_markdown') or ''}\0"
+            f"{','.join(str(a) for a in n.get('after') or [])}" for n in rows if isinstance(n, dict)}
+
+
 def _team_leaders(project_root: str | None) -> set[str]:
     """Leaders of a live team: a group that isn't archived and seats at least one live member
     (a chat or a nested group, not archived or deleted) besides its leader. Nov 3 2026: a swarm
@@ -571,6 +579,7 @@ _ONE_AT_A_TIME = (
     "save ticks for the end."
 )
 UNTICKED_TEXT = "You finished work without ticking: tick the points you completed now."
+REWRITTEN_TEXT = "[Ducky] Your lead rewrote your sub plan since you last read it. Work from this text, not the old one."
 _KEEP_GOING = (
     "A background run (tests, builds) is not a reason to end your turn while other points can start: "
     "start them. If it is the only thing left, end with one line WAITING: <the run> and Ducky starts "
@@ -1021,7 +1030,7 @@ def _dispatch_members(plans: list[dict[str, Any]], busy: set[str], now: float,
                     continue
                 st.update(task=task, tries=0, idle_since=now, next=now + _MEMBER_IDLE_S, blocked="", woke_at=now,
                           cleared=st["cleared"] if same else "", told_done=st["told_done"] if same else None,
-                          done_at_wake=_done_points(work.get("section")))
+                          done_at_wake=_done_points(work.get("section")), sent=_node_texts(work))
                 woke.append(member)
                 movable.add(lead)
                 continue
@@ -1068,15 +1077,24 @@ def _dispatch_members(plans: list[dict[str, Any]], busy: set[str], now: float,
                 continue
             _inherit_lead(member, lead)
             done = _done_points(work.get("section"))
-            text = CONTINUE_TEXT.format(section=_section_title(work), points=_points(work["points"], bodies=False))
-            if st.get("done_at_wake") is not None and done <= st["done_at_wake"] and _said_committed(member):
-                text = text.replace("[Ducky] ", f"[Ducky] {UNTICKED_TEXT}\n", 1)
+            # Its lead rewrote the sub plan's text (a new folder, an answer to its BLOCKED): the
+            # titles alone would hide that, so the whole task goes out again.
+            now_texts = _node_texts(work)
+            sent = st.get("sent") or {}
+            rewritten = any(i in sent and sent[i] != t for i, t in now_texts.items())
+            if rewritten:
+                nudge = f"{REWRITTEN_TEXT}\n{_task_text(plan, work)}"
+            else:
+                nudge = CONTINUE_TEXT.format(section=_section_title(work), points=_points(work["points"], bodies=False))
+                if st.get("done_at_wake") is not None and done <= st["done_at_wake"] and _said_committed(member):
+                    nudge = nudge.replace("[Ducky] ", f"[Ducky] {UNTICKED_TEXT}\n", 1)
             try:
-                if not _wake_member(member, text, wake, plan, work):
+                if not _wake_member(member, nudge, wake, plan, work):
                     continue
             except Exception:
                 continue
             st["done_at_wake"] = done
+            st["sent"] = now_texts
             st["woke_at"] = now
             st["tries"] += 1
             st["idle_since"] = now

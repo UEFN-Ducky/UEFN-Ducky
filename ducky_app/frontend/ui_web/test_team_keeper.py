@@ -437,7 +437,10 @@ def test_a_lead_that_rewrites_a_blocked_point_starts_the_member_again(monkeypatc
         SUB["nodes"][0]["children"][1]]}, SUB["nodes"][1]]}
     _run(3 * MIN, [], woke, plans=[rewritten])
     assert [cid for cid, _ in woke] == ["builder", "builder"]
-    assert "Points left" in woke[-1][1]
+    # Dec 8 2026: "Points left" lists titles only, so a member blocked on a folder never saw the
+    # lead's new folder in the rewritten notes and blocked again five times. The rewrite goes out whole.
+    assert woke[-1][1].startswith(keeper.REWRITTEN_TEXT)
+    assert "Run the tests once more: approvals are fixed." in woke[-1][1]
 
 
 def test_a_team_left_waiting_after_its_lead_had_the_block_tells_the_person_once(monkeypatch, _world, _links) -> None:
