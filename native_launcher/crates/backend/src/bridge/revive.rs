@@ -57,33 +57,37 @@ fn py_repr(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-/// What `launch_listener.py` does, as top-level code for `execute_python`.
-pub fn boot_script(listener_dir: &str) -> String {
+/// What `launch_listener.py` does, as top-level code for `execute_python`. `fresh`: forget
+/// which code the running listener was started from, so the boot replaces it instead of
+/// keeping it (`_running_this_code`): a listener whose thread lives but never answers.
+pub fn boot_script(listener_dir: &str, fresh: bool) -> String {
+    let forget = if fresh { "import unreal\nunreal._mcp_loaded_stamp = None\n" } else { "" };
     format!(
-        "import sys\nd = {}\nif d not in sys.path:\n    sys.path.insert(0, d)\nfrom listener.bootstrap import run as boot\nboot()\nprint('started')\n",
+        "import sys\nd = {}\nif d not in sys.path:\n    sys.path.insert(0, d)\n{forget}from listener.bootstrap import run as boot\nboot()\nprint('started')\n",
         py_repr(listener_dir)
     )
 }
 
 /// `_start_listener_in_editor`: run the boot in the open editor and wait for health. `""` when
-/// it started, `refused: <kind>` when Epic refused the script, `no_health` when it stays quiet.
+/// it started, `refused: <kind>` when Epic refused the script, `no_health` when it stays quiet
+/// even after a second boot that replaces a listener that runs but never answers.
 async fn start_in_editor(url: &str, boot_wait: Duration) -> String {
     let dir = crate::app_data_dir().join("listener");
-    let script = json!({"script": {"content": boot_script(&dir.to_string_lossy()), "language": "Python"}});
-    if call_epic(url, "execute_python", &[], script).await.is_err() {
-        // Python names the exception's type; a tool's refusal there is a RuntimeError.
-        return "refused: RuntimeError".into();
-    }
-    let deadline = Instant::now() + boot_wait;
-    loop {
-        if listener().ping_port(listener().port(), HEALTH_TIMEOUT_S).await {
-            return String::new();
+    for (fresh, wait) in [(false, boot_wait), (true, boot_wait / 2)] {
+        let script = json!({"script": {"content": boot_script(&dir.to_string_lossy(), fresh), "language": "Python"}});
+        if call_epic(url, "execute_python", &[], script).await.is_err() {
+            // Python names the exception's type; a tool's refusal there is a RuntimeError.
+            return "refused: RuntimeError".into();
         }
-        if Instant::now() >= deadline {
-            return "no_health".into();
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            if listener().ping_port(listener().port(), HEALTH_TIMEOUT_S).await {
+                return String::new();
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    "no_health".into()
 }
 
 fn started() -> Value {
@@ -174,9 +178,12 @@ mod tests {
 
     #[test]
     fn the_boot_script_quotes_a_windows_path() {
-        let script = boot_script(r"C:\Users\a\UEFN-Ducky\listener");
+        let script = boot_script(r"C:\Users\a\UEFN-Ducky\listener", false);
         assert!(script.contains(r"d = 'C:\\Users\\a\\UEFN-Ducky\\listener'"), "{script}");
-        assert!(script.ends_with("boot()\nprint('started')\n"));
+        assert!(script.ends_with("boot()\nprint('started')\n") && !script.contains("_mcp_loaded_stamp"));
+        // The second try makes the boot replace a running listener that never answered.
+        let fresh = boot_script("L", true);
+        assert!(fresh.contains("unreal._mcp_loaded_stamp = None\nfrom listener.bootstrap import run as boot\n"), "{fresh}");
     }
 
     #[test]
