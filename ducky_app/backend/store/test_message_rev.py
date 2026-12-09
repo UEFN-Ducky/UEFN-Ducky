@@ -36,6 +36,7 @@ def test_migration_keeps_rows_and_starts_rev_at_zero() -> None:
     for trigger in ("messages_rev_ai", "messages_rev_ad", "messages_rev_au"):
         conn.execute(f"DROP TRIGGER {trigger}")
     conn.execute("ALTER TABLE conversations DROP COLUMN msg_rev")
+    conn.execute("ALTER TABLE blobs DROP COLUMN codec")  # 0029 adds the blob codec
     conn.execute("PRAGMA user_version=25")
     db.reset_for_tests()
 

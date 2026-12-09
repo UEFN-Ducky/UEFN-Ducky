@@ -89,14 +89,16 @@ def test_hard_rules_place_like_content_drawer():
     assert "Place like Content Drawer" in AGENT_HARD_RULES
     assert "FortStaticMeshActor" in AGENT_HARD_RULES
     assert "BakeData" in AGENT_HARD_RULES
-    assert "EditorToolset.LevelToolset.AddToSceneFromClass" in AGENT_HARD_RULES
+    assert "`AddToSceneFromClass`" in AGENT_HARD_RULES
+    assert "EditorToolset." not in AGENT_HARD_RULES  # rules name the tool; describe_toolsets finds its toolset
     assert "AddToSceneFromAsset" in AGENT_HARD_RULES
     assert "SceneTools" not in AGENT_HARD_RULES  # renamed in 43.00
 
 
 def test_agents_clean_their_own_scratch_and_commit_as_they_go() -> None:
     assert "Clean your own scratch (HARD)" in AGENT_HARD_RULES
-    assert "SolarisEditor.VerseSourceEditorSubsystem.Delete" in AGENT_HARD_RULES  # 44.00 name
+    assert "Verse `Delete`" in AGENT_HARD_RULES
+    assert "SolarisEditor." not in AGENT_HARD_RULES  # rules name the tool, never its toolset
     assert "never a chore for the person" in AGENT_HARD_RULES
     assert "commit and push each repo as you finish" in AGENT_HARD_RULES
     # Fortnite catalog is allowed; the cook bug is placement method, not the folder.

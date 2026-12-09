@@ -7,7 +7,7 @@ import threading
 import time
 
 from backend.bridge import shared_mcp
-from backend.bridge.test_shared_mcp import FakeMcp, _hello, serve  # noqa: F401 - its autouse fixture too
+from backend.bridge.test_shared_mcp import FakeMcp, hello, serve  # noqa: F401 - its autouse fixture too
 
 CALL = {"name": "ping", "arguments": {}}
 
@@ -32,7 +32,7 @@ def test_200_calls_give_back_their_threads_and_sockets(monkeypatch, tmp_path) ->
         time.sleep(0.3)
         start = threading.active_count()
         for i in range(200):
-            sock = _hello(f"run-{i}")
+            sock = hello(f"run-{i}")
             _call(sock)
             shared_mcp.write_frame(sock, {"op": "bye"})
             shared_mcp.close_handle(sock)
@@ -49,8 +49,8 @@ def test_an_idle_link_is_closed_and_a_busy_one_kept(monkeypatch, tmp_path) -> No
     monkeypatch.setattr(shared_mcp, "_handle_mcp", lambda *_a: time.sleep(3) or {})  # a long call
     thread = serve(FakeMcp(), monkeypatch, tmp_path)
     try:
-        idle = _hello("idle")  # an agent killed without a goodbye
-        busy = _hello("busy")
+        idle = hello("idle")  # an agent killed without a goodbye
+        busy = hello("busy")
         shared_mcp.write_frame(busy, {"op": "mcp", "id": 1, "method": "tools/call",
                                       "params": {"name": "ping", "arguments": {"hold": True}}})
         time.sleep(1.5)

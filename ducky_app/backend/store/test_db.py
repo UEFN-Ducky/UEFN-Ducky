@@ -283,6 +283,7 @@ def test_upgrade_from_previous_schema_does_not_deadlock(tmp_path: Path) -> None:
     for trigger in ("messages_rev_ai", "messages_rev_ad", "messages_rev_au"):  # 0026 adds the message revision
         conn.execute(f"DROP TRIGGER {trigger}")
     conn.execute("ALTER TABLE conversations DROP COLUMN msg_rev")
+    conn.execute("ALTER TABLE blobs DROP COLUMN codec")  # 0029 adds the blob codec
     conn.execute("PRAGMA user_version=8")
     db.reset_for_tests()
 

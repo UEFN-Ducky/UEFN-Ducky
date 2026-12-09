@@ -103,6 +103,9 @@ def _hello(run_id: str, *, key=None, ready_s: float = 8.0):
     sock.settimeout(8.0)
     return sock
 
+hello = _hello  # the public name other packages' tests import
+
+
 
 def _rpc(handle: int, method: str, params: dict | None = None, req_id: int = 1) -> dict:
     shared_mcp.write_frame(
