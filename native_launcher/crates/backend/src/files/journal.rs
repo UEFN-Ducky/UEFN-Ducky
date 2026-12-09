@@ -290,11 +290,13 @@ impl Ledger {
 
     fn make_entry(&self, run: &Value, record: &WriteRecord, conflict: &Value, at: f64) -> Result<Value, String> {
         let ok = record.outcome == OK;
-        let before_blob = if record.before.is_empty() { None } else { Some(self.store_blob(&record.before)?) };
+        // A file over BLOB_MAX_FILE_BYTES keeps its hash and size only: revert says TOO_LARGE.
+        let too_large = record.before.len() > BLOB_MAX_FILE_BYTES || record.after.len() > BLOB_MAX_FILE_BYTES;
+        let before_blob = if record.before.is_empty() || too_large { None } else { Some(self.store_blob(&record.before)?) };
         let blob_op = TEXT_OPS.contains(&record.op.as_str()) || record.op == "editor";
-        let after_blob = if ok && blob_op && !record.after.is_empty() { Some(self.store_blob(&record.after)?) } else { None };
+        let after_blob = if ok && blob_op && !record.after.is_empty() && !too_large { Some(self.store_blob(&record.after)?) } else { None };
         let or_null = |text: String| if text.is_empty() { Value::Null } else { json!(text) };
-        Ok(json!({
+        let mut entry = json!({
             "seq": entries(run).len() + 1,
             "ts": if record.ts != 0.0 { record.ts } else { at },
             "path": record.path,
@@ -318,7 +320,11 @@ impl Ledger {
             "outcome": record.outcome,
             "reason": or_null(record.reason.clone()),
             "editor": null,
-        }))
+        });
+        if too_large {
+            entry["too_large"] = json!({"before_size": record.before.len(), "after_size": record.after.len()});
+        }
+        Ok(entry)
     }
 
     fn detect_conflict(&self, pid: &str, index: &Map<String, Value>, run: &Value, record: &WriteRecord, at: f64) -> Result<Value, String> {
@@ -761,6 +767,9 @@ impl Ledger {
             Ok("reverted")
         };
         let op_old = s(&earliest["op"]);
+        if truthy(&earliest["too_large"]) && matches!(op_old.as_str(), "write" | "create" | "delete") && truthy(&earliest["before_hash"]) {
+            return Err(TOO_LARGE.into());
+        }
         match op_old.as_str() {
             // The file did not exist before this run touched it.
             "write" | "create" if !truthy(&earliest["before_hash"]) => unlink(),
@@ -1111,10 +1120,16 @@ impl Ledger {
     /// `journal_prune.prune`: keep archived and open runs, and of the rest the newest
     /// `keep_runs` started within `max_age_days`. The blob sweep runs only when a run went.
     pub fn prune(&self, root: &Path, max_age_days: i64, keep_runs: usize) -> Result<Value, String> {
-        let pid = project_id(root);
+        let removed_runs = self.prune_project(&project_id(root), max_age_days, keep_runs)?;
+        let removed_blobs = if removed_runs > 0 { self.wait(ledger::sweep_blobs(&self.store))? } else { 0 };
+        Ok(json!({"removed_runs": removed_runs, "removed_blobs": removed_blobs}))
+    }
+
+    /// One project's retention, without the blob sweep: how many runs went.
+    fn prune_project(&self, pid: &str, max_age_days: i64, keep_runs: usize) -> Result<usize, String> {
         let cutoff = now() - (max_age_days.max(1) as f64) * 86400.0;
         let _held = self.guard();
-        let mut runs = self.wait(ledger::runs_brief(&self.store, pid.clone()))?;
+        let mut runs = self.wait(ledger::runs_brief(&self.store, pid.into()))?;
         let started = |run: &Value| float(&run["started"]).unwrap_or(0.0);
         runs.sort_by(|a, b| started(b).total_cmp(&started(a)));
         let mut removed_runs = 0;
@@ -1122,13 +1137,61 @@ impl Ledger {
             if truthy(&run["archived"]) || run["status"] == STATUS_RUNNING || !(i >= keep_runs || started(run) < cutoff) {
                 continue;
             }
-            self.wait(ledger::run_delete(&self.store, pid.clone(), s(&run["run_id"])))?;
+            self.wait(ledger::run_delete(&self.store, pid.into(), s(&run["run_id"])))?;
             removed_runs += 1;
         }
-        let removed_blobs = if removed_runs > 0 { self.wait(ledger::sweep_blobs(&self.store))? } else { 0 };
-        Ok(json!({"removed_runs": removed_runs, "removed_blobs": removed_blobs}))
+        Ok(removed_runs)
+    }
+
+    /// Retention for every project (not only the one a turn just ended in), then the
+    /// [`BLOB_CAP_BYTES`] cap, then one blob sweep. Answers what went and `freed_bytes`.
+    pub fn prune_all(&self, max_age_days: i64, keep_runs: usize) -> Result<Value, String> {
+        self.prune_all_capped(max_age_days, keep_runs, BLOB_CAP_BYTES, CAP_BATCH)
+    }
+
+    fn prune_all_capped(&self, max_age_days: i64, keep_runs: usize, cap: i64, batch: usize) -> Result<Value, String> {
+        let before = self.wait(ledger::blob_bytes(&self.store))?;
+        let mut removed_runs = 0;
+        for pid in self.wait(ledger::project_ids(&self.store))? {
+            removed_runs += self.prune_project(&pid, max_age_days, keep_runs)?;
+        }
+        let mut removed_blobs = self.wait(ledger::sweep_blobs(&self.store))?;
+        let (evicted, swept) = self.cap_blobs(cap, batch)?;
+        removed_blobs += swept;
+        let after = self.wait(ledger::blob_bytes(&self.store))?;
+        Ok(json!({"removed_runs": removed_runs + evicted, "removed_blobs": removed_blobs, "freed_bytes": (before - after).max(0)}))
+    }
+
+    /// While stored file text is over `cap` bytes, drop the oldest finished, unarchived
+    /// runs of any project and sweep. Answers (runs dropped, blobs swept).
+    /// ponytail: a sweep per batch of runs, each a full blobs scan, and a batch may
+    /// overshoot the cap; size runs by their own blobs first if either starts to matter.
+    fn cap_blobs(&self, cap: i64, batch: usize) -> Result<(usize, usize), String> {
+        let (mut evicted, mut swept) = (0, 0);
+        while self.wait(ledger::blob_bytes(&self.store))? > cap {
+            let oldest = self.wait(ledger::oldest_evictable(&self.store, batch))?;
+            if oldest.is_empty() {
+                break; // the rest is archived, running or a file version: kept
+            }
+            {
+                let _held = self.guard();
+                for (pid, rid) in oldest {
+                    self.wait(ledger::run_delete(&self.store, pid, rid))?;
+                    evicted += 1;
+                }
+            }
+            swept += self.wait(ledger::sweep_blobs(&self.store))?;
+        }
+        Ok((evicted, swept))
     }
 }
+
+/// Stored file text above this is trimmed, oldest unarchived runs first.
+pub const BLOB_CAP_BYTES: i64 = 512 * 1024 * 1024;
+const CAP_BATCH: usize = 50;
+/// A single file text above this is not kept: the entry has its hash and size only.
+pub const BLOB_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub const TOO_LARGE: &str = "too large to keep: this file's earlier text was not stored";
 
 impl Journal for Ledger {
     fn record(&self, record: &WriteRecord) -> Result<Map<String, Value>, String> {
@@ -1404,5 +1467,72 @@ mod tests {
         assert_eq!(closed, vec![json!({"run_id": "r2", "conv_id": "c2"})]);
         assert_eq!(ended, [json!(STATUS_DONE), json!(STATUS_CANCELLED)]);
         assert_eq!(pruned["removed_runs"], json!(2));
+    }
+
+    /// A finished run in `pid` started at `started`, its one entry holding `text` as a blob.
+    fn old_run(ledger: &Ledger, pid: &str, run_id: &str, started: f64, archived: bool, text: &str) -> String {
+        let blob = ledger.store_blob(text).unwrap();
+        let run = json!({"run_id": run_id, "conv_id": "c", "status": "done", "started": started, "archived": archived,
+                         "entries": [{"seq": 1, "ts": started, "path": "a.txt", "op": "write", "outcome": "ok", "before_blob": blob}]});
+        ledger.save_run(pid, &run).unwrap();
+        blob
+    }
+
+    #[test]
+    fn prune_all_trims_every_project_and_only_their_blobs() {
+        let fx = fixture("prune-all");
+        let ledger = fx.ledger.clone();
+        let (out, gone, kept, runs) = fx.blocking(move || {
+            let old = now() - 40.0 * 86400.0;
+            let a = old_run(&ledger, "isle-a", "ra", old, false, "only a");
+            let b = old_run(&ledger, "isle-b", "rb", old, false, "only b");
+            let keep = old_run(&ledger, "isle-b", "rkeep", old, true, "archived");
+            let out = ledger.prune_all(30, 300).unwrap();
+            let gone = [ledger.blob(&a), ledger.blob(&b)];
+            let runs = [ledger.load_run("isle-a", "ra").unwrap().is_some(), ledger.load_run("isle-b", "rb").unwrap().is_some(), ledger.load_run("isle-b", "rkeep").unwrap().is_some()];
+            (out, gone, ledger.blob(&keep), runs)
+        });
+        assert_eq!(out["removed_runs"], json!(2), "{out}");
+        assert_eq!(gone, [None, None]);
+        assert_eq!(kept.as_deref(), Some("archived"));
+        assert_eq!(runs, [false, false, true]);
+        assert!(out["freed_bytes"].as_i64().unwrap() > 0, "{out}");
+    }
+
+    #[test]
+    fn blob_cap_evicts_the_oldest_run_first_and_never_an_archived_one() {
+        let fx = fixture("blob-cap");
+        let ledger = fx.ledger.clone();
+        // Hex hashes barely compress: each run's blob is a few hundred stored bytes.
+        let noise = |tag: &str| (0..40).map(|i| ledger::hash(&format!("{tag}{i}"))).collect::<String>();
+        let alive = fx.blocking(move || {
+            let t = now();
+            old_run(&ledger, "isle", "archived", t - 300.0, true, &noise("x"));
+            old_run(&ledger, "isle", "oldest", t - 200.0, false, &noise("y"));
+            old_run(&ledger, "isle", "newest", t - 100.0, false, &noise("z"));
+            let total = ledger.wait(ledger::blob_bytes(&ledger.store)).unwrap();
+            ledger.prune_all_capped(30, 300, total - 1, 1).unwrap();
+            ["archived", "oldest", "newest"].map(|rid| ledger.load_run("isle", rid).unwrap().is_some())
+        });
+        assert_eq!(alive, [true, false, true]);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn blob_cap_a_huge_file_keeps_no_text_and_revert_says_so() {
+        let fx = fixture("blob-cap-huge");
+        let root = fx.root();
+        std::fs::write(root.join("Content/big.txt"), "small\n").unwrap();
+        let writer = Arc::new(fx.writer());
+        let (ledger, w, r) = (fx.ledger.clone(), writer.clone(), root.clone());
+        let (run, undone) = fx.blocking(move || {
+            w.apply_now(write("Content/big.txt", &"b".repeat(BLOB_MAX_FILE_BYTES + 1), "c1", "r1")).unwrap();
+            (ledger.get_run(&r, "r1").unwrap(), ledger.revert_run(&w, &r, "r1", false, &Map::new(), "").unwrap())
+        });
+        let entry = &entries(&run)[0];
+        assert!(entry["before_blob"].is_null() && entry["after_blob"].is_null(), "{entry}");
+        assert_eq!(entry["too_large"]["after_size"], json!(BLOB_MAX_FILE_BYTES + 1));
+        assert!(undone["errors"][0].as_str().unwrap().ends_with(TOO_LARGE), "{undone}");
+        assert_eq!(std::fs::metadata(root.join("Content/big.txt")).unwrap().len() as usize, BLOB_MAX_FILE_BYTES + 1);
     }
 }

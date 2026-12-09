@@ -221,6 +221,7 @@ pub fn ensure(path: &Path) -> Result<i64> {
     if folder.join(RESTORE_PENDING_NAME).is_file() {
         return Err(Error("a restore of ducky.db is waiting for the app to apply it".into()));
     }
+    request_vacuum_if_sparse(path);
     vacuum_if_requested(path);
     let damaged = if path.is_file() { damage(path)? } else { None };
     let Some(why) = damaged else { return upgrade(path, head()) };
@@ -415,6 +416,23 @@ pub fn vacuum_if_requested(path: &Path) {
     }
 }
 
+/// Above this share of free pages a start rebuilds the file (pruning frees pages, never
+/// the file's size).
+const SPARSE_FREE_SHARE: f64 = 0.2;
+
+/// Ask for the start-time rebuild ([`vacuum_if_requested`]) when more than
+/// [`SPARSE_FREE_SHARE`] of ducky.db's pages are free. True when it asked.
+/// ponytail: a file that fails its three rebuilds is asked again at the next start.
+pub fn request_vacuum_if_sparse(path: &Path) -> bool {
+    let Some(folder) = path.parent().filter(|_| path.is_file()) else { return false };
+    let counts = (|| -> rusqlite::Result<(i64, i64)> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok((conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?, conn.query_row("PRAGMA page_count", [], |r| r.get(0))?))
+    })();
+    let Ok((free, pages)) = counts else { return false };
+    pages > 0 && free as f64 / pages as f64 > SPARSE_FREE_SHARE && super::backups::request_vacuum(folder).is_ok()
+}
+
 /// `Ducky-Backend migrate <ducky.db> [--to N]`: whether it worked, and the one JSON line
 /// to print. Run by a process that holds the open lock (the Python backend's first open).
 pub fn cli(args: &[String]) -> (bool, String) {
@@ -586,6 +604,25 @@ mod tests {
         fs::write(&marker, "{}").unwrap();
         vacuum_if_requested(&dir.0.join("none.db"));
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn vacuum_is_asked_for_a_file_over_a_fifth_free_only() {
+        let free_share = |name: &str, dropped: i64| {
+            let dir = Dir::new(name);
+            let conn = Connection::open(dir.db()).unwrap();
+            conn.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE t(x BLOB)").unwrap();
+            for _ in 0..100 {
+                conn.execute("INSERT INTO t VALUES (zeroblob(4000))", []).unwrap();
+            }
+            conn.execute("DELETE FROM t WHERE rowid <= ?1", [dropped]).unwrap();
+            drop(conn);
+            let asked = request_vacuum_if_sparse(&dir.db());
+            (asked, dir.0.join(VACUUM_PENDING_NAME).is_file())
+        };
+        assert_eq!(free_share("sparse", 40), (true, true));
+        assert_eq!(free_share("dense", 5), (false, false));
+        assert!(!request_vacuum_if_sparse(&std::env::temp_dir().join("ducky-no-such-dir").join("ducky.db")));
     }
 
     #[test]

@@ -104,12 +104,14 @@ pub async fn content(store: &Store, file: File, entry_id: String) -> Result<Opti
     store
         .readers
         .read(move |conn| {
-            conn.query_row(
-                "SELECT b.text FROM file_versions v JOIN blobs b ON b.hash = v.content_hash WHERE v.project_id=?1 AND v.path=?2 AND v.entry_id=?3",
-                [file.project_id, file.path, entry_id],
-                |r| r.get(0),
-            )
-            .optional()
+            let row: Option<(rusqlite::types::Value, i64)> = conn
+                .query_row(
+                    "SELECT b.text, b.codec FROM file_versions v JOIN blobs b ON b.hash = v.content_hash WHERE v.project_id=?1 AND v.path=?2 AND v.entry_id=?3",
+                    [file.project_id, file.path, entry_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            row.map(|(stored, codec)| super::ledger::blob_text(stored, codec)).transpose()
         })
         .await
 }

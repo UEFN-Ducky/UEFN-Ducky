@@ -6,8 +6,12 @@
 //! its first ledger use; this backend does it only when asked (`close_stale_runs`),
 //! until it is the one that starts runs.
 
+use std::io::{Read, Write};
 use std::sync::LazyLock;
 
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use rusqlite::types::Value as Sql;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
@@ -48,6 +52,56 @@ fn parse(text: &str) -> rusqlite::Result<Value> {
     serde_json::from_str(text).map_err(|err| Error(format!("a ledger row is not JSON: {err}")).into())
 }
 
+/// In a run entry doc, a string over this many bytes is kept as a blob behind a
+/// `{"$blob": hash}` stub: the same editor script repeated in every step is stored once.
+const DOC_INLINE_MAX: usize = 16 * 1024;
+const BLOB_REF: &str = "$blob";
+
+fn spill_big_strings(conn: &Connection, value: &mut Value) -> rusqlite::Result<()> {
+    match value {
+        Value::String(text) if text.len() > DOC_INLINE_MAX => {
+            let digest = put_blob(conn, text, None)?;
+            *value = json!({(BLOB_REF): digest});
+        }
+        Value::Array(items) => items.iter_mut().try_for_each(|item| spill_big_strings(conn, item))?,
+        Value::Object(fields) => fields.values_mut().try_for_each(|item| spill_big_strings(conn, item))?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn fill_big_strings(conn: &Connection, value: &mut Value) -> rusqlite::Result<()> {
+    if let Some(digest) = value.as_object().filter(|o| o.len() == 1).and_then(|o| o.get(BLOB_REF)).and_then(Value::as_str) {
+        let text = read_blob(conn, digest)?.ok_or_else(|| Error(format!("run entry blob {digest} is missing")))?;
+        *value = Value::String(text);
+        return Ok(());
+    }
+    match value {
+        Value::Array(items) => items.iter_mut().try_for_each(|item| fill_big_strings(conn, item)),
+        Value::Object(fields) => fields.values_mut().try_for_each(|item| fill_big_strings(conn, item)),
+        _ => Ok(()),
+    }
+}
+
+/// An entry doc as stored: `body`, or `entry` with its big strings moved to blobs.
+fn stored_doc(conn: &Connection, entry: &Value, body: &str) -> rusqlite::Result<String> {
+    if body.len() <= DOC_INLINE_MAX {
+        return Ok(body.to_string());
+    }
+    let mut slim = entry.clone();
+    spill_big_strings(conn, &mut slim)?;
+    Ok(dumps(&slim))
+}
+
+/// An entry doc read back, its big strings filled in from their blobs.
+fn entry_doc(conn: &Connection, doc: &str) -> rusqlite::Result<Value> {
+    let mut value = parse(doc)?;
+    if doc.contains("\"$blob\"") {
+        fill_big_strings(conn, &mut value)?;
+    }
+    Ok(value)
+}
+
 // --------------------------------------------------------------------------- runs
 
 /// Runs still `running` that nobody will finish become `interrupted` with `ended = at`:
@@ -86,7 +140,7 @@ fn assemble(conn: &Connection, run_id: &str, doc: &str) -> rusqlite::Result<Valu
     let entries = conn
         .prepare_cached("SELECT doc FROM run_entries WHERE run_id=?1 ORDER BY seq")?
         .query_map([run_id], |r| r.get::<_, String>(0))?
-        .map(|doc| parse(&doc?))
+        .map(|doc| entry_doc(conn, &doc?))
         .collect::<rusqlite::Result<Vec<Value>>>()?;
     run.insert("entries".into(), Value::Array(entries));
     let mut seen = Map::new();
@@ -203,6 +257,28 @@ pub async fn runs_brief(store: &Store, project_id: String) -> Result<Vec<Value>>
         .await
 }
 
+/// Every project with runs: what retention walks.
+pub async fn project_ids(store: &Store) -> Result<Vec<String>> {
+    store.readers.read(|conn| conn.prepare("SELECT DISTINCT project_id FROM runs")?.query_map([], |r| r.get(0))?.collect()).await
+}
+
+/// `(project_id, run_id)` of the oldest finished, unarchived runs in every project, at most `limit`.
+pub async fn oldest_evictable(store: &Store, limit: usize) -> Result<Vec<(String, String)>> {
+    store
+        .readers
+        .read(move |conn| {
+            conn.prepare("SELECT project_id, run_id FROM runs WHERE coalesce(archived, 0)=0 AND status<>'running' ORDER BY started ASC LIMIT ?1")?
+                .query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .await
+}
+
+/// Bytes of stored file text.
+pub async fn blob_bytes(store: &Store) -> Result<i64> {
+    store.readers.read(|conn| conn.query_row("SELECT coalesce(SUM(size), 0) FROM blobs", [], |r| r.get(0))).await
+}
+
 /// Upsert the run row; sync entries by content hash; replace the seen map.
 pub async fn run_put(store: &Store, project_id: String, run: Value) -> Result<()> {
     let Value::String(run_id) = &run["run_id"] else {
@@ -268,7 +344,7 @@ pub async fn run_put(store: &Store, project_id: String, run: Value) -> Result<()
                     text_or(&entry["before_blob"], ""),
                     text_or(&entry["after_blob"], ""),
                     h,
-                    body,
+                    stored_doc(conn, entry, &body)?,
                 ])?;
             }
             for (seq, _) in existing.iter().filter(|(seq, _)| !wanted.contains(seq)) {
@@ -327,7 +403,7 @@ pub async fn latest_entry_for_path(store: &Store, project_id: String, paths: Vec
             );
             let args = std::iter::once(Sql::Text(project_id)).chain(paths.into_iter().map(Sql::Text)).chain([Sql::Real(since)]);
             let doc: Option<String> = conn.query_row(&sql, params_from_iter(args), |r| r.get(0)).optional()?;
-            doc.map(|doc| parse(&doc)).transpose()
+            doc.map(|doc| entry_doc(conn, &doc)).transpose()
         })
         .await
 }
@@ -371,11 +447,44 @@ pub async fn index_replace(store: &Store, project_id: String, index: Map<String,
 
 // --------------------------------------------------------------------------- blobs
 
-/// Inside a write: store a text under its content hash (or `digest`), the name it is
-/// read back by. A blob already there stays.
+/// `blobs.codec`: 0 plain text, 1 zlib of the UTF-8 text.
+pub const CODEC_ZLIB: i64 = 1;
+
+fn zlib(text: &str) -> Vec<u8> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    // Writing to a Vec never fails.
+    let _ = encoder.write_all(text.as_bytes());
+    encoder.finish().unwrap_or_default()
+}
+
+/// A blob row's text, plain or zlib.
+pub(super) fn blob_text(stored: Sql, codec: i64) -> rusqlite::Result<String> {
+    Ok(match stored {
+        Sql::Blob(raw) if codec == CODEC_ZLIB => {
+            let mut out = String::new();
+            ZlibDecoder::new(raw.as_slice()).read_to_string(&mut out).map_err(|err| Error(format!("a blob does not inflate: {err}")))?;
+            out
+        }
+        Sql::Text(text) => text,
+        Sql::Blob(raw) => String::from_utf8_lossy(&raw).into_owned(),
+        _ => String::new(),
+    })
+}
+
+fn read_blob(conn: &Connection, digest: &str) -> rusqlite::Result<Option<String>> {
+    let row: Option<(Sql, i64)> = conn.prepare_cached("SELECT text, codec FROM blobs WHERE hash=?1")?.query_row([digest], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    row.map(|(stored, codec)| blob_text(stored, codec)).transpose()
+}
+
+/// Inside a write: store a text, zlib-compressed, under its content hash (or `digest`),
+/// the name it is read back by. A blob already there stays. `size` is the stored bytes.
 pub(super) fn put_blob(conn: &Connection, text: &str, digest: Option<&str>) -> rusqlite::Result<String> {
     let name = digest.filter(|digest| !digest.is_empty()).map_or_else(|| hash(text), str::to_string);
-    conn.execute("INSERT OR IGNORE INTO blobs(hash, text, size, created) VALUES (?1, ?2, ?3, ?4)", params![name, text, text.len() as i64, now()])?;
+    if !conn.prepare_cached("SELECT 1 FROM blobs WHERE hash=?1")?.exists([&name])? {
+        let packed = zlib(text);
+        conn.prepare_cached("INSERT OR IGNORE INTO blobs(hash, text, size, created, codec) VALUES (?1, ?2, ?3, ?4, ?5)")?
+            .execute(params![name, packed, packed.len() as i64, now(), CODEC_ZLIB])?;
+    }
     Ok(name)
 }
 
@@ -387,7 +496,7 @@ pub async fn blob_get(store: &Store, digest: String) -> Result<Option<String>> {
     if digest.is_empty() {
         return Ok(None);
     }
-    store.readers.read(move |conn| conn.query_row("SELECT text FROM blobs WHERE hash=?1", [digest], |r| r.get(0)).optional()).await
+    store.readers.read(move |conn| read_blob(conn, &digest)).await
 }
 
 pub async fn blob_exists(store: &Store, digest: String) -> Result<bool> {
@@ -404,11 +513,57 @@ pub async fn sweep_blobs(store: &Store) -> Result<usize> {
             conn.execute(
                 "DELETE FROM blobs WHERE hash NOT IN (SELECT before_blob FROM run_entries WHERE before_blob<>'') \
                  AND hash NOT IN (SELECT after_blob FROM run_entries WHERE after_blob<>'') \
-                 AND hash NOT IN (SELECT content_hash FROM file_versions)",
+                 AND hash NOT IN (SELECT content_hash FROM file_versions) \
+                 AND hash NOT IN (SELECT t.value FROM run_entries e, json_tree(e.doc) t WHERE e.doc LIKE '%\"$blob\"%' AND t.key='$blob')",
                 [],
             )
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn blob_codec_reads_both_forms_and_stores_a_repeated_big_field_once() {
+        let dir = std::env::temp_dir().join(format!("ducky-blob-codec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ducky.db");
+        super::super::migrate::ensure(&db).unwrap();
+        let store = Store::open(&db).unwrap();
+        // A row from before the codec: plain text, codec 0.
+        store.writer.write("test", |conn| conn.execute("INSERT INTO blobs(hash, text, size, created) VALUES ('old', 'plain text', 10, 0)", [])).await.unwrap();
+        assert_eq!(blob_get(&store, "old".into()).await.unwrap().as_deref(), Some("plain text"));
+        let text = "zipped ".repeat(1000);
+        let digest = blob_put(&store, text.clone(), None).await.unwrap();
+        assert_eq!(blob_get(&store, digest).await.unwrap(), Some(text));
+        assert!(blob_bytes(&store).await.unwrap() < 1000, "7000 bytes of text are stored compressed");
+
+        let script = "print('hi')\n".repeat(678 * 1024 / 12);
+        let entries: Vec<Value> = (1..=5).map(|seq| json!({"seq": seq, "path": format!("uefn://epic/execute_tool_script/x-{seq}"), "op": "editor", "outcome": "ok", "editor": {"params": {"script": script}}})).collect();
+        run_put(&store, "isle".into(), json!({"run_id": "r", "status": "done", "started": 1.0, "entries": entries})).await.unwrap();
+        let (blobs, biggest): (i64, i64) = store
+            .readers
+            .read(|conn| conn.query_row("SELECT (SELECT count(*) FROM blobs WHERE hash NOT IN ('old')) , (SELECT max(length(doc)) FROM run_entries)", [], |r| Ok((r.get(0)?, r.get(1)?))))
+            .await
+            .unwrap();
+        assert_eq!(blobs, 2, "the 5 scripts are one blob, beside the zipped text");
+        assert!(biggest < 1024, "{biggest}");
+        let run = run_get(&store, "isle".into(), "r".into()).await.unwrap().unwrap();
+        assert_eq!(run["entries"][4]["editor"]["params"]["script"], json!(script));
+        // The stub keeps its blob through a sweep; deleting the run frees it.
+        sweep_blobs(&store).await.unwrap();
+        assert!(run_get(&store, "isle".into(), "r".into()).await.unwrap().is_some_and(|run| run["entries"][0]["editor"]["params"]["script"] == json!(script)));
+        run_delete(&store, "isle".into(), "r".into()).await.unwrap();
+        sweep_blobs(&store).await.unwrap();
+        let left: i64 = store.readers.read(|conn| conn.query_row("SELECT count(*) FROM blobs", [], |r| r.get(0))).await.unwrap();
+        assert_eq!(left, 0);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 // --------------------------------------------------------------------------- watch index

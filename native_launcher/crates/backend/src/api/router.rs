@@ -213,7 +213,11 @@ async fn finished(work: impl Future<Output = Outcome> + Send + 'static) -> Outco
 
 impl Api {
     pub fn new(repos: Arc<Repos>, methods: HashMap<&'static str, Method>) -> Arc<Api> {
-        Arc::new_cyclic(|me| Api { repos, shared: Arc::default(), push: Push::default(), methods, ledger: Mutex::default(), me: me.clone() })
+        let api = Arc::new_cyclic(|me| Api { repos, shared: Arc::default(), push: Push::default(), methods, ledger: Mutex::default(), me: me.clone() });
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(file_history_housekeeping(Arc::downgrade(&api)));
+        }
+        api
     }
 
     /// The methods only Ducky's own window may call, sorted (the launcher routes these here).
@@ -286,6 +290,35 @@ impl Api {
             Err(_) => Err("request still running".to_string()),
         };
         (out, !owner)
+    }
+}
+
+/// The first file-history pass waits this long after start, off the window's first calls.
+const HISTORY_PRUNE_FIRST: Duration = Duration::from_secs(60);
+const HISTORY_PRUNE_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// A pass that freed more than this asks the next start to rebuild ducky.db.
+const VACUUM_AFTER_FREED_BYTES: i64 = 100 * 1024 * 1024;
+
+/// Every project's change journal pruned and its stored file text capped
+/// (`Ledger::prune_all`), a minute after start and then daily; while this API lives.
+async fn file_history_housekeeping(api: Weak<Api>) {
+    tokio::time::sleep(HISTORY_PRUNE_FIRST).await;
+    loop {
+        let Some(alive) = api.upgrade() else { return };
+        if let Ok(store) = alive.repos.store().await {
+            let ledger = crate::files::journal::Ledger::new(store.clone(), tokio::runtime::Handle::current());
+            let folder = alive.repos.data_dir().to_path_buf();
+            // Housekeeping never fails anything: a pass that errs is tried tomorrow.
+            let _ = tokio::task::spawn_blocking(move || {
+                let freed = ledger.prune_all(30, 300).ok().and_then(|out| out["freed_bytes"].as_i64()).unwrap_or(0);
+                if freed > VACUUM_AFTER_FREED_BYTES {
+                    let _ = crate::store::backups::request_vacuum(&folder);
+                }
+            })
+            .await;
+        }
+        drop(alive);
+        tokio::time::sleep(HISTORY_PRUNE_EVERY).await;
     }
 }
 

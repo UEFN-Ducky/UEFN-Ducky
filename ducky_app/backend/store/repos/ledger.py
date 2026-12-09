@@ -13,6 +13,7 @@ import hashlib
 import json
 import threading
 import time
+import zlib
 from typing import Any, Iterable
 
 from backend.store import db
@@ -31,6 +32,46 @@ def _dumps(value: Any) -> str:
 
 def _hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+# In a run entry doc, a string over this many bytes is kept as a blob behind a
+# {"$blob": hash} stub: the same editor script repeated in every step is stored once.
+_DOC_INLINE_MAX = 16 * 1024
+_BLOB_REF = "$blob"
+
+
+def _spill(conn, value: Any) -> Any:
+    if isinstance(value, str) and len(value.encode("utf-8")) > _DOC_INLINE_MAX:
+        return {_BLOB_REF: _put_blob(conn, value, _hash(value))}
+    if isinstance(value, list):
+        return [_spill(conn, v) for v in value]
+    if isinstance(value, dict):
+        return {k: _spill(conn, v) for k, v in value.items()}
+    return value
+
+
+def _fill(conn, value: Any) -> Any:
+    if isinstance(value, dict) and len(value) == 1 and isinstance(value.get(_BLOB_REF), str):
+        text = _read_blob(conn, value[_BLOB_REF])
+        if text is None:
+            raise ValueError(f"run entry blob {value[_BLOB_REF]} is missing")
+        return text
+    if isinstance(value, list):
+        return [_fill(conn, v) for v in value]
+    if isinstance(value, dict):
+        return {k: _fill(conn, v) for k, v in value.items()}
+    return value
+
+
+def _stored_doc(conn, entry: dict[str, Any], body: str) -> str:
+    if len(body.encode("utf-8")) <= _DOC_INLINE_MAX:
+        return body
+    return _dumps(_spill(conn, entry))
+
+
+def _entry_doc(conn, doc: str) -> dict[str, Any]:
+    value = json.loads(doc)
+    return _fill(conn, value) if '"$blob"' in doc else value
 
 
 # --------------------------------------------------------------------------- runs
@@ -83,7 +124,7 @@ def _assemble(conn, row) -> dict[str, Any]:
     run = json.loads(row["doc"])
     run["run_id"] = row["run_id"]
     entries = conn.execute("SELECT doc FROM run_entries WHERE run_id=? ORDER BY seq", (row["run_id"],)).fetchall()
-    run["entries"] = [json.loads(e[0]) for e in entries]
+    run["entries"] = [_entry_doc(conn, e[0]) for e in entries]
     seen = conn.execute("SELECT path, doc FROM run_seen WHERE run_id=?", (row["run_id"],)).fetchall()
     run["seen"] = {str(p): json.loads(d) for p, d in seen}
     return run
@@ -204,7 +245,7 @@ def run_put(project_id: str, run: dict[str, Any]) -> None:
                     str(entry.get("before_blob") or ""),
                     str(entry.get("after_blob") or ""),
                     h,
-                    body,
+                    _stored_doc(conn, entry, body),
                 ),
             )
         gone = [s for s in existing if s not in wanted]
@@ -249,12 +290,13 @@ def latest_entry_for_path(project_id: str, paths: list[str], *, since: float) ->
     if not paths:
         return None
     marks = ",".join("?" for _ in paths)
-    row = db.connect().execute(
+    conn = db.connect()
+    row = conn.execute(
         f"SELECT e.doc FROM run_entries e JOIN runs r ON r.run_id = e.run_id "
         f"WHERE r.project_id=? AND e.path IN ({marks}) AND e.ts>=? ORDER BY e.ts DESC LIMIT 1",
         (project_id, *paths, since),
     ).fetchone()
-    return None if row is None else json.loads(row[0])
+    return None if row is None else _entry_doc(conn, row[0])
 
 
 # --------------------------------------------------------------------------- path index
@@ -285,24 +327,45 @@ def index_replace(project_id: str, index: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------- blobs
 
 
+CODEC_ZLIB = 1  # blobs.codec: 0 plain text, 1 zlib of the UTF-8 text
+
+
+def blob_text(stored: Any, codec: int | None) -> str:
+    """A blob row's text, plain or zlib."""
+    if isinstance(stored, (bytes, bytearray, memoryview)):
+        raw = bytes(stored)
+        return (zlib.decompress(raw) if codec == CODEC_ZLIB else raw).decode("utf-8", "replace")
+    return "" if stored is None else str(stored)
+
+
+def _read_blob(conn, digest: str) -> str | None:
+    row = conn.execute("SELECT text, codec FROM blobs WHERE hash=?", (digest,)).fetchone()
+    return None if row is None else blob_text(row[0], row[1])
+
+
+def _put_blob(conn, text: str, h: str) -> str:
+    """Inside a write: *text* zlib-compressed under *h*; ``size`` is the stored bytes."""
+    if conn.execute("SELECT 1 FROM blobs WHERE hash=?", (h,)).fetchone() is None:
+        packed = zlib.compress(text.encode("utf-8"))
+        conn.execute(
+            "INSERT OR IGNORE INTO blobs(hash, text, size, created, codec) VALUES (?, ?, ?, ?, ?)",
+            (h, packed, len(packed), time.time(), CODEC_ZLIB),
+        )
+    return h
+
+
 def blob_put(text: str, *, digest: str | None = None) -> str:
     from backend.workspace.paths import content_hash
 
-    h = digest or content_hash(text)
     conn = db.connect()
     with db.write_txn(conn):
-        conn.execute(
-            "INSERT OR IGNORE INTO blobs(hash, text, size, created) VALUES (?, ?, ?, ?)",
-            (h, text, len(text.encode("utf-8")), time.time()),
-        )
-    return h
+        return _put_blob(conn, text, digest or content_hash(text))
 
 
 def blob_get(digest: str) -> str | None:
     if not digest:
         return None
-    row = db.connect().execute("SELECT text FROM blobs WHERE hash=?", (digest,)).fetchone()
-    return None if row is None else str(row[0])
+    return _read_blob(db.connect(), digest)
 
 
 def blob_exists(digest: str) -> bool:
@@ -316,7 +379,9 @@ def sweep_blobs() -> int:
         cur = conn.execute(
             "DELETE FROM blobs WHERE hash NOT IN (SELECT before_blob FROM run_entries WHERE before_blob<>'') "
             "AND hash NOT IN (SELECT after_blob FROM run_entries WHERE after_blob<>'') "
-            "AND hash NOT IN (SELECT content_hash FROM file_versions)"
+            "AND hash NOT IN (SELECT content_hash FROM file_versions) "
+            "AND hash NOT IN (SELECT t.value FROM run_entries e, json_tree(e.doc) t "
+            "WHERE e.doc LIKE '%\"$blob\"%' AND t.key='$blob')"
         )
     return cur.rowcount
 

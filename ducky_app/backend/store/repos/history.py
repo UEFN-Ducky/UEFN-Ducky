@@ -76,9 +76,9 @@ def list_rows(project_id: str, path: str) -> list[dict[str, Any]]:
 
 def content(project_id: str, path: str, entry_id: str) -> str | None:
     row = db.connect().execute(
-        "SELECT b.text FROM file_versions v JOIN blobs b ON b.hash = v.content_hash "
+        "SELECT b.text, b.codec FROM file_versions v JOIN blobs b ON b.hash = v.content_hash "
         "WHERE v.project_id=? AND v.path=? AND v.entry_id=?",
         (project_id, path, entry_id),
     ).fetchone()
-    return None if row is None else str(row[0])
+    return None if row is None else ledger.blob_text(row[0], row[1])
 
