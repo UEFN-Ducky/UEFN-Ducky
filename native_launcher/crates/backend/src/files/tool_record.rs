@@ -12,10 +12,29 @@ use crate::store::pyjson::{dumps, truthy};
 
 // ducky_permission_prompt only answers an approval card; the approved call records itself.
 const SKIP: [&str; 2] = ["ducky_call_tool", "ducky_permission_prompt"];
-/// Epic tools that place actors and devices (AddToSceneFromAsset / AddToSceneFromClass on 44).
-const EPIC_CREATE: [&str; 6] = ["PlaceDevice", "SpawnActor", "CreateEntity", "InstantiatePrefab", "AddToSceneFromAsset", "AddToSceneFromClass"];
-const EPIC_SPAWNS: [&str; 4] = ["PlaceDevice", "SpawnActor", "AddToSceneFromAsset", "AddToSceneFromClass"];
-const READ_PREFIXES: [&str; 8] = ["Get", "List", "Describe", "Find", "Query", "Is", "Has", "Can"];
+/// `tool_record._PLACE_VERBS` / `_PLACED`: what an Epic tool does comes from the words of its live
+/// name, never a list of names (AddToSceneFromClass, SpawnActor, CreateEntity place something).
+const PLACE_VERBS: [&str; 5] = ["add", "create", "spawn", "place", "instantiate"];
+const PLACED: [&str; 5] = ["scene", "actor", "device", "entity", "prefab"];
+const READ_PREFIXES: [&str; 9] = ["Get", "List", "Describe", "Find", "Query", "Is", "Has", "Can", "Export"];
+
+fn tool_words(tool: &str) -> Vec<String> {
+    crate::bridge::gateway::words(tool.rsplit('.').next().unwrap_or(tool))
+}
+
+fn places(tool: &str) -> bool {
+    let words = tool_words(tool);
+    words.first().is_some_and(|w| PLACE_VERBS.contains(&w.as_str())) && words.iter().any(|w| PLACED.contains(&w.as_str()))
+}
+
+fn spawns_actor(tool: &str) -> bool {
+    places(tool) && !tool_words(tool).iter().any(|w| w == "entity" || w == "prefab")
+}
+
+fn runs_script(tool: &str) -> bool {
+    let words = tool_words(tool);
+    words.first().is_some_and(|w| w == "execute") && words.iter().any(|w| w == "python" || w == "script")
+}
 // Plan mode allowlists these so agents can tick a plan; they still change Ducky.
 const PLAN_MUTATORS: [&str; 9] = [
     "ducky_create_plan", "ducky_update_plan", "ducky_plan_add_node", "ducky_plan_update_node", "ducky_plan_delete_node",
@@ -122,14 +141,14 @@ fn first(keys: &[(&Value, &str)]) -> String {
 fn epic(args: &Value, text: &str, run_id: &str) -> Option<(String, Value, Value)> {
     let tool = s(args, "tool_name");
     let leaf = tool.rsplit('.').next().unwrap_or(&tool);
-    if tool.is_empty() || leaf == "ExportGraph" || READ_PREFIXES.iter().any(|p| tool.starts_with(p)) {
+    if tool.is_empty() || READ_PREFIXES.iter().any(|p| leaf.starts_with(p)) {
         return None;
     }
     let inner = if args["arguments"].is_object() { args["arguments"].clone() } else { json!({}) };
     let toolset = s(args, "toolset_name");
     let blob = parse(text);
 
-    if EPIC_CREATE.contains(&tool.as_str()) {
+    if places(&tool) {
         let path = first(&[(&blob, "actor_path"), (&blob, "path"), (&blob, "ActorPath"), (&blob, "entity_path"), (&blob["returnValue"], "refPath"), (&inner, "label"), (&inner, "name")]);
         let label = Some(first(&[(&blob, "label"), (&blob, "name"), (&inner, "label"), (&inner, "name")])).filter(|l| !l.is_empty()).unwrap_or_else(|| path.clone());
         let guid = first(&[(&blob, "guid"), (&blob, "Guid")]);
@@ -147,12 +166,12 @@ fn epic(args: &Value, text: &str, run_id: &str) -> Option<(String, Value, Value)
             "created": created, "targets": created, "kind": kind, "facet": "exists",
             "revertable": if created.is_empty() { "manual" } else { "auto" }, "program": "uefn", "summary": format!("placed {label}"),
         });
-        let command = if EPIC_SPAWNS.contains(&tool.as_str()) { "spawn_actor".to_string() } else { tool };
+        let command = if spawns_actor(&tool) { "spawn_actor".to_string() } else { tool };
         return Some((command, inner, side));
     }
 
     // Epic's script tools (execute_python chains call_tool).
-    if tool == "execute_tool_script" || tool == "execute_python" {
+    if runs_script(&tool) {
         let script = match &inner["script"] {
             Value::Object(o) => o.get("content").cloned().unwrap_or(Value::Null), // 43.00+: {content, language}
             other => other.clone(),
@@ -221,8 +240,8 @@ mod tests {
         assert!(plan("ducky_call_tool", &json!({}), "", "r", "ducky").is_none());
         assert!(plan("workspace_write_file", &json!({}), "", "r", "ducky").is_none());
         assert!(plan("unreal__call_tool", &json!({"tool_name": "GetActors"}), "", "r", "uefn").is_none());
-        assert!(plan("unreal__call_tool", &json!({"toolset_name": "CanvasToolset.CanvasToolset", "tool_name": "ExportGraph"}), "", "r", "uefn").is_none());
-        let (_, _, canvas_side) = plan("unreal__call_tool", &json!({"toolset_name": "CanvasToolset.CanvasCardToolset", "tool_name": "SaveCardToContent", "arguments": {"destPath": "/Game/Chair"}}), "", "r1", "uefn").unwrap();
+        assert!(plan("unreal__call_tool", &json!({"toolset_name": "Gen.Canvas", "tool_name": "ExportGraph"}), "", "r", "uefn").is_none());
+        let (_, _, canvas_side) = plan("unreal__call_tool", &json!({"toolset_name": "Gen.Cards", "tool_name": "SaveCardToContent", "arguments": {"destPath": "/Game/Chair"}}), "", "r1", "uefn").unwrap();
         assert_eq!(canvas_side["kind"], "canvas");
         assert_eq!(canvas_side["facet"], "asset");
         assert_eq!(canvas_side["slot"], "uefn://canvas/Game/Chair/asset");

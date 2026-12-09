@@ -358,27 +358,28 @@ def probe_epic_mcp(*, ttl_sec: float = _PROBE_CACHE_SEC, project_root: str | Non
     return dict(result)
 
 
-# Epic tools that only look: discovery tools, and inner tools named like reads.
-_EPIC_READ_TOOLS = frozenset({"list_toolsets", "describe_toolset", "describe_toolsets", "describe_tools"})  # 44.00: plural + describe_tools
-_EPIC_READ_PREFIXES = ("list", "get", "describe", "find", "search", "query", "is", "has", "does")
-_EPIC_READ_INNER = frozenset({"ExportGraph"})
-_CANVAS_HEAVY_TOOLS = frozenset({"runcard", "refinecard", "run", "savecardtocontent"})
-_CANVAS_BILLED_TOOLS = frozenset({"runcard", "refinecard", "run"})
+# What an Epic tool does comes from the words of its live name, never a list of names:
+# a tool whose first word is one of these only looks (list_toolsets, GetActors, ExportGraph).
+_EPIC_READ_PREFIXES = ("list", "get", "describe", "find", "search", "query", "is", "has", "does", "export")
+# Generation runs (Canvas cards): billed per run, they keep going in UEFN if the client stops.
+_GENERATE_VERBS = ("run", "refine", "generate")
+_GENERATED = ("canvas", "card", "generation")
+
+
+def _words(name: str) -> list[str]:
+    """``RunCard`` / ``canvas_card_toolset`` -> lower-case words."""
+    return [w for w in re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower().replace(".", "_").split("_") if w]
 
 
 def epic_tool_mutating(tool_name: str, arguments: dict[str, Any] | None = None) -> bool:
     """False for an Epic call that only reads the editor (``unreal__list_toolsets``, a
     ``call_tool`` whose ``tool_name`` is a Get/List/Find...), True otherwise."""
-    if tool_name in _EPIC_READ_TOOLS:
-        return False
     name = tool_name
     if tool_name == "call_tool":
         name = str((arguments or {}).get("tool_name") or "")
     leaf = re.split(r"[.:/]", name)[-1].strip()
     if not leaf:
         return True
-    if leaf in _EPIC_READ_INNER:
-        return False
     word = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", leaf).lower().split("_", 1)[0]
     return word not in _EPIC_READ_PREFIXES
 
@@ -422,10 +423,8 @@ def is_canvas_billed_run(tool_name: str, arguments: dict[str, Any] | None = None
     if tool_name != "call_tool":
         return False
     toolset, tool, _inner = _split_epic_call(arguments)
-    low = tool.lower()
-    if low in ("runcard", "refinecard"):
-        return True
-    return low == "run" and "canvas" in toolset.lower()
+    words = _words(tool)
+    return bool(words) and words[0] in _GENERATE_VERBS and any(w in _GENERATED for w in _words(toolset) + words)
 
 
 def epic_tool_heavy(tool_name: str, arguments: dict[str, Any] | None = None) -> bool:
@@ -440,8 +439,10 @@ def epic_tool_heavy(tool_name: str, arguments: dict[str, Any] | None = None) -> 
     tool_low = tool.lower()
     # A Verse build: a build tool in a toolset whose live name says Verse.
     verse_build = "verse" in toolset_low and "build" in tool_low
-    # 44.00: Canvas generation (~2 min for meshes) and mesh export need the 300 s heavy budget.
-    canvas_heavy = tool_low in _CANVAS_HEAVY_TOOLS and (tool_low != "run" or "canvas" in toolset_low)
+    # Canvas generation (~2 min for meshes) and saving its result need the 300 s heavy budget.
+    words = _words(tool)
+    canvas_heavy = bool(words) and words[0] in (*_GENERATE_VERBS, "save") and any(
+        w in _GENERATED for w in _words(toolset) + words)
     return verse_build or canvas_heavy or editor_gateway.is_heavy_op(tool, inner)
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 import threading
 from typing import Any, Mapping
 
@@ -17,13 +18,30 @@ from backend.workspace.identity import current_writer
 
 # ducky_permission_prompt only answers an approval card; the approved call records itself.
 _SKIP = frozenset({"ducky_call_tool", "ducky_permission_prompt"})
-# Epic tools that place actors and devices (AddToSceneFromAsset / AddToSceneFromClass on 44).
-_EPIC_CREATE = frozenset({"PlaceDevice", "SpawnActor", "CreateEntity", "InstantiatePrefab",
-                          "AddToSceneFromAsset", "AddToSceneFromClass"})
-_EPIC_SPAWNS = frozenset({"PlaceDevice", "SpawnActor", "AddToSceneFromAsset", "AddToSceneFromClass"})
-# Epic's script tools (execute_python chains call_tool).
-_EPIC_SCRIPTS = frozenset({"execute_tool_script", "execute_python"})
-_READ_PREFIXES = ("Get", "List", "Describe", "Find", "Query", "Is", "Has", "Can")
+# What an Epic tool does comes from the words of its live name, never a list of names.
+# Places something: a first word of _PLACE_VERBS and a word of _PLACED (AddToSceneFromClass,
+# SpawnActor, CreateEntity). An entity or prefab is undone as itself, anything else as an actor.
+_PLACE_VERBS = ("add", "create", "spawn", "place", "instantiate")
+_PLACED = ("scene", "actor", "device", "entity", "prefab")
+_READ_PREFIXES = ("Get", "List", "Describe", "Find", "Query", "Is", "Has", "Can", "Export")
+
+
+def _words(name: str) -> list[str]:
+    return [w for w in re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name.rsplit(".", 1)[-1]).lower().split("_") if w]
+
+
+def _places(tool: str) -> bool:
+    words = _words(tool)
+    return bool(words) and words[0] in _PLACE_VERBS and any(w in _PLACED for w in words)
+
+
+def _spawns_actor(tool: str) -> bool:
+    return _places(tool) and not any(w in ("entity", "prefab") for w in _words(tool))
+
+
+def _runs_script(tool: str) -> bool:
+    words = _words(tool)
+    return bool(words) and words[0] == "execute" and any(w in ("python", "script") for w in words)
 # Plan-mode allowlists these so agents can tick a plan; they still mutate Ducky.
 _PLAN_MUTATORS = frozenset({
     "ducky_create_plan",
@@ -138,7 +156,7 @@ def _record_generic(name: str, args: dict[str, Any], text: str, *, ok: bool) -> 
 
 def _is_epic_read(tool: str) -> bool:
     leaf = tool.rsplit(".", 1)[-1]
-    return leaf == "ExportGraph" or any(tool.startswith(prefix) for prefix in _READ_PREFIXES)
+    return any(leaf.startswith(prefix) for prefix in _READ_PREFIXES)
 
 
 def _opaque_slot(run_id: str, leaf: str, *, kind: str = "epic", program: str = "uefn") -> str:
@@ -162,7 +180,7 @@ def _record_epic(args: dict[str, Any], text: str, *, ok: bool) -> None:
     toolset = str(args.get("toolset_name") or "").strip()
     run_id = str(current_writer(tool=tool).get("run_id") or "")
 
-    if tool in _EPIC_CREATE:
+    if _places(tool):
         created = _epic_created_targets(text, inner)
         kind = "entity" if ("Entity" in tool or "Prefab" in tool) else "actor"
         label = (created[0].get("label") or created[0].get("path") or tool) if created else tool
@@ -175,11 +193,11 @@ def _record_epic(args: dict[str, Any], text: str, *, ok: bool) -> None:
             "program": "uefn",
             "summary": f"placed {label}",
         }
-        command = "spawn_actor" if tool in _EPIC_SPAWNS else tool
+        command = "spawn_actor" if _spawns_actor(tool) else tool
         record(command, inner, {"_ducky": sidecar}, ok=ok)
         return
 
-    if tool in _EPIC_SCRIPTS:
+    if _runs_script(tool):
         script = inner.get("script") if isinstance(inner, dict) else ""
         if isinstance(script, dict):  # 43.00+: {content, language}
             script = script.get("content")

@@ -104,6 +104,21 @@ def test_the_describe_tool_and_its_arguments_come_from_tools_list() -> None:
     assert asyncio.run(read_catalog([], call)) == {}
 
 
+def test_what_a_tool_does_comes_from_the_words_of_its_name() -> None:
+    from backend.workspace import tool_record
+
+    call = lambda toolset, tool: {"toolset_name": toolset, "tool_name": tool}  # noqa: E731
+    assert not epic.epic_tool_mutating("describe_toolsets", {})
+    assert not epic.epic_tool_mutating("call_tool", call("Gen.Canvas", "ExportGraph"))
+    assert epic.epic_tool_mutating("call_tool", call("Gen.Cards", "RunCard"))
+    assert epic.is_canvas_billed_run("call_tool", call("Gen.CanvasTools", "Run"))
+    assert not epic.is_canvas_billed_run("call_tool", call("Other.Tools", "Run"))
+    assert not epic.is_canvas_billed_run("call_tool", call("Gen.Cards", "SaveCardToContent"))
+    assert tool_record._places("AddToSceneFromClass") and tool_record._spawns_actor("Lvl.SpawnActor")
+    assert tool_record._places("CreateEntity") and not tool_record._spawns_actor("CreateEntity")
+    assert not tool_record._places("CreateLevel") and tool_record._runs_script("execute_python")
+
+
 def _pool(monkeypatch, sessions: list) -> PluginClientPool:
     import backend.mcp_plugins.client_pool as cp
 

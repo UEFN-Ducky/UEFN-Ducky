@@ -186,12 +186,12 @@ mod tests {
 
     #[test]
     fn an_instance_array_write_is_cleared_first() {
-        let args = json!({"tool_name": "EditorToolset.SetProperties", "arguments": {"values": {"PerInstanceSMData": [{"a": 1}], "x": 2}}});
+        let args = json!({"tool_name": "Objects.SetProperties", "arguments": {"values": {"PerInstanceSMData": [{"a": 1}], "x": 2}}});
         let calls = expand_epic_call("call_tool", &args);
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0]["arguments"]["values"], json!({"PerInstanceSMData": []}));
         // The write itself, in the shape 44.00 takes (toolset apart from the tool).
-        assert_eq!(calls[1], json!({"tool_name": "SetProperties", "toolset_name": "EditorToolset", "arguments": args["arguments"]}));
+        assert_eq!(calls[1], json!({"tool_name": "SetProperties", "toolset_name": "Objects", "arguments": args["arguments"]}));
         // JSON-text arguments go out as an object (44.00 refuses text); encoded values stay
         // encoded, as Python's json.dumps writes them.
         let encoded = json!({"tool_name": "set_properties", "arguments": "{\"values\": \"{\\\"perInstanceSMData\\\": [1]}\"}"});

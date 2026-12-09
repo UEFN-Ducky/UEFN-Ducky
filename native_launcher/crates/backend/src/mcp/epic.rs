@@ -52,10 +52,9 @@ pub const EPIC_PRUNED_DUCKY_TOOLS: [&str; 23] = [
     "play_in_editor", "stop_pie",
 ];
 
-/// 43.x `describe_toolset`; 44.00 `describe_toolsets` and `describe_tools`.
-const EPIC_READ_TOOLS: [&str; 4] = ["list_toolsets", "describe_toolset", "describe_toolsets", "describe_tools"];
-const EPIC_READ_PREFIXES: [&str; 9] = ["list", "get", "describe", "find", "search", "query", "is", "has", "does"];
-const EPIC_READ_INNER: [&str; 1] = ["ExportGraph"];
+/// `epic._EPIC_READ_PREFIXES`: a tool whose first word is one of these only looks
+/// (`list_toolsets`, `GetActors`, `ExportGraph`). From the live name's words, never a list of names.
+const EPIC_READ_PREFIXES: [&str; 10] = ["list", "get", "describe", "find", "search", "query", "is", "has", "does", "export"];
 
 /// A URL's parts as `urlparse` splits them: (scheme, netloc, the rest).
 fn split_url(url: &str) -> (&str, &str, &str) {
@@ -235,16 +234,10 @@ pub fn decide(expected: &str, uefn: &str, enabled: bool, answer: &mut dyn FnMut(
 /// `epic_tool_mutating`: false for an Epic call that only reads the editor (`list_toolsets`,
 /// a `call_tool` whose `tool_name` is a Get/List/Find...), true otherwise.
 pub fn epic_tool_mutating(tool: &str, arguments: &Value) -> bool {
-    if EPIC_READ_TOOLS.contains(&tool) {
-        return false;
-    }
     let name = if tool == "call_tool" { crate::store::pyjson::pystr(arguments.get("tool_name").filter(|v| crate::store::pyjson::truthy(v)).unwrap_or(&json!(""))) } else { tool.to_string() };
     let leaf = name.rsplit(['.', ':', '/']).next().unwrap_or_default().trim();
     if leaf.is_empty() {
         return true;
-    }
-    if EPIC_READ_INNER.contains(&leaf) {
-        return false;
     }
     // The first word: up to the first `_` or lower-to-upper step.
     let chars: Vec<char> = leaf.chars().collect();
@@ -364,9 +357,10 @@ mod tests {
         assert_eq!(host_port("https://Example.com/x"), ("example.com".into(), 443));
         assert_eq!(with_port("http://u:p@LocalHost:8000/mcp?a=1", 8001), "http://localhost:8001/mcp?a=1");
         assert_eq!(uefn_url("http://127.0.0.1:8001/mcp"), "http://127.0.0.1:8000/mcp");
-        assert!(!epic_tool_mutating("call_tool", &json!({"tool_name": "EditorToolset.LevelToolset.GetActors"})));
-        assert!(!epic_tool_mutating("call_tool", &json!({"toolset_name": "CanvasToolset.CanvasToolset", "tool_name": "ExportGraph"})));
-        assert!(epic_tool_mutating("call_tool", &json!({"toolset_name": "CanvasToolset.CanvasCardToolset", "tool_name": "RunCard"})));
+        assert!(!epic_tool_mutating("call_tool", &json!({"tool_name": "Some.Level.GetActors"})));
+        assert!(!epic_tool_mutating("call_tool", &json!({"toolset_name": "Gen.Canvas", "tool_name": "ExportGraph"})));
+        assert!(epic_tool_mutating("call_tool", &json!({"toolset_name": "Gen.Cards", "tool_name": "RunCard"})));
+        assert!(!epic_tool_mutating("describe_toolsets", &json!({})));
         assert!(epic_tool_mutating("call_tool", &json!({"tool_name": "AddToSceneFromClass"})));
         assert!(!epic_tool_mutating("isReady", &json!({})));
         assert_eq!(editor_of_process("UnrealEditorFortnite-Win64-Shipping.exe"), EDITOR_UEFN);

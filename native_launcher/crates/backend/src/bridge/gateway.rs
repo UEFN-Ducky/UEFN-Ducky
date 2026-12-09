@@ -144,7 +144,21 @@ pub fn is_heavy_op(op: &str, arguments: &Value) -> bool {
     false
 }
 
-const CANVAS_HEAVY_TOOLS: [&str; 4] = ["runcard", "refinecard", "run", "savecardtocontent"];
+/// `epic._GENERATE_VERBS` / `_GENERATED`: generation runs (Canvas cards) bill per run and keep
+/// going in UEFN if the client stops. From the words of the live name, never a list of names.
+const GENERATE_VERBS: [&str; 3] = ["run", "refine", "generate"];
+const GENERATED: [&str; 3] = ["canvas", "card", "generation"];
+
+/// `epic._words`: `RunCard` / `canvas_card_toolset` -> lower-case words.
+pub fn words(name: &str) -> Vec<String> {
+    snake(name).replace('.', "_").split('_').filter(|w| !w.is_empty()).map(str::to_string).collect()
+}
+
+/// The first word is one of `verbs` and some word of the toolset or tool is generated work.
+fn generation(toolset: &str, leaf: &str, verbs: &[&str]) -> bool {
+    let own = words(leaf);
+    own.first().is_some_and(|w| verbs.contains(&w.as_str())) && words(toolset).iter().chain(&own).any(|w| GENERATED.contains(&w.as_str()))
+}
 
 /// `(toolset, leaf_tool, inner_arguments)` for an Epic `call_tool` payload.
 fn split_epic_call(arguments: &Value) -> (String, String, Value) {
@@ -173,11 +187,7 @@ pub fn is_canvas_billed_run(tool: &str, arguments: &Value) -> bool {
         return false;
     }
     let (toolset, leaf, _) = split_epic_call(arguments);
-    let low = leaf.to_lowercase();
-    if low == "runcard" || low == "refinecard" {
-        return true;
-    }
-    low == "run" && toolset.to_lowercase().contains("canvas")
+    generation(&toolset, &leaf, &GENERATE_VERBS)
 }
 
 /// `epic.epic_tool_heavy`: for `call_tool`, the inner tool and its own arguments.
@@ -190,8 +200,8 @@ pub fn epic_tool_heavy(tool: &str, arguments: &Value) -> bool {
     let leaf_low = leaf.to_lowercase();
     // A Verse build: a build tool in a toolset whose live name says Verse.
     let verse_build = toolset_low.contains("verse") && leaf_low.contains("build");
-    // 44.00: Canvas generation (~2 min for meshes) and mesh export need the 300 s heavy budget.
-    let canvas_heavy = CANVAS_HEAVY_TOOLS.contains(&leaf_low.as_str()) && (leaf_low != "run" || toolset_low.contains("canvas"));
+    // Canvas generation (~2 min for meshes) and saving its result need the 300 s heavy budget.
+    let canvas_heavy = generation(&toolset, &leaf, &["run", "refine", "generate", "save"]);
     verse_build || canvas_heavy || is_heavy_op(&leaf, &inner)
 }
 
@@ -203,20 +213,20 @@ mod tests {
     fn heavy_ops() {
         assert!(is_heavy_op("execute_python", &json!({})));
         assert!(is_heavy_op("VerseToolset.Build", &json!({})));
-        assert!(epic_tool_heavy("call_tool", &json!({"toolset_name": "SolarisEditor.VerseSourceEditorSubsystem", "tool_name": "BuildAll"})));
-        assert!(!epic_tool_heavy("call_tool", &json!({"toolset_name": "SolarisEditor.VerseSourceEditorSubsystem", "tool_name": "ReadFile"})));
+        assert!(epic_tool_heavy("call_tool", &json!({"toolset_name": "Some.VerseSources", "tool_name": "BuildAll"})));
+        assert!(!epic_tool_heavy("call_tool", &json!({"toolset_name": "Some.VerseSources", "tool_name": "ReadFile"})));
         assert!(is_heavy_op("FindActors", &json!({"limit": 5})));
         assert!(!is_heavy_op("FindActors", &json!({"class": "Light"})));
         assert!(!is_heavy_op("get_level_info", &json!({})));
         assert!(epic_tool_heavy("call_tool", &json!({"tool_name": "ImportAsset", "arguments": "{}"})));
-        assert!(epic_tool_heavy("call_tool", &json!({"toolset_name": "CanvasToolset.CanvasCardToolset", "tool_name": "RunCard"})));
-        assert!(epic_tool_heavy("call_tool", &json!({"tool_name": "canvas_card_toolset.RefineCard"})));
-        assert!(epic_tool_heavy("call_tool", &json!({"toolset_name": "CanvasToolset.CanvasCardToolset", "tool_name": "SaveCardToContent"})));
-        assert!(epic_tool_heavy("call_tool", &json!({"toolset_name": "CanvasToolset.CanvasToolset", "tool_name": "Run"})));
+        assert!(epic_tool_heavy("call_tool", &json!({"toolset_name": "Gen.Cards", "tool_name": "RunCard"})));
+        assert!(epic_tool_heavy("call_tool", &json!({"tool_name": "some_card_set.RefineCard"})));
+        assert!(epic_tool_heavy("call_tool", &json!({"toolset_name": "Gen.Cards", "tool_name": "SaveCardToContent"})));
+        assert!(epic_tool_heavy("call_tool", &json!({"toolset_name": "Gen.CanvasTools", "tool_name": "Run"})));
         assert!(!epic_tool_heavy("call_tool", &json!({"toolset_name": "OtherToolset", "tool_name": "Run"})));
-        assert!(is_canvas_billed_run("call_tool", &json!({"toolset_name": "CanvasToolset.CanvasCardToolset", "tool_name": "RunCard"})));
-        assert!(is_canvas_billed_run("call_tool", &json!({"toolset_name": "CanvasToolset.CanvasToolset", "tool_name": "Run"})));
-        assert!(!is_canvas_billed_run("call_tool", &json!({"toolset_name": "CanvasToolset.CanvasCardToolset", "tool_name": "SaveCardToContent"})));
+        assert!(is_canvas_billed_run("call_tool", &json!({"toolset_name": "Gen.Cards", "tool_name": "RunCard"})));
+        assert!(is_canvas_billed_run("call_tool", &json!({"toolset_name": "Gen.CanvasTools", "tool_name": "Run"})));
+        assert!(!is_canvas_billed_run("call_tool", &json!({"toolset_name": "Gen.Cards", "tool_name": "SaveCardToContent"})));
         assert!(!is_canvas_billed_run("call_tool", &json!({"toolset_name": "OtherToolset", "tool_name": "Run"})));
         assert_eq!(snake("FindActorsByClass"), "find_actors_by_class");
     }
