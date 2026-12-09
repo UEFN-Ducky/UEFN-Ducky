@@ -162,6 +162,27 @@ def test_without_the_rust_backend_nothing_is_upgraded(tmp_path: Path, monkeypatc
     assert db.rust_migrator() == beside
 
 
+def test_the_python_app_in_host_uses_the_install_folders_rust_backend(tmp_path: Path, monkeypatch) -> None:
+    """The Python app runs from host\\: Ducky-Backend sits one folder up, and every
+    agent turn's tool server is it, never the Python bridge beside host\\UEFN-Ducky.exe."""
+    from types import SimpleNamespace
+
+    from frontend import mcp_block
+
+    monkeypatch.delenv(db.BACKEND_EXE_ENV, raising=False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    host = tmp_path / "host"
+    host.mkdir()
+    monkeypatch.setattr(sys, "executable", str(host / "UEFN-Ducky.exe"))
+    (host / "UEFN-Ducky-Bridge.exe").write_bytes(b"")
+    assert db.rust_migrator() is None
+    backend = tmp_path / ("Ducky-Backend.exe" if sys.platform == "win32" else "Ducky-Backend")
+    backend.write_bytes(b"")
+    assert db.rust_migrator() == backend
+    block = mcp_block.build_uefn_server_block(SimpleNamespace(uefn_project_root=""), own_run=True)
+    assert (block["command"], block["args"]) == (str(backend), ["mcp"])
+
+
 def test_the_rust_backend_waits_while_python_is_still_opening(rust_store) -> None:
     answers: list = []
     caller = threading.Thread(target=lambda: answers.append(rust_store.store("account_rows", "claimer")))

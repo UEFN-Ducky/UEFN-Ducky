@@ -970,13 +970,17 @@ BACKEND_EXE_ENV = "DUCKY_BACKEND_EXE"
 
 def rust_migrator() -> Path | None:
     """The Rust backend, which upgrades the schema where this install has it:
-    ``DUCKY_BACKEND_EXE``, or ``Ducky-Backend`` beside a built app's EXE."""
+    ``DUCKY_BACKEND_EXE``, or ``Ducky-Backend`` in a built app's install folder. The Python app
+    runs from ``host/`` there, one folder below it: beside that EXE there is none, and every
+    agent's tool server fell back to the Python bridge, which ends at once."""
     pinned = os.environ.get(BACKEND_EXE_ENV)
     if pinned:
         return Path(pinned) if Path(pinned).is_file() else None
     if not getattr(sys, "frozen", False):
         return None
-    exe = Path(sys.executable).with_name("Ducky-Backend.exe" if os.name == "nt" else "Ducky-Backend")
+    from frontend.launcher import app_dir
+
+    exe = app_dir() / ("Ducky-Backend.exe" if os.name == "nt" else "Ducky-Backend")
     return exe if exe.is_file() else None
 
 
