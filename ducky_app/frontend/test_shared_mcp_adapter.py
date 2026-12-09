@@ -229,7 +229,9 @@ def test_a_host_agent_does_not_wait_on_a_host_that_stays_silent(monkeypatch, app
         assert ad.run(["--port", "4200"]) is False
     finally:
         silent.close()
-    assert time.monotonic() - began < 2.0  # one hello window + the short wait, not 31-71 s
+    # One hello window + the short wait (1.1 s of waits here), not 31-71 s. The bound leaves room
+    # for a loaded PC: 2.0 failed at 2.39 s with 16 test workers running (Dec 9 2026).
+    assert time.monotonic() - began < 10.0
     record = json.loads((app_data / "shared_mcp_fallbacks.json").read_text(encoding="utf-8"))
     assert "did not answer" in record["reason"] and "4242" in record["reason"]
 
