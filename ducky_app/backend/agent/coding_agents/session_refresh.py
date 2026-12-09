@@ -20,8 +20,6 @@ FRESH_SESSION_TOKENS = 2_000_000
 # Nov 17 2026 audit: 56% of spend was turns re-reading 400K+.
 SOLO_FRESH_TOKENS = 350_000
 _WINDOW_AGENTS = frozenset({"cursor"})
-# Below this a cold resume costs little; compacting would lose more than it saves.
-COLD_COMPACT_TOKENS = 200_000
 _LAST_REPLIES = 5
 _REPLY_CHARS = 1200
 # The running turn's session size per chat: {conv: [tokens now, tokens last asked about]}.
@@ -96,19 +94,8 @@ def team_cache_env(conv_id: str) -> dict[str, str]:
     return {"CLAUDE_CODE_PROMPT_CACHE_TTL": "1h"}
 
 
-def needs_cold_compact(conv: Any, now: float | None = None) -> bool:
-    """The resumed session is big and its prompt cache has expired: the next turn would re-send
-    all of it uncached, so the agent compacts it first (Claude Code honors DUCKY_COMPACT_FIRST)."""
-    if not str(getattr(conv, "upstream_session_id", "") or "").strip():
-        return False
-    stats = getattr(conv, "coding_agent_stats", None)
-    if not isinstance(stats, dict):
-        return False
-    try:
-        expires = float(stats.get("cache_expires_at") or 0)
-    except (TypeError, ValueError):
-        return False
-    return 0 < expires < (time.time() if now is None else now) and _turn_tokens(conv) >= COLD_COMPACT_TOKENS
+# ponytail: no compact on a cold cache. The context checkpoints (300K, 500K, 700K) ask the
+# agent, and only its answer (or an unanswered last checkpoint) compacts.
 
 
 def _last_replies(conv: Any) -> list[str]:

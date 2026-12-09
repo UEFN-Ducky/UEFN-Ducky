@@ -65,10 +65,7 @@ CASES: dict[str, dict[str, Any]] = {
     "string tokens": {"conv": _conv("2000000"), "team": True},
     "no stats": {"conv": _conv(0, stats=None), "team": True},
     "no replies": {"conv": _conv(3_000_000, messages=[{"role": "user", "text": "hi"}]), "team": True},
-    "cold expired and big": {"conv": _conv(200_000, expires=NOW - 1), "team": False},
-    "cold not expired": {"conv": _conv(500_000, expires=NOW + 1), "team": False},
-    "cold small": {"conv": _conv(199_999, expires=NOW - 1), "team": False},
-    "cold bad stamp": {"conv": _conv(500_000, expires="soon"), "team": False},
+    "expired cache stays": {"conv": _conv(500_000, expires=NOW - 1), "team": False},
 }
 
 
@@ -83,7 +80,6 @@ def _python(case: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[str, 
     out = {
         "fresh": session_refresh.needs_fresh_session(conv),
         "handoff": session_refresh.fresh_session_handoff(conv),
-        "cold": session_refresh.needs_cold_compact(conv, NOW),
         "env": sorted(session_refresh.team_cache_env("chat-1").items()),
     }
     session_refresh.start_fresh(conv)

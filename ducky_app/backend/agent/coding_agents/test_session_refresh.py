@@ -33,17 +33,9 @@ def _conv(tokens: int, session: str = "thread-1") -> SimpleNamespace:
     )
 
 
-@pytest.mark.parametrize("tokens,expires,session,want", [
-    (250_000, 900.0, "thread-1", True),    # big and cold: compact first
-    (250_000, 1100.0, "thread-1", False),  # cache still warm
-    (50_000, 900.0, "thread-1", False),    # small: a cold resume is cheap
-    (250_000, 0.0, "thread-1", False),     # no cache info
-    (250_000, 900.0, "", False),           # nothing to resume
-])
-def test_cold_big_sessions_compact_first(tokens, expires, session, want):
-    conv = _conv(tokens, session)
-    conv.coding_agent_stats["cache_expires_at"] = expires
-    assert sr.needs_cold_compact(conv, now=1000.0) is want
+def test_a_cold_cache_never_compacts_on_its_own():
+    # Only the agent's answer to a context checkpoint compacts; an expired cache does not.
+    assert not hasattr(sr, "needs_cold_compact")
 
 
 def test_team_chats_get_the_hour_long_cache(monkeypatch):

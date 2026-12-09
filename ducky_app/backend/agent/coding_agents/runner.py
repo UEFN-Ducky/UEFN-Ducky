@@ -1047,7 +1047,7 @@ def _run_coding_agent_message(
                   "conv_id": conv.id, "run_id": rid})
     cold_compact = False
     if adapter.capabilities.resume and not fresh_handoff:
-        from backend.agent.coding_agents.session_refresh import needs_cold_compact, take_agent_request
+        from backend.agent.coding_agents.session_refresh import take_agent_request
 
         # The agent's own ducky_fresh_session / ducky_compact_session, or Ducky's compact
         # after an unanswered context checkpoint (compact_first).
@@ -1066,8 +1066,6 @@ def _run_coding_agent_message(
                 start_fresh(conv)
             push({"type": "status", "text": "Compacting the session before this turn.",
                   "conv_id": conv.id, "run_id": rid})
-        else:
-            cold_compact = needs_cold_compact(conv)
     session_id = (
         drop_dead_claude_session(conv, agent_id, project_root)
         if adapter.capabilities.resume

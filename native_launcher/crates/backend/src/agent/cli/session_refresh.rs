@@ -16,8 +16,6 @@ pub const FRESH_SESSION_TOKENS: i64 = 2_000_000;
 /// total) starts fresh past this; Claude Code is left to its own auto-compact.
 pub const SOLO_FRESH_TOKENS: i64 = 350_000;
 const WINDOW_AGENTS: &[&str] = &["cursor"];
-/// Below this a cold resume costs little; compacting would lose more than it saves.
-pub const COLD_COMPACT_TOKENS: i64 = 200_000;
 const LAST_REPLIES: usize = 5;
 const REPLY_CHARS: usize = 1200;
 const HANDOFF_FILES: usize = 15;
@@ -77,16 +75,8 @@ pub fn team_cache_env(team: bool) -> Vec<(String, String)> {
     vec![(CACHE_TTL_ENV.into(), "1h".into())]
 }
 
-/// `needs_cold_compact`: the resumed session is big and its prompt cache has expired, so
-/// the agent compacts it first (Claude Code honours DUCKY_COMPACT_FIRST).
-pub fn needs_cold_compact(conv: &Value, now: f64) -> bool {
-    if !has_session(conv) {
-        return false;
-    }
-    let Some(stats) = stats(conv) else { return false };
-    let Some(expires) = float(stats.get("cache_expires_at").unwrap_or(&Value::Null)) else { return false };
-    0.0 < expires && expires < now && turn_tokens(conv) >= COLD_COMPACT_TOKENS
-}
+// ponytail: no compact on a cold cache. The context checkpoints (300K, 500K, 700K) ask the
+// agent, and only its answer (or an unanswered last checkpoint) compacts.
 
 fn messages(conv: &Value) -> &[Value] {
     conv["messages"].as_array().map_or(&[], Vec::as_slice)
@@ -249,7 +239,6 @@ pub async fn probe(api: &Api, body: &Value) -> Value {
             json!({
                 "fresh": needs_fresh_session(conv, team),
                 "handoff": fresh_session_handoff(conv, team, case.get("plan")),
-                "cold": needs_cold_compact(conv, case["now"].as_f64().unwrap_or(0.0)),
                 "env": team_cache_env(team),
                 "started_fresh": fresh,
             })

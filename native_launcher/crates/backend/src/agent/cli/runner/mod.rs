@@ -283,7 +283,6 @@ async fn run_turn(
             push(json!({"type": "status", "text": "Starting a fresh session: the last one got too big.", "conv_id": conv_id, "run_id": rid}));
         }
     }
-    let cold_compact = adapter.resume() && fresh.is_empty() && session_refresh::needs_cold_compact(conv, crate::store::now());
     let session_id = if adapter.resume() {
         let (mut doc, agent, root, home) = (conv.clone(), agent_id.clone(), root.clone(), setup.home.clone());
         let (session, doc) = tokio::task::spawn_blocking(move || (prep::drop_dead_claude_session(&mut doc, &agent, &root, &home), doc)).await.unwrap_or_default();
@@ -339,9 +338,6 @@ async fn run_turn(
     let effort = crate::agent::turn::extras::normalize_thinking_effort(&s(&conv["thinking_effort"]));
     extra.insert("DUCKY_THINKING_EFFORT".into(), json!(effort));
     extra.insert("DUCKY_REQUESTED_MODE".into(), json!(mode));
-    if cold_compact {
-        extra.insert("DUCKY_COMPACT_FIRST".into(), json!("1"));
-    }
     if agent_id == "claude_code" {
         extra.extend(session_refresh::team_cache_env(setup.team).into_iter().map(|(k, v)| (k, json!(v))));
     }
