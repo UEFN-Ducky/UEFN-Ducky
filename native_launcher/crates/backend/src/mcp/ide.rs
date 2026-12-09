@@ -80,11 +80,29 @@ pub fn listener_port() -> u16 {
 }
 
 /// `rust_mcp_command`: `Ducky-Backend` (it serves `mcp` on stdio) where this install has it
-/// (`DUCKY_BACKEND_EXE`, else beside this backend).
+/// (`DUCKY_BACKEND_EXE`, else the current version's, see `current_backend`).
 pub fn backend_command() -> Option<String> {
     let pinned = env("DUCKY_BACKEND_EXE");
-    let exe = if pinned.is_empty() { std::env::current_exe().ok()?.with_file_name(format!("Ducky-Backend{}", std::env::consts::EXE_SUFFIX)) } else { PathBuf::from(pinned) };
+    let exe = if pinned.is_empty() { current_backend(&std::env::current_exe().ok()?, &crate::app_data_dir()) } else { PathBuf::from(pinned) };
     mcp_command(&exe)
+}
+
+/// The `Ducky-Backend` an IDE config names: run from a version folder (`<data>/versions/..`),
+/// the one in the folder `versions/current.json` points at, so a config written by an
+/// `app.next` / `app.previous` / old-version backend never pins that folder (its relay
+/// outlives the update outside Ducky's process tree); otherwise the one beside `running`.
+#[allow(clippy::disallowed_methods)] // sync: one small file, read when a config is written
+fn current_backend(running: &Path, data: &Path) -> PathBuf {
+    let name = format!("Ducky-Backend{}", std::env::consts::EXE_SUFFIX);
+    let versions = data.join("versions");
+    let current = || {
+        let text = std::fs::read_to_string(versions.join("current.json")).ok()?;
+        let dir = serde_json::from_str::<Value>(&text).ok()?.get("dir")?.as_str()?.trim().to_string();
+        // `join` keeps an absolute `dir` (the installed EXE's folder) as it is.
+        let exe = data.join(dir).join(&name);
+        exe.is_file().then_some(exe)
+    };
+    running.starts_with(&versions).then(current).flatten().unwrap_or_else(|| running.with_file_name(&name))
 }
 
 fn mcp_command(exe: &Path) -> Option<String> {
@@ -768,6 +786,26 @@ mod tests {
         assert!(block["env"]["UEFN_DUCKY_PORT"].is_string());
         assert_eq!(server_block(&Map::new(), "C:/x/UEFN-Ducky-Bridge.exe")["args"][0], "bridge");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ide_configs_name_the_current_versions_backend() {
+        let data = temp("current");
+        let name = format!("Ducky-Backend{}", std::env::consts::EXE_SUFFIX);
+        let (app, previous) = (data.join("versions").join("app"), data.join("versions").join("app.previous"));
+        for dir in [&app, &previous] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(&name), b"").unwrap();
+        }
+        let old = previous.join(&name);
+        assert_eq!(current_backend(&old, &data), old, "no current.json: the one beside it");
+        std::fs::write(data.join("versions").join("current.json"), r#"{"version": "1.2.3", "dir": "versions/app"}"#).unwrap();
+        assert_eq!(current_backend(&old, &data), data.join("versions/app").join(&name));
+        let dev = data.join("target").join(&name);
+        assert_eq!(current_backend(&dev, &data), dev, "a dev build outside versions/ keeps its own");
+        std::fs::write(data.join("versions").join("current.json"), r#"{"dir": "versions/gone"}"#).unwrap();
+        assert_eq!(current_backend(&old, &data), old, "a pointer to nothing falls back");
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[test]
