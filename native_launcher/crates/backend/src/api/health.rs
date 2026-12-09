@@ -27,7 +27,7 @@ mod findings;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
@@ -36,7 +36,7 @@ use super::Api;
 use crate::guard;
 use crate::proc::{self, Proc, Table};
 use crate::store::pyjson::{float, int, pystr, truthy};
-use findings::{plural, round_to, IDLE_PROCESS_MB, PARTS, PLUGIN_IDLE_MIN};
+use findings::{plural, round_to, HealState, BLOBS_MAX_MB, DB_MAX_MB, IDLE_PROCESS_MB, PARTS, PLUGIN_IDLE_MIN};
 
 type Fields = Map<String, Value>;
 /// A process's command line and program file.
@@ -50,7 +50,17 @@ const OWN_NAMES: [&str; 2] = ["ducky-launcher", "ducky-backend"];
 const UEFN_NAMES: [&str; 2] = ["unrealeditorfortnite", "unrealeditor"];
 const SHELLS: [&str; 7] = ["bash.exe", "sh.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "wsl.exe", "openconsole.exe"];
 const AGENT_CLIS: [&str; 4] = ["claude", "codex", "cursor-agent", "gemini"];
-pub const ACTIONS: [&str; 8] = ["stop_sandbox", "close_idle_terminals", "stop_orphan_bridges", "trim_caches", "prune_sandboxes", "collect_garbage", "free_ducky_memory", "free_uefn_memory"];
+pub const ACTIONS: [&str; 10] = [
+    "stop_sandbox", "close_idle_terminals", "stop_orphan_bridges", "trim_caches", "prune_sandboxes", "collect_garbage", "free_ducky_memory", "free_uefn_memory",
+    "restart_plugin_host", "compact_history",
+];
+/// `compact_history` keeps what the daily file-history pass keeps (`router::file_history_housekeeping`).
+const HISTORY_KEEP_DAYS: i64 = 30;
+const HISTORY_KEEP_RUNS: usize = 300;
+/// Auto-heal looks first this long after start, then this often; it keeps this many records.
+const HEAL_FIRST: Duration = Duration::from_secs(600);
+const HEAL_EVERY: Duration = Duration::from_secs(600);
+const HEAL_KEEP: usize = 20;
 const FREE_UEFN_NOTE: &str = "Moved UEFN's idle memory out of RAM (Windows EmptyWorkingSet): the PC gets that RAM back, UEFN pages back in what it touches. UEFN's private bytes stay the same; only reopening UEFN lowers them. The undo history is left as it is.";
 /// `agent_state`: a Ducky tool running longer than this is named; output this fresh is working.
 const TOOL_SLOW_S: f64 = 30.0;
@@ -469,6 +479,10 @@ fn small_files(base: &Path) -> (Fields, Value, usize) {
             sizes.insert(key.into(), mb(meta.len() as f64).into());
         }
     }
+    let db_mb = sizes.get("ducky_db_mb").and_then(Value::as_f64).unwrap_or(0.0);
+    if db_mb > 0.0 {
+        sizes.extend(db_stats(&base.join("ducky.db"), db_mb));
+    }
     let falls = std::fs::read_to_string(base.join("shared_mcp_fallbacks.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).unwrap_or_default();
     // A sandbox is a chat's folder with its marker, or its own layout (`is_chat_sandbox`).
     let sandbox = |folder: &Path| folder.join(".last_used").is_file() || ["work", "home", "logs"].iter().all(|sub| folder.join(sub).is_dir());
@@ -476,6 +490,86 @@ fn small_files(base: &Path) -> (Fields, Value, usize) {
     let sandboxes = std::fs::read_dir(base.join("sandboxes")).into_iter().flatten().flatten();
     let count = sandboxes.filter(|entry| entry.file_name().to_str().is_some_and(named) && entry.path().is_dir() && sandbox(&entry.path())).count();
     (sizes, tool_fallbacks(&falls, now()), count)
+}
+
+/// ducky.db's share of free pages and, when the file's size alone doesn't decide it, how
+/// much file history (`blobs`) it holds. Read-only; nothing when it can't be opened.
+/// ponytail: SUM(size) scans the blobs table, so only a file between the two limits pays it.
+fn db_stats(path: &Path, db_mb: f64) -> Fields {
+    use rusqlite::OpenFlags;
+    let mut out = Fields::new();
+    let Ok(conn) = rusqlite::Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else { return out };
+    let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0)).ok();
+    if let (Some(free), Some(pages)) = (pragma("freelist_count"), pragma("page_count")) {
+        out.insert("ducky_db_free_share".into(), round_to(if pages > 0 { free as f64 / pages as f64 } else { 0.0 }, 3).into());
+    }
+    if db_mb > BLOBS_MAX_MB && db_mb <= DB_MAX_MB {
+        if let Ok(bytes) = conn.query_row("SELECT coalesce(SUM(size), 0) FROM blobs", [], |row| row.get::<_, i64>(0)) {
+            out.insert("blobs_mb".into(), mb(bytes as f64).into());
+        }
+    }
+    out
+}
+
+/// pid -> established TCP connections, every process's.
+#[cfg(windows)]
+fn tcp_established() -> HashMap<i64, i64> {
+    {
+        use std::ffi::c_void;
+        #[link(name = "iphlpapi")]
+        unsafe extern "system" {
+            fn GetExtendedTcpTable(table: *mut c_void, size: *mut u32, order: i32, family: u32, class: u32, reserved: u32) -> u32;
+        }
+        const OWNER_PID_ALL: u32 = 5; // TCP_TABLE_OWNER_PID_ALL
+        let mut out = HashMap::new();
+        // (family, row size, state offset, pid offset) of MIB_TCP(6)ROW_OWNER_PID.
+        for (family, row, state_at, pid_at) in [(2u32, 24usize, 0usize, 20usize), (23, 56, 48, 52)] {
+            let mut size = 0u32;
+            // SAFETY: a null table asks for the size only.
+            unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, family, OWNER_PID_ALL, 0) };
+            let mut buf = vec![0u8; size as usize + 4096];
+            let mut size = buf.len() as u32;
+            // SAFETY: `buf` holds `size` bytes.
+            if unsafe { GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut size, 0, family, OWNER_PID_ALL, 0) } == 0 {
+                for (pid, n) in established_counts(&buf[..size as usize], row, state_at, pid_at) {
+                    *out.entry(pid).or_insert(0) += n;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// ponytail: Windows only, where the leak was seen; elsewhere the host's threads still count.
+#[cfg(not(windows))]
+fn tcp_established() -> HashMap<i64, i64> {
+    HashMap::new()
+}
+
+/// A `MIB_TCP(6)TABLE_OWNER_PID`'s ESTABLISHED rows, counted by owning pid.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn established_counts(buf: &[u8], row: usize, state_at: usize, pid_at: usize) -> HashMap<i64, i64> {
+    const ESTABLISHED: u32 = 5; // MIB_TCP_STATE_ESTAB
+    let word = |at: usize| buf.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let mut out = HashMap::new();
+    let rows = (0..word(0) as usize).map(|i| 4 + i * row).take_while(|start| start + row <= buf.len());
+    for start in rows.filter(|start| word(start + state_at) == ESTABLISHED) {
+        *out.entry(i64::from(word(start + pid_at))).or_insert(0) += 1;
+    }
+    out
+}
+
+/// The plugin hosts this backend started (`--plugin-host` in their command line): their
+/// pids, threads and established TCP connections.
+fn plugin_host_part(procs: &Table, own: i64, cmdline: &dyn Fn(i64) -> Asked, established: &HashMap<i64, i64>) -> Value {
+    let host = |pid: &i64| {
+        let proc = &procs[pid];
+        (ducky_named(proc) || proc.name.to_lowercase().starts_with("python")) && cmdline(*pid).0.iter().any(|arg| arg == "--plugin-host")
+    };
+    let hosts: Vec<i64> = proc::tree(procs, own).into_iter().skip(1).filter(host).collect();
+    let threads: u32 = hosts.iter().map(|pid| threads_of(&procs[pid])).sum();
+    let tcp: i64 = hosts.iter().map(|pid| established.get(pid).copied().unwrap_or(0)).sum();
+    json!({"pids": hosts, "threads": threads, "tcp": tcp})
 }
 
 /// pid -> plugin, for the process a plugin runs its own work in: each one writes its
@@ -517,8 +611,11 @@ fn root(procs: &Table, own: i64) -> i64 {
 
 /// The parts of a report that come from the process table: `app`, `helpers`,
 /// `other_ducky_processes`, `uefn`, `pc` and `ducky_total`.
-fn process_parts(procs: &Table, cpu: &HashMap<i64, f64>, memory: (u64, u64), own_workers: HashMap<i64, String>, idle: bool, cmdline: &dyn Fn(i64) -> Asked) -> Fields {
-    let me_pid = root(procs, i64::from(std::process::id()));
+fn process_parts(procs: &Table, cpu: &HashMap<i64, f64>, memory: (u64, u64), own_workers: HashMap<i64, String>, idle: bool, cmdline: &dyn Fn(i64) -> Asked, established: &HashMap<i64, i64>) -> Fields {
+    let own = i64::from(std::process::id());
+    let backend = procs.get(&own).map_or(json!({}), |proc| json!({"pid": own, "cpu_percent": cpu.get(&own).copied().unwrap_or(0.0), "threads": threads_of(proc)}));
+    let plugin_host = plugin_host_part(procs, own, cmdline, established);
+    let me_pid = root(procs, own);
     let fallback = Proc { pid: me_pid, ..Proc::default() };
     let me = procs.get(&me_pid).unwrap_or(&fallback);
     let used = |pid: i64| cpu.get(&pid).copied().unwrap_or(0.0);
@@ -590,7 +687,10 @@ fn process_parts(procs: &Table, cpu: &HashMap<i64, f64>, memory: (u64, u64), own
     let mut uefn: Vec<&Proc> = procs.values().filter(|proc| UEFN_NAMES.iter().any(|name| proc.name.to_lowercase().starts_with(name))).collect();
     uefn.sort_by_key(|proc| std::cmp::Reverse(proc.private));
     let uefn: Vec<Value> = uefn.into_iter().take(3).map(info).collect();
-    let parts = [("app", app), ("helpers", helpers.into()), ("other_ducky_processes", ducky_rows.into()), ("uefn", uefn.into()), ("pc", pc), ("ducky_total", total)];
+    let parts = [
+        ("app", app), ("helpers", helpers.into()), ("other_ducky_processes", ducky_rows.into()), ("uefn", uefn.into()), ("pc", pc), ("ducky_total", total),
+        ("backend", backend), ("plugin_host", plugin_host),
+    ];
     parts.into_iter().map(|(key, value)| (key.to_string(), value)).collect()
 }
 
@@ -766,6 +866,12 @@ async fn sandbox_care(api: &Arc<Api>, action: &str, target: &str) -> Value {
 /// `ducky_health` from an agent's tool server, and the Settings health card.
 pub async fn ducky_health_snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     start_core_wait();
+    snapshot(api, args).await
+}
+
+/// The report itself. Auto-heal asks it without the core-wait meter, which would wake 100
+/// times a second for three minutes after every check.
+async fn snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let base = api.repos.data_dir().to_path_buf();
     let (plugins, files) = (base.clone(), base.clone());
     let running = running_agents(&api).await;
@@ -774,12 +880,12 @@ pub async fn ducky_health_snapshot(api: Arc<Api>, args: Fields) -> Result<Value,
     let progs = crate::sandbox::programs::all();
     let look = probe(LOOK_LIMIT, move || {
         let (procs, cpu) = proc::sample(Duration::from_secs(1));
-        Some((process_parts(&procs, &cpu, proc::memory(), own_plugin_workers(&plugins), idle, &proc::cmdline), program_rows(&progs, &procs, &cpu)))
+        Some((process_parts(&procs, &cpu, proc::memory(), own_plugin_workers(&plugins), idle, &proc::cmdline, &tcp_established()), program_rows(&progs, &procs, &cpu)))
     });
     let small = probe(FILES_LIMIT, move || Some(small_files(&files)));
     let (look, small, mut storage) = tokio::join!(look, small, folders(base));
     // A look that hung: the same parts, of an empty table.
-    let (mut parts, programs) = look.unwrap_or_else(|| (process_parts(&Table::new(), &HashMap::new(), (0, 0), HashMap::new(), idle, &|_| Asked::default()), Vec::new()));
+    let (mut parts, programs) = look.unwrap_or_else(|| (process_parts(&Table::new(), &HashMap::new(), (0, 0), HashMap::new(), idle, &|_| Asked::default(), &HashMap::new()), Vec::new()));
     let programs_mb = round_to(programs.iter().map(|row| row["memory_mb"].as_f64().unwrap_or(0.0)).sum(), 1);
     let (sizes, falls, sandboxes) = small.unwrap_or_else(|| (Fields::new(), tool_fallbacks(&Value::Null, 0.0), 0));
     storage.extend(sizes);
@@ -802,10 +908,12 @@ pub async fn ducky_health_snapshot(api: Arc<Api>, args: Fields) -> Result<Value,
         "running_agents": running,
         "agent_hosts": [],
         "ducky_total": take("ducky_total"),
+        "backend": take("backend"),
+        "plugin_host": take("plugin_host"),
         "gpu": null,
         "agents_in_window": [],
         "ui_last_hour": {},
-        "auto_heal": [],
+        "auto_heal": HEALED.lock().map(|healed| healed.clone()).unwrap_or_default(),
         "tool_fallbacks": falls,
     });
     if args.get("detail").is_some_and(truthy) {
@@ -954,9 +1062,72 @@ fn care(base: &Path, action: &str, closed: Vec<String>) -> Value {
     done.into()
 }
 
+/// `restart_plugin_host`: stop every plugin host (its process is killed with whatever it
+/// leaked); the next plugin call starts a fresh one.
+fn restart_plugin_host() -> Value {
+    let Some(pool) = crate::plugins::pool() else { return json!({"ok": false, "error": "No plugin host runs in this backend."}) };
+    pool.stop();
+    json!({"ok": true, "action": "restart_plugin_host", "did": "stopped the plugin host; the next plugin call starts a fresh one"})
+}
+
+/// `compact_history`: every project's file history pruned and capped (`Ledger::prune_all`),
+/// then ducky.db rebuilt at the next start (the vacuum marker) to give the space back.
+async fn compact_history(api: &Arc<Api>) -> Value {
+    let store = match api.repos.store().await {
+        Ok(store) => store.clone(),
+        Err(failed) => return json!({"ok": false, "error": failed.0}),
+    };
+    let ledger = crate::files::journal::Ledger::new(store, tokio::runtime::Handle::current());
+    let folder = api.repos.data_dir().to_path_buf();
+    let done = tokio::task::spawn_blocking(move || (ledger.prune_all(HISTORY_KEEP_DAYS, HISTORY_KEEP_RUNS), crate::store::backups::request_vacuum(&folder).is_ok())).await;
+    match done {
+        Ok((Ok(pruned), marked)) => json!({
+            "ok": true, "action": "compact_history", "pruned": pruned, "vacuum_at_next_start": marked,
+            "did": format!("freed {} MB of file history{}", mb(pruned["freed_bytes"].as_f64().unwrap_or(0.0)), if marked { "; ducky.db is rebuilt at the next start" } else { "" }),
+        }),
+        Ok((Err(failed), _)) => json!({"ok": false, "error": failed}),
+        Err(stopped) => json!({"ok": false, "error": stopped.to_string()}),
+    }
+}
+
+/// What auto-heal did, newest last (the report's `auto_heal`).
+static HEALED: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+static HEAL_STATE: Mutex<HealState> = Mutex::new(HealState { leak_checks: 0, last_compact: 0.0 });
+
+/// Auto-heal: every [`HEAL_EVERY`], a health check; the fixes it calls for
+/// ([`findings::due_heals`]) run by themselves and are recorded. While this API lives.
+pub async fn auto_heal_ticker(api: Weak<Api>) {
+    tokio::time::sleep(HEAL_FIRST).await;
+    loop {
+        let Some(alive) = api.upgrade() else { return };
+        if let Ok(snap) = snapshot(Arc::clone(&alive), Fields::new()).await {
+            let idle = snap["running_agents"]["count"] == 0;
+            let found = snap["findings"].as_array().cloned().unwrap_or_default();
+            let due = HEAL_STATE.lock().map(|mut state| findings::due_heals(&mut state, &found, idle, now())).unwrap_or_default();
+            for action in due {
+                let fields = Fields::from_iter([("action".to_string(), json!(action))]);
+                let out = ducky_self_care_run(Arc::clone(&alive), fields).await.unwrap_or_else(|error| json!({"ok": false, "error": error}));
+                let said = if out["ok"] == true { pystr(&out["did"]) } else { format!("failed: {}", pystr(&out["error"])) };
+                if let Ok(mut healed) = HEALED.lock() {
+                    healed.push(json!({"at": now(), "action": action, "fixed": format!("{action} {said}").trim().to_string()}));
+                    let extra = healed.len().saturating_sub(HEAL_KEEP);
+                    healed.drain(..extra);
+                }
+            }
+        }
+        drop(alive);
+        tokio::time::sleep(HEAL_EVERY).await;
+    }
+}
+
 /// `ducky_self_care` from an agent's tool server.
 pub async fn ducky_self_care_run(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let action = args.get("action").filter(|action| truthy(action)).map(pystr).unwrap_or_default().trim().to_string();
+    match action.as_str() {
+        "restart_plugin_host" => return Ok(restart_plugin_host()),
+        "compact_history" => return Ok(compact_history(&api).await),
+        _ => {}
+    }
     if ["stop_sandbox", "prune_sandboxes"].contains(&action.as_str()) {
         let target = args.get("target").map(super::site::text).unwrap_or_default();
         return Ok(sandbox_care(&api, &action, &target).await);
@@ -1034,6 +1205,29 @@ mod tests {
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| word.to_string()).collect()
+    }
+
+    #[test]
+    fn the_plugin_host_is_found_by_its_command_line_with_its_threads_and_connections() {
+        // MIB_TCPTABLE_OWNER_PID: a count, then 24-byte rows (state at 0, pid at 20).
+        let mut table = 3u32.to_le_bytes().to_vec();
+        for (state, pid) in [(5u32, 11u32), (5, 11), (2, 11)] {
+            let mut row = [0u8; 24];
+            row[..4].copy_from_slice(&state.to_le_bytes());
+            row[20..].copy_from_slice(&pid.to_le_bytes());
+            table.extend(row);
+        }
+        let established = established_counts(&table, 24, 0, 20);
+        assert_eq!(established, HashMap::from([(11, 2)]), "a listening socket is no connection");
+        let procs = table_of(&json!([
+            {"pid": 10, "ppid": 1, "name": "Ducky-Backend.exe", "threads": 50},
+            {"pid": 11, "ppid": 10, "name": "UEFN-Ducky.exe", "threads": 600},
+            {"pid": 12, "ppid": 10, "name": "UEFN-Ducky.exe", "threads": 30},
+            {"pid": 13, "ppid": 10, "name": "bash.exe", "threads": 4},
+        ]));
+        let cmdline = |pid: i64| (if pid == 11 { args(&["UEFN-Ducky.exe", "--plugin-host"]) } else { args(&["x", "mcp"]) }, String::new());
+        let host = plugin_host_part(&procs, 10, &cmdline, &established);
+        assert_eq!(host, json!({"pids": [11], "threads": 600, "tcp": 2}));
     }
 
     #[test]

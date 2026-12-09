@@ -31,6 +31,21 @@ const UI_STALLS_PER_HOUR: i64 = 120;
 /// One bridge method every 6 s, all hour: a loop, not a person clicking.
 const UI_CALLS_PER_HOUR: i64 = 600;
 const FREE_FIX: &str = "ducky_self_care(action='free_ducky_memory')";
+/// The plugin host holding more threads or established TCP connections than this leaks.
+pub const HOST_THREADS_MAX: i64 = 150;
+pub const HOST_TCP_MAX: i64 = 50;
+pub const RESTART_HOST_FIX: &str = "ducky_self_care(action='restart_plugin_host')";
+/// ducky.db bigger, sparser, or holding more file history than this wants compacting.
+pub const DB_MAX_MB: f64 = 1536.0;
+const DB_FREE_SHARE_MAX: f64 = 0.2;
+pub const BLOBS_MAX_MB: f64 = 600.0;
+pub const COMPACT_FIX: &str = "ducky_self_care(action='compact_history')";
+/// % of one core over the report's sample, while no agent runs.
+const IDLE_CPU_MAX: f64 = 15.0;
+/// Auto-heal: the leak finding on this many checks in a row restarts the host; the
+/// database is compacted at most this often.
+pub const LEAK_CHECKS: u32 = 2;
+pub const COMPACT_EVERY_S: f64 = 24.0 * 3600.0;
 
 /// `float(value or 0)`.
 fn num(value: &Value) -> f64 {
@@ -156,6 +171,77 @@ fn footprint_findings(dt: &Value, pc: &Value) -> Vec<Value> {
         ));
     }
     out
+}
+
+/// Slow drifts of a long-running app: a leaking plugin host, a growing database, CPU
+/// used while nothing runs.
+fn drift_findings(snap: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let host = &snap["plugin_host"];
+    let (threads, tcp) = (int(&host["threads"]), int(&host["tcp"]));
+    if threads > HOST_THREADS_MAX || tcp > HOST_TCP_MAX {
+        out.push(finding(
+            "high",
+            format!("Plugin host holds {} and {}", plural(threads, "thread", "threads"), plural(tcp, "connection", "connections")),
+            &format!("A plugin opens threads or connections and never closes them (normal is under {HOST_THREADS_MAX} and {HOST_TCP_MAX}); it only grows while Ducky runs."),
+            RESTART_HOST_FIX,
+        ));
+    }
+    let storage = &snap["storage"];
+    let (db, free, blobs) = (num(&storage["ducky_db_mb"]), num(&storage["ducky_db_free_share"]), num(&storage["blobs_mb"]));
+    if db > DB_MAX_MB || free > DB_FREE_SHARE_MAX || blobs > BLOBS_MAX_MB {
+        let history = if blobs > 0.0 { format!(", file history {}", gb_text(blobs)) } else { String::new() };
+        out.push(finding(
+            "medium",
+            format!("ducky.db is {} ({}% free pages{history})", gb_text(db), whole(free * 100.0)),
+            "Old file history and the space it left behind; every save and search reads past it.",
+            COMPACT_FIX,
+        ));
+    }
+    if int(&snap["running_agents"]["count"]) == 0 {
+        let webview = list(&snap["helpers"]).iter().filter(|h| pystr(&h["name"]).to_lowercase().contains("webview2")).map(|h| num(&h["cpu_percent"])).sum::<f64>();
+        let busy: Vec<String> = [("backend", num(&snap["backend"]["cpu_percent"])), ("WebView2", webview)]
+            .iter()
+            .filter(|(_, used)| *used > IDLE_CPU_MAX)
+            .map(|(name, used)| format!("{name} {}% of a core", whole(*used)))
+            .collect();
+        if !busy.is_empty() {
+            let threads: Vec<String> = list(&snap["backend"]["hot_threads"]).iter().map(pystr).collect();
+            let named = if threads.is_empty() { String::new() } else { format!(" Busiest threads: {}.", threads.join(", ")) };
+            out.push(finding(
+                "medium",
+                format!("Ducky uses CPU while no agent runs: {}.", busy.join(", ")),
+                &format!("Something keeps working while the app should idle (a page that re-renders, a loop that never waits).{named}"),
+                "Reload the panel (Ctrl+R in Ducky's window); restart Ducky if it comes back.",
+            ));
+        }
+    }
+    out
+}
+
+/// What auto-heal remembers between checks.
+pub struct HealState {
+    /// Checks in a row that found the plugin host leaking.
+    pub leak_checks: u32,
+    /// When the database was last compacted (seconds since 1970).
+    pub last_compact: f64,
+}
+
+/// The self-care actions a check's `found` calls for now. Never while an agent runs: a
+/// restart would cut its plugin calls and a prune would race its writes.
+pub fn due_heals(state: &mut HealState, found: &[Value], idle: bool, now: f64) -> Vec<&'static str> {
+    let has = |fix: &str| found.iter().any(|f| f["fix"] == fix);
+    let mut due = Vec::new();
+    state.leak_checks = if has(RESTART_HOST_FIX) { state.leak_checks + 1 } else { 0 };
+    if idle && state.leak_checks >= LEAK_CHECKS {
+        state.leak_checks = 0;
+        due.push("restart_plugin_host");
+    }
+    if idle && has(COMPACT_FIX) && now - state.last_compact >= COMPACT_EVERY_S {
+        state.last_compact = now;
+        due.push("compact_history");
+    }
+    due
 }
 
 /// Plain-words causes, most important first, each with the fix (a self-care action or a
@@ -359,6 +445,7 @@ pub fn findings(snap: &Value, now: f64) -> Vec<Value> {
             "Close what you don't need among the top apps listed.",
         ));
     }
+    out.extend(drift_findings(snap));
     if truthy(&snap["ducky_total"]) {
         out.extend(footprint_findings(&snap["ducky_total"], pc));
     }
@@ -389,5 +476,58 @@ mod tests {
         let found = findings(&sick, 0.0);
         let read: Vec<(&str, &str)> = found.iter().map(|f| (f["severity"].as_str().unwrap(), f["what"].as_str().unwrap())).collect();
         assert_eq!(read, [("high", "Ducky's window process holds 3500.5 MB."), ("medium", "40000 open handles in Ducky's window process."), ("low", "9 agent terminals are open.")]);
+    }
+
+    fn with_fix<'a>(found: &'a [Value], fix: &str) -> Option<&'a Value> {
+        found.iter().find(|f| f["fix"] == fix)
+    }
+
+    #[test]
+    fn a_leaking_plugin_host_is_high_with_its_restart() {
+        let leak = findings(&json!({"plugin_host": {"threads": 600, "tcp": 275}, "pc": {}}), 0.0);
+        let found = with_fix(&leak, RESTART_HOST_FIX).expect("600 threads is a finding");
+        assert_eq!((&found["severity"], &found["what"]), (&json!("high"), &json!("Plugin host holds 600 threads and 275 connections")));
+        assert_eq!(leak[0], *found, "the worst comes first");
+        let fine = findings(&json!({"plugin_host": {"threads": 40, "tcp": 10}, "pc": {}}), 0.0);
+        assert!(with_fix(&fine, RESTART_HOST_FIX).is_none());
+        let sockets = findings(&json!({"plugin_host": {"threads": 40, "tcp": 51}, "pc": {}}), 0.0);
+        assert!(with_fix(&sockets, RESTART_HOST_FIX).is_some(), "connections alone count");
+    }
+
+    #[test]
+    fn a_big_or_sparse_database_wants_compacting() {
+        let big = findings(&json!({"storage": {"ducky_db_mb": 4096.0, "ducky_db_free_share": 0.21}, "pc": {}}), 0.0);
+        let found = with_fix(&big, COMPACT_FIX).expect("4 GB is a finding");
+        assert_eq!((&found["severity"], &found["what"]), (&json!("medium"), &json!("ducky.db is 4 GB (21% free pages)")));
+        let history = findings(&json!({"storage": {"ducky_db_mb": 900.0, "blobs_mb": 700.0}, "pc": {}}), 0.0);
+        assert!(with_fix(&history, COMPACT_FIX).is_some(), "file history over 600 MB");
+        let small = findings(&json!({"storage": {"ducky_db_mb": 300.0, "ducky_db_free_share": 0.05, "blobs_mb": 100.0}, "pc": {}}), 0.0);
+        assert!(with_fix(&small, COMPACT_FIX).is_none());
+    }
+
+    #[test]
+    fn cpu_while_idle_is_named_only_when_no_agent_runs() {
+        let snap = |agents: i64| json!({"backend": {"cpu_percent": 27.0}, "helpers": [{"name": "msedgewebview2.exe", "cpu_percent": 4.0}], "running_agents": {"count": agents}, "pc": {}});
+        let idle = findings(&snap(0), 0.0);
+        assert!(idle.iter().any(|f| f["what"] == "Ducky uses CPU while no agent runs: backend 27% of a core."), "{idle:?}");
+        assert!(!findings(&snap(1), 0.0).iter().any(|f| pystr(&f["what"]).starts_with("Ducky uses CPU")));
+    }
+
+    #[test]
+    fn auto_heal_restarts_after_two_leaking_checks_and_never_while_an_agent_runs() {
+        let leak = findings(&json!({"plugin_host": {"threads": 600}, "pc": {}}), 0.0);
+        let mut state = HealState { leak_checks: 0, last_compact: 0.0 };
+        assert!(due_heals(&mut state, &leak, true, 1.0).is_empty(), "one check is not enough");
+        assert!(due_heals(&mut state, &leak, false, 2.0).is_empty(), "an agent runs");
+        assert_eq!(due_heals(&mut state, &leak, true, 3.0), ["restart_plugin_host"]);
+        assert!(due_heals(&mut state, &leak, true, 4.0).is_empty(), "counting starts again after a restart");
+        assert!(due_heals(&mut state, &[], true, 5.0).is_empty() && state.leak_checks == 0, "a healthy check resets the count");
+
+        let db = findings(&json!({"storage": {"ducky_db_mb": 4096.0}, "pc": {}}), 0.0);
+        let day = COMPACT_EVERY_S;
+        assert!(due_heals(&mut state, &db, false, day).is_empty(), "an agent runs");
+        assert_eq!(due_heals(&mut state, &db, true, day), ["compact_history"]);
+        assert!(due_heals(&mut state, &db, true, day + 3600.0).is_empty(), "once a day");
+        assert_eq!(due_heals(&mut state, &db, true, 2.0 * day), ["compact_history"]);
     }
 }

@@ -216,6 +216,7 @@ impl Api {
         let api = Arc::new_cyclic(|me| Api { repos, shared: Arc::default(), push: Push::default(), methods, ledger: Mutex::default(), me: me.clone() });
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(file_history_housekeeping(Arc::downgrade(&api)));
+            rt.spawn(super::health::auto_heal_ticker(Arc::downgrade(&api)));
         }
         api
     }
