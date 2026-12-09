@@ -415,6 +415,24 @@ def check_db_file(path: Path) -> str:
         conn.close()
 
 
+def file_space(path: Path, with_blobs: bool) -> tuple[float, int | None] | None:
+    """A database file's share of free pages, and its blobs' total size when ``with_blobs``
+    (read-only, for the health report); None when it can't be opened or read."""
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+        pages = conn.execute("PRAGMA page_count").fetchone()[0]
+        blobs = conn.execute("SELECT coalesce(SUM(size), 0) FROM blobs").fetchone()[0] if with_blobs else None
+        return (free / pages if pages else 0.0), blobs
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
 @contextmanager
 def _opened_copy(path: Path) -> Iterator[Path]:
     """A plain copy of sealed backup ``path`` beside it, removed afterwards."""

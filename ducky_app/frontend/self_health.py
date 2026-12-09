@@ -595,22 +595,15 @@ _BLOBS_MAX_MB, _DB_MAX_MB = 600.0, 1536.0  # api/health/findings.rs BLOBS_MAX_MB
 def _db_stats(path: Path, db_mb: float) -> dict[str, Any]:
     """ducky.db's share of free pages, and its file history (blobs) when the size alone doesn't
     decide it (``db_stats`` in api/health.rs). Read-only; nothing when it can't be opened."""
-    import sqlite3
+    from backend.store.db import file_space
 
-    out: dict[str, Any] = {}
-    try:
-        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return out
-    try:
-        free, pages = conn.execute("PRAGMA freelist_count").fetchone()[0], conn.execute("PRAGMA page_count").fetchone()[0]
-        out["ducky_db_free_share"] = round(free / pages if pages else 0.0, 3)
-        if _BLOBS_MAX_MB < db_mb <= _DB_MAX_MB:
-            out["blobs_mb"] = _mb(conn.execute("SELECT coalesce(SUM(size), 0) FROM blobs").fetchone()[0])
-    except sqlite3.Error:
-        pass
-    finally:
-        conn.close()
+    got = file_space(path, _BLOBS_MAX_MB < db_mb <= _DB_MAX_MB)
+    if got is None:
+        return {}
+    share, blobs = got
+    out: dict[str, Any] = {"ducky_db_free_share": round(share, 3)}
+    if blobs is not None:
+        out["blobs_mb"] = _mb(blobs)
     return out
 
 
