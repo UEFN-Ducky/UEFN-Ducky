@@ -1,13 +1,14 @@
-//! The build scripts' resource script gives each EXE its own FileDescription.
+//! Every EXE's resource script names it "UEFN Ducky", so Task Manager shows one app.
 #![allow(dead_code)]
 
 include!("../../win_resources.rs");
 
 #[test]
-fn each_exe_names_itself_but_stays_one_app() {
-    let rc = resource_script(std::path::Path::new("icon.ico"), "1.2.3", "Ducky-Backend", "UEFN Ducky Backend");
-    assert!(rc.contains(r#"VALUE "FileDescription", "UEFN Ducky Backend""#), "{rc}");
-    assert!(rc.contains(r#"VALUE "ProductName", "UEFN Ducky""#));
-    assert!(rc.contains(r#"VALUE "CompanyName", "UEFN Ducky""#));
+fn every_exe_says_uefn_ducky() {
+    let rc = resource_script(std::path::Path::new("icon.ico"), "1.2.3", "Ducky-Backend");
+    for key in ["FileDescription", "ProductName", "CompanyName"] {
+        assert!(rc.contains(&format!(r#"VALUE "{key}", "UEFN Ducky""#)), "{key}: {rc}");
+    }
+    assert!(rc.contains(r#"VALUE "OriginalFilename", "Ducky-Backend.exe""#));
     assert!(rc.contains("FILEVERSION 1,2,3,0"));
 }

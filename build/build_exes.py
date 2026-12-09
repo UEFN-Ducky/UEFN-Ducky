@@ -201,8 +201,8 @@ def _build_react_panel(root: Path) -> None:
     print(f"Verified React panel dist: {dist}")
 
 
-APP_DESCRIPTION = "UEFN Ducky Plugin Host"
-BRIDGE_DESCRIPTION = "UEFN Ducky Tool Relay"
+APP_DESCRIPTION = "UEFN Ducky"
+BRIDGE_DESCRIPTION = "UEFN Ducky"
 
 
 def _version_info_text(app_version: str, exe_stem: str, description: str = APP_DESCRIPTION) -> str:
