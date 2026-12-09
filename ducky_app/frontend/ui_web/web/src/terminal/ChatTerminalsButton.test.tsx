@@ -12,6 +12,11 @@ import { COMPOSER_BUTTONS } from "../components/ChatComposer";
 import { ChatTerminalsButton } from "./ChatTerminalsButton";
 import { managedChatIdsFor, terminalsForChat } from "./chatTerminals";
 
+vi.mock("../hooks/usePanelApi", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  getApi: () => ({ terminal_read_output: async (id: string) => ({ output: `building ${id}\nTests 4 passed\n` }) }),
+}));
+
 afterEach(cleanup);
 
 function press(element: Element) {
@@ -95,6 +100,20 @@ it("Close all deletes only the listed terminals and shows the empty state", () =
   expect(screen.getByText("No terminals for this chat")).toBeTruthy();
   expect(screen.queryByTestId("chat-terminals-badge")).toBeNull();
   expect(screen.queryByRole("button", { name: "Close all" })).toBeNull();
+});
+
+it("hovering a row shows its full name, who opened it and its last output", async () => {
+  const long = "deploy readiness: rebase and test the thirty plugins";
+  render(<Host onGoto={vi.fn()} initial={[term("one", "lead", { name: long, owner: "Lead chat", running: true, runner: "mcp" })]} />);
+  press(screen.getByRole("button", { name: "This chat's terminals (1)" }));
+  const row = screen.getByRole("button", { name: `Delete ${long}` }).parentElement!;
+  fireEvent.mouseEnter(row);
+  const card = await screen.findByRole("tooltip");
+  expect(card.textContent).toContain(long);
+  expect(card.textContent).toContain("Opened by Lead chat");
+  expect(await screen.findByText(/Tests 4 passed/)).toBeTruthy();
+  fireEvent.mouseLeave(row);
+  expect(screen.queryByRole("tooltip")).toBeNull();
 });
 
 it("hides while integrated terminals are off", () => {

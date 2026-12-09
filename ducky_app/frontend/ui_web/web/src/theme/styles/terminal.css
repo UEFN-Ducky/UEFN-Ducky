@@ -227,6 +227,53 @@
   white-space: nowrap;
 }
 
+/* Hovering a terminal row: a small peek card (full name, owner, last output). */
+.terminal-hover-card {
+  position: fixed;
+  z-index: 10000;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elevated, var(--bg));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  font-size: 12px;
+}
+
+.terminal-hover-card-name {
+  font-weight: 600;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.terminal-hover-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.terminal-hover-card-meta .is-running {
+  color: var(--green);
+}
+
+.terminal-hover-card-output {
+  margin: 2px 0 0;
+  max-height: 140px;
+  overflow: hidden;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  font: 11px/1.35 var(--font-mono, ui-monospace, monospace);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--fg);
+}
+
 .terminal-header-item-owner {
   flex: 0 1 auto;
   max-width: 45%;

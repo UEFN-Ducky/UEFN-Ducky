@@ -1,10 +1,40 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChoiceDropdown } from "../components/ChoiceDropdown";
 import { popOrigin, useDropdownDismiss, useMenuPop } from "../components/DropdownPanel";
 import type { HeaderTerminalAction, HeaderTerminalItem } from "../contexts/AppHeaderActionsContext";
+import { tailText, useTerminalOutput } from "../components/TerminalTail";
 import { Icons } from "../icons/Icons";
 import type { TerminalShell } from "./types";
+
+const HOVER_MS = 250;
+const CARD_WIDTH = 360;
+
+/** Hovering a terminal row: its full name, who opened it and the last lines it printed. */
+function TerminalHoverCard({ term, anchor }: { term: HeaderTerminalItem; anchor: DOMRect }) {
+  const output = tailText(useTerminalOutput(term.sessionId, 2000));
+  const status = runnerLabel(term.runner, term.running);
+  const preRef = useRef<HTMLPreElement>(null);
+  useEffect(() => {
+    if (preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight;
+  }, [output]);
+  // Beside the menu, else over it when there is no room on the right.
+  const right = anchor.right + 8 + CARD_WIDTH <= window.innerWidth - 8;
+  const left = right ? anchor.right + 8 : Math.max(8, anchor.left - CARD_WIDTH - 8);
+  const top = Math.max(8, Math.min(anchor.top, window.innerHeight - 220));
+  return createPortal(
+    <div className="terminal-hover-card" role="tooltip" style={{ left, top, width: CARD_WIDTH }}>
+      <div className="terminal-hover-card-name">{term.name}</div>
+      <div className="terminal-hover-card-meta">
+        {term.owner ? <span>Opened by {term.owner}</span> : <span>Your terminal</span>}
+        <span>{term.shell}</span>
+        {status ? <span className="is-running">{status}</span> : null}
+      </div>
+      <pre ref={preRef} className="terminal-hover-card-output">{output || "No output yet"}</pre>
+    </div>,
+    document.body,
+  );
+}
 
 const MENU_WIDTH = 280;
 const MENU_GAP = 6;
@@ -45,8 +75,13 @@ export function TerminalMenuRows({
   onGoto: (tabId: string) => void;
   onDelete: (tabId: string) => void;
 }) {
+  const [hover, setHover] = useState<{ id: string; rect: DOMRect } | null>(null);
+  const timer = useRef(0);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const hovered = hover ? terminals.find((t) => t.id === hover.id) : undefined;
   return (
     <div className="terminal-header-list">
+      {hovered && hover ? <TerminalHoverCard term={hovered} anchor={hover.rect} /> : null}
       {terminals.length === 0 ? (
         <p className="terminal-header-empty">{empty}</p>
       ) : (
@@ -56,6 +91,15 @@ export function TerminalMenuRows({
             <div
               key={term.id}
               className={`terminal-header-item${term.active ? " is-active" : ""}${term.parked ? " is-parked" : ""}`}
+              onMouseEnter={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                window.clearTimeout(timer.current);
+                timer.current = window.setTimeout(() => setHover({ id: term.id, rect }), HOVER_MS);
+              }}
+              onMouseLeave={() => {
+                window.clearTimeout(timer.current);
+                setHover(null);
+              }}
             >
               <button type="button" className="terminal-header-item-main" onClick={() => onGoto(term.id)}>
                 <span className="terminal-header-item-name">{term.name}</span>

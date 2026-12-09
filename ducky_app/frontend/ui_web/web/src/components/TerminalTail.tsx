@@ -110,15 +110,16 @@ export function FinishedTerminalTail({ output, sessionId = "" }: { output: strin
 
 const POLL_MS = 700;
 
-/** While a terminal command runs, show what it prints (polled), never just a spinner. */
-export function LiveTerminalTail({ sessionId }: { sessionId: string }) {
+/** A terminal session's recent output, polled while the caller is mounted. */
+export function useTerminalOutput(sessionId: string, maxChars = 8000): string {
   const [output, setOutput] = useState("");
   useEffect(() => {
+    if (!sessionId) return;
     let stopped = false;
     let timer = 0;
     const poll = async () => {
       try {
-        const res = await getApi()?.terminal_read_output(sessionId, 8000);
+        const res = await getApi()?.terminal_read_output(sessionId, maxChars);
         if (!stopped && res) setOutput(String(res.output ?? ""));
       } catch {
         // the next poll tries again
@@ -130,7 +131,13 @@ export function LiveTerminalTail({ sessionId }: { sessionId: string }) {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [sessionId]);
+  }, [sessionId, maxChars]);
+  return output;
+}
+
+/** While a terminal command runs, show what it prints (polled), never just a spinner. */
+export function LiveTerminalTail({ sessionId }: { sessionId: string }) {
+  const output = useTerminalOutput(sessionId);
   return (
     <div className="tool-execution-card-terminal-tail">
       <TerminalTail output={output} open live sessionId={sessionId} />
