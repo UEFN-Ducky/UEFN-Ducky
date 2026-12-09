@@ -64,6 +64,17 @@ def test_launch_lines_differ_from_the_pinned_copy_only_in_their_target():
     assert "ExpandConstant('{app}\\{#MyLauncherExeName}')" in ISS
 
 
+def test_a_test_build_never_replaces_an_installed_ducky_silently():
+    """Only the publish flow defines DuckySign (signed). Every other build refuses a silent
+    install over an installed Ducky and asks a person first (Dec 9 2026: an agent ran its own
+    build with /VERYSILENT over the owner's app)."""
+    assert ISS.count("function InitializeSetup") == 1
+    guard = ISS.split("#ifndef DuckySign", 1)[1].split("#endif", 1)[0]
+    assert "function InitializeSetup(): Boolean;" in guard
+    assert "if not IsUpgrade() then" in guard and "if WizardSilent then" in guard
+    assert "Result := False;" in guard and "MB_DEFBUTTON2" in guard
+
+
 def test_verify_accepts_this_script_and_rejects_the_old_targets():
     vip = _vip()
     vip.check_launch_targets(ISS)

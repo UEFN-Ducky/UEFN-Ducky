@@ -134,42 +134,32 @@ def test_self_heal_moves_old_commands_to_the_launcher(install, monkeypatch) -> N
     assert _register(reg, stub) == (f'"{stub}" "%1"',) * 2
 
 
-def test_register_windows_open_with_writes_applications_key(tmp_path: Path, monkeypatch) -> None:
-    import sys
+def test_only_the_installed_copy_registers_and_names_the_install(tmp_path: Path, monkeypatch) -> None:
+    """Open with and uefn-ducky:// are the whole PC's: a copy outside the registered install
+    writes nothing; the install's own copy (its host\\ Python too) names the install's EXE."""
+    from frontend import app_versions, install_info
 
-    if sys.platform != "win32":
-        return
-    import winreg
-
-    # Unique name so we never clobber the real UEFN-Ducky.exe Open-with entry.
-    exe = tmp_path / "UEFN-Ducky-pytest-open.exe"
-    exe.write_bytes(b"MZ")
-    monkeypatch.setattr(
-        "frontend.frozen_process.is_uefn_ducky_executable",
-        lambda _p: True,
-    )
-    register_windows_open_with(exe)
-    app = rf"Software\Classes\Applications\{exe.name}"
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"{app}\shell\open\command") as key:
-            cmd, _ = winreg.QueryValueEx(key, "")
-        assert str(exe) in cmd and "%1" in cmd
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"{app}\SupportedTypes") as key:
-            winreg.QueryValueEx(key, ".*")
-    finally:
-        for sub in (
-            rf"{app}\shell\open\command",
-            rf"{app}\shell\open",
-            rf"{app}\shell",
-            rf"{app}\SupportedTypes",
-            rf"{app}\DefaultIcon",
-            app,
-            rf"Software\Classes\*\OpenWithList\{exe.name}",
-        ):
-            try:
-                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
-            except OSError:
-                pass
+    reg = _FakeWinreg()
+    monkeypatch.setitem(sys.modules, "winreg", reg)
+    monkeypatch.setattr(sys, "platform", "win32")
+    root = tmp_path / "Programs" / "UEFN Ducky"
+    root.mkdir(parents=True)
+    stub = root / "UEFN-Ducky.exe"
+    stub.write_bytes(b"MZ")
+    monkeypatch.setattr(install_info, "installed_location", lambda: str(root))
+    monkeypatch.setattr(app_versions, "apart_from_the_install", lambda: False)
+    for copy in (tmp_path / "sandboxes" / "c1" / "work" / "app-1.2.533" / "UEFN-Ducky.exe",
+                 tmp_path / "repo" / "dist" / "UEFN-Ducky-1.2.544" / "host" / "UEFN-Ducky.exe"):
+        monkeypatch.setattr(sys, "executable", str(copy))
+        register_windows_open_with()
+        register_windows_url_protocol()
+        assert reg.values == {}, copy
+    monkeypatch.setattr(sys, "executable", str(root / "host" / "UEFN-Ducky.exe"))
+    register_windows_open_with()
+    register_windows_url_protocol()
+    want = f'"{stub.resolve()}" "%1"'
+    assert reg.values[(rf"{APP_KEY}\shell\open\command", "")] == want
+    assert reg.values[(rf"{PROTO_KEY}\shell\open\command", "")] == want
 
 
 @pytest.fixture()

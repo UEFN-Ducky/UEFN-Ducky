@@ -5,8 +5,9 @@ The entry is a per-user ``Run`` value pointing at the installed ``UEFN-Ducky.exe
 Nov 7-10 2026 ("This app can't run on your PC" at sign-in), and only a Python start runs
 ``install_health.check_at_start``, which puts a broken launcher back and logs what changed it.
 A hidden start costs nothing visible, so the stub's 1-2 s don't matter there.
-Only the installed app manages it: a test copy (``DUCKY_SANDBOX``), a source checkout or
-any other EXE never writes or removes it, so it can never point at a throwaway copy.
+Only the registered install's own copy manages it (``app_versions.own_install_exe``): a test
+copy, a sandbox, a source checkout or any other EXE never writes or removes it, so it can
+never point at a throwaway copy.
 
 Linux: ``~/.config/autostart/uefn-ducky.desktop`` (XDG autostart), Exec = ``$APPIMAGE`` or the
 installed binary with ``--background``; the same rules keep a source run or test copy out.
@@ -64,22 +65,14 @@ def managed_exe() -> Path | None:
 
         found = linux_app_exe()
         return Path(found) if found else None
-    if sys.platform != "win32" or os.environ.get("DUCKY_SANDBOX"):
+    if sys.platform != "win32":
         return None
     try:
-        from frontend.bundle_root import is_packaged_runtime
+        from frontend.app_versions import own_install_exe
 
-        if not is_packaged_runtime():
-            return None
-        from frontend.app_versions import stable_exe
-        from frontend.frozen_process import is_uefn_ducky_executable
-
-        exe = Path(stable_exe()).resolve()
+        return own_install_exe()
     except Exception:
         return None
-    if not exe.is_file() or not is_uefn_ducky_executable(exe) or "setup" in exe.name.lower():
-        return None
-    return exe
 
 
 def _winreg():

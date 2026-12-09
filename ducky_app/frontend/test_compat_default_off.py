@@ -131,14 +131,15 @@ def test_run_key_and_command_are_pinned(install_dir: Path) -> None:
     assert autostart.command_for(exe) == f'"{exe}" --background'
 
 
-def _packaged(monkeypatch: pytest.MonkeyPatch, stable: Path) -> None:
+def _installed(monkeypatch: pytest.MonkeyPatch, install_dir: Path, running: Path) -> None:
+    """install_dir is the install the registry names, and this process is ``running``."""
     import frontend.app_versions as app_versions
-    import frontend.bundle_root as bundle_root
+    import frontend.install_info as install_info
 
-    monkeypatch.delenv("DUCKY_SANDBOX", raising=False)
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(bundle_root, "is_packaged_runtime", lambda: True)
-    monkeypatch.setattr(app_versions, "stable_exe", lambda *a, **k: stable)
+    monkeypatch.setattr(sys, "executable", str(running))
+    monkeypatch.setattr(app_versions, "apart_from_the_install", lambda: False)
+    monkeypatch.setattr(install_info, "installed_location", lambda: str(install_dir))
 
 
 @pytest.mark.parametrize("mode", ["on", "auto", "off"])
@@ -146,7 +147,7 @@ def test_run_key_starts_the_stub_under_the_same_name(
     monkeypatch: pytest.MonkeyPatch, fake_winreg: _FakeWinreg, install_dir: Path, mode: str
 ) -> None:
     """Every setting value: sign-in starts UEFN-Ducky.exe, which repairs a broken launcher."""
-    _packaged(monkeypatch, install_dir / "UEFN-Ducky.exe")
+    _installed(monkeypatch, install_dir, install_dir / "UEFN-Ducky.exe")
     _mode(monkeypatch, mode)
     assert autostart.apply(True) is True
     assert fake_winreg.values == {
@@ -154,12 +155,12 @@ def test_run_key_starts_the_stub_under_the_same_name(
     }
 
 
-def test_run_key_is_left_alone_when_stable_exe_is_the_launcher(
-    monkeypatch: pytest.MonkeyPatch, fake_winreg: _FakeWinreg, install_dir: Path
+def test_run_key_is_left_alone_by_a_copy_outside_the_install(
+    monkeypatch: pytest.MonkeyPatch, fake_winreg: _FakeWinreg, install_dir: Path, tmp_path: Path
 ) -> None:
-    # Even if something resolved the stable EXE to the launcher, the entry is left alone.
+    # A test or sandbox copy shares the person's HKCU: it never names itself there.
     fake_winreg.values.clear()
-    _packaged(monkeypatch, install_dir / LAUNCHER)
+    _installed(monkeypatch, install_dir, tmp_path / "sandboxes" / "c1" / "work" / "app-1.2.533" / "UEFN-Ducky.exe")
     assert autostart.managed_exe() is None
     assert autostart.apply(True) is False
     assert fake_winreg.values == {}

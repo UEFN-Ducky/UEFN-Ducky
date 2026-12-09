@@ -620,6 +620,25 @@ def _installed_exe() -> Path | None:
     return exe if exe is not None and exe.is_file() else None
 
 
+def own_install_exe() -> Path | None:
+    """The registered install's UEFN-Ducky.exe when this process runs from that install (its
+    folder, ``host`` inside it, or a version it downloaded), else None. Only that copy writes
+    what Windows keeps for every copy on the PC (Start with Windows, Open with,
+    ``uefn-ducky://``). Any other copy never does, with or without ``DUCKY_SANDBOX``: Dec 2026,
+    a test copy started without it pointed the owner's sign-in start at a sandbox folder that
+    was later deleted, and Ducky stopped starting with Windows."""
+    exe = _installed_exe()
+    if exe is None:
+        return None
+    try:
+        exe = exe.resolve()
+        if Path(sys.executable).resolve().is_relative_to(exe.parent) or running_from_versions():
+            return exe
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def stable_exe(name: str | None = None) -> Path:
     """The EXE saved paths should name: the started one, or its sibling ``name``."""
     exe = launcher_exe()

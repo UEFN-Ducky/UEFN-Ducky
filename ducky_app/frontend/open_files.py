@@ -232,15 +232,19 @@ def register_windows_open_with(exe: Path | str | None = None) -> None:
     """HKCU Open-with registration so UEFN Ducky appears for *any* file type.
 
     Mirrors VS Code's ``Applications\\Code.exe`` pattern: shell\\open\\command plus
-    SupportedTypes ``.*`` and ``*\\OpenWithList``. Safe to call on every launch.
+    SupportedTypes ``.*`` and ``*\\OpenWithList``. Safe to call on every launch: only the
+    registered install's own copy writes it (``app_versions.own_install_exe``).
     """
     if sys.platform != "win32":
         return
-    from frontend.app_versions import stable_exe
+    from frontend.app_versions import own_install_exe
     from frontend.frozen_process import is_uefn_ducky_executable
 
+    exe = exe or own_install_exe()
+    if exe is None:
+        return
     try:
-        target = Path(exe or stable_exe()).resolve()
+        target = Path(exe).resolve()
     except (OSError, RuntimeError):
         return
     if not target.is_file() or not is_uefn_ducky_executable(target):
@@ -279,18 +283,21 @@ def register_windows_open_with(exe: Path | str | None = None) -> None:
 def register_windows_url_protocol(exe: Path | str | None = None) -> None:
     """HKCU ``uefn-ducky://`` protocol so the website Store can open/install in the app.
 
-    Safe to call on every launch (mirrors :func:`register_windows_open_with`).
-    Linux: :func:`register_linux_url_handler` instead.
+    Safe to call on every launch, and written only by the registered install's own copy
+    (mirrors :func:`register_windows_open_with`). Linux: :func:`register_linux_url_handler` instead.
     """
     if sys.platform != "win32":
         if sys.platform.startswith("linux"):
             register_linux_url_handler(exe)
         return
-    from frontend.app_versions import stable_exe
+    from frontend.app_versions import own_install_exe
     from frontend.frozen_process import is_uefn_ducky_executable
 
+    exe = exe or own_install_exe()
+    if exe is None:
+        return
     try:
-        target = Path(exe or stable_exe()).resolve()
+        target = Path(exe).resolve()
     except (OSError, RuntimeError):
         return
     if not target.is_file() or not is_uefn_ducky_executable(target):

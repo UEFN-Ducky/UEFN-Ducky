@@ -293,6 +293,29 @@ begin
     or RegKeyExists(HKCU, UninstallRegKey);
 end;
 
+#ifndef DuckySign
+// Only the publish flow signs Setup (make_release_installer.ps1 defines DuckySign then), so
+// this is a local test build. Over an installed Ducky it would replace the person's app, its
+// shortcuts, uefn-ducky:// and the folder every later update installs into, wherever /DIR
+// points. It never does that silently (Dec 9 2026: an agent ran one with /VERYSILENT over the
+// owner's app and every agent lost its tools), and a person running it says yes first.
+function InitializeSetup(): Boolean;
+begin
+  Result := True;
+  if not IsUpgrade() then
+    Exit;
+  if WizardSilent then
+  begin
+    Log('Refused: a test build never replaces an installed {#MyAppName} silently.');
+    Result := False;
+  end
+  else
+    Result := MsgBox('This is an unsigned test build of {#MyAppName} {#MyAppVersion}.' + #13#10#13#10
+      + 'Installing it replaces the {#MyAppName} on this PC. Install it anyway?',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+end;
+#endif
+
 procedure InitializeWizard();
 begin
   if IsUpgrade() then

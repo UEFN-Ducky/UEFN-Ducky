@@ -84,22 +84,56 @@ def test_a_test_copy_never_touches_the_entry(monkeypatch):
     assert touched == []
 
 
-def test_source_checkout_never_touches_the_entry(monkeypatch):
+@pytest.fixture
+def installed(monkeypatch, tmp_path):
+    """Ducky installed in Programs\\UEFN Ducky (the registry names it); ``run_as(path)`` makes
+    this process the EXE at ``path``."""
+    from frontend import app_versions, install_info
+
+    root = tmp_path / "Programs" / "UEFN Ducky"
+    root.mkdir(parents=True)
+    exe = root / "UEFN-Ducky.exe"
+    exe.write_bytes(b"MZ")
     monkeypatch.delenv("DUCKY_SANDBOX", raising=False)
     monkeypatch.setattr(autostart.sys, "platform", "win32")
-    monkeypatch.setattr("frontend.bundle_root.is_packaged_runtime", lambda: False)
+    monkeypatch.setattr(install_info, "installed_location", lambda: str(root))
+    monkeypatch.setattr(app_versions, "apart_from_the_install", lambda: False)
+    monkeypatch.setattr(app_versions, "versions_dir", lambda: tmp_path / "Local" / "UEFN-Ducky" / "versions")
+    return exe.resolve(), lambda path: monkeypatch.setattr(sys, "executable", str(path))
+
+
+def test_only_the_installed_copy_writes_and_it_names_the_install_exe(installed, tmp_path):
+    """From the install's root, its host\\ Python (the 1.2.544 layout) or a version it
+    downloaded: the entry always names the install's UEFN-Ducky.exe."""
+    exe, run_as = installed
+    for here in (exe, exe.parent / "host" / "UEFN-Ducky.exe",
+                 tmp_path / "Local" / "UEFN-Ducky" / "versions" / "app-1.2.600" / "UEFN-Ducky.exe"):
+        run_as(here)
+        assert autostart.managed_exe() == exe, here
+
+
+def test_a_copy_outside_the_install_never_touches_the_entry(installed, monkeypatch, tmp_path):
+    """Dec 2026: a 1.2.533 copy in an agent's sandbox, started without DUCKY_SANDBOX, pointed the
+    owner's sign-in start at itself; its folder was later deleted and Ducky no longer started."""
+    _exe, run_as = installed
+    touched: list[str] = []
+    monkeypatch.setattr(autostart, "_winreg", lambda: touched.append("x"))
+    for here in (tmp_path / "sandboxes" / "15e01f79" / "work" / "app-1.2.533" / "UEFN-Ducky.exe",
+                 tmp_path / "repo" / "dist" / "UEFN-Ducky-1.2.544" / "host" / "UEFN-Ducky.exe",
+                 tmp_path / "Programs" / "UEFN Ducky (2)" / "UEFN-Ducky.exe",
+                 tmp_path / "Downloads" / "UEFN-Ducky-Setup-1.2.544.exe",
+                 tmp_path / "repo" / ".venv" / "Scripts" / "python.exe"):
+        run_as(here)
+        assert autostart.managed_exe() is None, here
+        assert autostart.apply(True) is False and autostart.apply(False) is False
+    assert touched == []
+
+
+def test_nothing_installed_means_nobody_writes_it(installed, monkeypatch):
+    exe, run_as = installed
+    run_as(exe)
+    monkeypatch.setattr("frontend.install_info.installed_location", lambda: "")
     assert autostart.managed_exe() is None
-
-
-def test_setup_or_foreign_exe_is_refused(monkeypatch, tmp_path):
-    monkeypatch.delenv("DUCKY_SANDBOX", raising=False)
-    monkeypatch.setattr(autostart.sys, "platform", "win32")
-    monkeypatch.setattr("frontend.bundle_root.is_packaged_runtime", lambda: True)
-    for name in ("UEFN-Ducky-Setup-1.2.471.exe", "python.exe"):
-        exe = tmp_path / name
-        exe.write_bytes(b"MZ")
-        monkeypatch.setattr("frontend.app_versions.stable_exe", lambda exe=exe: exe)
-        assert autostart.managed_exe() is None
 
 
 def test_background_flag_is_taken_out_of_argv():
