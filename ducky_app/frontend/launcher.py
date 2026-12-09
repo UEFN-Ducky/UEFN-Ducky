@@ -198,11 +198,6 @@ def main() -> None:
             sys.stderr.write(f"{sys.argv[1]}: {backend.name} is not beside this app\n")
             raise SystemExit(1)
         raise SystemExit(subprocess.call([str(backend), sys.argv[1], sys.argv[2]]))
-    if sys.argv[1:] == ["--runtime-smoke", "--mem-report"]:
-        _ensure_repo_on_path()
-        from backend.uefn_plugins.plugin_host.mem_report import run as run_mem_report
-
-        raise SystemExit(run_mem_report())
     if len(sys.argv) == 3 and sys.argv[1] == "--runtime-smoke":
         _ensure_repo_on_path()
         from frontend.runtime_smoke import run as run_runtime_smoke
