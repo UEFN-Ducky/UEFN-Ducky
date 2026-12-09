@@ -137,7 +137,7 @@ def test_an_unknown_call_fails_with_the_closest_live_names(monkeypatch) -> None:
     pool = _pool(monkeypatch, [_Epic()])
     with pytest.raises(RuntimeError) as failed:
         asyncio.run(pool.call_tool("unreal__call_tool", {"toolset_name": "NewSet.Files", "tool_name": "SearchTex"}))
-    assert str(failed.value) == "Epic MCP: Toolset 'NewSet.Files' not found\nHint: Closest live tools: NewSet.Files.SearchText."
+    assert str(failed.value) == "Epic MCP: Toolset 'NewSet.Files' not found\nHint: Closest live tools: NewSet.Files.SearchText, NewSet.Files.Copy."
 
 
 def test_a_new_session_reads_the_catalog_again(monkeypatch) -> None:
