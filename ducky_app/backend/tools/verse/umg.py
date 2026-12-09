@@ -58,7 +58,7 @@ def add_widget_to_tree(
     parent_ref_path: str = "",
     pretty: bool = False,
 ) -> str:
-    """Add a widget under a panel via Epic WidgetBlueprintEditorSubsystem.CreateAndAddWidget. Scaffold only — polish in the designer."""
+    """Add a widget under a panel via Epic's CreateAndAddWidget tool. Scaffold only — polish in the designer."""
     return tool_json(
         send_command(
             "add_widget_to_tree",
@@ -75,7 +75,7 @@ def add_widget_to_tree(
 
 @plugin_mcp_tool("uefn")
 def remove_widget_from_tree(widget_path: str, widget_ref_path: str, pretty: bool = False) -> str:
-    """Remove a widget instance from the tree via Epic WidgetBlueprintEditorSubsystem.RemoveWidget."""
+    """Remove a widget instance from the tree via Epic's RemoveWidget tool."""
     return tool_json(
         send_command(
             "remove_widget_from_tree",
