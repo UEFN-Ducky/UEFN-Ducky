@@ -1,0 +1,12 @@
+[package]
+name = "ducky-forward"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+# Shipped as Ducky-Launcher.exe and Ducky-Backend.exe: both names hand their start to
+# UEFN-Ducky.exe, so the install carries the 55 MB launcher once instead of three times.
+[[bin]]
+name = "Ducky-Forward"
+path = "src/main.rs"

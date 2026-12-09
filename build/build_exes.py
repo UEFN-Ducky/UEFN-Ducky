@@ -357,6 +357,10 @@ def missing_search_model_files(app_dir: Path) -> list[str]:
 
 
 LAUNCHER_EXE = "Ducky-Launcher.exe"
+# native_launcher/crates/forward: a few hundred KB, shipped as Ducky-Launcher.exe and
+# Ducky-Backend.exe so the 55 MB launcher ships once (three copies broke the Store's update
+# pack limit in 1.2.543). Both names hand their start to the root's UEFN-Ducky.exe.
+FORWARD_EXE = "Ducky-Forward.exe"
 # webview2-com-sys links this at load time: the launcher cannot even print --version without it.
 LAUNCHER_DLL = "WebView2Loader.dll"
 
@@ -449,8 +453,8 @@ def build_launcher(
     cache_root = cache_root or launcher_cache_root()
     digest = launcher_source_hash(src, app_version)
     cached = cache_root / digest / LAUNCHER_EXE
-    # An entry without the dll (made before the dll was cached) is a miss.
-    if cached.is_file() and (cached.parent / LAUNCHER_DLL).is_file():
+    # An entry without the dll or the forwarder (made before they were cached) is a miss.
+    if cached.is_file() and all((cached.parent / name).is_file() for name in (LAUNCHER_DLL, FORWARD_EXE)):
         print(f"{LAUNCHER_EXE}: cache hit {digest} ({cached})")
         return cached
     cargo = cargo or shutil.which("cargo")
@@ -475,9 +479,12 @@ def build_launcher(
     dll = find_loader_dll(target_dir)
     if dll is None:
         raise launcher_missing(f"cargo built no {win_arch()} {LAUNCHER_DLL} (webview2-com-sys-*/out/{win_arch()})")
+    forward = target_dir / LAUNCHER_PROFILE / FORWARD_EXE
+    if not forward.is_file():
+        raise launcher_missing(f"cargo built no {FORWARD_EXE}")
     cached.parent.mkdir(parents=True, exist_ok=True)
-    # The dll first: the EXE landing is what makes the entry a hit.
-    for source, dest in ((dll, cached.parent / LAUNCHER_DLL), (built, cached)):
+    # The dll and the forwarder first: the EXE landing is what makes the entry a hit.
+    for source, dest in ((dll, cached.parent / LAUNCHER_DLL), (forward, cached.parent / FORWARD_EXE), (built, cached)):
         tmp = dest.with_name(dest.name + ".tmp")
         shutil.copy2(source, tmp)
         os.replace(tmp, dest)
@@ -487,17 +494,30 @@ def build_launcher(
 
 def place_launcher(launcher: Path | None, app_dir: Path, window: str = "") -> Path:
     """Copy the launcher and its WebView2Loader.dll into ``app_dir``, both or the build stops
-    (an EXE without its dll cannot start). ``window``: the name the window runs under too
-    (``UEFN-Ducky.exe``); ``Ducky-Launcher.exe`` stays for old shortcuts and the Run key,
-    and hands its start to ``window``."""
+    (an EXE without its dll cannot start). ``window``: the name the launcher runs under
+    (``UEFN-Ducky.exe``); then the forwarder beside it takes the two legacy names,
+    ``Ducky-Launcher.exe`` (old shortcuts, the Run key, an older root's hop) and
+    ``Ducky-Backend.exe`` (IDE configs, migrations), each handing its start to ``window``."""
     if launcher is None or not launcher.is_file():
         raise launcher_missing(f"{launcher or LAUNCHER_EXE} missing")
     dll = launcher.parent / LAUNCHER_DLL
     if not dll.is_file():
         raise launcher_missing(f"{dll} missing")
+    forward = launcher.parent / FORWARD_EXE
+    if window and window != LAUNCHER_EXE and not forward.is_file():
+        raise launcher_missing(f"{forward} missing")
     shutil.copy2(dll, app_dir / LAUNCHER_DLL)
-    for name in dict.fromkeys([LAUNCHER_EXE, window or LAUNCHER_EXE]):
-        shutil.copy2(launcher, app_dir / name)
+    if window and window != LAUNCHER_EXE:
+        shutil.copy2(launcher, app_dir / window)
+        for name in (LAUNCHER_EXE, BACKEND_EXE):
+            shutil.copy2(forward, app_dir / name)
+        # host\UEFN-Ducky-Bridge.exe was a second 37 MB copy of the Python app that only handed
+        # IDE configs' `bridge` session on to the backend: the forwarder runs that directly.
+        bridge = app_dir / HOST_DIR / f"{Path(window).stem}-Bridge.exe"
+        if bridge.is_file():
+            shutil.copy2(forward, bridge)
+    else:
+        shutil.copy2(launcher, app_dir / LAUNCHER_EXE)
     dest = app_dir / (window or LAUNCHER_EXE)
     print(f"Placed {dest} + {LAUNCHER_DLL}")
     return dest
@@ -978,10 +998,10 @@ def main() -> int:
     # native_launcher/ or the app version changed. After the bump, so --version matches.
     # Both are fat-LTO builds that every release's version bump misses; they run on their own
     # thread beside pip and PyInstaller (mostly one core) instead of before them.
-    def _rust() -> tuple[Path, Path]:
-        with timed("cargo (launcher + Ducky-Backend)"):
-            return (build_launcher(root / "native_launcher", app_version=app_version),
-                    build_backend(root / "native_launcher", app_version=app_version))
+    # Ducky-Backend.exe is the forwarder (place_launcher): no separate backend build here.
+    def _rust() -> Path:
+        with timed("cargo (launcher + forwarder)"):
+            return build_launcher(root / "native_launcher", app_version=app_version)
 
     rust_pool = ThreadPoolExecutor(max_workers=1)
     rust = rust_pool.submit(_rust)
@@ -1120,11 +1140,10 @@ def main() -> int:
         return 1
 
     with timed("waiting for cargo after PyInstaller"):
-        launcher_exe, backend_exe = rust.result()  # re-raises the build's SystemExit
+        launcher_exe = rust.result()  # re-raises the build's SystemExit
     rust_pool.shutdown()
     try:
         place_launcher(launcher_exe, wrote, f"{exe_stem}.exe")
-        place_backend(backend_exe, wrote)
     except OSError as exc:
         print(f"ERROR: could not copy {LAUNCHER_EXE} / {BACKEND_EXE} into {wrote} ({exc})", file=sys.stderr)
         return 1

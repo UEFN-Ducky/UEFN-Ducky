@@ -1252,6 +1252,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ducky-forward"
+version = "0.1.0"
+
+[[package]]
 name = "ducky-instance"
 version = "0.1.0"
 

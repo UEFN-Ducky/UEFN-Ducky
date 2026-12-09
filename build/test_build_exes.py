@@ -157,6 +157,7 @@ class _FakeCargo:
         if self.rc == 0:
             (target / profile).mkdir(parents=True, exist_ok=True)
             (target / profile / be.LAUNCHER_EXE).write_bytes(b"MZ launcher")
+            (target / profile / be.FORWARD_EXE).write_bytes(b"MZ forward")
             if self.dll:
                 out = target / profile / "build" / "webview2-com-sys-0123abcd" / "out"
                 for arch in ("x64", "x86", "arm64"):
@@ -322,13 +323,20 @@ def test_the_dist_runs_every_process_as_uefn_ducky(tmp_path: Path) -> None:
     exe.parent.mkdir()
     exe.write_bytes(b"MZ rust")
     (exe.parent / be.LAUNCHER_DLL).write_bytes(b"MZ dll")
+    (exe.parent / be.FORWARD_EXE).write_bytes(b"MZ forward")
     app = tmp_path / "UEFN-Ducky-1.2.3"
-    app.mkdir()
+    (app / be.HOST_DIR).mkdir(parents=True)
+    (app / be.HOST_DIR / "UEFN-Ducky.exe").write_bytes(b"MZ python")
+    (app / be.HOST_DIR / "UEFN-Ducky-Bridge.exe").write_bytes(b"MZ python bridge")
     placed = be.place_launcher(exe, app, "UEFN-Ducky.exe")
     assert placed == app / "UEFN-Ducky.exe" and placed.read_bytes() == b"MZ rust"
-    # Old shortcuts and the Run key still find Ducky-Launcher.exe; it hands off to UEFN-Ducky.exe.
-    assert (app / "Ducky-Launcher.exe").read_bytes() == b"MZ rust"
-    assert sorted(p.name for p in app.iterdir()) == ["Ducky-Launcher.exe", "UEFN-Ducky.exe", "WebView2Loader.dll"]
+    # Old shortcuts, the Run key and IDE configs still find Ducky-Launcher.exe,
+    # Ducky-Backend.exe and host\UEFN-Ducky-Bridge.exe: the small forwarder, so the 55 MB
+    # launcher ships once (1.2.543's copies broke the Store's update pack limit).
+    forwarders = [app / "Ducky-Launcher.exe", app / "Ducky-Backend.exe", app / be.HOST_DIR / "UEFN-Ducky-Bridge.exe"]
+    assert [p.read_bytes() for p in forwarders] == [b"MZ forward"] * 3
+    assert (app / be.HOST_DIR / "UEFN-Ducky.exe").read_bytes() == b"MZ python"
+    assert sorted(p.name for p in app.iterdir()) == ["Ducky-Backend.exe", "Ducky-Launcher.exe", "UEFN-Ducky.exe", "WebView2Loader.dll", "host"]
     text = Path(be.__file__).read_text(encoding="utf-8")
     main = text[text.index("def main() -> int:"):]
     assert be.HOST_DIR == "host" and "shutil.copytree(staged, out / HOST_DIR)" in main
@@ -352,7 +360,18 @@ def test_cache_holds_the_x64_dll_next_to_the_exe(tmp_path: Path, monkeypatch) ->
     src = _launcher_src(tmp_path)
     exe = be.build_launcher(src, cache_root=tmp_path / "cache", cargo="cargo", run=_FakeCargo())
     assert (exe.parent / "WebView2Loader.dll").read_bytes() == b"MZ loader x64"
-    assert sorted(p.name for p in exe.parent.iterdir()) == ["Ducky-Launcher.exe", "WebView2Loader.dll"]
+    assert sorted(p.name for p in exe.parent.iterdir()) == ["Ducky-Forward.exe", "Ducky-Launcher.exe", "WebView2Loader.dll"]
+
+
+def test_a_window_name_without_the_forwarder_fails_the_build(tmp_path: Path) -> None:
+    exe = tmp_path / "cached" / be.LAUNCHER_EXE
+    exe.parent.mkdir()
+    exe.write_bytes(b"MZ")
+    (exe.parent / be.LAUNCHER_DLL).write_bytes(b"MZ dll")
+    app = tmp_path / "app"
+    app.mkdir()
+    assert be.FORWARD_EXE in _fails(be.place_launcher, exe, app, "UEFN-Ducky.exe")
+    assert list(app.iterdir()) == []
 
 
 @pytest.mark.parametrize("layout", ["webview2-com-sys-0123abcd", "webview2-com-sys/0123abcd"])
@@ -451,8 +470,11 @@ def test_backend_is_placed_beside_the_app_on_every_platform() -> None:
     win = text[text.index("def main() -> int:"):]
     linux = text[text.index("def main_linux("): text.index("def mac_names(")]
     mac = text[text.index("def main_macos("): text.index("def main() -> int:")]
-    for body in (win, linux, mac):
+    for body in (linux, mac):
         assert "build_backend(" in body and "place_backend(" in body
+    # Windows: Ducky-Backend.exe is the forwarder place_launcher writes, not a 55 MB copy.
+    assert "build_backend(" not in win and "place_backend(" not in win
+    assert 'place_launcher(launcher_exe, wrote, f"{exe_stem}.exe")' in win
     assert 'place_backend(backend, out / "Contents" / "MacOS")' in mac
 
 
