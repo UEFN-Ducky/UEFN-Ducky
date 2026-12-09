@@ -526,6 +526,39 @@ pub async fn sweep_blobs(store: &Store) -> Result<usize> {
         .await
 }
 
+// --------------------------------------------------------------------------- watch index
+
+fn watch_rows(conn: &Connection, project_id: &str) -> rusqlite::Result<Map<String, Value>> {
+    conn.prepare_cached("SELECT path, hash FROM watch_index WHERE project_id=?1")?
+        .query_map([project_id], |r| Ok((r.get::<_, String>(0)?, Value::String(r.get(1)?))))?
+        .collect()
+}
+
+pub async fn watch_get(store: &Store, project_id: String) -> Result<Map<String, Value>> {
+    store.readers.read(move |conn| watch_rows(conn, &project_id)).await
+}
+
+/// Set the watch index to exactly `seen` (path -> hash), touching only rows that changed.
+pub async fn watch_replace(store: &Store, project_id: String, seen: Map<String, Value>) -> Result<()> {
+    store
+        .writer
+        .write("ledger::watch_replace", move |conn| {
+            let current = watch_rows(conn, &project_id)?;
+            for path in current.keys().filter(|path| !seen.contains_key(*path)) {
+                conn.execute("DELETE FROM watch_index WHERE project_id=?1 AND path=?2", params![project_id, path])?;
+            }
+            for (path, digest) in seen.iter().filter(|(path, digest)| current.get(*path) != Some(*digest)) {
+                conn.prepare_cached(
+                    "INSERT INTO watch_index(project_id, path, hash) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(project_id, path) DO UPDATE SET hash=excluded.hash",
+                )?
+                .execute(params![project_id, path, sql(digest)])?;
+            }
+            Ok(())
+        })
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,37 +602,4 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-// --------------------------------------------------------------------------- watch index
-
-fn watch_rows(conn: &Connection, project_id: &str) -> rusqlite::Result<Map<String, Value>> {
-    conn.prepare_cached("SELECT path, hash FROM watch_index WHERE project_id=?1")?
-        .query_map([project_id], |r| Ok((r.get::<_, String>(0)?, Value::String(r.get(1)?))))?
-        .collect()
-}
-
-pub async fn watch_get(store: &Store, project_id: String) -> Result<Map<String, Value>> {
-    store.readers.read(move |conn| watch_rows(conn, &project_id)).await
-}
-
-/// Set the watch index to exactly `seen` (path -> hash), touching only rows that changed.
-pub async fn watch_replace(store: &Store, project_id: String, seen: Map<String, Value>) -> Result<()> {
-    store
-        .writer
-        .write("ledger::watch_replace", move |conn| {
-            let current = watch_rows(conn, &project_id)?;
-            for path in current.keys().filter(|path| !seen.contains_key(*path)) {
-                conn.execute("DELETE FROM watch_index WHERE project_id=?1 AND path=?2", params![project_id, path])?;
-            }
-            for (path, digest) in seen.iter().filter(|(path, digest)| current.get(*path) != Some(*digest)) {
-                conn.prepare_cached(
-                    "INSERT INTO watch_index(project_id, path, hash) VALUES (?1, ?2, ?3) \
-                     ON CONFLICT(project_id, path) DO UPDATE SET hash=excluded.hash",
-                )?
-                .execute(params![project_id, path, sql(digest)])?;
-            }
-            Ok(())
-        })
-        .await
 }
