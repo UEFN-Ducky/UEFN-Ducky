@@ -56,6 +56,9 @@ pub struct Seen<'a> {
     pub orphaned: &'a dyn Fn(&str) -> bool,
     /// A chat the person stopped.
     pub stopped: &'a dyn Fn(&str) -> bool,
+    /// The number of the lead's last reply when it has a "BLOCKED: …" line: only the person
+    /// or a plan change moves it.
+    pub said_blocked: &'a dyn Fn(&str) -> Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -67,6 +70,8 @@ struct Lead {
     done: Option<i64>,
     progress_at: f64,
     next_stall: f64,
+    /// (the BLOCKED reply's number, the plan's moves then): no wake while they stay the same.
+    blocked: Option<(i64, String)>,
 }
 
 #[derive(Default)]
@@ -139,6 +144,20 @@ impl Leads {
             let mut team = members.clone();
             team.insert(lead.clone());
             let team_busy: BTreeSet<&String> = team.iter().filter(|c| seen.busy.contains(*c)).collect();
+            let plan_moves = moves(plan);
+            // Dec 9 2026: a lead that ended on BLOCKED (its tools were gone) was woken every
+            // 2 to 5 minutes for an hour. It waits now until the person writes or a step moves.
+            // Keyed on the reply: once a step moved, that same reply never holds it again.
+            if let Some(reply) = (seen.said_blocked)(&lead) {
+                match &st.blocked {
+                    Some((seen_reply, _)) if *seen_reply == reply => {}
+                    _ => st.blocked = Some((reply, plan_moves.clone())),
+                }
+                if st.blocked.as_ref().is_some_and(|(_, at)| *at == plan_moves) {
+                    st.quiet_since = now;
+                    continue;
+                }
+            }
             let long_job = seen.jobs.contains("*") || team.iter().any(|c| seen.jobs.contains(c));
             if long_job {
                 st.progress_at = now; // a release or a workflow run is not a circle
@@ -149,7 +168,10 @@ impl Leads {
                     st.wakes = 0; // the team works again: drop the backoff
                     st.next_wake = 0.0;
                 }
-                if !long_job && now - st.progress_at >= STALL_S && now >= st.next_stall && !(seen.stopped)(&lead) {
+                // A circle is members working without finishing: the lead's own turn (waiting
+                // on the person's answer, say) is not one.
+                let members_busy = team_busy.iter().any(|c| **c != lead);
+                if members_busy && !long_job && now - st.progress_at >= STALL_S && now >= st.next_stall && !(seen.stopped)(&lead) {
                     let minutes = ((now - st.progress_at) / 60.0) as i64;
                     let total = ["pending", "in_progress", "completed", "cancelled"].iter().map(|k| count(plan, k)).sum();
                     acts.push(Act::Wake(lead.clone(), stall_text(minutes, done, total) + &details(plan, members, seen.busy)));
@@ -158,7 +180,6 @@ impl Leads {
                 }
                 continue;
             }
-            let plan_moves = moves(plan);
             if seen.movable.contains(&lead) {
                 st.quiet_since = now; // Ducky is starting or continuing its members: the lead waits
                 continue;
@@ -206,11 +227,39 @@ mod tests {
     }
 
     fn run(leads: &mut Leads, p: &Value, now: f64, busy: &[&str]) -> Vec<Act> {
+        run_said(leads, p, now, busy, false)
+    }
+
+    fn run_said(leads: &mut Leads, p: &Value, now: f64, busy: &[&str], said_blocked: bool) -> Vec<Act> {
         let busy: BTreeSet<String> = busy.iter().map(|s| s.to_string()).collect();
         let none = BTreeSet::new();
         let members = HashMap::from([("lead".to_string(), BTreeSet::from(["m".to_string()]))]);
-        let seen = Seen { busy: &busy, movable: &none, jobs: &none, members: &members, blocked: &HashMap::new(), orphaned: &|_| false, stopped: &|_| false };
+        let said = move |_: &str| said_blocked.then_some(7);
+        let seen = Seen { busy: &busy, movable: &none, jobs: &none, members: &members, blocked: &HashMap::new(), orphaned: &|_| false, stopped: &|_| false, said_blocked: &said };
         leads.tick(std::slice::from_ref(p), now, &seen, &HashMap::new(), &mut HashMap::new())
+    }
+
+    #[test]
+    fn a_lead_that_said_blocked_waits_until_the_plan_moves() {
+        let (mut leads, p) = (Leads::default(), plan(""));
+        run_said(&mut leads, &p, 0.0, &[], true);
+        for now in [130.0, 400.0, 1000.0, 5000.0] {
+            assert!(run_said(&mut leads, &p, now, &[], true).is_empty(), "no wake at {now}");
+        }
+        // A step moved since it said BLOCKED: the next quiet spell wakes it again.
+        let mut moved = p.clone();
+        moved["nodes"][1]["status"] = json!("in_progress");
+        run_said(&mut leads, &moved, 5100.0, &[], true);
+        assert_eq!(woke(&run_said(&mut leads, &moved, 5300.0, &[], true)).len(), 1);
+    }
+
+    #[test]
+    fn the_lead_alone_in_a_long_turn_is_no_circle() {
+        // Dec 9 2026: the lead waited 30 min on the person's answer and was told "busy without finishing".
+        let (mut leads, p) = (Leads::default(), plan("m"));
+        for now in [0.0, 1200.0, 2400.0, 3600.0] {
+            assert!(woke(&run(&mut leads, &p, now, &["lead"])).is_empty(), "no stall at {now}");
+        }
     }
 
     fn woke(acts: &[Act]) -> Vec<&str> {
@@ -258,7 +307,7 @@ mod tests {
         let (busy, none) = (BTreeSet::new(), BTreeSet::new());
         let jobs = BTreeSet::from(["m".to_string()]);
         let members = HashMap::from([("lead".to_string(), BTreeSet::from(["m".to_string()]))]);
-        let seen = Seen { busy: &busy, movable: &none, jobs: &jobs, members: &members, blocked: &HashMap::new(), orphaned: &|_| false, stopped: &|_| false };
+        let seen = Seen { busy: &busy, movable: &none, jobs: &jobs, members: &members, blocked: &HashMap::new(), orphaned: &|_| false, stopped: &|_| false, said_blocked: &|_| None };
         for now in [0.0, 200.0, 2000.0] {
             assert!(leads.tick(std::slice::from_ref(&p), now, &seen, &HashMap::new(), &mut HashMap::new()).is_empty());
         }

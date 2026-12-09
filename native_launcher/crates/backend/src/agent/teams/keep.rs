@@ -196,7 +196,9 @@ async fn world(api: &Api, chats: Vec<Value>, plans: &[Value]) -> World {
     let mut world = World { chats: chats.into_iter().map(|c| (s(&c["id"]), c)).collect(), running: RUNS.running().into_iter().collect(), ..World::default() };
     world.stopped = world.chats.keys().filter(|c| RUNS.stopped_by_person(c)).cloned().collect();
     let (Ok(who), Ok(rows)) = (api.repos.who().await, api.repos.chats().await) else { return world };
-    for member in world.members(plans) {
+    // the leads' too: a lead that ended on BLOCKED: is not woken again (`lead_wake`)
+    let leads = plans.iter().map(|p| s(&p["chat_id"]));
+    for member in world.members(plans).into_iter().chain(leads) {
         if let Ok(reply) = rows.last_reply(who.clone(), member.clone()).await {
             world.replies.insert(member, reply);
         }
@@ -276,7 +278,8 @@ pub async fn keep(api: &Api) {
         let blocked: HashMap<String, BTreeSet<String>> = plans.iter().map(|p| s(&p["chat_id"])).map(|lead| (lead.clone(), keeper.blocked_owners(&lead))).collect();
         let orphaned = |owner: &str| world.chats.get(owner).is_none_or(archived);
         let stopped = |chat: &str| world.stopped.contains(chat);
-        let seen = Seen { busy: &busy, movable: &movable, jobs: &jobs, members: &members, blocked: &blocked, orphaned: &orphaned, stopped: &stopped };
+        let said_blocked = |lead: &str| world.replies.get(lead).filter(|(text, _)| !crate::agent::turn::keeper::blocked_reason(text).is_empty()).map(|(_, seq)| *seq);
+        let seen = Seen { busy: &busy, movable: &movable, jobs: &jobs, members: &members, blocked: &blocked, orphaned: &orphaned, stopped: &stopped, said_blocked: &said_blocked };
         LEADS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).tick(&plans, now, &seen, &keeper.lead_told, &mut keeper.person_told)
     };
     // The runaway guard: each automatic start spends from its plan's budget.

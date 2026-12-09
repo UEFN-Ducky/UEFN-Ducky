@@ -516,11 +516,22 @@ def tick(
             long_job = "*" in jobs or bool(jobs.intersection(member_ids | {cid}) if member_ids else jobs)
             if long_job:
                 st["progress_at"] = now  # time spent on a release or a workflow is not a circle
+            # A lead that ended on BLOCKED waits until the person writes or a step moves
+            # (lead_wake.rs: Dec 9 2026 one was woken every 2 to 5 minutes for an hour).
+            # Keyed on the reply: once a step moved, that same reply never holds it again.
+            said, reply_no = _last_reply(cid)
+            if _BLOCKED_RE.search(said):
+                if (st.get("blocked") or (None,))[0] != reply_no:
+                    st["blocked"] = (reply_no, _moves(plan))
+                if st["blocked"][1] == _moves(plan):
+                    st["quiet_since"] = now
+                    continue
             if team_busy or long_job:
                 st["quiet_since"] = now
                 if team_busy - {cid}:
                     _unpark(cid, st)  # the team is working again: drop the backoff
-                if not long_job and now - st["progress_at"] >= _STALL_S and now >= st["next_stall"]:
+                # members working without finishing is a circle; the lead's own long turn is not
+                if team_busy - {cid} and not long_job and now - st["progress_at"] >= _STALL_S and now >= st["next_stall"]:
                     minutes = int((now - st["progress_at"]) // 60)
                     try:
                         wake(cid, STALL_TEXT.format(minutes=minutes, done=done, total=_total(plan)) + details)
