@@ -9,7 +9,8 @@ import type { ChartSpec, TreeNode } from "../rich-content/RichChart";
 
 export const SWARM_REVEAL_MS = 120;
 const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
-const STATUSES = new Set(["needs_confirm", "building", "done"]);
+// "started": every seat built and given its sub plan; the work itself runs on ("done": older chats).
+const STATUSES = new Set(["needs_confirm", "building", "started", "done"]);
 
 export interface SwarmProgress {
   done: number;
@@ -207,7 +208,7 @@ export function parseSwarmResult(text: string): SwarmCardData | null {
   if (!STATUSES.has(status)) return null;
   const preview = obj(top.preview);
   const tree = status === "needs_confirm" ? (preview?.tree ?? top.tree) : (top.tree ?? preview?.tree);
-  const allDone = status === "done";
+  const allDone = status === "started" || status === "done";
   const groups: SwarmGroup[] = [];
   const seats: SwarmSeat[] = [];
   arr(tree).forEach((entry, i) => {
@@ -562,7 +563,9 @@ export function SwarmCard({ resultText = "", data: dataProp, onSend: onSendProp 
         : `Swarm preview: ${goal} · ${data.agents} agents · ${groupCount} groups`
       : status === "building"
         ? `Building swarm: ${goal}`
-        : `Swarm built: ${goal}`;
+        : roll.total && roll.done === roll.total
+          ? `Team finished: ${goal}`
+          : `Team started: ${goal}`;
   const builtSeats = allSeats(data).filter((s) => s.created).length;
   const stepTotal = allSeats(data).reduce((n, s) => n + seatStepCount(s), 0);
   const summary =
@@ -570,7 +573,7 @@ export function SwarmCard({ resultText = "", data: dataProp, onSend: onSendProp 
       ? [`${data.agents} agents`, `${stepTotal} steps`, modelText && `models: ${modelText}`].filter(Boolean).join(" · ")
       : status === "building"
         ? `Building ${builtSeats}/${data.agents} agents…`
-        : `Built ${data.agents} agents · ${roll.done}/${roll.total} steps`;
+        : `${data.agents} agents · ${roll.done}/${roll.total} steps done`;
   const spec: ChartSpec = { type: "tree", title: "", root: toTreeNode(tree) };
   const levels = status === "needs_confirm" ? data.levels : [];
   const detail = picked ?? data.detail ?? levels[0]?.detail;

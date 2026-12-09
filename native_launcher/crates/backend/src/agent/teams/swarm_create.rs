@@ -974,7 +974,7 @@ async fn from_plan(args: &Value, who: &Value) -> Out {
         return Ok(json!({"error": error, "status": "error", "goal": goal, "overlaps": overlaps}));
     }
     match build_from_plan(&api, who, &lead, &plan, files.as_deref(), &env, &root).await {
-        Ok(built) => Ok(merged(json!({"status": "done", "goal": goal, "agents": preview["agents"]}), built)),
+        Ok(built) => Ok(merged(json!({"status": "started", "goal": goal, "agents": preview["agents"]}), built)),
         Err(err) => Ok(json!({"status": "error", "goal": goal, "error": err, "tree": preview["tree"]})),
     }
 }
@@ -1304,7 +1304,7 @@ async fn from_goal(args: &Value, who: &Value) -> Out {
     let root = project_root(&api).await;
     let env = super::env(&api).await?;
     match build(&api, who, &lead, &goal, "", list(&preview["tree"]), Some(&preview), None, &env, &root).await {
-        Ok(built) => Ok(merged(json!({"status": "done", "goal": goal, "agents": preview["agents"]}), built)),
+        Ok(built) => Ok(merged(json!({"status": "started", "goal": goal, "agents": preview["agents"]}), built)),
         // Chats made before the failure stay: say which so nobody seats them twice.
         Err(err) => Ok(json!({"status": "error", "goal": goal, "error": err, "tree": preview["tree"]})),
     }

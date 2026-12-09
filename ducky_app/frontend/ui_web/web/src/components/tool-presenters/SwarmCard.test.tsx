@@ -66,7 +66,7 @@ function building(testerCreated: boolean) {
 }
 
 const done = JSON.stringify({
-  status: "done",
+  status: "started",
   goal: "Shop island",
   agents: 3,
   tree: [
@@ -297,7 +297,9 @@ describe("SwarmCard build animation", () => {
     expect(nodeByText("Verse lead · 3/5").getAttribute("data-swarm-step")).toBe("1");
     expect(screen.getByText("Verse: combat · 60%")).toBeTruthy();
     expect(screen.getByText("Lead · 43%")).toBeTruthy();
-    expect(screen.getByText("Built 3 agents · 3/7 steps")).toBeTruthy();
+    // Seats built is not work done: the card says started until every step is ticked.
+    expect(screen.getByText("Team started: Shop island")).toBeTruthy();
+    expect(screen.getByText("3 agents · 3/7 steps done")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Build" })).toBeNull();
   });
 

@@ -496,7 +496,7 @@ def _swarm_from_plan(confirm: bool, api: Any, edits: list[dict[str, Any]] | None
         built = build_swarm(api=api, from_plan=plan, worktree=True, repo_files=files)
     except Exception as exc:  # SwarmBuildError archives what it made; say so on the card
         return {"status": "error", "goal": preview["goal"], "error": str(exc), "tree": preview["tree"]}
-    return {"status": "done", "goal": preview["goal"], "agents": preview["agents"], **built}
+    return {"status": "started", "goal": preview["goal"], "agents": preview["agents"], **built}
 
 
 # ---- the tool -----------------------------------------------------------------------------
@@ -543,7 +543,7 @@ def swarm_create(goal: str, jobs: list[dict[str, Any]] | None, agents: Any = "",
     except Exception as exc:
         # Chats made before the failure stay: say which so nobody seats them twice.
         return {"status": "error", "goal": goal, "error": str(exc), "tree": preview["tree"]}
-    return {"status": "done", "goal": goal, "agents": preview["agents"], **built}
+    return {"status": "started", "goal": goal, "agents": preview["agents"], **built}
 
 
 # ---- the reply an agent reads -------------------------------------------------------------

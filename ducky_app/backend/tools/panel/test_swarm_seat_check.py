@@ -46,5 +46,5 @@ def test_confirm_with_model_edit_seats_that_model(tmp_path):
     store = FakeStore(api.plan)
     done = sw.swarm_create("", None, from_plan=True, confirm=True, api=api, store=store,
                            edits=[{"seat": "Widget", "model": "codex:gpt-5"}])
-    assert done["status"] == "done" and done["failed"] == []
+    assert done["status"] == "started" and done["failed"] == []
     assert api.models["Widget"] == "codex:gpt-5" and api.models["API"] == "m1"

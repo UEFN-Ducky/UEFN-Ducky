@@ -159,7 +159,7 @@ def test_flat_swarm_has_nothing_to_mute():
     api = FakeApi()
     out = _create(["Narrative: story", "Modeling: props", "Texture: props"], agents="auto", max_agents=8,
                   per_group=5, edits=[{"drop": "Texture: props"}], confirm=True, api=api)
-    assert out["status"] == "done"
+    assert out["status"] == "started"
     assert [s["name"] for s in sw.walk_seats(out["tree"])] == ["Narrative lead", "Modeling lead"]
     assert not [c for c in api.calls if c[0] == "set_muted"]
 
@@ -176,7 +176,7 @@ def test_edits_show_in_preview_and_in_built_tree():
 
     api = FakeApi()
     built = _create(GAME8, agents="auto", max_agents=8, per_group=5, edits=edits, confirm=True, api=api)
-    assert built["status"] == "done"
+    assert built["status"] == "started"
     bseats = {s["name"]: s for s in sw.walk_seats(built["tree"])}
     assert set(bseats) == set(seats)
     assert ("plan_add_node", "UI: shop HUD", "", "subplan") in api.calls
@@ -197,7 +197,7 @@ def test_bad_edit_names_the_choices():
 def test_build_order_plan_first_then_seats_then_mute_then_assign():
     api = FakeApi()
     out = _create(GAME8, agents="auto", max_agents=8, per_group=5, confirm=True, api=api)
-    assert out["status"] == "done"
+    assert out["status"] == "started"
     kinds = [c[0] for c in api.calls]
     assert kinds[:4] == ["group_create", "add_leader", "rename_chat", "ensure_plan"]
     assert api.calls[0] == ("group_create", "Shop island", "")
@@ -284,7 +284,7 @@ def test_confirm_builds_the_chosen_level():
     api = FakeApi()
     out = _create(SHOP, agents="auto", max_agents=8, per_group=5, detail=4, confirm=True, api=api,
                   paths=PART_PATHS)
-    assert out["status"] == "done" and out["agents"] == 8
+    assert out["status"] == "started" and out["agents"] == 8
     made = [c[1] for c in api.calls if c[0] == "group_create"]
     assert made == ["Shop island", "Modeling: parts", "Texture: parts", "Verse: parts"]
     assert [c[1] for c in api.calls if c[0] == "plan_add_node" and c[3] == "subplan"][:3] == [
@@ -447,7 +447,7 @@ def test_move_step_reaches_the_built_plan():
     api = FakeApi()
     out = _create(GAME8, agents="auto", max_agents=8, per_group=5, confirm=True, api=api,
                   edits=[{"seat": "Verse lead", "move_step": "Verse: combat step 1", "to_seat": "UI lead"}])
-    assert out["status"] == "done"
+    assert out["status"] == "started"
     adds = [c for c in api.calls if c[0] == "plan_add_node"]
     ui_section = next(i for i, c in enumerate(adds) if c[3] == "subplan" and c[1].startswith("UI"))
     following = []
@@ -498,7 +498,7 @@ def test_from_plan_confirm_builds_through_swarm_build(tmp_path):
 
     api = Api(tmp_path, plan=json.loads(json.dumps(INVENTORY_PLAN)))
     out = sw.swarm_create("", None, from_plan=True, confirm=True, api=api)
-    assert out["status"] == "done" and out["agents"] == 3
+    assert out["status"] == "started" and out["agents"] == 3
     assert sorted(c[1] for c in api.names("assign")) == ["api", "store", "ui"]
     assert not api.names("plan_add_node")  # the plan is used as it is
 
@@ -566,7 +566,7 @@ def test_from_plan_model_move_drop_and_mute_edits_change_the_plan(tmp_path):
     store.calls.clear()
     done = sw.swarm_create("", None, from_plan=True, api=api, store=store, confirm=True,
                            edits=[{"seat": "Widget", "model": "codex:gpt-5"}])
-    assert store.calls == [] and done["status"] == "done"
+    assert store.calls == [] and done["status"] == "started"
 
 
 def test_from_plan_seat_edits_set_profile_and_lane_and_unknown_edits_are_refused():
