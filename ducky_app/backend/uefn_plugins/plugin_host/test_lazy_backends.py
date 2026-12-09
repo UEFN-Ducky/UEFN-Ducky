@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -211,6 +212,61 @@ def test_a_background_plugin_loads_at_once_and_holds_its_host_until_unloaded(pro
     assert any(row["plugin"] == PID for row in keep_alive.holders())
     invalidate_plugin_runtime(PID)
     assert not any(row["plugin"] == PID for row in keep_alive.holders())
+
+
+_WORKERS = """import asyncio, threading
+    stop = threading.Event()
+
+    def wait():
+        stop.wait(10)
+
+    async def sleeper():
+        await asyncio.sleep(10)
+
+    globals().update(stop=stop, wait=wait, sleeper=sleeper)"""
+
+
+def test_a_plugins_own_threads_and_tasks_hold_the_host_until_they_end(probe, monkeypatch) -> None:
+    import asyncio
+    import sys
+    import threading
+
+    from backend.uefn_plugins.plugin_host import keep_alive
+
+    def held() -> list[str]:
+        return [row["reason"] for row in keep_alive.holders() if row["plugin"] == PID]
+
+    root, manifest = _plugin(extra=_WORKERS)
+    loader._load_one(PID, root, manifest)
+    assert held() == []  # it started nothing
+    mod = sys.modules[loader.backend_module_name(PID)]
+    for daemon in (False, True):
+        mod.stop.clear()
+        worker = threading.Thread(target=mod.wait, name="probe-gateway", daemon=daemon)
+        worker.start()
+        assert held() == ["thread probe-gateway"]
+        mod.stop.set()
+        worker.join(5)
+        assert held() == []
+
+    loop = asyncio.new_event_loop()
+    runner = threading.Thread(target=loop.run_forever, daemon=True)  # host code, not the plugin's
+    runner.start()
+    keep_alive.watch_loop(loop)
+    try:
+        task = asyncio.run_coroutine_threadsafe(mod.sleeper(), loop)
+        deadline = time.monotonic() + 5
+        while not held() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert len(held()) == 1 and held()[0].startswith("task ")
+        task.cancel()
+        while held() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert held() == []
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        runner.join(5)
+        loop.close()
 
 
 def test_the_app_loads_a_deferred_plugin_on_its_first_panel_call(probe, monkeypatch) -> None:

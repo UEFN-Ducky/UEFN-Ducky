@@ -201,9 +201,10 @@ def _load_one(pid: str, root: Path, manifest: dict[str, Any], *, register: bool 
             _TOOL_SLOTS.pop(pid, None)  # calls still running release the old semaphore
     # Refresh this plugin's contrib rows (safe to re-run after a failed register).
     _strip_contributions_for(pid)
-    if manifest.get("background") is True:  # its work runs unasked: never park its host
-        from backend.uefn_plugins.plugin_host import keep_alive
+    from backend.uefn_plugins.plugin_host import keep_alive
 
+    keep_alive.note_plugin(pid, backend_module_name(pid), root)  # its threads and tasks hold the host
+    if manifest.get("background") is True:  # its work runs unasked: never park its host
         keep_alive.hold(pid, "background: true in plugin.json")
 
     for tab in contributes.get("settings.tabs") or contributes.get("settings_tabs") or []:
