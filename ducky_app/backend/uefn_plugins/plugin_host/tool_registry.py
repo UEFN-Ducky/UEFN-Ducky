@@ -591,6 +591,8 @@ def lazy_tool_schemas(pid: str, root: Any, manifest: dict[str, Any]) -> dict[str
     """The cached tool schemas of this plugin copy when it may load lazily, else None."""
     import json
 
+    if manifest.get("background") is True:
+        return None  # its register() starts the background work: never deferred
     try:
         data = json.loads(_schema_path(pid, manifest).read_text(encoding="utf-8"))
     except (OSError, ValueError):

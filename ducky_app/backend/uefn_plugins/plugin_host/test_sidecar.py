@@ -238,3 +238,20 @@ def test_status_says_how_long_the_tool_server_is_idle_and_whether_a_call_runs(mo
     assert 690 < status["tools_idle_s"] < 800 and status["busy"] is False
     monkeypatch.setattr(shared_mcp, "_inflight", {(1, "7"): object()})
     assert sidecar._status({})["busy"] is True
+
+
+def test_a_plugins_keep_alive_makes_the_host_busy_until_it_releases(monkeypatch) -> None:
+    from backend.bridge import shared_mcp
+    from backend.uefn_plugins.plugin_host.api import _PluginApi
+
+    monkeypatch.setattr(shared_mcp, "_shared_serving", False)
+    bot = _PluginApi("fakebot")
+    bot.keep_alive("gateway connected")
+    try:
+        status = sidecar._status({})
+        assert status["busy"] is True
+        assert {"plugin": "fakebot", "reason": "gateway connected"} in status["keep_alive"]
+    finally:
+        bot.release()
+    status = sidecar._status({})
+    assert status["busy"] is False and not any(row["plugin"] == "fakebot" for row in status["keep_alive"])

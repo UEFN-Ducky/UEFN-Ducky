@@ -93,6 +93,20 @@ class _PluginApi:
         tool server, so start threads, timers, servers and ports only ``if api.is_app()``."""
         return is_app()
 
+    def keep_alive(self, reason: str) -> None:
+        """Background work runs (a bot connected, a watcher armed): Ducky keeps this plugin's
+        host running even with no calls, until :meth:`release` or the plugin unloads.
+        ``"background": true`` in plugin.json holds it for the plugin's whole life instead."""
+        from backend.uefn_plugins.plugin_host import keep_alive
+
+        keep_alive.hold(self.plugin_id, reason)
+
+    def release(self) -> None:
+        """The background work stopped: an idle host may stop again (the next call starts it)."""
+        from backend.uefn_plugins.plugin_host import keep_alive
+
+        keep_alive.release(self.plugin_id)
+
     def log(self, message: str) -> None:
         """One line in Settings → Logs under this plugin (personal data is scrubbed out)."""
         _log.info("[%s] %s", self.plugin_id, message)

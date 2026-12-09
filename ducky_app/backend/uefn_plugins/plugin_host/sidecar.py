@@ -114,12 +114,16 @@ def _status(_req: dict[str, Any]) -> dict[str, Any]:
 
     server = sys.modules.get("backend.bridge.shared_mcp")
     serving = server is not None and server._shared_serving
+    from backend.uefn_plugins.plugin_host.keep_alive import holders
+
     runner = sys.modules.get("backend.automations.runner")
+    held = holders()
     return {
         "ui_ready": plugins_ui_ready(),
         "ready": plugins_ready(),
         "tools_idle_s": time.monotonic() - server._last_traffic if serving else 1e9,
-        "busy": bool(serving and server._inflight) or bool(runner is not None and runner.has_active_runs()),
+        "busy": bool(held) or bool(serving and server._inflight) or bool(runner is not None and runner.has_active_runs()),
+        "keep_alive": held,
     }
 
 

@@ -438,6 +438,7 @@ pub(crate) mod tests {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(host_read).lines();
                 let mut stop = stop;
+                let mut busy = false; // a plugin's keep_alive, set by the op `keep`
                 host_write.write_all(b"{\"t\":\"event\",\"event\":{\"type\":\"hello\"}}\n").await.ok();
                 loop {
                     tokio::select! {
@@ -450,7 +451,11 @@ pub(crate) mod tests {
                                 Some("hang") => continue,
                                 Some("list_tools") => json!({"id": row["id"], "ok": true, "result": [{"name": format!("tool_{run}"), "plugin": "p"}]}),
                                 Some("boom") => json!({"id": row["id"], "ok": false, "error": "it broke"}),
-                                Some("status") => json!({"id": row["id"], "ok": true, "result": {"ready": true, "tools_idle_s": 1e9, "busy": false}}),
+                                Some("status") => json!({"id": row["id"], "ok": true, "result": {"ready": true, "tools_idle_s": 1e9, "busy": busy}}),
+                                Some("keep") => {
+                                    busy = true;
+                                    json!({"id": row["id"], "ok": true, "result": {}})
+                                }
                                 // "hi", a tool call when the model is "tools", then done
                                 Some("gateway_stream") => {
                                     let mut events = vec![json!({"kind": "text_delta", "text": "hi"})];
@@ -573,6 +578,14 @@ pub(crate) mod tests {
         assert!(!host.stop_if_idle(Instant::now() + IDLE_STOP * 2).await);
         assert!(host.running());
         turn.abort();
+    }
+
+    #[tokio::test]
+    async fn sidecar_idle_keeps_a_host_whose_plugin_holds_it() {
+        let (host, _, _) = sidecar();
+        host.call("keep", json!({}), Duration::from_secs(5)).await.unwrap(); // a bot connected
+        assert!(!host.stop_if_idle(Instant::now() + IDLE_STOP * 2).await);
+        assert!(host.running());
     }
 
     #[tokio::test]

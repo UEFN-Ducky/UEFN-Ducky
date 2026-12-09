@@ -198,6 +198,21 @@ def test_the_start_leaves_the_plugin_module_unimported_until_its_first_call(prob
     assert module in sys.modules
 
 
+def test_a_background_plugin_loads_at_once_and_holds_its_host_until_unloaded(probe, monkeypatch) -> None:
+    from backend.uefn_plugins.plugin_host import keep_alive
+
+    root, manifest = _plugin()
+    loader._load_one(PID, root, manifest)  # a schema cache exists
+    manifest = {**manifest, "background": True}
+    (root / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _reset(monkeypatch, "tool_server")
+    loader._load_one(PID, root, manifest)
+    assert _registers(root) == 2 and not tool_registry.lazy_pending(PID)  # not deferred
+    assert any(row["plugin"] == PID for row in keep_alive.holders())
+    invalidate_plugin_runtime(PID)
+    assert not any(row["plugin"] == PID for row in keep_alive.holders())
+
+
 def test_the_app_loads_a_deferred_plugin_on_its_first_panel_call(probe, monkeypatch) -> None:
     from backend.uefn_plugins.plugin_host import panel_rpc
 

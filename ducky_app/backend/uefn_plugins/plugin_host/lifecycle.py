@@ -43,6 +43,9 @@ def invalidate_plugin_runtime(plugin_id: str, *, unload_timeout: float = 5.0) ->
     except ValueError:
         return
     mod_name = backend_module_name(pid)
+    from backend.uefn_plugins.plugin_host import keep_alive
+
+    keep_alive.release(pid)
     try:  # a shared-spaces provider stops providing when its plugin unloads
         from backend.uefn_plugins import spaces
 
