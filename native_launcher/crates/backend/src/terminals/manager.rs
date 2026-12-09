@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::watch;
 
 use super::session::{hex_id, now, Session};
-use super::{approval, commit_guard, path_env, run_durations, shells};
+use super::{approval, commit_guard, install_guard, path_env, run_durations, shells};
 use crate::api::Api;
 use crate::panel_misc::ws::Bridge;
 
@@ -724,6 +724,14 @@ impl Manager {
         let runs_here = wait && !background;
         let known = self.get(session_id);
         let cwd = known.as_ref().map(|session| session.cwd.clone()).unwrap_or_default();
+        // Every agent and workflow; not Ducky's own start of a coding agent, whose arguments it wrote.
+        if source != "coding_agent" {
+            let folders = tokio::task::spawn_blocking(install_guard::folders).await.unwrap_or_default();
+            let installed = install_guard::refusal(command, Path::new(&cwd), &folders);
+            if !installed.is_empty() {
+                return json!({"ok": false, "fail": "installed_app", "error": installed});
+            }
+        }
         // A chat's agent only: a command the person typed into a workflow may clone anywhere.
         let scratch = if conv_id.is_empty() { String::new() } else { commit_guard::scratch_refusal(command, Path::new(&cwd), &crate::files::paths::sandboxes_root()) };
         if !scratch.is_empty() {

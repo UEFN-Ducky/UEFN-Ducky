@@ -8,7 +8,7 @@
 pub mod file_drop;
 #[path = "app_info_fonts.rs"]
 pub mod fonts;
-mod install;
+pub(crate) mod install;
 pub(super) mod notes;
 #[path = "app_info_panel.rs"]
 pub mod panel;

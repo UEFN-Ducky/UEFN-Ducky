@@ -7,6 +7,7 @@
 pub mod approval;
 pub mod commit_guard;
 pub mod focus_guard;
+pub mod install_guard;
 pub mod manager;
 pub mod output;
 pub mod path_env;

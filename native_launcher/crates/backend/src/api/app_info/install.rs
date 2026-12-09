@@ -42,6 +42,14 @@ pub fn info(versions: &Path) -> Value {
     info
 }
 
+/// Setup's install folder, whichever copy asks (`terminals::install_guard`); None when
+/// nothing is installed.
+#[cfg(windows)]
+pub fn location() -> Option<std::path::PathBuf> {
+    let ([location, ..], _) = uninstall_entry()?;
+    location.map(|found| found.trim().to_string()).filter(|found| !found.is_empty()).map(std::path::PathBuf::from)
+}
+
 /// The uninstall entry's values and whose it is: the person's first, then the PC's, each
 /// in the 64-bit view and then the 32-bit one (a legacy or repackaged Setup).
 /// ponytail: text values up to 2,047 characters; a longer or non-text one reads as absent.
