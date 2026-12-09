@@ -1,6 +1,7 @@
 // Ducky's icon and version info for a Windows EXE, shared by the launcher's and the
 // backend's build scripts (`include!`d). Every Ducky process carries the same company,
-// description and icon, so Explorer and Task Manager name each one "UEFN Ducky".
+// product name and icon (one app), and its own FileDescription, the row name Task Manager
+// shows ("UEFN Ducky", "UEFN Ducky Backend").
 
 /// `DUCKY_APP_VERSION` when the release build sets it, else `__version__` from
 /// `ducky_app/frontend/__init__.py`.
@@ -26,7 +27,7 @@ fn ducky_app_version(init: &std::path::Path) -> String {
 
 /// The resource script: Ducky's icon (the one PyInstaller puts in UEFN-Ducky.exe) and a
 /// version block whose FileDescription Windows shows as the app's name.
-fn resource_script(icon: &std::path::Path, version: &str, exe: &str) -> String {
+fn resource_script(icon: &std::path::Path, version: &str, exe: &str, description: &str) -> String {
     let mut parts: Vec<u32> = version.split('.').map(|p| p.trim().parse().unwrap_or(0)).collect();
     parts.resize(4, 0);
     let nums = parts.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
@@ -44,7 +45,7 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "UEFN Ducky"
-      VALUE "FileDescription", "UEFN Ducky"
+      VALUE "FileDescription", "{description}"
       VALUE "FileVersion", "{version}"
       VALUE "InternalName", "{exe}"
       VALUE "LegalCopyright", "(c) UEFN Ducky. All rights reserved."
@@ -66,7 +67,7 @@ END
 /// Without them the window showed a blank icon named "Ducky-Launcher", and the backend
 /// a blank-publisher "Ducky-Backend" row of its own. windres (MinGW; `WINDRES` overrides)
 /// compiles the script; a release build (`DUCKY_APP_VERSION` set) fails without it.
-fn embed_resources(icon: std::path::PathBuf, version: &str, exe: &str) {
+fn embed_resources(icon: std::path::PathBuf, version: &str, exe: &str, description: &str) {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -79,7 +80,7 @@ fn embed_resources(icon: std::path::PathBuf, version: &str, exe: &str) {
     // for any machine, so arm64 links that instead.
     let arm64 = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64");
     let (format, obj) = if arm64 { ("res", out.join("ducky.res")) } else { ("coff", out.join("ducky_res.o")) };
-    std::fs::write(&rc, resource_script(&icon, version, exe)).expect("write ducky.rc");
+    std::fs::write(&rc, resource_script(&icon, version, exe, description)).expect("write ducky.rc");
     let windres = std::env::var("WINDRES").unwrap_or_else(|_| "windres".to_string());
     let built = std::process::Command::new(&windres)
         .args(["-O", format, "-i"])

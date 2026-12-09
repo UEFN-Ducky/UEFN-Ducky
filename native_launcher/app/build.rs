@@ -9,5 +9,5 @@ fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let version = ducky_app_version(&root.join("ducky_app/frontend/__init__.py"));
     println!("cargo:rustc-env=DUCKY_APP_VERSION={version}");
-    embed_resources(root.join("build/app_icon.ico"), &version, "Ducky-Launcher");
+    embed_resources(root.join("build/app_icon.ico"), &version, "Ducky-Launcher", "UEFN Ducky");
 }

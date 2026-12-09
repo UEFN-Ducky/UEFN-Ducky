@@ -20,6 +20,16 @@ def _app(tmp_path: Path, tools: list[str], top: list[str]) -> Path:
     return tmp_path
 
 
+def test_frozen_exes_name_their_role_in_task_manager() -> None:
+    host = be._version_info_text("1.2.3", "UEFN-Ducky")
+    relay = be._version_info_text("1.2.3", "Ducky-MCP", be.BRIDGE_DESCRIPTION)
+    assert "StringStruct('FileDescription', 'UEFN Ducky Plugin Host')" in host
+    assert "StringStruct('FileDescription', 'UEFN Ducky Tool Relay')" in relay
+    for text in (host, relay):
+        assert "StringStruct('ProductName', 'UEFN Ducky')" in text
+        assert "StringStruct('CompanyName', 'UEFN Ducky')" in text
+
+
 def test_panel_npm_build_gets_a_bigger_node_heap(tmp_path: Path, monkeypatch) -> None:
     web = tmp_path / "ducky_app" / "frontend" / "ui_web" / "web"
     web.mkdir(parents=True)

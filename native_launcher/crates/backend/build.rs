@@ -25,5 +25,5 @@ fn main() {
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("migrations.rs"), out).unwrap();
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../..");
     let version = ducky_app_version(&root.join("ducky_app/frontend/__init__.py"));
-    embed_resources(root.join("build/app_icon.ico"), &version, "Ducky-Backend");
+    embed_resources(root.join("build/app_icon.ico"), &version, "Ducky-Backend", "UEFN Ducky Backend");
 }
