@@ -69,6 +69,8 @@ pub trait Team {
     fn alert(&mut self, who: &str, status: &str, target: &str, detail: &str);
     /// Memory names matching this work (`suggest_entries`, then the `team-workflow/` ones).
     fn memory_names(&mut self, plan: &Value, text: &str) -> Vec<String>;
+    /// `_has_job`: a background run of its own (terminal or sandbox program) still runs.
+    fn has_job(&mut self, member: &str) -> bool;
 }
 
 /// One member's dispatch state (`_members[member]`).
@@ -598,7 +600,10 @@ impl Keeper {
                     self.lead_told.insert(lead.clone(), plan_moves.clone());
                     continue;
                 }
-                if WAITING_RE.is_match(&said) && now - idle_since < WAITING_S {
+                // A WAITING hold needs a live run (a dead one never wakes it) and no rewrite since
+                // (the lead's answer would sit unread for the whole hold).
+                let rewritten = node_texts(&work).iter().any(|(id, t)| st.sent.get(id).is_some_and(|old| old != t));
+                if WAITING_RE.is_match(&said) && now - idle_since < WAITING_S && !rewritten && team.has_job(&member) {
                     // It waits on a background run whose end wakes it: no try is spent.
                     movable.insert(lead.clone());
                     continue;
@@ -707,6 +712,7 @@ impl Team for Scripted<'_> {
         self.log.push(serde_json::json!(["alert", who, status, target, detail]));
     }
     fn memory_names(&mut self, _: &Value, _: &str) -> Vec<String> { Vec::new() }
+    fn has_job(&mut self, member: &str) -> bool { self.listed("jobs", member) }
 }
 
 /// The parity probe: `ticks` = [{plans, busy, now, world}], run on a fresh keeper.
@@ -732,6 +738,7 @@ mod tests {
     struct World {
         log: Vec<String>,
         reply: (String, i64),
+        job: bool,
     }
 
     impl Team for World {
@@ -749,6 +756,7 @@ mod tests {
         fn notice(&mut self, member: &str, lead: &str, _: &str) { self.log.push(format!("notice {member} {lead}")); }
         fn alert(&mut self, who: &str, _: &str, _: &str, _: &str) { self.log.push(format!("alert {who}")); }
         fn memory_names(&mut self, _: &Value, _: &str) -> Vec<String> { Vec::new() }
+        fn has_job(&mut self, _: &str) -> bool { self.job }
     }
 
     fn plan() -> Value {
@@ -808,9 +816,34 @@ mod tests {
         let (mut keeper, mut world, busy) = (Keeper::default(), World::default(), BTreeSet::new());
         keeper.dispatch_members(&[plan()], &busy, 0.0, &mut world);
         world.reply = ("h1 runs\nWAITING: cargo test -p backend".into(), 1);
+        world.job = true;
         assert!(keeper.dispatch_members(&[plan()], &busy, 100.0, &mut world).0.is_empty());
         assert_eq!(keeper.dispatch_members(&[plan()], &busy, 1900.0, &mut world).0, ["builder"]);
         assert!(task_text_has_keep_going());
+    }
+
+    #[test]
+    fn waiting_on_a_dead_run_is_continued() {
+        // Its run died with its turn: nothing will wake it, so it goes on like any idle member.
+        let (mut keeper, mut world, busy) = (Keeper::default(), World::default(), BTreeSet::new());
+        keeper.dispatch_members(&[plan()], &busy, 0.0, &mut world);
+        world.reply = ("WAITING: cargo test".into(), 1);
+        assert_eq!(keeper.dispatch_members(&[plan()], &busy, 100.0, &mut world).0, ["builder"]);
+    }
+
+    #[test]
+    fn waiting_member_gets_its_rewritten_task() {
+        // The lead rewrote its points while it waited on a live run: the answer goes out now.
+        let (mut keeper, mut world, busy) = (Keeper::default(), World::default(), BTreeSet::new());
+        keeper.dispatch_members(&[plan()], &busy, 0.0, &mut world);
+        world.reply = ("WAITING: npm test".into(), 1);
+        world.job = true;
+        assert!(keeper.dispatch_members(&[plan()], &busy, 100.0, &mut world).0.is_empty());
+        let mut fixed = plan();
+        fixed["nodes"][0]["children"][0]["body_markdown"] = json!("Stop waiting: commit and push now.");
+        fixed["nodes"][0]["children"][0]["nudged_at"] = json!(150.0);
+        assert_eq!(keeper.dispatch_members(&[fixed], &busy, 150.0, &mut world).0, ["builder"]);
+        assert!(world.log.last().unwrap().contains(REWRITTEN_TEXT.lines().next().unwrap()), "{:?}", world.log);
     }
 
     fn task_text_has_keep_going() -> bool {

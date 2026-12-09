@@ -10,7 +10,10 @@ vi.mock("../hooks/perfMonitor", () => ({
   installPerfMonitor: () => {}, noteFrameDelivery: () => {}, notePendingDepth: () => {},
 }));
 const openPlan = vi.hoisted(() => vi.fn());
-vi.mock("../navigation/openPlanTab", () => ({ requestOpenPlanTab: openPlan }));
+vi.mock("../navigation/openPlanTab", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../navigation/openPlanTab")>()),
+  requestOpenPlanTab: openPlan,
+}));
 const api = vi.hoisted(() => ({ get_plan: vi.fn(), list_all_conversations: vi.fn(async () => [{ id: "coord", title: "Swarm Speed Developer" }]) }));
 vi.mock("../hooks/usePanelApi", () => ({ getApi: () => api, isRemote: () => false }));
 // Always mounted (closed); it needs the ducky catalog provider this test does not set up.

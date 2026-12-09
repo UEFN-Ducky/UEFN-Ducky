@@ -47,6 +47,11 @@ fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Running programs in launch order.
 static PROGRAMS: LazyLock<Mutex<Vec<Arc<Program>>>> = LazyLock::new(Mutex::default);
 
+/// Chats with a program still running (the team keeper's WAITING hold).
+pub fn live_chats() -> std::collections::BTreeSet<String> {
+    locked(&PROGRAMS).iter().filter(|p| p.alive()).map(|p| p.conv_id.clone()).collect()
+}
+
 impl Program {
     pub fn alive(&self) -> bool {
         matches!(locked(&self.child).try_wait(), Ok(None))

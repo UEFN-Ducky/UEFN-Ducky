@@ -123,6 +123,8 @@ pub struct World {
     pub replies: HashMap<String, (String, i64)>,
     /// Chats the person stopped.
     pub stopped: BTreeSet<String>,
+    /// Chats with a live background run (terminal command or sandbox program).
+    pub jobs: BTreeSet<String>,
     pub log: Vec<Value>,
 }
 
@@ -183,6 +185,9 @@ impl Team for World {
     }
     fn memory_names(&mut self, _: &Value, _: &str) -> Vec<String> {
         Vec::new()
+    }
+    fn has_job(&mut self, member: &str) -> bool {
+        self.jobs.contains(member)
     }
 }
 
@@ -261,6 +266,7 @@ pub async fn keep(api: &Api) {
         return;
     }
     let mut world = world(api, chats, &plans).await;
+    world.jobs = jobs.iter().cloned().chain(crate::sandbox::programs::live_chats()).collect();
     let busy = world.running.clone();
     let members: HashMap<String, BTreeSet<String>> = plans.iter().map(|p| (s(&p["chat_id"]), world.members(std::slice::from_ref(p)))).collect();
     let acts = {

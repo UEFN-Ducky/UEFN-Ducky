@@ -143,6 +143,11 @@ def _tell_person(cid: str, minutes: int) -> None:
         pass
 
 
+def _has_job(member: str) -> bool:
+    """A background run of its own still runs: a WAITING: reply waits only on a live one."""
+    return member in _long_job_chats()
+
+
 def _long_job_chats() -> set[str]:
     """Chats with a background terminal command still running, and "*" while any workflow run
     runs. Oct 24 2026: the keeper called a 25-minute Store release a circle."""
@@ -1057,7 +1062,12 @@ def _dispatch_members(plans: list[dict[str, Any]], busy: set[str], now: float,
                 st["told_done"] = done
                 _lead_told[lead] = moves
                 continue
-            if _WAITING_RE.search(_last_reply(member)[0]) and now - st["idle_since"] < _WAITING_S:
+            # A WAITING hold needs a live run (a dead one never wakes it) and no rewrite since
+            # (the lead's answer would sit unread for the whole hold).
+            sent = st.get("sent") or {}
+            rewritten = any(i in sent and sent[i] != t for i, t in _node_texts(work).items())
+            if (_WAITING_RE.search(_last_reply(member)[0]) and now - st["idle_since"] < _WAITING_S
+                    and not rewritten and _has_job(member)):
                 movable.add(lead)  # it waits on a background run whose end wakes it: no try is spent
                 continue
             if st["tries"] < _MEMBER_TRIES:
