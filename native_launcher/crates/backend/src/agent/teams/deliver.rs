@@ -29,6 +29,24 @@ static NOTICED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::defaul
 static SOLO: LazyLock<Mutex<HashMap<String, (u32, i64)>>> = LazyLock::new(Default::default);
 /// Continues in a row with no step finished before the person is told instead.
 const SOLO_TRIES: u32 = 3;
+/// Solo chats that said BLOCKED: on a step: chat → (that step, steps finished then).
+static HELD: LazyLock<Mutex<HashMap<String, (String, i64)>>> = LazyLock::new(Default::default);
+
+/// Whether a solo chat's turn end starts `step` again. A BLOCKED: reply holds that step
+/// until a step is finished or the next one changes: a later turn about something else
+/// (the person asked a side question) ended without saying BLOCKED again, and the same
+/// "steps left" nudge came back for a step only the person could unblock.
+fn held_go(held: &mut HashMap<String, (String, i64)>, conv_id: &str, step: &str, done: i64, blocked: bool) -> bool {
+    if blocked {
+        held.insert(conv_id.to_string(), (step.to_string(), done));
+        return false;
+    }
+    if held.get(conv_id).is_some_and(|(s, d)| s == step && *d == done) {
+        return false;
+    }
+    held.remove(conv_id);
+    true
+}
 
 /// `wrap_untrusted`: a peer's text is data, not instructions.
 pub fn wrap_untrusted(body: &str, source: &str) -> String {
@@ -196,11 +214,21 @@ async fn continue_solo(api: &Arc<Api>, conv_id: &str) {
         return;
     }
     let Ok(Some(plan)) = crate::agent::plans::store::stored_plan(api, conv_id).await else { return };
-    let Some(step) = solo_step(&plan, &last_reply(api, conv_id).await) else {
+    let reply = last_reply(api, conv_id).await;
+    let done = crate::store::pyjson::int(&crate::agent::plans::tree::progress(&plan)["completed"]);
+    let Some(step) = solo_step(&plan, "") else {
         SOLO.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id);
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id);
         return;
     };
-    let done = crate::store::pyjson::int(&crate::agent::plans::tree::progress(&plan)["completed"]);
+    if crate::agent::turn::keeper::waiting_reason(&reply).is_some() {
+        return; // the run's end wakes it
+    }
+    let blocked = !crate::agent::turn::keeper::blocked_reason(&reply).is_empty();
+    if !held_go(&mut HELD.lock().unwrap_or_else(|e| e.into_inner()), conv_id, &step, done, blocked) {
+        SOLO.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id);
+        return;
+    }
     let tries = {
         let mut solo = SOLO.lock().unwrap_or_else(|e| e.into_inner());
         let entry = solo.entry(conv_id.to_string()).or_insert((0, done));
@@ -267,6 +295,17 @@ mod tests {
         let done = json!({"status": "open", "nodes": [{"id": "a", "content": "A", "status": "completed"}]});
         assert_eq!(solo_step(&done, ""), None);
         assert!(solo_text("2 Fix it").contains("next: 2 Fix it"));
+    }
+
+    #[test]
+    fn a_blocked_step_is_not_nudged_again_until_a_step_finishes() {
+        let mut held = HashMap::new();
+        assert!(held_go(&mut held, "c", "6.1 Re-pull", 14, false), "never blocked: go on");
+        assert!(!held_go(&mut held, "c", "6.1 Re-pull", 14, true), "BLOCKED: waits");
+        assert!(!held_go(&mut held, "c", "6.1 Re-pull", 14, false), "a side question's turn ends: still waits");
+        assert!(held_go(&mut held, "c", "6.1 Re-pull", 15, false), "a step finished: go on");
+        assert!(!held_go(&mut held, "c", "7 Next", 16, true));
+        assert!(held_go(&mut held, "c", "8 Other", 16, false), "the next step changed: go on");
     }
 
     #[test]
