@@ -207,6 +207,31 @@ def test_the_person_launches_uefn_on_the_island(rust, epic, island):
     assert _opened(rust) == [launch_uefn_cmd(exe, path, extra)]
 
 
+def test_an_agents_launch_card_is_the_one_the_panel_answers(rust, epic, island):
+    """The Allow card went to a question list the panel never answers: the launch waited forever."""
+    import threading
+    import time
+
+    _opened(rust)
+    out: dict[str, Any] = {}
+    asking = threading.Thread(target=lambda: out.update(
+        reply=_call(rust, "ducky_launch_uefn", {"project": str(island), "reason": "test"}, chat="agent-chat")))
+    asking.start()
+    question = None
+    for _ in range(100):
+        question = rust.request("/__rs/ui_rpc/pending_question", {"conv_id": "agent-chat"})[1].get("result")
+        if question:
+            break
+        time.sleep(0.05)
+    assert question, "no card in the agent's chat"
+    answer = {"ok": True, "answers": {"editor_process": {"selected": ["yes"]}}}
+    status, said = rust.request("/__rs/ui_rpc/respond", {"request_id": question["request_id"], "payload": answer})
+    assert status == 200 and said == {"ok": True, "result": True}
+    asking.join(10)
+    assert _said(out["reply"])["ok"] is True
+    assert len(_opened(rust)) == 1
+
+
 def test_an_unknown_island_is_refused_before_anything_starts(rust):
     reply = _call(rust, "ducky_launch_uefn", {"project": "nope-zz"})
     assert reply["isError"] and "Unknown project 'nope-zz'. Known projects:" in first_text(reply)

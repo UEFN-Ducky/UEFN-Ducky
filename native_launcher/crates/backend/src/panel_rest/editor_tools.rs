@@ -26,7 +26,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
-use crate::agent::turn::questions;
 use crate::api::project_paths::{has_uefnproject, normalize, project_root_path, project_slug, Known, FOLDER, UEFN};
 use crate::api::Api;
 use crate::bridge::listener::listener;
@@ -34,6 +33,8 @@ use crate::bridge::{deploy, gateway, island_host, save_first, status};
 use crate::mcp::nested::EPIC_MCP_DEFAULT_URL;
 use crate::store::pyjson::{pystr, repr, truthy};
 use crate::tools::core::{arg_bool, arg_str, error, text, tool_json};
+use crate::tools::panel::ask;
+use crate::tools::panel::permission::{allows_everything, Kv};
 use crate::tools::{Called, Run};
 use crate::verse_editor::island_watch;
 
@@ -737,9 +738,14 @@ fn verb(op: &str) -> &str {
     }
 }
 
-/// `_ask_person`: the person's yes on a card in the agent's chat.
+/// `_ask_person`: the person's yes on a card in the agent's chat; a chat that allows
+/// everything already said yes. The card goes through the windows' question broker, the
+/// one the panel answers (a card kept anywhere else is never answered).
 async fn ask_person(api: &Api, chat: &str, verb: &str, reason: &str) -> bool {
-    let Ok(store) = api.repos.store().await else { return false };
+    let (kv, conv) = (Kv::open().await, chat.to_string());
+    if tokio::task::spawn_blocking(move || allows_everything(&kv, &conv)).await.unwrap_or(false) {
+        return true;
+    }
     let why = if reason.is_empty() { " (no reason given)".to_string() } else { format!(": {reason}") };
     let mut title: Vec<char> = verb.chars().collect();
     if let Some(first) = title.first_mut() {
@@ -751,14 +757,8 @@ async fn ask_person(api: &Api, chat: &str, verb: &str, reason: &str) -> bool {
         "options": [{"id": "yes", "label": format!("Yes, {verb} UEFN")}, {"id": "no", "label": "No, leave UEFN as it is"}],
         "allow_multiple": false, "allow_free_text": false, "required": true,
     });
-    let params = Fields::from_iter([
-        ("questions".to_string(), json!([question])),
-        ("title".to_string(), json!(format!("{} UEFN?", title.into_iter().collect::<String>()))),
-        ("conv_id".to_string(), json!(chat)),
-    ]);
-    let Ok((_, event, mut answer)) = questions::ask(store, api.repos.data_dir(), params).await else { return false };
-    api.publish(vec![event]);
-    let said = answer.wait_for(Option::is_some).await.ok().and_then(|said| said.clone()).unwrap_or_default();
+    let title = format!("{} UEFN?", title.into_iter().collect::<String>());
+    let said = ask::ask(api, ask::normalize(&json!([question])).unwrap_or_default(), &title, chat).await;
     !truthy(&said["error"]) && !truthy(&said["skipped_all"]) && said["answers"]["editor_process"]["selected"].as_array().is_some_and(|p| p.iter().any(|id| id == "yes"))
 }
 

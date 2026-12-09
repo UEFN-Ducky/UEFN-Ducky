@@ -1,8 +1,8 @@
 //! The `sandbox_*` agent tools (`backend/tools/core/sandbox_tools.py`): the refusals and the
 //! Allow card first, in the calling agent's chat, then the work through [`super::call`].
 //!
-//! The card ([`ask_to_run`]) is the question store's (`agent/turn/questions.rs`), shown in
-//! the chat as `ducky_ask_user` shows one; no card when the chat allows sandbox commands or
+//! The card ([`ask_to_run`]) goes through the windows' question broker as `ducky_ask_user`
+//! does (the broker the panel answers); no card when the chat allows sandbox commands or
 //! everything ([`skips_card`]). A workflow's grants never count here: Python's sandbox card
 //! ignores them (only `ducky_terminal_run` honours them).
 
@@ -10,14 +10,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use super::policy::refusal;
-use crate::agent::turn::questions;
 use crate::api::Api;
 use crate::store::pyjson::{pystr, truthy};
 use crate::terminals::tools::early_return_hint;
 use crate::tools::core::{arg_bool, arg_str, text, tool_json};
+use crate::tools::panel::ask::{ask as ask_user, normalize};
 use crate::tools::panel::permission::{allow_sandbox, allows_sandbox, Kv};
 use crate::tools::Run;
 
@@ -85,17 +85,11 @@ pub fn card_answer(out: &Value) -> String {
 
 /// A question card in `conv`'s chat, waited on: the answer as `ducky_ask_user` gives it.
 async fn ask(api: &Arc<Api>, conv: &str, questions: Value, title: &str) -> Value {
-    let store = match api.repos.store().await {
-        Ok(store) => store,
-        Err(failed) => return json!({"ok": false, "error": failed.0}),
+    let cleaned = match normalize(&questions) {
+        Ok(cleaned) => cleaned,
+        Err(failed) => return json!({"ok": false, "error": failed}),
     };
-    let params = Map::from_iter([("questions".to_string(), questions), ("title".to_string(), json!(title)), ("conv_id".to_string(), json!(conv))]);
-    let (_rid, event, mut answer) = match questions::ask(store, api.repos.data_dir(), params).await {
-        Ok(asked) => asked,
-        Err(failed) => return json!({"ok": false, "error": failed.0}),
-    };
-    api.publish(vec![event]);
-    questions::wait(&mut answer, CARD_WAIT).await.unwrap_or_else(|| json!({"ok": false, "error": NO_CARD}))
+    tokio::time::timeout(CARD_WAIT, ask_user(api, cleaned, title, conv)).await.unwrap_or_else(|_| json!({"ok": false, "error": NO_CARD}))
 }
 
 /// No card for this call: its chat allows sandbox commands (or everything). Only the chat

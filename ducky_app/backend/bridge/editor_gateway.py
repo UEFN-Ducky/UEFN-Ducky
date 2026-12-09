@@ -496,8 +496,13 @@ def call(
 
 
 def _ask_person(chat_id: str, verb: str, reason: str) -> bool:
-    """The person's yes on the agent's ask-user card. A no, a skip or a timeout is False."""
+    """The person's yes on the agent's ask-user card. A no, a skip or a timeout is False.
+    A chat that allows everything already said yes."""
     from backend.tools.panel.panel_ui import ducky_ask_user
+    from backend.tools.panel.permission_prompt import allows_everything
+
+    if allows_everything(chat_id):
+        return True
 
     why = f": {reason}" if reason else " (no reason given)"
     question = {

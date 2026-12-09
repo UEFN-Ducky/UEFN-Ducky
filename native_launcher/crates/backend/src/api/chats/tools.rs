@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use super::for_teams::archived_profiles;
 use super::moves::subtree;
@@ -19,7 +19,6 @@ use super::{
     delete_conversation, delete_folder, for_teams, is_archive, list_conversations, list_folders, move_conversation, pystr, rename_conversation, sidebar, text, truthy, Api,
     Fields, Sidebar, ARCHIVE,
 };
-use crate::agent::turn::questions;
 use crate::bridge::island_host;
 use crate::store::pyjson::repr;
 use crate::tools::core::{arg_bool, arg_str, error, text as shown, tool_json};
@@ -202,13 +201,10 @@ async fn move_chat(args: &Value, _who: &Value) -> Out {
 /// explicit Yes. It waits as long as the person takes; a stop or a card that can't be
 /// asked is a No.
 pub(crate) async fn confirm(api: &Api, conv_id: &str, prompt: &str, title: &str) -> bool {
-    let Ok(store) = api.repos.store().await else { return false };
     let question = json!({"id": "ok", "prompt": prompt, "options": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}], "required": true});
-    let params: Map<String, Value> = fields([("questions", json!([question])), ("title", json!(title)), ("conv_id", json!(conv_id))]);
-    let Ok((_, event, mut answer)) = questions::ask(store, api.repos.data_dir(), params).await else { return false };
-    api.publish(vec![event]);
-    let said = answer.wait_for(Option::is_some).await.ok().and_then(|said| said.clone()).unwrap_or_default();
-    said_yes(&said)
+    let Ok(cleaned) = crate::tools::panel::ask::normalize(&json!([question])) else { return false };
+    // The windows' broker: the one the panel answers.
+    said_yes(&crate::tools::panel::ask::ask(api, cleaned, title, conv_id).await)
 }
 
 fn said_yes(said: &Value) -> bool {
