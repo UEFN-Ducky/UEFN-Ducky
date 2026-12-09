@@ -28,6 +28,35 @@ const AGENT_STALE_CLOSE_S: f64 = 600.0;
 /// A background command from a finished chat with no output for an hour closes.
 const ORPHAN_BACKGROUND_CLOSE_S: f64 = 3600.0;
 const REAP_EVERY: Duration = Duration::from_secs(5);
+/// A background job younger than this isn't "done": its process may not have spawned yet.
+const BG_START_GRACE_S: f64 = 5.0;
+
+/// An agent's background commands in one terminal (Python's `_bg_jobs`). When the last one
+/// ends its chat is told once, which wakes it: the tool's `when_done` promises exactly that.
+/// Dec 9 2026: the Rust port lost this, and every agent that ended its turn on a background
+/// run (as told) slept until the person typed.
+struct BgJob {
+    chat: String,
+    commands: Vec<String>,
+    at: f64,
+}
+
+/// The notice that wakes the chat: what ran, how it ended, the last 20 lines it printed.
+fn background_done_text(job: &BgJob, session_id: &str, at: f64, ended: &str, tail: &str) -> String {
+    let cmds: Vec<String> = job.commands.iter().map(|c| format!("`{}`", c.chars().take(200).collect::<String>())).collect();
+    let mut body = format!(
+        "[Background] {} {ended} in terminal {session_id} after {} s. Read the output, then go on with the work it was for.",
+        cmds.join("; "),
+        (at - job.at).max(0.0) as i64
+    );
+    let lines: Vec<&str> = tail.trim().lines().collect();
+    let last = &lines[lines.len().saturating_sub(20)..];
+    if !last.is_empty() {
+        body.push_str("\nLast output:\n");
+        body.push_str(&last.join("\n"));
+    }
+    body
+}
 /// Coalesce rapid `terminal_busy` flips within this window (matching Python's `_BUSY_PUSH_GAP_S`).
 const BUSY_PUSH_GAP: Duration = Duration::from_millis(500);
 
@@ -113,6 +142,8 @@ pub struct Manager {
     visible: Mutex<HashMap<String, HashSet<String>>>,
     /// Coalesced `terminal_busy` push state per session.
     busy_push: Mutex<HashMap<String, BusyPush>>,
+    /// Agents' background commands by session id, until their chat is told they ended.
+    bg_jobs: Mutex<HashMap<String, BgJob>>,
 }
 
 /// `_is_shown`: until a window reports what it shows, every terminal is shown.
@@ -635,7 +666,11 @@ impl Manager {
         let run = if pending.runner_waits {
             json!({"ok": true, "status": "approved"})
         } else if pending.background {
-            session.run_command(&pending.command, true, pending.timeout_s).await
+            let ran = session.run_command(&pending.command, true, pending.timeout_s).await;
+            if ran["ok"] == true && !pending.conv_id.is_empty() {
+                self.track_background(&pending.session_id, &pending.conv_id, &pending.command, now());
+            }
+            ran
         } else {
             let (command, timeout) = (pending.command.clone(), pending.timeout_s);
             tokio::spawn(async move { session.run_command(&command, false, timeout).await });
@@ -807,12 +842,55 @@ impl Manager {
 
     pub async fn close_idle(&self, api: &Api, at: f64) -> Vec<String> {
         let has_agents = locked(&self.sessions).iter().any(|e| !e.chat.is_empty() || e.run_owned);
-        if !has_agents {
+        if !has_agents && locked(&self.bg_jobs).is_empty() {
             return Vec::new();
         }
         let running: HashSet<String> = crate::agent::turn::state::RUNS.running().into_iter().collect();
         let procs = table().await;
-        self.close_idle_with(api, at, &running, &procs)
+        // Before any close, so a finished run's output is still there to quote.
+        let mut tell = self.ended_background(at, &procs);
+        let closed = self.close_idle_with(api, at, &running, &procs);
+        tell.extend(closed.iter().filter_map(|sid| self.take_job(sid, at, "was closed after an hour with no output", "")));
+        if !tell.is_empty() {
+            if let Ok(mail) = crate::agent::teams::broker::shared(api).await {
+                for (sid, chat, body) in tell {
+                    let _ = mail.notice(&format!("terminal:{sid}"), &chat, &body, at).await;
+                }
+            }
+        }
+        closed
+    }
+
+    fn track_background(&self, session_id: &str, chat: &str, command: &str, at: f64) {
+        let mut jobs = locked(&self.bg_jobs);
+        let job = jobs.entry(session_id.to_string()).or_insert_with(|| BgJob { chat: chat.to_string(), commands: Vec::new(), at });
+        job.commands.push(command.to_string());
+        job.at = at;
+    }
+
+    /// Background jobs whose commands all ended (or whose terminal is gone): (session, chat, notice).
+    fn ended_background(&self, at: f64, procs: &crate::proc::Table) -> Vec<(String, String, String)> {
+        let ids: Vec<String> = locked(&self.bg_jobs).keys().cloned().collect();
+        ids.into_iter()
+            .filter_map(|sid| match self.get(&sid) {
+                None => self.take_job(&sid, at, "ended (its terminal was closed)", ""),
+                Some(session) if session.background_alive(procs) == Some(false) => self.take_job(&sid, at, "finished", &session.tail(4000)),
+                Some(_) => None,
+            })
+            .collect()
+    }
+
+    /// Take a job out once past its start grace: (session, chat, notice).
+    fn take_job(&self, session_id: &str, at: f64, ended: &str, tail: &str) -> Option<(String, String, String)> {
+        let job = {
+            let mut jobs = locked(&self.bg_jobs);
+            if jobs.get(session_id).is_none_or(|job| at - job.at < BG_START_GRACE_S) {
+                return None;
+            }
+            jobs.remove(session_id)?
+        };
+        let body = background_done_text(&job, session_id, at, ended, tail);
+        Some((session_id.to_string(), job.chat, body))
     }
 
     pub(crate) fn close_idle_with(&self, api: &Api, at: f64, running: &HashSet<String>, procs: &crate::proc::Table) -> Vec<String> {
@@ -916,6 +994,19 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::closes_for_team;
+
+    #[test]
+    fn a_finished_background_job_tells_its_chat_once_after_the_grace() {
+        let mgr = super::Manager::default();
+        mgr.track_background("t1", "chat-a", "cargo test", 100.0);
+        assert!(mgr.take_job("t1", 103.0, "finished", "x").is_none(), "still in its start grace");
+        let tail = (1..=30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let (sid, chat, body) = mgr.take_job("t1", 160.0, "finished", &tail).unwrap();
+        assert_eq!((sid.as_str(), chat.as_str()), ("t1", "chat-a"));
+        assert!(body.starts_with("[Background] `cargo test` finished in terminal t1 after 60 s."), "{body}");
+        assert!(body.contains("line 11") && body.contains("line 30") && !body.contains("line 10"), "{body}");
+        assert!(mgr.take_job("t1", 200.0, "finished", "").is_none(), "told once");
+    }
 
     #[test]
     fn a_team_close_keeps_allow_cards_live_background_jobs_and_printing_commands() {
