@@ -209,6 +209,12 @@ impl Access {
             self.writer.ignore.require(self.root())?;
             return Ok(self.root().to_path_buf());
         }
+        // A project's own folder (any project, open or not) is readable; the writer's
+        // resolve refuses it because nothing may be written AS a project root.
+        if let Some(root) = project_root_named(p, [self.root()].into_iter().chain(self.writer.other_roots.iter().map(PathBuf::as_path))) {
+            self.writer.ignore.require(&root)?;
+            return Ok(root);
+        }
         let (_, full, _) = self.writer.resolve(p)?;
         self.writer.ignore.require(&full)?;
         Ok(full)
@@ -238,9 +244,31 @@ impl Access {
     }
 }
 
+/// `raw` when it is a full path naming one of `roots` itself.
+fn project_root_named<'a>(raw: &str, roots: impl IntoIterator<Item = &'a Path>) -> Option<PathBuf> {
+    if !Path::new(raw).is_absolute() {
+        return None;
+    }
+    let full = real_path(Path::new(raw));
+    roots.into_iter().filter(|r| !r.as_os_str().is_empty()).find(|r| crate::files::paths::rel_from_root(&full, r).as_deref() == Some(".")).map(Path::to_path_buf)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn any_project_root_is_readable_by_its_full_path() {
+        let dir = std::env::temp_dir().join(format!("ducky-roots-{}", std::process::id()));
+        let (open, other) = (dir.join("Open"), dir.join("Open").join("Nested"));
+        std::fs::create_dir_all(&other).unwrap();
+        let roots = [open.as_path(), other.as_path()];
+        assert_eq!(super::project_root_named(&other.to_string_lossy(), roots), Some(other.clone()));
+        assert_eq!(super::project_root_named(&format!("{}/", open.to_string_lossy()), roots), Some(open.clone()));
+        assert_eq!(super::project_root_named(&other.join("a.rs").to_string_lossy(), roots), None);
+        assert_eq!(super::project_root_named("Nested", roots), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn pretty_json_has_no_space_after_a_colon() {
