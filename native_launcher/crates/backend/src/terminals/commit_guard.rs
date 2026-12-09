@@ -121,6 +121,71 @@ fn git_call(words: &[String], cwd: &Path) -> (String, Vec<String>, PathBuf) {
     }
 }
 
+/// A Git Bash path (`/c/Users/...`) as Windows reads it; other paths unchanged.
+fn native(path: &str) -> PathBuf {
+    let b = path.as_bytes();
+    if cfg!(windows) && b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/' {
+        return PathBuf::from(format!("{}:/{}", (b[1] as char).to_ascii_uppercase(), &path[3..]));
+    }
+    PathBuf::from(path)
+}
+
+/// The folder a `git worktree add` or `git clone` in `args` creates, relative to `cwd`.
+fn new_checkout(sub: &str, args: &[String], cwd: &Path) -> Option<PathBuf> {
+    let valued = ["-b", "-B", "--reason", "--branch", "-o", "--origin", "--depth", "-c", "--config", "--reference", "--separate-git-dir", "-u", "--upload-pack", "-j", "--jobs", "--filter"];
+    let positional = |from: &[String]| {
+        let (mut out, mut skip) = (Vec::new(), false);
+        for arg in from {
+            if skip {
+                skip = false;
+            } else if valued.contains(&arg.as_str()) {
+                skip = true;
+            } else if !arg.starts_with('-') {
+                out.push(arg.clone());
+            }
+        }
+        out
+    };
+    let target = match sub {
+        "worktree" if args.first().is_some_and(|a| a == "add") => positional(&args[1..]).into_iter().next()?,
+        "clone" => {
+            let rest = positional(args);
+            match rest.get(1) {
+                Some(dir) => dir.clone(),
+                None => rest.first()?.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next()?.trim_end_matches(".git").to_string(),
+            }
+        }
+        _ => return None,
+    };
+    Some(cwd.join(native(&target)))
+}
+
+/// Why `command` would make a checkout outside Ducky's sandboxes ('' when it doesn't): agents
+/// left worktrees and clones beside the person's repos. `cd` in the same command is followed.
+pub fn scratch_refusal(command: &str, cwd: &Path, sandboxes: &Path) -> String {
+    let mut here = cwd.to_path_buf();
+    for segment in SPLIT.split(command) {
+        let w = words(segment.trim());
+        if w.first().is_some_and(|c| c == "cd" || c == "Set-Location" || c == "pushd") {
+            if let Some(dir) = w.get(1) {
+                here = here.join(native(dir));
+            }
+            continue;
+        }
+        let (sub, args, at) = git_call(&w, &here);
+        let Some(target) = new_checkout(&sub, &args, &at) else { continue };
+        let (target_key, base) = (key(&target), key(sandboxes));
+        if !target_key.strip_prefix(&base).is_some_and(|rest| rest.starts_with(['/', '\\'])) {
+            return format!(
+                "Refused: `git {sub}` here makes a checkout at {} outside this chat's sandbox, and scratch never goes in the person's folders. Use sandbox_worktree (a worktree of one of their repos) or sandbox_clone instead: both land under {}.",
+                target.display(),
+                sandboxes.display()
+            );
+        }
+    }
+    String::new()
+}
+
 /// `git -C <cwd> <args>`'s output; '' when git fails, is missing or takes over 10 s.
 async fn git(cwd: &Path, args: &[&str]) -> String {
     let mut command = tokio::process::Command::new("git");
@@ -338,6 +403,29 @@ mod tests {
             .into();
         assert_eq!(packages(&files), ["backend/a", "backend/tools", "frontend/ui_web", "frontend/x", "tests"]);
         assert!(warn_on("git commit -m 'Add x'", "c1", &files).contains("spans 5 packages"));
+    }
+
+    #[test]
+    fn checkouts_outside_the_sandbox_are_refused() {
+        let sb = std::env::temp_dir().join("ducky-sb");
+        let repo = std::env::temp_dir().join("GitHub").join("Repo");
+        for bad in [
+            "git worktree add ../ducky-test",
+            "git worktree add -b x ../ducky-rel origin/main",
+            "cd .. && git clone https://github.com/a/b.git",
+            "git -C .. clone https://github.com/a/b.git copy",
+        ] {
+            assert!(scratch_refusal(bad, &repo, &sb).starts_with("Refused: `git "), "{bad}");
+        }
+        let inside = sb.join("chat-1").join("work").join("wt");
+        assert_eq!(scratch_refusal(&format!("git worktree add \"{}\" HEAD", inside.display()), &repo, &sb), "");
+        assert!(!scratch_refusal(&format!("git worktree add \"{}2/x\"", sb.display()), &repo, &sb).is_empty());
+        for fine in ["git worktree list", "git worktree remove ../x", "git status && git log", "git clone"] {
+            assert_eq!(scratch_refusal(fine, &repo, &sb), "", "{fine}");
+        }
+        if cfg!(windows) {
+            assert_eq!(native("/c/Users/x"), PathBuf::from("C:/Users/x"));
+        }
     }
 
     #[test]

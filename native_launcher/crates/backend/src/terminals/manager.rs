@@ -684,6 +684,11 @@ impl Manager {
         let runs_here = wait && !background;
         let known = self.get(session_id);
         let cwd = known.as_ref().map(|session| session.cwd.clone()).unwrap_or_default();
+        // A chat's agent only: a command the person typed into a workflow may clone anywhere.
+        let scratch = if conv_id.is_empty() { String::new() } else { commit_guard::scratch_refusal(command, Path::new(&cwd), &crate::files::paths::sandboxes_root()) };
+        if !scratch.is_empty() {
+            return json!({"ok": false, "fail": "outside_sandbox", "error": scratch});
+        }
         if known.is_some() {
             let refused = commit_guard::check(command, Path::new(&cwd), conv_id, |_| (String::new(), String::new()), |_| false).await;
             if !refused.is_empty() {
