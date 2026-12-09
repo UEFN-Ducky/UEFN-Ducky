@@ -162,6 +162,11 @@ impl Upstream {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id_key(id));
     }
 
+    /// A call on this link still waits for its answer.
+    pub fn busy(&self) -> bool {
+        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     /// The tool server closed this link.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)

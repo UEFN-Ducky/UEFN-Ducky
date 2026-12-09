@@ -303,9 +303,61 @@ pub async fn after(api: &Api, name: &str, arguments: &Value, identity: &Value, r
     crate::api::usage::track(api, "tool.call", &props).await;
 }
 
+/// `server._with_steer`'s words before the person's mid-turn messages.
+const STEER_NOTE: &str = "[The person just sent this while you were working. It adds to your task; it replaces \
+     or cancels earlier work only where it says so. Do what it asks, then finish everything \
+     else they asked for earlier in this turn. Keep the turn going unless it asks you to stop.]\n";
+
+/// The person's messages sent into this chat's running turn, added to this tool's result
+/// (`server.ProtectedFastMCP` does it for Python's tools; the Rust ones never did, so a
+/// queued message waited for the turn's end). Each shows as their bubble once attached.
+pub fn with_steer(api: &Api, identity: &Value, mut result: Value) -> Value {
+    use crate::panel_chats::steer::STEER;
+    let conv_id = field(identity, "conv_id");
+    if conv_id.is_empty() {
+        return result;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let shown = {
+        let mut inbox = STEER.lock().unwrap_or_else(|e| e.into_inner());
+        let lease = inbox.take(&conv_id, now, crate::api::uuid4());
+        let texts: Vec<&str> = lease["texts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if texts.is_empty() {
+            return result;
+        }
+        let note = json!({"type": "text", "text": format!("{STEER_NOTE}{}", texts.join("\n\n"))});
+        match result["content"].as_array_mut() {
+            Some(content) => content.push(note),
+            None => result["content"] = json!([note]),
+        }
+        inbox.ack(&conv_id, lease["lease_id"].as_str().unwrap_or_default())
+    };
+    api.publish(shown);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queued_message_rides_on_the_next_rust_tool_result() {
+        use crate::panel_chats::steer::STEER;
+        let dir = std::env::temp_dir().join(format!("ducky-steer-{}", crate::api::uuid4()));
+        let api = Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let conv = format!("steer-{}", crate::api::uuid4());
+        let identity = json!({"conv_id": conv});
+        let plain = json!({"content": [{"type": "text", "text": "ok"}]});
+        assert_eq!(with_steer(&api, &identity, plain.clone()), plain, "nothing queued");
+        STEER.lock().unwrap().post(&conv, "s1", "use blue", true, 0.0);
+        let out = with_steer(&api, &identity, plain.clone());
+        let content = out["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert!(content[1]["text"].as_str().unwrap().ends_with("use blue"));
+        assert!(STEER.lock().unwrap().was_delivered(&conv, "s1"));
+        assert_eq!(with_steer(&api, &identity, plain.clone()), plain, "attached once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ask_and_plan_allow_only_reads_and_bookkeeping() {

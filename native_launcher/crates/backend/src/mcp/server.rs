@@ -43,6 +43,11 @@ const IDENTITY_HEADER: &str = "x-ducky-identity";
 const TOKEN_HEADER: &str = "x-ducky-mcp-token";
 /// Where the app says its `/mcp` is: `{"url", "token", "pid"}` in the data folder.
 pub const PUBLISHED: &str = "rust_mcp.json";
+/// An HTTP session ends only on `DELETE /mcp`, which an agent that is killed or crashes never
+/// sends: its link to the tool server stayed open for the app's whole run (Dec 8 2026: 175
+/// after three hours, and the PC ran out of ports, `ERR_ADDRESS_IN_USE`). A link this idle
+/// says `bye` when the next agent starts; its session joins again on its next call.
+const LINK_IDLE: Duration = Duration::from_secs(600);
 
 /// The token `/mcp` asks for, once [`publish`]ed.
 static TOKEN: Mutex<String> = Mutex::new(String::new());
@@ -116,6 +121,8 @@ pub struct Session {
     notify: Option<mpsc::UnboundedSender<Value>>,
     identity: Value,
     api: Option<Arc<Api>>,
+    /// When a request last started or finished.
+    used: Mutex<Instant>,
 }
 
 impl Session {
@@ -129,7 +136,7 @@ impl Session {
             Err(_) if api.is_some() => None,
             Err(e) => return Err(e),
         };
-        let session = Arc::new(Session { upstream: Mutex::new(None), data_dir, notify, identity, api });
+        let session = Arc::new(Session { upstream: Mutex::new(None), data_dir, notify, identity, api, used: Mutex::new(Instant::now()) });
         if let Some(upstream) = upstream {
             session.adopt(upstream);
         }
@@ -172,6 +179,23 @@ impl Session {
         });
     }
 
+    fn touch(&self) {
+        *lock(&self.used) = Instant::now();
+    }
+
+    /// This session's link, taken from it when nothing used it for [`LINK_IDLE`] and no call
+    /// waits on it.
+    fn idle_link(&self, now: Instant) -> Option<Arc<Upstream>> {
+        if now.duration_since(*lock(&self.used)) < LINK_IDLE {
+            return None;
+        }
+        let mut slot = lock(&self.upstream);
+        if slot.as_ref().is_some_and(|u| u.busy()) {
+            return None;
+        }
+        slot.take()
+    }
+
     /// The tool server's token; empty with none.
     fn token(&self) -> String {
         self.current().map(|u| u.token.clone()).unwrap_or_default()
@@ -179,7 +203,8 @@ impl Session {
 
     /// Tell the tool server this agent is done.
     pub async fn bye(&self) {
-        if let Some(upstream) = self.current() {
+        let link = lock(&self.upstream).take();
+        if let Some(upstream) = link {
             upstream.bye().await;
         }
     }
@@ -314,7 +339,7 @@ impl Session {
             None => (refusal(&limits::timed_out_message(&inner, limit.unwrap_or_default())), true),
         };
         gates::after(api, name, arguments, &self.identity, &result, started, timed_out).await;
-        Some(result)
+        Some(gates::with_steer(api, &self.identity, result))
     }
 
     /// A tool a plugin host lists, on that host's sidecar, behind the same gates; None = no
@@ -330,7 +355,18 @@ impl Session {
         let started = Instant::now();
         let result = super::dispatch::plugin_call(name.to_string(), arguments.clone()).await;
         gates::after(api, name, arguments, &self.identity, &result, started, false).await;
-        Some(result)
+        Some(gates::with_steer(api, &self.identity, result))
+    }
+}
+
+/// A session nobody holds any more (a Ducky-model turn's tools, a stdio agent's direct
+/// one) says `bye`: its link's reader keeps the socket open until the tool server closes it.
+impl Drop for Session {
+    fn drop(&mut self) {
+        let link = lock(&self.upstream).take();
+        if let (Some(link), Ok(rt)) = (link, tokio::runtime::Handle::try_current()) {
+            rt.spawn(async move { link.bye().await });
+        }
     }
 }
 
@@ -556,7 +592,15 @@ async fn post_mcp(State(Served { sessions, api }): State<Served>, headers: Heade
             match Session::open(identity, None, Some(api)).await {
                 Ok(session) => {
                     let sid = crate::api::uuid4();
-                    sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(sid.clone(), Arc::clone(&session));
+                    let now = Instant::now();
+                    let idle: Vec<Arc<Upstream>> = {
+                        let mut all = sessions.lock().unwrap_or_else(|e| e.into_inner());
+                        all.insert(sid.clone(), Arc::clone(&session));
+                        all.values().filter_map(|s| s.idle_link(now)).collect()
+                    };
+                    for link in idle {
+                        tokio::spawn(async move { link.bye().await });
+                    }
                     (session, Some(sid))
                 }
                 Err(_) => return Json(json!({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": DOWN}})).into_response(),
@@ -564,7 +608,10 @@ async fn post_mcp(State(Served { sessions, api }): State<Served>, headers: Heade
         }
         None => return (StatusCode::NOT_FOUND, Json(json!({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32001, "message": "Session not found"}}))).into_response(),
     };
-    let Some(answer) = session.handle(msg).await else {
+    session.touch();
+    let answer = session.handle(msg).await;
+    session.touch();
+    let Some(answer) = answer else {
         return StatusCode::ACCEPTED.into_response();
     };
     let mut response = Json(answer).into_response();
@@ -604,6 +651,9 @@ mod tests {
                     let _hello = read_frame(&mut stream).await.unwrap();
                     write_frame(&mut stream, &json!({"op": "hello_ok"})).await.unwrap();
                     while let Ok(frame) = read_frame(&mut stream).await {
+                        if frame["op"] == "bye" {
+                            return; // as shared_mcp: the link ends
+                        }
                         write_frame(&mut stream, &json!({"op": "mcp", "id": frame["id"], "result": {"ok": true}})).await.unwrap();
                     }
                 });
@@ -623,6 +673,32 @@ mod tests {
         tool_server(&dir).await;
         let answer = session.handle(ask).await.unwrap();
         assert_eq!(answer["result"]["ok"], true, "{answer}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_idle_link_is_let_go_and_its_session_joins_again() {
+        let dir = std::env::temp_dir().join(format!("ducky-idle-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        tool_server(&dir).await;
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let session = Session::open_in(dir.clone(), json!({}), None, Some(api)).await.unwrap();
+        assert!(session.idle_link(Instant::now()).is_none(), "just used");
+        let later = Instant::now() + LINK_IDLE;
+        assert!(session.idle_link(later).is_some(), "idle: let go");
+        assert!(session.current().is_none());
+        let answer = session.handle(json!({"jsonrpc": "2.0", "id": 1, "method": "python/only"})).await.unwrap();
+        assert_eq!(answer["result"]["ok"], true, "{answer}");
+        assert!(session.current().is_some(), "joined again");
+        let link = session.current().unwrap();
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !link.is_closed() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a dropped session's link closes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
