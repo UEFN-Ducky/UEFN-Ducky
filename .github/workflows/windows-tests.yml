@@ -3,9 +3,12 @@
 # the panel's vitest. The summary compares the pass count with today's baseline.
 name: windows-tests
 
-# Manual only: a push to main starts nothing (each run costs CI credits).
+# The full suite is manual only (each run costs CI credits); a push starts nothing. The
+# perf-budgets job also runs nightly: it reports, it never fails a run or blocks a merge.
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * *"
 
 # A newer run on the same ref replaces the older one.
 concurrency:
@@ -24,8 +27,74 @@ env:
   PYTHONUTF8: "1"
 
 jobs:
+  # tests/perf -m slow, report-only: the numbers of what the memory and DB diet fixed (plugin
+  # host threads and sockets over 300 tool calls, backend idle CPU, file history capped and
+  # vacuumed) go to the job summary. Each test asserts its budget, but nothing here fails
+  # the workflow or is a required check.
+  perf-budgets:
+    name: perf-budgets
+    runs-on: windows-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: native_launcher, cache-on-failure: true }
+      # Built before the timed step: the budgets measure, they do not compile.
+      - name: Build Ducky-Backend and its tests
+        shell: bash
+        env:
+          EXE: ${{ github.workspace }}/native_launcher/target/backend/Ducky-Backend.exe
+        run: |
+          cargo build --profile backend -p backend --bin Ducky-Backend --manifest-path native_launcher/Cargo.toml
+          cargo test -p backend --lib --no-run --manifest-path native_launcher/Cargo.toml
+          test -f "$EXE" || { echo "::error::Ducky-Backend was not built at $EXE"; exit 1; }
+          echo "DUCKY_BACKEND_EXE=$EXE" >> "$GITHUB_ENV"
+      - name: pytest tests/perf -m slow
+        id: perf
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: bash
+        run: python -m pytest tests/perf -m slow -q -s -rA 2>&1 | tee "${{ runner.temp }}/perf.txt"; exit ${PIPESTATUS[0]}
+      - name: Summary
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import os
+          import re
+          from pathlib import Path
+
+          out = Path(r"${{ runner.temp }}/perf.txt")
+          text = out.read_text(encoding="utf-8", errors="replace") if out.is_file() else ""
+          # The numbers each budget prints, then how each test ended.
+          # -s prints them inline, after pytest's progress dots.
+          found = (re.search(r"(plugin host after|backend idle|history:|agent host|app imports).*", l) for l in text.splitlines())
+          numbers = [m.group(0) for m in found if m]
+          ended = [l for l in text.splitlines() if re.match(r"^(PASSED|FAILED|SKIPPED|ERROR) ", l)]
+          ok = "${{ steps.perf.outcome }}" == "success"
+          lines = ["## perf-budgets " + ("✅" if ok else "⚠️ over budget (report only, nothing blocked)")]
+          lines += [f"- {l}" for l in numbers] or ["- no numbers were printed"]
+          lines += ["", *[f"- `{l}`" for l in ended]]
+          text = "\n".join(lines) + "\n"
+          print(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(text)
+
   windows-tests:
     name: windows-tests
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: windows-latest
     # A cold Ducky-Backend build is ~23 min and pytest ~28 min: 60 cut the rerun off.
     timeout-minutes: 90

@@ -274,6 +274,11 @@ pub async fn oldest_evictable(store: &Store, limit: usize) -> Result<Vec<(String
         .await
 }
 
+/// How many runs every project holds.
+pub async fn runs_count(store: &Store) -> Result<i64> {
+    store.readers.read(|conn| conn.query_row("SELECT count(*) FROM runs", [], |r| r.get(0))).await
+}
+
 /// Bytes of stored file text.
 pub async fn blob_bytes(store: &Store) -> Result<i64> {
     store.readers.read(|conn| conn.query_row("SELECT coalesce(SUM(size), 0) FROM blobs", [], |r| r.get(0))).await

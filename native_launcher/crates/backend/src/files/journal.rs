@@ -1164,12 +1164,20 @@ impl Ledger {
 
     /// While stored file text is over `cap` bytes, drop the oldest finished, unarchived
     /// runs of any project and sweep. Answers (runs dropped, blobs swept).
-    /// ponytail: a sweep per batch of runs, each a full blobs scan, and a batch may
-    /// overshoot the cap; size runs by their own blobs first if either starts to matter.
+    /// Each batch is as many runs as the excess needs at the average run's size (at most
+    /// `batch`), so a pass lands just under the cap instead of emptying the history.
+    /// ponytail: a sweep per batch, each a full blobs scan; size runs by their own blobs
+    /// if the estimate starts to overshoot.
     fn cap_blobs(&self, cap: i64, batch: usize) -> Result<(usize, usize), String> {
         let (mut evicted, mut swept) = (0, 0);
-        while self.wait(ledger::blob_bytes(&self.store))? > cap {
-            let oldest = self.wait(ledger::oldest_evictable(&self.store, batch))?;
+        loop {
+            let bytes = self.wait(ledger::blob_bytes(&self.store))?;
+            if bytes <= cap {
+                break;
+            }
+            let runs = self.wait(ledger::runs_count(&self.store))?.max(1);
+            let wanted = ((bytes - cap) as f64 / (bytes as f64 / runs as f64)).ceil() as usize;
+            let oldest = self.wait(ledger::oldest_evictable(&self.store, wanted.clamp(1, batch)))?;
             if oldest.is_empty() {
                 break; // the rest is archived, running or a file version: kept
             }
@@ -1515,6 +1523,111 @@ mod tests {
             ["archived", "oldest", "newest"].map(|rid| ledger.load_run("isle", rid).unwrap().is_some())
         });
         assert_eq!(alive, [true, false, true]);
+    }
+
+    /// The perf budget `tests/perf/test_db_growth.py` runs (`--ignored`): 2,000 entries in 10
+    /// projects, a 600 KB script repeated in many of them, then `prune_all` with a cap and the
+    /// start-time vacuum. Prints one `history:` line of numbers.
+    #[test]
+    #[ignore = "perf budget: tests/perf/test_db_growth.py"]
+    #[allow(clippy::disallowed_methods)]
+    fn history_growth_budget() {
+        const CAP: i64 = 4 * 1024 * 1024; // scaled down from BLOB_CAP_BYTES: same code path
+        let dir = std::env::temp_dir().join(format!("ducky-history-growth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ducky.db");
+        crate::store::migrate::ensure(&db).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let ledger = Ledger::new(Store::open(&db).unwrap(), rt.handle().clone());
+        let script = "await tools.call('spawn_actor', {x: 1})\n".repeat(600 * 1024 / 40);
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut noise = move || {
+            (0..1024)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    format!("{:016x}", seed)
+                })
+                .collect::<String>()
+        };
+        let (l, repeated) = (ledger.clone(), script.clone());
+        let (before, script_rows) = rt.block_on(rt.spawn_blocking(move || {
+            let t = now();
+            for project in 0..10 {
+                let pid = format!("isle-{project}");
+                for run in 0..20 {
+                    // Projects 0-4 were last touched 40 days ago.
+                    let started = if project < 5 { t - 40.0 * 86400.0 - f64::from(run) } else { t - 3600.0 * f64::from(200 - run) };
+                    let entries: Vec<Value> = (1..=10)
+                        .map(|seq| {
+                            let mut entry = json!({"seq": seq, "ts": started, "path": format!("Content/f{seq}.verse"), "op": "write", "outcome": "ok",
+                                                   "before_blob": l.store_blob(&noise()).unwrap()});
+                            if seq == 1 {
+                                entry["editor"] = json!({"params": {"script": repeated.as_str()}});
+                            }
+                            entry
+                        })
+                        .collect();
+                    let run = json!({"run_id": format!("{pid}-r{run}"), "conv_id": "c", "status": "done", "started": started, "entries": entries});
+                    l.save_run(&pid, &run).unwrap();
+                }
+            }
+            let rows: (i64, i64) = l
+                .wait(l.store.readers.read(|conn| {
+                    conn.query_row(
+                        "SELECT count(*), count(DISTINCT t.value) FROM run_entries e, json_tree(e.doc) t WHERE e.doc LIKE '%\"$blob\"%' AND t.key='$blob'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                }))
+                .unwrap();
+            (l.wait(ledger::blob_bytes(&l.store)).unwrap(), rows)
+        }))
+        .unwrap();
+        let l = ledger.clone();
+        let (after, old_runs, script_blobs) = rt
+            .block_on(rt.spawn_blocking(move || {
+                l.prune_all_capped(30, 300, CAP, CAP_BATCH).unwrap();
+                let old: i64 = l.wait(l.store.readers.read(|conn| conn.query_row("SELECT count(*) FROM runs WHERE started < ?1", [now() - 30.0 * 86400.0], |r| r.get(0)))).unwrap();
+                let script_blobs: i64 = l.wait(l.store.readers.read(move |conn| conn.query_row("SELECT count(*) FROM blobs WHERE hash=?1", [ledger::hash(&script)], |r| r.get(0)))).unwrap();
+                (l.wait(ledger::blob_bytes(&l.store)).unwrap(), old, script_blobs)
+            }))
+            .unwrap();
+        drop(ledger);
+        drop(rt);
+        let share = || {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let free: f64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0)).unwrap();
+            let pages: f64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+            free / pages
+        };
+        let free_before = share();
+        let asked = crate::store::migrate::request_vacuum_if_sparse(&db);
+        // As at a start: the rebuild waits until no connection holds the file (the store's
+        // threads close theirs a moment after the drop).
+        let marker = dir.join(crate::store::migrate::VACUUM_PENDING_NAME);
+        for _ in 0..50 {
+            crate::store::migrate::vacuum_if_requested(&db);
+            if !marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let free_after = share();
+        println!(
+            "history: 2000 entries in 10 projects, blobs {:.1} MB -> {:.1} MB (cap {:.0} MB), script stored {script_blobs}x for {} entries, \
+             old-project runs left {old_runs}, free pages {:.0}% -> {:.0}% (vacuum asked: {asked})",
+            before as f64 / 1048576.0, after as f64 / 1048576.0, CAP as f64 / 1048576.0, script_rows.0, free_before * 100.0, free_after * 100.0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(after <= CAP, "blobs {after} > cap {CAP}");
+        assert!(after > CAP / 2, "the cap emptied the history ({after} bytes left)");
+        assert_eq!(script_rows.1, 1, "the 600 KB script is one blob");
+        assert!(script_blobs <= 1);
+        assert_eq!(old_runs, 0, "projects untouched for 40 days were pruned");
+        assert!(free_after <= 0.2, "free pages {free_after}");
     }
 
     #[test]

@@ -238,3 +238,162 @@ def test_app_imports_stay_under_budget_with_blas_capped(tmp_path: Path) -> None:
 
 def test_private_mb_reads_this_process() -> None:
     assert 1 < private_mb(os.getpid()) < 64 * 1024
+
+
+# ── plugin host: tool calls through its embedded tool server leave nothing behind ────────
+
+PLUGIN_HOST_CALLS = 300
+THREAD_GROWTH = 10
+SOCKET_GROWTH = 5
+_TARGET = Path(__file__).resolve().parents[2] / "native_launcher" / "target"
+
+
+def backend_exe() -> Path | None:
+    """Ducky-Backend as CI builds it (``DUCKY_BACKEND_EXE``) or a local build."""
+    given = os.environ.get("DUCKY_BACKEND_EXE")
+    found = [Path(given)] if given else []
+    found += [_TARGET / profile / "Ducky-Backend.exe" for profile in ("backend", "release", "debug")]
+    return next((exe for exe in found if exe.is_file()), None)
+
+
+def _closed_port() -> str:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return str(sock.getsockname()[1])
+
+
+def _isolated(tmp_path: Path, exe: Path, **extra: str) -> dict[str, str]:
+    closed = _closed_port()
+    return _child_env(
+        LOCALAPPDATA=str(tmp_path), DUCKY_TESTS_ISOLATED_APPDATA="1", DUCKY_BACKEND_EXE=str(exe),
+        DUCKY_WORKFLOW_SCHEDULER="off", DUCKY_TEAM_NOTICES="off", UEFN_DUCKY_DOCUMENTS_DIR=str(tmp_path / "Documents"),
+        PORT=closed, UEFN_DUCKY_LISTENER_PORT=closed, **extra,
+    )
+
+
+def test_plugin_host_tool_calls_leak_no_threads_or_sockets(tmp_path: Path) -> None:
+    import json
+    import socket
+    import struct
+
+    import psutil
+
+    exe = backend_exe()
+    if exe is None:
+        pytest.skip("Ducky-Backend is not built: its `migrate` makes the host's ducky.db")
+    env = _isolated(tmp_path, exe, UEFN_DUCKY_SHARED_MCP_SLOT="96")
+    log = tmp_path / "plugin-host.log"
+    out = open(log, "wb")  # noqa: SIM115
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "backend.uefn_plugins.plugin_host.sidecar"], cwd=str(_DUCKY_APP), env=env,
+        stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    sock: socket.socket | None = None
+
+    def frame(payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload).encode()
+        sock.sendall(struct.pack(">I", len(raw)) + raw)
+
+    def read() -> dict[str, Any]:
+        def exact(n: int) -> bytes:
+            buf = b""
+            while len(buf) < n:
+                chunk = sock.recv(n - len(buf))
+                if not chunk:
+                    raise EOFError("the tool server closed the link")
+                buf += chunk
+            return buf
+
+        (n,) = struct.unpack(">I", exact(4))
+        return json.loads(exact(n))
+
+    def call(i: int) -> None:
+        frame({"op": "mcp", "id": i, "method": "tools/call", "params": {"name": "ping", "arguments": {}}})
+        while True:
+            reply = read()
+            if reply.get("op") == "mcp" and reply.get("id") == i:
+                return
+
+    try:
+        deadline = time.monotonic() + READY_TIMEOUT_S
+        state = None
+        while state is None and time.monotonic() < deadline:
+            assert proc.poll() is None, _tail(log)
+            for path in tmp_path.rglob("shared_mcp-h96.json"):
+                try:
+                    state = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+            time.sleep(0.25)
+        assert state, f"the plugin host's tool server never started:\n{_tail(log)}"
+        sock = socket.create_connection((state.get("host") or "127.0.0.1", int(state["port"])), timeout=60)
+        frame({"op": "hello", "token": state["token"], "key": state.get("key") or {}, "identity": {}})
+        assert read().get("op") == "hello_ok"
+        host = psutil.Process(proc.pid)
+        for i in range(5):  # the first calls import and start pools
+            call(i)
+        time.sleep(1.0)
+        threads, sockets = host.num_threads(), len(host.net_connections(kind="tcp"))
+        for i in range(5, 5 + PLUGIN_HOST_CALLS):
+            call(i)
+        time.sleep(2.0)
+        threads_after, sockets_after = host.num_threads(), len(host.net_connections(kind="tcp"))
+        print(f"plugin host after {PLUGIN_HOST_CALLS} calls: {threads_after} threads (start {threads}), "
+              f"{sockets_after} sockets (start {sockets}), {private_mb(proc.pid):.0f} MB private")
+        assert threads_after <= threads + THREAD_GROWTH, f"threads {threads} -> {threads_after}"
+        assert sockets_after <= sockets + SOCKET_GROWTH, f"sockets {sockets} -> {sockets_after}"
+    finally:
+        if sock is not None:
+            try:
+                frame({"op": "bye"})
+            except OSError:
+                pass
+            sock.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        if proc.stdin is not None:
+            proc.stdin.close()
+        out.close()
+
+
+# ── the backend at rest uses next to no CPU ──────────────────────────────────────────────
+
+IDLE_CPU_S = 60.0
+IDLE_CPU_PERCENT = 5.0
+
+
+def test_backend_idles_under_five_percent_of_a_core(tmp_path: Path) -> None:
+    import psutil
+
+    exe = backend_exe()
+    if exe is None:
+        pytest.skip("Ducky-Backend is not built")
+    log = tmp_path / "backend.log"
+    out = open(log, "wb")  # noqa: SIM115
+    proc = subprocess.Popen(
+        [str(exe), "--port", "0"], cwd=str(tmp_path), env=_isolated(tmp_path, exe),
+        stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    try:
+        time.sleep(15.0)  # start-up work (open, migrate, first scans) is not idle
+        assert proc.poll() is None, _tail(log)
+        backend = psutil.Process(proc.pid)
+        start = backend.cpu_times()
+        time.sleep(IDLE_CPU_S)
+        end = backend.cpu_times()
+        used = (end.user + end.system - start.user - start.system) / IDLE_CPU_S * 100.0
+        print(f"backend idle {IDLE_CPU_S:.0f} s: {used:.2f}% of one core (budget {IDLE_CPU_PERCENT:.0f}%), "
+              f"{private_mb(proc.pid):.0f} MB private")
+        assert used < IDLE_CPU_PERCENT, f"backend idles at {used:.1f}% of a core"
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()  # the launcher went away: the backend ends
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+        out.close()
