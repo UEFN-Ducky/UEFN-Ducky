@@ -360,11 +360,11 @@ mod tests {
         assert_eq!(window_exe(&ver), window);
         assert_eq!(l.decide(false), Root::Exec(window.clone()));
         // An old shortcut (or an older root's hop) naming that version's Ducky-Launcher.exe.
-        let hop = before_start(&l.version, &args(), true, false, &l.app_data, OWN, || String::new(), || false);
+        let hop = before_start(&l.version, &args(), true, false, &l.app_data, OWN, String::new, || false);
         assert_eq!(hop, Some(Spawn::hop(window.clone(), &args())));
         // UEFN-Ducky.exe itself runs here, and a launcher started by another never hops.
-        assert!(before_start(&window, &args(), true, false, &l.app_data, OWN, || String::new(), || false).is_none());
-        assert!(before_start(&l.version, &args(), true, true, &l.app_data, OWN, || String::new(), || false).is_none());
+        assert!(before_start(&window, &args(), true, false, &l.app_data, OWN, String::new, || false).is_none());
+        assert!(before_start(&l.version, &args(), true, true, &l.app_data, OWN, String::new, || false).is_none());
         l.drop_all();
     }
 
