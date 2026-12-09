@@ -551,7 +551,8 @@ def _end_child(proc: subprocess.Popen) -> None:
     except (subprocess.TimeoutExpired, OSError):
         try:
             proc.kill()
-        except OSError:
+            proc.wait(2.0)  # reap it: an unreaped child stays "still running" to its Popen
+        except (subprocess.TimeoutExpired, OSError):
             pass
 
 
