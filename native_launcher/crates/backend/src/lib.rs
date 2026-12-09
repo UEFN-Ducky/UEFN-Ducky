@@ -576,6 +576,12 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     tools::panel::ui::set_window_prepare(tools_window::spotlight::prepare_window_show);
     std::sync::LazyLock::force(&api::update::STARTED);
     let usage = owns_service("DUCKY_USAGE_SENDER").then(|| tokio::spawn(api::usage::run(Arc::clone(&api))));
+    // `app.open` (and `update.installed`, a new PC's first batch at once): nothing else sends it.
+    if usage.is_some() {
+        let api = Arc::clone(&api);
+        tokio::spawn(async move { api::usage_events::app_opened(&api, "", "", None).await });
+    }
+    let closing = Arc::clone(&api);
     // The UEFN watch revives a crashed UEFN.
     if owns_service("DUCKY_UEFN_WATCH") {
         panel_misc::uefn_watch::start(Arc::clone(&api));
@@ -616,6 +622,7 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     launcher.abort();
     if let Some(usage) = usage {
         usage.abort();
+        api::usage_events::app_closing(&closing).await;
     }
     // What the last seconds traced is stored before the process ends.
     if perf::waiting() {

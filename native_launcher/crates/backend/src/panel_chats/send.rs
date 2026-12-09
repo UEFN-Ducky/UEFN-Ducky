@@ -259,11 +259,18 @@ fn fake_provider() -> Option<String> {
 /// One turn on the chat's runner, or on the probe's provider.
 async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras: TurnExtras, cancel: Cancel) {
     let run_id = RUNS.run_id(conv_id).unwrap_or_default();
+    // Every turn starts here: kept for its `chat.turn` (the run's end sends it).
+    if let Ok(Some((_, doc))) = load(api, conv_id, false).await {
+        crate::api::usage_events::run_begin(api, &run_id, conv_id, &field(&doc, "coding_agent"), &field(&doc, "provider"), &field(&doc, "model")).await;
+    }
     if fake_provider().is_none() {
         match chat::coding_agent_turn(api, conv_id, &run_id, mode, text, &extras, cancel.clone()).await {
             Ok(true) => return,
             Ok(false) => {}
-            Err(e) => return error(api, conv_id, &e),
+            Err(e) => {
+                crate::api::usage_events::run_end(api, &run_id, "error", &e, "").await;
+                return error(api, conv_id, &e);
+            }
         }
     }
     let sink = |_: &AgentEvent, push: Option<&Value>| api.publish(push.cloned().into_iter().collect());
