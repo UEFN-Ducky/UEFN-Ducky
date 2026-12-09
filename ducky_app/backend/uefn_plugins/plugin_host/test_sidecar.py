@@ -224,3 +224,17 @@ def test_model_catalog_is_what_the_rust_resolver_reads(monkeypatch) -> None:
         "fallbacks": [{"provider": "openai", "model": "gpt-6-mini", "visible": True}],
         "billing": {"openai": "api_key"},
     }}
+
+
+def test_status_says_how_long_the_tool_server_is_idle_and_whether_a_call_runs(monkeypatch) -> None:
+    from backend.bridge import shared_mcp
+
+    monkeypatch.setattr(shared_mcp, "_shared_serving", False)
+    assert sidecar._status({})["tools_idle_s"] >= 1e9  # no tool server here (an isolated host)
+    monkeypatch.setattr(shared_mcp, "_shared_serving", True)
+    monkeypatch.setattr(shared_mcp, "_last_traffic", time.monotonic() - 700)
+    monkeypatch.setattr(shared_mcp, "_inflight", {})
+    status = sidecar._status({})
+    assert 690 < status["tools_idle_s"] < 800 and status["busy"] is False
+    monkeypatch.setattr(shared_mcp, "_inflight", {(1, "7"): object()})
+    assert sidecar._status({})["busy"] is True

@@ -10,6 +10,8 @@
 //!   next call after it died: a call in flight when it dies gets an error, never a hang.
 //! - Tool lists are answered from the last list while it loads ([`Sidecar::list_tools`]).
 //! - [`Pool`]: one sidecar per plugin that asks for its own process, one for the rest.
+//! - A host nothing called for [`IDLE_STOP`] is stopped ([`Sidecar::stop_if_idle`]); the next
+//!   call starts it again, and tool lists come from the last list meanwhile.
 
 use std::collections::HashMap;
 use std::io;
@@ -18,7 +20,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -30,6 +32,11 @@ pub const PROTOCOL: i64 = 1;
 pub const STOPPED: &str = "the plugin host stopped; the next call starts a new one";
 /// A tool list waits this long for a host that is still loading, then answers the last list.
 const LIST_WAIT: Duration = Duration::from_millis(300);
+/// A host with no call, no request running (a coding agent turn, a stream) and no tool-server
+/// traffic for this long is stopped: Dec 8 2026 it held 780 MB with nothing calling it.
+pub const IDLE_STOP: Duration = Duration::from_secs(600);
+/// How often each host is checked for [`IDLE_STOP`].
+const IDLE_CHECK: Duration = Duration::from_secs(60);
 
 pub type Reader = Pin<Box<dyn AsyncRead + Send>>;
 pub type Writer = Pin<Box<dyn AsyncWrite + Send>>;
@@ -79,11 +86,26 @@ pub struct Sidecar {
     /// How many hosts this sidecar started (a restart counts).
     pub starts: AtomicU64,
     tools: Mutex<Vec<Value>>,
+    /// When a call last started or ended (tool lists and idle checks don't count).
+    used: Mutex<Instant>,
+    /// Stopped for being idle: tool lists answer the last list instead of starting it again.
+    parked: AtomicBool,
+    watching: AtomicBool,
 }
 
 impl Sidecar {
     pub fn new(spawn: Spawn, on_event: OnEvent) -> Arc<Sidecar> {
-        Arc::new(Sidecar { spawn, on_event, link: Mutex::new(None), next_id: AtomicU64::new(1), starts: AtomicU64::new(0), tools: Mutex::new(Vec::new()) })
+        Arc::new(Sidecar {
+            spawn,
+            on_event,
+            link: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+            starts: AtomicU64::new(0),
+            tools: Mutex::new(Vec::new()),
+            used: Mutex::new(Instant::now()),
+            parked: AtomicBool::new(false),
+            watching: AtomicBool::new(false),
+        })
     }
 
     /// Start the host now unless it runs; a host that can't start is tried by the next call.
@@ -102,6 +124,8 @@ impl Sidecar {
         }
         let Pipes { reader, mut writer, child } = (self.spawn)().map_err(|error| format!("the plugin host did not start: {error}"))?;
         self.starts.fetch_add(1, Ordering::SeqCst);
+        self.parked.store(false, Ordering::SeqCst);
+        *held(&self.used) = Instant::now();
         let (lines, mut queue) = mpsc::unbounded_channel::<String>();
         let pending: Pending = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
@@ -165,6 +189,7 @@ impl Sidecar {
 
     /// A streaming request: no time limit (the caller's Stop sends `cancel` with its id).
     pub fn stream(&self, op: &str, fields: Value) -> Result<Stream, String> {
+        *held(&self.used) = Instant::now();
         let (tell, items) = mpsc::unbounded_channel();
         let (id, _, answer) = self.send(op, fields, Some(tell))?;
         Ok(Stream { id, items, answer })
@@ -172,6 +197,14 @@ impl Sidecar {
 
     /// One request; `fields` are the op's own (`name`, `arguments`, ...).
     pub async fn call(&self, op: &str, fields: Value, limit: Duration) -> Result<Value, String> {
+        *held(&self.used) = Instant::now();
+        let answer = self.request(op, fields, limit).await;
+        *held(&self.used) = Instant::now();
+        answer
+    }
+
+    /// [`Sidecar::call`] that doesn't count as use (tool lists, idle checks).
+    async fn request(&self, op: &str, fields: Value, limit: Duration) -> Result<Value, String> {
         let (id, pending, answer) = self.send(op, fields, None)?;
         match tokio::time::timeout(limit, answer).await {
             Ok(Ok(answer)) => answer,
@@ -185,7 +218,10 @@ impl Sidecar {
 
     /// The host's tools; while it is still loading (or restarting), the last list.
     pub async fn list_tools(&self) -> Vec<Value> {
-        if let Ok(Value::Array(rows)) = self.call("list_tools", json!({}), LIST_WAIT).await {
+        if self.parked.load(Ordering::SeqCst) {
+            return held(&self.tools).clone();
+        }
+        if let Ok(Value::Array(rows)) = self.request("list_tools", json!({}), LIST_WAIT).await {
             if !rows.is_empty() || held(&self.tools).is_empty() {
                 *held(&self.tools) = rows;
             }
@@ -208,6 +244,45 @@ impl Sidecar {
     /// Stop the host (its process is killed); the next call starts a new one.
     pub fn stop(&self) {
         *held(&self.link) = None;
+    }
+
+    /// No request waits on the host (a coding agent turn and its `claude.exe` is one) and no
+    /// call came for [`IDLE_STOP`] before `now`.
+    fn idle_at(&self, now: Instant) -> bool {
+        let quiet = held(&self.link).as_ref().is_none_or(|link| held(&link.pending).is_empty());
+        quiet && now.saturating_duration_since(*held(&self.used)) >= IDLE_STOP
+    }
+
+    /// Stop a running host idle at `now`, once it says its tool server (agents' Python tools,
+    /// which don't pass through here) is idle as long and runs nothing. True when stopped.
+    pub async fn stop_if_idle(&self, now: Instant) -> bool {
+        if !self.running() || !self.idle_at(now) {
+            return false;
+        }
+        let Ok(status) = self.request("status", json!({}), Duration::from_secs(5)).await else { return false };
+        let tools_idle = status["tools_idle_s"].as_f64().is_some_and(|s| s >= IDLE_STOP.as_secs_f64());
+        if !tools_idle || status["busy"] != Value::Bool(false) || !self.idle_at(now) {
+            return false; // an older host without these fields is never stopped
+        }
+        self.parked.store(true, Ordering::SeqCst);
+        self.stop();
+        true
+    }
+
+    /// Check this host for [`IDLE_STOP`] every [`IDLE_CHECK`] while it exists (once per host).
+    pub fn watch_idle(self: &Arc<Self>) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        if self.watching.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(IDLE_CHECK).await;
+                let Some(host) = weak.upgrade() else { return };
+                host.stop_if_idle(Instant::now()).await;
+            }
+        });
     }
 }
 
@@ -293,8 +368,10 @@ impl Pool {
 
     pub fn start(&self) {
         let _ = self.shared.start();
+        self.shared.watch_idle();
         for host in self.own.values() {
             let _ = host.start();
+            host.watch_idle();
         }
     }
 
@@ -373,6 +450,7 @@ pub(crate) mod tests {
                                 Some("hang") => continue,
                                 Some("list_tools") => json!({"id": row["id"], "ok": true, "result": [{"name": format!("tool_{run}"), "plugin": "p"}]}),
                                 Some("boom") => json!({"id": row["id"], "ok": false, "error": "it broke"}),
+                                Some("status") => json!({"id": row["id"], "ok": true, "result": {"ready": true, "tools_idle_s": 1e9, "busy": false}}),
                                 // "hi", a tool call when the model is "tools", then done
                                 Some("gateway_stream") => {
                                     let mut events = vec![json!({"kind": "text_delta", "text": "hi"})];
@@ -466,6 +544,35 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!host.running());
         assert_eq!(host.cached_tools()[0]["name"], "tool_1");
+    }
+
+    #[tokio::test]
+    async fn sidecar_idle_stops_a_host_nothing_called_for_ten_minutes() {
+        let (host, _, _) = sidecar();
+        host.seed_tools(vec![json!({"name": "kept"})]);
+        host.start().unwrap();
+        let now = Instant::now();
+        assert!(!host.stop_if_idle(now).await, "just started");
+        assert!(host.stop_if_idle(now + IDLE_STOP).await);
+        assert!(!host.running());
+        assert_eq!(host.list_tools().await[0]["name"], "kept", "a tool list doesn't start it again");
+        assert_eq!(host.starts.load(Ordering::SeqCst), 1);
+        let next = host.call("echo", json!({}), Duration::from_secs(5)).await.unwrap();
+        assert_eq!(next["run"], 2, "the next call starts a new host");
+    }
+
+    #[tokio::test]
+    async fn sidecar_idle_keeps_a_host_running_an_agent() {
+        let (host, _, _) = sidecar();
+        let turn = {
+            // a coding agent turn: its claude.exe runs under the host until the turn answers
+            let host = Arc::clone(&host);
+            tokio::spawn(async move { host.call("hang", json!({}), Duration::from_secs(3600)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!host.stop_if_idle(Instant::now() + IDLE_STOP * 2).await);
+        assert!(host.running());
+        turn.abort();
     }
 
     #[tokio::test]

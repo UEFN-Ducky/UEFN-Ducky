@@ -105,10 +105,22 @@ def _panel_rpc(req: dict[str, Any]) -> Any:
     return call_panel_rpc(str(req.get("plugin_id") or ""), str(req.get("method") or ""), req.get("params") or {})
 
 
-def _status(_req: dict[str, Any]) -> dict[str, bool]:
+def _status(_req: dict[str, Any]) -> dict[str, Any]:
+    """Also what the Rust side's idle stop (``Sidecar::stop_if_idle``) needs: seconds since the
+    tool server here last had agent traffic, and whether a call or workflow run still runs."""
+    import time
+
     from backend.uefn_plugins.plugin_host.boot import plugins_ready, plugins_ui_ready
 
-    return {"ui_ready": plugins_ui_ready(), "ready": plugins_ready()}
+    server = sys.modules.get("backend.bridge.shared_mcp")
+    serving = server is not None and server._shared_serving
+    runner = sys.modules.get("backend.automations.runner")
+    return {
+        "ui_ready": plugins_ui_ready(),
+        "ready": plugins_ready(),
+        "tools_idle_s": time.monotonic() - server._last_traffic if serving else 1e9,
+        "busy": bool(serving and server._inflight) or bool(runner is not None and runner.has_active_runs()),
+    }
 
 
 def _account_changed(req: dict[str, Any]) -> dict[str, bool]:
