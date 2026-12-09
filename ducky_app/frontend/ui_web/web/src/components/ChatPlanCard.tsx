@@ -159,11 +159,12 @@ export interface ChatPlanCardProps {
   onOpenFile: (path: string, name: string, options?: { line?: number }) => void;
 }
 
-/** The plan docked above the composer while the chat's plan still has open steps. */
+/** The chat's plan docked above the composer: open steps, or "Completed" once every step is
+ * done. It leaves the dock only when the plan is gone (the X stops tracking it). */
 export function ChatPlanCard({ plan, progress, allDone, onOpenPlan, onStopTracking, onOpenFile }: ChatPlanCardProps) {
-  if (plan == null || allDone) return null;
+  if (plan == null) return null;
   return (
-    <div className="chat-pane-plan-dock">
+    <div className={`chat-pane-plan-dock${allDone ? " is-complete" : ""}`}>
       <ChatPlanPopup
         plan={plan}
         // A member's part of a team plan: Lead and Full plan sit inside the opened panel.

@@ -49,11 +49,16 @@ it("a member's card links to its lead and the full plan; a lead's card does not"
   expect(screen.queryByRole("button", { name: "Full plan" })).toBeNull();
 });
 
-it("shows nothing once the plan is finished or gone", () => {
+it("a finished plan stays docked and says Completed", () => {
+  const finished: PlanProgress = { total: 1, completed: 1, pending: 0, in_progress: 0, cancelled: 0 };
   const done = render(
-    <ChatPlanCard plan={plan} progress={progress} allDone onOpenPlan={noop} onStopTracking={noop} onOpenFile={noop} />,
+    <ChatPlanCard plan={plan} progress={finished} allDone onOpenPlan={noop} onStopTracking={noop} onOpenFile={noop} />,
   );
-  expect(done.container.innerHTML).toBe("");
+  expect(done.container.querySelector(".chat-pane-plan-dock.is-complete")).toBeTruthy();
+  expect(screen.getByText("Completed 1/1")).toBeTruthy();
+});
+
+it("shows nothing once the plan is gone", () => {
   const none = render(
     <ChatPlanCard plan={null} progress={null} allDone={false} onOpenPlan={noop} onStopTracking={noop} onOpenFile={noop} />,
   );

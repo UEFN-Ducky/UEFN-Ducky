@@ -63,7 +63,7 @@ export const ChatPlanPopup = memo(function ChatPlanPopup({
           <span className="chat-plan-popup-bar-kicker">Plan</span>
           <span className="chat-plan-popup-bar-title">{plan.title || "Plan"}</span>
           <span className="chat-plan-popup-bar-count">
-            {allDone ? "Finished" : total ? `${done}/${total}` : "No steps"}
+            {allDone ? `Completed ${done}/${total}` : total ? `${done}/${total}` : "No steps"}
           </span>
           <span className={`chat-plan-popup-chevron${expanded ? " is-open" : ""}`} aria-hidden>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">

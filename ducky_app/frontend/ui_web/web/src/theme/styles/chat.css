@@ -7880,6 +7880,10 @@
   font-weight: 400;
   opacity: 0.7;
 }
+.chat-pane-plan-dock.is-complete .chat-plan-popup-bar-count {
+  color: var(--green);
+  opacity: 1;
+}
 
 .chat-plan-popup-chevron {
   display: inline-flex;

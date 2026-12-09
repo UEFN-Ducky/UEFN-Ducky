@@ -34,7 +34,7 @@ describe("plan progress leaves X'd (cancelled) steps out of the count", () => {
     const progress = source === "server" ? progressForPlan(finished) : undefined;
     render(<><PlanTodoCard plan={finished} progress={progress} /><ChatPlanPopup plan={finished} progress={progress} /></>);
     expect(screen.getByText("1 of 1 steps completed")).toBeTruthy();
-    expect(screen.getByText("Finished")).toBeTruthy();
+    expect(screen.getByText("Completed 1/1")).toBeTruthy();
   });
   it("indents every nesting level, past the old cap of 6", () => {
     let deep: PlanNode = { id: "n9", content: "Level 9", status: "pending" };
