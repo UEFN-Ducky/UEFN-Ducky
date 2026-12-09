@@ -12,7 +12,7 @@ use crate::store::pyjson::{dumps, truthy};
 
 // ducky_permission_prompt only answers an approval card; the approved call records itself.
 const SKIP: [&str; 2] = ["ducky_call_tool", "ducky_permission_prompt"];
-/// UEFN 44 places actors and devices with LevelToolset.AddToSceneFromAsset / AddToSceneFromClass.
+/// Epic tools that place actors and devices (AddToSceneFromAsset / AddToSceneFromClass on 44).
 const EPIC_CREATE: [&str; 6] = ["PlaceDevice", "SpawnActor", "CreateEntity", "InstantiatePrefab", "AddToSceneFromAsset", "AddToSceneFromClass"];
 const EPIC_SPAWNS: [&str; 4] = ["PlaceDevice", "SpawnActor", "AddToSceneFromAsset", "AddToSceneFromClass"];
 const READ_PREFIXES: [&str; 8] = ["Get", "List", "Describe", "Find", "Query", "Is", "Has", "Can"];
@@ -151,7 +151,7 @@ fn epic(args: &Value, text: &str, run_id: &str) -> Option<(String, Value, Value)
         return Some((command, inner, side));
     }
 
-    // 43.x ProgrammaticToolset; 44.00 PythonScriptingTools (unsandboxed, chains call_tool).
+    // Epic's script tools (execute_python chains call_tool).
     if tool == "execute_tool_script" || tool == "execute_python" {
         let script = match &inner["script"] {
             Value::Object(o) => o.get("content").cloned().unwrap_or(Value::Null), // 43.00+: {content, language}

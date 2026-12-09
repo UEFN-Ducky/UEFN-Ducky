@@ -157,15 +157,15 @@ def _execute_python_blocked(code: str) -> str | None:
         return (
             "STOP: execute_python blocked — never spawn actors from Python. "
             "FIRST ducky_get_status; when epic_mcp_online use nested Epic unreal__* "
-            "(EditorToolset.LevelToolset / CreativeDeviceTools.CreativeDeviceSubsystem; for 5+, one Epic "
-            "PythonScriptingTools execute_python script chaining call_tool). "
+            "(unreal__describe_toolsets names the place and device tools; for 5+, one Epic "
+            "execute_python script chaining call_tool). "
             "Listener fallback: foliage_scatter, spawn_actor(..., label=..., folder=...). "
             "skill_read_subskill(\"uefn\", \"epic_mcp\")."
         )
     if "set_material(" in compact:
         return (
             "STOP: execute_python blocked — never assign materials from Python. "
-            "Use assign_material_to_mesh or Epic EditorToolset.MaterialToolset via unreal__call_tool."
+            "Use assign_material_to_mesh or Epic's material tools (unreal__describe_toolsets) via unreal__call_tool."
         )
     if "for name in dir(unreal)" in compact:
         return (

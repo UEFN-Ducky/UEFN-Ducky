@@ -188,7 +188,7 @@ pub fn epic_tool_heavy(tool: &str, arguments: &Value) -> bool {
     let (toolset, leaf, inner) = split_epic_call(arguments);
     let toolset_low = toolset.to_lowercase();
     let leaf_low = leaf.to_lowercase();
-    // 44.00: Verse's BuildAll sits in SolarisEditor.VerseSourceEditorSubsystem, named apart from the tool.
+    // A Verse build: a build tool in a toolset whose live name says Verse.
     let verse_build = toolset_low.contains("verse") && leaf_low.contains("build");
     // 44.00: Canvas generation (~2 min for meshes) and mesh export need the 300 s heavy budget.
     let canvas_heavy = CANVAS_HEAVY_TOOLS.contains(&leaf_low.as_str()) && (leaf_low != "run" || toolset_low.contains("canvas"));

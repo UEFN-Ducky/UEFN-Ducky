@@ -17,11 +17,11 @@ from backend.workspace.identity import current_writer
 
 # ducky_permission_prompt only answers an approval card; the approved call records itself.
 _SKIP = frozenset({"ducky_call_tool", "ducky_permission_prompt"})
-# UEFN 44 places actors and devices with LevelToolset.AddToSceneFromAsset / AddToSceneFromClass.
+# Epic tools that place actors and devices (AddToSceneFromAsset / AddToSceneFromClass on 44).
 _EPIC_CREATE = frozenset({"PlaceDevice", "SpawnActor", "CreateEntity", "InstantiatePrefab",
                           "AddToSceneFromAsset", "AddToSceneFromClass"})
 _EPIC_SPAWNS = frozenset({"PlaceDevice", "SpawnActor", "AddToSceneFromAsset", "AddToSceneFromClass"})
-# 43.x ProgrammaticToolset; 44.00 PythonScriptingTools (unsandboxed, chains call_tool).
+# Epic's script tools (execute_python chains call_tool).
 _EPIC_SCRIPTS = frozenset({"execute_tool_script", "execute_python"})
 _READ_PREFIXES = ("Get", "List", "Describe", "Find", "Query", "Is", "Has", "Can")
 # Plan-mode allowlists these so agents can tick a plan; they still mutate Ducky.

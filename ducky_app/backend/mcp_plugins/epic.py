@@ -430,7 +430,7 @@ def is_canvas_billed_run(tool_name: str, arguments: dict[str, Any] | None = None
 
 def epic_tool_heavy(tool_name: str, arguments: dict[str, Any] | None = None) -> bool:
     """True for an Epic call the gateway's memory guard checks: for ``call_tool`` the inner
-    tool (``VerseSourceEditorSubsystem.BuildAll``, Canvas runs, an unfiltered ``FindActors``...) and its own arguments."""
+    tool (a Verse build, Canvas runs, an unfiltered ``FindActors``...) and its own arguments."""
     from backend.bridge import editor_gateway
 
     if tool_name != "call_tool":
@@ -438,7 +438,7 @@ def epic_tool_heavy(tool_name: str, arguments: dict[str, Any] | None = None) -> 
     toolset, tool, inner = _split_epic_call(arguments)
     toolset_low = toolset.lower()
     tool_low = tool.lower()
-    # 44.00: Verse's BuildAll sits in SolarisEditor.VerseSourceEditorSubsystem, named apart from the tool.
+    # A Verse build: a build tool in a toolset whose live name says Verse.
     verse_build = "verse" in toolset_low and "build" in tool_low
     # 44.00: Canvas generation (~2 min for meshes) and mesh export need the 300 s heavy budget.
     canvas_heavy = tool_low in _CANVAS_HEAVY_TOOLS and (tool_low != "run" or "canvas" in toolset_low)

@@ -87,9 +87,8 @@ _POOL_RUN_TIMEOUT_SEC = 180.0
 _TOGGLE_HINT = (
     "toggle this MCP (Settings → MCPs, or ducky_mcp_set_plugin) when the task is done."
 )
-# Epic answers an unknown toolset/tool name with plain text, not an error: "Toolset
-# 'ValkyrieToolset.SessionToolset' not found" / "Unknown tool X" (both live, 43.00); 44.00
-# adds 'Function "X" is no longer available.' for a tool it retired.
+# Epic answers an unknown toolset/tool name with plain text, not an error: "Toolset 'X.Y'
+# not found" / "Unknown tool X" / 'Function "X" is no longer available.'
 # Anchored: a log line or file that merely mentions it is a normal reply.
 _EPIC_NOT_FOUND = re.compile(
     r"\s*(?:Error:\s*)?(?:(?:Toolset|Tool) '[^']+' not found|Unknown tool \S+|Function \"[^\"]+\" is no longer available)"

@@ -72,7 +72,7 @@ def _port_held_by_uefn(port: int) -> bool:
 
 
 def _boot_script(listener_dir: str) -> str:
-    """What launch_listener.py does, as top-level code for PythonScriptingTools.execute_python."""
+    """What launch_listener.py does, as top-level code for Epic's execute_python."""
     return (
         "import sys\n"
         f"d = {listener_dir!r}\n"

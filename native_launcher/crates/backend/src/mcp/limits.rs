@@ -72,7 +72,7 @@ pub fn canvas_billed_no_answer_message(op: &str, limit: f64) -> String {
     format!(
         "{op} did not answer in {limit:.0} s: Canvas generation continues in UEFN and may already be billed. \
          Call uefn_popups first (a sign-in or terms dialog may be waiting). Do NOT rerun the Card while it is \
-         still running — check CanvasToolset.CanvasCardToolset.ListCards or CanvasToolset.CanvasToolset.GetItemResult instead."
+         still running — check it with Canvas ListCards or GetItemResult instead."
     )
 }
 
