@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 
-const STORAGE_KEY = "uefn-chat-sticky-questions";
+// v2: a "1" kept from before stays behind, so the pinned question is off again until turned on.
+const STORAGE_KEY = "uefn-chat-sticky-questions-v2";
 const CHANGE_EVENT = "uefn-chat-sticky-questions-changed";
 
 /** Off by default: each question stays where it was asked instead of pinning to the top. */

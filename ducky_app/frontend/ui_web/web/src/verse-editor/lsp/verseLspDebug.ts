@@ -81,6 +81,9 @@ export function installVerseLspDebugHooks(): void {
   hooksInstalled = true;
 
   window.addEventListener("error", (ev) => {
+    // The browser's own notice when a resize lands mid-layout (the editor's resize watcher):
+    // nothing broke, and every panel resize logged it as an error.
+    if (ev.message?.startsWith("ResizeObserver loop")) return;
     verseLspError("window", "uncaught error", {
       message: ev.message,
       filename: ev.filename,
