@@ -52,9 +52,6 @@ class FakeApi:
     def add_leader(self, group_id, conv_id):
         self.calls.append(("add_leader", group_id, conv_id))
 
-    def rename_chat(self, conv_id, title):
-        self.calls.append(("rename_chat", conv_id, title))
-
     def ensure_plan(self, chat_id, goal):
         self.calls.append(("ensure_plan", chat_id))
 
@@ -180,7 +177,7 @@ def test_edits_show_in_preview_and_in_built_tree():
     bseats = {s["name"]: s for s in sw.walk_seats(built["tree"])}
     assert set(bseats) == set(seats)
     assert ("plan_add_node", "UI: shop HUD", "", "subplan") in api.calls
-    assert any(c[0] == "invite" and c[2] == "Tester" and c[3] == "codex:gpt-5-mini" for c in api.calls)
+    assert any(c[0] == "invite" and c[2] == "Tester: playtest" and c[3] == "codex:gpt-5-mini" for c in api.calls)
     groups = {g["group"]: g for g in sw.walk_groups(built["tree"])}
     muted = [c[1] for c in api.calls if c[0] == "set_muted"]
     assert muted == [groups["Code: gameplay"]["group_id"]]
@@ -199,9 +196,8 @@ def test_build_order_plan_first_then_seats_then_mute_then_assign():
     out = _create(GAME8, agents="auto", max_agents=8, per_group=5, confirm=True, api=api)
     assert out["status"] == "started"
     kinds = [c[0] for c in api.calls]
-    assert kinds[:4] == ["group_create", "add_leader", "rename_chat", "ensure_plan"]
+    assert kinds[:3] == ["group_create", "add_leader", "ensure_plan"]  # the lead keeps its own name
     assert api.calls[0] == ("group_create", "Shop island", "")
-    assert api.calls[2] == ("rename_chat", "lead", "Lead: Shop island")
     last_plan = max(i for i, k in enumerate(kinds) if k == "plan_add_node")
     first_invite = kinds.index("invite")
     assert last_plan < first_invite < kinds.index("set_muted") < kinds.index("assign")
@@ -209,7 +205,10 @@ def test_build_order_plan_first_then_seats_then_mute_then_assign():
     assert kinds.count("plan_add_node") == 8 * 3  # a section + 2 steps per job
     assert kinds.count("assign") == 8 and kinds.count("set_muted") == 2
     # lanes go on at invite; nested groups sit in the root group's folder
-    assert ("invite", out["root_group_id"], "Tester", "m1", ["src/tester/**"]) in api.calls
+    assert ("invite", out["root_group_id"], "Tester: playtest", "m1", ["src/tester/**"]) in api.calls
+    # member chats are titled by their work, never the seat key ("Verse lead")
+    titles = [c[2] for c in api.calls if c[0] == "invite"]
+    assert "Verse: combat" in titles and not any(t.endswith(" lead") for t in titles)
     assert ("group_create", "Art: assets", f"f-{out['root_group_id']}") in api.calls
     # result shape SwarmCard reads
     art = out["tree"][0]
@@ -219,6 +218,15 @@ def test_build_order_plan_first_then_seats_then_mute_then_assign():
     assert seat["sub_plan"]["title"] == "Modeling: props" and seat["sub_plan"]["total"] == 2
     assigned = {c[2] for c in api.calls if c[0] == "assign"}
     assert assigned == {s["conv_id"] for s in sw.walk_seats(out["tree"])}
+
+
+def test_team_name_is_the_goals_short_first_line():
+    from backend.tools.panel.swarm_build import short_name
+
+    long = "Remove every hardcoded Epic toolset name from the UEFN plugin's skill files (repo C:/x). Then more."
+    out = short_name(long)
+    assert out.startswith("Remove every") and out.endswith("\u2026") and len(out) <= 61
+    assert short_name("Shop island\nall the details") == "Shop island"
 
 
 def test_build_failure_reports_partial_tree():

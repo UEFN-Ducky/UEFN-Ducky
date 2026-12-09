@@ -635,7 +635,7 @@ fn seat_in<'a>(group_id: String, seat: &'a mut Value, ctx: &'a mut Made<'_>) -> 
         let existing = s(&seat["existing"]);
         let cid = if existing.is_empty() {
             let lane = Some(seat["paths"].clone()).filter(truthy).unwrap_or(Value::Null);
-            let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "name": seat["name"], "model": seat["model"], "write_allowed": lane}), ctx.who).await?;
+            let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "name": swarm::chat_title(seat), "model": seat["model"], "write_allowed": lane}), ctx.who).await?;
             let cid = s(&res["member"]["member_conv_id"]);
             ctx.made.push(cid.clone());
             cid
@@ -772,14 +772,13 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
     let mut ctx = Made { who, made: Vec::new(), nodes: Vec::new(), waiting: Vec::new(), ready: Vec::new() };
     let mut led = false;
     let built = async {
-        let top = call("ducky_group_create", json!({"name": goal}), who).await?;
+        let top = call("ducky_group_create", json!({"name": swarm::short_name(goal)}), who).await?;
         let (root_id, root_folder) = (s(&top["id"]), s(&top["folder_id"]));
         if !truthy(&top["reused"]) {
             ctx.made.push(root_id.clone());
             // Before any lane: only a leader may set them.
             call("ducky_group_add_member", json!({"group_id": root_id, "conv_id": lead, "as_leader": true, "move_folder": true}), who).await?;
-            led = true;
-            call("ducky_rename_chat", json!({"conv_id": lead, "title": format!("Lead: {goal}")}), who).await?;
+            led = true; // the lead keeps its own chat name
         }
         let out_dir = format!("{}/{root_id}", swarm::SWARMS_DIR);
         let mut i = 0;

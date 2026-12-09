@@ -152,10 +152,11 @@ export function useSlashCommands({
   }, [slashStatus]);
 
   const runSlashCommand = useCallback(
-    (command: SlashCommand, argument: string) => {
+    (command: SlashCommand, argument: string, send: (text: string) => void = () => undefined) => {
       void command.run({
         chatId,
         argument,
+        send,
         setAgentMode,
         openModelPicker,
         captureSnip: () => {
@@ -212,7 +213,7 @@ export interface ComposerSendContext {
   inputText: string;
   setInputText: Dispatch<SetStateAction<string>>;
   availableCommands: SlashCommand[];
-  runSlashCommand: (command: SlashCommand, argument: string) => void;
+  runSlashCommand: (command: SlashCommand, argument: string, send?: (text: string) => void) => void;
   setSlashStatus: (text: string) => void;
   showDefaultModelCta: boolean;
   hasLlmProviders: boolean;
@@ -256,7 +257,7 @@ export function composerSend(
       return;
     }
     ctx.setInputText("");
-    ctx.runSlashCommand(slash.command, slash.argument);
+    ctx.runSlashCommand(slash.command, slash.argument, (t) => composerSend(ctx, t, { keepDraft: true }));
     return;
   }
 
@@ -359,7 +360,7 @@ export interface ChatComposerProps {
   displayModelLabel: string;
   slashStatus: string;
   availableCommands: SlashCommand[];
-  runSlashCommand: (command: SlashCommand, argument: string) => void;
+  runSlashCommand: (command: SlashCommand, argument: string, send?: (text: string) => void) => void;
   attachments: Attachments["attachments"];
   readInParts: Attachments["readInParts"];
   removeAttachment: Attachments["removeAttachment"];

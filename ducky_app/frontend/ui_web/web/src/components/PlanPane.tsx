@@ -6,7 +6,7 @@ import { useAgentEventSubscription } from "../hooks/useAgentEventBus";
 import { useChatsChanged } from "../hooks/useChatsChanged";
 import { getDirectTransport } from "../remote/directTransport";
 import { enqueueComposerDraft } from "../hooks/chatComposerCache";
-import { requestOpenPlanTab } from "../navigation/openPlanTab";
+import { onSwarmRequest, requestOpenPlanTab, takeSwarmRequest } from "../navigation/openPlanTab";
 import type {
   AgentEvent,
   ChatPlan,
@@ -290,10 +290,21 @@ export function PlanPane({
     if (teamOnPlan || !call) return;
     let alive = true;
     void call(chatId, planProjectArg ?? null)
-      .then((res) => { if (alive) setSwarm(res?.suggestion ?? null); })
+      .then((res) => {
+        if (!alive) return;
+        setSwarm(res?.suggestion ?? null);
+        if (res?.suggestion && takeSwarmRequest(chatId)) setSwarmOpen(true); // a `/swarm` sent before it loaded
+      })
       .catch(() => undefined);
     return () => { alive = false; };
   }, [chatId, planProjectArg, plan?.id, teamOnPlan]);
+  // `/swarm` typed while this pane is open: show its swarm card.
+  useEffect(
+    () => onSwarmRequest((id) => {
+      if (id === chatId && swarm && takeSwarmRequest(id)) setSwarmOpen(true);
+    }),
+    [chatId, swarm],
+  );
 
   // Launch team: seat every sub plan that has a planned owner (plan_launch), after a confirm card.
   const sections = useMemo(() => openSections(plan?.nodes), [plan]);

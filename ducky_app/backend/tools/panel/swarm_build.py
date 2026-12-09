@@ -108,11 +108,6 @@ class PanelSwarmApi:
 
         _loads(ducky_group_add_member(group_id=group_id, conv_id=conv_id, as_leader=True, move_folder=True))
 
-    def rename_chat(self, conv_id: str, title: str) -> None:
-        from backend.tools.panel.ducky_panel import ducky_rename_chat
-
-        _loads(ducky_rename_chat(conv_id=conv_id, title=title))
-
     def ensure_plan(self, chat_id: str, goal: str) -> None:
         from backend.agent.coding_agents.plans import load_plan_view
         from backend.tools.panel.ducky_panel import _project_root, ducky_create_plan
@@ -470,6 +465,19 @@ def _slug(i: int, name: str) -> str:
     return f"{i}-" + (re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "seat")
 
 
+def chat_title(seat: dict[str, Any]) -> str:
+    """A member chat's title: its sub plan's title (the work), never the seat key ("Verse lead")."""
+    return str((seat.get("sub_plan") or {}).get("title") or "").strip() or seat["name"]
+
+
+def short_name(goal: str, cap: int = 60) -> str:
+    """The team folder's name: the goal's first line, cut at a word near *cap* characters."""
+    line = (goal.strip().splitlines() or [""])[0].strip()
+    if len(line) <= cap:
+        return line or "Swarm"
+    return line[:cap].rsplit(" ", 1)[0].rstrip(" ,.:;-") + "…"
+
+
 def _ping_text(swarm_id: str, seat: dict[str, Any]) -> str:
     hint = seat.get("files_hint") or []
     files = (f" Your files (work in your own sandbox worktree): {', '.join(hint[:20])}"
@@ -671,12 +679,11 @@ def _build(goal: str, tree: list[dict[str, Any]], plan_id: str, lead: str, api: 
     home = api.chat_home(lead)
     led = False
     try:
-        root = api.group_create(goal)
+        root = api.group_create(short_name(goal))
         if not root.get("reused"):
             made.append(root["id"])
             api.add_leader(root["id"], lead)  # before any lane: only a leader may set them
-            led = True
-            api.rename_chat(lead, f"Lead: {goal}")
+            led = True  # the lead keeps its own chat name
         out_dir = f"{SWARMS_DIR}/{root['id']}"
         for i, s in enumerate(sections.values(), 1):
             s["outputs"] = f"{out_dir}/outputs/{_slug(i, s['name'])}"
@@ -710,7 +717,7 @@ def _build(goal: str, tree: list[dict[str, Any]], plan_id: str, lead: str, api: 
                 if seat["paths"]:
                     api.set_lane(group_id, seat["conv_id"], seat["paths"])
             else:
-                seat["conv_id"] = api.invite(group_id, seat["profile"], seat["name"], seat["model"],
+                seat["conv_id"] = api.invite(group_id, seat["profile"], chat_title(seat), seat["model"],
                                              seat["paths"] or None)
                 made.append(seat["conv_id"])
             seat["created"] = True
@@ -795,7 +802,7 @@ def on_step_completed(plan_id: str, step_id: str, api: Any = None) -> list[str]:
         ready: list[dict[str, Any]] = []
 
         def invite(group_id: str, seat: dict[str, Any]) -> None:
-            seat["conv_id"] = api.invite(group_id, seat["profile"], seat["name"], seat["model"], seat["paths"] or None)
+            seat["conv_id"] = api.invite(group_id, seat["profile"], chat_title(seat), seat["model"], seat["paths"] or None)
             seat["created"], seat["start_after"] = True, ""
             ready.append(seat)
 

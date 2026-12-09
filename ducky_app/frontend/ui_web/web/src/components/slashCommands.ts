@@ -1,4 +1,5 @@
 import { getApi } from "../hooks/usePanelApi";
+import { requestOpenPlanTab } from "../navigation/openPlanTab";
 import { canSnip } from "./snipCapture";
 import type { AgentMode } from "../types/panel";
 
@@ -16,6 +17,8 @@ export interface SlashCommandContext {
   openModelPicker: () => void;
   captureSnip: () => void;
   showHelp: () => void;
+  /** Send *text* to this chat's ducky as if typed (the composer keeps its draft). */
+  send: (text: string) => void;
   /** Transient status line under the composer. */
   report: (message: string) => void;
 }
@@ -77,6 +80,34 @@ function titleFromGoal(goal: string): string {
   return `${firstLine.slice(0, 57).trimEnd()}…`;
 }
 
+/** What `/swarm <goal>` sends: the ducky swarms this chat's plan, one member per sub plan. */
+export function swarmPrompt(goal: string): string {
+  return (
+    "Start a swarm on this chat's plan: call ducky_swarm_create with from_plan=true, so each sub plan " +
+    "gets one member and is assigned to it. No plan with sub plans yet: create it first (one sub plan " +
+    `per member, each with its Files), then swarm it. Goal: ${goal}`
+  );
+}
+
+type SwarmSuggestApi = { swarm_suggest?: (chatId: string, projectRoot: string | null) => Promise<{ suggestion?: unknown } | null> };
+
+/** `/swarm` alone opens the plan's swarm card; `/swarm <goal>` asks the ducky to start one. */
+async function runSwarm(ctx: SlashCommandContext): Promise<void> {
+  if (ctx.argument) {
+    ctx.send(swarmPrompt(ctx.argument));
+    ctx.report("Asked the ducky to start a swarm on this chat's plan.");
+    return;
+  }
+  const suggest = (getApi() as unknown as SwarmSuggestApi | null)?.swarm_suggest;
+  const res = suggest ? await suggest(ctx.chatId, null).catch(() => null) : null;
+  if (!res?.suggestion) {
+    ctx.report("No plan to swarm here: it needs 2+ unassigned sub plans with separate Files. Type /swarm <goal> to have the ducky plan and start one.");
+    return;
+  }
+  requestOpenPlanTab({ chatId: ctx.chatId, swarm: true });
+  ctx.report("Swarm card opened on this chat's plan.");
+}
+
 export const SLASH_COMMANDS: SlashCommand[] = [
   modeCommand("agent", "Let the ducky edit files and run tools."),
   modeCommand("plan", "Have the ducky draft a plan before touching code."),
@@ -96,6 +127,14 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     keywords: ["todo"],
     requiresArgument: true,
     run: (ctx) => createTask(ctx, ctx.argument, ""),
+  },
+  {
+    name: "swarm",
+    args: "[goal]",
+    description: "Open the swarm card for this chat's plan, or start a swarm on it with a goal.",
+    keywords: ["team", "agents"],
+    isAvailable: soloChatOnly,
+    run: runSwarm,
   },
   {
     name: "model",

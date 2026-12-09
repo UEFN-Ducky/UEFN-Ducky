@@ -337,6 +337,24 @@ pub struct Seated {
     pub assign: Vec<(String, String)>,
 }
 
+/// `chat_title`: a member chat's title, its sub plan's title (the work), never the seat key ("Verse lead").
+pub fn chat_title(seat: &Value) -> String {
+    let title = s(&seat["sub_plan"]["title"]).trim().to_string();
+    if title.is_empty() { s(&seat["name"]) } else { title }
+}
+
+/// `short_name`: the team folder's name, the goal's first line cut at a word near 60 characters.
+pub fn short_name(goal: &str) -> String {
+    const CAP: usize = 60;
+    let line = goal.trim().lines().next().unwrap_or("").trim();
+    if line.chars().count() <= CAP {
+        return if line.is_empty() { "Swarm".into() } else { line.to_string() };
+    }
+    let head: String = line.chars().take(CAP).collect();
+    let cut = head.rsplit_once(' ').map_or(head.as_str(), |(a, _)| a);
+    format!("{}…", cut.trim_end_matches([' ', ',', '.', ':', ';', '-']))
+}
+
 /// `PanelSwarmApi.invite` (`ducky_group_invite` as an agent): the new chat's id.
 async fn invite(api: &Api, group_id: &str, seat: &Value) -> Result<String, String> {
     let profile = s(&seat["profile"]);
@@ -345,7 +363,7 @@ async fn invite(api: &Api, group_id: &str, seat: &Value) -> Result<String, Strin
     }
     let paths = list(&seat["paths"]);
     let lane = (!paths.is_empty()).then(|| Value::Array(paths));
-    let res = seats::invite(api, group_id, &profile, &s(&seat["model"]), lane.as_ref(), &s(&seat["name"]), true).await?;
+    let res = seats::invite(api, group_id, &profile, &s(&seat["model"]), lane.as_ref(), &chat_title(seat), true).await?;
     if res["ok"] != true {
         let err = pystr(&res["error"]);
         return Err(if err.is_empty() { "group_invite failed".into() } else { err });
@@ -410,6 +428,16 @@ pub async fn on_step_completed(api: &Api, root: &str, plan_id: &str, step_id: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_chats_are_titled_by_their_work_and_teams_by_a_short_goal() {
+        assert_eq!(chat_title(&json!({"name": "Verse lead", "sub_plan": {"title": "Verse: combat"}})), "Verse: combat");
+        assert_eq!(chat_title(&json!({"name": "Tester", "sub_plan": {"title": " "}})), "Tester");
+        let long = short_name("Remove every hardcoded Epic toolset name from the UEFN plugin's skill files (repo C:/x). Then more.");
+        assert!(long.starts_with("Remove every") && long.ends_with('…') && long.chars().count() <= 61);
+        assert_eq!(short_name("Shop island\nall the details"), "Shop island");
+        assert_eq!(short_name("  "), "Swarm");
+    }
 
     fn plan() -> Value {
         json!({"nodes": [
