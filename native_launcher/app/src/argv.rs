@@ -1,6 +1,7 @@
-//! Command line: `--version`, else every argument passes through to the backend unchanged.
+//! Command line: `--version`; `--backend` (and the backend's own commands, `mcp` …) run the
+//! backend in this binary; else every argument passes through to the backend unchanged.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 
 pub const VERSION_FLAG: &str = "--version";
 pub const BACKEND_FLAG: &str = "--backend";
@@ -11,14 +12,23 @@ pub enum Command {
     Version,
     /// A normal launch: the user's arguments, argv[0] removed, order kept.
     Launch(Vec<OsString>),
+    /// The backend in this binary (`backend::cli::run`): its arguments, `--backend` removed.
+    /// One image name for the window and its backend keeps Ducky in one Task Manager row.
+    Backend(Vec<String>),
 }
 
 /// Read the full argv (argv[0] first, as `std::env::args_os` gives it).
 /// `--version` counts only as the first argument, so a file or link is never taken for it.
 pub fn parse<I: IntoIterator<Item = OsString>>(argv: I) -> Command {
     let rest: Vec<OsString> = argv.into_iter().skip(1).collect();
-    if rest.first().map(|a| a.as_os_str()) == Some(OsStr::new(VERSION_FLAG)) {
+    let first = rest.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+    let words = |from: usize| -> Vec<String> { rest[from..].iter().map(|a| a.to_string_lossy().into_owned()).collect() };
+    if first == VERSION_FLAG {
         Command::Version
+    } else if first == BACKEND_FLAG {
+        Command::Backend(words(1))
+    } else if backend::cli::COMMANDS.contains(&first.as_str()) {
+        Command::Backend(words(0))
     } else {
         Command::Launch(rest)
     }
@@ -50,6 +60,16 @@ mod tests {
             backend_argv(&args),
             os(&["--backend", "--port", "4200", "C:/a b/x.verse", "--background", "uefn-ducky://store/x"])
         );
+    }
+
+    #[test]
+    fn the_backend_runs_in_this_binary() {
+        let words = |v: &[&str]| v.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse(os(&["Ducky-Launcher.exe", "--backend"])), Command::Backend(vec![]));
+        assert_eq!(parse(os(&["Ducky-Launcher.exe", "--backend", "--port", "4200"])), Command::Backend(words(&["--port", "4200"])));
+        assert_eq!(parse(os(&["Ducky-Launcher.exe", "mcp"])), Command::Backend(words(&["mcp"])));
+        assert_eq!(parse(os(&["Ducky-Launcher.exe", "--browser-relock", "42"])), Command::Backend(words(&["--browser-relock", "42"])));
+        assert_eq!(parse(os(&["x.exe", "C:/a.verse", "--backend"])), Command::Launch(os(&["C:/a.verse", "--backend"])), "only as the first argument");
     }
 
     #[test]

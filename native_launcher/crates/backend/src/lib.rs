@@ -20,6 +20,7 @@
 #![allow(clashing_extern_declarations)]
 
 pub mod api;
+pub mod cli;
 pub mod guard;
 pub mod perf;
 pub mod proc;

@@ -153,11 +153,12 @@ class _FakeCargo:
         self.calls.append(list(cmd))
         self.envs.append(env)
         target = Path(cmd[cmd.index("--target-dir") + 1])
+        profile = cmd[cmd.index("--profile") + 1] if "--profile" in cmd else "release"
         if self.rc == 0:
-            (target / "release").mkdir(parents=True, exist_ok=True)
-            (target / "release" / be.LAUNCHER_EXE).write_bytes(b"MZ launcher")
+            (target / profile).mkdir(parents=True, exist_ok=True)
+            (target / profile / be.LAUNCHER_EXE).write_bytes(b"MZ launcher")
             if self.dll:
-                out = target / "release" / "build" / "webview2-com-sys-0123abcd" / "out"
+                out = target / profile / "build" / "webview2-com-sys-0123abcd" / "out"
                 for arch in ("x64", "x86", "arm64"):
                     (out / arch).mkdir(parents=True, exist_ok=True)
                     (out / arch / be.LAUNCHER_DLL).write_bytes(f"MZ loader {arch}".encode())
@@ -237,7 +238,8 @@ def test_launcher_cache_miss_runs_cargo_then_hit_skips_it(tmp_path: Path) -> Non
     assert first is not None and first.is_file()
     assert first.parent == cache / be.launcher_source_hash(src)
     assert len(cargo.calls) == 1
-    assert cargo.calls[0][:3] == ["cargo", "build", "--release"]
+    # The launcher carries the backend: the backend's profile (panic = unwind), not release.
+    assert cargo.calls[0][:4] == ["cargo", "build", "--profile", "backend"]
 
     def _boom(*_a, **_k):
         raise AssertionError("cargo must not run on a cache hit")

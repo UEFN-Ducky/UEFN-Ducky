@@ -422,6 +422,8 @@ def launcher_cache_root() -> Path:
 
 
 RUST_REQUIRED = "Rust is required: install it with rustup, then build again."
+# native_launcher/Cargo.toml [profile.backend]: release, but panic = "unwind" and opt-level 3.
+LAUNCHER_PROFILE = "backend"
 
 
 def launcher_missing(reason: str) -> SystemExit:
@@ -456,7 +458,9 @@ def build_launcher(
         raise launcher_missing("cargo not found on PATH")
     # One shared target dir keeps incremental builds fast across source hashes.
     target_dir = cache_root / "target"
-    cmd = [cargo, "build", "--release", "--manifest-path", str(src / "Cargo.toml"), "--target-dir", str(target_dir)]
+    # The launcher carries the backend (`--backend`), so it builds with the backend's
+    # profile: a panic must end one request, not the whole backend (release aborts).
+    cmd = [cargo, "build", "--profile", LAUNCHER_PROFILE, "--manifest-path", str(src / "Cargo.toml"), "--target-dir", str(target_dir)]
     print(f"{LAUNCHER_EXE}: cache miss {digest}")
     print(">", " ".join(cmd))
     try:
@@ -465,9 +469,9 @@ def build_launcher(
         proc = run(cmd, cwd=str(src), env=env)
     except OSError as exc:
         raise launcher_missing(f"cargo could not start ({exc})") from exc
-    built = target_dir / "release" / LAUNCHER_EXE
+    built = target_dir / LAUNCHER_PROFILE / LAUNCHER_EXE
     if getattr(proc, "returncode", 1) != 0 or not built.is_file():
-        raise launcher_missing(f"cargo build --release failed (rc={getattr(proc, 'returncode', '?')})")
+        raise launcher_missing(f"cargo build --profile {LAUNCHER_PROFILE} failed (rc={getattr(proc, 'returncode', '?')})")
     dll = find_loader_dll(target_dir)
     if dll is None:
         raise launcher_missing(f"cargo built no {win_arch()} {LAUNCHER_DLL} (webview2-com-sys-*/out/{win_arch()})")

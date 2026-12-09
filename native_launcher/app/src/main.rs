@@ -11,5 +11,6 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Launch(args) => ExitCode::from(ducky_launcher::run(args)),
+        Command::Backend(args) => backend::cli::run(args),
     }
 }

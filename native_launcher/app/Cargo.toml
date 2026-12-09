@@ -14,6 +14,8 @@ name = "Ducky-Launcher"
 path = "src/main.rs"
 
 [dependencies]
+# The backend runs in this binary too (`--backend`): one image name, one Task Manager row.
+backend = { path = "../crates/backend" }
 ducky-instance = { path = "../crates/instance" }
 autostart = { path = "../crates/autostart" }
 bounds = { path = "../crates/bounds" }
