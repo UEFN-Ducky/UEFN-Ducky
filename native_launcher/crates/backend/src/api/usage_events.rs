@@ -409,7 +409,8 @@ pub async fn agent_crash(api: &Api, provider: &str, error: &str, first_token: Op
         kind => kind,
     };
     let code = format!("agent_crash_{}", slug(provider).unwrap_or_else(|| "other".into()));
-    let mut props = json!({"code": code, "where": "agent", "kind": kind, "version": app_version()});
+    // `at`: the error as one word (`http_400`, `auth`, `model_not_found`…), never its text.
+    let mut props = json!({"code": code, "where": "agent", "kind": kind, "version": app_version(), "at": turn_reason(error)});
     if let Some(started) = first_token {
         props["first_token"] = if started { "y" } else { "n" }.into();
     }

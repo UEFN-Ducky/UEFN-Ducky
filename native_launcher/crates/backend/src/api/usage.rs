@@ -441,6 +441,9 @@ mod tests {
         assert_eq!(cleaned("chat.turn", turn), json!({"provider": "claude", "duration": "5m", "tool_calls": "1-5", "v": "1.2.3"}));
         assert_eq!(cleaned("tool.call", json!({"tool": "My_Tool", "ok": "TRUE", "duration_s": "nan"})), json!({"tool": "my_tool", "ok": "yes"}));
         assert_eq!(cleaned("app.heartbeat", json!({"uefn_up": 0})), json!({"uefn_up": "no"}));
+        // An agent crash names its error as one word.
+        let crash = json!({"code": "agent_crash_other", "where": "agent", "kind": "crash", "at": "http_400", "first_token": "n"});
+        assert_eq!(cleaned("error.code", crash.clone()), crash);
         assert_eq!(cleaned("app.close", json!({"uptime_s": true, "uptime": "8h"})), json!({"uptime": "5m"}));
         assert_eq!(cleaned("update.installed", json!({"from": "1.2", "to": " 1.2.10 "})), json!({"to": "1.2.10"}));
         assert!(is_slug("a") && is_slug(&"a".repeat(64)) && !is_slug(&"a".repeat(65)) && !is_slug("_a") && !is_slug(""));
