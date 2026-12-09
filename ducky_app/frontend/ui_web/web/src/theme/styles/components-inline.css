@@ -2788,6 +2788,16 @@ html.window-maximized .window-resize-grip {
   z-index: 0;
   color: var(--slider-color, var(--green));
 }
+/* Each flame layer slides one tile left, forever (CSS, not SVG SMIL: DevTools warns on SMIL). */
+.effort-flame {
+  animation: effort-flame-slide 0.8s linear infinite;
+}
+@keyframes effort-flame-slide {
+  to { transform: translateX(var(--flame-w, -80px)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .effort-flame { animation: none; }
+}
 .model-selector-effort-fire-inner {
   width: 100%;
   height: 100%;

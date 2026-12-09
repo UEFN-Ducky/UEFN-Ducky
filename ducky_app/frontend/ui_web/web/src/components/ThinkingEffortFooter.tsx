@@ -53,22 +53,19 @@ function EffortFire({ uid }: { uid: string }) {
           <stop offset="60%" stopColor="currentColor" stopOpacity="0" />
         </linearGradient>
         <pattern id={pBack} width="80" height="80" patternUnits="userSpaceOnUse">
-          <g>
-            <animateTransform attributeName="transform" type="translate" from="0 0" to="-80 0" dur="0.8s" repeatCount="indefinite" />
+          <g className="effort-flame" style={{ "--flame-w": "-80px", animationDuration: "0.8s" } as CSSProperties}>
             <path d="M 0 80 Q 20 15 40 0 Q 60 40 80 80 Z" fill={`url(#${back})`} />
             <path d="M 80 80 Q 100 15 120 0 Q 140 40 160 80 Z" fill={`url(#${back})`} />
           </g>
         </pattern>
         <pattern id={pMid} width="50" height="80" patternUnits="userSpaceOnUse">
-          <g>
-            <animateTransform attributeName="transform" type="translate" from="0 0" to="-50 0" dur="0.5s" repeatCount="indefinite" />
+          <g className="effort-flame" style={{ "--flame-w": "-50px", animationDuration: "0.5s" } as CSSProperties}>
             <path d="M 0 80 Q 12.5 30 25 10 Q 37.5 50 50 80 Z" fill={`url(#${mid})`} />
             <path d="M 50 80 Q 62.5 30 75 10 Q 87.5 50 100 80 Z" fill={`url(#${mid})`} />
           </g>
         </pattern>
         <pattern id={pFront} width="30" height="80" patternUnits="userSpaceOnUse">
-          <g>
-            <animateTransform attributeName="transform" type="translate" from="0 0" to="-30 0" dur="0.3s" repeatCount="indefinite" />
+          <g className="effort-flame" style={{ "--flame-w": "-30px", animationDuration: "0.3s" } as CSSProperties}>
             <path d="M 0 80 Q 7.5 45 15 25 Q 22.5 55 30 80 Z" fill={`url(#${front})`} />
             <path d="M 30 80 Q 37.5 45 45 25 Q 52.5 55 60 80 Z" fill={`url(#${front})`} />
           </g>

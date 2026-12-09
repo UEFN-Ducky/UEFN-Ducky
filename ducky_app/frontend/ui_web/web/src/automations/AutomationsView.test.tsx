@@ -480,9 +480,9 @@ describe("workflow editor interactions", () => {
   it("animates a pulse along every wire and moves the grid with the view", async () => {
     const { container } = await open();
     const wire = container.querySelector(".aw-edge .aw-wire")!;
-    const motion = container.querySelector(".aw-edge .aw-edge-arrow animateMotion")!;
-    expect(motion.getAttribute("path")).toBe(wire.getAttribute("d"));
-    expect(motion.getAttribute("repeatCount")).toBe("indefinite");
+    const arrow = container.querySelector(".aw-edge .aw-edge-arrow") as SVGPathElement;
+    expect(arrow.style.getPropertyValue("--aw-path")).toBe(`path("${wire.getAttribute("d")}")`);
+    expect(container.querySelector("animateMotion, animate, animateTransform")).toBeNull();
     const board = container.querySelector(".aw-board") as HTMLElement;
     expect(board.style.getPropertyValue("--aw-pan-x")).toBe("280px");
     zoomBy("Zoom in");

@@ -246,7 +246,9 @@
 .aw-wire { fill: none; stroke: var(--aw-edge-color); stroke-width: var(--wf-wire-width); stroke-linecap: round; vector-effect: non-scaling-stroke; pointer-events: none; transition: stroke-width 140ms ease; }
 .aw-edge--each .aw-wire { stroke-dasharray: 6 5; }
 .aw-edge-glow { fill: none; stroke: var(--aw-edge-color); stroke-width: var(--wf-wire-glow); stroke-linecap: round; vector-effect: non-scaling-stroke; opacity: 0.16; pointer-events: none; transition: opacity 140ms ease; }
-.aw-edge-arrow { fill: var(--aw-edge-color); filter: drop-shadow(0 0 3px var(--aw-edge-color)); pointer-events: none; }
+.aw-edge-arrow { fill: var(--aw-edge-color); filter: drop-shadow(0 0 3px var(--aw-edge-color)); pointer-events: none; transform-box: view-box; transform-origin: 0 0; offset-path: var(--aw-path); offset-rotate: auto; animation: aw-edge-travel 3.5s linear infinite; }
+/* The pulse travels its wire (offset-path set inline): CSS, never SVG SMIL, which DevTools warns on. */
+@keyframes aw-edge-travel { from { offset-distance: 0%; } to { offset-distance: 100%; } }
 .aw-edge:hover .aw-edge-glow, .aw-edge.is-hot .aw-edge-glow { opacity: 0.4; }
 .aw-edge.is-hot .aw-wire { stroke-width: calc(var(--wf-wire-width) + 1px); }
 @media (prefers-reduced-motion: reduce) {

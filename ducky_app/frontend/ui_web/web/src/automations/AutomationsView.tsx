@@ -2559,9 +2559,12 @@ export function AutomationsView() {
                     <path className="aw-edge-hit" d={d} />
                     <path className={`aw-wire aw-wire--${e.kind}`} d={d} />
                     {/* A pulse that travels the wire from node to node, as in DuckyOS. */}
-                    <path key={running ? "live" : "idle"} className="aw-edge-arrow" d="M -4 -3 L 4 0 L -4 3 Z">
-                      <animateMotion dur={running ? "0.8s" : e.kind === "each" ? "2s" : "3.5s"} repeatCount="indefinite" rotate="auto" path={d} />
-                    </path>
+                    <path
+                      key={running ? "live" : "idle"}
+                      className="aw-edge-arrow"
+                      d="M -4 -3 L 4 0 L -4 3 Z"
+                      style={{ "--aw-path": `path("${d}")`, animationDuration: running ? "0.8s" : e.kind === "each" ? "2s" : "3.5s" } as React.CSSProperties}
+                    />
                   </g>
                 );
               })}

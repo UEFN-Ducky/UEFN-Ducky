@@ -1,3 +1,5 @@
+import type { CSSProperties } from "react";
+
 import { portPoint, wirePath } from "../../automations/graphGeometry";
 import type { AutomationGraphNodeDto } from "../../types/panel";
 
@@ -28,9 +30,7 @@ export function WorkflowAppearancePreview() {
               <g key={edge.target} className={`aw-edge aw-edge--${edge.kind} aw-edge--from-${edge.from}`}>
                 <path className="aw-edge-glow" d={d} />
                 <path className={`aw-wire aw-wire--${edge.kind}`} d={d} />
-                <path className="aw-edge-arrow" d="M -4 -3 L 4 0 L -4 3 Z">
-                  <animateMotion dur="3.5s" repeatCount="indefinite" rotate="auto" path={d} />
-                </path>
+                <path className="aw-edge-arrow" d="M -4 -3 L 4 0 L -4 3 Z" style={{ "--aw-path": `path("${d}")` } as CSSProperties} />
               </g>
             );
           })}

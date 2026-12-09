@@ -1258,6 +1258,83 @@ button.setup-model-tile:focus-visible {
 .setup-scene-duck > .setup-scene-waddle {
   transform-box: fill-box;
   transform-origin: 50% 100%;
+  animation: setup-scene-waddle 0.7s ease-in-out infinite;
+}
+
+/* The scene's motion: CSS, never SVG SMIL (DevTools warns on every SMIL element). */
+.setup-scene-flow circle {
+  transform-box: view-box;
+  offset-path: var(--scene-route);
+  offset-rotate: 0deg;
+  animation: setup-scene-flow 2.4s linear infinite;
+}
+
+.setup-scene-job-lit {
+  animation: setup-scene-lit 2.4s linear infinite;
+}
+
+.setup-scene-halo {
+  animation: setup-scene-halo 3s ease-in-out infinite;
+}
+
+.setup-scene-bob {
+  animation: setup-scene-bob 2.4s ease-in-out infinite;
+}
+
+.setup-scene-spin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: setup-scene-spin 2.4s linear infinite;
+}
+
+.setup-scene-walk {
+  transform: translate(-48px, var(--scene-walk-y));
+  animation: setup-scene-walk var(--scene-walk-s) linear infinite;
+}
+
+.setup-scene-svg.is-held *,
+.setup-scene-svg.is-held {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .setup-scene-svg * {
+    animation-play-state: paused;
+  }
+}
+
+@keyframes setup-scene-flow {
+  from { offset-distance: 0%; }
+  to { offset-distance: 100%; }
+}
+
+@keyframes setup-scene-lit {
+  0% { opacity: 0; }
+  12% { opacity: 1; }
+  30%, 100% { opacity: 0; }
+}
+
+@keyframes setup-scene-halo {
+  0%, 100% { r: 44px; opacity: 0.18; }
+  50% { r: 54px; opacity: 0.04; }
+}
+
+@keyframes setup-scene-bob {
+  50% { transform: translateY(-3px); }
+}
+
+@keyframes setup-scene-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes setup-scene-walk {
+  from { transform: translate(-48px, var(--scene-walk-y)); }
+  to { transform: translate(var(--scene-walk-to), var(--scene-walk-y)); }
+}
+
+@keyframes setup-scene-waddle {
+  0%, 100% { transform: rotate(-6deg); }
+  50% { transform: rotate(6deg); }
 }
 
 /* Hover or keyboard focus: the scene holds still and this ducky hops. */

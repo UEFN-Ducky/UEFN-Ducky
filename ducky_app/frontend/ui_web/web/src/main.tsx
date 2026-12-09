@@ -23,6 +23,7 @@ import {
 } from "./remote/directTransport";
 import { RemoteDuckyBar } from "./components/RemoteDuckyBar";
 import { installAppIdle } from "./utils/appIdle";
+import { installFieldNames } from "./utils/fieldNames";
 import { installLightDraw } from "./utils/lightDraw";
 import { installStartupRefresh } from "./hooks/startupRefresh";
 
@@ -42,6 +43,8 @@ if (isDirectMode()) {
 
 // Endless glows hold still while the window sits in the background.
 installAppIdle();
+// No form field without an id or name (DevTools warns on each one).
+installFieldNames();
 // No blur and stepped animations while this PC's graphics card is full. A phone or another
 // PC looking in draws on its own card, so it never follows.
 if (!isDirectMode()) installLightDraw();
