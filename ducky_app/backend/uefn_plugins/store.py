@@ -1130,6 +1130,14 @@ def _import_plugin_from_bytes(
         ok, reason = signing.verify_download(signed_record, hashlib.sha256(data).hexdigest())
         if not ok:
             return {"ok": False, "error": reason}
+        # A compiled backend checks its signed record at load (verify_installed_record): an
+        # unsigned Store copy installs fine and then never loads. Keep the installed one.
+        if (source == "store" and manifest.get("compiled") and reason == "unsigned item"):
+            return {
+                "ok": False,
+                "error": f"The Store's copy of {pid} isn't signed yet, so it couldn't load here. "
+                "The installed version stays; try the update again later.",
+            }
     except Exception:  # noqa: BLE001 — a check that broke is not a check that passed
         logging.getLogger(__name__).warning("plugin %s: download check failed", pid, exc_info=True)
         return {"ok": False, "error": "Could not verify this download. Try again."}

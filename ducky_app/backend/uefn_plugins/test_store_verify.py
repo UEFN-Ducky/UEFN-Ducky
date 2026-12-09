@@ -13,10 +13,10 @@ from backend.store import db
 from backend.uefn_plugins import signing, store
 
 
-def _zip(pid: str) -> bytes:
+def _zip(pid: str, **extra) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("plugin.json", json.dumps({"id": pid, "kind": "plugin", "version": "1.0.0", "label": pid}))
+        zf.writestr("plugin.json", json.dumps({"id": pid, "kind": "plugin", "version": "1.0.0", "label": pid, **extra}))
         zf.writestr("backend/__init__.py", "def register(api):\n    pass\n")
     return buf.getvalue()
 
@@ -73,6 +73,15 @@ def test_a_crash_mid_write_keeps_the_old_json(tmp_path, monkeypatch) -> None:
         store._write_json(path, {"id": "new"})
     assert store._read_json(path) == {"id": "old"}
     assert sorted(p.name for p in path.parent.iterdir()) == ["plugin.json"]
+
+
+def test_an_unsigned_compiled_store_copy_is_refused(signed_store) -> None:
+    # Its compiled backend would fail the load-time license check (Tripo 1.0.5, Dec 9 2026).
+    out = store.import_plugin_from_bytes(_zip("verifydemo", compiled=True), source="store", signed_record=None)
+    assert out["ok"] is False and "isn't signed" in out["error"]
+    assert not store.plugin_dir("verifydemo").exists()
+    # Plain-source Store items without a record still install (legacy).
+    assert store.import_plugin_from_bytes(_zip("verifydemo"), source="store", signed_record=None).get("ok")
 
 
 def test_a_local_draft_without_a_record_installs_as_before(signed_store) -> None:
