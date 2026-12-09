@@ -36,6 +36,8 @@ BUILD_ZIP = textwrap.dedent('''
 
 RELEASE = textwrap.dedent('''
     CALLS, UPLOADS = [], []
+    RESULT = {"ok": True}  # what uds_release answers
+    CATALOG = {"items": []}  # what uds_public_catalog lists
     def _load_dotenv():
         pass
     def upload_with_ticket(base, key, path):
@@ -43,7 +45,7 @@ RELEASE = textwrap.dedent('''
         return f"up-{len(UPLOADS)}"
     def mcp_call(base, key, name, arguments):
         CALLS.append((name, arguments))
-        return {"ok": True}
+        return {"uds_release": RESULT, "uds_public_catalog": CATALOG}.get(name, {"ok": True})
 ''')
 
 
@@ -128,6 +130,34 @@ def test_publish_sends_six_artifacts_in_one_release(plugin, monkeypatch, capsys)
         ("macos", "aarch64"), ("macos", "x86_64")}
     win = next(a for a in args["artifacts"] if (a["os"], a["arch"]) == ("windows", "x86_64"))
     assert args["uploadId"] == win["uploadId"] and args["publish"] is True and args["name"] == "Fake"
+    assert "LIVE: fake 1.2.3 (6 platforms)" in capsys.readouterr().out
+
+
+def _publish_with(plugin, monkeypatch, *, result=None, catalog=None):
+    fake_gh(monkeypatch)
+    zips = rp.build(plugin)
+    store = rp._script(plugin, "release")
+    if result is not None:
+        store.RESULT = result
+    if catalog is not None:
+        store.CATALOG = catalog
+    monkeypatch.setattr(rp, "_script", lambda p, name: store if name == "release" else None)
+    rp.publish(plugin, zips, category="plugins", changelog="x")
+
+
+def test_a_store_tool_error_is_not_live(plugin, monkeypatch, capsys):
+    # The Store answered ok with an error text (its plugin did not respond): not a release.
+    with pytest.raises(SystemExit, match="tool error"):
+        _publish_with(plugin, monkeypatch, result={"ok": True, "text": "tool error: plugin invoke failed"})
+    assert "LIVE:" not in capsys.readouterr().out
+
+
+def test_live_only_when_the_catalog_serves_the_new_version(plugin, monkeypatch, capsys):
+    old = {"items": [{"slug": "fake", "latest_version": "1.2.2"}]}
+    with pytest.raises(SystemExit, match="still serves fake '1.2.2', not '1.2.3'"):
+        _publish_with(plugin, monkeypatch, catalog=old)
+    assert "LIVE:" not in capsys.readouterr().out
+    _publish_with(plugin, monkeypatch, catalog={"items": [{"slug": "fake", "latest_version": "1.2.3"}]})
     assert "LIVE: fake 1.2.3 (6 platforms)" in capsys.readouterr().out
 
 

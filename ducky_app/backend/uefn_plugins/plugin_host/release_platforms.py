@@ -173,10 +173,18 @@ def publish(plugin: Path, zips: list[Path], *, category: str, changelog: str) ->
             args[field] = str(manifest[src]).strip()
     result = rel.mcp_call(base, key, "uds_release", args)
     print(json.dumps(result, indent=2))
-    if result.get("ok") is False or result.get("error"):
-        raise SystemExit(result.get("error") or "release failed")
+    if result.get("ok") is False or result.get("error") or str(result.get("text") or "").startswith("tool error"):
+        raise SystemExit(result.get("error") or result.get("text") or "release failed")
+    # "ok" is not proof (a Store tool error comes back as ok text): the public catalog must serve it.
+    want = str(manifest.get("version") or "")
+    catalog = rel.mcp_call(base, key, "uds_public_catalog", {"search": pid})
+    live = next((i for i in catalog.get("items") or [] if i.get("slug") == pid), None)
+    if live is None:  # ponytail: a private plugin is not in the public catalog, so it can't be checked here
+        print(f"WARNING: {pid} is not in the public catalog (private?): its version was not checked")
+    elif str(live.get("latest_version") or "") != want:
+        raise SystemExit(f"the Store still serves {pid} {live.get('latest_version')!r}, not {want!r}: {result}")
     # The workflow's last message quotes this line: the version that went live.
-    print(f"LIVE: {pid} {manifest.get('version')} ({len(artifacts)} platforms)")
+    print(f"LIVE: {pid} {want} ({len(artifacts)} platforms)")
     return result
 
 
