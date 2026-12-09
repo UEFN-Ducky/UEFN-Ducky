@@ -555,11 +555,14 @@ class TerminalManager:
         session = self.get_session(session_id)
         if not session:
             return {"ok": False, "error": "session not found"}
+        # A background run (agents only) counts as busy and running until its end mark:
+        # a PowerShell one runs inside the shell, with no process under it to see.
+        background = session.background_alive(snapshot) is True
         return {
             "ok": True,
             "session_id": session_id,
-            "busy": session.is_busy(),
-            "running": session.has_running_command(snapshot),
+            "busy": session.is_busy() or background,
+            "running": background or session.has_running_command(snapshot),
         }
 
     def busy_state_many(self, session_ids: list[str]) -> dict[str, Any]:

@@ -6,6 +6,9 @@ import type { HeaderTerminalAction, HeaderTerminalItem } from "../contexts/AppHe
 import { tailText, useTerminalOutput } from "../components/TerminalTail";
 import { Icons } from "../icons/Icons";
 import type { TerminalShell } from "./types";
+import { refreshTerminalBusy } from "./useTerminalBusyStatuses";
+
+const BUSY_REFRESH_MS = 2000;
 
 const HOVER_MS = 250;
 const CARD_WIDTH = 360;
@@ -78,6 +81,15 @@ export function TerminalMenuRows({
   const [hover, setHover] = useState<{ id: string; rect: DOMRect } | null>(null);
   const timer = useRef(0);
   useEffect(() => () => window.clearTimeout(timer.current), []);
+  // While the menu shows, re-ask who runs: a background run can end without a push.
+  const sessionKey = terminals.map((t) => t.sessionId).join("\0");
+  useEffect(() => {
+    const ids = sessionKey ? sessionKey.split("\0") : [];
+    if (ids.length === 0) return;
+    refreshTerminalBusy(ids);
+    const every = window.setInterval(() => refreshTerminalBusy(ids), BUSY_REFRESH_MS);
+    return () => window.clearInterval(every);
+  }, [sessionKey]);
   const hovered = hover ? terminals.find((t) => t.id === hover.id) : undefined;
   return (
     <div className="terminal-header-list">
@@ -102,6 +114,9 @@ export function TerminalMenuRows({
               }}
             >
               <button type="button" className="terminal-header-item-main" onClick={() => onGoto(term.id)}>
+                {term.running ? (
+                  <span className="terminal-header-item-spinner" role="status" aria-label={`${term.name} is running`} />
+                ) : null}
                 <span className="terminal-header-item-name">{term.name}</span>
                 {term.owner ? (
                   <span className="terminal-header-item-owner" title={`Opened by ${term.owner}`}>

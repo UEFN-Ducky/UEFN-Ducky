@@ -125,6 +125,11 @@ function watch(watcher: Watcher): () => void {
   };
 }
 
+/** Ask again about *ids* now (an open terminals menu, so a run that ended without a push clears). */
+export function refreshTerminalBusy(ids: string[]): void {
+  void ask(ids.filter(Boolean));
+}
+
 function pick(ids: readonly string[]): Map<string, TerminalBusyStatus> {
   const next = new Map<string, TerminalBusyStatus>();
   for (const id of ids) {

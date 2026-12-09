@@ -84,6 +84,9 @@ it("counts this chat's terminals, opens one from the menu and deletes others wit
   expect(screen.queryByText("mine")).toBeNull();
   expect(screen.getByTitle("Opened by Child Chat")).toBeTruthy();
   expect(screen.getByText("MCP")).toBeTruthy();
+  // Only the terminal running a command spins.
+  expect(screen.getByRole("status", { name: "two is running" })).toBeTruthy();
+  expect(screen.queryByRole("status", { name: "one is running" })).toBeNull();
 
   press(screen.getByRole("button", { name: "Delete three" }));
   expect(screen.queryByText("three")).toBeNull();

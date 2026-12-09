@@ -531,7 +531,12 @@ impl Manager {
     pub fn busy_state(&self, session_id: &str, procs: &crate::proc::Table) -> Value {
         match self.get(session_id) {
             None => json!({"ok": false, "error": "session not found"}),
-            Some(session) => json!({"ok": true, "session_id": session_id, "busy": session.is_busy(), "running": running_under(procs, session.pid)}),
+            Some(session) => {
+                // A background run (agents only) counts as busy and running until its end mark:
+                // a PowerShell one runs inside the shell, with no process under it to see.
+                let background = session.background_alive(procs) == Some(true);
+                json!({"ok": true, "session_id": session_id, "busy": session.is_busy() || background, "running": background || running_under(procs, session.pid)})
+            }
         }
     }
 
