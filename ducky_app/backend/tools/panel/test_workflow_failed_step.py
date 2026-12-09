@@ -26,3 +26,26 @@ def test_the_notice_names_the_failed_step_and_its_last_output(monkeypatch) -> No
 
 def test_a_passing_run_adds_no_failure_lines() -> None:
     assert pa._failed_step_lines([{"ok": True, "label": "Tests"}]) == []
+
+
+def test_a_run_that_went_fine_wakes_only_a_ducky_waiting_for_it(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    sent: list[str] = []
+    posted: list[str] = []
+    said = {"text": "Done, it is live."}
+    monkeypatch.setattr("backend.automations.store.get_workflow", lambda wid: {"name": "Release"})
+    monkeypatch.setattr("backend.agent.a2a_client.send_notice", lambda **kw: sent.append(kw["body"]))
+    monkeypatch.setattr("frontend.ui_web.chats.conversations.load_conversation",
+                        lambda cid: SimpleNamespace(messages=[{"role": "assistant", "content": said["text"]}]))
+    monkeypatch.setattr("frontend.ui_web.chats.saves.append_message", lambda conv, msg: posted.append(msg["content"]))
+
+    pa._tell_caller("lead", "wf", {"ok": True, "run": "abc123"})
+    assert len(posted) == 1 and not sent
+
+    said["text"] = "Started it.\n\nWAITING: release run `abc123`."
+    pa._tell_caller("lead", "wf", {"ok": True, "run": "abc123"})
+    assert len(sent) == 1
+
+    pa._tell_caller("lead", "wf", {"ok": False, "error": "boom", "run": "zzz"})
+    assert len(sent) == 2 and len(posted) == 1

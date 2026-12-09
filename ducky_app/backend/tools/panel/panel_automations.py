@@ -836,6 +836,28 @@ def _failed_step_lines(steps: Any) -> list[str]:
     return lines
 
 
+def _waits_for(messages: list[dict[str, Any]], run: str) -> bool:
+    """The chat's last ducky reply ended its turn on ``WAITING: <this run>``."""
+    said = next((m.get("content") for m in reversed(messages) if m.get("role") == "assistant"), "")
+    text = said if isinstance(said, str) else json.dumps(said, default=str)
+    return bool(run) and "WAITING" in text and run in text
+
+
+def _quietly_posted(chat_id: str, run: str, body: str) -> bool:
+    """A run that went fine lands in the chat without a turn (a turn resends the whole chat),
+    unless the ducky said it waits for it. False: wake it as before."""
+    import time
+
+    from frontend.ui_web.chats.conversations import load_conversation
+    from frontend.ui_web.chats.saves import append_message
+
+    conv = load_conversation(chat_id)
+    if conv is None or _waits_for(list(conv.messages or []), run):
+        return False
+    append_message(conv, {"role": "user", "content": body, "ts": time.time()})
+    return True
+
+
 def _tell_caller(chat_id: str, workflow_id: str, out: dict[str, Any]) -> None:
     """A background run ended: one notice to the chat that started it (wakes its ducky when idle)."""
     if not chat_id:
@@ -853,6 +875,8 @@ def _tell_caller(chat_id: str, workflow_id: str, out: dict[str, Any]) -> None:
     if out.get("outputs"):
         lines.append("Outputs: " + json.dumps(out["outputs"], default=str)[:2000])
     try:
+        if out.get("ok") and _quietly_posted(chat_id, str(out.get("run") or ""), "\n".join(lines)):
+            return
         from backend.agent.a2a_client import send_notice
 
         send_notice(sender_conv_id=f"workflow:{workflow_id}", receiver_conv_id=chat_id, body="\n".join(lines))
@@ -879,10 +903,12 @@ async def run_workflow(
 
     Returns at once with {ok, run_id, status:"running"}: the run goes on by itself (only the
     workflow bar's Stop ends it) and the calling chat gets one "[Workflow] ... finished" message
-    when it ends, so keep talking meanwhile. wait=true blocks and returns the whole result.
+    when it ends (one that went fine starts your turn only if you ended on WAITING: <its
+    run_id>), so keep talking meanwhile. wait=true blocks and returns the whole result.
 
     A plugin release workflow (its Find the plugin repo step) holds that plugin while it
-    runs: a second release run of the same plugin is refused with the running one's id.
+    runs: a second release run of the same plugin is queued (status queued, its own run_id)
+    and starts from main when the running one ends.
     plan_step_id: the plan step this run does; the run id is noted on it.
 
     From chat: pass the user's request after a workflow reference as prompt, and

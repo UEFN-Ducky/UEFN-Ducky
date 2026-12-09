@@ -774,8 +774,49 @@ async fn tell_caller(api: &Api, chat: &str, workflow_id: &str, out: &Value) {
     if truthy(&out["outputs"]) {
         lines.push(format!("Outputs: {}", dumps_ascii(&out["outputs"]).chars().take(2000).collect::<String>()));
     }
+    let text = lines.join("\n");
+    // A run that went fine is news for the person, not work for the ducky: it lands in the
+    // chat without a turn (a turn resends the whole chat), unless the ducky said it waits for it.
+    if ok {
+        let said = crate::agent::teams::tools::chat_with_messages(api, chat).await.ok().flatten();
+        let messages = said.as_ref().and_then(|conv| conv["messages"].as_array()).map(Vec::as_slice).unwrap_or_default();
+        if !waits_for(messages, &arg_str(out, "run")) {
+            let note = json!({"role": "user", "content": text, "ts": crate::store::now()});
+            if crate::agent::teams::tools::append_message(api, chat, note).await == Ok(true) {
+                return;
+            }
+        }
+    }
     if let Ok(mail) = crate::agent::teams::broker::shared(api).await {
-        let _ = mail.notice(&format!("workflow:{workflow_id}"), chat, &lines.join("\n"), crate::store::now()).await;
+        let _ = mail.notice(&format!("workflow:{workflow_id}"), chat, &text, crate::store::now()).await;
+    }
+}
+
+/// The chat's last ducky reply ended its turn on `WAITING: <this run>`.
+fn waits_for(messages: &[Value], run: &str) -> bool {
+    let last = messages.iter().rev().find(|m| m["role"] == "assistant");
+    let said = last.map(|m| m["content"].as_str().map(str::to_string).unwrap_or_else(|| m["content"].to_string())).unwrap_or_default();
+    !run.is_empty() && said.contains("WAITING") && said.contains(run)
+}
+
+/// Plugin releases this app started and is still running, each with at most one request
+/// queued behind it: the newest wins, and it builds from main as main is when it starts.
+static RELEASES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Option<(Value, Value)>>>> = std::sync::LazyLock::new(Default::default);
+
+fn releases() -> std::sync::MutexGuard<'static, HashMap<String, Option<(Value, Value)>>> {
+    RELEASES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The release of `plugin` ended: start the one queued behind it, if any.
+fn start_queued(plugin: &str) {
+    if plugin.is_empty() {
+        return;
+    }
+    if let Some((args, who)) = releases().remove(plugin).flatten() {
+        tokio::spawn(async move {
+            let run: std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send>> = Box::pin(async move { run_workflow(&args, &who).await });
+            let _ = run.await;
+        });
     }
 }
 
@@ -799,7 +840,7 @@ async fn run_workflow(args: &Value, who: &Value) -> Answer {
     let wait = arg_bool(args, "wait");
     let chat = conv(who);
     let caller = Some(arg_str(args, "caller_conv_id").trim().to_string()).filter(|c| !c.is_empty()).unwrap_or_else(|| chat.clone());
-    let run_id = short_id();
+    let run_id = Some(arg_str(args, "_queued_run_id")).filter(|r| !r.is_empty()).unwrap_or_else(short_id);
     if !wait {
         reveal(&api, &wid, "saved", &[], false, "");
     }
@@ -823,9 +864,17 @@ async fn run_workflow(args: &Value, who: &Value) -> Answer {
         let _held = crate::plugins::releases::RELEASE_START.lock().await;
         let busy = crate::plugins::releases::release_busy(api.clone(), &plugin, "").await?;
         if !busy.is_empty() {
+            if let Some(slot) = releases().get_mut(&plugin) {
+                // A fix pushed mid-release: one run after this one, not a refusal and a retry turn.
+                let mut queued = args.clone();
+                queued["_queued_run_id"] = json!(run_id);
+                *slot = Some((queued, who.clone()));
+                return Ok(json!({"ok": true, "run_id": run_id, "status": "queued", "workflow": wid, "note": format!("{plugin}: {busy}. This run starts from main when that one ends (a newer request replaces it); you hear when it finishes.")}));
+            }
             return Ok(json!({"ok": false, "error": format!("{plugin}: {busy}. Wait for it or stop it first.")}));
         }
         let running = begin();
+        releases().insert(plugin.clone(), None);
         if release_run_seen(&wid, &run_id, &running).await {
             let clone = plugin_repo(&plugin).await;
             crate::plugins::releases::start_release_run(api.clone(), &plugin, &wid, &run_id, &caller, &arg_str(args, "plan_step_id"), &clone).await?;
@@ -837,10 +886,12 @@ async fn run_workflow(args: &Value, who: &Value) -> Answer {
         tokio::spawn(async move {
             let out = running.await.unwrap_or_else(|why| json!({"ok": false, "error": why.to_string(), "id": wid2, "run": rid}));
             tell_caller(&api, &caller, &wid2, &out).await;
+            start_queued(&plugin);
         });
         return Ok(json!({"ok": true, "run_id": run_id, "status": "running", "workflow": wid}));
     }
     let out = running.await.unwrap_or_else(|why| json!({"ok": false, "error": why.to_string(), "id": wid, "run": run_id}));
+    start_queued(&plugin);
     if truthy(&out["ok"]) {
         reveal(&api, &wid, "saved", &[], false, "");
     }
@@ -979,6 +1030,32 @@ mod tests {
         for name in tools().into_keys() {
             assert!(crate::tools::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
+    }
+
+    #[test]
+    fn only_a_run_the_ducky_waits_for_wakes_it() {
+        let said = |text: &str| vec![json!({"role": "assistant", "content": text}), json!({"role": "user", "content": "[Workflow] x finished"})];
+        assert!(waits_for(&said("Started it.\n\nWAITING: release run `abc123`."), "abc123"));
+        assert!(!waits_for(&said("WAITING: release run `abc123`."), "zzz999"));
+        assert!(!waits_for(&said("Done, it is live."), "abc123"));
+        assert!(!waits_for(&said("WAITING: run abc123"), ""));
+        assert!(!waits_for(&[], "abc123"));
+        let blocks = vec![json!({"role": "assistant", "content": [{"type": "text", "text": "WAITING: run abc123"}]})];
+        assert!(waits_for(&blocks, "abc123"));
+    }
+
+    #[tokio::test]
+    async fn a_release_asked_for_while_one_runs_is_queued_once() {
+        releases().insert("queue-test".into(), None);
+        for n in 0..2 {
+            let args = json!({"workflow_id": "w", "prompt": format!("fix {n}")});
+            *releases().get_mut("queue-test").unwrap() = Some((args, json!({})));
+        }
+        assert_eq!(releases()["queue-test"].as_ref().unwrap().0["prompt"], "fix 1");
+        releases().insert("queue-test".into(), None);
+        start_queued("queue-test");
+        assert!(!releases().contains_key("queue-test"));
+        start_queued("");
     }
 
     #[test]

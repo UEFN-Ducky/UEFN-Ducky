@@ -640,7 +640,7 @@ fn not_found(given: &Value, name: &str) -> String {
 }
 
 /// The chat with its messages.
-async fn chat_with_messages(api: &Api, id: &str) -> Result<Option<Value>, String> {
+pub(crate) async fn chat_with_messages(api: &Api, id: &str) -> Result<Option<Value>, String> {
     let repo = api.repos.chats().await.map_err(err)?;
     let who = api.repos.who().await.map_err(err)?;
     repo.conv_get(who, id.to_string(), None, true).await.map_err(err)
