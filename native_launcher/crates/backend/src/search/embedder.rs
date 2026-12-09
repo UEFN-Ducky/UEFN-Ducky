@@ -28,7 +28,7 @@ pub fn model_dir() -> Option<PathBuf> {
         candidates.push(dir);
     }
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
-        candidates.push(exe_dir.join("_internal").join("models").join("search"));
+        candidates.push(crate::bundle_dir(&exe_dir).join("models").join("search"));
         candidates.push(exe_dir.join("models").join("search"));
     }
     // Source checkout: build/fetch_search_model.py writes here.

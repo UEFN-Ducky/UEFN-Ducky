@@ -331,7 +331,7 @@ fn listener_source() -> Option<(PathBuf, bool)> {
         }
     }
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-    let bundled = exe_dir.into_iter().flat_map(|d| [d.join("_internal").join("bundle").join("uefn_listener"), d.join("bundle").join("uefn_listener")]);
+    let bundled = exe_dir.into_iter().flat_map(|d| [crate::bundle_dir(&d).join("bundle").join("uefn_listener"), d.join("bundle").join("uefn_listener")]);
     if let Some(p) = bundled.into_iter().find(|p| has(p)) {
         return Some((p, true));
     }

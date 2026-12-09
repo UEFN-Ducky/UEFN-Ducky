@@ -33,7 +33,10 @@ const CURRENT_FILE: &str = "current.json";
 /// A version started this many times without reaching ready is bad: starts skip it.
 const MAX_UNREADY_STARTS: i64 = 2;
 /// The programs an app folder runs; a running one keeps the folder from being swapped.
-const EXE_NAMES: [&str; 4] = [APP_EXE, "UEFN-Ducky-Bridge.exe", "Ducky-Launcher.exe", "Ducky-Backend.exe"];
+/// Both layouts: `UEFN-Ducky.exe` is the Python app (older) or the launcher, with the Python
+/// app in `host/` (newer); `Ducky-Launcher.exe` is the window (older) or its old name.
+const EXE_NAMES: [&str; 6] =
+    [APP_EXE, "UEFN-Ducky-Bridge.exe", "Ducky-Launcher.exe", "Ducky-Backend.exe", "host/UEFN-Ducky.exe", "host/UEFN-Ducky-Bridge.exe"];
 
 /// `parse_version`: `major.minor.patch`, nothing else.
 pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
@@ -274,6 +277,34 @@ pub(crate) mod tests {
         assert!(!in_use(&versions.stable()));
         discard(&versions.next());
         assert!(!versions.next().exists());
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    /// An update from the older layout (the Python app at the root) to the newer one (the
+    /// launcher is `UEFN-Ducky.exe`, the Python app in `host/`): both are ready versions, and
+    /// a program running from either keeps its folder from being swapped.
+    #[cfg(windows)]
+    #[test]
+    fn the_old_and_the_new_layout_are_both_versions_and_both_held_while_running() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let versions = temp("layouts");
+        let (old, new) = (versions.stable(), versions.next());
+        ready(&old, "1.0.0");
+        fs::write(old.join("Ducky-Launcher.exe"), b"exe").unwrap();
+        ready(&new, "1.1.0");
+        fs::create_dir_all(new.join("host")).unwrap();
+        fs::write(new.join("host").join(APP_EXE), b"exe").unwrap();
+        assert!(is_ready(&old) && is_ready(&new));
+        assert_eq!(versions.ready_versions()[0].1, new);
+        // Windows holds a running EXE: no write access, as a share mode of 0 here.
+        let hold = |path: PathBuf| fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
+        assert!(!in_use(&old) && !in_use(&new));
+        let running = hold(old.join("Ducky-Launcher.exe"));
+        assert!(in_use(&old) && !in_use(&new));
+        drop(running);
+        let plugin_host = hold(new.join("host").join(APP_EXE));
+        assert!(in_use(&new) && !in_use(&old), "the plugin host in host/ holds the new folder");
+        drop(plugin_host);
         let _ = fs::remove_dir_all(versions.root.parent().unwrap());
     }
 

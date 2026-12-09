@@ -79,6 +79,21 @@ use tokio::net::TcpListener;
 /// The supervisor contract version this backend speaks.
 pub const PROTOCOL: i64 = 1;
 
+/// The folder the Python app (`UEFN-Ducky.exe --plugin-host`) and its payload live in, under
+/// an install that names the launcher `UEFN-Ducky.exe` (one image name for every process).
+pub const HOST_DIR: &str = "host";
+
+/// The PyInstaller payload of the install in `exe_dir`: `host/_internal`, else `_internal`
+/// (the layout before the Python app moved into `host/`).
+pub fn bundle_dir(exe_dir: &std::path::Path) -> PathBuf {
+    let host = exe_dir.join(HOST_DIR).join("_internal");
+    if host.is_dir() {
+        host
+    } else {
+        exe_dir.join("_internal")
+    }
+}
+
 /// Ducky's data folder, where the Python backend looks for it (`frontend/app_paths.py`):
 /// `%LOCALAPPDATA%\UEFN-Ducky`, `$XDG_DATA_HOME/UEFN-Ducky`, or
 /// `~/Library/Application Support/UEFN-Ducky`.

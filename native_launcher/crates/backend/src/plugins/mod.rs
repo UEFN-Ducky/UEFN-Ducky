@@ -102,8 +102,15 @@ pub fn host_command(named: Option<&str>, python: Option<PathBuf>, app_dir: Optio
     if let (Some(python), Some(app_dir)) = (python, app_dir) {
         return Some(sidecar::HostCommand::python(python, app_dir));
     }
-    let app = beside?.with_file_name(if cfg!(windows) { "UEFN-Ducky.exe" } else { "UEFN-Ducky" });
-    app.is_file().then(|| sidecar::HostCommand::app(app))
+    // `host/UEFN-Ducky.exe` first (the launcher took the root's name, so every Ducky process
+    // is one Task Manager app), then the older layout's sibling; never this EXE itself.
+    let beside = beside?;
+    let name = if cfg!(windows) { "UEFN-Ducky.exe" } else { "UEFN-Ducky" };
+    let dir = beside.parent()?;
+    [dir.join(crate::HOST_DIR).join(name), dir.join(name)]
+        .into_iter()
+        .find(|app| app.is_file() && *app != beside)
+        .map(sidecar::HostCommand::app)
 }
 
 /// One account change for the plugin hosts: `(before, after)` account keys.
@@ -492,7 +499,18 @@ mod tests {
         assert_eq!(host_command(None, py, None, me.clone()), None);
         let exe = tmp.join(if cfg!(windows) { "UEFN-Ducky.exe" } else { "UEFN-Ducky" });
         std::fs::write(&exe, b"").unwrap();
-        assert_eq!(host_command(Some("rust"), None, None, me), Some(sidecar::HostCommand::app(exe)));
+        assert_eq!(host_command(Some("rust"), None, None, me.clone()), Some(sidecar::HostCommand::app(exe.clone())));
+        // The launcher named UEFN-Ducky.exe never runs itself as the host.
+        assert_eq!(host_command(None, None, None, Some(exe.clone())), None);
+        // The new layout: the Python app in host/ wins over the sibling.
+        let hosted = tmp.join(crate::HOST_DIR).join(exe.file_name().unwrap());
+        std::fs::create_dir_all(hosted.parent().unwrap()).unwrap();
+        std::fs::write(&hosted, b"").unwrap();
+        assert_eq!(host_command(None, None, None, me), Some(sidecar::HostCommand::app(hosted.clone())));
+        assert_eq!(host_command(None, None, None, Some(exe)), Some(sidecar::HostCommand::app(hosted)));
+        std::fs::create_dir_all(tmp.join(crate::HOST_DIR).join("_internal")).unwrap();
+        assert_eq!(crate::bundle_dir(&tmp), tmp.join(crate::HOST_DIR).join("_internal"));
+        assert_eq!(crate::bundle_dir(&tmp.join("old")), tmp.join("old").join("_internal"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

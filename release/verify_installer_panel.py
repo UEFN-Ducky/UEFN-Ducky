@@ -16,6 +16,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 LAUNCHER = "Ducky-Launcher.exe"
+# The window's name: the launcher runs as UEFN-Ducky.exe (its backend and the plugin host in
+# host\ too, one Task Manager app); Ducky-Launcher.exe stays for older shortcuts.
+WINDOW = "UEFN-Ducky.exe"
+HOST = Path("host") / "UEFN-Ducky.exe"
 LOADER_DLL = "WebView2Loader.dll"  # loaded at start: the launcher cannot run without it
 BACKEND = "Ducky-Backend.exe"
 # Run against the Ducky-Backend this installer ships: every method the panel calls is
@@ -41,20 +45,23 @@ def _signature_status(path: Path) -> str:
 
 def check_launcher(app: Path, version: str, *, signed: bool,
                    run=subprocess.run, signature=_signature_status) -> None:
-    """The native launcher and its dll beside UEFN-Ducky.exe, always (no build ships
-    without them): signed when the release is, and ``--version`` prints the app version."""
-    exe = app / LAUNCHER
-    if not exe.is_file():
-        raise RuntimeError(f"{LAUNCHER} missing from the installer payload")
+    """The native launcher (as UEFN-Ducky.exe and Ducky-Launcher.exe) and its dll, always
+    (no build ships without them): signed when the release is, and ``--version`` prints the
+    app version."""
+    for name in (WINDOW, LAUNCHER):
+        if not (app / name).is_file():
+            raise RuntimeError(f"{name} missing from the installer payload")
     if not (app / LOADER_DLL).is_file():
         raise RuntimeError(f"{LAUNCHER} ships without {LOADER_DLL} beside it")
-    if signed and (status := signature(exe)) != "Valid":
-        raise RuntimeError(f"{LAUNCHER} is not signed (Authenticode status {status})")
-    result = run([str(exe), "--version"], capture_output=True, text=True, timeout=30, check=False)
-    printed = (result.stdout or "").strip()
-    if result.returncode != 0 or printed != version:
-        raise RuntimeError(f"{LAUNCHER} --version: exit={result.returncode}, printed {printed!r}, want {version!r}")
-    print(f"PASS: {LAUNCHER} + {LOADER_DLL} present{', signed' if signed else ''}, --version {version}", flush=True)
+    for name in (WINDOW, LAUNCHER):
+        exe = app / name
+        if signed and (status := signature(exe)) != "Valid":
+            raise RuntimeError(f"{name} is not signed (Authenticode status {status})")
+        result = run([str(exe), "--version"], capture_output=True, text=True, timeout=30, check=False)
+        printed = (result.stdout or "").strip()
+        if result.returncode != 0 or printed != version:
+            raise RuntimeError(f"{name} --version: exit={result.returncode}, printed {printed!r}, want {version!r}")
+    print(f"PASS: {WINDOW} + {LAUNCHER} + {LOADER_DLL} present{', signed' if signed else ''}, --version {version}", flush=True)
 
 
 def check_backend(app: Path, run=subprocess.run) -> None:
@@ -82,8 +89,8 @@ def check_launch_targets(iss: str) -> None:
 
     innoextract cannot give back the compiled script, so this reads the .iss the engine
     was built from (the release builds it from this checkout)."""
-    if f'#define MyLauncherExeName "{LAUNCHER}"' not in iss:
-        raise RuntimeError(f"installer script does not define MyLauncherExeName as {LAUNCHER}")
+    if f'#define MyLauncherExeName "{WINDOW}"' not in iss:
+        raise RuntimeError(f"installer script does not define MyLauncherExeName as {WINDOW}")
     lines = iss.splitlines()
     shortcuts = [l for l in lines if l.startswith('Name: "{auto')]
     commands = [l for l in lines if l.startswith("Root: HKA;") and "\\command" in l]
@@ -91,11 +98,11 @@ def check_launch_targets(iss: str) -> None:
         raise RuntimeError("installer script lost its shortcuts or Open with commands")
     for line in shortcuts:
         if 'Filename: "{app}\\{#MyLauncherExeName}"' not in line:
-            raise RuntimeError(f"shortcut does not start {LAUNCHER}: {line}")
+            raise RuntimeError(f"shortcut does not start {WINDOW}: {line}")
     for line in commands:
         if '""{app}\\{#MyLauncherExeName}""' not in line:
-            raise RuntimeError(f"Open with command does not start {LAUNCHER}: {line}")
-    print(f"PASS: shortcuts and Open with start {LAUNCHER}", flush=True)
+            raise RuntimeError(f"Open with command does not start {WINDOW}: {line}")
+    print(f"PASS: shortcuts and Open with start {WINDOW}", flush=True)
 
 
 def expect_signed(app: Path, signed: bool | None, signature=_signature_status) -> bool:
@@ -124,11 +131,12 @@ def verify(extractor: Path, engine: Path, *, version: str = "", signed: bool | N
             [str(extractor), "--silent", "--extract", "--output-dir", str(root), str(engine)],
             timeout=300, check=True,
         )
-        exe = root / "app" / "UEFN-Ducky.exe"
-        panel = root / "app" / "_internal" / "frontend" / "ui_web" / "web" / "dist"
+        exe = root / "app" / WINDOW
+        panel = root / "app" / "host" / "_internal" / "frontend" / "ui_web" / "web" / "dist"
         output = root / "result.json"
         run_check(exe, "--verify-panel", output, succeeds=True)
-        run_check(exe, "--runtime-smoke", output, succeeds=True)
+        # The smoke is the Python app's own (the frozen plugin host), in host\.
+        run_check(root / "app" / HOST, "--runtime-smoke", output, succeeds=True)
         print("PASS: extracted installer, strict asset check and frozen plugin host", flush=True)
         check_launcher(root / "app", version, signed=expect_signed(root / "app", signed))
         check_backend(root / "app")

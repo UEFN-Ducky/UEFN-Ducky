@@ -68,6 +68,8 @@ mod tests {
         assert_eq!(parse(os(&["Ducky-Launcher.exe", "--backend"])), Command::Backend(vec![]));
         assert_eq!(parse(os(&["Ducky-Launcher.exe", "--backend", "--port", "4200"])), Command::Backend(words(&["--port", "4200"])));
         assert_eq!(parse(os(&["Ducky-Launcher.exe", "mcp"])), Command::Backend(words(&["mcp"])));
+        // IDE configs that still run `UEFN-Ducky.exe bridge`: that name is this binary now.
+        assert_eq!(parse(os(&["UEFN-Ducky.exe", "bridge", "--port", "8765"])), Command::Backend(words(&["bridge", "--port", "8765"])));
         assert_eq!(parse(os(&["Ducky-Launcher.exe", "--browser-relock", "42"])), Command::Backend(words(&["--browser-relock", "42"])));
         assert_eq!(parse(os(&["x.exe", "C:/a.verse", "--backend"])), Command::Launch(os(&["C:/a.verse", "--backend"])), "only as the first argument");
     }

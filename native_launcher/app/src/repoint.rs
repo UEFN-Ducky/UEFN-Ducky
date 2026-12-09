@@ -64,9 +64,20 @@ pub fn pointer_launcher(file: &Path, base: &Path) -> Option<Pointer> {
         return None;
     }
     // `join` keeps an absolute `dir` as it is.
-    let exe = base.join(dir).join(LAUNCHER_EXE);
+    let exe = window_exe(&base.join(dir));
     let version = v.get("version").and_then(Value::as_str).unwrap_or("").trim().to_string();
     (exe.is_file() && looks_like_exe(&exe)).then_some(Pointer { exe, version })
+}
+
+/// The window EXE of the install in `dir`: `UEFN-Ducky.exe` once the Python app moved into
+/// `host/` (every Ducky process then has one image name, one Task Manager app), else the
+/// older layout's `Ducky-Launcher.exe`.
+pub fn window_exe(dir: &Path) -> PathBuf {
+    if dir.join(backend::HOST_DIR).join(STUB_EXE).is_file() {
+        dir.join(STUB_EXE)
+    } else {
+        dir.join(LAUNCHER_EXE)
+    }
 }
 
 /// A zero-filled or cut-short EXE makes Windows say "This app can't run on your PC": never
@@ -230,9 +241,18 @@ pub fn before_start(
         return None;
     }
     match root_decision(exe, hopped, app_data, own_version) {
-        Root::RunHere => None,
+        Root::RunHere => renamed(exe).map(|target| Spawn::hop(target, args)),
         Root::Exec(target) => Some(Spawn::hop(target, args)),
     }
+}
+
+/// `Ducky-Launcher.exe` in a folder whose window is `UEFN-Ducky.exe` now (old shortcuts, the
+/// Run key, an older root's hop): that EXE, so the window keeps the one image name. It is
+/// never named Ducky-Launcher.exe, so this hops at most once.
+fn renamed(exe: &Path) -> Option<PathBuf> {
+    let named_launcher = exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case(LAUNCHER_EXE));
+    let window = window_exe(exe.parent()?);
+    (named_launcher && window.as_path() != exe && looks_like_exe(&window)).then_some(window)
 }
 
 #[cfg(test)]
@@ -323,6 +343,29 @@ mod tests {
 
     fn args() -> Vec<OsString> {
         ["uefn-ducky://a", "--background", "C:/a b.verse"].map(OsString::from).to_vec()
+    }
+
+    #[test]
+    fn the_new_layout_starts_the_window_named_uefn_ducky() {
+        let l = Layout::new("renamed");
+        let ver = l.version.parent().unwrap().to_path_buf();
+        let (window, host) = (ver.join(STUB_EXE), ver.join(backend::HOST_DIR).join(STUB_EXE));
+        touch(&window);
+        l.pointer(r#"{"version":"1.2.472","dir":"versions/app-1.2.472"}"#);
+        // The older layout (no host/): Ducky-Launcher.exe is the window.
+        assert_eq!(window_exe(&ver), l.version);
+        assert_eq!(l.decide(false), Root::Exec(l.version.clone()));
+        // The Python app in host/: the root hops straight to UEFN-Ducky.exe.
+        touch(&host);
+        assert_eq!(window_exe(&ver), window);
+        assert_eq!(l.decide(false), Root::Exec(window.clone()));
+        // An old shortcut (or an older root's hop) naming that version's Ducky-Launcher.exe.
+        let hop = before_start(&l.version, &args(), true, false, &l.app_data, OWN, || String::new(), || false);
+        assert_eq!(hop, Some(Spawn::hop(window.clone(), &args())));
+        // UEFN-Ducky.exe itself runs here, and a launcher started by another never hops.
+        assert!(before_start(&window, &args(), true, false, &l.app_data, OWN, || String::new(), || false).is_none());
+        assert!(before_start(&l.version, &args(), true, true, &l.app_data, OWN, || String::new(), || false).is_none());
+        l.drop_all();
     }
 
     #[test]

@@ -66,6 +66,19 @@ def test_old_bridge_configs_run_ducky_backend_mcp(tmp_path, monkeypatch):
     assert launcher.run_bridge() == 1  # no Ducky-Backend: a clear failure, never the old Python bridge
 
 
+def test_the_python_app_in_host_finds_the_install_one_folder_up(tmp_path, monkeypatch):
+    """The launcher is the install's UEFN-Ducky.exe; the Python app runs from host/."""
+    monkeypatch.delenv("DUCKY_BACKEND_EXE", raising=False)
+    suffix = ".exe" if sys.platform == "win32" else ""
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "host" / "UEFN-Ducky.exe"))
+    assert launcher.app_dir() == tmp_path
+    assert launcher._backend_exe() == tmp_path / f"Ducky-Backend{suffix}"
+    # The older layout: everything beside the Python app.
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "UEFN-Ducky.exe"))
+    assert launcher.app_dir() == tmp_path
+    assert launcher.app_dir(str(tmp_path / "app" / "UEFN-Ducky.exe")) == tmp_path / "app"
+
+
 def test_ducky_options_and_files_are_not_python_style():
     for argv in (["x"], ["x", "--backend"], ["x", "--background"], ["x", "C:/a/b.verse"],
                  ["x", "uefn-ducky://store"], ["x", "agent-host"], ["x", "-"]):

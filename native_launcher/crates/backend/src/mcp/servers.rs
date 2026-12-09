@@ -621,7 +621,7 @@ pub fn new_block(pid: &str, label: &str, description: &str, command: &str, args:
 pub fn bundled_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
-        candidates.push(exe_dir.join("_internal").join("frontend").join("mcp_plugins"));
+        candidates.push(crate::bundle_dir(&exe_dir).join("frontend").join("mcp_plugins"));
         candidates.push(exe_dir.join("frontend").join("mcp_plugins"));
     }
     candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ducky_app/frontend/mcp_plugins"));

@@ -600,9 +600,10 @@ def package_setup(setup: Path, *, require_sign: bool, ps1_args: list[str] | None
 
 
 def payload_exes(version: str) -> list[Path]:
-    """The EXEs of the one-dir build: dist/UEFN-Ducky-<v>/UEFN-Ducky.exe and the bridge."""
+    """The EXEs of the one-dir build: dist/UEFN-Ducky-<v>/UEFN-Ducky.exe (the launcher), the
+    backend, and host/ (the Python app and the bridge)."""
     folder = ROOT / "dist" / f"UEFN-Ducky-{version}"
-    exes = sorted(folder.glob("*.exe"))
+    exes = sorted([*folder.glob("*.exe"), *folder.glob("host/*.exe")])
     if not any(p.name == "UEFN-Ducky.exe" for p in exes):
         raise SystemExit(f"Build output missing: {folder / 'UEFN-Ducky.exe'}")
     return exes

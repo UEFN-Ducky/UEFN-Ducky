@@ -81,7 +81,8 @@ if ($DoEngine) {
 
     # The app being packed must carry the Store's signing public key, or its Store
     # installs would go unverified. Releases fetch it before freezing the app.
-    $ShippedKey = Join-Path $AppDir "_internal\backend\uefn_plugins\store_signing_key.json"
+    # The Python app (and its _internal) sits in host\ since the launcher took UEFN-Ducky.exe.
+    $ShippedKey = Join-Path $AppDir "host\_internal\backend\uefn_plugins\store_signing_key.json"
     if (-not (Test-StoreSigningKey $ShippedKey)) {
         Write-Error ("Refusing to build the installer: $AppDir doesn't carry the Store's signing key. " +
             "Release builds fetch it from the Store before building the app; build the release with " +

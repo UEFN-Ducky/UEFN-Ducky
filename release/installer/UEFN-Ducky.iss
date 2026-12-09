@@ -6,8 +6,9 @@
 #ifndef MyAppVersion
   #error Pass /DMyAppVersion=x.y.z (use release/installer/make_release_installer.ps1)
 #endif
-; One-dir build: MyAppDir is the folder PyInstaller produced (UEFN-Ducky.exe,
-; UEFN-Ducky-Bridge.exe, and the payload they share). The whole folder installs.
+; One-dir build: MyAppDir is dist\UEFN-Ducky-x.y.z: the launcher as UEFN-Ducky.exe (and
+; Ducky-Launcher.exe), Ducky-Backend.exe, and host\ (the PyInstaller folder: the plugin
+; host's UEFN-Ducky.exe, UEFN-Ducky-Bridge.exe, _internal). The whole folder installs.
 #ifndef MyAppDir
   #error Pass /DMyAppDir=<absolute path to dist\UEFN-Ducky-x.y.z>
 #endif
@@ -21,9 +22,10 @@
 #define MyAppPublisher "UEFN Ducky"
 #define MyAppURL "https://uefnducky.org"
 #define MyAppExeName "UEFN-Ducky.exe"
-; What shortcuts and Open with start: the native launcher, installed beside MyAppExeName
-; (with its WebView2Loader.dll) by the whole-folder [Files] entry. Icons stay on MyAppExeName.
-#define MyLauncherExeName "Ducky-Launcher.exe"
+; What shortcuts and Open with start: the native launcher, which is MyAppExeName itself now
+; (the window, its backend and the plugin host all run as UEFN-Ducky.exe: one Task Manager
+; app). Ducky-Launcher.exe stays beside it for shortcuts made by older Setups.
+#define MyLauncherExeName "UEFN-Ducky.exe"
 ; NEVER change this GUID — it must stay identical across every release AND match
 ; INNO_APP_ID in frontend/install_info.py. Same AppId is what makes a newer
 ; Setup run as an in-place upgrade (same folder, same uninstall entry) instead of
@@ -102,6 +104,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; closed every Ducky process before this runs.
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\_internal"
+Type: filesandordirs; Name: "{app}\host\_internal"
+; The Python app moved into host\: the older layout's bridge at the root cannot start
+; without the root _internal deleted above.
+Type: files; Name: "{app}\UEFN-Ducky-Bridge.exe"
 
 [Files]
 ; Whole one-dir payload. recursesubdirs+createallsubdirs keeps _internal/ intact —

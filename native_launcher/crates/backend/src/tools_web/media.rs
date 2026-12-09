@@ -55,7 +55,7 @@ fn bundled_dir() -> Option<PathBuf> {
         roots.extend(std::env::var_os("DUCKY_FFMPEG_DIR").filter(|d| !d.is_empty()).map(PathBuf::from));
     }
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
-        roots.push(exe_dir.join("_internal").join("tools").join("ffmpeg"));
+        roots.push(crate::bundle_dir(&exe_dir).join("tools").join("ffmpeg"));
         roots.push(exe_dir.join("tools").join("ffmpeg"));
     }
     roots.into_iter().find(|d| d.join("ffmpeg.exe").is_file() && d.join("ffprobe.exe").is_file())

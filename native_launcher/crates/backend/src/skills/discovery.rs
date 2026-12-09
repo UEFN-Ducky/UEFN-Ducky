@@ -94,7 +94,7 @@ pub fn bundled_dir() -> Option<PathBuf> {
     }
     let mut candidates = Vec::new();
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
-        candidates.push(exe_dir.join("_internal").join("frontend").join(SKILL_PACKS_DIR));
+        candidates.push(crate::bundle_dir(&exe_dir).join("frontend").join(SKILL_PACKS_DIR));
         candidates.push(exe_dir.join("frontend").join(SKILL_PACKS_DIR));
     }
     candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ducky_app/frontend").join(SKILL_PACKS_DIR));

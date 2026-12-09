@@ -127,11 +127,12 @@ pub fn blocks_navigation(navigated: bool, uri: &str) -> bool {
 }
 
 /// The panel's built web UI for a backend EXE, as `webview_app._web_root` finds it: the
-/// PyInstaller `_internal` folder, a flat (Nuitka) layout, or a source checkout.
+/// PyInstaller `_internal` folder (`host/_internal` once the Python app moved there), a flat
+/// (Nuitka) layout, or a source checkout.
 pub fn web_dist(backend_exe: &Path) -> Option<PathBuf> {
     let dir = backend_exe.parent()?;
     let rel = Path::new("frontend").join("ui_web").join("web").join("dist");
-    [dir.join("_internal").join(&rel), dir.join(&rel), dir.join("ducky_app").join(&rel)]
+    [backend::bundle_dir(dir).join(&rel), dir.join(&rel), dir.join("ducky_app").join(&rel)]
         .into_iter()
         .find(|d| d.join("index.html").is_file())
 }
@@ -141,7 +142,7 @@ pub fn web_dist(backend_exe: &Path) -> Option<PathBuf> {
 pub fn verse_lsp_bin(backend_exe: &Path) -> Option<PathBuf> {
     let dir = backend_exe.parent()?;
     let rel = ["frontend", "ui_web", "verse_editor", "lsp", "bin", "win64"].iter().collect::<PathBuf>();
-    [dir.join("_internal").join(&rel), dir.join(&rel), dir.join("ducky_app").join(&rel)].into_iter().find(|d| d.is_dir())
+    [backend::bundle_dir(dir).join(&rel), dir.join(&rel), dir.join("ducky_app").join(&rel)].into_iter().find(|d| d.is_dir())
 }
 
 /// A downloaded version's folder under app data: the one of `versions/app`, `app.next`
@@ -173,7 +174,7 @@ pub fn ui_dist(backend_exe: &Path, app_data: &Path) -> Option<PathBuf> {
         let p = crate::repoint::current_launcher(app_data, dir)?;
         web_dist(&p.exe.with_file_name(crate::repoint::STUB_EXE))
     };
-    let install_root = dir.join("_internal").is_dir() && !dir.starts_with(app_data.join(crate::repoint::VERSIONS_DIR));
+    let install_root = backend::bundle_dir(dir).is_dir() && !dir.starts_with(app_data.join(crate::repoint::VERSIONS_DIR));
     install_root.then(pointed).flatten().or_else(|| web_dist(backend_exe)).map(whole_dist)
 }
 
@@ -529,7 +530,7 @@ mod tests {
     fn web_dist_layouts() {
         let base = std::env::temp_dir().join(format!("ducky-dist-{}", std::process::id()));
         let rel = Path::new("frontend/ui_web/web/dist");
-        for layout in ["_internal", "", "ducky_app"] {
+        for layout in ["host/_internal", "_internal", "", "ducky_app"] {
             let _ = std::fs::remove_dir_all(&base);
             let dist = base.join(layout).join(rel);
             std::fs::create_dir_all(&dist).unwrap();

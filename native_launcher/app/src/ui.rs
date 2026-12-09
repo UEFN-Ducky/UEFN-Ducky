@@ -42,10 +42,6 @@ mod capture;
 const WM_WAKE: u32 = WM_APP + 1;
 const TITLE: &str = "UEFN Ducky";
 const BACKEND_EXE_ENV: &str = "UEFN_DUCKY_BACKEND_EXE";
-/// The backend: the launcher beside `UEFN-Ducky.exe` run as `--backend`, so the window and
-/// its backend share one image name and Task Manager shows Ducky as one app.
-/// `Ducky-Backend.exe` stays for IDE configs and the installer's checks.
-const BACKEND_EXE: &str = "Ducky-Launcher.exe";
 /// A Vite dev URL replaces the bundled page: no static UI from here then.
 const WEB_DEV_ENV: &str = "UEFN_DUCKY_WEB_DEV";
 /// How often the supervisor thread looks for page calls between backend lines.
@@ -286,10 +282,10 @@ impl Host for UiHost {
         .unwrap_or_default();
         let (ui_tx, from_sup) = mpsc::channel();
         let wake = msg_hwnd.0 as isize;
-        let exe = backend_exe().with_file_name(BACKEND_EXE);
-        if !exe.is_file() {
-            return Err(format!("{BACKEND_EXE} is missing beside the launcher"));
-        }
+        // The backend is this very binary run as `--backend`: the window and its backend
+        // share one image name, so Task Manager shows Ducky as one app.
+        // `Ducky-Backend.exe` stays for IDE configs and the installer's checks.
+        let exe = std::env::current_exe().map_err(|e| format!("the launcher cannot find itself: {e}"))?;
         let mut cfg = supervisor::Config::helper(exe, app_data);
         cfg.args = vec![crate::argv::BACKEND_FLAG.to_string()];
         cfg.primary = true;

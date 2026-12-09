@@ -31,7 +31,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 /// The first word of each command this answers, `--backend`'s own arguments aside.
-pub const COMMANDS: [&str; 6] = ["mcp", "migrate", "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel"];
+pub const COMMANDS: [&str; 7] = ["mcp", "bridge", "migrate", "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel"];
 
 pub fn port_arg(args: &[String]) -> u16 {
     let mut args = args.iter();
@@ -75,6 +75,16 @@ pub fn run(args: Vec<String>) -> ExitCode {
     if first == Some("mcp") {
         return mcp_stdio();
     }
+    if first == Some("bridge") {
+        // `UEFN-Ducky.exe bridge [--port N] [--ducky-run-id R]`: IDE configs written before
+        // `mcp`, now that UEFN-Ducky.exe is this binary. The flags as `launcher.py` passed them.
+        for (flag, key) in [("--port", "UEFN_DUCKY_PORT"), ("--ducky-run-id", "DUCKY_RUN_ID")] {
+            if let Some(value) = args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)) {
+                std::env::set_var(key, value);
+            }
+        }
+        return mcp_stdio();
+    }
     if first == Some("--browser-relock") {
         let pid = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(0);
         let code = crate::api::account::vault::relock_after(pid, std::time::Duration::from_secs(120));
@@ -84,7 +94,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         return update_probe(args.get(1).map_or("update-probe.json", String::as_str));
     }
     if first == Some("--verify-panel") {
-        let data = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("_internal"))).filter(|dir| dir.is_dir());
+        let data = std::env::current_exe().ok().and_then(|exe| exe.parent().map(crate::bundle_dir)).filter(|dir| dir.is_dir());
         let output = std::path::Path::new(args.get(1).map_or("panel-check.json", String::as_str));
         let code = crate::api::app_info::panel::check_installed_panel(output, data.as_deref());
         return ExitCode::from(u8::try_from(code).unwrap_or(1));

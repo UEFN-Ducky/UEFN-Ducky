@@ -190,7 +190,7 @@ fn ffmpeg_pair() -> Option<(String, String)> {
         roots.extend(std::env::var_os("DUCKY_FFMPEG_DIR").filter(|dir| !dir.is_empty()).map(|dir| (PathBuf::from(dir), false)));
     }
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
-        roots.push((exe_dir.join("_internal").join("tools").join("ffmpeg"), false));
+        roots.push((crate::bundle_dir(&exe_dir).join("tools").join("ffmpeg"), false));
         roots.push((exe_dir.join("tools").join("ffmpeg"), false));
     }
     roots.push((crate::app_data_dir().join("tools").join("ffmpeg").join("n9.0.1-11-ge47273f4d9"), true));

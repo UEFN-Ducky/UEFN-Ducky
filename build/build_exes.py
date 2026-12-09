@@ -485,19 +485,28 @@ def build_launcher(
     return cached
 
 
-def place_launcher(launcher: Path | None, app_dir: Path) -> Path:
-    """Copy the launcher and its WebView2Loader.dll beside ``UEFN-Ducky.exe``, both or
-    the build stops (an EXE without its dll cannot start)."""
+def place_launcher(launcher: Path | None, app_dir: Path, window: str = "") -> Path:
+    """Copy the launcher and its WebView2Loader.dll into ``app_dir``, both or the build stops
+    (an EXE without its dll cannot start). ``window``: the name the window runs under too
+    (``UEFN-Ducky.exe``); ``Ducky-Launcher.exe`` stays for old shortcuts and the Run key,
+    and hands its start to ``window``."""
     if launcher is None or not launcher.is_file():
         raise launcher_missing(f"{launcher or LAUNCHER_EXE} missing")
     dll = launcher.parent / LAUNCHER_DLL
     if not dll.is_file():
         raise launcher_missing(f"{dll} missing")
     shutil.copy2(dll, app_dir / LAUNCHER_DLL)
-    dest = app_dir / LAUNCHER_EXE
-    shutil.copy2(launcher, dest)
+    for name in dict.fromkeys([LAUNCHER_EXE, window or LAUNCHER_EXE]):
+        shutil.copy2(launcher, app_dir / name)
+    dest = app_dir / (window or LAUNCHER_EXE)
     print(f"Placed {dest} + {LAUNCHER_DLL}")
     return dest
+
+
+# The PyInstaller one-dir (the plugin host, the bridge, _internal) under the build root: the
+# launcher takes the root's UEFN-Ducky.exe, so the window, its backend and the plugin host
+# all run as UEFN-Ducky.exe and Task Manager groups them as one app.
+HOST_DIR = "host"
 
 
 # Ducky-Backend: the Rust server (ducky.db migrations, the update rollback's hello). Every
@@ -1100,8 +1109,8 @@ def main() -> int:
     try:
         if out.exists():
             shutil.rmtree(out)
-        shutil.copytree(staged, out)
-        print(f"Wrote {out}\\  ({exe_stem}.exe + {bridge_stem}.exe)")
+        shutil.copytree(staged, out / HOST_DIR)
+        print(f"Wrote {out / HOST_DIR}\\  ({exe_stem}.exe + {bridge_stem}.exe)")
     except OSError as exc:
         print(
             f"ERROR: could not write {out} ({exc}).\n"
@@ -1114,13 +1123,14 @@ def main() -> int:
         launcher_exe, backend_exe = rust.result()  # re-raises the build's SystemExit
     rust_pool.shutdown()
     try:
-        place_launcher(launcher_exe, wrote)
+        place_launcher(launcher_exe, wrote, f"{exe_stem}.exe")
         place_backend(backend_exe, wrote)
     except OSError as exc:
         print(f"ERROR: could not copy {LAUNCHER_EXE} / {BACKEND_EXE} into {wrote} ({exc})", file=sys.stderr)
         return 1
 
-    packaged_panel = wrote / "_internal" / "frontend" / "ui_web" / "web" / "dist"
+    host = wrote / HOST_DIR
+    packaged_panel = host / "_internal" / "frontend" / "ui_web" / "web" / "dist"
     try:
         from frontend.ui_web.panel_assets import verify_bundled_panel
 
@@ -1130,21 +1140,21 @@ def main() -> int:
         return 1
     print(f"Verified packaged panel: {packaged_panel}")
 
-    doubled = duplicate_ffmpeg_dlls(wrote)
+    doubled = duplicate_ffmpeg_dlls(host)
     if doubled:
         print(f"ERROR: ffmpeg DLLs shipped twice (tools/ffmpeg and _internal): {', '.join(doubled)}", file=sys.stderr)
         return 1
-    missing_model = missing_search_model_files(wrote)
+    missing_model = missing_search_model_files(host)
     if missing_model:
         print(f"ERROR: search model files missing from _internal/models/search: {', '.join(missing_model)}", file=sys.stderr)
         return 1
 
-    missing_webview = missing_webview_dlls(wrote)
+    missing_webview = missing_webview_dlls(host)
     if missing_webview:
         print(f"ERROR: WebView2 DLLs missing from _internal/webview/lib: {', '.join(missing_webview)}", file=sys.stderr)
         return 1
 
-    smoke_exe = wrote / f"{exe_stem}.exe"
+    smoke_exe = host / f"{exe_stem}.exe"
     with timed("runtime smoke"):
         smoke_rc = _run_runtime_smoke(smoke_exe)
     if smoke_rc != 0:

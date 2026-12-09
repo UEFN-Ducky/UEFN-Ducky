@@ -63,7 +63,7 @@ pub fn verify(record: &Map<String, Value>, signature_b64: &str, key_b64: &str) -
 /// (`_internal/backend/uefn_plugins`), or next to the EXE.
 fn key_paths(exe_dir: &Path) -> [PathBuf; 3] {
     [
-        exe_dir.join("_internal").join("backend").join("uefn_plugins").join(BUILT_IN_KEY_FILE),
+        crate::bundle_dir(exe_dir).join("backend").join("uefn_plugins").join(BUILT_IN_KEY_FILE),
         exe_dir.join("backend").join("uefn_plugins").join(BUILT_IN_KEY_FILE),
         exe_dir.join(BUILT_IN_KEY_FILE),
     ]

@@ -72,13 +72,24 @@ def _ensure_repo_on_path() -> str:
     return root
 
 
+# The Python app's folder under an install whose launcher took the name UEFN-Ducky.exe.
+HOST_DIR = "host"
+
+
+def app_dir(exe: str | None = None) -> Path:
+    """The install folder: this EXE's own, or its parent's when this EXE is the Python app in
+    ``host/`` (the launcher, Ducky-Backend and Ducky-Launcher.exe sit one folder up)."""
+    here = Path(exe or sys.executable).parent
+    return here.parent if here.name.lower() == HOST_DIR else here
+
+
 def _backend_exe() -> Path:
-    """``Ducky-Backend`` beside this EXE (``DUCKY_BACKEND_EXE`` pins it in a dev run)."""
+    """``Ducky-Backend`` in the install folder (``DUCKY_BACKEND_EXE`` pins it in a dev run)."""
     pinned = os.environ.get("DUCKY_BACKEND_EXE", "").strip()
     if pinned:
         return Path(pinned)
     suffix = ".exe" if os.name == "nt" else ""
-    return Path(sys.executable).with_name(f"Ducky-Backend{suffix}")
+    return app_dir() / f"Ducky-Backend{suffix}"
 
 
 def bridge_env(args: list[str]) -> dict[str, str]:
@@ -165,7 +176,7 @@ def _start_launcher() -> int:
 
     from frontend.frozen_process import LAUNCHER_EXE
 
-    launcher = Path(sys.executable).with_name(LAUNCHER_EXE)
+    launcher = app_dir() / LAUNCHER_EXE
     if not launcher.is_file():
         sys.stderr.write(f"UEFN-Ducky.exe opens no window: {LAUNCHER_EXE} is missing beside it\n")
         return 2

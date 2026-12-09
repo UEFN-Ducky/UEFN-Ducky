@@ -51,7 +51,8 @@ def _repointed(line: str) -> str:
 
 def test_launch_lines_differ_from_the_pinned_copy_only_in_their_target():
     lines = ISS.splitlines()
-    assert '#define MyLauncherExeName "Ducky-Launcher.exe"' in lines
+    # The launcher runs as UEFN-Ducky.exe (one Task Manager app with its backend and plugin host).
+    assert '#define MyLauncherExeName "UEFN-Ducky.exe"' in lines
     for old in PINNED_TARGETS:
         assert old not in lines, old
         assert _repointed(old) in lines, _repointed(old)
@@ -72,10 +73,10 @@ def test_verify_accepts_this_script_and_rejects_the_old_targets():
     with pytest.raises(RuntimeError, match="does not start"):
         vip.check_launch_targets(old)
     with pytest.raises(RuntimeError, match="MyLauncherExeName"):
-        vip.check_launch_targets(ISS.replace('"Ducky-Launcher.exe"', '"UEFN-Ducky.exe"'))
+        vip.check_launch_targets(ISS.replace('MyLauncherExeName "UEFN-Ducky.exe"', 'MyLauncherExeName "Ducky-Launcher.exe"'))
 
 
-@pytest.mark.parametrize("gone", ["Ducky-Launcher.exe", "WebView2Loader.dll"])
+@pytest.mark.parametrize("gone", ["UEFN-Ducky.exe", "Ducky-Launcher.exe", "WebView2Loader.dll"])
 def test_verify_fails_without_either_root_file(tmp_path, gone):
     vip, app = _vip(), _extracted(tmp_path, True)  # app/ is the install root
     (app / gone).unlink()
@@ -118,6 +119,17 @@ def test_signer_gets_every_payload_exe_including_the_launcher(tmp_path, monkeypa
     # The Microsoft-signed WebView2Loader.dll is never re-signed: only EXEs go to the signer.
     assert [p.name for p in pub.payload_exes("1.2.3")] == [
         "Ducky-Launcher.exe", "UEFN-Ducky-Bridge.exe", "UEFN-Ducky.exe",
+    ]
+
+
+def test_signer_gets_the_python_app_in_host_too(tmp_path, monkeypatch):
+    pub = _publish_app()
+    monkeypatch.setattr(pub, "ROOT", tmp_path)
+    app = tmp_path / "dist" / "UEFN-Ducky-1.2.3"
+    for name in ("UEFN-Ducky.exe", "Ducky-Launcher.exe", "Ducky-Backend.exe", "host/UEFN-Ducky.exe", "host/UEFN-Ducky-Bridge.exe"):
+        _touch(app / name)
+    assert [p.relative_to(app).as_posix() for p in pub.payload_exes("1.2.3")] == [
+        "Ducky-Backend.exe", "Ducky-Launcher.exe", "UEFN-Ducky.exe", "host/UEFN-Ducky-Bridge.exe", "host/UEFN-Ducky.exe",
     ]
 
 
@@ -217,7 +229,7 @@ def test_launcher_without_its_dll_fails(tmp_path):
 def test_launcher_present_signed_and_version_matches(tmp_path):
     vip, app, run = _vip(), _extracted(tmp_path, True), _Ran("1.2.3\r\n")
     vip.check_launcher(app, "1.2.3", signed=True, run=run, signature=lambda p: "Valid")
-    assert run.calls == [[str(app / "Ducky-Launcher.exe"), "--version"]]
+    assert run.calls == [[str(app / "UEFN-Ducky.exe"), "--version"], [str(app / "Ducky-Launcher.exe"), "--version"]]
 
 
 def test_launcher_unsigned_fails_when_signing_is_expected(tmp_path):

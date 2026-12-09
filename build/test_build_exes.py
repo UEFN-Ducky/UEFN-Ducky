@@ -193,7 +193,7 @@ def test_cargo_runs_beside_pyinstaller_and_is_waited_for_before_placing() -> Non
     text = Path(be.__file__).read_text(encoding="utf-8")
     main = text[text.index("def main() -> int:"):]
     assert main.index("rust_pool.submit(_rust)") < main.index("_run_pyinstaller()\n    except")
-    assert main.index("rust.result()") < main.index("place_launcher(launcher_exe, wrote)")
+    assert main.index("rust.result()") < main.index("place_launcher(launcher_exe, wrote")
 
 
 def test_a_failed_cargo_on_its_thread_still_stops_the_build() -> None:
@@ -313,6 +313,27 @@ def test_launcher_is_placed_beside_the_app(tmp_path: Path) -> None:
     placed = be.place_launcher(exe, app)
     assert placed == app / "Ducky-Launcher.exe" and placed.read_bytes() == b"MZ"
     assert (app / "WebView2Loader.dll").read_bytes() == b"MZ dll"
+
+
+def test_the_dist_runs_every_process_as_uefn_ducky(tmp_path: Path) -> None:
+    """The launcher is the root's UEFN-Ducky.exe (window and --backend), the PyInstaller
+    folder is host/ (host/UEFN-Ducky.exe --plugin-host): one image name, one Task Manager app."""
+    exe = tmp_path / "cached" / be.LAUNCHER_EXE
+    exe.parent.mkdir()
+    exe.write_bytes(b"MZ rust")
+    (exe.parent / be.LAUNCHER_DLL).write_bytes(b"MZ dll")
+    app = tmp_path / "UEFN-Ducky-1.2.3"
+    app.mkdir()
+    placed = be.place_launcher(exe, app, "UEFN-Ducky.exe")
+    assert placed == app / "UEFN-Ducky.exe" and placed.read_bytes() == b"MZ rust"
+    # Old shortcuts and the Run key still find Ducky-Launcher.exe; it hands off to UEFN-Ducky.exe.
+    assert (app / "Ducky-Launcher.exe").read_bytes() == b"MZ rust"
+    assert sorted(p.name for p in app.iterdir()) == ["Ducky-Launcher.exe", "UEFN-Ducky.exe", "WebView2Loader.dll"]
+    text = Path(be.__file__).read_text(encoding="utf-8")
+    main = text[text.index("def main() -> int:"):]
+    assert be.HOST_DIR == "host" and "shutil.copytree(staged, out / HOST_DIR)" in main
+    assert 'place_launcher(launcher_exe, wrote, f"{exe_stem}.exe")' in main
+    assert 'smoke_exe = host / f"{exe_stem}.exe"' in main
 
 
 def test_launcher_without_its_dll_fails_the_build(tmp_path: Path) -> None:
