@@ -129,13 +129,13 @@ fn clear_values(values: &Value) -> Option<Value> {
 
 /// `expand_epic_call`: one Epic `call_tool` as the calls Unreal accepts. A `SetProperties`
 /// with a non-empty instance array becomes clear-then-set; an `ExecuteToolScript` that does
-/// the same gets the wrapper first. A 43.x toolset, tool or argument name goes out in
-/// 44.00's ([`super::epic_renames`]).
+/// the same gets the wrapper first. The call goes out the way Epic takes it
+/// ([`super::epic_catalog::normalize_call`]); names unchanged.
 pub fn expand_epic_call(mcp_tool: &str, args: &Value) -> Vec<Value> {
     if mcp_tool != "call_tool" || !args.is_object() {
         return vec![args.clone()];
     }
-    let renamed = super::epic_renames::rename_epic_call(args);
+    let renamed = super::epic_catalog::normalize_call(args);
     let args = &renamed;
     let tool = match &args["tool_name"] {
         Value::Null => String::new(),

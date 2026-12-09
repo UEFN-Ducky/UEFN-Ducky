@@ -287,7 +287,7 @@ fn text_key(body: &str) -> String {
 }
 
 /// `difflib.SequenceMatcher(None, a, b).ratio()`, autojunk included.
-fn ratio(a: &str, b: &str) -> f64 {
+pub(crate) fn ratio(a: &str, b: &str) -> f64 {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     if a.is_empty() && b.is_empty() {
         return 1.0;

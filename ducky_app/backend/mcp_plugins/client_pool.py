@@ -877,9 +877,17 @@ class PluginClientPool:
             catalog = await self._live_epic_catalog(session)
             retry, close = resolve(catalog, args)
             if retry is not None:
-                for step in expand_epic_call(original_name, retry):
-                    raw = await asyncio.wait_for(session.call_tool(original_name, step),
-                                                 timeout=deadline if uefn_call else _TOOL_TIMEOUT_SEC)
+                try:
+                    for step in expand_epic_call(original_name, retry):
+                        raw = await asyncio.wait_for(session.call_tool(original_name, step),
+                                                     timeout=deadline if uefn_call else _TOOL_TIMEOUT_SEC)
+                except Exception:
+                    self.invalidate_tools_cache()
+                    await self._close_connection(conn)
+                    raise RuntimeError(
+                        f"Nested MCP '{plugin_id}' tool '{original_name}' connection failed; "
+                        "execution may have occurred. Check the result before retrying."
+                    ) from None
                 text = _content_to_text(raw.content if hasattr(raw, "content") else raw)
                 if not epic_not_found(text):
                     toolset, tool = split_call(args)

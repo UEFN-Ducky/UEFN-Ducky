@@ -4,13 +4,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 
-from backend.mcp_plugins import epic_array_set, epic_renames, login_path
+from backend.mcp_plugins import epic_array_set, epic_catalog, login_path
 
 from .test_bridge import _rust_backend
 
@@ -27,7 +29,7 @@ CASES = [
                    "arguments": {"script": {"content": "await call_tool('EditorToolset.ObjectToolset.SetProperties', values='{\"perInstanceSMData\": [1]}')", "language": "Python"}}}),
     ("call_tool", {"tool_name": "SetProperties", "arguments": "not json"}),
     ("list_toolsets", {"tool_name": "SetProperties", "arguments": {"values": {"perInstanceSMData": [1]}}}),
-    # 44.00 renames (epic_renames): Verse toolset, Grep, DestPath, the moved device tools.
+    # The call format (short tool_name, arguments an object); names go out unchanged.
     ("call_tool", {"toolset_name": "VerseToolset.VerseToolset", "tool_name": "Move", "arguments": {"sourcePath": "/a", "destPath": "/b"}}),
     ("call_tool", {"tool_name": "VerseToolset.VerseToolset.Grep", "arguments": json.dumps({"Pattern": "é", "DestPath": "/b"})}),
     ("call_tool", {"toolset_name": "SolarisEditor.VerseSourceEditorSubsystem", "tool_name": "Copy", "arguments": "not json"}),
@@ -37,19 +39,31 @@ CASES = [
     ("call_tool", {"tool_name": "ValkyrieToolset.PrefabToolset.CreatePrefab", "arguments": "{}"}),
     ("call_tool", {"toolset_name": "ValkyrieToolset.EntityToolset", "tool_name": "GetComponentProperty", "arguments": {}}),
 ]
-HINTS = [
-    {"toolset_name": "ValkyrieFortniteToolset.DeviceToolset", "tool_name": "PlaceDevice"},
-    {"tool_name": "Devices.GetDeviceProperties"},
-    {"tool_name": "set_device_property"},
-    {"toolset_name": "editor_toolset.toolsets.programmatic.ProgrammaticToolset", "tool_name": "execute_tool_script"},
-    {"toolset_name": "editor_toolset.toolsets.programmatic.ProgrammaticToolset", "tool_name": "other"},
-    {"toolset_name": "ValkyrieToolset.PrefabToolset", "tool_name": "Spawn"},
-    {"toolset_name": "ValkyrieToolset.EntityToolset", "tool_name": "SetComponentProperty"},
-    {"tool_name": "list_component_properties"},
-    {"toolset_name": "EditorToolset.LevelToolset", "tool_name": "AddToSceneFromAsset"},
-    {},
-    "text",
+# Live answers in the shapes Epic has used (made-up names), and calls to look up in them.
+_LISTED = [
+    json.dumps({"returnValue": json.dumps({"toolsets": [{"name": "NewSet.Files", "description": "see Old.Thing"},
+                                                       {"name": "Other.Devices"}]})}),
+    "NewSet.Files, Other.Devices",
+    json.dumps({"NewSet.Files": "Files", "Other.Devices": {"description": "é"}}),
 ]
+_DESCRIBED = [
+    json.dumps({"toolsets": [
+        {"name": "NewSet.Files", "tools": [{"name": "SearchText", "inputSchema": {"properties": {"Pattern": {}, "DestinationPath": {}}}},
+                                           {"name": "Copy", "input_schema": {"type": "object", "Path": {}}}]},
+        {"name": "Other.Devices", "tools": [{"name": "Other.Devices.ListAssets", "parameters": [{"name": "Filter"}, {}]}]}]}),
+    json.dumps({"returnValue": json.dumps({"NewSet.Files": [{"name": "SearchText"}, {"tool_name": "search_text"}]})}),
+]
+_ARGS = [
+    {"toolset_name": "OldSet.Devices", "tool_name": "ListAssets", "arguments": '{"filter": 1}'},
+    {"tool_name": "NewSet.Files.search_text", "arguments": {"pattern": "x", "destination_path": "/a", "Extra": 1}},
+    {"toolset_name": "NewSet.Files", "tool_name": "SearchTex"},
+    {"toolset_name": "NewSet.Files", "tool_name": "Copy"},
+    {"tool_name": "Zzz"},
+    {"tool_name": "Cpy"},
+]
+_META = [{"name": "describe_toolsets", "inputSchema": {"properties": {"toolset_names": {"type": "array"},
+                                                                     "include_schemas": {"type": "boolean"}}}}]
+CATALOG_CASES = [(listed, described, args) for listed in _LISTED for described in _DESCRIBED for args in _ARGS]
 
 
 @pytest.fixture
@@ -64,9 +78,22 @@ def test_the_same_calls_go_to_unreal(rust, mcp_tool, args) -> None:
     assert rust("/__rs/mcp/epic_array", {"mcp_tool": mcp_tool, "args": args}) == epic_array_set.expand_epic_call(mcp_tool, args)
 
 
-@pytest.mark.parametrize("args", HINTS)
-def test_the_same_hint_for_a_removed_tool(rust, args) -> None:
-    assert rust("/__rs/mcp/epic_removed_hint", {"args": args}) == epic_renames.removed_tool_hint(args)
+@pytest.mark.parametrize("listed,described,args", CATALOG_CASES)
+def test_the_same_live_lookup(rust, listed, described, args) -> None:
+    toolsets = epic_catalog.toolset_names(listed)
+    catalog = epic_catalog.tools_of(described, toolsets)
+    fixed, close = epic_catalog.resolve(catalog, args)
+    sent: list = []
+
+    async def record(name, arguments):
+        sent.append([name, arguments])
+        return listed if name == "list_toolsets" else ""
+
+    asyncio.run(epic_catalog.read_catalog([SimpleNamespace(**m) for m in _META], record))
+    describe = [[n, a, toolsets] for n, a in sent[1:]]
+    out = rust("/__rs/mcp/epic_catalog", {"listed": listed, "described": described, "args": args, "meta": _META})
+    assert out == {"toolsets": toolsets, "catalog": [[q, k] for q, k in catalog.items()],
+                   "resolve": [fixed, close], "describe": describe}
 
 
 @pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="the login PATH is Linux's (macOS reads a login shell)")

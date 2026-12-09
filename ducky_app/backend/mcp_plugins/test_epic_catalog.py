@@ -125,7 +125,8 @@ def test_a_not_found_call_runs_once_more_under_its_live_name(monkeypatch) -> Non
     session = _Epic()
     pool = _pool(monkeypatch, [session])
     text = asyncio.run(pool.call_tool("unreal__call_tool", {"toolset_name": "OldSet.Devices", "tool_name": "ListAssets"}))
-    assert text.endswith("done") and "called Other.Devices.ListAssets" in text
+    # Word for word what Rust says (tests/parity/test_bridge.py).
+    assert text == "[Ducky: OldSet.Devices.ListAssets is not in this editor; called Other.Devices.ListAssets, its live name.]\ndone"
     calls = [a for n, a in session.sent if n == "call_tool"]
     assert len(calls) == 2 and calls[1]["toolset_name"] == "Other.Devices"
 
@@ -134,8 +135,9 @@ def test_an_unknown_call_fails_with_the_closest_live_names(monkeypatch) -> None:
     import pytest
 
     pool = _pool(monkeypatch, [_Epic()])
-    with pytest.raises(RuntimeError, match="Closest live tools: NewSet.Files.SearchText"):
+    with pytest.raises(RuntimeError) as failed:
         asyncio.run(pool.call_tool("unreal__call_tool", {"toolset_name": "NewSet.Files", "tool_name": "SearchTex"}))
+    assert str(failed.value) == "Epic MCP: Toolset 'NewSet.Files' not found\nHint: Closest live tools: NewSet.Files.SearchText."
 
 
 def test_a_new_session_reads_the_catalog_again(monkeypatch) -> None:

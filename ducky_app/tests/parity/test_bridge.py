@@ -254,6 +254,16 @@ class FakeNested:
                 if method == "initialize":
                     result = {"protocolVersion": params.get("protocolVersion"), "capabilities": {"tools": {}},
                               "serverInfo": {"name": "fake", "version": "1"}}
+                elif method == "tools/list":
+                    result = {"tools": [{"name": "describe_toolsets", "inputSchema": {"properties": {"toolset_names": {"type": "array"}}}}]}
+                elif method == "tools/call" and params.get("name") in ("list_toolsets", "describe_toolsets", "call_tool"):
+                    # Epic's live catalog (made-up names): one toolset, one tool.
+                    args = params.get("arguments") or {}
+                    text = {"list_toolsets": "Other.Devices",
+                            "describe_toolsets": json.dumps({"toolsets": [{"name": "Other.Devices", "tools": [{"name": "ListAssets"}]}]})
+                            }.get(params["name"]) or ("done" if (args.get("toolset_name"), args.get("tool_name")) == ("Other.Devices", "ListAssets")
+                                                      else f"Toolset '{args.get('toolset_name')}' not found")
+                    result = {"content": [{"type": "text", "text": text}]}
                 elif method == "tools/call":
                     name = params.get("name")
                     if name == "slow":
@@ -297,6 +307,11 @@ def test_nested_calls_say_what_python_says(monkeypatch, tmp_path) -> None:
         assert call("echo") == {"ok": True, "text": json.dumps({"x": 1})}
         assert call("err") == {"ok": False, "error": "blender err failed: bad input"}
         assert call("missing", server="unreal-mcp") == {"ok": False, "error": "Epic MCP: Unknown tool missing"}
+        # A name Epic does not have goes out once more under its live name, or fails naming the closest.
+        moved = call("call_tool", server="unreal-mcp", arguments={"toolset_name": "OldSet.Devices", "tool_name": "ListAssets"})
+        assert moved == {"ok": True, "text": "[Ducky: OldSet.Devices.ListAssets is not in this editor; called Other.Devices.ListAssets, its live name.]\ndone"}
+        unknown = call("call_tool", server="unreal-mcp", arguments={"toolset_name": "Other.Devices", "tool_name": "ListAsset"})
+        assert unknown == {"ok": False, "error": "Epic MCP: Toolset 'Other.Devices' not found\nHint: Closest live tools: Other.Devices.ListAssets."}
         late = call("slow", deadline=1.0)
         assert late == {"ok": False, "error": (
             "Nested MCP 'blender' tool 'slow' timed out after 1s — server reachable but unresponsive. If the app this "

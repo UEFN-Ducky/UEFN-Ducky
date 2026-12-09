@@ -10,7 +10,7 @@ pub mod catalog;
 pub mod dispatch;
 pub mod epic;
 pub mod epic_array_set;
-pub mod epic_renames;
+pub mod epic_catalog;
 pub mod gates;
 pub mod ide;
 pub mod limits;
@@ -103,7 +103,15 @@ pub fn routes(api: Arc<Api>) -> Router {
     };
     // One Epic call as the calls Unreal accepts.
     let epic_array = |Json(body): Json<Value>| async move { Json(json!(epic_array_set::expand_epic_call(body["mcp_tool"].as_str().unwrap_or_default(), &body["args"]))) };
-    let epic_removed_hint = |Json(body): Json<Value>| async move { Json(json!(epic_renames::removed_tool_hint(&body["args"]))) };
+    // The live catalog's pure parts over the answers a test hands in.
+    let epic_live = |Json(body): Json<Value>| async move {
+        let toolsets = epic_catalog::toolset_names(body["listed"].as_str().unwrap_or_default());
+        let catalog = epic_catalog::tools_of(body["described"].as_str().unwrap_or_default(), &toolsets);
+        let (fixed, close) = epic_catalog::resolve(&catalog, &body["args"]);
+        let meta = body["meta"].as_array().cloned().unwrap_or_default();
+        let calls: Vec<Value> = epic_catalog::describe_calls(&meta, &toolsets).into_iter().map(|(n, a, s)| json!([n, a, s])).collect();
+        Json(json!({"toolsets": toolsets, "catalog": catalog, "resolve": [fixed, close], "describe": calls}))
+    };
     // The login PATH for a test's own home and PATH, and a stdio block made runnable.
     let login = |Json(body): Json<Value>| async move {
         let out = tokio::task::spawn_blocking(move || {
@@ -271,7 +279,7 @@ pub fn routes(api: Arc<Api>) -> Router {
             .route("/__rs/mcp/lean", post(lean))
             .route("/__rs/mcp/catalog", post(catalogued))
             .route("/__rs/mcp/epic_array", post(epic_array))
-            .route("/__rs/mcp/epic_removed_hint", post(epic_removed_hint))
+            .route("/__rs/mcp/epic_catalog", post(epic_live))
             .route("/__rs/mcp/login_path", post(login))
             .route("/__rs/mcp/proxy", post(proxy))
             .route("/__rs/mcp/ide_probe", post(probe))

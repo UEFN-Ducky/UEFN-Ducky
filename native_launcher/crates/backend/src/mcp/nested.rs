@@ -132,6 +132,8 @@ struct Session {
     /// The server's own `headers` (auth), secrets read: a site MCP answers 401 without them.
     headers: Vec<(String, String)>,
     id: Mutex<Option<String>>,
+    /// Epic's live tool names for this session ([`super::epic_catalog`]): a new session reads them again.
+    catalog: Mutex<Option<Arc<super::epic_catalog::Catalog>>>,
 }
 
 /// A resolved connection block's `headers` as pairs; empty values dropped.
@@ -233,7 +235,7 @@ impl NestedPool {
         if let Some(found) = found {
             return Ok(found);
         }
-        let session = Arc::new(Session { url: url.to_string(), headers: configured_headers(server).await, id: Mutex::new(None) });
+        let session = Arc::new(Session { url: url.to_string(), headers: configured_headers(server).await, id: Mutex::new(None), catalog: Mutex::new(None) });
         let init = json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "uefn-ducky", "version": env!("CARGO_PKG_VERSION")}});
         self.rpc(&session, json!("ducky-init"), "initialize", init, Some(TOOL_TIMEOUT_S)).await.map_err(|f| match f {
             Failure::Late => "timed out".to_string(),
@@ -260,6 +262,35 @@ impl NestedPool {
                 Err(m)
             }
         }
+    }
+
+    /// `_live_epic_catalog`: Epic's tools as this session's editor has them, read once per
+    /// session. Empty (and not kept) when the editor cannot say.
+    async fn live_epic_catalog(&self, session: &Arc<Session>) -> Arc<super::epic_catalog::Catalog> {
+        use super::epic_catalog::{describe_calls, tools_of, toolset_names};
+        if let Some(kept) = session.catalog.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return kept;
+        }
+        let ask = |name: String, arguments: Value| async move {
+            let id = json!(format!("ducky-catalog-{}", crate::api::uuid4()));
+            self.rpc(session, id, "tools/call", json!({"name": name, "arguments": arguments}), Some(TOOL_TIMEOUT_S)).await.ok().map(|r| content_text(&r["content"]))
+        };
+        let Ok(meta) = self.rpc(session, json!("ducky-list"), "tools/list", json!({}), Some(TOOL_TIMEOUT_S)).await else { return Arc::default() };
+        let Some(listed) = ask("list_toolsets".into(), json!({})).await else { return Arc::default() };
+        let toolsets = toolset_names(&listed);
+        let mut catalog = super::epic_catalog::Catalog::new();
+        for (name, arguments, sets) in describe_calls(meta["tools"].as_array().map(Vec::as_slice).unwrap_or_default(), &toolsets) {
+            let Some(reply) = ask(name, arguments).await else { return Arc::default() };
+            for (q, keys) in tools_of(&reply, &sets) {
+                match catalog.iter_mut().find(|(have, _)| *have == q) {
+                    Some(row) => row.1 = keys,
+                    None => catalog.push((q, keys)),
+                }
+            }
+        }
+        let catalog = Arc::new(catalog);
+        *session.catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&catalog));
+        catalog
     }
 
     /// `PluginClientPool.call_tool`: the tool's text, or the words the agent hears.
@@ -324,12 +355,35 @@ impl NestedPool {
                 self.forget(server);
                 Err(format!("Nested MCP '{server}' tool '{tool}' connection failed; execution may have occurred. Check the result before retrying."))
             }
-            Ok(result) => {
-                let text = content_text(&result["content"]);
+            Ok(mut result) => {
+                let mut text = content_text(&result["content"]);
+                let live_call = epic && tool == "call_tool";
+                if live_call && epic_not_found(&text) {
+                    // "Not found" means nothing ran: look the name up in what this editor has now
+                    // and, when exactly one live tool fits, send it once more under that name.
+                    let catalog = self.live_epic_catalog(&session).await;
+                    if let (Some(retry), close) = super::epic_catalog::resolve(&catalog, &arguments) {
+                        let mut again = Err(Failure::Late);
+                        for step in super::epic_array_set::expand_epic_call(tool, &retry) {
+                            let id = json!(format!("ducky-call-{}", crate::api::uuid4()));
+                            again = self.rpc(&session, id, "tools/call", json!({"name": tool, "arguments": step}), limit.or(Some(TOOL_TIMEOUT_S))).await;
+                        }
+                        let Ok(again) = again else {
+                            self.forget(server);
+                            return Err(format!("Nested MCP '{server}' tool '{tool}' connection failed; execution may have occurred. Check the result before retrying."));
+                        };
+                        text = content_text(&again["content"]);
+                        if !epic_not_found(&text) {
+                            let (toolset, name) = super::epic_catalog::split_call(&arguments.as_object().cloned().unwrap_or_default());
+                            text = format!("[Ducky: {toolset}.{name} is not in this editor; called {}, its live name.]\n{text}", close[0]);
+                        }
+                        result = again;
+                    }
+                }
                 if epic && epic_not_found(&text) {
                     let trimmed: String = text.trim().chars().take(4000).collect();
-                    let hint = super::epic_renames::removed_tool_hint(&arguments);
-                    return Err(if hint.is_empty() { format!("Epic MCP: {trimmed}") } else { format!("Epic MCP: {trimmed}\nHint: {hint}") });
+                    let close = if live_call { super::epic_catalog::resolve(self.live_epic_catalog(&session).await.as_ref(), &arguments).1 } else { vec![] };
+                    return Err(if close.is_empty() { format!("Epic MCP: {trimmed}") } else { format!("Epic MCP: {trimmed}\nHint: Closest live tools: {}.", close.join(", ")) });
                 }
                 if result["isError"] == true {
                     let trimmed: String = text.trim().chars().take(4000).collect();
