@@ -16,6 +16,8 @@ from typing import Any
 
 # A toolset or qualified tool name: dotted identifiers, no spaces (descriptions never match).
 _DOTTED = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$")
+# UEFN 44 lists toolsets as text lines: ``- Module.Class: description``.
+_LINE_HEAD = re.compile(r"^\s*[-*]\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)\s*:", re.M)
 _SCHEMA_KEYS = ("inputSchema", "input_schema", "parameters", "schema", "arguments")
 
 
@@ -87,7 +89,8 @@ def toolset_names(reply: str) -> list[str]:
 
     def walk(value: Any) -> None:
         if isinstance(value, str):
-            for part in value.replace(",", " ").split():
+            # A listed line names its toolset before the colon; its description is not a name.
+            for part in _LINE_HEAD.findall(value) or value.replace(",", " ").split():
                 if _DOTTED.match(part) and part not in found:
                     found.append(part)
         elif isinstance(value, dict):

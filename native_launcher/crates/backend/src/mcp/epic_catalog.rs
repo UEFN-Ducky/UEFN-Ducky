@@ -17,6 +17,8 @@ use crate::store::pyjson::pystr;
 pub type Catalog = Vec<(String, Vec<String>)>;
 
 static DOTTED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$").expect("pattern"));
+/// UEFN 44 lists toolsets as text lines: `- Module.Class: description`.
+static LINE_HEAD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?m)^\s*[-*]\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)\s*:").expect("pattern"));
 const SCHEMA_KEYS: [&str; 5] = ["inputSchema", "input_schema", "parameters", "schema", "arguments"];
 
 /// Case and underscores dropped: `set_properties` == `SetProperties`.
@@ -97,9 +99,12 @@ pub fn toolset_names(reply: &str) -> Vec<String> {
     fn walk(value: &Value, found: &mut Vec<String>) {
         match value {
             Value::String(s) => {
-                for part in s.replace(',', " ").split_whitespace() {
-                    if DOTTED.is_match(part) && !found.iter().any(|f| f == part) {
-                        found.push(part.to_string());
+                // A listed line names its toolset before the colon; its description is not a name.
+                let heads: Vec<String> = LINE_HEAD.captures_iter(s).map(|c| c[1].to_string()).collect();
+                let parts = if heads.is_empty() { s.replace(',', " ").split_whitespace().map(str::to_string).collect() } else { heads };
+                for part in parts {
+                    if DOTTED.is_match(&part) && !found.contains(&part) {
+                        found.push(part);
                     }
                 }
             }
@@ -336,6 +341,9 @@ mod tests {
     fn reads_the_live_answers() {
         let listed = json!({"returnValue": json!({"toolsets": [{"name": "NewSet.Files", "description": "see Old.Thing"}, {"name": "Other.Devices"}]}).to_string()}).to_string();
         assert_eq!(toolset_names(&listed), vec!["NewSet.Files", "Other.Devices"]);
+        // UEFN 44: text lines, a description that mentions other dotted names.
+        let lines = "- Seq.ToolsLibrary: helpers via Python. See Other.Thing for more.\nA second line.\n- Edit.AppToolset: editor state.";
+        assert_eq!(toolset_names(lines), vec!["Seq.ToolsLibrary", "Edit.AppToolset"]);
         let described = json!({"toolsets": [
             {"name": "NewSet.Files", "tools": [{"name": "SearchText", "inputSchema": {"properties": {"Pattern": {}, "DestinationPath": {}}}},
                                                {"name": "Copy", "inputSchema": {"properties": {"SourcePath": {}}}}]},

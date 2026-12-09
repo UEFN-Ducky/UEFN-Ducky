@@ -36,6 +36,9 @@ CATALOG = {"NewSet.Files.SearchText": ["Pattern", "DestinationPath"], "NewSet.Fi
 
 def test_toolsets_and_tools_are_read_from_the_live_answers() -> None:
     assert toolset_names(LISTED) == ["NewSet.Files", "Other.Devices"]  # a description's names are not toolsets
+    # UEFN 44: text lines, a description that mentions other dotted names.
+    lines = "- Seq.ToolsLibrary: helpers via Python. See Other.Thing for more.\nA second line.\n- Edit.AppToolset: editor state."
+    assert toolset_names(lines) == ["Seq.ToolsLibrary", "Edit.AppToolset"]
     assert tools_of(DESCRIBED, ["NewSet.Files", "Other.Devices"]) == CATALOG
 
 
