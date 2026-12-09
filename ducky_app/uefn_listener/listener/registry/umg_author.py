@@ -1,7 +1,7 @@
 """Widget tree, slots, animations, and Verse fields.
 
-Uses WidgetBlueprintEditorSubsystem (UEFN 44; was UMGToolSet) / WidgetAnimationToolset / VerseFieldsToolset / MVVMToolset.
-Never dumps toolset JSON schemas. Never patches .uasset bytes.
+Calls Epic's UMG and Verse-field tools by name (listener.toolsets finds their toolset live)
+and unreal.WidgetAnimationToolset / unreal.MVVMToolset. Never dumps toolset JSON schemas. Never patches .uasset bytes.
 """
 
 from __future__ import annotations
@@ -19,9 +19,6 @@ from listener.registry.umg_spec import (
     verse_field_spec,
     validate_widget_tree_spec,
 )
-
-_UMG = "UMGEditor.WidgetBlueprintEditorSubsystem"  # UEFN 44 (UMGToolSet.UMGToolSet is gone)
-_VERSE_FIELDS = "VerseFieldsToolset.VerseFieldsToolset"
 
 # Short names agents pass. Resolved to unreal classes CreateAndAddWidget (43.x AddWidget) accepted live.
 # Text / TextBlock resolve to the palette UEFN_TextBlock_C (umg.add_widget places it).
@@ -86,8 +83,8 @@ def _ref(obj: Any) -> str:
     return _mod()._ref_path(obj)
 
 
-def _execute(toolset: str, tool: str, payload: dict) -> dict:
-    return _mod()._execute_tool(toolset, tool, payload)
+def _execute(tool: str, payload: dict) -> dict:
+    return _mod()._execute_tool(tool, payload)
 
 
 def _compile(wbp) -> None:
@@ -147,7 +144,7 @@ def _class_ref(widget_class: str) -> str:
 
 
 def _widgets(wbp) -> List[dict]:
-    result = _execute(_UMG, "GetWidgets", {"widgetBlueprint": {"refPath": _ref(wbp)}})
+    result = _execute("GetWidgets", {"widgetBlueprint": {"refPath": _ref(wbp)}})
     payload = result.get("result") or {}
     if isinstance(payload, dict) and "widgets" in payload:
         return list(payload.get("widgets") or [])
@@ -177,8 +174,8 @@ def _ref_of(node: Any) -> str:
 
 
 def list_widget_classes() -> dict:
-    """Palette classes from WidgetBlueprintEditorSubsystem.ListWidgetClasses (no schema dump)."""
-    result = _execute(_UMG, "ListWidgetClasses", {})
+    """Palette classes from the ListWidgetClasses tool (no schema dump)."""
+    result = _execute("ListWidgetClasses", {})
     payload = result.get("result")
     rows = payload if isinstance(payload, list) else []
     if isinstance(payload, dict):
@@ -202,7 +199,7 @@ def list_widget_classes() -> dict:
 def get_widget_class_info(widget_class: str) -> dict:
     """One class: panel flag, category, description. Slot fields come from a live slot read."""
     ref = _class_ref(widget_class)
-    result = _execute(_UMG, "GetWidgetClassInfo", {"widgetClass": {"refPath": ref}})
+    result = _execute("GetWidgetClassInfo", {"widgetClass": {"refPath": ref}})
     return {"widget_class": widget_class, "ref": ref, "info": result.get("result")}
 
 
@@ -539,7 +536,7 @@ def _read_slot(slot_ref: str) -> dict:
 
 def list_named_slots(widget_path: str) -> dict:
     wbp = _load_wbp(widget_path)
-    result = _execute(_UMG, "GetNamedSlots", {"widgetBlueprint": {"refPath": _ref(wbp)}})
+    result = _execute("GetNamedSlots", {"widgetBlueprint": {"refPath": _ref(wbp)}})
     return {"widget_path": _ref(wbp), "slots": result.get("result")}
 
 
@@ -575,7 +572,7 @@ def set_named_slot_content(
     if "widgetClass" not in payload:
         raise ValueError("content_class or content_widget_name is required")
     payload.setdefault("widgetName", f"{slot_name}Content")
-    result = _execute(_UMG, "SetNamedSlotContent", payload)
+    result = _execute("SetNamedSlotContent", payload)
     _compile(wbp)
     return {"widget_path": _ref(wbp), "slot_name": slot_name, "result": result.get("result")}
 
@@ -785,7 +782,7 @@ def list_widget_animations(widget_path: str) -> dict:
 def _compile_checked(wbp) -> dict:
     """WidgetBlueprintEditorSubsystem compile (reports binding errors), then save. Never raises on a compile error."""
     try:
-        _execute(_UMG, "CompileWidgetBlueprint", {"widgetBlueprint": {"refPath": _ref(wbp)}})
+        _execute("CompileWidgetBlueprint", {"widgetBlueprint": {"refPath": _ref(wbp)}})
         compiled, error = True, ""
     except ValueError as exc:
         compiled, error = False, _err_head(str(exc))
@@ -818,7 +815,7 @@ def _package(path: str) -> str:
 
 def _open_asset_packages() -> set:
     try:
-        payload = _execute("EditorToolset.EditorAppToolset", "GetOpenAssets", {}).get("result")
+        payload = _execute("GetOpenAssets", {}).get("result")
     except ValueError:
         return set()
     if isinstance(payload, dict):
@@ -890,7 +887,7 @@ def add_verse_field(
     mutable: bool = True,
     visibility: str = "public",
 ) -> dict:
-    """Add a Verse field via VerseFieldsToolset.AddVerseField (42.30 `spec`; flat payload before 42.30)."""
+    """Add a Verse field via the AddVerseField tool (42.30 `spec`; flat payload before 42.30)."""
     if not field_name or not field_type:
         raise ValueError("field_name and field_type are required")
     spec = verse_field_spec(field_type, default_value, event_parameters, mutable, visibility)
@@ -898,14 +895,14 @@ def add_verse_field(
     live = ensure_verse_fields_live(wbp)
     bp = {"refPath": _ref(wbp)}
     try:
-        result = _execute(_VERSE_FIELDS, "AddVerseField", {"widgetBlueprint": bp, "fieldName": field_name, "spec": spec})
+        result = _execute("AddVerseField", {"widgetBlueprint": bp, "fieldName": field_name, "spec": spec})
     except ValueError as exc:
         # Before 42.30 the tool wanted flat fieldType/defaultValue/visibility/bIsVar and had no events.
         if "fieldType" not in str(exc):
             raise
         if spec["type"] not in _LEGACY_FIELD_TYPES:
             raise ValueError("This UEFN build cannot create event fields (UEFN 42.30+ can).") from exc
-        result = _execute(_VERSE_FIELDS, "AddVerseField", {
+        result = _execute("AddVerseField", {
             "widgetBlueprint": bp, "fieldName": field_name, "fieldType": spec["type"],
             "defaultValue": spec["defaultValue"], "visibility": spec["visibility"], "bIsVar": spec["bIsVar"],
         })
@@ -947,7 +944,7 @@ def edit_verse_field(
         mutable if mutable is not None else bool(current.get("bIsVar", True)),
         visibility or str(current.get("visibility") or "public"),
     )
-    result = _execute(_VERSE_FIELDS, "EditVerseField", {
+    result = _execute("EditVerseField", {
         "widgetBlueprint": {"refPath": _ref(wbp)}, "fieldName": field_name, "spec": spec, "newName": new_name or "",
     })
     return {"widget_path": _ref(wbp), "field_name": new_name or field_name, "spec": spec,
@@ -958,7 +955,7 @@ def edit_verse_field(
 def remove_verse_field(widget_path: str, field_name: str) -> dict:
     wbp = _load_wbp(widget_path)
     ensure_verse_fields_live(wbp)
-    result = _execute(_VERSE_FIELDS, "RemoveVerseField", {"widgetBlueprint": {"refPath": _ref(wbp)}, "fieldName": field_name})
+    result = _execute("RemoveVerseField", {"widgetBlueprint": {"refPath": _ref(wbp)}, "fieldName": field_name})
     return {"widget_path": _ref(wbp), "removed": field_name, "result": result.get("result"),
             "listed_names": _field_names(widget_path), **_compile_checked(wbp)}
 
@@ -968,7 +965,7 @@ def duplicate_verse_field(widget_path: str, field_name: str, new_name: str) -> d
         raise ValueError("new_name is required and must not be in use")
     wbp = _load_wbp(widget_path)
     ensure_verse_fields_live(wbp)
-    result = _execute(_VERSE_FIELDS, "DuplicateVerseField", {
+    result = _execute("DuplicateVerseField", {
         "widgetBlueprint": {"refPath": _ref(wbp)}, "fieldName": field_name, "newName": new_name,
     })
     return {"widget_path": _ref(wbp), "field_name": new_name, "result": result.get("result"),
@@ -977,7 +974,7 @@ def duplicate_verse_field(widget_path: str, field_name: str, new_name: str) -> d
 
 def list_verse_field_types() -> dict:
     """Field and event-parameter types this UEFN build accepts (GetSupportedVerseFieldTypes)."""
-    result = _execute(_VERSE_FIELDS, "GetSupportedVerseFieldTypes", {})
+    result = _execute("GetSupportedVerseFieldTypes", {})
     payload = result.get("result")
     if isinstance(payload, dict):
         payload = payload.get("returnValue", payload)
@@ -987,7 +984,6 @@ def list_verse_field_types() -> dict:
 def list_verse_fields(widget_path: str) -> dict:
     wbp = _load_wbp(widget_path)
     result = _execute(
-        _VERSE_FIELDS,
         "ListVerseFields",
         {"widgetBlueprint": {"refPath": _ref(wbp)}},
     )
@@ -1020,7 +1016,7 @@ def bind_verse_field(
     live = ensure_verse_fields_live(wbp)
     widget_obj, _row = _widget_object(wbp, widget_name)
     try:
-        result = _execute(_VERSE_FIELDS, "BindWidgetPropertyToVerseField", {
+        result = _execute("BindWidgetPropertyToVerseField", {
             "widgetBlueprint": {"refPath": _ref(wbp)},
             "verseFieldName": source_field,
             "targetWidget": {"refPath": _ref(widget_obj)},

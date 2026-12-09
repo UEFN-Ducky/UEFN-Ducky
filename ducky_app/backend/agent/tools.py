@@ -1168,23 +1168,17 @@ def _unknown_tool_message(name: str) -> str:
     return f"Unknown tool: {name}. {_INVENTED_TOOL_HINT}"
 
 
-_EPIC_VIEWPORT_CAPTURES = frozenset({
-    "captureviewport",  # 43.x EditorAppToolset
-    "captureeditorviewport",  # UEFN 44 SceneCaptureToolset
-    "captureactiveeditorview",
-})
-
-
 def is_epic_capture_call(name: str, arguments: dict[str, Any]) -> bool:
-    """True for a viewport capture made through Epic's MCP (``unreal__call_tool`` on
-    ``SceneCaptureToolset.CaptureEditorViewport``, 43.x ``EditorAppToolset.CaptureViewport``). Such a capture never passes through Ducky's
-    listener, which otherwise schedules the redraw burst that lets the editor free the
-    ~700 MB of render targets each capture pins (see listener/render_trim.py)."""
+    """True for a viewport capture made through Epic's MCP (``unreal__call_tool`` on a tool
+    named Capture…View…, e.g. ``CaptureEditorViewport``; never ``CaptureEditorImage``, the
+    editor's windows). Such a capture never passes through Ducky's listener, which otherwise
+    schedules the redraw burst that lets the editor free the ~700 MB of render targets each
+    capture pins (see listener/render_trim.py)."""
     tool = str(name or "").strip().lower()
     if not tool.endswith("call_tool") or "unreal" not in tool:
         return False
-    target = str((arguments or {}).get("tool_name") or "").strip()
-    return target.rsplit(".", 1)[-1].lower() in _EPIC_VIEWPORT_CAPTURES
+    leaf = str((arguments or {}).get("tool_name") or "").strip().rsplit(".", 1)[-1].lower()
+    return leaf.startswith("capture") and "view" in leaf
 
 
 def _request_render_trim() -> None:

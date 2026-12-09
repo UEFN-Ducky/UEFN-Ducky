@@ -21,24 +21,22 @@ def _editor_world():
     return unreal.EditorLevelLibrary.get_editor_world()
 
 
-#: Epic's in-process toolset API. ``CaptureEditorViewport`` reads back the level
-#: viewport and hands us the PNG directly — no file hunt, no console command,
+#: Epic's in-process tool (its toolset found live by ``listener.toolsets``). It reads back
+#: the level viewport and hands us the PNG directly — no file hunt, no console command,
 #: and it completes on the calling frame (verified live on UEFN 44, Dec 8 2026; 43.x
-#: had it as ``EditorAppToolset.CaptureViewport``, same ``returnValue.image`` shape).
-#: Not ``EditorAppToolset.CaptureEditorImage``: that one is the editor's windows.
-_CAPTURE_TOOLSET = "SceneCaptureToolset.SceneCaptureToolset"
+#: called it ``CaptureViewport``, same ``returnValue.image`` shape).
+#: Not ``CaptureEditorImage``: that one is the editor's windows.
 _CAPTURE_TOOL = "CaptureEditorViewport"
 
 
 def _capture_viewport_png() -> bytes:
     """PNG bytes of the active level viewport, or raise with why it failed."""
-    registry = getattr(unreal, "ToolsetRegistry", None)
-    if registry is None or not registry.is_available():
-        raise RuntimeError(
-            "Viewport capture unavailable: Epic's ToolsetRegistry is not registered "
-            "in this UEFN build (EditorToolset plugin missing or not loaded yet)"
-        )
-    result = registry.execute_tool(_CAPTURE_TOOLSET, _CAPTURE_TOOL, "{}")
+    from listener import toolsets
+
+    try:
+        result = toolsets.run(_CAPTURE_TOOL)
+    except (RuntimeError, ValueError) as e:
+        raise RuntimeError(f"Viewport capture unavailable: {e}") from e
     # The capture completes on the calling frame. If it ever does not, say so —
     # waiting here would block the tick that has to finish it.
     if not result.is_complete:
@@ -118,7 +116,7 @@ def take_high_res_screenshot(
     either: that one is a *game* viewport command and writes nothing at all in
     the editor, which is how captures used to "start" and never produce a PNG.
 
-    Goes through Epic's ``SceneCaptureToolset.CaptureEditorViewport``, which reads the
+    Goes through Epic's ``CaptureEditorViewport`` tool, which reads the
     viewport back on the calling frame. The PNG is written to a file (``save_dir``,
     the chat's attachments folder, when the host passes it) and the reply carries
     only ``path``, ``width`` and ``height``; the host builds the image block from

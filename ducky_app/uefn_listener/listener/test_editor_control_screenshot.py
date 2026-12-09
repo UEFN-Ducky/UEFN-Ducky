@@ -42,8 +42,19 @@ class FakeRegistry:
     def is_available(self) -> bool:
         return self._available
 
+    def is_toolset_class_registered(self, cls: Any) -> bool:
+        return getattr(cls, "registered", False)
+
     def execute_tool(self, toolset: str, tool: str, json_input: str) -> Any:
         self.calls.append((toolset, tool, json_input))
+        if tool != "CaptureEditorViewport":  # how UEFN's capture toolset answers a tool it lacks
+
+            class _Unknown:
+                is_complete = True
+                error = f"Tool '{toolset}.{tool}' is not known to this wrapper."
+                value = ""
+
+            return _Unknown()
         payload: dict[str, Any] = {"returnValue": {}}
         if self._image_b64 is not None:
             payload["returnValue"]["image"] = {"mimeType": "image/png", "data": self._image_b64}
@@ -95,6 +106,20 @@ def _load(monkeypatch, tmp_path, *, registry: FakeRegistry | None) -> tuple[Any,
     if registry is not None:
         unreal.ToolsetRegistry = registry
 
+    class _Class:
+        registered = True
+
+        @staticmethod
+        def get_path_name() -> str:
+            return "/Script/Capture.CaptureToolset"
+
+    class CaptureToolset:  # a registered toolset; its name is found live, never asked for
+        @staticmethod
+        def static_class():
+            return _Class()
+
+    unreal.CaptureToolset = CaptureToolset
+
     dispatch = types.ModuleType("listener.dispatch")
     dispatch.register = lambda name: (lambda fn: fn)
     serialize = types.ModuleType("listener.serialize")
@@ -108,6 +133,7 @@ def _load(monkeypatch, tmp_path, *, registry: FakeRegistry | None) -> tuple[Any,
     monkeypatch.setitem(sys.modules, "listener", package)
     monkeypatch.setitem(sys.modules, "listener.dispatch", dispatch)
     monkeypatch.setitem(sys.modules, "listener.serialize", serialize)
+    monkeypatch.delitem(sys.modules, "listener.toolsets", raising=False)  # fresh cache per test
 
     spec = importlib.util.spec_from_file_location("editor_control_under_test", MODULE)
     module = importlib.util.module_from_spec(spec)
@@ -200,9 +226,20 @@ def test_viewport_capture_never_falls_back_to_the_shot_console_command(monkeypat
 
     assert console == [], f"'Shot' writes nothing in the UEFN editor: {console}"
     assert registry.calls, "capture must go through the toolset registry"
-    toolset, tool, _ = registry.calls[0]
-    assert tool == "CaptureEditorViewport"  # UEFN 44 (verified live; 43.x: EditorAppToolset.CaptureViewport)
-    assert "SceneCaptureToolset" in toolset
+    toolset, tool, _ = registry.calls[-1]
+    assert tool == "CaptureEditorViewport"  # UEFN 44 (verified live; 43.x: CaptureViewport)
+    assert toolset == "Capture.CaptureToolset"  # the registered toolset that has it, found live
+
+
+def test_the_capture_toolset_is_found_once_then_reused(monkeypatch, tmp_path):
+    registry = FakeRegistry(image_b64=base64.b64encode(PNG_BYTES).decode("ascii"))
+    module, _ = _load(monkeypatch, tmp_path, registry=registry)
+
+    module.take_high_res_screenshot()
+    registry.calls.clear()
+    module.take_high_res_screenshot()
+
+    assert [tool for _, tool, _ in registry.calls] == ["CaptureEditorViewport"]
 
 
 def test_capture_never_writes_into_the_uefn_project_folder(monkeypatch, tmp_path):
