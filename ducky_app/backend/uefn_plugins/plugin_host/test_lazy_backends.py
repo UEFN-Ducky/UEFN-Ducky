@@ -183,6 +183,21 @@ def test_the_app_defers_a_tools_only_plugin_until_its_first_call(probe, monkeypa
     assert not tool_registry.lazy_pending(PID)
 
 
+def test_the_start_leaves_the_plugin_module_unimported_until_its_first_call(probe, monkeypatch) -> None:
+    import sys
+
+    module = loader.backend_module_name(PID)
+    root, manifest = _plugin()
+    loader._load_one(PID, root, manifest)  # an earlier run wrote the schema cache
+    _reset(monkeypatch, "app")
+    sys.modules.pop(module, None)
+
+    _start_load(root, manifest)
+    assert module not in sys.modules
+    assert _call("hi") == {"echo": "hi"}
+    assert module in sys.modules
+
+
 def test_the_app_loads_a_deferred_plugin_on_its_first_panel_call(probe, monkeypatch) -> None:
     from backend.uefn_plugins.plugin_host import panel_rpc
 
