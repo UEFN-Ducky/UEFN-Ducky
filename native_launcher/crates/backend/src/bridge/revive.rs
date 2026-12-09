@@ -79,10 +79,14 @@ async fn start_in_editor(url: &str, boot_wait: Duration) -> String {
             // Python names the exception's type; a tool's refusal there is a RuntimeError.
             return "refused: RuntimeError".into();
         }
+        // At least one ping per boot: a boot that is up at once (or a zero wait) is not no_health.
         let deadline = Instant::now() + wait;
-        while Instant::now() < deadline {
+        loop {
             if listener().ping_port(listener().port(), HEALTH_TIMEOUT_S).await {
                 return String::new();
+            }
+            if Instant::now() >= deadline {
+                break;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }

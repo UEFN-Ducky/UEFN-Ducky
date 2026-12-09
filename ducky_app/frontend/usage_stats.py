@@ -1091,8 +1091,9 @@ def net_fail(code: str, stage: str, proxy: str, status: int = 0) -> None:
 def agent_crash(provider: str, error: str = "", first_token: bool | None = None) -> None:
     kind = ev.kind_of(error)
     token = {} if first_token is None else {"first_token": "y" if first_token else "n"}
+    # `at`: the error as one word (http_400, auth, model_not_found...), never its text.
     track("error.code", code="agent_crash_" + (ev.slug(provider) or "other"), where="agent",
-          kind="crash" if kind == "other" else kind, version=_app_version(), **token)
+          kind="crash" if kind == "other" else kind, version=_app_version(), at=ev.turn_reason(error), **token)
 
 
 def _gateway_v(provider: str) -> str:
