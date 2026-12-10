@@ -163,7 +163,10 @@ async fn a_write_that_fails_or_panics_rolls_back_alone() {
 async fn a_slow_write_is_traced_with_its_caller_and_a_fast_one_is_not() {
     let db = Db::new("slow");
     let (store, seen) = traced(&db, Duration::from_secs(5));
-    store.writer.write("fast.rs:1", |conn| conn.execute_batch("CREATE TABLE quick(x)")).await.unwrap();
+    // The first write makes the WAL files, which takes as long as the disk does: not the fast one.
+    store.writer.write("first.rs:1", |conn| conn.execute_batch("CREATE TABLE quick(x)")).await.unwrap();
+    seen.lock().unwrap().clear();
+    store.writer.write("fast.rs:1", |conn| conn.execute("INSERT INTO quick VALUES (1)", [])).await.unwrap();
     assert_eq!(*seen.lock().unwrap(), []);
     store.writer.write("slow.rs:7", |_| slow(120)).await.unwrap();
     let seen = seen.lock().unwrap();
@@ -231,7 +234,9 @@ async fn another_writer_holding_the_lock_delays_a_write_and_does_not_fail_it() {
     let rows: i64 = store.readers.read(|conn| conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0))).await.unwrap();
     assert_eq!(rows, 2);
     let seen = seen.lock().unwrap();
-    assert!(seen.len() == 1 && seen[0].wait_sqlite_ms >= 400 && seen[0].held_ms < 100, "{seen:?}");
+    // Only ours: the write that made the table may be traced too, on a slow disk.
+    let ours: Vec<_> = seen.iter().filter(|w| w.caller == "ours").collect();
+    assert!(ours.len() == 1 && ours[0].wait_sqlite_ms >= 400 && ours[0].held_ms < 100, "{seen:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
