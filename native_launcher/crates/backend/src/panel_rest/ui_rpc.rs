@@ -15,6 +15,7 @@
 //! (`_tell_host`); add it with the agent host in Rust. The windows' calls and the
 //! `/__panel_rpc` endpoint must move together: the broker lives in one process.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +34,18 @@ pub const WINDOW_METHODS: [&str; 5] = ["show", "walkthrough_run", "tour_workflow
 pub const FREE_TEXT_NOTE: &str = "The person replied in their own words instead of picking an option.";
 const QUESTIONS_KEY: &str = "ui_rpc:questions";
 const DELETED_CHAT: &str = "deleted_chat:";
+/// How long after its last leg a caller still counts as waiting (the gap between legs).
+const CALLER_GAP: Duration = Duration::from_secs(5);
+
+/// Counts a caller inside [`wait`]; leaving (or being dropped) stamps the slot.
+struct Waiting(Arc<Slot>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub struct Slot {
     pub conv_id: String,
@@ -40,6 +53,8 @@ pub struct Slot {
     pub params: Map<String, Value>,
     pub asked_at: f64,
     created: StdMutex<Instant>,
+    /// Calls inside [`wait`] right now: a question with none has lost its ask call.
+    waiters: AtomicUsize,
     result: StdMutex<Option<Value>>,
     done: watch::Sender<bool>,
     acked: watch::Sender<bool>,
@@ -53,6 +68,7 @@ impl Slot {
             params,
             asked_at,
             created: StdMutex::new(Instant::now()),
+            waiters: AtomicUsize::new(0),
             result: StdMutex::new(None),
             done: watch::channel(false).0,
             acked: watch::channel(false).0,
@@ -82,6 +98,11 @@ impl Slot {
 
     fn age(&self) -> Duration {
         self.created.lock().unwrap_or_else(PoisonError::into_inner).elapsed()
+    }
+
+    /// Its caller is in [`wait`], or left it a moment ago (between two legs).
+    fn has_caller(&self) -> bool {
+        self.waiters.load(Ordering::SeqCst) > 0 || self.age() < CALLER_GAP
     }
 
     /// Wait up to `timeout` for the answer: whether it came.
@@ -175,7 +196,7 @@ async fn restore(api: &Api, broker: &mut Broker) -> Result<(), String> {
         broker.pending.push((rid, Slot::new(conv_id, "ask_user", params, asked_at)));
     }
     broker.restored = true;
-    if !drop_stale(api, broker).await.is_empty() {
+    if !drop_stale(api, broker, "").await.is_empty() {
         save_questions(api, broker, "").await?;
     }
     Ok(())
@@ -205,10 +226,11 @@ async fn is_stale(api: &Api, conv_id: &str, asked_at: f64) -> bool {
     }
 }
 
-async fn drop_stale(api: &Api, broker: &mut Broker) -> Vec<String> {
+/// End the stale questions, of one chat (`conv_id`) or of all (`""`).
+async fn drop_stale(api: &Api, broker: &mut Broker, conv_id: &str) -> Vec<String> {
     let mut gone = Vec::new();
     for (rid, slot) in &broker.pending {
-        if slot.open_question() && is_stale(api, &slot.conv_id, slot.asked_at).await {
+        if slot.open_question() && (conv_id.is_empty() || slot.conv_id == conv_id) && is_stale(api, &slot.conv_id, slot.asked_at).await {
             gone.push(rid.clone());
         }
     }
@@ -289,7 +311,11 @@ pub async fn submit(api: &Api, method: &str, params: &Map<String, Value>) -> Res
 pub async fn wait(request_id: &str, timeout: Duration) -> Option<Value> {
     let Some(slot) = BROKER.lock().await.get(request_id) else { return Some(json!({"error": "unknown request_id"})) };
     slot.touch(); // keep-alive: the sweep drops idle requests, not polled ones
-    if !slot.wait_done(timeout).await {
+    slot.waiters.fetch_add(1, Ordering::SeqCst);
+    let waiting = Waiting(Arc::clone(&slot));
+    let answered = slot.wait_done(timeout).await;
+    drop(waiting);
+    if !answered {
         return None;
     }
     BROKER.lock().await.pop(request_id);
@@ -449,6 +475,10 @@ pub async fn question_gate(api: &Api, conv_id: &str, timeout: Duration) -> Resul
     let first = {
         let mut broker = BROKER.lock().await;
         restore(api, &mut broker).await?;
+        // A newer user turn moved the chat past its question: nothing to wait for.
+        if !drop_stale(api, &mut broker, conv_id).await.is_empty() {
+            save_questions(api, &broker, "").await?;
+        }
         let first = broker.open_questions(conv_id).next().cloned();
         first
     };
@@ -458,11 +488,20 @@ pub async fn question_gate(api: &Api, conv_id: &str, timeout: Duration) -> Resul
     Ok(BROKER.lock().await.open_questions(conv_id).next().is_some())
 }
 
+/// This chat's open question: `(asked_at, its ask call is still waiting)`.
+pub async fn open_question(conv_id: &str) -> Option<(f64, bool)> {
+    let broker = BROKER.lock().await;
+    let mut open = broker.open_questions(conv_id);
+    let first = open.next()?;
+    let live = first.has_caller() || open.any(|slot| slot.has_caller());
+    Some((first.asked_at, live))
+}
+
 /// The unanswered questions, for a window that reconnects or reloads.
 pub async fn pending_questions(api: &Api) -> Result<Value, String> {
     let mut broker = BROKER.lock().await;
     restore(api, &mut broker).await?;
-    if !drop_stale(api, &mut broker).await.is_empty() {
+    if !drop_stale(api, &mut broker, "").await.is_empty() {
         save_questions(api, &broker, "").await?;
     }
     let open = broker.pending.iter().filter(|(_, slot)| slot.open_question());

@@ -58,6 +58,8 @@ pub const NO_PANEL: &str = "Cannot verify the user's answers: panel unavailable.
 pub const NAME_FIRST: &str = "Call ducky_rename_self first with a 2–4 word task name, then retry this tool.";
 /// One bounded wait of the question gate; it loops until no question is open.
 const QUESTION_ROUND: Duration = Duration::from_secs(5);
+/// How long a write waits on a question whose ask call is gone before it is refused.
+const QUESTION_BOUND: Duration = Duration::from_secs(60);
 const RUNS_MAX: usize = 256;
 const NAMED_MAX: usize = 512;
 
@@ -149,13 +151,32 @@ pub fn safe_tool_refusal(strict: bool, name: &str) -> Option<&'static str> {
     (strict && !SAFE_TOOLS.contains(&name)).then_some(STRICT_BLOCKED)
 }
 
-/// `wait_for_question_answers`: returns once the chat has no open question.
-async fn wait_for_answers(api: &Api, conv_id: &str) -> Result<(), String> {
+/// The refusal a write gets when the chat's question has waited past `bound`.
+fn question_open(asked_at: f64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let minutes = ((now - asked_at).max(0.0) / 60.0).round() as u64;
+    format!("Your question to the person is still open (asked {minutes} minutes ago). Reads work; writes wait for the answer. End your turn.")
+}
+
+/// `wait_for_question_answers`: returns once the chat has no open question. After `bound`
+/// a question whose ask call is gone refuses the write; one beside a live ask call waits on.
+async fn wait_for_answers(api: &Api, conv_id: &str, bound: Duration) -> Result<(), String> {
+    use crate::panel_rest::ui_rpc;
+    let started = Instant::now();
     loop {
-        match crate::panel_rest::ui_rpc::question_gate(api, conv_id, QUESTION_ROUND).await {
+        let left = bound.saturating_sub(started.elapsed());
+        let round = if left.is_zero() { QUESTION_ROUND } else { QUESTION_ROUND.min(left) };
+        match ui_rpc::question_gate(api, conv_id, round).await {
             Ok(false) => return Ok(()),
             Ok(true) => {}
             Err(_) => return Err(NO_PANEL.into()),
+        }
+        if started.elapsed() >= bound {
+            match ui_rpc::open_question(conv_id).await {
+                None => return Ok(()),
+                Some((_, true)) => {}
+                Some((asked_at, false)) => return Err(question_open(asked_at)),
+            }
         }
     }
 }
@@ -213,7 +234,7 @@ pub async fn before_with(api: &Api, name: &str, identity: &Value, block: impl Fn
     }
     // A read changes nothing, so it never waits for the person's answer.
     if !QUICK_READS.contains(&name) {
-        if let Err(why) = wait_for_answers(api, &conv_id).await {
+        if let Err(why) = wait_for_answers(api, &conv_id, QUESTION_BOUND).await {
             return Some(why);
         }
     }
@@ -356,6 +377,56 @@ mod tests {
         assert!(content[1]["text"].as_str().unwrap().ends_with("use blue"));
         assert!(STEER.lock().unwrap().was_delivered(&conv, "s1"));
         assert_eq!(with_steer(&api, &identity, plain.clone()), plain, "attached once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn question_api() -> (std::sync::Arc<Api>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ducky-gate-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new()), dir)
+    }
+
+    async fn ask(api: &Api, conv: &str) -> String {
+        let params = json!({"conv_id": conv, "questions": [{"id": "a", "prompt": "Pick?"}]});
+        crate::panel_rest::ui_rpc::submit(api, "ask_user", params.as_object().unwrap()).await.unwrap().0
+    }
+
+    #[tokio::test]
+    async fn a_stale_question_is_dropped_and_the_write_runs() {
+        let (api, dir) = question_api();
+        let conv = format!("stale-{}", crate::api::uuid4());
+        ask(&api, &conv).await;
+        let store = api.repos.store().await.unwrap();
+        crate::store::kv::set_doc(store, "workspace_state", format!("deleted_chat:{conv}"), json!(true)).await.unwrap();
+        let quick = tokio::time::timeout(Duration::from_secs(2), wait_for_answers(&api, &conv, Duration::from_secs(60))).await;
+        assert_eq!(quick, Ok(Ok(())));
+        assert!(crate::panel_rest::ui_rpc::open_question(&conv).await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_question_without_its_ask_call_refuses_after_the_bound() {
+        let (api, dir) = question_api();
+        let conv = format!("orphan-{}", crate::api::uuid4());
+        let rid = ask(&api, &conv).await;
+        // The ask call waited one leg and went away.
+        assert!(crate::panel_rest::ui_rpc::wait(&rid, Duration::from_millis(10)).await.is_none());
+        let out = wait_for_answers(&api, &conv, Duration::from_millis(5_500)).await;
+        let why = out.unwrap_err();
+        assert!(why.starts_with("Your question to the person is still open (asked 0 minutes ago)."), "{why}");
+        assert!(why.ends_with("Reads work; writes wait for the answer. End your turn."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_write_beside_a_live_ask_call_still_waits() {
+        let (api, dir) = question_api();
+        let conv = format!("live-{}", crate::api::uuid4());
+        let rid = ask(&api, &conv).await;
+        let asking = tokio::spawn(async move { crate::panel_rest::ui_rpc::wait(&rid, Duration::from_secs(30)).await });
+        let held = tokio::time::timeout(Duration::from_secs(7), wait_for_answers(&api, &conv, Duration::from_millis(100))).await;
+        assert!(held.is_err(), "still waiting for the answer");
+        asking.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
