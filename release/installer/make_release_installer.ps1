@@ -127,7 +127,7 @@ if ($DoEngine) {
     Write-Host "Created $EngineExe"
 }
 
-# Unsigned custom host embeds Setup-engine.exe and extracts it at runtime —
+# Unsigned custom host embeds Setup-engine.exe and extracts it at runtime -
 # Defender ML treats that as a dropper (Wacatac). Default: copy the Inno stub
 # as the published Setup. Pass -HostOnly (or set a signing cert) for the Ducky UI.
 $Provider = "$env:DUCKY_SIGN_PROVIDER".Trim().ToLower()
@@ -142,7 +142,7 @@ if ($DoHost -and -not $HostOnly -and -not $SigningOn) {
 
 if ($DoHost) {
     if (-not $Web -and -not (Test-Path $EngineExe)) {
-        Write-Error "Missing $EngineExe — run this script without -HostOnly first (or pass -EngineOnly then sign, then -HostOnly)."
+        Write-Error "Missing $EngineExe - run this script without -HostOnly first (or pass -EngineOnly then sign, then -HostOnly)."
     }
     $Dotnet = @(
         @(
@@ -163,7 +163,7 @@ if ($DoHost) {
     $Wv2Pkg = Join-Path $env:USERPROFILE ".nuget\packages\microsoft.web.webview2\1.0.2903.40"
     $Wv2Dir = Join-Path $HostDir "wv2"
     if (-not (Test-Path (Join-Path $Wv2Pkg "lib\net462\Microsoft.Web.WebView2.WinForms.dll"))) {
-        Write-Error "WebView2 package missing at $Wv2Pkg — nuget restore should have fetched 1.0.2903.40."
+        Write-Error "WebView2 package missing at $Wv2Pkg - nuget restore should have fetched 1.0.2903.40."
     }
     New-Item -ItemType Directory -Force -Path $Wv2Dir | Out-Null
     Copy-Item (Join-Path $Wv2Pkg "lib\net462\Microsoft.Web.WebView2.Core.dll") $Wv2Dir -Force

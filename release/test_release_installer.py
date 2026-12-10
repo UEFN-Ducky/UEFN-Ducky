@@ -312,3 +312,10 @@ def test_app_version_reads_the_repo_init(tmp_path):
     init.parent.mkdir(parents=True)
     init.write_text('"""x"""\n__version__ = "1.2.471"\n', encoding="utf-8")
     assert _vip().app_version(tmp_path) == "1.2.471"
+
+
+def test_installer_script_is_ascii():
+    # Windows PowerShell 5.1 reads a BOM-less .ps1 as cp1252: an em dash ends in 0x94 (a
+    # closing quote there), which swallowed the $Wv2Dir assignment on the GitHub runner.
+    data = (RELEASE / "installer" / "make_release_installer.ps1").read_bytes()
+    assert data.isascii(), [i + 1 for i, line in enumerate(data.splitlines()) if not line.isascii()]
