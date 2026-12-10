@@ -175,6 +175,18 @@ def test_hello_names_the_protocol() -> None:
     assert hello["protocol"] == sidecar.PROTOCOL and hello["only"] == ["x"]
 
 
+def test_memory_report_is_this_hosts_python_report() -> None:
+    out = _Out()
+    host = sidecar.Host(out, sidecar.handlers(set(), set()))
+    host.serve(io.StringIO('{"id": 1, "op": "memory_report", "collect": false, "top": 5}\n'))
+    deadline = time.monotonic() + 60
+    while not out.lines() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    row = out.lines()[0]
+    assert row["ok"] is True, row
+    assert {"process", "gc", "containers"} <= set(row["result"])
+
+
 def test_catalog_fields_come_from_the_provider_and_a_failing_one_is_public(monkeypatch) -> None:
     from backend.uefn_plugins import spaces
     from backend.uefn_plugins.plugin_host import tool_registry

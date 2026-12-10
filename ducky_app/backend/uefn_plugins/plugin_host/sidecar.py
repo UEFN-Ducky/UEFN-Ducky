@@ -28,6 +28,8 @@ Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
   turn of a chat (Claude Code, Codex, ...): ``run_coding_agent_message``, its pushes as event lines
 - ``model_catalog``: ``{}`` -> ``{"catalog": {...}}``: the coding agents, gateways and their models
   this host knows (``crates/backend/src/agent/providers/models.rs`` ``Catalog``, plus ``billing``)
+- ``memory_report``: ``{"collect", "start_trace", "stop_trace", "top"}`` -> this host's
+  ``frontend.memory_report.report`` (``process``, ``gc``, ``containers``, ``tracemalloc``)
 - ``cancel``: ``{"target": id}`` stops that request's stream (its provider's ``cancel_event``)
 
 A handler that returns a generator streams: each item is one ``stream`` line, before its answer.
@@ -401,6 +403,13 @@ def _start_tool_server() -> None:
         print(f"tool server did not start: {exc}", file=sys.stderr)
 
 
+def _memory_report(req: dict[str, Any]) -> dict[str, Any]:
+    from frontend.memory_report import report
+
+    return report(start_trace=bool(req.get("start_trace")), stop_trace=bool(req.get("stop_trace")),
+                  collect=req.get("collect", True) is not False, top=int(req.get("top") or 30))
+
+
 def _reload(_req: dict[str, Any]) -> dict[str, bool]:
     from backend.uefn_plugins.plugin_host.boot import reload_plugins
 
@@ -487,6 +496,7 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "gateway_stream": _gateway_stream,
         "coding_agent_turn": _coding_agent_turn,
         "model_catalog": _model_catalog,
+        "memory_report": _memory_report,
     }
 
 
@@ -502,13 +512,12 @@ def main(argv: list[str] | None = None) -> int:
     """``--plugin-host [--only a,b] [--skip c]``. stdout is the contract's: what a plugin
     prints goes to stderr instead."""
     argv = list(sys.argv[1:] if argv is None else argv)
-    try:
-        # Before any thread: numpy's first import loads OpenBLAS, which starts threads under
-        # the Windows loader lock. Raced with another thread's DLL load (sqlite3 in the plugin
-        # load), both hung, and the first coding agent turn (its skill search) never answered.
-        import numpy  # noqa: F401
-    except ImportError:
-        pass
+    # numpy loads on first use (a search), not here: 20 MB of OpenBLAS no turn needs. Its first
+    # import once started OpenBLAS threads under the Windows loader lock, raced another
+    # thread's DLL load and hung the first agent turn; one BLAS thread starts none (the built
+    # app's frontend/__main__.py sets the same), and the request pipe is off descriptor 0
+    # (private_stdin below), so nothing waits on its lock either.
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     only, skip = _ids(argv, "--only"), _ids(argv, "--skip")
     out = sys.stdout
     sys.stdout = sys.stderr

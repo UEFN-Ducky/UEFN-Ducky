@@ -16,10 +16,6 @@ def run(out: IO[str] | None = None) -> int:
     out = out or sys.stdout
     pid = os.getpid()
     start = private_mb(pid)
-    try:
-        import numpy  # noqa: F401 — the host imports it first (sidecar.main)
-    except ImportError:
-        pass
     import backend.server  # noqa: F401
     import backend.tools  # noqa: F401
     from backend.uefn_plugins.plugin_host.loader import _load_enabled_plugin, _read_manifest

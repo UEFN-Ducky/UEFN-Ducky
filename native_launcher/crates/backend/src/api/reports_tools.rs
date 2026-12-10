@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
@@ -414,12 +414,41 @@ pub async fn ducky_perf_report(args: Value, _who: Value) -> Value {
 
 // --------------------------------------------------------------------------- memory
 
+/// `{backend: {process}, plugin_host: ...}`: the plugin host answers its own Python report
+/// (`process`, `gc`, `containers`, `tracemalloc`); a stopped one is `{running: false}`, never
+/// started just to be measured.
 pub async fn ducky_memory_report(args: Value, _who: Value) -> Value {
     let started = Instant::now();
+    let host = crate::plugins::pool().map(|pool| &*pool.shared);
+    let mut report = memory_report(host, &args).await;
+    report["took_s"] = json!(round(started.elapsed().as_secs_f64(), 2));
+    answer(report, &args)
+}
+
+async fn memory_report(host: Option<&crate::plugins::sidecar::Sidecar>, args: &Value) -> Value {
+    let plugin_host = match host.filter(|host| host.running()) {
+        None => json!({"running": false}),
+        Some(host) => {
+            let fields = json!({
+                "collect": args.get("collect").and_then(Value::as_bool).unwrap_or(true),
+                "start_trace": arg_bool(args, "start_trace"),
+                "stop_trace": arg_bool(args, "stop_trace"),
+                "top": args.get("top").and_then(Value::as_i64).unwrap_or(30),
+            });
+            // not a use: a report never keeps a fat host from being recycled
+            match host.request("memory_report", fields, Duration::from_secs(120)).await {
+                Ok(report) => report,
+                Err(error) => json!({"running": true, "error": error}),
+            }
+        }
+    };
+    json!({"backend": {"process": backend_process()}, "plugin_host": plugin_host})
+}
+
+fn backend_process() -> Value {
     let me = i64::from(std::process::id());
-    // ponytail: the process section only; gc, containers and tracemalloc are the Python
-    // heap's, which this process has none of.
-    let process = match crate::proc::table().get(&me) {
+    // ponytail: the process section only; this process has no Python heap.
+    match crate::proc::table().get(&me) {
         Some(row) => json!({
             "pid": me,
             "rss_mb": round(row.rss as f64 / MB, 1),
@@ -428,8 +457,7 @@ pub async fn ducky_memory_report(args: Value, _who: Value) -> Value {
             "threads": row.threads,
         }),
         None => json!({"pid": me, "rss_mb": Value::Null, "private_mb": Value::Null, "peak_wset_mb": Value::Null, "threads": Value::Null}),
-    };
-    answer(json!({"process": process, "took_s": round(started.elapsed().as_secs_f64(), 2)}), &args)
+    }
 }
 
 #[cfg(test)]
@@ -447,6 +475,22 @@ mod tests {
              With the Map panel on screen: 1. Drawn without the graphics card: 1."
         );
         assert_eq!(freeze_cause(&[]), "");
+    }
+
+    #[tokio::test]
+    async fn the_memory_report_has_the_backend_and_the_plugin_hosts_heap() {
+        use crate::plugins::sidecar::{tests::fake_host, Sidecar};
+        let host = Sidecar::new(fake_host(Arc::default(), Arc::default(), Arc::default()), Arc::new(|_| {}));
+        let stopped = memory_report(Some(&host), &json!({})).await;
+        assert_eq!(stopped["plugin_host"], json!({"running": false}), "never started to be measured");
+        assert!(stopped["backend"]["process"]["pid"].is_i64());
+        assert_eq!(host.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        host.start().unwrap();
+        let report = memory_report(Some(&host), &json!({"top": 5})).await;
+        assert!(report["backend"]["process"].is_object());
+        assert_eq!(report["plugin_host"]["gc"]["top"][0][0], "dict");
+        assert_eq!(report["plugin_host"]["asked"]["top"], 5);
+        assert_eq!(memory_report(None, &json!({})).await["plugin_host"]["running"], false);
     }
 
     #[test]

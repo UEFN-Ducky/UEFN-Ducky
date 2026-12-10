@@ -11,7 +11,8 @@
 //! - Tool lists are answered from the last list while it loads ([`Sidecar::list_tools`]).
 //! - [`Pool`]: one sidecar per plugin that asks for its own process, one for the rest.
 //! - A host nothing called for [`IDLE_STOP`] is stopped ([`Sidecar::stop_if_idle`]); the next
-//!   call starts it again, and tool lists come from the last list meanwhile.
+//!   call starts it again, and tool lists come from the last list meanwhile. One over
+//!   [`FAT_MB`] is stopped after only [`FAT_QUIET`]: between agent turns, never during one.
 
 use std::collections::HashMap;
 use std::io;
@@ -35,8 +36,12 @@ const LIST_WAIT: Duration = Duration::from_millis(300);
 /// A host with no call, no request running (a coding agent turn, a stream) and no tool-server
 /// traffic for this long is stopped: Dec 8 2026 it held 780 MB with nothing calling it.
 pub const IDLE_STOP: Duration = Duration::from_secs(600);
-/// How often each host is checked for [`IDLE_STOP`].
+/// How often each host is checked for [`IDLE_STOP`] and [`FAT_QUIET`].
 const IDLE_CHECK: Duration = Duration::from_secs(60);
+/// A host holding more private memory than this is restarted once quiet for [`FAT_QUIET`]:
+/// Dec 10 2026 it held 742 MB with four agents running, so it was never idle ten minutes.
+pub const FAT_MB: f64 = 400.0;
+pub const FAT_QUIET: Duration = Duration::from_secs(60);
 
 pub type Reader = Pin<Box<dyn AsyncRead + Send>>;
 pub type Writer = Pin<Box<dyn AsyncWrite + Send>>;
@@ -82,6 +87,8 @@ pub struct Sidecar {
     spawn: Spawn,
     on_event: OnEvent,
     link: Mutex<Option<Link>>,
+    /// The running host's process id (none for an in-process fake).
+    pid: Mutex<Option<u32>>,
     next_id: AtomicU64,
     /// How many hosts this sidecar started (a restart counts).
     pub starts: AtomicU64,
@@ -99,6 +106,7 @@ impl Sidecar {
             spawn,
             on_event,
             link: Mutex::new(None),
+            pid: Mutex::new(None),
             next_id: AtomicU64::new(1),
             starts: AtomicU64::new(0),
             tools: Mutex::new(Vec::new()),
@@ -124,6 +132,7 @@ impl Sidecar {
         }
         let Pipes { reader, mut writer, child } = (self.spawn)().map_err(|error| format!("the plugin host did not start: {error}"))?;
         self.starts.fetch_add(1, Ordering::SeqCst);
+        *held(&self.pid) = child.as_ref().and_then(tokio::process::Child::id);
         self.parked.store(false, Ordering::SeqCst);
         *held(&self.used) = Instant::now();
         let (lines, mut queue) = mpsc::unbounded_channel::<String>();
@@ -203,8 +212,8 @@ impl Sidecar {
         answer
     }
 
-    /// [`Sidecar::call`] that doesn't count as use (tool lists, idle checks).
-    async fn request(&self, op: &str, fields: Value, limit: Duration) -> Result<Value, String> {
+    /// [`Sidecar::call`] that doesn't count as use (tool lists, idle checks, memory reports).
+    pub(crate) async fn request(&self, op: &str, fields: Value, limit: Duration) -> Result<Value, String> {
         let (id, pending, answer) = self.send(op, fields, None)?;
         match tokio::time::timeout(limit, answer).await {
             Ok(Ok(answer)) => answer,
@@ -247,21 +256,38 @@ impl Sidecar {
     }
 
     /// No request waits on the host (a coding agent turn and its `claude.exe` is one) and no
-    /// call came for [`IDLE_STOP`] before `now`.
-    fn idle_at(&self, now: Instant) -> bool {
-        let quiet = held(&self.link).as_ref().is_none_or(|link| held(&link.pending).is_empty());
-        quiet && now.saturating_duration_since(*held(&self.used)) >= IDLE_STOP
+    /// call came for `quiet` before `now`.
+    fn idle_at(&self, now: Instant, quiet: Duration) -> bool {
+        let waiting = held(&self.link).as_ref().is_some_and(|link| !held(&link.pending).is_empty());
+        !waiting && now.saturating_duration_since(*held(&self.used)) >= quiet
     }
 
-    /// Stop a running host idle at `now`, once it says its tool server (agents' Python tools,
-    /// which don't pass through here) is idle as long and runs nothing. True when stopped.
+    /// The running host's private memory, MB (0 when unknown).
+    async fn private_mb(&self) -> f64 {
+        let Some(pid) = *held(&self.pid) else { return 0.0 };
+        let row = tokio::task::spawn_blocking(move || crate::proc::table().remove(&i64::from(pid))).await.ok().flatten();
+        row.map_or(0.0, |row| row.private as f64 / (1024.0 * 1024.0))
+    }
+
+    /// Stop a running host idle at `now` ([`IDLE_STOP`], or [`FAT_QUIET`] when it holds over
+    /// [`FAT_MB`]), once it says its tool server (agents' Python tools, which don't pass through
+    /// here) is idle as long and runs nothing. True when stopped.
     pub async fn stop_if_idle(&self, now: Instant) -> bool {
-        if !self.running() || !self.idle_at(now) {
+        if !self.running() || !self.idle_at(now, FAT_QUIET) {
+            return false;
+        }
+        let mb = if self.idle_at(now, IDLE_STOP) { 0.0 } else { self.private_mb().await };
+        self.stop_if_quiet(now, mb).await
+    }
+
+    async fn stop_if_quiet(&self, now: Instant, private_mb: f64) -> bool {
+        let quiet = if private_mb > FAT_MB { FAT_QUIET } else { IDLE_STOP };
+        if !self.running() || !self.idle_at(now, quiet) {
             return false;
         }
         let Ok(status) = self.request("status", json!({}), Duration::from_secs(5)).await else { return false };
-        let tools_idle = status["tools_idle_s"].as_f64().is_some_and(|s| s >= IDLE_STOP.as_secs_f64());
-        if !tools_idle || status["busy"] != Value::Bool(false) || !self.idle_at(now) {
+        let tools_idle = status["tools_idle_s"].as_f64().is_some_and(|s| s >= quiet.as_secs_f64());
+        if !tools_idle || status["busy"] != Value::Bool(false) || !self.idle_at(now, quiet) {
             return false; // an older host without these fields is never stopped
         }
         self.parked.store(true, Ordering::SeqCst);
@@ -452,6 +478,7 @@ pub(crate) mod tests {
                                 Some("list_tools") => json!({"id": row["id"], "ok": true, "result": [{"name": format!("tool_{run}"), "plugin": "p"}]}),
                                 Some("boom") => json!({"id": row["id"], "ok": false, "error": "it broke"}),
                                 Some("status") => json!({"id": row["id"], "ok": true, "result": {"ready": true, "tools_idle_s": 1e9, "busy": busy}}),
+                                Some("memory_report") => json!({"id": row["id"], "ok": true, "result": {"process": {"private_mb": 742}, "gc": {"top": [["dict", 1840211]]}, "containers": [], "asked": row}}),
                                 Some("keep") => {
                                     busy = true;
                                     json!({"id": row["id"], "ok": true, "result": {}})
@@ -564,6 +591,32 @@ pub(crate) mod tests {
         assert_eq!(host.starts.load(Ordering::SeqCst), 1);
         let next = host.call("echo", json!({}), Duration::from_secs(5)).await.unwrap();
         assert_eq!(next["run"], 2, "the next call starts a new host");
+    }
+
+    #[tokio::test]
+    async fn sidecar_stops_a_fat_quiet_host() {
+        let (host, _, _) = sidecar();
+        host.start().unwrap();
+        let now = Instant::now();
+        assert!(!host.stop_if_quiet(now + FAT_QUIET, FAT_MB).await, "400 MB is not fat yet");
+        assert!(!host.stop_if_quiet(now, 742.0).await, "just used");
+        assert!(host.stop_if_quiet(now + FAT_QUIET, 742.0).await);
+        assert!(!host.running());
+        let next = host.call("echo", json!({}), Duration::from_secs(5)).await.unwrap();
+        assert_eq!(next["run"], 2, "the next turn gets a fresh host");
+    }
+
+    #[tokio::test]
+    async fn sidecar_keeps_a_fat_host_while_a_request_runs() {
+        let (host, _, _) = sidecar();
+        let turn = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move { host.call("hang", json!({}), Duration::from_secs(3600)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!host.stop_if_quiet(Instant::now() + IDLE_STOP * 2, 902.0).await);
+        assert!(host.running());
+        turn.abort();
     }
 
     #[tokio::test]
