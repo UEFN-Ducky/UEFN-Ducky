@@ -125,7 +125,8 @@ function flush() {
   peakPending = 0;
   if (batch.length > 200) batch.splice(0, batch.length - 200);
   try {
-    void api.report_ui_perf(batch);
+    // An answer that never comes (backend gone) rejects later, past this try.
+    void Promise.resolve(api.report_ui_perf(batch)).catch(() => {});
   } catch {
     // drop if bridge unavailable
   }

@@ -13,17 +13,19 @@ afterEach(() => {
 
 it("a stopped poll fires no further request", async () => {
   vi.useFakeTimers();
-  const fetchMock = vi.fn(async () => {
+  const fetchMock = vi.fn(async (_input: unknown) => {
     throw new Error("offline");
   });
   vi.stubGlobal("fetch", fetchMock);
+  // The bus also starts the perf monitor, whose report goes out once a minute: not the poll's.
+  const polls = () => fetchMock.mock.calls.filter(([input]) => String(input).startsWith("/__panel_events")).length;
   installAgentEventBus();
   await vi.advanceTimersByTimeAsync(600); // first request fails, one 500 ms retry
-  const calls = fetchMock.mock.calls.length;
+  const calls = polls();
   expect(calls).toBeGreaterThanOrEqual(2);
   stopAgentEventPoll();
   await vi.advanceTimersByTimeAsync(60_000);
-  expect(fetchMock.mock.calls.length).toBe(calls);
+  expect(polls()).toBe(calls);
 });
 
 it("a poll whose window is gone ends instead of throwing on its retry timer", async () => {
