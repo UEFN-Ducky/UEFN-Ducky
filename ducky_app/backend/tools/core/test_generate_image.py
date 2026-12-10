@@ -117,6 +117,34 @@ def test_a_maker_on_the_persons_own_key_just_runs(maker, monkeypatch, tmp_path) 
     assert asked[0]["prompt"] == "a duck" and maker == []
 
 
+def test_with_a_choice_of_makers_it_asks_which_and_makes_nothing(maker, monkeypatch, tmp_path) -> None:
+    """Dec 10 2026: an OpenAI key and a ChatGPT sign-in (and credits) are a choice the person
+    makes, not one the AI makes for them: naming none, or naming OpenAI, lists the makers."""
+    asked = _own_key_maker(monkeypatch, tmp_path, key=True)
+    rows = media.table("image.generate") + [
+        {"id": "codex_image", "label": "Codex picture", "plugin": "OpenAI", "plugin_id": "openai",
+         "tool": "codex_image", "credits": 0, "cost": "Free with your ChatGPT sign-in",
+         "args": lambda i, c: {"prompt": i["prompt"]}},
+        {"id": "ducky_ai_image", "label": "Ducky AI · Image", "plugin": "Ducky AI", "plugin_id": "account",
+         "tool": "ducky_ai_image", "credits": 0, "cost": "Ducky AI credit", "paid": True,
+         "args": lambda i, c: {"prompt": i["prompt"]}}]
+    monkeypatch.setattr(media, "table", lambda ntype: rows)
+    with pytest.raises(ValueError, match="Ask the person which") as err:
+        workspace_code.ducky_generate_image("a duck")
+    lines = {line.split('"')[1]: line for line in str(err.value).splitlines() if line.startswith('- backend="')}
+    assert sorted(lines) == ["codex_image", "ducky_ai_image", "openai_image"]
+    assert "confirm_spend=true" in lines["ducky_ai_image"] and "confirm_spend" not in lines["codex_image"]
+    with pytest.raises(ValueError, match="Ask the person which") as err:
+        workspace_code.ducky_generate_image("a duck", backend="openai")
+    assert "openai_image" in str(err.value) and "codex_image" in str(err.value) and "ducky_ai" not in str(err.value)
+    from backend.uefn_plugins.plugin_host import panel_methods
+
+    assert "Ask the person which" in panel_methods.generate_image("a duck")["error"]  # the app's own path
+    assert asked == [] and maker == []
+    out = workspace_code.ducky_generate_image("a duck", backend="openai_image")
+    assert json.loads(out[0])["backend"] == "OpenAI image" and len(asked) == 1
+
+
 def test_no_maker_set_up_says_what_to_set_up_and_names_no_bill(maker, monkeypatch, tmp_path) -> None:
     _own_key_maker(monkeypatch, tmp_path, key=False)
     monkeypatch.setattr(media, "why_not", lambda row, label="": "Add your OpenAI API key in Settings.")

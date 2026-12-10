@@ -1164,7 +1164,7 @@ def generate_image(prompt: str, confirm_spend: bool = False, backend: str = "", 
     if not text:
         return {"ok": False, "error": "Say what the picture shows (prompt)."}
     try:
-        row = media.pick_backend("image.generate", pick)
+        row = media.pick_backend("image.generate", pick, ask=True)
         if not media.is_ready(row):
             return {"ok": False, "error": f"No picture maker is set up here yet. {media.why_not(row, media.plugin_label(row))}"}
         own_key = bool(row.get("node"))

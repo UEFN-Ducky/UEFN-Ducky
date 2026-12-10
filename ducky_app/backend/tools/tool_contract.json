@@ -1297,7 +1297,7 @@
   }
  },
  "ducky_generate_image": {
-  "description": "Make a picture from a text prompt and show it in this chat, with the picture maker the\nperson set up (their default in Settings > LLMs; backend= one backend id picks another).\nA maker on the person's own API key just runs: asking for the picture was the yes. One\nbilled in credits answers with its price first: ask the person, then call again with\nbackend=<the id it named> and confirm_spend=true (a yes never charges a maker it did not\nname). If a maker fails, tell the person why and ask before trying another.\nNever offer or name a maker this answer did not name.\nsize: e.g. \"1024x1024\" when the maker takes one. Returns the picture, so you see it.",
+  "description": "Make a picture from a text prompt and show it in this chat. backend= one maker's id\n(or its plugin's id) picks it. With none picked and more than one maker that can make it\nhere (an OpenAI key and a ChatGPT sign-in, OpenAI and Google...), nothing is made: the\nanswer lists them with their cost; ask the person which, then call again with its\nbackend. With one maker it just runs; one on the person's own API key or sign-in needs\nno other yes. One billed in credits answers with its price first: ask the person, then\ncall again with backend=<the id it named> and confirm_spend=true (a yes never charges a\nmaker it did not name). If a maker fails, tell the person why and ask before trying\nanother. Never offer or name a maker this answer did not name.\nsize: e.g. \"1024x1024\" when the maker takes one. Returns the picture, so you see it.",
   "input": {
    "properties": {
     "backend": {

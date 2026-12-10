@@ -638,9 +638,26 @@ def _default_row(ntype: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
     return preferred or next((row for row in rows if is_ready(row)), rows[0])
 
 
-def pick_backend(ntype: str, wanted: Any) -> dict[str, Any]:
+def which_maker(ntype: str, rows: list[dict[str, Any]]) -> str:
+    """An agent's answer when it named no maker and more than one can make it here: each
+    one's id, maker and cost, so it asks the person which. Nothing was made or charged."""
+    mine = default_provider(ntype)
+    lines = "\n".join(
+        f'- backend="{row["id"]}": {row["label"]} ({plugin_label(row)}, {cost_text(row)})'
+        + (", their default in Settings > LLMs" if mine and row.get("plugin_id") == mine else "")
+        + ("; billed, so picking it is their yes: add confirm_spend=true"
+           if not row.get("node") and (int(row.get("credits") or 0) > 0 or row.get("paid") is True) else "")
+        for row in rows)
+    return ("Nothing was made: more than one picture maker can make this here. Ask the person which one "
+            "(ducky_ask_user, one option per maker with its cost), then call again with its backend:\n"
+            f"{lines}\nKeep the one they pick for more pictures in this chat unless they ask for another.")
+
+
+def pick_backend(ntype: str, wanted: Any, *, ask: bool = False) -> dict[str, Any]:
     """The picked backend; with none picked, the person's default maker when it can run
-    here, else the first one that can."""
+    here, else the first one that can. ``ask`` (an agent's picture: the person picks the
+    maker whenever there is a choice): naming none, or a plugin with more than one that can
+    run, while more than one can, refuses with :func:`which_maker`."""
     rows = table(ntype)
     if ntype == "image.generate" and wanted == "agent":
         raise ValueError("Choose a direct image backend in this node's details. The saved agent backend cannot generate images directly.")
@@ -654,6 +671,8 @@ def pick_backend(ntype: str, wanted: Any) -> dict[str, Any]:
     picked = next((row for row in rows if row["id"] == want), None)
     by_plugin = [row for row in rows if want and row.get("plugin_id") == want]
     ready = [row for row in by_plugin if is_ready(row)]
+    if ask and picked is None and len(ready) > 1:
+        raise ValueError(which_maker(ntype, ready))
     if picked is None and (len(by_plugin) == 1 or len(ready) == 1):
         picked = by_plugin[0] if len(by_plugin) == 1 else ready[0]
     if picked is not None:
@@ -663,6 +682,9 @@ def pick_backend(ntype: str, wanted: Any) -> dict[str, Any]:
                          f"{'' if is_ready(row) else ', not set up'})" for row in rows)
         raise ValueError(f"Image backend {wanted} is unavailable. Image backends here: {here}. "
                          "Choose a direct image backend in this node's details.")
+    can = [row for row in rows if is_ready(row)] if ask else []
+    if len(can) > 1:
+        raise ValueError(which_maker(ntype, can))
     return _default_row(ntype, rows)
 
 
