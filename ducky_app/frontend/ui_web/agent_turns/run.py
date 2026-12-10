@@ -243,9 +243,11 @@ async def _run_agent_loop(
                 stop_reason = "cancelled"
                 partial = event.partial_message
                 if partial:
+                    ckpt.close()  # no trailing checkpoint may land on the turn's last row
                     upsert_in_flight_assistant(conv, partial, run_id=run_id)
                 else:
                     ckpt.flush(error="Stopped")
+                    ckpt.close()
                 return stop_reason
             if t_first is None and event.kind in ("text_delta", "thinking"):
                 t_first = time.monotonic()
@@ -299,6 +301,7 @@ async def _run_agent_loop(
                 if event.text == "Cancelled":
                     partial = event.partial_message
                     if partial:
+                        ckpt.close()
                         upsert_in_flight_assistant(conv, partial, run_id=run_id)
                     stop_reason = "cancelled"
                 else:
@@ -309,6 +312,7 @@ async def _run_agent_loop(
                         auto = _schedule_auto_resume(conv.id, err_text, "plan" if plan_filter else "agent")
                     # Persist so reload / empty stream still shows the crash and what the
                     # turn already did (UI used to drop standalone role=error rows).
+                    ckpt.close()
                     upsert_in_flight_assistant(
                         conv,
                         _crash_row(partial, err_text, tools_run=tools_run,
@@ -396,6 +400,9 @@ async def _run_agent_loop(
                         assistant_msg, handoff, title="Hand-off"
                     )
                     push({"type": "delegation_warning", "text": handoff, "conv_id": conv.id})
+                # A tool's trailing checkpoint (_CHECKPOINT_EVERY_S) landing after this
+                # replaced the reply with its blocks-only row (content "").
+                ckpt.close()
                 upsert_in_flight_assistant(conv, assistant_msg, run_id=run_id)
                 save_conversation(conv)
                 stop_reason = "done"

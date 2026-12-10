@@ -115,6 +115,16 @@ def test_public_ask_read_then_answer(public, name, resume):
     assert run_context.current_mode() == "agent"
 
 
+def test_no_checkpoint_lands_after_the_reply(public):
+    """A tool's trailing checkpoint fired after the final save and blanked the reply."""
+    import time
+    from backend.agent.coding_agents.runner import _CHECKPOINT_EVERY_S
+
+    public.run()
+    time.sleep(_CHECKPOINT_EVERY_S + 0.4)
+    assert public.conv.messages[-1]["content"] == "Evidence answer"
+
+
 @pytest.mark.parametrize("name,args", [
     ("workspace_write_file", {}),
     ("ducky_create_plan", {}),

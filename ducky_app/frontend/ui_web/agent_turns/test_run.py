@@ -30,6 +30,7 @@ def test_embedded_error_turn_ends_with_its_error_text(monkeypatch):
         def wrap(self, push): return push
         def seed(self): pass
         def flush(self, **kw): pass
+        def close(self): pass
 
     ended: list[tuple] = []
     monkeypatch.setattr(run, "AgentRunner", FakeRunner)
@@ -99,6 +100,7 @@ def test_a_turn_that_invents_files_gets_its_plan_ticks_checked(monkeypatch):
         def wrap(self, push): return push
         def seed(self): pass
         def flush(self, **kw): pass
+        def close(self): pass
 
     saved: list[dict] = []
     asked: list[tuple] = []

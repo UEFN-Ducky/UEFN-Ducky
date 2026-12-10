@@ -92,6 +92,7 @@ def _python_loop(monkeypatch, conv_id: str, text: str, events: list[dict], run_i
         def wrap(self, push): return push
         def seed(self): pass
         def flush(self, **kw): pass
+        def close(self): pass
 
     saved: list[dict] = []
     monkeypatch.setattr(run, "AgentRunner", FakeRunner)
