@@ -38,7 +38,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it("30 usage events in one second make 1 get_context_usage call and 0 get_settings calls", async () => {
+// Each meter read loads the whole chat from the database: 7.5 MB for a long one (Dec 10 2026).
+it("a running turn's usage events meter the chat once in 30 s, not once a second", async () => {
   render(
     <ConfirmModalProvider>
       <ChatPane chat={chat} visible allChats={[chat]} onOpenChat={() => {}} isAgentRunning />
@@ -50,12 +51,14 @@ it("30 usage events in one second make 1 get_context_usage call and 0 get_settin
     act(() => pushLocalAgentEvent({ type: "usage", conv_id: chat.id, input_tokens: i } as AgentEvent));
     await act(async () => { await vi.advanceTimersByTimeAsync(16); });
   }
-  await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(count("get_context_usage")).toBe(0);
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
   expect(count("get_context_usage")).toBe(1);
   expect(count("get_settings")).toBe(0);
 });
 
-it("30 tool_done events in one second make 1 get_session_files call", async () => {
+it("finished tool calls read the chat's files only while the context panel shows them", async () => {
   render(
     <ConfirmModalProvider>
       <ChatPane chat={chat} visible allChats={[chat]} onOpenChat={() => {}} isAgentRunning />
@@ -68,5 +71,6 @@ it("30 tool_done events in one second make 1 get_session_files call", async () =
     await act(async () => { await vi.advanceTimersByTimeAsync(16); });
   }
   await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
-  expect(count("get_session_files")).toBe(1);
+  expect(count("get_session_files")).toBe(0);
+  expect(count("get_context_usage")).toBe(0);
 });

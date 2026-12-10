@@ -4,8 +4,10 @@
 //! process); Stop from any process drops a `.stop` file beside it, which the running
 //! process sees at its next step boundary or wait tick.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -18,6 +20,17 @@ const KINDS: [&str; 3] = ["workflow_run", "workflow_step", "workflow_output"];
 
 static LOCK: Mutex<()> = Mutex::new(());
 pub const PROCESS_ENDED: &str = "The process running this workflow ended.";
+/// A hidden card's marker is kept this long: its run left the list after a day.
+/// ponytail: by age alone; a card hidden a week before its run ended would show again.
+const DISMISSAL_KEPT: Duration = Duration::from_secs(7 * 86400);
+
+/// A file's time and size: the same pair means it was not written again.
+type Stamp = (Option<SystemTime>, u64);
+/// Each run file as last read. The panel asks for every run each second while one is live;
+/// with 95 run files and 664 markers that was 759 files opened a second (Dec 10 2026).
+static RUN_FILES: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Value)>>> = LazyLock::new(Mutex::default);
+/// The hidden cards as last read: (their folder, its time, the rows).
+static DISMISSED: Mutex<Option<(PathBuf, SystemTime, Vec<Value>)>> = Mutex::new(None);
 
 fn directory(data_dir: &Path) -> PathBuf {
     data_dir.join("workflow-runs")
@@ -34,15 +47,41 @@ fn write(path: &Path, data: &Value) {
         let _ = std::fs::create_dir_all(parent);
     }
     let temporary = path.with_file_name(format!("{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), uuid4().replace('-', "")));
+    // Never answered from what was read before this write, whatever the disk's clock says.
+    RUN_FILES.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
     if std::fs::write(&temporary, serde_json::to_vec(data).unwrap_or_default()).is_ok() && std::fs::rename(&temporary, path).is_ok() {
         return;
     }
     let _ = std::fs::remove_file(&temporary);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Files this thread opened to read: a test counts them.
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[allow(clippy::disallowed_methods)]
 fn read(path: &Path) -> Option<Value> {
+    #[cfg(test)]
+    READS.with(|reads| reads.set(reads.get() + 1));
     serde_json::from_slice::<Value>(&std::fs::read(path).ok()?).ok().filter(Value::is_object)
+}
+
+/// A listed run file's content, read again only when its time or size changed.
+#[allow(clippy::disallowed_methods)] // the caller's blocking thread
+fn read_listed(entry: &std::fs::DirEntry, file: &Path, kept: &mut HashMap<PathBuf, (Stamp, Value)>) -> Option<Value> {
+    let stamp: Option<Stamp> = entry.metadata().ok().map(|meta| (meta.modified().ok(), meta.len()));
+    if let (Some(stamp), Some((seen, data))) = (&stamp, kept.get(file)) {
+        if seen == stamp {
+            return Some(data.clone());
+        }
+    }
+    let data = read(file)?;
+    if let Some(stamp) = stamp {
+        kept.insert(file.to_path_buf(), (stamp, data.clone()));
+    }
+    Some(data)
 }
 
 /// `psutil.Process().create_time()` of a process; None when it isn't running.
@@ -137,14 +176,18 @@ fn alive(data: &Value) -> bool {
 #[allow(clippy::disallowed_methods)]
 pub fn runs(data_dir: &Path, workflow_id: &str) -> Vec<Value> {
     let _held = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let Ok(entries) = std::fs::read_dir(directory(data_dir)) else { return Vec::new() };
+    let folder = directory(data_dir);
+    let Ok(entries) = std::fs::read_dir(&folder) else { return Vec::new() };
+    let mut kept = RUN_FILES.lock().unwrap_or_else(|p| p.into_inner());
+    let mut listed = HashSet::new();
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let file = entry.path();
         if file.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Some(mut data) = read(&file) else { continue };
+        let Some(mut data) = read_listed(&entry, &file, &mut kept) else { continue };
+        listed.insert(file.clone());
         let Some(started) = data["started"].as_f64() else { continue };
         if data["ended"].as_f64().unwrap_or(started) < now() - DAY_S {
             let _ = std::fs::remove_file(&file);
@@ -164,6 +207,8 @@ pub fn runs(data_dir: &Path, workflow_id: &str) -> Vec<Value> {
         }
         found.push(data);
     }
+    // A run file that is gone is forgotten too.
+    kept.retain(|file, _| file.parent() != Some(folder.as_path()) || listed.contains(file));
     found.sort_by(|a, b| a["started"].as_f64().unwrap_or(0.0).total_cmp(&b["started"].as_f64().unwrap_or(0.0)));
     found
 }
@@ -242,20 +287,38 @@ pub fn dismiss(data_dir: &Path, chat_id: &str, run_id: &str) -> Result<(), Strin
     }
     let key: String = Sha256::digest(crate::store::pyjson::dumps_ascii(&json!([chat_id, run_id])).as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     write(&dismissals(data_dir).join(key + ".json"), &json!({"chat_id": chat_id, "run_id": run_id}));
+    *DISMISSED.lock().unwrap_or_else(|p| p.into_inner()) = None;
     Ok(())
 }
 
-/// `chat_cards.dismissed`: every hidden card.
+/// `chat_cards.dismissed`: every hidden card. The folder is read again only when it
+/// changed (hiding a card in any process adds a file, which moves the folder's time);
+/// a marker older than [`DISMISSAL_KEPT`] is removed on the way.
 #[allow(clippy::disallowed_methods)]
 pub fn dismissed(data_dir: &Path) -> Vec<Value> {
-    let Ok(entries) = std::fs::read_dir(dismissals(data_dir)) else { return Vec::new() };
-    entries
-        .flatten()
-        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
-        .filter_map(|e| read(&e.path()))
-        .filter(|item| item["chat_id"].is_string() && item["run_id"].is_string())
-        .map(|item| json!({"chat_id": item["chat_id"], "run_id": item["run_id"]}))
-        .collect()
+    let folder = dismissals(data_dir);
+    // Read before the files: a card hidden meanwhile moves the time past this one.
+    let stamp = std::fs::metadata(&folder).and_then(|meta| meta.modified()).ok();
+    let mut kept = DISMISSED.lock().unwrap_or_else(|p| p.into_inner());
+    if let (Some(stamp), Some((seen, at, rows))) = (stamp, kept.as_ref()) {
+        if *seen == folder && *at == stamp {
+            return rows.clone();
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&folder) else { return Vec::new() };
+    let mut rows = Vec::new();
+    for entry in entries.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json")) {
+        let old = entry.metadata().and_then(|meta| meta.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age > DISMISSAL_KEPT);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        if let Some(item) = read(&entry.path()).filter(|item| item["chat_id"].is_string() && item["run_id"].is_string()) {
+            rows.push(json!({"chat_id": item["chat_id"], "run_id": item["run_id"]}));
+        }
+    }
+    *kept = stamp.map(|at| (folder, at, rows.clone()));
+    rows
 }
 
 #[cfg(test)]
@@ -274,6 +337,44 @@ mod tests {
         assert!(stop(&dir, "wf", ""));
         assert!(cancelled(&dir, "wf", "r1"));
         assert_eq!(snapshot(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_run_file_and_the_hidden_cards_are_read_again_only_when_they_change() {
+        let dir = std::env::temp_dir().join(format!("wf-kept-{}", uuid4()));
+        let reads = || READS.with(std::cell::Cell::get);
+        start(&dir, "wf", "r1");
+        start(&dir, "wf", "r2");
+        assert_eq!(runs(&dir, "").len(), 2);
+        let before = reads();
+        assert_eq!(runs(&dir, "").len(), 2);
+        assert_eq!(reads(), before, "nothing changed: no run file is opened");
+        // This process's own write, then another process's: that one file is read again.
+        record(&dir, &mut json!({"type": "workflow_run", "id": "wf", "run": "r1", "state": "done"}));
+        let before = reads();
+        assert!(runs(&dir, "").iter().any(|run| run["run"] == "r1" && run["state"] == "done"));
+        assert_eq!(reads(), before + 1);
+        let other = path(&dir, "wf", "r2", ".json");
+        std::fs::write(&other, std::fs::read_to_string(&other).unwrap().replace("\"events\":[]", "\"events\":[],\"note\":\"x\"")).unwrap();
+        assert!(runs(&dir, "").iter().any(|run| run["run"] == "r2" && run["note"] == "x"));
+        assert_eq!(reads(), before + 2);
+
+        dismiss(&dir, "chat-1", "r1").unwrap();
+        assert_eq!(dismissed(&dir), [json!({"chat_id": "chat-1", "run_id": "r1"})]);
+        let before = reads();
+        assert_eq!(dismissed(&dir).len(), 1);
+        assert_eq!(reads(), before, "the folder did not change: no marker is opened");
+        // A week-old marker goes when the folder is read again; the others stay.
+        let old = dismissals(&dir).join("old.json");
+        std::fs::write(&old, r#"{"chat_id": "gone", "run_id": "r0"}"#).unwrap();
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(SystemTime::now() - DISMISSAL_KEPT - Duration::from_secs(60)).unwrap();
+        dismiss(&dir, "chat-2", "r2").unwrap();
+        let mut chats: Vec<String> = dismissed(&dir).iter().map(|row| row["chat_id"].as_str().unwrap().to_string()).collect();
+        chats.sort();
+        assert_eq!(chats, ["chat-1", "chat-2"]);
+        assert!(!old.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

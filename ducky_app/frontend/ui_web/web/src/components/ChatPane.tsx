@@ -111,6 +111,12 @@ export function useOncePerSecond(fn: () => unknown, ms = 1000): () => void {
   }, [ms]);
 }
 
+/** The meter and the file list each read the whole chat from the database (7.5 MB for a long
+ *  chat, Dec 10 2026: a thinking agent's usage event every 3 s cost half a core each time).
+ *  While a turn runs with the context panel closed, the meter refreshes this often; the
+ *  turn's end refreshes it at once. */
+const RUN_METER_MS = 30_000;
+
 const NO_LINKED: LinkedAgent[] = [];
 
 function sameLinked(a: LinkedAgent[], b: LinkedAgent[]): boolean {
@@ -537,8 +543,9 @@ function ChatPaneView({
     const files = await api.get_session_files(chat.id);
     setSessionFiles(files);
   }, [chat.id]);
-  // A busy turn sends usage and tool_done many times a second: meter once a second at most.
-  const usageSoon = useOncePerSecond(refreshContextUsage);
+  // A busy turn sends usage and tool_done many times a second: meter once a second at most
+  // while the context panel shows it, else every RUN_METER_MS.
+  const usageSoon = useOncePerSecond(refreshContextUsage, contextPanelOpen ? 1000 : RUN_METER_MS);
   const sessionFilesSoon = useOncePerSecond(refreshSessionFiles);
 
   const handleOpenFile = useCallback(
@@ -635,8 +642,11 @@ function ChatPaneView({
           return;
         }
         if (event.type === "tool_done") {
-          sessionFilesSoon();
-          if (contextPanelOpen) usageSoon();
+          // Only the context panel lists the files; opening it reads them (handleToggleContextPanel).
+          if (contextPanelOpen) {
+            sessionFilesSoon();
+            usageSoon();
+          }
           const toolName = event.tool?.name || "";
           if (toolName === "ducky_create_plan" || toolName === "ducky_update_plan") {
             applyPlanToolDone(event, chat.id, { setChatPlan, setChatPlanProgress });
