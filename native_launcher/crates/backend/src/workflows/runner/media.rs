@@ -29,7 +29,8 @@ const AUTO: &str = "auto";
 const MAX_INLINE_MODEL: usize = 25 * 1024 * 1024;
 const TOOL_LIMIT: Duration = Duration::from_secs(1800);
 /// plugin id → (backend id, label, model, name) of the gateways whose image node we know.
-const GATEWAY_IMAGES: [(&str, &str, &str, &str); 2] = [("google", "google_imagen", "imagen-4.0-generate-001", "Google"), ("openai", "openai_image", "gpt-image-1", "OpenAI")];
+/// OpenAI retired gpt-image-1 ("does not exist", Dec 10 2026).
+const GATEWAY_IMAGES: [(&str, &str, &str, &str); 2] = [("google", "google_imagen", "imagen-4.0-generate-001", "Google"), ("openai", "openai_image", "gpt-image-2", "OpenAI")];
 
 /// node type → (output pin, file kind).
 pub const OUTPUT: [(&str, &str); 16] = [

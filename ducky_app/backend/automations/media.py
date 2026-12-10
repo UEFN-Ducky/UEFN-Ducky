@@ -29,7 +29,8 @@ MESHY = "Meshy"
 # Any other gateway plugin that registers "<id>.image" is listed too, on its own default model.
 GATEWAY_IMAGES = {
     "google": ("google_imagen", "Imagen 4", "imagen-4.0-generate-001", "gemini", "Google"),
-    "openai": ("openai_image", "GPT Image 1", "gpt-image-1", "openai", "OpenAI"),
+    # OpenAI retired gpt-image-1 ("does not exist", Dec 10 2026).
+    "openai": ("openai_image", "GPT Image 2", "gpt-image-2", "openai", "OpenAI"),
 }
 _MAX_INLINE_MODEL = 25 * 1024 * 1024
 # Main file when a generator downloads several (a model in many formats, textures…).
