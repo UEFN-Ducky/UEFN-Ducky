@@ -262,10 +262,14 @@ def test_limits_and_refusals_match(name, arguments, tool_server) -> None:
     """A call past its limit hears the same words from both (Python's own deadline answers
     first; Rust's backstop uses its limit and words)."""
     from backend.bridge import call_limits
+    from backend.mcp_plugins import epic
 
     exe = backend_exe()
     if exe is None:
         pytest.skip("Ducky-Backend is not built: run `cargo build -p backend` in native_launcher/")
+    # The fresh Rust backend has probed no editor; an Unreal Editor probe another test left in
+    # this worker's cache would give Python's unreal__ calls no limit.
+    epic.invalidate_epic_mcp_probe()
     inner = arguments.get("name") if name == "ducky_call_tool" else name
     limit = call_limits.call_limit(name, inner)
     backend = RustBackend(exe)

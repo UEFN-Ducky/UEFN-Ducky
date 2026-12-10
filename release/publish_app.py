@@ -1461,13 +1461,15 @@ def backend_test_env(base: dict[str, str] | None = None) -> dict[str, str]:
 def build_test_backend(manifest: Path | None = None, run=subprocess.run) -> None:
     """Build Ducky-Backend before pytest, as CI does: only it upgrades ducky.db's schema, and
     db.migrate finds a checkout's ``native_launcher/target/*/Ducky-Backend``. Without it a
-    fresh release worktree fails every store test ("ducky.db needs schema N")."""
+    fresh release worktree fails every store test ("ducky.db needs schema N"). Its examples
+    too: the parity tests' stand-ins, built inside a test, outran that test's timeout."""
     manifest = NATIVE_MANIFEST if manifest is None else manifest
     cargo = shutil.which("cargo")
     if not cargo:
         raise SystemExit("cargo not found: the tests need Ducky-Backend (it upgrades ducky.db)")
     print("=== Ducky-Backend (cargo build --profile backend -p backend, no LTO) ===")
-    proc = run([cargo, "build", "--profile", "backend", "-p", "backend", "--manifest-path", str(manifest)],
+    proc = run([cargo, "build", "--profile", "backend", "-p", "backend", "--bins", "--examples",
+                "--manifest-path", str(manifest)],
                cwd=str(ROOT), env=backend_test_env())
     if proc.returncode != 0:
         raise SystemExit(f"cargo build -p backend failed (exit {proc.returncode})")

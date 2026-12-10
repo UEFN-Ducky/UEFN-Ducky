@@ -43,6 +43,7 @@ def test_the_test_phase_builds_ducky_backend_the_way_ci_does(pa, monkeypatch):
     monkeypatch.setattr(pa.shutil, "which", lambda name: "cargo")
     pa.build_test_backend(run=lambda cmd, **_kw: calls.append([str(c) for c in cmd]) or _Done())
     assert calls[0][:6] == ["cargo", "build", "--profile", "backend", "-p", "backend"]
+    assert {"--bins", "--examples"} <= set(calls[0])  # the parity tests' stand-ins, before pytest
 
     with pytest.raises(SystemExit, match="cargo build -p backend failed"):
         pa.build_test_backend(run=lambda cmd, **_kw: _Done(101))

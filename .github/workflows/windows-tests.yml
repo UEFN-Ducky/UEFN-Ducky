@@ -122,12 +122,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: native_launcher, cache-on-failure: true }
       # db.migrate reads DUCKY_BACKEND_EXE; a failed build stops the job here, before pytest.
+      # The parity tests' stand-ins (examples) too: built inside a test, they outran its timeout.
       - name: Build Ducky-Backend for the Python tests
         shell: bash
         env:
           EXE: ${{ github.workspace }}/native_launcher/target/backend/Ducky-Backend.exe
         run: |
-          cargo build --profile backend -p backend --bin Ducky-Backend --manifest-path native_launcher/Cargo.toml
+          cargo build --profile backend -p backend --bin Ducky-Backend --example fake_verse_lsp --example fake_cli --manifest-path native_launcher/Cargo.toml
           test -f "$EXE" || { echo "::error::Ducky-Backend was not built at $EXE"; exit 1; }
           echo "DUCKY_BACKEND_EXE=$EXE" >> "$GITHUB_ENV"
 
