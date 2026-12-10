@@ -2,6 +2,7 @@
 
     py -3 tests/perf/process_table.py          # the table
     py -3 tests/perf/process_table.py --json   # the rows as JSON
+    py -3 tests/perf/process_table.py --root 1234   # only that window's tree (a test copy)
 
 Columns: count, private working set (Task Manager's Memory column) and committed
 (private bytes), in MB.
@@ -47,9 +48,10 @@ def role(proc: dict[str, Any], is_root: bool) -> str:
     return "other"
 
 
-def table(procs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def table(procs: list[dict[str, Any]], root: int | None = None) -> list[dict[str, Any]]:
     """Rows per role (only roles present) and a `total` row, for every process under a
-    window: a UEFN-Ducky / Ducky-Launcher process whose parent is neither."""
+    window: a UEFN-Ducky / Ducky-Launcher process whose parent is neither; with `root`,
+    only under that one."""
     by_pid = {p["pid"]: p for p in procs}
     children: dict[int, list[dict[str, Any]]] = {}
     for p in procs:
@@ -60,7 +62,10 @@ def table(procs: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     rows = {r: {"role": r, "count": 0, "ws_mb": 0.0, "commit_mb": 0.0} for r in ROLES}
     seen: set[int] = set()
-    stack = [(p, True) for p in procs if windowish(p) and not windowish(by_pid.get(p.get("ppid", 0)))]
+    if root is not None:
+        stack = [(by_pid[root], True)] if root in by_pid else []
+    else:
+        stack = [(p, True) for p in procs if windowish(p) and not windowish(by_pid.get(p.get("ppid", 0)))]
     while stack:
         p, is_root = stack.pop()
         if p["pid"] in seen:  # a reused pid can make a loop
@@ -128,7 +133,8 @@ def live_processes() -> list[dict[str, Any]]:
 
 
 def main(argv: list[str]) -> int:
-    rows = table(live_processes())
+    root = int(argv[argv.index("--root") + 1]) if "--root" in argv else None
+    rows = table(live_processes(), root)
     if "--json" in argv:
         print(json.dumps(rows))
         return 0

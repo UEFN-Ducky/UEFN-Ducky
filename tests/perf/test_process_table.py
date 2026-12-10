@@ -32,3 +32,6 @@ def test_table_groups_the_window_tree_by_role() -> None:
     assert rows["agents"]["count"] == 1 and rows["relays"]["count"] == 2 and rows["shells"]["count"] == 1
     assert rows["total"] == {"role": "total", "count": 9, "ws_mb": 1905, "commit_mb": 2257}
     assert "other" not in rows
+    # --root: only that window's tree.
+    only = {r["role"]: r for r in table(procs, root=12)}
+    assert only["plugin host"]["count"] == 1 and only["total"]["count"] == 1
