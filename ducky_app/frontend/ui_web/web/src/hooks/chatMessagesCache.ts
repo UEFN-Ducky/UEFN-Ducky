@@ -63,6 +63,13 @@ function snapshotBytes(state: CachedChatMessagesState): number {
   return bytes + 256 + (state.streamBuffer.length + state.streamThinking.length) * 2;
 }
 
+/** Chats kept here and their estimated size (the memory report's `cached_chats` / `cached_chat_mb`). */
+export function cachedChatStats(): { chats: number; bytes: number } {
+  let bytes = 0;
+  for (const entry of cache.values()) bytes += entry.bytes;
+  return { chats: cache.size, bytes };
+}
+
 export function getCachedChatMessages(chatId: string): CachedChatMessagesState | undefined {
   const hit = cache.get(chatId);
   if (!hit) return undefined;

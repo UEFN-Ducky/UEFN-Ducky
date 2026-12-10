@@ -47,6 +47,17 @@ afterEach(() => {
   api.report_ui_perf.mockReset();
 });
 
+it("sends the page's memory numbers once a minute, even with no stall", async () => {
+  const { installPerfMonitor } = await import("./perfMonitor");
+  installPerfMonitor();
+  await vi.advanceTimersByTimeAsync(55_000);
+  expect(api.report_ui_perf).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(api.report_ui_perf.mock.calls[0][0]).toEqual([
+    expect.objectContaining({ kind: "ui_memory", name: "window", duration_ms: 0, cached_chats: 0, mounted_chat_panes: 0 }),
+  ]);
+});
+
 it("summarizes a queue burst without evicting an earlier stall", async () => {
   const { installPerfMonitor, notePendingDepth } = await import("./perfMonitor");
   installPerfMonitor();

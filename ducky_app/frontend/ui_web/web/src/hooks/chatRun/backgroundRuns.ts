@@ -53,6 +53,13 @@ export function installBackgroundRuns(): void {
   subscribeAgentEvents(onEvent);
 }
 
+/** Chat panes mounted now, hidden ones included (the memory report's `mounted_chat_panes`). */
+export function mountedChatPanes(): number {
+  let panes = 0;
+  for (const count of mounted.values()) panes += count;
+  return panes;
+}
+
 /** A pane for this chat is on screen; it handles the chat's events itself. Returns the release. */
 export function markChatMounted(chatId: string): () => void {
   mounted.set(chatId, (mounted.get(chatId) ?? 0) + 1);

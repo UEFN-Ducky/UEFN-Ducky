@@ -6,9 +6,11 @@
 import { getApi } from "./usePanelApi";
 import { APP_LIGHT_CLASS } from "../utils/lightDraw";
 import { setVisibleInterval } from "../utils/visibleInterval";
+import { memoryStats } from "../utils/memoryStats";
 
 export type UiPerfEntry = {
-  kind: "ui_stall" | "ui_frame";
+  /** `ui_memory`: the page's memory numbers (utils/memoryStats), once a minute. */
+  kind: "ui_stall" | "ui_frame" | "ui_memory";
   name: string;
   duration_ms: number;
   pending_depth?: number;
@@ -60,6 +62,9 @@ export function stallSource(entry: PerformanceEntry): string | undefined {
 
 const FLUSH_INTERVAL_MS = 5000;
 const LONGTASK_MS = 50;
+/** Flushes between two `ui_memory` entries: 12 x 5 s = a minute the window is visible. */
+const MEMORY_EVERY = 12;
+let flushes = 0;
 
 // Plugin panel tabs on screen: tab id -> "plugin:panel".
 const shownPanels = new Map<string, string>();
@@ -99,12 +104,22 @@ function enqueue(entry: UiPerfEntry) {
 }
 
 function flush() {
-  if (!buffer.length && !pendingSummary && !deliverySummary) return;
+  // ponytail: rides the stall flush, so a hidden window sends none (it trims itself then).
+  let memory: UiPerfEntry | undefined;
+  if (++flushes % MEMORY_EVERY === 0) {
+    try {
+      memory = { kind: "ui_memory", name: "window", duration_ms: 0, ...memoryStats() } as UiPerfEntry;
+    } catch {
+      // a stats read never stops the stall report
+    }
+  }
+  if (!buffer.length && !pendingSummary && !deliverySummary && !memory) return;
   const api = getApi();
   if (!api || typeof api.report_ui_perf !== "function") return;
   const batch = buffer.splice(0, buffer.length);
   if (pendingSummary) batch.push(pendingSummary);
   if (deliverySummary) batch.push(deliverySummary);
+  if (memory) batch.push(memory);
   pendingSummary = undefined;
   deliverySummary = undefined;
   peakPending = 0;

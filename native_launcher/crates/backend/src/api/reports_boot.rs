@@ -890,6 +890,26 @@ pub fn stage(name: &str) {
     write_record(&record);
 }
 
+/// The window page's last memory numbers (`utils/memoryStats.ts`: `js_heap_mb`,
+/// `dom_nodes`, `cached_chats`, `cached_chat_mb`, `mounted_chat_panes`), sent once a
+/// minute in its `report_ui_perf` batch as a `ui_memory` entry.
+static WINDOW_MEMORY: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+
+/// Keep the window's latest `ui_memory` entry, without its perf-entry fields.
+pub fn note_window_memory(entry: &Fields) {
+    let mut stats = entry.clone();
+    for key in ["kind", "name", "duration_ms"] {
+        stats.remove(key);
+    }
+    stats.insert("at".into(), json!(round(now(), 1)));
+    *WINDOW_MEMORY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Value::Object(stats));
+}
+
+/// The last memory numbers the window sent; None until its first.
+pub fn window_memory() -> Option<Value> {
+    WINDOW_MEMORY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// The parity tests' way in: `build_report` / `trim_native` on what the test lays out.
 pub fn check(what: &str, given: &Value) -> Value {
     let none = Fields::new();
@@ -914,6 +934,17 @@ pub fn check(what: &str, given: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_memory_returns_the_last_stats_sent() {
+        let entry = |heap: i64| json!({"kind": "ui_memory", "name": "window", "duration_ms": 0, "js_heap_mb": heap, "dom_nodes": 48210, "cached_chats": 9}).as_object().unwrap().clone();
+        note_window_memory(&entry(310));
+        note_window_memory(&entry(280));
+        let kept = window_memory().unwrap();
+        assert_eq!(kept["js_heap_mb"], 280);
+        assert_eq!(kept["dom_nodes"], 48210);
+        assert!(kept.get("kind").is_none() && kept.get("duration_ms").is_none() && kept["at"].as_f64().is_some());
+    }
 
     #[test]
     fn a_civil_date_counts_its_days_from_1970() {
