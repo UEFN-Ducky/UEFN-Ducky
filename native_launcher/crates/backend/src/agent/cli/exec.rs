@@ -227,8 +227,11 @@ pub async fn run(spec: Spec, mut on_line: impl FnMut(&str) + Send, mut cancel: w
             all.remove(&spec.conv_id);
         }
     });
-    // What the CLI wrote before it went; a grandchild holding the pipe gets 5 s.
-    let until = Instant::now() + Duration::from_secs(5);
+    // What the CLI wrote before it went; a grandchild holding the pipe gets 5 s. After a
+    // Stop the tree is dead: whatever still holds a pipe (a process started elsewhere that
+    // inherited the handle) is no part of the CLI, so Stop waits only for what is buffered.
+    let drain = if outcome.cancelled { Duration::from_millis(300) } else { Duration::from_secs(5) };
+    let until = Instant::now() + drain;
     while reading {
         match tokio::time::timeout(until.saturating_duration_since(Instant::now()), lines.recv()).await {
             Ok(Some(line)) => on_text(line, &mut outcome),
@@ -239,7 +242,8 @@ pub async fn run(spec: Spec, mut on_line: impl FnMut(&str) + Send, mut cancel: w
         task.abort();
     }
     if let Some(mut task) = stderr {
-        if tokio::time::timeout(Duration::from_secs(2), &mut task).await.is_err() {
+        let drain = if outcome.cancelled { Duration::from_millis(300) } else { Duration::from_secs(2) };
+        if tokio::time::timeout(drain, &mut task).await.is_err() {
             task.abort();
         }
     }
