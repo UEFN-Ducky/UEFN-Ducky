@@ -200,6 +200,80 @@ def test_interrupt_scenario_logs_phases_and_where_messages_landed(world):
     assert any(c["params"]["name"] == "ducky_permission_prompt" for c in calls if c.get("method") == "tools/call")
 
 
+def _fake_run_route(seen: list):
+    """A stand-in for the app's ``/mcp/<run>``: JSON answers, a ``tools/call`` as an event
+    stream with a comment line first, a session id from ``initialize`` on."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    tools = ["ducky_get_plan", "workspace_read_file", "workspace_search", "ducky_terminal_open",
+             "ducky_terminal_run", "workspace_write_file", "ducky_ask_user"]
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802 - http.server's name
+            msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append({"method": msg.get("method"), "auth": self.headers.get("Authorization"),
+                         "session": self.headers.get("Mcp-Session-Id"), "path": self.path})
+            if msg.get("id") is None:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            method = msg["method"]
+            if method == "tools/call":
+                name = msg["params"]["name"]
+                text = json.dumps({"ok": True, "session_id": "term-1"} if name == "ducky_terminal_open" else {"ok": True})
+                answer = {"jsonrpc": "2.0", "id": msg["id"], "result": {"content": [{"type": "text", "text": text}], "isError": False}}
+                body = f": \n\nevent: message\ndata: {json.dumps(answer)}\n\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+            else:
+                result = {"tools": [{"name": t, "inputSchema": {"type": "object"}} for t in tools]} if method == "tools/list" else {}
+                body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if method == "initialize":
+                    self.send_header("mcp-session-id", "sess-1")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_a_turn_with_only_the_http_entry_calls_its_tools_over_http(world):
+    seen: list = []
+    server = _fake_run_route(seen)
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/mcp/r-1"
+        world.config.write_text(json.dumps({"mcpServers": {"uefn": {
+            "type": "http", "url": url, "headers": {"Authorization": "Bearer tok"}}}}), encoding="utf-8")
+        log = world.tmp / "stub_log.jsonl"
+        proc = subprocess.run(world.argv, input=_user_line("Build the thing"), capture_output=True, text=True,
+                              encoding="utf-8", env={**world.env, "STUB_LOG": str(log)}, timeout=60)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    init = json.loads(lines[0])
+    assert init["mcp_servers"] == [{"name": "uefn", "status": "connected"}]
+    assert "mcp__uefn__workspace_read_file" in init["tools"]
+    calls = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines() if '"kind": "tool"' in x]
+    assert {"workspace_read_file", "ducky_terminal_run"} <= {c["tool"] for c in calls}
+    assert not any(c["failed"] for c in calls)
+    assert [s["method"] for s in seen[:3]] == ["initialize", "notifications/initialized", "tools/list"]
+    assert all(s["auth"] == "Bearer tok" and s["path"] == "/mcp/r-1" for s in seen)
+    assert seen[0]["session"] is None and all(s["session"] == "sess-1" for s in seen[1:])
+
+
 def test_plain_text_stdin(world):
     at = world.argv.index("--input-format")
     argv = world.argv[:at] + world.argv[at + 2:]

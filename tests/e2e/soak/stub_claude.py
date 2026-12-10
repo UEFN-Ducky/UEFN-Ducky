@@ -6,8 +6,9 @@ completion) and runs a stream-json turn that looks like Claude Code's own output
 ``system/init`` (with the ``uefn`` MCP server connected), ``stream_event`` text
 deltas, ``assistant`` messages with ``mcp__uefn__*`` tool_use blocks, ``user``
 messages with their tool_result, and a final ``result``. The tool calls are real:
-the stub starts the ``uefn`` server from ``--mcp-config`` and speaks MCP over stdio,
-so Ducky does all the work it does for a real agent. No model is called.
+the stub starts the ``uefn`` server from ``--mcp-config`` and speaks MCP over stdio, or,
+for an ``http`` entry (``url`` + ``headers``, the app's ``/mcp/<run>``), posts to it as
+Claude Code does, so Ducky does all the work it does for a real agent. No model is called.
 
 Env:
   STUB_SANDBOX=1        required; the stub refuses to run without it
@@ -36,6 +37,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 from queue import Empty, Queue
@@ -101,6 +103,66 @@ class Out:
         with self.lock:
             sys.stdout.write(text + "\n")
             sys.stdout.flush()
+
+
+class HttpMcp:
+    """Minimal MCP client over streamable HTTP: each message is a POST with the entry's
+    headers; an answer is JSON or an event stream (its ``message`` event, ``:`` lines skipped)."""
+
+    def __init__(self, server: dict[str, Any]) -> None:
+        self.url = str(server["url"])
+        self.headers = {str(k): str(v) for k, v in (server.get("headers") or {}).items()}
+        self.session = ""
+        self.next_id = 0
+        self.lock = threading.Lock()
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _post(self, obj: dict[str, Any]) -> dict[str, Any] | None:
+        headers = {**self.headers, "Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream"}
+        if self.session:
+            headers["Mcp-Session-Id"] = self.session
+        request = urllib.request.Request(self.url, data=json.dumps(obj).encode("utf-8"), headers=headers, method="POST")
+        with self.opener.open(request) as response:  # no time limit: a call lasts as long as its tool
+            self.session = response.headers.get("Mcp-Session-Id") or self.session
+            if "text/event-stream" not in (response.headers.get("Content-Type") or ""):
+                body = response.read()
+                return json.loads(body) if body.strip() else None
+            data: list[str] = []
+            for raw in response:
+                line = raw.decode("utf-8").rstrip("\r\n")
+                if line.startswith("data:"):
+                    data.append(line[5:].lstrip())
+                elif not line and data:  # an event ends
+                    msg = json.loads("\n".join(data))
+                    if isinstance(msg, dict) and msg.get("id") == obj.get("id"):
+                        return msg
+                    data = []
+            return None
+
+    def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            self.next_id += 1
+            rid = self.next_id
+        msg = self._post({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        if not isinstance(msg, dict):
+            raise ConnectionError("MCP server sent no answer")
+        if "error" in msg:
+            raise RuntimeError(str(msg["error"].get("message") if isinstance(msg["error"], dict) else msg["error"]))
+        return msg.get("result") or {}
+
+    def notify(self, method: str) -> None:
+        self._post({"jsonrpc": "2.0", "method": method})
+
+    def start(self) -> list[str]:
+        return Mcp.start(self)  # type: ignore[arg-type] - the same handshake
+
+    def close(self) -> None:
+        pass  # ponytail: the session is let go by the app's idle sweep, as a killed agent's is
+
+
+def connect(server: dict[str, Any]) -> Mcp | HttpMcp:
+    return HttpMcp(server) if server.get("url") else Mcp(server)
 
 
 class Mcp:
@@ -177,7 +239,8 @@ class Turn:
                       "cache_creation_input_tokens": 0}
         self.repo = Path(os.environ.get("STUB_FIXTURE_REPO") or os.getcwd())
         self.terminal_session = ""
-        self.mcp: Mcp | None = None
+        self.mcp: Mcp | HttpMcp | None = None
+        # The CLI's own env has the chat (`launch_env`), so an http entry (no env) loses nothing.
         self.conv = os.environ.get("DUCKY_CONV_ID") or ""
 
     def log(self, kind: str, **fields: Any) -> None:
@@ -432,7 +495,7 @@ class Turn:
         tools: list[str] = []
         status = "connected"
         try:
-            self.mcp = Mcp(server)
+            self.mcp = connect(server)
             tools = self.mcp.start()
         except Exception:  # noqa: BLE001 - reported the way Claude reports it: status failed
             status = "failed"
