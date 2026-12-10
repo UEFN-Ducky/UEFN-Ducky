@@ -434,6 +434,33 @@ def test_create_chat_waits_for_the_coding_agent_plugin():
     assert panel.calls[-1] == ("create_conversation", {"config": {"title": "t"}, "folder_id": "f"})
 
 
+def test_seed_saves_the_stub_cli_once_the_chats_exist(tmp_path):
+    calls = []
+
+    class Panel:
+        def call(self, method, **args):
+            calls.append((method, args))
+            return {"id": "x", "folder_id": "f"}
+
+    chats = soak.seed(Panel(), tmp_path, tmp_path / "claude.cmd", agents=2)
+    assert [c["name"] for c in chats] == ["Soak lead", "Soak member 1"]
+    methods = [method for method, _ in calls]
+    # The app patches only agents a plugin has registered: create_chat waits for that.
+    assert methods.index("save_agent_settings") > max(i for i, m in enumerate(methods) if m == "create_conversation")
+    patch = calls[methods.index("save_agent_settings")][1]["patch"]
+    assert patch["coding_agents"]["claude_code"]["cli_path"] == str(tmp_path / "claude.cmd")
+
+
+def test_a_port_that_answers_is_taken():
+    import socket
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        assert soak.port_taken(port)
+    assert not soak.port_taken(port)
+
+
 def test_create_chat_gives_up_and_never_retries_other_errors():
     import pytest
     with pytest.raises(RuntimeError, match="missing"):

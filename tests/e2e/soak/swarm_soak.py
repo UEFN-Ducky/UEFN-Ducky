@@ -27,6 +27,7 @@ import json
 import os
 import random
 import shutil
+import socket
 import sqlite3
 import statistics
 import subprocess
@@ -567,6 +568,13 @@ def set_ports(base: int) -> None:
     PANEL_PORT, BRIDGE_PORT = base, base + 1
 
 
+def port_taken(port: int) -> bool:
+    """Something already answers on this local port: seeding it would seed another Ducky."""
+    with socket.socket() as probe:
+        probe.settimeout(0.5)
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
 def sandbox_env(box: Path, extra: dict[str, str]) -> dict[str, str]:
     """os.environ with every profile folder pointed into the sandbox (as backend/sandbox/env.py)."""
     env = dict(os.environ)
@@ -1061,10 +1069,6 @@ def create_chat(panel: Panel, config: dict[str, Any], ready_s: float = AGENT_REA
 def seed(panel: Panel, box: Path, launcher: Path | None, agents: int) -> list[dict[str, str]]:
     """First-run done, stub CLI set, one group (lead + members). Returns [{id, name}], lead first."""
     panel.call("finish_first_run_setup")
-    patch: dict[str, Any] = {"default_coding_agent": "claude_code"}
-    if launcher is not None:
-        patch["coding_agents"] = {"claude_code": {"enabled": True, "cli_path": str(launcher)}}
-    panel.call("save_agent_settings", patch=patch)
     group = panel.call("group_create", name="Swarm soak", open_tab=False)
     chats = []
     for i in range(agents):
@@ -1077,6 +1081,13 @@ def seed(panel: Panel, box: Path, launcher: Path | None, agents: int) -> list[di
         panel.call("group_add_member", group_id=group["id"], conv_id=conv["id"], as_leader=i == 0)
         panel.call("set_agent_allow_everything", conv_id=conv["id"], on=True)
         chats.append({"id": conv["id"], "name": name})
+    # After the chats: the app patches only agents a plugin has registered, and create_chat
+    # waited for that. Saved sooner, the stub's cli_path is dropped and every turn starts the
+    # real claude, which has no login in the box ("Claude Code login required", 0 agents).
+    patch: dict[str, Any] = {"default_coding_agent": "claude_code"}
+    if launcher is not None:
+        patch["coding_agents"] = {"claude_code": {"enabled": True, "cli_path": str(launcher)}}
+    panel.call("save_agent_settings", patch=patch)
     return chats
 
 
@@ -1355,6 +1366,8 @@ def main() -> int:
     if args.scenario == "memory" and not args.memory_mb:
         args.memory_mb = 300
     why = refuse_reason(exe, box)
+    if not why and port_taken(PANEL_PORT - 1):
+        why = f"port {PANEL_PORT - 1} already answers (another Ducky?): pass another --port-base"
     if why:
         print("REFUSED:", why, file=sys.stderr)
         return 2
