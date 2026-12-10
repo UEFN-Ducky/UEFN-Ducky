@@ -57,6 +57,24 @@ function totalThinkingDurationMs(items: ActivityItem[]): number {
   return total;
 }
 
+const THOUGHT_TITLE_CHARS = 80;
+
+/** A thought's first line as plain text: what that step was for. Markdown marks go;
+ *  code keeps its own underscores and stars (`upsert_run_message`, `src/**`). */
+function thoughtTitle(text: string): string {
+  const line = text.split(/\r?\n/).find((l) => l.trim()) ?? "";
+  const plain = line
+    .split("`")
+    .map((part, i) =>
+      i % 2 ? part : part.replace(/\*+/g, "").replace(/(^|[^A-Za-z0-9])_+/g, "$1").replace(/_+(?![A-Za-z0-9])/g, ""),
+    )
+    .join("")
+    .replace(/^\s*(?:#+|[-•>])\s+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return plain.length > THOUGHT_TITLE_CHARS ? `${plain.slice(0, THOUGHT_TITLE_CHARS - 1).trimEnd()}…` : plain;
+}
+
 function activityGroupLabel(
   items: ActivityItem[],
   live: boolean,
@@ -95,8 +113,11 @@ function activityGroupLabel(
         ? `${thoughtSummary} · ${toolCount === 1 ? "1 tool" : `${toolCount} tools`}`
         : `${toolCount === 1 ? "1 tool" : `${toolCount} tools`}`;
   }
+  // Finished: a group that opens with a thought is titled with that thought's own words.
+  const lead = items[0];
+  const leadTitle = !live && lead?.kind === "thinking" ? thoughtTitle(lead.text) : "";
   const parts: string[] = [];
-  if (thinkCount > 0) parts.push(thoughtSummary);
+  if (thinkCount > 0) parts.push(leadTitle || thoughtSummary);
   if (toolCount === 1) parts.push("1 tool");
   else if (toolCount > 1) parts.push(`${toolCount} tools`);
   return parts.join(" · ") || "Activity";

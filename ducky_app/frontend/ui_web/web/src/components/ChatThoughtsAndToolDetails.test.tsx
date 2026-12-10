@@ -277,8 +277,8 @@ describe("AgentActivityGroup Antigravity thoughts & focus", () => {
       </ChatCollapseScopeProvider>,
     );
 
-    // Header summarizes total thought time + tool count
-    const groupBtn = screen.getByRole("button", { name: /Thought for 16s · 1 tool/ });
+    // Header reads the first thought's first line + tool count
+    const groupBtn = screen.getByRole("button", { name: /Located Header\.tsx and tracing applyScanProgress\. · 1 tool/ });
     fireEvent.click(groupBtn);
 
     // Each thought is its own collapsible row
