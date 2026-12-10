@@ -982,7 +982,16 @@ def _run_coding_agent_message(
 
             note_live_tokens(conv.id, event.get("tokens"))
             return
-        original_push({**event, "requested_mode": mode, "effective_mode": effective_mode})
+        out = {**event, "requested_mode": mode, "effective_mode": effective_mode}
+        if event.get("type") == "tool_done":
+            # A big edit reaches the window as its path and line counts, as a saved row
+            # does: the window kept every edited file's texts for the whole turn. The
+            # checkpoint (wrapped below) keeps them; the card reads them by the call's id.
+            import frontend.ui_web.panel_api  # noqa: F401  # first: messages alone is an import cycle
+            from frontend.ui_web.panel_chats.messages import _trim_file_edits
+
+            _trim_file_edits([out])
+        original_push(out)
 
     ckpt = _TurnCheckpoint(conv, agent_id, rid, project_root=project_root or None,
                            requested_mode=mode)

@@ -938,7 +938,8 @@
  ],
  "load_tool_file_edits": [
   "conv_id",
-  "row_id"
+  "row_id",
+  "tool_call_id=''"
  ],
  "load_tool_result": [
   "conv_id",

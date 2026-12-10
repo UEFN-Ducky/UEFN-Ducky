@@ -296,6 +296,42 @@ impl Sidebar<'_> {
             None => Err(refused(missing)),
         })
     }
+
+    /// The stored edits of tool call `call_id`, newest messages first (a running turn's
+    /// checkpoint is the last message). None when no tool call has that id.
+    async fn call_edits(&self, conv_id: &str, call_id: &str) -> Result<Option<Vec<Value>>, String> {
+        let range = |start: i64, stop: Option<i64>| async move {
+            self.chats.messages_range(self.who.clone(), conv_id.to_string(), start, stop).await.map_err(super::failed)
+        };
+        let (mut end, mut want) = (range(0, Some(0)).await?.1, 16);
+        while end > 0 {
+            let start = (end - want).max(0);
+            let got = range(start, Some(end)).await?.0;
+            if let Some(edits) = newest_call_edits(got.iter().map(|(_, message)| message), call_id) {
+                return Ok(Some(edits));
+            }
+            (end, want) = (start, want * 4);
+        }
+        Ok(None)
+    }
+}
+
+/// A tool's edits: `many` (the objects in it), else `one`.
+fn edit_list(many: &Value, one: &Value) -> Vec<Value> {
+    let mut edits: Vec<Value> = many.as_array().into_iter().flatten().filter(|edit| edit.is_object()).cloned().collect();
+    if edits.is_empty() && one.is_object() {
+        edits.push(one.clone());
+    }
+    edits
+}
+
+/// The edits of the newest tool call block with id `call_id` in `messages` (oldest first).
+fn newest_call_edits<'a>(messages: impl DoubleEndedIterator<Item = &'a Value>, call_id: &str) -> Option<Vec<Value>> {
+    messages.rev().find_map(|message| {
+        let blocks = message["blocks"].as_array()?;
+        let block = blocks.iter().rev().find(|block| block["type"] == "tool_call" && text(&block["id"]) == call_id)?;
+        Some(edit_list(&block["file_edits"], &block["file_edit"]))
+    })
 }
 
 /// A page of a chat's rows: the `limit` newest, or the `limit` before `before_id`; the
@@ -348,18 +384,25 @@ pub async fn load_tool_result(api: Arc<Api>, args: Fields) -> Result<Value, Stri
     })
 }
 
-/// One tool row's file edits with their before and after texts.
+/// One tool row's file edits with their before and after texts. A card the running turn
+/// pushed has no row id yet: it asks by `tool_call_id` (its edits came without texts).
 pub async fn load_tool_file_edits(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     const MISSING: &str = "No file edit in that row";
-    // Numbered as load_messages numbered the page: a running turn's pending tools are one row.
-    let tool = match sidebar(&api).await?.tool(&args, MISSING, true).await? {
-        Ok(tool) => tool,
-        Err(refusal) => return Ok(refusal),
+    let sidebar = sidebar(&api).await?;
+    let call_id = arg(&args, "tool_call_id");
+    let edits = if args.get("row_id").is_some_and(Value::is_number) || call_id.is_empty() {
+        // Numbered as load_messages numbered the page: a running turn's pending tools are one row.
+        match sidebar.tool(&args, MISSING, true).await? {
+            Ok(tool) => edit_list(&tool["fileEdits"], &tool["fileEdit"]),
+            Err(refusal) => return Ok(refusal),
+        }
+    } else {
+        let conv_id = arg(&args, "conv_id");
+        if sidebar.chat(&conv_id).await?.is_none() {
+            return Ok(refused("Chat not found"));
+        }
+        sidebar.call_edits(&conv_id, &call_id).await?.unwrap_or_default()
     };
-    let mut edits: Vec<Value> = tool["fileEdits"].as_array().into_iter().flatten().filter(|edit| edit.is_object()).cloned().collect();
-    if edits.is_empty() && tool["fileEdit"].is_object() {
-        edits.push(tool["fileEdit"].clone());
-    }
     Ok(if edits.is_empty() { refused(MISSING) } else { json!({"ok": true, "fileEdits": edits}) })
 }
 
@@ -424,6 +467,29 @@ mod tests {
         // No run id: only the chat's last message is the running turn.
         assert_eq!(convert(3, &checkpoint(json!(null), ""), Some(&live)).len(), 4);
         assert_eq!(convert(2, &checkpoint(json!(""), ""), Some(&live)).len(), 5);
+    }
+
+    #[test]
+    fn a_tool_calls_edits_are_found_by_its_id_in_a_running_or_a_finished_turn() {
+        let edit = |path: &str| json!({"path": path, "before": "a".repeat(5000), "after": "b"});
+        let chat = [
+            json!({"role": "assistant", "blocks": [{"type": "tool_call", "id": "old", "file_edit": edit("stale")}]}),
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": "done", "blocks": [
+                {"type": "tool_call", "id": "old", "file_edits": [edit("finished"), "junk"], "file_edit": edit("finished")},
+                {"type": "tool_call", "id": "read", "result": {"data": "x"}},
+            ]}),
+            json!({"role": "user", "content": "more"}),
+            json!({"role": "assistant", "incomplete": true, "run_id": "r", "blocks": [
+                {"type": "tool_call", "id": "live", "status": "success", "file_edit": edit("running")},
+                {"type": "tool_call", "id": "next", "status": "pending"},
+            ]}),
+        ];
+        let found = |call_id: &str| newest_call_edits(chat.iter(), call_id);
+        assert_eq!(found("live"), Some(vec![edit("running")]));
+        // The newest call of that id; the junk among its edits is left out.
+        assert_eq!(found("old"), Some(vec![edit("finished")]));
+        assert_eq!((found("read"), found("next"), found("nope")), (Some(vec![]), Some(vec![]), None));
     }
 
     #[test]

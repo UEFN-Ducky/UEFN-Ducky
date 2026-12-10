@@ -40,6 +40,8 @@ def turn(tmp_path, monkeypatch, config_dir):
     def launch(**kwargs):
         seen["mcp"] = Path(kwargs["mcp_config_path"]).read_bytes()
         seen["prompt"] = kwargs["prompt"]
+        for event in seen.get("events", ()):
+            kwargs["push"](event)
         return CodingAgentLaunchResult(ok=True, effective_mode="agent", reply_text="done",
                                        blocks=[{"type": "tool_call", "id": "c", "name": "Edit"}])
 
@@ -82,10 +84,10 @@ def turn(tmp_path, monkeypatch, config_dir):
     monkeypatch.setattr(live_agent_runs, "set_live_writer", lambda *a: None)
     monkeypatch.setattr(readiness, "launch_with_ready_tools", lambda adapter, **kw: adapter.launch(**kw))
 
-    def run(text="edit"):
+    def run(text="edit", push=lambda e: None):
         conv = SimpleNamespace(id="chat", coding_agent="codex", messages=[], ducky_name="",
                                ducky_personality="", coding_agent_stats={}, model="model")
-        return runner._run_coding_agent_message(conv, text, model="model", push=lambda e: None, run_id="turn")
+        return runner._run_coding_agent_message(conv, text, model="model", push=push, run_id="turn")
 
     return run, seen
 
@@ -117,6 +119,30 @@ def test_a_finished_turn_frees_its_chat_without_a_gc_pass(turn, monkeypatch) -> 
         assert alive is None, f"the chat outlived its turn, held by {held}"
     finally:
         gc.enable()
+
+
+def test_a_big_edit_reaches_the_window_without_its_texts(turn, monkeypatch) -> None:
+    run, seen = turn
+    checkpoints: list = []
+    wrap = runner._TurnCheckpoint.wrap
+    monkeypatch.setattr(runner._TurnCheckpoint, "wrap", lambda self, push: (checkpoints.append(self), wrap(self, push))[1])
+    big = {"path": "a.verse", "before": "a" * 3000, "after": "b" * 3000, "linesAdded": 1, "linesRemoved": 1}
+    small = {"path": "b.verse", "before": "", "after": "x"}
+    seen["events"] = [
+        {"type": "tool", "tool": {"id": "c", "name": "Edit", "arguments": {}}},
+        {"type": "tool_done", "tool": {"id": "c", "name": "Edit", "status": "success",
+                                       "fileEdit": big, "fileEdits": [big, small]}},
+    ]
+    pushed: list = []
+    run(push=pushed.append)
+    done = [event["tool"] for event in pushed if event.get("type") == "tool_done"]
+    assert len(done) == 1, pushed
+    assert done[0]["fileEdit"] == {**big, "before": "", "after": "", "contentOmitted": True}
+    assert done[0]["fileEdits"] == [done[0]["fileEdit"], small]
+    # The adapter's own event and the stored row keep the texts.
+    assert seen["events"][1]["tool"]["fileEdit"]["before"] == "a" * 3000
+    stored = [b for b in checkpoints[0].blocks if b.get("id") == "c"]
+    assert stored[0]["file_edits"][0]["after"] == stored[0]["file_edit"]["after"] == "b" * 3000
 
 
 def test_a_failed_edit_record_is_logged(turn, monkeypatch, caplog) -> None:

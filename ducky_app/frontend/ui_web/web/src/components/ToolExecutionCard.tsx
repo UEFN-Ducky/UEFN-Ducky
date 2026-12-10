@@ -39,14 +39,26 @@ import { fmtCompactTokens } from "../utils/contextFormat";
 import { unwrapCodingAgentTool } from "../utils/unwrapCodingAgentTool";
 import { effectiveFileEdits } from "../utils/fileEditDiff";
 
-/** Reads one file edit whole for a card whose page came without the edit's texts
- *  (`contentOmitted`). Undefined for rows that aren't saved yet: those carry their texts. */
-function fullEditLoader(convId: string, rowId: unknown, path: string): (() => Promise<FileEditData | null>) | undefined {
-  if (!convId || typeof rowId !== "number") return undefined;
+type LoadFileEdits = (convId: string, rowId: number | null, toolCallId?: string) =>
+  Promise<{ ok: boolean; fileEdits?: FileEditData[]; error?: string }>;
+/** A live card's edit is stored by the turn's checkpoint about a second after the card
+ *  shows: asked before that, it is asked again a few times. */
+const LIVE_EDIT_TRIES = 5;
+const LIVE_EDIT_WAIT_MS = 600;
+
+/** Reads one file edit whole for a card that came without the edit's texts
+ *  (`contentOmitted`): a saved row by its id, a running turn's card by its tool call id. */
+function fullEditLoader(convId: string, rowId: unknown, callId: unknown, path: string): (() => Promise<FileEditData | null>) | undefined {
+  const saved = typeof rowId === "number";
+  if (!convId || (!saved && (typeof callId !== "string" || !callId))) return undefined;
   return async () => {
-    const res = await getApi()?.load_tool_file_edits?.(convId, rowId);
-    if (!res?.ok) return null;
-    return (res.fileEdits ?? []).find((edit) => edit.path === path) ?? null;
+    const api = getApi() as { load_tool_file_edits?: LoadFileEdits } | undefined;
+    for (let tries = 1; ; tries += 1) {
+      const res = await (saved ? api?.load_tool_file_edits?.(convId, rowId) : api?.load_tool_file_edits?.(convId, null, callId as string));
+      const found = res?.ok ? (res.fileEdits ?? []).find((edit) => edit.path === path) ?? null : null;
+      if (found || saved || tries >= LIVE_EDIT_TRIES) return found;
+      await new Promise((resolve) => setTimeout(resolve, LIVE_EDIT_WAIT_MS));
+    }
   };
 }
 
@@ -351,7 +363,7 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
       key={edit.path}
       edit={edit}
       onOpenFile={onOpenFile}
-      loadFull={edit.contentOmitted ? fullEditLoader(convId, result?.id, edit.path) : undefined}
+      loadFull={edit.contentOmitted ? fullEditLoader(convId, result?.id, result?.tool?.id, edit.path) : undefined}
     />
   ));
 
