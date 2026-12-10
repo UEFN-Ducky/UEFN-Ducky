@@ -658,6 +658,14 @@ def _check_az_account(r: _Report, az: str, who: str) -> bool:
         r.note(f"could not look the Artifact Signing account up in Azure ({(err or 'no answer')[:200]})")
         return False
     match = [a for a in found if isinstance(a, dict) and str(a.get("name") or "").lower() == account.lower()]
+    if not found:
+        # The GitHub release's identity holds the signer role on the certificate profile alone,
+        # so Azure shows it no account to list: nothing to look up here, and not a wrong name.
+        r.note(
+            f"{who} can list no Artifact Signing account, so {account} and its profile were not looked up "
+            "(an identity with the signer role on the profile alone sees none); the first signature is the check"
+        )
+        return False
     if not match:
         names = ", ".join(sorted(str(a.get("name")) for a in found if isinstance(a, dict))) or "none"
         r.miss(

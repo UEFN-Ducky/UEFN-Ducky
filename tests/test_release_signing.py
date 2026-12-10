@@ -568,8 +568,8 @@ def test_check_says_when_azure_mfa_is_still_pending(sw, monkeypatch, tmp_path):
     assert "az login --tenant 3b436341-9726-4c5b-aed7-ef84359d8b6e --scope https://codesigning.azure.net/.default" in missing[0]
 
 
-def _azure_lookup(sw, monkeypatch, tmp_path, *, location="eastus", profile=None, holders=()):
-    """Fake az: signed in, one account, the given profile (None = not found) and role holders."""
+def _azure_lookup(sw, monkeypatch, tmp_path, *, location="eastus", profile=None, holders=(), accounts=None):
+    """Fake az: signed in, one account (or ``accounts``), the given profile (None = not found) and role holders."""
     _touch(tmp_path / "local" / "Microsoft" / "MicrosoftArtifactSigningClientTools" / "Azure.CodeSigning.Dlib.dll")
     monkeypatch.setenv("DUCKY_SIGN_PROVIDER", "azure")
     monkeypatch.setenv("DUCKY_AZURE_AUTH", "cli")
@@ -589,7 +589,8 @@ def _azure_lookup(sw, monkeypatch, tmp_path, *, location="eastus", profile=None,
         if "get-access-token" in cmd:
             return Proc(0, out="2026-10-06 06:00:00\n")
         if "resource" in cmd:
-            return Proc(0, out=json.dumps([{"id": acc_id, "name": "UEFNDucky", "location": location}]))
+            one = [{"id": acc_id, "name": "UEFNDucky", "location": location}]
+            return Proc(0, out=json.dumps(one if accounts is None else accounts))
         if "rest" in cmd:
             url = cmd[cmd.index("--url") + 1]
             assert url.startswith("https://management.azure.com" + acc_id + "/certificateProfiles/UEFNDuckyRelease?")
@@ -613,6 +614,20 @@ def test_check_finds_a_missing_certificate_profile_in_azure(sw, monkeypatch, tmp
     out = capsys.readouterr().out
     assert 'owner@example.com has the role "Artifact Signing Certificate Profile Signer"' in out
     assert "the signing identity needs the role" not in out
+
+
+def test_check_is_ready_for_an_identity_that_can_list_no_account(sw, monkeypatch, tmp_path, capsys):
+    """The GitHub release signs with the signer role on the certificate profile alone."""
+    _azure_lookup(sw, monkeypatch, tmp_path, accounts=[])
+    assert sw.check() == []
+    assert "can list no Artifact Signing account" in capsys.readouterr().out
+
+
+def test_check_still_names_a_wrong_account_among_the_ones_it_can_see(sw, monkeypatch, tmp_path):
+    other = [{"id": "/subscriptions/s/x/other", "name": "other", "location": "eastus"}]
+    _azure_lookup(sw, monkeypatch, tmp_path, accounts=other)
+    missing = sw.check()
+    assert len(missing) == 1 and "accounts there: other" in missing[0]
 
 
 def test_check_is_ready_when_the_profile_is_active_and_the_role_is_held(sw, monkeypatch, tmp_path):
