@@ -48,6 +48,7 @@ import json
 import os
 import sys
 import threading
+import time
 from typing import IO, Any, Callable
 
 PROTOCOL = 1
@@ -359,9 +360,34 @@ def _model_catalog(_req: dict[str, Any]) -> dict[str, Any]:
     }}
 
 
+# conv id -> set when that chat's running turn has ended (gone once no turn of it runs).
+_turn_ended: dict[str, threading.Event] = {}
+_turn_guard = threading.Lock()
+# A stopped CLI gets proc_exec.STOP_GRACE_S (15 s) to end, then the kill and the turn's saves.
+PREVIOUS_TURN_WAIT_S = 45.0
+
+
+def _after_previous_turn(previous: threading.Event | None, cancel: threading.Event, push: Callable[[dict[str, Any]], None]) -> None:
+    """Wait for the chat's previous turn to end. The backend counts a stopped turn as over
+    when it asks for the stop, and starts the next one at once; the stopped turn stores its
+    session id and its last row only when it really ends. Dec 10 2026: a turn sent right
+    after a Stop loaded the chat before that, and ran in a new session with no context.
+
+    ponytail: a turn stopped while it waits, or one still waiting after PREVIOUS_TURN_WAIT_S,
+    starts anyway, as every turn did before."""
+    if previous is None or previous.is_set():
+        return
+    push({"type": "status", "text": "Waiting for the stopped turn to finish…"})
+    deadline = time.monotonic() + PREVIOUS_TURN_WAIT_S
+    while not previous.wait(0.2):
+        if cancel.is_set() or time.monotonic() >= deadline:
+            return
+
+
 def _coding_agent_turn(req: dict[str, Any]) -> Any:
     """One coding agent turn of chat ``conv_id``, as the agent host ran it: the Rust backend
-    saved the person's row, its pushes reach the windows as event lines, Stop is ``cancel``."""
+    saved the person's row, its pushes reach the windows as event lines, Stop is ``cancel``.
+    One turn of a chat at a time: the chat is loaded once its previous turn has ended."""
     from backend.agent.coding_agents.runner import checkpoint_coding_turn, run_coding_agent_message
     from backend.uefn_plugins.plugin_host import events
     from frontend.settings import PanelSettings, apply_workspace_env
@@ -373,20 +399,30 @@ def _coding_agent_turn(req: dict[str, Any]) -> Any:
     def push(event: dict[str, Any]) -> None:
         events.push_ui_event({"conv_id": conv_id, "run_id": run_id, **event})
 
-    apply_workspace_env(PanelSettings.load().uefn_project_root)
-    conv = load_conversation(conv_id)
-    if conv is None:
-        raise RuntimeError("Conversation not found")
+    ended = threading.Event()
+    with _turn_guard:
+        previous, _turn_ended[conv_id] = _turn_ended.get(conv_id), ended
     try:
-        return run_coding_agent_message(conv, str(req.get("text") or ""), model=str(req.get("model") or ""),
-                                        push=push, run_id=run_id, cancel=req["cancel_event"], mode=mode,
-                                        compact_first=bool(req.get("compact_first")))
-    except Exception as exc:
-        partial = next((m for m in reversed(conv.messages) if m.get("role") == "assistant" and m.get("run_id") == run_id), {})
-        checkpoint_coding_turn(conv, agent_id=str(getattr(conv, "coding_agent", "") or ""), run_id=run_id,
-                               blocks=partial.get("blocks"), reply=partial.get("text", ""), error=str(exc) or type(exc).__name__,
-                               requested_mode=mode, effective_mode="")
-        raise
+        _after_previous_turn(previous, req["cancel_event"], push)
+        apply_workspace_env(PanelSettings.load().uefn_project_root)
+        conv = load_conversation(conv_id)
+        if conv is None:
+            raise RuntimeError("Conversation not found")
+        try:
+            return run_coding_agent_message(conv, str(req.get("text") or ""), model=str(req.get("model") or ""),
+                                            push=push, run_id=run_id, cancel=req["cancel_event"], mode=mode,
+                                            compact_first=bool(req.get("compact_first")))
+        except Exception as exc:
+            partial = next((m for m in reversed(conv.messages) if m.get("role") == "assistant" and m.get("run_id") == run_id), {})
+            checkpoint_coding_turn(conv, agent_id=str(getattr(conv, "coding_agent", "") or ""), run_id=run_id,
+                                   blocks=partial.get("blocks"), reply=partial.get("text", ""), error=str(exc) or type(exc).__name__,
+                                   requested_mode=mode, effective_mode="")
+            raise
+    finally:
+        ended.set()
+        with _turn_guard:
+            if _turn_ended.get(conv_id) is ended:
+                del _turn_ended[conv_id]
 
 
 def _start_tool_server() -> None:

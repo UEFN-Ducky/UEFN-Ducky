@@ -431,7 +431,11 @@ async fn run_turn(
     // Whatever session id the plugin returned is kept; how it resumes is the plugin's.
     if adapter.resume() {
         let new_sid = result.upstream_session_id.trim().to_string();
-        if new_sid != session_id {
+        // A run stopped or timed out before it reported a session has none to give: the one
+        // this turn started on is still there for the next turn. An error clears it as before
+        // (a stale resume id must go).
+        let kept = new_sid.is_empty() && matches!(result.status.as_str(), "cancelled" | "timeout");
+        if new_sid != session_id && !kept {
             prep::store_session_id(conv, &agent_id, &new_sid);
         }
     }

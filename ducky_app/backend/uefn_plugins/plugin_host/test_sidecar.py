@@ -267,3 +267,69 @@ def test_a_plugins_keep_alive_makes_the_host_busy_until_it_releases(monkeypatch)
         bot.release()
     status = sidecar._status({})
     assert status["busy"] is False and not any(row["plugin"] == "fakebot" for row in status["keep_alive"])
+
+
+def test_a_chats_next_turn_loads_the_chat_once_its_stopped_turn_has_ended(monkeypatch) -> None:
+    # Dec 10 2026: a turn sent right after a Stop loaded the chat before the stopped turn
+    # stored its session id, and ran in a new Claude Code session with no context.
+    from types import SimpleNamespace
+
+    from backend.agent.coding_agents import runner
+    from backend.uefn_plugins.plugin_host import events
+    from frontend import settings
+    from frontend.ui_web.chats import conversations
+
+    order: list[str] = []
+    pushed: list[dict] = []
+    first_may_end = threading.Event()
+
+    def run(conv, text, **kw):
+        order.append(f"run {text}")
+        if text == "first":
+            first_may_end.wait(5)
+        order.append(f"end {text}")
+        return {"ok": True}
+
+    monkeypatch.setattr(runner, "run_coding_agent_message", run)
+    monkeypatch.setattr(events, "push_ui_event", pushed.append)
+    monkeypatch.setattr(settings, "apply_workspace_env", lambda root: None)
+    monkeypatch.setattr(settings, "PanelSettings", SimpleNamespace(load=lambda: SimpleNamespace(uefn_project_root="")))
+    monkeypatch.setattr(conversations, "load_conversation", lambda conv_id: order.append(f"load {conv_id}") or SimpleNamespace(messages=[]))
+
+    def turn(text: str, conv_id: str = "c", cancel: threading.Event | None = None) -> threading.Thread:
+        req = {"conv_id": conv_id, "run_id": text, "text": text, "cancel_event": cancel or threading.Event()}
+        thread = threading.Thread(target=sidecar._coding_agent_turn, args=(req,))
+        thread.start()
+        return thread
+
+    def until(seen) -> None:
+        deadline = time.monotonic() + 5
+        while not seen() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    first = turn("first")
+    until(lambda: "run first" in order)
+    second = turn("second")  # the backend starts it as soon as it asked the first to stop
+    until(lambda: any(row.get("run_id") == "second" for row in pushed))
+    turn("other", "d").join(5)  # another chat's turn is never held
+    assert order == ["load c", "run first", "load d", "run other", "end other"]
+    assert pushed == [{"conv_id": "c", "run_id": "second", "type": "status", "text": "Waiting for the stopped turn to finish…"}]
+    first_may_end.set()
+    first.join(5)
+    second.join(5)
+    assert order[5:] == ["end first", "load c", "run second", "end second"]
+    assert sidecar._turn_ended == {}
+
+    # A turn stopped while it waits starts anyway, and ends as a stopped turn does.
+    order.clear()
+    first_may_end.clear()
+    first = turn("first")
+    until(lambda: "run first" in order)
+    stop = threading.Event()
+    second = turn("second", cancel=stop)
+    stop.set()
+    second.join(5)
+    assert order == ["load c", "run first", "load c", "run second", "end second"]
+    first_may_end.set()
+    first.join(5)
+    assert sidecar._turn_ended == {}

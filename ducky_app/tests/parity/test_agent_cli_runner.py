@@ -36,6 +36,7 @@ def _script(label: str, *, resume: bool = False, modes=("agent",), mode_aware: b
 
 
 HISTORY = [{"role": "user", "content": "earlier ask"}, {"role": "assistant", "content": "earlier answer"}, {"role": "user", "content": "now"}]
+_RESUMED = {"coding_agent": "claude_code", "upstream_session_id": "claude_code:s0"}
 
 CASES = [
     ("resumed", {"coding_agent": "claude_code", "upstream_session_id": "claude_code:s0", "messages": [{"role": "user", "content": "now"}]}, "opus", "agent",
@@ -55,7 +56,17 @@ CASES = [
     ("salvage", {"coding_agent": "cursor"}, "auto", "agent", _script("Cursor", result={"ok": True, "output_tail": "  raw tail  ", "blocks": []})),
     ("tool_left_open", {"coding_agent": "cursor"}, "auto", "agent",
      _script("Cursor", events=TOOL_EVENTS[:2], result={"ok": False, "status": "cancelled", "error": "", "blocks": [TOOL_EVENTS[1] | {"type": "tool_call", "id": "t1", "status": "pending"}]})),
+    # A run stopped (or timed out) before it reported a session keeps the one it started on.
+    *((f"{status}_keeps_session", _RESUMED, "opus", "agent",
+       _script("Claude Code", resume=True, result={"ok": False, "status": status, "error": "Cancelled", "blocks": []}))
+      for status in ("cancelled", "timeout")),
+    ("stopped_takes_the_reported_session", _RESUMED, "opus", "agent",
+     _script("Claude Code", resume=True, result={"ok": False, "status": "cancelled", "error": "Cancelled", "upstream_session_id": "s1", "blocks": []})),
+    ("stale_session_cleared", _RESUMED, "opus", "agent",
+     _script("Claude Code", resume=True, result={"ok": False, "status": "error", "error": "No conversation found", "blocks": []})),
 ]
+_SESSION_AFTER = {"cancelled_keeps_session": "claude_code:s0", "timeout_keeps_session": "claude_code:s0",
+                  "stopped_takes_the_reported_session": "claude_code:s1", "stale_session_cleared": ""}
 
 
 def _strip(value: Any) -> Any:
@@ -231,6 +242,8 @@ def test_turn_matches(rust, monkeypatch, tmp_path, name, doc, model, mode, scrip
         assert seen["prompt"].endswith("do it") and "earlier ask" in seen["prompt"] and seen["mode"] == "plan"
     if name == "salvage":
         assert answer["reply"] == "raw tail"
+    if name in _SESSION_AFTER:
+        assert seen["session_id"] == "s0" and conv.upstream_session_id == _SESSION_AFTER[name]
 
 
 def test_cases_cover_the_turn() -> None:

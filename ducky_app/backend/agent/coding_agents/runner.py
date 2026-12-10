@@ -1240,7 +1240,11 @@ def _run_coding_agent_message(
     # Persist whatever session id the plugin returned. How it resumes is plugin-owned.
     if adapter.capabilities.resume:
         new_sid = (result.upstream_session_id or "").strip()
-        if new_sid != session_id:
+        # A run stopped or timed out before it reported a session has none to give: the one
+        # this turn started on is still there for the next turn. An error clears it as before
+        # (a stale resume id must go).
+        kept = not new_sid and result.status in ("cancelled", "timeout")
+        if new_sid != session_id and not kept:
             store_session_id(conv, agent_id, new_sid)
 
     # Record the CLI's REAL token usage/cost so each chat's Context panel shows
