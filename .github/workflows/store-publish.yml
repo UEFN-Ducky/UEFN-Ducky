@@ -741,10 +741,13 @@ jobs:
           git init -q innoextract-src && cd innoextract-src
           git fetch -q --depth 1 https://github.com/dscharrer/innoextract "$INNOEXTRACT_SHA"
           git checkout -q FETCH_HEAD
+          # mingw-w64's io.h now declares isatty() in every file, so pulling util::isatty into the
+          # global namespace no longer compiles; without the line, callers get the C runtime's.
+          sed -i '/^using util::isatty;/d' src/util/windows.hpp
           mkdir build && cd build
           cmake -G Ninja -DUSE_LTO=OFF -DCMAKE_BUILD_TYPE=Release -DUSE_STATIC_LIBS=ON \
             -DBUILD_SHARED_LIBS=OFF -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++" ..
-          cmake --build . -j4
+          cmake --build . -j4 -- -k 0  # every error in one pass, not only the first
           mkdir -p ../../innoextract-bin
           cp innoextract.exe ../../innoextract-bin/
           for dll in $(ldd innoextract.exe | grep mingw64 | awk '{print $3}'); do cp -v "$dll" ../../innoextract-bin/; done
