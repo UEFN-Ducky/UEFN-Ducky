@@ -11,6 +11,10 @@
 //! revision replaces the kept one (and a stdio agent hears `tools/list_changed`), as the
 //! stdio adapter does with its kept catalog. In the app's process the list is built here
 //! ([`super::plugin_gate::tools_list`]); a stdio process alone passes Python's through.
+//!
+//! An agent can also reach `/mcp/<run>` straight, with no relay process: [`open_run`] gives
+//! the run its own bearer token, and the token carries the run's identity (the relay's
+//! arguments carry it today).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -51,6 +55,39 @@ const LINK_IDLE: Duration = Duration::from_secs(600);
 
 /// The token `/mcp` asks for, once [`publish`]ed.
 static TOKEN: Mutex<String> = Mutex::new(String::new());
+/// Run id -> (its bearer token, its identity) for `/mcp/<run>`.
+static RUNS: LazyLock<Mutex<HashMap<String, (String, Value)>>> = LazyLock::new(Mutex::default);
+
+/// A run's own `/mcp/<run>`: `(run, token)`. The agent sends `Authorization: Bearer <token>`;
+/// its calls run as `identity` (`conv_id`, `run_id`, `agent_id`, ...).
+pub fn open_run(identity: Value) -> (String, String) {
+    let run = format!("r-{}", crate::api::uuid4().replace('-', ""));
+    let token = crate::api::uuid4();
+    lock(&RUNS).insert(run.clone(), (token.clone(), identity));
+    (run, token)
+}
+
+/// The run ended: its URL answers 401 from now on.
+/// ponytail: its sessions stay until their links idle out (`LINK_IDLE`), as a killed agent's do.
+pub fn close_run(run: &str) {
+    lock(&RUNS).remove(run);
+}
+
+/// The identity of `run` when `headers` show its token.
+fn run_identity(run: &str, headers: &HeaderMap) -> Option<Value> {
+    let bearer = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")?.trim();
+    let runs = lock(&RUNS);
+    let (token, identity) = runs.get(run)?;
+    (!bearer.is_empty() && bearer == token).then(|| identity.clone())
+}
+
+/// Only this PC: the peer (when the server knows it) and the Host the caller named, so a web
+/// page that rebinds a name to 127.0.0.1 is refused too.
+fn loopback(peer: Option<std::net::IpAddr>, host: Option<&str>) -> bool {
+    let host = host.unwrap_or_default();
+    let name = host.rsplit_once(':').filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit())).map_or(host, |(name, _)| name);
+    peer.is_none_or(|ip| ip.is_loopback()) && matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+}
 
 /// `backend/server.py`'s `instructions`: the app's `initialize` when no Python tool server runs.
 const INSTRUCTIONS: &str = "UEFN Ducky — tools for UEFN (Unreal Editor for Fortnite), project files and the Ducky app.\n\
@@ -562,40 +599,72 @@ struct Served {
 /// merge this outside the no-freeze guard, as the build and sign-in routes are.
 pub fn router(api: Arc<Api>) -> Router {
     let served = Served { sessions: Arc::default(), api };
-    Router::new().route("/mcp", post(post_mcp).delete(delete_mcp)).with_state(served)
+    Router::new().route("/mcp", post(post_mcp).delete(delete_mcp)).route("/mcp/{run}", post(post_run).delete(delete_run)).with_state(served)
+}
+
+/// A run's caller: from this PC, with the run's token; else the status that refuses it.
+fn run_caller(run: &str, parts: &axum::http::request::Parts) -> Result<Value, StatusCode> {
+    let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+    let host = parts.headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok());
+    if !loopback(peer, host) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    run_identity(run, &parts.headers).ok_or(StatusCode::UNAUTHORIZED)
+}
+
+async fn post_run(State(served): State<Served>, axum::extract::Path(run): axum::extract::Path<String>, parts: axum::http::request::Parts, body: Bytes) -> Response {
+    match run_caller(&run, &parts) {
+        Ok(identity) => answer_mcp(served, &format!("{run}/"), Some(identity), &parts.headers, body).await,
+        Err(status) => status.into_response(),
+    }
+}
+
+async fn delete_run(State(Served { sessions, .. }): State<Served>, axum::extract::Path(run): axum::extract::Path<String>, parts: axum::http::request::Parts) -> StatusCode {
+    if let Err(status) = run_caller(&run, &parts) {
+        return status;
+    }
+    end_session(&sessions, &format!("{run}/{}", session_id(&parts.headers))).await
 }
 
 fn session_id(headers: &HeaderMap) -> String {
     headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string()
 }
 
-async fn post_mcp(State(Served { sessions, api }): State<Served>, headers: HeaderMap, body: Bytes) -> Response {
+async fn post_mcp(State(served): State<Served>, headers: HeaderMap, body: Bytes) -> Response {
     if !allowed(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    answer_mcp(served, "", None, &headers, body).await
+}
+
+/// One message to an agent's session (`prefix` + its session id); a new session runs as
+/// `identity`, else as the identity header says.
+async fn answer_mcp(Served { sessions, api }: Served, prefix: &str, identity: Option<Value>, headers: &HeaderMap, body: Bytes) -> Response {
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}))).into_response();
     };
-    let sid = session_id(&headers);
+    let sid = session_id(headers);
     let found = {
-        sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&sid).cloned()
+        sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&format!("{prefix}{sid}")).cloned()
     };
     let (session, new_sid) = match found {
         Some(session) => (session, None),
         None if msg["method"] == "initialize" => {
-            let identity = headers
-                .get(IDENTITY_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| serde_json::from_str::<Value>(v).ok())
-                .filter(Value::is_object)
-                .unwrap_or_else(identity_from_env);
+            let identity = identity.unwrap_or_else(|| {
+                headers
+                    .get(IDENTITY_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| serde_json::from_str::<Value>(v).ok())
+                    .filter(Value::is_object)
+                    .unwrap_or_else(identity_from_env)
+            });
             match Session::open(identity, None, Some(api)).await {
                 Ok(session) => {
                     let sid = crate::api::uuid4();
                     let now = Instant::now();
                     let idle: Vec<Arc<Upstream>> = {
                         let mut all = sessions.lock().unwrap_or_else(|e| e.into_inner());
-                        all.insert(sid.clone(), Arc::clone(&session));
+                        all.insert(format!("{prefix}{sid}"), Arc::clone(&session));
                         all.values().filter_map(|s| s.idle_link(now)).collect()
                     };
                     for link in idle {
@@ -625,7 +694,11 @@ async fn delete_mcp(State(Served { sessions, .. }): State<Served>, headers: Head
     if !allowed(&headers) {
         return StatusCode::FORBIDDEN;
     }
-    let gone = sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&session_id(&headers));
+    end_session(&sessions, &session_id(&headers)).await
+}
+
+async fn end_session(sessions: &Sessions, key: &str) -> StatusCode {
+    let gone = sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
     match gone {
         Some(session) => {
             session.bye().await;
@@ -700,6 +773,56 @@ mod tests {
         .await
         .expect("a dropped session's link closes");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_run_reaches_its_tools_over_http_with_its_own_token() {
+        let dir = std::env::temp_dir().join(format!("ducky-run-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), "hi").unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let identity = json!({"agent_id": "a-1"});
+        let (run, token) = open_run(identity.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp/{run}", listener.local_addr().unwrap());
+        tokio::spawn({
+            let api = Arc::clone(&api);
+            async move { axum::serve(listener, router(api)).await }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post = |bearer: &str, sid: &str, msg: Value| {
+            let mut request = client.post(&url).bearer_auth(bearer).header(axum::http::header::CONTENT_TYPE, "application/json").body(msg.to_string());
+            if !sid.is_empty() {
+                request = request.header(SESSION_HEADER, sid);
+            }
+            request.send()
+        };
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}});
+        assert_eq!(post("wrong", "", init.clone()).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let joined = post(&token, "", init).await.unwrap();
+        assert_eq!(joined.status(), StatusCode::OK);
+        let sid = joined.headers()[SESSION_HEADER].to_str().unwrap().to_string();
+
+        // The same answers the stdio agent gets from its session in this process.
+        let stdio = Session::open_in(dir.clone(), identity, None, Some(Arc::clone(&api))).await.unwrap();
+        let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+        let call = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "workspace_find", "arguments": {"pattern": "*.txt", "path": dir.to_string_lossy()}}});
+        for msg in [list, call] {
+            let over_http: Value = serde_json::from_slice(&post(&token, &sid, msg.clone()).await.unwrap().bytes().await.unwrap()).unwrap();
+            assert_eq!(over_http, stdio.handle(msg).await.unwrap());
+        }
+        close_run(&run);
+        assert_eq!(post(&token, &sid, json!({"jsonrpc": "2.0", "id": 4, "method": "ping"})).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_this_pc_reaches_a_run() {
+        let local = Some(std::net::IpAddr::from([127, 0, 0, 1]));
+        assert!(loopback(local, Some("127.0.0.1:4399")) && loopback(None, Some("localhost:4399")) && loopback(local, Some("[::1]:80")));
+        assert!(!loopback(Some(std::net::IpAddr::from([10, 0, 0, 5])), Some("127.0.0.1:4399")), "another machine");
+        assert!(!loopback(local, Some("evil.example:4399")), "a rebound name");
+        assert!(!loopback(local, None));
     }
 
     #[tokio::test]
