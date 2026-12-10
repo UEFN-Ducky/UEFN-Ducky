@@ -66,6 +66,11 @@ pub async fn report_ui_perf(_api: Arc<Api>, args: Fields) -> Result<Value, Strin
     };
     for entry in entries.iter().filter_map(Value::as_object) {
         let kind = entry.get("kind").filter(|v| truthy(v)).map(pystr).unwrap_or_else(|| "ui_stall".into());
+        // The window's memory numbers, once a minute: for `ducky_memory_report`, never a stall.
+        if kind == "ui_memory" {
+            crate::api::reports::boot::note_window_memory(entry);
+            continue;
+        }
         let name = entry.get("name").filter(|v| truthy(v)).map(pystr).unwrap_or_else(|| kind.clone());
         let Some(duration_ms) = float(entry.get("duration_ms").unwrap_or(&Value::Null)) else { return Ok(false.into()) };
         let meta: Map<String, Value> =
@@ -107,5 +112,24 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
     match out {
         Ok(result) => json!({"ok": true, "result": result}),
         Err(error) => json!({"ok": false, "error": error}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::reports::boot::window_memory;
+
+    #[tokio::test]
+    async fn the_windows_memory_entry_reaches_the_report_and_a_stall_does_not() {
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(std::env::temp_dir().join("ducky-ui-perf"))), std::collections::HashMap::new());
+        let report = |entries: Value| report_ui_perf(Arc::clone(&api), json!({"entries": entries}).as_object().cloned().unwrap());
+        let memory = json!({"kind": "ui_memory", "name": "ui_memory", "duration_ms": 0, "js_heap_mb": 212, "dom_nodes": 48210, "cached_chats": 3});
+        assert_eq!(report(json!([memory])).await, Ok(json!(true)));
+        let kept = window_memory().expect("the window's numbers");
+        assert_eq!((kept["js_heap_mb"].clone(), kept["dom_nodes"].clone()), (json!(212), json!(48210)));
+        assert!(kept.get("kind").is_none() && kept.get("duration_ms").is_none());
+        assert_eq!(report(json!([{"kind": "ui_stall", "name": "long_task", "duration_ms": 900}])).await, Ok(json!(true)));
+        assert_eq!(window_memory().unwrap()["js_heap_mb"], 212, "a stall leaves it as it was");
     }
 }
