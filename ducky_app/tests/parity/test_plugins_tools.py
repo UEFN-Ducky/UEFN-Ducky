@@ -423,7 +423,7 @@ def makers(tmp_path, monkeypatch):
         saved.append(kw)
         return {"path": str(path), "media_url": "/m/kept.png"}
 
-    monkeypatch.setattr(media, "pick_backend", lambda kind, pick="": row)
+    monkeypatch.setattr(media, "pick_backend", lambda kind, pick="", *, ask=False: row)
     monkeypatch.setattr(media, "is_ready", lambda r: state["ready"])
     monkeypatch.setattr(media, "why_not", lambda r, label: "Add one in Settings.")
     monkeypatch.setattr(media, "plugin_label", lambda r: "Gateway")
