@@ -47,7 +47,8 @@ def state(rust_store):
 def _named(value: Any, ids: dict[str, str]) -> Any:
     text = json.dumps(value)
     for real, name in ids.items():
-        text = text.replace(real, name)
+        # Whole strings only: an account id is four hex digits, and "defa" is inside "default".
+        text = text.replace(json.dumps(real), json.dumps(name))
     return json.loads(text)
 
 
