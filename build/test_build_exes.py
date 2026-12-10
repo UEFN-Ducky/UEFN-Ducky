@@ -20,12 +20,18 @@ def _app(tmp_path: Path, tools: list[str], top: list[str]) -> Path:
     return tmp_path
 
 
-def test_frozen_exes_all_say_uefn_ducky_in_task_manager() -> None:
-    host = be._version_info_text("1.2.3", "UEFN-Ducky")
+def test_the_plugin_host_has_its_own_name_inside_the_uefn_ducky_row() -> None:
+    """Task Manager keeps host\\UEFN-Ducky.exe in the app's row by its file name and lists it
+    there under its FileDescription; the product and company stay the app's."""
+    host = be._version_info_text("1.2.3", "UEFN-Ducky", be.HOST_DESCRIPTION)
     relay = be._version_info_text("1.2.3", "UEFN-Ducky-Bridge", be.BRIDGE_DESCRIPTION)
+    assert "StringStruct('FileDescription', 'UEFN Ducky Plugin Host')" in host
+    assert "StringStruct('FileDescription', 'UEFN Ducky')" in relay
     for text in (host, relay):
-        for key in ("FileDescription", "ProductName", "CompanyName"):
+        for key in ("ProductName", "CompanyName"):
             assert f"StringStruct('{key}', 'UEFN Ducky')" in text
+    build = Path(__file__).with_name("build_exes.py").read_text(encoding="utf-8")
+    assert "_version_info_text(app_version, exe_stem, HOST_DESCRIPTION)" in build
 
 
 def test_panel_npm_build_gets_a_bigger_node_heap(tmp_path: Path, monkeypatch) -> None:

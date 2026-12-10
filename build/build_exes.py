@@ -203,6 +203,9 @@ def _build_react_panel(root: Path) -> None:
 
 APP_DESCRIPTION = "UEFN Ducky"
 BRIDGE_DESCRIPTION = "UEFN Ducky"
+# host\UEFN-Ducky.exe. Task Manager keeps a process in the app's row by its file name and
+# lists it there under its FileDescription (Dec 10 2026), so the host can say what it is.
+HOST_DESCRIPTION = "UEFN Ducky Plugin Host"
 
 
 def _version_info_text(app_version: str, exe_stem: str, description: str = APP_DESCRIPTION) -> str:
@@ -1050,7 +1053,7 @@ def main() -> int:
     # Windows VERSIONINFO resource: EXEs with no company/product/version metadata
     # are a top trigger for Defender ML false positives (Wacatac.B!ml).
     version_file = Path(tempfile.gettempdir()) / "uefn_ducky_version_info.txt"
-    version_file.write_text(_version_info_text(app_version, exe_stem), encoding="utf-8")
+    version_file.write_text(_version_info_text(app_version, exe_stem, HOST_DESCRIPTION), encoding="utf-8")
     os.environ["UEFN_DUCKY_BUILD_VERSION_FILE"] = str(version_file)
     print(f"Staged VERSIONINFO -> {version_file}")
 
