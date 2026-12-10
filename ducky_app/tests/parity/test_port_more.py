@@ -198,8 +198,9 @@ def test_skill_packs(rust_store, python) -> None:
 
 
 def test_memory_report_names_the_process(rust_store, python) -> None:
-    for backend in (python, rust_store):
-        assert {"pid", "rss_mb"} <= set(_result(backend.call("memory_report"))["process"])
+    assert {"pid", "rss_mb"} <= set(_result(python.call("memory_report"))["process"])
+    # Rust's report holds the backend beside the plugin host's report and the window's.
+    assert {"pid", "rss_mb"} <= set(_result(rust_store.call("memory_report"))["backend"]["process"])
 
 
 # ----------------------------------------------------------------------------- tasks

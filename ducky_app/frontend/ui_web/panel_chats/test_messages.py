@@ -30,7 +30,7 @@ def test_a_big_file_edit_travels_without_its_texts():
         {"tool": {"name": "t", "result": "r"}},
         {"text": "hi"},
     ]
-    messages._trim_file_edits(rows)
+    messages.trim_file_edits(rows)
     cut = rows[0]["tool"]["fileEdit"]
     assert cut == {"path": "a.verse", "before": "", "after": "", "linesAdded": 3, "linesRemoved": 1, "kind": "write",
                    "contentOmitted": True}

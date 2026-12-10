@@ -988,9 +988,9 @@ def _run_coding_agent_message(
             # does: the window kept every edited file's texts for the whole turn. The
             # checkpoint (wrapped below) keeps them; the card reads them by the call's id.
             import frontend.ui_web.panel_api  # noqa: F401  # first: messages alone is an import cycle
-            from frontend.ui_web.panel_chats.messages import _trim_file_edits
+            from frontend.ui_web.panel_chats.messages import trim_file_edits
 
-            _trim_file_edits([out])
+            trim_file_edits([out])
         original_push(out)
 
     ckpt = _TurnCheckpoint(conv, agent_id, rid, project_root=project_root or None,

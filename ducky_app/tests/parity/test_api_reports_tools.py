@@ -97,7 +97,8 @@ def test_pythons_ring_gives_the_numbers_rusts_unit_test_pins(rust_store) -> None
 
 
 def test_memory_report_names_the_same_process_fields(rust_store) -> None:
-    ours = text_of(rust_call(rust_store, "ducky_memory_report", {}))
+    # Rust's report holds the backend beside the plugin host's report and the window's.
+    ours = text_of(rust_call(rust_store, "ducky_memory_report", {}))["backend"]
     from frontend.memory_report import report
 
     theirs = report(start_trace=False, stop_trace=False, collect=False, top=5)

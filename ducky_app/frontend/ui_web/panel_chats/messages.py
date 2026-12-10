@@ -37,7 +37,7 @@ def _edit_without_texts(edit: Any) -> Any:
     return {**edit, "before": "", "after": "", "contentOmitted": True}
 
 
-def _trim_file_edits(rows: list[dict[str, Any]]) -> None:
+def trim_file_edits(rows: list[dict[str, Any]]) -> None:
     for row in rows:
         tool = row.get("tool")
         if not isinstance(tool, dict):
@@ -155,7 +155,7 @@ def load_messages(
         raise
     if not full_results:
         _cap_tool_results(rows)
-        _trim_file_edits(rows)
+        trim_file_edits(rows)
     took = _pa.time.monotonic() - started
     if took > 5.0:
         _pa.record_activity("chat", f"Chat {str(conv_id)[:8]} took {took:.1f}s to load ({len(rows)} rows)")
