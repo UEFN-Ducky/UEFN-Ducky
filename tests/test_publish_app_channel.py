@@ -41,5 +41,5 @@ def test_workflow_channel_input_defaults_to_stable_and_reaches_publish():
     inputs = wf[True]["workflow_dispatch"]["inputs"]  # PyYAML reads the `on:` key as True
     assert inputs["channel"]["default"] == "stable" and inputs["channel"]["options"] == ["beta", "stable"]
     upload = next(s for s in wf["jobs"]["publish"]["steps"] if s.get("name") == "Upload to the Store")
-    assert 'extra=(--channel "${CHANNEL}")' in upload["run"] and "inputs.channel" in upload["env"]["CHANNEL"]
+    assert 'extra=(--channel "${CHANNEL}" --no-commit)' in upload["run"] and "inputs.channel" in upload["env"]["CHANNEL"]
     assert "inputs.channel == 'stable'" in wf["jobs"]["linux-bumps"]["if"]

@@ -1687,6 +1687,12 @@ def main() -> None:
         "Each refuses unless the step before passed on the same commit.",
     )
     parser.add_argument(
+        "--no-commit",
+        action="store_true",
+        help="With --phase upload on GitHub: upload from the checked-out commit without committing "
+        "or pushing the version (main takes pushes only from an admin; the PC commits it after)",
+    )
+    parser.add_argument(
         "--channel",
         choices=RELEASE_CHANNELS,
         default="stable",
@@ -1734,6 +1740,8 @@ def main() -> None:
                          "it does not pair with --no-bump, --exe or --build-only.")
     if phase and phase != "build" and (args.set_version or "").strip():
         raise SystemExit("--set-version goes with --phase build (the step that writes the version).")
+    if args.no_commit and phase != "upload":
+        raise SystemExit("--no-commit goes with --phase upload (the step that commits the version).")
     built: dict = {}
     if phase == "test" and _tested_sha() == _head():
         # A release run again after a later step failed: its tests already passed on this commit.
@@ -1837,10 +1845,13 @@ def main() -> None:
         for item in args.note_items:
             print(f"  What's new · {item['kind']}: {item['text']}")
 
-    from commit_before_store import commit_and_push_before_publish
+    if args.no_commit:
+        print("not committing the version here (--no-commit): it is committed after the upload")
+    else:
+        from commit_before_store import commit_and_push_before_publish
 
-    commit_and_push_before_publish(ROOT, args.notes or f"Release desktop {version}.")
-    if phase == "upload":
+        commit_and_push_before_publish(ROOT, args.notes or f"Release desktop {version}.")
+    if phase == "upload" and not args.no_commit:
         # That commit (and its rebase onto main) moved HEAD: the same build still uploads
         # when 'finish after a failed upload' runs this phase again.
         _record_phase("built", version=str(built.get("version")), exe=str(built.get("exe")))

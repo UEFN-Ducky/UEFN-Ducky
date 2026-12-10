@@ -50,7 +50,8 @@ def test_no_other_linux_job_is_skipped_or_soft_failed():
 
 
 def test_both_builds_unpack_the_verse_grammar_before_building():
-    for name, build_step in (("linux-build", "Freeze (PyInstaller) + runtime smoke"), ("publish", "Test")):
+    for name, build_step in (("linux-build", "Freeze (PyInstaller) + runtime smoke"), ("windows-tests", "Test"),
+                             ("windows-build", "Build and sign Setup")):
         job = _jobs()[name]
         names = [s.get("name") for s in job["steps"]]
         assert names.index("Verse language assets") < names.index(build_step), name
@@ -59,8 +60,28 @@ def test_both_builds_unpack_the_verse_grammar_before_building():
 
 
 def test_every_build_job_runs_python_in_utf8():
-    for name in ("linux-build", "publish"):
+    for name in ("linux-build", "windows-tests", "windows-build", "windows-installer-check", "publish"):
         assert _jobs()[name]["env"]["PYTHONUTF8"] == "1", name
+
+
+def test_each_secret_stays_with_the_job_that_needs_it():
+    """The tests run on their own runner beside the builds; only windows-build can sign and only
+    publish holds the Store key, which waits for every other job."""
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "store-publish.yml").read_text(encoding="utf-8"))
+    jobs = doc["jobs"]
+    assert doc["permissions"] == {"contents": "read", "actions": "read"}
+    assert jobs["windows-tests"]["needs"] == "linux-version"  # beside the builds, not after them
+    for name, job in jobs.items():
+        text = yaml.safe_dump(job)
+        assert ("secrets.DUCKYOS_API_KEY" in text) == (name == "publish"), name
+        assert ("secrets.AZURE_CLIENT_ID" in text) == (name == "windows-build"), name
+        assert (job.get("permissions") == {"contents": "read", "id-token": "write"}) == (name == "windows-build"), name
+    assert {"windows-tests", "windows-build", "windows-installer-check"} <= set(jobs["publish"]["needs"])
+    upload = next(s for s in jobs["publish"]["steps"] if s.get("name") == "Upload to the Store")
+    assert "--no-commit" in upload["run"]  # main takes pushes only from an admin
+    assert "git push" not in yaml.safe_dump(jobs["publish"])
 
 
 def test_verse_grammar_unpacks_and_a_real_release_needs_the_secret(tmp_path):

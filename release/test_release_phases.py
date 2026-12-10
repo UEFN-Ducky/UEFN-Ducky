@@ -343,6 +343,38 @@ def test_main_upload_phase_refuses_without_a_build(pa, phases, monkeypatch) -> N
     assert "--phase build" in str(exc.value)
 
 
+def test_no_commit_uploads_without_committing_or_pushing(pa, phases, monkeypatch) -> None:
+    """GitHub's release: main takes pushes only from an admin, so the PC commits the version after."""
+    import commit_before_store
+
+    monkeypatch.setattr(commit_before_store, "commit_and_push_before_publish", lambda *a: pytest.fail("committed"))
+    monkeypatch.setattr(pa, "commit_subjects_since_release", lambda: [])
+    monkeypatch.setattr(pa, "notes_from_git", lambda: "")
+    monkeypatch.setattr(pa, "preflight_store_signing_key", lambda: None)
+    monkeypatch.setattr(pa, "preflight_signing", lambda require: None)
+    monkeypatch.setattr(pa, "_load_dotenv", lambda: None)
+    monkeypatch.setattr(pa, "ensure_store_env", lambda require_key=True: ("https://uefnducky.org", "k"))
+    monkeypatch.setattr(pa, "read_version", lambda: "1.2.3")
+    monkeypatch.setattr(pa, "written_notes", lambda version: None)
+
+    class _Reached(Exception):
+        pass
+
+    def reached(version, override):
+        raise _Reached  # the step after the commit
+
+    monkeypatch.setattr(pa, "find_setup_exe", reached)
+    pa._record_tested()
+    pa._record_phase("built", version="1.2.3", exe="Setup.exe")
+    monkeypatch.setattr(sys, "argv", ["publish_app.py", "--phase", "upload", "--notes-from-git", "--no-commit"])
+    with pytest.raises(_Reached):
+        pa.main()
+
+    monkeypatch.setattr(sys, "argv", ["publish_app.py", "--phase", "build", "--no-commit"])
+    with pytest.raises(SystemExit, match="--no-commit goes with --phase upload"):
+        pa.main()
+
+
 def test_macos_artifacts_and_assets(pa, tmp_path, monkeypatch) -> None:
     mac = tmp_path / "macos"
     mac.mkdir()

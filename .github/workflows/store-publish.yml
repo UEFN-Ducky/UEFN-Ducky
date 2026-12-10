@@ -5,23 +5,25 @@
 #
 # Same release as a local one: the three release/publish_app.py steps
 # (RELEASE_STEPS in that file) test, build + sign (app EXEs, Inno engine and its
-# uninstaller, Ducky Setup host) and upload. Signing runs inside publish_app
+# uninstaller, Ducky Setup host) and upload, one job each (windows-tests, windows-build,
+# publish) so the tests run beside every build. Signing runs inside publish_app
 # through release/sign_windows.py, with Azure Artifact Signing when the Azure
 # secrets are set; without them the release is unsigned (plain Inno Setup).
+# Secrets stay with the job that needs them: only windows-build can sign, only publish
+# holds the Store API key, and the jobs that run tests hold neither.
 #
 # Linux ships in the same run: linux-build (ubuntu-22.04 x86_64 + arm64) freezes the
 # app at the version the Windows build step will make, packs AppImage/.deb/.rpm/Flatpak
-# and minisigns them; linux-repo builds the signed apt + dnf repos. The Windows job only
-# starts once both pass, so a Linux failure stops the release before anything uploads;
+# and minisigns them; linux-repo builds the signed apt + dnf repos. publish only
+# starts once every job passed, so a Linux failure stops the release before anything uploads;
 # its upload step then registers Windows and Linux in one uds_app_release call.
 # linux-bumps updates the AUR package and opens the Flathub PR after the release.
 # macOS ships in it too: macos-build (macos-26 arm64 + macos-15-intel x64) freezes the .app,
 # Developer ID signs + notarizes it when the Apple secrets exist (else ad-hoc, still shipped),
 # and packs the DMG + uefn-ducky-update-<v>-macos-<arch>.zip. Only GitHub has Macs, so linux-packages builds them as well.
 # dry_run=true builds everything and uploads nothing (bumps print their diffs).
-# The app's "UEFN Ducky Release" workflow builds Windows on the PC and dispatches
-# mode=linux-packages (set_version = its version) for the Linux side, then
-# mode=linux-bumps (linux_run = that run) once the release is live.
+# mode=linux-packages builds only the Linux, macOS and Windows arm64 files, for a release
+# whose Windows x64 side is built on a PC; mode=linux-bumps (linux_run = that run) follows it.
 name: Ducky Plugin Library Publish
 
 on:
@@ -70,9 +72,10 @@ concurrency:
   group: store-publish-${{ github.repository }}-${{ inputs.platforms }}
   cancel-in-progress: false
 
+# Read-only for every job; windows-build alone adds id-token (the Azure sign-in). No job
+# pushes to this repo.
 permissions:
-  contents: write
-  id-token: write
+  contents: read
   actions: read
 
 env:
@@ -474,15 +477,81 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  publish:
-    name: build, sign and publish Setup
-    needs: [linux-version, linux-build, linux-flatpak, linux-repo, windows-arm64, macos-build]
+  # The Windows suite (publish_app --phase test: security gate, ruff, vitest, pytest, clippy,
+  # cargo test) on its own runner beside the builds. It holds no signing or Store secret.
+  # publish needs its record for this commit (release-tested.json).
+  windows-tests:
+    name: windows tests
+    needs: linux-version
+    if: inputs.mode == 'release'
+    runs-on: windows-latest
+    # A cold Rust build is ~25 min before the first test; rust-cache keeps later runs warm.
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"  # the runner's console is cp1252: publish_app prints arrows and dashes
+      DUCKYOS_BASE_URL: ${{ secrets.DUCKYOS_BASE_URL }}
+      VERSE_LANG_ASSETS: ${{ secrets.VERSE_LANG_ASSETS }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # Saved even when the tests fail: a red run still leaves the next build warm.
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: native_launcher, cache-on-failure: true }
+
+      - name: Python venv and panel packages
+        shell: bash
+        run: |
+          python -m venv .venv
+          .venv/Scripts/python -m pip install --upgrade pip
+          .venv/Scripts/python -m pip install -r requirements.txt
+          (cd ducky_app/frontend/ui_web/web && npm ci --no-audit --no-fund)
+
+      - name: Verse language assets
+        shell: bash
+        run: bash build/ci_verse_lang.sh "${{ inputs.dry_run }}"
+
+      # The same three steps a local release runs (publish_app.RELEASE_STEPS), one per job.
+      - name: Test
+        shell: bash
+        run: .venv/Scripts/python -u release/publish_app.py --phase test
+
+      - name: Keep the test record
+        shell: bash
+        run: mkdir -p dist && cp "$LOCALAPPDATA/UEFN-Ducky/release-tested.json" dist/release-tested.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-tested
+          path: dist/release-tested.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # Builds and signs the x64 Setup, the update pack and the arm64 Setup (publish_app --phase
+  # build). The only job that can sign: Azure gives its sign-in to this repo's main branch alone.
+  # ponytail: it waits for windows-arm64 so one job signs both Setups. The tests take longer
+  # than the two builds in a row, so the release loses no time; pack arm64 in its own job if
+  # that changes.
+  windows-build:
+    name: windows build and sign (x64 + arm64 Setup)
+    needs: [linux-version, windows-arm64]
     if: inputs.mode == 'release'
     runs-on: windows-latest
     timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write  # the Azure sign-in (OIDC)
     env:
       PYTHONUTF8: "1"  # the runner's console is cp1252: publish_app prints arrows and dashes
-      DUCKYOS_API_KEY: ${{ secrets.DUCKYOS_API_KEY }}
       DUCKYOS_BASE_URL: ${{ secrets.DUCKYOS_BASE_URL }}
       VERSE_LANG_ASSETS: ${{ secrets.VERSE_LANG_ASSETS }}
       AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -515,18 +584,6 @@ jobs:
           .venv/Scripts/python -m pip install -r requirements.txt pyinstaller
           (cd ducky_app/frontend/ui_web/web && npm ci --no-audit --no-fund)
           choco install innosetup --no-progress -y
-
-      - name: Require Store API key
-        shell: bash
-        run: |
-          if [ -z "${DUCKYOS_API_KEY}" ]; then
-            if [ "${{ inputs.dry_run }}" = "true" ]; then echo "::notice::dry run without DUCKYOS_API_KEY: nothing is uploaded"; else
-            echo "Missing DUCKYOS_API_KEY (repository secret)."
-            exit 1; fi
-          fi
-          if [ -z "${DUCKYOS_BASE_URL}" ]; then
-            echo "DUCKYOS_BASE_URL=https://uefnducky.org" >> "$GITHUB_ENV"
-          fi
 
       - name: Sign with Artifact Signing when its secrets are set
         shell: bash
@@ -580,11 +637,6 @@ jobs:
           name: windows-arm64-onedir
           path: dist/arm64/UEFN-Ducky-${{ needs.linux-version.outputs.version }}
 
-      # The same three steps a local release runs (publish_app.RELEASE_STEPS).
-      - name: Test
-        shell: bash
-        run: .venv/Scripts/python -u release/publish_app.py --phase test
-
       - name: Build and sign Setup
         shell: bash
         env:
@@ -594,13 +646,7 @@ jobs:
           if [ -n "${SET_VERSION}" ]; then extra+=(--set-version "${SET_VERSION}"); fi
           .venv/Scripts/python -u release/publish_app.py --phase build "${extra[@]}"
 
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: macos-dist-*
-          path: dist/macos
-          merge-multiple: true
-
-      # A Mac file of another version would put Mac users on the wrong update.
+      # A Windows build of another version would put Windows users on the wrong update.
       - name: Windows and Linux are the same version
         shell: bash
         env:
@@ -611,16 +657,162 @@ jobs:
             echo "Windows built $built but Linux built $LINUX_VERSION (the Store moved?): re-run the release."
             exit 1
           fi
-          VERSION="$built"
-          shopt -s nullglob
-          for glob in '*-macos-arm64.*' '*-macos-x64.*'; do
-            files=(dist/macos/$glob)
-            [ ${#files[@]} -gt 0 ] || { echo "no dist/macos/$glob: macos-build shipped nothing"; exit 1; }
-            for f in "${files[@]}"; do
-              case "$(basename "$f")" in UEFN-Ducky-"$VERSION"-macos-*|uefn-ducky-update-"$VERSION"-macos-*) ;; *) echo "$f is not $VERSION"; exit 1 ;; esac
-            done
-          done
 
+      # What publish uploads, the engine the installer check unpacks, and the build's record
+      # for this commit (release-phases.json).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: |
+            dist/UEFN-Ducky-Setup-*.exe
+            dist/UEFN-Ducky-Update-*.zip
+            dist/Setup-engine.exe
+            dist/release-phases.json
+          if-no-files-found: error
+          compression-level: 0  # EXEs and zips: already packed
+          retention-days: 14
+
+  # The built installer, unpacked and started (release/verify_installer_panel.py): the panel,
+  # the frozen plugin host, the launcher and the Ducky-Backend it ships. No secrets here.
+  windows-installer-check:
+    name: windows installer check
+    needs: [linux-version, windows-build]
+    if: inputs.mode == 'release'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+      VERSION: ${{ needs.linux-version.outputs.version }}
+      # innoextract has no release that reads Inno Setup 6.5+: built once from this commit
+      # ("6.7.0 support"), then kept in the cache.
+      INNOEXTRACT_SHA: e561d8cb6004776eecb3184c0d56b3534a0c7e15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/cache@v4
+        id: innoextract
+        with:
+          path: innoextract-bin
+          key: innoextract-${{ env.INNOEXTRACT_SHA }}
+
+      - uses: msys2/setup-msys2@v2
+        if: steps.innoextract.outputs.cache-hit != 'true'
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-make
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-boost
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-bzip2
+            mingw-w64-x86_64-xz
+
+      - name: Build innoextract
+        if: steps.innoextract.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          git init -q innoextract-src && cd innoextract-src
+          git fetch -q --depth 1 https://github.com/dscharrer/innoextract "$INNOEXTRACT_SHA"
+          git checkout -q FETCH_HEAD
+          mkdir build && cd build
+          cmake -G"MSYS Makefiles" -DUSE_LTO=OFF -DCMAKE_BUILD_TYPE=Release -DUSE_STATIC_LIBS=ON \
+            -DBUILD_SHARED_LIBS=OFF -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++" ..
+          mingw32-make -j4
+          mkdir -p ../../innoextract-bin
+          cp innoextract.exe ../../innoextract-bin/
+          for dll in $(ldd innoextract.exe | grep mingw64 | awk '{print $3}'); do cp -v "$dll" ../../innoextract-bin/; done
+
+      - name: Python venv
+        shell: bash
+        run: |
+          python -m venv .venv
+          .venv/Scripts/python -m pip install --upgrade pip
+          .venv/Scripts/python -m pip install -r requirements-dev.txt
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-dist
+          path: dist
+
+      - name: Installer check
+        shell: bash
+        run: |
+          innoextract-bin/innoextract.exe --version
+          .venv/Scripts/python -u release/verify_installer_panel.py --extractor innoextract-bin/innoextract.exe --version "$VERSION"
+
+  # Uploads what the other jobs built: nothing is tested, built or signed here, and no other
+  # job holds the Store API key. It does not commit: main takes pushes only from an admin, so
+  # the app's release workflow commits the version on the PC after this.
+  publish:
+    name: publish to the Store
+    needs: [linux-version, linux-build, linux-flatpak, linux-repo, windows-arm64, macos-build, windows-tests, windows-build, windows-installer-check]
+    if: inputs.mode == 'release'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"  # the runner's console is cp1252: publish_app prints arrows and dashes
+      DUCKYOS_API_KEY: ${{ secrets.DUCKYOS_API_KEY }}
+      DUCKYOS_BASE_URL: ${{ secrets.DUCKYOS_BASE_URL }}
+      VERSION: ${{ needs.linux-version.outputs.version }}
+    steps:
+      # Every commit: --notes-from-git reads the ones since the last release.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Require Store API key
+        shell: bash
+        run: |
+          if [ -z "${DUCKYOS_API_KEY}" ]; then
+            if [ "${{ inputs.dry_run }}" = "true" ]; then echo "::notice::dry run without DUCKYOS_API_KEY: nothing is uploaded"; else
+            echo "Missing DUCKYOS_API_KEY (repository secret)."
+            exit 1; fi
+          fi
+          if [ -z "${DUCKYOS_BASE_URL}" ]; then
+            echo "DUCKYOS_BASE_URL=https://uefnducky.org" >> "$GITHUB_ENV"
+          fi
+
+      # A read the Store answers only for a valid key: a dry run proves the key too.
+      - name: The Store takes the API key
+        if: env.DUCKYOS_API_KEY != ''
+        shell: bash
+        run: |
+          python - <<'EOF'
+          import sys
+          sys.path.insert(0, "release")
+          import publish_app as p
+          base, key = p.ensure_store_env()
+          out = p.mcp_call(base, key, "uds_get_settings", {})
+          if out.get("error") or out.get("ok") is False or str(out.get("text") or "").startswith("tool error"):
+              raise SystemExit(f"The Store refused the API key: {out.get('error') or out.get('text')}")
+          print("The Store took the API key.")
+          EOF
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-dist
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-tested
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macos-dist-*
+          path: dist/macos
+          merge-multiple: true
       # publish_app's upload step registers dist/linux and publishes dist/linux-repo.
       - uses: actions/download-artifact@v4
         with:
@@ -632,6 +824,38 @@ jobs:
           name: linux-repo
           path: dist/linux-repo
 
+      # The upload refuses unless the tests and the build passed on the commit checked out
+      # here: their records come from those jobs, and the build's version is written back.
+      - name: The tests and the build passed on this commit
+        shell: bash
+        run: |
+          mkdir -p "$LOCALAPPDATA/UEFN-Ducky"
+          cp dist/release-tested.json "$LOCALAPPDATA/UEFN-Ducky/release-tested.json"
+          python - <<'EOF'
+          import os, sys
+          sys.path.insert(0, "release")
+          import publish_app as p
+          p.write_version(os.environ["VERSION"])
+          p._require_tested()
+          built = p._require_phase("built", "build")
+          if built.get("version") != os.environ["VERSION"]:
+              raise SystemExit(f"the build job made {built.get('version')}, this release is {os.environ['VERSION']}")
+          print(f"tested and built {built['version']} on {p._head()[:9]}")
+          EOF
+
+      # A Mac file of another version would put Mac users on the wrong update.
+      - name: The macOS files are this version
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for glob in '*-macos-arm64.*' '*-macos-x64.*'; do
+            files=(dist/macos/$glob)
+            [ ${#files[@]} -gt 0 ] || { echo "no dist/macos/$glob: macos-build shipped nothing"; exit 1; }
+            for f in "${files[@]}"; do
+              case "$(basename "$f")" in UEFN-Ducky-"$VERSION"-macos-*|uefn-ducky-update-"$VERSION"-macos-*) ;; *) echo "$f is not $VERSION"; exit 1 ;; esac
+            done
+          done
+
       # Every shipped file must exist (one per kind below); then checksums, kept as a run artifact.
       - name: Dry run (uploads nothing)
         if: inputs.dry_run
@@ -639,11 +863,11 @@ jobs:
         run: |
           ls -la dist/*.exe dist/linux dist/macos
           find dist/linux-repo -type f | sort
-          .venv/Scripts/python -c "import sys; sys.path.insert(0, 'release'); import publish_app as p; v = p.read_version(); print([(a['os'], a['arch'], a['package'], a['path'].name, a['sig'] and a['sig'].name) for a in p.linux_artifacts(v)]); print(sorted(p.linux_repo_files())); print([(a['os'], a['arch'], a['package'], a['path'].name) for a in p.macos_artifacts(v)])"
-          v="$(.venv/Scripts/python -c "import sys; sys.path.insert(0, 'release'); import publish_app as p; print(p.read_version())")"
+          python -c "import sys; sys.path.insert(0, 'release'); import publish_app as p; v = p.read_version(); print([(a['os'], a['arch'], a['package'], a['path'].name, a['sig'] and a['sig'].name) for a in p.linux_artifacts(v)]); print(sorted(p.linux_repo_files())); print([(a['os'], a['arch'], a['package'], a['path'].name) for a in p.macos_artifacts(v)])"
+          v="$VERSION"
           shopt -s nullglob
           files=()
-          for glob in "dist/UEFN-Ducky-Setup-$v.exe" "dist/UEFN-Ducky-Setup-$v-arm64.exe" \
+          for glob in "dist/UEFN-Ducky-Setup-$v.exe" "dist/UEFN-Ducky-Setup-$v-arm64.exe" "dist/UEFN-Ducky-Update-$v.zip" \
             "dist/macos/UEFN-Ducky-$v-macos-arm64.dmg" "dist/macos/UEFN-Ducky-$v-macos-x64.dmg" \
             "dist/linux/UEFN-Ducky-$v-x86_64.AppImage" "dist/linux/UEFN-Ducky-$v-aarch64.AppImage" \
             "dist/linux/*$v*.deb" "dist/linux/*$v*.rpm" "dist/linux/*$v*.flatpak"; do
@@ -655,10 +879,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: inputs.dry_run
         with:
-          name: windows-dist
-          path: |
-            dist/UEFN-Ducky-Setup-*.exe
-            dist/SHA256SUMS.txt
+          name: checksums
+          path: dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
 
@@ -669,9 +891,9 @@ jobs:
           NOTES: ${{ inputs.notes }}
           CHANNEL: ${{ inputs.channel || 'stable' }}
         run: |
-          extra=(--channel "${CHANNEL}")
+          extra=(--channel "${CHANNEL}" --no-commit)
           if [ -n "${NOTES}" ]; then extra+=(--notes "${NOTES}"); fi
-          .venv/Scripts/python -u release/publish_app.py --phase upload --notes-from-git "${extra[@]}"
+          python -u release/publish_app.py --phase upload --notes-from-git "${extra[@]}"
 
   # The Homebrew tap (UEFN-Ducky/homebrew-tap) after a stable release, as linux-bumps does the AUR:
   # build/macos/cask_bump.py writes the version and both DMG sha256s, brew audits the cask, and

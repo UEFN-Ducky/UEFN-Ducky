@@ -527,7 +527,8 @@ def test_github_release_runs_the_same_publish_app_steps_as_a_local_release():
         assert gone not in yml
     assert "DUCKY_SIGN_PROVIDER=azure" in yml and "DUCKY_AZURE_AUTH=cli" in yml
     assert "DUCKY_SIGN_PROVIDER=none" in yml  # no Azure secrets: unsigned, as before
-    assert yml.index("azure/login@") < yml.index("--phase test")
+    # The Azure sign-in comes before the build that signs, in the same job.
+    assert yml.index("\n  windows-build:") < yml.index("azure/login@") < yml.index("publish_app.py --phase build")
     assert "Microsoft.ArtifactSigning.Client" in yml
 
 
