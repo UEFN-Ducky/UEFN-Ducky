@@ -1022,6 +1022,11 @@ def test_mailbox_polls_reuse_one_connection() -> None:
 
     from frontend import duckyos_account as acc
 
+    # A waiter thread an earlier test left running asks this server too while _load_blob is
+    # patched: 31 asks for 30 polls (linux-tests, ubuntu-22.04).
+    acc.stop_rpc_waiter()
+    if acc._RPC_THREAD is not None:
+        acc._RPC_THREAD.join(timeout=10)
     connections: list[int] = []
     paths: list[str] = []
 
