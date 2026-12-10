@@ -374,13 +374,16 @@ impl Host for UiHost {
         }
     }
 
-    fn fallback(&mut self, code: u8, error: &str) {
+    fn fallback(&mut self, code: u8, error: &str, ran: bool) {
         let app_data = with(|u| u.app_data.clone()).unwrap_or_default();
         let reason = crate::starts::fallback_reason(code, error);
         let _ = crate::starts::record(&app_data, false, None, None, &reason);
         with(|u| u.record.stage(&format!("fallback_code_{code}")));
-        // A start right after an update goes back to the version it came from instead.
-        if roll_back_update() {
+        // A start right after an update goes back to the version it came from instead. Not
+        // once its backend ran: it may have upgraded ducky.db, which the older version then
+        // refuses ("ducky.db is at schema N but this app knows up to N-1"), and the update,
+        // marked bad, is never offered again.
+        if !ran && roll_back_update() {
             return;
         }
         error_box(&format!("UEFN Ducky could not start ({reason}).\n\n{error}"));

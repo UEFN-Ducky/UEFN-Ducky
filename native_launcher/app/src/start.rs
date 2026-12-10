@@ -44,7 +44,8 @@ pub trait Host {
     /// Bye to the backend and wait for it (so a fallback window doesn't hand off to it).
     fn stop_backend(&mut self);
     /// Started directly and failed with 20–24: roll back an update or show the error dialog.
-    fn fallback(&mut self, code: u8, error: &str);
+    /// `ran`: the backend said hello first, so it may have upgraded ducky.db: never roll back.
+    fn fallback(&mut self, code: u8, error: &str, ran: bool);
     /// Write the crash report with the final code.
     fn finish(&mut self, code: u8, error: &str);
 }
@@ -61,16 +62,17 @@ pub fn contract_code(code: i32) -> u8 {
 /// Run one launch through `host`; returns the process exit code. `direct` = not started by
 /// `native_switch.run_native` (which falls back itself on 20–24).
 pub fn launch(host: &mut impl Host, plan: &StartPlan, direct: bool) -> u8 {
-    let (code, error) = steps(host, plan);
+    let mut ran = false;
+    let (code, error) = steps(host, plan, &mut ran);
     host.stop_backend();
     if direct && crate::repoint::is_fallback_code(code) {
-        host.fallback(code, &error);
+        host.fallback(code, &error, ran);
     }
     host.finish(code, &error);
     code
 }
 
-fn steps(host: &mut impl Host, plan: &StartPlan) -> (u8, String) {
+fn steps(host: &mut impl Host, plan: &StartPlan, ran: &mut bool) -> (u8, String) {
     if host.hand_off() {
         return (exit::OK, String::new());
     }
@@ -95,6 +97,7 @@ fn steps(host: &mut impl Host, plan: &StartPlan) -> (u8, String) {
         Err(e) => return (contract_code(e.code), e.reason),
     };
     host.stage("hello");
+    *ran = true;
     if hello.handoff {
         // The backend handed this launch to another Ducky: no page here.
         return (exit::OK, String::new());
@@ -346,8 +349,8 @@ mod tests {
         fn stop_backend(&mut self) {
             self.calls.push("stop".into());
         }
-        fn fallback(&mut self, code: u8, _error: &str) {
-            self.calls.push(format!("fallback:{code}"));
+        fn fallback(&mut self, code: u8, _error: &str, ran: bool) {
+            self.calls.push(format!("fallback:{code}{}", if ran { ":ran" } else { "" }));
         }
         fn finish(&mut self, code: u8, _error: &str) {
             self.calls.push(format!("finish:{code}"));
@@ -445,6 +448,10 @@ mod tests {
         let mut m = Mock { no_webview2: true, ..Default::default() };
         launch(&mut m, &plan(&[]), false);
         assert!(!m.calls.iter().any(|c| c.starts_with("fallback")));
+        // A backend that ran and then crash-looped (22) is no failed start: never a rollback.
+        let mut m = Mock { end: Some(End::Fatal(22, "loop".into())), ..Default::default() };
+        assert_eq!(launch(&mut m, &plan(&[]), true), 22);
+        assert!(m.calls.contains(&"fallback:22:ran".to_string()), "{:?}", m.calls);
         // Ok and hand-off never fall back.
         for mut m in [Mock::default(), Mock { handed_off: true, ..Default::default() }] {
             assert_eq!(launch(&mut m, &plan(&[]), true), 0);
