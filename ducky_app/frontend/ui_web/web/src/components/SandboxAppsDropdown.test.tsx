@@ -123,5 +123,7 @@ it("shows the app's favicon, then its screenshot when there is none", async () =
   fireEvent.error(img);
   expect((document.querySelector("img.sandbox-app-icon") as HTMLImageElement).getAttribute("src")).toBe("http://x/shot.png");
   fireEvent.click(screen.getByTitle("Open localhost:8000 in the Browser tab"));
-  expect(api.plugin_call).toHaveBeenCalledWith("browser", "open_page", { url: "localhost:8000" });
+  // The person's click shows the page: the Browser tab comes to the front (Dec 10 2026: it opened
+  // behind the tab they were on, as an agent's page does, so the click seemed to do nothing).
+  expect(api.plugin_call).toHaveBeenCalledWith("browser", "open_page", { url: "localhost:8000", front: true });
 });

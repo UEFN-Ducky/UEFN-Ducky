@@ -57,8 +57,9 @@ export function SandboxSection({ convId }: { convId: string }) {
     setBusy("");
     void refresh();
   };
+  // front: the person's own click brings the Browser tab up (an agent's open stays behind their tab).
   const openPort = (port: number) =>
-    void getApi()?.plugin_call?.("browser", "open_page", { url: `localhost:${port}` });
+    void getApi()?.plugin_call?.("browser", "open_page", { url: `localhost:${port}`, front: true });
 
   return (
     <section className="context-usage-panel-accordion-section sandbox-section">

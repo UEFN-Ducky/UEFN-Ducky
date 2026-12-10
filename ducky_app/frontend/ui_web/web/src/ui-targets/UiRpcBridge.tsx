@@ -85,9 +85,30 @@ function handleListTargets(params: Record<string, unknown>): RpcResult {
   return { targets, actions: listUiActions(route) };
 }
 
+/** What Ducky's own backend may ask the launcher's browser panes through this page. */
+const PANE_CALLS = new Set([
+  "browser_pane_list", "browser_pane_state", "browser_pane_navigate", "browser_pane_command",
+  "browser_site_security", "browser_clear_browsing_data", "browser_runtime_info",
+]);
+
+/** `browser_pane` {fn, args}: the Browser tab's pages are the launcher window's own since Dec 2
+ * 2026, so no backend process holds them; this page can ask the launcher (`launcher_panes.py`).
+ * Until Dec 10 2026 the Browser plugin's tools, the Apps menu's Open and the workflow node saw
+ * no pane and gave up after 20 s. */
+async function handleBrowserPane(params: Record<string, unknown>): Promise<RpcResult> {
+  const fn = String(params.fn ?? "");
+  const api = getApi() as unknown as Record<string, ((...args: unknown[]) => Promise<unknown>) | undefined> | null;
+  if (!PANE_CALLS.has(fn) || typeof api?.[fn] !== "function") {
+    return { ok: false, error: `browser panes can't answer ${fn || "that"} here` };
+  }
+  const out = await api[fn]!(...(Array.isArray(params.args) ? params.args : []));
+  return out && typeof out === "object" ? (out as RpcResult) : { ok: false, error: "the browser pane gave no answer" };
+}
+
 async function dispatch(method: string, params: Record<string, unknown>, requestId = ""): Promise<RpcResult> {
   try {
     if (method === "navigate") return handleNavigate(params);
+    if (method === "browser_pane") return await handleBrowserPane(params);
     if (method === "list_targets") return handleListTargets(params);
     if (method === "show") return await asGuidedUi(() => handleShow(params));
     if (method === "tour_workflow") return await asGuidedUi(() => handleTourWorkflow(params));
@@ -165,7 +186,7 @@ export function UiRpcBridge() {
         seen.add(requestId);
       }
       // Only the desktop window that opens plugin tabs answers (not popped-out windows or the phone).
-      if (method === "open_plugin_panel" && (!hasPluginUiTabOpener() || isRemote())) return;
+      if ((method === "open_plugin_panel" || method === "browser_pane") && (!hasPluginUiTabOpener() || isRemote())) return;
       if (WINDOW_METHODS.has(method)) {
         const forClient = String(params._for_client ?? "");
         if (forClient && forClient !== UI_CLIENT_ID) return;  // meant for the window in use

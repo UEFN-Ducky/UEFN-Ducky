@@ -76,7 +76,8 @@ export function SandboxAppsDropdown() {
       void refresh();
     }
   };
-  const openHere = (port: number) => void getApi()?.plugin_call?.("browser", "open_page", { url: `localhost:${port}` });
+  // front: the person's own click brings the Browser tab up (an agent's open stays behind their tab).
+  const openHere = (port: number) => void getApi()?.plugin_call?.("browser", "open_page", { url: `localhost:${port}`, front: true });
   const openOutside = (port: number) => void getApi()?.open_external_url?.(`http://localhost:${port}`);
   const remove = async (app: SandboxApp) => {
     const others = apps.filter((a) => a.conv_id === app.conv_id && a.name !== app.name).map((a) => a.name);

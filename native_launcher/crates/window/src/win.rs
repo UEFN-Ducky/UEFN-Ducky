@@ -3,7 +3,7 @@
 //! caption stripped in WM_NCCALCSIZE, maximized client = monitor work area, DPI-scaled
 //! minimum track size, and the dark #0a0a0a background until the page paints.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -60,6 +60,15 @@ struct State {
 thread_local! {
     /// One per window on this thread, by HWND.
     static STATE: RefCell<HashMap<isize, State>> = RefCell::new(HashMap::new());
+    /// Told of every window of this thread that moved on screen ([`set_move_hook`]).
+    static MOVED: Cell<Option<fn(HWND)>> = const { Cell::new(None) };
+}
+
+/// `hook(hwnd)` runs whenever a window of this thread moves on screen. A WebView2 only
+/// learns of its own window's moves from its host, and the window's page is not the only one:
+/// the launcher's browser panes are WebView2s of their own in the same window.
+pub fn set_move_hook(hook: fn(HWND)) {
+    MOVED.set(Some(hook));
 }
 
 fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -402,6 +411,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let _ = c.NotifyParentWindowPositionChanged();
                 }
             });
+            if let Some(hook) = MOVED.get() {
+                hook(hwnd);
+            }
         }
         WM_DESTROY => {
             let state = STATE.with(|s| s.borrow_mut().remove(&(hwnd.0 as isize)));

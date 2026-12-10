@@ -1607,4 +1607,4 @@ def clear_browsing_data(kinds: str = "all") -> dict[str, Any]:
         "errors": errors,
     }
 
-from frontend.native_host import platform_panes  # noqa: E402,F401  Cocoa / GTK panes (Windows: none)
+from frontend.native_host import platform_panes  # noqa: E402,F401  Cocoa / GTK panes (Windows: the launcher's)

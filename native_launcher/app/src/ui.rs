@@ -256,6 +256,8 @@ impl Host for UiHost {
     }
 
     fn open_window(&mut self, plan: &StartPlan) -> Result<(), String> {
+        // The browser panes in a window follow it across the screen (their pages' popups).
+        window::win::set_move_hook(panes::parent_moved);
         tray::win::set_process_aumid();
         let icon = unsafe { ExtractIconW(None, &HSTRING::from(backend_exe().as_os_str()), 0) };
         with(|u| {

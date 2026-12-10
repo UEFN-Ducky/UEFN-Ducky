@@ -111,6 +111,32 @@ describe("which window answers", () => {
     await waitFor(() => expect(countAskUserSessionsForConv("asked-meanwhile")).toBe(1));
   });
 
+  it("answers the backend's browser pane requests from the launcher, in the main desktop window only", async () => {
+    // Dec 10 2026: the Browser's pages live in the launcher, so the backend asked itself and saw none.
+    const { registerOpenPluginUiTab } = await import("../plugin-ui/openPluginUiTab");
+    const pane = "plugin:browser:browser::t1";
+    const list = vi.fn(async () => ({ ok: true, panes: [{ pane_id: pane, url: "https://example.com" }] }));
+    const command = vi.fn(async () => ({ ok: true, reply: { data: "png" } }));
+    Object.assign(api, { browser_pane_list: list, browser_pane_command: command });
+
+    request("p0", "browser_pane", { fn: "browser_pane_list", args: [] });  // a popped-out window: not its to answer
+    await new Promise((r) => setTimeout(r, 30));
+    expect(api.ui_rpc_respond).not.toHaveBeenCalled();
+
+    const unregister = registerOpenPluginUiTab(() => {});
+    request("p1", "browser_pane", { fn: "browser_pane_list", args: [] });
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("p1", expect.objectContaining({ ok: true, panes: expect.any(Array) })));
+    const shot = { method: "Page.captureScreenshot", params: {} };
+    request("p2", "browser_pane", { fn: "browser_pane_command", args: [pane, "devtools", shot] });
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("p2", { ok: true, reply: { data: "png" } }));
+    expect(command).toHaveBeenCalledWith(pane, "devtools", shot);
+
+    request("p3", "browser_pane", { fn: "get_settings", args: [] });  // nothing but the pane calls goes through
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("p3", expect.objectContaining({ ok: false })));
+    expect(api.get_settings).not.toHaveBeenCalled();
+    unregister();
+  });
+
   it("claims active when the user clicks or types here", () => {
     api.ui_rpc_active.mockClear();
     fireEvent.pointerDown(document.body);

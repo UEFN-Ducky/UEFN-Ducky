@@ -15,16 +15,22 @@
 //! are not read here (CDP: `UEFN_DUCKY_BROWSER_CDP=1` only); add a Rust backend window
 //! method that answers the profile mode when saved logins come back.
 //!
+//! Ducky's own backend reaches the panes through the page (`launcher_panes.py` asks
+//! `UiRpcBridge.tsx`'s `browser_pane`). For the Browser plugin's agent tools
+//! `browser_pane_command` also takes `devtools` (one DevTools method on the page) and `behind`
+//! (keep drawing while the tab is off screen).
+//!
 //! A child of `ui`: page calls come in through [`call`], answers go out through `ui`.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    take_pwstr, CapturePreviewCompletedHandler, ClearBrowsingDataCompletedHandler,
+    take_pwstr, CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler, ClearBrowsingDataCompletedHandler,
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
     GetCookiesCompletedHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler,
@@ -46,6 +52,13 @@ const VITE_PORT: u16 = 5173;
 const PROFILE_FOLDER: &str = "webview2_browser_private";
 const CDP_ENV: &str = "UEFN_DUCKY_BROWSER_CDP";
 const HOST_CLASS: PCWSTR = w!("DuckyBrowserPane");
+/// A page whose renderer died is reloaded at most this often: one that dies on load must not spin.
+const RELOAD_GAP: Duration = Duration::from_secs(3);
+/// A dead browser's processes get this long to exit before the profile is opened again.
+const RESTART_AFTER_MS: u32 = 1500;
+/// The host window's one-shot timers ([`host_proc`]).
+const RESTART_TIMER: usize = 1;
+const BEHIND_TIMER: usize = 2;
 
 /// The page methods answered here (never sent to a backend).
 pub(super) const METHODS: &[&str] = &[
@@ -145,6 +158,41 @@ pub(super) fn place(css: [f64; 4], viewport: [f64; 2], client: (i32, i32)) -> (i
     };
     let r = |v: f64| v.round() as i32;
     (r(x * sx), r(y * sy), r(w * sx).max(1), r(h * sy).max(1))
+}
+
+/// Do two panes' rects (CSS px in one page) share any room? A pane never placed has none.
+pub(super) fn overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
+    let room = |r: [f64; 4]| r[2] > 0.0 && r[3] > 0.0;
+    room(a) && room(b) && a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+}
+
+/// Where a pane draws for an agent while its tab is off screen: its last size on screen
+/// (the window's when it never was), at the window's corner.
+pub(super) fn behind_rect(last: (i32, i32), client: (i32, i32)) -> (i32, i32, i32, i32) {
+    let (w, h) = if last.0 > 2 && last.1 > 2 { last } else { client };
+    (0, 0, w.max(320), h.max(240))
+}
+
+/// What a failed WebView2 process means for its pane.
+#[derive(Debug, PartialEq)]
+pub(super) enum Failed {
+    /// The GPU, utility and helper processes start again by themselves, and a busy page
+    /// answers again: hiding or reloading for those threw the page away mid-use.
+    Ignore,
+    /// The page's renderer died: it is blank until it loads again.
+    Reload,
+    /// The browser process died: every pane's WebView2 is closed for good.
+    Rebuild,
+}
+
+/// `COREWEBVIEW2_PROCESS_FAILED_KIND` (0: the browser exited, 1: the renderer exited), read
+/// as `webview_recover.py` read it for the Python panes.
+pub(super) fn failed_kind(kind: i32) -> Failed {
+    match kind {
+        0 => Failed::Rebuild,
+        1 => Failed::Reload,
+        _ => Failed::Ignore,
+    }
 }
 
 fn connection_kind(url: &str, cert_error: &str) -> &'static str {
@@ -285,6 +333,12 @@ struct Pane {
     hidden_why: String,
     /// Focus on the next show (a new pane, a tab back), never on a move or a cover lift.
     take_focus: bool,
+    /// When its page was last reloaded after its renderer died.
+    reloaded: Option<Instant>,
+    /// An agent works in it while its tab is off screen: until then it draws under the app's
+    /// own page, at its last size on screen.
+    behind_until: Option<Instant>,
+    last_size: (i32, i32),
 }
 
 impl Pane {
@@ -307,7 +361,15 @@ impl Pane {
     }
 
     fn shown(&self) -> bool {
-        self.visible && self.css[2] > 2.0 && self.css[3] > 2.0
+        // A pane that could not start shows nothing: the page says why in its place (the dark
+        // host window covered those words).
+        let dead = self.controller.is_none() && !self.failed.is_empty();
+        self.visible && !dead && self.css[2] > 2.0 && self.css[3] > 2.0
+    }
+
+    /// Off screen, and drawing for an agent.
+    fn behind(&self) -> bool {
+        !self.shown() && self.behind_until.is_some_and(|t| t > Instant::now())
     }
 }
 
@@ -357,7 +419,10 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
             &arg_str(args, 8),
         ),
         "browser_pane_navigate" => navigate(&arg_str(args, 0), &arg_str(args, 1)),
-        "browser_pane_command" => command(&arg_str(args, 0), &arg_str(args, 1)),
+        "browser_pane_command" => match command(id, &arg_str(args, 0), &arg_str(args, 1), args.get(2)) {
+            Some(v) => v,
+            None => return true,
+        },
         "browser_pane_state" => {
             let pid = arg_str(args, 0);
             with(|p| p.get(&pid).map(|x| with_ok(x.state()))).unwrap_or_else(not_open)
@@ -422,7 +487,7 @@ fn open(pid: &str, url: &str, wid: &str) -> Value {
     if pid.is_empty() {
         return json!({"ok": false, "error": "pane_id required"});
     }
-    let target = normalize_url(url);
+    let mut target = normalize_url(url);
     if !target.is_empty() && is_app_ui_url(&target, super::ui_port()) {
         return json!({"ok": false, "error": SELF_EMBED});
     }
@@ -434,6 +499,10 @@ fn open(pid: &str, url: &str, wid: &str) -> Value {
     let stale = with(|p| p.get(pid).map(|x| x.wid != wid || !unsafe { IsWindow(Some(x.host)) }.as_bool()));
     if stale == Some(true) {
         if let Some(pane) = with(|p| p.list.iter().position(|x| x.id == pid).map(|i| p.list.remove(i))) {
+            // The new control opens on the page the old one showed (the tab asks with no url).
+            if target.is_empty() {
+                target = if pane.url.is_empty() { pane.pending_url.clone() } else { pane.url.clone() };
+            }
             destroy(pane);
         }
     }
@@ -467,6 +536,9 @@ fn open(pid: &str, url: &str, wid: &str) -> Value {
                 visible: true,
                 hidden_why: String::new(),
                 take_focus: true,
+                reloaded: None,
+                behind_until: None,
+                last_size: (0, 0),
             })
         });
         start(pid);
@@ -514,7 +586,7 @@ fn set_bounds(pid: &str, css: [f64; 4], viewport: [f64; 2], show: bool, why: &st
     if found.is_none() {
         return not_open();
     }
-    // One pane on screen at a time: the others would sit on top of it.
+    // A pane already in its place would sit on top of it.
     if show {
         hide_others(pid);
     }
@@ -522,11 +594,17 @@ fn set_bounds(pid: &str, css: [f64; 4], viewport: [f64; 2], show: bool, why: &st
     json!({"ok": true})
 }
 
+/// Hide the panes in `keep`'s place (its window, its room). Panes apart from it stay: two
+/// Browser tabs side by side, a page in a pop-out window. Until Dec 10 2026 every other pane
+/// in every window was hidden, and came back only with its page's once-a-minute re-pin.
 fn hide_others(keep: &str) {
     let others: Vec<String> = with(|p| {
+        let Some((wid, css)) = p.get(keep).map(|x| (x.wid.clone(), x.css)) else {
+            return Vec::new();
+        };
         p.list
             .iter_mut()
-            .filter(|x| x.id != keep && x.visible)
+            .filter(|x| x.id != keep && x.visible && x.wid == wid && overlaps(x.css, css))
             .map(|x| {
                 x.visible = false;
                 x.hidden_why = format!("another pane shown ({keep})");
@@ -546,6 +624,7 @@ fn hide_all() -> Value {
             .iter_mut()
             .map(|x| {
                 x.visible = false;
+                x.hidden_why = "hidden".into();
                 x.css = [0.0; 4];
                 x.id.clone()
             })
@@ -555,6 +634,21 @@ fn hide_all() -> Value {
         apply(id);
     }
     json!({"ok": true, "hidden": ids.len()})
+}
+
+/// A launcher window moved on screen (`window::win::set_move_hook`): tell its panes'
+/// WebView2s. Each sits at 0,0 in a child window of its own and never sees the move; untold,
+/// a page's dropdowns, right-click menus and tooltips open where the window used to be.
+pub(super) fn parent_moved(parent: HWND) {
+    let panes: Vec<(HWND, ICoreWebView2Controller)> =
+        with(|p| p.list.iter().filter_map(|x| Some((x.host, x.controller.clone()?))).collect());
+    for (host, ctrl) in panes {
+        unsafe {
+            if GetParent(host).ok() == Some(parent) {
+                let _ = ctrl.NotifyParentWindowPositionChanged();
+            }
+        }
+    }
 }
 
 fn navigate(pid: &str, url: &str) -> Value {
@@ -595,11 +689,20 @@ fn navigate(pid: &str, url: &str) -> Value {
     json!({"ok": true})
 }
 
-fn command(pid: &str, cmd: &str) -> Value {
-    let Some(wv) = with(|p| p.get(pid).filter(|x| x.ready).and_then(|x| x.webview.clone())) else {
-        return not_open();
-    };
+/// `back` / `forward` / `reload` / `stop`; and for Ducky's own backend, through the page,
+/// `devtools` and `behind` (a plugin panel's `browser.command` carries no third argument, so
+/// it reaches neither a DevTools method nor a time). None: answered when the page has.
+fn command(call_id: &str, pid: &str, cmd: &str, arg: Option<&Value>) -> Option<Value> {
     let action = cmd.trim().to_ascii_lowercase();
+    if action == "behind" {
+        return Some(draw_behind(pid, arg.and_then(Value::as_f64).unwrap_or(60.0)));
+    }
+    let Some(wv) = with(|p| p.get(pid).filter(|x| x.ready).and_then(|x| x.webview.clone())) else {
+        return Some(not_open());
+    };
+    if action == "devtools" {
+        return devtools(call_id, &wv, arg);
+    }
     unsafe {
         let mut can = BOOL::default();
         let _ = match action.as_str() {
@@ -607,10 +710,62 @@ fn command(pid: &str, cmd: &str) -> Value {
             "forward" => wv.CanGoForward(&mut can).and_then(|_| if can.as_bool() { wv.GoForward() } else { Ok(()) }),
             "reload" => wv.Reload(),
             "stop" => wv.Stop(),
-            _ => return json!({"ok": false, "error": format!("unknown command: '{cmd}'")}),
+            _ => return Some(json!({"ok": false, "error": format!("unknown command: '{cmd}'")})),
         };
     }
-    json!({"ok": true})
+    Some(json!({"ok": true}))
+}
+
+/// One DevTools method on the pane's page (`{method, params}`), over the control's own
+/// channel, so remote debugging stays off. The caller (`launcher_panes.py`) lets only fixed
+/// methods through, on pages agents may use. None: answered when the page has.
+fn devtools(call_id: &str, wv: &ICoreWebView2, arg: Option<&Value>) -> Option<Value> {
+    let method = arg.and_then(|a| a.get("method")).and_then(Value::as_str).unwrap_or_default();
+    if method.is_empty() {
+        return Some(json!({"ok": false, "error": "devtools needs {method, params}"}));
+    }
+    let params = arg.and_then(|a| a.get("params")).filter(|p| p.is_object()).map_or_else(|| "{}".to_string(), |p| p.to_string());
+    let key = call_id.to_string();
+    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |res: windows::core::Result<()>, reply: String| {
+        let answer = match res {
+            Err(e) => json!({"ok": false, "error": e.message()}),
+            Ok(()) => match serde_json::from_str::<Value>(&reply) {
+                Ok(v) if v.is_object() => json!({"ok": true, "reply": v}),
+                _ => json!({"ok": false, "error": "the page sent back something that isn't JSON"}),
+            },
+        };
+        super::answer(&key, Ok(answer));
+        Ok(())
+    }));
+    match unsafe { wv.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params), &done) } {
+        Ok(()) => None,
+        Err(e) => Some(json!({"ok": false, "error": format!("could not start {method}: {}", e.message())})),
+    }
+}
+
+/// Keep a pane drawing for `seconds` while its tab is off screen, for an agent that reads,
+/// clicks or pictures it: under the app's own page, so nothing moves for the person. A hidden
+/// WebView2 stops drawing (scripts wait on a frame, video pauses, pictures come back blank).
+/// A pane on screen stays as it is; calls extend the time.
+fn draw_behind(pid: &str, seconds: f64) -> Value {
+    let wait = Duration::from_secs_f64(if seconds.is_finite() { seconds.clamp(1.0, 600.0) } else { 60.0 });
+    let found = with(|p| {
+        let x = p.get(pid)?;
+        let asked = Instant::now() + wait;
+        let until = x.behind_until.map_or(asked, |t| t.max(asked));
+        x.behind_until = Some(until);
+        Some((x.host, x.shown(), until))
+    });
+    let Some((host, on_screen, until)) = found else {
+        return not_open();
+    };
+    apply(pid);
+    // Hidden again once the time is up (a later call starts the timer anew).
+    let left = until.saturating_duration_since(Instant::now());
+    unsafe {
+        SetTimer(Some(host), BEHIND_TIMER, left.as_millis() as u32 + 500, None);
+    }
+    json!({"ok": true, "on_screen": on_screen})
 }
 
 fn close(pid: &str) -> Value {
@@ -638,6 +793,18 @@ fn destroy(pane: Pane) {
 // --- Win32: the host window and pinning ---------------------------------------------------
 
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_TIMER {
+        // One shot: a pane whose browser died starts again, or an agent's time is up.
+        let _ = KillTimer(Some(hwnd), wparam.0);
+        if let Some(id) = with(|p| p.list.iter().find(|x| x.host == hwnd).map(|x| x.id.clone())) {
+            if wparam.0 != RESTART_TIMER {
+                apply(&id);
+            } else if with(|p| p.get(&id).is_some_and(|x| x.controller.is_none() && !x.booting)) {
+                start(&id);
+            }
+        }
+        return LRESULT(0);
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
@@ -674,21 +841,21 @@ fn make_host(parent: HWND) -> Option<HWND> {
     }
 }
 
-/// Pin the pane to its CSS rect, or hide it.
+/// Pin the pane to its CSS rect, draw it under the app's page for an agent, or hide it.
 fn apply(id: &str) {
-    let Some((host, ctrl, css, viewport, shown, focus)) = with(|p| {
+    let Some((host, ctrl, css, viewport, shown, behind, last, focus)) = with(|p| {
         let x = p.get(id)?;
-        let shown = x.shown();
+        let (shown, behind) = (x.shown(), x.behind());
         let focus = shown && x.take_focus && x.controller.is_some();
         if focus {
             x.take_focus = false;
         }
-        Some((x.host, x.controller.clone(), x.css, x.viewport, shown, focus))
+        Some((x.host, x.controller.clone(), x.css, x.viewport, shown, behind, x.last_size, focus))
     }) else {
         return;
     };
     unsafe {
-        if !shown {
+        if !shown && !behind {
             let _ = ShowWindow(host, SW_HIDE);
             if let Some(c) = &ctrl {
                 let _ = c.SetIsVisible(false);
@@ -699,14 +866,23 @@ fn apply(id: &str) {
         if let Ok(parent) = GetParent(host) {
             let _ = GetClientRect(parent, &mut rc);
         }
-        let (x, y, w, h) = place(css, viewport, (rc.right - rc.left, rc.bottom - rc.top));
-        let _ = SetWindowPos(host, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let client = (rc.right - rc.left, rc.bottom - rc.top);
+        let (x, y, w, h) = if shown { place(css, viewport, client) } else { behind_rect(last, client) };
+        // On screen: above the app's own WebView2. For an agent: under it, drawing unseen.
+        let z = if shown { HWND_TOP } else { HWND_BOTTOM };
+        let _ = SetWindowPos(host, Some(z), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         if let Some(c) = &ctrl {
             let _ = c.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
             let _ = c.SetIsVisible(true);
+            // It sits at 0,0 in the host and never sees the host move: untold, its page's
+            // dropdowns, right-click menus and tooltips open where the pane used to be.
+            let _ = c.NotifyParentWindowPositionChanged();
             if focus {
                 let _ = c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }
+        }
+        if shown {
+            with(|p| p.get(id).map(|pane| pane.last_size = (w, h)));
         }
     }
 }
@@ -817,7 +993,39 @@ fn fail(id: &str, gen: u64, why: &str) {
         Some(())
     });
     if hit.is_some() {
+        // Nothing to show: its dark host goes, so the page's words for the failure are read.
+        apply(id);
         push_state(id);
+    }
+}
+
+/// The browser process behind the panes died: their WebView2s are closed for good (Reload and
+/// Navigate do nothing, the pane stayed blank until Ducky was started again). This pane
+/// forgets its control and the shared environment, and starts again on the page it showed.
+fn browser_gone(id: &str, gen: u64) {
+    let host = with(|p| {
+        p.live(id, gen)?;
+        p.env = None;
+        p.next_gen += 1;
+        let next = p.next_gen;
+        let x = p.get(id)?;
+        // A late event of the dead control changes nothing.
+        x.gen = next;
+        x.controller = None;
+        x.webview = None;
+        x.ready = false;
+        x.booting = false;
+        x.loading = false;
+        if x.pending_url.is_empty() {
+            x.pending_url = x.url.clone();
+        }
+        Some(x.host)
+    });
+    if let Some(host) = host {
+        push_state(id);
+        unsafe {
+            SetTimer(Some(host), RESTART_TIMER, RESTART_AFTER_MS, None);
+        }
     }
 }
 
@@ -1009,13 +1217,33 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
         w14.add_ServerCertificateErrorDetected(&cert, &mut token)?;
     }
     let key = id.to_string();
-    let died = ProcessFailedEventHandler::create(Box::new(move |_, _| {
-        // A dead pane left on screen would sit black over the app.
-        if with(|s| s.live(&key, gen).map(|x| x.visible = false)).is_some() {
-            apply(&key);
-        }
-        Ok(())
-    }));
+    let died = ProcessFailedEventHandler::create(Box::new(
+        move |sender: Option<ICoreWebView2>, args: Option<ICoreWebView2ProcessFailedEventArgs>| {
+            // Until Dec 10 2026 any failed process (the GPU's too, which starts again by itself)
+            // hid the pane for good and nothing loaded its page again.
+            let Some(a) = args else { return Ok(()) };
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            a.ProcessFailedKind(&mut kind)?;
+            match failed_kind(kind.0) {
+                Failed::Ignore => {}
+                Failed::Reload => {
+                    let due = with(|s| {
+                        let x = s.live(&key, gen)?;
+                        if x.reloaded.is_some_and(|t| t.elapsed() < RELOAD_GAP) {
+                            return None;
+                        }
+                        x.reloaded = Some(Instant::now());
+                        Some(())
+                    });
+                    if let (Some(()), Some(wv)) = (due, sender) {
+                        let _ = wv.Reload();
+                    }
+                }
+                Failed::Rebuild => browser_gone(&key, gen),
+            }
+            Ok(())
+        },
+    ));
     webview.add_ProcessFailed(&died, &mut token)?;
     Ok(Some(webview))
 }
@@ -1361,6 +1589,39 @@ mod tests {
         // A 150% screen: 1000 css px wide page in a 1500 px client.
         assert_eq!(place([10.0, 20.0, 100.0, 50.0], [1000.0, 800.0], (1500, 1200)), (15, 30, 150, 75));
         assert_eq!(place([10.0, 20.0, 0.0, 0.0], [0.0, 0.0], (1500, 1200)), (10, 20, 1, 1));
+    }
+
+    #[test]
+    fn only_panes_in_each_others_place_hide_one_another() {
+        let a = [0.0, 100.0, 600.0, 500.0];
+        assert!(overlaps(a, a));
+        assert!(overlaps(a, [300.0, 200.0, 600.0, 500.0]));
+        // Side by side with the split line between them, or one under the other.
+        assert!(!overlaps(a, [604.0, 100.0, 600.0, 500.0]));
+        assert!(!overlaps(a, [0.0, 600.0, 600.0, 300.0]));
+        // A pane never placed, or squeezed to nothing, takes no room.
+        assert!(!overlaps(a, [0.0; 4]));
+        assert!(!overlaps(a, [100.0, 200.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn only_a_dead_page_or_a_dead_browser_is_acted_on() {
+        assert_eq!(failed_kind(COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED.0), Failed::Rebuild);
+        assert_eq!(failed_kind(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED.0), Failed::Reload);
+        for alive in [
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
+        ] {
+            assert_eq!(failed_kind(alive.0), Failed::Ignore);
+        }
+    }
+
+    #[test]
+    fn an_agents_pane_draws_at_its_last_size_under_the_page() {
+        assert_eq!(behind_rect((900, 700), (1500, 1200)), (0, 0, 900, 700));
+        assert_eq!(behind_rect((0, 0), (1500, 1200)), (0, 0, 1500, 1200));
+        assert_eq!(behind_rect((0, 0), (0, 0)), (0, 0, 320, 240));
     }
 
     #[test]
