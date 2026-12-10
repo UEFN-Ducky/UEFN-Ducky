@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "Ducky-Launcher"
 path = "src/main.rs"
 
+[features]
+# `--backend` records who allocated its memory into DUCKY_HEAP_PROFILE (dhat's viewer reads it).
+heap-profile = ["backend/heap-profile"]
+
 [dependencies]
 # The backend runs in this binary too (`--backend`): one image name, one Task Manager row.
 backend = { path = "../crates/backend" }

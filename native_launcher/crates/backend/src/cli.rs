@@ -30,6 +30,12 @@ use std::process::ExitCode;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+/// `heap-profile` builds: every allocation goes through dhat, so `serve` can report who made it.
+/// Here rather than in a `main.rs`: both binaries (`Ducky-Backend`, the launcher's `--backend`) get it.
+#[cfg(feature = "heap-profile")]
+#[global_allocator]
+static HEAP: dhat::Alloc = dhat::Alloc;
+
 /// The first word of each command this answers, `--backend`'s own arguments aside.
 pub const COMMANDS: [&str; 7] = ["mcp", "bridge", "migrate", "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel"];
 
@@ -137,6 +143,9 @@ async fn mcp_stdio() -> ExitCode {
 #[tokio::main]
 async fn serve(port: u16) -> ExitCode {
     crate::log_panics();
+    // Written when this returns (a `bye` or stdin closing), not when the process is killed.
+    #[cfg(feature = "heap-profile")]
+    let _heap = std::env::var_os("DUCKY_HEAP_PROFILE").map(|file| dhat::Profiler::builder().file_name(file).build());
     let listener = match TcpListener::bind(("127.0.0.1", port)).await {
         Ok(l) => l,
         Err(e) => {
