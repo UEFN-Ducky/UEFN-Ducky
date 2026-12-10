@@ -49,11 +49,25 @@ pub fn user_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
 }
 
+/// The schema of the ducky.db at `path`, read without changing it; None when there is no
+/// file or it can't be read. The launcher's update rollback compares it before and after a
+/// start. Through SQLite, not the file header: the store's writers never auto-checkpoint, so
+/// the header can lag a committed `user_version`.
+pub fn schema_of(path: &Path) -> Option<i64> {
+    if !path.is_file() {
+        return None;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    user_version(&Connection::open_with_flags(path, flags).ok()?).ok()
+}
+
 /// Apply the steps of `steps` the file does not have yet; the version it ends at.
 pub fn migrate(conn: &Connection, steps: &[(i64, &str)]) -> Result<i64> {
     let from = user_version(conn)?;
     let head = steps.last().map_or(0, |step| step.0);
     if from > head {
+        // The account plugin's sign-in card knows this sentence (`NEWER_DB` in its ui/account.js) and
+        // offers the download instead: keep "ducky.db is at schema N but this app knows up to M".
         return Err(Error(format!(
             "ducky.db is at schema {from} but this app knows up to {head}; it was written by a newer UEFN-Ducky. \
              Update the app instead of downgrading."
@@ -511,6 +525,19 @@ mod tests {
         assert_eq!(user_version(&copy), Ok(3));
         assert!(upgrade(&dir.db(), head() + 1).unwrap_err().0.contains("knows schema up to"));
         assert!(upgrade(&dir.db(), 3).unwrap_err().0.contains("newer UEFN-Ducky"));
+    }
+
+    #[test]
+    fn schema_of_reads_the_committed_version_and_makes_no_file() {
+        let dir = Dir::new("schema-of");
+        assert_eq!(schema_of(&dir.db()), None);
+        assert!(!dir.db().exists());
+        upgrade(&dir.db(), 3).unwrap();
+        assert_eq!(schema_of(&dir.db()), Some(3));
+        // Committed to the WAL, not checkpointed into the file yet: still the new version.
+        let writer = conn::open_writer(&dir.db(), conn::BUSY_TIMEOUT).unwrap();
+        writer.pragma_update(None, "user_version", 4).unwrap();
+        assert_eq!(schema_of(&dir.db()), Some(4));
     }
 
     #[test]

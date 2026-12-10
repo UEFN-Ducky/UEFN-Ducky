@@ -257,11 +257,47 @@ def last_release_run() -> tuple[str, str, str]:
     return run, sha, version
 
 
+# A ducky.db step is one-way: a PC that ran it holds a file older versions refuse ("ducky.db is
+# at schema N but this app knows up to N-1"), so no rollback or downgrade opens it again.
+MIGRATIONS_DIR = "ducky_app/backend/store/migrations/"
+# Every release bumps the version here (publish_app's notes count the commits since).
+VERSION_FILE = "ducky_app/frontend/__init__.py"
+
+
+def new_migrations(main_sha: str) -> list[str]:
+    """The ducky.db steps main adds since the last release, by GitHub's compare."""
+    bumps = json.loads(gh("api", f"repos/{{owner}}/{{repo}}/commits?sha={main_sha}&path={VERSION_FILE}&per_page=1"))
+    if not bumps:
+        return []
+    # ponytail: compare lists at most 300 files; a release that big could hide a step.
+    added = gh("api", f"repos/{{owner}}/{{repo}}/compare/{bumps[0]['sha']}...{main_sha}",
+               "--jq", '.files[] | select(.status == "added") | .filename')
+    return [name for name in added.splitlines() if name.startswith(MIGRATIONS_DIR)]
+
+
+def migration_warning(version: str, main_sha: str) -> str:
+    """What release-start says when this release upgrades ducky.db; '' when it doesn't. A check
+    GitHub can't answer says so and never stops the release."""
+    try:
+        steps = new_migrations(main_sha)
+    except (subprocess.CalledProcessError, ValueError, LookupError) as exc:
+        return f"release {version}: could not check main for ducky.db upgrades ({exc})"
+    if not steps:
+        return ""
+    names = ", ".join(Path(step).name for step in steps)
+    return (f"WARNING: release {version} upgrades ducky.db ({names}). One-way: a PC that runs it holds a file "
+            "older versions refuse, so an update rollback or a downgrade can't open those projects. "
+            "Check the first start on a big ducky.db before it goes to everyone.")
+
+
 def release_start(version: str) -> None:
     """One release run per commit of main: a run still going or passed is kept, one that failed
     on this same commit runs only its failed jobs again, and a new commit (the fix) gets a
     new run after the old one is cancelled (both share one concurrency group)."""
     main_sha = gh("api", "repos/{owner}/{repo}/commits/main", "--jq", ".sha").strip()
+    warning = migration_warning(version, main_sha)
+    if warning:
+        print(warning)
     run, sha, was = last_release_run()
     if run and was == version:
         view = json.loads(gh("run", "view", run, "--json", "status,jobs"))

@@ -6,6 +6,10 @@
 //! switches to or points current.json at it again), points `current.json` back at the version
 //! it came from and returns the start of that version's launcher with `--after-update <pid>`;
 //! this launcher then exits.
+//!
+//! Never once ducky.db moved on during the start ([`db_moved`]): an upgraded file is one-way,
+//! and the version it came from refuses it ("ducky.db is at schema N but this app knows up to
+//! N-1": no projects, and this version marked bad, so no update ever came back).
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +22,7 @@ pub const SWITCHED_FROM_ENV: &str = "UEFN_DUCKY_SWITCHED_FROM";
 /// `update_switch::AFTER_UPDATE_ARG`: the started version waits for this pid to exit.
 pub const AFTER_UPDATE_ARG: &str = "--after-update";
 const BOOT_FILE: &str = "boot.json";
+const DB_FILE: &str = "ducky.db";
 /// `native_switch`'s backend EXE: it names the failed version's UEFN-Ducky.exe.
 const BACKEND_EXE_ENV: &str = "UEFN_DUCKY_BACKEND_EXE";
 
@@ -49,6 +54,22 @@ fn is_bad(boot: &Map<String, Value>, version: &str) -> bool {
     boot.get(version).and_then(|row| row.get("bad")).and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// ducky.db's schema now; None when there is no readable file.
+pub fn db_schema(app_data: &Path) -> Option<i64> {
+    backend::store::migrate::schema_of(&app_data.join(DB_FILE))
+}
+
+/// Whether ducky.db moved on since `before` (read before this start's backend ran): a newer
+/// schema, a file it created, or one it can no longer read. Any of those, and the version
+/// this one came from may refuse it.
+pub fn db_moved(before: Option<i64>, now: Option<i64>) -> bool {
+    match (before, now) {
+        (Some(before), Some(now)) => now > before,
+        (None, None) => false,
+        _ => true,
+    }
+}
+
 /// The ready folder holding `version` with its launcher: app.previous first (the rollback
 /// slot), then an older `app-<v>`, then the other slots.
 fn version_dir(versions: &Path, version: &str) -> Option<PathBuf> {
@@ -58,9 +79,10 @@ fn version_dir(versions: &Path, version: &str) -> Option<PathBuf> {
 }
 
 /// The rollback for this start, or None when it was no update (`from` empty or the same
-/// version), `from` is bad itself, or its folder is gone. Marks `failed` bad and repoints
-/// current.json only when a rollback target exists.
-pub fn plan(app_data: &Path, from: &str, failed: &str, pid: u32, args: &[std::ffi::OsString]) -> Option<Spawn> {
+/// version), `from` is bad itself, its folder is gone, or ducky.db moved on since
+/// `schema_before` ([`db_moved`]). Marks `failed` bad and repoints current.json only when
+/// a rollback target exists.
+pub fn plan(app_data: &Path, from: &str, failed: &str, pid: u32, args: &[std::ffi::OsString], schema_before: Option<i64>) -> Option<Spawn> {
     let from = from.trim();
     if from.is_empty() || from == failed {
         return None;
@@ -71,6 +93,9 @@ pub fn plan(app_data: &Path, from: &str, failed: &str, pid: u32, args: &[std::ff
         return None;
     }
     let dir = version_dir(&versions, from)?;
+    if db_moved(schema_before, db_schema(app_data)) {
+        return None;
+    }
     let mut row = boot.get(failed).and_then(Value::as_object).cloned().unwrap_or_default();
     row.insert("bad".into(), json!(true));
     row.insert("reason".into(), json!("backend missed its hello"));
@@ -126,7 +151,7 @@ mod tests {
         let v = d.join(VERSIONS_DIR);
         std::fs::write(v.join(CURRENT_FILE), r#"{"version":"1.3.0","dir":"versions/app","installed":"1.2.0"}"#).unwrap();
         let args: Vec<OsString> = vec!["--after-update".into(), "77".into(), "--background".into()];
-        let spawn = plan(&d, "1.2.9", "1.3.0", 42, &args).expect("rollback");
+        let spawn = plan(&d, "1.2.9", "1.3.0", 42, &args, None).expect("rollback");
         assert_eq!(spawn.exe, previous.join(LAUNCHER_EXE));
         assert_eq!(spawn.args, ["--after-update", "42", "--background"].map(OsString::from).to_vec());
         assert!(spawn.env.contains(&(SWITCHED_FROM_ENV.into(), String::new())));
@@ -137,7 +162,7 @@ mod tests {
         assert_eq!((current["version"].as_str(), current["dir"].as_str()), (Some("1.2.9"), Some("versions/app.previous")));
         assert_eq!(current["installed"], "1.2.0");
         // The rolled-back start carries no SWITCHED_FROM: it never rolls back again.
-        assert!(plan(&d, "", "1.2.9", 1, &[]).is_none());
+        assert!(plan(&d, "", "1.2.9", 1, &[], None).is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -146,16 +171,44 @@ mod tests {
         let d = scratch("none");
         let v = d.join(VERSIONS_DIR);
         // Not an update start.
-        assert!(plan(&d, "1.3.0", "1.3.0", 1, &[]).is_none());
+        assert!(plan(&d, "1.3.0", "1.3.0", 1, &[], None).is_none());
         // The version it came from is gone: nothing is marked.
-        assert!(plan(&d, "1.2.9", "1.3.0", 1, &[]).is_none());
+        assert!(plan(&d, "1.2.9", "1.3.0", 1, &[], None).is_none());
         assert!(!v.join(BOOT_FILE).exists());
         // An older `app-<v>` folder counts too.
         let dashed = ready(&d, "app-1.2.9", "");
-        assert_eq!(plan(&d, "1.2.9", "1.3.0", 1, &[]).map(|s| s.exe), Some(dashed.join(LAUNCHER_EXE)));
+        assert_eq!(plan(&d, "1.2.9", "1.3.0", 1, &[], None).map(|s| s.exe), Some(dashed.join(LAUNCHER_EXE)));
         // A bad target is never started.
         std::fs::write(v.join(BOOT_FILE), r#"{"1.2.9":{"bad":true}}"#).unwrap();
-        assert!(plan(&d, "1.2.9", "1.3.0", 1, &[]).is_none());
+        assert!(plan(&d, "1.2.9", "1.3.0", 1, &[], None).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn db_moved_on_newer_created_or_unreadable() {
+        assert!(!db_moved(None, None) && !db_moved(Some(28), Some(28)) && !db_moved(Some(28), Some(27)));
+        assert!(db_moved(Some(28), Some(29)) && db_moved(None, Some(29)) && db_moved(Some(28), None));
+    }
+
+    #[test]
+    fn no_rollback_once_the_start_upgraded_ducky_db() {
+        let d = scratch("schema");
+        ready(&d, "app.previous", "1.2.9");
+        let v = d.join(VERSIONS_DIR);
+        let current = r#"{"version":"1.3.0","dir":"versions/app"}"#;
+        std::fs::write(v.join(CURRENT_FILE), current).unwrap();
+        let db = d.join(DB_FILE);
+        backend::store::migrate::upgrade(&db, 2).unwrap();
+        assert_eq!(db_schema(&d), Some(2));
+        // The update's backend upgraded the file before it failed: 1.2.9 may refuse it.
+        backend::store::migrate::upgrade(&db, 3).unwrap();
+        assert!(plan(&d, "1.2.9", "1.3.0", 1, &[], Some(2)).is_none());
+        // Nor a file this start created.
+        assert!(plan(&d, "1.2.9", "1.3.0", 1, &[], None).is_none());
+        assert!(!v.join(BOOT_FILE).exists(), "nothing marked bad");
+        assert_eq!(std::fs::read_to_string(v.join(CURRENT_FILE)).unwrap(), current);
+        // The schema it started with: the rollback goes ahead.
+        assert!(plan(&d, "1.2.9", "1.3.0", 1, &[], Some(3)).is_some());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

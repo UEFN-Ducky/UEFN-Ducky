@@ -92,6 +92,9 @@ struct Ui {
     extras: wins::Registry,
     /// The main window's hidden state as last told to the backend (None: not told yet).
     hidden_told: Option<bool>,
+    /// On an update start, ducky.db's schema before this version's backend ran: the rollback
+    /// refuses once it moved on (`rollback::db_moved`).
+    schema_before: Option<i64>,
 }
 
 thread_local! {
@@ -127,8 +130,16 @@ fn release_gates(srv: &server::Server, origin: &str) -> bool {
     srv.release_origin(origin)
 }
 
+/// `1`: the error dialog goes to stderr, so an unattended run (a test, a CI check) never waits
+/// on a click.
+const NO_DIALOGS_ENV: &str = "UEFN_DUCKY_NO_DIALOGS";
+
 /// The launcher's error dialog: the start failed and nothing else will show a window.
 fn error_box(text: &str) {
+    if crate::env_is(NO_DIALOGS_ENV, "1") {
+        eprintln!("{text}");
+        return;
+    }
     unsafe {
         let _ = MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(TITLE), MB_OK | MB_ICONERROR);
     }
@@ -174,6 +185,7 @@ impl UiHost {
                 end: None,
                 extras: Default::default(),
                 hidden_told: None,
+                schema_before: None,
             })
         });
         UiHost { args, lock: None }
@@ -282,6 +294,10 @@ impl Host for UiHost {
             u.app_data.clone()
         })
         .unwrap_or_default();
+        if std::env::var_os(crate::rollback::SWITCHED_FROM_ENV).is_some_and(|v| !v.is_empty()) {
+            let schema = crate::rollback::db_schema(&app_data);
+            with(|u| u.schema_before = schema);
+        }
         let (ui_tx, from_sup) = mpsc::channel();
         let wake = msg_hwnd.0 as isize;
         // The backend is this very binary run as `--backend`: the window and its backend
@@ -462,7 +478,8 @@ fn roll_back_update() -> bool {
     let from = std::env::var(crate::rollback::SWITCHED_FROM_ENV).unwrap_or_default();
     let app_data = with(|u| u.app_data.clone()).unwrap_or_default();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let Some(spawn) = crate::rollback::plan(&app_data, &from, crate::APP_VERSION, std::process::id(), &args) else {
+    let schema_before = with(|u| u.schema_before).flatten();
+    let Some(spawn) = crate::rollback::plan(&app_data, &from, crate::APP_VERSION, std::process::id(), &args, schema_before) else {
         return false;
     };
     let started = spawn.start().is_ok();

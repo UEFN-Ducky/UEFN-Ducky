@@ -117,3 +117,28 @@ def test_a_cancelled_build_is_dispatched_again_on_the_same_commit() -> None:
     assert runs == ["4"]
     gb.forget_runs(state, runs)
     assert gb.to_dispatch(state, "a") == ["linux", "windows"]  # macOS passed and is kept
+
+
+def test_release_start_names_a_ducky_db_upgrade(monkeypatch) -> None:
+    """A new ducky.db step is one-way for every PC that runs it: release-start says so (Dec 2026:
+    1.2.544's schema 29 left PCs rolled back to 1.2.542 unable to open their projects)."""
+    calls: list[tuple[str, ...]] = []
+
+    def github(*args: str) -> str:
+        calls.append(args)
+        if "/commits?" in args[1]:
+            return '[{"sha": "bump1"}]'
+        return "ducky_app/backend/store/migrations/0030_x.sql\nducky_app/frontend/app.py\n"
+
+    monkeypatch.setattr(gb, "gh", github)
+    line = gb.migration_warning("1.2.546", "main9")
+    assert line.startswith("WARNING: release 1.2.546 upgrades ducky.db (0030_x.sql)."), line
+    assert "path=ducky_app/frontend/__init__.py" in calls[0][1] and calls[1][1].endswith("/compare/bump1...main9")
+    monkeypatch.setattr(gb, "gh", lambda *a: '[{"sha": "b"}]' if "/commits?" in a[1] else "ducky_app/frontend/app.py\n")
+    assert gb.migration_warning("1.2.546", "main9") == ""
+
+    def down(*args: str) -> str:
+        raise gb.subprocess.CalledProcessError(1, ["gh", *args])
+
+    monkeypatch.setattr(gb, "gh", down)
+    assert gb.migration_warning("1.2.546", "main9").startswith("release 1.2.546: could not check main")

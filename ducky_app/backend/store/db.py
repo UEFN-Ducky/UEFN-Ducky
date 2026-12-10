@@ -961,6 +961,8 @@ def migrate(conn: sqlite3.Connection) -> int:
     current = user_version(conn)
     head = head_version()
     if current > head:
+        # The account plugin's sign-in card knows this sentence (NEWER_DB in its ui/account.js) and
+        # offers the download instead: keep "ducky.db is at schema N but this app knows up to M".
         raise NewerSchemaError(
             f"ducky.db is at schema {current} but this app knows up to {head}; "
             "it was written by a newer UEFN-Ducky. Update the app instead of downgrading."
