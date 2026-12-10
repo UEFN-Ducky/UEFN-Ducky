@@ -34,6 +34,11 @@ on:
         required: false
         default: ""
         type: string
+      notes_items:
+        description: 'What''s new items, JSON [{"kind": "new|improved|fix", "text": "..."}]; blank = from the commits'
+        required: false
+        default: ""
+        type: string
       set_version:
         description: "Optional exact semver (else patch bump)"
         required: false
@@ -943,10 +948,16 @@ jobs:
         shell: bash
         env:
           NOTES: ${{ inputs.notes }}
+          NOTES_ITEMS: ${{ inputs.notes_items }}
           CHANNEL: ${{ inputs.channel || 'stable' }}
         run: |
           extra=(--channel "${CHANNEL}" --no-commit)
           if [ -n "${NOTES}" ]; then extra+=(--notes "${NOTES}"); fi
+          # The notes written for this version on the PC that started the release (github_builds.notes_inputs).
+          if [ -n "${NOTES_ITEMS}" ]; then
+            printf '%s' "${NOTES_ITEMS}" > "${RUNNER_TEMP}/notes_items.json"
+            extra+=(--notes-file "${RUNNER_TEMP}/notes_items.json")
+          fi
           python -u release/publish_app.py --phase upload --notes-from-git "${extra[@]}"
 
   # The Homebrew tap (UEFN-Ducky/homebrew-tap) after a stable release, as linux-bumps does the AUR:

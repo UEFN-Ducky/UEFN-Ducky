@@ -290,6 +290,20 @@ def migration_warning(version: str, main_sha: str) -> str:
             "Check the first start on a big ducky.db before it goes to everyone.")
 
 
+def notes_inputs(version: str) -> list[str]:
+    """The notes written on this PC for exactly ``version`` (publish_app.WRITTEN_NOTES) as the
+    release run's inputs, else none (its upload drafts them from the commits). The upload
+    runs on GitHub, which never sees that file."""
+    from publish_app import written_notes
+
+    written = written_notes(version)
+    if not written:
+        return []
+    notes, items = written
+    print(f"release {version}: notes written for it: {notes}")
+    return ["-f", f"notes={notes}", "-f", f"notes_items={json.dumps(items)}"]
+
+
 def release_start(version: str) -> None:
     """One release run per commit of main: a run still going or passed is kept, one that failed
     on this same commit runs only its failed jobs again, and a new commit (the fix) gets a
@@ -317,7 +331,7 @@ def release_start(version: str) -> None:
             return
     before = run_ids()
     gh("workflow", "run", "store-publish.yml", "--ref", "main", "-f", "mode=release",
-       "-f", f"set_version={version}", "-f", "channel=stable")
+       "-f", f"set_version={version}", "-f", "channel=stable", *notes_inputs(version))
     for _ in range(24):
         time.sleep(5)
         new = run_ids() - before

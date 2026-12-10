@@ -142,3 +142,19 @@ def test_release_start_names_a_ducky_db_upgrade(monkeypatch) -> None:
 
     monkeypatch.setattr(gb, "gh", down)
     assert gb.migration_warning("1.2.546", "main9").startswith("release 1.2.546: could not check main")
+
+
+def test_release_start_sends_the_notes_written_for_its_version(monkeypatch, tmp_path) -> None:
+    """The upload runs on GitHub, which never sees the notes written on this PC: release-start
+    sends them as the run's inputs, and none for another version (Dec 10 2026: 1.2.546's
+    drafts from the newest commits left out the memory work)."""
+    import json
+
+    import publish_app
+
+    items = [{"kind": "improved", "text": "Uses much less memory"}]
+    path = tmp_path / "release_notes.json"
+    path.write_text(json.dumps({"version": "1.2.546", "notes": "Less memory.", "items": items}), encoding="utf-8")
+    monkeypatch.setattr(publish_app, "WRITTEN_NOTES", path)
+    assert gb.notes_inputs("1.2.546") == ["-f", "notes=Less memory.", "-f", f"notes_items={json.dumps(items)}"]
+    assert gb.notes_inputs("1.2.547") == []
