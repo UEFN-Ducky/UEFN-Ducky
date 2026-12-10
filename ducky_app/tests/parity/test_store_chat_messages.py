@@ -265,10 +265,23 @@ def test_a_run_writes_its_reply_as_one_row(rust_store, account) -> None:
     assert upsert("run2", {"role": "assistant", "content": "second", "run_id": "run2"}, 34.0) == {"seq": 2, "count": 3}
     assert upsert("", {"role": "assistant", "content": "no run"}, 35.0) == {"seq": 3, "count": 4}
     assert _sql("SELECT tool_call_count, file_count, updated FROM conversations WHERE id='r'") == [(3, 2, 35.0)]
-    # After a new user row the old run's reply is not replaced.
+    # A user row that lands before a run's last save (the person's next message, sent while
+    # the run was stopping) does not make that save a second copy: its own row is replaced.
     more = chats.messages_get("r") + [{"role": "user", "text": "next question"}]
     _both(rust_store, more, dirty_from=4, expect_rev=chats.conv_msg_rev("r"))
-    assert upsert("run1", {"role": "assistant", "content": "a new turn", "run_id": "run1"}, 36.0) == {"seq": 5, "count": 6}
+    assert upsert("run1", {"role": "assistant", "content": "the run's last save", "run_id": "run1"}, 36.0) == {"seq": 1, "count": 5}
+    assert chats.messages_get("r")[1]["content"] == "the run's last save"
+    assert _sql("SELECT count(*) FROM messages WHERE conv_id='r' AND run_id='run1'") == [(1,)]
+    # A run with no row yet still goes after it.
+    assert upsert("run3", {"role": "assistant", "content": "third", "run_id": "run3"}, 37.0) == {"seq": 5, "count": 6}
+    # Every heal of a chat shares one id: only the heal after the last user row is its row.
+    heal = {"role": "assistant", "content": "", "incomplete": True, "error": "closed", "run_id": "heal-chat"}
+    assert upsert("heal-chat", heal, 38.0) == {"seq": 6, "count": 7}
+    assert upsert("heal-chat", {**heal, "error": "closed again"}, 39.0) == {"seq": 6, "count": 7}
+    more = chats.messages_get("r") + [{"role": "user", "text": "third question"}]
+    _both(rust_store, more, dirty_from=7, expect_rev=chats.conv_msg_rev("r"))
+    assert upsert("heal-chat", heal, 40.0) == {"seq": 8, "count": 9}
+    assert _sql("SELECT seq FROM messages WHERE conv_id='p' AND run_id='heal-chat' ORDER BY seq") == [(6,), (8,)]
     assert rust_store.store("chats", "upsert_run_message", conv_id="missing", run_id="x", message=_REPLY, updated=1.0) == {"skipped": 1}
 
 

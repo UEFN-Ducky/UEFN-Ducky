@@ -76,10 +76,11 @@ def test_a_row_added_elsewhere_is_kept_and_seen(tmp_path) -> None:
     save_conversation(other, root)
     upsert_in_flight_assistant(conv, _turn(1), run_id="live", project_root=root)
     stored = load_conversation(conv.id, root)
-    # The steer is the last user row now, so the run's next checkpoint starts a new row after it.
-    assert [m["content"] for m in stored.messages[-3:]] == ["step 0", "steer", "step 1"]
+    # Their row stays, and the run's next checkpoint still replaces the run's own row: a
+    # user row after it never makes a save a second copy of the run.
+    assert [m["content"] for m in stored.messages[-3:]] == ["go", "step 1", "steer"]
     # The writer saw the store move; the copy takes their tail on its next checkpoint.
     upsert_in_flight_assistant(conv, _turn(2), run_id="live", project_root=root)
     stored = load_conversation(conv.id, root)
-    assert [m["content"] for m in stored.messages[-3:]] == ["step 0", "steer", "step 2"]
+    assert [m["content"] for m in stored.messages[-3:]] == ["go", "step 2", "steer"]
     assert conv.messages == stored.messages

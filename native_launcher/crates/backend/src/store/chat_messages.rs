@@ -36,6 +36,9 @@ use super::{now, seal, Error, Result};
 
 const STATE_EXCLUDED: [&str; 3] = ["id", "messages", "skill_snapshot"];
 const PREVIEW_WORDS: usize = 12;
+/// What a heal's run id starts with (`heal-<chat>`, `panel_chats::saves`): one id for
+/// every heal of a chat, where any other run id belongs to one turn.
+pub const HEAL_RUN: &str = "heal-";
 
 /// One `conv_save`: the chat document and, with `messages`, the transcript to sync.
 pub struct Save {
@@ -229,10 +232,13 @@ impl Chats {
             .await
     }
 
-    /// Write a turn's in-flight assistant as ONE row: the run's last assistant after the
-    /// last user row is replaced, else the message is appended. Returns `{"seq", "count"}`
-    /// (`skipped` when the chat is gone or not this account's). `stats` sets
-    /// `tool_call_count` / `file_count` when given.
+    /// Write a turn's in-flight assistant as ONE row: the run's newest assistant row is
+    /// replaced wherever it sits, else the message is appended. A user row that lands
+    /// before the run's last save (the person's next message, sent while the run was
+    /// stopping) never makes that save a second copy of the run. A heal ([`HEAL_RUN`])
+    /// is looked for after the last user row only. Returns `{"seq", "count"}` (`skipped`
+    /// when the chat is gone or not this account's). `stats` sets `tool_call_count` /
+    /// `file_count` when given.
     pub async fn upsert_run_message(
         &self,
         who: Who,
@@ -262,15 +268,19 @@ impl Chats {
                 if !owned(conn, &conv_id, &who.id)? || was_deleted(conn, &conv_id)? {
                     return Ok(json!({"skipped": 1}));
                 }
-                let last_user: i64 =
-                    conn.query_row("SELECT coalesce(max(seq), -1) FROM messages WHERE conv_id=?1 AND role='user'", [&conv_id], |r| r.get(0))?;
                 let hit: Option<(i64, (String, i64))> = if run_id.is_empty() {
                     None
                 } else {
+                    // Every heal of a chat shares one id, so only the last user row's heal is its row.
+                    let after: i64 = if run_id.starts_with(HEAL_RUN) {
+                        conn.query_row("SELECT coalesce(max(seq), -1) FROM messages WHERE conv_id=?1 AND role='user'", [&conv_id], |r| r.get(0))?
+                    } else {
+                        -1
+                    };
                     conn.query_row(
                         "SELECT seq, hash, id FROM messages WHERE conv_id=?1 AND seq>?2 AND role='assistant' AND run_id=?3 \
                          ORDER BY seq DESC LIMIT 1",
-                        params![conv_id, last_user, run_id],
+                        params![conv_id, after, run_id],
                         |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))),
                     )
                     .optional()?

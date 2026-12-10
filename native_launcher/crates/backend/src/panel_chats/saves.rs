@@ -1,7 +1,7 @@
 //! The heals in `chats/saves.py`: a turn that died without its assistant row gets an
 //! interrupted one, so the chat shows what happened instead of a prompt with no answer.
-//! The row goes in through the store's `upsert_run_message` (the run's row after the last
-//! prompt is replaced, else appended), as `upsert_in_flight_assistant` does.
+//! The row goes in through the store's `upsert_run_message` (the run's own row is replaced,
+//! else appended; a usage heal's only after the last prompt), as `upsert_in_flight_assistant` does.
 
 use serde_json::{json, Map, Value};
 
@@ -54,13 +54,21 @@ pub fn killed_row(doc: &Value, run_id: &str, now: f64) -> Option<Value> {
                 "run_id": run_id, "incomplete": true, "error": KILLED_TURN_ERROR}))
 }
 
+/// The run id [`killed_row`]'s row is stored under: the run's, when the row is its own
+/// unfinished reply; none for the stub after a lone prompt, so the stub is a new row and
+/// a reply this run left above a later prompt stays.
+fn row_key(doc: &Value, run_id: &str) -> String {
+    let own = last_turn_row(doc).is_some_and(|m| m.get("role") == Some(&json!("assistant")));
+    if own { run_id.to_string() } else { String::new() }
+}
+
 /// `heal_usage_orphaned_turn` on a chat read with its messages.
 pub async fn heal_usage_orphaned_turn(chats: &Chats, who: &Who, doc: &Value, sent_before: Option<f64>) -> Result<bool> {
     if !usage_orphaned(doc, sent_before) {
         return Ok(false);
     }
     let (conv, now) = (pystr(&doc["id"]), crate::store::now());
-    let rid = format!("heal-{conv}");
+    let rid = format!("{}{conv}", crate::store::chat_messages::HEAL_RUN);
     let row = json!({"role": "assistant", "content": "", "text": "", "ts": now, "incomplete": true, "error": KILLED_TURN_ERROR, "run_id": rid});
     chats.upsert_run_message(who.clone(), conv, rid, row, now, None).await?;
     Ok(true)
@@ -91,7 +99,7 @@ pub async fn heal_killed_coding_turn(chats: &Chats, who: &Who, conv_id: &str, ru
     let Some(doc) = chats.conv_get(who.clone(), cid.to_string(), None, true).await? else { return Ok(false) };
     let now = crate::store::now();
     let Some(row) = killed_row(&doc, rid, now) else { return Ok(false) };
-    chats.upsert_run_message(who.clone(), cid.to_string(), rid.to_string(), row, now, None).await?;
+    chats.upsert_run_message(who.clone(), cid.to_string(), row_key(&doc, rid), row, now, None).await?;
     Ok(true)
 }
 
@@ -111,5 +119,15 @@ mod tests {
         let unfinished = json!({"messages": [{"role": "assistant", "run_id": "r1", "incomplete": true}]});
         assert_eq!(killed_row(&unfinished, "r1", 0.0).unwrap()["error"], KILLED_TURN_ERROR);
         assert!(killed_row(&unfinished, "r2", 0.0).is_none());
+    }
+
+    #[test]
+    fn a_stub_after_a_lone_prompt_is_a_new_row() {
+        let unfinished = json!({"messages": [{"role": "user"}, {"role": "assistant", "run_id": "r1", "incomplete": true}]});
+        assert_eq!(row_key(&unfinished, "r1"), "r1");
+        // The run's reply above a later prompt is not the stub's row: the stub has no id to find it by.
+        let moved_on = json!({"messages": [{"role": "assistant", "run_id": "r1", "incomplete": true}, {"role": "user"}]});
+        assert_eq!(killed_row(&moved_on, "r1", 0.0).unwrap()["content"], "");
+        assert_eq!(row_key(&moved_on, "r1"), "");
     }
 }
