@@ -145,7 +145,7 @@ async fn serve(port: u16) -> ExitCode {
     crate::log_panics();
     // Written when this returns (a `bye` or stdin closing), not when the process is killed.
     #[cfg(feature = "heap-profile")]
-    let _heap = std::env::var_os("DUCKY_HEAP_PROFILE").map(|file| dhat::Profiler::builder().file_name(file).build());
+    let _heap = std::env::var_os("DUCKY_HEAP_PROFILE").map(|file| dhat::Profiler::builder().file_name(file).trim_backtraces(None).build());
     let listener = match TcpListener::bind(("127.0.0.1", port)).await {
         Ok(l) => l,
         Err(e) => {
