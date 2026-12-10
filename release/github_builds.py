@@ -4,6 +4,11 @@
     py -3 release/github_builds.py wait <version>    # wait; download them all, or name what failed
     py -3 release/github_builds.py cancel <version>  # the local tests failed: stop what still builds
 
+The whole release on GitHub (tests, every build, signing and the Store upload in one run):
+
+    py -3 release/github_builds.py release-start <version>  # dispatch it for main's commit
+    py -3 release/github_builds.py release-wait <version>   # wait until it published, or name what failed
+
 A platform that passed stays passed for the whole release: it is never built again. A failed
 one is built again only once a fix is on main (its run's commit is not main any more), and
 then on its own. Nothing is retried blindly: the release's fix step mends the failure first.
@@ -133,16 +138,16 @@ def start(version: str) -> None:
 def failure_lines(run: str, platform: str) -> str:
     """The failing job's errors: test names, panics, assertion text and the step's last lines."""
     jobs = json.loads(gh("run", "view", run, "--json", "jobs"))["jobs"]
-    out = []
-    for job in jobs:
-        if platform_of(job["name"]) != platform or job.get("conclusion") in ("success", "skipped", None, ""):
-            continue
-        log = subprocess.run(["gh", "run", "view", "--job", str(job["databaseId"]), "--log-failed"], cwd=ROOT,
-                             capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
-        lines = [line.split("Z ", 1)[-1] for line in log.splitlines()]
-        keep = [line for line in lines if re.search(r"FAILED|panicked|assert|Error|error:|##\[error\]|left:|right:", line)]
-        out.append(f"--- {job['name']} ({job['conclusion']}) ---\n" + "\n".join(keep[-60:] + ["..."] + lines[-30:]))
-    return "\n".join(out)
+    return "\n".join(job_failure_lines(job) for job in jobs
+                     if platform_of(job["name"]) == platform and job.get("conclusion") not in ("success", "skipped", None, ""))
+
+
+def job_failure_lines(job: dict) -> str:
+    log = subprocess.run(["gh", "run", "view", "--job", str(job["databaseId"]), "--log-failed"], cwd=ROOT,
+                         capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    lines = [line.split("Z ", 1)[-1] for line in log.splitlines()]
+    keep = [line for line in lines if re.search(r"FAILED|panicked|assert|Error|error:|##\[error\]|left:|right:", line)]
+    return f"--- {job['name']} ({job['conclusion']}) ---\n" + "\n".join(keep[-60:] + ["..."] + lines[-30:])
 
 
 def poll(run: str) -> dict:
@@ -213,12 +218,105 @@ def cancel(version: str) -> None:
     save(state)
 
 
-if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("start", "wait", "cancel"):
-        raise SystemExit(__doc__)
-    if sys.argv[1] == "start":
-        start(sys.argv[2])
-    elif sys.argv[1] == "cancel":
-        cancel(sys.argv[2])
+# --- the whole release on GitHub (store-publish.yml, mode=release) -----------------------
+
+# "<run> <commit> <version>" of the release run this PC started last.
+RELEASE_RUN = STATE.with_name("release-github-run")
+PUBLISH_JOB = "publish to the Store"
+# These run after the Store has the release: one failing is a warning, never a failed release.
+AFTER_PUBLISH = ("Homebrew tap bump", "AUR + Flathub bumps")
+_FAILED = ("failure", "timed_out", "cancelled", "startup_failure")
+
+
+def release_result(jobs: list[dict], run_ended: bool = False) -> tuple[str, list[str]]:
+    """('ok', []) once the publish job passed, ('failed', the jobs that failed) as soon as one
+    did (the fix starts while the rest still build), else ('running', [])."""
+    bad = [j["name"] for j in jobs if j.get("conclusion") in _FAILED and j["name"] not in AFTER_PUBLISH]
+    if bad:
+        return "failed", bad
+    if any(j["name"] == PUBLISH_JOB and j.get("conclusion") == "success" for j in jobs):
+        return "ok", []
+    return ("failed", ["the run ended without publishing"]) if run_ended else ("running", [])
+
+
+def last_release_run() -> tuple[str, str, str]:
+    try:
+        run, sha, version = RELEASE_RUN.read_text(encoding="utf-8").split()
+    except (OSError, ValueError):
+        return "", "", ""
+    return run, sha, version
+
+
+def release_start(version: str) -> None:
+    """One release run per commit of main: a run still going or passed is kept, one that failed
+    on this same commit runs only its failed jobs again, and a new commit (the fix) gets a
+    new run after the old one is cancelled (both share one concurrency group)."""
+    main_sha = gh("api", "repos/{owner}/{repo}/commits/main", "--jq", ".sha").strip()
+    run, sha, was = last_release_run()
+    if run and was == version:
+        view = json.loads(gh("run", "view", run, "--json", "status,jobs"))
+        result, _ = release_result(view["jobs"], view["status"] == "completed")
+        if sha == main_sha and result != "failed":
+            print(f"release {version}: keeping run {run} ({result})")
+            return
+        if view["status"] != "completed":
+            subprocess.run(["gh", "run", "cancel", run], cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+            for _ in range(60):  # a rerun and a new run both wait for the cancel to land
+                if json.loads(gh("run", "view", run, "--json", "status"))["status"] == "completed":
+                    break
+                time.sleep(5)
+        if sha == main_sha:
+            gh("run", "rerun", run, "--failed")
+            print(f"release {version}: no fix on main since run {run} failed, running its failed jobs again")
+            return
+    before = run_ids()
+    gh("workflow", "run", "store-publish.yml", "--ref", "main", "-f", "mode=release",
+       "-f", f"set_version={version}", "-f", "channel=stable")
+    for _ in range(24):
+        time.sleep(5)
+        new = run_ids() - before
+        if new:
+            run = max(new, key=int)
+            break
     else:
-        sys.exit(wait(sys.argv[2]))
+        raise SystemExit("GitHub started no store-publish run")
+    RELEASE_RUN.parent.mkdir(parents=True, exist_ok=True)
+    RELEASE_RUN.write_text(f"{run} {main_sha} {version}\n", encoding="utf-8")
+    print(f"release {version}: run {run} on {main_sha[:9]}")
+
+
+def release_wait(version: str) -> int:
+    run, sha, was = last_release_run()
+    if not run or was != version:
+        raise SystemExit(f"run `release-start {version}` first")
+    seen: dict[str, str] = {}
+    while True:
+        try:
+            view = json.loads(gh("run", "view", run, "--json", "status,jobs"))
+        except (subprocess.CalledProcessError, ValueError) as err:
+            print(f"run {run}: GitHub did not answer ({err}), asking again", flush=True)
+            time.sleep(30)
+            continue
+        for job in view["jobs"]:
+            ended = job.get("conclusion") or ""
+            if ended and seen.get(job["name"]) != ended:
+                seen[job["name"]] = ended
+                print(f"{job['name']}: {ended}", flush=True)
+        result, bad = release_result(view["jobs"], view["status"] == "completed")
+        if result == "failed":
+            for job in view["jobs"]:
+                if job["name"] in bad:
+                    print(job_failure_lines(job))
+            print(f"GITHUB_FAILED={','.join(bad)}")
+            return 1
+        if result == "ok":
+            print(f"GITHUB_RELEASE_OK {version}: run {run} on {sha[:9]}")
+            return 0
+        time.sleep(30)
+
+
+if __name__ == "__main__":
+    commands = {"start": start, "wait": wait, "cancel": cancel, "release-start": release_start, "release-wait": release_wait}
+    if len(sys.argv) != 3 or sys.argv[1] not in commands:
+        raise SystemExit(__doc__)
+    sys.exit(commands[sys.argv[1]](sys.argv[2]))

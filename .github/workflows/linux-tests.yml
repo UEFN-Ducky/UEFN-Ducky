@@ -3,14 +3,17 @@
 # No retry: a test that fails here is fixed, never re-run until it passes.
 name: linux-tests
 
-# Manual or PR only: a push to main starts nothing (each run costs CI credits).
+# Manual or PR only: a push to main starts nothing (each run costs CI credits). The release
+# (store-publish.yml) calls it as one of its jobs, so nothing uploads before it passed.
 on:
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
-# A newer run on the same ref replaces the older one.
+# A newer run on the same ref replaces the older one. Inside a release github.workflow is
+# the caller's name: there the group is that one run, so nothing else ever cancels it.
 concurrency:
-  group: linux-tests-${{ github.ref }}
+  group: linux-tests-${{ github.workflow == 'linux-tests' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 permissions:

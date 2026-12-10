@@ -78,7 +78,11 @@ def test_each_secret_stays_with_the_job_that_needs_it():
         assert ("secrets.DUCKYOS_API_KEY" in text) == (name == "publish"), name
         assert ("secrets.AZURE_CLIENT_ID" in text) == (name == "windows-build"), name
         assert (job.get("permissions") == {"contents": "read", "id-token": "write"}) == (name == "windows-build"), name
-    assert {"windows-tests", "windows-build", "windows-installer-check"} <= set(jobs["publish"]["needs"])
+    assert {"windows-tests", "linux-tests", "windows-build", "windows-installer-check"} <= set(jobs["publish"]["needs"])
+    assert jobs["linux-tests"]["uses"] == "./.github/workflows/linux-tests.yml"
+    called = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-tests.yml").read_text(encoding="utf-8"))
+    assert "workflow_call" in called[True]  # PyYAML reads the `on:` key as True
+    assert "github.workflow" in called["concurrency"]["group"]  # a manual run never cancels the release's
     upload = next(s for s in jobs["publish"]["steps"] if s.get("name") == "Upload to the Store")
     assert "--no-commit" in upload["run"]  # main takes pushes only from an admin
     assert "git push" not in yaml.safe_dump(jobs["publish"])

@@ -536,6 +536,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The Linux suite (linux-tests.yml, both Ubuntu versions), beside everything else.
+  linux-tests:
+    name: linux tests
+    if: inputs.mode == 'release'
+    uses: ./.github/workflows/linux-tests.yml
+
   # Builds and signs the x64 Setup, the update pack and the arm64 Setup (publish_app --phase
   # build). The only job that can sign: Azure gives its sign-in to this repo's main branch alone.
   # ponytail: it waits for windows-arm64 so one job signs both Setups. The tests take longer
@@ -753,7 +759,7 @@ jobs:
   # the app's release workflow commits the version on the PC after this.
   publish:
     name: publish to the Store
-    needs: [linux-version, linux-build, linux-flatpak, linux-repo, windows-arm64, macos-build, windows-tests, windows-build, windows-installer-check]
+    needs: [linux-version, linux-build, linux-flatpak, linux-repo, windows-arm64, macos-build, windows-tests, linux-tests, windows-build, windows-installer-check]
     if: inputs.mode == 'release'
     runs-on: windows-latest
     timeout-minutes: 60

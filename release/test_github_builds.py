@@ -49,6 +49,26 @@ def test_a_failed_poll_keeps_waiting(monkeypatch) -> None:
     assert gb.poll("7") == {"linux": "ok"}
 
 
+def test_the_whole_release_is_ok_once_it_published() -> None:
+    """mode=release: a failed job fails it at once, and a bump after the upload never does."""
+    building = [job("release version"), job("windows tests", "in_progress", ""), job("macos build (x64)")]
+    assert gb.release_result(building) == ("running", [])
+    assert gb.release_result([*building, job("windows installer check", conclusion="failure")]) == ("failed", ["windows installer check"])
+    live = [job("windows tests"), job(gb.PUBLISH_JOB), job("AUR + Flathub bumps", conclusion="failure")]
+    assert gb.release_result(live, run_ended=True) == ("ok", [])
+    # A job the run skipped (a needed one never ran) leaves nothing published.
+    assert gb.release_result([job(gb.PUBLISH_JOB, conclusion="skipped")], run_ended=True)[0] == "failed"
+
+
+def test_the_release_job_names_are_the_workflows() -> None:
+    import yaml
+
+    jobs = yaml.safe_load((gb.ROOT / ".github" / "workflows" / "store-publish.yml").read_text(encoding="utf-8"))["jobs"]
+    assert jobs["publish"]["name"] == gb.PUBLISH_JOB
+    assert {jobs["macos-bumps"]["name"], jobs["linux-bumps"]["name"]} == set(gb.AFTER_PUBLISH)
+    assert all(job["needs"] == ["publish"] for job in (jobs["macos-bumps"], jobs["linux-bumps"]))
+
+
 def test_passed_is_kept_and_failed_is_rebuilt_only_after_a_fix() -> None:
     state = {"platforms": {
         "linux": {"run": "3", "sha": "a", "result": "failed"},
