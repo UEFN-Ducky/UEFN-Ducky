@@ -664,6 +664,17 @@ jobs:
             exit 1
           fi
 
+      # A Setup Windows does not accept as signed never reaches the Store.
+      - name: The Setups are signed
+        if: env.DUCKY_SIGN_PROVIDER == 'azure'
+        shell: pwsh
+        run: |
+          foreach ($exe in Get-ChildItem dist/UEFN-Ducky-Setup-*.exe) {
+            $s = Get-AuthenticodeSignature -LiteralPath $exe.FullName
+            "$($exe.Name): $($s.Status) ($($s.SignerCertificate.Subject))"
+            if ($s.Status -ne 'Valid') { exit 1 }
+          }
+
       # What publish uploads, the engine the installer check unpacks, and the build's record
       # for this commit (release-phases.json).
       - uses: actions/upload-artifact@v4

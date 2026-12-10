@@ -8,6 +8,7 @@ The whole release on GitHub (tests, every build, signing and the Store upload in
 
     py -3 release/github_builds.py release-start <version>  # dispatch it for main's commit
     py -3 release/github_builds.py release-wait <version>   # wait until it published, or name what failed
+    py -3 release/github_builds.py release-status <version> # one look: a line per job, then RESULT=
 
 A platform that passed stays passed for the whole release: it is never built again. A failed
 one is built again only once a fix is on main (its run's commit is not main any more), and
@@ -15,6 +16,7 @@ then on its own. Nothing is retried blindly: the release's fix step mends the fa
 """
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import re
@@ -315,8 +317,38 @@ def release_wait(version: str) -> int:
         time.sleep(30)
 
 
+def job_lines(jobs: list[dict], now: float) -> list[str]:
+    """``JOB|<state>|<minutes>|<name>`` per job: its conclusion once it ended, else its status;
+    the minutes it ran (so far). Short lines: the release workflow reads them off a terminal."""
+    def at(stamp: str) -> float | None:
+        if not stamp or stamp.startswith("0001"):
+            return None
+        return calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
+
+    out = []
+    for job in jobs:
+        started = at(job.get("startedAt") or "")
+        ended = at(job.get("completedAt") or "") or now
+        minutes = max(0, round((ended - started) / 60)) if started else 0
+        out.append(f"JOB|{job.get('conclusion') or job.get('status') or 'queued'}|{minutes}|{job['name']}")
+    return out
+
+
+def release_status(version: str) -> int:
+    """One look at the release run, for the workflow step that reports each job to the chat."""
+    run, _sha, was = last_release_run()
+    if not run or was != version:
+        raise SystemExit(f"run `release-start {version}` first")
+    view = json.loads(gh("run", "view", run, "--json", "status,jobs"))
+    print("\n".join(job_lines(view["jobs"], time.time())))
+    result, _bad = release_result(view["jobs"], view["status"] == "completed")
+    print(f"RESULT={result} run={run} version={version}")
+    return 0
+
+
 if __name__ == "__main__":
-    commands = {"start": start, "wait": wait, "cancel": cancel, "release-start": release_start, "release-wait": release_wait}
+    commands = {"start": start, "wait": wait, "cancel": cancel, "release-start": release_start,
+                "release-wait": release_wait, "release-status": release_status}
     if len(sys.argv) != 3 or sys.argv[1] not in commands:
         raise SystemExit(__doc__)
     sys.exit(commands[sys.argv[1]](sys.argv[2]))

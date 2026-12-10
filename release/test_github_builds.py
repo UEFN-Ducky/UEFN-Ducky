@@ -60,6 +60,22 @@ def test_the_whole_release_is_ok_once_it_published() -> None:
     assert gb.release_result([job(gb.PUBLISH_JOB, conclusion="skipped")], run_ended=True)[0] == "failed"
 
 
+def test_job_lines_say_each_jobs_state_and_minutes() -> None:
+    """What the release workflow's step reads to report each job to the chat."""
+    import calendar
+
+    now = calendar.timegm((2026, 12, 10, 5, 40, 0))
+    jobs = [
+        {"name": "linux tests", "status": "completed", "conclusion": "success",
+         "startedAt": "2026-12-10T04:57:29Z", "completedAt": "2026-12-10T05:24:19Z"},
+        {"name": "windows tests", "status": "in_progress", "conclusion": "",
+         "startedAt": "2026-12-10T04:58:11Z", "completedAt": "0001-01-01T00:00:00Z"},
+        {"name": "publish to the Store", "status": "queued", "conclusion": "", "startedAt": "", "completedAt": ""},
+    ]
+    assert gb.job_lines(jobs, now) == [
+        "JOB|success|27|linux tests", "JOB|in_progress|42|windows tests", "JOB|queued|0|publish to the Store"]
+
+
 def test_the_release_job_names_are_the_workflows() -> None:
     import yaml
 
