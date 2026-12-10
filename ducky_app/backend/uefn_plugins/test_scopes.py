@@ -582,8 +582,8 @@ def test_first_use_of_a_space_pulls_before_a_plugin_can_seed_defaults(who: _Who,
 
 @pytest.mark.skipif(sys.platform != "win32", reason="DPAPI")
 def test_a_bridge_process_follows_an_account_switch_made_in_the_app(monkeypatch) -> None:
-    """The MCP bridge caches secrets per process: after the app signs in as another
-    account, the bridge's next tool write lands in the new account's scope."""
+    """The MCP bridge is another process: after the app signs in as another account,
+    the bridge's next tool write lands in the new account's scope."""
     import json
 
     from backend.agent import secrets as sec
@@ -594,9 +594,9 @@ def test_a_bridge_process_follows_an_account_switch_made_in_the_app(monkeypatch)
     cards = PluginData("brainrot-tcg")
     cards.put("card.a", {"by": "ana"})
     ana = scopes.account_id()
-    # The app (another process) signs in as Bo: only the stored row changes; this process's cache still says Ana.
+    # The app (another process) signs in as Bo: only the stored row changes, and get_key reads it at once.
     secrets_repo.set_blob("duckyos_account", sec.protect_text(login("bo@x.org")))
-    assert "ana@x.org" in (sec.get_key("duckyos_account") or "")
+    assert "bo@x.org" in (sec.get_key("duckyos_account") or "")
     cards.put("card.b", {"by": "bo"})
     bo = scopes.account_id()
     assert bo != ana
