@@ -442,7 +442,9 @@ async fn memory_report(host: Option<&crate::plugins::sidecar::Sidecar>, args: &V
             }
         }
     };
-    json!({"backend": {"process": backend_process()}, "plugin_host": plugin_host})
+    // the window's own numbers (JS heap, DOM nodes, cached chats), null until it sends them
+    let window = super::boot::window_memory().unwrap_or(Value::Null);
+    json!({"backend": {"process": backend_process()}, "plugin_host": plugin_host, "window": window})
 }
 
 fn backend_process() -> Value {
@@ -491,6 +493,18 @@ mod tests {
         assert_eq!(report["plugin_host"]["gc"]["top"][0][0], "dict");
         assert_eq!(report["plugin_host"]["asked"]["top"], 5);
         assert_eq!(memory_report(None, &json!({})).await["plugin_host"]["running"], false);
+    }
+
+    #[tokio::test]
+    async fn the_memory_report_carries_the_windows_numbers_once_sent() {
+        // ponytail: the kept stats are one global; another test may have sent some already
+        if super::super::boot::window_memory().is_none() {
+            assert_eq!(memory_report(None, &json!({})).await["window"], Value::Null);
+        }
+        let sent = json!({"kind": "ui_memory", "name": "window", "duration_ms": 0, "js_heap_mb": 310, "dom_nodes": 48210, "cached_chats": 9});
+        super::super::boot::note_window_memory(sent.as_object().unwrap());
+        let window = &memory_report(None, &json!({})).await["window"];
+        assert!(window["js_heap_mb"].is_i64() && window["dom_nodes"].is_i64(), "{window}");
     }
 
     #[test]
