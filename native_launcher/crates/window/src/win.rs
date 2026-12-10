@@ -195,7 +195,16 @@ fn attach_controller(hwnd: HWND, ctrl: ICoreWebView2Controller, url: &str) -> wi
         let _ = GetClientRect(hwnd, &mut rc);
         ctrl.SetBounds(rc)?;
         ctrl.SetIsVisible(true)?;
+        // The window stays at 100%: no Ctrl +/-/0, Ctrl+wheel or pinch page zoom (pywebview's
+        // zoomable=False). Panels zoom themselves; the page still gets Ctrl+wheel events.
+        let _ = ctrl.SetZoomFactor(1.0);
         let webview = ctrl.CoreWebView2()?;
+        if let Ok(settings) = webview.Settings() {
+            let _ = settings.SetIsZoomControlEnabled(false);
+            if let Ok(s5) = settings.cast::<ICoreWebView2Settings5>() {
+                let _ = s5.SetIsPinchZoomEnabled(false);
+            }
+        }
         let nav = NavigationCompletedEventHandler::create(Box::new(
             move |_sender, args: Option<ICoreWebView2NavigationCompletedEventArgs>| {
                 let mut ok = BOOL::default();
