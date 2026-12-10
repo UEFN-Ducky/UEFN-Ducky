@@ -17,14 +17,16 @@ use crate::agent::providers::models::chat_model_choice;
 use crate::agent::teams::group_turn::{cancel_group_run, list_group_running_ids, run_group_turn};
 use crate::agent::turn::pricing::{Gateways, Models};
 use crate::agent::turn::chat::{self as chat, TurnExtras};
-use crate::agent::turn::run::{AgentEvent, Cancel, Tools};
+use crate::agent::turn::run::{AgentEvent, BoxFuture, Cancel, Tools};
 use crate::agent::turn::state::{HELD_FOR_MODEL, RUNS};
 use crate::api::{uuid4, Api};
 use crate::store::pyjson::{float, pystr, truthy};
 
 /// `chat_rows.ROW_ID_STEP`: a message's row id is its index times this.
 pub const ROW_ID_STEP: i64 = 1 << 32;
-const STOP_WAIT: Duration = Duration::from_secs(2);
+/// An edit + resend or a restart from a message waits this long for the chat's stopped turn
+/// to end: a coding agent gets `proc_exec.STOP_GRACE_S` (15 s) to, then the kill.
+const STOP_WAIT: Duration = Duration::from_secs(20);
 const CHANGED: &str = "This chat changed. Reload it and try again.";
 const NO_MODEL: &str = "This chat has no model. Pick a model below and your message runs.";
 /// `run_group_turn`'s default wait for each member.
@@ -185,8 +187,16 @@ fn error(api: &Api, conv_id: &str, text: &str) {
 /// `_queue_person_send`: a send into a running turn waits for it, never a Stop. Text is
 /// offered as a steer too; its files are saved in the chat first and named in that text
 /// (Dec 4 2026: a screenshot sent mid-turn waited for the whole turn to end). Files that
-/// can't be saved make their own next turn.
+/// can't be saved make their own next turn. A stopped turn that is still ending takes no
+/// steer: the send, files and all, is the chat's next turn ([`turns`] starts it).
 async fn queue_person_send(api: &Api, conv_id: &str, text: &str, mode: &str, attachments: Vec<Value>) -> String {
+    if RUNS.is_stopping(conv_id) {
+        if text.trim().is_empty() && attachments.is_empty() {
+            return String::new(); // a resume: nothing to go on with until the stop has ended
+        }
+        RUNS.queue_person_send(conv_id, text, mode, attachments);
+        return "queued".into();
+    }
     let mut text = text.to_string();
     if !attachments.is_empty() {
         match saved_paths(api, conv_id, &attachments).await {
@@ -205,6 +215,16 @@ async fn queue_person_send(api: &Api, conv_id: &str, text: &str, mode: &str, att
     STEER.lock().unwrap_or_else(|e| e.into_inner()).post(conv_id, &sid, text, true, now());
     QUEUED.lock().unwrap_or_else(|e| e.into_inner()).entry(conv_id.into()).or_default().push((sid, text.into()));
     "queued".into()
+}
+
+/// [`queue_person_send`] for a send. A turn that ended while the send was being queued left
+/// nothing to take it: it runs now.
+async fn queued_send(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, attachments: Vec<Value>) -> String {
+    let queued = queue_person_send(api, conv_id, text, mode, attachments).await;
+    if queued == "queued" && !RUNS.is_running(conv_id) {
+        run_waiting(Arc::clone(api), conv_id.to_string(), if mode.is_empty() { "agent".to_string() } else { mode.to_lowercase() });
+    }
+    queued
 }
 
 /// A send's files saved in the chat's attachments folder: their full paths, or None when
@@ -288,11 +308,19 @@ async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras:
 }
 
 /// The chat's run: its turn, then whatever came in meanwhile, until a Stop or nothing waits.
-/// Once the chat is idle, its senders and its team hear the run ended.
-async fn turns(api: Arc<Api>, conv_id: String, mode: String, first: String, extras: TurnExtras, cancel: Cancel) {
-    let mut queue = vec![(first, mode, extras)];
+/// Once the chat is idle, its senders and its team hear the run ended. With no `first`
+/// ([`run_waiting`]) the run is for what waits.
+async fn turns(api: Arc<Api>, conv_id: String, mut mode: String, first: Option<(String, TurnExtras)>, cancel: Cancel) {
+    let mut queue = match first {
+        Some((text, extras)) => vec![(text, mode.clone(), extras)],
+        None => next_turns(&conv_id, &mode),
+    };
+    if queue.is_empty() {
+        return; // another run took what waited
+    }
     while !queue.is_empty() && !cancel.is_set() {
-        let (text, mode, extras) = queue.remove(0);
+        let (text, turn_mode, extras) = queue.remove(0);
+        mode = turn_mode;
         one_turn(&api, &conv_id, &mode, &text, extras, cancel.clone()).await;
         if queue.is_empty() && !cancel.is_set() {
             queue = next_turns(&conv_id, &mode);
@@ -302,13 +330,26 @@ async fn turns(api: Arc<Api>, conv_id: String, mode: String, first: String, extr
     let reason = if cancel.is_set() { "cancelled" } else { "done" };
     tokio::spawn(async move {
         RUNS.wait_for_idle(&conv_id, std::time::Duration::from_secs(30)).await;
+        // A stopped run takes no next turn, and a coding agent's stays busy until its agent
+        // has ended. What came for the chat in those seconds starts it again now, as it did
+        // while a stopped chat read idle at once (Dec 10 2026).
+        if RUNS.take_woken(&conv_id) {
+            run_waiting(Arc::clone(&api), conv_id.clone(), mode);
+        }
         crate::agent::teams::deliver::on_agent_stopped(&api, &conv_id, reason).await;
     });
 }
 
+/// A run for what waits for an idle chat ([`next_turns`]). A chat that runs again already
+/// (someone started it meanwhile) takes it after its own turn instead.
+fn run_waiting(api: Arc<Api>, conv_id: String, mode: String) {
+    let (cid, run_id) = (conv_id.clone(), uuid4());
+    let _ = RUNS.start(&cid, &run_id, move |cancel| -> BoxFuture<'static, ()> { Box::pin(turns(api, conv_id, mode, None, cancel)) });
+}
+
 /// An agent's or the keeper's start of a chat (`start_chat`): the same run as a person's send.
 pub async fn agent_turns(api: Arc<Api>, conv_id: String, mode: String, first: String, cancel: Cancel) {
-    turns(api, conv_id, mode, first, TurnExtras::default(), cancel).await;
+    turns(api, conv_id, mode, Some((first, TurnExtras::default())), cancel).await;
 }
 
 /// `run_message` for a person's send: the run id, "queued" (the chat runs), HELD_FOR_MODEL
@@ -329,7 +370,7 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
                 return Ok("queued".into());
             }
         }
-        return Ok(queue_person_send(api, conv_id, text, mode, attachments).await);
+        return Ok(queued_send(api, conv_id, text, mode, attachments).await);
     }
     let saved_model = field(&doc, "model");
     let mut chosen = turn_model(if model.trim().is_empty() { &saved_model } else { model });
@@ -361,9 +402,9 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
     let extras = TurnExtras { resume, attachments: if resume { Vec::new() } else { attachments.clone() } };
     let run_id = uuid4();
     let (api2, cid, mode2, first) = (Arc::clone(api), conv_id.to_string(), if mode.is_empty() { "agent".to_string() } else { mode.to_lowercase() }, text.clone());
-    match RUNS.start(conv_id, &run_id, move |cancel| turns(api2, cid, mode2, first, extras, cancel)) {
+    match RUNS.start(conv_id, &run_id, move |cancel| turns(api2, cid, mode2, Some((first, extras)), cancel)) {
         Ok(()) => Ok(run_id),
-        Err(_) => Ok(queue_person_send(api, conv_id, &text, mode, attachments).await),
+        Err(_) => Ok(queued_send(api, conv_id, &text, mode, attachments).await),
     }
 }
 
@@ -567,11 +608,12 @@ pub(super) async fn cancel_agent(api: Arc<Api>, args: Map<String, Value>) -> Res
 }
 
 /// Send now on a queued message: the running turn takes it at its next tool call. ok
-/// false: no turn runs (send it as a normal message); delivered: a turn already took it.
+/// false: no turn runs, or it was stopped and is still ending (send it as a normal
+/// message); delivered: a turn already took it.
 pub(super) async fn steer_message(_api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
     let (cid, sid) = (s(&args, "conv_id"), s(&args, "steer_id"));
     let mut steer = STEER.lock().unwrap_or_else(|e| e.into_inner());
-    let ok = steer.post(&cid, &sid, &s(&args, "text"), RUNS.is_running(&cid), now());
+    let ok = steer.post(&cid, &sid, &s(&args, "text"), RUNS.is_running(&cid) && !RUNS.is_stopping(&cid), now());
     Ok(json!({"ok": ok, "delivered": steer.was_delivered(&cid, &sid)}))
 }
 
@@ -619,6 +661,31 @@ mod tests {
         let paths = vec!["C:/chats/c1/attachments/1_0_shot.png".to_string()];
         assert_eq!(with_files(" look ", &paths), "look\n\nThe person attached these files (open pictures with view_image, other files with workspace_read_file):\n- C:/chats/c1/attachments/1_0_shot.png");
         assert!(with_files("", &paths).starts_with("The person attached"));
+    }
+
+    #[tokio::test]
+    async fn a_send_into_a_stopping_turn_is_the_chats_next_turn() {
+        let dir = std::env::temp_dir().join(format!("ducky-send-stopping-{}", uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let conv = format!("stopping-{}", uuid4());
+        // A stopped run that takes a moment to end, as a coding agent's does.
+        RUNS.start(&conv, "r", |cancel| async move {
+            cancel.wait().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        })
+        .unwrap();
+        RUNS.cancel(&conv, true);
+        assert!(RUNS.is_stopping(&conv));
+        assert_eq!(queue_person_send(&api, &conv, "after the stop", "plan", Vec::new()).await, "queued");
+        assert_eq!(queue_person_send(&api, &conv, " ", "agent", Vec::new()).await, "", "a resume waits for the stop");
+        let steered = STEER.lock().unwrap().has_queued(&conv, now());
+        assert!(!steered && !QUEUED.lock().unwrap().contains_key(&conv), "a stopped turn is offered no steer");
+        // Its end wakes the chat for the send: the next run's own turn, in the send's mode.
+        assert!(RUNS.wait_for_idle(&conv, Duration::from_secs(5)).await);
+        assert!(RUNS.take_woken(&conv));
+        let waiting: Vec<(String, String)> = next_turns(&conv, "agent").into_iter().map(|(text, mode, _)| (text, mode)).collect();
+        assert_eq!(waiting, vec![("after the stop".to_string(), "plan".to_string())]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

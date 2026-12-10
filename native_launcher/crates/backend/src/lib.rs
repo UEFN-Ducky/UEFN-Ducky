@@ -768,6 +768,31 @@ mod tests {
         let Json(listed) = call("list_running_agents", json!({})).await.1;
         assert!(!running(&listed), "{listed}");
 
+        // A send that came while a stopped turn was still ending (a coding agent's takes up to
+        // 15 s) is not left behind it: it is the chat's next run once that turn has ended.
+        let Json(sent) = call("send_message", json!({"conv_id": "live-rs", "text": "Again", "mode": "agent", "model": "m"})).await.1;
+        assert!(sent["result"]["run_id"].as_str().is_some_and(|id| !id.is_empty()), "{sent}");
+        // Stopped and not yet ended: nothing else runs between these two calls.
+        agent::turn::state::RUNS.cancel("live-rs", true);
+        agent::turn::state::RUNS.queue_person_send("live-rs", "After the stop", "agent", Vec::new());
+        let who = api.repos.who().await.unwrap();
+        let said = |row: &Value| row["role"] == "user" && (row["text"] == "After the stop" || row["content"] == "After the stop");
+        let mut rows = chats.messages_get(who.clone(), "live-rs".to_string()).await.unwrap_or_default();
+        for _ in 0..250 {
+            if rows.iter().any(said) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            rows = chats.messages_get(who.clone(), "live-rs".to_string()).await.unwrap_or_default();
+        }
+        assert!(rows.iter().any(said), "{rows:?}");
+        let Json(listed) = call("list_running_agents", json!({})).await.1;
+        assert!(running(&listed), "the send's own run: {listed}");
+        let Json(stopped) = call("cancel_agent", json!({"conv_id": "live-rs"})).await.1;
+        assert_eq!(stopped["result"], json!(true), "{stopped}");
+        let Json(idle) = call("wait_for_agent_idle", json!({"conv_id": "live-rs", "timeout": 5.0})).await.1;
+        assert_eq!(idle["result"], json!(true), "{idle}");
+
         panel_chats::send::set_fake_provider("");
         held.abort();
         let _ = std::fs::remove_dir_all(dir);

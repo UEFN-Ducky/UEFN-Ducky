@@ -425,11 +425,23 @@ pub(crate) fn gateway_stream(pool: &'static sidecar::Pool, request: Value, stop:
     events
 }
 
+/// A stopped turn's host is given this long to say the turn ended: its agent gets
+/// `proc_exec.STOP_GRACE_S` (15 s) to end, then the kill, then the turn's last row is stored.
+const STOPPED_TURN_WAIT: Duration = Duration::from_secs(30);
+
 /// A coding agent's turn of a chat (the sidecar's `coding_agent_turn` op, Python's
 /// `run_coding_agent_message`): `request` is `{conv_id, run_id, text, model, mode}`. Its pushes
 /// reach the windows as the host's events; `stop` resolving sends the host `cancel`.
 pub(crate) async fn coding_agent_turn(pool: &'static sidecar::Pool, request: Value, stop: impl std::future::Future<Output = ()> + Send) -> Result<(), String> {
-    let host = Arc::clone(&pool.shared);
+    host_turn(&pool.shared, request, stop, STOPPED_TURN_WAIT).await
+}
+
+/// [`coding_agent_turn`] on `host`. A stopped turn is over when the host says so, or after
+/// `stopped_wait`: the host answers `cancel` at once, while its agent is still ending and
+/// the turn's last row and session id are yet to be stored. Dec 10 2026: the chat read idle
+/// from the cancel on, and an edit, a restart from a message or a delete in those seconds
+/// lost to the stopped turn's last save.
+async fn host_turn(host: &Arc<sidecar::Sidecar>, request: Value, stop: impl std::future::Future<Output = ()> + Send, stopped_wait: Duration) -> Result<(), String> {
     let stream = host.stream("coding_agent_turn", request)?;
     let (id, mut answer) = (stream.id, stream.answer);
     tokio::pin!(stop);
@@ -437,6 +449,7 @@ pub(crate) async fn coding_agent_turn(pool: &'static sidecar::Pool, request: Val
         biased;
         _ = &mut stop => {
             let _ = host.call("cancel", json!({"target": id}), SKILLS_DIRS_LIMIT).await;
+            let _ = tokio::time::timeout(stopped_wait, &mut answer).await;
             Ok(())
         }
         done = &mut answer => match done {
@@ -552,6 +565,40 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let rows = seen.lock().unwrap().clone();
         assert_eq!(rows.last().map(|r| (r["op"].clone(), r["target"].clone())), Some((json!("cancel"), rows[0]["id"].clone())));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_coding_agent_turn_ends_when_its_host_says_so() {
+        let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let host = sidecar::Sidecar::new(sidecar::tests::fake_host(Arc::default(), Arc::default(), Arc::clone(&seen)), Arc::new(|_| {}));
+        // The host answers the cancel at once and the turn 150 ms later (its agent ending).
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let turn = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move {
+                let stop = async move {
+                    let _ = stopped.await;
+                };
+                host_turn(&host, json!({"conv_id": "c", "text": "slow"}), stop, Duration::from_secs(10)).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!turn.is_finished(), "it runs until its stop");
+        let asked = std::time::Instant::now();
+        stop.send(()).unwrap();
+        assert_eq!(turn.await.unwrap(), Ok(()));
+        assert!(asked.elapsed() >= Duration::from_millis(140), "over before the host's turn was: {:?}", asked.elapsed());
+        let rows = seen.lock().unwrap().clone();
+        assert_eq!(rows.last().map(|r| (r["op"].clone(), r["target"].clone())), Some((json!("cancel"), rows[0]["id"].clone())));
+
+        // A host that never says so keeps the chat busy for the wait, no longer.
+        let asked = std::time::Instant::now();
+        assert_eq!(host_turn(&host, json!({"conv_id": "c", "text": "stuck"}), async {}, Duration::from_millis(100)).await, Ok(()));
+        assert!(asked.elapsed() >= Duration::from_millis(90) && asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+
+        // A turn nobody stops ends with its answer.
+        let never = std::future::pending::<()>();
+        assert_eq!(host_turn(&host, json!({"conv_id": "c", "text": "go"}), never, Duration::from_secs(10)).await, Ok(()));
     }
 
     #[test]

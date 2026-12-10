@@ -45,6 +45,23 @@ struct State {
     parents: HashMap<String, String>,
     /// Chats the person stopped: no automatic wake until the person sends again.
     stopped: HashSet<String>,
+    /// Chats that got a message while their stopped run was still ending. A stopped run takes
+    /// no next turn, so the chat starts again once that run has ended ([`Runs::take_woken`]).
+    woken: HashSet<String>,
+}
+
+impl State {
+    /// The chat's run was stopped and has yet to end.
+    fn stopping(&self, conv_id: &str) -> bool {
+        self.sessions.get(conv_id).is_some_and(|s| *s.stop.borrow())
+    }
+
+    /// A message was queued for `conv_id`: see `woken`.
+    fn wake_after_stop(&mut self, conv_id: &str) {
+        if self.stopping(conv_id) {
+            self.woken.insert(conv_id.into());
+        }
+    }
 }
 
 /// Every chat's run in this backend.
@@ -85,6 +102,8 @@ impl Runs {
             let session = Session { run_id: run_id.into(), stop, last_output: 0.0, tools: HashMap::new() };
             state.sessions.insert(conv_id.into(), session);
             state.live.insert(run_id.into());
+            // This run takes what waits after its own turn.
+            state.woken.remove(conv_id);
         }
         let work = turn(cancel);
         let (runs, conv_id, run_id) = (Arc::clone(self), conv_id.to_string(), run_id.to_string());
@@ -124,6 +143,18 @@ impl Runs {
         self.lock().sessions.contains_key(conv_id)
     }
 
+    /// The chat's run was stopped and has yet to end: a coding agent gets 15 s to end, and
+    /// its turn is over once its last row is stored. Such a run takes no steer and no next turn.
+    pub fn is_stopping(&self, conv_id: &str) -> bool {
+        self.lock().stopping(conv_id)
+    }
+
+    /// True, once, for a chat that got a message while its stopped run was still ending:
+    /// the caller (that run's end) starts the chat again for it.
+    pub fn take_woken(&self, conv_id: &str) -> bool {
+        self.lock().woken.remove(conv_id)
+    }
+
     pub fn running(&self) -> Vec<String> {
         let mut out: Vec<String> = self.lock().sessions.keys().cloned().collect();
         out.sort();
@@ -146,6 +177,7 @@ impl Runs {
         if by_user {
             state.pending.remove(conv_id);
             state.person_sends.remove(conv_id);
+            state.woken.remove(conv_id);
         }
         match state.sessions.get(conv_id) {
             Some(session) => {
@@ -221,13 +253,17 @@ impl Runs {
 
     /// An agent message for a busy chat: it runs as the next turn.
     pub fn queue_pending(&self, conv_id: &str, text: &str) {
-        self.lock().pending.entry(conv_id.into()).or_default().push(text.into());
+        let mut state = self.lock();
+        state.pending.entry(conv_id.into()).or_default().push(text.into());
+        state.wake_after_stop(conv_id);
     }
 
     /// A person's send with attachments for a busy chat: its own next turn.
     pub fn queue_person_send(&self, conv_id: &str, text: &str, mode: &str, attachments: Vec<Value>) {
         let mode = if mode.is_empty() { "agent" } else { mode };
-        self.lock().person_sends.entry(conv_id.into()).or_default().push(json!({"text": text, "mode": mode, "attachments": attachments}));
+        let mut state = self.lock();
+        state.person_sends.entry(conv_id.into()).or_default().push(json!({"text": text, "mode": mode, "attachments": attachments}));
+        state.wake_after_stop(conv_id);
     }
 
     /// What waited for the chat's turn: the agent messages, joined as one turn's text, and
@@ -300,6 +336,42 @@ mod tests {
         // Not the person's Stop: that one drops what waited.
         assert!(runs.live_run_ids().is_empty() && !runs.cancel("c", false));
         assert_eq!(runs.take_pending("c"), (Some("a\n\nb".into()), vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_message_for_a_stopping_chat_wakes_it_once_the_stop_has_ended() {
+        let runs = Arc::new(Runs::default());
+        // A run that takes a moment to end after its Stop, as a coding agent's does.
+        let slow = |cancel: Cancel| async move {
+            cancel.wait().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        runs.start("c", "r1", slow).unwrap();
+        runs.queue_pending("c", "before the stop");
+        assert!(!runs.is_stopping("c"));
+        runs.cancel("c", false);
+        assert!(runs.is_stopping("c") && !runs.take_woken("c"), "what waited before the stop wakes nothing");
+        runs.queue_pending("c", "after the stop");
+        assert!(runs.wait_for_idle("c", Duration::from_secs(5)).await && !runs.is_stopping("c"));
+        assert!(runs.take_woken("c") && !runs.take_woken("c"), "once");
+        assert_eq!(runs.take_pending("c").0.as_deref(), Some("before the stop\n\nafter the stop"));
+
+        // The person's second Stop drops what came after the first, and its wake.
+        runs.start("c", "r2", slow).unwrap();
+        runs.cancel("c", true);
+        runs.queue_person_send("c", "again", "", Vec::new());
+        runs.cancel("c", true);
+        assert!(runs.wait_for_idle("c", Duration::from_secs(5)).await);
+        assert!(!runs.take_woken("c"));
+        assert_eq!(runs.take_pending("c"), (None, vec![]));
+
+        // A run that starts takes what waits itself: its end has nothing left to wake.
+        runs.start("c", "r3", slow).unwrap();
+        runs.cancel("c", false);
+        runs.queue_pending("c", "late");
+        assert!(runs.wait_for_idle("c", Duration::from_secs(5)).await);
+        runs.start("c", "r4", |_| async {}).unwrap();
+        assert!(!runs.take_woken("c"));
     }
 
     #[tokio::test]

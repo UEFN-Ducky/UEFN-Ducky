@@ -451,7 +451,8 @@ pub(crate) mod tests {
     use tokio::io::{duplex, DuplexStream};
 
     /// A host in this process: answers `echo`, never answers `hang`, lists one tool, and
-    /// stops when `kill` is sent anything.
+    /// stops when `kill` is sent anything. A `coding_agent_turn` with the text "slow" or
+    /// "stuck" is held until its `cancel`: "slow" then ends 150 ms later, "stuck" never.
     pub(crate) fn fake_host(starts: Arc<AtomicU64>, kill: Arc<Mutex<Option<oneshot::Sender<()>>>>, seen: Arc<Mutex<Vec<Value>>>) -> Spawn {
         Arc::new(move || {
             let (app_side, host_side): (DuplexStream, DuplexStream) = duplex(1 << 16);
@@ -465,6 +466,7 @@ pub(crate) mod tests {
                 let mut lines = BufReader::new(host_read).lines();
                 let mut stop = stop;
                 let mut busy = false; // a plugin's keep_alive, set by the op `keep`
+                let mut held: Option<Value> = None; // a coding agent's turn waiting for its cancel
                 host_write.write_all(b"{\"t\":\"event\",\"event\":{\"type\":\"hello\"}}\n").await.ok();
                 loop {
                     tokio::select! {
@@ -475,6 +477,20 @@ pub(crate) mod tests {
                             seen.lock().unwrap().push(row.clone());
                             let answer = match row["op"].as_str() {
                                 Some("hang") => continue,
+                                Some("coding_agent_turn") if row["text"] == "slow" || row["text"] == "stuck" => {
+                                    held = Some(row.clone());
+                                    continue;
+                                }
+                                // The cancel is answered at once; the turn itself once its agent has ended.
+                                Some("cancel") if held.as_ref().is_some_and(|turn| turn["id"] == row["target"]) => {
+                                    let turn = held.take().unwrap_or_default();
+                                    host_write.write_all(format!("{}\n", json!({"id": row["id"], "ok": true, "result": {"cancelled": true}})).as_bytes()).await.ok();
+                                    if turn["text"] == "stuck" {
+                                        continue;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(150)).await;
+                                    json!({"id": turn["id"], "ok": true, "result": {}})
+                                }
                                 Some("list_tools") => json!({"id": row["id"], "ok": true, "result": [{"name": format!("tool_{run}"), "plugin": "p"}]}),
                                 Some("boom") => json!({"id": row["id"], "ok": false, "error": "it broke"}),
                                 Some("status") => json!({"id": row["id"], "ok": true, "result": {"ready": true, "tools_idle_s": 1e9, "busy": busy}}),
