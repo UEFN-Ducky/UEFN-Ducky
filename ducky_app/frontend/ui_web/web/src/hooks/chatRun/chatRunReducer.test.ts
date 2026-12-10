@@ -693,6 +693,15 @@ describe("chatRunReducer — status / thinking footer", () => {
     const ended = chatRunReducer(afterSteps, ev({ type: "agent_stopped", reason: "done" }));
     expect(ended.focusText).toBe("");
   });
+
+  it("a tool input's Writing progress line never becomes the tools group's title", () => {
+    const start = chatRunReducer(initialRunState, { type: "send", text: "look" });
+    for (const text of ["Writing workspace_search · 0 chars", "Writing ducky_terminal_run · 87 chars", "Writing workspace_write_file · 2.0 KB"]) {
+      const s = chatRunReducer(start, ev({ type: "status", text }));
+      expect(s.statusText).toBe(text);
+      expect(s.focusText).toBe("");
+    }
+  });
 });
 
 describe("chatRunReducer — Send now into a running turn", () => {

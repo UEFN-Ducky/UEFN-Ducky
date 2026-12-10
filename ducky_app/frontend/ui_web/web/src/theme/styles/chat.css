@@ -2921,11 +2921,11 @@
   margin-bottom: 0;
 }
 
-/* Compact live thinking preview shown under a collapsed live group so thinking stays visible. */
+/* Compact live thinking preview shown under a collapsed live group so thinking stays visible.
+   Indented under the header's label like a thought inside the group; no rule down its side. */
 .agent-activity-group-live-thought {
-  margin: 4px 0 2px;
-  padding: 6px 10px;
-  border-left: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  margin: 2px 0;
+  padding: 2px 10px 2px 18px;
   color: var(--fg-dim);
   font-family: var(--chat-text-font);
   font-size: calc(var(--chat-text-size, 14px) * 0.92);

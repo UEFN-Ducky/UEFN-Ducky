@@ -259,7 +259,8 @@ function resolveThinkingDurationMs(state: RunState): number | undefined {
   return undefined;
 }
 
-const TRANSIENT_STATUS_RX = /^(starting\b|resumed\b|working\b|thinking\b|stopping\b|writing\b.*\bkb\b)/i;
+// "Writing <tool> · 87 chars" / "· 2.0 KB" counts up while a tool's input streams: progress, never a title.
+const TRANSIENT_STATUS_RX = /^(starting\b|resumed\b|working\b|thinking\b|stopping\b|writing\b)/i;
 
 function isPersistentFocusStatus(event: AgentEvent, text: string): boolean {
   if (event.heartbeat) return false;
