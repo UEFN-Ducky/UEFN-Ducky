@@ -1297,6 +1297,15 @@ def _require_tested() -> None:
         raise SystemExit(f"Refusing: --phase test has not passed on this commit ({head[:9]}). Run it first.")
 
 
+def _only_the_version_differs(sha: str) -> bool:
+    """True when HEAD's files are ``sha``'s apart from the version file: the release commit,
+    with no commit of anyone else's pulled in by its rebase onto main."""
+    rel = INIT_PY.relative_to(ROOT).as_posix()
+    return subprocess.run(
+        ["git", "diff", "--quiet", sha, "HEAD", "--", ".", f":(exclude){rel}"], cwd=str(ROOT), capture_output=True
+    ).returncode == 0
+
+
 def _record_phase(name: str, **fields: str) -> None:
     state = _phase_state()
     state[name] = {"sha": _head(), **fields}
@@ -1852,10 +1861,16 @@ def main() -> None:
 
         commit_and_push_before_publish(ROOT, args.notes or f"Release desktop {version}.")
     if phase == "upload" and not args.no_commit:
-        # That commit (and its rebase onto main) moved HEAD: the same build still uploads
-        # when 'finish after a failed upload' runs this phase again.
-        _record_phase("built", version=str(built.get("version")), exe=str(built.get("exe")))
-        _record_tested()
+        # That commit moved HEAD: the same build still uploads when 'finish after a failed
+        # upload' runs this phase again. Not when its rebase pulled in commits made since the
+        # build (1.2.544's second upload moved onto one): nobody built or tested that commit,
+        # and recording it had the next release skip its tests and reuse the old Setup.
+        if _only_the_version_differs(str(built.get("sha"))):
+            _record_phase("built", version=str(built.get("version")), exe=str(built.get("exe")))
+            _record_tested()
+        else:
+            print("main moved during the release: this commit holds changes the build does not, "
+                  "so it is not recorded as built or tested")
 
     exe_path = find_setup_exe(version, args.exe)
     # --no-bump / --exe: sign the Setup we are about to upload (payload already baked in).

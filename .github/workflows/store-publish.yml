@@ -678,6 +678,15 @@ jobs:
           compression-level: 0  # EXEs and zips: already packed
           retention-days: 14
 
+      # The phone panel this build made: the PC stages it into the site plugin
+      # (release/publish_panel.py --no-build) instead of building it again.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panel-dist
+          path: ducky_app/frontend/ui_web/web/dist
+          if-no-files-found: error
+          retention-days: 14
+
   # The built installer, unpacked and started (release/verify_installer_panel.py): the panel,
   # the frozen plugin host, the launcher and the Ducky-Backend it ships. No secrets here.
   windows-installer-check:

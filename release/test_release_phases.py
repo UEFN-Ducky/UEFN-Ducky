@@ -375,6 +375,65 @@ def test_no_commit_uploads_without_committing_or_pushing(pa, phases, monkeypatch
         pa.main()
 
 
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_rebase_onto_other_commits_is_not_recorded_as_built_or_tested(pa, phases, monkeypatch, moved) -> None:
+    """1.2.544's second upload moved onto a commit made after the build and recorded it: the
+    next release skipped its tests and was about to ship the old Setup again."""
+    import commit_before_store
+
+    monkeypatch.setattr(commit_before_store, "commit_and_push_before_publish", lambda *a: phases.update(sha="b" * 40))
+    monkeypatch.setattr(pa, "_only_the_version_differs", lambda sha: not moved)
+    monkeypatch.setattr(pa, "commit_subjects_since_release", lambda: [])
+    monkeypatch.setattr(pa, "notes_from_git", lambda: "")
+    monkeypatch.setattr(pa, "preflight_store_signing_key", lambda: None)
+    monkeypatch.setattr(pa, "preflight_signing", lambda require: None)
+    monkeypatch.setattr(pa, "_load_dotenv", lambda: None)
+    monkeypatch.setattr(pa, "ensure_store_env", lambda require_key=True: ("https://uefnducky.org", "k"))
+    monkeypatch.setattr(pa, "read_version", lambda: "1.2.3")
+    monkeypatch.setattr(pa, "written_notes", lambda version: None)
+
+    class _Reached(Exception):
+        pass
+
+    def reached(version, override):
+        raise _Reached  # the step after the commit
+
+    monkeypatch.setattr(pa, "find_setup_exe", reached)
+    pa._record_tested()
+    pa._record_phase("built", version="1.2.3", exe="Setup.exe")
+    monkeypatch.setattr(sys, "argv", ["publish_app.py", "--phase", "upload", "--notes-from-git"])
+    with pytest.raises(_Reached):
+        pa.main()
+    assert (pa._tested_sha() == "b" * 40) is not moved
+    assert bool(pa._passed_here("built")) is not moved
+
+
+def test_only_the_version_differs_reads_the_real_diff(pa, tmp_path, monkeypatch) -> None:
+    import subprocess
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path,
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    init = tmp_path / "ducky_app" / "frontend" / "__init__.py"
+    init.parent.mkdir(parents=True)
+    init.write_text('__version__ = "1.2.3"\n', encoding="utf-8")
+    (tmp_path / "app.py").write_text("a\n", encoding="utf-8")
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "built")
+    built = git("rev-parse", "HEAD")
+    monkeypatch.setattr(pa, "ROOT", tmp_path)
+    monkeypatch.setattr(pa, "INIT_PY", init)
+    init.write_text('__version__ = "1.2.4"\n', encoding="utf-8")
+    git("commit", "-q", "-am", "release")
+    assert pa._only_the_version_differs(built)
+    (tmp_path / "app.py").write_text("b\n", encoding="utf-8")
+    git("commit", "-q", "-am", "someone else's change")
+    assert not pa._only_the_version_differs(built)
+    assert not pa._only_the_version_differs("")
+
+
 def test_macos_artifacts_and_assets(pa, tmp_path, monkeypatch) -> None:
     mac = tmp_path / "macos"
     mac.mkdir()
