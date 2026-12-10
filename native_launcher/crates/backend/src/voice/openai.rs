@@ -24,10 +24,7 @@ const NO_GATEWAY: &str = "OpenAI speech needs the OpenAI gateway. Live voice can
 
 /// `"openai" in gateway_providers()`: a loaded plugin host contributes the OpenAI gateway.
 async fn openai_gateway() -> bool {
-    let Some(pool) = crate::plugins::pool() else { return false };
-    let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
-    let contributions = crate::plugins::panel_methods::merge_contributions(pool.broadcast("panel_method", asked, Duration::from_secs(10)).await);
-    contributions["llm_providers"].as_array().is_some_and(|rows| rows.iter().any(|row| pystr(&row["id"]).trim().eq_ignore_ascii_case("openai")))
+    crate::plugins::panel_methods::contributions().await["llm_providers"].as_array().is_some_and(|rows| rows.iter().any(|row| pystr(&row["id"]).trim().eq_ignore_ascii_case("openai")))
 }
 
 /// `_openai_key`: the gateway first, then the saved key.

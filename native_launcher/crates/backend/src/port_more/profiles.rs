@@ -12,7 +12,6 @@ use super::{Fields, Out};
 use crate::agent::turn::categories::{builtin_group_rows, enabled_builtin_group_ids};
 use crate::api::Api;
 use crate::mcp::servers;
-use crate::plugins::panel_methods::{forward, Route};
 use crate::port_mcp::Desktop;
 use crate::store::pyjson::pystr;
 
@@ -22,7 +21,7 @@ async fn desktop(api: &Arc<Api>) -> Desktop {
     let listed = crate::api::plugin_store::list_uefn_plugins(Arc::clone(api), Fields::new()).await.ok();
     let installed = listed.and_then(|v| v["plugins"].as_array().cloned()).unwrap_or_default();
     let Some(pool) = crate::plugins::pool() else { return Desktop { installed, ..Default::default() } };
-    let contrib = forward(Arc::clone(api), "get_uefn_plugin_contributions", Route::Every, Fields::new()).await.unwrap_or_default();
+    let contrib = crate::plugins::panel_methods::contributions().await;
     let mut registered: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for row in pool.list_tools().await {
         if let (Some(pid), Some(name)) = (row["plugin"].as_str().filter(|p| !p.is_empty()), row["name"].as_str()) {

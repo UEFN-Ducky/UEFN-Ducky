@@ -8,7 +8,7 @@
 //! every host, merged); their icons and live dropdowns (`options_from`) stay the hosts'.
 
 use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use serde_json::{json, Map, Value};
 
@@ -24,7 +24,7 @@ pub static BUILTIN: LazyLock<Vec<Value>> = LazyLock::new(|| serde_json::from_str
 /// What the enabled plugins add: `get_ui_contributions()` and `get_enabled_plugin_ids()`.
 #[derive(Default, Clone)]
 pub struct Plugins {
-    pub contrib: Value,
+    pub contrib: Arc<Value>,
     pub enabled: HashSet<String>,
 }
 
@@ -40,11 +40,9 @@ pub async fn plugins(api: &Api) -> Plugins {
 }
 
 /// Every plugin host's contributions, merged (`{}` while no host runs or answers).
-async fn contributions() -> Value {
-    let Some(pool) = crate::plugins::pool() else { return json!({}) };
-    let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
-    let merged = crate::plugins::panel_methods::merge_contributions(pool.broadcast("panel_method", asked, std::time::Duration::from_secs(10)).await);
-    if merged.get("ok") == Some(&Value::Bool(true)) { merged } else { json!({}) }
+async fn contributions() -> Arc<Value> {
+    let merged = crate::plugins::panel_methods::contributions().await;
+    if merged.get("ok") == Some(&Value::Bool(true)) { merged } else { Arc::new(json!({})) }
 }
 
 fn rows<'a>(contrib: &'a Value, key: &str) -> &'a [Value] {

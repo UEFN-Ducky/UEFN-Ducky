@@ -344,15 +344,8 @@ async fn apply_answer(args: &Value, identity: &Value) -> Value {
 async fn store_template_hint(template_id: &str) -> String {
     let parts: Vec<&str> = template_id.splitn(3, ':').collect();
     let (pid, bare) = if parts.len() == 3 && parts[0] == "plugin" { (parts[1], parts[2]) } else { ("", template_id) };
-    let contrib = match crate::plugins::pool() {
-        Some(pool) => {
-            let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
-            crate::plugins::panel_methods::merge_contributions(pool.broadcast("panel_method", asked, std::time::Duration::from_secs(10)).await)
-        }
-        None => json!({}),
-    };
-    let rows = contrib.get("verse_templates").and_then(Value::as_array).cloned().unwrap_or_default();
-    let row = rows.iter().filter_map(Value::as_object).find(|r| r.get("id").and_then(Value::as_str) == Some(bare) && (pid.is_empty() || r.get("plugin_id").and_then(Value::as_str) == Some(pid)));
+    let contrib = crate::plugins::panel_methods::contributions().await;
+    let row = contrib.get("verse_templates").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object).find(|r| r.get("id").and_then(Value::as_str) == Some(bare) && (pid.is_empty() || r.get("plugin_id").and_then(Value::as_str) == Some(pid)));
     if let Some(row) = row {
         let owner = row.get("plugin_id").map(pystr).unwrap_or_else(|| "None".into());
         return format!("{template_id} is a Store template from plugin '{owner}': call verse_template_apply(template_id='{template_id}') instead (this tool applies custom:… templates only)");

@@ -110,7 +110,7 @@ impl Desktop {
         let installed = listed.and_then(|v| v["plugins"].as_array().cloned()).unwrap_or_default();
         // ponytail: no host running reads as still loading, as Python's first call does.
         let Some(pool) = crate::plugins::pool() else { return Desktop { installed, ..Default::default() } };
-        let contrib = forward(Arc::clone(api), "get_uefn_plugin_contributions", Route::Every, Fields::new()).await.unwrap_or_default();
+        let contrib = crate::plugins::panel_methods::contributions().await;
         let mut registered: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for row in pool.list_tools().await {
             if let (Some(pid), Some(name)) = (row["plugin"].as_str().filter(|p| !p.is_empty()), row["name"].as_str()) {

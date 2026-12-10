@@ -138,16 +138,15 @@ async fn cleanup(writing: &Writing, verse_root: &Path, staged: &Staged) {
 /// The installed plugins' `verse_templates` rows (every host, once loaded), the ids asked
 /// for only.
 async fn templates(ids: &BTreeSet<String>) -> Vec<Map<String, Value>> {
-    let ask = || async {
-        let pool = crate::plugins::pool()?;
-        let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
-        Some(pool.broadcast("panel_method", asked, std::time::Duration::from_secs(10)).await)
-    };
-    let contrib = crate::plugins::panel_methods::loaded_contributions(ask, std::time::Duration::from_millis(250)).await;
-    let rows = contrib.get("verse_templates").and_then(Value::as_array).cloned().unwrap_or_default();
-    rows.into_iter()
-        .filter_map(|r| r.as_object().cloned())
+    let contrib = crate::plugins::panel_methods::loaded().await;
+    contrib
+        .get("verse_templates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
         .filter(|r| ids.is_empty() || ids.contains(&r.get("id").filter(|v| truthy(v)).map(pystr).unwrap_or_default()))
+        .cloned()
         .collect()
 }
 

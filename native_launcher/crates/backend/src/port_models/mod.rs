@@ -12,7 +12,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
@@ -22,7 +21,7 @@ use crate::agent::providers::models::{chat_model_choice, Catalog};
 use crate::agent::providers::{secrets, usage_log};
 use crate::agent::turn::state::RUNS;
 use crate::api::{Api, Method, Reach};
-use crate::plugins::panel_methods::{forward, merge_contributions, Route};
+use crate::plugins::panel_methods::{forward, Route};
 use crate::store::chat_messages::Save;
 use crate::store::pyjson::{int, pystr, repr, truthy};
 
@@ -102,10 +101,8 @@ async fn host(api: &Arc<Api>, method: &str, args: Value) -> Value {
 }
 
 /// `get_contributions()`: every host's, merged; `{}` with no host running.
-async fn contributions() -> Value {
-    let Some(pool) = crate::plugins::pool() else { return json!({}) };
-    let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
-    merge_contributions(pool.broadcast("panel_method", asked, Duration::from_secs(10)).await)
+async fn contributions() -> Arc<Value> {
+    crate::plugins::panel_methods::contributions().await
 }
 
 fn list_of(contrib: &Value, name: &str) -> Vec<Value> {
@@ -359,7 +356,7 @@ async fn catalog() -> Catalog {
 /// `normalize_coding_agent`: the agent a name or alias means; one no enabled plugin offers
 /// (or any, with no plugin host) is "ducky".
 async fn normalize_agent(value: &str) -> String {
-    let rows = list_of(&contributions().await, "llm_coding_agents");
+    let rows = list_of(&*contributions().await, "llm_coding_agents");
     let registrations = rows
         .iter()
         .map(|row| (agent_key(&pystr(&row["id"])), row["aliases"].as_array().cloned().unwrap_or_default()))

@@ -7,7 +7,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
@@ -84,13 +83,7 @@ fn media_link(data_dir: &Path, raw: &Value) -> Option<Value> {
 pub(super) async fn chat_tool_view(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
     let names: Vec<String> = args.get("tool_names").and_then(Value::as_array).into_iter().flatten().take(MAX_TOOLS).map(|n| text(Some(n)).trim().to_string()).collect();
     let paths = args.get("paths").and_then(Value::as_array).cloned().unwrap_or_default();
-    let contrib = match crate::plugins::pool() {
-        Some(pool) if names.iter().any(|n| !n.is_empty()) => {
-            let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
-            crate::plugins::panel_methods::merge_contributions(pool.broadcast("panel_method", asked, Duration::from_secs(10)).await)
-        }
-        _ => json!({}),
-    };
+    let contrib = if names.iter().any(|n| !n.is_empty()) { crate::plugins::panel_methods::contributions().await } else { Arc::new(json!({})) };
     let data_dir = api.repos.data_dir().to_path_buf();
     let view = tokio::task::spawn_blocking(move || {
         let mut tools = Map::new();

@@ -11,7 +11,6 @@ pub mod reference;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::extract::Path;
 use axum::routing::post;
@@ -34,13 +33,7 @@ pub(crate) fn text(value: Option<&Value>) -> String {
 /// once they have loaded their plugins; enabled plugins only, as the hosts list them.
 /// No host running is no sources.
 pub async fn sources(key: &str) -> Vec<Value> {
-    let ask = || async {
-        let pool = crate::plugins::pool()?;
-        let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
-        Some(pool.broadcast("panel_method", asked, Duration::from_secs(10)).await)
-    };
-    let merged = crate::plugins::panel_methods::loaded_contributions(ask, Duration::from_millis(250)).await;
-    merged.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
+    crate::plugins::panel_methods::loaded().await.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
 /// Each source's answer, in order: `call_panel_rpc(plugin_id, rpc, {})` in its host.

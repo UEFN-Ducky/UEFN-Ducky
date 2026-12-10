@@ -15,7 +15,6 @@ use serde_json::{json, Map, Value};
 use crate::agent::providers::models::{resolve_model_strict, Catalog};
 use crate::api::chats::for_teams::{agent_profile, normalize_profile};
 use crate::api::{settings, uuid4, Api};
-use crate::plugins::panel_methods::{forward, Route};
 use crate::store::duckies;
 use crate::store::pyjson::{pystr, repr, truthy};
 use crate::tools::core::{arg_bool, arg_str, text, tool_json};
@@ -151,8 +150,8 @@ async fn current(api: &Arc<Api>) -> Result<Value, String> {
 }
 
 /// `get_uefn_plugin_contributions` of every plugin host; nothing when none answers.
-async fn contributions(api: &Arc<Api>) -> Value {
-    forward(Arc::clone(api), "get_uefn_plugin_contributions", Route::Every, Fields::new()).await.unwrap_or_else(|_| json!({}))
+async fn contributions(_api: &Arc<Api>) -> Arc<Value> {
+    crate::plugins::panel_methods::contributions().await
 }
 
 async fn writes_blocked(api: &Arc<Api>) -> Option<&'static str> {
@@ -387,7 +386,7 @@ pub async fn ducky_appearance_get(args: Value, _who: Value) -> Value {
     let out = async {
         let api = app()?;
         let current = current(api).await?;
-        let catalog = build_catalog(&contributions(api).await, &current);
+        let catalog = build_catalog(&*contributions(api).await, &current);
         Ok::<_, String>(json!({"ok": true, "appearance": current, "catalog": catalog}))
     };
     answer(out.await.unwrap_or_else(|error| json!({"ok": false, "error": error})), &args)
@@ -402,7 +401,7 @@ pub async fn ducky_appearance_set(args: Value, _who: Value) -> Value {
         let patch = Patch::from(&args);
         let current = current(api).await?;
         let picks = patch.effect_id.as_deref().is_some_and(|id| !id.is_empty()) || patch.skin_id.as_deref().is_some_and(|id| !id.is_empty());
-        let catalog = if picks { build_catalog(&contributions(api).await, &current) } else { json!({}) };
+        let catalog = if picks { build_catalog(&*contributions(api).await, &current) } else { json!({}) };
         let next = merge_appearance(&current, &catalog, &patch)?;
         if arg_bool(&args, "dry_run") {
             return Ok(json!({"ok": true, "dry_run": true, "before": current, "after": next}));
@@ -429,7 +428,7 @@ pub async fn ducky_appearance_profile(args: Value, _who: Value) -> Value {
     let out = async {
         let api = app()?;
         let current = current(api).await?;
-        let profiles = build_catalog(&contributions(api).await, &current)["profiles"].as_array().cloned().unwrap_or_default();
+        let profiles = build_catalog(&*contributions(api).await, &current)["profiles"].as_array().cloned().unwrap_or_default();
         if act == "list" {
             return Ok(json!({"ok": true, "active": current["active_profile_id"], "profiles": profiles}));
         }

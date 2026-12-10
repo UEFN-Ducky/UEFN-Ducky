@@ -4,7 +4,8 @@
 //! the host that runs its plugin; its pushes come back as the host's event lines.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
 
@@ -110,12 +111,97 @@ pub async fn forward(_api: Arc<Api>, method: &str, route: Route, args: Map<Strin
     let Some(pool) = pool() else { return Ok(json!({"ok": false, "error": NOT_RUNNING})) };
     let plugin_id = args.get("plugin_id").and_then(Value::as_str).unwrap_or_default().to_string();
     let fields = json!({"method": method, "args": args});
+    if method == "get_uefn_plugin_contributions" {
+        return Ok((*contributions().await).clone());
+    }
     let answer = match route {
         Route::Plugin => pool.for_plugin(&plugin_id).call("panel_method", fields, PANEL_LIMIT).await,
         Route::Shared => pool.shared.call("panel_method", fields, PANEL_LIMIT).await,
         Route::Every => Ok(merge_contributions(pool.broadcast("panel_method", fields, PANEL_LIMIT).await)),
     };
+    if changes_plugins(method) {
+        plugins_changed();
+    }
     Ok(answer.unwrap_or_else(|error| json!({"ok": false, "error": error})))
+}
+
+/// A call after which the hosts' plugins (so their contributions) may differ: install,
+/// update, remove, enable, disable, reload, and the AI plugin drafts' own ops.
+fn changes_plugins(method: &str) -> bool {
+    matches!(method, "duckyos_store_download" | "install_uefn_plugin_bytes" | "set_uefn_plugin_enabled" | "uninstall_uefn_plugin" | "reload_uefn_plugin" | "update_agent_plugin")
+        || method.starts_with("ai_plugin_")
+}
+
+/// Plugin changes seen since start; with the hosts' start counts it stamps the kept answer.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+static KEPT: Kept = Kept::new();
+
+/// The next [`contributions`] asks the hosts again.
+pub fn plugins_changed() {
+    CHANGES.fetch_add(1, Ordering::SeqCst);
+}
+
+/// One merged `get_uefn_plugin_contributions` answer, kept while its stamp holds. A plugin's
+/// panel text (its css and js) is in it, so each caller asking for its own copy filled the
+/// backend with them.
+pub struct Kept {
+    held: Mutex<Option<(u64, Arc<Value>)>>,
+    sized: std::sync::Once,
+}
+
+impl Kept {
+    pub const fn new() -> Kept {
+        Kept { held: Mutex::new(None), sized: std::sync::Once::new() }
+    }
+
+    /// The kept answer when `stamp` still matches, else `ask`'s, merged. Kept only when it
+    /// is ok and no host still loads; the bool is "a host still loads".
+    // ponytail: two callers racing a stale stamp both ask; one lock across the ask if that shows up.
+    pub async fn get<F, Fut>(&self, stamp: u64, ask: F) -> (Arc<Value>, bool)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<Result<Value, String>>>,
+    {
+        if let Some((at, value)) = self.held.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if *at == stamp {
+                return (Arc::clone(value), false);
+            }
+        }
+        let answers = ask().await;
+        let loading = answers.iter().any(|a| matches!(a, Ok(v) if v.get("error").and_then(Value::as_str) == Some("plugins_loading")));
+        let merged = Arc::new(merge_contributions(answers));
+        if !loading && merged.get("ok") == Some(&Value::Bool(true)) {
+            self.sized.call_once(|| eprintln!("plugin contributions: {} bytes, kept until a plugin changes", merged.to_string().len()));
+            *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamp, Arc::clone(&merged)));
+        }
+        (merged, loading)
+    }
+}
+
+/// Every host's `get_uefn_plugin_contributions`, merged, asked once per plugin change or host
+/// start; `{}` with no host. May be a host's `plugins_loading` (never kept): [`loaded`] waits.
+pub async fn contributions() -> Arc<Value> {
+    contributions_now().await.0
+}
+
+async fn contributions_now() -> (Arc<Value>, bool) {
+    let Some(pool) = pool() else { return (Arc::new(json!({})), false) };
+    let starts = std::iter::once(&pool.shared).chain(pool.own.values()).map(|host| host.starts.load(Ordering::SeqCst)).sum::<u64>();
+    let stamp = starts.wrapping_add(CHANGES.load(Ordering::SeqCst));
+    let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
+    KEPT.get(stamp, || pool.broadcast("panel_method", asked, std::time::Duration::from_secs(10))).await
+}
+
+/// [`contributions`] once no host answers `plugins_loading` (Python's lookup waits for the
+/// load with no time limit too).
+pub async fn loaded() -> Arc<Value> {
+    loop {
+        let (value, loading) = contributions_now().await;
+        if !loading {
+            return value;
+        }
+        tokio::time::sleep(LOAD_POLL).await;
+    }
 }
 
 /// `update_agent_plugin`: the permissions pop-up's Update. The shared host installs the
@@ -206,34 +292,11 @@ pub fn merge_contributions(answers: Vec<Result<Value, String>>) -> Value {
 /// or `{error}`. The panels are every host's `ui_panels` (enabled plugins only, as the
 /// hosts list them), read once the hosts have loaded them ([`loaded_contributions`]).
 pub async fn plugin_panel(item_id: &str) -> Value {
-    let ask = || async {
-        let pool = pool()?;
-        let asked = json!({"method": "get_uefn_plugin_contributions", "args": {}});
-        Some(pool.broadcast("panel_method", asked, std::time::Duration::from_secs(10)).await)
-    };
-    pick_panel(&loaded_contributions(ask, LOAD_POLL).await, item_id)
+    pick_panel(&*loaded().await, item_id)
 }
 
 /// How often a lookup asks again while a host still loads its plugins.
 const LOAD_POLL: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// Every host's contributions, merged, once none answers `plugins_loading`. Python's
-/// lookup (`get_contributions` → `ensure_plugins_loaded()`) waits for the load with no
-/// time limit; this waits the same. A host that stops or fails answers an error, not
-/// `plugins_loading`, so it ends the wait; no host running is `{}`.
-pub async fn loaded_contributions<F, Fut>(mut ask: F, every: std::time::Duration) -> Value
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Option<Vec<Result<Value, String>>>>,
-{
-    loop {
-        let Some(answers) = ask().await else { return json!({}) };
-        if !answers.iter().any(|a| matches!(a, Ok(v) if v.get("error").and_then(Value::as_str) == Some("plugins_loading"))) {
-            return merge_contributions(answers);
-        }
-        tokio::time::sleep(every).await;
-    }
-}
 
 /// The tick gate's plugin checks (`plugin_host/tick_checks.plugin_issues`: hidden
 /// characters, the `backend/*.py` import scan, the `plugin.json` rules and refs) on these
@@ -315,21 +378,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lookup_made_while_the_hosts_load_answers_once_they_have() {
-        let loading = json!({"ok": false, "error": "plugins_loading"});
-        let loaded = json!({"ok": true, "ui_panels": [{"plugin_id": "kit", "id": "main", "title": "Kit"}]});
-        let mut asked = 0;
-        let ask = || {
-            asked += 1;
-            let answers = if asked < 3 { vec![Ok(json!({"ok": true, "ui_panels": []})), Ok(loading.clone())] } else { vec![Ok(loaded.clone())] };
-            async move { Some(answers) }
+    async fn contributions_are_asked_once_per_plugin_change() {
+        let kept = Kept::new();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let ok = json!({"ok": true, "llm_providers": [{"id": "openai"}], "ui_panels": [{"css": "x".repeat(1000)}]});
+        let ask = |answer: Value| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            async move { vec![Ok(answer)] }
         };
-        let contrib = loaded_contributions(ask, std::time::Duration::ZERO).await;
-        assert_eq!(asked, 3);
-        assert_eq!(pick_panel(&contrib, "kit"), json!({"plugin_id": "kit", "panel_id": "main", "title": "Kit"}));
-        // No host running: nothing to wait for, the refusal.
-        assert_eq!(pick_panel(&loaded_contributions(|| async { None }, std::time::Duration::ZERO).await, "kit"), json!({"error": "plugin 'kit' has no panel"}));
-        // A stopped host ends the wait too.
-        assert_eq!(loaded_contributions(|| async { Some(vec![Err("stopped".to_string())]) }, std::time::Duration::ZERO).await, json!({"ok": false, "error": "stopped"}));
+        let mut first = None;
+        for _ in 0..100 {
+            let (value, loading) = kept.get(7, || ask(ok.clone())).await;
+            assert!(!loading);
+            assert_eq!(value["llm_providers"][0]["id"], "openai");
+            let first = first.get_or_insert_with(|| Arc::clone(&value));
+            assert!(Arc::ptr_eq(first, &value), "one copy, shared");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "100 calls, 1 broadcast");
+        // A plugin change (or a host start) moves the stamp: the next call asks again.
+        kept.get(8, || ask(ok.clone())).await;
+        kept.get(8, || ask(ok.clone())).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        // A loading answer is handed back, never kept.
+        let fresh = Kept::new();
+        let loading_answer = json!({"ok": false, "error": "plugins_loading"});
+        for _ in 0..2 {
+            let (value, loading) = fresh.get(1, || ask(loading_answer.clone())).await;
+            assert!(loading);
+            assert_eq!(*value, loading_answer);
+        }
+        // Nor is a shared answer while an isolated host still loads.
+        let (_, loading) = fresh.get(1, || async { vec![Ok(json!({"ok": true})), Ok(json!({"ok": false, "error": "plugins_loading"}))] }).await;
+        assert!(loading);
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+        assert!(changes_plugins("set_uefn_plugin_enabled") && changes_plugins("ai_plugin_install") && !changes_plugins("plugin_cache_get"));
     }
 }
