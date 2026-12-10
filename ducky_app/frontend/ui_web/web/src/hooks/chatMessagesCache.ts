@@ -20,8 +20,12 @@ export interface CachedChatMessagesState {
   run?: RunState;
 }
 
-const MAX_CACHED_CHATS = 24;
-const MAX_IDLE_BYTES = 16 * 1024 * 1024;
+// Kept chats stay under 8 MB of real memory: the estimate counts payload, and the
+// objects around it (V8 headers, hidden classes) can about double it, so 4 MB estimated.
+// ponytail: a fixed 2x for overhead; measure with the window report's cached_chat_mb
+// against js_heap_mb if this cache shows up again.
+const MAX_CACHED_CHATS = 8;
+const MAX_IDLE_BYTES = 4 * 1024 * 1024;
 const cache = new Map<string, { state: CachedChatMessagesState; bytes: number }>();
 // Reducer messages and arrays are immutable. Weak keys avoid making the
 // accounting itself retain evicted conversations, or rescanning on each delta.
@@ -85,13 +89,10 @@ export function setCachedChatMessages(chatId: string, state: CachedChatMessagesS
   if (!state.optimisticRunning && bytes > MAX_IDLE_BYTES) return;
   cache.set(chatId, { state, bytes });
   if (!state.optimisticRunning) idleBytes += bytes;
-  while (cache.size > MAX_CACHED_CHATS) {
-    clearCachedChatMessages(cache.keys().next().value!);
-  }
-  // A live stream may not yet be persisted; preserve its existing snapshot
-  // behavior. Completed histories can always be loaded again from the backend.
+  // Oldest first. A live stream may not yet be persisted, so a running chat is never
+  // dropped; completed histories can always be loaded again from the backend.
   for (const [id, entry] of cache) {
-    if (idleBytes <= MAX_IDLE_BYTES) break;
+    if (cache.size <= MAX_CACHED_CHATS && idleBytes <= MAX_IDLE_BYTES) break;
     if (!entry.state.optimisticRunning) clearCachedChatMessages(id);
   }
 }

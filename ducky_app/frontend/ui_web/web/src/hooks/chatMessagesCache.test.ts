@@ -14,7 +14,7 @@ describe("chat snapshot retention", () => {
 
   it("evicts by estimated bytes before reaching the conversation count limit", async () => {
     const cache = await import("./chatMessagesCache");
-    const large = "x".repeat(4_500_000);
+    const large = "x".repeat(1_200_000);
     cache.setCachedChatMessages("older", snapshot(large));
     cache.setCachedChatMessages("newer", snapshot(large));
     expect(cache.getCachedChatMessages("older")).toBeUndefined();
@@ -42,23 +42,36 @@ describe("chat snapshot retention", () => {
     expect(cache.getCachedChatMessages("large-tool")).toBeUndefined();
   });
 
-  it("refreshes recency on reads and keeps the existing 24-chat cap", async () => {
+  it("refreshes recency on reads and keeps an 8-chat cap", async () => {
     const cache = await import("./chatMessagesCache");
-    for (let i = 0; i < 24; i++) cache.setCachedChatMessages(`${i}`, snapshot());
+    for (let i = 0; i < 8; i++) cache.setCachedChatMessages(`${i}`, snapshot());
     cache.getCachedChatMessages("0");
-    cache.setCachedChatMessages("24", snapshot());
+    cache.setCachedChatMessages("8", snapshot());
     expect(cache.getCachedChatMessages("1")).toBeUndefined();
     expect(cache.getCachedChatMessages("0")).toBeDefined();
   });
 
   it("updates accounting on replacement and explicit deletion", async () => {
     const cache = await import("./chatMessagesCache");
-    cache.setCachedChatMessages("a", snapshot("x".repeat(4_500_000)));
+    cache.setCachedChatMessages("a", snapshot("x".repeat(1_200_000)));
     cache.setCachedChatMessages("a", snapshot());
-    cache.setCachedChatMessages("b", snapshot("x".repeat(4_500_000)));
+    cache.setCachedChatMessages("b", snapshot("x".repeat(1_200_000)));
     expect(cache.getCachedChatMessages("a")).toBeDefined();
     cache.clearCachedChatMessages("b");
-    cache.setCachedChatMessages("c", snapshot("x".repeat(4_500_000)));
+    cache.setCachedChatMessages("c", snapshot("x".repeat(1_200_000)));
     expect(cache.getCachedChatMessages("a")).toBeDefined();
+  });
+
+  it("after ten 2 MB chats keeps under 8 MB and still keeps the running one", async () => {
+    const cache = await import("./chatMessagesCache");
+    const running = snapshot("r".repeat(1_000_000), true);
+    cache.setCachedChatMessages("running", running);
+    for (let i = 0; i < 10; i++) cache.setCachedChatMessages(`chat${i}`, snapshot("x".repeat(1_000_000)));
+    // Ten more small chats push the count cap past the running chat, the oldest entry.
+    for (let i = 0; i < 10; i++) cache.setCachedChatMessages(`small${i}`, snapshot());
+    const stats = cache.cachedChatStats();
+    expect(stats.bytes).toBeLessThan(8 * 1024 * 1024);
+    expect(stats.chats).toBeLessThanOrEqual(8);
+    expect(cache.getCachedChatMessages("running")).toBe(running);
   });
 });
