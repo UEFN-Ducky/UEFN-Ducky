@@ -155,6 +155,26 @@ def test_secrets_rows_are_dpapi_blobs_and_import_legacy_file(tmp_path: Path) -> 
     assert secrets.load_keys() == {"openai": "sk-new"}
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="DPAPI")
+def test_a_key_another_process_saved_is_read_at_once(tmp_path: Path) -> None:
+    # Dec 10 2026: the plugin host kept the keys it read at start, so an OpenAI key added in
+    # Settings (the app writes the row) was "not set up" to ducky_generate_image until Ducky
+    # restarted, and a replaced key kept going out (401).
+    from backend.agent import accounts, secrets
+    from backend.store.repos import secrets as repo
+
+    _root(tmp_path)
+    secrets.clear_memory_cache()
+    assert secrets.get_key("openai") is None  # this process has read its keys now
+    repo.set_blob("openai", secrets.protect_text("sk-added"))
+    assert secrets.get_key("openai") == "sk-added"
+    assert secrets.has_key("openai")
+    repo.set_blob("openai", secrets.protect_text("sk-replaced"))
+    assert accounts.account_key("openai", "default") == "sk-replaced"
+    repo.delete("openai")
+    assert secrets.get_key("openai") is None
+
+
 # --------------------------------------------------------------------------- projects
 
 

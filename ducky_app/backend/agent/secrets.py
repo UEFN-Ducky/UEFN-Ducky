@@ -334,6 +334,13 @@ def clear_key(provider: str) -> None:
 
 
 def get_key(provider: str) -> str | None:
+    """The key as stored now. A key saved in Settings after this process started counts at
+    once: the plugin host lives as long as the app, and its start-time copy called a new
+    OpenAI key "not set up" and kept sending a replaced one (401) until Ducky restarted."""
+    return get_key_fresh(provider)
+
+
+def _cached_key(provider: str) -> str | None:
     return load_keys().get(provider)
 
 
@@ -349,7 +356,7 @@ def get_key_fresh(provider: str) -> str | None:
     ponytail: the files backend / non-Windows keep the process cache.
     """
     if not (_dpapi_available() and _use_db()):
-        return get_key(provider)
+        return _cached_key(provider)
     try:
         from backend.store.importers import phase1
         from backend.store.repos import secrets as repo
@@ -357,7 +364,7 @@ def get_key_fresh(provider: str) -> str | None:
         phase1.ensure("secrets")
         blob = repo.get_blob(provider)
     except (OSError, RuntimeError):
-        return get_key(provider)
+        return _cached_key(provider)
     if blob is None:
         _FRESH.pop(provider, None)
         return None
