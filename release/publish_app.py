@@ -271,8 +271,9 @@ def commit_subjects_since_release() -> list[str]:
 _PRIVATE_SUBJECT = re.compile(r"team[ _-]?engine|sync[ -]engine", re.IGNORECASE)
 # Nor is anything a commit marks as internal, or the app's own counting: a subject that
 # opens "Internal: …" or "Usage: …" stays out (1.2.497's notes told people "a new PC's
-# first open is sent right away").
-_INTERNAL_SUBJECT = re.compile(r"^\s*(internal|usage|usage stats|analytics)\s*:", re.IGNORECASE)
+# first open is sent right away"). How the release itself is made ("Release: …", "GitHub
+# release: …") is no news to the people updating either.
+_INTERNAL_SUBJECT = re.compile(r"^\s*(internal|usage|usage stats|analytics|release|github release)\s*:", re.IGNORECASE)
 
 
 def public_subjects(subjects: list[str]) -> list[str]:

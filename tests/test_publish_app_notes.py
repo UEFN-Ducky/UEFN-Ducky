@@ -82,6 +82,8 @@ def test_commits_marked_internal_or_about_the_apps_own_counting_stay_out_of_the_
         "Usage: a new PC's first open is sent right away, not a minute in",
         "Internal: Setup says whether the app came up after \"Open UEFN Ducky\"",
         "analytics : the first start is counted once",
+        "GitHub release: the Linux tests are one of its jobs",
+        "Release: an upload whose rebase pulled in other commits records nothing",
         "Memory usage: the chat list no longer keeps closed chats",
         "Teams: members get the model the person asked for, not another program",
     ])
