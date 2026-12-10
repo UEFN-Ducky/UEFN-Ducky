@@ -52,7 +52,8 @@ const HTTP_AGENTS: &[&str] = &["claude_code"];
 /// A run of an [`HTTP_AGENTS`] agent reaches `origin/mcp/<run>` itself, no relay process.
 /// Anything else keeps its stdio block: another agent, a config with no run (an IDE's
 /// outlives every run and its token), or no `/mcp` served (`origin` None).
-fn http_block(uefn: &Map<String, Value>, origin: Option<&str>) -> Option<Value> {
+/// Python's runner asks for it through `POST /mcp/run` (`mcp::server`).
+pub fn http_block(uefn: &Map<String, Value>, origin: Option<&str>) -> Option<Value> {
     let env = uefn.get("env").and_then(Value::as_object)?;
     let read = |key: &str| env.get(key).and_then(Value::as_str).map(str::trim).unwrap_or_default();
     if !HTTP_AGENTS.contains(&read("DUCKY_CODING_AGENT")) || read("DUCKY_RUN_ID").is_empty() {

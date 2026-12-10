@@ -612,7 +612,25 @@ struct Served {
 /// merge this outside the no-freeze guard, as the build and sign-in routes are.
 pub fn router(api: Arc<Api>) -> Router {
     let served = Served { sessions: Arc::default(), api };
-    Router::new().route("/mcp", post(post_mcp).delete(delete_mcp)).route("/mcp/{run}", post(post_run).delete(delete_run)).with_state(served)
+    Router::new()
+        .route("/mcp", post(post_mcp).delete(delete_mcp))
+        // A static segment wins over `{run}`; run ids start with `r-`, so none is `run`.
+        .route("/mcp/run", post(post_run_block))
+        .route("/mcp/{run}", post(post_run).delete(delete_run))
+        .with_state(served)
+}
+
+/// `POST /mcp/run` `{"uefn": <a run's stamped stdio block>}` -> `{"block": <its /mcp/<run>
+/// block, or null>}`: Python's runner writes the run's config, the rule of who gets HTTP
+/// stays here (`agent::cli::mcp::http_block`). Answering proves `/mcp` is served.
+async fn post_run_block(headers: HeaderMap, body: Bytes) -> Response {
+    if !allowed(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let origin = crate::plugins::ORIGIN.get().map(String::as_str);
+    let block = asked["uefn"].as_object().and_then(|uefn| crate::agent::cli::mcp::http_block(uefn, origin));
+    Json(json!({"block": block})).into_response()
 }
 
 /// A run's caller: from this PC, with the run's token; else the status that refuses it.
@@ -873,6 +891,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The app's `/mcp` token, set once for every test that needs one (`allowed` lets any
+    /// caller in while it is empty).
+    fn app_token() -> String {
+        let mut token = lock(&TOKEN);
+        if token.is_empty() {
+            *token = "test-app-token".into();
+        }
+        token.clone()
+    }
+
+    #[tokio::test]
+    async fn the_runner_gets_a_runs_http_block_and_it_reaches_the_tools() {
+        let dir = std::env::temp_dir().join(format!("ducky-runblock-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let _ = crate::plugins::ORIGIN.set(base.clone()); // another test may have set it first
+        tokio::spawn(async move { axum::serve(listener, router(api)).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ask = |token: String, uefn: Value| client.post(format!("{base}/mcp/run")).header(TOKEN_HEADER, token).body(json!({"uefn": uefn}).to_string()).send();
+        let block_for = |env: Value| {
+            let ask = &ask;
+            async move { serde_json::from_slice::<Value>(&ask(app_token(), json!({"command": "ducky.exe", "env": env})).await.unwrap().bytes().await.unwrap()).unwrap()["block"].clone() }
+        };
+        let claude = json!({"DUCKY_CODING_AGENT": "claude_code", "DUCKY_RUN_ID": "r1", "DUCKY_CONV_ID": "c1"});
+        app_token();
+        assert_eq!(ask("wrong".into(), json!({"env": claude.clone()})).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(block_for(json!({"DUCKY_CODING_AGENT": "codex", "DUCKY_RUN_ID": "r1"})).await, Value::Null);
+        assert_eq!(block_for(json!({"DUCKY_CODING_AGENT": "claude_code"})).await, Value::Null, "no run id");
+
+        let block = block_for(claude).await;
+        assert_eq!(block["type"], "http");
+        // This server's address, whatever origin the process kept.
+        let url = block["url"].as_str().unwrap();
+        let url = format!("{base}{}", &url[url.find("/mcp/r-").expect("a run url")..]);
+        let bearer = block["headers"]["Authorization"].as_str().unwrap().to_string();
+        let post = |sid: &str, msg: Value| {
+            let mut request = client.post(&url).header(axum::http::header::AUTHORIZATION, &bearer).body(msg.to_string());
+            if !sid.is_empty() {
+                request = request.header(SESSION_HEADER, sid);
+            }
+            request.send()
+        };
+        let joined = post("", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).await.unwrap();
+        let sid = joined.headers()[SESSION_HEADER].to_str().unwrap().to_string();
+        let listed: Value = serde_json::from_slice(&post(&sid, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await.unwrap().bytes().await.unwrap()).unwrap();
+        assert!(listed["result"]["tools"].as_array().is_some_and(|tools| !tools.is_empty()), "{listed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn content_type(headers: &HeaderMap) -> &str {
         headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default()
     }
@@ -921,7 +990,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router(api)).await });
-        let state = json!({"url": url, "token": lock(&TOKEN).clone(), "pid": std::process::id()});
+        let state = json!({"url": url, "token": app_token(), "pid": std::process::id()});
         std::fs::write(dir.join(PUBLISHED), state.to_string()).unwrap();
         let answer = stdio.answer(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"})).await.unwrap();
         assert_eq!(answer["result"], json!({}), "{answer}");

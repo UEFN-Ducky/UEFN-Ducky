@@ -250,6 +250,74 @@ def test_a_windowless_bridge_is_never_wrapped_in_node(monkeypatch, tmp_path) -> 
     assert mcp_inject._windows_hidden_bridge_block(console)["command"] == "C:/node/node.exe"
 
 
+def _run_config(monkeypatch, tmp_path: Path) -> dict:
+    """The config a Claude Code run writes with ``tmp_path`` as Ducky's data folder."""
+    bridge = {"type": "stdio", "command": "C:/D/Ducky-Backend.exe", "args": ["mcp"], "env": {}}
+    monkeypatch.setattr(mcp_inject, "build_uefn_server_block", lambda _s, own_run=False: dict(bridge))
+    monkeypatch.setattr(mcp_inject, "default_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(mcp_inject.shutil, "which", lambda *_: None)
+    ctx = RunContext(run_id="run-a", conv_id="chat-a", coding_agent="claude_code")
+    path = mcp_inject.write_uefn_mcp_config(conv_id="chat-a", settings=object(), identity=ctx)
+    return json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["uefn"]
+
+
+def _stub_app(tmp_path: Path, answer: dict) -> tuple[list, object]:
+    """A stand-in for the app's ``/mcp/run`` behind a ``rust_mcp.json``; what it was asked."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    asked: list = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - http.server's name
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            asked.append((self.path, self.headers.get("x-ducky-mcp-token"), body))
+            data = json.dumps(answer).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/mcp"
+    (tmp_path / "rust_mcp.json").write_text(json.dumps({"url": url, "token": "tok", "pid": 1}), encoding="utf-8")
+    return asked, server
+
+
+def test_a_run_writes_the_apps_http_block_in_place_of_the_relay(monkeypatch, tmp_path: Path) -> None:
+    block = {"type": "http", "url": "http://127.0.0.1:4399/mcp/r-1", "headers": {"Authorization": "Bearer b"}}
+    asked, server = _stub_app(tmp_path, {"block": block})
+    try:
+        assert _run_config(monkeypatch, tmp_path) == block
+    finally:
+        server.shutdown()
+        server.server_close()
+    path, token, body = asked[0]
+    assert (path, token) == ("/mcp/run", "tok")
+    # The app judges the stamped block: the run and the agent ride on its env.
+    assert body["uefn"]["env"]["DUCKY_RUN_ID"] == "run-a"
+    assert body["uefn"]["env"]["DUCKY_CODING_AGENT"] == "claude_code"
+
+
+def test_a_run_keeps_the_relay_when_the_app_cannot_give_http(monkeypatch, tmp_path: Path) -> None:
+    # No rust_mcp.json.
+    assert _run_config(monkeypatch, tmp_path)["command"] == "C:/D/Ducky-Backend.exe"
+    # The app says no (an agent it keeps on stdio).
+    _, server = _stub_app(tmp_path, {"block": None})
+    try:
+        assert _run_config(monkeypatch, tmp_path)["command"] == "C:/D/Ducky-Backend.exe"
+    finally:
+        server.shutdown()
+        server.server_close()
+    # The app is gone: the connection is refused.
+    assert _run_config(monkeypatch, tmp_path)["command"] == "C:/D/Ducky-Backend.exe"
+
+
 def test_bridge_adapter_imports_no_backend_or_engines() -> None:
     import subprocess
     import sys

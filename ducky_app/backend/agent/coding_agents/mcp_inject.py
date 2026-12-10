@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import tempfile
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -121,6 +122,31 @@ def stamp_mcp_identity(
     return uefn
 
 
+_RUST_MCP_FILE = "rust_mcp.json"  # mcp::server::PUBLISHED: {url, token, pid}
+_RUN_BLOCK_TIMEOUT_S = 3.0
+
+
+def _http_run_block(uefn: dict[str, Any]) -> dict[str, Any] | None:
+    """The app's ``/mcp/<run>`` block for this stamped run, so the agent reaches the tools with
+    no relay process; None keeps the relay (no app, an error, or an agent the app's rule leaves
+    on stdio: who gets HTTP is decided in Rust, ``agent::cli::mcp::http_block``)."""
+    try:
+        state = json.loads((default_app_data_dir() / _RUST_MCP_FILE).read_text(encoding="utf-8"))
+        url, token = str(state["url"]).rstrip("/"), str(state["token"])
+        request = urllib.request.Request(
+            f"{url}/run",
+            data=json.dumps({"uefn": uefn}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "x-ducky-mcp-token": token},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=_RUN_BLOCK_TIMEOUT_S) as response:
+            block = json.loads(response.read().decode("utf-8")).get("block")
+    except Exception:
+        return None
+    return block if isinstance(block, dict) else None
+
+
 def write_uefn_mcp_config(
     *,
     conv_id: str = "",
@@ -147,6 +173,10 @@ def write_uefn_mcp_config(
     host_env = bool(uefn_env) and isinstance(uefn, dict)
     if host_env:
         uefn["env"] = {**(uefn.get("env") or {}), **uefn_env}
+    if isinstance(uefn, dict) and str((uefn.get("env") or {}).get("DUCKY_RUN_ID") or "").strip():
+        http = _http_run_block(uefn)
+        if http is not None:
+            servers["uefn"] = http
     payload = {"mcpServers": servers}
     prefix = f"uefn-mcp-{(conv_id or 'session')[:12]}."
     fd, name = tempfile.mkstemp(prefix=prefix, suffix=".json", dir=str(coding_agents_tmp_dir()))
