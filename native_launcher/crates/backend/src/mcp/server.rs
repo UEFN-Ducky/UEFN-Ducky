@@ -627,7 +627,7 @@ fn run_caller(run: &str, parts: &axum::http::request::Parts) -> Result<Value, St
 
 async fn post_run(State(served): State<Served>, axum::extract::Path(run): axum::extract::Path<String>, parts: axum::http::request::Parts, body: Bytes) -> Response {
     match run_caller(&run, &parts) {
-        Ok(identity) => answer_mcp(served, &format!("{run}/"), Some(identity), &parts.headers, body).await,
+        Ok(identity) => answer_mcp(served, &format!("{run}/"), Some(identity), &parts.headers, body, Some(CALL_KEEP_ALIVE)).await,
         Err(status) => status.into_response(),
     }
 }
@@ -647,12 +647,27 @@ async fn post_mcp(State(served): State<Served>, headers: HeaderMap, body: Bytes)
     if !allowed(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    answer_mcp(served, "", None, &headers, body).await
+    // The relay reads one JSON body (`Stdio::send`) and waits without a limit.
+    answer_mcp(served, "", None, &headers, body, None).await
+}
+
+/// How often a running call on `/mcp/<run>` sends a comment line: a CLI's `fetch` drops a
+/// request that has sent nothing for 300 s.
+const CALL_KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+/// A call's answer as `text/event-stream`: the headers at once, `:` every `every` while
+/// `work` runs, then one `message` event with the answer. The stream owns `work`: a caller
+/// that hangs up drops it, as a dying relay does.
+fn call_stream(work: impl std::future::Future<Output = Value> + Send + 'static, every: Duration) -> Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    let event = async move { Ok::<_, std::convert::Infallible>(Event::default().event("message").data(work.await.to_string())) };
+    Sse::new(futures_util::stream::once(event)).keep_alive(KeepAlive::new().interval(every)).into_response()
 }
 
 /// One message to an agent's session (`prefix` + its session id); a new session runs as
 /// `identity`, else as the identity header says.
-async fn answer_mcp(Served { sessions, api }: Served, prefix: &str, identity: Option<Value>, headers: &HeaderMap, body: Bytes) -> Response {
+/// `keep_alive`: a `tools/call` request answers as [`call_stream`] with that interval.
+async fn answer_mcp(Served { sessions, api }: Served, prefix: &str, identity: Option<Value>, headers: &HeaderMap, body: Bytes, keep_alive: Option<Duration>) -> Response {
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}))).into_response();
     };
@@ -690,6 +705,19 @@ async fn answer_mcp(Served { sessions, api }: Served, prefix: &str, identity: Op
         }
         None => return (StatusCode::NOT_FOUND, Json(json!({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32001, "message": "Session not found"}}))).into_response(),
     };
+    let request = msg.get("id").is_some_and(|id| !id.is_null());
+    // A call never opens a session (`initialize` does), so the stream needs no session header.
+    if let Some(every) = keep_alive.filter(|_| request && msg["method"] == "tools/call" && new_sid.is_none()) {
+        return call_stream(
+            async move {
+                session.touch();
+                let answer = session.handle(msg).await;
+                session.touch();
+                answer.unwrap_or(Value::Null)
+            },
+            every,
+        );
+    }
     session.touch();
     let answer = session.handle(msg).await;
     session.touch();
@@ -797,7 +825,7 @@ mod tests {
         let identity = json!({"agent_id": "a-1"});
         let (run, token) = open_run(identity.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp/{run}", listener.local_addr().unwrap());
+        let (url, mcp) = (format!("http://{}/mcp/{run}", listener.local_addr().unwrap()), format!("http://{}/mcp", listener.local_addr().unwrap()));
         tokio::spawn({
             let api = Arc::clone(&api);
             async move { axum::serve(listener, router(api)).await }
@@ -816,17 +844,58 @@ mod tests {
         assert_eq!(joined.status(), StatusCode::OK);
         let sid = joined.headers()[SESSION_HEADER].to_str().unwrap().to_string();
 
-        // The same answers the stdio agent gets from its session in this process.
+        // The same answers the stdio agent gets from its session in this process: the list
+        // as JSON, the call as one `message` event of an event stream.
         let stdio = Session::open_in(dir.clone(), identity, None, Some(Arc::clone(&api))).await.unwrap();
         let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+        let listed = post(&token, &sid, list.clone()).await.unwrap();
+        assert_eq!(content_type(listed.headers()), "application/json");
+        assert_eq!(serde_json::from_slice::<Value>(&listed.bytes().await.unwrap()).unwrap(), stdio.handle(list).await.unwrap());
         let call = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "workspace_find", "arguments": {"pattern": "*.txt", "path": dir.to_string_lossy()}}});
-        for msg in [list, call] {
-            let over_http: Value = serde_json::from_slice(&post(&token, &sid, msg.clone()).await.unwrap().bytes().await.unwrap()).unwrap();
-            assert_eq!(over_http, stdio.handle(msg).await.unwrap());
-        }
+        let called = post(&token, &sid, call.clone()).await.unwrap();
+        assert!(content_type(called.headers()).starts_with("text/event-stream"));
+        assert_eq!(message(&called.text().await.unwrap()), stdio.handle(call.clone()).await.unwrap());
+
+        // The relay's `/mcp` still answers a call with one JSON body.
+        let relay = |sid: &str, msg: Value| {
+            let mut request = client.post(&mcp).header(TOKEN_HEADER, lock(&TOKEN).clone()).header(axum::http::header::CONTENT_TYPE, "application/json").body(msg.to_string());
+            if !sid.is_empty() {
+                request = request.header(SESSION_HEADER, sid);
+            }
+            request.send()
+        };
+        let joined = relay("", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})).await.unwrap();
+        let relay_sid = joined.headers()[SESSION_HEADER].to_str().unwrap().to_string();
+        assert_eq!(content_type(relay(&relay_sid, call).await.unwrap().headers()), "application/json");
+
         close_run(&run);
         assert_eq!(post(&token, &sid, json!({"jsonrpc": "2.0", "id": 4, "method": "ping"})).await.unwrap().status(), StatusCode::UNAUTHORIZED);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn content_type(headers: &HeaderMap) -> &str {
+        headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default()
+    }
+
+    /// The one `message` event's data.
+    fn message(stream: &str) -> Value {
+        let data = stream.lines().find_map(|line| line.strip_prefix("data:")).expect("a message event");
+        serde_json::from_str(data.trim()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_slow_call_sends_comment_lines_before_its_answer() {
+        let work = async {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            json!({"jsonrpc": "2.0", "id": 7, "result": {"ok": true}})
+        };
+        let response = call_stream(work, Duration::from_millis(50));
+        assert!(content_type(response.headers()).starts_with("text/event-stream"));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        let (before, after) = text.split_once("event: message").expect("a message event");
+        assert!(before.lines().any(|line| line.starts_with(':')), "a comment line first: {text:?}");
+        assert_eq!(message(after), json!({"jsonrpc": "2.0", "id": 7, "result": {"ok": true}}));
     }
 
     #[test]
