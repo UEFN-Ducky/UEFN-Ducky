@@ -24,6 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_HOLD: Duration = Duration::from_secs(30);
+/// How long a start waits for the UI port the closing Ducky still holds ([`Server::bind_when_free`]).
+pub const PORT_WAIT: Duration = Duration::from_secs(30);
 
 /// Every `/__panel_api/<name>` the Rust backend serves, one name a line. The backend's test
 /// `api::router::tests::every_served_method_is_routed_to_rust` keeps it equal to its method
@@ -314,6 +316,21 @@ impl Server {
     pub fn bind(port: u16, root: impl Into<PathBuf>, hold: Duration) -> io::Result<Server> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
         Ok(Server::start(listener, root.into(), hold))
+    }
+
+    /// [`Server::bind`], waiting up to `wait` while `port` is still taken: an update, restart
+    /// or rollback starts the next Ducky while the last one's window is still closing on it.
+    /// A launcher that gave up at once opened the backend's own address, which has no page
+    /// (an empty 404 after updates, Dec 2026).
+    pub fn bind_when_free(port: u16, root: impl Into<PathBuf>, hold: Duration, wait: Duration) -> io::Result<Server> {
+        let (root, deadline) = (root.into(), Instant::now() + wait);
+        loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => return Ok(Server::start(listener, root, hold)),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub fn start(listener: TcpListener, root: PathBuf, hold: Duration) -> Server {

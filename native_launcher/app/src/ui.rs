@@ -228,8 +228,8 @@ impl Host for UiHost {
             return false;
         };
         let port = server::port::pick_panel_port(&app_data).ui_port();
-        // Taken (another Ducky or an old window): the backend keeps the port, as before.
-        let Ok(srv) = server::Server::bind(port, dist, server::DEFAULT_HOLD) else {
+        // Still taken past the wait (a Ducky that never closed): no early page (`navigate`).
+        let Ok(srv) = server::Server::bind_when_free(port, dist, server::DEFAULT_HOLD, server::PORT_WAIT) else {
             return false;
         };
         if let Some(own) = start::web_dist(&backend_exe()) {

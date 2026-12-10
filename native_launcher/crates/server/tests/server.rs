@@ -65,6 +65,27 @@ fn reserved_pair_moves_to_first_free_candidate() {
     assert_eq!(c, PortChoice { listener: 4400, moved: true });
 }
 
+#[test]
+fn the_next_ducky_waits_for_the_closing_one_to_let_go_of_the_ui_port() {
+    // After an update the last Ducky's window still holds the port for a moment.
+    let old = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = old.local_addr().unwrap().port();
+    let closing = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(400));
+        drop(old);
+    });
+    let t0 = Instant::now();
+    let srv = Server::bind_when_free(port, fixtures(), Duration::from_secs(30), Duration::from_secs(10)).expect("the port once it is free");
+    closing.join().unwrap();
+    assert_eq!(srv.addr().port(), port);
+    assert!(t0.elapsed() >= Duration::from_millis(300), "{:?}", t0.elapsed());
+    // A port that stays taken: the error once the wait is over, not before.
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let t0 = Instant::now();
+    assert!(Server::bind_when_free(held.local_addr().unwrap().port(), fixtures(), Duration::from_secs(30), Duration::from_millis(300)).is_err());
+    assert!((Duration::from_millis(300)..Duration::from_secs(5)).contains(&t0.elapsed()), "{:?}", t0.elapsed());
+}
+
 // ---- routing ----
 
 #[test]
