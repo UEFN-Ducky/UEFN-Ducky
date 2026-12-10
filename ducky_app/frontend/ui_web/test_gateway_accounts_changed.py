@@ -97,3 +97,7 @@ def test_the_change_drops_the_cached_login_list(monkeypatch) -> None:
     call_pools.on_push("gateway_accounts_changed")
     call_pools.call_shared("list_coding_agents", agents, [])
     assert len(calls) == 2
+    # Each agent's probe lands with its own event, two often within the cache's second.
+    call_pools.on_push("coding_agents_updated")
+    call_pools.call_shared("list_coding_agents", agents, [])
+    assert len(calls) == 3

@@ -344,7 +344,9 @@ export function ModelSelector({
           priceIn: m.price_in ?? catalog?.priceIn ?? null,
           priceOut: m.price_out ?? catalog?.priceOut ?? null,
           isLocal: false,
-          thinkingMenu: catalog?.thinkingMenu ?? (m.thinking_menu?.levels?.length ? m.thinking_menu : null),
+          // The agent's own levels first: Claude Code, Codex and Antigravity offer Extra and Max,
+          // which the same model's API row (a fixed token budget per level) does not.
+          thinkingMenu: (m.thinking_menu?.levels?.length ? m.thinking_menu : null) ?? catalog?.thinkingMenu ?? null,
         };
       });
     },

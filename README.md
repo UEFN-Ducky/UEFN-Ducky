@@ -110,7 +110,7 @@ that teaches your duckies how to use them properly.
 
 | Plugin | What it adds |
 |--------|--------------|
-| **Anthropic**, **OpenAI**, **Google**, **Cursor**, **SpaceXAI**, **Kimi** | API keys plus their coding agents (Claude Code, Codex, Gemini CLI, Cursor Agent) under Settings → LLMs |
+| **Anthropic**, **OpenAI**, **Google**, **Cursor**, **SpaceXAI**, **Kimi** | API keys plus their coding agents (Claude Code, Codex, Antigravity, Cursor Agent) under Settings → LLMs |
 | **Ollama** | Point at your own local server and run models entirely on your machine |
 | **Pipe** | Free neural voices that run 100% offline on your PC |
 | **ElevenLabs** | Premium voices, assignable per ducky |

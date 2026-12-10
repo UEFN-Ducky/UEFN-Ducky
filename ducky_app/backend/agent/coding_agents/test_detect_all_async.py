@@ -120,6 +120,42 @@ def test_fast_agent_publishes_before_slow_agent(monkeypatch):
     assert fast_row is not None, "fast agent never published while slow one was probing"
 
 
+def test_a_reprobe_keeps_an_agents_last_row_until_its_new_one_lands(monkeypatch):
+    """The Checking… stub has no models and is not available: every 10-minute re-probe showed
+    the slower agents as Unavailable in the picker (Antigravity, Dec 9 2026)."""
+    release = threading.Event()
+
+    class _Fast:
+        def detect(self, _settings):
+            return base.CodingAgentInfo(id="fast", label="Fast", enabled=True, available=True, status="ok")
+
+    class _Slow:
+        def detect(self, _settings):
+            release.wait(timeout=5)
+            return base.CodingAgentInfo(id="slow", label="Slow", enabled=True, available=True, status="after")
+
+    monkeypatch.setattr(base, "listed_external_coding_agents", lambda: ["fast", "slow"])
+    monkeypatch.setattr(base, "get_adapter", lambda aid: _Fast() if aid == "fast" else _Slow())
+    stub = lambda aid: {"id": aid, "available": False, "status": "Checking…", "models": []}  # noqa: E731
+    monkeypatch.setattr(base, "_instant_detect_payload", lambda: {"agents": [stub("fast"), stub("slow")], "checking": True})
+    _reset_detect()
+    with base._detect_lock:
+        base._detect_cache = {"agents": [
+            {"id": "slow", "available": True, "status": "before", "models": [{"id": "m"}]},
+            {"id": "removed", "available": True},
+        ]}
+    base.kick_detect_refresh()
+    deadline = time.time() + 2.0
+    rows: dict = {}
+    while time.time() < deadline and rows.get("fast", {}).get("status") != "ok":
+        rows = {a["id"]: a for a in base.detect_all().get("agents", [])}
+        time.sleep(0.02)
+    release.set()
+    assert rows["fast"]["status"] == "ok"
+    assert rows["slow"] == {"id": "slow", "available": True, "status": "before", "models": [{"id": "m"}]}
+    assert "removed" not in rows  # an agent no longer registered is not carried over
+
+
 def test_opening_chats_and_settings_does_not_reprobe_every_cli(monkeypatch):
     """Each probe spawns the CLI (`claude --version`, `auth status`); a version or login
     changes about once a day, and every real change already expires the cache."""

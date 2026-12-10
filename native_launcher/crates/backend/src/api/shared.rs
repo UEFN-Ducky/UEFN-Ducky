@@ -179,6 +179,10 @@ impl Shared {
             self.drop_cached(Some(CHATS));
         } else if kind == "uefn_plugins_changed" || kind == "gateway_accounts_changed" {
             self.drop_cached(Some(PLUGINS));
+        } else if kind == "coding_agents_updated" {
+            // Each agent's probe lands with this event, often two within a second: the picker's
+            // re-read got the kept list, where the later agent still read "Unavailable".
+            self.drop_cached(Some(&["list_coding_agents"]));
         } else if kind.starts_with("terminal") {
             self.drop_cached(Some(TERMINALS));
         }
@@ -275,6 +279,11 @@ mod tests {
         shared.on_push("uefn_plugins_changed");
         assert_eq!(*call("plugin_data", read).await, json!(8));
         shared.on_push("appearance_settings_changed");
+        assert_eq!(*call("terminal_list", json!({})).await, json!(9));
+        // A landed agent probe drops the agent list, and only that.
+        assert_eq!(*call("list_coding_agents", json!({})).await, json!(10));
+        shared.on_push("coding_agents_updated");
+        assert_eq!(*call("list_coding_agents", json!({})).await, json!(11));
         assert_eq!(*call("terminal_list", json!({})).await, json!(9));
     }
 

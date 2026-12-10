@@ -578,7 +578,7 @@ function useConnections() {
 }
 
 /**
- * A plan you already pay for (Claude Code, Codex, Gemini CLI, Cursor). Connect logs it in when it
+ * A plan you already pay for (Claude Code, Codex, Antigravity, Cursor). Connect logs it in when it
  * needs to, then sets up Ducky's MCP tools in that program, so it can work on your island too.
  */
 function AgentRow({
@@ -1119,7 +1119,7 @@ function AiStep({ onInstallStep }: { onInstallStep: () => void }) {
         Sign in to Ducky AI, or connect a plan you already pay for.{" "}
         <HelpTip
           label="Ways to connect"
-          text="Ducky AI: sign this PC in to your Ducky account. Your plan: log in to Claude Code, Codex, Gemini CLI or Cursor and use the plan you already pay for; Connect also sets up Ducky's tools in that app. API key: paste a key from the provider's website; what you use is billed by that provider."
+          text="Ducky AI: sign this PC in to your Ducky account. Your plan: log in to Claude Code, Codex, Antigravity or Cursor and use the plan you already pay for; Connect also sets up Ducky's tools in that app. API key: paste a key from the provider's website; what you use is billed by that provider."
         />
       </p>
       <ul className="setup-wizard-providers">

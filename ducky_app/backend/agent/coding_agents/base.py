@@ -511,6 +511,11 @@ def kick_detect_refresh() -> None:
             s = PanelSettings.load()
             rows = {a["id"]: a for a in _instant_detect_payload()["agents"]}
             order = list(rows)
+            # A re-probe shows each agent's last row until its new one lands: the "Checking…"
+            # stub has no models and is not available, which the picker reads as "Unavailable".
+            with _detect_lock:
+                last = (_detect_cache or {}).get("agents") or []
+            rows.update({a["id"]: a for a in last if isinstance(a, dict) and a.get("id") in rows})
             adapters = {aid: get_adapter(aid) for aid in listed_external_coding_agents()}
             adapters = {k: v for k, v in adapters.items() if v is not None}
 
@@ -528,7 +533,7 @@ def kick_detect_refresh() -> None:
                     try:
                         rows[aid] = fut.result().to_dict()
                     except Exception as exc:  # noqa: BLE001 - one bad plugin, not all rows
-                        rows[aid] = {**rows.get(aid, {}), "id": aid, "status": f"Detect failed: {exc}"}
+                        rows[aid] = {**rows.get(aid, {}), "id": aid, "available": False, "status": f"Detect failed: {exc}"}
                     _publish()
             if not adapters:
                 _publish()

@@ -132,6 +132,7 @@ CACHE_SWEEP_S = 15.0
 
 _CHATS = frozenset({"list_all_conversations", "group_members"})
 _PLUGINS = frozenset({"list_mcp_servers", "get_skill_info", "list_coding_agents", "list_agent_profiles", "plugin_data"})
+_AGENTS = frozenset({"list_coding_agents"})
 _TERMINALS = frozenset({"terminal_list", "terminal_busy_many"})
 # Writes whose next read must see them: the kept answers each one makes stale.
 _PROFILES = frozenset({"list_agent_profiles"})
@@ -412,6 +413,10 @@ def on_push(event_type: str) -> None:
         methods = _CHATS
     elif kind in ("uefn_plugins_changed", "gateway_accounts_changed"):
         methods = _PLUGINS
+    elif kind == "coding_agents_updated":
+        # Each agent's probe lands with this event, often two within a second: the picker's
+        # re-read got the kept list, where the later agent still read "Unavailable".
+        methods = _AGENTS
     elif kind.startswith("terminal"):
         methods = _TERMINALS
     else:
