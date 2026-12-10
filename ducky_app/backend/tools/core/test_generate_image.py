@@ -137,3 +137,24 @@ def test_a_paid_maker_this_account_does_not_have_is_nobodys_default(monkeypatch)
     assert [r["id"] for r in media.plugin_image_generators()] == ["own_image"]
     monkeypatch.setattr(tool_registry, "plugin_tool_hidden", lambda name: False)
     assert [r["id"] for r in media.plugin_image_generators()] == ["paid_image", "own_image"]
+
+
+def test_the_first_picture_on_a_fresh_host_cannot_deadlock_on_the_workflows_package() -> None:
+    """Dec 10 2026: "deadlock detected by _ModuleLock('backend.automations.store')". The
+    package's __init__ imported .store while the plugin load imported backend.automations.store
+    directly: the picture's thread held the package lock and waited for store, the load the
+    other way round. Importing the package now takes no module lock of its own modules."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, backend.automations as a\n"
+        "mine = sorted(m for m in sys.modules if m.startswith('backend.automations.'))\n"
+        "assert not mine, mine\n"
+        "assert a.get_workflow.__module__ == 'backend.automations.store'\n"
+        "assert a.list_workflow_nodes.__module__ == 'backend.automations.catalog'\n"
+        "from backend.automations import store, media\n"
+    )
+    root = Path(__file__).resolve().parents[3]  # ducky_app
+    done = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=180)
+    assert done.returncode == 0, done.stderr[-2000:]
