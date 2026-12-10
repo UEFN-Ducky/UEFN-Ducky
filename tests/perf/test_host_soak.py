@@ -176,10 +176,33 @@ else:  # a real chat of ~7 MB: user rows, and assistant rows whose tool results 
     import threading
     from frontend.ui_web.chats import saves
 
+    if len(sys.argv) > 6 and sys.argv[7] == "off":  # the run before texts were shared
+        from backend.store.repos import chats as _chats
+
+        _chats._INTERN_FREES = False
+
+    def edit_rows(count):
+        # One file edited `count` times in a row: each edit's `after` is the next one's
+        # `before`, and every edit is stored as `file_edit` and in `file_edits`.
+        texts = [("— a line of chat.css\n" * 10_000)[:200_000] + str(k) for k in range(count + 1)]
+        rows = []
+        for k in range(count):
+            edit = lambda: {"path": "chat.css", "before": "".join(list(texts[k])), "after": "".join(list(texts[k + 1]))}
+            block = {"type": "tool_call", "id": f"e{k}", "name": "Edit", "arguments": {}, "status": "success",
+                     "result": {"ok": True, "data": "", "hint": ""}, "file_edit": edit(), "file_edits": [edit()]}
+            rows.append({"role": "user", "content": f"edit {k}", "text": f"edit {k}", "ts": 1.0 + k})
+            rows.append({"role": "assistant", "content": "ok", "text": "ok", "ts": 1.5 + k, "coding_agent": "codex",
+                         "run_id": f"old-{k}", "blocks": [block]})
+        return rows
+
     def seed():
         rng = random.Random(7)
         conv = conversations.create_conversation(title="soak", conv_id="chat", coding_agent="codex",
                                                  project_root=str(tmp))
+        if len(sys.argv) > 6 and sys.argv[6] == "edits":
+            conv.messages = edit_rows(int(sys.argv[5]) // 2)
+            saves.save_conversation(conv, str(tmp), wait=True, full=True)
+            return
         rows = []
         for i in range(int(sys.argv[5]) // 2):
             rows.append({"role": "user", "content": f"step {i}", "text": f"step {i}", "ts": 1.0 + i})
@@ -260,6 +283,8 @@ def _print_report(name: str, readings: list[tuple[str, float]], report: dict[str
     growth = readings[-1][1] - start
     print(f"\n{name}: " + " / ".join(f"{label} {mb:.0f}" for label, mb in readings)
           + f" MB; growth {growth:+.0f} MB (budget {SOAK_GROWTH_MB} MB)")
+    if not report:
+        return
     trace = report.get("tracemalloc") or {}
     print(f"  live Python (tracemalloc): {trace.get('traced_mb')} MB, peak {trace.get('traced_peak_mb')} MB; "
           f"process {report.get('process', {}).get('private_mb')} MB private")
@@ -311,6 +336,36 @@ def test_a_long_real_chat_over_fifty_turns(tmp_path: Path) -> None:
         assert len(readings) == TURNS // EVERY + 1
     finally:
         host.stop()
+
+
+EDIT_ROWS = 60  # 30 edits of one 200 KB text, each its `before` and `after` under two names
+EDIT_TURNS = 10
+
+
+def _edit_chat(tmp: Path, shared: bool) -> list[tuple[str, float]]:
+    host = _Host(tmp, _isolated(tmp, _needs_backend()), "chat", str(TURN_TOOL_EVENTS), str(EDIT_ROWS), "edits",
+                 "on" if shared else "off")
+    try:
+        host.turn(0)
+        readings = [("start", host.mb())]
+        for i in range(1, EDIT_TURNS + 1):
+            host.turn(i)
+            if i % 5 == 0:
+                readings.append((f"turn {i}", host.mb()))
+        return readings
+    finally:
+        host.stop()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 13), reason="texts are shared only where Python frees interned ones")
+def test_a_chat_of_file_edits_with_and_without_shared_texts(tmp_path: Path) -> None:
+    (tmp_path / "off").mkdir()
+    (tmp_path / "on").mkdir()
+    before = _edit_chat(tmp_path / "off", shared=False)
+    after = _edit_chat(tmp_path / "on", shared=True)
+    _print_report("file edits, every decode its own copy", before, {})
+    _print_report("file edits, one copy of each text", after, {})
+    assert len(before) == len(after) == EDIT_TURNS // 5 + 1
 
 
 def test_three_hundred_big_tool_calls(tmp_path: Path) -> None:

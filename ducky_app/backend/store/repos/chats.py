@@ -297,6 +297,33 @@ def _compact(message: Any, body: str, digest_of: Callable[[str], str]) -> tuple[
     return _dumps({"m": skeleton, "x": refs}), FMT_PARTS, parts
 
 
+# A part's long texts are one object per text in the whole process: the same file edit is
+# stored as ``file_edit`` and in ``file_edits``, one edit's ``after`` is the next one's
+# ``before``, and every load decodes them again (Dec 10 2026: 67 MB of repeat copies in the
+# plugin host). Python 3.13 frees an interned string with its last holder; 3.12 keeps every
+# interned string for good, so there each decode keeps its own copy as before.
+SHARED_TEXT_CHARS = 4096
+_INTERN_FREES = sys.version_info >= (3, 13)
+
+
+def _shared_texts(value: Any) -> Any:
+    """*value* with every ``str`` of ``SHARED_TEXT_CHARS`` or more interned (in place)."""
+    if not _INTERN_FREES:
+        return value
+    kind = type(value)
+    if kind is str:
+        return sys.intern(value) if len(value) >= SHARED_TEXT_CHARS else value
+    if kind is dict:
+        for k, v in value.items():
+            if type(v) in (str, dict, list):
+                value[k] = _shared_texts(v)
+    elif kind is list:
+        for i, v in enumerate(value):
+            if type(v) in (str, dict, list):
+                value[i] = _shared_texts(v)
+    return value
+
+
 def _decode_parts(envelope: Any, part_text: Callable[[str], str | None]) -> dict[str, Any]:
     """Put the stored fields back into a ``fmt`` 1 body (see :func:`_split_parts`)."""
     if not isinstance(envelope, dict) or not isinstance(envelope.get("m"), dict):
@@ -314,7 +341,7 @@ def _decode_parts(envelope: Any, part_text: Callable[[str], str | None]) -> dict
                 _log.warning("message part %s is missing; the field reads as empty", digest)
                 target[path[-1]] = None
                 continue
-            target[path[-1]] = json.loads(text)
+            target[path[-1]] = _shared_texts(json.loads(text))
     except (KeyError, IndexError, TypeError) as exc:
         raise ValueError(f"bad message envelope: {exc}") from exc
     return message

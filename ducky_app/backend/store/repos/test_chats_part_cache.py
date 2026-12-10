@@ -77,6 +77,33 @@ def test_a_thousand_reads_open_each_part_once(monkeypatch) -> None:
     assert len(calls) == 3
 
 
+@pytest.mark.skipif(sys.version_info < (3, 13), reason="3.12 never frees an interned string")
+def test_an_edit_text_is_one_object_across_names_rows_and_loads() -> None:
+    texts = [("— line of the edited file\n" * 800)[:20_000] + str(i) for i in range(4)]  # 20 KB, wide
+
+    def edit_row(i: int) -> dict:
+        def edit() -> dict:  # fresh copies of the texts: equal, never the same object
+            return {"path": "src/chat.css", "before": "".join(list(texts[i])), "after": "".join(list(texts[i + 1]))}
+        block = {"type": "tool_call", "id": f"e{i}", "name": "Edit", "status": "success", "arguments": {},
+                 "result": {"ok": True, "data": "", "hint": ""}, "file_edit": edit(), "file_edits": [edit()]}
+        return {"role": "assistant", "content": "edited", "ts": time.time(), "blocks": [block]}
+
+    repo.conv_save(PROJECT, {"id": "edits", "title": "edits", "created": 1.0, "updated": 1.0},
+                   messages=[edit_row(i) for i in range(3)])
+    seen: dict[str, list[str]] = {}
+    for _ in range(2):
+        _drop_row_cache()
+        repo.forget_parts()
+        for row in repo.messages_get("edits"):
+            block = row["blocks"][0]
+            for edit in (block["file_edit"], block["file_edits"][0]):
+                for side in ("before", "after"):
+                    seen.setdefault(edit[side], []).append(edit[side])
+    assert sorted(seen) == sorted(texts[:4])
+    for copies in seen.values():
+        assert len(copies) >= 4 and all(c is copies[0] for c in copies), "one object per text"
+
+
 def test_another_account_opens_the_same_digest_itself(monkeypatch) -> None:
     calls = _fake_open(monkeypatch)
     blob = zlib.compress(b'"secret"')
