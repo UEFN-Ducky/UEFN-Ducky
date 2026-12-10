@@ -149,6 +149,12 @@ pub struct Kept {
     sized: std::sync::Once,
 }
 
+impl Default for Kept {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Kept {
     pub const fn new() -> Kept {
         Kept { held: Mutex::new(None), sized: std::sync::Once::new() }
