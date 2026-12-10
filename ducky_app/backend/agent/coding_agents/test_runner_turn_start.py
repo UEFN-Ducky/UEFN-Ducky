@@ -90,6 +90,35 @@ def turn(tmp_path, monkeypatch, config_dir):
     return run, seen
 
 
+def test_a_finished_turn_frees_its_chat_without_a_gc_pass(turn, monkeypatch) -> None:
+    import gc
+    import weakref
+
+    from backend.workspace import ai_ignore
+
+    monkeypatch.setattr(ai_ignore, "current_policy", lambda: SimpleNamespace(strict=False))
+
+    class Chat(SimpleNamespace):
+        pass
+
+    run, _ = turn
+    run()  # imports and first-call caches outside the measured turn
+    conv = Chat(id="chat", coding_agent="codex", messages=[], ducky_name="", ducky_personality="",
+                coding_agent_stats={}, model="model")
+    gone = weakref.ref(conv)
+    gc.collect()
+    gc.disable()
+    try:
+        outcome = runner.run_coding_agent_message(conv, "edit", model="model", push=lambda e: None, run_id="turn")
+        assert outcome.get("ok") is not False, outcome
+        del conv, outcome
+        alive = gone()
+        held = [type(r).__name__ for r in gc.get_referrers(alive)] if alive is not None else []
+        assert alive is None, f"the chat outlived its turn, held by {held}"
+    finally:
+        gc.enable()
+
+
 def test_a_failed_edit_record_is_logged(turn, monkeypatch, caplog) -> None:
     from frontend.ui_web import workspace_bootstrap
 

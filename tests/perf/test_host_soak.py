@@ -176,7 +176,7 @@ else:  # a real chat of ~7 MB: user rows, and assistant rows whose tool results 
     import threading
     from frontend.ui_web.chats import saves
 
-    if len(sys.argv) > 6 and sys.argv[7] == "off":  # the run before texts were shared
+    if len(sys.argv) > 7 and sys.argv[7] == "off":  # the run before texts were shared
         from backend.store.repos import chats as _chats
 
         _chats._INTERN_FREES = False
@@ -218,6 +218,19 @@ else:  # a real chat of ~7 MB: user rows, and assistant rows whose tool results 
     seeder = threading.Thread(target=seed)
     seeder.start()
     seeder.join()
+if mode == "chat":
+    import gc
+    from frontend.chat_store import Conversation
+
+    if "nogc" in sys.argv[6:]:
+        # as in the live host, whose ~600k long-lived objects make a full pass rare: what a
+        # finished turn leaves in a cycle stays
+        gc.disable()
+    real_handlers = sidecar.handlers
+    sidecar.handlers = lambda only, skip: {
+        **real_handlers(only, skip),
+        "conversations": lambda req: sum(type(o) is Conversation for o in gc.get_objects()),
+    }
 # --only: no Store plugin and no tool server, only the request loop and its agent turns
 raise SystemExit(sidecar.main(["--only", "soak-none"]))
 """
@@ -321,7 +334,8 @@ def _needs_backend() -> Path:
 
 
 def test_a_long_real_chat_over_fifty_turns(tmp_path: Path) -> None:
-    host = _Host(tmp_path, _isolated(tmp_path, _needs_backend()), "chat", str(TURN_TOOL_EVENTS), str(CHAT_ROWS))
+    host = _Host(tmp_path, _isolated(tmp_path, _needs_backend()), "chat", str(TURN_TOOL_EVENTS), str(CHAT_ROWS),
+                 "plain", "on", "nogc")
     try:
         host.turn(0)
         time.sleep(1.0)
@@ -331,8 +345,11 @@ def test_a_long_real_chat_over_fifty_turns(tmp_path: Path) -> None:
             host.turn(i)
             if i % EVERY == 0:
                 readings.append((f"turn {i}", host.mb()))
+        chats = host.ask("conversations")  # before the report, whose gc pass would free them
+        print(f"\nchats the host holds after {TURNS} finished turns, no gc pass: {chats}")
+        assert chats <= 1, f"{chats} chats: finished turns still hold theirs"
         report = host.ask("memory_report", top=15, timeout=300)
-        _print_report(f"long chat ({CHAT_ROWS} rows, {TURN_TOOL_EVENTS} tool events a turn)", readings, report)
+        _print_report(f"long chat ({CHAT_ROWS} rows, {TURN_TOOL_EVENTS} tool events a turn, gc off)", readings, report)
         assert len(readings) == TURNS // EVERY + 1
     finally:
         host.stop()

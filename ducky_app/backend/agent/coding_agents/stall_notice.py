@@ -193,7 +193,13 @@ class StallNotice:
         self._thread.start()
 
     def stop(self) -> None:
+        """A stopped notice never ticks again, so it lets go of its callbacks: the turn's
+        ``on_stuck`` closes over this notice, its push and its chat, a cycle only a full gc
+        pass frees (Dec 10 2026: 14 finished turns' chats still in the plugin host)."""
         self._stop.set()
+        with self._lock:
+            self.on_stuck = None
+            self._push = None
         thread, self._thread = self._thread, None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2)
