@@ -700,25 +700,18 @@ jobs:
 
   # The built installer, unpacked and started (release/verify_installer_panel.py): the panel,
   # the frozen plugin host, the launcher and the Ducky-Backend it ships. No secrets here.
-  windows-installer-check:
-    name: windows installer check
-    needs: [linux-version, windows-build]
+  # The tool the installer check unpacks a Setup with. It needs nothing from the other jobs, so
+  # it starts with them: a build that breaks shows in minutes, not after the Windows build.
+  innoextract-tool:
+    name: innoextract (installer check tool)
     if: inputs.mode == 'release'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     env:
-      PYTHONUTF8: "1"
-      VERSION: ${{ needs.linux-version.outputs.version }}
       # innoextract has no release that reads Inno Setup 6.5+: built once from this commit
       # ("6.7.0 support"), then kept in the cache.
       INNOEXTRACT_SHA: e561d8cb6004776eecb3184c0d56b3534a0c7e15
     steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
       - uses: actions/cache@v4
         id: innoextract
         with:
@@ -733,7 +726,7 @@ jobs:
           install: >-
             git
             mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-make
+            mingw-w64-x86_64-ninja
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-boost
             mingw-w64-x86_64-zlib
@@ -749,12 +742,44 @@ jobs:
           git fetch -q --depth 1 https://github.com/dscharrer/innoextract "$INNOEXTRACT_SHA"
           git checkout -q FETCH_HEAD
           mkdir build && cd build
-          cmake -G"MSYS Makefiles" -DUSE_LTO=OFF -DCMAKE_BUILD_TYPE=Release -DUSE_STATIC_LIBS=ON \
+          cmake -G Ninja -DUSE_LTO=OFF -DCMAKE_BUILD_TYPE=Release -DUSE_STATIC_LIBS=ON \
             -DBUILD_SHARED_LIBS=OFF -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++" ..
-          mingw32-make -j4
+          cmake --build . -j4
           mkdir -p ../../innoextract-bin
           cp innoextract.exe ../../innoextract-bin/
           for dll in $(ldd innoextract.exe | grep mingw64 | awk '{print $3}'); do cp -v "$dll" ../../innoextract-bin/; done
+
+      - name: innoextract runs
+        shell: bash
+        run: innoextract-bin/innoextract.exe --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: innoextract-bin
+          path: innoextract-bin
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-installer-check:
+    name: windows installer check
+    needs: [linux-version, windows-build, innoextract-tool]
+    if: inputs.mode == 'release'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+      VERSION: ${{ needs.linux-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: innoextract-bin
+          path: innoextract-bin
 
       - name: Python venv
         shell: bash
