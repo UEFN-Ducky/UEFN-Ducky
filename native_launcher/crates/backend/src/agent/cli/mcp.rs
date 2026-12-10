@@ -46,9 +46,33 @@ pub fn stamp_identity(uefn: &mut Map<String, Value>, identity: Option<&Map<Strin
     uefn.insert("env".into(), Value::Object(env));
 }
 
+/// Coding agents whose CLI speaks MCP over streamable HTTP with headers.
+const HTTP_AGENTS: &[&str] = &["claude_code"];
+
+/// A run of an [`HTTP_AGENTS`] agent reaches `origin/mcp/<run>` itself, no relay process.
+/// Anything else keeps its stdio block: another agent, a config with no run (an IDE's
+/// outlives every run and its token), or no `/mcp` served (`origin` None).
+fn http_block(uefn: &Map<String, Value>, origin: Option<&str>) -> Option<Value> {
+    let env = uefn.get("env").and_then(Value::as_object)?;
+    let read = |key: &str| env.get(key).and_then(Value::as_str).map(str::trim).unwrap_or_default();
+    if !HTTP_AGENTS.contains(&read("DUCKY_CODING_AGENT")) || read("DUCKY_RUN_ID").is_empty() {
+        return None;
+    }
+    let origin = origin?;
+    let identity: Map<String, Value> =
+        crate::mcp::passthrough::IDENTITY_ENV.iter().filter(|(key, _)| !read(key).is_empty()).map(|(key, field)| ((*field).to_string(), json!(read(key)))).collect();
+    let (run, token) = crate::mcp::server::open_run(Value::Object(identity));
+    Some(json!({"type": "http", "url": format!("{}/mcp/{run}", origin.trim_end_matches('/')), "headers": {"Authorization": format!("Bearer {token}")}}))
+}
+
 /// `{"mcpServers": servers}` for one run: `uefn` stamped, `extra` added, then the agent
-/// host's `host_env` on `uefn`'s env last.
-pub fn config(mut servers: Map<String, Value>, conv_id: &str, identity: Option<&Map<String, Value>>, extra: Map<String, Value>, host_env: &Map<String, Value>) -> Value {
+/// host's `host_env` on `uefn`'s env last; an HTTP-capable run gets `/mcp/<run>` instead.
+pub fn config(servers: Map<String, Value>, conv_id: &str, identity: Option<&Map<String, Value>>, extra: Map<String, Value>, host_env: &Map<String, Value>) -> Value {
+    let origin = crate::plugins::ORIGIN.get().filter(|_| crate::mcp::server::serving());
+    config_at(origin.map(String::as_str), servers, conv_id, identity, extra, host_env)
+}
+
+fn config_at(origin: Option<&str>, mut servers: Map<String, Value>, conv_id: &str, identity: Option<&Map<String, Value>>, extra: Map<String, Value>, host_env: &Map<String, Value>) -> Value {
     if !conv_id.is_empty() || identity.is_some() {
         if let Some(Value::Object(uefn)) = servers.get_mut("uefn") {
             stamp_identity(uefn, identity, conv_id);
@@ -61,6 +85,10 @@ pub fn config(mut servers: Map<String, Value>, conv_id: &str, identity: Option<&
             env.extend(host_env.clone());
             uefn.insert("env".into(), Value::Object(env));
         }
+    }
+    let http = servers.get("uefn").and_then(Value::as_object).and_then(|uefn| http_block(uefn, origin));
+    if let Some(block) = http {
+        servers.insert("uefn".into(), block);
     }
     json!({"mcpServers": servers})
 }
@@ -176,6 +204,24 @@ mod tests {
         let payload = config(servers, "", None, object(json!({"other": {"command": "y"}})), &object(json!({"A": "2"})));
         assert_eq!(payload["mcpServers"]["uefn"]["env"]["A"], "2");
         assert_eq!(payload["mcpServers"]["other"]["command"], "y");
+    }
+
+    #[test]
+    fn a_claude_code_run_reaches_tools_over_http_and_others_keep_the_relay() {
+        let servers = || object(json!({"uefn": {"command": "ducky.exe", "args": ["mcp"], "env": {}}}));
+        let claude = object(json!({"DUCKY_CODING_AGENT": "claude_code", "DUCKY_RUN_ID": "r1"}));
+        let origin = Some("http://127.0.0.1:4399");
+        let uefn = config_at(origin, servers(), "c1", Some(&claude), Map::new(), &Map::new())["mcpServers"]["uefn"].clone();
+        assert_eq!(uefn["type"], "http");
+        assert!(uefn.get("command").is_none());
+        assert!(uefn["url"].as_str().unwrap().starts_with("http://127.0.0.1:4399/mcp/r-"));
+        assert!(uefn["headers"]["Authorization"].as_str().unwrap().starts_with("Bearer "));
+
+        let codex = object(json!({"DUCKY_CODING_AGENT": "codex", "DUCKY_RUN_ID": "r2"}));
+        let relay = |identity: &Map<String, Value>, origin: Option<&str>| config_at(origin, servers(), "c1", Some(identity), Map::new(), &Map::new())["mcpServers"]["uefn"]["command"].clone();
+        assert_eq!(relay(&codex, origin), "ducky.exe", "no HTTP capability");
+        assert_eq!(relay(&claude, None), "ducky.exe", "no /mcp served: the relay is the fallback");
+        assert_eq!(relay(&object(json!({"DUCKY_CODING_AGENT": "claude_code"})), origin), "ducky.exe", "no run (an IDE's config)");
     }
 
     #[tokio::test]

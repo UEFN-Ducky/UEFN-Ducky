@@ -55,16 +55,29 @@ const LINK_IDLE: Duration = Duration::from_secs(600);
 
 /// The token `/mcp` asks for, once [`publish`]ed.
 static TOKEN: Mutex<String> = Mutex::new(String::new());
-/// Run id -> (its bearer token, its identity) for `/mcp/<run>`.
-static RUNS: LazyLock<Mutex<HashMap<String, (String, Value)>>> = LazyLock::new(Mutex::default);
+/// Run id -> (its bearer token, its identity, when opened) for `/mcp/<run>`.
+static RUNS: LazyLock<Mutex<HashMap<String, (String, Value, Instant)>>> = LazyLock::new(Mutex::default);
+/// Runs kept before the ones older than [`RUN_KEEP`] are let go.
+const RUNS_MAX: usize = 256;
+const RUN_KEEP: Duration = Duration::from_secs(24 * 3600);
 
 /// A run's own `/mcp/<run>`: `(run, token)`. The agent sends `Authorization: Bearer <token>`;
 /// its calls run as `identity` (`conv_id`, `run_id`, `agent_id`, ...).
 pub fn open_run(identity: Value) -> (String, String) {
     let run = format!("r-{}", crate::api::uuid4().replace('-', ""));
     let token = crate::api::uuid4();
-    lock(&RUNS).insert(run.clone(), (token.clone(), identity));
+    let mut runs = lock(&RUNS);
+    if runs.len() >= RUNS_MAX {
+        // ponytail: a run nobody closed is dropped after a day; close_run per run ends it sooner.
+        runs.retain(|_, (_, _, opened)| opened.elapsed() < RUN_KEEP);
+    }
+    runs.insert(run.clone(), (token.clone(), identity, Instant::now()));
     (run, token)
+}
+
+/// `/mcp` is served and published in this process: a run can be given its HTTP address.
+pub fn serving() -> bool {
+    !lock(&TOKEN).is_empty()
 }
 
 /// The run ended: its URL answers 401 from now on.
@@ -77,7 +90,7 @@ pub fn close_run(run: &str) {
 fn run_identity(run: &str, headers: &HeaderMap) -> Option<Value> {
     let bearer = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")?.trim();
     let runs = lock(&RUNS);
-    let (token, identity) = runs.get(run)?;
+    let (token, identity, _) = runs.get(run)?;
     (!bearer.is_empty() && bearer == token).then(|| identity.clone())
 }
 
