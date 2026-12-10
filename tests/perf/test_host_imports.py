@@ -1,5 +1,6 @@
 """A fresh plugin host loads neither numpy nor tokenizers: 27 MB of DLLs (OpenBLAS, the
-tokenizer) and OpenBLAS's threads that only a search needs, loaded on its first use."""
+tokenizer) and OpenBLAS's threads that only a search needs, loaded on its first use. What
+it does load stays under its budget."""
 
 from __future__ import annotations
 
@@ -9,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from tests.perf.test_process_budgets import _DUCKY_APP, _child_env
+from tests.perf.test_process_budgets import FRESH_HOST_BUDGET_MB, PYTHON, _DUCKY_APP, _child_env, private_mb, within_budget
 
 LAZY = ("numpy", "tokenizers")
 READY_TIMEOUT_S = 120.0
@@ -29,7 +30,7 @@ def test_a_fresh_host_has_not_loaded_numpy_or_tokenizers(tmp_path: Path) -> None
     env = _child_env(LOCALAPPDATA=str(tmp_path), DUCKY_TESTS_ISOLATED_APPDATA="1",
                      UEFN_DUCKY_DOCUMENTS_DIR=str(tmp_path / "Documents"))
     log = open(tmp_path / "host.log", "wb")  # noqa: SIM115 — closed below
-    proc = subprocess.Popen([sys.executable, "-c", _HOST], cwd=str(_DUCKY_APP), env=env, stdin=subprocess.PIPE,
+    proc = subprocess.Popen([PYTHON, "-c", _HOST], cwd=str(_DUCKY_APP), env=env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=log)
     next_id = iter(range(1, 1_000_000))
 
@@ -51,6 +52,8 @@ def test_a_fresh_host_has_not_loaded_numpy_or_tokenizers(tmp_path: Path) -> None
             time.sleep(0.25)
         time.sleep(2.0)  # what boot starts on threads after ready
         assert ask("loaded", names=list(LAZY)) == []
+        if sys.platform == "win32":  # private bytes are read with the Win32 API
+            within_budget("fresh plugin host", private_mb(proc.pid), FRESH_HOST_BUDGET_MB)
     finally:
         if proc.poll() is None:
             proc.kill()

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.perf.test_process_budgets import _isolated, _tail, private_mb
+from tests.perf.test_process_budgets import BACKEND_BUDGET_MB, _isolated, _tail, private_mb, within_budget
 
 pytestmark = [
     pytest.mark.slow,
@@ -60,6 +60,7 @@ def test_backend_gives_memory_back_after_big_calls(tmp_path: Path) -> None:
         [str(exe), "--backend", "--port", "0"], cwd=str(tmp_path), env=env,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=out, creationflags=subprocess.CREATE_NO_WINDOW,
     )
+    backend: _Backend | None = None
     try:
         hello = json.loads(proc.stdout.readline() or b"{}")
         assert hello.get("port"), _tail(log)
@@ -88,7 +89,10 @@ def test_backend_gives_memory_back_after_big_calls(tmp_path: Path) -> None:
         print(f"backend: start {start:.0f} MB, peak {peak:.0f} MB, {SETTLE_S:.0f} s later {after:.0f} MB private")
         assert proc.poll() is None, _tail(log)
         assert after <= start + GIVE_BACK_MB, f"backend kept {after - start:.0f} MB after {BIG_CALLS} big calls"
+        within_budget(f"backend at its peak over {BIG_CALLS} big calls", peak, BACKEND_BUDGET_MB)
     finally:
+        if backend is not None:
+            backend.conn.close()
         if proc.stdin is not None:
             proc.stdin.close()  # the launcher went away: the backend ends
         try:
@@ -96,4 +100,6 @@ def test_backend_gives_memory_back_after_big_calls(tmp_path: Path) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=10)
+        if proc.stdout is not None:
+            proc.stdout.close()
         out.close()

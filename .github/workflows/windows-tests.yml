@@ -78,7 +78,7 @@ jobs:
           text = out.read_text(encoding="utf-8", errors="replace") if out.is_file() else ""
           # The numbers each budget prints, then how each test ended.
           # -s prints them inline, after pytest's progress dots.
-          found = (re.search(r"(plugin host after|backend idle|history:|agent host|app imports).*", l) for l in text.splitlines())
+          found = (re.search(r"(plugin host after|fresh plugin host|backend at its peak|backend idle|history:|agent host|app imports).*", l) for l in text.splitlines())
           numbers = [m.group(0) for m in found if m]
           ended = [l for l in text.splitlines() if re.match(r"^(PASSED|FAILED|SKIPPED|ERROR) ", l)]
           ok = "${{ steps.perf.outcome }}" == "success"

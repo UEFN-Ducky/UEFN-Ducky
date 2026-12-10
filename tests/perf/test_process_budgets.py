@@ -25,16 +25,22 @@ pytestmark = [
 ]
 
 MB = 1024 * 1024
-# Budgets (private bytes). Measured from source, no plugins installed: agent host 15 MB at
-# ready (idle, no turn run yet). The old shared daemon process is gone (bf593e2d): agents'
-# tools run on an agent host thread and ``Ducky-Backend mcp`` only relays to it.
-AGENT_HOST_BUDGET_MB = 300
+# Budgets (private bytes). Measured from source, no plugins installed: agent host 27 MB at
+# ready (idle, no turn run yet; Dec 10 2026). The old shared daemon process is gone
+# (bf593e2d): agents' tools run on an agent host thread and ``Ducky-Backend mcp`` only
+# relays to it.
+AGENT_HOST_BUDGET_MB = 60
 SOAK_GROWTH_MB = 50
 SOAK_CALLS = 100
 IDLE_S = 20.0
 READY_TIMEOUT_S = 120.0
 
 _DUCKY_APP = Path(__file__).resolve().parents[2] / "ducky_app"
+# The interpreter itself. A venv's ``python.exe`` on Windows is a 1 MB launcher that runs the
+# real one as its child, so the process a test started would read as 1 MB whatever it loads.
+# Tests start the real one and ``_child_env`` hands it the venv, as the launcher does (and
+# multiprocessing's spawn).
+PYTHON = getattr(sys, "_base_executable", None) or sys.executable
 
 
 class _Counters(ctypes.Structure):
@@ -76,6 +82,8 @@ def _child_env(**extra: str) -> dict[str, str]:
     for key in ("OPENBLAS_NUM_THREADS", "UEFN_DUCKY_SHARED_MCP_SLOT", "UEFN_DUCKY_PROCESS_ROLE", "UEFN_DUCKY_MCP_BRIDGE", "PYTEST_CURRENT_TEST"):
         env.pop(key, None)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if PYTHON != sys.executable:
+        env["__PYVENV_LAUNCHER__"] = sys.executable
     env.update(extra)
     return env
 
@@ -83,7 +91,7 @@ def _child_env(**extra: str) -> dict[str, str]:
 def _spawn(args: list[str], env: dict[str, str], log: Path) -> subprocess.Popen[bytes]:
     out = open(log, "wb")  # noqa: SIM115 — closed when the test ends the process
     proc = subprocess.Popen(
-        [sys.executable, "-m", "frontend", *args],
+        [PYTHON, "-m", "frontend", *args],
         cwd=str(_DUCKY_APP),
         env=env,
         stdin=subprocess.DEVNULL,
@@ -116,6 +124,23 @@ def _tail(path: Path) -> str:
 
 def _report(role: str, value: float, budget: float) -> None:
     print(f"{role}: {value:.0f} MB private (budget {budget:.0f} MB)")
+
+
+# What a process may hold at the end of its perf run (private MB). The Dec 10 2026 session
+# reached backend 517 and plugin host 742 with nothing failing; readings on that day's fixes:
+# - backend (test_backend_memory): 37 after 200 loads of a 5 MB chat, 69 at its peak
+# - plugin host (test_host_soak): stub chat 68, long chat 133, file edits 149, tool calls 72
+# - a fresh plugin host (test_host_imports), no plugins installed: 67
+BACKEND_BUDGET_MB = 150
+PLUGIN_HOST_BUDGET_MB = 200
+FRESH_HOST_BUDGET_MB = 100
+
+
+def within_budget(role: str, value: float, budget: float) -> None:
+    """Print the reading, then fail when it is over *budget* (or too small to be the process)."""
+    _report(role, value, budget)
+    assert value >= 5, f"{role}: {value:.1f} MB is a launcher's size, not the process that was meant"
+    assert value <= budget, f"{role}: {value:.0f} MB private, budget {budget:.0f} MB"
 
 
 # ── agent host (it also serves its agents' Ducky tools: frontend/agent_host/tool_server.py) ──
@@ -158,8 +183,7 @@ def test_agent_host_idle_budget(tmp_path: Path) -> None:
         time.sleep(IDLE_S)
         assert proc.poll() is None, _tail(tmp_path / "host.log")
         ready = private_mb(proc.pid)
-        _report("agent host at ready", ready, AGENT_HOST_BUDGET_MB)
-        assert ready <= AGENT_HOST_BUDGET_MB, f"agent host {ready:.0f} MB > {AGENT_HOST_BUDGET_MB} MB"
+        within_budget("agent host at ready", ready, AGENT_HOST_BUDGET_MB)
 
         for i in range(SOAK_CALLS):  # fake calls: cancels for chats this host never ran
             channel.send("cancel", conv_id=f"budget-probe-{i}", run_id=f"budget-run-{i}")
@@ -180,7 +204,7 @@ def test_agent_host_idle_budget(tmp_path: Path) -> None:
 
 # ── app window imports (no UI) ───────────────────────────────────────────────────────────
 
-APP_IMPORT_BUDGET_MB = 400
+APP_IMPORT_BUDGET_MB = 120  # 71 MB on Dec 10 2026
 _APP_IMPORTS = (
     "frontend.launcher",  # the frozen EXE's entry: caps BLAS threads at import
     "frontend.settings",
@@ -211,7 +235,7 @@ def test_app_imports_stay_under_budget_with_blas_capped(tmp_path: Path) -> None:
     log = tmp_path / "app.log"
     out = open(log, "wb")  # noqa: SIM115
     proc = subprocess.Popen(
-        [sys.executable, "-c", _APP_SCRIPT, *_APP_IMPORTS],
+        [PYTHON, "-c", _APP_SCRIPT, *_APP_IMPORTS],
         cwd=str(_DUCKY_APP), env=_child_env(), stdin=subprocess.DEVNULL, stdout=out,
         stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
     )
@@ -228,8 +252,7 @@ def test_app_imports_stay_under_budget_with_blas_capped(tmp_path: Path) -> None:
         assert report is not None, _tail(log)
         assert report["blas"] == "1" and report["numpy"], report
         used = private_mb(proc.pid)
-        _report(f"app imports (failed: {sorted(report['failed'])})", used, APP_IMPORT_BUDGET_MB)
-        assert used <= APP_IMPORT_BUDGET_MB, f"app imports {used:.0f} MB > {APP_IMPORT_BUDGET_MB} MB"
+        within_budget(f"app imports (failed: {sorted(report['failed'])})", used, APP_IMPORT_BUDGET_MB)
     finally:
         proc.kill()
         proc.wait(timeout=10)
@@ -287,7 +310,7 @@ def test_plugin_host_tool_calls_leak_no_threads_or_sockets(tmp_path: Path) -> No
     log = tmp_path / "plugin-host.log"
     out = open(log, "wb")  # noqa: SIM115
     proc = subprocess.Popen(
-        [sys.executable, "-m", "backend.uefn_plugins.plugin_host.sidecar"], cwd=str(_DUCKY_APP), env=env,
+        [PYTHON, "-m", "backend.uefn_plugins.plugin_host.sidecar"], cwd=str(_DUCKY_APP), env=env,
         stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
     )
     sock: socket.socket | None = None

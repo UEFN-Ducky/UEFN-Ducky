@@ -14,8 +14,10 @@ starts it, and is sent requests on its pipe. Three cases:
 Private MB is printed at the start and every 10 turns (or 60 calls), with the host's own
 memory report around the run (tracemalloc started before, ``top=15`` after).
 
-ponytail: report-only (the readings and the growth are printed, not asserted) until a few runs
-show the noise; assert ``growth <= SOAK_GROWTH_MB`` then.
+Each case ends under ``PLUGIN_HOST_BUDGET_MB``. The stub chat and the tool calls add nothing
+that stays, so they also end within ``SOAK_GROWTH_MB`` of their start (five runs on Dec 10
+2026: +0 to +2 MB). The long chat grows with its own rows (+41 to +49 MB), so only its end
+counts.
 """
 
 from __future__ import annotations
@@ -32,7 +34,9 @@ from typing import Any
 
 import pytest
 
-from tests.perf.test_process_budgets import _DUCKY_APP, _child_env, _isolated, backend_exe, private_mb
+from tests.perf.test_process_budgets import (
+    PLUGIN_HOST_BUDGET_MB, PYTHON, _DUCKY_APP, _child_env, _isolated, backend_exe, private_mb, within_budget,
+)
 
 pytestmark = [
     pytest.mark.slow,
@@ -243,7 +247,7 @@ class _Host:
         self.tmp = tmp
         self.log = open(tmp / "host.log", "wb")  # noqa: SIM115 — closed by stop()
         self.proc = subprocess.Popen(
-            [sys.executable, "-c", _HOST, mode, _STUB_CLI, str(tmp), *extra], cwd=str(_DUCKY_APP), env=env,
+            [PYTHON, "-c", _HOST, mode, _STUB_CLI, str(tmp), *extra], cwd=str(_DUCKY_APP), env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, creationflags=subprocess.CREATE_NO_WINDOW,
         )
         self.answers: dict[int, dict] = {}
@@ -307,6 +311,13 @@ def _print_report(name: str, readings: list[tuple[str, float]], report: dict[str
         print(f"  grew  {row['mb']:>6} MB  {row['site']} ({row['count']} blocks)")
 
 
+def _within(name: str, readings: list[tuple[str, float]], flat: bool = False) -> None:
+    """The host ends under its budget; *flat*: and within SOAK_GROWTH_MB of where it started."""
+    within_budget(f"plugin host after {name}", readings[-1][1], PLUGIN_HOST_BUDGET_MB)
+    growth = readings[-1][1] - readings[0][1]
+    assert not flat or growth <= SOAK_GROWTH_MB, f"{name}: the host grew {growth:.0f} MB"
+
+
 def test_fifty_agent_turns_leave_the_host_where_it_started(tmp_path: Path) -> None:
     env = _child_env(LOCALAPPDATA=str(tmp_path), DUCKY_TESTS_ISOLATED_APPDATA="1",
                      UEFN_DUCKY_DOCUMENTS_DIR=str(tmp_path / "Documents"))
@@ -322,6 +333,7 @@ def test_fifty_agent_turns_leave_the_host_where_it_started(tmp_path: Path) -> No
         print(f"\n({host.events} event lines)")
         _print_report("stub chat", readings, {})
         assert len(readings) == TURNS // EVERY + 1
+        _within("the stub chat", readings, flat=True)
     finally:
         host.stop()
 
@@ -351,6 +363,7 @@ def test_a_long_real_chat_over_fifty_turns(tmp_path: Path) -> None:
         report = host.ask("memory_report", top=15, timeout=300)
         _print_report(f"long chat ({CHAT_ROWS} rows, {TURN_TOOL_EVENTS} tool events a turn, gc off)", readings, report)
         assert len(readings) == TURNS // EVERY + 1
+        _within("the long chat", readings)
     finally:
         host.stop()
 
@@ -383,6 +396,7 @@ def test_a_chat_of_file_edits_with_and_without_shared_texts(tmp_path: Path) -> N
     _print_report("file edits, every decode its own copy", before, {})
     _print_report("file edits, one copy of each text", after, {})
     assert len(before) == len(after) == EDIT_TURNS // 5 + 1
+    _within("the chat of file edits", after)
 
 
 def test_three_hundred_big_tool_calls(tmp_path: Path) -> None:
@@ -441,6 +455,7 @@ def test_three_hundred_big_tool_calls(tmp_path: Path) -> None:
         report = host.ask("memory_report", top=15, timeout=300)
         _print_report(f"tool calls ({TOOL_CALLS} x {TOOL_ANSWER_BYTES // 1024} KB)", readings, report)
         assert len(readings) == TOOL_CALLS // 60 + 1
+        _within("the tool calls", readings, flat=True)
     finally:
         if sock is not None:
             try:
