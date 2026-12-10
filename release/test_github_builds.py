@@ -60,6 +60,16 @@ def test_the_whole_release_is_ok_once_it_published() -> None:
     assert gb.release_result([job(gb.PUBLISH_JOB, conclusion="skipped")], run_ended=True)[0] == "failed"
 
 
+def test_the_failure_excerpt_ends_at_the_first_error_not_at_the_jobs_cleanup() -> None:
+    log = "\n".join([*(f"2026-12-10T05:33:0{i % 10}.0Z step line {i}" for i in range(50)),
+                     "2026-12-10T05:33:10.5Z ##[error]AADSTS700213: No matching federated identity record",
+                     *(f"2026-12-10T05:33:1{i}.0Z Post job cleanup {i}" for i in range(5))])
+    lines = gb.failure_excerpt(log)
+    assert lines[0] == "##[error]AADSTS700213: No matching federated identity record"
+    assert lines[-1] == lines[0] and "step line 49" in lines and not any("cleanup" in line for line in lines)
+    assert gb.failure_excerpt("") == ["..."]
+
+
 def test_job_lines_say_each_jobs_state_and_minutes() -> None:
     """What the release workflow's step reads to report each job to the chat."""
     import calendar

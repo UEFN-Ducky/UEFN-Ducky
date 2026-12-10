@@ -145,11 +145,19 @@ def failure_lines(run: str, platform: str) -> str:
 
 
 def job_failure_lines(job: dict) -> str:
-    log = subprocess.run(["gh", "run", "view", "--job", str(job["databaseId"]), "--log-failed"], cwd=ROOT,
+    # The job's own log: `gh run view --log-failed` gives nothing until every other job of the
+    # run has ended, and the fix starts while they still build.
+    log = subprocess.run(["gh", "api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job['databaseId']}/logs"], cwd=ROOT,
                          capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    return f"--- {job['name']} ({job['conclusion']}) ---\n" + "\n".join(failure_excerpt(log))
+
+
+def failure_excerpt(log: str) -> list[str]:
+    """The lines that say what failed, then the 30 lines up to the first error GitHub marked."""
     lines = [line.split("Z ", 1)[-1] for line in log.splitlines()]
     keep = [line for line in lines if re.search(r"FAILED|panicked|assert|Error|error:|##\[error\]|left:|right:", line)]
-    return f"--- {job['name']} ({job['conclusion']}) ---\n" + "\n".join(keep[-60:] + ["..."] + lines[-30:])
+    stop = next((i for i, line in enumerate(lines) if "##[error]" in line), len(lines) - 1)
+    return keep[-60:] + ["..."] + lines[max(0, stop - 30):stop + 1]
 
 
 def poll(run: str) -> dict:
