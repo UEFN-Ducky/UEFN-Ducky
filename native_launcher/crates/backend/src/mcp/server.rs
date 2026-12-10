@@ -670,7 +670,8 @@ async fn post_mcp(State(served): State<Served>, headers: HeaderMap, body: Bytes)
 }
 
 /// How often a running call on `/mcp/<run>` sends a comment line: a CLI's `fetch` drops a
-/// request that has sent nothing for 300 s.
+/// request that has sent nothing for 300 s. Claude Code's own limit on a silent call (also
+/// 300 s) ignores comments: the run's config raises it (`agent::cli::mcp::CALL_TIMEOUT_MS`).
 const CALL_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 /// A call's answer as `text/event-stream`: the headers at once, `:` every `every` while

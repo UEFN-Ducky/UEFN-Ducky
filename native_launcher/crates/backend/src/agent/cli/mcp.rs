@@ -49,6 +49,12 @@ pub fn stamp_identity(uefn: &mut Map<String, Value>, identity: Option<&Map<Strin
 /// Coding agents whose CLI speaks MCP over streamable HTTP with headers.
 const HTTP_AGENTS: &[&str] = &["claude_code"];
 
+/// How long Claude Code waits for one `uefn` call (the entry's `timeout`, ms). Without it
+/// the CLI drops a call that "sent no response or progress for 300s", and the stream's `:`
+/// lines count as neither: a question card or a long command outlives that. A week, which
+/// a 32-bit timer still holds.
+const CALL_TIMEOUT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
 /// A run of an [`HTTP_AGENTS`] agent reaches `origin/mcp/<run>` itself, no relay process.
 /// Anything else keeps its stdio block: another agent, a config with no run (an IDE's
 /// outlives every run and its token), or no `/mcp` served (`origin` None).
@@ -63,7 +69,7 @@ pub fn http_block(uefn: &Map<String, Value>, origin: Option<&str>) -> Option<Val
     let identity: Map<String, Value> =
         crate::mcp::passthrough::IDENTITY_ENV.iter().filter(|(key, _)| !read(key).is_empty()).map(|(key, field)| ((*field).to_string(), json!(read(key)))).collect();
     let (run, token) = crate::mcp::server::open_run(Value::Object(identity));
-    Some(json!({"type": "http", "url": format!("{}/mcp/{run}", origin.trim_end_matches('/')), "headers": {"Authorization": format!("Bearer {token}")}}))
+    Some(json!({"type": "http", "url": format!("{}/mcp/{run}", origin.trim_end_matches('/')), "headers": {"Authorization": format!("Bearer {token}")}, "timeout": CALL_TIMEOUT_MS}))
 }
 
 /// `{"mcpServers": servers}` for one run: `uefn` stamped, `extra` added, then the agent
@@ -217,6 +223,8 @@ mod tests {
         assert!(uefn.get("command").is_none());
         assert!(uefn["url"].as_str().unwrap().starts_with("http://127.0.0.1:4399/mcp/r-"));
         assert!(uefn["headers"]["Authorization"].as_str().unwrap().starts_with("Bearer "));
+        let timeout = uefn["timeout"].as_u64().unwrap();
+        assert!(timeout > 24 * 60 * 60 * 1000 && timeout <= i32::MAX as u64, "a silent call outlives the CLI's 300 s, in a 32-bit timer");
 
         let codex = object(json!({"DUCKY_CODING_AGENT": "codex", "DUCKY_RUN_ID": "r2"}));
         let relay = |identity: &Map<String, Value>, origin: Option<&str>| config_at(origin, servers(), "c1", Some(identity), Map::new(), &Map::new())["mcpServers"]["uefn"]["command"].clone();
