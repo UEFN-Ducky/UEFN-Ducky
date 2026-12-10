@@ -232,7 +232,7 @@ export function setBrowserUiCover(cover: boolean): void {
       for (const p of res?.panes ?? []) {
         const id = p.pane_id;
         if (!id || paneInsets.has(id)) continue;
-        void api.browser_pane_set_bounds?.(id, 0, 0, 0, 0, 0, 0, false);
+        void api.browser_pane_set_bounds?.(id, 0, 0, 0, 0, 0, 0, false, "ui_cover");
       }
     });
   }
@@ -473,8 +473,13 @@ export function pushBrowserPaneBounds(tabId: string, iframe?: HTMLIFrameElement 
 /** Mount generation — hides scheduled on unmount must not win over a remount. */
 const paneMountGen = new Map<string, number>();
 
+/** Plugin tabs on screen right now (two groups side by side, a title-bar plugin menu open over
+ * a tab): their panes are theirs to place, never another tab's to hide. */
+const tabsOnScreen = new Set<string>();
+
 /** Tab became active again: bump gen, force visible, clear dedupe. */
 export function beginBrowserPaneMount(tabId: string): void {
+  tabsOnScreen.add(tabId);
   paneMountGen.set(tabId, (paneMountGen.get(tabId) ?? 0) + 1);
   const entry = paneInsets.get(tabId);
   if (entry) entry.inset.visible = true;
@@ -482,8 +487,11 @@ export function beginBrowserPaneMount(tabId: string): void {
   // Stuck cover depth from address-bar autocomplete left every pane black.
   browserUiCoverDepth = 0;
   if (isRemote()) return;
-  // Immediately hide every other native pane so a stale YouTube layer cannot
-  // sit on top of this tab's toolbar while we wait for the first bounds tick.
+  // Immediately hide the native panes of tabs that are off screen so a stale YouTube layer
+  // cannot sit on top of this tab's toolbar while we wait for the first bounds tick. A tab
+  // that is on screen keeps its page: every plugin panel runs this when it shows, and until
+  // Dec 10 2026 opening a title-bar plugin menu (or a plugin tab in another group) hid the
+  // Browser tab's page beside it, which came back only with the once-a-minute re-pin.
   // Page tabs that were on screen when this tab was left come back on screen.
   for (const id of shownBeforeUnmount.get(tabId) ?? []) {
     const own = paneInsets.get(id);
@@ -496,8 +504,8 @@ export function beginBrowserPaneMount(tabId: string): void {
     void api.browser_pane_list().then((res) => {
       for (const p of res?.panes ?? []) {
         const id = p.pane_id;
-        if (!id || ownsBrowserPane(tabId, id)) continue;
-        void api.browser_pane_set_bounds?.(id, 0, 0, 0, 0, 0, 0, false);
+        if (!id || [...tabsOnScreen].some((shown) => ownsBrowserPane(shown, id))) continue;
+        void api.browser_pane_set_bounds?.(id, 0, 0, 0, 0, 0, 0, false, "tab_off_screen");
       }
     });
   }
@@ -508,6 +516,7 @@ const shownBeforeUnmount = new Map<string, string[]>();
 
 /** Unmount (tab switch): hide native pane, but ignore the hide if we remounted. */
 export function hideBrowserPaneOnUnmount(tabId: string): void {
+  tabsOnScreen.delete(tabId);
   const hideGen = paneMountGen.get(tabId) ?? 0;
   const subs = [...paneInsets.keys()].filter((id) => id !== tabId && ownsBrowserPane(tabId, id));
   shownBeforeUnmount.set(tabId, subs.filter((id) => paneInsets.get(id)?.inset.visible));

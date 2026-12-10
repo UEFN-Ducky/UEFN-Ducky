@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-const api = vi.hoisted(() => ({ browser_pane_set_bounds: vi.fn(async () => ({ ok: true })) }));
+const api = vi.hoisted(() => ({
+  browser_pane_set_bounds: vi.fn(async () => ({ ok: true })),
+  browser_pane_list: vi.fn(async () => ({ panes: [] as { pane_id: string }[] })),
+}));
 vi.mock("../hooks/usePanelApi", () => ({ getApi: () => api, isRemote: () => false }));
 
-import { beginBrowserPaneMount, paneCoverer, pushBrowserPaneBounds } from "./bridge";
+import { beginBrowserPaneMount, hideBrowserPaneOnUnmount, paneCoverer, pushBrowserPaneBounds } from "./bridge";
 
 const TAB = "plugin:browser:main";
 /** The long fake-timer loops below get room to finish on a busy PC (their checks are counts). */
@@ -69,6 +72,30 @@ it("the split line's grab strip over the pane's edge does not cover it", () => {
   document.body.appendChild(card);
   document.elementFromPoint = (x: number) => (x < rect.x + 4 ? card : el);
   expect(paneCoverer(el, rect.x, rect.y, rect.width, rect.height)).toBe("div");
+});
+
+it("a plugin panel that shows leaves the page of a Browser tab on screen alone", async () => {
+  // Dec 10 2026: every plugin panel hid all panes but its own when it showed. A title-bar plugin
+  // menu (a plugin page too) or a plugin tab in another group blanked the Browser tab beside it.
+  const page = `${TAB}::t1`;
+  const menu = "plugin:account:team~header";
+  api.browser_pane_list.mockImplementation(async () => ({ panes: [{ pane_id: page }, { pane_id: "plugin:browser:left" }] }));
+  const hidden = () => api.browser_pane_set_bounds.mock.calls.filter((c: unknown[]) => c[7] === false).map((c: unknown[]) => c[0]);
+  beginBrowserPaneMount(TAB);
+  beginBrowserPaneMount(menu);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(hidden()).toContain("plugin:browser:left"); // a tab nobody shows: still buried
+  expect(hidden()).not.toContain(page);
+
+  // The Browser tab left the screen: the next panel to show buries its page as before.
+  hideBrowserPaneOnUnmount(menu);
+  hideBrowserPaneOnUnmount(TAB);
+  api.browser_pane_set_bounds.mockClear();
+  beginBrowserPaneMount(menu);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(hidden()).toContain(page);
+  hideBrowserPaneOnUnmount(menu);
+  api.browser_pane_list.mockImplementation(async () => ({ panes: [] }));
 });
 
 it("a sub-pixel jitter sends nothing; a moved pane sends once", async () => {
