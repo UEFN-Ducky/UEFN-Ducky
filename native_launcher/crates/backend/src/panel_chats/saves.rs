@@ -1,7 +1,7 @@
 //! The heals in `chats/saves.py`: a turn that died without its assistant row gets an
 //! interrupted one, so the chat shows what happened instead of a prompt with no answer.
-//! The row goes in through the store's `upsert_run_message` (the run's own row is replaced,
-//! else appended; a usage heal's only after the last prompt), as `upsert_in_flight_assistant` does.
+//! The row goes in through the store's `upsert_run_message` (the run's row after the last
+//! prompt is replaced, else appended), as `upsert_in_flight_assistant` does.
 
 use serde_json::{json, Map, Value};
 

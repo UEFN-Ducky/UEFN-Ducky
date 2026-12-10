@@ -547,8 +547,7 @@ def append_message(conv: Conversation, message: dict[str, Any], project_root: st
 
 
 KILLED_TURN_ERROR = "Closed while the agent was still going."
-# What a usage heal's run id starts with: one id for every heal of a chat. The store's
-# upsert_run_message knows the same prefix (backend/store/repos/chats.py HEAL_RUN).
+# What a usage heal's run id starts with: one id for every heal of a chat.
 HEAL_RUN = "heal-"
 
 
@@ -566,8 +565,8 @@ def upsert_in_flight_assistant(
     run_id: str,
     project_root: str | None = None,
 ) -> None:
-    """Replace the run's newest assistant row wherever it sits, or append if this run has
-    none (a heal's shared id: only its row after the last user message).
+    """Replace the run's assistant after the last user message, or append if this run has
+    none there (each turn of a run shares the run's id: an earlier turn's row stays).
 
     Mid-turn checkpoints and the final emit share one row so a hard kill cannot
     leave a stack of partial assistants, and a finished turn does not duplicate.
@@ -597,17 +596,15 @@ def upsert_in_flight_assistant(
 
 
 def _run_row_index(msgs: list[Any], rid: str) -> int:
-    """Index of the run's newest assistant row, or -1: the store's rule (upsert_run_message),
-    on this copy. A user message that landed after the run's row does not hide it; a heal's
-    shared id is looked for after the last user message only."""
+    """Index of the run's assistant after the last user message, or -1: the store's rule
+    (upsert_run_message), on this copy."""
     if not rid:
         return -1
-    stop_at_user = rid.startswith(HEAL_RUN)
     for i in range(len(msgs) - 1, -1, -1):
         m = msgs[i]
         if not isinstance(m, dict):
             continue
-        if stop_at_user and m.get("role") == "user":
+        if m.get("role") == "user":
             break
         if m.get("role") == "assistant" and str(m.get("run_id") or "") == rid:
             return i

@@ -524,23 +524,16 @@ def test_concurrent_rewriter_and_stale_appender_lose_nothing() -> None:
     assert _rev("run") > appended
 
 
-def test_a_run_saved_after_a_later_user_row_replaces_its_own_row() -> None:
-    # Dec 10 2026: a turn stopped by the person's next message saved its last state after
-    # that message, as a second full copy of the run (rows 136 and 138 around message 137).
-    repo.conv_save(PROJECT, _doc("twice"), messages=[_msg("user", "go")])
-    assert repo.upsert_run_message("twice", "r1", _msg("assistant", "working", run_id="r1"), updated=2.0) == {"seq": 1, "count": 2}
-    assert repo.upsert_run_message("twice", "", _msg("user", "and this"), updated=3.0) == {"seq": 2, "count": 3}
-    before = _rev("twice")
-    assert repo.upsert_run_message("twice", "r1", _msg("assistant", "stopped", run_id="r1"), updated=4.0) == {"seq": 1, "count": 3}
-    assert _rev("twice") > before
-    assert [m["text"] for m in repo.messages_get("twice")] == ["go", "stopped", "and this"]
-    # Every heal of a chat shares one id: a heal either side of a user row is two rows.
-    heal = _msg("assistant", "", run_id="heal-twice", incomplete=True)
-    assert repo.upsert_run_message("twice", "heal-twice", dict(heal), updated=5.0) == {"seq": 3, "count": 4}
-    assert repo.upsert_run_message("twice", "", _msg("user", "third"), updated=6.0) == {"seq": 4, "count": 5}
-    assert repo.upsert_run_message("twice", "heal-twice", dict(heal), updated=7.0) == {"seq": 5, "count": 6}
-    assert repo.upsert_run_message("twice", "heal-twice", {**heal, "error": "closed"}, updated=8.0) == {"seq": 5, "count": 6}
-    assert [m["role"] for m in repo.messages_get("twice")] == ["user", "assistant", "user", "assistant", "user", "assistant"]
+def test_each_turn_of_a_run_keeps_its_own_row() -> None:
+    # Every turn of a run shares the run's id (the turns after the first are what was sent
+    # meanwhile). Dec 10 2026: finding the run's row above the last user row made a run's
+    # second turn overwrite its first reply.
+    repo.conv_save(PROJECT, _doc("turns"), messages=[_msg("user", "go")])
+    assert repo.upsert_run_message("turns", "r1", _msg("assistant", "first", run_id="r1"), updated=2.0) == {"seq": 1, "count": 2}
+    assert repo.upsert_run_message("turns", "", _msg("user", "and this"), updated=3.0) == {"seq": 2, "count": 3}
+    assert repo.upsert_run_message("turns", "r1", _msg("assistant", "second", run_id="r1"), updated=4.0) == {"seq": 3, "count": 4}
+    assert repo.upsert_run_message("turns", "r1", _msg("assistant", "second.", run_id="r1"), updated=5.0) == {"seq": 3, "count": 4}
+    assert [m["text"] for m in repo.messages_get("turns")] == ["go", "first", "and this", "second."]
 
 
 def test_checkpoint_prepares_its_row_outside_the_write_lock(monkeypatch) -> None:

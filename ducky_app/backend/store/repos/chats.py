@@ -1122,21 +1122,17 @@ def _write_row(
         _write_parts(conn, message_id, parts, account, sealed)
 
 
-# What a heal's run id starts with (``heal-<chat>``, chats/saves.py): one id for every
-# heal of a chat, where any other run id belongs to one turn.
-HEAL_RUN = "heal-"
-
-
 def upsert_run_message(
     conv_id: str, run_id: str, message: dict[str, Any], *, updated: float, stats: dict[str, int] | None = None,
     prepared: tuple | None = None,
 ) -> dict[str, Any]:
-    """Write a turn's in-flight assistant as ONE row: the run's newest assistant row is
-    replaced wherever it sits, else the message is appended. A user row that lands before
-    the run's last save (the person's next message, sent while the run was stopping) never
-    makes that save a second copy of the run. A heal (``HEAL_RUN``) is looked for after
-    the last user row only. Checkpoints used to load and re-save the whole chat on every
-    tool, a cost that grew with the chat.
+    """Write a turn's in-flight assistant as ONE row: the run's last assistant after the
+    last user row is replaced, else the message is appended. Every turn of a run shares the
+    run's id, so a row above the last user row is an earlier turn's and stays (Dec 10 2026:
+    looking past it made a run's second turn overwrite its first reply). A stopped run's
+    last save comes before the person's next message: the app keeps the chat busy until
+    the run has ended. Checkpoints used to load and re-save the whole chat on every tool,
+    a cost that grew with the chat.
 
     Returns ``{"seq", "count"}`` (``skipped`` when the chat is gone or not this
     account's). *stats* sets ``tool_call_count`` / ``file_count`` when given.
@@ -1155,16 +1151,13 @@ def upsert_run_message(
             return {"skipped": 1}
         hit = None
         if run_id:
-            after = -1
-            if run_id.startswith(HEAL_RUN):
-                # Every heal of a chat shares one id, so only the last user row's heal is its row.
-                after = int(conn.execute(
-                    "SELECT coalesce(max(seq), -1) FROM messages WHERE conv_id=? AND role='user'", (conv_id,)
-                ).fetchone()[0])
+            last_user = int(conn.execute(
+                "SELECT coalesce(max(seq), -1) FROM messages WHERE conv_id=? AND role='user'", (conv_id,)
+            ).fetchone()[0])
             hit = conn.execute(
                 "SELECT seq, hash, id FROM messages WHERE conv_id=? AND seq>? AND role='assistant' AND run_id=? "
                 "ORDER BY seq DESC LIMIT 1",
-                (conv_id, after, run_id),
+                (conv_id, last_user, run_id),
             ).fetchone()
         count = int(conn.execute("SELECT count(*) FROM messages WHERE conv_id=?", (conv_id,)).fetchone()[0])
         if hit is not None:

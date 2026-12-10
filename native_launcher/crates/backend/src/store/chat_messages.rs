@@ -37,7 +37,7 @@ use super::{now, seal, Error, Result};
 const STATE_EXCLUDED: [&str; 3] = ["id", "messages", "skill_snapshot"];
 const PREVIEW_WORDS: usize = 12;
 /// What a heal's run id starts with (`heal-<chat>`, `panel_chats::saves`): one id for
-/// every heal of a chat, where any other run id belongs to one turn.
+/// every heal of a chat.
 pub const HEAL_RUN: &str = "heal-";
 
 /// One `conv_save`: the chat document and, with `messages`, the transcript to sync.
@@ -232,12 +232,13 @@ impl Chats {
             .await
     }
 
-    /// Write a turn's in-flight assistant as ONE row: the run's newest assistant row is
-    /// replaced wherever it sits, else the message is appended. A user row that lands
-    /// before the run's last save (the person's next message, sent while the run was
-    /// stopping) never makes that save a second copy of the run. A heal ([`HEAL_RUN`])
-    /// is looked for after the last user row only. Returns `{"seq", "count"}` (`skipped`
-    /// when the chat is gone or not this account's). `stats` sets `tool_call_count` /
+    /// Write a turn's in-flight assistant as ONE row: the run's last assistant after the
+    /// last user row is replaced, else the message is appended. Every turn of a run shares
+    /// the run's id, so a row above the last user row is an earlier turn's and stays (Dec 10
+    /// 2026: looking past it made a run's second turn overwrite its first reply). A stopped
+    /// run's last save comes before the person's next message: the chat stays busy until
+    /// the run has ended (`panel_chats::send`). Returns `{"seq", "count"}` (`skipped` when
+    /// the chat is gone or not this account's). `stats` sets `tool_call_count` /
     /// `file_count` when given.
     pub async fn upsert_run_message(
         &self,
@@ -271,12 +272,7 @@ impl Chats {
                 let hit: Option<(i64, (String, i64))> = if run_id.is_empty() {
                     None
                 } else {
-                    // Every heal of a chat shares one id, so only the last user row's heal is its row.
-                    let after: i64 = if run_id.starts_with(HEAL_RUN) {
-                        conn.query_row("SELECT coalesce(max(seq), -1) FROM messages WHERE conv_id=?1 AND role='user'", [&conv_id], |r| r.get(0))?
-                    } else {
-                        -1
-                    };
+                    let after: i64 = conn.query_row("SELECT coalesce(max(seq), -1) FROM messages WHERE conv_id=?1 AND role='user'", [&conv_id], |r| r.get(0))?;
                     conn.query_row(
                         "SELECT seq, hash, id FROM messages WHERE conv_id=?1 AND seq>?2 AND role='assistant' AND run_id=?3 \
                          ORDER BY seq DESC LIMIT 1",
