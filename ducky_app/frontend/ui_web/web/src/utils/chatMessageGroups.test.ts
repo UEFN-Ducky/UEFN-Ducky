@@ -22,6 +22,16 @@ describe("coalesceActivityRows", () => {
     },
     result: { id: `${id}-r`, role: "success", text: "ok" },
   });
+  const thought = (id: string, extra: Partial<Extract<ChatRow, { kind: "bubble" }>> = {}): ChatRow => ({
+    kind: "bubble",
+    id,
+    role: "assistant",
+    text: "",
+    thinking: `thinking ${id}`,
+    ...extra,
+  });
+  /** Each row as its item ids (a group) or its own id (anything else). */
+  const shape = (rows: ChatRow[]) => rows.map((r) => (r.kind === "activity" ? r.items.map((i) => i.id) : r.id));
 
   it("wraps a lone tool in a 1-tool accordion", () => {
     const rows = coalesceActivityRows([tool("1")]);
@@ -175,24 +185,38 @@ describe("coalesceActivityRows", () => {
     expect(rows.map((r) => r.kind)).toEqual(["activity", "bubble", "activity"]);
   });
 
-  it("extends a trailing activity when stream thinking arrives", () => {
-    const base = coalesceActivityRows([tool("1"), tool("2")]);
-    const withStream = coalesceActivityRows([
-      ...base,
-      {
-        kind: "bubble",
-        id: "stream",
-        role: "assistant",
-        text: "",
-        thinking: "next…",
-        isStreaming: true,
-      },
+  it("starts a new group at a thought that follows tools", () => {
+    // Dec 10 2026: a turn that thought before each batch of tools and wrote no text
+    // was one folded row reading "46".
+    const rows = coalesceActivityRows([tool("1"), tool("2"), thought("th"), tool("3")]);
+    expect(shape(rows)).toEqual([["1", "2"], ["th", "3"]]);
+    expect(rows.map((r) => r.id)).toEqual(["activity-1", "activity-th"]);
+  });
+
+  it("gives each thought the tools that follow it", () => {
+    const rows = coalesceActivityRows([
+      thought("a"), tool("1"), tool("2"), tool("3"),
+      thought("b"), thought("c"), tool("4"), tool("5"),
     ]);
-    expect(withStream).toHaveLength(1);
-    expect(withStream[0].kind).toBe("activity");
-    if (withStream[0].kind !== "activity") throw new Error("expected activity");
-    expect(withStream[0].items).toHaveLength(3);
-    expect(withStream[0].items[2]).toMatchObject({ kind: "thinking", id: "stream" });
+    expect(shape(rows)).toEqual([["a", "1", "2", "3"], ["b", "c", "4", "5"]]);
+  });
+
+  it("a live thought after tools stands alone and leaves the finished group as it was", () => {
+    const base = coalesceActivityRows([tool("1"), tool("2")]);
+    const withStream = coalesceActivityRows([...base, thought("stream", { thinking: "next…", isStreaming: true })]);
+    expect(withStream).toHaveLength(2);
+    // Same object: the finished accordion does not render again on each thinking delta.
+    expect(withStream[0]).toBe(base[0]);
+    expect(withStream[1]).toMatchObject({ kind: "bubble", id: "stream", thinking: "next…", isStreaming: true });
+  });
+
+  it("rows grouped earlier still take a tool, and split at the next thought", () => {
+    const base = coalesceActivityRows([thought("a"), tool("1")]);
+    const grown = coalesceActivityRows([...base, tool("2")]);
+    expect(shape(grown)).toEqual([["a", "1", "2"]]);
+    const next = coalesceActivityRows([...grown, thought("b"), tool("3")]);
+    expect(shape(next)).toEqual([["a", "1", "2"], ["b", "3"]]);
+    expect(next[0]).toBe(grown[0]);
   });
 });
 
@@ -348,6 +372,19 @@ describe("coalesceActivityRows — group speakers", () => {
     expect(rows[0].items.map((i) => i.id)).toEqual(["1", "2"]);
     expect(rows[1].items.map((i) => i.id)).toEqual(["3"]);
     expect(rows[2].items.map((i) => i.id)).toEqual(["4"]);
+  });
+
+  it("splits at a speaker's own thought and still at the next speaker", () => {
+    const a = { name: "Rigging Ducky", member_conv_id: "a" };
+    const rows = coalesceActivityRows([
+      authored("1", "a", "Rigging Ducky"),
+      { kind: "bubble", id: "th", role: "assistant", text: "", thinking: "next", author: a },
+      authored("2", "a", "Rigging Ducky"),
+      authored("3", "b", "Material Artist"),
+    ]);
+    expect(
+      rows.map((r) => (r.kind === "activity" ? [r.author?.member_conv_id, ...r.items.map((i) => i.id)] : r.kind)),
+    ).toEqual([["a", "1"], ["a", "th", "2"], ["b", "3"]]);
   });
 });
 

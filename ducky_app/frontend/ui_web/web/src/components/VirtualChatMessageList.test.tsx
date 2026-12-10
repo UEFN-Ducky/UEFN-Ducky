@@ -202,7 +202,7 @@ describe("VirtualChatMessageList streaming isolation", () => {
     console.log(`[chat-list] 300 turns / ${history.length} rows: ${perFrameMs.toFixed(2)} ms per streamed frame (jsdom)`);
   });
 
-  it("streamed thinking that folds into the last accordion re-renders only that accordion", () => {
+  it("streamed thinking under a finished accordion re-renders only its own bubble", () => {
     const history = buildHistory(120);
     // Live turn: the user asked, a tool ran, and reasoning streams with no answer text yet.
     const liveUser: ChatRow = { kind: "bubble", id: "u-live", role: "user", text: "live-q" };
@@ -222,10 +222,12 @@ describe("VirtualChatMessageList streaming isolation", () => {
       });
     }
     const afterStream = snapshotCounts();
-    // The live accordion (first item id 9001) grows a thinking item each frame,
-    // and nothing else in the chat re-renders, not even the live turn's query.
-    expect(afterStream.get("activity:9001")).toBe(1 + 30);
-    expect(changedCounts(afterMount, afterStream, ["activity:9001"])).toEqual([]);
+    // The live thought is its own row under the accordion (first item id 9001) until its
+    // first tool arrives: it renders each frame, and nothing else in the chat renders
+    // again, not the accordion and not the live turn's query.
+    expect(afterStream.get("bubble:stream")).toBe(30);
+    expect(afterStream.get("activity:9001")).toBe(1);
+    expect(changedCounts(afterMount, afterStream, [])).toEqual([]);
   });
 
   it("moves the editable flag without re-rendering untouched turns when a new user turn lands", () => {

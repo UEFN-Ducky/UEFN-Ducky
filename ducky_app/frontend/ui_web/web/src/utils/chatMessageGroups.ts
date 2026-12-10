@@ -128,9 +128,15 @@ function flushActivityBuffer(buffer: ActivityItem[]): ChatRow | null {
   return { kind: "activity", id: `activity-${buffer[0].id}`, items: buffer, author };
 }
 
+/** A thought after a group's tools belongs to the tools that follow it, not to that group. */
+function thoughtStartsNewGroup(item: ActivityItem, group: ActivityItem[]): boolean {
+  return item.kind === "thinking" && group.some((i) => i.kind === "tool");
+}
+
 /**
- * Collapse consecutive tool rows and thinking-only assistant bubbles into one
- * activity accordion so a long tool/thought ladder doesn't dominate the chat.
+ * Collapse consecutive tool rows and thinking-only assistant bubbles into
+ * activity accordions: one per thought, holding the tools that follow it, so a
+ * long turn reads as its steps instead of one "46 tools" row.
  * Consecutive events from different group speakers become separate blocks.
  */
 export function coalesceActivityRows(rows: ChatRow[]): ChatRow[] {
@@ -157,7 +163,7 @@ export function coalesceActivityRows(rows: ChatRow[]): ChatRow[] {
       const incomingKey = activityAuthorKey(item);
       if (buffer.length === 0 && last?.kind === "activity") {
         const lastKey = last.author?.member_conv_id ?? activityAuthorKey(last.items[0]);
-        if (incomingKey === lastKey) {
+        if (incomingKey === lastKey && !thoughtStartsNewGroup(item, last.items)) {
           // Clone — never mutate a memoized prior activity row in place.
           out[out.length - 1] = { ...last, items: [...last.items, item] };
           continue;
@@ -165,7 +171,10 @@ export function coalesceActivityRows(rows: ChatRow[]): ChatRow[] {
         buffer.push(item);
         continue;
       }
-      if (buffer.length > 0 && incomingKey !== activityAuthorKey(buffer[0])) {
+      if (
+        buffer.length > 0 &&
+        (incomingKey !== activityAuthorKey(buffer[0]) || thoughtStartsNewGroup(item, buffer))
+      ) {
         flush();
       }
       buffer.push(item);
