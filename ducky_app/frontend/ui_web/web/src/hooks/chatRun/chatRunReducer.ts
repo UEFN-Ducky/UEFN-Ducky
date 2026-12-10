@@ -90,6 +90,8 @@ export type RunAction =
   | { type: "loaded"; rows: ChatMessage[] }
   /** An older page of saved rows, shown above what is already there. */
   | { type: "older"; rows: ChatMessage[] }
+  /** A hidden, idle pane lets go of its rows; showing it again loads them back. */
+  | { type: "release" }
   | { type: "externalRunning"; running: boolean }
   | { type: "reconcile"; running: boolean }
   | { type: "atBottom"; atBottom: boolean };
@@ -791,6 +793,12 @@ export function chatRunReducer(state: RunState, action: RunAction): RunState {
             settling: false,
           });
     }
+
+    case "release":
+      // Only a settled, idle view: a run, a stopped turn or a turn still settling keeps its rows.
+      return state.status === "idle" && !state.stopped && !state.settling && state.messages.length
+        ? { ...state, messages: [], stream: "", thinking: "", hasNewBelow: false }
+        : state;
 
     case "older": {
       const first = state.messages.find((m) => typeof m.id === "number")?.id;

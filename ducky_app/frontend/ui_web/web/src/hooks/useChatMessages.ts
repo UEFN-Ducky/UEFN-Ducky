@@ -56,6 +56,12 @@ const RELOAD_TAIL_ROWS = 300;
  *  come from loadOlder as the reader scrolls up. */
 const FIRST_PAGE_ROWS = 80;
 
+/** A chat tab hidden this long with no run lets go of its rows and what is drawn from them.
+ *  Every visited tab stays mounted (EditorGroupPane keeps them), and ten long chats opened
+ *  one after another held the page at +70 MB after going back to an empty chat (Dec 10 2026).
+ *  Shown again, it takes the rows from the chat cache, else loads the newest page. */
+export const HIDDEN_RELEASE_MS = 2 * 60_000;
+
 /** Seed reducer state from the in-memory cache so a tab switch restores instantly.
  *  ChatPane is keyed by chat.id, so chatId is constant for the hook's lifetime and
  *  this runs exactly once per mount. */
@@ -91,6 +97,8 @@ export function useChatMessages(chatId: string, visible: boolean, isAgentRunning
 
   const loadSeqRef = useRef(0);
   const lastLoadedAtRef = useRef(0);
+  // The rows were let go while hidden (HIDDEN_RELEASE_MS); the next show brings them back.
+  const releasedRef = useRef(false);
 
   // While this pane is mounted it applies the chat's events itself; once it is
   // gone backgroundRuns keeps the cached run state current (see backgroundRuns.ts).
@@ -135,6 +143,7 @@ export function useChatMessages(chatId: string, visible: boolean, isAgentRunning
       if (seq !== loadSeqRef.current) return; // a newer load superseded this one
       lastLoadedAtRef.current = Date.now();
       setLoadError("");
+      releasedRef.current = false;
       dispatch({ type: "loaded", rows });
     } catch (err) {
       const timedOut = err instanceof ChatLoadTimeout;
@@ -237,6 +246,17 @@ export function useChatMessages(chatId: string, visible: boolean, isAgentRunning
   useEffect(() => {
     const becameVisible = visible && !wasVisibleRef.current;
     wasVisibleRef.current = visible;
+    if (becameVisible && releasedRef.current) {
+      // Back from a release: the cache's copy at once when it still has one, then the newest page.
+      const cached = getCachedChatMessages(chatId);
+      if (cached?.messages.length) {
+        releasedRef.current = false;
+        dispatch({ type: "loaded", rows: cached.messages });
+        setHydrated(true);
+      }
+      void load();
+      return;
+    }
     const s = stateRef.current;
     if (becameVisible && Date.now() - lastLoadedAtRef.current >= 60_000 && s.status === "idle" && s.atBottom && !s.stopped) {
       void load();
@@ -244,7 +264,22 @@ export function useChatMessages(chatId: string, visible: boolean, isAgentRunning
     // Back on screen mid-run: while it was away the app sent this chat a status line, not
     // its tool rows. The saved copy of the turn fills them in (mergeCommitted).
     if (becameVisible && isRunActive(s)) void load();
-  }, [visible, load]);
+  }, [chatId, visible, load]);
+
+  // Hidden long enough with nothing running and the reader at the bottom: let go of the rows.
+  // A scrolled-up reader keeps their place; a run keeps its rows (the reducer refuses too).
+  useEffect(() => {
+    if (visible) return;
+    const timer = window.setTimeout(() => {
+      const s = stateRef.current;
+      if (s.status !== "idle" || s.stopped || !s.atBottom || !s.messages.length) return;
+      releasedRef.current = true;
+      loadSeqRef.current += 1; // a load still in flight must not put the rows back
+      setHydrated(false);
+      dispatch({ type: "release" });
+    }, HIDDEN_RELEASE_MS);
+    return () => window.clearTimeout(timer);
+  }, [visible]);
 
   // The same when the whole window was covered or minimized and is shown again: the pane
   // stayed mounted, so nothing else reloads it, and the turn showed only "Working · 462s".
@@ -302,7 +337,9 @@ export function useChatMessages(chatId: string, visible: boolean, isAgentRunning
 
   // Mirror the live view into the cache so a tab switch / hidden→visible pane
   // restores instantly (the backend file stays the source of truth).
+  // A released pane keeps the cache's last copy (the cache bounds it) instead of an empty one.
   useEffect(() => {
+    if (releasedRef.current && !state.messages.length) return;
     setCachedChatMessages(chatId, snapshotOf(state));
   }, [chatId, state]);
 
