@@ -2,7 +2,7 @@
 //!
 //! A worktree checks out one commit of one of the person's projects into the sandbox, so a
 //! build or test sees exactly that commit. The sandbox remembers its worktrees and removes
-//! them (`git worktree remove`) when cleared.
+//! them when cleared (their folders deleted here, then `git worktree prune`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -234,6 +234,14 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// Every worktree this sandbox made, removed from its repo; the paths that went.
 pub async fn remove_worktrees(conv_id: &str) -> Vec<String> {
     let Ok(sandbox) = paths::sandbox_dir(conv_id, false) else { return Vec::new() };
+    remove_worktrees_in(sandbox).await
+}
+
+/// Each worktree folder `sandbox` recorded is deleted here, then pruned from its repo. Never
+/// `git worktree remove`: Git for Windows takes a junction inside (a linked `node_modules`)
+/// for a folder and deletes what it points at (Dec 11 2026: half of the person's own
+/// node_modules). `remove_tree` removes a link, never its target.
+async fn remove_worktrees_in(sandbox: PathBuf) -> Vec<String> {
     let kept = sandbox.clone();
     let rows = blocking(move || records(&kept)).await.unwrap_or_default();
     let mut removed = Vec::new();
@@ -242,7 +250,10 @@ pub async fn remove_worktrees(conv_id: &str) -> Vec<String> {
         if repo.is_empty() || path.is_empty() {
             continue;
         }
-        if git(&["worktree", "remove", "--force", path], Path::new(repo), 120).await.is_ok() {
+        let (folder, within) = (PathBuf::from(path), sandbox.clone());
+        // Only a folder in this sandbox: the record is a file a sandbox command could rewrite.
+        let gone = blocking(move || paths::is_inside(&folder, &within) && paths::remove_tree(&folder).is_empty()).await;
+        if gone == Ok(true) {
             removed.push(path.to_string());
         }
         let _ = git(&["worktree", "prune"], Path::new(repo), 60).await;
@@ -258,12 +269,45 @@ pub async fn remove_worktrees(conv_id: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::folder_name;
+    use super::*;
 
     #[test]
     fn folder_names_are_short_and_plain() {
         assert_eq!(folder_name("my repo!.git", "repo"), "my-repo-.git");
         assert_eq!(folder_name("..", "repo"), "repo");
         assert_eq!(folder_name(&"x".repeat(81), "repo"), "repo");
+    }
+
+    fn run_git(args: &[&str], cwd: &Path) -> String {
+        let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    // Dec 11 2026: clearing a sandbox emptied half of the person's node_modules through the
+    // worktree's linked one (`git worktree remove` followed the junction).
+    #[tokio::test]
+    async fn a_cleared_worktree_never_deletes_what_a_link_in_it_points_at() {
+        let base = std::env::temp_dir().join(format!("ducky-wt-link-{}", crate::api::uuid4()));
+        let (repo, theirs, sandbox) = (base.join("repo"), base.join("theirs"), base.join("box"));
+        for dir in [&repo, &theirs, &sandbox.join("work")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(theirs.join("keep.txt"), "the person's").unwrap();
+        run_git(&["init", "-q"], &repo);
+        run_git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"], &repo);
+        let tree = sandbox.join("work").join("wt");
+        run_git(&["worktree", "add", "-q", "--detach", &tree.to_string_lossy(), "HEAD"], &repo);
+        paths::tests::link_folder(&theirs, &tree.join("node_modules"));
+        // One record from this sandbox, one a command could have written pointing outside it.
+        let rows = [json!({"repo": repo.to_string_lossy(), "path": tree.to_string_lossy()}), json!({"repo": repo.to_string_lossy(), "path": theirs.to_string_lossy()})];
+        save_records(&sandbox, &rows);
+
+        assert_eq!(remove_worktrees_in(sandbox.clone()).await, vec![tree.to_string_lossy().into_owned()]);
+        assert!(theirs.join("keep.txt").is_file(), "the link's target was deleted");
+        assert!(!tree.exists());
+        assert_eq!(run_git(&["worktree", "list", "--porcelain"], &repo).matches("worktree ").count(), 1, "the worktree is pruned from its repo");
+        assert_eq!(records(&sandbox), Vec::<Value>::new());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -169,9 +169,10 @@ pub fn list_sandboxes() -> Vec<Value> {
         .collect()
 }
 
-/// Delete a folder tree; the paths that could not go (a program still has them open).
+/// Delete a folder tree; the paths that could not go (a program still has them open). A link
+/// inside (a `node_modules` junction) goes itself: what it points at is never touched.
 pub fn remove_tree(path: &Path) -> Vec<String> {
-    if !path.exists() || std::fs::remove_dir_all(path).is_ok() {
+    if std::fs::symlink_metadata(path).is_err() || std::fs::remove_dir_all(path).is_ok() {
         return Vec::new();
     }
     // ponytail: a second pass file by file, read-only flags cleared, then what is left is the answer.
@@ -179,17 +180,19 @@ pub fn remove_tree(path: &Path) -> Vec<String> {
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
             let file = entry.path();
-            if std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_dir()) {
+            let meta = std::fs::symlink_metadata(&file).ok();
+            if meta.as_ref().is_some_and(std::fs::Metadata::is_dir) {
                 folders.push(file);
                 continue;
             }
-            if let Ok(meta) = std::fs::metadata(&file) {
+            if let Some(meta) = meta.filter(|meta| !meta.file_type().is_symlink()) {
                 let mut perms = meta.permissions();
                 #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 let _ = std::fs::set_permissions(&file, perms);
             }
-            if std::fs::remove_file(&file).is_err() {
+            // A link to a folder (a junction) only goes with remove_dir.
+            if std::fs::remove_file(&file).or_else(|_| std::fs::remove_dir(&file)).is_err() {
                 failed.push(file.to_string_lossy().into_owned());
             }
         }
@@ -374,7 +377,7 @@ pub fn free_port() -> u16 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     // test_sandbox.py: test_each_chat_gets_its_own_folders_and_bad_ids_are_refused (the id rules)
@@ -401,6 +404,28 @@ mod tests {
         let b = sandbox_env(&root().join("chat-b"), &none);
         assert_eq!(a["CARGO_TARGET_DIR"], cargo_target_root().to_string_lossy());
         assert_eq!(a["CARGO_TARGET_DIR"], b["CARGO_TARGET_DIR"]);
+    }
+
+    /// `link` pointing at the folder `target`: a junction on Windows (no admin needed).
+    pub(crate) fn link_folder(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap().status.success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn a_link_inside_goes_and_what_it_points_at_stays() {
+        let base = std::env::temp_dir().join(format!("ducky-tree-link-{}", crate::api::uuid4()));
+        let (target, tree) = (base.join("theirs"), base.join("tree"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(tree.join("web")).unwrap();
+        std::fs::write(target.join("keep.txt"), "the person's").unwrap();
+        link_folder(&target, &tree.join("web").join("node_modules"));
+        assert!(remove_tree(&tree).is_empty());
+        assert!(!tree.exists());
+        assert!(target.join("keep.txt").is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
