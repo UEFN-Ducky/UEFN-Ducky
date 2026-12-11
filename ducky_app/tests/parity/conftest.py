@@ -11,11 +11,19 @@ from typing import Any
 
 import pytest
 
+from . import dev_pins
 from .parity_harness import MIRROR, PythonBackend, RustBackend, backend_exe, check_same
 
 # Every backend these tests start leaves the app's `rust_mcp.json` alone (and its `/mcp`
 # tokenless); the MCP tests publish by route, in their own data folder.
 os.environ.setdefault("DUCKY_MCP_PUBLISH", "off")
+
+# Dec 11 2026: a .venv without tiktoken and with newer pytest and pydantic failed 20 meter
+# tests (Python guessed the token counts) instead of saying the packages were wrong.
+_DIFFER = [*dev_pins.pins_differ(), *filter(None, [dev_pins.tiktoken_problem()])]
+if _DIFFER:
+    pytest.exit("The parity tests need requirements-dev.txt's packages: " + "; ".join(_DIFFER)
+                + f". Run: {sys.executable} -m pip install -r requirements-dev.txt", returncode=4)
 
 
 def _closed_port() -> str:

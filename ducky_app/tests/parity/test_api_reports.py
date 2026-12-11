@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -113,15 +114,21 @@ def crash(fake, rust_store, python, login, monkeypatch, tmp_path):
         @classmethod
         def fill(cls) -> None:
             cls.folder.mkdir(parents=True, exist_ok=True)
-            for old in cls.folder.iterdir():
-                old.unlink()
+            for old in cls.files():
+                old.unlink(missing_ok=True)
             for n, (name, text) in enumerate(_FILES.items()):
                 (cls.folder / name).write_text(text, encoding="utf-8")
                 os.utime(cls.folder / name, (1_795_000_000.123456 + n, 1_795_000_000.123456 + n))
 
         @classmethod
+        def files(cls) -> list[Path]:
+            # A dot-name is a write in flight: boot.json's heartbeat writes a temp copy beside it
+            # and renames it, at any moment. Under -n auto it was listed, or gone before unlink.
+            return [path for path in cls.folder.iterdir() if not path.name.startswith(".")]
+
+        @classmethod
         def names(cls) -> list[str]:
-            return sorted(path.name for path in cls.folder.iterdir())
+            return sorted(path.name for path in cls.files())
 
     assert tmp_path in Crash.folder.parents
     return Crash
@@ -142,10 +149,8 @@ def test_reports_are_listed_the_same(crash) -> None:
     assert by_id["sent-20261102-090000"]["sent"] is True and by_id["sent-20261102-090000"]["text"] == "Sent before\n\nApp ?\n\nx"
     assert by_id["kept-20261103-000000-2"]["text"] == "Zoë — ünïcödé\n\nApp 7"
     assert by_id["kept-20261105-000000"]["text"] == by_id["kept-20261104-000000"]["text"] == "App ?"
-    # No folder yet: no reports.
-    for old in crash.folder.iterdir():
-        old.unlink()
-    crash.folder.rmdir()
+    # No folder yet: no reports (a heartbeat may put boot.json back meanwhile; it is no report).
+    shutil.rmtree(crash.folder, ignore_errors=True)
     assert [plain(call("crash_reports")) for call in crash.calls] == [[200, {"ok": True, "result": {"reports": []}}]] * 2
 
 
