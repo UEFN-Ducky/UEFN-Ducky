@@ -38,8 +38,9 @@ def ducky_fresh_session(handoff: str, pretty: bool = False) -> str:
 @mcp.tool()
 def ducky_compact_session(reason: str = "", pretty: bool = False) -> str:
     """Compact your own session before your next turn: it is summarized and resumes smaller,
-    in this same chat. Plan, notes, project memory and files stay; exact earlier tool output
-    goes (read it again when needed).
+    in this same chat. Plan, notes, project memory and files stay; exact earlier text and tool
+    output leave your context, and ``ducky_read_chat(<your chat id>, query=...)`` finds them
+    in the chat's full history.
 
     Use it to answer a context checkpoint, or whenever your early context is no longer
     needed. Tick finished steps and write open findings into the step's notes first, then

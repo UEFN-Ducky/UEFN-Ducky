@@ -998,7 +998,7 @@
   }
  },
  "ducky_compact_session": {
-  "description": "Compact your own session before your next turn: it is summarized and resumes smaller,\nin this same chat. Plan, notes, project memory and files stay; exact earlier tool output\ngoes (read it again when needed).\n\nUse it to answer a context checkpoint, or whenever your early context is no longer\nneeded. Tick finished steps and write open findings into the step's notes first, then\nfinish this step's edits and end your turn. Ducky starts your next turn right away,\ncompacted, and you carry on.\n",
+  "description": "Compact your own session before your next turn: it is summarized and resumes smaller,\nin this same chat. Plan, notes, project memory and files stay; exact earlier text and tool\noutput leave your context, and ``ducky_read_chat(<your chat id>, query=...)`` finds them\nin the chat's full history.\n\nUse it to answer a context checkpoint, or whenever your early context is no longer\nneeded. Tick finished steps and write open findings into the step's notes first, then\nfinish this step's edits and end your turn. Ducky starts your next turn right away,\ncompacted, and you carry on.\n",
   "input": {
    "properties": {
     "pretty": {
@@ -3222,9 +3222,14 @@
   }
  },
  "ducky_read_chat": {
-  "description": "Read message history from any panel chat by id (including user-created chats).\n\nChat IDs work across all projects, without switching the active project.\nOptional `project` (path, name, or slug from ducky_list_projects) is a lookup\nhint; it does not restrict access or change the chat's owning project.\n",
+  "description": "Read message history from any panel chat by id (including user-created chats).\n\nNo `query` or `before`: the newest 80 messages (a tool call as its name and status).\n`before=N`: the 80 messages before message N, each with its `index` and its tool calls'\narguments and results: page back through a long chat.\n`query`: search the whole chat, case-insensitive (its text, tool arguments and tool\nresults), newest first: up to 30 hits, each with its `index` and a snippet. Read around\none with `before=<its index + 40>`. A long chat's search may stop early: search on with\n`before=<searched_to>`.\nAfter a compaction or a fresh session, this is how to find an exact earlier detail.\n\nChat IDs work across all projects, without switching the active project.\nOptional `project` (path, name, or slug from ducky_list_projects) is a lookup\nhint; it does not restrict access or change the chat's owning project.\n",
   "input": {
    "properties": {
+    "before": {
+     "default": -1,
+     "title": "Before",
+     "type": "integer"
+    },
     "conv_id": {
      "title": "Conv Id",
      "type": "string"
@@ -3237,6 +3242,11 @@
     "project": {
      "default": "",
      "title": "Project",
+     "type": "string"
+    },
+    "query": {
+     "default": "",
+     "title": "Query",
      "type": "string"
     }
    },

@@ -45,6 +45,10 @@ from backend.tools.panel.spawn_nesting import (  # noqa: F401  (test_groups read
 _status_state = ListenerStatusState()
 _MAX_MESSAGE_CHARS = 8000
 _MAX_READ_MESSAGES = 80
+_MAX_TOOL_ARGS_CHARS = 2000
+# A search answers this many hits, newest first, each this many characters each side of it.
+_MAX_HITS = 30
+_SNIPPET_CHARS = 300
 
 
 def _project_root() -> str:
@@ -101,6 +105,86 @@ def _truncate_text(text: str, limit: int = _MAX_MESSAGE_CHARS) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 1] + "…"
+
+
+def _tool_result_text(block: dict[str, Any]) -> str:
+    """What a tool call answered, as text."""
+    result = block.get("result")
+    data = result.get("data") if isinstance(result, dict) else None
+    if isinstance(data, str) and data:
+        return data
+    llm = block.get("llm_content")
+    return llm if isinstance(llm, str) and llm else json.dumps(result, ensure_ascii=False)
+
+
+def _serialize_rows(rows: list[tuple[int, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Paging back: each row with its ``index``, its text, and each tool call with its
+    arguments and result."""
+    out: list[dict[str, Any]] = []
+    for index, m in rows:
+        content = m.get("content", "")
+        if isinstance(content, str) and content.strip():
+            out.append({"index": index, "role": str(m.get("role", "")), "content": _truncate_text(content), "ts": m.get("ts")})
+        for block in m.get("blocks") or []:
+            if block.get("type") != "tool_call":
+                continue
+            out.append({
+                "index": index, "role": "tool", "name": block.get("name", "?"), "status": block.get("status", "?"),
+                "arguments": _truncate_text(json.dumps(block.get("arguments"), ensure_ascii=False), _MAX_TOOL_ARGS_CHARS),
+                "result": _truncate_text(_tool_result_text(block)), "ts": m.get("ts"),
+            })
+    return out
+
+
+def _message_fields(m: dict[str, Any]) -> list[tuple[str, str]]:
+    """What a search reads of one message: ``(where, text)``."""
+    out: list[tuple[str, str]] = []
+    content = m.get("content")
+    if isinstance(content, str) and content:
+        out.append(("content", content))
+    for block in m.get("blocks") or []:
+        kind = block.get("type") if isinstance(block.get("type"), str) else ""
+        if kind == "tool_call":
+            name = block.get("name") if isinstance(block.get("name"), str) else ""
+            out.append((f"tool {name} arguments", f"{name} {json.dumps(block.get('arguments'), ensure_ascii=False)}"))
+            out.append((f"tool {name} result", _tool_result_text(block)))
+        elif isinstance(block.get("text"), str) and block["text"]:
+            out.append((kind, block["text"]))
+    return out
+
+
+def _lower_chars(text: str) -> str:
+    """Each character lowercased to one character, so a hit's position is the text's."""
+    return "".join((c.lower() or c)[0] for c in text)
+
+
+def _snippet(text: str, needle: str) -> str | None:
+    """The first case-insensitive ``needle`` (lowercased) in ``text``, with ``_SNIPPET_CHARS`` each side."""
+    if not needle or len(needle) > len(text):
+        return None
+    at = _lower_chars(text).find(needle)
+    if at < 0:
+        return None
+    start, end = max(0, at - _SNIPPET_CHARS), min(len(text), at + len(needle) + _SNIPPET_CHARS)
+    return ("…" if start > 0 else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+def _search_rows(messages: list[dict[str, Any]], query: str, before: int) -> tuple[list[dict[str, Any]], int]:
+    """The messages before ``before`` that say ``query``, newest first (at most ``_MAX_HITS``),
+    and the lowest index searched."""
+    needle = _lower_chars(query)
+    hits: list[dict[str, Any]] = []
+    for index in range(before - 1, -1, -1):
+        if len(hits) == _MAX_HITS:
+            return hits, index + 1
+        m = messages[index]
+        for place, text in _message_fields(m):
+            found = _snippet(text, needle)
+            if found is not None:
+                role = "tool" if place.startswith("tool ") else str(m.get("role", ""))
+                hits.append({"index": index, "role": role, "where": place, "snippet": found, "ts": m.get("ts")})
+                break
+    return hits, 0
 
 
 def _serialize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -936,8 +1020,17 @@ def ducky_list_archive(project: str = "", pretty: bool = False) -> str:
 
 
 @mcp.tool()
-def ducky_read_chat(conv_id: str, project: str = "", pretty: bool = False) -> str:
+def ducky_read_chat(conv_id: str, project: str = "", query: str = "", before: int = -1, pretty: bool = False) -> str:
     """Read message history from any panel chat by id (including user-created chats).
+
+    No `query` or `before`: the newest 80 messages (a tool call as its name and status).
+    `before=N`: the 80 messages before message N, each with its `index` and its tool calls'
+    arguments and results: page back through a long chat.
+    `query`: search the whole chat, case-insensitive (its text, tool arguments and tool
+    results), newest first: up to 30 hits, each with its `index` and a snippet. Read around
+    one with `before=<its index + 40>`. A long chat's search may stop early: search on with
+    `before=<searched_to>`.
+    After a compaction or a fresh session, this is how to find an exact earlier detail.
 
     Chat IDs work across all projects, without switching the active project.
     Optional `project` (path, name, or slug from ducky_list_projects) is a lookup
@@ -947,15 +1040,19 @@ def ducky_read_chat(conv_id: str, project: str = "", pretty: bool = False) -> st
     conv = load_conversation(conv_id.strip(), project_root=root)
     if conv is None:
         raise ValueError(f"Conversation not found: {conv_id!r}")
-    return tool_json(
-        {
-            "id": conv.id,
-            "title": conv.title,
-            "folder_id": conv.folder_id,
-            "messages": _serialize_messages(conv.messages),
-        },
-        pretty=pretty,
-    )
+    out: dict[str, Any] = {"id": conv.id, "title": conv.title, "folder_id": conv.folder_id}
+    query = (query or "").strip()
+    if not query and before < 0:
+        return tool_json({**out, "messages": _serialize_messages(conv.messages)}, pretty=pretty)
+    total = len(conv.messages)
+    end = total if before < 0 else min(before, total)
+    out["total"] = total
+    if not query:
+        start = max(0, end - _MAX_READ_MESSAGES)
+        out["messages"] = _serialize_rows([(i, conv.messages[i]) for i in range(start, end)])
+        return tool_json(out, pretty=pretty)
+    out["hits"], out["searched_to"] = _search_rows(conv.messages, query, end)
+    return tool_json(out, pretty=pretty)
 
 
 @mcp.tool()

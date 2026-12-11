@@ -20,12 +20,20 @@ use super::{
     Fields, Sidebar, ARCHIVE,
 };
 use crate::bridge::island_host;
-use crate::store::pyjson::repr;
-use crate::tools::core::{arg_bool, arg_str, error, text as shown, tool_json};
+use crate::store::pyjson::{dumps, repr};
+use crate::tools::core::{arg_bool, arg_int, arg_str, error, text as shown, tool_json};
 use crate::tools::{Called, Run};
 
 const MAX_MESSAGE_CHARS: usize = 8000;
 const MAX_READ_MESSAGES: i64 = 80;
+const MAX_TOOL_ARGS_CHARS: usize = 2000;
+/// A search answers this many hits, newest first, each this many characters each side of it.
+const MAX_HITS: usize = 30;
+const SNIPPET_CHARS: usize = 300;
+/// Rows a search decodes at a time, and how long it may take: `ducky_read_chat` is a quick
+/// read (`mcp::limits`); a longer chat answers where it stopped (`searched_to`).
+const SEARCH_BATCH: i64 = 200;
+const SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
 type Out = Result<Value, String>;
 
@@ -99,10 +107,102 @@ async fn list_chats(args: &Value, _who: &Value) -> Out {
 }
 
 fn truncate(said: &str) -> String {
-    if said.chars().count() <= MAX_MESSAGE_CHARS {
+    clip(said, MAX_MESSAGE_CHARS)
+}
+
+/// `_truncate_text(text, limit)`.
+fn clip(said: &str, max: usize) -> String {
+    if said.chars().count() <= max {
         return said.to_string();
     }
-    said.chars().take(MAX_MESSAGE_CHARS - 1).collect::<String>() + "…"
+    said.chars().take(max - 1).collect::<String>() + "…"
+}
+
+/// `_tool_result_text`: what a tool call answered, as text.
+fn tool_result(block: &Value) -> String {
+    match &block["result"]["data"] {
+        Value::String(data) if !data.is_empty() => data.clone(),
+        _ => block["llm_content"].as_str().map(str::to_string).filter(|t| !t.is_empty()).unwrap_or_else(|| dumps(&block["result"])),
+    }
+}
+
+/// `_serialize_rows`: paging back, each row with its `index`, its text, and each tool call with
+/// its arguments and result.
+fn serialize_rows(rows: &[(i64, Value)]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (index, message) in rows {
+        let ts = message.get("ts").cloned().unwrap_or(Value::Null);
+        if let Some(said) = message["content"].as_str().filter(|said| !said.trim().is_empty()) {
+            out.push(json!({"index": index, "role": message.get("role").map(pystr).unwrap_or_default(), "content": truncate(said), "ts": ts}));
+        }
+        for block in message["blocks"].as_array().into_iter().flatten().filter(|block| block["type"] == "tool_call") {
+            let named = |name: &str| block.get(name).cloned().unwrap_or(json!("?"));
+            out.push(json!({
+                "index": index, "role": "tool", "name": named("name"), "status": named("status"),
+                "arguments": clip(&dumps(&block["arguments"]), MAX_TOOL_ARGS_CHARS), "result": clip(&tool_result(block), MAX_MESSAGE_CHARS), "ts": ts,
+            }));
+        }
+    }
+    out
+}
+
+/// `_message_fields`: what a search reads of one message, `(where, text)`.
+fn message_fields(message: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(said) = message["content"].as_str().filter(|said| !said.is_empty()) {
+        out.push(("content".to_string(), said.to_string()));
+    }
+    for block in message["blocks"].as_array().into_iter().flatten() {
+        let kind = block["type"].as_str().unwrap_or_default().to_string();
+        if kind == "tool_call" {
+            let name = block["name"].as_str().unwrap_or_default();
+            out.push((format!("tool {name} arguments"), format!("{name} {}", dumps(&block["arguments"]))));
+            out.push((format!("tool {name} result"), tool_result(block)));
+        } else if let Some(text) = block["text"].as_str().filter(|text| !text.is_empty()) {
+            out.push((kind, text.to_string()));
+        }
+    }
+    out
+}
+
+/// `_snippet`: the first case-insensitive `needle` in `text`, with [`SNIPPET_CHARS`] each side.
+fn snippet(text: &str, needle: &[char]) -> Option<String> {
+    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let chars: Vec<char> = text.chars().collect();
+    if needle.is_empty() || needle.len() > chars.len() {
+        return None;
+    }
+    let at = (0..=chars.len() - needle.len()).find(|&i| chars[i..i + needle.len()].iter().zip(needle).all(|(a, b)| lower(*a) == *b))?;
+    let (from, to) = (at.saturating_sub(SNIPPET_CHARS), (at + needle.len() + SNIPPET_CHARS).min(chars.len()));
+    let (head, tail) = (if from > 0 { "…" } else { "" }, if to < chars.len() { "…" } else { "" });
+    Some(format!("{head}{}{tail}", chars[from..to].iter().collect::<String>()))
+}
+
+/// `_search_rows`: the messages before `before` that say `query`, newest first, and the lowest
+/// index searched (the search stops at [`MAX_HITS`] or [`SEARCH_BUDGET`]).
+async fn search_rows(sb: &Sidebar<'_>, conv_id: &str, query: &str, before: i64) -> Result<(Vec<Value>, i64), String> {
+    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let needle: Vec<char> = query.chars().map(lower).collect();
+    let began = std::time::Instant::now();
+    let (mut hits, mut stop) = (Vec::new(), before);
+    while stop > 0 && hits.len() < MAX_HITS && began.elapsed() < SEARCH_BUDGET {
+        let start = (stop - SEARCH_BATCH).max(0);
+        let (rows, _) = sb.chats.messages_range(sb.who.clone(), conv_id.to_string(), start, Some(stop)).await.map_err(super::failed)?;
+        for (index, message) in rows.iter().rev() {
+            if hits.len() == MAX_HITS {
+                return Ok((hits, index + 1));
+            }
+            for (place, text) in message_fields(message) {
+                if let Some(found) = snippet(&text, &needle) {
+                    let role = if place.starts_with("tool ") { "tool".to_string() } else { message.get("role").map(pystr).unwrap_or_default() };
+                    hits.push(json!({"index": index, "role": role, "where": place, "snippet": found, "ts": message.get("ts").cloned().unwrap_or(Value::Null)}));
+                    break;
+                }
+            }
+        }
+        stop = start;
+    }
+    Ok((hits, stop.max(0)))
 }
 
 /// `_serialize_messages`: what was said, and each tool call's name and status.
@@ -123,15 +223,34 @@ fn serialize<'a>(messages: impl Iterator<Item = &'a Value>) -> Vec<Value> {
     out
 }
 
+/// The newest messages; `before`: the ones before that index, with their tool calls' arguments
+/// and results; `query`: a search of the whole chat (`ducky_panel.ducky_read_chat`).
 async fn read_chat(args: &Value, _who: &Value) -> Out {
     let api = app()?;
     let sb = sidebar(&api).await?;
     let conv_id = arg_str(args, "conv_id").trim().to_string();
     let Some(chat) = sb.chat(&conv_id).await? else { return Err(not_found(args)) };
     let count = message_count(&sb, &conv_id).await?;
-    let (newest, _) = sb.chats.messages_range(sb.who.clone(), conv_id, (count - MAX_READ_MESSAGES).max(0), None).await.map_err(super::failed)?;
     let chat = Value::Object(chat);
-    Ok(json!({"id": chat["id"], "title": chat["title"], "folder_id": chat["folder_id"], "messages": serialize(newest.iter().map(|(_, m)| m))}))
+    let mut out = json!({"id": chat["id"], "title": chat["title"], "folder_id": chat["folder_id"]});
+    let query = arg_str(args, "query").trim().to_string();
+    let before = if args.get("before").is_some_and(|v| !v.is_null()) { arg_int(args, "before")? } else { -1 };
+    if query.is_empty() && before < 0 {
+        let (newest, _) = sb.chats.messages_range(sb.who.clone(), conv_id, (count - MAX_READ_MESSAGES).max(0), None).await.map_err(super::failed)?;
+        out["messages"] = json!(serialize(newest.iter().map(|(_, m)| m)));
+        return Ok(out);
+    }
+    let before = if before < 0 { count } else { before.min(count) };
+    out["total"] = json!(count);
+    if query.is_empty() {
+        let (rows, _) = sb.chats.messages_range(sb.who.clone(), conv_id, (before - MAX_READ_MESSAGES).max(0), Some(before)).await.map_err(super::failed)?;
+        out["messages"] = json!(serialize_rows(&rows));
+        return Ok(out);
+    }
+    let (hits, searched_to) = search_rows(&sb, &conv_id, &query, before).await?;
+    out["hits"] = json!(hits);
+    out["searched_to"] = json!(searched_to);
+    Ok(out)
 }
 
 async fn create_chat(args: &Value, _who: &Value) -> Out {
@@ -484,6 +603,26 @@ mod tests {
         let cut = out[2]["content"].as_str().unwrap();
         assert_eq!(cut.chars().count(), MAX_MESSAGE_CHARS);
         assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn a_search_finds_text_and_tool_results_and_paging_shows_both() {
+        let tool = json!({"type": "tool_call", "name": "workspace_read_file", "status": "success",
+                          "arguments": {"path": "a.py"}, "result": {"ok": true, "data": format!("{}SECRET_42 tail", "x".repeat(900))}});
+        let message = json!({"role": "assistant", "content": "Done.", "ts": 2.0, "blocks": [{"type": "text", "text": "Reading a.py"}, tool]});
+        let fields = message_fields(&message);
+        let places: Vec<&str> = fields.iter().map(|(place, _)| place.as_str()).collect();
+        assert_eq!(places, ["content", "text", "tool workspace_read_file arguments", "tool workspace_read_file result"]);
+        let needle: Vec<char> = "secret_42".chars().collect();
+        let found = snippet(&fields[3].1, &needle).unwrap();
+        // The hit with SNIPPET_CHARS before it (cut: "…") and the rest after it.
+        assert!(found.starts_with('…') && found.ends_with("SECRET_42 tail"), "{found}");
+        assert_eq!(found.chars().count(), 1 + SNIPPET_CHARS + "SECRET_42 tail".len());
+        assert!(snippet("nothing here", &needle).is_none() && snippet("short", &[]).is_none());
+        let rows = serialize_rows(&[(7, message)]);
+        assert_eq!((rows[0]["index"].clone(), rows[0]["content"].clone()), (json!(7), json!("Done.")));
+        assert_eq!((rows[1]["role"].clone(), rows[1]["arguments"].clone()), (json!("tool"), json!("{\"path\": \"a.py\"}")));
+        assert!(rows[1]["result"].as_str().unwrap().ends_with("SECRET_42 tail"));
     }
 
     #[test]

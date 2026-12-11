@@ -108,7 +108,7 @@ pub fn note(level: usize, levels: usize, at: i64, used: i64, window: i64, next: 
     lines.push("- `ducky_compact_session()` keeps a summary.".into());
     lines.push("- `ducky_fresh_session(handoff=\"...\")` starts clean with only the handoff.".into());
     lines.push("- one line `CONTEXT: keep - <reason>` only when you need exact earlier text.".into());
-    lines.push("Before either: tick finished plan steps and write open findings into the step's notes. Survives: chat messages, plan and notes, project memory, files. Lost: exact earlier tool output; read it again when needed.".into());
+    lines.push("Before either: tick finished plan steps and write open findings into the step's notes. Survives: chat messages, plan and notes, project memory, files. Leaves your context: exact earlier text and tool output; `ducky_read_chat(<your chat id>, query=\"...\")` finds any of it in the chat's full history.".into());
     let forced = k(((window as f64 * FORCED_SHARE) / 1_000.0).round() as i64 * 1_000);
     lines.push(match next {
         Some(n) => format!("Next checkpoint: {}. At {forced} the session compacts without asking.", k(n)),
