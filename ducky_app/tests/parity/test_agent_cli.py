@@ -175,13 +175,15 @@ def test_stop_during_a_long_tool_call_frees_the_chat_within_two_seconds(rust, tm
 
 
 def test_the_time_limit_ends_it_like_python(rust, tmp_path) -> None:
-    case = {"fake": {"lines": ["working"], "sleep": 60}, "timeout_s": 1}
+    # 3 s, not 1: under the whole suite's parallel load a stand-in's first line could come after
+    # a 1 s limit (Dec 11 2026: one failure in a -n auto run, none alone).
+    case = {"fake": {"lines": ["working"], "sleep": 60}, "timeout_s": 3}
     want = _python(case, tmp_path, "py-limit")
     got = _rust(rust, case, tmp_path, "rs-limit")
     for side in (want, got):
         assert side["outcome"]["timed_out"] is True and side["outcome"]["cancelled"] is False
-        assert side["lines"] == ["working"]
-    assert got["elapsed_s"] < 1 + 2.0
+        assert side["lines"] == ["working"], side
+    assert got["elapsed_s"] < 3 + 2.0, got["elapsed_s"]
 
 
 # ponytail: macOS has no parent-death signal; a CLI there ends at its next write to the closed pipe.
