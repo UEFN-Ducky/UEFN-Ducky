@@ -145,6 +145,36 @@ def test_close_drops_a_pending_trailing_save(tmp_path, monkeypatch):
     assert len(saves) == landed
 
 
+def test_a_slow_save_never_holds_up_the_agents_output(monkeypatch):
+    # Dec 11 2026: in a very long chat each save took seconds while holding the lock every
+    # event needs, so the agent's tool calls came back in bursts up to a minute apart.
+    import threading
+    from types import SimpleNamespace
+
+    started, release, saved = threading.Event(), threading.Event(), []
+
+    def slow_save(conv, **kw):
+        started.set()
+        release.wait(5)
+        saved.append([b.get("id") for b in kw.get("blocks") or [] if b.get("type") == "tool_call"])
+
+    monkeypatch.setattr(runner, "checkpoint_coding_turn", slow_save)
+    ckpt = _TurnCheckpoint(SimpleNamespace(id="chat"), "claude", "slow")
+    push = ckpt.wrap(lambda _ev: None)
+    push({"type": "tool", "tool": {"id": "t0", "name": "Read", "status": "pending"}})
+    assert started.wait(_CHECKPOINT_EVERY_S + 2), "the trailing save never started"
+    begin = time.monotonic()
+    for i in range(1, 20):
+        push({"type": "tool", "tool": {"id": f"t{i}", "name": "Read", "status": "pending"}})
+        push({"type": "tool_done", "tool": {"id": f"t{i}", "name": "Read", "status": "success", "result": "x"}})
+    push({"type": "user_steered", "text": "and this"})
+    assert time.monotonic() - begin < 0.5, "the agent's output waited on a save"
+    release.set()
+    time.sleep(0.3)  # the steered save, queued behind the slow one, writes everything
+    ckpt.close()
+    assert saved[0] == ["t0"] and saved[-1] == [f"t{i}" for i in range(20)]
+
+
 def test_same_named_tools_complete_by_call_id(tmp_path):
     root = str(tmp_path)
     conv = create_conversation(PanelSettings.load(), "", title="Tools", project_root=root)

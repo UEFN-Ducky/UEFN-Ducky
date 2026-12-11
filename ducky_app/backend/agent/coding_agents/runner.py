@@ -492,9 +492,15 @@ class _TurnCheckpoint:
         self.effective_mode = effective_mode
         self.blocks: list[dict[str, Any]] = []
         self._last = 0.0
-        # One lock for the blocks and every save: a trailing save never reads a block
-        # list mid-change, and close() waits out a save already under way.
+        # The lock guards the blocks and the timer, held only to change or copy them: the
+        # thread reading the agent's output takes it for every event. A save writes a copy
+        # outside it, one at a time (``_save_lock``), so a slow write never backs up the
+        # agent's pipe. Dec 11 2026: each save of a very long chat held this lock for
+        # seconds, and the agent's tool calls came back in bursts up to a minute apart.
         self._lock = threading.RLock()
+        self._save_lock = threading.Lock()
+        self._copies = 0  # copies of the blocks taken for a save, numbered in order
+        self._saved = 0  # the newest copy written: an older one never lands after it
         self._timer: threading.Timer | None = None
         self._closed = False
 
@@ -513,13 +519,18 @@ class _TurnCheckpoint:
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
+        with self._save_lock:  # a save under way ends first; a later one sees _closed
+            pass
 
-    def _flush_soon(self) -> None:
-        """Save on the timer thread, at most once per window, with the blocks as they are
-        when it fires (latest wins). The thread reading the agent's output never waits
-        on the database or DPAPI, so a slow write can't back up the agent's pipe."""
+    def _flush_soon(self, *, at_once: bool = False) -> None:
+        """Save on the timer thread, at most once per window (``at_once``: now), with the
+        blocks as they are when it fires (latest wins). The thread reading the agent's
+        output never waits on the database or DPAPI."""
+        if at_once and self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
         if self._timer is None and not self._closed:
-            wait = max(0.0, _CHECKPOINT_EVERY_S - (time.monotonic() - self._last))
+            wait = 0.0 if at_once else max(0.0, _CHECKPOINT_EVERY_S - (time.monotonic() - self._last))
             self._timer = threading.Timer(wait, self._trailing)
             self._timer.daemon = True
             self._timer.start()
@@ -527,8 +538,7 @@ class _TurnCheckpoint:
     def _trailing(self) -> None:
         with self._lock:
             self._timer = None
-            if not self._closed:
-                self.flush(force=True)
+        self.flush(force=True)
 
     def seed(self) -> None:
         checkpoint_coding_turn(
@@ -542,23 +552,31 @@ class _TurnCheckpoint:
         )
 
     def flush(self, *, error: str = "", force: bool = True) -> None:
-        now = time.monotonic()
-        if not force and now - self._last < _CHECKPOINT_EVERY_S:
-            return
-        self._last = now
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
-        checkpoint_coding_turn(
-            self.conv,
-            agent_id=self.agent_id,
-            run_id=self.run_id,
-            blocks=self.blocks,
-            requested_mode=self.requested_mode,
-            effective_mode=self.effective_mode,
-            error=error,
-            project_root=self.project_root,
-        )
+        with self._lock:
+            now = time.monotonic()
+            if self._closed or (not force and now - self._last < _CHECKPOINT_EVERY_S):
+                return
+            self._last = now
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            self._copies += 1
+            copy = self._copies
+            blocks = [dict(b) if isinstance(b, dict) else b for b in self.blocks]
+        with self._save_lock:
+            if self._closed or copy < self._saved:
+                return
+            self._saved = copy
+            checkpoint_coding_turn(
+                self.conv,
+                agent_id=self.agent_id,
+                run_id=self.run_id,
+                blocks=blocks,
+                requested_mode=self.requested_mode,
+                effective_mode=self.effective_mode,
+                error=error,
+                project_root=self.project_root,
+            )
 
     @staticmethod
     def _thinking_duration_ms(ev: dict[str, Any]) -> int:
@@ -596,7 +614,7 @@ class _TurnCheckpoint:
             # The person's message, handed over with the last tool's result (steer.py).
             after = next((b.get("id") for b in reversed(self.blocks) if b.get("type") == "tool_call"), "")
             self.blocks.append({"type": "user", "text": text, "after": str(after or "")})
-            self.flush(force=True)
+            self._flush_soon(at_once=True)
         elif t in ("text_delta", "text") and text:
             if self.blocks and self.blocks[-1].get("type") == "text":
                 self.blocks[-1]["text"] = (self.blocks[-1].get("text") or "") + text
