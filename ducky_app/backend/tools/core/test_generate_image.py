@@ -129,17 +129,20 @@ def test_with_a_choice_of_makers_it_asks_which_and_makes_nothing(maker, monkeypa
          "tool": "ducky_ai_image", "credits": 0, "cost": "Ducky AI credit", "paid": True,
          "args": lambda i, c: {"prompt": i["prompt"]}}]
     monkeypatch.setattr(media, "table", lambda ntype: rows)
-    with pytest.raises(ValueError, match="Ask the person which") as err:
-        workspace_code.ducky_generate_image("a duck")
-    lines = {line.split('"')[1]: line for line in str(err.value).splitlines() if line.startswith('- backend="')}
+    # Dec 11 2026: the choice is an answer (made: false), not an error card that reads as a failed try.
+    asked_person = json.loads(workspace_code.ducky_generate_image("a duck"))
+    assert asked_person["made"] is False and "Ask the person which" in asked_person["ask_person"]
+    lines = {line.split('"')[1]: line for line in asked_person["ask_person"].splitlines() if line.startswith('- backend="')}
     assert sorted(lines) == ["codex_image", "ducky_ai_image", "openai_image"]
     assert "confirm_spend=true" in lines["ducky_ai_image"] and "confirm_spend" not in lines["codex_image"]
-    with pytest.raises(ValueError, match="Ask the person which") as err:
-        workspace_code.ducky_generate_image("a duck", backend="openai")
-    assert "openai_image" in str(err.value) and "codex_image" in str(err.value) and "ducky_ai" not in str(err.value)
+    by_plugin = json.loads(workspace_code.ducky_generate_image("a duck", backend="openai"))["ask_person"]
+    assert "openai_image" in by_plugin and "codex_image" in by_plugin and "ducky_ai" not in by_plugin
     from backend.uefn_plugins.plugin_host import panel_methods
 
-    assert "Ask the person which" in panel_methods.generate_image("a duck")["error"]  # the app's own path
+    app = panel_methods.generate_image("a duck")  # the app's own path
+    assert app["ok"] is True and app["made"] is False and "Ask the person which" in app["ask_person"]
+    with pytest.raises(ValueError, match="Ask the person which"):  # workflow nodes still see a ValueError
+        media.pick_backend("image.generate", "", ask=True)
     assert asked == [] and maker == []
     out = workspace_code.ducky_generate_image("a duck", backend="openai_image")
     assert json.loads(out[0])["backend"] == "OpenAI image" and len(asked) == 1

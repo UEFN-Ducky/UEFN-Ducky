@@ -171,8 +171,9 @@ fn unstage(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// The picture maker's answer `{path, media_url, backend, maker, cost}`; a refusal or a
-/// failed maker is the error the agent reads.
+/// The picture maker's answer `{path, media_url, backend, maker, cost}`, or `{made: false,
+/// ask_person}` when the person picks the maker first (a question, not an error); a refusal
+/// or a failed maker is the error the agent reads.
 async fn generate_image(args: &Value, who: &Value) -> Out {
     let prompt = arg_str(args, "prompt").trim().to_string();
     if prompt.is_empty() {
@@ -197,6 +198,9 @@ async fn generate_image(args: &Value, who: &Value) -> Out {
 /// The JSON, plus the picture as the model sees it (`model_picture`).
 async fn with_picture(made: Value, args: &Value) -> Value {
     let body = shown(tool_json(&made, arg_bool(args, "pretty")));
+    if !truthy(&made["path"]) {
+        return body; // made: false, nothing to show
+    }
     let path = PathBuf::from(pystr(&made["path"]));
     let picture = tokio::task::spawn_blocking(move || crate::sandbox::capture::model_picture(&path)).await.ok().flatten();
     match picture {

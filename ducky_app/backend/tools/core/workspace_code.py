@@ -635,7 +635,7 @@ def ducky_generate_image(prompt: str, confirm_spend: bool = False, backend: str 
     """Make a picture from a text prompt and show it in this chat. backend= one maker's id
     (or its plugin's id) picks it. With none picked and more than one maker that can make it
     here (an OpenAI key and a ChatGPT sign-in, OpenAI and Google...), nothing is made: the
-    answer lists them with their cost; ask the person which, then call again with its
+    answer (made: false, not an error) lists them with their cost; ask the person which, then call again with its
     backend. With one maker it just runs; one on the person's own API key or sign-in needs
     no other yes. One billed in credits answers with its price first: ask the person, then
     call again with backend=<the id it named> and confirm_spend=true (a yes never charges a
@@ -651,7 +651,10 @@ def ducky_generate_image(prompt: str, confirm_spend: bool = False, backend: str 
     text = str(prompt or "").strip()
     if not text:
         raise ValueError("Say what the picture shows (prompt).")
-    row = media.pick_backend("image.generate", str(backend or "").strip(), ask=True)
+    try:
+        row = media.pick_backend("image.generate", str(backend or "").strip(), ask=True)
+    except media.MakerChoice as choice:
+        return tool_json({"made": False, "ask_person": str(choice)}, pretty=pretty)
     if not media.is_ready(row):
         raise ValueError(f"No picture maker is set up here yet. {media.why_not(row, media.plugin_label(row))}")
     # Their own API key pays for it, as it pays for this chat: no second question.

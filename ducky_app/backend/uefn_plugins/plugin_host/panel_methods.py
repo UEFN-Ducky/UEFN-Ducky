@@ -1150,7 +1150,8 @@ def ducky_find_items(query: str = "", plugin: str = "", limit: int = 10) -> dict
 def generate_image(prompt: str, confirm_spend: bool = False, backend: str = "", size: str = "",
                    conv_id: str = "") -> dict[str, Any]:
     """``ducky_generate_image`` for the calling chat ``conv_id`` (the sidecar has no caller):
-    ``{ok, path, media_url, backend, maker, cost}``, or ``{ok: False, error}`` with the refusal."""
+    ``{ok, path, media_url, backend, maker, cost}``, ``{ok, made: False, ask_person}`` when the
+    person picks the maker first, or ``{ok: False, error}`` with the refusal."""
     import tempfile
     import time
     from pathlib import Path
@@ -1164,7 +1165,10 @@ def generate_image(prompt: str, confirm_spend: bool = False, backend: str = "", 
     if not text:
         return {"ok": False, "error": "Say what the picture shows (prompt)."}
     try:
-        row = media.pick_backend("image.generate", pick, ask=True)
+        try:
+            row = media.pick_backend("image.generate", pick, ask=True)
+        except media.MakerChoice as choice:
+            return {"ok": True, "made": False, "ask_person": str(choice)}
         if not media.is_ready(row):
             return {"ok": False, "error": f"No picture maker is set up here yet. {media.why_not(row, media.plugin_label(row))}"}
         own_key = bool(row.get("node"))
