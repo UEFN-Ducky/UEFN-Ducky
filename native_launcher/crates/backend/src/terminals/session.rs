@@ -20,16 +20,22 @@ use super::output::{agent_command_output, Decoder, Ring, DONE, RING_CHARS};
 
 /// Printed when a PowerShell background run ends (it runs in the shell, with no process to see).
 static BG_DONE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"__DUCKY_BGDONE_([0-9a-f]+)__").expect("bg done"));
+/// A background command younger than this isn't over: its process may not have spawned yet
+/// (a Git Bash fork takes a moment, longer on a busy PC).
+pub const BG_START_GRACE_S: f64 = 5.0;
 
 /// Whether a background command typed in the shell `shell_pid` still runs (Python's
 /// `background_alive`): a PowerShell run whose end mark has not shown up, or a process under
 /// the shell that was not there before the first background command. `None` when the
 /// process list does not show the shell, so it can't be told: the caller keeps the terminal.
-pub fn background_alive_in(ran_background: bool, ps_runs_open: bool, before: &HashSet<i64>, procs: &crate::proc::Table, shell_pid: i64) -> Option<bool> {
+/// `since_typed`: seconds since the latest background command was typed; within the start
+/// grace it runs whatever the table shows (Dec 11 2026: a look before Git Bash forked ended
+/// the run for good, and the turn's end closed its terminal).
+pub fn background_alive_in(ran_background: bool, ps_runs_open: bool, before: &HashSet<i64>, procs: &crate::proc::Table, shell_pid: i64, since_typed: f64) -> Option<bool> {
     if !ran_background {
         return Some(false);
     }
-    if ps_runs_open {
+    if ps_runs_open || since_typed < BG_START_GRACE_S {
         return Some(true);
     }
     if !procs.contains_key(&shell_pid) {
@@ -192,6 +198,8 @@ struct State {
     ps_bg_tags: HashSet<String>,
     /// Processes under the shell before its first background command: not that command's.
     bg_before: HashSet<i64>,
+    /// When the latest background command was typed.
+    bg_typed_at: f64,
     /// Processes under the shell right before the latest foreground command started.
     cmd_before: Option<HashSet<i64>>,
     /// Git Bash's winpty aliases were dropped for agent commands.
@@ -355,7 +363,7 @@ impl Session {
         if !state.ran_background || !state.alive {
             return Some(false);
         }
-        let alive = background_alive_in(true, !state.ps_bg_tags.is_empty(), &state.bg_before, procs, i64::from(self.pid));
+        let alive = background_alive_in(true, !state.ps_bg_tags.is_empty(), &state.bg_before, procs, i64::from(self.pid), now() - state.bg_typed_at);
         if alive == Some(false) {
             state.ran_background = false;
         }
@@ -477,6 +485,9 @@ impl Session {
                 state.bg_before = before;
             }
             state.ran_background |= background;
+            if background {
+                state.bg_typed_at = now();
+            }
             let tag = if background { hex_id(8) } else { state.run_tag.clone() };
             if background && self.shell == "powershell" {
                 state.ps_bg_tags.insert(tag.clone());
@@ -710,13 +721,17 @@ mod tests {
         let before: HashSet<i64> = [20].into();
         // The shell 10, a process 20 that was there before, and 30 the dev server started later.
         let table = procs(&[(10, 1), (20, 10), (30, 20)]);
-        assert_eq!(background_alive_in(true, false, &before, &table, 10), Some(true));
-        assert_eq!(background_alive_in(true, false, &before, &procs(&[(10, 1), (20, 10)]), 10), Some(false));
-        assert_eq!(background_alive_in(false, true, &before, &table, 10), Some(false));
+        let (old, shown) = (60.0, procs(&[(10, 1), (20, 10)]));
+        assert_eq!(background_alive_in(true, false, &before, &table, 10, old), Some(true));
+        assert_eq!(background_alive_in(true, false, &before, &shown, 10, old), Some(false));
+        assert_eq!(background_alive_in(false, true, &before, &table, 10, old), Some(false));
+        // Just typed, its first process not in the table yet: still running.
+        assert_eq!(background_alive_in(true, false, &before, &shown, 10, 0.5), Some(true));
+        assert_eq!(background_alive_in(true, false, &before, &shown, 10, BG_START_GRACE_S), Some(false));
         // A PowerShell run with no process to see still runs until its end mark.
-        assert_eq!(background_alive_in(true, true, &before, &procs(&[(10, 1)]), 10), Some(true));
+        assert_eq!(background_alive_in(true, true, &before, &procs(&[(10, 1)]), 10, old), Some(true));
         // A process list that can't see the shell can't tell: never a reason to close.
-        assert_eq!(background_alive_in(true, false, &before, &procs(&[]), 10), None);
+        assert_eq!(background_alive_in(true, false, &before, &procs(&[]), 10, old), None);
         assert_eq!(BG_DONE.captures_iter("x __DUCKY_BGDONE_ab12__\r\n").map(|m| m[1].to_string()).collect::<Vec<_>>(), ["ab12"]);
     }
 

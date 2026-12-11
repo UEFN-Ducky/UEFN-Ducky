@@ -221,7 +221,9 @@ pub async fn probe(what: &str, body: &Value) -> Value {
             }).collect();
             let before: std::collections::HashSet<i64> = ints("before").into_iter().collect();
             let flag = |name: &str| body[name].as_bool().unwrap_or_default();
-            json!(session::background_alive_in(flag("ran_background"), flag("ps_runs_open"), &before, &procs, body["shell"].as_i64().unwrap_or_default()))
+            // No `since_typed`: a run typed long ago (Python's rule has no start grace).
+            let since_typed = body["since_typed"].as_f64().unwrap_or(f64::INFINITY);
+            json!(session::background_alive_in(flag("ran_background"), flag("ps_runs_open"), &before, &procs, body["shell"].as_i64().unwrap_or_default(), since_typed))
         }
         "path_env" => {
             let base = body["base"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect();

@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use tokio::sync::watch;
 
-use super::session::{hex_id, now, Session};
+use super::session::{hex_id, now, Session, BG_START_GRACE_S};
 use super::{approval, commit_guard, install_guard, path_env, run_durations, shells};
 use crate::api::Api;
 use crate::panel_misc::ws::Bridge;
@@ -28,8 +28,6 @@ const AGENT_STALE_CLOSE_S: f64 = 600.0;
 /// A background command from a finished chat with no output for an hour closes.
 const ORPHAN_BACKGROUND_CLOSE_S: f64 = 3600.0;
 const REAP_EVERY: Duration = Duration::from_secs(5);
-/// A background job younger than this isn't "done": its process may not have spawned yet.
-const BG_START_GRACE_S: f64 = 5.0;
 
 /// An agent's background commands in one terminal (Python's `_bg_jobs`). When the last one
 /// ends its chat is told once, which wakes it: the tool's `when_done` promises exactly that.
