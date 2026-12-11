@@ -998,7 +998,7 @@
   }
  },
  "ducky_compact_session": {
-  "description": "Compact your own session before your next turn: it is summarized and resumes smaller,\nin this same chat. Plan, notes, project memory and files stay; exact earlier tool output\ngoes (read it again when needed).\n\nUse it to answer a context checkpoint, or whenever your early context is no longer\nneeded. Tick finished steps and write open findings into the step's notes first, then\nfinish this step's edits and end your turn.\n",
+  "description": "Compact your own session before your next turn: it is summarized and resumes smaller,\nin this same chat. Plan, notes, project memory and files stay; exact earlier tool output\ngoes (read it again when needed).\n\nUse it to answer a context checkpoint, or whenever your early context is no longer\nneeded. Tick finished steps and write open findings into the step's notes first, then\nfinish this step's edits and end your turn. Ducky starts your next turn right away,\ncompacted, and you carry on.\n",
   "input": {
    "properties": {
     "pretty": {
@@ -1276,7 +1276,7 @@
   }
  },
  "ducky_fresh_session": {
-  "description": "Start yourself fresh after this turn: your next turn runs in a new session of this same\nchat, opening with ``handoff`` and your task. History, plan, lane and approvals stay.\n\nWrite the handoff yourself: goal, what is done, files touched, decisions, next steps,\nblockers. Use it when your context is long and the rest of the work doesn't need it.\nDucky applies it at your next turn, never mid-turn: finish this step's edits and end\nyour turn. It answers a context checkpoint.\n",
+  "description": "Start yourself fresh after this turn: your next turn runs in a new session of this same\nchat, opening with ``handoff`` and your task. History, plan, lane and approvals stay.\n\nWrite the handoff yourself: goal, what is done, files touched, decisions, next steps,\nblockers. Use it when your context is long and the rest of the work doesn't need it.\nDucky applies it at your next turn, never mid-turn: finish this step's edits and end\nyour turn. Ducky starts that turn right away and you carry on. It answers a context\ncheckpoint.\n",
   "input": {
    "properties": {
     "handoff": {

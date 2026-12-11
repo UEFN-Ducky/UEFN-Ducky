@@ -20,6 +20,7 @@ use crate::agent::turn::chat::{self as chat, TurnExtras};
 use crate::agent::turn::run::{AgentEvent, BoxFuture, Cancel, Tools};
 use crate::agent::turn::state::{HELD_FOR_MODEL, RUNS};
 use crate::api::{uuid4, Api};
+use crate::store::kv;
 use crate::store::pyjson::{float, pystr, truthy};
 
 /// `chat_rows.ROW_ID_STEP`: a message's row id is its index times this.
@@ -269,6 +270,38 @@ fn next_turns(conv_id: &str, mode: &str) -> Vec<(String, String, TurnExtras)> {
     out
 }
 
+/// The carry-on turn's text: the agent asked for a smaller session and ended its turn, and
+/// that applies at the start of the next one (the runner's `take_agent_request`).
+const CARRY_ON: &str = "[Ducky] Your session was made smaller, as you asked. Carry on where you left off; if nothing is left, say so in one line.";
+
+/// The turn that started at `since` asked for a smaller session: `ducky_compact_session` or
+/// `ducky_fresh_session` left its request for the next turn. An older one (a runner that
+/// never takes it) starts nothing.
+async fn asked_smaller_session(api: &Api, conv_id: &str, since: f64) -> bool {
+    let Ok(store) = api.repos.store().await else { return false };
+    for ask in ["compact_session", "fresh_session"] {
+        if let Ok(Some(doc)) = kv::get_doc(store, "workspace_state", format!("{ask}:{conv_id}")).await {
+            if float(&doc["at"]).unwrap_or(0.0) >= since {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// What runs after a turn: what waited for it ([`next_turns`]), else one carry-on turn when
+/// it asked for a smaller session. Nothing else starts that next turn, so the person's
+/// request sat until they wrote again (Dec 11 2026).
+fn after_turn(conv_id: &str, mode: &str, asked: bool, carried_on: &mut bool) -> Vec<(String, String, TurnExtras)> {
+    let waiting = next_turns(conv_id, mode);
+    if !waiting.is_empty() || !asked || *carried_on {
+        return waiting;
+    }
+    // ponytail: one carry-on per run, so an agent that asks on every turn can't loop
+    *carried_on = true;
+    vec![(CARRY_ON.to_string(), mode.to_string(), TurnExtras::default())]
+}
+
 fn fake_provider() -> Option<String> {
     FAKE_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -318,12 +351,15 @@ async fn turns(api: Arc<Api>, conv_id: String, mut mode: String, first: Option<(
     if queue.is_empty() {
         return; // another run took what waited
     }
+    let mut carried_on = false;
     while !queue.is_empty() && !cancel.is_set() {
         let (text, turn_mode, extras) = queue.remove(0);
         mode = turn_mode;
+        let started = now();
         one_turn(&api, &conv_id, &mode, &text, extras, cancel.clone()).await;
         if queue.is_empty() && !cancel.is_set() {
-            queue = next_turns(&conv_id, &mode);
+            let asked = !carried_on && asked_smaller_session(&api, &conv_id, started).await;
+            queue = after_turn(&conv_id, &mode, asked, &mut carried_on);
         }
     }
     STEER.lock().unwrap_or_else(|e| e.into_inner()).end_run(&conv_id);
@@ -685,6 +721,34 @@ mod tests {
         assert!(RUNS.take_woken(&conv));
         let waiting: Vec<(String, String)> = next_turns(&conv, "agent").into_iter().map(|(text, mode, _)| (text, mode)).collect();
         assert_eq!(waiting, vec![("after the stop".to_string(), "plan".to_string())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_asked_for_a_smaller_session_carries_on_once() {
+        let dir = std::env::temp_dir().join(format!("ducky-send-carry-{}", uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let (conv, other) = (format!("carry-{}", uuid4()), format!("carry-{}", uuid4()));
+        let started = now();
+        assert!(!asked_smaller_session(&api, &conv, started).await, "no ask, no carry-on");
+        let store = api.repos.store().await.unwrap();
+        kv::set_doc(store, "workspace_state", format!("compact_session:{conv}"), json!({"reason": "", "at": started + 1.0})).await.unwrap();
+        kv::set_doc(store, "workspace_state", format!("fresh_session:{other}"), json!({"handoff": "h", "at": started + 1.0})).await.unwrap();
+        assert!(asked_smaller_session(&api, &conv, started).await);
+        assert!(asked_smaller_session(&api, &other, started).await, "a fresh session counts too");
+        assert!(!asked_smaller_session(&api, &conv, started + 2.0).await, "an ask from an earlier turn starts nothing");
+        // Nothing waits: one carry-on turn in the turn's mode, then none for the rest of the run.
+        let mut carried_on = false;
+        let next: Vec<(String, String)> = after_turn(&conv, "plan", true, &mut carried_on).into_iter().map(|(text, mode, _)| (text, mode)).collect();
+        assert_eq!(next, vec![(CARRY_ON.to_string(), "plan".to_string())]);
+        assert!(after_turn(&conv, "plan", true, &mut carried_on).is_empty(), "one carry-on per run");
+        // What waited goes first: its turn applies the ask, so no carry-on is spent.
+        QUEUED.lock().unwrap().entry(other.clone()).or_default().push(("s-1".into(), "and also this".into()));
+        let mut spent = false;
+        let next: Vec<String> = after_turn(&other, "agent", true, &mut spent).into_iter().map(|(text, _, _)| text).collect();
+        assert_eq!((next, spent), (vec!["and also this".to_string()], false));
+        let mut none = false;
+        assert!(after_turn(&conv, "agent", false, &mut none).is_empty() && !none, "no ask, nothing to run");
         let _ = std::fs::remove_dir_all(dir);
     }
 

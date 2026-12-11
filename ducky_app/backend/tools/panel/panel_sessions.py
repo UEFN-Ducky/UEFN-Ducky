@@ -20,7 +20,8 @@ def ducky_fresh_session(handoff: str, pretty: bool = False) -> str:
     Write the handoff yourself: goal, what is done, files touched, decisions, next steps,
     blockers. Use it when your context is long and the rest of the work doesn't need it.
     Ducky applies it at your next turn, never mid-turn: finish this step's edits and end
-    your turn. It answers a context checkpoint.
+    your turn. Ducky starts that turn right away and you carry on. It answers a context
+    checkpoint.
     """
     text = (handoff or "").strip()
     if not text:
@@ -42,7 +43,8 @@ def ducky_compact_session(reason: str = "", pretty: bool = False) -> str:
 
     Use it to answer a context checkpoint, or whenever your early context is no longer
     needed. Tick finished steps and write open findings into the step's notes first, then
-    finish this step's edits and end your turn.
+    finish this step's edits and end your turn. Ducky starts your next turn right away,
+    compacted, and you carry on.
     """
     me = _me()
     if not me:
