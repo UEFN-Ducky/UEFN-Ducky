@@ -460,10 +460,10 @@ def test_website_mailbox_carries_signaling_only() -> None:
         patch.object(acc, "_plugin_collect", side_effect=lambda _p, _e, body=None, **_k: posted.append(body) or {}),
         patch.object(acc, "dispatch_desktop_rpc", side_effect=lambda m, a: ran.append(m) or {"ok": True, "result": 1}),
     ):
-        for method in ("send_message", "load_messages", "remote_snapshot", "delete_conversation", "rtc_connect"):
+        for method in ("send_message", "load_messages", "delete_conversation", "rtc_connect"):
             acc._answer_desktop_rpc({"id": method, "method": method, "args": {}})
     assert ran == ["rtc_connect"]
-    assert [b["ok"] for b in posted] == [False, False, False, False, True]
+    assert [b["ok"] for b in posted] == [False, False, False, True]
     assert posted[0]["error"] == "method not allowed"
 
 

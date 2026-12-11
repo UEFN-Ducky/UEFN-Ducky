@@ -55,7 +55,7 @@ pub const NOT_ANSWERING: &str = "That UEFN Ducky isn't answering. Open it, signe
 const NOT_HERE: &str = "That UEFN Ducky can't do that yet.";
 
 /// What one UEFN Ducky may ask another (`duckyos_account.RPC_ALLOWLIST`).
-pub const RPC_ALLOWLIST: [&str; 26] = [
+pub const RPC_ALLOWLIST: [&str; 25] = [
     "list_folders",
     "list_conversations",
     "list_all_conversations",
@@ -73,7 +73,6 @@ pub const RPC_ALLOWLIST: [&str; 26] = [
     "group_members",
     "list_changesets",
     "get_changeset",
-    "remote_snapshot",
     "rtc_connect",
     "rtc_report",
     "pair_request",
@@ -359,9 +358,6 @@ async fn dispatch(api: &Arc<Api>, method: &str, args: &Value) -> Value {
         Ok(result) => json!({"ok": true, "result": result}),
         Err(error) => refuse(&error),
     };
-    if method == "remote_snapshot" {
-        return answer(crate::app_services::remote_snapshot::snapshot(api).await);
-    }
     if let Some(out) = crate::app_services::ducky_sync::answer(api, method, args).await {
         return answer(out);
     }

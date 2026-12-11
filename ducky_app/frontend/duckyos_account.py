@@ -1152,7 +1152,6 @@ RPC_ALLOWLIST = frozenset(
         "group_members",
         "list_changesets",
         "get_changeset",
-        "remote_snapshot",
         "rtc_connect",
         "rtc_report",
         "pair_request", "pair_status",  # a device asks this PC's window to approve it (remote_trust)
@@ -1496,13 +1495,6 @@ def dispatch_desktop_rpc(method: str, args: dict[str, Any] | None = None) -> dic
     from frontend.ui_web.panel_api import shared_panel_api
 
     raw = args if isinstance(args, dict) else {}
-    if name == "remote_snapshot":
-        from frontend.remote_snapshot import remote_snapshot
-
-        try:
-            return {"ok": True, "result": remote_snapshot()}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
     if name in ("rtc_connect", "pair_request", "pair_status"):
         from frontend import remote_trust
 

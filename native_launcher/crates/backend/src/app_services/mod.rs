@@ -5,7 +5,6 @@
 pub mod agent_crash_log;
 pub mod ducky_sync;
 pub mod feedback;
-pub mod remote_snapshot;
 pub mod ship_newest;
 pub mod skill_deploy;
 pub mod starter;
@@ -105,7 +104,6 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
         }
         "feedback_payload" => feedback::payload(&field("message"), &field("email"), &field("error_log"), &field("app_log"), &field("app_version"), &field("platform")),
         "redact" => feedback::redact(&field("text")).into(),
-        "remote_snapshot" => remote_snapshot::snapshot(api).await.unwrap_or_else(|error| json!({"ok": false, "error": error})),
         "slim_rows" => ducky_sync::slim_rows(&body["rows"]).into(),
         // A link call another Ducky would make of this one.
         "sync_answer" => match ducky_sync::answer(api, &field("name"), &body["args"]).await {

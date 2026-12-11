@@ -16,7 +16,7 @@ from frontend.ui_web.panel_chats.folders import _FOLDER_WRITE_LOCK, GLOBAL_SLUG 
 
 class PanelApiChatsMixin:
     # Ducky-Backend serves the chat methods. These stay for the Python callers still running
-    # in --backend: the website/sync reads (remote_snapshot, ducky_sync), the workflow runner
+    # in --backend: the sync reads (ducky_sync), the workflow runner
     # (automations/runner.py), the plan hooks' lane hand-over and seat invites, and the
     # Python MCP team tools. They go when those move to Rust.
 

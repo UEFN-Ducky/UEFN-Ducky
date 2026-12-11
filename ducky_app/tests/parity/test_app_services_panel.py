@@ -1,5 +1,5 @@
-"""App services against ``frontend/starter_llm_gateways.py`` (the first-run setup's state),
-``frontend/remote_snapshot.py`` and ``frontend/support_dump.py``."""
+"""App services against ``frontend/starter_llm_gateways.py`` (the first-run setup's state)
+and ``frontend/support_dump.py``."""
 
 from __future__ import annotations
 
@@ -113,19 +113,6 @@ def test_welcome_ducky_says_the_same(rust_store):
     from frontend import starter_llm_gateways as starter
 
     assert _probe(rust_store, "welcome_ducky") == {"title": starter.WELCOME_DUCKY_TITLE, "text": starter.WELCOME_DUCKY_TEXT, "tours": list(starter.WELCOME_DUCKY_TOURS)}
-
-
-def test_remote_snapshot_reads_the_same(rust_store, python, tmp_path):
-    from frontend.remote_snapshot import remote_snapshot
-
-    # An open project: with none, either side's change journal refuses the ledger read
-    # ("No project selected."); the Python writer under test has no journal at all.
-    island = tmp_path / "island"
-    island.mkdir()
-    _set_state("done", uefn_project_root=str(island))
-    assert _probe(rust_store, "remote_snapshot") == remote_snapshot()
-    python.call("create_conversation", "")
-    assert _probe(rust_store, "remote_snapshot") == remote_snapshot()
 
 
 def _dump_lines(text: str) -> list[str]:
