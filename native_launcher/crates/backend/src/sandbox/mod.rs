@@ -537,11 +537,25 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     Ok(json!({"ok": failed.is_empty(), "worktrees_removed": removed, "could_not_remove": failed.iter().take(10).collect::<Vec<_>>()}))
 }
 
-/// Ports given to sandbox programs (one chat's, or every chat's).
+/// Ports sandbox programs own (one chat's, or every chat's): the ones they were given and the
+/// ones their process trees listen on.
 async fn owned_ports(conv_id: &str) -> Vec<i64> {
     programs::reap().await;
     let progs = if conv_id.is_empty() { programs::all() } else { programs::of(conv_id) };
-    progs.iter().flat_map(|prog| prog.ports.values().filter_map(Value::as_i64).collect::<Vec<_>>()).collect()
+    let given: Vec<i64> = progs.iter().flat_map(|prog| prog.ports.values().filter_map(Value::as_i64).collect::<Vec<_>>()).collect();
+    if progs.is_empty() {
+        return given;
+    }
+    let (procs, listening) = blocking(table_and_ports(progs.clone())).await.unwrap_or_default();
+    let trees: Vec<i64> = progs.iter().flat_map(|prog| prog.tree(&procs)).collect();
+    ports_owned(given, &trees, &listening)
+}
+
+/// `given` and what the processes `trees` listen on: a test Ducky serves its panel API one
+/// below the port it was given (Dec 11 2026: sandbox_http refused it).
+fn ports_owned(mut given: Vec<i64>, trees: &[i64], listening: &BTreeMap<i64, Vec<u16>>) -> Vec<i64> {
+    given.extend(trees.iter().flat_map(|pid| listening.get(pid).into_iter().flatten()).map(|port| i64::from(*port)));
+    given
 }
 
 /// Call a sandbox program's own local web API (only ports its sandbox owns).
@@ -970,6 +984,13 @@ mod tests {
     fn a_reused_shell_goes_back_to_work_first() {
         assert_eq!(from_work("powershell", r"C:\it's\work", "npm ci"), r"Set-Location -LiteralPath 'C:\it''s\work'; npm ci");
         assert_eq!(from_work("bash", r"C:\box\work", "npm ci"), "cd -- C:/box/work && npm ci");
+    }
+
+    #[test]
+    fn a_port_a_program_tree_listens_on_is_its_own_and_no_other() {
+        let listening = BTreeMap::from([(7, vec![4300]), (99, vec![5000])]);
+        assert_eq!(ports_owned(vec![4301], &[5, 7], &listening), vec![4301, 4300]);
+        assert_eq!(ports_owned(vec![], &[], &listening), Vec::<i64>::new());
     }
 
     #[test]
