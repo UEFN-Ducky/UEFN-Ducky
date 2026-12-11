@@ -995,7 +995,14 @@ def test_what_lore_refuses_is_an_answer_in_its_own_words(revisions, tmp_path):
     assert error({"status": "\n[Error] Repository not found\nmore\n"}) == "[Error] Repository not found"
     assert error({"status": {"code": 3}}) == "lore status exited 3"
     assert error({"status": {"code": 1, "out": "said\n", "err": "  refused é\nwhy\n"}}) == "refused é"
-    assert error({"status": {"sleep": 5}}, timeout=0.5) == "lore status timed out after 0.5s"
+    # Killed at its limit, a stand-in a loaded machine started late has not written down its
+    # call yet: only the answers are compared here.
+    revisions.says({**_LORE, "status": {"sleep": 5}})
+    at = str(revisions.island)
+    timed_out = plain(lore_cli.repo_state(at, timeout=0.5))
+    assert revisions.rust.request("/__rs/lore/repo_state", {"root": at, "timeout": 0.5}) == (200, timed_out)
+    assert timed_out["error"] == "lore status timed out after 0.5s"
+    revisions.asked()
     assert error({"status": "Repository r1\n"}) == "lore status shows no current revision"
     assert error({"--remote|history|200|--branch|main": "none\n"}) == "remote branch main has no revisions"
     assert error({"--remote|history|200|--branch|main": "Revision : 3\nSignature : ffff\n"}) == "no revision shared with remote main in the last 200"
