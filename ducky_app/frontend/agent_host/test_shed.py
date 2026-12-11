@@ -27,20 +27,17 @@ def _fakes(monkeypatch, *, trim: bool = True) -> list[str]:
 
 def test_shed_unloads_engines_drops_caches_and_trims(monkeypatch) -> None:
     from backend.store.repos import chats
-    from frontend.ui_web.chats import saves
 
     calls = _fakes(monkeypatch)
     monkeypatch.setattr(turns, "_cancels", {})
-    monkeypatch.setitem(saves._PREFIX_STATS, "c-idle", ([{"text": "x" * 1000}], 0, frozenset()))
     chats._part_keep("acct", "digest-shed", "part text")
 
     out = host_main.shed()
 
     assert calls == ["engines", "trim"]
     assert out["engines"] == ["forge"] and out["trimmed"] is True
-    assert "c-idle" not in saves._PREFIX_STATS
     assert chats._part_cached("acct", "digest-shed") is None
-    assert set(out["caches"]) == {"prefix_stats", "parts_open"}
+    assert out["caches"] == ["parts_open"]
     assert isinstance(out["collected"], int)
 
 
@@ -56,15 +53,6 @@ def test_shed_skips_while_a_turn_runs(monkeypatch) -> None:
     monkeypatch.setattr(turns, "_cancels", {"r1": threading.Event()})
     assert host_main.shed() == {"skipped": "turns running"}
     assert calls == []
-
-
-def test_a_turn_end_forgets_its_checkpoint_prefix(monkeypatch) -> None:
-    from frontend.ui_web.chats import saves
-
-    monkeypatch.setitem(saves._PREFIX_STATS, "c-done", ([{"text": "y"}], 0, frozenset()))
-    monkeypatch.setitem(saves._PREFIX_STATS, "c-other", ([{"text": "z"}], 0, frozenset()))
-    turns._forget_turn_caches("c-done")
-    assert "c-done" not in saves._PREFIX_STATS and "c-other" in saves._PREFIX_STATS
 
 
 def test_the_shed_frame_reaches_the_host(monkeypatch) -> None:

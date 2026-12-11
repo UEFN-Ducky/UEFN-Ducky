@@ -396,6 +396,11 @@ def _write_parts(
 # one non-Latin-1 character makes a str 2-4 bytes a character, and a 32 M-character
 # bound let the cache hold 80-100 MB (Nov 5 2026).
 _PARTS_MAX_BYTES = 32 * 1024 * 1024
+# A part over this is not kept: it is a whole file's text (a file edit's before or after),
+# opened once per load of its chat. Four of them filled the cache (Dec 10 2026: 31 of
+# 32 MB, refilled every few minutes by long chats' turns) and pushed out the small parts
+# the cache is for.
+_PART_KEEP_MAX_BYTES = 1024 * 1024
 _parts_lock = threading.Lock()
 _parts_open: OrderedDict[tuple[str, str], str] = OrderedDict()
 _parts_bytes = 0
@@ -412,7 +417,7 @@ def _part_cached(account: str, digest: str) -> str | None:
 def _part_keep(account: str, digest: str, text: str) -> None:
     global _parts_bytes
     size = sys.getsizeof(text)
-    if size > _PARTS_MAX_BYTES:
+    if size > min(_PART_KEEP_MAX_BYTES, _PARTS_MAX_BYTES):
         return
     with _parts_lock:
         key = (account, digest)

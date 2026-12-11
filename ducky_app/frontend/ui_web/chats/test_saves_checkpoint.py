@@ -59,3 +59,33 @@ def test_the_checkpoint_follow_up_decodes_no_row(tmp_path, monkeypatch) -> None:
     assert (conv._msg_rev, len(conv.messages)) == (rev, count) == (rev, 4)
     assert conv._base_hashes == hashes
     assert repo.messages_get(conv.id)[-1]["content"] == "still working"
+
+
+def test_the_checkpoint_cache_never_keeps_a_chats_rows(monkeypatch) -> None:
+    """Dec 10 2026: the cache kept each chat's rows after its turn ended (4 chats, 117 MB, in
+    a host running 2 turns). The next checkpoint still counts only its own row."""
+    import gc
+    import weakref
+
+    from frontend.ui_web import session_files
+
+    class Row(dict):  # a dict that can be weakly referenced
+        pass
+
+    counted: list[int] = []
+    real = session_files.message_stats
+    monkeypatch.setattr(session_files, "message_stats", lambda m: counted.append(1) or real(m))
+    call = {"type": "tool_call", "id": "c1", "name": "Read", "status": "success"}
+    rows = [Row(role="user", content="go"), Row(role="assistant", content="ok", blocks=[call]),
+            Row(role="user", content="again"), {"role": "assistant", "content": "working", "run_id": "r1"}]
+    gone = weakref.ref(rows[1])
+    try:
+        stats = chat_saves._checkpoint_stats("c-rows", rows, 3)
+        assert stats["tool_call_count"] == 1 and len(counted) == 4
+        assert chat_saves._checkpoint_stats("c-rows", rows, 3) == stats
+        assert len(counted) == 5  # the rows before the run's row were not counted again
+        del rows
+        gc.collect()
+        assert gone() is None, "the checkpoint cache kept the chat's rows"
+    finally:
+        chat_saves._PREFIX_STATS.pop("c-rows", None)

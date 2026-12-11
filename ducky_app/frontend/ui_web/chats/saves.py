@@ -10,7 +10,6 @@ import time
 from collections import Counter, OrderedDict
 from concurrent.futures import Future
 from copy import copy as _shallow
-from operator import is_
 from typing import Any
 
 from frontend.atomic_json import write_json_atomic
@@ -76,9 +75,6 @@ def _write_queued(conv_id: str, item: tuple[Any, ...]) -> dict[str, Any]:
     """*item* is ``(snapshot, project_root, origin[, prepared])``: origin is the caller's
     object, told the chat's ``msg_rev`` after the write so its next save goes by delta."""
     conv, project_root, origin, prepared = (*item, None, None)[:4]
-    if conv._dirty_from == 0:
-        with _row_stats_lock:  # turn end: a checkpoint written just before refilled it
-            _PREFIX_STATS.pop(conv_id, None)
     try:
         return _save_conversation_rows(conv, project_root, origin, prepared)
     except Exception:
@@ -278,8 +274,6 @@ def save_conversation(
     with _store._conversation_lock(conv.id):
         if full:
             conv.mark_all_dirty()
-            with _row_stats_lock:  # turn end: the checkpoint prefix holds the chat's rows
-                _PREFIX_STATS.pop(conv.id, None)
         # A self-rename is made through the bridge while this runner owns an older
         # conversation object. Never save its placeholder over the chosen name.
         if _convs.is_placeholder_title(conv.title):
@@ -611,24 +605,28 @@ def _run_row_index(msgs: list[Any], rid: str) -> int:
     return -1
 
 
-# conv id -> (rows before the in-flight row, their tool calls, their file paths). A
-# checkpoint (~every 0.8 s per running turn) counted every message of the chat; now it
-# counts the in-flight row and reuses the rest.
-_PREFIX_STATS: OrderedDict[str, tuple[list[Any], int, frozenset[str]]] = OrderedDict()
+# conv id -> (ids of the rows before the in-flight row, their tool calls, their file
+# paths). A checkpoint (~every 0.8 s per running turn) counted every message of the chat;
+# now it counts the in-flight row and reuses the rest. Ids, not the rows: holding the rows
+# kept every chat that had run a turn whole until 32 others had (Dec 10 2026: 4 chats,
+# 117 MB, in a host running 2 turns; the turn's last reply is a checkpoint too).
+_PREFIX_STATS: OrderedDict[str, tuple[tuple[int, ...], int, frozenset[str]]] = OrderedDict()
 
 
 def _checkpoint_stats(conv_id: str, msgs: list[Any], idx: int) -> dict[str, int]:
     """``_stats_for(msgs)``, with the rows before *idx* counted once per prefix.
 
-    ponytail: the prefix is matched by length and row identity (one C-level pass), so a
-    row edited in place below the in-flight row keeps its old counts until the next
-    message save recounts them (_stats_by_hash)."""
+    ponytail: the prefix is matched by its rows' ids (one C-level pass), so a row edited in
+    place below the in-flight row keeps its old counts until the next message save recounts
+    them (_stats_by_hash). Rows freed and others made at the same addresses, in the same
+    order, between two checkpoints would match too: only these sidebar counts, until then."""
     from frontend.ui_web.session_files import message_stats
 
     prefix = msgs[:idx]
+    ids = tuple(map(id, prefix))
     with _row_stats_lock:
         hit = _PREFIX_STATS.pop(conv_id, None)
-    if hit is not None and len(hit[0]) == len(prefix) and all(map(is_, hit[0], prefix)):
+    if hit is not None and hit[0] == ids:
         _, count, paths = hit
     else:
         count, found = 0, set()
@@ -638,7 +636,7 @@ def _checkpoint_stats(conv_id: str, msgs: list[Any], idx: int) -> dict[str, int]
             found |= p
         paths = frozenset(found)
     with _row_stats_lock:
-        _PREFIX_STATS[conv_id] = (prefix, count, paths)
+        _PREFIX_STATS[conv_id] = (ids, count, paths)
         while len(_PREFIX_STATS) > _ROW_STATS_CHATS:
             _PREFIX_STATS.popitem(last=False)
     tail = set(paths)

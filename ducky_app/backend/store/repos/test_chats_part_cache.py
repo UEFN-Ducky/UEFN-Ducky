@@ -131,6 +131,17 @@ def test_a_part_bigger_than_the_cache_is_not_kept(monkeypatch) -> None:
     assert repo._parts_bytes == 0 and not repo._parts_open
 
 
+def test_a_whole_file_text_is_opened_each_time_not_kept(monkeypatch) -> None:
+    """Dec 10 2026: four 3.8 MB file texts filled 31 of the cache's 32 MB."""
+    _fake_open(monkeypatch)
+    big = "—" + "f" * (600 * 1024)  # ~1.2 MB held: one wide character makes it 2 bytes a character
+    packed = {"file": zlib.compress(big.encode()), "small": zlib.compress(b"s" * 100)}
+    read = repo._part_reader(lambda: packed, "acct")
+    assert read("file") == big and read("small") == "s" * 100
+    assert repo._part_cached("acct", "file") is None
+    assert repo._part_cached("acct", "small") == "s" * 100
+
+
 def test_five_thousand_20_kb_parts_stay_under_32_mb_newest_kept(monkeypatch) -> None:
     _fake_open(monkeypatch)
     assert repo._PARTS_MAX_BYTES == 32 * 1024 * 1024

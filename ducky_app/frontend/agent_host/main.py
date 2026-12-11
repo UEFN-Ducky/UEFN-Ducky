@@ -54,12 +54,6 @@ def _turns_handler() -> Any:
 def _drop_caches() -> list[str]:
     """Empty the chat caches turns filled here (only modules already loaded)."""
     dropped: list[str] = []
-    saves = sys.modules.get("frontend.ui_web.chats.saves")
-    stats = getattr(saves, "_PREFIX_STATS", None)
-    if stats:  # each entry pins a chat's whole message list (Nov 5 2026: 278 MB)
-        with saves._row_stats_lock:  # type: ignore[union-attr]
-            stats.clear()
-        dropped.append("prefix_stats")
     chats = sys.modules.get("backend.store.repos.chats")
     if chats is not None and getattr(chats, "_parts_open", None):
         chats.forget_parts()
