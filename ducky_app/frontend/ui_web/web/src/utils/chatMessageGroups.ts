@@ -105,27 +105,40 @@ function toActivityItem(row: ChatRow): ActivityItem | null {
 
 function flushActivityBuffer(buffer: ActivityItem[]): ChatRow | null {
   if (buffer.length === 0) return null;
-  const toolCount = buffer.reduce((n, i) => n + (i.kind === "tool" ? 1 : 0), 0);
-  const thinkCount = buffer.length - toolCount;
-  const author = activityAuthorOf(buffer[0]);
-  // Lone thinking (no tools) stays a normal bubble — don't wrap "Thinking…" alone.
-  if (toolCount === 0 && thinkCount === 1) {
-    const th = buffer[0] as Extract<ActivityItem, { kind: "thinking" }>;
-    return {
-      kind: "bubble",
-      id: th.id,
-      role: "assistant",
-      text: "",
-      thinking: th.text,
-      thinkingDurationMs: th.durationMs,
-      thinkingStartedAt: th.startedAt,
-      isStreaming: th.isStreaming,
-      incomplete: th.incomplete,
-      author,
-    };
+  // A lone thought or a single tool is a group too: a thought looks the same before its
+  // tools come (live) as after, never a loose "Thought for 2s" row under the last group.
+  return { kind: "activity", id: `activity-${buffer[0].id}`, items: buffer, author: activityAuthorOf(buffer[0]) };
+}
+
+function rowAuthorKey(row: ChatRow): string {
+  if (row.kind === "tool") return row.intent.author?.member_conv_id ?? row.result?.author?.member_conv_id ?? "";
+  return row.author?.member_conv_id ?? "";
+}
+
+/** A thought, the agent's words ("Let me read X"), then tools: the words show first and the
+ *  thought heads the tools it led to, the same live (its own row) and saved (one row with the
+ *  words). Rows come back as they were when nothing moves. */
+function liftThoughtsPastText(rows: ChatRow[]): ChatRow[] {
+  let out: ChatRow[] | null = null;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const next = rows[i + 1];
+    const words = row.kind === "bubble" && row.role === "assistant" && !row.incomplete && !!row.text?.trim();
+    if (!words || next?.kind !== "tool" || !isGroupableRow(next) || rowAuthorKey(next) !== rowAuthorKey(row)) {
+      out?.push(row);
+      continue;
+    }
+    out ??= rows.slice(0, i);
+    if (row.kind === "bubble" && row.thinking?.trim()) {
+      const { thinking, thinkingDurationMs, thinkingStartedAt, ...said } = row;
+      out.push(said, { kind: "bubble", id: `${row.id}-thought`, role: "assistant", text: "", thinking, thinkingDurationMs, thinkingStartedAt, author: row.author });
+      continue;
+    }
+    let at = out.length;
+    while (at > 0 && isThinkingOnlyBubble(out[at - 1]) && rowAuthorKey(out[at - 1]) === rowAuthorKey(row)) at--;
+    out.splice(at, 0, row);
   }
-  // Even a single tool becomes "1 tool" accordion — never a bare card between chat.
-  return { kind: "activity", id: `activity-${buffer[0].id}`, items: buffer, author };
+  return out ?? rows;
 }
 
 /** A thought after a group's tools belongs to the tools that follow it, not to that group. */
@@ -150,7 +163,7 @@ export function coalesceActivityRows(rows: ChatRow[]): ChatRow[] {
     out.push(row);
   };
 
-  for (const row of rows) {
+  for (const row of liftThoughtsPastText(rows)) {
     if (row.kind === "activity") {
       flush();
       out.push(row);

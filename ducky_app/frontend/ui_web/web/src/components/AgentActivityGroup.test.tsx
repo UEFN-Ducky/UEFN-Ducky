@@ -8,6 +8,7 @@ vi.mock("../showme/ShowMeService", async (original) => ({
 }));
 
 import { playShowMe } from "../showme/ShowMeService";
+import { ChatCollapseScopeProvider } from "../hooks/useChatCollapseState";
 import type { ChatMessage } from "../types/panel";
 import type { ActivityItem } from "../utils/chatMessageGroups";
 import { AgentActivityGroup } from "./AgentActivityGroup";
@@ -31,7 +32,7 @@ describe("Show me in a folded thought group", () => {
       tool("b", "CallMcpTool", { toolName: "mcp__uefn__ducky_ui_show", args: { target: "settings.tab.audio", navigate: "settings.audio", title: "Audio settings", body: "Mic and speakers." } }),
     ];
     render(<AgentActivityGroup items={items} />);
-    expect(screen.getByRole("button", { name: /Looking for audio settings · 2 tools/ }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByRole("button", { name: /^Looking for audio settings/ }).getAttribute("aria-expanded")).toBe("false");
     const button = screen.getByRole("button", { name: "Show me: Audio settings" });
     fireEvent.click(button);
     await waitFor(() => expect(playShowMe).toHaveBeenCalledWith(expect.objectContaining({ target: "settings.tab.audio", navigate: "settings.audio" })));
@@ -44,37 +45,57 @@ describe("Show me in a folded thought group", () => {
 });
 
 
-describe("a folded group's title", () => {
+describe("a group's title", () => {
   const thought = (text: string): ActivityItem => ({ kind: "thinking", id: "th", text });
   const label = () => document.querySelector(".agent-activity-group-label")?.textContent ?? "";
+  const counts = () => Array.from(document.querySelectorAll(".agent-activity-group-meta"), (n) => n.textContent);
 
-  it("is its thought's first line, then the tool count", () => {
-    render(<AgentActivityGroup items={[thought("I'm checking the save query.\nMore text"), tool("a", "Read", {}), tool("b", "Grep", {})]} />);
-    expect(label()).toBe("I'm checking the save query. · 2 tools");
+  it("is its thought's first line; the tool count shows once, on the right, folded or open", () => {
+    render(
+      <ChatCollapseScopeProvider scope="title-count">
+        <AgentActivityGroup items={[thought("I'm checking the save query.\nMore text"), tool("a", "Read", {}), tool("b", "Grep", {})]} />
+      </ChatCollapseScopeProvider>,
+    );
+    expect(label()).toBe("I'm checking the save query.");
+    expect(counts()).toEqual(["2"]);
+    const meta = document.querySelector(".agent-activity-group-meta");
+    expect(document.querySelector(".agent-activity-group-label")?.nextElementSibling).toBe(meta);
+    fireEvent.click(screen.getByRole("button", { name: /^I'm checking the save query/ }));
+    expect(counts()).toEqual(["2"]);
   });
 
   it("drops the markdown marks and keeps code as written", () => {
     render(<AgentActivityGroup items={[thought("\n- **Now** `upsert_run_message` in _both_ stores, `src/**/*.rs`\nthen the tests"), tool("a", "Read", {})]} />);
-    expect(label()).toBe("Now upsert_run_message in both stores, src/**/*.rs · 1 tool");
+    expect(label()).toBe("Now upsert_run_message in both stores, src/**/*.rs");
   });
 
-  it("cuts a long first line at 80 characters", () => {
-    render(<AgentActivityGroup items={[thought("word ".repeat(40)), tool("a", "Read", {})]} />);
-    const title = label().replace(" · 1 tool", "");
-    expect(title.length).toBeLessThanOrEqual(80);
-    expect(title.endsWith("word…")).toBe(true);
+  it("shows a long first line whole", () => {
+    const long = `${"I'm writing the saves.py cache so each checkpoint only counts the in-flight row, ".repeat(3)}and reuses the rest.`;
+    render(<AgentActivityGroup items={[thought(long), tool("a", "Read", {}), tool("b", "Grep", {}), tool("c", "Bash", {})]} />);
+    expect(long.length).toBeGreaterThan(200);
+    expect(label()).toBe(long);
+    expect(counts()).toEqual(["3"]);
   });
 
-  it("keeps the old label for a group with no thought, a live group, and a thought with no words", () => {
-    render(<AgentActivityGroup items={[tool("a", "Read", {}), tool("b", "Grep", {})]} />);
-    expect(label()).toBe("2 tools");
+  it("with no thought says what its first tool did, never a bare tool count", () => {
+    render(<AgentActivityGroup items={[tool("a", "workspace_read_file", { path: "C:/r/ducky_app/chats/saves.py" }), tool("b", "Grep", { pattern: "x" })]} />);
+    expect(label()).toBe("Read file · saves.py");
+    expect(counts()).toEqual(["2"]);
     cleanup();
+    render(<AgentActivityGroup items={[thought("**\n"), { ...tool("a", "workspace_read_file", { path: "a/b.ts" }), result: null } as ActivityItem]} />);
+    expect(label()).toBe("Reading b.ts");
+  });
+
+  it("keeps the thought's words while its tools run; a thought still streaming reads Thinking…", () => {
     const running = { ...tool("b", "Grep", {}), result: null } as ActivityItem;
     render(<AgentActivityGroup items={[thought("Reading the store"), tool("a", "Read", {}), running]} />);
-    expect(label()).toBe("Running tools… 1/2");
+    expect(label()).toBe("Reading the store");
+    expect(counts()).toEqual(["2"]);
     cleanup();
-    render(<AgentActivityGroup items={[thought("**\n"), tool("a", "Read", {})]} />);
-    expect(label()).toBe("Thought process · 1 tool");
+    render(<AgentActivityGroup items={[{ kind: "thinking", id: "stream", text: "Pondering the cache", isStreaming: true, startedAt: Date.now() }]} />);
+    expect(label()).toBe("Thinking…");
+    expect(counts()).toEqual([]);
+    expect(document.querySelector(".agent-activity-group-live-thought")?.textContent).toContain("Pondering the cache");
   });
 });
 

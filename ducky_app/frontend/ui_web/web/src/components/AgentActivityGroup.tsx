@@ -15,6 +15,7 @@ import type { ActivityItem } from "../utils/chatMessageGroups";
 import type { ChatTab, LinkedAgent, MessageAuthorDto } from "../types/panel";
 import { replayShowMe, showMeLabel, showMeRequestFromTool } from "./tool-cards/bodies/ShowMeBody";
 import { unwrapCodingAgentTool } from "../utils/unwrapCodingAgentTool";
+import { toolRowText } from "../utils/agentActivity";
 import { useNow } from "../utils/sharedClock";
 import type { ShowMeRequest } from "../showme/ShowMeService";
 
@@ -57,13 +58,11 @@ function totalThinkingDurationMs(items: ActivityItem[]): number {
   return total;
 }
 
-const THOUGHT_TITLE_CHARS = 80;
-
-/** A thought's first line as plain text: what that step was for. Markdown marks go;
- *  code keeps its own underscores and stars (`upsert_run_message`, `src/**`). */
+/** A thought's first line as plain text, whole (the row wraps): what that step was for.
+ *  Markdown marks go; code keeps its own underscores and stars (`upsert_run_message`, `src/**`). */
 function thoughtTitle(text: string): string {
   const line = text.split(/\r?\n/).find((l) => l.trim()) ?? "";
-  const plain = line
+  return line
     .split("`")
     .map((part, i) =>
       i % 2 ? part : part.replace(/\*+/g, "").replace(/(^|[^A-Za-z0-9])_+/g, "$1").replace(/_+(?![A-Za-z0-9])/g, ""),
@@ -72,9 +71,10 @@ function thoughtTitle(text: string): string {
     .replace(/^\s*(?:#+|[-•>])\s+/, "")
     .replace(/\s+/g, " ")
     .trim();
-  return plain.length > THOUGHT_TITLE_CHARS ? `${plain.slice(0, THOUGHT_TITLE_CHARS - 1).trimEnd()}…` : plain;
 }
 
+/** The group's title, the same live and after: the words of the thought that opens it, or
+ *  (no thought) what its first tool did. The tool count is never in it: it sits on the right. */
 function activityGroupLabel(
   items: ActivityItem[],
   live: boolean,
@@ -82,45 +82,19 @@ function activityGroupLabel(
   liveThinking?: Extract<ActivityItem, { kind: "thinking" }> | null,
   liveElapsedMs = 0,
 ): string {
-  const toolCount = items.reduce((n, i) => n + (i.kind === "tool" ? 1 : 0), 0);
-  const thinkCount = items.length - toolCount;
-  const totalThinkMs = totalThinkingDurationMs(items);
-  const thoughtSummary =
-    totalThinkMs >= 1000
-      ? `Thought for ${formatThoughtSeconds(Math.round(totalThinkMs / 1000))}`
-      : "Thought process";
-
   const focus = (focusText || "").trim();
-  if (live && focus) {
-    return focus;
-  }
+  if (live && focus) return focus;
+  const lead = items[0];
+  const leadTitle = lead?.kind === "thinking" && !lead.isStreaming ? thoughtTitle(lead.text) : "";
+  if (leadTitle) return leadTitle;
   if (live && liveThinking) {
     const secs = liveElapsedMs >= 1000 ? Math.floor(liveElapsedMs / 1000) : 0;
-    const thinkLabel = secs >= 1 ? `Thinking… ${formatThoughtSeconds(secs)}` : "Thinking…";
-    if (toolCount > 0) {
-      return `${thinkLabel} · ${toolCount === 1 ? "1 tool" : `${toolCount} tools`}`;
-    }
-    return thinkLabel;
+    return secs >= 1 ? `Thinking… ${formatThoughtSeconds(secs)}` : "Thinking…";
   }
-  if (live && thinkCount > 0 && toolCount === 0) return "Thinking…";
-  if (live && toolCount > 0) {
-    const done = items.filter(
-      (i) => i.kind === "tool" && !toolRunning(i),
-    ).length;
-    return done < toolCount
-      ? `Running tools… ${done}/${toolCount}`
-      : thinkCount > 0
-        ? `${thoughtSummary} · ${toolCount === 1 ? "1 tool" : `${toolCount} tools`}`
-        : `${toolCount === 1 ? "1 tool" : `${toolCount} tools`}`;
-  }
-  // Finished: a group that opens with a thought is titled with that thought's own words.
-  const lead = items[0];
-  const leadTitle = !live && lead?.kind === "thinking" ? thoughtTitle(lead.text) : "";
-  const parts: string[] = [];
-  if (thinkCount > 0) parts.push(leadTitle || thoughtSummary);
-  if (toolCount === 1) parts.push("1 tool");
-  else if (toolCount > 1) parts.push(`${toolCount} tools`);
-  return parts.join(" · ") || "Activity";
+  const first = items.find((i) => i.kind === "tool");
+  if (first?.kind === "tool") return toolRowText(first.intent, first.result, !toolRunning(first));
+  const totalThinkMs = totalThinkingDurationMs(items);
+  return totalThinkMs >= 1000 ? `Thought for ${formatThoughtSeconds(Math.round(totalThinkMs / 1000))}` : "Thought process";
 }
 
 /** Show me calls in the group that finished: each gets a button that stays visible folded. */
@@ -219,9 +193,7 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
             </span>
           ) : null}
           <span className="agent-activity-group-label" title={label}>{label}</span>
-          {!open && toolCount > 0 ? (
-            <span className="agent-activity-group-meta">{toolCount}</span>
-          ) : null}
+          {toolCount > 0 ? <span className="agent-activity-group-meta">{toolCount}</span> : null}
           {live ? <span className="agent-activity-group-pulse" aria-hidden="true" /> : null}
         </button>
       </div>

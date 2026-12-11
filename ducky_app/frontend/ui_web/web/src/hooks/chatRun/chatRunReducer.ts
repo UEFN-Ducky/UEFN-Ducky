@@ -1,4 +1,5 @@
 import type { AgentEvent, ChatMessage, MessageAttachmentDto, MessageAuthorDto } from "../../types/panel";
+import { isStartupStatus } from "../../utils/agentActivity";
 
 /**
  * The one chat-run flow, as a pure state machine.
@@ -441,6 +442,11 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
     case "status": {
       const text = (event.text ?? "").trim();
       if (!text) return state;
+      if (isStartupStatus(text) && !event.focus && !event.phase) {
+        // Dec 10 2026: "Claude Code initialized · claude-opus-5-5" became the turn's focus,
+        // so it was the live line for minutes and a running group's title.
+        return reset(state, { status: state.status === "idle" ? "running" : state.status, statusText: "" });
+      }
       return reset(state, {
         status: state.status === "idle" ? "running" : state.status,
         statusText: text,

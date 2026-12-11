@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AgentEvent, ChatMessage } from "../../types/panel";
+import { agentStepText } from "../../utils/agentActivity";
 import {
   chatRunReducer,
   initialRunState,
@@ -701,6 +702,22 @@ describe("chatRunReducer — status / thinking footer", () => {
       expect(s.statusText).toBe(text);
       expect(s.focusText).toBe("");
     }
+  });
+
+  it("a coding agent's start-up line is never the live line or a group's title", () => {
+    // Dec 10 2026: "Claude Code initialized · claude-opus-5-5" read as the live line for
+    // minutes and titled a running group (the CLI sends it again after each compaction).
+    const start = chatRunReducer(initialRunState, { type: "send", text: "go" });
+    for (const text of ["Claude Code initialized · claude-opus-5-5", "Claude Code initialized…"]) {
+      const s = chatRunReducer(start, ev({ type: "status", text }));
+      expect(s.statusText).toBe("");
+      expect(s.focusText).toBe("");
+    }
+    const focused = chatRunReducer(start, ev({ type: "status", text: "Inspecting the cache", focus: true }));
+    const again = chatRunReducer(focused, ev({ type: "status", text: "Claude Code initialized · claude-opus-5-5" }));
+    expect(again.focusText).toBe("Inspecting the cache");
+    expect(agentStepText({ type: "status", text: "Claude Code initialized · claude-opus-5-5" })).toBeUndefined();
+    expect(agentStepText({ type: "status", text: "Starting Cursor…" })).toBe("Starting Cursor…");
   });
 });
 

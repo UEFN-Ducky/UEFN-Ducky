@@ -277,8 +277,9 @@ describe("AgentActivityGroup Antigravity thoughts & focus", () => {
       </ChatCollapseScopeProvider>,
     );
 
-    // Header reads the first thought's first line + tool count
-    const groupBtn = screen.getByRole("button", { name: /Located Header\.tsx and tracing applyScanProgress\. · 1 tool/ });
+    // Header reads the first thought's first line; the tool count sits apart, on the right
+    const groupBtn = screen.getByRole("button", { name: /^Located Header\.tsx and tracing applyScanProgress\./ });
+    expect(container.querySelector(".agent-activity-group-meta")?.textContent).toBe("1");
     fireEvent.click(groupBtn);
 
     // Each thought is its own collapsible row

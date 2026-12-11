@@ -567,6 +567,19 @@ function toolLineText(msg: ChatMessage, completed = false): string {
   return "Running tool";
 }
 
+/** A tool row in a few words, as the live line says it: "Reading saves.py" while it runs,
+ *  "Read file · saves.py" once done (a web lookup's result names what it found). */
+export function toolRowText(intent: ChatMessage, result: ChatMessage | null, done = Boolean(result)): string {
+  const found = done && isWebLookupTool(intent.tool?.name ?? "") ? result?.tool : undefined;
+  return toolLineText(found ? { ...intent, tool: found } : intent, done);
+}
+
+/** A coding agent's start-up line ("Claude Code initialized · claude-opus-5-5", sent again
+ *  after each compaction) says nothing about the work: never the live line or a title. */
+export function isStartupStatus(text: string): boolean {
+  return /\binitiali[sz]ed\b/i.test(text);
+}
+
 const THINKING_SNIPPET_MAX = 140;
 const THINKING_SNIPPET_SCAN_MAX = 800;
 
@@ -594,8 +607,7 @@ export function buildActivityLines(
     const hasResult = next && (next.role === "success" || next.role === "error");
     lines.push({
       id: String(msg.id),
-      text: prefixSpeaker(msg.author, toolLineText(hasResult && next.tool && isWebLookupTool(msg.tool?.name ?? "")
-        ? { ...msg, tool: next.tool } : msg, Boolean(hasResult))),
+      text: prefixSpeaker(msg.author, toolRowText(msg, hasResult ? next : null)),
       status: hasResult ? (next.role === "success" ? "success" : "error") : "pending",
     });
     if (hasResult) i++;
@@ -644,7 +656,7 @@ export function activityPanelTitle(
 
 /** What a live turn is doing, in a few words, from one of its events (undefined: no change). */
 export function agentStepText(event: AgentEvent): string | undefined {
-  if (event.type === "status") return event.text || "Working";
+  if (event.type === "status") return isStartupStatus(event.text ?? "") ? undefined : event.text || "Working";
   if (event.type === "tool" && event.tool) {
     return buildActivityLines([{ id: 0, role: "tool", text: "", tool: { ...event.tool, status: "pending" } }], "", "")[0]?.text || "Working";
   }

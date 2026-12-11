@@ -222,10 +222,11 @@ describe("VirtualChatMessageList streaming isolation", () => {
       });
     }
     const afterStream = snapshotCounts();
-    // The live thought is its own row under the accordion (first item id 9001) until its
-    // first tool arrives: it renders each frame, and nothing else in the chat renders
-    // again, not the accordion and not the live turn's query.
-    expect(afterStream.get("bubble:stream")).toBe(30);
+    // The live thought is its own group under the finished one (first item id 9001) until
+    // its first tool arrives: it renders each frame, and nothing else in the chat renders
+    // again, not the finished group and not the live turn's query.
+    expect(afterStream.get("activity:stream")).toBe(30);
+    expect(afterStream.get("bubble:stream")).toBeUndefined();
     expect(afterStream.get("activity:9001")).toBe(1);
     expect(changedCounts(afterMount, afterStream, [])).toEqual([]);
   });

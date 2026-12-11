@@ -201,13 +201,38 @@ describe("coalesceActivityRows", () => {
     expect(shape(rows)).toEqual([["a", "1", "2", "3"], ["b", "c", "4", "5"]]);
   });
 
-  it("a live thought after tools stands alone and leaves the finished group as it was", () => {
+  it("a live thought after tools is its own group and leaves the finished group as it was", () => {
     const base = coalesceActivityRows([tool("1"), tool("2")]);
     const withStream = coalesceActivityRows([...base, thought("stream", { thinking: "next…", isStreaming: true })]);
     expect(withStream).toHaveLength(2);
     // Same object: the finished accordion does not render again on each thinking delta.
     expect(withStream[0]).toBe(base[0]);
-    expect(withStream[1]).toMatchObject({ kind: "bubble", id: "stream", thinking: "next…", isStreaming: true });
+    expect(withStream[1]).toMatchObject({ kind: "activity", id: "activity-stream" });
+    if (withStream[1].kind !== "activity") throw new Error("expected activity");
+    expect(withStream[1].items[0]).toMatchObject({ kind: "thinking", text: "next…", isStreaming: true });
+  });
+
+  it("a thought, the agent's words, then tools: the words first, the thought heads its tools", () => {
+    // Dec 10 2026: "Thought for 2s" sat alone under the last group and its tools were a
+    // group titled "2 tools". Live the thought and words are two rows; saved they are one.
+    const words: ChatRow = { kind: "bubble", id: "w", role: "assistant", text: "Let me read the cache." };
+    const live = coalesceActivityRows([tool("1"), thought("th"), words, tool("2"), tool("3")]);
+    expect(shape(live)).toEqual([["1"], "w", ["th", "2", "3"]]);
+    const saved = coalesceActivityRows([tool("1"), { ...words, thinking: "thinking th", thinkingDurationMs: 2000 }, tool("2"), tool("3")]);
+    expect(shape(saved)).toEqual([["1"], "w", ["w-thought", "2", "3"]]);
+    expect(saved[1]).toMatchObject({ kind: "bubble", text: "Let me read the cache." });
+    expect("thinking" in saved[1]).toBe(false);
+    if (saved[2].kind !== "activity") throw new Error("expected activity");
+    expect(saved[2].items[0]).toMatchObject({ kind: "thinking", text: "thinking th", durationMs: 2000 });
+  });
+
+  it("keeps a reply's thought with it when no tools follow, and rows already grouped as they were", () => {
+    const reply: ChatRow = { kind: "bubble", id: "r", role: "assistant", text: "Done.", thinking: "wrap up" };
+    const rows = coalesceActivityRows([tool("1"), reply]);
+    expect(rows[1]).toBe(reply);
+    const again = coalesceActivityRows(rows);
+    expect(again[0]).toBe(rows[0]);
+    expect(again[1]).toBe(reply);
   });
 
   it("rows grouped earlier still take a tool, and split at the next thought", () => {
