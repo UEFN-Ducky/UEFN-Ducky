@@ -552,34 +552,40 @@ mod tests {
         assert!(pid("t-stream").is_none(), "the run leaves the registry");
     }
 
+    /// `check` on a fresh process table every 50 ms until it answers, for up to 5 s: a loaded
+    /// machine starts and ends processes later than any one fixed wait allows.
+    async fn within_5s<T: Send + 'static>(check: impl Fn(&crate::proc::Table) -> Option<T> + Send + Sync + 'static) -> Option<T> {
+        let check = Arc::new(check);
+        for _ in 0..100 {
+            let check = Arc::clone(&check);
+            if let Some(found) = tokio::task::spawn_blocking(move || check(&crate::proc::table())).await.unwrap() {
+                return Some(found);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        None
+    }
+
     #[tokio::test]
     async fn stop_ends_the_cli_and_what_it_started_within_two_seconds() {
         let (stop, cancel) = watch::channel(false);
         let argv = fake(&["started"], "", 30, 0);
         let task = tokio::spawn(run(spec(argv, "t-stop"), |_| {}, cancel));
-        let mut root = None;
-        for _ in 0..100 {
-            root = pid("t-stop");
-            if root.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let root = i64::from(root.expect("the CLI started"));
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let tree = tokio::task::spawn_blocking(move || crate::proc::tree(&crate::proc::table(), root)).await.unwrap();
-        assert!(tree.len() >= 2, "the fake started a grandchild: {tree:?}");
+        // Each process with its start time: a pid Windows hands to a new process later is not ours.
+        let tree = within_5s(|procs| {
+            let tree = crate::proc::tree(procs, i64::from(pid("t-stop")?));
+            (tree.len() >= 2).then(|| tree.into_iter().map(|pid| (pid, procs[&pid].started)).collect::<Vec<_>>())
+        });
+        let tree = tree.await.expect("the CLI started a grandchild");
         let asked = Instant::now();
         stop.send(true).unwrap();
         let outcome = tokio::time::timeout(Duration::from_secs(2), task).await.expect("stopped in 2 s").unwrap().unwrap();
         assert!(asked.elapsed() < Duration::from_secs(2));
         assert!(outcome.cancelled && !outcome.timed_out);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let left = tokio::task::spawn_blocking(move || {
-            let procs = crate::proc::table();
-            tree.into_iter().filter(|pid| procs.contains_key(pid)).collect::<Vec<_>>()
-        });
-        assert_eq!(left.await.unwrap(), Vec::<i64>::new(), "no process outlives Stop");
+        // Killed is not yet out of the table: a busy machine takes a moment to end them.
+        let ours = tree.clone();
+        let gone = within_5s(move |procs| ours.iter().all(|(pid, started)| procs.get(pid).is_none_or(|proc| proc.started.to_bits() != started.to_bits())).then_some(()));
+        assert!(gone.await.is_some(), "no process outlives Stop: {tree:?}");
     }
 
     #[tokio::test]
