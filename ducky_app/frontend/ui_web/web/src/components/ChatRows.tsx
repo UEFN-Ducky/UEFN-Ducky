@@ -4,9 +4,11 @@ import { CtrlWheelZoomRoot } from "./CtrlWheelZoomRoot";
 import { DuckyParadeOverlay } from "./DuckyParade";
 import { VirtualChatMessageList, type VirtualChatMessageListHandle } from "./VirtualChatMessageList";
 import { buildActivityLines, splitTurnMessages } from "../utils/agentActivity";
-import { appendStreamRow, buildCommittedChatRows, coalesceActivityRows } from "../utils/chatMessageGroups";
+import { appendStreamRow, buildCommittedChatRows, coalesceActivityRows, type ChatRow } from "../utils/chatMessageGroups";
 
 type Messages = Parameters<typeof splitTurnMessages>[0];
+type Waiting = readonly { id: string; text: string }[];
+const NO_WAITING: Waiting = [];
 
 /** The chat's rows: committed history plus the live turn, regrouped only when messages change. */
 export function useChatRowModel({
@@ -17,6 +19,7 @@ export function useChatRowModel({
   streamThinking,
   streamThinkingStartedAt = null,
   streamThinkingDurationMs = null,
+  waiting = NO_WAITING,
 }: {
   messages: Messages;
   agentRunning: boolean;
@@ -25,6 +28,8 @@ export function useChatRowModel({
   streamThinking: string;
   streamThinkingStartedAt?: number | null;
   streamThinkingDurationMs?: number | null;
+  /** Texts sent into the running turn that it hasn't taken in yet (the Queued bar's). */
+  waiting?: Waiting;
 }) {
   const { committed, turnMessages } = useMemo(
     () => splitTurnMessages(messages, agentRunning),
@@ -37,7 +42,7 @@ export function useChatRowModel({
     [committed, turnMessages, agentRunning, activeRunId],
   );
 
-  const rows = useMemo(
+  const liveRows = useMemo(
     () =>
       agentRunning
         ? coalesceActivityRows(
@@ -56,12 +61,26 @@ export function useChatRowModel({
 
   // Only the most recent user message is editable/resendable (Cursor: edit mid-answer).
   const editableRowId = useMemo(() => {
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const r = rows[i];
+    for (let i = liveRows.length - 1; i >= 0; i--) {
+      const r = liveRows[i];
       if (r.kind === "bubble" && r.role === "user") return r.id;
     }
     return null;
-  }, [rows]);
+  }, [liveRows]);
+
+  // A message sent into the running turn shows at once, after everything said so far; the
+  // turn's user_steered replaces it with the real bubble at its next step (Dec 11 2026: it
+  // sat only in the Queued bar until then, minutes in a long step).
+  const rows = useMemo(
+    () =>
+      agentRunning && waiting.length
+        ? [
+            ...liveRows,
+            ...waiting.map((w): ChatRow => ({ kind: "bubble", id: `waiting-${w.id}`, role: "user", text: w.text, waiting: true })),
+          ]
+        : liveRows,
+    [liveRows, waiting, agentRunning],
+  );
 
   const hasInlineTurnContent =
     turnMessages.length > 0 || !!streamBuffer.trim() || !!streamThinking.trim();

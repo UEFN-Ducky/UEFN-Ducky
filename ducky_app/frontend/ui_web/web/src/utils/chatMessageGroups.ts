@@ -33,6 +33,8 @@ export type ChatRow =
       run_id?: string;
       live_run?: boolean;
       author?: ChatMessage["author"];
+      /** Sent into the running turn and not taken in yet: shown at once, faded, never editable. */
+      waiting?: boolean;
     }
   | { kind: "tool"; id: string; intent: ChatMessage; result: ChatMessage | null }
   /** Consecutive tools + thinking-only bubbles, collapsed like Cursor's activity accordion. */

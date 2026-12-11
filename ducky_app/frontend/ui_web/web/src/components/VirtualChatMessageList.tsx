@@ -259,7 +259,7 @@ const ChatRowView = memo(function ChatRowView({
     const restartFrom = env.onRestartFrom;
     return (
       <ChatCollapseScopeProvider scope={scope}>
-        <div className="virtual-chat-message-list-query" data-chat-row-id={row.id}>
+        <div className={`virtual-chat-message-list-query${row.waiting ? " is-waiting" : ""}`} data-chat-row-id={row.id}>
           <EditableUserMessage
             text={row.text}
             attachments={row.attachments}
@@ -277,6 +277,11 @@ const ChatRowView = memo(function ChatRowView({
                 : undefined
             }
           />
+          {row.waiting ? (
+            <div className="chat-waiting-note" role="status">
+              Goes in at the agent's next step
+            </div>
+          ) : null}
         </div>
       </ChatCollapseScopeProvider>
     );

@@ -467,6 +467,21 @@ describe("chat scroll intent during layout changes", () => {
 });
 
 
+it("a message waiting for the agent's next step shows faded and says so", () => {
+  const rows: ChatRow[] = [
+    { kind: "bubble", id: "1", role: "user", text: "build it" },
+    { kind: "bubble", id: "2", role: "assistant", text: "on it" },
+    { kind: "bubble", id: "waiting-q1", role: "user", text: "use blue too", waiting: true },
+  ];
+  const view = render(<VirtualChatMessageList {...listProps(rows)} editableRowId="1" />);
+  const waiting = view.container.querySelector('[data-chat-row-id="waiting-q1"]');
+  expect(waiting?.classList.contains("is-waiting")).toBe(true);
+  expect(waiting?.textContent).toContain("use blue too");
+  expect(waiting?.textContent).toContain("Goes in at the agent's next step");
+  expect(view.container.querySelector('[data-chat-row-id="1"]')?.classList.contains("is-waiting")).toBe(false);
+  view.unmount();
+});
+
 it("mounts at most 60 replies of a 500-message turn and adds 60 when the sentinel scrolls into view", () => {
   const observers: Array<{ cb: IntersectionObserverCallback; el?: Element }> = [];
   vi.stubGlobal("IntersectionObserver", class {

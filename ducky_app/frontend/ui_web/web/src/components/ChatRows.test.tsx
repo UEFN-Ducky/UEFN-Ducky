@@ -76,6 +76,19 @@ it("ids 3000, 3001, 4000 render as three rows in order", () => {
   expect(editableRowId).toBe("4000");
 });
 
+it("a message sent into the running turn shows last at once and is never the editable one", () => {
+  const waiting = [{ id: "q1", text: "use blue too" }];
+  const model = (agentRunning: boolean) =>
+    renderHook(() =>
+      useChatRowModel({ messages: gapped, agentRunning, activeRunId: null, streamBuffer: "", streamThinking: "", waiting }),
+    ).result.current;
+  const running = model(true);
+  expect(running.rows.at(-1)).toMatchObject({ kind: "bubble", id: "waiting-q1", role: "user", text: "use blue too", waiting: true });
+  expect(running.editableRowId).toBe("4000");
+  // The turn ended before taking it: the idle drain sends it as a normal message instead.
+  expect(model(false).rows.some((r) => r.id === "waiting-q1")).toBe(false);
+});
+
 it("loading the same gapped rows again keeps one row per id", () => {
   const once = chatRunReducer({ ...initialRunState }, { type: "loaded", rows: gapped });
   const twice = chatRunReducer(once, { type: "loaded", rows: gapped });

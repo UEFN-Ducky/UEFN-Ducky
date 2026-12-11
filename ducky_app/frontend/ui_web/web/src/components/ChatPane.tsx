@@ -388,6 +388,12 @@ function ChatPaneView({
     setLiveVoice(live);
     setLiveVoiceHandlers(handlers);
   }, []);
+  // Texts sent into the running turn that it hasn't taken in yet (ChatComposer steers every
+  // text-only prompt queued mid-turn): the chat shows them at once, not only the Queued bar.
+  const waitingPrompts = useMemo(
+    () => (agentRunning ? promptQueue.filter((p) => p.text && !p.attachments.length).map((p) => ({ id: p.id, text: p.text })) : []),
+    [agentRunning, promptQueue],
+  );
   const { rows, editableRowId, hasInlineTurnContent, activityLines } = useChatRowModel({
     messages,
     agentRunning,
@@ -396,7 +402,18 @@ function ChatPaneView({
     streamThinking,
     streamThinkingStartedAt,
     streamThinkingDurationMs,
+    waiting: waitingPrompts,
   });
+  // A message just sent into the turn comes into view, as a send does.
+  const waitingCount = waitingPrompts.length;
+  const waitingSeenRef = useRef(waitingCount);
+  useEffect(() => {
+    if (waitingCount > waitingSeenRef.current) {
+      listRef.current?.scrollToLatest();
+      onAtBottomChange(true);
+    }
+    waitingSeenRef.current = waitingCount;
+  }, [waitingCount, onAtBottomChange]);
   // Keep the footer clock after the turn ends so we can see how long it took.
   const showIdleTurnTimer = !agentRunning && turnTimer.hasTimer && !turnTimer.running;
   const showFooterActivity = agentRunning || showIdleTurnTimer;

@@ -4280,6 +4280,18 @@
   background: var(--bg);
 }
 
+/* Sent into the running turn and not taken in yet: shown at once, faded, until the
+   agent's next step turns it into a normal message. */
+.virtual-chat-message-list-query.is-waiting {
+  opacity: 0.6;
+}
+
+.chat-waiting-note {
+  padding: 2px 4px 0;
+  font-size: 0.8em;
+  color: var(--accent, #4f8cff);
+}
+
 /* Inline edit + resend editor */
 .msg-edit-box {
   position: relative;
