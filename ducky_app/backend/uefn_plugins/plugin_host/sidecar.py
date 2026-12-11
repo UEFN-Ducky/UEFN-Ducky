@@ -8,7 +8,7 @@ sends on its own: ``{"t": "event", "event": {...}}`` (a plugin's UI push).
 Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
 
 - ``hello``: ``{"protocol": 1, "pid": ..., "only": [...], "skip": [...]}``
-- ``status``: ``{"ui_ready": bool, "ready": bool, "tools_idle_s": float, "busy": bool, "keep_alive": [...]}``
+- ``status``: ``{"ui_ready": bool, "ready": bool, "tools_idle_s": float, "busy": bool, "working": bool, "keep_alive": [...]}``
 - ``list_tools``: every Store plugin tool, ``{"name", "plugin", "description", "inputSchema"}``
 - ``call_tool``: ``{"name", "arguments"}`` -> the tool's own answer
 - ``panel_rpc``: ``{"plugin_id", "method", "params"}`` -> ``call_panel_rpc``'s answer
@@ -122,11 +122,14 @@ def _status(_req: dict[str, Any]) -> dict[str, Any]:
 
     has_runs = getattr(sys.modules.get("backend.automations.runner"), "has_active_runs", None)
     held = holders()
+    # A call or a workflow run going on now; `busy` adds the plugins' background work.
+    working = bool(serving and server._inflight) or bool(has_runs is not None and has_runs())
     return {
         "ui_ready": plugins_ui_ready(),
         "ready": plugins_ready(),
         "tools_idle_s": time.monotonic() - server._last_traffic if serving else 1e9,
-        "busy": bool(held) or bool(serving and server._inflight) or bool(has_runs is not None and has_runs()),
+        "busy": bool(held) or working,
+        "working": working,
         "keep_alive": held,
     }
 

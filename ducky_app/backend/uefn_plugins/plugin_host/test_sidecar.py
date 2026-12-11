@@ -247,9 +247,10 @@ def test_status_says_how_long_the_tool_server_is_idle_and_whether_a_call_runs(mo
     monkeypatch.setattr(shared_mcp, "_last_traffic", time.monotonic() - 700)
     monkeypatch.setattr(shared_mcp, "_inflight", {})
     status = sidecar._status({})
-    assert 690 < status["tools_idle_s"] < 800 and status["busy"] is False
+    assert 690 < status["tools_idle_s"] < 800 and status["busy"] is False and status["working"] is False
     monkeypatch.setattr(shared_mcp, "_inflight", {(1, "7"): object()})
-    assert sidecar._status({})["busy"] is True
+    status = sidecar._status({})
+    assert status["busy"] is True and status["working"] is True
 
 
 def test_a_plugins_keep_alive_makes_the_host_busy_until_it_releases(monkeypatch) -> None:
@@ -261,12 +262,32 @@ def test_a_plugins_keep_alive_makes_the_host_busy_until_it_releases(monkeypatch)
     bot.keep_alive("gateway connected")
     try:
         status = sidecar._status({})
-        assert status["busy"] is True
-        assert {"plugin": "fakebot", "reason": "gateway connected"} in status["keep_alive"]
+        assert status["busy"] is True and status["working"] is False
+        [row] = [row for row in status["keep_alive"] if row["plugin"] == "fakebot"]
+        assert row["reason"] == "gateway connected"
+        assert row["restartable"] is False, "a plugin that asked to be kept is never restarted"
     finally:
         bot.release()
     status = sidecar._status({})
     assert status["busy"] is False and not any(row["plugin"] == "fakebot" for row in status["keep_alive"])
+
+
+def test_a_holding_plugins_idle_time_starts_over_with_each_call_to_it(monkeypatch) -> None:
+    from backend.bridge import shared_mcp
+    from backend.uefn_plugins.plugin_host import keep_alive, tool_registry
+
+    monkeypatch.setattr(shared_mcp, "_shared_serving", False)
+    monkeypatch.setitem(keep_alive._USED, "fakewatch", time.monotonic() - 2400)
+    keep_alive.hold("fakewatch", "background: true in plugin.json", restartable=True)
+    try:
+        [row] = [row for row in sidecar._status({})["keep_alive"] if row["plugin"] == "fakewatch"]
+        assert row["restartable"] is True and row["idle_s"] >= 2400
+        with tool_registry.plugin_tool_slot("fakewatch"):
+            pass
+        [row] = [row for row in sidecar._status({})["keep_alive"] if row["plugin"] == "fakewatch"]
+        assert row["idle_s"] < 60, "a tool call is use"
+    finally:
+        keep_alive.release("fakewatch")
 
 
 def test_a_chats_next_turn_loads_the_chat_once_its_stopped_turn_has_ended(monkeypatch) -> None:

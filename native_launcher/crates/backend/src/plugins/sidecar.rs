@@ -13,6 +13,8 @@
 //! - A host nothing called for [`IDLE_STOP`] is stopped ([`Sidecar::stop_if_idle`]); the next
 //!   call starts it again, and tool lists come from the last list meanwhile. One over
 //!   [`FAT_MB`] is stopped after only [`FAT_QUIET`]: between agent turns, never during one.
+//!   A fat one that only its plugins' own background work holds is restarted instead, once
+//!   none of those plugins was called for [`HELD_QUIET`].
 
 use std::collections::HashMap;
 use std::io;
@@ -42,6 +44,11 @@ const IDLE_CHECK: Duration = Duration::from_secs(60);
 /// Dec 10 2026 it held 742 MB with four agents running, so it was never idle ten minutes.
 pub const FAT_MB: f64 = 400.0;
 pub const FAT_QUIET: Duration = Duration::from_secs(60);
+/// A host over [`FAT_MB`] held only by its plugins' own background work (threads, tasks,
+/// `"background": true`; never an `api.keep_alive`), none of them called for this long, is
+/// restarted: the work starts again in the new host, without what the old one piled up.
+/// Dec 11 2026: WoW Pilot's and ROBLOX MCP's watchers held a 572 MB host for 15 hours.
+pub const HELD_QUIET: Duration = Duration::from_secs(1800);
 
 pub type Reader = Pin<Box<dyn AsyncRead + Send>>;
 pub type Writer = Pin<Box<dyn AsyncWrite + Send>>;
@@ -271,28 +278,37 @@ impl Sidecar {
 
     /// Stop a running host idle at `now` ([`IDLE_STOP`], or [`FAT_QUIET`] when it holds over
     /// [`FAT_MB`]), once it says its tool server (agents' Python tools, which don't pass through
-    /// here) is idle as long and runs nothing. True when stopped.
+    /// here) is idle as long and runs nothing; restart a fat one that only idle plugins'
+    /// background work holds ([`HELD_QUIET`]). True when stopped or restarted.
     pub async fn stop_if_idle(&self, now: Instant) -> bool {
         if !self.running() || !self.idle_at(now, FAT_QUIET) {
             return false;
         }
-        let mb = if self.idle_at(now, IDLE_STOP) { 0.0 } else { self.private_mb().await };
+        let mb = self.private_mb().await;
         self.stop_if_quiet(now, mb).await
     }
 
     async fn stop_if_quiet(&self, now: Instant, private_mb: f64) -> bool {
-        let quiet = if private_mb > FAT_MB { FAT_QUIET } else { IDLE_STOP };
+        let fat = private_mb > FAT_MB;
+        let quiet = if fat { FAT_QUIET } else { IDLE_STOP };
         if !self.running() || !self.idle_at(now, quiet) {
             return false;
         }
         let Ok(status) = self.request("status", json!({}), Duration::from_secs(5)).await else { return false };
         let tools_idle = status["tools_idle_s"].as_f64().is_some_and(|s| s >= quiet.as_secs_f64());
-        if !tools_idle || status["busy"] != Value::Bool(false) || !self.idle_at(now, quiet) {
-            return false; // an older host without these fields is never stopped
+        if !tools_idle || !self.idle_at(now, quiet) {
+            return false;
         }
-        self.parked.store(true, Ordering::SeqCst);
-        self.stop();
-        true
+        if status["busy"] == Value::Bool(false) {
+            self.parked.store(true, Ordering::SeqCst);
+            self.stop();
+            return true;
+        }
+        if fat && held_by_idle_plugins_only(&status) {
+            self.stop(); // their watchers start again in the new host
+            return self.start().is_ok();
+        }
+        false // an older host without these fields is never stopped
     }
 
     /// Check this host for [`IDLE_STOP`] every [`IDLE_CHECK`] while it exists (once per host).
@@ -310,6 +326,18 @@ impl Sidecar {
             }
         });
     }
+}
+
+/// The host is busy only with its plugins' own background work, which starts again by itself
+/// in a new host, and nobody called any of those plugins for [`HELD_QUIET`].
+fn held_by_idle_plugins_only(status: &Value) -> bool {
+    let Some(rows) = status["keep_alive"].as_array().filter(|rows| !rows.is_empty()) else { return false };
+    status["working"] == Value::Bool(false)
+        && rows.iter().all(|row| {
+            row["restartable"] == Value::Bool(true)
+                && row["plugin"].as_str().is_some_and(|plugin| !plugin.is_empty())
+                && row["idle_s"].as_f64().is_some_and(|idle| idle >= HELD_QUIET.as_secs_f64())
+        })
 }
 
 /// How a real host starts: `program <lead> --plugin-host <args>`, in `dir` when given.
@@ -465,7 +493,9 @@ pub(crate) mod tests {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(host_read).lines();
                 let mut stop = stop;
-                let mut busy = false; // a plugin's keep_alive, set by the op `keep`
+                // keep_alive rows: `keep` (a bot connected) or `watch` (a plugin's own watcher)
+                let mut holders = Vec::<Value>::new();
+                let mut working = false;
                 let mut held: Option<Value> = None; // a coding agent's turn waiting for its cancel
                 host_write.write_all(b"{\"t\":\"event\",\"event\":{\"type\":\"hello\"}}\n").await.ok();
                 loop {
@@ -493,10 +523,18 @@ pub(crate) mod tests {
                                 }
                                 Some("list_tools") => json!({"id": row["id"], "ok": true, "result": [{"name": format!("tool_{run}"), "plugin": "p"}]}),
                                 Some("boom") => json!({"id": row["id"], "ok": false, "error": "it broke"}),
-                                Some("status") => json!({"id": row["id"], "ok": true, "result": {"ready": true, "tools_idle_s": 1e9, "busy": busy}}),
+                                Some("status") => {
+                                    let busy = working || !holders.is_empty();
+                                    json!({"id": row["id"], "ok": true, "result": {"ready": true, "tools_idle_s": 1e9, "busy": busy, "working": working, "keep_alive": holders}})
+                                }
                                 Some("memory_report") => json!({"id": row["id"], "ok": true, "result": {"process": {"private_mb": 742}, "gc": {"top": [["dict", 1840211]]}, "containers": [], "asked": row}}),
                                 Some("keep") => {
-                                    busy = true;
+                                    holders.push(json!({"plugin": "bot", "reason": "gateway connected", "restartable": false, "idle_s": 1e9}));
+                                    json!({"id": row["id"], "ok": true, "result": {}})
+                                }
+                                Some("watch") => {
+                                    holders.push(json!({"plugin": "watcher", "reason": "thread watcher", "restartable": true, "idle_s": row["idle_s"]}));
+                                    working = row["working"] == true;
                                     json!({"id": row["id"], "ok": true, "result": {}})
                                 }
                                 // "hi", a tool call when the model is "tools", then done
@@ -655,6 +693,33 @@ pub(crate) mod tests {
         host.call("keep", json!({}), Duration::from_secs(5)).await.unwrap(); // a bot connected
         assert!(!host.stop_if_idle(Instant::now() + IDLE_STOP * 2).await);
         assert!(host.running());
+    }
+
+    #[tokio::test]
+    async fn sidecar_restarts_a_fat_quiet_host_only_idle_plugin_watchers_hold() {
+        let (host, _, _) = sidecar();
+        host.call("watch", json!({"idle_s": HELD_QUIET.as_secs_f64()}), Duration::from_secs(5)).await.unwrap();
+        let now = Instant::now();
+        assert!(!host.stop_if_quiet(now + IDLE_STOP * 2, 300.0).await, "not fat: its watcher keeps it");
+        assert!(host.stop_if_quiet(now + FAT_QUIET, 742.0).await);
+        assert!(host.running(), "restarted, not parked");
+        assert_eq!(host.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(host.call("echo", json!({}), Duration::from_secs(5)).await.unwrap()["run"], 2);
+    }
+
+    #[tokio::test]
+    async fn sidecar_keeps_a_fat_host_whose_plugins_were_used_or_asked_to_stay() {
+        for (op, fields) in [
+            ("watch", json!({"idle_s": 60.0})),                                         // its plugin was just called
+            ("watch", json!({"idle_s": HELD_QUIET.as_secs_f64(), "working": true})), // a workflow run goes on
+            ("keep", json!({})),                                                       // api.keep_alive: a bot connected
+        ] {
+            let (host, _, _) = sidecar();
+            host.call(op, fields.clone(), Duration::from_secs(5)).await.unwrap();
+            assert!(!host.stop_if_quiet(Instant::now() + IDLE_STOP * 2, 742.0).await, "{op} {fields}");
+            assert!(host.running());
+            assert_eq!(host.starts.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test]

@@ -51,7 +51,10 @@ def call_panel_rpc(plugin_id: str, method: str, params: dict[str, Any] | None = 
         raise ValueError(str(e)) from e
     if not is_plugin_enabled(pid):
         raise ValueError(f"Plugin '{pid}' is disabled — enable it in Settings → Store")
+    from backend.uefn_plugins.plugin_host import keep_alive
     from backend.uefn_plugins.plugin_host.tool_registry import lazy_pending, load_lazy_backend
+
+    keep_alive.touch(pid)  # in use: a host its background work holds isn't restarted under it
 
     if lazy_pending(pid):  # deferred at boot: its first panel call loads it
         load_lazy_backend(pid)
@@ -102,7 +105,10 @@ def call_panel_rpc(plugin_id: str, method: str, params: dict[str, Any] | None = 
                 fn = (_PANEL_RPC.get(pid) or {}).get(name)
             if fn is None:
                 raise ValueError(f"{pid} restarted after its files changed and no longer has {name}.")
-        return fn(**kwargs)
+        try:
+            return fn(**kwargs)
+        finally:
+            keep_alive.touch(pid)
 
 
 # Names from the rest of the host, bound after every definition above so the host

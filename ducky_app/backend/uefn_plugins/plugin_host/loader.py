@@ -205,7 +205,8 @@ def _load_one(pid: str, root: Path, manifest: dict[str, Any], *, register: bool 
 
     keep_alive.note_plugin(pid, backend_module_name(pid), root)  # its threads and tasks hold the host
     if manifest.get("background") is True:  # its work runs unasked: never park its host
-        keep_alive.hold(pid, "background: true in plugin.json")
+        # register() starts that work again in a new host, so a fat one may still be restarted.
+        keep_alive.hold(pid, "background: true in plugin.json", restartable=True)
 
     for tab in contributes.get("settings.tabs") or contributes.get("settings_tabs") or []:
         if isinstance(tab, dict) and tab.get("id"):

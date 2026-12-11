@@ -492,22 +492,30 @@ def _tool_slots(pid: str) -> tuple[threading.BoundedSemaphore, int]:
 @contextlib.contextmanager
 def plugin_tool_slot(pid: str) -> Iterator[None]:
     """Hold one of ``pid``'s tool slots for a call. A call from inside the same plugin's call
-    (same thread) reuses its slot, so a limit of 1 cannot deadlock the plugin on itself."""
-    held: set[str] = getattr(_HELD_SLOTS, "pids", None) or set()
-    if pid in held:
-        yield
-        return
-    slots, limit = _tool_slots(pid)
-    if not slots.acquire(timeout=TOOL_SLOT_WAIT_S):
-        raise ValueError(
-            f"Plugin '{pid}' is busy ({limit} of its calls are running); try again in a moment."
-        )
-    _HELD_SLOTS.pids = held | {pid}
+    (same thread) reuses its slot, so a limit of 1 cannot deadlock the plugin on itself.
+    The call's start and end count as the plugin's use (``keep_alive.touch``): a host its
+    background work holds is never restarted while someone uses it."""
+    from backend.uefn_plugins.plugin_host import keep_alive
+
+    keep_alive.touch(pid)
     try:
-        yield
+        held: set[str] = getattr(_HELD_SLOTS, "pids", None) or set()
+        if pid in held:
+            yield
+            return
+        slots, limit = _tool_slots(pid)
+        if not slots.acquire(timeout=TOOL_SLOT_WAIT_S):
+            raise ValueError(
+                f"Plugin '{pid}' is busy ({limit} of its calls are running); try again in a moment."
+            )
+        _HELD_SLOTS.pids = held | {pid}
+        try:
+            yield
+        finally:
+            _HELD_SLOTS.pids = held
+            slots.release()
     finally:
-        _HELD_SLOTS.pids = held
-        slots.release()
+        keep_alive.touch(pid)
 
 
 # ── Lazy plugin backends in helper processes ────────────────────────────────────────────
