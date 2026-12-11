@@ -1,6 +1,6 @@
 import { Icons } from "../../icons/Icons";
 import type { ChangesetRunDto } from "../../types/panel";
-import type { ChangeRow } from "../../utils/changesetGrouping";
+import { rowInSandbox, runLocked, type ChangeRow } from "../../utils/changesetGrouping";
 import { FileTypeIcon } from "../../verse-editor/components/FileTypeIcon";
 import { basename } from "../../verse-editor/utils/isVerseFile";
 
@@ -71,17 +71,24 @@ export function ChangeRowView({
   const openable = blocked ? Boolean(onDetails) : false;
   const collapsed = row.steps.length > 1;
   const live = agentLive || run.status === "running";
+  // A sandbox copy's write: nothing in the project to undo or open.
+  const sandbox = rowInSandbox(row);
+  // Another project's run: its paths are that project's, and revert reaches only the open one.
+  const elsewhere = run.open_project === false;
   const undoable =
     !blocked &&
     !row.reverted &&
+    !sandbox &&
     !(row.kind === "editor" && row.revertable === "none");
-  const canRevert = undoable && !busy && !run.archived && !live;
-  const showRevert = !blocked && !row.reverted;
+  const canRevert = undoable && !busy && !runLocked(run) && !live;
+  const showRevert = !blocked && !row.reverted && !sandbox;
   const canDiff = !blocked && row.hasDiff && !row.reverted;
   const revertTitle = !undoable
     ? row.reason || "Ducky has no recorded inverse for this one — undo it in UEFN"
     : run.archived
       ? "Archived — revert is locked. Unarchive first."
+      : elsewhere
+      ? `In ${run.project_name || "another project"}: open that project to revert this change.`
       : busy
       ? "Wait — a revert is already in progress"
       : live
@@ -135,14 +142,20 @@ export function ChangeRowView({
             <span className="changes-row-icon">
               <FileTypeIcon path={row.path} size={13} />
             </span>
-            <button
-              type="button"
-              className="changes-row-name changes-row-name--file"
-              title={row.fromPath ? `${row.fromPath} → ${row.path}` : row.path}
-              onClick={() => onOpenFile?.(row.path, basename(row.path))}
-            >
-              {basename(row.path)}
-            </button>
+            {sandbox || elsewhere ? (
+              <span className="changes-row-name changes-row-name--file" title={row.path}>
+                {basename(row.path)}
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="changes-row-name changes-row-name--file"
+                title={row.fromPath ? `${row.fromPath} → ${row.path}` : row.path}
+                onClick={() => onOpenFile?.(row.path, basename(row.path))}
+              >
+                {basename(row.path)}
+              </button>
+            )}
           </>
         ) : (
           <>
@@ -190,6 +203,14 @@ export function ChangeRowView({
         {row.kind === "file" && row.outOfLane ? (
           <span className="changeset-badge changeset-badge--lane">Out of lane</span>
         ) : null}
+        {sandbox ? (
+          <span
+            className="changeset-badge changeset-badge--sandbox"
+            title="Written in a sandbox copy of this project (an agent's own checkout), not in the project itself: nothing here to revert."
+          >
+            Sandbox copy
+          </span>
+        ) : null}
         {row.kind === "editor" && !blocked ? (
           <span
             className={`changeset-badge changeset-badge--${row.revertable}`}
@@ -228,7 +249,7 @@ export function ChangeRowView({
               <Icons.Undo />
             </button>
           ) : null}
-          {onSmartRevert && !blocked && !row.reverted ? (
+          {onSmartRevert && !blocked && !row.reverted && !sandbox ? (
             <button
               type="button"
               className="changeset-btn changeset-btn--icon"

@@ -21,7 +21,9 @@ import {
   revertFailureMessage,
   revertHost,
   runAgentLive,
+  rowInSandbox,
   runDisplayStatus,
+  runLocked,
   runRedoTargetId,
   runTimeline,
   rowSortKind,
@@ -478,5 +480,25 @@ describe("program slots", () => {
     expect(sortRuns([zed, amy], "name", "asc").map((r) => r.ducky_name)).toEqual(["Amy", "Zed"]);
     expect(sortRuns([zed, amy], "kind", "asc").map((r) => r.ducky_name)).toEqual(["Amy", "Zed"]);
     expect(sortRuns([zed, amy], "model", "asc").map((r) => r.ducky_name)).toEqual(["Zed", "Amy"]);
+  });
+});
+
+describe("sandbox copies and other projects", () => {
+  it("a sandbox copy's writes are a row of their own that nothing can revert", () => {
+    const r = withEntries([{ path: "a.txt" }, { path: "a.txt", sandbox: true }]);
+    expect(groupChangesetEntries(r).map((row) => [row.path, row.sandbox])).toEqual([["a.txt", true], ["a.txt", false]]);
+    const rows = runTimeline(r).filter((row) => row.kind === "file");
+    expect(new Set(rows.map((row) => row.key)).size).toBe(2);
+    expect(rows.map(rowInSandbox)).toEqual([false, true]);
+    expect(changesetRunSummary(r).undoable).toBe(1);
+    const copyOnly = withEntries([{ path: "a.txt", sandbox: true, reverted: false }]);
+    expect([changesetRunSummary(copyOnly).undoable, changesetRunSummary(copyOnly).reverted]).toEqual([0, false]);
+  });
+
+  it("another project's run and an archived one are locked", () => {
+    expect(runLocked(withEntries([], { open_project: true }))).toBe(false);
+    expect(runLocked(withEntries([], { open_project: false }))).toBe(true);
+    expect(runLocked(withEntries([], { archived: true }))).toBe(true);
+    expect(runLocked(withEntries([]))).toBe(false);
   });
 });

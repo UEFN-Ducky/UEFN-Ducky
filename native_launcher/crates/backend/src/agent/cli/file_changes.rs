@@ -24,7 +24,7 @@ use serde_json::{json, Map, Value};
 use super::stall::Push;
 use crate::files::diff::line_delta;
 use crate::files::journal::Ledger;
-use crate::files::paths::{content_hash, normcase, real_path};
+use crate::files::paths::{content_hash, is_sandbox_path, normcase, real_path};
 use crate::files::writer::{Ctx, Decision, Journal, WriteRecord};
 use crate::store::pyjson::{float, pystr, truthy};
 
@@ -280,6 +280,18 @@ fn read(path: &Path) -> Option<Snapshot> {
         Err(_) => return None,
     };
     decode(data)
+}
+
+/// `_sandbox_origin`: the repo a sandbox worktree is a copy of; None for any other sandbox
+/// folder (scratch: a plain folder or a clone).
+#[allow(clippy::disallowed_methods)] // blocking by design: see the module doc
+fn sandbox_origin(root: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(root.join(".git")).ok()?;
+    let gitdir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    let gitdir = real_path(&if gitdir.is_absolute() { gitdir } else { root.join(gitdir) }); // <repo>/.git/worktrees/<name>
+    let worktrees = gitdir.parent().filter(|p| p.file_name().is_some_and(|n| n == "worktrees"))?;
+    let dot_git = worktrees.parent().filter(|p| p.file_name().is_some_and(|n| n == ".git"))?;
+    dot_git.parent().filter(|origin| !is_sandbox_path(origin, "")).map(Path::to_path_buf)
 }
 
 /// `git --no-optional-locks -C <root> <args>`: stdout, Err when it fails or takes over 15 s.
@@ -795,7 +807,10 @@ impl TurnFileChanges {
         false
     }
 
-    fn write_record(&self, root: &Path, path: &Path, before: &Snapshot, after: &Snapshot, tool: &str, writer: Map<String, Value>, ctx: Option<Ctx>) -> Result<(), String> {
+    /// One journal row in `project`'s ledger for `path` (named relative to `root`, the repo or
+    /// folder it was found in: the same name in a sandbox worktree and the repo it copies).
+    #[allow(clippy::too_many_arguments)]
+    fn write_record(&self, project: &Path, root: &Path, path: &Path, before: &Snapshot, after: &Snapshot, tool: &str, writer: Map<String, Value>, ctx: Option<Ctx>) -> Result<(), String> {
         let (added, removed) = line_delta(&before.text, &after.text);
         self.journal
             .record(&WriteRecord {
@@ -814,7 +829,7 @@ impl TurnFileChanges {
                 lines_added: added,
                 lines_removed: removed,
                 decision: Decision::allow(),
-                project_root: root.to_path_buf(),
+                project_root: project.to_path_buf(),
                 abs_path: path.to_path_buf(),
                 trash_token: String::new(),
                 outcome: "ok".into(),
@@ -825,23 +840,34 @@ impl TurnFileChanges {
 
     /// `_record_unknown`: the last-writer stamp moves to nobody.
     fn record_unknown(&self, root: &Path, path: &Path, before: &Snapshot, after: &Snapshot, tool: &str) -> Result<(), String> {
+        if is_sandbox_path(root, "") {
+            return Ok(()); // a sandbox copy's write never moves a stamp
+        }
         let writer = json!({"source": SOURCE_UNKNOWN, "run_id": "", "conv_id": "", "ducky_name": "", "tool": tool});
-        self.write_record(root, path, before, after, tool, writer.as_object().cloned().unwrap_or_default(), None)
+        self.write_record(root, root, path, before, after, tool, writer.as_object().cloned().unwrap_or_default(), None)
     }
 
     fn record(&mut self, root: &Path, path: &Path, before: &Snapshot, after: &Snapshot, tool: &str) -> Result<Value, String> {
-        let stamp = self.stamp(path, root);
-        // MCP writes already went through the writer: never journaled twice.
-        if stamp.get("run_id").map(pystr) != Some(self.ctx.run_id.clone()) || stamp.get("hash").map(pystr) != Some(after.digest.clone()) {
+        // A sandbox worktree's edit goes in the ledger of the repo it is a copy of (the journal
+        // marks it by its sandbox path); any other sandbox folder is scratch, never journaled.
+        let sandbox = is_sandbox_path(root, "");
+        let project = if sandbox { sandbox_origin(root) } else { Some(root.to_path_buf()) };
+        // MCP writes already went through the writer: never journaled twice. (A writer never
+        // journals a sandbox write, so a sandbox copy has no stamp to compare.)
+        let stamp = if sandbox { Map::new() } else { self.stamp(path, root) };
+        let fresh = stamp.get("run_id").map(pystr) != Some(self.ctx.run_id.clone()) || stamp.get("hash").map(pystr) != Some(after.digest.clone());
+        if let Some(project) = project.as_deref().filter(|_| fresh) {
             let mut writer = self.writer.clone();
             writer.insert("tool".into(), json!(tool));
             // ponytail: a run id belongs to one project in the ledger, so a turn's second
             // project is refused there; its edit still shows. Per-project run ids if that matters.
-            if let Err(err) = self.write_record(root, path, before, after, tool, writer, Some(self.ctx.clone())) {
-                eprintln!("[file_changes] could not journal {} in {}: {err}", rel(path, root), root.display());
+            if let Err(err) = self.write_record(project, root, path, before, after, tool, writer, Some(self.ctx.clone())) {
+                eprintln!("[file_changes] could not journal {} in {}: {err}", rel(path, root), project.display());
             }
         }
-        self.roots.insert(root.to_string_lossy().into_owned());
+        if let Some(project) = project {
+            self.roots.insert(project.to_string_lossy().into_owned());
+        }
         let (added, removed) = line_delta(&before.text, &after.text);
         // A full editor key works even when this repo is not the open project.
         Ok(json!({"path": format!("abs:{}", posix(path)), "before": before.text, "after": after.text,

@@ -14,6 +14,7 @@ import {
   revertFailureMessage,
   revertHost,
   runDisplayStatus,
+  runLocked,
   runRedoTargetId,
   sortRunsNewestFirst,
   type ChangeRow,
@@ -330,9 +331,11 @@ export function ChangesetPanel({
         const refused: ChangeRow[] = blockedRows(run);
         const summary = changesetRunSummary(run);
         const busy = busyRun === run.run_id;
-        const canRevert = !summary.reverted && !busy && !run.archived;
+        // Another project's run (the list is every project's) reverts only from that project.
+        const elsewhere = run.open_project === false;
+        const canRevert = !summary.reverted && summary.undoable > 0 && !busy && !runLocked(run);
         const isRedo = run.source === "revert";
-        const redoId = isRedo ? "" : runRedoTargetId(run, runs);
+        const redoId = isRedo || elsewhere ? "" : runRedoTargetId(run, runs);
         const meta = [shortModelLabel(run.model || ""), formatSavedAt(Math.floor(run.started))].filter(Boolean).join(" · ");
         return (
           <section key={run.run_id} className="changeset-run">
@@ -392,18 +395,24 @@ export function ChangesetPanel({
             </div>
             <div className="changeset-files">
               {rows.map((row) => (
-                <div key={row.path} className={`changeset-file${row.reverted ? " changeset-file--reverted" : ""}`}>
+                <div key={`${row.sandbox ? "sandbox:" : ""}${row.path}`} className={`changeset-file${row.reverted ? " changeset-file--reverted" : ""}`}>
                   <span className="context-usage-panel-file-icon">
                     <FileTypeIcon path={row.path} size={13} />
                   </span>
-                  <button
-                    type="button"
-                    className="changeset-file-name"
-                    title={row.fromPath ? `${row.fromPath} → ${row.path}` : row.path}
-                    onClick={() => onOpenFile?.(row.path, basename(row.path))}
-                  >
-                    {basename(row.path)}
-                  </button>
+                  {row.sandbox || elsewhere ? (
+                    <span className="changeset-file-name" title={row.path}>
+                      {basename(row.path)}
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="changeset-file-name"
+                      title={row.fromPath ? `${row.fromPath} → ${row.path}` : row.path}
+                      onClick={() => onOpenFile?.(row.path, basename(row.path))}
+                    >
+                      {basename(row.path)}
+                    </button>
+                  )}
                   <span className="changeset-file-op">{row.op}</span>
                   {row.linesAdded > 0 || row.linesRemoved > 0 ? (
                     <span className="changeset-file-stats">
@@ -429,13 +438,18 @@ export function ChangesetPanel({
                       Out of lane
                     </span>
                   ) : null}
+                  {row.sandbox ? (
+                    <span className="changeset-badge changeset-badge--sandbox" title="Written in a sandbox copy of this project, not in it: nothing here to revert">
+                      Sandbox copy
+                    </span>
+                  ) : null}
                   {row.reverted ? <span className="changeset-badge">Reverted</span> : null}
                   {row.hasDiff && !row.reverted ? (
                     <button type="button" className="changeset-btn" onClick={() => void openDiff(run, row)}>
                       Diff
                     </button>
                   ) : null}
-                  {!row.reverted ? (
+                  {row.sandbox ? null : !row.reverted ? (
                     <button
                       type="button"
                       className="changeset-btn"
@@ -444,7 +458,7 @@ export function ChangesetPanel({
                     >
                       {run.source === "revert" ? "Redo" : "Revert"}
                     </button>
-                  ) : redoTargetForPath(row.path, row.revertedByRun, runs) ? (
+                  ) : !elsewhere && redoTargetForPath(row.path, row.revertedByRun, runs) ? (
                     <button
                       type="button"
                       className="changeset-btn"
@@ -493,7 +507,7 @@ export function ChangesetPanel({
                     >
                       {run.source === "revert" ? "Redo" : "Revert"}
                     </button>
-                  ) : row.reverted && redoTargetForPath(row.slot, row.revertedByRun, runs) ? (
+                  ) : row.reverted && !elsewhere && redoTargetForPath(row.slot, row.revertedByRun, runs) ? (
                     <button
                       type="button"
                       className="changeset-btn"

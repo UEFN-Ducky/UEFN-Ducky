@@ -27,8 +27,10 @@ import {
   rowSortKind,
   revertHost,
   revertFailureMessage,
+  rowInSandbox,
   rowRedoTarget,
   runAgentLive,
+  runLocked,
   runDisplayStatus,
   runRedoTargetId,
   runTimeline,
@@ -55,7 +57,7 @@ import { Modal } from "../Modal";
 import { ChangeRowView } from "./ChangeRowView";
 import { JsonDiffView } from "./JsonDiffView";
 
-/** Every run in the project, not just this chat's. The server clamps at 500. */
+/** Every project's runs, not just this chat's. The server clamps at 500. */
 const RUN_LIMIT = 500;
 
 /** Any write, editor change, refusal, stop or revert redraws the ledger. Every journal row
@@ -289,6 +291,7 @@ export function ChangesView({
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
 
   const [duckyFilter, setDuckyFilter] = useState("all");
+  const [projectFilter, setProjectFilter] = useState("all");
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
   const [programFilter, setProgramFilter] = useState("all");
   const [sortKey, setSortKey] = useState<ChangeSortKey>("time");
@@ -358,6 +361,24 @@ export function ChangesView({
     return [...seen.entries()].map(([id, label]) => ({ id, label }));
   }, [allChats, runs]);
 
+  /** The projects these runs are in, the open one first. */
+  const projects = useMemo(() => {
+    const seen = new Map<string, { label: string; open: boolean }>();
+    for (const run of runs) {
+      const id = run.project_id || "";
+      if (id && !seen.has(id)) seen.set(id, { label: run.project_name || id, open: run.open_project !== false });
+    }
+    return [...seen.entries()]
+      .map(([id, p]) => ({ id, ...p }))
+      .sort((a, b) => Number(b.open) - Number(a.open) || a.label.localeCompare(b.label));
+  }, [runs]);
+
+  /** The visible runs' ids when one project is picked: "all" actions stay inside it. */
+  const pickedProjectRunIds = useCallback(
+    () => (projectFilter === "all" ? null : runs.filter((r) => (r.project_id || "") === projectFilter).map((r) => r.run_id)),
+    [projectFilter, runs],
+  );
+
   const toggleSort = useCallback((key: ChangeSortKey) => {
     setSortKey((prev) => {
       if (prev === key) {
@@ -409,6 +430,7 @@ export function ChangesView({
     const ordered = sortRuns(runs, sortKey, sortDir, (r) => runDuckyLabel(r, allChats).toLowerCase());
     for (const run of ordered) {
       if (!runMatchesProfile(run, profileId, profileName, allChats)) continue;
+      if (projectFilter !== "all" && (run.project_id || "") !== projectFilter) continue;
       if (duckyFilter !== "all" && runDuckyKey(run) !== duckyFilter) continue;
       const runHit = matchesRunQuery(run, needle, allChats);
       const rows = sortChangeRows(
@@ -487,7 +509,7 @@ export function ChangesView({
       }
     }
     return { items: out, openRuns: open };
-  }, [allChats, collapsedGroups, runs, duckyFilter, kindFilter, programFilter, profileId, profileName, query, sortKey, sortDir, expanded, toggledRuns, forcedOpen]);
+  }, [allChats, collapsedGroups, runs, duckyFilter, projectFilter, kindFilter, programFilter, profileId, profileName, query, sortKey, sortDir, expanded, toggledRuns, forcedOpen]);
 
   /** The run whose rows are sliding open or shut. A closing run stays open until its
    *  rows have slid away, so the list (virtualized, fixed row heights) can animate. */
@@ -841,13 +863,16 @@ export function ChangesView({
       if (!ok) return;
       setError("");
       try {
-        await api.archive_changesets(convId, groupId, scope.runId || "", archived);
+        const picked = scope.runId ? null : pickedProjectRunIds();
+        for (const runId of picked ?? [scope.runId || ""]) {
+          await api.archive_changesets(convId, groupId, runId, archived);
+        }
         await refresh();
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [confirm, convId, groupId, refresh],
+    [confirm, convId, groupId, pickedProjectRunIds, refresh],
   );
 
   const selectedIds = useMemo(
@@ -943,9 +968,9 @@ export function ChangesView({
     const targets = selectedIds
       .map((id) => runs.find((r) => r.run_id === id))
       .filter((run): run is ChangesetRunDto => {
-        if (!run || run.archived) return false;
+        if (!run || runLocked(run)) return false;
         const summary = changesetRunSummary(run);
-        return !summary.reverted && !isLive(run);
+        return !summary.reverted && summary.undoable > 0 && !isLive(run);
       });
     if (!targets.length) return;
     const ok = await confirm({
@@ -985,13 +1010,16 @@ export function ChangesView({
       if (!ok) return;
       setError("");
       try {
-        await api.clear_changesets(convId, groupId, scope.runId || "", true);
+        const picked = scope.runId ? null : pickedProjectRunIds();
+        for (const runId of picked ?? [scope.runId || ""]) {
+          await api.clear_changesets(convId, groupId, runId, true);
+        }
         await refresh();
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [confirm, convId, groupId, refresh],
+    [confirm, convId, groupId, pickedProjectRunIds, refresh],
   );
 
   const revertRow = useCallback(
@@ -1174,9 +1202,9 @@ export function ChangesView({
       const busy = Boolean(busyRun);
       const isOpen = openRuns.has(run.run_id);
       const live = isLive(run);
-      const canRevert = !summary.reverted && !busy && !run.archived && !live;
+      const canRevert = !summary.reverted && summary.undoable > 0 && !busy && !runLocked(run) && !live;
       const isRedo = run.source === "revert";
-      const redoId = isRedo ? "" : runRedoTargetId(run, runs);
+      const redoId = isRedo || run.open_project === false ? "" : runRedoTargetId(run, runs);
       const out: ContextMenuItem[] = [
         {
           id: "toggle",
@@ -1269,11 +1297,12 @@ export function ChangesView({
       !blocked &&
       !row.reverted &&
       !busy &&
-      !run.archived &&
+      !runLocked(run) &&
+      !rowInSandbox(row) &&
       !isLive(run) &&
       !(row.kind === "editor" && row.revertable === "none");
     const canDiff = !blocked && row.hasDiff && !row.reverted;
-    const canRedo = Boolean(rowRedoTarget(row, runs));
+    const canRedo = run.open_project !== false && Boolean(rowRedoTarget(row, runs));
     const out: ContextMenuItem[] = [];
     if (canDiff) {
       out.push({
@@ -1288,7 +1317,7 @@ export function ChangesView({
         onClick: () => setDetail({ run, row }),
       });
     }
-    if (row.kind === "file" && onOpenFile) {
+    if (row.kind === "file" && onOpenFile && !rowInSandbox(row) && run.open_project !== false) {
       out.push({
         id: "open",
         label: "Open file",
@@ -1395,6 +1424,21 @@ export function ChangesView({
                 triggerClassName={kindFilter !== "all" ? "is-active" : undefined}
                 minWidth={160}
               />
+              {projects.length > 1 ? (
+                <ChoiceDropdown
+                  size="compact"
+                  trigger={<Icons.Folder />}
+                  aria-label="Filter by project"
+                  value={projectFilter}
+                  onChange={setProjectFilter}
+                  options={[
+                    { value: "all", label: "All projects" },
+                    ...projects.map((p) => ({ value: p.id, label: p.open ? `${p.label} (open)` : p.label })),
+                  ]}
+                  triggerClassName={projectFilter !== "all" ? "is-active" : undefined}
+                  minWidth={180}
+                />
+              ) : null}
               {programs.length > 1 ? (
                 <ChoiceDropdown
                   size="compact"
@@ -1560,7 +1604,7 @@ export function ChangesView({
                 ? "This chat has not changed anything yet."
                 : profileId || profileName
                 ? "This ducky type has not changed anything yet."
-                : "Nothing has been changed in this project yet. Every file a ducky writes and every actor, device or asset it touches shows up here."
+                : "Nothing has been changed yet. Every file a ducky writes, in any of your projects or in a sandbox copy of one, and every actor, device or asset it touches shows up here."
               : "No changes match these filters."}
           </p>
         ) : (
@@ -1574,11 +1618,11 @@ export function ChangesView({
                 const open = !collapsedGroups.has(item.key);
                 const label = programLabel(item.program);
                 const canRevertProgram =
-                  !run.archived &&
+                  !runLocked(run) &&
                   !live &&
                   !thisReverting &&
                   runTimeline(run).some(
-                    (row) => programOfRow(row) === item.program && row.outcome === "ok" && !row.reverted,
+                    (row) => programOfRow(row) === item.program && row.outcome === "ok" && !row.reverted && !rowInSandbox(row),
                   );
                 return (
                   <div key={item.key} className={`changes-program-head${open ? "" : " is-collapsed"}`}>
@@ -1643,9 +1687,9 @@ export function ChangesView({
                 const thisReverting = busyRun === run.run_id;
                 const busy = Boolean(busyRun);
                 const live = isLive(run);
-                const canRevert = !summary.reverted && !busy && !run.archived && !live;
+                const canRevert = !summary.reverted && summary.undoable > 0 && !busy && !runLocked(run) && !live;
                 const isRedo = run.source === "revert";
-                const redoId = isRedo ? "" : runRedoTargetId(run, runs);
+                const redoId = isRedo || run.open_project === false ? "" : runRedoTargetId(run, runs);
                 const meta = [shortModelLabel(run.model || ""), formatSavedAt(Math.floor(run.started))]
                   .filter(Boolean)
                   .join(" · ");
@@ -1723,6 +1767,18 @@ export function ChangesView({
                     {chatWasDeleted(run, allChats) ? (
                       <span className="changeset-badge" title="This chat was deleted. The work on the island is still here.">
                         Deleted chat
+                      </span>
+                    ) : null}
+                    {projects.length > 1 && run.project_name ? (
+                      <span
+                        className="changeset-badge changeset-badge--project"
+                        title={
+                          run.open_project === false
+                            ? `In ${run.project_name}, not the open project: open it to revert these changes.`
+                            : `In ${run.project_name}, the open project.`
+                        }
+                      >
+                        {run.project_name}
                       </span>
                     ) : null}
                     <span className="changes-run-meta" title={run.run_id}>
@@ -1803,7 +1859,7 @@ export function ChangesView({
                   agentLive={isLive(item.run)}
                   expanded={expanded.has(item.key)}
                   redo={item.run.source === "revert"}
-                  canRedo={Boolean(rowRedoTarget(item.row, runs))}
+                  canRedo={item.run.open_project !== false && Boolean(rowRedoTarget(item.row, runs))}
                   onToggleExpanded={() => toggleExpanded(item.key)}
                   onOpenFile={onOpenFile}
                   onDiff={(seq) => void openDiff(item.run, item.row!, seq)}
@@ -1879,7 +1935,7 @@ export function ChangesView({
           open
           onClose={() => setDiff(null)}
           footer={<>
-            {diff.row.outcome === "ok" && !diff.row.reverted && !diff.run.archived && !(diff.row.kind === "editor" && diff.row.revertable === "none") ? (
+            {diff.row.outcome === "ok" && !diff.row.reverted && !runLocked(diff.run) && !rowInSandbox(diff.row) && !(diff.row.kind === "editor" && diff.row.revertable === "none") ? (
               <div className="changeset-diff-actions"><p className="json-diff-note">{diff.cursor < 0 ? "Undo all recorded writes to this item in this run." : "Undo only the selected write. You will review a confirmation before anything changes."}</p>
                 {isLive(diff.run) ? (
                   <button

@@ -285,6 +285,11 @@ def catalog(project_id: str) -> dict[str, dict[str, Any]]:
     }
 
 
+def project_ids() -> list[str]:
+    """Every project with runs."""
+    return [str(r[0]) for r in db.connect().execute("SELECT DISTINCT project_id FROM runs").fetchall()]
+
+
 def latest_entry_for_path(project_id: str, paths: list[str], *, since: float) -> dict[str, Any] | None:
     """Newest applied entry touching any of *paths* since *since* (the old parse-every-run)."""
     if not paths:

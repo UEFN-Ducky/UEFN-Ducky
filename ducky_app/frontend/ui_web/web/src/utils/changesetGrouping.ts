@@ -40,10 +40,13 @@ export interface ChangesetFileRow {
   lastTs: number;
   /** Whether a text diff can be shown (write/create entries carry content). */
   hasDiff: boolean;
+  /** Written in a sandbox copy of the project, not in it: listed, never reverted. */
+  sandbox: boolean;
 }
 
 /**
- * One row per path: writes to the same file collapse to the latest state.
+ * One row per path: writes to the same file collapse to the latest state (a sandbox copy's
+ * writes to it are a row of their own).
  *
  * Files only, and only what actually landed. Editor changes live in pseudo-paths
  * (`uefn://…`) that have no basename, no icon and nothing to open, and blocked
@@ -56,10 +59,11 @@ export function groupChangesetEntries(run: ChangesetRunDto): ChangesetFileRow[] 
     .filter((e) => !isEditorEntry(e) && isAppliedEntry(e))
     .sort((a, b) => a.seq - b.seq);
   for (const e of entries) {
-    const row = byPath.get(e.path);
+    const key = e.sandbox ? `sandbox:${e.path}` : e.path;
+    const row = byPath.get(key);
     const isText = e.op === "write" || e.op === "create";
     if (!row) {
-      byPath.set(e.path, {
+      byPath.set(key, {
         path: e.path,
         op: e.op,
         fromPath: e.from_path ?? null,
@@ -74,6 +78,7 @@ export function groupChangesetEntries(run: ChangesetRunDto): ChangesetFileRow[] 
         revertedByRun: e.reverted_by_run || "",
         lastTs: e.ts,
         hasDiff: isText,
+        sandbox: Boolean(e.sandbox),
       });
       continue;
     }
@@ -348,6 +353,7 @@ export function blockedRows(run: ChangesetRunDto): ChangeRow[] {
         outOfLane: e.in_lane === false,
         lastTs: e.ts,
         hasDiff: false,
+        sandbox: Boolean(e.sandbox),
       };
       return row;
     });
@@ -376,7 +382,7 @@ export function runTimeline(run: ChangesetRunDto): ChangeRow[] {
     return {
       ...row,
       kind: "file" as const,
-      key: `file:${row.path}`,
+      key: `file:${row.sandbox ? "sandbox:" : ""}${row.path}`,
       firstTs: steps[0]?.ts ?? row.lastTs,
       outcome: "ok" as const,
       reason: "",
@@ -394,6 +400,8 @@ export interface ChangesetRunSummary {
   editor: number;
   /** Refused or failed attempts. Nothing changed; nothing to revert. */
   blocked: number;
+  /** Changes a revert can undo: applied, and not made in a sandbox copy. */
+  undoable: number;
   /** Editor changes that have to be undone by hand. */
   manual: number;
   entries: number;
@@ -408,18 +416,31 @@ export function changesetRunSummary(run: ChangesetRunDto): ChangesetRunSummary {
   const rows = groupChangesetEntries(run);
   const editorRows = groupEditorEntries(run);
   const entries = (run.entries || []).filter(isAppliedEntry);
+  const undoable = entries.filter((e) => !e.sandbox);
   return {
     files: rows.length,
     editor: editorRows.length,
     blocked: (run.entries || []).filter(isBlockedEntry).length,
+    undoable: undoable.length,
     manual: editorRows.filter((r) => r.revertable !== "auto").length,
     entries: entries.length,
     conflicts: rows.filter((r) => r.conflict).length,
     outOfLane: rows.filter((r) => r.outOfLane).length,
-    reverted: entries.length > 0 && entries.every((e) => e.reverted),
-    partiallyReverted: entries.some((e) => e.reverted) && entries.some((e) => !e.reverted),
+    reverted: undoable.length > 0 && undoable.every((e) => e.reverted),
+    partiallyReverted: undoable.some((e) => e.reverted) && undoable.some((e) => !e.reverted),
     running: run.status === "running",
   };
+}
+
+/** Revert is off: an archived run, or another project's (the Ledger lists every project,
+ *  but a revert reaches only the open project's files). */
+export function runLocked(run: ChangesetRunDto): boolean {
+  return Boolean(run.archived) || run.open_project === false;
+}
+
+/** A sandbox copy's file row: nothing in the project to undo. */
+export function rowInSandbox(row: { kind: string; sandbox?: boolean }): boolean {
+  return row.kind === "file" && Boolean(row.sandbox);
 }
 
 /** True while this run's agent is still writing — revert is locked until Stop. */

@@ -12,6 +12,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any
 
+from backend.sandbox.paths import is_sandbox_path
 from backend.workspace.identity import RunContext
 from backend.workspace.journal import SOURCE_UNKNOWN, FileChangeJournal
 from backend.workspace.paths import content_hash, line_delta
@@ -402,6 +403,22 @@ def _folder_worth_snapshotting(path: Path) -> bool:
     return path.is_dir() and path.parent != path and path != home
 
 
+def _sandbox_origin(root: Path) -> Path | None:
+    """The repo a sandbox worktree is a copy of; None for any other sandbox folder (scratch)."""
+    try:
+        line = (root / ".git").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None  # a plain folder or a clone, not a worktree
+    if not line.startswith("gitdir:"):
+        return None
+    gitdir = Path(line[len("gitdir:"):].strip())
+    gitdir = (gitdir if gitdir.is_absolute() else root / gitdir).resolve()  # <repo>/.git/worktrees/<name>
+    if gitdir.parent.name != "worktrees" or gitdir.parent.parent.name != ".git":
+        return None
+    origin = gitdir.parent.parent.parent
+    return None if is_sandbox_path(str(origin)) else origin
+
+
 def _ledger_roots() -> list[Path]:
     """Every Ducky project root (each has its own change ledger)."""
     try:
@@ -599,6 +616,8 @@ class TurnFileChanges:
 
     def _record_unknown(self, root: Path, path: Path, before: Snapshot, after: Snapshot, tool: str) -> None:
         """Move the last-writer stamp to nobody: no chat is credited, nobody is refused."""
+        if is_sandbox_path(str(root)):
+            return  # a sandbox copy's write never moves a stamp
         added, removed = line_delta(before.text, after.text)
         writer = {"source": SOURCE_UNKNOWN, "run_id": "", "conv_id": "", "ducky_name": "", "tool": tool}
         self.journal.record(WriteRecord(
@@ -613,9 +632,14 @@ class TurnFileChanges:
     def _record(self, root: Path, path: Path, before: Snapshot, after: Snapshot, tool: str) -> dict[str, Any]:
         relative = path.relative_to(root).as_posix()
         added, removed = line_delta(before.text, after.text)
-        stamp = self.journal.index_stamp(relative, project_root=str(root)) or {}
-        # MCP writes already went through ProjectWriter. Don't journal them twice.
-        if stamp.get("run_id") != self.ctx.run_id or stamp.get("hash") != after.digest:
+        # A sandbox worktree's edit goes in the ledger of the repo it is a copy of (the journal
+        # marks it by its sandbox path); any other sandbox folder is scratch, never journaled.
+        sandbox = is_sandbox_path(str(root))
+        project = _sandbox_origin(root) if sandbox else root
+        # MCP writes already went through ProjectWriter. Don't journal them twice. (A writer
+        # never journals a sandbox write, so a sandbox copy has no stamp to compare.)
+        stamp = {} if sandbox else self.journal.index_stamp(relative, project_root=str(root)) or {}
+        if project is not None and (stamp.get("run_id") != self.ctx.run_id or stamp.get("hash") != after.digest):
             # ponytail: a run id belongs to one project in the ledger, so a turn's second
             # project is refused there; its edit still shows. Per-project run ids if that matters.
             try:
@@ -625,11 +649,12 @@ class TurnFileChanges:
                     after_hash=after.digest, existed_before=before.exists, tool=tool,
                     writer=self.ctx.as_writer(tool=tool), ctx=self.ctx, ts=time.time(),
                     lines_added=added, lines_removed=removed, decision=ALLOW,
-                    project_root=str(root), abs_path=str(path),
+                    project_root=str(project), abs_path=str(path),
                 ))
             except ValueError:
-                log.warning("Could not journal %s in %s", relative, root, exc_info=True)
-        self.roots.add(str(root))
+                log.warning("Could not journal %s in %s", relative, project, exc_info=True)
+        if project is not None:
+            self.roots.add(str(project))
         self._note_team_folders([path])
         # An absolute editor key works even when this repo is not the open project.
         return {"path": "abs:" + path.as_posix(), "before": before.text, "after": after.text,

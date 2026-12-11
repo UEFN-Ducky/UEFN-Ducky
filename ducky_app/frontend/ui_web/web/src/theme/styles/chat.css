@@ -8194,6 +8194,14 @@
   color: var(--amber);
   background: color-mix(in srgb, var(--amber) 16%, transparent);
 }
+.changeset-badge--sandbox {
+  color: var(--purple);
+  background: color-mix(in srgb, var(--purple) 16%, transparent);
+}
+.changeset-badge--project {
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 14%, transparent);
+}
 .changeset-empty,
 .changeset-error {
   font-size: 12px;

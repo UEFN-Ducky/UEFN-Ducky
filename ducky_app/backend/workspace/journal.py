@@ -23,6 +23,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Protocol, runtime_checkable
 
+from backend.sandbox.paths import is_sandbox_path
 from backend.workspace import events, identity
 from frontend.atomic_json import read_json_object, write_json_plain, write_text_atomic
 from backend.workspace.editor_ops import usable_ident
@@ -72,6 +73,19 @@ OUTCOME_FAILED = "failed"
 #: reverted, never indexed, never counted as a file.
 _NO_EFFECT_OUTCOMES = frozenset({OUTCOME_BLOCKED, OUTCOME_FAILED})
 _SAFE_ID = re.compile(r"[^A-Za-z0-9._-]+")
+SANDBOX_COPY = "Made in a sandbox copy, not in this project: there is nothing here to undo."
+
+
+def _applied(entry: Mapping[str, Any]) -> bool:
+    """An entry that changed a project file: ``outcome`` ok (not refused or failed), and not a
+    sandbox copy's write (listed with the project it copies, but nothing in it to undo)."""
+    return entry.get("outcome", OUTCOME_OK) == OUTCOME_OK and not entry.get("sandbox")
+
+
+def project_name(pid: str) -> str:
+    """The folder name in a ledger key (``project_slug``: ``<name>_<16 hex>``)."""
+    name, _, digest = pid.rpartition("_")
+    return name if name and len(digest) == 16 else pid
 
 
 def entry_revert_key(entry: Mapping[str, Any]) -> str:
@@ -358,6 +372,10 @@ class FileChangeJournal:
             writer["run_id"] = run_id
             writer["ducky_name"] = str(writer.get("ducky_name") or "You")
         storage = self._storage(record.project_root)
+        # A sandbox copy's write (an outside agent's, in the ledger of the repo it copies):
+        # listed with that project's runs, but it changed no project file, so it moves no
+        # last-writer stamp, meets no conflict and never reverts.
+        sandbox = bool(record.abs_path) and is_sandbox_path(record.abs_path)
         with self._lock(storage):
             index = self._load_index(storage)
             if not run_id:
@@ -370,9 +388,11 @@ class FileChangeJournal:
                 run = self._new_run(run_id, record, writer=writer)
                 run["seen"].update(self._pending_seen.pop(run_id, {}))
             first_write = not run["entries"]
-            conflict = self._detect_conflict(storage, index, run, record)
+            conflict = None if sandbox else self._detect_conflict(storage, index, run, record)
             entry = self._make_entry(storage, run, record, conflict)
-            if record.outcome == OUTCOME_OK:
+            if sandbox:
+                entry["sandbox"] = True
+            if record.outcome == OUTCOME_OK and not sandbox:
                 for prev in run["entries"]:
                     if prev.get("path") == record.path and prev.get("reverted"):
                         prev["reverted"] = False
@@ -380,11 +400,12 @@ class FileChangeJournal:
                 if run.get("status") in (STATUS_REVERTED, STATUS_PARTIALLY_REVERTED):
                     run["status"] = STATUS_RUNNING if run.get("ended") is None else STATUS_DONE
             run["entries"].append(entry)
-            if record.op in _TEXT_OPS and record.outcome == OUTCOME_OK:
+            if record.op in _TEXT_OPS and record.outcome == OUTCOME_OK and not sandbox:
                 run["seen"][record.path] = {"hash": record.after_hash, "ts": entry["ts"]}
-            self._apply_index(index, record, run_id=run_id, writer=writer)
             self._save_run(storage, run)
-            self._save_index(storage, index)
+            if not sandbox:
+                self._apply_index(index, record, run_id=run_id, writer=writer)
+                self._save_index(storage, index)
         warning = self._conflict_warning(record, conflict)
         ctx = record.ctx
         conv_id = ctx.conv_id if ctx else str(writer.get("conv_id") or "")
@@ -508,6 +529,74 @@ class FileChangeJournal:
                     runs.append(_slim_run(run) if slim else run)
         return runs
 
+    def _storages(self, project_root: str) -> list[Path]:
+        """The open project's ledger first, then every other project's."""
+        own = self._storage(project_root)
+        if _use_db():
+            pids = _repo().project_ids()
+        else:
+            pids = [p.name for p in own.parent.iterdir() if (p / "runs").is_dir()]
+        return [own] + [own.parent / pid for pid in sorted(set(pids) - {own.name})]
+
+    def list_all_runs(
+        self,
+        *,
+        project_root: str,
+        conv_id: str = "",
+        group_id: str = "",
+        limit: int = 50,
+        archived: bool | None = False,
+    ) -> list[dict[str, Any]]:
+        """``list_runs`` (slim) over every project's ledger, newest first, each run with
+        ``project_id``, ``project_name`` and ``open_project``: only the open project's revert."""
+        storages = self._storages(project_root)
+        conv_id = (conv_id or "").strip()
+        group_ids = self.group_ids(group_id)
+        want_archived = None if archived is None else bool(archived)
+        ranked: list[tuple[float, int, str]] = []
+        for at, storage in enumerate(storages):
+            with self._lock(storage):
+                catalog = self._load_catalog(storage)
+                if catalog is None:
+                    catalog = self._rebuild_catalog(storage)
+            for rid, meta in catalog.items():
+                if conv_id and str(meta.get("conv_id") or "") != conv_id:
+                    continue
+                if group_ids and str(meta.get("group_id") or "") not in group_ids:
+                    continue
+                if want_archived is not None and bool(meta.get("archived")) != want_archived:
+                    continue
+                ranked.append((float(meta.get("started") or 0.0), at, rid))
+        ranked.sort(key=lambda t: t[0], reverse=True)
+        runs: list[dict[str, Any]] = []
+        for _, at, rid in ranked[:max(1, int(limit))]:
+            storage = storages[at]
+            with self._lock(storage):
+                run = self._load_run(storage, rid)
+            if isinstance(run, dict):
+                pid = _pid(storage)
+                runs.append(_slim_run(run) | {"project_id": pid, "project_name": project_name(pid), "open_project": at == 0})
+        return runs
+
+    def _find_run(self, run_id: str, project_root: str) -> tuple[Path, dict[str, Any]] | None:
+        """The ledger a run is in and the run, the open project first."""
+        for storage in self._storages(project_root):
+            with self._lock(storage):
+                run = self._load_run(storage, run_id)
+            if run is not None:
+                return storage, run
+        return None
+
+    def find_run(self, run_id: str, *, project_root: str) -> dict[str, Any]:
+        """A run of any project, for reading. Revert takes ``get_run``, which never leaves the
+        open project: the writer only reaches the open project's files."""
+        found = self._find_run(run_id, project_root)
+        if found is None:
+            raise ValueError(f"Changeset run not found: {run_id}")
+        storage, run = found
+        self._hydrate_editor_params(storage, run.get("entries") or [])
+        return run
+
     def get_run(self, run_id: str, *, project_root: str) -> dict[str, Any]:
         storage = self._storage(project_root)
         with self._lock(storage):
@@ -518,9 +607,12 @@ class FileChangeJournal:
         return run
 
     def entry_contents(self, run_id: str, seq: int, *, project_root: str) -> dict[str, str]:
-        run = self.get_run(run_id, project_root=project_root)
+        found = self._find_run(run_id, project_root)
+        if found is None:
+            raise ValueError(f"Changeset run not found: {run_id}")
+        storage, run = found
+        self._hydrate_editor_params(storage, run.get("entries") or [])
         entry = self._entry(run, seq)
-        storage = self._storage(project_root)
         return {
             "path": entry["path"],
             "before": self._read_blob(storage, entry.get("before_blob")),
@@ -603,20 +695,14 @@ class FileChangeJournal:
         run = self.get_run(run_id, project_root=project_root)
         self._require_revertable(run)
         want = (program or "").strip().lower()
-        entries = [
-            e for e in run.get("entries", [])
-            if not e.get("reverted") and e.get("outcome", OUTCOME_OK) == OUTCOME_OK
-        ]
+        entries = [e for e in run.get("entries", []) if not e.get("reverted") and _applied(e)]
         if want:
             from backend.workspace.plugin_revert import program_of_entry
 
             entries = [e for e in entries if program_of_entry(e).strip().lower() == want]
             return self._revert_entries(run, entries, project_root=project_root, force=force, actor=actor)
         if not entries and str(run.get("source") or "") != identity.SOURCE_REVERT:
-            applied = [
-                e for e in run.get("entries", [])
-                if e.get("outcome", OUTCOME_OK) == OUTCOME_OK
-            ]
+            applied = [e for e in run.get("entries", []) if _applied(e)]
             if applied and all(e.get("reverted") for e in applied):
                 return self._replay_run(run, project_root=project_root, actor=actor)
         return self._revert_entries(run, entries, project_root=project_root, force=force, actor=actor)
@@ -640,6 +726,9 @@ class FileChangeJournal:
         run = self.get_run(run_id, project_root=project_root)
         self._require_revertable(run)
         entry = self._entry(run, seq)
+        if entry.get("sandbox"):
+            return {"ok": False, "run_id": run_id, "revert_run_id": "", "reverted": [], "skipped_modified": [],
+                    "manual": [], "errors": [SANDBOX_COPY]}
         if step:
             if entry.get("reverted"):
                 return {"ok": True, "reverted": [], "skipped_modified": [], "errors": [f"seq {seq} already reverted"]}
@@ -667,6 +756,8 @@ class FileChangeJournal:
     ) -> dict[str, Any]:
         from backend.workspace.runtime import get_writer
 
+        # A sandbox copy's write: nothing in the project to undo (a file's other writes are).
+        entries = [e for e in entries if not e.get("sandbox")]
         storage = self._storage(project_root)
         self._hydrate_editor_params(storage, entries)
         writer = get_writer()
@@ -801,11 +892,7 @@ class FileChangeJournal:
                     if int(entry["seq"]) in reverted:
                         entry["reverted"] = True
                         entry["reverted_by_run"] = revert_run_id
-                remaining = [
-                    e
-                    for e in fresh.get("entries", [])
-                    if not e.get("reverted") and e.get("outcome", OUTCOME_OK) == OUTCOME_OK
-                ]
+                remaining = [e for e in fresh.get("entries", []) if not e.get("reverted") and _applied(e)]
                 fresh["status"] = STATUS_REVERTED if not remaining else STATUS_PARTIALLY_REVERTED
                 self._save_run(storage, fresh)
                 revert_doc = self._load_run(storage, revert_run_id)
@@ -913,7 +1000,7 @@ class FileChangeJournal:
                     continue
                 if entry.get("reverted"):
                     continue
-                if entry.get("outcome", OUTCOME_OK) != OUTCOME_OK:
+                if not _applied(entry):
                     continue
                 ets = float(entry.get("ts") or 0)
                 if ets < my_ts:
@@ -951,7 +1038,7 @@ class FileChangeJournal:
                 continue
             if other.get("reverted"):
                 continue
-            if other.get("outcome", OUTCOME_OK) != OUTCOME_OK:
+            if not _applied(other):
                 continue
             other_seq = int(other.get("seq") or 0)
             if other_seq <= seq:
@@ -974,7 +1061,7 @@ class FileChangeJournal:
 
     @staticmethod
     def _status_from_applied(entries: list[dict[str, Any]]) -> str:
-        applied = [e for e in entries if e.get("outcome", OUTCOME_OK) == OUTCOME_OK]
+        applied = [e for e in entries if _applied(e)]
         reverted = [e for e in applied if e.get("reverted")]
         if not reverted:
             return STATUS_DONE
@@ -1429,27 +1516,38 @@ class FileChangeJournal:
         archived: bool = True,
     ) -> dict[str, int]:
         """Move ledger rows to/from the archive. Does not revert the island."""
-        storage = self._storage(project_root)
+        return self._set_archived_in([self._storage(project_root)], conv_id, group_id, run_id, archived)
+
+    def set_archived_everywhere(
+        self, *, project_root: str, conv_id: str = "", group_id: str = "", run_id: str = "", archived: bool = True
+    ) -> dict[str, int]:
+        """``set_archived`` in every project's ledger: the Ledger lists them all."""
+        return self._set_archived_in(self._storages(project_root), conv_id, group_id, run_id, archived)
+
+    def _set_archived_in(
+        self, storages: list[Path], conv_id: str, group_id: str, run_id: str, archived: bool
+    ) -> dict[str, int]:
         conv_id = (conv_id or "").strip()
         group_ids = self.group_ids(group_id)
         run_id = (run_id or "").strip()
         want = bool(archived)
         updated = 0
-        with self._lock(storage):
-            for run in self._iter_run_docs(storage):
-                if not self._match_run(run, conv_id=conv_id, group_ids=group_ids, run_id=run_id):
-                    continue
-                if run.get("status") in _OPEN_STATUSES:
-                    continue
-                if bool(run.get("archived")) == want:
-                    continue
-                run["archived"] = want
-                if want:
-                    run["archived_at"] = self._clock()
-                else:
-                    run["archived_at"] = None
-                self._save_run(storage, run)
-                updated += 1
+        for storage in storages:
+            with self._lock(storage):
+                for run in self._iter_run_docs(storage):
+                    if not self._match_run(run, conv_id=conv_id, group_ids=group_ids, run_id=run_id):
+                        continue
+                    if run.get("status") in _OPEN_STATUSES:
+                        continue
+                    if bool(run.get("archived")) == want:
+                        continue
+                    run["archived"] = want
+                    if want:
+                        run["archived_at"] = self._clock()
+                    else:
+                        run["archived_at"] = None
+                    self._save_run(storage, run)
+                    updated += 1
         return {"updated": updated}
 
     def delete_runs(
@@ -1462,43 +1560,56 @@ class FileChangeJournal:
         archived_only: bool = False,
     ) -> dict[str, int]:
         """Drop ledger rows. Does not revert project files or editor work."""
-        storage = self._storage(project_root)
+        return self._delete_runs_in([self._storage(project_root)], conv_id, group_id, run_id, archived_only)
+
+    def delete_runs_everywhere(
+        self, *, project_root: str, conv_id: str = "", group_id: str = "", run_id: str = "", archived_only: bool = False
+    ) -> dict[str, int]:
+        """``delete_runs`` in every project's ledger: the Ledger lists them all."""
+        return self._delete_runs_in(self._storages(project_root), conv_id, group_id, run_id, archived_only)
+
+    def _delete_runs_in(
+        self, storages: list[Path], conv_id: str, group_id: str, run_id: str, archived_only: bool
+    ) -> dict[str, int]:
         conv_id = (conv_id or "").strip()
         group_ids = self.group_ids(group_id)
         run_id = (run_id or "").strip()
-        removed_runs = 0
-        with self._lock(storage):
-            deleted_ids: set[str] = set()
-            keep: list[dict[str, Any]] = []
-            for run in self._iter_run_docs(storage):
-                match = self._match_run(run, conv_id=conv_id, group_ids=group_ids, run_id=run_id)
-                if match and run.get("status") not in _OPEN_STATUSES:
-                    if archived_only and not run.get("archived"):
-                        keep.append(run)
+        removed_runs = removed_blobs = 0
+        for storage in storages:
+            with self._lock(storage):
+                deleted_ids: set[str] = set()
+                keep: list[dict[str, Any]] = []
+                for run in self._iter_run_docs(storage):
+                    match = self._match_run(run, conv_id=conv_id, group_ids=group_ids, run_id=run_id)
+                    if match and run.get("status") not in _OPEN_STATUSES:
+                        if archived_only and not run.get("archived"):
+                            keep.append(run)
+                            continue
+                        self._delete_run_doc(storage, run)
+                        rid = str(run.get("run_id") or "")
+                        if rid:
+                            deleted_ids.add(rid)
+                        removed_runs += 1
                         continue
-                    self._delete_run_doc(storage, run)
-                    rid = str(run.get("run_id") or "")
-                    if rid:
-                        deleted_ids.add(rid)
-                    removed_runs += 1
-                    continue
-                keep.append(run)
-            if deleted_ids:
-                index = self._load_index(storage)
-                for key, stamp in list(index.items()):
-                    if isinstance(stamp, dict) and str(stamp.get("run_id") or "") in deleted_ids:
-                        del index[key]
-                self._save_index(storage, index)
-                self._drop_catalog_ids(storage, deleted_ids)
-            removed_blobs = self._sweep_orphan_blobs(storage, keep)
+                    keep.append(run)
+                if deleted_ids:
+                    index = self._load_index(storage)
+                    for key, stamp in list(index.items()):
+                        if isinstance(stamp, dict) and str(stamp.get("run_id") or "") in deleted_ids:
+                            del index[key]
+                    self._save_index(storage, index)
+                    self._drop_catalog_ids(storage, deleted_ids)
+                removed_blobs += self._sweep_orphan_blobs(storage, keep)
         return {"removed_runs": removed_runs, "removed_blobs": removed_blobs}
 
     def delete_entries(self, run_id: str, seqs: list[int], *, project_root: str) -> dict[str, int]:
         """Drop blocked/failed rows from one run. Applied writes stay: they anchor revert.
 
         A run left with no rows (and not still running) is removed with its catalog entry.
+        The run may be in any project's ledger.
         """
-        storage = self._storage(project_root)
+        found = self._find_run(run_id, project_root)
+        storage = found[0] if found else self._storage(project_root)
         want = {int(s) for s in seqs}
         with self._lock(storage):
             run = self._load_run(storage, run_id)

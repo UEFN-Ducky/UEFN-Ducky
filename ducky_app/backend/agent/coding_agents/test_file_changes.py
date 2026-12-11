@@ -577,3 +577,55 @@ def test_an_edit_tool_tells_team_folders_before_and_after_it_runs(env, monkeypat
     tracker.process(event("tool_done", "Edit", {"file_path": "file.txt", "old_string": "before", "new_string": "after"}))
     target = str((root / "file.txt").resolve())
     assert [(paths, ducky) for paths, ducky in heard] == [([str(root / "file.txt")], "Builder"), ([target], "Builder")]
+
+
+def test_a_sandbox_worktrees_edit_goes_in_its_repos_ledger_and_scratch_in_none(env, tmp_path, monkeypatch):
+    """A worktree in a chat's sandbox is listed with the repo it copies, marked a copy: it
+    moves no stamp of the repo's file and never reverts. Any other sandbox folder is scratch."""
+    from backend.sandbox import paths
+    from backend.workspace.journal import SANDBOX_COPY
+
+    root, ledger, ctx = env
+    monkeypatch.setattr(paths, "root", lambda: tmp_path / "sandboxes")
+    work = tmp_path / "sandboxes" / "chat" / "work"
+    (work / "notes").mkdir(parents=True)
+    copy = work / "copy"
+    git(root, "worktree", "add", "--detach", str(copy))
+    tracker = TurnFileChanges(str(copy), ctx, ledger)
+    args = {"paths": [str(copy / "file.txt"), str(work / "notes" / "n.txt")]}
+    tracker.process(event("tool", args=args))
+    (copy / "file.txt").write_text("in the copy\n", encoding="utf-8")
+    (work / "notes" / "n.txt").write_text("scratch\n", encoding="utf-8")
+    done = event("tool_done", args=args)
+    tracker.process(done)
+    tracker.close("done")
+    assert len(done["tool"]["fileEdits"]) == 2  # the chat still shows both
+    run = ledger.get_run("turn", project_root=str(root))
+    assert run["status"] == "done"
+    assert [(e["path"], e["sandbox"], Path(e["abs_path"])) for e in run["entries"]] == [("file.txt", True, (copy / "file.txt").resolve())]
+    assert ledger.index_stamp("file.txt", project_root=str(root)) is None
+    assert ledger.revert_entry("turn", 1, project_root=str(root))["errors"] == [SANDBOX_COPY]
+    assert ledger.revert_run("turn", project_root=str(root))["reverted"] == []
+    assert (root / "file.txt").read_bytes() == b"before\r\nkeep\r\n"
+    for folder in (copy, work / "notes"):
+        assert ledger.list_runs(project_root=str(folder), limit=50, archived=None) == []
+
+
+def test_the_ledger_lists_every_projects_runs_and_reverts_only_the_open_ones(env, tmp_path):
+    root, ledger, _ = env
+    other = repo(tmp_path / "other")
+    for where, run_id in ((root, "here"), (other, "there")):
+        tracker = TurnFileChanges(str(where), RunContext(run_id=run_id, conv_id="chat", coding_agent="codex"), ledger)
+        tracker.process(event("tool", args={"paths": ["file.txt"]}))
+        (where / "file.txt").write_text(f"{run_id}\n", encoding="utf-8")
+        tracker.process(event("tool_done", args={"paths": ["file.txt"]}))
+        tracker.close("done")
+    listed = ledger.list_all_runs(project_root=str(root), limit=50)
+    assert sorted((r["run_id"], r["project_name"], r["open_project"]) for r in listed) == [
+        ("here", "repo", True), ("there", "other", False)]
+    assert ledger.find_run("there", project_root=str(root))["entries"][0]["path"] == "file.txt"
+    with pytest.raises(ValueError, match="not found"):
+        ledger.revert_run("there", project_root=str(root))  # the writer only reaches the open project
+    assert ledger.set_archived_everywhere(project_root=str(root), conv_id="chat") == {"updated": 2}
+    assert ledger.list_all_runs(project_root=str(root), limit=50) == []
+    assert ledger.delete_runs_everywhere(project_root=str(root), archived_only=True)["removed_runs"] == 2

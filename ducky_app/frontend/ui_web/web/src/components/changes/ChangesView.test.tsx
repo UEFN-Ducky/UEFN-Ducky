@@ -480,4 +480,37 @@ describe("ChangesView", () => {
     expect(screen.getByText("Start a new chat")).toBeTruthy();
     expect(screen.getByText("Verse Coder")).toBeTruthy();
   });
+
+  it("lists every project's runs with a project filter, and reverts only the open project's", async () => {
+    const here = { ...run, run_id: "here", project_id: "Isle_0123456789abcdef", project_name: "Isle", open_project: true };
+    const there = {
+      ...run, run_id: "there", ducky_name: "Artist", started: (run.started || 1) + 100,
+      project_id: "Repo_0123456789abcdef", project_name: "Repo", open_project: false,
+    };
+    listChangesets.mockResolvedValue([here, there]);
+    const { container } = render(<ChangesView />);
+    await waitFor(() => expect(container.querySelectorAll(".changes-run-head")).toHaveLength(2));
+    const heads = container.querySelectorAll<HTMLElement>(".changes-run-head");
+    expect([...heads].map((h) => h.querySelector(".changeset-badge--project")?.textContent)).toEqual(["Repo", "Isle"]);
+    // The newest run is open: another project's, so nothing in it reverts or opens here.
+    expect(heads[0].querySelector('[aria-label="Revert run"]')).toBeNull();
+    expect(heads[1].querySelector('[aria-label="Revert run"]')).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Revert" }).every((b) => (b as HTMLButtonElement).disabled)).toBe(true);
+    expect(screen.getByText("shop.verse").tagName).toBe("SPAN");
+    fireEvent.click(screen.getByLabelText("Filter by project"));
+    fireEvent.click(screen.getByRole("radio", { name: "Isle (open)" }));
+    expect(container.querySelectorAll(".changes-run-head")).toHaveLength(1);
+    expect(runHeading(container)).toBe("Hacker");
+  });
+
+  it("marks a sandbox copy's write and offers no revert or open for it", async () => {
+    const entries = run.entries.map((e) => (e.path.endsWith("shop.verse") ? { ...e, sandbox: true } : e));
+    listChangesets.mockResolvedValue([{ ...run, entries }]);
+    render(<ChangesView />);
+    await waitFor(() => expect(screen.getByText("Sandbox copy")).toBeTruthy());
+    const row = screen.getByText("shop.verse").closest(".changes-row") as HTMLElement;
+    expect(row.querySelector('[aria-label="Revert"]')).toBeNull();
+    expect(row.querySelector('[aria-label="Smart Revert"]')).toBeNull();
+    expect(screen.getByText("shop.verse").tagName).toBe("SPAN");
+  });
 });

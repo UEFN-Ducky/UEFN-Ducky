@@ -2,7 +2,8 @@
 
 Thin adapter between the PanelApi JS object and ``backend.workspace.journal``:
 resolves the active project root, sorts out the enabled/disabled state, and
-performs reverts as the user.
+performs reverts as the user. It lists, archives and clears every project's runs;
+it reverts only in the open project, the one the writer reaches.
 """
 
 from __future__ import annotations
@@ -106,13 +107,12 @@ def list_changesets(*, conv_id: str = "", group_id: str = "", limit: int = 50, a
         return []
     root = _project_root()
     _close_orphans(journal, root)
-    return journal.list_runs(
+    return journal.list_all_runs(  # slim: the detail view and revert read get_changeset
         project_root=root,
         conv_id=(conv_id or "").strip(),
         group_id=(group_id or "").strip(),
         limit=max(1, min(500, int(limit))),
         archived=bool(archived),
-        slim=True,  # the detail view and revert read get_changeset
     )
 
 
@@ -120,7 +120,7 @@ def get_changeset(run_id: str) -> dict[str, Any]:
     journal = _journal()
     if journal is None:
         raise ValueError("The change journal is disabled.")
-    return journal.get_run((run_id or "").strip(), project_root=_project_root())
+    return journal.find_run((run_id or "").strip(), project_root=_project_root())
 
 
 def entry_contents(run_id: str, seq: int) -> dict[str, str]:
@@ -212,7 +212,7 @@ def archive_changesets(
     journal = _journal()
     if journal is None:
         raise ValueError("The change journal is disabled.")
-    return journal.set_archived(
+    return journal.set_archived_everywhere(
         project_root=_project_root(),
         conv_id=(conv_id or "").strip(),
         group_id=(group_id or "").strip(),
@@ -236,7 +236,7 @@ def clear_changesets(
     journal = _journal()
     if journal is None:
         raise ValueError("The change journal is disabled.")
-    return journal.delete_runs(
+    return journal.delete_runs_everywhere(
         project_root=_project_root(),
         conv_id=(conv_id or "").strip(),
         group_id=(group_id or "").strip(),

@@ -262,6 +262,21 @@ pub async fn project_ids(store: &Store) -> Result<Vec<String>> {
     store.readers.read(|conn| conn.prepare("SELECT DISTINCT project_id FROM runs")?.query_map([], |r| r.get(0))?.collect()).await
 }
 
+/// `(abs_path, sandbox)` of every entry in a project's runs ("" when it has no file).
+pub async fn entry_places(store: &Store, project_id: String) -> Result<Vec<(String, bool)>> {
+    store
+        .readers
+        .read(move |conn| {
+            conn.prepare(
+                "SELECT coalesce(json_extract(e.doc, '$.abs_path'), ''), coalesce(json_extract(e.doc, '$.sandbox'), 0) \
+                 FROM run_entries e JOIN runs r ON r.run_id = e.run_id WHERE r.project_id=?1",
+            )?
+            .query_map([project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))?
+            .collect()
+        })
+        .await
+}
+
 /// `(project_id, run_id)` of the oldest finished, unarchived runs in every project, at most `limit`.
 pub async fn oldest_evictable(store: &Store, limit: usize) -> Result<Vec<(String, String)>> {
     store

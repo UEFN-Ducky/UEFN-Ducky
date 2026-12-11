@@ -1454,6 +1454,8 @@ export interface ChangesetEntryDto {
   /** Why it was refused or how it failed. */
   reason?: string | null;
   editor?: EditorChangeDto | null;
+  /** Written in a sandbox copy of this project (an agent's worktree), not in it: never reverts. */
+  sandbox?: boolean;
 }
 
 /** One agent run's project writes — schema changeset_run/1. */
@@ -1476,6 +1478,12 @@ export interface ChangesetRunDto {
   ended?: number | null;
   status: "running" | "done" | "error" | "cancelled" | "reverted" | "partially_reverted";
   entries: ChangesetEntryDto[];
+  /** The ledger the run is in (`list_changesets` lists every project's). */
+  project_id?: string;
+  /** That project's folder name. */
+  project_name?: string;
+  /** False for another project's run: revert reaches only the open project's files. */
+  open_project?: boolean;
 }
 
 /** An editor change with no computable inverse: the user has to undo it by hand. */

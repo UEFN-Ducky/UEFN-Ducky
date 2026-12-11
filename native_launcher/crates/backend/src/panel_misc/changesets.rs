@@ -1,6 +1,7 @@
 //! The Changes drawer's methods (`frontend/ui_web/changesets_api.py`, reached through
-//! `panel_api_project.py`): the change journal's runs for the open project, read and
-//! reverted as the person. The work is `files::journal::Ledger`'s; this is the adapter.
+//! `panel_api_project.py`): the change journal's runs of every project, read, archived and
+//! cleared as the person; reverted only in the open project, the one the writer reaches.
+//! The work is `files::journal::Ledger`'s; this is the adapter.
 //!
 //! ponytail: the live runs are this backend's (`agent::turn::state::RUNS`). Route these
 //! methods here only once agent turns run here too: while turns run in Python, a list
@@ -137,7 +138,7 @@ pub async fn list_changesets(api: Arc<Api>, args: Fields) -> Result<Value, Strin
     let (closed, listed) = blocking(move || {
         // `_close_orphans`: a failed close never fails the list.
         let closed = journal.close_orphan_runs(&open.root, &live).unwrap_or_default();
-        Ok((closed, journal.list_runs(&open.root, &conv_id, &groups, limit, Some(archived), true)))
+        Ok((closed, journal.list_all_runs(&open.root, &conv_id, &groups, limit, Some(archived))))
     })
     .await?;
     heal(&api, &closed).await;
@@ -159,7 +160,7 @@ async fn heal(api: &Api, closed: &[Value]) {
 pub async fn get_changeset(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let run_id = text(&args, "run_id");
     let (open, journal) = journal().await?;
-    blocking(move || journal.get_run(&open.root, &run_id)).await
+    blocking(move || journal.find_run(&open.root, &run_id)).await
 }
 
 pub async fn get_changeset_entry_contents(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
@@ -197,7 +198,7 @@ pub async fn archive_changesets(api: Arc<Api>, args: Fields) -> Result<Value, St
     let (conv_id, run_id, archived) = (text(&args, "conv_id"), text(&args, "run_id"), flag(&args, "archived", true));
     let (open, journal) = journal().await?;
     let groups = group_ids(&api, &text(&args, "group_id")).await;
-    blocking(move || journal.set_archived(&open.root, &conv_id, &groups, &run_id, archived)).await
+    blocking(move || journal.set_archived_everywhere(&open.root, &conv_id, &groups, &run_id, archived)).await
 }
 
 pub async fn delete_changeset_entries(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
@@ -213,7 +214,7 @@ pub async fn clear_changesets(api: Arc<Api>, args: Fields) -> Result<Value, Stri
     let (conv_id, run_id, archived_only) = (text(&args, "conv_id"), text(&args, "run_id"), flag(&args, "archived_only", false));
     let (open, journal) = journal().await?;
     let groups = group_ids(&api, &text(&args, "group_id")).await;
-    blocking(move || journal.delete_runs(&open.root, &conv_id, &groups, &run_id, archived_only)).await
+    blocking(move || journal.delete_runs_everywhere(&open.root, &conv_id, &groups, &run_id, archived_only)).await
 }
 
 #[cfg(test)]

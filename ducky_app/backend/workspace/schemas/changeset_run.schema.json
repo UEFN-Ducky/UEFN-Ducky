@@ -106,7 +106,11 @@
           "enum": ["ok", "blocked", "failed"]
         },
         "reason": { "type": ["string", "null"] },
-        "editor": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/editor" }] }
+        "editor": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/editor" }] },
+        "sandbox": {
+          "description": "Written in a sandbox copy of the project (an agent's worktree), not in it: listed with the project, never indexed or reverted.",
+          "type": "boolean"
+        }
       }
     },
     "editor_target": {

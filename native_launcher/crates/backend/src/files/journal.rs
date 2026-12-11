@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Map, Value};
 use tokio::runtime::Handle;
 
-use super::paths::{content_hash, normalize_rel, normcase, pyrepr, real_path};
+use super::paths::{content_hash, is_sandbox_path, normalize_rel, normcase, pyrepr, real_path};
 use super::writer::{Change, Journal, Op, WriteRecord, Writer, SOURCE_AGENT, SOURCE_USER};
 use crate::api::project_paths::{has_uefnproject, project_slug};
 use crate::store::pyjson::{float, int, pystr, truthy};
@@ -48,6 +48,7 @@ pub const CONFLICT_CONCURRENT: &str = "concurrent_writer";
 pub const EDITOR_ENTRIES: &str = "This run has editor changes: revert its revert run to put them back.";
 pub const OUTSIDE_WRITER_REASON: &str =
     "Outside the folders Ducky may change in this project (an island: Content/ and .ducky/), so restore it by hand.";
+pub const SANDBOX_COPY: &str = "Made in a sandbox copy, not in this project: there is nothing here to undo.";
 const OK: &str = "ok";
 const TEXT_OPS: [&str; 2] = ["write", "create"];
 /// Exact-text edits apply to the file as it is on disk, so they merge: never a conflict.
@@ -69,9 +70,25 @@ fn field(map: &Map<String, Value>, key: &str) -> String {
     map.get(key).map(s).unwrap_or_default()
 }
 
-/// `entry.get("outcome", "ok") == "ok"`: an entry that changed something.
+/// An entry that changed a project file: `outcome` ok (not refused or failed), and not a
+/// sandbox copy's write (listed with the project it copies, but nothing in it to undo).
 fn applied(entry: &Value) -> bool {
-    entry.get("outcome").is_none_or(|outcome| outcome == OK)
+    entry.get("outcome").is_none_or(|outcome| outcome == OK) && !truthy(&entry["sandbox"])
+}
+
+/// The folder name in a ledger key (`project_slug`: `<name>_<16 hex>`).
+pub fn project_name(pid: &str) -> String {
+    match pid.rsplit_once('_') {
+        Some((name, digest)) if !name.is_empty() && digest.len() == 16 => name.to_string(),
+        _ => pid.to_string(),
+    }
+}
+
+/// A catalog row the list asks for: the chat's, the group's, archived or not.
+fn wanted(meta: &Value, conv_id: &str, group_ids: &[String], archived: Option<bool>) -> bool {
+    (conv_id.is_empty() || s(&meta["conv_id"]) == conv_id)
+        && (group_ids.is_empty() || group_ids.contains(&s(&meta["group_id"])))
+        && archived.is_none_or(|want| truthy(&meta["archived"]) == want)
 }
 
 fn entries(run: &Value) -> &[Value] {
@@ -478,9 +495,7 @@ impl Ledger {
         let catalog = self.wait(ledger::catalog(&self.store, pid.clone()))?;
         let mut ranked: Vec<(f64, &String)> = catalog
             .iter()
-            .filter(|(_, meta)| conv_id.is_empty() || s(&meta["conv_id"]) == conv_id)
-            .filter(|(_, meta)| group_ids.is_empty() || group_ids.contains(&s(&meta["group_id"])))
-            .filter(|(_, meta)| archived.is_none_or(|want| truthy(&meta["archived"]) == want))
+            .filter(|(_, meta)| wanted(meta, conv_id, group_ids, archived))
             .map(|(rid, meta)| (float(&meta["started"]).unwrap_or(0.0), rid))
             .collect();
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -491,6 +506,60 @@ impl Ledger {
             }
         }
         Ok(runs)
+    }
+
+    /// The open project's ledger key first, then every other project's.
+    fn project_keys(&self, root: &Path) -> Result<Vec<String>, String> {
+        let own = project_id(root);
+        let mut others: Vec<String> = self.wait(ledger::project_ids(&self.store))?.into_iter().filter(|pid| *pid != own).collect();
+        others.sort();
+        Ok(std::iter::once(own).chain(others).collect())
+    }
+
+    /// [`Self::list_runs`] (slim) over every project's ledger, newest first, each run with
+    /// `project_id`, `project_name` and `open_project`: only the open project's revert.
+    pub fn list_all_runs(&self, root: &Path, conv_id: &str, group_ids: &[String], limit: usize, archived: Option<bool>) -> Result<Vec<Value>, String> {
+        let keys = self.project_keys(root)?;
+        let _held = self.guard();
+        let mut ranked: Vec<(f64, usize, String)> = Vec::new();
+        for (at, pid) in keys.iter().enumerate() {
+            for (rid, meta) in self.wait(ledger::catalog(&self.store, pid.clone()))? {
+                if wanted(&meta, conv_id, group_ids, archived) {
+                    ranked.push((float(&meta["started"]).unwrap_or(0.0), at, rid));
+                }
+            }
+        }
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut runs = Vec::new();
+        for (_, at, rid) in ranked.into_iter().take(limit.max(1)) {
+            if let Some(run) = self.load_run(&keys[at], &rid)?.filter(Value::is_object) {
+                let mut run = slim_run(&run);
+                run["project_id"] = json!(keys[at]);
+                run["project_name"] = json!(project_name(&keys[at]));
+                run["open_project"] = json!(at == 0);
+                runs.push(run);
+            }
+        }
+        Ok(runs)
+    }
+
+    /// The ledger key of the project a run is in, and the run: the open project first.
+    fn locate(&self, root: &Path, run_id: &str) -> Result<Option<(String, Value)>, String> {
+        let _held = self.guard();
+        for pid in self.project_keys(root)? {
+            if let Some(run) = self.load_run(&pid, run_id)? {
+                return Ok(Some((pid, run)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A run of any project, for reading. Revert takes [`Self::get_run`], which never
+    /// leaves the open project: the writer only reaches the open project's files.
+    pub fn find_run(&self, root: &Path, run_id: &str) -> Result<Value, String> {
+        let (_, mut run) = self.locate(root, run_id)?.ok_or_else(|| format!("Changeset run not found: {run_id}"))?;
+        self.hydrate_editor_params(&mut run);
+        Ok(run)
     }
 
     pub fn get_run(&self, root: &Path, run_id: &str) -> Result<Value, String> {
@@ -523,7 +592,7 @@ impl Ledger {
 
     /// `{path, before, after}` of one entry (null when not captured).
     pub fn entry_contents(&self, root: &Path, run_id: &str, seq: i64) -> Result<Value, String> {
-        let entry = Self::entry(&self.get_run(root, run_id)?, seq)?;
+        let entry = Self::entry(&self.find_run(root, run_id)?, seq)?;
         Ok(json!({"path": entry["path"], "before": self.read_blob(&entry["before_blob"]), "after": self.read_blob(&entry["after_blob"])}))
     }
 
@@ -585,6 +654,9 @@ impl Ledger {
         let run = self.get_run(root, run_id)?;
         Self::require_revertable(&run)?;
         let entry = Self::entry(&run, seq)?;
+        if truthy(&entry["sandbox"]) {
+            return Ok(failed(run_id, SANDBOX_COPY.into()));
+        }
         if step {
             if truthy(&entry["reverted"]) {
                 return Ok(already(seq));
@@ -602,6 +674,8 @@ impl Ledger {
     #[allow(clippy::too_many_arguments)]
     fn revert_entries(&self, writer: &Writer, root: &Path, run: &Value, picked: Vec<Value>, force: bool, actor: &Map<String, Value>, step: bool) -> Result<Value, String> {
         let run_id = s(&run["run_id"]);
+        // A sandbox copy's write: nothing in the project to undo (a file's other writes are).
+        let picked: Vec<Value> = picked.into_iter().filter(|e| !truthy(&e["sandbox"])).collect();
         // `ensure_programs_ready`: every program must be up before anything is undone.
         for program in super::editor_revert::programs_of(&picked) {
             let reason = match writer.editor.as_deref() {
@@ -1024,40 +1098,61 @@ impl Ledger {
 
     /// Move finished runs to or from the archive. Never touches the project.
     pub fn set_archived(&self, root: &Path, conv_id: &str, group_ids: &[String], run_id: &str, archived: bool) -> Result<Value, String> {
-        let pid = project_id(root);
+        self.set_archived_in(&[project_id(root)], conv_id, group_ids, run_id, archived)
+    }
+
+    /// [`Self::set_archived`] in every project's ledger: the Ledger lists them all.
+    pub fn set_archived_everywhere(&self, root: &Path, conv_id: &str, group_ids: &[String], run_id: &str, archived: bool) -> Result<Value, String> {
+        self.set_archived_in(&self.project_keys(root)?, conv_id, group_ids, run_id, archived)
+    }
+
+    fn set_archived_in(&self, pids: &[String], conv_id: &str, group_ids: &[String], run_id: &str, archived: bool) -> Result<Value, String> {
         let _held = self.guard();
         let mut updated = 0;
-        for mut run in self.runs_docs(&pid)? {
-            if !match_run(&run, conv_id.trim(), group_ids, run_id.trim()) || run["status"] == STATUS_RUNNING || truthy(&run["archived"]) == archived {
-                continue;
+        for pid in pids {
+            for mut run in self.runs_docs(pid)? {
+                if !match_run(&run, conv_id.trim(), group_ids, run_id.trim()) || run["status"] == STATUS_RUNNING || truthy(&run["archived"]) == archived {
+                    continue;
+                }
+                run["archived"] = json!(archived);
+                run["archived_at"] = if archived { json!(now()) } else { Value::Null };
+                self.save_run(pid, &run)?;
+                updated += 1;
             }
-            run["archived"] = json!(archived);
-            run["archived_at"] = if archived { json!(now()) } else { Value::Null };
-            self.save_run(&pid, &run)?;
-            updated += 1;
         }
         Ok(json!({"updated": updated}))
     }
 
     /// Drop finished runs (and the index stamps they own). Never reverts anything.
     pub fn delete_runs(&self, root: &Path, conv_id: &str, group_ids: &[String], run_id: &str, archived_only: bool) -> Result<Value, String> {
-        let pid = project_id(root);
+        self.delete_runs_in(&[project_id(root)], conv_id, group_ids, run_id, archived_only)
+    }
+
+    /// [`Self::delete_runs`] in every project's ledger: the Ledger lists them all.
+    pub fn delete_runs_everywhere(&self, root: &Path, conv_id: &str, group_ids: &[String], run_id: &str, archived_only: bool) -> Result<Value, String> {
+        self.delete_runs_in(&self.project_keys(root)?, conv_id, group_ids, run_id, archived_only)
+    }
+
+    fn delete_runs_in(&self, pids: &[String], conv_id: &str, group_ids: &[String], run_id: &str, archived_only: bool) -> Result<Value, String> {
         let _held = self.guard();
-        let mut deleted: Vec<String> = Vec::new();
-        for run in self.runs_docs(&pid)? {
-            if !match_run(&run, conv_id.trim(), group_ids, run_id.trim()) || run["status"] == STATUS_RUNNING || (archived_only && !truthy(&run["archived"])) {
-                continue;
+        let mut removed_runs = 0;
+        for pid in pids {
+            let mut deleted: Vec<String> = Vec::new();
+            for run in self.runs_docs(pid)? {
+                if !match_run(&run, conv_id.trim(), group_ids, run_id.trim()) || run["status"] == STATUS_RUNNING || (archived_only && !truthy(&run["archived"])) {
+                    continue;
+                }
+                let rid = s(&run["run_id"]);
+                self.wait(ledger::run_delete(&self.store, pid.clone(), rid.clone()))?;
+                deleted.push(rid);
             }
-            let rid = s(&run["run_id"]);
-            self.wait(ledger::run_delete(&self.store, pid.clone(), rid.clone()))?;
-            deleted.push(rid);
-        }
-        let removed_runs = deleted.len();
-        deleted.retain(|rid| !rid.is_empty());
-        if !deleted.is_empty() {
-            let mut index = self.wait(ledger::index_get(&self.store, pid.clone()))?;
-            index.retain(|_, stamp| !(stamp.is_object() && deleted.contains(&s(&stamp["run_id"]))));
-            self.wait(ledger::index_replace(&self.store, pid.clone(), index))?;
+            removed_runs += deleted.len();
+            deleted.retain(|rid| !rid.is_empty());
+            if !deleted.is_empty() {
+                let mut index = self.wait(ledger::index_get(&self.store, pid.clone()))?;
+                index.retain(|_, stamp| !(stamp.is_object() && deleted.contains(&s(&stamp["run_id"]))));
+                self.wait(ledger::index_replace(&self.store, pid.clone(), index))?;
+            }
         }
         let removed_blobs = self.wait(ledger::sweep_blobs(&self.store))?;
         Ok(json!({"removed_runs": removed_runs, "removed_blobs": removed_blobs}))
@@ -1097,10 +1192,10 @@ impl Ledger {
         Ok(closed)
     }
 
-    /// `delete_entries`: drop blocked or failed rows of one run; applied writes stay (they
-    /// anchor revert). A finished run left with no rows is removed.
+    /// `delete_entries`: drop blocked or failed rows of one run (in any project); applied
+    /// writes stay (they anchor revert). A finished run left with no rows is removed.
     pub fn delete_entries(&self, root: &Path, run_id: &str, seqs: &[i64]) -> Result<Value, String> {
-        let pid = project_id(root);
+        let pid = self.locate(root, run_id)?.map_or_else(|| project_id(root), |(pid, _)| pid);
         let want: std::collections::HashSet<i64> = seqs.iter().copied().collect();
         let _held = self.guard();
         let Some(mut run) = self.load_run(&pid, run_id)? else { return Ok(json!({"removed": 0, "kept": want.len()})) };
@@ -1151,7 +1246,7 @@ impl Ledger {
 
     fn prune_all_capped(&self, max_age_days: i64, keep_runs: usize, cap: i64, batch: usize) -> Result<Value, String> {
         let before = self.wait(ledger::blob_bytes(&self.store))?;
-        let mut removed_runs = 0;
+        let mut removed_runs = self.drop_sandbox_ledgers()?;
         for pid in self.wait(ledger::project_ids(&self.store))? {
             removed_runs += self.prune_project(&pid, max_age_days, keep_runs)?;
         }
@@ -1160,6 +1255,27 @@ impl Ledger {
         removed_blobs += swept;
         let after = self.wait(ledger::blob_bytes(&self.store))?;
         Ok(json!({"removed_runs": removed_runs + evicted, "removed_blobs": removed_blobs, "freed_bytes": (before - after).max(0)}))
+    }
+
+    /// The ledgers sandbox folders had before a sandbox copy's writes went in the ledger of
+    /// the repo they copy (every entry's file in a sandbox, none marked a copy): hidden
+    /// from every list, so dropped whole. Answers how many runs went.
+    fn drop_sandbox_ledgers(&self) -> Result<usize, String> {
+        let mut dropped = 0;
+        for pid in self.wait(ledger::project_ids(&self.store))? {
+            let places = self.wait(ledger::entry_places(&self.store, pid.clone()))?;
+            if places.is_empty() || !places.iter().all(|(file, copy)| !copy && !file.is_empty() && is_sandbox_path(Path::new(file), "")) {
+                continue;
+            }
+            let _held = self.guard();
+            for run in self.wait(ledger::runs_brief(&self.store, pid.clone()))? {
+                self.wait(ledger::run_delete(&self.store, pid.clone(), s(&run["run_id"])))?;
+                dropped += 1;
+            }
+            self.wait(ledger::index_replace(&self.store, pid.clone(), Map::new()))?;
+            self.wait(ledger::watch_replace(&self.store, pid, Map::new()))?;
+        }
+        Ok(dropped)
     }
 
     /// While stored file text is over `cap` bytes, drop the oldest finished, unarchived
@@ -1213,6 +1329,11 @@ impl Journal for Ledger {
             writer.insert("ducky_name".into(), json!(name));
         }
         let pid = project_id(&record.project_root);
+        // A sandbox copy's write (an outside agent's, in the ledger of the repo it copies):
+        // listed with that project's runs, but it changed no project file, so it moves no
+        // last-writer stamp, meets no conflict and never reverts.
+        // (An empty path is no file: `real_path` would read it as the working folder.)
+        let sandbox = !record.abs_path.as_os_str().is_empty() && is_sandbox_path(&record.abs_path, "");
         let held = self.guard();
         let mut index = self.wait(ledger::index_get(&self.store, pid.clone()))?;
         if run_id.is_empty() {
@@ -1233,9 +1354,12 @@ impl Journal for Ledger {
             }
         };
         let first_write = entries(&run).is_empty();
-        let conflict = self.detect_conflict(&pid, &index, &run, record, at)?;
-        let entry = self.make_entry(&run, record, &conflict, at)?;
-        if record.outcome == OK {
+        let conflict = if sandbox { Value::Null } else { self.detect_conflict(&pid, &index, &run, record, at)? };
+        let mut entry = self.make_entry(&run, record, &conflict, at)?;
+        if sandbox {
+            entry["sandbox"] = json!(true);
+        }
+        if record.outcome == OK && !sandbox {
             for prev in run["entries"].as_array_mut().into_iter().flatten() {
                 if prev["path"] == record.path.as_str() && truthy(&prev["reverted"]) {
                     prev["reverted"] = json!(false);
@@ -1247,7 +1371,7 @@ impl Journal for Ledger {
             }
         }
         let answer = json!({"run_id": run_id, "seq": entry["seq"], "in_lane": entry["in_lane"], "conflict": conflict, "outcome": entry["outcome"]});
-        if TEXT_OPS.contains(&record.op.as_str()) && record.outcome == OK {
+        if TEXT_OPS.contains(&record.op.as_str()) && record.outcome == OK && !sandbox {
             run["seen"][record.path.as_str()] = json!({"hash": record.after_hash, "ts": entry["ts"]});
         }
         if let Some(list) = run["entries"].as_array_mut() {
@@ -1255,9 +1379,11 @@ impl Journal for Ledger {
         } else {
             run["entries"] = json!([entry]);
         }
-        Self::apply_index(&mut index, record, &run_id, &writer, at);
         self.save_run(&pid, &run)?;
-        self.wait(ledger::index_replace(&self.store, pid.clone(), index))?;
+        if !sandbox {
+            Self::apply_index(&mut index, record, &run_id, &writer, at);
+            self.wait(ledger::index_replace(&self.store, pid.clone(), index))?;
+        }
         drop(held);
         let mut warning = Self::conflict_warning(record, &conflict);
         let conv_id = record.ctx.as_ref().map_or_else(|| field(&writer, "conv_id"), |ctx| ctx.conv_id.clone());
@@ -1523,6 +1649,87 @@ mod tests {
             ["archived", "oldest", "newest"].map(|rid| ledger.load_run("isle", rid).unwrap().is_some())
         });
         assert_eq!(alive, [true, false, true]);
+    }
+
+    /// A finished run in `pid` whose one write landed at `abs_path` (a sandbox copy's: `copy`).
+    fn run_at(ledger: &Ledger, pid: &str, run_id: &str, abs_path: &Path, copy: bool) {
+        let mut entry = json!({"seq": 1, "ts": 1.0, "path": "a.txt", "abs_path": abs_path.to_string_lossy(), "op": "write", "outcome": "ok"});
+        if copy {
+            entry["sandbox"] = json!(true);
+        }
+        ledger.save_run(pid, &json!({"run_id": run_id, "conv_id": "c", "status": "done", "started": now(), "entries": [entry]})).unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_sandbox_copys_write_is_listed_never_stamped_and_never_reverted() {
+        let fx = fixture("sandbox-copy");
+        let root = fx.root();
+        std::fs::write(root.join("Content/a.txt"), "the project's\n").unwrap();
+        let w = fx.writer();
+        let (ledger, r) = (fx.ledger.clone(), root.clone());
+        let (run, stamp, one, all) = fx.blocking(move || {
+            let writer = json!({"source": "agent", "run_id": "r1", "conv_id": "c1"}).as_object().cloned().unwrap();
+            let copy = crate::files::paths::sandboxes_root().join("c1").join("work").join("copy").join("Content").join("a.txt");
+            let record = WriteRecord {
+                op: "write".into(), path: "Content/a.txt".into(), from_path: String::new(), before: String::new(), after: "copy\n".into(),
+                before_hash: String::new(), after_hash: content_hash("copy\n"), existed_before: true, tool: "Edit".into(), writer,
+                ctx: Some(Ctx { run_id: "r1".into(), ..Ctx::agent("c1") }), ts: 0.0, lines_added: 1, lines_removed: 0,
+                decision: crate::files::writer::Decision::allow(), project_root: r.clone(), abs_path: copy, trash_token: String::new(),
+                outcome: OK.into(), reason: String::new(),
+            };
+            ledger.record(&record).unwrap();
+            let run = ledger.get_run(&r, "r1").unwrap();
+            let stamp = ledger.index_stamp("Content/a.txt", &r).unwrap();
+            let one = ledger.revert_entry(&w, &r, "r1", 1, false, &Map::new(), false).unwrap();
+            (run, stamp, one, ledger.revert_run(&w, &r, "r1", false, &Map::new(), "").unwrap())
+        });
+        assert_eq!((run["entries"][0]["sandbox"].clone(), run["entries"][0]["conflict"].clone()), (json!(true), Value::Null));
+        assert!(stamp.is_none(), "a copy's write moved the project's stamp: {stamp:?}");
+        assert_eq!((one["ok"].clone(), one["errors"].clone()), (json!(false), json!([SANDBOX_COPY])));
+        assert_eq!(all["reverted"], json!([]), "{all}");
+        assert_eq!(std::fs::read_to_string(root.join("Content/a.txt")).unwrap(), "the project's\n");
+        assert_eq!(status_from_applied(&run), STATUS_DONE);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn the_ledger_lists_every_projects_runs_and_reads_any_but_reverts_only_the_open_ones() {
+        let fx = fixture("everywhere");
+        let root = fx.root();
+        let w = Arc::new(fx.writer());
+        let (ledger, r) = (fx.ledger.clone(), root.clone());
+        let (listed, found, refused, archived, left) = fx.blocking(move || {
+            w.apply_now(write("Content/a.txt", "here\n", "c1", "r1")).unwrap();
+            run_at(&ledger, "Other_0123456789abcdef", "r2", Path::new("C:/Other/a.txt"), false);
+            let listed = ledger.list_all_runs(&r, "", &[], 50, Some(false)).unwrap();
+            let found = ledger.find_run(&r, "r2").unwrap();
+            let refused = ledger.revert_run(&w, &r, "r2", false, &Map::new(), "").unwrap_err();
+            let archived = ledger.set_archived_everywhere(&r, "", &[], "", true).unwrap();
+            (listed, found, refused, archived, ledger.list_all_runs(&r, "", &[], 50, Some(false)).unwrap())
+        });
+        let rows: Vec<(Value, Value, Value)> = listed.iter().map(|run| (run["run_id"].clone(), run["project_name"].clone(), run["open_project"].clone())).collect();
+        assert_eq!(rows, vec![(json!("r2"), json!("Other"), json!(false)), (json!("r1"), json!("Isle"), json!(true))]);
+        assert_eq!(found["entries"][0]["path"], json!("a.txt"));
+        assert!(refused.contains("not found"), "{refused}");
+        // r1 is still running: never archived; the other project's finished run is.
+        assert_eq!((archived["updated"].clone(), left.len()), (json!(1), 1));
+    }
+
+    #[test]
+    fn a_sandbox_folders_own_ledger_is_dropped_and_a_project_with_copies_stays() {
+        let fx = fixture("sandbox-ledgers");
+        let ledger = fx.ledger.clone();
+        let left = fx.blocking(move || {
+            let sandbox = crate::files::paths::sandboxes_root().join("c1").join("work").join("mem2").join("a.txt");
+            run_at(&ledger, "mem2_0123456789abcdef", "old", &sandbox, false);
+            run_at(&ledger, "Repo_0123456789abcdef", "copy", &sandbox, true);
+            run_at(&ledger, "Repo_0123456789abcdef", "real", Path::new("C:/Repo/a.txt"), false);
+            let out = ledger.prune_all(30, 300).unwrap();
+            assert_eq!(out["removed_runs"], json!(1), "{out}");
+            ["old", "copy", "real"].map(|rid| ledger.load_run(if rid == "old" { "mem2_0123456789abcdef" } else { "Repo_0123456789abcdef" }, rid).unwrap().is_some())
+        });
+        assert_eq!(left, [false, true, true]);
     }
 
     /// The perf budget `tests/perf/test_db_growth.py` runs (`--ignored`): 2,000 entries in 10
