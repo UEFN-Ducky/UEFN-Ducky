@@ -522,22 +522,19 @@ class _TurnCheckpoint:
         with self._save_lock:  # a save under way ends first; a later one sees _closed
             pass
 
-    def _flush_soon(self, *, at_once: bool = False) -> None:
-        """Save on the timer thread, at most once per window (``at_once``: now), with the
-        blocks as they are when it fires (latest wins). The thread reading the agent's
-        output never waits on the database or DPAPI."""
-        if at_once and self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
+    def _flush_soon(self) -> None:
+        """Save on the timer thread, at most once per window, with the blocks as they are
+        when it fires (latest wins). The thread reading the agent's output never waits
+        on the database or DPAPI."""
         if self._timer is None and not self._closed:
-            wait = 0.0 if at_once else max(0.0, _CHECKPOINT_EVERY_S - (time.monotonic() - self._last))
+            wait = max(0.0, _CHECKPOINT_EVERY_S - (time.monotonic() - self._last))
             self._timer = threading.Timer(wait, self._trailing)
             self._timer.daemon = True
             self._timer.start()
 
     def _trailing(self) -> None:
-        with self._lock:
-            self._timer = None
+        # flush() clears the timer in the same hold of the lock that copies the blocks: an
+        # event between the two would start a second save of the same blocks.
         self.flush(force=True)
 
     def seed(self) -> None:
@@ -614,7 +611,8 @@ class _TurnCheckpoint:
             # The person's message, handed over with the last tool's result (steer.py).
             after = next((b.get("id") for b in reversed(self.blocks) if b.get("type") == "tool_call"), "")
             self.blocks.append({"type": "user", "text": text, "after": str(after or "")})
-            self._flush_soon(at_once=True)
+            # Saved at once, here: rare, and the Rust twin (cli/runner/checkpoint.rs) does the same.
+            self.flush(force=True)
         elif t in ("text_delta", "text") and text:
             if self.blocks and self.blocks[-1].get("type") == "text":
                 self.blocks[-1]["text"] = (self.blocks[-1].get("text") or "") + text

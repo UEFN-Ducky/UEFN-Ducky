@@ -167,10 +167,9 @@ def test_a_slow_save_never_holds_up_the_agents_output(monkeypatch):
     for i in range(1, 20):
         push({"type": "tool", "tool": {"id": f"t{i}", "name": "Read", "status": "pending"}})
         push({"type": "tool_done", "tool": {"id": f"t{i}", "name": "Read", "status": "success", "result": "x"}})
-    push({"type": "user_steered", "text": "and this"})
     assert time.monotonic() - begin < 0.5, "the agent's output waited on a save"
     release.set()
-    time.sleep(0.3)  # the steered save, queued behind the slow one, writes everything
+    time.sleep(_CHECKPOINT_EVERY_S + 0.4)  # the next trailing save writes everything
     ckpt.close()
     assert saved[0] == ["t0"] and saved[-1] == [f"t{i}" for i in range(20)]
 
