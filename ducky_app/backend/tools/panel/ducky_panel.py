@@ -42,13 +42,13 @@ from backend.tools.panel.spawn_nesting import (  # noqa: F401  (test_groups read
     _seat_leads, _spawn_parent_folder,
 )
 
+from backend.tools.panel.chat_history import (  # test_plugins_tools reads _serialize_messages here
+    MAX_MESSAGE_CHARS as _MAX_MESSAGE_CHARS, MAX_READ_MESSAGES as _MAX_READ_MESSAGES,
+    search_rows as _search_rows, serialize_messages as _serialize_messages, serialize_rows as _serialize_rows,
+    truncate_text as _truncate_text,
+)
+
 _status_state = ListenerStatusState()
-_MAX_MESSAGE_CHARS = 8000
-_MAX_READ_MESSAGES = 80
-_MAX_TOOL_ARGS_CHARS = 2000
-# A search answers this many hits, newest first, each this many characters each side of it.
-_MAX_HITS = 30
-_SNIPPET_CHARS = 300
 
 
 def _project_root() -> str:
@@ -98,115 +98,6 @@ def _resolve_project_root_arg(project: str) -> str:
     raise ValueError(
         f"Unknown project {project!r}. Known projects: {names} — see ducky_list_projects."
     )
-
-
-def _truncate_text(text: str, limit: int = _MAX_MESSAGE_CHARS) -> str:
-    text = str(text or "")
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1] + "…"
-
-
-def _tool_result_text(block: dict[str, Any]) -> str:
-    """What a tool call answered, as text."""
-    result = block.get("result")
-    data = result.get("data") if isinstance(result, dict) else None
-    if isinstance(data, str) and data:
-        return data
-    llm = block.get("llm_content")
-    return llm if isinstance(llm, str) and llm else json.dumps(result, ensure_ascii=False)
-
-
-def _serialize_rows(rows: list[tuple[int, dict[str, Any]]]) -> list[dict[str, Any]]:
-    """Paging back: each row with its ``index``, its text, and each tool call with its
-    arguments and result."""
-    out: list[dict[str, Any]] = []
-    for index, m in rows:
-        content = m.get("content", "")
-        if isinstance(content, str) and content.strip():
-            out.append({"index": index, "role": str(m.get("role", "")), "content": _truncate_text(content), "ts": m.get("ts")})
-        for block in m.get("blocks") or []:
-            if block.get("type") != "tool_call":
-                continue
-            out.append({
-                "index": index, "role": "tool", "name": block.get("name", "?"), "status": block.get("status", "?"),
-                "arguments": _truncate_text(json.dumps(block.get("arguments"), ensure_ascii=False), _MAX_TOOL_ARGS_CHARS),
-                "result": _truncate_text(_tool_result_text(block)), "ts": m.get("ts"),
-            })
-    return out
-
-
-def _message_fields(m: dict[str, Any]) -> list[tuple[str, str]]:
-    """What a search reads of one message: ``(where, text)``."""
-    out: list[tuple[str, str]] = []
-    content = m.get("content")
-    if isinstance(content, str) and content:
-        out.append(("content", content))
-    for block in m.get("blocks") or []:
-        kind = block.get("type") if isinstance(block.get("type"), str) else ""
-        if kind == "tool_call":
-            name = block.get("name") if isinstance(block.get("name"), str) else ""
-            out.append((f"tool {name} arguments", f"{name} {json.dumps(block.get('arguments'), ensure_ascii=False)}"))
-            out.append((f"tool {name} result", _tool_result_text(block)))
-        elif isinstance(block.get("text"), str) and block["text"]:
-            out.append((kind, block["text"]))
-    return out
-
-
-def _lower_chars(text: str) -> str:
-    """Each character lowercased to one character, so a hit's position is the text's."""
-    return "".join((c.lower() or c)[0] for c in text)
-
-
-def _snippet(text: str, needle: str) -> str | None:
-    """The first case-insensitive ``needle`` (lowercased) in ``text``, with ``_SNIPPET_CHARS`` each side."""
-    if not needle or len(needle) > len(text):
-        return None
-    at = _lower_chars(text).find(needle)
-    if at < 0:
-        return None
-    start, end = max(0, at - _SNIPPET_CHARS), min(len(text), at + len(needle) + _SNIPPET_CHARS)
-    return ("…" if start > 0 else "") + text[start:end] + ("…" if end < len(text) else "")
-
-
-def _search_rows(messages: list[dict[str, Any]], query: str, before: int) -> tuple[list[dict[str, Any]], int]:
-    """The messages before ``before`` that say ``query``, newest first (at most ``_MAX_HITS``),
-    and the lowest index searched."""
-    needle = _lower_chars(query)
-    hits: list[dict[str, Any]] = []
-    for index in range(before - 1, -1, -1):
-        if len(hits) == _MAX_HITS:
-            return hits, index + 1
-        m = messages[index]
-        for place, text in _message_fields(m):
-            found = _snippet(text, needle)
-            if found is not None:
-                role = "tool" if place.startswith("tool ") else str(m.get("role", ""))
-                hits.append({"index": index, "role": role, "where": place, "snippet": found, "ts": m.get("ts")})
-                break
-    return hits, 0
-
-
-def _serialize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for m in messages[-_MAX_READ_MESSAGES:]:
-        role = str(m.get("role", ""))
-        content = m.get("content", "")
-        if isinstance(content, str) and content.strip():
-            out.append({"role": role, "content": _truncate_text(content), "ts": m.get("ts")})
-            continue
-        for block in m.get("blocks") or []:
-            if block.get("type") != "tool_call":
-                continue
-            out.append(
-                {
-                    "role": "tool",
-                    "name": block.get("name", "?"),
-                    "status": block.get("status", "?"),
-                    "ts": m.get("ts"),
-                }
-            )
-    return out
 
 
 _DESC_TRUNC = 200

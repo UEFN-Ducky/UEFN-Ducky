@@ -130,7 +130,8 @@
   "viewport_w=0.0",
   "viewport_h=0.0",
   "visible=True",
-  "why=''"
+  "why=''",
+  "holes=None"
  ],
  "browser_pane_snapshot": [
   "pane_id"
