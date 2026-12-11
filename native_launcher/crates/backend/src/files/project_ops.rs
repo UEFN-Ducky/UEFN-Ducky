@@ -128,6 +128,12 @@ impl<'a> Ops<'a> {
         Ops { writer, root, folder, ctx, meta: Map::new() }
     }
 
+    /// Changes in another folder the writer reaches (another project, a chat's own sandbox),
+    /// as a plain folder.
+    pub fn at(writer: &'a Writer, root: &Path, ctx: Option<Ctx>) -> Self {
+        Ops { writer, root: real_path(root), folder: true, ctx, meta: Map::new() }
+    }
+
     /// Changes credited as `meta` (`identity.current_writer`).
     pub fn with_meta(mut self, meta: Map<String, Value>) -> Self {
         self.meta = meta;
@@ -552,6 +558,25 @@ mod tests {
         assert!(ops.restore(gone["trash_token"].as_str().unwrap()).is_err());
         assert_eq!(ops.delete("/").unwrap_err(), "Cannot change the project folder itself.");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn another_folder_deletes_into_the_undo_trash_and_restores() {
+        let (root, other) = (island("open"), island("other"));
+        fs::write(other.join("probe.txt"), "x").unwrap();
+        // As `Access` builds it: another project or the chat's sandbox is one of its other roots.
+        let w = Writer { other_roots: vec![other.clone()], ..writer(&root) };
+        let ops = Ops::at(&w, &other, None);
+        let gone = ops.delete("probe.txt").unwrap();
+        assert_eq!(gone["path"], "probe.txt");
+        assert!(!other.join("probe.txt").exists());
+        assert_eq!(ops.restore(gone["trash_token"].as_str().unwrap()).unwrap()["path"], "probe.txt");
+        assert_eq!(fs::read_to_string(other.join("probe.txt")).unwrap(), "x");
+        assert_eq!(ops.delete(".").unwrap_err(), "Cannot change the project folder itself.");
+        let _ = fs::remove_dir_all(ops.trash_root());
+        for dir in [&root, &other] {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     use crate::files::editor::tests::StandIn;

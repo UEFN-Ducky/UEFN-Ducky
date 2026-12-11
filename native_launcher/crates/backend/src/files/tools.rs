@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use super::editor::{Editor, Uefn};
 use super::ignore::require_ai_path_operation;
 use super::journal::Ledger;
-use super::paths::{island_root, pyrepr};
+use super::paths::{island_root, pyrepr, real_path, rel_from_root};
 use super::project_ops::Ops;
 use super::verse_templates;
 use super::writer::{self, Decision, WriteError, Writer};
@@ -64,6 +64,21 @@ impl Call {
     pub(super) fn ops(&self) -> Ops<'_> {
         let folder = !has_uefnproject(&island_root(&self.writer.root));
         Ops::new(&self.writer, folder, self.writing.ctx.clone()).with_meta(self.meta.clone())
+    }
+
+    /// `ops` of the root that holds `full`: the open project, or another root the write tools
+    /// reach (another project, this chat's own sandbox). Dec 11 2026: a sandbox file could be
+    /// written but not deleted ("Outside the open project, so read-only here").
+    pub(super) fn ops_for(&self, full: &std::path::Path) -> Ops<'_> {
+        let ops = self.ops();
+        if ops.rel_in(full).is_some() {
+            return ops;
+        }
+        let real = real_path(full);
+        match self.writer.other_roots.iter().find(|root| rel_from_root(&real, &real_path(root)).is_some()) {
+            Some(root) => Ops::at(&self.writer, root, self.writing.ctx.clone()).with_meta(self.meta.clone()),
+            None => ops,
+        }
     }
 }
 
@@ -133,7 +148,7 @@ pub async fn workspace_move_file(args: Value, identity: Value) -> Value {
             let across = src_parent != dst_parent;
             let paths = if across { vec![src.clone(), intermediate.clone(), dst.clone()] } else { vec![src.clone(), dst.clone()] };
             allowed(writer.preflight("move", &paths, "workspace_move_file", call.writing.ctx.clone()))?;
-            let ops = call.ops();
+            let ops = call.ops_for(&full_src);
             let (mut path, mut via) = (rel_in(&ops, &full_src)?, Value::Null);
             if across {
                 require_ai_path_operation(&writer.ignore, &writer.protected, &full_src, Some(&access.resolve(&intermediate)?))?;
@@ -167,7 +182,7 @@ pub async fn workspace_delete_file(args: Value, identity: Value) -> Value {
         blocking(move || {
             let full = call.writing.access.resolve(&rel)?;
             require_ai_path_operation(&call.writer.ignore, &call.writer.protected, &full, None)?;
-            let ops = call.ops();
+            let ops = call.ops_for(&full);
             let done = ops.delete(&rel_in(&ops, &full)?)?;
             let mut out = json!({"path": done["path"], "deleted": true, "restorable": true});
             if !done["via"].is_null() {
