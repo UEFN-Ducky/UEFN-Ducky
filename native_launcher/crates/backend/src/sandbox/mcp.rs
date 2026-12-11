@@ -212,7 +212,12 @@ fn stdio_target(sandbox: &Path, conv_id: &str, command: &str, cwd: &str) -> Resu
     if !exe.is_absolute() {
         exe = sandbox.join("work").join(exe);
     }
-    if !exe.exists() || !paths::is_sandbox_path(&exe, conv_id) {
+    // A path that is not there says so: "must be inside the sandbox" sent agents hunting for
+    // a refusal (Dec 11 2026: a Windows build has its bridge only in host\).
+    if !exe.is_file() {
+        return Err(format!("No program at {}.", exe.to_string_lossy()));
+    }
+    if !paths::is_sandbox_path(&exe, conv_id) {
         return Err(format!("command must be a program inside this chat's sandbox: {}", exe.to_string_lossy()));
     }
     let workdir = if cwd.is_empty() { exe.parent().map(Path::to_path_buf).unwrap_or_default() } else { PathBuf::from(cwd) };
@@ -287,6 +292,15 @@ mod tests {
         assert_eq!(answer_to(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, 2), None);
         assert_eq!(answer_to(r#"{"jsonrpc":"2.0","method":"notifications/x"}"#, 2), None);
         assert_eq!(answer_to(r#"{"id":2,"error":{"code":-1,"message":"nope"}}"#, 2), Some(Err("McpError: nope".into())));
+    }
+
+    #[test]
+    fn a_missing_program_is_named_missing() {
+        let sandbox = paths::root().join("chat-mcp-1");
+        let missing = sandbox.join("work").join("dist").join("UEFN-Ducky-Bridge.exe");
+        let said = stdio_target(&sandbox, "chat-mcp-1", &missing.to_string_lossy(), "").unwrap_err();
+        assert_eq!(said, format!("No program at {}.", missing.to_string_lossy()));
+        assert_eq!(stdio_target(&sandbox, "chat-mcp-1", "dist/x.exe", "").unwrap_err(), format!("No program at {}.", sandbox.join("work").join("dist/x.exe").to_string_lossy()));
     }
 
     #[test]

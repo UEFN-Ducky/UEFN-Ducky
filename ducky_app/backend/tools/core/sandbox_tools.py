@@ -215,7 +215,7 @@ def sandbox_http(port: int, method: str = "GET", path: str = "/", body: Any = No
 def sandbox_mcp(command: str = "", args: list[str] | None = None, url: str = "", calls: list[dict] | None = None,
                 list_tools: bool = False, env: dict[str, str] | None = None, pretty: bool = False) -> str:
     """Call tools on an MCP server the sandbox runs, in one session: start one (command = a
-    program inside the sandbox, e.g. a test Ducky's UEFN-Ducky-Bridge.exe with args
+    program inside the sandbox, e.g. a test Ducky's host/UEFN-Ducky-Bridge.exe with args
     ["bridge", "--port", "<its UEFN_DUCKY_PORT>"] and env {"UEFN_DUCKY_PANEL_PORT": ..., "DUCKY_CONV_ID": ...})
     or reach one at url on a port the sandbox owns. calls = [{"tool": name, "arguments": {...}}, ...].
     Pictures a tool returns are saved in this chat. Asks first when it starts a program."""

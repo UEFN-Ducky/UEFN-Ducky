@@ -98,7 +98,7 @@ in a real app, beside the person's running Ducky:
    "welcome_ducky_offered": true, "starter_llm_gateways_seeded": true}'})`. Its panel API is on
    UEFN_DUCKY_PANEL_PORT minus one; its window opens on the person's screen.
 5. Make a chat: `sandbox_http(<panel port - 1>, "POST", "__panel_api/create_conversation", {"args": {"folder_id": ""}})`.
-   Drive it like an IDE agent does: `sandbox_mcp(command="ducky-test/dist/UEFN-Ducky-<v>/UEFN-Ducky-Bridge.exe",
+   Drive it like an IDE agent does: `sandbox_mcp(command="ducky-test/dist/UEFN-Ducky-<v>/host/UEFN-Ducky-Bridge.exe",
    args=["bridge", "--port", "<UEFN_DUCKY_PORT>"], env={"UEFN_DUCKY_PANEL_PORT": "<port>", "DUCKY_CONV_ID": "<chat id>"},
    calls=[{"tool": "ducky_rename_self", "arguments": {"title": "Test"}}, {"tool": "<the tool you changed>", ...}])`
    (a new chat must call ducky_rename_self first). A plugin changed: copy the new file in, then

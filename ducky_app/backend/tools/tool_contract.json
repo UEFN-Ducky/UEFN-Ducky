@@ -6157,7 +6157,7 @@
   }
  },
  "sandbox_mcp": {
-  "description": "Call tools on an MCP server the sandbox runs, in one session: start one (command = a\nprogram inside the sandbox, e.g. a test Ducky's UEFN-Ducky-Bridge.exe with args\n[\"bridge\", \"--port\", \"<its UEFN_DUCKY_PORT>\"] and env {\"UEFN_DUCKY_PANEL_PORT\": ..., \"DUCKY_CONV_ID\": ...})\nor reach one at url on a port the sandbox owns. calls = [{\"tool\": name, \"arguments\": {...}}, ...].\nPictures a tool returns are saved in this chat. Asks first when it starts a program.",
+  "description": "Call tools on an MCP server the sandbox runs, in one session: start one (command = a\nprogram inside the sandbox, e.g. a test Ducky's host/UEFN-Ducky-Bridge.exe with args\n[\"bridge\", \"--port\", \"<its UEFN_DUCKY_PORT>\"] and env {\"UEFN_DUCKY_PANEL_PORT\": ..., \"DUCKY_CONV_ID\": ...})\nor reach one at url on a port the sandbox owns. calls = [{\"tool\": name, \"arguments\": {...}}, ...].\nPictures a tool returns are saved in this chat. Asks first when it starts a program.",
   "input": {
    "properties": {
     "args": {
