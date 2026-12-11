@@ -25,30 +25,54 @@ pub fn float_repr(value: f64) -> String {
     }
 }
 
+/// Python's separators and float digits for serde_json's serializer.
+struct Py;
+
+impl Formatter for Py {
+    fn write_f64<W: ?Sized + io::Write>(&mut self, w: &mut W, value: f64) -> io::Result<()> {
+        w.write_all(float_repr(value).as_bytes())
+    }
+    fn begin_array_value<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        if first { Ok(()) } else { w.write_all(b", ") }
+    }
+    fn begin_object_key<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        if first { Ok(()) } else { w.write_all(b", ") }
+    }
+    fn begin_object_value<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        w.write_all(b": ")
+    }
+}
+
 /// `json.dumps(value, ensure_ascii=False)`: `", "` between items, `": "` after keys and
 /// floats as Python prints them, so a message hashes the same whichever backend saved it.
 /// ponytail: an integer past 64 bits is read as a float (Python keeps every digit), and
 /// NaN / Infinity, which Python writes, do not parse here.
 pub fn dumps(value: &Value) -> String {
-    struct Py;
-    impl Formatter for Py {
-        fn write_f64<W: ?Sized + io::Write>(&mut self, w: &mut W, value: f64) -> io::Result<()> {
-            w.write_all(float_repr(value).as_bytes())
-        }
-        fn begin_array_value<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
-            if first { Ok(()) } else { w.write_all(b", ") }
-        }
-        fn begin_object_key<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
-            if first { Ok(()) } else { w.write_all(b", ") }
-        }
-        fn begin_object_value<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
-            w.write_all(b": ")
-        }
-    }
     let mut out = Vec::new();
     // Writing a Value into a Vec cannot fail.
     let _ = serde::Serialize::serialize(value, &mut Serializer::with_formatter(&mut out, Py));
     String::from_utf8(out).unwrap_or_default()
+}
+
+/// The first `max_bytes` of [`dumps`], and nothing past them is ever written out (a 5 MB
+/// argument previewed in a line). The cut may split a character: read it with
+/// `String::from_utf8_lossy`.
+pub fn dumps_head(value: &Value, max_bytes: usize) -> Vec<u8> {
+    struct Head(Vec<u8>, usize);
+    impl io::Write for Head {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let room = self.1 - self.0.len();
+            self.0.extend_from_slice(&buf[..buf.len().min(room)]);
+            // Full: the serializer stops here.
+            if buf.len() > room { Err(io::ErrorKind::WriteZero.into()) } else { Ok(buf.len()) }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut head = Head(Vec::new(), max_bytes);
+    let _ = serde::Serialize::serialize(value, &mut Serializer::with_formatter(&mut head, Py));
+    head.0
 }
 
 /// `json.dumps(value)`: [`dumps`] with everything outside printable ASCII as `\uXXXX`
