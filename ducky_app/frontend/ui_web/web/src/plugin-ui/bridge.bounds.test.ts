@@ -98,6 +98,32 @@ it("a plugin panel that shows leaves the page of a Browser tab on screen alone",
   api.browser_pane_list.mockImplementation(async () => ({ panes: [] }));
 });
 
+function box(r: { x: number; y: number; width: number; height: number }, parent: Element = document.body): HTMLDivElement {
+  const el = document.createElement("div");
+  parent.appendChild(el);
+  el.getBoundingClientRect = () => ({ ...r, top: r.y, left: r.x, right: r.x + r.width, bottom: r.y + r.height, toJSON: () => ({}) }) as DOMRect;
+  return el;
+}
+
+it("the tour card over the page is cut out of it; the page stays up", async () => {
+  // Dec 11 2026: the tour card (a full-window role=dialog layer) hid the page for a snapshot,
+  // and when that failed the live page stayed drawn on top of the card.
+  const el = frame();
+  const tour = box({ x: 0, y: 0, width: 2000, height: 2000 });
+  tour.setAttribute("role", "dialog");
+  box({ x: 0, y: 0, width: 2000, height: 2000 }, tour); // the dim layer: shows the page through
+  box({ x: 300, y: 50, width: 340, height: 170 }, tour); // the card
+  document.elementFromPoint = () => el;
+  const tab = "plugin:browser:tour"; // its own cover state: the other tests' is still fresh
+  beginBrowserPaneMount(tab);
+  pushBrowserPaneBounds(tab, el);
+  await vi.advanceTimersByTimeAsync(0);
+  const call = api.browser_pane_set_bounds.mock.calls.at(-1) as unknown[];
+  hideBrowserPaneOnUnmount(tab);
+  expect(call[7]).toBe(true);
+  expect(call[9]).toEqual([[300, 50, 340, 170]]);
+});
+
 it("a sub-pixel jitter sends nothing; a moved pane sends once", async () => {
   const el = frame();
   document.elementFromPoint = () => el;

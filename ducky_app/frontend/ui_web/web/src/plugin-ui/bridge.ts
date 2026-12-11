@@ -180,7 +180,10 @@ function asFiniteNumber(v: unknown): number {
  * window resizes and layout shifts track at rAF speed with no bridge round-trip.
  */
 type PaneInset = { left: number; top: number; right: number; bottom: number; visible: boolean };
-const paneInsets = new Map<string, { iframe: HTMLIFrameElement; inset: PaneInset }>();
+/** x, y, width, height in CSS px. */
+type Hole = [number, number, number, number];
+/** `holes`: the panel's own popups over its page (its address bar's list), in iframe px. */
+const paneInsets = new Map<string, { iframe: HTMLIFrameElement; inset: PaneInset; holes?: Hole[] }>();
 const lastSentBounds = new Map<string, { key: string; at: number }>();
 
 /** Panes a panel opened or pinned (`browser.open` / `browser.bounds`): only an editor tab
@@ -296,7 +299,7 @@ const COVER_CHECK_MS = 120;
 /** How long the live page may stay up while its snapshot is on the way. */
 const SNAPSHOT_WAIT_MS = 300;
 
-type CoverState = { covered: boolean; checkedAt: number; since: number; shot: "none" | "pending" | "shown" | "failed"; by: string };
+type CoverState = { covered: boolean; checkedAt: number; since: number; shot: "none" | "pending" | "shown" | "failed"; by: string; holes: Hole[] };
 const coverStates = new Map<string, CoverState>();
 
 export function paneCoveredByHtml(
@@ -345,6 +348,45 @@ export function paneCoverer(
   return "";
 }
 
+/** A layer over this share of the pane is a cover (a dialog's dim layer), not a hole. */
+const FULL_COVER = 0.9;
+
+/** Ducky's own UI over the pane as rects cut out of the native page (CSS px on the app page),
+ * so a menu, the tour card or a tooltip shows and the page around it stays live. A layer over
+ * (nearly) the whole pane counts by its children (the tour's card, a dialog's box); null when
+ * even those cover it all: then the page hides and its snapshot stands in, as before. */
+export function paneHoles(iframe: HTMLIFrameElement, x: number, y: number, w: number, h: number): Hole[] | null {
+  const holes: Hole[] = [];
+  const seen = new Set<Element>();
+  let full = false;
+  const add = (el: Element, depth: number): void => {
+    if (seen.has(el) || el.contains(iframe) || !painted(el)) return;
+    seen.add(el);
+    const r = el.getBoundingClientRect();
+    const left = Math.max(r.left, x);
+    const top = Math.max(r.top, y);
+    const right = Math.min(r.right, x + w);
+    const bottom = Math.min(r.bottom, y + h);
+    if (right - left < 2 || bottom - top < 2) return;
+    if ((right - left) * (bottom - top) < FULL_COVER * w * h) {
+      holes.push([left, top, right - left, bottom - top]);
+    } else if (depth < 2 && el.children.length) {
+      for (const child of el.children) add(child, depth + 1);
+    } else if (el.children.length) {
+      full = true;
+    } // ponytail: an empty full-pane layer is a dim or a click shield: the page shows through it.
+  };
+  for (const px of [x + 3, x + w * 0.25, x + w / 2, x + w * 0.75, x + w - 3]) {
+    for (const py of [y + 3, y + h / 2, y + h - 3]) {
+      const hit = document.elementFromPoint(px, py);
+      if (!hit || hit === iframe || hit.contains(iframe) || hit.closest('[role="separator"]')) continue;
+      add(hit.closest(FLOATING_SELECTOR) ?? hit, 0);
+    }
+  }
+  for (const el of document.querySelectorAll(FLOATING_SELECTOR)) add(el, 0);
+  return holes.length ? holes.slice(0, 16) : full ? null : [];
+}
+
 /** A box in a panel's own coordinates moved onto the app page (the iframe's offset added). */
 export function panelBoxOnPage(iframe: HTMLIFrameElement | null | undefined, box: unknown): Record<string, number> | null {
   const b = (box && typeof box === "object" ? box : null) as Record<string, unknown> | null;
@@ -363,13 +405,16 @@ function showPaneUncovered(paneId: string, iframe: HTMLIFrameElement, x: number,
   const now = Date.now();
   let st = coverStates.get(paneId);
   if (!st) {
-    st = { covered: false, checkedAt: 0, since: 0, shot: "none", by: "" };
+    st = { covered: false, checkedAt: 0, since: 0, shot: "none", by: "", holes: [] };
     coverStates.set(paneId, st);
   }
   if (now - st.checkedAt >= COVER_CHECK_MS) {
     st.checkedAt = now;
     st.by = paneCoverer(iframe, x, y, w, h);
-    const covered = st.by !== "";
+    // Popups over part of the page are cut out of it (holes); only a cover of it all hides it.
+    const holes = st.by ? paneHoles(iframe, x, y, w, h) : [];
+    st.holes = holes ?? [];
+    const covered = st.by !== "" && holes === null;
     if (covered && !st.covered) {
       st.since = now;
       st.shot = "pending";
@@ -447,9 +492,13 @@ export function pushBrowserPaneBounds(tabId: string, iframe?: HTMLIFrameElement 
     : browserUiCoverDepth > 0 ? `ui_cover ${browserUiCoverDepth}`
     : !insetVisible ? "panel_hidden"
     : `covered_by ${coverStates.get(tabId)?.by || "?"}`;
+  const holes: Hole[] = !visible ? [] : [
+    ...(coverStates.get(tabId)?.holes ?? []),
+    ...(entry.holes ?? []).map(([hx, hy, hw, hh]): Hole => [rect.x + hx, rect.y + hy, hw, hh]),
+  ];
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const key = [x, y, w, h, vw, vh, visible ? 1 : 0]
+  const key = [x, y, w, h, vw, vh, visible ? 1 : 0, ...holes.flat()]
     .map((n) => Math.round(Number(n)))
     .join(",") + why;
   const last = lastSentBounds.get(tabId);
@@ -457,7 +506,7 @@ export function pushBrowserPaneBounds(tabId: string, iframe?: HTMLIFrameElement 
   if (last && last.key === key && now - last.at < BOUNDS_HEARTBEAT_MS) return;
   lastSentBounds.set(tabId, { key, at: now });
   void api
-    .browser_pane_set_bounds(tabId, x, y, w, h, vw, vh, visible, why)
+    .browser_pane_set_bounds(tabId, x, y, w, h, vw, vh, visible, why, holes)
     .then((res) => {
       // Remote deny / missing method → undefined. Do not retry every frame.
       if (res === undefined) return;
@@ -767,6 +816,11 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
     const h = asFiniteNumber(params.height);
     const iw = iframe.clientWidth;
     const ih = iframe.clientHeight;
+    // The panel's own popups over its page ({x, y, width, height} in iframe px): cut out of it.
+    const holes = (Array.isArray(params.holes) ? params.holes : [])
+      .map((r: Record<string, unknown>): Hole => [asFiniteNumber(r?.x), asFiniteNumber(r?.y), asFiniteNumber(r?.width), asFiniteNumber(r?.height)])
+      .filter(([, , hw, hh]: Hole) => hw > 0 && hh > 0)
+      .slice(0, 8);
     paneInsets.set(tabId, {
       iframe,
       inset: {
@@ -776,10 +830,12 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
         bottom: Math.max(ih - (y + h), 0),
         visible: params.visible !== false,
       },
+      holes,
     });
     setPaneUsed(tabId, true);
     pushBrowserPaneBounds(tabId, iframe);
-    return { ok: true };
+    // holes: this app cuts popups out of the page, so the panel keeps its page up under them.
+    return { ok: true, holes: true };
   },
   "browser.navigate": async (ctx, params) => {
     const api = getApi();

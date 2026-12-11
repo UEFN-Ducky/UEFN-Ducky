@@ -39,7 +39,7 @@ use webview2_com::{
 };
 use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, HBRUSH};
+use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject, SetWindowRgn, HBRUSH, RGN_DIFF};
 use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::SHCreateMemStream;
@@ -158,6 +158,36 @@ pub(super) fn place(css: [f64; 4], viewport: [f64; 2], client: (i32, i32)) -> (i
     };
     let r = |v: f64| v.round() as i32;
     (r(x * sx), r(y * sy), r(w * sx).max(1), r(h * sy).max(1))
+}
+
+/// Ducky's own UI over a pane (`holes`, CSS px on the app page) as rects inside the pane's
+/// host window (`pane` = its pixel rect in the window): left, top, right, bottom, clipped to
+/// the pane, empty ones dropped. The host is cut there, so the popup shows and the page
+/// around it stays live.
+pub(super) fn hole_rects(holes: &[[f64; 4]], pane: (i32, i32, i32, i32), viewport: [f64; 2], client: (i32, i32)) -> Vec<(i32, i32, i32, i32)> {
+    let (px, py, pw, ph) = pane;
+    holes
+        .iter()
+        .filter_map(|&hole| {
+            let (x, y, w, h) = place(hole, viewport, client);
+            let (l, t) = ((x - px).max(0), (y - py).max(0));
+            let (r, b) = ((x + w - px).min(pw), (y + h - py).min(ph));
+            (r > l && b > t).then_some((l, t, r, b))
+        })
+        .collect()
+}
+
+/// Holes as the page sends them: `[[x, y, w, h], ..]`, at most 16, junk skipped.
+pub(super) fn arg_holes(args: &[Value], i: usize) -> Vec<[f64; 4]> {
+    let Some(Value::Array(list)) = args.get(i) else { return Vec::new() };
+    list.iter()
+        .filter_map(|v| {
+            let a = v.as_array()?;
+            let n: Vec<f64> = a.iter().filter_map(Value::as_f64).filter(|f| f.is_finite()).collect();
+            (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| [n[0], n[1], n[2], n[3]])
+        })
+        .take(16)
+        .collect()
 }
 
 /// Do two panes' rects (CSS px in one page) share any room? A pane never placed has none.
@@ -331,6 +361,10 @@ struct Pane {
     viewport: [f64; 2],
     visible: bool,
     hidden_why: String,
+    /// Ducky's own UI over the page (CSS px on the app page): cut out of the host window.
+    holes: Vec<[f64; 4]>,
+    /// The host window has a region set (cleared once no hole is left).
+    clipped: bool,
     /// Focus on the next show (a new pane, a tab back), never on a move or a cover lift.
     take_focus: bool,
     /// When its page was last reloaded after its renderer died.
@@ -417,6 +451,7 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
             [arg_f64(args, 5), arg_f64(args, 6)],
             arg_bool(args, 7, true),
             &arg_str(args, 8),
+            arg_holes(args, 9),
         ),
         "browser_pane_navigate" => navigate(&arg_str(args, 0), &arg_str(args, 1)),
         "browser_pane_command" => match command(id, &arg_str(args, 0), &arg_str(args, 1), args.get(2)) {
@@ -535,6 +570,8 @@ fn open(pid: &str, url: &str, wid: &str) -> Value {
                 viewport: [0.0; 2],
                 visible: true,
                 hidden_why: String::new(),
+                holes: Vec::new(),
+                clipped: false,
                 take_focus: true,
                 reloaded: None,
                 behind_until: None,
@@ -572,9 +609,10 @@ fn open(pid: &str, url: &str, wid: &str) -> Value {
     with(|p| p.get(pid).map(|x| with_ok(x.state()))).unwrap_or_else(not_open)
 }
 
-fn set_bounds(pid: &str, css: [f64; 4], viewport: [f64; 2], show: bool, why: &str) -> Value {
+fn set_bounds(pid: &str, css: [f64; 4], viewport: [f64; 2], show: bool, why: &str, holes: Vec<[f64; 4]>) -> Value {
     let found = with(|p| {
         let x = p.get(pid)?;
+        x.holes = holes;
         let lifted = x.hidden_why.starts_with("covered_by") || x.hidden_why.starts_with("ui_cover");
         x.take_focus = x.take_focus || (show && !x.visible && !lifted);
         x.hidden_why = if show { String::new() } else if why.is_empty() { "hidden".into() } else { why.to_string() };
@@ -843,14 +881,15 @@ fn make_host(parent: HWND) -> Option<HWND> {
 
 /// Pin the pane to its CSS rect, draw it under the app's page for an agent, or hide it.
 fn apply(id: &str) {
-    let Some((host, ctrl, css, viewport, shown, behind, last, focus)) = with(|p| {
+    let Some((host, ctrl, css, viewport, shown, behind, last, focus, holes, clipped)) = with(|p| {
         let x = p.get(id)?;
         let (shown, behind) = (x.shown(), x.behind());
         let focus = shown && x.take_focus && x.controller.is_some();
         if focus {
             x.take_focus = false;
         }
-        Some((x.host, x.controller.clone(), x.css, x.viewport, shown, behind, x.last_size, focus))
+        let holes = if shown { x.holes.clone() } else { Vec::new() };
+        Some((x.host, x.controller.clone(), x.css, x.viewport, shown, behind, x.last_size, focus, holes, x.clipped))
     }) else {
         return;
     };
@@ -871,6 +910,24 @@ fn apply(id: &str) {
         // On screen: above the app's own WebView2. For an agent: under it, drawing unseen.
         let z = if shown { HWND_TOP } else { HWND_BOTTOM };
         let _ = SetWindowPos(host, Some(z), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        // Ducky's own popups over the page (a menu, the tour card, the address bar's list):
+        // the page is cut there and stays live around them. Until Dec 11 2026 any of them hid
+        // the whole page, or left it drawn on top when its snapshot failed.
+        let cut = hole_rects(&holes, (x, y, w, h), viewport, client);
+        if !cut.is_empty() {
+            let rgn = CreateRectRgn(0, 0, w, h);
+            for (l, t, r, b) in cut {
+                let hole = CreateRectRgn(l, t, r, b);
+                CombineRgn(Some(rgn), Some(rgn), Some(hole), RGN_DIFF);
+                let _ = DeleteObject(hole.into());
+            }
+            // The window owns the region from here on.
+            SetWindowRgn(host, Some(rgn), true);
+        } else if clipped {
+            SetWindowRgn(host, None, true);
+        }
+        let now_clipped = !holes.is_empty();
+        with(|p| p.get(id).map(|pane| pane.clipped = now_clipped));
         if let Some(c) = &ctrl {
             let _ = c.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
             let _ = c.SetIsVisible(true);
@@ -1548,6 +1605,28 @@ fn cookie_rows(list: &ICoreWebView2CookieList) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holes_cut_only_the_popup_out_of_the_pane() {
+        // Pane at 100,50 (200 x 100 px), window = page viewport (scale 1).
+        let pane = (100, 50, 200, 100);
+        let (vp, client) = ([800.0, 600.0], (800, 600));
+        // A menu over the pane's top-left corner, reaching outside it: clipped to the pane.
+        assert_eq!(hole_rects(&[[80.0, 40.0, 60.0, 30.0]], pane, vp, client), vec![(0, 0, 40, 20)]);
+        // A popup beside the pane cuts nothing.
+        assert!(hole_rects(&[[400.0, 50.0, 50.0, 50.0]], pane, vp, client).is_empty());
+        // At 150 % the CSS rect scales like the pane does.
+        let scaled = hole_rects(&[[100.0, 50.0, 20.0, 10.0]], (150, 75, 300, 150), vp, (1200, 900));
+        assert_eq!(scaled, vec![(0, 0, 30, 15)]);
+    }
+
+    #[test]
+    fn holes_arg_takes_rects_and_skips_junk() {
+        let args = vec![json!("p"), json!(0), json!(0), json!(0), json!(0), json!(0), json!(0), json!(true), json!(""),
+            json!([[1, 2, 3, 4], [1, 2], "x", [0, 0, 0, 5]])];
+        assert_eq!(arg_holes(&args, 9), vec![[1.0, 2.0, 3.0, 4.0]]);
+        assert!(arg_holes(&args, 10).is_empty());
+    }
 
     #[test]
     fn urls_normalize_like_the_python_pane() {

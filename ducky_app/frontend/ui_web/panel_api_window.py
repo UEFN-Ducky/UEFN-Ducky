@@ -326,9 +326,13 @@ class PanelApiWindowMixin:
         viewport_h: float = 0.0,
         visible: bool = True,
         why: str = "",
+        holes: list | None = None,
     ) -> dict[str, Any]:
         from frontend.ui_web import browser_overlay
 
+        # ponytail: holes (Ducky UI over the page) are cut only by the launcher's panes; the
+        # Python-hosted panes ignore them. Taken here so the page's extra argument never fails.
+        del holes
         return browser_overlay.set_bounds(
             str(pane_id or ""), float(x), float(y), float(width), float(height),
             float(viewport_w or 0.0), float(viewport_h or 0.0), bool(visible), str(why or ""),
