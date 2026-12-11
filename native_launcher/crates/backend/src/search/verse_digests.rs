@@ -151,7 +151,13 @@ pub fn build_index(path: &str, mtime: f64, lines: Vec<String>) -> Digest {
     Digest { path: path.to_string(), mtime, lines, decls, by_name, at }
 }
 
-static CACHE: LazyLock<Mutex<HashMap<String, Arc<Digest>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Parsed digests, least recently used first. Each holds its whole file as lines plus its
+/// declarations, and every island has its own copies: until Dec 10 2026 every island an
+/// agent looked up stayed for the whole run.
+/// ponytail: a scan of at most [`DIGESTS_KEPT`] entries.
+static CACHE: LazyLock<Mutex<Vec<(String, Arc<Digest>)>>> = LazyLock::new(Mutex::default);
+/// Two islands' digests (Verse, UnrealEngine, Fortnite and each island's own).
+const DIGESTS_KEPT: usize = 12;
 
 fn mtime_of(path: &Path) -> Option<f64> {
     Some(std::fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs_f64())
@@ -164,11 +170,21 @@ fn load_digest(path: &str) -> Option<Arc<Digest>> {
         return None;
     }
     let mtime = mtime_of(p)?;
-    if let Some(hit) = CACHE.lock().ok()?.get(path).filter(|d| d.mtime == mtime) {
-        return Some(hit.clone());
+    {
+        let mut kept = CACHE.lock().ok()?;
+        if let Some(at) = kept.iter().position(|(key, d)| key == path && d.mtime == mtime) {
+            let hit = kept.remove(at);
+            let found = Arc::clone(&hit.1);
+            kept.push(hit);
+            return Some(found);
+        }
     }
     let built = Arc::new(build_index(path, mtime, split_lines(&std::fs::read(p).ok()?)));
-    CACHE.lock().ok()?.insert(path.to_string(), built.clone());
+    let mut kept = CACHE.lock().ok()?;
+    kept.retain(|(key, _)| key != path);
+    kept.push((path.to_string(), Arc::clone(&built)));
+    let over = kept.len().saturating_sub(DIGESTS_KEPT);
+    kept.drain(..over);
     Some(built)
 }
 
@@ -691,6 +707,32 @@ mod tests {
         assert_eq!(modules(&place)["modules"][1], json!({"module": "Fortnite.Devices", "line": 10, "digest": "Fortnite.digest.verse"}));
         let page = types(&place, "CLASS", "fort", "", 1, 1);
         assert_eq!((page["total"].clone(), page["truncated"].clone(), page["types"][0]["name"].clone()), (json!(2), json!(false), json!("timer_thing")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_newest_islands_digests_stay_parsed() {
+        let dir = std::env::temp_dir().join(format!("ducky-digest-cap-{}", std::process::id()));
+        let paths: Vec<String> = (0..DIGESTS_KEPT + 3)
+            .map(|n| {
+                let island = dir.join(format!("island{n}"));
+                std::fs::create_dir_all(&island).expect("a temp dir");
+                let path = island.join("Fortnite.digest.verse");
+                std::fs::write(&path, DIGEST).expect("written");
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        for path in &paths[..DIGESTS_KEPT + 2] {
+            assert!(load_digest(path).is_some());
+        }
+        // The oldest one kept, read again, is the newest: the next island pushes out the one after it.
+        // (Other tests load digests at the same time: they only push out more of the oldest.)
+        assert!(load_digest(&paths[2]).is_some());
+        assert!(load_digest(&paths[DIGESTS_KEPT + 2]).is_some());
+        let kept: Vec<String> = CACHE.lock().expect("the cache").iter().map(|(key, _)| key.clone()).collect();
+        assert!(kept.len() <= DIGESTS_KEPT);
+        assert!(kept.contains(&paths[2]));
+        assert!(!kept.contains(&paths[0]) && !kept.contains(&paths[1]) && !kept.contains(&paths[3]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

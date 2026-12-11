@@ -1,7 +1,9 @@
 //! The person's AI file denials (`backend/workspace/ai_ignore.py`), checked before any
 //! byte is read or any disk change. No negation rules: an AI never unignores a path.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -46,8 +48,31 @@ fn normal(path: &str) -> String {
     path.replace('\\', "/").split('/').map(|part| caseless::default_case_fold_str(part.trim_end_matches([' ', '.']))).collect::<Vec<_>>().join("/")
 }
 
-/// `fnmatch.translate`: `*` and `?` cross `/` here, `[...]` / `[!...]` are sets.
+/// Each pattern's regex, compiled once (`lanes::compile_glob` keeps its globs the same way),
+/// shared through an `Arc`: a cloned `Regex` starts an empty match-cache pool of its own.
+/// Dec 10 2026: compiled again for every path part of every check, a load of three long
+/// chats allocated 6.6 GB here (each row's attachments are checked).
+/// ponytail: emptied whole past [`COMPILED_MAX`]; the rules are 500 at most, 3 forms each.
+static COMPILED: LazyLock<Mutex<HashMap<String, Option<Arc<Regex>>>>> = LazyLock::new(Default::default);
+const COMPILED_MAX: usize = 4096;
+
+/// `fnmatch.fnmatchcase`: `name` against `pattern` (see [`translate`]).
 fn fnmatch(name: &str, pattern: &str) -> bool {
+    let kept = COMPILED.lock().unwrap_or_else(|e| e.into_inner()).get(pattern).cloned();
+    let re = kept.unwrap_or_else(|| {
+        let re = Regex::new(&translate(pattern)).ok().map(Arc::new);
+        let mut compiled = COMPILED.lock().unwrap_or_else(|e| e.into_inner());
+        if compiled.len() >= COMPILED_MAX {
+            compiled.clear();
+        }
+        compiled.insert(pattern.to_string(), re.clone());
+        re
+    });
+    re.is_some_and(|re| re.is_match(name))
+}
+
+/// `fnmatch.translate`: `*` and `?` cross `/` here, `[...]` / `[!...]` are sets.
+fn translate(pattern: &str) -> String {
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::from("(?s)^");
     let mut i = 0;
@@ -92,7 +117,7 @@ fn fnmatch(name: &str, pattern: &str) -> bool {
         }
     }
     out.push('$');
-    Regex::new(&out).is_ok_and(|re| re.is_match(name))
+    out
 }
 
 fn matches(path: &str, rule: &str) -> bool {
@@ -312,6 +337,22 @@ mod tests {
         assert!(matches("Content/a/b/key.pem", "Content/**/*.pem"));
         assert!(matches("Content/key.pem", "Content/**/*.pem"));
         assert!(fnmatch("a1", "a[0-9]") && !fnmatch("ab", "a[!b]") && fnmatch("a[", "a["));
+    }
+
+    #[test]
+    fn each_pattern_is_compiled_once() {
+        let pattern = "once-[0-9].pem";
+        for n in 0..50 {
+            assert_eq!(fnmatch(&format!("once-{n}.pem"), pattern), n < 10);
+        }
+        let kept = COMPILED.lock().unwrap().get(pattern).cloned().flatten().expect("kept compiled");
+        assert_eq!(kept.as_str(), translate(pattern));
+        assert!(fnmatch("once-7.pem", pattern));
+        let again = COMPILED.lock().unwrap().get(pattern).cloned().flatten().expect("still kept");
+        assert!(Arc::ptr_eq(&kept, &again), "one shared regex, no copy per check");
+        // A pattern that is no regex is remembered as one that matches nothing.
+        assert!(!fnmatch("x", "[z-a]"));
+        assert!(matches!(COMPILED.lock().unwrap().get("[z-a]"), Some(None)));
     }
 
     #[test]

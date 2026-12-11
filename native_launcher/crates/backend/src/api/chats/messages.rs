@@ -363,17 +363,27 @@ async fn with_media(api: &Api, conv_id: &str, rows: Vec<Value>) -> Vec<Value> {
         Err(_) => Default::default(),
     };
     let Ok(policy) = crate::files::ignore::IgnorePolicy::from_settings(&fields, Vec::new()) else { return rows };
-    let (conv_id, fallback) = (conv_id.to_string(), rows.clone());
-    let hydrated = tokio::task::spawn_blocking(move || {
-        let mut rows = rows;
-        for atts in rows.iter_mut().filter_map(|row| row.get_mut("attachments")).filter_map(Value::as_array_mut) {
-            for att in atts.iter_mut() {
-                *att = crate::files::media::hydrate_attachment(att, &conv_id, true, true, &policy);
-            }
+    // Only the attachments go to the blocking task: one that fails leaves them as stored.
+    // Dec 10 2026: a copy of every row was kept for that (118 MB over six whole-chat loads).
+    let mut rows = rows;
+    let stored: Vec<(usize, Vec<Value>)> = rows
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(at, row)| row.get_mut("attachments").and_then(Value::as_array_mut).filter(|atts| !atts.is_empty()).map(|atts| (at, std::mem::take(atts))))
+        .collect();
+    let conv_id = conv_id.to_string();
+    let shown = tokio::task::spawn_blocking({
+        let stored = stored.clone();
+        move || {
+            stored.into_iter().map(|(at, atts)| (at, atts.iter().map(|att| crate::files::media::hydrate_attachment(att, &conv_id, true, true, &policy)).collect())).collect()
         }
-        rows
-    });
-    hydrated.await.unwrap_or(fallback)
+    })
+    .await
+    .unwrap_or(stored);
+    for (at, atts) in shown {
+        rows[at]["attachments"] = Value::Array(atts);
+    }
+    rows
 }
 
 /// The whole result of one tool row that `load_messages` cut.
