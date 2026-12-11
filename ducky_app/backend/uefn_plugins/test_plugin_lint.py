@@ -71,6 +71,43 @@ def test_register_starts_background_work_only_in_the_app(tmp_path: Path) -> None
                       "it will run once per agent process."]
 
 
+def test_work_started_at_load_and_threads_without_unload_warn(tmp_path: Path) -> None:
+    from backend.uefn_plugins.plugin_lint import background_work_warnings
+
+    body = (
+        "import threading\n"
+        "from .watch import Watcher\n"
+        "def register(api):\n"
+        "    watcher = Watcher()\n"
+        "    if api.is_app():\n"
+        "        watcher.start()\n"                  # 6: runs from load, all day
+        "        _start_session(api)\n"              # 7: so does this helper
+        "    @api.tool()\n"
+        "    def demo_sync() -> dict:\n"
+        "        \"\"\"Sync now; the worker starts on first use.\"\"\"\n"
+        "        watcher.start()\n"                  # fine: on first use
+        "        return {}\n"
+        "def _start_session(api):\n"
+        "    threading.Thread(target=lambda: None, daemon=True).start()\n"
+    )
+    _write(tmp_path, "backend/__init__.py", body)
+    out = background_work_warnings(tmp_path, {})
+    assert [w.split(":")[1] for w in out[:2]] == ["6", "7"] and len(out) == 3
+    assert "register() starts watcher.start() when the plugin loads" in out[0]
+    _write(tmp_path, "backend/chained.py", (
+        "import threading\n"
+        "def register(api):\n"
+        "    threading.Thread(target=print, args=(1,), daemon=True).start()\n"
+    ))
+    chained = [w for w in background_work_warnings(tmp_path, {}) if w.startswith("backend/chained.py")]
+    assert len(chained) == 1 and "starts threading.Thread(…).start() when" in chained[0]
+    (tmp_path / "backend" / "chained.py").unlink()
+    assert out[2].startswith("backend/__init__.py has no module-level unload()")
+    _write(tmp_path, "backend/__init__.py", body + "def unload():\n    pass\n")
+    assert len(background_work_warnings(tmp_path, {})) == 2, "unload() stops them"
+    assert background_work_warnings(tmp_path, {"background": True}) == [], "declared to run from load"
+
+
 def test_color_literals_are_rejected_in_css_html_and_js_but_not_where_they_mean_something_else(tmp_path: Path) -> None:
     _write(tmp_path, "ui/app.css", (
         "#main .red, a[href='#fff'] { color: #fff; background: url(img/#abc.png); }\n"

@@ -384,6 +384,90 @@ def register_background_issues(root: Path) -> list[str]:
     return issues
 
 
+# What makes threads or programs a plugin has to stop in unload().
+_THREAD_MAKERS = frozenset({"Thread", "Timer", "start_new_thread", "Popen", "ThreadPoolExecutor"})
+
+
+def _load_starts(node: ast.AST) -> Iterator[ast.Call]:
+    """Calls register() itself makes (not a function it defines) that start background work: a
+    thread, timer, server or program, or a ``.start()`` / ``start_…`` / ``_start_…`` call."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+        return  # runs later, when called
+    if isinstance(node, ast.Call):
+        name = _call_name(node.func)
+        if name in _BACKGROUND_STARTS or name == "start" or name.startswith(("start_", "_start_")):
+            yield node
+    for child in ast.iter_child_nodes(node):
+        yield from _load_starts(child)
+
+
+def _started(call: ast.Call) -> str:
+    """How a start reads in a warning: `watcher.start`, `threading.Thread(…).start`."""
+    func = call.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Call):
+        return f"{ast.unparse(func.value.func)}(…).{func.attr}"
+    return ast.unparse(func)
+
+
+def _binds(tree: ast.Module, name: str) -> bool:
+    """The module defines, imports or assigns ``name`` at its top level."""
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name:
+            return True
+        if isinstance(stmt, ast.ImportFrom) and any((alias.asname or alias.name) == name for alias in stmt.names):
+            return True
+        if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in stmt.targets):
+            return True
+    return False
+
+
+def background_work_warnings(root: Path, manifest: dict[str, Any]) -> list[str]:
+    """Background work register() starts when the plugin loads (even in the app), and threads or
+    programs the plugin can't stop because it has no module-level ``unload()``. Anything left
+    running keeps Ducky's plugin host, and every plugin loaded in it, in memory: Dec 11 2026 two
+    plugins' always-on watchers held a 572 MB host for 15 hours. ``"background": true`` declares
+    work that must run from load (a bot gateway): only the unload check applies to it."""
+    backend = root / "backend"
+    files = sorted(backend.rglob("*.py")) if backend.is_dir() else []
+    files = [py for py in files if not py.name.startswith(("test_", "conftest"))]
+    entry = backend / "__init__.py" if backend.is_dir() else root / "backend.py"
+    if not backend.is_dir() and entry.is_file():
+        files = [entry]
+    warnings: list[str] = []
+    makes_threads = has_unload = False
+    for py in files:
+        try:
+            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+            continue
+        makes_threads = makes_threads or any(
+            isinstance(node, ast.Call) and _call_name(node.func) in _THREAD_MAKERS for node in ast.walk(tree))
+        if py == entry:
+            has_unload = _binds(tree, "unload")
+        if manifest.get("background") is True:
+            continue
+        for fn in tree.body:
+            if not isinstance(fn, ast.FunctionDef) or fn.name != "register":
+                continue
+            lines: set[int] = set()
+            for call in (call for stmt in fn.body for call in _load_starts(stmt)):
+                if call.lineno in lines:
+                    continue
+                lines.add(call.lineno)
+                warnings.append(
+                    f"{py.relative_to(root).as_posix()}:{call.lineno}: register() starts {_started(call)}() "
+                    "when the plugin loads, so it runs all day and keeps Ducky's plugin host (and every plugin in "
+                    "it) in memory. Start it on first use or while the program it watches runs, and end it when "
+                    "idle (ai_plugins: Background work and memory); \"background\": true only if it must always run."
+                )
+    if makes_threads and not has_unload:
+        warnings.append(
+            f"{entry.relative_to(root).as_posix()} has no module-level unload(), but the backend starts threads "
+            "or programs: disabling or updating the plugin leaves them running. Add def unload(): that stops them."
+        )
+    return warnings
+
+
 def _first_str(call: ast.Call) -> str:
     if call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
         return call.args[0].value

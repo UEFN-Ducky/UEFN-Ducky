@@ -166,6 +166,12 @@ free ones too. See `plugin_publishing`.
     - **Tested:** `ducky_plugin_test` runs on a throwaway copy; add one test that writes a
       record, simulates a `synced` push and checks the panel kept what was open.
     With `data_sharing: false`, skip only the Live and lock lines; the rest still apply.
+16. **Nothing runs at load, nothing keeps running unused.** Every plugin lives in one shared
+    plugin host: a thread, timer, watcher, session or program you leave running keeps that
+    host, and every plugin loaded in it, in memory all day (Dec 2026: two plugins' watchers
+    held a 572 MB host for 15 hours). `register()` only registers; start background work on
+    first use or while the program it watches runs, end it when idle, and stop it in a
+    module-level `unload()` (Background work and memory). Validate warns about both.
 
 ### Path (no forks)
 
@@ -286,14 +292,86 @@ Its Cancel calls your panel RPC `cancel_job(job_id=<that id>)`: register one (pl
 `<id>_cancel_job` tool). When it ends, `from frontend.notifications import alert` and
 `alert("<Plugin>", "Done.", level="ok"|"error")` for the Windows notification.
 
+### Background work and memory
+
+Ducky runs every plugin in one shared plugin host and restarts a host past 400 MB only when
+nothing keeps it busy. Anything a plugin leaves running keeps it busy: that host, and every
+plugin loaded in it, then stays in memory all day.
+
+1. **`register()` only registers** tools, panel calls, nodes and settings, then returns. It
+   never starts a thread, timer, loop, server, subprocess or connection, not even inside
+   `if api.is_app():`.
+2. **Start on first use.** The tool, panel call or node that needs the work starts it. A
+   watcher of another program starts only while that program runs: look for it in your
+   `api.connection` probe (the header asks about every 30 s) and in your tools.
+3. **End by itself.** A watcher stops a minute after its program closes; a session,
+   connection or worker closes after about 10 minutes with no call. The next call starts it
+   again.
+4. **`unload()` stops everything.** A module-level `def unload():` stops every thread, timer,
+   subprocess and connection the plugin started. Ducky calls it on disable, update and
+   uninstall; without it the old copy keeps running beside the new one.
+5. **Hold the host only while work runs.** `api.keep_alive(reason)` while a bot is connected
+   or a render runs, then `api.release()`. `"background": true` in plugin.json only for work
+   that must always run (a bot gateway): Ducky may still restart a fat, idle host, and
+   `register()` starts that work again.
+6. **No growing module caches.** Module dicts and lists live as long as the host: cap them
+   (`functools.lru_cache(maxsize=…)`, a size limit) or keep the data in `api.data` and files.
+7. **Heavy imports inside the function that needs them** (numpy, an SDK, a model): a plugin
+   nobody calls should cost almost nothing.
+
+A worker that starts on first use and ends itself after 10 idle minutes:
+
+```python
+import threading
+import time
+
+IDLE_S = 600
+_LOCK = threading.Lock()
+_STOP = threading.Event()
+_WORK = {"thread": None, "used": 0.0}
+
+
+def _ensure_worker() -> None:
+    with _LOCK:
+        _WORK["used"] = time.monotonic()
+        if _WORK["thread"] is not None and _WORK["thread"].is_alive():
+            return
+        _STOP.clear()
+        _WORK["thread"] = threading.Thread(target=_loop, daemon=True, name="myplugin-worker")
+        _WORK["thread"].start()
+
+
+def _loop() -> None:
+    while not _STOP.wait(30):
+        if time.monotonic() - _WORK["used"] > IDLE_S:
+            return  # idle: the next call starts it again
+        ...  # the background work
+
+
+def unload() -> None:
+    _STOP.set()
+
+
+def register(api):
+    @api.tool()
+    def myplugin_sync() -> dict:
+        """Sync the queue now, starting the background worker if it isn't running."""
+        _ensure_worker()
+        return {"ok": True}
+```
+
+`ducky_plugin_validate` warns when `register()` starts work at load and when a backend that
+makes threads has no `unload()`.
+
 ### Many agents at once
 
 A team can call one plugin from many agents at the same time, and `register()` runs in
 every Ducky process (the app, each agent host, each tool server). Five rules:
 
-1. **Background work only in the app:** start threads, timers, servers, ports and
-   subprocesses only `if api.is_app():` (or `if not api.is_app(): return` first).
-   Validate warns about any that `register()` starts unguarded.
+1. **Background work only in the app, and only when needed:** start threads, timers,
+   servers, ports and subprocesses only `if api.is_app():` (or `if not api.is_app(): return`
+   first), and on first use, never at load (Background work and memory). Validate warns
+   about any that `register()` starts.
 2. **No per-call state in module globals:** take it from the arguments or keep it in
    `api.data`; two calls run at the same time.
 3. **Short tools:** under about 5 s of CPU per call. Longer work goes in a subprocess or a
