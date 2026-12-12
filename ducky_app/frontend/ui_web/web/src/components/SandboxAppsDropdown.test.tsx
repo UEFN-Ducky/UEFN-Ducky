@@ -103,6 +103,28 @@ it("ticks several apps (Shift for a range) and stops or deletes them together", 
   await waitFor(() => expect(screen.queryByText(/selected$/)).toBeNull());
 });
 
+it("asks every ticked sandbox to go at once: a slow one never holds up the rest, a failed one never stops them", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
+    app({ conv_id: "c1", name: "web" }),
+    app({ conv_id: "c2", name: "game" }),
+    app({ conv_id: "c3", name: "site" }),
+  ] });
+  let answer: (value: { ok: boolean }) => void = () => {};
+  api.sandbox_delete
+    .mockImplementationOnce(async () => { throw new Error("bridge dropped"); })
+    .mockImplementationOnce(() => new Promise<{ ok: boolean }>((resolve) => { answer = resolve; }));
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  fireEvent.click(screen.getByLabelText("Select web"));
+  fireEvent.click(screen.getByLabelText("Select site"), { shiftKey: true });
+  fireEvent.click(screen.getByRole("button", { name: "Delete 3" }));
+  // c3 is asked while c2 still deletes, after c1 failed (Dec 12 2026: one at a time, and a failure ended the round).
+  await waitFor(() => expect(api.sandbox_delete).toHaveBeenCalledTimes(3));
+  expect(screen.getByText("3 selected")).toBeTruthy();
+  answer({ ok: true });
+  await waitFor(() => expect(screen.queryByText(/selected$/)).toBeNull());
+});
+
 it("Select all ticks every shown app and the X clears it", async () => {
   api.sandbox_apps.mockResolvedValue({ ok: true, apps: [app({ name: "a" }), app({ conv_id: "c2", name: "b" })] });
   render(<SandboxAppsDropdown />);

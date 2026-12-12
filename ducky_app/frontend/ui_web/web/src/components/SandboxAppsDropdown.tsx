@@ -103,9 +103,8 @@ export function SandboxAppsDropdown() {
       danger: true,
     }).catch(() => false);
     if (!ok) return;
-    await act("bulk", async () => {
-      for (const conv of convs) await getApi()?.sandbox_delete?.(conv);
-    });
+    // Together: a slow delete never holds up the rest, and one that fails never stops them.
+    await act("bulk", () => Promise.allSettled(convs.map((conv) => getApi()?.sandbox_delete?.(conv))));
     setSelected(new Set());
   };
 
