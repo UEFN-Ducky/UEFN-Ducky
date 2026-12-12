@@ -52,7 +52,18 @@ const MISS_HINT: &str = "No match in the current catalog is not proof that a too
                          observations; provider names and details are omitted. No status probes or project maintenance run \
                          here.";
 const STATUS_UNKNOWN: &str = " Connection status could not be read; availability is unknown.";
-const TWICE: &str = "ducky_call_tool takes the tool itself: ducky_call_tool(name=\"set_workflow_folder\", arguments={\"workflow_id\": \"…\", \"folder\": \"…\"})";
+// Each refusal names what it was about in words `usage_events::no_kind` reads (args, rule):
+// ducky_call_tool's own refusals were the most failed tool, with no reason counted.
+const TWICE: &str = "Invalid call: ducky_call_tool takes the tool itself: ducky_call_tool(name=\"set_workflow_folder\", arguments={\"workflow_id\": \"…\", \"folder\": \"…\"})";
+const EMPTY_NAME: &str = "name must be a tool's name; it was empty";
+
+fn excluded(tool: &str) -> String {
+    format!("tool excluded: {tool} is not allowed through ducky_call_tool")
+}
+
+fn mode_blocked(reason: &str) -> String {
+    format!("Not allowed in this chat's mode: {reason}")
+}
 
 static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\W_]+").expect("a word pattern"));
 /// Each nested server's last tool list.
@@ -523,7 +534,7 @@ pub async fn ducky_call_tool(args: Value, who: Value) -> Value {
         let asked = json!({"name": args.get("name").cloned().unwrap_or(Value::Null), "arguments": arguments});
         let reason = mode_tool_block_reason(&mode, CALL, &asked, &catalog, false);
         if !reason.is_empty() {
-            return text(tool_json(&json!({"ok": false, "tool": arg_str(&args, "name"), "error": reason}), pretty));
+            return text(tool_json(&json!({"ok": false, "tool": arg_str(&args, "name"), "error": mode_blocked(&reason)}), pretty));
         }
     }
     // A call wrapped twice (ducky_call_tool → ducky_call_tool → the tool) means the inner
@@ -538,7 +549,7 @@ pub async fn ducky_call_tool(args: Value, who: Value) -> Value {
         arguments = ["arguments", "args", "input"].iter().find_map(|k| inner.get(*k).cloned()).unwrap_or(Value::Null);
     }
     if tool_name.is_empty() {
-        return error(CALL, "name must not be empty");
+        return error(CALL, EMPTY_NAME);
     }
     let a = if arguments.is_object() { arguments } else { json!({}) };
     if tool_name == "ducky_find_tools" {
@@ -565,7 +576,7 @@ pub async fn ducky_call_tool(args: Value, who: Value) -> Value {
         return error(CALL, TWICE);
     }
     if EXCLUDED_TOOLS.contains(&tool_name.as_str()) {
-        return error(CALL, format!("tool excluded: {tool_name}"));
+        return error(CALL, excluded(&tool_name));
     }
     let ran = if tools.homes.contains_key(&tool_name) { tool_name.clone() } else { resolve_invented_tool_name(&tool_name, &catalog).unwrap_or_else(|| tool_name.clone()) };
     // A guessed name that ran as the tool it meant: say so, or the model guesses again.
@@ -680,6 +691,15 @@ mod tests {
         assert_eq!(with_note("{\"a\":1}".into(), "n"), "{\"a\":1,\"tool_note\":\"n\"}");
         assert_eq!(with_note("[1]".into(), "n"), "[1]");
         assert_eq!(with_note("{\"a\":1}".into(), ""), "{\"a\":1}");
+    }
+
+    #[test]
+    fn each_own_refusal_counts_with_its_reason_word() {
+        use crate::api::usage_events::no_kind;
+        assert_eq!(no_kind(&format!("Error executing tool {CALL}: {TWICE}")), "args");
+        assert_eq!(no_kind(&format!("Error executing tool {CALL}: {EMPTY_NAME}")), "args");
+        assert_eq!(no_kind(&format!("Error executing tool {CALL}: {}", excluded("shutdown"))), "rule");
+        assert_eq!(no_kind(&mode_blocked("blocked in Plan mode: tool is not a verified read operation")), "rule");
     }
 
     #[test]

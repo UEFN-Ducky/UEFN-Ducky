@@ -268,9 +268,11 @@ pub(crate) fn fail_of(text: &str) -> String {
     serde_json::from_str::<Value>(s).ok().filter(|d| truthy(&d["fail"])).map(|d| pystr(&d["fail"])).unwrap_or_default()
 }
 
-/// The `tool.call` count's props (`_usage_tool_done` + `usage_stats.tool_done`).
-/// ponytail: no `no` word (`usage_events.no_kind`), `cmd` or `skill.used`: no tool in the
-/// table answers with them; the run's tool/fail counters are the agent runner's.
+/// The `tool.call` count's props (`_usage_tool_done` + `usage_stats.tool_done`). A refusal or
+/// an error says what it was about in one `no` word (`usage_events::no_kind`), as Python's
+/// `said` does: without it ducky_call_tool's own refusals were 300 a day with no reason.
+/// ponytail: no `cmd` or `skill.used`: no tool in the table answers with them; the run's
+/// tool/fail counters are the agent runner's.
 pub fn tool_call_props(name: &str, conv_id: &str, result: &Value, seconds: f64, timed_out: bool) -> Map<String, Value> {
     let ok = !timed_out && !truthy(&result["isError"]) && !refused(result);
     let mut props = Map::new();
@@ -299,6 +301,9 @@ pub fn tool_call_props(name: &str, conv_id: &str, result: &Value, seconds: f64, 
             "refused" => "refused",
             _ => "error",
         };
+        if ["refused", "error"].contains(&fail.as_str()) && !text.is_empty() {
+            props.insert("no".into(), json!(crate::api::usage_events::no_kind(&text)));
+        }
         props.insert("fail".into(), json!(fail));
         props.insert("why".into(), json!(why));
     }
@@ -470,6 +475,13 @@ mod tests {
         assert_eq!((props["ok"].clone(), props["fail"].clone(), props["why"].clone()), (json!(false), json!("no_match"), json!("error")));
         let props = tool_call_props("t", "c1", &text("fine", false), 0.1, false);
         assert!(props["ok"] == true && !props.contains_key("fail"));
+        // A refusal or an error says what it was about; a fail word of its own needs no `no`.
+        let refusal = tool_call_props("ducky_call_tool", "", &text("{\"ok\": false, \"error\": \"Not allowed in this chat's mode: blocked in Plan mode\"}", false), 0.1, false);
+        assert_eq!((refusal["fail"].clone(), refusal["no"].clone()), (json!("refused"), json!("rule")));
+        let invalid = tool_call_props("ducky_call_tool", "", &text("Error executing tool ducky_call_tool: Invalid call: ducky_call_tool takes the tool itself", true), 0.1, false);
+        assert_eq!((invalid["fail"].clone(), invalid["no"].clone()), (json!("error"), json!("args")));
+        let unknown = tool_call_props("ducky_call_tool", "", &text("{\"ok\": false, \"error\": \"Unknown tool: x\", \"fail\": \"not_found\"}", false), 0.1, false);
+        assert!(unknown["fail"] == "not_found" && !unknown.contains_key("no"));
         assert!(!tool_call_props("t", "c1", &text("boom", true), 0.1, false).contains_key("after_fail"));
         assert_eq!(tool_call_props("t", "c1", &text("boom", true), 0.1, false)["after_fail"], "yes");
     }

@@ -352,7 +352,7 @@ async def ducky_call_tool(
             catalog = {}
         reason = mode_tool_block_reason(mode, "ducky_call_tool", {"name": name, "arguments": arguments}, catalog)
         if reason:
-            return tool_json({"ok": False, "tool": str(name), "error": reason}, pretty=pretty)
+            return tool_json({"ok": False, "tool": str(name), "error": f"Not allowed in this chat's mode: {reason}"}, pretty=pretty)
     tool_name = (name or "").strip()
     # A model that wraps the call twice (ducky_call_tool → ducky_call_tool → the tool) means the
     # inner tool: run it instead of refusing the turn.
@@ -364,7 +364,7 @@ async def ducky_call_tool(
             break
         tool_name, arguments = inner_name, next((inner[k] for k in ("arguments", "args", "input") if k in inner), None)
     if not tool_name:
-        raise ValueError("name must not be empty")
+        raise ValueError("name must be a tool's name; it was empty")
     if tool_name == "ducky_find_tools":
         a = arguments if isinstance(arguments, dict) else {}
         return await ducky_find_tools(
@@ -382,9 +382,9 @@ async def ducky_call_tool(
             diagnostics=bool(a.get("diagnostics")), server_id=str(a.get("server_id") or ""), pretty=pretty,
         )
     if tool_name == "ducky_call_tool":
-        raise ValueError('ducky_call_tool takes the tool itself: ducky_call_tool(name="set_workflow_folder", arguments={"workflow_id": "…", "folder": "…"})')
+        raise ValueError('Invalid call: ducky_call_tool takes the tool itself: ducky_call_tool(name="set_workflow_folder", arguments={"workflow_id": "…", "folder": "…"})')
     if tool_name in EXCLUDED_TOOLS:
-        raise ValueError(f"tool excluded: {tool_name}")
+        raise ValueError(f"tool excluded: {tool_name} is not allowed through ducky_call_tool")
     args = arguments if isinstance(arguments, dict) else {}
     # description is for the model/UI only — not passed through.
     _ = (description or "").strip()

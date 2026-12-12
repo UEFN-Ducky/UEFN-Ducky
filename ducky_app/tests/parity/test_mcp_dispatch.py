@@ -172,11 +172,11 @@ def test_meta_names_are_answered_and_wrong_ones_refused(rig) -> None:
         assert reply["isError"] is True, reply
         return reply["content"][0]["text"]
 
-    assert refusal(name="") == "Error executing tool ducky_call_tool: name must not be empty"
+    assert refusal(name="") == "Error executing tool ducky_call_tool: name must be a tool's name; it was empty"
     assert refusal(name="ducky_call_tool", arguments={}) == (
-        'Error executing tool ducky_call_tool: ducky_call_tool takes the tool itself: ducky_call_tool(name="set_workflow_folder", '
+        'Error executing tool ducky_call_tool: Invalid call: ducky_call_tool takes the tool itself: ducky_call_tool(name="set_workflow_folder", '
         'arguments={"workflow_id": "…", "folder": "…"})')
-    assert refusal(name="shutdown") == "Error executing tool ducky_call_tool: tool excluded: shutdown"
+    assert refusal(name="shutdown") == "Error executing tool ducky_call_tool: tool excluded: shutdown is not allowed through ducky_call_tool"
     unknown = answer("ducky_call_tool", name="zzqx_frobnicate", arguments={})
     assert unknown == {"ok": False, "tool": "zzqx_frobnicate", "error": "Unknown tool: zzqx_frobnicate", "hint": "", "fail": "not_found"}
 
