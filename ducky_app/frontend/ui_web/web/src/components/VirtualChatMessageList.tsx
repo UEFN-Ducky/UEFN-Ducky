@@ -45,6 +45,7 @@ import { DOCK_LAYOUT_IDLE_EVENT, dockLayoutBusy } from "../workspace/dockLayoutE
 
 import { ChatPlanPopup } from "./ChatPlanPopup";
 import { ConversationScrollPeek } from "./ConversationScrollPeek";
+import { watchScrollFades } from "../utils/scrollFades";
 
 import { AskUserForm } from "../ask-user";
 import type { AskUserSession } from "../ask-user";
@@ -786,6 +787,14 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
         if (frame) window.cancelAnimationFrame(frame);
       };
     }, [scrollerReady, setFollowing]);
+
+    // Soft edge shadows while text is hidden above or below (chat.css, data-fade-*).
+    useEffect(() => {
+      const scroller = scrollerElRef.current;
+      const host = scroller?.parentElement;
+      if (!scroller || !host) return;
+      return watchScrollFades(scroller, host, contentElRef.current);
+    }, [scrollerReady]);
 
     // Auto-follow on real tail growth: a ResizeObserver on the content (and the
     // scroller, for pane resizes) fires once per actual height change, after

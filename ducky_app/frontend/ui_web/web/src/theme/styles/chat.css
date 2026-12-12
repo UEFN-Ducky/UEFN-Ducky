@@ -2596,6 +2596,34 @@
   overflow: visible;
 }
 
+/* Edge shadows: only while text is hidden past that edge (utils/scrollFades.ts sets the
+   data-fade-* attributes). Under the sticky question (z 6) and the peek dots (z 8); the
+   right edge stops at the scrollbar. */
+.virtual-chat-message-list-root::before,
+.virtual-chat-message-list-root::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: var(--chat-scrollbar-width, 0px);
+  height: 28px;
+  z-index: 5;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+.virtual-chat-message-list-root::before {
+  top: 0;
+  background: linear-gradient(to bottom, var(--bg), transparent);
+}
+.virtual-chat-message-list-root::after {
+  bottom: 0;
+  background: linear-gradient(to top, var(--bg), transparent);
+}
+.virtual-chat-message-list-root[data-fade-top]::before,
+.virtual-chat-message-list-root[data-fade-bottom]::after {
+  opacity: 1;
+}
+
 .virtual-chat-message-list-scroller {
   flex: 1 1 auto;
   width: 100%;
