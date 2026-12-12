@@ -22,6 +22,7 @@ import {
   startDirectTransport,
 } from "./remote/directTransport";
 import { RemoteDuckyBar } from "./components/RemoteDuckyBar";
+import { installAnimationBeat } from "./utils/animationBeat";
 import { installAppIdle } from "./utils/appIdle";
 import { installFieldNames } from "./utils/fieldNames";
 import { installLightDraw } from "./utils/lightDraw";
@@ -43,6 +44,8 @@ if (isDirectMode()) {
 
 // Endless glows hold still while the window sits in the background.
 installAppIdle();
+// Stepped indicators step together, so many agents redraw the window no more often than one.
+installAnimationBeat();
 // No form field without an id or name (DevTools warns on each one).
 installFieldNames();
 // No blur and stepped animations while this PC's graphics card is full. A phone or another
