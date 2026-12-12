@@ -265,10 +265,17 @@ pub async fn run_begin(api: &Api, run_id: &str, conv_id: &str, coding_agent: &st
     }
 }
 
+/// `throttled`: the `rate_limit` reason's own rule names a throttle too (a bare `429`,
+/// `rate-limit`), so such a turn is a limit, not a failure: Dec 10 2026 counted 18 of them
+/// as failed turns next to the limits `LIMIT_WORDS` caught.
+fn throttled(lower: &str) -> bool {
+    TURN_REASONS.iter().any(|(reason, rule)| *reason == "rate_limit" && rule.is_match(lower))
+}
+
 /// `_turn_outcome`: a plan limit, a sign-in prompt or a closed app is no failed turn.
 pub fn turn_outcome(reason: &str, detail: &str) -> &'static str {
     let lower = detail.to_lowercase();
-    if ["error", "needs_login"].contains(&reason) && LIMIT_WORDS.iter().any(|word| lower.contains(word)) {
+    if ["error", "needs_login"].contains(&reason) && (LIMIT_WORDS.iter().any(|word| lower.contains(word)) || throttled(&lower)) {
         return "limit";
     }
     match reason {
@@ -1011,6 +1018,8 @@ mod tests {
         assert_eq!(turn_reason("all fine"), "other");
         assert_eq!((error_word("httpx.ReadTimeout"), error_word("__"), error_word("AVeryLongExceptionClassNameError")), ("exc_httpx_readtimeout".into(), String::new(), "exc_averylongexceptionclas".chars().take(24).collect::<String>()));
         assert_eq!((turn_outcome("error", "You hit your limit"), turn_outcome("cancelled", ""), turn_outcome("weird", "")), ("limit", "stopped", "other"));
+        // A throttle the rate_limit reason reads is a limit too, not a failed turn.
+        assert_eq!((turn_outcome("error", "HTTP 429 Too Many Requests"), turn_outcome("error", "rate-limit exceeded"), turn_outcome("error", "boom")), ("limit", "limit", "error"));
     }
 
     #[test]

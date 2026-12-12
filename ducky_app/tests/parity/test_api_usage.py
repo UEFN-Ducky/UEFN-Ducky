@@ -251,7 +251,8 @@ _WORDS = {
     "error_word": ["httpx.ReadTimeout", "", "__", "A" * 40, "Ünïcode Error"],
     "provider_of": [["claude_code", ""], ["", "openai"], ["", ""], ["ducky", "ollama"], ["gemini", ""], ["", "x"], ["Cursor", ""]],
     "model_family": [["claude-x", ""], ["o3-mini", ""], ["", "google"], ["llama", "ollama"], ["", "ducky"], ["x", "y"]],
-    "turn_outcome": [["error", "You hit your limit"], ["done", ""], ["cancelled", ""], ["needs_login", ""], ["needs_login", "quota"], ["zzz", ""]],
+    "turn_outcome": [["error", "You hit your limit"], ["done", ""], ["cancelled", ""], ["needs_login", ""], ["needs_login", "quota"], ["zzz", ""],
+                     ["error", "HTTP 429 Too Many Requests"], ["error", "rate-limit exceeded"]],
 }  # fmt: skip
 
 

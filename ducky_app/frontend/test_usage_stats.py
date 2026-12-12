@@ -633,6 +633,9 @@ def test_overloaded_credit_and_rate_limit_stops_are_limits() -> None:
     assert us._turn_outcome("error", "Your credit balance is too low") == "limit"
     assert us._turn_outcome("error", "rate_limit_error: slow down") == "limit"
     assert us._turn_outcome("error", "Error code: 400 invalid_request_error") == "error"
+    # A throttle the rate_limit reason reads (a bare 429, "rate-limit") is a limit too.
+    assert us._turn_outcome("error", "HTTP 429 Too Many Requests") == "limit"
+    assert us._turn_outcome("error", "rate-limit exceeded, retry later") == "limit"
 
 
 def test_update_check_is_sent_once_per_session() -> None:

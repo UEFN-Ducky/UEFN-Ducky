@@ -560,6 +560,13 @@ def turn_reason(detail: str) -> str:
     return kind_of(text)
 
 
+def throttled(detail: str) -> bool:
+    """The rate_limit reason's own rule names a throttle (a bare 429, "rate-limit"): such a turn
+    is a limit, not a failure. Dec 10 2026: 18 throttles counted as failed turns."""
+    text = (detail or "").lower()
+    return any(reason == "rate_limit" and rule.search(text) for reason, rule in _TURN_REASONS)
+
+
 _CMD_RULES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (kind, re.compile(pattern))
     for kind, pattern in (

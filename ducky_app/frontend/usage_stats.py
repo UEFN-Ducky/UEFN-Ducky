@@ -889,7 +889,7 @@ _LIMIT_WORDS = ("session limit", "usage limit", "rate limit", "rate_limit", "hit
 def _turn_outcome(reason: str, detail: str = "") -> str:
     """A run's end reason as a chat.turn outcome. A plan limit, a sign-in prompt or a closed app
     is not a failed turn: all three counted as "error" with 0 tool calls (Oct 26 2026)."""
-    if reason in ("error", "needs_login") and any(w in detail.lower() for w in _LIMIT_WORDS):
+    if reason in ("error", "needs_login") and (any(w in detail.lower() for w in _LIMIT_WORDS) or ev.throttled(detail)):
         return "limit"
     return {"done": "ok", "error": "error", "timeout": "timeout", "cancelled": "stopped", "stopped": "stopped",
             "needs_login": "login", "interrupted": "interrupted"}.get(reason, "other")
