@@ -874,47 +874,102 @@ html.window-maximized .window-resize-grip {
   margin-left: 2px;
 }
 
-@keyframes chat-completion-glow {
+/* A glow that breathes is two still layers that cross-fade: one drawn as the glow at rest,
+   one as the glow at its peak. Only their opacity animates, so the compositor draws it.
+   Animating the shadow itself repainted it on the page thread at every screen refresh:
+   about a fifth of a core for one finished chat (Dec 2026, traced on the real window).
+   Where the peak layer is `plus-lighter` the two are added, so halfway between them is
+   their even mix, as it was. */
+@keyframes glow-layer-rest {
   0%,
   100% {
-    filter: drop-shadow(0 0 2px color-mix(in srgb, var(--accent) 55%, transparent));
+    opacity: 1;
   }
   50% {
-    filter: drop-shadow(0 0 8px color-mix(in srgb, var(--accent) 90%, transparent))
-      drop-shadow(0 0 14px color-mix(in srgb, var(--blue) 45%, transparent));
+    opacity: 0;
   }
 }
 
-@keyframes sidebar-chat-completion-glow {
+@keyframes glow-layer-peak {
   0%,
   100% {
-    box-shadow:
-      0 0 0 2px color-mix(in srgb, var(--accent) 50%, transparent),
-      0 0 10px color-mix(in srgb, var(--accent) 45%, transparent);
+    opacity: 0;
   }
   50% {
-    box-shadow:
-      0 0 0 2px color-mix(in srgb, var(--accent) 85%, transparent),
-      0 0 16px color-mix(in srgb, var(--accent) 70%, transparent),
-      0 0 24px color-mix(in srgb, var(--blue) 40%, transparent);
+    opacity: 1;
   }
 }
 
+/* A finished chat's tab icon glows in the icon's own shape, so each layer is the icon with a
+   still shadow: the icon itself at rest and a copy over it at the peak (EditorTabs.tsx). */
 .editor-tab-icon.chat-completion-alert {
   opacity: 1;
-  animation: chat-completion-glow 2s ease-in-out infinite;
   border-radius: 4px;
+  position: relative;
+  isolation: isolate;
+  overflow: visible;
 }
 
+.chat-completion-halo {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chat-completion-halo--rest {
+  filter: drop-shadow(0 0 2px color-mix(in srgb, var(--accent) 55%, transparent));
+  animation: glow-layer-rest 2s ease-in-out infinite;
+}
+
+.chat-completion-halo--peak {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  filter: drop-shadow(0 0 8px color-mix(in srgb, var(--accent) 90%, transparent))
+    drop-shadow(0 0 14px color-mix(in srgb, var(--blue) 45%, transparent));
+  mix-blend-mode: plus-lighter;
+  animation: glow-layer-peak 2s ease-in-out infinite;
+}
+
+/* The sidebar icon's glow is a ring and a halo around its box: two layers under the icon. */
 .sidebar-tree-row-icon.chat-completion-alert {
   opacity: 1;
   border-radius: 6px;
-  animation: sidebar-chat-completion-glow 2s ease-in-out infinite;
+  position: relative;
+  isolation: isolate;
 }
 
-/* A window left in the background holds the glow on its current frame instead of
-   repainting it every frame (utils/appIdle). */
-:root.app-idle .chat-completion-alert {
+.sidebar-tree-row-icon.chat-completion-alert::before,
+.sidebar-tree-row-icon.chat-completion-alert::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.sidebar-tree-row-icon.chat-completion-alert::before {
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--accent) 50%, transparent),
+    0 0 10px color-mix(in srgb, var(--accent) 45%, transparent);
+  animation: glow-layer-rest 2s ease-in-out infinite;
+}
+
+.sidebar-tree-row-icon.chat-completion-alert::after {
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--accent) 85%, transparent),
+    0 0 16px color-mix(in srgb, var(--accent) 70%, transparent),
+    0 0 24px color-mix(in srgb, var(--blue) 40%, transparent);
+  mix-blend-mode: plus-lighter;
+  animation: glow-layer-peak 2s ease-in-out infinite;
+}
+
+/* A window left in the background holds the glow on its current frame (utils/appIdle). */
+:root.app-idle .chat-completion-alert,
+:root.app-idle .chat-completion-alert::before,
+:root.app-idle .chat-completion-alert::after,
+:root.app-idle .chat-completion-halo {
   animation-play-state: paused;
 }
 
@@ -1628,25 +1683,41 @@ html.window-maximized .window-resize-grip {
   stroke: none;
 }
 
+/* A live chat's dot sends out a ring that grows 5 px and fades. The ring is a disc of the
+   dot's colour under it, scaled and faded: the compositor draws that. A growing shadow was
+   repainted on the page thread at every screen refresh (one dot: 14% of a core, Dec 2026).
+   --halo-scale is (the dot's size + 10 px) / the dot's size. */
 @keyframes live-chat-pulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--red) 55%, transparent);
+    transform: scale(1);
+    opacity: 0.55;
   }
   70% {
-    box-shadow: 0 0 0 5px color-mix(in srgb, var(--red) 0%, transparent);
+    transform: scale(var(--halo-scale, 2.25));
+    opacity: 0;
   }
 }
 
 .live-chat-dot {
   display: inline-block;
+  position: relative;
+  isolation: isolate;
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: var(--red);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bg) 70%, transparent);
-  animation: live-chat-pulse 1.4s ease-out infinite;
   pointer-events: none;
+}
+
+.live-chat-dot::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: 50%;
+  background: var(--red);
+  animation: live-chat-pulse 1.4s ease-out infinite;
 }
 
 .live-chat-dot--card {
@@ -1667,6 +1738,7 @@ html.window-maximized .window-resize-grip {
   top: -2px;
   width: 7px;
   height: 7px;
+  --halo-scale: 2.4286;
 }
 
 .live-chat-pill {
@@ -1683,6 +1755,7 @@ html.window-maximized .window-resize-grip {
 .live-chat-pill .live-chat-dot {
   width: 7px;
   height: 7px;
+  --halo-scale: 2.4286;
 }
 
 .editor-tab-icon.is-live-chat,
@@ -6039,22 +6112,6 @@ html.window-fullscreen:has(.remote-ducky-reveal:hover, .remote-ducky-bar:hover, 
   }
 }
 
-@keyframes update-toast-glow-pulse {
-  0%,
-  100% {
-    box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--blue) 45%, transparent),
-      0 8px 32px var(--overlay),
-      0 0 24px color-mix(in srgb, var(--blue) 22%, transparent);
-  }
-  50% {
-    box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--blue) 65%, transparent),
-      0 12px 36px color-mix(in srgb, var(--bg) 60%, transparent),
-      0 0 36px color-mix(in srgb, var(--blue) 35%, transparent);
-  }
-}
-
 .update-toast {
   position: fixed;
   left: 16px;
@@ -6065,6 +6122,35 @@ html.window-fullscreen:has(.remote-ducky-reveal:hover, .remote-ducky-bar:hover, 
   animation: update-toast-enter 0.35s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* The notice's glow breathes between two still layers behind the card (`glow-layer-rest`
+   and `glow-layer-peak` above). They sit on the wrapper, under the card: the card blurs
+   what is behind it, and a shadow animated on the card itself repainted that blur at every
+   screen refresh for as long as the notice stayed up. No `plus-lighter` here: next to the
+   card's blur it drops both layers. The shadows are faint enough to cross-fade without it. */
+.update-toast::before,
+.update-toast::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: var(--radius);
+  pointer-events: none;
+}
+
+.update-toast::before {
+  box-shadow:
+    0 8px 32px var(--overlay),
+    0 0 24px color-mix(in srgb, var(--blue) 22%, transparent);
+  animation: glow-layer-rest 3s ease-in-out infinite;
+}
+
+.update-toast::after {
+  box-shadow:
+    0 12px 36px color-mix(in srgb, var(--bg) 60%, transparent),
+    0 0 36px color-mix(in srgb, var(--blue) 35%, transparent);
+  animation: glow-layer-peak 3s ease-in-out infinite;
+}
+
 .update-toast-card {
   position: relative;
   padding: 14px 16px 12px;
@@ -6073,7 +6159,19 @@ html.window-fullscreen:has(.remote-ducky-reveal:hover, .remote-ducky-bar:hover, 
   backdrop-filter: var(--blur-md);
   -webkit-backdrop-filter: var(--blur-md);
   border: 1px solid color-mix(in srgb, var(--blue) 35%, var(--border));
-  animation: update-toast-glow-pulse 3s ease-in-out infinite;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--blue) 45%, transparent);
+}
+
+/* The card's 1 px ring only gets stronger at the peak: its rest strength is the card's own
+   still shadow, and this ring over it fades in the difference (36.36% over 45% is 65%). */
+.update-toast-card::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border: 1px solid color-mix(in srgb, var(--blue) 36.36%, transparent);
+  border-radius: calc(var(--radius) + 1px);
+  pointer-events: none;
+  animation: glow-layer-peak 3s ease-in-out infinite;
 }
 
 .update-toast-close {
@@ -6097,19 +6195,35 @@ html.window-fullscreen:has(.remote-ducky-reveal:hover, .remote-ducky-bar:hover, 
   padding-right: 24px;
 }
 
+/* The notice's blue dot sends out a green ring (global.css `pulse-glow`): a green disc
+   under the dot, scaled and faded. The card is the stacking context, so the disc sits
+   over the card and under the dot. */
 .update-toast-dot {
+  position: relative;
   width: 8px;
   height: 8px;
   border-radius: 50%;
   flex-shrink: 0;
   background: var(--blue);
-  box-shadow: 0 0 10px color-mix(in srgb, var(--blue) 80%, transparent);
+}
+
+.update-toast-dot::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: 50%;
+  background: var(--green);
   animation: pulse-glow 2.5s infinite;
 }
 
 /* Held on its current frame while the window is in the background (utils/appIdle). */
 :root.app-idle .update-toast-card,
-:root.app-idle .update-toast-dot {
+:root.app-idle .update-toast-dot,
+:root.app-idle .update-toast::before,
+:root.app-idle .update-toast::after,
+:root.app-idle .update-toast-card::after,
+:root.app-idle .update-toast-dot::before {
   animation-play-state: paused;
 }
 

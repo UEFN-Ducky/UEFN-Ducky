@@ -438,21 +438,27 @@ export function EditorTabs({
             const tabLive = tab.kind === "chat" && tab.chatId ? liveChatIds.has(tab.chatId) : false;
             // A question or command card waits in this chat: a marker in place of its icon.
             const tabWaitingId = tab.kind === "chat" && tab.chatId && waitingChatIds.has(tab.chatId) ? tab.chatId : "";
+            const tabFinished = Boolean(
+              tab.kind === "chat" && tab.chatId && !tabWaitingId && completionAlertChatIds?.has(tab.chatId),
+            );
+            const tabGlyph = <EditorTabGlyph tab={tab} diagnosticErrors={diagnosticErrors} diagnosticWarnings={diagnosticWarnings} />;
             const tabIcon = (
               <div
-                className={`editor-tab-icon${
-                  tab.kind === "chat" &&
-                  tab.chatId &&
-                  !tabWaitingId &&
-                  completionAlertChatIds?.has(tab.chatId)
-                    ? " chat-completion-alert"
-                    : ""
-                }${tabLive ? " is-live-chat" : ""}${tabWaitingId ? " is-waiting" : ""}`}
+                className={`editor-tab-icon${tabFinished ? " chat-completion-alert" : ""}${tabLive ? " is-live-chat" : ""}${tabWaitingId ? " is-waiting" : ""}`}
               >
                 {tabWaitingId ? (
                   <WaitingMarker convId={tabWaitingId} name={tab.name} variant="tab" />
+                ) : tabFinished ? (
+                  // The finished glow: the icon with its glow at rest, and a copy with the glow
+                  // at its peak fading over it (theme `.chat-completion-halo`).
+                  <>
+                    <span className="chat-completion-halo chat-completion-halo--rest">{tabGlyph}</span>
+                    <span className="chat-completion-halo chat-completion-halo--peak" aria-hidden="true">
+                      {tabGlyph}
+                    </span>
+                  </>
                 ) : (
-                  <EditorTabGlyph tab={tab} diagnosticErrors={diagnosticErrors} diagnosticWarnings={diagnosticWarnings} />
+                  tabGlyph
                 )}
                 {tabLive ? <LiveChatDot className="live-chat-dot--tab" /> : null}
               </div>

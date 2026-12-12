@@ -123,10 +123,13 @@ body.native-caption-input-ready .app-header .drag-region {
   transition: border-color 0.2s;
 }
 .settings-input:focus { border-color: var(--border-focus); }
+/* A ring that grows 6 px out of an 8 px dot and fades: a disc under the dot, scaled and
+   faded (the update notice's dot, components-inline.css). Not a growing box-shadow: that
+   is repainted on the page thread at every screen refresh. */
 @keyframes pulse-glow {
-  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--green) 40%, transparent); }
-  70% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--green) 0%, transparent); }
-  100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--green) 0%, transparent); }
+  0% { transform: scale(1); opacity: 0.4; }
+  70% { transform: scale(2.5); opacity: 0; }
+  100% { transform: scale(1); opacity: 0; }
 }
 @keyframes spin-slow { 100% { transform: rotate(360deg); } }
 /* Busy rings tick. A ring is eight dashes, brightest at the lead and fading round, drawn
