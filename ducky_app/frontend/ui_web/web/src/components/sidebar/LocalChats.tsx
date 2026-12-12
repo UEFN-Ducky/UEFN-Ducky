@@ -9,19 +9,21 @@ import type { LocalChatRow } from "../../types/panel";
 import { agoText } from "./OtherDuckiesChats";
 
 const COLLAPSED_KEY = "ducky.localChats.collapsed";
+/** "1" once whoever is signed in was asked to add them all; every sign-in or out clears it. */
+const ASKED_KEY = "ducky.localChats.asked";
 const ALL = "*";
 
-function readCollapsed(): boolean {
+function readFlag(key: string): boolean {
   try {
-    return window.localStorage.getItem(COLLAPSED_KEY) === "1";
+    return window.localStorage.getItem(key) === "1";
   } catch {
     return false;
   }
 }
 
-function writeCollapsed(collapsed: boolean): void {
+function writeFlag(key: string, on: boolean): void {
   try {
-    window.localStorage.setItem(COLLAPSED_KEY, collapsed ? "1" : "0");
+    window.localStorage.setItem(key, on ? "1" : "0");
   } catch {
     /* storage off: it just isn't remembered */
   }
@@ -38,20 +40,33 @@ export function localChatMeta(row: LocalChatRow, now = Date.now() / 1000): strin
  * account, so the account's own list never showed them and they looked lost. Opening one
  * adds it to the account (it moves into the list above, with its group or sub-agent chats);
  * the rest stay here until they are added or deleted. Nothing to show (signed out, or none
- * left): the section isn't there at all.
+ * left): the section isn't there at all. Once per sign-in, with some waiting, it asks to add
+ * them all: signing in alone never showed them, and a folded section is easy to miss.
  */
 export function LocalChats({ onOpenChat }: { onOpenChat: (chat: { id: string; name: string }) => void }) {
   const [rows, setRows] = useState<LocalChatRow[]>([]);
-  const [collapsed, setCollapsed] = useState(readCollapsed);
+  const [collapsed, setCollapsed] = useState(() => readFlag(COLLAPSED_KEY));
   const [busy, setBusy] = useState<string | null>(null);
   const busyRef = useRef(false);
+  // Asked since this sign-in (kept across restarts): never twice for one sign-in.
+  const askedRef = useRef(readFlag(ASKED_KEY));
+  // The question itself, set further down where it can move them.
+  const offerRef = useRef<(waiting: LocalChatRow[]) => void>(() => {});
   const { confirm, alert } = useConfirmModal();
   const { menu, open: openMenu, close: closeMenu } = useContextMenuState<LocalChatRow>();
 
   const load = useCallback(async () => {
     try {
       const res = await getApi()?.list_local_chats?.();
-      if (res) setRows(res.chats ?? []);
+      if (!res) return;
+      const waiting = res.chats ?? [];
+      setRows(waiting);
+      // Signed in with some waiting, and not asked since signing in (or ever, after an update).
+      if (waiting.length && !askedRef.current) {
+        askedRef.current = true;
+        writeFlag(ASKED_KEY, true);
+        offerRef.current(waiting);
+      }
     } catch {
       /* the list above is unaffected: keep what's shown */
     }
@@ -62,15 +77,17 @@ export function LocalChats({ onOpenChat }: { onOpenChat: (chat: { id: string; na
   useEffect(() => {
     void load();
     return subscribePanelPush((event) => {
-      if (event.type === "duckyos_account_changed") void load();
+      if (event.type !== "duckyos_account_changed") return;
+      // Signed in, out or as someone else: whoever is signed in next gets asked.
+      askedRef.current = false;
+      writeFlag(ASKED_KEY, false);
+      void load();
     });
   }, [load]);
 
-  if (!rows.length) return null;
-
   const toggleCollapsed = () => {
     setCollapsed((c) => {
-      writeCollapsed(!c);
+      writeFlag(COLLAPSED_KEY, !c);
       return !c;
     });
   };
@@ -105,6 +122,18 @@ export function LocalChats({ onOpenChat }: { onOpenChat: (chat: { id: string; na
       onOpenChat({ id: row.id, name: row.title || "Untitled chat" });
     });
 
+  /** Every one into the account, archived ones too. */
+  const moveAll = () =>
+    run(ALL, async () => {
+      const res = await getApi()?.adopt_local_chats?.(null);
+      if (res?.ok === false || res?.failed?.length) {
+        await alert({
+          title: "Some couldn't be added",
+          message: res?.error || "The ones still listed here are unchanged. Try again in a moment.",
+        });
+      }
+    });
+
   const addAll = async () => {
     const ok = await confirm({
       title: "Add to your account",
@@ -115,16 +144,24 @@ export function LocalChats({ onOpenChat }: { onOpenChat: (chat: { id: string; na
       confirmLabel: rows.length === 1 ? "Add" : "Add all",
     });
     if (ok !== true) return;
-    await run(ALL, async () => {
-      const res = await getApi()?.adopt_local_chats?.(null);
-      if (res?.ok === false || res?.failed?.length) {
-        await alert({
-          title: "Some couldn't be added",
-          message: res?.error || "The ones still listed here are unchanged. Try again in a moment.",
-        });
-      }
-    });
+    await moveAll();
   };
+
+  /** The question asked once per sign-in. Not now keeps them here, as before. */
+  const offerAll = async (waiting: LocalChatRow[]) => {
+    const count = waiting.reduce((sum, row) => sum + row.chats, 0);
+    const ok = await confirm({
+      title: "Add your chats to your account?",
+      message:
+        count === 1
+          ? "1 chat made on this PC while signed out isn't in your account yet. Add it now? Not now keeps it under Not in your account."
+          : `${count} chats made on this PC while signed out aren't in your account yet. Add them now? Not now keeps them under Not in your account.`,
+      confirmLabel: count === 1 ? "Add" : "Add all",
+      cancelLabel: "Not now",
+    });
+    if (ok === true) await moveAll();
+  };
+  offerRef.current = (waiting) => void offerAll(waiting);
 
   const remove = async (row: LocalChatRow) => {
     const name = row.title || "Untitled chat";
@@ -147,6 +184,8 @@ export function LocalChats({ onOpenChat }: { onOpenChat: (chat: { id: string; na
       setRows((list) => list.filter((r) => r.id !== row.id));
     });
   };
+
+  if (!rows.length) return null;
 
   return (
     <div className={`other-duckies local-chats${collapsed ? " is-collapsed" : ""}`} aria-label="Chats made on this PC before you signed in">

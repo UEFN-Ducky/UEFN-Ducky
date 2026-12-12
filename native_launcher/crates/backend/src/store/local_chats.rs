@@ -162,6 +162,11 @@ fn units(conn: &Connection) -> rusqlite::Result<Vec<Unit>> {
     Ok(out)
 }
 
+/// A set's title for the person ("Untitled chat" when it won't open).
+fn title(unit: &Unit) -> String {
+    opened(&unit.title, &local()).ok().filter(|title| !title.is_empty()).unwrap_or_else(|| "Untitled chat".to_string())
+}
+
 fn chosen(units: Vec<Unit>, conv_ids: Option<&[String]>) -> Vec<Unit> {
     match conv_ids {
         None => units,
@@ -194,7 +199,7 @@ fn prepare(conn: &Connection, conv_id: &str, who: &Who, key: &Key) -> rusqlite::
         )
         .optional()?;
     let Some((title, state, rev, project, folder, profile)) = row else {
-        return Err(Error("the chat is no longer one made signed out".into()).into());
+        return Err(Error("it was already added or deleted".into()).into());
     };
     let again = |stored: &str| -> rusqlite::Result<String> { Ok(sealed(&opened(stored, &local)?, who)?) };
     let mut reader = PartReader::of_chat(conn, &local, conv_id);
@@ -225,7 +230,7 @@ fn write(conn: &Connection, moved: &Move, who: &Who) -> rusqlite::Result<()> {
         })
         .optional()?;
     if now != Some((LOCAL.to_string(), moved.rev)) {
-        return Err(Error("the chat changed while it was being moved".into()).into());
+        return Err(Error("one of its chats changed while it was moving. Try again.".into()).into());
     }
     // ponytail: payloads are sealed inside the transaction; seal them first
     // (`seal_new_parts`) if moving a long chat ever shows up as a slow write.
@@ -296,9 +301,10 @@ impl Chats {
     /// what belongs to it), or every one with `None` (archived ones too, into the
     /// account's Archive). One set at a time, each whole or not at all.
     ///
-    /// Answers `{"moved": [chat ids], "failed": [the ids that stood for a set that stayed]}`.
+    /// Answers `{"moved": [chat ids], "failed": [the ids that stood for a set that stayed]}`,
+    /// with `why` (a line for the person per set that stayed) when one did.
     pub async fn adopt(&self, who: Who, conv_ids: Option<Vec<String>>) -> Result<Value> {
-        let (mut moved, mut failed) = (Vec::new(), Vec::new());
+        let (mut moved, mut failed, mut why) = (Vec::new(), Vec::new(), Vec::new());
         if who.id != LOCAL {
             let key = self.chat_key(&who).await?;
             for unit in chosen(self.store.readers.read(units).await?, conv_ids.as_deref()) {
@@ -307,12 +313,17 @@ impl Chats {
                     // That set stays as it was, whole; the others still move.
                     Err(err) => {
                         eprintln!("a chat made signed out could not be moved into the account: {}", err.0);
+                        why.push(format!("Couldn't add \"{}\": {}", title(&unit), err.0));
                         failed.push(unit.head);
                     }
                 }
             }
         }
-        Ok(json!({"moved": moved, "failed": failed}))
+        let mut out = json!({"moved": moved, "failed": failed});
+        if !why.is_empty() {
+            out["why"] = json!(why);
+        }
+        Ok(out)
     }
 
     async fn adopt_unit(&self, unit: &Unit, who: &Who, key: &Key) -> Result<()> {

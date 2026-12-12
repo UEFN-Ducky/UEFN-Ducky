@@ -165,7 +165,8 @@ def adopt(conv_ids: list[str] | None = None) -> dict[str, Any]:
     what belongs to it), or every one with ``None`` (archived ones too, into the account's
     Archive). One set at a time, each whole or not at all.
 
-    Returns ``{"moved": [chat ids], "failed": [the ids that stood for a set that stayed]}``.
+    Returns ``{"moved": [chat ids], "failed": [the ids that stood for a set that stayed]}``,
+    with ``why`` (a line for the person per set that stayed) when one did.
     Raises ``data_crypto.Locked`` while the account's data key isn't on this PC."""
     account = signed_in()
     if account is None:
@@ -174,15 +175,28 @@ def adopt(conv_ids: list[str] | None = None) -> dict[str, Any]:
     conn = db.connect()
     moved: list[str] = []
     failed: list[str] = []
+    why: list[str] = []
     for unit in _chosen(conn, conv_ids):
         try:
             _adopt_unit(conn, unit, account, key)
-        except Exception:  # noqa: BLE001 — that set stays as it was, whole; the others still move
+        except Exception as exc:  # noqa: BLE001 — that set stays as it was, whole; the others still move
             _log.exception("a chat made signed out could not be moved into the account")
             failed.append(unit["head"])
+            why.append(f'Couldn\'t add "{_title(unit)}": {exc}')
             continue
         moved += unit["chats"]
-    return {"moved": moved, "failed": failed}
+    out: dict[str, Any] = {"moved": moved, "failed": failed}
+    if why:
+        out["why"] = why
+    return out
+
+
+def _title(unit: dict[str, Any]) -> str:
+    """A set's title for the person ("Untitled chat" when it won't open)."""
+    try:
+        return account_rows.open_cached(unit["title"], LOCAL) or "Untitled chat"
+    except Exception:  # noqa: BLE001 — a title that won't open still names the set
+        return "Untitled chat"
 
 
 def _adopt_unit(conn, unit: dict[str, Any], account: str, key: bytes) -> None:
@@ -224,7 +238,7 @@ def _prepare(conn, conv_id: str, account: str, key: bytes, digest_of) -> dict[st
         (conv_id, LOCAL),
     ).fetchone()
     if row is None:
-        raise LookupError("the chat is no longer one made signed out")
+        raise LookupError("it was already added or deleted")
     reader = chats._conv_parts(conn, conv_id, LOCAL)
     messages = []
     unread: list[tuple[str, int]] = []
@@ -258,7 +272,7 @@ def _write(conn, prep: dict[str, Any], account: str) -> None:
     conv_id = prep["id"]
     now = conn.execute("SELECT account_id, msg_rev FROM conversations WHERE id=?", (conv_id,)).fetchone()
     if now is None or str(now[0]) != LOCAL or int(now[1] or 0) != prep["rev"]:
-        raise RuntimeError("the chat changed while it was being moved")
+        raise RuntimeError("one of its chats changed while it was moving. Try again.")
     for seq, row, message in prep["messages"]:
         chats._write_row(conn, conv_id, seq, row, message, account, refresh=False)
     conn.executemany("UPDATE messages SET body=? WHERE id=?", prep["unread"])

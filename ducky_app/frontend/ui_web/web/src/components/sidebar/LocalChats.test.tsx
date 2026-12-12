@@ -50,6 +50,8 @@ async function shown(rows: LocalChatRow[], onOpenChat = vi.fn()) {
 beforeEach(() => {
   vi.clearAllMocks();
   window.localStorage.clear();
+  // Already asked at this sign-in: the question has its own tests below.
+  window.localStorage.setItem("ducky.localChats.asked", "1");
   confirm.mockResolvedValue(true);
   alert.mockResolvedValue(undefined);
 });
@@ -158,5 +160,74 @@ describe("LocalChats", () => {
     cleanup();
     await shown([chat("a")]);
     expect(screen.getByRole("button", { name: /Not in your account/ }).getAttribute("aria-expanded")).toBe("false");
+  });
+});
+
+describe("LocalChats asks once per sign-in", () => {
+  const teams = [
+    chat("g1", { title: "OpenGameJam1 Team", group: true, chats: 17 }),
+    chat("g2", { title: "Minigolf Team", group: true, chats: 19 }),
+  ];
+  const signIn = () =>
+    act(async () => {
+      push?.({ type: "duckyos_account_changed", account: "me" } as PanelPushEvent);
+    });
+
+  beforeEach(() => {
+    window.localStorage.removeItem("ducky.localChats.asked");
+  });
+
+  it("signing in with chats waiting asks to add them all, and Add all moves every one", async () => {
+    api.adopt_local_chats.mockResolvedValue({ ok: true, moved: ["g1", "g2"], failed: [] });
+    await shown([]); // signed out: nothing waits, nothing is asked
+    expect(confirm).not.toHaveBeenCalled();
+
+    api.list_local_chats.mockResolvedValue({ ok: true, chats: teams });
+    await signIn();
+    await waitFor(() => expect(api.adopt_local_chats).toHaveBeenCalledWith(null));
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message:
+          "36 chats made on this PC while signed out aren't in your account yet. Add them now? Not now keeps them under Not in your account.",
+        confirmLabel: "Add all",
+        cancelLabel: "Not now",
+      }),
+    );
+    await act(async () => {
+      await chatsChanged?.();
+    });
+    expect(confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("Not now keeps them listed, and nothing asks again until the next sign-in", async () => {
+    confirm.mockResolvedValue(false);
+    await shown(teams); // signed in already when Ducky starts (after an update): asked once
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
+    expect(api.adopt_local_chats).not.toHaveBeenCalled();
+    expect(screen.getByText("Minigolf Team")).toBeTruthy();
+
+    await act(async () => {
+      await chatsChanged?.();
+    });
+    cleanup();
+    await shown(teams); // a restart
+    expect(confirm).toHaveBeenCalledTimes(1);
+
+    await signIn();
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(2));
+  });
+
+  it("one chat is asked about as one", async () => {
+    confirm.mockResolvedValue(false);
+    await shown([chat("a")]);
+    await waitFor(() =>
+      expect(confirm).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: "1 chat made on this PC while signed out isn't in your account yet. Add it now? Not now keeps it under Not in your account.",
+          confirmLabel: "Add",
+        }),
+      ),
+    );
   });
 });

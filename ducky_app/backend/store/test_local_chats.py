@@ -182,7 +182,7 @@ def test_a_chat_that_cannot_move_stays_whole_and_the_others_still_move(who, monk
         return real(conn, conv_id, *args, **kwargs)
 
     monkeypatch.setattr(chats, "_write_row", write_row)
-    assert local_chats.adopt() == {"moved": ["fine"], "failed": ["stuck"]}
+    assert local_chats.adopt() == {"moved": ["fine"], "failed": ["stuck"], "why": ['Couldn\'t add "Chat stuck": disk full']}
     assert [r["id"] for r in local_chats.waiting()] == ["stuck"]
     monkeypatch.setattr(chats, "_write_row", real)
     who.be("")

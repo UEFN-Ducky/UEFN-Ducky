@@ -63,7 +63,17 @@ pub async fn adopt_local_chats(api: Arc<Api>, args: Fields) -> Result<Value, Str
         }
         api.publish(vec![removed(&[], &[])]);
     }
-    Ok(json!({"ok": !truthy(&out["failed"]) || !moved.is_empty(), "moved": moved, "failed": out["failed"]}))
+    Ok(answer(&out, moved))
+}
+
+/// What the window gets; `error` says why, a line per set that stayed (the window shows it).
+fn answer(out: &Value, moved: Vec<String>) -> Value {
+    let mut answer = json!({"ok": !truthy(&out["failed"]) || !moved.is_empty(), "moved": moved, "failed": out["failed"]});
+    let why: Vec<String> = out["why"].as_array().into_iter().flatten().map(pystr).collect();
+    if !why.is_empty() {
+        answer["error"] = json!(why.join("\n"));
+    }
+    answer
 }
 
 /// Delete the named chats made signed out for good, each with what belongs to it.
@@ -105,5 +115,19 @@ mod tests {
         assert_eq!(named(&args(json!(["a", "", null, 7, 0]))), Some(vec!["a".to_string(), "7".to_string()]));
         assert_eq!(named(&args(json!([]))), Some(Vec::new()));
         assert_eq!((or(String::new(), "why"), or("it broke".into(), "why")), ("why".to_string(), "it broke".to_string()));
+    }
+
+    #[test]
+    fn a_set_that_stayed_says_why_and_a_full_move_says_nothing_more() {
+        let all = answer(&json!({"moved": ["a"], "failed": []}), vec!["a".into()]);
+        assert_eq!(all, json!({"ok": true, "moved": ["a"], "failed": []}));
+        let stayed = json!({"moved": [], "failed": ["g", "h"], "why": ["Couldn't add \"Minigolf Team\": disk full", "Couldn't add \"Notes\": it was already added or deleted"]});
+        assert_eq!(
+            answer(&stayed, Vec::new()),
+            json!({"ok": false, "moved": [], "failed": ["g", "h"],
+                   "error": "Couldn't add \"Minigolf Team\": disk full\nCouldn't add \"Notes\": it was already added or deleted"})
+        );
+        let some = answer(&json!({"moved": ["a"], "failed": ["g"], "why": ["Couldn't add \"Minigolf Team\": disk full"]}), vec!["a".into()]);
+        assert_eq!((some["ok"].clone(), some["error"].clone()), (json!(true), json!("Couldn't add \"Minigolf Team\": disk full")));
     }
 }
