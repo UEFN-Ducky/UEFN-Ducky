@@ -27,6 +27,26 @@ pub const HTTP_CONNECT_TIMEOUT_S: f64 = 2.0;
 pub const TOGGLE_HINT: &str = "toggle this MCP (Settings → MCPs, or ducky_mcp_set_plugin) when the task is done.";
 const PROTOCOL: &str = "2025-06-18";
 
+/// When the last UEFN call ran out of time: the editor is likely behind a popup or busy, so for
+/// [`EPIC_SLOW_SPELL`] the next calls wait [`EPIC_AFTER_LATE_S`], not their full limit (Dec 11
+/// 2026: 16 calls each waited past 5 min on an editor that did not answer). An answer ends it.
+/// ponytail: one editor per PC, so one stamp for every chat.
+static LAST_LATE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+const EPIC_SLOW_SPELL: std::time::Duration = std::time::Duration::from_secs(300);
+pub const EPIC_AFTER_LATE_S: f64 = 60.0;
+
+/// A UEFN call's deadline: its own, or the short one while the editor lately did not answer.
+fn epic_deadline(own: f64, last_late: Option<std::time::Instant>, now: std::time::Instant) -> f64 {
+    match last_late {
+        Some(at) if now.saturating_duration_since(at) < EPIC_SLOW_SPELL => own.min(EPIC_AFTER_LATE_S),
+        _ => own,
+    }
+}
+
+fn note_epic_answer(late: bool) {
+    *LAST_LATE.lock().unwrap_or_else(|e| e.into_inner()) = late.then(std::time::Instant::now);
+}
+
 /// `call_limits.epic_call_limit`.
 pub fn epic_call_limit(heavy: bool) -> f64 {
     if heavy {
@@ -310,7 +330,9 @@ impl NestedPool {
             )
         })?;
         let uefn_call = epic && uefn;
-        let limit = if uefn_call { Some(deadline.unwrap_or_else(|| epic_call_limit(crate::bridge::gateway::epic_tool_heavy(tool, arguments)))) } else if epic { None } else { Some(deadline.unwrap_or(TOOL_TIMEOUT_S)) };
+        let last_late = *LAST_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        let own = || epic_deadline(epic_call_limit(crate::bridge::gateway::epic_tool_heavy(tool, arguments)), last_late, std::time::Instant::now());
+        let limit = if uefn_call { Some(deadline.unwrap_or_else(own)) } else if epic { None } else { Some(deadline.unwrap_or(TOOL_TIMEOUT_S)) };
         let mut arguments = if arguments.is_object() { arguments.clone() } else { json!({}) };
         if epic && tool == "call_tool" && (arguments.get("ducky_with").is_some() || !arguments["toolset_name"].as_str().is_some_and(|s| !s.is_empty())) {
             // Ducky names the tool only: the toolset comes from what this editor has now.
@@ -342,6 +364,9 @@ impl NestedPool {
             if index + 1 == sequence.len() || stop {
                 break;
             }
+        }
+        if uefn_call {
+            note_epic_answer(matches!(answer, Err(Failure::Late)));
         }
         match answer {
             Err(Failure::Late) if uefn_call => {
@@ -438,6 +463,16 @@ mod tests {
         assert_eq!(py_dumps(&[("ok", json!(false)), ("m", json!("é"))]), "{\"ok\": false, \"m\": \"\\u00e9\"}");
         let footer = format_saved_mcp_images(&[("C:/cap/a.png".into(), "canvas://1".into()), ("C:/cap/b.jpg".into(), String::new())]);
         assert_eq!(footer, "[Saved MCP images — open with view_image(path):]\n- C:/cap/a.png (uri: canvas://1)\n- C:/cap/b.jpg");
+    }
+
+    #[test]
+    fn after_a_late_uefn_call_the_next_ones_wait_a_minute_not_their_full_limit() {
+        let now = std::time::Instant::now();
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(epic_deadline(300.0, None, now), 300.0);
+        assert_eq!(epic_deadline(300.0, Some(now), now + secs(10)), EPIC_AFTER_LATE_S);
+        assert_eq!(epic_deadline(30.0, Some(now), now), 30.0, "a shorter own limit stays");
+        assert_eq!(epic_deadline(120.0, Some(now), now + secs(400)), 120.0, "the spell is over");
     }
 
     #[tokio::test]
