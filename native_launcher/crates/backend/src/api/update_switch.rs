@@ -120,7 +120,17 @@ pub fn launch(exe: &Path, versions: &Versions, from: Option<&str>, hidden: bool,
 pub trait Seam: Send + Sync {
     /// `start_detached`: start it on its own, outliving this process.
     fn start(&self, launch: &Launch) -> bool;
+    /// This run's `boot.json` says `handoff`: the next start reads no crash and no
+    /// `app_unclean_exit` (Dec 11 2026: 18 on 16 PCs, a release day of 26 updates).
+    fn handed_off(&self);
     fn exit(&self);
+}
+
+/// The switch's last steps: the run is marked handed off before the process ends, as
+/// Python's swap did (`update_swap` and `boot_report.mark`).
+fn finish_switch(seam: &dyn Seam) {
+    seam.handed_off();
+    seam.exit();
 }
 
 pub struct Real;
@@ -146,6 +156,10 @@ impl Seam for Real {
             }
             command.spawn().is_ok()
         })
+    }
+
+    fn handed_off(&self) {
+        crate::api::reports::boot::mark("handoff", "");
     }
 
     fn exit(&self) {
@@ -247,7 +261,7 @@ async fn relaunch(api: &Arc<Api>, seam: &dyn Seam, exe: &Path, version: Option<&
     }
     eprintln!("switching to {}", version.unwrap_or("this version again"));
     crate::terminals::manager::MANAGER.shutdown_all(api);
-    seam.exit();
+    finish_switch(seam);
     json!({"ok": true})
 }
 
@@ -437,6 +451,7 @@ mod tests {
     struct Fake {
         started: Mutex<Vec<Launch>>,
         refuse: bool,
+        steps: Mutex<Vec<&'static str>>,
     }
 
     impl Seam for Fake {
@@ -445,7 +460,20 @@ mod tests {
             !self.refuse
         }
 
-        fn exit(&self) {}
+        fn handed_off(&self) {
+            self.steps.lock().unwrap().push("handed_off");
+        }
+
+        fn exit(&self) {
+            self.steps.lock().unwrap().push("exit");
+        }
+    }
+
+    #[test]
+    fn a_switch_marks_the_run_handed_off_before_it_exits() {
+        let fake = Fake::default();
+        finish_switch(&fake);
+        assert_eq!(*fake.steps.lock().unwrap(), ["handed_off", "exit"]);
     }
 
     #[test]
