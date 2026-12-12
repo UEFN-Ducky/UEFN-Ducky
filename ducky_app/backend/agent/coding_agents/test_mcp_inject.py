@@ -177,7 +177,9 @@ def test_coding_agents_get_one_fixed_uefn_line(monkeypatch, folder, online):
 # +170 (Dec 8 2026): WAITING: for a background run, so agents stop ending turns on one.
 # +191 island / +20 folder (Dec 8 2026): UEFN 44.00's longer Epic tool names in the rules
 # (SolarisEditor.VerseSourceEditorSubsystem, ListClassicDeviceOptions, execute_python chaining).
-PROMPT_CEILING_CHARS = {"island": 34_895, "folder": 28_362}
+# +138 island / +181 folder (Dec 12 2026): "Talk while you work" (CHAT_REPORT_RULE), a sentence
+# before each batch of tools for the chat's folded tool rows.
+PROMPT_CEILING_CHARS = {"island": 35_033, "folder": 28_543}
 
 
 @pytest.mark.parametrize("kind", ["island", "folder"])

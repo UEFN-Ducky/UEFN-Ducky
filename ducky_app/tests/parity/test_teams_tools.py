@@ -112,9 +112,13 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 @pytest.fixture
 def team(rust_store, python, account, tmp_path, monkeypatch):
     """The team's chats and the lead's plan, as the app stores them; ``reset()`` puts them back."""
+    from backend.workspace import identity
     from frontend.settings import PanelSettings
     from frontend.ui_web.chats import store
 
+    # Rust is called with no identity: Python's caller is nobody too, whatever run an
+    # earlier test on this worker left bound.
+    unbound = identity._ctx.set(None)
     island = tmp_path / "isle"
     island.mkdir()
     monkeypatch.setenv("UEFN_DUCKY_PROJECT_ROOT", str(island))
@@ -144,7 +148,8 @@ def team(rust_store, python, account, tmp_path, monkeypatch):
         lanes.invalidate_lane_cache()
 
     reset()
-    return reset
+    yield reset
+    identity._ctx.reset(unbound)
 
 
 def _rust(rust: Any, name: str, args: dict) -> dict:
