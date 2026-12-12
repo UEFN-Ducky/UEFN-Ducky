@@ -348,6 +348,15 @@ impl Session {
             if let Some(result) = self.call_plugin(api, name, &arguments).await {
                 return result;
             }
+            // A nested server's tool that tools/list shows (`{server}__{tool}`): the tool server
+            // never knew it and answered "Unknown tool", so every agent that trusted the list
+            // failed once first. It runs as ducky_call_tool runs it.
+            if name.contains("__") && super::dispatch::is_nested_tool(name).await {
+                let wrapped = json!({"name": name, "arguments": arguments});
+                if let Some(result) = self.call_here(api, "ducky_call_tool", &wrapped).await {
+                    return result;
+                }
+            }
         }
         let Some(upstream) = self.link().await else { return refusal(DOWN) };
         let inner = limits::inner_name(name, &arguments).to_string();

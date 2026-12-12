@@ -190,6 +190,16 @@ pub async fn tool_rows() -> Vec<Value> {
     gather().await.rows
 }
 
+fn runs_nested(tools: &Tools, name: &str) -> bool {
+    matches!(tools.homes.get(name), Some(Home::Nested { .. } | Home::Stdio { .. }))
+}
+
+/// Whether `name` is a nested server's tool (`{prefix}__{tool}`): `tools/list` shows them,
+/// but the tool server a direct call passes to never knew them.
+pub async fn is_nested_tool(name: &str) -> bool {
+    runs_nested(&gather().await, name)
+}
+
 async fn gather() -> Tools {
     let mut tools = Tools::default();
     for (name, tool) in crate::tools::CONTRACT.iter() {
@@ -691,6 +701,15 @@ mod tests {
         assert_eq!(with_note("{\"a\":1}".into(), "n"), "{\"a\":1,\"tool_note\":\"n\"}");
         assert_eq!(with_note("[1]".into(), "n"), "[1]");
         assert_eq!(with_note("{\"a\":1}".into(), ""), "{\"a\":1}");
+    }
+
+    #[test]
+    fn a_nested_servers_tool_is_told_from_the_apps_own() {
+        let mut tools = Tools::default();
+        tools.add(json!({"name": "site__forms_list"}), Home::Nested { server: "site".into(), url: "http://127.0.0.1:1/mcp".into(), tool: "forms_list".into() });
+        tools.add(json!({"name": "workspace_find"}), Home::Builtin);
+        assert!(runs_nested(&tools, "site__forms_list"));
+        assert!(!runs_nested(&tools, "workspace_find") && !runs_nested(&tools, "nobody__x"));
     }
 
     #[test]
