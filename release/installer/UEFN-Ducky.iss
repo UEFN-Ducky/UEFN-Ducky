@@ -355,6 +355,35 @@ end;
 // One left running keeps its files locked, and a half-replaced install
 // is what then fails to open. Exact image names only (never /T): the in-app updater
 // starts this Setup from Ducky, so killing Ducky's process tree would kill Setup too.
+// The run Setup just ended is marked stopped on purpose (crash\stopped.json naming the pid in
+// crash\boot.json), so its next start reads no crash and no app_unclean_exit. Rust builds read
+// that file at start (reports_boot.rs begin); since the Python app's boot_report.mark_stopped
+// nothing wrote it, and every Setup update over a running Ducky counted as a crash.
+procedure MarkDuckyStopped();
+var
+  Boot: AnsiString;
+  Dir, Digits: String;
+  I: Integer;
+begin
+  Dir := ExpandConstant('{localappdata}\UEFN-Ducky\crash');
+  if not LoadStringFromFile(Dir + '\boot.json', Boot) then
+    Exit;
+  I := Pos('"pid":', Boot);
+  if I = 0 then
+    Exit;
+  I := I + 6;
+  while (I <= Length(Boot)) and (Ord(Boot[I]) = 32) do
+    I := I + 1;
+  Digits := '';
+  while (I <= Length(Boot)) and (Ord(Boot[I]) >= 48) and (Ord(Boot[I]) <= 57) do
+  begin
+    Digits := Digits + Chr(Ord(Boot[I]));
+    I := I + 1;
+  end;
+  if Digits <> '' then
+    SaveStringToFile(Dir + '\stopped.json', '{"pid": ' + Digits + ', "by": "setup"}', False);
+end;
+
 procedure CloseDuckyProcesses();
 var
   ResultCode: Integer;
@@ -370,6 +399,9 @@ begin
     // taskkill returns 128 when nothing with those names is running.
     if ResultCode = 128 then
       Exit;
+    // Something was running and is ended now: its boot.json is final, so mark that run.
+    if I = 1 then
+      MarkDuckyStopped();
     Sleep(500);
   end;
 end;
