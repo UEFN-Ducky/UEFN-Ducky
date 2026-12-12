@@ -54,6 +54,8 @@ struct State {
     on_painted: Option<Box<dyn FnOnce(bool, HWND)>>,
     /// Last WM_SIZE kind, to re-frame only on maximize/restore changes.
     size_kind: u32,
+    /// What WebView2 was last told about whether its page can be seen ([`page_can_be_seen`]).
+    page_visible: bool,
     quit_on_close: bool,
 }
 
@@ -143,6 +145,7 @@ pub fn create(mut opts: WindowOptions) -> windows::core::Result<HWND> {
                     webview: None,
                     on_painted: opts.on_painted.take(),
                     size_kind: SIZE_RESTORED,
+                    page_visible: true,
                     quit_on_close: opts.quit_on_close,
                 },
             )
@@ -203,7 +206,10 @@ fn attach_controller(hwnd: HWND, ctrl: ICoreWebView2Controller, url: &str) -> wi
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         ctrl.SetBounds(rc)?;
-        ctrl.SetIsVisible(true)?;
+        // A window minimized or hidden before its page was ready starts unseen.
+        let seen = page_can_be_seen(IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool());
+        with_state(hwnd, |s| s.page_visible = seen);
+        ctrl.SetIsVisible(seen)?;
         // The window stays at 100%: no Ctrl +/-/0, Ctrl+wheel or pinch page zoom (pywebview's
         // zoomable=False). Panels zoom themselves; the page still gets Ctrl+wheel events.
         let _ = ctrl.SetZoomFactor(1.0);
@@ -319,6 +325,30 @@ fn force_frame_changed(hwnd: HWND) {
     }
 }
 
+/// Whether a window's page can be seen: not while the window is minimized or hidden (in the
+/// tray). WebView2 does not find this out by itself: until it is told, the page of a minimized
+/// window stays `visible` to its own script and is drawn at every screen refresh (100 frames
+/// a second, traced Dec 2026), and nothing the page does when hidden (no animations, slower
+/// timers) starts.
+pub fn page_can_be_seen(window_visible: bool, minimized: bool) -> bool {
+    window_visible && !minimized
+}
+
+/// Tell WebView2, once per change.
+fn set_page_visible(hwnd: HWND, visible: bool) {
+    with_state(hwnd, |s| {
+        if s.page_visible == visible {
+            return;
+        }
+        s.page_visible = visible;
+        if let Some(c) = &s.controller {
+            unsafe {
+                let _ = c.SetIsVisible(visible);
+            }
+        }
+    });
+}
+
 fn dpi_of(hwnd: HWND) -> u32 {
     unsafe { GetDpiForWindow(hwnd) }.max(96)
 }
@@ -338,6 +368,10 @@ fn resize_webview(hwnd: HWND) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGED {
+        // Sent after every show, hide, minimize and restore, with the new state already in place.
+        set_page_visible(hwnd, page_can_be_seen(IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool()));
+    }
     match msg {
         WM_NCCALCSIZE if lparam.0 != 0 => {
             // Both forms start with the proposed RECT; strip only the top caption.
@@ -428,4 +462,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_can_be_seen;
+
+    #[test]
+    fn a_minimized_or_hidden_window_is_not_seen() {
+        assert!(page_can_be_seen(true, false));
+        assert!(!page_can_be_seen(true, true)); // minimized
+        assert!(!page_can_be_seen(false, false)); // hidden in the tray
+        assert!(!page_can_be_seen(false, true));
+    }
 }
