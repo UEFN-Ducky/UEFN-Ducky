@@ -1686,16 +1686,19 @@ html.window-maximized .window-resize-grip {
 /* A live chat's dot sends out a ring that grows 5 px and fades. The ring is a disc of the
    dot's colour under it, scaled and faded: the compositor draws that. A growing shadow was
    repainted on the page thread at every screen refresh (one dot: 14% of a core, Dec 2026).
-   --halo-scale is (the dot's size + 10 px) / the dot's size. */
+   --halo-scale is (the dot's size + 10 px) / the dot's size. It moves in 50 ms steps
+   (ticking.css): 20 on the way out in the first second, 8 on the way back in 0.4 s. */
 @keyframes live-chat-pulse {
   0%,
   100% {
     transform: scale(1);
     opacity: 0.55;
+    animation-timing-function: steps(20);
   }
-  70% {
+  71.428571% {
     transform: scale(var(--halo-scale, 2.25));
     opacity: 0;
+    animation-timing-function: steps(8);
   }
 }
 

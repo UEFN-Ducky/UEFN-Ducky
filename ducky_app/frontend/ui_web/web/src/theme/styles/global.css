@@ -127,8 +127,9 @@ body.native-caption-input-ready .app-header .drag-region {
    faded (the update notice's dot, components-inline.css). Not a growing box-shadow: that
    is repainted on the page thread at every screen refresh. */
 @keyframes pulse-glow {
-  0% { transform: scale(1); opacity: 0.4; }
-  70% { transform: scale(2.5); opacity: 0; }
+  /* 50 ms steps (ticking.css): 35 in the 1.75 s out, 15 in the 0.75 s it is unseen. */
+  0% { transform: scale(1); opacity: 0.4; animation-timing-function: steps(35); }
+  70% { transform: scale(2.5); opacity: 0; animation-timing-function: steps(15); }
   100% { transform: scale(1); opacity: 0; }
 }
 @keyframes spin-slow { 100% { transform: rotate(360deg); } }

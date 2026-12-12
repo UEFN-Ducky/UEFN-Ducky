@@ -98,6 +98,84 @@ describe("busy rings tick", () => {
   });
 });
 
+/** What stays gliding, by keyframes name, and why: a fast glide would hop visibly at 20
+ *  steps a second, and the rest are on screen briefly or in one rare view. An animation that
+ *  runs while agents work does not belong here: give it steps in ticking.css. */
+const GLIDING: Record<string, string> = {
+  "aw-edge-travel": "an arrow travelling a workflow wire, a fast glide",
+  "verse-tr-slide": "an indeterminate progress bar, a fast glide",
+  "update-lock-indeterminate": "an indeterminate progress bar, a fast glide",
+  "effort-flame-slide": "the open model menu only",
+  "effort-fire-glow": "the open model menu only",
+  "ducky-parade-march": "the ducky parade",
+  "ducky-parade-bounce": "the ducky parade",
+  "ducky-waddle": "the ducky profile window",
+  "voice-orb-ripple": "the voice overlay's orb: large, and the thing being watched",
+  "voice-orb-breathe": "the voice overlay's orb",
+  "voice-orb-ping": "the voice overlay's orb",
+  "ds-skel-shimmer": "Store placeholders, for seconds",
+  "showme-pulse": "the walkthrough ring",
+  "setup-wizard-bob": "the first-run wizard",
+  "setup-scene-waddle": "the first-run wizard",
+  "setup-scene-flow": "the first-run wizard",
+  "setup-scene-lit": "the first-run wizard",
+  "setup-scene-halo": "the first-run wizard",
+  "setup-scene-bob": "the first-run wizard",
+  "setup-scene-walk": "the first-run wizard",
+  "setup-duck-sway": "the first-run wizard",
+};
+
+describe("endless indicators step on the beat", () => {
+  const styles = join(SRC, "theme", "styles");
+
+  it("ticking.css is the last stylesheet", () => {
+    expect(readFileSync(join(styles, "index.css"), "utf-8").trim().endsWith('@import "./ticking.css";')).toBe(true);
+  });
+
+  it("every endless animation steps, or is on the list of what stays gliding", () => {
+    const tickingFile = join(styles, "ticking.css");
+    const stepsFor = new Set<string>();
+    for (const { selector, body } of rules(readFileSync(tickingFile, "utf-8"))) {
+      if (!/animation-timing-function:\s*steps\(\d+\)/.test(body)) continue;
+      for (const one of selector.split(",")) stepsFor.add(one.trim().replace(/^:root /, ""));
+    }
+    const sheets = cssFiles(SRC).filter((file) => file !== tickingFile).map((file) => ({ file, css: readFileSync(file, "utf-8") }));
+    const frames = new Map<string, string>();
+    for (const { css } of sheets) for (const [name, body] of scan(css).frames) frames.set(name, body);
+
+    const gliding: string[] = [];
+    const stepped = new Set<string>();
+    const listed = new Set<string>();
+    for (const { file, css } of sheets) {
+      for (const { selector, body } of rules(css)) {
+        const decl = body.match(/animation\s*:([^;}]*infinite[^;}]*)/)?.[1];
+        if (!decl) continue;
+        const selectors = selector.split(",").map((one) => one.trim());
+        if (selectors.every((one) => SMOOTH_TURNS.includes(one))) continue;
+        // Only the endless ones of a list of animations (a comma inside cubic-bezier() is not a list comma).
+        const endless = decl.split(/,(?![^()]*\))/).filter((part) => /\binfinite\b/.test(part));
+        const names = endless.flatMap((part) => part.split(/\s+/).filter((word) => frames.has(word)));
+        const steppedHere = endless.every((part) => /steps\(|step-(start|end)/.test(part));
+        const steppedInKeyframes = names.length > 0 && names.every((name) => /animation-timing-function:\s*steps\(/.test(frames.get(name)!));
+        for (const one of selectors) {
+          if (stepsFor.has(one)) stepped.add(one);
+          if (steppedHere || steppedInKeyframes || stepsFor.has(one)) continue;
+          if (names.length && names.every((name) => name in GLIDING)) {
+            for (const name of names) listed.add(name);
+            continue;
+          }
+          gliding.push(`${one} (${file.slice(SRC.length + 1)}): ${names.join(", ")}`);
+        }
+      }
+    }
+    expect(gliding).toEqual([]);
+    // Nothing stale: each selector in ticking.css is an endless animation (or a variant of one,
+    // like the flame's nth-child), and each listed name still glides somewhere.
+    expect([...stepsFor].filter((one) => !stepped.has(one) && ![...stepped].some((base) => one.startsWith(base)))).toEqual([]);
+    expect(Object.keys(GLIDING).filter((name) => !listed.has(name))).toEqual([]);
+  });
+});
+
 describe("infinite CSS animations", () => {
   it("never animate content or layout (the page thread)", () => {
     const frames = new Map<string, { body: string; file: string }>();

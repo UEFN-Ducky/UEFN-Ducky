@@ -1,0 +1,69 @@
+/* Endless indicators move in steps, 20 a second, on the beat utils/animationBeat keeps.
+
+   A slow fade or a 2 px bob looks the same at 20 steps a second as at every screen refresh,
+   and the window is redrawn only on the steps: the indicators of ten running chats drew
+   100 frames a second gliding, and 20 stepped on one beat (Dec 2026). Each animation here
+   gets steps(n) for each stretch between two of its keyframes, n = that stretch's seconds
+   x 20, so every step lasts 50 ms. A new endless animation goes here with its own n, or on
+   the list of what stays gliding in pageThreadAnimations.test.ts, with the reason.
+
+   Busy rings hop on purpose instead (global.css `--tick-ring`), and the two dot rings step
+   inside their own keyframes (`live-chat-pulse`, `pulse-glow`). `:root` in front makes
+   these win over each rule's own timing wherever its stylesheet lands in the bundle;
+   `app-light` (global.css) still forces its coarser steps over all of them. */
+
+/* 0.45 s stretches */
+:root .aw-edge.is-live .aw-edge-glow { animation-timing-function: steps(9); }
+
+/* 0.5 s */
+:root .voice-btn--recording,
+:root .sps-pack-row-delete.is-confirm,
+:root .sps-delete-btn.is-confirm { animation-timing-function: steps(10); }
+
+/* 0.55 s */
+:root .aw-node.is-run-running::before,
+:root .aw-node.is-run-running::after,
+:root .model-selector-btn-fire > span:nth-child(3) { animation-timing-function: steps(11); }
+
+/* 0.6 s */
+:root .agent-activity-group-pulse,
+:root .thinking-block-pulse,
+:root .chat-workflow-run-step.is-running .chat-workflow-run-mark .chat-workflow-run-dot,
+:root .chat-workflow-run-term-live.is-live,
+:root .plugin-chat-dock__dot.is-running { animation-timing-function: steps(12); }
+
+/* 0.65 s */
+:root .model-selector-btn-fire > span:nth-child(2) { animation-timing-function: steps(13); }
+
+/* 0.7 s */
+:root .agent-activity-panel-thinking-dots::after,
+:root .agent-activity-panel-duck,
+:root .agent-activity-panel-duck-preview,
+:root .tool-card-screenshot-badge-dot { animation-timing-function: steps(14); }
+
+/* 0.75 s */
+:root .chat-shortcut-card-status-dot--running { animation-timing-function: steps(15); }
+
+/* 0.8 s */
+:root .voice-btn--stop-speaking,
+:root .llms-provider-status.is-pending,
+:root .model-selector-btn-fire > span { animation-timing-function: steps(16); }
+
+/* 0.95 s */
+:root .model-selector-btn-fire > span:nth-child(1) { animation-timing-function: steps(19); }
+
+/* 1 s */
+:root .voice-overlay-status--live,
+:root .agent-activity-panel-line-dot,
+:root .chat-completion-halo--rest,
+:root .chat-completion-halo--peak,
+:root .sidebar-tree-row-icon.chat-completion-alert::before,
+:root .sidebar-tree-row-icon.chat-completion-alert::after { animation-timing-function: steps(20); }
+
+/* 1.5 s */
+:root .update-toast::before,
+:root .update-toast::after,
+:root .update-toast-card::after { animation-timing-function: steps(30); }
+
+/* 1.6 s, one stretch */
+:root .chat-workflow-run-pulse::after { animation-timing-function: steps(32); }
