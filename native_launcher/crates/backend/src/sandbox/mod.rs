@@ -529,12 +529,30 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let sandbox = paths::sandbox_dir(conv_id, false)?;
+    close_shells_in(api, &sandbox).await?;
     let cid = conv_id.to_string();
     let removed = if blocking(move || paths::exists(&cid)).await? { gitops::remove_worktrees(conv_id).await } else { Vec::new() };
-    let sandbox = paths::sandbox_dir(conv_id, false)?;
     let failed = blocking(move || paths::remove_tree(&sandbox)).await?;
     forget_size(conv_id);
     Ok(json!({"ok": failed.is_empty(), "worktrees_removed": removed, "could_not_remove": failed.iter().take(10).collect::<Vec<_>>()}))
+}
+
+/// End every terminal sitting in `sandbox` (the chat's reused `sandbox_run` shell, one an agent
+/// opened in a worktree) with what each started, and wait for them to go: Windows keeps a
+/// folder that is a live shell's current folder (Dec 12 2026: `sandbox_clear` answered
+/// could_not_remove [work] until that terminal was closed by hand). Anyone's terminal in there
+/// goes too: its folder is about to.
+async fn close_shells_in(api: &Arc<Api>, sandbox: &Path) -> Result<(), String> {
+    let (api, folder) = (Arc::clone(api), sandbox.to_path_buf());
+    let shells = blocking(move || MANAGER.close_where(&api, |cwd| paths::is_inside(Path::new(cwd), &folder))).await?;
+    for _ in 0..50 {
+        if shells.iter().all(|shell| !shell.is_alive()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
 }
 
 /// Ports sandbox programs own (one chat's, or every chat's): the ones they were given and the
@@ -997,6 +1015,29 @@ mod tests {
     fn ports_fill_arguments() {
         let values = Map::from_iter([("PORT".to_string(), json!("8123"))]);
         assert_eq!(fill("--port=%PORT%", &values), "--port=8123");
+    }
+
+    #[tokio::test]
+    async fn a_shell_sitting_in_a_sandbox_goes_before_its_folder_and_no_other_shell_does() {
+        let base = std::env::temp_dir().join(format!("ducky-box-shells-{}", crate::api::uuid4()));
+        let (sandbox, other) = (base.join("box"), base.join("other"));
+        std::fs::create_dir_all(sandbox.join("work")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(base.join("data"))), HashMap::new());
+        let (work, elsewhere) = (sandbox.join("work").to_string_lossy().into_owned(), other.to_string_lossy().into_owned());
+        let inside = MANAGER.spawn(&api, "bash", &work, "sandbox", false, "chat-box-shells", false, false, true, &[]).await;
+        let outside = MANAGER.spawn(&api, "bash", &elsewhere, "sandbox", false, "chat-box-shells", false, false, true, &[]).await;
+        let (inside, outside) = (inside["session_id"].as_str().unwrap().to_string(), outside["session_id"].as_str().unwrap().to_string());
+        if cfg!(windows) {
+            // The bug (Dec 12 2026): Windows keeps a folder that is a live shell's current folder.
+            assert!(!paths::remove_tree(&sandbox).is_empty(), "work stays while its shell runs");
+        }
+        close_shells_in(&api, &sandbox).await.unwrap();
+        assert_eq!(paths::remove_tree(&sandbox), Vec::<String>::new());
+        assert!(MANAGER.get(&inside).is_none(), "the shell in the sandbox is closed");
+        assert!(MANAGER.get(&outside).is_some_and(|shell| shell.is_alive()), "a shell elsewhere keeps running");
+        MANAGER.kill(&api, &outside, false);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

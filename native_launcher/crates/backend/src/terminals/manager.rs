@@ -503,6 +503,18 @@ impl Manager {
         json!({"ok": true, "session_id": session_id})
     }
 
+    /// Close every terminal whose start folder `doomed` picks, with what each started (a folder
+    /// about to be deleted: Windows keeps one that is a live shell's current folder). Their
+    /// sessions, to wait on.
+    pub fn close_where(&self, api: &Api, doomed: impl Fn(&str) -> bool) -> Vec<Arc<Session>> {
+        let live: Vec<Arc<Session>> = locked(&self.sessions).iter().map(|entry| Arc::clone(&entry.session)).collect();
+        let picked: Vec<Arc<Session>> = live.into_iter().filter(|session| doomed(&session.cwd)).collect();
+        for session in &picked {
+            self.kill(api, &session.id, true);
+        }
+        picked
+    }
+
     /// `set_visible_terminals`: the terminals window `viewer_id` shows now; output to the
     /// others is held (one status frame a second) and replayed when one is shown.
     pub async fn set_visible_terminals(&self, session_ids: &[String], viewer_id: &str) {
