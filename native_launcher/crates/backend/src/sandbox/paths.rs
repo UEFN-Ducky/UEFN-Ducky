@@ -73,6 +73,17 @@ pub fn last_used(path: &Path) -> f64 {
     }
 }
 
+/// What is left of a sandbox whose delete didn't finish (a program outside Ducky still held a
+/// file): last used at 0, it stays a chat sandbox that `stale` takes on the prune's next
+/// round, and reads as gone ([`is_gone`]) until then. Using the sandbox again touches it back.
+pub fn mark_gone(path: &Path) {
+    let _ = std::fs::write(path.join(TOUCH), "0");
+}
+
+pub fn is_gone(path: &Path) -> bool {
+    std::fs::read_to_string(path.join(TOUCH)).is_ok_and(|text| text.trim() == "0")
+}
+
 /// `normcase(realpath(abspath(path)))`: links of the part that exists resolved, `..` folded,
 /// and on Windows one case and one slash.
 pub fn norm(path: &Path) -> PathBuf {
@@ -412,6 +423,20 @@ pub(super) mod tests {
         assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap().status.success());
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn a_sandbox_left_half_deleted_reads_as_gone_and_the_next_prune_takes_it() {
+        let dir = std::env::temp_dir().join(format!("ducky-gone-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        touch(&dir);
+        assert!(!is_gone(&dir));
+        mark_gone(&dir);
+        assert!(is_gone(&dir) && is_chat_sandbox(&dir), "still a chat sandbox, so the prune sees it");
+        assert!(now() - last_used(&dir) > PRUNE_AFTER_S, "and takes it on its next round");
+        touch(&dir);
+        assert!(!is_gone(&dir), "the chat used its sandbox again");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

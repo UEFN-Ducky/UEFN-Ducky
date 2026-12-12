@@ -533,7 +533,16 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     close_shells_in(api, &sandbox).await?;
     let cid = conv_id.to_string();
     let removed = if blocking(move || paths::exists(&cid)).await? { gitops::remove_worktrees(conv_id).await } else { Vec::new() };
-    let failed = blocking(move || paths::remove_tree(&sandbox)).await?;
+    let failed = blocking(move || {
+        let failed = paths::remove_tree(&sandbox);
+        // Something outside Ducky still holds what stayed: gone to the person now, and the
+        // prune (hourly, and the first sandbox call after a start) deletes it again.
+        if !failed.is_empty() {
+            paths::mark_gone(&sandbox);
+        }
+        failed
+    })
+    .await?;
     forget_size(conv_id);
     Ok(json!({"ok": failed.is_empty(), "worktrees_removed": removed, "could_not_remove": failed.iter().take(10).collect::<Vec<_>>()}))
 }
@@ -628,7 +637,7 @@ async fn http(conv_id: &str, port: i64, method: &str, path: &str, body: Option<&
 /// What the chat panel's Sandbox section shows.
 async fn status(conv_id: &str) -> Result<Value, String> {
     let cid = conv_id.to_string();
-    if !blocking(move || paths::exists(&cid)).await? {
+    if !blocking(move || paths::exists(&cid) && paths::sandbox_dir(&cid, false).is_ok_and(|dir| !paths::is_gone(&dir))).await? {
         return Ok(json!({"ok": true, "exists": false}));
     }
     programs::reap().await;
