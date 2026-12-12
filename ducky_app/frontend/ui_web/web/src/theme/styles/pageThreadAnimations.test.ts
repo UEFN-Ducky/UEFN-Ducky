@@ -125,6 +125,27 @@ const GLIDING: Record<string, string> = {
   "setup-duck-sway": "the first-run wizard",
 };
 
+/** What the compositor animates by itself; anything else in an endless animation is
+ *  repainted on the page thread at every screen refresh. */
+const COMPOSITED = new Set(["transform", "opacity", "translate", "rotate", "scale", "animation-timing-function"]);
+
+/** The properties a keyframes block sets that the compositor cannot animate. */
+function paintedProperties(keyframes: string): string[] {
+  const names = [...keyframes.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/(?:^|[;{\s])([a-z-]+)\s*:/g)].map(([, name]) => name);
+  return [...new Set(names)].filter((name) => !COMPOSITED.has(name));
+}
+
+/** Endless animations that still paint, and why each may: on screen briefly or in one rare
+ *  view. One that stays on while the window is in use gets fixed instead. */
+const PAINTED: Record<string, string> = {
+  "ds-skel-shimmer": "Store placeholders, for seconds",
+  "setup-scene-flow": "the first-run wizard",
+  "setup-scene-halo": "the first-run wizard",
+  "effort-fire-glow": "the open model menu only",
+  "showme-pulse": "the walkthrough ring",
+  "aw-edge-travel": "workflow wire arrows: 27% of a core with ten wires in view, still to fix",
+};
+
 describe("endless indicators step on the beat", () => {
   const styles = join(SRC, "theme", "styles");
 
@@ -205,6 +226,33 @@ describe("infinite CSS animations", () => {
     const css = readFileSync(join(SRC, "theme", "styles", "components-inline.css"), "utf-8");
     expect(css).toMatch(/\.model-selector-btn-fire > span \{[^}]*animation-play-state:\s*paused/);
     expect(css).toMatch(/\.chat-pane-root--running \.model-selector-btn-fire > span \{[^}]*animation-play-state:\s*running/);
+  });
+
+  it("move only what the compositor draws: transform and opacity", () => {
+    // A glow animated as box-shadow or filter passed the guard above and was repainted on
+    // the page thread at every screen refresh: one finished chat's glow cost a fifth of a
+    // core (Dec 2026). A glow is two still layers that cross-fade; a growing ring is a disc
+    // that scales (components-inline.css `glow-layer-rest`, `live-chat-pulse`).
+    const frames = new Map<string, { body: string; file: string }>();
+    const infinite = new Set<string>();
+    for (const file of cssFiles(SRC)) {
+      const found = scan(readFileSync(file, "utf-8"));
+      for (const [name, body] of found.frames) frames.set(name, { body, file });
+      for (const name of found.infinite) infinite.add(name);
+    }
+    const painted = [...infinite]
+      .filter((name) => frames.has(name) && !(name in PAINTED))
+      .map((name) => ({ name, props: paintedProperties(frames.get(name)!.body), file: frames.get(name)!.file }))
+      .filter(({ props }) => props.length > 0)
+      .map(({ name, props, file }) => `${name} (${file.slice(SRC.length + 1)}): ${props.join(", ")}`);
+    expect(painted).toEqual([]);
+    // Nothing stale on the list: each name still runs forever and still paints.
+    expect(Object.keys(PAINTED).filter((name) => !infinite.has(name) || !frames.has(name) || paintedProperties(frames.get(name)!.body).length === 0)).toEqual([]);
+  });
+
+  it("the guard sees a box-shadow keyframe", () => {
+    expect(paintedProperties("0% { box-shadow: 0 0 0 0 red; } 70% { box-shadow: 0 0 0 5px transparent; }")).toEqual(["box-shadow"]);
+    expect(paintedProperties("0% { transform: scale(1); opacity: 0.5; animation-timing-function: steps(20); }")).toEqual([]);
   });
 
   it("the guard sees a content keyframe", () => {
