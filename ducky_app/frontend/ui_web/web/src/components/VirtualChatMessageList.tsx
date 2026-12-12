@@ -27,12 +27,14 @@ import { parseAutomatedPrompt } from "../utils/automatedPrompt";
 import { ToolExecutionCard } from "./ToolExecutionCard";
 
 import { AgentActivityGroup } from "./AgentActivityGroup";
+import { ShowMeButtons } from "./ShowMeButtons";
 
 import type { ActivityLine } from "../utils/agentActivity";
 
 import {
   groupChatRowsIntoTurns,
   reconcileTurns,
+  type ActivityItem,
   type ChatRow,
   type ChatTurn,
 } from "../utils/chatMessageGroups";
@@ -393,6 +395,18 @@ const ChatTurnView = memo(function ChatTurnView({
   const need = targetIndex >= 0 ? turn.responses.length - targetIndex : 0;
   const firstShown = Math.max(0, turn.responses.length - Math.max(shownRows, need));
   const showEarlier = useCallback(() => setShownRows((n) => n + TURN_ROW_PAGE), []);
+  const lastRow = turn.responses[turn.responses.length - 1];
+  const answered = lastRow?.kind === "bubble" && lastRow.role === "assistant" && !lastRow.isStreaming && !!lastRow.text?.trim();
+  // Every tool of the finished turn, so its Show me buttons repeat under the answer.
+  const turnTools = useMemo<ActivityItem[]>(
+    () =>
+      answered
+        ? turn.responses.flatMap((row): ActivityItem[] =>
+            row.kind === "activity" ? row.items : row.kind === "tool" ? [{ kind: "tool", id: row.id, intent: row.intent, result: row.result }] : [],
+          )
+        : [],
+    [answered, turn.responses],
+  );
   const queryClass =
     "virtual-chat-message-list-row virtual-chat-turn-query" +
     (plan ? " has-plan" : "") +
@@ -431,11 +445,12 @@ const ChatTurnView = memo(function ChatTurnView({
               <ChatRowView
                 row={row}
                 editable={false}
-                showSpeakButton={row.id === speakRowId}
+                showSpeakButton={row.id === speakRowId || (row.kind === "bubble" && row.role === "assistant")}
                 showContinue={row.id === continueRowId}
               />
             </div>
           ))}
+          {turnTools.length ? <ShowMeButtons items={turnTools} className="virtual-chat-turn-showme" /> : null}
         </div>
       ) : null}
     </div>

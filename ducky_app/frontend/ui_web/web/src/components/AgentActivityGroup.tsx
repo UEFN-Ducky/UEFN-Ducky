@@ -2,22 +2,19 @@ import { toolActivityId, useToolActivityTarget } from "../navigation/toolActivit
 import { memo, useMemo, useEffect } from "react";
 import { Icons } from "../icons/Icons";
 import {
-  ChatCollapseScopeProvider,
   chatCollapseKey,
   useChatCollapseScope,
   useChatCollapseState,
 } from "../hooks/useChatCollapseState";
 import { ToolExecutionCard } from "./ToolExecutionCard";
-import { ThinkingBlock } from "./ThinkingBlock";
+import { SpeakMessageButton } from "../voice/VoiceControls";
 import { formatThoughtSeconds, ThoughtText } from "./ThoughtText";
 import { ToolViewStrip } from "./tool-cards/ToolInlineView";
 import type { ActivityItem } from "../utils/chatMessageGroups";
 import type { ChatTab, LinkedAgent, MessageAuthorDto } from "../types/panel";
-import { replayShowMe, showMeLabel, showMeRequestFromTool } from "./tool-cards/bodies/ShowMeBody";
-import { unwrapCodingAgentTool } from "../utils/unwrapCodingAgentTool";
+import { ShowMeButtons } from "./ShowMeButtons";
 import { toolRowText } from "../utils/agentActivity";
 import { useNow } from "../utils/sharedClock";
-import type { ShowMeRequest } from "../showme/ShowMeService";
 
 interface AgentActivityGroupProps {
   items: ActivityItem[];
@@ -58,23 +55,28 @@ function totalThinkingDurationMs(items: ActivityItem[]): number {
   return total;
 }
 
-/** A thought's first line as plain text, whole (the row wraps): what that step was for.
- *  Markdown marks go; code keeps its own underscores and stars (`upsert_run_message`, `src/**`). */
-function thoughtTitle(text: string): string {
-  const line = text.split(/\r?\n/).find((l) => l.trim()) ?? "";
-  return line
-    .split("`")
-    .map((part, i) =>
-      i % 2 ? part : part.replace(/\*+/g, "").replace(/(^|[^A-Za-z0-9])_+/g, "$1").replace(/_+(?![A-Za-z0-9])/g, ""),
-    )
-    .join("")
-    .replace(/^\s*(?:#+|[-•>])\s+/, "")
-    .replace(/\s+/g, " ")
-    .trim();
+/** The first sentence of a thought's first paragraph, raw (inline code kept): what the agent says. */
+function firstSentence(text: string): string {
+  const para = (text.split(/\r?\n\s*\r?\n/).find((p) => p.trim()) ?? "").replace(/\s+/g, " ").trim();
+  const m = /^(.+?[.!?])(?:\s|$)/.exec(para);
+  return m ? m[1] : para;
 }
 
-/** The group's title, the same live and after: the words of the thought that opens it, or
- *  (no thought) what its first tool did. The tool count is never in it: it sits on the right. */
+type ToolItem = Extract<ActivityItem, { kind: "tool" }>;
+
+/** "3 tools · 4s": the tools and the time they and the thinking took, whole seconds. */
+function groupStats(items: ActivityItem[]): string {
+  const tools = items.filter((i) => i.kind === "tool").length;
+  let ms = totalThinkingDurationMs(items);
+  for (const i of items) if (i.kind === "tool") ms += i.result?.tool?.durationMs ?? i.intent.tool?.durationMs ?? 0;
+  const parts: string[] = [];
+  if (tools) parts.push(tools === 1 ? "1 tool" : `${tools} tools`);
+  if (ms >= 1000) parts.push(formatThoughtSeconds(Math.round(ms / 1000)));
+  return parts.join(" · ");
+}
+
+/** The small row under what the agent said: what its tools did (the first, then "+N more"),
+ *  or, with no tools, how long it thought. Live with a phase, the phase. */
 function activityGroupLabel(
   items: ActivityItem[],
   live: boolean,
@@ -84,31 +86,18 @@ function activityGroupLabel(
 ): string {
   const focus = (focusText || "").trim();
   if (live && focus) return focus;
-  const lead = items[0];
-  const leadTitle = lead?.kind === "thinking" && !lead.isStreaming ? thoughtTitle(lead.text) : "";
-  if (leadTitle) return leadTitle;
+  const tools = items.filter((i): i is ToolItem => i.kind === "tool");
+  if (tools.length) {
+    const first = tools[0];
+    const text = toolRowText(first.intent, first.result, !toolRunning(first));
+    return tools.length > 1 ? `${text} +${tools.length - 1} more` : text;
+  }
   if (live && liveThinking) {
     const secs = liveElapsedMs >= 1000 ? Math.floor(liveElapsedMs / 1000) : 0;
     return secs >= 1 ? `Thinking… ${formatThoughtSeconds(secs)}` : "Thinking…";
   }
-  const first = items.find((i) => i.kind === "tool");
-  if (first?.kind === "tool") return toolRowText(first.intent, first.result, !toolRunning(first));
   const totalThinkMs = totalThinkingDurationMs(items);
   return totalThinkMs >= 1000 ? `Thought for ${formatThoughtSeconds(Math.round(totalThinkMs / 1000))}` : "Thought process";
-}
-
-/** Show me calls in the group that finished: each gets a button that stays visible folded. */
-function showMeButtons(items: ActivityItem[]): Array<{ id: string; request: ShowMeRequest }> {
-  const out: Array<{ id: string; request: ShowMeRequest }> = [];
-  for (const item of items) {
-    if (item.kind !== "tool" || toolRunning(item)) continue;
-    const tool = item.result?.tool ?? item.intent.tool;
-    const rawArgs = item.result?.tool?.arguments ?? item.intent.tool?.arguments ?? {};
-    const call = unwrapCodingAgentTool(tool?.name ?? "", rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs as Record<string, unknown> : {});
-    const request = showMeRequestFromTool(call.name, call.arguments);
-    if (request) out.push({ id: item.id, request });
-  }
-  return out;
 }
 
 /** Nested hubs as a breadcrumb, leaf name last. Strips a "Group — " prefix already baked into name. */
@@ -124,9 +113,9 @@ function speakerParts(author?: MessageAuthorDto): { path: string[]; name: string
 }
 
 /**
- * Antigravity-grade activity accordion: consecutive per-step collapsible thoughts
- * (`Thought for 6s ⌄`) and rich tool rows (`Read file Header.tsx #L1-450`) share
- * one clean collapsible group, with live phase/focus header and live thinking preview.
+ * One step of the agent's work, read like talk: the thought's first sentence as a chat
+ * line, then one small folded row for the tools it ran. Opened, the whole thought and
+ * every tool card.
  *
  * Open state is sticky (user click only). New tools / live↔idle must not
  * auto-expand or auto-collapse — that caused constant open/close flicker.
@@ -159,76 +148,79 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
   const [open, setOpen] = useChatCollapseState(openKey, false);
   const targetInside = !!target && items.some((i) => i.kind === "tool" && toolActivityId(i.intent.tool) === target.toolId);
   useEffect(() => { if (targetInside) setOpen(true); }, [target, targetInside, setOpen]);
+  const lead = items[0]?.kind === "thinking" ? items[0] : null;
+  // A thought of only markup ("**") says nothing.
+  const said = lead && /[\p{L}\p{N}]/u.test(lead.text) ? firstSentence(lead.text) : "";
   const toolCount = items.reduce((n, i) => n + (i.kind === "tool" ? 1 : 0), 0);
+  // A lone thought that is only what was said has nothing more to open.
+  const foldable = live || toolCount > 0 || items.length > 1 || (lead ? lead.text.replace(/\s+/g, " ").trim() !== said : true);
   const label = activityGroupLabel(items, live, focusText, liveThinking, liveElapsedMs);
+  const stats = useMemo(() => groupStats(items), [items]);
   const speaker = speakerParts(author);
-  const shows = useMemo(() => showMeButtons(items), [items]);
 
   return (
     <div className={`agent-activity-group${live ? " agent-activity-group--live" : ""}`}>
-      <div className="agent-activity-group-header-row">
-        <button
-          type="button"
-          className="agent-activity-group-header"
-          onClick={() => setOpen((v) => !v)}
-          aria-expanded={open}
-        >
-          <span className={`agent-activity-group-caret${open ? " is-open" : ""}`}>
-            <Icons.ChevronDown />
-          </span>
+      {said ? (
+        <div className="agent-activity-group-said">
           {speaker.name ? (
-            <span
-              className="agent-activity-group-speaker"
-              style={{ ["--member-color" as string]: author?.color || "var(--accent)" }}
-            >
-              {speaker.path.map((crumb, i) => (
-                <span key={`${i}-${crumb}`} className="agent-activity-group-crumb">
-                  {crumb}
-                  <span className="agent-activity-group-crumb-sep" aria-hidden="true">
-                    ›
-                  </span>
-                </span>
-              ))}
+            <span className="agent-activity-group-speaker" style={{ ["--member-color" as string]: author?.color || "var(--accent)" }}>
               {speaker.name}
             </span>
           ) : null}
-          <span className="agent-activity-group-label" title={label}>{label}</span>
-          {toolCount > 0 ? <span className="agent-activity-group-meta">{toolCount}</span> : null}
-          {live ? <span className="agent-activity-group-pulse" aria-hidden="true" /> : null}
-        </button>
-      </div>
-      {!open && liveThinking ? (
+          <ThoughtText text={said} />
+          {lead && !lead.isStreaming ? (
+            <div className="message-bubble-voice-actions">
+              <SpeakMessageButton text={lead.text} voiceId={author?.tts_voice} speed={author?.tts_speed} />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      {foldable ? (
+        <div className="agent-activity-group-header-row">
+          <button
+            type="button"
+            className="agent-activity-group-header"
+            onClick={() => setOpen((v) => !v)}
+            aria-expanded={open}
+          >
+            <span className={`agent-activity-group-caret${open ? " is-open" : ""}`}>
+              <Icons.ChevronDown />
+            </span>
+            {speaker.name && !said ? (
+              <span
+                className="agent-activity-group-speaker"
+                style={{ ["--member-color" as string]: author?.color || "var(--accent)" }}
+              >
+                {speaker.path.map((crumb, i) => (
+                  <span key={`${i}-${crumb}`} className="agent-activity-group-crumb">
+                    {crumb}
+                    <span className="agent-activity-group-crumb-sep" aria-hidden="true">
+                      ›
+                    </span>
+                  </span>
+                ))}
+                {speaker.name}
+              </span>
+            ) : null}
+            <span className="agent-activity-group-label" title={label}>{label}</span>
+            {stats ? <span className="agent-activity-group-stats">{stats}</span> : null}
+            {live ? <span className="agent-activity-group-pulse" aria-hidden="true" /> : null}
+          </button>
+        </div>
+      ) : null}
+      {!open && liveThinking && liveThinking !== lead ? (
         <div className="agent-activity-group-live-thought" onClick={() => setOpen(true)}>
           <ThoughtText text={liveThinking.text} />
         </div>
       ) : null}
-      {shows.length ? (
-        <div className="agent-activity-group-showme" role="group" aria-label="Show me">
-          {shows.map(({ id, request }) => (
-            <button key={id} type="button" className="tool-card-showme-button" title="Take me there and highlight it" onClick={() => void replayShowMe(request)}>
-              <Icons.Sparkles />
-              <span>Show me: {showMeLabel(request)}</span>
-            </button>
-          ))}
-        </div>
-      ) : null}
       {!open ? <ToolViewStrip items={items} /> : null}
-      {open ? (
+      {open && foldable ? (
         <div className="agent-activity-group-body">
           {items.map((item) =>
             item.kind === "thinking" ? (
-              <ChatCollapseScopeProvider key={item.id} scope={`${collapseScope}:thought:${item.id}`}>
-                <div className="agent-activity-group-thought-row">
-                  <ThinkingBlock
-                    text={item.text}
-                    durationMs={item.durationMs}
-                    startedAt={item.startedAt}
-                    isStreaming={item.isStreaming}
-                    interrupted={item.incomplete}
-                    compact
-                  />
-                </div>
-              </ChatCollapseScopeProvider>
+              <div key={item.id} className="agent-activity-step-thought">
+                <ThoughtText text={item.text} />
+              </div>
             ) : (
               <ToolExecutionCard
                 key={item.id}
@@ -246,6 +238,7 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
               />
             ),
           )}
+          <ShowMeButtons items={items} className="agent-activity-group-showme--inside" />
         </div>
       ) : null}
     </div>

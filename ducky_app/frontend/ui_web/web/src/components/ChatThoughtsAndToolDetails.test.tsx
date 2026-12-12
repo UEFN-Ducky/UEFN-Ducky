@@ -277,21 +277,15 @@ describe("AgentActivityGroup Antigravity thoughts & focus", () => {
       </ChatCollapseScopeProvider>,
     );
 
-    // Header reads the first thought's first line; the tool count sits apart, on the right
-    const groupBtn = screen.getByRole("button", { name: /^Located Header\.tsx and tracing applyScanProgress\./ });
-    expect(container.querySelector(".agent-activity-group-meta")?.textContent).toBe("1");
-    fireEvent.click(groupBtn);
+    // The first thought's first sentence is said as a chat line, inline code kept
+    const said = container.querySelector(".agent-activity-group-said")!;
+    expect(Array.from(said.querySelectorAll("code.thought-inline-code"), (el) => el.textContent)).toEqual(["Header.tsx", "applyScanProgress"]);
+    expect(container.querySelector(".agent-activity-group-stats")?.textContent).toBe("1 tool · 16s");
+    fireEvent.click(container.querySelector(".agent-activity-group-header")!);
 
-    // Each thought is its own collapsible row
-    const th1 = screen.getByRole("button", { name: "Thought for 6s" });
-    const th2 = screen.getByRole("button", { name: "Thought for 10s" });
-    expect(th1.getAttribute("aria-expanded")).toBe("false");
-    expect(th2.getAttribute("aria-expanded")).toBe("false");
-
-    // Expand the first thought — formatted inline code pills appear
-    fireEvent.click(th1);
-    const pills = Array.from(container.querySelectorAll("code.thought-inline-code")).map((el) => el.textContent);
-    expect(pills).toEqual(["Header.tsx", "applyScanProgress"]);
+    // Open: every thought whole, in order with the tools
+    const thoughts = Array.from(container.querySelectorAll(".agent-activity-step-thought"), (el) => el.textContent);
+    expect(thoughts).toEqual(["Located Header.tsx and tracing applyScanProgress.", "Found missing context menu handlers."]);
 
     // Tool row shows rich filename + line range
     expect(container.querySelector(".tool-execution-card-toggle-detail")?.textContent).toBe("Header.tsx #L1-450");

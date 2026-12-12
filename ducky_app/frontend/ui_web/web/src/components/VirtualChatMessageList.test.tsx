@@ -194,9 +194,9 @@ describe("VirtualChatMessageList streaming isolation", () => {
     const perFrameMs = (performance.now() - t0) / frames;
     const afterStream = snapshotCounts();
 
-    // The previous last answer hands its speak button to the live bubble when the
-    // stream starts: exactly one re-render, then it is untouched for all 60 frames.
-    expect(afterStream.get("bubble:a299")).toBe(2);
+    // Every answer keeps its own speak button, so the previous last answer is never
+    // drawn again while the stream runs: only its first render.
+    expect(afterStream.get("bubble:a299")).toBe(1);
     expect(changedCounts(afterMount, afterStream, ["bubble:stream", "bubble:a299"])).toEqual([]);
     expect(afterStream.get("bubble:stream")).toBe(frames);
     console.log(`[chat-list] 300 turns / ${history.length} rows: ${perFrameMs.toFixed(2)} ms per streamed frame (jsdom)`);

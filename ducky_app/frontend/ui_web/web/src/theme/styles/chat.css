@@ -2018,12 +2018,25 @@
   color: var(--accent, #4ea1ff);
 }
 
+/* The speaker and its pause/stop sit on the reply's first line, at the right edge. */
+.message-bubble-assistant-content {
+  position: relative;
+}
+
 .message-bubble-voice-actions {
-  margin-top: 6px;
+  position: absolute;
+  top: 0;
+  right: 0;
   opacity: 0.55;
   display: flex;
   align-items: center;
   gap: 4px;
+  border-radius: 6px;
+  background: var(--bg, #0a0a0a);
+}
+
+.message-bubble-assistant-content:has(> .message-bubble-voice-actions) > .message-bubble-rich {
+  padding-right: 30px;
 }
 
 .message-bubble-assistant-row:hover .message-bubble-voice-actions,
@@ -2843,11 +2856,23 @@
   transform: rotate(0deg);
 }
 
-/* The whole title, wrapped: the row's full width, the count alone at its right. */
+/* One line: the title ends in … and its counts stay at the right. */
 .agent-activity-group-label {
   flex: 1;
   min-width: 0;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-activity-group-stats {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 8px;
+  white-space: nowrap;
 }
 
 .agent-activity-group-speaker {
@@ -2953,6 +2978,50 @@
 
 .agent-activity-group-thought--streaming {
   opacity: 1;
+}
+
+/* What the agent says before a step's tools: its thought's first sentence, as chat text. */
+.agent-activity-group-said {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 8px 0 2px;
+  padding: 0 8px;
+  color: var(--fg-dim);
+  font-family: var(--chat-text-font);
+  font-size: var(--chat-text-size, 14px);
+  line-height: 1.55;
+}
+
+.agent-activity-group-said .agent-activity-group-speaker {
+  flex-shrink: 0;
+}
+
+.agent-activity-group-said > :not(.agent-activity-group-speaker):not(.message-bubble-voice-actions) {
+  flex: 1;
+  min-width: 0;
+}
+
+.agent-activity-group-said > .message-bubble-voice-actions {
+  position: static;
+  flex-shrink: 0;
+}
+
+.agent-activity-group-said:hover > .message-bubble-voice-actions {
+  opacity: 1;
+}
+
+.agent-activity-group-said + .agent-activity-group-header-row .agent-activity-group-header {
+  font-size: 11.5px;
+}
+
+/* The whole thought inside an opened step, above its tool cards. */
+.agent-activity-step-thought {
+  padding: 6px 10px;
+  color: var(--fg-dim);
+  font-family: var(--chat-text-font);
+  font-size: calc(var(--chat-text-size, 14px) * 0.92);
+  line-height: 1.5;
 }
 
 /* ── Thinking / reasoning panel (Antigravity-style) ── */
@@ -5481,12 +5550,21 @@
   outline: none;
 }
 
-/* Show me buttons under a folded thought group: one click, no unfolding. */
+/* Show me buttons: inside an opened step, and again under the turn's answer. */
 .agent-activity-group-showme {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   margin: 6px 0 2px;
+}
+
+.agent-activity-group-showme--inside {
+  margin: 0;
+  padding: 8px 10px;
+}
+
+.virtual-chat-turn-showme {
+  margin: 10px 8px 16px;
 }
 
 .tool-card-showme {
