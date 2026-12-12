@@ -6,7 +6,7 @@ const host = vi.hoisted(() => ({
 }));
 vi.mock("../hooks/usePanelApi", () => ({ getApi: () => host.api, isRemote: () => false }));
 
-import { handleBridgeRequest, ownsBrowserPane, paneCoveredByHtml } from "./bridge";
+import { handleBridgeRequest, ownsBrowserPane, paneCoveredByHtml, paneHoles } from "./bridge";
 import { BRIDGE_CHANNEL } from "./constants";
 
 afterEach(() => {
@@ -56,6 +56,20 @@ it("Ducky's own dialogs, dim layers and tooltips over the page count as covering
   expect(paneCoveredByHtml(iframe, 0, 0, 400, 300)).toBe(true);
   tip.getBoundingClientRect = () => ({ left: 10, top: -60, right: 200, bottom: -5, width: 190, height: 55 }) as DOMRect;
   expect(paneCoveredByHtml(iframe, 0, 0, 400, 300)).toBe(false);
+});
+
+it("a title-bar dropdown is cut out of the page whole, not just the row a sample point hit", () => {
+  const iframe = document.createElement("iframe");
+  document.body.appendChild(iframe);
+  const menu = document.createElement("div");
+  menu.className = "menu-pop";
+  menu.getBoundingClientRect = () => ({ left: 100, top: -40, right: 340, bottom: 200, width: 240, height: 240 }) as DOMRect;
+  const head = document.createElement("div");
+  head.getBoundingClientRect = () => ({ left: 100, top: -40, right: 340, bottom: 20, width: 240, height: 60 }) as DOMRect;
+  menu.appendChild(head);
+  document.body.appendChild(menu);
+  (document as { elementFromPoint?: unknown }).elementFromPoint = (_x: number, y: number) => (y < 20 ? head : iframe);
+  expect(paneHoles(iframe, 0, 0, 400, 300)).toContainEqual([100, 0, 240, 200]);
 });
 
 it("a popup faded out through its parent never counts as covering the page", () => {

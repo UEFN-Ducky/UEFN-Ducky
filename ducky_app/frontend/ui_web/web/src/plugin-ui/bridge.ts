@@ -294,7 +294,10 @@ if (typeof window !== "undefined") {
  * snapshot of the page stands in for it. */
 const FLOATING_SELECTOR =
   '[role="dialog"],[role="alertdialog"],[role="tooltip"],[role="menu"],[role="listbox"],' +
-  '[aria-modal="true"],[data-radix-popper-content-wrapper],.modal-backdrop';
+  '[aria-modal="true"],[data-radix-popper-content-wrapper],.modal-backdrop,' +
+  // Title-bar dropdowns (Apps, Terminals…) carry no role: only the strip a sample point hit was
+  // cut out, so their list stayed under the Browser page (Dec 11 2026).
+  '.menu-pop';
 const COVER_CHECK_MS = 120;
 /** How long the live page may stay up while its snapshot is on the way. */
 const SNAPSHOT_WAIT_MS = 300;
