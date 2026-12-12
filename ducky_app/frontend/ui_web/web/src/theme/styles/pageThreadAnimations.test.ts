@@ -1,7 +1,10 @@
 // @vitest-environment node
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { Icons } from "../../icons/Icons";
 
 /**
  * An infinite animation of `content` (or of layout like width/height/top/left) runs on the
@@ -36,6 +39,64 @@ function scan(css: string): { frames: Map<string, string>; infinite: Set<string>
   }
   return { frames, infinite };
 }
+
+/** Each innermost rule: its selector and its declarations (comments removed). */
+function rules(css: string): Array<{ selector: string; body: string }> {
+  return [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, selector, body]) => ({
+    selector: selector.trim().replace(/\s+/g, " "),
+    body,
+  }));
+}
+
+/** Icons that turn as themselves for a short while: a refresh arrow, the set-up scene. */
+const SMOOTH_TURNS = [".verse-problems-refresh-btn.is-spinning svg", ".ds-tool.is-spinning svg", ".setup-scene-spin"];
+
+describe("busy rings tick", () => {
+  const style = (name: string) => readFileSync(join(SRC, "theme", "styles", name), "utf-8");
+
+  it("a ring is the dash mask, turned an eighth every 100 ms", () => {
+    const global = style("global.css");
+    for (const mask of ["--tick-ring", "--tick-ring-bold"]) {
+      expect(global, mask).toMatch(new RegExp(`${mask}:\\s*url\\("data:image/svg\\+xml,`));
+    }
+    const rings = [
+      ["components-inline.css", ".sidebar-agent-spinner", "--tick-ring"],
+      ["global.css", ".verse-problems-spinner", "--tick-ring-bold"],
+      ["terminal.css", ".terminal-header-item-spinner", "--tick-ring-bold"],
+    ];
+    for (const [file, selector, mask] of rings) {
+      const body = rules(style(file)).find((rule) => rule.selector === selector)?.body;
+      expect(body, selector).toMatch(new RegExp(`[^-]mask:\\s*var\\(${mask}\\)`));
+      expect(body, selector).toMatch(/animation:\s*[\w-]+ 0\.8s steps\(8\) infinite/);
+    }
+  });
+
+  it("the busy glyph is the same eight dashes", () => {
+    expect(renderToStaticMarkup(createElement(Icons.Spinner)).match(/<path /g)?.length).toBe(8);
+  });
+
+  it("every endless full turn hops, except icons that turn as themselves", () => {
+    // A ring that glides is redrawn on every screen refresh, and its hop lands off the beat.
+    const sheets = cssFiles(SRC).map((file) => ({ file, css: readFileSync(file, "utf-8") }));
+    const frames = new Map<string, string>();
+    for (const { css } of sheets) for (const [name, body] of scan(css).frames) frames.set(name, body);
+    const gliding: string[] = [];
+    const smooth = new Set<string>();
+    for (const { file, css } of sheets) {
+      for (const { selector, body } of rules(css)) {
+        const decl = body.match(/animation\s*:([^;}]*infinite[^;}]*)/)?.[1];
+        if (!decl || /steps\(/.test(decl)) continue;
+        const turns = decl.split(/[\s,]+/).some((word) => /rotate\(360deg\)/.test(frames.get(word) ?? ""));
+        const allowed = selector.split(",").every((one) => SMOOTH_TURNS.includes(one.trim()));
+        if (turns && !allowed) gliding.push(`${selector} (${file.slice(SRC.length + 1)})`);
+        if (turns && allowed) for (const one of selector.split(",")) smooth.add(one.trim());
+      }
+    }
+    expect(gliding).toEqual([]);
+    // The scan really finds full turns: each listed icon was seen gliding.
+    expect([...smooth].sort()).toEqual([...SMOOTH_TURNS].sort());
+  });
+});
 
 describe("infinite CSS animations", () => {
   it("never animate content or layout (the page thread)", () => {

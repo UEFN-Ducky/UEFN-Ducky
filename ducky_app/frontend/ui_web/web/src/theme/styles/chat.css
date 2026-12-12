@@ -1575,7 +1575,7 @@
 }
 
 .voice-btn--busy svg {
-  animation: spin-slow 0.8s linear infinite;
+  animation: spin-slow 0.8s steps(8) infinite;
 }
 
 .voice-btn--live {
@@ -5068,7 +5068,7 @@
 /* Spin the dedicated spinner glyph — never the tool category icon. */
 .tool-execution-card-toggle-icon-badge--spin {
   display: flex;
-  animation: spin-slow 0.8s linear infinite;
+  animation: spin-slow 0.8s steps(8) infinite;
 }
 
 .tool-execution-card-toggle-body {

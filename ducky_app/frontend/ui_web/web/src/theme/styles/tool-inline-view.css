@@ -258,7 +258,7 @@
 
 .tool-view-strip-spin {
   display: inline-flex;
-  animation: spin-slow 0.8s linear infinite;
+  animation: spin-slow 0.8s steps(8) infinite;
 }
 
 :root.app-idle .tool-view-strip-spin {

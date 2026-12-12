@@ -129,6 +129,18 @@ body.native-caption-input-ready .app-header .drag-region {
   100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--green) 0%, transparent); }
 }
 @keyframes spin-slow { 100% { transform: rotate(360deg); } }
+/* Busy rings tick. A ring is eight dashes, brightest at the lead and fading round, drawn
+   once as a mask and filled with the ring's own colour. It turns an eighth at a time
+   (`steps(8)` over 0.8 s), so it lands on itself and only the bright dash seems to hop,
+   10 times a second: plainly running, and a hop that is the design never reads as lag.
+   A stepped animation redraws the window only on its steps (a gliding ring redrew it on
+   every screen refresh), and utils/animationBeat lines every indicator's steps up.
+   Small rings carry thicker dashes, as they carried thicker strokes. The busy glyph
+   (icons/Icons.tsx `Spinner`) is the same ring as an icon. */
+:root {
+  --tick-ring: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.3' stroke-linecap='round'%3E%3Cpath id='d' d='M10.24 1.34A10.8 10.8 0 0 1 13.76 1.34'/%3E%3Cuse href='%23d' transform='rotate(45 12 12)' opacity='.25'/%3E%3Cuse href='%23d' transform='rotate(90 12 12)' opacity='.29'/%3E%3Cuse href='%23d' transform='rotate(135 12 12)' opacity='.35'/%3E%3Cuse href='%23d' transform='rotate(180 12 12)' opacity='.43'/%3E%3Cuse href='%23d' transform='rotate(225 12 12)' opacity='.53'/%3E%3Cuse href='%23d' transform='rotate(270 12 12)' opacity='.66'/%3E%3Cuse href='%23d' transform='rotate(315 12 12)' opacity='.82'/%3E%3C/svg%3E");
+  --tick-ring-bold: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3.4' stroke-linecap='round'%3E%3Cpath id='d' d='M10.94 1.81A10.25 10.25 0 0 1 13.06 1.81'/%3E%3Cuse href='%23d' transform='rotate(45 12 12)' opacity='.25'/%3E%3Cuse href='%23d' transform='rotate(90 12 12)' opacity='.29'/%3E%3Cuse href='%23d' transform='rotate(135 12 12)' opacity='.35'/%3E%3Cuse href='%23d' transform='rotate(180 12 12)' opacity='.43'/%3E%3Cuse href='%23d' transform='rotate(225 12 12)' opacity='.53'/%3E%3Cuse href='%23d' transform='rotate(270 12 12)' opacity='.66'/%3E%3Cuse href='%23d' transform='rotate(315 12 12)' opacity='.82'/%3E%3C/svg%3E");
+}
 /* A hidden page (minimized, covered, WebView2 IsVisible off) runs no animation at all;
    they carry on from the same frame when it is shown (utils/appIdle `app-hidden`). */
 :root.app-hidden *,
@@ -641,7 +653,7 @@ body.native-caption-input-ready .app-header .drag-region {
 }
 
 .connection-status-menu-action.is-busy svg {
-  animation: spin-slow 0.8s linear infinite;
+  animation: spin-slow 0.8s steps(8) infinite;
 }
 
 .connection-status-menu-detail {
@@ -2499,10 +2511,10 @@ body.layout-sidebar-only .project-selector-btn--sidebar-only {
 .verse-problems-spinner {
   width: 12px;
   height: 12px;
-  border: 2px solid currentColor;
-  border-top-color: transparent;
-  border-radius: 50%;
-  animation: verse-problems-spin 0.7s linear infinite;
+  background: currentColor;
+  -webkit-mask: var(--tick-ring-bold) center / contain no-repeat;
+  mask: var(--tick-ring-bold) center / contain no-repeat;
+  animation: verse-problems-spin 0.8s steps(8) infinite;
 }
 @keyframes verse-problems-spin {
   to { transform: rotate(360deg); }

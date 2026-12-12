@@ -402,10 +402,14 @@ export const Icons = {
       <path d="M3 21v-5h5" />
     </svg>
   ),
-  /** Loading indicator — spin this, not the tool's category icon. */
+  /** Loading indicator — spin this, not the tool's category icon. Eight dashes, brightest at
+   *  the lead and fading round: turned an eighth at a time (`steps(8)`), the ring lands on
+   *  itself and only the bright dash hops (theme `--tick-ring` is the same ring as a mask). */
   Spinner: () => (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-      <path d="M12 3a9 9 0 109 9" strokeLinecap="round" />
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round">
+      {[1, 0.25, 0.29, 0.35, 0.43, 0.53, 0.66, 0.82].map((opacity, i) => (
+        <path key={i} d="M10.55 1.55A10.55 10.55 0 0 1 13.45 1.55" transform={`rotate(${i * 45} 12 12)`} opacity={opacity} />
+      ))}
     </svg>
   ),
   Minimize: () => (

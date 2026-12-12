@@ -923,7 +923,7 @@
 .gateway-accounts-table tr.is-leaving { opacity: 0; transform: translateX(12px); }
 .gateway-accounts-empty-icon { color: var(--muted); display: inline-flex; }
 .gateway-accounts-waiting { display: inline-flex; align-items: center; gap: 6px; }
-.gateway-accounts-waiting > svg { animation: gateway-accounts-spin 0.9s linear infinite; }
+.gateway-accounts-waiting > svg { animation: gateway-accounts-spin 0.8s steps(8) infinite; }
 @media (prefers-reduced-motion: reduce) {
   .gateway-accounts-table tr { transition: none; }
   .gateway-accounts-empty, .gateway-accounts-waiting > svg { animation: none; }

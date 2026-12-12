@@ -1564,14 +1564,15 @@ html.window-maximized .window-resize-grip {
   color: var(--fg-dim);
 }
 
+/* An agent is working: a ticking ring (global.css `--tick-ring`), eight amber dashes. */
 .sidebar-agent-spinner {
   display: flex;
   width: var(--sidebar-tree-leading, 22px);
   height: var(--sidebar-tree-leading, 22px);
-  border-radius: 50%;
-  border: 2px solid var(--border);
-  border-top-color: var(--amber);
-  animation: spin-slow 0.8s linear infinite;
+  background: var(--amber);
+  -webkit-mask: var(--tick-ring) center / contain no-repeat;
+  mask: var(--tick-ring) center / contain no-repeat;
+  animation: spin-slow 0.8s steps(8) infinite;
 }
 
 /* A workflow the chat started is running (its agent may be idle): a still glyph in a dashed amber ring. */
@@ -1591,7 +1592,8 @@ html.window-maximized .window-resize-grip {
   inset: 0;
   border-radius: 50%;
   border: 2px dashed var(--amber);
-  animation: spin-slow 2.4s linear infinite;
+  /* 48 steps in 2.4 s: one every 50 ms, on the beat the other indicators keep. */
+  animation: spin-slow 2.4s steps(48) infinite;
 }
 
 .sidebar-workflow-spinner svg {
@@ -1692,7 +1694,8 @@ html.window-maximized .window-resize-grip {
 .sidebar-section-header-busy {
   width: 12px;
   height: 12px;
-  border-width: 1.5px;
+  -webkit-mask-image: var(--tick-ring-bold);
+  mask-image: var(--tick-ring-bold);
   flex-shrink: 0;
 }
 
@@ -1702,7 +1705,8 @@ html.window-maximized .window-resize-grip {
   bottom: 2px;
   width: 10px;
   height: 10px;
-  border-width: 1.5px;
+  -webkit-mask-image: var(--tick-ring-bold);
+  mask-image: var(--tick-ring-bold);
   flex-shrink: 0;
   pointer-events: none;
 }

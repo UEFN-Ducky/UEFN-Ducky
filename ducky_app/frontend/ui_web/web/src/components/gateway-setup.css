@@ -595,7 +595,7 @@
 .setup-wizard-btn.is-busy svg,
 .setup-wizard-muted svg,
 .setup-wizard-overview li.is-busy svg {
-  animation: setup-wizard-spin 0.9s linear infinite;
+  animation: setup-wizard-spin 0.8s steps(8) infinite;
 }
 
 /* Ducky AI row: what a Ducky account unlocks */

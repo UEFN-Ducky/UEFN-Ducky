@@ -1388,7 +1388,7 @@
 
 .vtm-spin {
   display: inline-flex;
-  animation: vtmSpin 0.8s linear infinite;
+  animation: vtmSpin 0.8s steps(8) infinite;
 }
 
 @keyframes vtmSpin {

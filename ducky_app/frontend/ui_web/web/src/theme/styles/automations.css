@@ -43,7 +43,7 @@
   min-height: 0;
   position: relative;
 }
-.aw-spin { display: inline-grid; animation: spin-slow 0.8s linear infinite; }
+.aw-spin { display: inline-grid; animation: spin-slow 0.8s steps(8) infinite; }
 .aw-node--starter, .aw-edge--from-starter, .aw-insp-tab--starter, .aw-swatches--starter { --aw-role-color: var(--wf-node-starter); }
 .aw-node--function, .aw-edge--from-function, .aw-insp-tab--function, .aw-swatches--function { --aw-role-color: var(--wf-node-function); }
 .aw-node--logic, .aw-edge--from-logic, .aw-insp-tab--logic, .aw-swatches--logic { --aw-role-color: var(--wf-node-logic); }
@@ -585,10 +585,10 @@
 
 /* Run log while something runs: a spinner on the step running now (and on the log button). */
 .aw-live-line { display: flex; align-items: center; gap: 6px; }
-.aw-live-spin { display: inline-grid; flex: none; animation: spin-slow 0.8s linear infinite; }
+.aw-live-spin { display: inline-grid; flex: none; animation: spin-slow 0.8s steps(8) infinite; }
 .aw-live-spin svg { width: 12px; height: 12px; }
 .aw-log-badge.is-live { display: inline-grid; place-items: center; padding: 0; }
-.aw-log-badge.is-live svg { width: 9px; height: 9px; animation: spin-slow 0.8s linear infinite; }
+.aw-log-badge.is-live svg { width: 9px; height: 9px; animation: spin-slow 0.8s steps(8) infinite; }
 
 /* Details panel folds: Settings (remembered) and Last run (folded; open it to see what each output made). */
 .aw-fold > summary { display: flex; align-items: center; gap: 6px; cursor: pointer; list-style: none; }
