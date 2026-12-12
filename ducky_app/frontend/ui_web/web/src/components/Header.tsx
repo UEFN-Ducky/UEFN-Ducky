@@ -27,6 +27,7 @@ import { requestOpenWorkflowsTab } from "../navigation/openWorkflowsTab";
 import { usePluginContributions } from "../hooks/usePluginContributions";
 import { useHeaderVisibility } from "../hooks/useHeaderVisibility";
 import { useStoreUpdateBadge } from "../hooks/useStoreUpdateBadge";
+import { useAppUpdateBadge } from "../hooks/useAppUpdateBadge";
 import {
   headerButtonCatalog,
   pluginHeaderButtonId,
@@ -375,6 +376,7 @@ export function Header({
   const pluginContrib = usePluginContributions();
   const { isVisible: headerBtnVisible, setVisible: setHeaderBtnVisible } = useHeaderVisibility();
   const { hasUpdates: hasStoreUpdates } = useStoreUpdateBadge();
+  const hasAppUpdate = useAppUpdateBadge();
   const narrowHeader = useNarrowLayout();
   // Plugin buttons show as soon as a plugin is installed, project or not: they were hidden
   // until a project opened, so a fresh install showed none (Ducky Account included).
@@ -663,6 +665,7 @@ export function Header({
                 status={connectionStatus}
                 projectName={project.path?.trim() ? project.name : undefined}
                 hasStoreUpdates={hasStoreUpdates}
+                hasAppUpdate={hasAppUpdate}
                 onOpenSettings={() => {
                   // Settings is part of Ducky: show Ducky instead of the PC window.
                   if (streaming) onWatchWindowId?.("");

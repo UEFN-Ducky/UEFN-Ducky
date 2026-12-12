@@ -15,6 +15,7 @@ import {
   type AppUpdateState,
 } from "../../update/appUpdate";
 import { useUiTarget } from "../../ui-targets/registry";
+import { noteAppUpdateStatus, noteAutoUpdateStatus } from "../../hooks/useAppUpdateBadge";
 import { openWhatsNew } from "../../components/WhatsNewHost";
 import { GeneralSectionHeader } from "./GeneralSectionHeader";
 import { formatPatchDate } from "./store/storeData";
@@ -126,6 +127,7 @@ export function AppSection() {
       if (api && typeof api.get_auto_update_status === "function") {
         try {
           const next = await api.get_auto_update_status();
+          noteAutoUpdateStatus(next);
           if (!stopped) setAuto(next);
         } catch {
           // next poll
@@ -158,10 +160,47 @@ export function AppSection() {
     if (!api || typeof api.get_app_update_status !== "function") return null;
     const next = await api.get_app_update_status();
     setStatus(next);
+    noteAppUpdateStatus(next);
     return next;
   };
 
-  /** Local version + cached notes. Live update check is the button only. */
+  /** Ask the feed (and the background download) now: never installs anything by itself. */
+  const runCheck = async () => {
+    setPhase("checking");
+    setErrorText(null);
+    try {
+      const api = getApi();
+      if (autoOn && api && typeof api.check_auto_update_now === "function") {
+        void api.check_auto_update_now().then((next) => {
+          setAuto(next);
+          noteAutoUpdateStatus(next);
+        }).catch(() => {});
+      }
+      const next = await refreshStatus();
+      if (!next) {
+        setCheckResult("error");
+        setErrorText("Update check unavailable.");
+        return;
+      }
+      const result = classifyCheck(next);
+      setCheckResult(result);
+      if (Array.isArray(next.versions)) setNotes(next.versions);
+      if (result === "error") {
+        setErrorText(next.error || "Could not reach the update feed.");
+      }
+    } catch {
+      setCheckResult("error");
+      setErrorText("Could not reach the update feed.");
+    } finally {
+      setPhase("idle");
+    }
+  };
+
+  // Opening General checks by itself, so the button already says "Update to vX" or
+  // "You're on the latest" (Dec 12 2026: an update sat unseen behind "Check for updates").
+  useEffect(() => onApiReady(() => void runCheck()), []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** Local version + cached notes. */
   useEffect(() => {
     return onApiReady(() => {
       const api = getApi();
@@ -221,31 +260,7 @@ export function AppSection() {
       return;
     }
 
-    setPhase("checking");
-    setErrorText(null);
-    try {
-      const api = getApi();
-      if (autoOn && api && typeof api.check_auto_update_now === "function") {
-        void api.check_auto_update_now().then(setAuto).catch(() => {});
-      }
-      const next = await refreshStatus();
-      if (!next) {
-        setCheckResult("error");
-        setErrorText("Update check unavailable.");
-        return;
-      }
-      const result = classifyCheck(next);
-      setCheckResult(result);
-      if (Array.isArray(next.versions)) setNotes(next.versions);
-      if (result === "error") {
-        setErrorText(next.error || "Could not reach the update feed.");
-      }
-    } catch {
-      setCheckResult("error");
-      setErrorText("Could not reach the update feed.");
-    } finally {
-      setPhase("idle");
-    }
+    await runCheck();
   };
 
   // Opens UEFN Ducky's own uninstaller: it asks why, keep or delete your data, and has

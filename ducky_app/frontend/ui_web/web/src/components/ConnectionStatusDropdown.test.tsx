@@ -124,6 +124,18 @@ describe("ConnectionStatusDropdown", () => {
     expect(onMenuAction).toHaveBeenCalledTimes(1);
   });
 
+  it("puts the yellow update dot on the duck icon and on Settings when a new UEFN Ducky is out", () => {
+    // Dec 12 2026: an app update showed nowhere until Settings → General → Check for updates.
+    const view = render(<ConnectionStatusDropdown status={status} onOpenSettings={() => {}} />);
+    expect(document.querySelector(".connection-status-btn .store-update-dot")).toBeNull();
+    view.rerender(<ConnectionStatusDropdown status={status} hasAppUpdate onOpenSettings={() => {}} />);
+    const iconDot = document.querySelector(".connection-status-btn .store-update-dot");
+    expect(iconDot?.getAttribute("aria-label")).toBe("UEFN Ducky update available");
+    fireEvent.click(screen.getByRole("button", { name: /offline/i }));
+    const settingsDot = document.querySelector(".connection-status-menu-settings .store-update-dot");
+    expect(settingsDot?.getAttribute("aria-label")).toBe("UEFN Ducky update available");
+  });
+
   it("shows UEFN MCP and Unreal MCP by the editor holding Epic's port", () => {
     const url = "http://127.0.0.1:8000/mcp";
     const rows = (extra: Partial<ListenerStatus>) =>

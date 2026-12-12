@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { onApiReady } from "./onApiReady";
 import { getApi } from "./usePanelApi";
 import type { AppUpdateStatus } from "../types/panel";
+import { noteAppUpdateStatus } from "./useAppUpdateBadge";
 
 const POLL_MS = 600_000; // 10 minutes
 
@@ -18,6 +19,7 @@ export function useVersionCheck() {
       .get_app_update_status()
       .then((next) => {
         setStatus(next);
+        noteAppUpdateStatus(next);
       })
       .catch(() => {})
       .finally(() => {

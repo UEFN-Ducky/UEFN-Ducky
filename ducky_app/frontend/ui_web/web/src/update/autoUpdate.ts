@@ -4,6 +4,7 @@ import {
   upsertBackgroundJob,
   type BackgroundJob,
 } from "../hooks/backgroundActivity";
+import { noteAutoUpdateStatus } from "../hooks/useAppUpdateBadge";
 import { getApi } from "../hooks/usePanelApi";
 import { WINDOW_ID } from "../tabs/tabRegistryClient";
 import type { AutoUpdateStatus, UpdateUiReport } from "../types/panel";
@@ -101,6 +102,7 @@ export function startUpdateActivity(): () => void {
     if (api && typeof api.get_auto_update_status === "function") {
       try {
         const status = await api.get_auto_update_status();
+        noteAutoUpdateStatus(status);
         busy = status.phase === "downloading" || status.phase === "switching";
         const job = updateJobFor(status);
         const key = job ? `${status.phase}:${status.version}` : "";

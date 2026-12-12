@@ -49,6 +49,7 @@ import {
   useStoreInstallJobs,
 } from "../hooks/storeInstallJobs";
 import { useStoreUpdateBadge } from "../hooks/useStoreUpdateBadge";
+import { useAppUpdateBadge } from "../hooks/useAppUpdateBadge";
 import { PluginSettingsEmbed } from "../plugin-ui/PluginSettingsEmbed";
 import { PANEL_ACTION_PREFIX } from "../plugin-ui/constants";
 import { resolvePluginHeaderIcon } from "../hooks/pluginHeaderActions";
@@ -321,6 +322,7 @@ export const SettingsView = memo(function SettingsView({ version }: SettingsView
   } = useSettingsSidebarWidth();
   const pluginContrib = usePluginContributions();
   const { hasUpdates: hasStoreUpdates } = useStoreUpdateBadge();
+  const hasAppUpdate = useAppUpdateBadge();
   const { jobs: storeJobs } = useStoreInstallJobs();
   const storeJobCount = useMemo(() => countWorkingStoreJobs(storeJobs), [storeJobs]);
   const storeJobBadge = formatStoreJobBadge(storeJobCount);
@@ -725,7 +727,8 @@ export const SettingsView = memo(function SettingsView({ version }: SettingsView
               {visibleCoreTabs.map((tab) => {
                 const TabIcon = CORE_TAB_ICONS[tab];
                 const label = coreTabLabel(tab);
-                const showUpdateDot = tab === "Store" && hasStoreUpdates;
+                // General holds App Info, where UEFN Ducky updates itself.
+                const showUpdateDot = (tab === "Store" && hasStoreUpdates) || (tab === "General" && hasAppUpdate);
                 const showJobBadge = tab === "Store" && Boolean(storeJobBadge);
                 return (
                   <button
@@ -758,7 +761,7 @@ export const SettingsView = memo(function SettingsView({ version }: SettingsView
                         {showUpdateDot ? (
                           <span
                             className="store-update-dot store-update-dot--inline"
-                            aria-label="Updates available"
+                            aria-label={tab === "General" ? "UEFN Ducky update available" : "Updates available"}
                           />
                         ) : null}
                       </span>

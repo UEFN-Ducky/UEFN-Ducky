@@ -133,6 +133,8 @@ export interface ConnectionStatusDropdownProps {
   status: ListenerStatus;
   projectName?: string;
   hasStoreUpdates?: boolean;
+  /** A new UEFN Ducky is out: the same yellow dot, on the icon and on Settings. */
+  hasAppUpdate?: boolean;
   onOpenSettings: () => void;
   readonly?: boolean;
   /** Remote/mobile: recent projects list (replaces the header project dropdown). */
@@ -155,6 +157,7 @@ export function ConnectionStatusDropdown({
   status,
   projectName,
   hasStoreUpdates = false,
+  hasAppUpdate = false,
   onOpenSettings,
   readonly = false,
   extra,
@@ -162,6 +165,8 @@ export function ConnectionStatusDropdown({
   tools,
   onMenuAction,
 }: ConnectionStatusDropdownProps) {
+  const hasUpdateDot = hasStoreUpdates || hasAppUpdate;
+  const updateDotLabel = hasAppUpdate ? "UEFN Ducky update available" : "Store updates available";
   const onMenuActionRef = useRef(onMenuAction);
   onMenuActionRef.current = onMenuAction;
   const [open, setOpen] = useState(false);
@@ -271,7 +276,9 @@ export function ConnectionStatusDropdown({
         >
           <Icons.Settings />
           <span>Settings</span>
-          {hasStoreUpdates ? <span className="store-update-dot store-update-dot--inline" /> : null}
+          {hasUpdateDot ? (
+            <span className="store-update-dot store-update-dot--inline" role="img" aria-label={updateDotLabel} />
+          ) : null}
         </button>
         {isFramedWebView() ? (
           <button
@@ -391,7 +398,7 @@ export function ConnectionStatusDropdown({
       <button
         ref={triggerRef as RefObject<HTMLButtonElement>}
         type="button"
-        className={`no-drag connection-status-btn${open ? " is-active" : ""}${hasStoreUpdates ? " has-store-update" : ""}`}
+        className={`no-drag connection-status-btn${open ? " is-active" : ""}${hasUpdateDot ? " has-store-update" : ""}`}
         title={title}
         aria-label={title}
         aria-expanded={open}
@@ -399,7 +406,7 @@ export function ConnectionStatusDropdown({
         onClick={() => setOpen((v) => !v)}
       >
         <ConnectionStatusIcon isOnline={isOnline} isWedged={isWedged} />
-        {hasStoreUpdates ? <span className="store-update-dot" aria-label="Store updates available" /> : null}
+        {hasUpdateDot ? <span className="store-update-dot" aria-label={updateDotLabel} /> : null}
         {badge ? (
           <span className="icon-btn-badge icon-btn-badge--online" aria-label={`${online} online`}>
             {badge}
