@@ -2605,9 +2605,11 @@
   overflow-y: auto;
   /* Keep text at chat-column-width; padding (not a narrower scroller) leaves the scrollbar at the pane edge.
      The right pad gives back the scrollbar's width (measured by the list), so the text sits the
-     same distance from both edges, like the chat box below it. */
-  padding-left: var(--chat-column-pad-left);
-  padding-right: max(0px, calc(var(--chat-column-pad-left) - var(--chat-scrollbar-width, 0px)));
+     same distance from both edges, like the chat box below it. The extra inset keeps text
+     clear of the conversation-peek dots on the left and the speaker buttons on the right. */
+  --chat-list-extra-inset: 14px;
+  padding-left: calc(var(--chat-column-pad-left) + var(--chat-list-extra-inset));
+  padding-right: max(0px, calc(var(--chat-column-pad-left) + var(--chat-list-extra-inset) - var(--chat-scrollbar-width, 0px)));
 }
 
 /* The app's 6px hover scrollbar (::-webkit-scrollbar in global.css) instead of the ~10px
@@ -3499,7 +3501,7 @@
   flex-shrink: 0;
 }
 
-/* Codex-style conversation peek: left-edge ticks; card only while hovering them. */
+/* Conversation peek: left-edge dots; card only while hovering them. */
 .chat-scroll-peek {
   position: absolute;
   inset: 0;
@@ -3512,25 +3514,25 @@
 }
 .chat-scroll-peek-track {
   position: absolute;
-  left: 6px;
-  width: 22px;
+  left: 4px;
+  width: 16px;
   overflow: visible;
   pointer-events: auto;
   cursor: pointer;
 }
 .chat-scroll-peek-tick {
   position: absolute;
-  left: 0;
-  width: 10px;
-  height: 2px;
-  margin-top: -1px;
+  left: 2px;
+  width: 4px;
+  height: 4px;
+  margin-top: -2px;
+  border-radius: 50%;
   background: rgba(255, 255, 255, 0.28);
   pointer-events: none;
-  transform-origin: left center;
-  transition: width 140ms ease, background-color 80ms linear;
+  transition: transform 140ms ease, background-color 80ms linear;
 }
 .chat-scroll-peek.is-open .chat-scroll-peek-tick.is-active {
-  width: 40px;
+  transform: scale(1.75);
   background: #fff;
 }
 .chat-scroll-peek-float {
@@ -3586,14 +3588,14 @@
 }
 .chat-scroll-peek-pip {
   position: absolute;
-  left: 40px;
+  left: 18px;
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: #fff;
 }
 .chat-scroll-peek-float .chat-scroll-peek-card {
-  margin-left: 50px;
+  margin-left: 28px;
 }
 
 .virtual-chat-message-list-jump-btn {
