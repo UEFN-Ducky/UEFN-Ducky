@@ -2180,12 +2180,14 @@ export const SidebarFileTree = forwardRef<SidebarFileTreeHandle, SidebarFileTree
                 {
                   id: "move",
                   label: "Move",
+                  icon: <Icons.Folder />,
                   title: "Cut the selection; paste it into a folder to move it there",
                   onClick: () => void cutSelection(),
                 },
                 {
                   id: "delete",
                   label: "Delete",
+                  icon: <Icons.Trash />,
                   danger: true,
                   onClick: () => {
                     const first = [...selectionRef.current.selected][0];

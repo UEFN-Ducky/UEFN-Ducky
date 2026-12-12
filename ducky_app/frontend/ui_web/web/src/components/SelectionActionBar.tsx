@@ -1,8 +1,17 @@
+import type { ReactNode } from "react";
 import { Icons } from "../icons/Icons";
 
-export type SelectionAction = { id: string; label: string; title?: string; danger?: boolean; onClick: () => void };
+export type SelectionAction = {
+  id: string;
+  label: string;
+  title?: string;
+  danger?: boolean;
+  /** Shown instead of the label; the label stays the button's name and tooltip. */
+  icon?: ReactNode;
+  onClick: () => void;
+};
 
-/** "N selected · actions · ✕" at the bottom of a tree, for touch where there is no right-click. */
+/** "N selected · actions · ✕" on one row at the bottom of a tree, for touch where there is no right-click. */
 export function SelectionActionBar({
   count,
   actions,
@@ -19,11 +28,12 @@ export function SelectionActionBar({
         <button
           key={action.id}
           type="button"
-          className={`selection-action-bar-btn${action.danger ? " is-danger" : ""}`}
+          className={`selection-action-bar-btn${action.icon ? " is-icon" : ""}${action.danger ? " is-danger" : ""}`}
           title={action.title ?? action.label}
+          aria-label={action.icon ? action.label : undefined}
           onClick={action.onClick}
         >
-          {action.label}
+          {action.icon ?? action.label}
         </button>
       ))}
       <button

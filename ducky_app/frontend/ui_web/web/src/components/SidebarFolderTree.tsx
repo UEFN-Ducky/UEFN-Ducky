@@ -1569,10 +1569,11 @@ export function SidebarFolderTree({
   const selectedRows = [...selection.selected];
   const firstChatRow = selectedRows.find((rowId) => parseDragId(rowId)?.kind === "chat");
   const barActions: SelectionAction[] = [
-    ...(firstChatRow ? [{ id: "group", label: "Create group", onClick: () => void groupFromSelection(firstChatRow) }] : []),
+    ...(firstChatRow ? [{ id: "group", label: "Create group", icon: <Icons.Users />, onClick: () => void groupFromSelection(firstChatRow) }] : []),
     {
       id: "mute",
       label: "Mute",
+      icon: <Icons.SpeakerOff />,
       onClick: () => {
         for (const rowId of selectedRows) {
           const parsed = parseDragId(rowId);
@@ -1584,6 +1585,7 @@ export function SidebarFolderTree({
     {
       id: "delete",
       label: "Delete",
+      icon: <Icons.Trash />,
       danger: true,
       onClick: () => {
         const parsed = parseDragId(selectedRows[0] ?? "");
