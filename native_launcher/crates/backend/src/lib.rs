@@ -598,6 +598,11 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
         let (api, sends) = (Arc::clone(&api), usage.is_some());
         tokio::spawn(async move {
             let before = tokio::task::spawn_blocking(|| api::reports::boot::begin(api::site::app_version())).await.unwrap_or_default();
+            // How far the run got and its memory from here on: 1.2.546's first crash report
+            // read `Stages: launch 0.0s` with no heartbeat, so a start-up death and one hours
+            // in looked the same. The window's first call adds `page_started` (panel.rs).
+            let _ = tokio::task::spawn_blocking(|| api::reports::boot::stage("hello")).await;
+            tokio::spawn(api::reports::boot::run_heartbeat(|| crate::agent::turn::state::RUNS.running().len()));
             if sends {
                 api::usage_events::app_opened(&api, &before.end, &before.how, None).await;
             }

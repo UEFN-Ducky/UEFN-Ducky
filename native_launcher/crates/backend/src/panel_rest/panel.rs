@@ -46,9 +46,16 @@ pub async fn ui_rpc_claim(_api: Arc<Api>, args: Fields) -> Result<Value, String>
     Ok(ui_rpc::claim(&arg(&args, "request_id")).await.into())
 }
 
+/// The first window that says it is in use has its page running: the run's `page_started`
+/// boot stage, once per run.
+static PAGE_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// This window is the one the person is using, or it is closing.
 pub async fn ui_rpc_active(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let active = args.get("active").is_none_or(truthy);
+    if active && !PAGE_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let _ = tokio::task::spawn_blocking(|| crate::api::reports::boot::stage("page_started")).await;
+    }
     ui_rpc::mark_active(&arg(&args, "client_id"), active).await;
     Ok(true.into())
 }
