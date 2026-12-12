@@ -38,9 +38,14 @@ RELEASE = textwrap.dedent('''
     CALLS, UPLOADS = [], []
     RESULT = {"ok": True}  # what uds_release answers
     CATALOG = {"items": []}  # what uds_public_catalog lists
+    DROPS = 0  # uploads whose connection resets before one goes through
     def _load_dotenv():
         pass
     def upload_with_ticket(base, key, path):
+        global DROPS
+        if DROPS:
+            DROPS -= 1
+            raise SystemExit("Upload PUT failed: connection reset")
         UPLOADS.append(path.name)
         return f"up-{len(UPLOADS)}"
     def mcp_call(base, key, name, arguments):
@@ -189,6 +194,21 @@ def test_without_release_yml_only_windows_x64_builds_here(plugin, monkeypatch, k
     import os
 
     assert os.environ["DUCKY_REPO"] == str(rp.DUCKY_REPO)  # the plugin's build_zip finds this kit
+
+
+def test_a_dropped_upload_is_retried_then_gives_up(plugin, monkeypatch, capsys):
+    fake_gh(monkeypatch)
+    zips = rp.build(plugin)
+    store = rp._script(plugin, "release")
+    store.CATALOG = {"items": [{"slug": "fake", "latest_version": "1.2.3"}]}
+    monkeypatch.setattr(rp, "_script", lambda p, name: store if name == "release" else None)
+    store.DROPS = 2  # two resets, the third try goes through
+    rp.publish(plugin, zips, category="plugins", changelog="x")
+    assert len(store.UPLOADS) == 6 and "LIVE: fake 1.2.3" in capsys.readouterr().out
+    store.DROPS, store.CALLS[:] = 3, []  # three resets in a row: no release
+    with pytest.raises(SystemExit, match="connection reset"):
+        rp.publish(plugin, zips, category="plugins", changelog="x")
+    assert not [n for n, _ in store.CALLS if n == "uds_release"]
 
 
 def test_two_builds_for_one_platform_are_refused(plugin, monkeypatch):

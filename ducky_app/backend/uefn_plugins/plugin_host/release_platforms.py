@@ -145,6 +145,19 @@ def build(plugin: Path) -> list[Path]:
         "-compiled.ducky-plugin.zip", "-windows-x64-compiled.ducky-plugin.zip"))))]
 
 
+def _upload(rel, base: str, key: str, path: Path, tries: int = 3) -> str:
+    """The Store's storage sometimes resets a PUT mid-upload (WinError 10054): each try takes a
+    fresh ticket, so a dropped connection costs a retry, not the release."""
+    for n in range(1, tries + 1):
+        try:
+            return rel.upload_with_ticket(base, key, path)
+        except SystemExit as exc:
+            if n == tries:
+                raise
+            print(f"  try {n} of {tries} failed ({exc}); retrying")
+            time.sleep(5 * n)
+
+
 def publish(plugin: Path, zips: list[Path], *, category: str, changelog: str) -> dict:
     rel = _script(plugin, "release")
     rel._load_dotenv()
@@ -159,7 +172,7 @@ def publish(plugin: Path, zips: list[Path], *, category: str, changelog: str) ->
         data = path.read_bytes()
         art = artifact_for_build(pid, _zip_manifest(path), hashlib.sha256(data).hexdigest(), len(data))
         print(f"uploading {path.name} ({art['os']}-{art['arch']}, {len(data)} bytes)")
-        artifacts.append({**art, "uploadId": rel.upload_with_ticket(base, key, path)})
+        artifacts.append({**art, "uploadId": _upload(rel, base, key, path)})
     if len({(a["os"], a["arch"]) for a in artifacts}) != len(artifacts):
         raise SystemExit(f"two builds for one platform: {[(a['os'], a['arch']) for a in artifacts]}")
     win = next((a for a in artifacts if a["os"] == "windows" and a["arch"] == "x86_64"), None)
