@@ -24,6 +24,7 @@ import {
 import { RemoteDuckyBar } from "./components/RemoteDuckyBar";
 import { installAnimationBeat } from "./utils/animationBeat";
 import { installAppIdle } from "./utils/appIdle";
+import { installChunkReload } from "./utils/chunkReload";
 import { installFieldNames } from "./utils/fieldNames";
 import { installLightDraw } from "./utils/lightDraw";
 import { installNoLoopEvents } from "./utils/noLoopEvents";
@@ -57,6 +58,8 @@ installFieldNames();
 if (!isDirectMode()) installLightDraw();
 // Native launcher: start-up values that came from its cache and changed refresh in place.
 installStartupRefresh();
+// A lazy chunk another build named is missing (an update under an open window): reload once.
+installChunkReload();
 
 function render() {
   ReactDOM.createRoot(document.getElementById("root")!).render(
