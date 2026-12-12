@@ -147,19 +147,24 @@ def _strip_contributions_for(pid: str) -> None:
     Workflow node handlers stay: they come from register(), like tools, and are dropped
     only when register() runs again or the runtime goes (invalidate_plugin_runtime). A
     refresh of the rows skips register() for a plugin that is registered or registering,
-    so clearing them here left its nodes with no handler while its tools kept working."""
-    for key, val in _CONTRIBUTIONS.items():
+    so clearing them here left its nodes with no handler while its tools kept working.
+
+    Removes in place, never swaps in a new list: plugins load on their own threads and
+    append their rows without the host lock, so a fresh list lost every row another
+    plugin appended to the old one meanwhile (header buttons and tabs of other plugins
+    vanished after an install / enable until Ducky restarted)."""
+    for key, val in list(_CONTRIBUTIONS.items()):
         if key == "agent_tools":
             if isinstance(val, dict):
                 val.pop(pid, None)
             continue
         if not isinstance(val, list):
             continue
-        _CONTRIBUTIONS[key] = [
-            row
-            for row in val
-            if not (isinstance(row, dict) and str(row.get("plugin_id") or "") == pid)
-        ]
+        for row in [r for r in val if isinstance(r, dict) and str(r.get("plugin_id") or "") == pid]:
+            try:
+                val.remove(row)
+            except ValueError:  # another strip of this plugin took it first
+                pass
 
 
 _DEFAULT_ICON_FILES = (

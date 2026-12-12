@@ -36,6 +36,35 @@ def test_strip_removes_only_that_plugins_rows() -> None:
             contributions._strip_contributions_for("strip-b")
 
 
+def test_strip_never_loses_rows_another_plugin_appends_meanwhile() -> None:
+    """Plugins load on their own threads: one reloading (strip + re-add) must never drop another's header button."""
+    import sys
+    import threading
+
+    rows, n, old = state._CONTRIBUTIONS["header_buttons"], 3000, sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # switch threads as often as possible, so a lost append shows
+    try:
+        def reload_a() -> None:
+            for _ in range(n):
+                contributions._strip_contributions_for("race-a")
+                state._CONTRIBUTIONS["header_buttons"].append({"id": "main", "plugin_id": "race-a"})
+
+        def load_b() -> None:
+            for i in range(n):
+                state._CONTRIBUTIONS["header_buttons"].append({"id": f"b{i}", "plugin_id": "race-b"})
+
+        threads = [threading.Thread(target=reload_a), threading.Thread(target=load_b)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        assert state._CONTRIBUTIONS["header_buttons"] is rows  # the same list every loader appends to
+        assert sum(r["plugin_id"] == "race-b" for r in rows) == n
+        assert sum(r["plugin_id"] == "race-a" for r in rows) == 1
+    finally:
+        sys.setswitchinterval(old)
+        contributions._strip_contributions_for("race-a")
+        contributions._strip_contributions_for("race-b")
+
+
 def test_icons_inline_a_shipped_asset_and_keep_urls(tmp_path) -> None:
     (tmp_path / "assets").mkdir()
     (tmp_path / "assets" / "icon.svg").write_text("<svg/>", encoding="utf-8")
