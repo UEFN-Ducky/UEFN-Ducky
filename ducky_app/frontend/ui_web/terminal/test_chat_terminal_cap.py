@@ -325,7 +325,8 @@ def test_a_running_leads_long_idle_shell_closes(mgr, tmp_path):
     lead = _open(mgr, tmp_path, "lead")["session_id"]
     stuck = _open(mgr, tmp_path, "member")["session_id"]
     mgr.running[mgr.get_session(stuck)._pty.pid] = [9999]  # a hung pager
-    start = mgr.get_session(lead).last_activity
+    # The later of the two: on a busy PC the second shell opened over 1 s after the first.
+    start = max(mgr.get_session(sid).last_activity for sid in (lead, stuck))
     assert mgr.close_idle_agent_terminals(now=start + 120, running={"lead"}) == []
     stale = start + manager_module._AGENT_STALE_CLOSE_S + 1
     assert sorted(mgr.close_idle_agent_terminals(now=stale, running={"lead"})) == sorted([lead, stuck])

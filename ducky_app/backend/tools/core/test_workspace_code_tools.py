@@ -741,24 +741,29 @@ def test_search_and_find_on_this_repo_are_fast(monkeypatch) -> None:
         rel = (rel or ".").replace("\\", "/").strip("/")
         return str(REPO if rel in ("", ".") else REPO / rel)
 
+    def timed(call):
+        began = time.monotonic()
+        return call(), time.monotonic() - began
+
+    def git(*argv: str):
+        return lambda: subprocess.run(["git", *argv], cwd=REPO, capture_output=True, check=True)
+
     monkeypatch.setattr(wc, "resolve_workspace_path", resolve)
-    began = time.monotonic()
-    out = json.loads(wc.workspace_search("settings_changed", output_mode="files", format="json"))
-    took = time.monotonic() - began
+    # Each tool is timed right after the bare git command it wraps, so both feel the same CPU
+    # load (and the bare one takes any cold disk cache). One bare `git ls-files` was the
+    # yardstick for both before, but git grep is multi-threaded and slows far more on a busy PC:
+    # a full pytest run beside an Android build took the search to 4.0 s and ls-files to 0.5 s.
+    # Idle and busy, the search took 1.0-1.9x its git grep and the find 1.4-3.1x its ls-files.
+    # A real slowdown (the walk fallback stops at the 20 s limit, per-file work, a hang) still fails.
+    _, git_grep = timed(git("grep", "-I", "--untracked", "-i", "-c", "--null", "-F", "-e", "settings_changed", "--", "."))
+    out, took = timed(lambda: json.loads(wc.workspace_search("settings_changed", output_mode="files", format="json")))
     assert out["complete"] is True
     assert any(f["path"].endswith("web/src/types/panel.ts") for f in out["files"]), out
-    began = time.monotonic()
-    found = json.loads(wc.workspace_find("*.verse", max_results=2000))
-    took_find = time.monotonic() - began
+    _, ls_files = timed(git("ls-files", "-co", "--exclude-standard", "-z", "--", "."))
+    found, took_find = timed(lambda: json.loads(wc.workspace_find("*.verse", max_results=2000)))
     assert found["complete"] is True and found["count"] > 0
-    # Baseline: a bare `git ls-files` measured now, so it feels the same CPU load as the
-    # tools did (8 pytest workers pushed a 1 s search to 3.09 s). Alone: search+find ~1.6 s,
-    # ls-files ~0.4 s. Ceiling: 3 s, or 6x the baseline when the PC is busy; a real
-    # slowdown (a Python walk instead of git, a hang) still blows past both.
-    began = time.monotonic()
-    subprocess.run(["git", "ls-files"], cwd=REPO, capture_output=True, check=True)
-    ceiling = max(3.0, 6 * (time.monotonic() - began))
-    assert took < ceiling and took_find < ceiling, (took, took_find, ceiling)
+    assert took < max(3.0, 4 * git_grep), (took, git_grep)
+    assert took_find < max(3.0, 4 * ls_files), (took_find, ls_files)
 
 
 # ---------------------------------------------------------------- plain text

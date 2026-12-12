@@ -121,24 +121,37 @@ def _wake_displays():
             ("dwFlags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t),
         ]
 
-    class _Input(ctypes.Structure):
-        _fields_ = [("type", wt.DWORD), ("mi", _MouseInput)]  # MOUSEINPUT is the union's largest member
+    class _KeyInput(ctypes.Structure):
+        _fields_ = [("vk", wt.WORD), ("scan", wt.WORD), ("dwFlags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
 
-    # A zero-distance relative move: resets the idle timer (wakes a monitor that ignores the
-    # execution state) without moving the pointer.
-    inp = _Input(0, _MouseInput(0, 0, 0, 0x0001, 0, 0))
-    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_Input))
+    class _Either(ctypes.Union):
+        _fields_ = [("mi", _MouseInput), ("ki", _KeyInput)]  # MOUSEINPUT sizes the union
+
+    class _Input(ctypes.Structure):
+        _fields_ = [("type", wt.DWORD), ("u", _Either)]
+
+    # A zero-distance relative move (the pointer stays put), then an F15 tap: keyboard input
+    # lights a monitor Windows turned off for idleness, and no app acts on F15. The move and
+    # the execution state alone left the screen dark through a whole test run (Dec 11 2026).
+    inputs = (_Input * 3)(
+        _Input(0, _Either(mi=_MouseInput(0, 0, 0, 0x0001, 0, 0))),
+        _Input(1, _Either(ki=_KeyInput(0x7E, 0, 0, 0, 0))),  # VK_F15 down
+        _Input(1, _Either(ki=_KeyInput(0x7E, 0, 0x0002, 0, 0))),  # VK_F15 up
+    )
+    user32.SendInput(len(inputs), inputs, ctypes.sizeof(_Input))
     return lambda: kernel32.SetThreadExecutionState(0x80000000)
 
 
-def _first_frame(grab, wake, timeout_s: float = 6.0):
-    """The first picture of a rect; a sleeping display is woken and given time, never skipped."""
+def _first_frame(grab, wake, timeout_s: float = 15.0):
+    """The first picture of a rect; a sleeping display is woken and given time, never skipped.
+    It is woken again each second it stays dark: one wake can go unanswered."""
     first = grab()
     if first is not None:
         return first
     restore = wake()
     try:
         deadline = time.perf_counter() + timeout_s
+        woken = time.perf_counter()
         while time.perf_counter() < deadline:
             try:
                 first = grab()
@@ -146,6 +159,9 @@ def _first_frame(grab, wake, timeout_s: float = 6.0):
                 first = None  # access lost while the output powers up: the grabber reopened it
             if first is not None:
                 return first
+            if time.perf_counter() - woken >= 1.0:
+                wake()
+                woken = time.perf_counter()
             time.sleep(0.1)
         return None
     finally:
@@ -180,6 +196,14 @@ def test_first_frame_leaves_an_awake_display_alone():
     assert _first_frame(lambda: b"px", lambda: pytest.fail("woke an awake display")) == b"px"
 
 
+def test_first_frame_wakes_again_while_the_display_stays_dark():
+    woken = []
+    lit = time.perf_counter() + 1.3
+    grab = lambda: b"px" if time.perf_counter() > lit else None  # noqa: E731
+    assert _first_frame(grab, lambda: (woken.append(1), lambda: None)[1]) == b"px"
+    assert len(woken) >= 2
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="DXGI")
 def test_dxgi_grabs_every_monitor_fast_enough_for_60fps_and_always_gives_a_first_frame():
     from frontend.native_capture_dxgi import DxgiGrabber
@@ -194,7 +218,8 @@ def test_dxgi_grabs_every_monitor_fast_enough_for_60fps_and_always_gives_a_first
             w, h = min(1920, right - left) & ~1, min(1080, bottom - top) & ~1
             # A new rect on a still screen still gets its first picture, displays asleep or not.
             first = _first_frame(lambda: g.grab(left, top, w, h), _wake_displays)
-            assert first is not None and len(first) == w * h * 4
+            assert first is not None, f"no first frame from output {o.rect} within 15 s of waking the displays"
+            assert len(first) == w * h * 4
             dst = ctypes.create_string_buffer(w * h * 4)
             g.grab_into(left, top, w, h, ctypes.addressof(dst))  # straight into a caller buffer
             t0 = time.perf_counter()

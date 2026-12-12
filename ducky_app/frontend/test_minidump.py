@@ -178,18 +178,22 @@ def test_heartbeats_write_boot_json_and_never_more_than_every_30_s(monkeypatch, 
     boot_report._dir().mkdir(parents=True)
     monkeypatch.setattr(boot_report, "_state", {"state": "ok", "started": time.time()})
     monkeypatch.setattr(boot_report, "_heartbeat", {"thread": None})
+    # Listeners an earlier test registered (session_services, webview_app) would run on this beat.
+    monkeypatch.setattr(boot_report, "_beat_listeners", [])
     sleeps: list[float] = []
     real_sleep = time.sleep
 
     def fake_sleep(seconds: float) -> None:
-        if threading.current_thread().name != "boot-heartbeat":  # another test's thread, still polling
+        # This test's own thread only: time.sleep is patched for the whole process, and a full
+        # suite once recorded another thread's 1.0 s sleep here.
+        if threading.current_thread() is not boot_report._heartbeat["thread"]:
             return real_sleep(seconds)
         sleeps.append(seconds)
         boot_report._state["state"] = "closed"  # one beat, then a clean exit ends the loop
 
     monkeypatch.setattr(boot_report.time, "sleep", fake_sleep)
     boot_report.start_heartbeat(lambda: 3, every_s=1.0)
-    boot_report._heartbeat["thread"].join(5)
+    boot_report._heartbeat["thread"].join(30)
     beat = boot_report._read_json(boot_report._boot_path())["heartbeat"]
     assert beat["agents"] == 3 and beat["at"] > 0
     if os.name == "nt":

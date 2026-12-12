@@ -15,11 +15,11 @@ import os
 import re
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
+
+import urllib3
 
 _REPO = Path(__file__).resolve().parents[3]
 _EXE = "Ducky-Backend.exe" if sys.platform == "win32" else "Ducky-Backend"
@@ -326,19 +326,21 @@ class RustBackend:
                                      encoding="utf-8", errors="replace", cwd=_REPO / "ducky_app")
         assert self.proc.stdout is not None
         self.origin = json.loads(self.proc.stdout.readline())["origin"]
+        # Kept-alive connections. urllib opened one per call and closed it, and the backend's
+        # side of each sat in TIME_WAIT: thousands a parity run, until Windows refused a new
+        # loopback connect with WinError 10048 (Dec 2026, a run beside an Android build).
+        self._http = urllib3.connection_from_url(self.origin, timeout=30, retries=False)
 
     def request(self, path: str, body: Any = None) -> Answer:
         data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(self.origin + path, data=data, headers={"Content-Type": "application/json"})
+        resp = self._http.request("GET" if data is None else "POST", path, body=data,
+                                  headers={"Content-Type": "application/json"})
+        if 200 <= resp.status < 300:
+            return resp.status, json.loads(resp.data or b"null")
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.status, json.loads(resp.read() or b"null")
-        except urllib.error.HTTPError as err:
-            raw = err.read()
-            try:
-                return err.code, json.loads(raw)
-            except ValueError:
-                return err.code, raw.decode(errors="replace")
+            return resp.status, json.loads(resp.data)
+        except ValueError:
+            return resp.status, resp.data.decode(errors="replace")
 
     def call(self, method: str, *args: Any) -> Answer:
         return self.request(f"/__panel_api/{method}", {"args": list(args)})
@@ -350,6 +352,7 @@ class RustBackend:
         return reply["result"]
 
     def close(self) -> None:
+        self._http.close()  # no kept-alive connection outlives the backend
         if self.proc.stdin is not None:
             self.proc.stdin.close()  # the backend's signal to quit
         try:

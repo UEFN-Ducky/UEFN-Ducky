@@ -201,7 +201,9 @@ def test_the_real_repo_terminal_manager_reaches_the_panel_forwarding_test() -> N
 
 
 def _git_repo(tmp_path: Path) -> Path:
-    repo = _select_repo(tmp_path)
+    # Not tmp_path itself: it holds conftest's per-test .ducky-appdata, whose ducky.db-shm a
+    # thread of the test process can hold open, and `git add -A` then fails (Permission denied).
+    repo = _select_repo(tmp_path / "repo")
     # Files written in the same instant as the index are "racily clean" and git may list them as
     # changed (seen on macOS: 3 untouched empty files). Backdated, the base commit is cleanly clean.
     old = time.time() - 60

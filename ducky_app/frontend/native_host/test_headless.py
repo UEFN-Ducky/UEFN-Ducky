@@ -476,9 +476,10 @@ _QUIET_PIPE_CHILD = textwrap.dedent(
     from frontend.native_host import headless
 
     out = {}
-    done = threading.Event()
+    done, reading = threading.Event(), threading.Event()
 
     def work():
+        reading.wait(60)
         time.sleep(0.5)  # the main thread is inside its read on the pipe by now
         t = time.perf_counter()
         import numpy  # noqa: F401
@@ -495,6 +496,8 @@ _QUIET_PIPE_CHILD = textwrap.dedent(
     threading.Thread(target=work, daemon=True).start()
     stream = headless.private_stdin()
     out["moved"] = stream is not None
+    open(sys.argv[1] + ".reading", "w").close()  # the parent's quiet time starts here
+    reading.set()
     t0 = time.perf_counter()
     line = (stream or sys.stdin.buffer).readline()
     out["read_s"] = time.perf_counter() - t0
@@ -520,7 +523,13 @@ def test_a_silent_launcher_pipe_holds_no_library_load_and_no_thread_start(tmp_pa
         [str(windowed if windowed.is_file() else sys.executable), "-c", _QUIET_PIPE_CHILD, str(result)],
         cwd=str(DUCKY_APP), env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
     )
+    reading = Path(f"{result}.reading")
     try:
+        # The quiet time starts once the child is at its read. Counted from its start, a busy
+        # PC's slow start-up took 2.2 of the 3 s and the read was pending 0.8 s (Dec 2026).
+        deadline = time.monotonic() + 60
+        while not reading.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
         time.sleep(_QUIET_PIPE_S)  # the launcher says nothing: no page call, no window change
         child.stdin.write(b'{"t":"bye"}\n')
         child.stdin.flush()

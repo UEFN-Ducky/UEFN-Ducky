@@ -5,10 +5,10 @@ shown and not. Nothing here reads the person's own Documents or UEFN folders."""
 from __future__ import annotations
 
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
+import psutil
 import pytest
 
 from backend.store.repos import projects, settings
@@ -307,13 +307,24 @@ def test_a_large_folder_lists_the_same_and_fast(site, places, rust_store):
     assert len(site.same("list_project_files", "all")["entries"]) == 3000
     site.same("list_project_files", ".")
     site.same("list_project_file_paths", "file199", 50)
-    # ponytail: a loose bound over HTTP on a shared test machine, best of three: a stall
-    # from the other test workers slows one try, a slow listing slows every try. The
-    # 200 ms target is for the listing itself, which the cached index answers in a few ms.
-    def timed() -> float:
-        started = time.perf_counter()
+    # ponytail: the backend's own CPU, best of three tries, not the wall clock: on a busy PC
+    # (the other -n auto workers, a Gradle build beside them) every try stretched to 2.7 s
+    # while the work stayed the same. Each try drops the answers the backend keeps for a
+    # second, so it lists for real. Idle, a debug build spends about 1 s of CPU here, nearly
+    # all on the 3,000-entry folder (a disk-spelling resolve per entry); Quick Open's cached
+    # index takes 16 ms. A listing doing three times that work still fails.
+    backend = psutil.Process(rust_store.proc.pid)
+
+    def cpu() -> float:
+        times = backend.cpu_times()
+        return times.user + times.system
+
+    def tried() -> float:
+        site.changed()
+        began = cpu()
         rust_store.call("list_project_files", "all")
         rust_store.call("list_project_file_paths", "n02999", 50)
-        return time.perf_counter() - started
+        return cpu() - began
 
-    assert min(timed() for _ in range(3)) < 2.0
+    best = min(tried() for _ in range(3))
+    assert best < 3.0, f"{best:.2f} s of the backend's CPU"

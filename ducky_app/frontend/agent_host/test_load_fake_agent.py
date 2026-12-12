@@ -100,14 +100,17 @@ def test_fifty_fake_agents_finish_and_idle_hosts_exit(tmp_path, monkeypatch):
         assert len(hosts) == 13
         assert len(tally.sent) == 50, sorted(set(f"c{i}" for i in range(50)) - set(tally.sent))
         assert tally.tokens == tally.sent  # every delta arrived, batched or not
-        pids = [h.pid for h in hosts.values()]
+        # is_running, not pid_exists: Windows hands an ended host's pid to the next process.
+        procs = [psutil.Process(h.pid) for h in hosts.values()]
         for i in range(50):
             sup.release(f"c{i}")
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline and (sup.hosts() or any(psutil.pid_exists(p) for p in pids)):
+        # The reaper drops idle hosts first, then stops them one at a time (up to 2 s grace each):
+        # a busy PC still had one after 15 s.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and (sup.hosts() or any(p.is_running() for p in procs)):
             time.sleep(0.1)
         assert sup.hosts() == []
-        assert not any(psutil.pid_exists(p) for p in pids)
+        assert not any(p.is_running() for p in procs)
     finally:
         sup.stop_all()
 
