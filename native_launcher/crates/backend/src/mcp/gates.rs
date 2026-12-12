@@ -260,7 +260,7 @@ pub fn refused(result: &Value) -> bool {
 }
 
 /// `usage_stats.fail_of`: the "fail" word of a JSON answer.
-fn fail_of(text: &str) -> String {
+pub(crate) fn fail_of(text: &str) -> String {
     let s = text.trim_start();
     if !s.starts_with('{') || !s.contains("\"fail\"") {
         return String::new();

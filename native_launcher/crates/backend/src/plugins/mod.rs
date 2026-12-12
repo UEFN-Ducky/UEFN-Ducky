@@ -68,6 +68,9 @@ pub async fn start(api: &Arc<Api>, cmd: sidecar::HostCommand, now: bool) {
                 let (reason, detail, class) = (text("reason"), text("detail"), text("error_class"));
                 rt.spawn(async move { crate::api::usage_events::run_end(&api, &run_id, &reason, &detail, &class).await });
             }
+            if let Some((run_id, failed)) = host_tool_count(&event) {
+                crate::api::usage_events::turn_tool(&run_id, failed);
+            }
             panel_methods::host_event(&event);  // before the window hears it and re-reads
             api.push.publish([event]);
         }
@@ -77,6 +80,22 @@ pub async fn start(api: &Arc<Api>, cmd: sidecar::HostCommand, now: bool) {
         if let Some(pool) = POOL.get() {
             pool.start();
         }
+    }
+}
+
+/// A coding agent turn's tool count (`agent_host.turns.on_app_frame`): `(run_id, failed)`
+/// for a host `tool` event, or a failed `tool_done` (a command that exited non-zero ran
+/// fine). The host counts them in its own process, which has no `chat.turn`: 481 of 481
+/// turns said 0 tool calls on Dec 11 2026.
+fn host_tool_count(event: &Value) -> Option<(String, bool)> {
+    let run_id = event["run_id"].as_str().filter(|id| !id.is_empty())?.to_string();
+    match event["type"].as_str()? {
+        "tool" => Some((run_id, false)),
+        "tool_done" if event["success"] == json!(false) => {
+            let result = event["tool"]["result"].as_str().unwrap_or_default();
+            (crate::mcp::gates::fail_of(result) != "exit_nonzero").then_some((run_id, true))
+        }
+        _ => None,
     }
 }
 
@@ -526,6 +545,22 @@ mod tests {
         assert_eq!(crate::bundle_dir(&tmp), tmp.join(crate::HOST_DIR).join("_internal"));
         assert_eq!(crate::bundle_dir(&tmp.join("old")), tmp.join("old").join("_internal"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_host_turns_tool_events_count_against_its_run() {
+        let tool = json!({"type": "tool", "run_id": "r1", "conv_id": "c1", "tool": {"id": "t1", "name": "Read"}});
+        assert_eq!(host_tool_count(&tool), Some(("r1".into(), false)));
+        let failed = json!({"type": "tool_done", "run_id": "r1", "success": false, "tool": {"result": "boom"}});
+        assert_eq!(host_tool_count(&failed), Some(("r1".into(), true)));
+        // A command that exited non-zero ran fine: no failed call.
+        let exited = json!({"type": "tool_done", "run_id": "r1", "success": false, "tool": {"result": "{\"ok\": false, \"fail\": \"exit_nonzero\"}"}});
+        assert_eq!(host_tool_count(&exited), None);
+        let done = json!({"type": "tool_done", "run_id": "r1", "success": true, "tool": {"result": "ok"}});
+        assert_eq!(host_tool_count(&done), None);
+        assert_eq!(host_tool_count(&json!({"type": "agent_stopped", "run_id": "r1"})), None);
+        assert_eq!(host_tool_count(&json!({"type": "tool", "run_id": ""})), None);
+        assert_eq!(host_tool_count(&json!({"type": "tool"})), None);
     }
 
     #[test]
