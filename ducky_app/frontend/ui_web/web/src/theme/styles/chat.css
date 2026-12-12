@@ -3515,28 +3515,26 @@
 .chat-scroll-peek-track {
   position: absolute;
   left: 4px;
-  width: 16px;
+  width: 20px;
   overflow: visible;
   pointer-events: auto;
   cursor: pointer;
 }
-/* Whole-pixel even sizes, no transform: a scaled dot rasterizes as an oval. */
+/* Sizes and offsets in multiples of 4px, no transform: they land on whole device pixels at
+   125% scaling too (a scaled or fractional dot rasterizes as an oval). One dot per turn;
+   the hovered one only turns white. */
 .chat-scroll-peek-tick {
   position: absolute;
-  left: 3px;
-  width: 6px;
-  height: 6px;
-  margin-top: -3px;
+  left: 4px;
+  width: 8px;
+  height: 8px;
+  margin-top: -4px;
   border-radius: 50%;
   background: rgba(255, 255, 255, 0.28);
   pointer-events: none;
   transition: background-color 80ms linear;
 }
 .chat-scroll-peek.is-open .chat-scroll-peek-tick.is-active {
-  left: 2px;
-  width: 8px;
-  height: 8px;
-  margin-top: -4px;
   background: #fff;
 }
 .chat-scroll-peek-float {
@@ -3589,14 +3587,6 @@
   font-size: 12px;
   line-height: 1.4;
   color: var(--muted);
-}
-.chat-scroll-peek-pip {
-  position: absolute;
-  left: 18px;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #fff;
 }
 .chat-scroll-peek-float .chat-scroll-peek-card {
   margin-left: 28px;

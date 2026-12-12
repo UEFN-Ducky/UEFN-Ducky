@@ -9,7 +9,10 @@ import {
 } from "../utils/chatScrollPeek";
 
 const MIN_TURNS = 3;
-const TICK_GAP = 9;
+/** Dot pitch: 8px dots with a 4px clear gap. Multiples of 4px stay on whole device pixels
+ *  at 100% / 125% / 150% / 200% scaling, so each dot rasterizes as a circle, not an oval. */
+const TICK_GAP = 12;
+const snap4 = (v: number) => Math.round(v / 4) * 4;
 /** Time to cross from the dots to the card before it closes. */
 const CLOSE_DELAY_MS = 250;
 
@@ -202,7 +205,7 @@ export function ConversationScrollPeek({
       <div
         className="chat-scroll-peek-track"
         data-chat-scroll-peek-track
-        style={{ top: layout.start, height: Math.max(layout.stackH, 1) }}
+        style={{ top: snap4(layout.start), height: Math.max(layout.stackH, 1) }}
         onPointerEnter={(e) => onScrub(e.clientY)}
         onPointerMove={(e) => onScrub(e.clientY)}
         onPointerLeave={scheduleClose}
@@ -228,7 +231,6 @@ export function ConversationScrollPeek({
           style={{ ["--peek-y" as string]: `${anchorY}px` }}
           data-chat-scroll-peek-card
         >
-          <span className="chat-scroll-peek-pip" />
           <div
             className="chat-scroll-peek-card"
             onPointerEnter={cancelClose}
