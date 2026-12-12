@@ -26,6 +26,7 @@ import { installAnimationBeat } from "./utils/animationBeat";
 import { installAppIdle } from "./utils/appIdle";
 import { installFieldNames } from "./utils/fieldNames";
 import { installLightDraw } from "./utils/lightDraw";
+import { installNoLoopEvents } from "./utils/noLoopEvents";
 import { installStartupRefresh } from "./hooks/startupRefresh";
 
 const remoteDucky = isRemoteDuckyWindow();
@@ -42,6 +43,9 @@ if (isDirectMode()) {
   void fetch("/__panel_boot", { method: "POST", body: '{"started":true}' }).catch(() => undefined);
 }
 
+// Before React mounts: its root would listen for every loop of every endless animation, and
+// the browser would wake the page thread to send each one.
+installNoLoopEvents();
 // Endless glows hold still while the window sits in the background.
 installAppIdle();
 // Stepped indicators step together, so many agents redraw the window no more often than one.
