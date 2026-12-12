@@ -268,6 +268,30 @@ fn scan_budget(elapsed: std::time::Duration) -> std::time::Duration {
 
 const STILL_BUILDING: &str = "UEFN is still building Verse (over 2 min). Do not build again now: wait about 30 s, then call \
                               workspace_list_verse_errors, or workspace_compile_verse once more.";
+/// The whole `workspace_compile_verse` call answers within this: its connect, the unsaved
+/// packages' save, `after_build`, `sync` and `stale_now` had no bound of their own, and
+/// Dec 11 2026 saw 7 builds run past 5 min. UEFN's own build goes on after it.
+const COMPILE_WHOLE: std::time::Duration = std::time::Duration::from_secs(165);
+
+fn at(step: &std::sync::Mutex<&'static str>, now: &'static str) {
+    *step.lock().unwrap_or_else(|e| e.into_inner()) = now;
+}
+
+/// `work` within `limit`; past it, which step it was on and what to do next.
+async fn within_limit<F: std::future::Future<Output = Out>>(limit: std::time::Duration, step: &std::sync::Mutex<&'static str>, work: F) -> Out {
+    match tokio::time::timeout(limit, work).await {
+        Ok(out) => out,
+        Err(_) => {
+            let now = *step.lock().unwrap_or_else(|e| e.into_inner());
+            let next = if matches!(now, "connect" | "build") {
+                STILL_BUILDING.to_string()
+            } else {
+                format!("The build answered, but its {now} step ran out of time. Do not build again now: read the result with workspace_list_verse_errors.")
+            };
+            Ok(json!({"status": "still_building", "step": now, "next": next}))
+        }
+    }
+}
 
 /// Island root to (seconds of its last real UEFN build, its error count).
 static LAST_COMPILE: std::sync::Mutex<Option<HashMap<String, (f64, i64)>>> = std::sync::Mutex::new(None);
@@ -481,7 +505,12 @@ async fn workflow_link(api: &Arc<Api>) -> Result<(), String> {
     }
 }
 
-async fn compile_verse(_args: &Value, who: &Value) -> Out {
+async fn compile_verse(args: &Value, who: &Value) -> Out {
+    let step = std::sync::Mutex::new("connect");
+    within_limit(COMPILE_WHOLE, &step, compile_verse_steps(args, who, &step)).await
+}
+
+async fn compile_verse_steps(_args: &Value, who: &Value, step: &std::sync::Mutex<&'static str>) -> Out {
     if let Some(away) = crate::panel_rest::editor_tools::uefn_on_pc() {
         return Ok(away);
     }
@@ -493,6 +522,7 @@ async fn compile_verse(_args: &Value, who: &Value) -> Out {
         ));
     }
     let started = std::time::Instant::now();
+    at(step, "build");
     let build = workflow::request(&api, "compileProject", json!({}), workflow::LIMIT);
     let result = match crate::bridge::save_first::around("compileProject", build).await {
         Ok(result) => result,
@@ -504,11 +534,14 @@ async fn compile_verse(_args: &Value, who: &Value) -> Out {
     if !place.root.is_empty() && result.is_object() {
         record_compile(&place.root, errors);
     }
+    at(step, "after_build");
     workflow::after_build().await;
     let mut scan_said = json!({});
     if !place.root.is_empty() && !place.folder {
+        at(step, "scan");
         let left = scan_budget(started.elapsed());
         let complete = if stale_now(&api, &place).await?.is_empty() { true } else { scan_within_limit(&api, &place, false, left).await };
+        at(step, "sync");
         let shown = sync(&api, &place.root, &place.slug).await?;
         let with = |name: &str| shown.iter().filter(|f| truthy(&f[name])).count();
         let flagged: Vec<&Value> = shown.iter().filter(|f| truthy(&f["errors"]) || truthy(&f["warnings"])).collect();
@@ -527,6 +560,7 @@ async fn compile_verse(_args: &Value, who: &Value) -> Out {
     let name = mount.trim().trim_matches(['/', '\\']).to_string();
     let directory = if name.is_empty() { "/_Verse".to_string() } else { format!("/{name}/_Verse") };
     let params = json!({"directory": directory, "recursive": true, "limit": 40, "fields": ["path"]});
+    at(step, "classes");
     let chat = who["conv_id"].as_str().unwrap_or_default();
     payload["verse_classes"] = match crate::bridge::listener::listener().send(chat, "search_assets", &params, 15.0).await {
         Ok(found) => Some(found["assets"].clone()).filter(truthy).unwrap_or(json!([])),
@@ -599,5 +633,29 @@ mod tests {
         assert_eq!(super::scan_budget(Duration::from_secs(120)), Duration::from_secs(30));
         assert_eq!(super::scan_budget(Duration::from_secs(5)), super::AGENT_SCAN);
         assert_eq!(super::scan_budget(Duration::from_secs(200)), Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn a_build_past_its_limit_says_which_step_it_was_on() {
+        use serde_json::json;
+        use std::sync::Mutex;
+        let step = Mutex::new("connect");
+        let hung = async {
+            super::at(&step, "build");
+            std::future::pending::<super::Out>().await
+        };
+        let out = super::within_limit(Duration::from_millis(50), &step, hung).await.unwrap();
+        assert_eq!((out["status"].clone(), out["step"].clone(), out["next"].clone()), (json!("still_building"), json!("build"), json!(super::STILL_BUILDING)));
+        let step = Mutex::new("connect");
+        let slow_sync = async {
+            super::at(&step, "sync");
+            std::future::pending::<super::Out>().await
+        };
+        let out = super::within_limit(Duration::from_millis(50), &step, slow_sync).await.unwrap();
+        assert!(out["next"].as_str().unwrap().contains("workspace_list_verse_errors") && out["step"] == "sync");
+        let quick = super::within_limit(Duration::from_secs(5), &Mutex::new("connect"), async { Ok(json!({"ok": true})) }).await.unwrap();
+        assert_eq!(quick, json!({"ok": true}));
+        // The tool's own answer comes first; the MCP limit is the backstop.
+        assert!(super::COMPILE_WHOLE.as_secs_f64() < crate::mcp::limits::VERSE_CALL_LIMIT_S);
     }
 }

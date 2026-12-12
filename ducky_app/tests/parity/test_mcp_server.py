@@ -256,7 +256,8 @@ def test_a_tool_server_error(client) -> None:
 @pytest.mark.parametrize(("name", "arguments"), [
     ("workspace_read_file", {}), ("skill_search", {}), ("execute_python", {}), ("unreal__call_tool", {}),
     ("ducky_call_tool", {"name": "blender_render"}), ("ducky_call_tool", {"name": "ducky_ask_user"}),
-    ("ducky_ask_user", {}), ("workspace_find", {}),
+    ("ducky_ask_user", {}), ("workspace_find", {}), ("workspace_compile_verse", {}),
+    ("ducky_call_tool", {"name": "workspace_push_verse_changes"}),
 ])
 def test_limits_and_refusals_match(name, arguments, tool_server) -> None:
     """A call past its limit hears the same words from both (Python's own deadline answers

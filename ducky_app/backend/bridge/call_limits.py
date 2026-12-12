@@ -48,6 +48,11 @@ EDITOR_HEAVY_TOOLS = frozenset({"import_asset", "execute_python", "take_high_res
 # Nov 9 2026: 26 Verse build/check calls ran past 5 min.
 VERSE_BUILD_LIMIT_S = 180.0
 VERSE_POPUP_CHECK_S = 60.0
+# The whole build or push call: the tool answers first (its build wait above, the Rust
+# backend's COMPILE_WHOLE); this stops one that never does. With no limit at all, 7 Rust
+# builds ran past 5 min on Dec 11 2026.
+VERSE_CALL_LIMIT_S = 240.0
+VERSE_BUILD_TOOLS = frozenset({"workspace_compile_verse", "workspace_push_verse_changes"})
 # Calls that wait by design (on the person, or a command / workflow / window with its own
 # timeout): still recorded where they wait, but not counted as an anonymous agent.stuck,
 # which said "stuck" 117 times a day for questions and test suites (Oct 25 2026).
@@ -65,6 +70,8 @@ def call_limit(name: str, inner: str) -> float | None:
         return QUICK_TOOL_LIMIT_S
     if inner in EDITOR_HEAVY_TOOLS:
         return EPIC_HEAVY_LIMIT_S
+    if inner in VERSE_BUILD_TOOLS:
+        return VERSE_CALL_LIMIT_S
     if inner.startswith("unreal__"):
         # Unreal Editor calls have no deadline of their own (a build or package runs long).
         return None if _epic_is_unreal_editor() else EPIC_HEAVY_LIMIT_S + EPIC_BACKSTOP_EXTRA_S

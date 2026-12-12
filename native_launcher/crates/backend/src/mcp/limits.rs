@@ -18,6 +18,11 @@ pub const QUICK_READS: &[&str] = &[
 pub const QUICK_READ_LIMIT_S: f64 = 30.0;
 pub const PLUGIN_CALL_LIMIT_S: f64 = 900.0;
 pub const EPIC_HEAVY_LIMIT_S: f64 = 300.0;
+/// A whole Verse build or push call (`call_limits.VERSE_CALL_LIMIT_S`): the tool answers
+/// first (`verse.rs` `COMPILE_WHOLE`); this stops one that never does. With no limit 7
+/// builds ran past 5 min on Dec 11 2026.
+pub const VERSE_CALL_LIMIT_S: f64 = 240.0;
+const VERSE_BUILD_TOOLS: &[&str] = &["workspace_compile_verse", "workspace_push_verse_changes"];
 pub const EPIC_BACKSTOP_EXTRA_S: f64 = 150.0;
 pub const EDITOR_HEAVY_TOOLS: &[&str] = &["import_asset", "execute_python", "take_high_res_screenshot"];
 pub const WAITS_BY_DESIGN: &[&str] = &[
@@ -49,6 +54,9 @@ pub fn call_limit(name: &str, inner: &str, unreal_editor: bool) -> Option<f64> {
     }
     if EDITOR_HEAVY_TOOLS.contains(&inner) {
         return Some(EPIC_HEAVY_LIMIT_S);
+    }
+    if VERSE_BUILD_TOOLS.contains(&inner) {
+        return Some(VERSE_CALL_LIMIT_S);
     }
     if inner.starts_with("unreal__") {
         return (!unreal_editor).then_some(EPIC_HEAVY_LIMIT_S + EPIC_BACKSTOP_EXTRA_S);
@@ -100,6 +108,9 @@ mod tests {
         assert_eq!(call_limit("workspace_read_file", "workspace_read_file", false), Some(30.0));
         assert_eq!(call_limit("skill_search", "skill_search", false), Some(60.0));
         assert_eq!(call_limit("execute_python", "execute_python", false), Some(300.0));
+        assert_eq!(call_limit("workspace_compile_verse", "workspace_compile_verse", false), Some(240.0));
+        let args = json!({"name": "workspace_push_verse_changes", "arguments": {}});
+        assert_eq!(call_limit("ducky_call_tool", inner_name("ducky_call_tool", &args), false), Some(240.0));
         assert_eq!(call_limit("unreal__call_tool", "unreal__call_tool", false), Some(450.0));
         assert_eq!(call_limit("unreal__call_tool", "unreal__call_tool", true), None);
         let args = json!({"name": "blender_render", "arguments": {}});
