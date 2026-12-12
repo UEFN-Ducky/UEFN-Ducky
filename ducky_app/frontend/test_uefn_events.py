@@ -27,6 +27,36 @@ def test_release_reads_build_version(tmp_path: Path) -> None:
     assert uefn_events.release_of(tmp_path / "nowhere.exe") == ""
 
 
+def test_release_opens_only_uefns_own_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dec 11 2026: a psutil name and exe for every process took 17-30 s on a cold process and
+    slowed its other threads meanwhile (an Epic deadline answer took 15 s)."""
+    import psutil
+
+    from backend.bridge import editor_presence
+
+    exe = tmp_path / "Engine" / "Binaries" / "Win64" / "UnrealEditorFortnite-Win64-Shipping.exe"
+    exe.parent.mkdir(parents=True)
+    (tmp_path / "Engine" / "Build").mkdir()
+    (tmp_path / "Engine" / "Build" / "Build.version").write_text(
+        json.dumps({"BranchName": "++Fortnite+Release-43.10"}), encoding="utf-8")
+    opened: list[int] = []
+
+    class Proc:
+        def __init__(self, pid: int) -> None:
+            opened.append(pid)
+
+        def exe(self) -> str:
+            return str(exe)
+
+    monkeypatch.setattr(editor_presence, "_processes",
+                        lambda: [(7, "chrome.exe"), (42, "unrealeditorfortnite-win64-shipping.exe")])
+    monkeypatch.setattr(psutil, "Process", Proc)
+    monkeypatch.setattr(psutil, "process_iter", lambda *_a, **_k: pytest.fail("read every process"))
+    monkeypatch.setattr(uefn_events, "_release_cache", {"at": -1e9, "value": ""})
+    assert uefn_events.uefn_release() == "43.10"
+    assert opened == [42]
+
+
 def test_events_carry_words_and_the_release(sent: list) -> None:
     uefn_events.deadline({"reason": "popup", "title": "Save Content"}, heavy=True, steps=3)
     uefn_events.popup("Verse Compile Errors", "build")

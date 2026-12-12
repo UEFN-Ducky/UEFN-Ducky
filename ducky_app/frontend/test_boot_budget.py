@@ -7,6 +7,9 @@ looked its owner up three times, so ``list_plugin_owned_skills`` ran ~450 times.
 
 from __future__ import annotations
 
+import builtins
+import io
+import os
 import time
 from pathlib import Path
 
@@ -87,10 +90,21 @@ def test_deploy_reads_ownership_once_per_pass(boot: dict) -> None:
         assert f"managed_by: {sd.MANAGED_BY}" in md
 
 
-def test_unchanged_redeploy_fits_boot_budget(boot: dict) -> None:
-    # CPU time of this thread (sync_skill runs on it alone), median of 3: a full suite's
-    # other workers stretch the wall clock (0.93 s once) but not this thread's own work.
+def test_unchanged_redeploy_fits_boot_budget(boot: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A stamped pack opens no file in its folder (each open is AV-scanned: the boot's real
+    # cost). Counted, not timed, so a loaded PC can't fail it: a 0.5 s CPU budget failed at
+    # 0.58 s under a full suite. The CPU ceiling still catches a pass many times too slow.
     sd.sync_skill()  # first deploy writes the folders
+    opened: list[Path] = []
+    real_open = io.open
+
+    def counting_open(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)):
+            opened.append(Path(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", counting_open)
+    monkeypatch.setattr(builtins, "open", counting_open)
     times = []
     for _ in range(3):
         boot["listed"] = 0
@@ -100,9 +114,13 @@ def test_unchanged_redeploy_fits_boot_budget(boot: dict) -> None:
         times.append(time.thread_time() - started)
         assert boot["listed"] <= 1, f"list_plugin_owned_skills calls: {boot['listed']}"
         assert not [ln for ln in logs if "Skill folder ->" in ln], logs
+    in_roots = [p for p in opened if any(p.is_relative_to(root) for root in boot["roots"])]
+    assert any(p.name == sd.DEPLOY_LEDGER for p in in_roots), "opens were not counted"
+    in_packs = [p for p in in_roots if p.name != sd.DEPLOY_LEDGER]
+    assert not in_packs, f"{len(in_packs)} pack files opened, e.g. {in_packs[:3]}"
     elapsed = sorted(times)[1]
     print(f"redeploy of {ROOTS}x{PACKS} packs: {elapsed:.3f}s CPU (median of {times})")
-    assert elapsed < 0.5, f"redeploy of {ROOTS}x{PACKS} packs took {elapsed:.2f}s CPU"
+    assert elapsed < 2.0, f"redeploy of {ROOTS}x{PACKS} packs took {elapsed:.2f}s CPU"
 
 
 def test_fast_path_still_restores_a_hand_edit(boot: dict) -> None:

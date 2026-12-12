@@ -227,15 +227,16 @@ def _uefn_memory() -> tuple[int, float, int] | None:
         import psutil
     except ImportError:
         return None
+    from backend.bridge.editor_presence import uefn_pids
+
     best: tuple[int, float, int] | None = None
-    for proc in psutil.process_iter(["name", "pid"]):
+    for pid in uefn_pids():
         try:
-            if not str(proc.info.get("name") or "").lower().startswith("unrealeditorfortnite"):
-                continue
+            proc = psutil.Process(pid)
             info = proc.memory_full_info()
             private = int(getattr(info, "private", 0) or getattr(info, "uss", 0) or info.rss)
             if best is None or private > best[2]:
-                best = (proc.pid, proc.create_time(), private)
+                best = (pid, proc.create_time(), private)
         except Exception:
             continue
     return best

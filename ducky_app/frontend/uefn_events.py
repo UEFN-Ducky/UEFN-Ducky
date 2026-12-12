@@ -34,11 +34,15 @@ def uefn_release() -> str:
     try:
         import psutil
 
-        for proc in psutil.process_iter(["name", "exe"]):
-            if str(proc.info.get("name") or "").lower().startswith("unrealeditorfortnite"):
-                value = release_of(Path(proc.info.get("exe") or ""))
-                if value:
-                    break
+        from backend.bridge.editor_presence import uefn_pids
+
+        for pid in uefn_pids():  # only UEFN's own exe is read, never every process's
+            try:
+                value = release_of(Path(psutil.Process(pid).exe()))
+            except psutil.Error:
+                continue
+            if value:
+                break
     except Exception:  # noqa: BLE001
         value = ""
     _release_cache.update(at=now, value=value)

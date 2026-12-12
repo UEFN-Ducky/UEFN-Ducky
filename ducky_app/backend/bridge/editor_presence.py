@@ -26,8 +26,9 @@ _cache: dict[str, float | bool] = {}
 _mono = time.monotonic
 
 
-def _toolhelp_names() -> list[str] | None:
-    """Every process's image name from one Toolhelp snapshot (Windows), None when it fails.
+def _toolhelp_processes() -> list[tuple[int, str]] | None:
+    """(pid, lower-case image name) of every process from one Toolhelp snapshot (Windows),
+    None when it fails.
 
     psutil reads a Windows process name by opening the process for its exe path: ~20 ms
     each, so ~400 processes took 8-12 s (Nov 4 2026). The snapshot lists them all at once.
@@ -61,51 +62,51 @@ def _toolhelp_names() -> list[str] | None:
     snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
     if not snapshot or snapshot == wintypes.HANDLE(-1).value:
         return None
-    names: list[str] = []
+    procs: list[tuple[int, str]] = []
     try:
         entry = PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
         ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
         while ok:
             if entry.szExeFile:
-                names.append(entry.szExeFile.lower())
+                procs.append((int(entry.th32ProcessID), entry.szExeFile.lower()))
             ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
     finally:
         kernel32.CloseHandle(snapshot)
-    return names or None
+    return procs or None
 
 
-def _process_names() -> list[str] | None:
-    """Lower-case image names of every running process, or None when they can't be read."""
+def _processes() -> list[tuple[int, str]] | None:
+    """(pid, lower-case image name) of every running process, or None when they can't be read."""
     if sys.platform == "win32":
         try:
-            names = _toolhelp_names()
+            procs = _toolhelp_processes()
         except Exception:
-            names = None
-        if names is not None:
-            return names
+            procs = None
+        if procs is not None:
+            return procs
     try:
         import psutil
     except ImportError:
         return None
-    names: list[str] = []
+    procs: list[tuple[int, str]] = []
     try:
         for proc in psutil.process_iter(["name"]):
             name = proc.info.get("name")
             if name:
-                names.append(str(name).lower())
+                procs.append((proc.pid, str(name).lower()))
     except Exception:
         return None
-    return names
+    return procs
 
 
 def _scan() -> tuple[bool, bool]:
     """(UEFN running, any Unreal editor running)."""
-    names = _process_names()
-    if names is None:
+    procs = _processes()
+    if procs is None:
         return True, True
-    uefn = any(n.startswith(_UEFN_PREFIX) for n in names)
-    return uefn, uefn or any(n.startswith(_UNREAL_PREFIX) for n in names)
+    uefn = any(n.startswith(_UEFN_PREFIX) for _pid, n in procs)
+    return uefn, uefn or any(n.startswith(_UNREAL_PREFIX) for _pid, n in procs)
 
 
 def _state() -> tuple[bool, bool]:
@@ -128,6 +129,15 @@ def uefn_running() -> bool:
 def editor_running() -> bool:
     """True when UEFN or Unreal Editor runs on this PC (Epic's MCP lives in either)."""
     return _state()[1]
+
+
+def uefn_pids() -> list[int]:
+    """PIDs of the running UEFN processes, found without opening any process on Windows.
+
+    Dec 11 2026: a psutil name and exe for every process to find UEFN took 17-30 s on a cold
+    process and slowed every other thread of it meanwhile (an Epic deadline answer took 15 s).
+    """
+    return [pid for pid, name in _processes() or () if name.startswith(_UEFN_PREFIX)]
 
 
 def forget() -> None:
