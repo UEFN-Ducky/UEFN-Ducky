@@ -3520,19 +3520,23 @@
   pointer-events: auto;
   cursor: pointer;
 }
+/* Whole-pixel even sizes, no transform: a scaled dot rasterizes as an oval. */
 .chat-scroll-peek-tick {
   position: absolute;
-  left: 2px;
-  width: 4px;
-  height: 4px;
-  margin-top: -2px;
+  left: 3px;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
   border-radius: 50%;
   background: rgba(255, 255, 255, 0.28);
   pointer-events: none;
-  transition: transform 140ms ease, background-color 80ms linear;
+  transition: background-color 80ms linear;
 }
 .chat-scroll-peek.is-open .chat-scroll-peek-tick.is-active {
-  transform: scale(1.75);
+  left: 2px;
+  width: 8px;
+  height: 8px;
+  margin-top: -4px;
   background: #fff;
 }
 .chat-scroll-peek-float {
@@ -3596,6 +3600,9 @@
 }
 .chat-scroll-peek-float .chat-scroll-peek-card {
   margin-left: 28px;
+  /* The float ignores the pointer; the card takes it so you can move onto it and click. */
+  pointer-events: auto;
+  cursor: pointer;
 }
 
 .virtual-chat-message-list-jump-btn {

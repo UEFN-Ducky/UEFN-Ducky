@@ -10,6 +10,8 @@ import {
 
 const MIN_TURNS = 3;
 const TICK_GAP = 9;
+/** Time to cross from the dots to the card before it closes. */
+const CLOSE_DELAY_MS = 250;
 
 interface ConversationScrollPeekProps {
   turns: ChatTurn[];
@@ -37,6 +39,7 @@ export function ConversationScrollPeek({
   const rootRef = useRef<HTMLDivElement>(null);
   const floatRef = useRef<HTMLDivElement>(null);
   const lastIndex = useRef(-1);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [open, setOpen] = useState(false);
   const [index, setIndex] = useState(0);
   const [anchorY, setAnchorY] = useState(0);
@@ -61,14 +64,31 @@ export function ConversationScrollPeek({
     return clamped;
   }, []);
 
+  const cancelClose = useCallback(() => {
+    if (closeTimer.current) clearTimeout(closeTimer.current);
+    closeTimer.current = null;
+  }, []);
+
+  const scheduleClose = useCallback(() => {
+    cancelClose();
+    closeTimer.current = setTimeout(() => {
+      closeTimer.current = null;
+      lastIndex.current = -1;
+      setOpen(false);
+    }, CLOSE_DELAY_MS);
+  }, [cancelClose]);
+
+  useEffect(() => cancelClose, [cancelClose]);
+
   const show = useCallback(
     (i: number, y: number) => {
+      cancelClose();
       lastIndex.current = i;
       setIndex(i);
       setAnchorY(place(y));
       setOpen(true);
     },
-    [place],
+    [place, cancelClose],
   );
 
   const indexFromClientY = useCallback(
@@ -90,6 +110,7 @@ export function ConversationScrollPeek({
     (clientY: number) => {
       const hit = indexFromClientY(clientY);
       if (!hit) return;
+      cancelClose();
       const y = place(hit.y);
       if (hit.i !== lastIndex.current) {
         lastIndex.current = hit.i;
@@ -98,7 +119,7 @@ export function ConversationScrollPeek({
       }
       setOpen(true);
     },
-    [indexFromClientY, place],
+    [indexFromClientY, place, cancelClose],
   );
 
   useLayoutEffect(() => {
@@ -140,7 +161,9 @@ export function ConversationScrollPeek({
     };
     const onPress = (e: PointerEvent) => {
       const track = rootRef.current?.querySelector("[data-chat-scroll-peek-track]");
-      if (!track?.contains(e.target as Node)) close();
+      const card = floatRef.current;
+      const target = e.target as Node;
+      if (!track?.contains(target) && !card?.contains(target)) close();
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();
@@ -182,10 +205,7 @@ export function ConversationScrollPeek({
         style={{ top: layout.start, height: Math.max(layout.stackH, 1) }}
         onPointerEnter={(e) => onScrub(e.clientY)}
         onPointerMove={(e) => onScrub(e.clientY)}
-        onPointerLeave={() => {
-          lastIndex.current = -1;
-          setOpen(false);
-        }}
+        onPointerLeave={scheduleClose}
         onClick={(e) => {
           const hit = indexFromClientY(e.clientY);
           if (!hit) return;
@@ -209,7 +229,12 @@ export function ConversationScrollPeek({
           data-chat-scroll-peek-card
         >
           <span className="chat-scroll-peek-pip" />
-          <div className="chat-scroll-peek-card">
+          <div
+            className="chat-scroll-peek-card"
+            onPointerEnter={cancelClose}
+            onPointerLeave={scheduleClose}
+            onClick={() => jumpTo(index)}
+          >
             {lines.query ? <div className="chat-scroll-peek-query">{lines.query}</div> : null}
             {lines.reply ? <div className="chat-scroll-peek-reply">{lines.reply}</div> : null}
             {lines.more ? <div className="chat-scroll-peek-more">{lines.more}</div> : null}

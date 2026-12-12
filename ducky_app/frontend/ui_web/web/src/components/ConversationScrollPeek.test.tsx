@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ChatTurn } from "../utils/chatMessageGroups";
 import { ConversationScrollPeek } from "./ConversationScrollPeek";
@@ -113,8 +113,59 @@ describe("ConversationScrollPeek", () => {
     expect(moved).toBeTruthy();
     expect(moved?.getAttribute("style") ?? "").toMatch(/--peek-y/);
 
-    fireEvent.pointerLeave(track);
-    expect(document.querySelector("[data-chat-scroll-peek-card]")).toBeNull();
+    vi.useFakeTimers();
+    try {
+      fireEvent.pointerLeave(track);
+      expect(document.querySelector("[data-chat-scroll-peek-card]")).toBeTruthy();
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(document.querySelector("[data-chat-scroll-peek-card]")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the card open while the pointer moves onto it, and jumps on click", () => {
+    // Dec 12 2026: the card closed the moment the pointer left the dots, so it could not be reached.
+    const scroller = document.createElement("div");
+    Object.defineProperties(scroller, {
+      scrollHeight: { value: 4000, configurable: true },
+      clientHeight: { value: 800, configurable: true },
+      scrollTop: { value: 0, writable: true, configurable: true },
+    });
+    let jumped = -1;
+    stubScrollTo(scroller, (top) => {
+      jumped = top;
+    });
+    stubPeekRects();
+    mountPeek(scroller);
+    const track = document.querySelector("[data-chat-scroll-peek-track]")!;
+
+    vi.useFakeTimers();
+    try {
+      fireEvent.pointerEnter(track, { clientY: 360 });
+      fireEvent.pointerLeave(track);
+      const card = document.querySelector(".chat-scroll-peek-card")!;
+      fireEvent.pointerEnter(card);
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(document.querySelector("[data-chat-scroll-peek-card]")).toBeTruthy();
+
+      fireEvent.pointerDown(card);
+      expect(document.querySelector("[data-chat-scroll-peek-card]")).toBeTruthy();
+      fireEvent.click(card);
+      expect(jumped).toBeGreaterThan(0);
+
+      fireEvent.pointerLeave(card);
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(document.querySelector("[data-chat-scroll-peek-card]")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("closes the card on a press anywhere outside the ticks, or Escape", () => {
