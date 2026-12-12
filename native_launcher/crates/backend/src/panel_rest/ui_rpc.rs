@@ -497,6 +497,13 @@ pub async fn open_question(conv_id: &str) -> Option<(f64, bool)> {
     Some((first.asked_at, live))
 }
 
+/// Every open question as `(request_id, params)`, oldest first (a lead's answer reads them).
+pub async fn open_question_list(api: &Api) -> Result<Vec<(String, Map<String, Value>)>, String> {
+    let mut broker = BROKER.lock().await;
+    restore(api, &mut broker).await?;
+    Ok(broker.pending.iter().filter(|(_, slot)| slot.open_question()).map(|(rid, slot)| (rid.clone(), slot.params.clone())).collect())
+}
+
 /// The unanswered questions, for a window that reconnects or reloads.
 pub async fn pending_questions(api: &Api) -> Result<Value, String> {
     let mut broker = BROKER.lock().await;

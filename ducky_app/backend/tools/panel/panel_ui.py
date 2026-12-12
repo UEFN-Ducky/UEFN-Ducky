@@ -236,6 +236,8 @@ def _normalize_ask_user_questions(
         warning = str(question.get("warning") or "").strip()
         if warning:
             row["warning"] = warning[:500]
+        if question.get("person_only"):
+            row["person_only"] = True
         cleaned.append(row)
     return cleaned
 
@@ -710,8 +712,11 @@ def ducky_ask_user(
         "allow_free_text": true,
         "required": true
       }
-    Omit options for free-text only. Returns
-    {ok, answers:{id:{selected:[…], text, skipped}}, skipped_all, questions}.
+    Omit options for free-text only. In a team your lead may answer for the person when they
+    let it: "person_only": true keeps a question theirs (their taste, money, deleting,
+    publishing, accounts). Returns
+    {ok, answers:{id:{selected:[…], text, skipped}}, skipped_all, questions}; answered_by is
+    set when your lead answered, not the person.
     cancelled=true: the person pressed Cancel and won't answer; stop and do not guess.
     Needs an open panel; UEFN may be offline.
     """
@@ -747,3 +752,25 @@ def ducky_ask_user(
 
             remember_web_permission(conv_id, out)
     return tool_json(out, pretty=pretty)
+
+
+@mcp.tool()
+def ducky_answer_question(
+    request_id: str = "",
+    answers: dict[str, Any] | None = None,
+    note: str = "",
+    pretty: bool = False,
+) -> str:
+    """Team leads: list your members' open question cards (no request_id), or answer one for
+    the person.
+
+    Only after the person let you: ask them once with ducky_ask_user, question id
+    "answer_for_team" (options "allow" / "deny"); their answer is kept on your chat.
+    Answer only what the plan, the person's own words or the code already settle. Leave them
+    anything about their taste, money, deleting, publishing, accounts or a check only they
+    can do. Approval, web, sandbox and person_only cards always refuse an agent's answer.
+
+    answers = {question id: {"selected": [option ids], "text": ""}}; note = one line on why,
+    shown to the member with "answered by your lead". The card closes for the person too.
+    """
+    return tool_json({"error": "ducky_answer_question runs in UEFN Ducky's backend."}, pretty=pretty)

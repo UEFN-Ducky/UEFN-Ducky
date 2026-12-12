@@ -339,6 +339,7 @@ _PANEL_CHAT_TOOLS = frozenset(
         "ducky_recycle_subagent",
         "ducky_agent_list",
         "ducky_agent_send",
+        "ducky_answer_question",
         "ducky_agent_inbox",
         "ducky_agent_transcript",
         "ducky_agent_stop",

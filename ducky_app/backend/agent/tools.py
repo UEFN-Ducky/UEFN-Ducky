@@ -599,6 +599,7 @@ HOST_ONLY_TOOLS = frozenset(
         "ducky_compact_session",
         "ducky_agent_list",
         "ducky_agent_send",
+        "ducky_answer_question",
         "ducky_agent_inbox",
         "ducky_agent_transcript",
         "ducky_agent_stop",

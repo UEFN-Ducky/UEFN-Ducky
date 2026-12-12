@@ -179,7 +179,9 @@ def test_coding_agents_get_one_fixed_uefn_line(monkeypatch, folder, online):
 # (SolarisEditor.VerseSourceEditorSubsystem, ListClassicDeviceOptions, execute_python chaining).
 # +138 island / +181 folder (Dec 12 2026): "Talk while you work" (CHAT_REPORT_RULE), a sentence
 # before each batch of tools for the chat's folded tool rows.
-PROMPT_CEILING_CHARS = {"island": 35_033, "folder": 28_543}
+# +179 (Dec 12 2026): a lead may answer its members' questions (ducky_answer_question) once the
+# person allows it; the tool's own description carries the rest.
+PROMPT_CEILING_CHARS = {"island": 35_212, "folder": 28_722}
 
 
 @pytest.mark.parametrize("kind", ["island", "folder"])

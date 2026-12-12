@@ -623,6 +623,43 @@
    "type": "object"
   }
  },
+ "ducky_answer_question": {
+  "description": "Team leads: list your members' open question cards (no request_id), or answer one for\nthe person.\n\nOnly after the person let you: ask them once with ducky_ask_user, question id\n\"answer_for_team\" (options \"allow\" / \"deny\"); their answer is kept on your chat.\nAnswer only what the plan, the person's own words or the code already settle. Leave them\nanything about their taste, money, deleting, publishing, accounts or a check only they\ncan do. Approval, web, sandbox and person_only cards always refuse an agent's answer.\n\nanswers = {question id: {\"selected\": [option ids], \"text\": \"\"}}; note = one line on why,\nshown to the member with \"answered by your lead\". The card closes for the person too.\n",
+  "input": {
+   "properties": {
+    "answers": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Answers"
+    },
+    "note": {
+     "default": "",
+     "title": "Note",
+     "type": "string"
+    },
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    },
+    "request_id": {
+     "default": "",
+     "title": "Request Id",
+     "type": "string"
+    }
+   },
+   "title": "ducky_answer_questionArguments",
+   "type": "object"
+  }
+ },
  "ducky_app_popup_press": {
   "description": "Press button ``button`` (1-based, left to right, as numbered by ducky_app_popups) on a popup\nof any desktop app. Standard dialogs are pressed without moving the pointer; drawn ones\nwith a real click that gives the person their window and pointer back. Returns whether\nit closed and which popups of that app are still open.",
   "input": {
@@ -910,7 +947,7 @@
   }
  },
  "ducky_ask_user": {
-  "description": "Ask the user clarifying questions in this chat (options to pick, or free text) and wait for the answers.\n\nHARD: use this instead of writing \"Your call\", \"A — … B — …\", numbered path options,\nor wait-vs-proceed choices in plain chat text. Ending a turn with prose A/B/C is wrong —\ncall this tool so an inline questionnaire docks above the composer until answered.\n\nUse when a choice would change architecture, delete data, spend money, fork the\nimplementation, or you are blocked (e.g. need Verse build before continuing) —\nincluding mid-turn after partial work. Also use when the same approach fails twice\nand one alternative also fails (or you have no safe alternative left).\n\nBatch related questions in one call (up to 8). Each question:\n  {\n    \"id\": \"next_path\",\n    \"prompt\": \"How should I proceed?\",\n    \"options\": [\n      {\"id\": \"build_verse\", \"label\": \"Build Verse, then finish Scene Graph\", \"description\": \"…\"},\n      {\"id\": \"level_seq\", \"label\": \"Level Sequence (no Verse)\", \"description\": \"…\"},\n      {\"id\": \"blind\", \"label\": \"Build entities blind now\", \"description\": \"…\"}\n    ],\n    \"allow_multiple\": false,\n    \"allow_free_text\": true,\n    \"required\": true\n  }\nOmit options for free-text only. Returns\n{ok, answers:{id:{selected:[…], text, skipped}}, skipped_all, questions}.\ncancelled=true: the person pressed Cancel and won't answer; stop and do not guess.\nNeeds an open panel; UEFN may be offline.\n",
+  "description": "Ask the user clarifying questions in this chat (options to pick, or free text) and wait for the answers.\n\nHARD: use this instead of writing \"Your call\", \"A — … B — …\", numbered path options,\nor wait-vs-proceed choices in plain chat text. Ending a turn with prose A/B/C is wrong —\ncall this tool so an inline questionnaire docks above the composer until answered.\n\nUse when a choice would change architecture, delete data, spend money, fork the\nimplementation, or you are blocked (e.g. need Verse build before continuing) —\nincluding mid-turn after partial work. Also use when the same approach fails twice\nand one alternative also fails (or you have no safe alternative left).\n\nBatch related questions in one call (up to 8). Each question:\n  {\n    \"id\": \"next_path\",\n    \"prompt\": \"How should I proceed?\",\n    \"options\": [\n      {\"id\": \"build_verse\", \"label\": \"Build Verse, then finish Scene Graph\", \"description\": \"…\"},\n      {\"id\": \"level_seq\", \"label\": \"Level Sequence (no Verse)\", \"description\": \"…\"},\n      {\"id\": \"blind\", \"label\": \"Build entities blind now\", \"description\": \"…\"}\n    ],\n    \"allow_multiple\": false,\n    \"allow_free_text\": true,\n    \"required\": true\n  }\nOmit options for free-text only. In a team your lead may answer for the person when they\nlet it: \"person_only\": true keeps a question theirs (their taste, money, deleting,\npublishing, accounts). Returns\n{ok, answers:{id:{selected:[…], text, skipped}}, skipped_all, questions}; answered_by is\nset when your lead answered, not the person.\ncancelled=true: the person pressed Cancel and won't answer; stop and do not guess.\nNeeds an open panel; UEFN may be offline.\n",
   "input": {
    "properties": {
     "pretty": {
