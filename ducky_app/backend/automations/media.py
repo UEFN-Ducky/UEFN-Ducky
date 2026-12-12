@@ -654,7 +654,8 @@ def which_maker(ntype: str, rows: list[dict[str, Any]]) -> str:
         for row in rows)
     return ("Nothing was made: more than one picture maker can make this here. Ask the person which one "
             "(ducky_ask_user, one option per maker with its cost), then call again with its backend:\n"
-            f"{lines}\nKeep the one they pick for more pictures in this chat unless they ask for another.")
+            f"{lines}\nUse the one they pick only for the pictures of this request; their next "
+            "request for pictures asks again.")
 
 
 def pick_backend(ntype: str, wanted: Any, *, ask: bool = False) -> dict[str, Any]:

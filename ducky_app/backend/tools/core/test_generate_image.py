@@ -132,6 +132,9 @@ def test_with_a_choice_of_makers_it_asks_which_and_makes_nothing(maker, monkeypa
     # Dec 11 2026: the choice is an answer (made: false), not an error card that reads as a failed try.
     asked_person = json.loads(workspace_code.ducky_generate_image("a duck"))
     assert asked_person["made"] is False and "Ask the person which" in asked_person["ask_person"]
+    # Dec 12 2026: the pick covers one request; a new request for pictures asks again.
+    assert "next request for pictures asks again" in asked_person["ask_person"]
+    assert "in this chat" not in asked_person["ask_person"]
     lines = {line.split('"')[1]: line for line in asked_person["ask_person"].splitlines() if line.startswith('- backend="')}
     assert sorted(lines) == ["codex_image", "ducky_ai_image", "openai_image"]
     assert "confirm_spend=true" in lines["ducky_ai_image"] and "confirm_spend" not in lines["codex_image"]

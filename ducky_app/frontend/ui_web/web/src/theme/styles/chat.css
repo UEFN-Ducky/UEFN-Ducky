@@ -3675,12 +3675,21 @@
 .message-bubble-reply-pictures .message-bubble-attachments {
   margin: 8px 0 0;
   gap: 8px;
+  /* A tall picture next to a wide one: never stretch the wide one's box to its height. */
+  align-items: flex-start;
+}
+
+/* The 420px cap sits on the button, not the picture: a picture's % max-width is ignored
+   while its button sizes itself, so the button grew wider than the picture it held and
+   left blank space beside it. */
+.message-bubble-reply-pictures .message-bubble-attachment-btn {
+  max-width: min(100%, 420px);
 }
 
 .message-bubble-reply-pictures .message-bubble-attachment-image {
   width: auto;
   height: auto;
-  max-width: min(100%, 420px);
+  max-width: 100%;
   max-height: 360px;
   object-fit: contain;
   border-radius: 8px;
