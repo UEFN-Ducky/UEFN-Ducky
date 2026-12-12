@@ -114,6 +114,11 @@ free ones too. See `plugin_publishing`.
 10. **Test after every change** (`plugin_testing`): `ducky_plugin_validate(id)` →
     `ducky_plugin_test(id)` → `ducky_plugin_errors(id)`. Fix and repeat until all three
     are clean before you say it works.
+    **No restarts, ever:** an install, update, enable or `ducky_plugin_test` shows the plugin's
+    tabs and header button live. Check it yourself with
+    `ducky_ui_list_targets(query="header.button.<plugin id>")` after installing. A button or tab
+    missing after a clean install is a Ducky bug: report it (`plugin_host` loader), never ask
+    the person to restart Ducky or UEFN to get it back.
 11. **Never** git-clone `uefn-plugin-*`, run `publish_plugin.sh`, Install-from-file,
     `cp` into AppData, upload zips, or edit `ducky_app/` / the EXE to add a tab.
     Never `ducky_skills_create_pack` unless they asked for a skill pack.
