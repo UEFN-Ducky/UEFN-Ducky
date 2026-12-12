@@ -141,6 +141,16 @@ pub fn plugins_changed() {
     CHANGES.fetch_add(1, Ordering::SeqCst);
 }
 
+/// A host's own push. `uefn_plugins_changed` from a host means its rows changed after the
+/// call that started it returned (an enable or reload finishes register() on a worker), so
+/// the kept answer goes too. Without this a window that re-read mid-reload kept a list with
+/// the plugin missing (its header button gone) until the next install or toggle.
+pub fn host_event(event: &Value) {
+    if event["type"] == "uefn_plugins_changed" {
+        plugins_changed();
+    }
+}
+
 /// One merged `get_uefn_plugin_contributions` answer, kept while its stamp holds. A plugin's
 /// panel text (its css and js) is in it, so each caller asking for its own copy filled the
 /// backend with them.
@@ -418,5 +428,14 @@ mod tests {
         assert!(loading);
         assert_eq!(asked.load(Ordering::SeqCst), 4);
         assert!(changes_plugins("set_uefn_plugin_enabled") && changes_plugins("ai_plugin_install") && !changes_plugins("plugin_cache_get"));
+    }
+
+    #[test]
+    fn a_host_saying_its_plugins_changed_drops_the_kept_answer() {
+        let before = CHANGES.load(Ordering::SeqCst);
+        host_event(&json!({"type": "chat.turn"}));
+        assert_eq!(CHANGES.load(Ordering::SeqCst), before);
+        host_event(&json!({"type": "uefn_plugins_changed"}));
+        assert!(CHANGES.load(Ordering::SeqCst) > before);
     }
 }

@@ -68,6 +68,7 @@ pub async fn start(api: &Arc<Api>, cmd: sidecar::HostCommand, now: bool) {
                 let (reason, detail, class) = (text("reason"), text("detail"), text("error_class"));
                 rt.spawn(async move { crate::api::usage_events::run_end(&api, &run_id, &reason, &detail, &class).await });
             }
+            panel_methods::host_event(&event);  // before the window hears it and re-reads
             api.push.publish([event]);
         }
     });
