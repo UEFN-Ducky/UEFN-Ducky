@@ -36,6 +36,7 @@ import { WINDOW_ID } from "../tabs/tabRegistryClient";
 import { runBridgeJob } from "../hooks/bridgeJobAsync";
 import { WorkflowOutline } from "./WorkflowOutline";
 import { LOCAL_OWNER, WorkflowList, ownerHelp, ownerName } from "./WorkflowList";
+import { WireArrow } from "./WireArrow";
 import { resetConfirm } from "../plugin-ui/scopeBarText";
 import { PanelResizeHandle } from "./PanelResizeHandle";
 import { takePendingGraphFocusTarget, type GraphFocus } from "../hooks/graphActivity";
@@ -2559,12 +2560,7 @@ export function AutomationsView() {
                     <path className="aw-edge-hit" d={d} />
                     <path className={`aw-wire aw-wire--${e.kind}`} d={d} />
                     {/* A pulse that travels the wire from node to node, as in DuckyOS. */}
-                    <path
-                      key={running ? "live" : "idle"}
-                      className="aw-edge-arrow"
-                      d="M -4 -3 L 4 0 L -4 3 Z"
-                      style={{ "--aw-path": `path("${d}")`, animationDuration: running ? "0.8s" : e.kind === "each" ? "2s" : "3.5s" } as React.CSSProperties}
-                    />
+                    <WireArrow key={running ? "live" : "idle"} d={d} seconds={running ? 0.8 : e.kind === "each" ? 2 : 3.5} />
                   </g>
                 );
               })}

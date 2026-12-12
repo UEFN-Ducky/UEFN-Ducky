@@ -102,7 +102,6 @@ describe("busy rings tick", () => {
  *  steps a second, and the rest are on screen briefly or in one rare view. An animation that
  *  runs while agents work does not belong here: give it steps in ticking.css. */
 const GLIDING: Record<string, string> = {
-  "aw-edge-travel": "an arrow travelling a workflow wire, a fast glide",
   "verse-tr-slide": "an indeterminate progress bar, a fast glide",
   "update-lock-indeterminate": "an indeterminate progress bar, a fast glide",
   "effort-flame-slide": "the open model menu only",
@@ -143,7 +142,6 @@ const PAINTED: Record<string, string> = {
   "setup-scene-halo": "the first-run wizard",
   "effort-fire-glow": "the open model menu only",
   "showme-pulse": "the walkthrough ring",
-  "aw-edge-travel": "workflow wire arrows: 27% of a core with ten wires in view, still to fix",
 };
 
 describe("endless indicators step on the beat", () => {
