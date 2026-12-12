@@ -333,6 +333,16 @@ impl Server {
         }
     }
 
+    /// The window's page: `port` once it is free ([`Server::bind_when_free`]), else any free
+    /// port, so the window always has one. A last Ducky still ending its terminals past the
+    /// wait left the next one without its port, and the window opened the backend's address,
+    /// which has no page: the empty 404 again after the 1.2.547 update (Dec 11 2026).
+    /// ponytail: the page keeps that port (its own origin) until the next start.
+    pub fn bind_ui(port: u16, root: impl Into<PathBuf>, hold: Duration, wait: Duration) -> io::Result<Server> {
+        let root = root.into();
+        Server::bind_when_free(port, root.clone(), hold, wait).or_else(|_| Server::bind(0, root, hold))
+    }
+
     pub fn start(listener: TcpListener, root: PathBuf, hold: Duration) -> Server {
         Server::start_with(listener, root, hold, RUST_PATHS)
     }

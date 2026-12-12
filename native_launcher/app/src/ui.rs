@@ -227,11 +227,15 @@ impl Host for UiHost {
         let Some(dist) = start::ui_dist(&backend_exe(), &app_data) else {
             return false;
         };
-        let port = server::port::pick_panel_port(&app_data).ui_port();
-        // Still taken past the wait (a Ducky that never closed): no early page (`navigate`).
-        let Ok(srv) = server::Server::bind_when_free(port, dist, server::DEFAULT_HOLD, server::PORT_WAIT) else {
+        let wanted = server::port::pick_panel_port(&app_data).ui_port();
+        // Still taken past the wait: the page goes on a free port (`Server::bind_ui`).
+        let Ok(srv) = server::Server::bind_ui(wanted, dist, server::DEFAULT_HOLD, server::PORT_WAIT) else {
             return false;
         };
+        let port = srv.addr().port();
+        if port != wanted {
+            self.stage("ui_port_taken");
+        }
         if let Some(own) = start::web_dist(&backend_exe()) {
             srv.fallback_root(own);
         }

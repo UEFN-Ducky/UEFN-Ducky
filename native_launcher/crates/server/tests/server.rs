@@ -86,6 +86,24 @@ fn the_next_ducky_waits_for_the_closing_one_to_let_go_of_the_ui_port() {
     assert!((Duration::from_millis(300)..Duration::from_secs(5)).contains(&t0.elapsed()), "{:?}", t0.elapsed());
 }
 
+#[test]
+fn the_window_gets_its_page_even_when_the_ui_port_stays_taken() {
+    // The last Ducky still on the port past the wait: the page on a free port, never the
+    // backend's address (no page there: the 404 after the 1.2.547 update).
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = held.local_addr().unwrap().port();
+    let srv = Server::bind_ui(taken, fixtures().join("ui"), Duration::from_secs(30), Duration::from_millis(300)).expect("a page on some port");
+    assert_ne!(srv.addr().port(), taken);
+    let resp = get(srv.addr(), &format!("GET / HTTP/1.1\r\n{LOCAL}\r\n"));
+    assert!(resp.starts_with("HTTP/1.1 200") && resp.contains("fixture"), "{resp}");
+    srv.gate().close();
+    // Free once the last one let go: the port asked for.
+    drop(held);
+    let own = Server::bind_ui(taken, fixtures().join("ui"), Duration::from_secs(30), Duration::from_millis(300)).unwrap();
+    assert_eq!(own.addr().port(), taken);
+    own.gate().close();
+}
+
 // ---- routing ----
 
 #[test]
