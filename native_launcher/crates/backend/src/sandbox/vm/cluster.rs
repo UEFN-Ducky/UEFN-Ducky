@@ -367,6 +367,13 @@ impl<H: Host> ClusterMachine<H> {
         self.clusters.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
+    /// Each registered cluster as (name, owner, running): reads the registry and the machine's
+    /// state only, so it never starts, ensures or runs anything.
+    pub fn clusters(&self) -> Vec<(String, OwnerKey, bool)> {
+        let running = self.is_up();
+        self.registry().iter().map(|(name, owner)| (name.clone(), owner.clone(), running)).collect()
+    }
+
     /// This sandbox owns `cluster`: Ducky made it (registered, or its kubeconfig is in Ducky's
     /// data folder from before a restart).
     async fn owns(&self, owner: &OwnerKey, cluster: &str) -> bool {
@@ -920,6 +927,11 @@ const MAC_KIND: &str = "kind on macOS needs Ducky's Podman client for the Mac, w
 pub static MACHINE: LazyLock<ClusterMachine<RealHost>> = LazyLock::new(|| ClusterMachine::new(RealHost::new()));
 static WATCHING: AtomicBool = AtomicBool::new(false);
 
+/// This install's clusters for the inventory (`inventory::ClusterList`): starts nothing.
+pub fn list() -> Vec<(String, OwnerKey, bool)> {
+    MACHINE.clusters()
+}
+
 /// S7.9's entry: the cluster machine, set up on first use; starts the idle watch once.
 pub async fn ensure_k8s_machine() -> Value {
     let answer = MACHINE.ensure().await;
@@ -1200,6 +1212,34 @@ mod tests {
         assert!(!machine.idle_expired(Instant::now() + IDLE_STOP), "one cluster is still counted");
         machine.cluster_stopped();
         assert!(machine.idle_expired(Instant::now() + IDLE_STOP));
+    }
+
+    #[tokio::test]
+    async fn listing_clusters_starts_nothing() {
+        let fake = Arc::new(Fake::default());
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.mark(true);
+        machine.registry().insert("ducky-c1-shop".into(), owner("box-1"));
+        machine.registry().insert("ducky-c2-blog".into(), OwnerKey::new("c2", "box-2"));
+        let listed = machine.clusters();
+        assert_eq!(listed, [("ducky-c1-shop".to_string(), owner("box-1"), true), ("ducky-c2-blog".to_string(), OwnerKey::new("c2", "box-2"), true)]);
+        assert_eq!(fake.touched(), 0);
+        assert!(fake.calls.lock().unwrap().is_empty(), "no kind, kubectl or podman call");
+        let _: fn() -> Vec<(String, OwnerKey, bool)> = list; // the inventory's ClusterList shape
+    }
+
+    #[tokio::test]
+    async fn a_stopped_machine_lists_its_clusters_as_not_running() {
+        let fake = Arc::new(Fake::default());
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.start_cluster(&owner("box-1")).await;
+        assert_eq!(machine.clusters()[0].2, true);
+        machine.stop().await.unwrap();
+        let listed = machine.clusters();
+        assert_eq!(listed, [(cluster_name(&owner("box-1")), owner("box-1"), false)]);
+        let calls = fake.calls.lock().unwrap().len();
+        let _ = machine.clusters();
+        assert_eq!(fake.calls.lock().unwrap().len(), calls);
     }
 
     /// This file's code, without its tests (so a test's own strings never match).
