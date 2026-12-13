@@ -59,11 +59,55 @@ pub struct SandboxRules {
     pub blocked: Vec<Value>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// What a walled program can really reach: what the OS backend enforces, never just what the
+/// policy asks. Unsure = reachable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Network {
     pub internet: bool,
     pub home_network: bool,
     pub this_pc: bool,
+    /// One plain sentence per place the OS enforces less than Ducky asks; empty when none.
+    pub limits: Vec<String>,
+}
+
+impl Network {
+    fn all(open: bool) -> Network {
+        Network { internet: open, home_network: open, this_pc: open, limits: vec![] }
+    }
+}
+
+/// The network `policy` really gives a walled program on `os`'s native walls.
+///
+/// Mirrors `walls::policy::egress_deny` (S2.4b): MXC 1.2.0's Seatbelt takes no address or port
+/// rules, so on a Mac with internet on the home network and every local port stay reachable.
+/// Windows and Linux deny the home-network ranges on the way out when `lan` is off; their
+/// `this_pc` follows `loopback` (Windows sets it closed, S1.6).
+pub fn network_for(os: Os, policy: &Policy) -> Network {
+    let open_loopback = policy.loopback == Loopback::Open;
+    if os != Os::Mac {
+        return Network { internet: policy.egress, home_network: policy.lan, this_pc: open_loopback, limits: vec![] };
+    }
+    let mut weaker: Vec<&str> = Vec::new();
+    if policy.egress && !policy.lan {
+        weaker.push("the home network");
+    }
+    if policy.egress && !open_loopback {
+        weaker.push("this Mac's local ports");
+    }
+    if !policy.deny_ports.is_empty() {
+        weaker.push("single ports");
+    }
+    let limits = match weaker.split_last() {
+        None => vec![],
+        Some((last, [])) => vec![format!("macOS cannot block {last} for a walled program.")],
+        Some((last, rest)) => vec![format!("macOS cannot block {} or {last} for a walled program.", rest.join(", "))],
+    };
+    Network {
+        internet: policy.egress,
+        home_network: policy.lan || policy.egress,
+        this_pc: open_loopback || policy.egress,
+        limits,
+    }
 }
 
 /// The rules `caller` may see for `conv_id`'s sandbox at `sandbox`. `level` / `backend` are the
@@ -89,17 +133,18 @@ pub fn sandbox_rules(
     let (walls, walls_backend, write, read, network) = match level {
         Level::Native => {
             let p = policy(conv_id)?;
-            let net = Network { internet: p.egress, home_network: p.lan, this_pc: p.loopback == Loopback::Open };
+            // ponytail: no host OS = no native walls; Mac is the weakest answer if it happens.
+            let net = network_for(Os::host().unwrap_or(Os::Mac), &p);
             ("native", backend.to_string(), shown(&p.rw), shown(&p.ro), net)
         }
         // The box is on the VM's default network; Ducky reaches it through the relay only.
         Level::Vm => {
-            let net = Network { internet: true, home_network: false, this_pc: false };
+            let net = Network { internet: true, home_network: false, this_pc: false, limits: vec![] };
             ("linux_vm", VM_BACKEND.to_string(), box_paths(false), box_paths(true), net)
         }
-        Level::Off => ("none", String::new(), vec![], vec![], Network { internet: true, home_network: true, this_pc: true }),
+        Level::Off => ("none", String::new(), vec![], vec![], Network::all(true)),
         // Runs are refused: nothing reaches anything.
-        Level::Missing(_) => ("none", String::new(), vec![], vec![], Network { internet: false, home_network: false, this_pc: false }),
+        Level::Missing(_) => ("none", String::new(), vec![], vec![], Network::all(false)),
     };
     Ok(SandboxRules { walls, walls_backend, write, read, network, blocked: blocked(sandbox, home) })
 }
@@ -156,7 +201,7 @@ mod tests {
         assert_eq!((r.walls, r.walls_backend.as_str()), ("native", "processcontainer"));
         assert_eq!(r.write, ["~/sbx/work"]);
         assert_eq!(r.read, ["/tools"]);
-        assert_eq!(r.network, Network { internet: true, home_network: false, this_pc: true });
+        assert_eq!(r.network, network_for(Os::host().unwrap_or(Os::Mac), &p), "what this OS enforces");
         assert!(r.blocked.is_empty());
         let json = serde_json::to_string(&r).unwrap();
         for secret in ["GITHUB_TOKEN", "pid", "ducky-sbx", "/home/person", "env"] {
@@ -181,7 +226,7 @@ mod tests {
         assert_eq!((r.walls, r.walls_backend.as_str()), ("linux_vm", VM_BACKEND));
         assert_eq!(r.write, ["/sandbox/work", "/sandbox/downloads", "/sandbox/home", "/sandbox/appdata", "/sandbox/temp"]);
         assert_eq!(r.read, ["/sandbox/logs"]);
-        assert_eq!(r.network, Network { internet: true, home_network: false, this_pc: false });
+        assert_eq!(r.network, Network { internet: true, home_network: false, this_pc: false, limits: vec![] });
         let _ = std::fs::remove_dir_all(&sbx);
     }
 
@@ -205,6 +250,54 @@ mod tests {
         assert!(!missing.network.internet && missing.write.is_empty());
         assert_eq!(sandbox_rules("c", "c", &sbx, &Level::Off, "", None, never).unwrap().walls, "none");
         let _ = std::fs::remove_dir_all(&sbx);
+    }
+
+    #[test]
+    fn a_mac_with_internet_reports_the_home_network_and_this_mac_as_reachable() {
+        // Ducky asks for the home network and local ports closed; Seatbelt can't hold either.
+        let asked = Policy { egress: true, lan: false, loopback: Loopback::Closed, deny_ports: vec![], ..policy() };
+        let n = network_for(Os::Mac, &asked);
+        assert!(n.internet && n.home_network && n.this_pc);
+        assert_eq!(n.limits, ["macOS cannot block the home network or this Mac's local ports for a walled program."]);
+
+        let ports = network_for(Os::Mac, &Policy { deny_ports: vec![445], ..asked.clone() });
+        assert_eq!(ports.limits.len(), 1, "one sentence");
+        assert!(ports.limits[0].contains("the home network, this Mac's local ports or single ports"));
+
+        let offline = network_for(Os::Mac, &Policy { egress: false, ..asked });
+        assert!(!offline.internet && !offline.home_network && !offline.this_pc && offline.limits.is_empty());
+    }
+
+    #[test]
+    fn windows_reports_both_as_blocked() {
+        let p = Policy { egress: true, lan: false, loopback: Loopback::Closed, deny_ports: vec![445], ..policy() };
+        let n = network_for(Os::Windows, &p);
+        assert_eq!(n, Network { internet: true, home_network: false, this_pc: false, limits: vec![] });
+    }
+
+    #[test]
+    fn linux_follows_its_rules() {
+        let closed = Policy { egress: true, lan: false, loopback: Loopback::Closed, ..policy() };
+        assert_eq!(network_for(Os::Linux, &closed), Network { internet: true, home_network: false, this_pc: false, limits: vec![] });
+        let open = Policy { lan: true, loopback: Loopback::Open, ..closed };
+        let n = network_for(Os::Linux, &open);
+        assert!(n.home_network && n.this_pc && n.limits.is_empty());
+    }
+
+    #[test]
+    fn limits_is_empty_when_nothing_is_weaker() {
+        // A Mac policy that already allows what Seatbelt can't block: nothing is overstated.
+        let mac = Policy { egress: true, lan: true, loopback: Loopback::Open, deny_ports: vec![], ..policy() };
+        assert!(network_for(Os::Mac, &mac).limits.is_empty());
+        for os in [Os::Windows, Os::Linux] {
+            assert!(network_for(os, &policy()).limits.is_empty());
+        }
+        let sbx = temp_sandbox();
+        let r = sandbox_rules("c", "c", &sbx, &Level::Vm, "", None, never).unwrap();
+        let _ = std::fs::remove_dir_all(&sbx);
+        assert!(r.network.limits.is_empty());
+        let json = serde_json::to_value(&r.network).unwrap();
+        assert_eq!(json["limits"], serde_json::json!([]), "the field is always sent");
     }
 
     #[test]
