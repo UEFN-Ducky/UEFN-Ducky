@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import contract from "../../../api_contract.json";
-import type { SandboxReply, SandboxRow, SandboxStatus, SandboxApp } from "./panel";
+import type { EditorTabKind, SandboxReply, SandboxRow, SandboxStatus, SandboxApp } from "./panel";
 import {
   LEGACY_SANDBOX_APP,
   LEGACY_SANDBOX_STATUS,
@@ -106,6 +106,15 @@ describe("fixtures are redacted", () => {
   it("hold no personal paths, tokens or env values", () => {
     const text = JSON.stringify([SANDBOX_FIXTURES, SANDBOX_PAGED_ROWS, LEGACY_SANDBOX_STATUS, LEGACY_SANDBOX_APP]);
     expect(text).not.toMatch(/[A-Za-z]:[\\/]|\/Users\/|\/home\/|AppData|token|secret|password|api[_-]?key/i);
+  });
+});
+
+describe("sandbox tab", () => {
+  it("is an editor tab kind", () => {
+    const kind: EditorTabKind = "sandbox";
+    expectTypeOf(kind).toMatchTypeOf<EditorTabKind>();
+    // tsconfig leaves tests out: check the union in the source too.
+    expect(readFileSync(new URL("./panel.ts", import.meta.url), "utf-8")).toMatch(/EditorTabKind =[^;]*\| "sandbox"/);
   });
 });
 

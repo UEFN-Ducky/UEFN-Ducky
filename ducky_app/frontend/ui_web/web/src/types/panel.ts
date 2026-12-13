@@ -323,7 +323,8 @@ export type EditorTabKind =
   | "verse-translated"
   | "ducky-profile"
   | "changes"
-  | "workflows";
+  | "workflows"
+  | "sandbox";
 
 export interface EditorTab {
   id: string;
