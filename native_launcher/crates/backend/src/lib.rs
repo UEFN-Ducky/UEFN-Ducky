@@ -654,6 +654,12 @@ async fn publish_mcp(origin: &str) {
 
 /// Serve until `stop` resolves; requests in flight finish first.
 pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send + 'static, calls: LauncherCalls) -> io::Result<()> {
+    // The local-secret guard, before any request can be answered: where walled programs can
+    // reach local ports, every call must carry the launcher's secret (`secret_if_required`
+    // decides per OS). Set once; never logged or handed to a child.
+    if let Some(secret) = api::router::secret_if_required() {
+        api::router::require_local_secret(secret);
+    }
     let repos = Arc::new(store::http::Repos::new(app_data_dir()));
     let perf = tokio::spawn(perf::run(Arc::clone(&repos)));
     let api = api::Api::new(Arc::clone(&repos), api::methods());
@@ -975,6 +981,31 @@ mod tests {
         // A workflow step reaches the forwarded port_models calls the same way.
         let answer = crate::workflows::services::method(&api, "has_any_api_key", json!({})).await;
         assert!(!answer.as_ref().is_err_and(|e| e.starts_with(crate::workflows::services::NOT_HERE)), "{answer:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `serve` binds and answers; it can't run in a unit test, so its source is checked.
+    #[test]
+    fn the_backend_switches_the_guard_on_at_start_where_required() {
+        let source = include_str!("lib.rs");
+        let code = &source[..source.find("\nmod tests {").expect("the tests module")];
+        let serve = &code[code.find("pub async fn serve(").expect("serve")..];
+        let switch = "api::router::require_local_secret(secret)";
+        assert_eq!(code.matches(switch).count(), 1, "switched on exactly once");
+        assert_eq!(code.matches("api::router::secret_if_required()").count(), 1);
+        let on = serve.find(switch).expect("inside serve");
+        let listening = serve.find("axum::serve(listener").expect("serve listens");
+        assert!(on < listening, "the guard is on before the listener serves");
+        assert!(on < serve.find("answer_launcher").expect("launcher calls"), "and before anything else starts");
+    }
+
+    #[test]
+    fn nothing_is_required_on_windows_without_the_switch() {
+        let dir = std::env::temp_dir().join(format!("ducky-guard-{}", api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!api::router::guard_needed("windows", false, &dir), "no switch, no allowed local server");
+        assert!(api::router::guard_needed("windows", true, &dir), "DUCKY_REQUIRE_LOCAL_SECRET=1");
+        assert!(api::router::guard_needed("macos", false, &dir), "macOS always");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
