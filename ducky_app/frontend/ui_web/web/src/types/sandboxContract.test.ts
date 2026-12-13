@@ -19,9 +19,10 @@ const CONTRACT = contract as Record<string, string[]>;
 const CONTRACT_TEXT = readFileSync(new URL("../../../api_contract.json", import.meta.url), "utf-8");
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf-8");
 
-/** `sandbox_*` words that are settings fields or agent tools, not panel methods. */
+/** snake_case words the scan finds that are settings fields, values or agent tools, not panel
+ * methods. A new word a page adds lands in the catalog, or here with the reason. */
 const NOT_PANEL_METHODS = new Set([
-  "sandbox_memory_budget_gb",
+  "sandbox_memory_budget_gb", // LimitsPopover: sandbox_set_budget's setting names
   "sandbox_cpu_budget",
   "sandbox_cluster_memory_gb",
   "sandbox_cluster_cpu_budget",
@@ -29,26 +30,44 @@ const NOT_PANEL_METHODS = new Set([
   "sandbox_apps_cpu_budget",
   "sandbox_idle_stop_minutes",
   "sandbox_run", // DetailsPane: the agent tool that fills denials
+  "caps_level", // CheckDialog: a field of the overview
+  "linux_vm", // TerminalTab: a SandboxWall value
 ]);
 
-/** Every `sandbox_*` name the Sandbox pages and the views that call the panel mention. */
+const SNAKE = String.raw`[a-z][a-z0-9]*(?:_[a-z0-9]+)+`;
+/** `sandbox_*` anywhere; any snake_case name called (`name(`, `name?.(`, `name?(`); and a doc
+ * comment that opens with one (`/** wsl_open_settings: …`). */
+const METHOD_NAME = [
+  /\b(sandbox_[a-z0-9_]+)\b/g,
+  new RegExp(String.raw`\b(${SNAKE})\??\.?\(`, "g"),
+  new RegExp(String.raw`/\*\*\s*\`?(${SNAKE})`, "g"),
+];
+
+/** Every panel method name the Sandbox pages, App data and the views that call the panel use. */
 function namesThePagesCall(): Map<string, string> {
   const files = [
     ...readdirSync(new URL("../views/sandbox/", import.meta.url))
       .filter((f) => /\.tsx?$/.test(f) && !/\.test\.tsx?$/.test(f))
       .map((f) => `../views/sandbox/${f}`),
+    "../views/settings/AppDataTab.tsx",
     "../views/SandboxView.tsx",
     "../components/SandboxAppsDropdown.tsx",
     "../components/SandboxSection.tsx",
   ];
   const found = new Map<string, string>();
   for (const file of files) {
-    for (const [name] of read(file).matchAll(/\bsandbox_[a-z_]+\b/g)) {
-      if (!NOT_PANEL_METHODS.has(name) && !found.has(name)) found.set(name, file);
+    const text = read(file);
+    for (const re of METHOD_NAME) {
+      for (const [, name] of text.matchAll(re)) {
+        if (!NOT_PANEL_METHODS.has(name) && !found.has(name)) found.set(name, file);
+      }
     }
   }
   return found;
 }
+
+/** A page's injected API may drop the prefix (`storage_usage` is `sandbox_storage_usage`). */
+const known = (name: string) => name in SANDBOX_PANEL_METHODS || name in CONTRACT || `sandbox_${name}` in SANDBOX_PANEL_METHODS;
 
 describe("sandbox method list", () => {
   it("pairs every catalog method with api_contract.json, same parameters", () => {
@@ -58,10 +77,21 @@ describe("sandbox method list", () => {
   });
 
   it("every_method_a_page_calls_is_in_the_catalog", () => {
-    const missing = [...namesThePagesCall()]
-      .filter(([name]) => !(name in SANDBOX_PANEL_METHODS) && !(name in CONTRACT))
-      .map(([name, file]) => `${name} (${file})`);
+    const found = namesThePagesCall();
+    // The scan still sees the names it was written for.
+    for (const name of ["sandbox_kube_overview", "wsl_open_settings", "walls_update_wsl", "walls_enable_wsl", "appdata_sweep", "restore_copy"]) {
+      expect(found.has(name), name).toBe(true);
+    }
+    const missing = [...found].filter(([name]) => !known(name)).map(([name, file]) => `${name} (${file})`);
     expect(missing).toEqual([]);
+  });
+
+  it("carries the late pages' methods with their own params", () => {
+    expect(SANDBOX_PANEL_METHODS.sandbox_metrics).toEqual(["row_ids", "since=0", "range=''"]);
+    expect(SANDBOX_PANEL_METHODS.sandbox_pods).toEqual(["row_id"]);
+    expect(SANDBOX_PANEL_METHODS.sandbox_set_limits).toEqual(["row_id", "limits", "force=False"]);
+    expect(SANDBOX_PANEL_METHODS.sandbox_copy_out).toEqual(["row_id", "path", "dry_run=False"]);
+    expect(SANDBOX_PANEL_METHODS.wsl_open_settings).toEqual([]);
   });
 
   it("names the Kubernetes pane's methods as the pane calls them", () => {
@@ -82,10 +112,12 @@ describe("sandbox method list", () => {
     expect(keys).toEqual([...keys].sort());
   });
 
-  it("is named sandbox_* with api_contract.json-style parameters", () => {
+  it("is named sandbox_* / walls_* / wsl_* with api_contract.json-style parameters", () => {
     for (const [name, params] of Object.entries(SANDBOX_PANEL_METHODS)) {
-      expect(name).toMatch(/^sandbox_[a-z_]+$/);
+      expect(name).toMatch(/^(sandbox|walls|wsl)_[a-z_]+$/);
       for (const p of params) expect(p).toMatch(/^[a-z_]+(=.+)?$/);
+    }
+  });
     }
   });
 

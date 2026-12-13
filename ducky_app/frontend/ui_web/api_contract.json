@@ -1614,12 +1614,16 @@
  ],
  "sandbox_metrics": [
   "row_ids",
-  "since=0"
+  "since=0",
+  "range=''"
  ],
  "sandbox_open_folder": [
   "conv_id"
  ],
  "sandbox_overview": [],
+ "sandbox_pods": [
+  "row_id"
+ ],
  "sandbox_preview": [
   "row_id"
  ],
@@ -1643,6 +1647,11 @@
   "backup_id",
   "generation"
  ],
+ "sandbox_restore_copy": [
+  "backup_id",
+  "target_project",
+  "generation"
+ ],
  "sandbox_revisions": [
   "cursor=''",
   "limit=100"
@@ -1661,6 +1670,11 @@
  ],
  "sandbox_set_budget": [
   "patch"
+ ],
+ "sandbox_set_limits": [
+  "row_id",
+  "limits",
+  "force=False"
  ],
  "sandbox_settings_get": [],
  "sandbox_settings_set": [
@@ -1686,6 +1700,7 @@
   "ids"
  ],
  "sandbox_storage_preview": [],
+ "sandbox_storage_usage": [],
  "sandbox_terminals": [
   "row_id=''"
  ],
@@ -2265,6 +2280,13 @@
   "conv_id",
   "timeout=2.0"
  ],
+ "walls_allow_apparmor": [],
+ "walls_allow_local": [
+  "conv_id",
+  "on"
+ ],
+ "walls_enable_wsl": [],
+ "walls_update_wsl": [],
  "window_box": [
   "hwnd"
  ],
@@ -2294,5 +2316,6 @@
  "write_project_file": [
   "relative_path",
   "content"
- ]
+ ],
+ "wsl_open_settings": []
 }

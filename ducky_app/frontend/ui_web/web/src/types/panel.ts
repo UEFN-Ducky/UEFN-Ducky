@@ -6,10 +6,12 @@ import type { ActionResult, ComposeInputs, ComposePreview, ServiceAction } from 
 import type { SandboxRules } from "../views/sandbox/DetailsPane";
 import type { CopyResult, InspectDir, InspectFile } from "../views/sandbox/InspectPane";
 import type { KubeApi } from "../views/sandbox/KubernetesPane";
-import type { BudgetPatch } from "../views/sandbox/LimitsPopover";
+import type { BudgetPatch, SetLimits } from "../views/sandbox/LimitsPopover";
 import type { RunImageApi } from "../views/sandbox/RunImage";
+import type { MetricsFetch, PodFigure } from "../views/sandbox/StatsPane";
 import type { StorageApi } from "../views/sandbox/StoragePage";
 import type { OpenSandboxShell } from "../views/sandbox/TerminalTab";
+import type { VolumesApi } from "../views/sandbox/VolumesPage";
 
 export type AgentMode = "ask" | "plan" | "agent";
 
@@ -1280,6 +1282,8 @@ export interface SandboxRefusal {
   fix?: string;
   /** The current generation, when known (stale_generation always has it). */
   generation?: number;
+  /** A question to confirm; the call is sent again with force (sandbox_set_limits). */
+  ask?: string;
 }
 
 /** Every sandbox dashboard reply: the payload with ok/generation, or a refusal. `version`
@@ -1356,6 +1360,8 @@ export interface SandboxBudget {
   cpus: number;
   used_memory_mb?: number;
   used_cpus?: number;
+  /** Who holds this budget's cap (S6.14); absent = not known yet. */
+  enforced_by?: SandboxLimits["enforced_by"];
 }
 
 /** sandbox_overview: engine, wall and budgets. A stopped engine still lists saved rows. */
@@ -1371,6 +1377,9 @@ export interface SandboxOverview {
   supports: SandboxActionName[];
   /** What this caller may do; a missing one answers `forbidden`. */
   permissions: SandboxPermission[];
+  /** S6.14's cap level; anything below "total" comes with `caps_why`. */
+  level?: string;
+  caps_why?: { why: string; fix?: string };
 }
 
 export type SandboxPermission = "view" | "act" | "settings" | "terminal" | "transfer" | "backup" | "restore" | "recover";
@@ -5135,7 +5144,9 @@ export interface PanelApi {
   sandbox_checks?(): Promise<SandboxReply<{ checks: SandboxCheck[] }>>;
   sandbox_logs?(row_id: string, cursor?: string, limit?: number): Promise<SandboxReply<SandboxPage<SandboxLogLine>>>;
   sandbox_terminals?(row_id?: string): Promise<SandboxReply<{ terminals: SandboxTerminal[] }>>;
-  sandbox_metrics?(row_ids: string[], since?: number): Promise<SandboxReply<{ series: Record<string, SandboxMetricPoint[]> }>>;
+  /** `range` is 10m, 1h or 24h (StatsPane); the reply's `history_note` says how long history is kept. */
+  sandbox_metrics?: MetricsFetch;
+  sandbox_pods?(row_id: string): Promise<SandboxReply<{ pods: PodFigure[] }>>;
   sandbox_action?(row_id: string, action: SandboxActionName, generation: number): Promise<SandboxReply<{ job: SandboxJob }>>;
   sandbox_preview?(row_id: string): Promise<SandboxReply<{ preview: SandboxPreview }>>;
   sandbox_transfer?(row_id: string, direction: "in" | "out", host_path: string, guest_path: string): Promise<SandboxReply<{ job: SandboxJob }>>;
@@ -5177,6 +5188,17 @@ export interface PanelApi {
   sandbox_copy_out?(row_id: string, path: string, dry_run?: boolean): Promise<SandboxAnswer<CopyResult>>;
   sandbox_storage_preview?: StorageApi["storage_preview"];
   sandbox_storage_apply?: StorageApi["storage_apply"];
+  sandbox_storage_usage?: StorageApi["storage_usage"];
+  sandbox_restore_copy?: VolumesApi["restore_copy"];
+  /** Per-row caps; a refusal with `ask` is confirmed and sent again with force. */
+  sandbox_set_limits?: SetLimits;
+  // The person's own clicks (S8.5, S5.4, S3.13, S8.35): panel methods, never agent tools.
+  walls_enable_wsl?(): Promise<{ ok: boolean; restart_needed?: boolean; error?: string }>;
+  walls_allow_apparmor?(): Promise<{ ok: boolean; error?: string }>;
+  walls_allow_local?(conv_id: string, on: boolean): Promise<{ ok: boolean; local_servers?: boolean; restart?: string[]; error?: string }>;
+  walls_update_wsl?(): Promise<SandboxAnswer<object>>;
+  /** A `not_found` refusal means WSL Settings isn't installed. */
+  wsl_open_settings?(): Promise<SandboxAnswer<object>>;
   /** Dispatch a plugin panel RPC registered via ``api.register_panel_rpc``. */
   plugin_call?(
     plugin_id: string,

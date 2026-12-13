@@ -22,7 +22,7 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_checks: [],
   sandbox_logs: ["row_id", "cursor=''", "limit=500"],
   sandbox_terminals: ["row_id=''"],
-  sandbox_metrics: ["row_ids", "since=0"],
+  sandbox_metrics: ["row_ids", "since=0", "range=''"],
   sandbox_action: ["row_id", "action", "generation"],
   sandbox_preview: ["row_id"],
   sandbox_transfer: ["row_id", "direction", "host_path", "guest_path"],
@@ -69,6 +69,18 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_copy_out: ["row_id", "path", "dry_run=False"],
   sandbox_storage_preview: [],
   sandbox_storage_apply: ["preview_id", "ids"],
+  // StatsPane (S8.27/S8.33c, props), LimitsPopover (S8.28), StoragePage / VolumesPage (S8.40):
+  // the page APIs drop the `sandbox_` prefix (`storage_usage`, `restore_copy`).
+  sandbox_pods: ["row_id"],
+  sandbox_set_limits: ["row_id", "limits", "force=False"],
+  sandbox_storage_usage: [],
+  sandbox_restore_copy: ["backup_id", "target_project", "generation"],
+  // The person's own clicks (SandboxSection, CheckDialog): never agent tools.
+  walls_enable_wsl: [],
+  walls_allow_apparmor: [],
+  walls_allow_local: ["conv_id", "on"],
+  walls_update_wsl: [],
+  wsl_open_settings: [],
 } as const satisfies Record<string, readonly string[]>;
 
 /** Reply versions this page understands; a reply's `version` absent = 1. */
