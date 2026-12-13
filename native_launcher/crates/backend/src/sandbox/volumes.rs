@@ -4,6 +4,10 @@
 //! the data: clear and a deleted chat move it to the owner's retained list, and the index lives
 //! in its own file so it outlives the chat. Only a local person deletes a volume, through a
 //! short-lived confirmation bound to the owner, generation and revision, rechecked under lock.
+//!
+//! A restored copy ([`Volumes::register_restored`]) is retained data in the same index. A
+//! cutover ([`Volumes::cut_over`]) makes the declared volume resolve to the copy's engine
+//! volume and keeps the old engine volume as a retained rollback entry; nothing is deleted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, Hasher};
@@ -93,6 +97,29 @@ pub struct Confirmation {
     pub expires: u64,
 }
 
+/// Why a retained entry that no stack declares is in the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// A verified restored copy, not used by any service yet.
+    Restored,
+    /// The engine volume a declared volume used before a cutover, kept for rollback.
+    Rollback,
+}
+
+/// The record of a restored copy or a rollback volume. Such an entry's `key.name` is its own
+/// engine name (never a declarable name), so no stack mounts it by accident.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    pub role: Role,
+    /// The declared volume name its data belongs to.
+    pub of: String,
+    /// Restored: the engine volume it was restored from. Rollback: the one that replaced it.
+    pub from: String,
+    /// The declared volume's generation when this was recorded.
+    pub generation: u64,
+}
+
 struct Pending {
     chat: String,
     engine: String,
@@ -105,6 +132,12 @@ struct Pending {
 struct Index {
     volumes: BTreeMap<String, Volume>,
     binds: BTreeSet<Bind>,
+    /// Engine name -> why that retained entry exists (restored copies, rollback volumes).
+    #[serde(default)]
+    links: BTreeMap<String, Link>,
+    /// Canonical engine name of a declared volume -> the engine volume it uses since a cutover.
+    #[serde(default)]
+    resolved: BTreeMap<String, String>,
     #[serde(skip)]
     pending: BTreeMap<String, Pending>,
 }
@@ -206,15 +239,18 @@ impl Volumes {
         }
         let mut ix = self.lock();
         for key in &keys {
-            if let Some(v) = ix.volumes.get(&engine_name(key)) {
+            if let Some(v) = ix.volumes.get(&Self::current(&ix, key)) {
                 if v.key != *key || v.kind != kind {
+                    if ix.links.contains_key(&v.engine) && v.key.chat == key.chat && v.key.project == key.project {
+                        return Err(format!("volume {}: {} holds kept data under that name; switch to it or delete it first", key.name, v.engine));
+                    }
                     return Err(format!("volume {} collides with another owner's volume; rename it", key.name));
                 }
             }
         }
         let mut out = BTreeMap::new();
         for key in keys {
-            let engine = engine_name(&key);
+            let engine = Self::current(&ix, &key);
             let v = ix.volumes.entry(engine.clone()).or_insert_with(|| Volume {
                 key: key.clone(), kind, engine: engine.clone(), generation: 1, revision: 1,
                 mounts: BTreeSet::new(), dependents: BTreeSet::new(), last_used: now, size: None, state: State::Attached,
@@ -239,11 +275,129 @@ impl Volumes {
     fn find<'a>(ix: &'a Index, chat: &str, project: &str, name: &str) -> Result<&'a Volume, String> {
         owner_ok(chat, project)?;
         let key = VolumeKey { chat: chat.into(), project: project.into(), name: name.into() };
-        match ix.volumes.get(&engine_name(&key)) {
+        match ix.volumes.get(&Self::current(ix, &key)) {
             None => Err(format!("{project}/{name} is not a declared volume of this chat")),
             Some(v) if v.key != key => Err(format!("{project}/{name}: ownership is unclear; access is blocked")),
             Some(v) => Ok(v),
         }
+    }
+
+    /// The engine volume a declared key uses now: its canonical name, or a cutover's copy.
+    fn current(ix: &Index, key: &VolumeKey) -> String {
+        let canonical = engine_name(key);
+        ix.resolved.get(&canonical).cloned().unwrap_or(canonical)
+    }
+
+    /// [`Self::find`], or the owner's restored copy / rollback volume named by its engine name.
+    fn find_any<'a>(ix: &'a Index, chat: &str, project: &str, name: &str) -> Result<&'a Volume, String> {
+        match ix.volumes.get(name).filter(|_| ix.links.contains_key(name)) {
+            None => Self::find(ix, chat, project, name),
+            Some(v) => {
+                owner_ok(chat, project)?;
+                if v.key.chat == chat && v.key.project == project {
+                    Ok(v)
+                } else {
+                    Err(format!("{project}/{name}: ownership is unclear; access is blocked"))
+                }
+            }
+        }
+    }
+
+    /// Why `engine` is kept, when it is a restored copy or a rollback volume.
+    pub fn link(&self, engine: &str) -> Option<Link> {
+        self.lock().links.get(engine).cloned()
+    }
+
+    /// Record a verified restored copy as retained data: `copy_engine` is the new engine
+    /// volume, `from_engine` the indexed volume its backup came from, `chat`/`project` who it
+    /// was restored for, `generation` the source volume's [`Volume::generation`] then.
+    /// Registering the same copy again is a no-op; any other clash is refused.
+    pub fn register_restored(&self, copy_engine: &str, from_engine: &str, chat: &str, project: &str, generation: u64, now: u64) -> Result<(), String> {
+        owner_ok(chat, project)?;
+        if copy_engine.trim().is_empty() {
+            return Err("a restored copy needs its engine volume name".into());
+        }
+        let mut guard = self.lock();
+        let ix = &mut *guard;
+        let src = ix.volumes.get(from_engine).ok_or_else(|| format!("{from_engine} is not a volume in the index"))?;
+        if src.key.chat != chat {
+            return Err(format!("{from_engine} belongs to another owner; access is blocked"));
+        }
+        let of = ix.links.get(from_engine).map_or_else(|| src.key.name.clone(), |l| l.of.clone());
+        let link = Link { role: Role::Restored, of, from: from_engine.into(), generation };
+        let key = VolumeKey { chat: chat.into(), project: project.into(), name: copy_engine.into() };
+        if let Some(have) = ix.volumes.get(copy_engine) {
+            return if have.key == key && ix.links.get(copy_engine) == Some(&link) { Ok(()) } else { Err(format!("{copy_engine} is already a volume in the index")) };
+        }
+        let copy = Volume {
+            key, kind: src.kind, engine: copy_engine.into(), generation: 1, revision: 1,
+            mounts: BTreeSet::new(), dependents: BTreeSet::new(), last_used: now, size: None, state: State::Retained,
+        };
+        ix.volumes.insert(copy_engine.into(), copy);
+        ix.links.insert(copy_engine.into(), link);
+        if let Err(e) = self.save(ix) {
+            ix.volumes.remove(copy_engine);
+            ix.links.remove(copy_engine);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Point a STOPPED declared volume at a restored copy. `volume_id` is the engine name the
+    /// declared volume uses now (`Volume::engine`), `copy_id` a copy from
+    /// [`Self::register_restored`] (or the rollback volume, to switch back), `generation` the
+    /// declared volume's own [`Volume::generation`] as the caller last saw it. Afterwards the
+    /// declared name mounts the copy's engine volume, and the old engine volume stays in the
+    /// index as a retained [`Role::Rollback`] entry. No engine call, nothing deleted. Any
+    /// refusal (unknown id, stale generation, live mount or dependent, a copy of another
+    /// owner, project or volume) changes nothing.
+    pub fn cut_over(&self, volume_id: &str, copy_id: &str, generation: u64) -> Result<(), String> {
+        let mut guard = self.lock();
+        let ix = &mut *guard;
+        let view: &Index = ix;
+        let cur = view.volumes.get(volume_id).filter(|v| !view.links.contains_key(volume_id) && Self::current(view, &v.key) == volume_id).ok_or_else(|| format!("{volume_id} is not a declared volume"))?;
+        if cur.generation != generation {
+            return Err(format!("{} changed since you looked; nothing was switched", cur.key.name));
+        }
+        if !cur.mounts.is_empty() || !cur.dependents.is_empty() {
+            return Err(format!("{} is in use by {:?}; stop it first", cur.key.name, cur.mounts.iter().chain(&cur.dependents).collect::<Vec<_>>()));
+        }
+        let (Some(copy), Some(link)) = (view.volumes.get(copy_id), view.links.get(copy_id)) else {
+            return Err(format!("{copy_id} is not a registered restored copy"));
+        };
+        if copy.key.chat != cur.key.chat || copy.key.project != cur.key.project || link.of != cur.key.name || copy.kind != cur.kind {
+            return Err(format!("{copy_id} is not a restored copy of {}/{} for this owner", cur.key.project, cur.key.name));
+        }
+        if !copy.mounts.is_empty() || !copy.dependents.is_empty() {
+            return Err(format!("{copy_id} is in use; stop it first"));
+        }
+        let key = cur.key.clone();
+        let before = (ix.volumes.clone(), ix.links.clone(), ix.resolved.clone());
+        let mut old = ix.volumes.remove(volume_id).expect("checked");
+        let mut new = ix.volumes.remove(copy_id).expect("checked");
+        ix.links.remove(copy_id);
+        new.key = key.clone();
+        new.generation = old.generation + 1;
+        new.revision = old.revision + 1;
+        new.state = old.state;
+        new.last_used = old.last_used;
+        ix.links.insert(volume_id.into(), Link { role: Role::Rollback, of: key.name.clone(), from: copy_id.into(), generation: old.generation });
+        old.key.name = volume_id.into();
+        old.state = State::Retained;
+        old.revision += 1;
+        ix.volumes.insert(volume_id.into(), old);
+        ix.volumes.insert(copy_id.into(), new);
+        let canonical = engine_name(&key);
+        if canonical == copy_id {
+            ix.resolved.remove(&canonical);
+        } else {
+            ix.resolved.insert(canonical, copy_id.into());
+        }
+        if let Err(e) = self.save(ix) {
+            (ix.volumes, ix.links, ix.resolved) = before;
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn find_mut<'a>(ix: &'a mut Index, chat: &str, project: &str, name: &str) -> Result<&'a mut Volume, String> {
@@ -355,7 +509,7 @@ impl Volumes {
         }
         let mut ix = self.lock();
         ix.pending.retain(|_, p| p.expires >= now);
-        let v = Self::find(&ix, chat, project, name)?;
+        let v = Self::find_any(&ix, chat, project, name)?;
         if !v.mounts.is_empty() || !v.dependents.is_empty() {
             return Err(format!("{project}/{name} is in use by {:?}; stop it first", v.mounts.iter().chain(&v.dependents).collect::<Vec<_>>()));
         }
@@ -400,6 +554,8 @@ impl Volumes {
         }
         engine.remove(&p.engine)?;
         ix.volumes.remove(&p.engine);
+        ix.links.remove(&p.engine);
+        ix.resolved.retain(|_, engine| *engine != p.engine);
         self.save(&ix)
     }
 }
@@ -570,5 +726,123 @@ mod tests {
         assert!(vols.confirm_delete(Actor::LocalPerson, CHAT, &c.token, &down, 23).unwrap_err().contains("not running"));
         assert_eq!(fake.get(&engine).as_deref(), Some("orders:1,2,3"));
         assert_eq!(vols.list(CHAT).len(), 1);
+    }
+
+    /// `shop/db` with a registered restored copy `r-17` holding other rows.
+    fn shop_with_copy(vols: &Volumes, fake: &Fake) -> String {
+        let engine = shop(vols, fake);
+        fake.put("r-17", "orders:1,2");
+        vols.register_restored("r-17", &engine, CHAT, "shop", 1, 2).unwrap();
+        engine
+    }
+
+    #[test]
+    fn cut_over_mounts_the_copy_and_keeps_the_old_volume() {
+        let (vols, fake) = (Volumes::in_memory(), Fake::new());
+        let engine = shop_with_copy(&vols, &fake);
+        assert_eq!(vols.link("r-17").unwrap().role, Role::Restored);
+        vols.register_restored("r-17", &engine, CHAT, "shop", 1, 3).unwrap(); // same copy again: no-op
+        assert_eq!(vols.list(CHAT).len(), 2);
+        vols.cut_over(&engine, "r-17", 1).unwrap();
+        // `up`: declare then mount resolve to the copy.
+        assert_eq!(vols.declare(CHAT, "shop", Kind::Volume, &db(), 4).unwrap()["db"], "r-17");
+        let mounted = vols.mount(CHAT, "shop", "db", "c1", "shop", 5).unwrap();
+        assert_eq!(fake.get(&mounted).as_deref(), Some("orders:1,2"));
+        let v = vols.access(CHAT, "shop", "db").unwrap();
+        assert_eq!((v.engine.as_str(), v.generation, v.state), ("r-17", 2, State::Attached));
+        assert_eq!(vols.link("r-17"), None);
+        vols.unmount(&mounted, "c1").unwrap();
+        // The old engine volume: still listed, retained, marked for rollback, data untouched.
+        let old = vols.list(CHAT).into_iter().find(|v| v.engine == engine).expect("old volume listed");
+        assert_eq!(old.state, State::Retained);
+        let link = vols.link(&engine).unwrap();
+        assert_eq!((link.role, link.of.as_str(), link.from.as_str()), (Role::Rollback, "db", "r-17"));
+        assert_eq!(fake.get(&engine).as_deref(), Some("orders:1,2,3"));
+        // Switch back (undo), with the service stopped.
+        vols.down(CHAT, "shop", 6).unwrap();
+        vols.cut_over("r-17", &engine, 2).unwrap();
+        assert_eq!(vols.mount(CHAT, "shop", "db", "c2", "shop", 7).unwrap(), engine);
+        assert_eq!(vols.link("r-17").unwrap().role, Role::Rollback);
+    }
+
+    #[test]
+    fn cut_over_refusals_leave_the_index_byte_identical() {
+        let path = std::env::temp_dir().join(format!("ducky-volumes-cutover-refuse-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (vols, fake) = (Volumes::open(&path).unwrap(), Fake::new());
+        let engine = shop_with_copy(&vols, &fake);
+        // Copies that must never fit shop/db: another volume's, another project's, another owner's.
+        let cache = vols.declare(CHAT, "shop", Kind::Volume, &json!({"cache": null}), 3).unwrap()["cache"].clone();
+        vols.register_restored("r-cache", &cache, CHAT, "shop", 1, 3).unwrap();
+        vols.register_restored("r-blog", &engine, CHAT, "blog", 1, 3).unwrap();
+        let other = vols.declare("chat-2", "shop", Kind::Volume, &db(), 3).unwrap()["db"].clone();
+        vols.register_restored("r-other", &other, "chat-2", "shop", 1, 3).unwrap();
+        assert!(vols.register_restored("r-steal", &engine, "chat-2", "shop", 1, 3).unwrap_err().contains("another owner"));
+        assert!(vols.register_restored("r-none", "no-such-volume", CHAT, "shop", 1, 3).is_err());
+        assert!(vols.register_restored(&cache, &engine, CHAT, "shop", 1, 3).unwrap_err().contains("already"));
+        let disk = || std::fs::read(&path).unwrap();
+        let before = disk();
+        let refused = |volume: &str, copy: &str, generation: u64, word: &str| {
+            let error = vols.cut_over(volume, copy, generation).unwrap_err();
+            assert!(error.contains(word), "{volume} -> {copy}: {error}");
+        };
+        refused(&engine, "r-17", 7, "changed"); // stale generation
+        refused("no-such-volume", "r-17", 1, "not a declared volume");
+        refused("r-17", "r-17", 1, "not a declared volume"); // a copy is not a declared volume
+        refused(&engine, "r-nope", 1, "not a registered restored copy");
+        refused(&engine, &cache, 1, "not a registered restored copy"); // a declared volume is not a copy
+        refused(&engine, "r-cache", 1, "not a restored copy of shop/db");
+        refused(&engine, "r-blog", 1, "not a restored copy of shop/db");
+        refused(&engine, "r-other", 1, "not a restored copy of shop/db");
+        assert_eq!(disk(), before, "a refusal writes nothing");
+        // A live mount or dependent: the service is not stopped.
+        vols.mount(CHAT, "shop", "db", "c1", "shop", 4).unwrap();
+        let running = disk();
+        refused(&engine, "r-17", 1, "stop it first");
+        assert_eq!(disk(), running);
+        vols.unmount(&engine, "c1").unwrap(); // container gone, stack still a dependent
+        let half = disk();
+        refused(&engine, "r-17", 1, "stop it first");
+        assert_eq!(disk(), half);
+        assert_ne!(running, half);
+        assert_eq!(vols.access(CHAT, "shop", "db").unwrap().engine, engine);
+        assert_eq!(fake.get(&engine).as_deref(), Some("orders:1,2,3"));
+        // A stack cannot declare or mount a copy, by its id or by a name that lands on it.
+        assert!(vols.mount(CHAT, "shop", "r-17", "c9", "shop", 5).is_err());
+        vols.register_restored("ducky-vol-chat-1.shop.db-copy-9", &engine, CHAT, "shop", 1, 5).unwrap();
+        let listed = disk();
+        assert!(vols.declare(CHAT, "shop", Kind::Volume, &json!({"db-copy-9": null}), 6).unwrap_err().contains("kept data"));
+        assert!(vols.mount(CHAT, "shop", "db-copy-9", "c9", "shop", 6).is_err());
+        assert_eq!(disk(), listed);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn cut_over_holds_after_reopening_the_index() {
+        let path = std::env::temp_dir().join(format!("ducky-volumes-cutover-reopen-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let fake = Fake::new();
+        let engine = {
+            let vols = Volumes::open(&path).unwrap();
+            let engine = shop_with_copy(&vols, &fake);
+            vols.cut_over(&engine, "r-17", 1).unwrap();
+            engine
+        };
+        let vols = Volumes::open(&path).unwrap();
+        assert_eq!(vols.declare(CHAT, "shop", Kind::Volume, &db(), 9).unwrap()["db"], "r-17");
+        assert_eq!(vols.mount(CHAT, "shop", "db", "c1", "shop", 10).unwrap(), "r-17");
+        let old = vols.list(CHAT).into_iter().find(|v| v.engine == engine).expect("old volume listed");
+        assert_eq!(old.state, State::Retained);
+        assert_eq!(vols.link(&engine).unwrap().role, Role::Rollback);
+        // The rollback volume is the person's to delete by its own name; the live data stays.
+        let c = vols.request_delete(Actor::LocalPerson, CHAT, "shop", &engine, 11).unwrap();
+        assert_eq!(c.engine, engine);
+        vols.confirm_delete(Actor::LocalPerson, CHAT, &c.token, &fake, 12).unwrap();
+        assert_eq!(fake.get("r-17").as_deref(), Some("orders:1,2"));
+        assert_eq!(vols.access(CHAT, "shop", "db").unwrap().engine, "r-17");
+        // An index written before cutovers existed still opens.
+        std::fs::write(&path, r#"{"volumes": {}, "binds": []}"#).unwrap();
+        assert!(Volumes::open(&path).unwrap().list(CHAT).is_empty());
+        std::fs::remove_file(&path).unwrap();
     }
 }
