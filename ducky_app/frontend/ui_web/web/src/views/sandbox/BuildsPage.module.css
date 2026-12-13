@@ -1,0 +1,149 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.toolbar,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.form {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--border, currentColor);
+  border-radius: 6px;
+}
+
+.form label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.form .actions,
+.form .changed {
+  grid-column: 1 / -1;
+}
+
+.fieldError,
+.error {
+  color: var(--red);
+}
+
+.fix {
+  font-weight: 600;
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) 2fr;
+  gap: 8px;
+  min-height: 0;
+}
+
+.narrow .layout {
+  grid-template-columns: 1fr;
+}
+
+.list,
+.stages {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+}
+
+.row,
+.stages button {
+  display: flex;
+  width: 100%;
+  gap: 8px;
+  align-items: center;
+  text-align: left;
+}
+
+.row[aria-pressed="true"],
+.stages button[aria-pressed="true"] {
+  outline: 1px solid var(--blue);
+}
+
+[data-status="failed"] .badge,
+.row[data-status="failed"] .badge {
+  color: var(--red);
+}
+
+[data-status="succeeded"] .badge,
+[data-status="done"] .badge {
+  color: var(--green);
+}
+
+[data-status="running"] .badge {
+  color: var(--amber);
+}
+
+.tag {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.badge {
+  font-size: 0.85em;
+}
+
+.muted,
+.empty {
+  opacity: 0.7;
+}
+
+.detail {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 12px;
+  margin: 0;
+}
+
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--blue);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.lastGood {
+  margin: 0;
+}
+
+.log {
+  max-height: 320px;
+  overflow: auto;
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.log [data-stream="stderr"] {
+  color: var(--red);
+}
