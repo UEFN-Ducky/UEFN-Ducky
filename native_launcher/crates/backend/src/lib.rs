@@ -663,6 +663,9 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     let repos = Arc::new(store::http::Repos::new(app_data_dir()));
     let perf = tokio::spawn(perf::run(Arc::clone(&repos)));
     let api = api::Api::new(Arc::clone(&repos), api::methods());
+    // Walls, watchdog and PC check are connected before any program, server or terminal can
+    // start (else the wrapper refuses with `NO_RULES`). It only registers hooks: no blocking.
+    sandbox::start_up(&api);
     let out = LAUNCHER_OUT.get_or_init(stdout_writer).clone();
     let launcher = tokio::spawn(answer_launcher(Arc::clone(&api), calls, out));
     // This is the app process: its UEFN calls run the island watch, which alerts here.
@@ -997,6 +1000,18 @@ mod tests {
         let listening = serve.find("axum::serve(listener").expect("serve listens");
         assert!(on < listening, "the guard is on before the listener serves");
         assert!(on < serve.find("answer_launcher").expect("launcher calls"), "and before anything else starts");
+    }
+
+    #[test]
+    fn the_backend_connects_the_sandbox_at_start() {
+        let source = include_str!("lib.rs");
+        let code = &source[..source.find("\nmod tests {").expect("the tests module")];
+        let serve = &code[code.find("pub async fn serve(").expect("serve")..];
+        let call = "sandbox::start_up(&api)";
+        assert_eq!(code.matches("sandbox::start_up(").count(), 1, "connected exactly once");
+        let on = serve.find(call).expect("inside serve");
+        assert!(on < serve.find("axum::serve(listener").expect("serve listens"), "before the listener serves");
+        assert!(on < serve.find("answer_launcher").expect("launcher calls"), "before launcher calls are answered");
     }
 
     #[test]
