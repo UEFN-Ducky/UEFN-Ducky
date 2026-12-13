@@ -150,6 +150,20 @@ def test_desktop_database_caches_go_when_only_ducky_used_them(appdir: Path, tmp_
     assert sorted(p.name for p in apps.iterdir()) == ["mimeinfo.cache", "other.desktop"]
 
 
+@pytest.mark.xfail(reason="AppRun calls --remove-sandbox-vm once its owner wires S8.10", strict=False)
+def test_uninstall_asks_the_app_to_remove_the_sandbox_vm(appdir: Path, tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    called = tmp_path / "called.txt"
+    app = appdir / "usr" / "bin" / "uefn-ducky"
+    app.unlink()
+    app.write_text(f'#!/bin/sh\necho "$@" >> "{called.as_posix()}"\nexit 1\n', encoding="utf-8")
+    app.chmod(0o755)
+    _run(appdir, home, "--uninstall")
+    assert called.read_text(encoding="utf-8").split() == ["--remove-sandbox-vm"]
+    # A refused removal (exit 1: work running or saved data) never fails the uninstall or touches chats.
+    assert (home / ".local/share/UEFN-Ducky/chats/keep.json").is_file()
+
+
 def test_uninstall_without_integration_is_harmless(appdir: Path, tmp_path: Path) -> None:
     home = tmp_path / "empty"
     home.mkdir()

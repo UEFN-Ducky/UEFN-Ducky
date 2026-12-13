@@ -1,0 +1,535 @@
+//! What Ducky's sandbox VM takes on disk, and removing it (S8.10).
+//!
+//! `disk_usage` reads file sizes and, only when the machine already runs, `podman system df`:
+//! measuring never starts anything. `plan` lists what removal would do, only for Ducky's own
+//! machines (`ducky-<hash>`, `uefn-ducky-<id>-k8s`, Lima's `ducky-k8s`) and, on Linux, only
+//! IDs S6.17 verified as Ducky's. `refusal` says no while work runs or saved data has no
+//! verified recovery. The store and the recovery index are never in the plan.
+//!
+//! Callers: the panel's `sandbox_vm_remove` (the person's click), `ducky_self_care`'s storage
+//! report (`self_care_entry`) and each uninstaller via `UEFN-Ducky.exe --remove-sandbox-vm`.
+//! Everything here blocks: call it from `spawn_blocking` or a thread.
+#![allow(clippy::disallowed_methods)]
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+const MB: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Windows,
+    Linux,
+    MacOs,
+}
+
+/// Disk the sandbox VM takes, in MB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskUsage {
+    pub machine_mb: u64,
+    pub images_mb: u64,
+    pub k8s_mb: u64,
+}
+
+impl DiskUsage {
+    pub fn total_mb(&self) -> u64 {
+        self.machine_mb + self.images_mb + self.k8s_mb
+    }
+
+    /// `Sandbox VM: 3.4 GB (machine 1.2, images 2.2)`; the cluster only when it has one.
+    pub fn label(&self) -> String {
+        let gb = |mb: u64| format!("{:.1}", mb as f64 / 1024.0);
+        let mut parts = vec![format!("machine {}", gb(self.machine_mb)), format!("images {}", gb(self.images_mb))];
+        if self.k8s_mb > 0 {
+            parts.push(format!("cluster {}", gb(self.k8s_mb)));
+        }
+        format!("Sandbox VM: {} GB ({})", gb(self.total_mb()), parts.join(", "))
+    }
+}
+
+/// Bytes under `path` (a file or a folder), 0 when missing. Symlinks are not followed.
+pub fn size_of(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    std::fs::read_dir(path).map(|dir| dir.flatten().map(|e| size_of(&e.path())).sum()).unwrap_or(0)
+}
+
+/// Image bytes in MB from `podman system df --format json` (the `Images` row's `RawSize`).
+/// Unreadable output is 0.
+pub fn images_mb_from_df(json: &str) -> u64 {
+    let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(json.trim()) else { return 0 };
+    rows.iter()
+        .filter(|row| row["Type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("images")))
+        .filter_map(|row| row["RawSize"].as_u64())
+        .sum::<u64>()
+        / MB
+}
+
+/// The sandbox VM's sizes. `machine_disk` and `k8s_disk` are the machines' disk files or
+/// folders; `df` runs `podman system df --format json` and is only called when `running`
+/// (the machine already runs), so measuring never starts the VM.
+pub fn disk_usage(
+    machine_disk: &[PathBuf],
+    k8s_disk: &[PathBuf],
+    running: bool,
+    df: impl FnOnce() -> Option<String>,
+    size: impl Fn(&Path) -> u64,
+) -> DiskUsage {
+    let mb = |paths: &[PathBuf]| paths.iter().map(|p| size(p)).sum::<u64>() / MB;
+    let images_mb = if running { df().map(|j| images_mb_from_df(&j)).unwrap_or(0) } else { 0 };
+    DiskUsage { machine_mb: mb(machine_disk), images_mb, k8s_mb: mb(k8s_disk) }
+}
+
+// ---------------------------------------------------------------- may it go
+
+/// What stands in the way of removal right now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Blockers {
+    /// Projects or chats with a VM sandbox running (live work).
+    pub live: Vec<String>,
+    /// Saved data (volumes, retained boxes) without a verified recovery copy.
+    pub unrecovered: Vec<String>,
+    /// The machine's identity could not be confirmed as Ducky's.
+    pub identity_unsure: bool,
+}
+
+/// Why removal is refused now, or None when it may go.
+pub fn refusal(b: &Blockers) -> Option<String> {
+    if b.identity_unsure {
+        return Some("Ducky can't confirm the sandbox VM is its own, so it stays.".into());
+    }
+    if !b.live.is_empty() {
+        return Some(format!("Sandbox work is running ({}). Stop it first, then remove the sandbox VM.", b.live.join(", ")));
+    }
+    if !b.unrecovered.is_empty() {
+        return Some(format!(
+            "Saved sandbox data has no verified recovery copy ({}). Export or delete it first, then remove the sandbox VM.",
+            b.unrecovered.join(", ")
+        ));
+    }
+    None
+}
+
+/// The storage report's row and `ducky_self_care`'s offer: removal is offered only when
+/// nothing blocks it.
+pub fn self_care_entry(usage: &DiskUsage, blockers: &Blockers) -> Value {
+    let why_not = refusal(blockers);
+    let mut row = json!({
+        "name": "Sandbox VM",
+        "label": usage.label(),
+        "machine_mb": usage.machine_mb,
+        "images_mb": usage.images_mb,
+        "k8s_mb": usage.k8s_mb,
+        "total_mb": usage.total_mb(),
+    });
+    match why_not {
+        None if usage.total_mb() > 0 => row["offer"] = json!({"action": "sandbox_vm_remove", "label": "Remove the sandbox VM"}),
+        None => {}
+        Some(why) => row["kept"] = json!(why),
+    }
+    row
+}
+
+// ---------------------------------------------------------------- what goes
+
+/// Where Ducky's engine lives on this PC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Where {
+    pub os: Os,
+    /// Shared portable tools (`sandbox::paths::tools_root`).
+    pub tools_root: PathBuf,
+    /// This Ducky's data root (`app_data_dir`).
+    pub app_data: PathBuf,
+    /// macOS `LIMA_HOME` (`~/.ducky-lima`).
+    pub lima_home: PathBuf,
+    /// Ducky's machine (`engine::machine_name`), when one was made.
+    pub machine: Option<String>,
+    /// The cluster's machine (`cluster::machine_name` on Windows, `ducky-k8s` on macOS).
+    pub k8s_machine: Option<String>,
+    /// Linux: what S6.17 verified as Ducky's (nothing else is touched).
+    pub owned: Vec<Owned>,
+    /// Never deleted, nor any folder holding one: the store and the recovery index.
+    pub keep: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Owned {
+    Container(String),
+    Image(String),
+}
+
+impl Where {
+    /// Folders made only for the engine: Ducky's Podman home, the cluster's profile and Lima's home.
+    pub fn engine_folders(&self) -> Vec<PathBuf> {
+        match self.os {
+            Os::Windows => vec![self.app_data.join("podman"), self.app_data.join("vm").join("k8s")],
+            Os::MacOs => vec![self.lima_home.clone(), self.app_data.join("vm").join("k8s")],
+            Os::Linux => vec![self.app_data.join("vm").join("k8s")],
+        }
+    }
+
+    /// The machines' disks, for `disk_usage`.
+    pub fn machine_disk(&self) -> Vec<PathBuf> {
+        match (self.os, &self.machine) {
+            (Os::Windows, Some(_)) => vec![self.app_data.join("podman")],
+            (Os::MacOs, Some(name)) => vec![self.lima_home.join(name)],
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn k8s_disk(&self) -> Vec<PathBuf> {
+        match (self.os, &self.k8s_machine) {
+            (Os::MacOs, Some(name)) => vec![self.lima_home.join(name)],
+            (_, Some(_)) => vec![self.app_data.join("vm").join("k8s")],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// One removal step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Run { program: PathBuf, args: Vec<String>, env: Vec<(String, String)> },
+    RemoveDir(PathBuf),
+}
+
+fn hex(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// `ducky-` and 12 hex digits: `engine::machine_name`.
+pub fn is_duckys_machine(name: &str) -> bool {
+    name.strip_prefix("ducky-").is_some_and(|h| h.len() == 12 && hex(h))
+}
+
+/// `uefn-ducky-<id>-k8s` (`cluster::machine_name`) or macOS's `ducky-k8s`.
+pub fn is_duckys_cluster(name: &str) -> bool {
+    name == "ducky-k8s"
+        || name
+            .strip_prefix("uefn-ducky-")
+            .and_then(|rest| rest.strip_suffix("-k8s"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// A full or short Podman ID (12 to 64 lowercase hex digits).
+pub fn is_podman_id(id: &str) -> bool {
+    (12..=64).contains(&id.len()) && hex(id)
+}
+
+fn under(path: &Path, root: &Path) -> bool {
+    path.starts_with(root) && path != root
+}
+
+/// What removing everything does here, in order: machines first, then their folders.
+/// Refuses a name or ID that isn't Ducky's and a folder that is not under Ducky's own roots
+/// or that holds the store or the recovery index.
+pub fn plan(w: &Where) -> Result<Vec<Step>, String> {
+    let s = |v: &str| v.to_string();
+    let mut steps = Vec::new();
+    let podman_exe = w.tools_root.join("podman").join("podman.exe");
+    let limactl = w.tools_root.join("lima").join("bin").join("limactl");
+    let lima_env = vec![(s("LIMA_HOME"), w.lima_home.to_string_lossy().into_owned())];
+    match w.os {
+        Os::Windows => {
+            if let Some(name) = &w.machine {
+                if !is_duckys_machine(name) {
+                    return Err(format!("{name} is not Ducky's machine"));
+                }
+                let home = w.app_data.join("podman").to_string_lossy().into_owned();
+                let env = vec![(s("XDG_CONFIG_HOME"), home.clone()), (s("XDG_DATA_HOME"), home)];
+                steps.push(Step::Run { program: podman_exe.clone(), args: vec![s("machine"), s("rm"), s("-f"), name.clone()], env });
+            }
+            if let Some(name) = &w.k8s_machine {
+                if !is_duckys_cluster(name) {
+                    return Err(format!("{name} is not Ducky's cluster machine"));
+                }
+                // As cluster::podman_env: the cluster's machine lives in its own profile.
+                let k8s = w.app_data.join("vm").join("k8s");
+                let at = |sub: &str| k8s.join(sub).to_string_lossy().into_owned();
+                let env = vec![
+                    (s("USERPROFILE"), at("home")),
+                    (s("HOME"), at("home")),
+                    (s("XDG_DATA_HOME"), at("data")),
+                    (s("APPDATA"), at("appdata")),
+                ];
+                steps.push(Step::Run { program: podman_exe, args: vec![s("machine"), s("rm"), s("-f"), name.clone()], env });
+            }
+        }
+        Os::MacOs => {
+            for name in w.machine.iter().chain(&w.k8s_machine) {
+                if !is_duckys_machine(name) && !is_duckys_cluster(name) {
+                    return Err(format!("{name} is not Ducky's machine"));
+                }
+                steps.push(Step::Run { program: limactl.clone(), args: vec![s("delete"), s("-f"), name.clone()], env: lima_env.clone() });
+            }
+        }
+        Os::Linux => {
+            // No machine: only what S6.17 verified, containers before their images.
+            let mut owned = w.owned.clone();
+            owned.sort_by_key(|o| matches!(o, Owned::Image(_)));
+            for o in owned {
+                let (args, id) = match o {
+                    Owned::Container(id) => (vec![s("rm"), s("-f"), id.clone()], id),
+                    Owned::Image(id) => (vec![s("rmi"), s("-f"), id.clone()], id),
+                };
+                if !is_podman_id(&id) {
+                    return Err(format!("{id} is not a verified Podman ID"));
+                }
+                steps.push(Step::Run { program: PathBuf::from("podman"), args, env: Vec::new() });
+            }
+        }
+    }
+    for dir in w.engine_folders() {
+        let ours = under(&dir, &w.app_data) || (w.os == Os::MacOs && dir == w.lima_home && dir.ends_with(".ducky-lima"));
+        if !ours {
+            return Err(format!("{} is not one of Ducky's folders", dir.display()));
+        }
+        if w.keep.iter().any(|k| k.starts_with(&dir)) {
+            return Err(format!("{} holds saved data, so it stays", dir.display()));
+        }
+        steps.push(Step::RemoveDir(dir));
+    }
+    Ok(steps)
+}
+
+/// What a removal did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Removed {
+    pub done: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+impl Removed {
+    pub fn ok(&self) -> bool {
+        self.failed.is_empty()
+    }
+    pub fn to_json(&self) -> Value {
+        json!({"ok": self.ok(), "done": self.done, "failed": self.failed})
+    }
+}
+
+/// Removes the sandbox VM: refuses while `blockers` say no, then runs `plan(w)` through `run`
+/// (a program's exit, `Ok` when it succeeded) and `remove_dir`. A failed machine removal keeps
+/// the folders, so a machine is never left without its disk.
+pub fn remove_everything(
+    w: &Where,
+    blockers: &Blockers,
+    mut run: impl FnMut(&Path, &[String], &[(String, String)]) -> Result<(), String>,
+    mut remove_dir: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<Removed, String> {
+    if let Some(why) = refusal(blockers) {
+        return Err(why);
+    }
+    let mut out = Removed::default();
+    for step in plan(w)? {
+        match step {
+            Step::Run { program, args, env } => {
+                let what = format!("{} {}", program.file_name().unwrap_or_default().to_string_lossy(), args.join(" "));
+                match run(&program, &args, &env) {
+                    Ok(()) => out.done.push(what),
+                    Err(error) => out.failed.push(format!("{what}: {error}")),
+                }
+            }
+            Step::RemoveDir(dir) if out.ok() => match remove_dir(&dir) {
+                Ok(()) => out.done.push(format!("deleted {}", dir.display())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => out.failed.push(format!("{}: {error}", dir.display())),
+            },
+            Step::RemoveDir(dir) => out.failed.push(format!("{} kept: its machine is still there", dir.display())),
+        }
+    }
+    Ok(out)
+}
+
+/// Runs one engine program for `remove_everything`, Ducky's own environment plus `env`.
+pub fn run_program(program: &Path, args: &[String], env: &[(String, String)]) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).envs(env.iter().cloned()).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    // Already gone is the goal.
+    if text.contains("does not exist") || text.contains("no such") || text.contains("not found") {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const DF: &str = r#"[
+        {"Type":"Images","Total":3,"Active":1,"RawSize":2362232012,"RawReclaimable":0,"TotalCount":3},
+        {"Type":"Containers","Total":1,"Active":1,"RawSize":4096,"RawReclaimable":0,"TotalCount":1},
+        {"Type":"Local Volumes","Total":1,"Active":1,"RawSize":999999999,"RawReclaimable":0,"TotalCount":1}
+    ]"#;
+
+    fn win() -> Where {
+        Where {
+            os: Os::Windows,
+            tools_root: PathBuf::from("C:/Ducky/tools"),
+            app_data: PathBuf::from("C:/Ducky/data"),
+            lima_home: PathBuf::from("C:/unused/.ducky-lima"),
+            machine: Some("ducky-0123456789ab".into()),
+            k8s_machine: Some("uefn-ducky-1a2b3c4d-k8s".into()),
+            owned: Vec::new(),
+            keep: vec![PathBuf::from("C:/Ducky/data/sandbox-store"), PathBuf::from("C:/Ducky/data/recovery.json")],
+        }
+    }
+
+    fn mac() -> Where {
+        Where {
+            os: Os::MacOs,
+            tools_root: PathBuf::from("/t"),
+            app_data: PathBuf::from("/u/Library/Application Support/UEFN-Ducky"),
+            lima_home: PathBuf::from("/u/.ducky-lima"),
+            machine: Some("ducky-0123456789ab".into()),
+            k8s_machine: Some("ducky-k8s".into()),
+            owned: Vec::new(),
+            keep: Vec::new(),
+        }
+    }
+
+    fn args(steps: &[Step]) -> Vec<String> {
+        steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Run { args, .. } => Some(args.join(" ")),
+                Step::RemoveDir(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sizes_are_read_from_sample_df_json_and_the_disk_file() {
+        assert_eq!(images_mb_from_df(DF), 2252, "Images row only, volumes and containers apart");
+        assert_eq!(images_mb_from_df("not json"), 0);
+        let size = |p: &Path| if p.ends_with("podman") { 1258291200 } else { 0 };
+        let w = win();
+        let usage = disk_usage(&w.machine_disk(), &[], true, || Some(DF.into()), size);
+        assert_eq!(usage, DiskUsage { machine_mb: 1200, images_mb: 2252, k8s_mb: 0 });
+        assert_eq!(usage.label(), "Sandbox VM: 3.4 GB (machine 1.2, images 2.2)");
+    }
+
+    #[test]
+    fn size_of_sums_a_real_folder() {
+        let dir = std::env::temp_dir().join(format!("ducky-vm-size-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a"), [0u8; 10]).unwrap();
+        std::fs::write(dir.join("sub").join("b"), [0u8; 5]).unwrap();
+        assert_eq!(size_of(&dir), 15);
+        assert_eq!(size_of(&dir.join("missing")), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_started_just_to_measure() {
+        let asked = RefCell::new(false);
+        let usage = disk_usage(&win().machine_disk(), &win().k8s_disk(), false, || {
+            *asked.borrow_mut() = true;
+            Some(DF.into())
+        }, |_| 0);
+        assert!(!*asked.borrow(), "podman is never called while the machine is stopped");
+        assert_eq!(usage.images_mb, 0);
+    }
+
+    #[test]
+    fn only_duckys_own_machines_are_removed() {
+        let steps = plan(&win()).unwrap();
+        assert_eq!(args(&steps), ["machine rm -f ducky-0123456789ab", "machine rm -f uefn-ducky-1a2b3c4d-k8s"]);
+        let Step::Run { env, .. } = &steps[1] else { panic!() };
+        assert!(env.contains(&("APPDATA".into(), win().app_data.join("vm").join("k8s").join("appdata").to_string_lossy().into_owned())));
+        assert_eq!(args(&plan(&mac()).unwrap()), ["delete -f ducky-0123456789ab", "delete -f ducky-k8s"]);
+        for (machine, k8s) in [("podman-machine-default", "uefn-ducky-1a2b-k8s"), ("ducky-0123456789ab", "k8s"), ("ducky-XYZ", "ducky-k8s")] {
+            let mut w = win();
+            w.machine = Some(machine.into());
+            w.k8s_machine = Some(k8s.into());
+            assert!(plan(&w).is_err(), "{machine} / {k8s}");
+        }
+        let mut w = mac();
+        w.machine = Some("default".into());
+        assert!(plan(&w).is_err());
+    }
+
+    #[test]
+    fn only_verified_owned_ids_go() {
+        let mut w = win();
+        w.os = Os::Linux;
+        w.machine = None;
+        w.k8s_machine = None;
+        w.owned = vec![Owned::Image("abcdef0123456789".into()), Owned::Container("0123456789ab".into())];
+        assert_eq!(args(&plan(&w).unwrap()), ["rm -f 0123456789ab", "rmi -f abcdef0123456789"], "containers first");
+        for bad in ["alpine:latest", "abc", "--all", "ABCDEF0123456789"] {
+            w.owned = vec![Owned::Image(bad.into())];
+            assert!(plan(&w).is_err(), "{bad}");
+        }
+        w.owned.clear();
+        assert_eq!(plan(&w).unwrap(), [Step::RemoveDir(PathBuf::from("C:/Ducky/data/vm/k8s"))], "no system podman call");
+    }
+
+    #[test]
+    fn uninstall_preserves_retained_data() {
+        let w = win();
+        let steps = plan(&w).unwrap();
+        for step in &steps {
+            if let Step::RemoveDir(dir) = step {
+                assert!(w.keep.iter().all(|k| !k.starts_with(dir)), "{} holds kept data", dir.display());
+                assert!(dir.starts_with(&w.app_data) && dir != &w.app_data);
+            }
+        }
+        // Kept data inside an engine folder keeps the whole plan from running.
+        let mut inside = win();
+        inside.keep.push(PathBuf::from("C:/Ducky/data/podman/volumes-export"));
+        assert!(plan(&inside).unwrap_err().contains("saved data"));
+        // Saved data without a recovery copy refuses outright.
+        let blockers = Blockers { unrecovered: vec!["db volume".into()], ..Blockers::default() };
+        let ran = RefCell::new(0);
+        let out = remove_everything(&w, &blockers, |_, _, _| { *ran.borrow_mut() += 1; Ok(()) }, |_| Ok(()));
+        assert!(out.unwrap_err().contains("recovery"));
+        assert_eq!(*ran.borrow(), 0);
+    }
+
+    #[test]
+    fn removal_is_refused_while_a_vm_sandbox_runs() {
+        let blockers = Blockers { live: vec!["chat 1".into()], ..Blockers::default() };
+        let ran = RefCell::new(0);
+        let out = remove_everything(&win(), &blockers, |_, _, _| { *ran.borrow_mut() += 1; Ok(()) }, |_| Ok(()));
+        assert!(out.unwrap_err().contains("running"));
+        assert_eq!(*ran.borrow(), 0);
+        let unsure = Blockers { identity_unsure: true, ..Blockers::default() };
+        assert!(refusal(&unsure).is_some());
+        let usage = DiskUsage { machine_mb: 1200, images_mb: 0, k8s_mb: 0 };
+        assert!(self_care_entry(&usage, &blockers).get("offer").is_none());
+        assert_eq!(self_care_entry(&usage, &Blockers::default())["offer"]["action"], "sandbox_vm_remove");
+        assert!(self_care_entry(&DiskUsage::default(), &Blockers::default()).get("offer").is_none(), "nothing to remove");
+    }
+
+    #[test]
+    fn a_failed_machine_removal_keeps_its_folders() {
+        let deleted = RefCell::new(Vec::new());
+        let out = remove_everything(
+            &win(),
+            &Blockers::default(),
+            |_, args, _| if args.last().is_some_and(|n| n.ends_with("k8s")) { Err("busy".into()) } else { Ok(()) },
+            |dir| { deleted.borrow_mut().push(dir.to_path_buf()); Ok(()) },
+        )
+        .unwrap();
+        assert!(!out.ok());
+        assert!(deleted.borrow().is_empty());
+        let all = remove_everything(&win(), &Blockers::default(), |_, _, _| Ok(()), |_| Ok(())).unwrap();
+        assert!(all.ok());
+        assert_eq!(all.done.len(), 4);
+    }
+}

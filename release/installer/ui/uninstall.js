@@ -102,6 +102,8 @@
       $("done-sub").textContent = data.deleted
         ? "Thanks for trying it. Your chats, settings and project data were deleted too."
         : "Thanks for trying it. Your chats and settings are still on this PC, so a reinstall picks up where you left off.";
+      // `UEFN-Ducky.exe --remove-sandbox-vm`'s answer: kept says why (work running, saved data).
+      if (data.sandboxVmKept) $("done-sub").textContent += " The sandbox VM stayed: " + data.sandboxVmKept;
       show("done");
       return;
     }
