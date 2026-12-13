@@ -228,6 +228,11 @@ pub const SERVED: &[&str] = &[
     "sandbox_compose_services",
     "sandbox_compose_preview",
     "sandbox_compose_apply",
+    // Served through `connect_row_actions`, which sandbox/mod.rs calls.
+    "sandbox_action",
+    "sandbox_image_remove",
+    "sandbox_vm_start",
+    "sandbox_vm_stop",
     "sandbox_network_join",
     "sandbox_network_leave",
     "sandbox_processes",
@@ -262,10 +267,6 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_settings_get", "no panel arm over settings::load (sandbox/panel.rs over sandbox/settings.rs)"),
     ("sandbox_settings_set", "no whole-settings save with a generation check (sandbox/settings.rs)"),
     ("sandbox_vm_remove", "no panel adapter over the VM removal (sandbox/vm/uninstall.rs)"),
-    ("sandbox_vm_start", "connect_row_actions is not called (sandbox/mod.rs, over sandbox/actions.rs)"),
-    ("sandbox_vm_stop", "connect_row_actions is not called (sandbox/mod.rs, over sandbox/actions.rs)"),
-    ("sandbox_action", "connect_row_actions is not called (sandbox/mod.rs, over sandbox/actions.rs)"),
-    ("sandbox_image_remove", "connect_row_actions is not called (sandbox/mod.rs, over sandbox/actions.rs)"),
     ("sandbox_checks", "no list of past checks: check.rs has only sandbox_check and sandbox_check_result (sandbox/check.rs)"),
     ("sandbox_timeline", "no job timeline reader by job id (sandbox/events.rs)"),
     ("sandbox_diagnostic_preview", "no diagnostic bundle preview function (sandbox/capture.rs)"),
@@ -940,13 +941,56 @@ fn preview_with(chat: &str, root: &Path, inputs: &Value, dir: &Path, store: &Kep
     let facts = facts(&project);
     let req = compose_preview::Request { owner: chat, root, files: &files, profiles: &profiles, env: &[], resolved: &resolved, joined: &[] };
     let preview = compose_preview::preview(&req, &facts, dir, now);
-    let mut out = compose_preview::result(&preview);
     if let Some(id) = &preview.id {
         let changed = preview.services.iter().filter(|s| s.action != "unchanged").map(|s| (s.name.clone(), s.action)).collect();
         keep(store, id, Kept { chat: chat.to_string(), project, root: root.to_path_buf(), files, profiles, changed, expires: preview.expires_at }, now);
-        out["token"] = id.clone().into();
     }
-    out
+    page_preview(&preview)
+}
+
+/// The preview as `ComposeProject.tsx`'s `ComposePreview` reads it. `token` is "" when the
+/// preview found problems (nothing to apply). Fields the backend can't fill go out empty.
+fn page_preview(preview: &compose_preview::Preview) -> Value {
+    let (mut errors, mut conflicts, mut short) = (Vec::new(), Vec::new(), Vec::new());
+    for p in &preview.problems {
+        match p.kind {
+            "port" => conflicts.push(p.message.clone()),
+            "shortfall" => short.push(p.message.clone()),
+            // ponytail: problems carry no line number; 0 until compose_preview locates lines.
+            _ => errors.push(json!({"file": p.file.clone().unwrap_or_default(), "line": 0, "field": p.field.clone().or_else(|| p.service.clone()).unwrap_or_default(), "message": p.message})),
+        }
+    }
+    conflicts.extend(preview.outage.iter().map(|s| format!("{s} is interrupted while its dependency changes")));
+    let retained: Vec<&str> = preview.volumes.iter().filter_map(|v| v.strip_prefix("retain ")).collect();
+    let services: Vec<Value> = preview
+        .services
+        .iter()
+        .map(|s| {
+            let exposure: Vec<&String> = preview.ports.iter().filter(|p| p.contains(&format!("-> {}:", s.name))).collect();
+            let kept: Vec<&String> = s.mounts.iter().filter(|m| retained.contains(&m.as_str())).collect();
+            json!({
+                "name": s.name,
+                "change": if s.action == "stop" { "remove" } else { s.action },
+                "dependsOn": s.depends_on,
+                // ponytail: no image from/to in the plan yet.
+                "image": {},
+                "mounts": s.mounts,
+                "retainedData": kept,
+                "exposure": exposure,
+            })
+        })
+        .collect();
+    let mut note: Vec<String> = short.clone();
+    note.extend(preview.pending.iter().map(|p| format!("not checked yet: {p}")));
+    json!({
+        "ok": true,
+        "token": preview.id.clone().unwrap_or_default(),
+        "errors": errors,
+        "services": services,
+        "conflicts": conflicts,
+        // ponytail: free room isn't measured for the panel; fits = no shortfall found.
+        "capacity": {"memoryMb": 0, "cpus": 0, "fits": short.is_empty(), "note": (!note.is_empty()).then(|| note.join("; "))},
+    })
 }
 
 /// `sandbox_compose_apply(token)`: `ApplyResult`. `compose_preview::confirm` rechecks the
@@ -987,7 +1031,7 @@ fn apply_with(args: &Fields, dir: &Path, store: &KeptStore, now: u64, facts: imp
         });
         match started {
             Ok(job) => jobs.push(job),
-            Err(message) => return json!({"ok": false, "stale": false, "failure": {"service": service, "message": message, "irreversible": []}, "jobs": jobs}),
+            Err(message) => return json!({"ok": false, "stale": false, "failure": {"service": service, "message": message, "previousImageId": null, "currentImageId": null, "irreversible": []}, "jobs": jobs}),
         }
     }
     json!({"ok": true, "jobs": jobs})
@@ -2181,11 +2225,14 @@ mod tests {
         let resolved = json!({"name": "work", "services": {"web": {"image": "nginx:1.27"}, "db": {"image": "postgres:16"}}}).to_string();
         let inputs = json!({"files": ["work/compose.yaml"], "profiles": []});
         let store = KeptStore::default();
-        // Nothing running: learn db's planned hash, then preview again with db running as planned.
-        let first = preview_with("chat-a", &root, &inputs, &dir, &store, 100, |_, _| Ok(resolved.clone()), |_| roomy());
-        let db = first["services"].as_array().and_then(|s| s.iter().find(|s| s["name"] == "db")).cloned().unwrap_or_else(|| panic!("{first}"));
+        // Nothing running: learn db's planned hash (not in the answer), then preview again with db running as planned.
+        let model: Value = serde_json::from_str(&resolved).unwrap();
+        let files = [root.join("work").join("compose.yaml")];
+        let req = compose_preview::Request { owner: "chat-a", root: &root, files: &files, profiles: &[], env: &[], resolved: &model, joined: &[] };
+        let first = compose_preview::preview(&req, &roomy(), &scratch("compose-first"), 100);
+        let db = first.services.iter().find(|s| s.name == "db").unwrap_or_else(|| panic!("{first:?}"));
         let running = compose_preview::Facts {
-            current: [("db".to_string(), compose_preview::Running { hash: db["hash"].as_str().unwrap_or_default().into(), image_id: db["image_id"].as_str().map(String::from), ports: vec![] })].into(),
+            current: [("db".to_string(), compose_preview::Running { hash: db.hash.clone(), image_id: db.image_id.clone(), ports: vec![] })].into(),
             ..roomy()
         };
         let out = preview_with("chat-a", &root, &inputs, &dir, &store, 100, |_, _| Ok(resolved.clone()), |_| running.clone());
@@ -2202,6 +2249,72 @@ mod tests {
         // The production apply takes the one checked path.
         assert!(include_str!("panel.rs").contains(&["|change| project_services::submit(project_services::operations(), ", "project_services::checks(), change)"].concat()));
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The field names of `interface <name> { … }` in ComposeProject.tsx.
+    fn page_fields(name: &str) -> Vec<String> {
+        let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ducky_app/frontend/ui_web/web/src/views/sandbox/ComposeProject.tsx")).expect("ComposeProject.tsx");
+        let start = source.find(&format!("export interface {name} {{")).unwrap_or_else(|| panic!("no interface {name}"));
+        let body = &source[start..start + source[start..].find("\n}").unwrap()];
+        body.lines()
+            .skip(1)
+            .map(str::trim)
+            .filter(|l| !l.starts_with("/*") && !l.starts_with("*") && !l.starts_with("//"))
+            .filter_map(|l| l.split(':').next())
+            .map(|f| f.trim_end_matches('?').trim().to_string())
+            .filter(|f| !f.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn the_preview_answer_has_the_pages_field_names() {
+        use compose_preview::{Preview, Problem, ServicePlan};
+        let plan = |name: &str, action: &'static str| ServicePlan { name: name.into(), action, mounts: vec!["data".into()], networks: vec![], depends_on: vec!["db".into()], hash: String::new(), image_id: None };
+        let preview = Preview {
+            id: Some("p1".into()),
+            owner: "chat-a".into(),
+            project: "shop".into(),
+            expires_at: 9,
+            ok: true,
+            problems: vec![Problem { kind: "port", service: Some("web".into()), file: None, field: None, message: "8080 is taken".into() }],
+            pending: vec![],
+            services: vec![plan("web", "replace"), plan("old", "stop")],
+            outage: vec![],
+            volumes: vec!["retain data".into()],
+            ports: vec!["127.0.0.1:8080 -> web:80".into()],
+        };
+        let out = page_preview(&preview);
+        for field in page_fields("ComposePreview") {
+            assert!(out.get(&field).is_some(), "ComposePreview.{field} missing: {out}");
+        }
+        for field in page_fields("ServicePreview") {
+            assert!(out["services"][0].get(&field).is_some(), "ServicePreview.{field} missing: {out}");
+        }
+        assert_eq!(out["token"], "p1");
+        assert_eq!(out["services"][0]["change"], "replace", "the page reads change, not action");
+        assert_eq!(out["services"][1]["change"], "remove");
+        assert_eq!(out["services"][0]["exposure"], json!(["127.0.0.1:8080 -> web:80"]));
+        assert_eq!(out["services"][0]["retainedData"], json!(["data"]));
+        assert_eq!(out["conflicts"], json!(["8080 is taken"]));
+        assert!(out.get("action").is_none() && out["services"][0].get("action").is_none());
+    }
+
+    #[test]
+    fn an_apply_failure_has_the_pages_shape() {
+        let dir = scratch("compose-failure");
+        let store = KeptStore::default();
+        keep(&store, "t1", Kept { chat: "chat-a".into(), project: "shop".into(), root: dir.clone(), files: vec![dir.join("compose.yaml")], profiles: vec![], changed: vec![("web".into(), "create")], expires: 50 }, 1);
+        // An unknown revision: confirm refuses, so the stale shape.
+        let stale = apply_with(&fields(&[("token", json!("t1"))]), &dir, &store, 2, |_| roomy(), |_, _| Ok(Generation(0)), |_| panic!("nothing starts"));
+        assert_eq!((stale["ok"].clone(), stale["stale"].clone()), (json!(false), json!(true)), "{stale}");
+        // A failed submit: `{ok:false, stale:false, failure: ApplyFailure}` with every page field.
+        let source = include_str!("panel.rs");
+        let failure_line = source.lines().find(|l| l.contains(&["\"failure\": {\"service\""].concat()) && !l.contains("concat")).expect("the failure answer");
+        for field in page_fields("ApplyFailure") {
+            assert!(failure_line.contains(&format!("\"{field}\"")), "ApplyFailure.{field} missing: {failure_line}");
+        }
+        assert!(failure_line.contains("\"stale\": false"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
