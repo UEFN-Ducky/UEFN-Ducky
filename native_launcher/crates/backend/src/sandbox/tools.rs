@@ -24,7 +24,7 @@ mod projects_skill_tests;
 
 use super::builds;
 use super::inventory::{self, Inventory};
-use super::vm::{kube_play, stacks};
+use super::vm::{cluster, kube_play, stacks};
 use super::operations::Operations;
 use super::policy::refusal;
 use crate::api::Api;
@@ -62,6 +62,10 @@ pub fn tools() -> HashMap<&'static str, Run> {
         sandbox_stack_up,
         sandbox_stack_down,
         sandbox_stack_logs,
+        sandbox_k8s_start,
+        sandbox_k8s,
+        sandbox_k8s_load,
+        sandbox_k8s_stop,
     });
     all
 }
@@ -886,6 +890,102 @@ async fn sandbox_stack_down(args: Value, who: Value) -> Value {
     stack_tool(args, who, Some(what), |ctx, a| stacks::stack_down(ctx, &arg_str(a, "name"))).await
 }
 
+// ── the chat's own kind cluster (`vm::cluster`): every call a change ──────────────────────────
+
+/// The caller and its cluster's owner key; the cluster's name is always
+/// `cluster::cluster_name(owner)`, never an argument.
+fn cluster_owner(args: &Value, who: &Value) -> Result<(agent_reads::Caller, super::vm::OwnerKey), Value> {
+    let me = changer(args, who)?;
+    let owner = agent_actions::owner(&me);
+    Ok((me, owner))
+}
+
+/// This chat has a cluster to act on (registered, or its kubeconfig kept from before a
+/// restart): a read of the registry and one file, nothing started.
+fn has_cluster(owner: &super::vm::OwnerKey) -> bool {
+    let name = cluster::cluster_name(owner);
+    cluster::list().iter().any(|(n, o, _)| *n == name && o == owner) || cluster::MACHINE.kubeconfig(&name).is_file()
+}
+
+/// `sandbox_k8s_start()`: a `cluster-start` job through `project_services::submit` (the tab's
+/// path); a PC that can't run clusters answers `cluster::refusal`'s sentence unchanged.
+async fn sandbox_k8s_start(args: Value, who: Value) -> Value {
+    use super::project_services::{self as ps, Change, Input, Verb};
+    let (_, owner) = match cluster_owner(&args, &who) {
+        Ok(it) => it,
+        Err(no) => return reply(&args, &no),
+    };
+    let why = approved(&who, "Start this sandbox's Kubernetes cluster", &cluster::cluster_name(&owner)).await;
+    if !why.is_empty() {
+        return refused(&args, why);
+    }
+    let out = tokio::task::spawn_blocking(move || {
+        let resource = cluster::cluster_name(&owner);
+        let seen = ps::checks().generation(&owner, &resource)?;
+        let change = Change {
+            request: crate::api::uuid4(),
+            owner,
+            resource,
+            seen,
+            verb: Verb::ClusterStart,
+            args: Vec::new(),
+            input: Input::None,
+            grant: None,
+            last_good: None,
+            temps: Vec::new(),
+        };
+        ps::submit(ps::operations(), ps::checks(), change)
+    })
+    .await;
+    reply(&args, &finished(out))
+}
+
+/// The calls that need this chat's cluster to exist: no card for one that isn't there.
+async fn on_my_cluster(args: &Value, who: &Value, what: &str) -> Result<(super::vm::OwnerKey, std::path::PathBuf), Value> {
+    let (me, owner) = cluster_owner(args, who)?;
+    let sandbox = super::paths::sandbox_dir(&me.chat, false).map_err(|why| json!({"ok": false, "error": why}))?;
+    if !has_cluster(&owner) {
+        return Err(json!({"ok": false, "error": cluster::NO_CLUSTER}));
+    }
+    let why = approved(who, what, &cluster::cluster_name(&owner)).await;
+    if !why.is_empty() {
+        return Err(json!({"ok": false, "error": why}));
+    }
+    Ok((owner, sandbox))
+}
+
+/// `sandbox_k8s(command)`: one checked kubectl or helm command against this chat's cluster.
+async fn sandbox_k8s(args: Value, who: Value) -> Value {
+    let line = arg_str(&args, "command");
+    match on_my_cluster(&args, &who, &format!("Run on this sandbox's cluster: {line}")).await {
+        Ok((owner, sandbox)) => reply(&args, &cluster::MACHINE.command(&owner, &line, &sandbox).await),
+        Err(no) => reply(&args, &no),
+    }
+}
+
+/// `sandbox_k8s_load(tag)`: this chat's built image (`cluster::image_for`) into its cluster.
+async fn sandbox_k8s_load(args: Value, who: Value) -> Value {
+    let tag = Some(arg_str(&args, "tag")).filter(|t| !t.is_empty()).unwrap_or_else(|| arg_str(&args, "image"));
+    match on_my_cluster(&args, &who, &format!("Load the image {tag} into this sandbox's cluster")).await {
+        Ok((owner, _)) => reply(&args, &cluster::MACHINE.load_image(&owner, &tag).await),
+        Err(no) => reply(&args, &no),
+    }
+}
+
+/// `sandbox_k8s_stop()`: deletes this chat's disposable cluster, never while it keeps data
+/// (named volumes counted through `containers::with_live`; unknown keeps the cluster).
+async fn sandbox_k8s_stop(args: Value, who: Value) -> Value {
+    let (owner, sandbox) = match on_my_cluster(&args, &who, "Delete this sandbox's test cluster").await {
+        Ok(it) => it,
+        Err(no) => return reply(&args, &no),
+    };
+    let (chat, project) = (owner.chat.clone(), owner.sandbox.clone());
+    let retained = tokio::task::spawn_blocking(move || super::containers::with_live(&chat, &project, &sandbox, |live| live.volumes.list(&chat).len()))
+        .await
+        .unwrap_or_else(|_| Err("the volume list stopped unexpectedly".into()));
+    reply(&args, &cluster::MACHINE.stop_cluster(&owner, retained).await)
+}
+
 /// `sandbox_stack_logs(name, service="", lines=200)`: a read, no card.
 async fn sandbox_stack_logs(args: Value, who: Value) -> Value {
     stack_tool(args, who, None, |ctx, a| {
@@ -941,6 +1041,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_cluster_tools_are_listed() {
+        let tools = super::tools();
+        for name in ["sandbox_k8s_start", "sandbox_k8s", "sandbox_k8s_load", "sandbox_k8s_stop"] {
+            assert!(tools.contains_key(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cluster_tool_refuses_a_spoofed_conv_id() {
+        let tools = super::tools();
+        for name in ["sandbox_k8s_start", "sandbox_k8s", "sandbox_k8s_load", "sandbox_k8s_stop"] {
+            let out = said(tools[name](json!({"command": "kubectl get pods", "tag": "api:1", "conv_id": "other"}), json!({"conv_id": A_CHAT})).await);
+            assert_eq!(out["code"], "untrusted_caller", "{name}: {out}");
+        }
+        // A chat without a cluster: no card, nothing started, the cluster's own sentence.
+        let none = said(tools["sandbox_k8s"](json!({"command": "kubectl get pods"}), json!({"conv_id": A_CHAT})).await);
+        assert_eq!(none["error"], super::cluster::NO_CLUSTER, "{none}");
+    }
+
+    #[test]
+    fn a_pc_without_cluster_support_gets_the_refusal_sentence() {
+        use super::cluster::{refusal, Facts, SMALL_PC, WINDOWS_ARM64};
+        use crate::sandbox::runtimes::{Arch, Os, Target};
+        let small = Facts { target: None, memory_bytes: 4 << 30, wsl_reason: None, wsl_version: None };
+        assert_eq!(refusal(&small).as_deref(), Some(SMALL_PC));
+        let arm = Facts { target: Some(Target { os: Os::Windows, arch: Arch::Arm64 }), memory_bytes: 0, wsl_reason: None, wsl_version: None };
+        assert_eq!(refusal(&arm).as_deref(), Some(WINDOWS_ARM64));
+        // The tool hands `submit`'s refusal back word for word.
+        assert_eq!(super::finished(Ok(Err(SMALL_PC.to_string()))), json!({"ok": false, "error": SMALL_PC}));
+    }
+
     #[tokio::test]
     async fn stack_logs_without_a_vm_is_disconnected() {
         let out = said(super::tools()["sandbox_stack_logs"](json!({"name": "shop"}), json!({"conv_id": A_CHAT})).await);
@@ -967,7 +1099,7 @@ mod tests {
         for name in super::tools().keys() {
             assert!(crate::tools::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
-        assert_eq!(super::tools().len(), 29);
+        assert_eq!(super::tools().len(), 33);
         assert!(super::planned_tools().is_empty());
     }
 
