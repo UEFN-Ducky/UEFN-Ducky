@@ -19,6 +19,10 @@ static BUILDING: AtomicBool = AtomicBool::new(false);
 /// Fresh operation keys per call: a failed build must run again, never replay.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+// ponytail: BUILDING is process-wide; every test that reaches ensure_box_image holds this.
+#[cfg(test)]
+pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoxImage {
     /// The image is there; start boxes from this tag.
@@ -178,8 +182,9 @@ mod tests {
         }
     }
 
-    // ponytail: BUILDING is process-wide; serialize the tests that build.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn the_box_image_is_pinned_by_digest() {
@@ -213,7 +218,7 @@ mod tests {
 
     #[test]
     fn an_existing_image_is_not_built_again() {
-        let _s = SERIAL.lock().unwrap();
+        let _s = serial();
         let podman = Podman::new(&[&box_image()], 0);
         assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
         assert_eq!(podman.count("build"), 0);
@@ -222,7 +227,7 @@ mod tests {
 
     #[test]
     fn a_failed_build_is_reported_and_tried_again() {
-        let _s = SERIAL.lock().unwrap();
+        let _s = serial();
         let podman = Podman::new(&[], 1);
         assert_eq!(
             ensure_box_image(&podman),
@@ -236,7 +241,7 @@ mod tests {
 
     #[test]
     fn older_box_images_are_removed() {
-        let _s = SERIAL.lock().unwrap();
+        let _s = serial();
         let podman = Podman::new(&["ducky-box:000000000000", "ducky-box:111111111111"], 0);
         assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
         assert_eq!(*podman.images.lock().unwrap(), vec![box_image()]);
@@ -244,7 +249,7 @@ mod tests {
 
     #[test]
     fn a_second_caller_waits_while_one_builds() {
-        let _s = SERIAL.lock().unwrap();
+        let _s = serial();
         BUILDING.store(true, Ordering::Release);
         let podman = Podman::new(&[], 0);
         let answer = ensure_box_image(&podman);
