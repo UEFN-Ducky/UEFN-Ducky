@@ -28,6 +28,8 @@ pub const EDITOR_HEAVY_TOOLS: &[&str] = &["import_asset", "execute_python", "tak
 pub const WAITS_BY_DESIGN: &[&str] = &[
     "ducky_ask_user", "ducky_terminal_run", "sandbox_run", "run_workflow", "run_workflow_node",
     "ducky_wait_uefn_ready", "uefn_wait_window", "uefn_logs_wait", "fortnite_client_wait", "playtester_wait",
+    "sandbox_image_build", "sandbox_stack_up", "sandbox_kube_apply", "sandbox_k8s_start", "sandbox_k8s_load",
+    "sandbox_k8s",
 ];
 /// How much later than Python this side gives up on a passed-through call.
 pub const BACKSTOP_S: f64 = 5.0;
@@ -122,5 +124,20 @@ mod tests {
         assert!(timed_out_message("unreal__call_tool", 450.0).contains("Call uefn_popups first"));
         let billed = canvas_billed_no_answer_message("unreal__call_tool", 300.0);
         assert!(billed.contains("Do NOT rerun") && billed.contains("ListCards") && billed.contains("GetItemResult"));
+    }
+
+    #[test]
+    fn a_long_sandbox_build_waits_by_design() {
+        for tool in ["sandbox_image_build", "sandbox_stack_up", "sandbox_kube_apply", "sandbox_k8s_start", "sandbox_k8s_load", "sandbox_k8s"] {
+            let args = json!({"name": tool, "arguments": {}});
+            assert_eq!(call_limit("ducky_call_tool", inner_name("ducky_call_tool", &args), false), None, "{tool}");
+        }
+    }
+
+    // ponytail: lives here, not in bridge::stuck_watch, because that file is another lane's.
+    #[test]
+    fn an_image_build_is_not_reported_stuck() {
+        let (_, _, counts) = crate::bridge::stuck_watch::stuck_row("sandbox_image_build", 1200.0, &json!({"conv_id": "c"}));
+        assert!(!counts, "an image build waits by design");
     }
 }

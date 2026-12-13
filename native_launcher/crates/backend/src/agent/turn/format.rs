@@ -38,7 +38,7 @@ impl Fmt {
 pub fn tool_result_max(tool: &str) -> usize {
     match tool {
         "web_search" | "web_fetch" | "web_video" | "web_github" => 80_000,
-        "sandbox_run" | "sandbox_mcp" => 60_000,
+        "sandbox_run" | "sandbox_mcp" | "sandbox_stack_logs" | "sandbox_k8s" => 60_000,
         "sandbox_look" | "ducky_health" => 40_000,
         _ => API_TOOL_RESULT_MAX,
     }

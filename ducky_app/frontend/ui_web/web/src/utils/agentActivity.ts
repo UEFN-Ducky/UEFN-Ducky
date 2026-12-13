@@ -343,6 +343,8 @@ const SHELL_DETAIL_TOOLS = new Set([
   "ducky_terminal_run",
   "sandbox_run",
   "sandbox_launch",
+  "sandbox_image_build",
+  "sandbox_stack_up",
 ]);
 
 const FILE_EDIT_TOOLS = new Set([

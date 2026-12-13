@@ -59,6 +59,8 @@ VERSE_BUILD_TOOLS = frozenset({"workspace_compile_verse", "workspace_push_verse_
 WAITS_BY_DESIGN = frozenset({
     "ducky_ask_user", "ducky_terminal_run", "sandbox_run", "run_workflow", "run_workflow_node",
     "ducky_wait_uefn_ready", "uefn_wait_window", "uefn_logs_wait", "fortnite_client_wait", "playtester_wait",
+    "sandbox_image_build", "sandbox_stack_up", "sandbox_kube_apply", "sandbox_k8s_start", "sandbox_k8s_load",
+    "sandbox_k8s",
 })
 
 
