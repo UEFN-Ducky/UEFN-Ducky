@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -49,8 +50,13 @@ pub struct Program {
     pub ports: Map<String, Value>,
     pub log: PathBuf,
     pub pid: u32,
+    /// The memory cap asked at start; [`Program::memory_cap_mb`] is the one now.
     pub memory_mb: i64,
     child: Mutex<Child>,
+    /// The caps now: memory MB and cores (0 = none), changed live by [`Program::set_caps`].
+    caps: Mutex<(i64, f64)>,
+    /// The OS holds its caps: every process of it is in its Job Object (Windows only).
+    os_holds: AtomicBool,
     /// Where the walls helper writes the walled child's pid (`None`: not walled).
     pidfile: Option<PathBuf>,
     walled: OnceLock<u32>,
@@ -88,7 +94,47 @@ impl Program {
             return Some(*pid);
         }
         let pid = std::fs::read_to_string(self.pidfile.as_ref()?).ok()?.trim().parse().ok()?;
-        Some(*self.walled.get_or_init(|| pid))
+        let mut first = false;
+        let pid = *self.walled.get_or_init(|| {
+            first = true;
+            pid
+        });
+        // A walled child outside the helper's job joins it; refused, the watchdog holds its caps.
+        #[cfg(windows)]
+        if first && !self.job.as_ref().is_some_and(|job| job.adopt_pid(pid)) {
+            self.os_holds.store(false, Ordering::SeqCst);
+        }
+        let _ = first;
+        Some(pid)
+    }
+
+    /// The memory cap now in MB (0: none).
+    pub fn memory_cap_mb(&self) -> i64 {
+        locked(&self.caps).0
+    }
+
+    /// The CPU cap now in cores, if any.
+    pub fn cpus(&self) -> Option<f64> {
+        Some(locked(&self.caps).1).filter(|cores| *cores > 0.0)
+    }
+
+    /// The OS holds its caps (its Job Object); false: Ducky's watchdog does.
+    pub fn held_by_os(&self) -> bool {
+        self.os_holds.load(Ordering::SeqCst)
+    }
+
+    /// New caps at once (memory MB, cores; 0 = none): the Job on Windows, the watchdog's
+    /// numbers everywhere. True when the OS holds them.
+    pub fn set_caps(&self, memory_mb: i64, cpus: f64) -> bool {
+        *locked(&self.caps) = (memory_mb.max(0), cpus.max(0.0));
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            if !(job.set_memory(memory_mb) & job.set_cpu(cpus)) {
+                self.os_holds.store(false, Ordering::SeqCst);
+            }
+        }
+        wake_watchdog();
+        self.held_by_os()
     }
 
     /// The program and everything it started, the walled child's tree too (none once it ended).
@@ -145,6 +191,41 @@ impl Program {
             row["listening"] = json!(ports);
         }
         row
+    }
+}
+
+/// The chat's app `name` gets new caps at once (`sandbox_limits`, S8.26); `None`: no such
+/// running app; else whether the OS holds them.
+pub fn set_caps_of(conv_id: &str, name: &str, memory_mb: i64, cpus: f64) -> Option<bool> {
+    of(conv_id).into_iter().find(|prog| prog.name == name && prog.alive()).map(|prog| prog.set_caps(memory_mb, cpus))
+}
+
+/// The apps budget (S8.32) for apps, background runs, sandbox terminals and MCP servers
+/// outside the VM: the setting (S8.23), or at 0 a quarter of the PC's memory (2,048 to
+/// 8,192 MB) and half its threads.
+pub fn apps_budget(setting: super::settings::Budget) -> super::vm::Budget {
+    let (total, _) = crate::proc::memory();
+    let threads = std::thread::available_parallelism().map_or(2, |n| u32::try_from(n.get()).unwrap_or(u32::MAX));
+    apps_budget_for(setting, total / (1024 * 1024), threads)
+}
+
+fn apps_budget_for(setting: super::settings::Budget, total_mb: u64, threads: u32) -> super::vm::Budget {
+    let memory_mb = if setting.memory_gb > 0.0 { (setting.memory_gb * 1024.0).round() as u64 } else { (total_mb / 4).clamp(2048, 8192) };
+    let cpus = if setting.cores > 0 { setting.cores } else { (threads / 2).max(1) };
+    super::vm::Budget { memory_mb, cpus }
+}
+
+/// The watchdog's `wake` (S8.31): every start and cap change calls it.
+static WATCHDOG: OnceLock<fn()> = OnceLock::new();
+
+/// The wiring connects `watchdog::wake` here once at startup.
+pub fn connect_watchdog(wake: fn()) {
+    let _ = WATCHDOG.set(wake);
+}
+
+fn wake_watchdog() {
+    if let Some(wake) = WATCHDOG.get() {
+        wake();
     }
 }
 
@@ -403,6 +484,11 @@ fn start_with(walls: Walls, vm: VmFor, conv_id: &str, name: &str, argv: Vec<Stri
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     #[cfg(windows)]
     let job = job.and_then(|job| job.adopt(&child).then_some(job));
+    #[cfg(windows)]
+    let os_holds = job.is_some();
+    // ponytail: macOS/Linux keep posix::limit, but only the watchdog holds a tree's caps there.
+    #[cfg(not(windows))]
+    let os_holds = false;
     let shared = Arc::new(Mutex::new((log.clone(), 0u64)));
     if let Some(out) = child.stdout.take() {
         let shared = Arc::clone(&shared);
@@ -422,6 +508,8 @@ fn start_with(walls: Walls, vm: VmFor, conv_id: &str, name: &str, argv: Vec<Stri
         pid: child.id(),
         memory_mb,
         child: Mutex::new(child),
+        caps: Mutex::new((memory_mb.max(0), 0.0)),
+        os_holds: AtomicBool::new(os_holds),
         pidfile: wrapped.is_some().then_some(pidfile),
         walled: OnceLock::new(),
         vm: vm_app,
@@ -429,6 +517,7 @@ fn start_with(walls: Walls, vm: VmFor, conv_id: &str, name: &str, argv: Vec<Stri
         job,
     });
     locked(&PROGRAMS).push(Arc::clone(&prog));
+    wake_watchdog();
     Ok(prog)
 }
 
@@ -498,13 +587,25 @@ mod job {
         peak_job_memory: usize,
     }
 
+    /// `JOBOBJECT_CPU_RATE_CONTROL_INFORMATION` with a hard cap (`CpuRate` in 1/100 percent).
+    #[repr(C)]
+    #[derive(Default)]
+    struct CpuRate {
+        flags: u32,
+        rate: u32,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
         fn SetInformationJobObject(job: Handle, class: u32, info: *mut c_void, length: u32) -> i32;
+        fn QueryInformationJobObject(job: Handle, class: u32, info: *mut c_void, length: u32, returned: *mut u32) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
         fn TerminateJobObject(job: Handle, code: u32) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
         fn CloseHandle(handle: Handle) -> i32;
+        #[cfg(test)]
+        fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
     }
 
     #[link(name = "ntdll")]
@@ -515,6 +616,17 @@ mod job {
     const KILL_ON_JOB_CLOSE: u32 = 0x2000;
     const LIMIT_JOB_MEMORY: u32 = 0x0200;
     const EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const CPU_RATE_CONTROL_INFORMATION: u32 = 15;
+    const CPU_RATE_ENABLE: u32 = 0x1;
+    const CPU_RATE_HARD_CAP: u32 = 0x4;
+    // PROCESS_TERMINATE | PROCESS_SET_QUOTA: what AssignProcessToJobObject needs.
+    const ADOPT_ACCESS: u32 = 0x0001 | 0x0100;
+    const MB: usize = 1024 * 1024;
+
+    /// `cpus` cores of `threads` as the job's rate: 1/100 percent of the whole PC, 1 to 10,000.
+    pub fn cpu_rate(cpus: f64, threads: usize) -> u32 {
+        ((cpus / threads.max(1) as f64) * 10_000.0).round().clamp(1.0, 10_000.0) as u32
+    }
 
     /// One Job Object, closed (ending what is still in it) when dropped.
     pub struct Job(isize);
@@ -527,16 +639,47 @@ mod job {
                 return None;
             }
             let job = Job(handle as isize);
+            job.set_memory(memory_mb).then_some(job)
+        }
+
+        fn set<T>(&self, class: u32, info: &mut T) -> bool {
+            // SAFETY: `info` is the struct `class` names, its size passed with it.
+            unsafe { SetInformationJobObject(self.0 as Handle, class, (info as *mut T).cast(), std::mem::size_of::<T>() as u32) != 0 }
+        }
+
+        fn limits(&self) -> Extended {
             let mut info = Extended::default();
-            info.basic.limit_flags = KILL_ON_JOB_CLOSE;
+            let size = std::mem::size_of::<Extended>() as u32;
+            // SAFETY: `info` is the extended limit struct, `size` its size. A failed query leaves the defaults.
+            unsafe { QueryInformationJobObject(self.0 as Handle, EXTENDED_LIMIT_INFORMATION, (&mut info as *mut Extended).cast(), size, std::ptr::null_mut()) };
+            info
+        }
+
+        /// The job's memory cap now, in MB (0: none).
+        pub fn memory_mb(&self) -> usize {
+            let info = self.limits();
+            if info.basic.limit_flags & LIMIT_JOB_MEMORY == 0 { 0 } else { info.job_memory_limit / MB }
+        }
+
+        /// Cap everything in the job together at `memory_mb` (0: no cap), live.
+        pub fn set_memory(&self, memory_mb: i64) -> bool {
+            let mut info = self.limits();
+            info.basic.limit_flags |= KILL_ON_JOB_CLOSE;
             if memory_mb > 0 {
                 info.basic.limit_flags |= LIMIT_JOB_MEMORY;
-                info.job_memory_limit = usize::try_from(memory_mb).unwrap_or(0).saturating_mul(1024 * 1024);
+                info.job_memory_limit = usize::try_from(memory_mb).unwrap_or(0).saturating_mul(MB);
+            } else {
+                info.basic.limit_flags &= !LIMIT_JOB_MEMORY;
+                info.job_memory_limit = 0;
             }
-            let size = std::mem::size_of::<Extended>() as u32;
-            // SAFETY: `info` is the extended limit struct the class names, `size` its size.
-            let set = unsafe { SetInformationJobObject(handle, EXTENDED_LIMIT_INFORMATION, (&mut info as *mut Extended).cast(), size) };
-            (set != 0).then_some(job)
+            self.set(EXTENDED_LIMIT_INFORMATION, &mut info)
+        }
+
+        /// Hold everything in the job to `cpus` cores (0: no cap), live.
+        pub fn set_cpu(&self, cpus: f64) -> bool {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let mut info = if cpus > 0.0 { CpuRate { flags: CPU_RATE_ENABLE | CPU_RATE_HARD_CAP, rate: cpu_rate(cpus, threads) } } else { CpuRate::default() };
+            self.set(CPU_RATE_CONTROL_INFORMATION, &mut info)
         }
 
         /// Put the (suspended) child in the job, then let it run; it is resumed even when
@@ -547,6 +690,20 @@ mod job {
             unsafe {
                 let joined = AssignProcessToJobObject(self.0 as Handle, process) != 0;
                 NtResumeProcess(process);
+                joined
+            }
+        }
+
+        /// Put a running process (the walled child the helper started) in the job.
+        pub fn adopt_pid(&self, pid: u32) -> bool {
+            // SAFETY: a handle opened here and closed here.
+            unsafe {
+                let process = OpenProcess(ADOPT_ACCESS, 0, pid);
+                if process.is_null() {
+                    return false;
+                }
+                let joined = AssignProcessToJobObject(self.0 as Handle, process) != 0;
+                CloseHandle(process);
                 joined
             }
         }
@@ -566,9 +723,43 @@ mod job {
 
     #[cfg(test)]
     mod tests {
+        use super::*;
+
         #[test]
         fn the_limit_struct_has_windows_size() {
             assert_eq!(std::mem::size_of::<super::Extended>(), 144);
+            assert_eq!(std::mem::size_of::<super::CpuRate>(), 8);
+        }
+
+        #[test]
+        fn a_job_cap_changes_live() {
+            let job = Job::new(0).expect("a job");
+            assert_eq!(job.memory_mb(), 0);
+            assert!(job.set_memory(256));
+            assert_eq!(job.memory_mb(), 256);
+            assert!(job.limits().basic.limit_flags & KILL_ON_JOB_CLOSE != 0, "it still ends with Ducky");
+            assert!(job.set_memory(0));
+            assert_eq!(job.memory_mb(), 0);
+            assert!(job.set_cpu(1.0) && job.set_cpu(0.0));
+            assert_eq!((cpu_rate(2.0, 8), cpu_rate(100.0, 8), cpu_rate(0.0001, 8)), (2500, 10_000, 1));
+        }
+
+        #[test]
+        fn a_walled_pid_outside_the_job_is_adopted() {
+            let ping = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\PING.EXE");
+            let mut child = std::process::Command::new(ping).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let job = Job::new(512).unwrap();
+            let mut inside = 0;
+            // SAFETY: the child's handle and the job's, both alive.
+            unsafe { IsProcessInJob(child.as_raw_handle(), job.0 as Handle, &mut inside) };
+            assert_eq!(inside, 0, "started outside the job");
+            assert!(job.adopt_pid(child.id()));
+            // SAFETY: as above.
+            unsafe { IsProcessInJob(child.as_raw_handle(), job.0 as Handle, &mut inside) };
+            assert_ne!(inside, 0, "now in the job, under its cap");
+            assert!(!job.adopt_pid(0), "no such process");
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -927,6 +1118,45 @@ mod tests {
         assert_eq!(box_listening(&format!("{tcp}{tcp6}")), vec![3000, 8000], "LISTEN rows of both tables, each port once");
         assert!(box_listening("").is_empty());
         assert_eq!(look_up_in_box(&std::env::temp_dir(), "python3"), None, "no VM connected: the PC's sandbox PATH");
+    }
+
+    // ---- budget and live caps (S8.32) --------------------------------------------------
+
+    #[test]
+    fn the_apps_budget_is_the_setting_or_a_quarter() {
+        use super::super::settings::Budget;
+        let auto = Budget { memory_gb: 0.0, cores: 0 };
+        let b = apps_budget_for(auto, 16_384, 12);
+        assert_eq!((b.memory_mb, b.cpus), (4096, 6), "a quarter and half the threads");
+        assert_eq!(apps_budget_for(auto, 4096, 1).memory_mb, 2048, "never below 2,048 MB");
+        assert_eq!(apps_budget_for(auto, 4096, 1).cpus, 1, "at least one core");
+        assert_eq!(apps_budget_for(auto, 65_536, 32).memory_mb, 8192, "never above 8,192 MB");
+        let set = apps_budget_for(Budget { memory_gb: 1.5, cores: 3 }, 65_536, 32);
+        assert_eq!((set.memory_mb, set.cpus), (1536, 3), "the setting wins");
+        assert!(apps_budget(auto).memory_mb >= 2048);
+    }
+
+    static WAKES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn count_wake() {
+        WAKES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_new_cap_reaches_the_watchdog_at_once() {
+        connect_watchdog(count_wake);
+        let (prog, log) = walled_program(&argv(&["app"]));
+        assert_eq!((prog.memory_cap_mb(), prog.cpus()), (0, None));
+        assert_eq!(prog.held_by_os(), cfg!(windows), "the Job holds it on Windows, the watchdog elsewhere");
+        let before = WAKES.load(Ordering::SeqCst);
+        let held = prog.set_caps(512, 1.5);
+        assert_eq!((prog.memory_cap_mb(), prog.cpus()), (512, Some(1.5)), "the numbers the watchdog reads");
+        assert!(WAKES.load(Ordering::SeqCst) > before, "the watchdog is woken");
+        assert_eq!(held, cfg!(windows));
+        // Parallel tests run apps named "app" in this chat too: any of them may take it.
+        assert_eq!(set_caps_of("walls-test", "app", 1024, 0.0), Some(cfg!(windows)));
+        assert_eq!(set_caps_of("walls-test", "nope", 1024, 0.0), None);
+        cleanup(&prog, &log, None);
     }
 
     #[test]
