@@ -6,6 +6,7 @@
 //! turn automount back on), stopped after 10 idle minutes and with Ducky's shutdown.
 //! Images reach it only through `kind load image-archive` (S7.10).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +17,8 @@ use serde_json::{json, Value};
 
 use super::super::runtimes::{self, Arch, Os, Target};
 use super::super::wsl;
-use super::kind;
+use super::contracts::{Budget, OwnerKey};
+use super::{kind, rootless};
 
 /// S1.5: rootless kind on WSL broke (shared cgroup tree, nft-only netavark), so the
 /// Windows cluster machine is rootful, which Podman allows from WSL 2.7.5 on.
@@ -176,6 +178,52 @@ pub trait Host: Send + Sync {
     fn has_own_machine(&self) -> bool {
         true
     }
+    /// Err when kind, kubectl and helm can't run against this machine yet (the reason).
+    fn runs_kind(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// kind, kubectl or helm (`exe`) against the cluster machine; Ok(stdout).
+    async fn tool(&self, exe: &Path, args: &[String], seconds: u64) -> Result<String, String>;
+    /// `podman save` of a chat's built image (in Ducky's image engine) into `dest`.
+    async fn save_image(&self, image: &str, dest: &Path) -> Result<(), String>;
+    /// Hold a node container to its share of the clusters' budget (S6.13).
+    async fn limit_node(&self, node: &str, share: Budget) -> Result<(), String>;
+}
+
+/// At most this many clusters run at once (the clusters' budget is 4 GB and 2 cores).
+pub const MAX_CLUSTERS: usize = 2;
+/// Each cluster's share of the clusters' budget.
+pub const CLUSTER_SHARE: Budget = Budget { memory_mb: MEMORY_MB as u64 / MAX_CLUSTERS as u64, cpus: CPUS / MAX_CLUSTERS as u32 };
+const CREATE_SECONDS: u64 = 600;
+const DELETE_SECONDS: u64 = 300;
+const LOAD_SECONDS: u64 = 600;
+/// What a stop does, said in every stop answer.
+pub const STOP_EXPLAINED: &str = "Stopping deletes this sandbox's disposable test cluster and everything in it (pods, services, claims). Built images and named volumes outside it stay.";
+pub const NO_CLUSTER: &str = "This sandbox has no cluster. Start one with sandbox_k8s_start.";
+
+/// The kind cluster for one sandbox: `ducky-<chat>-<hash of chat and sandbox>`, short enough
+/// for its node's host name and stable across restarts.
+pub fn cluster_name(owner: &OwnerKey) -> String {
+    let chat: String = owner.chat.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(12).collect();
+    // FNV-1a: stable across Rust versions, unlike std's hasher.
+    let hash = format!("{}\0{}", owner.chat, owner.sandbox).bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    let chat = chat.trim_matches('-');
+    format!("ducky-{}-{hash:08x}", if chat.is_empty() { "chat" } else { chat })
+}
+
+/// The image name a chat's build gets (`vm::build::image_name`): `ducky-<first 8 of chat>/<tag>`.
+pub fn image_for(owner: &OwnerKey, tag: &str) -> Result<String, String> {
+    let (name, version) = tag.split_once(':').unwrap_or((tag, ""));
+    let part = |s: &str, first: bool| !s.is_empty() && s.len() <= 62 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && (!first || s.as_bytes()[0].is_ascii_alphanumeric());
+    if !part(name, true) || name.bytes().any(|b| b.is_ascii_uppercase()) || (tag.contains(':') && !part(version, false)) {
+        return Err(format!("{tag:?} is not one of this sandbox's image tags (lowercase name, optional :version)"));
+    }
+    Ok(format!("ducky-{}/{tag}", owner.chat.chars().take(8).collect::<String>().to_lowercase()))
+}
+
+/// kind's cluster config: the API on 127.0.0.1 only, one node, nothing of the PC mounted.
+pub fn kind_config() -> &'static str {
+    "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnetworking:\n  apiServerAddress: \"127.0.0.1\"\nnodes:\n- role: control-plane\n"
 }
 
 #[derive(Debug)]
@@ -185,16 +233,38 @@ struct Idle {
     since: Instant,
 }
 
-/// One cluster machine: setup one at a time, idle tracking for the 10-minute stop.
+/// One cluster machine: setup one at a time, idle tracking for the 10-minute stop, and the
+/// clusters on it (one per sandbox, at most [`MAX_CLUSTERS`]).
 pub struct ClusterMachine<H: Host> {
     pub host: H,
     busy: tokio::sync::Mutex<()>,
     idle: Mutex<Idle>,
+    tools: Mutex<Option<kind::Tools>>,
+    /// Running or starting clusters by name.
+    clusters: Mutex<BTreeMap<String, OwnerKey>>,
+    /// Kubeconfigs and kind configs: Ducky's data folder, never a sandbox.
+    kube_dir: PathBuf,
 }
 
 impl<H: Host> ClusterMachine<H> {
     pub fn new(host: H) -> Self {
-        Self { host, busy: tokio::sync::Mutex::new(()), idle: Mutex::new(Idle { up: false, clusters: 0, since: Instant::now() }) }
+        Self::with_dir(host, crate::app_data_dir().join("k8s"))
+    }
+
+    pub fn with_dir(host: H, kube_dir: PathBuf) -> Self {
+        Self {
+            host,
+            busy: tokio::sync::Mutex::new(()),
+            idle: Mutex::new(Idle { up: false, clusters: 0, since: Instant::now() }),
+            tools: Mutex::new(None),
+            clusters: Mutex::new(BTreeMap::new()),
+            kube_dir,
+        }
+    }
+
+    /// The kubeconfig that controls `cluster`: in Ducky's data folder, never in a sandbox.
+    pub fn kubeconfig(&self, cluster: &str) -> PathBuf {
+        self.kube_dir.join(format!("{cluster}.kubeconfig"))
     }
 
     fn mark(&self, up: bool) {
@@ -267,6 +337,7 @@ impl<H: Host> ClusterMachine<H> {
             return json!({"ok": false, "refused": true, "error": unavailable(&reason)});
         }
         self.mark(true);
+        *self.tools.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(tools.clone());
         json!({
             "ok": true, "machine": name, "drives_hidden": true, "already": already,
             "kind": tools.kind.to_string_lossy(), "kubectl": tools.kubectl.to_string_lossy(), "helm": tools.helm.to_string_lossy(),
@@ -288,6 +359,191 @@ impl<H: Host> ClusterMachine<H> {
     pub async fn stop_if_idle(&self, now: Instant) -> bool {
         self.idle_expired(now) && self.stop().await.is_ok()
     }
+}
+
+/// The cluster commands (S7.10): start, command, load and stop, each scoped to one sandbox.
+impl<H: Host> ClusterMachine<H> {
+    fn registry(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, OwnerKey>> {
+        self.clusters.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// This sandbox owns `cluster`: Ducky made it (registered, or its kubeconfig is in Ducky's
+    /// data folder from before a restart).
+    async fn owns(&self, owner: &OwnerKey, cluster: &str) -> bool {
+        if self.registry().get(cluster).is_some_and(|o| o == owner) {
+            return true;
+        }
+        tokio::fs::metadata(self.kubeconfig(cluster)).await.is_ok_and(|meta| meta.is_file())
+    }
+
+    /// The machine up and the tools ready (starting the machine after an idle stop).
+    async fn ready_tools(&self) -> Result<kind::Tools, Value> {
+        if let Some(tools) = self.tools.lock().unwrap_or_else(|poison| poison.into_inner()).clone().filter(|_| self.is_up()) {
+            return Ok(tools);
+        }
+        let machine = self.ensure().await;
+        if machine["ok"] != true {
+            return Err(machine);
+        }
+        self.tools.lock().unwrap_or_else(|poison| poison.into_inner()).clone().ok_or_else(|| json!({"ok": false, "error": "the cluster tools are not ready"}))
+    }
+
+    /// `sandbox_k8s_start`: this sandbox's kind cluster (one per sandbox, at most two running),
+    /// its API on 127.0.0.1, its kubeconfig kept in Ducky's data folder.
+    pub async fn start_cluster(&self, owner: &OwnerKey) -> Value {
+        let cluster = cluster_name(owner);
+        {
+            let mut running = self.registry();
+            if running.contains_key(&cluster) {
+                return json!({"ok": true, "cluster": cluster, "already": true, "memory_mb": CLUSTER_SHARE.memory_mb, "cpus": CLUSTER_SHARE.cpus});
+            }
+            if running.len() >= MAX_CLUSTERS {
+                let names: Vec<&String> = running.keys().collect();
+                return json!({"ok": false, "refused": true, "error": format!("{MAX_CLUSTERS} clusters are already running ({}). Stop one with sandbox_k8s_stop first.", names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "))});
+            }
+            if let Err(reason) = self.host.runs_kind() {
+                return json!({"ok": false, "refused": true, "error": reason});
+            }
+            // Held while it starts, so a third start can't race past the limit.
+            running.insert(cluster.clone(), owner.clone());
+        }
+        let answer = self.create_cluster(&cluster).await;
+        if answer["ok"] == true {
+            self.cluster_started();
+        } else {
+            self.registry().remove(&cluster);
+        }
+        answer
+    }
+
+    async fn create_cluster(&self, cluster: &str) -> Value {
+        // On Linux `ensure` asks the rootless check (`rootless::ready_then`) in `prepare`,
+        // before anything is downloaded or created.
+        let tools = match self.ready_tools().await {
+            Ok(tools) => tools,
+            Err(answer) => return answer,
+        };
+        let (kubeconfig, config) = (self.kubeconfig(cluster), self.kube_dir.join(format!("{cluster}.kind.yaml")));
+        if let Err(error) = tokio::fs::create_dir_all(&self.kube_dir).await.and(tokio::fs::write(&config, kind_config()).await) {
+            return json!({"ok": false, "error": format!("could not write the cluster config: {error}")});
+        }
+        let args: Vec<String> = ["create", "cluster", "--name", cluster, "--image", kind::NODE_IMAGE, "--wait", "120s"]
+            .into_iter()
+            .map(String::from)
+            .chain(["--config".into(), config.to_string_lossy().into_owned(), "--kubeconfig".into(), kubeconfig.to_string_lossy().into_owned()])
+            .collect();
+        if let Err(error) = self.host.tool(&tools.kind, &args, CREATE_SECONDS).await {
+            let _ = self.host.tool(&tools.kind, &delete_args(cluster, &kubeconfig), DELETE_SECONDS).await;
+            let _ = tokio::fs::remove_file(&kubeconfig).await;
+            let _ = tokio::fs::remove_file(&config).await;
+            return json!({"ok": false, "error": format!("Starting the cluster failed: {error}")});
+        }
+        let capped = self.host.limit_node(&format!("{cluster}-control-plane"), CLUSTER_SHARE).await;
+        json!({
+            "ok": true, "cluster": cluster, "api": "127.0.0.1",
+            "memory_mb": CLUSTER_SHARE.memory_mb, "cpus": CLUSTER_SHARE.cpus, "memory_capped": capped.is_ok(),
+            "memory": format!("uses up to {} MB and {} core of the clusters' {MEMORY_MB} MB and {CPUS} cores", CLUSTER_SHARE.memory_mb, CLUSTER_SHARE.cpus),
+            "note": "Run kubectl and helm with sandbox_k8s; its kubeconfig stays in Ducky's data folder.",
+        })
+    }
+
+    /// `sandbox_k8s(command)`: one checked kubectl or helm command against this sandbox's own
+    /// cluster, with Ducky's kubeconfig, files only from `sandbox`, 120 s at most.
+    pub async fn command(&self, owner: &OwnerKey, line: &str, sandbox: &Path) -> Value {
+        let cluster = cluster_name(owner);
+        let argv = match kind::check_command(line, sandbox) {
+            Ok(argv) => argv,
+            Err(error) => return json!({"ok": false, "refused": true, "error": error}),
+        };
+        if !self.owns(owner, &cluster).await {
+            return json!({"ok": false, "error": NO_CLUSTER});
+        }
+        let tools = match self.ready_tools().await {
+            Ok(tools) => tools,
+            Err(answer) => return answer,
+        };
+        let exe = if argv[0] == "kubectl" { tools.kubectl } else { tools.helm };
+        let args = kind::with_kubeconfig(argv, &self.kubeconfig(&cluster))[1..].to_vec();
+        match self.host.tool(&exe, &args, kind::COMMAND_TIMEOUT_SECS).await {
+            Ok(out) => json!({"ok": true, "output": out}),
+            Err(error) => json!({"ok": false, "error": error}),
+        }
+    }
+
+    /// `sandbox_k8s_load(tag)`: this chat's built image into its cluster, through a temp
+    /// archive outside every sandbox that is deleted afterwards.
+    pub async fn load_image(&self, owner: &OwnerKey, tag: &str) -> Value {
+        let image = match image_for(owner, tag) {
+            Ok(image) => image,
+            Err(error) => return json!({"ok": false, "refused": true, "error": error}),
+        };
+        let cluster = cluster_name(owner);
+        if !self.owns(owner, &cluster).await {
+            return json!({"ok": false, "error": NO_CLUSTER});
+        }
+        let tools = match self.ready_tools().await {
+            Ok(tools) => tools,
+            Err(answer) => return answer,
+        };
+        let folder = self.kube_dir.join("load");
+        let archive = folder.join(format!("{cluster}-{}.tar", crate::api::uuid4()));
+        let _ = tokio::fs::create_dir_all(&folder).await;
+        let done = match self.host.save_image(&image, &archive).await {
+            Ok(()) => {
+                let args: Vec<String> = vec!["load".into(), "image-archive".into(), archive.to_string_lossy().into_owned(), "--name".into(), cluster.clone()];
+                self.host.tool(&tools.kind, &args, LOAD_SECONDS).await.map(|_| ())
+            }
+            Err(error) => Err(error),
+        };
+        let _ = tokio::fs::remove_file(&archive).await;
+        match done {
+            Ok(()) => json!({"ok": true, "image": image, "cluster": cluster}),
+            Err(error) => json!({"ok": false, "error": format!("Loading {image} failed: {error}")}),
+        }
+    }
+
+    /// `sandbox_k8s_stop`: delete this sandbox's disposable cluster and its kubeconfig, only
+    /// when it is certainly this sandbox's, holds no claims and has no retained volumes.
+    /// `retained` is the owner's kept named volumes (`volumes::Volumes::list`), Err when unknown.
+    pub async fn stop_cluster(&self, owner: &OwnerKey, retained: Result<usize, String>) -> Value {
+        let cluster = cluster_name(owner);
+        let refuse = |why: String| json!({"ok": false, "refused": true, "error": why, "explain": STOP_EXPLAINED});
+        if !self.owns(owner, &cluster).await {
+            return refuse(format!("{NO_CLUSTER} Nothing was deleted: Ducky only deletes a cluster it knows this sandbox made."));
+        }
+        match retained {
+            Err(why) => return refuse(format!("Ducky can't tell whether this sandbox keeps data ({why}), so the cluster stays.")),
+            Ok(kept) if kept > 0 => return refuse(format!("This sandbox keeps {kept} named volume(s); the cluster stays until a person deals with them in the Sandbox tab.")),
+            Ok(_) => {}
+        }
+        let tools = match self.ready_tools().await {
+            Ok(tools) => tools,
+            Err(answer) => return answer,
+        };
+        let kubeconfig = self.kubeconfig(&cluster);
+        let claims_args: Vec<String> = ["get", "pvc", "--all-namespaces", "-o", "name", "--kubeconfig"].into_iter().map(String::from).chain([kubeconfig.to_string_lossy().into_owned()]).collect();
+        match self.host.tool(&tools.kubectl, &claims_args, kind::COMMAND_TIMEOUT_SECS).await {
+            Err(error) => return refuse(format!("Ducky couldn't list the cluster's claims ({error}), so it stays.")),
+            Ok(out) if out.lines().any(|l| !l.trim().is_empty()) => {
+                let count = out.lines().filter(|l| !l.trim().is_empty()).count();
+                return refuse(format!("The cluster holds {count} PersistentVolumeClaim(s) with data; a person deletes those from the Sandbox tab first."));
+            }
+            Ok(_) => {}
+        }
+        if let Err(error) = self.host.tool(&tools.kind, &delete_args(&cluster, &kubeconfig), DELETE_SECONDS).await {
+            return json!({"ok": false, "error": format!("Deleting the cluster failed: {error}"), "explain": STOP_EXPLAINED});
+        }
+        let _ = tokio::fs::remove_file(&kubeconfig).await;
+        let _ = tokio::fs::remove_file(self.kube_dir.join(format!("{cluster}.kind.yaml"))).await;
+        if self.registry().remove(&cluster).is_some() {
+            self.cluster_stopped();
+        }
+        json!({"ok": true, "deleted": cluster, "explain": STOP_EXPLAINED})
+    }
+}
+
+fn delete_args(cluster: &str, kubeconfig: &Path) -> Vec<String> {
+    vec!["delete".into(), "cluster".into(), "--name".into(), cluster.into(), "--kubeconfig".into(), kubeconfig.to_string_lossy().into_owned()]
 }
 
 // ---- the real machines ----
@@ -412,7 +668,7 @@ impl RealHost {
     async fn podman(&self, args: Vec<String>, seconds: u64) -> Result<String, String> {
         match self.driver()? {
             Driver::Podman { exe, env } if args.first().map(String::as_str) == Some("machine") => run(&exe, &args, &env, seconds).await,
-            Driver::Podman { exe, env } => run(&exe, &args, &container_env(&env, &self.name()), seconds).await,
+            Driver::Podman { exe, env } => run(&exe, &args, &container_env(&env, &self.connection()), seconds).await,
             _ => Err("not a Podman machine".into()),
         }
     }
@@ -422,6 +678,27 @@ impl RealHost {
             Driver::Lima { limactl, home } => run(&limactl, &args, &[("LIMA_HOME".into(), home.to_string_lossy().into_owned())], seconds).await,
             _ => Err("not a Lima VM".into()),
         }
+    }
+
+    /// The rootful machine's container connection: Podman names it `<machine>-root`.
+    fn connection(&self) -> String {
+        format!("{}-root", self.name())
+    }
+
+    /// The environment kind, kubectl and helm run with: the cluster machine's connection, the
+    /// Podman provider, and helm's folders in Ducky's data (never the person's).
+    fn tool_env(&self) -> Result<Vec<(String, String)>, String> {
+        let podman = match self.driver()? {
+            Driver::Podman { env, .. } => container_env(&env, &self.connection()),
+            Driver::Linux => rootless::linux_podman_env(&data_dir().join("containers.conf")),
+            Driver::Lima { .. } => return Err(unavailable(MAC_KIND)),
+        };
+        let helm = crate::app_data_dir().join("k8s").join("helm");
+        let mut env = rootless::kind_env(&podman);
+        for (key, sub) in [("HELM_CACHE_HOME", "cache"), ("HELM_CONFIG_HOME", "config"), ("HELM_DATA_HOME", "data")] {
+            env.push((key.into(), helm.join(sub).to_string_lossy().into_owned()));
+        }
+        Ok(env)
     }
 
     fn machine(&self, verb: &str) -> Vec<String> {
@@ -471,7 +748,11 @@ impl Host for RealHost {
                 Driver::Lima { limactl: Path::new(lima["path"].as_str().unwrap_or_default()).join("bin").join("limactl"), home }
             }
             Some(Os::Linux) => {
-                tokio::task::spawn_blocking(super::rootless::linux_cluster_ready).await.map_err(|error| error.to_string())??;
+                // The rootless check (the host's facts through `rootless::cluster_ready`, as
+                // `ready_then` runs it) comes first: nothing is downloaded or created before it.
+                tokio::task::spawn_blocking(rootless::linux_cluster_ready).await.map_err(|error| error.to_string())??;
+                #[allow(clippy::disallowed_methods)] // a blocking thread
+                tokio::task::spawn_blocking(|| rootless::write_containers_conf(&data_dir())).await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?;
                 *self.name.lock().unwrap_or_else(|poison| poison.into_inner()) = "rootless podman".into();
                 Driver::Linux
             }
@@ -585,7 +866,55 @@ impl Host for RealHost {
     fn has_own_machine(&self) -> bool {
         !matches!(self.driver(), Ok(Driver::Linux))
     }
+
+    fn runs_kind(&self) -> Result<(), String> {
+        match Target::current().map(|t| t.os) {
+            Some(Os::Macos) => Err(unavailable(MAC_KIND)),
+            _ => Ok(()),
+        }
+    }
+
+    async fn tool(&self, exe: &Path, args: &[String], seconds: u64) -> Result<String, String> {
+        let env = self.tool_env()?;
+        if matches!(self.driver()?, Driver::Linux) && args.starts_with(&["create".to_string(), "cluster".to_string()]) {
+            // Rootless kind needs its own delegated scope (kind's rootless page).
+            let (program, mut wrapped) = rootless::kind_create(true, &args[2..]);
+            if let Some(slot) = wrapped.iter_mut().find(|word| *word == "kind") {
+                *slot = exe.to_string_lossy().into_owned();
+            }
+            return run(Path::new(&program), &wrapped, &env, seconds).await;
+        }
+        run(exe, args, &env, seconds).await
+    }
+
+    async fn save_image(&self, image: &str, dest: &Path) -> Result<(), String> {
+        let args: Vec<String> = vec!["save".into(), "--format".into(), "docker-archive".into(), "-o".into(), dest.to_string_lossy().into_owned(), image.into()];
+        match self.driver()? {
+            Driver::Podman { exe, .. } => {
+                // Built images live in Ducky's own Podman machine: its private profile and name.
+                let main = crate::app_data_dir().join("vm").join("podman");
+                let name = tokio::fs::read_to_string(main.join("machine-name")).await.map_err(|_| "Ducky's image machine is not set up yet".to_string())?;
+                let bin = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+                run(&exe, &args, &container_env(&podman_env(&main, &bin), name.trim()), LOAD_SECONDS).await.map(|_| ())
+            }
+            Driver::Linux => run(Path::new("podman"), &args, &rootless::linux_podman_env(&data_dir().join("containers.conf")), LOAD_SECONDS).await.map(|_| ()),
+            Driver::Lima { .. } => Err(unavailable(MAC_KIND)),
+        }
+    }
+
+    async fn limit_node(&self, node: &str, share: Budget) -> Result<(), String> {
+        let args = rootless::node_cap_args(node, share);
+        match self.driver()? {
+            Driver::Podman { .. } => self.podman(args, 60).await.map(|_| ()),
+            Driver::Linux => run(Path::new("podman"), &args, &rootless::linux_podman_env(&data_dir().join("containers.conf")), 60).await.map(|_| ()),
+            Driver::Lima { .. } => Err(unavailable(MAC_KIND)),
+        }
+    }
 }
+
+/// ponytail: kind's Podman provider shells out to a `podman` client on the PC, and no Mac
+/// client is pinned yet; the Mac's VM is made and checked, the cluster waits for that pin.
+const MAC_KIND: &str = "kind on macOS needs Ducky's Podman client for the Mac, which isn't set up yet";
 
 /// Ducky's one cluster machine.
 pub static MACHINE: LazyLock<ClusterMachine<RealHost>> = LazyLock::new(|| ClusterMachine::new(RealHost::new()));
@@ -637,6 +966,11 @@ mod tests {
         stops: AtomicU32,
         removes: AtomicU32,
         tool_calls: AtomicU32,
+        rootless_refusal: Option<String>,
+        pvcs: String,
+        pvc_fails: bool,
+        calls: Mutex<Vec<Vec<String>>>,
+        saved: Mutex<Vec<PathBuf>>,
     }
 
     impl Fake {
@@ -654,6 +988,28 @@ mod tests {
             facts
         }
         async fn prepare(&self) -> Result<(), String> {
+            self.rootless_refusal.clone().map_or(Ok(()), Err)
+        }
+        async fn tool(&self, exe: &Path, args: &[String], _seconds: u64) -> Result<String, String> {
+            let mut call = vec![exe.to_string_lossy().into_owned()];
+            call.extend(args.iter().cloned());
+            self.calls.lock().unwrap().push(call);
+            if args.starts_with(&["create".into(), "cluster".into()]) {
+                let at = args.iter().position(|a| a == "--kubeconfig").unwrap() + 1;
+                std::fs::write(&args[at], "apiVersion: v1\n").unwrap();
+            }
+            if args.starts_with(&["get".into(), "pvc".into()]) {
+                return if self.pvc_fails { Err("connection refused".into()) } else { Ok(self.pvcs.clone()) };
+            }
+            Ok(String::new())
+        }
+        async fn save_image(&self, image: &str, dest: &Path) -> Result<(), String> {
+            std::fs::write(dest, image).unwrap();
+            self.saved.lock().unwrap().push(dest.to_path_buf());
+            Ok(())
+        }
+        async fn limit_node(&self, node: &str, share: Budget) -> Result<(), String> {
+            self.calls.lock().unwrap().push(rootless::node_cap_args(node, share));
             Ok(())
         }
         async fn tools(&self) -> Result<kind::Tools, String> {
@@ -698,6 +1054,154 @@ mod tests {
         }
     }
 
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-k8s-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn owner(sandbox: &str) -> OwnerKey {
+        OwnerKey::new("b852d893-a587-4e26", sandbox)
+    }
+
+    fn kinds(fake: &Fake, verb: &str) -> Vec<Vec<String>> {
+        fake.calls.lock().unwrap().iter().filter(|c| c[0] == "kind.exe" && c.get(1).map(String::as_str) == Some(verb)).cloned().collect()
+    }
+
+    #[test]
+    fn each_sandbox_gets_its_own_cluster_name() {
+        let (a, b) = (cluster_name(&owner("box-1")), cluster_name(&owner("box-2")));
+        assert_ne!(a, b);
+        assert_eq!(a, cluster_name(&owner("box-1")), "stable across restarts");
+        assert!(a.starts_with("ducky-b852d893-a58-") && a.len() + "-control-plane".len() <= 63, "{a}");
+        assert!(a.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+        assert!(cluster_name(&OwnerKey::new("", "x")).starts_with("ducky-chat-"));
+        assert!(kind_config().contains("apiServerAddress: \"127.0.0.1\"") && !kind_config().contains("extraMounts"));
+    }
+
+    #[tokio::test]
+    async fn the_kubeconfig_stays_in_duckys_data_folder() {
+        let fake = Arc::new(Fake::default());
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        let answer = machine.start_cluster(&owner("box-1")).await;
+        assert_eq!(answer["ok"], true, "{answer}");
+        let kubeconfig = machine.kubeconfig(&cluster_name(&owner("box-1")));
+        assert!(kubeconfig.is_file());
+        assert!(!answer.to_string().contains(".kubeconfig"), "the answer never hands out the kubeconfig: {answer}");
+        assert_eq!((answer["memory_mb"].as_u64(), answer["api"].as_str()), (Some(2048), Some("127.0.0.1")));
+        let create = &kinds(&fake, "create")[0];
+        assert!(create.contains(&kind::NODE_IMAGE.to_string()) && create.contains(&kubeconfig.to_string_lossy().into_owned()));
+        assert!(fake.calls.lock().unwrap().iter().any(|c| c[0] == "update" && c.contains(&"2048m".to_string())), "the node is held to its share");
+        let default = ClusterMachine::new(Arc::new(Fake::default())).kubeconfig("ducky-x");
+        assert!(default.starts_with(crate::app_data_dir().join("k8s")));
+        assert!(!super::super::super::paths::is_inside(&default, &super::super::super::paths::root()), "never in a sandbox");
+    }
+
+    #[tokio::test]
+    async fn at_most_two_clusters_run() {
+        let fake = Arc::new(Fake::default());
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        for sandbox in ["box-1", "box-2"] {
+            assert_eq!(machine.start_cluster(&owner(sandbox)).await["ok"], true);
+        }
+        let again = machine.start_cluster(&owner("box-1")).await;
+        assert_eq!((again["ok"].clone(), again["already"].clone()), (json!(true), json!(true)), "one cluster per sandbox");
+        let third = machine.start_cluster(&owner("box-3")).await;
+        assert_eq!(third["ok"], false);
+        assert!(third["error"].as_str().unwrap().contains("Stop one with sandbox_k8s_stop"));
+        assert_eq!(kinds(&fake, "create").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_linux_start_asks_the_rootless_check_first() {
+        let refusal = "A real cluster needs systemd 252 or newer here, or Ducky's package. Use sandbox_kube_apply.";
+        let fake = Arc::new(Fake { rootless_refusal: Some(refusal.into()), ..Fake::default() });
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        let answer = machine.start_cluster(&owner("box-1")).await;
+        assert_eq!(answer["error"], refusal);
+        assert_eq!(fake.touched(), 0, "nothing downloaded, made or started");
+        assert!(fake.calls.lock().unwrap().is_empty());
+        assert!(machine.registry().is_empty(), "the slot is given back");
+    }
+
+    #[tokio::test]
+    async fn commands_run_scoped_to_their_own_cluster() {
+        let (fake, sandbox) = (Arc::new(Fake::default()), scratch());
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        assert_eq!(machine.command(&owner("box-1"), "kubectl get pods", &sandbox).await["error"], NO_CLUSTER);
+        machine.start_cluster(&owner("box-1")).await;
+        let answer = machine.command(&owner("box-1"), "kubectl get pods -n web", &sandbox).await;
+        assert_eq!(answer["ok"], true, "{answer}");
+        let kubeconfig = machine.kubeconfig(&cluster_name(&owner("box-1"))).to_string_lossy().into_owned();
+        let last = fake.calls.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last, ["kubectl.exe", "get", "pods", "-n", "web", "--kubeconfig", kubeconfig.as_str()]);
+        let before = fake.calls.lock().unwrap().len();
+        for bad in ["kubectl get pods --context other", "kubectl port-forward svc/web 80", "kubectl delete pvc data", "kubectl apply -f ../../x.yaml"] {
+            assert_eq!(machine.command(&owner("box-1"), bad, &sandbox).await["refused"], true, "{bad}");
+        }
+        assert_eq!(fake.calls.lock().unwrap().len(), before, "a refused command never runs");
+        assert_eq!(machine.command(&owner("box-2"), "kubectl get pods", &sandbox).await["error"], NO_CLUSTER, "another sandbox can't use it");
+    }
+
+    #[tokio::test]
+    async fn an_image_loads_through_a_temp_archive_that_is_deleted() {
+        let fake = Arc::new(Fake::default());
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.start_cluster(&owner("box-1")).await;
+        let answer = machine.load_image(&owner("box-1"), "web:1").await;
+        assert_eq!((answer["ok"].clone(), answer["image"].clone()), (json!(true), json!("ducky-b852d893/web:1")), "{answer}");
+        let archive = fake.saved.lock().unwrap()[0].clone();
+        assert!(!archive.exists(), "the archive is deleted");
+        assert!(!super::super::super::paths::is_inside(&archive, &super::super::super::paths::root()));
+        assert_eq!(kinds(&fake, "load")[0][2..4], ["image-archive".to_string(), archive.to_string_lossy().into_owned()]);
+        for bad in ["../x", "Web", "a/b", "x:", ""] {
+            assert_eq!(machine.load_image(&owner("box-1"), bad).await["refused"], true, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_data_keeps_the_cluster() {
+        let cases: [(Result<usize, String>, &str, bool, &str); 4] = [
+            (Ok(1), "", false, "keeps 1 named volume"),
+            (Err("index unreadable".into()), "", false, "can't tell"),
+            (Ok(0), "persistentvolumeclaim/data-db-0\n", false, "holds 1 PersistentVolumeClaim"),
+            (Ok(0), "", true, "couldn't list"),
+        ];
+        for (retained, pvcs, pvc_fails, said) in cases {
+            let fake = Arc::new(Fake { pvcs: pvcs.into(), pvc_fails, ..Fake::default() });
+            let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+            machine.start_cluster(&owner("box-1")).await;
+            let answer = machine.stop_cluster(&owner("box-1"), retained).await;
+            assert_eq!(answer["refused"], true, "{said}");
+            assert!(answer["error"].as_str().unwrap().contains(said), "{answer}");
+            assert_eq!(answer["explain"], STOP_EXPLAINED);
+            assert!(kinds(&fake, "delete").is_empty() && machine.kubeconfig(&cluster_name(&owner("box-1"))).is_file());
+        }
+        let fake = Arc::new(Fake::default());
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        let unknown = machine.stop_cluster(&owner("box-9"), Ok(0)).await;
+        assert!(unknown["error"].as_str().unwrap().contains("Nothing was deleted"));
+        assert!(fake.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_owned_empty_cluster_is_deleted_with_its_kubeconfig() {
+        let fake = Arc::new(Fake::default());
+        let dir = scratch();
+        let machine = ClusterMachine::with_dir(fake.clone(), dir.clone());
+        machine.start_cluster(&owner("box-1")).await;
+        machine.cluster_started(); // a second cluster's count, to see only one is given back
+        let answer = machine.stop_cluster(&owner("box-1"), Ok(0)).await;
+        assert_eq!((answer["ok"].clone(), answer["explain"].clone()), (json!(true), json!(STOP_EXPLAINED)), "{answer}");
+        let cluster = cluster_name(&owner("box-1"));
+        assert_eq!(kinds(&fake, "delete")[0][3..5], ["--name".to_string(), cluster.clone()]);
+        assert!(!machine.kubeconfig(&cluster).exists() && !dir.join(format!("{cluster}.kind.yaml")).exists());
+        assert!(machine.registry().is_empty());
+        assert!(!machine.idle_expired(Instant::now() + IDLE_STOP), "one cluster is still counted");
+        machine.cluster_stopped();
+        assert!(machine.idle_expired(Instant::now() + IDLE_STOP));
+    }
+
     /// This file's code, without its tests (so a test's own strings never match).
     fn code() -> &'static str {
         include_str!("cluster.rs").split("#[cfg(test)]").next().unwrap()
@@ -725,7 +1229,8 @@ mod tests {
         assert!(env.contains(&("HOME".to_string(), "h".to_string())));
         // RealHost::podman names the machine on every call that is not `podman machine …`.
         let source = code();
-        assert!(source.contains("run(&exe, &args, &container_env(&env, &self.name()), seconds)"));
+        assert!(source.contains("run(&exe, &args, &container_env(&env, &self.connection()), seconds)"));
+        assert!(source.contains("format!(\"{}-root\", self.name())"), "the rootful machine's connection");
         assert!(source.contains("args.first().map(String::as_str) == Some(\"machine\")"));
     }
 

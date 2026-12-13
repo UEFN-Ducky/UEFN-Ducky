@@ -178,10 +178,252 @@ pub async fn ensure_tools() -> Result<Tools, String> {
     Ok(Tools::from(&found))
 }
 
+// ---- sandbox_k8s commands (S7.10) ----
+
+pub const KUBECTL_VERBS: [&str; 12] = ["get", "describe", "logs", "apply", "delete", "create", "rollout", "scale", "wait", "top", "exec", "version"];
+pub const HELM_VERBS: [&str; 9] = ["install", "upgrade", "uninstall", "list", "status", "template", "repo", "pull", "version"];
+/// Flags that would point a command at another cluster, user or credential. Ducky adds the
+/// one `--kubeconfig` itself, last.
+pub const REFUSED_FLAGS: [&str; 22] = [
+    "--kubeconfig", "--context", "--server", "-s", "--token", "--as", "--as-group", "--as-uid", "--cluster", "--user",
+    "--username", "--password", "--certificate-authority", "--client-certificate", "--client-key", "--insecure-skip-tls-verify",
+    "--kube-context", "--kube-apiserver", "--kube-token", "--kube-as-user", "--kube-as-group", "--kube-ca-file",
+];
+/// Flags whose value is a local file or folder: it must be inside the sandbox.
+const PATH_FLAGS: [&str; 8] = ["-f", "--filename", "-k", "--kustomize", "--values", "--set-file", "--ca-file", "--untardir"];
+/// Kinds whose deletion destroys kept data (S7.15): a person deletes those from the Sandbox tab.
+const DATA_KINDS: [&str; 6] = ["pvc", "persistentvolumeclaim", "persistentvolumeclaims", "pv", "persistentvolume", "persistentvolumes"];
+pub const COMMAND_TIMEOUT_SECS: u64 = 120;
+
+/// Split `line` like a shell (single and double quotes), without running one: no `;`, `|`,
+/// `&`, redirects, `$` or backticks are accepted. A backslash escapes only a quote, a space or
+/// another backslash, so Windows paths keep theirs.
+pub fn split_command(line: &str) -> Result<Vec<String>, String> {
+    let (mut words, mut word, mut started) = (Vec::new(), String::new(), false);
+    let mut chars = line.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        let escaped = c == '\\' && quote != Some('\'') && chars.peek().is_some_and(|n| matches!(n, '"' | '\'' | '\\' | ' ' | '\t'));
+        if escaped {
+            word.extend(chars.next());
+            started = true;
+            continue;
+        }
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '$' | '`') => return Err("$ and ` are not expanded here; write the value out".into()),
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => (quote, started) = (Some(c), true),
+            (None, ';' | '|' | '&' | '<' | '>' | '$' | '`' | '(' | ')') => {
+                return Err(format!("`{c}` is shell syntax: sandbox_k8s runs one kubectl or helm command, without a shell"));
+            }
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (None, c) => (word, started) = (word + &c.to_string(), true),
+        }
+    }
+    if quote.is_some() {
+        return Err("a quote is not closed".into());
+    }
+    if started {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+/// `flag=value` or `flag value`: the flag's name.
+fn flag_name(word: &str) -> &str {
+    word.split_once('=').map_or(word, |(name, _)| name)
+}
+
+/// A local path given to the command must stay inside `sandbox` (relative paths resolve
+/// there). Ok is the value to pass on: the full path, or an https link as given.
+pub fn inside_sandbox(value: &str, sandbox: &Path) -> Result<String, String> {
+    if value.starts_with("https://") || value == "-" {
+        return Ok(value.to_string());
+    }
+    if value.contains("://") {
+        return Err(format!("{value} is not a file in this sandbox (only https:// links are fetched)"));
+    }
+    let path = Path::new(value);
+    let rooted = path.is_absolute() || value.starts_with('/') || value.starts_with('\\') || value.contains(':');
+    // Relative paths resolve in the sandbox; links are followed by `paths::norm`, so a link
+    // inside the sandbox that points out is refused too.
+    let full = if rooted { path.to_path_buf() } else { sandbox.join(path) };
+    if paths::is_inside(&full, sandbox) {
+        Ok(full.to_string_lossy().into_owned())
+    } else {
+        Err(format!("{value} is outside this sandbox"))
+    }
+}
+
+/// Check one `sandbox_k8s` command: kubectl or helm, an allowed verb, no flag that picks
+/// another cluster or identity, every file inside `sandbox`, and no delete of kept data or of
+/// everything at once. Ok is the argv without Ducky's `--kubeconfig`, local paths made full
+/// (the command doesn't run in the sandbox folder).
+pub fn check_command(line: &str, sandbox: &Path) -> Result<Vec<String>, String> {
+    let mut words = split_command(line)?;
+    let (tool, verb) = match (words.first().map(String::as_str), words.get(1).map(String::as_str)) {
+        (Some(tool @ ("kubectl" | "helm")), Some(verb)) => (tool.to_string(), verb.to_string()),
+        (Some("kubectl" | "helm"), None) => return Err("name what to do, e.g. kubectl get pods".into()),
+        _ => return Err("sandbox_k8s runs kubectl or helm: start the command with one of them".into()),
+    };
+    let allowed: &[&str] = if tool == "kubectl" { &KUBECTL_VERBS } else { &HELM_VERBS };
+    if verb == "port-forward" || verb == "proxy" {
+        return Err(format!("{tool} {verb} would open the cluster to this PC; use a Service and sandbox_http instead"));
+    }
+    if !allowed.contains(&verb.as_str()) {
+        return Err(format!("{tool} {verb} is not allowed here. Allowed: {}", allowed.join(", ")));
+    }
+    let mut at = 2;
+    while at < words.len() {
+        let word = words[at].clone();
+        let name = flag_name(&word);
+        if REFUSED_FLAGS.contains(&name) {
+            return Err(format!("{name} is not allowed: sandbox_k8s always talks to this sandbox's own cluster"));
+        }
+        if PATH_FLAGS.contains(&name) {
+            match word.split_once('=') {
+                Some((flag, value)) => words[at] = format!("{flag}={}", inside_sandbox(value, sandbox)?),
+                None => {
+                    at += 1;
+                    let value = words.get(at).cloned().ok_or_else(|| format!("{name} needs a file"))?;
+                    words[at] = inside_sandbox(&value, sandbox)?;
+                }
+            }
+        }
+        at += 1;
+    }
+    if tool == "kubectl" && verb == "delete" {
+        let rest: Vec<String> = words[2..].iter().map(|w| w.to_lowercase()).collect();
+        if rest.iter().any(|w| ["--all", "-a", "--all-namespaces"].contains(&flag_name(w))) {
+            return Err("kubectl delete of everything at once is not allowed here; name what to delete".into());
+        }
+        let targets = rest.iter().filter(|w| !w.starts_with('-')).flat_map(|w| w.split([',', '/']).map(str::to_string).collect::<Vec<_>>());
+        if let Some(kind) = targets.into_iter().find(|t| DATA_KINDS.contains(&t.as_str()) || t == "namespace" || t == "namespaces" || t == "ns") {
+            return Err(format!("deleting {kind} would delete kept data; a person does that from the Sandbox tab"));
+        }
+    }
+    if tool == "helm" {
+        // A chart given as a local folder or archive (the first word after the release name).
+        let positional: Vec<usize> = (2..words.len()).filter(|&i| !words[i].starts_with('-')).collect();
+        let chart = match verb.as_str() {
+            "install" | "upgrade" | "template" => positional.get(1),
+            "pull" => positional.first(),
+            _ => None,
+        };
+        if let Some(&i) = chart {
+            let c = words[i].clone();
+            let local = c.starts_with('.') || c.starts_with('/') || c.contains('\\') || c.ends_with(".tgz") || c.contains(':');
+            if local && !c.starts_with("oci://") {
+                words[i] = inside_sandbox(&c, sandbox)?;
+            }
+        }
+    }
+    Ok(words)
+}
+
+/// The argv to run: the checked command with Ducky's kubeconfig added last.
+pub fn with_kubeconfig(mut argv: Vec<String>, kubeconfig: &Path) -> Vec<String> {
+    argv.push("--kubeconfig".into());
+    argv.push(kubeconfig.to_string_lossy().into_owned());
+    argv
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    fn sandbox() -> PathBuf {
+        if cfg!(windows) { PathBuf::from(r"C:\sandboxes\chat-1\work") } else { PathBuf::from("/sandboxes/chat-1/work") }
+    }
+
+    #[test]
+    fn permitted_verbs_only() {
+        for verb in KUBECTL_VERBS {
+            assert!(check_command(&format!("kubectl {verb} pods"), &sandbox()).is_ok(), "{verb}");
+        }
+        for verb in HELM_VERBS {
+            assert!(check_command(&format!("helm {verb} x"), &sandbox()).is_ok(), "{verb}");
+        }
+        for bad in ["kubectl port-forward svc/web 8080:80", "kubectl proxy", "kubectl cp a b", "kubectl config view", "helm plugin install x", "podman ps", "sh -c ls", "kubectl"] {
+            assert!(check_command(bad, &sandbox()).is_err(), "{bad}");
+        }
+        assert!(check_command("kubectl port-forward svc/web 8080", &sandbox()).unwrap_err().contains("sandbox_http"));
+    }
+
+    #[test]
+    fn commands_stay_in_their_own_context() {
+        for bad in [
+            "kubectl get pods --kubeconfig /tmp/other",
+            "kubectl get pods --context=prod",
+            "kubectl get pods --server https://10.0.0.1:6443",
+            "kubectl get pods -s https://x",
+            "kubectl get pods --token abc",
+            "kubectl get pods --as=admin",
+            "helm list --kube-context prod",
+        ] {
+            assert!(check_command(bad, &sandbox()).unwrap_err().contains("is not allowed"), "{bad}");
+        }
+        let applied = check_command("kubectl apply -f k8s/app.yaml --filename=b.yaml", &sandbox()).unwrap();
+        assert_eq!(Path::new(&applied[3]), sandbox().join("k8s").join("app.yaml"), "made full: kubectl doesn't run in the sandbox");
+        assert!(applied[4].starts_with("--filename=") && applied[4].ends_with("b.yaml") && applied[4].len() > "--filename=b.yaml".len());
+        let argv = with_kubeconfig(check_command("kubectl get pods -n web", &sandbox()).unwrap(), Path::new("K"));
+        assert_eq!(argv, ["kubectl", "get", "pods", "-n", "web", "--kubeconfig", "K"]);
+        assert_eq!(argv.iter().filter(|w| *w == "--kubeconfig").count(), 1);
+    }
+
+    #[test]
+    fn files_outside_the_sandbox_are_refused() {
+        let inside = sandbox().join("k8s").join("app.yaml");
+        assert!(check_command(&format!("kubectl apply -f \"{}\"", inside.display()), &sandbox()).is_ok());
+        assert!(check_command("kubectl apply -f k8s/app.yaml", &sandbox()).is_ok());
+        assert!(check_command("kubectl apply -f https://example.test/app.yaml", &sandbox()).is_ok());
+        let outside = if cfg!(windows) { r"C:\Users\me\.ssh\id_rsa" } else { "/home/me/.ssh/id_rsa" };
+        for bad in [
+            format!("kubectl apply -f \"{outside}\""),
+            "kubectl apply -f ../../other/app.yaml".to_string(),
+            "kubectl apply --filename=../x.yaml".to_string(),
+            "kubectl apply -k ../base".to_string(),
+            "kubectl apply -f file:///etc/passwd".to_string(),
+            "helm install web ../charts/web".to_string(),
+            format!("helm install web ./web --values \"{outside}\""),
+        ] {
+            assert!(check_command(&bad, &sandbox()).is_err(), "{bad}");
+        }
+        assert!(check_command("helm install web ./charts/web --values values.yaml", &sandbox()).is_ok());
+        assert!(check_command("helm install web oci://registry.example/charts/web", &sandbox()).is_ok());
+    }
+
+    #[test]
+    fn kept_data_is_never_deleted_by_a_command() {
+        for bad in [
+            "kubectl delete pvc data-db-0",
+            "kubectl delete persistentvolumeclaim/data",
+            "kubectl delete pv,svc x",
+            "kubectl delete namespace web",
+            "kubectl delete pods --all",
+            "kubectl delete deploy web -A",
+        ] {
+            assert!(check_command(bad, &sandbox()).is_err(), "{bad}");
+        }
+        assert!(check_command("kubectl delete deploy web", &sandbox()).is_ok());
+    }
+
+    #[test]
+    fn a_command_is_split_without_a_shell() {
+        assert_eq!(split_command(r#"kubectl exec web -- echo "a b" 'c d' e\ f"#).unwrap(), ["kubectl", "exec", "web", "--", "echo", "a b", "c d", "e f"]);
+        assert_eq!(split_command("kubectl  get   pods ''").unwrap(), ["kubectl", "get", "pods", ""]);
+        assert_eq!(split_command(r#"kubectl apply -f "C:\sandboxes\a b\x.yaml" -f C:\s\y.yaml"#).unwrap()[3..], [r"C:\sandboxes\a b\x.yaml", "-f", r"C:\s\y.yaml"]);
+        for bad in ["kubectl get pods; rm -rf /", "kubectl get pods | sh", "kubectl get $(x)", "kubectl get `x`", "kubectl get > f", "kubectl get \"unclosed"] {
+            assert!(split_command(bad).is_err(), "{bad}");
+        }
+    }
 
     const ALL: [(Os, Arch); 6] =
         [(Os::Windows, Arch::X64), (Os::Windows, Arch::Arm64), (Os::Macos, Arch::X64), (Os::Macos, Arch::Arm64), (Os::Linux, Arch::X64), (Os::Linux, Arch::Arm64)];
