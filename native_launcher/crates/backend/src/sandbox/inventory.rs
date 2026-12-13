@@ -13,6 +13,10 @@
 //!   engine asleep it does nothing. While engine events arrive it only refreshes what an
 //!   event (or a gap in them) marked dirty; otherwise one interval, [`INTERVAL_MS`].
 //!
+//! - The tab reads by asking again, so its reads [`Inventory::touch`]: a read counts as a
+//!   viewer for [`VIEW_MS`], and while watched one plain thread (holding a `Weak`) calls
+//!   `tick` about every [`LOOP_PACE_MS`]. It ends when nobody watched for that long.
+//!
 //! The memory/CPU watchdog (S8.31) does not read through here: safety stays on its own clock.
 
 use std::collections::BTreeMap;
@@ -27,6 +31,11 @@ pub const STALE_MS: u64 = 60_000;
 /// Reconnect backoff for the engine's event stream: first and longest wait.
 pub const BACKOFF_FIRST_MS: u64 = 1_000;
 pub const BACKOFF_MAX_MS: u64 = 30_000;
+
+/// A tab read counts as someone watching for this long.
+pub const VIEW_MS: u64 = 15_000;
+/// The timer loop ticks about this often while watched.
+pub const LOOP_PACE_MS: u64 = 1_000;
 
 /// The resource kinds the dashboard lists, one batch each.
 pub const KINDS: &[&str] = &["service", "stack", "volume", "image", "network", "cluster"];
@@ -204,6 +213,19 @@ struct State {
     events_live: bool,
     last_seq: Option<u64>,
     reconnects: u32,
+    /// When the tab last read (`touch`); a read counts as a viewer for [`VIEW_MS`].
+    last_touch_ms: Option<u64>,
+    /// The timer loop's thread is running.
+    looping: bool,
+    loops_started: usize,
+    /// Time between the loop's ticks; None runs no loop (tests drive `tick` themselves).
+    pace_ms: Option<u64>,
+}
+
+impl State {
+    fn watched(&self, now: u64) -> bool {
+        self.viewers > 0 || self.last_touch_ms.is_some_and(|t| now.saturating_sub(t) < VIEW_MS)
+    }
 }
 
 pub struct Inventory {
@@ -211,6 +233,8 @@ pub struct Inventory {
     clock: Clock,
     state: Mutex<State>,
     done: Condvar,
+    /// Itself, for the timer loop: the loop holds a Weak, never an Arc.
+    me: std::sync::Weak<Inventory>,
 }
 
 /// Someone is looking (the open menu or tab). Dropping the last one stops the timer.
@@ -230,7 +254,8 @@ impl Drop for Viewer {
 impl Inventory {
     pub fn new(probe: Arc<dyn Probe>, kinds: &[&str], clock: Clock) -> Arc<Self> {
         let shelves = kinds.iter().map(|k| (k.to_string(), Shelf::default())).collect();
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             probe,
             clock,
             state: Mutex::new(State {
@@ -242,6 +267,10 @@ impl Inventory {
                 events_live: false,
                 last_seq: None,
                 reconnects: 0,
+                last_touch_ms: None,
+                looping: false,
+                loops_started: 0,
+                pace_ms: Some(LOOP_PACE_MS),
             }),
             done: Condvar::new(),
         })
@@ -371,6 +400,7 @@ impl Inventory {
     /// An engine event for `kind` with sequence `seq`. A gap means events were missed:
     /// every kind is listed once.
     pub fn event(&self, seq: u64, kind: &str) {
+        let now = (self.clock)();
         let gap = {
             let mut s = self.lock();
             let gap = s.last_seq.is_some_and(|last| seq != last + 1);
@@ -378,7 +408,7 @@ impl Inventory {
                 return; // a repeat or out-of-order event
             }
             s.last_seq = Some(seq);
-            s.events_live = s.viewers > 0;
+            s.events_live = s.watched(now);
             s.reconnects = 0;
             gap
         };
@@ -403,7 +433,64 @@ impl Inventory {
     /// The menu or tab is open. Keep the guard while it is.
     pub fn watch(self: &Arc<Self>) -> Viewer {
         self.lock().viewers += 1;
+        self.ensure_loop();
         Viewer(self.clone())
+    }
+
+    /// The tab read me now. For [`VIEW_MS`] that counts as a viewer, and the timer loop runs.
+    /// The closed menu's small `overview` never touches: it reads the cache only.
+    pub fn touch(&self) {
+        let now = (self.clock)();
+        self.lock().last_touch_ms = Some(now);
+        self.ensure_loop();
+    }
+
+    /// A `watch()` guard lives, or the tab read within [`VIEW_MS`].
+    pub fn watched(&self) -> bool {
+        let now = (self.clock)();
+        self.lock().watched(now)
+    }
+
+    /// The timer loop's thread is running.
+    pub fn looping(&self) -> bool {
+        self.lock().looping
+    }
+
+    /// How many loop threads this inventory started, over its life.
+    pub fn loops_started(&self) -> usize {
+        self.lock().loops_started
+    }
+
+    /// Time between the loop's ticks; None runs no loop at all.
+    pub fn set_pace(&self, pace: Option<std::time::Duration>) {
+        self.lock().pace_ms = pace.map(|d| d.as_millis() as u64);
+    }
+
+    /// One plain thread calling `tick` about every `pace_ms` while watched; it ends when
+    /// nobody watches (checked and cleared under one lock, so a touch never finds a dying loop).
+    fn ensure_loop(&self) {
+        let pace = {
+            let mut s = self.lock();
+            let Some(pace) = s.pace_ms.filter(|_| !s.looping) else { return };
+            s.looping = true;
+            s.loops_started += 1;
+            pace
+        };
+        let weak = self.me.clone();
+        std::thread::spawn(move || loop {
+            let Some(inv) = weak.upgrade() else { return };
+            let now = (inv.clock)();
+            {
+                let mut s = inv.lock();
+                if !s.watched(now) {
+                    s.looping = false;
+                    return;
+                }
+            }
+            inv.tick();
+            drop(inv);
+            std::thread::sleep(std::time::Duration::from_millis(pace));
+        });
     }
 
     /// Events are flowing and someone watches: the event stream should be subscribed.
@@ -414,12 +501,12 @@ impl Inventory {
 
     /// The timer. Lists the kinds that need it and returns how many it listed.
     pub fn tick(&self) -> usize {
+        let now = (self.clock)();
         let due: Vec<String> = {
             let s = self.lock();
-            if s.viewers == 0 {
+            if !s.watched(now) {
                 return 0; // closed menu and tab: the cache answers
             }
-            let now = (self.clock)();
             let polling = !s.events_live;
             s.shelves
                 .iter()
@@ -516,7 +603,9 @@ pub(crate) mod tests {
     pub(crate) fn setup(engine: EngineState, rows: usize) -> (Arc<Inventory>, Arc<FakeProbe>, Arc<AtomicU64>) {
         let probe = FakeProbe::new(engine, rows);
         let (clock, t) = fake_clock();
-        (Inventory::new(probe.clone(), KINDS, clock), probe, t)
+        let inv = Inventory::new(probe.clone(), KINDS, clock);
+        inv.set_pace(None); // these tests drive `tick` themselves
+        (inv, probe, t)
     }
 
     #[test]
@@ -531,6 +620,93 @@ pub(crate) mod tests {
             assert_eq!(probe.calls(), KINDS.len(), "one call per kind for {n} rows");
             assert!(inv.snapshot("service").unwrap().live);
         }
+    }
+
+    /// A test inventory whose loop ticks every 5 ms of real time (the fake clock stays put).
+    fn looping(engine: EngineState) -> (Arc<Inventory>, Arc<FakeProbe>, Arc<AtomicU64>) {
+        let (inv, probe, t) = setup(engine, 3);
+        inv.set_pace(Some(Duration::from_millis(5)));
+        (inv, probe, t)
+    }
+
+    fn wait_until(what: impl Fn() -> bool) -> bool {
+        for _ in 0..400 {
+            if what() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn a_tab_read_starts_one_loop_and_two_reads_start_one() {
+        let (inv, probe, _) = looping(EngineState::Ready);
+        crate::sandbox::rows::rows(&inv, "", 0, "");
+        crate::sandbox::rows::rows(&inv, "", 0, "");
+        assert_eq!(inv.loops_started(), 1);
+        assert!(wait_until(|| probe.calls() == KINDS.len()), "the loop listed every kind");
+        assert!(wait_until(|| inv.snapshots().iter().all(|s| s.live)), "the rows turned live");
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(probe.calls(), KINDS.len(), "each kind listed once inside the interval");
+        let sizes = crate::sandbox::overview::Sizes::new(Arc::new(|_| 0), fake_clock().0);
+        let figures = |_: i64| -> (Option<f64>, Option<f64>) { (None, None) };
+        let title = |_: &str| String::new();
+        let input = crate::sandbox::overview::Inputs { sandboxes: Vec::new(), apps: Vec::new(), figures: &figures, title: &title, vm: Default::default() };
+        crate::sandbox::overview::sandbox_overview(&inv, &sizes, input);
+        assert_eq!(inv.loops_started(), 1, "the overview read joins the running loop");
+    }
+
+    #[test]
+    fn the_loop_ends_fifteen_seconds_after_the_last_read() {
+        let (inv, probe, t) = looping(EngineState::Ready);
+        inv.touch();
+        assert!(wait_until(|| probe.calls() == KINDS.len()));
+        t.fetch_add(VIEW_MS - 1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(inv.looping(), "still inside fifteen seconds");
+        t.fetch_add(1, Ordering::SeqCst);
+        assert!(wait_until(|| !inv.looping()), "the loop ended");
+        let calls = probe.calls();
+        t.fetch_add(INTERVAL_MS * 10, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(probe.calls(), calls, "no Podman call once the tab is closed");
+        inv.touch();
+        assert_eq!(inv.loops_started(), 2, "a later read starts a new loop");
+        assert!(wait_until(|| probe.calls() > calls));
+    }
+
+    #[test]
+    fn the_closed_menu_overview_starts_no_loop() {
+        let (inv, probe, _) = looping(EngineState::Ready);
+        for _ in 0..20 {
+            crate::sandbox::overview::overview(&inv);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(inv.loops_started(), 0);
+        assert!(!inv.watched());
+        assert_eq!(probe.calls(), 0);
+    }
+
+    #[test]
+    fn a_sleeping_engine_is_not_probed_by_the_loop() {
+        let (inv, probe, t) = looping(EngineState::Sleeping);
+        crate::sandbox::rows::rows(&inv, "", 0, "");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(inv.looping());
+        assert_eq!(probe.calls(), 0, "the loop never wakes a sleeping engine");
+        assert!(!inv.snapshot("service").unwrap().live);
+        t.fetch_add(VIEW_MS, Ordering::SeqCst);
+        assert!(wait_until(|| !inv.looping()));
+    }
+
+    #[test]
+    fn the_loop_holds_no_strong_reference() {
+        let (inv, _, _) = looping(EngineState::Sleeping);
+        inv.touch();
+        let weak = Arc::downgrade(&inv);
+        drop(inv);
+        assert!(wait_until(|| weak.upgrade().is_none()), "dropping the last Arc frees the inventory");
     }
 
     #[test]

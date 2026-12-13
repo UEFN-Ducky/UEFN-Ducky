@@ -188,6 +188,7 @@ fn with_figures(mut row: Value, figures: &dyn Fn(i64) -> (Option<f64>, Option<f6
 /// inventory only: listing never starts the VM. While the VM's rows aren't current they
 /// leave as `saved_rows` / `saved_images`, apart from the (empty) live lists.
 pub fn sandbox_overview(inv: &Inventory, sizes: &Arc<Sizes>, input: Inputs) -> Value {
+    inv.touch(); // the tab is reading: keep the timer loop running
     let live = inv.snapshot("service").is_some_and(|s| s.live);
     let containers = chat_rows(inv);
     let images_snap = inv.snapshot("image");

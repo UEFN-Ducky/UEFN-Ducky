@@ -31,6 +31,7 @@ fn actions(snap: &Snapshot, state: &str) -> Vec<&'static str> {
 
 /// One page of rows. `kind` empty or "all" means every kind.
 pub fn rows(inv: &Inventory, cursor: &str, limit: usize, kind: &str) -> Value {
+    inv.touch(); // the tab is reading: keep the timer loop running
     let kind = kind.trim();
     let snaps: Vec<Snapshot> = if kind.is_empty() || kind == "all" {
         inv.snapshots()
