@@ -1,0 +1,1020 @@
+//! The container engine behind Ducky's Linux VM: how Podman is called on each OS, which
+//! machine is Ducky's, what state it is in, and getting it ready one caller at a time.
+//!
+//! Windows runs Ducky's own Podman (`<tools_root>/podman/podman.exe`) with a WSL 2 machine,
+//! Linux the system's rootless `podman`, macOS Podman inside a Lima VM (`limactl shell`).
+//! Every engine command gets Ducky's own environment plus the engine's config folders,
+//! never a sandbox's: walled code never talks to the engine itself.
+//!
+//! Everything here blocks (it runs programs): call it from `spawn_blocking` or a thread.
+#![allow(clippy::disallowed_methods)]
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::contracts::{Capacity, Commands, EngineState, Health, Installer, Recovery, Services, Storage, VmError, VmResult};
+use super::idle::Idle;
+
+/// Time limit of one engine command.
+pub const CALL_LIMIT: Duration = Duration::from_secs(60);
+/// Time limit of starting the machine.
+pub const START_LIMIT: Duration = Duration::from_secs(180);
+/// Time limit of setting the machine up (download, init).
+pub const SETUP_LIMIT: Duration = Duration::from_secs(900);
+/// How long a caller waits for setup or start before it is told to come back.
+pub const PATIENCE: Duration = Duration::from_secs(10);
+
+pub const SETTING_UP: &str = "Setting up the sandbox VM (first time, a few minutes). Try again shortly.";
+pub const STARTING: &str = "Starting the sandbox VM. Try again shortly.";
+pub const CHECKING: &str = "Checking the sandbox VM. Try again shortly.";
+pub const STOPPING: &str = "The sandbox VM is stopping. Try again shortly.";
+
+// ---------------------------------------------------------------- how podman is called
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Windows,
+    Linux,
+    MacOs,
+}
+
+impl Os {
+    pub fn current() -> Os {
+        if cfg!(windows) {
+            Os::Windows
+        } else if cfg!(target_os = "macos") {
+            Os::MacOs
+        } else {
+            Os::Linux
+        }
+    }
+}
+
+/// Ducky's folders the engine lives in. Never a sandbox's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paths {
+    /// Shared portable tools (`sandbox::paths::tools_root`).
+    pub tools_root: PathBuf,
+    /// This Ducky's data root (`app_data_dir`): one machine per data root.
+    pub app_data: PathBuf,
+    /// macOS `LIMA_HOME`: short (`~/.ducky-lima`, as `vm::macos::lima_home`) so Lima's
+    /// sockets fit macOS's 104 bytes.
+    pub lima_home: PathBuf,
+}
+
+impl Paths {
+    pub fn this_ducky() -> Paths {
+        // ponytail: mirrors `vm::macos::lima_home`; call it once vm.rs declares that module.
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+        Paths { tools_root: crate::sandbox::paths::tools_root(), app_data: crate::app_data_dir(), lima_home: home.join(".ducky-lima") }
+    }
+
+    fn limactl(&self) -> PathBuf {
+        self.tools_root.join("lima").join("bin").join("limactl")
+    }
+}
+
+/// A program, the arguments that come before the caller's, and the variables added to
+/// Ducky's own environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineCmd {
+    pub program: PathBuf,
+    pub first_args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl EngineCmd {
+    /// A ready `Command` with `args` after the first ones. Inherits Ducky's environment;
+    /// adds only `env`.
+    pub fn command<S: AsRef<str>>(&self, args: &[S]) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.first_args).args(args.iter().map(AsRef::as_ref));
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+}
+
+fn path_str(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// How Podman is called on `os` for Ducky's machine `machine`.
+pub fn podman(os: Os, paths: &Paths, machine: &str) -> EngineCmd {
+    match os {
+        Os::Windows => {
+            let home = path_str(&paths.app_data.join("podman"));
+            EngineCmd {
+                program: paths.tools_root.join("podman").join("podman.exe"),
+                first_args: Vec::new(),
+                env: vec![
+                    ("XDG_CONFIG_HOME".into(), home.clone()),
+                    ("XDG_DATA_HOME".into(), home),
+                    ("CONTAINER_CONNECTION".into(), machine.into()),
+                ],
+            }
+        }
+        Os::Linux => EngineCmd { program: PathBuf::from("podman"), first_args: Vec::new(), env: Vec::new() },
+        Os::MacOs => EngineCmd {
+            program: paths.limactl(),
+            first_args: vec!["shell".into(), machine.into(), "podman".into()],
+            env: lima_env(paths),
+        },
+    }
+}
+
+fn lima_env(paths: &Paths) -> Vec<(String, String)> {
+    vec![("LIMA_HOME".into(), path_str(&paths.lima_home))]
+}
+
+/// `limactl` itself (macOS machine list, start, stop).
+pub fn limactl(paths: &Paths) -> EngineCmd {
+    EngineCmd { program: paths.limactl(), first_args: Vec::new(), env: lima_env(paths) }
+}
+
+/// The program that manages the machine: `podman machine ...` on Windows, `limactl ...` on
+/// macOS. Linux has no machine.
+fn machine_tool(os: Os, paths: &Paths, machine: &str) -> EngineCmd {
+    match os {
+        Os::MacOs => limactl(paths),
+        _ => {
+            let mut cmd = podman(os, paths, machine);
+            cmd.env.retain(|(k, _)| k != "CONTAINER_CONNECTION");
+            cmd
+        }
+    }
+}
+
+/// Ducky's machine for this data root: `ducky-` and a hash of the root, so a test Ducky
+/// (its own data root) never reuses or stops the person's machine.
+pub fn machine_name(data_root: &Path) -> String {
+    let mut text = path_str(data_root).replace('\\', "/");
+    while text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    if cfg!(any(windows, target_os = "macos")) {
+        text = text.to_lowercase();
+    }
+    // FNV-1a: stable across Rust versions, unlike `DefaultHasher`.
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("ducky-{:012x}", hash & 0xffff_ffff_ffff)
+}
+
+// ---------------------------------------------------------------- state
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Wsl {
+    Ready,
+    Missing,
+    VirtualizationOff,
+}
+
+/// Facts gathered by `Driver::probe`; `state_from` turns them into a state without I/O.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Probes {
+    /// Podman (Windows, Linux) or limactl (macOS) is there.
+    pub tool: bool,
+    /// `podman machine list --format json` (Windows) or `limactl list --json` (macOS).
+    pub machines: Option<String>,
+    /// `podman info` answered.
+    pub info_ok: bool,
+    /// `wsl --status` (Windows).
+    pub wsl: Option<Wsl>,
+    /// `sw_vers -productVersion`'s major (macOS).
+    pub macos_major: Option<u32>,
+    /// `/etc/os-release`'s `ID` and `ID_LIKE` (Linux).
+    pub distro: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MachineState {
+    Ready,
+    Stopped,
+    NotSetUp,
+    Cannot { reason: String, fix: String },
+}
+
+impl MachineState {
+    pub fn engine_state(&self) -> EngineState {
+        match self {
+            MachineState::Ready => EngineState::Ready,
+            MachineState::Stopped => EngineState::Sleeping,
+            MachineState::NotSetUp => EngineState::Absent,
+            MachineState::Cannot { reason, fix } => EngineState::Refused { reason: reason.clone(), fix: fix.clone() },
+        }
+    }
+}
+
+fn cannot(reason: impl Into<String>, fix: impl Into<String>) -> MachineState {
+    MachineState::Cannot { reason: reason.into(), fix: fix.into() }
+}
+
+/// The fix for a Linux without Podman, by distribution.
+pub fn install_podman_fix(distro: Option<&str>) -> String {
+    let ids = distro.unwrap_or_default().to_lowercase();
+    let has = |id: &str| ids.split_whitespace().any(|w| w == id);
+    let line = if has("ubuntu") || has("debian") {
+        "sudo apt install podman"
+    } else if has("fedora") || has("rhel") || has("centos") || has("rocky") || has("almalinux") {
+        "sudo dnf install podman"
+    } else if has("arch") || has("manjaro") {
+        "sudo pacman -S podman"
+    } else if has("opensuse") || has("suse") || has("opensuse-tumbleweed") || has("opensuse-leap") {
+        "sudo zypper install podman"
+    } else if has("alpine") {
+        "sudo apk add podman"
+    } else {
+        return "Install podman with your distribution's package manager, then try again.".into();
+    };
+    format!("Install podman: {line}")
+}
+
+/// One machine from a machine list: its name, whether it runs, and what kind it is.
+struct Listed {
+    name: String,
+    running: bool,
+    kind: Option<String>,
+}
+
+fn listed(os: Os, json: &str) -> Vec<Listed> {
+    // podman: one array. limactl: one object per line (newer versions may print an array).
+    let values: Vec<Value> = match serde_json::from_str::<Value>(json.trim()) {
+        Ok(Value::Array(items)) => items,
+        Ok(one @ Value::Object(_)) => vec![one],
+        _ => json.lines().filter_map(|l| serde_json::from_str(l.trim()).ok()).collect(),
+    };
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    values
+        .iter()
+        .filter_map(|v| match os {
+            Os::MacOs => Some(Listed {
+                name: text(v, "name")?,
+                running: text(v, "status").as_deref() == Some("Running"),
+                kind: Some("lima".into()),
+            }),
+            _ => Some(Listed {
+                name: text(v, "Name")?,
+                running: v.get("Running").and_then(Value::as_bool).unwrap_or(false),
+                kind: text(v, "VMType"),
+            }),
+        })
+        .collect()
+}
+
+/// The state of Ducky's machine `name` from what `probes` found. No I/O.
+pub fn state_from(os: Os, name: &str, probes: &Probes) -> MachineState {
+    match os {
+        Os::Windows => match probes.wsl {
+            Some(Wsl::Missing) | None => cannot(
+                "WSL 2 is not installed on this PC",
+                "Open PowerShell as administrator, run `wsl --install --no-distribution`, then restart the PC.",
+            ),
+            Some(Wsl::VirtualizationOff) => cannot(
+                "virtualization is turned off on this PC",
+                "Turn on virtualization (Intel VT-x or AMD-V/SVM) in the PC's BIOS/UEFI settings, then restart the PC.",
+            ),
+            Some(Wsl::Ready) => machine_state(os, name, probes),
+        },
+        Os::Linux => {
+            if !probes.tool {
+                cannot("podman is not installed", install_podman_fix(probes.distro.as_deref()))
+            } else if probes.info_ok {
+                MachineState::Ready
+            } else {
+                MachineState::NotSetUp
+            }
+        }
+        Os::MacOs => match probes.macos_major {
+            Some(major) if major < 13 => cannot(
+                format!("macOS {major} is too old for the sandbox VM"),
+                "Update to macOS 13 (Ventura) or newer.",
+            ),
+            _ => machine_state(os, name, probes),
+        },
+    }
+}
+
+fn machine_state(os: Os, name: &str, probes: &Probes) -> MachineState {
+    if !probes.tool {
+        return MachineState::NotSetUp;
+    }
+    let all = probes.machines.as_deref().map(|j| listed(os, j)).unwrap_or_default();
+    let Some(ours) = all.iter().find(|m| m.name == name) else {
+        return MachineState::NotSetUp;
+    };
+    // Full identity before reuse: same name and the kind Ducky makes.
+    let want = if os == Os::MacOs { "lima" } else { "wsl" };
+    if ours.kind.as_deref().is_some_and(|k| !k.eq_ignore_ascii_case(want)) {
+        let rm = if os == Os::MacOs { format!("limactl delete {name}") } else { format!("podman machine rm {name}") };
+        return cannot(format!("a machine named {name} exists but is not Ducky's"), format!("Remove it ({rm}), then try again."));
+    }
+    if ours.running && probes.info_ok {
+        MachineState::Ready
+    } else {
+        MachineState::Stopped
+    }
+}
+
+// ---------------------------------------------------------------- running commands
+
+/// Ends the child (and stops waiting for it) when dropped: no engine command outlives
+/// its caller.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ran {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+fn text_of(bytes: &[u8]) -> String {
+    // `wsl.exe` writes UTF-16LE.
+    if bytes.len() >= 2 && bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count() * 2 >= bytes.len() / 2 {
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&units).replace('\u{feff}', "");
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Run `cmd` with a time limit; past it the program is killed.
+pub fn run_limited(mut cmd: Command, limit: Duration) -> VmResult<Ran> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let child = cmd
+        .spawn()
+        .map_err(|e| VmError::Refused { reason: format!("{program} did not start: {e}"), fix: "Try again; if it keeps failing, reinstall the sandbox VM.".into() })?;
+    let mut child = KillOnDrop(child);
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(child.0.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = drain(child.0.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let started = Instant::now();
+    let status = loop {
+        match child.0.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= limit => return Err(VmError::TimedOut { after: limit }),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(VmError::Refused { reason: format!("{program}: {e}"), fix: "Try again.".into() }),
+        }
+    };
+    let stdout = text_of(&out.join().unwrap_or_default());
+    let stderr = text_of(&err.join().unwrap_or_default());
+    Ok(Ran { ok: status.success(), stdout, stderr })
+}
+
+// ---------------------------------------------------------------- driver
+
+/// The side effects the engine needs. `PodmanDriver` runs the real commands; tests fake it.
+pub trait Driver: Send + Sync {
+    fn probe(&self) -> Probes;
+    fn set_up(&self) -> VmResult<()>;
+    fn start(&self) -> VmResult<()>;
+    fn stop(&self) -> VmResult<()>;
+}
+
+/// Sets the machine up when it is missing (S6.2 Windows, S6.3 macOS register theirs).
+pub type SetUpHook = Box<dyn Fn(Os, &Paths, &str) -> VmResult<()> + Send + Sync>;
+static SET_UP_HOOK: OnceLock<SetUpHook> = OnceLock::new();
+
+/// Replace the built-in setup (download, image, provisioning). First registration wins.
+pub fn set_set_up_hook(hook: SetUpHook) -> bool {
+    SET_UP_HOOK.set(hook).is_ok()
+}
+
+pub struct PodmanDriver {
+    pub os: Os,
+    pub paths: Paths,
+    pub machine: String,
+}
+
+impl PodmanDriver {
+    pub fn for_this_ducky() -> PodmanDriver {
+        let paths = Paths::this_ducky();
+        PodmanDriver { os: Os::current(), machine: machine_name(&paths.app_data), paths }
+    }
+
+    fn run_tool<S: AsRef<str>>(&self, args: &[S], limit: Duration) -> VmResult<Ran> {
+        run_limited(machine_tool(self.os, &self.paths, &self.machine).command(args), limit)
+    }
+
+    fn must(&self, what: &str, ran: VmResult<Ran>) -> VmResult<()> {
+        match ran? {
+            Ran { ok: true, .. } => Ok(()),
+            Ran { stderr, stdout, .. } => {
+                let said = if stderr.trim().is_empty() { stdout } else { stderr };
+                Err(VmError::Refused {
+                    reason: format!("{what} failed: {}", said.trim()),
+                    fix: "Try again; if it keeps failing, restart the PC.".into(),
+                })
+            }
+        }
+    }
+
+    fn wsl(&self) -> Wsl {
+        let mut cmd = Command::new("wsl.exe");
+        cmd.arg("--status");
+        match run_limited(cmd, CALL_LIMIT) {
+            Err(_) => Wsl::Missing,
+            Ok(ran) => {
+                let said = format!("{}\n{}", ran.stdout, ran.stderr).to_lowercase();
+                if said.contains("virtualization") || said.contains("virtual machine platform") || said.contains("hcs_e_hyperv_not_installed") {
+                    Wsl::VirtualizationOff
+                } else if ran.ok {
+                    Wsl::Ready
+                } else {
+                    Wsl::Missing
+                }
+            }
+        }
+    }
+
+    fn info_ok(&self) -> bool {
+        let cmd = podman(self.os, &self.paths, &self.machine).command(&["info", "--format", "json"]);
+        run_limited(cmd, CALL_LIMIT).map(|r| r.ok).unwrap_or(false)
+    }
+}
+
+fn os_release_ids() -> Option<String> {
+    let text = std::fs::read_to_string("/etc/os-release").ok()?;
+    let ids: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("ID=").or_else(|| l.strip_prefix("ID_LIKE=")))
+        .map(|v| v.trim_matches('"').to_string())
+        .collect();
+    Some(ids.join(" "))
+}
+
+impl Driver for PodmanDriver {
+    fn probe(&self) -> Probes {
+        let mut p = Probes::default();
+        match self.os {
+            Os::Windows => {
+                p.wsl = Some(self.wsl());
+                if p.wsl != Some(Wsl::Ready) {
+                    return p;
+                }
+                p.tool = podman(self.os, &self.paths, &self.machine).program.is_file();
+                if !p.tool {
+                    return p;
+                }
+                p.machines = self.run_tool(&["machine", "list", "--format", "json"], CALL_LIMIT).ok().filter(|r| r.ok).map(|r| r.stdout);
+            }
+            Os::Linux => {
+                p.distro = os_release_ids();
+                p.tool = run_limited(podman(self.os, &self.paths, &self.machine).command(&["--version"]), CALL_LIMIT).is_ok_and(|r| r.ok);
+                if p.tool {
+                    p.info_ok = self.info_ok();
+                }
+                return p;
+            }
+            Os::MacOs => {
+                let mut sw = Command::new("sw_vers");
+                sw.arg("-productVersion");
+                p.macos_major = run_limited(sw, CALL_LIMIT).ok().and_then(|r| r.stdout.trim().split('.').next()?.parse().ok());
+                if p.macos_major.is_some_and(|m| m < 13) {
+                    return p;
+                }
+                p.tool = self.paths.limactl().is_file();
+                if !p.tool {
+                    return p;
+                }
+                p.machines = self.run_tool(&["list", "--json"], CALL_LIMIT).ok().filter(|r| r.ok).map(|r| r.stdout);
+            }
+        }
+        let running = p.machines.as_deref().map(|j| listed(self.os, j)).unwrap_or_default().iter().any(|m| m.name == self.machine && m.running);
+        if running {
+            p.info_ok = self.info_ok();
+        }
+        p
+    }
+
+    fn set_up(&self) -> VmResult<()> {
+        if let Some(hook) = SET_UP_HOOK.get() {
+            return hook(self.os, &self.paths, &self.machine);
+        }
+        match self.os {
+            Os::Linux => Ok(()),
+            Os::Windows => {
+                if !podman(self.os, &self.paths, &self.machine).program.is_file() {
+                    return Err(VmError::Refused {
+                        reason: "Ducky's Podman is not downloaded yet".into(),
+                        fix: "Update Ducky, then try again.".into(),
+                    });
+                }
+                let ran = self.run_tool(&["machine", "init", &self.machine], SETUP_LIMIT);
+                self.must("podman machine init", ran)
+            }
+            Os::MacOs => {
+                let name = format!("--name={}", self.machine);
+                let ran = self.run_tool(&["create", "--tty=false", &name, "template://podman"], SETUP_LIMIT);
+                self.must("limactl create", ran)
+            }
+        }
+    }
+
+    fn start(&self) -> VmResult<()> {
+        match self.os {
+            Os::Linux => Ok(()),
+            Os::Windows => {
+                let ran = self.run_tool(&["machine", "start", &self.machine], START_LIMIT);
+                self.must("podman machine start", ran)
+            }
+            Os::MacOs => {
+                let ran = self.run_tool(&["start", "--tty=false", &self.machine], START_LIMIT);
+                self.must("limactl start", ran)
+            }
+        }
+    }
+
+    fn stop(&self) -> VmResult<()> {
+        match self.os {
+            Os::Linux => Ok(()),
+            Os::Windows => {
+                let ran = self.run_tool(&["machine", "stop", &self.machine], CALL_LIMIT);
+                self.must("podman machine stop", ran)
+            }
+            Os::MacOs => {
+                let ran = self.run_tool(&["stop", &self.machine], CALL_LIMIT);
+                self.must("limactl stop", ran)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the engine
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Job {
+    Checking,
+    SettingUp,
+    Starting,
+    Stopping,
+}
+
+impl Job {
+    fn busy(self) -> VmError {
+        let reason = match self {
+            Job::Checking => CHECKING,
+            Job::SettingUp => SETTING_UP,
+            Job::Starting => STARTING,
+            Job::Stopping => STOPPING,
+        };
+        VmError::Refused { reason: reason.into(), fix: "Try again shortly.".into() }
+    }
+}
+
+struct Work {
+    job: Option<Job>,
+    /// Bumped each time a job ends; waiters watch it.
+    round: u64,
+    /// How the last job ended.
+    last: VmResult<()>,
+}
+
+/// Ducky's machine: readiness one caller at a time, holds, and the idle stop.
+pub struct VmEngine {
+    os: Os,
+    name: String,
+    driver: Box<dyn Driver>,
+    work: Mutex<Work>,
+    done: Condvar,
+    patience: Duration,
+    idle: Arc<Idle>,
+}
+
+impl VmEngine {
+    pub fn new(os: Os, name: impl Into<String>, driver: Box<dyn Driver>, patience: Duration, idle_after: Duration) -> Arc<VmEngine> {
+        Arc::new(VmEngine {
+            os,
+            name: name.into(),
+            driver,
+            work: Mutex::new(Work { job: None, round: 0, last: Ok(()) }),
+            done: Condvar::new(),
+            patience,
+            idle: Arc::new(Idle::new(idle_after)),
+        })
+    }
+
+    pub fn os(&self) -> Os {
+        self.os
+    }
+
+    pub fn machine(&self) -> &str {
+        &self.name
+    }
+
+    /// The machine's state now. Reads only: never sets up or starts anything.
+    pub fn machine_state(&self) -> MachineState {
+        state_from(self.os, &self.name, &self.driver.probe())
+    }
+
+    /// Keep the machine running while the guard lives (ten idle minutes stop it).
+    pub fn hold(&self) -> super::idle::Hold {
+        self.idle.hold()
+    }
+
+    fn finish(&self, w: &mut Work, last: VmResult<()>) {
+        w.job = None;
+        w.round += 1;
+        w.last = last;
+        self.done.notify_all();
+    }
+
+    /// Set up or start the machine when needed, one job at a time. A caller is answered
+    /// within the patience (10 s); past it the job goes on and the caller hears why to come
+    /// back.
+    pub fn ensure_ready(self: &Arc<Self>) -> VmResult<()> {
+        let deadline = Instant::now() + self.patience;
+        let mut ran_one = false;
+        let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(job) = w.job {
+                let round = w.round;
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(job.busy());
+                }
+                let (g, _) = self.done.wait_timeout_while(w, left, |w| w.round == round).unwrap_or_else(|p| p.into_inner());
+                w = g;
+                if w.round == round {
+                    return Err(job.busy());
+                }
+                if job != Job::Checking {
+                    w.last.clone()?;
+                    ran_one = true;
+                }
+                continue;
+            }
+            w.job = Some(Job::Checking);
+            drop(w);
+            let state = self.machine_state();
+            w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+            let job = match state {
+                MachineState::Ready => {
+                    self.finish(&mut w, Ok(()));
+                    self.idle.touch(Instant::now());
+                    return Ok(());
+                }
+                MachineState::Cannot { reason, fix } => {
+                    let err = VmError::Refused { reason, fix };
+                    self.finish(&mut w, Err(err.clone()));
+                    return Err(err);
+                }
+                _ if ran_one => {
+                    let err = VmError::Refused {
+                        reason: format!("the sandbox VM did not come up ({state:?} after setting it up)"),
+                        fix: "Try again; if it keeps failing, restart the PC.".into(),
+                    };
+                    self.finish(&mut w, Err(err.clone()));
+                    return Err(err);
+                }
+                MachineState::NotSetUp => Job::SettingUp,
+                MachineState::Stopped => Job::Starting,
+            };
+            w.job = Some(job);
+            let me = Arc::clone(self);
+            std::thread::Builder::new()
+                .name("sandbox-vm-ready".into())
+                .spawn(move || {
+                    let out = match job {
+                        Job::SettingUp => me.driver.set_up().and_then(|()| me.driver.start()),
+                        _ => me.driver.start(),
+                    };
+                    if out.is_ok() {
+                        me.idle.touch(Instant::now());
+                    }
+                    let mut w = me.work.lock().unwrap_or_else(|p| p.into_inner());
+                    me.finish(&mut w, out);
+                })
+                .map_err(|e| VmError::Refused { reason: format!("no thread to start the VM: {e}"), fix: "Try again.".into() })?;
+        }
+    }
+
+    /// Stop the machine when nobody held it for the idle time. Returns whether it stopped.
+    pub fn tick(&self, now: Instant) -> bool {
+        self.stop_if(|idle| idle.due(now))
+    }
+
+    /// Stop the machine if this Ducky used it (app shutdown). Holds don't keep it up.
+    pub fn stop_now(&self) -> bool {
+        self.stop_if(|idle| idle.used())
+    }
+
+    fn stop_if(&self, should: impl Fn(&Idle) -> bool) -> bool {
+        let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        if w.job.is_some() || !should(&self.idle) {
+            return false;
+        }
+        w.job = Some(Job::Stopping);
+        drop(w);
+        let out = self.driver.stop();
+        if out.is_ok() {
+            self.idle.mark_stopped();
+        }
+        let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        let stopped = out.is_ok();
+        self.finish(&mut w, out);
+        stopped
+    }
+}
+
+impl Health for VmEngine {
+    fn state(&self) -> EngineState {
+        if self.work.lock().map(|w| w.job == Some(Job::Starting) || w.job == Some(Job::SettingUp)).unwrap_or(false) {
+            return EngineState::Starting;
+        }
+        self.machine_state().engine_state()
+    }
+}
+impl Commands for VmEngine {}
+impl Storage for VmEngine {}
+impl Capacity for VmEngine {}
+impl Services for VmEngine {}
+impl Recovery for VmEngine {}
+impl Installer for VmEngine {}
+
+static GLOBAL: OnceLock<Arc<VmEngine>> = OnceLock::new();
+
+/// This Ducky's engine; the first call starts its idle watch.
+pub fn global() -> &'static Arc<VmEngine> {
+    GLOBAL.get_or_init(|| {
+        let driver = PodmanDriver::for_this_ducky();
+        let engine = VmEngine::new(driver.os, driver.machine.clone(), Box::new(driver), PATIENCE, super::idle::IDLE_AFTER);
+        super::idle::watch(Arc::clone(&engine));
+        engine
+    })
+}
+
+/// The engine when this run made one (never makes it).
+pub fn started() -> Option<&'static Arc<VmEngine>> {
+    GLOBAL.get()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn paths() -> Paths {
+        Paths { tools_root: PathBuf::from("/d/tools/sandbox"), app_data: PathBuf::from("/d/data"), lima_home: PathBuf::from("/u/.ducky-lima") }
+    }
+
+    #[test]
+    fn podman_is_called_the_right_way_per_os() {
+        let p = paths();
+        let win = podman(Os::Windows, &p, "ducky-1");
+        assert_eq!(win.program, p.tools_root.join("podman").join("podman.exe"));
+        assert!(win.first_args.is_empty());
+        let home = path_str(&p.app_data.join("podman"));
+        assert!(win.env.contains(&("XDG_CONFIG_HOME".into(), home.clone())));
+        assert!(win.env.contains(&("XDG_DATA_HOME".into(), home)));
+        assert!(win.env.contains(&("CONTAINER_CONNECTION".into(), "ducky-1".into())));
+
+        let linux = podman(Os::Linux, &p, "ducky-1");
+        assert_eq!(linux.program, PathBuf::from("podman"));
+        assert!(linux.first_args.is_empty() && linux.env.is_empty());
+
+        let mac = podman(Os::MacOs, &p, "ducky-1");
+        assert_eq!(mac.program, p.tools_root.join("lima").join("bin").join("limactl"));
+        assert_eq!(mac.first_args, ["shell", "ducky-1", "podman"]);
+        assert_eq!(mac.env, [("LIMA_HOME".to_string(), "/u/.ducky-lima".to_string())]);
+
+        let cmd = mac.command(&["ps", "--all"]);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["shell", "ducky-1", "podman", "ps", "--all"]);
+        // `podman machine ...` must not name a connection.
+        assert!(!machine_tool(Os::Windows, &p, "ducky-1").env.iter().any(|(k, _)| k == "CONTAINER_CONNECTION"));
+    }
+
+    #[test]
+    fn podman_never_gets_a_sandbox_environment() {
+        let p = paths();
+        let allowed = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "CONTAINER_CONNECTION", "LIMA_HOME"];
+        for os in [Os::Windows, Os::Linux, Os::MacOs] {
+            let cmd = podman(os, &p, "ducky-1").command(&["info"]);
+            for (k, v) in cmd.get_envs() {
+                let k = k.to_string_lossy();
+                assert!(allowed.contains(&k.as_ref()), "{os:?} sets {k}");
+                let v = v.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+                assert!(!v.contains("sandboxes"), "{os:?} {k} points into a sandbox: {v}");
+            }
+            assert!(cmd.get_current_dir().is_none());
+        }
+    }
+
+    #[test]
+    fn a_test_ducky_gets_its_own_machine_name() {
+        let person = machine_name(Path::new("C:/Users/a/AppData/Local/UEFN-Ducky"));
+        let test = machine_name(Path::new("C:/Temp/ducky-tests-1234"));
+        assert_ne!(person, test);
+        assert!(person.starts_with("ducky-") && person.len() == "ducky-".len() + 12);
+        assert_eq!(person, machine_name(Path::new("C:/Users/a/AppData/Local/UEFN-Ducky/")));
+        assert_eq!(person, machine_name(Path::new("C:\\Users\\a\\AppData\\Local\\UEFN-Ducky")));
+    }
+
+    fn win(machines: &str, info_ok: bool) -> Probes {
+        Probes { tool: true, machines: Some(machines.into()), info_ok, wsl: Some(Wsl::Ready), ..Probes::default() }
+    }
+
+    #[test]
+    fn state_reads_ready_stopped_not_set_up_and_cannot() {
+        let up = r#"[{"Name":"ducky-1","Running":true,"VMType":"wsl"}]"#;
+        let down = r#"[{"Name":"ducky-1","Running":false,"VMType":"wsl"}]"#;
+        let other = r#"[{"Name":"podman-machine-default","Running":true,"VMType":"wsl"},{"Name":"ducky-10","Running":true}]"#;
+        assert_eq!(state_from(Os::Windows, "ducky-1", &win(up, true)), MachineState::Ready);
+        assert_eq!(state_from(Os::Windows, "ducky-1", &win(up, false)), MachineState::Stopped);
+        assert_eq!(state_from(Os::Windows, "ducky-1", &win(down, false)), MachineState::Stopped);
+        assert_eq!(state_from(Os::Windows, "ducky-1", &win(other, true)), MachineState::NotSetUp);
+        assert_eq!(state_from(Os::Windows, "ducky-1", &Probes { wsl: Some(Wsl::Ready), ..Probes::default() }), MachineState::NotSetUp);
+        let hyperv = r#"[{"Name":"ducky-1","Running":true,"VMType":"hyperv"}]"#;
+        assert!(matches!(state_from(Os::Windows, "ducky-1", &win(hyperv, true)), MachineState::Cannot { .. }));
+
+        let no_wsl = Probes { wsl: Some(Wsl::Missing), ..Probes::default() };
+        match state_from(Os::Windows, "ducky-1", &no_wsl) {
+            MachineState::Cannot { reason, fix } => {
+                assert!(reason.contains("WSL 2"));
+                assert!(fix.contains("wsl --install"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let no_virt = Probes { wsl: Some(Wsl::VirtualizationOff), ..Probes::default() };
+        assert!(matches!(state_from(Os::Windows, "ducky-1", &no_virt), MachineState::Cannot { fix, .. } if fix.contains("BIOS")));
+
+        // Linux: missing Podman gets a fix for its distribution.
+        let ubuntu = Probes { distro: Some("ubuntu debian".into()), ..Probes::default() };
+        assert_eq!(
+            state_from(Os::Linux, "x", &ubuntu),
+            MachineState::Cannot { reason: "podman is not installed".into(), fix: "Install podman: sudo apt install podman".into() }
+        );
+        let fedora = Probes { distro: Some("fedora".into()), ..Probes::default() };
+        assert!(matches!(state_from(Os::Linux, "x", &fedora), MachineState::Cannot { fix, .. } if fix.contains("dnf")));
+        assert_eq!(state_from(Os::Linux, "x", &Probes { tool: true, info_ok: true, ..Probes::default() }), MachineState::Ready);
+        assert_eq!(state_from(Os::Linux, "x", &Probes { tool: true, ..Probes::default() }), MachineState::NotSetUp);
+
+        // macOS: below 13 cannot; limactl prints one object per line.
+        let old = Probes { macos_major: Some(12), tool: true, ..Probes::default() };
+        assert!(matches!(state_from(Os::MacOs, "ducky-1", &old), MachineState::Cannot { fix, .. } if fix.contains("macOS 13")));
+        let lima = "{\"name\":\"default\",\"status\":\"Running\"}\n{\"name\":\"ducky-1\",\"status\":\"Stopped\"}\n";
+        let mac = Probes { macos_major: Some(14), tool: true, machines: Some(lima.into()), ..Probes::default() };
+        assert_eq!(state_from(Os::MacOs, "ducky-1", &mac), MachineState::Stopped);
+        let lima_up = "[{\"name\":\"ducky-1\",\"status\":\"Running\"}]";
+        let mac_up = Probes { macos_major: Some(14), tool: true, machines: Some(lima_up.into()), info_ok: true, ..Probes::default() };
+        assert_eq!(state_from(Os::MacOs, "ducky-1", &mac_up), MachineState::Ready);
+        assert_eq!(state_from(Os::MacOs, "ducky-1", &Probes { macos_major: Some(14), ..Probes::default() }), MachineState::NotSetUp);
+
+        assert_eq!(MachineState::Stopped.engine_state(), EngineState::Sleeping);
+        assert_eq!(MachineState::NotSetUp.engine_state(), EngineState::Absent);
+    }
+
+    #[test]
+    fn wsl_text_is_read_as_utf16() {
+        let bytes: Vec<u8> = "Default Version: 2".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(text_of(&bytes), "Default Version: 2");
+        assert_eq!(text_of(b"plain"), "plain");
+    }
+
+    /// A Windows machine in memory: set up, running, counted.
+    #[derive(Default)]
+    pub(crate) struct FakeDriver {
+        pub set_up: AtomicU32,
+        pub starts: AtomicU32,
+        pub stops: AtomicU32,
+        pub slow: Duration,
+        pub state: Mutex<(bool, bool)>, // (exists, running)
+    }
+
+    impl Driver for FakeDriver {
+        fn probe(&self) -> Probes {
+            let (exists, running) = *self.state.lock().unwrap();
+            let json = if exists { format!(r#"[{{"Name":"ducky-1","Running":{running},"VMType":"wsl"}}]"#) } else { "[]".into() };
+            win(&json, running)
+        }
+        fn set_up(&self) -> VmResult<()> {
+            std::thread::sleep(self.slow);
+            self.set_up.fetch_add(1, Ordering::SeqCst);
+            self.state.lock().unwrap().0 = true;
+            Ok(())
+        }
+        fn start(&self) -> VmResult<()> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            self.state.lock().unwrap().1 = true;
+            Ok(())
+        }
+        fn stop(&self) -> VmResult<()> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            self.state.lock().unwrap().1 = false;
+            Ok(())
+        }
+    }
+
+    /// The fake's counters stay reachable after the engine owns it.
+    struct Shared(Arc<FakeDriver>);
+    impl Driver for Shared {
+        fn probe(&self) -> Probes {
+            self.0.probe()
+        }
+        fn set_up(&self) -> VmResult<()> {
+            self.0.set_up()
+        }
+        fn start(&self) -> VmResult<()> {
+            self.0.start()
+        }
+        fn stop(&self) -> VmResult<()> {
+            self.0.stop()
+        }
+    }
+
+    pub(crate) fn engine(slow: Duration, patience: Duration) -> (Arc<VmEngine>, Arc<FakeDriver>) {
+        let fake = Arc::new(FakeDriver { slow, ..FakeDriver::default() });
+        let e = VmEngine::new(Os::Windows, "ducky-1", Box::new(Shared(Arc::clone(&fake))), patience, Duration::from_secs(600));
+        (e, fake)
+    }
+
+    #[test]
+    fn two_callers_set_up_once() {
+        let (e, fake) = engine(Duration::from_millis(200), Duration::from_secs(10));
+        let callers: Vec<_> = (0..2)
+            .map(|_| {
+                let e = Arc::clone(&e);
+                std::thread::spawn(move || e.ensure_ready())
+            })
+            .collect();
+        for c in callers {
+            assert_eq!(c.join().unwrap(), Ok(()));
+        }
+        assert_eq!(fake.set_up.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(fake.set_up.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_caller_past_its_patience_is_told_to_come_back() {
+        let (e, fake) = engine(Duration::from_millis(400), Duration::from_millis(50));
+        match e.ensure_ready() {
+            Err(VmError::Refused { reason, .. }) => assert_eq!(reason, SETTING_UP),
+            other => panic!("{other:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(fake.set_up.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_stopped_machine_is_started_not_set_up() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        *fake.state.lock().unwrap() = (true, false);
+        assert_eq!(e.state(), EngineState::Sleeping);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0, "reading the state starts nothing");
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!((fake.set_up.load(Ordering::SeqCst), fake.starts.load(Ordering::SeqCst)), (0, 1));
+    }
+
+    #[test]
+    fn a_held_machine_is_not_stopped_and_an_idle_one_is() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        assert!(!e.stop_now(), "never used: nothing to stop");
+        assert_eq!(e.ensure_ready(), Ok(()));
+        let later = |d: u64| Instant::now() + Duration::from_secs(d);
+        let hold = e.hold();
+        assert!(!e.tick(later(3600)), "held");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
+        drop(hold);
+        assert!(!e.tick(later(60)), "only a minute idle");
+        assert!(e.tick(later(601)));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        assert!(!e.tick(later(1200)), "already stopped");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        // Used again, then the app closes: shutdown stops it even while held.
+        assert_eq!(e.ensure_ready(), Ok(()));
+        let _held = e.hold();
+        assert!(e.stop_now());
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 2);
+    }
+}
