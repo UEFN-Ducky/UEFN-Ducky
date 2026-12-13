@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use super::walls::git_command;
 use super::walls::wrapper::{self, Wrapper};
+use super::walls::Leases;
 use super::{paths, policy};
 use crate::api::Api;
 
@@ -35,19 +36,29 @@ pub async fn git(args: &[&str], cwd: &Path, timeout_s: u64) -> Result<String, St
 /// How git in a sandbox folder starts: inside the walls' helper keeping every sandbox variable
 /// (already free of secrets, S2.7), as is where this machine runs no walls; refused with the
 /// fix when the walls are missing or live in the VM, never Ducky's git on the PC instead.
-/// `(program, args, env)`.
-type Launch = (PathBuf, Vec<String>, Vec<(String, String)>);
+#[derive(Debug, PartialEq)]
+struct Launch {
+    program: PathBuf,
+    args: Vec<String>,
+    /// The sandbox's variables, then the walls' (later wins: on Windows the letter spelling).
+    env: Vec<(String, String)>,
+    /// The folder on the sandbox's drive letter (Windows walls); `None` = the caller's.
+    cwd: Option<PathBuf>,
+    /// The drive letters: keep this until git has ended.
+    held: Leases,
+}
 
 fn walled_git(exe: &Path, args: &[&str], env: &BTreeMap<String, String>, walls: Result<Option<Wrapper>, String>) -> Result<Launch, String> {
     let base: Vec<(String, String)> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
     Ok(match walls? {
-        None => (exe.to_path_buf(), args, base),
+        None => Launch { program: exe.to_path_buf(), args, env: base, cwd: None, held: Leases::default() },
         Some(walls) => {
             let argv: Vec<String> = [exe.to_string_lossy().into_owned()].into_iter().chain(args).collect();
             let keep: Vec<String> = env.keys().cloned().collect();
             let wrap = walls.wrap(&argv, &keep, None, false);
-            (wrap.program, wrap.args, base.into_iter().chain(wrap.env).collect())
+            let cwd = wrap.cwd();
+            Launch { program: wrap.program, args: wrap.args, env: base.into_iter().chain(wrap.env).collect(), cwd, held: wrap.held }
         }
     })
 }
@@ -98,20 +109,22 @@ async fn git_in(args: &[&str], cwd: &Path, timeout_s: u64, env: Option<&BTreeMap
     let Some(exe) = found else {
         return Err("Git isn't installed. Call sandbox_setup(runtime='git') first.".into());
     };
-    let mut command = match (env, walls) {
+    // `_held` keeps the sandbox's drive letters until git has ended (end of this function).
+    let (mut command, folder, _held) = match (env, walls) {
         (Some(env), Some(walls)) => {
-            let (program, args, vars) = walled_git(&exe, args, env, walls)?;
-            let mut command = tokio::process::Command::new(program);
-            command.env_clear().envs(vars).args(args);
-            command
+            // A refusal (NO_LETTER, missing walls) comes back here: no git starts.
+            let launch = walled_git(&exe, args, env, walls)?;
+            let mut command = tokio::process::Command::new(&launch.program);
+            command.env_clear().envs(launch.env.iter().map(|(k, v)| (k, v))).args(&launch.args);
+            (command, launch.cwd.clone().unwrap_or_else(|| cwd.to_path_buf()), launch.held)
         }
         _ => {
             let mut command = tokio::process::Command::new(exe);
             command.args(args);
-            command
+            (command, cwd.to_path_buf(), Leases::default())
         }
     };
-    command.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    command.current_dir(folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     finish(command, args, cwd, timeout_s, env.is_some()).await
 }
 
@@ -507,8 +520,8 @@ pub(crate) mod tests {
 
     #[test]
     fn sandbox_git_runs_inside_the_walls_keeping_the_sandbox_env() {
-        let walls = Wrapper { exe: "ducky".into(), policy: crate::sandbox::walls::fixtures::policy() };
-        let (program, args, env) = walled_git(Path::new("/usr/bin/git"), &["clone", "x"], &sandbox_env(), Ok(Some(walls))).unwrap();
+        let walls = Wrapper::plain("ducky".into(), crate::sandbox::walls::fixtures::policy());
+        let Launch { program, args, env, .. } = walled_git(Path::new("/usr/bin/git"), &["clone", "x"], &sandbox_env(), Ok(Some(walls))).unwrap();
         assert_eq!(program, PathBuf::from("ducky"));
         assert_eq!(args, ["sandbox-exec", "--", "/usr/bin/git", "clone", "x"]);
         assert!(env.contains(&("HOME".into(), "/sbx/home".into())));
@@ -528,8 +541,52 @@ pub(crate) mod tests {
         let argv = git_command::vm_argv("ducky-chat-vm", &paths::root().join("chat-vm"), &paths::root().join("chat-vm").join("work"), "git", &["status".into()], &[], &[]).unwrap();
         assert_eq!(argv[..2], ["podman", "exec"]);
         assert_eq!(argv[argv.len() - 3..], ["ducky-chat-vm", "git", "status"]);
-        let (program, args, _) = walled_git(Path::new("git"), &["status"], &sandbox_env(), Ok(None)).unwrap();
+        let Launch { program, args, .. } = walled_git(Path::new("git"), &["status"], &sandbox_env(), Ok(None)).unwrap();
         assert_eq!((program, args), (PathBuf::from("git"), vec!["status".to_string()]), "walls off: git as is");
+    }
+
+    // ---- S1.18t: the drive-letter lease lives as long as the git operation ----
+
+    use crate::sandbox::walls::fixtures::{fake_drives, letter_sandbox};
+    use crate::sandbox::walls::{hold_with, start_on, Os};
+
+    #[test]
+    fn a_sandbox_git_operation_keeps_its_letter_until_git_ends() {
+        let drives = fake_drives(&[], &['S', 'T']);
+        let take = |p: &Path, shared: bool| drives.lease(p, None, shared);
+        let (a, b) = (letter_sandbox("gitops-letter-a"), letter_sandbox("gitops-letter-b"));
+        let walls = start_on(Os::Windows, &a, "gitops-letter-a", &a.join("work"), &serde_json::Map::new(), |os, s| hold_with(os, s, take), |_, _| {
+            Ok(crate::sandbox::walls::fixtures::policy())
+        })
+        .unwrap();
+        let env = BTreeMap::from([("TEMP".to_string(), a.join("temp").display().to_string())]);
+        let launch = walled_git(Path::new("git"), &["worktree", "add"], &env, Ok(Some(walls))).unwrap();
+        let on_s = |p: &str| p.to_ascii_uppercase().starts_with("S:");
+        assert!(on_s(&launch.cwd.as_ref().expect("the letter folder").to_string_lossy()), "{:?}", launch.cwd);
+        let temp = launch.env.iter().rev().find(|(k, _)| k == "TEMP").map(|(_, v)| v.as_str()).unwrap();
+        assert!(on_s(temp), "the walls' spelling wins over the real path: {temp}");
+        assert!(hold_with(Os::Windows, &b, take).is_err(), "the letter is held while git runs");
+        drop(launch);
+        assert_eq!(hold_with(Os::Windows, &b, take).unwrap().letters().map(|l| l.sandbox), Some('S'), "git ended: the letter is free");
+    }
+
+    #[test]
+    fn no_letter_starts_no_git() {
+        let refusal = format!("{}: 3 sandboxes are running walled programs right now.", crate::sandbox::walls::drives::NO_LETTER);
+        assert_eq!(walled_git(Path::new("git"), &["status"], &sandbox_env(), Err(refusal.clone())), Err(refusal), "the refusal is the answer");
+        let source = include_str!("gitops.rs");
+        let body = &source[source.find("async fn git_in(").unwrap()..source.find("async fn finish(").unwrap()];
+        assert!(body.contains("walled_git(&exe, args, env, walls)?"), "an error returns before any git is built");
+    }
+
+    #[test]
+    fn an_unwalled_git_operation_is_unchanged() {
+        let launch = walled_git(Path::new("/usr/bin/git"), &["status"], &sandbox_env(), Ok(None)).unwrap();
+        let base: Vec<(String, String)> = sandbox_env().into_iter().collect();
+        assert_eq!(launch, Launch { program: "/usr/bin/git".into(), args: vec!["status".into()], env: base, cwd: None, held: Leases::default() });
+        // Walls without letters (macOS, Linux): no folder of its own, no letters held.
+        let plain = walled_git(Path::new("git"), &["status"], &sandbox_env(), Ok(Some(Wrapper::plain("ducky".into(), crate::sandbox::walls::fixtures::policy())))).unwrap();
+        assert_eq!((plain.cwd, plain.held.letters()), (None, None));
     }
 
     #[test]
