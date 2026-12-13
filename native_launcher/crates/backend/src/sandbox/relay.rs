@@ -6,7 +6,9 @@
 //! (chat, port), each connection pumped through the sandbox's [`Spawner`]. A VM box relays
 //! with `podman exec -i ducky-<chat> nc 127.0.0.1 <port>`. Windows native walls have no relay
 //! yet (S1.6: a walled relay is its own container and can't reach the server either, 10013):
-//! they answer [`NO_NATIVE_RELAY`] until S3.6b.
+//! they answer [`NO_NATIVE_RELAY`], naming the fix: the person's Allow local servers
+//! (`local_servers.rs`, S3.13), which opens that sandbox's loopback (`Native { loopback_open:
+//! true }`, reached directly), or a VM sandbox.
 //!
 //! Which walls a chat has is the walls' answer: `wall-link` connects it with
 //! [`connect_walls`]; until then sandboxes run without walls, so ports are reached directly.
@@ -35,7 +37,7 @@ pub const AT_CAP: &str = "This sandbox port already has 64 connections open thro
 /// At most one refusal line per forward this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 /// Windows native walls: nothing relays through them yet (S3.6b).
-pub const NO_NATIVE_RELAY: &str = "This sandbox's servers can't be reached from outside its walls on Windows.";
+pub const NO_NATIVE_RELAY: &str = "This sandbox's servers can't be reached from outside its walls on Windows. Allow local servers for this sandbox in the Sandbox tab (weaker walls), or use a VM sandbox.";
 
 pub fn not_owned(port: u16) -> String {
     format!("Port {port} isn't one this chat's sandbox programs use.")
@@ -67,7 +69,7 @@ pub fn way(walls: Walls, windows: bool) -> Result<Way, String> {
         Walls::Off | Walls::Native { loopback_open: true } => Ok(Way::Direct),
         Walls::Native { loopback_open: false } if windows => Err(NO_NATIVE_RELAY.to_string()),
         // ponytail: closed native loopback off Windows has no relay either; S3.6b covers both.
-        Walls::Native { loopback_open: false } => Err(NO_NATIVE_RELAY.replace(" on Windows", "")),
+        Walls::Native { loopback_open: false } => Err("This sandbox's servers can't be reached from outside its walls.".to_string()),
         Walls::Vm => Ok(Way::Vm),
     }
 }
@@ -549,6 +551,13 @@ pub(super) mod tests {
     #[test]
     fn windows_native_walls_answer_no_native_relay() {
         assert_eq!(way(Walls::Native { loopback_open: false }, true), Err(NO_NATIVE_RELAY.to_string()));
-        assert_eq!(NO_NATIVE_RELAY, "This sandbox's servers can't be reached from outside its walls on Windows.");
+        assert!(NO_NATIVE_RELAY.starts_with("This sandbox's servers can't be reached from outside its walls on Windows."));
+    }
+
+    #[test]
+    fn the_windows_refusal_names_the_fix() {
+        let err = way(Walls::Native { loopback_open: false }, true).unwrap_err();
+        assert!(err.ends_with(" Allow local servers for this sandbox in the Sandbox tab (weaker walls), or use a VM sandbox."), "{err}");
+        assert_eq!(way(Walls::Native { loopback_open: true }, true), Ok(Way::Direct), "after the Allow: reached directly");
     }
 }
