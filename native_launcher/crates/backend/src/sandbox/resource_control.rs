@@ -1,0 +1,527 @@
+//! Budgets and caps reach what runs (S8.23, S8.31, S8.32): the watchdog's production host
+//! ([`Monitor`]), `sandbox_limits`' production host ([`ChatLimits`]) and the VM capacity
+//! report ([`capacity`]).
+//!
+//! The settings are read at [`connect_monitor`] and again at [`budget_changed`]; every look
+//! reads the numbers now, so a new budget or cap holds for what runs and for what starts next.
+//! Containers, stacks, clusters and sandbox terminals come from their owners through
+//! [`connect_sources`]; until then the apps and the sandbox MCP servers are watched.
+//!
+//! The VM's size is reported apart from the budget: workloads get the lower of the two, less
+//! the guest's own share. Nothing here writes `.wslconfig`: a VM smaller than the budget is
+//! shown as a restriction, never grown.
+
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+
+use serde_json::{json, Value};
+
+use crate::api::socket_watch::TcpRow;
+use crate::api::Api;
+use crate::proc;
+
+use super::programs;
+use super::settings::{self, SandboxSettings};
+use super::stats::{Measure, Snapshot, Target};
+use super::vm::budget;
+use super::vm::caps::{self, CapsLevel};
+use super::vm::limits::{Budgets, HeldBy, LimitsHost, Row, RowKind};
+use super::vm::Budget;
+use super::watchdog::{self, HeldByOs, Kind, Watched};
+
+/// The guest's own share, kept out of what workloads may hold (as in `vm/budget.rs`).
+pub const GUEST_RESERVE_MB: u64 = 512;
+const MB: u64 = 1024 * 1024;
+
+/// What the budgets are resolved from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct State {
+    pub settings: SandboxSettings,
+    /// Who holds the caps (S6.14); `Watched` until a probe said more.
+    pub level: CapsLevel,
+    pub pc_mb: u64,
+    pub threads: u32,
+    /// The Linux VM's memory as its guest reports it; `None` until a guest look said so.
+    pub vm_mb: Option<u64>,
+}
+
+impl State {
+    fn for_pc() -> Self {
+        State {
+            settings: SandboxSettings::from_fields(|_| Value::Null),
+            level: CapsLevel::Watched,
+            pc_mb: proc::memory().0 / MB,
+            threads: budget::pc_threads(),
+            vm_mb: None,
+        }
+    }
+}
+
+/// `b` as the VM can hold it: never above its memory less the guest's share.
+// ponytail: the VM's cores aren't known here; its CPU share is the budget as set.
+pub fn within_vm(b: Budget, vm_mb: Option<u64>) -> Budget {
+    match vm_mb {
+        Some(vm) => Budget { memory_mb: b.memory_mb.min(vm.saturating_sub(GUEST_RESERVE_MB)), ..b },
+        None => b,
+    }
+}
+
+/// The three budgets as numbers. Apps run on the PC, never in the VM.
+pub fn budgets_of(s: &State) -> Budgets {
+    Budgets {
+        containers: within_vm(budget::budget(s.settings.containers, s.pc_mb, s.threads).budget, s.vm_mb),
+        clusters: within_vm(budget::cluster_budget(s.settings.clusters).budget, s.vm_mb),
+        apps: programs::apps_budget(s.settings.apps),
+    }
+}
+
+/// Which budgets the OS holds at `level`. No OS caps the sum of sandbox apps.
+pub fn held_by_os(level: CapsLevel) -> HeldByOs {
+    let (_, total) = caps::watchdog_holds(level);
+    HeldByOs { containers: !total, clusters: !total, apps: false }
+}
+
+/// The containers budget as set, the VM's size, and what workloads really get.
+pub fn capacity(s: &State) -> Value {
+    let set = budget::budget(s.settings.containers, s.pc_mb, s.threads);
+    let effective = within_vm(set.budget, s.vm_mb);
+    let restricted = effective != set.budget;
+    let mut out = json!({
+        "configured": set.state(),
+        "vm": {"memory_mb": s.vm_mb, "guest_reserve_mb": GUEST_RESERVE_MB},
+        "effective": {"memory_mb": effective.memory_mb, "cpus": effective.cpus},
+        "restricted": restricted,
+        "caps": s.level.as_str(),
+    });
+    if restricted {
+        out["why"] = format!(
+            "The Linux VM has {} MB and keeps {GUEST_RESERVE_MB} MB for itself, so workloads get {} MB of the {} MB budget. \
+             Ducky never raises the VM's Windows-wide limit itself.",
+            s.vm_mb.unwrap_or_default(),
+            effective.memory_mb,
+            set.budget.memory_mb,
+        )
+        .into();
+    }
+    if s.vm_mb.is_none() {
+        out["note"] = "The VM's size isn't known yet (it hasn't run since Ducky started): the budget is shown as set.".into();
+    }
+    out
+}
+
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::for_pc()));
+
+fn state() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The numbers now.
+pub fn now() -> State {
+    *state()
+}
+
+/// The three budgets now (the watchdog's, `sandbox_limits`' and the per-service preview's).
+pub fn budgets() -> Budgets {
+    budgets_of(&now())
+}
+
+pub fn caps_level() -> CapsLevel {
+    state().level
+}
+
+/// New settings: what runs is held to them from the next look on.
+pub fn apply(settings: SandboxSettings) {
+    state().settings = settings;
+    watchdog::wake();
+}
+
+/// The caps level a machine start decided (`CapsCache`).
+pub fn set_caps_level(level: CapsLevel) {
+    state().level = level;
+    watchdog::wake();
+}
+
+/// The VM's memory as its guest reports it (a guest look, `pod_stats`).
+pub fn set_vm_memory(mb: u64) {
+    state().vm_mb = Some(mb).filter(|mb| *mb > 0);
+    watchdog::wake();
+}
+
+/// After `sandbox_set_budget` saved: read the settings again and hold what runs to them.
+pub async fn budget_changed(api: &Api) {
+    match settings::load(api).await {
+        Ok(s) => apply(s),
+        Err(e) => tracing::warn!("sandbox budgets: settings unreadable, keeping the last ones: {e}"),
+    }
+}
+
+/// What the container, stack, cluster and terminal owners hand in.
+#[derive(Clone, Copy)]
+pub struct Sources {
+    /// Every container, stack, cluster and sandbox terminal row now.
+    pub watched: fn() -> Vec<Watched>,
+    /// One chat's container, service, cluster and terminal rows for `sandbox_limits`.
+    pub limit_rows: fn(&str) -> Vec<Row>,
+    /// Keeps a non-app row's cap: (chat, name, MB, cores).
+    pub keep: fn(&str, &str, u64, f64) -> Result<(), String>,
+    /// `podman <args>` in the VM; blocks, never wakes a sleeping machine.
+    pub podman: fn(&[String]) -> Result<(), String>,
+    /// A container's (`memory.max`, `cpu.max`).
+    pub cgroup: fn(&str) -> Result<(String, String), String>,
+}
+
+static SOURCES: OnceLock<Sources> = OnceLock::new();
+
+pub fn connect_sources(sources: Sources) {
+    let _ = SOURCES.set(sources);
+    watchdog::wake();
+}
+
+const NO_VM: &str = "The Linux VM isn't connected yet.";
+
+/// The watchdog's host on this PC.
+pub struct Monitor {
+    api: Arc<Api>,
+}
+
+/// `sandbox.cap_hit`'s kind for a stop; `None` for a socket stop (`tell_socket_stop` counts it).
+fn cap_kind(row: &Watched, sentence: &str) -> Option<&'static str> {
+    if sentence.contains("network sockets") {
+        return None;
+    }
+    Some(if sentence.contains("memory budget") {
+        "budget"
+    } else if matches!(row.kind, Kind::Container | Kind::Cluster) {
+        "container"
+    } else {
+        "app"
+    })
+}
+
+/// Ends a row's processes or containers; whether anything ended. Blocks.
+fn end(row: &Watched) -> bool {
+    match &row.target.measure {
+        Measure::Tree(root) if row.kind == Kind::Terminal => watchdog::stop_below(*root) > 0,
+        // A sandbox MCP server (`watch_pid`): not a program, so its tree.
+        Measure::Tree(root) => {
+            let name = proc::table().get(root).map(|p| p.name.clone()).unwrap_or_default();
+            proc::terminate_tree(*root, &name)
+        }
+        Measure::Containers(names) => {
+            let Some(s) = SOURCES.get() else { return false };
+            names.iter().filter(|c| (s.podman)(&watchdog::podman_stop_args(c)).is_ok()).count() > 0
+        }
+    }
+}
+
+impl watchdog::Host for Monitor {
+    fn rows(&self) -> Vec<Watched> {
+        let mut rows = watchdog::app_rows();
+        rows.extend(watchdog::pid_rows());
+        if let Some(s) = SOURCES.get() {
+            rows.extend((s.watched)());
+        }
+        rows
+    }
+    fn budgets(&self) -> Budgets {
+        budgets()
+    }
+    fn held(&self) -> HeldByOs {
+        held_by_os(caps_level())
+    }
+    fn watch_containers(&self) -> bool {
+        caps_level() != CapsLevel::Total
+    }
+    fn snapshot(&self, targets: &[Target], with_containers: bool, budget: Option<Budget>) -> Snapshot {
+        watchdog::live_snapshot(targets, with_containers, budget)
+    }
+    fn stop(&self, row: &Watched, sentence: &str) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let (row, said, api) = (row.clone(), sentence.to_string(), Arc::clone(&self.api));
+        rt.spawn(async move {
+            let app = match &row.target.measure {
+                Measure::Tree(pid) if row.kind == Kind::App => watchdog::stop_app(*pid, said.clone()).await,
+                _ => false,
+            };
+            let ended = app || {
+                let r = row.clone();
+                tokio::task::spawn_blocking(move || end(&r)).await.unwrap_or(false)
+            };
+            if let (true, Some(kind)) = (ended, cap_kind(&row, &said)) {
+                crate::api::usage_events::sandbox_cap_hit(&api, kind, "watchdog").await;
+            }
+        });
+    }
+    fn lower(&self, row: &Watched) {
+        let Measure::Tree(root) = &row.target.measure else { return };
+        let root = *root;
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || watchdog::lower_tree(root));
+        }
+    }
+    fn sockets(&self) -> (proc::Table, Vec<TcpRow>) {
+        watchdog::live_sockets()
+    }
+    fn stopped_for_sockets(&self, row: &Watched, held: usize) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let (row, api) = (row.clone(), Arc::clone(&self.api));
+        rt.spawn(async move { watchdog::tell_socket_stop(&api, &row, held).await });
+    }
+}
+
+/// Once at the sandbox's start-up: the watchdog gets its host, programs wake it, and the
+/// saved budgets are read.
+pub fn connect_monitor(api: Arc<Api>) {
+    watchdog::connect(Arc::new(Monitor { api: Arc::clone(&api) }));
+    programs::connect_watchdog(watchdog::wake);
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move { budget_changed(&api).await });
+    }
+}
+
+/// `sandbox_limits`' host for one chat: its apps from `programs`, the rest from [`Sources`].
+pub struct ChatLimits {
+    chat: String,
+    apps: fn(&str) -> Vec<Row>,
+    set_caps: fn(&str, &str, i64, f64) -> Option<bool>,
+}
+
+/// The host `sandbox_limits` / `sandbox_set_limits` use for `chat`.
+pub fn limits_host(chat: &str) -> ChatLimits {
+    ChatLimits { chat: chat.to_string(), apps: app_limit_rows, set_caps: programs::set_caps_of }
+}
+
+/// A chat's running apps; without a cap of its own an app's cap is the apps budget. Blocks.
+fn app_limit_rows(chat: &str) -> Vec<Row> {
+    let apps = budgets().apps;
+    let procs = proc::table();
+    programs::of(chat)
+        .into_iter()
+        .filter(|p| p.alive())
+        .map(|p| Row {
+            name: p.name.clone(),
+            kind: RowKind::App,
+            memory_mb: u64::try_from(p.memory_cap_mb()).ok().filter(|mb| *mb > 0).unwrap_or(apps.memory_mb),
+            cpus: p.cpus().unwrap_or(f64::from(apps.cpus)),
+            used_mb: p.tree(&procs).iter().filter_map(|pid| procs.get(pid)).map(|x| x.rss).sum::<u64>() / MB,
+            held_by: if p.held_by_os() { HeldBy::Os } else { HeldBy::Ducky },
+            container: None,
+        })
+        .collect()
+}
+
+impl LimitsHost for ChatLimits {
+    fn rows(&self) -> Vec<Row> {
+        let mut rows = (self.apps)(&self.chat);
+        if let Some(s) = SOURCES.get() {
+            rows.extend((s.limit_rows)(&self.chat));
+        }
+        rows
+    }
+    fn podman(&self, args: &[String]) -> Result<(), String> {
+        (SOURCES.get().ok_or(NO_VM)?.podman)(args)
+    }
+    fn cgroup(&self, container: &str) -> Result<(String, String), String> {
+        (SOURCES.get().ok_or(NO_VM)?.cgroup)(container)
+    }
+    /// An app's cap applies to the running program at once (S8.32).
+    fn keep(&self, name: &str, memory_mb: u64, cpus: f64) -> Result<(), String> {
+        if (self.apps)(&self.chat).iter().any(|r| r.name == name) {
+            let mb = i64::try_from(memory_mb).unwrap_or(i64::MAX);
+            return (self.set_caps)(&self.chat, name, mb, cpus).map(|_| ()).ok_or_else(|| format!("{name} is no longer running."));
+        }
+        (SOURCES.get().ok_or(NO_VM)?.keep)(&self.chat, name, memory_mb, cpus)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::settings::Budget as Setting;
+    use crate::sandbox::stats::Row as Used;
+    use crate::sandbox::vm::exit::Ended;
+    use crate::sandbox::vm::limits;
+    use crate::sandbox::watchdog::{Action, Watchdog};
+
+    const AUTO: Setting = Setting { memory_gb: 0.0, cores: 0 };
+
+    fn pc(gb: u64, vm_gb: Option<u64>, level: CapsLevel) -> State {
+        let settings = SandboxSettings { containers: AUTO, clusters: AUTO, apps: AUTO, idle_stop: std::time::Duration::from_secs(600) };
+        State { settings, level, pc_mb: gb * 1024, threads: 8, vm_mb: vm_gb.map(|g| g * 1024) }
+    }
+
+    #[test]
+    fn automatic_workload_memory_is_a_quarter_of_the_pc_even_with_a_bigger_guest() {
+        let b = budgets_of(&pc(16, Some(8), CapsLevel::Total));
+        assert_eq!(b.containers, Budget { memory_mb: 4096, cpus: 4 });
+        assert_eq!(b.clusters, Budget { memory_mb: 4096, cpus: 2 });
+    }
+
+    #[test]
+    fn a_small_vm_lowers_the_cap_and_says_so() {
+        let mut s = pc(32, Some(8), CapsLevel::Total);
+        s.settings.containers = Setting { memory_gb: 12.0, cores: 6 };
+        assert_eq!(budgets_of(&s).containers, Budget { memory_mb: 8192 - GUEST_RESERVE_MB, cpus: 6 });
+        let report = capacity(&s);
+        assert_eq!((report["configured"]["memory_mb"].as_u64(), report["vm"]["memory_mb"].as_u64()), (Some(12288), Some(8192)));
+        assert_eq!((report["effective"]["memory_mb"].as_u64(), &report["restricted"]), (Some(7680), &json!(true)));
+        assert!(report["why"].as_str().unwrap().contains("never raises"), "{report}");
+    }
+
+    #[test]
+    fn no_vm_baseline_shows_the_budget_as_set_with_a_note() {
+        let report = capacity(&pc(16, None, CapsLevel::Watched));
+        assert_eq!((&report["restricted"], report["effective"]["memory_mb"].as_u64()), (&json!(false), Some(4096)));
+        assert!(report["note"].as_str().unwrap().contains("isn't known yet"));
+        assert!(report.get("why").is_none());
+        assert_eq!(report["caps"], "watched");
+    }
+
+    #[test]
+    fn the_production_host_takes_the_apps_budget_from_the_setting() {
+        let mut s = pc(16, None, CapsLevel::Total);
+        s.settings.apps = Setting { memory_gb: 3.0, cores: 2 };
+        assert_eq!(budgets_of(&s).apps, Budget { memory_mb: 3072, cpus: 2 });
+        assert_eq!(budgets_of(&s).apps, programs::apps_budget(s.settings.apps));
+        // Automatic follows the PC, never the VM.
+        let auto = pc(16, Some(1), CapsLevel::Total);
+        assert_eq!(budgets_of(&auto).apps, programs::apps_budget(AUTO));
+    }
+
+    #[test]
+    fn what_the_os_holds_follows_the_caps_level() {
+        let all = HeldByOs { containers: true, clusters: true, apps: false };
+        assert_eq!(held_by_os(CapsLevel::Total), all);
+        assert_eq!(held_by_os(CapsLevel::Each), HeldByOs::default());
+        assert_eq!(held_by_os(CapsLevel::Watched), HeldByOs::default());
+    }
+
+    fn row(name: &str, kind: Kind) -> Watched {
+        let measure = if kind == Kind::Container { Measure::Containers(vec![name.into()]) } else { Measure::Tree(10) };
+        Watched { target: Target { name: name.into(), kind: "x".into(), sandbox: "s1".into(), measure, limit_mb: None }, kind, cpus: None, held_by_os: false }
+    }
+
+    fn look(containers: bool, used: &[(&str, u64)]) -> Snapshot {
+        let rows = used.iter().map(|(n, mb)| Used { name: (*n).into(), memory_mb: *mb, ..Used::default() }).collect();
+        Snapshot { containers, rows, ..Snapshot::default() }
+    }
+
+    /// Each `decide` is one tick: the clock is the loop's count, nothing else.
+    fn ticks(dog: &mut Watchdog, n: usize, snap: &Snapshot, rows: &[Watched], s: &State) -> Vec<Action> {
+        (0..n).flat_map(|_| dog.decide(snap, rows, &budgets_of(s), held_by_os(s.level))).collect()
+    }
+
+    #[test]
+    fn an_over_budget_run_is_stopped_where_the_os_does_not_hold_it() {
+        let rows = [row("db", Kind::Container), row("api", Kind::Container)];
+        let used = look(true, &[("db", 3000), ("api", 1500)]);
+        // Windows and the Mac at `total`: the VM holds the 4 GB; Ducky leaves it.
+        let held = pc(16, Some(8), CapsLevel::Total);
+        assert!(ticks(&mut Watchdog::default(), 4, &used, &rows, &held).is_empty());
+        // Linux at `each` and rootless cgroupfs at `watched`: Ducky stops the largest, once.
+        for level in [CapsLevel::Each, CapsLevel::Watched] {
+            let s = pc(16, Some(8), level);
+            assert_eq!(ticks(&mut Watchdog::default(), 4, &used, &rows, &s), vec![Action::Stop { name: "db".into(), why: Ended::Budget { mb: 4096 } }]);
+        }
+        // Apps: the setting is the budget, on every OS.
+        let mut s = pc(16, None, CapsLevel::Total);
+        s.settings.apps = Setting { memory_gb: 2.0, cores: 0 };
+        let apps = [row("s1/vite", Kind::App), row("s1/term", Kind::Terminal)];
+        let used = look(false, &[("s1/vite", 1500), ("s1/term", 900)]);
+        assert_eq!(ticks(&mut Watchdog::default(), 2, &used, &apps, &s), vec![Action::Stop { name: "s1/vite".into(), why: Ended::Budget { mb: 2048 } }]);
+    }
+
+    #[test]
+    fn a_sleeping_engine_is_never_counted_or_stopped() {
+        let rows = [row("db", Kind::Container)];
+        let s = pc(16, Some(8), CapsLevel::Watched);
+        // The machine sleeps: the look has no containers, however long it lasts.
+        assert!(ticks(&mut Watchdog::default(), 10, &look(false, &[]), &rows, &s).is_empty());
+        // Nothing connected: limits on a container are refused with the reason, not run.
+        let host = limits_host("sleeping-chat");
+        assert_eq!(host.podman(&["ps".into()]), Err(NO_VM.into()));
+        assert_eq!(host.cgroup("db"), Err(NO_VM.into()));
+    }
+
+    #[test]
+    fn concurrent_budget_changes_end_on_one_whole_setting() {
+        let threads: Vec<_> = (1..=8u32)
+            .map(|n| {
+                std::thread::spawn(move || {
+                    let mut s = now().settings;
+                    s.apps = Setting { memory_gb: f64::from(n), cores: n };
+                    apply(s);
+                    budgets()
+                })
+            })
+            .collect();
+        for t in threads {
+            let b = t.join().expect("no poisoned lock");
+            assert_eq!(b.apps.memory_mb, u64::from(b.apps.cpus) * 1024, "a budget is never half of one change: {b:?}");
+        }
+        let last = now().settings.apps;
+        assert_eq!(f64::from(last.cores), last.memory_gb);
+    }
+
+    static SET: LazyLock<Mutex<Vec<(String, String, i64, f64)>>> = LazyLock::new(Mutex::default);
+
+    fn fake_apps(chat: &str) -> Vec<Row> {
+        vec![Row { name: "vite".into(), kind: RowKind::App, memory_mb: 1024, cpus: 1.0, used_mb: 700, held_by: HeldBy::Os, container: None }]
+            .into_iter()
+            .filter(|_| chat != "empty")
+            .collect()
+    }
+
+    fn fake_set(chat: &str, name: &str, mb: i64, cpus: f64) -> Option<bool> {
+        SET.lock().unwrap().push((chat.into(), name.into(), mb, cpus));
+        Some(true)
+    }
+
+    fn set_in(chat: &str) -> Vec<(String, i64, f64)> {
+        SET.lock().unwrap().iter().filter(|c| c.0 == chat).map(|c| (c.1.clone(), c.2, c.3)).collect()
+    }
+
+    const BUDGETS: Budgets = Budgets {
+        containers: Budget { memory_mb: 8192, cpus: 8 },
+        clusters: Budget { memory_mb: 4096, cpus: 2 },
+        apps: Budget { memory_mb: 4096, cpus: 4 },
+    };
+
+    #[test]
+    fn an_app_rows_new_cap_reaches_the_program_at_once() {
+        let host = ChatLimits { chat: "chat-a".into(), apps: fake_apps, set_caps: fake_set };
+        let out = limits::sandbox_limits(&host, BUDGETS, CapsLevel::Total, &json!({"name": "vite", "memory_mb": 2048, "cpus": 1.5}));
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(set_in("chat-a"), vec![("vite".to_string(), 2048, 1.5)]);
+    }
+
+    #[test]
+    fn shrinking_below_use_is_refused_and_reaches_nothing() {
+        let host = ChatLimits { chat: "chat-b".into(), apps: fake_apps, set_caps: fake_set };
+        let out = limits::change(&host, BUDGETS, CapsLevel::Total, "vite", 512, 0.0, false);
+        assert_eq!(out["code"], "below_use", "{out}");
+        assert!(set_in("chat-b").is_empty());
+        // Above the apps budget: refused too.
+        assert_eq!(limits::change(&host, BUDGETS, CapsLevel::Total, "vite", 8192, 0.0, false)["code"], "over_budget");
+        assert!(set_in("chat-b").is_empty());
+        // Forced: it reaches the program.
+        assert_eq!(limits::change(&host, BUDGETS, CapsLevel::Total, "vite", 512, 0.0, true)["ok"], true);
+        assert_eq!(set_in("chat-b"), vec![("vite".to_string(), 512, 1.0)]);
+    }
+
+    #[test]
+    fn a_stopped_app_or_an_unknown_row_is_not_kept_silently() {
+        let gone = ChatLimits { chat: "chat-c".into(), apps: fake_apps, set_caps: |_, _, _, _| None };
+        assert_eq!(gone.keep("vite", 1024, 1.0), Err("vite is no longer running.".into()));
+        let none = ChatLimits { chat: "empty".into(), apps: fake_apps, set_caps: fake_set };
+        assert_eq!(none.keep("db", 1024, 1.0), Err(NO_VM.into()));
+    }
+
+    #[test]
+    fn a_stop_counts_once_under_its_own_kind() {
+        let said = |why: Ended| watchdog::sentence(&why);
+        assert_eq!(cap_kind(&row("db", Kind::Container), &said(Ended::Cap { mb: 512 })), Some("container"));
+        assert_eq!(cap_kind(&row("s1/vite", Kind::App), &said(Ended::Cap { mb: 512 })), Some("app"));
+        assert_eq!(cap_kind(&row("s1/vite", Kind::App), &said(Ended::Budget { mb: 2048 })), Some("budget"));
+        assert_eq!(cap_kind(&row("s1/loop", Kind::Terminal), &watchdog::socket_notice("loop", 2000)), None);
+    }
+}
