@@ -613,6 +613,10 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     if owns_service("DUCKY_UEFN_WATCH") {
         panel_misc::uefn_watch::start(Arc::clone(&api));
     }
+    // A Ducky process in a connection loop is caught before Windows runs out of ports.
+    if owns_service("DUCKY_SOCKET_WATCH") {
+        api::socket_watch::start(Arc::clone(&api));
+    }
     // The team keeper's minute tick: members and leads left idle with open steps go on.
     // `DUCKY_TEAM_KEEPER=python` hands it to Python's `team_keeper` (one keeper, never two).
     if owns_service("DUCKY_TEAM_KEEPER") {

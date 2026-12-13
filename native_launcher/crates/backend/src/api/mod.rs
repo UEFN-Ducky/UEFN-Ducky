@@ -24,6 +24,7 @@ pub mod router;
 pub mod settings;
 pub mod shared;
 pub mod site;
+pub mod socket_watch;
 pub mod update;
 pub mod usage;
 /// The app's own usage events by the name Python gives them (`frontend/usage_events.py`).
