@@ -693,6 +693,46 @@ pub fn start_box(conv_id: &str, sandbox: &Path) -> Result<BoxReady, String> {
     start_box_with(Some(vm.as_ref()), caps_cache(), conv_id, sandbox, &inputs)
 }
 
+/// How long a package install in a box may take.
+pub const SETUP_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// [`setup_in_box`] with the engine, the box's package manager and its start passed in.
+fn setup_in_box_with(
+    engine: Option<&dyn Commands>,
+    conv_id: &str,
+    packages_kind: &str,
+    runtime: &str,
+    start: impl FnOnce() -> Result<BoxReady, String>,
+) -> Result<Value, String> {
+    let names = shell::setup_packages(runtime, packages_kind)?;
+    if start()? == BoxReady::SettingUp {
+        return Err(shell::SETTING_UP.into());
+    }
+    let Some(argv) = shell::setup_argv(conv_id, packages_kind, &names) else {
+        return Ok(serde_json::json!({"ok": true, "runtime": runtime, "in_box": true, "note": "already in the box"}));
+    };
+    let engine = engine.ok_or_else(|| NO_ENGINE.to_string())?;
+    // A fresh key per call: a failed install runs again, never replays its answer.
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let op = OperationKey(format!("setup:{conv_id}:{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+    let job = JobSpec { program: argv[0].clone(), args: argv[1..].to_vec(), cwd: None, env: Vec::new(), timeout: SETUP_LIMIT };
+    let ran = engine.run(&op, &OwnerKey::new(conv_id, conv_id), &job).map_err(|e| e.to_string())?;
+    if ran.exit_code == 0 {
+        return Ok(serde_json::json!({"ok": true, "runtime": runtime, "in_box": true, "packages": names}));
+    }
+    let last = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().map(str::trim).filter(|l| !l.is_empty()).last().map(String::from);
+    Err(last(&ran.stderr).or_else(|| last(&ran.stdout)).unwrap_or_else(|| format!("the install exited with {}", ran.exit_code)))
+}
+
+/// `sandbox_setup(runtime)` for a sandbox that runs as a Linux box: install the runtime's
+/// packages inside `ducky-<chat>` with its OS's package manager. Refusals (`USE_PIP`, an
+/// unknown runtime) come back unchanged and nothing runs. Blocks (it may start the machine
+/// and the box, and the install takes minutes): call it off the async thread.
+pub fn setup_in_box(conv_id: &str, sandbox: &Path, runtime: &str) -> Result<Value, String> {
+    let engine = connected().map(|vm| vm.as_ref() as &dyn Commands);
+    setup_in_box_with(engine, conv_id, shell::packages_kind(conv_id), runtime, || start_box(conv_id, sandbox))
+}
+
 /// The caps level decided for this boot of the machine (what boxes get), `Watched` until a
 /// box start decides it. Never wakes or starts the machine.
 pub fn caps_level() -> CapsLevel {
@@ -1130,6 +1170,59 @@ mod tests {
             boot: boot.into(),
             os: os_for(""),
         }
+    }
+
+    // ---- runtimes installed inside a box
+
+    fn ready_box() -> Result<BoxReady, String> {
+        Ok(BoxReady::Ready("ducky-c1".into()))
+    }
+
+    #[test]
+    fn setup_in_a_box_runs_the_package_install() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        let answer = setup_in_box_with(Some(vm.as_ref()), "c1", "dnf", "python", ready_box).unwrap();
+        assert_eq!(answer["packages"], serde_json::json!(["python3", "python3-pip"]));
+        assert_eq!(answer["in_box"], true);
+        assert_eq!(*client.calls.lock().unwrap(), [["exec", "-u", "0", "ducky-c1", "dnf", "install", "-y", "python3", "python3-pip"]]);
+
+        // A box still setting up answers so and installs nothing.
+        let starting = setup_in_box_with(Some(vm.as_ref()), "c1", "dnf", "python", || Ok(BoxReady::SettingUp));
+        assert_eq!(starting, Err(shell::SETTING_UP.to_string()));
+        assert_eq!(client.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn setup_of_git_in_a_box_runs_nothing() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        let answer = setup_in_box_with(Some(vm.as_ref()), "c1", "apt", "git", ready_box).unwrap();
+        assert_eq!(answer["note"], "already in the box");
+        assert!(client.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn setup_of_uv_in_a_box_says_use_pip() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        let started = std::cell::Cell::new(false);
+        let answer = setup_in_box_with(Some(vm.as_ref()), "c1", "apt", "uv", || {
+            started.set(true);
+            ready_box()
+        });
+        assert_eq!(answer, Err(shell::USE_PIP.to_string()));
+        assert!(!started.get(), "a refusal starts no box");
+        assert!(client.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_install_names_the_last_line() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        *client.fail.lock().unwrap() = Some("exec".into());
+        let failed = setup_in_box_with(Some(vm.as_ref()), "c1", "apk", "node", ready_box);
+        // The fake prints its arguments as its one line of output.
+        assert_eq!(failed, Err("exec -u 0 ducky-c1 apk add --no-cache nodejs npm".to_string()));
+        // Never replayed: the same request runs again.
+        let _ = setup_in_box_with(Some(vm.as_ref()), "c1", "apk", "node", ready_box);
+        assert_eq!(client.calls.lock().unwrap().len(), 2);
     }
 
     #[test]
