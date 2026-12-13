@@ -32,9 +32,8 @@ use serde_json::{json, Map, Value};
 use super::paths;
 use super::walls::Wrap;
 
-// ponytail: built from here until `vm.rs` declares `pub mod apps;` (then drop this and the path).
-#[path = "vm/apps.rs"]
-mod vm_apps;
+// The one shared module: start-up connects its `connect_vm` slot (MCP sessions read it too).
+use super::vm::apps as vm_apps;
 pub use vm_apps::{connect_vm, VmBox, VmFor};
 
 pub const LOG_CAP_BYTES: u64 = 2 * 1024 * 1024;
@@ -1157,6 +1156,13 @@ mod tests {
         assert_eq!(set_caps_of("walls-test", "app", 1024, 0.0), Some(cfg!(windows)));
         assert_eq!(set_caps_of("walls-test", "nope", 1024, 0.0), None);
         cleanup(&prog, &log, None);
+    }
+
+    #[test]
+    fn programs_uses_the_shared_vm_apps() {
+        let source = include_str!("programs.rs");
+        let copy = ["#[path", " = \"vm/apps.rs\"]"].concat();
+        assert!(!source.contains(&copy), "a second copy of vm/apps.rs has its own empty connect_vm slot");
     }
 
     #[test]
