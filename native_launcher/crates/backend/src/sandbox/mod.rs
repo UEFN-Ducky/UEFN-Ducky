@@ -139,9 +139,18 @@ fn panel_port() -> i64 {
 }
 
 /// `build_chat_attachment_url`.
+/// Signed (`known::signed_path`) so the window's `<img>` opens it where it can't send the
+/// secret header; no secret file yet: the plain path.
 pub(crate) fn attachment_url(conv_id: &str, picture: &str) -> String {
+    attachment_url_with(panel_port(), conv_id, picture, crate::local_secret().as_deref())
+}
+
+fn attachment_url_with(port: i64, conv_id: &str, picture: &str, secret: Option<&str>) -> String {
     let name = Path::new(picture).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    format!("http://127.0.0.1:{}/chat-attachments/{conv_id}/{name}", panel_port())
+    let file = format!("{conv_id}/{name}");
+    // No chat: today's `/chat-attachments//<name>`, unsigned; two callers rewrite that text.
+    let path = if conv_id.is_empty() { format!("/chat-attachments/{file}") } else { crate::sources::known::signed_path_with(secret, "chat-attachments", &file, &file) };
+    format!("http://127.0.0.1:{port}{path}")
 }
 
 async fn rows(progs: &[Arc<programs::Program>]) -> Vec<Value> {
@@ -1014,6 +1023,25 @@ mod tests {
         assert!(body.starts_with("[Background] sandbox run `npm ci` ended: sandbox run finished, exit ?"), "{body}");
         assert!(body.contains("sandbox_output(session_id=\"s1\")"), "{body}");
         assert!(body.contains("line 11") && body.contains("line 30") && !body.contains("line 10\n"), "{body}");
+    }
+
+    #[test]
+    fn attachment_links_are_signed() {
+        let url = attachment_url_with(4199, "c1", r"C:\box\shot.png", Some("s3cret"));
+        let sig = crate::sources::known::media_signature("s3cret", "chat-attachments/c1/shot.png");
+        assert_eq!(sig.len(), 32);
+        assert_eq!(url, format!("http://127.0.0.1:4199/chat-attachments/~{sig}/c1/shot.png"));
+        assert_eq!(url.trim_start_matches("http://127.0.0.1:4199"), crate::sources::known::signed_path_with(Some("s3cret"), "chat-attachments", "c1/shot.png", "c1/shot.png"));
+    }
+
+    #[test]
+    fn an_attachment_link_without_a_chat_is_unchanged() {
+        assert_eq!(attachment_url_with(4199, "", "shot.png", Some("s3cret")), "http://127.0.0.1:4199/chat-attachments//shot.png");
+    }
+
+    #[test]
+    fn without_a_secret_the_link_is_plain() {
+        assert_eq!(attachment_url_with(4199, "c1", "shot.png", None), "http://127.0.0.1:4199/chat-attachments/c1/shot.png");
     }
 
     #[test]
