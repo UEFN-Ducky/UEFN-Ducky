@@ -31,8 +31,10 @@ def tool_captures_re() -> re.Pattern[str]:
 
 
 def build_tool_capture_url(filename: str) -> str:
+    from frontend.ui_web.media_sign import signed_path
+
     name = Path(filename).name
-    return f"http://127.0.0.1:{panel_port()}/tool-captures/{name}"
+    return f"http://127.0.0.1:{panel_port()}{signed_path('tool-captures', name, name)}"
 
 
 def resolve_tool_capture_path(filename: str) -> Path:

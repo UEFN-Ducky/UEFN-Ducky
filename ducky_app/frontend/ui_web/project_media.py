@@ -35,7 +35,10 @@ def project_thumb_re() -> re.Pattern[str]:
 
 def build_project_thumb_url(slug: str) -> str:
     """Loopback URL for a known project's key art (the Projects window card)."""
-    return f"http://127.0.0.1:{panel_port()}/project-thumb/{quote(slug, safe='')}"
+    from frontend.ui_web.media_sign import signed_path
+
+    token = quote(slug, safe="")
+    return f"http://127.0.0.1:{panel_port()}{signed_path('project-thumb', token, token)}"
 
 
 def model_files_re() -> re.Pattern[str]:
@@ -43,8 +46,10 @@ def model_files_re() -> re.Pattern[str]:
 
 
 def build_project_media_url(encoded_path: str) -> str:
+    from frontend.ui_web.media_sign import signed_path
+
     token = quote(encoded_path, safe="")
-    return f"http://127.0.0.1:{panel_port()}/project-media/{token}"
+    return f"http://127.0.0.1:{panel_port()}{signed_path('project-media', token, token)}"
 
 
 def _split_encoded_path(encoded_path: str) -> tuple[str, str]:
@@ -69,7 +74,10 @@ def build_model_media_urls(encoded_path: str) -> dict[str, str]:
     encoded_dir, filename = _split_encoded_path(encoded_path)
     dir_token = quote(encoded_dir, safe="")
     name_token = quote(filename, safe="")
-    base = f"http://127.0.0.1:{panel_port()}/model-files/{dir_token}/"
+    from frontend.ui_web.media_sign import signed_path
+
+    # Signed for the folder: the model loads the textures beside it by relative URL.
+    base = f"http://127.0.0.1:{panel_port()}{signed_path('model-files', dir_token, dir_token + '/')}"
     return {
         "media_url": f"{base}{name_token}",
         "media_base_url": base,

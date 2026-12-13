@@ -58,7 +58,10 @@ def generated_images_dir(*, for_write: bool = False) -> Path:
 
 
 def build_generated_image_url(filename: str) -> str:
-    return f"http://127.0.0.1:{panel_port()}/generated-images/{Path(filename).name}"
+    from frontend.ui_web.media_sign import signed_path
+
+    name = Path(filename).name
+    return f"http://127.0.0.1:{panel_port()}{signed_path('generated-images', name, name)}"
 
 
 def resolve_generated_image_path(filename: str) -> Path:

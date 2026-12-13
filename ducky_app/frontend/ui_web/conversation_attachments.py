@@ -260,7 +260,10 @@ def build_chat_attachment_url(conv_id: str, filename: str) -> str:
 
     name = Path(filename).name
     port = PANEL_LISTENER_PORT - 1
-    return f"http://127.0.0.1:{port}/chat-attachments/{conv_id}/{name}"
+    from frontend.ui_web.media_sign import signed_path
+
+    file = f"{conv_id}/{name}"
+    return f"http://127.0.0.1:{port}{signed_path('chat-attachments', file, file)}"
 
 
 def resolve_chat_attachment_path(conv_id: str, filename: str) -> Path:
