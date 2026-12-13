@@ -10,23 +10,35 @@
 //! [`methods`] is this area's part of the route table; [`routes`] adds the test-only probe
 //! (`/__rs/sandbox/<what>`).
 
+pub mod apparmor;
+pub mod builds;
 pub mod capture;
+pub mod containers;
 pub mod dispatch;
 pub mod fetch;
 pub mod gitops;
 pub mod http;
+pub mod inspect;
+pub mod inventory;
 pub mod logs;
 pub mod mcp;
+pub mod operations;
+pub mod overview;
+pub mod panel;
 pub mod paths;
 pub mod policy;
 pub mod programs;
 pub mod relay;
+pub mod resources;
+pub mod rows;
 pub mod rules;
 pub mod runtimes;
+pub mod settings;
 pub mod stack_check;
 pub mod tools;
 pub mod vm;
 pub mod walls;
+pub mod wsl;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
