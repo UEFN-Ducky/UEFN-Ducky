@@ -2,8 +2,9 @@
 //!
 //! The box `ducky-<chat id>` starts from the box image (S6.9) and sees only the sandbox's own
 //! folders, one mount each (never the sandbox root: `manifest.json` and `worktrees.json` stay
-//! out of reach), plus the git mounts of S6.8. It is capped (memory, pids), never privileged,
-//! never on the host network: Ducky reaches its servers through the relay (S3.6).
+//! out of reach), plus the git mounts of S6.8. Its caps (memory, cpus, pids) come from S6.14's
+//! level: none at `Watched`, where crun refuses any limit and Ducky's watchdog holds them.
+//! Never privileged, never on the host network: Ducky reaches its servers through the relay (S3.6).
 //!
 //! The caller runs S6.1's `ensure_ready()` first and hands the engine in. Blocks: call from
 //! `spawn_blocking`.
@@ -14,6 +15,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use super::caps::{self, CapsLevel};
 use super::contracts::{Commands, JobResult, JobSpec, OperationKey, OwnerKey};
 use super::image::{self, BoxImage};
 
@@ -29,6 +31,10 @@ pub const CHAT_LABEL: &str = "ducky.chat";
 pub const IMAGE_LABEL: &str = "ducky.image";
 /// Box label: the fingerprint of its mounts (S6.8's `mounts::LABEL_KEY`).
 pub const MOUNTS_LABEL: &str = "ducky.mounts";
+/// Box label: the fingerprint of its cap arguments; another caps level makes the box again.
+pub const CAPS_LABEL: &str = "ducky.caps";
+/// What `podman run` answers when this PC's VM can't hold a cap per container.
+pub const NO_CAPS: &str = "The sandbox box could not be made: this PC's Linux VM can't hold a cap per container.";
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -45,6 +51,9 @@ pub struct BoxSpec<'a> {
     /// The sandbox folder on the PC (its subfolders are mounted, never itself).
     pub sandbox: &'a Path,
     pub memory_mb: u64,
+    pub cpus: f64,
+    /// Who holds the caps on this PC (S6.14's `CapsCache`); the caller passes it.
+    pub caps: CapsLevel,
     /// S6.8's git mounts as `-v` values (`mounts::git_mounts(sandbox)` mapped by `Mount::volume`).
     pub git: Vec<String>,
 }
@@ -57,6 +66,11 @@ impl BoxSpec<'_> {
         });
         folders.chain(self.git.iter().cloned()).collect()
     }
+
+    /// The cap arguments: empty at `Watched`.
+    pub fn limits(&self) -> Vec<String> {
+        caps::limit_flags(self.caps, self.memory_mb, self.cpus, PIDS_LIMIT)
+    }
 }
 
 /// The [`MOUNTS_LABEL`] value: the same fingerprint as S6.8's `mounts::label`.
@@ -67,6 +81,7 @@ pub fn mounts_label(volumes: &[String]) -> String {
 /// The `podman run` arguments that make the box from `image`.
 pub fn run_args(spec: &BoxSpec, image: &str) -> Vec<String> {
     let volumes = spec.volumes();
+    let limits = spec.limits();
     let mut args: Vec<String> = vec![
         "run".into(),
         "-d".into(),
@@ -78,14 +93,12 @@ pub fn run_args(spec: &BoxSpec, image: &str) -> Vec<String> {
         format!("{MOUNTS_LABEL}={}", mounts_label(&volumes)),
         "--label".into(),
         format!("{IMAGE_LABEL}={image}"),
+        "--label".into(),
+        format!("{CAPS_LABEL}={}", mounts_label(&limits)),
         "--userns=keep-id".into(),
-        "--memory".into(),
-        format!("{}m", spec.memory_mb),
-        "--pids-limit".into(),
-        PIDS_LIMIT.to_string(),
-        "--security-opt".into(),
-        "no-new-privileges".into(),
     ];
+    args.extend(limits);
+    args.extend(["--security-opt".to_string(), "no-new-privileges".into()]);
     for volume in volumes {
         args.extend(["-v".to_string(), volume]);
     }
@@ -109,13 +122,17 @@ pub fn ensure_box(engine: &dyn Commands, spec: &BoxSpec) -> Result<BoxReady, Str
         BoxImage::Ready(tag) => tag,
     };
     let name = box_name(spec.conv_id);
-    let want = mounts_label(&spec.volumes());
-    let format = format!("{{{{.State.Running}}}} {{{{index .Config.Labels \"{MOUNTS_LABEL}\"}}}} {{{{index .Config.Labels \"{IMAGE_LABEL}\"}}}}");
+    let (want, want_caps) = (mounts_label(&spec.volumes()), mounts_label(&spec.limits()));
+    let format = format!(
+        "{{{{.State.Running}}}} {{{{index .Config.Labels \"{MOUNTS_LABEL}\"}}}} {{{{index .Config.Labels \"{IMAGE_LABEL}\"}}}} {{{{index .Config.Labels \"{CAPS_LABEL}\"}}}}"
+    );
     let seen = podman(engine, &["container", "inspect", "--format", &format, &name])?;
     if seen.exit_code == 0 {
         let said = String::from_utf8_lossy(&seen.stdout);
         let words: Vec<&str> = said.split_whitespace().collect();
-        let same = words.get(1) == Some(&want.as_str()) && words.get(2) == Some(&image.as_str());
+        let same = words.get(1) == Some(&want.as_str())
+            && words.get(2) == Some(&image.as_str())
+            && words.get(3) == Some(&want_caps.as_str());
         if same && words.first() == Some(&"true") {
             return Ok(BoxReady::Ready(name));
         }
@@ -126,7 +143,12 @@ pub fn ensure_box(engine: &dyn Commands, spec: &BoxSpec) -> Result<BoxReady, Str
         ok(podman(engine, &["rm", "-f", &name])?, "replaced")?;
     }
     let args = run_args(spec, &image);
-    ok(podman(engine, &args.iter().map(String::as_str).collect::<Vec<_>>())?, "made")?;
+    let made = podman(engine, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    // S1.10: rootless crun under cgroupfs refuses any limit. Said once, never retried in a loop.
+    if made.exit_code == 126 && String::from_utf8_lossy(&made.stderr).contains("cannot set limits without cgroups") {
+        return Err(NO_CAPS.into());
+    }
+    ok(made, "made")?;
     Ok(BoxReady::Ready(name))
 }
 
@@ -164,15 +186,17 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    /// Scripted Podman with one box: absent, or (running, mounts label, image label).
+    /// Scripted Podman with one box: absent, or (running, mounts label, image label, caps label).
     struct Podman {
-        state: Mutex<Option<(bool, String, String)>>,
+        state: Mutex<Option<(bool, String, String, String)>>,
         jobs: Mutex<Vec<Vec<String>>>,
+        /// `podman run` fails like crun without cgroups (S1.10).
+        refuse_caps: bool,
     }
 
     impl Podman {
-        fn new(state: Option<(bool, String, String)>) -> Self {
-            Self { state: Mutex::new(state), jobs: Mutex::new(Vec::new()) }
+        fn new(state: Option<(bool, String, String, String)>) -> Self {
+            Self { state: Mutex::new(state), jobs: Mutex::new(Vec::new()), refuse_caps: false }
         }
         fn verbs(&self) -> Vec<String> {
             self.jobs.lock().unwrap().iter().map(|j| j[0].clone()).collect()
@@ -191,7 +215,7 @@ mod tests {
             self.jobs.lock().unwrap().push(job.args.clone());
             match a[0] {
                 "container" => match &*state {
-                    Some((running, mounts, image)) => done(0, format!("{running} {mounts} {image}\n")),
+                    Some((running, mounts, image, caps)) => done(0, format!("{running} {mounts} {image} {caps}\n")),
                     None => done(125, String::new()),
                 },
                 "start" => {
@@ -202,18 +226,24 @@ mod tests {
                     *state = None;
                     done(0, String::new())
                 }
+                "run" if self.refuse_caps => Ok(JobResult {
+                    exit_code: 126,
+                    stdout: Vec::new(),
+                    stderr: b"Error: crun: cannot set limits without cgroups: Permission denied: OCI permission denied\n".to_vec(),
+                }),
                 "run" => done(0, "abc123\n".into()),
                 _ => done(0, String::new()),
             }
         }
     }
 
+    // Tests default to `Watched` (this PC, S1.10); BoxSpec itself has no default.
     fn spec(sandbox: &Path) -> BoxSpec<'_> {
-        BoxSpec { conv_id: "chat-1", sandbox, memory_mb: 4096, git: Vec::new() }
+        BoxSpec { conv_id: "chat-1", sandbox, memory_mb: 4096, cpus: 2.0, caps: CapsLevel::Watched, git: Vec::new() }
     }
 
-    fn current(spec: &BoxSpec) -> (String, String) {
-        (mounts_label(&spec.volumes()), image::box_image())
+    fn current(spec: &BoxSpec) -> (String, String, String) {
+        (mounts_label(&spec.volumes()), image::box_image(), mounts_label(&spec.limits()))
     }
 
     #[test]
@@ -234,19 +264,54 @@ mod tests {
         assert_eq!(&args[args.len() - 3..], ["ducky-box:000000000000", "sleep", "infinity"]);
     }
 
-    #[test]
-    fn a_box_is_capped_and_never_privileged() {
-        let root = PathBuf::from("/data/sandboxes/chat-1");
-        let args = run_args(&spec(&root), "ducky-box:000000000000");
+    fn never_privileged(args: &[String]) {
         let joined = args.join(" ");
-        assert!(joined.contains("--memory 4096m"));
-        assert!(joined.contains("--pids-limit 2048"));
         assert!(joined.contains("--security-opt no-new-privileges"));
         assert!(joined.contains("--userns=keep-id"));
         assert!(joined.contains("--name ducky-chat-1"));
         assert!(joined.contains("--label ducky.chat=chat-1"));
         assert!(!joined.contains("--privileged"));
         assert!(!args.iter().any(|a| a.starts_with("--network") || a.starts_with("--net=")), "the default network only");
+    }
+
+    #[test]
+    fn a_box_on_a_watched_machine_has_no_cap_flags() {
+        let root = PathBuf::from("/data/sandboxes/chat-1");
+        let args = run_args(&spec(&root), "ducky-box:000000000000");
+        assert!(!args.iter().any(|a| a.starts_with("--memory") || a.starts_with("--cpus") || a.starts_with("--pids-limit")));
+        never_privileged(&args);
+    }
+
+    #[test]
+    fn a_box_elsewhere_keeps_its_caps() {
+        let root = PathBuf::from("/data/sandboxes/chat-1");
+        for level in [CapsLevel::Total, CapsLevel::Each] {
+            let args = run_args(&BoxSpec { caps: level, ..spec(&root) }, "ducky-box:000000000000");
+            for flag in ["--memory=4096m", "--cpus=2", "--pids-limit=2048"] {
+                assert!(args.iter().any(|a| a == flag), "{level:?} lacks {flag}");
+            }
+            never_privileged(&args);
+        }
+    }
+
+    #[test]
+    fn a_change_of_caps_level_makes_the_box_again() {
+        let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = PathBuf::from("/data/sandboxes/chat-1");
+        let (mounts, image, _) = current(&spec(&root));
+        let capped = mounts_label(&BoxSpec { caps: CapsLevel::Total, ..spec(&root) }.limits());
+        let podman = Podman::new(Some((true, mounts, image, capped)));
+        assert_eq!(ensure_box(&podman, &spec(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())));
+        assert_eq!(podman.verbs(), ["container", "rm", "run"]);
+    }
+
+    #[test]
+    fn a_box_refused_for_its_caps_says_why_once() {
+        let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = PathBuf::from("/data/sandboxes/chat-1");
+        let podman = Podman { refuse_caps: true, ..Podman::new(None) };
+        assert_eq!(ensure_box(&podman, &BoxSpec { caps: CapsLevel::Total, ..spec(&root) }), Err(NO_CAPS.into()));
+        assert_eq!(podman.verbs(), ["container", "run"]);
     }
 
     #[test]
@@ -262,8 +327,8 @@ mod tests {
     fn a_stopped_box_is_started_not_made_again() {
         let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let root = PathBuf::from("/data/sandboxes/chat-1");
-        let (mounts, image) = current(&spec(&root));
-        let podman = Podman::new(Some((false, mounts, image)));
+        let (mounts, image, caps) = current(&spec(&root));
+        let podman = Podman::new(Some((false, mounts, image, caps)));
         assert_eq!(ensure_box(&podman, &spec(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())));
         assert_eq!(podman.verbs(), ["container", "start"]);
         // Running now: nothing more to do.
@@ -275,8 +340,11 @@ mod tests {
     fn a_box_with_other_mounts_or_an_old_image_is_made_again() {
         let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let root = PathBuf::from("/data/sandboxes/chat-1");
-        let (mounts, image) = current(&spec(&root));
-        for stale in [(true, "0000".to_string(), image.clone()), (true, mounts.clone(), "ducky-box:old".to_string())] {
+        let (mounts, image, caps) = current(&spec(&root));
+        for stale in [
+            (true, "0000".to_string(), image.clone(), caps.clone()),
+            (true, mounts.clone(), "ducky-box:old".to_string(), caps.clone()),
+        ] {
             let podman = Podman::new(Some(stale));
             assert_eq!(ensure_box(&podman, &spec(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())));
             assert_eq!(podman.verbs(), ["container", "rm", "run"]);

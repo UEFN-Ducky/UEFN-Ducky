@@ -3,6 +3,7 @@
 //! `production()` returns None until the wiring step, so nothing here can
 //! start a VM.
 
+pub mod caps;
 pub mod contracts;
 pub mod guest;
 pub mod image;
