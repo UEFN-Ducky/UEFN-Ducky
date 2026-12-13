@@ -681,11 +681,6 @@ fn now_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The caps level for live work.
-// ponytail: `Watched` (no cap flags, the watchdog holds the caps) until vm.rs publishes the
-// level its `CapsCache` decided; always safe to start, never refused by crun.
-const LIVE_LEVEL: CapsLevel = CapsLevel::Watched;
-
 /// Run `f` with the production context: Ducky's VM engine, the shared registry, this PC's
 /// loopback ports and the saved-container and volume files. No VM: `Err(NO_ENGINE)` and
 /// nothing starts. `root` is the chat's sandbox folder.
@@ -702,7 +697,8 @@ fn with_engine<R>(engine: Option<Box<dyn Engine>>, chat: &str, project: &str, ro
         secrets: &NoSecrets,
         volumes: live_volumes()?,
         saved: live_saved()?,
-        level: LIVE_LEVEL,
+        // The level the VM decided; `Watched` (no cap flags) while nothing is decided.
+        level: super::vm::caps_level(),
         chat,
         project,
         root,
@@ -722,7 +718,7 @@ pub fn service_container(owner: &OwnerKey, service: &str) -> String {
 /// registry when missing). The default spec: the image's own entry point, no ports, caps from
 /// the level. `rebuild` creates the new container before the old one goes, then renames it.
 pub fn service_steps(owner: &OwnerKey, project: &str, verb: &str, service: &str, image: &str) -> Result<Vec<Vec<String>>, String> {
-    steps_with(super::registry::shared(), LIVE_LEVEL, owner, project, verb, service, image)
+    steps_with(super::registry::shared(), super::vm::caps_level(), owner, project, verb, service, image)
 }
 
 fn steps_with(resolver: &dyn Resolver, level: CapsLevel, owner: &OwnerKey, project: &str, verb: &str, service: &str, image: &str) -> Result<Vec<Vec<String>>, String> {
@@ -1129,6 +1125,17 @@ mod tests {
         assert!(steps[at("create")].iter().any(|a| a == "ducky-chat-1-api-next"));
         assert_eq!(steps[at("rename")], ["rename", "ducky-chat-1-api-next", "ducky-chat-1-api"]);
         assert!(!steps[at("create")].iter().any(|a| a.starts_with("--memory")), "no cap flags at Watched");
+    }
+
+    #[test]
+    fn a_decided_caps_level_puts_cap_flags_on_the_create() {
+        let registry = Registry { cached: vec!["shop/api:dev"], ..Registry::public() };
+        let owner = OwnerKey::new("chat-1", "chat-1");
+        let steps = steps_with(&registry, CapsLevel::Each, &owner, "shop", "create", "api", "shop/api:dev").unwrap();
+        for want in ["--memory=1024m", "--cpus=1", "--pids-limit=2048"] {
+            assert!(steps[0].iter().any(|a| a == want), "{want} in {:?}", steps[0]);
+        }
+        assert_eq!(steps[0].last().unwrap(), "sha256:12");
     }
 
     #[test]
