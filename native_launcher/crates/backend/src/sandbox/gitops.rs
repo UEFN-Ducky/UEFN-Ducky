@@ -13,7 +13,8 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::{json, Value};
 
-use super::paths;
+use super::walls::wrapper::{self, Wrapper};
+use super::{paths, policy};
 use crate::api::Api;
 
 static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]{1,80}$").expect("name"));
@@ -30,7 +31,37 @@ pub async fn git(args: &[&str], cwd: &Path, timeout_s: u64) -> Result<String, St
     git_in(args, cwd, timeout_s, None).await
 }
 
-/// `git` with the whole environment `env` (the sandbox's) when given; git is looked up on its PATH.
+/// How git in a sandbox folder starts: inside the walls' helper keeping every sandbox variable
+/// (already free of secrets, S2.7), as is where this machine runs no walls; refused with the
+/// fix when the walls are missing or live in the VM, never Ducky's git on the PC instead.
+/// `(program, args, env)`.
+type Launch = (PathBuf, Vec<String>, Vec<(String, String)>);
+
+fn walled_git(exe: &Path, args: &[&str], env: &BTreeMap<String, String>, walls: Result<Option<Wrapper>, String>) -> Result<Launch, String> {
+    let base: Vec<(String, String)> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    Ok(match walls? {
+        None => (exe.to_path_buf(), args, base),
+        Some(walls) => {
+            let argv: Vec<String> = [exe.to_string_lossy().into_owned()].into_iter().chain(args).collect();
+            let keep: Vec<String> = env.keys().cloned().collect();
+            let wrap = walls.wrap(&argv, &keep, None, false);
+            (wrap.program, wrap.args, base.into_iter().chain(wrap.env).collect())
+        }
+    })
+}
+
+/// What a failed sandbox git said, with the hint when it failed on a login: credentials never
+/// reach the walls, so fetch and push belong in the project (S3.10).
+fn with_login_hint(said: String) -> String {
+    match policy::login_hint(&said) {
+        "" => said,
+        hint => format!("{said}\n{hint}"),
+    }
+}
+
+/// `git` with the whole environment `env` (the sandbox's) when given, inside that sandbox's
+/// walls; git is looked up on its PATH. Without `env` it is Ducky's own git in the person's repo.
 async fn git_in(args: &[&str], cwd: &Path, timeout_s: u64, env: Option<&BTreeMap<String, String>>) -> Result<String, String> {
     let found = match env {
         Some(env) => crate::terminals::shells::which_in("git", std::ffi::OsStr::new(env.get("PATH").map_or("", String::as_str))),
@@ -39,11 +70,23 @@ async fn git_in(args: &[&str], cwd: &Path, timeout_s: u64, env: Option<&BTreeMap
     let Some(exe) = found else {
         return Err("Git isn't installed. Call sandbox_setup(runtime='git') first.".into());
     };
-    let mut command = tokio::process::Command::new(exe);
-    if let Some(env) = env {
-        command.env_clear().envs(env);
-    }
-    command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let mut command = match env {
+        Some(env) => {
+            // The first walls lookup measures the machine: off the async threads.
+            let there = cwd.to_path_buf();
+            let walls = blocking(move || wrapper::for_path(&there)).await?;
+            let (program, args, vars) = walled_git(&exe, args, env, walls)?;
+            let mut command = tokio::process::Command::new(program);
+            command.env_clear().envs(vars).args(args);
+            command
+        }
+        None => {
+            let mut command = tokio::process::Command::new(exe);
+            command.args(args);
+            command
+        }
+    };
+    command.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let first = args.first().copied().unwrap_or("git");
@@ -63,7 +106,7 @@ async fn git_in(args: &[&str], cwd: &Path, timeout_s: u64, env: Option<&BTreeMap
                 cwd.to_string_lossy().chars().count()
             );
         }
-        return Err(said);
+        return Err(if env.is_some() { with_login_hint(said) } else { said });
     }
     Ok(stdout.trim().to_string())
 }
@@ -228,11 +271,31 @@ pub async fn worktree(api: &Arc<Api>, conv_id: &str, repo_path: &str, commit: &s
         (copied, missing)
     })
     .await?;
-    let path = sandbox.join("work").join(folder_name(if name.is_empty() { &default_name } else { name }, "worktree"));
-    // A sandbox's first worktree moves its builds into the shared folder from its next command on (S3.11).
-    let box_dir = sandbox.clone();
-    let build_folder = blocking(move || paths::build_folder(&box_dir)).await?;
-    Ok(json!({"ok": true, "path": path.to_string_lossy(), "commit": sha, "copied": copied, "missing": missing, "build_folder": build_folder.to_string_lossy()}))
+    let (repo_text, target_text) = (repo.to_string_lossy().into_owned(), target.to_string_lossy().into_owned());
+    blocking(move || worktree_answer(&sandbox, &repo_text, &target_text, &sha, copied, missing)).await
+}
+
+/// How a walled worktree reaches newer commits and publishes its own (S3.10).
+pub const FETCH: &str = "Commit in the worktree. For newer commits run git fetch in the project folder, then git rebase <commit> here: the worktree shares the project's objects.";
+
+/// `sandbox_worktree`'s answer: the worktree, its repo, the fetch and push flow, the `.git`
+/// paths its walls let git write and read (S3.2), and where it builds (S3.11: a sandbox's
+/// first worktree moves its builds into the shared folder from its next command on).
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn worktree_answer(sandbox: &Path, repo: &str, path: &str, commit: &str, copied: Vec<String>, missing: Vec<String>) -> Value {
+    let grants = super::walls::git::git_paths(sandbox);
+    let list = |dirs: &[PathBuf]| dirs.iter().map(|dir| dir.to_string_lossy().into_owned()).collect::<Vec<_>>();
+    json!({
+        "ok": true,
+        "path": path,
+        "repo": repo,
+        "commit": commit,
+        "copied": copied,
+        "missing": missing,
+        "flow": format!("{FETCH} {}", policy::PUSH),
+        "grants": {"rw": list(&grants.rw), "ro": list(&grants.ro)},
+        "build_folder": paths::build_folder(sandbox).to_string_lossy(),
+    })
 }
 
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
@@ -329,6 +392,105 @@ pub(crate) mod tests {
     pub(crate) fn record_rows(sandbox: &Path, rows: &[(&Path, &Path)]) {
         let rows: Vec<Value> = rows.iter().map(|(repo, path)| json!({"repo": repo.to_string_lossy(), "path": path.to_string_lossy()})).collect();
         save_records(sandbox, &rows);
+    }
+
+    fn temp_base(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ducky-wt-{tag}-{}", crate::api::uuid4()))
+    }
+
+    fn answer_for(sandbox: &Path, repo: &Path, tree: &Path) -> Value {
+        worktree_answer(sandbox, &repo.to_string_lossy(), &tree.to_string_lossy(), "abc123", vec![], vec![])
+    }
+
+    fn strings(value: &Value) -> Vec<PathBuf> {
+        value.as_array().unwrap().iter().map(|dir| PathBuf::from(dir.as_str().unwrap())).collect()
+    }
+
+    #[test]
+    fn a_worktree_answer_names_its_repo_and_the_flow() {
+        let base = temp_base("answer");
+        let (repo, sandbox, tree) = repo_with_worktree(&base);
+        record_rows(&sandbox, &[(&repo, &tree)]);
+        let answer = answer_for(&sandbox, &repo, &tree);
+        assert_eq!(answer["repo"], repo.to_string_lossy().as_ref());
+        let flow = answer["flow"].as_str().unwrap();
+        assert!(flow.contains("git fetch") && flow.contains("git push origin <commit>:<branch>") && flow.contains("project folder"), "{flow}");
+        assert_eq!(answer["build_folder"], paths::cargo_target_root().to_string_lossy().as_ref());
+        assert!(!strings(&answer["grants"]["rw"]).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_foreign_worktree_row_gets_no_grants_and_no_shared_build_folder() {
+        let base = temp_base("foreign");
+        let (repo, sandbox, _) = repo_with_worktree(&base);
+        let outside = base.join("outside");
+        run_git(&["worktree", "add", "-q", "--detach", &outside.to_string_lossy(), "HEAD"], &repo);
+        record_rows(&sandbox, &[(&repo, &outside)]);
+        let answer = answer_for(&sandbox, &repo, &outside);
+        assert_eq!(answer["grants"], json!({"rw": [], "ro": []}));
+        assert_eq!(answer["build_folder"], sandbox.join("temp").join("cargo-target").to_string_lossy().as_ref());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Walled code owns the worktree, so `.git/config` and hooks must never be writable from it.
+    #[test]
+    fn hooks_and_config_stay_read_only_in_the_answer() {
+        let base = temp_base("config");
+        let (repo, sandbox, tree) = repo_with_worktree(&base);
+        record_rows(&sandbox, &[(&repo, &tree)]);
+        let answer = answer_for(&sandbox, &repo, &tree);
+        let (rw, ro) = (strings(&answer["grants"]["rw"]), strings(&answer["grants"]["ro"]));
+        let git_dir = paths::norm(&repo.join(".git"));
+        for part in ["config", "hooks/pre-commit", "info/attributes"] {
+            assert!(!rw.iter().any(|dir| git_dir.join(part).starts_with(dir)), "{part} writable: {rw:?}");
+        }
+        assert_eq!(ro, vec![git_dir]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn two_worktrees_at_once_each_get_their_own_entry() {
+        let base = temp_base("two");
+        let (repo, sandbox, tree) = repo_with_worktree(&base);
+        let second = sandbox.join("work").join("wt2");
+        run_git(&["worktree", "add", "-q", "--detach", &second.to_string_lossy(), "HEAD"], &repo);
+        record_rows(&sandbox, &[(&repo, &tree), (&repo, &second)]);
+        let rw = strings(&answer_for(&sandbox, &repo, &second)["grants"]["rw"]);
+        let worktrees = paths::norm(&repo.join(".git").join("worktrees"));
+        assert_eq!(rw.iter().filter(|dir| dir.starts_with(&worktrees)).count(), 2, "{rw:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_login_failure_in_a_sandbox_git_gets_the_hint() {
+        let said = with_login_hint("fatal: could not read Username for 'https://github.com'".into());
+        assert!(said.ends_with(policy::LOGIN_HINT), "{said}");
+        assert_eq!(with_login_hint("fatal: not a git repository".into()), "fatal: not a git repository");
+    }
+
+    fn sandbox_env() -> BTreeMap<String, String> {
+        BTreeMap::from([("HOME".to_string(), "/sbx/home".to_string()), ("PATH".to_string(), "/usr/bin".to_string())])
+    }
+
+    #[test]
+    fn sandbox_git_runs_inside_the_walls_keeping_the_sandbox_env() {
+        let walls = Wrapper { exe: "ducky".into(), policy: crate::sandbox::walls::fixtures::policy() };
+        let (program, args, env) = walled_git(Path::new("/usr/bin/git"), &["clone", "x"], &sandbox_env(), Ok(Some(walls))).unwrap();
+        assert_eq!(program, PathBuf::from("ducky"));
+        assert_eq!(args, ["sandbox-exec", "--", "/usr/bin/git", "clone", "x"]);
+        assert!(env.contains(&("HOME".into(), "/sbx/home".into())));
+        let rules = &env.iter().find(|(k, _)| k == wrapper::POLICY_ENV).expect("the rules are passed").1;
+        let rules: crate::sandbox::walls::Policy = serde_json::from_str(rules).unwrap();
+        assert!(rules.env_keep.contains(&"HOME".to_string()), "the helper keeps the sandbox's variables");
+    }
+
+    #[test]
+    fn sandbox_git_with_walls_in_the_vm_never_runs_on_the_pc() {
+        let refused = walled_git(Path::new("git"), &["status"], &sandbox_env(), Err(wrapper::IN_THE_VM.into()));
+        assert_eq!(refused, Err(wrapper::IN_THE_VM.to_string()));
+        let (program, args, _) = walled_git(Path::new("git"), &["status"], &sandbox_env(), Ok(None)).unwrap();
+        assert_eq!((program, args), (PathBuf::from("git"), vec!["status".to_string()]), "walls off: git as is");
     }
 
     #[test]
