@@ -56,6 +56,32 @@ describe("DetailsPane", () => {
     expect(screen.getByText("<tools>/node")).toBeTruthy();
   });
 
+  it("shows each network limit under the network line", () => {
+    const limits = [
+      "Local ports open: programs in this sandbox can reach every local port on this PC. Allowed by you.",
+      "This Mac cannot block the home network.",
+    ];
+    render(<DetailsPane row={fixtureRow()} rules={rules({ network: { internet: true, home_network: false, this_pc: true, limits } })} />);
+    const lines = screen.getAllByTestId("walls-limit");
+    expect(lines.map((l) => l.textContent)).toEqual(limits);
+    expect(screen.getByTestId("walls-network").compareDocumentPosition(lines[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("shows no limit lines when there are none", () => {
+    const { rerender } = render(<DetailsPane row={fixtureRow()} rules={rules()} />);
+    expect(screen.queryByTestId("walls-limit")).toBeNull();
+    rerender(<DetailsPane row={fixtureRow()} rules={rules({ network: { internet: true, home_network: false, this_pc: false, limits: [] } })} />);
+    expect(screen.queryByTestId("walls-limit")).toBeNull();
+  });
+
+  it("a limit with markup is drawn as text", () => {
+    const evil = '<img src=x onerror="alert(1)"><b>bold</b>';
+    render(<DetailsPane row={fixtureRow()} rules={rules({ network: { internet: true, home_network: false, this_pc: false, limits: [evil] } })} />);
+    const line = screen.getByTestId("walls-limit");
+    expect(line.textContent).toBe(evil);
+    expect(line.querySelector("img, b")).toBeNull();
+  });
+
   it("lists what was blocked", () => {
     render(
       <DetailsPane

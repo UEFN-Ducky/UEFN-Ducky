@@ -28,7 +28,8 @@ export interface SandboxRules {
   write: string[];
   /** Toolchain folders it can read. */
   read: string[];
-  network: { internet: boolean; home_network: boolean; this_pc: boolean };
+  /** `limits`: plain sentences where the walls are weaker (S3.9c); an older backend sends none. */
+  network: { internet: boolean; home_network: boolean; this_pc: boolean; limits?: string[] };
   /** Up to 40 newest denials, filled by `sandbox_run(trace=true)`. */
   blocked: SandboxDenial[];
 }
@@ -188,6 +189,11 @@ function WallsSection({ rules }: { rules: SandboxRules }) {
       <p className={styles.line} data-testid="walls-network">
         {networkLine(rules.network)}
       </p>
+      {rules.network.limits?.map((text, i) => (
+        <p key={i} className={styles.limit} data-testid="walls-limit">
+          {text}
+        </p>
+      ))}
       <h4 className={styles.heading}>Last blocked</h4>
       {rules.blocked.length ? (
         <ul className={styles.list} aria-label="Last blocked">
