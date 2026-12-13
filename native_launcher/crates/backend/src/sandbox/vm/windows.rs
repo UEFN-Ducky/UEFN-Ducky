@@ -71,7 +71,7 @@ fn system32() -> PathBuf {
 #[allow(clippy::disallowed_methods)] // two stats
 pub fn missing_tool(system: &Path) -> Option<&'static str> {
     if !system.join("wsl.exe").is_file() {
-        return Some(wsl::NEEDS_WSL);
+        return wsl::WslState::NotInstalled.reason();
     }
     if !system.join("OpenSSH").join("ssh-keygen.exe").is_file() {
         return Some(NEEDS_OPENSSH);
@@ -229,8 +229,9 @@ async fn mount_one_folder(podman: &Podman, root: &Path) -> bool {
 /// `drives_hidden` and `host_blocked`; without WSL 2 it answers S8.5's reason and tries nothing.
 pub async fn ensure_ready() -> Value {
     let _held = LOCK.lock().await;
-    if let Err(reason) = wsl::gate(wsl::wsl2_ready().await) {
-        return json!({"ok": false, "runtime": "podman", "error": reason, "fix": "wsl --install"});
+    let wsl_state = wsl::state().await;
+    if let Err(reason) = wsl::gate(wsl_state) {
+        return json!({"ok": false, "runtime": "podman", "error": reason, "wsl": wsl_state.label()});
     }
     if let Some(reason) = missing_tool(&system32()) {
         return json!({"ok": false, "runtime": "podman", "error": reason});
@@ -302,7 +303,7 @@ mod tests {
         }
         assert!(get("PATH").contains("OpenSSH") && get("PATH").starts_with(r"C:\tools\podman\usr\bin"));
         let system = scratch();
-        assert_eq!(missing_tool(&system), Some(wsl::NEEDS_WSL));
+        assert_eq!(missing_tool(&system), wsl::WslState::NotInstalled.reason());
         std::fs::write(system.join("wsl.exe"), "").unwrap();
         assert_eq!(missing_tool(&system), Some(NEEDS_OPENSSH));
         std::fs::create_dir_all(system.join("OpenSSH")).unwrap();
@@ -353,12 +354,13 @@ mod tests {
 
     #[tokio::test]
     async fn without_wsl_the_answer_is_the_wsl_reason() {
-        if wsl::wsl2_ready().await {
-            return; // this PC has WSL 2; the gate itself is covered in wsl::tests
-        }
+        let state = wsl::state().await;
+        let Some(reason) = state.reason() else {
+            return; // this PC has WSL; the gate itself is covered in wsl::tests
+        };
         let answer = ensure_ready().await;
         assert_eq!(answer["ok"], false);
-        assert_eq!(answer["error"], wsl::NEEDS_WSL);
-        assert_eq!(answer["fix"], "wsl --install");
+        assert_eq!(answer["error"], reason);
+        assert_eq!(answer["wsl"], state.label());
     }
 }

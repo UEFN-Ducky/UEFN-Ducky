@@ -37,38 +37,175 @@ pub const MANIFESTS: [Manifest; 2] = [
     },
 ];
 
-/// S8.5's reason: the badge matches the whole word `WSL`, usage events the install line.
-pub const NEEDS_WSL: &str = "Images on Windows run in Ducky's Linux VM, which needs WSL 2. Install WSL 2 with: wsl --install (then restart Windows).";
+/// What this PC's WSL can do (S8.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WslState {
+    Ready,
+    NotInstalled,
+    NoVirtualization,
+    /// The inbox WSL (no `--status`/`--version`) or WSL 1 as the default.
+    Old,
+}
 
-/// Refuse before any download or `machine init` when WSL 2 is missing.
-pub fn gate(wsl_ok: bool) -> Result<(), String> {
-    if wsl_ok {
-        Ok(())
-    } else {
-        Err(NEEDS_WSL.into())
+impl WslState {
+    /// S8.5's reasons, word for word. The badge matches the whole word `WSL`.
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            WslState::Ready => None,
+            WslState::NotInstalled => Some("This PC needs WSL for sandboxes. Press Turn on WSL (it asks for admin, then a restart)."),
+            WslState::NoVirtualization => Some("Turn on virtualization in the PC's BIOS, or move to Windows 11."),
+            WslState::Old => Some("Update WSL: run wsl --update."),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WslState::Ready => "ready",
+            WslState::NotInstalled => "not_installed",
+            WslState::NoVirtualization => "no_virtualization",
+            WslState::Old => "old",
+        }
     }
 }
 
-/// `wsl --status` succeeds only once WSL 2 (its kernel) is installed. Never true off Windows.
-pub async fn wsl2_ready() -> bool {
+/// Read `wsl --status` + `wsl --version` output (joined) and `--status`'s exit code (None when
+/// wsl.exe did not run at all).
+pub fn state_from(output: &str, exit_code: Option<i32>) -> WslState {
+    let text = output.to_lowercase();
+    if ["virtual machine platform", "virtualization", "hcs_e_hyperv_not_installed", "0x80370102"].iter().any(|said| text.contains(said)) {
+        return WslState::NoVirtualization;
+    }
+    if exit_code.is_some() && (text.contains("invalid command line option") || text.contains("default version: 1")) {
+        return WslState::Old;
+    }
+    if exit_code == Some(0) {
+        WslState::Ready
+    } else {
+        WslState::NotInstalled
+    }
+}
+
+/// wsl.exe speaks UTF-16LE unless `WSL_UTF8=1` took; read either.
+fn decode(bytes: &[u8]) -> String {
+    let odd_nuls = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
+    if bytes.len() >= 2 && odd_nuls * 2 >= bytes.len() / 2 {
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+fn wsl_exe() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into()).join("System32").join("wsl.exe")
+}
+
+/// Runs `wsl <arg>`: (stdout + stderr, exit code), None when it did not run.
+async fn wsl_says(arg: &str) -> Option<(String, Option<i32>)> {
+    let mut command = tokio::process::Command::new(wsl_exe());
+    command
+        .arg(arg)
+        .env("WSL_UTF8", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(windows)]
-    {
-        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
-        let mut command = tokio::process::Command::new(root.join("System32").join("wsl.exe"));
-        command
-            .arg("--status")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        matches!(tokio::time::timeout(Duration::from_secs(30), command.status()).await, Ok(Ok(status)) if status.success())
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
+        Ok(Ok(out)) => Some((format!("{}\n{}", decode(&out.stdout), decode(&out.stderr)), out.status.code())),
+        _ => None,
     }
-    #[cfg(not(windows))]
-    {
-        let _ = Duration::ZERO;
-        false
+}
+
+/// This PC's WSL. Off Windows, and where wsl.exe is missing, `NotInstalled`.
+pub async fn state() -> WslState {
+    if !cfg!(windows) {
+        return WslState::NotInstalled;
     }
+    let Some((status, code)) = wsl_says("--status").await else {
+        return WslState::NotInstalled;
+    };
+    let version = match code {
+        Some(0) => wsl_says("--version").await.map(|(said, _)| said).unwrap_or_default(),
+        _ => String::new(),
+    };
+    state_from(&format!("{status}\n{version}"), code)
+}
+
+/// Refuse before any download or `machine init` unless WSL is ready.
+pub fn gate(state: WslState) -> Result<(), String> {
+    match state.reason() {
+        None => Ok(()),
+        Some(reason) => Err(reason.into()),
+    }
+}
+
+pub const DECLINED: &str = "Windows didn't get permission.";
+/// Win32 ERROR_CANCELLED: the person said no to the admin prompt.
+const ERROR_CANCELLED: u32 = 1223;
+
+/// The one elevated call `walls_enable_wsl` makes: (verb, program, parameters).
+pub fn install_call() -> (&'static str, std::path::PathBuf, &'static str) {
+    ("runas", wsl_exe(), "--install --no-distribution")
+}
+
+/// The answer for the install's outcome: Ok(exit code) or Err(Win32 error from ShellExecuteEx).
+pub fn install_answer(outcome: Result<u32, u32>) -> serde_json::Value {
+    use serde_json::json;
+    match outcome {
+        Ok(0) => json!({"ok": true, "restart_needed": true}),
+        Ok(code) => json!({"ok": false, "restart_needed": false, "error": format!("wsl --install stopped with code {code}.")}),
+        Err(ERROR_CANCELLED) => json!({"ok": false, "restart_needed": false, "declined": true, "error": DECLINED}),
+        Err(code) => json!({"ok": false, "restart_needed": false, "error": format!("Windows could not start wsl --install (error {code}).")}),
+    }
+}
+
+/// S8.5 `walls_enable_wsl`: Windows shows its own admin prompt (ShellExecuteEx `runas`), then
+/// `wsl --install --no-distribution` runs; waits up to 30 min. The person's click only: never
+/// an agent tool (`Reach::ThisPc`, not in `tool_contract.json`).
+pub async fn enable_wsl() -> serde_json::Value {
+    let outcome = tokio::task::spawn_blocking(run_elevated).await.unwrap_or(Err(0));
+    install_answer(outcome)
+}
+
+#[cfg(windows)]
+fn run_elevated() -> Result<u32, u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    let wide = |text: &std::ffi::OsStr| -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        text.encode_wide().chain(Some(0)).collect()
+    };
+    let (verb, program, params) = install_call();
+    let (verb, program, params) = (wide(verb.as_ref()), wide(program.as_os_str()), wide(params.as_ref()));
+    // SAFETY: plain Win32 calls; the strings outlive them and the handle is closed once.
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = program.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = 0; // SW_HIDE
+        if ShellExecuteExW(&mut info) == 0 {
+            return Err(GetLastError());
+        }
+        if info.hProcess.is_null() {
+            return Ok(0);
+        }
+        WaitForSingleObject(info.hProcess, 30 * 60 * 1000);
+        let mut code = 0u32;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        Ok(code)
+    }
+}
+
+#[cfg(not(windows))]
+fn run_elevated() -> Result<u32, u32> {
+    Err(50) // ERROR_NOT_SUPPORTED
 }
 
 /// `C:\a b\c` as `('c', "/a b/c")`; None for anything but a drive path.
@@ -167,10 +304,46 @@ mod tests {
 
     #[test]
     fn without_wsl_the_gate_names_wsl_and_its_fix() {
-        let reason = gate(false).unwrap_err();
+        let reason = gate(WslState::NotInstalled).unwrap_err();
         assert!(reason.split(|c: char| !c.is_alphanumeric()).any(|word| word == "WSL"));
-        assert!(reason.contains("Install WSL 2 with: wsl --install"));
-        assert!(gate(true).is_ok());
+        assert!(reason.contains("Turn on WSL"));
+        assert_eq!(gate(WslState::Old).unwrap_err(), "Update WSL: run wsl --update.");
+        assert!(gate(WslState::Ready).is_ok());
+    }
+
+    #[test]
+    fn wsl_states_are_read_from_sample_outputs() {
+        let ready = "Default Version: 2\n\nWSL version: 2.5.7.0\nKernel version: 6.6.87.1-1\n";
+        let missing = "The Windows Subsystem for Linux is not installed. You can install by running 'wsl.exe --install'.\n";
+        let no_vm = "Please enable the Virtual Machine Platform Windows feature and ensure virtualization is enabled in the BIOS.\nError code: Wsl/Service/CreateInstance/CreateVm/HCS/HCS_E_HYPERV_NOT_INSTALLED\n";
+        let inbox = "Invalid command line option: --status\nUsage: wsl.exe [Argument] [Options...] [CommandLine]\n";
+        assert_eq!(state_from(ready, Some(0)), WslState::Ready);
+        assert_eq!(state_from(missing, Some(1)), WslState::NotInstalled);
+        assert_eq!(state_from("", None), WslState::NotInstalled);
+        assert_eq!(state_from(no_vm, Some(-1)), WslState::NoVirtualization);
+        assert_eq!(state_from(inbox, Some(-1)), WslState::Old);
+        assert_eq!(state_from("Default Version: 1\n", Some(0)), WslState::Old);
+        let utf16: Vec<u8> = ready.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode(&utf16), ready);
+        assert_eq!(decode(ready.as_bytes()), ready);
+    }
+
+    #[test]
+    fn the_install_is_one_elevated_call_without_a_distribution() {
+        let (verb, program, params) = install_call();
+        assert_eq!(verb, "runas");
+        assert!(program.ends_with("wsl.exe"));
+        assert_eq!(params, "--install --no-distribution");
+        assert_eq!(install_answer(Ok(0)), serde_json::json!({"ok": true, "restart_needed": true}));
+    }
+
+    #[test]
+    fn a_declined_prompt_is_not_an_error() {
+        let answer = install_answer(Err(1223));
+        assert_eq!(answer["declined"], true);
+        assert_eq!(answer["error"], DECLINED);
+        assert_eq!(answer["restart_needed"], false);
+        assert!(install_answer(Err(5))["declined"].is_null());
     }
 
     #[test]
