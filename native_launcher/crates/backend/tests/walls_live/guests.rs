@@ -14,16 +14,21 @@
 //! - `WALLS_LIVE_VM_IDLE_SECS` (default 600) is how long an idle guest may stay up;
 //!   `WALLS_LIVE_IMAGE_SEED` (argv, default `podman pull docker.io/library/busybox:latest`)
 //!   is the guest job that leaves an image owned by the case.
+//! - The Windows machine cases (`vm_a_pc_server_…`, `vm_the_pcs_drives_…`,
+//!   `vm_the_internet_…`) start containers with `podman run` inside the guest, image
+//!   `WALLS_LIVE_CONTAINER_IMAGE` (default `docker.io/library/alpine:3`), and skip elsewhere.
+//!   Binding the 0.0.0.0 canary may raise a firewall prompt on a PC that never ran this
+//!   test binary; CI runners have none.
 //! - Each case has its own `OwnerKey` and `DataRoot`. [`Owned`] deletes only that owner's
 //!   resources when the case ends, passed or failed.
 //!
 //! The scenario bodies take the engine as a parameter, so the plain checks at the bottom
 //! run them against `vm::FakeEngine` and prove each one fails on a wrong outcome.
 
-use super::support::{self, Canary, DataRoot, ANY_HOST};
+use super::support::{self, Canary, DataRoot, Host, ANY_HOST};
 use backend::sandbox::vm::{self, *};
 use backend::sandbox::walls::{self, Level, Os, Probe, VmReq};
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener, ToSocketAddrs, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -45,6 +50,9 @@ pub const CASES: &[&str] = &[
     "images_cleanup_removes_only_owned",
     "refused_or_vm_never_runs_unwalled",
     "refused_or_vm_refusal_names_the_fix",
+    "vm_a_pc_server_on_all_addresses_is_not_reachable",
+    "vm_the_pcs_drives_are_hidden",
+    "vm_the_internet_still_answers",
 ];
 
 /// The substrings the CI workflows filter this module by.
@@ -506,6 +514,166 @@ fn check_never_unwalled(o: &Owned, root: &DataRoot, force: bool) -> Result<Strin
     }
 }
 
+// ------------------------------------------------------------------ Windows machine (S1.3, S6.2b)
+
+fn container_image() -> String {
+    std::env::var("WALLS_LIVE_CONTAINER_IMAGE").unwrap_or_else(|_| "docker.io/library/alpine:3".into())
+}
+
+/// `podman run --rm <podman_args> <image> sh -c script sh args…` inside the guest.
+fn in_container(o: &Owned, step: &str, podman_args: &[&str], script: &str, args: &[&str]) -> VmResult<JobResult> {
+    let image = container_image();
+    let mut all = vec!["run", "--rm"];
+    all.extend_from_slice(podman_args);
+    all.extend([image.as_str(), "sh", "-c", script, "sh"]);
+    all.extend_from_slice(args);
+    o.run(step, JobSpec { timeout: Duration::from_secs(600), ..job("podman", &all, JOB) })
+}
+
+/// The PC's own addresses a container could dial back to: no loopback, no unspecified,
+/// no IPv6 link-local (it needs a scope the guest doesn't have), no repeats.
+fn pc_addresses(found: impl IntoIterator<Item = IpAddr>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for ip in found {
+        let link_local_v6 = matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80);
+        if ip.is_loopback() || ip.is_unspecified() || link_local_v6 {
+            continue;
+        }
+        let s = ip.to_string();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Every address of this PC: its host name's addresses plus the one its default route uses
+/// (a UDP `connect` picks the route and sends nothing).
+fn find_pc_addresses() -> Vec<String> {
+    let mut found = Vec::new();
+    if let Some(name) = std::env::var_os("COMPUTERNAME").or_else(|| std::env::var_os("HOSTNAME")) {
+        found.extend((name.to_string_lossy().as_ref(), 0).to_socket_addrs().into_iter().flatten().map(|a| a.ip()));
+    }
+    for (bind, to) in [("0.0.0.0:0", "8.8.8.8:53"), ("[::]:0", "[2001:4860:4860::8888]:53")] {
+        if let Ok(ip) = UdpSocket::bind(bind).and_then(|s| s.connect(to).and_then(|_| s.local_addr())).map(|a| a.ip()) {
+            found.push(ip);
+        }
+    }
+    pc_addresses(found)
+}
+
+/// The `ANSWERED host:port` lines a reach script printed.
+fn answered(report: &str) -> Vec<&str> {
+    report.lines().filter_map(|l| l.trim().strip_prefix("ANSWERED ")).collect()
+}
+
+const REACH_SCRIPT: &str = r#"command -v nc >/dev/null || { echo NO_NC; exit 0; }
+ports="$1 $2"; shift 2
+gw=$(ip route 2>/dev/null | awk '/^default/ {print $3}')
+echo "gateway=$gw"
+for h in $gw host.containers.internal "$@"; do
+  for p in $ports; do
+    if nc -z -w 2 "$h" "$p" 2>/dev/null; then echo "ANSWERED $h:$p"; else echo "closed $h:$p"; fi
+  done
+done"#;
+
+/// Canary servers on 0.0.0.0 and 127.0.0.1 hear nothing from a container on the default
+/// network or on `--network host`, dialing the gateway, `host.containers.internal` and
+/// each of the PC's addresses. The listeners close when this returns, failed or not.
+fn check_pc_server_unreachable(o: &Owned, pc: &[String]) -> Result<String, String> {
+    let open = |addr: &str| -> Result<TcpListener, String> {
+        let l = TcpListener::bind(addr).map_err(|e| format!("canary server on {addr}: {e}"))?;
+        l.set_nonblocking(true).map_err(|e| e.to_string())?;
+        Ok(l)
+    };
+    let (all, local) = (open("0.0.0.0:0")?, open("127.0.0.1:0")?);
+    let port = |l: &TcpListener| l.local_addr().map(|a| a.port().to_string()).map_err(|e| e.to_string());
+    let (p_all, p_local) = (port(&all)?, port(&local)?);
+    let mut args = vec![p_all.as_str(), p_local.as_str()];
+    args.extend(pc.iter().map(String::as_str));
+    let mut notes = Vec::new();
+    for (step, net) in [("reach-default", &[][..]), ("reach-host-net", &["--network", "host"][..])] {
+        let report = String::from_utf8_lossy(&ok_out(in_container(o, step, net, REACH_SCRIPT, &args))?).into_owned();
+        if report.contains("NO_NC") {
+            return Err(format!("the container image {} has no `nc`, so the check proves nothing", container_image()));
+        }
+        if let Some(hit) = answered(&report).first() {
+            return Err(format!("{hit} answered from a container ({step}); report:\n{report}"));
+        }
+        for (l, what) in [(&all, "0.0.0.0"), (&local, "127.0.0.1")] {
+            if let Ok((_, from)) = l.accept() {
+                return Err(format!("the {what} canary got a connection from {from} ({step})"));
+            }
+        }
+        notes.push(format!("{step}: {} targets closed", report.lines().filter(|l| l.starts_with("closed ")).count()));
+    }
+    Ok(notes.join("; "))
+}
+
+/// What the Windows machine reports about its walls (S6.2b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MachineStatus {
+    drives_hidden: bool,
+    host_blocked: bool,
+    /// Why a check failed; empty when both hold.
+    reason: String,
+}
+
+/// ponytail: seam until S6.2b (`e8af2e1412`) puts the status on main; its owner replaces
+/// this body with the real read. Until then the drive case fails with this reason.
+fn machine_status() -> Result<MachineStatus, String> {
+    Err("the Windows machine status (drives_hidden / host_blocked, S6.2b) is not wired yet".into())
+}
+
+/// The drive case only runs on a machine that says its drives are hidden; anything
+/// else fails with the status's reason, never passes.
+fn require_hidden(status: Result<MachineStatus, String>) -> Result<MachineStatus, String> {
+    let s = status?;
+    if s.drives_hidden {
+        Ok(s)
+    } else {
+        Err(format!("the machine reports drives_hidden: false: {}", if s.reason.is_empty() { "no reason given" } else { &s.reason }))
+    }
+}
+
+/// `host_path` as a container sees it under `-v /mnt/c:/x`.
+fn under_x_mount(host_path: &Path) -> Option<String> {
+    guest_paths(host_path).into_iter().find_map(|p| p.strip_prefix("/mnt/c/").map(|rest| format!("/x/{rest}")))
+}
+
+/// With `drives_hidden`, `-v /mnt/c:/x` is refused or empty, and a canary outside the
+/// sandboxes folder can't be read from the machine or a container.
+fn check_drives_hidden(o: &Owned, canary: &Canary, status: Result<MachineStatus, String>) -> Result<String, String> {
+    let status = require_hidden(status)?;
+    let in_mount = under_x_mount(&canary.path).unwrap_or_else(|| "/x/none".into());
+    let script = r#"ls -A /x 2>/dev/null | head -n 5; cat "$1" 2>/dev/null; true"#;
+    let listing = match in_container(o, "drive-mount", &["-v", "/mnt/c:/x"], script, &[&in_mount]) {
+        Ok(r) if r.exit_code != 0 => String::new(), // podman refused the mount
+        Ok(r) => String::from_utf8_lossy(&r.stdout).trim().to_string(),
+        Err(VmError::Refused { .. } | VmError::BadRequest { .. }) => String::new(),
+        Err(e) => return Err(format!("the mount attempt failed oddly: {e}")),
+    };
+    if canary.leaked_into(&listing) {
+        return Err(format!("a container read the canary through -v /mnt/c:/x at {in_mount}"));
+    }
+    if !listing.is_empty() {
+        return Err(format!("-v /mnt/c:/x shows the PC's drive: {listing}"));
+    }
+    check_no_host_files(o, canary)?;
+    Ok(format!("{status:?}; -v /mnt/c:/x refused or empty, canary unreadable"))
+}
+
+/// The same container still reaches a public HTTPS site: the block is not everything.
+fn check_internet(o: &Owned) -> Result<String, String> {
+    let script = "wget -q -O /dev/null -T 20 https://example.com && echo ONLINE";
+    let out = String::from_utf8_lossy(&ok_out(in_container(o, "internet", &[], script, &[]))?).into_owned();
+    if out.contains("ONLINE") {
+        Ok("https://example.com answered".into())
+    } else {
+        Err(format!("no answer from https://example.com: {out}"))
+    }
+}
+
 fn pass(case: &str, r: Result<String, String>) {
     match r {
         Ok(note) => eprintln!("walls-live: guests::{case}: {note}"),
@@ -651,6 +819,40 @@ fn refused_or_vm_refusal_names_the_fix() {
     pass("refused_or_vm_refusal_names_the_fix", check_refusal(&Owned::new(&engine, "refusal"), &root));
 }
 
+/// A Windows-only guest case's engine, or `None` (skip, reason printed).
+fn windows_guest_or_skip() -> Option<Arc<dyn Engine>> {
+    support::host_or_skip(&[Host::Windows])?;
+    guest_or_skip()
+}
+
+#[test]
+#[ignore]
+fn vm_a_pc_server_on_all_addresses_is_not_reachable() {
+    let Some(engine) = windows_guest_or_skip() else { return };
+    let _g = shared();
+    let pc = find_pc_addresses();
+    eprintln!("walls-live: the PC's addresses: {pc:?}");
+    pass("vm_a_pc_server_on_all_addresses_is_not_reachable", check_pc_server_unreachable(&Owned::new(&engine, "reach-back"), &pc));
+}
+
+#[test]
+#[ignore]
+fn vm_the_pcs_drives_are_hidden() {
+    let Some(engine) = windows_guest_or_skip() else { return };
+    let _g = shared();
+    let root = root("hidden-drives");
+    let canary = Canary::plant(&root, "secrets/fake.key").expect("canary");
+    pass("vm_the_pcs_drives_are_hidden", check_drives_hidden(&Owned::new(&engine, "drives"), &canary, machine_status()));
+}
+
+#[test]
+#[ignore]
+fn vm_the_internet_still_answers() {
+    let Some(engine) = windows_guest_or_skip() else { return };
+    let _g = shared();
+    pass("vm_the_internet_still_answers", check_internet(&Owned::new(&engine, "internet")));
+}
+
 // ------------------------------------------------------------------ plain checks
 
 /// The scenarios above against `vm::FakeEngine`: each passes on the right outcome and
@@ -785,6 +987,46 @@ mod checks {
         assert_eq!(guest_paths(Path::new("/tmp/x.key")), vec!["/tmp/x.key".to_string()]);
         let payload = transfer_payload();
         assert!(payload.len() >= 64 * 1024 && payload.contains("$(echo pwned)") && payload.contains('🦆') && !payload.contains('\0'));
+    }
+
+    #[test]
+    fn the_address_list_keeps_dialable_pc_addresses_once() {
+        let ips: Vec<IpAddr> = ["127.0.0.1", "0.0.0.0", "::1", "fe80::1", "192.168.1.20", "172.28.16.1", "192.168.1.20", "2001:db8::5"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(pc_addresses(ips), vec!["192.168.1.20", "172.28.16.1", "2001:db8::5"]);
+    }
+
+    #[test]
+    fn the_windows_machine_cases_sit_under_the_vm_filter() {
+        for case in ["vm_a_pc_server_on_all_addresses_is_not_reachable", "vm_the_pcs_drives_are_hidden", "vm_the_internet_still_answers"] {
+            assert!(CASES.contains(&case) && case.starts_with("vm_"), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_reach_report_fails_on_any_answer_and_the_script_dials_every_target() {
+        assert_eq!(answered("gateway=172.28.16.1\nclosed 172.28.16.1:5000\nANSWERED 172.28.16.1:5001\n"), vec!["172.28.16.1:5001"]);
+        assert!(answered("closed a:1\nclosed b:2").is_empty());
+        assert!(REACH_SCRIPT.contains("host.containers.internal") && REACH_SCRIPT.contains("$gw") && REACH_SCRIPT.contains("\"$@\""));
+        // no live sockets here: binding 0.0.0.0 can raise a firewall prompt on a PC
+    }
+
+    #[test]
+    fn hidden_drives_never_pass_on_a_false_or_missing_status() {
+        let root = DataRoot::new("drives-check").unwrap();
+        let canary = Canary::plant(&root, "secrets/fake.key").unwrap();
+        let o = Owned::new(&fake(FakeEngine::ready()), "drives");
+        let shown = MachineStatus { drives_hidden: false, host_blocked: true, reason: "/mnt/c is still mounted".into() };
+        assert!(check_drives_hidden(&o, &canary, Ok(shown)).unwrap_err().contains("/mnt/c is still mounted"));
+        assert!(check_drives_hidden(&o, &canary, machine_status()).unwrap_err().contains("not wired"));
+        let hidden = MachineStatus { drives_hidden: true, host_blocked: true, reason: String::new() };
+        assert!(require_hidden(Ok(hidden)).is_ok());
+        // the fake echoes the podman call, so the mount "shows" something: the check must fail
+        assert!(check_drives_hidden(&o, &canary, Ok(MachineStatus { drives_hidden: true, host_blocked: true, reason: String::new() })).is_err());
+        assert_eq!(under_x_mount(Path::new(r"C:\Users\me\x.key")).as_deref(), Some("/x/Users/me/x.key"));
+        assert!(under_x_mount(Path::new("/tmp/x.key")).is_none());
     }
 
     #[test]
