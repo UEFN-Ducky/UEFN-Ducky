@@ -236,6 +236,10 @@ pub const SERVED: &[&str] = &[
     "sandbox_network_join",
     "sandbox_network_leave",
     "sandbox_processes",
+    "sandbox_jobs",
+    "sandbox_job",
+    "sandbox_job_cancel",
+    "sandbox_timeline",
     "sandbox_clear",
     "sandbox_volumes",
     "sandbox_volume_remove",
@@ -268,7 +272,6 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_settings_set", "no whole-settings save with a generation check (sandbox/settings.rs)"),
     ("sandbox_vm_remove", "no panel adapter over the VM removal (sandbox/vm/uninstall.rs)"),
     ("sandbox_checks", "no list of past checks: check.rs has only sandbox_check and sandbox_check_result (sandbox/check.rs)"),
-    ("sandbox_timeline", "no job timeline reader by job id (sandbox/events.rs)"),
     ("sandbox_diagnostic_preview", "no diagnostic bundle preview function (sandbox/capture.rs)"),
     ("sandbox_terminals", "no per-row terminal list in terminals::manager (terminals/manager.rs)"),
     ("sandbox_stop_container", "no panel adapter over containers::stop with the chat (sandbox/containers.rs)"),
@@ -279,9 +282,6 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_restore", "no in-place restore in backup.rs (sandbox/backup.rs)"),
     ("sandbox_restore_copy", "no panel adapter over backup::restore_copy as a job (sandbox/backup.rs)"),
     ("sandbox_volume_cutover", "backup::cut_over has no panel adapter (sandbox/backup.rs)"),
-    ("sandbox_jobs", "no panel reader over the operations journal (sandbox/operations.rs)"),
-    ("sandbox_job", "no panel reader over the operations journal (sandbox/operations.rs)"),
-    ("sandbox_job_cancel", "no panel adapter over job cancel (sandbox/operations.rs)"),
     ("sandbox_revisions", "no panel reader over saved revisions (sandbox/services.rs)"),
     ("sandbox_recovery", "no panel reader over the VM's recovery state (sandbox/vm.rs)"),
     ("sandbox_recover", "no panel adapter over the VM's recover (sandbox/vm.rs)"),
@@ -414,6 +414,24 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                     .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
             "sandbox_compose_services" => services_answer(inventory::services(), &asking_chat(&args)),
+            "sandbox_jobs" | "sandbox_job" | "sandbox_job_cancel" | "sandbox_timeline" => {
+                let inv = inventory::shared();
+                tokio::task::spawn_blocking(move || {
+                    use crate::sandbox::project_services;
+                    let rows: Vec<Row> = inv.as_deref().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+                    // The one journal: the same `Operations` the agent tools read and cancel through.
+                    let ops = project_services::operations();
+                    let list = |chat: &str| ops.list(chat);
+                    match name {
+                        "sandbox_jobs" => jobs_answer(&args, &rows, &list),
+                        "sandbox_job" => job_answer(&args, &rows, &list),
+                        "sandbox_job_cancel" => cancel_job(&args, &rows, &list, |id, owner| ops.cancel(id, owner)),
+                        _ => timeline_answer(&args, &rows, &list, &stored_events),
+                    }
+                })
+                .await
+                .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+            }
             "sandbox_network_join" | "sandbox_network_leave" => {
                 let inv = inventory::shared();
                 tokio::task::spawn_blocking(move || network_live(name == "sandbox_network_join", &args, inv.as_deref()))
@@ -1117,6 +1135,148 @@ fn services_answer(list: Vec<crate::sandbox::resource_control::Service>, chat: &
         })
         .collect();
     json!({"ok": true, "services": services})
+}
+
+// ── the Activity page: jobs, one job, cancel, timeline ─────────────────────────────
+
+use crate::sandbox::operations::{Job, JobState, OpError};
+
+type JobList<'a> = &'a dyn Fn(&str) -> Vec<Job>;
+
+/// The chats whose jobs the tab may show: the asking chat, else every chat with a row.
+fn job_chats(args: &Fields, rows: &[Row]) -> Vec<String> {
+    let asking = asking_chat(args);
+    if !asking.is_empty() {
+        return vec![asking];
+    }
+    let mut chats: Vec<String> = rows.iter().map(|r| r.owner_chat.clone()).filter(|c| !c.is_empty()).collect();
+    chats.sort();
+    chats.dedup();
+    chats
+}
+
+/// One job as `SandboxJob` (panel.ts). `started` is 0: the journal keeps no times.
+fn page_job(job: &Job, rows: &[Row]) -> Value {
+    let (state, error) = match &job.state {
+        JobState::Queued => ("queued", None),
+        JobState::Running => ("running", None),
+        JobState::Succeeded => ("done", None),
+        JobState::Failed(why) | JobState::Uncertain(why) => ("failed", Some(why.clone())),
+        JobState::Cancelled => ("cancelled", None),
+        JobState::Interrupted => ("failed", Some("Ducky stopped before the engine finished it; run it again.".to_string())),
+    };
+    // The operation key starts with the verb word (`up/<request>/<sandbox>/<service>@<gen>`).
+    let action = job.key.0.split('/').next().unwrap_or_default();
+    let service_of = |r: &Row| serde_json::from_str::<Value>(&r.detail).ok().and_then(|d| d["service"].as_str().map(String::from));
+    let row_id = rows.iter().find(|r| r.owner_chat == job.owner.chat && (r.name == job.resource || service_of(r).as_deref() == Some(job.resource.as_str()))).map(|r| r.id.clone());
+    json!({
+        "id": job.id.to_string(),
+        "job_id": job.id,
+        "row_id": row_id,
+        "action": action,
+        "kind": format!("service {action}"),
+        "resource": job.resource,
+        "state": state,
+        "started": 0,
+        "ended": null,
+        "error": error,
+        "lines": job.progress,
+    })
+}
+
+/// The job `job_id` names among the chats the caller may see.
+fn find_job(args: &Fields, rows: &[Row], list: JobList) -> Option<Job> {
+    let id = pick(args, "job_id").trim().parse::<u64>().ok().or_else(|| args.get("job_id").and_then(Value::as_u64))?;
+    job_chats(args, rows).iter().flat_map(|chat| list(chat)).find(|job| job.id == id)
+}
+
+fn no_job(args: &Fields) -> Value {
+    refusal("not_found", format!("No job '{}' in the Sandbox tab.", pick(args, "job_id")), None)
+}
+
+/// `sandbox_jobs(cursor, limit)`: `SandboxPage<SandboxJob>`, newest first.
+fn jobs_answer(args: &Fields, rows: &[Row], list: JobList) -> Value {
+    let mut all: Vec<Job> = job_chats(args, rows).iter().flat_map(|chat| list(chat)).collect();
+    all.sort_by(|a, b| b.id.cmp(&a.id));
+    let from = pick(args, "cursor").parse::<usize>().unwrap_or(0).min(all.len());
+    let limit = args.get("limit").and_then(Value::as_u64).map_or(100, |l| l.clamp(1, 500) as usize);
+    let to = (from + limit).min(all.len());
+    let items: Vec<Value> = all[from..to].iter().map(|job| page_job(job, rows)).collect();
+    json!({"ok": true, "items": items, "next_cursor": (to < all.len()).then(|| to.to_string())})
+}
+
+/// `sandbox_job(job_id)`: `{job}` (VolumesPage's `VolumeJob` reads the same fields).
+fn job_answer(args: &Fields, rows: &[Row], list: JobList) -> Value {
+    match find_job(args, rows, list) {
+        Some(job) => json!({"ok": true, "job": page_job(&job, rows)}),
+        None => no_job(args),
+    }
+}
+
+/// `sandbox_job_cancel(job_id)`: the owner comes from the journal, never the arguments.
+fn cancel_job(args: &Fields, rows: &[Row], list: JobList, cancel: impl FnOnce(u64, &OwnerKey) -> Result<Job, OpError>) -> Value {
+    let Some(job) = find_job(args, rows, list) else { return no_job(args) };
+    match cancel(job.id, &job.owner) {
+        Ok(job) => json!({"ok": true, "job": page_job(&job, rows), "cancel_requested": true}),
+        Err(OpError::NotFound | OpError::NotOwner) => no_job(args),
+        Err(error) => refusal("conflict", error.to_string(), None),
+    }
+}
+
+/// `events::Event.at` (`%Y-%m-%dT%H:%M:%SZ`) in ms since 1970.
+fn utc_ms(at: &str) -> u64 {
+    let n = |r: std::ops::Range<usize>| at.get(r).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let (y, m, d) = (n(0..4), n(5..7), n(8..10));
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * m + 2) / 5 + d - 1;
+    let days = era * 146_097 + doe - 719_468;
+    ((days * 86_400 + n(11..13) * 3600 + n(14..16) * 60 + n(17..19)) * 1000).max(0) as u64
+}
+
+/// Every event the store keeps for (chat, project), oldest first. The tab reads every owner.
+fn stored_events(chat: &str, project: &str) -> Vec<crate::sandbox::events::Event> {
+    let store = crate::sandbox::events::store();
+    let (mut out, mut after) = (Vec::new(), 0);
+    while let Ok(page) = store.page(Reader::Ui, chat, project, after, 1000) {
+        out.extend(page.events);
+        match page.next {
+            Some(next) if next > after => after = next,
+            _ => break,
+        }
+    }
+    out
+}
+
+/// `sandbox_timeline(job_id, filter)`: `TimelineReply`, the job's service's events oldest first.
+// ponytail: events carry no job id in production (`op_id` is unset), so the job's service stands in for it.
+fn timeline_answer(args: &Fields, rows: &[Row], list: JobList, events: &dyn Fn(&str, &str) -> Vec<crate::sandbox::events::Event>) -> Value {
+    use crate::sandbox::events::Kind;
+    let Some(job) = find_job(args, rows, list) else { return no_job(args) };
+    let filter = args.get("filter").cloned().unwrap_or(Value::Null);
+    let service = filter["service"].as_str().filter(|s| !s.is_empty()).unwrap_or(&job.resource).to_string();
+    let since = filter["since"].as_u64().unwrap_or(0);
+    let mut list: Vec<(u64, u64, Value)> = events(&job.owner.chat, &job.owner.sandbox)
+        .into_iter()
+        .filter(|e| e.draft.service == service)
+        .map(|e| {
+            let d = &e.draft;
+            let (kind, text) = match d.kind {
+                Kind::Lifecycle => ("state", d.action.clone()),
+                Kind::Health => ("state", if d.ok == Some(true) { "healthy" } else { "unhealthy" }.to_string()),
+                Kind::Exit => ("state", format!("exited with code {}{}", d.exit_code.unwrap_or(-1), if d.oom_confirmed { " (out of memory)" } else { "" })),
+                Kind::Limit => ("stats", format!("memory cap {} MB", d.mb.unwrap_or(0))),
+                Kind::Stats => ("stats", format!("peak {} MB", d.mb.unwrap_or(0))),
+                Kind::Build => ("stage", format!("runs build {}", d.build.clone().unwrap_or_default())),
+                Kind::Operation => ("stage", d.detail.as_str().map(String::from).unwrap_or_else(|| d.action.clone())),
+            };
+            (utc_ms(&e.at), e.seq, json!({"at": utc_ms(&e.at), "kind": kind, "text": text, "service": d.service}))
+        })
+        .filter(|(at, _, _)| *at >= since)
+        .collect();
+    list.sort_by_key(|(at, seq, _)| (*at, *seq));
+    json!({"ok": true, "jobId": job.id.to_string(), "events": list.into_iter().map(|(_, _, e)| e).collect::<Vec<_>>(), "gaps": []})
 }
 
 // ── row commands: shared networks, processes, project clear ───────────────────────
@@ -2136,6 +2296,93 @@ mod tests {
         fn compose(&self, _: &[String], _: Option<&[u8]>, _: u64) -> Result<String, String> {
             Ok(String::new())
         }
+    }
+
+    fn job(id: u64, chat: &str, resource: &str, state: JobState) -> Job {
+        Job {
+            id,
+            key: crate::sandbox::vm::OperationKey(format!("up/r{id}/shop/{resource}@0")),
+            owner: OwnerKey::new(chat, "shop"),
+            resource: resource.into(),
+            generation: Generation(0),
+            kind: crate::sandbox::operations::Kind::Run,
+            state,
+            outcome: None,
+            progress: vec![],
+            journal_error: None,
+        }
+    }
+
+    /// chat-a has jobs 1, 2, 3; chat-b has job 9.
+    fn journal(chat: &str) -> Vec<Job> {
+        match chat {
+            "chat-a" => vec![job(1, "chat-a", "web", JobState::Succeeded), job(2, "chat-a", "db", JobState::Failed("boom".into())), job(3, "chat-a", "web", JobState::Running)],
+            "chat-b" => vec![job(9, "chat-b", "api", JobState::Queued)],
+            _ => vec![],
+        }
+    }
+
+    #[test]
+    fn the_job_list_is_newest_first_and_paged() {
+        let rows = [container("web", "chat-a", "running"), container("api", "chat-b", "running")];
+        let first = jobs_answer(&fields(&[("chat_id", json!("chat-a")), ("limit", json!(2))]), &rows, &journal);
+        let ids: Vec<&str> = first["items"].as_array().unwrap().iter().filter_map(|j| j["id"].as_str()).collect();
+        assert_eq!(ids, ["3", "2"], "{first}");
+        assert_eq!(first["next_cursor"], "2");
+        assert_eq!(first["items"][1]["state"], "failed");
+        assert_eq!(first["items"][1]["error"], "boom");
+        let second = jobs_answer(&fields(&[("chat_id", json!("chat-a")), ("limit", json!(2)), ("cursor", json!("2"))]), &rows, &journal);
+        assert_eq!(second["items"][0]["id"], "1");
+        assert_eq!(second["items"][0]["state"], "done");
+        assert_eq!(second["next_cursor"], Value::Null);
+        // No chat named: every chat with a row, still newest first.
+        let all = jobs_answer(&Fields::new(), &rows, &journal);
+        assert_eq!(all["items"][0]["id"], "9", "{all}");
+        assert_eq!(all["items"].as_array().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_cannot_cancel_a_job() {
+        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn spy(_: Arc<Api>, _: &'static str, _: Fields) -> Reply {
+            RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { json!({"ok": true}) })
+        }
+        let mut services = Services::empty();
+        services.set(Service::Jobs, spy);
+        services.set(Service::Logs, spy);
+        for name in ["sandbox_job_cancel", "sandbox_jobs", "sandbox_job", "sandbox_timeline"] {
+            let out = call_in(&services, api(), name, fields(&[("job_id", json!("1"))]), Caller::Remote).await;
+            assert_eq!(out["code"], "forbidden", "{name}: {out}");
+        }
+        assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_job_of_another_chat_is_not_shown_to_a_chat_caller() {
+        let rows = [container("web", "chat-a", "running"), container("api", "chat-b", "running")];
+        let as_b = |extra: (&str, Value)| fields(&[("chat_id", json!("chat-b")), extra]);
+        assert_eq!(job_answer(&as_b(("job_id", json!("1"))), &rows, &journal)["code"], "not_found");
+        let listed = jobs_answer(&as_b(("limit", json!(100))), &rows, &journal);
+        assert!(listed["items"].as_array().unwrap().iter().all(|j| j["id"] == "9"), "{listed}");
+        let refused = cancel_job(&as_b(("job_id", json!("1"))), &rows, &journal, |_, _| panic!("another chat's job is never cancelled"));
+        assert_eq!(refused["code"], "not_found", "{refused}");
+        // The owner comes from the journal, whatever the arguments say.
+        let mine = cancel_job(&fields(&[("job_id", json!("3"))]), &rows, &journal, |id, owner| {
+            assert_eq!((id, owner.chat.as_str()), (3, "chat-a"));
+            Ok(job(3, "chat-a", "web", JobState::Cancelled))
+        });
+        assert_eq!(mine["job"]["state"], "cancelled", "{mine}");
+    }
+
+    #[test]
+    fn an_unknown_job_is_not_found() {
+        let rows = [container("web", "chat-a", "running")];
+        let unknown = fields(&[("job_id", json!("99"))]);
+        assert_eq!(job_answer(&unknown, &rows, &journal)["code"], "not_found");
+        assert_eq!(timeline_answer(&unknown, &rows, &journal, &|_, _| panic!("no events read for an unknown job"))["code"], "not_found");
+        assert_eq!(cancel_job(&unknown, &rows, &journal, |_, _| panic!("nothing cancelled"))["code"], "not_found");
+        assert_eq!(utc_ms("1970-01-02T00:00:01Z"), 86_401_000);
     }
 
     #[test]
