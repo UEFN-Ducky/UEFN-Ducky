@@ -236,6 +236,9 @@ pub const SERVED: &[&str] = &[
     "sandbox_network_join",
     "sandbox_network_leave",
     "sandbox_processes",
+    "sandbox_build_history",
+    "sandbox_build_watch",
+    "sandbox_build_cancel",
     "sandbox_jobs",
     "sandbox_job",
     "sandbox_job_cancel",
@@ -285,9 +288,6 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_revisions", "no panel reader over saved revisions (sandbox/services.rs)"),
     ("sandbox_recovery", "no panel reader over the VM's recovery state (sandbox/vm.rs)"),
     ("sandbox_recover", "no panel adapter over the VM's recover (sandbox/vm.rs)"),
-    ("sandbox_build_history", "no panel reader over builds::history_path (sandbox/builds.rs)"),
-    ("sandbox_build_cancel", "no build cancel function (sandbox/builds.rs)"),
-    ("sandbox_build_watch", "no build progress reader (sandbox/builds.rs)"),
     ("sandbox_kube_overview", "no cluster overview function (sandbox/vm/cluster.rs)"),
     ("sandbox_service_publish", "no loopback publish for a running service's port (sandbox/local_servers.rs or sandbox/vm/networks.rs)"),
     ("sandbox_storage_usage", "no panel adapter over storage::inventory (sandbox/storage.rs)"),
@@ -414,6 +414,22 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                     .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
             "sandbox_compose_services" => services_answer(inventory::services(), &asking_chat(&args)),
+            "sandbox_build_history" | "sandbox_build_watch" | "sandbox_build_cancel" => {
+                let inv = inventory::shared();
+                tokio::task::spawn_blocking(move || {
+                    use crate::sandbox::{builds, vm};
+                    let rows: Vec<Row> = inv.as_deref().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+                    let history = |chat: &str| builds::history(chat);
+                    match name {
+                        "sandbox_build_history" => build_history_answer(&args, &rows, &history),
+                        "sandbox_build_watch" => build_watch_answer(&args, &rows, &history),
+                        // Reads the engine's state only: no VM answers `disconnected`.
+                        _ => cancel_build(&args, &rows, &history, vm::production().map(|engine| move |chat: &str, id: u64| builds::cancel(engine.as_ref(), chat, id))),
+                    }
+                })
+                .await
+                .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+            }
             "sandbox_jobs" | "sandbox_job" | "sandbox_job_cancel" | "sandbox_timeline" => {
                 let inv = inventory::shared();
                 tokio::task::spawn_blocking(move || {
@@ -1277,6 +1293,105 @@ fn timeline_answer(args: &Fields, rows: &[Row], list: JobList, events: &dyn Fn(&
         .collect();
     list.sort_by_key(|(at, seq, _)| (*at, *seq));
     json!({"ok": true, "jobId": job.id.to_string(), "events": list.into_iter().map(|(_, _, e)| e).collect::<Vec<_>>(), "gaps": []})
+}
+
+// ── the Builds page: history, watch, cancel ─────────────────────────────────────
+
+use crate::sandbox::builds::{History, Record};
+
+type BuildHistory<'a> = &'a dyn Fn(&str) -> History;
+
+/// One build as `BuildsPage.tsx`'s `BuildRecord`. `id` is the build's job id (unique, names its chat).
+fn page_build(r: &Record) -> Value {
+    let running = r.result == "running";
+    let stages: Vec<Value> = r
+        .stages
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let status = match r.result.as_str() {
+                "running" => "running",
+                "failed" if r.failed_stage.as_deref() == Some(s.name.as_str()) => "failed",
+                "cancelled" => "cancelled",
+                _ => "done",
+            };
+            json!({"id": i.to_string(), "name": s.name, "status": status, "cached": (s.steps > 0 && s.unknown == 0).then_some(s.cached == s.steps), "elapsed_s": null})
+        })
+        .collect();
+    // ponytail: a stage's log is one text; lines are split here and stamped with the build's start.
+    let log: Vec<Value> = r
+        .stages
+        .iter()
+        .enumerate()
+        .flat_map(|(i, s)| s.log.lines().map(move |text| json!({"at": r.started, "stream": "stdout", "text": text, "stage": i.to_string()})))
+        .collect();
+    json!({
+        "id": r.job,
+        "build": r.id,
+        "source": "chat",
+        "status": r.result,
+        "request": {"context": r.context, "dockerfile": "", "target": null, "platform": r.platform, "tag": r.target, "cache": if r.no_cache { "no_cache" } else { "normal" }},
+        "revision": r.revision,
+        "started": r.started,
+        "finished": (!running).then_some(r.started + r.seconds),
+        "stages": stages,
+        "cache": r.stages_known.then(|| json!({"hits": r.stages.iter().map(|s| s.cached).sum::<usize>(), "misses": r.stages.iter().map(|s| s.built).sum::<usize>()})),
+        "image": r.image_id,
+        "log": log,
+        "log_truncated": false,
+        "changed_inputs": r.changes,
+        "error": r.error,
+    })
+}
+
+/// The chats' records: the asking chat's, else every chat with a row. Each record stays
+/// with the chat whose history holds it.
+fn chat_builds(args: &Fields, rows: &[Row], history: BuildHistory) -> Vec<Record> {
+    job_chats(args, rows).iter().flat_map(|chat| history(chat).records.into_iter().map(move |mut r| {
+        r.chat = chat.clone();
+        r
+    })).collect()
+}
+
+fn find_build(args: &Fields, rows: &[Row], history: BuildHistory) -> Result<Record, Value> {
+    let id = pick(args, "job_id");
+    chat_builds(args, rows, history).into_iter().find(|r| r.job == id).ok_or_else(|| refusal("not_found", format!("No build '{id}' in the Sandbox tab."), None))
+}
+
+/// `sandbox_build_history(cursor, limit)`: `SandboxPage<BuildRecord>`, newest first.
+fn build_history_answer(args: &Fields, rows: &[Row], history: BuildHistory) -> Value {
+    let mut all = chat_builds(args, rows, history);
+    all.sort_by(|a, b| b.started.total_cmp(&a.started).then(b.id.cmp(&a.id)));
+    let from = pick(args, "cursor").parse::<usize>().unwrap_or(0).min(all.len());
+    let limit = args.get("limit").and_then(Value::as_u64).map_or(100, |l| l.clamp(1, 500) as usize);
+    let to = (from + limit).min(all.len());
+    let items: Vec<Value> = all[from..to].iter().map(page_build).collect();
+    json!({"ok": true, "items": items, "builds": items, "next_cursor": (to < all.len()).then(|| to.to_string())})
+}
+
+/// `sandbox_build_watch(job_id)`: `{build}` as builds.rs last recorded it.
+// ponytail: builds.rs records a build at its start and end only, so a running build shows no new lines until it ends.
+fn build_watch_answer(args: &Fields, rows: &[Row], history: BuildHistory) -> Value {
+    match find_build(args, rows, history) {
+        Ok(record) => json!({"ok": true, "build": page_build(&record)}),
+        Err(refused) => refused,
+    }
+}
+
+/// `sandbox_build_cancel(job_id)`: `builds::cancel` for the chat whose history holds the build.
+fn cancel_build(args: &Fields, rows: &[Row], history: BuildHistory, cancel: Option<impl FnOnce(&str, u64) -> Result<(), String>>) -> Value {
+    let record = match find_build(args, rows, history) {
+        Ok(record) => record,
+        Err(refused) => return refused,
+    };
+    let Some(cancel) = cancel else { return no_engine() };
+    match cancel(&record.chat, record.id) {
+        Ok(()) => {
+            let now = history(&record.chat).records.into_iter().find(|r| r.id == record.id).unwrap_or(record);
+            json!({"ok": true, "build": page_build(&now), "cancel_requested": true})
+        }
+        Err(error) => refusal("conflict", error, None),
+    }
 }
 
 // ── row commands: shared networks, processes, project clear ───────────────────────
@@ -2383,6 +2498,61 @@ mod tests {
         assert_eq!(timeline_answer(&unknown, &rows, &journal, &|_, _| panic!("no events read for an unknown job"))["code"], "not_found");
         assert_eq!(cancel_job(&unknown, &rows, &journal, |_, _| panic!("nothing cancelled"))["code"], "not_found");
         assert_eq!(utc_ms("1970-01-02T00:00:01Z"), 86_401_000);
+    }
+
+    /// chat-a: builds 1 (failed) and 2 (running); chat-b: build 1.
+    fn build_book(chat: &str) -> History {
+        let record = |id: u64, result: &str, started: f64| Record { id, chat: chat.into(), job: format!("image-build-{chat}-{id}"), target: format!("ducky-x/api:{id}"), result: result.into(), started, changes: vec!["Dockerfile".into()], ..Default::default() };
+        match chat {
+            "chat-a" => History { last_id: 2, records: vec![record(1, "failed", 10.0), record(2, "running", 20.0)] },
+            "chat-b" => History { last_id: 1, records: vec![record(1, "succeeded", 30.0)] },
+            _ => History::default(),
+        }
+    }
+
+    #[test]
+    fn the_build_history_is_the_chats_own() {
+        let rows = [container("web", "chat-a", "running"), container("api", "chat-b", "running")];
+        let out = build_history_answer(&fields(&[("chat_id", json!("chat-a"))]), &rows, &build_book);
+        let ids: Vec<&str> = out["items"].as_array().unwrap().iter().filter_map(|b| b["id"].as_str()).collect();
+        assert_eq!(ids, ["image-build-chat-a-2", "image-build-chat-a-1"], "only chat-a's, newest first: {out}");
+        assert_eq!(out["items"][1]["status"], "failed");
+        assert_eq!(out["items"][1]["changed_inputs"], json!(["Dockerfile"]));
+        assert_eq!(out["items"][0]["finished"], Value::Null, "a running build has no end");
+        // chat-b can't watch chat-a's build.
+        let foreign = build_watch_answer(&fields(&[("chat_id", json!("chat-b")), ("job_id", json!("image-build-chat-a-2"))]), &rows, &build_book);
+        assert_eq!(foreign["code"], "not_found", "{foreign}");
+        assert!(body_of("builtin").contains("builds::history(chat)"), "the panel reads builds.rs's history");
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_cannot_cancel_a_build() {
+        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn spy(_: Arc<Api>, _: &'static str, _: Fields) -> Reply {
+            RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { json!({"ok": true}) })
+        }
+        let mut services = Services::empty();
+        services.set(Service::Builds, spy);
+        for name in ["sandbox_build_cancel", "sandbox_build_history", "sandbox_build_watch"] {
+            let out = call_in(&services, api(), name, fields(&[("job_id", json!("image-build-chat-a-2"))]), Caller::Remote).await;
+            assert_eq!(out["code"], "forbidden", "{name}: {out}");
+        }
+        assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_build_cancel_without_a_vm_is_disconnected() {
+        let rows = [container("web", "chat-a", "running")];
+        let args = fields(&[("job_id", json!("image-build-chat-a-2"))]);
+        let out = cancel_build(&args, &rows, &build_book, None::<fn(&str, u64) -> Result<(), String>>);
+        assert_eq!(out["code"], no_engine()["code"], "{out}");
+        // With a VM: the build's own chat and number, from the history.
+        let ok = cancel_build(&args, &rows, &build_book, Some(|chat: &str, id: u64| {
+            assert_eq!((chat, id), ("chat-a", 2));
+            Ok(())
+        }));
+        assert_eq!(ok["cancel_requested"], true, "{ok}");
     }
 
     #[test]
