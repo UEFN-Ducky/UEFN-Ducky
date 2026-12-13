@@ -14,6 +14,7 @@ pub mod apparmor;
 pub mod builds;
 pub mod capture;
 pub mod changes;
+pub mod check;
 pub mod compose_preview;
 pub mod containers;
 pub mod dispatch;
@@ -34,6 +35,7 @@ pub mod paths;
 pub mod policy;
 pub mod programs;
 pub mod relay;
+pub mod resource_control;
 pub mod resources;
 pub mod rows;
 pub mod rules;
@@ -45,6 +47,7 @@ pub mod teardown;
 pub mod tools;
 pub mod vm;
 pub mod walls;
+pub mod watchdog;
 pub mod wsl;
 
 use std::collections::{BTreeMap, HashMap};
@@ -1036,6 +1039,30 @@ pub fn methods() -> HashMap<&'static str, Method> {
     }
 }
 
+static START_UP: std::sync::Once = std::sync::Once::new();
+
+/// Once when the backend starts, before any sandbox call: connects the sandbox's hooks. It only
+/// registers: no engine, VM, download or level measuring here (`level::level()` can take 10 s).
+/// A second call changes nothing.
+pub fn start_up(api: &Arc<Api>) {
+    start_up_with(&START_UP, api, connect_hooks);
+}
+
+fn start_up_with(once: &std::sync::Once, api: &Arc<Api>, hooks: fn(&Arc<Api>)) {
+    once.call_once(|| hooks(api));
+}
+
+fn connect_hooks(api: &Arc<Api>) {
+    // Programs, MCP servers, terminals, the relay and git get the walls (else `NO_RULES`).
+    walls::connect();
+    // The watchdog gets its host and programs wake it (S8.31); reads the saved budgets.
+    resource_control::connect_monitor(Arc::clone(api));
+    // The PC check's real steps.
+    check::connect_production();
+    // ponytail: `walls::level::connect_vm` waits for a production `fn() -> VmReq` (none on
+    // main yet); until then the VM level never counts as ready, which refuses with the fix.
+}
+
 /// Every sandbox program and forward ends with the backend (`teardown::shutdown`).
 pub async fn shutdown() -> usize {
     teardown::shutdown().await
@@ -1195,6 +1222,32 @@ mod tests {
         let source = include_str!("mod.rs");
         let start = source.find(head).unwrap_or_else(|| panic!("{head} not found"));
         &source[start..start + source[start..].find("\n}\n").expect("end of the fn")]
+    }
+
+    #[test]
+    fn start_up_runs_each_hook_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        fn hooks(_: &Arc<Api>) {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+        }
+        let base = std::env::temp_dir().join(format!("ducky-box-startup-{}", crate::api::uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(base)), HashMap::new());
+        start_up_with(&ONCE, &api, hooks);
+        start_up_with(&ONCE, &api, hooks);
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1, "two start-ups connect the hooks once");
+        assert!(body_of("pub fn start_up(api: &Arc<Api>) {").contains("start_up_with(&START_UP, api, connect_hooks)"));
+    }
+
+    #[test]
+    fn start_up_names_the_walls_and_the_monitor() {
+        let body = body_of("fn connect_hooks(api: &Arc<Api>) {");
+        for hook in ["walls::connect();", "resource_control::connect_monitor(Arc::clone(api));", "check::connect_production();"] {
+            assert!(body.contains(hook), "start_up must call {hook}");
+        }
+        // Starts nothing that measures or blocks.
+        assert!(!body.contains("level::level()") && !body.contains("level_async"), "{body}");
     }
 
     #[test]
