@@ -388,6 +388,30 @@ describe("SwarmCard from a plan", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it("shows the plan's schedule review, and its problems block Build", () => {
+    // Dec 13 2026: who starts at once, the longest chain and tests that start early were
+    // worked out by hand before a big plan was seated; the preview says them now.
+    const reviewed = (problems: string[]) => {
+      const card = JSON.parse(fromPlan([]));
+      card.preview.schedule = {
+        seats: 2, starts: 1, longest_chain: { steps: 3, path: [] }, problems,
+        warnings: ["Tests can start before the build is in (Tester before U2 Tree)"],
+        summary: "1 of 2 seats start at once · longest chain 3 steps",
+      };
+      return JSON.stringify(card);
+    };
+    const onSend = vi.fn();
+    const view = render(<SwarmCard resultText={reviewed([])} onSend={onSend} />);
+    expect(screen.getByText(/1 of 2 seats start at once · longest chain 3 steps$/)).toBeTruthy();
+    expect(screen.getByLabelText("Schedule warnings").textContent).toContain("Tests can start before the build is in");
+    expect(screen.queryByLabelText("Schedule problems")).toBeNull();
+    expect((screen.getByRole("button", { name: "Build" }) as HTMLButtonElement).disabled).toBe(false);
+    view.unmount();
+    render(<SwarmCard resultText={reviewed(["Steps wait for each other (A → B → A): take one of them out of an `after`."])} onSend={onSend} />);
+    expect(screen.getByLabelText("Schedule problems").textContent).toContain("Steps wait for each other");
+    expect((screen.getByRole("button", { name: "Build" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("a jobs swarm (no plan_id) renders as before", () => {
     const data = parseSwarmResult(preview);
     expect(data?.planId).toBeUndefined();

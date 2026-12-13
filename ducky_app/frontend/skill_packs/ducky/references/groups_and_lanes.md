@@ -68,6 +68,35 @@ A new plan with 3+ sections or 10+ steps whose Files don't overlap comes back wi
 `swarm_suggestion`: offer it with one `ducky_ask_user` ("Run this as a swarm of N?") instead
 of working alone.
 
+## Swarm a plan: the schedule review
+
+`/swarm` and `ducky_swarm_create(from_plan=true)` seat the plan you already have: one seat per
+section of steps, one group per section of sections. Its preview carries `schedule`, the review
+a lead would otherwise do by hand before seating a big plan:
+
+- `starts` of `seats`: how many seats begin at once. The rest wait for someone.
+- `longest_chain`: the longest run of steps that must happen one after another (`steps`, and
+  their titles in `path`). The team can't finish faster than this.
+- `problems`: ids used twice, an `after` that names nothing, steps that wait for each other.
+  `confirm` refuses them, as it refuses Files `overlaps`.
+- `warnings`: a test seat that can start before a build section is done, steps with no
+  Done when (cut or thin instructions).
+
+Cut the waiting before you build. Change the plan, preview again, and tell the person the two
+numbers:
+
+1. Keep every task: reorganize, never drop.
+2. One owner per file. Split sections by file ownership and interface: a first "Split:" step
+   publishes what the others build against (they use fixtures until it is connected), and a
+   "Hand-off:" step in the owner's section connects it, with `after` on the other owners.
+3. More starts, a shorter chain: independent work gets a path to start together. A section
+   id in `after` stands for all its steps; `after` holds at most 200 ids.
+4. Every test run in one last phase whose `after` names every build section: it runs once,
+   on one integrated revision. Shipping stays with the person.
+
+Dec 13 2026, a 227-step plan reviewed this way: 8 → 19 seats starting at once, the longest
+chain before tests 24 → 8 steps.
+
 ## Delegate: reuse first, add second, recycle when bloated
 
 1. `ducky_list_duckies`: pick the specialist by `when_to_use`.

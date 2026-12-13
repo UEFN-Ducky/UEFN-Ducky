@@ -52,4 +52,14 @@ describe("/swarm", () => {
     expect(r.sent[0]).toContain("from_plan=true");
     expect(r.sent[0]).toContain("Goal: ship the shop");
   });
+
+  it("with a goal asks for the schedule review before the build", async () => {
+    // Dec 13 2026: a lead's hand-made review (file owners, interfaces first, tests last, the
+    // longest chain cut) is what every /swarm does now.
+    const r = run("/swarm ship the shop");
+    await r.done;
+    for (const part of ["one owner per file", '"Split:"', '"Hand-off:"', "longest chain", "one last phase", "`schedule`", "only then confirm"]) {
+      expect(r.sent[0]).toContain(part);
+    }
+  });
 });

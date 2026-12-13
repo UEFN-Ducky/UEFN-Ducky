@@ -285,6 +285,11 @@ export function SwarmBuilderCard({ payload, jobs, seatChats, onBuild }: SwarmBui
   const overlaps = useMemo(() => laneOverlaps(draft.seats), [draft]);
   const overlapSeats = useMemo(() => [...new Set(overlaps.flatMap((o) => [o.seat, o.other]))], [overlaps]);
   const treeData = useMemo(() => parseSwarmResult(JSON.stringify({ ...card, status: "needs_confirm" })), [card]);
+  // A plan's swarm: the backend's schedule review (who starts at once, the longest chain,
+  // what blocks a build, where tests would start early).
+  const schedule = obj(preview.schedule);
+  const scheduleProblems = arr(schedule?.problems).map(String);
+  const scheduleWarnings = arr(schedule?.warnings).map(String);
 
   // After Build: one state per seat from its chat's events; done and counts from plan_progress.
   const [chats, setChats] = useState<Record<string, string>>(() => ({ ...seatChats }));
@@ -346,7 +351,7 @@ export function SwarmBuilderCard({ payload, jobs, seatChats, onBuild }: SwarmBui
   if (!card) return null;
 
   const build = () => {
-    if (overlaps.length) return;
+    if (overlaps.length || scheduleProblems.length) return;
     const confirm: SwarmConfirm = { goal, jobs: jobList, ...answers, agents: "auto", edits, confirm: true };
     setBuilt(true);
     if (onBuild) onBuild(confirm);
@@ -369,7 +374,12 @@ export function SwarmBuilderCard({ payload, jobs, seatChats, onBuild }: SwarmBui
           <Slider label="Per group" value={answers.per_group} lim={LIMITS.per_group} text={String(answers.per_group)} onChange={(n) => move({ per_group: n })} />
         </div>
       )}
-      {built ? null : <div className="swarm-card-summary" aria-live="polite">{countsLine(preview, answers.detail)}</div>}
+      {built ? null : (
+        <div className="swarm-card-summary" aria-live="polite">
+          {countsLine(preview, answers.detail)}
+          {str(schedule?.summary) ? ` · ${str(schedule?.summary)}` : ""}
+        </div>
+      )}
       {error ? <div className="swarm-builder-error" role="alert" style={{ color: "var(--red)" }}>{error}</div> : null}
       {built ? (
         <div className="swarm-card-tree" role="tree" aria-label="Team">
@@ -393,8 +403,22 @@ export function SwarmBuilderCard({ payload, jobs, seatChats, onBuild }: SwarmBui
               ))}
             </ul>
           ) : null}
+          {scheduleProblems.length ? (
+            <ul className="swarm-builder-overlaps" aria-label="Schedule problems" style={{ color: "var(--red)" }}>
+              {scheduleProblems.map((p) => (
+                <li key={p}>{p}</li>
+              ))}
+            </ul>
+          ) : null}
+          {scheduleWarnings.length ? (
+            <ul className="swarm-builder-overlaps" aria-label="Schedule warnings" style={{ color: "var(--amber)" }}>
+              {scheduleWarnings.map((w) => (
+                <li key={w}>{w}</li>
+              ))}
+            </ul>
+          ) : null}
           <div className="swarm-card-actions">
-            <button type="button" className="swarm-card-btn swarm-card-btn--primary" disabled={overlaps.length > 0} onClick={build}>
+            <button type="button" className="swarm-card-btn swarm-card-btn--primary" disabled={overlaps.length > 0 || scheduleProblems.length > 0} onClick={build}>
               Build
             </button>
           </div>

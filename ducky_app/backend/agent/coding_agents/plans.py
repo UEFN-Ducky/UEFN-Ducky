@@ -332,6 +332,11 @@ def _cap_notes(doc: dict[str, Any], node: dict[str, Any], text: str | None, proj
     return head.rstrip() + link
 
 
+# A step's ``after`` holds this many ids at most (tree.rs AFTER_MAX). It was 20, cut without a
+# word: a final check behind 30 build steps lost ten of them (Dec 13 2026).
+AFTER_MAX = 200
+
+
 def _normalize_after(raw: Any, *, own_id: str = "") -> list[str]:
     """Step ids this step waits for: a list (or one id / comma list), deduped, never itself."""
     if isinstance(raw, str):
@@ -341,7 +346,7 @@ def _normalize_after(raw: Any, *, own_id: str = "") -> list[str]:
         sid = str(item or "").strip()
         if sid and sid != own_id and sid not in out:
             out.append(sid)
-    return out[:20]
+    return out[:AFTER_MAX]
 
 
 def waiting_on(plan: dict[str, Any] | None, node: dict[str, Any]) -> list[dict[str, Any]]:

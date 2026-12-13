@@ -2,8 +2,11 @@
 //! a swarm from a goal and its jobs (the questions, then the preview [`swarm_preview`] builds,
 //! then a plan-first build: sub plans and steps, then seats), or the lead's own plan seated as
 //! it is (`from_plan`: its preview card, the card's edits on the plan itself, the Files
-//! overlaps a build refuses). Every build is all seats or none (a failed create archives what
-//! it made), and the reply is one an agent can read.
+//! overlaps and the schedule problems a build refuses, [`schedule::review`]). Every build is
+//! all seats or none (a failed create archives what it made), and the reply is one an agent
+//! can read.
+//!
+//! [`schedule::review`]: super::schedule::review
 //!
 //! [`swarm_preview`]: super::swarm_preview
 //!
@@ -33,6 +36,13 @@ use crate::tools::core::arg_bool;
 const REPLY_MAX_CHARS: usize = 8_000;
 const MAX_OVERLAPS_SHOWN: usize = 30;
 const ARCHIVE: &str = "archive";
+/// What a lead does with a plan preview's `schedule` before it builds: the strategy of the
+/// hand-made review in [`super::schedule`], said once where every swarm's lead reads it.
+const SCHEDULE_NEXT: &str = " Before you build, read `schedule` and cut the waiting it shows: keep every task; one owner per file, \
+sections split by file ownership and interface (a first \"Split:\" step publishes what the others build against, a \"Hand-off:\" step in \
+the owner's section connects it); more seats starting at once and a shorter longest chain mean less idle time; every test run in \
+one last phase whose `after` names every build section, on one revision; shipping stays with the person. Change the plan, preview \
+again, and tell the person the two numbers.";
 const PLAN_EDIT_SHAPES: &str = "{seat, profile?, paths?, model?} (seat = section title or id), {seat, rename_step|drop_step, to?}, \
 {seat, to_group}, {rename, to}, {mute|unmute: group}";
 
@@ -372,6 +382,21 @@ fn worktree_lanes(tree: &mut [Value], plan: &Value, repo_files: Option<&[String]
         warnings.extend(list(&hit["warnings"]).iter().map(|w| format!("{}: {}", s(&seat["name"]), pystr(w))));
     });
     warnings
+}
+
+// --------------------------------------------------------------------------- the schedule
+
+/// The schedule review of `plan` as it would be seated ([`super::schedule::review`]).
+fn plan_schedule(plan: &Value) -> Value {
+    let (graph, expand) = plan_seats(plan);
+    super::schedule::review(plan, &graph, &step_deps(&graph, &expand))
+}
+
+/// What a refused build or launch says: the review's problems in one line; None when the
+/// plan can run. `again`: what to do once the plan is fixed ("confirm", "launch").
+fn schedule_error(schedule: &Value, again: &str) -> Option<String> {
+    let problems: Vec<String> = list(&schedule["problems"]).iter().map(pystr).collect();
+    (!problems.is_empty()).then(|| format!("The plan's schedule can't run yet: {} Fix the plan, then {again} again.", problems.join(" ")))
 }
 
 // --------------------------------------------------------------------------- the card
@@ -958,11 +983,19 @@ async fn from_plan(args: &Value, who: &Value) -> Out {
     if !overlaps.is_empty() {
         preview["overlaps"] = json!(overlaps);
     }
+    // The same review a lead would do by hand before seating a big plan.
+    let schedule = plan_schedule(&plan);
+    let unfit = schedule_error(&schedule, "confirm");
+    preview["schedule"] = schedule;
     if !confirm {
         let mut next = "Show the person this preview of the plan's sections as seats. Build: same call with confirm=true. Change: same call with only the NEW edits; they change the plan itself.".to_string();
         if !overlaps.is_empty() {
             next.push_str(" Fix the Files overlaps first (one owner per file, or a Hands over: line): confirm refuses them.");
         }
+        if unfit.is_some() {
+            next.push_str(" Fix the schedule's problems first: confirm refuses them.");
+        }
+        next.push_str(SCHEDULE_NEXT);
         let mut out = card("needs_confirm", &preview);
         out["next"] = json!(next);
         return Ok(out);
@@ -971,6 +1004,9 @@ async fn from_plan(args: &Value, who: &Value) -> Out {
         let n = overlaps.len();
         let error = format!("{n} Files overlap{} between sections: give each file one owner (or a Hands over: line), then confirm again.", if n == 1 { "" } else { "s" });
         return Ok(json!({"error": error, "status": "error", "goal": goal, "overlaps": overlaps}));
+    }
+    if let Some(error) = unfit {
+        return Ok(json!({"error": error, "status": "error", "goal": goal}));
     }
     match build_from_plan(&api, who, &lead, &plan, files.as_deref(), &env, &root).await {
         Ok(built) => Ok(merged(json!({"status": "started", "goal": goal, "agents": preview["agents"]}), built)),
@@ -1051,6 +1087,12 @@ async fn launch_plan(api: &Arc<Api>, chat_id: &str) -> Out {
     let mut tree = keep_planned(tree, &chats);
     if tree.is_empty() {
         return Ok(json!({"ok": true, "seated": [], "failed": []}));
+    }
+    // The person's Launch seats nobody into a plan the review refuses: steps that wait for
+    // each other would sit idle, and a step whose `after` names nothing would start without
+    // what it was meant to wait for.
+    if let Some(error) = schedule_error(&plan_schedule(&plan), "launch") {
+        return Err(error);
     }
     let env = super::env(api).await?;
     anchor_in_repo(&mut tree, &plan_repo(&plan, &env.roots), &root);
@@ -1146,6 +1188,9 @@ fn compact_reply(out: &Value) -> Value {
     }
     if let Some(warnings) = pick("warnings") {
         reply["warnings"] = warnings;
+    }
+    if let Some(schedule) = pick("schedule") {
+        reply["schedule"] = schedule;
     }
     for k in ["questions", "swarm_id", "failed", "waiting", "next"].into_iter().filter(|k| truthy(&out[*k])) {
         reply[k] = out[k].clone();
@@ -1400,11 +1445,20 @@ mod tests {
 
     #[test]
     fn a_big_reply_is_cut_to_its_seat_rows() {
-        let preview = plan_preview(&plan());
+        let mut preview = plan_preview(&plan());
+        preview["schedule"] = plan_schedule(&plan());
+        assert_eq!(schedule_error(&preview["schedule"], "confirm"), None);
+        let looped = json!({"nodes": [{"id": "a", "content": "A", "children": [{"id": "a1", "content": "one", "after": ["b1"]}]}, {"id": "b", "content": "B", "children": [{"id": "b1", "content": "two", "after": ["a1"]}]}]});
+        assert_eq!(
+            schedule_error(&plan_schedule(&looped), "launch").as_deref(),
+            Some("The plan's schedule can't run yet: Steps wait for each other (one → two → one): take one of them out of an `after`. Fix the plan, then launch again.")
+        );
         let mut out = card("needs_confirm", &preview);
         out["next"] = json!("x".repeat(9000));
         let small = reply_for(out, false);
         assert_eq!(small["seats"].as_array().map(Vec::len), Some(3));
+        // The schedule review stays in the short reply: it is what the lead acts on.
+        assert_eq!((&small["schedule"]["seats"], &small["schedule"]["starts"]), (&json!(3), &json!(2)), "B waits for a1");
         assert_eq!(small["seats"][0], json!({"name": "A", "profile": "developer", "model": "", "coding_agent": "", "lane_count": 2, "steps": 1}));
         assert_eq!(slug(2, "Tools & Tests!"), "2-tools-tests");
     }

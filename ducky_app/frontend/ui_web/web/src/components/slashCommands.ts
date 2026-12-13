@@ -80,12 +80,24 @@ function titleFromGoal(goal: string): string {
   return `${firstLine.slice(0, 57).trimEnd()}…`;
 }
 
-/** What `/swarm <goal>` sends: the ducky swarms this chat's plan, one member per sub plan. */
+/**
+ * What `/swarm <goal>` sends: the ducky swarms this chat's plan, one member per sub plan, after
+ * the schedule review a lead would do by hand (Dec 13 2026: one did, on a 227-step plan, and
+ * went from 8 to 19 seats starting at once and from a 24-step to an 8-step longest chain).
+ * The backend's preview carries the review (`schedule`); this says what to do with it.
+ */
 export function swarmPrompt(goal: string): string {
   return (
     "Start a swarm on this chat's plan: call ducky_swarm_create with from_plan=true, so each sub plan " +
     "gets one member and is assigned to it. No plan with sub plans yet: create it first (one sub plan " +
-    `per member, each with its Files), then swarm it. Goal: ${goal}`
+    "per member, each with its Files), then swarm it. Organize the plan for the least waiting before you " +
+    "build: keep every task; one owner per file, sub plans split by file ownership and interface (a first " +
+    '"Split:" step publishes what the others build against, a "Hand-off:" step in the owner\'s section ' +
+    "connects it); give independent work a way to start at once and keep the longest chain of `after` " +
+    "short; every test run in one last phase whose `after` names every build section, on one revision; " +
+    "shipping stays with me. Then read the preview's `schedule`: fix its problems and warnings in the " +
+    "plan, preview again, tell me how many seats start at once and how long the longest chain is, and " +
+    `only then confirm. Goal: ${goal}`
   );
 }
 

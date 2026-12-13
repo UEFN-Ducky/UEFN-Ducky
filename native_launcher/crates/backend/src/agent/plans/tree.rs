@@ -86,8 +86,12 @@ pub fn normalize_kind(raw: &Value, has_children: bool) -> String {
     }
 }
 
+/// A step's `after` holds this many ids at most. It was 20, cut without a word: a final check
+/// behind 30 build steps lost ten of them (Dec 13 2026). A section id stands for all its steps.
+pub const AFTER_MAX: usize = 200;
+
 /// `_normalize_after`: the step ids a step waits for (a list, or one id / a comma list),
-/// once each, never itself, at most 20.
+/// once each, never itself, at most [`AFTER_MAX`].
 pub fn normalize_after(raw: &Value, own_id: &str) -> Vec<String> {
     let items: Vec<Value> = match raw {
         Value::String(text) => text.split(',').map(|part| Value::String(part.to_string())).collect(),
@@ -101,7 +105,7 @@ pub fn normalize_after(raw: &Value, own_id: &str) -> Vec<String> {
             out.push(sid);
         }
     }
-    out.truncate(20);
+    out.truncate(AFTER_MAX);
     out
 }
 
@@ -489,6 +493,10 @@ mod tests {
         assert_eq!(normalize_node(&json!({"content": "x"}), Some("f")).unwrap()["id"], "f");
         assert_eq!(new_id(10).len(), 10);
         assert_eq!(normalize_after(&json!(["a", null, "a", 3]), "x"), ["a", "3"]);
+        // 30 prerequisites stay 30 (they came back as 20); the cap is said, not silent.
+        let many: Vec<String> = (0..250).map(|i| format!("s{i}")).collect();
+        assert_eq!(normalize_after(&json!(&many[..30]), "x"), many[..30]);
+        assert_eq!(normalize_after(&json!(many), "x").len(), AFTER_MAX);
         assert_eq!(safe_id(" a/b:c ", ""), "a_b_c");
         assert_eq!(safe_id("", "plan"), "plan");
     }

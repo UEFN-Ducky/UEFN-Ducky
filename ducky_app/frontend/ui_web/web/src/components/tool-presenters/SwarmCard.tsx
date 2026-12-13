@@ -61,6 +61,9 @@ export interface SwarmCardData {
   planTitle?: string;
   outline?: SwarmOutlineSection[];
   conflicts: string[];
+  /** From-plan swarms: the backend's schedule review (who starts at once, the longest chain,
+   *  what blocks a build, where tests would start early). */
+  schedule?: { summary: string; problems: string[]; warnings: string[] };
 }
 
 export interface SwarmOutlineSection {
@@ -238,8 +241,12 @@ export function parseSwarmResult(text: string): SwarmCardData | null {
   if (sections.size) allSeats({ seats, groups }).forEach((s) => !s.steps.length && (s.steps = sections.get(s.plan) ?? []));
   const levels = parseLevels(preview?.levels ?? top.levels);
   const conflicts = arr(top.conflicts ?? preview?.conflicts).map(conflictText).filter(Boolean);
+  const reviewed = obj(preview?.schedule ?? top.schedule);
+  const schedule = reviewed
+    ? { summary: str(reviewed.summary), problems: arr(reviewed.problems).map(String), warnings: arr(reviewed.warnings).map(String) }
+    : undefined;
   const planId = str(top.plan_id) || str(preview?.plan_id);
-  if (!planId) return { status, goal, agents, groups, seats, detail, levels, conflicts };
+  if (!planId) return { status, goal, agents, groups, seats, detail, levels, conflicts, schedule };
   const plan = obj(preview?.plan ?? top.plan);
   const outline = arr(plan?.sections).flatMap((s): SwarmOutlineSection[] => {
     const o = obj(s);
@@ -252,7 +259,7 @@ export function parseSwarmResult(text: string): SwarmCardData | null {
     return [{ n: str(o.n) || str(o.outline), title: str(o.title) || str(o.content), steps }];
   });
   const planTitle = str(top.plan_title) || str(plan?.title) || goal;
-  return { status, goal, agents, groups, seats, detail, levels, conflicts, planId, planTitle, outline };
+  return { status, goal, agents, groups, seats, detail, levels, conflicts, schedule, planId, planTitle, outline };
 }
 
 /** A lane conflict as one line: text as is, {path, seats|owners} as "path: A, B". */
@@ -568,9 +575,10 @@ export function SwarmCard({ resultText = "", data: dataProp, onSend: onSendProp 
           : `Team started: ${goal}`;
   const builtSeats = allSeats(data).filter((s) => s.created).length;
   const stepTotal = allSeats(data).reduce((n, s) => n + seatStepCount(s), 0);
+  const schedule = status === "needs_confirm" ? data.schedule : undefined;
   const summary =
     status === "needs_confirm"
-      ? [`${data.agents} agents`, `${stepTotal} steps`, modelText && `models: ${modelText}`].filter(Boolean).join(" · ")
+      ? [`${data.agents} agents`, `${stepTotal} steps`, modelText && `models: ${modelText}`, schedule?.summary].filter(Boolean).join(" · ")
       : status === "building"
         ? `Building ${builtSeats}/${data.agents} agents…`
         : `${data.agents} agents · ${roll.done}/${roll.total} steps done`;
@@ -618,12 +626,26 @@ export function SwarmCard({ resultText = "", data: dataProp, onSend: onSendProp 
           ))}
         </ul>
       ) : null}
+      {schedule?.problems.length ? (
+        <ul className="swarm-card-conflicts" role="alert" aria-label="Schedule problems" style={{ color: "var(--red)" }}>
+          {schedule.problems.map((p, i) => (
+            <li key={i}>{p}</li>
+          ))}
+        </ul>
+      ) : null}
+      {schedule?.warnings.length ? (
+        <ul className="swarm-card-conflicts" aria-label="Schedule warnings" style={{ color: "var(--amber)" }}>
+          {schedule.warnings.map((w, i) => (
+            <li key={i}>{w}</li>
+          ))}
+        </ul>
+      ) : null}
       {status === "needs_confirm" ? (
         <div className="swarm-card-actions">
           <button
             type="button"
             className="swarm-card-btn swarm-card-btn--primary"
-            disabled={data.conflicts.length > 0}
+            disabled={data.conflicts.length > 0 || !!schedule?.problems.length}
             onClick={() => onSend("build", swarmBuildPrompt(levels.length ? detail : undefined))}
           >
             Build
