@@ -11,8 +11,9 @@ import type {
   SandboxStatus,
 } from "./panel";
 
-/** name -> parameters, in api_contract.json's format. Registered there once Rust serves each
- * (test_no_orphan_methods fails on a contract method nothing answers). */
+/** name -> parameters, in api_contract.json's format; every one is registered there, and
+ * Ducky-Backend's sandbox/panel.rs serves the dashboard ones (S8.4–S8.52). The rest are the
+ * pages' own names and params (views/sandbox/*): never rename one here, the page calls it. */
 export const SANDBOX_PANEL_METHODS = {
   sandbox_overview: [],
   sandbox_rows: ["cursor=''", "limit=100", "kind=''"],
@@ -33,19 +34,76 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_revisions: ["cursor=''", "limit=100"],
   sandbox_recovery: [],
   sandbox_recover: ["action", "generation"],
+  // KubernetesPane (S8.45)
+  sandbox_kube_overview: ["project=''"],
+  sandbox_kube_action: ["action", "args", "generation"],
+  // RunImage (S8.37)
+  sandbox_image_preview: ["ref", "project"],
+  sandbox_image_transfer: ["req"],
+  sandbox_registry_connect: ["req"],
+  sandbox_registry_revoke: ["project", "registry"],
+  sandbox_container_create: ["spec", "generation"],
+  sandbox_job: ["job_id"],
+  sandbox_job_cancel: ["job_id"],
+  // TerminalTab (S8.16), Apps menu
+  sandbox_shell: ["row_id"],
+  sandbox_stop_container: ["conv_id", "name"],
+  // BuildsPage: the same as its BUILDS_PANEL_METHODS
+  sandbox_build_history: ["cursor=''", "limit=100"],
+  sandbox_build_start: ["request"],
+  sandbox_build_cancel: ["job_id"],
+  sandbox_build_watch: ["job_id"],
+  // CheckDialog / EngineBar (S8.34, S8.10), DetailsPane (S8.20), LimitsPopover (S8.23), ImagesPage (S8.12)
+  sandbox_check: ["mode"],
+  sandbox_check_result: ["id"],
+  sandbox_vm_remove: [],
+  sandbox_rules: ["conv_id"],
+  sandbox_set_budget: ["patch"],
+  sandbox_image_remove: ["id", "force=False"],
+  // ActivityPane, ComposeProject, InspectPane (S8.43), StoragePage (S8.40)
+  sandbox_timeline: ["job_id", "filter=None"],
+  sandbox_diagnostic_preview: [],
+  sandbox_compose_preview: ["inputs"],
+  sandbox_service_action: ["service", "action"],
+  sandbox_files: ["row_id", "path"],
+  sandbox_copy_out: ["row_id", "path", "dry_run=False"],
+  sandbox_storage_preview: [],
+  sandbox_storage_apply: ["preview_id", "ids"],
 } as const satisfies Record<string, readonly string[]>;
+
+/** Reply versions this page understands; a reply's `version` absent = 1. */
+export const SANDBOX_REPLY_VERSIONS: readonly number[] = [1];
+
+/** Keys a reply must never carry: the backend keeps credentials and env values to itself.
+ * (A bare `token` is allowed: ComposePreview.token is a preview id, not a credential.) */
+const SECRET_KEY = /^(secret|password|passwd|access_token|refresh_token|api_?key|access_key|private_key|credentials?|authorization|cookie|env)$/i;
+
+/** Dotted paths of secret-named keys anywhere in a reply ([] = clean). */
+export function sandboxSecretFields(value: unknown, at = ""): string[] {
+  if (!value || typeof value !== "object") return [];
+  return Object.entries(value as Record<string, unknown>).flatMap(([k, v]) => {
+    const path = Array.isArray(value) ? `${at}[${k}]` : at ? `${at}.${k}` : k;
+    return [...(!Array.isArray(value) && SECRET_KEY.test(k) ? [path] : []), ...sandboxSecretFields(v, path)];
+  });
+}
 
 export type SandboxReplyState = "ok" | "stale" | "refused" | "forbidden" | "unsupported" | "disconnected";
 
 /** How the dashboard should treat a reply, given the generation it holds (0 = none yet).
- * A newer generation than ours means our rows are stale: refetch before acting. */
-export function sandboxReplyState<T>(reply: SandboxReply<T>, held: number): SandboxReplyState {
+ * A newer generation than ours means our rows are stale: refetch before acting. A reply in
+ * a version this page doesn't know, or one carrying a secret-named field, is refused. */
+export function sandboxReplyState<T>(
+  reply: SandboxReply<T> | ({ ok: true; generation?: number; version?: number } & T),
+  held: number,
+): SandboxReplyState {
   if (!reply.ok) {
     if (reply.code === "stale_generation") return "stale";
     if (reply.code === "forbidden" || reply.code === "unsupported" || reply.code === "disconnected") return reply.code;
     return "refused";
   }
-  return held > 0 && reply.generation > held ? "stale" : "ok";
+  if (!SANDBOX_REPLY_VERSIONS.includes(reply.version ?? 1)) return "refused";
+  if (sandboxSecretFields(reply).length) return "refused";
+  return held > 0 && (reply.generation ?? 0) > held ? "stale" : "ok";
 }
 
 /** True when a row has no current meter (show "unavailable", keep the row). */

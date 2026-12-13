@@ -1,3 +1,16 @@
+// Type-only: the sandbox pages own their reply shapes; PanelApi names the methods they call.
+import type { DiagnosticPreview, TimelineFilter, TimelineReply } from "../views/sandbox/ActivityPane";
+import type { BuildRecord, BuildRequest } from "../views/sandbox/BuildsPage";
+import type { CheckApi } from "../views/sandbox/CheckDialog";
+import type { ActionResult, ComposeInputs, ComposePreview, ServiceAction } from "../views/sandbox/ComposeProject";
+import type { SandboxRules } from "../views/sandbox/DetailsPane";
+import type { CopyResult, InspectDir, InspectFile } from "../views/sandbox/InspectPane";
+import type { KubeApi } from "../views/sandbox/KubernetesPane";
+import type { BudgetPatch } from "../views/sandbox/LimitsPopover";
+import type { RunImageApi } from "../views/sandbox/RunImage";
+import type { StorageApi } from "../views/sandbox/StoragePage";
+import type { OpenSandboxShell } from "../views/sandbox/TerminalTab";
+
 export type AgentMode = "ask" | "plan" | "agent";
 
 export type ChatLayoutMode = "full" | "sidebarHidden";
@@ -1269,8 +1282,12 @@ export interface SandboxRefusal {
   generation?: number;
 }
 
-/** Every sandbox dashboard reply: the payload with ok/generation, or a refusal. */
-export type SandboxReply<T> = ({ ok: true; generation: number } & T) | SandboxRefusal;
+/** Every sandbox dashboard reply: the payload with ok/generation, or a refusal. `version`
+ * absent = 1; a version this page doesn't know is treated as refused (sandboxReplyState). */
+export type SandboxReply<T> = ({ ok: true; generation: number; version?: number } & T) | SandboxRefusal;
+
+/** A reply from a sandbox method that predates generations (checks, rules, budgets, VM). */
+export type SandboxAnswer<T> = ({ ok: true; generation?: number; version?: number } & T) | SandboxRefusal;
 
 /** One page of a list; `next_cursor` null = last page. */
 export interface SandboxPage<T> {
@@ -5130,6 +5147,36 @@ export interface PanelApi {
   sandbox_revisions?(cursor?: string, limit?: number): Promise<SandboxReply<SandboxPage<SandboxRevision>>>;
   sandbox_recovery?(): Promise<SandboxReply<{ recovery: SandboxRecoveryState }>>;
   sandbox_recover?(action: "adopt" | "stop_all" | "forget", generation: number): Promise<SandboxReply<{ job: SandboxJob }>>;
+  // Methods the sandbox pages call, under the pages' own names (SANDBOX_PANEL_METHODS has the params).
+  sandbox_kube_overview?: KubeApi["overview"];
+  sandbox_kube_action?: KubeApi["action"];
+  sandbox_image_preview?: RunImageApi["sandbox_image_preview"];
+  sandbox_image_transfer?: RunImageApi["sandbox_image_transfer"];
+  sandbox_registry_connect?: RunImageApi["sandbox_registry_connect"];
+  sandbox_registry_revoke?: RunImageApi["sandbox_registry_revoke"];
+  sandbox_container_create?: RunImageApi["sandbox_container_create"];
+  sandbox_job?: RunImageApi["sandbox_job"];
+  sandbox_job_cancel?: RunImageApi["sandbox_job_cancel"];
+  sandbox_shell?: OpenSandboxShell;
+  sandbox_stop_container?(conv_id: string, name: string): Promise<{ ok: boolean; error?: string }>;
+  sandbox_build_history?(cursor?: string, limit?: number): Promise<SandboxReply<SandboxPage<BuildRecord>>>;
+  sandbox_build_start?(request: BuildRequest): Promise<SandboxReply<{ build: BuildRecord }>>;
+  sandbox_build_cancel?(job_id: string): Promise<SandboxReply<{ build: BuildRecord }>>;
+  sandbox_build_watch?(job_id: string): Promise<SandboxReply<{ build: BuildRecord }>>;
+  sandbox_check?: CheckApi["start"];
+  sandbox_check_result?: CheckApi["result"];
+  sandbox_rules?(conv_id: string): Promise<SandboxAnswer<SandboxRules>>;
+  sandbox_set_budget?(patch: BudgetPatch): Promise<SandboxAnswer<object>>;
+  sandbox_vm_remove?(): Promise<SandboxAnswer<object>>;
+  sandbox_image_remove?(id: string, force?: boolean): Promise<{ ok: boolean; error?: string }>;
+  sandbox_timeline?(job_id: string, filter?: TimelineFilter): Promise<SandboxAnswer<TimelineReply>>;
+  sandbox_diagnostic_preview?(): Promise<SandboxAnswer<DiagnosticPreview>>;
+  sandbox_compose_preview?(inputs: ComposeInputs): Promise<SandboxAnswer<ComposePreview>>;
+  sandbox_service_action?(service: string, action: ServiceAction): Promise<ActionResult | SandboxRefusal>;
+  sandbox_files?(row_id: string, path: string): Promise<SandboxAnswer<InspectDir | InspectFile>>;
+  sandbox_copy_out?(row_id: string, path: string, dry_run?: boolean): Promise<SandboxAnswer<CopyResult>>;
+  sandbox_storage_preview?: StorageApi["storage_preview"];
+  sandbox_storage_apply?: StorageApi["storage_apply"];
   /** Dispatch a plugin panel RPC registered via ``api.register_panel_rpc``. */
   plugin_call?(
     plugin_id: string,

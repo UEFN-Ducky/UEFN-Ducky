@@ -1,6 +1,7 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import contract from "../../../api_contract.json";
+import { BUILDS_PANEL_METHODS } from "../views/sandbox/BuildsPage";
 import type { EditorTabKind, SandboxReply, SandboxRow, SandboxStatus, SandboxApp } from "./panel";
 import {
   LEGACY_SANDBOX_APP,
@@ -11,14 +12,74 @@ import {
   fixtureRow,
   sandboxMeterMissing,
   sandboxReplyState,
+  sandboxSecretFields,
 } from "./sandboxFixtures";
 
-describe("sandbox method list", () => {
-  it("never reuses a name the panel already serves with other parameters", () => {
-    const existing = contract as Record<string, string[]>;
-    for (const [name, params] of Object.entries(SANDBOX_PANEL_METHODS)) {
-      if (name in existing) expect(existing[name]).toEqual(params);
+const CONTRACT = contract as Record<string, string[]>;
+const CONTRACT_TEXT = readFileSync(new URL("../../../api_contract.json", import.meta.url), "utf-8");
+const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf-8");
+
+/** `sandbox_*` words that are settings fields or agent tools, not panel methods. */
+const NOT_PANEL_METHODS = new Set([
+  "sandbox_memory_budget_gb",
+  "sandbox_cpu_budget",
+  "sandbox_cluster_memory_gb",
+  "sandbox_cluster_cpu_budget",
+  "sandbox_apps_memory_gb",
+  "sandbox_apps_cpu_budget",
+  "sandbox_idle_stop_minutes",
+  "sandbox_run", // DetailsPane: the agent tool that fills denials
+]);
+
+/** Every `sandbox_*` name the Sandbox pages and the views that call the panel mention. */
+function namesThePagesCall(): Map<string, string> {
+  const files = [
+    ...readdirSync(new URL("../views/sandbox/", import.meta.url))
+      .filter((f) => /\.tsx?$/.test(f) && !/\.test\.tsx?$/.test(f))
+      .map((f) => `../views/sandbox/${f}`),
+    "../views/SandboxView.tsx",
+    "../components/SandboxAppsDropdown.tsx",
+    "../components/SandboxSection.tsx",
+  ];
+  const found = new Map<string, string>();
+  for (const file of files) {
+    for (const [name] of read(file).matchAll(/\bsandbox_[a-z_]+\b/g)) {
+      if (!NOT_PANEL_METHODS.has(name) && !found.has(name)) found.set(name, file);
     }
+  }
+  return found;
+}
+
+describe("sandbox method list", () => {
+  it("pairs every catalog method with api_contract.json, same parameters", () => {
+    for (const [name, params] of Object.entries(SANDBOX_PANEL_METHODS)) {
+      expect(CONTRACT[name], name).toEqual(params);
+    }
+  });
+
+  it("every_method_a_page_calls_is_in_the_catalog", () => {
+    const missing = [...namesThePagesCall()]
+      .filter(([name]) => !(name in SANDBOX_PANEL_METHODS) && !(name in CONTRACT))
+      .map(([name, file]) => `${name} (${file})`);
+    expect(missing).toEqual([]);
+  });
+
+  it("names the Kubernetes pane's methods as the pane calls them", () => {
+    expect(SANDBOX_PANEL_METHODS.sandbox_kube_overview).toEqual(["project=''"]);
+    expect(SANDBOX_PANEL_METHODS.sandbox_kube_action).toEqual(["action", "args", "generation"]);
+  });
+
+  it("agrees with BuildsPage's own method list", () => {
+    for (const [name, params] of Object.entries(BUILDS_PANEL_METHODS)) {
+      expect((SANDBOX_PANEL_METHODS as Record<string, readonly string[]>)[name], name).toEqual(params);
+    }
+  });
+
+  it("has no duplicate method in api_contract.json, and keeps it sorted", () => {
+    const keys = [...CONTRACT_TEXT.matchAll(/^ "([^"]+)": \[/gm)].map((m) => m[1]);
+    expect(keys.length).toBe(Object.keys(CONTRACT).length);
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(keys).toEqual([...keys].sort());
   });
 
   it("is named sandbox_* with api_contract.json-style parameters", () => {
@@ -29,11 +90,43 @@ describe("sandbox method list", () => {
   });
 
   it("has a typed PanelApi method for every name", () => {
-    // tsconfig leaves tests out, so check the source: each name is an optional PanelApi method.
-    const src = readFileSync(new URL("./panel.ts", import.meta.url), "utf-8");
-    for (const name of Object.keys(SANDBOX_PANEL_METHODS)) expect(src).toContain(`  ${name}?(`);
-    expect(Object.keys(SANDBOX_PANEL_METHODS)).toHaveLength(19);
+    // tsconfig leaves tests out, so check the source: each name is an optional PanelApi member.
+    const src = read("./panel.ts");
+    for (const name of Object.keys(SANDBOX_PANEL_METHODS)) expect(src, name).toMatch(new RegExp(`\\n  ${name}\\?[(:]`));
   });
+});
+
+describe("old, new, stale and refused replies", () => {
+  it("a reply with no version is version 1; an unknown version is refused", () => {
+    expect(sandboxReplyState({ ok: true, generation: 7, items: [], next_cursor: null }, 7)).toBe("ok");
+    expect(sandboxReplyState({ ok: true, generation: 7, version: 1, items: [] }, 7)).toBe("ok");
+    expect(sandboxReplyState({ ok: true, generation: 7, version: 2, items: [] }, 7)).toBe("refused");
+  });
+
+  it("an older method's reply with no generation is ok", () => {
+    expect(sandboxReplyState({ ok: true, walls: "native" }, 7)).toBe("ok");
+  });
+
+  it("refuses a reply that carries a secret-named field, wherever it is", () => {
+    const leaky = { ok: true as const, generation: 7, connection: { registry: "ghcr.io", password: "x" } };
+    expect(sandboxSecretFields(leaky)).toEqual(["connection.password"]);
+    expect(sandboxReplyState(leaky, 7)).toBe("refused");
+    expect(sandboxSecretFields({ rows: [{ env: { A: "1" } }] })).toEqual(["rows[0].env"]);
+    // A compose preview's token is a preview id, not a credential.
+    expect(sandboxSecretFields({ ok: true, token: "p1", env_names: ["A"] })).toEqual([]);
+  });
+
+  it("every fixture is free of secret-named fields", () => {
+    expect(sandboxSecretFields([SANDBOX_FIXTURES, SANDBOX_PAGED_ROWS, LEGACY_SANDBOX_STATUS, LEGACY_SANDBOX_APP])).toEqual([]);
+  });
+
+  it("a saved row with no current meter shows unavailable and keeps its stable id", () => {
+    const live = fixtureRow({ id: "row-web" });
+    const saved = fixtureRow({ id: "row-web", meter: null, stale: true });
+    expect(sandboxMeterMissing(saved)).toBe(true);
+    expect(saved.id).toBe(live.id);
+  });
+});
 });
 
 describe("reply states", () => {

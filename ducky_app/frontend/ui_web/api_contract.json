@@ -1517,28 +1517,189 @@
   "node_id",
   "approve_spend=False"
  ],
+ "sandbox_action": [
+  "row_id",
+  "action",
+  "generation"
+ ],
  "sandbox_apps": [],
+ "sandbox_backup": [
+  "row_id",
+  "label=''"
+ ],
+ "sandbox_backups": [
+  "row_id",
+  "cursor=''"
+ ],
+ "sandbox_build_cancel": [
+  "job_id"
+ ],
+ "sandbox_build_history": [
+  "cursor=''",
+  "limit=100"
+ ],
+ "sandbox_build_start": [
+  "request"
+ ],
+ "sandbox_build_watch": [
+  "job_id"
+ ],
  "sandbox_call": [
   "name",
   "args=None"
  ],
+ "sandbox_check": [
+  "mode"
+ ],
+ "sandbox_check_result": [
+  "id"
+ ],
+ "sandbox_checks": [],
+ "sandbox_compose_preview": [
+  "inputs"
+ ],
+ "sandbox_container_create": [
+  "spec",
+  "generation"
+ ],
+ "sandbox_copy_out": [
+  "row_id",
+  "path",
+  "dry_run=False"
+ ],
  "sandbox_delete": [
   "conv_id"
  ],
+ "sandbox_diagnostic_preview": [],
+ "sandbox_files": [
+  "row_id",
+  "path"
+ ],
+ "sandbox_image_preview": [
+  "ref",
+  "project"
+ ],
+ "sandbox_image_remove": [
+  "id",
+  "force=False"
+ ],
+ "sandbox_image_transfer": [
+  "req"
+ ],
+ "sandbox_inspect": [
+  "row_id"
+ ],
+ "sandbox_job": [
+  "job_id"
+ ],
+ "sandbox_job_cancel": [
+  "job_id"
+ ],
+ "sandbox_jobs": [
+  "cursor=''",
+  "limit=100"
+ ],
+ "sandbox_kube_action": [
+  "action",
+  "args",
+  "generation"
+ ],
+ "sandbox_kube_overview": [
+  "project=''"
+ ],
+ "sandbox_logs": [
+  "row_id",
+  "cursor=''",
+  "limit=500"
+ ],
+ "sandbox_metrics": [
+  "row_ids",
+  "since=0"
+ ],
  "sandbox_open_folder": [
   "conv_id"
+ ],
+ "sandbox_overview": [],
+ "sandbox_preview": [
+  "row_id"
+ ],
+ "sandbox_recover": [
+  "action",
+  "generation"
+ ],
+ "sandbox_recovery": [],
+ "sandbox_registry_connect": [
+  "req"
+ ],
+ "sandbox_registry_revoke": [
+  "project",
+  "registry"
  ],
  "sandbox_relaunch": [
   "conv_id",
   "name"
  ],
+ "sandbox_restore": [
+  "backup_id",
+  "generation"
+ ],
+ "sandbox_revisions": [
+  "cursor=''",
+  "limit=100"
+ ],
+ "sandbox_rows": [
+  "cursor=''",
+  "limit=100",
+  "kind=''"
+ ],
+ "sandbox_rules": [
+  "conv_id"
+ ],
+ "sandbox_service_action": [
+  "service",
+  "action"
+ ],
+ "sandbox_set_budget": [
+  "patch"
+ ],
+ "sandbox_settings_get": [],
+ "sandbox_settings_set": [
+  "settings",
+  "generation"
+ ],
+ "sandbox_shell": [
+  "row_id"
+ ],
  "sandbox_status": [
   "conv_id"
+ ],
+ "sandbox_stop_container": [
+  "conv_id",
+  "name"
  ],
  "sandbox_stop_program": [
   "conv_id",
   "pid=0"
  ],
+ "sandbox_storage_apply": [
+  "preview_id",
+  "ids"
+ ],
+ "sandbox_storage_preview": [],
+ "sandbox_terminals": [
+  "row_id=''"
+ ],
+ "sandbox_timeline": [
+  "job_id",
+  "filter=None"
+ ],
+ "sandbox_transfer": [
+  "row_id",
+  "direction",
+  "host_path",
+  "guest_path"
+ ],
+ "sandbox_vm_remove": [],
  "save_agent_profile": [
   "profile"
  ],
