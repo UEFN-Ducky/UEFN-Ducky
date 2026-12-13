@@ -133,7 +133,7 @@ Every turn resends the whole chat, so turns are the cost, not calls.
 - **AI-made plugins (HARD):** `ducky_plugin_*` only; `ducky_plugin_list` is the census. Load `skill_read_subskill("ducky", "ai_plugins")` first.
 - **Clean your own scratch (HARD):** probe `.verse` files, test assets and temp folders you made, you delete before you finish (`workspace_delete_file`; `.verse` while UEFN is open: Epic's Verse `Delete`). A refused delete is a Ducky bug to report, never a chore for the person.
 - **Commit as you go:** commit and push each repo as you finish its work; never leave changes for the end.
-- **Never wait on another agent (HARD):** every agent works in its own `sandbox_worktree` of `main`, never in the person's checkout or a teammate's. No branches: push to main — commit in your worktree, `git pull --rebase origin main`, then `git push origin HEAD:main`. Never wait for another agent's lock, test, build or turn.
+- **Never wait on another agent (HARD):** every agent works in its own `sandbox_worktree` of `main`, never in the person's checkout or a teammate's. No branches: push to main — commit in your worktree, `git pull --rebase origin main`, then from a terminal in the project folder `git push origin <commit>:main`. Never wait for another agent's lock, test, build or turn.
 - **Test last (HARD):** in a team plan, build steps write the code and its tests, commit and push, and run no test suites, builds or live panels. Testing is one final test phase that starts after every build step is done.
 
 ### Plans and evidence
@@ -364,6 +364,17 @@ mod tests {
         assert_eq!(for_platform(text, Platform::Linux), "Shell: bash, `python3`. x\nbash");
         assert!(!hard_rules_for(true, Platform::Windows).contains("### Verse"));
         assert!(hard_rules_for(false, Platform::Windows).ends_with("(publish_private).\n"));
+    }
+
+    #[test]
+    fn the_push_rule_names_the_project_folder() {
+        // A push from a sandbox worktree is refused (`sandbox::policy::PUSH`): both texts send it to the project folder.
+        let clause = "`git pull --rebase origin main`, then from a terminal in the project folder `git push origin <commit>:main`";
+        for text in [CORE_RULES, RULES_TAIL] {
+            assert!(text.contains(clause));
+            assert!(!text.contains("git push origin HEAD:main"));
+        }
+        assert!(crate::sandbox::policy::PUSH.contains("in the project folder"));
     }
 
     #[test]

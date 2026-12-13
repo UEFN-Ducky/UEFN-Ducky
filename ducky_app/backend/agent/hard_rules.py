@@ -71,7 +71,7 @@ CORE_RULES = (
     "- **Never wait on another agent (HARD):** every agent works in its own "
     "`sandbox_worktree` of `main`, never in the person's checkout or a teammate's. "
     "No branches: push to main — commit in your worktree, `git pull --rebase origin main`, "
-    "then `git push origin HEAD:main`. Never wait for another agent's lock, test, build or "
+    "then from a terminal in the project folder `git push origin <commit>:main`. Never wait for another agent's lock, test, build or "
     "turn.\n"
     "- **Test last (HARD):** in a team plan, build steps write the code and its tests, commit "
     "and push, and run no test suites, builds or live panels. Testing is one final test phase "

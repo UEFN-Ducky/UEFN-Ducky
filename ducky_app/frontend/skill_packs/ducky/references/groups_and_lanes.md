@@ -60,7 +60,8 @@ role (`Verse lead`, `Tester`). Every sub-group starts muted; the person can unmu
 
 Each build point's Done when ends with: the change and its tests are written; commit your
 files in your own `sandbox_worktree` of `main` and push to main (no branches:
-`git pull --rebase origin main`, then `git push origin HEAD:main`). Build points run no
+commit in your worktree, `git pull --rebase origin main`, then from a terminal in
+the project folder `git push origin <commit>:main`). Build points run no
 test suites, builds or live panels and never wait on another agent; the plan's last section
 is a test phase whose `after` lists every build step, and it runs everything once.
 

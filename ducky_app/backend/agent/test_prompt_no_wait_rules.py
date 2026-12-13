@@ -12,7 +12,7 @@ NEW_RULES = (
     "`sandbox_worktree` of `main`",
     "No branches: push to main",
     "`git pull --rebase origin main`",
-    "`git push origin HEAD:main`",
+    "then from a terminal in the project folder `git push origin <commit>:main`",
     "run no test suites, builds or live panels",
     "final test phase",
 )
@@ -28,11 +28,15 @@ OLD_PHRASES = (
     "Waiting for",
 )
 
+# A push from a sandbox worktree is refused (sandbox policy PUSH); the push runs in the project folder.
+REFUSED_PUSH = "git push origin HEAD:main"
+
 
 @pytest.mark.parametrize("rules", [CORE_RULES, AGENT_HARD_RULES, hard_rules_for("")])
 def test_hard_rules_have_the_no_wait_rules(rules: str) -> None:
     for phrase in NEW_RULES:
         assert phrase in rules, phrase
+    assert REFUSED_PUSH not in rules
 
 
 def test_folder_projects_get_the_no_wait_rules_too() -> None:
@@ -45,6 +49,8 @@ def test_chat_prompt_team_rules_never_wait() -> None:
     body = _rules_body(18765)
     assert "Never wait on another agent: each member works in its own `sandbox_worktree` of main." in body
     assert "No branches: push to main" in body
+    assert "then from a terminal in the project folder `git push origin <commit>:main`" in body
+    assert REFUSED_PUSH not in body
     assert "Build points run no test suites, builds or live panels" in body
     assert "final test phase" in body
 
@@ -60,7 +66,8 @@ def test_coding_agent_bootstrap_never_waits() -> None:
     text = _bootstrap()
     assert "Never wait on another agent: each member works in its own `sandbox_worktree` of main." in text
     assert "No branches: push to main" in text
-    assert "`git push origin HEAD:main`" in text
+    assert "then from a terminal in the project folder `git push origin <commit>:main`" in text
+    assert REFUSED_PUSH not in text
     assert "Build points run no test suites, builds or live panels" in text
     assert "final test phase" in text
 
