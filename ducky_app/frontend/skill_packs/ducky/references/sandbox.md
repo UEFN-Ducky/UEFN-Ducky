@@ -52,6 +52,8 @@ person for a registry token in chat.
 - **'Access is denied':** run it again as `sandbox_run(command, trace=true)`; the trace names
   the path or port the wall stopped. Chromium-based tools (headless Chrome, Electron, Playwright)
   whose renderer won't start inside the wall take `--no-sandbox`.
+- **Socket cap:** a sandbox program (an app, a command or an MCP server) whose processes hold more than 1,500 network sockets at once is stopped: a connection loop runs Windows out of ports and takes the PC down. A connection inside the sandbox counts twice (both ends): keep a load test under 700 connections at once; through Ducky's relay one port takes 64.
+- After "[Sandbox] Stopped … network sockets": find the loop (a client that reconnects without closing, a server that calls itself) before you launch it again.
 
 ## Containers and images
 
