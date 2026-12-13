@@ -458,6 +458,18 @@ def sandbox_k8s_stop(pretty: bool = False) -> str:
 
 
 @mcp.tool()
+def sandbox_os(os: str = None, pretty: bool = False) -> str:  # type: ignore[assignment]  # None = read; schema stays type: string
+    """Read or set the operating system this chat's sandbox runs as. No argument: the current
+    OS and the choices. os='ubuntu' (or debian, fedora, alpine): the sandbox runs as that
+    Linux in Ducky's Linux VM, after the person allows it. os='pc': back to this PC's own OS.
+    Files in work stay; programs installed in the old one are gone.
+    Refuses any other os, and setting it in Ask and Plan mode."""
+    if os is None:
+        return tool_json(_forward("os"), pretty=pretty)
+    return _change(f"Move this sandbox to {os or 'pc'}", "Files in work stay.", "os", pretty, os=os)
+
+
+@mcp.tool()
 def sandbox_job_cancel(id: int, pretty: bool = False) -> str:  # noqa: A002 - the contract's argument name
     """Cancel a build, pull or service action this chat started; what it changed so far stays
     and sandbox_job_status shows it.

@@ -443,13 +443,11 @@ pub const SANDBOX_TOOLS: &[SandboxTool] = &[
     SandboxTool { name: "sandbox_k8s_stop", step: "S7.9", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
         args: &[], streams: false, cancellable: false, timeout_s: 300, max_output_chars: 8_000 },
     // OS13: no `os` reads the chat's sandbox OS and the choices; `os` sets it after the Allow card.
-    // Unlisted until `sandbox::tools::tools()` has its handler; then live, contract row and Python
-    // twin with [`SANDBOX_OS_DESCRIPTION`].
-    SandboxTool { name: "sandbox_os", step: "OS13", live: false, access: Access::ReadUnless(&["os"]), preview: NeedsPreview::Never,
+    SandboxTool { name: "sandbox_os", step: "OS13", live: true, access: Access::ReadUnless(&["os"]), preview: NeedsPreview::Never,
         args: &[("os", "string", false)], streams: false, cancellable: false, timeout_s: 60, max_output_chars: 4_000 },
 ];
 
-/// `sandbox_os`'s description, for its contract row and Python registration once it is live.
+/// `sandbox_os`'s description: its contract row and Python docstring say the same.
 pub const SANDBOX_OS_DESCRIPTION: &str = "Read or set the operating system this chat's sandbox runs as. No argument: \
 the current OS and the choices. os='ubuntu' (or debian, fedora, alpine): the sandbox runs as that Linux in Ducky's \
 Linux VM, after the person allows it. os='pc': back to this PC's own OS. Files in work stay; programs installed in \
@@ -920,9 +918,12 @@ mod sandbox_contract_tests {
         }
         assert_eq!(call("sandbox_os", json!({"os": "ubuntu"}), &ME, None, None), Ok(()));
         assert_eq!(call("sandbox_os", json!({"os": "ubuntu", "image": "x"}), &ME, None, None), Err("bad_request"));
-        // Live exactly when the handler is listed; then its contract row takes `os` and `pretty` only.
-        assert_eq!(os.live, crate::sandbox::tools::tools().contains_key("sandbox_os"));
-        if let Some(row) = crate::tools::CONTRACT.get("sandbox_os") {
+        // Listed: the handler is in tools(); its contract row takes `os` and `pretty` only.
+        assert!(os.live && crate::sandbox::tools::tools().contains_key("sandbox_os"));
+        {
+            let row = crate::tools::CONTRACT.get("sandbox_os").expect("sandbox_os is in tool_contract.json");
+            let text: String = row["description"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(text, SANDBOX_OS_DESCRIPTION);
             let props: BTreeSet<&str> = row["input"]["properties"].as_object().expect("properties").keys().map(String::as_str).collect();
             assert_eq!(props, BTreeSet::from(["os", "pretty"]));
             assert_eq!(row["input"]["properties"]["os"]["type"], "string");

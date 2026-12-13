@@ -6623,6 +6623,25 @@
    "type": "object"
   }
  },
+ "sandbox_os": {
+  "description": "Read or set the operating system this chat's sandbox runs as. No argument: the current\nOS and the choices. os='ubuntu' (or debian, fedora, alpine): the sandbox runs as that\nLinux in Ducky's Linux VM, after the person allows it. os='pc': back to this PC's own OS.\nFiles in work stay; programs installed in the old one are gone.\nRefuses any other os, and setting it in Ask and Plan mode.",
+  "input": {
+   "properties": {
+    "os": {
+     "default": null,
+     "title": "Os",
+     "type": "string"
+    },
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    }
+   },
+   "title": "sandbox_osArguments",
+   "type": "object"
+  }
+ },
  "sandbox_output": {
   "description": "A background sandbox_run's output: what it printed from ``offset`` on (pass the last\nnext_offset to read only what is new), running, and exit_code once it ended. Only this\nchat's own runs.",
   "input": {
