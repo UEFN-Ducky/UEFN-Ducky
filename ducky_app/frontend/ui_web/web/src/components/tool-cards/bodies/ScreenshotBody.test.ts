@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { mediaToken, resetLocalSecretForTests } from "../../../remote/remoteSocket";
 import { __setAssetBaseForTest } from "../../../remote/assetBase";
 import {
   panelMediaSrc,
@@ -93,5 +94,21 @@ describe("ScreenshotBody result parsing", () => {
     const data = parseScreenshotResult(JSON.stringify({ ok: true, data: inner }));
     expect(pickScreenshotBase64(data)).toBe(TINY_PNG_B64);
     expect(pickScreenshotPath(data, {})).toBe("/tmp/a.png");
+  });
+});
+
+describe("screenshot card picture link", () => {
+  const path = "C:/Users/x/AppData/Local/UEFN-Ducky/chats/projects/_no_project/conversations/conv1/attachments/shot.png";
+
+  it("carries the chat-attachments token with a secret, plain without", () => {
+    resetLocalSecretForTests("s3cret");
+    try {
+      const token = mediaToken("chat-attachments", "conv1/shot.png");
+      expect(token).toMatch(/^[0-9a-f]{32}$/);
+      expect(screenshotSrcFromPath(path)).toBe(`/chat-attachments/~${token}/conv1/shot.png`);
+    } finally {
+      resetLocalSecretForTests();
+    }
+    expect(screenshotSrcFromPath(path)).toBe("/chat-attachments/conv1/shot.png");
   });
 });

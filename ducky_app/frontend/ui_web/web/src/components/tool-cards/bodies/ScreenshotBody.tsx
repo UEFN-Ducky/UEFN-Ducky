@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Icons } from "../../../icons/Icons";
 import { assetUrl } from "../../../remote/assetBase";
+import { mediaToken } from "../../../remote/remoteSocket";
 import type { ToolCardBodyProps } from "../toolCardTypes";
 
 export function asScreenshotRecord(value: unknown): Record<string, unknown> | null {
@@ -103,7 +104,9 @@ export function screenshotSrcFromPath(path: string): string {
   const norm = path.replace(/\\/g, "/");
   const match = /\/conversations\/([^/]+)\/attachments\/([^/]+\.(?:png|jpe?g|webp))$/i.exec(norm);
   if (!match) return "";
-  return `/chat-attachments/${match[1]}/${match[2]}`;
+  const file = `${match[1]}/${match[2]}`;
+  const token = mediaToken("chat-attachments", file);
+  return token ? `/chat-attachments/~${token}/${file}` : `/chat-attachments/${file}`;
 }
 
 export function pickScreenshotPath(
