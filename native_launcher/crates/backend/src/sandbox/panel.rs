@@ -202,6 +202,8 @@ catalog! {
     "sandbox_delete_volumes" => Storage, Write, ["row_ids", "generation"];
     "sandbox_volume_cutover" => Backups, Write, ["volume_id", "copy_id", "generation"];
     "sandbox_rules" => Rules, Read, ["conv_id"];
+    "sandbox_os_get" => Rules, Read, ["chat_id=''"];
+    "sandbox_os_set" => Rules, Write, ["os", "chat_id=''"];
     "sandbox_set_limits" => Limits, Write, ["row_id", "limits", "force=False"];
     "walls_enable_wsl" => Walls, Write, [];
     "walls_update_wsl" => Walls, Write, [];
@@ -261,6 +263,8 @@ pub const SERVED: &[&str] = &[
     "sandbox_check",
     "sandbox_check_result",
     "sandbox_rules",
+    "sandbox_os_get",
+    "sandbox_os_set",
     "walls_enable_wsl",
     "walls_update_wsl",
     "wsl_open_settings",
@@ -562,12 +566,23 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             "sandbox_rules" => {
                 // `level()` may run the walls' self-test once: off the async threads.
                 tokio::task::spawn_blocking(move || {
-                    let level = level::level();
-                    rules_answer(&args, &level.to_select(), backend_of(level), home().as_deref())
+                    let chat = asking_chat(&args);
+                    let level = if chat.is_empty() { level::level().clone() } else { level::level_for(&chat) };
+                    rules_answer(&args, &level.to_select(), backend_of(&level), home().as_deref())
                 })
                 .await
                 .unwrap_or_else(|error| refusal("invalid", format!("'{name}' stopped: {error}"), None))
             }
+            "sandbox_os_get" => tokio::task::spawn_blocking(move || {
+                let chat = asking_chat(&args);
+                let os = if chat.is_empty() { String::new() } else { level::chosen_os(&chat) };
+                os_get_answer(os, vm_ready())
+            })
+            .await
+            .unwrap_or_else(|error| refusal("invalid", format!("'{name}' stopped: {error}"), None)),
+            "sandbox_os_set" => tokio::task::spawn_blocking(move || os_set_answer(&args, level::choose_os))
+                .await
+                .unwrap_or_else(|error| refusal("invalid", format!("'{name}' stopped: {error}"), None)),
             "walls_enable_wsl" => wsl::enable_wsl().await,
             "walls_update_wsl" | "wsl_open_settings" => match wsl::LocalClick::from_panel(true) {
                 Ok(click) if name == "walls_update_wsl" => wsl::update_wsl(&click).await,
@@ -2194,6 +2209,55 @@ fn rules_answer(args: &Fields, level: &walls::Level, backend: &str, home: Option
     }
 }
 
+// ── the sandbox's OS choice (OS1 `vm::image::BOX_OSES`, OS2 `walls::level::choose_os`) ──
+
+fn os_pc() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// Whether a Linux choice would run in Ducky's VM (`level_for` answering `Vm`): the walls
+/// aren't switched off and the VM is installed with its image. Never wakes the VM.
+// ponytail: mirrors mod.rs's private `vm_req`; call it once it is public.
+fn vm_ready() -> bool {
+    use crate::sandbox::vm::{self, EngineState};
+    !matches!(level::level(), level::Level::Off)
+        && matches!(
+            vm::production().map(|engine| engine.state()),
+            Some(EngineState::Ready | EngineState::Starting | EngineState::Sleeping | EngineState::Stopping)
+        )
+}
+
+/// `sandbox_os_get(chat_id)`: the chat's choice (`""` = this PC's own OS) and the box OSes.
+fn os_get_answer(os: String, vm_ready: bool) -> Value {
+    let choices: Vec<Value> = crate::sandbox::vm::image::BOX_OSES.iter().map(|os| json!({"id": os.id, "label": os.label})).collect();
+    json!({"ok": true, "os": os, "choices": choices, "pc": os_pc(), "vm_ready": vm_ready})
+}
+
+/// `sandbox_os_set(os, chat_id)`: `""` clears, else a box OS id. Starts nothing: the next
+/// command or `sandbox_open` makes the box.
+fn os_set_answer(args: &Fields, save: impl FnOnce(&str, &str) -> Result<(), String>) -> Value {
+    let chat = asking_chat(args);
+    if chat.is_empty() {
+        return refusal("invalid", "Setting a sandbox's OS needs its chat (chat_id).".into(), None);
+    }
+    let os = arg(args, "os").trim().to_string();
+    if !os.is_empty() && crate::sandbox::vm::image::box_os(&os).is_none() {
+        let ids: Vec<&str> = crate::sandbox::vm::image::BOX_OSES.iter().map(|o| o.id).collect();
+        let why = format!("No sandbox OS {os:?}: choose one of {}, or \"\" for this PC's own OS.", ids.join(", "));
+        return refusal("invalid", why, None);
+    }
+    match save(&chat, &os) {
+        Ok(()) => json!({"ok": true, "os": os}),
+        Err(error) => refusal("invalid", error, None),
+    }
+}
+
 // ── the last-healthy comparison (S8.52) ─────────────────────────────────────
 
 /// What the four `sandbox_change_*` methods need from their owners. `changes.rs` itself
@@ -2413,7 +2477,7 @@ mod tests {
         for method in CATALOG {
             // ponytail: S8.52's `sandbox_change_*` and S8.18's VM start/stop wait for their
             // contract entries (api-types' generator).
-            if !method.name.starts_with("sandbox_change_") && !method.name.starts_with("sandbox_vm_st") && !method.name.starts_with("sandbox_volume") && !["sandbox_delete_volumes", "sandbox_compose_apply", "sandbox_compose_services", "sandbox_service_publish", "sandbox_network_join", "sandbox_network_leave", "sandbox_processes", "sandbox_clear"].contains(&method.name) {
+            if !method.name.starts_with("sandbox_change_") && !method.name.starts_with("sandbox_vm_st") && !method.name.starts_with("sandbox_volume") && !["sandbox_delete_volumes", "sandbox_compose_apply", "sandbox_compose_services", "sandbox_service_publish", "sandbox_network_join", "sandbox_network_leave", "sandbox_processes", "sandbox_clear", "sandbox_os_get", "sandbox_os_set"].contains(&method.name) {
                 assert!(contract.contains_key(method.name), "{} is served but not in api_contract.json", method.name);
             }
         }
@@ -3225,6 +3289,53 @@ mod tests {
             machine: Ok(Some(crate::cli::VmState { name: "ducky-1".into(), running, containers: 0, volumes: volumes.iter().map(|v| v.to_string()).collect() })),
             k8s_machine: Ok(None),
         }
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_cannot_set_the_os() {
+        let out = call(api(), "sandbox_os_set", fields(&[("os", json!("ubuntu")), ("chat_id", json!("c1"))]), Caller::Remote).await;
+        assert_eq!(out["code"], "forbidden", "{out}");
+        assert!(methods()["sandbox_os_set"].reach == Reach::ThisPc);
+    }
+
+    #[test]
+    fn the_os_choice_round_trips_through_the_panel() {
+        let saved = std::cell::RefCell::new(HashMap::<String, String>::new());
+        let set = |os: &str| {
+            os_set_answer(&fields(&[("os", json!(os)), ("chat_id", json!("c1"))]), |chat, id| {
+                saved.borrow_mut().insert(chat.into(), id.into());
+                Ok(())
+            })
+        };
+        assert_eq!(set("ubuntu"), json!({"ok": true, "os": "ubuntu"}));
+        let got = os_get_answer(saved.borrow()["c1"].clone(), false);
+        assert_eq!(got["os"], "ubuntu");
+        assert_eq!(set(""), json!({"ok": true, "os": ""}));
+        assert_eq!(saved.borrow()["c1"], "");
+        let no_chat = os_set_answer(&fields(&[("os", json!("ubuntu"))]), |_, _| panic!("saved without a chat"));
+        assert_eq!(no_chat["code"], "invalid");
+    }
+
+    #[test]
+    fn an_unknown_os_is_refused_with_the_choices() {
+        let out = os_set_answer(&fields(&[("os", json!("windows95")), ("chat_id", json!("c1"))]), |_, _| panic!("saved an unknown OS"));
+        assert_eq!(out["code"], "invalid");
+        let error = out["error"].as_str().unwrap_or_default();
+        for os in crate::sandbox::vm::image::BOX_OSES {
+            assert!(error.contains(os.id), "{error} doesn't name {}", os.id);
+        }
+    }
+
+    #[test]
+    fn get_lists_the_box_oses() {
+        let out = os_get_answer(String::new(), true);
+        assert_eq!(out["os"], "");
+        assert_eq!(out["vm_ready"], true);
+        assert!(["windows", "macos", "linux"].contains(&out["pc"].as_str().unwrap_or_default()));
+        let ids: Vec<&str> = out["choices"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+        let want: Vec<&str> = crate::sandbox::vm::image::BOX_OSES.iter().map(|o| o.id).collect();
+        assert_eq!(ids, want);
+        assert!(out["choices"][0]["label"].is_string());
     }
 
     #[tokio::test]
