@@ -24,7 +24,7 @@ mod projects_skill_tests;
 
 use super::builds;
 use super::inventory::{self, Inventory};
-use super::vm::kube_play;
+use super::vm::{kube_play, stacks};
 use super::operations::Operations;
 use super::policy::refusal;
 use crate::api::Api;
@@ -59,6 +59,9 @@ pub fn tools() -> HashMap<&'static str, Run> {
         sandbox_image_build,
         sandbox_kube_apply,
         sandbox_kube_delete,
+        sandbox_stack_up,
+        sandbox_stack_down,
+        sandbox_stack_logs,
     });
     all
 }
@@ -814,6 +817,84 @@ async fn sandbox_kube_delete(args: Value, who: Value) -> Value {
     kube(args, who, false).await
 }
 
+// ── compose stacks (`vm::stacks`): up and down are changes, logs a read ──────────────────────
+
+/// One stack call for the trusted caller: the production store, the chat's live runner and
+/// the containers' volumes (`containers::with_live`). A missing VM, runner or engine answers
+/// `disconnected` with its sentence. Blocks: call from `spawn_blocking`.
+fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, f: impl FnOnce(&stacks::Ctx) -> Value) -> Value {
+    let down = |why: String| agent_reads::failed(&why, "disconnected");
+    let store = match stacks::production() {
+        Ok(store) => store,
+        Err(why) => return down(why),
+    };
+    let runner = match stacks::live_runner(&me.chat) {
+        Ok(runner) => runner,
+        Err(why) => return down(why),
+    };
+    let Some(feed) = scoped_feed() else { return agent_reads::unsupported() };
+    let cap_mb = super::resource_control::budgets().containers.memory_mb;
+    super::containers::with_live(&me.chat, &me.project, sandbox, |live| {
+        let ctx = stacks::Ctx {
+            me,
+            sandbox,
+            feed: feed.as_ref(),
+            previews: agent_actions::previews(),
+            volumes: live.volumes,
+            stacks: store,
+            runner: &runner,
+            caps: super::resource_control::caps_level(),
+            cap_mb,
+            now_ms: agent_reads::now_ms(),
+        };
+        f(&ctx)
+    })
+    .unwrap_or_else(down)
+}
+
+/// A stack tool: the caller (a `conv_id` argument is `untrusted_caller`), the Allow card for
+/// a change, then `stack_call` on a blocking thread.
+async fn stack_tool(args: Value, who: Value, change: Option<String>, f: impl FnOnce(&stacks::Ctx, &Value) -> Value + Send + 'static) -> Value {
+    let me = match changer(&args, &who) {
+        Ok(me) => me,
+        Err(no) => return reply(&args, &no),
+    };
+    let sandbox = match super::paths::sandbox_dir(&me.chat, false) {
+        Ok(dir) => dir,
+        Err(why) => return refused(&args, why),
+    };
+    if let Some(what) = change {
+        let why = approved(&who, &what, &arg_str(&args, "name")).await;
+        if !why.is_empty() {
+            return refused(&args, why);
+        }
+    }
+    let asked = args.clone();
+    let out = tokio::task::spawn_blocking(move || stack_call(&me, &sandbox, |ctx| f(ctx, &asked))).await;
+    reply(&args, &out.unwrap_or_else(|_| agent_reads::failed("The stack tool stopped unexpectedly.", "internal")))
+}
+
+/// `sandbox_stack_up(file, name, revision="")`.
+async fn sandbox_stack_up(args: Value, who: Value) -> Value {
+    let what = format!("Start the stack {} from {}", arg_str(&args, "name"), arg_str(&args, "file"));
+    stack_tool(args, who, Some(what), |ctx, a| stacks::stack_up(ctx, &arg_str(a, "file"), &arg_str(a, "name"), &arg_str(a, "revision"))).await
+}
+
+/// `sandbox_stack_down(name)`: named volumes keep their data.
+async fn sandbox_stack_down(args: Value, who: Value) -> Value {
+    let what = format!("Take down the stack {}", arg_str(&args, "name"));
+    stack_tool(args, who, Some(what), |ctx, a| stacks::stack_down(ctx, &arg_str(a, "name"))).await
+}
+
+/// `sandbox_stack_logs(name, service="", lines=200)`: a read, no card.
+async fn sandbox_stack_logs(args: Value, who: Value) -> Value {
+    stack_tool(args, who, None, |ctx, a| {
+        let lines = a.get("lines").and_then(Value::as_u64).map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
+        stacks::stack_logs(ctx, &arg_str(a, "name"), &arg_str(a, "service"), lines)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -842,6 +923,34 @@ mod tests {
         assert!(super::bases_ok(&["node:22".into(), "ghcr.io/org/app@sha256:ab".into()]).is_ok());
     }
 
+    #[test]
+    fn the_stack_tools_are_listed() {
+        let tools = super::tools();
+        for name in ["sandbox_stack_up", "sandbox_stack_down", "sandbox_stack_logs"] {
+            assert!(tools.contains_key(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stack_tool_refuses_a_spoofed_conv_id() {
+        let tools = super::tools();
+        for name in ["sandbox_stack_up", "sandbox_stack_down", "sandbox_stack_logs"] {
+            let out = said(tools[name](json!({"name": "shop", "file": "work/compose.yaml", "conv_id": "other"}), json!({"conv_id": A_CHAT})).await);
+            assert_eq!(out["code"], "untrusted_caller", "{name}: {out}");
+            assert!(!out.to_string().contains("other"), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stack_logs_without_a_vm_is_disconnected() {
+        let out = said(super::tools()["sandbox_stack_logs"](json!({"name": "shop"}), json!({"conv_id": A_CHAT})).await);
+        assert_eq!(out["ok"], false);
+        // No engine started in a test run: `live_runner` answers NO_VM before anything runs.
+        if crate::sandbox::vm::engine::started().is_none() {
+            assert_eq!(out["code"], "disconnected", "{out}");
+        }
+    }
+
     #[tokio::test]
     async fn kube_apply_without_a_vm_is_disconnected() {
         let out = said(super::tools()["sandbox_kube_apply"](json!({"file": "app.yaml"}), json!({"conv_id": A_CHAT})).await);
@@ -858,7 +967,7 @@ mod tests {
         for name in super::tools().keys() {
             assert!(crate::tools::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
-        assert_eq!(super::tools().len(), 26);
+        assert_eq!(super::tools().len(), 29);
         assert!(super::planned_tools().is_empty());
     }
 
