@@ -34,15 +34,13 @@ pub mod rootless;
 pub mod run_image;
 pub mod shell; // sandbox terminals in the chat's box (S6.5)
 pub mod size;
+pub mod stacks;
 pub mod uninstall;
 pub mod upgrade;
 pub mod windows;
-// Not built yet, waiting on what it imports (see WAITING below): stacks needs sandbox::volumes,
-// which sandbox/mod.rs does not declare yet.
-
 /// Files under `vm/` that stay undeclared until what they import exists.
 #[cfg(test)]
-const WAITING: [&str; 1] = ["stacks"];
+const WAITING: [&str; 0] = [];
 
 pub use contracts::*;
 
