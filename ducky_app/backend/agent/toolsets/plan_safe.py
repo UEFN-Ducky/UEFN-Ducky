@@ -16,6 +16,7 @@ ASK_READ_TOOLS = frozenset({
     "workspace_tree", "workspace_search", "workspace_find", "workspace_file_outline", "view_image",
     "workspace_list_verse_errors", "workspace_editor_get_state",
     "web_search", "web_fetch", "web_video", "web_github", "sandbox_open", "sandbox_look", "sandbox_output", "sandbox_stack_logs",
+    "sandbox_inventory", "sandbox_inspect_service", "sandbox_job_status", "sandbox_events", "sandbox_stats",
     "ducky_health", "ducky_get_tools", "ducky_find_tools", "ducky_find",
     "ducky_get_plan", "ducky_list_plans", "ducky_get_plan_template",
     "ducky_list_plan_templates",
@@ -428,6 +429,12 @@ _BLOCK_EXACT: frozenset[str] = frozenset(
         "meshy_discover_download",
         "meshy_text_to_3d_preview",
         "meshy_rig",
+        # Sandbox changes whose names read like queries (`_preview`) or both read and change.
+        "sandbox_project_preview",
+        "sandbox_container_create",
+        "sandbox_service_action",
+        "sandbox_job_cancel",
+        "sandbox_limits",
     }
 )
 

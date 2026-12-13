@@ -134,6 +134,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_service_job_or_stats_read_keeps_a_limit_and_says_retry_once() {
+        // Jobs answer within seconds and are read back with sandbox_job_status, so none waits by design.
+        for tool in ["sandbox_service_action", "sandbox_container_create", "sandbox_project_preview", "sandbox_job_cancel", "sandbox_events", "sandbox_stats", "sandbox_limits"] {
+            let args = json!({"name": tool, "arguments": {}});
+            assert_eq!(call_limit("ducky_call_tool", inner_name("ducky_call_tool", &args), false), Some(PLUGIN_CALL_LIMIT_S), "{tool}");
+        }
+        // An interrupted log read hears it was stopped and may retry once.
+        let said = timed_out_message("sandbox_events", PLUGIN_CALL_LIMIT_S);
+        assert!(said.starts_with("sandbox_events did not answer within 900 s") && said.contains("call it once more"), "{said}");
+    }
+
     // ponytail: lives here, not in bridge::stuck_watch, because that file is another lane's.
     #[test]
     fn an_image_build_is_not_reported_stuck() {

@@ -345,6 +345,8 @@ const SHELL_DETAIL_TOOLS = new Set([
   "sandbox_launch",
   "sandbox_image_build",
   "sandbox_stack_up",
+  "sandbox_container_create",
+  "sandbox_service_action",
 ]);
 
 const FILE_EDIT_TOOLS = new Set([

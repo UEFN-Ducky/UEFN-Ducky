@@ -28,6 +28,7 @@ pub const ASK_READ_TOOLS: &[&str] = &[
     "workspace_read_file", "workspace_read_files", "workspace_list_dir", "workspace_tree", "workspace_search",
     "workspace_find", "workspace_file_outline", "view_image", "workspace_list_verse_errors", "workspace_editor_get_state",
     "web_search", "web_fetch", "web_video", "web_github", "sandbox_open", "sandbox_look", "sandbox_output", "sandbox_stack_logs",
+    "sandbox_inventory", "sandbox_inspect_service", "sandbox_job_status", "sandbox_events", "sandbox_stats",
     "ducky_health", "ducky_get_tools", "ducky_find_tools", "ducky_find", "ducky_get_plan", "ducky_list_plans", "ducky_get_plan_template",
     "ducky_list_plan_templates", "code_list_errors", "ducky_get_errors", "ducky_read_tool_spill", "ducky_get_status",
     "ducky_get_local_project", "ducky_list_projects", "ducky_list_chats", "ducky_list_archive", "ducky_read_chat",
@@ -446,6 +447,11 @@ mod tests {
         assert_eq!(mode_block_reason("plan", "sandbox_stack_logs"), "");
         assert_eq!(mode_block_reason("ask", "sandbox_stack_logs"), "");
         assert_eq!(mode_block_reason("plan", "sandbox_stack_up"), "blocked in Plan mode: tool is not a verified read operation");
+        assert_eq!(mode_block_reason("plan", "sandbox_stats"), "");
+        assert_eq!(mode_block_reason("ask", "sandbox_inventory"), "");
+        // A change that reads like a query stays refused.
+        assert_eq!(mode_block_reason("plan", "sandbox_project_preview"), "blocked in Plan mode: tool is not a verified read operation");
+        assert_eq!(mode_block_reason("ask", "sandbox_limits"), "blocked in Ask mode: tool is not a verified read operation");
         assert_eq!(mode_block_reason("yolo", "workspace_read_file"), "blocked: invalid agent mode");
     }
 

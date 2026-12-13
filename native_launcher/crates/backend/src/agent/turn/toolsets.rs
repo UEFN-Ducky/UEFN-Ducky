@@ -51,7 +51,8 @@ pub const ASK_READ_TOOLS: &[&str] = &[
     "workspace_read_file", "workspace_read_files", "workspace_list_dir", "workspace_tree", "workspace_search",
     "workspace_find", "workspace_file_outline", "view_image", "workspace_list_verse_errors",
     "workspace_editor_get_state", "web_search", "web_fetch", "web_video", "web_github", "sandbox_open",
-    "sandbox_look", "sandbox_output", "sandbox_stack_logs", "ducky_health", "ducky_get_tools", "ducky_find_tools", "ducky_find",
+    "sandbox_look", "sandbox_output", "sandbox_stack_logs", "sandbox_inventory", "sandbox_inspect_service",
+    "sandbox_job_status", "sandbox_events", "sandbox_stats", "ducky_health", "ducky_get_tools", "ducky_find_tools", "ducky_find",
     "ducky_get_plan", "ducky_list_plans", "ducky_get_plan_template", "ducky_list_plan_templates",
     "code_list_errors", "ducky_get_errors", "ducky_read_tool_spill", "ducky_get_status",
     "ducky_get_local_project", "ducky_list_projects", "ducky_list_chats", "ducky_list_archive",
@@ -126,6 +127,9 @@ const BLOCK_EXACT: &[&str] = &[
     "verse_test_run", "verse_test_add_case", "tester_create_simulation", "tester_run_simulation",
     "simulate_device_event", "metahuman_assemble_uefn", "verse_template_apply", "changeset_revert",
     "ducky_revert_creation", "meshy_discover_download", "meshy_text_to_3d_preview", "meshy_rig",
+    // Sandbox changes whose names read like queries (`_preview`) or both read and change.
+    "sandbox_project_preview", "sandbox_container_create", "sandbox_service_action", "sandbox_job_cancel",
+    "sandbox_limits",
 ];
 
 /// Names agents keep guessing for a tool that has another name.
@@ -400,6 +404,28 @@ mod tests {
         assert!(!is_plan_safe_tool("meshy_rig", &none, &none));
         assert!(!is_plan_safe_tool("blender__set_material", &none, &none));
         assert!(is_plan_safe_tool("discord_read_messages", &none, &none));
+        for read in ["sandbox_inventory", "sandbox_inspect_service", "sandbox_job_status", "sandbox_events", "sandbox_stats", "sandbox_stack_logs"] {
+            assert!(is_plan_safe_tool(read, &none, &none), "{read}");
+        }
+        for change in ["sandbox_project_preview", "sandbox_container_create", "sandbox_service_action", "sandbox_job_cancel", "sandbox_limits", "sandbox_stack_up"] {
+            assert!(!is_plan_safe_tool(change, &none, &none), "{change}");
+        }
+    }
+
+    #[test]
+    fn a_sandbox_change_is_refused_in_ask_and_plan_even_through_the_dispatcher() {
+        let catalog: Catalog = serde_json::from_value(json!({
+            "ducky_call_tool": {}, "sandbox_stats": {}, "sandbox_events": {}, "sandbox_project_preview": {},
+            "sandbox_service_action": {}, "sandbox_limits": {}, "sandbox_job_cancel": {},
+        }))
+        .unwrap();
+        assert_eq!(mode_tool_block_reason("plan", "ducky_call_tool", &json!({"name": "sandbox_stats", "arguments": {"seconds": 10}}), &catalog, false), "");
+        assert_eq!(mode_tool_block_reason("ask", "sandbox_events", &json!({"name": "api"}), &catalog, false), "");
+        for change in ["sandbox_project_preview", "sandbox_service_action", "sandbox_limits", "sandbox_job_cancel"] {
+            let call = json!({"name": change, "arguments": {"name": "api"}});
+            assert!(mode_tool_block_reason("plan", "ducky_call_tool", &call, &catalog, false).starts_with("blocked in Plan mode"), "{change}");
+            assert!(mode_tool_block_reason("ask", change, &json!({}), &catalog, false).starts_with("blocked in Ask mode"), "{change}");
+        }
     }
 
     #[test]
