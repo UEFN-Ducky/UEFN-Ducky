@@ -1,6 +1,7 @@
 //! Live walls checks: escape attempts, VM and images, stacks and clusters, tools inside
-//! the walls, caps and budgets. Every live case is `#[ignore]`: a plain `cargo test`
-//! builds them and runs only the kit's own checks below.
+//! the walls, caps and budgets, connection loops, speed. Every live case is `#[ignore]`:
+//! a plain `cargo test` builds them and runs only the plain checks (this file's `kit` and
+//! `index`, and each module's own).
 //!
 //! # Running a final-test step
 //!
@@ -8,44 +9,44 @@
 //! WALLS_LIVE_STEP=S9.2 cargo test -p backend --test walls_live -- --ignored --exact launch --nocapture
 //! ```
 //!
-//! The launcher runs this binary again with the step's filters (table [`STEPS`]) and
-//! fails when they match no case, when the host is not one the step runs on, or when
-//! the step is a manual one. `WALLS_LIVE_TIMEOUT_MIN` changes its 60-minute limit.
-//! The same filters by hand: `cargo test -p backend --test walls_live -- --ignored native::`.
+//! The launcher lists each of the step's filters ([`STEPS`]) first and fails when one
+//! matches no case, then runs them and fails when nothing ran, when the host is not one
+//! the step runs on, or when the step is manual. `WALLS_LIVE_TIMEOUT_MIN` changes its
+//! 60-minute limit. The same filters by hand:
+//! `cargo test -p backend --test walls_live -- --ignored native::escape::`.
 //!
 //! # Case modules
 //!
-//! Each owner writes `tests/walls_live/<module>.rs`; its live cases are `#[ignore]` and
-//! begin with `support::host_or_skip(..)`. Test names are `<module>::<case>`, so a
-//! module prefix is a filter. Reserved modules ([`RESERVED`]), registered here with
-//! `#[path]` once their file lands:
+//! Test names are `<module>::<case>`; [`MANIFEST`] ties every live case, by prefix, to
+//! its OSes, engine, capability, least case count and cleanup, and `index` checks that
+//! `--list --ignored` agrees with it. The CI workflows select by word ([`CI_WORDS`]).
 //!
-//! | module | cases | name prefixes the filters use |
+//! | module | file | cases |
 //! |---|---|---|
-//! | `native` | native isolation, escape attempts | any |
-//! | `tools` | tools agents use, inside the walls | any |
-//! | `guests` | Linux VM, VM fallback, images | any |
-//! | `services` | stacks, shared networks, Kubernetes files; a real cluster | `files_`, `cluster_` |
-//! | `caps` | container caps and budgets; watchdog, apps budget, cost | `container_`, `budget_`, `watchdog_`, `apps_`, `cost_` |
-//! | `loops` | connection loops (S9.29) | any |
-//! | `speed` | launch performance with the walls on | any |
+//! | `native` | `walls_live/isolation.rs` | level report, refusal, escapes E1–E22 |
+//! | `tools` | `walls_live/tools.rs` | agent tools C1–C14, review checks |
+//! | `guests` | `walls_live/guests.rs` | Linux VM, VM fallback, images |
+//! | `services` | `walls_live/services.rs` | stacks, networks, Kubernetes files; a real cluster |
+//! | `caps` | `walls_live/resources.rs` | budgets and watchdog; `caps::net` connection loops |
+//! | `speed` | `walls_live/speed.rs` | launch speed with the walls on |
 
 #[path = "walls_live/support.rs"]
 mod support;
-// #[path = "walls_live/native.rs"] mod native;
-// #[path = "walls_live/tools.rs"] mod tools;
+#[path = "walls_live/isolation.rs"]
+mod native;
+#[path = "walls_live/tools.rs"]
+mod tools;
 #[path = "walls_live/guests.rs"]
 mod guests;
-// #[path = "walls_live/services.rs"] mod services;
-// #[path = "walls_live/caps.rs"] mod caps;
-// #[path = "walls_live/loops.rs"] mod loops;
-// #[path = "walls_live/speed.rs"] mod speed;
+#[path = "walls_live/services.rs"]
+mod services;
+#[path = "walls_live/resources.rs"]
+mod caps;
+#[path = "walls_live/speed.rs"]
+mod speed;
 
 use std::time::Duration;
 use support::{Host, ANY_HOST};
-
-/// Case modules, in the order above. A filter must start with one of them.
-pub const RESERVED: &[&str] = &["native", "tools", "guests", "services", "caps", "loops", "speed"];
 
 /// One final-test step: where it runs and which cases it runs.
 /// `filters` empty = a manual step (`manual` says what to do instead).
@@ -64,28 +65,74 @@ const fn manual(id: &'static str, title: &'static str, manual: &'static str) -> 
     Step { id, title, hosts: ANY_HOST, filters: &[], manual }
 }
 
-/// The exact filters of S9.2 to S9.20.
+/// The exact filters of S9.2 to S9.20 and S9.29.
 pub const STEPS: &[Step] = &[
-    cases("S9.2", "Escape attempts on this PC", ANY_HOST, &["native::"]),
+    cases("S9.2", "Escape attempts on this PC", ANY_HOST, &["native::escape::"]),
     cases("S9.3", "VM and image checks on this PC", ANY_HOST, &["guests::"]),
-    cases("S9.4", "Walls checks on macOS in CI", &[Host::MacOs], &["native::", "tools::"]),
-    cases("S9.5", "Walls and package checks on Linux in CI", &[Host::Linux], &["native::", "tools::"]),
+    cases("S9.4", "Walls checks on macOS in CI", &[Host::MacOs], &["native::report_level", "native::escape::"]),
+    cases("S9.5", "Walls and package checks on Linux in CI", &[Host::Linux], &["native::report_level", "native::escape::"]),
     manual("S9.6", "One walled chat in a test build", "UI step in a test build of Ducky; no cargo cases"),
     cases("S9.7", "Stack, network and Kubernetes-file checks on this PC", ANY_HOST, &["services::files_"]),
     cases("S9.8", "Real-cluster checks on this PC", ANY_HOST, &["services::cluster_"]),
-    cases("S9.9", "Agent tools inside the walls on this PC", ANY_HOST, &["tools::"]),
-    manual("S9.10", "What GitHub's Windows runners support", "recorded from the runner, not a cargo case"),
+    cases("S9.9", "Agent tools inside the walls on this PC", ANY_HOST, &["tools::c"]),
+    cases("S9.10", "What GitHub's Windows runners support", &[Host::Windows], &["native::report_level", "native::refused_or_vm"]),
     cases("S9.11", "Speed budgets with the walls on", ANY_HOST, &["speed::"]),
     manual("S9.12", "The Sandbox tab in the test build", "UI step in a test build of Ducky; no cargo cases"),
-    manual("S9.13", "The second review's checks on this PC", "runs the second review's list; each item names its own filter"),
+    cases("S9.13", "The second review's checks on this PC", ANY_HOST, &["native::escape::review_", "tools::review_"]),
     manual("S9.14", "Walk the coverage list before the release", "reads the coverage list; no cargo cases"),
     cases("S9.15", "Container cap and budget checks on this PC", ANY_HOST, &["caps::container_", "caps::budget_"]),
-    cases("S9.16", "Container and memory checks on Linux in CI", &[Host::Linux], &["guests::", "caps::container_"]),
-    cases("S9.17", "The Mac's Linux VM and containers on Intel in CI", &[Host::MacOs], &["guests::"]),
-    cases("S9.18", "VM fallback on Windows without native walls in CI", &[Host::Windows], &["guests::"]),
-    cases("S9.19", "Apple silicon hardware coverage", &[Host::MacOs], &["native::", "tools::", "guests::"]),
+    cases("S9.16", "Container and memory checks on Linux in CI", &[Host::Linux], &["guests::", "services::", "caps::container_", "caps::watchdog_"]),
+    cases("S9.17", "The Mac's Linux VM and containers on Intel in CI", &[Host::MacOs], &["guests::", "services::"]),
+    cases("S9.18", "VM fallback on Windows without native walls in CI", &[Host::Windows], &["guests::", "services::files_"]),
+    cases("S9.19", "Apple silicon hardware coverage", &[Host::MacOs], &["native::escape::", "tools::", "guests::"]),
+    // caps::cost_ belongs to the cost owner; until its cases land, `launch` fails S9.20 on it.
     cases("S9.20", "Watchdog, apps budget and cost checks on this PC", ANY_HOST, &["caps::watchdog_", "caps::apps_", "caps::cost_"]),
+    cases("S9.29", "Connection-loop checks on this PC", ANY_HOST, &["sockets"]),
 ];
+
+/// What a group of live cases needs and leaves behind. `samples`: the least number of
+/// cases its prefix must select (fewer is a failure, zero above all).
+pub struct Group {
+    pub prefix: &'static str,
+    pub hosts: &'static [Host],
+    pub engine: &'static str,
+    pub capability: &'static str,
+    pub samples: usize,
+    pub cleanup: &'static str,
+}
+
+const fn group(prefix: &'static str, hosts: &'static [Host], engine: &'static str, capability: &'static str, samples: usize, cleanup: &'static str) -> Group {
+    Group { prefix, hosts, engine, capability, samples, cleanup }
+}
+
+/// Every live case belongs to exactly one group (`index::every_live_case_is_in_the_manifest`).
+pub const MANIFEST: &[Group] = &[
+    group("native::report_level", ANY_HOST, "native walls", "prints the walls level and its reason", 1, "nothing to clear"),
+    group("native::refused_or_vm", ANY_HOST, "native walls or Ducky's VM", "a host without native walls refuses or takes the VM, never unwalled", 1, "its DataRoot"),
+    group("native::escape::", ANY_HOST, "native walls (AppContainer, Seatbelt, Landlock)", "escape attempts E1–E22, a refused start, positives", 39, "its DataRoot; canaries checked intact"),
+    group("tools::c", ANY_HOST, "native walls + sandbox tools in-process", "agent tools C1–C14 (C13 twice)", 15, "child clears its sandbox; parent removes the DataRoot"),
+    group("tools::review_", ANY_HOST, "native walls + sandbox tools in-process", "the second review's tool checks", 8, "child clears its sandbox; parent removes the DataRoot"),
+    group("guests::vm_", ANY_HOST, "Ducky's Linux VM (vm::production)", "VM walls, transfers, timeouts, idle stop; Windows reach-back and drives", 12, "Owned: only the case's OwnerKey resources"),
+    group("guests::images_", ANY_HOST, "Ducky's Linux VM (vm::production)", "owner-aware image delete and cleanup", 3, "Owned: only the case's OwnerKey images"),
+    group("guests::refused_or_vm_", ANY_HOST, "Ducky's Linux VM or none", "refusal names the fix; never unwalled", 2, "its DataRoot"),
+    group("services::files_", ANY_HOST, "Podman machine via Ducky-Backend MCP", "stacks, shared networks, Kubernetes files", 6, "clears its chats' sandboxes, then its DataRoot"),
+    group("services::cluster_", ANY_HOST, "Podman machine + cluster via Ducky-Backend MCP", "real cluster: start, image, hiding, helm, stop", 7, "clears its chats' sandboxes, then its DataRoot"),
+    group("caps::budget_", ANY_HOST, "budgets API (product)", "automatic rows, one row alone, stale shares", 3, "Session shutdown, then its DataRoot"),
+    group("caps::container_", ANY_HOST, "budgets API + container engine", "container cap stops alone, full budget refuses", 2, "Session shutdown, then its DataRoot"),
+    group("caps::apps_", ANY_HOST, "budgets API (apps and terminals)", "an app over its cap stops alone", 1, "Session shutdown, then its DataRoot"),
+    group("caps::watchdog_", ANY_HOST, "Ducky's watchdog", "attribution, low-priority fallback, owned shutdown, history", 4, "Session shutdown, then its DataRoot"),
+    group("caps::net::sockets_", ANY_HOST, "walls relay + watchdog", "connection loops stopped at their cap (bounded: 4,000 or 20 s)", 7, "programs stopped, then its DataRoot"),
+    group("speed::", ANY_HOST, "native walls vs unwalled control", "launch-speed medians of 20 ABBA trials after 2 warmups", 4, "its DataRoot"),
+];
+
+/// Ignored entries that are not live cases: children and helpers other cases start.
+pub const HELPERS: &[&str] = &["launch", "support_sleeper", "::probe_child", "::hog_name", "::hog_child", "::loop_child"];
+
+/// The words the CI workflows pass (each alone on macOS): each must select a live case.
+pub const CI_WORDS: &[&str] = &["report_level", "escape", "tools", "review", "images", "vm", "stacks", "kube", "k8s", "watchdog", "refused_or_vm", "speed", "sockets"];
+/// Words the workflows pass that select nothing, with what selects their cases. Each is
+/// a recorded failure in CI (`tests_matched 0`) until the workflow switches to the fix.
+pub const DEAD_CI_WORDS: &[(&str, &str)] = &[("resources", "caps::")];
 
 /// The libtest arguments that run `step_id`'s live cases, or why it can't run here.
 pub fn launch_args(step_id: &str) -> Result<Vec<String>, String> {
@@ -107,12 +154,24 @@ pub fn count_ran(stdout: &str) -> Result<usize, String> {
     }
 }
 
+/// The ignored live cases `filters` select in this binary (helpers left out).
+pub fn listed(filters: &[&str]) -> Vec<String> {
+    let mut cmd = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+    cmd.args(["--list", "--ignored"]).args(filters);
+    let t = support::run_with_timeout(&mut cmd, Duration::from_secs(120)).expect("list the cases");
+    assert!(t.ok(), "listing failed\n{}", t.text());
+    t.stdout.lines().filter_map(|l| l.trim_end().strip_suffix(": test")).filter(|n| !HELPERS.iter().any(|h| if h.starts_with("::") { n.ends_with(h) } else { n == h })).map(String::from).collect()
+}
+
 /// The final-test launcher (see the top of this file). Ignored so a plain run skips it.
 #[test]
 #[ignore]
 fn launch() {
     let step = std::env::var("WALLS_LIVE_STEP").expect("set WALLS_LIVE_STEP, e.g. S9.2");
     let args = launch_args(&step).unwrap_or_else(|why| panic!("{why}"));
+    for filter in &args[1..] {
+        assert!(!listed(&[filter.as_str()]).is_empty(), "{step}: the filter {filter} matches no case");
+    }
     let minutes = std::env::var("WALLS_LIVE_TIMEOUT_MIN").ok().and_then(|m| m.parse().ok()).unwrap_or(60u64);
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
     cmd.args(&args);
@@ -131,6 +190,62 @@ fn support_sleeper() {
     }
 }
 
+/// Discovery: what `--list --ignored` finds agrees with STEPS, MANIFEST and CI_WORDS.
+mod index {
+    use super::*;
+
+    #[test]
+    fn every_live_case_is_in_the_manifest_once_and_each_group_is_full() {
+        let all = listed(&[]);
+        assert!(!all.is_empty(), "no live case listed");
+        for name in &all {
+            let groups: Vec<&str> = MANIFEST.iter().filter(|g| name.starts_with(g.prefix)).map(|g| g.prefix).collect();
+            assert_eq!(groups.len(), 1, "{name} is in groups {groups:?}; each live case needs exactly one");
+        }
+        for g in MANIFEST {
+            let found = all.iter().filter(|n| n.starts_with(g.prefix)).count();
+            assert!(found >= g.samples, "{}: {found} cases, expected at least {}", g.prefix, g.samples);
+            assert!(!g.hosts.is_empty() && !g.engine.is_empty() && !g.capability.is_empty() && !g.cleanup.is_empty(), "{}", g.prefix);
+        }
+    }
+
+    #[test]
+    fn every_step_selects_live_cases() {
+        for step in STEPS.iter().filter(|s| !s.filters.is_empty()) {
+            let found = listed(step.filters);
+            assert!(!found.is_empty(), "{}: its filters {:?} select no case", step.id, step.filters);
+            for f in step.filters.iter().filter(|f| !f.ends_with("cost_")) {
+                assert!(!listed(&[*f]).is_empty(), "{}: {f} selects no case", step.id);
+            }
+        }
+    }
+
+    #[test]
+    fn s9_29_selects_the_socket_cases() {
+        let step = STEPS.iter().find(|s| s.id == "S9.29").expect("S9.29 in STEPS");
+        let found = listed(step.filters);
+        assert!(found.iter().any(|n| n.contains("::sockets_")), "{found:?}");
+        assert!(found.iter().all(|n| n.starts_with("caps::net::sockets_")), "sockets selects only the loop cases: {found:?}");
+    }
+
+    #[test]
+    fn each_ci_word_selects_live_cases() {
+        for word in CI_WORDS {
+            assert!(!listed(&[*word]).is_empty(), "the CI word {word} selects no case");
+        }
+        for &(word, fix) in DEAD_CI_WORDS {
+            assert!(listed(&[word]).is_empty(), "{word} selects cases again: drop it from DEAD_CI_WORDS");
+            assert!(!listed(&[fix]).is_empty(), "{fix} (for {word}) selects no case");
+        }
+    }
+
+    #[test]
+    fn an_unknown_filter_is_a_failure_not_an_empty_pass() {
+        assert!(listed(&["no_such_case_anywhere"]).is_empty());
+        assert!(count_ran("running 0 tests\n").is_err());
+    }
+}
+
 mod kit {
     use super::*;
     use std::fs;
@@ -145,14 +260,10 @@ mod kit {
     }
 
     #[test]
-    fn every_step_from_s9_2_to_s9_20_has_filters_or_a_reason() {
-        for n in 2..=20 {
-            let id = format!("S9.{n}");
+    fn every_step_has_filters_or_a_reason() {
+        for id in (2..=20).chain([29]).map(|n| format!("S9.{n}")) {
             let step = STEPS.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("{id} missing"));
             assert!(step.filters.is_empty() != step.manual.is_empty(), "{id}: filters xor a manual reason");
-            for f in step.filters {
-                assert!(RESERVED.iter().any(|m| f.strip_prefix(m).is_some_and(|rest| rest.starts_with("::"))), "{id}: {f} names no reserved module");
-            }
         }
         assert!(launch_args("S9.6").unwrap_err().contains("manual"));
         assert!(launch_args("S9.99").is_err());
