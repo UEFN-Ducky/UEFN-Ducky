@@ -185,13 +185,13 @@ jobs:
           CASES = [
               {"case": "walls-interface", "runner": "ubuntu-24.04", "target": "lib", "filters": "sandbox::walls::",
                "ignored": False, "needs": "", "heavy": False, "timeout": 30, "requires": "any Linux"},
-              {"case": "native-22.04", "runner": "ubuntu-22.04", "target": "walls_live", "filters": "report_level escape",
+              {"case": "native-22.04", "runner": "ubuntu-22.04", "target": "walls_live", "filters": "report_level escape speed::leak_",
                "ignored": True, "needs": "cgroup2", "heavy": False, "timeout": 30, "requires": "kernel>=5.13, unprivileged userns"},
-              {"case": "apparmor-24.04", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "report_level escape",
+              {"case": "apparmor-24.04", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "report_level escape speed::leak_",
                "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "kernel>=5.13, AppArmor>=3.0"},
               {"case": "podman-rootless", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "images stacks",
                "ignored": True, "needs": "podman-rootless,cgroup2", "heavy": False, "timeout": 45, "requires": "podman>=4.0 rootless, uidmap"},
-              {"case": "desktop-fixture", "runner": "ubuntu-24.04", "target": "desktop_cases", "filters": "project_ data_ images_",
+              {"case": "desktop-fixture", "runner": "ubuntu-24.04", "target": "desktop_cases", "filters": "project_ data_ images_ soak_",
                "ignored": True, "needs": "podman-rootless,cgroup2", "heavy": False, "timeout": 45, "requires": "podman>=4.0 rootless"},
               {"case": "memcg-fallback", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "caps::container_ caps::watchdog_",
                "ignored": True, "needs": "cgroup2", "heavy": False, "timeout": 30, "requires": "cgroup v2", "no_memcg": "1"},
@@ -224,9 +224,10 @@ jobs:
               assert c["requires"].strip(), f"{n}: required host versions missing"
               c.setdefault("no_memcg", "")
               c.setdefault("may_be_unsupported", False)
-          # walls_live words must select live cases: the harness's CI_WORDS or a MANIFEST prefix,
-          # never a DEAD_CI_WORDS entry, never bare caps:: (it would pull in caps::net::sockets_,
-          # the connection-loop cases that run on a PC only).
+          # walls_live words must select live cases: the harness's CI_WORDS, a MANIFEST prefix, or
+          # a `module::` prefix plus a name start (speed::leak_). Never a DEAD_CI_WORDS entry, never
+          # bare caps:: (it would pull in caps::net::sockets_, the connection-loop cases that run on
+          # a PC only) and never bare speed:: (the speed budgets: shared runners are too noisy).
           harness = Path("native_launcher/crates/backend/tests/walls_live.rs")
           if harness.is_file():
               src = harness.read_text(encoding="utf-8")
@@ -243,7 +244,10 @@ jobs:
                   for w in c["filters"].split():
                       assert w not in dead, f"{c['case']}: {w!r} selects nothing now, use {dead[w]!r}"
                       assert w.rstrip(":") != "caps", f"{c['case']}: bare caps:: also selects caps::net::sockets_"
-                      assert w in ci_words or w in prefixes, f"{c['case']}: {w!r} is not a CI word or manifest prefix"
+                      assert w.rstrip(":") != "speed", f"{c['case']}: bare speed:: runs the speed budgets; use speed::leak_"
+                      assert "sockets" not in w, f"{c['case']}: connection-loop cases run on a PC only"
+                      named = any(p.endswith("::") and re.fullmatch(re.escape(p) + r"[a-z0-9_]+", w) for p in prefixes)
+                      assert w in ci_words or w in prefixes or named, f"{c['case']}: {w!r} is not a CI word or manifest prefix"
           for name, why in DISABLED.items():
               assert name in names, f"disabled case {name} does not exist"
               assert why.strip(), f"disabled case {name} needs a reason"
