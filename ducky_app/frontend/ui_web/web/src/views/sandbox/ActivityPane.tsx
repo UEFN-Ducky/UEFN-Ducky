@@ -1,0 +1,720 @@
+// Sandbox activity: one strip of queued, active and finished jobs (builds, pulls,
+// health checks...), a failure's timeline with logs, build stage, stats and a
+// suggested recovery, and local diagnostics behind a redacted preview.
+//
+// The pane talks only to `ActivityApi`; the app maps it onto the backend methods
+// sandbox_jobs, sandbox_job_cancel, sandbox_timeline and sandbox_diagnostic_preview.
+// Jobs are keyed by id: reopening or reconnecting shows each job once, and a
+// retry carries the failed job's id so the backend can refuse a second launch.
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import styles from "./ActivityPane.module.css";
+
+export type JobPhase = "queued" | "active" | "finished";
+/** How a finished job ended. `oom` is only set when the engine reported it. */
+export type JobOutcome = "ok" | "failed" | "cancelled" | "oom" | "unknown_exit" | "timeout";
+
+export interface ActivityJob {
+  id: string;
+  /** e.g. "build", "pull", "health", "start". */
+  kind: string;
+  label: string;
+  phase: JobPhase;
+  /** Affected service, when the job belongs to one. */
+  service?: string;
+  /** Current or failing stage (a build step, a pull layer). */
+  stage?: string;
+  queuedAt: number;
+  startedAt?: number;
+  endedAt?: number;
+  /** Measured progress; absent means indeterminate. */
+  progress?: { done: number; total: number };
+  outcome?: JobOutcome;
+  exitCode?: number;
+  reasonCode?: string;
+  cancellable?: boolean;
+  /** Retry offer; `expiresAt` (ms) after which the backend refuses it. */
+  retry?: { expiresAt?: number };
+  /** Set on a job started by retrying another job. */
+  retryOf?: string;
+}
+
+export interface JobsReply {
+  jobs: ActivityJob[];
+  /** True when some jobs could not be read: the pane keeps the ones it knew. */
+  partial?: boolean;
+}
+
+export interface TimelineEvent {
+  at: number;
+  kind: "log" | "stage" | "stats" | "state";
+  text: string;
+  service?: string;
+  stage?: string;
+}
+
+export interface TimelineReply {
+  jobId: string;
+  events: TimelineEvent[];
+  /** Spans with no data (the app or the engine was down). */
+  gaps: Array<{ from: number; to: number }>;
+  partial?: boolean;
+}
+
+export interface TimelineFilter {
+  service?: string;
+  /** Only events at or after this time (ms). */
+  since?: number;
+}
+
+export interface DiagnosticPreview {
+  /** Already redacted by the backend; the pane redacts again before showing or copying. */
+  text: string;
+  versions: Record<string, string>;
+  reasonCodes: string[];
+  redactions: number;
+}
+
+export interface PcCheck {
+  items: Array<{ id: string; ok: boolean; text: string; fix?: string }>;
+}
+
+/** Thrown (or rejected) by the API with a machine reason code. */
+export class ActivityApiError extends Error {
+  constructor(
+    public code: "offline" | "retry_expired" | "already_running" | "not_found" | "failed",
+    message: string,
+  ) {
+    super(message);
+    this.name = "ActivityApiError";
+  }
+}
+
+export interface ActivityApi {
+  jobs(signal: AbortSignal): Promise<JobsReply>;
+  cancel(jobId: string, signal: AbortSignal): Promise<void>;
+  /** Idempotent per `jobId`: the backend returns the existing retry if there is one. */
+  retry(jobId: string, signal: AbortSignal): Promise<{ jobId: string }>;
+  timeline(jobId: string, filter: TimelineFilter, signal: AbortSignal): Promise<TimelineReply>;
+  diagnosticPreview(signal: AbortSignal): Promise<DiagnosticPreview>;
+  checkPc(signal: AbortSignal): Promise<PcCheck>;
+}
+
+export interface ActivityPaneProps {
+  api: ActivityApi;
+  /** Poll period in ms; 0 turns polling off (tests refresh by hand). */
+  pollMs?: number;
+  now?: () => number;
+  copy?: (text: string) => Promise<void>;
+  /** Job to select first (a deep link or a failure toast). */
+  initialJobId?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (exported for tests)
+
+const SECRET_PATTERNS: RegExp[] = [
+  /\b(?:sk|pk|ghp|gho|xox[abp])[-_][A-Za-z0-9_-]{8,}/g,
+  /\b(?:token|password|passwd|secret|api[_-]?key|authorization)\s*[:=]\s*\S+/gi,
+  /\bBearer\s+[A-Za-z0-9._~+/-]+=*/g,
+  /[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s]+/g,
+  /\/(?:home|Users)\/[^/\s]+/g,
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+];
+
+/** Strip secrets, user folders and email addresses. Returns the text and how many spans went. */
+export function redact(text: string): { text: string; count: number } {
+  let count = 0;
+  let out = text;
+  for (const re of SECRET_PATTERNS) {
+    out = out.replace(re, () => {
+      count += 1;
+      return "[redacted]";
+    });
+  }
+  return { text: out, count };
+}
+
+export function formatElapsed(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+export function elapsedOf(job: ActivityJob, now: number): number {
+  const from = job.startedAt ?? job.queuedAt;
+  return (job.endedAt ?? now) - from;
+}
+
+/** Percent from measured progress, or null when the job can't measure it. */
+export function progressPercent(job: ActivityJob): number | null {
+  const p = job.progress;
+  if (!p || !(p.total > 0)) return null;
+  return Math.min(100, Math.max(0, Math.round((p.done / p.total) * 100)));
+}
+
+export function isFailure(job: ActivityJob): boolean {
+  return job.phase === "finished" && !!job.outcome && job.outcome !== "ok" && job.outcome !== "cancelled";
+}
+
+export function retryExpired(job: ActivityJob, now: number): boolean {
+  return job.retry?.expiresAt !== undefined && job.retry.expiresAt <= now;
+}
+
+/** What the person can do next. Never a destructive fix: these are suggestions only. */
+export function suggestRecovery(job: ActivityJob): string {
+  if (job.phase === "queued") return "Waiting for a free slot in the budget. Raise the budget or stop another job.";
+  switch (job.outcome) {
+    case "oom":
+      return "It ran out of memory. Raise this service's memory limit or its budget, then Retry.";
+    case "unknown_exit":
+      return `It stopped without saying why${job.exitCode !== undefined ? ` (exit ${job.exitCode})` : ""}. Read the last log lines before retrying.`;
+    case "timeout":
+      return job.kind === "pull"
+        ? "The pull stopped making progress. Check the network or the registry, then Retry."
+        : "It took too long. Check the logs for the stage it stopped on, then Retry.";
+    case "failed":
+      if (job.kind === "health")
+        return "The health check failed; the service may still be running. Open its logs and check the port it listens on.";
+      if (job.kind === "build")
+        return `The build failed${job.stage ? ` at “${job.stage}”` : ""}. Fix that step, then Retry.`;
+      return "It failed. Read the logs, then Retry.";
+    default:
+      return "";
+  }
+}
+
+const PHASE_ORDER: Record<JobPhase, number> = { active: 0, queued: 1, finished: 2 };
+
+/** Merge a jobs reply into what the pane knew: one entry per id; a partial reply keeps unseen jobs (marked stale). */
+export function mergeJobs(
+  known: ReadonlyMap<string, ActivityJob>,
+  reply: JobsReply,
+): { jobs: Map<string, ActivityJob>; stale: Set<string> } {
+  const jobs = new Map<string, ActivityJob>();
+  for (const j of reply.jobs) jobs.set(j.id, j);
+  const stale = new Set<string>();
+  if (reply.partial) {
+    for (const [id, j] of known) {
+      if (!jobs.has(id)) {
+        jobs.set(id, j);
+        stale.add(id);
+      }
+    }
+  }
+  return { jobs, stale };
+}
+
+export function sortJobs(jobs: Iterable<ActivityJob>): ActivityJob[] {
+  return [...jobs].sort(
+    (a, b) =>
+      PHASE_ORDER[a.phase] - PHASE_ORDER[b.phase] ||
+      (b.endedAt ?? b.startedAt ?? b.queuedAt) - (a.endedAt ?? a.startedAt ?? a.queuedAt) ||
+      a.id.localeCompare(b.id),
+  );
+}
+
+export const TIME_WINDOWS = [
+  { id: "all", label: "All", ms: 0 },
+  { id: "5m", label: "Last 5 min", ms: 5 * 60_000 },
+  { id: "15m", label: "Last 15 min", ms: 15 * 60_000 },
+  { id: "1h", label: "Last hour", ms: 60 * 60_000 },
+] as const;
+
+function isAbort(e: unknown): boolean {
+  return (e as Error)?.name === "AbortError";
+}
+
+function errorText(e: unknown): string {
+  if (e instanceof ActivityApiError) {
+    if (e.code === "retry_expired") return "This retry has expired. Start the job again from its page.";
+    if (e.code === "already_running") return "It is already running.";
+    if (e.code === "offline") return "Lost the connection to Ducky.";
+  }
+  return (e as Error)?.message || "Something went wrong.";
+}
+
+function clock(ms: number): string {
+  const d = new Date(ms);
+  return d.toISOString().slice(11, 19);
+}
+
+// ---------------------------------------------------------------------------
+
+type Action = "cancel" | "retry";
+
+export default function ActivityPane({
+  api,
+  pollMs = 2000,
+  now = Date.now,
+  copy = (t) => navigator.clipboard.writeText(t),
+  initialJobId,
+}: ActivityPaneProps) {
+  const [jobs, setJobs] = useState<Map<string, ActivityJob>>(new Map());
+  const [stale, setStale] = useState<Set<string>>(new Set());
+  const [partial, setPartial] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  /** Consecutive failed refreshes: one message with a count, never a stream of toasts. */
+  const [failures, setFailures] = useState(0);
+  const [lastError, setLastError] = useState<string>();
+  const [selectedId, setSelectedId] = useState<string | undefined>(initialJobId);
+  const [pending, setPending] = useState<Map<string, Action>>(new Map());
+  /** Jobs a retry was sent for whose new job hasn't shown up yet (the reply may have been lost). */
+  const [retrySent, setRetrySent] = useState<Set<string>>(new Set());
+  const [notice, setNotice] = useState<string>();
+  const [, tick] = useState(0);
+  const jobsRef = useRef(jobs);
+  jobsRef.current = jobs;
+  const mounted = useRef(new AbortController());
+
+  useEffect(() => {
+    const ac = new AbortController();
+    mounted.current = ac;
+    return () => ac.abort();
+  }, []);
+
+  const refresh = useCallback(async () => {
+    const signal = mounted.current.signal;
+    try {
+      const reply = await api.jobs(signal);
+      if (signal.aborted) return;
+      const merged = mergeJobs(jobsRef.current, reply);
+      jobsRef.current = merged.jobs;
+      setJobs(merged.jobs);
+      setStale(merged.stale);
+      setPartial(!!reply.partial);
+      setFailures(0);
+      setLastError(undefined);
+      setLoaded(true);
+      setRetrySent((s) => {
+        if (!s.size) return s;
+        const seen = new Set([...merged.jobs.values()].map((j) => j.retryOf).filter(Boolean) as string[]);
+        const next = new Set([...s].filter((id) => !seen.has(id)));
+        return next.size === s.size ? s : next;
+      });
+    } catch (e) {
+      if (isAbort(e)) return;
+      setFailures((n) => n + 1);
+      setLastError(errorText(e));
+      setLoaded(true);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void refresh();
+    if (!pollMs) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const loop = () => {
+      timer = setTimeout(async () => {
+        await refresh();
+        tick((n) => n + 1);
+        if (!mounted.current.signal.aborted) loop();
+      }, pollMs);
+    };
+    loop();
+    return () => clearTimeout(timer);
+  }, [refresh, pollMs]);
+
+  // Keep the selection on the same id; drop it when that job is gone.
+  useEffect(() => {
+    if (loaded && selectedId && !jobs.has(selectedId) && !failures) setSelectedId(undefined);
+  }, [jobs, loaded, selectedId, failures]);
+
+  const act = useCallback(
+    async (job: ActivityJob, action: Action) => {
+      if (pending.has(job.id)) return;
+      if (action === "retry" && (retrySent.has(job.id) || [...jobsRef.current.values()].some((j) => j.retryOf === job.id)))
+        return;
+      setPending((p) => new Map(p).set(job.id, action));
+      if (action === "retry") setRetrySent((s) => new Set(s).add(job.id));
+      setNotice(undefined);
+      const signal = mounted.current.signal;
+      try {
+        if (action === "cancel") await api.cancel(job.id, signal);
+        else {
+          const r = await api.retry(job.id, signal);
+          if (!signal.aborted) setSelectedId(r.jobId);
+        }
+      } catch (e) {
+        if (isAbort(e)) return;
+        if (action === "retry" && e instanceof ActivityApiError && e.code !== "offline")
+          setRetrySent((s) => {
+            const n = new Set(s);
+            n.delete(job.id);
+            return n;
+          });
+        setNotice(errorText(e));
+      } finally {
+        if (!signal.aborted) {
+          setPending((p) => {
+            const n = new Map(p);
+            n.delete(job.id);
+            return n;
+          });
+          void refresh();
+        }
+      }
+    },
+    [api, pending, retrySent, refresh],
+  );
+
+  const ordered = useMemo(() => sortJobs(jobs.values()), [jobs]);
+  const selected = selectedId ? jobs.get(selectedId) : undefined;
+  const t = now();
+
+  return (
+    <section className={styles.pane} aria-label="Sandbox activity">
+      <header className={styles.header}>
+        <h3 className={styles.title}>Activity</h3>
+        <button type="button" onClick={() => void refresh()}>
+          Refresh
+        </button>
+      </header>
+
+      {failures > 0 && (
+        <div role="status" className={styles.banner} data-testid="activity-offline">
+          {lastError ?? "Lost the connection to Ducky."} Jobs keep running; showing the last known state.
+          {failures > 1 && <span className={styles.muted}> ({failures} tries)</span>}
+        </div>
+      )}
+      {partial && (
+        <div role="status" className={styles.note} data-testid="activity-partial">
+          Some jobs couldn't be read; greyed rows are from the last full update.
+        </div>
+      )}
+      {notice && (
+        <div role="alert" className={styles.notice}>
+          {notice}
+          <button type="button" className={styles.link} onClick={() => setNotice(undefined)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {loaded && ordered.length === 0 && !failures && <p className={styles.muted}>No jobs yet.</p>}
+
+      <ul className={styles.strip} role="listbox" aria-label="Jobs">
+        {ordered.map((job) => (
+          <JobRow
+            key={job.id}
+            job={job}
+            now={t}
+            stale={stale.has(job.id)}
+            selected={job.id === selectedId}
+            pending={pending.get(job.id)}
+            retryWaiting={retrySent.has(job.id) || ordered.some((j) => j.retryOf === job.id)}
+            onSelect={() => setSelectedId(job.id)}
+            onAction={(a) => void act(job, a)}
+          />
+        ))}
+      </ul>
+
+      {selected && <FailureDetail key={selected.id} api={api} job={selected} now={now} />}
+
+      <Diagnostics api={api} copy={copy} />
+    </section>
+  );
+}
+
+function JobRow({
+  job,
+  now,
+  stale,
+  selected,
+  pending,
+  retryWaiting,
+  onSelect,
+  onAction,
+}: {
+  job: ActivityJob;
+  now: number;
+  stale: boolean;
+  selected: boolean;
+  pending?: Action;
+  retryWaiting: boolean;
+  onSelect(): void;
+  onAction(a: Action): void;
+}) {
+  const pct = progressPercent(job);
+  const expired = retryExpired(job, now);
+  const canRetry = job.phase === "finished" && job.outcome !== "ok" && !!job.retry;
+  return (
+    <li
+      role="option"
+      aria-selected={selected}
+      data-job-id={job.id}
+      data-phase={job.phase}
+      data-stale={stale || undefined}
+      className={`${styles.row} ${selected ? styles.selected : ""} ${stale ? styles.stale : ""}`}
+      onClick={onSelect}
+    >
+      <span className={styles.phase} data-testid="job-phase">
+        {job.phase === "finished" ? (job.outcome ?? "finished") : job.phase}
+      </span>
+      <span className={styles.label}>{job.label}</span>
+      {job.service && <span className={styles.service}>{job.service}</span>}
+      {job.stage && <span className={styles.muted}>{job.stage}</span>}
+      <span className={styles.elapsed} data-testid="job-elapsed">
+        {formatElapsed(elapsedOf(job, now))}
+      </span>
+      {job.phase === "active" &&
+        (pct === null ? (
+          <progress className={styles.progress} aria-label="In progress" />
+        ) : (
+          <progress className={styles.progress} aria-label={`${pct}%`} value={pct} max={100} />
+        ))}
+      <span className={styles.actions} onClick={(e) => e.stopPropagation()}>
+        {job.phase !== "finished" && job.cancellable && (
+          <button type="button" disabled={!!pending} onClick={() => onAction("cancel")}>
+            {pending === "cancel" ? "Cancelling…" : "Cancel"}
+          </button>
+        )}
+        {canRetry && (
+          <button
+            type="button"
+            disabled={!!pending || retryWaiting || expired}
+            title={expired ? "This retry has expired. Start the job again from its page." : undefined}
+            onClick={() => onAction("retry")}
+          >
+            {pending === "retry" || (retryWaiting && !expired) ? "Retrying…" : expired ? "Retry expired" : "Retry"}
+          </button>
+        )}
+      </span>
+    </li>
+  );
+}
+
+function FailureDetail({ api, job, now }: { api: ActivityApi; job: ActivityJob; now: () => number }) {
+  const [service, setService] = useState<string>("");
+  const [windowId, setWindowId] = useState<(typeof TIME_WINDOWS)[number]["id"]>("all");
+  const [timeline, setTimeline] = useState<TimelineReply>();
+  const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    const ac = new AbortController();
+    const win = TIME_WINDOWS.find((w) => w.id === windowId)!;
+    const filter: TimelineFilter = {};
+    if (service) filter.service = service;
+    if (win.ms) filter.since = now() - win.ms;
+    setError(undefined);
+    api.timeline(job.id, filter, ac.signal).then(
+      (r) => setTimeline(r),
+      (e) => {
+        if (!isAbort(e)) setError(errorText(e));
+      },
+    );
+    return () => ac.abort();
+    // `now` is a clock, not an input.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, job.id, service, windowId]);
+
+  const services = useMemo(() => {
+    const s = new Set<string>();
+    if (job.service) s.add(job.service);
+    for (const e of timeline?.events ?? []) if (e.service) s.add(e.service);
+    return [...s].sort();
+  }, [job.service, timeline]);
+
+  // Events and gaps in one time order, so a gap shows exactly where data is missing.
+  const entries = useMemo(() => {
+    if (!timeline) return [];
+    const list: Array<{ at: number; gap?: { from: number; to: number }; event?: TimelineEvent }> = [
+      ...timeline.events.map((event) => ({ at: event.at, event })),
+      ...timeline.gaps.map((gap) => ({ at: gap.from, gap })),
+    ];
+    return list.sort((a, b) => a.at - b.at);
+  }, [timeline]);
+
+  const recovery = suggestRecovery(job);
+  const failed = isFailure(job);
+  return (
+    <div className={styles.detail} data-testid="job-detail" data-job-id={job.id}>
+      <h4 className={styles.detailTitle}>
+        {job.label}
+        {job.service && (
+          <>
+            {" · "}
+            <span className={styles.service} data-testid="detail-service">
+              {job.service}
+            </span>
+          </>
+        )}
+      </h4>
+      {failed && (
+        <dl className={styles.facts}>
+          {job.stage && (
+            <>
+              <dt>Stage</dt>
+              <dd data-testid="detail-stage">{job.stage}</dd>
+            </>
+          )}
+          <dt>Reason</dt>
+          <dd data-testid="detail-reason">
+            {job.outcome === "oom"
+              ? "Out of memory"
+              : job.outcome === "unknown_exit"
+                ? "Unknown exit"
+                : job.outcome === "timeout"
+                  ? "Timed out"
+                  : "Failed"}
+            {job.reasonCode && <code className={styles.code}> {job.reasonCode}</code>}
+            {job.exitCode !== undefined && <span className={styles.muted}> exit {job.exitCode}</span>}
+          </dd>
+        </dl>
+      )}
+      {recovery && (
+        <p className={styles.recovery} data-testid="detail-recovery">
+          {recovery}
+        </p>
+      )}
+
+      <div className={styles.filters}>
+        <label>
+          Service{" "}
+          <select aria-label="Service" value={service} onChange={(e) => setService(e.target.value)}>
+            <option value="">All services</option>
+            {services.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Time{" "}
+          <select aria-label="Time" value={windowId} onChange={(e) => setWindowId(e.target.value as typeof windowId)}>
+            {TIME_WINDOWS.map((w) => (
+              <option key={w.id} value={w.id}>
+                {w.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      {error && <p role="alert">{error}</p>}
+      {timeline?.partial && <p className={styles.note}>Part of this timeline couldn't be read.</p>}
+      {timeline && entries.length === 0 && <p className={styles.muted}>Nothing in this range.</p>}
+      <ol className={styles.timeline} aria-label="Timeline">
+        {entries.map((e, i) =>
+          e.gap ? (
+            <li key={`gap-${i}`} className={styles.gap} data-testid="timeline-gap">
+              No data from {clock(e.gap.from)} to {clock(e.gap.to)}
+            </li>
+          ) : (
+            <li
+              key={`ev-${i}`}
+              data-kind={e.event!.kind}
+              className={`${styles.event} ${e.event!.stage && e.event!.stage === job.stage && failed ? styles.failedStage : ""}`}
+            >
+              <span className={styles.muted}>{clock(e.event!.at)}</span>{" "}
+              {e.event!.service && <span className={styles.service}>{e.event!.service}</span>}{" "}
+              {redact(e.event!.text).text}
+            </li>
+          ),
+        )}
+      </ol>
+    </div>
+  );
+}
+
+function Diagnostics({ api, copy }: { api: ActivityApi; copy: (t: string) => Promise<void> }) {
+  const [preview, setPreview] = useState<{ text: string; count: number; data: DiagnosticPreview }>();
+  const [check, setCheck] = useState<PcCheck>();
+  const [busy, setBusy] = useState<"check" | "preview" | "copy" | null>(null);
+  const [status, setStatus] = useState<string>();
+  const acRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => acRef.current?.abort(), []);
+
+  const run = async <T,>(kind: "check" | "preview", fn: (s: AbortSignal) => Promise<T>, done: (v: T) => void) => {
+    acRef.current?.abort();
+    const ac = new AbortController();
+    acRef.current = ac;
+    setBusy(kind);
+    setStatus(undefined);
+    try {
+      const v = await fn(ac.signal);
+      if (!ac.signal.aborted) done(v);
+    } catch (e) {
+      if (!isAbort(e)) setStatus(errorText(e));
+    } finally {
+      if (!ac.signal.aborted) setBusy(null);
+    }
+  };
+
+  const buildText = (d: DiagnosticPreview) => {
+    const lines = [
+      ...Object.entries(d.versions).map(([k, v]) => `${k}: ${v}`),
+      `reasons: ${d.reasonCodes.join(", ") || "none"}`,
+      "",
+      d.text,
+    ];
+    return redact(lines.join("\n"));
+  };
+
+  return (
+    <div className={styles.diagnostics}>
+      <div className={styles.header}>
+        <button type="button" disabled={busy !== null} onClick={() => void run("check", (s) => api.checkPc(s), setCheck)}>
+          {busy === "check" ? "Checking…" : "Check this PC"}
+        </button>
+        <button
+          type="button"
+          disabled={busy !== null}
+          onClick={() =>
+            void run("preview", (s) => api.diagnosticPreview(s), (d) => {
+              const r = buildText(d);
+              setPreview({ text: r.text, count: r.count + d.redactions, data: d });
+            })
+          }
+        >
+          Copy diagnostics…
+        </button>
+      </div>
+      {status && <p role="alert">{status}</p>}
+      {check && (
+        <ul className={styles.checks} aria-label="PC check">
+          {check.items.map((c) => (
+            <li key={c.id} data-ok={c.ok}>
+              {c.ok ? "✓" : "✗"} {c.text}
+              {!c.ok && c.fix && <span className={styles.muted}> — {c.fix}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {preview && (
+        <div className={styles.preview} role="dialog" aria-label="Diagnostics preview">
+          <p className={styles.muted}>
+            Stays on this PC: nothing is uploaded. {preview.count} private item{preview.count === 1 ? "" : "s"} hidden.
+          </p>
+          <pre className={styles.pre} data-testid="diag-preview">
+            {preview.text}
+          </pre>
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={async () => {
+              setBusy("copy");
+              try {
+                await copy(preview.text);
+                setStatus("Copied.");
+                setPreview(undefined);
+              } catch (e) {
+                setStatus(errorText(e));
+              } finally {
+                setBusy(null);
+              }
+            }}
+          >
+            Copy
+          </button>
+          <button type="button" onClick={() => setPreview(undefined)}>
+            Close
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
