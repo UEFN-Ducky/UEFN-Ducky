@@ -177,6 +177,24 @@ def test_no_gate_job_may_fail_softly():
         assert builds.release_result([{"name": f"{shown} / walls summary", "conclusion": "failure"}])[0] == "failed"
 
 
+def test_the_linux_gate_runs_native_walls_on_both_arches_with_tools():
+    """S9.5 in the release: x86_64 and aarch64 native cases with report_level escape tools and
+    the leak set, and the AppArmor userns check (Missing, then Native)."""
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-tests.yml").read_text(encoding="utf-8"))
+    plan = next(s for s in doc["jobs"]["walls-plan"]["steps"] if s.get("id") == "plan")["run"]
+    rows = {m.group(1): m.group(0) for m in re.finditer(r'\{"case": "([a-z0-9.-]+)".*?\}', plan, re.S)}
+    for case, runner in (("native-22.04", "ubuntu-22.04"), ("apparmor-24.04", "ubuntu-24.04"), ("native-24.04-arm", "ubuntu-24.04-arm")):
+        assert f'"runner": "{runner}"' in rows[case], case
+        assert '"filters": "report_level escape tools speed::leak_"' in rows[case], case
+        assert '"heavy": False' in rows[case] and "may_be_unsupported" not in rows[case], case  # must run in a release
+    for case in ("apparmor-24.04", "native-24.04-arm"):
+        assert '"userns_check": True' in rows[case], case
+    steps = [s.get("name") for s in doc["jobs"]["walls"]["steps"]]
+    assert steps.index("AppArmor userns levels") < steps.index("Tests") < steps.index("Cleanup")
+
+
 def test_gate_jobs_get_no_secrets():
     import yaml
 

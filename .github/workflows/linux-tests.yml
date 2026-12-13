@@ -10,6 +10,7 @@
 #   walls-interface   any Linux
 #   native-22.04      kernel >= 5.13 (Landlock), unprivileged user namespaces
 #   apparmor-24.04    kernel >= 5.13, AppArmor >= 3.0 restricting unprivileged userns
+#   native-24.04-arm  the same on aarch64 (ubuntu-24.04-arm)
 #   podman-rootless   podman >= 4.0 rootless, uidmap, cgroup v2
 #   desktop-fixture   podman >= 4.0 rootless (S9.21-24 project_/data_/images_)
 #   memcg-fallback    cgroup v2, memory controller withheld on purpose (watchdog holds the cap)
@@ -185,10 +186,14 @@ jobs:
           CASES = [
               {"case": "walls-interface", "runner": "ubuntu-24.04", "target": "lib", "filters": "sandbox::walls::",
                "ignored": False, "needs": "", "heavy": False, "timeout": 30, "requires": "any Linux"},
-              {"case": "native-22.04", "runner": "ubuntu-22.04", "target": "walls_live", "filters": "report_level escape speed::leak_",
+              {"case": "native-22.04", "runner": "ubuntu-22.04", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
                "ignored": True, "needs": "cgroup2", "heavy": False, "timeout": 30, "requires": "kernel>=5.13, unprivileged userns"},
-              {"case": "apparmor-24.04", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "report_level escape speed::leak_",
-               "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "kernel>=5.13, AppArmor>=3.0"},
+              {"case": "apparmor-24.04", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
+               "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "kernel>=5.13, AppArmor>=3.0",
+               "userns_check": True},
+              {"case": "native-24.04-arm", "runner": "ubuntu-24.04-arm", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
+               "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "aarch64, kernel>=5.13, AppArmor>=3.0",
+               "userns_check": True},
               {"case": "podman-rootless", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "images stacks",
                "ignored": True, "needs": "podman-rootless,cgroup2", "heavy": False, "timeout": 45, "requires": "podman>=4.0 rootless, uidmap"},
               {"case": "desktop-fixture", "runner": "ubuntu-24.04", "target": "desktop_cases", "filters": "project_ data_ images_ soak_",
@@ -224,6 +229,16 @@ jobs:
               assert c["requires"].strip(), f"{n}: required host versions missing"
               c.setdefault("no_memcg", "")
               c.setdefault("may_be_unsupported", False)
+              c.setdefault("userns_check", False)
+              words = c["filters"].split()
+              if c["target"] == "walls_live" and "report_level" in words:
+                  # S9.5: every native case runs the escape, tools and leak sets.
+                  assert {"escape", "tools", "speed::leak_"} <= set(words), f"{n}: a native case needs escape tools speed::leak_"
+              if c["userns_check"]:
+                  assert "apparmor" in c["needs"] and "report_level" in words, f"{n}: the userns check needs AppArmor and report_level"
+          arches = {c["runner"].endswith("-arm") for c in CASES if "report_level" in c["filters"].split()}
+          assert arches == {False, True}, "S9.5: native cases on both x86_64 and aarch64"
+          assert any(c["userns_check"] for c in CASES), "S9.5: the AppArmor userns check (Missing, then Native) has a case"
           # walls_live words must select live cases: the harness's CI_WORDS, a MANIFEST prefix, or
           # a `module::` prefix plus a name start (speed::leak_). Never a DEAD_CI_WORDS entry, never
           # bare caps:: (it would pull in caps::net::sockets_, the connection-loop cases that run on
@@ -297,6 +312,7 @@ jobs:
       IGNORED: ${{ matrix.ignored }}
       NEEDS: ${{ matrix.needs }}
       HEAVY: ${{ matrix.heavy }}
+      USERNS_CHECK: ${{ matrix.userns_check }}
       REQUIRES: ${{ matrix.requires }}
       MAY_BE_UNSUPPORTED: ${{ matrix.may_be_unsupported }}
       DUCKY_WALLS_CASE: ${{ matrix.case }}
@@ -315,6 +331,10 @@ jobs:
           echo "STARTED_AT=$(date -u +%FT%TZ)" >> "$GITHUB_ENV"
           echo "DUCKY_WALLS_TMP=$RUNNER_TEMP/ducky-walls" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/ducky-walls"
+
+      # The Result and Verdict steps' Python, the same on the x86_64 and aarch64 images.
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
 
       # Before anything is built: does this runner have what the case needs? A missing piece is
       # written down as the limitation and no test starts (an unsupported case is never a pass).
@@ -355,6 +375,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libwayland-dev libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev
+          # What the .deb depends on for native walls: MXC runs the first bwrap on PATH.
+          sudo apt-get install -y bubblewrap slirp4netns uidmap iptables
           if [[ ",$NEEDS," == *",kvm,"* ]]; then sudo apt-get install -y qemu-system-x86 qemu-utils; fi
       - uses: dtolnay/rust-toolchain@master
         if: steps.probe.outputs.supported == 'true'
@@ -378,6 +400,28 @@ jobs:
           echo "listed=$n" >> "$GITHUB_OUTPUT"
           [ "$n" -gt 0 ] || echo "::error::$CASE: '$FILTERS' in $TARGET lists no tests (missing case)"
 
+      # S9.5 userns: with kernel.apparmor_restrict_unprivileged_userns=1 and no profile loaded
+      # report_level says Missing (the AppArmor fix); with uefn-ducky-bwrap loaded, Native.
+      # The profile stays loaded for the cases below; Cleanup unloads it.
+      - name: AppArmor userns levels
+        id: userns
+        if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.userns_check
+        env:
+          PROFILE: build/linux/apparmor/uefn-ducky-bwrap
+        run: |
+          [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] \
+            || { echo "::error::$CASE: kernel.apparmor_restrict_unprivileged_userns is not 1 here"; exit 1; }
+          sudo apparmor_parser -R "$PROFILE" 2>/dev/null || true
+          if sudo aa-status | grep -qw uefn-ducky-bwrap; then echo "::error::uefn-ducky-bwrap still loaded"; exit 1; fi
+          level() {
+            WALLS_LIVE_EXPECT_LEVEL=$1 WALLS_LIVE_EXPECT_REASON=$2 cargo test --manifest-path native_launcher/Cargo.toml \
+              -p backend --test walls_live -- --ignored --exact native::report_level --nocapture
+          }
+          level Missing AppArmor
+          sudo apparmor_parser -r "$PROFILE"
+          sudo aa-status | grep -qw uefn-ducky-bwrap || { echo "::error::uefn-ducky-bwrap did not load"; exit 1; }
+          level Native ""
+
       - name: Tests
         id: run
         if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0'
@@ -397,8 +441,10 @@ jobs:
           fi
           pkill -f qemu-system; pkill -f Ducky-Backend
           rm -rf "$DUCKY_WALLS_TMP"
+          if [ "$USERNS_CHECK" = true ]; then sudo apparmor_parser -R build/linux/apparmor/uefn-ducky-bwrap 2>/dev/null; fi
           sleep 2
           left=""
+          [ "$USERNS_CHECK" = true ] && sudo aa-status 2>/dev/null | grep -qw uefn-ducky-bwrap && left="$left apparmor-profile"
           command -v podman >/dev/null && [ -n "$(podman ps -aq)" ] && left="$left containers"
           pgrep -f qemu-system >/dev/null && left="$left vm"
           pgrep -f Ducky-Backend >/dev/null && left="$left backend"
@@ -417,6 +463,7 @@ jobs:
           LIMITATION: ${{ steps.probe.outputs.limitation }}
           LISTED: ${{ steps.list.outputs.listed }}
           RUN: ${{ steps.run.outcome }}
+          USERNS: ${{ steps.userns.outcome }}
           CLEANUP: ${{ steps.cleanup.outcome }}
         run: |
           import datetime, json, os, platform, shutil, subprocess
@@ -442,6 +489,9 @@ jobs:
               status = "missing"
           else:
               status = {"success": "passed", "failure": "failed", "cancelled": "cancelled"}.get(e.get("RUN"), "failed")
+          userns = e.get("USERNS") or "skipped"
+          if e.get("USERNS_CHECK") == "true" and status == "passed" and userns != "success":
+              status = "failed"  # the Missing-then-Native check is part of the case
           osr = dict(l.split("=", 1) for l in (read("/etc/os-release") or "").splitlines() if "=" in l)
           result = {
               "schema": "ducky-walls-ci/1",
@@ -453,6 +503,7 @@ jobs:
               "target": e["TARGET"],
               "filters": e["FILTERS"].split(),
               "tests_listed": listed,
+              "userns_levels": {"success": "Missing then Native"}.get(userns, userns) if e.get("USERNS_CHECK") == "true" else None,
               "cleanup": "ok" if e.get("CLEANUP") == "success" else "failed",
               "requires": e["REQUIRES"],
               "may_be_unsupported": e.get("MAY_BE_UNSUPPORTED") == "true",

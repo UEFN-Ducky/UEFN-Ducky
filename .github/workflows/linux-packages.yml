@@ -114,7 +114,9 @@ jobs:
       - run: bash build/linux/aur/ci_test.sh "$(find artifact -name 'UEFN-Ducky-*-x86_64.AppImage' | head -n1)"
 
   # The recipes declare what the walls need on a user's PC (podman, uidmap, AppArmor profile,
-  # qemu for the VM fallback): the metadata tests named for them, at the pinned commit.
+  # qemu for the VM fallback): the metadata tests named for them, at the pinned commit. Then
+  # (S9.5) the .deb built from `run_id`'s one-dir build is installed on the runner itself (a
+  # container can't load a profile) and aa-status must list uefn-ducky-bwrap.
   walls-metadata:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.walls }}
     runs-on: ubuntu-24.04
@@ -122,6 +124,7 @@ jobs:
     env:
       COMMIT: ${{ inputs.commit }}
       CASE: package-metadata
+      RUN_ID: ${{ inputs.run_id }}
       FILTERS: "walls or sandbox or podman or apparmor or qemu"
       SUITES: build/linux/deb build/linux/rpm build/linux/flatpak build/linux/aur
     steps:
@@ -143,7 +146,13 @@ jobs:
       - name: Runner capabilities
         id: probe
         run: |
-          if [ -d build/linux/deb ] && python -m pip install pytest pytest-timeout pyyaml; then
+          if [ -z "$RUN_ID" ]; then
+            echo "supported=false" >> "$GITHUB_OUTPUT"
+            echo "limitation=no run_id: the built .deb is not available (start with -f run_id=<linux-appimage run>)" >> "$GITHUB_OUTPUT"
+          elif [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" != Y ]; then
+            echo "supported=false" >> "$GITHUB_OUTPUT"
+            echo "limitation=AppArmor is not enabled in this kernel" >> "$GITHUB_OUTPUT"
+          elif [ -d build/linux/deb ] && python -m pip install pytest pytest-timeout pyyaml; then
             echo "supported=true" >> "$GITHUB_OUTPUT"
           else
             echo "supported=false" >> "$GITHUB_OUTPUT"
@@ -167,11 +176,41 @@ jobs:
         # shellcheck disable=SC2086
         run: python -m pytest $SUITES -q -p no:cacheprovider -k "$FILTERS"
 
-      # Mandatory on every outcome: the recipe tests write only under the checkout.
+      - uses: actions/download-artifact@v4
+        if: steps.probe.outputs.supported == 'true'
+        with:
+          name: uefn-ducky-linux-x86_64
+          path: ${{ runner.temp }}/walls-deb/artifact
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+
+      # S9.5 package check: postinst puts the rule in /etc/apparmor.d and loads it.
+      - name: Install the .deb and list its AppArmor profile
+        id: deb
+        if: steps.probe.outputs.supported == 'true'
+        run: |
+          w="$RUNNER_TEMP/walls-deb"
+          mkdir -p "$w/build"
+          tar -C "$w/build" -xf "$w/artifact/uefn-ducky.tar"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apparmor apparmor-utils
+          bash build/linux/deb/build_deb.sh 1.0.0 amd64 "$w/build/uefn-ducky" "$w/out"
+          sudo apt-get install -y "$w/out/uefn-ducky_1.0.0_amd64.deb"
+          test -f /etc/apparmor.d/uefn-ducky-bwrap || { echo "::error::postinst did not install /etc/apparmor.d/uefn-ducky-bwrap"; exit 1; }
+          sudo aa-status | tee "$w/aa-status.txt"
+          grep -qw uefn-ducky-bwrap "$w/aa-status.txt" || { echo "::error::aa-status does not list uefn-ducky-bwrap"; exit 1; }
+
+      # Mandatory on every outcome: the recipe tests write only under the checkout; the .deb
+      # is purged and its profile must be gone from the kernel and /etc/apparmor.d.
       - name: Cleanup
         id: cleanup
         if: always()
         run: |
+          if dpkg -s uefn-ducky >/dev/null 2>&1; then sudo apt-get remove -y --purge uefn-ducky; fi
+          rm -rf "$RUNNER_TEMP/walls-deb"
+          if [ -e /etc/apparmor.d/uefn-ducky-bwrap ] || sudo aa-status 2>/dev/null | grep -qw uefn-ducky-bwrap; then
+            echo "::error::$CASE left the uefn-ducky-bwrap profile behind"; exit 1
+          fi
           git clean -fdxq -- build/linux
           [ -z "$(git status --porcelain --ignored -- build/linux)" ] || { echo "::error::$CASE left files in build/linux"; exit 1; }
 
@@ -183,6 +222,7 @@ jobs:
           LIMITATION: ${{ steps.probe.outputs.limitation }}
           LISTED: ${{ steps.list.outputs.listed }}
           RUN: ${{ steps.run.outcome }}
+          DEB: ${{ steps.deb.outcome }}
           CLEANUP: ${{ steps.cleanup.outcome }}
         run: |
           import datetime, json, os, platform, sys
@@ -196,6 +236,9 @@ jobs:
               status = "missing"
           else:
               status = {"success": "passed", "failure": "failed", "cancelled": "cancelled"}.get(e.get("RUN"), "failed")
+          deb = e.get("DEB") or "skipped"
+          if status == "passed" and deb != "success":
+              status = "failed"  # the installed .deb's profile is part of the case
           osr = dict(l.split("=", 1) for l in Path("/etc/os-release").read_text().splitlines() if "=" in l)
           result = {
               "schema": "ducky-walls-ci/1",
@@ -207,6 +250,7 @@ jobs:
               "target": "pytest",
               "filters": [e["FILTERS"]],
               "tests_listed": listed,
+              "deb_profile": {"success": "uefn-ducky-bwrap loaded"}.get(deb, deb),
               "cleanup": "ok" if e.get("CLEANUP") == "success" else "failed",
               "requires": "ubuntu-24.04, Python 3.13",
               "may_be_unsupported": False,
