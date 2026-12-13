@@ -241,6 +241,81 @@ pub fn job_json(job: &Job, grant: Option<&str>) -> Value {
     })
 }
 
+// ---------------------------------------------------------------- service jobs → podman
+
+/// One `service` job (from [`submit`] or `agent_actions`) as the `podman` jobs that do it, in
+/// order. Pure. Every compose call is pinned to the owner's project
+/// (`stacks::project_name(chat, sandbox)`), so another chat's same-named service is never
+/// reached. The checked compose payload goes where `stacks` keeps it (its checked copy,
+/// `-f <root>/checked/<sha256>.json`; the caller stores it with `Stacks::store_checked`
+/// first). The job's environment (`DUCKY_REGISTRY_GRANT`) is carried as is and never becomes
+/// an argument. Like `stacks`, nothing builds or pulls implicitly and `down` never takes `-v`.
+pub fn service_jobs(job: &JobSpec, owner: &OwnerKey) -> Result<Vec<JobSpec>, String> {
+    use super::vm::build::{build_args, image_name};
+    use super::vm::run_image::image_ok;
+    use super::vm::stacks::{default_root, project_name};
+    use sha2::{Digest, Sha256};
+
+    if job.program != "service" {
+        return Err(format!("not a service job: {}", job.program));
+    }
+    let (verb, svc, rest) = match job.args.as_slice() {
+        [verb, svc, rest @ ..] => (verb.as_str(), svc.as_str(), rest),
+        _ => return Err("a service job needs a verb and a service".into()),
+    };
+    if !NAME.is_match(svc) {
+        return Err(format!("{svc:?} is not a service name"));
+    }
+    let podman = |args: Vec<String>| JobSpec { program: "podman".into(), args, cwd: job.cwd.clone(), env: job.env.clone(), timeout: job.timeout };
+    let project = project_name(&owner.chat, &owner.sandbox);
+    let compose = |file: Option<&str>, tail: &[&str]| {
+        let mut args = vec!["compose".to_string(), "-p".into(), project.clone()];
+        if let Some(f) = file {
+            args.extend(["-f".to_string(), f.to_string()]);
+        }
+        args.extend(tail.iter().map(|s| s.to_string()));
+        args
+    };
+    // The checked copy `submit` appended (a JSON model), as stacks stores it.
+    let checked = rest.last().filter(|a| a.starts_with('{')).map(|payload| {
+        let digest: String = Sha256::digest(payload.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        default_root().join("checked").join(format!("{digest}.json")).to_string_lossy().into_owned()
+    });
+    let up = |extra: &[&str]| {
+        let mut tail = vec!["up", "-d", "--no-build", "--pull", "never"];
+        tail.extend_from_slice(extra);
+        tail.push(svc);
+        compose(checked.as_deref(), &tail)
+    };
+    let build = || -> Result<JobSpec, String> {
+        if job.cwd.is_none() {
+            return Err(format!("{verb} {svc}: a build needs the project folder as the job's cwd"));
+        }
+        Ok(podman(build_args(&image_name(owner, svc), None, ".", rest.iter().any(|a| a == "--no-cache"))))
+    };
+    Ok(match verb {
+        "up" => vec![podman(up(&[]))],
+        "recover" => vec![podman(compose(None, &["up", "-d", "--no-build", "--pull", "never", svc]))],
+        "update" => vec![podman(up(&["--force-recreate", "--no-deps"]))],
+        "start" | "stop" | "restart" => vec![podman(compose(None, &[verb, svc]))],
+        "down" if svc == owner.sandbox => vec![podman(compose(None, &["down", "--remove-orphans"]))],
+        "down" => vec![podman(compose(None, &["rm", "--stop", "--force", svc]))],
+        "pull" => {
+            let reference = rest.first().map_or(svc, String::as_str);
+            image_ok(reference)?;
+            vec![podman(vec!["pull".into(), reference.into()])]
+        }
+        "build" => vec![build()?],
+        "create" | "rebuild" if rest.first().is_some_and(|a| a == "--files") => {
+            vec![build()?, podman(compose(None, &["up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--no-deps", svc]))]
+        }
+        "create" | "rebuild" => return Err(format!("{verb} {svc} from an image: no builder on main turns an image into this project's service (containers::create_args needs its spec)")),
+        "transfer" => return Err(format!("transfer {svc}: image archives go through image_archive's ImageStore, not podman arguments")),
+        "cluster-start" => return Err(format!("cluster-start {svc}: clusters are kind clusters run by vm::cluster::ClusterMachine, not podman")),
+        other => return Err(format!("unknown service verb {other:?}")),
+    })
+}
+
 // ---------------------------------------------------------------- read-only inspection
 
 /// A Podman call whose stdout is streamed. Production is [`CommandPodman`].
@@ -776,6 +851,106 @@ mod tests {
         assert_eq!(out, again);
         assert_eq!(eng.s().runs, ["update api", "up api"]);
         assert_eq!(eng.gen("db"), 1);
+    }
+
+    // --- service jobs → podman ----------------------------------------------------------
+
+    fn svc_job(args: &[&str], cwd: Option<&str>, env: &[(&str, &str)]) -> JobSpec {
+        JobSpec {
+            program: "service".into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            cwd: cwd.map(str::to_string),
+            env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            timeout: Duration::from_secs(60),
+        }
+    }
+
+    fn shop() -> OwnerKey {
+        OwnerKey::new("chat-1", "shop")
+    }
+
+    fn p() -> String {
+        crate::sandbox::vm::stacks::project_name("chat-1", "shop")
+    }
+
+    #[test]
+    fn every_verb_maps_to_podman_jobs() {
+        let compose = |tail: &[&str]| [&["compose", "-p", p().as_str()][..], tail].concat().iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let one = |args: &[&str], cwd: Option<&str>| service_jobs(&svc_job(args, cwd, &[]), &shop()).unwrap();
+        let cases: Vec<(Vec<JobSpec>, Vec<Vec<String>>)> = vec![
+            (one(&["up", "db"], None), vec![compose(&["up", "-d", "--no-build", "--pull", "never", "db"])]),
+            (one(&["start", "db"], None), vec![compose(&["start", "db"])]),
+            (one(&["stop", "db"], None), vec![compose(&["stop", "db"])]),
+            (one(&["restart", "db"], None), vec![compose(&["restart", "db"])]),
+            (one(&["recover", "db"], None), vec![compose(&["up", "-d", "--no-build", "--pull", "never", "db"])]),
+            (one(&["update", "api"], None), vec![compose(&["up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--no-deps", "api"])]),
+            (one(&["down", "api"], None), vec![compose(&["rm", "--stop", "--force", "api"])]),
+            (one(&["down", "shop"], None), vec![compose(&["down", "--remove-orphans"])]),
+            (one(&["pull", "cache", "redis:7"], None), vec![vec!["pull".into(), "redis:7".into()]]),
+        ];
+        for (jobs, want) in cases {
+            assert!(jobs.iter().all(|j| j.program == "podman" && j.timeout == Duration::from_secs(60)));
+            assert_eq!(jobs.iter().map(|j| j.args.clone()).collect::<Vec<_>>(), want);
+        }
+        assert!(cases_flat_has_no_volume_flag(&one(&["down", "shop"], None)));
+
+        let image = crate::sandbox::vm::build::image_name(&shop(), "api");
+        let build = one(&["build", "api", "--no-cache"], Some("/sandbox/work/shop"));
+        assert_eq!(build[0].args, crate::sandbox::vm::build::build_args(&image, None, ".", true));
+        let rebuild = one(&["rebuild", "api", "--files", "Dockerfile"], Some("/sandbox/work/shop"));
+        assert_eq!(rebuild.len(), 2);
+        assert_eq!(rebuild[0].args[0], "build");
+        assert_eq!(rebuild[1].args, compose(&["up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--no-deps", "api"]));
+
+        // The checked compose copy is read from stacks' store, never passed inline.
+        let payload = r#"{"name":"shop","services":{"db":{"image":"postgres:17"}}}"#;
+        let up = one(&["up", "db", payload], None);
+        let f = up[0].args.iter().position(|a| a == "-f").expect("-f");
+        assert!(up[0].args[f + 1].ends_with(".json") && !up[0].args.iter().any(|a| a.contains("postgres")));
+
+        // Verbs whose builder isn't podman arguments on main: refused, naming the verb.
+        for args in [&["transfer", "img"][..], &["cluster-start", "kind"], &["create", "web", "--image", "web:1"], &["build", "api"]] {
+            let err = service_jobs(&svc_job(args, None, &[]), &shop()).unwrap_err();
+            assert!(err.contains(args[0]), "{err}");
+        }
+    }
+
+    fn cases_flat_has_no_volume_flag(jobs: &[JobSpec]) -> bool {
+        jobs.iter().all(|j| !j.args.iter().any(|a| a == "-v" || a == "--volumes" || a == "--rmi"))
+    }
+
+    #[test]
+    fn the_grant_never_reaches_the_arguments() {
+        let env = [("DUCKY_REGISTRY_GRANT", "g-secret-7")];
+        for args in [&["pull", "cache", "redis:7"][..], &["up", "db"], &["build", "api"]] {
+            let jobs = service_jobs(&svc_job(args, Some("/sandbox/work/shop"), &env), &shop()).unwrap();
+            for j in &jobs {
+                assert!(!j.args.iter().any(|a| a.contains("g-secret-7")), "{:?}", j.args);
+                assert_eq!(j.env, vec![("DUCKY_REGISTRY_GRANT".to_string(), "g-secret-7".to_string())]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_verb_is_refused() {
+        for args in [&["exec", "db", "sh"][..], &["down -v", "db"], &["rm", "db"]] {
+            let err = service_jobs(&svc_job(args, None, &[]), &shop()).unwrap_err();
+            assert!(err.contains(args[0]), "{err}");
+        }
+        assert!(service_jobs(&svc_job(&["stop", "--all"], None, &[]), &shop()).is_err(), "a flag is not a service");
+        let mut not_service = svc_job(&["stop", "db"], None, &[]);
+        not_service.program = "podman".into();
+        assert!(service_jobs(&not_service, &shop()).is_err());
+    }
+
+    #[test]
+    fn an_agents_stop_reaches_only_its_owners_service() {
+        let a = service_jobs(&svc_job(&["stop", "db"], None, &[]), &OwnerKey::new("chat-a", "shop")).unwrap();
+        let b = service_jobs(&svc_job(&["stop", "db"], None, &[]), &OwnerKey::new("chat-b", "shop")).unwrap();
+        let pa = crate::sandbox::vm::stacks::project_name("chat-a", "shop");
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].args, ["compose", "-p", pa.as_str(), "stop", "db"]);
+        assert_ne!(a[0].args[2], b[0].args[2], "same service name, other chat: another project");
     }
 
     // --- inspection ----------------------------------------------------------------------
