@@ -92,6 +92,8 @@ pub fn machine_env(data: &Path, podman_bin: &Path) -> Vec<(String, String)> {
     vec![
         ("USERPROFILE".into(), at("home")),
         ("HOME".into(), at("home")),
+        // podman-connections.json lives in %APPDATA%\containers (S1.13): never the person's.
+        ("APPDATA".into(), at("appdata")),
         ("XDG_DATA_HOME".into(), at("data")),
         ("TEMP".into(), at("temp")),
         ("TMP".into(), at("temp")),
@@ -168,7 +170,8 @@ impl Podman {
     /// Runs podman; Ok(stdout) on success, else Err(the tail of what it said).
     async fn run(&self, args: &[String], seconds: u64) -> Result<String, String> {
         let mut command = tokio::process::Command::new(&self.exe);
-        command.args(args).envs(self.env.iter().cloned()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        // stdin closed: a prompt podman would wait on gets end-of-input, never a hang.
+        command.args(args).envs(call_env(&self.env, &self.name, args)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         let shown = args.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
@@ -200,7 +203,7 @@ impl Podman {
     }
 
     async fn start(&self) -> Result<(), String> {
-        match self.run(&self.machine("start"), INIT_SECONDS).await {
+        match self.run(&start_args(&self.name), INIT_SECONDS).await {
             Err(error) if !error.contains("already running") => Err(error),
             _ => Ok(()),
         }
@@ -210,6 +213,22 @@ impl Podman {
         self.run(&self.machine("stop"), 180).await?;
         self.start().await
     }
+}
+
+/// The environment of one podman call: container commands name Ducky's machine
+/// (`CONTAINER_CONNECTION`); `podman machine …` calls don't take a connection.
+pub fn call_env(env: &[(String, String)], name: &str, args: &[String]) -> Vec<(String, String)> {
+    let mut all = env.to_vec();
+    if args.first().map(String::as_str) != Some("machine") {
+        all.push(("CONTAINER_CONNECTION".into(), name.into()));
+    }
+    all
+}
+
+/// `machine start` asks `[y/N]` about the default connection unless told (6.2.1's
+/// `processSystemConnUpdate`): `--update-connection=false` answers no.
+pub fn start_args(name: &str) -> Vec<String> {
+    ["machine", "start", "--update-connection=false", name].map(String::from).into()
 }
 
 /// What S6.2c's steps need from the machine; a fake in tests.
@@ -279,13 +298,14 @@ pub fn busy_answer(error: &str, others: &[String]) -> String {
     format!("The sandbox VM could not start its engine: another Linux distro on this PC holds the session ({last}). Close it with wsl --terminate {name}, then try again.")
 }
 
-/// The user's socket answers, or gets one hand-started service and a second look.
-async fn engine_up(machine: &impl Machine) -> Result<(), String> {
-    if machine.info().await.is_ok() {
-        return Ok(());
-    }
-    let _ = machine.sh(true, HAND_START_ROOT).await;
-    let _ = machine.sh(false, HAND_START).await;
+/// Root, read only: prints `failed` only for a failed user session.
+pub const SESSION_STATE: &str = "systemctl is-failed user@1000.service";
+/// Root: restart a FAILED user session (S1.13: this brought the socket back on both machines).
+/// Sent only after [`SESSION_STATE`] said `failed`: a live session's containers would die.
+pub const SESSION_RESTART: &str = "systemctl kill -s KILL user@1000; systemctl reset-failed user@1000; systemctl start user@1000";
+
+/// Up to three 1 s looks for `podman info` from the PC; Err is the last thing it said.
+async fn answers(machine: &impl Machine) -> Result<(), String> {
     let mut last = String::new();
     for _ in 0..3 {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -294,7 +314,28 @@ async fn engine_up(machine: &impl Machine) -> Result<(), String> {
             Err(error) => last = error,
         }
     }
-    Err(busy_answer(&last, &machine.others().await))
+    Err(last)
+}
+
+/// Ready means `podman info` answered from the PC, never "the machine runs". When silent:
+/// a failed user session is restarted; still silent, one hand-started service; still
+/// silent, the busy-session answer.
+async fn engine_up(machine: &impl Machine) -> Result<(), String> {
+    if machine.info().await.is_ok() {
+        return Ok(());
+    }
+    if machine.sh(true, SESSION_STATE).await.is_ok_and(|said| said.trim() == "failed") {
+        let _ = machine.sh(true, SESSION_RESTART).await;
+        if answers(machine).await.is_ok() {
+            return Ok(());
+        }
+    }
+    let _ = machine.sh(true, HAND_START_ROOT).await;
+    let _ = machine.sh(false, HAND_START).await;
+    match answers(machine).await {
+        Ok(()) => Ok(()),
+        Err(last) => Err(busy_answer(&last, &machine.others().await)),
+    }
 }
 
 /// The fib modules `fib_script` named as absent (S1.9: this WSL kernel has no `nft_fib_inet`).
@@ -398,6 +439,7 @@ pub async fn podman_cmd(args: &[&str]) -> Result<String, String> {
         return Err("Ducky's Podman machine is not set up yet.".into());
     };
     let ready = data_dir().join(READY);
+    // Podman::run adds CONTAINER_CONNECTION=<machine> to these calls.
     with_live_engine(&podman, &ready, || Machine::podman(&podman, args)).await
 }
 
@@ -438,7 +480,7 @@ pub async fn ensure_ready() -> Value {
     }
     let bin = Path::new(zip["path"].as_str().unwrap_or_default()).join("usr").join("bin");
     let data = data_dir();
-    for sub in ["home", "data", "temp"] {
+    for sub in ["home", "data", "temp", "appdata"] {
         let _ = tokio::fs::create_dir_all(data.join(sub)).await;
     }
     let at = data.clone();
@@ -737,6 +779,74 @@ mod tests {
             assert!(!script.contains("terminate") && !script.contains("shutdown") && !script.contains("wslconfig"), "{script}");
         }
         assert!(!include_str!("windows.rs").contains(&["wsl.exe\", \"--", "terminate"].concat()));
+    }
+
+    #[test]
+    fn podman_gets_a_private_appdata() {
+        let data = data_dir();
+        let env = machine_env(&data, Path::new(r"C:\tools\podman\usr\bin"));
+        let appdata = env.iter().find(|(k, _)| k == "APPDATA").map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(appdata, data.join("appdata").to_string_lossy());
+        if let Some(real) = std::env::var_os("APPDATA") {
+            assert_ne!(Path::new(&appdata), Path::new(&real));
+        }
+        let source = include_str!("windows.rs");
+        assert!(source[source.find("pub async fn ensure_ready").unwrap()..].contains("\"appdata\"]"), "the folder is made");
+    }
+
+    #[test]
+    fn container_commands_name_the_machine() {
+        let env = vec![("HOME".to_string(), "h".to_string())];
+        let named = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            call_env(&env, "uefn-ducky-1a2b3c4d", &args).into_iter().find(|(k, _)| k == "CONTAINER_CONNECTION").map(|(_, v)| v)
+        };
+        assert_eq!(named(&["info"]).as_deref(), Some("uefn-ducky-1a2b3c4d"));
+        assert_eq!(named(&["network", "create", "x"]).as_deref(), Some("uefn-ducky-1a2b3c4d"));
+        assert_eq!(named(&["machine", "start", "uefn-ducky-1a2b3c4d"]), None);
+        assert_eq!(named(&["machine", "ssh", "uefn-ducky-1a2b3c4d", "true"]), None);
+    }
+
+    #[test]
+    fn machine_start_never_waits_for_an_answer() {
+        assert_eq!(start_args("m"), ["machine", "start", "--update-connection=false", "m"]);
+        let source = include_str!("windows.rs");
+        let run = &source[source.find("async fn run(&self").unwrap()..];
+        let run = &run[..run.find("\n    }\n").unwrap()];
+        assert!(run.contains(".stdin(Stdio::null())"));
+        assert!(!source.contains(&["self.machine(\"", "start\")"].concat()), "every start goes through start_args");
+    }
+
+    /// `is-failed` answers `session`; everything else answers "".
+    fn session(state: &'static str) -> Says {
+        Box::new(move |_, script: &str| if script == SESSION_STATE { if state == "failed" { Ok("failed\n".into()) } else { Err(state.into()) } } else { Ok(String::new()) })
+    }
+
+    #[tokio::test]
+    async fn a_failed_session_is_restarted_before_the_hand_start() {
+        let fake = Fake::with(vec![Err("down".into()), Ok("up".into())], session("failed"));
+        assert_eq!(engine_up(&fake).await, Ok(()));
+        let scripts: Vec<String> = fake.scripts().into_iter().map(|(root, s)| { assert!(root, "{s}"); s }).collect();
+        assert_eq!(scripts, [SESSION_STATE, SESSION_RESTART], "fixed without a hand start");
+        // A restart that doesn't help falls through to the hand start, after it.
+        let stuck = Fake::with(vec![Err("down".into())], session("failed"));
+        assert!(engine_up(&stuck).await.is_err());
+        let order: Vec<String> = stuck.scripts().into_iter().map(|(_, s)| s).collect();
+        let at = |s: &str| order.iter().position(|x| x == s).unwrap();
+        assert!(at(SESSION_RESTART) < at(HAND_START));
+    }
+
+    #[tokio::test]
+    async fn a_live_session_is_never_killed() {
+        for state in ["active", "inactive", "activating"] {
+            let fake = Fake::with(vec![Err("down".into()), Ok("up".into())], session(state));
+            assert_eq!(engine_up(&fake).await, Ok(()));
+            assert!(!fake.scripts().iter().any(|(_, s)| s.contains("systemctl kill")), "{state}");
+            assert!(fake.scripts().iter().any(|(_, s)| s == HAND_START));
+        }
+        let fine = Fake::with(vec![Ok("up".into())], session("failed"));
+        assert_eq!(engine_up(&fine).await, Ok(()));
+        assert!(fine.scripts().is_empty(), "a live socket: nothing is asked or killed");
     }
 
     #[tokio::test]
