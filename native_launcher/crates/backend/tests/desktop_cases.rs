@@ -5,9 +5,74 @@
 
 #[path = "desktop_cases/support.rs"]
 mod support;
+// The four case modules; each keeps its own case list, `SUITES` below indexes them.
+#[path = "desktop_cases/data.rs"]
+mod data;
+#[path = "desktop_cases/image.rs"]
+mod image;
+#[path = "desktop_cases/service.rs"]
+mod service;
+#[path = "desktop_cases/soak.rs"]
+mod soak;
 
 use serde_json::Value;
 use support::*;
+
+/// One family of cases: how the runner selects it and what it sets up and tears down.
+struct Suite {
+    prefix: &'static str,
+    /// libtest filter for the plain run (engine-free cases; live ones stay ignored).
+    plain: &'static str,
+    /// filter with `--ignored` for the final, engine-backed run.
+    live: &'static str,
+    /// libtest `--skip` filters: what the substring filters would catch from other suites.
+    skip: &'static [&'static str],
+    /// The suite's own zero-match guard.
+    discovery: &'static str,
+    /// Setup: every case takes a `support::Run` (owned ns, port, folder); live cases also need
+    /// `DUCKY_FIXTURE_ENGINE`. Teardown: the run's Drop, which removes only its own folder.
+    live_needs_engine: bool,
+}
+
+const SUITES: &[Suite] = &[
+    Suite { prefix: "fixture_", plain: "fixture_", live: "fixture_cold_setup_", skip: &["::"], discovery: "fixture_suites_cover_every_case_and_filters_match", live_needs_engine: true },
+    Suite { prefix: "project_", plain: "service::project_", live: "service::project_live_", skip: &[], discovery: "service::project_filters_match_cases", live_needs_engine: true },
+    Suite { prefix: "data_", plain: "data_", live: "data::live::data_", skip: &[], discovery: "data::data_cases_are_discovered_and_every_filter_matches", live_needs_engine: true },
+    Suite { prefix: "images_", plain: "images_", live: "images_live_", skip: &[], discovery: "image::images_cases_are_discoverable", live_needs_engine: true },
+    Suite { prefix: "soak_", plain: "soak_", live: "soak_live_", skip: &[], discovery: "soak::soak_filters_each_match_cases", live_needs_engine: true },
+];
+
+/// `fn <prefix>…` names in a source file (for modules that keep no case list of their own).
+fn fns(src: &str, prefix: &str) -> Vec<String> {
+    src.split("fn ").skip(1).filter_map(|s| s.split('(').next()).filter(|n| n.starts_with(prefix) && !n.contains(char::is_whitespace)).map(str::to_owned).collect()
+}
+
+/// Every test path in this binary as libtest names it: (path, is live/ignored).
+fn all_cases() -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    for n in fns(include_str!("desktop_cases.rs"), "fixture_") {
+        let live = n.starts_with("fixture_cold_setup_");
+        out.push((n, live));
+    }
+    for c in service::CASES {
+        out.push((format!("service::{c}"), c.starts_with("project_live_")));
+    }
+    for (c, _, _) in data::CASES {
+        out.push((format!("data::model::{c}"), false));
+        out.push((format!("data::live::{c}"), true));
+    }
+    for n in fns(include_str!("desktop_cases/data.rs"), "data_") {
+        out.push((format!("data::{n}"), false));
+    }
+    for c in image::CASES {
+        out.push((format!("image::{c}"), c.starts_with("images_live_")));
+    }
+    for n in fns(include_str!("desktop_cases/soak.rs"), "soak_") {
+        let live = n.starts_with("soak_live_");
+        out.push((format!("soak::{n}"), live));
+    }
+    out
+}
 
 const COMPOSE_FILES: &[&str] = &["compose.yaml", "compose.api-v2.yaml", "compose.unhealthy.yaml", "compose.shell-free.yaml"];
 
@@ -231,6 +296,59 @@ fn fixture_permanent_removal_needs_confirmation() {
     assert!(data.join("orders.db").exists());
     run.purge_data(&format!("delete fixture data {}", run.ns)).unwrap();
     assert!(!data.exists());
+}
+
+#[test]
+fn fixture_suites_cover_every_case_and_filters_match() {
+    let cases = all_cases();
+    let mut seen = std::collections::BTreeSet::new();
+    for (path, _) in &cases {
+        assert!(seen.insert(path), "{path} listed twice");
+        let owners: Vec<_> = SUITES.iter().filter(|s| path.rsplit("::").next().unwrap().starts_with(s.prefix)).collect();
+        assert_eq!(owners.len(), 1, "{path} belongs to exactly one suite");
+    }
+    for s in SUITES {
+        let own = |p: &str| p.rsplit("::").next().unwrap().starts_with(s.prefix);
+        let picks = |p: &str, f: &str| p.contains(f) && !s.skip.iter().any(|k| p.contains(k));
+        let plain: Vec<_> = cases.iter().filter(|(p, live)| !live && picks(p, s.plain)).collect();
+        let live: Vec<_> = cases.iter().filter(|(p, live)| *live && picks(p, s.live)).collect();
+        assert!(!plain.is_empty(), "{}: plain filter matches nothing", s.plain);
+        assert!(!live.is_empty() && s.live_needs_engine, "{}: live filter matches nothing", s.live);
+        for (p, _) in plain.iter().chain(&live) {
+            assert!(own(p), "{} picks up {p} from another suite", s.prefix);
+        }
+        assert!(cases.iter().any(|(p, live)| !live && p == s.discovery), "{}: discovery case {} missing", s.prefix, s.discovery);
+        // Every live case of the suite is behind the live filter, so the plain run never needs an engine.
+        assert!(cases.iter().filter(|(p, l)| *l && own(p)).all(|(p, _)| p.contains(s.live)), "{}: a live case escapes {}", s.prefix, s.live);
+    }
+    // The example: selecting data_ finds the restore case, engine-free.
+    assert!(cases.iter().any(|(p, live)| !live && p.contains("data_") && p.contains("restore")));
+}
+
+#[test]
+fn fixture_each_suite_gets_an_isolated_pair_and_cleans_up_on_failure() {
+    let lock = lock();
+    let platform = native_platform().unwrap();
+    let mut ns = std::collections::BTreeSet::new();
+    let mut ports = std::collections::BTreeSet::new();
+    for s in SUITES {
+        let pair = [Run::new(), Run::new()];
+        for run in &pair {
+            assert!(ns.insert(run.ns.clone()) && ports.insert(run.port), "{}: shared namespace or port", s.prefix);
+            assert_eq!(run.record["revision"], FIXTURE_REVISION);
+            assert_eq!(run.record["lock"], lock_hash());
+            assert!(run.record["engine"].is_string() && run.record["platform"] == platform);
+        }
+        assert_ne!(pair[0].env(&lock, platform), pair[1].env(&lock, platform));
+        let roots: Vec<_> = pair.iter().map(|r| r.root.clone()).collect();
+        // A case that fails mid-setup still tears down both of its runs.
+        let caught = std::panic::catch_unwind(move || {
+            let _pair = pair;
+            panic!("{} case failed", s.prefix);
+        });
+        assert!(caught.is_err());
+        assert!(roots.iter().all(|r| !r.exists()), "{}: left run folders behind", s.prefix);
+    }
 }
 
 /// The cold setup case: pulls each pinned image for this PC with a real engine and checks

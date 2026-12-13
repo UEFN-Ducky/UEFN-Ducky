@@ -23,7 +23,8 @@ pub fn dir() -> PathBuf {
 }
 
 pub fn read(rel: &str) -> String {
-    std::fs::read_to_string(dir().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+    // A Windows checkout may hold the fixture with CRLF; the engines and checks see LF.
+    std::fs::read_to_string(dir().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}")).replace("\r\n", "\n")
 }
 
 pub fn json_file(rel: &str) -> Value {
@@ -32,6 +33,16 @@ pub fn json_file(rel: &str) -> Value {
 
 pub fn lock() -> Value {
     json_file("images.lock.json")
+}
+
+/// The lockfile's own hash: the results say which pins a run used.
+pub fn lock_hash() -> String {
+    format!("sha256:{:x}", Sha256::digest(read("images.lock.json").replace("\r\n", "\n")))
+}
+
+/// The engine a live run drives (`DUCKY_FIXTURE_ENGINE`), or `none` for the plain run.
+pub fn engine_tag() -> String {
+    std::env::var("DUCKY_FIXTURE_ENGINE").unwrap_or_else(|_| "none".into())
 }
 
 pub fn platform_for(arch: &str) -> Option<&'static str> {
@@ -185,7 +196,8 @@ impl Run {
         std::fs::write(root.join(OWNER_FILE), &ns).unwrap();
         // ponytail: the port is free when picked, not held; the engine binding it later can race.
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let record = json!({"ns": ns, "revision": FIXTURE_REVISION, "port": port, "volume": format!("{ns}-data"),
+        let record = json!({"ns": ns, "revision": FIXTURE_REVISION, "lock": lock_hash(), "engine": engine_tag(),
+            "platform": native_platform(), "port": port, "volume": format!("{ns}-data"),
             "service_ids": {}, "digests": {}, "restarts": {}, "profiles": [], "responses": {}, "data_hashes": {}});
         Run { ns, port, root, record }
     }
