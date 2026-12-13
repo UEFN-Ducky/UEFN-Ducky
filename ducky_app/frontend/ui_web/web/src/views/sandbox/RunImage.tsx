@@ -417,8 +417,13 @@ export function RunImage(props: RunImageProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // The job that ended. Cancel can be answered while a poll is still out, before React has
+  // stopped that poll's effect: its late answer must not bring the job back as running.
+  const ended = useRef("");
+
   const finish = useCallback(
     async (t: Tracked) => {
+      ended.current = t.job.id;
       if (t.job.state === "done") {
         if (t.kind === "run" && t.row_id) {
           onFocusRow?.(t.row_id);
@@ -445,7 +450,7 @@ export function RunImage(props: RunImageProps) {
     let stopped = false;
     const timer = setTimeout(async () => {
       const r = await api.sandbox_job(tracked.job.id);
-      if (stopped || !alive.current) return;
+      if (stopped || !alive.current || ended.current === tracked.job.id) return;
       if (!r.ok) {
         refuse(r);
         setTracked(null);

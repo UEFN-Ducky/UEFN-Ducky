@@ -316,6 +316,34 @@ describe("RunImage", () => {
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   });
 
+  it("stays cancelled when a poll answer lands after the cancel", async () => {
+    const api = fakeApi();
+    // The poll is out when Cancel is pressed; its answer ("running") comes back after the cancel's.
+    let answerPoll = () => {};
+    api.sandbox_job.mockImplementation(
+      (id: string) => new Promise((resolve) => (answerPoll = () => resolve({ ok: true, generation: 8, job: job(id, "running", "pull") }))),
+    );
+    const onJob = vi.fn();
+    mount(api, { onJob });
+    await ready();
+    fireEvent.click(button("Pull"));
+    const cancel = await screen.findByRole("button", { name: "Cancel" });
+    await waitFor(() => expect(api.sandbox_job).toHaveBeenCalledTimes(1));
+    const settled = () => new Promise((r) => setTimeout(r, 0));
+    // One act: React renders nothing between the two answers, as when both arrive together.
+    await act(async () => {
+      fireEvent.click(cancel);
+      await settled();
+      answerPoll();
+      await settled();
+    });
+    expect(onJob.mock.calls.map((c) => (c[0] as SandboxJob).state)).toEqual(["running", "cancelled"]);
+    expect(screen.getByRole("status", { name: "Job" }).textContent).toBe("pull: cancelled");
+    expect(screen.getByText("Cancelled.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+    expect(api.sandbox_job).toHaveBeenCalledTimes(1);
+  });
+
   it("confirms an export and asks again before replacing a file", async () => {
     const api = fakeApi();
     api.sandbox_image_transfer.mockResolvedValueOnce({ ok: false, code: "invalid", error: "A file exists.", exists: true });

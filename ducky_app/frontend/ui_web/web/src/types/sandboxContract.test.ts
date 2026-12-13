@@ -37,9 +37,10 @@ const NOT_PANEL_METHODS = new Set([
 
 const SNAKE = String.raw`[a-z][a-z0-9]*(?:_[a-z0-9]+)+`;
 /** `sandbox_*` anywhere; any snake_case name called (`name(`, `name?.(`, `name?(`); and a doc
- * comment that opens with one (`/** wsl_open_settings: …`). */
+ * comment that opens with one (`/** wsl_open_settings: …`). A name never ends in `_`: a comment's
+ * `sandbox_change_*` names a family, and its members are found where they are called. */
 const METHOD_NAME = [
-  /\b(sandbox_[a-z0-9_]+)\b/g,
+  /\b(sandbox_[a-z0-9_]*[a-z0-9])\b/g,
   new RegExp(String.raw`\b(${SNAKE})\??\.?\(`, "g"),
   new RegExp(String.raw`/\*\*\s*\`?(${SNAKE})`, "g"),
 ];
@@ -167,8 +168,6 @@ describe("sandbox method list", () => {
       for (const p of params) expect(p).toMatch(/^[a-z_]+(=.+)?$/);
     }
   });
-    }
-  });
 
   it("has a typed PanelApi method for every name", () => {
     // tsconfig leaves tests out, so check the source: each name is an optional PanelApi member.
@@ -207,7 +206,6 @@ describe("old, new, stale and refused replies", () => {
     expect(sandboxMeterMissing(saved)).toBe(true);
     expect(saved.id).toBe(live.id);
   });
-});
 });
 
 describe("reply states", () => {
