@@ -71,7 +71,8 @@ env:
   WALLS_MIN_WINDOWS_BUILD: "17763"
   WALLS_MIN_WSL: "2.0.0"
   # Every walls case. The preflight plans from it (cap "wsl" only with wsl=true) and the summary
-  # expects a result for each planned one. Native cases include the leak set (speed::leak_);
+  # expects a result for each planned one. sandbox_check: the case also runs the candidate's
+  # `Ducky-Backend sandbox-check --full` after its tests. Native cases include the leak set (speed::leak_);
   # the speed budgets (speed::speed_) stay out: shared runners are too noisy for them.
   WALLS_MATRIX: >-
     [
@@ -79,7 +80,8 @@ env:
     {"case": "refusal-x64", "runner": "windows-2025", "arch": "x64", "cap": "appcontainer", "required": true, "timeout": 60, "target": "walls_live", "filter": "refused_or_vm"},
     {"case": "native-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "escape report_level tools speed::leak_"},
     {"case": "refusal-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "refused_or_vm"},
-    {"case": "vm-fallback-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 90, "target": "walls_live", "filter": "vm refused_or_vm"},
+    {"case": "vm-fallback-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm images stacks kube caps::container_ caps::budget_"},
+    {"case": "vm-fallback-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm images stacks kube caps::container_ caps::budget_"},
     {"case": "fixtures-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 90, "target": "desktop_cases", "filter": "project_ data_ images_ soak_"}
     ]
 
@@ -335,6 +337,14 @@ jobs:
           print("\n".join(c["case"] for c in planned))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"cases={json.dumps(planned)}\n")
+      # The filter words the harness accepts, read from the candidate (walls_live.rs CI_WORDS,
+      # DEAD_CI_WORDS and MANIFEST prefixes).
+      - name: Harness words
+        env:
+          COMMIT: ${{ steps.commit.outputs.commit }}
+        run: |
+          git show "$COMMIT:native_launcher/crates/backend/tests/walls_live.rs" > "$RUNNER_TEMP/walls_live.rs"
+          echo "WALLS_LIVE_RS=$RUNNER_TEMP/walls_live.rs" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
         with: { python-version: "3.13" }
       - run: python -m pip install pyyaml
@@ -342,6 +352,7 @@ jobs:
         shell: python
         run: |
           import json
+          import os
           import re
           import sys
           from pathlib import Path
@@ -396,7 +407,34 @@ jobs:
           need(plan.get("env", {}).get("WSL") == OPEN + " inputs.wsl }}", "Plan cases: reads only the wsl input")
           for wsl in (False, True):
               planned = [c["case"] for c in cases if c["cap"] != "wsl" or wsl]
-              need(len(planned) == (6 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
+              need(len(planned) == (7 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
+
+          # Filter words: each one the candidate's harness accepts (a CI word or a MANIFEST prefix).
+          src = Path(os.environ["WALLS_LIVE_RS"]).read_text(encoding="utf-8")
+
+          def const(name):
+              m = re.search(rf"pub const {name}: [^=]*= &\[(.*?)\];", src, re.S)
+              return m.group(1) if m else ""
+
+          words = set(re.findall(r'"([^"]+)"', const("CI_WORDS")))
+          dead = set(re.findall(r'\("([^"]+)"', const("DEAD_CI_WORDS")))
+          prefixes = set(re.findall(r'group\("([^"]+)"', const("MANIFEST")))
+          need(words and prefixes, "walls_live.rs: CI_WORDS and MANIFEST found at the candidate")
+          for case in cases:
+              if case.get("target") != "walls_live":
+                  continue
+              for w in str(case.get("filter") or "").split():
+                  ok = w not in dead and (w in words or any(p.startswith(w) or w.startswith(p) for p in prefixes))
+                  need(ok, f"{case.get('case')}: the harness does not accept the word {w!r}")
+          VM_WORDS = {"vm", "refused_or_vm", "images", "stacks", "kube", "caps::container_", "caps::budget_"}
+          vm_rows = {c["case"]: c for c in cases if c["case"].startswith("vm-fallback-")}
+          need(set(vm_rows) == {"vm-fallback-x64", "vm-fallback-arm64"}, f"VM fallback on x64 and arm64 (has {sorted(vm_rows)})")
+          for c in cases:
+              is_vm = c["case"].startswith("vm-fallback-")
+              need(bool(c.get("sandbox_check")) == is_vm, f"{c['case']}: sandbox-check --full runs in the VM fallback cases only")
+              if is_vm:
+                  need(VM_WORDS <= set(str(c.get("filter")).split()), f"{c['case']}: runs {sorted(VM_WORDS)}")
+                  need(c["cap"] == "wsl" and c["required"] is False, f"{c['case']}: a WSL case, never required")
 
           seen = set()
           for case in cases:
@@ -412,7 +450,7 @@ jobs:
               need(isinstance(case.get("required"), bool), f"{label}: says whether it is required")
               need(case.get("cap") in ("appcontainer", "wsl"), f"{label}: names the capability it needs")
               need(case.get("cap") != "wsl" or case.get("required") is False, f"{label}: a WSL case is never required (hosted runners lack WSL 2)")
-              need(isinstance(case.get("timeout"), int) and 0 < case["timeout"] <= 120, f"{label}: has a timeout")
+              need(isinstance(case.get("timeout"), int) and 0 < case["timeout"] <= 240, f"{label}: has a timeout")
               need(not any(f.startswith("speed::speed_") or f == "speed" for f in flt), f"{label}: no speed budgets on shared runners")
               if label.startswith("native-"):
                   need("speed::leak_" in flt, f"{label}: runs the leak set (speed::leak_)")
@@ -438,7 +476,7 @@ jobs:
               by = {s.get("name"): s for s in steps if s.get("name")}
               checkout = next((s for s in steps if str(s.get("uses", "")).startswith("actions/checkout")), {})
               need(checkout.get("with", {}).get("ref") == PIN, f"{name}: checks out the pinned commit")
-              order = ["Commit identity", "Capabilities", "Tests", "Cleanup", "Result"]
+              order = ["Commit identity", "WSL 2 setup", "Capabilities", "Tests", "Sandbox check", "Cleanup", "Result"]
               for step in order:
                   need(step in by, f"{name}: has a {step} step")
               if all(s in names for s in order):
@@ -446,6 +484,14 @@ jobs:
                        f"{name}: identity, capabilities, tests, cleanup, result run in that order")
                   need("steps.caps.outputs.supported == 'true'" in str(by["Tests"].get("if", "")), f"{name}: an unsupported runner runs no tests")
                   need(by["Cleanup"].get("if") == ALWAYS, f"{name}: cleanup always runs")
+                  setup = by["WSL 2 setup"]
+                  need("matrix.cap == 'wsl'" in str(setup.get("if", "")), f"{name}: WSL 2 setup runs for WSL cases only")
+                  for arg in ("--set-default-version 2", "--shutdown", "--update"):
+                      need(arg in setup.get("run", ""), f"{name}: WSL 2 setup runs wsl {arg}")
+                  need("steps.wsl_setup.outputs.limitation" in yaml.safe_dump(by["Capabilities"].get("env", {})), f"{name}: a WSL setup failure becomes the limitation")
+                  check = by["Sandbox check"]
+                  need("matrix.sandbox_check" in str(check.get("if", "")) and "sandbox-check --full" in check.get("run", ""), f"{name}: runs sandbox-check --full where the case asks")
+                  need("steps.check.outputs.exit" in yaml.safe_dump(by["Result"].get("env", {})), f"{name}: the sandbox-check exit goes into result.json")
                   need(by["Result"].get("if") == ALWAYS, f"{name}: the result is always written")
               upload = next((s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact")), {})
               need(upload.get("if") == ALWAYS, f"{name}: always uploads its result")
@@ -503,11 +549,34 @@ jobs:
         run: |
           head=$(git rev-parse HEAD)
           [ "$head" = "$COMMIT" ] || { echo "::error::checked out $head, not the candidate $COMMIT"; exit 1; }
+      # WSL cases only: turn WSL 2 on first, as lima's CI does. A failure here becomes the
+      # case's recorded limitation, never hidden (the step itself always goes on).
+      - name: WSL 2 setup
+        id: wsl_setup
+        if: ${{ matrix.cap == 'wsl' }}
+        shell: pwsh
+        run: |
+          $fail = @()
+          foreach ($cmd in '--set-default-version 2', '--shutdown', '--update') {
+            $wslArgs = $cmd -split ' '
+            $global:LASTEXITCODE = 0
+            try { $out = ((& wsl.exe @wslArgs 2>&1) | Out-String) -replace "`0", '' } catch { $out = $_.Exception.Message; $global:LASTEXITCODE = 1 }
+            $code = $LASTEXITCODE
+            "wsl $cmd -> exit $code"; $out
+            if ($code -ne 0) {
+              $first = ($out -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+              $fail += "wsl $cmd exited ${code}: $first"
+            }
+          }
+          "limitation=$($fail -join '; ')" >> $env:GITHUB_OUTPUT
+          exit 0
       # What this runner can hold, before a minute is spent building: caps.json plus the
       # outputs supported (true/false) and limitation (the runner's real reason).
       - name: Capabilities
         id: caps
         shell: pwsh
+        env:
+          SETUP_LIMIT: ${{ steps.wsl_setup.outputs.limitation }}
         run: |
           $env:DUCKY_WALLS_WORK = "$env:RUNNER_TEMP\walls-work"; $env:RESULT_DIR = "$env:RUNNER_TEMP\walls-result"
           "DUCKY_WALLS_WORK=$env:DUCKY_WALLS_WORK" >> $env:GITHUB_ENV
@@ -524,6 +593,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $wsl = '' }
           }
           $limits = @()
+          if ($env:SETUP_LIMIT) { $limits += "WSL 2 setup failed: $($env:SETUP_LIMIT)" }
           if ($realArch -ne $env:ARCH) { $limits += "runner is $realArch, the case needs $($env:ARCH)" }
           if ($build -lt [int]$env:WALLS_MIN_WINDOWS_BUILD) { $limits += "Windows build $build < $($env:WALLS_MIN_WINDOWS_BUILD) (no AppContainer/LPAC)" }
           if ($env:CAP -eq 'wsl') {
@@ -563,6 +633,7 @@ jobs:
             echo "::error::the fixture folder $FIXTURES is missing at $COMMIT"; exit 1
           fi
           out="$RESULT_DIR/tests.txt"
+          set +e  # the counts below are written even when cargo fails
           # shellcheck disable=SC2086 — FILTER is a list of filter words
           cargo test --manifest-path native_launcher/Cargo.toml -p backend --test "$TARGET" -- $FILTER --include-ignored 2>&1 | tee "$out"
           rc=${PIPESTATUS[0]}
@@ -572,6 +643,21 @@ jobs:
           echo "failed=$failed" >> "$GITHUB_OUTPUT"
           [ "$ran" -gt 0 ] || { echo "::error::'$FILTER' matched no test in $TARGET: a missing case never passes"; exit 1; }
           exit "$rc"
+      # VM fallback cases: the candidate's own whole-PC check after the tests. A non-zero exit
+      # fails the case; the exit code goes into result.json.
+      - name: Sandbox check
+        id: check
+        if: ${{ !cancelled() && steps.caps.outputs.supported == 'true' && matrix.sandbox_check }}
+        shell: bash
+        run: |
+          cargo build --manifest-path native_launcher/Cargo.toml -p backend --bin Ducky-Backend
+          mkdir -p "$DUCKY_WALLS_WORK/appdata"
+          set +e
+          LOCALAPPDATA="$DUCKY_WALLS_WORK/appdata" native_launcher/target/debug/Ducky-Backend.exe sandbox-check --full --out "$RESULT_DIR/sandbox-check.json"
+          code=$?
+          set -e
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          [ "$code" -eq 0 ] || { echo "::error::sandbox-check --full exited $code"; exit 1; }
       # Mandatory: nothing a wall test started outlives the job. A leftover fails it.
       - name: Cleanup
         id: cleanup
@@ -601,13 +687,15 @@ jobs:
           RAN: ${{ steps.tests.outputs.ran }}
           FAILED: ${{ steps.tests.outputs.failed }}
           CLEANUP: ${{ steps.cleanup.outcome }}
+          CHECK: ${{ steps.check.outcome }}
+          CHECK_EXIT: ${{ steps.check.outputs.exit }}
           RUNNER_LABEL: ${{ matrix.runner }}
         run: |
           $dir = "$env:RUNNER_TEMP\walls-result"
           New-Item -ItemType Directory -Force $dir | Out-Null
           function Ver($cmd) { try { ((& $cmd -V 2>$null) -join ' ').Trim() } catch { '' } }
           $status = if ($env:SUPPORTED -ne 'true') { if ($env:REQUIRED -eq 'true') { 'failed' } else { 'unsupported' } }
-                    elseif ($env:TESTS -eq 'success' -and $env:CLEANUP -eq 'success') { 'passed' }
+                    elseif ($env:TESTS -eq 'success' -and $env:CLEANUP -eq 'success' -and $env:CHECK -in '', 'skipped', 'success') { 'passed' }
                     elseif ($env:TESTS -eq 'cancelled') { 'cancelled' } else { 'failed' }
           $caps = if (Test-Path "$dir\caps.json") { Get-Content "$dir\caps.json" -Raw | ConvertFrom-Json } else { $null }
           $result = [ordered]@{
@@ -617,6 +705,7 @@ jobs:
             required = ($env:REQUIRED -eq 'true'); status = $status; limitation = $env:LIMITATION
             target = $env:TARGET; filter = $env:FILTER; fixtures = $env:FIXTURES
             tests_run = [int]("0$env:RAN"); tests_failed = [int]("0$env:FAILED"); cleanup = $env:CLEANUP
+            sandbox_check_exit = $(if ($env:CHECK_EXIT -ne '') { [int]$env:CHECK_EXIT } else { $null })
             host = [ordered]@{ caps = $caps; rustc = (Ver rustc); cargo = (Ver cargo); toolchain = $env:RUST_TOOLCHAIN }
             finished_at = (Get-Date).ToUniversalTime().ToString('o')
           }
@@ -673,6 +762,8 @@ jobs:
                   why = f"tested {r.get('commit')}, not the candidate"
               elif r.get("status") != "unsupported" and r.get("cleanup") != "success":
                   why = f"cleanup {r.get('cleanup')}"
+              if r.get("sandbox_check_exit") is not None:
+                  why = (why + " · " if why else "") + f"sandbox-check exit {r['sandbox_check_exit']}"
               rows.append((name, r.get("status"), why, r.get("tests_run", 0)))
               if (r.get("status") not in ("passed", "unsupported") or r.get("commit") != os.environ["COMMIT"]
                       or (r.get("status") == "passed" and r.get("cleanup") != "success")):
