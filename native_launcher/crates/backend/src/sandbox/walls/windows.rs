@@ -11,27 +11,11 @@
 //!
 //! Not measured by S1.1: folders already open to ALL APPLICATION PACKAGES. S9.2 checks it.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use super::super::paths;
+use super::drives::spell;
 use super::{Loopback, Policy, POLICY_VERSION};
-
-/// `path` (under `root`) written on `letter`; any other path comes back unchanged.
-// ponytail: a copy of `drives::spell`; `walls.rs` has no `pub mod drives;` yet, so importing it
-// would stop main from building. Swap to `super::drives::spell` once drives is registered.
-fn spell(letter: char, root: &Path, path: &Path) -> PathBuf {
-    let text = |part: Component| part.as_os_str().to_string_lossy().to_lowercase();
-    let mut rest = path.components();
-    for part in root.components() {
-        match rest.next() {
-            Some(mine) if text(mine) == text(part) => {}
-            _ => return path.to_path_buf(),
-        }
-    }
-    let mut out = PathBuf::from(format!("{letter}:\\"));
-    out.extend(rest);
-    out
-}
 
 /// The sandbox folders its programs write.
 const WORK_FOLDERS: [&str; 5] = ["work", "downloads", "home", "appdata", "temp"];
@@ -269,6 +253,18 @@ mod tests {
         // The shared build letter is used only when the build folder is the shared target.
         let shared = win_rules_on(&sandbox, Path::new(PROFILE), &[], "c", false, Some(Letters { build: Some('B'), ..LETTERS }));
         assert!(!shared.rw.iter().any(|g| g.to_string_lossy().starts_with("B:")));
+    }
+
+    #[test]
+    fn the_rules_spell_like_the_drives_module() {
+        let p = lettered();
+        let temp = Path::new(LAID_OUT).join("temp");
+        let on_letter = super::super::drives::spell('S', Path::new(LAID_OUT), &temp);
+        assert_ne!(on_letter, temp);
+        assert!(p.rw.contains(&on_letter), "{on_letter:?} is not the granted spelling");
+        if cfg!(windows) {
+            assert_eq!(on_letter, PathBuf::from(r"S:\temp"));
+        }
     }
 
     #[test]
