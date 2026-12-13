@@ -1,0 +1,271 @@
+//! The sandbox's call table: which handler answers each `sandbox_*` call by name.
+//!
+//! [`super::call`] checks the name and the chat, then hands over to [`route`]. A feature
+//! joins by adding one [`Route`] to [`TABLE`] (and its name to `CALLS`); `run: None` keeps
+//! a name known but unavailable, so it answers `unavailable` and nothing runs (no host
+//! shell, no fallback).
+//!
+//! Families: lifecycle (`open`, `status`, `clear`), command (`run`, `output`), program
+//! (`launch`, `look`, `stop`, `relaunch`, `ports`) and service (`http`, `fetch`, `clone`,
+//! `worktree`, `setup`, `mcp`). The panel's methods (`sandbox_apps`, …) stay in
+//! [`super::methods`]; `shutdown` and pruning stay in `mod.rs`.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use super::{fail, gitops, mcp, number, programs, strings, text, Fields, DEFAULT_MEMORY_MB};
+use crate::api::Api;
+
+/// What a handler gives back: `Ok` with the answer, `Err` with the reason (see [`answer`]).
+pub type Answer<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
+/// One call's handler: the backend, the checked chat id and the call's arguments.
+pub type Handler = for<'a> fn(&'a Arc<Api>, &'a str, &'a Fields) -> Answer<'a>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    Lifecycle,
+    Command,
+    Program,
+    Service,
+}
+
+#[derive(Clone, Copy)]
+pub struct Route {
+    pub name: &'static str,
+    pub family: Family,
+    /// `None`: known, but unavailable here (answers [`unavailable`]).
+    pub run: Option<Handler>,
+}
+
+macro_rules! routes {
+    ($($name:literal => $family:ident, $handler:ident;)*) => {
+        [$(Route { name: $name, family: Family::$family, run: Some($handler as Handler) },)*]
+    };
+}
+
+/// Every call by name; `CALLS` in `mod.rs` lists the same names.
+pub static TABLE: [Route; 16] = routes! {
+    "open" => Lifecycle, open;
+    "status" => Lifecycle, status;
+    "clear" => Lifecycle, clear;
+    "run" => Command, run;
+    "output" => Command, output;
+    "launch" => Program, launch;
+    "look" => Program, look;
+    "stop" => Program, stop;
+    "relaunch" => Program, relaunch;
+    "ports" => Program, ports;
+    "http" => Service, http;
+    "fetch" => Service, fetch;
+    "clone" => Service, clone;
+    "worktree" => Service, worktree;
+    "setup" => Service, setup;
+    "mcp" => Service, mcp_call;
+};
+
+pub fn find(name: &str) -> Option<&'static Route> {
+    TABLE.iter().find(|route| route.name == name)
+}
+
+/// One call for a chat whose id is already checked.
+pub async fn route(api: &Arc<Api>, name: &str, conv_id: &str, args: &Fields) -> Value {
+    match find(name) {
+        Some(route) => run_route(route, api, conv_id, args).await,
+        None => fail(format!("unknown sandbox call '{name}'")),
+    }
+}
+
+pub async fn run_route(route: &Route, api: &Arc<Api>, conv_id: &str, args: &Fields) -> Value {
+    match route.run {
+        Some(handler) => answer(handler(api, conv_id, args).await),
+        None => unavailable(route.name),
+    }
+}
+
+/// The one error mapping: an object answer as is, anything else under `result`, `Err` as a failure.
+pub fn answer(result: Result<Value, String>) -> Value {
+    match result {
+        Ok(out) if out.is_object() => out,
+        Ok(out) => json!({"ok": true, "result": out}),
+        Err(error) => fail(error),
+    }
+}
+
+pub fn unavailable(name: &str) -> Value {
+    json!({"ok": false, "unavailable": true, "error": format!("The sandbox call '{name}' is not available on this PC; nothing ran.")})
+}
+
+// ── handlers ────────────────────────────────────────────────────────────────
+
+fn int(args: &Fields, key: &str) -> i64 {
+    number(args, key, 0.0) as i64
+}
+
+fn pid(args: &Fields) -> u32 {
+    u32::try_from(int(args, "pid")).unwrap_or(0)
+}
+
+fn truthy(args: &Fields, key: &str) -> bool {
+    crate::store::pyjson::truthy(args.get(key).unwrap_or(&Value::Null))
+}
+
+fn or(value: String, default: &str) -> String {
+    if value.is_empty() { default.to_string() } else { value }
+}
+
+fn object(args: &Fields, key: &str) -> Fields {
+    args.get(key).and_then(Value::as_object).cloned().unwrap_or_default()
+}
+
+fn open<'a>(_api: &'a Arc<Api>, conv_id: &'a str, _args: &'a Fields) -> Answer<'a> {
+    Box::pin(super::open_sandbox(conv_id))
+}
+
+fn status<'a>(_api: &'a Arc<Api>, conv_id: &'a str, _args: &'a Fields) -> Answer<'a> {
+    Box::pin(super::status(conv_id))
+}
+
+fn clear<'a>(api: &'a Arc<Api>, conv_id: &'a str, _args: &'a Fields) -> Answer<'a> {
+    Box::pin(super::clear(api, conv_id))
+}
+
+fn run<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move { super::run_command(api, conv_id, &text(args, "command"), &or(text(args, "shell"), "bash"), number(args, "timeout_s", 600.0), truthy(args, "background")).await })
+}
+
+fn output<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move { Ok(super::output(conv_id, &text(args, "session_id"), int(args, "offset"))) })
+}
+
+/// The socket guard starts before anything else, even for a launch that is then refused:
+/// a program dialling in a loop ran Windows out of ports and took the PC down (Dec 13 2026).
+fn launch<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    super::ensure_socket_guard(api);
+    Box::pin(async move {
+        let memory_mb = number(args, "memory_mb", DEFAULT_MEMORY_MB) as i64;
+        super::launch(conv_id, &text(args, "program"), strings(args.get("args")), &text(args, "cwd"), &text(args, "name"), strings(args.get("ports")), object(args, "env"), object(args, "files"), memory_mb).await
+    })
+}
+
+fn look<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move {
+        let tail = if args.contains_key("tail_chars") { int(args, "tail_chars") } else { 4000 };
+        Ok(super::look(api, conv_id, pid(args), truthy(args, "capture_window"), int(args, "hwnd"), tail).await)
+    })
+}
+
+fn stop<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move { Ok(programs::stop(conv_id, pid(args)).await) })
+}
+
+fn relaunch<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move { super::relaunch(conv_id, &text(args, "name")).await })
+}
+
+// The plugin host's owned_ports (Browser tools) asks here: Rust launches the programs, so
+// Python's own list is empty and every sandbox page was refused (Dec 13 2026).
+fn ports<'a>(_api: &'a Arc<Api>, conv_id: &'a str, _args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move { Ok(json!({"ok": true, "ports": super::owned_ports(conv_id).await})) })
+}
+
+fn http<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move { Ok(super::http(conv_id, int(args, "port"), &text(args, "method"), &or(text(args, "path"), "/"), args.get("body"), &object(args, "headers"), number(args, "timeout_s", 30.0)).await) })
+}
+
+fn fetch<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move { super::fetch_into(conv_id, &text(args, "url"), &text(args, "name"), &text(args, "sha256"), number(args, "max_mb", 800.0)).await })
+}
+
+fn clone<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move { gitops::clone(conv_id, &text(args, "repo"), &text(args, "ref"), &text(args, "name")).await.map_err(|error| format!("GitError: {error}")) })
+}
+
+fn worktree<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move {
+        gitops::worktree(api, conv_id, &text(args, "repo_path"), &or(text(args, "commit"), "HEAD"), &text(args, "name"), &strings(args.get("copy")), &text(args, "copy_from")).await.map_err(|error| format!("GitError: {error}"))
+    })
+}
+
+fn setup<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move { super::setup(conv_id, &text(args, "runtime")).await })
+}
+
+fn mcp_call<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move {
+        let calls = args.get("calls").and_then(Value::as_array).cloned().unwrap_or_default();
+        let owned = if text(args, "url").is_empty() { Vec::new() } else { super::owned_ports(conv_id).await };
+        Ok(mcp::call(api, conv_id, &text(args, "command"), strings(args.get("args")), &text(args, "url"), calls, truthy(args, "list_tools"), object(args, "env"), &text(args, "cwd"), number(args, "timeout_s", 300.0), &owned).await)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use super::*;
+
+    fn api() -> Arc<Api> {
+        let base = std::env::temp_dir().join(format!("ducky-box-dispatch-{}", crate::api::uuid4()));
+        Api::new(Arc::new(crate::store::http::Repos::new(base)), HashMap::new())
+    }
+
+    #[test]
+    fn every_legacy_call_has_one_route_in_its_family() {
+        let names: HashSet<&str> = TABLE.iter().map(|route| route.name).collect();
+        assert_eq!(names.len(), TABLE.len(), "a name is routed twice");
+        assert_eq!(names, super::super::CALLS.into_iter().collect::<HashSet<_>>());
+        assert!(TABLE.iter().all(|route| route.run.is_some()), "a legacy call lost its handler");
+        let family = |name| find(name).map(|route| route.family);
+        assert_eq!(family("open"), Some(Family::Lifecycle));
+        assert_eq!(family("run"), Some(Family::Command));
+        assert_eq!(family("launch"), Some(Family::Program));
+        assert_eq!(family("http"), Some(Family::Service));
+    }
+
+    #[test]
+    fn every_panel_method_is_still_registered() {
+        let methods = super::super::methods();
+        for name in ["sandbox_apps", "sandbox_call", "sandbox_delete", "sandbox_open_folder", "sandbox_relaunch", "sandbox_status", "sandbox_stop_program"] {
+            assert!(methods.contains_key(name), "{name} is gone from methods()");
+        }
+    }
+
+    #[test]
+    fn answers_map_one_way() {
+        assert_eq!(answer(Ok(json!({"ok": true, "x": 1}))), json!({"ok": true, "x": 1}));
+        assert_eq!(answer(Ok(json!([1]))), json!({"ok": true, "result": [1]}));
+        assert_eq!(answer(Err("no".into())), json!({"ok": false, "error": "no"}));
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_call_is_refused_by_name() {
+        let api = api();
+        let out = route(&api, "image_build", "chat-dispatch", &Fields::new()).await;
+        assert_eq!(out, json!({"ok": false, "error": "unknown sandbox call 'image_build'"}));
+        // `call` refuses it before the chat check or pruning.
+        let out = super::super::call(&api, "image_build", &Fields::new()).await;
+        assert_eq!(out["error"], "unknown sandbox call 'image_build'");
+    }
+
+    #[tokio::test]
+    async fn a_missing_adapter_is_unavailable_and_starts_nothing() {
+        let api = api();
+        let image = Route { name: "image", family: Family::Service, run: None };
+        let out = run_route(&image, &api, "chat-dispatch-image", &Fields::new()).await;
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["unavailable"], true);
+        assert!(programs::of("chat-dispatch-image").is_empty(), "nothing started for an unavailable call");
+    }
+
+    #[tokio::test]
+    async fn a_launch_starts_the_socket_guard() {
+        let api = api();
+        let args = Fields::from_iter([("program".to_string(), json!("git")), ("args".to_string(), json!(["push"]))]);
+        let out = route(&api, "launch", "chat-dispatch-guard", &args).await;
+        assert_eq!(out["ok"], false, "git push is refused in a sandbox: {out}");
+        assert!(super::super::SOCKET_GUARD.is_completed(), "launch must start the socket guard, even when refused");
+    }
+}

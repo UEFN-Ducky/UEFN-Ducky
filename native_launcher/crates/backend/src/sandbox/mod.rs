@@ -6,10 +6,12 @@
 //! ([`policy`]) come before anything runs; the Allow card is asked in the agent's chat
 //! before a call reaches here.
 //!
+//! [`call`] checks a call's name and chat, then [`dispatch`] routes it to its handler.
 //! [`methods`] is this area's part of the route table; [`routes`] adds the test-only probe
 //! (`/__rs/sandbox/<what>`).
 
 pub mod capture;
+pub mod dispatch;
 pub mod fetch;
 pub mod gitops;
 pub mod mcp;
@@ -882,56 +884,7 @@ pub async fn call(api: &Arc<Api>, name: &str, args: &Fields) -> Value {
         Err(error) => return fail(error),
     };
     prune_now_and_then(api).await;
-    let int = |key: &str| number(args, key, 0.0) as i64;
-    let pid = u32::try_from(int("pid")).unwrap_or(0);
-    let shell = Some(text(args, "shell")).filter(|shell| !shell.is_empty()).unwrap_or_else(|| "bash".into());
-    let answer = match name {
-        "open" => open_sandbox(&conv_id).await,
-        "run" => run_command(api, &conv_id, &text(args, "command"), &shell, number(args, "timeout_s", 600.0), crate::store::pyjson::truthy(args.get("background").unwrap_or(&Value::Null))).await,
-        "output" => Ok(output(&conv_id, &text(args, "session_id"), int("offset"))),
-        // The plugin host's owned_ports (Browser tools) asks here: Rust launches the programs, so
-        // Python's own list is empty and every sandbox page was refused (Dec 13 2026).
-        "ports" => Ok(json!({"ok": true, "ports": owned_ports(&conv_id).await})),
-        "launch" => {
-            ensure_socket_guard(api);
-            let object = |key: &str| args.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
-            let memory_mb = number(args, "memory_mb", DEFAULT_MEMORY_MB) as i64;
-            launch(&conv_id, &text(args, "program"), strings(args.get("args")), &text(args, "cwd"), &text(args, "name"), strings(args.get("ports")), object("env"), object("files"), memory_mb).await
-        }
-        "look" => {
-            let tail = if args.contains_key("tail_chars") { int("tail_chars") } else { 4000 };
-            Ok(look(api, &conv_id, pid, crate::store::pyjson::truthy(args.get("capture_window").unwrap_or(&Value::Null)), int("hwnd"), tail).await)
-        }
-        "stop" => Ok(programs::stop(&conv_id, pid).await),
-        "clear" => clear(api, &conv_id).await,
-        "http" => {
-            let headers = args.get("headers").and_then(Value::as_object).cloned().unwrap_or_default();
-            let path = Some(text(args, "path")).filter(|path| !path.is_empty()).unwrap_or_else(|| "/".into());
-            Ok(http(&conv_id, int("port"), &text(args, "method"), &path, args.get("body"), &headers, number(args, "timeout_s", 30.0)).await)
-        }
-        "status" => status(&conv_id).await,
-        "relaunch" => relaunch(&conv_id, &text(args, "name")).await,
-        "worktree" => {
-            let commit = Some(text(args, "commit")).filter(|commit| !commit.is_empty()).unwrap_or_else(|| "HEAD".into());
-            gitops::worktree(api, &conv_id, &text(args, "repo_path"), &commit, &text(args, "name"), &strings(args.get("copy")), &text(args, "copy_from")).await.map_err(|error| format!("GitError: {error}"))
-        }
-        "clone" => gitops::clone(&conv_id, &text(args, "repo"), &text(args, "ref"), &text(args, "name")).await.map_err(|error| format!("GitError: {error}")),
-        "fetch" => fetch_into(&conv_id, &text(args, "url"), &text(args, "name"), &text(args, "sha256"), number(args, "max_mb", 800.0)).await,
-        "setup" => setup(&conv_id, &text(args, "runtime")).await,
-        "mcp" => {
-            let env = args.get("env").and_then(Value::as_object).cloned().unwrap_or_default();
-            let calls = args.get("calls").and_then(Value::as_array).cloned().unwrap_or_default();
-            let owned = if text(args, "url").is_empty() { Vec::new() } else { owned_ports(&conv_id).await };
-            let list_tools = crate::store::pyjson::truthy(args.get("list_tools").unwrap_or(&Value::Null));
-            Ok(mcp::call(api, &conv_id, &text(args, "command"), strings(args.get("args")), &text(args, "url"), calls, list_tools, env, &text(args, "cwd"), number(args, "timeout_s", 300.0), &owned).await)
-        }
-        _ => Err(format!("unknown sandbox call '{name}'")),
-    };
-    match answer {
-        Ok(out) if out.is_object() => out,
-        Ok(out) => json!({"ok": true, "result": out}),
-        Err(error) => fail(error),
-    }
+    dispatch::route(api, name, &conv_id, args).await
 }
 
 /// Download `url` into the sandbox's downloads folder (`service.fetch`).
