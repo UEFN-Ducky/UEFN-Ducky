@@ -130,6 +130,37 @@ function writePluginPref(pluginId: string, id: string, value: unknown): void {
   }
 }
 
+/** Account and payment pages nothing of Ducky's scripts, even with every site allowed
+ * (`browser_overlay._NEVER_AGENT_HOSTS`): a fooled agent could change a password or card there. */
+const NEVER_AGENT_HOSTS = new Set([
+  "accounts.google.com", "myaccount.google.com", "passwords.google.com", "pay.google.com",
+  "payments.google.com", "login.live.com", "account.live.com", "account.microsoft.com",
+  "login.microsoftonline.com", "appleid.apple.com", "account.apple.com", "www.paypal.com",
+]);
+
+/** `browser_overlay.script_allowed`: a Browser page Ducky's code may script or picture over
+ * DevTools: sandbox servers on loopback, YouTube, and the sites the person let agents use
+ * (Browser pref `agentSites`, comma-separated hosts or `*`). The launcher never shows Ducky's
+ * own UI in a pane, so loopback here is always a sandbox page. */
+export function agentScriptAllowed(url: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(String(url ?? "").trim());
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "127.0.0.1" || host === "localhost" || host === "::1") return true;
+  if (NEVER_AGENT_HOSTS.has(host)) return false;
+  const sites = String(readPluginPrefs("browser").agentSites ?? "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (sites.includes("*")) return true;
+  return ["youtube.com", ...sites].some((d) => host === d || host.endsWith(`.${d}`));
+}
+
 const PAGE_TAB = /^[A-Za-z0-9_-]{1,24}$/;
 
 /** Pane identity is ALWAYS under the plugin tab id — a plugin can only drive its own panes.
@@ -801,7 +832,9 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
     // A pending "open in new tab" URL wins over the plugin's own start URL.
     const url = takeBrowserPaneInitialUrl(paneId) || (typeof params.url === "string" ? params.url : "");
     lastSentBounds.delete(paneId);
-    const opened = await api.browser_pane_open(paneId, url, hostWindowWid());
+    // The Browser's "Keep logins": the launcher's first pane of the run asks Windows Hello.
+    const keep = readPluginPrefs("browser").keepLogins === true;
+    const opened = await api.browser_pane_open(paneId, url, hostWindowWid(), keep);
     // A frame that pinned while the pane was still opening got "pane not open": pin again now.
     lastSentBounds.delete(paneId);
     setPaneUsed(paneId, true);
@@ -864,7 +897,8 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
     if (!api?.browser_pane_list) throw new Error("browser panes unavailable");
     const base = browserPaneId(ctx);
     const res = await api.browser_pane_list();
-    return { ok: true, panes: (res?.panes ?? []).filter((p) => p.pane_id && ownsBrowserPane(base, p.pane_id)) };
+    // `tab`: this editor tab's own id, so a page can find what it saved under it.
+    return { ok: true, tab: base, panes: (res?.panes ?? []).filter((p) => p.pane_id && ownsBrowserPane(base, p.pane_id)) };
   },
   "browser.close": async (ctx, params) => {
     const api = getApi();

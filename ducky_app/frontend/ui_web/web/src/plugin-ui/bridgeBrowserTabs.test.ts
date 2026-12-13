@@ -8,10 +8,12 @@ vi.mock("../hooks/usePanelApi", () => ({ getApi: () => host.api, isRemote: () =>
 
 import { handleBridgeRequest, ownsBrowserPane, paneCoveredByHtml, paneHoles } from "./bridge";
 import { BRIDGE_CHANNEL } from "./constants";
+import { pluginPrefsKey } from "../hooks/pluginPrefsStorage";
 
 afterEach(() => {
   vi.resetAllMocks();
   document.body.innerHTML = "";
+  localStorage.clear();
 });
 
 const TAB = "plugin:browser:browser";
@@ -22,19 +24,31 @@ const call = (method: string, params: Record<string, unknown>) =>
 it("page tabs are panes under the Browser tab, and a bad tab id can't reach another pane", async () => {
   host.api.browser_pane_open.mockResolvedValue({ ok: true });
   await call("browser.open", { tab: "t1", url: "https://x.com" });
-  expect(host.api.browser_pane_open).toHaveBeenLastCalledWith(`${TAB}::t1`, "https://x.com", "");
+  expect(host.api.browser_pane_open).toHaveBeenLastCalledWith(`${TAB}::t1`, "https://x.com", "", false);
   await call("browser.open", { tab: "../plugin:discord", url: "" });
-  expect(host.api.browser_pane_open).toHaveBeenLastCalledWith(TAB, "", "");
+  expect(host.api.browser_pane_open).toHaveBeenLastCalledWith(TAB, "", "", false);
   expect(ownsBrowserPane(TAB, `${TAB}::t1`)).toBe(true);
   expect(ownsBrowserPane(TAB, `${TAB}2::t1`)).toBe(false);
 });
 
-it("browser.tabs lists only this Browser tab's page tabs", async () => {
+it("a page opens with the Browser's Keep logins setting, so the launcher can ask Windows Hello", async () => {
+  host.api.browser_pane_open.mockResolvedValue({ ok: true });
+  localStorage.setItem(pluginPrefsKey(), JSON.stringify({ browser: { keepLogins: true } }));
+  await call("browser.open", { tab: "t1", url: "" });
+  expect(host.api.browser_pane_open).toHaveBeenLastCalledWith(`${TAB}::t1`, "", "", true);
+  // Another plugin's pref of the same name never turns it on.
+  localStorage.setItem(pluginPrefsKey(), JSON.stringify({ other: { keepLogins: true } }));
+  await call("browser.open", { tab: "t1", url: "" });
+  expect(host.api.browser_pane_open).toHaveBeenLastCalledWith(`${TAB}::t1`, "", "", false);
+});
+
+it("browser.tabs lists only this Browser tab's page tabs, and names the tab", async () => {
   host.api.browser_pane_list.mockResolvedValue({
     panes: [{ pane_id: `${TAB}::t1` }, { pane_id: "plugin:other:x::t2" }, { pane_id: `${TAB}::t3` }],
   });
-  const res = (await call("browser.tabs", {})) as { result: { panes: { pane_id: string }[] } };
+  const res = (await call("browser.tabs", {})) as { result: { tab: string; panes: { pane_id: string }[] } };
   expect(res.result.panes.map((p) => p.pane_id)).toEqual([`${TAB}::t1`, `${TAB}::t3`]);
+  expect(res.result.tab).toBe(TAB);
 });
 
 it("Ducky's own dialogs, dim layers and tooltips over the page count as covering it", () => {

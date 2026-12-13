@@ -5,7 +5,18 @@ export type OpenPluginUiTabOptions = {
   /** An agent's open: add the tab behind the one the person is on (nothing moves when it is
    *  already open anywhere) and load it hidden so its panel runs. */
   background?: boolean;
+  /** One more tab of the same panel, `plugin:<id>:<panel>~<instance>` (the Browser's windows):
+   *  focused when open, opened again under the same id when not. Letters and digits only. */
+  instance?: string;
 };
+
+const INSTANCE = /^[a-z0-9]{1,12}$/;
+
+/** The instance asked for, when it is a valid one (else "": the panel's own tab). */
+export function pluginUiInstance(options?: OpenPluginUiTabOptions): string {
+  const v = String(options?.instance ?? "").trim().toLowerCase();
+  return INSTANCE.test(v) ? v : "";
+}
 
 type Opener = (pluginId: string, panelId: string, title?: string, options?: OpenPluginUiTabOptions) => void;
 
@@ -36,7 +47,7 @@ export function requestOpenPluginUiTab(
   const pid = pluginId.trim().toLowerCase();
   const panel = panelId.trim().toLowerCase();
   if (!pid || !panel) return;
-  const key = `${pid}:${panel}:${options?.background ? "bg" : ""}`;
+  const key = `${pid}:${panel}:${pluginUiInstance(options)}:${options?.background ? "bg" : ""}`;
   const now = Date.now();
   if (key === lastKey && now - lastAt < 400) return;
   lastKey = key;

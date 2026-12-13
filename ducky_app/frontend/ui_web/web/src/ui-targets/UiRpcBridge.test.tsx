@@ -115,9 +115,13 @@ describe("which window answers", () => {
     // Dec 10 2026: the Browser's pages live in the launcher, so the backend asked itself and saw none.
     const { registerOpenPluginUiTab } = await import("../plugin-ui/openPluginUiTab");
     const pane = "plugin:browser:browser::t1";
-    const list = vi.fn(async () => ({ ok: true, panes: [{ pane_id: pane, url: "https://example.com" }] }));
+    let url = "https://example.com";
+    const list = vi.fn(async () => ({ ok: true, panes: [{ pane_id: pane, url }] }));
+    const state = vi.fn(async () => ({ ok: true, pane_id: pane, url }));
     const command = vi.fn(async () => ({ ok: true, reply: { data: "png" } }));
-    Object.assign(api, { browser_pane_list: list, browser_pane_command: command });
+    Object.assign(api, { browser_pane_list: list, browser_pane_state: state, browser_pane_command: command });
+    const { pluginPrefsKey } = await import("../hooks/pluginPrefsStorage");
+    localStorage.setItem(pluginPrefsKey(), JSON.stringify({ browser: { agentSites: "example.com" } }));
 
     request("p0", "browser_pane", { fn: "browser_pane_list", args: [] });  // a popped-out window: not its to answer
     await new Promise((r) => setTimeout(r, 30));
@@ -134,6 +138,21 @@ describe("which window answers", () => {
     request("p3", "browser_pane", { fn: "get_settings", args: [] });  // nothing but the pane calls goes through
     await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("p3", expect.objectContaining({ ok: false })));
     expect(api.get_settings).not.toHaveBeenCalled();
+
+    // Dec 13 2026: the allowed-sites rule lived only in launcher_panes.py, so plugin code calling
+    // panel_rpc itself could script or picture any page the person was signed in to.
+    command.mockClear();
+    url = "https://mail.google.com/mail/u/0/";
+    request("p4", "browser_pane", { fn: "browser_pane_command", args: [pane, "devtools", shot] });
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("p4", expect.objectContaining({ ok: false })));
+    localStorage.setItem(pluginPrefsKey(), JSON.stringify({ browser: { agentSites: "*" } }));
+    url = "https://accounts.google.com/signin";  // account pages stay the person's, even with every site allowed
+    request("p5", "browser_pane", { fn: "browser_pane_command", args: [pane, "devtools", shot] });
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("p5", expect.objectContaining({ ok: false })));
+    expect(command).not.toHaveBeenCalled();
+    request("p6", "browser_pane", { fn: "browser_pane_command", args: [pane, "reload"] });  // plain commands still pass
+    await waitFor(() => expect(command).toHaveBeenCalledWith(pane, "reload"));
+    localStorage.clear();
     unregister();
   });
 

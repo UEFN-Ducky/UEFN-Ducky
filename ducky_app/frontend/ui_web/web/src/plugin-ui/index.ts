@@ -3,7 +3,7 @@ import { isPluginDockChat } from "./pluginChatDockStore";
 
 export { PluginWebviewPane } from "./PluginWebviewPane";
 export type { PluginChatOverlayProps } from "./PluginWebviewPane";
-export { markBackgroundMount, registerOpenPluginUiTab, requestOpenPluginUiTab } from "./openPluginUiTab";
+export { markBackgroundMount, pluginUiInstance, registerOpenPluginUiTab, requestOpenPluginUiTab } from "./openPluginUiTab";
 export type { OpenPluginUiTabOptions } from "./openPluginUiTab";
 export {
   pluginUiTabId,

@@ -82,6 +82,7 @@ import {
   orphanedPluginTabs,
   type OpenPluginUiTabOptions,
   parsePluginUiTabId,
+  pluginUiInstance,
   pluginUiInstanceTabId,
   registerOpenPluginUiTab,
   requestOpenPluginUiTab,
@@ -434,7 +435,8 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
         })();
         return;
       }
-      const id = pluginUiTabId(pluginId, panelId);
+      const instance = pluginUiInstance(options);
+      const id = instance ? `${pluginUiTabId(pluginId, panelId)}~${instance}` : pluginUiTabId(pluginId, panelId);
       const panel = pluginContrib.ui_panels.find(
         (p) => p.plugin_id === pluginId && p.id === panelId,
       );

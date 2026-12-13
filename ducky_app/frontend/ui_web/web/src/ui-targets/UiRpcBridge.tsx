@@ -17,6 +17,7 @@ import { installAgentEventBus, subscribeAgentEvents } from "../hooks/useAgentEve
 import { getApi, isRemote } from "../hooks/usePanelApi";
 import { onApiReady } from "../hooks/onApiReady";
 import { hasPluginUiTabOpener, requestOpenPluginUiTab } from "../plugin-ui/openPluginUiTab";
+import { agentScriptAllowed } from "../plugin-ui/bridge";
 import { openPanelRoute } from "../navigation/openPanelRoute";
 import { parseShowMeRequest, playShowMe, whenShowMeClosed } from "../showme/ShowMeService";
 import { listTargets } from "./registry";
@@ -101,7 +102,17 @@ async function handleBrowserPane(params: Record<string, unknown>): Promise<RpcRe
   if (!PANE_CALLS.has(fn) || typeof api?.[fn] !== "function") {
     return { ok: false, error: `browser panes can't answer ${fn || "that"} here` };
   }
-  const out = await api[fn]!(...(Array.isArray(params.args) ? params.args : []));
+  const args = Array.isArray(params.args) ? params.args : [];
+  // A DevTools call scripts or pictures the page: only on pages agents may use, checked here
+  // where every backend caller passes (plugin code can call panel_rpc without launcher_panes).
+  // ponytail: checks the url the launcher has now; a navigation in flight can race it.
+  if (fn === "browser_pane_command" && String(args[1] ?? "").trim().toLowerCase() === "devtools") {
+    const state = (await api.browser_pane_state?.(String(args[0] ?? ""))) as { url?: string } | undefined;
+    if (!agentScriptAllowed(String(state?.url ?? ""))) {
+      return { ok: false, error: "DevTools only runs on sandbox localhost pages, YouTube and sites the person allowed" };
+    }
+  }
+  const out = await api[fn]!(...args);
   return out && typeof out === "object" ? (out as RpcResult) : { ok: false, error: "the browser pane gave no answer" };
 }
 

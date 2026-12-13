@@ -10,10 +10,11 @@
 //!
 //! Only http(s) and about: navigations are allowed; Ducky's own UI (loopback on its UI
 //! port or Vite's :5173) is refused, so no shell shows inside itself. Panes run InPrivate
-//! in their own profile folder: nothing a page logs into reaches the disk.
-//! ponytail: the `keepLogins` saved profile (Windows Hello vault) and the `enableCdp` pref
-//! are not read here (CDP: `UEFN_DUCKY_BROWSER_CDP=1` only); add a Rust backend window
-//! method that answers the profile mode when saved logins come back.
+//! in their own profile folder: nothing a page logs into reaches the disk. With the Browser
+//! pref `keepLogins` (the page passes it to `browser_pane_open`) the first pane of the run
+//! asks Windows Hello and the panes use the saved profile instead (`account_vault.rs`): its
+//! cookie key is on disk only while Ducky runs, and Hello holds it the rest of the time.
+//! ponytail: the `enableCdp` pref is not read here (CDP: `UEFN_DUCKY_BROWSER_CDP=1` only).
 //!
 //! Ducky's own backend reaches the panes through the page (`launcher_panes.py` asks
 //! `UiRpcBridge.tsx`'s `browser_pane`). For the Browser plugin's agent tools
@@ -26,6 +27,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use backend::api::account::vault;
 use base64::Engine;
 use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -47,6 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub(super) const SELF_EMBED: &str = "Cannot navigate to the app's own UI (self-embed blocked)";
 const PRIVATE_FAILED: &str = "The Browser couldn't start a private session. Update WebView2 and try again.";
+const LOCKED_NOTE: &str = "Saved logins stayed locked";
 const INIT_FAILED: &str = "WebView2 runtime failed to initialize";
 const VITE_PORT: u16 = 5173;
 const PROFILE_FOLDER: &str = "webview2_browser_private";
@@ -416,6 +419,13 @@ struct Panes {
     /// Panes waiting for the environment.
     waiting: Vec<String>,
     next_gen: u64,
+    /// A page asked for the saved-logins profile (`keepLogins`) before the environment started.
+    keep: bool,
+    /// How this run keeps logins, once decided (for the whole run: the environment is one per
+    /// folder): `Some(true)` the saved profile, `Some(false)` InPrivate.
+    saved: Option<bool>,
+    /// Why saved logins stayed locked this run ("" when they didn't).
+    note: String,
 }
 
 impl Panes {
@@ -444,7 +454,7 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
         return false;
     }
     let now = match name {
-        "browser_pane_open" => open(&arg_str(args, 0), &arg_str(args, 1), &arg_str(args, 2)),
+        "browser_pane_open" => open(&arg_str(args, 0), &arg_str(args, 1), &arg_str(args, 2), arg_bool(args, 3, false)),
         "browser_pane_set_bounds" => set_bounds(
             &arg_str(args, 0),
             [arg_f64(args, 1), arg_f64(args, 2), arg_f64(args, 3), arg_f64(args, 4)],
@@ -518,9 +528,12 @@ fn push(wid: &str, event: &Value) {
     }
 }
 
-fn open(pid: &str, url: &str, wid: &str) -> Value {
+fn open(pid: &str, url: &str, wid: &str, keep: bool) -> Value {
     if pid.is_empty() {
         return json!({"ok": false, "error": "pane_id required"});
+    }
+    if keep {
+        with(|p| p.keep = true);
     }
     let mut target = normalize_url(url);
     if !target.is_empty() && is_app_ui_url(&target, super::ui_port()) {
@@ -946,10 +959,27 @@ fn apply(id: &str) {
 
 // --- WebView2: one environment, a controller per pane ---------------------------------------
 
+/// The folder this run's panes use: the saved-logins profile, or the InPrivate one.
 fn profile_dir() -> PathBuf {
+    if with(|p| p.saved == Some(true)) {
+        return vault::profile_dir("saved");
+    }
     let dir = super::app_data().join(PROFILE_FOLDER);
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// How this run keeps logins: (saved profile, note). `keep` asks `unlock` (Windows Hello:
+/// "" or why it stayed locked); without it, logins an old Ducky left unlocked are deleted.
+fn pick_profile(keep: bool, unlock: impl FnOnce() -> String, forget: impl FnOnce()) -> (bool, String) {
+    if !keep {
+        forget();
+        return (false, String::new());
+    }
+    match unlock() {
+        why if why.is_empty() => (true, String::new()),
+        why => (false, format!("{LOCKED_NOTE} ({why}). This run keeps logins in memory only.")),
+    }
 }
 
 /// Remote debugging for chrome-devtools-mcp, off by default (it makes Cloudflare loop).
@@ -978,7 +1008,28 @@ fn start(id: &str) {
     }
 }
 
+/// Decide (once a run) how logins are kept, then start the environment. Hello's prompt and
+/// the vault's file work run on their own thread, never the UI thread.
 fn start_env() {
+    let (keep, saved) = with(|p| (p.keep, p.saved));
+    if saved.is_some() {
+        return start_env_now();
+    }
+    let wake = super::wake_hwnd();
+    let hwnd = super::window_of("main").map_or(0, |(h, _)| h.0 as isize);
+    std::thread::spawn(move || {
+        let (saved, note) = pick_profile(keep, || vault::unlock(hwnd), vault::forget_unlocked_logins);
+        super::capture::on_ui_from(wake, move || {
+            with(|p| {
+                p.saved = Some(saved);
+                p.note = note;
+            });
+            start_env_now();
+        });
+    });
+}
+
+fn start_env_now() {
     let options = CoreWebView2EnvironmentOptions::default();
     if cdp_enabled() {
         // port 0: the OS picks one; DevToolsActivePort is written under EBWebView.
@@ -1020,11 +1071,13 @@ fn create_controller(id: &str, env: &ICoreWebView2Environment) {
     let Some((host, gen)) = with(|p| p.get(id).filter(|x| x.controller.is_none()).map(|x| (x.host, x.gen))) else {
         return;
     };
+    let saved = with(|p| p.saved == Some(true));
     let started = (|| unsafe {
-        // InPrivate or nothing: a pane that kept its logins would write them to disk.
+        // InPrivate unless this run unlocked the saved profile: a pane that kept its logins
+        // anywhere else would write them to disk unsealed.
         let env10 = env.cast::<ICoreWebView2Environment10>()?;
         let opts = env10.CreateCoreWebView2ControllerOptions()?;
-        opts.SetIsInPrivateModeEnabled(true)?;
+        opts.SetIsInPrivateModeEnabled(!saved)?;
         let key = id.to_string();
         let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
             move |res: windows::core::Result<()>, ctrl: Option<ICoreWebView2Controller>| {
@@ -1442,9 +1495,9 @@ fn cdp_info() -> Value {
 
 /// The engine, its version and the pane protections, for the Browser's trust panel.
 fn runtime_info() -> Value {
-    let (env, wv, started) = with(|p| {
+    let (env, wv, started, saved, note) = with(|p| {
         let wv = p.list.iter().find(|x| x.ready).and_then(|x| x.webview.clone());
-        (p.env.clone(), wv, p.env.is_some() || p.env_starting || !p.list.is_empty())
+        (p.env.clone(), wv, p.env.is_some() || p.env_starting || !p.list.is_empty(), p.saved, p.note.clone())
     });
     let mut version = env.map(|e| read_pwstr(|p| unsafe { e.BrowserVersionString(p) })).unwrap_or_default();
     if version.is_empty() {
@@ -1465,7 +1518,11 @@ fn runtime_info() -> Value {
         "Bad TLS certificates cancelled (not auto-trusted)",
         "Only http(s) and about: navigations allowed",
         "Password saving off",
-        "Logins kept in memory only (InPrivate), nothing written to disk",
+        if saved == Some(true) {
+            "Logins saved, sealed with Windows Hello while Ducky is closed"
+        } else {
+            "Logins kept in memory only (InPrivate), nothing written to disk"
+        },
         "Plugin scripts and captures only on sandbox localhost pages, YouTube and sites you let agents use",
     ];
     protections.push(if cdp {
@@ -1487,8 +1544,12 @@ fn runtime_info() -> Value {
         "host_objects": false,
         "web_message": false,
         "cdp_enabled": cdp,
-        "logins": if started { "memory" } else { "not started" },
-        "logins_note": "",
+        "logins": match (started, saved) {
+            (_, Some(true)) => "saved",
+            (true, _) => "memory",
+            _ => "not started",
+        },
+        "logins_note": note,
         "protections": protections,
     });
     if let (Some(o), Value::Object(e)) = (out.as_object_mut(), extra) {
@@ -1626,6 +1687,16 @@ mod tests {
             json!([[1, 2, 3, 4], [1, 2], "x", [0, 0, 0, 5]])];
         assert_eq!(arg_holes(&args, 9), vec![[1.0, 2.0, 3.0, 4.0]]);
         assert!(arg_holes(&args, 10).is_empty());
+    }
+
+    #[test]
+    fn saved_logins_only_after_hello_unlocks_them() {
+        let mut forgot = false;
+        assert_eq!(pick_profile(false, || panic!("never asks Hello"), || forgot = true), (false, String::new()));
+        assert!(forgot, "memory mode deletes logins an old Ducky left unlocked");
+        assert_eq!(pick_profile(true, String::new, || panic!("keeps the saved profile")), (true, String::new()));
+        let (saved, note) = pick_profile(true, || "cancelled".into(), || panic!("keeps the saved profile"));
+        assert!(!saved && note.starts_with(LOCKED_NOTE) && note.contains("cancelled"));
     }
 
     #[test]

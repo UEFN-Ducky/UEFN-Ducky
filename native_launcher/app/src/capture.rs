@@ -324,6 +324,13 @@ fn on_ui(job: impl FnOnce() + Send + 'static) {
     unsafe { PostMessageW(WAKE.load(Ordering::Relaxed), super::WM_WAKE, 0, 0) };
 }
 
+/// [`on_ui`] from a thread the UI thread started: `wake` is its `wake_hwnd()`, read there
+/// (the window is the UI thread's to look up).
+pub(super) fn on_ui_from(wake: isize, job: impl FnOnce() + Send + 'static) {
+    WAKE.store(wake, Ordering::Relaxed);
+    on_ui(job);
+}
+
 /// The UI thread: the jobs other threads queued.
 pub(super) fn run_queued() {
     let jobs = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(|e| e.into_inner()));

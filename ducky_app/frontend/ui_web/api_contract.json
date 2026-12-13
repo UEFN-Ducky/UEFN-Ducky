@@ -119,7 +119,8 @@
  "browser_pane_open": [
   "pane_id",
   "url=''",
-  "wid=''"
+   "wid=''",
+   "keep=False"
  ],
  "browser_pane_set_bounds": [
   "pane_id",
