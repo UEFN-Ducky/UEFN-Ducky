@@ -4,6 +4,7 @@
 //! start a VM.
 
 pub mod contracts;
+pub mod rootless;
 
 pub use contracts::*;
 
