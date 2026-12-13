@@ -28,7 +28,7 @@ static REFUSED: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
             ),
             "A sandbox ends at commit and push: releasing, publishing and deploying are the owner's.",
         ),
-        rule(r"\bgit\s+push\b", "Push from the project (its git), never from a sandbox copy."),
+        rule(r"\bgit\s+push\b", PUSH),
         // Only where a program stands (start, or after ; && || | ( or a line break, past
         // NAME=value words): `cat docker-compose.yml` and `npm i dockerode` still run.
         rule(
@@ -44,9 +44,26 @@ static REFUSED: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
 pub const CONTAINERS: &str =
     "Ducky runs containers for you, walled: sandbox_run(image=…), sandbox_image_build, sandbox_stack_up, sandbox_kube_apply or sandbox_k8s.";
 
+pub const PUSH: &str =
+    "Push from the project: run git push origin <commit>:<branch> in the project folder. A worktree's commits are already in the project's repo.";
+
+pub const LOGIN_HINT: &str = "Logins are not available inside the walls: fetch and push from the project.";
+
+static LOGIN_FAILURE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)could not read Username|Authentication failed|Permission denied \(publickey\)").expect("login failure"));
+
 /// Why `command` never runs in a sandbox, or ''.
 pub fn refusal(command: &str) -> &'static str {
     REFUSED.iter().find(|(pattern, _)| pattern.is_match(command)).map_or("", |(_, why)| why)
+}
+
+/// [`LOGIN_HINT`] when a walled git's `output` failed on a login, else ''.
+pub fn login_hint(output: &str) -> &'static str {
+    if LOGIN_FAILURE.is_match(output) {
+        LOGIN_HINT
+    } else {
+        ""
+    }
 }
 
 #[cfg(test)]
@@ -111,8 +128,23 @@ mod tests {
     }
 
     #[test]
-    fn a_push_gets_the_same_message() {
-        assert_eq!(refusal("git push"), "Push from the project (its git), never from a sandbox copy.");
+    fn a_push_names_the_command_to_run_in_the_project() {
+        assert_eq!(
+            refusal("git push"),
+            "Push from the project: run git push origin <commit>:<branch> in the project folder. A worktree's commits are already in the project's repo."
+        );
         assert_eq!(refusal("GIT  PUSH --force"), refusal("git push"));
+    }
+
+    #[test]
+    fn a_login_failure_inside_the_walls_gets_the_hint() {
+        for output in [
+            "fatal: could not read Username for 'https://github.com': No such device or address",
+            "remote: Invalid username or password.\nfatal: Authentication failed for 'https://x/y.git/'",
+            "git@github.com: Permission denied (publickey).",
+        ] {
+            assert_eq!(super::login_hint(output), super::LOGIN_HINT, "{output}");
+        }
+        assert_eq!(super::login_hint("Everything up-to-date"), "");
     }
 }

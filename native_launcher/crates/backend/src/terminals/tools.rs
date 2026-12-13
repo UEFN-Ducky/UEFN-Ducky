@@ -53,6 +53,25 @@ pub fn hides_output(command: &str) -> String {
     }
 }
 
+/// `cwd` is `root` or a folder inside it (separators and, on Windows, case ignored).
+fn inside(cwd: &str, root: &std::path::Path) -> bool {
+    let norm = |path: &str| {
+        let path = path.trim().replace('\\', "/").trim_end_matches('/').to_string();
+        if cfg!(windows) { path.to_lowercase() } else { path }
+    };
+    let (cwd, root) = (norm(cwd), norm(&root.to_string_lossy()));
+    !root.is_empty() && (cwd == root || cwd.starts_with(&format!("{root}/")))
+}
+
+/// What a sandbox refuses, refused the same in a terminal opened in a sandbox folder ('' elsewhere).
+pub fn sandbox_refusal(cwd: &str, root: &std::path::Path, command: &str) -> &'static str {
+    if inside(cwd, root) {
+        crate::sandbox::policy::refusal(command)
+    } else {
+        ""
+    }
+}
+
 /// A run that came back early keeps the manager's answer, plus the call that reads the rest.
 pub fn early_return_hint(mut result: Value) -> Value {
     if result.is_object() && (result.get("still_running").is_some_and(truthy) || result.get("waiting_for_approval").is_some_and(truthy)) && result.get("read_with").is_none() {
@@ -156,6 +175,12 @@ async fn ducky_terminal_run(args: Value, who: Value) -> Value {
     if !hidden.is_empty() {
         return reply(&args, &json!({"ok": false, "error": hidden, "session_id": session_id}));
     }
+    let cwd = MANAGER.get(&session_id).map(|session| session.cwd.clone()).unwrap_or_default();
+    let sandboxes = crate::sandbox::paths::root();
+    let refused = sandbox_refusal(&cwd, &sandboxes, &command);
+    if !refused.is_empty() {
+        return reply(&args, &json!({"ok": false, "error": refused, "session_id": session_id}));
+    }
     let api = match app() {
         Ok(api) => api,
         Err(out) => return reply(&args, &out),
@@ -171,6 +196,12 @@ async fn ducky_terminal_run(args: Value, who: Value) -> Value {
     if !auto && pystr(&out["error"]).contains("not approved") {
         out["asked_in_chat"] = json!(if chat.is_empty() { "(no chat: the call carried no chat identity)".to_string() } else { chat.clone() });
         out["chat_allows_everything"] = json!(chat_allows_everything(&chat).await);
+    }
+    if inside(&cwd, &sandboxes) {
+        let hint = crate::sandbox::policy::login_hint(&format!("{} {}", pystr(&out["output_tail"]), pystr(&out["output"])));
+        if !hint.is_empty() {
+            out["hint"] = json!(hint);
+        }
     }
     if background && !chat.is_empty() && out.get("ok").is_some_and(truthy) {
         out["when_done"] = json!("Ducky messages this chat when it ends and starts you again: go on with other work or end the turn; no waiting loop.");
@@ -233,6 +264,18 @@ mod tests {
         let who = held.identity();
         drop(held);
         assert!(!super::auto_approved(&who, "", "npm test").await);
+    }
+
+    #[test]
+    fn a_terminal_in_a_sandbox_folder_refuses_what_a_sandbox_refuses() {
+        let root = std::path::Path::new("C:/data/sandboxes");
+        let inside = if cfg!(windows) { "c:\\Data\\Sandboxes\\chat-1\\work\\s86" } else { "C:/data/sandboxes/chat-1/work/s86" };
+        assert_eq!(super::sandbox_refusal(inside, root, "git push origin HEAD:main"), crate::sandbox::policy::PUSH);
+        assert_eq!(super::sandbox_refusal(inside, root, "docker ps"), crate::sandbox::policy::CONTAINERS);
+        assert_eq!(super::sandbox_refusal(inside, root, "git commit -m x"), "");
+        for outside in ["C:/repo", "C:/data/sandboxes-old/x", ""] {
+            assert_eq!(super::sandbox_refusal(outside, root, "git push"), "", "{outside}");
+        }
     }
 
     #[test]

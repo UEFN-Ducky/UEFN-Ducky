@@ -32,7 +32,8 @@ _REFUSED: tuple[tuple[re.Pattern[str], str], ...] = (
         r"|\bfly(ctl)?\s+deploy\b|\bvercel\b[^\n]*--prod|marketplace_upload|uds_app_release", re.I),
      "A sandbox ends at commit and push: releasing, publishing and deploying are the owner's."),
     (re.compile(r"\bgit\s+push\b", re.I),
-     "Push from the project (its git), never from a sandbox copy."),
+     "Push from the project: run git push origin <commit>:<branch> in the project folder. "
+     "A worktree's commits are already in the project's repo."),
     # Only where a program stands (start, or after ; && || | ( or a line break, past
     # NAME=value words): `cat docker-compose.yml` and `npm i dockerode` still run.
     (re.compile(

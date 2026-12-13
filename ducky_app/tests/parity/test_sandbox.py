@@ -29,7 +29,9 @@ def test_the_refusals_are_pythons(rust_store) -> None:
 
     for command in _COMMANDS:
         assert _probe(rust_store, "refusal", command=command) == refusal(command), command
-    assert _probe(rust_store, "refusal", command="git push") == "Push from the project (its git), never from a sandbox copy."
+    assert _probe(rust_store, "refusal", command="git push") == (
+        "Push from the project: run git push origin <commit>:<branch> in the project folder. "
+        "A worktree's commits are already in the project's repo.")
 
 
 def test_a_chat_id_is_checked_the_same(rust_store) -> None:
