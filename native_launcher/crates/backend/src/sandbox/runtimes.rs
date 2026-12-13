@@ -125,9 +125,13 @@ pub const PORTABLE: [Manifest; 3] = [
 /// The single integration point: `(folder under tools_root, manifests)` per adapter module
 /// ("" = the shared folder every sandbox's PATH includes). Each adapter owns its
 /// `pub const MANIFESTS` and gets one line here, nothing else. A name lives in one row only.
-// Waiting for `pub mod macos; pub mod compose; pub mod kind;` in vm.rs, then:
-// ("", &super::vm::macos::MANIFESTS), ("compose", &super::vm::compose::MANIFESTS), ("k8s", &super::vm::kind::TOOLS)
-const ADAPTERS: &[(&str, &[Manifest])] = &[("", &super::wsl::MANIFESTS), ("sh", &SH)];
+const ADAPTERS: &[(&str, &[Manifest])] = &[
+    ("", &super::wsl::MANIFESTS),
+    ("", &super::vm::macos::MANIFESTS),
+    ("compose", &super::vm::compose::MANIFESTS),
+    ("k8s", &super::vm::kind::TOOLS),
+    ("sh", &SH),
+];
 
 /// busybox-w32's `sh`, the POSIX shell of a walled Windows sandbox: Git Bash's msys2 runtime
 /// dies at start inside the walls, busybox-w32 passed 7 of 7 console checks there. Windows
@@ -776,15 +780,38 @@ mod tests {
     #[test]
     fn a_mac_uses_the_matching_lima_build_without_windows_tools() {
         let dir = scratch();
-        let lima = |arch| Manifest { name: "lima", version: "2.3.1", os: Os::Macos, arch, kind: Kind::Tar, url: "https://example.test/lima.tar.gz", sha256: SHA, folder: "lima-2.3.1", strip: "", check: "bin/limactl" };
-        let list: Vec<Manifest> = vec![lima(Arch::Arm64), lima(Arch::X64)];
-        let all: Vec<&Manifest> = manifests().chain(list.iter()).collect();
-        let mac = Some(Target { os: Os::Macos, arch: Arch::Arm64 });
-        assert!(matches!(select_in(all.iter().copied(), "lima", mac, &dir), Ok(Selection::Setup(spec)) if spec.os == Os::Macos && spec.arch == Arch::Arm64));
-        for windows_only in ["node", "uv", "git", "podman"] {
-            assert_eq!(select_in(all.iter().copied(), windows_only, mac, &dir).unwrap_err(), format!("{windows_only} has no build for macos"));
+        for arch in [Arch::Arm64, Arch::X64] {
+            let mac = Some(Target { os: Os::Macos, arch });
+            match select_in(manifests(), "lima", mac, &dir) {
+                Ok(Selection::Setup(spec)) => {
+                    assert!(spec.os == Os::Macos && spec.arch == arch && spec.kind == Kind::Tar, "{spec:?}");
+                    assert!(spec.url.contains(if arch == Arch::X64 { "Darwin-x86_64" } else { "Darwin-arm64" }), "{}", spec.url);
+                }
+                other => panic!("{arch:?}: {other:?}"),
+            }
+            for windows_only in ["node", "uv", "git", "podman", "sh"] {
+                assert_eq!(select_in(manifests(), windows_only, mac, &dir).unwrap_err(), format!("{windows_only} has no build for macos"));
+            }
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lima_compose_and_the_cluster_tools_are_registered() {
+        let root = paths::tools_root();
+        let (lima_at, lima) = group_of("lima").expect("lima");
+        assert_eq!((lima_at, lima.len()), (root.clone(), super::super::vm::macos::MANIFESTS.len()));
+        let (compose_at, compose) = group_of("compose").expect("compose");
+        assert_eq!(compose_at, super::super::vm::compose::compose_root(), "same folder compose.rs uses");
+        assert_eq!(compose.len(), super::super::vm::compose::MANIFESTS.len());
+        for name in super::super::vm::kind::NAMES {
+            let (at, tools) = group_of(name).expect(name);
+            assert_eq!(at, super::super::vm::kind::k8s_root(), "{name}: same folder kind.rs uses");
+            assert_eq!(tools.len(), super::super::vm::kind::TOOLS.len());
+        }
+        for spec in manifests() {
+            assert!(pinned(spec), "{} {:?} {:?}", spec.name, spec.os, spec.arch);
+        }
     }
 
     #[test]
