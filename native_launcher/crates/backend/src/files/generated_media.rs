@@ -49,9 +49,15 @@ pub fn dir() -> PathBuf {
     crate::app_data_dir().join("generated_images")
 }
 
-/// `build_generated_image_url`.
+/// `build_generated_image_url`: signed (`known::signed_path`) so the macOS and Linux
+/// window's `<img>` passes the guard; plain with no secret file.
 pub fn url(name: &str) -> String {
-    crate::sandbox::attachment_url("", name).replace("/chat-attachments//", "/generated-images/")
+    url_with(crate::workflows::nodes::files::page_port(&crate::app_data_dir()), name, crate::local_secret().as_deref())
+}
+
+fn url_with(port: i64, name: &str, secret: Option<&str>) -> String {
+    let name = Path::new(name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("http://127.0.0.1:{port}{}", crate::sources::known::signed_path_with(secret, "generated-images", &name, &name))
 }
 
 fn mime_for(path: &Path) -> String {
@@ -317,4 +323,16 @@ pub fn hydrate(raw: &Value) -> Value {
         out["data_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
     }
     out
+}
+
+#[cfg(test)]
+mod signed_link_tests {
+    use super::url_with;
+
+    #[test]
+    fn generated_image_links_are_signed() {
+        let sig = crate::sources::known::media_signature("s3cret", "generated-images/cat.png");
+        assert_eq!(url_with(4199, "cat.png", Some("s3cret")), format!("http://127.0.0.1:4199/generated-images/~{sig}/cat.png"));
+        assert_eq!(url_with(4199, "sub/cat.png", None), "http://127.0.0.1:4199/generated-images/cat.png");
+    }
 }

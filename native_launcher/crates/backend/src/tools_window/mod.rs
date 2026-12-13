@@ -241,6 +241,13 @@ mod sys {
     }
 }
 
+/// A screenshot with no chat: `/tool-captures/<name>` on the page's port, signed
+/// (`known::signed_path`) so the macOS and Linux window's `<img>` passes the guard; plain
+/// with no secret file.
+fn tool_capture_url(port: i64, name: &str, secret: Option<&str>) -> String {
+    format!("http://127.0.0.1:{port}{}", crate::sources::known::signed_path_with(secret, "tool-captures", name, name))
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod live {
     use std::collections::HashMap;
@@ -316,7 +323,8 @@ mod live {
     pub(super) fn save_capture(bytes: &[u8], prefix: &str, conv_id: &str) -> Result<Value, String> {
         let name = picture_name(prefix, now().0, &hex8());
         let (dir, url) = if conv_id.is_empty() {
-            let url = crate::sandbox::attachment_url("", &name).replace("/chat-attachments//", "/tool-captures/");
+            let port = crate::workflows::nodes::files::page_port(&crate::app_data_dir());
+            let url = super::tool_capture_url(port, &name, crate::local_secret().as_deref());
             (crate::app_data_dir().join("tool_captures"), url)
         } else {
             let dir = crate::app_data_dir().join("chats").join("projects").join(crate::store::plans::ONE_LIST_PROJECT).join("conversations").join(conv_id).join("attachments");
@@ -594,6 +602,13 @@ mod live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_capture_links_are_signed() {
+        let sig = crate::sources::known::media_signature("s3cret", "tool-captures/shot_1_ab.png");
+        assert_eq!(tool_capture_url(4199, "shot_1_ab.png", Some("s3cret")), format!("http://127.0.0.1:4199/tool-captures/~{sig}/shot_1_ab.png"));
+        assert_eq!(tool_capture_url(4199, "shot_1_ab.png", None), "http://127.0.0.1:4199/tool-captures/shot_1_ab.png");
+    }
 
     #[test]
     fn key_names_map_to_virtual_keys() {

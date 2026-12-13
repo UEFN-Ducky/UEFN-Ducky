@@ -1305,9 +1305,21 @@ fn save_snip(out: &mut Value, data: &Path, conv_id: &str) {
     }
     let text = path.to_string_lossy().into_owned();
     out["name"] = json!(name);
-    out["media_url"] = json!(format!("http://127.0.0.1:{}/chat-attachments/{conv_id}/{name}", panel_port(data)));
+    out["media_url"] = json!(snip_url(panel_port(data), conv_id, &name, server::read_secret(data).as_deref()));
     out["path"] = json!(text);
     out["capture_path"] = json!(text);
+}
+
+/// `/chat-attachments/<conv>/<name>` on the page's port, signed as the UI port checks it
+/// (`server::media_signature`, the backend's `known::signed_path`): the macOS and Linux
+/// window's `<img>` can't send the secret header. Plain with no secret file. `conv_id` and
+/// `name` are plain `[A-Za-z0-9._-]` (`chat_attachments`), so their URL text is themselves.
+fn snip_url(port: i64, conv_id: &str, name: &str, secret: Option<&str>) -> String {
+    let file = format!("{conv_id}/{name}");
+    match secret {
+        Some(secret) => format!("http://127.0.0.1:{port}/chat-attachments/~{}/{file}", server::media_signature(secret, &format!("chat-attachments/{file}"))),
+        None => format!("http://127.0.0.1:{port}/chat-attachments/{file}"),
+    }
 }
 
 fn clear_clipboard() {
@@ -1514,6 +1526,15 @@ mod tests {
         assert!(path.is_file());
         assert!(out["media_url"].as_str().unwrap().ends_with(&format!("/chat-attachments/abc-123/{}", out["name"].as_str().unwrap())));
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_apps_capture_link_carries_the_servers_signature() {
+        // The pinned vector of `server` `the_signature_matches_the_backends`.
+        assert_eq!(server::media_signature("s3cret", "project-media/art%2Fpic%20one.png"), "27db0706f8d542a4cc232c61565e7ec1");
+        let sig = server::media_signature("s3cret", "chat-attachments/abc-123/snip_1_ab.png");
+        assert_eq!(snip_url(4199, "abc-123", "snip_1_ab.png", Some("s3cret")), format!("http://127.0.0.1:4199/chat-attachments/~{sig}/abc-123/snip_1_ab.png"));
+        assert_eq!(snip_url(4199, "abc-123", "snip_1_ab.png", None), "http://127.0.0.1:4199/chat-attachments/abc-123/snip_1_ab.png");
     }
 
     #[test]
