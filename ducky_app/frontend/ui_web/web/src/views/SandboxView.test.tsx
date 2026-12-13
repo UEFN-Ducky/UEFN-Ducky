@@ -17,6 +17,9 @@ const api = vi.hoisted(() => ({
   sandbox_image_remove: vi.fn(async () => ({ ok: true })),
   sandbox_container_create: vi.fn(),
   sandbox_change_compare: vi.fn(async () => ({ ok: true, rows: [] })),
+  sandbox_compose_preview: vi.fn(async () => ({ ok: true, token: "tok-1", errors: [], services: [], conflicts: [], capacity: { memoryMb: 0, cpus: 0, fits: true } })),
+  sandbox_compose_apply: vi.fn(async () => ({ ok: true })),
+  sandbox_compose_services: vi.fn(async () => ({ ok: true, services: [] })),
   plugin_call: vi.fn(),
 }));
 const confirm = vi.hoisted(() => vi.fn(async () => true));
@@ -26,7 +29,9 @@ vi.mock("../contexts/ConfirmModalContext", () => ({ confirmFromHost: confirm }))
 vi.mock("../navigation/openChatReference", () => ({ requestOpenChatTab: openChat }));
 
 import {
+  NO_CHAT_FOR_COMPOSE,
   NO_CHAT_FOR_CREATE,
+  makeComposeApi,
   SANDBOX_ROWS_PAGE,
   SandboxView,
   forgetSandboxSelection,
@@ -472,6 +477,38 @@ it("a create with no chat never reaches the backend", async () => {
   const reply = await runImage.sandbox_container_create(SPEC, 7);
   expect(api.sandbox_container_create).not.toHaveBeenCalled();
   expect(reply).toEqual(expect.objectContaining({ ok: false, error: NO_CHAT_FOR_CREATE }));
+});
+
+// ── Hand-off: the chat with the compose preview and apply ──
+
+it("compose preview sends the project's chat", async () => {
+  const compose = makeComposeApi(() => "c1");
+  const inputs = { files: ["work/compose.yaml"], profiles: [] };
+  const preview = await compose.preview(inputs, new AbortController().signal);
+  expect(api.sandbox_compose_preview).toHaveBeenCalledWith({ ...inputs, chat_id: "c1" }, "c1");
+  expect(preview.token).toBe("tok-1");
+});
+
+it("compose apply sends the same chat", async () => {
+  const compose = makeComposeApi(() => "c1");
+  await compose.preview({ files: ["work/compose.yaml"], profiles: [] }, new AbortController().signal);
+  expect(await compose.apply("tok-1", () => undefined)).toEqual({ ok: true });
+  expect(api.sandbox_compose_apply).toHaveBeenCalledWith("tok-1", "c1");
+});
+
+it("no chat shows the pick-a-chat state and calls nothing", async () => {
+  const compose = makeComposeApi(() => "");
+  await expect(compose.preview({ files: ["work/compose.yaml"], profiles: [] }, new AbortController().signal)).rejects.toThrow(NO_CHAT_FOR_COMPOSE);
+  await expect(compose.apply("tok-1", () => undefined)).rejects.toThrow(NO_CHAT_FOR_COMPOSE);
+
+  // On the Projects page with no project picked and no chat selected, the page says so instead.
+  render(<SandboxView widthPx={1200} />);
+  await screen.findByText("ducky-ui-dev");
+  fireEvent.click(screen.getByRole("tab", { name: "Projects" }));
+  expect(await screen.findByText(NO_CHAT_FOR_COMPOSE, {}, { timeout: 4000 })).toBeTruthy();
+  expect(api.sandbox_compose_preview).not.toHaveBeenCalled();
+  expect(api.sandbox_compose_apply).not.toHaveBeenCalled();
+  expect(api.sandbox_compose_services).not.toHaveBeenCalled();
 });
 
 it("compare sends the row's project", async () => {

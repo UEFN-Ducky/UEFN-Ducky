@@ -305,20 +305,35 @@ const buildsApi: BuildsApi = {
   },
 };
 
-const composeApi: ComposeApi = {
-  preview: (inputs) => unwrap(panelCall("sandbox_compose_preview", inputs)),
-  async apply(token) {
-    const r = await panelCall<ApplyResult | SandboxRefusal>("sandbox_compose_apply", token);
-    if (isRefusal(r)) throw new CallError(r);
-    return r;
-  },
-  services: async () => (await unwrap<{ services: ServiceState[] }>(panelCall("sandbox_compose_services"))).services,
-  async serviceAction(service, action) {
-    const r = await panelCall<ActionResult | SandboxRefusal>("sandbox_service_action", service, action);
-    if (isRefusal(r)) throw new CallError(r);
-    return r;
-  },
-};
+export const NO_CHAT_FOR_COMPOSE = "Pick a project, or open the Sandbox tab from a chat, to preview a Compose file.";
+
+/** The Compose page's API. Preview and apply carry the asking chat: the backend reads files only in
+ * that chat's sandbox and refuses a preview without it. `chat_id` goes as the call's second argument
+ * (the handler reads a top-level `chat_id`; it binds once the method table lists `chat_id=''`) and
+ * inside `inputs` too. With no chat nothing is sent. */
+export function makeComposeApi(chat: () => string): ComposeApi {
+  const noChat = () => new CallError({ error: NO_CHAT_FOR_COMPOSE });
+  return {
+    preview: (inputs) => {
+      const chatId = chat();
+      if (!chatId) return Promise.reject(noChat());
+      return unwrap(panelCall("sandbox_compose_preview", { ...inputs, chat_id: chatId }, chatId));
+    },
+    async apply(token) {
+      const chatId = chat();
+      if (!chatId) throw noChat();
+      const r = await panelCall<ApplyResult | SandboxRefusal>("sandbox_compose_apply", token, chatId);
+      if (isRefusal(r)) throw new CallError(r);
+      return r;
+    },
+    services: async () => (await unwrap<{ services: ServiceState[] }>(panelCall("sandbox_compose_services"))).services,
+    async serviceAction(service, action) {
+      const r = await panelCall<ActionResult | SandboxRefusal>("sandbox_service_action", service, action);
+      if (isRefusal(r)) throw new CallError(r);
+      return r;
+    },
+  };
+}
 
 const inspectApi: InspectApi = {
   async summary(rowId) {
@@ -705,13 +720,23 @@ const LOG_KINDS = new Set<SandboxRowKind>(["app", "container", "stack"]);
 /** Every dashboard page but the Sandboxes list, in tab order, each with its own API props. */
 function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
   const runImageApi = makeRunImageApi(env); // one object for the tab's life: RunImage keys effects on it
+  // The chat Compose previews for: the selected project row's owner, else the tab's chat.
+  let composeChat = "";
+  const composeApi = makeComposeApi(() => composeChat); // one object: ComposeProject keys effects on it
   function StacksPageWith(ProjectList: ComponentType<SandboxPageProps>, ComposeProject: ComponentType<ComposeProjectProps>) {
     return function StacksPage(ctx: SandboxPageProps) {
+      const projectId = [...ctx.rowState.selected][0];
+      const projectChat = projectId ? env.rows().find((r) => r.id === projectId)?.conv_id : undefined;
+      composeChat = projectChat || env.chatId();
       return (
         <>
           <ProjectList {...ctx} />
-          <ComposeProject api={composeApi} availableFiles={[]} availableProfiles={[]} onOpenSource={() => undefined}
-            onOpenView={(view, service) => env.openByName(service, view === "limits" ? "details" : view)} />
+          {composeChat ? (
+            <ComposeProject key={composeChat} api={composeApi} availableFiles={[]} availableProfiles={[]} onOpenSource={() => undefined}
+              onOpenView={(view, service) => env.openByName(service, view === "limits" ? "details" : view)} />
+          ) : (
+            <p className="sandbox-tab__muted" role="status">{NO_CHAT_FOR_COMPOSE}</p>
+          )}
         </>
       );
     };
