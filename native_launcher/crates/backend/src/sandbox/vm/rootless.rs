@@ -21,6 +21,10 @@ pub const MIN_SYSTEMD: u32 = 252;
 pub const DELEGATE_DROPIN_PATH: &str = "/etc/systemd/system/user@.service.d/uefn-ducky-delegate.conf";
 pub const DELEGATE_DROPIN: &str = "[Service]\nDelegate=yes\n";
 
+/// iptables modules rootless kind needs; only root can load them (kind's
+/// rootless page, S1.11). Ducky never loads them: the refusal names the command.
+pub const KIND_KERNEL_MODULES: [&str; 4] = ["ip_tables", "iptable_nat", "ip6_tables", "ip6table_nat"];
+
 const REFUSAL: &str = "A real cluster needs systemd 252 or newer here, or Ducky's package. Use sandbox_kube_apply.";
 
 /// Writes Ducky's containers.conf into `dir` and returns its path.
@@ -80,10 +84,37 @@ pub struct HostFacts {
     pub user_controllers: Option<String>,
     /// Running from the AppImage, which has no post-install step.
     pub appimage: bool,
+    /// Entries of `KIND_KERNEL_MODULES` neither loaded nor built in.
+    pub missing_modules: Vec<String>,
+}
+
+/// The kernel modules `is_present` does not find, in `KIND_KERNEL_MODULES` order.
+pub fn missing_modules(is_present: impl Fn(&str) -> bool) -> Vec<String> {
+    KIND_KERNEL_MODULES.iter().filter(|m| !is_present(m)).map(|m| m.to_string()).collect()
+}
+
+/// Loaded or built in: `/sys/module/<name>` exists, or the kernel's
+/// `modules.builtin` lists it (built-ins without parameters have no sysfs dir).
+pub fn module_present(name: &str, sys_module: &Path, builtin_list: &str) -> bool {
+    sys_module.join(name).exists()
+        || builtin_list.lines().any(|l| l.rsplit('/').next().and_then(|f| f.strip_suffix(".ko")) == Some(name))
+}
+
+/// Runs `start` (downloads, `kind create`) only when the host is ready, so a
+/// refusal comes before anything is fetched or created.
+pub fn ready_then<T>(facts: &HostFacts, start: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    cluster_ready(facts)?;
+    start()
 }
 
 /// Can a rootless kind cluster start here? Err is the refusal with its fix.
 pub fn cluster_ready(f: &HostFacts) -> Result<(), String> {
+    if !f.missing_modules.is_empty() {
+        let names = f.missing_modules.join(" ");
+        return Err(format!(
+            "A real cluster needs these kernel modules loaded: {names}. Run: sudo modprobe -a {names}. Use sandbox_kube_apply meanwhile."
+        ));
+    }
     if !f.cgroup_v2 {
         return Err("A real cluster needs cgroup v2 here (Podman reports v1). Use sandbox_kube_apply.".into());
     }
@@ -146,6 +177,12 @@ pub fn linux_cluster_ready() -> Result<(), String> {
             .ok()
         }),
         appimage: std::env::var_os("APPIMAGE").is_some(),
+        missing_modules: {
+            let release = stdout("uname", &["-r"]).unwrap_or_default();
+            let builtin = std::fs::read_to_string(format!("/lib/modules/{}/modules.builtin", release.trim()))
+                .unwrap_or_default();
+            missing_modules(|m| module_present(m, Path::new("/sys/module"), &builtin))
+        },
     };
     cluster_ready(&facts)
 }
@@ -183,7 +220,12 @@ mod tests {
 
     #[test]
     fn an_old_systemd_is_refused_with_the_fix() {
-        let old = HostFacts { cgroup_v2: true, systemd: Some(249), user_controllers: Some("memory pids".into()), appimage: false };
+        let old = HostFacts {
+            cgroup_v2: true,
+            systemd: Some(249),
+            user_controllers: Some("memory pids".into()),
+            ..HostFacts::default()
+        };
         assert_eq!(cluster_ready(&old), Err(REFUSAL.into()));
         let app = cluster_ready(&HostFacts { appimage: true, ..old.clone() }).unwrap_err();
         assert!(app.starts_with(REFUSAL) && app.contains(DELEGATE_DROPIN_PATH) && app.contains("sudo systemctl daemon-reload"));
@@ -209,6 +251,46 @@ mod tests {
             node_cap_args("ducky-control-plane", Budget { memory_mb: 4096, cpus: 2 }),
             s(&["update", "--memory", "4096m", "--cpus", "2", "ducky-control-plane"])
         );
+    }
+
+    fn ready_host() -> HostFacts {
+        HostFacts { cgroup_v2: true, systemd: Some(255), ..HostFacts::default() }
+    }
+
+    #[test]
+    fn a_missing_kernel_module_is_refused_with_the_modprobe_line() {
+        let missing = missing_modules(|m| m != "ip6table_nat" && m != "iptable_nat");
+        assert_eq!(missing, s(&["iptable_nat", "ip6table_nat"]));
+        let err = cluster_ready(&HostFacts { missing_modules: missing, ..ready_host() }).unwrap_err();
+        assert_eq!(
+            err,
+            "A real cluster needs these kernel modules loaded: iptable_nat ip6table_nat. \
+             Run: sudo modprobe -a iptable_nat ip6table_nat. Use sandbox_kube_apply meanwhile."
+        );
+        assert_eq!(cluster_ready(&ready_host()), Ok(()));
+    }
+
+    #[test]
+    fn a_built_in_module_counts_as_loaded() {
+        let sys = std::env::temp_dir().join(format!("ducky-sysmod-{}", std::process::id()));
+        std::fs::create_dir_all(sys.join("ip_tables")).unwrap();
+        let builtin = "kernel/net/ipv4/netfilter/iptable_nat.ko\nkernel/net/ipv6/netfilter/ip6_tables.ko\n";
+        let missing = missing_modules(|m| module_present(m, &sys, builtin));
+        std::fs::remove_dir_all(&sys).unwrap();
+        assert_eq!(missing, s(&["ip6table_nat"]));
+    }
+
+    #[test]
+    fn the_module_check_runs_before_any_download() {
+        let mut fetched = false;
+        let facts = HostFacts { missing_modules: s(&["ip_tables"]), ..ready_host() };
+        let err = ready_then(&facts, || {
+            fetched = true;
+            Ok(())
+        });
+        assert!(err.unwrap_err().contains("sudo modprobe -a ip_tables"));
+        assert!(!fetched);
+        assert_eq!(ready_then(&ready_host(), || Ok(7)), Ok(7));
     }
 
     #[test]
