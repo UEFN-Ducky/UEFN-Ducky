@@ -243,6 +243,8 @@ pub const SERVED: &[&str] = &[
     "sandbox_backups",
     "sandbox_restore_copy",
     "sandbox_storage_usage",
+    "sandbox_preview",
+    "sandbox_diagnostic_preview",
     "sandbox_jobs",
     "sandbox_job",
     "sandbox_job_cancel",
@@ -278,11 +280,9 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_settings_get", "no panel arm over settings::load (sandbox/panel.rs over sandbox/settings.rs)"),
     ("sandbox_settings_set", "no whole-settings save with a generation check (sandbox/settings.rs)"),
     ("sandbox_vm_remove", "no panel adapter over the VM removal (sandbox/vm/uninstall.rs)"),
-    ("sandbox_checks", "no list of past checks: check.rs has only sandbox_check and sandbox_check_result (sandbox/check.rs)"),
-    ("sandbox_diagnostic_preview", "no diagnostic bundle preview function (sandbox/capture.rs)"),
+    ("sandbox_checks", "check.rs keeps its check jobs private: no `check::recent() -> Vec<String>` (ids, newest first) to list past checks (sandbox/check.rs); panel.rs checks_from is ready"),
     ("sandbox_terminals", "no per-row terminal list in terminals::manager (terminals/manager.rs)"),
     ("sandbox_stop_container", "no panel adapter over containers::stop with the chat (sandbox/containers.rs)"),
-    ("sandbox_preview", "no row preview function (sandbox/rows.rs)"),
     ("sandbox_transfer", "no PC-to-container file copy: inspect.rs only copies out (sandbox/inspect.rs)"),
     ("sandbox_restore", "no in-place restore in backup.rs (sandbox/backup.rs)"),
     ("sandbox_volume_cutover", "no function points a stopped service's mount at another volume: backup::cut_over's apply (sandbox/vm/stacks.rs or sandbox/containers.rs); panel.rs cutover_answer is ready"),
@@ -498,6 +498,15 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 let mut out = unsupported(name);
                 out["fix"] = "Switching to a restored copy comes with a newer Ducky; the volume and its copy are unchanged.".into();
                 out
+            }
+            // The inventory's last snapshot only: no engine call, the VM is never woken.
+            "sandbox_preview" => {
+                let rows: Vec<Row> = inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+                row_preview_answer(&rows, &arg(&args, "row_id"))
+            }
+            "sandbox_diagnostic_preview" => {
+                let rows: Vec<Row> = inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+                diagnostic_answer(crate::sandbox::events::store(), &rows, &asking_chat(&args))
             }
             "sandbox_storage_usage" => tokio::task::spawn_blocking(|| {
                 use crate::sandbox::{image_archive, storage};
@@ -1798,6 +1807,70 @@ fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
         restore_answer(&io, &vols, args, volumes_generation(&vols), &backups_dir, &RESTORED, now)
     });
     answer.unwrap_or_else(|error| refusal("disconnected", error, Some("Open the Sandbox tab's Linux setup.")))
+}
+
+// ── previews and past checks ──
+
+/// `sandbox_preview(row_id)`: `{preview: SandboxPreview}` from the row's own detail: its
+/// first published port as a loopback URL ('' when it serves nothing).
+fn row_preview_answer(rows: &[Row], row_id: &str) -> Value {
+    let Some(row) = rows.iter().find(|r| r.id == row_id) else {
+        return refusal("not_found", format!("No row '{row_id}' in the Sandbox tab."), None);
+    };
+    let detail: Value = serde_json::from_str(&row.detail).unwrap_or_default();
+    let ports: Vec<u64> = detail["ports"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    let url = match (row.state.as_str(), ports.first()) {
+        ("running", Some(port)) => format!("http://127.0.0.1:{port}/"),
+        _ => String::new(),
+    };
+    json!({"ok": true, "preview": {"row_id": row.id, "url": url, "picture": null}, "name": row.name, "image": detail["image"], "state": row.state, "ports": ports})
+}
+
+/// `sandbox_diagnostic_preview`: `DiagnosticPreview` built by `events::Store::diagnostic_preview`
+/// (versions and redacted events per project; nothing is written or uploaded).
+fn diagnostic_answer(store: &crate::sandbox::events::Store, rows: &[Row], asking: &str) -> Value {
+    let mut pairs: Vec<(String, String)> = rows
+        .iter()
+        .filter(|r| asking.is_empty() || r.owner_chat == asking)
+        .filter_map(|r| {
+            let project = serde_json::from_str::<Value>(&r.detail).ok()?["project"].as_str()?.to_string();
+            (!r.owner_chat.is_empty() && !project.is_empty()).then(|| (r.owner_chat.clone(), project))
+        })
+        .collect();
+    pairs.sort();
+    pairs.dedup();
+    let version = env!("CARGO_PKG_VERSION");
+    let mut bundles = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
+    for (chat, project) in &pairs {
+        if let Ok(bundle) = store.diagnostic_preview(Reader::Ui, chat, project, &[("ducky", version)], &[]) {
+            reasons.extend(bundle["events"].as_array().into_iter().flatten().filter_map(|e| e["reason"].as_str().map(String::from)));
+            bundles.push(bundle);
+        }
+    }
+    reasons.sort();
+    reasons.dedup();
+    let text = serde_json::to_string_pretty(&bundles).unwrap_or_default();
+    let redactions = text.matches("redacted").count();
+    json!({"ok": true, "text": text, "versions": {"ducky": version}, "reasonCodes": reasons, "redactions": redactions})
+}
+
+/// `sandbox_checks`: `{checks: SandboxCheck[]}` from `sandbox_check_result` answers (oldest
+/// first): the newest check's lines first.
+#[cfg_attr(not(test), allow(dead_code))]
+fn checks_from(results: &[Value]) -> Value {
+    let checks: Vec<Value> = results
+        .iter()
+        .rev()
+        .flat_map(|r| {
+            let run = r["id"].clone();
+            r["lines"].as_array().cloned().unwrap_or_default().into_iter().map(move |l| {
+                let ok = l["ok"].as_bool().unwrap_or(false);
+                json!({"id": format!("{}:{}", run.as_str().unwrap_or_default(), l["id"].as_str().unwrap_or_default()), "label": l["text"], "status": if ok { "pass" } else { "fail" }, "fix": if ok { Value::Null } else { l["fix"].clone() }, "check": run})
+            })
+        })
+        .collect();
+    json!({"ok": true, "checks": checks})
 }
 
 // ── the Storage page: usage, cleanup preview and apply ──
@@ -3104,6 +3177,44 @@ mod tests {
             assert_eq!(out["code"], "forbidden", "{name}: {out}");
         }
         assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn past_checks_are_newest_first() {
+        let old = json!({"id": "check-1", "done": true, "lines": [{"id": "walls", "ok": false, "text": "walls missing", "fix": "install them"}]});
+        let new = json!({"id": "check-2", "done": true, "lines": [{"id": "walls", "ok": true, "text": "walls hold", "fix": ""}]});
+        let out = checks_from(&[old, new]);
+        assert_eq!(out["checks"][0]["check"], "check-2", "{out}");
+        assert_eq!(out["checks"][0]["status"], "pass");
+        assert_eq!(out["checks"][1]["status"], "fail");
+        assert_eq!(out["checks"][1]["fix"], "install them");
+    }
+
+    #[test]
+    fn a_diagnostic_preview_writes_no_file() {
+        use crate::sandbox::events::{Draft, Kind, Store};
+        let store = Store::default();
+        store.append("chat-a", "shop", Draft { service: "web".into(), kind: Kind::Lifecycle, action: "start".into(), ..Default::default() });
+        let mut row = container("web", "chat-a", "running");
+        row.detail = json!({"project": "shop"}).to_string();
+        let out = diagnostic_answer(&store, &[row], "");
+        assert!(out["text"].as_str().unwrap_or_default().contains("web"), "{out}");
+        assert_eq!(out["versions"]["ducky"], env!("CARGO_PKG_VERSION"));
+        let body = body_of("diagnostic_answer");
+        for writer in ["fs::write", "File::create", "create_dir", "upload"] {
+            assert!(!body.contains(writer), "the preview writes nothing ({writer})");
+        }
+    }
+
+    #[test]
+    fn a_row_preview_never_wakes_the_vm() {
+        let mut web = container("web", "chat-a", "running");
+        web.detail = json!({"image": "nginx:1", "ports": [8080]}).to_string();
+        let out = row_preview_answer(&[web], "web");
+        assert_eq!(out["preview"], json!({"row_id": "web", "url": "http://127.0.0.1:8080/", "picture": null}), "{out}");
+        assert_eq!(row_preview_answer(&[], "web")["code"], "not_found");
+        let body = body_of("row_preview_answer");
+        assert!(!body.contains("vm::") && !body.contains("podman"), "no engine call");
     }
 
     #[test]
