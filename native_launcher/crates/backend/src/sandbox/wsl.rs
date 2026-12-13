@@ -180,12 +180,196 @@ pub fn install_answer(outcome: Result<u32, u32>) -> serde_json::Value {
 /// `wsl --install --no-distribution` runs; waits up to 30 min. The person's click only: never
 /// an agent tool (`Reach::ThisPc`, not in `tool_contract.json`).
 pub async fn enable_wsl() -> serde_json::Value {
-    let outcome = tokio::task::spawn_blocking(run_elevated).await.unwrap_or(Err(0));
+    let (verb, program, params) = install_call();
+    let outcome = tokio::task::spawn_blocking(move || shell_execute(verb, &program, params, true)).await.unwrap_or(Err(0));
     install_answer(outcome)
 }
 
+/// Proof that a call comes from the person's own click on this PC (the panel's
+/// `Reach::ThisPc` methods), never from an agent tool. Only [`LocalClick::from_panel`] makes one.
+pub struct LocalClick {
+    _private: (),
+}
+
+pub const NOT_LOCAL: &str = "Only your own click in Ducky on this PC can change WSL.";
+
+impl LocalClick {
+    /// `this_pc`: the panel call came over `Reach::ThisPc`.
+    pub fn from_panel(this_pc: bool) -> Result<LocalClick, String> {
+        if this_pc {
+            Ok(LocalClick { _private: () })
+        } else {
+            Err(NOT_LOCAL.into())
+        }
+    }
+}
+
+/// `major.minor.patch` from `wsl --version`'s first line (`WSL version: 2.5.7.0`).
+pub fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let line = text.lines().find(|line| line.to_lowercase().starts_with("wsl version"))?;
+    let mut parts = line.rsplit(':').next()?.trim().split('.').map(|part| part.trim().parse::<u32>());
+    Some((parts.next()?.ok()?, parts.next()?.ok()?, parts.next().and_then(Result::ok).unwrap_or(0)))
+}
+
+/// This PC's WSL version, or None (not installed, or the inbox WSL without `--version`).
+pub async fn version() -> Option<(u32, u32, u32)> {
+    if !cfg!(windows) {
+        return None;
+    }
+    match wsl_says(&["--version"]).await {
+        Some((said, Some(0))) => parse_version(&said),
+        _ => None,
+    }
+}
+
+/// WSL Settings (`wslsettings.exe`) ships with the Store WSL from 2.3.
+pub const SETTINGS_MIN: (u32, u32, u32) = (2, 3, 0);
+/// Podman's rootful machine needs this WSL (S1.5).
+pub const ROOTFUL_MIN: (u32, u32, u32) = (2, 7, 5);
+pub const NOT_WINDOWS: &str = "WSL is only on Windows.";
+
+/// The one call `walls_update_wsl` makes: `wsl.exe --update` (elevated by Windows itself).
+/// Without WSL the answer points at Turn on WSL instead.
+#[allow(clippy::disallowed_methods)] // a stat
+pub fn update_argv(windows: bool, version: Option<(u32, u32, u32)>, _click: &LocalClick) -> Result<(std::path::PathBuf, Vec<String>), String> {
+    if !windows {
+        return Err(NOT_WINDOWS.into());
+    }
+    if version.is_none() && !wsl_exe().is_file() {
+        return Err(WslState::NotInstalled.reason().unwrap_or_default().into());
+    }
+    Ok((wsl_exe(), vec!["--update".into()]))
+}
+
+/// WSL Settings, where the person sets WSL's own memory and processor ceiling.
+#[allow(clippy::disallowed_methods)] // a stat
+pub fn settings_exe(windows: bool, version: Option<(u32, u32, u32)>, program_files: &std::path::Path, _click: &LocalClick) -> Result<std::path::PathBuf, String> {
+    if !windows {
+        return Err(NOT_WINDOWS.into());
+    }
+    if version.is_none_or(|v| v < SETTINGS_MIN) {
+        return Err("WSL Settings needs WSL 2.3 or newer: press Update WSL first.".into());
+    }
+    let exe = program_files.join("WSL").join("wslsettings").join("wslsettings.exe");
+    if !exe.is_file() {
+        return Err("WSL Settings isn't on this PC: press Update WSL to get it.".into());
+    }
+    Ok(exe)
+}
+
+/// The answer to an update: like [`install_answer`], and a refused or failed update keeps the
+/// machine as it was (`vm_kept`). The new WSL takes over once every distro has stopped; Ducky
+/// restarts only its own machine.
+pub fn update_answer(outcome: Result<u32, u32>) -> serde_json::Value {
+    let mut answer = install_answer(outcome);
+    let done = answer["ok"] == true;
+    answer["vm_kept"] = serde_json::json!(!done);
+    if !done && answer["declined"] == true {
+        answer["error"] = serde_json::json!(format!("{DECLINED} The sandbox VM keeps running on the WSL it has."));
+    }
+    answer
+}
+
+/// S8.35 `walls_update_wsl` (the person's click only).
+pub async fn update_wsl(click: &LocalClick) -> serde_json::Value {
+    let current = version().await;
+    let (program, args) = match update_argv(cfg!(windows), current, click) {
+        Ok(call) => call,
+        Err(error) => return serde_json::json!({"ok": false, "error": error, "vm_kept": true}),
+    };
+    let params = args.join(" ");
+    let outcome = tokio::task::spawn_blocking(move || shell_execute("runas", &program, &params, true)).await.unwrap_or(Err(0));
+    update_answer(outcome)
+}
+
+/// S8.35 `walls_open_wsl_settings` (the person's click only): opens WSL Settings, no wait.
+pub async fn open_settings(click: &LocalClick) -> serde_json::Value {
+    let current = version().await;
+    let program_files = std::env::var_os("ProgramFiles").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Program Files".into());
+    match settings_exe(cfg!(windows), current, &program_files, click) {
+        Err(error) => serde_json::json!({"ok": false, "error": error}),
+        Ok(exe) => match tokio::task::spawn_blocking(move || shell_execute("open", &exe, "", false)).await.unwrap_or(Err(0)) {
+            Ok(_) => serde_json::json!({"ok": true}),
+            Err(code) => serde_json::json!({"ok": false, "error": format!("Windows could not open WSL Settings (error {code}).")}),
+        },
+    }
+}
+
+/// What WSL lets the machine use: `.wslconfig`'s `[wsl2] memory`/`processors` when set, else
+/// WSL's defaults (half the PC's memory, every thread). `podman machine init --cpus/--memory`
+/// do not change it (S1.5), so this is the ceiling the app shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ceiling {
+    pub memory_mb: u64,
+    pub cpus: u32,
+    pub from_wslconfig: bool,
+}
+
+fn size_mb(text: &str) -> Option<u64> {
+    let text = text.trim().trim_matches('"').to_ascii_lowercase();
+    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+    let number: u64 = digits.parse().ok()?;
+    match text[digits.len()..].trim() {
+        "gb" | "g" => Some(number * 1024),
+        "mb" | "m" => Some(number),
+        "tb" | "t" => Some(number * 1024 * 1024),
+        "kb" | "k" => Some(number / 1024),
+        "" | "b" => Some(number / (1024 * 1024)),
+        _ => None,
+    }
+}
+
+/// Reads `.wslconfig` (never writes it).
+pub fn effective_ceiling(pc_memory_mb: u64, pc_threads: u32, wslconfig: Option<&str>) -> Ceiling {
+    let mut ceiling = Ceiling { memory_mb: pc_memory_mb / 2, cpus: pc_threads.max(1), from_wslconfig: false };
+    let mut in_wsl2 = false;
+    for line in wslconfig.unwrap_or_default().lines() {
+        let line = line.split(['#', ';']).next().unwrap_or_default().trim();
+        if line.starts_with('[') {
+            in_wsl2 = line.eq_ignore_ascii_case("[wsl2]");
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=').filter(|_| in_wsl2) else { continue };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "memory" => {
+                if let Some(mb) = size_mb(value).filter(|mb| *mb > 0) {
+                    ceiling.memory_mb = mb.min(pc_memory_mb);
+                    ceiling.from_wslconfig = true;
+                }
+            }
+            "processors" => {
+                if let Ok(cpus) = value.trim().parse::<u32>() {
+                    ceiling.cpus = cpus.clamp(1, pc_threads.max(1));
+                    ceiling.from_wslconfig = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    ceiling
+}
+
+/// Each capability the app offers with this WSL: `null` when supported, else why and its fix.
+pub fn capabilities(windows: bool, version: Option<(u32, u32, u32)>) -> serde_json::Value {
+    let need = |min: (u32, u32, u32), what: &str| -> serde_json::Value {
+        if !windows {
+            serde_json::json!(NOT_WINDOWS)
+        } else if version.is_some_and(|v| v >= min) {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(format!("{what} needs WSL {}.{}.{} or newer: press Update WSL.", min.0, min.1, min.2))
+        }
+    };
+    serde_json::json!({
+        "settings_app": need(SETTINGS_MIN, "WSL Settings"),
+        "rootful_machine": need(ROOTFUL_MIN, "A rootful sandbox VM"),
+    })
+}
+
+/// ShellExecuteEx: `runas` gets Windows' own admin prompt. `wait`: until the program exits
+/// (30 min at most) and its exit code; else Ok(0) once started. Err is the Win32 error.
 #[cfg(windows)]
-fn run_elevated() -> Result<u32, u32> {
+fn shell_execute(verb: &str, program: &std::path::Path, params: &str, wait: bool) -> Result<u32, u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
@@ -193,7 +377,6 @@ fn run_elevated() -> Result<u32, u32> {
         use std::os::windows::ffi::OsStrExt;
         text.encode_wide().chain(Some(0)).collect()
     };
-    let (verb, program, params) = install_call();
     let (verb, program, params) = (wide(verb.as_ref()), wide(program.as_os_str()), wide(params.as_ref()));
     // SAFETY: plain Win32 calls; the strings outlive them and the handle is closed once.
     unsafe {
@@ -203,23 +386,25 @@ fn run_elevated() -> Result<u32, u32> {
         info.lpVerb = verb.as_ptr();
         info.lpFile = program.as_ptr();
         info.lpParameters = params.as_ptr();
-        info.nShow = 0; // SW_HIDE
+        info.nShow = if wait { 0 } else { 1 }; // SW_HIDE for wsl.exe, SW_SHOWNORMAL for an app
         if ShellExecuteExW(&mut info) == 0 {
             return Err(GetLastError());
         }
         if info.hProcess.is_null() {
             return Ok(0);
         }
-        WaitForSingleObject(info.hProcess, 30 * 60 * 1000);
         let mut code = 0u32;
-        GetExitCodeProcess(info.hProcess, &mut code);
+        if wait {
+            WaitForSingleObject(info.hProcess, 30 * 60 * 1000);
+            GetExitCodeProcess(info.hProcess, &mut code);
+        }
         CloseHandle(info.hProcess);
         Ok(code)
     }
 }
 
 #[cfg(not(windows))]
-fn run_elevated() -> Result<u32, u32> {
+fn shell_execute(_verb: &str, _program: &std::path::Path, _params: &str, _wait: bool) -> Result<u32, u32> {
     Err(50) // ERROR_NOT_SUPPORTED
 }
 
@@ -351,6 +536,67 @@ mod tests {
         assert!(program.ends_with("wsl.exe"));
         assert_eq!(params, "--install --no-distribution");
         assert_eq!(install_answer(Ok(0)), serde_json::json!({"ok": true, "restart_needed": true}));
+    }
+
+    fn click() -> LocalClick {
+        LocalClick::from_panel(true).unwrap()
+    }
+
+    #[test]
+    fn the_update_is_one_call() {
+        assert_eq!(LocalClick::from_panel(false).err().as_deref(), Some(NOT_LOCAL), "an agent's call is refused");
+        let (program, args) = update_argv(true, Some((2, 5, 7)), &click()).unwrap();
+        assert!(program.ends_with("wsl.exe"));
+        assert_eq!(args, ["--update"]);
+        assert_eq!(update_answer(Ok(0)), serde_json::json!({"ok": true, "restart_needed": true, "vm_kept": false}));
+        assert_eq!(parse_version("WSL version: 2.5.7.0\nKernel version: 6.6.87.1-1\n"), Some((2, 5, 7)));
+        assert_eq!(parse_version("Invalid command line option: --version"), None);
+    }
+
+    #[test]
+    fn a_denied_update_keeps_the_vm_and_says_so() {
+        let answer = update_answer(Err(1223));
+        assert_eq!((answer["ok"].clone(), answer["vm_kept"].clone(), answer["declined"].clone()), (serde_json::json!(false), serde_json::json!(true), serde_json::json!(true)));
+        let error = answer["error"].as_str().unwrap();
+        assert!(error.starts_with(DECLINED) && error.contains("keeps running"));
+        assert_eq!(update_answer(Ok(1))["vm_kept"], true);
+    }
+
+    #[test]
+    fn missing_settings_are_explained() {
+        let dir = std::env::temp_dir().join(format!("ducky-wslsettings-{}", crate::api::uuid4()));
+        assert!(settings_exe(true, Some((2, 1, 5)), &dir, &click()).unwrap_err().contains("2.3 or newer"));
+        assert!(settings_exe(true, None, &dir, &click()).unwrap_err().contains("Update WSL"));
+        assert!(settings_exe(true, Some((2, 5, 7)), &dir, &click()).unwrap_err().contains("isn't on this PC"));
+        let exe = dir.join("WSL").join("wslsettings").join("wslsettings.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(settings_exe(true, Some((2, 5, 7)), &dir, &click()).unwrap(), exe);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_capacity_is_corrected_from_wslconfig() {
+        let none = effective_ceiling(32 * 1024, 16, None);
+        assert_eq!(none, Ceiling { memory_mb: 16 * 1024, cpus: 16, from_wslconfig: false }, "WSL's defaults, not podman's --cpus 2 --memory 2048");
+        let set = effective_ceiling(32 * 1024, 16, Some("[wsl2]\nmemory=6GB # mine\nprocessors=4\n[experimental]\nmemory=1GB\n"));
+        assert_eq!(set, Ceiling { memory_mb: 6 * 1024, cpus: 4, from_wslconfig: true });
+        let too_big = effective_ceiling(8 * 1024, 4, Some("[wsl2]\nmemory=64GB\nprocessors=99\n"));
+        assert_eq!((too_big.memory_mb, too_big.cpus), (8 * 1024, 4));
+        assert_eq!(effective_ceiling(8 * 1024, 4, Some("[wsl2]\nmemory=512MB\n")).memory_mb, 512);
+        assert!(!effective_ceiling(8 * 1024, 4, Some("[wsl2]\nmemory=lots\n")).from_wslconfig);
+    }
+
+    #[test]
+    fn an_unsupported_host_is_refused() {
+        assert_eq!(update_argv(false, None, &click()).unwrap_err(), NOT_WINDOWS);
+        assert_eq!(settings_exe(false, Some((2, 5, 7)), std::path::Path::new("C:/x"), &click()).unwrap_err(), NOT_WINDOWS);
+        let caps = capabilities(false, None);
+        assert_eq!(caps["settings_app"], NOT_WINDOWS);
+        let caps = capabilities(true, Some((2, 5, 7)));
+        assert!(caps["settings_app"].is_null());
+        assert!(caps["rootful_machine"].as_str().unwrap().contains("2.7.5"));
+        assert!(capabilities(true, Some((2, 7, 5)))["rootful_machine"].is_null());
     }
 
     #[test]

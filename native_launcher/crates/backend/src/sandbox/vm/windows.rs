@@ -509,13 +509,63 @@ pub async fn ensure_ready() -> Value {
         // Rebuilt with the host table on every run: the rootless namespace's rules don't last.
         (bridges, bridges_why) = no_firewall_mode(&podman).await;
     }
+    // S7.11: short image names resolve through docker.io inside the machine (FROM lines too).
+    let registries = podman.sh(true, &super::names::setup_script()).await.is_ok();
+    let ceiling = wsl_ceiling().await;
+    let wsl_version = wsl::version().await;
     let _ = tokio::fs::write(data.join(EXE), podman.exe.to_string_lossy().as_bytes()).await;
     let _ = tokio::fs::write(data.join(READY), &podman.name).await;
     json!({
         "ok": true, "runtime": "podman", "path": podman.exe.to_string_lossy(), "version": wsl::PODMAN_VERSION,
         "machine": podman.name, "drives_hidden": hidden, "host_blocked": blocked,
         "bridges_ready": bridges, "bridges_why": bridges_why, "limits": LIMITS_NOTE, "already": made,
+        "registries": registries,
+        "ceiling": {"memory_mb": ceiling.memory_mb, "cpus": ceiling.cpus, "from_wslconfig": ceiling.from_wslconfig},
+        "capabilities": wsl::capabilities(true, wsl_version),
     })
+}
+
+/// The PC's memory in MB (0 when Windows doesn't say).
+fn pc_memory_mb() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: a zeroed struct with its length set, filled by Windows.
+        unsafe {
+            let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&mut status) != 0 {
+                return status.ullTotalPhys / (1024 * 1024);
+            }
+        }
+    }
+    0
+}
+
+/// WSL's real ceiling for the machine: the person's `.wslconfig` is read, never written.
+async fn wsl_ceiling() -> wsl::Ceiling {
+    let threads = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+    let config = match std::env::var_os("USERPROFILE") {
+        Some(home) => tokio::fs::read_to_string(PathBuf::from(home).join(".wslconfig")).await.ok(),
+        None => None,
+    };
+    wsl::effective_ceiling(pc_memory_mb(), threads, config.as_deref())
+}
+
+/// S8.35 Update WSL, routed to Ducky's machine only: `wsl --update` (the person's click), then
+/// only Ducky's own machine restarts onto it. Never `wsl --shutdown`, never another distro,
+/// never `.wslconfig`. A refused or failed update leaves the machine running as it was.
+pub async fn update_wsl(click: &wsl::LocalClick) -> Value {
+    let mut answer = wsl::update_wsl(click).await;
+    if answer["ok"] != true {
+        return answer;
+    }
+    let restarted = match existing().await {
+        Some(podman) => podman.restart().await.is_ok(),
+        None => false,
+    };
+    answer["machine_restarted"] = json!(restarted);
+    answer
 }
 
 /// S6.2's name for the same step: the zip, then the machine.
@@ -847,6 +897,20 @@ mod tests {
         let fine = Fake::with(vec![Ok("up".into())], session("failed"));
         assert_eq!(engine_up(&fine).await, Ok(()));
         assert!(fine.scripts().is_empty(), "a live socket: nothing is asked or killed");
+    }
+
+    #[test]
+    fn the_update_reaches_only_duckys_machine_and_setup_writes_the_registries_file() {
+        let source = include_str!("windows.rs");
+        let update = &source[source.find("pub async fn update_wsl").unwrap()..];
+        let update = &update[..update.find("\n}\n").unwrap()];
+        assert!(update.contains("wsl::update_wsl(click)") && update.contains("existing().await") && update.contains("podman.restart()"));
+        for global in [["--", "shutdown"].concat(), ["--", "terminate"].concat(), [".wsl", "config\")"].concat()] {
+            assert!(!update.contains(&global), "{global}");
+        }
+        assert!(!source.contains(&["write(", "home.join(\".wslconfig"].concat()), ".wslconfig is read only");
+        let ready = &source[source.find("pub async fn ensure_ready").unwrap()..];
+        assert!(ready.find("names::setup_script()").unwrap() < ready.find("data.join(READY)").unwrap());
     }
 
     #[tokio::test]
