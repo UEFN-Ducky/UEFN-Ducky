@@ -15,6 +15,8 @@ const api = vi.hoisted(() => ({
   sandbox_open_folder: vi.fn(async () => ({ ok: true })),
   sandbox_logs: vi.fn(),
   sandbox_image_remove: vi.fn(async () => ({ ok: true })),
+  sandbox_container_create: vi.fn(),
+  sandbox_change_compare: vi.fn(async () => ({ ok: true, rows: [] })),
   plugin_call: vi.fn(),
 }));
 const confirm = vi.hoisted(() => vi.fn(async () => true));
@@ -23,7 +25,18 @@ vi.mock("../hooks/usePanelApi", () => ({ getApi: () => api }));
 vi.mock("../contexts/ConfirmModalContext", () => ({ confirmFromHost: confirm }));
 vi.mock("../navigation/openChatReference", () => ({ requestOpenChatTab: openChat }));
 
-import { SANDBOX_ROWS_PAGE, SandboxView, forgetSandboxSelection, panelFetchLogs, panelTransport, rowsForPage } from "./SandboxView";
+import {
+  NO_CHAT_FOR_CREATE,
+  SANDBOX_ROWS_PAGE,
+  SandboxView,
+  forgetSandboxSelection,
+  makeRecoveryApi,
+  makeRunImageApi,
+  panelFetchLogs,
+  panelTransport,
+  rowsForPage,
+} from "./SandboxView";
+import type { ContainerSpec } from "./sandbox/RunImage";
 import { readFileSync } from "node:fs";
 
 const sandboxCss = readFileSync("src/theme/styles/sandbox.css", "utf8"); // vitest runs in the web folder
@@ -427,4 +440,46 @@ it("the transport maps page rows and commands to the backend", async () => {
   expect(open).toHaveBeenCalledWith("stack-1", "logs");
   // A command this Ducky doesn't serve yet is refused with a fix, never sent elsewhere.
   await expect(transport.run("stacks", "delete-volumes", ["stack-1"], signal)).rejects.toThrow(/can't do "delete volumes" yet/);
+});
+
+// ── Hand-off: the chat with Run image's create, the project with Compare ──
+
+const SPEC = { project: "Demo", image: "nginx:1.27", name: "api", command: null, args: null, ports: [], volumes: [] } as unknown as ContainerSpec;
+
+it("a create carries the chat and maps the answer to a row", async () => {
+  const reload = vi.fn();
+  const runImage = makeRunImageApi({ chatId: () => "c1", generation: () => 7, reload });
+  api.sandbox_container_create.mockResolvedValueOnce({ ok: true, name: "api", state: "running" });
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 8, items: [
+    ...ROWS,
+    fixtureRow({ id: "api-other", kind: "container", name: "api", conv_id: "c2" }),
+    fixtureRow({ id: "api-1", kind: "container", name: "api", conv_id: "c1" }),
+  ], next_cursor: null });
+  const reply = await runImage.sandbox_container_create(SPEC, 7);
+  expect(api.sandbox_container_create).toHaveBeenCalledWith({ ...SPEC, chat_id: "c1" }, 7);
+  expect(reply).toEqual(expect.objectContaining({ ok: true, row_id: "api-1", generation: 7 }));
+  // Listed again so the new row shows.
+  expect(reload).toHaveBeenCalled();
+
+  // A refusal passes through unchanged.
+  const refusal = { ok: false, code: "busy", error: "The name api is taken.", conflict: { field: "name", suggestion: "api-2" } };
+  api.sandbox_container_create.mockResolvedValueOnce(refusal);
+  expect(await runImage.sandbox_container_create(SPEC, 7)).toEqual(refusal);
+});
+
+it("a create with no chat never reaches the backend", async () => {
+  const runImage = makeRunImageApi({ chatId: () => "", generation: () => 7, reload: vi.fn() });
+  const reply = await runImage.sandbox_container_create(SPEC, 7);
+  expect(api.sandbox_container_create).not.toHaveBeenCalled();
+  expect(reply).toEqual(expect.objectContaining({ ok: false, error: NO_CHAT_FOR_CREATE }));
+});
+
+it("compare sends the row's project", async () => {
+  let project = "shop-a";
+  const recovery = makeRecoveryApi(() => project);
+  await recovery.compare("db", new AbortController().signal);
+  expect(api.sandbox_change_compare).toHaveBeenLastCalledWith("shop-a", "db");
+  project = "shop-b";
+  await recovery.compare("db", new AbortController().signal);
+  expect(api.sandbox_change_compare).toHaveBeenLastCalledWith("shop-b", "db");
 });

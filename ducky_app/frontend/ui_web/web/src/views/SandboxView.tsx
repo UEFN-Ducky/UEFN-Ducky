@@ -75,7 +75,7 @@ import type { SetBudget } from "./sandbox/LimitsPopover";
 import type { LogsReply, LogsRequest, LogsRowKind } from "./sandbox/LogsPane";
 import { NETWORK_COMMANDS, type NetworkRow } from "./sandbox/NetworksPage";
 import { PROJECT_COMMANDS, type ProjectRow, type ProjectState } from "./sandbox/ProjectList";
-import type { RunImageApi, RunImageProps } from "./sandbox/RunImage";
+import type { CreateRefusal, RunImageApi, RunImageProps } from "./sandbox/RunImage";
 import type { MetricsFetch, PodFigure, PodsFetch } from "./sandbox/StatsPane";
 import type { StorageApi } from "./sandbox/StoragePage";
 import type { VolumesApi } from "./sandbox/VolumesPage";
@@ -354,9 +354,32 @@ const RUN_IMAGE_METHODS = [
   "sandbox_image_preview", "sandbox_image_transfer", "sandbox_registry_connect", "sandbox_registry_revoke",
   "sandbox_container_create", "sandbox_job", "sandbox_job_cancel", "sandbox_preview",
 ] as const;
-const runImageApi = Object.fromEntries(
-  RUN_IMAGE_METHODS.map((name) => [name, (...args: unknown[]) => panelCall(name, ...args)]),
-) as unknown as RunImageApi;
+export const NO_CHAT_FOR_CREATE = "Open the Sandbox tab from a chat to run an image.";
+
+/** RunImage's API. Create carries the owning chat (the backend refuses one without it) and maps the
+ * backend's `{name, state}` to the row `sandbox_rows` lists for it; the rest pass straight through. */
+export function makeRunImageApi(env: Pick<ShellEnv, "chatId" | "generation" | "reload">): RunImageApi {
+  const api = Object.fromEntries(
+    RUN_IMAGE_METHODS.map((name) => [name, (...args: unknown[]) => panelCall(name, ...args)]),
+  ) as unknown as RunImageApi;
+  api.sandbox_container_create = async (spec, generation) => {
+    const chat = env.chatId();
+    if (!chat) return { ok: false, code: "invalid", error: NO_CHAT_FOR_CREATE };
+    const r = await panelCall<{ name?: string; state?: string } | CreateRefusal>("sandbox_container_create", { ...spec, chat_id: chat }, generation);
+    if (refused(r)) return r as CreateRefusal;
+    const name = (r as { name?: string }).name ?? spec.name;
+    const { all } = await fetchAllRows().catch(() => ({ all: [] as SandboxRow[] }));
+    const containers = all.filter((x) => x.kind === "container" && x.name === name);
+    const row = containers.find((x) => x.conv_id === chat) ?? containers[0];
+    const rowId = row?.id ?? "";
+    env.reload(); // list again so the new row shows
+    const now = Date.now() / 1000;
+    // RunImage tracks a job after create (it reads job.state); the backend's create is already settled.
+    const job: SandboxJob = { id: `create:${rowId || name}`, row_id: rowId, action: "start", state: "done", started: now, ended: now };
+    return { ok: true, generation: env.generation(), row_id: rowId, job };
+  };
+  return api;
+}
 
 const checkApi: CheckApi = {
   start: (mode) => panelCall("sandbox_check", mode),
@@ -390,14 +413,17 @@ function toActivityJob(j: SandboxJob): ActivityJob {
     retry: j.state === "failed" && j.row_id ? {} : undefined,
   };
 }
-/** Recovery (last healthy comparison): sandbox_change_* take the project too; the pane names only the service. */
-const recoveryApi: RecoveryApi = {
-  compare: (service) => activityUnwrap(panelCall("sandbox_change_compare", "", service)),
-  propose: (service, field) => activityUnwrap(panelCall("sandbox_change_propose", "", service, field)),
-  apply: (service, previewId) => activityUnwrap(panelCall("sandbox_change_apply", "", service, previewId)),
-  undo: (service) => activityUnwrap(panelCall("sandbox_change_undo", "", service)),
-};
-function makeActivityApi(generation: () => number): ActivityApi {
+/** Recovery (last healthy comparison): sandbox_change_* take the project too, so two chats with a
+ * same-named service stay apart; the pane names only the service, the selected row gives the project. */
+export function makeRecoveryApi(project: () => string): RecoveryApi {
+  return {
+    compare: (service) => activityUnwrap(panelCall("sandbox_change_compare", project(), service)),
+    propose: (service, field) => activityUnwrap(panelCall("sandbox_change_propose", project(), service, field)),
+    apply: (service, previewId) => activityUnwrap(panelCall("sandbox_change_apply", project(), service, previewId)),
+    undo: (service) => activityUnwrap(panelCall("sandbox_change_undo", project(), service)),
+  };
+}
+function makeActivityApi(generation: () => number, project: () => string): ActivityApi {
   let jobs: SandboxJob[] = [];
   return {
     async jobs() {
@@ -421,7 +447,7 @@ function makeActivityApi(generation: () => number): ActivityApi {
       const { checks } = await activityUnwrap<{ checks: SandboxCheck[] }>(panelCall("sandbox_checks"));
       return { items: checks.map((c) => ({ id: c.id, ok: c.status === "pass" || c.status === "skipped", text: c.detail ? `${c.label}: ${c.detail}` : c.label, fix: c.fix })) };
     },
-    recovery: recoveryApi,
+    recovery: makeRecoveryApi(project),
   };
 }
 
@@ -436,6 +462,10 @@ interface ShellEnv {
   openByName(name: string, tab: SandboxDetailTab): void;
   goTo(page: PageTabId): void;
   reload(): void;
+  /** The chat of the selected row or sandbox ('' when none): Run image creates for it. */
+  chatId(): string;
+  /** The selected row's project ('' when none): recovery compares within it. */
+  project(): string;
 }
 
 async function fetchAllRows(): Promise<{ all: SandboxRow[]; gen: number }> {
@@ -674,6 +704,7 @@ const LOG_KINDS = new Set<SandboxRowKind>(["app", "container", "stack"]);
 
 /** Every dashboard page but the Sandboxes list, in tab order, each with its own API props. */
 function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
+  const runImageApi = makeRunImageApi(env); // one object for the tab's life: RunImage keys effects on it
   function StacksPageWith(ProjectList: ComponentType<SandboxPageProps>, ComposeProject: ComponentType<ComposeProjectProps>) {
     return function StacksPage(ctx: SandboxPageProps) {
       return (
@@ -709,7 +740,7 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
       props: () => {
         const ov = env.overview();
         return {
-          api: runImageApi, project: "", permissions: ov?.permissions ?? [], supports: ov?.supports ?? [],
+          api: runImageApi, project: env.project(), permissions: ov?.permissions ?? [], supports: ov?.supports ?? [],
           generation: env.generation(), onFocusRow: (id) => env.open(id, "details"), onStale: env.reload,
         };
       },
@@ -1009,8 +1040,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     setTab(t);
   };
   // Pages reach the shell through one stable env that reads the latest state.
-  const live = useRef({ rows, overview, pick, load });
-  live.current = { rows, overview, pick, load };
+  const live = useRef({ rows, overview, pick, load, target: null as SandboxTarget | null });
+  live.current = { rows, overview, pick, load, target };
   const env = useMemo<ShellEnv>(() => ({
     generation: () => generation.current,
     overview: () => live.current.overview,
@@ -1022,10 +1053,18 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     },
     goTo: (id) => setPage(id),
     reload: () => void live.current.load(),
+    chatId: () => {
+      const t = live.current.target;
+      return (t?.kind === "row" ? t.row.conv_id : t?.group.convId) ?? "";
+    },
+    project: () => {
+      const t = live.current.target;
+      return (t?.kind === "row" ? t.row.project : t?.group.sandbox?.project) ?? "";
+    },
   }), []);
   const mounts = useMemo(() => buildPageMounts(env), [env]);
   const transport = useMemo(() => panelTransport(env), [env]);
-  const activityApi = useMemo(() => makeActivityApi(() => generation.current), []);
+  const activityApi = useMemo(() => makeActivityApi(() => generation.current, env.project), [env]);
 
   const closePane = () => {
     if (!returnTo.current && selection?.kind === "row") returnTo.current = { el: null, rowId: selection.id, scroll: 0 };
