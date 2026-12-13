@@ -143,7 +143,7 @@ pub fn store() -> &'static Store {
     STORE.get_or_init(Store::default)
 }
 
-fn check(reader: Reader, owner: &str) -> Result<(), String> {
+pub(crate) fn check(reader: Reader, owner: &str) -> Result<(), String> {
     match reader {
         Reader::Agent(chat) if chat != owner => Err("These events belong to another chat's sandbox.".into()),
         _ => Ok(()),
@@ -296,7 +296,7 @@ fn next_actions(reason: Reason) -> Vec<&'static str> {
 }
 
 /// Short version-like words pass; anything else (paths, long tokens, spaces) is redacted.
-fn safe(s: &str) -> String {
+pub(crate) fn safe(s: &str) -> String {
     let ok = !s.is_empty() && s.len() <= 40 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c));
     if ok { s.to_string() } else { "redacted".to_string() }
 }
