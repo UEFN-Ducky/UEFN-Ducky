@@ -442,7 +442,20 @@ pub const SANDBOX_TOOLS: &[SandboxTool] = &[
         args: &[("tag", "string", false), ("image", "string", false)], streams: false, cancellable: false, timeout_s: 600, max_output_chars: 8_000 },
     SandboxTool { name: "sandbox_k8s_stop", step: "S7.9", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
         args: &[], streams: false, cancellable: false, timeout_s: 300, max_output_chars: 8_000 },
+    // OS13: no `os` reads the chat's sandbox OS and the choices; `os` sets it after the Allow card.
+    // Unlisted until `sandbox::tools::tools()` has its handler; then live, contract row and Python
+    // twin with [`SANDBOX_OS_DESCRIPTION`].
+    SandboxTool { name: "sandbox_os", step: "OS13", live: false, access: Access::ReadUnless(&["os"]), preview: NeedsPreview::Never,
+        args: &[("os", "string", false)], streams: false, cancellable: false, timeout_s: 60, max_output_chars: 4_000 },
 ];
+
+/// `sandbox_os`'s description, for its contract row and Python registration once it is live.
+pub const SANDBOX_OS_DESCRIPTION: &str = "Read or set the operating system this chat's sandbox runs as. No argument: \
+the current OS and the choices. os='ubuntu' (or debian, fedora, alpine): the sandbox runs as that Linux in Ducky's \
+Linux VM, after the person allows it. os='pc': back to this PC's own OS. Files in work stay; programs installed in \
+the old one are gone. Refuses any other os, and setting it in Ask and Plan mode.";
+/// `sandbox_os`'s choices: "" and "pc" are this PC's own OS, the rest a Linux box in the VM.
+pub const SANDBOX_OS_CHOICES: &[&str] = &["", "pc", "debian", "ubuntu", "fedora", "alpine"];
 
 /// The engine tools (stacks, builds, Kubernetes files, the cluster): all in `sandbox::tools::tools()`.
 pub const ENGINE_TOOLS: &[&str] = &[
@@ -476,6 +489,7 @@ pub const REFUSES: &[(&str, &str)] = &[
     ("sandbox_k8s", "Refuses another chat's cluster and anything but one kubectl or helm command."),
     ("sandbox_k8s_load", "Refuses images this chat didn't build."),
     ("sandbox_k8s_stop", "Refuses while the cluster keeps data in named volumes."),
+    ("sandbox_os", "Refuses any other os, and setting it in Ask and Plan mode."),
 ];
 
 /// `agent_actions::SERVICE_ACTIONS`. No delete, prune or volume removal: never through MCP.
@@ -627,6 +641,9 @@ pub const SANDBOX_REQUESTS: &[(&str, &str)] = &[
     ("sandbox_k8s", r#"{"command": "kubectl get pods"}"#),
     ("sandbox_k8s_load", r#"{"tag": "shop-api:2"}"#),
     ("sandbox_k8s_stop", r#"{}"#),
+    ("sandbox_os", r#"{}"#),
+    ("sandbox_os", r#"{"os": "ubuntu"}"#),
+    ("sandbox_os", r#"{"os": "pc"}"#),
 ];
 
 #[cfg(test)]
@@ -863,9 +880,10 @@ mod sandbox_contract_tests {
             let tool = sandbox_tool(name).unwrap_or_else(|| panic!("{name} is not in SANDBOX_TOOLS"));
             assert!(tool.live && listed.contains_key(name) && crate::tools::CONTRACT.get(*name).is_some(), "{name}");
         }
-        // Every tools() entry has a catalog row, except the sandbox's own 13.
+        // Every tools() entry has a live catalog row, except the sandbox's own 13.
         let own = 13;
-        assert_eq!(listed.len(), own + SANDBOX_TOOLS.len() - 1, "tools() and SANDBOX_TOOLS (sandbox_run is in both)");
+        let live = SANDBOX_TOOLS.iter().filter(|t| t.live).count();
+        assert_eq!(listed.len(), own + live - 1, "tools() and live SANDBOX_TOOLS (sandbox_run is in both)");
         // The stacks' own schemas and the contract agree.
         let keys = |v: &Value| v.as_object().map(|o| o.keys().cloned().collect::<BTreeSet<_>>()).unwrap_or_default();
         let stacks = crate::sandbox::vm::stacks::schemas();
@@ -884,6 +902,32 @@ mod sandbox_contract_tests {
             assert_eq!(call("sandbox_k8s", json!({"command": "kubectl get pods"}), &caller, Some(&MINE), None), Err("mode_read_only"));
         }
         assert_eq!(call("sandbox_stack_up", json!({"file": "work/compose.yaml", "name": "shop"}), &ME, Some(&MINE), None), Ok(()));
+    }
+
+    #[test]
+    fn sandbox_os_takes_one_optional_string() {
+        let os = sandbox_tool("sandbox_os").expect("sandbox_os is in SANDBOX_TOOLS");
+        assert_eq!(os.args, &[("os", "string", false)]);
+        assert!(SANDBOX_OS_DESCRIPTION.contains(REFUSES.iter().find(|(n, _)| *n == "sandbox_os").expect("refusal").1));
+        for not_offered in ["macos", "windows", "mac"] {
+            assert!(!SANDBOX_OS_DESCRIPTION.to_lowercase().contains(not_offered) && !SANDBOX_OS_CHOICES.contains(&not_offered));
+        }
+        // Reading is allowed in Ask and Plan; setting is a change.
+        for mode in ["ask", "plan"] {
+            let caller = Caller { mode, ..ME };
+            assert_eq!(call("sandbox_os", json!({}), &caller, None, None), Ok(()));
+            assert_eq!(call("sandbox_os", json!({"os": "ubuntu"}), &caller, None, None), Err("mode_read_only"));
+        }
+        assert_eq!(call("sandbox_os", json!({"os": "ubuntu"}), &ME, None, None), Ok(()));
+        assert_eq!(call("sandbox_os", json!({"os": "ubuntu", "image": "x"}), &ME, None, None), Err("bad_request"));
+        // Live exactly when the handler is listed; then its contract row takes `os` and `pretty` only.
+        assert_eq!(os.live, crate::sandbox::tools::tools().contains_key("sandbox_os"));
+        if let Some(row) = crate::tools::CONTRACT.get("sandbox_os") {
+            let props: BTreeSet<&str> = row["input"]["properties"].as_object().expect("properties").keys().map(String::as_str).collect();
+            assert_eq!(props, BTreeSet::from(["os", "pretty"]));
+            assert_eq!(row["input"]["properties"]["os"]["type"], "string");
+            assert!(row["input"]["required"].as_array().map_or(true, |r| r.is_empty()));
+        }
     }
 
     #[test]
