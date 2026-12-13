@@ -131,6 +131,7 @@ const ADAPTERS: &[(&str, &[Manifest])] = &[
     ("compose", &super::vm::compose::MANIFESTS),
     ("k8s", &super::vm::kind::TOOLS),
     ("sh", &SH),
+    ("", &RUSTUP_INIT),
 ];
 
 /// busybox-w32's `sh`, the POSIX shell of a walled Windows sandbox: Git Bash's msys2 runtime
@@ -189,6 +190,142 @@ fn walled_sh_in(list: &[Manifest], base: &Path, target: Option<Target>) -> Optio
 pub fn walled_sh() -> Option<PathBuf> {
     let (base, list) = group_of("sh")?;
     walled_sh_in(list, &base, Target::current())
+}
+
+/// rustup's installer, gnu host build: the walls have no Visual Studio linker, so the toolchain
+/// is the gnu one (its own linker ships with it). Hash read 2026-12-13, same as the published
+/// `rustup-init.exe.sha256`.
+pub const RUSTUP_INIT: [Manifest; 1] = [Manifest {
+    name: "rustup-init",
+    version: "1.29.3",
+    os: Os::Windows,
+    arch: Arch::X64,
+    kind: Kind::File,
+    url: "https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-gnu/rustup-init.exe",
+    sha256: "f6289656ce42e1099f3cbc6f10ef6321dfde54773faf599dd36fd3b1f07d9103",
+    folder: "rustup-init-1.29.3",
+    strip: "",
+    check: "rustup-init.exe",
+}];
+pub const RUST_TOOLCHAIN: &str = "stable-x86_64-pc-windows-gnu";
+const RUST_HOST: &str = "x86_64-pc-windows-gnu";
+/// rustup's proxies: one exe that acts as whichever tool its file name says.
+const RUST_PROXIES: [&str; 3] = ["cargo.exe", "rustc.exe", "rustup.exe"];
+
+/// `<tools_root>\rustup`: the `RUSTUP_HOME` every walled sandbox gets.
+pub fn rustup_home(root: &Path) -> PathBuf {
+    root.join("rustup")
+}
+
+/// `<tools_root>\cargo-bin`: `cargo.exe`, `rustc.exe`, `rustup.exe`, for PATH.
+pub fn cargo_bin(root: &Path) -> PathBuf {
+    root.join("cargo-bin")
+}
+
+/// One program to run: what, its arguments and the variables it gets on top of Ducky's own.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Invocation {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, PathBuf)>,
+}
+
+/// rustup-init installing into `staged` (`rustup` and `cargo` inside it), never the profile:
+/// no PATH or registry change, no `~/.rustup` or `~/.cargo`. None off Windows: macOS and Linux
+/// keep the PC's own toolchain, as before.
+pub fn rust_install(os: Os, init: &Path, staged: &Path) -> Option<Invocation> {
+    (os == Os::Windows).then(|| Invocation {
+        program: init.to_path_buf(),
+        args: ["-y", "--no-modify-path", "--profile", "minimal", "--default-host", RUST_HOST, "--default-toolchain", RUST_TOOLCHAIN].map(String::from).to_vec(),
+        env: vec![("RUSTUP_HOME".into(), staged.join("rustup")), ("CARGO_HOME".into(), staged.join("cargo"))],
+    })
+}
+
+/// `cargo-bin` when the toolchain and all three proxies are in place under `root`.
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+pub fn rust_ready_in(root: &Path) -> Option<PathBuf> {
+    let bins = cargo_bin(root);
+    let toolchain = rustup_home(root).join("toolchains").join(RUST_TOOLCHAIN).join("bin").join("rustc.exe");
+    (toolchain.is_file() && RUST_PROXIES.iter().all(|proxy| bins.join(proxy).is_file())).then_some(bins)
+}
+
+/// After rustup-init filled `staged`: the proxies go to `cargo-bin` (three copies of
+/// `rustup.exe`) and the toolchain to `rustup`, each through `.part`/`.old`.
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn finish_rust(root: &Path, staged: &Path) -> Result<PathBuf, String> {
+    let toolchain = staged.join("rustup").join("toolchains").join(RUST_TOOLCHAIN).join("bin").join("rustc.exe");
+    let proxy = staged.join("cargo").join("bin").join("rustup.exe");
+    if !toolchain.is_file() || !proxy.is_file() {
+        return Err(format!("rustup-init finished without {RUST_TOOLCHAIN}"));
+    }
+    let bins = beside(&cargo_bin(root), ".part");
+    let _ = std::fs::remove_dir_all(&bins);
+    std::fs::create_dir_all(&bins).map_err(|error| error.to_string())?;
+    let copied = RUST_PROXIES.iter().try_for_each(|name| std::fs::copy(&proxy, bins.join(name)).map(|_| ()).map_err(|error| error.to_string()));
+    let done = copied.and_then(|()| swap_in(&staged.join("rustup"), &rustup_home(root))).and_then(|()| swap_in(&bins, &cargo_bin(root)));
+    let _ = std::fs::remove_dir_all(&bins);
+    done.map(|()| cargo_bin(root))
+}
+
+/// Run `command` hidden for at most `secs`; its last 800 characters of output when it fails.
+async fn run_quiet(mut command: tokio::process::Command, secs: u64, what: &str) -> Result<(), String> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let said = match tokio::time::timeout(Duration::from_secs(secs), command.output()).await {
+        Ok(Ok(out)) if out.status.success() => return Ok(()),
+        Ok(Ok(out)) => {
+            let (err, out) = (String::from_utf8_lossy(&out.stderr).into_owned(), String::from_utf8_lossy(&out.stdout).into_owned());
+            if !err.is_empty() { err } else if !out.is_empty() { out } else { format!("{what} failed") }
+        }
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => format!("{what} took longer than {secs} s"),
+    };
+    let said = said.trim();
+    Err(said.chars().skip(said.chars().count().saturating_sub(800)).collect())
+}
+
+static RUST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Rust for walled Windows sandboxes, on first ask (about 1 GB, never at start-up).
+async fn setup_rust() -> Value {
+    if !cfg!(windows) {
+        return json!({"ok": false, "error": "Ducky sets up Rust for Windows sandboxes only; macOS and Linux use the PC's own toolchain."});
+    }
+    let _held = RUST_LOCK.lock().await;
+    let root = paths::tools_root();
+    let probe = root.clone();
+    if let Some(bins) = tokio::task::spawn_blocking(move || rust_ready_in(&probe)).await.ok().flatten() {
+        return json!({"ok": true, "runtime": "rust", "path": bins.to_string_lossy(), "version": RUST_TOOLCHAIN, "already": true});
+    }
+    let init = setup_pinned("rustup-init").await;
+    if init["ok"] != true {
+        return init;
+    }
+    let init_exe = Path::new(init["path"].as_str().unwrap_or_default()).join(RUSTUP_INIT[0].check);
+    let staged = root.join("rust.part");
+    let _ = tokio::fs::remove_dir_all(&staged).await;
+    let Some(plan) = rust_install(Os::Windows, &init_exe, &staged) else {
+        return json!({"ok": false, "error": "no Rust install for this OS"});
+    };
+    let mut command = tokio::process::Command::new(&plan.program);
+    command.args(&plan.args).env_remove("RUSTUP_TOOLCHAIN");
+    for (key, value) in &plan.env {
+        command.env(key, value);
+    }
+    let ran = run_quiet(command, 1800, "rustup-init").await;
+    let done = match ran {
+        Ok(()) => {
+            let (at, from) = (root.clone(), staged.clone());
+            tokio::task::spawn_blocking(move || finish_rust(&at, &from)).await.map_err(|error| error.to_string()).and_then(|done| done)
+        }
+        Err(error) => Err(error),
+    };
+    let _ = tokio::fs::remove_dir_all(&staged).await;
+    match done {
+        Ok(bins) => json!({"ok": true, "runtime": "rust", "path": bins.to_string_lossy(), "version": RUST_TOOLCHAIN}),
+        Err(error) => json!({"ok": false, "error": format!("Setting up rust failed: {error}")}),
+    }
 }
 
 pub const PYTHON_VERSION: &str = "3.12";
@@ -335,6 +472,9 @@ pub fn installed() -> Map<String, Value> {
     if !python.is_empty() {
         out.insert("python".into(), json!(python));
     }
+    if let Some(bins) = rust_ready_in(&paths::tools_root()) {
+        out.insert("rust".into(), json!(bins.to_string_lossy()));
+    }
     out
 }
 
@@ -456,16 +596,27 @@ pub fn install(download: &Path, dest: &Path, kind: Kind, strip: &str, check: &st
     done
 }
 
+/// [`install`] only when `download` still hashes to `spec`'s pin: a wrong file installs nothing.
+pub fn install_checked(download: &Path, dest: &Path, spec: &Manifest) -> Result<(), String> {
+    match sha256_of(download) {
+        Some(got) if got.eq_ignore_ascii_case(spec.sha256) => install(download, dest, spec.kind, spec.strip, spec.check),
+        got => Err(format!("{} {}: the download's SHA-256 is {}, not the pinned {}", spec.name, spec.version, got.unwrap_or_else(|| "unreadable".into()), spec.sha256)),
+    }
+}
+
 /// Unpack a zip into `dest`, refusing any entry that would land outside it; `strip` is the
 /// one top folder to lift out.
 pub fn unzip(archive: &Path, dest: &Path, strip: &str) -> Result<(), String> {
     install(archive, dest, Kind::Zip, strip, "")
 }
 
-/// Make `runtime` (node, uv, python, git or an adapter's engine) ready; does nothing when it
-/// already is.
+/// Make `runtime` (node, uv, python, git, rust or an adapter's engine) ready; does nothing when
+/// it already is.
 pub async fn setup(runtime: &str) -> Value {
     let name = runtime.trim().to_lowercase();
+    if name == "rust" {
+        return setup_rust().await;
+    }
     if name == "python" {
         let uv = setup_pinned("uv").await;
         if uv["ok"] != true {
@@ -477,29 +628,11 @@ pub async fn setup(runtime: &str) -> Value {
         }
         let uv_exe = Path::new(uv["path"].as_str().unwrap_or_default()).join("uv.exe");
         let mut command = tokio::process::Command::new(uv_exe);
-        command
-            .args(["python", "install", PYTHON_VERSION])
-            .env("UV_PYTHON_INSTALL_DIR", paths::tools_root().join("uv-python"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let said = match tokio::time::timeout(Duration::from_secs(900), command.output()).await {
-            Ok(Ok(out)) if out.status.success() => String::new(),
-            Ok(Ok(out)) => {
-                let (err, out) = (String::from_utf8_lossy(&out.stderr).into_owned(), String::from_utf8_lossy(&out.stdout).into_owned());
-                if !err.is_empty() { err } else if !out.is_empty() { out } else { "uv python install failed".into() }
-            }
-            Ok(Err(error)) => error.to_string(),
-            Err(_) => "uv python install took longer than 900 s".into(),
-        };
+        command.args(["python", "install", PYTHON_VERSION]).env("UV_PYTHON_INSTALL_DIR", paths::tools_root().join("uv-python"));
+        let ran = run_quiet(command, 900, "uv python install").await;
         let found = tokio::task::spawn_blocking(python_exe).await.unwrap_or_default();
-        if !said.is_empty() || found.is_empty() {
-            let said = if said.is_empty() { "uv python install failed".to_string() } else { said };
-            let said = said.trim();
-            return json!({"ok": false, "error": said.chars().skip(said.chars().count().saturating_sub(800)).collect::<String>()});
+        if ran.is_err() || found.is_empty() {
+            return json!({"ok": false, "error": ran.err().unwrap_or_else(|| "uv python install failed".into())});
         }
         return json!({"ok": true, "runtime": "python", "path": found, "version": PYTHON_VERSION});
     }
@@ -533,7 +666,7 @@ pub async fn setup_pinned(name: &str) -> Value {
     let got = fetch::download(spec.url, &download, 300 * 1024 * 1024, spec.sha256, 1800.0).await;
     let (at, dest) = (download.clone(), folder.clone());
     let unpacked = match got {
-        Ok(got) => tokio::task::spawn_blocking(move || install(&at, &dest, spec.kind, spec.strip, spec.check))
+        Ok(got) => tokio::task::spawn_blocking(move || install_checked(&at, &dest, spec))
             .await
             .map_err(|error| error.to_string())
             .and_then(|done| done)
@@ -688,6 +821,70 @@ mod tests {
     fn tar_entries_outside_the_folder_are_spotted() {
         assert!(escapes("../evil") && escapes("/etc/passwd") && escapes("a/../../b"));
         assert!(!escapes("lima-1.0/bin/limactl") && !escapes("./bin/x"));
+    }
+
+    #[test]
+    fn the_rust_install_keeps_rustup_and_cargo_under_the_tools_root() {
+        let root = PathBuf::from(r"C:\tools\sandbox");
+        let init = root.join(RUSTUP_INIT[0].folder).join(RUSTUP_INIT[0].check);
+        let plan = rust_install(Os::Windows, &init, &root.join("rust.part")).unwrap();
+        assert_eq!(plan.program, init);
+        let keys: Vec<&str> = plan.env.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ["RUSTUP_HOME", "CARGO_HOME"], "nothing else, never HOME, USERPROFILE or PATH");
+        assert!(plan.env.iter().all(|(_, value)| value.starts_with(&root)), "{:?}", plan.env);
+        for arg in ["-y", "--no-modify-path", "minimal", RUST_HOST, RUST_TOOLCHAIN] {
+            assert!(plan.args.iter().any(|have| have == arg), "{arg} in {:?}", plan.args);
+        }
+        assert!(pinned(&RUSTUP_INIT[0]) && RUSTUP_INIT[0].url.contains("/1.29.3/x86_64-pc-windows-gnu/"));
+        assert_eq!((rustup_home(&root), cargo_bin(&root)), (root.join("rustup"), root.join("cargo-bin")));
+    }
+
+    #[test]
+    fn a_wrong_checksum_installs_nothing() {
+        let dir = scratch();
+        // sha256("x")
+        let spec = Manifest { name: "rustup-init", version: "1.29.3", os: Os::Windows, arch: Arch::X64, kind: Kind::File, url: "https://example.test/r.exe", sha256: "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881", folder: "rustup-init-1.29.3", strip: "", check: "rustup-init.exe" };
+        let (download, dest) = (dir.join("r.download"), dir.join("rustup-init-1.29.3"));
+        put(&download, "y");
+        assert!(install_checked(&download, &dest, &spec).unwrap_err().contains("not the pinned"));
+        assert!(!dest.exists() && !dir.join("rustup-init-1.29.3.part").exists());
+        assert!(install_checked(&dir.join("missing"), &dest, &spec).is_err() && !dest.exists());
+        put(&download, "x");
+        install_checked(&download, &dest, &spec).unwrap();
+        assert!(dest.join("rustup-init.exe").is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn macos_and_linux_build_the_same_commands_as_before() {
+        let dir = scratch();
+        for os in [Os::Macos, Os::Linux] {
+            assert_eq!(rust_install(os, &dir.join("rustup-init"), &dir), None);
+            for arch in [Arch::X64, Arch::Arm64] {
+                assert!(select_in(manifests(), "rustup-init", Some(Target { os, arch }), &dir).is_err());
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rust_is_ready_only_with_its_toolchain_and_all_three_proxies() {
+        let dir = scratch();
+        let (root, staged) = (dir.join("tools"), dir.join("tools/rust.part"));
+        assert!(finish_rust(&root, &staged).is_err() && !cargo_bin(&root).exists());
+        put(&staged.join("rustup/toolchains").join(RUST_TOOLCHAIN).join("bin/rustc.exe"), "rustc");
+        put(&staged.join("cargo/bin/rustup.exe"), "proxy");
+        assert_eq!(rust_ready_in(&root), None);
+        assert_eq!(finish_rust(&root, &staged).unwrap(), cargo_bin(&root));
+        for proxy in RUST_PROXIES {
+            assert_eq!(std::fs::read_to_string(cargo_bin(&root).join(proxy)).unwrap(), "proxy");
+        }
+        assert!(rustup_home(&root).join("toolchains").join(RUST_TOOLCHAIN).join("bin/rustc.exe").is_file());
+        assert_eq!(rust_ready_in(&root), Some(cargo_bin(&root)));
+        std::fs::remove_file(cargo_bin(&root).join("rustc.exe")).unwrap();
+        assert_eq!(rust_ready_in(&root), None);
+        assert!(!beside(&cargo_bin(&root), ".part").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
