@@ -22,8 +22,10 @@ chmod -R a+rX "$work"
 echo "deb [signed-by=/usr/share/keyrings/uefn-ducky.gpg] file://$work/repo stable main" \
   > /etc/apt/sources.list.d/uefn-ducky.list
 apt-get update
-apt-cache show uefn-ducky | grep -E '^Depends:.*espeak-ng.*libportaudio2.*bubblewrap'
+apt-cache show uefn-ducky | grep -E '^Depends:.*espeak-ng.*libportaudio2.*bubblewrap.*slirp4netns'
 apt-get install -y uefn-ducky
+apt-get install -y --reinstall uefn-ducky  # reinstall keeps the rule and the helpers
+command -v bwrap slirp4netns ip iptables unshare nsenter
 
 test -x /usr/bin/uefn-ducky
 test -f /usr/share/applications/uefn-ducky.desktop

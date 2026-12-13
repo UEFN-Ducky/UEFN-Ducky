@@ -30,6 +30,14 @@ if [ "$1" = configure ] && command -v aa-enabled >/dev/null 2>&1 && aa-enabled -
   install -m644 /usr/share/uefn-ducky/apparmor/uefn-ducky-bwrap "$dst"
   apparmor_parser -r "$dst" || echo "uefn-ducky: could not load $dst; sandbox walls may be refused until it loads" >&2
 fi
+# Rootless clusters: delegate cgroup controllers to user services on systemd < 252
+# (sandbox/vm/rootless.rs postinstall_script).
+v=$(systemctl --version 2>/dev/null | awk 'NR==1{print $2}')
+if [ -n "$v" ] && [ "$v" -lt 252 ] 2>/dev/null; then
+  mkdir -p /etc/systemd/system/user@.service.d
+  printf '[Service]\nDelegate=yes\n' > /etc/systemd/system/user@.service.d/uefn-ducky-delegate.conf
+  systemctl daemon-reload || true
+fi
 EOF
 cat > "$stage/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
@@ -38,6 +46,11 @@ dst=/etc/apparmor.d/uefn-ducky-bwrap
 if { [ "$1" = remove ] || [ "$1" = purge ]; } && [ -f "$dst" ]; then
   apparmor_parser -R "$dst" 2>/dev/null || true
   rm -f "$dst"
+fi
+conf=/etc/systemd/system/user@.service.d/uefn-ducky-delegate.conf
+if { [ "$1" = remove ] || [ "$1" = purge ]; } && [ -f "$conf" ]; then
+  rm -f "$conf"
+  systemctl daemon-reload 2>/dev/null || true
 fi
 EOF
 chmod 755 "$stage/DEBIAN/postinst" "$stage/DEBIAN/postrm"

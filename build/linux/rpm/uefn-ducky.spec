@@ -15,6 +15,8 @@ URL:            https://uefnducky.org
 ExclusiveArch:  x86_64 aarch64
 AutoReqProv:    no
 Requires:       webkit2gtk4.1, libayatana-appindicator-gtk3, libsecret, gtk3, espeak-ng, portaudio, bubblewrap
+# The sandbox's own network (MXC: slirp4netns, unshare/nsenter, ip, nft iptables).
+Requires:       slirp4netns, iproute, util-linux, (iptables-nft or iptables-backend-nft)
 Recommends:     git
 Recommends:     (wl-clipboard or xclip)
 Recommends:     podman
@@ -43,12 +45,24 @@ if command -v aa-enabled >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null \
   install -m644 %{_datadir}/uefn-ducky/apparmor/uefn-ducky-bwrap "$dst"
   apparmor_parser -r "$dst" || echo "uefn-ducky: could not load $dst" >&2
 fi
+# Rootless clusters: delegate cgroup controllers to user services on systemd < 252
+# (sandbox/vm/rootless.rs postinstall_script).
+v=$(systemctl --version 2>/dev/null | awk 'NR==1{print $2}')
+if [ -n "$v" ] && [ "$v" -lt 252 ] 2>/dev/null; then
+  mkdir -p /etc/systemd/system/user@.service.d
+  printf '[Service]\nDelegate=yes\n' > /etc/systemd/system/user@.service.d/uefn-ducky-delegate.conf
+  systemctl daemon-reload || true
+fi
 exit 0
 
 %postun
 if [ "$1" = 0 ] && [ -f /etc/apparmor.d/uefn-ducky-bwrap ]; then
   apparmor_parser -R /etc/apparmor.d/uefn-ducky-bwrap 2>/dev/null || true
   rm -f /etc/apparmor.d/uefn-ducky-bwrap
+fi
+if [ "$1" = 0 ] && [ -f /etc/systemd/system/user@.service.d/uefn-ducky-delegate.conf ]; then
+  rm -f /etc/systemd/system/user@.service.d/uefn-ducky-delegate.conf
+  systemctl daemon-reload || true
 fi
 exit 0
 

@@ -39,6 +39,20 @@ def test_the_apparmor_rule_ships_and_postinst_leaves_a_distro_profile_alone():
     assert 'apparmor_parser -R "$dst"' in script  # postrm unloads it
 
 
+def test_depends_has_the_network_helpers():
+    # MXC's bubblewrap network: slirp4netns, unshare/nsenter (util-linux), ip, nft iptables.
+    assert {"slirp4netns", "iproute2", "iptables", "util-linux"} <= _names(_fields()["Depends"])
+
+
+def test_postinst_delegates_cgroups_only_on_old_systemd_and_postrm_undoes_it():
+    script = (HERE / "build_deb.sh").read_text(encoding="utf-8")
+    conf = "/etc/systemd/system/user@.service.d/uefn-ducky-delegate.conf"
+    assert "\"$v\" -lt 252 ]" in script and f"printf '[Service]\\nDelegate=yes\\n' > {conf}" in script
+    assert script.count("daemon-reload") == 2 and f"conf={conf}" in script
+    # The AppArmor rule is still installed alongside (an upgrade keeps both).
+    assert script.index("apparmor_parser -r") < script.index("-lt 252")
+
+
 def test_control_is_filled_in_by_build_deb():
     fields = _fields()
     assert fields["Package"] == "uefn-ducky"

@@ -8,7 +8,8 @@ pkgdesc="AI assistant for Unreal Editor for Fortnite"
 arch=('x86_64' 'aarch64')
 url="https://uefnducky.org"
 license=('LicenseRef-Ducky-Source-Available')
-depends=('webkit2gtk-4.1' 'libayatana-appindicator' 'libsecret' 'gtk3' 'espeak-ng' 'portaudio' 'bubblewrap')
+depends=('webkit2gtk-4.1' 'libayatana-appindicator' 'libsecret' 'gtk3' 'espeak-ng' 'portaudio' 'bubblewrap'
+         'slirp4netns' 'iproute2' 'iptables' 'util-linux')
 optdepends=('git: version control in the terminal'
             'wl-clipboard: clipboard on Wayland'
             'xclip: clipboard on X11'
