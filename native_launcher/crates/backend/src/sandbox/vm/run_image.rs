@@ -372,10 +372,12 @@ pub(crate) mod tests {
     #[test]
     fn a_one_off_run_has_no_cap_flags_on_a_watched_machine() {
         let engine = Recorder::new(EngineState::Ready);
-        let mut r = req(&owner(), "alpine", "ls");
+        let me = owner();
+        let mut r = req(&me, "alpine", "ls");
         r.caps.level = CapsLevel::Watched;
         run(Some(&engine), &Registry::public(), &r).unwrap();
-        let args = &engine.argvs()[0];
+        let argvs = engine.argvs();
+        let args = &argvs[0];
         assert!(!args.iter().any(|a| a.starts_with("--memory") || a.starts_with("--cpus") || a.starts_with("--pids-limit")), "{args:?}");
         assert!(args.contains(&"no-new-privileges".to_string()));
     }

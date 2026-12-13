@@ -17,8 +17,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -637,6 +637,124 @@ pub fn replace(ctx: &Ctx, new: &Spec) -> Result<Status, Problem> {
     Ok(now)
 }
 
+// ── the live context and project services ───────────────────────────────────
+
+/// Answered when this PC has no Linux VM: nothing starts.
+pub const NO_ENGINE: &str =
+    "Ducky's Linux VM isn't set up on this PC, so containers can't start. Set it up in the Sandbox tab (Settings > Sandbox > Linux VM), then try again.";
+
+/// Secret references for live containers. No production secret store for container
+/// environments exists on main yet, so every reference is refused with the way around it.
+pub struct NoSecrets;
+
+impl Secrets for NoSecrets {
+    fn value(&self, _owner: &OwnerKey, reference: &str) -> Result<String, String> {
+        Err(format!("Secret references aren't connected on this PC yet, so '{reference}' can't be used: leave it out or pass a plain env value."))
+    }
+}
+
+/// The named-volume index the live context uses.
+pub fn volumes_path() -> PathBuf {
+    crate::app_data_dir().join("sandbox-volumes.json")
+}
+
+/// One instance per process, so two calls never write over each other's file.
+fn once<T: Send + Sync>(cell: &'static OnceLock<T>, open: impl FnOnce() -> Result<T, String>) -> Result<&'static T, String> {
+    if let Some(it) = cell.get() {
+        return Ok(it);
+    }
+    let opened = open()?;
+    Ok(cell.get_or_init(|| opened))
+}
+
+fn live_saved() -> Result<&'static Saved, String> {
+    static SAVED: OnceLock<Saved> = OnceLock::new();
+    once(&SAVED, || Saved::open(saved_path()))
+}
+
+fn live_volumes() -> Result<&'static Volumes, String> {
+    static VOLUMES: OnceLock<Volumes> = OnceLock::new();
+    once(&VOLUMES, || Volumes::open(volumes_path()))
+}
+
+fn now_s() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The caps level for live work.
+// ponytail: `Watched` (no cap flags, the watchdog holds the caps) until vm.rs publishes the
+// level its `CapsCache` decided; always safe to start, never refused by crun.
+const LIVE_LEVEL: CapsLevel = CapsLevel::Watched;
+
+/// Run `f` with the production context: Ducky's VM engine, the shared registry, this PC's
+/// loopback ports and the saved-container and volume files. No VM: `Err(NO_ENGINE)` and
+/// nothing starts. `root` is the chat's sandbox folder.
+pub fn with_live<R>(chat: &str, project: &str, root: &Path, f: impl FnOnce(&Ctx) -> R) -> Result<R, String> {
+    with_engine(super::vm::production(), chat, project, root, f)
+}
+
+fn with_engine<R>(engine: Option<Box<dyn Engine>>, chat: &str, project: &str, root: &Path, f: impl FnOnce(&Ctx) -> R) -> Result<R, String> {
+    let Some(engine) = engine else { return Err(NO_ENGINE.into()) };
+    let ctx = Ctx {
+        engine: Some(engine.as_ref()),
+        resolver: super::registry::shared(),
+        ports: &LocalPorts,
+        secrets: &NoSecrets,
+        volumes: live_volumes()?,
+        saved: live_saved()?,
+        level: LIVE_LEVEL,
+        chat,
+        project,
+        root,
+        now: now_s(),
+        settle_wait: Duration::from_secs(1),
+    };
+    Ok(f(&ctx))
+}
+
+/// A project service's container: `ducky-<chat>-<service>`.
+pub fn service_container(owner: &OwnerKey, service: &str) -> String {
+    format!("ducky-{}-{service}", chat_key(&owner.chat))
+}
+
+/// The podman argument lists for a project service made from an image (`create`) or moved to
+/// a new image (`rebuild`), the image resolved to its digest first (and pulled by the
+/// registry when missing). The default spec: the image's own entry point, no ports, caps from
+/// the level. `rebuild` creates the new container before the old one goes, then renames it.
+pub fn service_steps(owner: &OwnerKey, project: &str, verb: &str, service: &str, image: &str) -> Result<Vec<Vec<String>>, String> {
+    steps_with(super::registry::shared(), LIVE_LEVEL, owner, project, verb, service, image)
+}
+
+fn steps_with(resolver: &dyn Resolver, level: CapsLevel, owner: &OwnerKey, project: &str, verb: &str, service: &str, image: &str) -> Result<Vec<Vec<String>>, String> {
+    if !matches!(verb, "create" | "rebuild") {
+        return Err(format!("{verb} is a compose step, not one from an image (create or rebuild)"));
+    }
+    if !ident_ok(service, 40) {
+        return Err(format!("Not a service name: {service}"));
+    }
+    run_image::image_ok(image)?;
+    let resolved = resolver.resolve(owner, image).map_err(|why| unresolved_message(image, &why))?;
+    if !resolved.cached {
+        resolver.pull(owner, image, &resolved, PULL_TIMEOUT).map_err(|why| unresolved_message(image, &why))?;
+    }
+    let spec = Spec { name: service.into(), image: image.into(), image_id: resolved.id, memory_mb: DEFAULT_MEMORY_MB, cpus: 1.0, ..Spec::default() };
+    let name = service_container(owner, service);
+    let create = |container: &str| create_args(&spec, &json!({}), &BTreeMap::new(), container, &owner.chat, project, level);
+    Ok(if verb == "create" {
+        vec![create(&name), args(&["start", &name])]
+    } else {
+        let next = format!("{name}-next");
+        let grace = STOP_GRACE_S.to_string();
+        vec![
+            create(&next),
+            args(&["stop", "--time", &grace, &name]),
+            args(&["rm", "-f", &name]),
+            args(&["rename", &next, &name]),
+            args(&["start", &name]),
+        ]
+    })
+}
+
 /// A saved-container call's answer: `{ok, name, state…}` or `{ok: false, error[, conflict]}`.
 pub fn saved_reply(name: &str, result: Result<Status, Problem>) -> Value {
     match result {
@@ -684,7 +802,8 @@ mod tests {
     fn the_cap_has_a_floor_and_the_timeout_is_clamped() {
         let engine = Recorder::new(EngineState::Ready);
         run("c", Path::new("/w"), &args_of(json!({"command": "ls", "image": "alpine", "timeout_s": 999999})), caps(0), Some(&engine), &Registry::public());
-        let job = &engine.jobs()[0];
+        let jobs = engine.jobs();
+        let job = &jobs[0];
         assert!(job.args.contains(&"--memory=64m".to_string()));
         assert!(job.timeout <= Duration::from_secs(3600));
     }
@@ -807,7 +926,8 @@ mod tests {
     fn the_default_entry_point_runs_without_a_shell() {
         let (w, p) = (world(), podman(EngineState::Ready, "", ""));
         assert_eq!(create(&ctx(&w, &p, CapsLevel::Total), &web()), Ok(Status::Created));
-        let argv = &creates(&p)[0];
+        let made = creates(&p);
+        let argv = &made[0];
         assert_eq!(argv.last().unwrap(), "sha256:10", "nothing after the image id: {argv:?}");
         assert!(!argv.iter().any(|a| a == "sh" || a == "--entrypoint"));
         for want in ["127.0.0.1:8080:80/tcp", "--restart=no", "no-new-privileges", "--pull=never", "--memory=256m"] {
@@ -821,7 +941,8 @@ mod tests {
         let (w, p) = (world(), podman(EngineState::Ready, "", ""));
         let spec = Spec { command: Some(vec!["nginx".into(), "-g".into(), "daemon off;".into()]), ..web() };
         create(&ctx(&w, &p, CapsLevel::Total), &spec).unwrap();
-        let argv = &creates(&p)[0];
+        let made = creates(&p);
+        let argv = &made[0];
         assert_eq!(argv[argv.len() - 4..], ["sha256:10", "nginx", "-g", "daemon off;"]);
     }
 
@@ -829,7 +950,8 @@ mod tests {
     fn no_cap_flags_on_a_watched_machine() {
         let (w, p) = (world(), podman(EngineState::Ready, "", ""));
         create(&ctx(&w, &p, CapsLevel::Watched), &web()).unwrap();
-        let argv = &creates(&p)[0];
+        let made = creates(&p);
+        let argv = &made[0];
         assert!(!argv.iter().any(|a| a.starts_with("--memory") || a.starts_with("--cpus") || a.starts_with("--pids-limit")), "{argv:?}");
     }
 
@@ -970,6 +1092,51 @@ mod tests {
         let rec = w.saved.get("chat-1", "web").unwrap();
         assert_eq!((rec.generation, rec.spec.memory_mb, rec.previous.unwrap().memory_mb), (2, 512, 256));
         assert!(p.engine.argvs().iter().any(|a| a[0] == "rm" && a[2] == "ducky-chat-1-web-1"));
+    }
+
+    #[test]
+    fn a_create_from_an_image_gives_podman_steps_with_the_digest() {
+        let registry = Registry { cached: vec!["shop/api:dev"], ..Registry::public() };
+        let owner = OwnerKey::new("chat-1", "chat-1");
+        let steps = steps_with(&registry, CapsLevel::Total, &owner, "shop", "create", "api", "shop/api:dev").unwrap();
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert_eq!(steps[0][..2], ["container", "create"]);
+        assert_eq!(steps[0].last().unwrap(), "sha256:12", "the digest runs, nothing after it: {:?}", steps[0]);
+        for want in ["--pull=never", "--restart=no", "no-new-privileges", "ducky-chat-1-api", "ducky.project=shop", "--memory=1024m"] {
+            assert!(steps[0].iter().any(|a| a == want), "{want} in {:?}", steps[0]);
+        }
+        assert!(!steps[0].iter().any(|a| a == "-p"), "no ports by default");
+        assert_eq!(steps[1], ["start", "ducky-chat-1-api"]);
+        assert_eq!(*registry.pulls.lock().unwrap(), 0, "a cached image is not pulled");
+
+        let fresh = Registry::public();
+        steps_with(&fresh, CapsLevel::Watched, &owner, "shop", "create", "api", "shop/api:dev").unwrap();
+        assert_eq!(*fresh.pulls.lock().unwrap(), 1, "a missing image is pulled before --pull=never");
+        let offline = Registry { offline: true, ..Registry::public() };
+        assert!(steps_with(&offline, CapsLevel::Total, &owner, "shop", "create", "api", "shop/api:dev").unwrap_err().contains("offline"));
+        assert!(steps_with(&registry, CapsLevel::Total, &owner, "shop", "up", "api", "shop/api:dev").is_err());
+        assert!(steps_with(&registry, CapsLevel::Total, &owner, "shop", "create", "-api", "shop/api:dev").is_err());
+        assert!(steps_with(&registry, CapsLevel::Total, &owner, "shop", "create", "api", "--privileged").is_err());
+    }
+
+    #[test]
+    fn a_rebuild_keeps_the_old_container_until_the_new_one_exists() {
+        let registry = Registry { cached: vec!["shop/api:v2"], ..Registry::public() };
+        let owner = OwnerKey::new("chat-1", "chat-1");
+        let steps = steps_with(&registry, CapsLevel::Watched, &owner, "shop", "rebuild", "api", "shop/api:v2").unwrap();
+        let at = |verb: &str| steps.iter().position(|s| s[0] == verb || (s[0] == "container" && s[1] == verb)).unwrap();
+        assert!(at("create") < at("stop") && at("stop") < at("rm") && at("rm") < at("rename") && at("rename") < at("start"), "{steps:?}");
+        assert!(steps[at("create")].iter().any(|a| a == "ducky-chat-1-api-next"));
+        assert_eq!(steps[at("rename")], ["rename", "ducky-chat-1-api-next", "ducky-chat-1-api"]);
+        assert!(!steps[at("create")].iter().any(|a| a.starts_with("--memory")), "no cap flags at Watched");
+    }
+
+    #[test]
+    fn no_engine_starts_nothing() {
+        let mut called = false;
+        let out = with_engine(None, "chat-1", "shop", Path::new("/s"), |_| called = true);
+        assert_eq!(out, Err(NO_ENGINE.to_string()));
+        assert!(!called);
     }
 
     #[test]
