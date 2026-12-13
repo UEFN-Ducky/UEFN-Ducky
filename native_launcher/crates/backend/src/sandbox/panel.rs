@@ -271,6 +271,11 @@ pub const SERVED: &[&str] = &[
     "walls_allow_apparmor",
     "sandbox_vm_remove",
     "sandbox_checks",
+    "sandbox_volume_cutover",
+    "sandbox_storage_preview",
+    "sandbox_storage_apply",
+    "sandbox_recovery",
+    "sandbox_recover",
     "sandbox_change_compare",
     "sandbox_change_propose",
     "sandbox_change_apply",
@@ -290,14 +295,9 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_stop_container", "no panel adapter over containers::stop with the chat (sandbox/containers.rs)"),
     ("sandbox_transfer", "no PC-to-container file copy: inspect.rs only copies out (sandbox/inspect.rs)"),
     ("sandbox_restore", "no in-place restore in backup.rs (sandbox/backup.rs)"),
-    ("sandbox_volume_cutover", "no function points a stopped service's mount at another volume: backup::cut_over's apply (sandbox/vm/stacks.rs or sandbox/containers.rs); panel.rs cutover_answer is ready"),
     ("sandbox_revisions", "no panel reader over saved revisions (sandbox/services.rs)"),
-    ("sandbox_recovery", "no function lists rows left running with no owner after a crash (orphans) in sandbox/vm.rs or sandbox/vm/engine.rs"),
-    ("sandbox_recover", "no adopt / stop_all / forget for orphaned rows in sandbox/vm.rs or sandbox/vm/engine.rs"),
     ("sandbox_kube_overview", "no cluster overview function (sandbox/vm/cluster.rs)"),
     ("sandbox_service_publish", "no loopback publish for a running service's port (sandbox/local_servers.rs or sandbox/vm/networks.rs)"),
-    ("sandbox_storage_preview", "no production storage::Disk over Ducky's Podman (items with layers and tokens, usage, remove) for storage::preview_cleanup (sandbox/storage.rs or sandbox/vm/engine.rs); panel.rs storage_preview_answer is ready"),
-    ("sandbox_storage_apply", "no production storage::Disk over Ducky's Podman for storage::apply_cleanup (sandbox/storage.rs or sandbox/vm/engine.rs); panel.rs storage_apply_answer is ready"),
     ("sandbox_set_limits", "no live per-row limits writer (sandbox/resource_control.rs)"),
 ];
 
@@ -497,12 +497,6 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 out["fix"] = "Opening a service's port from the tab comes with a newer Ducky; nothing was opened.".into();
                 out
             }
-            "sandbox_volume_cutover" => {
-                // `cutover_answer` is ready; no function on main points a service's mount at another volume.
-                let mut out = unsupported(name);
-                out["fix"] = "Switching to a restored copy comes with a newer Ducky; the volume and its copy are unchanged.".into();
-                out
-            }
             // The inventory's last snapshot only: no engine call, the VM is never woken.
             "sandbox_preview" => {
                 let rows: Vec<Row> = inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
@@ -515,11 +509,21 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             "sandbox_storage_usage" => tokio::task::spawn_blocking(|| {
                 use crate::sandbox::{image_archive, storage};
                 let data = crate::app_data_dir();
-                storage_usage_answer(storage::inventory(&CachedOnly, &storage::usage_cache_path(), None), image_archive::disk_free(&data))
+                let cache = storage::usage_cache_path();
+                // A running engine is measured; no engine or a sleeping one answers the cached figures. Never started.
+                let inv = match storage::production_disk() {
+                    Some(disk) => storage::inventory(&disk, &cache, None),
+                    None => storage::inventory(&CachedOnly, &cache, None),
+                };
+                storage_usage_answer(inv, image_archive::disk_free(&data))
             })
             .await
             .unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
-            "sandbox_backup" | "sandbox_backups" | "sandbox_restore_copy" => {
+            // Podman and the resources index block: off the async threads.
+            "sandbox_storage_preview" | "sandbox_storage_apply" => tokio::task::spawn_blocking(move || storage_live(name, &args))
+                .await
+                .unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
+            "sandbox_backup" | "sandbox_backups" | "sandbox_restore_copy" | "sandbox_volume_cutover" => {
                 let inv = inventory::shared();
                 tokio::task::spawn_blocking(move || backups_live(name, &args, inv.as_deref()))
                     .await
@@ -568,6 +572,25 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 let mut results: Vec<Value> = check::recent().iter().map(|id| check::sandbox_check_result(&json!({"id": id}))).collect();
                 results.reverse(); // `checks_from` takes them oldest first
                 checks_from(&results)
+            }
+            // One `podman ps` on a machine that is already up; with the engine off, the empty
+            // state. `vm::orphans` never sets up, starts or wakes the VM.
+            "sandbox_recovery" => tokio::task::spawn_blocking(|| recovery_answer(&crate::sandbox::vm::orphans()))
+                .await
+                .unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
+            // `stop_all` blocks. `builtin` is only reached by a local caller, and the name is no agent tool.
+            "sandbox_recover" => {
+                let inv = inventory::shared();
+                tokio::task::spawn_blocking(move || {
+                    use crate::sandbox::vm;
+                    local_only(true, "recover rows", || {
+                        // The tab sends its ROWS generation and never reads `sandbox_recovery`: once that is
+                        // current, list the rows now and act on that listing (the recovery book's own counter).
+                        recover_answer(&args, rows_generation(inv.as_deref()), |action| vm::recover(action, vm::orphans().generation))
+                    })
+                })
+                .await
+                .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
             // `builtin` is only reached by a local caller, and the name is no agent tool.
             "sandbox_vm_remove" => tokio::task::spawn_blocking(|| {
@@ -1685,7 +1708,7 @@ fn delete_row_volumes(store: &Volumes, engine: &dyn VolumeEngine, chats: &[Strin
 
 // ── volume backups: make, list, restore to a copy, cutover ──
 
-use crate::sandbox::backup::{self, Manifest, Restored, VolumeIo};
+use crate::sandbox::backup::{self, Manifest, VolumeIo};
 
 /// Ducky's own backups folder for `chat`, outside every sandbox.
 // ponytail: defined here; move to backup.rs or paths.rs when another caller needs it.
@@ -1773,14 +1796,12 @@ fn backups_answer(vols: &[Volume], volume_id: &str, cursor: &str, dir_of: &dyn F
     json!({"ok": true, "items": items, "next_cursor": (to < all.len()).then(|| to.to_string())})
 }
 
-/// Restored copies this run made: `cut_over` takes only what `restore_copy` returned.
-static RESTORED: std::sync::Mutex<Vec<Restored>> = std::sync::Mutex::new(Vec::new());
-
 /// `sandbox_restore_copy(backup_id, target_project, generation)`: `restore_copy` into a NEW
 /// volume, read back and compared; the source and the backup are never written. The owner
-/// is the backup's source chat, from its manifest.
+/// is the backup's source chat, from its manifest. The verified copy is registered in
+/// `store` (`Volumes::register_restored`), so a later cutover finds it, also after a restart.
 #[allow(clippy::too_many_arguments)]
-fn restore_answer(io: &dyn VolumeIo, vols: &[Volume], args: &Fields, current: u64, dir_of: &dyn Fn(&str) -> PathBuf, kept: &std::sync::Mutex<Vec<Restored>>, now: u64) -> Value {
+fn restore_answer(io: &dyn VolumeIo, store: &Volumes, vols: &[Volume], args: &Fields, current: u64, dir_of: &dyn Fn(&str) -> PathBuf, now: u64) -> Value {
     if args.get("generation").and_then(Value::as_u64) != Some(current) {
         return stale_volumes();
     }
@@ -1798,21 +1819,26 @@ fn restore_answer(io: &dyn VolumeIo, vols: &[Volume], args: &Fields, current: u6
     let src = &manifest.source;
     let project = Some(pick(args, "target_project")).filter(|p| !p.trim().is_empty()).unwrap_or_else(|| src.project.clone());
     let copy = format!("{}-copy-{now}", src.engine);
+    // The source volume's OWN generation (not the page's sum): what `register_restored` records.
+    let source_generation = vols.iter().find(|v| v.engine == src.engine).map_or(0, |v| v.generation);
     let restored = backup::restore_copy(io, &manifest_path, &src.chat, &project, &copy, &backup::Limits::default(), &std::sync::atomic::AtomicBool::new(false));
-    let result = restored.map(|r| {
-        let mut list = kept.lock().unwrap_or_else(|p| p.into_inner());
-        list.push(r.clone());
-        let excess = list.len().saturating_sub(16);
-        list.drain(..excess);
-        json!({"integrity": "pass", "copy_id": r.engine, "entries": r.entries})
+    let result = restored.and_then(|r| match store.register_restored(&r.engine, &src.engine, &src.chat, &project, source_generation, now) {
+        Ok(()) => Ok(json!({"integrity": "pass", "copy_id": r.engine, "entries": r.entries})),
+        Err(error) => {
+            // A copy the store doesn't know could never be switched to or listed: take it back.
+            let _ = io.remove(&r.engine);
+            Err(format!("The copy was restored but could not be recorded, so it was removed: {error}"))
+        }
     });
     settled(&format!("restore-{wanted}"), "restore", now, result)
 }
 
-/// `sandbox_volume_cutover(volume_id, copy_id, generation)`: `cut_over` with the service
-/// stopped (no live container mounts the volume); the prior volume is kept for `undo`.
-#[cfg_attr(not(test), allow(dead_code))]
-fn cutover_answer(vols: &[Volume], restored: &[Restored], args: &Fields, current: u64, apply: impl FnOnce(&str) -> Result<(), String>) -> Value {
+/// `sandbox_volume_cutover(volume_id, copy_id, generation)`: after the page's generation
+/// check, `apply(volume, copy_id)` switches the declared volume (production:
+/// `Volumes::cut_over` with the volume's OWN generation). `copy_id` is a registered restored
+/// copy, or the rollback volume to switch back. Its refusal (live mount, stale generation,
+/// unregistered or foreign copy) is the error text, unchanged; the prior volume is kept.
+fn cutover_answer(vols: &[Volume], args: &Fields, current: u64, apply: impl FnOnce(&Volume, &str) -> Result<(), String>) -> Value {
     if args.get("generation").and_then(Value::as_u64) != Some(current) {
         return stale_volumes();
     }
@@ -1821,13 +1847,8 @@ fn cutover_answer(vols: &[Volume], restored: &[Restored], args: &Fields, current
         Err(refused) => return refused,
     };
     let copy_id = pick(args, "copy_id");
-    let Some(copy) = restored.iter().find(|r| r.engine == copy_id) else {
-        return refusal("not_found", format!("No restored copy '{copy_id}' from this run."), Some("Restore the backup to a copy again, then switch."));
-    };
-    let service = v.dependents.iter().next().cloned().unwrap_or_else(|| v.key.name.clone());
-    let mut mappings = std::collections::BTreeMap::from([(service.clone(), v.engine.clone())]);
-    match backup::cut_over(&mut mappings, &service, copy, v.mounts.is_empty(), apply) {
-        Ok(cut) => json!({"ok": true, "cutover": {"service": cut.service, "prior": cut.prior, "restored": cut.restored}}),
+    match apply(v, &copy_id) {
+        Ok(()) => json!({"ok": true, "cutover": {"service": v.key.name, "prior": v.engine, "restored": copy_id}}),
         Err(error) => refusal("conflict", error, None),
     }
 }
@@ -1856,6 +1877,12 @@ fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
         if name == "sandbox_backups" {
             return backups_answer(&vols, &pick(args, "row_id"), &pick(args, "cursor"), &backups_dir);
         }
+        if name == "sandbox_volume_cutover" {
+            // The index only: no engine call. `builtin` is only reached by a local caller.
+            return local_only(true, "switch a volume to a restored copy", || {
+                cutover_answer(&vols, args, volumes_generation(&vols), |v, copy| ctx.volumes.cut_over(&v.engine, copy, v.generation))
+            });
+        }
         let Some(io) = podman_io() else { return no_engine() };
         if name == "sandbox_backup" {
             let row = pick(args, "row_id");
@@ -1863,7 +1890,7 @@ fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
             let dir = backups_dir(&chat);
             return backup_answer(&io, &vols, &row, &backups_dir, image_archive::disk_free(&dir), &[paths::root()], now);
         }
-        restore_answer(&io, &vols, args, volumes_generation(&vols), &backups_dir, &RESTORED, now)
+        restore_answer(&io, ctx.volumes, &vols, args, volumes_generation(&vols), &backups_dir, now)
     });
     answer.unwrap_or_else(|error| refusal("disconnected", error, Some("Open the Sandbox tab's Linux setup.")))
 }
@@ -2026,12 +2053,10 @@ fn storage_usage_answer(inv: Option<storage::Inventory>, host_free: u64) -> Valu
 }
 
 /// The ids each storage preview offers, by preview id: apply takes only these.
-#[allow(dead_code)] // nothing reads it yet: sandbox_storage_preview/apply are unserved (see UNSERVED)
 static STORAGE_PREVIEWS: std::sync::Mutex<Vec<(String, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
 
 /// `sandbox_storage_preview`: `CleanupPreview` over `storage::preview_cleanup` (only while
 /// the engine is already ready; never started for this).
-#[cfg_attr(not(test), allow(dead_code))]
 fn storage_preview_answer(disk: &dyn Disk, index: &crate::sandbox::resources::Index, kept: &std::sync::Mutex<Vec<(String, Vec<String>)>>) -> Value {
     let preview = match storage::preview_cleanup(disk, index, &Default::default()) {
         Ok(preview) => preview,
@@ -2052,7 +2077,6 @@ fn storage_preview_answer(disk: &dyn Disk, index: &crate::sandbox::resources::In
 
 /// `sandbox_storage_apply(preview_id, ids)`: only ids that preview offered; every other
 /// item of it is protected for this run. An unknown, used or expired preview removes nothing.
-#[cfg_attr(not(test), allow(dead_code))]
 fn storage_apply_answer(args: &Fields, disk: &dyn Disk, index: &crate::sandbox::resources::Index, kept: &std::sync::Mutex<Vec<(String, Vec<String>)>>) -> Value {
     let preview_id = pick(args, "preview_id");
     let ids: Vec<String> = args.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
@@ -2078,6 +2102,73 @@ fn storage_apply_answer(args: &Fields, disk: &dyn Disk, index: &crate::sandbox::
         Err(error) if error.contains("preview again") => refusal("stale_generation", error, Some("Preview again.")),
         Err(error) => refusal("conflict", error, None),
     }
+}
+
+// ── rows left running after a crash ──
+
+/// `sandbox_recovery`: `{recovery: SandboxRecoveryState}`, with the state's fields
+/// (`needed`, `orphans`, `actions`, `generation`, `engine`, `note`) at the top level too.
+fn recovery_answer(state: &crate::sandbox::vm::RecoveryState) -> Value {
+    let state = state.to_json();
+    let mut out = state.clone();
+    out["recovery"] = state;
+    out["ok"] = true.into();
+    out
+}
+
+/// `sandbox_recover(action, generation)`: `generation` is the tab's ROWS generation (the
+/// engine bar sends the rows list's), checked against `rows_now` as `sandbox_action` does;
+/// only then `recover(action)` runs. `{job}` is `Recovered::to_json`; its refusal is the
+/// error text, unchanged.
+fn recover_answer(args: &Fields, rows_now: u64, recover: impl FnOnce(&str) -> Result<crate::sandbox::vm::Recovered, String>) -> Value {
+    if args.get("generation").and_then(Value::as_u64) != Some(rows_now) {
+        return stale_rows();
+    }
+    let action = arg(args, "action");
+    if !crate::sandbox::vm::RECOVERY_ACTIONS.contains(&action.as_str()) {
+        return refusal("invalid", format!("'{action}' is not a recovery action (adopt, stop_all or forget); nothing changed."), None);
+    }
+    match recover(&action) {
+        Ok(done) => json!({"ok": true, "job": done.to_json()}),
+        Err(error) => refusal("conflict", error, None),
+    }
+}
+
+/// The Storage page's "engine is off" answer: no engine on this PC, or it is asleep. Nothing ran.
+fn storage_off() -> Value {
+    refusal("disconnected", "Ducky's Linux VM isn't running, so there is nothing to preview or clean up; it is never started for cleanup.".into(), Some("Start the VM in the Sandbox tab, then preview again."))
+}
+
+/// `sandbox_storage_preview` over a disk. The listing comes FIRST: listing through
+/// `storage::PodmanDisk` confirms the records of images Ducky built, so an index loaded
+/// before it would show a freshly built image as "ownership uncertain". Only then is the
+/// index loaded (`load`) and the preview made. A disk that is not ready is never listed.
+fn storage_preview_live(disk: &dyn Disk, cache: &Path, load: impl FnOnce() -> Result<crate::sandbox::resources::Index, String>, kept: &std::sync::Mutex<Vec<(String, Vec<String>)>>) -> Value {
+    if disk.state() != crate::sandbox::vm::EngineState::Ready {
+        return storage_off();
+    }
+    let _ = storage::inventory(disk, cache, None);
+    match load() {
+        Ok(index) => storage_preview_answer(disk, &index, kept),
+        Err(error) => refusal("unknown", error, None),
+    }
+}
+
+/// `sandbox_storage_preview` and `sandbox_storage_apply` over Ducky's Podman, only while its
+/// engine is already running (`production_disk` is `None` otherwise: it is never started or
+/// woken for cleanup). Apply is the person's own click only, and removes by exact id.
+fn storage_live(name: &str, args: &Fields) -> Value {
+    use crate::sandbox::resources;
+    let Some(disk) = storage::production_disk() else { return storage_off() };
+    let load = || resources::Index::load(&resources::index_path());
+    if name == "sandbox_storage_preview" {
+        return storage_preview_live(&disk, &storage::usage_cache_path(), load, &STORAGE_PREVIEWS);
+    }
+    // `builtin` is only reached by a local caller, and the name is no agent tool.
+    local_only(true, "free storage", || match load() {
+        Ok(index) => storage_apply_answer(args, &disk, &index, &STORAGE_PREVIEWS),
+        Err(error) => refusal("unknown", error, None),
+    })
 }
 
 /// Ducky's Podman, for a confirmed volume delete.
@@ -3159,18 +3250,79 @@ mod tests {
         let vols = store.list("chat-a");
         let made = backup_answer(&io, &vols, &engine, &dir_of, u64::MAX, &[], 100);
         let id = made["job"]["id"].as_str().unwrap().to_string();
-        let kept = std::sync::Mutex::new(Vec::new());
         let current = volumes_generation(&vols);
-        let stale = restore_answer(&io, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop")), ("generation", json!(current + 1))]), current, &dir_of, &kept, 101);
+        let stale = restore_answer(&io, &store, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop")), ("generation", json!(current + 1))]), current, &dir_of, 101);
         assert_eq!(stale["code"], "stale_generation", "{stale}");
-        let out = restore_answer(&io, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop")), ("generation", json!(current))]), current, &dir_of, &kept, 101);
+        let out = restore_answer(&io, &store, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop")), ("generation", json!(current))]), current, &dir_of, 101);
         assert_eq!(out["job"]["state"], "done", "{out}");
         let copy = out["job"]["copy_id"].as_str().unwrap();
         assert_ne!(copy, engine);
         assert_eq!(*io.imports.lock().unwrap(), [copy.to_string()], "only the new copy is written");
         assert_eq!(io.data.lock().unwrap()[&engine], vec![0u8; 1024], "the source is untouched");
-        assert_eq!(kept.lock().unwrap().len(), 1);
+        assert_eq!(store.link(copy).map(|l| l.role), Some(crate::sandbox::volumes::Role::Restored), "the copy is registered");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// chat-a's `shop_db` backed up and restored to a copy: `(store, declared engine, copy engine)`.
+    fn restored_shop_db(tag: &str) -> (Volumes, String, String) {
+        let (store, io, engine) = shop_db();
+        let base = scratch(tag);
+        let dir_of = |chat: &str| base.join(chat);
+        let vols = store.list("chat-a");
+        let made = backup_answer(&io, &vols, &engine, &dir_of, u64::MAX, &[], 100);
+        let id = made["job"]["id"].as_str().unwrap().to_string();
+        let current = volumes_generation(&vols);
+        let out = restore_answer(&io, &store, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop")), ("generation", json!(current))]), current, &dir_of, 101);
+        let copy = out["job"]["copy_id"].as_str().unwrap_or_else(|| panic!("{out}")).to_string();
+        let _ = std::fs::remove_dir_all(&base);
+        (store, engine, copy)
+    }
+
+    #[test]
+    fn a_restore_then_cutover_switches_with_the_volumes_own_generation() {
+        use crate::sandbox::volumes::Role;
+        let (store, engine, copy) = restored_shop_db("cutover-own-gen");
+        let vols = store.list("chat-a");
+        let page = volumes_generation(&vols);
+        let own = vols.iter().find(|v| v.engine == engine).unwrap().generation;
+        assert_ne!(page, own, "the page's sum is not the volume's generation");
+        let args = |volume: &str, copy: &str, generation: u64| fields(&[("volume_id", json!(volume)), ("copy_id", json!(copy)), ("generation", json!(generation))]);
+        // A page that loaded before the restore: refused, nothing switched.
+        let stale = cutover_answer(&vols, &args(&engine, &copy, page + 1), page, |_, _| panic!("a stale page switched a volume"));
+        assert_eq!(stale["code"], "stale_generation", "{stale}");
+        assert_eq!(store.link(&copy).map(|l| l.role), Some(Role::Restored), "nothing changed");
+        let mut passed = None;
+        let out = cutover_answer(&vols, &args(&engine, &copy, page), page, |v, copy| {
+            passed = Some(v.generation);
+            store.cut_over(&v.engine, copy, v.generation)
+        });
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(passed, Some(own), "cut_over got the volume's own generation");
+        assert_eq!(out["cutover"], json!({"service": "shop_db", "prior": engine, "restored": copy}));
+        assert_eq!(store.link(&engine).map(|l| l.role), Some(Role::Rollback), "the old volume is kept as the rollback");
+        // The undo: the rollback volume as `copy_id` switches back.
+        let vols = store.list("chat-a");
+        let page = volumes_generation(&vols);
+        let back = cutover_answer(&vols, &args(&copy, &engine, page), page, |v, copy| store.cut_over(&v.engine, copy, v.generation));
+        assert_eq!(back["ok"], true, "{back}");
+        assert_eq!(store.link(&copy).map(|l| l.role), Some(Role::Rollback));
+        // A copy nobody registered is cut_over's refusal, unchanged.
+        let vols = store.list("chat-a");
+        let page = volumes_generation(&vols);
+        let stray = cutover_answer(&vols, &args(&engine, "ducky-vol-stray", page), page, |v, copy| store.cut_over(&v.engine, copy, v.generation));
+        assert_eq!(stray["code"], "conflict", "{stray}");
+        assert_eq!(stray["error"], "ducky-vol-stray is not a registered restored copy");
+    }
+
+    #[test]
+    fn an_agent_caller_cannot_cut_over() {
+        let out = local_only(false, "switch a volume to a restored copy", || panic!("an agent switched a volume"));
+        assert_eq!(out["code"], "forbidden", "{out}");
+        let live = body_of("backups_live");
+        assert!(live.contains("local_only(true, \"switch a volume to a restored copy\", ||"), "the cutover is gated");
+        assert!(live.contains("ctx.volumes.cut_over(&v.engine, copy, v.generation)"), "the volume's own generation, never the page's sum");
+        assert!(live.contains("restore_answer(&io, ctx.volumes,"), "a restore registers its copy in the one store");
+        assert!(SERVED.contains(&"sandbox_volume_cutover") && !UNSERVED.iter().any(|(name, _)| *name == "sandbox_volume_cutover"));
     }
 
     #[test]
@@ -3180,17 +3332,17 @@ mod tests {
         let dir_of = |chat: &str| base.join(chat);
         let made = backup_answer(&io, &store.list("chat-a"), &engine, &dir_of, u64::MAX, &[], 100);
         let id = made["job"]["id"].as_str().unwrap().to_string();
-        let kept = std::sync::Mutex::new(Vec::new());
         let vols = store.list("chat-a");
         let current = volumes_generation(&vols);
-        let restored = restore_answer(&io, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop")), ("generation", json!(current))]), current, &dir_of, &kept, 101);
+        let restored = restore_answer(&io, &store, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop")), ("generation", json!(current))]), current, &dir_of, 101);
         let copy = restored["job"]["copy_id"].as_str().unwrap_or_else(|| panic!("{restored}")).to_string();
         store.mount("chat-a", "shop", "shop_db", "ducky-db", "shop", 102).unwrap();
         let running = store.list("chat-a");
         let gen = volumes_generation(&running);
         let args = fields(&[("volume_id", json!(engine)), ("copy_id", json!(copy)), ("generation", json!(gen))]);
-        let out = cutover_answer(&running, &kept.lock().unwrap(), &args, gen, |_| panic!("a running service is never switched"));
+        let out = cutover_answer(&running, &args, gen, |v, copy| store.cut_over(&v.engine, copy, v.generation));
         assert_eq!(out["code"], "conflict", "{out}");
+        assert_eq!(store.link(&copy).map(|l| l.role), Some(crate::sandbox::volumes::Role::Restored), "the copy is still a copy");
         assert!(out["error"].as_str().unwrap_or_default().contains("stop"), "{out}");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -3303,6 +3455,59 @@ mod tests {
         let used = storage_apply_answer(&fields(&[("preview_id", json!(id)), ("ids", json!(["a"]))]), &disk, &index, &kept);
         assert_eq!(used["code"], "stale_generation", "a used preview removes nothing: {used}");
         assert_eq!(disk.removed.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_preview_with_the_engine_off_runs_nothing() {
+        // FakeDisk::items panics when asleep: the off state lists nothing and loads no index.
+        let kept = std::sync::Mutex::new(Vec::new());
+        let out = storage_preview_live(&FakeDisk::with(false, &["a"]), Path::new("unused.json"), || panic!("the index was loaded with the engine off"), &kept);
+        assert_eq!(out["code"], "disconnected", "{out}");
+        assert_eq!(out, storage_off());
+        assert!(kept.lock().unwrap().is_empty(), "no preview was kept");
+        let live = body_of("storage_live");
+        assert!(live.contains("let Some(disk) = storage::production_disk() else { return storage_off() };"), "no engine: the off state before anything else");
+        assert!(body_of("builtin").contains("Some(disk) => storage::inventory(&disk, &cache, None),"), "usage measures a running engine");
+    }
+
+    #[test]
+    fn a_preview_lists_before_it_loads_the_index() {
+        let dir = scratch("storage-order");
+        let cache = dir.join("usage.json");
+        let disk = FakeDisk::with(true, &["a", "b"]);
+        let kept = std::sync::Mutex::new(Vec::new());
+        let out = storage_preview_live(
+            &disk,
+            &cache,
+            || {
+                // `storage::inventory` writes its cache after it listed the disk.
+                assert!(cache.exists(), "the index was loaded before the disk was listed");
+                Ok(crate::sandbox::resources::Index::new())
+            },
+            &kept,
+        );
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["preview"]["items"].as_array().map(Vec::len), Some(2), "{out}");
+        assert_eq!(kept.lock().unwrap().len(), 1);
+        let failed = storage_preview_live(&disk, &cache, || Err("index unreadable".into()), &kept);
+        assert_eq!(failed["error"], "index unreadable", "{failed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agent_caller_cannot_apply_a_cleanup() {
+        let out = local_only(false, "free storage", || panic!("an agent freed storage"));
+        assert_eq!(out["code"], "forbidden", "{out}");
+        assert!(body_of("storage_live").contains("local_only(true, \"free storage\", || match load() {"), "apply is gated");
+        // storage.rs refuses anyone but the person too.
+        let disk = FakeDisk::with(true, &["a"]);
+        let index = crate::sandbox::resources::Index::new();
+        let preview = storage::preview_cleanup(&disk, &index, &Default::default()).unwrap();
+        assert!(storage::apply_cleanup(storage::Actor::Agent, &preview.id, &disk, &index, &Default::default()).is_err());
+        assert!(disk.removed.lock().unwrap().is_empty());
+        for name in ["sandbox_storage_preview", "sandbox_storage_apply"] {
+            assert!(SERVED.contains(&name) && !UNSERVED.iter().any(|(n, _)| *n == name), "{name}");
+        }
     }
 
     #[tokio::test]
@@ -3464,13 +3669,55 @@ mod tests {
         assert!(!arm.contains("sandbox_check("), "listing starts no check");
     }
 
-    #[tokio::test]
-    async fn recovery_state_never_wakes_the_vm() {
-        // No orphan reader exists yet: the read answers `unsupported` at once and touches no engine.
-        let out = call(api(), "sandbox_recovery", Fields::new(), Caller::Local).await;
-        assert_eq!(out["unavailable"], true, "{out}");
-        assert!(UNSERVED.iter().any(|(name, _)| *name == "sandbox_recovery"));
-        assert!(!body_of("builtin").contains("\"sandbox_recovery\""), "no arm reaches the VM for it");
+    #[test]
+    fn recovery_state_never_wakes_the_vm() {
+        use crate::sandbox::vm;
+        // The arm exists and reads through `vm::orphans`, which only asks a machine that is already up.
+        assert!(body_of("builtin").contains("\"sandbox_recovery\" => tokio::task::spawn_blocking(|| recovery_answer(&crate::sandbox::vm::orphans()))"));
+        for name in ["sandbox_recovery", "sandbox_recover"] {
+            assert!(SERVED.contains(&name) && !UNSERVED.iter().any(|(n, _)| *n == name), "{name}");
+        }
+        // Engine off: the empty state, and no start was asked for.
+        let engine = vm::FakeEngine::sleeping();
+        let out = recovery_answer(&vm::orphans_with(Some(&engine as &dyn vm::Engine), &vm::RecoveryBook::default(), 100, 200));
+        assert_eq!(engine.starts(), 0, "the read woke the VM");
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["recovery"]["needed"], false, "{out}");
+        assert_eq!(out["recovery"]["orphans"], json!([]));
+        assert_eq!(out["recovery"]["actions"], json!([]));
+        assert_eq!(out["engine"], "stopped");
+        assert!(out["note"].is_string() && out["generation"] == 0, "{out}");
+        // No engine on this PC: the same empty state.
+        let none = recovery_answer(&vm::orphans_with(None, &vm::RecoveryBook::default(), 100, 200));
+        assert_eq!(none["recovery"]["needed"], false, "{none}");
+    }
+
+    #[test]
+    fn a_recover_click_is_checked_against_the_rows_generation() {
+        use crate::sandbox::vm;
+        let agent = local_only(false, "recover rows", || panic!("an agent recovered rows"));
+        assert_eq!(agent["code"], "forbidden", "{agent}");
+        let arm = body_of("builtin");
+        assert!(arm.contains("local_only(true, \"recover rows\", || {"), "the click is gated");
+        assert!(arm.contains("recover_answer(&args, rows_generation(inv.as_deref()), |action| vm::recover(action, vm::orphans().generation))"), "the book's own counter, never the tab's number");
+        let click = |action: &str, generation: u64| fields(&[("action", json!(action)), ("generation", json!(generation))]);
+        // The rows list is at 7; the recovery book is at its own 0.
+        let book = vm::RecoveryBook::default();
+        let recover = |action: &str| vm::recover_with(None, &book, &|_| true, action, 0, 300);
+        let out = recover_answer(&click("forget", 7), 7, recover);
+        assert_eq!(out["ok"], true, "a current rows generation is not refused as stale: {out}");
+        assert_eq!(out["job"]["action"], "recover");
+        assert_eq!(out["job"]["state"], "done");
+        let old = recover_answer(&click("forget", 6), 7, |_| panic!("an old rows list recovered rows"));
+        assert_eq!(old["code"], "stale_generation", "{old}");
+        assert_eq!(old, stale_rows(), "the refusal sandbox_action gives");
+        let unknown = recover_answer(&click("wipe", 7), 7, |_| panic!("an unknown action ran"));
+        assert_eq!(unknown["code"], "invalid", "{unknown}");
+        assert!(unknown["error"].as_str().is_some_and(|e| e.contains("'wipe' is not a recovery action")), "{unknown}");
+        // vm.rs's own refusal passes through unchanged.
+        let off = recover_answer(&click("stop_all", 7), 7, recover);
+        assert_eq!(off["code"], "conflict", "{off}");
+        assert_eq!(off["error"], "Ducky's Linux VM isn't running, so nothing in it is running either; nothing changed.");
     }
 
     #[test]
