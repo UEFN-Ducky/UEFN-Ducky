@@ -80,6 +80,8 @@ pub struct Vm {
     safety: Mutex<Map<String, Value>>,
     /// Machine starts this run made: the boot key while the engine reports no boot id.
     boots: AtomicU64,
+    /// The caps level decided for a boot (`boot_key`).
+    caps: Mutex<Option<(String, CapsLevel)>>,
     client: Arc<dyn Client>,
     jobs: Jobs,
 }
@@ -98,6 +100,7 @@ impl Vm {
             leases: Mutex::new((0, HashMap::new())),
             safety: Mutex::new(Map::new()),
             boots: AtomicU64::new(0),
+            caps: Mutex::new(None),
             client,
             jobs: Jobs::default(),
         })
@@ -106,6 +109,19 @@ impl Vm {
     /// This boot of the machine, for `CapsCache`: a restarted machine gets a new key.
     pub fn boot_key(&self) -> String {
         format!("start-{}", self.boots.load(Ordering::SeqCst))
+    }
+
+    /// Keep the caps level decided for `boot` (what `caps_cache()` answered).
+    pub fn remember_caps(&self, boot: &str, level: CapsLevel) {
+        *self.caps.lock().unwrap_or_else(|p| p.into_inner()) = Some((boot.to_string(), level));
+    }
+
+    /// The caps level decided for this boot; `Watched` until one is. Reads only.
+    pub fn caps_level(&self) -> CapsLevel {
+        match &*self.caps.lock().unwrap_or_else(|p| p.into_inner()) {
+            Some((boot, level)) if *boot == self.boot_key() => *level,
+            _ => CapsLevel::Watched,
+        }
     }
 
     /// `ensure_ready` (blocking), counting a start this run made.
@@ -654,7 +670,67 @@ pub fn start_box(conv_id: &str, sandbox: &Path) -> Result<BoxReady, String> {
         host: caps_host(vm.os),
         boot: vm.boot_key(),
     };
+    // Decided here once per boot (start_box_with then reads it from the cache) and kept for caps_level().
+    let level = caps_cache().get_or_decide(&inputs.boot, || probe_caps(vm.as_ref(), inputs.host));
+    vm.remember_caps(&inputs.boot, level);
     start_box_with(Some(vm.as_ref()), caps_cache(), conv_id, sandbox, &inputs)
+}
+
+/// The caps level decided for this boot of the machine (what boxes get), `Watched` until a
+/// box start decides it. Never wakes or starts the machine.
+pub fn caps_level() -> CapsLevel {
+    VM.get().map_or(CapsLevel::Watched, |vm| vm.caps_level())
+}
+
+/// `podman <args>` on a machine that is already up; anything else answers a sentence and
+/// stays as it is (the run's start rule never fires on a ready machine). Blocks.
+// ponytail: a machine that falls asleep between the check and the run is woken by it; rare, the idle hold window.
+fn quiet_podman(engine: Option<&dyn Engine>, args: &[String]) -> Result<Vec<u8>, String> {
+    let engine = engine.ok_or_else(|| "Ducky's Linux VM isn't set up on this PC.".to_string())?;
+    match engine.state() {
+        EngineState::Ready => {}
+        EngineState::Sleeping | EngineState::Stopping => return Err("Ducky's Linux VM is asleep; it wakes for the next container start.".into()),
+        EngineState::Starting => return Err("Ducky's Linux VM is still starting; try again shortly.".into()),
+        other => return Err(format!("Ducky's Linux VM isn't ready ({other:?}).")),
+    }
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let op = OperationKey(format!("quiet:{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+    let job = JobSpec { program: "podman".into(), args: args.to_vec(), cwd: None, env: Vec::new(), timeout: engine::CALL_LIMIT };
+    let ran = engine.run(&op, &OwnerKey::new("ducky", "monitor"), &job).map_err(|e| e.to_string())?;
+    if ran.exit_code != 0 {
+        let why = String::from_utf8_lossy(&ran.stderr).trim().to_string();
+        return Err(format!("podman {} failed: {why}", args.first().map_or("", String::as_str)));
+    }
+    Ok(ran.stdout)
+}
+
+/// `resource_control::Sources.podman`: `podman <args>` in the VM. Blocks; a sleeping or
+/// absent machine answers a sentence and stays asleep.
+pub fn podman_quiet(args: &[String]) -> Result<(), String> {
+    let engine = production();
+    quiet_podman(engine.as_deref(), args).map(drop)
+}
+
+/// [`cgroup_caps`] through `engine`.
+fn cgroup_caps_with(engine: Option<&dyn Engine>, container: &str) -> Result<(String, String), String> {
+    if container.is_empty() || container.starts_with('-') {
+        return Err(format!("{container:?} is not a container name."));
+    }
+    // ponytail: reads the files from inside the container (its own cgroup); an image without `cat` can't answer.
+    let args = ["exec", container, "cat", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/cpu.max"].map(String::from);
+    let out = String::from_utf8_lossy(&quiet_podman(engine, &args)?).into_owned();
+    let mut lines = out.lines().map(str::trim).filter(|l| !l.is_empty());
+    match (lines.next(), lines.next()) {
+        (Some(memory), Some(cpu)) => Ok((memory.to_string(), cpu.to_string())),
+        _ => Err(format!("{container}'s cgroup caps were unreadable.")),
+    }
+}
+
+/// `resource_control::Sources.cgroup`: `container`'s (`memory.max`, `cpu.max`). Same rule:
+/// never wakes a sleeping machine.
+pub fn cgroup_caps(container: &str) -> Result<(String, String), String> {
+    let engine = production();
+    cgroup_caps_with(engine.as_deref(), container)
 }
 
 impl Vm {
@@ -1285,6 +1361,41 @@ mod tests {
         assert_eq!(vm.cancel(&op, CancelReason::ByCaller), Ok(()));
         assert_eq!(running.join().unwrap(), Err(VmError::Cancelled(CancelReason::ByCaller)));
         assert!(matches!(vm.cancel(&OperationKey("never".into()), CancelReason::ByCaller), Err(VmError::NotFound { .. })));
+    }
+
+    #[test]
+    fn the_caps_level_is_watched_until_decided() {
+        let (vm, _fake, _client) = with_fake_client((true, false));
+        assert_eq!(vm.caps_level(), CapsLevel::Watched);
+        vm.remember_caps(&vm.boot_key(), CapsLevel::Each);
+        assert_eq!(vm.caps_level(), CapsLevel::Each);
+        // A new boot decides again; until then it is watched.
+        vm.ensure().unwrap();
+        assert_eq!(vm.caps_level(), CapsLevel::Watched);
+    }
+
+    #[test]
+    fn quiet_calls_never_wake_a_sleeping_machine() {
+        let (vm, fake, client) = with_fake_client((true, false));
+        assert_eq!(vm.state(), EngineState::Sleeping);
+        let engine: &dyn Engine = &vm;
+        assert!(quiet_podman(Some(engine), &["update".into(), "--memory".into(), "512m".into(), "c1".into()]).is_err());
+        assert!(cgroup_caps_with(Some(engine), "c1").is_err());
+        assert!(quiet_podman(None, &["ps".into()]).is_err(), "no VM: a sentence");
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        assert!(client.calls.lock().unwrap().is_empty());
+        assert_eq!(vm.state(), EngineState::Sleeping);
+
+        // A ready machine runs them.
+        let (vm, _fake, client) = with_fake_client((true, true));
+        let engine: &dyn Engine = &vm;
+        assert_eq!(quiet_podman(Some(engine), &["update".into(), "c1".into()]), Ok(b"update c1".to_vec()));
+        assert!(cgroup_caps_with(Some(engine), "-x").is_err(), "no flag as a name");
+        // The fake answers one line, not the two files: unreadable, said as a sentence.
+        assert_eq!(cgroup_caps_with(Some(engine), "c1"), Err("c1's cgroup caps were unreadable.".into()));
+        let calls = client.calls.lock().unwrap();
+        assert_eq!(calls[0], ["update", "c1"]);
+        assert_eq!(calls[1], ["exec", "c1", "cat", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/cpu.max"]);
     }
 
     fn service_job(args: &[&str]) -> JobSpec {
