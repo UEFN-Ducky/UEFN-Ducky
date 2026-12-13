@@ -1573,9 +1573,17 @@
   "id"
  ],
  "sandbox_checks": [],
+ "sandbox_clear": [
+  "row_ids",
+  "generation"
+ ],
+ "sandbox_compose_apply": [
+  "token"
+ ],
  "sandbox_compose_preview": [
   "inputs"
  ],
+ "sandbox_compose_services": [],
  "sandbox_container_create": [
   "spec",
   "generation"
@@ -1587,6 +1595,10 @@
  ],
  "sandbox_delete": [
   "conv_id"
+ ],
+ "sandbox_delete_volumes": [
+  "row_ids",
+  "generation"
  ],
  "sandbox_diagnostic_preview": [],
  "sandbox_files": [
@@ -1635,6 +1647,14 @@
   "since=0",
   "range=''"
  ],
+ "sandbox_network_join": [
+  "row_ids",
+  "generation"
+ ],
+ "sandbox_network_leave": [
+  "row_ids",
+  "generation"
+ ],
  "sandbox_open_folder": [
   "conv_id"
  ],
@@ -1644,6 +1664,10 @@
  ],
  "sandbox_preview": [
   "row_id"
+ ],
+ "sandbox_processes": [
+  "row_id",
+  "cursor=''"
  ],
  "sandbox_recover": [
   "action",
@@ -1685,6 +1709,10 @@
  "sandbox_service_action": [
   "service",
   "action"
+ ],
+ "sandbox_service_publish": [
+  "row_ids",
+  "generation"
  ],
  "sandbox_set_budget": [
   "patch"
@@ -1733,6 +1761,19 @@
   "guest_path"
  ],
  "sandbox_vm_remove": [],
+ "sandbox_vm_start": [],
+ "sandbox_vm_stop": [],
+ "sandbox_volume_cutover": [
+  "volume_id",
+  "copy_id",
+  "generation"
+ ],
+ "sandbox_volume_remove": [
+  "volume_id",
+  "identity",
+  "generation"
+ ],
+ "sandbox_volumes": [],
  "save_agent_profile": [
   "profile"
  ],

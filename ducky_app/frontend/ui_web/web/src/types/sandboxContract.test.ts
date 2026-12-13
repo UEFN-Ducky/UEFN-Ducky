@@ -94,6 +94,29 @@ describe("sandbox method list", () => {
     expect(SANDBOX_PANEL_METHODS.wsl_open_settings).toEqual([]);
   });
 
+  it("every_sandbox_panel_method_is_in_the_contract", () => {
+    // Each `"sandbox_…" => Service, Read|Write, [params];` row of panel.rs's method table.
+    const panelRs = read("../../../../../../native_launcher/crates/backend/src/sandbox/panel.rs");
+    const table = [...panelRs.matchAll(/^\s*"(sandbox_[a-z0-9_]+)" => \w+, (?:Read|Write), \[(.*)\];/gm)];
+    expect(table.length).toBeGreaterThan(60); // the scan still finds the table
+    for (const [, name, params] of table) {
+      expect(CONTRACT[name], `${name} is in panel.rs but not api_contract.json`).toEqual(
+        [...params.matchAll(/"([^"]*)"/g)].map((m) => m[1]),
+      );
+    }
+  });
+
+  it("lists the mounted tab's methods with panel.rs's params", () => {
+    expect(CONTRACT.sandbox_volume_remove).toEqual(["volume_id", "identity", "generation"]);
+    for (const name of [
+      "sandbox_vm_start", "sandbox_vm_stop", "sandbox_volumes", "sandbox_volume_cutover", "sandbox_volume_remove",
+      "sandbox_delete_volumes", "sandbox_compose_apply", "sandbox_compose_services", "sandbox_service_publish",
+      "sandbox_network_join", "sandbox_network_leave", "sandbox_processes", "sandbox_clear",
+    ]) {
+      expect(name in CONTRACT, name).toBe(true);
+    }
+  });
+
   it("carries the last-healthy comparison methods (passed to ActivityPane as props)", () => {
     expect(SANDBOX_PANEL_METHODS.sandbox_change_compare).toEqual(["project", "service"]);
     expect(SANDBOX_PANEL_METHODS.sandbox_change_propose).toEqual(["project", "service", "field"]);

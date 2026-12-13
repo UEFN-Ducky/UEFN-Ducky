@@ -5205,6 +5205,20 @@ export interface PanelApi {
   sandbox_change_apply?(project: string, service: string, preview_id: number): Promise<SandboxAnswer<RecoveryResult>>;
   sandbox_change_undo?(project: string, service: string): Promise<SandboxAnswer<RecoveryResult>>;
   sandbox_restore_copy?: VolumesApi["restore_copy"];
+  // The mounted tab's calls (panel.rs; SandboxView's panelCall looks them up by name).
+  sandbox_vm_start?(): Promise<SandboxAnswer<object>>;
+  sandbox_vm_stop?(): Promise<SandboxAnswer<object>>;
+  sandbox_volumes?: VolumesApi["inventory"];
+  sandbox_volume_cutover?: VolumesApi["cutover"];
+  sandbox_volume_remove?: VolumesApi["remove"];
+  sandbox_delete_volumes?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;
+  sandbox_compose_apply?(token: string): Promise<SandboxAnswer<Record<string, unknown>>>;
+  sandbox_compose_services?(): Promise<SandboxAnswer<Record<string, unknown>>>;
+  sandbox_service_publish?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;
+  sandbox_network_join?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;
+  sandbox_network_leave?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;
+  sandbox_processes?(row_id: string, cursor?: string): Promise<SandboxAnswer<Record<string, unknown>>>;
+  sandbox_clear?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;
   /** Per-row caps; a refusal with `ask` is confirmed and sent again with force. */
   sandbox_set_limits?: SetLimits;
   // The person's own clicks (S8.5, S5.4, S3.13, S8.35): panel methods, never agent tools.
