@@ -122,16 +122,33 @@ pub const PORTABLE: [Manifest; 3] = [
     },
 ];
 
-/// The single integration point: each adapter module (WSL, Lima, Compose, cluster) owns a
-/// `pub const MANIFESTS: [Manifest; N]` and adds `&its::MANIFESTS` here, nothing else.
-const ADAPTERS: &[&[Manifest]] = &[];
+/// The single integration point: `(folder under tools_root, manifests)` per adapter module
+/// ("" = the shared folder every sandbox's PATH includes). Each adapter owns its
+/// `pub const MANIFESTS` and gets one line here, nothing else. A name lives in one row only.
+// Waiting for `pub mod macos; pub mod compose; pub mod kind;` in vm.rs, then:
+// ("", &super::vm::macos::MANIFESTS), ("compose", &super::vm::compose::MANIFESTS), ("k8s", &super::vm::kind::TOOLS)
+const ADAPTERS: &[(&str, &[Manifest])] = &[("", &super::wsl::MANIFESTS)];
 
 pub const PYTHON_VERSION: &str = "3.12";
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+fn groups() -> impl Iterator<Item = (&'static str, &'static [Manifest])> {
+    std::iter::once(("", &PORTABLE[..])).chain(ADAPTERS.iter().copied())
+}
+
+fn under_root(under: &str) -> PathBuf {
+    let root = paths::tools_root();
+    if under.is_empty() { root } else { root.join(under) }
+}
+
 /// Every pinned manifest, portable runtimes first.
 pub fn manifests() -> impl Iterator<Item = &'static Manifest> {
-    PORTABLE.iter().chain(ADAPTERS.iter().flat_map(|list| list.iter()))
+    groups().flat_map(|(_, list)| list.iter())
+}
+
+/// The folder `name`'s builds install under and its registered builds, or None.
+pub fn group_of(name: &str) -> Option<(PathBuf, &'static [Manifest])> {
+    groups().find(|(_, list)| list.iter().any(|spec| spec.name == name)).map(|(under, list)| (under_root(under), list))
 }
 
 /// What [`select`] decided for one runtime on this PC.
@@ -160,9 +177,10 @@ fn ready(folder: &Path, check: &str) -> bool {
 }
 
 /// The folder in use for `spec`'s runtime: its pinned build when ready, else the newest
-/// older `<name>-*` build that is. Call from `spawn_blocking`.
+/// older `<name>-*` build that is. `named` are all builds of that name: another platform's
+/// pinned folder is never taken for an older build. Call from `spawn_blocking`.
 #[allow(clippy::disallowed_methods)]
-pub fn active(spec: &Manifest, base: &Path) -> Option<PathBuf> {
+pub fn active(spec: &Manifest, named: &[&Manifest], base: &Path) -> Option<PathBuf> {
     let pinned_at = base.join(spec.folder);
     if ready(&pinned_at, spec.check) {
         return Some(pinned_at);
@@ -174,7 +192,10 @@ pub fn active(spec: &Manifest, base: &Path) -> Option<PathBuf> {
         .flatten()
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            name.starts_with(&prefix) && !name.ends_with(".part") && !name.ends_with(".old")
+            name.starts_with(&prefix)
+                && !name.ends_with(".part")
+                && !name.ends_with(".old")
+                && !named.iter().any(|other| other.folder != spec.folder && other.folder == name)
         })
         .map(|entry| entry.path())
         .filter(|folder| ready(folder, spec.check))
@@ -194,7 +215,7 @@ pub fn select_in<'a>(list: impl IntoIterator<Item = &'a Manifest>, name: &str, t
     let Some(target) = target else {
         return Err(format!("{name} is not built for this PC's OS or CPU"));
     };
-    let for_os: Vec<&Manifest> = named.into_iter().filter(|spec| spec.os == target.os).collect();
+    let for_os: Vec<&Manifest> = named.iter().copied().filter(|spec| spec.os == target.os).collect();
     if for_os.is_empty() {
         return Err(format!("{name} has no build for {}", label(target.os)));
     }
@@ -205,7 +226,7 @@ pub fn select_in<'a>(list: impl IntoIterator<Item = &'a Manifest>, name: &str, t
         return Err(format!("{name} {} has no pinned HTTPS download and SHA-256; refusing an unverified download", spec.version));
     }
     let pinned_at = base.join(spec.folder);
-    Ok(match active(spec, base) {
+    Ok(match active(spec, &named, base) {
         Some(folder) if folder == pinned_at => Selection::Installed(spec, folder),
         Some(from) => Selection::Update { from, to: spec },
         None => Selection::Setup(spec),
@@ -214,7 +235,10 @@ pub fn select_in<'a>(list: impl IntoIterator<Item = &'a Manifest>, name: &str, t
 
 /// [`select_in`] over every manifest for this PC. Call from `spawn_blocking`.
 pub fn select(name: &str) -> Result<Selection<'static>, String> {
-    select_in(manifests(), name, Target::current(), &paths::tools_root())
+    let Some((base, list)) = group_of(name) else {
+        return Err(format!("unknown runtime: {name}"));
+    };
+    select_in(list, name, Target::current(), &base)
 }
 
 /// The newest uv-installed Python, or "". Call from `spawn_blocking`.
@@ -234,12 +258,15 @@ pub fn python_exe() -> String {
 
 /// Runtimes ready now on this PC: name to active folder. Call from `spawn_blocking`.
 pub fn installed() -> Map<String, Value> {
-    let base = paths::tools_root();
     let mut out = Map::new();
     let here = Target::current();
-    for spec in manifests().filter(|spec| here == Some(Target { os: spec.os, arch: spec.arch })) {
-        if let Some(folder) = active(spec, &base) {
-            out.insert(spec.name.into(), json!(folder.to_string_lossy()));
+    for (under, list) in groups() {
+        let base = under_root(under);
+        for spec in list.iter().filter(|spec| here == Some(Target { os: spec.os, arch: spec.arch })) {
+            let named: Vec<&Manifest> = list.iter().filter(|other| other.name == spec.name).collect();
+            if let Some(folder) = active(spec, &named, &base) {
+                out.insert(spec.name.into(), json!(folder.to_string_lossy()));
+            }
         }
     }
     let python = python_exe();
@@ -316,7 +343,13 @@ fn place_file(download: &Path, staged: &Path, check: &str) -> Result<(), String>
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    std::fs::copy(download, to).map(|_| ()).map_err(|error| error.to_string())
+    std::fs::copy(download, &to).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// Put `src` at `dest`; an old `dest` moves to `dest.old` and comes back if the move fails.
@@ -411,8 +444,10 @@ pub async fn setup(runtime: &str) -> Value {
     setup_pinned(&name).await
 }
 
-/// Set up or update one manifest runtime: download, verify, unpack beside the active build.
-async fn setup_pinned(name: &str) -> Value {
+/// Set up or update one manifest runtime: download, verify, unpack beside the active build,
+/// under its adapter's folder. Only Ducky's own `<name>-<version>` folders there are touched:
+/// an engine the person installed themselves is never selected, updated or removed.
+pub async fn setup_pinned(name: &str) -> Value {
     let _held = LOCK.lock().await;
     let asked = name.to_string();
     let chosen = tokio::task::spawn_blocking(move || select(&asked)).await.map_err(|error| error.to_string()).and_then(|chosen| chosen);
@@ -424,7 +459,8 @@ async fn setup_pinned(name: &str) -> Value {
         Ok(Selection::Setup(spec)) => (spec, None),
         Ok(Selection::Update { from, to }) => (to, Some(from)),
     };
-    let base = paths::tools_root();
+    let base = group_of(name).map(|(base, _)| base).unwrap_or_else(paths::tools_root);
+    let _ = tokio::fs::create_dir_all(&base).await;
     let folder = base.join(spec.folder);
     let ext = match spec.kind {
         Kind::Zip => "zip",
@@ -557,7 +593,7 @@ mod tests {
         let broken = archive(&dir, &["readme.txt"]);
         assert_eq!(install(&broken, &dir.join("tool-2.0"), Kind::Zip, "", "tool.exe").unwrap_err(), "tool.exe is missing from the download");
         assert!(!dir.join("tool-2.0").exists() && !dir.join("tool-2.0.part").exists());
-        assert_eq!(active(&list[0], &dir), Some(dir.join("tool-1.0")));
+        assert_eq!(active(&list[0], &[&list[0]], &dir), Some(dir.join("tool-1.0")));
         assert!(matches!(select_in(&list, "tool", WIN_X64, &dir).unwrap(), Selection::Update { .. }));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -590,5 +626,101 @@ mod tests {
     fn tar_entries_outside_the_folder_are_spotted() {
         assert!(escapes("../evil") && escapes("/etc/passwd") && escapes("a/../../b"));
         assert!(!escapes("lima-1.0/bin/limactl") && !escapes("./bin/x"));
+    }
+
+    const TARGETS: [Target; 6] = [
+        Target { os: Os::Windows, arch: Arch::X64 },
+        Target { os: Os::Windows, arch: Arch::Arm64 },
+        Target { os: Os::Macos, arch: Arch::X64 },
+        Target { os: Os::Macos, arch: Arch::Arm64 },
+        Target { os: Os::Linux, arch: Arch::X64 },
+        Target { os: Os::Linux, arch: Arch::Arm64 },
+    ];
+
+    #[test]
+    fn every_registered_build_is_picked_only_for_its_own_platform() {
+        let dir = scratch();
+        for (_, list) in groups() {
+            for name in list.iter().map(|spec| spec.name) {
+                for target in TARGETS {
+                    let exists = list.iter().any(|spec| spec.name == name && spec.os == target.os && spec.arch == target.arch);
+                    match select_in(list, name, Some(target), &dir) {
+                        Ok(Selection::Setup(spec)) => assert!(exists && spec.os == target.os && spec.arch == target.arch, "{name} {target:?}"),
+                        Ok(other) => panic!("{name} {target:?}: {other:?} in an empty folder"),
+                        Err(error) => assert!(!exists && error.contains("build for"), "{name} {target:?}: {error}"),
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_runtime_name_is_registered_once_and_podman_is_in() {
+        let mut seen = std::collections::HashMap::new();
+        for (under, list) in groups() {
+            for spec in list {
+                assert_eq!(*seen.entry(spec.name).or_insert(under), under, "{} is in two adapter rows", spec.name);
+            }
+        }
+        assert!(group_of("podman").is_some_and(|(_, list)| list.iter().all(|spec| spec.os == Os::Windows)));
+        assert!(group_of("ruby").is_none());
+    }
+
+    #[test]
+    fn a_mac_uses_the_matching_lima_build_without_windows_tools() {
+        let dir = scratch();
+        let lima = |arch| Manifest { name: "lima", version: "2.3.1", os: Os::Macos, arch, kind: Kind::Tar, url: "https://example.test/lima.tar.gz", sha256: SHA, folder: "lima-2.3.1", strip: "", check: "bin/limactl" };
+        let list: Vec<Manifest> = vec![lima(Arch::Arm64), lima(Arch::X64)];
+        let all: Vec<&Manifest> = manifests().chain(list.iter()).collect();
+        let mac = Some(Target { os: Os::Macos, arch: Arch::Arm64 });
+        assert!(matches!(select_in(all.iter().copied(), "lima", mac, &dir), Ok(Selection::Setup(spec)) if spec.os == Os::Macos && spec.arch == Arch::Arm64));
+        for windows_only in ["node", "uv", "git", "podman"] {
+            assert_eq!(select_in(all.iter().copied(), windows_only, mac, &dir).unwrap_err(), format!("{windows_only} has no build for macos"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn another_cpus_build_beside_it_is_never_the_active_one() {
+        let dir = scratch();
+        let row = |arch, folder| Manifest { name: "compose", version: "2.40.3", os: Os::Windows, arch, kind: Kind::File, url: "https://example.test/c.exe", sha256: SHA, folder, strip: "", check: "docker-compose.exe" };
+        let list = [row(Arch::X64, "compose-2.40.3-windows-x64"), row(Arch::Arm64, "compose-2.40.3-windows-arm64")];
+        put(&dir.join("compose-2.40.3-windows-arm64/docker-compose.exe"), "arm");
+        assert!(matches!(select_in(&list, "compose", WIN_X64, &dir).unwrap(), Selection::Setup(spec) if spec.arch == Arch::X64));
+        put(&dir.join("compose-2.40.0-windows-x64/docker-compose.exe"), "older");
+        assert!(matches!(select_in(&list, "compose", WIN_X64, &dir).unwrap(), Selection::Update { from, .. } if from == dir.join("compose-2.40.0-windows-x64")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_interrupted_upgrade_is_never_taken_for_a_ready_one() {
+        let dir = scratch();
+        let list = [tool(Arch::X64, SHA)];
+        put(&dir.join("tool-1.0/tool.exe"), "old");
+        put(&dir.join("tool-2.0.part/tool.exe"), "half");
+        put(&dir.join("tool-2.0.old/tool.exe"), "stale");
+        assert!(matches!(select_in(&list, "tool", WIN_X64, &dir).unwrap(), Selection::Update { from, .. } if from == dir.join("tool-1.0")));
+        let good = archive(&dir, &["tool.exe"]);
+        install(&good, &dir.join("tool-2.0"), Kind::Zip, "", "tool.exe").unwrap();
+        assert!(!dir.join("tool-2.0.part").exists() && !dir.join("tool-2.0.old").exists());
+        assert!(matches!(select_in(&list, "tool", WIN_X64, &dir).unwrap(), Selection::Installed(_, folder) if folder == dir.join("tool-2.0")));
+        assert_eq!(std::fs::read_to_string(dir.join("tool-1.0/tool.exe")).unwrap(), "old");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_user_managed_engine_is_never_selected_or_touched() {
+        let dir = scratch();
+        let list = [tool(Arch::X64, SHA)];
+        let (tools, theirs) = (dir.join("tools"), dir.join("Program Files/tool"));
+        put(&theirs.join("tool.exe"), "theirs");
+        put(&tools.join("tool/tool.exe"), "unversioned");
+        assert!(matches!(select_in(&list, "tool", WIN_X64, &tools).unwrap(), Selection::Setup(_)));
+        let good = archive(&dir, &["tool.exe"]);
+        install(&good, &tools.join("tool-2.0"), Kind::Zip, "", "tool.exe").unwrap();
+        assert_eq!(std::fs::read_to_string(theirs.join("tool.exe")).unwrap(), "theirs");
+        assert_eq!(std::fs::read_to_string(tools.join("tool/tool.exe")).unwrap(), "unversioned");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
