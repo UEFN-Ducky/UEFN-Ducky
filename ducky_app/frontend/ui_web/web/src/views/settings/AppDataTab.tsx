@@ -4,6 +4,7 @@ import { getApi } from "../../hooks/usePanelApi";
 import { onApiReady } from "../../hooks/onApiReady";
 import { useUiTarget } from "../../ui-targets/registry";
 import type { AppDataItem, AppDataKind, AppDataOverview, AppDataProject } from "../../types/panel";
+import { openSandboxLimits } from "../sandbox/LimitsPopover";
 import { AppDataDatabase } from "./AppDataDatabase";
 import { GeneralSectionHeader } from "./GeneralSectionHeader";
 
@@ -464,6 +465,9 @@ export function AppDataTab() {
           </button>
           <button type="button" className="settings-btn" disabled={busy} onClick={() => void onSweep()}>
             {busyKey === "*sweep" ? "Sweeping…" : "Sweep backups"}
+          </button>
+          <button type="button" className="settings-btn" onClick={openSandboxLimits}>
+            Sandbox limits…
           </button>
           {inner === "cache" ? (
             <button
