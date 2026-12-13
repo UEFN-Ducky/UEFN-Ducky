@@ -42,6 +42,8 @@ pub struct Resource {
     pub ports: Vec<u16>,
     pub size_bytes: u64,
     pub updated_ms: u64,
+    /// Bumped on every change (the engine's `Generation`); previews pin it.
+    pub generation: u64,
     pub log: Vec<String>,
 }
 
@@ -131,7 +133,7 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-fn failed(why: &str, code: &str) -> Value {
+pub fn failed(why: &str, code: &str) -> Value {
     json!({"ok": false, "error": why, "code": code, "as_of_ms": now_ms()})
 }
 
