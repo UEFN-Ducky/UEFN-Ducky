@@ -330,8 +330,9 @@ fn git_argv(args: &[&str]) -> Vec<String> {
 }
 
 /// git in `cwd`, inside the walls when `cwd` is a sandbox folder (in its box for a VM
-/// sandbox); Err = refused with the fix.
-fn git_command(args: &[&str], cwd: &Path) -> Result<Command, String> {
+/// sandbox); Err = refused with the fix. Keep the guard until git exits (it holds the sandbox's
+/// drive letters on Windows).
+fn git_command(args: &[&str], cwd: &Path) -> Result<crate::sandbox::walls::wrapper::Walled<Command>, String> {
     let mut command = crate::sandbox::walls::git_command::command("git", &git_argv(args), cwd, &[])?;
     command
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -342,7 +343,7 @@ fn git_command(args: &[&str], cwd: &Path) -> Result<Command, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
+    std::os::windows::process::CommandExt::creation_flags(&mut *command, 0x0800_0000); // CREATE_NO_WINDOW
     Ok(command)
 }
 
@@ -363,7 +364,9 @@ fn kill_tree(pid: u32) {
 /// Run git, handing each stdout line (without its "\n") to `each` until it returns false,
 /// killed at `deadline`. None when git can't start.
 fn git_lines(args: &[&str], cwd: &Path, deadline: Instant, mut each: impl FnMut(&[u8]) -> bool) -> Option<GitRun> {
-    let mut child = git_command(args, cwd).ok()?.spawn().ok()?;
+    // `walled` lives until this function returns, after the child is waited for.
+    let mut walled = git_command(args, cwd).ok()?;
+    let mut child = walled.spawn().ok()?;
     let pid = child.id();
     let mut stderr = child.stderr.take()?;
     let errors = std::thread::spawn(move || {

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use super::level::{level, Level};
-use super::wrapper;
+use super::wrapper::{self, Walled};
 use crate::sandbox::vm::guest::BoxReady;
 use crate::sandbox::vm::mounts::git_env;
 use crate::sandbox::vm::shell::{box_env, box_path, NOT_MOUNTED, SETTING_UP};
@@ -73,25 +73,46 @@ pub fn skips_git_at(path: &Path) -> bool {
     !owner.is_empty() && skips_git(&owner, level())
 }
 
-/// `program args…` for `cwd`: as is outside every sandbox, walled natively, a `podman exec` in
-/// the chat's box in VM mode, or refused with the fix. `host_paths`: see [`vm_argv`]. Blocks on
-/// a sandbox path's first call: async callers use `spawn_blocking`.
-pub fn command(program: impl AsRef<Path>, args: &[String], cwd: &Path, host_paths: &[usize]) -> Result<std::process::Command, String> {
-    let owner = crate::sandbox::paths::owner_of(cwd);
-    if owner.is_empty() || *level() != Level::Vm {
-        return wrapper::command(program, args, cwd);
+/// A command with no letters held: the `podman exec` of a VM box.
+/// ponytail: wrapper has no public plain constructor; `command_from(.., None)` is its unleased guard.
+fn unleased(cmd: std::process::Command) -> Walled<std::process::Command> {
+    wrapper::command_from(Path::new(""), &[], Path::new(""), None).map(|_| cmd)
+}
+
+/// The choice behind [`command`]: `walled` (the wrapper's guard, passed through with its letters)
+/// unless `vm`, then the box's `podman exec` from `boxed`. A refusal from either (`NO_LETTER`,
+/// the box setting up) reaches the caller unchanged and nothing starts.
+fn route(
+    vm: bool,
+    walled: impl FnOnce() -> Result<Walled<std::process::Command>, String>,
+    boxed: impl FnOnce() -> Result<Vec<String>, String>,
+) -> Result<Walled<std::process::Command>, String> {
+    if !vm {
+        return walled();
     }
-    let sandbox = crate::sandbox::paths::sandbox_dir(&owner, false)?;
-    let program = program.as_ref().to_string_lossy().into_owned();
-    let argv = box_argv(&owner, &sandbox, cwd, &program, args, host_paths, VM_BOX.get())?;
+    let argv = boxed()?;
     let mut cmd = std::process::Command::new(&argv[0]);
     cmd.args(&argv[1..]);
-    Ok(cmd)
+    Ok(unleased(cmd))
+}
+
+/// `program args…` for `cwd`: as is outside every sandbox, walled natively, a `podman exec` in
+/// the chat's box in VM mode, or refused with the fix. `host_paths`: see [`vm_argv`]. Blocks on
+/// a sandbox path's first call: async callers use `spawn_blocking`. Keep the returned guard
+/// until the process exits: on Windows it holds the sandbox's drive letters.
+pub fn command(program: impl AsRef<Path>, args: &[String], cwd: &Path, host_paths: &[usize]) -> Result<Walled<std::process::Command>, String> {
+    let owner = crate::sandbox::paths::owner_of(cwd);
+    let vm = !owner.is_empty() && *level() == Level::Vm;
+    let program = program.as_ref();
+    route(vm, || wrapper::command(program, args, cwd), || {
+        let sandbox = crate::sandbox::paths::sandbox_dir(&owner, false)?;
+        box_argv(&owner, &sandbox, cwd, &program.to_string_lossy(), args, host_paths, VM_BOX.get())
+    })
 }
 
 /// [`command`] for tokio.
-pub fn tokio_command(program: impl AsRef<Path>, args: &[String], cwd: &Path, host_paths: &[usize]) -> Result<tokio::process::Command, String> {
-    command(program, args, cwd, host_paths).map(tokio::process::Command::from)
+pub fn tokio_command(program: impl AsRef<Path>, args: &[String], cwd: &Path, host_paths: &[usize]) -> Result<Walled<tokio::process::Command>, String> {
+    command(program, args, cwd, host_paths).map(|cmd| cmd.map(tokio::process::Command::from))
 }
 
 #[cfg(test)]
@@ -150,6 +171,61 @@ mod tests {
         // Outside every sandbox: the usual start, whatever the level.
         let cmd = command("git", &args, &std::env::temp_dir(), &[]).unwrap();
         assert_eq!(cmd.get_program(), "git");
+    }
+
+    // ---- S1.18r: the wrapper's guard, letters and all ----
+
+    use super::super::drives::NO_LETTER;
+    use super::super::fixtures::{fake_drives, letter_sandbox, policy};
+    use super::super::{hold_with, start_on, Os};
+
+    /// `git status` in `sandbox`/work, walled on Windows with its letters leased by `take`.
+    fn walled_git(sandbox: &Path, owner: &str, take: &dyn Fn(&Path, bool) -> Result<super::super::drives::Lease, String>) -> Result<Walled<std::process::Command>, String> {
+        let cwd = sandbox.join("work");
+        let w = start_on(Os::Windows, sandbox, owner, &cwd, &serde_json::Map::new(), |os, s| hold_with(os, s, take), |_, _| Ok(policy()))?;
+        let wrap = w.wrap(&words(&["git", "status"]), &[], None, false);
+        Ok(wrapper::command_from(Path::new("git"), &words(&["status"]), &cwd, Some(wrap)))
+    }
+
+    fn no_box() -> Result<Vec<String>, String> {
+        panic!("a natively walled start never builds a box launch")
+    }
+
+    #[test]
+    fn the_walled_git_command_keeps_its_letter_until_it_ends() {
+        let drives = fake_drives(&[], &['S', 'T']);
+        let take = |p: &Path, shared: bool| drives.lease(p, None, shared);
+        let (a, b) = (letter_sandbox("git-cmd-a"), letter_sandbox("git-cmd-b"));
+        let running = route(false, || walled_git(&a, "git-cmd-a", &take), no_box).unwrap();
+        assert_eq!(running.letters().map(|l| l.sandbox), Some('S'), "the guard comes back with its letter");
+        assert_eq!(running.get_args().take(4).collect::<Vec<_>>(), ["sandbox-exec", "--", "git", "status"]);
+        assert!(hold_with(Os::Windows, &b, take).is_err(), "the letter is held while git runs");
+        drop(running);
+        assert_eq!(hold_with(Os::Windows, &b, take).unwrap().letters().map(|l| l.sandbox), Some('S'), "free again after the call");
+    }
+
+    #[test]
+    fn a_plain_git_command_is_unchanged() {
+        let outside = std::env::temp_dir();
+        let cmd = command("git", &words(&["status"]), &outside, &[]).unwrap();
+        assert_eq!(cmd.get_program(), "git");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["status"]);
+        assert_eq!(cmd.get_current_dir(), Some(outside.as_path()));
+        assert!(cmd.letters().is_none(), "no letter outside a sandbox");
+        // A VM box launch holds no letter either.
+        let boxed = route(true, || panic!("a VM sandbox never starts the PC's git"), || Ok(words(&["podman", "exec", "ducky-x", "git", "status"]))).unwrap();
+        assert_eq!(boxed.get_program(), "podman");
+        assert!(boxed.letters().is_none());
+    }
+
+    #[test]
+    fn no_letter_runs_no_git() {
+        let drives = fake_drives(&['S'], &['S']);
+        let full = letter_sandbox("git-cmd-full");
+        let got = route(false, || walled_git(&full, "git-cmd-full", &|p, shared| drives.lease(p, None, shared)), no_box);
+        assert!(got.err().expect("refused").starts_with(NO_LETTER), "the wrapper's refusal reaches the caller unchanged");
+        let tokio = tokio_command("git", &words(&["status"]), &std::env::temp_dir(), &[]).unwrap();
+        assert!(tokio.letters().is_none());
     }
 
     #[test]
