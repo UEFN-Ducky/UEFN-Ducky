@@ -24,6 +24,7 @@ pub mod gitops;
 pub mod http;
 pub mod inspect;
 pub mod inventory;
+pub mod kube_check;
 pub mod local_servers;
 pub mod logs;
 pub mod mcp;
@@ -34,6 +35,7 @@ pub mod panel;
 pub mod paths;
 pub mod policy;
 pub mod programs;
+pub mod project_services;
 pub mod relay;
 pub mod resource_control;
 pub mod resources;
@@ -1061,6 +1063,25 @@ fn connect_hooks(api: &Arc<Api>) {
     check::connect_production();
     // ponytail: `walls::level::connect_vm` waits for a production `fn() -> VmReq` (none on
     // main yet); until then the VM level never counts as ready, which refuses with the fix.
+    connect_agent_runner(api);
+}
+
+/// The agent tools' job runner (S6.18): the saved containers budget, then the app's one
+/// `Operations`, which connects `agent_actions`. Off the caller's thread: opening reads and
+/// rewrites the job journal; the engine only starts its idle watch (its inventory never wakes
+/// the VM). A settings read that fails leaves the budget automatic and still connects it.
+fn connect_agent_runner(api: &Arc<Api>) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+    let api = Arc::clone(api);
+    rt.spawn(async move {
+        if let Ok(saved) = settings::load(&api).await {
+            project_services::set_containers_budget(saved.containers);
+        }
+        let _ = blocking(|| {
+            project_services::operations();
+        })
+        .await;
+    });
 }
 
 /// Every sandbox program and forward ends with the backend (`teardown::shutdown`).
@@ -1248,6 +1269,26 @@ mod tests {
         }
         // Starts nothing that measures or blocks.
         assert!(!body.contains("level::level()") && !body.contains("level_async"), "{body}");
+    }
+
+    // ponytail: a source check, not a live run: `project_services::operations()` opens the real
+    // job journal in app data (no test redirect on Windows) and would rewrite the person's.
+    #[test]
+    fn start_up_connects_the_agent_tools_runner() {
+        assert!(body_of("fn connect_hooks(api: &Arc<Api>) {").contains("connect_agent_runner(api);"));
+        assert!(body_of("fn connect_agent_runner(api: &Arc<Api>) {").contains("project_services::operations();"));
+        // operations() is what connects the agent tools (`agent_actions::operations()` is Some after it).
+        let services = include_str!("project_services.rs");
+        assert!(services.contains("agent_actions::connect_operations(Arc::clone(&ops));"));
+    }
+
+    #[test]
+    fn start_up_sets_the_containers_budget_before_the_runner() {
+        let body = body_of("fn connect_agent_runner(api: &Arc<Api>) {");
+        let budget = body.find("project_services::set_containers_budget(saved.containers)").expect("the saved budget is set");
+        let runner = body.find("project_services::operations();").expect("the runner is opened");
+        assert!(budget < runner, "the runner opens with the saved budget");
+        assert!(!body.contains("settings::load(&api).await?"), "a failed settings read still connects the runner");
     }
 
     #[test]
