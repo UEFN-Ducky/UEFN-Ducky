@@ -15,8 +15,12 @@ use reqwest::Url;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::task::JoinHandle;
 
 use super::{capture, paths};
+
+#[path = "vm/mcp_session.rs"]
+pub mod mcp_session;
 use crate::api::Api;
 
 const TEXT_MAX: usize = 30_000;
@@ -25,13 +29,15 @@ const MAX_CALLS: usize = 40;
 const PROTOCOL: &str = "2025-06-18";
 
 enum Link {
-    Stdio { _child: Child, stdin: ChildStdin, lines: Lines<BufReader<ChildStdout>> },
+    /// `stderr` drains a walled server's stderr (unwalled servers keep it closed).
+    Stdio { child: Child, stdin: ChildStdin, lines: Lines<BufReader<ChildStdout>>, stderr: Option<JoinHandle<String>> },
     Http { client: reqwest::Client, url: String, session: Option<String> },
 }
 
 struct Session {
     link: Link,
     next_id: i64,
+    answered: bool,
 }
 
 impl Session {
@@ -69,6 +75,12 @@ impl Session {
         self.next_id += 1;
         let id = self.next_id;
         let body = self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
+        let answer = self.answer(body, id).await;
+        self.answered |= answer.is_ok();
+        answer
+    }
+
+    async fn answer(&mut self, body: Option<String>, id: i64) -> Result<Value, String> {
         match body {
             Some(body) => body.lines().chain(std::iter::once(body.as_str())).find_map(|line| answer_to(line, id)).unwrap_or_else(|| Err("McpError: no answer".into())),
             None => {
@@ -80,11 +92,31 @@ impl Session {
                                 return answer;
                             }
                         }
-                        Ok(None) | Err(_) => return Err("McpError: Connection closed".into()),
+                        Ok(None) | Err(_) => return Err(self.closed().await),
                     }
                 }
             }
         }
+    }
+
+    /// Why the server's output ended: the walls helper's own reason when it exited 125 before
+    /// the first answer.
+    async fn closed(&mut self) -> String {
+        let closed = "McpError: Connection closed".to_string();
+        let Link::Stdio { child, stderr, .. } = &mut self.link else { return closed };
+        if self.answered || stderr.is_none() {
+            return closed;
+        }
+        let wait = Duration::from_secs(2);
+        let code = tokio::time::timeout(wait, child.wait()).await.ok().and_then(Result::ok).and_then(|status| status.code());
+        if code != Some(mcp_session::HELPER_FAILED) {
+            return closed;
+        }
+        let said = match stderr.take() {
+            Some(drain) => tokio::time::timeout(wait, drain).await.ok().and_then(Result::ok).unwrap_or_default(),
+            None => String::new(),
+        };
+        mcp_session::walls_failed(code, &said).unwrap_or(closed)
     }
 
     async fn notify(&mut self, method: &str) -> Result<(), String> {
@@ -246,20 +278,29 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
             return fail("url must be an MCP server on a port this chat's sandbox programs use.");
         }
         let Ok(client) = reqwest::Client::builder().no_proxy().timeout(timeout).build() else { return fail("no HTTP client") };
-        Session { link: Link::Http { client, url: url.to_string(), session: None }, next_id: 0 }
+        Session { link: Link::Http { client, url: url.to_string(), session: None }, next_id: 0, answered: false }
     } else {
         if command.is_empty() {
             return fail("Pass command (a program in the sandbox) or url.");
         }
         let (box_dir, cid, cmd, dir) = (sandbox.clone(), conv_id.to_string(), command.to_string(), cwd.to_string());
-        let target = tokio::task::spawn_blocking(move || stdio_target(&box_dir, &cid, &cmd, &dir).map(|(exe, workdir)| (exe, workdir, paths::sandbox_env(&box_dir, &env)))).await;
-        let (exe, workdir, run_env) = match target {
+        let walls = mcp_session::walls();
+        let target = tokio::task::spawn_blocking(move || {
+            let (exe, workdir) = stdio_target(&box_dir, &cid, &cmd, &dir)?;
+            // The helper keeps the variables the caller passed; the rest stays out.
+            let env_keep: Vec<String> = env.keys().cloned().collect();
+            let (launch, walled) = mcp_session::plan(walls, &workdir, &exe, &args, &env_keep)?;
+            Ok::<_, String>((launch, walled, workdir, paths::sandbox_env(&box_dir, &env)))
+        })
+        .await;
+        let (launch, walled, workdir, run_env) = match target {
             Ok(Ok(found)) => found,
             Ok(Err(error)) => return fail(&error),
             Err(error) => return fail(&error.to_string()),
         };
-        let mut start = tokio::process::Command::new(&exe);
-        start.args(&args).current_dir(&workdir).env_clear().envs(&run_env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        let mut start = tokio::process::Command::new(&launch.program);
+        let stderr = if walled { Stdio::piped() } else { Stdio::null() };
+        start.args(&launch.args).current_dir(&workdir).env_clear().envs(&run_env).envs(launch.env.iter().cloned()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).kill_on_drop(true);
         #[cfg(windows)]
         start.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         let mut child = match start.spawn() {
@@ -267,7 +308,8 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
             Err(error) => return fail(&format!("MCP session failed: OSError: {error}")),
         };
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { return fail("MCP session failed: no pipes") };
-        Session { link: Link::Stdio { _child: child, stdin, lines: BufReader::new(stdout).lines() }, next_id: 0 }
+        let stderr = child.stderr.take().map(mcp_session::keep_stderr);
+        Session { link: Link::Stdio { child, stdin, lines: BufReader::new(stdout).lines(), stderr }, next_id: 0, answered: false }
     };
     let calls: Vec<Map<String, Value>> = calls.into_iter().filter_map(|c| c.as_object().cloned()).take(MAX_CALLS).collect();
     let whole = Duration::from_secs_f64((timeout_s * (calls.len() as f64 + 2.0)).max(10.0));
@@ -301,6 +343,51 @@ mod tests {
         let said = stdio_target(&sandbox, "chat-mcp-1", &missing.to_string_lossy(), "").unwrap_err();
         assert_eq!(said, format!("No program at {}.", missing.to_string_lossy()));
         assert_eq!(stdio_target(&sandbox, "chat-mcp-1", "dist/x.exe", "").unwrap_err(), format!("No program at {}.", sandbox.join("work").join("dist/x.exe").to_string_lossy()));
+    }
+
+    fn exe() -> PathBuf {
+        paths::root().join("chat-mcp-2").join("work").join("server.exe")
+    }
+
+    fn helper(workdir: &Path, launch: mcp_session::Launch, env_keep: &[String]) -> Option<Result<mcp_session::Launch, String>> {
+        let mut args = vec![format!("--keep={}", env_keep.join(",")), "--".into(), launch.program.to_string_lossy().into_owned()];
+        args.extend(launch.args);
+        Some(Ok(mcp_session::Launch { program: "walls-helper".into(), args, env: vec![("DUCKY_WALLS_RULES".into(), workdir.to_string_lossy().into_owned())] }))
+    }
+
+    #[test]
+    fn a_stdio_server_starts_through_the_helper() {
+        let (dir, server) = (exe().parent().unwrap().to_path_buf(), exe());
+        let (launch, walled) = mcp_session::plan(helper, &dir, &server, &["--stdio".into()], &["API_KEY".into(), "PORT".into()]).unwrap();
+        assert!(walled);
+        assert_eq!(launch.program, PathBuf::from("walls-helper"));
+        assert_eq!(launch.args, vec!["--keep=API_KEY,PORT".to_string(), "--".into(), server.to_string_lossy().into_owned(), "--stdio".into()]);
+        assert_eq!(launch.env, vec![("DUCKY_WALLS_RULES".to_string(), dir.to_string_lossy().into_owned())]);
+    }
+
+    #[test]
+    fn with_walls_off_it_starts_as_before() {
+        let server = exe();
+        let before = mcp_session::Launch { program: server.clone(), args: vec!["a".into()], env: Vec::new() };
+        assert_eq!(mcp_session::plan(mcp_session::walls_off, Path::new("w"), &server, &["a".into()], &[]), Ok((before.clone(), false)));
+        // Nothing connected walls::for_path in this test run: sessions start as before.
+        assert_eq!(mcp_session::plan(mcp_session::walls(), Path::new("w"), &server, &["a".into()], &[]), Ok((before, false)));
+    }
+
+    #[test]
+    fn with_no_walls_the_answer_is_the_fix() {
+        fn missing(_: &Path, _: mcp_session::Launch, _: &[String]) -> Option<Result<mcp_session::Launch, String>> {
+            Some(Err("Sandbox walls are missing: turn on virtualization in the BIOS.".into()))
+        }
+        assert_eq!(mcp_session::plan(missing, Path::new("w"), &exe(), &[], &[]), Err("Sandbox walls are missing: turn on virtualization in the BIOS.".into()));
+    }
+
+    #[test]
+    fn a_walls_error_is_named_in_the_answer() {
+        let said = mcp_session::walls_failed(Some(125), "AppContainer profile refused\r\n").unwrap();
+        assert_eq!(format!("MCP session failed: {said}"), "MCP session failed: the sandbox walls did not start: AppContainer profile refused");
+        assert_eq!(mcp_session::walls_failed(Some(1), "x"), None);
+        assert_eq!(mcp_session::walls_failed(None, "x"), None);
     }
 
     #[test]
