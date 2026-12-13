@@ -45,16 +45,12 @@ def test_a_chat_id_is_checked_the_same(rust_store) -> None:
         assert _probe(rust_store, "valid_conv", conv_id=conv_id) == expected, conv_id
 
 
-_IGNORE = ("path", "work", "sandbox", "cwd", "session_id", "started", "at", "created_at", "log", "size_mb", "last_used", "pid")
-
-
 def _same_shape(value: Any) -> Any:
-    """A result without the folders, ids and times that differ by nature."""
-    if isinstance(value, dict):
-        return {key: _same_shape(item) for key, item in value.items() if key not in _IGNORE}
-    if isinstance(value, list):
-        return [_same_shape(item) for item in value]
-    return value
+    """A result without the folders, ids, times and Rust-only wall fields that differ by nature;
+    both backends run on this PC, so their wording is compared too."""
+    from backend.sandbox.compat import portable
+
+    return portable(value, same_host=True)
 
 
 def test_a_sandbox_opens_runs_reads_and_stops_the_same(rust_store, python) -> None:
@@ -81,6 +77,7 @@ def test_a_sandbox_opens_runs_reads_and_stops_the_same(rust_store, python) -> No
             # folder goes on Windows too; the Python twin's clear leaves the folder its sandbox
             # terminal still sits in.
             assert cleared.get("ok") is True, cleared
+        missing, opened, background = _same_shape(missing), _same_shape(opened), _same_shape(background)
         seen.append(_same_shape([
             sorted(missing), missing.get("exists"), opened.get("ok"), sorted(opened), refused, ran.get("ok"),
             background.get("ok"), sorted(background), page.get("ok"), stopped,
@@ -241,3 +238,66 @@ def test_compared_fields_are_never_excluded_and_codes_match_rust() -> None:
     block = catalog.split("pub const SANDBOX_TOOLS", 1)[1].split("\n];", 1)[0]
     tools = re.findall(r'name: "(sandbox_\w+)".*?timeout_s: (\d+), max_output_chars: ([\d_]+)', block, re.S)
     assert {n: (int(t), int(c.replace("_", ""))) for n, t, c in tools} == compat.TOOL_DEFAULTS
+
+
+def test_an_old_answer_and_a_new_walled_one_compare_equal() -> None:
+    """Rust's wall and denial fields are intentional, each with its reason; nothing else is new."""
+    from backend.sandbox.compat import COMPARED_FIELDS, INTENTIONAL, differences, portable
+
+    old = {"ok": True, "exit_code": 0, "output_tail": "hi"}
+    new = {**old, "walls": "native", "walls_backend": "processcontainer", "walls_why": "", "denied": [], "denied_note": "x"}
+    assert differences(old, new) == []
+    assert differences(old, {**new, "sandbox_env": {"TOKEN": "x"}}) == ["sandbox_env: rust only"]
+    assert all(reason.strip() for reason in INTENTIONAL.values()) and not INTENTIONAL.keys() & COMPARED_FIELDS
+    refused = {"ok": False, "code": "not_found", "error": "No such sandbox.", "walls": False}
+    assert portable(refused, same_host=True) == {"ok": False, "code": "not_found", "error": "No such sandbox."}
+    assert differences(refused, {**refused, "error": "Other words."}) == []
+
+
+def test_cancelled_and_timed_out_jobs_are_told_apart() -> None:
+    from backend.sandbox.compat import TOOL_ERRORS, differences
+
+    cancelled = {"job_id": "j1", "phase": "done", "failure_code": "cancelled", "error": "Stopped by the person.", "at": 1}
+    assert {"cancelled", "timeout"} <= set(TOOL_ERRORS)
+    assert differences(cancelled, {**cancelled, "at": 2, "error": "Stopped."}) == []
+    assert differences(cancelled, {**cancelled, "failure_code": "timeout"}) == ["failure_code: 'cancelled' != 'timeout'"]
+    assert differences(cancelled, {**cancelled, "job_id": "j2"}) == ["job_id: 'j1' != 'j2'"]
+
+
+def test_every_probe_is_registered_once_and_named_in_compat() -> None:
+    import re
+    from collections import Counter
+    from pathlib import Path
+
+    from backend.sandbox.compat import HOST_PROBES
+
+    source = (Path(__file__).resolve().parents[3] / "native_launcher/crates/backend/src/sandbox/mod.rs").read_text(encoding="utf-8")
+    probes = source.split("pub fn probe(", 1)[1].split("pub fn routes(", 1)[0]
+    arms = Counter(re.findall(r'^\s+"([a-z_]+)" =>', probes, re.M))
+    assert not [name for name, n in arms.items() if n > 1], arms
+    assert set(HOST_PROBES) <= set(arms), set(HOST_PROBES) - set(arms)
+
+
+def test_a_foreign_sandbox_never_shows_in_another_chats_reads(rust_store, python) -> None:
+    """Chat B reading status or output never sees chat A's id, folder or output, on either backend."""
+    import json
+
+    for backend in (python, rust_store):
+        owner, other = f"parity-owner-a-{backend.name}", f"parity-owner-b-{backend.name}"
+
+        def call(conv: str, name: str, backend: Any = backend, **args: Any) -> Any:
+            status, reply = plain(backend.call("sandbox_call", name, {"conv_id": conv, **args}))
+            assert status == 200, f"{backend.name} {name}: {reply}"
+            return reply
+
+        call(owner, "open")
+        session = (call(owner, "run", command="echo secret-of-a", background=True).get("result") or {}).get("session_id", "")
+        try:
+            for name, args in (("status", {}), ("output", {"session_id": session}), ("stop", {"pid": 999_999_999})):
+                seen = json.dumps(call(other, name, **args))
+                assert owner not in seen and "secret-of-a" not in seen, f"{backend.name} {name}: {seen}"
+            seen = json.dumps(plain(backend.call("sandbox_status", other))[1])
+            assert owner not in seen, f"{backend.name} sandbox_status: {seen}"
+        finally:
+            call(owner, "clear")
+            call(other, "clear")

@@ -24,7 +24,21 @@ COMPARED_FIELDS = frozenset({
     "ok", "code", "owner", "conv_id", "action", "refused", "cleanup", "cleared", "generation", "revision", "supported",
 })  # fmt: skip
 
-assert not PLATFORM_FIELDS & COMPARED_FIELDS
+# Wording: compared when both backends answer on the same host, skipped across platforms.
+TEXT_FIELDS = frozenset({"error", "fix"})
+
+# Fields only Rust sends, on purpose, with the reason. Dropped like platform fields.
+INTENTIONAL = {
+    "walls": "S2.2: how this machine is walled; the Python twin runs unwalled and is being retired.",
+    "walls_backend": "S2.2: the wall's OS backend (processcontainer, seatbelt, bubblewrap); Rust only.",
+    "walls_why": "S2.2: why native walls are missing on this host; Rust only.",
+    "denied": "S3.9: what the walls denied; only a walled run has a report.",
+    "denied_report": "S3.9: the denial report's path under logs; Rust only.",
+    "denied_note": "S3.9: 'Not available on this OS.' where the walls can't trace; Rust only.",
+}
+
+assert not (PLATFORM_FIELDS | INTENTIONAL.keys()) & COMPARED_FIELDS
+assert TEXT_FIELDS <= PLATFORM_FIELDS
 
 # Refusal codes both backends may answer: the agent tools' failure codes plus the panel's.
 TOOL_ERRORS = (
@@ -80,12 +94,14 @@ def unsupported(capability: str) -> dict[str, Any]:
     return {"ok": False, "code": "unsupported", "supported": False, "capability": capability, "error": "", "fix": ""}
 
 
-def portable(value: Any) -> Any:
-    """``value`` without its platform fields, at any depth."""
+def portable(value: Any, same_host: bool = False) -> Any:
+    """``value`` without its platform and intentional fields, at any depth. ``same_host`` keeps
+    the wording (``error``, ``fix``): both backends on one PC must say the same words."""
+    drop = (PLATFORM_FIELDS - TEXT_FIELDS if same_host else PLATFORM_FIELDS) | INTENTIONAL.keys()
     if isinstance(value, dict):
-        return {key: portable(item) for key, item in value.items() if key not in PLATFORM_FIELDS}
+        return {key: portable(item, same_host) for key, item in value.items() if key not in drop}
     if isinstance(value, list):
-        return [portable(item) for item in value]
+        return [portable(item, same_host) for item in value]
     return value
 
 
