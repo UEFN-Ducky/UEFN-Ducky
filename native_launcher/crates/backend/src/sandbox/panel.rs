@@ -185,9 +185,9 @@ catalog! {
     "sandbox_build_watch" => Builds, Read, ["job_id"];
     "sandbox_kube_overview" => Kube, Read, ["project=''"];
     "sandbox_kube_action" => Kube, Write, ["action", "args", "generation"];
-    "sandbox_compose_preview" => Compose, Read, ["inputs"];
+    "sandbox_compose_preview" => Compose, Read, ["inputs", "chat_id=''"];
     "sandbox_service_action" => Compose, Write, ["service", "action"];
-    "sandbox_compose_apply" => Compose, Write, ["token"];
+    "sandbox_compose_apply" => Compose, Write, ["token", "chat_id=''"];
     "sandbox_network_join" => Compose, Write, ["row_ids", "generation"];
     "sandbox_network_leave" => Compose, Write, ["row_ids", "generation"];
     "sandbox_processes" => Inspect, Read, ["row_id", "cursor=''"];
@@ -2394,6 +2394,12 @@ mod tests {
 
     /// The seven `sandbox::methods()` keeps; everything else in the contract is this table's.
     const LEGACY: [&str; 7] = ["sandbox_apps", "sandbox_call", "sandbox_delete", "sandbox_open_folder", "sandbox_relaunch", "sandbox_status", "sandbox_stop_program"];
+
+    #[test]
+    fn compose_preview_and_apply_take_the_chat_as_a_second_argument() {
+        assert_eq!(find("sandbox_compose_preview").map(|m| m.params), Some(&["inputs", "chat_id=''"][..]));
+        assert_eq!(find("sandbox_compose_apply").map(|m| m.params), Some(&["token", "chat_id=''"][..]));
+    }
 
     #[test]
     fn the_catalog_matches_api_contract() {
