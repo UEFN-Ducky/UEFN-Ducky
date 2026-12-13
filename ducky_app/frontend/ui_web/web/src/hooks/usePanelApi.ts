@@ -15,6 +15,8 @@ export function isRemote(): boolean {
   // A WebView2 window of this app showing another of your UEFN Duckies is that
   // Ducky's remote view, like a phone: never this desktop.
   if (isRemoteDuckyWindow()) return true;
+  // Ducky's own Browser tab is WebView2 too (chrome.webview, no bridge): it marks its pages.
+  if ((window as Window & { __duckyBrowserTab?: boolean }).__duckyBrowserTab) return true;
   if (window.pywebview) return false;
   return !(window as Window & { chrome?: { webview?: unknown } }).chrome?.webview;
 }

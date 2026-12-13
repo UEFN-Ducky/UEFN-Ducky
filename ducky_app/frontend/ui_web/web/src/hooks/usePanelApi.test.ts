@@ -4,9 +4,10 @@ import { getApi, isRemote, isRemoteNetworkBlip, remoteInflightKey } from "./useP
 
 describe("isRemote", () => {
   afterEach(() => {
-    const w = window as unknown as { chrome?: unknown; pywebview?: unknown };
+    const w = window as unknown as { chrome?: unknown; pywebview?: unknown; __duckyBrowserTab?: unknown };
     delete w.chrome;
     delete w.pywebview;
+    delete w.__duckyBrowserTab;
   });
 
   it("knows the desktop before pywebview has injected its bridge", () => {
@@ -16,6 +17,13 @@ describe("isRemote", () => {
     expect(isRemote()).toBe(false);
     w.pywebview = { api: {} };
     expect(isRemote()).toBe(false);
+  });
+
+  it("counts a page in Ducky's own Browser tab as a browser, not the desktop", () => {
+    const w = window as unknown as { chrome?: unknown; __duckyBrowserTab?: unknown };
+    w.chrome = { webview: {} }; // the Browser tab is WebView2 as well
+    w.__duckyBrowserTab = true; // browser_pane.rs marks its pages
+    expect(isRemote()).toBe(true);
   });
 });
 
