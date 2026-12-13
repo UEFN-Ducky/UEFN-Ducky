@@ -30,7 +30,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use super::paths;
-use super::walls::Wrap;
+use super::walls::{Leases, Wrap};
 
 // The one shared module: start-up connects its `connect_vm` slot (MCP sessions read it too).
 use super::vm::apps as vm_apps;
@@ -59,6 +59,9 @@ pub struct Program {
     /// Where the walls helper writes the walled child's pid (`None`: not walled).
     pidfile: Option<PathBuf>,
     walled: OnceLock<u32>,
+    /// The sandbox's drive letters its walled start holds (Windows, S1.18m): kept while it runs,
+    /// given back when it is seen ended or is forgotten.
+    held: Mutex<Leases>,
     /// A VM app: its box and the pid file (in the box's `/tmp`) holding its group id.
     vm: Option<(VmBox, String)>,
     #[cfg(windows)]
@@ -79,7 +82,21 @@ pub fn live_chats() -> std::collections::BTreeSet<String> {
 
 impl Program {
     pub fn alive(&self) -> bool {
-        matches!(locked(&self.child).try_wait(), Ok(None))
+        let alive = matches!(locked(&self.child).try_wait(), Ok(None));
+        if !alive {
+            self.release();
+        }
+        alive
+    }
+
+    /// Give its drive letters back: it ended or was stopped.
+    fn release(&self) {
+        *locked(&self.held) = Leases::default();
+    }
+
+    /// The drive letters it holds now (none off Windows letters, or once it ended).
+    pub fn letters(&self) -> Option<super::walls::windows::Letters> {
+        locked(&self.held).letters()
     }
 
     fn exit_code(&self) -> Option<i64> {
@@ -286,7 +303,9 @@ fn command_for(argv: &[String], cwd: &Path, env: &BTreeMap<String, String>, wrap
             command
         }
     };
-    command.current_dir(cwd).env_clear().envs(env);
+    // On a Windows letter the walls give the folder spelled on it (`S:\work`): never the real path.
+    command.current_dir(wrapped.and_then(Wrap::cwd).unwrap_or_else(|| cwd.to_path_buf())).env_clear().envs(env);
+    // The walls' environment (spelled on the letter) wins over the program's own values.
     if let Some(wrap) = wrapped {
         command.envs(wrap.env.iter().map(|(key, value)| (key, value)));
     }
@@ -355,7 +374,13 @@ pub fn of(conv_id: &str) -> Vec<Arc<Program>> {
 }
 
 fn forget(pid: u32) {
-    locked(&PROGRAMS).retain(|prog| prog.pid != pid);
+    locked(&PROGRAMS).retain(|prog| {
+        let keep = prog.pid != pid;
+        if !keep {
+            prog.release();
+        }
+        keep
+    });
 }
 
 /// Sockets one program's process tree may hold before the guard stops it. A healthy test
@@ -517,6 +542,7 @@ fn start_with(walls: Walls, vm: VmFor, conv_id: &str, name: &str, argv: Vec<Stri
         os_holds: AtomicBool::new(os_holds),
         pidfile: wrapped.is_some().then_some(pidfile),
         walled: OnceLock::new(),
+        held: Mutex::new(wrapped.as_ref().map(|wrap| wrap.held.clone()).unwrap_or_default()),
         vm: vm_app,
         #[cfg(windows)]
         job,
@@ -976,7 +1002,7 @@ mod tests {
     fn fake_walls(cwd: &Path, argv: &[String], env_keep: &[String], pidfile: &Path) -> Option<Result<Wrap, String>> {
         locked(&ASKED).push((cwd.to_path_buf(), argv.to_vec(), env_keep.to_vec(), pidfile.to_path_buf()));
         let (program, args) = sleeper();
-        Some(Ok(Wrap { program, args, env: vec![("DUCKY_WALLS_POLICY".into(), "{}".into())] }))
+        Some(Ok(Wrap { program, args, env: vec![("DUCKY_WALLS_POLICY".into(), "{}".into())], held: Leases::default() }))
     }
 
     fn no_walls(_: &Path, _: &[String], _: &[String], _: &Path) -> Option<Result<Wrap, String>> {
@@ -1018,7 +1044,7 @@ mod tests {
 
     #[test]
     fn a_program_in_a_sandbox_starts_through_the_helper_with_its_pid_file() {
-        let wrap = Wrap { program: "/opt/ducky/UEFN-Ducky".into(), args: argv(&["sandbox-exec", "--", "python", "-m", "http.server"]), env: vec![("DUCKY_WALLS_POLICY".into(), "{\"v\":1}".into())] };
+        let wrap = Wrap { program: "/opt/ducky/UEFN-Ducky".into(), args: argv(&["sandbox-exec", "--", "python", "-m", "http.server"]), env: vec![("DUCKY_WALLS_POLICY".into(), "{\"v\":1}".into())], held: Leases::default() };
         let env = BTreeMap::from([("PATH".to_string(), "/sbx/bin".to_string())]);
         let command = command_for(&argv(&["python", "-m", "http.server"]), Path::new("/sbx/work"), &env, Some(&wrap));
         assert_eq!(command.get_program(), "/opt/ducky/UEFN-Ducky");
@@ -1192,6 +1218,98 @@ mod tests {
         let (prog, log) = walled_program(&argv(&["app"]));
         assert!(prog.alive() && prog.pidfile.is_some(), "native walls still start through the helper");
         cleanup(&prog, &log, None);
+    }
+
+    // ---- drive letters (S1.18m) --------------------------------------------------------
+
+    use super::super::walls::{self, drives, fixtures, Os};
+
+    /// One letter test at a time: they share `LETTER_WRAP`.
+    static LETTER_TESTS: Mutex<()> = Mutex::new(());
+    /// The walled start the fake walls hand out next.
+    static LETTER_WRAP: Mutex<Option<Wrap>> = Mutex::new(None);
+
+    /// Walls that hand out `LETTER_WRAP`, run as the sleeper in the temp folder (the fake
+    /// letters map nothing a process could start in).
+    fn letter_walls(_: &Path, _: &[String], _: &[String], _: &Path) -> Option<Result<Wrap, String>> {
+        let mut wrap = locked(&LETTER_WRAP).take()?;
+        (wrap.program, wrap.args) = sleeper();
+        wrap.env.retain(|(key, _)| key != walls::wrapper::CWD_ENV);
+        wrap.env.push((walls::wrapper::CWD_ENV.into(), std::env::temp_dir().display().to_string()));
+        Some(Ok(wrap))
+    }
+
+    /// A sandbox's walled start on the fake letters `S:` and `T:` (its own and the tools'), both
+    /// of them: no letter is left for another sandbox while it is held.
+    fn letter_start(drives: &Arc<drives::Drives>) -> (Wrap, PathBuf) {
+        let sandbox = fixtures::letter_sandbox(&format!("letters-{}", crate::api::uuid4()));
+        let held = walls::hold_with(Os::Windows, &sandbox, |path, shared| drives.lease(path, None, shared)).expect("two letters");
+        assert!(held.letters().is_some_and(|l| l.build.is_none()), "own + tools letters only");
+        let wrapper = walls::wrapper_on(&sandbox, fixtures::policy(), held, PathBuf::from("ducky"), &sandbox.join("work"), &Default::default());
+        (wrapper.wrap(&argv(&["npm", "run", "dev"]), &[], None, false), sandbox)
+    }
+
+    /// Whether another sandbox can get a letter now (it gives it straight back).
+    fn a_letter_is_free(drives: &Arc<drives::Drives>) -> bool {
+        drives.lease(&fixtures::letter_sandbox(&format!("other-{}", crate::api::uuid4())), None, false).is_ok()
+    }
+
+    fn start_lettered(drives: &Arc<drives::Drives>, chat: &str) -> (Arc<Program>, PathBuf) {
+        let (wrap, _) = letter_start(drives);
+        *locked(&LETTER_WRAP) = Some(wrap);
+        let dir = std::env::temp_dir().join(format!("ducky-letter-app-{}", crate::api::uuid4()));
+        let log = dir.join("logs").join("1.log");
+        let prog = start_with(letter_walls, |_| None, chat, "dev", argv(&["npm", "run", "dev"]), &std::env::temp_dir(), &BTreeMap::new(), log.clone(), Map::new(), 0).unwrap();
+        (prog, log)
+    }
+
+    #[test]
+    fn a_running_program_keeps_its_letter() {
+        let _one = locked(&LETTER_TESTS);
+        let drives = fixtures::fake_drives(&[], &['S', 'T']);
+        let (prog, log) = start_lettered(&drives, "letters-running");
+        assert!(prog.alive());
+        assert_eq!(prog.letters().map(|l| l.sandbox), Some('S'), "the record holds the sandbox's letter");
+        assert!(!a_letter_is_free(&drives), "while it runs, no other sandbox gets S: or T:");
+
+        let wrap = Wrap { env: vec![(walls::wrapper::CWD_ENV.into(), r"S:\work".into())], ..Wrap::default() };
+        let command = command_for(&argv(&["npm"]), Path::new(r"C:\real\sandbox\work"), &BTreeMap::new(), Some(&wrap));
+        assert_eq!(command.get_current_dir(), Some(Path::new(r"S:\work")), "started on the letter, never the real path");
+        cleanup(&prog, &log, None);
+    }
+
+    #[tokio::test]
+    async fn the_letter_is_free_after_the_program_exits() {
+        let _one = locked(&LETTER_TESTS);
+        let drives = fixtures::fake_drives(&[], &['S', 'T']);
+        let (prog, log) = start_lettered(&drives, "letters-exit");
+        assert!(!a_letter_is_free(&drives));
+        let _ = locked(&prog.child).kill();
+        let _ = locked(&prog.child).wait();
+        reap().await;
+        assert_eq!(prog.letters(), None, "an ended program gives its letters back");
+        assert!(a_letter_is_free(&drives), "S: is idle again");
+        cleanup(&prog, &log, None);
+
+        let (prog, log) = start_lettered(&drives, "letters-stop");
+        assert!(prog.letters().is_some());
+        stop("letters-stop", prog.pid).await;
+        assert_eq!(prog.letters(), None, "a stopped program gives them back too");
+        assert!(a_letter_is_free(&drives));
+        cleanup(&prog, &log, None);
+    }
+
+    #[test]
+    fn no_letter_starts_no_program() {
+        fn no_letter(_: &Path, _: &[String], _: &[String], _: &Path) -> Option<Result<Wrap, String>> {
+            Some(Err(format!("{}: 19 sandboxes are running walled programs right now.", drives::NO_LETTER)))
+        }
+        let dir = std::env::temp_dir();
+        let before = of("letters-none").len();
+        let refused = start_with(no_letter, |_| None, "letters-none", "dev", argv(&["npm"]), &dir, &BTreeMap::new(), dir.join("letters-none.log"), Map::new(), 0);
+        let said = refused.err().expect("refused");
+        assert!(said.starts_with(drives::NO_LETTER), "passed on as it is: {said}");
+        assert_eq!(of("letters-none").len(), before, "nothing started");
     }
 
     #[test]
