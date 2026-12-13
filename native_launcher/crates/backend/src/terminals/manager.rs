@@ -100,23 +100,47 @@ pub fn sandbox_env_for(workdir: &Path, caller: &[(String, String)]) -> Vec<(Stri
 /// so the walled shell still sees them.
 fn walled_argv(
     argv: Vec<String>,
-    mut env: Vec<(String, String)>,
+    env: Vec<(String, String)>,
     caller: &[(String, String)],
     workdir: &Path,
     link: Option<WallsLink>,
 ) -> Result<(Vec<String>, Vec<(String, String)>, bool), String> {
-    let Some(link) = link else { return Ok((argv, env, false)) };
+    walled_launch(argv, env, caller, workdir, link).map(|l| (l.argv, l.env, l.walled))
+}
+
+/// A terminal's start: what to run, and for a walled one on Windows the drive letters it holds
+/// and its folder spelled on them (S1.18n). Keep `held` for the session's life.
+pub struct Launch {
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub walled: bool,
+    pub held: Option<walls::Leases>,
+    /// The folder to start in when it isn't the real one: on the sandbox's letter.
+    pub cwd: Option<PathBuf>,
+}
+
+fn walled_launch(
+    argv: Vec<String>,
+    mut env: Vec<(String, String)>,
+    caller: &[(String, String)],
+    workdir: &Path,
+    link: Option<WallsLink>,
+) -> Result<Launch, String> {
+    let plain = |argv, env| Launch { argv, env, walled: false, held: None, cwd: None };
+    let Some(link) = link else { return Ok(plain(argv, env)) };
     let added = sandbox_env_for(workdir, caller);
     let mut keep: Vec<String> = caller.iter().map(|(name, _)| name.clone()).collect();
     keep.extend(added.iter().map(|(name, _)| name.clone()));
+    // A `NO_LETTER` refusal comes back here as `Err`: the terminal doesn't open.
     let wrapped = walled_start(&argv, workdir, &(link.level)(), |argv| (link.wrap)(workdir, argv, &keep))?;
     env.extend(added);
     match wrapped {
-        None => Ok((argv, env, false)),
+        None => Ok(plain(argv, env)),
         Some(w) => {
+            let (cwd, held) = (w.cwd(), w.held.clone());
             env.extend(w.env);
             let argv = std::iter::once(w.program.to_string_lossy().into_owned()).chain(w.args).collect();
-            Ok((argv, env, true))
+            Ok(Launch { argv, env, walled: true, held: Some(held), cwd })
         }
     }
 }
@@ -683,7 +707,7 @@ impl Manager {
                 let started = tokio::task::spawn_blocking(move || {
                     if let Some(vm) = vm_start(&label, &extra, Path::new(&folder), WALLS.get().copied()) {
                         let argv = vm.map_err(|why| (true, why))?;
-                        return Ok((argv, path_env::env_with_fresh_path(None), true));
+                        return Ok(Launch { argv, env: path_env::env_with_fresh_path(None), walled: true, held: None, cwd: None });
                     }
                     let argv = match fixed.filter(|_| label == "bash") {
                         Some(argv) => argv,
@@ -691,16 +715,18 @@ impl Manager {
                     };
                     let mut env = path_env::env_with_fresh_path(None);
                     env.extend(extra.iter().cloned());
-                    walled_argv(argv, env, &extra, Path::new(&folder), WALLS.get().copied()).map_err(|why| (true, why))
+                    walled_launch(argv, env, &extra, Path::new(&folder), WALLS.get().copied()).map_err(|why| (true, why))
                 });
                 started.await.map_err(|error| (false, error.to_string()))?
             }
         };
-        let spawn_one = |shell: String, started: Result<(Vec<String>, Vec<(String, String)>, bool), (bool, String)>| {
+        let spawn_one = |shell: String, started: Result<Launch, (bool, String)>| {
             let (workdir, owner) = (workdir.clone(), owner.clone());
             async move {
-                let (argv, env, walled) = started?;
-                let session = Session::spawn_with_owner(&argv, &shell, &workdir, title, agent, false, &owner, &env).map_err(|error| (walled, start_failed(walled, error)))?;
+                let Launch { argv, env, walled, held, cwd } = started?;
+                // Walled on Windows: start on the sandbox's letter, never the real path.
+                let at = cwd.map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or(workdir);
+                let session = Session::spawn_with_owner(&argv, &shell, &at, title, agent, false, &owner, &env).map_err(|error| (walled, start_failed(walled, error)))?;
                 if walled {
                     // The helper exits at once with 125 when the walls fail; give it a moment.
                     for _ in 0..6 {
@@ -715,17 +741,17 @@ impl Manager {
                         }
                     }
                 }
-                Ok::<_, (bool, String)>(session)
+                Ok::<_, (bool, String)>((session, held))
             }
         };
-        let session = match spawn_one(shell_norm.clone(), start(shell_norm.clone()).await).await {
-            Ok(session) => session,
+        let (session, held) = match spawn_one(shell_norm.clone(), start(shell_norm.clone()).await).await {
+            Ok(started) => started,
             Err((true, why)) => return json!({"ok": false, "error": why, "walls": false}),
             Err((false, first)) if shell_norm == "bash" => {
                 shell_norm = "powershell".into();
                 fallback = true;
                 match spawn_one(shell_norm.clone(), start(shell_norm.clone()).await).await {
-                    Ok(session) => session,
+                    Ok(started) => started,
                     Err((true, why)) => return json!({"ok": false, "error": why, "walls": false}),
                     Err((false, second)) => return json!({"ok": false, "error": second, "hint": format!("bash failed ({first}); powershell also failed")}),
                 }
@@ -734,7 +760,8 @@ impl Manager {
         };
         let shown = is_shown(&locked(&self.visible), &session.id);
         let bridge = bridged(&session, shown).await;
-        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key, run_owned: from_agent && conv_id.is_empty(), run_chat: String::new(), bridge, guard: None });
+        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key, run_owned: from_agent && conv_id.is_empty(), run_chat: String::new(), bridge, guard: held.map(|held| Box::new(held) as Box<dyn std::any::Any + Send>) });
+        self.let_go_on_exit(&session);
         let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());
         session.set_on_busy(Arc::new(move |busy| {
             if let Some(api) = api_weak.upgrade() {
@@ -803,6 +830,33 @@ impl Manager {
         opened
     }
 
+    /// Drop a session's guard (a walled terminal's drive letters) once its shell has exited,
+    /// before any auto-close: a letter with no lease is idle and can go to another sandbox.
+    /// Closing it (`kill`) drops the whole entry, guard included.
+    fn let_go_on_exit(&'static self, session: &Arc<Session>) {
+        let has_guard = locked(&self.sessions).iter().any(|e| e.session.id == session.id && e.guard.is_some());
+        if !has_guard {
+            return;
+        }
+        let session = Arc::downgrade(session);
+        tokio::spawn(async move {
+            // ponytail: polls once a second; an exit callback on Session would make it instant.
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(live) = session.upgrade() else { return };
+                if !live.is_alive() {
+                    self.drop_guard(&live.id);
+                    return;
+                }
+            }
+        });
+    }
+
+    fn drop_guard(&self, session_id: &str) {
+        let guard = locked(&self.sessions).iter_mut().find(|e| e.session.id == session_id).and_then(|e| e.guard.take());
+        drop(guard); // outside the lock: giving letters back takes the drives' own lock
+    }
+
     /// The person's own terminal running `argv` as is (no shell picking, no walls), joining the
     /// header's list; `guard` lives as long as the session's entry.
     pub async fn spawn_argv(&'static self, api: &Arc<Api>, argv: &[String], cwd: &str, title: &str, env: &[(String, String)], guard: Option<Box<dyn std::any::Any + Send>>) -> Value {
@@ -813,6 +867,7 @@ impl Manager {
         };
         let bridge = bridged(&session, is_shown(&locked(&self.visible), &session.id)).await;
         locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: String::new(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge, guard });
+        self.let_go_on_exit(&session);
         let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());
         session.set_on_busy(Arc::new(move |busy| {
             if let Some(api) = api_weak.upgrade() {
@@ -1432,7 +1487,89 @@ mod tests {
     fn helper(argv: &[String]) -> Result<walls::Wrap, String> {
         let mut args = words(&["sandbox-exec", "--"]);
         args.extend(argv.iter().cloned());
-        Ok(walls::Wrap { program: EXE.into(), args, env: vec![("DUCKY_WALLS_POLICY".into(), "{}".into())] })
+        Ok(walls::Wrap { program: EXE.into(), args, env: vec![("DUCKY_WALLS_POLICY".into(), "{}".into())], ..Default::default() })
+    }
+
+    // ---- S1.18n: a walled terminal holds its drive letter while it is open ----
+
+    /// The `Wrap` the next `letter_wrap` call hands out (taken, so no copy outlives the test).
+    static NEXT_WRAP: std::sync::Mutex<Option<walls::Wrap>> = std::sync::Mutex::new(None);
+
+    fn letter_wrap(_: &Path, _: &[String], _: &[String]) -> Result<walls::Wrap, String> {
+        NEXT_WRAP.lock().unwrap().take().ok_or_else(|| "no wrap prepared".to_string())
+    }
+
+    fn no_letter(_: &Path, _: &[String], _: &[String]) -> Result<walls::Wrap, String> {
+        Err(format!("{}: 1 sandboxes are running walled programs right now. Try again when one of them finishes.", walls::drives::NO_LETTER))
+    }
+
+    /// A sandbox walled on Windows letters: its own from `own` (only `S`), tools and build
+    /// from a separate pool, so `S` is the one letter another sandbox could want.
+    fn wrap_on_s(sbx: &SandboxWork, own: &std::sync::Arc<walls::drives::Drives>) -> walls::Wrap {
+        let shared = walls::fixtures::fake_drives(&[], &['T', 'U']);
+        let held = walls::hold_with(walls::Os::Windows, &sbx.0, |path, is_shared| if is_shared { shared.lease(path, None, true) } else { own.lease(path, None, false) }).unwrap();
+        walls::wrapper_on(&sbx.0, walls::fixtures::policy(), held, EXE.into(), &sbx.1, &serde_json::Map::new()).wrap(&words(&["cmd"]), &[], None, false)
+    }
+
+    #[test]
+    fn an_open_walled_terminal_keeps_its_letter() {
+        let sbx = SandboxWork::new();
+        let own = walls::fixtures::fake_drives(&[], &['S']);
+        *NEXT_WRAP.lock().unwrap() = Some(wrap_on_s(&sbx, &own));
+        let link = WallsLink { level: native, wrap: letter_wrap, vm_box: no_box };
+        let launch = super::walled_launch(words(&["cmd"]), Vec::new(), &[], &sbx.1, Some(link)).unwrap();
+        assert!(launch.walled);
+        assert_eq!(launch.held.as_ref().and_then(|h| h.letters()).map(|l| l.sandbox), Some('S'));
+        let cwd = launch.cwd.clone().expect("the shell starts on the letter");
+        assert!(cwd.to_string_lossy().to_ascii_uppercase().starts_with("S:\\"), "{}", cwd.display());
+        // While the terminal keeps the launch, `S` is never handed to another sandbox.
+        let other = std::env::temp_dir().join("other-sandbox");
+        let refused = own.lease(&other, None, false).unwrap_err();
+        assert!(refused.starts_with(walls::drives::NO_LETTER), "{refused}");
+        drop(launch);
+        assert_eq!(own.lease(&other, None, false).unwrap().letter(), Some('S'), "let go: S is idle again");
+    }
+
+    #[tokio::test]
+    async fn closing_the_terminal_frees_the_letter() {
+        let sbx = SandboxWork::new();
+        let own = walls::fixtures::fake_drives(&[], &['S']);
+        let held = wrap_on_s(&sbx, &own).held;
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let argv = if cfg!(windows) { words(&["cmd"]) } else { words(&["sh"]) };
+        let opened = mgr.spawn_argv(&api, &argv, &std::env::temp_dir().to_string_lossy(), "walled", &[], Some(Box::new(held))).await;
+        assert_eq!(opened["ok"], true, "{opened}");
+        let other = std::env::temp_dir().join("other-sandbox");
+        assert!(own.lease(&other, None, false).is_err(), "open terminal: S stays leased");
+        mgr.kill(&api, opened["session_id"].as_str().unwrap(), false);
+        assert_eq!(own.lease(&other, None, false).unwrap().letter(), Some('S'), "closed: S is idle");
+
+        // A shell that exits on its own lets go too (no close needed).
+        let held = wrap_on_s(&sbx, &own).held;
+        let quick = if cfg!(windows) { words(&["cmd", "/c", "exit"]) } else { words(&["sh", "-c", "exit 0"]) };
+        let opened = mgr.spawn_argv(&api, &quick, &std::env::temp_dir().to_string_lossy(), "walled-exit", &[], Some(Box::new(held))).await;
+        assert_eq!(opened["ok"], true, "{opened}");
+        for _ in 0..50 {
+            if own.lease(&other, None, false).is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(own.lease(&other, None, false).is_ok(), "an exited shell gives its letter back");
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn no_letter_opens_no_terminal() {
+        let sbx = SandboxWork::new();
+        let link = WallsLink { level: native, wrap: no_letter, vm_box: no_box };
+        let got = super::walled_launch(words(&["cmd"]), Vec::new(), &[], &sbx.1, Some(link));
+        let why = got.err().expect("refused: no unwalled shell in its place");
+        assert!(why.starts_with(walls::drives::NO_LETTER), "{why}");
+        // A walled refusal is `(true, why)` in spawn: shown as the start error, never retried as PowerShell.
+        assert_eq!(super::start_failed(true, why.clone()), format!("{}{why}", super::WALLS_DID_NOT_START));
     }
 
     fn native() -> walls::Level {
