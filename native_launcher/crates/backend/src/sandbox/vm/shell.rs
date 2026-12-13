@@ -1,0 +1,203 @@
+//! Sandbox terminals and `sandbox_run` inside the chat's box in Ducky's Linux VM (S6.5).
+//!
+//! In `Vm` mode a terminal whose folder is in a sandbox is `podman exec -it` into that chat's
+//! box (`guest::box_name`), started in the box path of its folder with the box's own
+//! environment, never Ducky's. Commands there are Linux: PowerShell is refused.
+
+use std::path::{Component, Path};
+
+use super::guest::{box_name, BoxReady, BOX_ROOT, FOLDERS};
+
+/// Answered when PowerShell is asked for in a VM sandbox.
+pub const USE_BASH: &str = "This sandbox is a Linux VM: use bash.";
+/// Answered while the VM is still building the box image.
+pub const SETTING_UP: &str = "Ducky's Linux VM is still setting up this sandbox's box; try again in a minute.";
+/// Answered by `uv` setup in a VM sandbox.
+pub const USE_PIP: &str = "Use pip in a VM sandbox.";
+/// Answered for a terminal folder the box does not mount.
+pub const NOT_MOUNTED: &str = "This folder is not inside the sandbox's box (only work, downloads, home, appdata, temp and logs are).";
+
+/// `<sandbox>/<sub>/…` as the box sees it: `/sandbox/<sub>/…`, forward slashes. `None` for a
+/// path outside the five work folders and `logs`, or one that climbs out with `..`.
+pub fn box_path(sandbox: &Path, host: &Path) -> Option<String> {
+    let rel = crate::sandbox::paths::norm(host).strip_prefix(crate::sandbox::paths::norm(sandbox)).ok()?.to_path_buf();
+    let mut parts = Vec::new();
+    for part in rel.components() {
+        match part {
+            Component::Normal(name) => parts.push(name.to_string_lossy().into_owned()),
+            _ => return None,
+        }
+    }
+    let first = parts.first()?;
+    FOLDERS.iter().any(|(sub, _)| sub == first).then(|| format!("{BOX_ROOT}/{}", parts.join("/")))
+}
+
+/// The box's environment: its home, temp and caches under `/sandbox`, polling file watchers
+/// (file events don't cross the mount), then the caller's extras. Never Ducky's own.
+pub fn box_env(extra: &[(String, String)]) -> Vec<(String, String)> {
+    let at = |rel: &str| format!("{BOX_ROOT}/{rel}");
+    let mut env: Vec<(String, String)> = [
+        ("HOME", at("home")),
+        ("TMPDIR", at("temp")),
+        ("XDG_CACHE_HOME", at("appdata/Local")),
+        ("npm_config_cache", at("appdata/Local/npm-cache")),
+        ("PIP_CACHE_DIR", at("appdata/Local/pip-cache")),
+        ("CARGO_HOME", at("home/.cargo")),
+        ("CHOKIDAR_USEPOLLING", "1".into()),
+        ("WATCHPACK_POLLING", "true".into()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .filter(|(k, _)| !extra.iter().any(|(name, _)| name == k))
+    .collect();
+    env.extend(extra.iter().cloned());
+    env
+}
+
+/// `podman exec -it -w <dir> -e K=V… <box> bash -l`.
+pub fn exec_argv(conv_id: &str, dir: &str, env: &[(String, String)]) -> Vec<String> {
+    let mut argv: Vec<String> = ["podman", "exec", "-it", "-w", dir].iter().map(|s| s.to_string()).collect();
+    for (key, value) in env {
+        argv.extend(["-e".to_string(), format!("{key}={value}")]);
+    }
+    argv.extend([box_name(conv_id), "bash".into(), "-l".into()]);
+    argv
+}
+
+/// The shell a VM sandbox terminal runs: always `bash`; PowerShell is refused.
+pub fn vm_shell(requested: &str) -> Result<&'static str, String> {
+    if crate::terminals::shells::shell_label(requested) == "powershell" {
+        Err(USE_BASH.into())
+    } else {
+        Ok("bash")
+    }
+}
+
+/// A terminal for `conv_id`'s sandbox started in `workdir`: `ready` makes sure the box runs
+/// (`guest::ensure_box` with the chat's spec). Answers the argv to start, or the refusal.
+pub fn terminal(
+    conv_id: &str,
+    sandbox: &Path,
+    workdir: &Path,
+    requested: &str,
+    extra: &[(String, String)],
+    ready: impl FnOnce() -> Result<BoxReady, String>,
+) -> Result<Vec<String>, String> {
+    vm_shell(requested)?;
+    let dir = box_path(sandbox, workdir).ok_or_else(|| NOT_MOUNTED.to_string())?;
+    match ready()? {
+        BoxReady::SettingUp => Err(SETTING_UP.into()),
+        BoxReady::Ready(_) => Ok(exec_argv(conv_id, &dir, &box_env(extra))),
+    }
+}
+
+/// `sandbox_run`'s "start in work/" line for a reused VM shell: the box path, never the host's.
+pub fn from_work_in_box(command: &str) -> String {
+    format!("cd -- {} && {command}", crate::terminals::session::sh_quote(&format!("{BOX_ROOT}/work")))
+}
+
+/// What `sandbox_setup` installs in the box for a runtime: apt packages, or what to say.
+pub fn setup_packages(runtime: &str) -> Result<Vec<&'static str>, String> {
+    match runtime.trim().to_ascii_lowercase().as_str() {
+        "node" | "nodejs" => Ok(vec!["nodejs", "npm"]),
+        "python" | "python3" => Ok(vec!["python3", "python3-venv", "python3-pip"]),
+        "git" => Ok(Vec::new()), // already in the box image
+        "uv" => Err(USE_PIP.into()),
+        other => Err(format!("Ducky can't set up '{other}' in a VM sandbox.")),
+    }
+}
+
+/// `podman exec -u 0 <box> apt-get install -y <packages>`; `None` when nothing is needed.
+pub fn setup_argv(conv_id: &str, packages: &[&str]) -> Option<Vec<String>> {
+    if packages.is_empty() {
+        return None;
+    }
+    let mut argv: Vec<String> =
+        ["podman", "exec", "-u", "0"].iter().map(|s| s.to_string()).chain([box_name(conv_id)]).collect();
+    argv.extend(["apt-get", "install", "-y"].iter().map(|s| s.to_string()));
+    argv.extend(packages.iter().map(|p| p.to_string()));
+    Some(argv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn sbx() -> PathBuf {
+        if cfg!(windows) { PathBuf::from(r"C:\Users\p\AppData\Local\UEFN-Ducky\sandboxes\chat-1") } else { PathBuf::from("/home/p/.ducky/sandboxes/chat-1") }
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn a_vm_terminal_is_a_podman_exec_into_the_chats_box() {
+        let argv = terminal("chat-1", &sbx(), &sbx().join("work").join("app"), "bash", &pairs(&[("FOO", "1")]), || Ok(BoxReady::Ready("ducky-chat-1".into()))).unwrap();
+        assert_eq!(argv[..5], ["podman", "exec", "-it", "-w", "/sandbox/work/app"]);
+        assert_eq!(argv[argv.len() - 3..], ["ducky-chat-1", "bash", "-l"]);
+        assert!(argv.windows(2).any(|w| w == ["-e", "HOME=/sandbox/home"]));
+        assert!(argv.windows(2).any(|w| w == ["-e", "FOO=1"]));
+        let waiting = terminal("chat-1", &sbx(), &sbx().join("work"), "bash", &[], || Ok(BoxReady::SettingUp));
+        assert_eq!(waiting.unwrap_err(), SETTING_UP);
+        let broken = terminal("chat-1", &sbx(), &sbx().join("work"), "bash", &[], || Err("podman is not running".into()));
+        assert_eq!(broken.unwrap_err(), "podman is not running");
+    }
+
+    #[test]
+    fn host_paths_map_into_the_box() {
+        assert_eq!(box_path(&sbx(), &sbx().join("work")).as_deref(), Some("/sandbox/work"));
+        assert_eq!(box_path(&sbx(), &sbx().join("work").join("repo").join("src")).as_deref(), Some("/sandbox/work/repo/src"));
+        assert_eq!(box_path(&sbx(), &sbx().join("logs")).as_deref(), Some("/sandbox/logs"));
+        assert_eq!(box_path(&sbx(), &sbx().join("appdata").join("Local")).as_deref(), Some("/sandbox/appdata/Local"));
+        assert_eq!(from_work_in_box("ls"), "cd -- '/sandbox/work' && ls");
+    }
+
+    #[test]
+    fn a_path_outside_the_work_folders_has_no_box_path() {
+        assert_eq!(box_path(&sbx(), &sbx()), None, "the sandbox root is never mounted");
+        assert_eq!(box_path(&sbx(), &sbx().join("manifest.json")), None);
+        assert_eq!(box_path(&sbx(), &sbx().join("builds")), None);
+        assert_eq!(box_path(&sbx(), &sbx().join("work").join("..").join("..").join("other")), None);
+        assert_eq!(box_path(&sbx(), &std::env::temp_dir()), None);
+        let refused = terminal("chat-1", &sbx(), &sbx(), "bash", &[], || panic!("no box for an unmounted folder"));
+        assert_eq!(refused.unwrap_err(), NOT_MOUNTED);
+    }
+
+    #[test]
+    fn the_box_environment_never_has_duckys_own() {
+        let env = box_env(&pairs(&[("TMPDIR", "/sandbox/work/tmp"), ("API_URL", "http://relay")]));
+        let get = |k: &str| env.iter().filter(|(n, _)| n == k).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+        assert_eq!(get("HOME"), ["/sandbox/home"]);
+        assert_eq!(get("TMPDIR"), ["/sandbox/work/tmp"], "the caller's value wins, once");
+        assert_eq!(get("CHOKIDAR_USEPOLLING"), ["1"]);
+        assert_eq!(get("WATCHPACK_POLLING"), ["true"]);
+        assert_eq!(get("API_URL"), ["http://relay"]);
+        for (key, value) in &env {
+            assert!(value.starts_with(BOX_ROOT) || !value.contains(['\\', ':']) || key == "API_URL", "{key}={value}");
+        }
+        for host in ["PATH", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "UEFN_DUCKY_SHARED_MCP", "DUCKY_CONV_ID"] {
+            assert!(get(host).is_empty(), "{host} is Ducky's own");
+        }
+        assert_eq!(env.len(), 9);
+    }
+
+    #[test]
+    fn powershell_in_a_vm_sandbox_says_use_bash() {
+        assert_eq!(vm_shell("powershell").unwrap_err(), USE_BASH);
+        assert_eq!(vm_shell("bash"), Ok("bash"));
+        let refused = terminal("chat-1", &sbx(), &sbx().join("work"), "powershell", &[], || panic!("refused before the box"));
+        assert_eq!(refused.unwrap_err(), USE_BASH);
+    }
+
+    #[test]
+    fn setup_maps_runtimes_to_apt_packages() {
+        assert_eq!(setup_packages("node").unwrap(), ["nodejs", "npm"]);
+        assert_eq!(setup_packages("python").unwrap(), ["python3", "python3-venv", "python3-pip"]);
+        assert!(setup_packages("git").unwrap().is_empty());
+        assert_eq!(setup_packages("uv").unwrap_err(), USE_PIP);
+        assert_eq!(setup_argv("chat-1", &["nodejs", "npm"]).unwrap(), ["podman", "exec", "-u", "0", "ducky-chat-1", "apt-get", "install", "-y", "nodejs", "npm"]);
+        assert_eq!(setup_argv("chat-1", &[]), None);
+    }
+}

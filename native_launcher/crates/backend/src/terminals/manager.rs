@@ -33,6 +33,23 @@ pub const IN_THE_VM: &str = "This sandbox's walls are in Ducky's Linux VM; start
 pub struct WallsLink {
     pub level: fn() -> walls::Level,
     pub wrap: fn(workdir: &Path, argv: &[String], env_keep: &[String]) -> Result<walls::Wrap, String>,
+    /// `Vm` mode: make sure the chat's box runs (`vm::guest::ensure_box` with its spec, S6.5).
+    pub vm_box: fn(conv_id: &str, sandbox: &Path) -> Result<crate::sandbox::vm::guest::BoxReady, String>,
+}
+
+/// `Vm` mode, a terminal in a sandbox folder: `podman exec` into the chat's box (S6.5).
+/// `None` = not a VM sandbox terminal, start it the usual way.
+fn vm_start(label: &str, caller: &[(String, String)], workdir: &Path, link: Option<WallsLink>) -> Option<Result<Vec<String>, String>> {
+    let link = link?;
+    let owner = crate::sandbox::paths::owner_of(workdir);
+    if owner.is_empty() || (link.level)() != walls::Level::Vm {
+        return None;
+    }
+    let sandbox = match crate::sandbox::paths::sandbox_dir(&owner, false) {
+        Ok(sandbox) => sandbox,
+        Err(why) => return Some(Err(why)),
+    };
+    Some(crate::sandbox::vm::shell::terminal(&owner, &sandbox, workdir, label, caller, || (link.vm_box)(&owner, &sandbox)))
 }
 
 static WALLS: OnceLock<WallsLink> = OnceLock::new();
@@ -544,6 +561,10 @@ impl Manager {
             let (extra, folder, fixed) = (env.to_vec(), workdir.clone(), walled_argv0.clone());
             async move {
                 let started = tokio::task::spawn_blocking(move || {
+                    if let Some(vm) = vm_start(&label, &extra, Path::new(&folder), WALLS.get().copied()) {
+                        let argv = vm.map_err(|why| (true, why))?;
+                        return Ok((argv, path_env::env_with_fresh_path(None), true));
+                    }
                     let argv = match fixed.filter(|_| label == "bash") {
                         Some(argv) => argv,
                         None => shells::resolve_shell(&label, agent).map_err(|error| (false, error))?,
@@ -1235,6 +1256,40 @@ mod tests {
         Ok(w)
     }
 
+    fn no_box(_: &str, _: &Path) -> Result<crate::sandbox::vm::guest::BoxReady, String> {
+        panic!("no box outside Vm mode")
+    }
+
+    fn vm() -> walls::Level {
+        walls::Level::Vm
+    }
+
+    fn box_ready(conv: &str, _: &Path) -> Result<crate::sandbox::vm::guest::BoxReady, String> {
+        Ok(crate::sandbox::vm::guest::BoxReady::Ready(format!("ducky-{conv}")))
+    }
+
+    #[test]
+    fn a_vm_terminal_is_a_podman_exec_into_the_chats_box() {
+        let sbx = SandboxWork::new();
+        let owner = crate::sandbox::paths::owner_of(&sbx.1);
+        let link = WallsLink { level: vm, wrap: link_wrap, vm_box: box_ready };
+        let argv = super::vm_start("bash", &[], &sbx.1, Some(link)).expect("a VM sandbox terminal").unwrap();
+        assert_eq!(argv[..5], words(&["podman", "exec", "-it", "-w", "/sandbox/work"]));
+        assert_eq!(argv[argv.len() - 3..], [format!("ducky-{owner}"), "bash".into(), "-l".into()]);
+        // Outside a sandbox, or not in Vm mode: the usual start.
+        assert!(super::vm_start("bash", &[], &std::env::temp_dir(), Some(link)).is_none());
+        assert!(super::vm_start("bash", &[], &sbx.1, Some(WallsLink { level: native, wrap: link_wrap, vm_box: no_box })).is_none());
+        assert!(super::vm_start("bash", &[], &sbx.1, None).is_none());
+    }
+
+    #[test]
+    fn powershell_in_a_vm_sandbox_says_use_bash() {
+        let sbx = SandboxWork::new();
+        let link = WallsLink { level: vm, wrap: link_wrap, vm_box: no_box };
+        let got = super::vm_start("powershell", &[], &sbx.1, Some(link)).unwrap();
+        assert_eq!(got.unwrap_err(), crate::sandbox::vm::shell::USE_BASH);
+    }
+
     #[test]
     fn a_shell_in_a_sandbox_folder_starts_through_the_helper() {
         let sbx = SandboxWork::new();
@@ -1243,7 +1298,7 @@ mod tests {
         assert_eq!(got.program, PathBuf::from(EXE));
         assert_eq!(got.args, words(&["sandbox-exec", "--", "/bin/bash", "--noprofile", "--norc"]));
 
-        let link = WallsLink { level: native, wrap: link_wrap };
+        let link = WallsLink { level: native, wrap: link_wrap, vm_box: no_box };
         let caller = vec![("MY_TOKEN_NAME".to_string(), "x".to_string())];
         let (argv, env, walled) = walled_argv(shell.clone(), caller.clone(), &caller, &sbx.1, Some(link)).unwrap();
         assert!(walled);
@@ -1263,7 +1318,7 @@ mod tests {
         for level in [walls::Level::Native, walls::Level::Vm, walls::Level::Missing("no walls".into()), walls::Level::Off] {
             assert_eq!(walled_start(&shell, &outside, &level, refuse), Ok(None));
         }
-        let link = WallsLink { level: native, wrap: link_wrap };
+        let link = WallsLink { level: native, wrap: link_wrap, vm_box: no_box };
         let env = vec![("PATH".to_string(), "/usr/bin".to_string())];
         let (argv, got_env, walled) = walled_argv(shell.clone(), env.clone(), &[], &outside, Some(link)).unwrap();
         assert_eq!((argv, got_env, walled), (shell.clone(), env.clone(), false));
@@ -1275,7 +1330,7 @@ mod tests {
     #[test]
     fn a_plain_terminal_in_a_sandbox_gets_the_sandbox_environment() {
         let sbx = SandboxWork::new();
-        let link = WallsLink { level: native, wrap: link_wrap };
+        let link = WallsLink { level: native, wrap: link_wrap, vm_box: no_box };
         let (_, env, _) = walled_argv(words(&["pwsh"]), Vec::new(), &[], &sbx.1, Some(link)).unwrap();
         let get = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
         let home = PathBuf::from(get("HOME").expect("HOME points into the sandbox"));
@@ -1304,7 +1359,7 @@ mod tests {
         fn missing() -> walls::Level {
             walls::Level::Missing("turn on virtualization".into())
         }
-        let link = WallsLink { level: missing, wrap: link_wrap };
+        let link = WallsLink { level: missing, wrap: link_wrap, vm_box: no_box };
         assert_eq!(walled_argv(words(&["bash"]), Vec::new(), &[], &sbx.1, Some(link)).unwrap_err(), "turn on virtualization");
     }
 

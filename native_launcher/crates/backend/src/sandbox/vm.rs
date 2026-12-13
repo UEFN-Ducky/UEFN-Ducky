@@ -11,6 +11,7 @@ pub mod logs;
 pub mod paths;
 pub mod networks;
 pub mod rootless;
+pub mod shell; // sandbox terminals in the chat's box (S6.5)
 
 pub use contracts::*;
 
