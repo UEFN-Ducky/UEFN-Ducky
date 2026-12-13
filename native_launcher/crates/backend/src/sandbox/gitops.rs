@@ -13,6 +13,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::{json, Value};
 
+use super::walls::git_command;
 use super::walls::wrapper::{self, Wrapper};
 use super::{paths, policy};
 use crate::api::Api;
@@ -51,6 +52,16 @@ fn walled_git(exe: &Path, args: &[&str], env: &BTreeMap<String, String>, walls: 
     })
 }
 
+/// The walls live in Ducky's Linux VM: git runs in the chat's box ([`git_command`]), never here.
+fn in_the_vm(walls: &Result<Option<Wrapper>, String>) -> bool {
+    matches!(walls, Err(why) if why == wrapper::IN_THE_VM)
+}
+
+/// Positions of `args` that are PC paths inside a sandbox (a clone's target): the box maps them.
+fn host_paths(args: &[&str]) -> Vec<usize> {
+    args.iter().enumerate().filter(|(_, arg)| Path::new(arg).is_absolute() && paths::is_sandbox_path(Path::new(arg), "")).map(|(i, _)| i).collect()
+}
+
 /// What a failed sandbox git said, with the hint when it failed on a login: credentials never
 /// reach the walls, so fetch and push belong in the project (S3.10).
 fn with_login_hint(said: String) -> String {
@@ -63,6 +74,23 @@ fn with_login_hint(said: String) -> String {
 /// `git` with the whole environment `env` (the sandbox's) when given, inside that sandbox's
 /// walls; git is looked up on its PATH. Without `env` it is Ducky's own git in the person's repo.
 async fn git_in(args: &[&str], cwd: &Path, timeout_s: u64, env: Option<&BTreeMap<String, String>>) -> Result<String, String> {
+    // The first walls lookup measures the machine: off the async threads.
+    let walls = match env {
+        Some(_) => {
+            let there = cwd.to_path_buf();
+            Some(blocking(move || wrapper::for_path(&there)).await?)
+        }
+        None => None,
+    };
+    if walls.as_ref().is_some_and(in_the_vm) {
+        // The box's own git and environment (S6.10): the PC's PATH and variables mean nothing
+        // there. No box, or one still setting up, answers its refusal (NO_VM_BOX / SETTING_UP).
+        let (there, owned): (PathBuf, Vec<String>) = (cwd.to_path_buf(), args.iter().map(|arg| arg.to_string()).collect());
+        let positions = host_paths(args);
+        let mut command = blocking(move || git_command::tokio_command("git", &owned, &there, &positions)).await??;
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        return finish(command, args, cwd, timeout_s, true).await;
+    }
     let found = match env {
         Some(env) => crate::terminals::shells::which_in("git", std::ffi::OsStr::new(env.get("PATH").map_or("", String::as_str))),
         None => crate::terminals::shells::which("git"),
@@ -70,23 +98,26 @@ async fn git_in(args: &[&str], cwd: &Path, timeout_s: u64, env: Option<&BTreeMap
     let Some(exe) = found else {
         return Err("Git isn't installed. Call sandbox_setup(runtime='git') first.".into());
     };
-    let mut command = match env {
-        Some(env) => {
-            // The first walls lookup measures the machine: off the async threads.
-            let there = cwd.to_path_buf();
-            let walls = blocking(move || wrapper::for_path(&there)).await?;
+    let mut command = match (env, walls) {
+        (Some(env), Some(walls)) => {
             let (program, args, vars) = walled_git(&exe, args, env, walls)?;
             let mut command = tokio::process::Command::new(program);
             command.env_clear().envs(vars).args(args);
             command
         }
-        None => {
+        _ => {
             let mut command = tokio::process::Command::new(exe);
             command.args(args);
             command
         }
     };
     command.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    finish(command, args, cwd, timeout_s, env.is_some()).await
+}
+
+/// Runs `command` (git `args` for `cwd`): its trimmed output, or what it said when it failed,
+/// with the login hint for a sandbox's git.
+async fn finish(mut command: tokio::process::Command, args: &[&str], cwd: &Path, timeout_s: u64, sandbox: bool) -> Result<String, String> {
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let first = args.first().copied().unwrap_or("git");
@@ -106,7 +137,7 @@ async fn git_in(args: &[&str], cwd: &Path, timeout_s: u64, env: Option<&BTreeMap
                 cwd.to_string_lossy().chars().count()
             );
         }
-        return Err(if env.is_some() { with_login_hint(said) } else { said });
+        return Err(if sandbox { with_login_hint(said) } else { said });
     }
     Ok(stdout.trim().to_string())
 }
@@ -487,10 +518,29 @@ pub(crate) mod tests {
 
     #[test]
     fn sandbox_git_with_walls_in_the_vm_never_runs_on_the_pc() {
+        // VM walls send git to the box (`git_command`: podman exec, or NO_VM_BOX / SETTING_UP).
+        assert!(in_the_vm(&Err(wrapper::IN_THE_VM.into())));
+        assert!(!in_the_vm(&Err("no walls on this PC".into())), "missing walls stay refused");
+        assert!(!in_the_vm(&Ok(None)));
         let refused = walled_git(Path::new("git"), &["status"], &sandbox_env(), Err(wrapper::IN_THE_VM.into()));
-        assert_eq!(refused, Err(wrapper::IN_THE_VM.to_string()));
+        assert_eq!(refused, Err(wrapper::IN_THE_VM.to_string()), "the PC launch is never built for the VM");
+        let argv = git_command::vm_argv("ducky-chat-vm", &paths::root().join("chat-vm"), &paths::root().join("chat-vm").join("work"), "git", &["status".into()], &[], &[]).unwrap();
+        assert_eq!(argv[..2], ["podman", "exec"]);
+        assert_eq!(argv[argv.len() - 3..], ["ducky-chat-vm", "git", "status"]);
         let (program, args, _) = walled_git(Path::new("git"), &["status"], &sandbox_env(), Ok(None)).unwrap();
         assert_eq!((program, args), (PathBuf::from("git"), vec!["status".to_string()]), "walls off: git as is");
+    }
+
+    #[test]
+    fn a_clone_target_is_a_host_path_the_box_maps() {
+        let sandbox = paths::root().join("chat-vm");
+        let target = sandbox.join("work").join("repo").to_string_lossy().into_owned();
+        let args = ["clone", "--depth", "1", "https://github.com/o/r.git", target.as_str()];
+        assert_eq!(host_paths(&args), vec![4], "only the sandbox path, never the URL");
+        let owned: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let argv = git_command::vm_argv("ducky-chat-vm", &sandbox, &sandbox.join("work"), "git", &owned, &host_paths(&args), &[]).unwrap();
+        assert_eq!(argv.last().unwrap(), "/sandbox/work/repo");
+        assert_eq!(host_paths(&["fetch", "origin", "main"]), Vec::<usize>::new());
     }
 
     #[test]
