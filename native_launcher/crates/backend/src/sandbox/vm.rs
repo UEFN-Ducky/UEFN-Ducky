@@ -7,6 +7,7 @@ pub mod contracts;
 pub mod guest;
 pub mod image;
 pub mod logs;
+pub mod paths;
 pub mod rootless;
 
 pub use contracts::*;

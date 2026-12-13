@@ -21,6 +21,7 @@ pub mod policy;
 pub mod programs;
 pub mod rules;
 pub mod runtimes;
+pub mod stack_check;
 pub mod tools;
 pub mod vm;
 pub mod walls;
