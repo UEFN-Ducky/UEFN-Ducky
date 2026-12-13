@@ -9,6 +9,12 @@
 //! them. [`Watchdog::decide`] is pure: the snapshot, the rows' caps, the budgets and what the
 //! OS holds go in, actions come out.
 //!
+//! Sockets (S8.53): every 3 s, one process table and one TCP table, no snapshot and no
+//! `podman`. A row (app, background run, terminal command) whose pids hold more than
+//! `programs::SOCKET_CAP` sockets, counting the pid-0 TIME_WAIT rows on its listening ports
+//! (a connect-and-close loop leaves those, S1.14), is stopped on that look. Containers are
+//! not counted (S9.29); off Windows the table is empty, as in main's guard.
+//!
 //! A floor, not a wall: memory may pass a cap for two ticks before it is stopped. What the
 //! OS already holds is never stopped, nor are Ducky's own processes. A lowered priority
 //! stays until the program restarts on macOS and Linux (an unprivileged Ducky can't raise it
@@ -20,6 +26,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use serde_json::json;
+use tokio::time::MissedTickBehavior;
+
+use crate::api::socket_watch::{self, TcpRow, LISTEN, TIME_WAIT};
 use crate::proc;
 
 use super::programs;
@@ -28,6 +38,8 @@ use super::vm::exit::Ended;
 use super::vm::limits::Budgets;
 
 pub const TICK: Duration = Duration::from_secs(5);
+/// The socket look (main's guard: 3 s).
+pub const SOCKET_EVERY: Duration = Duration::from_secs(3);
 /// Containers are measured every third tick (S6.14's `WATCH_EVERY`, 15 s).
 const CONTAINER_EVERY: u32 = 3;
 /// Ticks in a row over a memory cap or budget before something is stopped.
@@ -95,6 +107,12 @@ impl Watchdog {
         }
         self.strikes.remove(key);
         true
+    }
+
+    /// The socket look: rows over `cap`, each stopped once (a second look, or main's guard
+    /// having stopped it already, does nothing).
+    pub fn socket_stops(&mut self, rows: &[(String, Vec<i64>)], tcp: &[TcpRow], cap: usize) -> Vec<(String, usize)> {
+        over_socket_cap(rows, tcp, cap).into_iter().filter(|(name, _)| self.stopped.insert(name.clone())).collect()
     }
 
     /// What to do this tick. A row the snapshot didn't measure (a container between
@@ -175,6 +193,39 @@ impl Watchdog {
     }
 }
 
+/// The sockets `pids` hold: their own rows, plus the pid-0 TIME_WAIT rows whose local or
+/// remote port is one they listen on.
+pub fn sockets_held(pids: &[i64], tcp: &[TcpRow]) -> usize {
+    let mine: HashSet<i64> = pids.iter().copied().filter(|pid| *pid > 0).collect();
+    let listening: HashSet<u16> = tcp.iter().filter(|r| r.state == LISTEN && r.local != 0 && mine.contains(&r.pid)).map(|r| r.local).collect();
+    tcp.iter()
+        .filter(|r| mine.contains(&r.pid) || (r.pid == 0 && r.state == TIME_WAIT && (listening.contains(&r.local) || listening.contains(&r.remote))))
+        .count()
+}
+
+/// The rows (name, pids: each row's joined tree) holding more than `cap` sockets, most first.
+pub fn over_socket_cap(rows: &[(String, Vec<i64>)], tcp: &[TcpRow], cap: usize) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = rows.iter().map(|(name, pids)| (name.clone(), sockets_held(pids, tcp))).filter(|(_, held)| *held > cap).collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out
+}
+
+/// A row's name as its chat knows it (apps are kept as `<chat>/<name>`).
+fn shown(row: &Watched) -> &str {
+    let name = row.target.name.as_str();
+    name.strip_prefix(row.target.sandbox.as_str()).and_then(|rest| rest.strip_prefix('/')).unwrap_or(name)
+}
+
+/// The notice main's guard sends today, for any kind of row.
+pub fn socket_notice(name: &str, held: usize) -> String {
+    format!(
+        "[Sandbox] Stopped `{name}`: its processes held {held} network sockets (the cap is {}). \
+         A program that opens connections in a loop runs Windows out of ports and can take the PC down. \
+         Find the loop before launching it again.",
+        programs::SOCKET_CAP
+    )
+}
+
 /// S7.13's sentence for a stop Ducky made, as the tools show it.
 pub fn sentence(why: &Ended) -> String {
     format!("{} Held by Ducky.", why.sentence())
@@ -195,6 +246,14 @@ pub trait Host: Send + Sync {
     fn stop(&self, row: &Watched, sentence: &str);
     /// Lower the row's priority ([`lower_tree`]).
     fn lower(&self, row: &Watched);
+    /// One process table and one TCP table ([`live_sockets`]); blocks.
+    fn sockets(&self) -> (proc::Table, Vec<TcpRow>);
+    /// A row's pids: an app's joined tree (S3.4, the walled child too), else its tree.
+    fn pids(&self, row: &Watched, procs: &proc::Table) -> Vec<i64> {
+        row_pids(row, procs)
+    }
+    /// After a socket stop: the sandbox record, the chat's notice, the count ([`tell_socket_stop`]).
+    fn stopped_for_sockets(&self, row: &Watched, held: usize);
 }
 
 /// The rows worth a tick: containers only while the OS doesn't hold them.
@@ -203,31 +262,74 @@ fn watched(host: &dyn Host) -> Vec<Watched> {
     host.rows().into_iter().filter(|w| containers || !w.kind.is_container()).collect()
 }
 
-/// Ticks until nothing is left to watch.
-pub async fn run(host: Arc<dyn Host>, tick: Duration) {
+/// Looks (memory and CPU every `memory_every`, sockets every `sockets_every`) until nothing
+/// is left to watch.
+pub async fn run(host: Arc<dyn Host>, memory_every: Duration, sockets_every: Duration) {
     let mut dog = Watchdog::default();
-    for n in 0u32.. {
-        tokio::time::sleep(tick).await;
+    let start = tokio::time::Instant::now();
+    let mut memory = tokio::time::interval_at(start + memory_every, memory_every);
+    let mut sockets = tokio::time::interval_at(start + sockets_every, sockets_every);
+    memory.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    sockets.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut n = 0u32;
+    loop {
+        let memory_look = tokio::select! {
+            _ = memory.tick() => true,
+            _ = sockets.tick() => false,
+        };
         let rows = watched(&*host);
         if rows.is_empty() {
             break;
         }
-        let with_containers = n % CONTAINER_EVERY == 0 && rows.iter().any(|w| w.kind.is_container());
-        let targets: Vec<Target> = rows.iter().map(|w| w.target.clone()).collect();
-        let h = Arc::clone(&host);
-        let Ok(snap) = tokio::task::spawn_blocking(move || h.snapshot(&targets, with_containers)).await else { continue };
-        for action in dog.decide(&snap, &rows, &host.budgets(), host.held()) {
-            let (Action::Stop { name, .. } | Action::LowPriority(name)) = &action;
-            let Some(row) = rows.iter().find(|w| &w.target.name == name) else { continue };
-            match &action {
-                Action::Stop { why, .. } => {
-                    let said = sentence(why);
-                    tracing::warn!(row = %name, "watchdog: {said}");
-                    remember(name, &said);
-                    host.stop(row, &said);
-                }
-                Action::LowPriority(_) => host.lower(row),
+        if memory_look {
+            memory_tick(&host, &mut dog, &rows, n).await;
+            n = n.wrapping_add(1);
+        } else {
+            socket_look(&host, &mut dog, &rows).await;
+        }
+    }
+}
+
+async fn socket_look(host: &Arc<dyn Host>, dog: &mut Watchdog, rows: &[Watched]) {
+    let trees: Vec<Watched> = rows.iter().filter(|w| !w.kind.is_container()).cloned().collect();
+    if trees.is_empty() {
+        return;
+    }
+    let h = Arc::clone(host);
+    let Ok((pids, tcp)) = tokio::task::spawn_blocking(move || {
+        let (procs, tcp) = h.sockets();
+        (trees.iter().map(|w| (w.target.name.clone(), h.pids(w, &procs))).collect::<Vec<_>>(), tcp)
+    })
+    .await
+    else {
+        return;
+    };
+    for (name, held) in dog.socket_stops(&pids, &tcp, programs::SOCKET_CAP) {
+        let Some(row) = rows.iter().find(|w| w.target.name == name) else { continue };
+        let said = format!("{} Held by Ducky.", socket_notice(shown(row), held));
+        tracing::error!(row = %name, held, cap = programs::SOCKET_CAP, "watchdog: a sandbox row holds too many sockets (a connection loop)");
+        remember(&name, &said);
+        host.stop(row, &said);
+        host.stopped_for_sockets(row, held);
+    }
+}
+
+async fn memory_tick(host: &Arc<dyn Host>, dog: &mut Watchdog, rows: &[Watched], n: u32) {
+    let with_containers = n % CONTAINER_EVERY == 0 && rows.iter().any(|w| w.kind.is_container());
+    let targets: Vec<Target> = rows.iter().map(|w| w.target.clone()).collect();
+    let h = Arc::clone(host);
+    let Ok(snap) = tokio::task::spawn_blocking(move || h.snapshot(&targets, with_containers)).await else { return };
+    for action in dog.decide(&snap, rows, &host.budgets(), host.held()) {
+        let (Action::Stop { name, .. } | Action::LowPriority(name)) = &action;
+        let Some(row) = rows.iter().find(|w| &w.target.name == name) else { continue };
+        match &action {
+            Action::Stop { why, .. } => {
+                let said = sentence(why);
+                tracing::warn!(row = %name, "watchdog: {said}");
+                remember(name, &said);
+                host.stop(row, &said);
             }
+            Action::LowPriority(_) => host.lower(row),
         }
     }
 }
@@ -249,7 +351,7 @@ pub fn wake() {
     }
     rt.spawn(async move {
         loop {
-            run(Arc::clone(&host), TICK).await;
+            run(Arc::clone(&host), TICK, SOCKET_EVERY).await;
             RUNNING.store(false, Ordering::SeqCst);
             // A start between the last tick and here found RUNNING still set: look once more.
             if watched(&*host).is_empty() || RUNNING.swap(true, Ordering::SeqCst) {
@@ -301,13 +403,51 @@ pub fn stop_below(shell: i64) -> usize {
         .count()
 }
 
+/// An app's joined tree (S3.4: the walled child's too), else the row's tree; none for containers.
+pub fn row_pids(row: &Watched, procs: &proc::Table) -> Vec<i64> {
+    let Measure::Tree(root) = &row.target.measure else { return Vec::new() };
+    let root = *root;
+    if row.kind == Kind::App {
+        if let Some(prog) = programs::all().into_iter().find(|p| i64::from(p.pid) == root) {
+            return prog.tree(procs);
+        }
+    }
+    proc::tree(procs, root)
+}
+
+/// The live [`Host::sockets`]: one process table, one TCP table.
+pub fn live_sockets() -> (proc::Table, Vec<TcpRow>) {
+    (proc::table(), socket_watch::tcp_rows())
+}
+
+/// What main's guard does after a socket stop, for any row: `stopped_sockets` in the
+/// sandbox's record, the notice in its chat, and `sandbox.cap_hit` (sockets, watchdog).
+pub async fn tell_socket_stop(api: &crate::api::Api, row: &Watched, held: usize) {
+    let (conv, name) = (row.target.sandbox.clone(), shown(row).to_string());
+    let pid = match &row.target.measure {
+        Measure::Tree(pid) => *pid,
+        Measure::Containers(_) => 0,
+    };
+    let (c, n) = (conv.clone(), name.clone());
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(dir) = super::paths::sandbox_dir(&c, false) {
+            super::paths::record(&dir, "stopped_sockets", json!({"pid": pid, "name": n, "sockets": held, "by": "watchdog"}));
+        }
+    })
+    .await;
+    if let Ok(mail) = crate::agent::teams::broker::shared(api).await {
+        let _ = mail.notice(&format!("sandbox:{pid}"), &conv, &socket_notice(&name, held), crate::terminals::session::now()).await;
+    }
+    crate::api::usage_events::sandbox_cap_hit(api, "sockets", "watchdog").await;
+}
+
 /// `podman stop` for one of a row's containers.
 pub fn podman_stop_args(container: &str) -> Vec<String> {
     ["stop", "--time", "10", container].map(String::from).into()
 }
 
-/// The running sandbox apps as rows. Their cap is the memory asked at start: on Windows
-/// the Job Object holds it, elsewhere Ducky (an rlimit caps one process, not the tree).
+/// The running sandbox apps as rows, with their caps now (S8.32): held by the OS where
+/// their Job Object holds them, else by Ducky (an rlimit caps one process, not the tree).
 pub fn app_rows() -> Vec<Watched> {
     programs::all()
         .into_iter()
@@ -317,11 +457,11 @@ pub fn app_rows() -> Vec<Watched> {
                 name: format!("{}/{}", p.conv_id, p.name),
                 sandbox: p.conv_id.clone(),
                 measure: Measure::Tree(i64::from(p.pid)),
-                limit_mb: u64::try_from(p.memory_mb).ok().filter(|mb| *mb > 0),
+                limit_mb: u64::try_from(p.memory_cap_mb()).ok().filter(|mb| *mb > 0),
             },
             kind: Kind::App,
-            cpus: None,
-            held_by_os: cfg!(windows),
+            cpus: p.cpus(),
+            held_by_os: p.held_by_os(),
         })
         .collect()
 }
@@ -449,11 +589,21 @@ mod tests {
         assert!(dog.decide(&now, &rows, &b, HeldByOs::default()).is_empty());
     }
 
-    /// Rows for `ticks` ticks, then nothing; counts snapshots and stops.
+    /// One row (`name`, pid 10) for `ticks` looks, then nothing; counts snapshots, socket
+    /// looks, stops and socket notices.
     struct Fake {
+        name: &'static str,
+        kind: Kind,
         ticks: Mutex<u32>,
+        tcp: Vec<TcpRow>,
         snaps: Mutex<u32>,
+        looks: Mutex<u32>,
         stops: Mutex<Vec<String>>,
+        told: Mutex<Vec<(String, usize)>>,
+    }
+
+    fn fake(name: &'static str, kind: Kind, ticks: u32, tcp: Vec<TcpRow>) -> Arc<Fake> {
+        Arc::new(Fake { name, kind, ticks: Mutex::new(ticks), tcp, snaps: Mutex::default(), looks: Mutex::default(), stops: Mutex::default(), told: Mutex::default() })
     }
 
     impl Host for Fake {
@@ -463,7 +613,9 @@ mod tests {
                 return Vec::new();
             }
             *left -= 1;
-            vec![app("dev", Some(100), None)]
+            let mut row = app(self.name, Some(100), None);
+            row.kind = self.kind;
+            vec![row]
         }
         fn budgets(&self) -> Budgets {
             budgets(NONE, NONE)
@@ -477,27 +629,102 @@ mod tests {
         fn snapshot(&self, _: &[Target], with_containers: bool) -> Snapshot {
             assert!(!with_containers, "no container rows: no podman");
             *self.snaps.lock().unwrap() += 1;
-            snap(&[("dev", 500, 0.0)])
+            snap(&[(self.name, 500, 0.0)])
         }
         fn stop(&self, row: &Watched, sentence: &str) {
             self.stops.lock().unwrap().push(format!("{}: {sentence}", row.target.name));
         }
         fn lower(&self, _: &Watched) {}
+        fn sockets(&self) -> (proc::Table, Vec<TcpRow>) {
+            *self.looks.lock().unwrap() += 1;
+            (proc::Table::new(), self.tcp.clone())
+        }
+        fn pids(&self, _: &Watched, _: &proc::Table) -> Vec<i64> {
+            vec![10]
+        }
+        fn stopped_for_sockets(&self, row: &Watched, held: usize) {
+            self.told.lock().unwrap().push((row.target.name.clone(), held));
+        }
     }
+
+    const SLOW: Duration = Duration::from_secs(3600);
+    const FAST: Duration = Duration::from_millis(1);
 
     #[tokio::test]
     async fn it_ends_when_nothing_runs() {
-        let tick = Duration::from_millis(1);
-        let idle = Arc::new(Fake { ticks: Mutex::new(0), snaps: Mutex::new(0), stops: Mutex::default() });
-        tokio::time::timeout(Duration::from_secs(5), run(idle.clone(), tick)).await.expect("ends at the first empty tick");
+        let idle = fake("dev", Kind::App, 0, Vec::new());
+        tokio::time::timeout(Duration::from_secs(5), run(idle.clone(), FAST, SLOW)).await.expect("ends at the first empty tick");
         assert_eq!(*idle.snaps.lock().unwrap(), 0);
 
-        let busy = Arc::new(Fake { ticks: Mutex::new(3), snaps: Mutex::new(0), stops: Mutex::default() });
-        tokio::time::timeout(Duration::from_secs(5), run(busy.clone(), tick)).await.expect("ends once the rows are gone");
+        let busy = fake("dev", Kind::App, 3, Vec::new());
+        tokio::time::timeout(Duration::from_secs(5), run(busy.clone(), FAST, SLOW)).await.expect("ends once the rows are gone");
         assert_eq!(*busy.snaps.lock().unwrap(), 3);
         let stops = busy.stops.lock().unwrap().clone();
         assert_eq!(stops.len(), 1, "{stops:?}");
         assert!(stops[0].starts_with("dev: It was stopped by its memory cap (100 MB).") && stops[0].ends_with("Held by Ducky."));
         assert!(reason("dev").is_some_and(|said| said.ends_with("Held by Ducky.")) && reason("dev").is_none());
+    }
+
+    fn owned(pid: i64, n: usize) -> Vec<TcpRow> {
+        (0..n).map(|i| TcpRow { pid, state: 5, local: 40000 + i as u16, remote: 443 }).collect()
+    }
+
+    #[test]
+    fn a_row_over_the_socket_cap_is_stopped_at_once() {
+        let mut dog = Watchdog::default();
+        let rows = vec![("loop".to_string(), vec![10]), ("calm".to_string(), vec![20])];
+        let tcp = [owned(10, programs::SOCKET_CAP + 1), owned(20, 50)].concat();
+        assert_eq!(dog.socket_stops(&rows, &tcp, programs::SOCKET_CAP), vec![("loop".to_string(), programs::SOCKET_CAP + 1)]);
+        // Still ending (or main's guard got it first): never stopped twice.
+        assert!(dog.socket_stops(&rows, &tcp, programs::SOCKET_CAP).is_empty());
+        // Exactly the cap is allowed, as in main.
+        assert!(over_socket_cap(&rows, &owned(10, programs::SOCKET_CAP), programs::SOCKET_CAP).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_terminal_command_in_a_loop_is_stopped() {
+        let host = fake("s1/loop", Kind::Terminal, 2, owned(10, 2000));
+        tokio::time::timeout(Duration::from_secs(5), run(host.clone(), SLOW, FAST)).await.expect("ends once the rows are gone");
+        let stops = host.stops.lock().unwrap().clone();
+        assert_eq!(stops.len(), 1, "stopped once, on the first look: {stops:?}");
+        assert!(stops[0].starts_with("s1/loop: [Sandbox] Stopped `loop`: its processes held 2000 network sockets (the cap is 1500).") && stops[0].ends_with("Held by Ducky."), "{}", stops[0]);
+        assert_eq!(*host.told.lock().unwrap(), vec![("s1/loop".to_string(), 2000)]);
+        assert!(reason("s1/loop").is_some());
+    }
+
+    #[test]
+    fn a_walled_pids_sockets_count() {
+        // S1.14: the walled child's rows sit under its own pid; the joined tree holds both.
+        let tcp = [owned(10, 800), owned(20, 800)].concat();
+        let rows = vec![("app".to_string(), vec![10, 20])];
+        assert_eq!(over_socket_cap(&rows, &tcp, programs::SOCKET_CAP), vec![("app".to_string(), 1600)]);
+        assert!(over_socket_cap(&[("app".to_string(), vec![10])], &tcp, programs::SOCKET_CAP).is_empty());
+        // Never pid 0 as one of a row's own: TIME_WAIT rows are counted only by port.
+        assert_eq!(sockets_held(&[0], &owned(0, 10)), 0);
+    }
+
+    #[test]
+    fn time_wait_rows_on_a_rows_ports_count() {
+        let listen = TcpRow { pid: 10, state: LISTEN, local: 8080, remote: 0 };
+        let wait = |local, remote| TcpRow { pid: 0, state: TIME_WAIT, local, remote };
+        let mut tcp = vec![listen];
+        // A connect-and-close loop to its own port: the client side's rows...
+        tcp.extend((0..900).map(|i| wait(50000 + i, 8080)));
+        // ...and the server side's.
+        tcp.extend((0..700).map(|i| wait(8080, 50000 + i)));
+        // Someone else's TIME_WAIT rows are not this row's.
+        tcp.extend((0..5000).map(|i| wait(30000 + (i % 1000), 9999)));
+        assert_eq!(sockets_held(&[10], &tcp), 1601);
+        assert_eq!(over_socket_cap(&[("app".to_string(), vec![10])], &tcp, programs::SOCKET_CAP), vec![("app".to_string(), 1601)]);
+        // No listening port: nothing on the PC's TIME_WAIT pile counts.
+        assert_eq!(sockets_held(&[11], &tcp), 0);
+    }
+
+    #[tokio::test]
+    async fn no_snapshot_for_the_socket_look() {
+        let host = fake("s1/quiet", Kind::App, 3, owned(10, 20));
+        tokio::time::timeout(Duration::from_secs(5), run(host.clone(), SLOW, FAST)).await.expect("ends once the rows are gone");
+        assert_eq!((*host.snaps.lock().unwrap(), *host.looks.lock().unwrap()), (0, 3));
+        assert!(host.stops.lock().unwrap().is_empty() && host.told.lock().unwrap().is_empty());
     }
 }

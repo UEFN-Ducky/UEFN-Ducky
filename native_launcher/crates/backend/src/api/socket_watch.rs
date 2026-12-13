@@ -18,6 +18,69 @@ const EVERY: Duration = Duration::from_secs(5);
 /// One alert per process this often at most, so a loop the restart can't end doesn't spam.
 const ALERT_EVERY: Duration = Duration::from_secs(300);
 
+/// One row of the PC's TCP table: its owner (0 for TIME_WAIT), state and both ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpRow {
+    pub pid: i64,
+    pub state: u32,
+    pub local: u16,
+    pub remote: u16,
+}
+
+/// `MIB_TCP_STATE_LISTEN`.
+pub const LISTEN: u32 = 2;
+/// `MIB_TCP_STATE_TIME_WAIT`: a closed connection, kept about 120 s, owned by pid 0.
+pub const TIME_WAIT: u32 = 11;
+
+/// Every TCP row, IPv4 and IPv6, from one look (the sandbox watchdog's socket cap, S8.53).
+/// Windows only, like `programs::sockets_by_pid`: elsewhere none.
+pub fn tcp_rows() -> Vec<TcpRow> {
+    #[cfg(windows)]
+    return windows_rows();
+    #[cfg(not(windows))]
+    return Vec::new();
+}
+
+#[cfg(windows)]
+fn windows_rows() -> Vec<TcpRow> {
+    use std::ffi::c_void;
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetExtendedTcpTable(table: *mut c_void, size: *mut u32, order: i32, family: u32, class: u32, reserved: u32) -> u32;
+    }
+    let mut out = Vec::new();
+    for (family, v6) in [(2u32, false), (23, true)] {
+        let mut size = 0u32;
+        // SAFETY: a null table asks for the size only. Class 5: TCP_TABLE_OWNER_PID_ALL.
+        unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, family, 5, 0) };
+        let mut buf = vec![0u8; size as usize + 4096];
+        let mut size = buf.len() as u32;
+        // SAFETY: `buf` holds `size` bytes.
+        if unsafe { GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut size, 0, family, 5, 0) } != 0 {
+            continue;
+        }
+        out.extend(parse_rows(&buf[..size as usize], v6));
+    }
+    out
+}
+
+/// `MIB_TCPTABLE_OWNER_PID` (or the IPv6 one): a count, then rows; ports in network order.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_rows(buf: &[u8], v6: bool) -> Vec<TcpRow> {
+    // (row size, state, local port, remote port, pid) offsets.
+    let (row, state_at, local_at, remote_at, pid_at) = if v6 { (56, 48, 20, 44, 52) } else { (24, 0, 8, 16, 20) };
+    let word = |at: usize| buf.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let port = |at: usize| {
+        let raw = word(at);
+        u16::from_be_bytes([raw as u8, (raw >> 8) as u8])
+    };
+    (0..word(0) as usize)
+        .map(|i| 4 + i * row)
+        .take_while(|start| start + row <= buf.len())
+        .map(|s| TcpRow { pid: i64::from(word(s + pid_at)), state: word(s + state_at), local: port(s + local_at), remote: port(s + remote_at) })
+        .collect()
+}
+
 /// (pid, name, sockets) of each process in `ours` past `cap`, most first.
 pub fn over_cap(ours: &[i64], skip: &HashSet<i64>, names: &HashMap<i64, String>, counts: &HashMap<i64, usize>, cap: usize) -> Vec<(i64, String, usize)> {
     let mut out: Vec<(i64, String, usize)> = ours
@@ -90,5 +153,35 @@ mod tests {
         let hits = over_cap(&[1, 2, 3], &skip, &names, &counts, CAP);
         assert_eq!(hits, vec![(2, "UEFN-Ducky.exe".to_string(), 3700)]); // 4 is not ours
         assert!(over_cap(&[1], &HashSet::new(), &names, &counts, CAP).is_empty());
+    }
+
+    #[test]
+    fn tcp_rows_keep_state_owner_and_both_ports() {
+        let put = |buf: &mut Vec<u8>, at: usize, value: u32| buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        // A port's two bytes in network order, low in the word.
+        let net = |port: u16| u32::from(port.to_be_bytes()[0]) | (u32::from(port.to_be_bytes()[1]) << 8);
+        let mut v4 = vec![0u8; 4 + 2 * 24];
+        put(&mut v4, 0, 2);
+        for (i, (state, local, remote, pid)) in [(LISTEN, 8080u16, 0u16, 42u32), (TIME_WAIT, 50123, 8080, 0)].into_iter().enumerate() {
+            let s = 4 + i * 24;
+            put(&mut v4, s, state);
+            put(&mut v4, s + 8, net(local));
+            put(&mut v4, s + 16, net(remote));
+            put(&mut v4, s + 20, pid);
+        }
+        assert_eq!(parse_rows(&v4, false), vec![
+            TcpRow { pid: 42, state: LISTEN, local: 8080, remote: 0 },
+            TcpRow { pid: 0, state: TIME_WAIT, local: 50123, remote: 8080 },
+        ]);
+        let mut v6 = vec![0u8; 4 + 56];
+        put(&mut v6, 0, 1);
+        put(&mut v6, 4 + 20, net(443));
+        put(&mut v6, 4 + 44, net(61000));
+        put(&mut v6, 4 + 48, 5);
+        put(&mut v6, 4 + 52, 7);
+        assert_eq!(parse_rows(&v6, true), vec![TcpRow { pid: 7, state: 5, local: 443, remote: 61000 }]);
+        // A count past the buffer stops at the last whole row.
+        put(&mut v6, 0, 9);
+        assert_eq!(parse_rows(&v6, true).len(), 1);
     }
 }
