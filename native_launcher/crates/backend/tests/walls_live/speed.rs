@@ -17,7 +17,14 @@
 //!
 //! The idle half of S9.11 (no helper, relay or engine at rest; the machine stops within
 //! the idle time plus a minute) is `tests/perf/test_process_budgets.py -k sandbox`.
+//!
+//! `leak_…` (CI filter `speed::leak_`): the native walls path driven through the real
+//! `Ducky-Backend` in the run's own data folder (`services::Fixture`) many times over.
+//! Repeated walled commands, terminals, relay requests and open/clear cycles must leave
+//! the backend's memory, threads, handles, sockets and children where they were. Only the
+//! memory number may come out `unmeasured: host contended`; leftovers are always judged.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -32,14 +39,22 @@ use backend::sandbox::walls::git::GitPaths;
 use backend::sandbox::walls::level::{self, Level as Machine};
 use backend::sandbox::walls::{self, Adapter, CommandSpec, Inherit, Os, Policy, WrapSpec};
 
+use serde_json::{json, Value};
+
+use super::services::{Answer, Fixture};
 use super::support::{self, ChildGuard, DataRoot, Transcript, ANY_HOST};
 
-/// The live cases here, for the harness (`speed::` matches all of them).
+/// The live cases here, for the harness (`speed::` matches all of them, `speed::leak_` the
+/// leak cases). `speed::loop_child` is a helper (the harness's `::loop_child`), not a case.
 pub const CASES: &[&str] = &[
     "speed::speed_a_walled_echo_adds_little",
     "speed::speed_the_level_is_decided_once",
     "speed::speed_rules_are_cheap",
     "speed::speed_the_relay_is_not_a_bottleneck",
+    "speed::leak_walled_commands_return_to_baseline",
+    "speed::leak_terminals_leave_nothing",
+    "speed::leak_relay_sockets_close",
+    "speed::leak_open_clear_cycles",
 ];
 
 pub const TRIALS: usize = 20;
@@ -549,6 +564,360 @@ fn small(to: SocketAddr) -> Result<Duration, String> {
     Ok(started.elapsed())
 }
 
+// ── native leak cases (CI: speed::leak_) ────────────────────────────────────────────
+
+const MIB: u64 = 1024 * 1024;
+const LEAK_WARMUP: usize = 20;
+const LEAK_RUNS: usize = 200;
+/// First and last this many settled samples are compared.
+const LEAK_WINDOW: usize = 10;
+const LEAK_GROWTH: u64 = 32 * MIB;
+const TERMINALS: usize = 50;
+const RELAY_REQUESTS: usize = 200;
+const CYCLES: usize = 30;
+/// How long after a command, a close or the last request things must have ended.
+const SETTLE: Duration = Duration::from_secs(5);
+const LEAK_CALL: Duration = Duration::from_secs(120);
+/// Threads, handles (open files on unix) and sockets the backend may hold above its warm-up
+/// level after settling: its pools, not one per run.
+const THREAD_SLACK: u32 = 2;
+const FILE_SLACK: u32 = 16;
+const SOCKET_SLACK: usize = 2;
+/// What `loop_child` answers; the relay case looks for it in `sandbox_http`'s answer.
+const LOOP_BODY: &str = "walls-live-loop";
+const LOOP_ENV: &str = "WALLS_LIVE_LOOP_CHILD";
+
+/// One settled look at the backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sample {
+    pub private: u64,
+    pub threads: u32,
+    /// Handles on Windows, open files on unix.
+    pub files: u32,
+}
+
+fn median_u64(samples: &[u64]) -> u64 {
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    sorted[sorted.len() / 2]
+}
+
+/// Private memory over a run: the last [`LEAK_WINDOW`] samples' median at most
+/// [`LEAK_GROWTH`] above the first's, and no climb in every quarter of the run.
+pub fn judge_memory(series: &[u64]) -> Result<String, String> {
+    if series.len() < LEAK_WINDOW * 2 || series.len() < 8 {
+        return Err(format!("only {} memory samples", series.len()));
+    }
+    let (first, last) = (median_u64(&series[..LEAK_WINDOW]), median_u64(&series[series.len() - LEAK_WINDOW..]));
+    let growth = last.saturating_sub(first);
+    if growth > LEAK_GROWTH {
+        return Err(format!("private memory grew {} MiB ({} -> {} MiB; budget {} MiB)", growth / MIB, first / MIB, last / MIB, LEAK_GROWTH / MIB));
+    }
+    let q = series.len() / 4;
+    let quarters: Vec<u64> = (0..4).map(|i| median_u64(&series[i * q..(i + 1) * q])).collect();
+    if quarters.windows(2).all(|w| w[1] >= w[0] + MIB) {
+        return Err(format!("private memory climbs every quarter: {:?} MiB", quarters.iter().map(|m| m / MIB).collect::<Vec<_>>()));
+    }
+    Ok(format!("private memory {} -> {} MiB over {} samples", first / MIB, last / MIB, series.len()))
+}
+
+/// Threads and handles (open files) back at the warm-up level, give or take the pools.
+pub fn judge_back(warm: Sample, end: Sample) -> Result<(), String> {
+    if end.threads > warm.threads + THREAD_SLACK {
+        return Err(format!("threads {} after warm-up, {} at the end", warm.threads, end.threads));
+    }
+    if end.files > warm.files + FILE_SLACK.max(warm.files / 20) {
+        return Err(format!("handles/open files {} after warm-up, {} at the end", warm.files, end.files));
+    }
+    Ok(())
+}
+
+/// Processes in `now` that were not in `base`.
+pub fn leftovers(base: &BTreeSet<i64>, now: &BTreeSet<i64>) -> Vec<i64> {
+    now.difference(base).copied().collect()
+}
+
+/// Why the memory number can't be trusted: the spin control slowed down a lot.
+pub fn host_busy(spins: &[Duration]) -> Option<String> {
+    if spins.len() < LEAK_WINDOW {
+        return None;
+    }
+    let (mid, high) = (median(spins), percentile(spins, 90));
+    (high > mid * 3 + Duration::from_millis(1)).then(|| format!("host contended: the spin control's p90 {high:?} against its median {mid:?}"))
+}
+
+/// `*.pid` files under `dir`.
+pub fn pid_files(dir: &Path) -> Vec<PathBuf> {
+    let (mut found, mut todo) = (Vec::new(), vec![dir.to_path_buf()]);
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => todo.push(path),
+                Ok(_) if path.extension().is_some_and(|e| e == "pid") => found.push(path),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// The first number under `key` anywhere in `value` (a number or a numeric string).
+pub fn find_number(value: &Value, key: &str) -> Option<u64> {
+    match value {
+        Value::Object(map) => map.get(key).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok())).or_else(|| map.values().find_map(|v| find_number(v, key))),
+        Value::Array(items) => items.iter().find_map(|v| find_number(v, key)),
+        _ => None,
+    }
+}
+
+/// The run's backend: this process's newest `Ducky-Backend` descendant.
+fn backend_pid() -> i64 {
+    let me = i64::from(std::process::id());
+    let table = backend::proc::table();
+    backend::proc::tree(&table, me)
+        .into_iter()
+        .filter(|pid| table[pid].name.to_ascii_lowercase().starts_with("ducky-backend"))
+        .max_by(|a, b| table[a].started.total_cmp(&table[b].started))
+        .expect("the run's Ducky-Backend is not among this test's processes")
+}
+
+/// The backend's descendants (itself aside).
+fn tree_of(pid: i64) -> BTreeSet<i64> {
+    let table = backend::proc::table();
+    backend::proc::tree(&table, pid).into_iter().filter(|p| *p != pid).collect()
+}
+
+fn describe(pids: &[i64]) -> String {
+    let table = backend::proc::table();
+    pids.iter().map(|p| format!("{p} {}", table.get(p).map_or("(gone)", |proc| proc.name.as_str()))).collect::<Vec<_>>().join(", ")
+}
+
+fn open_files(pid: i64, proc: &backend::proc::Proc) -> u32 {
+    if cfg!(windows) {
+        proc.handles
+    } else if cfg!(target_os = "linux") {
+        std::fs::read_dir(format!("/proc/{pid}/fd")).map(|d| d.count() as u32).unwrap_or(0)
+    } else {
+        let listed = Command::new("lsof").args(["-n", "-p", &pid.to_string()]).stderr(Stdio::null()).output();
+        listed.map(|o| String::from_utf8_lossy(&o.stdout).lines().count().saturating_sub(1) as u32).unwrap_or(0)
+    }
+}
+
+fn sample(pid: i64) -> Sample {
+    let table = backend::proc::table();
+    let proc = table.get(&pid).unwrap_or_else(|| panic!("the backend ({pid}) is gone"));
+    Sample { private: proc.private, threads: proc.threads, files: open_files(pid, proc) }
+}
+
+/// TCP sockets the backend holds (the product's own count).
+fn sockets(pid: i64) -> usize {
+    backend::sandbox::programs::sockets_by_pid().get(&pid).copied().unwrap_or(0)
+}
+
+/// AppContainer profiles whose moniker names Ducky (Windows; 0 elsewhere).
+fn ducky_profiles() -> usize {
+    if !cfg!(windows) {
+        return 0;
+    }
+    let key = r"HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
+    let listed = Command::new("reg").args(["query", key, "/s", "/v", "Moniker"]).stderr(Stdio::null()).output();
+    let text = listed.map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase()).unwrap_or_default();
+    text.lines().filter(|l| l.contains("moniker") && l.contains("ducky")).count()
+}
+
+/// The data folder the run's backend uses (`WALLS_LIVE_DATA` moves it, as in `services`).
+fn app_data(fx: &Fixture) -> PathBuf {
+    std::env::var_os("WALLS_LIVE_DATA").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir()).map(|d| d.join("UEFN-Ducky")).unwrap_or_else(|| fx.root.app_data())
+}
+
+/// Rows of the store's sandbox tables that still name `conv` (read-only look).
+fn sandbox_rows(db: &Path, conv: &str) -> Result<Vec<String>, String> {
+    use rusqlite::types::ValueRef;
+    use rusqlite::{Connection, OpenFlags};
+    if !db.is_file() {
+        return Ok(Vec::new());
+    }
+    let e = |e: rusqlite::Error| format!("reading {}: {e}", db.display());
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(e)?;
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%sandbox%'")
+        .map_err(e)?
+        .query_map([], |row| row.get(0))
+        .map_err(e)?
+        .collect::<Result<_, _>>()
+        .map_err(e)?;
+    let mut found = Vec::new();
+    for table in tables {
+        let mut query = conn.prepare(&format!("SELECT * FROM \"{}\"", table.replace('"', "\"\""))).map_err(e)?;
+        let columns = query.column_count();
+        let mut rows = query.query([]).map_err(e)?;
+        while let Some(row) = rows.next().map_err(e)? {
+            let names_it = (0..columns).any(|i| matches!(row.get_ref(i), Ok(ValueRef::Text(t)) if String::from_utf8_lossy(t).contains(conv)));
+            if names_it {
+                found.push(format!("a row in {table}"));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The leak cases' world: native walls, one serial slot, the run's own backend.
+fn leak_fixture(case: &str) -> Option<(MutexGuard<'static, ()>, Fixture)> {
+    let one = serial();
+    native_walls(case)?;
+    let fx = Fixture::start(case)?;
+    Some((one, fx))
+}
+
+/// 20 warm-ups, then 200 walled `echo hi` in one sandbox: the backend's private memory
+/// grows at most 32 MiB and not steadily; threads and handles return to the warm-up level.
+#[test]
+#[ignore]
+fn leak_walled_commands_return_to_baseline() {
+    let case = "leak_walled_commands_return_to_baseline";
+    let Some((_one, mut fx)) = leak_fixture(case) else { return };
+    let sb = fx.sandbox("leak-commands");
+    let pid = backend_pid();
+    let run = |i: usize| {
+        let reply = sb.call("sandbox_run", json!({"command": "echo hi"}), LEAK_CALL);
+        assert!(reply.answer == Answer::Ok && reply.out().contains("hi"), "{case}: run {i}: {}", reply.text);
+    };
+    (0..LEAK_WARMUP).for_each(&run);
+    std::thread::sleep(SETTLE);
+    let warm = sample(pid);
+    let (mut memory, mut spins) = (Vec::with_capacity(LEAK_RUNS), Vec::with_capacity(LEAK_RUNS));
+    for i in 0..LEAK_RUNS {
+        run(i);
+        std::thread::sleep(Duration::from_millis(200)); // settled: the run's own work is done
+        memory.push(sample(pid).private);
+        spins.push(spin().unwrap());
+    }
+    std::thread::sleep(SETTLE);
+    let end = sample(pid);
+    eprintln!("speed: {case}: warm-up {warm:?}, end {end:?}");
+    judge_back(warm, end).unwrap_or_else(|why| panic!("{case}: {why}"));
+    match host_busy(&spins) {
+        Some(why) => eprintln!("speed: {case}: unmeasured (memory only): {why}"),
+        None => eprintln!("speed: {case}: {}", judge_memory(&memory).unwrap_or_else(|why| panic!("{case}: {why}"))),
+    }
+}
+
+/// 50 times: open a walled terminal in the sandbox, run a command, close it. 5 s after each
+/// close no helper, shell or child of it runs, no pid file is left, and (Windows) no extra
+/// `ducky*` AppContainer profile exists.
+#[test]
+#[ignore]
+fn leak_terminals_leave_nothing() {
+    let case = "leak_terminals_leave_nothing";
+    let Some((_one, mut fx)) = leak_fixture(case) else { return };
+    let sb = fx.sandbox("leak-terminals");
+    let pid = backend_pid();
+    let (base, profiles) = (tree_of(pid), ducky_profiles());
+    let shell = if cfg!(windows) { "powershell" } else { "bash" };
+    for i in 0..TERMINALS {
+        let open = sb.call("ducky_terminal_open", json!({"cwd": sb.work, "shell": shell, "title": format!("leak {i}")}), LEAK_CALL).ok();
+        let id = open.value["session_id"].as_str().unwrap_or_else(|| panic!("{case}: open {i} named no session: {}", open.text)).to_string();
+        let ran = sb.call("ducky_terminal_run", json!({"session_id": id, "command": "echo hi", "wait": true}), LEAK_CALL);
+        assert!(ran.answer == Answer::Ok && ran.text.contains("hi"), "{case}: terminal {i}: {}", ran.text);
+        sb.call("ducky_terminal_close", json!({"session_id": id}), LEAK_CALL).ok();
+        std::thread::sleep(SETTLE);
+        let left = leftovers(&base, &tree_of(pid));
+        assert!(left.is_empty(), "{case}: terminal {i} left processes: {}", describe(&left));
+        let pids = pid_files(&sb.folder);
+        assert!(pids.is_empty(), "{case}: terminal {i} left pid files: {pids:?}");
+        let now = ducky_profiles();
+        assert!(now <= profiles, "{case}: terminal {i} left AppContainer profiles ({profiles} -> {now})");
+    }
+    eprintln!("speed: {case}: {TERMINALS} terminals opened, used and closed; nothing left");
+}
+
+/// A walled server (this binary's `loop_child`) answers 200 `sandbox_http` requests; the
+/// backend's open sockets are back at their baseline. Skips where the relay does not run.
+#[test]
+#[ignore]
+fn leak_relay_sockets_close() {
+    let case = "leak_relay_sockets_close";
+    let Some((_one, mut fx)) = leak_fixture(case) else { return };
+    let sb = fx.sandbox("leak-relay");
+    let pid = backend_pid();
+    let exe = std::env::current_exe().expect("this test binary");
+    let copy = sb.work.join(exe.file_name().expect("a file name"));
+    std::fs::copy(&exe, &copy).expect("copy the server into the sandbox");
+    let launched = sb
+        .call("sandbox_launch", json!({"program": copy, "args": ["--ignored", "--exact", "speed::loop_child", "--nocapture"], "env": {"WALLS_LIVE_LOOP_CHILD": "1"}, "ports": ["PORT"], "name": "leak-relay"}), LEAK_CALL)
+        .ok();
+    let port = find_number(&launched.value, "PORT").unwrap_or_else(|| panic!("{case}: sandbox_launch named no PORT: {}", launched.text));
+    let ask = || sb.call("sandbox_http", json!({"port": port, "path": "/"}), LEAK_CALL);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let first = ask();
+        if first.text.contains(relay::NO_NATIVE_RELAY) {
+            return eprintln!("walls-live: skipped, the relay does not run for this PC's native walls yet (S3.6b): {}", first.text);
+        }
+        if first.answer == Answer::Ok && first.text.contains(LOOP_BODY) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{case}: the walled server never answered: {}", first.text);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::thread::sleep(SETTLE);
+    let base = sockets(pid);
+    for i in 0..RELAY_REQUESTS {
+        let reply = ask();
+        assert!(reply.answer == Answer::Ok && reply.text.contains(LOOP_BODY), "{case}: request {i}: {}", reply.text);
+    }
+    std::thread::sleep(SETTLE);
+    let after = sockets(pid);
+    eprintln!("speed: {case}: backend sockets {base} before, {after} after {RELAY_REQUESTS} requests");
+    assert!(after <= base + SOCKET_SLACK, "{case}: the backend holds {after} sockets after the requests, {base} before");
+}
+
+/// 30 times: open a sandbox and clear it. No folder, store row or local-servers entry of a
+/// cleared sandbox is left.
+#[test]
+#[ignore]
+fn leak_open_clear_cycles() {
+    let case = "leak_open_clear_cycles";
+    let Some((_one, mut fx)) = leak_fixture(case) else { return };
+    let data = app_data(&fx);
+    for i in 0..CYCLES {
+        let sb = fx.sandbox(&format!("leak-cycle-{i}"));
+        let (conv, folder) = (sb.chat.conv.clone(), sb.folder.clone());
+        assert!(folder.exists(), "{case}: cycle {i}: sandbox_open made no folder at {}", folder.display());
+        sb.call("sandbox_clear", json!({}), LEAK_CALL).ok();
+        let mut left = sandbox_rows(&data.join("ducky.db"), &conv).unwrap_or_else(|why| panic!("{case}: {why}"));
+        if folder.exists() {
+            left.push(format!("the folder {}", folder.display()));
+        }
+        if std::fs::read_to_string(data.join("sandbox-local-servers.json")).unwrap_or_default().contains(&conv) {
+            left.push("its local-servers entry".into());
+        }
+        assert!(left.is_empty(), "{case}: cycle {i}: the cleared sandbox of {conv} left {left:?}");
+    }
+    eprintln!("speed: {case}: {CYCLES} open/clear cycles; nothing left");
+}
+
+/// The relay case's walled server: answers every connection with [`LOOP_BODY`]. Returns at
+/// once unless the case started it (a helper, never a case: the harness's `::loop_child`).
+#[test]
+#[ignore]
+fn loop_child() {
+    let (Some(_), Ok(port)) = (std::env::var_os(LOOP_ENV), std::env::var("PORT")) else { return };
+    let listener = TcpListener::bind(("127.0.0.1", port.parse::<u16>().expect("PORT"))).expect("listen on PORT");
+    for mut conn in listener.incoming().flatten() {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") && seen.len() < 16 * 1024 {
+            match conn.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+        let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{LOOP_BODY}", LOOP_BODY.len());
+    }
+}
+
 // ── the measurement itself (plain `cargo test`) ─────────────────────────────────────
 
 mod math {
@@ -672,6 +1041,53 @@ mod math {
             let name = case.strip_prefix("speed::").expect("speed:: prefix");
             assert!(source.contains(&format!("#[ignore]\nfn {name}()")), "{case} is listed but not an ignored case here");
         }
-        assert_eq!(source.matches("#[ignore]\nfn speed_").count(), CASES.len(), "every live case is listed in CASES");
+        let live = source.matches("#[ignore]\nfn speed_").count() + source.matches("#[ignore]\nfn leak_").count();
+        assert_eq!(live, CASES.len(), "every live case is listed in CASES");
+        assert_eq!(CASES.iter().filter(|c| c.starts_with("speed::leak_")).count(), 4, "the CI filter speed::leak_ selects the 4 leak cases");
+        assert!(crate::HELPERS.iter().any(|h| "speed::loop_child".ends_with(h)), "loop_child is a helper, not a case");
+    }
+
+    #[test]
+    fn the_leak_judge_flags_growth_and_passes_a_flat_run() {
+        let flat = vec![100 * MIB; LEAK_RUNS];
+        assert!(judge_memory(&flat).is_ok());
+        let mut grown = flat.clone();
+        grown[LEAK_RUNS / 2..].iter_mut().for_each(|m| *m += 40 * MIB);
+        assert!(judge_memory(&grown).unwrap_err().contains("grew 40 MiB"));
+        let climbing: Vec<u64> = (0..LEAK_RUNS as u64).map(|i| 100 * MIB + i * 64 * 1024).collect(); // +12.5 MiB, steadily
+        assert!(judge_memory(&climbing).unwrap_err().contains("climbs every quarter"));
+        assert!(judge_memory(&flat[..5]).is_err(), "too few samples is no verdict");
+    }
+
+    #[test]
+    fn the_leak_judge_flags_leftovers() {
+        let base: BTreeSet<i64> = [10, 11].into();
+        assert!(leftovers(&base, &[10, 11].into()).is_empty());
+        assert_eq!(leftovers(&base, &[10, 11, 4242].into()), vec![4242], "a leftover pid is flagged");
+        let warm = Sample { private: 0, threads: 20, files: 300 };
+        assert!(judge_back(warm, Sample { threads: 21, files: 310, ..warm }).is_ok());
+        assert!(judge_back(warm, Sample { threads: 40, ..warm }).unwrap_err().contains("threads"));
+        assert!(judge_back(warm, Sample { files: 900, ..warm }).unwrap_err().contains("handles"));
+        let root = DataRoot::new("leak-pidfile").unwrap();
+        assert!(pid_files(root.path()).is_empty());
+        std::fs::create_dir_all(root.path().join("a/b")).unwrap();
+        std::fs::write(root.path().join("a/b/helper.pid"), "4242").unwrap();
+        assert_eq!(pid_files(root.path()).len(), 1, "a leftover pid file is found");
+    }
+
+    #[test]
+    fn a_slowed_spin_control_marks_memory_unmeasured() {
+        let steady = vec![MS(1); 20];
+        assert!(host_busy(&steady).is_none());
+        let mut busy = steady.clone();
+        busy[16..].iter_mut().for_each(|d| *d = MS(50));
+        assert!(host_busy(&busy).unwrap().contains("contended"));
+    }
+
+    #[test]
+    fn ports_are_found_wherever_the_launch_answer_puts_them() {
+        assert_eq!(find_number(&json!({"ports": {"PORT": 5173}}), "PORT"), Some(5173));
+        assert_eq!(find_number(&json!({"env": [{"PORT": "8080"}]}), "PORT"), Some(8080));
+        assert_eq!(find_number(&json!({"ok": true}), "PORT"), None);
     }
 }
