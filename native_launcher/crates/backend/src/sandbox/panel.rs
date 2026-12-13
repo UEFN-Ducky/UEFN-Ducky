@@ -242,6 +242,7 @@ pub const SERVED: &[&str] = &[
     "sandbox_backup",
     "sandbox_backups",
     "sandbox_restore_copy",
+    "sandbox_storage_usage",
     "sandbox_jobs",
     "sandbox_job",
     "sandbox_job_cancel",
@@ -290,9 +291,8 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_recover", "no panel adapter over the VM's recover (sandbox/vm.rs)"),
     ("sandbox_kube_overview", "no cluster overview function (sandbox/vm/cluster.rs)"),
     ("sandbox_service_publish", "no loopback publish for a running service's port (sandbox/local_servers.rs or sandbox/vm/networks.rs)"),
-    ("sandbox_storage_usage", "no panel adapter over storage::inventory (sandbox/storage.rs)"),
-    ("sandbox_storage_preview", "no panel adapter over storage.rs cleanup preview (sandbox/storage.rs)"),
-    ("sandbox_storage_apply", "no panel adapter over storage.rs cleanup apply (sandbox/storage.rs)"),
+    ("sandbox_storage_preview", "no production storage::Disk over Ducky's Podman (items with layers and tokens, usage, remove) for storage::preview_cleanup (sandbox/storage.rs or sandbox/vm/engine.rs); panel.rs storage_preview_answer is ready"),
+    ("sandbox_storage_apply", "no production storage::Disk over Ducky's Podman for storage::apply_cleanup (sandbox/storage.rs or sandbox/vm/engine.rs); panel.rs storage_apply_answer is ready"),
     ("sandbox_set_limits", "no live per-row limits writer (sandbox/resource_control.rs)"),
     ("walls_allow_apparmor", "no panel arm over apparmor::allow (sandbox/panel.rs over sandbox/apparmor.rs)"),
 ];
@@ -499,6 +499,13 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 out["fix"] = "Switching to a restored copy comes with a newer Ducky; the volume and its copy are unchanged.".into();
                 out
             }
+            "sandbox_storage_usage" => tokio::task::spawn_blocking(|| {
+                use crate::sandbox::{image_archive, storage};
+                let data = crate::app_data_dir();
+                storage_usage_answer(storage::inventory(&CachedOnly, &storage::usage_cache_path(), None), image_archive::disk_free(&data))
+            })
+            .await
+            .unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
             "sandbox_backup" | "sandbox_backups" | "sandbox_restore_copy" => {
                 let inv = inventory::shared();
                 tokio::task::spawn_blocking(move || backups_live(name, &args, inv.as_deref()))
@@ -1793,6 +1800,126 @@ fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
     answer.unwrap_or_else(|error| refusal("disconnected", error, Some("Open the Sandbox tab's Linux setup.")))
 }
 
+// ── the Storage page: usage, cleanup preview and apply ──
+
+use crate::sandbox::storage::{self, Disk};
+
+/// A `storage::Disk` that is never ready: `storage::inventory` then answers the last
+/// measured figures from its cache and nothing reaches (or wakes) the engine.
+struct CachedOnly;
+
+impl Disk for CachedOnly {
+    fn engine_id(&self) -> String {
+        String::new()
+    }
+    fn state(&self) -> crate::sandbox::vm::EngineState {
+        crate::sandbox::vm::EngineState::Sleeping
+    }
+    fn ducky_machine(&self) -> bool {
+        false
+    }
+    fn items(&self, _: usize) -> crate::sandbox::vm::VmResult<Vec<storage::Item>> {
+        Err(crate::sandbox::vm::VmError::Unavailable { op: "storage items" })
+    }
+    fn usage(&self) -> storage::Usage {
+        storage::Usage::default()
+    }
+    fn remove(&self, _: &storage::Item) -> crate::sandbox::vm::VmResult<()> {
+        Err(crate::sandbox::vm::VmError::Unavailable { op: "storage remove" })
+    }
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// `sandbox_storage_usage`: `StorageUsage` from the last measured inventory (`live` false
+/// when read from the cache) and this PC's free space. A figure never measured is 0 and
+/// named in `unknown`.
+fn storage_usage_answer(inv: Option<storage::Inventory>, host_free: u64) -> Value {
+    let mut unknown: Vec<&str> = vec!["host_total_mb"];
+    let mut mb = |name: &'static str, bytes: Option<u64>| match bytes {
+        Some(b) => b / MIB,
+        None => {
+            unknown.push(name);
+            0
+        }
+    };
+    let i = inv.clone();
+    let get = |f: fn(&storage::Inventory) -> Option<u64>| i.as_ref().and_then(f);
+    let layers = get(|i| Some(i.private_layers? + i.shared_layers?));
+    let cache = get(|i| Some(i.build_cache? + i.artifacts?));
+    let usage = json!({
+        "host_free_mb": if host_free == u64::MAX { mb("host_free_mb", None) } else { host_free / MIB },
+        "host_total_mb": 0,
+        "vm_allocated_mb": get(|i| i.usage.allocation).map(|b| b / MIB),
+        "active_data_mb": mb("active_data_mb", get(|i| i.volumes)),
+        "image_layers_mb": mb("image_layers_mb", layers),
+        "shared_layers_mb": mb("shared_layers_mb", get(|i| i.shared_layers)),
+        "cache_mb": mb("cache_mb", cache),
+        "backups_mb": mb("backups_mb", get(|i| i.backups)),
+    });
+    let live = inv.as_ref().is_some_and(|i| i.live);
+    let note = match &inv {
+        None => Some("Ducky's VM hasn't been measured yet; sizes appear once it runs.".to_string()),
+        Some(i) if !i.live => Some(format!("Measured {} s ago; the VM isn't woken to measure again.", (crate::sandbox::compose_preview::now_secs() as f64 - i.at).max(0.0).round())),
+        _ => None,
+    };
+    json!({"ok": true, "usage": usage, "live": live, "measured_at": inv.as_ref().map(|i| i.at), "unknown": unknown, "note": note})
+}
+
+/// The ids each storage preview offers, by preview id: apply takes only these.
+static STORAGE_PREVIEWS: std::sync::Mutex<Vec<(String, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+
+/// `sandbox_storage_preview`: `CleanupPreview` over `storage::preview_cleanup` (only while
+/// the engine is already ready; never started for this).
+#[cfg_attr(not(test), allow(dead_code))]
+fn storage_preview_answer(disk: &dyn Disk, index: &crate::sandbox::resources::Index, kept: &std::sync::Mutex<Vec<(String, Vec<String>)>>) -> Value {
+    let preview = match storage::preview_cleanup(disk, index, &Default::default()) {
+        Ok(preview) => preview,
+        Err(error) => return refusal("disconnected", error, None),
+    };
+    let ids: Vec<String> = preview.remove.iter().map(|(id, _, _)| id.clone()).collect();
+    {
+        let mut all = kept.lock().unwrap_or_else(|p| p.into_inner());
+        all.push((preview.id.clone(), ids));
+        let excess = all.len().saturating_sub(8);
+        all.drain(..excess);
+    }
+    // ponytail: storage::Preview keeps names only, so kind and sizes per item are not known here.
+    let mut items: Vec<Value> = preview.remove.iter().map(|(id, name, _)| json!({"id": id, "kind": "cache", "label": name, "size_mb": 0, "unique_mb": 0, "last_used": 0})).collect();
+    items.extend(preview.retained.iter().map(|(name, why)| json!({"id": format!("kept:{name}"), "kind": "cache", "label": name, "size_mb": 0, "unique_mb": 0, "last_used": 0, "protected": why})));
+    json!({"ok": true, "preview": {"preview_id": preview.id, "items": items, "measured_at": crate::sandbox::compose_preview::now_secs(), "stale": false}, "reclaimable_mb": preview.reclaim.map(|b| b / MIB)})
+}
+
+/// `sandbox_storage_apply(preview_id, ids)`: only ids that preview offered; every other
+/// item of it is protected for this run. An unknown, used or expired preview removes nothing.
+#[cfg_attr(not(test), allow(dead_code))]
+fn storage_apply_answer(args: &Fields, disk: &dyn Disk, index: &crate::sandbox::resources::Index, kept: &std::sync::Mutex<Vec<(String, Vec<String>)>>) -> Value {
+    let preview_id = pick(args, "preview_id");
+    let ids: Vec<String> = args.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+    let offered = {
+        let mut all = kept.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(i) = all.iter().position(|(id, _)| *id == preview_id) else {
+            return refusal("stale_generation", "This cleanup preview was used, expired or never made; nothing was removed.".into(), Some("Preview again."));
+        };
+        all.remove(i).1
+    };
+    if let Some(stray) = ids.iter().find(|id| !offered.contains(id)) {
+        return refusal("invalid", format!("{stray} isn't in that preview; nothing was removed."), Some("Preview again."));
+    }
+    let protect: std::collections::BTreeMap<String, String> = offered.iter().filter(|id| !ids.contains(id)).map(|id| (id.clone(), "not picked".to_string())).collect();
+    match storage::apply_cleanup(storage::Actor::LocalPerson, &preview_id, disk, index, &protect) {
+        Ok(applied) => {
+            let mut outcomes: Vec<Value> = applied.removed.iter().map(|n| json!({"id": n, "state": "removed", "freed_mb": 0})).collect();
+            outcomes.extend(applied.skipped.iter().filter(|(_, why)| why != "not picked").map(|(n, why)| json!({"id": n, "state": "changed", "freed_mb": 0, "error": why})));
+            outcomes.extend(applied.failed.iter().map(|(n, e)| json!({"id": n, "state": "failed", "freed_mb": 0, "error": e})));
+            let store_delta = applied.store_freed.map_or(0, |b| -((b / MIB) as i64));
+            json!({"ok": true, "result": {"outcomes": outcomes, "store_delta_mb": store_delta, "host_free_delta_mb": applied.host_freed.map_or(0, |b| b / MIB)}})
+        }
+        Err(error) if error.contains("preview again") => refusal("stale_generation", error, Some("Preview again.")),
+        Err(error) => refusal("conflict", error, None),
+    }
+}
+
 /// Ducky's Podman, for a confirmed volume delete.
 struct PodmanVolumes;
 
@@ -2864,6 +2991,116 @@ mod tests {
         services.set(Service::Backups, spy);
         for name in ["sandbox_backup", "sandbox_backups", "sandbox_restore_copy", "sandbox_volume_cutover"] {
             let out = call_in(&services, api(), name, fields(&[("row_id", json!("v")), ("generation", json!(1))]), Caller::Remote).await;
+            assert_eq!(out["code"], "forbidden", "{name}: {out}");
+        }
+        assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A ready (or sleeping) engine holding leftovers; records each removal.
+    struct FakeDisk {
+        ready: bool,
+        items: std::sync::Mutex<Vec<storage::Item>>,
+        removed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeDisk {
+        fn with(ready: bool, ids: &[&str]) -> Self {
+            let item = |id: &str| storage::Item { id: id.into(), name: format!("leftover-{id}"), piece: storage::Piece::Artifact, token: None, layers: vec![], bytes: Some(MIB), users: vec![], done: true };
+            FakeDisk { ready, items: std::sync::Mutex::new(ids.iter().map(|id| item(id)).collect()), removed: Default::default() }
+        }
+    }
+
+    impl Disk for FakeDisk {
+        fn engine_id(&self) -> String {
+            "vm-1".into()
+        }
+        fn state(&self) -> crate::sandbox::vm::EngineState {
+            if self.ready { crate::sandbox::vm::EngineState::Ready } else { crate::sandbox::vm::EngineState::Sleeping }
+        }
+        fn ducky_machine(&self) -> bool {
+            true
+        }
+        fn items(&self, _: usize) -> crate::sandbox::vm::VmResult<Vec<storage::Item>> {
+            assert!(self.ready, "a sleeping engine is never listed");
+            Ok(self.items.lock().unwrap().clone())
+        }
+        fn usage(&self) -> storage::Usage {
+            storage::Usage { allocation: Some(64 * MIB), host: None, store: Some(self.items.lock().unwrap().len() as u64 * MIB) }
+        }
+        fn remove(&self, item: &storage::Item) -> crate::sandbox::vm::VmResult<()> {
+            self.removed.lock().unwrap().push(item.id.clone());
+            self.items.lock().unwrap().retain(|i| i.id != item.id);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn usage_never_wakes_a_sleeping_vm() {
+        let dir = scratch("storage-usage");
+        let cache = dir.join("usage.json");
+        std::fs::write(&cache, json!({"machine_allocation": 64 * MIB, "private_layers": 300 * MIB, "shared_layers": 100 * MIB, "volumes": 50 * MIB, "measured_at": 1.0}).to_string()).unwrap();
+        // FakeDisk::items panics when asleep: the inventory must come from the cache.
+        let inv = storage::inventory(&FakeDisk::with(false, &["a"]), &cache, None);
+        let out = storage_usage_answer(inv, 10 * 1024 * MIB);
+        assert_eq!(out["live"], false, "{out}");
+        assert_eq!(out["usage"]["image_layers_mb"], 400);
+        assert_eq!(out["usage"]["shared_layers_mb"], 100);
+        assert_eq!(out["usage"]["active_data_mb"], 50);
+        assert_eq!(out["usage"]["host_free_mb"], 10 * 1024);
+        assert!(out["unknown"].as_array().unwrap().contains(&json!("cache_mb")), "never-measured figures are named: {out}");
+        assert!(body_of("builtin").contains("storage::inventory(&CachedOnly,"), "production reads the cache only");
+        let none = storage_usage_answer(None, u64::MAX);
+        assert!(none["note"].is_string(), "{none}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_removes_only_ids_from_its_preview() {
+        let disk = FakeDisk::with(true, &["a", "b"]);
+        let index = crate::sandbox::resources::Index::new();
+        let kept = std::sync::Mutex::new(Vec::new());
+        let preview = storage_preview_answer(&disk, &index, &kept);
+        let id = preview["preview"]["preview_id"].as_str().unwrap_or_else(|| panic!("{preview}")).to_string();
+        let offered: Vec<&str> = preview["preview"]["items"].as_array().unwrap().iter().filter(|i| i.get("protected").is_none()).filter_map(|i| i["id"].as_str()).collect();
+        assert_eq!(offered, ["a", "b"], "{preview}");
+        let out = storage_apply_answer(&fields(&[("preview_id", json!(id)), ("ids", json!(["a"]))]), &disk, &index, &kept);
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(*disk.removed.lock().unwrap(), ["a"], "only the picked id goes");
+        assert_eq!(out["result"]["outcomes"].as_array().unwrap().len(), 1, "{out}");
+        // An id the preview never offered removes nothing.
+        let again = storage_preview_answer(&disk, &index, &kept);
+        let id = again["preview"]["preview_id"].as_str().unwrap().to_string();
+        let stray = storage_apply_answer(&fields(&[("preview_id", json!(id)), ("ids", json!(["zzz"]))]), &disk, &index, &kept);
+        assert_eq!(stray["code"], "invalid", "{stray}");
+        assert_eq!(disk.removed.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_stale_preview_removes_nothing() {
+        let disk = FakeDisk::with(true, &["a"]);
+        let index = crate::sandbox::resources::Index::new();
+        let kept = std::sync::Mutex::new(Vec::new());
+        let out = storage_apply_answer(&fields(&[("preview_id", json!("old")), ("ids", json!(["a"]))]), &disk, &index, &kept);
+        assert_eq!(out["code"], "stale_generation", "{out}");
+        let preview = storage_preview_answer(&disk, &index, &kept);
+        let id = preview["preview"]["preview_id"].as_str().unwrap().to_string();
+        assert_eq!(storage_apply_answer(&fields(&[("preview_id", json!(id)), ("ids", json!(["a"]))]), &disk, &index, &kept)["ok"], true);
+        let used = storage_apply_answer(&fields(&[("preview_id", json!(id)), ("ids", json!(["a"]))]), &disk, &index, &kept);
+        assert_eq!(used["code"], "stale_generation", "a used preview removes nothing: {used}");
+        assert_eq!(disk.removed.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_cannot_clean_up() {
+        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn spy(_: Arc<Api>, _: &'static str, _: Fields) -> Reply {
+            RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { json!({"ok": true}) })
+        }
+        let mut services = Services::empty();
+        services.set(Service::Storage, spy);
+        for name in ["sandbox_storage_apply", "sandbox_storage_preview", "sandbox_storage_usage"] {
+            let out = call_in(&services, api(), name, fields(&[("preview_id", json!("p")), ("ids", json!(["a"]))]), Caller::Remote).await;
             assert_eq!(out["code"], "forbidden", "{name}: {out}");
         }
         assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst));
