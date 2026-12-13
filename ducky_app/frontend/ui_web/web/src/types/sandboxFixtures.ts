@@ -2,7 +2,9 @@
 // classifier the dashboard uses, and redacted fixtures for every state the dashboard draws.
 // Fixtures hold no real paths, tokens or env values: stand-ins until Ducky-Backend serves them.
 import type {
+  SandboxAnswer,
   SandboxApp,
+  SandboxOs,
   SandboxOverview,
   SandboxPage,
   SandboxRefusal,
@@ -89,6 +91,8 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_network_leave: ["row_ids", "generation"],
   sandbox_processes: ["row_id", "cursor=''"],
   sandbox_clear: ["row_ids", "generation"],
+  sandbox_os_get: ["chat_id=''"],
+  sandbox_os_set: ["os", "chat_id=''"],
   // ActivityPane's RecoveryApi (last-healthy comparison), passed in as props: no page names these.
   sandbox_change_compare: ["project", "service"],
   sandbox_change_propose: ["project", "service", "field"],
@@ -232,6 +236,20 @@ export const SANDBOX_PAGED_ROWS: SandboxReply<SandboxPage<SandboxRow>>[] = [
   { ok: true, generation: 7, items: [fixtureRow({ id: "r1" }), fixtureRow({ id: "r2" })], next_cursor: "c2" },
   { ok: true, generation: 7, items: [fixtureRow({ id: "r3" })], next_cursor: null },
 ];
+
+/** sandbox_os_get on Windows with the VM ready and no OS chosen ("" = this PC). */
+export const SANDBOX_OS_ANSWER: SandboxAnswer<SandboxOs> = {
+  ok: true,
+  os: "",
+  choices: [
+    { id: "ubuntu", label: "Ubuntu" },
+    { id: "debian", label: "Debian" },
+    { id: "fedora", label: "Fedora" },
+    { id: "alpine", label: "Alpine" },
+  ],
+  pc: "windows",
+  vm_ready: true,
+};
 
 /** Legacy shapes the chat context panel and Apps menu still read; must keep type-checking. */
 export const LEGACY_SANDBOX_STATUS: SandboxStatus = {

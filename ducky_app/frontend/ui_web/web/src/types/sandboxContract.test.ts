@@ -7,6 +7,7 @@ import {
   LEGACY_SANDBOX_APP,
   LEGACY_SANDBOX_STATUS,
   SANDBOX_FIXTURES,
+  SANDBOX_OS_ANSWER,
   SANDBOX_PAGED_ROWS,
   SANDBOX_PANEL_METHODS,
   fixtureRow,
@@ -109,6 +110,14 @@ describe("sandbox method list", () => {
   it("compose preview and apply take the chat as a second argument", () => {
     expect(CONTRACT.sandbox_compose_preview).toEqual(["inputs", "chat_id=''"]);
     expect(CONTRACT.sandbox_compose_apply).toEqual(["token", "chat_id=''"]);
+  });
+
+  it("the OS choice methods are in the contract with the chat as the last argument", () => {
+    expect(CONTRACT.sandbox_os_get).toEqual(["chat_id=''"]);
+    expect(CONTRACT.sandbox_os_set).toEqual(["os", "chat_id=''"]);
+    expect(SANDBOX_PANEL_METHODS.sandbox_os_set).toEqual(CONTRACT.sandbox_os_set);
+    expect(SANDBOX_OS_ANSWER.ok && SANDBOX_OS_ANSWER.os).toBe("");
+    expect(SANDBOX_OS_ANSWER.ok && SANDBOX_OS_ANSWER.choices.map((c) => c.id)).not.toContain("pc");
   });
 
   it("lists the mounted tab's methods with panel.rs's params", () => {

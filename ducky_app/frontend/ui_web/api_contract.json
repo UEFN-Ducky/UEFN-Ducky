@@ -1660,6 +1660,13 @@
  "sandbox_open_folder": [
   "conv_id"
  ],
+ "sandbox_os_get": [
+  "chat_id=''"
+ ],
+ "sandbox_os_set": [
+  "os",
+  "chat_id=''"
+ ],
  "sandbox_overview": [],
  "sandbox_pods": [
   "row_id"

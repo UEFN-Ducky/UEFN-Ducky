@@ -1302,6 +1302,20 @@ export type SandboxReply<T> = ({ ok: true; generation: number; version?: number 
 /** A reply from a sandbox method that predates generations (checks, rules, budgets, VM). */
 export type SandboxAnswer<T> = ({ ok: true; generation?: number; version?: number } & T) | SandboxRefusal;
 
+/** One OS the Sandbox tab's picker offers (a Linux box). */
+export interface SandboxOsChoice {
+  id: string;
+  label: string;
+}
+
+/** The chat's chosen sandbox OS; `os` "" = this PC's own OS. */
+export interface SandboxOs {
+  os: string;
+  choices: SandboxOsChoice[];
+  pc: "windows" | "macos" | "linux";
+  vm_ready: boolean;
+}
+
 /** One page of a list; `next_cursor` null = last page. */
 export interface SandboxPage<T> {
   items: T[];
@@ -5219,6 +5233,8 @@ export interface PanelApi {
   sandbox_network_leave?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;
   sandbox_processes?(row_id: string, cursor?: string): Promise<SandboxAnswer<Record<string, unknown>>>;
   sandbox_clear?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;
+  sandbox_os_get?(chat_id?: string): Promise<SandboxAnswer<SandboxOs>>;
+  sandbox_os_set?(os: string, chat_id?: string): Promise<SandboxAnswer<{ os: string }>>;
   /** Per-row caps; a refusal with `ask` is confirmed and sent again with force. */
   sandbox_set_limits?: SetLimits;
   // The person's own clicks (S8.5, S5.4, S3.13, S8.35): panel methods, never agent tools.
