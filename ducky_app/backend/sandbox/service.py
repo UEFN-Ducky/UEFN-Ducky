@@ -541,7 +541,22 @@ def owned_ports(conv_id: str = "") -> set[int]:
         ports.update(int(v) for v in prog.ports.values())
         for pid in prog.run.tree():
             ports.update(listening.get(pid, ()))
+    ports.update(_rust_owned_ports(conv_id))
     return ports
+
+
+def _rust_owned_ports(conv_id: str) -> set[int]:
+    """Ports of the programs Ducky-Backend launched (it runs sandbox_launch now): without them the
+    plugin host's Browser tools refused every sandbox page."""
+    from backend.uefn_plugins.plugin_host import rust
+
+    if not conv_id or not rust.origin():
+        return set()
+    try:
+        got = rust.call("sandbox_call", {"name": "ports", "args": {"conv_id": conv_id}}, timeout=10)
+    except Exception:
+        return set()
+    return {int(p) for p in (got or {}).get("ports") or [] if isinstance(p, int)}
 
 
 def http(conv_id: str, port: int, method: str = "GET", path: str = "/", body: Any = None,

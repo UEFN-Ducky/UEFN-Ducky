@@ -39,7 +39,7 @@ const HTTP_MAX: usize = 200_000;
 const OUTPUT_PAGE: usize = 20_000;
 const MAX_BACKGROUND_RUNS: usize = 50;
 const DEFAULT_MEMORY_MB: f64 = 4096.0;
-const CALLS: [&str; 15] = ["open", "run", "launch", "look", "stop", "clear", "http", "status", "fetch", "clone", "worktree", "setup", "mcp", "relaunch", "output"];
+const CALLS: [&str; 16] = ["open", "run", "launch", "look", "stop", "clear", "http", "status", "fetch", "clone", "worktree", "setup", "mcp", "relaunch", "output", "ports"];
 
 fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -841,6 +841,9 @@ pub async fn call(api: &Arc<Api>, name: &str, args: &Fields) -> Value {
         "open" => open_sandbox(&conv_id).await,
         "run" => run_command(api, &conv_id, &text(args, "command"), &shell, number(args, "timeout_s", 600.0), crate::store::pyjson::truthy(args.get("background").unwrap_or(&Value::Null))).await,
         "output" => Ok(output(&conv_id, &text(args, "session_id"), int("offset"))),
+        // The plugin host's owned_ports (Browser tools) asks here: Rust launches the programs, so
+        // Python's own list is empty and every sandbox page was refused (Dec 13 2026).
+        "ports" => Ok(json!({"ok": true, "ports": owned_ports(&conv_id).await})),
         "launch" => {
             let object = |key: &str| args.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
             let memory_mb = number(args, "memory_mb", DEFAULT_MEMORY_MB) as i64;
