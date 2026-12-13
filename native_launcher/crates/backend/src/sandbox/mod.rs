@@ -13,9 +13,11 @@
 pub mod apparmor;
 pub mod builds;
 pub mod capture;
+pub mod changes;
 pub mod compose_preview;
 pub mod containers;
 pub mod dispatch;
+pub mod events;
 pub mod fetch;
 pub mod gitops;
 pub mod http;
