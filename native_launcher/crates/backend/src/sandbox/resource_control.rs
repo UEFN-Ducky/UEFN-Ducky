@@ -10,8 +10,14 @@
 //! The VM's size is reported apart from the budget: workloads get the lower of the two, less
 //! the guest's own share. Nothing here writes `.wslconfig`: a VM smaller than the budget is
 //! shown as a restriction, never grown.
+//!
+//! Baselines (S8.52): each memory look also keeps every healthy owned service's last healthy
+//! run for the recovery comparison, at most once a minute each, from the look's own numbers
+//! and what its owner already knows ([`Service`]): no engine call of its own.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -19,6 +25,7 @@ use crate::api::socket_watch::TcpRow;
 use crate::api::Api;
 use crate::proc;
 
+use super::changes;
 use super::programs;
 use super::settings::{self, SandboxSettings};
 use super::stats::{Measure, Snapshot, Target};
@@ -167,6 +174,105 @@ pub struct Sources {
     pub podman: fn(&[String]) -> Result<(), String>,
     /// A container's (`memory.max`, `cpu.max`).
     pub cgroup: fn(&str) -> Result<(String, String), String>,
+    /// Every owned stack service now, as its owner knows it (no engine call).
+    pub services: fn() -> Vec<Service>,
+}
+
+/// One owned service as its owner knows it now; the baseline pass reads nothing else.
+#[derive(Clone, Debug, Default)]
+pub struct Service {
+    pub owner: String,
+    pub project: String,
+    pub service: String,
+    /// Its watched row's name in the meter's snapshot.
+    pub row: String,
+    pub running: bool,
+    pub restarting: bool,
+    /// Its health check's answer; `None`: it has none.
+    pub healthy: Option<bool>,
+    /// Seconds since it last started.
+    pub up_secs: u64,
+    pub revision: String,
+    pub image: String,
+    pub memory_mb: u64,
+    pub cpus: f64,
+    /// Config pairs; only their hashes are kept ([`changes::fingerprints`]).
+    pub config: Vec<(String, String)>,
+    pub ports: Vec<u16>,
+    /// The last event that observed it.
+    pub seq: u64,
+}
+
+/// Without a health check, running this long with no restart is healthy.
+pub const SETTLED: Duration = Duration::from_secs(60);
+/// One baseline a minute per service at most.
+pub const BASELINE_EVERY: Duration = Duration::from_secs(60);
+
+impl Service {
+    fn is_healthy(&self) -> bool {
+        self.running && !self.restarting && self.healthy.unwrap_or(self.up_secs >= SETTLED.as_secs())
+    }
+
+    fn key(&self) -> (String, String, String) {
+        (self.owner.clone(), self.project.clone(), self.service.clone())
+    }
+}
+
+/// When each service's baseline was last saved.
+#[derive(Default)]
+pub struct Baselines {
+    saved: HashMap<(String, String, String), Instant>,
+}
+
+pub type Save<'a> = &'a mut dyn FnMut(&str, &str, &str, changes::Snapshot);
+
+impl Baselines {
+    /// Saves each healthy service the look measured, unless it got one in the last minute.
+    /// A failing, restarting or stopped service saves nothing: its last healthy run stays.
+    pub fn pass(&mut self, services: &[Service], snap: &Snapshot, now: Instant, at: &str, save: Save<'_>) {
+        let keys: HashSet<_> = services.iter().map(Service::key).collect();
+        self.saved.retain(|k, _| keys.contains(k));
+        for s in services.iter().filter(|s| s.is_healthy()) {
+            let Some(used) = snap.rows.iter().find(|r| r.name == s.row) else { continue };
+            let k = s.key();
+            if self.saved.get(&k).is_some_and(|t| now.duration_since(*t) < BASELINE_EVERY) {
+                continue;
+            }
+            self.saved.insert(k, now);
+            let pairs: Vec<(&str, &str)> = s.config.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            save(&s.owner, &s.project, &s.service, changes::Snapshot {
+                revision: s.revision.clone(),
+                spec: changes::Spec { image: s.image.clone(), memory_mb: s.memory_mb, cpus: s.cpus },
+                config: changes::fingerprints(&pairs),
+                ports: s.ports.clone(),
+                health: "ok".into(),
+                cpu_pct: used.cpu_percent,
+                memory_used_mb: used.memory_mb,
+                at: at.to_string(),
+                seq: s.seq,
+            });
+        }
+    }
+}
+
+/// One memory look: `measure` gets the budget as given, then the baselines pass reads it.
+#[allow(clippy::too_many_arguments)]
+fn sample(
+    measure: fn(&[Target], bool, Option<Budget>) -> Snapshot,
+    targets: &[Target],
+    with_containers: bool,
+    budget: Option<Budget>,
+    services: &[Service],
+    baselines: &Mutex<Baselines>,
+    now: Instant,
+    save: Save<'_>,
+) -> Snapshot {
+    let snap = measure(targets, with_containers, budget);
+    if !services.is_empty() {
+        let at = crate::skills::memory::iso_now();
+        baselines.lock().unwrap_or_else(|p| p.into_inner()).pass(services, &snap, now, &at, save);
+    }
+    snap
 }
 
 static SOURCES: OnceLock<Sources> = OnceLock::new();
@@ -181,6 +287,7 @@ const NO_VM: &str = "The Linux VM isn't connected yet.";
 /// The watchdog's host on this PC.
 pub struct Monitor {
     api: Arc<Api>,
+    baselines: Mutex<Baselines>,
 }
 
 /// `sandbox.cap_hit`'s kind for a stop; `None` for a socket stop (`tell_socket_stop` counts it).
@@ -232,7 +339,9 @@ impl watchdog::Host for Monitor {
         caps_level() != CapsLevel::Total
     }
     fn snapshot(&self, targets: &[Target], with_containers: bool, budget: Option<Budget>) -> Snapshot {
-        watchdog::live_snapshot(targets, with_containers, budget)
+        let services = SOURCES.get().map(|s| (s.services)()).unwrap_or_default();
+        let mut save = |owner: &str, project: &str, service: &str, s: changes::Snapshot| changes::recovery().save_healthy(owner, project, service, s);
+        sample(watchdog::live_snapshot, targets, with_containers, budget, &services, &self.baselines, Instant::now(), &mut save)
     }
     fn stop(&self, row: &Watched, sentence: &str) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
@@ -271,7 +380,7 @@ impl watchdog::Host for Monitor {
 /// Once at the sandbox's start-up: the watchdog gets its host, programs wake it, and the
 /// saved budgets are read.
 pub fn connect_monitor(api: Arc<Api>) {
-    watchdog::connect(Arc::new(Monitor { api: Arc::clone(&api) }));
+    watchdog::connect(Arc::new(Monitor { api: Arc::clone(&api), baselines: Mutex::default() }));
     programs::connect_watchdog(watchdog::wake);
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         rt.spawn(async move { budget_changed(&api).await });
@@ -338,6 +447,7 @@ mod tests {
     use super::*;
     use crate::sandbox::settings::Budget as Setting;
     use crate::sandbox::stats::Row as Used;
+    use crate::sandbox::stats::{Vm, VmBudget};
     use crate::sandbox::vm::exit::Ended;
     use crate::sandbox::vm::limits;
     use crate::sandbox::watchdog::{Action, Watchdog};
@@ -523,5 +633,101 @@ mod tests {
         assert_eq!(cap_kind(&row("s1/vite", Kind::App), &said(Ended::Cap { mb: 512 })), Some("app"));
         assert_eq!(cap_kind(&row("s1/vite", Kind::App), &said(Ended::Budget { mb: 2048 })), Some("budget"));
         assert_eq!(cap_kind(&row("s1/loop", Kind::Terminal), &watchdog::socket_notice("loop", 2000)), None);
+    }
+
+    fn service(name: &str) -> Service {
+        Service {
+            owner: "chat-1".into(),
+            project: "shop".into(),
+            service: name.into(),
+            row: format!("shop/{name}"),
+            running: true,
+            up_secs: 90,
+            revision: "abc123".into(),
+            image: "postgres:16".into(),
+            memory_mb: 1024,
+            cpus: 1.0,
+            config: vec![("POSTGRES_PASSWORD".into(), "hunter2".into())],
+            ports: vec![5432],
+            seq: 7,
+            ..Service::default()
+        }
+    }
+
+    /// One look at `t`: (service, saved snapshot) for every save it made.
+    fn pass_at(b: &mut Baselines, services: &[Service], used: &[(&str, u64)], t: Instant) -> Vec<(String, changes::Snapshot)> {
+        let mut saved = Vec::new();
+        let snap = Snapshot { rows: used.iter().map(|(n, mb)| Used { name: (*n).into(), memory_mb: *mb, cpu_percent: 12.5, ..Used::default() }).collect(), ..Snapshot::default() };
+        b.pass(services, &snap, t, "2026-12-13T12:00:00Z", &mut |_, _, s, snap| saved.push((s.to_string(), snap)));
+        saved
+    }
+
+    #[test]
+    fn a_healthy_service_gets_a_baseline() {
+        let t0 = Instant::now();
+        let mut settling = service("cache");
+        settling.up_secs = 30;
+        let mut checked = service("api");
+        (checked.up_secs, checked.healthy) = (5, Some(true));
+        let unmeasured = service("worker");
+        let all = [service("db"), settling, checked, unmeasured];
+        let saved = pass_at(&mut Baselines::default(), &all, &[("shop/db", 300), ("shop/cache", 50), ("shop/api", 80)], t0);
+        // db: no check, up 90 s; api: its check says healthy. cache is still settling; worker wasn't measured.
+        assert_eq!(saved.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["db", "api"]);
+        let db = &saved[0].1;
+        assert_eq!((db.revision.as_str(), db.spec.image.as_str(), db.spec.memory_mb, db.spec.cpus), ("abc123", "postgres:16", 1024, 1.0));
+        assert_eq!((db.ports.clone(), db.health.as_str(), db.memory_used_mb, db.cpu_pct, db.seq), (vec![5432], "ok", 300, 12.5, 7));
+        assert_eq!(db.at, "2026-12-13T12:00:00Z");
+        // Config is kept as hashes only.
+        assert_eq!(db.config, changes::fingerprints(&[("POSTGRES_PASSWORD", "hunter2")]));
+        assert!(!serde_json::to_string(db).unwrap().contains("hunter2"));
+    }
+
+    #[test]
+    fn a_failing_service_never_overwrites_its_baseline() {
+        let (t0, mut b) = (Instant::now(), Baselines::default());
+        let used = [("shop/db", 300)];
+        assert_eq!(pass_at(&mut b, &[service("db")], &used, t0).len(), 1);
+        let later = t0 + Duration::from_secs(300);
+        let mut failing = service("db");
+        failing.healthy = Some(false);
+        let mut restarting = service("db");
+        restarting.restarting = true;
+        let mut stopped = service("db");
+        stopped.running = false;
+        for s in [failing, restarting, stopped] {
+            assert!(pass_at(&mut b, &[s], &used, later).is_empty());
+        }
+        // Back to health: saved again.
+        assert_eq!(pass_at(&mut b, &[service("db")], &used, later).len(), 1);
+    }
+
+    #[test]
+    fn baselines_are_saved_at_most_once_a_minute() {
+        let (t0, mut b) = (Instant::now(), Baselines::default());
+        let (all, used) = ([service("db")], [("shop/db", 300)]);
+        let at = |secs| pass_at(&mut Baselines::default(), &all, &used, t0 + Duration::from_secs(secs)).len();
+        assert_eq!(at(0), 1, "a fresh store saves at once");
+        let counts: Vec<usize> = [0, 5, 30, 59, 60, 61, 119, 120].into_iter().map(|s| pass_at(&mut b, &all, &used, t0 + Duration::from_secs(s)).len()).collect();
+        assert_eq!(counts, [1, 0, 0, 0, 1, 0, 0, 1]);
+        // A service that left is forgotten: back, it saves at once.
+        assert!(pass_at(&mut b, &[], &used, t0 + Duration::from_secs(121)).is_empty());
+        assert_eq!(pass_at(&mut b, &all, &used, t0 + Duration::from_secs(122)).len(), 1);
+    }
+
+    fn echo_budget(_: &[Target], _: bool, budget: Option<Budget>) -> Snapshot {
+        let budget = budget.map(|b| VmBudget { memory_mb: b.memory_mb, cpus: b.cpus });
+        Snapshot { vm: Some(Vm { memory_mb: 0, cpu_percent: 0.0, budget, label: String::new() }), ..Snapshot::default() }
+    }
+
+    #[test]
+    fn the_snapshot_passes_its_budget_on() {
+        let b = Mutex::default();
+        let mut save = |_: &str, _: &str, _: &str, _: changes::Snapshot| panic!("no services: nothing saved");
+        let given = Some(Budget { memory_mb: 4096, cpus: 4 });
+        let snap = sample(echo_budget, &[], false, given, &[], &b, Instant::now(), &mut save);
+        assert_eq!(snap.vm.and_then(|vm| vm.budget), Some(VmBudget { memory_mb: 4096, cpus: 4 }));
+        let snap = sample(echo_budget, &[], false, None, &[], &b, Instant::now(), &mut save);
+        assert_eq!(snap.vm.and_then(|vm| vm.budget), None);
     }
 }
