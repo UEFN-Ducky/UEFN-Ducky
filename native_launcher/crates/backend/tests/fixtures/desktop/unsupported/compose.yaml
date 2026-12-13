@@ -1,0 +1,8 @@
+# Options Ducky refuses: each line is one the preflight must name.
+services:
+  api:
+    image: ${PYTHON_IMAGE:?}
+    privileged: true
+    network_mode: host
+    pid: host
+    volumes: ["/:/host"]

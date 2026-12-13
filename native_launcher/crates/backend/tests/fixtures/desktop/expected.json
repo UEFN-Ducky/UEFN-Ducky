@@ -1,0 +1,7 @@
+{
+  "data_hash": "sha256:350fd9db3068e95f2c738ab36cb4d1767bfa553a82a83ca6aa57a02655b904f2",
+  "order_42": {
+    "v1": "{\"api\":1,\"id\":42,\"item\":\"bread\",\"qty\":6,\"total_cents\":1350}",
+    "v2": "{\"api\":2,\"currency\":\"USD\",\"id\":42,\"item\":\"bread\",\"qty\":6,\"total_cents\":1350}"
+  }
+}

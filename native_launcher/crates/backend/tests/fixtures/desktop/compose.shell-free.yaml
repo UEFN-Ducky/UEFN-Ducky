@@ -1,0 +1,8 @@
+# The shell-free variant: the Python services run on distroless (no /bin/sh); health checks are exec form.
+services:
+  db:
+    image: ${SHELLFREE_IMAGE:?}
+  api:
+    image: ${SHELLFREE_IMAGE:?}
+  seed:
+    image: ${SHELLFREE_IMAGE:?}

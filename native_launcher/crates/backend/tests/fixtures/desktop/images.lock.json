@@ -1,0 +1,30 @@
+{
+  "revision": 1,
+  "read": "2026-12-13",
+  "images": {
+    "PYTHON_IMAGE": {
+      "ref": "docker.io/library/python:3.12.8-alpine3.21",
+      "index": "sha256:ba13ef990f6e5d13014e9e8d04c02a8fdb0fe53d6dccf6e19147f316e6cc3a84",
+      "platforms": {
+        "linux/amd64": "sha256:7e3e920185fe2394c1f10fe5a76321ab8788fe2c3bcc0103ec80e0a6befd8804",
+        "linux/arm64": "sha256:43aded817cb202cde449d13282a0f7ac39abfa765f1604ba4956e9b26a1eaa52"
+      }
+    },
+    "WEB_IMAGE": {
+      "ref": "docker.io/nginxinc/nginx-unprivileged:1.27.3-alpine",
+      "index": "sha256:9e7238f579a54582263a960d1b0094b4a3ecce641342eda3f8e2ff82b1703d2b",
+      "platforms": {
+        "linux/amd64": "sha256:f042501615ab350cdc89294ae55d914f517c3a0b2ec53498fa8ac6404a985668",
+        "linux/arm64": "sha256:7a72474688da613f6ba77a986ecc67c0a7e0b45be1bd7e52b5d8bf17a8d5ac24"
+      }
+    },
+    "SHELLFREE_IMAGE": {
+      "ref": "gcr.io/distroless/python3-debian12:nonroot",
+      "index": "sha256:7d1042ce588ab97019fe95c24ffca7bc5a82ccdac572511d5e09bda4435c89c5",
+      "platforms": {
+        "linux/amd64": "sha256:0f8ca62dea61023c1fe02e445bd154ee02b2d97aec377f965ae3c641ec838e61",
+        "linux/arm64": "sha256:6aeda548d0fb86066eba0a2d928ce548d9a10c896fdf473199b58ed2a14f32f7"
+      }
+    }
+  }
+}

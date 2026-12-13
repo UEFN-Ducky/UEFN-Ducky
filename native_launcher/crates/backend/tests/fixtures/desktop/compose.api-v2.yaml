@@ -1,0 +1,5 @@
+# The second API version: only `api` changes; the data and order values stay.
+services:
+  api:
+    environment:
+      API_VERSION: "2"

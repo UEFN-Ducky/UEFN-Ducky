@@ -1,0 +1,57 @@
+# Ducky's desktop test project (S8.50): web -> api -> db, one localhost endpoint.
+# Image variables come from images.lock.json (support.rs `Run::env`); runs on Docker and Podman.
+name: ${DUCKY_FIXTURE_NS:?}
+services:
+  db:
+    image: ${PYTHON_IMAGE:?}
+    entrypoint: ["python3"]
+    command: ["/app/db.py"]
+    volumes: ["data:/data", "./db:/app:ro"]
+    networks: [private]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7000/healthz')"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+  api:
+    image: ${PYTHON_IMAGE:?}
+    entrypoint: ["python3"]
+    command: ["/app/app.py"]
+    environment:
+      API_VERSION: "1"
+      DB_URL: http://db:7000
+    volumes: ["./api:/app:ro"]
+    networks: [private]
+    depends_on:
+      db: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+  web:
+    image: ${WEB_IMAGE:?}
+    volumes: ["./web/default.conf:/etc/nginx/conf.d/default.conf:ro"]
+    ports: ["127.0.0.1:${DUCKY_FIXTURE_PORT:?}:8080"]
+    networks: [private, edge]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+  # `--profile seed` loads seed/orders.json; SEED_FILE=/seed/recovery/orders.json restores the backup.
+  seed:
+    profiles: ["seed"]
+    image: ${PYTHON_IMAGE:?}
+    entrypoint: ["python3"]
+    command: ["/app/db.py", "--seed", "${SEED_FILE:-/seed/orders.json}"]
+    volumes: ["data:/data", "./db:/app:ro", "./seed:/seed:ro"]
+    networks: [private]
+networks:
+  private: {internal: true}
+  edge: {}
+volumes:
+  data:
+    name: ${DUCKY_FIXTURE_NS:?}-data

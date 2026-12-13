@@ -1,0 +1,6 @@
+[
+  {"id": 99, "item": "reed", "qty": 12, "unit_cents": 40},
+  {"id": 42, "item": "bread", "qty": 6, "unit_cents": 225},
+  {"id": 7, "item": "pond", "qty": 1, "unit_cents": 12000},
+  {"id": 1, "item": "duck", "qty": 2, "unit_cents": 350}
+]

@@ -1,0 +1,5 @@
+# The failing health variant: api answers 500 on /healthz, so web never starts.
+services:
+  api:
+    environment:
+      FAIL_HEALTH: "1"
