@@ -1,8 +1,8 @@
 //! Restart and idle cost (S9.26): repeated create, update, stop and remove cycles, idle exit,
-//! leak attribution, bounded history, budgets and cleanup. Fixture cases need no engine; the
-//! `soak_live_*` cases (ignored) drive a real engine and run only in the final test phase.
+//! leak attribution, bounded history, budgets and cleanup. Fixture and driver cases need no
+//! engine; the `soak_live_*` cases (ignored, final test phase only) drive Ducky itself: its
+//! backend, stack and job tools, idle stop and inventory (see the live section).
 //!
-//! Wire into the harness with `#[path = "desktop_cases/soak.rs"] mod soak;` in desktop_cases.rs.
 //! Filters: see `FILTERS` (`cargo test -p backend --test desktop_cases soak_`).
 
 use std::collections::BTreeSet;
@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use super::support::*;
 
 /// Every filter the harness runs; `soak_filters_each_match_cases` rejects a zero-test match.
-pub const FILTERS: &[&str] = &["soak_", "soak_judge_", "soak_idle_", "soak_store_", "soak_budget_", "soak_live_"];
+pub const FILTERS: &[&str] = &["soak_", "soak_judge_", "soak_idle_", "soak_store_", "soak_budget_", "soak_driver_", "soak_live_"];
 pub const CYCLES: usize = 50;
 /// First and last ten settled samples are compared.
 pub const WARM: usize = 10;
@@ -595,21 +595,551 @@ fn soak_filters_each_match_cases() {
     }
 }
 
-// ---- live cases: a real engine, final test phase only ----
+// ---- live cases: the final test phase only ----
+//
+// The default driver is Ducky itself: the case starts this build's `Ducky-Backend --port 0`
+// with the run's own home and app data, opens one made-up chat over `/mcp` and calls what an
+// agent calls: `sandbox_stack_up` (check, then start with its revision), `sandbox_service_action`
+// jobs, `sandbox_job_status`, `sandbox_job_cancel`, `sandbox_stack_down`, `sandbox_inventory`,
+// and `ducky_health` for the VM's state. It never starts an engine of its own; dropping the
+// driver clears only its chat's sandbox. A missing backend or an unknown tool fails the case.
+//
+// The raw-engine path is the S9.25 reference only: `DUCKY_SOAK_REFERENCE=1` with
+// `DUCKY_FIXTURE_ENGINE=docker|podman` (`DUCKY_FIXTURE_ENGINE` alone does not switch).
+//
+// Environment: `DUCKY_SOAK_BACKEND` (backend binary, default this build's), `DUCKY_SOAK_MINUTES`
+// (idle window, default 120; less is partial), `DUCKY_SOAK_EVERY_S` (default 60),
+// `DUCKY_SOAK_IDLE_MINUTES` (Ducky's idle stop, default 10), `DUCKY_SOAK_OUT` (evidence).
 
-/// The value of `var`, or an explicit skip. `DUCKY_SOAK_REQUIRE=1` turns a skip into a failure.
-fn need(case: &str, var: &str) -> Option<String> {
-    match std::env::var(var) {
-        Ok(v) if !v.is_empty() => Some(v),
-        _ => {
-            assert!(std::env::var_os("DUCKY_SOAK_REQUIRE").is_none(), "{case}: needs {var}");
-            eprintln!("SKIP {case}: set {var}");
-            None
+const STEP: Duration = Duration::from_secs(300);
+/// One tool call that answers at once.
+const CALL: Duration = Duration::from_secs(120);
+/// A stack's first `up` (the machine and images may download) or a job's end.
+const UP: Duration = Duration::from_secs(15 * 60);
+const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "interrupted", "uncertain"];
+
+fn env_var(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn env_u64(k: &str, d: u64) -> u64 {
+    env_var(k).and_then(|v| v.trim().parse().ok()).unwrap_or(d)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Driver {
+    Ducky,
+    /// The raw-engine reference (S9.25): the program named by `DUCKY_FIXTURE_ENGINE`.
+    Engine(String),
+}
+
+/// Ducky unless the reference is asked for; the reference needs the engine variable.
+pub fn driver_from(reference: Option<&str>, engine: Option<&str>) -> Result<Driver, String> {
+    if !reference.is_some_and(|r| !matches!(r.trim(), "" | "0")) {
+        return Ok(Driver::Ducky);
+    }
+    match engine.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(e) => Ok(Driver::Engine(e.into())),
+        None => Err("the reference path (DUCKY_SOAK_REFERENCE) needs DUCKY_FIXTURE_ENGINE=docker|podman".into()),
+    }
+}
+
+fn driver() -> Driver {
+    driver_from(env_var("DUCKY_SOAK_REFERENCE").as_deref(), env_var("DUCKY_FIXTURE_ENGINE").as_deref()).unwrap_or_else(|e| panic!("{e}"))
+}
+
+// -- the Ducky driver: HTTP and MCP
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Answer {
+    Ok,
+    /// The tool said no, with a reason.
+    Refused,
+    /// No tool answer: transport error, unknown tool, protocol error. Never a refusal or a skip.
+    Broken,
+}
+
+#[derive(Debug)]
+pub struct Reply {
+    pub tool: String,
+    pub answer: Answer,
+    pub text: String,
+    pub value: Value,
+}
+
+impl Reply {
+    fn broken(tool: &str, why: String) -> Reply {
+        Reply { tool: tool.into(), answer: Answer::Broken, text: why, value: Value::Null }
+    }
+
+    /// Reads a JSON-RPC answer to `tools/call`.
+    pub fn from_rpc(tool: &str, rpc: &Value) -> Reply {
+        if let Some(error) = rpc.get("error").filter(|e| e.is_object()) {
+            return Reply::broken(tool, format!("JSON-RPC error: {error}"));
+        }
+        let Some(result) = rpc.get("result").filter(|r| r.is_object()) else {
+            return Reply::broken(tool, format!("no result: {rpc}"));
+        };
+        let text = result["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let lower = text.to_ascii_lowercase();
+        let answer = if lower.contains("unknown tool") || lower.contains("tool not found") || lower.contains("no such tool") || value["code"] == "unknown_tool" {
+            Answer::Broken
+        } else if result["isError"] == true || value["ok"] == false || value.get("error").is_some_and(|e| !e.is_null() && e != "") {
+            Answer::Refused
+        } else {
+            Answer::Ok
+        };
+        Reply { tool: tool.into(), answer, text, value }
+    }
+
+    #[track_caller]
+    pub fn ok(self) -> Reply {
+        match self.answer {
+            Answer::Ok => self,
+            Answer::Broken => panic!("{} is broken (missing tool, unknown tool or no answer): {}", self.tool, self.text),
+            Answer::Refused => panic!("{} refused: {}", self.tool, self.text),
         }
     }
 }
 
-const STEP: Duration = Duration::from_secs(300);
+pub struct Http {
+    pub status: u16,
+    pub session: Option<String>,
+    /// The body, or the last `data:` event of an event stream.
+    pub body: String,
+}
+
+/// Reads a whole HTTP/1.1 answer (requests say `Connection: close`).
+pub fn parse_http(raw: &[u8]) -> Result<Http, String> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("no end of headers")?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let mut lines = head.lines();
+    let status = lines.next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse().ok()).ok_or("no status line")?;
+    let headers: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+    let header = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+    let mut body = raw[split + 4..].to_vec();
+    if header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+        body = dechunk(&body).ok_or("broken chunked body")?;
+    }
+    let mut body = String::from_utf8_lossy(&body).into_owned();
+    if header("content-type").is_some_and(|t| t.contains("event-stream")) {
+        body = body.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).filter(|d| !d.is_empty()).last().unwrap_or_default().to_string();
+    }
+    Ok(Http { status, session: header("mcp-session-id"), body })
+}
+
+fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let eol = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size = usize::from_str_radix(String::from_utf8_lossy(&rest[..eol]).split(';').next()?.trim(), 16).ok()?;
+        rest = &rest[eol + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(rest.get(..size)?);
+        rest = rest.get(size + 2..)?;
+    }
+}
+
+fn post_mcp(port: u16, headers: &[(&str, &str)], body: &str, limit: Duration) -> Result<Http, String> {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(limit)).map_err(|e| e.to_string())?;
+    let mut req = format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n", body.len());
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    parse_http(&raw)
+}
+
+static RPC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_id() -> u64 {
+    RPC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The backend binary: `DUCKY_SOAK_BACKEND`, else this build's. Missing is a failure, never a skip.
+pub fn backend_exe_from(named: Option<PathBuf>, built: Option<&str>) -> Result<PathBuf, String> {
+    let exe = named.or_else(|| built.map(PathBuf::from)).ok_or("no Ducky-Backend binary: run through `cargo test -p backend` or set DUCKY_SOAK_BACKEND")?;
+    if exe.is_file() {
+        Ok(exe)
+    } else {
+        Err(format!("Ducky-Backend not found at {}", exe.display()))
+    }
+}
+
+/// Variable names the backend never inherits (logins and keys of the person running the tests).
+const SECRET_HINTS: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "API_KEY", "CREDENTIAL", "AUTH", "COOKIE", "SESSION", "ANTHROPIC_", "OPENAI_", "GITHUB_", "AWS_", "AZURE_", "GOOGLE_", "DOCKER_"];
+
+/// The real backend in the run's own folder, with one made-up chat's MCP session and sandbox.
+/// Dropping it clears that chat's sandbox (only its own), then stops the backend.
+pub struct Ducky {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    port: u16,
+    session: String,
+    pub conv: String,
+    pub work: PathBuf,
+}
+
+impl Ducky {
+    pub fn start(run: &Run) -> Ducky {
+        let exe = backend_exe_from(std::env::var_os("DUCKY_SOAK_BACKEND").map(PathBuf::from), option_env!("CARGO_BIN_EXE_Ducky-Backend")).unwrap_or_else(|e| panic!("{e}"));
+        let home = run.root.join("ducky");
+        let (local, roaming, tmp) = (home.join("local"), home.join("roaming"), home.join("tmp"));
+        for d in [&local, &roaming, &tmp] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut cmd = Command::new(&exe);
+        for (k, _) in std::env::vars_os() {
+            let upper = k.to_string_lossy().to_ascii_uppercase();
+            if SECRET_HINTS.iter().any(|s| upper.contains(s)) {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd.args(["--port", "0"])
+            .env("DUCKY_TESTS_ISOLATED_APPDATA", "1")
+            .env("DUCKY_MCP_PUBLISH", "off")
+            .env("DUCKY_WORKFLOW_SCHEDULER", "off")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("LOCALAPPDATA", &local)
+            .env("APPDATA", &roaming)
+            .env("XDG_DATA_HOME", &local)
+            .env("XDG_CONFIG_HOME", &roaming)
+            .env("XDG_CACHE_HOME", tmp.join("cache"))
+            .env("TMP", &tmp)
+            .env("TEMP", &tmp)
+            .env("TMPDIR", &tmp)
+            .current_dir(&home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = cmd.spawn().unwrap_or_else(|e| panic!("start {}: {e}", exe.display()));
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Keeps reading after the hello, so the backend never blocks on a full pipe.
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let port = loop {
+            let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("Ducky-Backend said no hello within 60 s");
+            };
+            let Ok(hello) = serde_json::from_str::<Value>(&line) else { continue };
+            if hello["t"] == "hello" {
+                match hello["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0) {
+                    Some(port) => break port,
+                    None => {
+                        let _ = child.kill();
+                        panic!("Ducky-Backend's hello has no port: {line}");
+                    }
+                }
+            }
+        };
+        let mut ducky = Ducky { child, stdin, port, session: String::new(), conv: format!("soak-{}", run.ns), work: PathBuf::new() };
+        ducky.session = ducky.open().unwrap_or_else(|e| panic!("MCP session on Ducky-Backend: {e}"));
+        let open = ducky.call("sandbox_open", json!({}), UP).ok();
+        ducky.work = open.value["work"].as_str().map(PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {}", open.text));
+        ducky
+    }
+
+    fn rpc(&self, session: Option<&str>, msg: &Value, limit: Duration) -> Result<(Value, Option<String>), String> {
+        let identity = json!({"conv_id": self.conv, "agent_id": self.conv, "run_id": format!("desktop-soak-{}", self.conv)}).to_string();
+        let headers: Vec<(&str, &str)> = match session {
+            Some(s) => vec![("mcp-session-id", s)],
+            None => vec![("x-ducky-identity", identity.as_str())],
+        };
+        let r = post_mcp(self.port, &headers, &msg.to_string(), limit).map_err(|e| format!("POST /mcp: {e}"))?;
+        if r.status >= 400 {
+            return Err(format!("POST /mcp: HTTP {} {}", r.status, r.body));
+        }
+        let v = if r.body.trim().is_empty() { Value::Null } else { serde_json::from_str(&r.body).map_err(|e| format!("POST /mcp: {e}: {}", r.body))? };
+        Ok((v, r.session))
+    }
+
+    fn open(&self) -> Result<String, String> {
+        let init = json!({"jsonrpc": "2.0", "id": next_id(), "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "desktop-soak", "version": "1"}}});
+        let (answer, session) = self.rpc(None, &init, CALL)?;
+        let session = session.filter(|s| !s.is_empty()).ok_or_else(|| format!("initialize gave no session: {answer}"))?;
+        self.rpc(Some(&session), &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), CALL)?;
+        Ok(session)
+    }
+
+    /// Calls `tool`; never panics (see [`Reply::ok`]).
+    pub fn call(&self, tool: &str, args: Value, limit: Duration) -> Reply {
+        let msg = json!({"jsonrpc": "2.0", "id": next_id(), "method": "tools/call", "params": {"name": tool, "arguments": args}});
+        let reply = match self.rpc(Some(&self.session), &msg, limit) {
+            Ok((v, _)) => Reply::from_rpc(tool, &v),
+            Err(why) => Reply::broken(tool, why),
+        };
+        eprintln!("soak: {tool} -> {:?}: {}", reply.answer, reply.text.chars().take(400).collect::<String>());
+        reply
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+impl Drop for Ducky {
+    fn drop(&mut self) {
+        if !self.session.is_empty() {
+            let _ = self.call("sandbox_clear", json!({}), STEP);
+        }
+        drop(self.stdin.take()); // the backend's normal stop
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end && matches!(self.child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// -- the Ducky driver: the fixture as a stack, and what Ducky reports
+
+/// Fills `${VAR}` and `${VAR:?}`; `${VAR:-default}` stays for compose (stacks run with a cleared
+/// environment, so the files carry every value).
+pub fn render(text: &str, vars: &[(String, String)]) -> String {
+    vars.iter().fold(text.to_string(), |out, (k, v)| out.replace(&format!("${{{k}:?}}"), v).replace(&format!("${{{k}}}"), v))
+}
+
+/// A stack name Ducky accepts (`^[a-z0-9][a-z0-9-]{0,30}$`), unique to the run.
+fn stack_name(run: &Run) -> String {
+    format!("soak{}", run.port)
+}
+
+/// Copies the fixture into `work/<stack>` with its v1 and v2 files; returns them relative to the sandbox.
+fn stage(d: &Ducky, run: &Run, stack: &str) -> (String, String) {
+    let dest = d.work.join(stack);
+    for f in ["api/app.py", "db/db.py", "web/default.conf", "seed/orders.json", "seed/recovery/orders.json"] {
+        std::fs::create_dir_all(dest.join(f).parent().unwrap()).unwrap();
+        std::fs::copy(dir().join(f), dest.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+    }
+    let mut vars = run.env(&lock(), native_platform().unwrap());
+    vars.iter_mut().filter(|(k, _)| k == "DUCKY_FIXTURE_NS").for_each(|(_, v)| *v = stack.into());
+    let v1 = render(&read("compose.yaml"), &vars);
+    let v2 = v1.replace("API_VERSION: \"1\"", "API_VERSION: \"2\"");
+    assert!(!v1.contains("${DUCKY_") && v1 != v2, "the fixture's compose.yaml changed shape");
+    std::fs::write(dest.join("compose.yaml"), v1).unwrap();
+    std::fs::write(dest.join("compose.v2.yaml"), v2).unwrap();
+    (format!("work/{stack}/compose.yaml"), format!("work/{stack}/compose.v2.yaml"))
+}
+
+fn stack_up(d: &Ducky, file: &str, stack: &str) {
+    let check = d.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    let revision = check.value["revision"].as_str().unwrap_or_else(|| panic!("sandbox_stack_up gave no revision: {}", check.text)).to_string();
+    d.call("sandbox_stack_up", json!({"file": file, "name": stack, "revision": revision}), UP).ok();
+}
+
+fn action(d: &Ducky, stack: &str, service: &str, what: &str) -> Reply {
+    d.call("sandbox_service_action", json!({"name": format!("{stack}/{service}"), "action": what}), UP).ok()
+}
+
+/// The job an action started, followed to its end: its last phase.
+fn wait_job(d: &Ducky, r: &Reply) -> String {
+    let Some(id) = r.value["job_id"].as_i64() else {
+        return r.value["phase"].as_str().unwrap_or_else(|| panic!("{} gave no job_id or phase: {}", r.tool, r.text)).to_string();
+    };
+    let end = Instant::now() + UP;
+    loop {
+        let s = d.call("sandbox_job_status", json!({"id": id.to_string()}), CALL).ok();
+        let phase = s.value["phase"].as_str().unwrap_or_default().to_string();
+        if TERMINAL.contains(&phase.as_str()) {
+            return phase;
+        }
+        assert!(Instant::now() < end, "job {id} still `{phase}` after {UP:?}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// An interrupted start (the caller gives up on `sandbox_stack_up`) and a cancelled job (S6.18).
+fn interrupted_and_cancelled(d: &Ducky, file: &str, stack: &str) {
+    let check = d.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    let revision = check.value["revision"].as_str().unwrap_or_default();
+    let cut = d.call("sandbox_stack_up", json!({"file": file, "name": stack, "revision": revision}), Duration::from_secs(2));
+    eprintln!("soak: interrupted start answered {:?}", cut.answer);
+    d.call("sandbox_stack_down", json!({"name": stack}), UP).ok();
+    stack_up(d, file, stack);
+    let restart = action(d, stack, "api", "restart");
+    // ponytail: the action may finish before the cancel lands; a refusal then means "already done".
+    if let Some(id) = restart.value["job_id"].as_i64() {
+        let cancel = d.call("sandbox_job_cancel", json!({"id": id}), CALL);
+        assert_ne!(cancel.answer, Answer::Broken, "sandbox_job_cancel: {}", cancel.text);
+    }
+    let phase = wait_job(d, &restart);
+    assert!(["succeeded", "cancelled", "interrupted"].contains(&phase.as_str()), "restart ended `{phase}`");
+    d.call("sandbox_stack_down", json!({"name": stack}), UP).ok();
+}
+
+/// The objects in an answer that look like inventory rows: a `kind` and an id or name.
+fn inventory_rows(v: &Value, out: &mut Vec<Value>) {
+    match v {
+        Value::Object(m) => {
+            if m.get("kind").is_some_and(Value::is_string) && (m.contains_key("id") || m.contains_key("name")) {
+                out.push(v.clone());
+            }
+            m.values().for_each(|x| inventory_rows(x, out));
+        }
+        Value::Array(a) => a.iter().for_each(|x| inventory_rows(x, out)),
+        _ => {}
+    }
+}
+
+/// One sample from Ducky's own inventory and the backend process; volumes are the kept items.
+/// ponytail: the inventory's first page; a run of one stack fits in it.
+fn ducky_sample(d: &Ducky, root: &Path, at: Duration) -> (Sample, Vec<String>) {
+    let inv = d.call("sandbox_inventory", json!({}), CALL).ok();
+    let mut rows = Vec::new();
+    inventory_rows(&inv.value, &mut rows);
+    let (backend_bytes, handles, threads) = backend_counts(d.pid());
+    let mut s = Sample { at, backend_bytes, handles, threads, disk_bytes: dir_bytes(root), ..Sample::default() };
+    let mut kept = Vec::new();
+    for r in &rows {
+        let kind = r["kind"].as_str().unwrap_or_default();
+        let id = format!("{kind}:{}", r["id"].as_str().or_else(|| r["name"].as_str()).unwrap_or_default());
+        let state = ["state", "status"].iter().find_map(|k| r[*k].as_str()).unwrap_or_default().to_ascii_lowercase();
+        if kind == "volume" {
+            kept.push(id.clone());
+        } else if state.starts_with("running") || state == "up" || state.starts_with("up ") {
+            s.processes += 1;
+        }
+        s.owned.push(id);
+    }
+    (s, kept)
+}
+
+pub fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    match v {
+        Value::Object(m) => m.get(key).or_else(|| m.values().find_map(|x| find_key(x, key))),
+        Value::Array(a) => a.iter().find_map(|x| find_key(x, key)),
+        _ => None,
+    }
+}
+
+/// The idle check's event sources and the key in Ducky's health answer that carries each
+/// (`sandbox_vm` is `vm::idle::health_snapshot`; the others are not exposed on main yet).
+pub const SOURCES: &[(&str, &str)] = &[("VM state", "sandbox_vm"), ("background sampling", "sampler_ticks"), ("engine calls", "engine_calls"), ("watchdog", "watchdog")];
+
+/// Sources the health answer does not carry: named in the result, never passed.
+pub fn unmeasured(health: &Value) -> Vec<&'static str> {
+    SOURCES.iter().filter(|(_, k)| find_key(health, k).is_none()).map(|(name, _)| *name).collect()
+}
+
+/// The idle verdict: a measured pass is a pass; anything unmeasured is not.
+pub fn verdict(idle: Result<Duration, String>, unmeasured: &[&str]) -> Result<Duration, String> {
+    let took = idle?;
+    if unmeasured.is_empty() {
+        Ok(took)
+    } else {
+        Err(format!("unmeasured, not passed: {}", unmeasured.join(", ")))
+    }
+}
+
+pub fn vm_running(health: &Value) -> Option<bool> {
+    find_key(health, "sandbox_vm")?["state"].as_str().map(|s| matches!(s, "ready" | "starting" | "stopping"))
+}
+
+/// What changed between two health answers, as idle events at `t`.
+pub fn health_events(prev: &Value, now: &Value, t: Duration) -> Vec<(Duration, Ev)> {
+    let mut out = Vec::new();
+    match (vm_running(prev), vm_running(now)) {
+        (Some(true), Some(false)) => out.push((t, Ev::VmExit)),
+        (Some(false), Some(true)) => out.push((t, Ev::VmStart)),
+        _ => {}
+    }
+    let count = |v: &Value, k: &str| find_key(v, k).and_then(Value::as_u64);
+    for (k, ev) in [("sampler_ticks", Ev::SamplerTick), ("engine_calls", Ev::EngineCall)] {
+        if let (Some(a), Some(b)) = (count(prev, k), count(now, k)) {
+            if b > a {
+                out.push((t, ev));
+            }
+        }
+    }
+    if find_key(now, "watchdog").is_some_and(|w| matches!(w, Value::Bool(false)) || w.as_str() == Some("off")) {
+        out.push((t, Ev::WatchdogOff));
+    }
+    out
+}
+
+fn ducky_cycles(run: &Run, began: Instant) -> (Vec<Sample>, Vec<String>, u32) {
+    let d = Ducky::start(run);
+    let stack = stack_name(run);
+    let (v1, v2) = stage(&d, run, &stack);
+    let (mut samples, mut kept) = (Vec::new(), BTreeSet::new());
+    for i in 0..CYCLES {
+        stack_up(&d, &v1, &stack);
+        stack_up(&d, &v2, &stack);
+        for service in ["web", "api", "db"] {
+            let stop = action(&d, &stack, service, "stop");
+            assert_eq!(wait_job(&d, &stop), "succeeded", "cycle {i}: stop {service}");
+        }
+        d.call("sandbox_stack_down", json!({"name": stack}), UP).ok();
+        if i % 10 == 5 {
+            interrupted_and_cancelled(&d, &v1, &stack);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let (s, k) = ducky_sample(&d, &run.root, began.elapsed());
+        kept.extend(k);
+        samples.push(s);
+    }
+    (samples, kept.into_iter().collect(), d.pid())
+}
+
+struct IdleRun {
+    samples: Vec<Sample>,
+    kept: Vec<String>,
+    idle: Result<Duration, String>,
+    unmeasured: Vec<&'static str>,
+}
+
+fn ducky_idle(run: &Run, minutes: u64, every: Duration) -> IdleRun {
+    let d = Ducky::start(run);
+    let stack = stack_name(run);
+    let (v1, _) = stage(&d, run, &stack);
+    let began = Instant::now();
+    let mut events = Vec::new();
+    stack_up(&d, &v1, &stack);
+    events.push((began.elapsed(), Ev::Start(stack.clone())));
+    d.call("sandbox_stack_down", json!({"name": stack}), UP).ok();
+    events.push((began.elapsed(), Ev::Stop(stack.clone())));
+    let mut prev = d.call("ducky_health", json!({}), CALL).ok().value;
+    let missing = unmeasured(&prev);
+    let (mut samples, mut kept) = (Vec::new(), BTreeSet::new());
+    let end = began + Duration::from_secs(minutes * 60);
+    while Instant::now() < end {
+        // Every sample reopens the inventory: once the VM is gone that must not wake the engine.
+        let (s, k) = ducky_sample(&d, &run.root, began.elapsed());
+        events.push((s.at, Ev::InventoryOpen));
+        kept.extend(k);
+        samples.push(s);
+        let now = d.call("ducky_health", json!({}), CALL).ok().value;
+        events.extend(health_events(&prev, &now, began.elapsed()));
+        prev = now;
+        std::thread::sleep(every);
+    }
+    let grace = Duration::from_secs(env_u64("DUCKY_SOAK_IDLE_MINUTES", 10) * 60);
+    IdleRun { samples, kept: kept.into_iter().collect(), idle: idle_check(&events, grace), unmeasured: missing }
+}
+
+// -- the raw-engine reference (S9.25)
 
 fn compose(engine: &str, run: &Run, files: &[&str], args: &[&str], limit: Duration) -> Result<Output, String> {
     let mut c = Command::new(engine);
@@ -657,7 +1187,7 @@ fn backend_counts(pid: u32) -> (u64, u64, u64) {
     (out.map_or(0, |o| num(&String::from_utf8_lossy(&o.stdout)) << 10), 0, 0)
 }
 
-fn live_sample(engine: &str, run: &Run, pid: Option<u32>, at: Duration) -> Sample {
+fn engine_sample(engine: &str, run: &Run, pid: Option<u32>, at: Duration) -> Sample {
     let label = format!("label=com.docker.compose.project={}", run.ns);
     let ids = |args: &[&str]| -> Vec<String> {
         let out = run_for(Command::new(engine).args(args), Duration::from_secs(60)).unwrap();
@@ -671,6 +1201,43 @@ fn live_sample(engine: &str, run: &Run, pid: Option<u32>, at: Duration) -> Sampl
         disk_bytes: dir_bytes(&run.root), ..Sample::default() }
 }
 
+fn backend_pid() -> Option<u32> {
+    env_var("DUCKY_SOAK_BACKEND_PID").and_then(|p| p.trim().parse().ok())
+}
+
+fn engine_cycles(engine: &str, run: &Run, began: Instant) -> Vec<Sample> {
+    let _down = Down(engine, run);
+    let mut samples = Vec::new();
+    for i in 0..CYCLES {
+        ok("create", compose(engine, run, &["compose.yaml"], &["up", "-d", "--wait"], STEP));
+        ok("update", compose(engine, run, &["compose.yaml", "compose.api-v2.yaml"], &["up", "-d", "--wait"], STEP));
+        ok("stop", compose(engine, run, &["compose.yaml"], &["stop"], STEP));
+        ok("remove", compose(engine, run, &["compose.yaml"], &["down", "-v"], STEP));
+        if i % 10 == 5 {
+            // Interrupted start, then cancel: the cut-off `up` may or may not have finished.
+            let _ = compose(engine, run, &["compose.yaml"], &["up", "-d"], Duration::from_secs(2));
+            ok("cancel", compose(engine, run, &["compose.yaml"], &["down", "-v", "--remove-orphans"], STEP));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        samples.push(engine_sample(engine, run, backend_pid(), began.elapsed()));
+    }
+    samples
+}
+
+fn engine_idle(engine: &str, run: &Run, minutes: u64, every: Duration) -> Vec<Sample> {
+    let _down = Down(engine, run);
+    ok("create", compose(engine, run, &["compose.yaml"], &["up", "-d", "--wait"], STEP));
+    ok("remove", compose(engine, run, &["compose.yaml"], &["down", "-v"], STEP));
+    let began = Instant::now();
+    let end = began + Duration::from_secs(minutes * 60);
+    let mut samples = Vec::new();
+    while Instant::now() < end {
+        samples.push(engine_sample(engine, run, backend_pid(), began.elapsed()));
+        std::thread::sleep(every);
+    }
+    samples
+}
+
 /// Measured evidence goes to `DUCKY_SOAK_OUT`, one file per case and machine.
 fn keep_evidence(case: &str, v: &Value) {
     let Some(out) = std::env::var_os("DUCKY_SOAK_OUT") else { return };
@@ -679,66 +1246,125 @@ fn keep_evidence(case: &str, v: &Value) {
     std::fs::write(Path::new(&out).join(format!("{case}-{host}.json")), serde_json::to_string_pretty(v).unwrap()).unwrap();
 }
 
-fn backend_pid() -> Option<u32> {
-    std::env::var("DUCKY_SOAK_BACKEND_PID").ok().and_then(|p| p.parse().ok())
-}
-
-/// 50 create, update, stop and remove cycles, with interrupted starts cancelled, on a real
-/// engine. Needs `DUCKY_FIXTURE_ENGINE`; `DUCKY_SOAK_BACKEND_PID` adds backend memory, handles
-/// and threads.
+/// 50 create, update, stop and remove cycles with an interrupted start and a cancelled job
+/// every tenth, through Ducky's stack and job tools (or the raw-engine reference).
 #[test]
-#[ignore = "soak: 50 real cycles with an engine"]
+#[ignore = "soak: 50 cycles through Ducky"]
 fn soak_live_restart_cycles_leave_no_orphans() {
     let case = "soak_live_restart_cycles_leave_no_orphans";
-    let Some(engine) = need(case, "DUCKY_FIXTURE_ENGINE") else { return };
-    let run = Run::new();
-    let _down = Down(&engine, &run);
-    let (pid, began) = (backend_pid(), Instant::now());
-    let mut samples = Vec::new();
-    for i in 0..CYCLES {
-        ok("create", compose(&engine, &run, &["compose.yaml"], &["up", "-d", "--wait"], STEP));
-        ok("update", compose(&engine, &run, &["compose.yaml", "compose.api-v2.yaml"], &["up", "-d", "--wait"], STEP));
-        ok("stop", compose(&engine, &run, &["compose.yaml"], &["stop"], STEP));
-        ok("remove", compose(&engine, &run, &["compose.yaml"], &["down", "-v"], STEP));
-        if i % 10 == 5 {
-            // Interrupted start, then cancel: the cut-off `up` may or may not have finished.
-            let _ = compose(&engine, &run, &["compose.yaml"], &["up", "-d"], Duration::from_secs(2));
-            ok("cancel", compose(&engine, &run, &["compose.yaml"], &["down", "-v", "--remove-orphans"], STEP));
-        }
-        std::thread::sleep(Duration::from_secs(2));
-        samples.push(live_sample(&engine, &run, pid, began.elapsed()));
-    }
-    let findings = judge(&samples, &[]);
-    keep_evidence(case, &json!({"seconds": began.elapsed().as_secs(), "backend_pid": pid, "cycles": CYCLES,
-        "findings": format!("{findings:?}"), "samples": samples.iter().map(Sample::to_json).collect::<Vec<_>>(),
-        "unchecked": ["VM state", "engine calls per refresh"]}));
-    assert_eq!(findings, vec![], "{case}");
+    let (run, began) = (Run::new(), Instant::now());
+    let (driver, (samples, kept, pid)) = match driver() {
+        Driver::Ducky => ("ducky", {
+            let (s, k, pid) = ducky_cycles(&run, began);
+            (s, k, Some(pid))
+        }),
+        Driver::Engine(engine) => ("reference", (engine_cycles(&engine, &run, began), Vec::new(), backend_pid())),
+    };
+    let keep: Vec<&str> = kept.iter().map(String::as_str).collect();
+    let findings = judge(&samples, &keep);
+    keep_evidence(case, &json!({"driver": driver, "seconds": began.elapsed().as_secs(), "backend_pid": pid, "cycles": CYCLES,
+        "kept": kept, "findings": format!("{findings:?}"), "samples": samples.iter().map(Sample::to_json).collect::<Vec<_>>(),
+        "unmeasured": ["VM memory", "engine calls per refresh"]}));
+    assert_eq!(findings, vec![], "{case} ({driver})");
 }
 
-/// The project idles stopped for `DUCKY_SOAK_MINUTES` (default 120; less is a partial run)
-/// sampled every `DUCKY_SOAK_EVERY_S` (default 60): nothing owned stays, nothing grows.
+/// Stopped for `DUCKY_SOAK_MINUTES` (default 120; less is partial), sampled every
+/// `DUCKY_SOAK_EVERY_S`: nothing owned stays, nothing grows, the VM exits by the idle grace
+/// plus 60 s, no sampling or engine wakeup after that, the watchdog stays on while needed.
 #[test]
-#[ignore = "soak: two-hour idle window with an engine"]
+#[ignore = "soak: two-hour idle window through Ducky"]
 fn soak_live_idle_window_stays_flat() {
     let case = "soak_live_idle_window_stays_flat";
-    let Some(engine) = need(case, "DUCKY_FIXTURE_ENGINE") else { return };
-    let env_u64 = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (minutes, every) = (env_u64("DUCKY_SOAK_MINUTES", 120), Duration::from_secs(env_u64("DUCKY_SOAK_EVERY_S", 60).max(1)));
     let run = Run::new();
-    let _down = Down(&engine, &run);
-    ok("create", compose(&engine, &run, &["compose.yaml"], &["up", "-d", "--wait"], STEP));
-    ok("remove", compose(&engine, &run, &["compose.yaml"], &["down", "-v"], STEP));
-    let (pid, began) = (backend_pid(), Instant::now());
-    let end = began + Duration::from_secs(minutes * 60);
-    let mut samples = Vec::new();
-    while Instant::now() < end {
-        samples.push(live_sample(&engine, &run, pid, began.elapsed()));
-        std::thread::sleep(every);
+    let (driver, r) = match driver() {
+        Driver::Ducky => ("ducky", ducky_idle(&run, minutes, every)),
+        Driver::Engine(engine) => {
+            let samples = engine_idle(&engine, &run, minutes, every);
+            ("reference", IdleRun { samples, kept: Vec::new(), idle: Err("not measured on the reference path".into()), unmeasured: vec!["VM state", "background sampling", "engine calls", "watchdog"] })
+        }
+    };
+    let keep: Vec<&str> = r.kept.iter().map(String::as_str).collect();
+    let findings = judge(&r.samples, &keep);
+    let idle = verdict(r.idle.clone(), &r.unmeasured);
+    keep_evidence(case, &json!({"driver": driver, "minutes": minutes, "partial": minutes < 120, "every_s": every.as_secs(),
+        "findings": format!("{findings:?}"), "idle": format!("{:?}", r.idle), "unmeasured": r.unmeasured, "verdict": format!("{idle:?}"),
+        "samples": r.samples.iter().map(Sample::to_json).collect::<Vec<_>>(), "unchecked": ["panel visible vs hidden"]}));
+    assert!(r.samples.len() <= history_cap(HISTORY_WINDOW, every) + 1, "history bounded by the 24-hour window");
+    assert_eq!(findings, vec![], "{case} ({driver})");
+    if driver == "ducky" {
+        idle.unwrap_or_else(|e| panic!("{case}: {e}"));
     }
-    let findings = judge(&samples, &[]);
-    assert!(samples.len() <= history_cap(HISTORY_WINDOW, every) + 1, "history bounded by the 24-hour window");
-    keep_evidence(case, &json!({"minutes": minutes, "partial": minutes < 120, "every_s": every.as_secs(),
-        "findings": format!("{findings:?}"), "samples": samples.iter().map(Sample::to_json).collect::<Vec<_>>(),
-        "unchecked": ["VM exit at idle grace + 60 s", "panel visible vs hidden", "engine wakeups on inventory reopen"]}));
-    assert_eq!(findings, vec![], "{case}");
+}
+
+// -- plain checks of the driver (no backend, no engine)
+
+#[test]
+fn soak_driver_defaults_to_ducky() {
+    assert_eq!(driver_from(None, None), Ok(Driver::Ducky));
+    assert_eq!(driver_from(None, Some("podman")), Ok(Driver::Ducky), "the engine variable alone does not switch");
+    assert_eq!(driver_from(Some("0"), Some("docker")), Ok(Driver::Ducky));
+}
+
+#[test]
+fn soak_driver_reference_path_needs_the_variable() {
+    assert!(driver_from(Some("1"), None).unwrap_err().contains("DUCKY_FIXTURE_ENGINE"));
+    assert!(driver_from(Some("1"), Some("  ")).is_err());
+    assert_eq!(driver_from(Some("1"), Some("docker")), Ok(Driver::Engine("docker".into())));
+}
+
+#[test]
+fn soak_driver_missing_backend_is_a_failure() {
+    assert!(backend_exe_from(None, None).unwrap_err().contains("Ducky-Backend"));
+    let gone = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-such-Ducky-Backend.exe");
+    assert!(backend_exe_from(Some(gone), None).unwrap_err().contains("not found"));
+    let run = Run::new();
+    let exe = run.root.join("Ducky-Backend");
+    std::fs::write(&exe, "").unwrap();
+    assert_eq!(backend_exe_from(None, exe.to_str()), Ok(exe));
+}
+
+#[test]
+fn soak_driver_unknown_tool_reads_as_broken() {
+    let rpc = |text: &str, is_error: bool| json!({"result": {"content": [{"type": "text", "text": text}], "isError": is_error}});
+    assert_eq!(Reply::from_rpc("sandbox_stack_up", &rpc("Unknown tool: sandbox_stack_up", true)).answer, Answer::Broken);
+    assert_eq!(Reply::from_rpc("sandbox_stack_up", &rpc(r#"{"ok": false, "code": "unknown_tool", "error": "x"}"#, true)).answer, Answer::Broken);
+    assert_eq!(Reply::from_rpc("t", &json!({"error": {"code": -32601, "message": "no"}})).answer, Answer::Broken);
+    assert_eq!(Reply::from_rpc("t", &json!({"id": 1})).answer, Answer::Broken);
+    assert_eq!(Reply::from_rpc("t", &rpc(r#"{"ok": false, "error": "over_budget"}"#, true)).answer, Answer::Refused);
+    let fine = Reply::from_rpc("sandbox_stack_up", &rpc(r#"{"ok": true, "revision": "r1"}"#, false));
+    assert_eq!((fine.answer, fine.value["revision"].as_str()), (Answer::Ok, Some("r1")));
+    let broken = Reply::from_rpc("sandbox_job_cancel", &rpc("Unknown tool: sandbox_job_cancel", true));
+    let why = std::panic::catch_unwind(|| broken.ok()).unwrap_err();
+    let why = why.downcast_ref::<String>().unwrap();
+    assert!(why.contains("sandbox_job_cancel") && why.contains("broken"), "{why}");
+}
+
+#[test]
+fn soak_driver_unexposed_event_source_reads_as_unmeasured() {
+    let health = json!({"ok": true, "sandbox_vm": {"state": "stopped", "containers": 0}});
+    assert_eq!(unmeasured(&health), vec!["background sampling", "engine calls", "watchdog"]);
+    assert!(verdict(Ok(t(30)), &unmeasured(&health)).unwrap_err().contains("unmeasured, not passed: background sampling"));
+    assert_eq!(verdict(Ok(t(30)), &[]), Ok(t(30)));
+    assert_eq!(verdict(Err("late".into()), &[]), Err("late".into()));
+    assert_eq!(unmeasured(&json!({})).len(), SOURCES.len(), "nothing exposed, nothing measured");
+    // Exposed sources turn into idle events.
+    let a = json!({"x": {"sandbox_vm": {"state": "ready"}, "sampler_ticks": 4, "engine_calls": 9, "watchdog": true}});
+    let b = json!({"x": {"sandbox_vm": {"state": "stopped"}, "sampler_ticks": 5, "engine_calls": 9, "watchdog": "off"}});
+    assert!(unmeasured(&a).is_empty());
+    assert_eq!(health_events(&a, &b, t(7)), vec![(t(7), Ev::VmExit), (t(7), Ev::SamplerTick), (t(7), Ev::WatchdogOff)]);
+    assert_eq!(health_events(&b, &a, t(8)), vec![(t(8), Ev::VmStart)]);
+}
+
+#[test]
+fn soak_driver_renders_the_fixture_for_a_stack() {
+    let vars = vec![("DUCKY_FIXTURE_NS".to_string(), "soak1".to_string()), ("PYTHON_IMAGE".to_string(), "py@sha256:1".to_string())];
+    let out = render("name: ${DUCKY_FIXTURE_NS:?}\nimage: ${PYTHON_IMAGE}\nseed: ${SEED_FILE:-/seed/orders.json}\n", &vars);
+    assert_eq!(out, "name: soak1\nimage: py@sha256:1\nseed: ${SEED_FILE:-/seed/orders.json}\n");
+    let run = Run::new();
+    let name = stack_name(&run);
+    assert!(name.len() <= 31 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'), "{name}");
+    let full = render(&read("compose.yaml"), &run.env(&lock(), native_platform().unwrap()));
+    assert!(!full.contains("${DUCKY_") && !full.contains("_IMAGE:?}"), "every variable but the seed default is filled");
+    assert!(full.contains("API_VERSION: \"1\""), "the v2 file is made by changing this line");
 }
