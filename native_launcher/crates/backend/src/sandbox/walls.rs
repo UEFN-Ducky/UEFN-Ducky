@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 // Every file under `walls/` is one of these; `every_walls_file_is_a_declared_module` checks.
 pub mod bwrap; // the AppImage's bubblewrap first on MXC's PATH (S5.3)
 pub mod denials; // what a traced run's walls denied (S3.9)
+pub mod drives; // a drive letter per walled Windows sandbox (S1.18b)
 pub mod environment; // secrets out of the walled child's environment (S2.7)
 pub mod git; // a sandbox's worktree grants (S3.2)
 pub mod git_command; // Ducky's own git in a sandbox folder, walled or in the VM box (S3.8, S6.10)
@@ -327,13 +328,24 @@ fn real_profile() -> Result<toolchains::Profile, String> {
 pub fn rules(owner: &str) -> Result<Policy, String> {
     let os = Os::host().ok_or_else(|| level::NO_WALLS_OS.to_string())?;
     let sandbox = super::paths::sandbox_dir(owner, false)?;
+    rules_at(os, owner, &sandbox, None)
+}
+
+/// `owner`'s rules for `sandbox`, on its leased drive letters when `letters` is set.
+fn rules_at(os: Os, owner: &str, sandbox: &Path, letters: Option<windows::Letters>) -> Result<Policy, String> {
     let profile = real_profile()?;
-    let path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    // ponytail: no `found` folders (MXC's available_tools_policy) yet; PATH and known homes cover the usual toolchains.
-    let tools = toolchains::toolchain_grants(os, &path, &profile, &[], &[super::paths::root()], |p| p.exists());
+    // On its letters a Windows sandbox reads its toolchains from the tools letter (S1.18), never
+    // the profile; without them, PATH and the known homes.
+    let tools = if letters.is_some() {
+        Vec::new()
+    } else {
+        let path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        // ponytail: no `found` folders (MXC's available_tools_policy) yet; PATH and known homes cover the usual toolchains.
+        toolchains::toolchain_grants(os, &path, &profile, &[], &[super::paths::root()], |p| p.exists())
+    };
     // The person's Allow is the only switch (the same read as the badge, `sandbox::native_walls`).
     let local_servers = super::local_servers::allowed(owner);
-    rules_in(os, &sandbox, &profile.home, &tools, owner, local_servers, git::git_paths(&sandbox))
+    rules_in(os, sandbox, &profile.home, &tools, owner, local_servers, git::git_paths(sandbox), letters)
 }
 
 /// [`rules`] with every input given: the OS branch, plus that sandbox's git grants. The build
@@ -346,10 +358,11 @@ pub fn rules_in(
     owner: &str,
     local_servers: bool,
     git: git::GitPaths,
+    letters: Option<windows::Letters>,
 ) -> Result<Policy, String> {
     let container = policy::container_name(owner, level::backend(os));
     let mut p = match os {
-        Os::Windows => windows::win_rules(sandbox, home, toolchains, &container, local_servers),
+        Os::Windows => windows::win_rules_on(sandbox, home, toolchains, &container, local_servers, letters),
         Os::Mac => macos::mac_rules(sandbox, home, toolchains, &container),
         Os::Linux => linux::linux_rules(sandbox, home, toolchains, &container),
     };
@@ -366,6 +379,126 @@ pub fn rules_in(
     // Too big for the rules variable: refuse now, not inside the helper.
     policy::to_json(&p)?;
     Ok(p)
+}
+
+// ---- one walled launch on its drive letters (S1.18f) ---------------------------------------
+
+/// The variables Windows rewrites in a walled child to `<LOCALAPPDATA>\Packages\sandbox.{guid}\AC…`,
+/// a folder it never makes: they must be set again at the start of the walled command.
+pub const REASSERT: [&str; 3] = ["LOCALAPPDATA", "TEMP", "TMP"];
+
+/// The drive letters one walled run holds: dropping it gives them back.
+pub struct Held {
+    letters: Option<windows::Letters>,
+    #[allow(dead_code)] // held only so dropping it gives the letters back
+    leases: Vec<drives::Lease>,
+}
+
+impl Held {
+    pub fn letters(&self) -> Option<windows::Letters> {
+        self.letters
+    }
+}
+
+/// Lease `sandbox`'s letters on Windows: its own, the tools', and the shared build folder's when
+/// it builds there. `take(path, shared)` leases one folder. Elsewhere nothing is leased. A refusal
+/// (`drives::NO_LETTER`) comes back before anything starts; letters already taken go back.
+pub fn hold_with(os: Os, sandbox: &Path, mut take: impl FnMut(&Path, bool) -> Result<drives::Lease, String>) -> Result<Held, String> {
+    if os != Os::Windows {
+        return Ok(Held { letters: None, leases: Vec::new() });
+    }
+    let own = take(sandbox, false)?;
+    let tools = take(&super::paths::tools_root(), true)?;
+    let target = super::paths::cargo_target_root();
+    let build = if super::paths::build_folder(sandbox) == target { Some(take(&target, true)?) } else { None };
+    let letters = match (own.letter(), tools.letter()) {
+        (Some(sandbox), Some(tools)) => Some(windows::Letters { sandbox, tools, build: build.as_ref().and_then(|b| b.letter()) }),
+        _ => None,
+    };
+    Ok(Held { letters, leases: [Some(own), Some(tools), build].into_iter().flatten().collect() })
+}
+
+/// [`hold_with`] on this PC's letters.
+pub fn hold(os: Os, sandbox: &Path) -> Result<Held, String> {
+    hold_with(os, sandbox, |path, shared| {
+        if !shared {
+            drives::lease(path)
+        } else if path == super::paths::tools_root() {
+            drives::tools()
+        } else {
+            drives::build()
+        }
+    })
+}
+
+/// One walled start, ready to spawn: start `wrap.program wrap.args` in `cwd` with exactly `env`
+/// (plus `wrap.env`), and keep this value alive until the process exits: it holds the letters.
+pub struct WalledLaunch {
+    pub wrap: Wrap,
+    /// The working folder, on the sandbox's letter on Windows.
+    pub cwd: PathBuf,
+    pub env: std::collections::BTreeMap<String, String>,
+    /// [`REASSERT`]'s values, to set again inside the walls (empty off Windows letters).
+    pub reassert: Vec<(String, String)>,
+    held: Held,
+}
+
+impl WalledLaunch {
+    pub fn letters(&self) -> Option<windows::Letters> {
+        self.held.letters()
+    }
+}
+
+/// The pure assembly of a [`WalledLaunch`] from rules built for `held`'s letters.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_on(
+    sandbox: &Path,
+    policy: Policy,
+    held: Held,
+    exe: PathBuf,
+    argv: &[String],
+    cwd: &Path,
+    extra: &serde_json::Map<String, serde_json::Value>,
+    inherit: &Inherit,
+) -> WalledLaunch {
+    let letters = held.letters();
+    let cwd = letters.map_or_else(|| cwd.to_path_buf(), |l| drives::spell(l.sandbox, sandbox, cwd));
+    let env = super::paths::sandbox_env_on(sandbox, extra, letters);
+    let reassert = if letters.is_some() {
+        REASSERT.iter().filter_map(|key| env.get(*key).map(|value| (key.to_string(), value.clone()))).collect()
+    } else {
+        Vec::new()
+    };
+    let wrap = wrapper::Wrapper { exe, policy }.wrap(argv, &inherit.env_keep, inherit.pidfile.clone(), inherit.trace);
+    WalledLaunch { wrap, cwd, env, reassert, held }
+}
+
+/// `argv` started walled in `cwd` inside `owner`'s sandbox: the letters leased (Windows), the
+/// rules built on them, the folder and environment spelled on them. `NO_LETTER` and every other
+/// refusal come back before anything starts.
+pub fn launch(
+    owner: &str,
+    argv: &[String],
+    cwd: &Path,
+    extra: &serde_json::Map<String, serde_json::Value>,
+    inherit: &Inherit,
+) -> Result<WalledLaunch, String> {
+    let os = Os::host().ok_or_else(|| level::NO_WALLS_OS.to_string())?;
+    let sandbox = super::paths::sandbox_dir(owner, false)?;
+    let held = hold(os, &sandbox)?;
+    let policy = rules_at(os, owner, &sandbox, held.letters())?;
+    let exe = std::env::current_exe().map_err(|e| format!("Ducky could not find its own program: {e}"))?;
+    Ok(launch_on(&sandbox, policy, held, exe, argv, cwd, extra, inherit))
+}
+
+/// A sandbox is going away: remove the `Packages\sandbox.*` folders Windows left in it.
+pub fn teardown(sandbox: &Path) {
+    drives::sweep(sandbox);
+}
+
+/// Ducky is closing: unmap every drive letter it made.
+pub fn shutdown() {
+    drives::release_all();
 }
 
 // ---- connecting the walls at startup -------------------------------------------------------
@@ -736,7 +869,7 @@ mod tests {
         let home = PathBuf::from(if cfg!(windows) { r"C:\Users\p" } else { "/home/p" });
         let extra = git::GitPaths { rw: vec![PathBuf::from("/repo/.git/objects")], ro: vec![PathBuf::from("/repo/.git")] };
         for os in OS_ALL {
-            let p = rules_in(os, &sandbox, &home, &[], "walls-link-chat", false, extra.clone()).unwrap();
+            let p = rules_in(os, &sandbox, &home, &[], "walls-link-chat", false, extra.clone(), None).unwrap();
             assert_eq!(p.container, policy::container_name("walls-link-chat", level::backend(os)));
             assert!(p.rw.contains(&super::super::paths::build_folder(&sandbox)), "{os:?}: S3.11 build folder");
             assert!(!p.rw.contains(&super::super::paths::cargo_target_root()), "{os:?}: never the shared target root");
@@ -753,7 +886,7 @@ mod tests {
     fn allow_rules(os: Os, allowed: bool) -> Policy {
         let sandbox = super::super::paths::root().join("walls-allow-chat");
         let home = PathBuf::from(if cfg!(windows) { r"C:\Users\p" } else { "/home/p" });
-        rules_in(os, &sandbox, &home, &[], "walls-allow-chat", allowed, git::GitPaths::default()).unwrap()
+        rules_in(os, &sandbox, &home, &[], "walls-allow-chat", allowed, git::GitPaths::default(), None).unwrap()
     }
 
     #[test]
@@ -791,5 +924,107 @@ mod tests {
         let got = mcp_launch(launch, w);
         assert_eq!(got.program, PathBuf::from("/ducky"));
         assert_eq!(got.env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["A", wrapper::POLICY_ENV]);
+    }
+
+    // ---- S1.18f: a walled Windows launch on its drive letter ----
+
+    /// Letters without `subst`: `used` are the PC's own, `maps` what was mapped.
+    #[derive(Default)]
+    struct FakeDos {
+        used: Vec<char>,
+        maps: std::collections::HashMap<char, PathBuf>,
+    }
+
+    impl drives::Dos for FakeDos {
+        fn used(&self) -> Vec<char> {
+            self.used.iter().copied().chain(self.maps.keys().copied()).collect()
+        }
+        fn target(&self, letter: char) -> Option<PathBuf> {
+            self.maps.get(&letter).cloned()
+        }
+        fn map(&mut self, letter: char, path: &Path) -> Result<(), String> {
+            self.maps.insert(letter, path.to_path_buf());
+            Ok(())
+        }
+        fn unmap(&mut self, letter: char) {
+            self.maps.remove(&letter);
+        }
+    }
+
+    fn fake_drives(pc: &[char], free: &[char]) -> std::sync::Arc<drives::Drives> {
+        drives::Drives::new(Box::new(FakeDos { used: pc.to_vec(), ..Default::default() }), free.to_vec(), std::time::Duration::ZERO)
+    }
+
+    fn letter_sandbox(chat: &str) -> PathBuf {
+        super::super::paths::root().join(chat)
+    }
+
+    fn walled(sandbox: &Path, held: Held) -> WalledLaunch {
+        let home = PathBuf::from(r"C:\Users\p");
+        let policy = rules_in(Os::Windows, sandbox, &home, &[], "walls-letter-chat", false, git::GitPaths::default(), held.letters()).unwrap();
+        let argv = vec!["npm".to_string(), "ci".to_string()];
+        launch_on(sandbox, policy, held, "/ducky".into(), &argv, &sandbox.join("work"), &serde_json::Map::new(), &Inherit::default())
+    }
+
+    #[test]
+    fn a_walled_windows_launch_runs_on_its_letter() {
+        let drives = fake_drives(&['C'], &['S', 'T', 'U']);
+        let sandbox = letter_sandbox("walls-letter-chat");
+        let held = hold_with(Os::Windows, &sandbox, |p, shared| drives.lease(p, None, shared)).unwrap();
+        let letters = held.letters().expect("letters");
+        assert_eq!((letters.sandbox, letters.tools), ('S', 'T'));
+        let run = walled(&sandbox, held);
+        let on_s = |p: &str| p.to_ascii_uppercase().starts_with("S:");
+        assert!(on_s(&run.cwd.to_string_lossy()), "folder {:?}", run.cwd);
+        for key in REASSERT {
+            assert!(on_s(&run.env[key]), "{key}={}", run.env[key]);
+        }
+        assert_eq!(run.reassert.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), REASSERT, "set again in the child");
+        let rules = policy::from_json(&run.wrap.env[0].1).unwrap();
+        assert!(rules.rw.iter().any(|p| on_s(&p.to_string_lossy())), "rules name the letter: {:?}", rules.rw);
+        for listed in &rules.list {
+            assert!(listed == &sandbox || !sandbox.starts_with(listed), "{listed:?} is a parent of the sandbox");
+        }
+        assert_eq!(run.wrap.args[..4], ["sandbox-exec", "--", "npm", "ci"]);
+    }
+
+    #[test]
+    fn no_free_letter_refuses_and_starts_nothing() {
+        let drives = fake_drives(&['S'], &['S']);
+        let mut asked = 0;
+        let held = hold_with(Os::Windows, &letter_sandbox("walls-full-chat"), |p, shared| {
+            asked += 1;
+            drives.lease(p, None, shared)
+        });
+        assert!(held.err().expect("refused").starts_with(drives::NO_LETTER));
+        assert_eq!(asked, 1, "nothing more is leased, built or started after the refusal");
+    }
+
+    #[test]
+    fn the_lease_ends_with_the_process() {
+        let drives = fake_drives(&[], &['S', 'T']);
+        let (a, b) = (letter_sandbox("walls-lease-a"), letter_sandbox("walls-lease-b"));
+        let take = |p: &Path, shared: bool| drives.lease(p, None, shared);
+        let running = walled(&a, hold_with(Os::Windows, &a, take).unwrap());
+        assert!(hold_with(Os::Windows, &b, take).is_err(), "A's letter is held while A runs");
+        drop(running);
+        let next = hold_with(Os::Windows, &b, take).unwrap();
+        assert_eq!(next.letters().map(|l| l.sandbox), Some('S'), "A's exit gave its letter back");
+    }
+
+    #[test]
+    fn macos_and_linux_launches_are_unchanged() {
+        let sandbox = letter_sandbox("walls-unix-chat");
+        for os in [Os::Mac, Os::Linux] {
+            let held = hold_with(os, &sandbox, |_, _| panic!("no letter off Windows")).unwrap();
+            assert!(held.letters().is_none());
+            let home = PathBuf::from("/home/p");
+            let policy = rules_in(os, &sandbox, &home, &[], "walls-unix-chat", false, git::GitPaths::default(), None).unwrap();
+            let cwd = sandbox.join("work");
+            let run = launch_on(&sandbox, policy, held, "/ducky".into(), &["ls".to_string()], &cwd, &serde_json::Map::new(), &Inherit::default());
+            assert_eq!(run.cwd, cwd);
+            assert_eq!(run.env, super::super::paths::sandbox_env(&sandbox, &serde_json::Map::new()));
+            assert!(run.reassert.is_empty());
+        }
     }
 }
