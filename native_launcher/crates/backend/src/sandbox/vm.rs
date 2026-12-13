@@ -47,12 +47,17 @@ pub use contracts::*;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
 
+use super::settings::Budget as BudgetRow;
+use caps::{CapsCache, CapsFacts, CapsLevel, Host};
 use engine::{Driver, Os, VmEngine};
+use guest::{BoxReady, BoxSpec};
 
 // ---------------------------------------------------------------- the real engine
 
@@ -74,12 +79,49 @@ pub struct Vm {
     os: Os,
     leases: Mutex<(u64, HashMap<u64, (OwnerKey, idle::Hold)>)>,
     safety: Mutex<Map<String, Value>>,
+    /// Machine starts this run made: the boot key while the engine reports no boot id.
+    boots: AtomicU64,
 }
 
 impl Vm {
     pub fn new(engine: Arc<VmEngine>) -> Arc<Vm> {
         let os = engine.os();
-        Arc::new(Vm { engine, os, leases: Mutex::new((0, HashMap::new())), safety: Mutex::new(Map::new()) })
+        Arc::new(Vm { engine, os, leases: Mutex::new((0, HashMap::new())), safety: Mutex::new(Map::new()), boots: AtomicU64::new(0) })
+    }
+
+    /// This boot of the machine, for `CapsCache`: a restarted machine gets a new key.
+    pub fn boot_key(&self) -> String {
+        format!("start-{}", self.boots.load(Ordering::SeqCst))
+    }
+
+    /// `ensure_ready` (blocking), counting a start this run made.
+    // ponytail: one extra machine probe per call to see whether it was up; drop it once the engine reports a boot id.
+    fn ensure(&self) -> VmResult<()> {
+        let was_ready = self.engine.state() == EngineState::Ready;
+        self.engine.ensure_ready()?;
+        if !was_ready {
+            self.boots.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Blocking [`Vm::ready_with`] for sync callers (a command about to run): the Mac's
+    /// block runs on its own thread and runtime, so any caller thread is fine.
+    pub fn ready_blocking(&self) -> VmResult<()> {
+        self.ensure()?;
+        if self.os == Os::MacOs {
+            let answer = std::thread::spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map(|rt| rt.block_on(macos::block_host(macos::INSTANCE)))
+                    .unwrap_or_else(|e| macos::host_status(Err(format!("no runtime for the host block: {e}"))))
+            })
+            .join()
+            .unwrap_or_else(|_| macos::host_status(Err("the host block stopped unexpectedly".into())));
+            self.record_safety(&answer);
+        }
+        Ok(())
     }
 
     pub fn engine(&self) -> &Arc<VmEngine> {
@@ -114,8 +156,8 @@ impl Vm {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Value>,
     {
-        let engine = Arc::clone(&self.engine);
-        tokio::task::spawn_blocking(move || engine.ensure_ready())
+        let me = Arc::clone(self);
+        tokio::task::spawn_blocking(move || me.ensure())
             .await
             .map_err(|e| VmError::Refused { reason: format!("the VM start was interrupted: {e}"), fix: "Try again.".into() })??;
         if self.os == Os::MacOs {
@@ -205,6 +247,106 @@ pub fn status() -> Value {
         Some(vm) => vm.status_from(snapshot),
         None => snapshot,
     }
+}
+
+// ---------------------------------------------------------------- a sandbox's box
+
+/// Answered by [`start_box`] on a PC where Ducky's Linux VM was never set up.
+pub const NO_ENGINE: &str =
+    "Ducky's Linux VM isn't set up on this PC, so this sandbox's box can't start. Set it up in the Sandbox tab (Settings > Sandbox > Linux VM), then run this again.";
+
+/// Settings' containers budget (0 = automatic) as last read.
+static CONTAINERS_ROW: Mutex<BudgetRow> = Mutex::new(BudgetRow { memory_gb: 0.0, cores: 0 });
+
+/// Use Settings' containers budget for boxes made from now on: at start-up and after each
+/// save (`sandbox::settings::load(api).await?.containers`), as `idle::apply_setting`.
+pub fn apply_containers_budget(row: BudgetRow) {
+    *CONTAINERS_ROW.lock().unwrap_or_else(|p| p.into_inner()) = row;
+}
+
+/// One caps decision per machine boot for every box (S6.14).
+fn caps_cache() -> &'static CapsCache {
+    static CACHE: OnceLock<CapsCache> = OnceLock::new();
+    CACHE.get_or_init(CapsCache::default)
+}
+
+fn caps_host(os: Os) -> Host {
+    match os {
+        Os::Windows => Host::Windows,
+        Os::MacOs => Host::Mac,
+        Os::Linux => Host::Linux,
+    }
+}
+
+/// What a box is sized and mounted from, read once per start.
+#[derive(Clone, Debug)]
+pub struct BoxInputs {
+    /// Settings' containers row (0 = automatic).
+    pub row: BudgetRow,
+    pub pc_mb: u64,
+    pub threads: u32,
+    /// `mounts::git_mounts(sandbox)`.
+    pub git: Vec<mounts::Mount>,
+    pub host: Host,
+    /// This machine boot (`Vm::boot_key`).
+    pub boot: String,
+}
+
+/// The box's spec: the containers budget for this PC, its git mounts as `-v` values.
+pub fn box_spec_for<'a>(conv_id: &'a str, sandbox: &'a Path, inputs: &BoxInputs, caps: CapsLevel) -> BoxSpec<'a> {
+    let b = budget::budget(inputs.row, inputs.pc_mb, inputs.threads).budget;
+    BoxSpec { conv_id, sandbox, memory_mb: b.memory_mb, cpus: f64::from(b.cpus), caps, git: inputs.git.iter().map(mounts::Mount::volume).collect() }
+}
+
+/// `podman info` in the machine, read as caps facts. Unreadable reads as unknown, which
+/// `caps_level` answers with `Watched`: the watchdog holds the caps, never nobody.
+fn probe_caps(engine: &dyn Commands, host: Host) -> CapsFacts {
+    let job = JobSpec {
+        program: "podman".into(),
+        args: ["info", "--format", "json"].map(String::from).to_vec(),
+        cwd: None,
+        env: Vec::new(),
+        timeout: engine::CALL_LIMIT,
+    };
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let op = OperationKey(format!("caps:{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+    let info = engine
+        .run(&op, &OwnerKey::new("ducky", "caps"), &job)
+        .ok()
+        .filter(|ran| ran.exit_code == 0)
+        .map(|ran| String::from_utf8_lossy(&ran.stdout).into_owned())
+        .unwrap_or_default();
+    // ponytail: Linux's slice check (S6.16) isn't reachable here, so Linux tops out at `Each`.
+    CapsFacts::from_podman_info(host, &info, false)
+}
+
+/// [`start_box`] with everything passed in. `None` engine: the fix.
+pub fn start_box_with(engine: Option<&dyn Commands>, cache: &CapsCache, conv_id: &str, sandbox: &Path, inputs: &BoxInputs) -> Result<BoxReady, String> {
+    let engine = engine.ok_or_else(|| NO_ENGINE.to_string())?;
+    let level = cache.get_or_decide(&inputs.boot, || probe_caps(engine, inputs.host));
+    guest::ensure_box(engine, &box_spec_for(conv_id, sandbox, inputs, level))
+}
+
+/// Make sure `conv_id`'s box runs (`ducky-<chat id>`), for a terminal or git about to run in
+/// `sandbox`: the shape of `walls::git_command::VmBox`. Wakes the machine; a status read
+/// never calls this. A second terminal reuses the running box (`ensure_box` keeps it).
+pub fn start_box(conv_id: &str, sandbox: &Path) -> Result<BoxReady, String> {
+    let vm = connected().ok_or_else(|| NO_ENGINE.to_string())?;
+    match vm.ready_blocking() {
+        Ok(()) => {}
+        // Setup or start still running past its patience: the box's "setting up" answer.
+        Err(VmError::Refused { fix, .. }) if fix == "Try again shortly." => return Ok(BoxReady::SettingUp),
+        Err(error) => return Err(error.to_string()),
+    }
+    let inputs = BoxInputs {
+        row: *CONTAINERS_ROW.lock().unwrap_or_else(|p| p.into_inner()),
+        pc_mb: crate::proc::memory().0 / (1024 * 1024),
+        threads: budget::pc_threads(),
+        git: mounts::git_mounts(sandbox),
+        host: caps_host(vm.os),
+        boot: vm.boot_key(),
+    };
+    start_box_with(Some(vm.as_ref()), caps_cache(), conv_id, sandbox, &inputs)
 }
 
 /// In-memory engine with fixed responses for ready, sleeping, stale and refused.
@@ -365,7 +507,7 @@ mod tests {
 
     fn vm_on(os: Os, slow: Duration, patience: Duration) -> (Arc<Vm>, Arc<FakeDriver>) {
         let (engine, fake) = engine::tests::engine(slow, patience);
-        let vm = Arc::new(Vm { engine, os, leases: Mutex::new((0, HashMap::new())), safety: Mutex::new(Map::new()) });
+        let vm = Arc::new(Vm { engine, os, leases: Mutex::new((0, HashMap::new())), safety: Mutex::new(Map::new()), boots: AtomicU64::new(0) });
         (vm, fake)
     }
 
@@ -495,6 +637,89 @@ mod tests {
         let status = mac.status_from(json!({"state": "ready"}));
         assert_eq!(status["host_blocked"], false);
         assert!(status["host_block"].as_str().unwrap().contains("not blocked"));
+    }
+
+    // ---- the box starter
+
+    const SYSTEMD_ROOTLESS: &str = r#"{"host":{"cgroupManager":"systemd","cgroupVersion":"v2","security":{"rootless":true}}}"#;
+
+    /// Podman that has the box image, no box yet, and answers `info` with `info`.
+    struct Podman {
+        info: String,
+        argvs: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Podman {
+        fn new(info: &str) -> Podman {
+            Podman { info: info.into(), argvs: Mutex::new(Vec::new()) }
+        }
+        fn calls(&self, first: &str) -> Vec<Vec<String>> {
+            self.argvs.lock().unwrap().iter().filter(|a| a.first().map(String::as_str) == Some(first)).cloned().collect()
+        }
+    }
+
+    impl Commands for Podman {
+        fn run(&self, _op: &OperationKey, _owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+            assert_eq!(job.program, "podman");
+            self.argvs.lock().unwrap().push(job.args.clone());
+            let missing = job.args.starts_with(&["container".to_string(), "inspect".to_string()]);
+            let stdout = if job.args.first().map(String::as_str) == Some("info") { self.info.clone().into_bytes() } else { Vec::new() };
+            Ok(JobResult { exit_code: if missing { 1 } else { 0 }, stdout, stderr: Vec::new() })
+        }
+    }
+
+    fn inputs(row: BudgetRow, boot: &str) -> BoxInputs {
+        BoxInputs {
+            row,
+            pc_mb: 32 * 1024,
+            threads: 16,
+            git: vec![mounts::Mount { source: "/c/repo/.git".into(), guest: "/repo-git/0".into(), read_only: true }],
+            host: Host::Windows,
+            boot: boot.into(),
+        }
+    }
+
+    const SIX_GB_THREE_CORES: BudgetRow = BudgetRow { memory_gb: 6.0, cores: 3 };
+    const AUTOMATIC: BudgetRow = BudgetRow { memory_gb: 0.0, cores: 0 };
+
+    #[test]
+    fn start_box_builds_the_spec_from_the_budget_and_git_mounts() {
+        let sandbox = Path::new("/sbx");
+        let auto = box_spec_for("chat-1", sandbox, &inputs(AUTOMATIC, "b1"), CapsLevel::Total);
+        assert_eq!((auto.memory_mb, auto.cpus), (8192, 8.0), "a quarter of 32 GB, half of 16 threads");
+        assert_eq!(auto.git, ["/c/repo/.git:/repo-git/0:ro"]);
+
+        let podman = Podman::new(SYSTEMD_ROOTLESS);
+        let started = start_box_with(Some(&podman), &CapsCache::default(), "chat-1", sandbox, &inputs(SIX_GB_THREE_CORES, "b1"));
+        assert_eq!(started, Ok(BoxReady::Ready("ducky-chat-1".into())));
+        let made = podman.calls("run");
+        assert_eq!(made.len(), 1, "{:?}", podman.argvs.lock().unwrap());
+        let run = &made[0];
+        for want in ["--memory=6144m", "--cpus=3", "/c/repo/.git:/repo-git/0:ro", "ducky-chat-1"] {
+            assert!(run.iter().any(|a| a == want), "{want} missing from {run:?}");
+        }
+    }
+
+    #[test]
+    fn no_engine_names_the_fix() {
+        let started = start_box_with(None, &CapsCache::default(), "chat-1", Path::new("/sbx"), &inputs(AUTOMATIC, "b1"));
+        assert_eq!(started, Err(NO_ENGINE.to_string()));
+        assert!(NO_ENGINE.contains("Set it up"), "the refusal names the fix");
+    }
+
+    #[test]
+    fn the_caps_level_is_probed_once_per_boot() {
+        let podman = Podman::new(SYSTEMD_ROOTLESS);
+        let cache = CapsCache::default();
+        for boot in ["b1", "b1", "b2"] {
+            start_box_with(Some(&podman), &cache, "chat-1", Path::new("/sbx"), &inputs(AUTOMATIC, boot)).unwrap();
+        }
+        assert_eq!(podman.calls("info").len(), 2, "one probe per boot");
+
+        // An unreadable probe is Watched: no caps flags, the watchdog holds them.
+        let silent = Podman::new("");
+        start_box_with(Some(&silent), &CapsCache::default(), "chat-1", Path::new("/sbx"), &inputs(AUTOMATIC, "b1")).unwrap();
+        assert!(!silent.calls("run")[0].iter().any(|a| a.starts_with("--memory")));
     }
 
     #[test]
