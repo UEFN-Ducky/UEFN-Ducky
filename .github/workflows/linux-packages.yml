@@ -1,6 +1,10 @@
 # The distro packages (build/linux/{deb,rpm,flatpak,aur}): each is built from the
 # linux-appimage run's one-dir build and installed, started and removed in a clean
 # container. The metadata tests also run on every push that touches the recipes.
+#
+# walls-metadata (the sandbox walls' package-metadata case) runs only when a manual run sets
+# `walls` for one pinned `commit`: the final test phase. Its result file has the same fields
+# as linux-tests' walls cases. Required host: ubuntu-24.04, Python 3.13.
 name: linux-packages
 
 on:
@@ -11,8 +15,17 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: "linux-appimage run whose build to package"
-        required: true
+        description: "linux-appimage run whose build to package (empty: no packages)"
+        required: false
+        default: ""
+      walls:
+        description: "Run the sandbox walls package-metadata case (final test phase only)"
+        type: boolean
+        default: false
+      commit:
+        description: "Full 40-char candidate commit the walls case tests"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -33,7 +46,7 @@ jobs:
       - run: python -m pytest build/linux/deb build/linux/rpm build/linux/flatpak build/linux/aur -q -p no:cacheprovider
 
   deb:
-    if: ${{ github.event_name != 'push' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
+    if: ${{ github.event_name != 'push' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.run_id != '') }}
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +67,7 @@ jobs:
       - run: bash build/linux/deb/ci_test.sh "$CI_VERSION" artifact/uefn-ducky.tar
 
   rpm:
-    if: ${{ github.event_name != 'push' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
+    if: ${{ github.event_name != 'push' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.run_id != '') }}
     runs-on: ubuntu-24.04
     container: "fedora:41"
     steps:
@@ -68,7 +81,7 @@ jobs:
       - run: bash build/linux/rpm/ci_test.sh "$CI_VERSION" artifact/uefn-ducky.tar
 
   flatpak:
-    if: ${{ github.event_name != 'push' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
+    if: ${{ github.event_name != 'push' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.run_id != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -87,7 +100,7 @@ jobs:
           retention-days: 7
 
   aur:
-    if: ${{ github.event_name != 'push' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
+    if: ${{ github.event_name != 'push' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.run_id != '') }}
     runs-on: ubuntu-24.04
     container: "archlinux:base-devel"
     steps:
@@ -99,3 +112,129 @@ jobs:
           run-id: ${{ env.BUILD_RUN }}
           github-token: ${{ github.token }}
       - run: bash build/linux/aur/ci_test.sh "$(find artifact -name 'UEFN-Ducky-*-x86_64.AppImage' | head -n1)"
+
+  # The recipes declare what the walls need on a user's PC (podman, uidmap, AppArmor profile,
+  # qemu for the VM fallback): the metadata tests named for them, at the pinned commit.
+  walls-metadata:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.walls }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      COMMIT: ${{ inputs.commit }}
+      CASE: package-metadata
+      FILTERS: "walls or sandbox or podman or apparmor or qemu"
+      SUITES: build/linux/deb build/linux/rpm build/linux/flatpak build/linux/aur
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - name: Commit identity
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no pinned commit"; exit 1; }
+          head=$(git rev-parse HEAD)
+          [ "$head" = "$COMMIT" ] || { echo "::error::checked out $head, not $COMMIT"; exit 1; }
+          echo "STARTED_AT=$(date -u +%FT%TZ)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+
+      - name: Runner capabilities
+        id: probe
+        run: |
+          if [ -d build/linux/deb ] && python -m pip install pytest pytest-timeout pyyaml; then
+            echo "supported=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "supported=false" >> "$GITHUB_OUTPUT"
+            echo "limitation=no package recipes or pytest at this commit" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The selection must collect at least one test: zero is a missing case, not a pass.
+      - name: Test selection is nonempty
+        id: list
+        if: steps.probe.outputs.supported == 'true'
+        run: |
+          # shellcheck disable=SC2086
+          python -m pytest $SUITES -q -p no:cacheprovider --collect-only -k "$FILTERS" | tee "$RUNNER_TEMP/list.txt"
+          n=$(grep -c '::' "$RUNNER_TEMP/list.txt" || true)
+          echo "listed=$n" >> "$GITHUB_OUTPUT"
+          [ "$n" -gt 0 ] || echo "::error::$CASE: '$FILTERS' collects no tests (missing case)"
+
+      - name: Tests
+        id: run
+        if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0'
+        # shellcheck disable=SC2086
+        run: python -m pytest $SUITES -q -p no:cacheprovider -k "$FILTERS"
+
+      # Mandatory on every outcome: the recipe tests write only under the checkout.
+      - name: Cleanup
+        id: cleanup
+        if: always()
+        run: |
+          git clean -fdxq -- build/linux
+          [ -z "$(git status --porcelain --ignored -- build/linux)" ] || { echo "::error::$CASE left files in build/linux"; exit 1; }
+
+      - name: Result
+        if: always()
+        shell: python
+        env:
+          SUPPORTED: ${{ steps.probe.outputs.supported }}
+          LIMITATION: ${{ steps.probe.outputs.limitation }}
+          LISTED: ${{ steps.list.outputs.listed }}
+          RUN: ${{ steps.run.outcome }}
+          CLEANUP: ${{ steps.cleanup.outcome }}
+        run: |
+          import datetime, json, os, platform, sys
+          from pathlib import Path
+
+          e = os.environ
+          listed = int(e["LISTED"]) if e.get("LISTED", "").isdigit() else None
+          if e.get("SUPPORTED") != "true":
+              status = "unsupported"
+          elif not listed:
+              status = "missing"
+          else:
+              status = {"success": "passed", "failure": "failed", "cancelled": "cancelled"}.get(e.get("RUN"), "failed")
+          osr = dict(l.split("=", 1) for l in Path("/etc/os-release").read_text().splitlines() if "=" in l)
+          result = {
+              "schema": "ducky-walls-ci/1",
+              "case": e["CASE"],
+              "runner": "ubuntu-24.04",
+              "commit": e["COMMIT"],
+              "status": status,
+              "limitation": e.get("LIMITATION") or None,
+              "target": "pytest",
+              "filters": [e["FILTERS"]],
+              "tests_listed": listed,
+              "cleanup": "ok" if e.get("CLEANUP") == "success" else "failed",
+              "requires": "ubuntu-24.04, Python 3.13",
+              "may_be_unsupported": False,
+              "started_at": e.get("STARTED_AT"),
+              "finished_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "host": {
+                  "os": osr.get("PRETTY_NAME", "").strip('"'),
+                  "arch": platform.machine(),
+                  "kernel": platform.release(),
+                  "python": sys.version.split()[0],
+              },
+          }
+          Path("walls-result").mkdir(exist_ok=True)
+          Path("walls-result", f"{e['CASE']}.json").write_text(json.dumps(result, indent=2))
+          print(json.dumps(result, indent=2))
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: walls-result-package-metadata
+          path: walls-result/
+          retention-days: 14
+
+      - name: Verdict
+        if: always()
+        run: |
+          f="walls-result/$CASE.json"
+          s=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['status'])" "$f")
+          c=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['cleanup'])" "$f")
+          [ "$c" = ok ] || { echo "::error::$CASE: cleanup failed"; exit 1; }
+          [ "$s" = passed ] || { echo "::error::$CASE: $s"; exit 1; }

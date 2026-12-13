@@ -1,6 +1,20 @@
 # The full suite on Linux on every push to main, beside windows-tests: pytest (ducky_app)
 # under a virtual X display, with every shell the terminal supports, and the panel's vitest.
 # No retry: a test that fails here is fixed, never re-run until it passes.
+#
+# Sandbox walls (walls-plan, walls, walls-summary) run only when a manual run picks them
+# (`walls`: light | heavy | all) for one pinned `commit`: the final test phase. A PR, the
+# release's workflow_call and a default manual run leave `walls` at none and skip them.
+#
+# Required host versions per case (each result file records what the runner really had):
+#   walls-interface   any Linux
+#   native-22.04      kernel >= 5.13 (Landlock), unprivileged user namespaces
+#   apparmor-24.04    kernel >= 5.13, AppArmor >= 3.0 restricting unprivileged userns
+#   podman-rootless   podman >= 4.0 rootless, uidmap, cgroup v2
+#   desktop-fixture   podman >= 4.0 rootless (S9.21-24 project_/data_/images_)
+#   memcg-fallback    cgroup v2, memory controller withheld on purpose (watchdog holds the cap)
+#   vm-fallback       writable /dev/kvm, qemu-system-x86 (Ducky's Linux VM)
+#   rootless-cluster  podman >= 4.0 rootless, cgroup v2 with memory+cpu delegated to the user
 name: linux-tests
 
 # Manual or PR only: a push to main starts nothing (each run costs CI credits). The release
@@ -8,7 +22,24 @@ name: linux-tests
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      walls:
+        description: "Sandbox walls cases (final test phase only)"
+        type: choice
+        options: [none, light, heavy, all]
+        default: none
+      commit:
+        description: "Full 40-char candidate commit the walls cases test"
+        type: string
+        default: ""
   workflow_call:
+    inputs:
+      walls:
+        type: string
+        default: none
+      commit:
+        type: string
+        default: ""
 
 # A newer run on the same ref replaces the older one. Inside a release github.workflow is
 # the caller's name: there the group is that one run, so nothing else ever cancels it.
@@ -21,6 +52,8 @@ permissions:
 
 env:
   PYTHONUTF8: "1"
+  # The dependency owner's pinned Rust version replaces stable here, for every job at once.
+  RUST_TOOLCHAIN: stable
 
 jobs:
   linux-tests:
@@ -65,7 +98,8 @@ jobs:
           npm ci --prefix ducky_app/frontend/ui_web/web
 
       # ducky.db's schema upgrades run in Ducky-Backend (`migrate`): the store tests need it.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "${{ env.RUST_TOOLCHAIN }}" }
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: native_launcher }
       # db.migrate reads DUCKY_BACKEND_EXE; a failed build stops the job here, before pytest.
@@ -110,3 +144,377 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: ducky_app/frontend/ui_web/web
         run: npm test
+
+  # Checks the walls setup before any runner starts: the commit is the one asked for, every
+  # case names a known runner and nonempty test filters, disabled cases say why, both walls
+  # workflows read no secrets and clean up before they write a result. Then hands out the matrix.
+  walls-plan:
+    if: ${{ inputs.walls != '' && inputs.walls != 'none' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      cases: ${{ steps.plan.outputs.cases }}
+      commit: ${{ steps.plan.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: python -m pip install pyyaml
+      - name: Validate and plan
+        id: plan
+        shell: python
+        env:
+          SELECT: ${{ inputs.walls }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          import json, os, re, subprocess
+          from pathlib import Path
+
+          import yaml
+
+          RUNNERS = {"ubuntu-22.04", "ubuntu-24.04", "ubuntu-24.04-arm"}
+          TARGETS = {"lib", "walls_live", "desktop_cases"}
+          NEEDS = {"kvm", "podman-rootless", "apparmor", "cgroup2", "delegation"}
+          # One separately reported job per row. target = the backend crate's test target,
+          # filters = its libtest filters (the harness owner's names). ignored = live cases,
+          # which stay #[ignore] outside this run. A selection that lists no test is missing.
+          CASES = [
+              {"case": "walls-interface", "runner": "ubuntu-24.04", "target": "lib", "filters": "sandbox::walls::",
+               "ignored": False, "needs": "", "heavy": False, "timeout": 30, "requires": "any Linux"},
+              {"case": "native-22.04", "runner": "ubuntu-22.04", "target": "walls_live", "filters": "report_level escape",
+               "ignored": True, "needs": "cgroup2", "heavy": False, "timeout": 30, "requires": "kernel>=5.13, unprivileged userns"},
+              {"case": "apparmor-24.04", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "report_level escape",
+               "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "kernel>=5.13, AppArmor>=3.0"},
+              {"case": "podman-rootless", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "images stacks",
+               "ignored": True, "needs": "podman-rootless,cgroup2", "heavy": False, "timeout": 45, "requires": "podman>=4.0 rootless, uidmap"},
+              {"case": "desktop-fixture", "runner": "ubuntu-24.04", "target": "desktop_cases", "filters": "project_ data_ images_",
+               "ignored": True, "needs": "podman-rootless,cgroup2", "heavy": False, "timeout": 45, "requires": "podman>=4.0 rootless"},
+              {"case": "memcg-fallback", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "resources watchdog",
+               "ignored": True, "needs": "cgroup2", "heavy": False, "timeout": 30, "requires": "cgroup v2", "no_memcg": "1"},
+              {"case": "vm-fallback", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "vm refused_or_vm",
+               "ignored": True, "needs": "kvm", "heavy": True, "timeout": 60, "requires": "writable /dev/kvm, qemu-system-x86",
+               "may_be_unsupported": True},
+              {"case": "rootless-cluster", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "kube k8s",
+               "ignored": True, "needs": "podman-rootless,cgroup2,delegation", "heavy": True, "timeout": 60,
+               "requires": "podman>=4.0 rootless, cgroup v2 memory+cpu delegated"},
+          ]
+          # case -> reason. A disabled case shows in the summary as disabled, never as passed.
+          DISABLED = {}
+
+          select, commit = os.environ["SELECT"], os.environ["COMMIT"]
+          assert select in {"light", "heavy", "all"}, f"walls={select!r}: pick light, heavy or all"
+          assert re.fullmatch(r"[0-9a-f]{40}", commit), "commit must be a full 40-char lowercase sha"
+          head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          assert head == commit, f"checked out {head}, asked for {commit}"
+
+          names = [c["case"] for c in CASES]
+          assert len(names) == len(set(names)), "case names must be unique"
+          for c in CASES:
+              n = c["case"]
+              assert re.fullmatch(r"[a-z0-9.-]+", n), f"{n}: bad case name"
+              assert c["runner"] in RUNNERS, f"{n}: unknown runner {c['runner']}"
+              assert c["target"] in TARGETS, f"{n}: unknown test target {c['target']}"
+              assert c["filters"].split() and all(f.strip() for f in c["filters"].split()), f"{n}: empty test filter"
+              assert set(filter(None, c["needs"].split(","))) <= NEEDS, f"{n}: unknown need"
+              assert 5 <= c["timeout"] <= 90, f"{n}: timeout out of range"
+              assert c["requires"].strip(), f"{n}: required host versions missing"
+              c.setdefault("no_memcg", "")
+              c.setdefault("may_be_unsupported", False)
+          for name, why in DISABLED.items():
+              assert name in names, f"disabled case {name} does not exist"
+              assert why.strip(), f"disabled case {name} needs a reason"
+
+          wanted = {"light": [False], "heavy": [True], "all": [False, True]}[select]
+          chosen = [c for c in CASES if c["case"] not in DISABLED and c["heavy"] in wanted]
+          assert chosen, f"walls={select}: every case is disabled"
+
+          wf = Path(".github/workflows")
+          docs = {n: yaml.safe_load((wf / n).read_text(encoding="utf-8")) for n in ("linux-tests.yml", "linux-packages.yml")}
+          for n, doc in docs.items():
+              assert set(doc["permissions"].values()) == {"read"}, f"{n}: write permission"
+          for n, job in (("linux-tests.yml", "walls"), ("linux-packages.yml", "walls-metadata")):
+              j = docs[n]["jobs"][job]
+              assert "secrets." not in yaml.safe_dump(j), f"{n}/{job} reads a secret"
+              co = j["steps"][0]
+              assert co["uses"].startswith("actions/checkout@") and "commit" in str(co["with"]["ref"]), f"{n}/{job}: unpinned checkout"
+              assert co["with"].get("persist-credentials") is False, f"{n}/{job}: checkout keeps the token"
+              at = {s.get("name"): i for i, s in enumerate(j["steps"])}
+              for need in ("Commit identity", "Runner capabilities", "Cleanup", "Result", "Verdict"):
+                  assert need in at, f"{n}/{job}: no {need} step"
+              assert "always()" in j["steps"][at["Cleanup"]].get("if", ""), f"{n}/{job}: cleanup must run always()"
+              assert at["Runner capabilities"] < at["Cleanup"] < at["Result"] < at["Verdict"], f"{n}/{job}: steps out of order"
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              out.write(f"walls={select} at `{commit}`: {', '.join(c['case'] for c in chosen)}\n")
+              for name, why in DISABLED.items():
+                  out.write(f"- disabled `{name}`: {why}\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"matrix={json.dumps({'include': chosen})}\n")
+              out.write(f"cases={json.dumps([c['case'] for c in chosen])}\n")
+              out.write(f"commit={commit}\n")
+
+  walls:
+    name: walls (${{ matrix.case }}, ${{ matrix.runner }})
+    needs: walls-plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.walls-plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    env:
+      COMMIT: ${{ needs.walls-plan.outputs.commit }}
+      CASE: ${{ matrix.case }}
+      TARGET: ${{ matrix.target }}
+      FILTERS: ${{ matrix.filters }}
+      IGNORED: ${{ matrix.ignored }}
+      NEEDS: ${{ matrix.needs }}
+      HEAVY: ${{ matrix.heavy }}
+      REQUIRES: ${{ matrix.requires }}
+      MAY_BE_UNSUPPORTED: ${{ matrix.may_be_unsupported }}
+      DUCKY_WALLS_CASE: ${{ matrix.case }}
+      DUCKY_WALLS_NO_MEMCG: ${{ matrix.no_memcg }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.walls-plan.outputs.commit }}
+          persist-credentials: false
+
+      - name: Commit identity
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no pinned commit"; exit 1; }
+          head=$(git rev-parse HEAD)
+          [ "$head" = "$COMMIT" ] || { echo "::error::checked out $head, not $COMMIT"; exit 1; }
+          echo "STARTED_AT=$(date -u +%FT%TZ)" >> "$GITHUB_ENV"
+          echo "DUCKY_WALLS_TMP=$RUNNER_TEMP/ducky-walls" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ducky-walls"
+
+      # Before anything is built: does this runner have what the case needs? A missing piece is
+      # written down as the limitation and no test starts (an unsupported case is never a pass).
+      - name: Runner capabilities
+        id: probe
+        run: |
+          supported=true; limitation=""
+          miss() { supported=false; limitation="${limitation:+$limitation; }$1"; }
+          for need in ${NEEDS//,/ }; do
+            case "$need" in
+              kvm)
+                if [ ! -e /dev/kvm ]; then miss "no /dev/kvm on this runner"; continue; fi
+                echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm-ci.rules
+                sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+                [ -w /dev/kvm ] || miss "/dev/kvm is not writable for $(id -un)" ;;
+              podman-rootless)
+                if ! command -v podman >/dev/null; then sudo apt-get update && sudo apt-get install -y podman uidmap slirp4netns; fi
+                command -v podman >/dev/null || { miss "podman could not be installed"; continue; }
+                [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>&1)" = "true" ] || miss "podman is not rootless here" ;;
+              apparmor)
+                [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = "Y" ] || miss "AppArmor is not enabled in this kernel"
+                command -v apparmor_parser >/dev/null || miss "apparmor_parser missing" ;;
+              cgroup2)
+                [ "$(stat -fc %T /sys/fs/cgroup)" = "cgroup2fs" ] || miss "cgroup v1 host (no unified hierarchy)" ;;
+              delegation)
+                sudo loginctl enable-linger "$(id -un)"
+                ctl="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers"
+                for _ in $(seq 20); do [ -f "$ctl" ] && break; sleep 1; done
+                for c in memory cpu; do grep -qw "$c" "$ctl" 2>/dev/null || miss "$c controller not delegated to $(id -un)"; done ;;
+            esac
+          done
+          echo "supported=$supported" >> "$GITHUB_OUTPUT"
+          echo "limitation=$limitation" >> "$GITHUB_OUTPUT"
+          [ "$supported" = true ] || echo "::warning::$CASE unsupported on ${{ matrix.runner }}: $limitation"
+
+      - name: Build packages
+        if: steps.probe.outputs.supported == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libwayland-dev libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev
+          if [[ ",$NEEDS," == *",kvm,"* ]]; then sudo apt-get install -y qemu-system-x86 qemu-utils; fi
+      - uses: dtolnay/rust-toolchain@master
+        if: steps.probe.outputs.supported == 'true'
+        with: { toolchain: "${{ env.RUST_TOOLCHAIN }}" }
+      - uses: Swatinem/rust-cache@v2
+        if: steps.probe.outputs.supported == 'true'
+        with: { workspaces: native_launcher, shared-key: walls }
+
+      # The selection must list at least one test: zero is a missing case, not a pass.
+      - name: Test selection is nonempty
+        id: list
+        if: steps.probe.outputs.supported == 'true'
+        run: |
+          sel=$([ "$TARGET" = lib ] && echo --lib || echo "--test $TARGET")
+          ign=$([ "$IGNORED" = true ] && echo --ignored || true)
+          echo "CARGO_SEL=$sel" >> "$GITHUB_ENV"
+          echo "LIBTEST_IGNORED=$ign" >> "$GITHUB_ENV"
+          # shellcheck disable=SC2086
+          cargo test --manifest-path native_launcher/Cargo.toml -p backend $sel -- --list $ign $FILTERS | tee "$RUNNER_TEMP/list.txt"
+          n=$(grep -c ': test$' "$RUNNER_TEMP/list.txt" || true)
+          echo "listed=$n" >> "$GITHUB_OUTPUT"
+          [ "$n" -gt 0 ] || echo "::error::$CASE: '$FILTERS' in $TARGET lists no tests (missing case)"
+
+      - name: Tests
+        id: run
+        if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0'
+        run: |
+          threads=$([ "$HEAVY" = true ] && echo 1 || nproc)
+          # shellcheck disable=SC2086
+          cargo test --manifest-path native_launcher/Cargo.toml -p backend $CARGO_SEL -- $LIBTEST_IGNORED $FILTERS --test-threads="$threads"
+
+      # Mandatory on every outcome: nothing a case started outlives it, and a leftover fails it.
+      - name: Cleanup
+        id: cleanup
+        if: always()
+        run: |
+          set +e
+          if command -v podman >/dev/null; then
+            podman rm -af -t 5; podman pod rm -af; podman network prune -f; podman volume prune -f
+          fi
+          pkill -f qemu-system; pkill -f Ducky-Backend
+          rm -rf "$DUCKY_WALLS_TMP"
+          sleep 2
+          left=""
+          command -v podman >/dev/null && [ -n "$(podman ps -aq)" ] && left="$left containers"
+          pgrep -f qemu-system >/dev/null && left="$left vm"
+          pgrep -f Ducky-Backend >/dev/null && left="$left backend"
+          [ -n "$(find /sys/fs/cgroup -maxdepth 6 -type d -name 'ducky*' 2>/dev/null)" ] && left="$left cgroups"
+          [ -n "$DUCKY_WALLS_TMP" ] && [ -e "$DUCKY_WALLS_TMP" ] && left="$left tmp"
+          [ -z "$left" ] || { echo "::error::$CASE left behind:$left"; exit 1; }
+
+      # One result file per case (fields shared with linux-packages' walls-metadata). Host facts
+      # only: no hostname, user name, token or environment dump.
+      - name: Result
+        if: always()
+        shell: python
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+          SUPPORTED: ${{ steps.probe.outputs.supported }}
+          LIMITATION: ${{ steps.probe.outputs.limitation }}
+          LISTED: ${{ steps.list.outputs.listed }}
+          RUN: ${{ steps.run.outcome }}
+          CLEANUP: ${{ steps.cleanup.outcome }}
+        run: |
+          import datetime, json, os, platform, shutil, subprocess
+          from pathlib import Path
+
+          def out(*cmd):
+              if not shutil.which(cmd[0]):
+                  return None
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              return ((r.stdout or r.stderr).strip().splitlines() or [None])[0]
+
+          def read(p):
+              try:
+                  return Path(p).read_text().strip()
+              except OSError:
+                  return None
+
+          e = os.environ
+          listed = int(e["LISTED"]) if e.get("LISTED", "").isdigit() else None
+          if e.get("SUPPORTED") != "true":
+              status = "unsupported"
+          elif not listed:
+              status = "missing"
+          else:
+              status = {"success": "passed", "failure": "failed", "cancelled": "cancelled"}.get(e.get("RUN"), "failed")
+          osr = dict(l.split("=", 1) for l in (read("/etc/os-release") or "").splitlines() if "=" in l)
+          result = {
+              "schema": "ducky-walls-ci/1",
+              "case": e["CASE"],
+              "runner": e["RUNNER_LABEL"],
+              "commit": e["COMMIT"],
+              "status": status,
+              "limitation": e.get("LIMITATION") or None,
+              "target": e["TARGET"],
+              "filters": e["FILTERS"].split(),
+              "tests_listed": listed,
+              "cleanup": "ok" if e.get("CLEANUP") == "success" else "failed",
+              "requires": e["REQUIRES"],
+              "may_be_unsupported": e.get("MAY_BE_UNSUPPORTED") == "true",
+              "started_at": e.get("STARTED_AT"),
+              "finished_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "host": {
+                  "os": osr.get("PRETTY_NAME", "").strip('"'),
+                  "arch": platform.machine(),
+                  "kernel": platform.release(),
+                  "cgroup": out("stat", "-fc", "%T", "/sys/fs/cgroup"),
+                  "unprivileged_userns_clone": read("/proc/sys/kernel/unprivileged_userns_clone"),
+                  "apparmor_restrict_unprivileged_userns": read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+                  "max_user_namespaces": read("/proc/sys/user/max_user_namespaces"),
+                  "apparmor_enabled": read("/sys/module/apparmor/parameters/enabled"),
+                  "apparmor_parser": out("apparmor_parser", "--version"),
+                  "podman": out("podman", "--version"),
+                  "qemu": out("qemu-system-x86_64", "--version"),
+                  "kvm": Path("/dev/kvm").exists(),
+                  "systemd": out("systemctl", "--version"),
+                  "rustc": out("rustc", "--version"),
+              },
+          }
+          Path("walls-result").mkdir(exist_ok=True)
+          Path("walls-result", f"{e['CASE']}.json").write_text(json.dumps(result, indent=2))
+          print(json.dumps(result, indent=2))
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: walls-result-${{ matrix.case }}
+          path: walls-result/
+          retention-days: 14
+
+      # Unsupported is green only where the case allows it (and stays "unsupported" in the
+      # summary); missing, failed, cancelled or a dirty cleanup always fail the job.
+      - name: Verdict
+        if: always()
+        run: |
+          f="walls-result/$CASE.json"
+          s=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['status'])" "$f")
+          c=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['cleanup'])" "$f")
+          [ "$c" = ok ] || { echo "::error::$CASE: cleanup failed"; exit 1; }
+          case "$s" in
+            passed) ;;
+            unsupported) [ "$MAY_BE_UNSUPPORTED" = true ] || { echo "::error::$CASE must run on this runner"; exit 1; } ;;
+            *) echo "::error::$CASE: $s"; exit 1 ;;
+          esac
+
+  walls-summary:
+    needs: [walls-plan, walls]
+    if: ${{ always() && needs.walls-plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: walls-result-*
+          path: results
+          merge-multiple: true
+      - name: Summary
+        shell: python
+        env:
+          CASES: ${{ needs.walls-plan.outputs.cases }}
+          COMMIT: ${{ needs.walls-plan.outputs.commit }}
+        run: |
+          import json, os, sys
+          from pathlib import Path
+
+          bad, rows = [], []
+          for case in json.loads(os.environ["CASES"]):
+              p = Path("results", f"{case}.json")
+              if not p.is_file():
+                  bad.append(f"{case}: no result")
+                  rows.append(f"| {case} | no result | | |")
+                  continue
+              r = json.loads(p.read_text())
+              if r["commit"] != os.environ["COMMIT"]:
+                  bad.append(f"{case}: tested {r['commit']}")
+              if r["status"] not in ("passed", "unsupported") or r["cleanup"] != "ok":
+                  bad.append(f"{case}: {r['status']}, cleanup {r['cleanup']}")
+              if r["status"] == "unsupported" and not r["may_be_unsupported"]:
+                  bad.append(f"{case}: unsupported where it must run")
+              rows.append(f"| {case} | {r['status']} ({r['tests_listed']} tests) | {r['host']['os']} {r['host']['kernel']} | {r['limitation'] or ''} |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              out.write(f"### Sandbox walls at `{os.environ['COMMIT']}`\n\n| case | status | host | limitation |\n|---|---|---|---|\n")
+              out.write("\n".join(rows) + "\n")
+          for b in bad:
+              print(f"::error::{b}")
+          sys.exit(1 if bad else 0)
