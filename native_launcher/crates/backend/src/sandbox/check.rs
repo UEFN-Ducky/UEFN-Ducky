@@ -605,6 +605,8 @@ pub fn handle(call: &crate::cli::SandboxCall) -> u8 {
 struct Job {
     lines: Vec<Line>,
     done: bool,
+    /// Start order: how many jobs existed when this one was added (jobs are never removed).
+    n: usize,
 }
 
 type Jobs = Mutex<HashMap<String, Arc<Mutex<Job>>>>;
@@ -619,7 +621,11 @@ fn jobs() -> &'static Jobs {
 pub fn start_in(root: PathBuf, mode: Mode, mut runner: Box<dyn Runner>) -> String {
     let id = format!("check-{}", hex8());
     let job = Arc::new(Mutex::new(Job::default()));
-    jobs().lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), job.clone());
+    {
+        let mut all = jobs().lock().unwrap_or_else(|e| e.into_inner());
+        job.lock().unwrap_or_else(|e| e.into_inner()).n = all.len();
+        all.insert(id.clone(), job.clone());
+    }
     std::thread::spawn(move || {
         let _done = DoneOnDrop(job.clone());
         let level = runner.level();
@@ -638,6 +644,17 @@ impl Drop for DoneOnDrop {
     fn drop(&mut self) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).done = true;
     }
+}
+
+/// The ids of the checks `start_in` started (the ids `sandbox_check_result` answers for),
+/// newest first, at most 20. Only reads the job list: never starts a check, a program or the VM.
+/// Jobs live in memory only, so the list is empty again after the app restarts.
+pub fn recent() -> Vec<String> {
+    let all = jobs().lock().unwrap_or_else(|e| e.into_inner());
+    let mut ids: Vec<(usize, String)> =
+        all.iter().map(|(id, job)| (job.lock().unwrap_or_else(|e| e.into_inner()).n, id.clone())).collect();
+    ids.sort_by(|a, b| b.0.cmp(&a.0));
+    ids.into_iter().take(20).map(|(_, id)| id).collect()
 }
 
 /// Panel `sandbox_check(mode)`: `{id}`.
@@ -970,5 +987,31 @@ mod tests {
         assert_eq!(answer["lines"][3]["fix"], "fix for limits");
         assert_eq!(sandbox_check_result(&json!({"id": "nope"}))["done"], true);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `recent()` lists started checks newest first, and every id it lists has a result.
+    #[test]
+    fn recent_lists_newest_first() {
+        let dir = root("recent");
+        let first = start_in(dir.clone(), Mode::Quick, Box::new(Fake::new(&[])));
+        let second = start_in(dir.clone(), Mode::Quick, Box::new(Fake::new(&[])));
+        let ids = recent();
+        assert!(ids.len() <= 20);
+        // Other tests share the job list, so compare positions, not the whole list.
+        let at = |id: &String| ids.iter().position(|x| x == id).expect("recent() lists the check");
+        assert!(at(&second) < at(&first), "newest first");
+        for id in &ids {
+            assert!(sandbox_check_result(&json!({"id": id})).get("error").is_none(), "{id} has a result");
+        }
+        // Let both checks end before their folder goes.
+        for id in [&first, &second] {
+            for _ in 0..200 {
+                if sandbox_check_result(&json!({"id": id}))["done"] == true {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
