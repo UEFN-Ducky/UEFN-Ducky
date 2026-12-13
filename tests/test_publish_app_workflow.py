@@ -195,6 +195,37 @@ def test_the_linux_gate_runs_native_walls_on_both_arches_with_tools():
     assert steps.index("AppArmor userns levels") < steps.index("Tests") < steps.index("Cleanup")
 
 
+def test_linux_walls_report_a_build_failure_as_failed_and_clean_up_on_22_04():
+    """A cargo failure piped into tee must reach the step (pipefail) and end the case as
+    failed with its reason; Cleanup uses no short -t (podman 3.4's rm has none) and fails
+    when one of its commands does."""
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-tests.yml").read_text(encoding="utf-8"))
+    for job in doc["jobs"].values():
+        for step in job.get("steps", []):
+            run = step.get("run", "")
+            if re.search(r"\|\s*(sudo\s+)?tee\b", run):
+                assert "set -o pipefail" in run or step.get("shell") == "bash", step.get("name")
+    steps = {s.get("name"): s for s in doc["jobs"]["walls"]["steps"]}
+    listing = steps["Test selection is nonempty"]["run"]
+    assert "backend did not compile" in listing and "reason=" in listing and "exit 1" in listing
+    result = steps["Result"]
+    assert result["env"]["LIST"] == "${{ steps.list.outcome }}"
+    assert result["env"]["REASON"] == "${{ steps.list.outputs.reason }}"
+    assert '"reason": reason' in result["run"]
+
+    for name, job in (("linux-tests.yml", "walls"), ("linux-packages.yml", "walls-metadata")):
+        wf = yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"))
+        cleanup = next(s for s in wf["jobs"][job]["steps"] if s.get("name") == "Cleanup")["run"]
+        for line in cleanup.splitlines():
+            if re.search(r"\b(podman|docker)\b", line):
+                assert not re.search(r"(?<![\w-])-[a-zA-Z]*t[a-zA-Z]*(?![\w-])", line), line
+    cleanup = steps["Cleanup"]["run"]
+    assert "must podman stop --all --time 5" in cleanup and "must podman rm --all --force" in cleanup
+    assert '[ -z "$bad" ] || exit 1' in cleanup
+
+
 def test_gate_jobs_get_no_secrets():
     import yaml
 

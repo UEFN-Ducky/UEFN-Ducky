@@ -341,6 +341,7 @@ jobs:
       - name: Runner capabilities
         id: probe
         run: |
+          set -o pipefail
           supported=true; limitation=""
           miss() { supported=false; limitation="${limitation:+$limitation; }$1"; }
           for need in ${NEEDS//,/ }; do
@@ -385,17 +386,24 @@ jobs:
         if: steps.probe.outputs.supported == 'true'
         with: { workspaces: native_launcher, shared-key: walls }
 
-      # The selection must list at least one test: zero is a missing case, not a pass.
+      # The selection must list at least one test: zero is a missing case, not a pass. A build
+      # that fails here is a failed case with its first compiler error, never a missing one.
       - name: Test selection is nonempty
         id: list
         if: steps.probe.outputs.supported == 'true'
         run: |
+          set -o pipefail
           sel=$([ "$TARGET" = lib ] && echo --lib || echo "--test $TARGET")
           ign=$([ "$IGNORED" = true ] && echo --ignored || true)
           echo "CARGO_SEL=$sel" >> "$GITHUB_ENV"
           echo "LIBTEST_IGNORED=$ign" >> "$GITHUB_ENV"
           # shellcheck disable=SC2086
-          cargo test --manifest-path native_launcher/Cargo.toml -p backend $sel -- --list $ign $FILTERS | tee "$RUNNER_TEMP/list.txt"
+          if ! cargo test --manifest-path native_launcher/Cargo.toml -p backend $sel -- --list $ign $FILTERS 2>&1 | tee "$RUNNER_TEMP/list.txt"; then
+            why="backend did not compile: $(grep -m1 '^error' "$RUNNER_TEMP/list.txt" || echo 'cargo test --list failed')"
+            echo "reason=$why" >> "$GITHUB_OUTPUT"
+            echo "::error::$CASE: $why"
+            exit 1
+          fi
           n=$(grep -c ': test$' "$RUNNER_TEMP/list.txt" || true)
           echo "listed=$n" >> "$GITHUB_OUTPUT"
           [ "$n" -gt 0 ] || echo "::error::$CASE: '$FILTERS' in $TARGET lists no tests (missing case)"
@@ -436,11 +444,20 @@ jobs:
         if: always()
         run: |
           set +e
+          bad=""
+          # A cleanup command that errors fails this step. pkill and the profile unload answer
+          # non-zero when there was nothing to stop: the leftover scan below covers those.
+          must() { "$@" || { echo "::error::$CASE cleanup: '$*' failed"; bad=1; }; }
           if command -v podman >/dev/null; then
-            podman rm -af -t 5; podman pod rm -af; podman network prune -f; podman volume prune -f
+            # Long flags only, and stop before rm: podman 3.4 (ubuntu-22.04) has no rm timeout.
+            must podman pod rm --all --force
+            must podman stop --all --time 5
+            must podman rm --all --force
+            must podman network prune --force
+            must podman volume prune --force
           fi
           pkill -f qemu-system; pkill -f Ducky-Backend
-          rm -rf "$DUCKY_WALLS_TMP"
+          must rm -rf "$DUCKY_WALLS_TMP"
           if [ "$USERNS_CHECK" = true ]; then sudo apparmor_parser -R build/linux/apparmor/uefn-ducky-bwrap 2>/dev/null; fi
           sleep 2
           left=""
@@ -450,7 +467,8 @@ jobs:
           pgrep -f Ducky-Backend >/dev/null && left="$left backend"
           [ -n "$(find /sys/fs/cgroup -maxdepth 6 -type d -name 'ducky*' 2>/dev/null)" ] && left="$left cgroups"
           [ -n "$DUCKY_WALLS_TMP" ] && [ -e "$DUCKY_WALLS_TMP" ] && left="$left tmp"
-          [ -z "$left" ] || { echo "::error::$CASE left behind:$left"; exit 1; }
+          [ -z "$left" ] || { echo "::error::$CASE left behind:$left"; bad=1; }
+          [ -z "$bad" ] || exit 1
 
       # One result file per case (fields shared with linux-packages' walls-metadata). Host facts
       # only: no hostname, user name, token or environment dump.
@@ -462,6 +480,8 @@ jobs:
           SUPPORTED: ${{ steps.probe.outputs.supported }}
           LIMITATION: ${{ steps.probe.outputs.limitation }}
           LISTED: ${{ steps.list.outputs.listed }}
+          LIST: ${{ steps.list.outcome }}
+          REASON: ${{ steps.list.outputs.reason }}
           RUN: ${{ steps.run.outcome }}
           USERNS: ${{ steps.userns.outcome }}
           CLEANUP: ${{ steps.cleanup.outcome }}
@@ -483,8 +503,13 @@ jobs:
 
           e = os.environ
           listed = int(e["LISTED"]) if e.get("LISTED", "").isdigit() else None
+          reason = None
           if e.get("SUPPORTED") != "true":
               status = "unsupported"
+          elif e.get("LIST") != "success":
+              # The build or a setup step broke: failed with its reason, never missing.
+              status = "cancelled" if e.get("LIST") == "cancelled" else "failed"
+              reason = e.get("REASON") or "a step before the test list failed"
           elif not listed:
               status = "missing"
           else:
@@ -499,6 +524,7 @@ jobs:
               "runner": e["RUNNER_LABEL"],
               "commit": e["COMMIT"],
               "status": status,
+              "reason": reason,
               "limitation": e.get("LIMITATION") or None,
               "target": e["TARGET"],
               "filters": e["FILTERS"].split(),
@@ -582,11 +608,12 @@ jobs:
               r = json.loads(p.read_text())
               if r["commit"] != os.environ["COMMIT"]:
                   bad.append(f"{case}: tested {r['commit']}")
+              why = f" ({r['reason']})" if r.get("reason") else ""
               if r["status"] not in ("passed", "unsupported") or r["cleanup"] != "ok":
-                  bad.append(f"{case}: {r['status']}, cleanup {r['cleanup']}")
+                  bad.append(f"{case}: {r['status']}{why}, cleanup {r['cleanup']}")
               if r["status"] == "unsupported" and not r["may_be_unsupported"]:
                   bad.append(f"{case}: unsupported where it must run")
-              rows.append(f"| {case} | {r['status']} ({r['tests_listed']} tests) | {r['host']['os']} {r['host']['kernel']} | {r['limitation'] or ''} |")
+              rows.append(f"| {case} | {r['status']}{why} ({r['tests_listed']} tests) | {r['host']['os']} {r['host']['kernel']} | {r['limitation'] or ''} |")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
               out.write(f"### Sandbox walls at `{os.environ['COMMIT']}`\n\n| case | status | host | limitation |\n|---|---|---|---|\n")
               out.write("\n".join(rows) + "\n")
