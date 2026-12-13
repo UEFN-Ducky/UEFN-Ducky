@@ -257,6 +257,18 @@ fn finish(ran: Option<Result<Value, String>>, stopped: Option<String>) -> Value 
     }
 }
 
+/// Whether a server with no VM box may start on this PC at the sandbox's level
+/// (`level_for(chat)`; with no OS chosen, the PC's own): a VM level with no box answers that
+/// the box isn't ready, a missing one its fix. Native and off go on to the walls as before.
+fn on_the_pc(level: &crate::sandbox::walls::level::Level) -> Result<(), String> {
+    use crate::sandbox::walls::{level::Level, wrapper::IN_THE_VM};
+    match level {
+        Level::Vm => Err(mcp_session::box_not_ready_or(IN_THE_VM.to_string())),
+        Level::Missing(fix) => Err(fix.clone()),
+        _ => Ok(()),
+    }
+}
+
 /// Where a stdio server may start, or why it may not.
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
 fn stdio_target(sandbox: &Path, conv_id: &str, command: &str, cwd: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -317,6 +329,8 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
                 let (launch, cleanup) = mcp_session::plan_vm(&vm, &exe, &args, &workdir, &pass, &tag)?;
                 return Ok((launch, false, workdir, None, Some(cleanup)));
             }
+            // The sandbox's own OS choice (a Linux box) never starts on the PC's walls.
+            on_the_pc(&crate::sandbox::walls::level::level_for(&cid))?;
             let (launch, walled) = mcp_session::plan(walls, &workdir, &exe, &args, &env_keep)?;
             Ok((launch, walled, workdir, Some(run_env), None))
         })
@@ -509,6 +523,24 @@ mod tests {
         }
         let said = mcp_session::plan(full, Path::new("w"), &exe(), &[], &[]).unwrap_err();
         assert!(said.starts_with(NO_LETTER), "{said}");
+    }
+
+    #[test]
+    fn an_mcp_server_of_a_sandbox_set_to_linux_does_not_start_on_the_pc() {
+        use crate::sandbox::{vm::apps::BOX_NOT_READY, walls::level::Level};
+        // A Linux choice on a PC with native walls: `level_for` answers Vm (VM ready) or the fix.
+        assert_eq!(on_the_pc(&Level::Vm), Err(BOX_NOT_READY.to_string()), "the VM path's answer, as a VM PC gets today");
+        let fix = "This sandbox is set to run Linux in Ducky's Linux VM, which this PC can't start: no virtualization.";
+        assert_eq!(on_the_pc(&Level::Missing(fix.into())), Err(fix.to_string()));
+    }
+
+    #[test]
+    fn an_mcp_server_of_a_sandbox_with_no_choice_starts_as_before() {
+        use crate::sandbox::walls::level::Level;
+        // No choice: `level_for` is the PC's `level()`; native and off go on to the walls hook.
+        for level in [Level::Native("processcontainer"), Level::Native("bubblewrap"), Level::Off] {
+            assert_eq!(on_the_pc(&level), Ok(()), "{level:?}");
+        }
     }
 
     #[test]
