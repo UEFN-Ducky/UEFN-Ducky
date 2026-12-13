@@ -140,6 +140,8 @@ catalog! {
     "sandbox_settings_set" => Settings, Write, ["settings", "generation"];
     "sandbox_set_budget" => Settings, Write, ["patch"];
     "sandbox_vm_remove" => Settings, Write, [];
+    "sandbox_vm_start" => Settings, Write, [];
+    "sandbox_vm_stop" => Settings, Write, [];
     "sandbox_checks" => Checks, Read, [];
     "sandbox_check" => Checks, Write, ["mode"];
     "sandbox_check_result" => Checks, Read, ["id"];
@@ -202,6 +204,7 @@ pub const SERVED: &[&str] = &[
     "sandbox_overview",
     "sandbox_rows",
     "sandbox_logs",
+    "sandbox_shell",
     "sandbox_set_budget",
     "sandbox_check",
     "sandbox_check_result",
@@ -306,7 +309,7 @@ fn limit(args: &Fields, default: usize) -> usize {
 /// Serves [`SERVED`]; the rest of the catalog answers [`unsupported`]. Only reached by a
 /// local caller ([`call_in`] refuses a remote one first).
 fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
-    use crate::sandbox::{check, inventory, logs, overview, rows, settings, wsl};
+    use crate::sandbox::{check, inventory, overview, rows, settings, wsl};
     Box::pin(async move {
         match name {
             "sandbox_overview" => inventory::shared().map_or_else(no_engine, |inv| ok(overview::overview(&inv))),
@@ -314,14 +317,15 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 Some(inv) => ok(rows::rows(&inv, &arg(&args, "cursor"), limit(&args, 100), &arg(&args, "kind"))),
                 None => no_engine(),
             },
-            "sandbox_logs" => match inventory::shared() {
-                Some(inv) => {
-                    let engine = crate::sandbox::vm::production();
-                    let limit = limit(&args, logs::PANEL_LIMIT_DEFAULT).min(logs::PANEL_LIMIT_MAX);
-                    logs::panel_logs(&inv, engine.as_deref(), &arg(&args, "chat_id"), &arg(&args, "row_id"), &arg(&args, "cursor"), limit).await
+            "sandbox_logs" => logs_answer(inventory::shared(), &args).await,
+            "sandbox_action" | "sandbox_image_remove" | "sandbox_vm_start" | "sandbox_vm_stop" => {
+                let answer = row_action(name, args).await;
+                if let Some(word) = count_word(name, &answer) {
+                    crate::api::usage_events::sandbox_images(&api, word, answer["ok"] == true).await;
                 }
-                None => no_engine(),
-            },
+                answer
+            }
+            "sandbox_shell" => shell_answer(&api, inventory::shared(), &arg(&args, "row_id")).await,
             "sandbox_set_budget" => match settings::set_budget(&api, args.get("patch").unwrap_or(&Value::Null)).await {
                 Ok(out) => ok(out),
                 Err(error) => refusal("invalid", error, None),
@@ -347,6 +351,80 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             _ => unsupported(name),
         }
     })
+}
+
+// ── row actions (S8.18), the shell (S8.16) and the logs pane (S8.14) ─────────────────
+
+use crate::sandbox::inventory::{Inventory, Row};
+
+/// The row the tab names, from the inventory (never from the caller's text).
+fn find_row(inv: &Inventory, row_id: &str) -> Option<Row> {
+    inv.snapshots().into_iter().flat_map(|snapshot| snapshot.rows).find(|row| row.id == row_id)
+}
+
+/// `sandbox_logs(row_id, cursor, limit)`; no inventory: the typed `unsupported` refusal.
+async fn logs_answer(inv: Option<Arc<Inventory>>, args: &Fields) -> Value {
+    use crate::sandbox::logs;
+    let Some(inv) = inv else { return unsupported("sandbox_logs") };
+    let engine = crate::sandbox::vm::production();
+    let limit = limit(args, logs::PANEL_LIMIT_DEFAULT).min(logs::PANEL_LIMIT_MAX);
+    logs::panel_logs(&inv, engine.as_deref(), &arg(args, "chat_id"), &arg(args, "row_id"), &arg(args, "cursor"), limit).await
+}
+
+/// The `sandbox.images` word a click counts under (S8.18b, `actions::COUNT_*`); None for
+/// anything else, and for a click that never ran (`unavailable`).
+fn count_word(name: &str, answer: &Value) -> Option<&'static str> {
+    if answer["unavailable"] == true {
+        return None;
+    }
+    match (name, answer["action"].as_str()) {
+        ("sandbox_image_remove", _) => Some("image_remove"),
+        ("sandbox_action", Some("start")) => Some("start"),
+        ("sandbox_action", Some("delete")) => Some("remove"),
+        _ => None,
+    }
+}
+
+/// S8.18's clicks: `(method, args) -> answer` for `sandbox_action` (`start` / `delete`),
+/// `sandbox_image_remove`, `sandbox_vm_start` and `sandbox_vm_stop`. It runs off the async
+/// threads (each runs podman) and only for a local caller. `sandbox::actions` holds them, but
+/// `sandbox/mod.rs` doesn't declare it yet; its owner connects them here (see notes for the
+/// adapter: `actions::start_container` / `remove_container` / `image_remove` / `vm_start` /
+/// `vm_stop` with `LocalClick::from_panel(true)`).
+pub type RowActions = fn(&'static str, Fields) -> Value;
+
+static ROW_ACTIONS: RwLock<Option<RowActions>> = RwLock::new(None);
+
+pub fn connect_row_actions(run: RowActions) {
+    *ROW_ACTIONS.write().unwrap_or_else(|poison| poison.into_inner()) = Some(run);
+}
+
+/// One click through the connected [`RowActions`]; the answer carries `action` for [`count_word`].
+async fn row_action(name: &'static str, args: Fields) -> Value {
+    let Some(run) = *ROW_ACTIONS.read().unwrap_or_else(|poison| poison.into_inner()) else {
+        return unsupported(name);
+    };
+    let action = arg(&args, "action");
+    let mut done = tokio::task::spawn_blocking(move || run(name, args)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None));
+    if let Some(map) = done.as_object_mut() {
+        map.insert("action".into(), action.into());
+    }
+    done
+}
+
+/// `sandbox_shell(row_id)`: a container row's shell (`podman exec`), or a chat's folder
+/// shell when `row_id` is that chat's id. `terminals::manager` refuses another chat's or a
+/// stopped container.
+async fn shell_answer(api: &Arc<Api>, inv: Option<Arc<Inventory>>, row_id: &str) -> Value {
+    let manager = &crate::terminals::manager::MANAGER;
+    if let Some(row) = inv.as_deref().and_then(|inv| find_row(inv, row_id)) {
+        return manager.sandbox_shell(api, &row.owner_chat, &row.name, "").await;
+    }
+    match crate::sandbox::paths::valid_conv(row_id) {
+        Ok(conv) => manager.sandbox_shell(api, &conv, "", "").await,
+        Err(_) if inv.is_none() => unsupported("sandbox_shell"),
+        Err(_) => refusal("not_found", format!("No sandbox or container row '{row_id}'."), None),
+    }
 }
 
 fn backend_of(level: &level::Level) -> &'static str {
@@ -592,8 +670,9 @@ mod tests {
             assert_eq!(method.params, &params[..], "{name}'s params differ from api_contract.json");
         }
         for method in CATALOG {
-            // ponytail: S8.52's `sandbox_change_*` wait for their contract entries (api-types' generator).
-            if !method.name.starts_with("sandbox_change_") {
+            // ponytail: S8.52's `sandbox_change_*` and S8.18's VM start/stop wait for their
+            // contract entries (api-types' generator).
+            if !method.name.starts_with("sandbox_change_") && !method.name.starts_with("sandbox_vm_st") {
                 assert!(contract.contains_key(method.name), "{} is served but not in api_contract.json", method.name);
             }
         }
@@ -654,6 +733,57 @@ mod tests {
     async fn an_unknown_method_is_invalid() {
         let out = call_in(&Services::empty(), api(), "sandbox_wipe_disk", Fields::new(), Caller::Local).await;
         assert_eq!(out["code"], "invalid");
+    }
+
+    fn fields(pairs: &[(&str, Value)]) -> Fields {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_cannot_start_or_remove_a_row() {
+        let clicks = [
+            ("sandbox_action", fields(&[("row_id", json!("svc-1")), ("action", json!("start")), ("generation", json!(1))])),
+            ("sandbox_action", fields(&[("row_id", json!("svc-1")), ("action", json!("delete")), ("generation", json!(1))])),
+            ("sandbox_image_remove", fields(&[("id", json!("img-1")), ("force", json!(true))])),
+            ("sandbox_vm_start", Fields::new()),
+            ("sandbox_vm_stop", Fields::new()),
+        ];
+        for (name, args) in clicks {
+            let out = call(api(), name, args, Caller::Remote).await;
+            assert_eq!(out["code"], "forbidden", "{name}: {out}");
+        }
+        // Locally, with nobody connected, a click runs nothing and is not counted.
+        let out = row_action("sandbox_action", fields(&[("row_id", json!("svc-1")), ("action", json!("start"))])).await;
+        assert_eq!(out["code"], "unsupported", "{out}");
+        assert_eq!(count_word("sandbox_action", &out), None);
+    }
+
+    #[tokio::test]
+    async fn the_shell_method_is_this_pc_only() {
+        assert!(SERVED.contains(&"sandbox_shell"));
+        assert!(methods()["sandbox_shell"].reach == Reach::ThisPc);
+        let out = call(api(), "sandbox_shell", fields(&[("row_id", json!("svc-1"))]), Caller::Remote).await;
+        assert_eq!(out["code"], "forbidden", "{out}");
+    }
+
+    #[tokio::test]
+    async fn logs_without_an_inventory_are_unsupported() {
+        let out = logs_answer(None, &fields(&[("row_id", json!("svc-1"))])).await;
+        assert_eq!(out["code"], "unsupported", "{out}");
+        assert_eq!(out["unavailable"], true);
+    }
+
+    #[test]
+    fn a_row_action_is_counted_by_its_own_word() {
+        let ran = |action: &str| json!({"ok": true, "action": action});
+        assert_eq!(count_word("sandbox_action", &ran("start")), Some("start"));
+        assert_eq!(count_word("sandbox_action", &ran("delete")), Some("remove"));
+        assert_eq!(count_word("sandbox_image_remove", &ran("")), Some("image_remove"));
+        assert_eq!(count_word("sandbox_action", &ran("restart")), None);
+        assert_eq!(count_word("sandbox_vm_stop", &ran("")), None);
+        // A refused click still counts (ok=false); one that never ran does not.
+        assert_eq!(count_word("sandbox_image_remove", &json!({"ok": false, "code": "in_use"})), Some("image_remove"));
+        assert_eq!(count_word("sandbox_image_remove", &unsupported("sandbox_image_remove")), None);
     }
 
     #[tokio::test]
