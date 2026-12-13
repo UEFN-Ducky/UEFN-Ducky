@@ -543,10 +543,14 @@ impl PodmanDriver {
     fn windows_ready(&self) -> VmResult<()> {
         let refused = |reason: String| VmError::Refused { reason, fix: "Try again; if it keeps failing, restart the PC.".into() };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| refused(format!("no runtime for the VM: {e}")))?;
-        match rt.block_on(tokio::time::timeout(SETUP_LIMIT, super::windows::ensure_ready())) {
-            Err(_) => Err(VmError::TimedOut { after: SETUP_LIMIT }),
-            Ok(answer) if answer["ok"] == true => Ok(()),
-            Ok(answer) => Err(refused(answer["error"].as_str().unwrap_or("Ducky's Podman machine did not come up").to_string())),
+        let Ok(answer) = rt.block_on(tokio::time::timeout(SETUP_LIMIT, super::windows::ensure_ready())) else {
+            return Err(VmError::TimedOut { after: SETUP_LIMIT });
+        };
+        // The VM status shows Windows' safety flags (drives hidden, host blocked, bridges), ready or not.
+        super::record_safety(&answer);
+        match answer["ok"] == true {
+            true => Ok(()),
+            false => Err(refused(answer["error"].as_str().unwrap_or("Ducky's Podman machine did not come up").to_string())),
         }
     }
 
@@ -1204,6 +1208,17 @@ pub(crate) mod tests {
         let args = vec!["ps".to_string()];
         assert_eq!(run.env, super::super::windows::call_env(&super::super::windows::machine_env(&data, bin), &name, &args));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_ready_records_the_safety_flags() {
+        let source = include_str!("engine.rs");
+        let start = source.find("fn windows_ready(&self)").expect("windows_ready");
+        let body = &source[start..start + source[start..].find("\n    }\n").expect("end of windows_ready")];
+        let recorded = body.find("super::record_safety(&answer)").expect("the answer is recorded");
+        assert!(recorded > body.find("super::windows::ensure_ready()").expect("Windows' ensure_ready"));
+        assert!(recorded < body.find("match answer").expect("the match on the answer"), "before ok and refusal split");
+        assert_eq!(body.matches("ensure_ready()").count(), 1, "no extra start");
     }
 
     #[test]
