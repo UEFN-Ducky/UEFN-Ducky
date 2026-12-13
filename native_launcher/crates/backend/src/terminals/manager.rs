@@ -5,8 +5,8 @@
 //! held for a lookup only, never across an await.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -16,6 +16,138 @@ use super::session::{hex_id, now, Session, BG_START_GRACE_S};
 use super::{approval, commit_guard, install_guard, path_env, run_durations, shells};
 use crate::api::Api;
 use crate::panel_misc::ws::Bridge;
+use crate::sandbox::walls;
+
+// ---- sandbox walls for terminals (S3.3) ---------------------------------------------------
+
+/// The helper's exit code when the walls themselves failed to start.
+pub const WALLS_EXIT: i64 = 125;
+/// Prefix of every error the walls helper caused, never read as a missing shell.
+pub const WALLS_DID_NOT_START: &str = "The sandbox walls did not start: ";
+/// Answered for a sandbox folder whose walls live in Ducky's Linux VM.
+pub const IN_THE_VM: &str = "This sandbox's walls are in Ducky's Linux VM; start it through the VM.";
+
+/// The walls as wall-link connects them: this machine's level and the wrapped launch of
+/// `argv` started in `workdir`, keeping `env_keep` (`walls::for_path(workdir)?.wrap(...)`).
+#[derive(Clone, Copy)]
+pub struct WallsLink {
+    pub level: fn() -> walls::Level,
+    pub wrap: fn(workdir: &Path, argv: &[String], env_keep: &[String]) -> Result<walls::Wrap, String>,
+}
+
+static WALLS: OnceLock<WallsLink> = OnceLock::new();
+
+/// wall-link connects the walls once at startup. Until then terminals start as before
+/// (nothing on main can wall them yet).
+pub fn connect_walls(link: WallsLink) {
+    let _ = WALLS.set(link);
+}
+
+/// The pure choice for a terminal started in `workdir`: `Ok(None)` = start `argv` as is,
+/// `Ok(Some)` = start this wrapped launch, `Err` = refused with the fix. A folder outside
+/// every sandbox is never wrapped and never asks `wrap`.
+pub fn walled_start(
+    argv: &[String],
+    workdir: &Path,
+    level: &walls::Level,
+    wrap: impl FnOnce(&[String]) -> Result<walls::Wrap, String>,
+) -> Result<Option<walls::Wrap>, String> {
+    if crate::sandbox::paths::owner_of(workdir).is_empty() {
+        return Ok(None);
+    }
+    match level {
+        walls::Level::Off => Ok(None),
+        walls::Level::Native => wrap(argv).map(Some),
+        walls::Level::Vm => Err(IN_THE_VM.to_string()),
+        walls::Level::Missing(why) => Err(why.clone()),
+    }
+}
+
+/// The sandbox's own environment for a terminal in `workdir` (its profile, temp and cache
+/// folders): only the values that differ from Ducky's own, never one the caller passed.
+pub fn sandbox_env_for(workdir: &Path, caller: &[(String, String)]) -> Vec<(String, String)> {
+    let owner = crate::sandbox::paths::owner_of(workdir);
+    if owner.is_empty() {
+        return Vec::new();
+    }
+    let Ok(sandbox) = crate::sandbox::paths::sandbox_dir(&owner, false) else { return Vec::new() };
+    crate::sandbox::paths::sandbox_env(&sandbox, &Map::new())
+        .into_iter()
+        .filter(|(key, value)| std::env::var(key).ok().as_deref() != Some(value.as_str()))
+        .filter(|(key, _)| !caller.iter().any(|(name, _)| name == key))
+        .collect()
+}
+
+/// `argv` and `env` as the terminal starts them: the sandbox environment added, then the
+/// walls' launch around the shell. `env_keep` = the caller's names plus the sandbox's own,
+/// so the walled shell still sees them.
+fn walled_argv(
+    argv: Vec<String>,
+    mut env: Vec<(String, String)>,
+    caller: &[(String, String)],
+    workdir: &Path,
+    link: Option<WallsLink>,
+) -> Result<(Vec<String>, Vec<(String, String)>, bool), String> {
+    let Some(link) = link else { return Ok((argv, env, false)) };
+    let added = sandbox_env_for(workdir, caller);
+    let mut keep: Vec<String> = caller.iter().map(|(name, _)| name.clone()).collect();
+    keep.extend(added.iter().map(|(name, _)| name.clone()));
+    let wrapped = walled_start(&argv, workdir, &(link.level)(), |argv| (link.wrap)(workdir, argv, &keep))?;
+    env.extend(added);
+    match wrapped {
+        None => Ok((argv, env, false)),
+        Some(w) => {
+            env.extend(w.env);
+            let argv = std::iter::once(w.program.to_string_lossy().into_owned()).chain(w.args).collect();
+            Ok((argv, env, true))
+        }
+    }
+}
+
+/// Said once when a walled `bash` on Windows starts as PowerShell.
+pub const GIT_BASH_WALLED: &str = "Git Bash can't run inside the sandbox walls: this terminal is PowerShell.";
+
+/// Windows, walled: Git Bash's msys2 programs die at start inside the walls (0xC0000142),
+/// so `bash` becomes `<posix_sh> sh -i` when a walled POSIX sh is installed, else
+/// PowerShell. Answers `(label, argv)`; `argv` `None` = resolve `label` as usual.
+pub fn walled_shell(requested: &str, posix_sh: Option<PathBuf>) -> (String, Option<Vec<String>>) {
+    if requested != "bash" {
+        return (requested.to_string(), None);
+    }
+    match posix_sh {
+        Some(sh) => ("bash".into(), Some(vec![sh.to_string_lossy().into_owned(), "sh".into(), "-i".into()])),
+        None => ("powershell".into(), None),
+    }
+}
+
+/// A POSIX sh that runs inside the walls on Windows. ponytail: none ships yet, so walled
+/// `bash` is PowerShell; return its path here once one is bundled.
+fn walled_sh() -> Option<PathBuf> {
+    None
+}
+
+/// Whether a terminal in `workdir` would start inside native walls (cheap: path + level).
+fn walls_hold(workdir: &Path) -> bool {
+    WALLS.get().is_some_and(|link| (link.level)() == walls::Level::Native) && !crate::sandbox::paths::owner_of(workdir).is_empty()
+}
+
+/// A walled shell that ended at once with the helper's [`WALLS_EXIT`]: the walls failed,
+/// not the shell. `None` for anything else.
+pub fn walls_start_error(walled: bool, alive: bool, exit_code: Option<i64>, tail: &str) -> Option<String> {
+    (walled && !alive && exit_code == Some(WALLS_EXIT)).then(|| {
+        let text = tail.trim();
+        format!("{WALLS_DID_NOT_START}{}", if text.is_empty() { "the walls helper exited with 125" } else { text })
+    })
+}
+
+/// A failed start of a walled shell names the walls; a plain one keeps its own text.
+fn start_failed(walled: bool, error: String) -> String {
+    if walled && !error.starts_with(WALLS_DID_NOT_START) {
+        format!("{WALLS_DID_NOT_START}{error}")
+    } else {
+        error
+    }
+}
 
 /// Terminals one chat may keep open.
 const MAX_CHAT_SHELLS: usize = 6;
@@ -394,30 +526,70 @@ impl Manager {
         }
         let closed = if conv_id.is_empty() { Vec::new() } else { self.make_room(api, conv_id).await };
         let owner = Self::resolve_owner(api, conv_id, owner_hint).await;
-        // Today's PATH (a program installed after Ducky started is found), the caller's env on top.
+        // Today's PATH (a program installed after Ducky started is found), the caller's env on
+        // top; in a sandbox folder the sandbox's environment and the walls around the shell
+        // (S3.3). `Err` here is a refusal with the fix, never a reason to try another shell.
+        // Never Git's bash.exe inside the walls on Windows (S3.3).
+        let mut shell_note = None;
+        let mut walled_argv0 = None;
+        if cfg!(windows) && shell_norm == "bash" && walls_hold(Path::new(&workdir)) {
+            let (label, argv) = walled_shell(&shell_norm, walled_sh());
+            if argv.is_none() {
+                shell_note = Some(GIT_BASH_WALLED);
+                fallback = true;
+            }
+            (shell_norm, walled_argv0) = (label, argv);
+        }
         let start = |label: String| {
-            let extra = env.to_vec();
+            let (extra, folder, fixed) = (env.to_vec(), workdir.clone(), walled_argv0.clone());
             async move {
                 let started = tokio::task::spawn_blocking(move || {
-                    let argv = shells::resolve_shell(&label, agent)?;
+                    let argv = match fixed.filter(|_| label == "bash") {
+                        Some(argv) => argv,
+                        None => shells::resolve_shell(&label, agent).map_err(|error| (false, error))?,
+                    };
                     let mut env = path_env::env_with_fresh_path(None);
-                    env.extend(extra);
-                    Ok::<_, String>((argv, env))
+                    env.extend(extra.iter().cloned());
+                    walled_argv(argv, env, &extra, Path::new(&folder), WALLS.get().copied()).map_err(|why| (true, why))
                 });
-                started.await.map_err(|error| error.to_string())?
+                started.await.map_err(|error| (false, error.to_string()))?
             }
         };
-        let session = match start(shell_norm.clone()).await.and_then(|(argv, env)| Session::spawn_with_owner(&argv, &shell_norm, &workdir, title, agent, false, &owner, &env)) {
+        let spawn_one = |shell: String, started: Result<(Vec<String>, Vec<(String, String)>, bool), (bool, String)>| {
+            let (workdir, owner) = (workdir.clone(), owner.clone());
+            async move {
+                let (argv, env, walled) = started?;
+                let session = Session::spawn_with_owner(&argv, &shell, &workdir, title, agent, false, &owner, &env).map_err(|error| (walled, start_failed(walled, error)))?;
+                if walled {
+                    // The helper exits at once with 125 when the walls fail; give it a moment.
+                    for _ in 0..6 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let state = session.to_dict();
+                        let (alive, code) = (state["alive"].as_bool().unwrap_or(true), state["exit_code"].as_i64());
+                        if let Some(why) = walls_start_error(true, alive, code, &session.tail(2000)) {
+                            return Err((true, why));
+                        }
+                        if !alive {
+                            break;
+                        }
+                    }
+                }
+                Ok::<_, (bool, String)>(session)
+            }
+        };
+        let session = match spawn_one(shell_norm.clone(), start(shell_norm.clone()).await).await {
             Ok(session) => session,
-            Err(first) if shell_norm == "bash" => {
+            Err((true, why)) => return json!({"ok": false, "error": why, "walls": false}),
+            Err((false, first)) if shell_norm == "bash" => {
                 shell_norm = "powershell".into();
                 fallback = true;
-                match start(shell_norm.clone()).await.and_then(|(argv, env)| Session::spawn_with_owner(&argv, &shell_norm, &workdir, title, agent, false, &owner, &env)) {
+                match spawn_one(shell_norm.clone(), start(shell_norm.clone()).await).await {
                     Ok(session) => session,
-                    Err(second) => return json!({"ok": false, "error": second, "hint": format!("bash failed ({first}); powershell also failed")}),
+                    Err((true, why)) => return json!({"ok": false, "error": why, "walls": false}),
+                    Err((false, second)) => return json!({"ok": false, "error": second, "hint": format!("bash failed ({first}); powershell also failed")}),
                 }
             }
-            Err(error) => return json!({"ok": false, "error": error}),
+            Err((_, error)) => return json!({"ok": false, "error": error}),
         };
         let shown = is_shown(&locked(&self.visible), &session.id);
         let bridge = bridged(&session, shown).await;
@@ -428,7 +600,10 @@ impl Manager {
                 self.busy_changed(&api, &sid, busy);
             }
         }));
-        let extra = if closed.is_empty() { json!({}) } else { json!({"closed": closed}) };
+        let mut extra = if closed.is_empty() { json!({}) } else { json!({"closed": closed}) };
+        if let Some(note) = shell_note {
+            extra["shell_note"] = json!(note);
+        }
         if push_open {
             Self::emit_open(api, &session, conv_id, activate);
         }
@@ -1015,6 +1190,147 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::closes_for_team;
+
+    // ---- S3.3: walls around terminals in sandbox folders ----
+
+    use super::{walled_argv, walled_start, walls, walls_start_error, start_failed, WallsLink, IN_THE_VM, WALLS_DID_NOT_START};
+    use std::path::{Path, PathBuf};
+
+    const EXE: &str = "/opt/ducky/UEFN-Ducky";
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|w| w.to_string()).collect()
+    }
+
+    /// A real sandbox `work` folder (owner_of resolves it); removed on drop.
+    struct SandboxWork(PathBuf, PathBuf);
+    impl SandboxWork {
+        fn new() -> Self {
+            let id = format!("term-walls-{}", crate::api::uuid4());
+            let root = crate::sandbox::paths::root().join(&id);
+            let work = root.join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            SandboxWork(root, work)
+        }
+    }
+    impl Drop for SandboxWork {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn helper(argv: &[String]) -> Result<walls::Wrap, String> {
+        let mut args = words(&["sandbox-exec", "--"]);
+        args.extend(argv.iter().cloned());
+        Ok(walls::Wrap { program: EXE.into(), args, env: vec![("DUCKY_WALLS_POLICY".into(), "{}".into())] })
+    }
+
+    fn native() -> walls::Level {
+        walls::Level::Native
+    }
+
+    fn link_wrap(_: &Path, argv: &[String], keep: &[String]) -> Result<walls::Wrap, String> {
+        let mut w = helper(argv)?;
+        w.env.push(("KEEP".into(), keep.join(",")));
+        Ok(w)
+    }
+
+    #[test]
+    fn a_shell_in_a_sandbox_folder_starts_through_the_helper() {
+        let sbx = SandboxWork::new();
+        let shell = words(&["/bin/bash", "--noprofile", "--norc"]);
+        let got = walled_start(&shell, &sbx.1, &native(), helper).unwrap().expect("wrapped");
+        assert_eq!(got.program, PathBuf::from(EXE));
+        assert_eq!(got.args, words(&["sandbox-exec", "--", "/bin/bash", "--noprofile", "--norc"]));
+
+        let link = WallsLink { level: native, wrap: link_wrap };
+        let caller = vec![("MY_TOKEN_NAME".to_string(), "x".to_string())];
+        let (argv, env, walled) = walled_argv(shell.clone(), caller.clone(), &caller, &sbx.1, Some(link)).unwrap();
+        assert!(walled);
+        assert_eq!(argv[0], EXE);
+        assert_eq!(argv[1..3], words(&["sandbox-exec", "--"]));
+        assert_eq!(argv[3..], shell[..]);
+        assert!(env.iter().any(|(k, _)| k == "DUCKY_WALLS_POLICY"), "the rules ride along");
+        let keep = &env.iter().find(|(k, _)| k == "KEEP").unwrap().1;
+        assert!(keep.split(',').any(|name| name == "MY_TOKEN_NAME"), "the caller's names are kept: {keep}");
+    }
+
+    #[test]
+    fn a_shell_in_a_project_folder_starts_as_before() {
+        let outside = std::env::temp_dir();
+        let shell = words(&["/bin/bash"]);
+        let refuse = |_: &[String]| -> Result<walls::Wrap, String> { panic!("a project folder is never wrapped") };
+        for level in [walls::Level::Native, walls::Level::Vm, walls::Level::Missing("no walls".into()), walls::Level::Off] {
+            assert_eq!(walled_start(&shell, &outside, &level, refuse), Ok(None));
+        }
+        let link = WallsLink { level: native, wrap: link_wrap };
+        let env = vec![("PATH".to_string(), "/usr/bin".to_string())];
+        let (argv, got_env, walled) = walled_argv(shell.clone(), env.clone(), &[], &outside, Some(link)).unwrap();
+        assert_eq!((argv, got_env, walled), (shell.clone(), env.clone(), false));
+        // Not connected yet: exactly as before.
+        let sbx = SandboxWork::new();
+        assert_eq!(walled_argv(shell.clone(), env.clone(), &[], &sbx.1, None).unwrap(), (shell, env, false));
+    }
+
+    #[test]
+    fn a_plain_terminal_in_a_sandbox_gets_the_sandbox_environment() {
+        let sbx = SandboxWork::new();
+        let link = WallsLink { level: native, wrap: link_wrap };
+        let (_, env, _) = walled_argv(words(&["pwsh"]), Vec::new(), &[], &sbx.1, Some(link)).unwrap();
+        let get = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        let home = PathBuf::from(get("HOME").expect("HOME points into the sandbox"));
+        assert_eq!(home, sbx.0.join("home"));
+        assert_eq!(PathBuf::from(get("TEMP").unwrap()), sbx.0.join("temp"));
+        assert_eq!(PathBuf::from(get("DUCKY_SANDBOX").unwrap()), sbx.0);
+        let keep = get("KEEP").unwrap();
+        assert!(keep.split(',').any(|n| n == "HOME") && keep.split(',').any(|n| n == "TEMP"), "{keep}");
+
+        // A value the caller passed wins over the sandbox's own.
+        let caller = vec![("HOME".to_string(), "/mine".to_string())];
+        let (_, env, _) = walled_argv(words(&["pwsh"]), caller.clone(), &caller, &sbx.1, Some(link)).unwrap();
+        let homes: Vec<_> = env.iter().filter(|(k, _)| k == "HOME").map(|(_, v)| v.as_str()).collect();
+        assert_eq!(homes, ["/mine"]);
+    }
+
+    #[test]
+    fn with_no_walls_a_sandbox_terminal_is_refused_with_the_fix() {
+        let sbx = SandboxWork::new();
+        let never = |_: &[String]| -> Result<walls::Wrap, String> { panic!("never wrapped without walls") };
+        let fix = "sandbox walls are not available: no user namespaces. To fix: install Ducky's Linux VM";
+        assert_eq!(walled_start(&words(&["bash"]), &sbx.1, &walls::Level::Missing(fix.into()), never), Err(fix.to_string()));
+        assert_eq!(walled_start(&words(&["bash"]), &sbx.1, &walls::Level::Vm, never), Err(IN_THE_VM.to_string()));
+        // A rules failure is a refusal too, never an unwalled start.
+        assert_eq!(walled_start(&words(&["bash"]), &sbx.1, &native(), |_| Err("no rules".into())), Err("no rules".to_string()));
+        fn missing() -> walls::Level {
+            walls::Level::Missing("turn on virtualization".into())
+        }
+        let link = WallsLink { level: missing, wrap: link_wrap };
+        assert_eq!(walled_argv(words(&["bash"]), Vec::new(), &[], &sbx.1, Some(link)).unwrap_err(), "turn on virtualization");
+    }
+
+    #[test]
+    fn a_walls_error_is_not_read_as_a_missing_bash() {
+        let why = walls_start_error(true, false, Some(125), "policy: unknown field `x`\n").unwrap();
+        assert_eq!(why, format!("{WALLS_DID_NOT_START}policy: unknown field `x`"));
+        assert!(walls_start_error(true, false, Some(125), "").unwrap().starts_with(WALLS_DID_NOT_START));
+        assert_eq!(walls_start_error(false, false, Some(125), "x"), None, "an unwalled shell's 125 is its own");
+        assert_eq!(walls_start_error(true, true, None, ""), None, "still running: started fine");
+        assert_eq!(walls_start_error(true, false, Some(1), "bash: no"), None);
+        assert_eq!(start_failed(true, "spawn failed".into()), format!("{WALLS_DID_NOT_START}spawn failed"));
+        assert_eq!(start_failed(false, "Git Bash not found".into()), "Git Bash not found");
+    }
+
+    #[test]
+    fn walled_bash_on_windows_is_never_git_bash() {
+        use super::{walled_shell, GIT_BASH_WALLED};
+        assert_eq!(walled_shell("bash", None), ("powershell".to_string(), None));
+        let (label, argv) = walled_shell("bash", Some(PathBuf::from(r"C:\Ducky\tools\busybox.exe")));
+        assert_eq!(label, "bash");
+        assert_eq!(argv.unwrap(), words(&[r"C:\Ducky\tools\busybox.exe", "sh", "-i"]));
+        assert_eq!(walled_shell("powershell", None), ("powershell".to_string(), None));
+        assert!(super::walled_sh().is_none(), "no walled sh ships yet");
+        assert!(GIT_BASH_WALLED.contains("PowerShell"));
+    }
 
     #[test]
     fn a_finished_background_job_tells_its_chat_once_after_the_grace() {
