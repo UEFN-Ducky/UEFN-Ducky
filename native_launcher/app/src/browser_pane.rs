@@ -16,6 +16,13 @@
 //! cookie key is on disk only while Ducky runs, and Hello holds it the rest of the time.
 //! ponytail: the `enableCdp` pref is not read here (CDP: `UEFN_DUCKY_BROWSER_CDP=1` only).
 //!
+//! Privacy, always on: Edge's Strict tracking prevention, requests to the ad / tracker hosts in
+//! `browser_blocklist.txt` answered 403 before they leave (never YouTube, Google sign-in or
+//! bot checks: [`NEVER_BLOCK`]), tracking parameters (`utm_*`, `fbclid`...) cut from page
+//! addresses, `Sec-GPC: 1` on every request, WebRTC kept off local IPs, SmartScreen on,
+//! autofill and password saving off.
+//! ponytail: no per-site switch; add one to the Browser settings when a site needs a tracker.
+//!
 //! Ducky's own backend reaches the panes through the page (`launcher_panes.py` asks
 //! `UiRpcBridge.tsx`'s `browser_pane`). For the Browser plugin's agent tools
 //! `browser_pane_command` also takes `devtools` (one DevTools method on the page) and `behind`
@@ -24,7 +31,9 @@
 //! A child of `ui`: page calls come in through [`call`], answers go out through `ui`.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use backend::api::account::vault;
@@ -37,7 +46,7 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
     GetCookiesCompletedHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
-    ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
+    ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -54,6 +63,20 @@ const INIT_FAILED: &str = "WebView2 runtime failed to initialize";
 const VITE_PORT: u16 = 5173;
 const PROFILE_FOLDER: &str = "webview2_browser_private";
 const CDP_ENV: &str = "UEFN_DUCKY_BROWSER_CDP";
+/// WebRTC may use the public address only: a page can't read the PC's local network IPs.
+const WEBRTC_ARG: &str = "--force-webrtc-ip-handling-policy=default_public_interface_only";
+/// Ad, tracker and malvertising hosts, one per line (`#` comments); subdomains are blocked too.
+const BLOCKLIST: &str = include_str!("browser_blocklist.txt");
+/// Never blocked, whatever the list says: video, sign-in and the bot checks sites need.
+const NEVER_BLOCK: &[&str] = &[
+    "youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com", "ytimg.com", "ggpht.com",
+    "accounts.google.com", "gstatic.com", "recaptcha.net", "challenges.cloudflare.com", "hcaptcha.com",
+];
+/// Query keys that only track the click (cut from page addresses), besides every `utm_*`.
+const TRACKING_PARAMS: &[&str] = &[
+    "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "twclid", "ttclid", "igshid",
+    "mc_cid", "mc_eid", "_hsenc", "_hsmi", "mkt_tok", "oly_enc_id", "oly_anon_id", "vero_id",
+];
 const HOST_CLASS: PCWSTR = w!("DuckyBrowserPane");
 /// A page whose renderer died is reloaded at most this often: one that dies on load must not spin.
 const RELOAD_GAP: Duration = Duration::from_secs(3);
@@ -121,6 +144,48 @@ fn url_parts(url: &str) -> Option<(String, String, u16)> {
         None => 80,
     };
     Some((scheme, host.to_ascii_lowercase(), port))
+}
+
+/// `host` and every domain above it (`a.b.com`, `b.com`, `com`).
+fn suffixes(host: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(host), |h| h.split_once('.').map(|(_, rest)| rest))
+}
+
+/// A request to `host` is an ad or a tracker: it is on [`BLOCKLIST`] (itself or a domain
+/// above it) and nothing on [`NEVER_BLOCK`] covers it.
+pub(super) fn blocked_host(host: &str) -> bool {
+    static LIST: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || suffixes(&host).any(|h| NEVER_BLOCK.contains(&h)) {
+        return false;
+    }
+    let list = LIST.get_or_init(|| {
+        BLOCKLIST.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
+    });
+    let listed = suffixes(&host).any(|h| list.contains(h));
+    listed
+}
+
+/// `url` without its tracking parameters, or None when it has none.
+pub(super) fn clean_tracking(url: &str) -> Option<String> {
+    let (head, frag) = url.split_once('#').map_or((url, None), |(h, f)| (h, Some(f)));
+    let (base, query) = head.split_once('?')?;
+    let tracking = |kv: &&str| {
+        let key = kv.split('=').next().unwrap_or("").to_ascii_lowercase();
+        key.starts_with("utm_") || TRACKING_PARAMS.contains(&key.as_str())
+    };
+    if !query.split('&').any(|kv| tracking(&kv)) {
+        return None;
+    }
+    let kept: Vec<&str> = query.split('&').filter(|kv| !tracking(kv)).collect();
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out = format!("{out}?{}", kept.join("&"));
+    }
+    if let Some(f) = frag {
+        out = format!("{out}#{f}");
+    }
+    Some(out)
 }
 
 /// `url` is Ducky's own UI (`ui_port`, or the Vite dev server): a pane showing it would
@@ -376,6 +441,8 @@ struct Pane {
     /// own page, at its last size on screen.
     behind_until: Option<Instant>,
     last_size: (i32, i32),
+    /// Ad and tracker requests blocked since its page started loading.
+    blocked: u32,
 }
 
 impl Pane {
@@ -394,6 +461,7 @@ impl Pane {
             "cert_error": self.cert_error,
             "visible": self.visible && self.css[2] > 0.0,
             "hidden_why": if self.visible { "" } else { self.hidden_why.as_str() },
+            "blocked": self.blocked,
         })
     }
 
@@ -589,6 +657,7 @@ fn open(pid: &str, url: &str, wid: &str, keep: bool) -> Value {
                 reloaded: None,
                 behind_until: None,
                 last_size: (0, 0),
+                blocked: 0,
             })
         });
         start(pid);
@@ -1031,10 +1100,12 @@ fn start_env() {
 
 fn start_env_now() {
     let options = CoreWebView2EnvironmentOptions::default();
+    let mut args = WEBRTC_ARG.to_string();
     if cdp_enabled() {
         // port 0: the OS picks one; DevToolsActivePort is written under EBWebView.
-        unsafe { options.set_additional_browser_arguments("--remote-debugging-port=0".into()) };
+        args.push_str(" --remote-debugging-port=0");
     }
+    unsafe { options.set_additional_browser_arguments(args) };
     let options: ICoreWebView2EnvironmentOptions = options.into();
     let done = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         |res: windows::core::Result<()>, env: Option<ICoreWebView2Environment>| {
@@ -1196,12 +1267,19 @@ fn read_bool(get: impl FnOnce(*mut BOOL) -> windows::core::Result<()>) -> bool {
     get(&mut b).is_ok() && b.as_bool()
 }
 
-/// Lock the page down and hook its events. None: the session is not InPrivate (fail closed).
+/// Lock the page down and hook its events. None: the session is not the one this run picked
+/// (InPrivate, or the saved profile Hello unlocked): fail closed.
 unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::core::Result<Option<ICoreWebView2>> {
     let webview = ctrl.CoreWebView2()?;
-    let private = webview.cast::<ICoreWebView2_13>().and_then(|w| w.Profile());
-    if !private.is_ok_and(|p| read_bool(|b| p.IsInPrivateModeEnabled(b))) {
+    let saved = with(|p| p.saved == Some(true));
+    let Ok(profile) = webview.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()) else {
         return Ok(None);
+    };
+    if read_bool(|b| profile.IsInPrivateModeEnabled(b)) == saved {
+        return Ok(None);
+    }
+    if let Ok(p3) = profile.cast::<ICoreWebView2Profile3>() {
+        let _ = p3.SetPreferredTrackingPreventionLevel(COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT);
     }
     if let Ok(c2) = ctrl.cast::<ICoreWebView2Controller2>() {
         let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 16, G: 16, B: 16 });
@@ -1211,8 +1289,46 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
     settings.SetIsWebMessageEnabled(false)?;
     if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
         let _ = s4.SetIsPasswordAutosaveEnabled(false);
+        let _ = s4.SetIsGeneralAutofillEnabled(false);
+    }
+    if let Ok(s8) = settings.cast::<ICoreWebView2Settings8>() {
+        let _ = s8.SetIsReputationCheckingRequired(true);
     }
     let mut token = Default::default();
+    // Every request of the page and its frames passes the blocker.
+    match webview.cast::<ICoreWebView2_22>() {
+        Ok(w22) => w22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+            w!("*"),
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+        )?,
+        Err(_) => webview.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
+    }
+    let key = id.to_string();
+    let requested = WebResourceRequestedEventHandler::create(Box::new(
+        move |_, args: Option<ICoreWebView2WebResourceRequestedEventArgs>| {
+            let Some(a) = args else { return Ok(()) };
+            let req = a.Request()?;
+            let host = url_parts(&read_pwstr(|p| req.Uri(p))).map(|(_, h, _)| h).unwrap_or_default();
+            if blocked_host(&host) {
+                let env = with(|s| {
+                    if let Some(x) = s.live(&key, gen) {
+                        x.blocked += 1;
+                    }
+                    s.env.clone()
+                });
+                if let Some(env) = env {
+                    a.SetResponse(&env.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?)?;
+                }
+                return Ok(());
+            }
+            if let Ok(headers) = req.Headers() {
+                let _ = headers.SetHeader(w!("Sec-GPC"), w!("1"));
+            }
+            Ok(())
+        },
+    ));
+    webview.add_WebResourceRequested(&requested, &mut token)?;
     let key = id.to_string();
     let source = SourceChangedEventHandler::create(Box::new(move |sender: Option<ICoreWebView2>, _| {
         if let Some(wv) = sender {
@@ -1261,8 +1377,18 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
             if !is_allowed_url(&uri, port) {
                 return a.SetCancel(true);
             }
+            if let Some(clean) = clean_tracking(&uri) {
+                // Loaded again without its tracking parameters (after this event returns).
+                a.SetCancel(true)?;
+                let pid = key.clone();
+                super::capture::on_ui_from(super::wake_hwnd(), move || {
+                    navigate(&pid, &clean);
+                });
+                return Ok(());
+            }
             let hit = with(|s| {
                 s.live(&key, gen).map(|x| {
+                    x.blocked = 0;
                     x.failed.clear();
                     x.cert_error.clear();
                     x.cert_error_status.clear();
@@ -1517,7 +1643,13 @@ fn runtime_info() -> Value {
         "App UI self-embed / Droste navigations blocked",
         "Bad TLS certificates cancelled (not auto-trusted)",
         "Only http(s) and about: navigations allowed",
-        "Password saving off",
+        "Password saving and autofill off",
+        "Strict tracking prevention (Edge's highest level)",
+        "Ad and tracker hosts blocked before they load (YouTube, Google sign-in and bot checks never)",
+        "Tracking parameters (utm_*, fbclid, gclid...) cut from page addresses",
+        "Global Privacy Control (Sec-GPC: 1) sent: sites are told not to sell or share your data",
+        "WebRTC can't reveal your local network IPs",
+        "SmartScreen checks pages and downloads for phishing and malware",
         if saved == Some(true) {
             "Logins saved, sealed with Windows Hello while Ducky is closed"
         } else {
@@ -1697,6 +1829,29 @@ mod tests {
         assert_eq!(pick_profile(true, String::new, || panic!("keeps the saved profile")), (true, String::new()));
         let (saved, note) = pick_profile(true, || "cancelled".into(), || panic!("keeps the saved profile"));
         assert!(!saved && note.starts_with(LOCKED_NOTE) && note.contains("cancelled"));
+    }
+
+    #[test]
+    fn ads_and_trackers_are_blocked_never_youtube_or_sign_in() {
+        for host in ["doubleclick.net", "googleads.g.doubleclick.net", "WWW.Google-Analytics.com.", "cdn.taboola.com", "bat.bing.com"] {
+            assert!(blocked_host(host), "{host} is blocked");
+        }
+        for host in ["www.youtube.com", "rr3---sn-abc.googlevideo.com", "i.ytimg.com", "accounts.google.com", "www.google.com",
+            "bing.com", "fullstory.com", "github.com", "", "com"] {
+            assert!(!blocked_host(host), "{host} loads");
+        }
+        // A name that only starts like YouTube is still the ad host it is.
+        assert!(blocked_host("youtube.com.doubleclick.net"));
+        assert!(BLOCKLIST.lines().all(|l| l == l.trim() && !l.contains("://")), "one bare host per line");
+    }
+
+    #[test]
+    fn tracking_parameters_are_cut_from_addresses() {
+        assert_eq!(clean_tracking("https://x.com/a?utm_source=y&id=2&fbclid=z#top").as_deref(), Some("https://x.com/a?id=2#top"));
+        assert_eq!(clean_tracking("https://x.com/a?UTM_Medium=1&gclid=2").as_deref(), Some("https://x.com/a"));
+        assert_eq!(clean_tracking("https://x.com/a?id=2&utmost=1"), None);
+        assert_eq!(clean_tracking("https://x.com/a#utm_source=y"), None);
+        assert_eq!(clean_tracking("https://www.youtube.com/watch?v=abc"), None);
     }
 
     #[test]
