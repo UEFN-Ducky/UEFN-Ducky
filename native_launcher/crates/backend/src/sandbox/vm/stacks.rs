@@ -99,28 +99,69 @@ fn std_command(invocation: &Invocation) -> Command {
     command
 }
 
+/// The `config` command. The walls arm's holds the sandbox's drive-letter lease (Windows):
+/// keep it until the run has returned, dropping it frees the letter.
+pub enum Resolved {
+    Walled(walls::wrapper::Walled<Command>),
+    Plain(Command),
+}
+
+impl std::ops::Deref for Resolved {
+    type Target = Command;
+    fn deref(&self) -> &Command {
+        match self {
+            Resolved::Walled(walled) => walled,
+            Resolved::Plain(command) => command,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Resolved {
+    fn deref_mut(&mut self) -> &mut Command {
+        match self {
+            Resolved::Walled(walled) => walled,
+            Resolved::Plain(command) => command,
+        }
+    }
+}
+
+type Wrapper<'a> = &'a dyn Fn(&Path, &[String], &Path) -> Result<walls::wrapper::Walled<Command>, String>;
+
+fn walls_command(program: &Path, args: &[String], cwd: &Path) -> Result<walls::wrapper::Walled<Command>, String> {
+    walls::wrapper::command(program, args, cwd)
+}
+
 /// The `config` run for `file` (a PC path in `sandbox`), and what it reads on stdin (the box's
 /// binary). Never carries the API address: it only reads files.
-pub fn resolve_command(isolation: &Isolation, pc_binary: &Path, linux_binary: &Path, base_env: &[(String, String)], sandbox: &Path, file: &Path, project: &str) -> Result<(Command, Option<PathBuf>), String> {
+pub fn resolve_command(isolation: &Isolation, pc_binary: &Path, linux_binary: &Path, base_env: &[(String, String)], sandbox: &Path, file: &Path, project: &str) -> Result<(Resolved, Option<PathBuf>), String> {
+    resolve_command_with(isolation, pc_binary, linux_binary, base_env, sandbox, file, project, &walls_command)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_command_with(isolation: &Isolation, pc_binary: &Path, linux_binary: &Path, base_env: &[(String, String)], sandbox: &Path, file: &Path, project: &str, wrapper: Wrapper) -> Result<(Resolved, Option<PathBuf>), String> {
     let dir = file.parent().unwrap_or(sandbox);
     match isolation {
         Isolation::Walls => {
+            // The file by name from its folder: the wrapper moves that folder onto the sandbox's
+            // letter, and a real path would bypass it. Its folder and environment stay as given.
+            let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             let route = Route::Pc { binary: pc_binary.to_path_buf(), docker_host: String::new() };
-            let invocation = compose::config(&route, base_env, "", &config_args(project, &file.to_string_lossy()));
-            // The walls set the environment they need; only the foreign addresses go.
-            let mut command = walls::wrapper::command(&invocation.program, &invocation.args, dir)?;
-            command.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
-            Ok((command, None))
+            let invocation = compose::config(&route, base_env, "", &config_args(project, &name));
+            // A refusal (NO_LETTER) comes back as the error: nothing runs.
+            let mut walled = wrapper(&invocation.program, &invocation.args, dir)?;
+            // Only the foreign addresses go; the walls' own variables stay.
+            walled.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
+            Ok((Resolved::Walled(walled), None))
         }
         Isolation::Box(vm) => {
             let inside = |path: &Path| apps::box_path(vm, path).ok_or_else(|| "The compose file is outside the VM sandbox's folder.".to_string());
             let mut args: Vec<String> = vec!["exec".into(), "-i".into(), "-w".into(), inside(dir)?, vm.container.clone(), "sh".into(), "-c".into(), BOX_CONFIG.into(), "compose".into()];
             args.extend(config_args(project, &inside(file)?));
-            Ok((apps::podman(vm, &args), Some(linux_binary.to_path_buf())))
+            Ok((Resolved::Plain(apps::podman(vm, &args)), Some(linux_binary.to_path_buf())))
         }
         Isolation::Lima(guest) => {
             let route = Route::Guest { guest: guest.clone(), docker_host: String::new() };
-            Ok((std_command(&compose::config(&route, base_env, &dir.to_string_lossy(), &config_args(project, &file.to_string_lossy()))), None))
+            Ok((Resolved::Plain(std_command(&compose::config(&route, base_env, &dir.to_string_lossy(), &config_args(project, &file.to_string_lossy())))), None))
         }
     }
 }
@@ -142,7 +183,7 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<V
 }
 
 #[allow(clippy::disallowed_methods)] // blocking by design: callers use spawn_blocking
-fn run_blocking(mut command: Command, input: Input, seconds: u64) -> Result<String, String> {
+fn run_blocking(command: &mut Command, input: Input, seconds: u64) -> Result<String, String> {
     command.stdin(if matches!(input, Input::Nothing) { Stdio::null() } else { Stdio::piped() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -199,12 +240,15 @@ pub struct Live {
 
 impl Runner for Live {
     fn resolve(&self, file: &Path, project: &str) -> Result<String, String> {
-        let (command, stdin) = resolve_command(&self.isolation, &self.pc_binary, &self.linux_binary, &self.base_env, &self.sandbox, file, project)?;
-        run_blocking(command, stdin.map_or(Input::Nothing, Input::File), CONFIG_SECONDS)
+        // `resolved` (and the walls' letter it holds) lives until the config run has returned.
+        let (mut resolved, stdin) = resolve_command(&self.isolation, &self.pc_binary, &self.linux_binary, &self.base_env, &self.sandbox, file, project)?;
+        let out = run_blocking(&mut resolved, stdin.map_or(Input::Nothing, Input::File), CONFIG_SECONDS);
+        drop(resolved);
+        out
     }
     fn compose(&self, args: &[String], stdin: Option<&[u8]>, seconds: u64) -> Result<String, String> {
         let invocation = compose::compose(&self.route, &self.base_env, "", args);
-        run_blocking(std_command(&invocation), stdin.map_or(Input::Nothing, |bytes| Input::Bytes(bytes.to_vec())), seconds)
+        run_blocking(&mut std_command(&invocation), stdin.map_or(Input::Nothing, |bytes| Input::Bytes(bytes.to_vec())), seconds)
     }
 }
 
@@ -1026,11 +1070,55 @@ mod tests {
     }
 
     #[test]
-    fn config_is_resolved_where_only_the_sandbox_is_visible() {
+    fn the_walls_arm_keeps_its_letter_until_config_returns() {
+        // The guard the wrapper hands back is what runs: its folder (the letter spelling) as given.
+        let lettered = PathBuf::from("S:\\work");
+        let wrapper = |program: &Path, args: &[String], _real: &Path| -> Result<walls::wrapper::Walled<Command>, String> { Ok(walls::wrapper::command_from(program, args, &lettered, None)) };
+        let base = vec![("DOCKER_HOST".to_string(), "npipe:////./pipe/x".to_string()), ("PATH".to_string(), "C:/bin".to_string())];
+        let file = Path::new("C:/sb/c1/work/compose.yaml");
+        let (resolved, stdin) = resolve_command_with(&Isolation::Walls, Path::new("C:/tools/docker-compose.exe"), Path::new("dc"), &base, Path::new("C:/sb/c1"), file, "ducky-x-shop", &wrapper).unwrap();
+        assert!(matches!(resolved, Resolved::Walled(_)), "the lease guard is kept, not unwrapped");
+        assert_eq!(stdin, None);
+        assert_eq!(resolved.get_current_dir(), Some(lettered.as_path()), "no real-path folder over the letter");
+        let args: Vec<String> = resolved.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["-p", "ducky-x-shop", "-f", "compose.yaml", "config", "--format", "json"], "the file by name from the lettered folder");
+        assert!(resolved.get_envs().any(|(k, v)| k == "DOCKER_HOST" && v.is_none()), "the API address is removed, nothing set");
+
+        // Live::resolve holds the guard until run_blocking has returned.
+        let source = include_str!("stacks.rs");
+        let body = &source[source.find("    fn resolve(&self, file: &Path, project: &str) -> Result<String, String> {\n        //").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let (run, dropped) = (body.find("run_blocking(&mut resolved").unwrap(), body.find("drop(resolved)").unwrap());
+        assert!(run < dropped, "{body}");
+        let walls_arm = &source[source.find("Isolation::Walls => {").unwrap()..source.find("Isolation::Box(vm) => {").unwrap()];
+        assert!(walls_arm.contains("Resolved::Walled(walled)") && walls_arm.contains("compose::config("));
+        assert!(!walls_arm.contains(".current_dir(") && !walls_arm.contains("env_clear") && !walls_arm.contains(".envs("));
+        assert!(source.contains("walls::wrapper::command(program, args, cwd)"), "production uses the walls' wrapper");
+    }
+
+    #[test]
+    fn no_letter_resolves_nothing() {
+        let refuse = |_: &Path, _: &[String], _: &Path| -> Result<walls::wrapper::Walled<Command>, String> { Err(format!("{}: every letter is in use.", walls::drives::NO_LETTER)) };
+        let got = resolve_command_with(&Isolation::Walls, Path::new("dc.exe"), Path::new("dc"), &[], Path::new("C:/sb/c1"), Path::new("C:/sb/c1/work/compose.yaml"), "p", &refuse);
+        let error = got.err().expect("refused");
+        assert!(error.starts_with(walls::drives::NO_LETTER), "{error}");
+        // stack_up answers it as the resolve error; nothing is checked, stored or run.
+        let w = world("letter");
+        let r = FakeRunner { resolve_error: Some(error), ..FakeRunner::default() };
+        let answer = stack_up(&ctx(&w, &r, CapsLevel::Total), "work/compose.yaml", "shop", "");
+        assert_eq!(answer["code"], "invalid_file");
+        assert!(answer["error"].as_str().unwrap().contains(walls::drives::NO_LETTER));
+        assert!(r.calls().is_empty());
+        assert!(w.stacks.lock().pending.is_empty());
+    }
+
+    #[test]
+    fn the_box_and_lima_arms_are_unchanged() {
         let vm = VmBox { podman: "podman".into(), podman_env: vec![], container: "ducky-c1".into(), host_root: PathBuf::from("/sb/c1"), box_root: "/sandbox".into() };
         let base = vec![("DOCKER_HOST".to_string(), "unix:///elsewhere.sock".to_string())];
         let file = Path::new("/sb/c1/work/compose.yaml");
         let (command, stdin) = resolve_command(&Isolation::Box(vm), Path::new("dc"), Path::new("/tools/linux/docker-compose"), &base, Path::new("/sb/c1"), file, "ducky-x-shop").unwrap();
+        assert!(matches!(command, Resolved::Plain(_)));
         let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(&args[..5], &["exec", "-i", "-w", "/sandbox/work", "ducky-c1"]);
         assert_eq!(&args[9..], &["-p", "ducky-x-shop", "-f", "/sandbox/work/compose.yaml", "config", "--format", "json"], "the box's view of the file");
@@ -1039,15 +1127,11 @@ mod tests {
 
         let guest = Guest::Lima { limactl: "/t/limactl".into(), lima_home: "/h/.ducky-lima".into(), instance: "ducky".into() };
         let (command, _) = resolve_command(&Isolation::Lima(guest), Path::new("dc"), Path::new("dc-linux"), &base, Path::new("/sb/c1"), file, "p").unwrap();
+        assert!(matches!(command, Resolved::Plain(_)));
         let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(&args[..2], &["shell", "ducky"]);
         assert!(!args.iter().any(|a| a.contains("DOCKER_HOST")), "config never gets the API address");
         assert!(!command.get_envs().any(|(k, _)| k == "DOCKER_HOST"));
-
-        // Native walls: the config run goes through the walls' wrapper.
-        let source = include_str!("stacks.rs");
-        let walls_arm = &source[source.find("Isolation::Walls => {").unwrap()..source.find("Isolation::Box(vm) => {").unwrap()];
-        assert!(walls_arm.contains("walls::wrapper::command(") && walls_arm.contains("compose::config("));
     }
 
     #[test]
