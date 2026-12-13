@@ -188,6 +188,10 @@ catalog! {
     "sandbox_compose_preview" => Compose, Read, ["inputs"];
     "sandbox_service_action" => Compose, Write, ["service", "action"];
     "sandbox_compose_apply" => Compose, Write, ["token"];
+    "sandbox_network_join" => Compose, Write, ["row_ids", "generation"];
+    "sandbox_network_leave" => Compose, Write, ["row_ids", "generation"];
+    "sandbox_processes" => Inspect, Read, ["row_id", "cursor=''"];
+    "sandbox_clear" => Storage, Write, ["row_ids", "generation"];
     "sandbox_compose_services" => Compose, Read, [];
     "sandbox_service_publish" => Compose, Write, ["row_ids", "generation"];
     "sandbox_storage_usage" => Storage, Read, [];
@@ -222,6 +226,9 @@ pub const SERVED: &[&str] = &[
     "sandbox_registry_revoke",
     "sandbox_container_create",
     "sandbox_compose_services",
+    "sandbox_network_join",
+    "sandbox_network_leave",
+    "sandbox_processes",
     "sandbox_volumes",
     "sandbox_volume_remove",
     "sandbox_delete_volumes",
@@ -359,6 +366,27 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                     .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
             "sandbox_compose_services" => services_answer(inventory::services(), &asking_chat(&args)),
+            "sandbox_network_join" | "sandbox_network_leave" => {
+                let inv = inventory::shared();
+                tokio::task::spawn_blocking(move || network_live(name == "sandbox_network_join", &args, inv.as_deref()))
+                    .await
+                    .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+            }
+            "sandbox_processes" => {
+                let rows: Vec<Row> = inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+                // `vm::podman_quiet` returns no output, so `podman top` can't be read yet.
+                processes_answer(&rows, &asking_chat(&args), &arg(&args, "row_id"), &arg(&args, "cursor"), |_| {
+                    let mut out = unsupported("sandbox_processes");
+                    out["fix"] = "The process list comes with a newer Ducky; the container is unchanged.".into();
+                    Err(out)
+                })
+            }
+            "sandbox_clear" => {
+                // No production `vm::stacks::Stacks` instance is on main yet.
+                let mut out = unsupported(name);
+                out["fix"] = "Clearing a project from the tab comes with a newer Ducky; nothing was removed.".into();
+                out
+            }
             "sandbox_compose_apply" => {
                 let hooks = *COMPOSE_HOOKS.read().unwrap_or_else(|poison| poison.into_inner());
                 match hooks {
@@ -830,6 +858,106 @@ fn services_answer(list: Vec<crate::sandbox::resource_control::Service>, chat: &
         })
         .collect();
     json!({"ok": true, "services": services})
+}
+
+// ── row commands: shared networks, processes, project clear ───────────────────────
+
+use crate::sandbox::vm::networks::{self, Member};
+
+/// The tab's row `generation`: the newest inventory listing the rows came from.
+// ponytail: the highest snapshot revision; per-row generations if the page ever sends them.
+fn rows_generation(inv: Option<&Inventory>) -> u64 {
+    inv.map(|inv| inv.snapshots().iter().map(|s| s.revision).max().unwrap_or(0)).unwrap_or(0)
+}
+
+fn stale_rows() -> Value {
+    refusal("stale_generation", "The Sandbox tab's rows changed since you picked them; nothing ran.".into(), Some("Look at the rows again, then retry."))
+}
+
+/// Join or leave one shared network for `me`, its containers as `members`, after the
+/// generation check. The person's click is the Allow (`networks::allow_prompt`).
+fn network_answer<E: crate::sandbox::vm::Commands + ?Sized>(engine: &E, ledger: &networks::Ledger, join: bool, me: &networks::Chat, name: &str, members: &[Member], seen: Option<u64>, current: u64) -> Value {
+    if seen != Some(current) {
+        return stale_rows();
+    }
+    let done = if join { networks::join(engine, ledger, me, name, members) } else { networks::leave(engine, ledger, me, name) };
+    done.unwrap_or_else(|error| refusal("conflict", error, None))
+}
+
+/// `sandbox_network_join|leave(row_ids, generation)`: `row_ids` is `[networkId, project]`
+/// (`NetworksPage.tsx`); the project's chat and containers come from the inventory.
+fn network_live(join: bool, args: &Fields, inv: Option<&Inventory>) -> Value {
+    use crate::sandbox::{paths, vm};
+    let ids: Vec<String> = args.get("row_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+    let [network, project] = ids.as_slice() else {
+        return refusal("invalid", "A network change names [network, project]; nothing ran.".into(), None);
+    };
+    let name = network.strip_prefix(networks::PREFIX).unwrap_or(network.as_str());
+    let rows: Vec<Row> = inv.map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+    let project_of = |r: &Row| serde_json::from_str::<Value>(&r.detail).ok().and_then(|d| d["project"].as_str().map(String::from)).unwrap_or_default();
+    let chat = Some(asking_chat(args)).filter(|c| !c.is_empty()).or_else(|| rows.iter().find(|r| project_of(r) == *project).map(|r| r.owner_chat.clone())).unwrap_or_default();
+    if chat.is_empty() {
+        return refusal("not_found", format!("No project '{project}' in the Sandbox tab."), None);
+    }
+    let members: Vec<Member> = rows
+        .iter()
+        .filter(|r| r.kind == "service" && r.owner_chat == chat && project_of(r) == *project)
+        .map(|r| {
+            let service = serde_json::from_str::<Value>(&r.detail).ok().and_then(|d| d["service"].as_str().map(String::from)).filter(|s| !s.is_empty()).unwrap_or_else(|| r.name.clone());
+            Member { container: r.name.clone(), service }
+        })
+        .collect();
+    let Some(engine) = vm::production() else { return no_engine() };
+    let sandbox = match paths::sandbox_dir(&chat, false) {
+        Ok(dir) => dir,
+        Err(error) => return refusal("invalid", error, None),
+    };
+    let owner = vm::OwnerKey::new(chat.clone(), project.clone());
+    let me = networks::Chat { owner: &owner, title: project, sandbox: &sandbox };
+    let ledger = networks::Ledger::new(paths::root().join("networks.json"));
+    network_answer(engine.as_ref(), &ledger, join, &me, name, &members, args.get("generation").and_then(Value::as_u64), rows_generation(inv))
+}
+
+const PROCESS_PAGE: usize = 100;
+
+/// `sandbox_processes(row_id, cursor)`: `InspectPage<InspectProcess>` for a container row.
+/// Another chat's container is refused; a stopped one is an empty page; `top` reads
+/// `podman top <container> pid comm` (header line first).
+fn processes_answer(rows: &[Row], chat: &str, row_id: &str, cursor: &str, top: impl FnOnce(&str) -> Result<String, Value>) -> Value {
+    let Some(row) = rows.iter().find(|r| r.id == row_id && r.kind == "service") else {
+        return refusal("not_found", format!("No container row '{row_id}'."), None);
+    };
+    if !chat.is_empty() && row.owner_chat != chat {
+        return refusal("forbidden", "That container belongs to another chat; nothing was read.".into(), None);
+    }
+    if row.state != "running" {
+        return json!({"ok": true, "items": [], "next_cursor": null});
+    }
+    let text = match top(&row.name) {
+        Ok(text) => text,
+        Err(refused) => return refused,
+    };
+    let all: Vec<Value> = text
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (pid, name) = line.trim().split_once(char::is_whitespace)?;
+            Some(json!({"pid": pid.parse::<u64>().ok()?, "name": name.trim()}))
+        })
+        .collect();
+    let from = cursor.parse::<usize>().unwrap_or(0).min(all.len());
+    let to = (from + PROCESS_PAGE).min(all.len());
+    json!({"ok": true, "items": &all[from..to], "next_cursor": (to < all.len()).then(|| to.to_string())})
+}
+
+/// `sandbox_clear` for one project row's chat: `vm::stacks::clear` (named volumes kept and
+/// listed), after the generation check. Served once a production `Stacks` exists.
+#[cfg_attr(not(test), allow(dead_code))]
+fn clear_answer(chat: &str, stacks: &crate::sandbox::vm::stacks::Stacks, volumes: &Volumes, runner: &dyn crate::sandbox::vm::stacks::Runner, seen: Option<u64>, current: u64, now: u64) -> Value {
+    if seen != Some(current) {
+        return stale_rows();
+    }
+    crate::sandbox::vm::stacks::clear(chat, stacks, volumes, runner, now)
 }
 
 // ── the Volumes page: list, remove, the rows' delete ──────────────────────────────────
@@ -1304,7 +1432,7 @@ mod tests {
         for method in CATALOG {
             // ponytail: S8.52's `sandbox_change_*` and S8.18's VM start/stop wait for their
             // contract entries (api-types' generator).
-            if !method.name.starts_with("sandbox_change_") && !method.name.starts_with("sandbox_vm_st") && !method.name.starts_with("sandbox_volume") && !["sandbox_delete_volumes", "sandbox_compose_apply", "sandbox_compose_services", "sandbox_service_publish"].contains(&method.name) {
+            if !method.name.starts_with("sandbox_change_") && !method.name.starts_with("sandbox_vm_st") && !method.name.starts_with("sandbox_volume") && !["sandbox_delete_volumes", "sandbox_compose_apply", "sandbox_compose_services", "sandbox_service_publish", "sandbox_network_join", "sandbox_network_leave", "sandbox_processes", "sandbox_clear"].contains(&method.name) {
                 assert!(contract.contains_key(method.name), "{} is served but not in api_contract.json", method.name);
             }
         }
@@ -1631,6 +1759,112 @@ mod tests {
     fn refused_names_field(field: &str) -> bool {
         let refused = service_change("sandbox_image_transfer", &transfer_req(json!({"direction": "import"}))).err().unwrap();
         refused["error"].as_str().unwrap().contains(field)
+    }
+
+    // ── row commands: networks, processes, clear ──
+
+    /// A VM that answers every podman call (`network exists`: no) and records it.
+    #[derive(Default)]
+    struct NetVm(std::sync::Mutex<Vec<Vec<String>>>);
+
+    impl crate::sandbox::vm::Commands for NetVm {
+        fn run(&self, _: &crate::sandbox::vm::OperationKey, _: &crate::sandbox::vm::OwnerKey, job: &crate::sandbox::vm::JobSpec) -> crate::sandbox::vm::VmResult<crate::sandbox::vm::JobResult> {
+            self.0.lock().unwrap().push(job.args.clone());
+            let exit_code = if job.args.get(1).map(String::as_str) == Some("exists") { 1 } else { 0 };
+            Ok(crate::sandbox::vm::JobResult { exit_code, stdout: Vec::new(), stderr: Vec::new() })
+        }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-panel-{tag}-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_join_goes_through_the_ledger() {
+        let dir = scratch("net");
+        let ledger = networks::Ledger::new(dir.join("networks.json"));
+        let owner = crate::sandbox::vm::OwnerKey::new("chat-a", "shop");
+        let me = networks::Chat { owner: &owner, title: "shop", sandbox: &dir };
+        let members = [Member { container: "ducky-chat-a-api".into(), service: "api".into() }];
+        let vm = NetVm::default();
+        let stale = network_answer(&vm, &ledger, true, &me, "team", &members, Some(4), 5);
+        assert_eq!(stale["code"], "stale_generation", "{stale}");
+        assert!(vm.0.lock().unwrap().is_empty() && ledger.read().is_empty(), "a stale click changes nothing");
+        let out = network_answer(&vm, &ledger, true, &me, "team", &members, Some(5), 5);
+        assert_eq!(out["ok"], true, "{out}");
+        assert!(ledger.read().get("team").is_some_and(|chats| chats.contains_key("chat-a")), "the seat is in the ledger");
+        assert!(vm.0.lock().unwrap().iter().any(|a| a.starts_with(&["network".to_string(), "connect".to_string()])));
+        let left = network_answer(&vm, &ledger, false, &me, "team", &[], Some(5), 5);
+        assert_eq!(left["ok"], true, "{left}");
+        assert!(!ledger.read().get("team").is_some_and(|chats| chats.contains_key("chat-a")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn container(id: &str, chat: &str, state: &str) -> Row {
+        Row { id: id.into(), kind: "service".into(), name: format!("ducky-{id}"), owner_chat: chat.into(), state: state.into(), detail: "{}".into() }
+    }
+
+    #[test]
+    fn processes_of_another_chats_container_are_refused() {
+        let rows = [container("web", "chat-a", "running"), container("db", "chat-a", "exited")];
+        let out = processes_answer(&rows, "chat-b", "web", "", |_| panic!("another chat's container is never read"));
+        assert_eq!(out["code"], "forbidden", "{out}");
+        let page = processes_answer(&rows, "chat-a", "web", "", |name| {
+            assert_eq!(name, "ducky-web");
+            Ok("PID   COMMAND\n1     nginx\n29    nginx\n".into())
+        });
+        assert_eq!(page["items"][1], json!({"pid": 29, "name": "nginx"}), "{page}");
+        assert_eq!(page["next_cursor"], Value::Null);
+        let stopped = processes_answer(&rows, "chat-a", "db", "", |_| panic!("a stopped container runs no podman"));
+        assert_eq!((stopped["ok"].clone(), stopped["items"].clone()), (json!(true), json!([])), "{stopped}");
+    }
+
+    struct NoCompose;
+
+    impl crate::sandbox::vm::stacks::Runner for NoCompose {
+        fn resolve(&self, _: &Path, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn compose(&self, _: &[String], _: Option<&[u8]>, _: u64) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn a_clear_keeps_named_volumes() {
+        use crate::sandbox::volumes::{Kind, State};
+        let dir = scratch("clear");
+        let stacks = crate::sandbox::vm::stacks::Stacks::open(dir.join("state")).unwrap();
+        let volumes = Volumes::in_memory();
+        volumes.declare("chat-a", "shop", Kind::Volume, &json!({"orders": null}), 1).unwrap();
+        let stale = clear_answer("chat-a", &stacks, &volumes, &NoCompose, Some(1), 2, 3);
+        assert_eq!(stale["code"], "stale_generation", "{stale}");
+        let out = clear_answer("chat-a", &stacks, &volumes, &NoCompose, Some(2), 2, 3);
+        assert!(out.get("volumes").is_some_and(|v| v.get("error").is_none()), "{out}");
+        let kept = volumes.list("chat-a");
+        assert_eq!(kept.len(), 1, "the named volume is kept");
+        assert_eq!(kept[0].state, State::Retained);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_cannot_join_a_network() {
+        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn spy(_: Arc<Api>, _: &'static str, _: Fields) -> Reply {
+            RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { json!({"ok": true}) })
+        }
+        let mut services = Services::empty();
+        for family in [Service::Compose, Service::Inspect, Service::Storage] {
+            services.set(family, spy);
+        }
+        for name in ["sandbox_network_join", "sandbox_network_leave", "sandbox_processes", "sandbox_clear"] {
+            let out = call_in(&services, api(), name, fields(&[("row_ids", json!(["ducky-net-team", "shop"])), ("generation", json!(1))]), Caller::Remote).await;
+            assert_eq!(out["code"], "forbidden", "{name}: {out}");
+        }
+        assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     // ── the Projects page ──
