@@ -13,6 +13,8 @@ const api = vi.hoisted(() => ({
   sandbox_relaunch: vi.fn(async () => ({ ok: true })),
   sandbox_delete: vi.fn(async () => ({ ok: true })),
   sandbox_open_folder: vi.fn(async () => ({ ok: true })),
+  sandbox_logs: vi.fn(),
+  sandbox_image_remove: vi.fn(async () => ({ ok: true })),
   plugin_call: vi.fn(),
 }));
 const confirm = vi.hoisted(() => vi.fn(async () => true));
@@ -21,7 +23,7 @@ vi.mock("../hooks/usePanelApi", () => ({ getApi: () => api }));
 vi.mock("../contexts/ConfirmModalContext", () => ({ confirmFromHost: confirm }));
 vi.mock("../navigation/openChatReference", () => ({ requestOpenChatTab: openChat }));
 
-import { SANDBOX_ROWS_PAGE, SandboxView, forgetSandboxSelection } from "./SandboxView";
+import { SANDBOX_ROWS_PAGE, SandboxView, forgetSandboxSelection, panelFetchLogs, panelTransport, rowsForPage } from "./SandboxView";
 import { readFileSync } from "node:fs";
 
 const sandboxCss = readFileSync("src/theme/styles/sandbox.css", "utf8"); // vitest runs in the web folder
@@ -38,6 +40,7 @@ const ROWS: SandboxRow[] = [
 ];
 
 beforeEach(() => {
+  api.sandbox_logs.mockResolvedValue({ ok: true, generation: 7, items: [], next_cursor: null });
   api.sandbox_overview.mockResolvedValue(SANDBOX_FIXTURES.success.overview);
   api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: ROWS, next_cursor: null });
   api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
@@ -134,7 +137,7 @@ it("selects the row a target names", async () => {
 
   // Arrow keys move between the pane's tabs.
   fireEvent.keyDown(within(pane).getByRole("tab", { name: "Details" }), { key: "ArrowLeft" });
-  expect(within(pane).getByRole("tab", { name: "Terminal" }).getAttribute("aria-selected")).toBe("true");
+  expect(within(pane).getByRole("tab", { name: "Stats" }).getAttribute("aria-selected")).toBe("true");
 });
 
 it("asks only while visible", async () => {
@@ -322,4 +325,106 @@ it("aborts an obsolete detail request when the target changes", async () => {
 it("uses theme variables only, with visible focus, so dark and light themes both hold", () => {
   expect(sandboxCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/);
   expect(sandboxCss).toContain(":focus-visible");
+});
+
+// ── view-link: pages, adapters and the transport ──
+
+const PAGE_TITLES = ["Run image", "Images", "Projects", "Networks", "Clusters", "Use and limits", "Builds", "Volumes", "Storage"];
+
+it("the logs adapter maps next to cursor", async () => {
+  api.sandbox_logs.mockResolvedValueOnce({ ok: true, generation: 7, items: [{ at: 5, stream: "stdout", text: "a" }], next_cursor: "c2" });
+  expect(await panelFetchLogs({ rowId: "row-web", offset: -1 })).toEqual({ ok: true, lines: [{ at: 5, stream: "stdout", text: "a" }], next: "c2" });
+  expect(api.sandbox_logs).toHaveBeenLastCalledWith("row-web", "", 500);
+
+  api.sandbox_logs.mockResolvedValueOnce({ ok: true, generation: 7, items: [{ at: 5, stream: "stdout", text: "a" }, { at: 6, stream: "stdout", text: "b" }], next_cursor: null });
+  const later = await panelFetchLogs({ rowId: "row-web", next: "c2", since: 5 });
+  expect(api.sandbox_logs).toHaveBeenLastCalledWith("row-web", "c2", 500);
+  expect(later).toEqual({ ok: true, lines: [{ at: 6, stream: "stdout", text: "b" }], next: null });
+
+  api.sandbox_logs.mockResolvedValueOnce({ ok: false, code: "not_found", error: "No such row." });
+  expect(await panelFetchLogs({ rowId: "gone" })).toEqual({ ok: false, error: "No such row." });
+});
+
+it("enters each page from a stopped project without a page failing", async () => {
+  api.sandbox_overview.mockResolvedValue(SANDBOX_FIXTURES.stopped.overview);
+  api.sandbox_rows.mockResolvedValue(SANDBOX_FIXTURES.stopped.rows);
+  render(<SandboxView widthPx={1200} />);
+  await screen.findByText("web");
+  const strip = screen.getByRole("tablist", { name: "Sandbox pages" });
+  for (const title of PAGE_TITLES) {
+    fireEvent.click(within(strip).getByRole("tab", { name: title }));
+    const panel = screen.getByRole("tabpanel", { name: title });
+    await waitFor(() => expect(panel.textContent).not.toMatch(new RegExp(`^Loading ${title}`)), { timeout: 4000 });
+    expect(panel.textContent).not.toMatch(/stopped: |didn't load/);
+  }
+  fireEvent.click(within(strip).getByRole("tab", { name: "Sandboxes" }));
+  expect(screen.getByText("web")).toBeTruthy();
+}, 30000);
+
+it("at 200% zoom and narrow the page strip stays and arrows move between pages", async () => {
+  const { container } = render(<SandboxView widthPx={450} />);
+  await screen.findByText("ducky-ui-dev");
+  expect((container.firstElementChild as HTMLElement).dataset.layout).toBe("single");
+  const first = screen.getByRole("tab", { name: "Sandboxes" });
+  first.focus();
+  fireEvent.keyDown(first, { key: "ArrowRight" });
+  const runImage = screen.getByRole("tab", { name: "Run image" });
+  expect(document.activeElement).toBe(runImage);
+  expect(runImage.getAttribute("aria-selected")).toBe("true");
+  fireEvent.keyDown(runImage, { key: "End" });
+  expect(screen.getByRole("tab", { name: "Storage" }).getAttribute("aria-selected")).toBe("true");
+  fireEvent.keyDown(screen.getByRole("tab", { name: "Storage" }), { key: "Home" });
+  expect(screen.getByText("ducky-ui-dev")).toBeTruthy();
+});
+
+it("keeps the newly chosen target when an action on another row ends", async () => {
+  let done: (v: unknown) => void = () => {};
+  api.sandbox_stop_program.mockImplementationOnce(() => new Promise((r) => (done = r)));
+  render(<SandboxView widthPx={1200} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Stop ducky-ui-dev" }));
+  fireEvent.click(screen.getByText("shop").closest("button")!);
+  expect(screen.getByRole("region", { name: "Details for shop" })).toBeTruthy();
+  await act(async () => done({ ok: true }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Stop ducky-ui-dev" })).toHaveProperty("disabled", false));
+  expect(screen.getByRole("region", { name: "Details for shop" })).toBeTruthy();
+});
+
+it("stale data: a stale reply shows with Retry, and a newer generation makes the open page list again", async () => {
+  api.sandbox_rows.mockResolvedValueOnce(SANDBOX_FIXTURES.stale.rows);
+  vi.useFakeTimers();
+  render(<SandboxView widthPx={1200} />);
+  await flush();
+  expect(screen.getByRole("alert").textContent).toContain("Rows changed; refetch.");
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await flush();
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  fireEvent.click(screen.getByRole("tab", { name: "Images" }));
+  await act(() => vi.advanceTimersByTimeAsync(50));
+  const before = api.sandbox_rows.mock.calls.length;
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 9, items: ROWS, next_cursor: null });
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  // The shell's poll, then the Images page listing again for generation 9.
+  expect(api.sandbox_rows.mock.calls.length).toBe(before + 2);
+});
+
+it("the transport maps page rows and commands to the backend", async () => {
+  const open = vi.fn();
+  const transport = panelTransport({
+    generation: () => 7, overview: () => null, rows: () => ROWS, open, openByName: vi.fn(), goTo: vi.fn(), reload: vi.fn(),
+  });
+  const images = rowsForPage("images", [fixtureRow({ id: "img-1", kind: "image", name: "node:22", meter: { memory_mb: 0, cpu_percent: 0, at: 1, disk_mb: 180 } })]);
+  expect(images).toEqual([expect.objectContaining({ id: "img-1", name: "node:22", size_mb: 180 })]);
+  const projects = rowsForPage("stacks", ROWS) as Array<{ id: string; services?: { id: string }[] }>;
+  expect(projects.find((p) => p.id === "stack-1")?.services?.map((s) => s.id)).toEqual(["svc-1"]);
+
+  const signal = new AbortController().signal;
+  await transport.run("images", "image_remove", ["img-1"], signal);
+  expect(api.sandbox_image_remove).toHaveBeenCalledWith("img-1");
+  await transport.run("stacks", "stop", ["stack-1"], signal);
+  expect(api.sandbox_action).toHaveBeenCalledWith("stack-1", "stop", 7);
+  await transport.run("stacks", "logs", ["stack-1"], signal);
+  expect(open).toHaveBeenCalledWith("stack-1", "logs");
+  // A command this Ducky doesn't serve yet is refused with a fix, never sent elsewhere.
+  await expect(transport.run("stacks", "delete-volumes", ["stack-1"], signal)).rejects.toThrow(/can't do "delete volumes" yet/);
 });

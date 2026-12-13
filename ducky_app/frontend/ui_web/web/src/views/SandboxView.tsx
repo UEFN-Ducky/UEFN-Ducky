@@ -4,13 +4,21 @@
 // Keyboard and small screens (S8.49): arrows move between rows, closing the pane puts focus
 // back where it was opened, and under NARROW_WIDTH_PX (a narrow tab or 200% zoom) the list and
 // the pane take turns, with Back, and secondary row actions move into a "More actions" menu.
+// Pages (view-link): a tab strip mounts each dashboard page lazily through `definePage`, with its
+// own API object built here from the panel API, and the pane shows the owners' Logs, Terminal,
+// Stats and Details for the selected row.
 import {
+  Component,
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type ComponentType,
+  type ErrorInfo,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
@@ -21,14 +29,56 @@ import { requestOpenChatTab } from "../navigation/openChatReference";
 import { setVisibleInterval } from "../utils/visibleInterval";
 import type {
   SandboxApp,
+  SandboxCheck,
+  SandboxInspection,
+  SandboxJob,
+  SandboxLogLine,
   SandboxOverview,
+  SandboxPage,
   SandboxRefusal,
+  SandboxReply,
   SandboxRoute,
   SandboxRow,
   SandboxRowKind,
   SandboxWall,
 } from "../types/panel";
-import { NARROW_WIDTH_PX, SANDBOX_ROOT_CLASS, rovingIndex } from "./sandbox/pageContract";
+import {
+  EMPTY_ROW_STATE,
+  NARROW_WIDTH_PX,
+  SANDBOX_ROOT_CLASS,
+  captureFocusReturn,
+  definePage,
+  pageClass,
+  reconcileRowState,
+  rovingIndex,
+  withPending,
+  type LoadState,
+  type RowState,
+  type SandboxCommand,
+  type SandboxPageContext,
+  type SandboxPageId,
+  type SandboxPageMount,
+  type SandboxPageProps,
+  type SandboxRow as SandboxContractRow,
+  type SandboxTransport,
+} from "./sandbox/pageContract";
+// ponytail: these four page modules load with the view for their command ids and error class;
+// every other page and pane is imported only when its tab opens.
+import { ActivityApiError, type ActivityApi, type ActivityJob, type RecoveryApi } from "./sandbox/ActivityPane";
+import type { BuildRecord, BuildsApi, BuildsPageProps } from "./sandbox/BuildsPage";
+import type { CheckApi } from "./sandbox/CheckDialog";
+import type { ActionResult, ApplyResult, ComposeApi, ComposeProjectProps, ServiceState } from "./sandbox/ComposeProject";
+import type { SandboxRules } from "./sandbox/DetailsPane";
+import { IMAGE_REMOVE_COMMAND, VM_START_COMMAND, type SandboxImageRow } from "./sandbox/ImagesPage";
+import type { InspectApi } from "./sandbox/InspectPane";
+import type { SetBudget } from "./sandbox/LimitsPopover";
+import type { LogsReply, LogsRequest, LogsRowKind } from "./sandbox/LogsPane";
+import { NETWORK_COMMANDS, type NetworkRow } from "./sandbox/NetworksPage";
+import { PROJECT_COMMANDS, type ProjectRow, type ProjectState } from "./sandbox/ProjectList";
+import type { RunImageApi, RunImageProps } from "./sandbox/RunImage";
+import type { MetricsFetch, PodFigure, PodsFetch } from "./sandbox/StatsPane";
+import type { StorageApi } from "./sandbox/StoragePage";
+import type { VolumesApi } from "./sandbox/VolumesPage";
 
 const POLL_MS = 5000;
 // ponytail: stops after 50 pages of 100 rows; page in the list itself if a PC ever holds more.
@@ -48,6 +98,7 @@ type Filter = (typeof FILTERS)[number]["id"];
 const DETAIL_TABS = [
   { id: "logs", label: "Logs" },
   { id: "terminal", label: "Terminal" },
+  { id: "stats", label: "Stats" },
   { id: "details", label: "Details" },
 ] as const;
 export type SandboxDetailTab = (typeof DETAIL_TABS)[number]["id"];
@@ -101,10 +152,12 @@ interface Failure {
 type Selection = { kind: "row"; id: string } | { kind: "group"; key: string } | null;
 
 // Reopening the tab in the same session comes back to the same row (stable ids only).
-let remembered: { selection: Selection; tab: SandboxDetailTab } = { selection: null, tab: "details" };
-/** Forget the remembered selection (the shell calls it when the tab closes for good). */
+type PageTabId = SandboxPageId;
+let remembered: { selection: Selection; tab: SandboxDetailTab; page: PageTabId } = { selection: null, tab: "details", page: "overview" };
+/** Forget the remembered selection and page, and close the tab's shells (the shell calls it when the tab closes for good). */
 export function forgetSandboxSelection(): void {
-  remembered = { selection: null, tab: "details" };
+  remembered = { selection: null, tab: "details", page: "overview" };
+  void import("./sandbox/TerminalTab").then((m) => m.forgetSandboxShells(), () => undefined);
 }
 
 class CallError extends Error {
@@ -195,6 +248,536 @@ function DefaultDetail({ target, tab }: { target: SandboxTarget; tab: SandboxDet
   );
 }
 
+// ── Page APIs (view-link): each page's own API object, built once from the panel API ──
+// A method this Ducky doesn't serve yet answers `unsupported` with a fix, never a crash.
+
+type Refused = { ok: false; code?: string; error?: string; fix?: string };
+const refused = (r: unknown): r is Refused => !!r && typeof r === "object" && (r as { ok?: unknown }).ok === false;
+/** A sandbox refusal (has a `code`), as opposed to a page result that is itself `ok: false`. */
+const isRefusal = (r: unknown): r is SandboxRefusal => refused(r) && typeof r.code === "string";
+
+/** Calls a panel method by name; one this build doesn't serve answers `unsupported`. */
+export function panelCall<T>(name: string, ...args: unknown[]): Promise<T> {
+  const fn = (getApi() as unknown as Record<string, unknown> | null)?.[name];
+  if (typeof fn === "function") return Promise.resolve((fn as (...a: unknown[]) => unknown)(...args)) as Promise<T>;
+  const what = name.replace(/^(sandbox|walls|wsl)_/, "").replace(/_/g, " ");
+  return Promise.resolve({ ok: false, code: "unsupported", error: `This Ducky can't do "${what}" yet.`, fix: "Update Ducky." } as T);
+}
+
+async function unwrap<T>(p: Promise<unknown>): Promise<T> {
+  const r = await p;
+  if (refused(r)) throw new CallError({ error: r.error ?? "The sandbox refused.", fix: r.fix });
+  return r as T;
+}
+
+const sleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    const t = setTimeout(resolve, ms);
+    signal.addEventListener("abort", () => (clearTimeout(t), resolve()), { once: true });
+  });
+
+/** Lines asked per `sandbox_logs` call. */
+export const LOGS_LIMIT = 500;
+
+/** LogsPane's asks on `sandbox_logs(row_id, cursor, limit)`, which has no offset or since: the
+ * first ask (`offset: -1`) is the tail (an empty cursor), `next` is the cursor, and `since`
+ * drops lines already shown. */
+export async function panelFetchLogs(req: LogsRequest, _signal?: AbortSignal): Promise<LogsReply> {
+  const reply = await panelCall<SandboxReply<SandboxPage<SandboxLogLine>>>("sandbox_logs", req.rowId, req.next ?? "", LOGS_LIMIT);
+  if (!reply.ok) return { ok: false, error: reply.error };
+  const since = req.since;
+  return { ok: true, lines: since === undefined ? reply.items : reply.items.filter((l) => l.at > since), next: reply.next_cursor };
+}
+
+const buildsApi: BuildsApi = {
+  history: () => panelCall("sandbox_build_history", "", 100),
+  start: (request) => panelCall("sandbox_build_start", request),
+  cancel: (jobId) => panelCall("sandbox_build_cancel", jobId),
+  // ponytail: polls sandbox_build_watch every second; a push stream can replace it later.
+  async watch(jobId, onUpdate, signal) {
+    while (!signal.aborted) {
+      const r = await panelCall<SandboxReply<{ build: BuildRecord }>>("sandbox_build_watch", jobId);
+      if (!r.ok) throw new CallError(r);
+      onUpdate(r.build);
+      if (r.build.status !== "queued" && r.build.status !== "running") return;
+      await sleep(1000, signal);
+    }
+  },
+};
+
+const composeApi: ComposeApi = {
+  preview: (inputs) => unwrap(panelCall("sandbox_compose_preview", inputs)),
+  async apply(token) {
+    const r = await panelCall<ApplyResult | SandboxRefusal>("sandbox_compose_apply", token);
+    if (isRefusal(r)) throw new CallError(r);
+    return r;
+  },
+  services: async () => (await unwrap<{ services: ServiceState[] }>(panelCall("sandbox_compose_services"))).services,
+  async serviceAction(service, action) {
+    const r = await panelCall<ActionResult | SandboxRefusal>("sandbox_service_action", service, action);
+    if (isRefusal(r)) throw new CallError(r);
+    return r;
+  },
+};
+
+const inspectApi: InspectApi = {
+  async summary(rowId) {
+    const { inspection } = await unwrap<{ inspection: SandboxInspection }>(panelCall("sandbox_inspect", rowId));
+    const image = typeof inspection.config.image === "string" ? inspection.config.image : inspection.row.image ?? "";
+    return { image, digest: "", health: "none", has_shell: true, mounts: inspection.mounts ?? [] };
+  },
+  processes: (rowId, cursor) => unwrap(panelCall("sandbox_processes", rowId, cursor)),
+  listDir: (rowId, path) => unwrap(panelCall("sandbox_files", rowId, path)),
+  readFile: (rowId, path) => unwrap(panelCall("sandbox_files", rowId, path)),
+  copyPreview: (rowId, path) => unwrap(panelCall("sandbox_copy_out", rowId, path, true)),
+  copyOut: (rowId, path) => unwrap(panelCall("sandbox_copy_out", rowId, path, false)),
+};
+
+const volumesApi: VolumesApi = {
+  inventory: () => panelCall("sandbox_volumes"),
+  backup: (volumeId) => panelCall("sandbox_backup", volumeId),
+  restore_copy: (backupId, project, gen) => panelCall("sandbox_restore_copy", backupId, project, gen),
+  job: (jobId) => panelCall("sandbox_job", jobId),
+  cancel: (jobId) => panelCall("sandbox_job_cancel", jobId),
+  cutover: (volumeId, copyId, gen) => panelCall("sandbox_volume_cutover", volumeId, copyId, gen),
+  remove: (volumeId, identity, gen) => panelCall("sandbox_volume_remove", volumeId, identity, gen),
+};
+
+const storageApi: StorageApi = {
+  ...volumesApi,
+  storage_usage: () => panelCall("sandbox_storage_usage"),
+  storage_preview: () => panelCall("sandbox_storage_preview"),
+  storage_apply: (previewId, ids) => panelCall("sandbox_storage_apply", previewId, ids),
+};
+
+const RUN_IMAGE_METHODS = [
+  "sandbox_image_preview", "sandbox_image_transfer", "sandbox_registry_connect", "sandbox_registry_revoke",
+  "sandbox_container_create", "sandbox_job", "sandbox_job_cancel", "sandbox_preview",
+] as const;
+const runImageApi = Object.fromEntries(
+  RUN_IMAGE_METHODS.map((name) => [name, (...args: unknown[]) => panelCall(name, ...args)]),
+) as unknown as RunImageApi;
+
+const checkApi: CheckApi = {
+  start: (mode) => panelCall("sandbox_check", mode),
+  result: (id) => panelCall("sandbox_check_result", id),
+};
+
+const panelMetrics: MetricsFetch = (rowIds, since, range) => panelCall("sandbox_metrics", rowIds, since, range);
+const panelPods: PodsFetch = async (rowId) => (await unwrap<{ pods: PodFigure[] }>(panelCall("sandbox_pods", rowId))).pods;
+const panelRules = (convId: string) => unwrap<SandboxRules>(panelCall("sandbox_rules", convId));
+const panelSetBudget: SetBudget = (patch) => panelCall("sandbox_set_budget", patch);
+
+const activityError = (r: Refused) => new ActivityApiError(r.code === "disconnected" ? "offline" : r.code === "not_found" ? "not_found" : "failed", r.error ?? "Failed");
+async function activityUnwrap<T>(p: Promise<unknown>): Promise<T> {
+  const r = await p;
+  if (refused(r)) throw activityError(r);
+  return r as T;
+}
+function toActivityJob(j: SandboxJob): ActivityJob {
+  const phase = j.state === "queued" ? "queued" : j.state === "running" ? "active" : "finished";
+  return {
+    id: j.id,
+    kind: j.action,
+    label: j.error ? `${j.action}: ${j.error}` : j.action,
+    phase,
+    queuedAt: j.started * 1000,
+    startedAt: j.state === "queued" ? undefined : j.started * 1000,
+    endedAt: j.ended ? j.ended * 1000 : undefined,
+    progress: j.progress === undefined ? undefined : { done: Math.round(j.progress * 100), total: 100 },
+    outcome: j.state === "done" ? "ok" : j.state === "failed" ? "failed" : j.state === "cancelled" ? "cancelled" : undefined,
+    cancellable: phase !== "finished",
+    retry: j.state === "failed" && j.row_id ? {} : undefined,
+  };
+}
+/** Recovery (last healthy comparison): sandbox_change_* take the project too; the pane names only the service. */
+const recoveryApi: RecoveryApi = {
+  compare: (service) => activityUnwrap(panelCall("sandbox_change_compare", "", service)),
+  propose: (service, field) => activityUnwrap(panelCall("sandbox_change_propose", "", service, field)),
+  apply: (service, previewId) => activityUnwrap(panelCall("sandbox_change_apply", "", service, previewId)),
+  undo: (service) => activityUnwrap(panelCall("sandbox_change_undo", "", service)),
+};
+function makeActivityApi(generation: () => number): ActivityApi {
+  let jobs: SandboxJob[] = [];
+  return {
+    async jobs() {
+      const page = await activityUnwrap<SandboxPage<SandboxJob>>(panelCall("sandbox_jobs", "", 100));
+      jobs = page.items;
+      return { jobs: jobs.map(toActivityJob), partial: page.next_cursor !== null };
+    },
+    async cancel(jobId) {
+      await activityUnwrap(panelCall("sandbox_job_cancel", jobId));
+    },
+    // Runs the failed job's action again on its row; the backend refuses a second launch.
+    async retry(jobId) {
+      const job = jobs.find((j) => j.id === jobId);
+      if (!job?.row_id || job.action === "recover") throw new ActivityApiError("not_found", "That job can't be retried here.");
+      const r = await activityUnwrap<{ job: SandboxJob }>(panelCall("sandbox_action", job.row_id, job.action, generation()));
+      return { jobId: r.job.id };
+    },
+    timeline: (jobId, filter) => activityUnwrap(panelCall("sandbox_timeline", jobId, filter)),
+    diagnosticPreview: () => activityUnwrap(panelCall("sandbox_diagnostic_preview")),
+    async checkPc() {
+      const { checks } = await activityUnwrap<{ checks: SandboxCheck[] }>(panelCall("sandbox_checks"));
+      return { items: checks.map((c) => ({ id: c.id, ok: c.status === "pass" || c.status === "skipped", text: c.detail ? `${c.label}: ${c.detail}` : c.label, fix: c.fix })) };
+    },
+    recovery: recoveryApi,
+  };
+}
+
+// ── The panel transport: rows and commands for the pages that use the shell contract ──
+
+/** What the transport asks the shell for: the generation it holds and where commands lead. */
+interface ShellEnv {
+  generation(): number;
+  overview(): SandboxOverview | null;
+  rows(): readonly SandboxRow[];
+  open(rowId: string, tab: SandboxDetailTab): void;
+  openByName(name: string, tab: SandboxDetailTab): void;
+  goTo(page: PageTabId): void;
+  reload(): void;
+}
+
+async function fetchAllRows(): Promise<{ all: SandboxRow[]; gen: number }> {
+  const all: SandboxRow[] = [];
+  let cursor = "";
+  let gen = 0;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const reply = await panelCall<SandboxReply<SandboxPage<SandboxRow>>>("sandbox_rows", cursor, 100, "");
+    if (!reply.ok) throw new CallError(reply);
+    all.push(...reply.items);
+    gen = reply.generation;
+    if (!reply.next_cursor) break;
+    cursor = reply.next_cursor;
+  }
+  return { all, gen };
+}
+
+const projectState = (r: SandboxRow): ProjectState =>
+  r.state === "running" || r.state === "starting" || r.state === "failed" ? r.state : "stopped";
+
+/** The saved rows in each page's own row shape. */
+export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): SandboxContractRow[] {
+  const byId = new Map(all.map((r) => [r.id, r]));
+  switch (page) {
+    case "images":
+      return all.filter((r) => r.kind === "image").map((r): SandboxImageRow => ({
+        id: r.id, name: r.name, size_mb: r.meter?.disk_mb ?? 0, created: r.updated, conv_id: r.conv_id, stale: r.stale, updated: r.updated,
+      }));
+    case "stacks":
+      return all
+        .filter((r) => r.kind === "stack" || (r.kind === "container" && (!r.parent_id || byId.get(r.parent_id)?.kind === "sandbox")))
+        .map((r): ProjectRow => ({
+          id: r.id,
+          name: r.name,
+          kind: r.kind === "stack" ? "compose" : "image",
+          ownerChatId: r.conv_id,
+          state: projectState(r),
+          endpoints: r.ports?.map((p) => `localhost:${p}`),
+          cpuPct: r.meter?.cpu_percent,
+          memMb: r.meter?.memory_mb,
+          services: all.filter((s) => s.parent_id === r.id).map((s) => ({ id: s.id, name: s.name, state: projectState(s) })),
+          lastSeen: new Date(r.updated * 1000).toISOString(),
+          stale: r.stale,
+        }));
+    case "networks":
+      return all.filter((r) => r.kind === "network").map((r): NetworkRow => ({
+        id: r.id,
+        name: r.name,
+        kind: r.conv_id ? "project" : "shared",
+        participants: r.project ? [{ project: r.project, joined: true }] : [],
+        services: [],
+      }));
+    case "clusters":
+      return all.filter((r) => r.kind === "cluster");
+    default:
+      return all.filter((r) => r.kind !== "sandbox");
+  }
+}
+
+/** The commands each page offers; the transport maps them to the backend. */
+function commandsFor(page: SandboxPageId, overview: SandboxOverview | null): SandboxCommand[] {
+  switch (page) {
+    case "images":
+      return [
+        { id: IMAGE_REMOVE_COMMAND, label: "Delete", destructive: true, needsSelection: true },
+        ...(overview && overview.engine !== "running" ? [{ id: VM_START_COMMAND, label: "Start the engine" }] : []),
+      ];
+    case "networks":
+      return Object.values(NETWORK_COMMANDS).map((id) => ({ id, label: id.replace(/_/g, " ") }));
+    case "stacks":
+      return Object.values(PROJECT_COMMANDS).map((id) => ({ id, label: id.replace(/-/g, " ") }));
+    default:
+      return [];
+  }
+}
+
+export function panelTransport(env: ShellEnv): SandboxTransport {
+  return {
+    async list(page) {
+      const got = await fetchAllRows();
+      return rowsForPage(page, got.all);
+    },
+    async run(_page, commandId, rowIds) {
+      const gen = env.generation();
+      const each = async (call: (id: string) => Promise<unknown>) => {
+        for (const r of await Promise.all(rowIds.map(call))) if (refused(r)) throw new CallError({ error: r.error ?? "Refused", fix: r.fix });
+      };
+      switch (commandId) {
+        case "refresh":
+          return env.reload();
+        case "start":
+        case "resume":
+          return each((id) => panelCall("sandbox_action", id, "start", gen));
+        case "stop":
+        case "restart":
+          return each((id) => panelCall("sandbox_action", id, commandId, gen));
+        case IMAGE_REMOVE_COMMAND:
+          return each((id) => panelCall("sandbox_image_remove", id));
+        case "logs":
+        case NETWORK_COMMANDS.logs:
+          return env.open(rowIds[0], "logs");
+        case "terminal":
+        case "details":
+        case "stats":
+          return env.open(rowIds[0], commandId);
+        case "run-image":
+          return env.goTo("containers");
+        case "build-dockerfile":
+          return env.goTo("builds");
+        case "open-compose":
+          return env.goTo("stacks");
+        default: {
+          // clear, delete-volumes, vm_start, network_join/leave, service_publish: the backend's own method.
+          const r = await panelCall(`sandbox_${commandId.replace(/-/g, "_")}`, rowIds, gen);
+          if (refused(r)) throw new CallError({ error: r.error ?? "Refused", fix: r.fix });
+        }
+      }
+    },
+  };
+}
+
+// ── Page host: one lazy page with its rows, load state, cancellation and focus return ──
+
+class PageBoundary extends Component<{ name: string; children: ReactNode }, { error: string }> {
+  state = { error: "" };
+  static getDerivedStateFromError(e: Error) {
+    return { error: e.message || "It stopped." };
+  }
+  componentDidCatch(_e: Error, _info: ErrorInfo) {}
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div role="alert" className="sandbox-tab__error">
+        <span>{this.props.name} stopped: {this.state.error}</span>
+        <button type="button" onClick={() => this.setState({ error: "" })}>Retry</button>
+      </div>
+    );
+  }
+}
+
+interface PageHostProps {
+  mount: SandboxPageMount;
+  transport: SandboxTransport;
+  overview: SandboxOverview | null;
+  narrow: boolean;
+  /** Rises when the shell's saved rows change or it reconnects: the page lists again. */
+  revision: number;
+}
+
+function PageHost({ mount, transport, overview, narrow, revision }: PageHostProps) {
+  const [Page, setPage] = useState<ComponentType<SandboxPageContext> | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [rows, setRows] = useState<readonly SandboxContractRow[]>([]);
+  const [load, setLoad] = useState<LoadState>("loading");
+  const [error, setError] = useState<string>();
+  const [rowState, setRowState] = useState<RowState>(EMPTY_ROW_STATE);
+  const [gen, setGen] = useState(0);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let live = true;
+    setPage(null);
+    setLoadError("");
+    mount.load().then(
+      (C) => live && setPage(() => C),
+      (e: Error) => live && setLoadError(e.message || "The page didn't load."),
+    );
+    return () => void (live = false);
+  }, [mount, attempt]);
+
+  useEffect(() => {
+    const ac = new AbortController();
+    transport.list(mount.id, ac.signal).then(
+      (next) => {
+        if (ac.signal.aborted) return;
+        setRows(next);
+        setRowState((s) => reconcileRowState(s, next));
+        setLoad("ready");
+        setError(undefined);
+      },
+      (e: CallError) => {
+        if (ac.signal.aborted) return;
+        setLoad(/answering|offline|disconnected/i.test(e.message) ? "offline" : "error");
+        setError(e.fix ? `${e.message} ${e.fix}` : e.message);
+      },
+    );
+    return () => ac.abort();
+  }, [transport, mount, gen, revision]);
+
+  const runCommand = useCallback(
+    async (commandId: string, rowIds: readonly string[]) => {
+      setRowState((s) => withPending(s, rowIds, commandId));
+      try {
+        await transport.run(mount.id, commandId, rowIds, new AbortController().signal);
+      } finally {
+        setRowState((s) => withPending(s, rowIds, null));
+        setGen((g) => g + 1);
+      }
+    },
+    [transport, mount],
+  );
+  const onSelect = useCallback((ids: readonly string[]) => setRowState((s) => ({ selected: new Set(ids), pending: s.pending })), []);
+
+  if (loadError) {
+    return (
+      <div role="alert" className="sandbox-tab__error">
+        <span>{mount.title} didn't load: {loadError}</span>
+        <button type="button" onClick={() => setAttempt((a) => a + 1)}>Retry</button>
+      </div>
+    );
+  }
+  if (!Page) return <p className="sandbox-tab__muted" role="status">Loading {mount.title}…</p>;
+  return (
+    <div className={pageClass(mount.id)}>
+      <PageBoundary name={mount.title}>
+        <Page id={mount.id} rows={rows} load={load} error={error} rowState={rowState} onSelect={onSelect}
+          commands={commandsFor(mount.id, overview)} runCommand={runCommand} narrow={narrow}
+          captureFocus={captureFocusReturn} transport={transport} />
+      </PageBoundary>
+    </div>
+  );
+}
+
+// ── Detail panes: the owners' Logs, Terminal, Stats and Details for the selected row ──
+
+const LogsPane = lazy(() => import("./sandbox/LogsPane"));
+const TerminalTab = lazy(() => import("./sandbox/TerminalTab").then((m) => ({ default: m.TerminalTab })));
+const DetailsPane = lazy(() => import("./sandbox/DetailsPane"));
+const StatsPage = lazy(() => import("./sandbox/StatsPane").then((m) => ({ default: m.StatsPage })));
+const StatsPane = lazy(() => import("./sandbox/StatsPane"));
+const EngineBar = lazy(() => import("./sandbox/EngineBar"));
+const ActivityPane = lazy(() => import("./sandbox/ActivityPane"));
+const LimitsPopover = lazy(() => import("./sandbox/LimitsPopover").then((m) => ({ default: m.LimitsPopover })));
+
+const LOG_KINDS = new Set<SandboxRowKind>(["app", "container", "stack"]);
+
+/** Every dashboard page but the Sandboxes list, in tab order, each with its own API props. */
+function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
+  function StacksPageWith(ProjectList: ComponentType<SandboxPageProps>, ComposeProject: ComponentType<ComposeProjectProps>) {
+    return function StacksPage(ctx: SandboxPageProps) {
+      return (
+        <>
+          <ProjectList {...ctx} />
+          <ComposeProject api={composeApi} availableFiles={[]} availableProfiles={[]} onOpenSource={() => undefined}
+            onOpenView={(view, service) => env.openByName(service, view === "limits" ? "details" : view)} />
+        </>
+      );
+    };
+  }
+  function BudgetsPage() {
+    const [limitsOpen, setLimitsOpen] = useState(false);
+    const ov = env.overview();
+    return (
+      <Suspense fallback={<p className="sandbox-tab__muted" role="status">Loading…</p>}>
+        <button type="button" className="sandbox-tab__back" aria-expanded={limitsOpen} disabled={!ov}
+          onClick={() => setLimitsOpen((o) => !o)}>Limits</button>
+        {limitsOpen && ov ? (
+          <LimitsPopover info={{ os: ov.os, budgets: ov.budgets, idle_stop_minutes: 0 }} setBudget={panelSetBudget}
+            onClose={() => setLimitsOpen(false)} />
+        ) : null}
+        <StatsPane rows={env.rows().filter((r) => r.kind !== "sandbox")} os={ov?.os} metrics={panelMetrics} pods={panelPods}
+          onSelect={(id) => env.open(id, "stats")} />
+      </Suspense>
+    );
+  }
+  return [
+    definePage<RunImageProps>({
+      id: "containers",
+      title: "Run image",
+      load: () => import("./sandbox/RunImage"),
+      props: () => {
+        const ov = env.overview();
+        return {
+          api: runImageApi, project: "", permissions: ov?.permissions ?? [], supports: ov?.supports ?? [],
+          generation: env.generation(), onFocusRow: (id) => env.open(id, "details"), onStale: env.reload,
+        };
+      },
+    }),
+    definePage<SandboxPageProps>({ id: "images", title: "Images", load: () => import("./sandbox/ImagesPage"), props: (ctx) => ctx }),
+    definePage<SandboxPageProps>({
+      id: "stacks",
+      title: "Projects",
+      load: async () => {
+        const [list, compose] = await Promise.all([import("./sandbox/ProjectList"), import("./sandbox/ComposeProject")]);
+        return { default: StacksPageWith(list.default as ComponentType<SandboxPageProps>, compose.default) };
+      },
+      props: (ctx) => ctx,
+    }),
+    definePage<SandboxPageProps>({ id: "networks", title: "Networks", load: () => import("./sandbox/NetworksPage"), props: (ctx) => ctx }),
+    definePage<SandboxPageProps>({ id: "clusters", title: "Clusters", load: () => import("./sandbox/KubernetesPane"), props: (ctx) => ctx }),
+    definePage<SandboxPageProps>({ id: "budgets", title: "Use and limits", load: async () => ({ default: BudgetsPage }), props: (ctx) => ctx }),
+    definePage<BuildsPageProps>({
+      id: "builds",
+      title: "Builds",
+      load: () => import("./sandbox/BuildsPage"),
+      props: (ctx) => ({ api: buildsApi, onOpenImage: () => env.goTo("images"), narrow: ctx.narrow }),
+    }),
+    definePage<{ api: VolumesApi }>({
+      id: "volumes",
+      title: "Volumes",
+      load: () => import("./sandbox/VolumesPage").then((m) => ({ default: m.VolumesPage })),
+      props: () => ({ api: volumesApi }),
+    }),
+    definePage<{ api: StorageApi }>({
+      id: "storage",
+      title: "Storage",
+      load: () => import("./sandbox/StoragePage").then((m) => ({ default: m.StoragePage })),
+      props: () => ({ api: storageApi }),
+    }),
+  ];
+}
+
+function PaneDetail({ target, tab, wall, tick, services }: {
+  target: SandboxTarget;
+  tab: SandboxDetailTab;
+  wall?: SandboxWall;
+  tick: number;
+  services: readonly SandboxRow[];
+}) {
+  const row = target.kind === "row" ? target.row : target.group.sandbox;
+  if (!row) return <DefaultDetail target={target} tab={tab} />;
+  const name = row.name;
+  let body: ReactNode;
+  if (tab === "logs") {
+    body = LOG_KINDS.has(row.kind) ? (
+      <LogsPane rowId={row.id} kind={row.kind as LogsRowKind} running={isRunning(row)} services={services.map((s) => s.name)}
+        fetchLogs={panelFetchLogs} />
+    ) : <p className="sandbox-tab__muted">A {row.kind} has no logs.</p>;
+  } else if (tab === "terminal") {
+    body = <TerminalTab row={row} visible wall={wall} />;
+  } else if (tab === "stats") {
+    body = <StatsPage row={row} services={services} metrics={panelMetrics} pods={panelPods} tick={tick} />;
+  } else {
+    body = <DetailsPane row={row} fetchRules={panelRules} inspect={row.kind === "container" ? inspectApi : undefined} />;
+  }
+  return (
+    <PageBoundary name={`${name}'s ${tab}`}>
+      <Suspense fallback={<p className="sandbox-tab__muted" role="status">Loading…</p>}>{body}</Suspense>
+    </PageBoundary>
+  );
+}
+
 interface RowAction {
   label: string;
   title: string;
@@ -264,6 +847,14 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const [shownCount, setShownCount] = useState<Readonly<Record<string, number>>>({});
   const [selection, setSelection] = useState<Selection>(remembered.selection);
   const [tab, setTab] = useState<SandboxDetailTab>(remembered.tab);
+  const [page, setPage] = useState<PageTabId>(remembered.page);
+  const [showActivity, setShowActivity] = useState(false);
+  /** Bumped by each poll (StatsPage asks history with it). */
+  const [tick, setTick] = useState(0);
+  /** Rises when the saved rows change or the backend answers again: pages list again. */
+  const [revision, setRevision] = useState(0);
+  const failedBefore = useRef(false);
+  const pageTabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [measured, setMeasured] = useState(() => (typeof window === "undefined" ? SPLIT_WIDTH_PX : window.innerWidth));
   const generation = useRef(0);
   const seq = useRef(0);
@@ -276,8 +867,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
 
   useEffect(() => () => void (mounted.current = false), []);
   useEffect(() => {
-    remembered = { selection, tab };
-  }, [selection, tab]);
+    remembered = { selection, tab, page };
+  }, [selection, tab, page]);
 
   useLayoutEffect(() => {
     const el = rootRef.current;
@@ -315,13 +906,17 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       ]);
       if (ov && !ov.ok) throw new CallError(ov);
       if (!mounted.current || n !== seq.current) return;
+      if (got.gen !== generation.current || failedBefore.current) setRevision((r) => r + 1);
+      failedBefore.current = false;
       generation.current = got.gen;
+      setTick((t) => t + 1);
       setOverview(ov);
       setRows(got.all);
       setApps(appList?.ok ? appList.apps ?? [] : []);
       setLoadFailure(null);
     } catch (e) {
       if (!mounted.current || n !== seq.current) return;
+      failedBefore.current = true;
       const error = (e as Error).message || "Couldn't list sandboxes.";
       const fix = (e as CallError).fix;
       // The same failure on every poll keeps its alert: a screen reader hears it once.
@@ -413,6 +1008,25 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     setSelection(s);
     setTab(t);
   };
+  // Pages reach the shell through one stable env that reads the latest state.
+  const live = useRef({ rows, overview, pick, load });
+  live.current = { rows, overview, pick, load };
+  const env = useMemo<ShellEnv>(() => ({
+    generation: () => generation.current,
+    overview: () => live.current.overview,
+    rows: () => live.current.rows ?? [],
+    open: (rowId, t) => live.current.pick({ kind: "row", id: rowId }, t),
+    openByName: (name, t) => {
+      const hit = (live.current.rows ?? []).find((r) => r.name === name && r.kind !== "sandbox");
+      if (hit) live.current.pick({ kind: "row", id: hit.id }, t);
+    },
+    goTo: (id) => setPage(id),
+    reload: () => void live.current.load(),
+  }), []);
+  const mounts = useMemo(() => buildPageMounts(env), [env]);
+  const transport = useMemo(() => panelTransport(env), [env]);
+  const activityApi = useMemo(() => makeActivityApi(() => generation.current), []);
+
   const closePane = () => {
     if (!returnTo.current && selection?.kind === "row") returnTo.current = { el: null, rowId: selection.id, scroll: 0 };
     restorePending.current = true;
@@ -635,7 +1249,10 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       </div>
       {target ? (
         <div role="tabpanel" id="sandbox-tab-panel" aria-labelledby={`sandbox-tab-${tab}`} className="sandbox-tab__pane-body">
-          {detail?.(target, tab, detailSignal.signal) ?? <DefaultDetail target={target} tab={tab} />}
+          {detail?.(target, tab, detailSignal.signal) ?? (
+            <PaneDetail key={`${selKey}:${tab}`} target={target} tab={tab} wall={overview?.wall} tick={tick}
+              services={target.kind === "row" ? groups.flatMap((g) => g.services.get(target.row.id) ?? []) : []} />
+          )}
         </div>
       ) : (
         <p className="sandbox-tab__pane-body sandbox-tab__muted" role="status">
@@ -646,11 +1263,43 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   ) : null;
   // Narrow: the list and the pane take turns.
   const showList = !(narrow && pane);
+  const onOverview = page === "overview";
+  const pageTabs: { id: PageTabId; title: string }[] = [{ id: "overview", title: "Sandboxes" }, ...mounts];
+  const mount = mounts.find((m) => m.id === page);
+  const onPageKey = (e: KeyboardEvent, index: number) => {
+    const next = rovingIndex(e.key, index, pageTabs.length);
+    if (next === null) return;
+    e.preventDefault();
+    setPage(pageTabs[next].id);
+    pageTabRefs.current[next]?.focus();
+  };
 
   return (
     <div ref={rootRef} className={`${SANDBOX_ROOT_CLASS} sandbox-tab${narrow ? ` ${SANDBOX_ROOT_CLASS}--narrow` : ""}`}
       data-layout={layout}>
+      <PageBoundary name="The engine bar">
+        <Suspense fallback={null}>
+          <EngineBar overview={overview ? { os: overview.os } : null} captureFocus={captureFocusReturn} checks={checkApi}
+            actions={{
+              removeVm: () => unwrap(panelCall("sandbox_vm_remove")),
+              turnOnWsl: () => unwrap(panelCall("walls_enable_wsl")),
+              recover: () => unwrap(panelCall("sandbox_recover", "adopt", generation.current)),
+            }} />
+        </Suspense>
+      </PageBoundary>
       {showList ? (
+        <div role="tablist" aria-label="Sandbox pages" className="sandbox-tab__pages">
+          {pageTabs.map((p, i) => (
+            <button key={p.id} ref={(el) => void (pageTabRefs.current[i] = el)} type="button" role="tab"
+              id={`sandbox-page-${p.id}`} aria-selected={page === p.id} aria-controls="sandbox-page-panel"
+              tabIndex={page === p.id ? 0 : -1} className={`sandbox-tab__page-tab${page === p.id ? " is-active" : ""}`}
+              onClick={() => setPage(p.id)} onKeyDown={(e) => onPageKey(e, i)}>
+              {p.title}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      {showList && onOverview ? (
         <div className="sandbox-tab__toolbar">
           <input className="sandbox-tab__search" type="search" placeholder="Search sandboxes, apps or images…" value={query}
             aria-label="Search sandboxes" onChange={(e) => setQuery(e.target.value)} />
@@ -694,6 +1343,10 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
 
       <div className="sandbox-tab__body">
         {showList ? (
+          <div role="tabpanel" id="sandbox-page-panel" aria-labelledby={`sandbox-page-${page}`} className="sandbox-tab__page">
+          {mount ? (
+            <PageHost mount={mount} transport={transport} overview={overview} narrow={narrow} revision={revision} />
+          ) : (<>
           <div className="sandbox-tab__list" onKeyDown={onListKey}>
             {rows === null && !loadFailure ? <p className="sandbox-tab__muted" role="status">Loading sandboxes…</p> : null}
             {rows !== null && !groups.length ? (
@@ -752,6 +1405,17 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
                 </section>
               );
             })}
+          </div>
+          <button type="button" className="sandbox-tab__back" aria-expanded={showActivity}
+            onClick={() => setShowActivity((s) => !s)}>{showActivity ? "Hide activity" : "Show activity"}</button>
+          {showActivity ? (
+            <PageBoundary name="Activity">
+              <Suspense fallback={<p className="sandbox-tab__muted" role="status">Loading activity…</p>}>
+                <ActivityPane api={activityApi} />
+              </Suspense>
+            </PageBoundary>
+          ) : null}
+          </>)}
           </div>
         ) : null}
         {pane}

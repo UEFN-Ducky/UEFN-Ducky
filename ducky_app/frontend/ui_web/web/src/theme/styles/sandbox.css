@@ -84,6 +84,41 @@
   color: var(--fg-dim);
 }
 
+/* Page strip: one tab per dashboard page; scrolls sideways on a narrow tab instead of wrapping. */
+.sandbox-tab__pages {
+  display: flex;
+  gap: 2px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+}
+.sandbox-tab__page-tab {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sandbox-tab__page-tab:hover {
+  color: var(--fg);
+}
+.sandbox-tab__page-tab.is-active {
+  border-bottom-color: var(--accent);
+  color: var(--fg);
+  font-weight: 600; /* a weight too, not only a color */
+}
+.sandbox-tab__page {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.sandbox-tab__page > .sandbox-tab__back {
+  align-self: flex-start;
+}
+
 .sandbox-tab__body {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
