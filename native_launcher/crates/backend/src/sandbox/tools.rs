@@ -15,7 +15,16 @@ use serde_json::{json, Value};
 // ponytail: hung off this file so `sandbox/mod.rs` stays untouched; move to mod.rs when it next changes.
 #[path = "agent_reads.rs"]
 pub mod agent_reads;
+#[path = "agent_actions.rs"]
+pub mod agent_actions;
+// ponytail: `sandbox/mod.rs` doesn't declare `operations` (S6.18) yet, so it is mounted here,
+// with `vm` in scope for its `super::vm` imports. Delete these three lines once mod.rs
+// declares `pub mod operations;` and point `agent_actions` at `crate::sandbox::operations`.
+#[path = "operations.rs"]
+pub mod operations;
+use super::vm;
 
+use operations::Operations;
 use super::policy::refusal;
 use crate::api::Api;
 use crate::store::pyjson::{pystr, truthy};
@@ -64,6 +73,18 @@ pub fn read_tools() -> HashMap<&'static str, Run> {
         sandbox_inspect_service,
         sandbox_job_status,
         sandbox_events,
+    }
+}
+
+/// The scoped actions ([`agent_actions`]): never in Ask or Plan, the Allow card first.
+/// Kept apart from [`tools`] until the tool contract lists them (S8.22);
+/// [`agent_actions::schemas`] has their input schemas.
+pub fn action_tools() -> HashMap<&'static str, Run> {
+    table! {
+        sandbox_project_preview,
+        sandbox_container_create,
+        sandbox_service_action,
+        sandbox_job_cancel,
     }
 }
 
@@ -346,8 +367,58 @@ async fn sandbox_inspect_service(args: Value, who: Value) -> Value {
 }
 
 async fn sandbox_job_status(args: Value, who: Value) -> Value {
-    let id = arg_str(&args, "id");
-    reply(&args, &agent_reads::answer(&who, |feed, me| agent_reads::job_status(feed, me, &id)))
+    let id = pystr(&given(&args, "id", json!("")));
+    let ops = agent_actions::operations();
+    reply(&args, &agent_reads::answer(&who, |feed, me| match (ops, id.trim().parse::<u64>()) {
+        (Some(ops), Ok(number)) => agent_actions::status(&ops, me, number),
+        _ => agent_reads::job_status(feed, me, &id),
+    }))
+}
+
+async fn sandbox_project_preview(args: Value, who: Value) -> Value {
+    let (service, image) = (arg_str(&args, "service"), arg_str(&args, "image"));
+    let files: Vec<String> = list(&args, "files").iter().map(pystr).collect();
+    let now = agent_reads::now_ms();
+    reply(&args, &agent_reads::answer(&who, |feed, me| agent_actions::preview(feed, me, agent_actions::previews(), &service, &image, &files, now)))
+}
+
+async fn sandbox_container_create(args: Value, who: Value) -> Value {
+    let revision = arg_str(&args, "revision");
+    let now = agent_reads::now_ms();
+    acted(&args, &who, |ops, feed, me| agent_actions::plan_create(ops, feed, me, agent_actions::previews(), &revision, now)).await
+}
+
+async fn sandbox_service_action(args: Value, who: Value) -> Value {
+    let (name, action, revision) = (arg_str(&args, "name"), arg_str(&args, "action"), arg_str(&args, "revision"));
+    let now = agent_reads::now_ms();
+    acted(&args, &who, |ops, feed, me| agent_actions::plan_service_action(ops, feed, me, agent_actions::previews(), &name, &action, &revision, now)).await
+}
+
+async fn sandbox_job_cancel(args: Value, who: Value) -> Value {
+    let id = given(&args, "id", json!(-1)).as_u64();
+    let Some(me) = agent_reads::caller(&who) else { return reply(&args, &agent_reads::failed(agent_reads::NO_CHAT, "no_chat")) };
+    let Some(ops) = agent_actions::operations() else { return reply(&args, &agent_actions::not_ready()) };
+    let Some(id) = id else { return reply(&args, &agent_reads::failed("id must be a job_id number.", "bad_request")) };
+    let out = tokio::task::spawn_blocking(move || agent_actions::cancel(&ops, &me, id)).await;
+    reply(&args, &out.unwrap_or_else(|_| agent_reads::failed("The cancel stopped unexpectedly; sandbox_job_status shows the job.", "internal")))
+}
+
+/// A planned action: answered at once, or the Allow card (the sandbox's own rules) and then
+/// the job through the tab's `Operations`.
+async fn acted(args: &Value, who: &Value, plan: impl FnOnce(&Operations, &dyn agent_reads::Feed, &agent_reads::Caller) -> agent_actions::Planned) -> Value {
+    let Some(me) = agent_reads::caller(who) else { return reply(args, &agent_reads::failed(agent_reads::NO_CHAT, "no_chat")) };
+    let Some(ops) = agent_actions::operations() else { return reply(args, &agent_actions::not_ready()) };
+    let planned = plan(&ops, agent_reads::feed().as_ref(), &me);
+    let (request, what, detail) = match planned {
+        agent_actions::Planned::Done(out) => return reply(args, &out),
+        agent_actions::Planned::Ask { request, what, detail } => (request, what, detail),
+    };
+    let why = approved(who, &what, &detail).await;
+    if !why.is_empty() {
+        return refused(args, why);
+    }
+    let out = tokio::task::spawn_blocking(move || agent_actions::submit(ops, request, agent_actions::SUBMIT_WAIT)).await;
+    reply(args, &out.unwrap_or_else(|_| agent_reads::failed("The action stopped unexpectedly; sandbox_job_status shows where it got to.", "internal")))
 }
 
 async fn sandbox_events(args: Value, who: Value) -> Value {
@@ -404,6 +475,32 @@ mod tests {
         for name in names {
             assert!(schemas.get(name).is_some(), "{name} has no schema");
             assert!(!super::tools().contains_key(name), "{name} must not need the Allow card");
+        }
+    }
+
+    #[test]
+    fn the_action_tools_match_their_schemas_and_stay_out_of_ask_and_plan() {
+        let schemas = super::agent_actions::schemas();
+        let mut names: Vec<&str> = super::action_tools().keys().copied().collect();
+        names.sort();
+        let mut listed = super::agent_actions::ACTION_TOOLS.to_vec();
+        listed.sort();
+        assert_eq!(names, listed);
+        for name in names {
+            assert!(schemas.get(name).is_some(), "{name} has no schema");
+            assert!(!super::read_tools().contains_key(name), "{name} is not a read");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_action_needs_a_chat_and_the_services_before_any_card() {
+        let tools = super::action_tools();
+        let said = |out: serde_json::Value| -> serde_json::Value { serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap() };
+        for name in ["sandbox_container_create", "sandbox_service_action", "sandbox_job_cancel"] {
+            let out = said(tools[name](json!({"conv_id": "someone-else", "name": "db", "action": "stop", "id": 1}), json!({})).await);
+            assert_eq!(out["code"], "no_chat", "{name}");
+            let out = said(tools[name](json!({"name": "db", "action": "stop", "id": 1}), json!({"conv_id": "chat-a"})).await);
+            assert_eq!(out["code"], "not_ready", "{name}");
         }
     }
 

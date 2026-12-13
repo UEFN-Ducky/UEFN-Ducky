@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::agent_reads::{failed, Caller, Feed, Resource};
-use crate::sandbox::operations::{Action, Job, JobState, OpError, Operations, Request};
+use super::operations::{Action, Job, JobState, OpError, Operations, Request};
 use crate::sandbox::vm::{Generation, JobSpec, OperationKey, OwnerKey};
 
 pub const ACTION_TOOLS: &[&str] = &["sandbox_project_preview", "sandbox_container_create", "sandbox_service_action", "sandbox_job_cancel"];
@@ -392,7 +392,7 @@ mod tests {
     use std::sync::Condvar;
 
     use super::*;
-    use crate::sandbox::operations::MemJournal;
+    use super::super::operations::MemJournal;
     use crate::sandbox::vm::{CancelReason, Capacity, Commands, EngineState, Health, Installer, InventorySnapshot, JobResult, Recovery, Services, Storage, VmResult};
 
     #[derive(Default)]
