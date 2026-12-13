@@ -181,7 +181,9 @@ def test_coding_agents_get_one_fixed_uefn_line(monkeypatch, folder, online):
 # before each batch of tools for the chat's folded tool rows.
 # +179 (Dec 12 2026): a lead may answer its members' questions (ducky_answer_question) once the
 # person allows it; the tool's own description carries the rest.
-PROMPT_CEILING_CHARS = {"island": 35_212, "folder": 28_722}
+# +177 (Dec 13 2026): words typed instead of a question card's option are the answer, so agents
+# answer them instead of putting the same card back up.
+PROMPT_CEILING_CHARS = {"island": 35_389, "folder": 28_899}
 
 
 @pytest.mark.parametrize("kind", ["island", "folder"])

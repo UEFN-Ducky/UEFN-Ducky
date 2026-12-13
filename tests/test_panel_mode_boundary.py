@@ -57,7 +57,7 @@ def test_nested_guard_uses_actual_arguments_before_execute(boundary, mode, name,
         expected = mode_tool_block_reason(mode, "ducky_call_tool", {"name": name, "arguments": args}, catalog)
         result = json.loads(asyncio.run(panel.ducky_call_tool(name=name, arguments=args)))
         assert result["ok"] is False
-        assert result["error"] == expected
+        assert result["error"] == f"Not allowed in this chat's mode: {expected}"
     finally:
         run_context.reset_mode(token)
     assert reached == []
