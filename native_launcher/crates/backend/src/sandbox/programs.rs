@@ -14,6 +14,10 @@
 //! argv. The Job Object and limits stay on the helper; the helper writes the walled child's
 //! pid to `logs/<log name>.pid`, and the program's tree, stop, memory, ports and windows
 //! cover both.
+//!
+//! VM (S6.6): in a sandbox whose walls are Ducky's Linux VM the program is the local `podman`
+//! client running the app in the sandbox's box in its own session (`vm/apps.rs`); stop also
+//! ends that session's group inside the box, and the box's listening ports are its own.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
@@ -26,6 +30,11 @@ use serde_json::{json, Map, Value};
 
 use super::paths;
 use super::walls::Wrap;
+
+// ponytail: built from here until `vm.rs` declares `pub mod apps;` (then drop this and the path).
+#[path = "vm/apps.rs"]
+mod vm_apps;
+pub use vm_apps::{connect_vm, VmBox, VmFor};
 
 pub const LOG_CAP_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_PROGRAMS_PER_CHAT: usize = 8;
@@ -45,6 +54,8 @@ pub struct Program {
     /// Where the walls helper writes the walled child's pid (`None`: not walled).
     pidfile: Option<PathBuf>,
     walled: OnceLock<u32>,
+    /// A VM app: its box and the pid file (in the box's `/tmp`) holding its group id.
+    vm: Option<(VmBox, String)>,
     #[cfg(windows)]
     job: Option<job::Job>,
 }
@@ -92,6 +103,10 @@ impl Program {
     pub async fn stop(&self, timeout: Duration) -> Option<i64> {
         // ponytail: the walled pid is only trusted while the helper still runs (no reused pid).
         let walled = if self.alive() { self.walled_pid().map(i64::from) } else { None };
+        if let Some((vm, pidfile)) = self.vm.clone() {
+            // Killing the local podman client alone leaves the app running in the box.
+            let _ = tokio::task::spawn_blocking(move || vm_apps::run(&vm, &vm_apps::stop_args(&vm, &pidfile), Duration::from_secs(10))).await;
+        }
         #[cfg(windows)]
         if let Some(job) = &self.job {
             job.terminate();
@@ -203,10 +218,36 @@ pub fn listening(pids: &[i64]) -> BTreeMap<i64, Vec<u16>> {
             ports.push(port);
         }
     }
+    // A VM app's box ports are its podman client's: one look per box.
+    let mut boxes: HashMap<String, Vec<u16>> = HashMap::new();
+    for prog in all().into_iter().filter(|prog| pids.contains(&i64::from(prog.pid))) {
+        let Some((vm, _)) = &prog.vm else { continue };
+        let held = boxes.entry(vm.container.clone()).or_insert_with(|| box_listening(&vm_apps::run(vm, &vm_apps::ports_args(vm), Duration::from_secs(10)).unwrap_or_default()));
+        let ports = out.entry(i64::from(prog.pid)).or_default();
+        for port in held.iter() {
+            if !ports.contains(port) {
+                ports.push(*port);
+            }
+        }
+    }
     for ports in out.values_mut() {
         ports.sort_unstable();
     }
     out
+}
+
+/// The LISTEN ports of a box's `cat /proc/net/tcp /proc/net/tcp6`, each once.
+fn box_listening(text: &str) -> Vec<u16> {
+    let mut ports: Vec<u16> = ports::parse_proc_net(text).into_iter().map(|(_, port)| port).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+/// Where a VM sandbox's box finds `program` for an app started in `cwd` (`launch` asks this
+/// instead of the PC's PATH): `None` = not a VM sandbox. Blocking.
+pub fn look_up_in_box(cwd: &Path, program: &str) -> Option<Result<String, String>> {
+    vm_apps::vm_for()(cwd).map(|vm| vm_apps::which(&vm, program))
 }
 
 /// A launched program's memory cap: what was asked, never more than one job may hold.
@@ -310,11 +351,11 @@ pub fn read_tail(log: &Path, max_chars: usize) -> String {
 /// walls helper; `argv` stays the command as given (the manifest and `relaunch` use it).
 #[allow(clippy::too_many_arguments)]
 pub fn start(conv_id: &str, name: &str, argv: Vec<String>, cwd: &Path, env: &BTreeMap<String, String>, log: PathBuf, ports: Map<String, Value>, memory_mb: i64) -> Result<Arc<Program>, String> {
-    start_with(WALLS.get().copied().unwrap_or(walls_off), conv_id, name, argv, cwd, env, log, ports, memory_mb)
+    start_with(WALLS.get().copied().unwrap_or(walls_off), vm_apps::vm_for(), conv_id, name, argv, cwd, env, log, ports, memory_mb)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_with(walls: Walls, conv_id: &str, name: &str, argv: Vec<String>, cwd: &Path, env: &BTreeMap<String, String>, log: PathBuf, ports: Map<String, Value>, memory_mb: i64) -> Result<Arc<Program>, String> {
+fn start_with(walls: Walls, vm: VmFor, conv_id: &str, name: &str, argv: Vec<String>, cwd: &Path, env: &BTreeMap<String, String>, log: PathBuf, ports: Map<String, Value>, memory_mb: i64) -> Result<Arc<Program>, String> {
     if argv.is_empty() {
         return Err("nothing to start".into());
     }
@@ -325,12 +366,30 @@ fn start_with(walls: Walls, conv_id: &str, name: &str, argv: Vec<String>, cwd: &
     // each variable in it is one Ducky or the agent chose for this program.
     let env_keep: Vec<String> = env.keys().cloned().collect();
     let pidfile = pid_file(&log);
-    let wrapped = match walls(cwd, &argv, &env_keep, &pidfile) {
-        None => None,
-        Some(Ok(wrap)) => Some(wrap),
-        Some(Err(fix)) => return Err(fix),
+    let (mut wrapped, mut vm_app) = (None, None);
+    let mut command = match vm(cwd) {
+        Some(vm) => {
+            // ponytail: memory_mb caps the podman client; the box's own cap (S6.4) holds the app.
+            let mut box_argv = argv.clone();
+            box_argv[0] = vm_apps::box_program(&vm, &argv[0])?;
+            let tag = log.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let box_pid = vm_apps::pid_file(&tag);
+            let env: Vec<(String, String)> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let args = vm_apps::start_args(&vm, &box_argv, cwd, &vm_apps::box_env(&vm, &env), &box_pid)?;
+            let mut command = vm_apps::podman(&vm, &args);
+            command.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            vm_app = Some((vm, box_pid));
+            command
+        }
+        None => {
+            wrapped = match walls(cwd, &argv, &env_keep, &pidfile) {
+                None => None,
+                Some(Ok(wrap)) => Some(wrap),
+                Some(Err(fix)) => return Err(fix),
+            };
+            command_for(&argv, cwd, env, wrapped.as_ref())
+        }
     };
-    let mut command = command_for(&argv, cwd, env, wrapped.as_ref());
     #[cfg(windows)]
     let job = job::Job::new(memory_mb);
     #[cfg(windows)]
@@ -365,6 +424,7 @@ fn start_with(walls: Walls, conv_id: &str, name: &str, argv: Vec<String>, cwd: &
         child: Mutex::new(child),
         pidfile: wrapped.is_some().then_some(pidfile),
         walled: OnceLock::new(),
+        vm: vm_app,
         #[cfg(windows)]
         job,
     });
@@ -733,7 +793,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("logs").join("1.log");
         let env = BTreeMap::from([("PATH".to_string(), std::env::var("PATH").unwrap_or_default()), ("PORT".to_string(), "8000".to_string())]);
-        let prog = start_with(fake_walls, "walls-test", "app", argv.to_vec(), &dir, &env, log.clone(), Map::new(), 0).unwrap();
+        let prog = start_with(fake_walls, |_| None, "walls-test", "app", argv.to_vec(), &dir, &env, log.clone(), Map::new(), 0).unwrap();
         (prog, log)
     }
 
@@ -784,7 +844,7 @@ mod tests {
         cleanup(&prog, &log, None);
 
         let dir = std::env::temp_dir();
-        let refused = start_with(no_walls, "walls-test", "app", argv(&["python"]), &dir, &BTreeMap::new(), dir.join("never.log"), Map::new(), 0);
+        let refused = start_with(no_walls, |_| None, "walls-test", "app", argv(&["python"]), &dir, &BTreeMap::new(), dir.join("never.log"), Map::new(), 0);
         assert_eq!(refused.err().as_deref(), Some("no walls on this PC: the fix"), "refused, never started unwalled");
     }
 
@@ -835,6 +895,38 @@ mod tests {
         }
         assert!(walled.try_wait().unwrap().is_some(), "the walled child ended too");
         cleanup(&prog, &log, Some(walled));
+    }
+
+    // ---- VM apps (S6.6) ----------------------------------------------------------------
+
+    /// A box rooted at the temp folder whose "podman" is the sleeper: it rejects podman's
+    /// arguments and exits, but starting it is all these tests need.
+    fn fake_vm(_: &Path) -> Option<VmBox> {
+        Some(VmBox { podman: sleeper().0, podman_env: Vec::new(), container: "ducky-chat-1".into(), host_root: std::env::temp_dir(), box_root: "/sandbox".into() })
+    }
+
+    #[test]
+    fn a_vm_program_starts_through_podman_with_the_command_as_given() {
+        let dir = std::env::temp_dir().join(format!("ducky-vm-app-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("logs").join("7.log");
+        let given = argv(&["python3", "-m", "http.server", "8000"]);
+        let prog = start_with(fake_walls, fake_vm, "vm-test", "app", given.clone(), &dir, &BTreeMap::new(), log.clone(), Map::new(), 0).unwrap();
+        assert_eq!(prog.argv, given, "the manifest keeps the agent's command");
+        let (vm, pid) = prog.vm.clone().expect("a VM app");
+        assert_eq!((vm.container.as_str(), pid.as_str()), ("ducky-chat-1", "/tmp/ducky-7.log.pid"));
+        assert_eq!(prog.pidfile, None, "the native walls are not asked");
+        assert!(!locked(&ASKED).iter().any(|a| a.3 == pid_file(&log)));
+        cleanup(&prog, &log, None);
+    }
+
+    #[test]
+    fn listening_ports_are_read_from_the_boxs_proc_net() {
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555 1\n   1: 0100007F:0050 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 556 1\n";
+        let tcp6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000000000000000000000000000:1F40 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 557 1\n   1: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 558 1\n";
+        assert_eq!(box_listening(&format!("{tcp}{tcp6}")), vec![3000, 8000], "LISTEN rows of both tables, each port once");
+        assert!(box_listening("").is_empty());
+        assert_eq!(look_up_in_box(&std::env::temp_dir(), "python3"), None, "no VM connected: the PC's sandbox PATH");
     }
 
     #[test]
