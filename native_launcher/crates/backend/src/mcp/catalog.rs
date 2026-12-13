@@ -383,9 +383,15 @@ const RUN_ARGS: &[(&str, &str, bool)] = &[
 pub const SANDBOX_TOOLS: &[SandboxTool] = &[
     SandboxTool { name: "sandbox_run", step: "S3.9", live: true, access: Access::Mutate, preview: NeedsPreview::Never, args: RUN_ARGS,
         streams: true, cancellable: true, timeout_s: 600, max_output_chars: 20_000 },
+    // S8.25 + S8.33: `seconds` at most 30, `range` 10m / 1h / 24h, `pods` with `name` = one of this
+    // chat's clusters. Unlisted (`live: false`): `sandbox::tools::planned_tools()` answers only the
+    // typed `unsupported` refusal until `sandbox/mod.rs` declares stats and stats_tool.
     SandboxTool { name: "sandbox_stats", step: "S8.25", live: false, access: Access::Read, preview: NeedsPreview::Never,
-        args: &[("seconds", "integer", false)], streams: false, cancellable: false, timeout_s: 35, max_output_chars: 8_000 },
-    SandboxTool { name: "sandbox_limits", step: "S8.26", live: false, access: Access::ReadUnless(&["memory_mb", "cpus"]),
+        args: &[("seconds", "integer", false), ("range", "string", false), ("pods", "boolean", false), ("name", "string", false)],
+        streams: false, cancellable: false, timeout_s: 35, max_output_chars: 8_000 },
+    // S8.26: reads and changes caps, so the whole tool is an action (`toolsets::BLOCK_EXACT`), its
+    // reads included. Unlisted: no production `LimitsHost` yet, so it answers `unsupported`.
+    SandboxTool { name: "sandbox_limits", step: "S8.26", live: false, access: Access::Mutate,
         preview: NeedsPreview::Never,
         args: &[("name", "string", false), ("memory_mb", "integer", false), ("cpus", "number", false), ("force", "boolean", false)],
         streams: false, cancellable: false, timeout_s: 60, max_output_chars: 8_000 },
@@ -553,6 +559,8 @@ pub fn bound(text: &str, max_chars: usize) -> (String, bool) {
 pub const SANDBOX_REQUESTS: &[(&str, &str)] = &[
     ("sandbox_run", r#"{"command": "cargo build", "trace": true}"#),
     ("sandbox_stats", r#"{"seconds": 10}"#),
+    ("sandbox_stats", r#"{"range": "1h"}"#),
+    ("sandbox_stats", r#"{"name": "shop", "pods": true}"#),
     ("sandbox_limits", r#"{}"#),
     ("sandbox_limits", r#"{"name": "shop/db", "memory_mb": 2048}"#),
     ("sandbox_inventory", r#"{"kind": "service"}"#),
@@ -598,8 +606,9 @@ mod sandbox_contract_tests {
     fn read_versus_mutate_per_mode() {
         let cases = [
             ("sandbox_stats", json!({}), true),
-            ("sandbox_limits", json!({}), true),
-            ("sandbox_limits", json!({"name": "shop/db"}), true),
+            ("sandbox_stats", json!({"range": "24h", "pods": true, "name": "shop"}), true),
+            ("sandbox_limits", json!({}), false),
+            ("sandbox_limits", json!({"name": "shop/db"}), false),
             ("sandbox_limits", json!({"name": "shop/db", "memory_mb": 2048}), false),
             ("sandbox_limits", json!({"name": "shop/db", "cpus": 0.5}), false),
             ("sandbox_events", json!({"name": "shop/api"}), true),
@@ -756,6 +765,40 @@ mod sandbox_contract_tests {
             let ours: BTreeSet<String> = tool.args.iter().map(|(n, ..)| n.to_string()).chain(["pretty".to_string()]).collect();
             assert_eq!(ours, keys(&schema["properties"]), "{name}: SANDBOX_TOOLS args");
             assert_eq!(is_read_call(tool, &json!({})), crate::sandbox::tools::agent_reads::READ_ONLY_TOOLS.contains(&name.as_str()), "{name}: read or action");
+        }
+        // sandbox_stats and sandbox_limits have no schemas() yet: once one is live its contract row
+        // must take exactly SANDBOX_TOOLS' arguments; until then it has no row.
+        for name in ["sandbox_stats", "sandbox_limits"] {
+            let tool = sandbox_tool(name).expect("in SANDBOX_TOOLS");
+            match crate::tools::CONTRACT.get(name) {
+                Some(row) => {
+                    let ours: BTreeSet<String> = tool.args.iter().map(|(n, ..)| n.to_string()).chain(["pretty".to_string()]).collect();
+                    assert!(tool.live, "{name} has a contract row: set live");
+                    assert_eq!(keys(&row["input"]["properties"]), ours, "{name}'s arguments");
+                }
+                None => assert!(!tool.live, "{name} is live without a contract row"),
+            }
+        }
+    }
+
+    #[test]
+    fn stats_is_a_read_and_limits_is_an_action() {
+        use crate::agent::turn::toolsets::is_plan_safe_tool;
+        let none: BTreeSet<String> = BTreeSet::new();
+        let (stats, limits) = (sandbox_tool("sandbox_stats").expect("stats"), sandbox_tool("sandbox_limits").expect("limits"));
+        assert!(is_read_call(stats, &json!({"seconds": 30, "range": "1h", "pods": true, "name": "shop"})));
+        assert!(!is_read_call(limits, &json!({})) && !is_read_call(limits, &json!({"name": "shop/db", "memory_mb": 2048})));
+        // The catalog agrees with the mode gate the MCP server applies.
+        assert!(is_plan_safe_tool("sandbox_stats", &none, &none));
+        assert!(!is_plan_safe_tool("sandbox_limits", &none, &none));
+        let asker = Caller { mode: "ask", ..ME };
+        assert_eq!(call("sandbox_stats", json!({"seconds": 5}), &asker, None, None), Ok(()));
+        assert_eq!(call("sandbox_limits", json!({}), &asker, None, None), Err("mode_read_only"));
+        assert_eq!(call("sandbox_limits", json!({"name": "shop/db", "memory_mb": 2048}), &ME, Some(&MINE), None), Ok(()));
+        // Both stay unlisted while their handlers answer only `unsupported`.
+        let planned = crate::sandbox::tools::planned_tools();
+        for t in [stats, limits] {
+            assert!(!t.live && planned.contains_key(t.name), "{}", t.name);
         }
     }
 
