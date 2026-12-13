@@ -122,7 +122,11 @@ pub async fn setup_macos(name: &str) -> Value {
     }
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     match tokio::time::timeout(Duration::from_secs(1800), command.output()).await {
-        Ok(Ok(out)) if out.status.success() => json!({"ok": true, "vm": "lima", "name": name, "lima_home": home.to_string_lossy(), "version": LIMA_VERSION}),
+        Ok(Ok(out)) if out.status.success() => {
+            let mut answer = json!({"ok": true, "vm": "lima", "name": name, "lima_home": home.to_string_lossy(), "version": LIMA_VERSION});
+            merge(&mut answer, block_host_with(&folder.join("bin").join("limactl"), &home, name).await);
+            answer
+        }
         Ok(Ok(out)) => {
             let said = String::from_utf8_lossy(&out.stderr);
             let said = said.trim();
@@ -130,6 +134,116 @@ pub async fn setup_macos(name: &str) -> Value {
         }
         Ok(Err(error)) => json!({"ok": false, "error": format!("limactl: {error}")}),
         Err(_) => json!({"ok": false, "error": "limactl start took longer than 1800 s"}),
+    }
+}
+
+fn merge(into: &mut Value, from: Value) {
+    if let (Some(into), Value::Object(from)) = (into.as_object_mut(), from) {
+        into.extend(from);
+    }
+}
+
+/// `host.lima.internal`: Lima's user network maps it to the Mac's 127.0.0.1.
+pub const HOST_GATEWAY: &str = "192.168.5.2";
+/// Lima's DNS inside the guest: never blocked.
+pub const GUEST_DNS: &str = "192.168.5.3";
+/// The guest chain holding every Mac address; flushed and refilled on each apply.
+pub const HOST_CHAIN: &str = "DUCKY-HOST";
+
+/// The Mac's addresses worth blocking: no loopback (the port forwards land there, Mac side),
+/// no unspecified or multicast, never the guest's DNS; sorted and without repeats.
+fn blockable(addresses: &[std::net::IpAddr]) -> Vec<std::net::IpAddr> {
+    let dns: std::net::IpAddr = GUEST_DNS.parse().expect("dns address");
+    let mut out: Vec<std::net::IpAddr> = addresses.iter().copied().filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && *ip != dns).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Root shell script for the guest: [`HOST_CHAIN`] (IPv4 and IPv6) is created once, hooked
+/// first into OUTPUT and FORWARD once, then flushed and refilled with REJECTs for the gateway
+/// and each of the Mac's own addresses, so a changed list replaces the old one.
+pub fn host_block_rules(addresses: &[std::net::IpAddr]) -> String {
+    let mut lines = vec!["set -e".to_string()];
+    for table in ["iptables", "ip6tables"] {
+        lines.push(format!("{table} -N {HOST_CHAIN} 2>/dev/null || true"));
+        lines.push(format!("{table} -F {HOST_CHAIN}"));
+        for chain in ["OUTPUT", "FORWARD"] {
+            lines.push(format!("{table} -C {chain} -j {HOST_CHAIN} 2>/dev/null || {table} -I {chain} 1 -j {HOST_CHAIN}"));
+        }
+    }
+    lines.push(format!("iptables -A {HOST_CHAIN} -d {HOST_GATEWAY} -j REJECT"));
+    for ip in blockable(addresses) {
+        let table = if ip.is_ipv4() { "iptables" } else { "ip6tables" };
+        lines.push(format!("{table} -A {HOST_CHAIN} -d {ip} -j REJECT"));
+    }
+    lines.join("\n") + "\n"
+}
+
+/// The addresses in `ifconfig` output (`inet 192.168.1.20 netmask…`, `inet6 fe80::1%en0 …`).
+pub fn ifconfig_addresses(text: &str) -> Vec<std::net::IpAddr> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            matches!(words.next(), Some("inet" | "inet6")).then(|| words.next()).flatten()
+        })
+        .filter_map(|word| word.split('%').next()?.parse().ok())
+        .collect()
+}
+
+/// The VM status fields for one apply: `host_blocked` and why. A failure is never silent.
+pub fn host_status(applied: Result<usize, String>) -> Value {
+    match applied {
+        Ok(count) => json!({"host_blocked": true, "host_block": format!("the gateway {HOST_GATEWAY} and {count} of the Mac's own addresses are rejected")}),
+        Err(error) => json!({"host_blocked": false, "host_block": format!("the Mac's addresses are not blocked from the VM: {error}")}),
+    }
+}
+
+/// Apply [`host_block_rules`] for `addresses` as root in the guest through `limactl shell`.
+pub async fn apply_host_block(limactl: &Path, lima_home: &Path, name: &str, addresses: &[std::net::IpAddr]) -> Value {
+    use tokio::io::AsyncWriteExt;
+    let script = host_block_rules(addresses);
+    let mut command = tokio::process::Command::new(limactl);
+    command
+        .env("LIMA_HOME", lima_home)
+        .args(["shell", "--workdir", "/", name, "sudo", "sh", "-s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let run = async {
+        let mut child = command.spawn().map_err(|error| format!("limactl: {error}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(script.as_bytes()).await.map_err(|error| error.to_string())?;
+        }
+        let out = child.wait_with_output().await.map_err(|error| error.to_string())?;
+        if !out.status.success() {
+            return Err(format!("the guest firewall refused the rules: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(blockable(addresses).len())
+    };
+    let applied = tokio::time::timeout(Duration::from_secs(60), run).await.unwrap_or_else(|_| Err("limactl shell took longer than 60 s".into()));
+    host_status(applied)
+}
+
+/// Read the Mac's current addresses and block them (and the gateway) in the guest.
+async fn block_host_with(limactl: &Path, lima_home: &Path, name: &str) -> Value {
+    let listed = tokio::process::Command::new("/sbin/ifconfig").stdin(Stdio::null()).output().await;
+    match listed {
+        Ok(out) if out.status.success() => apply_host_block(limactl, lima_home, name, &ifconfig_addresses(&String::from_utf8_lossy(&out.stdout))).await,
+        Ok(out) => host_status(Err(format!("ifconfig failed: {}", String::from_utf8_lossy(&out.stderr).trim()))),
+        Err(error) => host_status(Err(format!("ifconfig: {error}"))),
+    }
+}
+
+/// Re-apply the host block on a running VM. The engine's ready path calls this every time
+/// the VM becomes ready: the Mac's addresses change with its networks.
+pub async fn block_host(name: &str) -> Value {
+    let chosen = tokio::task::spawn_blocking(|| runtimes::select("lima")).await.map_err(|error| error.to_string()).and_then(|chosen| chosen);
+    match chosen {
+        Ok(runtimes::Selection::Installed(_, folder)) | Ok(runtimes::Selection::Update { from: folder, .. }) => block_host_with(&folder.join("bin").join("limactl"), &lima_home(), name).await,
+        Ok(runtimes::Selection::Setup(_)) => host_status(Err("Lima is not set up".into())),
+        Err(error) => host_status(Err(error)),
     }
 }
 
@@ -193,6 +307,58 @@ mod tests {
         }
         assert!(!text.contains("192.168.5.3 -j"), "DNS must stay open");
         assert!(text.contains("  hostLoopback: false\n"));
+    }
+
+    fn ips(list: &[&str]) -> Vec<std::net::IpAddr> {
+        list.iter().map(|ip| ip.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn the_macs_own_addresses_are_rejected() {
+        let ifconfig = "en0: flags=8863<UP>\n\tinet6 fe80::1c2:3%en0 prefixlen 64\n\tinet 192.168.1.20 netmask 0xffffff00 broadcast 192.168.1.255\n\tinet6 2001:db8::20 prefixlen 64\n";
+        let found = ifconfig_addresses(ifconfig);
+        assert_eq!(found, ips(&["fe80::1c2:3", "192.168.1.20", "2001:db8::20"]));
+        let script = host_block_rules(&found);
+        for rule in ["iptables -A DUCKY-HOST -d 192.168.5.2 -j REJECT", "iptables -A DUCKY-HOST -d 192.168.1.20 -j REJECT", "ip6tables -A DUCKY-HOST -d 2001:db8::20 -j REJECT", "ip6tables -A DUCKY-HOST -d fe80::1c2:3 -j REJECT"] {
+            assert!(script.contains(rule), "{rule}\n{script}");
+        }
+        for table in ["iptables", "ip6tables"] {
+            for chain in ["OUTPUT", "FORWARD"] {
+                assert!(script.contains(&format!("{table} -I {chain} 1 -j DUCKY-HOST")), "{table} {chain}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_chain_is_replaced_not_appended() {
+        let before = host_block_rules(&ips(&["192.168.1.20"]));
+        let after = host_block_rules(&ips(&["10.0.0.7"]));
+        assert!(!after.contains("192.168.1.20") && after.contains("-d 10.0.0.7 -j REJECT"));
+        for script in [&before, &after] {
+            let lines: Vec<&str> = script.lines().collect();
+            let flush = lines.iter().position(|line| *line == "iptables -F DUCKY-HOST").unwrap();
+            let first_add = lines.iter().position(|line| line.contains(" -A DUCKY-HOST ")).unwrap();
+            assert!(flush < first_add);
+            // The hooks into OUTPUT and FORWARD are checked first, so a second apply adds none.
+            assert!(lines.iter().filter(|line| line.contains("-I OUTPUT")).all(|line| line.starts_with("iptables -C OUTPUT") || line.starts_with("ip6tables -C OUTPUT")));
+            assert!(!script.contains("-A OUTPUT") && !script.contains("-A FORWARD"));
+        }
+    }
+
+    #[test]
+    fn loopback_and_dns_stay_out_of_the_list() {
+        let script = host_block_rules(&ips(&["127.0.0.1", "::1", "0.0.0.0", "192.168.5.3", "224.0.0.251", "192.168.1.20", "192.168.1.20"]));
+        let rejected: Vec<&str> = script.lines().filter(|line| line.contains(" -A DUCKY-HOST ")).collect();
+        assert_eq!(rejected, ["iptables -A DUCKY-HOST -d 192.168.5.2 -j REJECT", "iptables -A DUCKY-HOST -d 192.168.1.20 -j REJECT"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_apply_reports_host_blocked_false() {
+        let missing = std::env::temp_dir().join(format!("ducky-no-limactl-{}", crate::api::uuid4())).join("limactl");
+        let answer = apply_host_block(&missing, Path::new("/tmp/lima"), INSTANCE, &ips(&["192.168.1.20"])).await;
+        assert_eq!(answer["host_blocked"], false);
+        assert!(answer["host_block"].as_str().unwrap().contains("not blocked"), "{answer}");
+        assert_eq!(host_status(Ok(1))["host_blocked"], true);
     }
 
     #[test]

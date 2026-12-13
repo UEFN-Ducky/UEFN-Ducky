@@ -25,7 +25,8 @@ provision:
     command -v podman >/dev/null 2>&1 || dnf -y install --best podman
     command -v iptables >/dev/null 2>&1 || dnf -y install --best iptables-nft
     # host.lima.internal (192.168.5.2) is the Mac's 127.0.0.1: closed again on every boot, in case
-    # hostLoopback above is ignored. DNS on 192.168.5.3 stays open.
+    # hostLoopback above is ignored. DNS on 192.168.5.3 stays open. This is the floor: once the VM
+    # is up, vm/macos.rs block_host also rejects the Mac's own addresses (chain DUCKY-HOST).
     iptables -C OUTPUT -d 192.168.5.2 -j REJECT 2>/dev/null || iptables -I OUTPUT 1 -d 192.168.5.2 -j REJECT
     iptables -C FORWARD -d 192.168.5.2 -j REJECT 2>/dev/null || iptables -I FORWARD 1 -d 192.168.5.2 -j REJECT
     # Pulls resolve short names on docker.io only, never through a registry the person set up.
