@@ -21,25 +21,86 @@ pub fn report_in(sandbox: &Path, ms: u64) -> PathBuf {
 /// An entry is a string, or an object naming its target in `path`, `target`, `resource`,
 /// `objectName` or `remote`.
 pub fn denied_from(report: &Value) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for entry in report.get("denials").and_then(Value::as_array).into_iter().flatten() {
-        let target = match entry {
-            Value::String(s) => Some(s.as_str()),
-            Value::Object(o) => ["path", "target", "resource", "objectName", "remote"]
-                .iter()
-                .find_map(|k| o.get(*k).and_then(Value::as_str)),
-            _ => None,
-        };
-        if let Some(t) = target.map(str::trim).filter(|t| !t.is_empty()) {
-            if !out.iter().any(|seen| seen == t) {
-                out.push(t.to_string());
-                if out.len() == MAX {
-                    break;
+    entries(report).map(|(t, _)| t.to_string()).collect()
+}
+
+/// The report's distinct entries as (target, entry), at most [`MAX`].
+fn entries(report: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    let mut seen: Vec<&str> = Vec::new();
+    report
+        .get("denials")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let target = match entry {
+                Value::String(s) => Some(s.as_str()),
+                Value::Object(o) => ["path", "target", "resource", "objectName", "remote"]
+                    .iter()
+                    .find_map(|k| o.get(*k).and_then(Value::as_str)),
+                _ => None,
+            };
+            Some((target.map(str::trim).filter(|t| !t.is_empty())?, entry))
+        })
+        .filter(move |(t, _)| {
+            let new = !seen.contains(t);
+            if new {
+                seen.push(*t);
+            }
+            new
+        })
+        .take(MAX)
+}
+
+/// The newest `logs/denials-<ms>.json` in `sandbox` and its ms.
+pub fn newest_report(sandbox: &Path) -> Option<(u64, PathBuf)> {
+    std::fs::read_dir(sandbox.join("logs"))
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ms = name.strip_prefix("denials-")?.strip_suffix(".json")?.parse::<u64>().ok()?;
+            Some((ms, e.path()))
+        })
+        .max_by_key(|(ms, _)| *ms)
+}
+
+/// The person's home folder shown as `~`, so the access pane never prints it.
+pub fn redact(path: &str, home: Option<&Path>) -> String {
+    let Some(home) = home.map(|h| h.to_string_lossy().into_owned()).filter(|h| h.len() > 1) else {
+        return path.to_string();
+    };
+    let (p, h) = if cfg!(windows) { (path.to_lowercase(), home.to_lowercase()) } else { (path.to_string(), home.clone()) };
+    let h = h.trim_end_matches(['/', '\\']);
+    match p.strip_prefix(h) {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => match path.get(h.len()..) {
+            Some(tail) => format!("~{tail}"),
+            None => path.to_string(),
+        },
+        _ => path.to_string(),
+    }
+}
+
+/// The access pane's `blocked`: the newest report's entries as `{target, at, op?, program?}`
+/// (`at` in Unix seconds), home redacted, at most [`MAX`]. No report: empty.
+pub fn blocked(sandbox: &Path, home: Option<&Path>) -> Vec<Value> {
+    let Some((ms, path)) = newest_report(sandbox) else { return Vec::new() };
+    let Some(report) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
+        return Vec::new();
+    };
+    entries(&report)
+        .map(|(target, entry)| {
+            let mut out = Map::new();
+            out.insert("target".into(), json!(redact(target, home)));
+            out.insert("at".into(), json!(ms / 1000));
+            for (key, from) in [("op", ["op", "access"]), ("program", ["program", "process"])] {
+                if let Some(v) = from.iter().find_map(|k| entry.get(*k).and_then(Value::as_str)) {
+                    out.insert(key.into(), json!(redact(v, home)));
                 }
             }
-        }
-    }
-    out
+            Value::Object(out)
+        })
+        .collect()
 }
 
 /// [`denied_from`] a report file; a missing or broken report is an empty list.
@@ -128,6 +189,26 @@ mod tests {
         assert_eq!(hint(true, false, Some(0), "Access is denied"), None, "it succeeded");
         assert_eq!(hint(false, false, Some(1), "Access is denied"), None, "not walled");
         assert_eq!(hint(true, false, Some(1), "file not found"), None);
+    }
+
+    #[test]
+    fn the_pane_gets_the_newest_report_with_home_hidden() {
+        let dir = std::env::temp_dir().join(format!("ducky-blocked-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(report_in(&dir, 1000), json!({"denials": ["C:\\old"]}).to_string()).unwrap();
+        std::fs::write(report_in(&dir, 5000), sample().to_string()).unwrap();
+        std::fs::write(dir.join("logs").join("denials-x.json"), "{}").unwrap();
+
+        let home = Path::new("C:\\Users\\you");
+        let got = blocked(&dir, Some(home));
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], json!({"target": "~\\.rustup\\settings.toml", "at": 5, "op": "read"}));
+        assert_eq!(got[1], json!({"target": "140.82.112.3:443", "at": 5, "op": "connect"}));
+        assert!(!serde_json::to_string(&got).unwrap().contains("Users"), "the home folder is never shown");
+        assert_eq!(redact("C:\\Users\\younger\\x", Some(home)), "C:\\Users\\younger\\x", "only the whole folder");
+
+        assert!(blocked(&dir.join("none"), Some(home)).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

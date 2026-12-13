@@ -3,8 +3,11 @@
 //! walls off. The helper (`sandbox-exec`) passes [`DENIALS_ENV`] to MXC as the
 //! `captureDenials` report file, with `retainEtl` false.
 
-use super::walls::denials::report_in;
-use super::walls::{Os, Policy};
+use super::vm::guest::{BOX_ROOT, FOLDERS};
+use super::walls::denials::{blocked, redact, report_in};
+use super::walls::{Level, Loopback, Os, Policy};
+use serde::Serialize;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// The variable that tells the walled helper where to write the denial report.
@@ -38,6 +41,69 @@ pub fn traced(policy: &Policy, sandbox: &Path, ms: u64) -> Traced {
     Traced { policy, report, env }
 }
 
+/// Answered when a chat asks for another chat's sandbox rules.
+pub const NOT_YOURS: &str = "Those sandbox rules belong to another chat; a chat reads only its own.";
+pub const VM_BACKEND: &str = "Ducky Linux VM";
+
+/// `sandbox_rules(conv_id)` for the access pane (S8.20's `SandboxRules`): read-only, and never
+/// carries tokens, environment values, the pidfile or the person's home folder.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SandboxRules {
+    /// "native", "linux_vm" or "none".
+    pub walls: &'static str,
+    pub walls_backend: String,
+    pub write: Vec<String>,
+    pub read: Vec<String>,
+    pub network: Network,
+    /// S3.9's newest denial report: `{target, at, op?, program?}`.
+    pub blocked: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Network {
+    pub internet: bool,
+    pub home_network: bool,
+    pub this_pc: bool,
+}
+
+/// The rules `caller` may see for `conv_id`'s sandbox at `sandbox`. `level` / `backend` are the
+/// walls this machine uses; `policy` is the chat's computed rules (`policy_for`, S3.1), built
+/// only for native walls. A Linux VM sandbox shows its recorded box mounts (S6.4): no engine is
+/// asked, so reading rules never starts a guest.
+pub fn sandbox_rules(
+    caller: &str,
+    conv_id: &str,
+    sandbox: &Path,
+    level: &Level,
+    backend: &str,
+    home: Option<&Path>,
+    policy: impl FnOnce(&str) -> Result<Policy, String>,
+) -> Result<SandboxRules, String> {
+    if conv_id.is_empty() || caller != conv_id {
+        return Err(NOT_YOURS.to_string());
+    }
+    let shown = |paths: &[PathBuf]| -> Vec<String> { paths.iter().map(|p| redact(&p.to_string_lossy(), home)).collect() };
+    let box_paths = |ro: bool| -> Vec<String> {
+        FOLDERS.iter().filter(|&&(_, r)| r == ro).map(|(n, _)| format!("{BOX_ROOT}/{n}")).collect()
+    };
+    let (walls, walls_backend, write, read, network) = match level {
+        Level::Native => {
+            let p = policy(conv_id)?;
+            let net = Network { internet: p.egress, home_network: p.lan, this_pc: p.loopback == Loopback::Open };
+            ("native", backend.to_string(), shown(&p.rw), shown(&p.ro), net)
+        }
+        // The box is on the VM's default network; Ducky reaches it through the relay only.
+        Level::Vm => {
+            let net = Network { internet: true, home_network: false, this_pc: false };
+            ("linux_vm", VM_BACKEND.to_string(), box_paths(false), box_paths(true), net)
+        }
+        Level::Off => ("none", String::new(), vec![], vec![], Network { internet: true, home_network: true, this_pc: true }),
+        // Runs are refused: nothing reaches anything.
+        Level::Missing(_) => ("none", String::new(), vec![], vec![], Network { internet: false, home_network: false, this_pc: false }),
+    };
+    Ok(SandboxRules { walls, walls_backend, write, read, network, blocked: blocked(sandbox, home) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::walls::fixtures::policy;
@@ -58,6 +124,87 @@ mod tests {
 
         let json = serde_json::to_string(&t.policy).unwrap().to_lowercase();
         assert!(!json.contains("\"allow\"") && !json.contains("audit"), "the walls keep blocking");
+    }
+
+    fn never(_: &str) -> Result<Policy, String> {
+        panic!("no policy is built (and no guest started) for these rules")
+    }
+
+    fn temp_sandbox() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-rules-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_owned_native_sandbox_shows_its_policy_without_secrets() {
+        let sbx = temp_sandbox();
+        let home = Path::new("/home/person");
+        let p = Policy {
+            rw: vec!["/home/person/sbx/work".into()],
+            ro: vec!["/tools".into()],
+            env_keep: vec!["GITHUB_TOKEN".into()],
+            pidfile: Some("/home/person/sbx/pid".into()),
+            loopback: Loopback::Open,
+            ..policy()
+        };
+        let r = sandbox_rules("chat-1", "chat-1", &sbx, &Level::Native, "processcontainer", Some(home), |owner| {
+            assert_eq!(owner, "chat-1");
+            Ok(p.clone())
+        })
+        .unwrap();
+        assert_eq!((r.walls, r.walls_backend.as_str()), ("native", "processcontainer"));
+        assert_eq!(r.write, ["~/sbx/work"]);
+        assert_eq!(r.read, ["/tools"]);
+        assert_eq!(r.network, Network { internet: true, home_network: false, this_pc: true });
+        assert!(r.blocked.is_empty());
+        let json = serde_json::to_string(&r).unwrap();
+        for secret in ["GITHUB_TOKEN", "pid", "ducky-sbx", "/home/person", "env"] {
+            assert!(!json.contains(secret), "{secret} leaked: {json}");
+        }
+        let _ = std::fs::remove_dir_all(&sbx);
+    }
+
+    #[test]
+    fn a_foreign_sandbox_is_refused() {
+        let sbx = temp_sandbox();
+        assert_eq!(sandbox_rules("chat-1", "chat-2", &sbx, &Level::Native, "x", None, never).unwrap_err(), NOT_YOURS);
+        assert_eq!(sandbox_rules("", "", &sbx, &Level::Native, "x", None, never).unwrap_err(), NOT_YOURS);
+        let _ = std::fs::remove_dir_all(&sbx);
+    }
+
+    #[test]
+    fn a_guest_sandbox_shows_its_box_mounts_without_starting_it() {
+        let sbx = temp_sandbox();
+        // `never` panics if a policy is built; no engine is passed, so nothing can start.
+        let r = sandbox_rules("c", "c", &sbx, &Level::Vm, "ignored", None, never).unwrap();
+        assert_eq!((r.walls, r.walls_backend.as_str()), ("linux_vm", VM_BACKEND));
+        assert_eq!(r.write, ["/sandbox/work", "/sandbox/downloads", "/sandbox/home", "/sandbox/appdata", "/sandbox/temp"]);
+        assert_eq!(r.read, ["/sandbox/logs"]);
+        assert_eq!(r.network, Network { internet: true, home_network: false, this_pc: false });
+        let _ = std::fs::remove_dir_all(&sbx);
+    }
+
+    #[test]
+    fn the_newest_denials_are_in_blocked() {
+        let sbx = temp_sandbox();
+        let report = serde_json::json!({"denials": [{"path": "/home/person/.ssh/id_ed25519", "op": "read"}]});
+        std::fs::write(report_in(&sbx, 9000), report.to_string()).unwrap();
+        let r = sandbox_rules("c", "c", &sbx, &Level::Native, "bubblewrap", Some(Path::new("/home/person")), |_| Ok(policy())).unwrap();
+        assert_eq!(r.blocked, [serde_json::json!({"target": "~/.ssh/id_ed25519", "at": 9, "op": "read"})]);
+        let _ = std::fs::remove_dir_all(&sbx);
+    }
+
+    #[test]
+    fn a_missing_policy_is_an_error_and_no_walls_say_none() {
+        let sbx = temp_sandbox();
+        let err = sandbox_rules("c", "c", &sbx, &Level::Native, "seatbelt", None, |_| Err("rules not connected".into()));
+        assert_eq!(err.unwrap_err(), "rules not connected");
+        let missing = sandbox_rules("c", "c", &sbx, &Level::Missing("fix".into()), "", None, never).unwrap();
+        assert_eq!(missing.walls, "none");
+        assert!(!missing.network.internet && missing.write.is_empty());
+        assert_eq!(sandbox_rules("c", "c", &sbx, &Level::Off, "", None, never).unwrap().walls, "none");
+        let _ = std::fs::remove_dir_all(&sbx);
     }
 
     #[test]
