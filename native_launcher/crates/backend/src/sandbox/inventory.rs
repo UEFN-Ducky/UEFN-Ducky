@@ -95,18 +95,47 @@ impl Probe for VmProbe {
     }
 }
 
-/// Containers in Ducky's VM: `service` is one `podman ps -a --format json` (S8.7), the
-/// other kinds stay empty without a call until their listings land.
+/// The cluster owner's registry read: each cluster this install made, its owner and whether
+/// it runs now. It must start nothing (no machine, no cluster, no command).
+pub type ClusterList = fn() -> Vec<(String, vm::OwnerKey, bool)>;
+
+/// Containers in Ducky's VM: `service` is one `podman ps -a --format json` (S8.7), `image`
+/// one `podman image ls`, `cluster` the cluster owner's registry ([`ClusterList`], no podman
+/// call); the other kinds stay empty without a call until their listings land.
 pub struct PodmanProbe {
     pub engine: Arc<dyn vm::Engine>,
     pub owner: vm::OwnerKey,
     seq: std::sync::atomic::AtomicU64,
+    clusters: Option<ClusterList>,
 }
 
 impl PodmanProbe {
     pub fn new(engine: Arc<dyn vm::Engine>, owner: vm::OwnerKey) -> Self {
-        Self { engine, owner, seq: std::sync::atomic::AtomicU64::new(0) }
+        Self { engine, owner, seq: std::sync::atomic::AtomicU64::new(0), clusters: None }
     }
+
+    /// List `cluster` rows from the cluster owner's registry.
+    pub fn with_clusters(mut self, list: ClusterList) -> Self {
+        self.clusters = Some(list);
+        self
+    }
+}
+
+/// The registry's clusters as rows. A name that is not `cluster_name(owner)` was not made by
+/// this install for that owner, so it is never listed.
+fn cluster_rows(list: ClusterList) -> Vec<Row> {
+    list()
+        .into_iter()
+        .filter(|(name, owner, _)| !owner.chat.is_empty() && *name == vm::cluster::cluster_name(owner))
+        .map(|(name, owner, running)| Row {
+            id: name.clone(),
+            kind: "cluster".into(),
+            detail: serde_json::json!({"project": owner.sandbox, "cluster": name}).to_string(),
+            name,
+            owner_chat: owner.chat,
+            state: if running { "running" } else { "stopped" }.into(),
+        })
+        .collect()
 }
 
 impl Probe for PodmanProbe {
@@ -117,6 +146,7 @@ impl Probe for PodmanProbe {
         let args: &[&str] = match kind {
             "service" => &["ps", "-a", "--format", "json"],
             "image" => &["image", "ls", "--format", "json"],
+            "cluster" => return Ok(self.clusters.map(cluster_rows).unwrap_or_default()),
             _ => return Ok(Vec::new()),
         };
         let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -820,6 +850,71 @@ pub(crate) mod tests {
         assert_eq!(api.healthy, None);
         inv.set_engine(EngineState::Sleeping);
         assert!(services_of(&inv).iter().all(|s| !s.running), "a saved row is never reported running");
+    }
+
+    fn owner1() -> vm::OwnerKey {
+        vm::OwnerKey::new("chat-1", "box-1")
+    }
+
+    fn one_running_cluster() -> Vec<(String, vm::OwnerKey, bool)> {
+        vec![(vm::cluster::cluster_name(&owner1()), owner1(), true)]
+    }
+
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    fn counted_clusters() -> Vec<(String, vm::OwnerKey, bool)> {
+        ASKED.fetch_add(1, Ordering::SeqCst);
+        one_running_cluster()
+    }
+
+    fn foreign_clusters() -> Vec<(String, vm::OwnerKey, bool)> {
+        vec![
+            ("kind".into(), owner1(), true),                                            // someone's own kind cluster
+            (vm::cluster::cluster_name(&vm::OwnerKey::new("chat-2", "box")), owner1(), true), // a name that isn't chat-1's
+            ("ducky-x-00000000".into(), vm::OwnerKey::new("", "box"), true),             // no owner chat
+            (vm::cluster::cluster_name(&owner1()), owner1(), false),
+        ]
+    }
+
+    fn cluster_inventory(engine: vm::FakeEngine, list: ClusterList) -> (Arc<Inventory>, Arc<vm::FakeEngine>) {
+        let engine = Arc::new(engine);
+        let probe = Arc::new(PodmanProbe::new(engine.clone(), vm::OwnerKey::new("ducky", "box")).with_clusters(list));
+        let inv = Inventory::new(probe, KINDS, fake_clock().0);
+        inv.set_pace(None);
+        (inv, engine)
+    }
+
+    #[test]
+    fn a_running_cluster_is_a_row_with_its_owner() {
+        let (inv, engine) = cluster_inventory(vm::FakeEngine::ready(), one_running_cluster);
+        let snap = inv.refresh("cluster").unwrap();
+        assert_eq!(snap.rows.len(), 1);
+        let row = &snap.rows[0];
+        assert_eq!((row.kind.as_str(), row.owner_chat.as_str(), row.state.as_str()), ("cluster", "chat-1", "running"));
+        assert_eq!(row.name, vm::cluster::cluster_name(&owner1()));
+        let d: serde_json::Value = serde_json::from_str(&row.detail).unwrap();
+        assert_eq!(d["project"], "box-1");
+        assert_eq!(engine.executions(), 0, "a registry read, no podman call");
+        assert_eq!(engine.starts(), 0);
+    }
+
+    #[test]
+    fn a_sleeping_engine_lists_no_clusters_and_stays_asleep() {
+        let (inv, engine) = cluster_inventory(vm::FakeEngine::sleeping(), counted_clusters);
+        let _v = inv.watch();
+        inv.tick();
+        let snap = inv.refresh("cluster").unwrap();
+        assert!(snap.rows.is_empty() && !snap.known);
+        assert_eq!(ASKED.load(Ordering::SeqCst), 0, "the registry is not even read");
+        assert_eq!((engine.starts(), engine.executions()), (0, 0));
+        assert_eq!(vm::Health::state(&*engine), EngineState::Sleeping);
+    }
+
+    #[test]
+    fn a_foreign_cluster_is_never_listed() {
+        let (inv, _) = cluster_inventory(vm::FakeEngine::ready(), foreign_clusters);
+        let rows = inv.refresh("cluster").unwrap().rows;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].owner_chat.as_str(), rows[0].state.as_str()), ("chat-1", "stopped"));
     }
 
     #[test]
