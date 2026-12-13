@@ -597,12 +597,10 @@ fn mcp_walls(
     Some(wrapped.map(|w| mcp_launch(launch, w)))
 }
 
-/// The wrapped launch, keeping the variables the session already added.
+/// The wrapped launch, keeping the variables the session already added, the folder on the
+/// letter and the leases: the session holds them until the server exits.
 fn mcp_launch(launch: super::vm::mcp_session::Launch, w: Wrap) -> super::vm::mcp_session::Launch {
-    // ponytail: `Launch` can't carry the letters, so an MCP session keeps its sandbox's letter
-    // until Ducky closes (one letter per sandbox at most); give it back once `Launch` holds the Wrap.
-    std::mem::forget(w.held.clone());
-    super::vm::mcp_session::Launch { program: w.program, args: w.args, env: launch.env.into_iter().chain(w.env).collect() }
+    super::vm::mcp_session::wrapped_launch(launch, w)
 }
 
 fn terminal_wrap(workdir: &Path, argv: &[String], env_keep: &[String]) -> Result<Wrap, String> {
@@ -1006,7 +1004,7 @@ mod tests {
         assert_eq!(relay_walls_in(&level::Level::Missing("fix".into()), open), Err("fix".into()));
         assert!(relay_walls_in(&level::Level::Native("seatbelt"), || Err(wrapper::NO_RULES.into())).is_err());
 
-        let launch = super::super::vm::mcp_session::Launch { program: "node".into(), args: vec!["s.js".into()], env: vec![("A".into(), "1".into())] };
+        let launch = super::super::vm::mcp_session::Launch { program: "node".into(), args: vec!["s.js".into()], env: vec![("A".into(), "1".into())], ..Default::default() };
         let w = Wrap { program: "/ducky".into(), args: vec!["sandbox-exec".into(), "--".into(), "node".into(), "s.js".into()], env: vec![(wrapper::POLICY_ENV.into(), "{}".into())], ..Default::default() };
         let got = mcp_launch(launch, w);
         assert_eq!(got.program, PathBuf::from("/ducky"));
@@ -1091,5 +1089,34 @@ mod tests {
             assert_eq!(run.cwd(), None);
             assert!(run.reassert().is_empty());
         }
+    }
+
+    // ---- S1.18u: an MCP launch holds its letter for the session ----
+
+    fn mcp_on_letter(sandbox: &Path, held: Held) -> super::super::vm::mcp_session::Launch {
+        let launch = super::super::vm::mcp_session::Launch { program: "node".into(), args: vec!["s.js".into()], ..Default::default() };
+        mcp_launch(launch, walled(sandbox, held))
+    }
+
+    #[test]
+    fn the_walled_mcp_launch_carries_its_letter() {
+        let drives = fake_drives(&['C'], &['S', 'T', 'U']);
+        let sandbox = letter_sandbox("walls-mcp-chat");
+        let launch = mcp_on_letter(&sandbox, hold_with(Os::Windows, &sandbox, |p, shared| drives.lease(p, None, shared)).unwrap());
+        assert_eq!(launch.held.letters().map(|l| l.sandbox), Some('S'), "the session holds the sandbox's lease");
+        let cwd = launch.cwd.clone().expect("a folder on the letter");
+        assert!(cwd.to_string_lossy().to_ascii_uppercase().starts_with("S:"), "{cwd:?}");
+        assert_eq!(launch.args[..2], ["sandbox-exec", "--"]);
+    }
+
+    #[test]
+    fn dropping_the_mcp_launch_frees_the_letter() {
+        let drives = fake_drives(&[], &['S', 'T']);
+        let take = |p: &Path, shared: bool| drives.lease(p, None, shared);
+        let (a, b) = (letter_sandbox("walls-mcp-a"), letter_sandbox("walls-mcp-b"));
+        let session = mcp_on_letter(&a, hold_with(Os::Windows, &a, take).unwrap());
+        assert!(hold_with(Os::Windows, &b, take).is_err(), "A's letter is held while its server runs");
+        drop(session);
+        assert_eq!(hold_with(Os::Windows, &b, take).unwrap().letters().map(|l| l.sandbox), Some('S'), "the session ended: S is free");
     }
 }
