@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::super::agent_actions::{self, Previews};
-use super::super::agent_reads::{failed, Caller, Feed};
+use super::super::tools::agent_actions::{self, Previews};
+use super::super::tools::agent_reads::{failed, Caller, Feed};
 use super::super::paths::norm;
 use super::super::stack_check;
 use super::super::volumes::{self, VolumeKey, Volumes};
@@ -106,7 +106,7 @@ pub fn resolve_command(isolation: &Isolation, pc_binary: &Path, linux_binary: &P
             let route = Route::Pc { binary: pc_binary.to_path_buf(), docker_host: String::new() };
             let invocation = compose::config(&route, base_env, "", &config_args(project, &file.to_string_lossy()));
             // The walls set the environment they need; only the foreign addresses go.
-            let mut command = walls::command(&invocation.program, &invocation.args, dir)?;
+            let mut command = walls::wrapper::command(&invocation.program, &invocation.args, dir)?;
             command.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
             Ok((command, None))
         }
@@ -673,7 +673,7 @@ pub fn schemas() -> Value {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
-    use super::super::super::agent_reads::Resource;
+    use super::super::super::tools::agent_reads::{Event, Job, Resource};
     use super::*;
 
     const CHAT: &str = "chat-a";
@@ -683,10 +683,10 @@ mod tests {
         fn resources(&self) -> Vec<Resource> {
             self.0.lock().unwrap().clone()
         }
-        fn jobs(&self) -> Vec<super::super::super::agent_reads::Job> {
+        fn jobs(&self) -> Vec<Job> {
             Vec::new()
         }
-        fn events(&self) -> Vec<super::super::super::agent_reads::Event> {
+        fn events(&self) -> Vec<Event> {
             Vec::new()
         }
     }
@@ -801,7 +801,7 @@ mod tests {
         // Native walls: the config run goes through the walls' wrapper.
         let source = include_str!("stacks.rs");
         let walls_arm = &source[source.find("Isolation::Walls => {").unwrap()..source.find("Isolation::Box(vm) => {").unwrap()];
-        assert!(walls_arm.contains("walls::command(") && walls_arm.contains("compose::config("));
+        assert!(walls_arm.contains("walls::wrapper::command(") && walls_arm.contains("compose::config("));
     }
 
     #[test]
