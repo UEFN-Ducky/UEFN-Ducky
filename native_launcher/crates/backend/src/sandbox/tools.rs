@@ -22,7 +22,9 @@ pub mod agent_actions;
 #[path = "projects_skill_tests.rs"]
 mod projects_skill_tests;
 
+use super::builds;
 use super::inventory::{self, Inventory};
+use super::vm::kube_play;
 use super::operations::Operations;
 use super::policy::refusal;
 use crate::api::Api;
@@ -54,6 +56,9 @@ pub fn tools() -> HashMap<&'static str, Run> {
     all.extend(table! {
         sandbox_stats,
         sandbox_limits,
+        sandbox_image_build,
+        sandbox_kube_apply,
+        sandbox_kube_delete,
     });
     all
 }
@@ -697,16 +702,163 @@ async fn sandbox_limits(args: Value, who: Value) -> Value {
     reply(&args, &out.unwrap_or_else(|_| agent_reads::failed("Changing caps stopped unexpectedly.", "internal")))
 }
 
+// ── image builds and Kubernetes files (S7.x): changes, so the Allow card first ──────────
+
+/// The chat from the trusted caller only: a `conv_id` argument is `untrusted_caller`.
+fn changer(args: &Value, who: &Value) -> Result<agent_reads::Caller, Value> {
+    if args.get("conv_id").is_some() {
+        return Err(agent_reads::failed("This tool acts on this chat only.", "untrusted_caller"));
+    }
+    agent_reads::caller(who).ok_or_else(no_chat)
+}
+
+fn disconnected() -> Value {
+    agent_reads::failed(builds::NO_VM, "disconnected")
+}
+
+/// A base image never carries credentials (`user:token@registry/...`); a private base pulls
+/// with the grant the engine holds.
+// ponytail: no S7.18 base-image policy on main yet; call it here when it lands.
+fn bases_ok(bases: &[String]) -> Result<(), String> {
+    match bases.iter().find(|b| b.split_once('@').is_some_and(|(before, _)| !before.contains('/') && before.contains(':'))) {
+        Some(_) => Err("A base image can't carry credentials; connect the registry on the Sandbox tab's Images page.".into()),
+        None => Ok(()),
+    }
+}
+
+/// A blocking tool's answer: its value (with `ok`), its refusal, or that it stopped.
+fn finished(out: Result<Result<Value, String>, tokio::task::JoinError>) -> Value {
+    match out {
+        Ok(Ok(mut v)) => {
+            if v.get("ok").is_none() {
+                v["ok"] = json!(true);
+            }
+            v
+        }
+        Ok(Err(why)) => json!({"ok": false, "error": why}),
+        Err(_) => agent_reads::failed("The tool stopped unexpectedly.", "internal"),
+    }
+}
+
+/// `sandbox_image_build(context, tag, dockerfile, timeout_s, no_cache)`: builds inside Ducky's
+/// VM, recorded in the chat's build history (`builds::image_build`). The context is checked
+/// (`builds::parse`) before the card; links out of the sandbox are refused inside the build.
+async fn sandbox_image_build(args: Value, who: Value) -> Value {
+    let me = match changer(&args, &who) {
+        Ok(me) => me,
+        Err(no) => return reply(&args, &no),
+    };
+    let sandbox = match super::paths::sandbox_dir(&me.chat, false) {
+        Ok(dir) => dir,
+        Err(why) => return refused(&args, why),
+    };
+    let req = match builds::parse(&args, &sandbox, &me.chat) {
+        Ok(req) => req,
+        Err(why) => return refused(&args, why),
+    };
+    if super::vm::production().is_none() {
+        return reply(&args, &disconnected());
+    }
+    let why = approved(&who, &builds::allow_card(&arg_str(&args, "context")), &format!("tag {}", req.tag)).await;
+    if !why.is_empty() {
+        return refused(&args, why);
+    }
+    let asked = args.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let engine = super::vm::production();
+        let to_box = |p: &std::path::Path| super::vm::paths::machine_path(&p.to_string_lossy());
+        builds::image_build(engine.as_deref(), &agent_actions::owner(&me), &me.chat, &asked, &to_box, &bases_ok)
+    })
+    .await;
+    reply(&args, &finished(out))
+}
+
+/// `sandbox_kube_apply(file)` / `sandbox_kube_delete(file)` (`kube_play::TOOLS`): the file is
+/// checked by kube_play (inside the sandbox, `check_kube`) on the chat's own network.
+async fn kube(args: Value, who: Value, apply: bool) -> Value {
+    let me = match changer(&args, &who) {
+        Ok(me) => me,
+        Err(no) => return reply(&args, &no),
+    };
+    let sandbox = match super::paths::sandbox_dir(&me.chat, false) {
+        Ok(dir) => dir,
+        Err(why) => return refused(&args, why),
+    };
+    if super::vm::production().is_none() {
+        return reply(&args, &disconnected());
+    }
+    let file = arg_str(&args, "file");
+    let what = if apply { format!("Run the Kubernetes file {file}") } else { format!("Stop what the Kubernetes file {file} started") };
+    let why = approved(&who, &what, &file).await;
+    if !why.is_empty() {
+        return refused(&args, why);
+    }
+    let out = tokio::task::spawn_blocking(move || {
+        let engine = super::vm::production().ok_or_else(|| builds::NO_VM.to_string())?;
+        let (owner, runtime) = (agent_actions::owner(&me), kube_play::runtime_dir());
+        if apply {
+            kube_play::sandbox_kube_apply(&*engine, &owner, &sandbox, &runtime, &file, &kube_play::port_answers)
+        } else {
+            kube_play::sandbox_kube_delete(&*engine, &owner, &sandbox, &runtime, &file)
+        }
+    })
+    .await;
+    reply(&args, &finished(out))
+}
+
+async fn sandbox_kube_apply(args: Value, who: Value) -> Value {
+    kube(args, who, true).await
+}
+
+async fn sandbox_kube_delete(args: Value, who: Value) -> Value {
+    kube(args, who, false).await
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    const A_CHAT: &str = "b2e65e88-tools-test-chat";
+
+    #[test]
+    fn the_build_and_kube_tools_are_listed() {
+        let tools = super::tools();
+        for name in ["sandbox_image_build", "sandbox_kube_apply", "sandbox_kube_delete"] {
+            assert!(tools.contains_key(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_build_outside_the_sandbox_is_refused() {
+        let tools = super::tools();
+        let outside = std::env::temp_dir().to_string_lossy().into_owned();
+        let out = said(tools["sandbox_image_build"](json!({"context": outside, "tag": "api:1"}), json!({"conv_id": A_CHAT})).await);
+        assert_eq!(out["ok"], false);
+        assert!(out["error"].as_str().unwrap().contains("outside this chat's sandbox"), "{out}");
+        let spoofed = said(tools["sandbox_image_build"](json!({"context": "work/api", "tag": "api:1", "conv_id": "other"}), json!({"conv_id": A_CHAT})).await);
+        assert_eq!(spoofed["code"], "untrusted_caller");
+        assert_eq!(said(tools["sandbox_kube_delete"](json!({"file": "a.yaml"}), json!({})).await)["code"], "no_chat");
+        assert!(super::bases_ok(&["user:token@registry.example/app:1".into()]).is_err());
+        assert!(super::bases_ok(&["node:22".into(), "ghcr.io/org/app@sha256:ab".into()]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn kube_apply_without_a_vm_is_disconnected() {
+        let out = said(super::tools()["sandbox_kube_apply"](json!({"file": "app.yaml"}), json!({"conv_id": A_CHAT})).await);
+        assert_eq!(out["ok"], false);
+        // ponytail: a PC that set the VM up gets past this to the card (no window in tests: refused).
+        if crate::sandbox::vm::production().is_none() {
+            assert_eq!(out["code"], "disconnected", "{out}");
+            assert_eq!(out["error"], super::builds::NO_VM);
+        }
+    }
 
     #[test]
     fn every_sandbox_tool_is_in_the_contract() {
         for name in super::tools().keys() {
             assert!(crate::tools::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
-        assert_eq!(super::tools().len(), 23);
+        assert_eq!(super::tools().len(), 26);
         assert!(super::planned_tools().is_empty());
     }
 
