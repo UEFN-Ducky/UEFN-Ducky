@@ -1,6 +1,7 @@
 //! Command line: `--version`; `--backend` (and the backend's own commands, `mcp` …) run the
 //! backend in this binary; else every argument passes through to the backend unchanged.
-//! `sandbox-*` words are backend commands too: decided here, before any window or app start.
+//! `sandbox-*` words and `--remove-sandbox-vm` are backend commands too: decided here, before
+//! any window or app start.
 
 use std::ffi::OsString;
 
@@ -78,11 +79,15 @@ mod tests {
     #[test]
     fn sandbox_roles_run_the_backend_never_a_window() {
         let words = |v: &[&str]| v.iter().map(|w| w.to_string()).collect::<Vec<_>>();
-        assert_eq!(parse(os(&["x.exe", "sandbox-exec", "--spec", "C:/a b/r.json"])), Command::Backend(words(&["sandbox-exec", "--spec", "C:/a b/r.json"])));
+        assert_eq!(
+            parse(os(&["x.exe", "sandbox-exec", "--", "C:/a b/py.exe", "-c", "print(\"x y\")", ""])),
+            Command::Backend(words(&["sandbox-exec", "--", "C:/a b/py.exe", "-c", "print(\"x y\")", ""])),
+            "the walled program's words reach the helper as given"
+        );
         // Incomplete or unknown: still the backend, which prints usage and exits.
         assert_eq!(parse(os(&["x.exe", "sandbox-exec"])), Command::Backend(words(&["sandbox-exec"])));
         assert_eq!(parse(os(&["x.exe", "sandbox-nope", "--x"])), Command::Backend(words(&["sandbox-nope", "--x"])));
-        for role in ["sandbox-relay", "sandbox-check", "sandbox-engine-remove"] {
+        for role in ["sandbox-relay", "sandbox-check", "--remove-sandbox-vm"] {
             assert_eq!(parse(os(&["x.exe", role])), Command::Backend(words(&[role])));
         }
         assert_eq!(parse(os(&["x.exe", "--backend", "sandbox-check"])), Command::Backend(words(&["sandbox-check"])));
