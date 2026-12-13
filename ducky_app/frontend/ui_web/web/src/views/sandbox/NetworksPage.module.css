@@ -1,0 +1,111 @@
+.page {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(220px, 1.4fr);
+  gap: 12px;
+  align-items: start;
+}
+.narrow {
+  grid-template-columns: 1fr;
+}
+.list ul,
+.diagram ul,
+.shared ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.project h3 {
+  margin: 8px 0 4px;
+  font-size: 0.85em;
+}
+.projectBtn {
+  background: none;
+  border: 0;
+  color: var(--fg);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+.service {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  align-items: baseline;
+  text-align: left;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--fg);
+  font: inherit;
+  padding: 4px 6px;
+  cursor: pointer;
+}
+.service:focus-visible,
+li[aria-selected="true"] > .service {
+  border-color: var(--blue);
+}
+.service[data-state="pending"] .status {
+  color: var(--amber);
+}
+.service[data-state="unknown"] .status,
+.service[data-state="last_known"] .status {
+  opacity: 0.7;
+}
+.badge {
+  font-size: 0.8em;
+  opacity: 0.8;
+}
+.status {
+  margin-left: auto;
+  font-size: 0.8em;
+}
+.detail dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 8px;
+  margin: 0 0 8px;
+}
+.detail dd {
+  margin: 0;
+}
+.diagram,
+.shared {
+  grid-column: 1 / -1;
+}
+.diagram li[data-cross] {
+  color: var(--purple);
+}
+.diagram button {
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0;
+}
+.net {
+  margin-bottom: 8px;
+}
+.actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.dialog {
+  position: fixed;
+  inset: 20% 10% auto;
+  background: var(--bg);
+  border: 1px solid var(--fg);
+  border-radius: 6px;
+  padding: 12px;
+  z-index: 10;
+}
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
