@@ -9,7 +9,7 @@ use super::{adapter_for, CommandSpec, Loopback, Os, Policy};
 use mxc_sdk::v1::configs::{CaptureDenials, ProcessContainerConfig, ProcessContainerFilesystem, SeatbeltConfig};
 use mxc_sdk::v1::{
     ClipboardPolicy, ContainerRequest, Containment, FilesystemPolicy, NetworkAction, NetworkEgressPolicy,
-    NetworkIngressPolicy, NetworkPolicy, NetworkPortPolicy, NetworkProtocol, NetworkRulePolicy, TelemetryConfig,
+    NetworkIngressPolicy, NetworkPeerPolicy, NetworkPolicy, NetworkPortPolicy, NetworkProtocol, NetworkRulePolicy, TelemetryConfig,
     UiPolicy,
 };
 use sha2::{Digest, Sha256};
@@ -20,6 +20,14 @@ pub const MAX_JSON: usize = 30_000;
 
 /// Passed in every MXC call's options.
 pub const TELEMETRY_OFF: TelemetryConfig = TelemetryConfig { enabled: Some(false) };
+
+/// The home network and link-local ranges, denied on the way out when `lan` is off: S1.6
+/// measured that an ingress deny alone still let a walled program reach the router.
+pub const PRIVATE_RANGES: [&str; 7] =
+    ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10"];
+
+/// S1.6: with `hostLoopback` allowed, ProcessContainer ignores port denies without an error.
+pub const OPEN_LOOPBACK_PORTS: &str = "Port blocks do not hold with open loopback on Windows.";
 
 /// The rules as the JSON the walled child reads.
 pub fn to_json(policy: &Policy) -> Result<String, String> {
@@ -85,6 +93,9 @@ pub fn containment_for(os: Os, policy: &Policy) -> Containment {
 /// The one MXC request that runs `cmd` inside `policy` on `os`.
 pub fn request(os: Os, policy: &Policy, cmd: &CommandSpec) -> Result<ContainerRequest, String> {
     policy.check_version()?;
+    if os == Os::Windows && policy.loopback == Loopback::Open && !policy.deny_ports.is_empty() {
+        return Err(OPEN_LOOPBACK_PORTS.into());
+    }
     let mut argv = vec![cmd.program.display().to_string()];
     argv.extend(cmd.args.iter().cloned());
     let command = quote::command_line_for(&argv, os == Os::Windows).map_err(|e| e.0)?;
@@ -100,7 +111,7 @@ pub fn request(os: Os, policy: &Policy, cmd: &CommandSpec) -> Result<ContainerRe
             egress: Some(NetworkEgressPolicy {
                 default: Some(action(policy.egress)),
                 allow: None,
-                deny: deny_ports(&policy.deny_ports),
+                deny: egress_deny(os, policy),
             }),
             ingress: Some(NetworkIngressPolicy {
                 default: Some(action(policy.lan)),
@@ -132,7 +143,27 @@ fn action(allow: bool) -> NetworkAction {
     }
 }
 
-fn deny_ports(ports: &[u16]) -> Option<Vec<NetworkRulePolicy>> {
+/// Address denies (`lan` off) and port denies, on backends with an egress rule engine.
+fn egress_deny(os: Os, policy: &Policy) -> Option<Vec<NetworkRulePolicy>> {
+    // ponytail: Seatbelt has no egress rule engine (MXC 1.2.0 rejects any allow/deny rule
+    // there), so macOS gets neither address nor port denies; its `lan: false` is the
+    // inbound local-IP block only. Add them when Seatbelt declares EGRESS_RULES.
+    if os == Os::Mac {
+        return None;
+    }
+    let mut rules: Vec<NetworkRulePolicy> = if policy.lan {
+        Vec::new()
+    } else {
+        PRIVATE_RANGES
+            .iter()
+            .map(|cidr| NetworkRulePolicy { to: Some(vec![NetworkPeerPolicy::new(*cidr)]), ports: None })
+            .collect()
+    };
+    rules.extend(deny_ports(&policy.deny_ports));
+    (!rules.is_empty()).then_some(rules)
+}
+
+fn deny_ports(ports: &[u16]) -> Option<NetworkRulePolicy> {
     if ports.is_empty() {
         return None;
     }
@@ -146,7 +177,7 @@ fn deny_ports(ports: &[u16]) -> Option<Vec<NetworkRulePolicy>> {
             })
         })
         .collect();
-    Some(vec![NetworkRulePolicy { to: None, ports: Some(ports) }])
+    Some(NetworkRulePolicy { to: None, ports: Some(ports) })
 }
 
 fn strings(paths: &[PathBuf]) -> Vec<String> {
@@ -182,7 +213,7 @@ mod tests {
             deny: vec!["/home/person".into()],
             egress: false,
             lan: true,
-            loopback: Loopback::Open,
+            loopback: Loopback::Closed,
             windows: true,
             trace: true,
             ..policy()
@@ -200,7 +231,7 @@ mod tests {
         assert!(ports.iter().all(|x| x.port == Some(445)) && ports.len() == 2);
         let ingress = net.ingress.as_ref().unwrap();
         assert_eq!(ingress.default, Some(NetworkAction::Allow));
-        assert_eq!(ingress.host_loopback, Some(NetworkAction::Allow));
+        assert_eq!(ingress.host_loopback, Some(NetworkAction::Deny));
         let ui = r.ui.as_ref().unwrap();
         assert!(!ui.disable && !ui.allow_input_injection && ui.clipboard == ClipboardPolicy::None);
         assert_eq!(r.container_name.as_deref(), Some(p.container.as_str()));
@@ -211,14 +242,61 @@ mod tests {
         assert_eq!(pc.filesystem.as_ref().unwrap().enumerate_paths, strings(&p.list));
         assert!(pc.capture_denials.is_some());
 
-        // The defaults: no egress deny list when no ports, loopback closed, no windows, no trace.
-        let r = request(Os::Windows, &Policy { deny_ports: vec![], ..policy() }, &command()).unwrap();
+        // Fixture defaults (lan off, no windows, no trace) with open loopback and no port blocks.
+        let p = Policy { deny_ports: vec![], loopback: Loopback::Open, ..policy() };
+        let r = request(Os::Windows, &p, &command()).unwrap();
         let net = r.network.unwrap();
-        assert!(net.egress.unwrap().deny.is_none());
-        assert_eq!(net.ingress.unwrap().host_loopback, Some(NetworkAction::Deny));
+        assert_eq!(net.egress.unwrap().deny.unwrap().len(), PRIVATE_RANGES.len());
+        let ingress = net.ingress.unwrap();
+        assert_eq!(ingress.default, Some(NetworkAction::Deny));
+        assert_eq!(ingress.host_loopback, Some(NetworkAction::Allow));
         assert!(r.ui.unwrap().disable);
         let Containment::ProcessContainer(pc) = r.containment else { panic!() };
         assert!(pc.capture_denials.is_none());
+    }
+
+    #[test]
+    fn the_home_network_is_denied_on_the_way_out_when_lan_is_off() {
+        let p = Policy { lan: false, deny_ports: vec![445], ..policy() };
+        for os in [Os::Windows, Os::Linux] {
+            let r = request(os, &p, &command()).unwrap();
+            let deny = r.network.unwrap().egress.unwrap().deny.unwrap();
+            let cidrs: Vec<&str> = deny
+                .iter()
+                .filter_map(|rule| rule.to.as_ref())
+                .map(|to| {
+                    assert_eq!(to.len(), 1);
+                    to[0].cidr.as_str()
+                })
+                .collect();
+            assert_eq!(cidrs, PRIVATE_RANGES);
+            // Address denies cover every port and protocol; the port block stays its own rule.
+            assert!(deny.iter().filter(|rule| rule.to.is_some()).all(|rule| rule.ports.is_none()));
+            let ports: Vec<_> = deny.iter().filter(|rule| rule.to.is_none()).collect();
+            assert_eq!(ports.len(), 1);
+            assert!(ports[0].ports.as_ref().unwrap().iter().all(|x| x.port == Some(445)));
+        }
+        // Seatbelt has no egress rule engine: no rules at all, or MXC rejects the request.
+        let mac = request(Os::Mac, &p, &command()).unwrap();
+        assert!(mac.network.unwrap().egress.unwrap().deny.is_none());
+    }
+
+    #[test]
+    fn lan_on_adds_no_private_range_denies() {
+        let r = request(Os::Windows, &Policy { lan: true, ..policy() }, &command()).unwrap();
+        let deny = r.network.unwrap().egress.unwrap().deny.unwrap();
+        assert!(deny.iter().all(|rule| rule.to.is_none()), "only the port block is left");
+        let r = request(Os::Linux, &Policy { lan: true, deny_ports: vec![], ..policy() }, &command()).unwrap();
+        assert!(r.network.unwrap().egress.unwrap().deny.is_none());
+    }
+
+    #[test]
+    fn open_loopback_with_port_blocks_is_refused_on_windows() {
+        let p = Policy { loopback: Loopback::Open, deny_ports: vec![445], ..policy() };
+        assert_eq!(request(Os::Windows, &p, &command()).unwrap_err(), OPEN_LOOPBACK_PORTS);
+        assert!(request(Os::Windows, &Policy { deny_ports: vec![], ..p.clone() }, &command()).is_ok());
+        assert!(request(Os::Windows, &Policy { loopback: Loopback::Closed, ..p.clone() }, &command()).is_ok());
+        assert!(request(Os::Linux, &p, &command()).is_ok());
     }
 
     #[test]
