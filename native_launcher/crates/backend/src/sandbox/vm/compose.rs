@@ -1,0 +1,498 @@
+//! `docker-compose` v2 for stacks (S7.5): the open-source binary talking to Podman's
+//! Docker-compatible API. It downloads itself on first stack use, pinned and hash-checked.
+//!
+//! - Windows: the PC's `docker-compose.exe` at the machine's named pipe. When the pipe does not
+//!   answer `/_ping` (S1.3 saw `win-sshproxy` fail), the Linux binary runs inside the machine
+//!   through `podman machine ssh`, at its rootless socket, paths as the machine sees them (S7.12).
+//! - Linux: the PC's binary at the rootless socket `podman info` names.
+//! - macOS: the Linux binary inside the Lima VM (`limactl shell`), same folder paths.
+//!
+//! The API address controls all of Podman: only Ducky holds it. It is read from Podman, never
+//! guessed, and only ever lands in an [`Invocation`] built here for Ducky's own compose run;
+//! never pass it into a walled or boxed environment (S9.2, E18). `config` gets none (S7.6).
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::super::runtimes::{Arch, Kind, Manifest, Os, Target};
+use super::super::{fetch, paths};
+
+pub const COMPOSE_VERSION: &str = "2.40.3";
+
+/// docker/compose v2.40.3 release assets, checked against the release's `checksums.txt`.
+pub const MANIFESTS: [Manifest; 4] = [
+    Manifest {
+        name: "compose",
+        version: COMPOSE_VERSION,
+        os: Os::Windows,
+        arch: Arch::X64,
+        kind: Kind::File,
+        url: "https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-windows-x86_64.exe",
+        sha256: "4c864dd7f879dd40366e087e68a8a02cbcf018be0128867b13369898e67e1532",
+        folder: "compose-2.40.3-windows-x64",
+        strip: "",
+        check: "docker-compose.exe",
+    },
+    Manifest {
+        name: "compose",
+        version: COMPOSE_VERSION,
+        os: Os::Windows,
+        arch: Arch::Arm64,
+        kind: Kind::File,
+        url: "https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-windows-aarch64.exe",
+        sha256: "881a70b6d6e9ea1637746b0d5dbdaf83032b2f7952d4ee4b69f8f38b816909d1",
+        folder: "compose-2.40.3-windows-arm64",
+        strip: "",
+        check: "docker-compose.exe",
+    },
+    Manifest {
+        name: "compose",
+        version: COMPOSE_VERSION,
+        os: Os::Linux,
+        arch: Arch::X64,
+        kind: Kind::File,
+        url: "https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64",
+        sha256: "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372",
+        folder: "compose-2.40.3-linux-x64",
+        strip: "",
+        check: "docker-compose",
+    },
+    Manifest {
+        name: "compose",
+        version: COMPOSE_VERSION,
+        os: Os::Linux,
+        arch: Arch::Arm64,
+        kind: Kind::File,
+        url: "https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-aarch64",
+        sha256: "d26373b19e89160546d15407516cc59f453030d9bc5b43ba7faf16f7b4980137",
+        folder: "compose-2.40.3-linux-arm64",
+        strip: "",
+        check: "docker-compose",
+    },
+];
+
+/// Compose is about 70 MB; anything far bigger is not it.
+const MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// Where a guest keeps its copy (a Linux VM's own disk: the PC's tools folder is not mounted there).
+const GUEST_BINARY: &str = "$HOME/.local/share/uefn-ducky/docker-compose-2.40.3";
+/// Inherited variables that would point compose somewhere else; Ducky sets its own or none.
+const FOREIGN: [&str; 2] = ["DOCKER_HOST", "DOCKER_CONTEXT"];
+
+static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The pinned build for `os`/`arch`. macOS has none of its own: it runs Linux's inside Lima.
+pub fn row(os: Os, arch: Arch) -> Option<&'static Manifest> {
+    let os = if os == Os::Macos { Os::Linux } else { os };
+    MANIFESTS.iter().find(|spec| spec.os == os && spec.arch == arch)
+}
+
+/// `tools_root()/compose`: one copy for every sandbox.
+pub fn compose_root() -> PathBuf {
+    paths::tools_root().join("compose")
+}
+
+pub fn binary_in(root: &Path, spec: &Manifest) -> PathBuf {
+    root.join(spec.folder).join(spec.check)
+}
+
+/// The binary for `spec`, downloaded (hash-checked) on first use.
+pub async fn ensure_compose(spec: &'static Manifest) -> Result<PathBuf, String> {
+    let _guard = LOCK.lock().await;
+    let target = binary_in(&compose_root(), spec);
+    if tokio::fs::metadata(&target).await.map(|meta| meta.is_file()).unwrap_or(false) {
+        return Ok(target);
+    }
+    let folder = target.parent().map(Path::to_path_buf).unwrap_or_default();
+    tokio::fs::create_dir_all(&folder).await.map_err(|error| format!("compose folder: {error}"))?;
+    let part = folder.join(format!("{}.part", spec.check));
+    if let Err(error) = fetch::download(spec.url, &part, MAX_BYTES, spec.sha256, 1800.0).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(format!("docker-compose download: {error}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).await.map_err(|error| error.to_string())?;
+    }
+    tokio::fs::rename(&part, &target).await.map_err(|error| format!("compose install: {error}"))?;
+    Ok(target)
+}
+
+fn this_arch() -> Result<Arch, String> {
+    Target::current().map(|target| target.arch).ok_or_else(|| "this PC's CPU has no docker-compose build".to_string())
+}
+
+fn pinned_for(os: Os) -> Result<&'static Manifest, String> {
+    let arch = this_arch()?;
+    row(os, arch).ok_or_else(|| format!("no docker-compose build for {os:?} {arch:?}"))
+}
+
+// ---- The API address, read from Podman ----
+
+/// `podman machine inspect <name>` (JSON) → the machine's API pipe, `\\.\pipe\<name>`.
+pub fn pipe_from_machine_inspect(json: &str) -> Result<String, String> {
+    let value: Value = serde_json::from_str(json).map_err(|error| format!("podman machine inspect: {error}"))?;
+    let machine = value.as_array().and_then(|list| list.first()).unwrap_or(&value);
+    machine
+        .pointer("/ConnectionInfo/PodmanPipe/Path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty())
+        .map(|path| path.trim().to_string())
+        .ok_or_else(|| "podman machine inspect named no API pipe".to_string())
+}
+
+/// `\\.\pipe\x` as compose's `DOCKER_HOST`: `npipe:////./pipe/x`.
+pub fn npipe_host(pipe: &str) -> String {
+    format!("npipe://{}", pipe.replace('\\', "/"))
+}
+
+/// `podman info --format json` → its rootless API socket as `unix://<path>`; refused when
+/// Podman says the socket does not exist.
+pub fn host_from_info(json: &str) -> Result<String, String> {
+    let value: Value = serde_json::from_str(json).map_err(|error| format!("podman info: {error}"))?;
+    let socket = value.pointer("/host/remoteSocket").ok_or("podman info named no API socket")?;
+    let path = socket.get("path").and_then(Value::as_str).map(str::trim).filter(|path| !path.is_empty()).ok_or("podman info named no API socket")?;
+    if socket.get("exists").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("Podman's API socket {path} is not running: start it with `systemctl --user enable --now podman.socket`"));
+    }
+    Ok(if path.starts_with("unix://") { path.to_string() } else { format!("unix://{path}") })
+}
+
+/// Does the pipe answer `GET /_ping` within 5 s?
+#[cfg(windows)]
+pub async fn pipe_answers(pipe: &str) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let attempt = async {
+        let mut client = ClientOptions::new().open(pipe).ok()?;
+        client.write_all(b"GET /_ping HTTP/1.1\r\nHost: podman\r\nConnection: close\r\n\r\n").await.ok()?;
+        let mut buf = [0u8; 256];
+        let read = client.read(&mut buf).await.ok()?;
+        let head = String::from_utf8_lossy(&buf[..read]).to_string();
+        Some(head.starts_with("HTTP/1.") && head.split_whitespace().nth(1) == Some("200"))
+    };
+    tokio::time::timeout(Duration::from_secs(5), attempt).await.ok().flatten().unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub async fn pipe_answers(_pipe: &str) -> bool {
+    false
+}
+
+/// Where compose runs on Windows, from the pipe's answer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Side {
+    Pc,
+    Machine,
+}
+
+pub fn windows_side(pipe_answered: bool) -> Side {
+    if pipe_answered { Side::Pc } else { Side::Machine }
+}
+
+// ---- Where compose runs ----
+
+/// A Linux VM compose runs inside.
+#[derive(Debug, Clone)]
+pub enum Guest {
+    /// macOS: Ducky's Lima instance.
+    Lima { limactl: PathBuf, lima_home: PathBuf, instance: String },
+    /// Windows: Ducky's Podman machine; `env` is podman's private profile (`windows::machine_env`).
+    Machine { podman: PathBuf, env: Vec<(String, String)>, name: String },
+}
+
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+impl Guest {
+    /// `argv` run in the guest: (program, args, the PC-side environment it needs).
+    fn shell(&self, argv: Vec<String>) -> (PathBuf, Vec<String>, Vec<(String, String)>) {
+        match self {
+            // limactl shell quotes its arguments itself.
+            Guest::Lima { limactl, lima_home, instance } => {
+                let mut args = vec!["shell".to_string(), instance.clone()];
+                args.extend(argv);
+                (limactl.clone(), args, vec![("LIMA_HOME".into(), lima_home.to_string_lossy().into_owned())])
+            }
+            // ssh joins its arguments with spaces for the remote shell: send one quoted command.
+            Guest::Machine { podman, env, name } => {
+                let command = argv.iter().map(|arg| sh_quote(arg)).collect::<Vec<_>>().join(" ");
+                (podman.clone(), vec!["machine".into(), "ssh".into(), name.clone(), command], env.clone())
+            }
+        }
+    }
+}
+
+/// How Ducky reaches compose: the PC's binary, or the Linux one inside a guest.
+#[derive(Debug, Clone)]
+pub enum Route {
+    Pc { binary: PathBuf, docker_host: String },
+    Guest { guest: Guest, docker_host: String },
+}
+
+/// One compose run. `env` is the whole environment: [`Invocation::command`] clears the rest.
+#[derive(Debug, Clone)]
+pub struct Invocation {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl Invocation {
+    pub fn command(&self) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(&self.program);
+        command.args(&self.args).env_clear().envs(self.env.iter().cloned()).kill_on_drop(true);
+        command
+    }
+}
+
+fn build(route: &Route, base_env: &[(String, String)], cwd: &str, args: &[String], with_api: bool) -> Invocation {
+    let mut env: Vec<(String, String)> = base_env.iter().filter(|(key, _)| !FOREIGN.iter().any(|foreign| key.eq_ignore_ascii_case(foreign))).cloned().collect();
+    match route {
+        Route::Pc { binary, docker_host } => {
+            if with_api {
+                env.push(("DOCKER_HOST".into(), docker_host.clone()));
+            }
+            Invocation { program: binary.clone(), args: args.to_vec(), env }
+        }
+        Route::Guest { guest, docker_host } => {
+            // `sh -c` script, `$0` = compose, `$1` = the folder as the guest sees it.
+            let mut argv: Vec<String> = Vec::new();
+            if with_api {
+                argv.extend(["env".to_string(), format!("DOCKER_HOST={docker_host}")]);
+            }
+            let script = format!(r#"d=$1; shift; [ -z "$d" ] || cd "$d" || exit 1; exec "{GUEST_BINARY}" "$@""#);
+            argv.extend(["sh".to_string(), "-c".into(), script, "compose".into(), cwd.to_string()]);
+            argv.extend(args.iter().cloned());
+            let (program, args, pc_env) = guest.shell(argv);
+            for (key, value) in pc_env {
+                env.retain(|(have, _)| !have.eq_ignore_ascii_case(&key));
+                env.push((key, value));
+            }
+            Invocation { program, args, env }
+        }
+    }
+}
+
+/// `docker-compose <args>` at Podman's API, with Ducky's environment `base_env`. `cwd` is the
+/// stack's folder as the guest sees it (macOS: the same path; the machine: S7.12's mapping;
+/// the PC route: ignored, set the command's current dir). Guest `args` are guest paths too.
+pub fn compose(route: &Route, base_env: &[(String, String)], cwd: &str, args: &[String]) -> Invocation {
+    build(route, base_env, cwd, args, true)
+}
+
+/// `docker-compose config`-style runs (S7.6): they only read files, so no API address.
+pub fn config(route: &Route, base_env: &[(String, String)], cwd: &str, args: &[String]) -> Invocation {
+    build(route, base_env, cwd, args, false)
+}
+
+// ---- Probing this PC ----
+
+async fn run(program: &Path, args: &[String], env: &[(String, String)], stdin: Option<&Path>, seconds: u64) -> Result<String, String> {
+    let mut command = tokio::process::Command::new(program);
+    command.args(args).envs(env.iter().cloned()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    match stdin {
+        Some(file) => {
+            let file = tokio::fs::File::open(file).await.map_err(|error| error.to_string())?.into_std().await;
+            command.stdin(Stdio::from(file));
+        }
+        None => {
+            command.stdin(Stdio::null());
+        }
+    }
+    let shown = program.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    match tokio::time::timeout(Duration::from_secs(seconds), command.output()).await {
+        Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(Ok(out)) => Err(format!("{shown}: {}", String::from_utf8_lossy(&out.stderr).trim())),
+        Ok(Err(error)) => Err(format!("{shown}: {error}")),
+        Err(_) => Err(format!("{shown} took longer than {seconds} s")),
+    }
+}
+
+async fn in_guest(guest: &Guest, argv: &[&str], stdin: Option<&Path>, seconds: u64) -> Result<String, String> {
+    let (program, args, env) = guest.shell(argv.iter().map(|arg| arg.to_string()).collect());
+    run(&program, &args, &env, stdin, seconds).await
+}
+
+/// The guest's rootless API socket, from its own `podman info`.
+async fn guest_socket(guest: &Guest) -> Result<String, String> {
+    host_from_info(&in_guest(guest, &["podman", "info", "--format", "json"], None, 60).await?)
+}
+
+/// Copy the hash-checked Linux binary into the guest once (its disk, not a PC mount).
+async fn install_in_guest(guest: &Guest) -> Result<(), String> {
+    let check = format!(r#"[ -x "{GUEST_BINARY}" ]"#);
+    if in_guest(guest, &["sh", "-c", check.as_str()], None, 60).await.is_ok() {
+        return Ok(());
+    }
+    let local = ensure_compose(pinned_for(Os::Linux)?).await?;
+    let install = format!(r#"f="{GUEST_BINARY}"; mkdir -p "${{f%/*}}" && cat > "$f.part" && chmod 755 "$f.part" && mv "$f.part" "$f""#);
+    in_guest(guest, &["sh", "-c", install.as_str()], Some(&local), 300).await.map(|_| ())
+}
+
+/// Windows: the machine's pipe when it answers, else inside the machine.
+pub async fn route_windows(podman: &Path, podman_env: &[(String, String)], machine: &str) -> Result<Route, String> {
+    let inspect = run(podman, &["machine".into(), "inspect".into(), machine.into()], podman_env, None, 60).await?;
+    let pipe = pipe_from_machine_inspect(&inspect)?;
+    match windows_side(pipe_answers(&pipe).await) {
+        Side::Pc => Ok(Route::Pc { binary: ensure_compose(pinned_for(Os::Windows)?).await?, docker_host: npipe_host(&pipe) }),
+        Side::Machine => {
+            let guest = Guest::Machine { podman: podman.to_path_buf(), env: podman_env.to_vec(), name: machine.to_string() };
+            let docker_host = guest_socket(&guest).await?;
+            install_in_guest(&guest).await?;
+            Ok(Route::Guest { guest, docker_host })
+        }
+    }
+}
+
+/// Linux: the PC's binary at the rootless socket `podman info` names.
+pub async fn route_linux(podman: &Path, podman_env: &[(String, String)]) -> Result<Route, String> {
+    let info = run(podman, &["info".into(), "--format".into(), "json".into()], podman_env, None, 60).await?;
+    let docker_host = host_from_info(&info)?;
+    Ok(Route::Pc { binary: ensure_compose(pinned_for(Os::Linux)?).await?, docker_host })
+}
+
+/// macOS: the Linux binary inside Lima, at the guest's rootless socket.
+pub async fn route_macos(limactl: &Path, lima_home: &Path, instance: &str) -> Result<Route, String> {
+    let guest = Guest::Lima { limactl: limactl.to_path_buf(), lima_home: lima_home.to_path_buf(), instance: instance.to_string() };
+    let docker_host = guest_socket(&guest).await?;
+    install_in_guest(&guest).await?;
+    Ok(Route::Guest { guest, docker_host })
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|item| item.to_string()).collect()
+    }
+
+    fn has_host(invocation: &Invocation) -> bool {
+        invocation.env.iter().any(|(key, _)| key == "DOCKER_HOST") || invocation.args.iter().any(|arg| arg.contains("DOCKER_HOST"))
+    }
+
+    fn machine() -> Route {
+        Route::Guest {
+            guest: Guest::Machine { podman: PathBuf::from("podman.exe"), env: vec![("HOME".into(), "C:/d/home".into())], name: "uefn-ducky-1234abcd".into() },
+            docker_host: "unix:///run/user/1000/podman/podman.sock".into(),
+        }
+    }
+
+    fn lima() -> Route {
+        Route::Guest {
+            guest: Guest::Lima { limactl: PathBuf::from("/t/lima/bin/limactl"), lima_home: PathBuf::from("/Users/a/.ducky-lima"), instance: "ducky".into() },
+            docker_host: "unix:///run/user/501/podman/podman.sock".into(),
+        }
+    }
+
+    #[test]
+    fn each_compose_row_has_an_https_url_and_a_sha256_per_os_and_arch() {
+        for os in [Os::Windows, Os::Linux] {
+            for arch in [Arch::X64, Arch::Arm64] {
+                let rows: Vec<&Manifest> = MANIFESTS.iter().filter(|spec| spec.os == os && spec.arch == arch).collect();
+                assert_eq!(rows.len(), 1, "{os:?} {arch:?}");
+                let spec = rows[0];
+                assert!(spec.url.starts_with(&format!("https://github.com/docker/compose/releases/download/v{COMPOSE_VERSION}/")), "{}", spec.url);
+                assert!(spec.sha256.len() == 64 && spec.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()));
+                assert_eq!(spec.kind, Kind::File);
+                assert_eq!(spec.version, COMPOSE_VERSION);
+                assert_eq!(spec.check.ends_with(".exe"), os == Os::Windows);
+            }
+            // macOS runs Linux's build inside Lima.
+            assert_eq!(row(Os::Macos, Arch::Arm64).map(|spec| spec.os), Some(Os::Linux));
+        }
+        let folders: std::collections::HashSet<&str> = MANIFESTS.iter().map(|spec| spec.folder).collect();
+        assert_eq!(folders.len(), MANIFESTS.len(), "each build has its own folder");
+        assert!(binary_in(Path::new("/tools/compose"), &MANIFESTS[0]).ends_with("compose-2.40.3-windows-x64/docker-compose.exe"));
+    }
+
+    #[test]
+    fn the_api_address_is_read_from_podman_not_guessed() {
+        let inspect = r#"[{"Name":"uefn-ducky-1234abcd","ConnectionInfo":{"PodmanSocket":null,"PodmanPipe":{"Path":"\\\\.\\pipe\\podman-uefn-ducky-1234abcd"}}}]"#;
+        let pipe = pipe_from_machine_inspect(inspect).unwrap();
+        assert_eq!(pipe, r"\\.\pipe\podman-uefn-ducky-1234abcd");
+        assert_eq!(npipe_host(&pipe), "npipe:////./pipe/podman-uefn-ducky-1234abcd");
+        assert!(pipe_from_machine_inspect(r#"[{"ConnectionInfo":{"PodmanPipe":null}}]"#).is_err());
+        assert!(pipe_from_machine_inspect("[]").is_err());
+
+        let info = r#"{"host":{"remoteSocket":{"path":"/run/user/1000/podman/podman.sock","exists":true}}}"#;
+        assert_eq!(host_from_info(info).unwrap(), "unix:///run/user/1000/podman/podman.sock");
+        let prefixed = r#"{"host":{"remoteSocket":{"path":"unix:///run/user/7/podman/podman.sock","exists":true}}}"#;
+        assert_eq!(host_from_info(prefixed).unwrap(), "unix:///run/user/7/podman/podman.sock");
+        let down = r#"{"host":{"remoteSocket":{"path":"/run/user/1000/podman/podman.sock","exists":false}}}"#;
+        assert!(host_from_info(down).unwrap_err().contains("not running"));
+        assert!(host_from_info(r#"{"host":{}}"#).is_err());
+        assert!(host_from_info("not json").is_err());
+
+        // No default address anywhere in the code.
+        let source = include_str!("compose.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        for guess in ["/run/user/", "podman-machine-default", "podman.sock\"", "tcp://"] {
+            assert!(!code.contains(guess), "guessed address {guess}");
+        }
+    }
+
+    #[test]
+    fn compose_gets_duckys_environment_and_the_api_address() {
+        let route = Route::Pc { binary: PathBuf::from("C:/tools/compose/docker-compose.exe"), docker_host: "npipe:////./pipe/podman-x".into() };
+        let base = vec![("PATH".to_string(), "C:/bin".to_string()), ("docker_host".into(), "tcp://elsewhere:2375".into()), ("DOCKER_CONTEXT".into(), "other".into())];
+        let run = compose(&route, &base, "", &strings(&["-p", "web", "up", "-d"]));
+        assert_eq!(run.program, PathBuf::from("C:/tools/compose/docker-compose.exe"));
+        assert_eq!(run.args, strings(&["-p", "web", "up", "-d"]));
+        assert!(run.env.contains(&("PATH".into(), "C:/bin".into())));
+        let hosts: Vec<&String> = run.env.iter().filter(|(key, _)| key.eq_ignore_ascii_case("DOCKER_HOST")).map(|(_, value)| value).collect();
+        assert_eq!(hosts, vec!["npipe:////./pipe/podman-x"], "only Ducky's address, never an inherited one");
+        assert!(!run.env.iter().any(|(key, _)| key == "DOCKER_CONTEXT"));
+    }
+
+    #[test]
+    fn on_macos_compose_runs_inside_lima() {
+        let base = vec![("PATH".to_string(), "/usr/bin".to_string())];
+        let run = compose(&lima(), &base, "/Users/a/Library/UEFN-Ducky/sandboxes/c1/work/web", &strings(&["up", "-d"]));
+        assert_eq!(run.program, PathBuf::from("/t/lima/bin/limactl"));
+        assert_eq!(&run.args[..4], &strings(&["shell", "ducky", "env", "DOCKER_HOST=unix:///run/user/501/podman/podman.sock"]));
+        assert_eq!(&run.args[4..6], &strings(&["sh", "-c"]));
+        assert!(run.args[6].contains(GUEST_BINARY));
+        assert_eq!(&run.args[7..], &strings(&["compose", "/Users/a/Library/UEFN-Ducky/sandboxes/c1/work/web", "up", "-d"]), "same folder path");
+        assert!(run.env.contains(&("LIMA_HOME".into(), "/Users/a/.ducky-lima".into())));
+        assert!(!run.env.iter().any(|(key, _)| key == "DOCKER_HOST"), "the address stays inside the VM");
+    }
+
+    #[test]
+    fn a_silent_pipe_runs_compose_inside_the_machine() {
+        assert_eq!(windows_side(false), Side::Machine);
+        assert_eq!(windows_side(true), Side::Pc);
+        let run = compose(&machine(), &[("SystemRoot".into(), r"C:\Windows".into())], "/mnt/ducky/c1/web", &strings(&["-f", "it's here.yml", "up"]));
+        assert_eq!(run.program, PathBuf::from("podman.exe"));
+        assert_eq!(&run.args[..3], &strings(&["machine", "ssh", "uefn-ducky-1234abcd"]));
+        assert_eq!(run.args.len(), 4, "one quoted command for ssh");
+        let command = &run.args[3];
+        assert!(command.starts_with("'env' 'DOCKER_HOST=unix:///run/user/1000/podman/podman.sock' 'sh' '-c' "));
+        assert!(command.ends_with(r"'compose' '/mnt/ducky/c1/web' '-f' 'it'\''s here.yml' 'up'"), "{command}");
+        assert!(run.env.contains(&("HOME".into(), "C:/d/home".into())), "podman keeps its private profile");
+        assert!(!run.env.iter().any(|(key, _)| key == "DOCKER_HOST"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_missing_pipe_does_not_answer() {
+        assert!(!pipe_answers(r"\\.\pipe\uefn-ducky-no-such-pipe-7f3a").await);
+    }
+
+    #[test]
+    fn config_runs_without_the_api_address() {
+        let base = vec![("PATH".to_string(), "/usr/bin".to_string()), ("DOCKER_HOST".into(), "unix:///elsewhere.sock".into())];
+        let pc = Route::Pc { binary: PathBuf::from("/tools/docker-compose"), docker_host: "unix:///x.sock".into() };
+        for route in [pc, lima(), machine()] {
+            let run = config(&route, &base, "/w", &strings(&["config", "--format", "json"]));
+            assert!(!has_host(&run), "{route:?}: {run:?}");
+            assert!(run.args.iter().any(|arg| arg.contains("config")));
+        }
+    }
+}
