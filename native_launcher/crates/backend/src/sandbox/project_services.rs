@@ -26,8 +26,11 @@ use super::kube_check::check_kube;
 use super::operations::{Action, FileJournal, Job, JobState, Journal, MemJournal, Operations, Request};
 use super::settings::Budget as Row;
 use super::stack_check::check_compose;
-use super::tools::agent_actions;
-use super::vm::{budget, engine, CancelReason, Engine, EngineState, Generation, JobSpec, OperationKey, OwnerKey, VmError, VmResult};
+use super::inventory;
+use super::runtimes::Target;
+use super::tools::agent_reads::{self, Feed};
+use super::tools::{agent_actions, InventoryFeed};
+use super::vm::{budget, cluster, engine, CancelReason, Engine, EngineState, Generation, Health, JobSpec, OperationKey, OwnerKey, VmError, VmResult};
 
 static OPS: OnceLock<Arc<Operations>> = OnceLock::new();
 static CONTAINERS: OnceLock<Row> = OnceLock::new();
@@ -155,6 +158,9 @@ pub trait Checks {
 
 /// Check `change` and run it as one journaled job (plus the last-good fallback when it
 /// fails). A retry of the same request answers the first jobs without checking again.
+///
+/// Callers (the Sandbox tab and the agent tools alike) pass [`operations()`] and [`checks()`]:
+/// `submit(operations(), checks(), change)`. Tests pass their own.
 pub fn submit(ops: &Operations, checks: &dyn Checks, change: Change) -> Result<Value, String> {
     let key = change.key();
     let fallback_key = OperationKey(format!("{}#last-good", key.0));
@@ -238,6 +244,73 @@ pub fn job_json(job: &Job, grant: Option<&str>) -> Value {
         "exit_code": job.outcome.as_ref().map(|o| o.exit_code),
         "stdout": job.outcome.as_ref().map(|o| clean(&o.stdout)),
         "stderr": job.outcome.as_ref().map(|o| clean(&o.stderr)),
+    })
+}
+
+// ---------------------------------------------------------------- production checks
+
+static CLUSTERS: OnceLock<Row> = OnceLock::new();
+
+/// App start, once settings are loaded: the clusters row [`checks`] holds a cluster start to.
+pub fn set_clusters_budget(row: Row) {
+    let _ = CLUSTERS.set(row);
+}
+
+type FeedSource = Box<dyn Fn() -> Option<Arc<dyn Feed>> + Send + Sync>;
+type GrantStore = Box<dyn Fn(&OwnerKey, &str) -> bool + Send + Sync>;
+
+/// [`Checks`] over what is on main. Every read is cached or local: nothing probes or wakes
+/// the engine. A source that is missing fails closed.
+pub struct ProdChecks {
+    /// The reads' feed: a connected feed, else the shared inventory's cached rows.
+    feed: FeedSource,
+    /// None: no grant store to ask, so every grant is refused.
+    grants: Option<GrantStore>,
+    facts: Box<dyn Fn() -> cluster::Facts + Send + Sync>,
+}
+
+impl Checks for ProdChecks {
+    fn generation(&self, owner: &OwnerKey, resource: &str) -> Result<Generation, String> {
+        let Some(feed) = (self.feed)() else { return Ok(Generation(0)) };
+        let found = feed.resources().into_iter().find(|r| {
+            r.owner_chat == owner.chat && r.name == resource && (r.project.is_empty() || r.project == owner.sandbox)
+        });
+        Ok(Generation(found.map_or(0, |r| r.generation)))
+    }
+
+    fn grant(&self, owner: &OwnerKey, grant: &str) -> bool {
+        self.grants.as_ref().is_some_and(|known| known(owner, grant))
+    }
+
+    fn cluster(&self) -> Result<(), String> {
+        let facts = (self.facts)();
+        if let Some(why) = cluster::refusal(&facts) {
+            return Err(why);
+        }
+        let need = budget::cluster_budget(CLUSTERS.get().copied().unwrap_or(Row { memory_gb: 0.0, cores: 0 })).budget.memory_mb;
+        let pc_mb = facts.memory_bytes / (1024 * 1024);
+        if pc_mb != 0 && need >= pc_mb {
+            return Err(format!("the clusters budget ({need} MB) doesn't fit in this PC's {pc_mb} MB; lower it in Settings → Sandbox"));
+        }
+        Ok(())
+    }
+}
+
+/// What a cluster start can be judged on without I/O: target and memory. WSL's version and
+/// readiness are async; `ClusterMachine::start_cluster` checks them itself before creating.
+fn local_facts() -> cluster::Facts {
+    cluster::Facts { target: Target::current(), memory_bytes: crate::proc::memory().0, wsl_reason: None, wsl_version: Some(cluster::MIN_WSL_ROOTFUL) }
+}
+
+/// The one [`Checks`] the tab and the agent tools pass to [`submit`].
+pub fn checks() -> &'static dyn Checks {
+    static CHECKS: OnceLock<ProdChecks> = OnceLock::new();
+    CHECKS.get_or_init(|| ProdChecks {
+        feed: Box::new(|| agent_reads::feed().or_else(|| inventory::shared().map(|inv| Arc::new(InventoryFeed(inv)) as Arc<dyn Feed>))),
+        // ponytail: registry.rs keeps grants private (`Registry::grant`) and no shared
+        // `Registry` exists, so nothing can answer "is this grant current": refused until it does.
+        grants: None,
+        facts: Box::new(local_facts),
     })
 }
 
@@ -508,6 +581,19 @@ impl inspect::Engine for PodmanInspect {
 
     fn confined_reads(&self) -> bool {
         true // `podman cp` resolves every path inside the container's root
+    }
+}
+
+/// The Inspect pane's engine: the VM's own Podman client and profile (`engine::podman`), its
+/// machine as the engine id, and its health read (never wakes it). Building this runs nothing.
+pub fn inspect_engine() -> PodmanInspect {
+    let vm = engine::global();
+    let cmd = engine::podman(vm.os(), &engine::Paths::this_ducky(), vm.machine());
+    let health = Arc::clone(vm);
+    PodmanInspect {
+        podman: Box::new(CommandPodman(Box::new(move |args: &[&str]| cmd.command(args)))),
+        engine_id: vm.machine().to_string(),
+        state: Box::new(move || Health::state(&*health)),
     }
 }
 
@@ -851,6 +937,80 @@ mod tests {
         assert_eq!(out, again);
         assert_eq!(eng.s().runs, ["update api", "up api"]);
         assert_eq!(eng.gen("db"), 1);
+    }
+
+    // --- production checks ---------------------------------------------------------------
+
+    struct Fixed(Vec<agent_reads::Resource>);
+    impl Feed for Fixed {
+        fn resources(&self) -> Vec<agent_reads::Resource> {
+            self.0.clone()
+        }
+        fn jobs(&self) -> Vec<agent_reads::Job> {
+            Vec::new()
+        }
+        fn events(&self) -> Vec<agent_reads::Event> {
+            Vec::new()
+        }
+    }
+
+    fn big_pc() -> cluster::Facts {
+        cluster::Facts { target: Target::current(), memory_bytes: 64 << 30, wsl_reason: None, wsl_version: Some(cluster::MIN_WSL_ROOTFUL) }
+    }
+
+    fn prod(feed: Option<Arc<dyn Feed>>, grants: Option<GrantStore>) -> ProdChecks {
+        ProdChecks { feed: Box::new(move || feed.clone()), grants, facts: Box::new(big_pc) }
+    }
+
+    #[test]
+    fn a_resource_missing_from_the_snapshot_has_generation_zero() {
+        let row = |chat: &str, name: &str, generation: u64| agent_reads::Resource { owner_chat: chat.into(), name: name.into(), kind: "service".into(), generation, ..Default::default() };
+        let ck = prod(Some(Arc::new(Fixed(vec![row("chat-1", "api", 4), row("chat-2", "web", 9)]))), None);
+        let me = OwnerKey::new("chat-1", "shop");
+        assert_eq!(ck.generation(&me, "api"), Ok(Generation(4)));
+        assert_eq!(ck.generation(&me, "web"), Ok(Generation(0)), "another chat's web is not mine");
+        assert_eq!(prod(None, None).generation(&me, "api"), Ok(Generation(0)), "no engine on this PC");
+    }
+
+    #[derive(Default)]
+    struct Counting(std::sync::atomic::AtomicU32);
+    impl inventory::Probe for Counting {
+        fn state(&self) -> EngineState {
+            EngineState::Sleeping
+        }
+        fn list(&self, _: &str) -> Result<Vec<inventory::Row>, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn the_checks_never_wake_a_sleeping_engine() {
+        let probe = Arc::new(Counting::default());
+        let inv = inventory::Inventory::new(probe.clone(), inventory::KINDS, Arc::new(|| 1_000u64));
+        let ck = prod(Some(Arc::new(InventoryFeed(inv)) as Arc<dyn Feed>), None);
+        let me = OwnerKey::new("chat-1", "shop");
+        assert_eq!(ck.generation(&me, "web"), Ok(Generation(0)));
+        let _ = ck.cluster(); // judged on local facts only
+        assert!(!ck.grant(&me, "g1"));
+        assert_eq!(probe.0.load(std::sync::atomic::Ordering::SeqCst), 0, "no listing, so nothing woke the engine");
+    }
+
+    #[test]
+    fn a_grant_the_store_does_not_know_is_refused() {
+        let me = OwnerKey::new("chat-1", "shop");
+        assert!(!checks().grant(&me, "registry.example/shop/api"), "no grant store on main: refused");
+        let store: GrantStore = Box::new(|owner, grant| owner.sandbox == "shop" && grant == "g1");
+        let ck = prod(None, Some(store));
+        assert!(ck.grant(&me, "g1"));
+        assert!(!ck.grant(&me, "g2"));
+        assert!(!ck.grant(&OwnerKey::new("chat-1", "other"), "g1"));
+    }
+
+    #[test]
+    fn a_small_pc_refuses_a_cluster_with_the_fix() {
+        let small = ProdChecks { feed: Box::new(|| None), grants: None, facts: Box::new(|| cluster::Facts { memory_bytes: 4 << 30, ..big_pc() }) };
+        assert_eq!(small.cluster(), Err(cluster::SMALL_PC.to_string()));
     }
 
     // --- service jobs → podman ----------------------------------------------------------
