@@ -229,6 +229,7 @@ pub const SERVED: &[&str] = &[
     "sandbox_network_join",
     "sandbox_network_leave",
     "sandbox_processes",
+    "sandbox_clear",
     "sandbox_volumes",
     "sandbox_volume_remove",
     "sandbox_delete_volumes",
@@ -288,7 +289,6 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_compose_preview", "nothing builds compose_preview::Request and Facts (sandbox/compose_preview.rs)"),
     ("sandbox_compose_apply", "connect_compose is not called; nothing rebuilds a preview's Request and Facts (sandbox/mod.rs, sandbox/compose_preview.rs)"),
     ("sandbox_service_publish", "no loopback publish for a running service's port (sandbox/local_servers.rs or sandbox/vm/networks.rs)"),
-    ("sandbox_clear", "no production vm::stacks::Stacks instance (sandbox/vm/stacks.rs)"),
     ("sandbox_storage_usage", "no panel adapter over storage::inventory (sandbox/storage.rs)"),
     ("sandbox_storage_preview", "no panel adapter over storage.rs cleanup preview (sandbox/storage.rs)"),
     ("sandbox_storage_apply", "no panel adapter over storage.rs cleanup apply (sandbox/storage.rs)"),
@@ -421,18 +421,33 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             }
             "sandbox_processes" => {
                 let rows: Vec<Row> = inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
-                // `vm::podman_quiet` returns no output, so `podman top` can't be read yet.
-                processes_answer(&rows, &asking_chat(&args), &arg(&args, "row_id"), &arg(&args, "cursor"), |_| {
-                    let mut out = unsupported("sandbox_processes");
-                    out["fix"] = "The process list comes with a newer Ducky; the container is unchanged.".into();
-                    Err(out)
+                // `podman top` runs only on a ready machine; a sleeping one stays asleep.
+                tokio::task::spawn_blocking(move || {
+                    processes_answer(&rows, &asking_chat(&args), &arg(&args, "row_id"), &arg(&args, "cursor"), |container| {
+                        top_reply(crate::sandbox::vm::podman_quiet_output(&["top", container, "pid", "comm"].map(String::from)))
+                    })
                 })
+                .await
+                .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
             "sandbox_clear" => {
-                // No production `vm::stacks::Stacks` instance is on main yet.
-                let mut out = unsupported(name);
-                out["fix"] = "Clearing a project from the tab comes with a newer Ducky; nothing was removed.".into();
-                out
+                let inv = inventory::shared();
+                tokio::task::spawn_blocking(move || {
+                    use crate::sandbox::{containers, paths, vm};
+                    let rows: Vec<Row> = inv.as_deref().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+                    let ids: Vec<String> = args.get("row_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                    clear_rows(&rows, &asking_chat(&args), &ids, args.get("generation").and_then(Value::as_u64), rows_generation(inv.as_deref()), |chat, project| {
+                        let root = match paths::sandbox_dir(chat, false) {
+                            Ok(dir) => dir,
+                            Err(error) => return refusal("invalid", error, None),
+                        };
+                        // The one volume store: the one `with_live` hands over.
+                        containers::with_live(chat, project, &root, |ctx| vm::stacks::clear_live(chat, ctx.volumes, now)).unwrap_or_else(|_| no_engine())
+                    })
+                })
+                .await
+                .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
             "sandbox_compose_apply" => {
                 let hooks = *COMPOSE_HOOKS.read().unwrap_or_else(|poison| poison.into_inner());
@@ -997,14 +1012,36 @@ fn processes_answer(rows: &[Row], chat: &str, row_id: &str, cursor: &str, top: i
     json!({"ok": true, "items": &all[from..to], "next_cursor": (to < all.len()).then(|| to.to_string())})
 }
 
-/// `sandbox_clear` for one project row's chat: `vm::stacks::clear` (named volumes kept and
-/// listed), after the generation check. Served once a production `Stacks` exists.
-#[cfg_attr(not(test), allow(dead_code))]
-fn clear_answer(chat: &str, stacks: &crate::sandbox::vm::stacks::Stacks, volumes: &Volumes, runner: &dyn crate::sandbox::vm::stacks::Runner, seen: Option<u64>, current: u64, now: u64) -> Value {
+/// `podman top`'s answer for [`processes_answer`]. A machine that isn't ready answers an
+/// empty page with its reason: the process list never wakes it.
+fn top_reply(ran: Result<Vec<u8>, String>) -> Result<String, Value> {
+    ran.map(|out| String::from_utf8_lossy(&out).into_owned())
+        .map_err(|reason| json!({"ok": true, "items": [], "next_cursor": null, "reason": reason}))
+}
+
+/// `sandbox_clear(row_ids, generation)`: after the generation check, `clear` runs once per
+/// (chat, project) the named rows belong to. The chat is the row's owner in the inventory;
+/// an asking chat that isn't it is refused. Named volumes are kept and listed by `clear`.
+fn clear_rows(rows: &[Row], asking: &str, ids: &[String], seen: Option<u64>, current: u64, mut clear: impl FnMut(&str, &str) -> Value) -> Value {
     if seen != Some(current) {
         return stale_rows();
     }
-    crate::sandbox::vm::stacks::clear(chat, stacks, volumes, runner, now)
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for id in ids {
+        let Some(row) = rows.iter().find(|r| r.id == *id) else {
+            return refusal("not_found", format!("No row '{id}' in the Sandbox tab; nothing was removed."), None);
+        };
+        if !asking.is_empty() && row.owner_chat != asking {
+            return refusal("forbidden", "That project belongs to another chat; nothing was removed.".into(), None);
+        }
+        let project = serde_json::from_str::<Value>(&row.detail).ok().and_then(|d| d["project"].as_str().map(String::from)).filter(|p| !p.is_empty()).unwrap_or_else(|| row.name.clone());
+        let target = (row.owner_chat.clone(), project);
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    let cleared: Vec<Value> = targets.iter().map(|(chat, project)| json!({"chat": chat, "project": project, "result": clear(chat, project)})).collect();
+    json!({"ok": true, "cleared": cleared})
 }
 
 // ── the Volumes page: list, remove, the rows' delete ──────────────────────────────────
@@ -1905,15 +1942,52 @@ mod tests {
     }
 
     #[test]
+    fn a_running_containers_processes_are_listed() {
+        let rows = [container("web", "chat-a", "running")];
+        let page = processes_answer(&rows, "chat-a", "web", "", |name| top_reply(Ok(format!("PID COMMAND\n7 {name}\n").into_bytes())));
+        assert_eq!(page["items"], json!([{"pid": 7, "name": "ducky-web"}]), "{page}");
+        let source = include_str!("panel.rs");
+        assert!(source.contains(&["podman_quiet_output(&[\"top\", container, \"pid\", \"comm\"]"].concat()), "production reads podman top");
+    }
+
+    #[test]
+    fn processes_of_a_sleeping_machine_answer_empty() {
+        let rows = [container("web", "chat-a", "running")];
+        let page = processes_answer(&rows, "chat-a", "web", "", |_| top_reply(Err("Ducky's VM is asleep.".into())));
+        assert_eq!((page["ok"].clone(), page["items"].clone()), (json!(true), json!([])), "{page}");
+        assert_eq!(page["reason"], "Ducky's VM is asleep.");
+    }
+
+    #[test]
+    fn a_clear_runs_for_the_rows_owner_only() {
+        let mut shop = container("shop", "chat-1", "running");
+        shop.kind = "project".into();
+        shop.detail = json!({"project": "shop"}).to_string();
+        let rows = [shop, container("blog", "chat-2", "running")];
+        let ids = ["shop".to_string()];
+        let mut ran = Vec::new();
+        let out = clear_rows(&rows, "", &ids, Some(3), 3, |chat, project| {
+            ran.push((chat.to_string(), project.to_string()));
+            json!({"ok": true})
+        });
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(ran, [("chat-1".to_string(), "shop".to_string())], "only the row's owner is cleared");
+        let foreign = clear_rows(&rows, "chat-2", &ids, Some(3), 3, |_, _| panic!("another chat's project is never cleared"));
+        assert_eq!(foreign["code"], "forbidden", "{foreign}");
+        let stale = clear_rows(&rows, "", &ids, Some(2), 3, |_, _| panic!("a stale click clears nothing"));
+        assert_eq!(stale["code"], "stale_generation", "{stale}");
+    }
+
+    #[test]
     fn a_clear_keeps_named_volumes() {
         use crate::sandbox::volumes::{Kind, State};
         let dir = scratch("clear");
         let stacks = crate::sandbox::vm::stacks::Stacks::open(dir.join("state")).unwrap();
         let volumes = Volumes::in_memory();
         volumes.declare("chat-a", "shop", Kind::Volume, &json!({"orders": null}), 1).unwrap();
-        let stale = clear_answer("chat-a", &stacks, &volumes, &NoCompose, Some(1), 2, 3);
-        assert_eq!(stale["code"], "stale_generation", "{stale}");
-        let out = clear_answer("chat-a", &stacks, &volumes, &NoCompose, Some(2), 2, 3);
+        let row = Row { id: "shop".into(), kind: "project".into(), name: "shop".into(), owner_chat: "chat-a".into(), state: "running".into(), detail: "{}".into() };
+        let out = clear_rows(&[row], "", &["shop".to_string()], Some(2), 2, |chat, _| crate::sandbox::vm::stacks::clear(chat, &stacks, &volumes, &NoCompose, 3));
+        let out = &out["cleared"][0]["result"];
         assert!(out.get("volumes").is_some_and(|v| v.get("error").is_none()), "{out}");
         let kept = volumes.list("chat-a");
         assert_eq!(kept.len(), 1, "the named volume is kept");
