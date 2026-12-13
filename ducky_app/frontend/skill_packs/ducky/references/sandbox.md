@@ -21,7 +21,37 @@ Use it for ALL scratch work: never the project, never the OS temp folder.
 - Never runs in a sandbox: admin, system installers (msi, winget), registry/PATH changes,
   scheduled tasks, releases/publishes/deploys, git push. A sandbox ends at a report; commit
   and push happen in the project, deploys are the owner's.
-- It is a tidy workspace, not a jail: don't run programs you don't trust.
+
+## How your sandbox is walled
+
+`sandbox_open()` answers `walls`, and the walls are real: read it before you run anything.
+
+- `walls: native`: programs reach only the sandbox, read-only toolchains and the internet. The
+  person's files, other projects, their profile and their saved logins are out of reach.
+- `walls: vm`: you are in Linux, in a container in Ducky's Linux VM. Use bash and install tools
+  with `apt-get`; there is no `.exe`, no PowerShell and no window capture.
+- `walls: false`: commands are refused. Tell the person the reason in `walls_why` (it names the
+  fix) and do not look for a way around it.
+
+Report what the backend in use actually blocks and any exception it lists; never claim more.
+Host credentials stay out: never copy a token, key or login into the sandbox, and never ask the
+person for a registry token in chat.
+
+- **Ports:** a server is reachable only on the ports `open_ports` names. A page reaches its API
+  through relative URLs or the dev server's proxy, never a hard-coded `localhost:<other port>`.
+- **Other local servers:** on macOS and Linux the wall may leave loopback open, so servers
+  already running on this PC can stay reachable. That is a gap, not permission: don't use them.
+- **Git:** clone code you don't trust (`sandbox_clone`) instead of making a worktree. In a
+  worktree, commit only: fetch, push, deleting branches and `git gc` run in the project.
+- **'Access is denied':** run it again as `sandbox_run(command, trace=true)`; the trace names
+  the path or port the wall stopped. Chromium-based tools (headless Chrome, Electron, Playwright)
+  whose renderer won't start inside the wall take `--no-sandbox`.
+
+## Containers and images
+
+Never `docker`, `podman` or `kubectl` in a terminal: walled code never talks to a container
+engine. Run in an image with `sandbox_run(command, image="<image>")` and build one with
+`sandbox_image_build`. The first image run sets Podman up by itself; just wait for it.
 
 ## Tools
 
@@ -101,7 +131,8 @@ in a real app, beside the person's running Ducky:
    Drive it like an IDE agent does: `sandbox_mcp(command="ducky-test/dist/UEFN-Ducky-<v>/host/UEFN-Ducky-Bridge.exe",
    args=["bridge", "--port", "<UEFN_DUCKY_PORT>"], env={"UEFN_DUCKY_PANEL_PORT": "<port>", "DUCKY_CONV_ID": "<chat id>"},
    calls=[{"tool": "ducky_rename_self", "arguments": {"title": "Test"}}, {"tool": "<the tool you changed>", ...}])`
-   (a new chat must call ducky_rename_self first). A plugin changed: copy the new file in, then
+   (a new chat must call ducky_rename_self first). When the test build writes a panel secret file,
+   pass it to every `sandbox_http` call as `secret_file`. A plugin changed: copy the new file in, then
    `sandbox_http(..., "__panel_api/reload_uefn_plugin", {"args": {"plugin_id": "<id>"}})`.
 6. `sandbox_look(pid, capture=true)` for its window. Report with evidence.
 7. Stop it ONLY with `sandbox_stop(pid)`: never its panel API `exit_all` (that closes every Ducky,
