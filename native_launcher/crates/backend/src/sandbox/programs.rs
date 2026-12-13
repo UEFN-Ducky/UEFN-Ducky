@@ -9,17 +9,23 @@
 //! in the job, so everything it starts is in it too: the job caps their memory together and
 //! ends them all with the program's stop (or with Ducky). Elsewhere it leads its own process
 //! group with an address-space limit (Linux: it also dies with Ducky).
+//!
+//! Walls (S3.4): in a sandbox with walls the program starts as the walls helper wrapping its
+//! argv. The Job Object and limits stay on the helper; the helper writes the walled child's
+//! pid to `logs/<log name>.pid`, and the program's tree, stop, memory, ports and windows
+//! cover both.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
 use super::paths;
+use super::walls::Wrap;
 
 pub const LOG_CAP_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_PROGRAMS_PER_CHAT: usize = 8;
@@ -36,6 +42,9 @@ pub struct Program {
     pub pid: u32,
     pub memory_mb: i64,
     child: Mutex<Child>,
+    /// Where the walls helper writes the walled child's pid (`None`: not walled).
+    pidfile: Option<PathBuf>,
+    walled: OnceLock<u32>,
     #[cfg(windows)]
     job: Option<job::Job>,
 }
@@ -61,25 +70,38 @@ impl Program {
         locked(&self.child).try_wait().ok().flatten().and_then(|status| status.code()).map(i64::from)
     }
 
-    /// The program and everything it started (none once it ended).
+    /// The walled child's pid, once the walls helper has written its pid file.
+    #[allow(clippy::disallowed_methods)] // a few bytes, read once
+    pub fn walled_pid(&self) -> Option<u32> {
+        if let Some(pid) = self.walled.get() {
+            return Some(*pid);
+        }
+        let pid = std::fs::read_to_string(self.pidfile.as_ref()?).ok()?.trim().parse().ok()?;
+        Some(*self.walled.get_or_init(|| pid))
+    }
+
+    /// The program and everything it started, the walled child's tree too (none once it ended).
     pub fn tree(&self, procs: &crate::proc::Table) -> Vec<i64> {
         if !self.alive() {
             return Vec::new();
         }
-        let tree = crate::proc::tree(procs, i64::from(self.pid));
-        if tree.is_empty() { vec![i64::from(self.pid)] } else { tree }
+        joined_tree(procs, self.pid, self.walled_pid())
     }
 
-    /// End it and everything it started; its exit code.
+    /// End it and everything it started (the walled child's tree first); its exit code.
     pub async fn stop(&self, timeout: Duration) -> Option<i64> {
+        // ponytail: the walled pid is only trusted while the helper still runs (no reused pid).
+        let walled = if self.alive() { self.walled_pid().map(i64::from) } else { None };
         #[cfg(windows)]
         if let Some(job) = &self.job {
             job.terminate();
         }
         let pid = i64::from(self.pid);
         let _ = tokio::task::spawn_blocking(move || {
-            let name = crate::proc::table().get(&pid).map(|proc| proc.name.clone()).unwrap_or_default();
-            crate::proc::terminate_tree(pid, &name)
+            for pid in walled.into_iter().chain([pid]) {
+                let name = crate::proc::table().get(&pid).map(|proc| proc.name.clone()).unwrap_or_default();
+                crate::proc::terminate_tree(pid, &name);
+            }
         })
         .await;
         let _ = locked(&self.child).kill();
@@ -109,6 +131,66 @@ impl Program {
         }
         row
     }
+}
+
+/// The helper's tree plus the walled pid's tree (when it still runs), each pid once.
+fn joined_tree(procs: &crate::proc::Table, helper: u32, walled: Option<u32>) -> Vec<i64> {
+    let mut tree = crate::proc::tree(procs, i64::from(helper));
+    if tree.is_empty() {
+        tree.push(i64::from(helper));
+    }
+    for pid in walled.map(|pid| crate::proc::tree(procs, i64::from(pid))).unwrap_or_default() {
+        if !tree.contains(&pid) {
+            tree.push(pid);
+        }
+    }
+    tree
+}
+
+/// `walls::for_path` as programs use it, given the program's folder, its argv, the env names
+/// it keeps and the pid file the helper writes: `None` = no walls here (start as is);
+/// `Some(Ok)` = start this wrapped launch; `Some(Err)` = refused, the error is the fix.
+pub type Walls = fn(cwd: &Path, argv: &[String], env_keep: &[String], pidfile: &Path) -> Option<Result<Wrap, String>>;
+
+static WALLS: OnceLock<Walls> = OnceLock::new();
+
+/// The walls owner connects `walls::for_path` here once at startup.
+pub fn connect_walls(walls: Walls) {
+    let _ = WALLS.set(walls);
+}
+
+// ponytail: until walls::for_path is connected (wall-link), programs start as before.
+fn walls_off(_: &Path, _: &[String], _: &[String], _: &Path) -> Option<Result<Wrap, String>> {
+    None
+}
+
+/// The helper's pid file for a program logging to `log` (`logs/<log name>.pid`).
+fn pid_file(log: &Path) -> PathBuf {
+    let mut name = log.as_os_str().to_owned();
+    name.push(".pid");
+    PathBuf::from(name)
+}
+
+/// The command for `argv` in `cwd` with exactly `env`, or for the walls helper wrapping it.
+fn command_for(argv: &[String], cwd: &Path, env: &BTreeMap<String, String>, wrapped: Option<&Wrap>) -> std::process::Command {
+    let mut command = match wrapped {
+        Some(wrap) => {
+            let mut command = std::process::Command::new(&wrap.program);
+            command.args(&wrap.args);
+            command
+        }
+        None => {
+            let mut command = std::process::Command::new(&argv[0]);
+            command.args(&argv[1..]);
+            command
+        }
+    };
+    command.current_dir(cwd).env_clear().envs(env);
+    if let Some(wrap) = wrapped {
+        command.envs(wrap.env.iter().map(|(key, value)| (key, value)));
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
 }
 
 /// Listening TCP ports by process (of `pids`; Windows gives every process's at no extra cost).
@@ -224,15 +306,31 @@ pub fn read_tail(log: &Path, max_chars: usize) -> String {
 }
 
 /// Start `argv` in `cwd` with `env` (the whole environment), its output going to `log`, its
-/// memory capped at `memory_mb` (0: none).
+/// memory capped at `memory_mb` (0: none). In a sandbox with walls it starts through the
+/// walls helper; `argv` stays the command as given (the manifest and `relaunch` use it).
 #[allow(clippy::too_many_arguments)]
 pub fn start(conv_id: &str, name: &str, argv: Vec<String>, cwd: &Path, env: &BTreeMap<String, String>, log: PathBuf, ports: Map<String, Value>, memory_mb: i64) -> Result<Arc<Program>, String> {
-    let (program, args) = argv.split_first().ok_or("nothing to start")?;
+    start_with(WALLS.get().copied().unwrap_or(walls_off), conv_id, name, argv, cwd, env, log, ports, memory_mb)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_with(walls: Walls, conv_id: &str, name: &str, argv: Vec<String>, cwd: &Path, env: &BTreeMap<String, String>, log: PathBuf, ports: Map<String, Value>, memory_mb: i64) -> Result<Arc<Program>, String> {
+    if argv.is_empty() {
+        return Err("nothing to start".into());
+    }
     if let Some(folder) = log.parent() {
         std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     }
-    let mut command = std::process::Command::new(program);
-    command.args(args).current_dir(cwd).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // ponytail: every name of the run env is kept: `launch` built it whole (env_clear), so
+    // each variable in it is one Ducky or the agent chose for this program.
+    let env_keep: Vec<String> = env.keys().cloned().collect();
+    let pidfile = pid_file(&log);
+    let wrapped = match walls(cwd, &argv, &env_keep, &pidfile) {
+        None => None,
+        Some(Ok(wrap)) => Some(wrap),
+        Some(Err(fix)) => return Err(fix),
+    };
+    let mut command = command_for(&argv, cwd, env, wrapped.as_ref());
     #[cfg(windows)]
     let job = job::Job::new(memory_mb);
     #[cfg(windows)]
@@ -265,6 +363,8 @@ pub fn start(conv_id: &str, name: &str, argv: Vec<String>, cwd: &Path, env: &BTr
         pid: child.id(),
         memory_mb,
         child: Mutex::new(child),
+        pidfile: wrapped.is_some().then_some(pidfile),
+        walled: OnceLock::new(),
         #[cfg(windows)]
         job,
     });
@@ -597,6 +697,144 @@ mod tests {
         let mine = super::sockets_by_pid().get(&i64::from(std::process::id())).copied().unwrap_or(0);
         assert!(mine >= 3, "listener + both ends, got {mine}");
         drop(client);
+    }
+
+    // ---- walls (S3.4) ------------------------------------------------------------------
+
+    /// A process that runs for a minute and opens no window.
+    #[allow(clippy::needless_return)]
+    fn sleeper() -> (PathBuf, Vec<String>) {
+        #[cfg(windows)]
+        return (
+            PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\PING.EXE"),
+            ["-n", "60", "127.0.0.1"].map(String::from).to_vec(),
+        );
+        #[cfg(not(windows))]
+        return (PathBuf::from("/bin/sleep"), vec!["60".to_string()]);
+    }
+
+    /// What the fake walls were asked: (cwd, argv, env_keep, pidfile).
+    static ASKED: Mutex<Vec<(PathBuf, Vec<String>, Vec<String>, PathBuf)>> = Mutex::new(Vec::new());
+
+    /// Walls that start the sleeper as the "helper" and record what they were asked.
+    fn fake_walls(cwd: &Path, argv: &[String], env_keep: &[String], pidfile: &Path) -> Option<Result<Wrap, String>> {
+        locked(&ASKED).push((cwd.to_path_buf(), argv.to_vec(), env_keep.to_vec(), pidfile.to_path_buf()));
+        let (program, args) = sleeper();
+        Some(Ok(Wrap { program, args, env: vec![("DUCKY_WALLS_POLICY".into(), "{}".into())] }))
+    }
+
+    fn no_walls(_: &Path, _: &[String], _: &[String], _: &Path) -> Option<Result<Wrap, String>> {
+        Some(Err("no walls on this PC: the fix".into()))
+    }
+
+    /// A walled program started through the fake helper, in a fresh folder; its log path too.
+    fn walled_program(argv: &[String]) -> (Arc<Program>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ducky-walled-app-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("logs").join("1.log");
+        let env = BTreeMap::from([("PATH".to_string(), std::env::var("PATH").unwrap_or_default()), ("PORT".to_string(), "8000".to_string())]);
+        let prog = start_with(fake_walls, "walls-test", "app", argv.to_vec(), &dir, &env, log.clone(), Map::new(), 0).unwrap();
+        (prog, log)
+    }
+
+    /// The walled child: started on its own (not under the helper), its pid in the pid file.
+    #[allow(clippy::disallowed_methods)]
+    fn walled_child(log: &Path) -> Child {
+        let (program, args) = sleeper();
+        let child = std::process::Command::new(program).args(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        std::fs::write(pid_file(log), format!("{}\n", child.id())).unwrap();
+        child
+    }
+
+    fn cleanup(prog: &Program, log: &Path, mut walled: Option<Child>) {
+        if let Some(child) = walled.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = locked(&prog.child).kill();
+        forget(prog.pid);
+        let _ = std::fs::remove_dir_all(log.parent().and_then(Path::parent).unwrap());
+    }
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn a_program_in_a_sandbox_starts_through_the_helper_with_its_pid_file() {
+        let wrap = Wrap { program: "/opt/ducky/UEFN-Ducky".into(), args: argv(&["sandbox-exec", "--", "python", "-m", "http.server"]), env: vec![("DUCKY_WALLS_POLICY".into(), "{\"v\":1}".into())] };
+        let env = BTreeMap::from([("PATH".to_string(), "/sbx/bin".to_string())]);
+        let command = command_for(&argv(&["python", "-m", "http.server"]), Path::new("/sbx/work"), &env, Some(&wrap));
+        assert_eq!(command.get_program(), "/opt/ducky/UEFN-Ducky");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["sandbox-exec", "--", "python", "-m", "http.server"]);
+        assert_eq!(command.get_current_dir(), Some(Path::new("/sbx/work")));
+        let envs: Vec<_> = command.get_envs().filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string()))).collect();
+        assert!(envs.contains(&("DUCKY_WALLS_POLICY".into(), "{\"v\":1}".into())), "the rules ride in the env");
+        assert!(envs.contains(&("PATH".into(), "/sbx/bin".into())));
+        let plain = command_for(&argv(&["python"]), Path::new("/sbx/work"), &env, None);
+        assert_eq!(plain.get_program(), "python");
+
+        let (prog, log) = walled_program(&argv(&["python", "-m", "http.server", "8000"]));
+        assert!(prog.alive(), "the helper runs");
+        let asked = locked(&ASKED).iter().find(|a| a.3 == pid_file(&log)).cloned().expect("the walls were asked");
+        assert_eq!(asked.3, log.parent().unwrap().join("1.log.pid"), "logs/<log name>.pid");
+        assert_eq!(asked.1, argv(&["python", "-m", "http.server", "8000"]));
+        assert!(asked.2.contains(&"PORT".to_string()) && asked.2.contains(&"PATH".to_string()), "env_keep = the names it was given");
+        assert_eq!(prog.walled_pid(), None, "no pid file yet");
+        cleanup(&prog, &log, None);
+
+        let dir = std::env::temp_dir();
+        let refused = start_with(no_walls, "walls-test", "app", argv(&["python"]), &dir, &BTreeMap::new(), dir.join("never.log"), Map::new(), 0);
+        assert_eq!(refused.err().as_deref(), Some("no walls on this PC: the fix"), "refused, never started unwalled");
+    }
+
+    #[test]
+    fn the_manifest_keeps_the_command_the_agent_gave() {
+        let given = argv(&["node", "server.js", "--port", "8000"]);
+        let (prog, log) = walled_program(&given);
+        assert_eq!(prog.argv, given, "the unwrapped command, so relaunch wraps it again");
+        assert_eq!(prog.row(None)["name"], "app");
+        cleanup(&prog, &log, None);
+    }
+
+    #[test]
+    fn a_programs_tree_joins_the_helpers_and_the_walled_pids() {
+        let (prog, log) = walled_program(&argv(&["app"]));
+        let walled = walled_child(&log);
+        assert_eq!(prog.walled_pid(), Some(walled.id()));
+        let tree = prog.tree(&crate::proc::table());
+        assert!(tree.contains(&i64::from(prog.pid)), "the helper's tree");
+        assert!(tree.contains(&i64::from(walled.id())), "the walled pid's tree");
+        assert_eq!(tree.iter().filter(|pid| **pid == i64::from(prog.pid)).count(), 1, "each pid once");
+        assert_eq!(joined_tree(&crate::proc::Table::new(), 7, Some(9)), vec![7], "an ended walled pid adds nothing");
+        cleanup(&prog, &log, Some(walled));
+    }
+
+    #[test]
+    fn a_port_held_by_the_walled_process_is_the_programs_own() {
+        let (prog, log) = walled_program(&argv(&["python", "-m", "http.server", "8000"]));
+        let walled = walled_child(&log);
+        let procs = crate::proc::table();
+        let listening = BTreeMap::from([(i64::from(walled.id()), vec![8000u16]), (1_999_999, vec![9999])]);
+        let row = prog.row(Some((&procs, &listening)));
+        assert_eq!(row["listening"], json!([8000]));
+        assert!(row["processes"].as_u64().unwrap() >= 2, "the helper and the walled child");
+        cleanup(&prog, &log, Some(walled));
+    }
+
+    #[tokio::test]
+    async fn stopping_a_program_ends_both_trees() {
+        let (prog, log) = walled_program(&argv(&["app"]));
+        let mut walled = walled_child(&log);
+        assert!(prog.walled_pid().is_some());
+        prog.stop(Duration::from_secs(5)).await;
+        assert!(!prog.alive(), "the helper ended");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while walled.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(walled.try_wait().unwrap().is_some(), "the walled child ended too");
+        cleanup(&prog, &log, Some(walled));
     }
 
     #[test]
