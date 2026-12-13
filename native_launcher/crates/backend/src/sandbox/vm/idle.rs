@@ -137,13 +137,14 @@ fn state_name(state: &EngineState) -> &'static str {
     }
 }
 
-/// `sandbox_vm` for `ducky_health_snapshot`: `{state, containers, progress}`. Starts
+/// `sandbox_vm` for `ducky_health_snapshot` and the VM status: `{state, containers,
+/// progress, engine_update}` (`engine_update`: why a new engine client waits). Starts
 /// nothing; on a PC that never set the VM up it runs no program at all.
 pub fn health_snapshot() -> Value {
     // ponytail: Linux has no machine folder, so it reads not_set_up until this run used Podman.
     let engine = engine::started().or_else(|| PodmanDriver::for_this_ducky().set_up_before().then(engine::global));
     let Some(engine) = engine else {
-        return json!({"state": "not_set_up", "containers": 0, "progress": ""});
+        return json!({"state": "not_set_up", "containers": 0, "progress": "", "engine_update": ""});
     };
     snapshot_of(engine)
 }
@@ -151,7 +152,7 @@ pub fn health_snapshot() -> Value {
 fn snapshot_of(engine: &VmEngine) -> Value {
     let state = engine.state();
     let containers = if state == EngineState::Ready { engine.working_containers() } else { 0 };
-    json!({"state": state_name(&state), "containers": containers, "progress": engine.progress()})
+    json!({"state": state_name(&state), "containers": containers, "progress": engine.progress(), "engine_update": engine.engine_update()})
 }
 
 /// The app is closing: stop the machine if this run used it. Never creates the engine.
@@ -186,7 +187,7 @@ mod tests {
     fn a_snapshot_reads_without_starting() {
         let (e, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
         *fake.state.lock().unwrap() = (true, false);
-        assert_eq!(snapshot_of(&e), json!({"state": "stopped", "containers": 0, "progress": ""}));
+        assert_eq!(snapshot_of(&e), json!({"state": "stopped", "containers": 0, "progress": "", "engine_update": ""}));
         assert_eq!(fake.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
         *fake.state.lock().unwrap() = (true, true);
         *fake.ps.lock().unwrap() = r#"[{"Names":["db"],"State":"running"}]"#.into();

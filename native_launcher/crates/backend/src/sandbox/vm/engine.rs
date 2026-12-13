@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use super::contracts::{Capacity, Commands, EngineState, Health, Installer, Recovery, Services, Storage, VmError, VmResult};
 use super::idle::Idle;
+use super::upgrade;
 
 /// Time limit of one engine command.
 pub const CALL_LIMIT: Duration = Duration::from_secs(60);
@@ -425,6 +426,53 @@ pub trait Driver: Send + Sync {
     fn containers(&self) -> VmResult<String>;
     /// Ducky's Podman or Lima folder exists. A file check: never runs a program.
     fn set_up_before(&self) -> bool;
+    /// The pinned engine client and the machine as `upgrade::switch` drives it; None where
+    /// there is no client to move (Linux, macOS, or the pin not unpacked yet).
+    fn upgrade_target(&self) -> Option<Upgrade<'_>> {
+        None
+    }
+    /// The machine moved to `record.current`: use that client from now on.
+    fn switched(&self, _record: &upgrade::Record) {}
+}
+
+/// What [`Driver::upgrade_target`] hands `upgrade::switch`.
+pub struct Upgrade<'a> {
+    pub pinned: upgrade::Client,
+    /// `upgrade::record_path(app data)`.
+    pub record: PathBuf,
+    pub machine: Box<dyn upgrade::Machine + 'a>,
+}
+
+static RECOVERY_CHECK: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// S7.16 connects its check that saved sandbox data has a verified recovery copy.
+pub fn connect_recovery_check(check: fn() -> bool) -> bool {
+    RECOVERY_CHECK.set(check).is_ok()
+}
+
+/// Recovery is verified when the connected check says so; unconnected, only when no
+/// `ducky-vol-*` volume exists (otherwise the update waits: data is never risked).
+pub fn recovery_ok(check: Option<fn() -> bool>, ducky_volumes: impl FnOnce() -> bool) -> bool {
+    match check {
+        Some(check) => check(),
+        None => !ducky_volumes(),
+    }
+}
+
+/// Running containers of any kind (boxes too) in a `podman ps --format json` answer.
+pub fn running_containers(ps_json: &str) -> usize {
+    let Ok(Value::Array(list)) = serde_json::from_str::<Value>(ps_json.trim()) else {
+        return 0;
+    };
+    list.iter().filter(|c| c["State"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("running"))).count()
+}
+
+/// A `ducky-vol-*` volume in a `podman volume ls --format json` answer.
+pub fn has_ducky_volume(ls_json: &str) -> bool {
+    let Ok(Value::Array(list)) = serde_json::from_str::<Value>(ls_json.trim()) else {
+        return false;
+    };
+    list.iter().any(|v| v["Name"].as_str().is_some_and(|n| n.starts_with("ducky-vol-")))
 }
 
 /// Running containers in a `podman ps --format json` answer that are not idle boxes. A box
@@ -468,6 +516,25 @@ impl PodmanDriver {
 
     pub fn for_this_ducky() -> PodmanDriver {
         PodmanDriver::new(Os::current(), Paths::this_ducky())
+    }
+
+    /// `podman.exe` of one unpacked client folder (`<tools>/podman-<version>`).
+    fn client_exe(client: &upgrade::Client) -> PathBuf {
+        client.dir.join("usr").join("bin").join("podman.exe")
+    }
+
+    /// `machine_env` for `client`: the moved profile with that client's folder on PATH.
+    fn client_cmd(&self, client: &upgrade::Client) -> EngineCmd {
+        let program = Self::client_exe(client);
+        let bin = program.parent().map(Path::to_path_buf).unwrap_or_default();
+        EngineCmd { env: super::windows::machine_env(&windows_data(&self.paths), &bin), program, first_args: Vec::new() }
+    }
+
+    fn machine_running(&self) -> bool {
+        self.run_tool(&["machine", "list", "--format", "json"], CALL_LIMIT)
+            .ok()
+            .filter(|r| r.ok)
+            .is_some_and(|r| listed(self.os, &r.stdout).iter().any(|m| m.name == self.machine && m.running))
     }
 
     /// `windows::ensure_ready`: the zip, the machine (made once, started when stopped), the
@@ -631,6 +698,31 @@ impl Driver for PodmanDriver {
         }
     }
 
+    fn upgrade_target(&self) -> Option<Upgrade<'_>> {
+        // Only Windows runs a client outside the machine; Linux has no machine to move.
+        if self.os != Os::Windows {
+            return None;
+        }
+        use super::super::runtimes;
+        let picked = runtimes::select_in(runtimes::manifests(), "podman", runtimes::Target::current(), &self.paths.tools_root).ok()?;
+        // A pin not unpacked yet is fetched by `windows::ensure_ready`; nothing to move to.
+        let runtimes::Selection::Installed(spec, folder) = picked else { return None };
+        Some(Upgrade {
+            pinned: upgrade::Client { version: spec.version.to_string(), dir: folder },
+            record: upgrade::record_path(&self.paths.app_data),
+            machine: Box::new(WinMachine { driver: self }),
+        })
+    }
+
+    #[allow(clippy::disallowed_methods)] // one small file
+    fn switched(&self, record: &upgrade::Record) {
+        // The program lookup reads `podman-exe`: point it at the new client.
+        let exe = Self::client_exe(&record.current);
+        let _ = std::fs::write(windows_data(&self.paths).join("podman-exe"), exe.to_string_lossy().as_bytes());
+        // `switch` only moved after recovery was verified.
+        upgrade::remove_old(&self.paths.tools_root, "podman", record, &[], true);
+    }
+
     fn set_up_before(&self) -> bool {
         match self.os {
             // `windows.rs`'s marker that its machine was made: a stat, no process.
@@ -639,6 +731,50 @@ impl Driver for PodmanDriver {
             // Rootless Podman has no machine to leave running.
             Os::Linux => false,
         }
+    }
+}
+
+/// Ducky's Windows machine as `upgrade::switch` drives it.
+struct WinMachine<'a> {
+    driver: &'a PodmanDriver,
+}
+
+impl upgrade::Machine for WinMachine<'_> {
+    /// A box, stack, build or saved container runs.
+    fn busy(&self) -> bool {
+        self.driver.containers().is_ok_and(|ps| running_containers(&ps) > 0)
+    }
+
+    fn recovery_verified(&self) -> bool {
+        recovery_ok(RECOVERY_CHECK.get().copied(), || {
+            let cmd = podman(self.driver.os, &self.driver.paths, &self.driver.machine).command(&["volume", "ls", "--format", "json"]);
+            // Can't ask (machine stopped): assume data exists, so the update waits.
+            run_limited(cmd, CALL_LIMIT).ok().filter(|r| r.ok).is_none_or(|r| has_ducky_volume(&r.stdout))
+        })
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        match self.driver.stop() {
+            Ok(()) => Ok(()),
+            // Already stopped counts as stopped.
+            Err(_) if !self.driver.machine_running() => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn start_with(&mut self, client: &upgrade::Client) -> Result<(), String> {
+        let cmd = self.driver.client_cmd(client).command(&super::windows::start_args(&self.driver.machine));
+        match run_limited(cmd, START_LIMIT) {
+            Ok(Ran { ok: true, .. }) => Ok(()),
+            Ok(Ran { stderr, stdout, .. }) => Err(if stderr.trim().is_empty() { stdout } else { stderr }.trim().to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn info_ok(&mut self, client: &upgrade::Client) -> bool {
+        let mut cmd = self.driver.client_cmd(client);
+        cmd.env.push(("CONTAINER_CONNECTION".into(), self.driver.machine.clone()));
+        run_limited(cmd.command(&["info", "--format", "json"]), CALL_LIMIT).is_ok_and(|r| r.ok)
     }
 }
 
@@ -682,6 +818,8 @@ pub struct VmEngine {
     idle: Arc<Idle>,
     /// The setup step running now; empty when none.
     step: Mutex<String>,
+    /// Why the engine client update waits or was rolled back; empty when none.
+    update: Mutex<String>,
 }
 
 impl VmEngine {
@@ -695,7 +833,41 @@ impl VmEngine {
             patience,
             idle: Arc::new(Idle::new(idle_after)),
             step: Mutex::new(String::new()),
+            update: Mutex::new(String::new()),
         })
+    }
+
+    /// `engine_update` for the VM status: why a newly pinned engine client is not in use yet,
+    /// or empty. Never an error: work goes on with the recorded client.
+    pub fn engine_update(&self) -> String {
+        self.update.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Move the machine to the pinned engine client when it may (`upgrade::switch`). Called
+    /// with the one-caller lock held (job Checking). True when the machine was stopped or
+    /// started, so its state must be read again.
+    fn move_to_pin(&self) -> bool {
+        let Some(Upgrade { pinned, record, mut machine }) = self.driver.upgrade_target() else {
+            return false;
+        };
+        let before = upgrade::read_record(&record);
+        let out = upgrade::switch(before.as_ref(), &pinned, &mut *machine, |r| upgrade::write_record(&record, r).map_err(|e| e.to_string()));
+        drop(machine);
+        let (note, touched) = match out {
+            upgrade::Outcome::Current | upgrade::Outcome::Adopted => (String::new(), false),
+            upgrade::Outcome::Switched { .. } => {
+                if let Some(now) = upgrade::read_record(&record) {
+                    self.driver.switched(&now);
+                }
+                (String::new(), true)
+            }
+            upgrade::Outcome::Waiting(why) => (why, false),
+            upgrade::Outcome::KeptOld { reason, recovery } => (format!("{reason}. {recovery}"), true),
+        };
+        if let Ok(mut u) = self.update.lock() {
+            *u = note;
+        }
+        touched
     }
 
     /// What setup is doing now ('downloading Podman', 'making the machine', 'building the
@@ -774,7 +946,11 @@ impl VmEngine {
             }
             w.job = Some(Job::Checking);
             drop(w);
-            let state = self.machine_state();
+            let mut state = self.machine_state();
+            // A newly pinned client takes over before the machine starts (S6.15).
+            if matches!(state, MachineState::Ready | MachineState::Stopped) && self.move_to_pin() {
+                state = self.machine_state();
+            }
             w = self.work.lock().unwrap_or_else(|p| p.into_inner());
             let job = match state {
                 MachineState::Ready => {
@@ -1081,6 +1257,37 @@ pub(crate) mod tests {
         pub ps: Mutex<String>,
         /// Ducky's Podman folder exists.
         pub folder: std::sync::atomic::AtomicBool,
+        /// The pinned client's version, and the folder holding `podman/engine.json`.
+        pub pin: Mutex<Option<(String, PathBuf)>>,
+        pub up_busy: std::sync::atomic::AtomicBool,
+        pub up_volumes: std::sync::atomic::AtomicBool,
+        pub up_bad: Mutex<Vec<String>>,
+        pub up_log: Mutex<Vec<String>>,
+        pub switches: AtomicU32,
+    }
+
+    /// The fake machine as `upgrade::switch` drives it.
+    struct FakeUp<'a>(&'a FakeDriver);
+
+    impl upgrade::Machine for FakeUp<'_> {
+        fn busy(&self) -> bool {
+            self.0.up_busy.load(Ordering::SeqCst)
+        }
+        fn recovery_verified(&self) -> bool {
+            recovery_ok(None, || self.0.up_volumes.load(Ordering::SeqCst))
+        }
+        fn stop(&mut self) -> Result<(), String> {
+            self.0.up_log.lock().unwrap().push("stop".into());
+            Ok(())
+        }
+        fn start_with(&mut self, c: &upgrade::Client) -> Result<(), String> {
+            self.0.up_log.lock().unwrap().push(format!("start {}", c.version));
+            if self.0.up_bad.lock().unwrap().contains(&c.version) { Err("exit 125".into()) } else { Ok(()) }
+        }
+        fn info_ok(&mut self, c: &upgrade::Client) -> bool {
+            self.0.up_log.lock().unwrap().push(format!("info {}", c.version));
+            true
+        }
     }
 
     impl Driver for FakeDriver {
@@ -1115,6 +1322,17 @@ pub(crate) mod tests {
         fn set_up_before(&self) -> bool {
             self.folder.load(Ordering::SeqCst)
         }
+        fn upgrade_target(&self) -> Option<Upgrade<'_>> {
+            let (version, dir) = self.pin.lock().unwrap().clone()?;
+            Some(Upgrade {
+                pinned: upgrade::Client { dir: dir.join(format!("podman-{version}")), version },
+                record: upgrade::record_path(&dir),
+                machine: Box::new(FakeUp(self)),
+            })
+        }
+        fn switched(&self, _record: &upgrade::Record) {
+            self.switches.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// The fake's counters stay reachable after the engine owns it.
@@ -1138,12 +1356,95 @@ pub(crate) mod tests {
         fn set_up_before(&self) -> bool {
             self.0.set_up_before()
         }
+        fn upgrade_target(&self) -> Option<Upgrade<'_>> {
+            self.0.upgrade_target()
+        }
+        fn switched(&self, record: &upgrade::Record) {
+            self.0.switched(record)
+        }
     }
 
     pub(crate) fn engine(slow: Duration, patience: Duration) -> (Arc<VmEngine>, Arc<FakeDriver>) {
         let fake = Arc::new(FakeDriver { slow, ps: Mutex::new("[]".into()), ..FakeDriver::default() });
         let e = VmEngine::new(Os::Windows, "ducky-1", Box::new(Shared(Arc::clone(&fake))), patience, Duration::from_secs(600));
         (e, fake)
+    }
+
+    /// A running machine started by client 5.4.0, with 5.5.1 newly pinned.
+    fn pinned_engine(tag: &str) -> (Arc<VmEngine>, Arc<FakeDriver>, PathBuf) {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        let dir = std::env::temp_dir().join(format!("ducky-engine-pin-{tag}-{}", crate::api::uuid4()));
+        let old = upgrade::Client { version: "5.4.0".into(), dir: dir.join("podman-5.4.0") };
+        upgrade::write_record(&upgrade::record_path(&dir), &upgrade::Record { current: old, rollback: None }).unwrap();
+        *fake.state.lock().unwrap() = (true, true);
+        *fake.pin.lock().unwrap() = Some(("5.5.1".into(), dir.clone()));
+        (e, fake, dir)
+    }
+
+    fn recorded(dir: &Path) -> String {
+        upgrade::read_record(&upgrade::record_path(dir)).unwrap().current.version
+    }
+
+    #[test]
+    fn a_new_pin_switches_an_idle_machine_once() {
+        let (e, fake, dir) = pinned_engine("idle");
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(*fake.up_log.lock().unwrap(), ["stop", "start 5.5.1", "info 5.5.1"]);
+        assert_eq!(recorded(&dir), "5.5.1");
+        assert_eq!(fake.switches.load(Ordering::SeqCst), 1, "the new client is used from now on");
+        assert_eq!(e.engine_update(), "");
+        // Already on the pin: the next call moves nothing.
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(fake.up_log.lock().unwrap().len(), 3);
+        assert_eq!(fake.switches.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_busy_machine_keeps_its_client_and_says_why() {
+        let (e, fake, dir) = pinned_engine("busy");
+        fake.up_busy.store(true, Ordering::SeqCst);
+        assert_eq!(e.ensure_ready(), Ok(()), "never an error that blocks work");
+        assert!(fake.up_log.lock().unwrap().is_empty(), "the machine is not touched");
+        assert_eq!(recorded(&dir), "5.4.0");
+        assert!(e.engine_update().contains("Sandbox work is running"), "{}", e.engine_update());
+        // Once idle, the next call moves it and the note clears.
+        fake.up_busy.store(false, Ordering::SeqCst);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(recorded(&dir), "5.5.1");
+        assert_eq!(e.engine_update(), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_switch_goes_on_with_the_old_client() {
+        let (e, fake, dir) = pinned_engine("failed");
+        fake.up_bad.lock().unwrap().push("5.5.1".into());
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(fake.up_log.lock().unwrap().last().unwrap(), "start 5.4.0", "back on the old client");
+        assert_eq!(recorded(&dir), "5.4.0");
+        assert_eq!(fake.switches.load(Ordering::SeqCst), 0);
+        let note = e.engine_update();
+        assert!(note.contains("5.5.1") && note.contains("kept engine 5.4.0"), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconnected_recovery_waits_when_volumes_exist() {
+        assert!(!recovery_ok(None, || true));
+        assert!(recovery_ok(None, || false));
+        assert!(recovery_ok(Some(|| true), || true), "a connected check decides");
+        assert!(!recovery_ok(Some(|| false), || false));
+        assert!(has_ducky_volume(r#"[{"Name":"ducky-vol-chat-a-db"},{"Name":"other"}]"#));
+        assert!(!has_ducky_volume(r#"[{"Name":"other"}]"#));
+
+        let (e, fake, dir) = pinned_engine("volumes");
+        fake.up_volumes.store(true, Ordering::SeqCst);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert!(fake.up_log.lock().unwrap().is_empty());
+        assert_eq!(recorded(&dir), "5.4.0");
+        assert!(e.engine_update().contains("no verified recovery copy"), "{}", e.engine_update());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn later(secs: u64) -> Instant {
