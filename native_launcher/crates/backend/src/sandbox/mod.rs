@@ -14,6 +14,7 @@ pub mod capture;
 pub mod dispatch;
 pub mod fetch;
 pub mod gitops;
+pub mod logs;
 pub mod mcp;
 pub mod paths;
 pub mod policy;
@@ -450,7 +451,8 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
             }
         }
         let shown = if name.is_empty() { Path::new(&argv[0]).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { name };
-        let log = box_dir.join("logs").join(format!("{}.log", (paths::now() * 1000.0) as i64));
+        let log_name = format!("{}.log", (paths::now() * 1000.0) as i64);
+        let log = box_dir.join("logs").join(&log_name);
         let prog = match programs::start(&cid, &shown, argv.clone(), &workdir, &run_env, log, port_map.clone(), programs::memory_cap(memory_mb)) {
             Ok(prog) => prog,
             Err(error) => return Ok(Err(fail(format!("Could not start {program}: {error}")))),
@@ -459,7 +461,7 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
         paths::record(
             &box_dir,
             "launch",
-            json!({"pid": prog.pid, "name": shown, "command": argv, "ports": port_map, "program": program, "args": args, "cwd": workdir.to_string_lossy(), "env": env}),
+            json!({"pid": prog.pid, "name": shown, "log": log_name, "command": argv, "ports": port_map, "program": program, "args": args, "cwd": workdir.to_string_lossy(), "env": env}),
         );
         paths::touch(&box_dir);
         Ok(Ok(prog))
