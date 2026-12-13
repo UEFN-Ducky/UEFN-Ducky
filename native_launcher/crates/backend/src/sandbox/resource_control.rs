@@ -5,7 +5,8 @@
 //! The settings are read at [`connect_monitor`] and again at [`budget_changed`]; every look
 //! reads the numbers now, so a new budget or cap holds for what runs and for what starts next.
 //! Containers, stacks, clusters and sandbox terminals come from their owners through
-//! [`connect_sources`]; until then the apps and the sandbox MCP servers are watched.
+//! [`connect_sources`]; until then ([`DEFAULT_SOURCES`]) the apps and the sandbox MCP
+//! servers are watched and the service rows come from the shared inventory's cache.
 //!
 //! The VM's size is reported apart from the budget: workloads get the lower of the two, less
 //! the guest's own share. Nothing here writes `.wslconfig`: a VM smaller than the budget is
@@ -277,12 +278,44 @@ fn sample(
 
 static SOURCES: OnceLock<Sources> = OnceLock::new();
 
+/// Overrides [`DEFAULT_SOURCES`] (tests, or an owner with live rows).
 pub fn connect_sources(sources: Sources) {
     let _ = SOURCES.set(sources);
     watchdog::wake();
 }
 
 const NO_VM: &str = "The Linux VM isn't connected yet.";
+
+fn no_rows() -> Vec<Watched> {
+    Vec::new()
+}
+fn no_limit_rows(_: &str) -> Vec<Row> {
+    Vec::new()
+}
+fn no_keep(_: &str, _: &str, _: u64, _: f64) -> Result<(), String> {
+    Err(NO_VM.into())
+}
+fn no_podman(_: &[String]) -> Result<(), String> {
+    Err(NO_VM.into())
+}
+fn no_cgroup(_: &str) -> Result<(String, String), String> {
+    Err(NO_VM.into())
+}
+
+/// What the monitor reads until [`connect_sources`]: service rows from the shared
+/// inventory's cache (no engine call); nothing yet for the fields no owner fills.
+pub const DEFAULT_SOURCES: Sources = Sources {
+    watched: no_rows,
+    limit_rows: no_limit_rows,
+    keep: no_keep,
+    podman: no_podman,
+    cgroup: no_cgroup,
+    services: super::inventory::services,
+};
+
+fn sources() -> Sources {
+    SOURCES.get().copied().unwrap_or(DEFAULT_SOURCES)
+}
 
 /// The watchdog's host on this PC.
 pub struct Monitor {
@@ -314,7 +347,7 @@ fn end(row: &Watched) -> bool {
             proc::terminate_tree(*root, &name)
         }
         Measure::Containers(names) => {
-            let Some(s) = SOURCES.get() else { return false };
+            let s = sources();
             names.iter().filter(|c| (s.podman)(&watchdog::podman_stop_args(c)).is_ok()).count() > 0
         }
     }
@@ -324,9 +357,7 @@ impl watchdog::Host for Monitor {
     fn rows(&self) -> Vec<Watched> {
         let mut rows = watchdog::app_rows();
         rows.extend(watchdog::pid_rows());
-        if let Some(s) = SOURCES.get() {
-            rows.extend((s.watched)());
-        }
+        rows.extend((sources().watched)());
         rows
     }
     fn budgets(&self) -> Budgets {
@@ -339,7 +370,7 @@ impl watchdog::Host for Monitor {
         caps_level() != CapsLevel::Total
     }
     fn snapshot(&self, targets: &[Target], with_containers: bool, budget: Option<Budget>) -> Snapshot {
-        let services = SOURCES.get().map(|s| (s.services)()).unwrap_or_default();
+        let services = (sources().services)();
         let mut save = |owner: &str, project: &str, service: &str, s: changes::Snapshot| changes::recovery().save_healthy(owner, project, service, s);
         sample(watchdog::live_snapshot, targets, with_containers, budget, &services, &self.baselines, Instant::now(), &mut save)
     }
@@ -421,16 +452,14 @@ fn app_limit_rows(chat: &str) -> Vec<Row> {
 impl LimitsHost for ChatLimits {
     fn rows(&self) -> Vec<Row> {
         let mut rows = (self.apps)(&self.chat);
-        if let Some(s) = SOURCES.get() {
-            rows.extend((s.limit_rows)(&self.chat));
-        }
+        rows.extend((sources().limit_rows)(&self.chat));
         rows
     }
     fn podman(&self, args: &[String]) -> Result<(), String> {
-        (SOURCES.get().ok_or(NO_VM)?.podman)(args)
+        (sources().podman)(args)
     }
     fn cgroup(&self, container: &str) -> Result<(String, String), String> {
-        (SOURCES.get().ok_or(NO_VM)?.cgroup)(container)
+        (sources().cgroup)(container)
     }
     /// An app's cap applies to the running program at once (S8.32).
     fn keep(&self, name: &str, memory_mb: u64, cpus: f64) -> Result<(), String> {
@@ -438,7 +467,7 @@ impl LimitsHost for ChatLimits {
             let mb = i64::try_from(memory_mb).unwrap_or(i64::MAX);
             return (self.set_caps)(&self.chat, name, mb, cpus).map(|_| ()).ok_or_else(|| format!("{name} is no longer running."));
         }
-        (SOURCES.get().ok_or(NO_VM)?.keep)(&self.chat, name, memory_mb, cpus)
+        (sources().keep)(&self.chat, name, memory_mb, cpus)
     }
 }
 
@@ -713,6 +742,20 @@ mod tests {
         // A service that left is forgotten: back, it saves at once.
         assert!(pass_at(&mut b, &[], &used, t0 + Duration::from_secs(121)).is_empty());
         assert_eq!(pass_at(&mut b, &all, &used, t0 + Duration::from_secs(122)).len(), 1);
+    }
+
+    #[test]
+    fn the_default_sources_read_services_from_the_inventory() {
+        let inventory: fn() -> Vec<Service> = crate::sandbox::inventory::services;
+        assert_eq!(DEFAULT_SOURCES.services as usize, inventory as usize);
+        // Nothing calls connect_sources in tests: the monitor reads the default.
+        assert_eq!(sources().services as usize, inventory as usize);
+        // A cold cache: no rows, and nothing probed.
+        assert!((sources().services)().is_empty());
+        // The fields no owner fills yet answer plainly, never with made-up rows.
+        assert!((DEFAULT_SOURCES.watched)().is_empty() && (DEFAULT_SOURCES.limit_rows)("c").is_empty());
+        assert_eq!((DEFAULT_SOURCES.podman)(&[]), Err(NO_VM.into()));
+        assert_eq!((DEFAULT_SOURCES.keep)("c", "db", 512, 1.0), Err(NO_VM.into()));
     }
 
     fn echo_budget(_: &[Target], _: bool, budget: Option<Budget>) -> Snapshot {
