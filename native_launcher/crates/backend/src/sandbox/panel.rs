@@ -187,6 +187,9 @@ catalog! {
     "sandbox_kube_action" => Kube, Write, ["action", "args", "generation"];
     "sandbox_compose_preview" => Compose, Read, ["inputs"];
     "sandbox_service_action" => Compose, Write, ["service", "action"];
+    "sandbox_compose_apply" => Compose, Write, ["token"];
+    "sandbox_compose_services" => Compose, Read, [];
+    "sandbox_service_publish" => Compose, Write, ["row_ids", "generation"];
     "sandbox_storage_usage" => Storage, Read, [];
     "sandbox_storage_preview" => Storage, Read, [];
     "sandbox_storage_apply" => Storage, Write, ["preview_id", "ids"];
@@ -218,6 +221,7 @@ pub const SERVED: &[&str] = &[
     "sandbox_registry_connect",
     "sandbox_registry_revoke",
     "sandbox_container_create",
+    "sandbox_compose_services",
     "sandbox_volumes",
     "sandbox_volume_remove",
     "sandbox_delete_volumes",
@@ -353,6 +357,25 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 tokio::task::spawn_blocking(move || volumes_answer(name, &args, inv.as_deref()))
                     .await
                     .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+            }
+            "sandbox_compose_services" => services_answer(inventory::services(), &asking_chat(&args)),
+            "sandbox_compose_apply" => {
+                let hooks = *COMPOSE_HOOKS.read().unwrap_or_else(|poison| poison.into_inner());
+                match hooks {
+                    // confirm reads and writes the revision file, start queues jobs: off the async threads.
+                    Some(hooks) => tokio::task::spawn_blocking(move || apply_answer(&hooks, &args)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
+                    None => {
+                        let mut out = unsupported(name);
+                        out["fix"] = "Applying a compose preview comes with a newer Ducky; nothing was started.".into();
+                        out
+                    }
+                }
+            }
+            "sandbox_service_publish" => {
+                // No function on main opens a running service's port on this PC's loopback.
+                let mut out = unsupported(name);
+                out["fix"] = "Opening a service's port from the tab comes with a newer Ducky; nothing was opened.".into();
+                out
             }
             "sandbox_volume_cutover" => {
                 // `sandbox/backup.rs` (its `cut_over`) is not compiled into this build yet.
@@ -738,6 +761,72 @@ fn create_answer(args: &Fields) -> Value {
         Ok(out) => out,
         Err(error) => refusal("disconnected", error, Some("Open the Sandbox tab's Linux setup.")),
     }
+}
+
+// ── the Projects page: compose apply and the service list ─────────────────────────
+
+/// What `sandbox_compose_apply` needs from the compose owner.
+#[derive(Clone, Copy)]
+pub struct ComposeHooks {
+    /// `compose_preview::confirm` for the preview `token` names, its `Request` and `Facts`
+    /// rebuilt for the asking chat: the checked spec, or why it is stale.
+    pub confirm: fn(&str, &Fields) -> Result<Value, String>,
+    /// Start the checked spec's jobs (through `project_services::submit`, as
+    /// `sandbox_service_action` does): the answer, or the failed service's `ApplyFailure`.
+    pub start: fn(Value, &Fields) -> Result<Value, Value>,
+}
+
+static COMPOSE_HOOKS: RwLock<Option<ComposeHooks>> = RwLock::new(None);
+
+/// Connects compose apply; until then `sandbox_compose_apply` answers `unsupported`.
+pub fn connect_compose(hooks: ComposeHooks) {
+    *COMPOSE_HOOKS.write().unwrap_or_else(|poison| poison.into_inner()) = Some(hooks);
+}
+
+/// `sandbox_compose_apply(token)`: `ApplyResult`. Only a preview `confirm` accepts starts
+/// anything; an expired, unknown, used or changed one is `{stale: true}` with "Preview again."
+fn apply_answer(hooks: &ComposeHooks, args: &Fields) -> Value {
+    let stale = |error: String| {
+        let mut out = refusal("stale_generation", error, Some("Preview again."));
+        out["stale"] = true.into();
+        out
+    };
+    let token = pick(args, "token");
+    if token.trim().is_empty() {
+        return stale("No preview to apply; nothing was started.".into());
+    }
+    let checked = match (hooks.confirm)(&token, args) {
+        Ok(checked) => checked,
+        Err(error) => return stale(error),
+    };
+    match (hooks.start)(checked, args) {
+        Ok(out) => ok(out),
+        Err(failure) => json!({"ok": false, "stale": false, "failure": failure}),
+    }
+}
+
+/// `sandbox_compose_services()`: `{services: ServiceState[]}` from the inventory's cache (no
+/// engine call, a sleeping VM stays asleep); the asking chat's only when it says which.
+fn services_answer(list: Vec<crate::sandbox::resource_control::Service>, chat: &str) -> Value {
+    let services: Vec<Value> = list
+        .into_iter()
+        .filter(|s| chat.is_empty() || s.owner == chat)
+        .map(|s| {
+            let status = match (s.running, s.restarting, s.healthy) {
+                (_, true, _) => "waiting",
+                (true, _, Some(true)) => "ready",
+                (true, _, Some(false)) => "unhealthy",
+                (true, _, None) => "running",
+                _ => "stopped",
+            };
+            let mut out = json!({"name": s.service, "status": status, "imageId": s.image, "shell": s.running, "project": s.project, "owner": s.owner, "row": s.row});
+            if !s.running {
+                out["shellReason"] = "the service isn't running".into();
+            }
+            out
+        })
+        .collect();
+    json!({"ok": true, "services": services})
 }
 
 // ── the Volumes page: list, remove, the rows' delete ──────────────────────────────────
@@ -1172,7 +1261,7 @@ mod tests {
         for method in CATALOG {
             // ponytail: S8.52's `sandbox_change_*` and S8.18's VM start/stop wait for their
             // contract entries (api-types' generator).
-            if !method.name.starts_with("sandbox_change_") && !method.name.starts_with("sandbox_vm_st") && !method.name.starts_with("sandbox_volume") && method.name != "sandbox_delete_volumes" {
+            if !method.name.starts_with("sandbox_change_") && !method.name.starts_with("sandbox_vm_st") && !method.name.starts_with("sandbox_volume") && !["sandbox_delete_volumes", "sandbox_compose_apply", "sandbox_compose_services", "sandbox_service_publish"].contains(&method.name) {
                 assert!(contract.contains_key(method.name), "{} is served but not in api_contract.json", method.name);
             }
         }
@@ -1446,6 +1535,92 @@ mod tests {
         assert_eq!(out["preview"]["source"], crate::sandbox::registry::Reference::parse("ghcr.io/team/api:1").source());
         assert_eq!(out["preview"]["cached"], false);
         assert_eq!(PULLS.load(std::sync::atomic::Ordering::SeqCst), before, "a preview never pulls");
+    }
+
+    // ── the Projects page ──
+
+    static STARTED: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+
+    /// Token `p1` is the one live preview (web changed, db unchanged); it is used once.
+    fn compose_hooks() -> ComposeHooks {
+        fn confirm(token: &str, _: &Fields) -> Result<Value, String> {
+            static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            match token {
+                "p1" if !USED.swap(true, std::sync::atomic::Ordering::SeqCst) => Ok(json!({"project": "shop", "recreate": ["web"]})),
+                "p1" => Err("this preview was already applied: preview again".into()),
+                "old" => Err("the preview expired: preview again".into()),
+                _ => Err(format!("not a revision id: {token}")),
+            }
+        }
+        fn start(checked: Value, _: &Fields) -> Result<Value, Value> {
+            STARTED.lock().unwrap().push(checked);
+            Ok(json!({"jobs": 1}))
+        }
+        ComposeHooks { confirm, start }
+    }
+
+    fn started() -> Vec<Value> {
+        STARTED.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn an_apply_runs_only_the_confirmed_preview() {
+        let hooks = compose_hooks();
+        let out = apply_answer(&hooks, &fields(&[("token", json!("p1"))]));
+        assert_eq!(out["ok"], true, "{out}");
+        assert!(started().contains(&json!({"project": "shop", "recreate": ["web"]})), "only the checked spec runs");
+        let before = started().len();
+        let again = apply_answer(&hooks, &fields(&[("token", json!("p1"))]));
+        assert_eq!((again["ok"].clone(), again["stale"].clone(), again["fix"].clone()), (json!(false), json!(true), json!("Preview again.")), "{again}");
+        assert_eq!(started().len(), before, "a used token starts nothing");
+    }
+
+    #[test]
+    fn an_expired_token_starts_nothing() {
+        fn never(_: Value, _: &Fields) -> Result<Value, Value> {
+            panic!("a stale preview starts nothing")
+        }
+        let hooks = ComposeHooks { start: never, ..compose_hooks() };
+        for token in ["old", "unknown", ""] {
+            let out = apply_answer(&hooks, &fields(&[("token", json!(token))]));
+            assert_eq!(out["stale"], true, "{token}: {out}");
+            assert_eq!(out["fix"], "Preview again.");
+        }
+    }
+
+    #[test]
+    fn the_service_list_comes_from_the_cache() {
+        use crate::sandbox::resource_control::Service as Cached;
+        let list = vec![
+            Cached { owner: "chat-a".into(), project: "shop".into(), service: "web".into(), running: true, healthy: Some(true), image: "sha256:1".into(), ..Default::default() },
+            Cached { owner: "chat-a".into(), project: "shop".into(), service: "db".into(), ..Default::default() },
+            Cached { owner: "chat-b".into(), project: "blog".into(), service: "api".into(), running: true, ..Default::default() },
+        ];
+        let out = services_answer(list.clone(), "chat-a");
+        let names: Vec<&str> = out["services"].as_array().unwrap().iter().filter_map(|s| s["name"].as_str()).collect();
+        assert_eq!(names, ["web", "db"], "{out}");
+        assert_eq!(out["services"][0]["status"], "ready");
+        assert_eq!(out["services"][1]["status"], "stopped");
+        assert_eq!(out["services"][0]["imageId"], "sha256:1");
+        assert_eq!(services_answer(list, "")["services"].as_array().unwrap().len(), 3);
+        // The served method reads `inventory::services()`, the cache only.
+        assert!(body_of("builtin").contains("services_answer(inventory::services(),"));
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_cannot_apply_a_compose_file() {
+        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn spy(_: Arc<Api>, _: &'static str, _: Fields) -> Reply {
+            RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { json!({"ok": true}) })
+        }
+        let mut services = Services::empty();
+        services.set(Service::Compose, spy);
+        for name in ["sandbox_compose_apply", "sandbox_compose_services", "sandbox_service_publish"] {
+            let out = call_in(&services, api(), name, fields(&[("token", json!("p1"))]), Caller::Remote).await;
+            assert_eq!(out["code"], "forbidden", "{name}: {out}");
+        }
+        assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     // ── the Volumes page ──
