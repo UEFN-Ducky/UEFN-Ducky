@@ -73,41 +73,36 @@ pub struct Event {
     pub message: String,
 }
 
-/// What the inventory, health, build-summary and event services hand these reads. Their
-/// owners connect it with [`connect`]; until then every read answers with nothing.
+/// What the inventory, health, build-summary and event services hand these reads. A feed
+/// [`connect`]ed by its owner wins; otherwise `tools.rs` reads the shared inventory
+/// (`inventory::shared()`), and with neither every read is the typed `unsupported` refusal.
 pub trait Feed: Send + Sync {
     fn resources(&self) -> Vec<Resource>;
     fn jobs(&self) -> Vec<Job>;
     fn events(&self) -> Vec<Event>;
 }
 
-struct Nothing;
-impl Feed for Nothing {
-    fn resources(&self) -> Vec<Resource> {
-        Vec::new()
-    }
-    fn jobs(&self) -> Vec<Job> {
-        Vec::new()
-    }
-    fn events(&self) -> Vec<Event> {
-        Vec::new()
-    }
-}
-
-fn slot() -> &'static RwLock<Arc<dyn Feed>> {
-    static FEED: OnceLock<RwLock<Arc<dyn Feed>>> = OnceLock::new();
-    FEED.get_or_init(|| RwLock::new(Arc::new(Nothing)))
+fn slot() -> &'static RwLock<Option<Arc<dyn Feed>>> {
+    static FEED: OnceLock<RwLock<Option<Arc<dyn Feed>>>> = OnceLock::new();
+    FEED.get_or_init(|| RwLock::new(None))
 }
 
 /// The services' side: hand these reads the live feed.
 pub fn connect(feed: Arc<dyn Feed>) {
     if let Ok(mut held) = slot().write() {
-        *held = feed;
+        *held = Some(feed);
     }
 }
 
-pub fn feed() -> Arc<dyn Feed> {
-    slot().read().map(|held| held.clone()).unwrap_or_else(|_| Arc::new(Nothing))
+/// The connected feed, if a service connected one.
+pub fn feed() -> Option<Arc<dyn Feed>> {
+    slot().read().ok().and_then(|held| held.clone())
+}
+
+pub const UNSUPPORTED: &str = "This Ducky has no sandbox engine to read from on this PC.";
+
+pub fn unsupported() -> Value {
+    failed(UNSUPPORTED, "unsupported")
 }
 
 /// Who is asking, from the trusted identity only.
@@ -137,11 +132,13 @@ pub fn failed(why: &str, code: &str) -> Value {
     json!({"ok": false, "error": why, "code": code, "as_of_ms": now_ms()})
 }
 
-/// The read for `who`, or the no-chat refusal.
-pub fn answer(who: &Value, read: impl FnOnce(&dyn Feed, &Caller) -> Value) -> Value {
-    match caller(who) {
-        Some(me) => read(feed().as_ref(), &me),
-        None => failed(NO_CHAT, "no_chat"),
+/// The read for `who` over `feed`: the no-chat refusal first, then `unsupported` when there
+/// is nothing to read from.
+pub fn answer(who: &Value, feed: Option<Arc<dyn Feed>>, read: impl FnOnce(&dyn Feed, &Caller) -> Value) -> Value {
+    let Some(me) = caller(who) else { return failed(NO_CHAT, "no_chat") };
+    match feed {
+        Some(feed) => read(feed.as_ref(), &me),
+        None => unsupported(),
     }
 }
 
@@ -362,7 +359,8 @@ mod tests {
     #[test]
     fn scope_comes_from_the_identity_not_the_arguments() {
         assert!(caller(&json!({})).is_none());
-        assert_eq!(answer(&json!({"conv_id": " "}), |_, _| json!({"ok": true}))["code"], "no_chat");
+        let feed: Option<Arc<dyn Feed>> = Some(Arc::new(shop()));
+        assert_eq!(answer(&json!({"conv_id": " "}), feed, |_, _| json!({"ok": true}))["code"], "no_chat");
         let me = caller(&json!({"conv_id": " chat-a ", "project_root": "C:/p/shop"})).unwrap();
         assert_eq!((me.chat.as_str(), me.project.as_str()), ("chat-a", "C:/p/shop"));
     }
@@ -406,9 +404,17 @@ mod tests {
 
     #[test]
     fn a_hidden_engine_reads_as_empty_without_starting_anything() {
-        let out = answer(&json!({"conv_id": "chat-a"}), |feed, me| inventory(feed, me, "", ""));
+        let empty: Option<Arc<dyn Feed>> = Some(Arc::new(Fixture(Vec::new(), Vec::new(), Vec::new())));
+        let out = answer(&json!({"conv_id": "chat-a"}), empty, |feed, me| inventory(feed, me, "", ""));
         assert_eq!(out["ok"], true);
         assert_eq!(out["items"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn no_engine_on_this_pc_is_the_typed_unsupported_refusal() {
+        let out = answer(&json!({"conv_id": "chat-a"}), None, |feed, me| inventory(feed, me, "", ""));
+        assert_eq!((out["ok"].clone(), out["code"].clone()), (json!(false), json!("unsupported")));
+        assert_eq!(answer(&json!({}), None, |_, _| json!({"ok": true}))["code"], "no_chat", "no chat is said first");
     }
 
     #[test]

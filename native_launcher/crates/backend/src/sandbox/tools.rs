@@ -17,18 +17,13 @@ use serde_json::{json, Value};
 pub mod agent_reads;
 #[path = "agent_actions.rs"]
 pub mod agent_actions;
-// ponytail: `sandbox/mod.rs` doesn't declare `operations` (S6.18) yet, so it is mounted here,
-// with `vm` in scope for its `super::vm` imports. Delete these three lines once mod.rs
-// declares `pub mod operations;` and point `agent_actions` at `crate::sandbox::operations`.
-#[path = "operations.rs"]
-pub mod operations;
-use super::vm;
 // The skill's examples (sandbox_projects.md) checked against these tools' schemas (S8.48).
 #[cfg(test)]
 #[path = "projects_skill_tests.rs"]
 mod projects_skill_tests;
 
-use operations::Operations;
+use super::inventory::{self, Inventory};
+use super::operations::Operations;
 use super::policy::refusal;
 use crate::api::Api;
 use crate::store::pyjson::{pystr, truthy};
@@ -49,8 +44,16 @@ macro_rules! table {
     };
 }
 
-/// The agent tools here, in `tools::table()`'s shape.
+/// The agent tools here, in `tools::table()`'s shape: the sandbox's own, the scoped reads and
+/// the scoped actions.
 pub fn tools() -> HashMap<&'static str, Run> {
+    let mut all = own_tools();
+    all.extend(read_tools());
+    all.extend(action_tools());
+    all
+}
+
+fn own_tools() -> HashMap<&'static str, Run> {
     table! {
         sandbox_open,
         sandbox_fetch,
@@ -68,9 +71,8 @@ pub fn tools() -> HashMap<&'static str, Run> {
     }
 }
 
-/// The scoped reads ([`agent_reads`]), in the same shape. Kept apart from [`tools`] until the
-/// tool contract and the Ask/Plan gates list them (S8.22); [`agent_reads::schemas`] has their
-/// input schemas and [`agent_reads::READ_ONLY_TOOLS`] their names.
+/// The scoped reads ([`agent_reads`]): Ask and Plan may call them. [`agent_reads::schemas`]
+/// has their input schemas and [`agent_reads::READ_ONLY_TOOLS`] their names.
 pub fn read_tools() -> HashMap<&'static str, Run> {
     table! {
         sandbox_inventory,
@@ -81,7 +83,6 @@ pub fn read_tools() -> HashMap<&'static str, Run> {
 }
 
 /// The scoped actions ([`agent_actions`]): never in Ask or Plan, the Allow card first.
-/// Kept apart from [`tools`] until the tool contract lists them (S8.22);
 /// [`agent_actions::schemas`] has their input schemas.
 pub fn action_tools() -> HashMap<&'static str, Run> {
     table! {
@@ -90,6 +91,51 @@ pub fn action_tools() -> HashMap<&'static str, Run> {
         sandbox_service_action,
         sandbox_job_cancel,
     }
+}
+
+/// Written, not listed: `mcp::catalog::SANDBOX_TOOLS` has them `live: false` and the contract
+/// has no rows yet. Move them into [`tools`] when both flip. `sandbox_stats` is a read;
+/// `sandbox_limits` changes caps, so it is an action (`toolsets::BLOCK_EXACT`).
+pub fn planned_tools() -> HashMap<&'static str, Run> {
+    table! {
+        sandbox_stats,
+        sandbox_limits,
+    }
+}
+
+/// The shared inventory (S6.19b) as the reads' feed: its cached rows only, never a probe.
+pub struct InventoryFeed(pub Arc<Inventory>);
+
+impl agent_reads::Feed for InventoryFeed {
+    fn resources(&self) -> Vec<agent_reads::Resource> {
+        self.0
+            .snapshots()
+            .into_iter()
+            .flat_map(|snap| {
+                let seen = snap.last_seen_ms.unwrap_or(0);
+                snap.rows.into_iter().map(move |r| agent_reads::Resource {
+                    id: r.id, kind: r.kind, name: r.name, owner_chat: r.owner_chat, state: r.state, detail: r.detail,
+                    updated_ms: seen, ..Default::default()
+                })
+            })
+            .collect()
+    }
+    fn jobs(&self) -> Vec<agent_reads::Job> {
+        Vec::new()
+    }
+    fn events(&self) -> Vec<agent_reads::Event> {
+        Vec::new()
+    }
+}
+
+/// What the scoped tools read: a feed a service connected, else the shared inventory; `None`
+/// (no engine on this PC) answers the typed `unsupported` refusal.
+fn scoped_feed() -> Option<Arc<dyn agent_reads::Feed>> {
+    agent_reads::feed().or_else(|| inventory::shared().map(|inv| Arc::new(InventoryFeed(inv)) as Arc<dyn agent_reads::Feed>))
+}
+
+fn no_chat() -> Value {
+    agent_reads::failed(agent_reads::NO_CHAT, "no_chat")
 }
 
 /// The Allow card's question (`policy.ask_to_run`).
@@ -362,18 +408,18 @@ async fn sandbox_clear(args: Value, who: Value) -> Value {
 // The reads take scope from `who` only: a `conv_id` in the arguments is never looked at.
 async fn sandbox_inventory(args: Value, who: Value) -> Value {
     let (kind, cursor) = (arg_str(&args, "kind"), arg_str(&args, "cursor"));
-    reply(&args, &agent_reads::answer(&who, |feed, me| agent_reads::inventory(feed, me, &kind, &cursor)))
+    reply(&args, &agent_reads::answer(&who, scoped_feed(), |feed, me| agent_reads::inventory(feed, me, &kind, &cursor)))
 }
 
 async fn sandbox_inspect_service(args: Value, who: Value) -> Value {
     let name = arg_str(&args, "name");
-    reply(&args, &agent_reads::answer(&who, |feed, me| agent_reads::inspect_service(feed, me, &name)))
+    reply(&args, &agent_reads::answer(&who, scoped_feed(), |feed, me| agent_reads::inspect_service(feed, me, &name)))
 }
 
 async fn sandbox_job_status(args: Value, who: Value) -> Value {
     let id = pystr(&given(&args, "id", json!("")));
     let ops = agent_actions::operations();
-    reply(&args, &agent_reads::answer(&who, |feed, me| match (ops, id.trim().parse::<u64>()) {
+    reply(&args, &agent_reads::answer(&who, scoped_feed(), |feed, me| match (ops, id.trim().parse::<u64>()) {
         (Some(ops), Ok(number)) => agent_actions::status(&ops, me, number),
         _ => agent_reads::job_status(feed, me, &id),
     }))
@@ -383,7 +429,7 @@ async fn sandbox_project_preview(args: Value, who: Value) -> Value {
     let (service, image) = (arg_str(&args, "service"), arg_str(&args, "image"));
     let files: Vec<String> = list(&args, "files").iter().map(pystr).collect();
     let now = agent_reads::now_ms();
-    reply(&args, &agent_reads::answer(&who, |feed, me| agent_actions::preview(feed, me, agent_actions::previews(), &service, &image, &files, now)))
+    reply(&args, &agent_reads::answer(&who, scoped_feed(), |feed, me| agent_actions::preview(feed, me, agent_actions::previews(), &service, &image, &files, now)))
 }
 
 async fn sandbox_container_create(args: Value, who: Value) -> Value {
@@ -400,7 +446,7 @@ async fn sandbox_service_action(args: Value, who: Value) -> Value {
 
 async fn sandbox_job_cancel(args: Value, who: Value) -> Value {
     let id = given(&args, "id", json!(-1)).as_u64();
-    let Some(me) = agent_reads::caller(&who) else { return reply(&args, &agent_reads::failed(agent_reads::NO_CHAT, "no_chat")) };
+    let Some(me) = agent_reads::caller(&who) else { return reply(&args, &no_chat()) };
     let Some(ops) = agent_actions::operations() else { return reply(&args, &agent_actions::not_ready()) };
     let Some(id) = id else { return reply(&args, &agent_reads::failed("id must be a job_id number.", "bad_request")) };
     let out = tokio::task::spawn_blocking(move || agent_actions::cancel(&ops, &me, id)).await;
@@ -410,9 +456,10 @@ async fn sandbox_job_cancel(args: Value, who: Value) -> Value {
 /// A planned action: answered at once, or the Allow card (the sandbox's own rules) and then
 /// the job through the tab's `Operations`.
 async fn acted(args: &Value, who: &Value, plan: impl FnOnce(&Operations, &dyn agent_reads::Feed, &agent_reads::Caller) -> agent_actions::Planned) -> Value {
-    let Some(me) = agent_reads::caller(who) else { return reply(args, &agent_reads::failed(agent_reads::NO_CHAT, "no_chat")) };
+    let Some(me) = agent_reads::caller(who) else { return reply(args, &no_chat()) };
     let Some(ops) = agent_actions::operations() else { return reply(args, &agent_actions::not_ready()) };
-    let planned = plan(&ops, agent_reads::feed().as_ref(), &me);
+    let Some(feed) = scoped_feed() else { return reply(args, &agent_reads::unsupported()) };
+    let planned = plan(&ops, feed.as_ref(), &me);
     let (request, what, detail) = match planned {
         agent_actions::Planned::Done(out) => return reply(args, &out),
         agent_actions::Planned::Ask { request, what, detail } => (request, what, detail),
@@ -428,7 +475,34 @@ async fn acted(args: &Value, who: &Value, plan: impl FnOnce(&Operations, &dyn ag
 async fn sandbox_events(args: Value, who: Value) -> Value {
     let since = given(&args, "since", json!(0)).as_u64().unwrap_or(0);
     let name = arg_str(&args, "name");
-    reply(&args, &agent_reads::answer(&who, |feed, me| agent_reads::events(feed, me, &name, since)))
+    reply(&args, &agent_reads::answer(&who, scoped_feed(), |feed, me| agent_reads::events(feed, me, &name, since)))
+}
+
+const NO_METER: &str = "Measuring from a chat isn't connected on this Ducky yet; the Sandbox tab shows the numbers.";
+
+/// `sandbox_stats(seconds)`: read-only. `sandbox/stats.rs` and `stats_tool.rs` (S8.24/25)
+/// are not declared in `sandbox/mod.rs` yet, so this answers the typed `unsupported`
+/// refusal. Once they are, the body is: `spawn_blocking` of
+/// `stats_tool::sandbox_stats(stats::meter(), &stats::Live, &Ask { sandbox: &me.chat, targets, .. }, seconds.min(MAX_SECONDS), &mut real_wait)`
+/// (the chat is the sandbox, never an argument).
+async fn sandbox_stats(args: Value, who: Value) -> Value {
+    if agent_reads::caller(&who).is_none() {
+        return reply(&args, &no_chat());
+    }
+    reply(&args, &agent_reads::failed(NO_METER, "unsupported"))
+}
+
+const NO_LIMITS_HOST: &str = "Reading and changing caps from a chat isn't connected on this Ducky yet; the Sandbox tab changes them.";
+
+/// `sandbox_limits`: reads and changes caps, so an action. `vm/limits.rs` (S8.26) is not
+/// declared in `vm.rs` and there is no production `LimitsHost`, so it answers the typed
+/// `unsupported` refusal; with both, it calls
+/// `vm::limits::sandbox_limits(host, budgets, level, &args)` for this chat's rows.
+async fn sandbox_limits(args: Value, who: Value) -> Value {
+    if agent_reads::caller(&who).is_none() {
+        return reply(&args, &no_chat());
+    }
+    reply(&args, &agent_reads::failed(NO_LIMITS_HOST, "unsupported"))
 }
 
 #[cfg(test)]
@@ -440,7 +514,66 @@ mod tests {
         for name in super::tools().keys() {
             assert!(crate::tools::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
-        assert_eq!(super::tools().len(), 13);
+        assert_eq!(super::tools().len(), 21);
+        for name in super::planned_tools().keys() {
+            assert!(!super::tools().contains_key(name), "{name} is planned: not listed until its contract row lands");
+        }
+    }
+
+    fn said(out: serde_json::Value) -> serde_json::Value {
+        serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn stats_shows_one_number_for_other_chats() {
+        // Until the meter is declared it says so, for this chat only, and names no other chat.
+        let tools = super::planned_tools();
+        let out = said(tools["sandbox_stats"](json!({"seconds": 5, "conv_id": "chat-b"}), json!({"conv_id": "chat-a"})).await);
+        assert_eq!(out["code"], "unsupported");
+        assert!(!out.to_string().contains("chat-b"));
+    }
+
+    #[tokio::test]
+    async fn limits_is_refused_in_ask_and_plan() {
+        use crate::agent::turn::toolsets::is_plan_safe_tool;
+        let none = std::collections::BTreeSet::new();
+        assert!(!is_plan_safe_tool("sandbox_limits", &none, &none));
+        assert!(is_plan_safe_tool("sandbox_stats", &none, &none));
+        let tools = super::planned_tools();
+        let out = said(tools["sandbox_limits"](json!({"name": "shop/db", "memory_mb": 2048}), json!({"conv_id": "chat-a"})).await);
+        assert_eq!(out["code"], "unsupported");
+        assert_eq!(said(tools["sandbox_limits"](json!({}), json!({})).await)["code"], "no_chat");
+        assert_eq!(said(tools["sandbox_stats"](json!({"conv_id": "chat-b"}), json!({})).await)["code"], "no_chat");
+    }
+
+    #[test]
+    fn the_inventory_feed_reads_cached_rows_only_and_keeps_them_scoped() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use crate::sandbox::inventory::{Inventory, Probe, Row};
+        use crate::sandbox::vm::EngineState;
+        struct Two(AtomicUsize);
+        impl Probe for Two {
+            fn state(&self) -> EngineState {
+                EngineState::Ready
+            }
+            fn list(&self, kind: &str) -> Result<Vec<Row>, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let row = |id: &str, chat: &str| Row { id: id.into(), kind: kind.into(), name: id.into(), owner_chat: chat.into(), state: "running".into(), detail: String::new() };
+                Ok(vec![row("shop/api", "chat-a"), row("their/db", "chat-b")])
+            }
+        }
+        let probe = Arc::new(Two(AtomicUsize::new(0)));
+        let inv = Inventory::new(probe.clone(), &["service"], Arc::new(|| 1_000u64));
+        inv.refresh("service");
+        let feed = super::InventoryFeed(inv);
+        let me = super::agent_reads::Caller { chat: "chat-a".into(), project: "P".into() };
+        let out = super::agent_reads::inventory(&feed, &me, "service", "");
+        assert_eq!(out["items"].as_array().unwrap().len(), 1, "{out}");
+        assert_eq!(out["items"][0]["name"], "shop/api");
+        assert!(!out.to_string().contains("their/db"));
+        assert_eq!(super::agent_reads::inspect_service(&feed, &me, "their/db")["code"], "not_found");
+        assert_eq!(probe.0.load(Ordering::SeqCst), 1, "reading the feed never probes");
     }
 
     #[test]
@@ -478,7 +611,7 @@ mod tests {
         assert_eq!(names, listed);
         for name in names {
             assert!(schemas.get(name).is_some(), "{name} has no schema");
-            assert!(!super::tools().contains_key(name), "{name} must not need the Allow card");
+            assert!(super::tools().contains_key(name), "{name} is listed");
         }
     }
 
@@ -493,18 +626,20 @@ mod tests {
         for name in names {
             assert!(schemas.get(name).is_some(), "{name} has no schema");
             assert!(!super::read_tools().contains_key(name), "{name} is not a read");
+            assert!(super::tools().contains_key(name), "{name} is listed");
         }
     }
 
     #[tokio::test]
     async fn an_action_needs_a_chat_and_the_services_before_any_card() {
         let tools = super::action_tools();
-        let said = |out: serde_json::Value| -> serde_json::Value { serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap() };
         for name in ["sandbox_container_create", "sandbox_service_action", "sandbox_job_cancel"] {
             let out = said(tools[name](json!({"conv_id": "someone-else", "name": "db", "action": "stop", "id": 1}), json!({})).await);
             assert_eq!(out["code"], "no_chat", "{name}");
-            let out = said(tools[name](json!({"name": "db", "action": "stop", "id": 1}), json!({"conv_id": "chat-a"})).await);
-            assert_eq!(out["code"], "not_ready", "{name}");
+            // Another test may have opened the app's operations; either way nothing of chat-a's
+            // exists, so no card is ever shown.
+            let out = said(tools[name](json!({"name": "db", "action": "stop", "id": 1, "revision": "r"}), json!({"conv_id": "chat-a"})).await);
+            assert!(["not_ready", "unsupported", "not_found"].contains(&out["code"].as_str().unwrap_or("")), "{name}: {out}");
         }
     }
 
@@ -517,7 +652,8 @@ mod tests {
         assert_eq!(body["code"], "no_chat");
         let said = run(json!({"conv_id": "someone-else", "kind": "service"}), json!({"conv_id": "chat-a"})).await;
         let body: serde_json::Value = serde_json::from_str(said["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!((body["ok"].clone(), body["kind"].clone()), (json!(true), json!("service")));
+        // Read for chat-a: its (empty) list, or `unsupported` on a PC without an engine.
+        assert!(body["kind"] == "service" || body["code"] == "unsupported", "{body}");
     }
 
     #[tokio::test]

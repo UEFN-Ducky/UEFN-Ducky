@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::agent_reads::{failed, Caller, Feed, Resource};
-use super::operations::{Action, Job, JobState, OpError, Operations, Request};
+use crate::sandbox::operations::{Action, Job, JobState, OpError, Operations, Request};
 use crate::sandbox::vm::{Generation, JobSpec, OperationKey, OwnerKey};
 
 pub const ACTION_TOOLS: &[&str] = &["sandbox_project_preview", "sandbox_container_create", "sandbox_service_action", "sandbox_job_cancel"];
@@ -97,8 +97,11 @@ fn name_ok(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
 }
 
+/// A plain reference (`name:tag`, `registry/name@sha256:...`). Credentials never ride in one
+/// (`user:token@registry/...`): a private pull uses the grant the engine holds (S7.18).
 fn image_ok(s: &str) -> bool {
-    (1..=200).contains(&s.len()) && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
+    let userinfo = s.split_once('@').is_some_and(|(before, _)| !before.contains('/') && before.contains(':'));
+    (1..=200).contains(&s.len()) && !s.starts_with('-') && !userinfo && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
 }
 
 fn file_ok(s: &str) -> bool {
@@ -392,7 +395,7 @@ mod tests {
     use std::sync::Condvar;
 
     use super::*;
-    use super::super::operations::MemJournal;
+    use crate::sandbox::operations::MemJournal;
     use crate::sandbox::vm::{CancelReason, Capacity, Commands, EngineState, Health, Installer, InventorySnapshot, JobResult, Recovery, Services, Storage, VmResult};
 
     #[derive(Default)]
@@ -614,6 +617,18 @@ mod tests {
         assert_eq!(answered(plan_service_action(&ops, &shop, &a, &held, "api", "down -v", "", NOW))["code"], "bad_action");
         assert_eq!(answered(plan_create(&ops, &shop, &a, &held, "nope", NOW))["code"], "not_found");
         assert!(engine.runs().is_empty());
+    }
+
+    #[test]
+    fn a_private_pull_never_carries_credentials() {
+        let (shop, engine, _, held) = setup(2);
+        let a = me("chat-a");
+        assert_eq!(preview(&shop, &a, &held, "web", "user:hunter22@registry.example.com/web:1", &[], NOW)["code"], "bad_request");
+        let ok = preview(&shop, &a, &held, "web", "registry.example.com/team/web@sha256:abc123", &[], NOW);
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert!(preview(&shop, &a, &held, "web", "alpine@sha256:abc", &[], NOW)["ok"] == true);
+        assert!(!ok.to_string().contains("hunter22"));
+        assert!(engine.runs().is_empty(), "a preview never pulls");
     }
 
     #[test]
