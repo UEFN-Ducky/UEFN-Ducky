@@ -6747,6 +6747,94 @@
   gap: 6px;
 }
 
+/* The sandbox's walls (S8.4): one badge, its reason, its fix and the local-servers switch.
+   Static on purpose: no animation, so an open panel costs no CPU. */
+.sandbox-walls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px 8px;
+  font-size: 12px;
+}
+
+.sandbox-walls-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--fg-dim);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sandbox-walls--native .sandbox-walls-badge,
+.sandbox-walls--vm .sandbox-walls-badge {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 45%, var(--border));
+}
+
+.sandbox-walls--off .sandbox-walls-badge {
+  color: var(--muted);
+}
+
+.sandbox-walls--none .sandbox-walls-badge {
+  color: var(--red);
+  border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+}
+
+/* Local ports open (S3.13): weaker walls, visible at a glance. */
+.sandbox-walls--local.is-warning .sandbox-walls-badge {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--border));
+  background: color-mix(in srgb, var(--amber) 10%, var(--card));
+}
+
+.sandbox-walls-why {
+  flex-basis: 100%;
+  color: var(--muted);
+}
+
+.sandbox-walls-fix {
+  flex: none;
+}
+
+.sandbox-walls-note {
+  color: var(--muted);
+}
+
+.sandbox-walls-note.is-error {
+  color: var(--red);
+}
+
+.sandbox-local-servers {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sandbox-local-servers-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-dim);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.sandbox-local-servers-switch input {
+  margin: 0;
+  accent-color: var(--amber);
+}
+
 .context-usage-panel-stats-hint,
 .context-usage-panel-api-hint {
   margin: 0 0 10px;

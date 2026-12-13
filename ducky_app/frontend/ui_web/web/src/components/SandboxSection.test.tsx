@@ -155,6 +155,34 @@ it("has no local servers switch on macOS, Linux or VM sandboxes", async () => {
   }
 });
 
+it("every walls class the components render has a stylesheet rule", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  // From the web folder vitest runs in (Vite rewrites `new URL(..., import.meta.url)` as an asset).
+  const css = (name: string) => readFileSync(resolve("src/theme/styles", name), "utf8");
+  const chat = css("chat.css");
+  const terminal = css("terminal.css");
+  // Selectors here hold only letters, dashes and dots: escaping the dots is enough.
+  const rule = (sheet: string, selector: string) => new RegExp(selector.split(".").join("\\.") + "[\\s,:{.]").test(sheet);
+  // SandboxSection: the badge, each state WallsBadge names, its reason, fix, notes and switch.
+  for (const selector of [
+    ".sandbox-walls", ".sandbox-walls-badge", ".sandbox-walls--native", ".sandbox-walls--vm", ".sandbox-walls--off",
+    ".sandbox-walls--none", ".sandbox-walls--local.is-warning", ".sandbox-walls-why", ".sandbox-walls-fix",
+    ".sandbox-walls-note", ".sandbox-walls-note.is-error", ".sandbox-local-servers", ".sandbox-local-servers-switch",
+  ]) expect(rule(chat, selector), `chat.css has no rule for ${selector}`).toBe(true);
+  // SandboxAppsDropdown: row tags, the WSL prompt and the alert line.
+  for (const selector of [".sandbox-app-tag", ".sandbox-app-tag.is-warning", ".sandbox-apps-walls", ".sandbox-apps-problem"]) {
+    expect(rule(terminal, selector), `terminal.css has no rule for ${selector}`).toBe(true);
+  }
+  // Local ports open is amber, from the theme, and still (no endless animation).
+  const local = chat.slice(chat.indexOf(".sandbox-walls--local.is-warning"));
+  const block = local.slice(0, local.indexOf("}"));
+  expect(block).toContain("color: var(--amber)");
+  expect(block).toContain("color-mix(in srgb, var(--amber) 45%, var(--border))");
+  const walls = chat.slice(chat.indexOf(".sandbox-walls {"), chat.indexOf(".sandbox-local-servers-switch input"));
+  expect(walls).not.toMatch(/animation|#[0-9a-f]{3,8}\b/i);
+});
+
 it("shows no badge when the backend does not report walls yet", async () => {
   api.sandbox_status.mockResolvedValue(status({}));
   render(<SandboxSection convId="c1" />);
