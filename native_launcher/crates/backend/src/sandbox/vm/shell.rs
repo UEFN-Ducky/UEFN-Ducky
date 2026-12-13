@@ -118,21 +118,26 @@ pub fn setup_packages(runtime: &str, packages: &str) -> Result<Vec<&'static str>
     }
 }
 
-/// `podman exec -u 0 <box> <install> <names>` with the box's package manager:
-/// `apt-get install -y`, `dnf install -y` or `apk add --no-cache`. `None` when nothing is needed.
+/// Every package name [`setup_packages`] answers. Only these ever reach an install line, so no
+/// caller text gets inside apt's `sh -c`.
+const KNOWN_PACKAGES: [&str; 6] = ["nodejs", "npm", "python3", "python3-venv", "python3-pip", "py3-pip"];
+
+/// `podman exec -u 0 <box> <install> <names>` with the box's package manager. apt refreshes its
+/// lists first (the box images delete them): `sh -c "apt-get update && apt-get install -y
+/// --no-install-recommends …"`. dnf (`dnf install -y`) refreshes itself; apk is `apk add
+/// --no-cache`. `None` when nothing is needed, or when a name is not in [`KNOWN_PACKAGES`].
 pub fn setup_argv(conv_id: &str, packages_kind: &str, names: &[&str]) -> Option<Vec<String>> {
-    if names.is_empty() {
+    if names.is_empty() || !names.iter().all(|name| KNOWN_PACKAGES.contains(name)) {
         return None;
     }
-    let install: &[&str] = match packages_kind {
-        "dnf" => &["dnf", "install", "-y"],
-        "apk" => &["apk", "add", "--no-cache"],
-        _ => &["apt-get", "install", "-y"],
-    };
     let mut argv: Vec<String> =
         ["podman", "exec", "-u", "0"].iter().map(|s| s.to_string()).chain([box_name(conv_id)]).collect();
-    argv.extend(install.iter().map(|s| s.to_string()));
-    argv.extend(names.iter().map(|p| p.to_string()));
+    let words = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    match packages_kind {
+        "dnf" => argv.extend(words(&["dnf", "install", "-y"]).into_iter().chain(words(names))),
+        "apk" => argv.extend(words(&["apk", "add", "--no-cache"]).into_iter().chain(words(names))),
+        _ => argv.extend(["sh".to_string(), "-c".into(), format!("apt-get update && apt-get install -y --no-install-recommends {}", names.join(" "))]),
+    }
     Some(argv)
 }
 
@@ -214,7 +219,8 @@ mod tests {
         assert_eq!(setup_packages("python", "apt").unwrap(), ["python3", "python3-venv", "python3-pip"]);
         assert!(setup_packages("git", "apt").unwrap().is_empty());
         assert_eq!(setup_packages("uv", "apt").unwrap_err(), USE_PIP);
-        assert_eq!(setup_argv("chat-1", "apt", &["nodejs", "npm"]).unwrap(), ["podman", "exec", "-u", "0", "ducky-chat-1", "apt-get", "install", "-y", "nodejs", "npm"]);
+        assert_eq!(setup_argv("chat-1", "apt", &["nodejs", "npm"]).unwrap(), ["podman", "exec", "-u", "0", "ducky-chat-1", "sh", "-c", "apt-get update && apt-get install -y --no-install-recommends nodejs npm"]);
+        assert_eq!(setup_argv("chat-1", "apt", &["python3; rm -rf /"]), None, "only known package names reach sh -c");
         assert_eq!(setup_argv("chat-1", "apt", &[]), None);
     }
 
@@ -242,9 +248,11 @@ mod tests {
             let kind = super::super::image::box_os(id).unwrap().packages;
             assert_eq!(kind, "apt", "{id}");
             let names = setup_packages("python", kind).unwrap();
-            assert_eq!(setup_argv("c1", kind, &names).unwrap()[5..8], ["apt-get", "install", "-y"]);
+            let argv = setup_argv("c1", kind, &names).unwrap();
+            assert_eq!(argv[5..7], ["sh", "-c"], "{id}");
+            assert_eq!(argv[7], "apt-get update && apt-get install -y --no-install-recommends python3 python3-venv python3-pip", "{id}: refresh the lists before install");
         }
-        assert_eq!(setup_argv("c1", "zypper", &["x"]).unwrap()[5], "apt-get", "unknown is apt");
+        assert_eq!(setup_argv("c1", "zypper", &["npm"]).unwrap()[7], "apt-get update && apt-get install -y --no-install-recommends npm", "unknown is apt");
         assert_eq!(packages_kind("chat-with-no-choice-saved"), "apt");
     }
 }
