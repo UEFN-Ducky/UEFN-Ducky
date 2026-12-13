@@ -1,0 +1,1018 @@
+//! Compose stacks (S7.6): `sandbox_stack_up(file, name, revision="")`, `sandbox_stack_down(name)`
+//! and `sandbox_stack_logs(name, service="", lines=200)`: a web, API and database project run
+//! as one unit through S7.5's `docker-compose`.
+//!
+//! `stack_up` has two calls. The first resolves the file where only the sandbox is visible
+//! (`config --format json` in the walls, in the VM box or in Lima, never with the API
+//! address), checks it (S7.4), pins its images (no implicit build or pull), maps its named
+//! volumes to S7.15's engine names, adds the networks the chat joined (S7.7), strips limits
+//! the engine refuses at caps level `watched` (S6.14b), stores that checked copy immutably in
+//! Ducky's private state (outside the sandbox) and answers a `revision`
+//! (`agent_actions::preview`). The second call, with that revision, passes
+//! `agent_actions::preflight` (owner, expiry, generations; S8.47) and runs `up` on the
+//! checked copy, fed on stdin: never on the agent's file.
+//!
+//! `down` never passes `-v`: named data stays (S7.15). `clear` takes down only stacks this
+//! chat verifiably owns and retains their volumes. Blocking: call from `spawn_blocking`.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+use super::super::agent_actions::{self, Previews};
+use super::super::agent_reads::{failed, Caller, Feed};
+use super::super::paths::norm;
+use super::super::stack_check;
+use super::super::volumes::{self, VolumeKey, Volumes};
+use super::super::walls;
+use super::apps::{self, VmBox};
+use super::caps::{self, CapsLevel};
+use super::compose::{self, Guest, Invocation, Route};
+use super::networks;
+
+pub const TOOLS: [&str; 3] = ["sandbox_stack_up", "sandbox_stack_down", "sandbox_stack_logs"];
+pub const MAX_STACKS: usize = 4;
+pub const LOG_CHARS: usize = 20_000;
+pub const DEFAULT_LINES: u32 = 200;
+const MAX_LINES: u32 = 5_000;
+const CONFIG_SECONDS: u64 = 60;
+const UP_SECONDS: u64 = 900;
+const QUICK_SECONDS: u64 = 120;
+/// In a VM box: the Linux compose binary arrives on stdin, then `config` runs on the box's view.
+const BOX_CONFIG: &str = r#"f=/tmp/ducky-compose; cat > "$f.part" && chmod 755 "$f.part" && mv "$f.part" "$f" && exec "$f" "$@""#;
+
+/// `^[a-z0-9][a-z0-9-]{0,30}$`
+pub fn stack_name_ok(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let ok = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    (1..=31).contains(&bytes.len()) && ok(&bytes[0]) && bytes.iter().all(|b| ok(b) || *b == b'-')
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The compose project: one per chat and stack name, so two chats' `shop` never meet.
+pub fn project_name(chat: &str, name: &str) -> String {
+    format!("ducky-{}-{name}", &hex(&Sha256::digest(chat.as_bytes()))[..8])
+}
+
+/// Ducky's private stack state, outside every sandbox.
+pub fn default_root() -> PathBuf {
+    crate::app_data_dir().join("vm").join("stacks")
+}
+
+fn tail_chars(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit { text.to_string() } else { text.chars().skip(count - limit).collect() }
+}
+
+// ---------------------------------------------------------------- where compose runs
+
+/// Where `config` resolves a file so `env_file`, `extends` and `include` see only the sandbox.
+#[derive(Debug, Clone)]
+pub enum Isolation {
+    /// Native walls (S2.9).
+    Walls,
+    /// The sandbox's VM box (S6.4).
+    Box(VmBox),
+    /// macOS: inside Lima.
+    Lima(Guest),
+}
+
+pub fn config_args(project: &str, file: &str) -> Vec<String> {
+    ["-p", project, "-f", file, "config", "--format", "json"].map(str::to_string).to_vec()
+}
+
+fn std_command(invocation: &Invocation) -> Command {
+    let mut command = Command::new(&invocation.program);
+    command.args(&invocation.args).env_clear().envs(invocation.env.iter().cloned());
+    command
+}
+
+/// The `config` run for `file` (a PC path in `sandbox`), and what it reads on stdin (the box's
+/// binary). Never carries the API address: it only reads files.
+pub fn resolve_command(isolation: &Isolation, pc_binary: &Path, linux_binary: &Path, base_env: &[(String, String)], sandbox: &Path, file: &Path, project: &str) -> Result<(Command, Option<PathBuf>), String> {
+    let dir = file.parent().unwrap_or(sandbox);
+    match isolation {
+        Isolation::Walls => {
+            let route = Route::Pc { binary: pc_binary.to_path_buf(), docker_host: String::new() };
+            let invocation = compose::config(&route, base_env, "", &config_args(project, &file.to_string_lossy()));
+            // The walls set the environment they need; only the foreign addresses go.
+            let mut command = walls::command(&invocation.program, &invocation.args, dir)?;
+            command.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
+            Ok((command, None))
+        }
+        Isolation::Box(vm) => {
+            let inside = |path: &Path| apps::box_path(vm, path).ok_or_else(|| "The compose file is outside the VM sandbox's folder.".to_string());
+            let mut args: Vec<String> = vec!["exec".into(), "-i".into(), "-w".into(), inside(dir)?, vm.container.clone(), "sh".into(), "-c".into(), BOX_CONFIG.into(), "compose".into()];
+            args.extend(config_args(project, &inside(file)?));
+            Ok((apps::podman(vm, &args), Some(linux_binary.to_path_buf())))
+        }
+        Isolation::Lima(guest) => {
+            let route = Route::Guest { guest: guest.clone(), docker_host: String::new() };
+            Ok((std_command(&compose::config(&route, base_env, &dir.to_string_lossy(), &config_args(project, &file.to_string_lossy()))), None))
+        }
+    }
+}
+
+enum Input {
+    Nothing,
+    Bytes(Vec<u8>),
+    File(PathBuf),
+}
+
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut out);
+        }
+        out
+    })
+}
+
+#[allow(clippy::disallowed_methods)] // blocking by design: callers use spawn_blocking
+fn run_blocking(mut command: Command, input: Input, seconds: u64) -> Result<String, String> {
+    command.stdin(if matches!(input, Input::Nothing) { Stdio::null() } else { Stdio::piped() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn().map_err(|error| format!("docker-compose: {error}"))?;
+    if let Some(mut pipe) = child.stdin.take() {
+        std::thread::spawn(move || {
+            let _ = match input {
+                Input::Bytes(bytes) => pipe.write_all(&bytes),
+                Input::File(path) => std::fs::File::open(path).and_then(|mut file| std::io::copy(&mut file, &mut pipe).map(|_| ())),
+                Input::Nothing => Ok(()),
+            };
+        });
+    }
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("docker-compose took longer than {seconds} s"));
+            }
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
+    if status.success() { Ok(stdout) } else { Err(tail_chars(stderr.trim(), 2_000)) }
+}
+
+/// What stacks need from compose; a fake in tests.
+pub trait Runner {
+    /// `config --format json` of `file` (a PC path) where only the sandbox is visible.
+    fn resolve(&self, file: &Path, project: &str) -> Result<String, String>;
+    /// Ducky's own compose run at Podman's API (S7.5), `stdin` being the checked copy.
+    fn compose(&self, args: &[String], stdin: Option<&[u8]>, seconds: u64) -> Result<String, String>;
+}
+
+/// The real runner for one sandbox: S7.5's route and Ducky's environment.
+pub struct Live {
+    pub route: Route,
+    pub base_env: Vec<(String, String)>,
+    pub isolation: Isolation,
+    pub sandbox: PathBuf,
+    /// The PC's compose (native walls resolve with it).
+    pub pc_binary: PathBuf,
+    /// The hash-checked Linux compose (piped into a VM box).
+    pub linux_binary: PathBuf,
+}
+
+impl Runner for Live {
+    fn resolve(&self, file: &Path, project: &str) -> Result<String, String> {
+        let (command, stdin) = resolve_command(&self.isolation, &self.pc_binary, &self.linux_binary, &self.base_env, &self.sandbox, file, project)?;
+        run_blocking(command, stdin.map_or(Input::Nothing, Input::File), CONFIG_SECONDS)
+    }
+    fn compose(&self, args: &[String], stdin: Option<&[u8]>, seconds: u64) -> Result<String, String> {
+        let invocation = compose::compose(&self.route, &self.base_env, "", args);
+        run_blocking(std_command(&invocation), stdin.map_or(Input::Nothing, |bytes| Input::Bytes(bytes.to_vec())), seconds)
+    }
+}
+
+// ---------------------------------------------------------------- private state
+
+/// A stack that is up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stack {
+    pub chat: String,
+    pub name: String,
+    pub project: String,
+    pub digest: String,
+    pub file: String,
+    pub services: Vec<String>,
+}
+
+/// A checked stack waiting for its revision to be applied.
+#[derive(Clone, Debug)]
+struct Pending {
+    stack: Stack,
+    /// The top-level `volumes:` as S7.15 `declare` takes them.
+    decls: Value,
+    /// What `strip_limits` took out, for the watchdog (S8.31).
+    watched: Value,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Ledger {
+    up: BTreeMap<String, Stack>,
+    #[serde(skip)]
+    pending: BTreeMap<String, Pending>,
+}
+
+fn key(chat: &str, name: &str) -> String {
+    format!("{chat}\n{name}")
+}
+
+/// Stacks that are up, plus their checked copies under `root` (never in a sandbox).
+pub struct Stacks {
+    root: PathBuf,
+    ledger: Mutex<Ledger>,
+}
+
+#[allow(clippy::disallowed_methods)] // small files; callers use spawn_blocking
+impl Stacks {
+    /// An unreadable ledger is an error, never an empty start: that would forget owned stacks.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, String> {
+        let root = root.into();
+        let ledger = match std::fs::read_to_string(root.join("stacks.json")) {
+            Ok(text) => serde_json::from_str(&text).map_err(|error| format!("stack ledger is unreadable ({error}); nothing was changed"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ledger::default(),
+            Err(error) => return Err(format!("stack ledger: {error}")),
+        };
+        Ok(Self { root, ledger: Mutex::new(ledger) })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn save(&self, ledger: &Ledger) -> Result<(), String> {
+        std::fs::create_dir_all(&self.root).map_err(|error| error.to_string())?;
+        let text = serde_json::to_string_pretty(ledger).map_err(|error| error.to_string())?;
+        let path = self.root.join("stacks.json");
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|error| format!("stack ledger: {error}"))
+    }
+
+    fn checked_path(&self, digest: &str) -> PathBuf {
+        self.root.join("checked").join(format!("{digest}.json"))
+    }
+
+    /// Stores the checked copy once, read-only; its name is its SHA-256.
+    pub fn store_checked(&self, model: &Value) -> Result<String, String> {
+        let text = serde_json::to_string(model).map_err(|error| error.to_string())?;
+        let digest = hex(&Sha256::digest(text.as_bytes()));
+        let path = self.checked_path(&digest);
+        if path.is_file() {
+            self.read_checked(&digest)?;
+            return Ok(digest);
+        }
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|error| format!("checked copy: {error}"))?;
+        if let Ok(meta) = std::fs::metadata(&path) {
+            let mut permissions = meta.permissions();
+            permissions.set_readonly(true);
+            let _ = std::fs::set_permissions(&path, permissions);
+        }
+        Ok(digest)
+    }
+
+    /// The checked copy, refused when it no longer matches its digest.
+    pub fn read_checked(&self, digest: &str) -> Result<String, String> {
+        let changed = || "The checked copy of this stack changed; call sandbox_stack_up(file, name) again.".to_string();
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(changed());
+        }
+        let text = std::fs::read_to_string(self.checked_path(digest)).map_err(|_| changed())?;
+        if hex(&Sha256::digest(text.as_bytes())) != digest {
+            return Err(changed());
+        }
+        Ok(text)
+    }
+
+    pub fn mine(&self, chat: &str) -> Vec<Stack> {
+        self.lock().up.values().filter(|stack| stack.chat == chat).cloned().collect()
+    }
+
+    pub fn get(&self, chat: &str, name: &str) -> Option<Stack> {
+        self.lock().up.get(&key(chat, name)).cloned()
+    }
+
+    pub fn record_up(&self, stack: Stack) -> Result<(), String> {
+        let mut ledger = self.lock();
+        ledger.up.insert(key(&stack.chat, &stack.name), stack);
+        self.save(&ledger)
+    }
+
+    pub fn forget(&self, chat: &str, name: &str) -> Result<(), String> {
+        let mut ledger = self.lock();
+        ledger.up.remove(&key(chat, name));
+        self.save(&ledger)
+    }
+
+    fn hold(&self, revision: &str, pending: Pending) {
+        self.lock().pending.insert(revision.to_string(), pending);
+    }
+
+    fn pending(&self, revision: &str) -> Option<Pending> {
+        self.lock().pending.get(revision.trim()).cloned()
+    }
+
+    fn drop_pending(&self, revision: &str) {
+        self.lock().pending.remove(revision.trim());
+    }
+}
+
+// ---------------------------------------------------------------- the checked model
+
+/// `services.*.build` runs nothing here: a service needs its image built first
+/// (`sandbox_image_build`, S7.21), and nothing is pulled or built implicitly.
+// ponytail: build sections are refused unless they name an image; resolve S7.22/S7.23 pinned
+// build tags here once those land.
+fn pin_images(model: &mut Value) -> Result<(), String> {
+    for (name, service) in model.get_mut("services").and_then(Value::as_object_mut).into_iter().flatten() {
+        let Some(service) = service.as_object_mut() else { continue };
+        let has_image = service.get("image").and_then(Value::as_str).is_some_and(|image| !image.is_empty());
+        if service.remove("build").is_some() && !has_image {
+            return Err(format!("Service {name} builds an image: build it first with sandbox_image_build and name it in `image`."));
+        }
+        if !has_image {
+            return Err(format!("Service {name} has no image."));
+        }
+        service.insert("pull_policy".into(), "never".into());
+    }
+    Ok(())
+}
+
+/// The top-level `volumes:` as S7.15 `declare` takes them (labels only).
+fn volume_decls(model: &Value) -> Value {
+    let mut out = Map::new();
+    for (key, def) in model.get("volumes").and_then(Value::as_object).into_iter().flatten() {
+        let mut kept = Map::new();
+        if let Some(labels) = def.get("labels") {
+            kept.insert("labels".into(), labels.clone());
+        }
+        out.insert(key.clone(), Value::Object(kept));
+    }
+    Value::Object(out)
+}
+
+/// Each named volume becomes S7.15's stable engine volume, so `down` and a new `up` keep it.
+fn attach_volumes(model: &mut Value, chat: &str, stack: &str) {
+    let Some(defs) = model.get_mut("volumes").and_then(Value::as_object_mut) else { return };
+    for (name, def) in defs.iter_mut() {
+        let engine = volumes::engine_name(&VolumeKey { chat: chat.into(), project: stack.into(), name: name.clone() });
+        *def = json!({"external": true, "name": engine});
+    }
+}
+
+/// The networks this sandbox joined (S7.7), external in the model and on every service.
+fn attach_networks(model: &mut Value, joined: &[String]) {
+    if joined.is_empty() {
+        return;
+    }
+    let ids: Vec<String> = joined.iter().map(|name| networks::network_id(name)).collect();
+    if !model.get("networks").is_some_and(Value::is_object) {
+        model["networks"] = json!({});
+    }
+    for id in &ids {
+        model["networks"][id] = json!({"external": true, "name": id});
+    }
+    for service in model.get_mut("services").and_then(Value::as_object_mut).into_iter().flatten().map(|(_, s)| s) {
+        if !service.get("networks").is_some_and(Value::is_object) {
+            service["networks"] = json!({"default": null});
+        }
+        for id in &ids {
+            service["networks"][id] = Value::Null;
+        }
+    }
+}
+
+fn service_names(model: &Value) -> Vec<String> {
+    model.get("services").and_then(Value::as_object).map(|services| services.keys().cloned().collect()).unwrap_or_default()
+}
+
+/// (service, named volume) pairs the checked model mounts.
+fn mounts(model: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (service, def) in model.get("services").and_then(Value::as_object).into_iter().flatten() {
+        for volume in def.get("volumes").and_then(Value::as_array).into_iter().flatten() {
+            if volume["type"] == "volume" {
+                if let Some(source) = volume["source"].as_str() {
+                    out.push((service.clone(), source.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `docker-compose ps --format json`: one JSON object per line (S1.9); an array is read too.
+pub fn parse_ps(text: &str) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        match serde_json::from_str::<Value>(line) {
+            Ok(Value::Array(items)) => rows.extend(items),
+            Ok(row @ Value::Object(_)) => rows.push(row),
+            _ => {}
+        }
+    }
+    rows.iter()
+        .map(|row| {
+            let mut ports: Vec<(u64, u64, String)> = row["Publishers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["PublishedPort"].as_u64().filter(|port| *port > 0).map(|port| (port, p["TargetPort"].as_u64().unwrap_or(0), p["Protocol"].as_str().unwrap_or("tcp").to_string())))
+                .collect();
+            ports.sort();
+            ports.dedup(); // IPv4 and IPv6 list each port twice
+            json!({
+                "service": row["Service"], "state": row["State"], "health": row["Health"],
+                "ports": ports.iter().map(|(port, target, protocol)| json!({"port": port, "target": target, "protocol": protocol})).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- the tools
+
+/// Everything one call needs, handed in by the tool's wiring.
+pub struct Ctx<'a> {
+    pub me: &'a Caller,
+    pub sandbox: &'a Path,
+    pub feed: &'a dyn Feed,
+    pub previews: &'a Previews,
+    pub volumes: &'a Volumes,
+    pub stacks: &'a Stacks,
+    pub runner: &'a dyn Runner,
+    pub caps: CapsLevel,
+    /// S6.12's per-container cap, filled in at caps level `each`.
+    pub cap_mb: u64,
+    pub now_ms: u64,
+}
+
+impl Ctx<'_> {
+    fn now_s(&self) -> u64 {
+        self.now_ms / 1000
+    }
+}
+
+/// `file` (sandbox-relative) as a real path inside the sandbox.
+fn inside_sandbox(sandbox: &Path, file: &str) -> Result<PathBuf, String> {
+    let given = Path::new(file.trim());
+    let bad = file.trim().is_empty() || given.is_absolute() || file.contains(':') || file.split(['/', '\\']).any(|part| part == "..");
+    let real = norm(&sandbox.join(given));
+    if bad || !real.starts_with(norm(sandbox)) {
+        return Err(format!("file must be a compose file inside this chat's sandbox, like work/compose.yaml: {file}"));
+    }
+    if !real.is_file() {
+        return Err(format!("No compose file at {file}."));
+    }
+    Ok(real)
+}
+
+/// `sandbox_stack_up(file, name, revision="")`.
+pub fn stack_up(ctx: &Ctx, file: &str, name: &str, revision: &str) -> Value {
+    let name = name.trim();
+    if !stack_name_ok(name) {
+        return failed("name must be 1-31 lowercase letters, digits or -, starting with a letter or digit.", "bad_name");
+    }
+    if ctx.stacks.mine(&ctx.me.chat).iter().filter(|stack| stack.name != name).count() >= MAX_STACKS {
+        return failed("A chat runs at most 4 stacks; take one down with sandbox_stack_down first.", "too_many_stacks");
+    }
+    let project = project_name(&ctx.me.chat, name);
+    if revision.trim().is_empty() { check(ctx, file, name, &project) } else { apply(ctx, name, &project, revision) }
+}
+
+fn check(ctx: &Ctx, file: &str, name: &str, project: &str) -> Value {
+    let path = match inside_sandbox(ctx.sandbox, file) {
+        Ok(path) => path,
+        Err(why) => return failed(&why, "bad_file"),
+    };
+    let model: Value = match ctx.runner.resolve(&path, project).and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string())) {
+        Ok(model) => model,
+        Err(why) => return failed(&format!("The compose file didn't resolve: {why}"), "invalid_file"),
+    };
+    let joined = networks::remembered(ctx.sandbox);
+    let mut checked = match stack_check::check_compose(&model, ctx.sandbox, &joined) {
+        Ok(checked) => checked,
+        Err(why) => return failed(&why, "not_allowed"),
+    };
+    if let Err(why) = pin_images(&mut checked) {
+        return failed(&why, "needs_build");
+    }
+    let decls = volume_decls(&checked);
+    attach_volumes(&mut checked, &ctx.me.chat, name);
+    attach_networks(&mut checked, &joined);
+    // S6.14b: at `watched` the engine refuses a capped container (S1.10); the watchdog holds them.
+    let watched = if ctx.caps == CapsLevel::Watched {
+        caps::strip_limits(&mut checked)
+    } else {
+        caps::fill_mem_limits(ctx.caps, &mut checked, ctx.cap_mb);
+        json!({})
+    };
+    let digest = match ctx.stacks.store_checked(&checked) {
+        Ok(digest) => digest,
+        Err(why) => return failed(&why, "state_failed"),
+    };
+    let preview = agent_actions::preview(ctx.feed, ctx.me, ctx.previews, name, "", &[file.trim().to_string()], ctx.now_ms);
+    let Some(revision) = preview["revision"].as_str().filter(|_| preview["ok"] == true).map(str::to_string) else {
+        return preview;
+    };
+    let services = service_names(&checked);
+    let stack = Stack { chat: ctx.me.chat.clone(), name: name.into(), project: project.into(), digest, file: file.trim().into(), services: services.clone() };
+    ctx.stacks.hold(&revision, Pending { stack, decls, watched: watched.clone() });
+    json!({
+        "ok": true, "stack": name, "revision": revision, "expires_ms": preview["expires_ms"], "services": services,
+        "watched_limits": watched, "next": format!("sandbox_stack_up(file, name, revision=\"{revision}\")"),
+    })
+}
+
+fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str) -> Value {
+    let me = ctx.me;
+    let exists = ctx.feed.resources().iter().any(|r| r.owner_chat == me.chat && (r.project.is_empty() || r.project == me.project) && r.kind == "service" && r.name == name);
+    let preview = match agent_actions::preflight(ctx.feed, me, ctx.previews, revision, if exists { "rebuild" } else { "create" }, ctx.now_ms) {
+        Ok(preview) => preview,
+        Err(why) => return why,
+    };
+    let Some(pending) = ctx.stacks.pending(revision).filter(|p| p.stack.chat == me.chat && p.stack.name == name && preview.service == name) else {
+        return failed("No checked stack for that revision; call sandbox_stack_up(file, name) again.", "not_found");
+    };
+    let checked = match ctx.stacks.read_checked(&pending.stack.digest) {
+        Ok(text) => text,
+        Err(why) => return failed(&why, "checked_copy_changed"),
+    };
+    if let Err(why) = ctx.volumes.declare(&me.chat, name, volumes::Kind::Volume, &pending.decls, ctx.now_s()) {
+        return failed(&why, "volumes_refused");
+    }
+    let args: Vec<String> = ["-p", project, "-f", "-", "up", "-d", "--no-build", "--pull", "never", "--remove-orphans"].map(str::to_string).to_vec();
+    if let Err(why) = ctx.runner.compose(&args, Some(checked.as_bytes()), UP_SECONDS) {
+        return failed(&format!("docker-compose up failed: {why}"), "up_failed");
+    }
+    let model: Value = serde_json::from_str(&checked).unwrap_or_default();
+    for (service, volume) in mounts(&model) {
+        let _ = ctx.volumes.mount(&me.chat, name, &volume, &format!("{project}-{service}"), name, ctx.now_s());
+    }
+    ctx.stacks.drop_pending(revision);
+    if let Err(why) = ctx.stacks.record_up(pending.stack) {
+        return failed(&why, "state_failed");
+    }
+    let services = ps(ctx.runner, project).unwrap_or_default();
+    json!({"ok": true, "stack": name, "revision": revision.trim(), "services": services, "watched_limits": pending.watched})
+}
+
+fn ps(runner: &dyn Runner, project: &str) -> Result<Vec<Value>, String> {
+    let args: Vec<String> = ["-p", project, "ps", "--all", "--format", "json"].map(str::to_string).to_vec();
+    runner.compose(&args, None, QUICK_SECONDS).map(|text| parse_ps(&text))
+}
+
+/// `down` without `-v`: containers and the stack's network go, named data stays (S7.15).
+fn take_down(runner: &dyn Runner, stack: &Stack) -> Result<(), String> {
+    let args: Vec<String> = ["-p", stack.project.as_str(), "down", "--remove-orphans"].map(str::to_string).to_vec();
+    runner.compose(&args, None, QUICK_SECONDS).map(|_| ())
+}
+
+/// `sandbox_stack_down(name)`.
+pub fn stack_down(ctx: &Ctx, name: &str) -> Value {
+    let Some(stack) = ctx.stacks.get(&ctx.me.chat, name.trim()) else {
+        return failed(&format!("No stack '{}' in this chat.", name.trim()), "not_found");
+    };
+    if let Err(why) = take_down(ctx.runner, &stack) {
+        return failed(&format!("docker-compose down failed: {why}"), "down_failed");
+    }
+    let _ = ctx.volumes.down(&ctx.me.chat, &stack.name, ctx.now_s());
+    if let Err(why) = ctx.stacks.forget(&ctx.me.chat, &stack.name) {
+        return failed(&why, "state_failed");
+    }
+    let kept: Vec<String> = ctx.volumes.list(&ctx.me.chat).into_iter().filter(|v| v.key.project == stack.name).map(|v| v.key.name).collect();
+    json!({"ok": true, "stack": stack.name, "kept_volumes": kept})
+}
+
+/// `sandbox_stack_logs(name, service="", lines=200)`: the last lines, cut at 20,000 characters.
+pub fn stack_logs(ctx: &Ctx, name: &str, service: &str, lines: u32) -> Value {
+    let Some(stack) = ctx.stacks.get(&ctx.me.chat, name.trim()) else {
+        return failed(&format!("No stack '{}' in this chat.", name.trim()), "not_found");
+    };
+    let service = service.trim();
+    if !service.is_empty() && !stack.services.iter().any(|s| s == service) {
+        return failed(&format!("The stack '{}' has no service '{service}'.", stack.name), "not_found");
+    }
+    let lines = if lines == 0 { DEFAULT_LINES } else { lines.min(MAX_LINES) };
+    let mut args: Vec<String> = ["-p", stack.project.as_str(), "logs", "--no-color", "--tail"].map(str::to_string).to_vec();
+    args.push(lines.to_string());
+    if !service.is_empty() {
+        args.push(service.into());
+    }
+    match ctx.runner.compose(&args, None, QUICK_SECONDS) {
+        Ok(text) => json!({"ok": true, "stack": stack.name, "service": service, "lines": lines, "logs": tail_chars(&text, LOG_CHARS), "cut": text.chars().count() > LOG_CHARS}),
+        Err(why) => failed(&format!("docker-compose logs failed: {why}"), "logs_failed"),
+    }
+}
+
+/// A sandbox clear: takes down the stacks this chat verifiably owns (never `-v`) and retains
+/// their named volumes for the owner.
+pub fn clear(chat: &str, stacks: &Stacks, volumes: &Volumes, runner: &dyn Runner, now_s: u64) -> Value {
+    let mut taken = Vec::new();
+    let mut failures = Vec::new();
+    for stack in stacks.mine(chat).into_iter().filter(|stack| stack.chat == chat && stack.project == project_name(chat, &stack.name)) {
+        match take_down(runner, &stack) {
+            Ok(()) => {
+                let _ = stacks.forget(chat, &stack.name);
+                taken.push(stack.name);
+            }
+            Err(why) => failures.push(json!({"stack": stack.name, "error": why})),
+        }
+    }
+    let kept = volumes.clear(chat, now_s).unwrap_or_else(|why| json!({"error": why}));
+    json!({"ok": failures.is_empty(), "taken_down": taken, "failed": failures, "volumes": kept})
+}
+
+/// The three tools' input schemas, for the tool contract and the catalog.
+pub fn schemas() -> Value {
+    let text = |what: &str| json!({"type": "string", "description": what});
+    json!({
+        "sandbox_stack_up": {"type": "object", "required": ["file", "name"], "properties": {
+            "file": text("The compose file inside this chat's sandbox, like work/compose.yaml."),
+            "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,30}$", "description": "The stack's name; at most 4 stacks per chat."},
+            "revision": text("Leave empty to check the file; then pass the revision it gave to start the stack."),
+            "pretty": {"type": "boolean"},
+        }},
+        "sandbox_stack_down": {"type": "object", "required": ["name"], "properties": {
+            "name": text("The stack to take down. Named volumes keep their data."),
+            "pretty": {"type": "boolean"},
+        }},
+        "sandbox_stack_logs": {"type": "object", "required": ["name"], "properties": {
+            "name": text("The stack."),
+            "service": text("One service of the stack; empty for all."),
+            "lines": {"type": "integer", "minimum": 1, "maximum": MAX_LINES, "default": DEFAULT_LINES},
+            "pretty": {"type": "boolean"},
+        }},
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::super::super::agent_reads::Resource;
+    use super::*;
+
+    const CHAT: &str = "chat-a";
+
+    struct FakeFeed(Mutex<Vec<Resource>>);
+    impl Feed for FakeFeed {
+        fn resources(&self) -> Vec<Resource> {
+            self.0.lock().unwrap().clone()
+        }
+        fn jobs(&self) -> Vec<super::super::super::agent_reads::Job> {
+            Vec::new()
+        }
+        fn events(&self) -> Vec<super::super::super::agent_reads::Event> {
+            Vec::new()
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeRunner {
+        resolved: String,
+        resolve_error: Option<String>,
+        ps: String,
+        logs: String,
+        resolves: Mutex<Vec<PathBuf>>,
+        calls: Mutex<Vec<(Vec<String>, Option<Vec<u8>>)>>,
+    }
+
+    impl Runner for FakeRunner {
+        fn resolve(&self, file: &Path, _project: &str) -> Result<String, String> {
+            self.resolves.lock().unwrap().push(file.to_path_buf());
+            match &self.resolve_error {
+                Some(why) => Err(why.clone()),
+                None => Ok(self.resolved.clone()),
+            }
+        }
+        fn compose(&self, args: &[String], stdin: Option<&[u8]>, _seconds: u64) -> Result<String, String> {
+            self.calls.lock().unwrap().push((args.to_vec(), stdin.map(<[u8]>::to_vec)));
+            Ok(if args.iter().any(|a| a == "ps") { self.ps.clone() } else if args.iter().any(|a| a == "logs") { self.logs.clone() } else { String::new() })
+        }
+    }
+
+    impl FakeRunner {
+        fn calls(&self) -> Vec<(Vec<String>, Option<Vec<u8>>)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    struct World {
+        sandbox: PathBuf,
+        feed: FakeFeed,
+        previews: Previews,
+        volumes: Volumes,
+        stacks: Stacks,
+        me: Caller,
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-stacks-{tag}-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(dir.join("sandbox").join("work")).unwrap();
+        std::fs::write(dir.join("sandbox").join("work").join("compose.yaml"), "services: {}\n").unwrap();
+        dir
+    }
+
+    fn world(tag: &str) -> World {
+        let dir = scratch(tag);
+        World {
+            sandbox: dir.join("sandbox"),
+            feed: FakeFeed(Mutex::new(Vec::new())),
+            previews: Previews::default(),
+            volumes: Volumes::in_memory(),
+            stacks: Stacks::open(dir.join("state")).unwrap(),
+            me: Caller { chat: CHAT.into(), project: "p".into() },
+        }
+    }
+
+    fn ctx<'a>(w: &'a World, runner: &'a FakeRunner, caps: CapsLevel) -> Ctx<'a> {
+        Ctx { me: &w.me, sandbox: &w.sandbox, feed: &w.feed, previews: &w.previews, volumes: &w.volumes, stacks: &w.stacks, runner, caps, cap_mb: 512, now_ms: 1_000_000 }
+    }
+
+    /// `config --format json` of a web, api and db stack.
+    fn shop() -> String {
+        let p = project_name(CHAT, "shop");
+        json!({
+            "name": p,
+            "services": {
+                "web": {"image": "nginx:1.27", "ports": [{"mode": "ingress", "target": 80, "published": "8080", "protocol": "tcp"}]},
+                "api": {"image": "ducky-1234/api:latest", "build": {"context": "."}, "depends_on": {"db": {"condition": "service_started", "required": true}}},
+                "db": {"image": "postgres:16", "mem_limit": "268435456", "volumes": [{"type": "volume", "source": "data", "target": "/var/lib/postgresql/data", "volume": {}}]},
+            },
+            "volumes": {"data": {"name": format!("{p}_data")}},
+        })
+        .to_string()
+    }
+
+    fn runner() -> FakeRunner {
+        FakeRunner { resolved: shop(), ..FakeRunner::default() }
+    }
+
+    fn up(w: &World, r: &FakeRunner) -> Value {
+        let first = stack_up(&ctx(w, r, CapsLevel::Total), "work/compose.yaml", "shop", "");
+        assert_eq!(first["ok"], true, "{first}");
+        let revision = first["revision"].as_str().unwrap().to_string();
+        stack_up(&ctx(w, r, CapsLevel::Total), "work/compose.yaml", "shop", &revision)
+    }
+
+    #[test]
+    fn config_is_resolved_where_only_the_sandbox_is_visible() {
+        let vm = VmBox { podman: "podman".into(), podman_env: vec![], container: "ducky-c1".into(), host_root: PathBuf::from("/sb/c1"), box_root: "/sandbox".into() };
+        let base = vec![("DOCKER_HOST".to_string(), "unix:///elsewhere.sock".to_string())];
+        let file = Path::new("/sb/c1/work/compose.yaml");
+        let (command, stdin) = resolve_command(&Isolation::Box(vm), Path::new("dc"), Path::new("/tools/linux/docker-compose"), &base, Path::new("/sb/c1"), file, "ducky-x-shop").unwrap();
+        let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(&args[..5], &["exec", "-i", "-w", "/sandbox/work", "ducky-c1"]);
+        assert_eq!(&args[9..], &["-p", "ducky-x-shop", "-f", "/sandbox/work/compose.yaml", "config", "--format", "json"], "the box's view of the file");
+        assert_eq!(stdin, Some(PathBuf::from("/tools/linux/docker-compose")));
+        assert!(!command.get_envs().any(|(k, _)| k == "DOCKER_HOST"));
+
+        let guest = Guest::Lima { limactl: "/t/limactl".into(), lima_home: "/h/.ducky-lima".into(), instance: "ducky".into() };
+        let (command, _) = resolve_command(&Isolation::Lima(guest), Path::new("dc"), Path::new("dc-linux"), &base, Path::new("/sb/c1"), file, "p").unwrap();
+        let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(&args[..2], &["shell", "ducky"]);
+        assert!(!args.iter().any(|a| a.contains("DOCKER_HOST")), "config never gets the API address");
+        assert!(!command.get_envs().any(|(k, _)| k == "DOCKER_HOST"));
+
+        // Native walls: the config run goes through the walls' wrapper.
+        let source = include_str!("stacks.rs");
+        let walls_arm = &source[source.find("Isolation::Walls => {").unwrap()..source.find("Isolation::Box(vm) => {").unwrap()];
+        assert!(walls_arm.contains("walls::command(") && walls_arm.contains("compose::config("));
+    }
+
+    #[test]
+    fn the_checked_copy_runs_unchanged_never_the_agents_file() {
+        let w = world("copy");
+        let r = runner();
+        let first = stack_up(&ctx(&w, &r, CapsLevel::Total), "work/compose.yaml", "shop", "");
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(r.resolves.lock().unwrap()[0], norm(&w.sandbox.join("work/compose.yaml")));
+        // The agent rewrites its file after the check: nothing changes.
+        std::fs::write(w.sandbox.join("work/compose.yaml"), "services: {evil: {privileged: true}}").unwrap();
+        let revision = first["revision"].as_str().unwrap();
+        let done = stack_up(&ctx(&w, &r, CapsLevel::Total), "work/compose.yaml", "shop", revision);
+        assert_eq!(done["ok"], true, "{done}");
+        let calls = r.calls();
+        let (args, stdin) = calls.iter().find(|(args, _)| args.contains(&"up".to_string())).unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["-f", "-"]), "fed on stdin: {args:?}");
+        for flag in ["--no-build", "--pull", "never", "-d"] {
+            assert!(args.iter().any(|a| a == flag), "{flag}");
+        }
+        let model: Value = serde_json::from_slice(stdin.as_ref().unwrap()).unwrap();
+        assert!(model["services"].get("evil").is_none());
+        assert_eq!(model["services"]["web"]["ports"][0]["host_ip"], "127.0.0.1", "S7.4's checked copy");
+        assert!(model["services"]["api"].get("build").is_none(), "no implicit build");
+        assert_eq!(model["services"]["api"]["pull_policy"], "never");
+        let engine = volumes::engine_name(&VolumeKey { chat: CHAT.into(), project: "shop".into(), name: "data".into() });
+        assert_eq!(model["volumes"]["data"], json!({"external": true, "name": engine}));
+
+        // A checked copy that changed on disk is refused.
+        let w2 = world("tamper");
+        let first = stack_up(&ctx(&w2, &r, CapsLevel::Total), "work/compose.yaml", "shop", "");
+        let digest = w2.stacks.lock().pending.values().next().unwrap().stack.digest.clone();
+        let path = w2.stacks.checked_path(&digest);
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&path, perms).unwrap();
+        std::fs::write(&path, "{\"services\":{}}").unwrap();
+        let refused = stack_up(&ctx(&w2, &r, CapsLevel::Total), "work/compose.yaml", "shop", first["revision"].as_str().unwrap());
+        assert_eq!(refused["code"], "checked_copy_changed");
+    }
+
+    #[test]
+    fn an_invalid_file_is_refused() {
+        let w = world("file");
+        let r = runner();
+        for bad in ["../other/compose.yaml", "/etc/compose.yaml", "C:/x/compose.yaml", "", "work/missing.yaml"] {
+            assert_eq!(stack_up(&ctx(&w, &r, CapsLevel::Total), bad, "shop", "")["code"], "bad_file", "{bad}");
+        }
+        let broken = FakeRunner { resolve_error: Some("yaml: line 3: mapping values are not allowed".into()), ..FakeRunner::default() };
+        assert_eq!(stack_up(&ctx(&w, &broken, CapsLevel::Total), "work/compose.yaml", "shop", "")["code"], "invalid_file");
+        let privileged = FakeRunner { resolved: json!({"name": project_name(CHAT, "shop"), "services": {"x": {"image": "a", "privileged": true}}}).to_string(), ..FakeRunner::default() };
+        let refused = stack_up(&ctx(&w, &privileged, CapsLevel::Total), "work/compose.yaml", "shop", "");
+        assert_eq!(refused["code"], "not_allowed");
+        assert!(refused["error"].as_str().unwrap().contains("privileged"));
+        let builds = FakeRunner { resolved: json!({"name": "x", "services": {"x": {"build": {"context": "."}}}}).to_string(), ..FakeRunner::default() };
+        assert_eq!(stack_up(&ctx(&w, &builds, CapsLevel::Total), "work/compose.yaml", "x", "")["code"], "needs_build");
+        assert!(r.calls().is_empty(), "nothing ran");
+    }
+
+    #[test]
+    fn an_invalid_name_is_refused() {
+        for good in ["shop", "a", "web-2", "0x", &"a".repeat(31)] {
+            assert!(stack_name_ok(good), "{good}");
+        }
+        for bad in ["", "-shop", "Shop", "shop_db", "shop.db", "a/b", &"a".repeat(32), "shop "] {
+            assert!(!stack_name_ok(bad), "{bad}");
+        }
+        let w = world("name");
+        let r = runner();
+        assert_eq!(stack_up(&ctx(&w, &r, CapsLevel::Total), "work/compose.yaml", "My Shop", "")["code"], "bad_name");
+        assert_ne!(project_name("chat-a", "shop"), project_name("chat-b", "shop"));
+    }
+
+    #[test]
+    fn a_fifth_stack_is_refused() {
+        let w = world("five");
+        let r = runner();
+        for n in 0..MAX_STACKS {
+            let name = format!("s{n}");
+            w.stacks.record_up(Stack { chat: CHAT.into(), project: project_name(CHAT, &name), name, digest: String::new(), file: String::new(), services: vec![] }).unwrap();
+        }
+        assert_eq!(stack_up(&ctx(&w, &r, CapsLevel::Total), "work/compose.yaml", "shop", "")["code"], "too_many_stacks");
+        // Re-applying one of the four is not a fifth.
+        let again = FakeRunner { resolved: shop().replace(&project_name(CHAT, "shop"), &project_name(CHAT, "s0")), ..FakeRunner::default() };
+        assert_eq!(stack_up(&ctx(&w, &again, CapsLevel::Total), "work/compose.yaml", "s0", "")["ok"], true);
+    }
+
+    #[test]
+    fn data_is_kept_on_down_and_clear() {
+        let w = world("data");
+        let r = runner();
+        assert_eq!(up(&w, &r)["ok"], true);
+        let data = w.volumes.access(CHAT, "shop", "data").unwrap();
+        assert!(!data.mounts.is_empty());
+        let down = stack_down(&ctx(&w, &r, CapsLevel::Total), "shop");
+        assert_eq!(down["ok"], true, "{down}");
+        assert_eq!(down["kept_volumes"], json!(["data"]));
+        let calls = r.calls();
+        let (args, _) = calls.iter().find(|(args, _)| args.contains(&"down".to_string())).unwrap();
+        assert!(!args.iter().any(|a| a == "-v" || a == "--volumes" || a == "--rmi"), "{args:?}");
+        assert!(w.volumes.access(CHAT, "shop", "data").is_ok(), "data stays attached to the project");
+        assert!(w.stacks.get(CHAT, "shop").is_none());
+
+        // clear: only verified owned stacks go, volumes are retained.
+        assert_eq!(up(&w, &r)["ok"], true);
+        let forged = Stack { chat: CHAT.into(), name: "other".into(), project: "someone-elses-project".into(), digest: String::new(), file: String::new(), services: vec![] };
+        w.stacks.record_up(forged).unwrap();
+        let before = r.calls().len();
+        let cleared = clear(CHAT, &w.stacks, &w.volumes, &r, 5);
+        assert_eq!(cleared["taken_down"], json!(["shop"]));
+        let downs: Vec<Vec<String>> = r.calls()[before..].iter().map(|(args, _)| args.clone()).collect();
+        assert_eq!(downs.len(), 1);
+        assert!(!downs[0].iter().any(|a| a == "someone-elses-project" || a == "-v"));
+        assert_eq!(w.volumes.access(CHAT, "shop", "data").unwrap().state, volumes::State::Retained);
+    }
+
+    #[test]
+    fn service_logs_are_cut_at_20000_characters() {
+        let w = world("logs");
+        let r = FakeRunner { logs: "x".repeat(30_000) + "END", ..runner() };
+        assert_eq!(up(&w, &r)["ok"], true);
+        let logs = stack_logs(&ctx(&w, &r, CapsLevel::Total), "shop", "db", 0);
+        assert_eq!(logs["ok"], true, "{logs}");
+        assert_eq!(logs["logs"].as_str().unwrap().chars().count(), LOG_CHARS);
+        assert!(logs["logs"].as_str().unwrap().ends_with("END"), "the newest lines are kept");
+        assert_eq!(logs["cut"], true);
+        let calls = r.calls();
+        let (args, _) = calls.iter().rev().find(|(args, _)| args.contains(&"logs".to_string())).unwrap();
+        assert!(args.ends_with(&["--tail".to_string(), "200".into(), "db".into()]), "{args:?}");
+        assert_eq!(stack_logs(&ctx(&w, &r, CapsLevel::Total), "shop", "nope", 10)["code"], "not_found");
+        assert_eq!(stack_logs(&ctx(&w, &r, CapsLevel::Total), "gone", "", 10)["code"], "not_found");
+    }
+
+    #[test]
+    fn ps_output_is_read_one_object_per_line() {
+        let text = concat!(
+            r#"{"Service":"web","State":"running","Health":"","Publishers":[{"URL":"127.0.0.1","TargetPort":80,"PublishedPort":8080,"Protocol":"tcp"},{"URL":"::1","TargetPort":80,"PublishedPort":8080,"Protocol":"tcp"}]}"#,
+            "\n",
+            r#"{"Service":"db","State":"running","Health":"healthy","Publishers":[{"URL":"","TargetPort":5432,"PublishedPort":0,"Protocol":"tcp"}]}"#,
+            "\n\n"
+        );
+        let rows = parse_ps(text);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["service"], "web");
+        assert_eq!(rows[0]["ports"], json!([{"port": 8080, "target": 80, "protocol": "tcp"}]));
+        assert_eq!(rows[1]["health"], "healthy");
+        assert_eq!(rows[1]["ports"], json!([]), "an unpublished port is not listed");
+        assert_eq!(parse_ps(r#"[{"Service":"a","State":"exited"}]"#)[0]["state"], "exited");
+
+        let w = world("ps");
+        let r = FakeRunner { ps: text.into(), ..runner() };
+        let done = up(&w, &r);
+        assert_eq!(done["services"][0]["ports"][0]["port"], 8080);
+    }
+
+    #[test]
+    fn a_stale_revision_is_refused_by_preflight() {
+        let w = world("stale");
+        let r = runner();
+        let first = stack_up(&ctx(&w, &r, CapsLevel::Total), "work/compose.yaml", "shop", "");
+        let revision = first["revision"].as_str().unwrap().to_string();
+        // Something next to it changed since the check.
+        w.feed.0.lock().unwrap().push(Resource { kind: "service".into(), name: "other".into(), owner_chat: CHAT.into(), generation: 3, ..Resource::default() });
+        let refused = stack_up(&ctx(&w, &r, CapsLevel::Total), "work/compose.yaml", "shop", &revision);
+        assert_eq!(refused["code"], "preview_stale", "{refused}");
+        assert!(!r.calls().iter().any(|(args, _)| args.contains(&"up".to_string())));
+        // Another chat's revision, or an unknown one, is not found.
+        let them = Caller { chat: "chat-b".into(), project: "p".into() };
+        let theirs = Ctx { me: &them, ..ctx(&w, &r, CapsLevel::Total) };
+        assert_eq!(stack_up(&theirs, "work/compose.yaml", "shop", &revision)["code"], "not_found");
+        // Expired.
+        w.feed.0.lock().unwrap().clear();
+        let late = Ctx { now_ms: 1_000_000 + agent_actions::PREVIEW_TTL_MS + 1, ..ctx(&w, &r, CapsLevel::Total) };
+        assert_eq!(stack_up(&late, "work/compose.yaml", "shop", &revision)["code"], "preview_expired");
+        let source = include_str!("stacks.rs");
+        assert!(source.contains("agent_actions::preflight("));
+    }
+
+    #[test]
+    fn limits_are_stripped_on_a_watched_machine() {
+        let w = world("watched");
+        let r = runner();
+        let first = stack_up(&ctx(&w, &r, CapsLevel::Watched), "work/compose.yaml", "shop", "");
+        assert_eq!(first["watched_limits"]["db"]["mem_limit"], "268435456", "{first}");
+        let digest = w.stacks.lock().pending.values().next().unwrap().stack.digest.clone();
+        let model: Value = serde_json::from_str(&w.stacks.read_checked(&digest).unwrap()).unwrap();
+        assert!(model["services"]["db"].get("mem_limit").is_none(), "the engine would refuse a capped container");
+
+        // At `each`, an uncapped service gets the per-container cap instead.
+        let w = world("each");
+        stack_up(&ctx(&w, &r, CapsLevel::Each), "work/compose.yaml", "shop", "");
+        let digest = w.stacks.lock().pending.values().next().unwrap().stack.digest.clone();
+        let model: Value = serde_json::from_str(&w.stacks.read_checked(&digest).unwrap()).unwrap();
+        assert_eq!(model["services"]["web"]["mem_limit"], "512m");
+    }
+
+    #[test]
+    fn the_contract_and_catalog_list_the_three_tools() {
+        let schemas = schemas();
+        for tool in TOOLS {
+            assert_eq!(schemas[tool]["type"], "object", "{tool}");
+            assert!(schemas[tool]["required"].as_array().unwrap().contains(&json!("name")), "{tool}");
+        }
+        assert_eq!(schemas["sandbox_stack_up"]["required"], json!(["file", "name"]));
+        assert_eq!(schemas["sandbox_stack_logs"]["properties"]["lines"]["default"], DEFAULT_LINES);
+        let catalog = include_str!("../projects_skill_tests.rs");
+        let policy = include_str!("../policy.rs");
+        for tool in TOOLS {
+            assert!(catalog.contains(tool), "{tool} in the skill catalog");
+        }
+        assert!(policy.contains("sandbox_stack_up"), "the walls point agents at stacks");
+    }
+}
