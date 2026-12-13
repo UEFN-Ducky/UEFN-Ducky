@@ -1,0 +1,173 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { KubernetesPane, MAX_LOG_LINES, budgetShortfall, type KubeApi, type KubeOverview } from "./KubernetesPane";
+
+afterEach(cleanup);
+
+const base = (over: Partial<KubeOverview> = {}): KubeOverview => ({
+  mode: "files",
+  machine: "ready",
+  cluster: null,
+  required: { memory_mb: 4096, cpus: 2 },
+  budget: { kind: "clusters", auto: true, memory_mb: 4096, cpus: 2 },
+  supports: ["cluster_start", "cluster_stop", "cluster_remove", "apply", "workload_stop", "image_load", "logs"],
+  unsupported: [{ feature: "LoadBalancer services", reason: "no external load balancer" }],
+  workloads: [
+    {
+      id: "w1",
+      namespace: "default",
+      kind: "Deployment",
+      name: "web",
+      project: "shop",
+      rollout: { desired: 2, ready: 1, updated: 2 },
+      pods: [
+        { id: "p1", name: "web-a", namespace: "default", state: "running", restarts: 0, events: ["Started"], meter: { memory_mb: 120, cpu_percent: 3, at: 1 } },
+        { id: "p2", name: "web-b", namespace: "default", state: "crashloop", restarts: 7, events: ["Back-off restarting failed container"] },
+      ],
+    },
+  ],
+  manifests: [{ path: "k8s/web.yaml", ok: true, objects: ["Deployment/web", "Service/web"], problems: [] }],
+  images: ["shop-web:dev"],
+  ...over,
+});
+
+const cluster = (over = {}) => ({
+  id: "c1",
+  name: "ducky-shop",
+  state: "running" as const,
+  owned: true,
+  memory_mb: 4096,
+  cpus: 2,
+  meter: { memory_mb: 1800, cpu_percent: 12, at: 1 },
+  discards: ["Namespaces and workloads", "Persistent volumes", "Loaded images"],
+  ...over,
+});
+
+function fakeApi(ov: KubeOverview, actionReply: Awaited<ReturnType<KubeApi["action"]>> = { ok: true, generation: 2 }) {
+  return {
+    overview: vi.fn(async () => ({ ok: true as const, generation: 1, overview: ov })),
+    action: vi.fn(async () => actionReply),
+  } satisfies KubeApi;
+}
+
+it("file-only mode shows no cluster overhead and starts nothing by itself", async () => {
+  const api = fakeApi(base());
+  render(<KubernetesPane api={api} />);
+  expect((await screen.findByTestId("kube-mode")).textContent).toBe("Kubernetes files (simulated)");
+  expect(screen.getByTestId("kube-cost").textContent).toMatch(/no cluster memory/);
+  expect(screen.getByTestId("pod-p1").textContent).toMatch(/simulated/);
+  expect(screen.queryByTestId("rollout-w1")).toBeNull();
+  expect(screen.getByRole("button", { name: "Simulate" })).toBeTruthy();
+  expect(api.action).not.toHaveBeenCalled();
+});
+
+it("start review shows the memory commitment, what works and what doesn't", async () => {
+  const api = fakeApi(base());
+  render(<KubernetesPane api={api} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Start a real cluster…" }));
+  const dlg = screen.getByRole("dialog", { name: "Start a real cluster" });
+  expect(dlg.textContent).toMatch(/4 GB/);
+  expect(dlg.textContent).toMatch(/2 cores/);
+  expect(dlg.textContent).toMatch(/Load image/);
+  expect(within(dlg).getByRole("list", { name: "Not supported" }).textContent).toMatch(/LoadBalancer/);
+  expect(api.action).not.toHaveBeenCalled();
+  fireEvent.click(within(dlg).getByRole("button", { name: "Start cluster" }));
+  await waitFor(() => expect(api.action).toHaveBeenCalledWith("cluster_start", {}, 1));
+});
+
+it("no machine: start is blocked with the fix", async () => {
+  render(<KubernetesPane api={fakeApi(base({ machine: "none", machine_fix: "Turn on Ducky's Linux VM in Settings" }))} />);
+  expect((await screen.findByTestId("kube-start-block")).textContent).toMatch(/Linux VM/);
+  expect((screen.getByRole("button", { name: "Start a real cluster…" }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+it("insufficient budget: start is blocked and the budget link navigates", async () => {
+  const ov = base({ budget: { kind: "clusters", auto: false, memory_mb: 4096, cpus: 2, used_memory_mb: 2048 } });
+  expect(budgetShortfall(ov)).toMatch(/2 GB/);
+  const nav = vi.fn();
+  render(<KubernetesPane api={fakeApi(ov)} onNavigate={nav} />);
+  expect((await screen.findByTestId("kube-start-block")).textContent).toMatch(/Clusters budget/);
+  expect((screen.getByRole("button", { name: "Start a real cluster…" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Clusters budget" }));
+  expect(nav).toHaveBeenCalledWith({ kind: "limits", budget: "clusters" });
+});
+
+it("working cluster: pods with costs, rollout, restarts, failure, bounded logs and project link", async () => {
+  const lines = Array.from({ length: MAX_LOG_LINES + 50 }, (_, i) => ({ at: i, stream: "stdout" as const, text: `line ${i}` }));
+  const api = fakeApi(base({ mode: "cluster", cluster: cluster() }), { ok: true, generation: 1, lines });
+  const nav = vi.fn();
+  render(<KubernetesPane api={api} onNavigate={nav} />);
+  expect((await screen.findByTestId("kube-mode")).textContent).toBe("Real cluster (isolated)");
+  expect(screen.getByTestId("kube-cost").textContent).toMatch(/4 GB · 2 cores · now 1.8 GB/);
+  expect(screen.getByTestId("rollout-w1").textContent).toBe("1/2 ready · 2 updated");
+  expect(screen.getByTestId("pod-p1").textContent).toMatch(/120 MB/);
+  const bad = screen.getByTestId("pod-p2");
+  expect(bad.textContent).toMatch(/crashloop/);
+  expect(bad.textContent).toMatch(/7 restarts/);
+  expect(bad.textContent).toMatch(/Back-off/);
+  fireEvent.click(within(bad).getByRole("button", { name: "Logs" }));
+  const pre = await screen.findByText(/line 249/);
+  expect(pre.textContent!.split("\n")).toHaveLength(MAX_LOG_LINES);
+  expect(pre.textContent).not.toMatch(/^line 0$/m);
+  fireEvent.click(screen.getByRole("button", { name: "shop" }));
+  expect(nav).toHaveBeenCalledWith({ kind: "project", project: "shop" });
+  fireEvent.click(screen.getByRole("button", { name: "Load image" }));
+  await waitFor(() => expect(api.action).toHaveBeenCalledWith("image_load", { image: "shop-web:dev" }, 1));
+});
+
+it("unsupported capability: its button is off and a refusal shows the fix", async () => {
+  const api = fakeApi(base({ supports: ["cluster_start"] }), {
+    ok: false,
+    code: "unsupported",
+    error: "Workloads can't start on this OS",
+    fix: "Use Ducky's Linux VM",
+  });
+  render(<KubernetesPane api={api} />);
+  expect((await screen.findByRole("button", { name: "Simulate" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByRole("button", { name: "Logs" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Start a real cluster…" }));
+  fireEvent.click(screen.getByRole("button", { name: "Start cluster" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("Workloads can't start on this OS — Use Ducky's Linux VM");
+});
+
+it("safe teardown: removal lists what is discarded and needs a review tick", async () => {
+  const api = fakeApi(base({ mode: "cluster", cluster: cluster() }));
+  render(<KubernetesPane api={api} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Remove cluster…" }));
+  const dlg = screen.getByRole("dialog", { name: "Remove cluster" });
+  expect(within(dlg).getByRole("list", { name: "Discarded" }).textContent).toMatch(/Persistent volumes/);
+  const remove = within(dlg).getByRole("button", { name: "Remove" }) as HTMLButtonElement;
+  expect(remove.disabled).toBe(true);
+  fireEvent.click(remove);
+  expect(api.action).not.toHaveBeenCalled();
+  fireEvent.click(within(dlg).getByRole("checkbox"));
+  fireEvent.click(remove);
+  await waitFor(() => expect(api.action).toHaveBeenCalledWith("cluster_remove", { target: "c1" }, 1));
+});
+
+it("another cluster: refuses it, shows no workloads and offers no actions", async () => {
+  const api = fakeApi(base({ mode: "cluster", cluster: cluster({ owned: false, name: "prod-eks" }) }));
+  render(<KubernetesPane api={api} />);
+  expect((await screen.findByRole("alert")).textContent).toMatch(/not a cluster Ducky made.*never your computer's current Kubernetes context/);
+  expect(screen.getByTestId("kube-mode").textContent).toBe("Kubernetes files (simulated)");
+  expect(screen.queryByTestId("pod-p1")).toBeNull();
+  expect(screen.queryByRole("button", { name: /Remove|Stop|Start|Simulate|Load|Logs/ })).toBeNull();
+  expect(api.action).not.toHaveBeenCalled();
+});
+
+it("stale generation refetches the overview", async () => {
+  const api = fakeApi(base({ mode: "cluster", cluster: cluster() }), { ok: false, code: "stale_generation", error: "Rows changed", generation: 5 });
+  render(<KubernetesPane api={api} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Stop cluster" }));
+  await waitFor(() => expect(api.overview).toHaveBeenCalledTimes(2));
+});
+
+it("a disconnected backend shows the refusal instead of a page", async () => {
+  const api: KubeApi = {
+    overview: async () => ({ ok: false, code: "disconnected", error: "Ducky's backend is not answering" }),
+    action: vi.fn(),
+  };
+  render(<KubernetesPane api={api} />);
+  expect((await screen.findByRole("alert")).textContent).toMatch(/not answering/);
+});
