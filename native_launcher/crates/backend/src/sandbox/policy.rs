@@ -29,8 +29,20 @@ static REFUSED: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
             "A sandbox ends at commit and push: releasing, publishing and deploying are the owner's.",
         ),
         rule(r"\bgit\s+push\b", "Push from the project (its git), never from a sandbox copy."),
+        // Only where a program stands (start, or after ; && || | ( or a line break, past
+        // NAME=value words): `cat docker-compose.yml` and `npm i dockerode` still run.
+        rule(
+            concat!(
+                r#"(?:^|[;&|(\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*["']?"#,
+                r#"(?:docker-compose|docker|podman|nerdctl|kubectl|helm|kind|minikube)(?:\.exe)?["']?(?:\s|$|[;&|)])"#,
+            ),
+            CONTAINERS,
+        ),
     ]
 });
+
+pub const CONTAINERS: &str =
+    "Ducky runs containers for you, walled: sandbox_run(image=…), sandbox_image_build, sandbox_stack_up, sandbox_kube_apply or sandbox_k8s.";
 
 /// Why `command` never runs in a sandbox, or ''.
 pub fn refusal(command: &str) -> &'static str {
@@ -66,6 +78,34 @@ mod tests {
     #[test]
     fn ordinary_work_is_allowed() {
         for command in ["npm ci", "python -m http.server 8000", "git clone https://x/y.git", "uv pip install requests", "git commit -m test"] {
+            assert_eq!(refusal(command), "", "{command} refused");
+        }
+    }
+
+    #[test]
+    fn container_tools_are_refused_with_the_tool_to_use() {
+        for command in [
+            "docker run alpine",
+            "docker compose up",
+            "docker-compose up",
+            "podman ps",
+            "kubectl get pods",
+            "helm install x",
+            "kind create cluster",
+            "cd x && docker build .",
+            "DOCKER_HOST=x docker ps",
+            "docker.exe ps",
+            "\"docker\" \"ps\"",
+            "(minikube start)",
+            "echo x | nerdctl ps",
+        ] {
+            assert_eq!(refusal(command), super::CONTAINERS, "{command}");
+        }
+    }
+
+    #[test]
+    fn words_that_only_mention_docker_are_allowed() {
+        for command in ["echo docker", "cat docker-compose.yml", "npm i dockerode", "./docker-like-tool", "git commit -m \"add kubectl docs\"", "docker-like-tool"] {
             assert_eq!(refusal(command), "", "{command} refused");
         }
     }

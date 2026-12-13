@@ -12,6 +12,9 @@ _COMMANDS = (
     "", "git status", "git push", "git push origin HEAD:main", "GIT  PUSH --force", "git -C x status", "npm publish", "cargo publish",
     "gh release create v1", "twine upload dist/*", "flyctl deploy", "vercel --prod", "vercel dev", "py marketplace_upload.py",
     "npm ci && npm test", "echo git pusher", "pip install requests", "git commit -m 'push it'", "cargo build",
+    "docker run alpine", "docker compose up", "docker-compose up", "podman ps", "kubectl get pods", "helm install x",
+    "kind create cluster", "cd x && docker build .", "DOCKER_HOST=x docker ps", "docker.exe ps", '"docker" "ps"',
+    "echo docker", "cat docker-compose.yml", "npm i dockerode", "./docker-like-tool", 'git commit -m "add kubectl docs"',
 )  # fmt: skip
 
 

@@ -33,6 +33,13 @@ _REFUSED: tuple[tuple[re.Pattern[str], str], ...] = (
      "A sandbox ends at commit and push: releasing, publishing and deploying are the owner's."),
     (re.compile(r"\bgit\s+push\b", re.I),
      "Push from the project (its git), never from a sandbox copy."),
+    # Only where a program stands (start, or after ; && || | ( or a line break, past
+    # NAME=value words): `cat docker-compose.yml` and `npm i dockerode` still run.
+    (re.compile(
+        r"""(?:^|[;&|(\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*["']?"""
+        r"""(?:docker-compose|docker|podman|nerdctl|kubectl|helm|kind|minikube)(?:\.exe)?["']?(?:\s|$|[;&|)])""", re.I),
+     "Ducky runs containers for you, walled: sandbox_run(image=…), sandbox_image_build, sandbox_stack_up, "
+     "sandbox_kube_apply or sandbox_k8s."),
 )
 
 
