@@ -7,7 +7,7 @@ import { requestOpenSandboxTab } from "../navigation/openSandboxTab";
 import { popOrigin, useDropdownDismiss, useMenuPop } from "./DropdownPanel";
 import { Icons } from "../icons/Icons";
 import type { SandboxApp as PanelSandboxApp } from "../types/panel";
-import type { SandboxWallsInfo } from "./SandboxSection";
+import { WallsFixButton, wallsFix, type SandboxWallsInfo } from "./SandboxSection";
 
 /** What a row is (S8.7): an app a sandbox launched, or a container, compose stack, Kubernetes
  * pod file or cluster it runs. Rows without `kind` are apps. */
@@ -39,7 +39,15 @@ const isApp = (a: SandboxApp) => !a.kind || a.kind === "app";
 const CLUSTER_STOP = "Removing is the only way to stop a cluster.";
 /** Running and stoppable from the menu (a cluster can only be removed). */
 const canStop = (a: SandboxApp) => a.running && a.kind !== "cluster";
-const openPort = (a: SandboxApp): number | undefined => (a.open_ports ?? a.ports ?? [])[0];
+/** The port to open from this PC: S3.7's `open_ports` (an empty list = no way in through the
+ * walls), else the app's own. None while stopped: its old port is stale. */
+const openPort = (a: SandboxApp): number | undefined => (a.running ? (a.open_ports ?? a.ports ?? [])[0] : undefined);
+/** A row the Sandbox tab's project dashboard (S8.36) shows. */
+const isProject = (a: SandboxApp) => a.kind === "stack" || a.kind === "kube";
+type Reply = { ok?: boolean; error?: string } | null | undefined;
+const failed = (r: PromiseSettledResult<Reply>) => r.status === "rejected" || r.value?.ok === false;
+const why = (r: PromiseSettledResult<Reply>) =>
+  r.status === "rejected" ? String((r.reason as Error)?.message ?? r.reason) : r.value?.error || "it failed";
 function kindLabel(a: SandboxApp): string {
   if (isApp(a)) return "";
   if (a.kind === "stack") {
@@ -103,11 +111,32 @@ export function SandboxAppsDropdown() {
   const pop = useMenuPop(open);
   const close = useCallback(() => setOpen(false), []);
   useDropdownDismiss(open, close, menuRef, triggerRef);
+  /** What the last action could not do (kept until the next action). */
+  const [problem, setProblem] = useState("");
+  // Focus goes back to the Apps button when the menu closes with focus inside it (or nowhere).
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (wasOpen.current && !open) {
+      const active = document.activeElement;
+      if (!active || active === document.body || menuRef.current?.contains(active)) triggerRef.current?.focus();
+    }
+    wasOpen.current = open;
+  }, [open]);
 
+  // Revision check: only the newest list request may set the rows, and a local change (a row
+  // removed) outdates every request still in flight, so a slow poll never brings it back.
+  // ponytail: sandbox_apps carries no generation yet; use the reply's once it does.
+  const revision = useRef(0);
   const refresh = useCallback(async () => {
-    const got = await getApi()?.sandbox_apps?.().catch(() => null);
-    if (got?.ok) setApps(got.apps ?? []);
+    const mine = ++revision.current;
+    const got = await Promise.resolve(getApi()?.sandbox_apps?.()).catch(() => null);
+    if (got?.ok && mine === revision.current) setApps(got.apps ?? []);
   }, []);
+  const dropSandboxes = (convs: string[]) => {
+    revision.current += 1;
+    setApps((prev) => prev.filter((a) => !convs.includes(a.conv_id)));
+    setSelected((prev) => new Set([...prev].filter((id) => !convs.some((c) => id.startsWith(`${c}:`)))));
+  };
 
   useEffect(() => {
     void refresh();
@@ -122,8 +151,12 @@ export function SandboxAppsDropdown() {
 
   const act = async (key: string, work: () => Promise<unknown> | undefined) => {
     setBusy(key);
+    setProblem("");
     try {
-      await work();
+      const got = (await work()) as Reply;
+      if (got && typeof got === "object" && got.ok === false) setProblem(got.error || "That didn't work.");
+    } catch (e) {
+      setProblem(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy("");
       void refresh();
@@ -137,8 +170,9 @@ export function SandboxAppsDropdown() {
     isApp(a)
       ? getApi()?.sandbox_stop_program?.(a.conv_id, a.pid)
       : (getApi() as ContainerApi | null | undefined)?.sandbox_stop_container?.(a.conv_id, a.name);
-  const openLogs = (a: SandboxApp) => {
-    requestOpenSandboxTab({ conv_id: a.conv_id, name: a.name, pane: "logs" });
+  /** The Sandbox tab on this row: its logs, or its project on the dashboard (S8.36). */
+  const openInTab = (a: SandboxApp, pane: "logs" | "stacks") => {
+    requestOpenSandboxTab({ conv_id: a.conv_id, name: a.name, pane });
     setOpen(false);
   };
   const remove = async (app: SandboxApp) => {
@@ -151,7 +185,12 @@ export function SandboxAppsDropdown() {
       confirmLabel: "Delete",
       danger: true,
     }).catch(() => false);
-    if (ok) await act(`del-${app.conv_id}`, () => getApi()?.sandbox_delete?.(app.conv_id));
+    if (!ok) return;
+    await act(`del-${app.conv_id}`, async () => {
+      const got = await getApi()?.sandbox_delete?.(app.conv_id);
+      if (got?.ok) dropSandboxes([app.conv_id]);
+      return got;
+    });
   };
 
   const removeMany = async (picked: SandboxApp[]) => {
@@ -167,18 +206,36 @@ export function SandboxAppsDropdown() {
     }).catch(() => false);
     if (!ok) return;
     // Together: a slow delete never holds up the rest, and one that fails never stops them.
-    await act("bulk", () => Promise.allSettled(convs.map((conv) => getApi()?.sandbox_delete?.(conv))));
-    setSelected(new Set());
+    // Each sandbox leaves the list (and the selection) as soon as its own delete is done;
+    // the ones that failed stay ticked for another try.
+    await act("bulk", async () => {
+      const results = await Promise.allSettled(convs.map(async (conv) => {
+        const got = (await getApi()?.sandbox_delete?.(conv)) as Reply;
+        if (got?.ok !== false) dropSandboxes([conv]);
+        return got;
+      }));
+      const bad = results.flatMap((r, i) => (failed(r) ? [`${convs[i]}: ${why(r)}`] : []));
+      if (bad.length) setProblem(`Couldn't delete ${bad.length}: ${bad.join("; ")}`);
+    });
   };
 
   const stopMany = (picked: SandboxApp[]) =>
     void act("bulk", async () => {
-      for (const a of picked) if (canStop(a)) await stopRow(a);
+      const bad: string[] = [];
+      for (const a of picked) {
+        if (!canStop(a)) continue;
+        const got = (await Promise.resolve(stopRow(a)).catch((e: Error) => ({ ok: false, error: e.message }))) as Reply;
+        if (got?.ok === false) bad.push(`${a.name}: ${got.error || "it failed"}`);
+        void refresh();
+      }
+      if (bad.length) setProblem(`Couldn't stop ${bad.length}: ${bad.join("; ")}`);
     });
   // Named data (volumes) outlives a delete from this menu; the Sandbox tab removes it.
   const keptNote = (rows: SandboxApp[]) =>
     rows.some((a) => !isApp(a)) ? " Named volumes stay: remove them in the Sandbox tab." : "";
 
+  // S8.5's prompt: offered here too when an app's sandbox is unwalled for want of WSL.
+  const wslFix = apps.some((a) => a.walls === false && wallsFix(a.walls_why) === "wsl");
   const running = apps.filter((a) => a.running).length;
   const title = running ? `Apps · ${running} running` : "Apps";
   const q = query.trim().toLowerCase();
@@ -220,6 +277,13 @@ export function SandboxAppsDropdown() {
             </button>
           ) : null}
         </div>
+        {wslFix ? (
+          <div className="sandbox-apps-walls">
+            <span>Sandboxes here aren't walled: this PC needs WSL.</span>
+            <WallsFixButton fix="wsl" onDone={() => void refresh()} />
+          </div>
+        ) : null}
+        {problem ? <div className="sandbox-apps-problem" role="alert">{problem}</div> : null}
         {apps.length ? (<>
         <input className="sandbox-apps-search" type="search" placeholder="Search apps or chats…" value={query}
           aria-label="Search apps" autoFocus onChange={(e) => setQuery(e.target.value)} />
@@ -275,7 +339,8 @@ export function SandboxAppsDropdown() {
                 aria-label={`Select ${app.name}`}
                 onChange={(e) => toggle(id, (e.nativeEvent as MouseEvent).shiftKey)} />
               <button type="button" className="terminal-header-item-main" disabled={!port}
-                title={port ? `Open localhost:${port} in the Browser tab` : "Run it to open it"}
+                title={port ? `Open localhost:${port} in the Browser tab`
+                  : app.running ? "Its port can't be reached from this PC" : "Run it to open it"}
                 onClick={() => { if (port) { openHere(port); setOpen(false); } }}>
                 <AppIcon app={app} />
                 <span className="sandbox-app-text">
@@ -291,7 +356,7 @@ export function SandboxAppsDropdown() {
                   </span>
                   <span className="terminal-header-item-owner">
                     {label ? `${label} · ` : ""}
-                    {app.running ? `running${port ? ` · :${port}` : ""}` : "stopped"}
+                    {app.running ? `running${app.ports?.[0] ? ` · :${app.ports[0]}` : ""}` : "stopped"}
                     {app.chat ? ` · ${app.chat}` : ""}
                     {app.networks?.length ? (
                       <span className="sandbox-app-tag" title="This sandbox joined a shared network">
@@ -308,9 +373,15 @@ export function SandboxAppsDropdown() {
                 </button>
               ) : null}
               <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Logs"
-                aria-label={`Logs of ${app.name}`} onClick={() => openLogs(app)}>
+                aria-label={`Logs of ${app.name}`} onClick={() => openInTab(app, "logs")}>
                 <Icons.List />
               </button>
+              {isProject(app) ? (
+                <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Open its project dashboard"
+                  aria-label={`Open project ${app.name}`} onClick={() => openInTab(app, "stacks")}>
+                  <Icons.Layers />
+                </button>
+              ) : null}
               {app.running ? (
                 <button type="button" className="terminal-header-item-close icon-btn no-drag"
                   title={app.kind === "cluster" ? CLUSTER_STOP : "Stop"}

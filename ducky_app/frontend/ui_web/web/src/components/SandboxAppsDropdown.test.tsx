@@ -8,6 +8,7 @@ const api = vi.hoisted(() => ({
   sandbox_relaunch: vi.fn(async () => ({ ok: true })),
   sandbox_stop_program: vi.fn(async () => ({ ok: true })),
   sandbox_stop_container: vi.fn(async () => ({ ok: true })),
+  walls_enable_wsl: vi.fn(async () => ({ ok: true, restart_needed: true })),
   sandbox_delete: vi.fn(async () => ({ ok: true })),
   plugin_call: vi.fn(),
   open_external_url: vi.fn(),
@@ -123,11 +124,122 @@ it("asks every ticked sandbox to go at once: a slow one never holds up the rest,
   fireEvent.click(screen.getByLabelText("Select web"));
   fireEvent.click(screen.getByLabelText("Select site"), { shiftKey: true });
   fireEvent.click(screen.getByRole("button", { name: "Delete 3" }));
+  // The backend lists only what is left.
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [app({ conv_id: "c1", name: "web" })] });
   // c3 is asked while c2 still deletes, after c1 failed (Dec 12 2026: one at a time, and a failure ended the round).
   await waitFor(() => expect(api.sandbox_delete).toHaveBeenCalledTimes(3));
-  expect(screen.getByText("3 selected")).toBeTruthy();
+  // c3 is done: it leaves at once; c2 still deletes; c1 failed and stays ticked.
+  await waitFor(() => expect(screen.getByText("2 selected")).toBeTruthy());
+  expect(screen.queryByText("site")).toBeNull();
   answer({ ok: true });
-  await waitFor(() => expect(screen.queryByText(/selected$/)).toBeNull());
+  await waitFor(() => expect(screen.getByText("1 selected")).toBeTruthy());
+  expect(screen.queryByText("game")).toBeNull();
+  expect(screen.getByRole("alert").textContent).toContain("bridge dropped");
+});
+
+it("after two successful removals both rows disappear immediately", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
+    app({ conv_id: "c1", name: "web" }),
+    app({ conv_id: "c2", name: "game" }),
+    app({ conv_id: "c3", name: "keep" }),
+  ] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  // From here the list never answers: only the delete results can take the rows away.
+  api.sandbox_apps.mockImplementation(() => new Promise(() => {}));
+  fireEvent.click(screen.getByLabelText("Select web"));
+  fireEvent.click(screen.getByLabelText("Select game"));
+  fireEvent.click(screen.getByRole("button", { name: "Delete 2" }));
+  await waitFor(() => expect(screen.queryByText("web")).toBeNull());
+  expect(screen.queryByText("game")).toBeNull();
+  expect(screen.getByText("keep")).toBeTruthy();
+  expect(screen.queryByText(/selected$/)).toBeNull();
+  api.sandbox_apps.mockReset();
+});
+
+it("opens a relayed app on its open port and shows the app's own port", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
+    { ...app({ name: "web", running: true, pid: 5, ports: [5173] }), open_ports: [61001] },
+  ] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  expect(screen.getByText(/running · :5173/)).toBeTruthy();
+  expect((document.querySelector("img.sandbox-app-icon") as HTMLImageElement).getAttribute("src"))
+    .toBe("http://localhost:61001/favicon.ico");
+  fireEvent.click(screen.getByRole("button", { name: "Open web in your browser" }));
+  expect(api.open_external_url).toHaveBeenCalledWith("http://localhost:61001");
+  fireEvent.click(screen.getByTitle("Open localhost:61001 in the Browser tab"));
+  expect(api.plugin_call).toHaveBeenCalledWith("browser", "open_page", { url: "localhost:61001", front: true });
+});
+
+it("never opens a stale port: a stopped app or one with no way in", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
+    app({ name: "old", running: false, ports: [5173] }),
+    { ...app({ conv_id: "c2", name: "shut", running: true, pid: 2, ports: [3000] }), open_ports: [] },
+  ] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  expect(screen.getByTitle("Run it to open it")).toHaveProperty("disabled", true);
+  expect(screen.getByTitle("Its port can't be reached from this PC")).toHaveProperty("disabled", true);
+  expect(screen.queryByRole("button", { name: /in your browser/ })).toBeNull();
+});
+
+it("works with a backend that lacks the sandbox methods", async () => {
+  const list = api.sandbox_apps;
+  const stop = api.sandbox_stop_container;
+  Reflect.deleteProperty(api, "sandbox_apps");
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(screen.getByRole("button", { name: "Apps" }));
+  expect(screen.getByText("No apps yet")).toBeTruthy();
+  cleanup();
+  Object.assign(api, { sandbox_apps: list });
+  list.mockResolvedValue({ ok: true, apps: [shop()] });
+  Reflect.deleteProperty(api, "sandbox_stop_container");
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Stop shop" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Stop shop" })).toHaveProperty("disabled", false));
+  Object.assign(api, { sandbox_stop_container: stop });
+});
+
+it("says what a failed stop could not do", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [shop()] });
+  api.sandbox_stop_container.mockResolvedValueOnce({ ok: false, error: "Ducky's Linux VM is stopped." } as never);
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Stop shop" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("Ducky's Linux VM is stopped.");
+});
+
+it("gives focus back to the Apps button when the menu closes", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [app({ name: "web" })] });
+  render(<SandboxAppsDropdown />);
+  const trigger = await screen.findByRole("button", { name: /Apps/ });
+  fireEvent.click(trigger);
+  expect(document.activeElement).toBe(screen.getByLabelText("Search apps"));
+  fireEvent.keyDown(document, { key: "Escape" });
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+});
+
+it("offers Turn on WSL when an app's sandbox needs it", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
+    { ...app({ name: "web" }), walls: false, walls_why: "This PC needs WSL for sandboxes. Press Turn on WSL (it asks for admin, then a restart)." },
+  ] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Turn on WSL" }));
+  await waitFor(() => expect(api.walls_enable_wsl).toHaveBeenCalledTimes(1));
+  expect(await screen.findByText("Restart Windows to finish.")).toBeTruthy();
+});
+
+it("opens a stack's project dashboard", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [shop(), app({ name: "web" })] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  expect(screen.queryByRole("button", { name: "Open project web" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Open project shop" }));
+  expect(openTab).toHaveBeenCalledWith({ conv_id: "c9", name: "shop", pane: "stacks" });
+  await waitFor(() => expect(screen.queryByText("Apps you built")).toBeNull());
 });
 
 it("Select all ticks every shown app and the X clears it", async () => {

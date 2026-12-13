@@ -77,6 +77,16 @@ it("offers the AppArmor button for its reason", async () => {
   expect(screen.queryByRole("button", { name: "Turn on WSL" })).toBeNull();
 });
 
+it("opens a program on its open ports when the backend sends them", async () => {
+  api.sandbox_status.mockResolvedValue(status({
+    programs: [{ pid: 1, name: "web", started: 1, listening: [5173], open_ports: [61001] }],
+  }));
+  render(<SandboxSection convId="c1" />);
+  fireEvent.click(await screen.findByText("Sandbox"));
+  expect(screen.getByRole("button", { name: ":61001" }).getAttribute("title")).toBe("Open localhost:61001 in the Browser tab");
+  expect(screen.queryByRole("button", { name: ":5173" })).toBeNull();
+});
+
 it("shows no badge when the backend does not report walls yet", async () => {
   api.sandbox_status.mockResolvedValue(status({}));
   render(<SandboxSection convId="c1" />);

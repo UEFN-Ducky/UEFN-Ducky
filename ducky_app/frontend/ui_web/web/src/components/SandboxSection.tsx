@@ -3,7 +3,7 @@ import { setVisibleInterval } from "../utils/visibleInterval";
 import { useConfirmModal } from "../contexts/ConfirmModalContext";
 import { getApi } from "../hooks/usePanelApi";
 import { Icons } from "../icons/Icons";
-import type { SandboxStatus } from "../types/panel";
+import type { SandboxProgram, SandboxStatus } from "../types/panel";
 
 // Refresh while the section is open only; a closed section costs nothing.
 const POLL_MS = 5000;
@@ -37,14 +37,11 @@ export function wallsFix(why: string | undefined): "wsl" | "apparmor" | null {
   return null;
 }
 
-/** One badge for the sandbox's walls, the reason under 'Not walled' and its fix button. */
-function WallsBadge({ status, onFixed }: { status: SandboxWallsInfo; onFixed: () => void }) {
+/** The person's fix for an unwalled sandbox: 'Turn on WSL' or 'Allow Ducky's sandbox rule'.
+ * Shared with the Apps menu; `onDone` re-reads the status after any answer. */
+export function WallsFixButton({ fix, onDone }: { fix: "wsl" | "apparmor"; onDone: () => void }) {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
-  if (status.walls === undefined) return null;
-  const kind = status.walls === false ? "none" : status.walls;
-  const label = BADGE[kind];
-  const fix = kind === "none" ? wallsFix(status.walls_why) : null;
   const run = async () => {
     const api = getApi() as WallsFixApi | null | undefined;
     setBusy(true);
@@ -57,9 +54,25 @@ function WallsBadge({ status, onFixed }: { status: SandboxWallsInfo; onFixed: ()
       setNote(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
-      onFixed();
+      onDone();
     }
   };
+  return (
+    <>
+      <button type="button" className="settings-btn sandbox-walls-fix" disabled={busy} onClick={() => void run()}>
+        {fix === "wsl" ? "Turn on WSL" : "Allow Ducky's sandbox rule"}
+      </button>
+      {note ? <div className="sandbox-walls-note" role="status">{note}</div> : null}
+    </>
+  );
+}
+
+/** One badge for the sandbox's walls, the reason under 'Not walled' and its fix button. */
+function WallsBadge({ status, onFixed }: { status: SandboxWallsInfo; onFixed: () => void }) {
+  if (status.walls === undefined) return null;
+  const kind = status.walls === false ? "none" : status.walls;
+  const label = BADGE[kind];
+  const fix = kind === "none" ? wallsFix(status.walls_why) : null;
   return (
     <div className={`sandbox-walls sandbox-walls--${kind}`}>
       <span className="sandbox-walls-badge" aria-label={label}
@@ -67,14 +80,16 @@ function WallsBadge({ status, onFixed }: { status: SandboxWallsInfo; onFixed: ()
         <Icons.Shield /> {label}
       </span>
       {kind === "none" && status.walls_why ? <div className="sandbox-walls-why">{status.walls_why}</div> : null}
-      {fix ? (
-        <button type="button" className="settings-btn sandbox-walls-fix" disabled={busy} onClick={() => void run()}>
-          {fix === "wsl" ? "Turn on WSL" : "Allow Ducky's sandbox rule"}
-        </button>
-      ) : null}
-      {note ? <div className="sandbox-walls-note" role="status">{note}</div> : null}
+      {fix ? <WallsFixButton fix={fix} onDone={onFixed} /> : null}
     </div>
   );
+}
+
+/** Ports to open for a program: S3.7's `open_ports` (reachable from outside the walls; an
+ * empty list = no way in) when the backend sends them, else the ports it listens on. */
+function programPorts(p: SandboxProgram & { open_ports?: number[] }): number[] {
+  if (p.open_ports) return p.open_ports.slice(0, 3);
+  return [...new Set([...Object.values(p.ports ?? {}), ...(p.listening ?? [])])].slice(0, 3);
 }
 
 /** The chat's sandbox: size, running programs (with Stop and their ports), the pictures an
@@ -157,7 +172,7 @@ export function SandboxSection({ convId }: { convId: string }) {
                     {p.memory_mb != null ? `${p.memory_mb} MB` : ""}
                     {p.cpu_percent ? ` · ${p.cpu_percent}% CPU` : ""}
                   </span>
-                  {[...new Set([...Object.values(p.ports ?? {}), ...(p.listening ?? [])])].slice(0, 3).map((port) => (
+                  {programPorts(p).map((port) => (
                     <button key={port} type="button" className="sandbox-section-chip" onClick={() => openPort(port)}
                       title={`Open localhost:${port} in the Browser tab`}>
                       :{port}
