@@ -341,7 +341,23 @@ pub fn machine_name(data: &Path) -> String {
     name
 }
 
-/// Podman's private environment for the cluster machine (as S1.3's recipe).
+/// The private profile folders made under [`data_dir`] before Podman runs.
+pub const PROFILE_DIRS: [&str; 4] = ["home", "data", "temp", "appdata"];
+
+/// The variable that picks Podman's connection (S1.13).
+pub const CONNECTION: &str = "CONTAINER_CONNECTION";
+
+/// `env` for a container command (anything but `podman machine …`, `kind` through the Podman
+/// provider included): it names the cluster machine, so it never acts on the person's default
+/// connection or Ducky's other machine.
+pub fn container_env(env: &[(String, String)], machine: &str) -> Vec<(String, String)> {
+    let mut out: Vec<_> = env.iter().filter(|(key, _)| key != CONNECTION).cloned().collect();
+    out.push((CONNECTION.into(), machine.into()));
+    out
+}
+
+/// Podman's private environment for the cluster machine (as S1.3's recipe). APPDATA moves
+/// too: Podman keeps `containers\podman-connections.json` there on Windows (S1.13).
 pub fn podman_env(data: &Path, podman_bin: &Path) -> Vec<(String, String)> {
     let system = system32();
     let inherited = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect::<Vec<_>>()).unwrap_or_default();
@@ -355,6 +371,7 @@ pub fn podman_env(data: &Path, podman_bin: &Path) -> Vec<(String, String)> {
         ("XDG_DATA_HOME".into(), at("data")),
         ("TEMP".into(), at("temp")),
         ("TMP".into(), at("temp")),
+        ("APPDATA".into(), at("appdata")),
         ("PATH".into(), path),
     ]
 }
@@ -394,7 +411,8 @@ impl RealHost {
 
     async fn podman(&self, args: Vec<String>, seconds: u64) -> Result<String, String> {
         match self.driver()? {
-            Driver::Podman { exe, env } => run(&exe, &args, &env, seconds).await,
+            Driver::Podman { exe, env } if args.first().map(String::as_str) == Some("machine") => run(&exe, &args, &env, seconds).await,
+            Driver::Podman { exe, env } => run(&exe, &args, &container_env(&env, &self.name()), seconds).await,
             _ => Err("not a Podman machine".into()),
         }
     }
@@ -435,7 +453,7 @@ impl Host for RealHost {
                 }
                 let bin = Path::new(podman["path"].as_str().unwrap_or_default()).join("usr").join("bin");
                 let data = data_dir();
-                for sub in ["home", "data", "temp"] {
+                for sub in PROFILE_DIRS {
                     let _ = tokio::fs::create_dir_all(data.join(sub)).await;
                 }
                 let at = data.clone();
@@ -678,6 +696,49 @@ mod tests {
             assert_eq!(script, drive_check_script());
             Ok(if self.shows_drives { format!("{SHOWN}\n") } else { format!("{HIDDEN}\n") })
         }
+    }
+
+    /// This file's code, without its tests (so a test's own strings never match).
+    fn code() -> &'static str {
+        include_str!("cluster.rs").split("#[cfg(test)]").next().unwrap()
+    }
+
+    #[test]
+    fn the_cluster_machine_gets_a_private_appdata() {
+        let data = data_dir();
+        let env = podman_env(&data, Path::new(r"C:\tools\podman\usr\bin"));
+        let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        assert_eq!(get("APPDATA"), Some(data.join("appdata").to_string_lossy().into_owned()));
+        assert_ne!(std::env::var("APPDATA").ok(), get("APPDATA"), "never the person's own profile");
+        for (key, sub) in [("USERPROFILE", "home"), ("HOME", "home"), ("XDG_DATA_HOME", "data"), ("TEMP", "temp"), ("TMP", "temp"), ("APPDATA", "appdata")] {
+            assert_eq!(get(key), Some(data.join(sub).to_string_lossy().into_owned()), "{key}");
+            assert!(PROFILE_DIRS.contains(&sub), "{sub} is created before Podman runs");
+        }
+    }
+
+    #[test]
+    fn cluster_container_commands_name_the_cluster_machine() {
+        let base = vec![("HOME".to_string(), "h".to_string()), (CONNECTION.to_string(), "podman-machine-default".to_string())];
+        let env = container_env(&base, "uefn-ducky-1a2b3c4d-k8s");
+        let named: Vec<_> = env.iter().filter(|(k, _)| k == CONNECTION).map(|(_, v)| v.as_str()).collect();
+        assert_eq!(named, ["uefn-ducky-1a2b3c4d-k8s"], "the person's default connection is replaced");
+        assert!(env.contains(&("HOME".to_string(), "h".to_string())));
+        // RealHost::podman names the machine on every call that is not `podman machine …`.
+        let source = code();
+        assert!(source.contains("run(&exe, &args, &container_env(&env, &self.name()), seconds)"));
+        assert!(source.contains("args.first().map(String::as_str) == Some(\"machine\")"));
+    }
+
+    #[test]
+    fn cluster_podman_calls_never_read_stdin() {
+        // S1.13: `machine start` of a non-default machine can wait on a hidden [y/N] prompt.
+        let source = code();
+        let run_fn = source.split("async fn run(").nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap();
+        assert!(run_fn.contains(".stdin(Stdio::null())"), "{run_fn}");
+        let piped = [".stdin(Stdio::", "piped())"].concat();
+        let inherited = [".stdin(Stdio::", "inherit())"].concat();
+        assert!(!source.contains(&piped) && !source.contains(&inherited));
+        assert_eq!(source.matches("tokio::process::Command::new(").count(), 2, "run and wsl_version only");
     }
 
     #[test]
