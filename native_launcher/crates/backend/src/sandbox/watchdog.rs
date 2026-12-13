@@ -403,6 +403,55 @@ pub fn stop_below(shell: i64) -> usize {
         .count()
 }
 
+/// Rows outside `programs` (a sandbox MCP server), by guard id: (chat, name, pid).
+static PIDS: LazyLock<Mutex<HashMap<u64, (String, String, i64)>>> = LazyLock::new(Mutex::default);
+
+/// Keeps a [`watch_pid`] row while it lives.
+pub struct Guard(u64);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        PIDS.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.0);
+    }
+}
+
+/// One more watched row (a sandbox MCP server, `mcp-launch`'s hand-off) for the guard's
+/// life: counted in the apps budget and the socket cap, and left out of Ducky's own watch.
+pub fn watch_pid(conv_id: &str, name: &str, pid: i64) -> Guard {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    PIDS.lock().unwrap_or_else(|p| p.into_inner()).insert(id, (conv_id.to_string(), name.to_string(), pid));
+    wake();
+    Guard(id)
+}
+
+/// The [`watch_pid`] rows now (the wiring's `Host::rows` adds them).
+pub fn pid_rows() -> Vec<Watched> {
+    let pids = PIDS.lock().unwrap_or_else(|p| p.into_inner());
+    pids.values()
+        .map(|(conv, name, pid)| Watched {
+            target: Target { name: format!("{conv}/{name}"), sandbox: conv.clone(), measure: Measure::Tree(*pid), limit_mb: None },
+            kind: Kind::App,
+            cpus: None,
+            held_by_os: false,
+        })
+        .collect()
+}
+
+/// Every pid of `rows` (apps' walled pids too).
+pub fn rows_pids(rows: &[Watched], procs: &proc::Table) -> HashSet<i64> {
+    rows.iter().flat_map(|w| row_pids(w, procs)).collect()
+}
+
+/// The pids of every watched row: the host's (terminal commands, background runs), the
+/// apps' and the [`watch_pid`] rows. Ducky's own socket watch leaves these to S8.53. Blocks.
+pub fn watched_pids(procs: &proc::Table) -> HashSet<i64> {
+    let mut rows = HOST.get().map(|host| host.rows()).unwrap_or_default();
+    rows.extend(app_rows());
+    rows.extend(pid_rows());
+    rows_pids(&rows, procs)
+}
+
 /// An app's joined tree (S3.4: the walled child's too), else the row's tree; none for containers.
 pub fn row_pids(row: &Watched, procs: &proc::Table) -> Vec<i64> {
     let Measure::Tree(root) = &row.target.measure else { return Vec::new() };
@@ -718,6 +767,39 @@ mod tests {
         assert_eq!(over_socket_cap(&[("app".to_string(), vec![10])], &tcp, programs::SOCKET_CAP), vec![("app".to_string(), 1601)]);
         // No listening port: nothing on the PC's TIME_WAIT pile counts.
         assert_eq!(sockets_held(&[11], &tcp), 0);
+    }
+
+    fn table(rows: &[(i64, i64, f64)]) -> proc::Table {
+        rows.iter().map(|(pid, ppid, started)| (*pid, proc::Proc { pid: *pid, ppid: *ppid, started: *started, ..proc::Proc::default() })).collect()
+    }
+
+    #[test]
+    fn a_watched_pid_is_a_row_until_its_guard_drops() {
+        let guard = watch_pid("s9", "mcp", 4242);
+        let row = pid_rows().into_iter().find(|w| w.target.name == "s9/mcp").expect("a row while the guard lives");
+        assert_eq!((row.kind, &row.target.measure, row.target.sandbox.as_str()), (Kind::App, &Measure::Tree(4242), "s9"));
+        let procs = table(&[(4242, 1, 10.0), (4243, 4242, 11.0), (4244, 1, 12.0)]);
+        assert_eq!(rows_pids(&[row], &procs), HashSet::from([4242, 4243]));
+        drop(guard);
+        assert!(pid_rows().iter().all(|w| w.target.name != "s9/mcp"));
+    }
+
+    #[test]
+    fn a_terminal_commands_pids_are_left_to_the_watchdog() {
+        // A sandbox terminal's shell (50) runs a command (51) holding 3,400 sockets.
+        let mut row = app("s1/term", None, None);
+        row.kind = Kind::Terminal;
+        row.target.measure = Measure::Tree(50);
+        let procs = table(&[(1, 0, 1.0), (50, 1, 10.0), (51, 50, 11.0), (60, 1, 12.0)]);
+        let skip = rows_pids(&[row], &procs);
+        let counts = HashMap::from([(51, 3400), (60, 3400)]);
+        let names = HashMap::from([(51, "node.exe".to_string()), (60, "UEFN-Ducky.exe".to_string())]);
+        // Ducky's own watch alerts only its own process (60); the command is S8.53's.
+        let hits = socket_watch::over_cap(&[50, 51, 60], &skip, &names, &counts, socket_watch::CAP);
+        assert_eq!(hits, vec![(60, "UEFN-Ducky.exe".to_string(), 3400)]);
+        // ...and the watchdog stops it.
+        let tcp = owned(51, 3400);
+        assert_eq!(over_socket_cap(&[("s1/term".to_string(), skip.into_iter().collect())], &tcp, programs::SOCKET_CAP), vec![("s1/term".to_string(), 3400)]);
     }
 
     #[tokio::test]

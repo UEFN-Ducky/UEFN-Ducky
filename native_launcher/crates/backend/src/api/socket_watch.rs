@@ -4,7 +4,8 @@
 //! Ducky noticed, and Windows ran out of ports until the PC crashed (Dec 13 2026). Every 5 s this
 //! counts the TCP sockets each process of this Ducky (the launcher's tree) holds. One past
 //! [`CAP`] is a loop: the person gets an alert, the log a line, and a runaway plugin host is
-//! restarted. Sandbox programs are left to the sandbox guard (`sandbox::ensure_socket_guard`).
+//! restarted. Every sandbox row (apps, terminal commands, background runs, MCP servers,
+//! walled pids) is left to the sandbox watchdog's socket cap (S8.53, S8.55).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -92,6 +93,21 @@ pub fn over_cap(ours: &[i64], skip: &HashSet<i64>, names: &HashMap<i64, String>,
     out
 }
 
+/// The plugin hosts among `procs`: children of `me` with Ducky's exe name and
+/// `--plugin-host` on their command line. A `sandbox-exec` or `sandbox-relay` helper has the
+/// same exe name and parent and is never one (restarting the plugin host would not stop it).
+pub fn plugin_hosts(procs: &crate::proc::Table, me: i64, skip: &HashSet<i64>, cmdline: impl Fn(i64) -> Vec<String>) -> HashSet<i64> {
+    procs
+        .values()
+        .filter(|p| p.ppid == me && !skip.contains(&p.pid) && p.name.to_ascii_lowercase().starts_with("uefn-ducky"))
+        .filter(|p| {
+            let args = cmdline(p.pid);
+            args.iter().any(|a| a == "--plugin-host") && !args.iter().any(|a| a == "sandbox-exec" || a == "sandbox-relay")
+        })
+        .map(|p| p.pid)
+        .collect()
+}
+
 /// Start the watch (once per backend).
 pub fn start(api: Arc<Api>) {
     let api = Arc::downgrade(&api);
@@ -100,18 +116,17 @@ pub fn start(api: Arc<Api>) {
         loop {
             tokio::time::sleep(EVERY).await;
             let Some(api) = api.upgrade() else { break };
-            let sandboxed = crate::sandbox::programs::all();
             let Ok((ours, skip, names, counts, hosts)) = tokio::task::spawn_blocking(move || {
                 let procs = crate::proc::table();
                 let me = i64::from(std::process::id());
                 // The launcher's tree is the whole of this Ducky; alone, this backend's own.
                 let root = procs.get(&me).map(|p| p.ppid).filter(|ppid| procs.contains_key(ppid)).unwrap_or(me);
                 let ours = crate::proc::tree(&procs, root);
-                let skip: HashSet<i64> = sandboxed.iter().flat_map(|prog| prog.tree(&procs)).collect();
+                let skip = crate::sandbox::watchdog::watched_pids(&procs);
                 let names = procs.iter().map(|(pid, p)| (*pid, p.name.clone())).collect::<HashMap<_, _>>();
                 // This backend starts the plugin host (plugins/sidecar.rs); the Python backend is
                 // the launcher's, its sibling.
-                let hosts: HashSet<i64> = procs.values().filter(|p| p.ppid == me && p.name.to_ascii_lowercase().starts_with("uefn-ducky")).map(|p| p.pid).collect();
+                let hosts = plugin_hosts(&procs, me, &skip, |pid| crate::proc::cmdline(pid).0);
                 (ours, skip, names, crate::sandbox::programs::sockets_by_pid(), hosts)
             })
             .await
@@ -153,6 +168,25 @@ mod tests {
         let hits = over_cap(&[1, 2, 3], &skip, &names, &counts, CAP);
         assert_eq!(hits, vec![(2, "UEFN-Ducky.exe".to_string(), 3700)]); // 4 is not ours
         assert!(over_cap(&[1], &HashSet::new(), &names, &counts, CAP).is_empty());
+    }
+
+    #[test]
+    fn a_sandbox_helper_is_not_the_plugin_host() {
+        use crate::proc::{Proc, Table};
+        let me = 100;
+        let p = |pid: i64, ppid: i64, name: &str| (pid, Proc { pid, ppid, name: name.into(), ..Proc::default() });
+        let procs: Table = [p(100, 1, "Ducky-Backend.exe"), p(11, me, "UEFN-Ducky.exe"), p(12, me, "UEFN-Ducky.exe"), p(13, me, "UEFN-Ducky.exe"), p(14, me, "UEFN-Ducky.exe"), p(15, 7, "UEFN-Ducky.exe")].into();
+        let cmdline = |pid: i64| -> Vec<String> {
+            let words: &[&str] = match pid {
+                11 | 15 => &["UEFN-Ducky.exe", "--plugin-host"],
+                12 => &["UEFN-Ducky.exe", "sandbox-exec", "--spec", "run.json"],
+                13 => &["UEFN-Ducky.exe", "sandbox-relay", "--spec", "relay.json"],
+                _ => &["UEFN-Ducky.exe", "--plugin-host"],
+            };
+            words.iter().map(|w| w.to_string()).collect()
+        };
+        // 14 is a watched sandbox pid; 15 is not this backend's child.
+        assert_eq!(plugin_hosts(&procs, me, &HashSet::from([14]), cmdline), HashSet::from([11]));
     }
 
     #[test]
