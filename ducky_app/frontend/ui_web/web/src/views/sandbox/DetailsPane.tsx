@@ -63,13 +63,11 @@ export interface DetailsPaneProps {
   /** Rules already in hand; when absent, `fetchRules` reads them for `row.conv_id`. */
   rules?: SandboxRules | null;
   fetchRules?: (convId: string, signal: AbortSignal) => Promise<SandboxRules>;
-  /** Files and processes for containers and apps (S8.43); absent = no Inspect section. */
+  /** Files and processes for containers (S8.43); absent = no Inspect section. */
   inspect?: InspectApi;
   /** The pane is off screen: Inspect loads nothing. */
   hidden?: boolean;
 }
-
-const INSPECTABLE: ReadonlySet<SandboxRow["kind"]> = new Set(["container", "app"]);
 
 const WALL_LABEL: Record<SandboxWall, string> = {
   native: "Walled",
@@ -265,7 +263,7 @@ export default function DetailsPane({ row, details, sandbox, rules: given, fetch
           Couldn't read the walls: {error}
         </p>
       ) : null}
-      {inspect && INSPECTABLE.has(row.kind) ? <InspectPane row={row} api={inspect} hidden={hidden} /> : null}
+      {inspect && row.kind === "container" ? <InspectPane row={row} api={inspect} hidden={hidden} /> : null}
     </aside>
   );
 }

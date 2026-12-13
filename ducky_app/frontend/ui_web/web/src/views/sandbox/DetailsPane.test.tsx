@@ -122,6 +122,20 @@ describe("DetailsPane", () => {
     expect(screen.getByTestId("walls-badge").textContent).toBe("No walls");
   });
 
+  it("has no Inspect tab for an app row", () => {
+    const inspect = {
+      summary: vi.fn(),
+      processes: vi.fn(),
+      listDir: vi.fn(),
+      readFile: vi.fn(),
+      copyPreview: vi.fn(),
+      copyOut: vi.fn(),
+    };
+    render(<DetailsPane row={fixtureRow({ kind: "app" })} rules={null} inspect={inspect} />);
+    expect(screen.queryByRole("tab", { name: "Files" })).toBeNull();
+    expect(inspect.summary).not.toHaveBeenCalled();
+  });
+
   it("asks for a selection when no row is picked", () => {
     render(<DetailsPane row={null} />);
     expect(screen.getByText(/Select a row/)).toBeTruthy();

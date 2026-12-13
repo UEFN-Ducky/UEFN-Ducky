@@ -7,6 +7,7 @@ import InspectPane, {
   breadcrumbs,
   parentPath,
   sizeText,
+  type CopyResult,
   type InspectApi,
   type InspectDir,
   type InspectFile,
@@ -54,13 +55,14 @@ function fakeApi(over: Partial<InspectApi> = {}): InspectApi {
       size: 2,
       truncated: false,
     })),
-    pickFolder: vi.fn(async () => "<downloads>"),
-    copyPreview: vi.fn(async (_r: string, path: string, folder: string) => ({
-      dest: `${folder}/${path.split("/").pop()}`,
-      exists: false,
-      size: 40,
+    copyPreview: vi.fn(async (_r: string, path: string): Promise<CopyResult> => ({
+      work_path: `work/inspect/${path.split("/").pop()}`,
+      size_bytes: 14 * 1024,
     })),
-    copyOut: vi.fn(async (_r: string, path: string, folder: string) => ({ dest: `${folder}/${path.split("/").pop()}` })),
+    copyOut: vi.fn(async (_r: string, path: string): Promise<CopyResult> => ({
+      work_path: `work/inspect/${path.split("/").pop()}`,
+      size_bytes: 14 * 1024,
+    })),
     ...over,
   };
 }
@@ -155,38 +157,56 @@ describe("InspectPane", () => {
     expect(screen.getByText("new:1")).toBeTruthy();
   });
 
-  it("refuses to copy over an existing destination", async () => {
-    const api = fakeApi({ copyPreview: vi.fn(async () => ({ dest: "<downloads>/report.txt", exists: true, size: 40 })) });
+  async function openReport(api: InspectApi) {
     await openFiles(api);
     fireEvent.click(screen.getByText("report.txt"));
     await screen.findByTestId("file-text");
-    fireEvent.click(screen.getByRole("button", { name: "Copy out…" }));
-    expect((await screen.findByTestId("copy-exists")).textContent).toContain("<downloads>/report.txt already exists");
+    fireEvent.click(screen.getByRole("button", { name: "Copy to work folder…" }));
+  }
+
+  it("previews a copy into the work folder, copies after confirm and names the new file", async () => {
+    const api = fakeApi();
+    await openReport(api);
+    expect((await screen.findByTestId("copy-preview")).textContent).toContain(
+      "report.txt, 14 KB, into this sandbox's work folder",
+    );
+    expect(api.copyPreview).toHaveBeenCalledWith("row-srv", "/report.txt", expect.any(AbortSignal));
+    expect(api.copyOut).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    expect((await screen.findByTestId("copy-done")).textContent).toBe("Saved as work/inspect/report.txt");
+    expect(api.copyOut).toHaveBeenCalledWith("row-srv", "/report.txt", expect.any(AbortSignal));
+  });
+
+  it("refuses an existing file in the work folder and copies nothing", async () => {
+    const api = fakeApi({ copyPreview: vi.fn(async (): Promise<CopyResult> => ({ refused: "exists" })) });
+    await openReport(api);
+    expect((await screen.findByTestId("copy-refused")).textContent).toContain("already in the work folder");
     expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
     expect(api.copyOut).not.toHaveBeenCalled();
   });
 
-  it("copies out only after a picked folder and a confirmed preview", async () => {
-    const api = fakeApi();
-    await openFiles(api);
-    fireEvent.click(screen.getByText("report.txt"));
-    await screen.findByTestId("file-text");
-    fireEvent.click(screen.getByRole("button", { name: "Copy out…" }));
-    expect((await screen.findByTestId("copy-preview")).textContent).toContain("<downloads>/report.txt");
+  it("refuses a file that is too large", async () => {
+    const api = fakeApi({ copyPreview: vi.fn(async (): Promise<CopyResult> => ({ refused: "too_large" })) });
+    await openReport(api);
+    expect((await screen.findByTestId("copy-refused")).textContent).toContain("too large");
     expect(api.copyOut).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
-    expect((await screen.findByTestId("copy-done")).textContent).toBe("Copied to <downloads>/report.txt.");
-    expect(api.copyOut).toHaveBeenCalledWith("row-srv", "/report.txt", "<downloads>", expect.any(AbortSignal));
   });
 
-  it("does nothing when the folder pick is cancelled", async () => {
-    const api = fakeApi({ pickFolder: vi.fn(async () => null) });
-    await openFiles(api);
-    fireEvent.click(screen.getByText("report.txt"));
-    await screen.findByTestId("file-text");
-    fireEvent.click(screen.getByRole("button", { name: "Copy out…" }));
-    await waitFor(() => expect(api.pickFolder).toHaveBeenCalled());
-    expect(api.copyPreview).not.toHaveBeenCalled();
+  it("shows a refusal from the copy itself instead of a saved file", async () => {
+    const api = fakeApi({ copyOut: vi.fn(async (): Promise<CopyResult> => ({ refused: "exists" })) });
+    await openReport(api);
+    fireEvent.click(await screen.findByRole("button", { name: "Copy" }));
+    expect((await screen.findByTestId("copy-refused")).textContent).toContain("Nothing was copied");
+    expect(screen.queryByTestId("copy-done")).toBeNull();
+  });
+
+  it("offers no folder picker and no destination outside the sandbox", async () => {
+    const api = fakeApi();
+    await openReport(api);
+    await screen.findByTestId("copy-preview");
+    expect(document.querySelector('input[type="file"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: /choose|browse|pick/i })).toBeNull();
+    expect("pickFolder" in api).toBe(false);
   });
 
   it("moves through files with the keyboard", async () => {
@@ -224,7 +244,7 @@ describe("InspectPane", () => {
     expect(screen.queryByRole("tablist")).toBeNull();
   });
 
-  it("appears in Details for containers, not for sandboxes", async () => {
+  it("appears in Details for containers only", async () => {
     const api = fakeApi();
     const { rerender } = render(<DetailsPane row={row} rules={null} inspect={api} />);
     expect(await screen.findByRole("tab", { name: "Files" })).toBeTruthy();

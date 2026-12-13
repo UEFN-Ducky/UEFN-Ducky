@@ -1,8 +1,8 @@
 // Inspect a container's files and processes without a shell (S8.43). Works on images with no
 // terminal program: the backend reads them from outside. Nothing loads until asked: one
 // directory or one file at a time, no polling, no file content collected on its own, and late
-// replies for a row or version no longer selected are dropped. Copy out needs a local folder the
-// person picks and a preview that refuses to overwrite.
+// replies for a row or version no longer selected are dropped. Copy out writes only a new file in
+// this sandbox's own work folder (S7.25), after a preview; it never writes anywhere else.
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { SandboxRow } from "../../types/panel";
 import styles from "./InspectPane.module.css";
@@ -54,24 +54,26 @@ export type InspectFile =
   | { kind: "binary"; path: string; size: number }
   | { kind: "denied"; path: string; reason: string };
 
-export interface CopyPreview {
-  /** The full destination path the file would be written to. */
-  dest: string;
-  exists: boolean;
-  size: number;
-}
+/** Where a copy lands (a new file in the sandbox's work folder), or why it was refused. */
+export type CopyResult =
+  | { work_path: string; size_bytes: number }
+  | { refused: "exists" | "too_large" | "denied" };
+
+const REFUSED_TEXT: Record<"exists" | "too_large" | "denied", string> = {
+  exists: "A file with that name is already in the work folder.",
+  too_large: "The file is too large to copy.",
+  denied: "The walls block copying this file.",
+};
 
 export interface InspectApi {
   summary(rowId: string, signal: AbortSignal): Promise<InspectSummary>;
   processes(rowId: string, cursor: string, signal: AbortSignal): Promise<InspectPage<InspectProcess>>;
   listDir(rowId: string, path: string, signal: AbortSignal): Promise<InspectDir>;
   readFile(rowId: string, path: string, signal: AbortSignal): Promise<InspectFile>;
-  /** The person picks a local folder; null = cancelled. */
-  pickFolder(): Promise<string | null>;
-  /** Dry run: where it would go and whether something is already there. */
-  copyPreview(rowId: string, path: string, folder: string, signal: AbortSignal): Promise<CopyPreview>;
-  /** Copies without overwriting; the backend refuses an existing destination. */
-  copyOut(rowId: string, path: string, folder: string, signal: AbortSignal): Promise<{ dest: string }>;
+  /** Dry run: the new file it would make in this sandbox's work folder, or a refusal. */
+  copyPreview(rowId: string, path: string, signal: AbortSignal): Promise<CopyResult>;
+  /** Copies into the work folder without overwriting; the backend picks the destination. */
+  copyOut(rowId: string, path: string, signal: AbortSignal): Promise<CopyResult>;
 }
 
 export interface InspectPaneProps {
@@ -272,9 +274,12 @@ function ProcessesTab({ row, api, version }: { row: SandboxRow; api: InspectApi;
 type CopyState =
   | { step: "idle" }
   | { step: "busy" }
-  | { step: "preview"; folder: string; preview: CopyPreview }
-  | { step: "done"; dest: string }
+  | { step: "preview"; work_path: string; size_bytes: number }
+  | { step: "done"; work_path: string }
+  | { step: "refused"; reason: "exists" | "too_large" | "denied" }
   | { step: "error"; error: string };
+
+const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
 function FilesTab({ row, api, version }: { row: SandboxRow; api: InspectApi; version: string }) {
   const [dir, setDir] = useState("/");
@@ -339,21 +344,33 @@ function FilesTab({ row, api, version }: { row: SandboxRow; api: InspectApi; ver
   };
 
   const filePath = file.state === "ready" ? file.value.path : "";
-  const startCopy = async () => {
+  const startCopy = () => {
     if (!filePath) return;
-    const folder = await api.pickFolder();
-    if (!folder) return;
     setCopy({ step: "busy" });
     void copySlot(
-      (sig) => api.copyPreview(row.id, filePath, folder, sig),
-      (r) => setCopy(r.ok ? { step: "preview", folder, preview: r.value } : { step: "error", error: r.error }),
+      (sig) => api.copyPreview(row.id, filePath, sig),
+      (r) =>
+        setCopy(
+          !r.ok
+            ? { step: "error", error: r.error }
+            : "refused" in r.value
+              ? { step: "refused", reason: r.value.refused }
+              : { step: "preview", ...r.value },
+        ),
     );
   };
-  const confirmCopy = (folder: string) => {
+  const confirmCopy = () => {
     setCopy({ step: "busy" });
     void copySlot(
-      (sig) => api.copyOut(row.id, filePath, folder, sig),
-      (r) => setCopy(r.ok ? { step: "done", dest: r.value.dest } : { step: "error", error: r.error }),
+      (sig) => api.copyOut(row.id, filePath, sig),
+      (r) =>
+        setCopy(
+          !r.ok
+            ? { step: "error", error: r.error }
+            : "refused" in r.value
+              ? { step: "refused", reason: r.value.refused }
+              : { step: "done", work_path: r.value.work_path },
+        ),
     );
   };
 
@@ -425,8 +442,8 @@ function FilesTab({ row, api, version }: { row: SandboxRow; api: InspectApi; ver
           <div className={styles.toolbar}>
             <span className={styles.mono}>{file.value.path}</span>
             {file.value.kind !== "denied" && (
-              <button type="button" className={styles.button} onClick={() => void startCopy()} disabled={copy.step === "busy"}>
-                Copy out…
+              <button type="button" className={styles.button} onClick={startCopy} disabled={copy.step === "busy"}>
+                Copy to work folder…
               </button>
             )}
           </div>
@@ -452,27 +469,27 @@ function FilesTab({ row, api, version }: { row: SandboxRow; api: InspectApi; ver
               The walls block this file: {file.value.reason}
             </p>
           )}
-          {copy.step === "preview" &&
-            (copy.preview.exists ? (
-              <p className={styles.denied} role="alert" data-testid="copy-exists">
-                {copy.preview.dest} already exists. Nothing was copied; pick another folder.
-              </p>
-            ) : (
-              <div className={styles.confirm} data-testid="copy-preview">
-                <span>
-                  Copy {sizeText(copy.preview.size)} to {copy.preview.dest}? Nothing will be overwritten.
-                </span>
-                <button type="button" className={styles.button} onClick={() => confirmCopy(copy.folder)}>
-                  Copy
-                </button>
-                <button type="button" className={styles.button} onClick={() => setCopy({ step: "idle" })}>
-                  Cancel
-                </button>
-              </div>
-            ))}
+          {copy.step === "preview" && (
+            <div className={styles.confirm} data-testid="copy-preview">
+              <span title={copy.work_path}>
+                {baseName(copy.work_path)}, {sizeText(copy.size_bytes)}, into this sandbox's work folder
+              </span>
+              <button type="button" className={styles.button} onClick={confirmCopy}>
+                Copy
+              </button>
+              <button type="button" className={styles.button} onClick={() => setCopy({ step: "idle" })}>
+                Cancel
+              </button>
+            </div>
+          )}
+          {copy.step === "refused" && (
+            <p className={styles.denied} role="alert" data-testid="copy-refused">
+              {REFUSED_TEXT[copy.reason]} Nothing was copied.
+            </p>
+          )}
           {copy.step === "done" && (
             <p className={styles.ok} data-testid="copy-done">
-              Copied to {copy.dest}.
+              Saved as {copy.work_path}
             </p>
           )}
           {copy.step === "error" && (
