@@ -1,22 +1,49 @@
-//! Windows walls rules (S3.1): the folder and network lists MXC's ProcessContainer
+//! Windows walls rules (S3.1, S1.18e): the folder and network lists MXC's ProcessContainer
 //! enforces for one sandbox.
 //!
-//! The person's profile and Ducky's own data are denied as a whole and this sandbox's
-//! folders are granted back inside them (S1.1, 13 of 13: deny the parent, re-grant the
-//! child; no ACL is changed, a bad policy is an error, never an unwalled run). Everything
-//! else stays closed. Pure: the caller passes the person's Allow for local servers and the
-//! profile folder, so this branch runs and is tested on any OS.
+//! The person's profile and Ducky's own data are denied as a whole (S1.1: no ACL is changed,
+//! a bad policy is an error, never an unwalled run). With native walls each sandbox sits on
+//! its own drive letter (`walls::drives`, S1.18): a list rule covers its whole subtree, so the
+//! only listed folders are the sandbox itself, `<S>:\` and its real path; nothing above it.
+//! Rules are path strings and git, libgit2, uv and pip resolve to the real path, so every
+//! grant is written both ways. Pure: the caller passes the letters, the profile and the
+//! person's Allow for local servers, so this branch runs and is tested on any OS.
 //!
-//! Not measured by S1.1: a list-only child (`enumeratePaths`) under a denied parent, and
-//! folders already open to ALL APPLICATION PACKAGES. S9.2 checks both on a real PC.
+//! Not measured by S1.1: folders already open to ALL APPLICATION PACKAGES. S9.2 checks it.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::super::paths;
 use super::{Loopback, Policy, POLICY_VERSION};
 
+/// `path` (under `root`) written on `letter`; any other path comes back unchanged.
+// ponytail: a copy of `drives::spell`; `walls.rs` has no `pub mod drives;` yet, so importing it
+// would stop main from building. Swap to `super::drives::spell` once drives is registered.
+fn spell(letter: char, root: &Path, path: &Path) -> PathBuf {
+    let text = |part: Component| part.as_os_str().to_string_lossy().to_lowercase();
+    let mut rest = path.components();
+    for part in root.components() {
+        match rest.next() {
+            Some(mine) if text(mine) == text(part) => {}
+            _ => return path.to_path_buf(),
+        }
+    }
+    let mut out = PathBuf::from(format!("{letter}:\\"));
+    out.extend(rest);
+    out
+}
+
 /// The sandbox folders its programs write.
 const WORK_FOLDERS: [&str; 5] = ["work", "downloads", "home", "appdata", "temp"];
+
+/// The drive letters `walls::drives` leased for one walled run: the sandbox's own, the shared
+/// tools letter, and the shared build letter when this sandbox builds in the shared target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Letters {
+    pub sandbox: char,
+    pub tools: char,
+    pub build: Option<char>,
+}
 
 /// Loopback from the person's Allow for this sandbox (S3.13). Open loopback lets every local
 /// port of the PC answer and Windows then ignores port blocks, so only the person opens it.
@@ -28,20 +55,44 @@ pub fn win_loopback(local_servers: bool) -> Loopback {
     }
 }
 
+/// One sandbox's Windows rules without drive letters (no native walls yet): real paths only.
+pub fn win_rules(sandbox: &Path, profile: &Path, toolchains: &[PathBuf], container: &str, local_servers: bool) -> Policy {
+    win_rules_on(sandbox, profile, toolchains, container, local_servers, None)
+}
+
 /// One sandbox's Windows rules. `profile` is the real `%USERPROFILE%`, `toolchains` S2.8's
-/// `toolchains()` list, `local_servers` the person's Allow (S3.13), read by the caller.
-pub fn win_rules(
+/// `toolchains()` list, `local_servers` the person's Allow (S3.13), read by the caller;
+/// `letters` the leased drive letters, every grant then written on the letter and as the real path.
+pub fn win_rules_on(
     sandbox: &Path,
     profile: &Path,
     toolchains: &[PathBuf],
     container: &str,
     local_servers: bool,
+    letters: Option<Letters>,
 ) -> Policy {
-    let mut rw: Vec<PathBuf> = WORK_FOLDERS.iter().map(|sub| sandbox.join(sub)).collect();
+    let on = |letter: Option<char>, root: &Path, path: PathBuf| -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = letter.map(|l| spell(l, root, &path)).into_iter().filter(|p| *p != path).collect();
+        out.push(path);
+        out
+    };
+    let s = letters.map(|l| l.sandbox);
+    let mut rw: Vec<PathBuf> = WORK_FOLDERS.iter().flat_map(|sub| on(s, sandbox, sandbox.join(sub))).collect();
     // S3.11: the shared target only for a sandbox holding a worktree; never cargo_target_root().
-    rw.push(paths::build_folder(sandbox));
+    let build = paths::build_folder(sandbox);
+    let build_letter = letters.and_then(|l| l.build).filter(|_| build == paths::cargo_target_root());
+    for dir in match build_letter {
+        Some(b) => on(Some(b), &paths::cargo_target_root(), build),
+        None => on(s, sandbox, build),
+    } {
+        if !rw.contains(&dir) {
+            rw.push(dir);
+        }
+    }
     // ponytail: no grant for Ducky's own exe folder; S3.6b built no supervisor to need it.
-    let mut ro = vec![sandbox.join("logs"), paths::tools_root()];
+    let tools = paths::tools_root();
+    let mut ro = on(letters.map(|l| l.tools), &tools, tools.clone());
+    ro.extend(on(s, sandbox, sandbox.join("logs")));
     ro.extend(toolchains.iter().cloned());
     Policy {
         v: POLICY_VERSION,
@@ -50,7 +101,8 @@ pub fn win_rules(
         ro,
         deny: vec![profile.to_path_buf(), crate::app_data_dir()],
         // Listed, not writable: its manifest.json, worktrees.json and .last_used stay Ducky's.
-        list: vec![sandbox.to_path_buf()],
+        // Never a folder above it: a list rule shows the whole subtree (S1.18).
+        list: on(s, sandbox, sandbox.to_path_buf()),
         egress: true,
         lan: false,
         loopback: win_loopback(local_servers),
@@ -162,5 +214,73 @@ mod tests {
         let ui = request(Os::Windows, &p, &command()).unwrap().ui.unwrap();
         assert!(!ui.disable && !ui.allow_input_injection);
         assert_eq!(ui.clipboard, mxc_sdk::v1::ClipboardPolicy::None);
+    }
+
+    // ---- the drive-letter layout (S1.18e) ----
+
+    const LAID_OUT: &str = r"C:\ProgramData\UEFN-Ducky-S-1-5-21-1\sandboxes\abc";
+    const LETTERS: Letters = Letters { sandbox: 'S', tools: 'T', build: None };
+
+    fn lettered() -> Policy {
+        win_rules_on(
+            Path::new(LAID_OUT),
+            Path::new(PROFILE),
+            &[PathBuf::from(r"C:\ProgramData\UEFN-Ducky-S-1-5-21-1\tools\rustup")],
+            "ducky-sbx-abc",
+            false,
+            Some(LETTERS),
+        )
+    }
+
+    #[test]
+    fn no_rule_lists_a_folder_above_the_sandbox() {
+        let p = lettered();
+        let sandbox = PathBuf::from(LAID_OUT);
+        let drive = spell('S', &sandbox, &sandbox);
+        assert_eq!(p.list, vec![drive.clone(), sandbox.clone()]);
+        for entry in &p.list {
+            assert!(*entry == drive || *entry == sandbox, "{entry:?} is not the sandbox");
+        }
+        if cfg!(windows) {
+            assert_eq!(drive, PathBuf::from(r"S:\"));
+        }
+        // Without letters only the sandbox itself is listed, as before.
+        assert_eq!(rules(false).list, vec![sbx("chatX")]);
+    }
+
+    #[test]
+    fn writable_folders_are_granted_in_both_spellings() {
+        let p = lettered();
+        let sandbox = PathBuf::from(LAID_OUT);
+        for sub in ["work", "downloads", "home", "appdata", "temp"] {
+            let real = sandbox.join(sub);
+            let on_letter = spell('S', &sandbox, &real);
+            assert_ne!(on_letter, real);
+            assert!(p.rw.contains(&real), "{sub} not writable as the real path");
+            assert!(p.rw.contains(&on_letter), "{sub} not writable on S:");
+        }
+        let build = paths::build_folder(&sandbox);
+        assert!(p.rw.contains(&build) && p.rw.contains(&spell('S', &sandbox, &build)));
+        let logs = sandbox.join("logs");
+        assert!(p.ro.contains(&logs) && p.ro.contains(&spell('S', &sandbox, &logs)));
+        assert!(!p.rw.iter().any(|g| logs.starts_with(g)), "logs is writable");
+        let tools = paths::tools_root();
+        assert!(p.ro.contains(&tools) && p.ro.contains(&spell('T', &tools, &tools)));
+        // The shared build letter is used only when the build folder is the shared target.
+        let shared = win_rules_on(&sandbox, Path::new(PROFILE), &[], "c", false, Some(Letters { build: Some('B'), ..LETTERS }));
+        assert!(!shared.rw.iter().any(|g| g.to_string_lossy().starts_with("B:")));
+    }
+
+    #[test]
+    fn nothing_under_the_profile_is_granted() {
+        let p = lettered();
+        let profile = Path::new(PROFILE);
+        for g in p.rw.iter().chain(&p.list) {
+            assert!(!g.starts_with(profile) && !profile.starts_with(g), "{g:?} opens the profile");
+        }
+        for g in &p.ro {
+            assert!(!g.starts_with(profile) && !profile.starts_with(g), "{g:?} opens the profile");
+        }
+        assert_eq!(p.deny, vec![profile.to_path_buf(), crate::app_data_dir()]);
     }
 }
