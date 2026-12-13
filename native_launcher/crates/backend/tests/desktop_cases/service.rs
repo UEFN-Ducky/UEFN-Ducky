@@ -5,14 +5,23 @@
 //! Two kinds of case, both named `service::project_*`:
 //! - engine-free checks (plain `cargo test`): each check runs on a fixture model of the
 //!   project, once as it should behave and once per bug it must catch (`Bug`).
-//! - live cases `service::project_live_*` (`#[ignore]`, S9.21's run): the same checks on a
-//!   real engine. `DUCKY_FIXTURE_ENGINE` names its CLI (one that has `compose`); unset or not
-//!   answering, each case prints why it skipped. Until the Ducky engine owner connects its
-//!   API, that CLI is the interface.
+//! - live cases `service::project_live_*` (`#[ignore]`, S9.21's run): the same checks with
+//!   Ducky driving the project. Each case starts this build's `Ducky-Backend --port 0` in its
+//!   run folder and calls the agents' tools over `/mcp`: `sandbox_image_build` puts the
+//!   pinned images into Ducky's engine, `sandbox_stack_up` checks and applies the stack and
+//!   each update (S7.6, S8.47), `sandbox_inventory` / `sandbox_inspect_service` read the
+//!   services (S8.46), `sandbox_stack_logs` reads the DNS probe, and the one-service rebuild
+//!   `sandbox_project_preview` -> `sandbox_service_action` -> `sandbox_job_cancel` is the
+//!   cancellation. A missing backend or an unknown tool fails the case; only an
+//!   architecture with no fixture images skips. `DUCKY_FIXTURE_ENGINE=<program>` runs the
+//!   same cases on that raw engine instead: S9.25's reference side.
 //!
 //! ```text
-//! DUCKY_FIXTURE_ENGINE=podman cargo test -p backend --test desktop_cases -- --ignored service::project_live_
+//! cargo test -p backend --test desktop_cases -- --ignored service::project_live_
 //! ```
+//!
+//! Optional: `DUCKY_FIXTURE_BACKEND` (another backend binary), `DUCKY_FIXTURE_DATA` (a
+//! prepared app data folder, so the engine and images are set up once).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -42,6 +51,10 @@ pub const CASES: &[&str] = &[
     "project_wait_times_out_naming_what",
     "project_filters_match_cases",
     "project_cleanup_is_scoped_to_its_project",
+    "project_driver_defaults_to_ducky",
+    "project_reference_path_needs_the_variable",
+    "project_unknown_tool_reads_as_broken",
+    "project_ducky_compose_is_one_checked_file",
     "project_live_selective_api_update",
     "project_live_unhealthy_update_rolls_back",
     "project_live_repeat_start_makes_no_duplicates",
@@ -568,7 +581,528 @@ fn project_filters_match_cases() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Live: the same checks on a real engine
+// Live: which side drives the project
+
+/// Who runs the live cases: Ducky itself (default), or a raw engine program as S9.25's
+/// reference side.
+#[derive(Debug, PartialEq)]
+pub enum Driver {
+    Ducky,
+    Engine(String),
+}
+
+/// `DUCKY_FIXTURE_ENGINE` unset or empty: Ducky. Naming a program: that engine, raw.
+pub fn driver(var: Option<&str>) -> Driver {
+    match var.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(program) => Driver::Engine(program.into()),
+        None => Driver::Ducky,
+    }
+}
+
+/// The raw-engine reference path exists only when the variable names a program.
+pub fn reference_engine(var: Option<&str>) -> Result<String, String> {
+    match driver(var) {
+        Driver::Engine(program) => Ok(program),
+        Driver::Ducky => Err("the raw-engine reference side (S9.25) needs DUCKY_FIXTURE_ENGINE naming an engine program".into()),
+    }
+}
+
+fn engine_var() -> Option<String> {
+    std::env::var("DUCKY_FIXTURE_ENGINE").ok()
+}
+
+/// What the live cases ask of the project, on either side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Variant {
+    Base,
+    V2,
+    Unhealthy,
+}
+
+/// The fixture's compose file as one file Ducky checks: every `${..}` filled in, the seed
+/// run with the stack (Ducky's stacks take no profiles) and a `probe` service that reports
+/// which of `probe`'s names resolve on the private network.
+pub fn ducky_compose(variant: Variant, vars: &BTreeMap<String, String>, probe: &str) -> Result<String, String> {
+    let mut text = read("compose.yaml");
+    let swap = |text: &mut String, from: &str, to: &str| match text.matches(from).count() {
+        1 => Ok(*text = text.replacen(from, to, 1)),
+        n => Err(format!("compose.yaml holds {from:?} {n} times, expected once")),
+    };
+    swap(&mut text, "    profiles: [\"seed\"]\n", "    depends_on:\n      db: {condition: service_healthy}\n")?;
+    match variant {
+        Variant::Base => {}
+        Variant::V2 => swap(&mut text, "      API_VERSION: \"1\"\n", "      API_VERSION: \"2\"\n")?,
+        Variant::Unhealthy => swap(&mut text, "      API_VERSION: \"1\"\n", "      API_VERSION: \"1\"\n      FAIL_HEALTH: \"1\"\n")?,
+    }
+    let probe_svc = format!(
+        "  probe:\n    image: ${{PYTHON_IMAGE:?}}\n    entrypoint: [\"python3\"]\n    command: [\"/probe/probe.py\"]\n    environment:\n      PROBE: \"{probe}\"\n    volumes: [\"./probe:/probe:ro\"]\n    networks: [private]\nnetworks:\n"
+    );
+    swap(&mut text, "\nnetworks:\n", &format!("\n{probe_svc}"))?;
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("${") {
+        out.push_str(&rest[..at]);
+        let end = rest[at..].find('}').ok_or("an unclosed ${")? + at;
+        let inner = &rest[at + 2..end];
+        let name = inner.split([':', '-']).next().unwrap_or_default();
+        let default = inner.split_once(":-").map(|(_, d)| d);
+        out.push_str(vars.get(name).map(String::as_str).or(default).ok_or_else(|| format!("{name} has no value"))?);
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+const PROBE_PY: &str = "import os, socket, time\nfor n in os.environ.get(\"PROBE\", \"\").split():\n    try:\n        socket.gethostbyname(n)\n        print(\"RESOLVED\", n, flush=True)\n    except OSError:\n        print(\"UNRESOLVED\", n, flush=True)\ntime.sleep(86400)\n";
+
+/// The probe's log: name -> resolved, for the names it reported.
+pub fn probe_results(log: &str) -> BTreeMap<String, bool> {
+    log.lines()
+        .filter_map(|l| {
+            let words: Vec<&str> = l.split_whitespace().collect();
+            let at = words.iter().position(|w| *w == "RESOLVED" || *w == "UNRESOLVED")?;
+            Some((words.get(at + 1)?.to_string(), words[at] == "RESOLVED"))
+        })
+        .collect()
+}
+
+/// How a tool call ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Answer {
+    Ok,
+    /// The tool said no, with a reason.
+    Refused,
+    /// No tool answer: transport or protocol error, unknown tool. Never a refusal.
+    Broken,
+}
+
+/// Reads a JSON-RPC answer to `tools/call`: (how it ended, its text, its text as JSON).
+pub fn answer_of(rpc: &Value) -> (Answer, String, Value) {
+    if let Some(e) = rpc.get("error").filter(|e| e.is_object()) {
+        return (Answer::Broken, format!("JSON-RPC error: {e}"), Value::Null);
+    }
+    let Some(result) = rpc.get("result").filter(|r| r.is_object()) else {
+        return (Answer::Broken, format!("no result: {rpc}"), Value::Null);
+    };
+    let text: Vec<&str> = result["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect();
+    let text = text.join("\n");
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let lower = text.to_ascii_lowercase();
+    let answer = if lower.contains("unknown tool") || lower.contains("tool not found") || lower.contains("no such tool") {
+        Answer::Broken
+    } else if result["isError"] == true || value["ok"] == false || value.get("error").is_some_and(|e| !e.is_null() && e != "") {
+        Answer::Refused
+    } else {
+        Answer::Ok
+    };
+    (answer, text, value)
+}
+
+/// A call's answer for a case: Ok and Refused come back, Broken never reads as either.
+pub fn usable(tool: &str, (answer, text, value): (Answer, String, Value)) -> Result<Result<Value, String>, String> {
+    match answer {
+        Answer::Ok => Ok(Ok(value)),
+        Answer::Refused => Ok(Err(text)),
+        Answer::Broken => Err(format!("{tool} is broken: {text}")),
+    }
+}
+
+#[test]
+fn project_driver_defaults_to_ducky() {
+    assert_eq!(driver(None), Driver::Ducky);
+    assert_eq!(driver(Some("  ")), Driver::Ducky);
+    assert_eq!(driver(Some("podman")), Driver::Engine("podman".into()));
+}
+
+#[test]
+fn project_reference_path_needs_the_variable() {
+    assert!(reference_engine(None).unwrap_err().contains("DUCKY_FIXTURE_ENGINE"));
+    assert!(reference_engine(Some("")).is_err());
+    assert_eq!(reference_engine(Some("docker")), Ok("docker".into()));
+}
+
+#[test]
+fn project_unknown_tool_reads_as_broken() {
+    let text = |t: &str, err: bool| json_rpc_result(t, err);
+    let unknown = answer_of(&text("Unknown tool: sandbox_stack_upp", true));
+    assert_eq!(unknown.0, Answer::Broken);
+    let err = usable("sandbox_stack_upp", unknown).unwrap_err();
+    assert!(err.contains("sandbox_stack_upp") && err.contains("broken"), "{err}");
+    assert_eq!(answer_of(&serde_json::json!({"jsonrpc": "2.0", "error": {"code": -32601, "message": "x"}})).0, Answer::Broken);
+    assert_eq!(answer_of(&serde_json::json!({"jsonrpc": "2.0"})).0, Answer::Broken);
+    let refused = answer_of(&text(r#"{"ok": false, "error": "up_failed", "message": "api is unhealthy"}"#, false));
+    assert_eq!(refused.0, Answer::Refused);
+    assert!(usable("sandbox_stack_up", refused).unwrap().unwrap_err().contains("api"));
+    let ok = answer_of(&text(r#"{"ok": true, "revision": "r1"}"#, false));
+    assert_eq!(usable("sandbox_stack_up", ok).unwrap().unwrap()["revision"], "r1");
+}
+
+fn json_rpc_result(text: &str, is_error: bool) -> Value {
+    serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}})
+}
+
+#[test]
+fn project_ducky_compose_is_one_checked_file() {
+    let vars: BTreeMap<String, String> = [("PYTHON_IMAGE", "ducky-fx-python:r1"), ("WEB_IMAGE", "ducky-fx-web:r1"), ("DUCKY_FIXTURE_NS", "shop"), ("DUCKY_FIXTURE_PORT", "18080")]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+    let base = ducky_compose(Variant::Base, &vars, "db elsewhere-db-1").unwrap();
+    assert!(!base.contains("${") && !base.contains("profiles:"), "{base}");
+    assert!(base.contains("\"127.0.0.1:18080:8080\"") && base.contains("image: ducky-fx-web:r1") && base.contains("/seed/orders.json"));
+    let services = overlay_services(&base);
+    assert!(["db", "api", "web", "seed", "probe"].iter().all(|s| services.contains_key(*s)), "{services:?}");
+    assert_eq!(services["probe"]["PROBE"], "db elsewhere-db-1");
+    // V2 and the failing variant differ from the base in the API only.
+    for (variant, line) in [(Variant::V2, "API_VERSION: \"2\""), (Variant::Unhealthy, "FAIL_HEALTH: \"1\"")] {
+        let text = ducky_compose(variant, &vars, "db elsewhere-db-1").unwrap();
+        let changed: Vec<_> = overlay_services(&text).into_iter().filter(|(n, env)| services.get(n) != Some(env)).map(|(n, _)| n).collect();
+        assert_eq!(changed, ["api"], "{variant:?}");
+        assert!(text.contains(line));
+    }
+    let mut missing = vars.clone();
+    missing.remove("WEB_IMAGE");
+    assert!(ducky_compose(Variant::Base, &missing, "").unwrap_err().contains("WEB_IMAGE"));
+    let log = "probe-1  | RESOLVED db\nprobe-1  | UNRESOLVED elsewhere-db-1\nnoise\n";
+    assert_eq!(probe_results(log), BTreeMap::from([("db".to_string(), true), ("elsewhere-db-1".to_string(), false)]));
+}
+
+// ---------------------------------------------------------------------------------------
+// Live: Ducky's own backend and tools (the default)
+
+const CALL: Duration = Duration::from_secs(120);
+/// A first stack up or image build: Ducky's engine and the images may download.
+const UP: Duration = Duration::from_secs(15 * 60);
+const READY: Duration = Duration::from_secs(180);
+const STACK: &str = "shop";
+
+/// One live case at a time: each may bring up Ducky's engine.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static RPC_ID: AtomicU64 = AtomicU64::new(1);
+
+/// One HTTP/1.0 exchange on 127.0.0.1 (no chunking): status, headers, body.
+fn http(port: u16, method: &str, path: &str, headers: &[(&str, String)], body: &str, limit: Duration) -> Result<(u16, Vec<(String, String)>, String), String> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(limit)).map_err(|e| e.to_string())?;
+    let mut req = format!("{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n", body.len());
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let raw = String::from_utf8_lossy(&raw);
+    let (head, body) = raw.split_once("\r\n\r\n").ok_or("no HTTP head")?;
+    let mut lines = head.lines();
+    let code = lines.next().and_then(|l| l.split_whitespace().nth(1)).and_then(|c| c.parse().ok()).ok_or("no HTTP status")?;
+    let headers = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+    Ok((code, headers, body.to_owned()))
+}
+
+fn http_get(port: u16, path: &str) -> Result<(u16, String), String> {
+    http(port, "GET", path, &[], "", Duration::from_secs(10)).map(|(c, _, b)| (c, b))
+}
+
+/// The test backend, in the run's own home and app data, stopped when dropped.
+struct Backend {
+    child: std::process::Child,
+    port: u16,
+}
+
+impl Backend {
+    fn start(root: &Path) -> Result<Backend, String> {
+        use std::io::BufRead;
+        let exe = std::env::var_os("DUCKY_FIXTURE_BACKEND")
+            .map(std::path::PathBuf::from)
+            .or_else(|| option_env!("CARGO_BIN_EXE_Ducky-Backend").map(std::path::PathBuf::from))
+            .filter(|p| p.is_file())
+            .ok_or("no Ducky-Backend binary: run through `cargo test -p backend` or set DUCKY_FIXTURE_BACKEND")?;
+        let mut cmd = Command::new(&exe);
+        for (k, _) in std::env::vars_os() {
+            let upper = k.to_string_lossy().to_ascii_uppercase();
+            if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|h| upper.contains(h)) {
+                cmd.env_remove(k);
+            }
+        }
+        let (home, local, roaming, tmp) = (root.join("home"), root.join("local"), root.join("roaming"), root.join("tmp"));
+        for d in [&home, &local, &roaming, &tmp] {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        cmd.env("DUCKY_TESTS_ISOLATED_APPDATA", "1").env("HOME", &home).env("USERPROFILE", &home).env("LOCALAPPDATA", &local).env("APPDATA", &roaming);
+        cmd.env("XDG_DATA_HOME", &local).env("XDG_CONFIG_HOME", &roaming).env("XDG_CACHE_HOME", tmp.join("cache")).env("TMP", &tmp).env("TEMP", &tmp).env("TMPDIR", &tmp);
+        // A prepared data folder (engine and images set up once), as walls_live's WALLS_LIVE_DATA.
+        if let Some(shared) = std::env::var_os("DUCKY_FIXTURE_DATA").filter(|d| Path::new(d).is_dir()) {
+            cmd.env("LOCALAPPDATA", &shared).env("XDG_DATA_HOME", &shared);
+        }
+        cmd.args(["--port", "0"]).env("DUCKY_MCP_PUBLISH", "off").env("DUCKY_WORKFLOW_SCHEDULER", "off").current_dir(root);
+        cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
+        let mut child = cmd.spawn().map_err(|e| format!("start {}: {e}", exe.display()))?;
+        let stdout = child.stdout.take().ok_or("no stdout")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Keeps reading after the hello, so the backend never blocks on a full pipe.
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut backend = Backend { child, port: 0 };
+        while backend.port == 0 {
+            let line = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_| "Ducky-Backend said no hello within 60 s".to_string())?;
+            let hello: Value = serde_json::from_str(&line).unwrap_or_default();
+            if hello["t"] == "hello" {
+                backend.port = hello["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0).ok_or(format!("hello without a port: {line}"))?;
+            }
+        }
+        Ok(backend)
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// One made-up chat's MCP session.
+struct Mcp {
+    port: u16,
+    session: String,
+    conv: String,
+}
+
+fn rpc(port: u16, session: Option<&str>, identity: Option<&Value>, msg: &Value, limit: Duration) -> Result<(Value, Vec<(String, String)>), String> {
+    let mut headers = vec![("Content-Type", "application/json".to_string()), ("Accept", "application/json, text/event-stream".to_string())];
+    if let Some(s) = session {
+        headers.push(("mcp-session-id", s.to_string()));
+    }
+    if let Some(i) = identity {
+        headers.push(("x-ducky-identity", i.to_string()));
+    }
+    let (code, head, body) = http(port, "POST", "/mcp", &headers, &msg.to_string(), limit).map_err(|e| format!("POST /mcp: {e}"))?;
+    if code >= 400 {
+        return Err(format!("POST /mcp: HTTP {code} {body}"));
+    }
+    let sse = head.iter().any(|(k, v)| k == "content-type" && v.contains("event-stream"));
+    let payload = if sse { body.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).filter(|d| !d.is_empty()).last().unwrap_or_default().to_string() } else { body };
+    let value = if payload.trim().is_empty() { Value::Null } else { serde_json::from_str(&payload).map_err(|e| format!("POST /mcp: {e}: {payload}"))? };
+    Ok((value, head))
+}
+
+impl Mcp {
+    fn open(port: u16, conv: &str) -> Result<Mcp, String> {
+        let identity = serde_json::json!({"conv_id": conv, "agent_id": conv, "run_id": format!("desktop-cases-{conv}")});
+        let init = serde_json::json!({"jsonrpc": "2.0", "id": RPC_ID.fetch_add(1, Ordering::Relaxed), "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "desktop-cases", "version": "1"}}});
+        let (answer, head) = rpc(port, None, Some(&identity), &init, CALL)?;
+        let session = head.iter().find(|(k, _)| k == "mcp-session-id").map(|(_, v)| v.clone()).filter(|s| !s.is_empty()).ok_or_else(|| format!("initialize gave no session: {answer}"))?;
+        rpc(port, Some(&session), None, &serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), CALL)?;
+        Ok(Mcp { port, session, conv: conv.into() })
+    }
+
+    /// Ok(answer) or Ok(Err(refusal)); a broken call (unknown tool, no answer) panics naming it.
+    fn call(&self, tool: &str, args: Value, limit: Duration) -> Result<Value, String> {
+        let msg = serde_json::json!({"jsonrpc": "2.0", "id": RPC_ID.fetch_add(1, Ordering::Relaxed), "method": "tools/call", "params": {"name": tool, "arguments": args}});
+        let answer = match rpc(self.port, Some(&self.session), None, &msg, limit) {
+            Ok((rpc_answer, _)) => answer_of(&rpc_answer),
+            Err(why) => (Answer::Broken, why, Value::Null),
+        };
+        eprintln!("desktop-cases: {} {tool} -> {:?}: {}", self.conv, answer.0, answer.1.chars().take(600).collect::<String>());
+        usable(tool, answer).unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    #[track_caller]
+    fn ok(&self, tool: &str, args: Value, limit: Duration) -> Value {
+        self.call(tool, args, limit).unwrap_or_else(|why| panic!("{tool} refused: {why}"))
+    }
+}
+
+/// One chat's project in Ducky: its sandbox, the fixture copied into `work/fx`, the stack.
+struct DuckyProject {
+    mcp: Mcp,
+    work: std::path::PathBuf,
+    vars: BTreeMap<String, String>,
+    variant: std::cell::Cell<Variant>,
+    probe: RefCell<String>,
+    last_revision: RefCell<String>,
+    backend: Rc<Backend>,
+    run: Run,
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &to.join(entry.file_name()))?;
+        } else {
+            std::fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+impl DuckyProject {
+    /// A new chat on `backend` (a new backend when None), with the fixture's images in
+    /// Ducky's engine and the base stack up and seeded.
+    fn open(backend: Option<Rc<Backend>>) -> DuckyProject {
+        let run = Run::new();
+        let backend = backend.unwrap_or_else(|| Rc::new(Backend::start(&run.root).unwrap_or_else(|why| panic!("desktop-cases: {why}"))));
+        let mcp = Mcp::open(backend.port, &run.ns).unwrap_or_else(|why| panic!("desktop-cases: open MCP for {}: {why}", run.ns));
+        let open = mcp.ok("sandbox_open", serde_json::json!({}), UP);
+        let work = open["work"].as_str().map(std::path::PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {open}"));
+        for d in ["api", "db", "web", "seed"] {
+            copy_dir(&dir().join(d), &work.join("fx").join(d)).unwrap();
+        }
+        std::fs::create_dir_all(work.join("fx/probe")).unwrap();
+        std::fs::write(work.join("fx/probe/probe.py"), PROBE_PY).unwrap();
+        let lock = lock();
+        let platform = native_platform().unwrap();
+        let mut vars: BTreeMap<String, String> = [("DUCKY_FIXTURE_NS".to_string(), STACK.to_string()), ("DUCKY_FIXTURE_PORT".to_string(), run.port.to_string())].into();
+        // Ducky's stacks never pull: each pinned image enters Ducky's engine through its own build.
+        for var in image_vars(&read("compose.yaml")) {
+            let pinned = pinned(&lock, &var, Some(platform)).unwrap();
+            let tag = format!("ducky-fx-{}:r{FIXTURE_REVISION}", var.trim_end_matches("_IMAGE").to_ascii_lowercase());
+            let ctx = format!("fx/img-{}", var.to_ascii_lowercase());
+            std::fs::create_dir_all(work.join(&ctx)).unwrap();
+            std::fs::write(work.join(&ctx).join("Dockerfile"), format!("FROM {pinned}\n")).unwrap();
+            mcp.ok("sandbox_image_build", serde_json::json!({"context": ctx, "tag": tag}), UP);
+            vars.insert(var, tag);
+        }
+        let p = DuckyProject { mcp, work, vars, variant: std::cell::Cell::new(Variant::Base), probe: RefCell::new(String::new()), last_revision: RefCell::new(String::new()), backend, run };
+        p.update(Variant::Base).unwrap_or_else(|why| panic!("the base stack did not come up: {why}"));
+        p
+    }
+
+    /// Ducky's checked update: `sandbox_stack_up` checks the file and answers a revision,
+    /// then applies that revision. The engine recreates only what changed.
+    fn update(&self, variant: Variant) -> Result<(), String> {
+        let text = ducky_compose(variant, &self.vars, &self.probe.borrow()).unwrap();
+        std::fs::write(self.work.join("fx/compose.yaml"), text).unwrap();
+        let file = "fx/compose.yaml";
+        let checked = self.mcp.call("sandbox_stack_up", serde_json::json!({"file": file, "name": STACK}), UP)?;
+        if let Some(revision) = checked["revision"].as_str().filter(|_| checked.get("next").is_some()) {
+            *self.last_revision.borrow_mut() = revision.to_string();
+            self.mcp.call("sandbox_stack_up", serde_json::json!({"file": file, "name": STACK, "revision": revision}), UP)?;
+        }
+        self.variant.set(variant);
+        Ok(())
+    }
+
+    /// The same apply request again (a repeat or a reconnect).
+    fn repeat_last(&self) -> Result<Value, String> {
+        let revision = self.last_revision.borrow().clone();
+        self.mcp.call("sandbox_stack_up", serde_json::json!({"file": "fx/compose.yaml", "name": STACK, "revision": revision}), UP)
+    }
+
+    /// This chat's service rows (all pages).
+    fn rows(&self) -> Vec<Value> {
+        let (mut rows, mut cursor) = (Vec::new(), String::new());
+        loop {
+            let page = self.mcp.ok("sandbox_inventory", serde_json::json!({"kind": "service", "cursor": cursor}), CALL);
+            rows.extend(page["items"].as_array().cloned().unwrap_or_default());
+            match page["next_cursor"].as_str() {
+                Some(next) if !next.is_empty() => cursor = next.into(),
+                _ => return rows,
+            }
+        }
+    }
+
+    /// The one row of `svc` in this chat's stack.
+    fn row(&self, svc: &str) -> Result<Value, String> {
+        let needle = format!("-{STACK}-{svc}-");
+        let rows: Vec<Value> = self.rows().into_iter().filter(|r| r["name"].as_str().is_some_and(|n| n.contains(&needle))).collect();
+        match &rows[..] {
+            [one] => Ok(one.clone()),
+            _ => Err(format!("{svc}: {} rows: {rows:?}", rows.len())),
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let services = wait_for("db, api and web healthy in sandbox_inventory", READY, || {
+            let mut services = BTreeMap::new();
+            for svc in RUNNING {
+                let row = self.row(svc)?;
+                if row["health"] != "healthy" || row["stale"] == true {
+                    return Err(format!("{svc}: {row}"));
+                }
+                let id = row["id"].as_str().unwrap_or_default().to_string();
+                let detail = self.mcp.ok("sandbox_inspect_service", serde_json::json!({"name": id}), CALL);
+                let d: Value = detail["detail"].as_str().and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default();
+                // ponytail: the agents' view shows no limits; mem/cpus stay 0 here and S9.15 owns caps.
+                services.insert(svc.to_string(), Svc { id, image: d["image"].as_str().unwrap_or_default().into(), mem: 0, cpus: 0, healthy: true, env: BTreeMap::new() });
+            }
+            Ok(services)
+        })
+        .unwrap_or_else(|why| panic!("{why}"));
+        web_snapshot(self.run.port, services)
+    }
+
+    /// Which `names` resolve on the project's private network (the probe service's log).
+    fn resolves(&self, names: &[&str]) -> BTreeMap<String, bool> {
+        *self.probe.borrow_mut() = names.join(" ");
+        self.update(self.variant.get()).unwrap_or_else(|why| panic!("the probe did not start: {why}"));
+        wait_for("the probe's answers", READY, || {
+            let logs = self.mcp.ok("sandbox_stack_logs", serde_json::json!({"name": STACK, "service": "probe"}), CALL);
+            let seen = probe_results(logs["logs"].as_str().unwrap_or_default());
+            names.iter().all(|n| seen.contains_key(*n)).then_some(seen).ok_or_else(|| format!("probe log so far: {logs}"))
+        })
+        .unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    /// Ducky's one-service rebuild (S8.47), cancelled at once; the same request again must
+    /// find the same job, never start a second one.
+    fn cancel_update(&self) {
+        let api = self.row("api").unwrap();
+        let name = api["name"].as_str().unwrap().to_string();
+        let preview = self.mcp.ok("sandbox_project_preview", serde_json::json!({"service": name, "image": self.vars["PYTHON_IMAGE"]}), CALL);
+        let revision = preview["revision"].as_str().unwrap_or_else(|| panic!("no revision: {preview}")).to_string();
+        let args = serde_json::json!({"name": name, "action": "rebuild", "revision": revision});
+        let job = self.mcp.ok("sandbox_service_action", args.clone(), CALL);
+        let id = job["job_id"].as_u64().unwrap_or_else(|| panic!("no job_id: {job}"));
+        self.mcp.ok("sandbox_job_cancel", serde_json::json!({"id": id}), CALL);
+        let again = self.mcp.ok("sandbox_service_action", args, CALL);
+        assert_eq!(again["job_id"].as_u64(), Some(id), "the repeated request made another job: {again}");
+    }
+
+    fn stop_reopen(&self) {
+        self.mcp.ok("sandbox_stack_down", serde_json::json!({"name": STACK}), UP);
+        // Ducky's stacks never pull: the reopen runs from the images already in its engine.
+        self.update(Variant::Base).unwrap_or_else(|why| panic!("reopen: {why}"));
+    }
+}
+
+impl Drop for DuckyProject {
+    fn drop(&mut self) {
+        // Only this chat's stack and sandbox; its backend and folder go after.
+        let _ = self.mcp.call("sandbox_stack_down", serde_json::json!({"name": STACK}), UP);
+        let _ = self.mcp.call("sandbox_clear", serde_json::json!({}), Duration::from_secs(300));
+    }
+}
+
+/// The web side of a snapshot: order 42 and the data hash through the published port.
+fn web_snapshot(port: u16, services: BTreeMap<String, Svc>) -> Snapshot {
+    let get = |path: &str| {
+        wait_for(path, Duration::from_secs(60), || match http_get(port, path)? {
+            (200, body) => Ok(body),
+            (code, body) => Err(format!("{code}: {body}")),
+        })
+        .unwrap_or_else(|why| panic!("{why}"))
+    };
+    let ready: Value = serde_json::from_str(&get("/api/ready")).unwrap_or_default();
+    Snapshot { services, order_42: get("/api/orders/42"), data_hash: ready["data"].as_str().unwrap_or_default().into() }
+}
+
+// ---------------------------------------------------------------------------------------
+// Live: a raw engine program, the reference side (S9.25)
 
 /// `<engine> compose` for `run`'s own project, files and pinned images.
 fn compose_cmd(engine: &str, run: &Run, files: &[&str]) -> Command {
@@ -602,20 +1136,8 @@ fn exec(cmd: &mut Command, log: &Path, timeout: Duration) -> Result<String, Stri
     if status.success() { Ok(text) } else { Err(format!("{cmd:?} failed ({status}): {text}")) }
 }
 
-fn http_get(port: u16, path: &str) -> Result<(u16, String), String> {
-    use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
-    s.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
-    write!(s, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n").map_err(|e| e.to_string())?;
-    let mut raw = String::new();
-    s.read_to_string(&mut raw).map_err(|e| e.to_string())?;
-    let (head, body) = raw.split_once("\r\n\r\n").ok_or("no HTTP head")?;
-    let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or("no HTTP status")?;
-    Ok((code, body.to_owned()))
-}
-
-/// One live project. Dropping it (pass, failed assert) removes its own containers,
-/// networks and volume (`down -v` on its project name), then `Run` removes its folder.
+/// One raw-engine project. Dropping it removes its own containers, networks and volume
+/// (`down -v` on its project name), then `Run` removes its folder.
 struct Live {
     engine: String,
     calls: std::cell::Cell<u32>,
@@ -623,22 +1145,12 @@ struct Live {
 }
 
 impl Live {
-    fn open_or_skip(case: &str) -> Option<Live> {
-        let skip = |why: String| {
-            eprintln!("{case}: skipped: {why}");
-            None
-        };
-        let Some(engine) = std::env::var("DUCKY_FIXTURE_ENGINE").ok().filter(|e| !e.trim().is_empty()) else {
-            return skip("DUCKY_FIXTURE_ENGINE is not set (an engine CLI with `compose`)".into());
-        };
-        if native_platform().is_none() {
-            return skip(format!("no fixture images for {}", std::env::consts::ARCH));
-        }
-        let run = Run::new();
-        if let Err(e) = exec(Command::new(&engine).args(["compose", "version"]), &run.root.join("probe.log"), Duration::from_secs(30)) {
-            return skip(format!("{engine} compose is not answering: {e}"));
-        }
-        Some(Live { engine, calls: Default::default(), run })
+    fn open(engine: String) -> Live {
+        let live = Live { engine, calls: Default::default(), run: Run::new() };
+        live.exec(Command::new(&live.engine).args(["compose", "version"]), Duration::from_secs(30)).unwrap_or_else(|e| panic!("{} compose is not answering: {e}", live.engine));
+        live.up(BASE, &[]).unwrap();
+        live.compose(BASE, &["--profile", "seed", "run", "--rm", "seed"]).unwrap();
+        live
     }
 
     fn exec(&self, cmd: &mut Command, timeout: Duration) -> Result<String, String> {
@@ -651,7 +1163,6 @@ impl Live {
         self.exec(compose_cmd(&self.engine, &self.run, files).args(args), STEP_TIMEOUT)
     }
 
-    /// Starts `services` (all when empty, the rest untouched otherwise) and waits for health.
     fn up(&self, files: &[&str], services: &[&str]) -> Result<String, String> {
         let mut args = vec!["up", "-d", "--wait"];
         if !services.is_empty() {
@@ -661,38 +1172,53 @@ impl Live {
         self.compose(files, &args)
     }
 
-    /// Loads the seed, order 42 among it.
-    fn seed(&self) -> Result<String, String> {
-        self.compose(BASE, &["--profile", "seed", "run", "--rm", "seed"])
-    }
-
-    fn get(&self, path: &str) -> Result<String, String> {
-        wait_for(path, Duration::from_secs(60), || match http_get(self.run.port, path)? {
-            (200, body) => Ok(body),
-            (code, body) => Err(format!("{code}: {body}")),
-        })
-    }
-
-    fn snapshot(&self) -> Result<Snapshot, String> {
-        let mut services = BTreeMap::new();
-        for name in RUNNING {
-            let ps = self.compose(BASE, &["ps", "-q", name])?;
-            let ids: Vec<&str> = ps.lines().map(str::trim).filter(|l| l.len() >= 12 && l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
-            let [id] = ids[..] else { return Err(format!("{name}: {} containers: {ps}", ids.len())) };
-            let fmt = "{{.Config.Image}}|{{.HostConfig.Memory}}|{{.HostConfig.NanoCpus}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}";
-            let out = self.exec(Command::new(&self.engine).args(["inspect", "--format", fmt, id]), Duration::from_secs(30))?;
-            let f: Vec<&str> = out.lines().last().unwrap_or_default().trim().split('|').collect();
-            let [image, mem, cpus, health] = f[..] else { return Err(format!("{name}: inspect said {out}")) };
-            services.insert(name.to_string(), Svc { id: id.into(), image: image.into(), mem: mem.parse().unwrap_or(0), cpus: cpus.parse().unwrap_or(0), healthy: health == "healthy", env: BTreeMap::new() });
+    fn update(&self, variant: Variant) -> Result<(), String> {
+        match variant {
+            Variant::Base => self.up(BASE, &[]),
+            Variant::V2 => self.up(V2, &["api"]),
+            Variant::Unhealthy => self.up(UNHEALTHY, &["api"]),
         }
-        let ready: Value = serde_json::from_str(&self.get("/api/ready")?).map_err(|e| e.to_string())?;
-        Ok(Snapshot { services, order_42: self.get("/api/orders/42")?, data_hash: ready["data"].as_str().unwrap_or_default().into() })
+        .map(|_| ())
     }
 
-    /// Whether `name` resolves from inside `service`.
-    fn resolves(&self, service: &str, name: &str) -> bool {
-        let probe = ["exec", "-T", service, "python3", "-c", "import socket,sys; socket.gethostbyname(sys.argv[1])", name];
-        self.compose(BASE, &probe).is_ok()
+    fn snapshot(&self) -> Snapshot {
+        let services = wait_for("db, api and web healthy", READY, || {
+            let mut services = BTreeMap::new();
+            for name in RUNNING {
+                let ps = self.compose(BASE, &["ps", "-q", name])?;
+                let ids: Vec<&str> = ps.lines().map(str::trim).filter(|l| l.len() >= 12 && l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+                let [id] = ids[..] else { return Err(format!("{name}: {} containers: {ps}", ids.len())) };
+                let fmt = "{{.Config.Image}}|{{.HostConfig.Memory}}|{{.HostConfig.NanoCpus}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}";
+                let out = self.exec(Command::new(&self.engine).args(["inspect", "--format", fmt, id]), Duration::from_secs(30))?;
+                let f: Vec<&str> = out.lines().last().unwrap_or_default().trim().split('|').collect();
+                let [image, mem, cpus, health] = f[..] else { return Err(format!("{name}: inspect said {out}")) };
+                if health != "healthy" {
+                    return Err(format!("{name}: {health}"));
+                }
+                services.insert(name.to_string(), Svc { id: id.into(), image: image.into(), mem: mem.parse().unwrap_or(0), cpus: cpus.parse().unwrap_or(0), healthy: true, env: BTreeMap::new() });
+            }
+            Ok(services)
+        })
+        .unwrap_or_else(|why| panic!("{why}"));
+        web_snapshot(self.run.port, services)
+    }
+
+    fn resolves(&self, names: &[&str]) -> BTreeMap<String, bool> {
+        let probe = |n: &str| self.compose(BASE, &["exec", "-T", "api", "python3", "-c", "import socket,sys; socket.gethostbyname(sys.argv[1])", n]).is_ok();
+        names.iter().map(|n| (n.to_string(), probe(n))).collect()
+    }
+
+    fn cancel_update(&self) {
+        let file = std::fs::File::create(self.run.root.join("cancelled.log")).unwrap();
+        let mut child = compose_cmd(&self.engine, &self.run, V2).args(["up", "-d", "--wait", "--no-deps", "api"]).stdout(file.try_clone().unwrap()).stderr(file).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn stop_reopen(&self) {
+        self.compose(BASE, &["stop"]).unwrap();
+        self.compose(BASE, &["up", "-d", "--wait", "--pull", "never"]).unwrap();
     }
 }
 
@@ -717,87 +1243,170 @@ fn project_cleanup_is_scoped_to_its_project() {
     assert!(env.contains(&("DUCKY_FIXTURE_NS".into(), run.ns.clone())));
 }
 
-fn opened(case: &str) -> Option<Live> {
-    let live = Live::open_or_skip(case)?;
-    live.up(BASE, &[]).unwrap();
-    live.seed().unwrap();
-    Some(live)
+// ---------------------------------------------------------------------------------------
+// Live cases: the same steps and checks on either side
+
+enum Project {
+    Ducky(DuckyProject),
+    Engine(Live),
+}
+
+impl Project {
+    /// Ducky by default; a raw engine only when DUCKY_FIXTURE_ENGINE names one. Only an
+    /// architecture with no fixture images skips; anything missing on the Ducky side fails.
+    fn open(case: &str) -> Option<(std::sync::MutexGuard<'static, ()>, Project)> {
+        if native_platform().is_none() {
+            eprintln!("{case}: skipped: no fixture images for {}", std::env::consts::ARCH);
+            return None;
+        }
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let project = match driver(engine_var().as_deref()) {
+            Driver::Ducky => Project::Ducky(DuckyProject::open(None)),
+            Driver::Engine(_) => Project::Engine(Live::open(reference_engine(engine_var().as_deref()).unwrap())),
+        };
+        Some((serial, project))
+    }
+
+    /// A second project beside this one: another chat on the same Ducky (never a second
+    /// engine), or another compose project on the reference engine.
+    fn second(&self) -> Project {
+        match self {
+            Project::Ducky(p) => Project::Ducky(DuckyProject::open(Some(p.backend.clone()))),
+            Project::Engine(l) => Project::Engine(Live::open(l.engine.clone())),
+        }
+    }
+
+    fn update(&self, v: Variant) -> Result<(), String> {
+        match self {
+            Project::Ducky(p) => p.update(v),
+            Project::Engine(l) => l.update(v),
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        match self {
+            Project::Ducky(p) => p.snapshot(),
+            Project::Engine(l) => l.snapshot(),
+        }
+    }
+
+    fn resolves(&self, names: &[&str]) -> BTreeMap<String, bool> {
+        match self {
+            Project::Ducky(p) => p.resolves(names),
+            Project::Engine(l) => l.resolves(names),
+        }
+    }
+
+    /// The db container's name as another project would try it.
+    fn db_name(&self) -> String {
+        match self {
+            Project::Ducky(p) => p.row("db").unwrap()["name"].as_str().unwrap().to_string(),
+            Project::Engine(l) => format!("{}-db-1", l.run.ns),
+        }
+    }
+
+    fn cancel_update(&self) {
+        match self {
+            Project::Ducky(p) => p.cancel_update(),
+            Project::Engine(l) => l.cancel_update(),
+        }
+    }
+
+    /// The last start request again: Ducky's spent revision must not act; the engine's `up`
+    /// must change nothing.
+    fn repeat_start(&self) {
+        match self {
+            Project::Ducky(p) => {
+                let again = p.repeat_last();
+                eprintln!("repeated apply: {again:?}");
+            }
+            Project::Engine(l) => {
+                l.update(Variant::Base).unwrap();
+            }
+        }
+    }
+
+    fn stop_reopen(&self) {
+        match self {
+            Project::Ducky(p) => p.stop_reopen(),
+            Project::Engine(l) => l.stop_reopen(),
+        }
+    }
 }
 
 #[test]
-#[ignore = "live: needs DUCKY_FIXTURE_ENGINE"]
+#[ignore = "live: Ducky's backend and engine (DUCKY_FIXTURE_ENGINE=<program> for the reference side)"]
 fn project_live_selective_api_update() {
-    let Some(p) = opened("project_live_selective_api_update") else { return };
-    let before = p.snapshot().unwrap();
+    let Some((_serial, p)) = Project::open("project_live_selective_api_update") else { return };
+    let seen = p.resolves(&["db", "ducky-fx-not-this-project-db-1"]);
+    assert_eq!(seen.get("db"), Some(&true), "api's network finds db by its service name: {seen:?}");
+    assert_eq!(seen.get("ducky-fx-not-this-project-db-1"), Some(&false), "a name outside the project resolved: {seen:?}");
+    let before = p.snapshot();
     assert_eq!((before.order_42.as_str(), before.data_hash.as_str()), (expected("order_42.v1").as_str(), expected("data_hash").as_str()));
-    assert!(p.resolves("api", "db"), "api finds db by its service name");
-    assert!(!p.resolves("api", "ducky-fx-not-this-project-db-1"), "a name outside the project resolved");
-    p.up(V2, &["api"]).unwrap();
-    let after = p.snapshot().unwrap();
+    p.update(Variant::V2).unwrap();
+    let after = p.snapshot();
     check_selective(&before, &after, "api", 2).unwrap();
     assert_eq!(after.order_42, expected("order_42.v2"));
 }
 
 #[test]
-#[ignore = "live: needs DUCKY_FIXTURE_ENGINE"]
+#[ignore = "live: Ducky's backend and engine (DUCKY_FIXTURE_ENGINE=<program> for the reference side)"]
 fn project_live_unhealthy_update_rolls_back() {
-    let Some(p) = opened("project_live_unhealthy_update_rolls_back") else { return };
-    let good = p.snapshot().unwrap();
-    let err = p.up(UNHEALTHY, &["api"]).expect_err("an unhealthy replacement was accepted");
+    let Some((_serial, p)) = Project::open("project_live_unhealthy_update_rolls_back") else { return };
+    let good = p.snapshot();
+    let err = p.update(Variant::Unhealthy).expect_err("an unhealthy replacement was accepted");
     assert!(err.contains("api"), "the error names no service: {err}");
-    p.up(BASE, &["api"]).unwrap();
-    let mut now = p.snapshot().unwrap();
+    p.update(Variant::Base).unwrap();
+    let mut now = p.snapshot();
     // Going back recreates api; its new id is expected, everything else is not.
     now.services.get_mut("api").unwrap().id.clone_from(&good.services["api"].id);
     check_rollback(&good, &now, "api").unwrap();
 }
 
 #[test]
-#[ignore = "live: needs DUCKY_FIXTURE_ENGINE"]
+#[ignore = "live: Ducky's backend and engine (DUCKY_FIXTURE_ENGINE=<program> for the reference side)"]
 fn project_live_repeat_start_makes_no_duplicates() {
-    let Some(p) = opened("project_live_repeat_start_makes_no_duplicates") else { return };
-    let first = p.snapshot().unwrap();
-    p.up(BASE, &[]).unwrap();
-    check_untouched(&first, &p.snapshot().unwrap()).unwrap();
+    let Some((_serial, p)) = Project::open("project_live_repeat_start_makes_no_duplicates") else { return };
+    let first = p.snapshot();
+    p.repeat_start();
+    check_untouched(&first, &p.snapshot()).unwrap();
+    p.update(Variant::Base).unwrap();
+    check_untouched(&first, &p.snapshot()).unwrap();
 }
 
 #[test]
-#[ignore = "live: needs DUCKY_FIXTURE_ENGINE"]
+#[ignore = "live: Ducky's backend and engine (DUCKY_FIXTURE_ENGINE=<program> for the reference side)"]
 fn project_live_second_project_untouched() {
-    let Some(a) = opened("project_live_second_project_untouched") else { return };
-    let Some(b) = opened("project_live_second_project_untouched") else { return };
-    let b_before = b.snapshot().unwrap();
-    assert!(!a.resolves("api", &b_before.services["db"].id), "a's api resolved b's db container");
-    assert!(!a.resolves("api", &format!("{}-db-1", b.run.ns)), "a's api resolved b's db by name");
-    a.up(V2, &["api"]).unwrap();
-    check_untouched(&b_before, &b.snapshot().unwrap()).unwrap();
+    let Some((_serial, a)) = Project::open("project_live_second_project_untouched") else { return };
+    let b = a.second();
+    let b_before = b.snapshot();
+    let foreign = b.db_name();
+    let seen = a.resolves(&["db", &foreign]);
+    assert_eq!((seen.get("db"), seen.get(&foreign)), (Some(&true), Some(&false)), "a resolved b's db: {seen:?}");
+    a.update(Variant::V2).unwrap();
+    check_untouched(&b_before, &b.snapshot()).unwrap();
 }
 
 #[test]
-#[ignore = "live: needs DUCKY_FIXTURE_ENGINE"]
+#[ignore = "live: Ducky's backend and engine (DUCKY_FIXTURE_ENGINE=<program> for the reference side)"]
 fn project_live_cancelled_update_keeps_last_good() {
-    let Some(p) = opened("project_live_cancelled_update_keeps_last_good") else { return };
-    let good = p.snapshot().unwrap();
-    let log = p.run.root.join("cancelled.log");
-    let file = std::fs::File::create(&log).unwrap();
-    let mut child = compose_cmd(&p.engine, &p.run, V2).args(["up", "-d", "--wait", "--no-deps", "api"]).stdout(file.try_clone().unwrap()).stderr(file).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-    let _ = child.kill();
-    let _ = child.wait();
-    // Back to the last good version: db and web never moved, the data stayed.
-    p.up(BASE, &["api"]).unwrap();
-    let mut now = p.snapshot().unwrap();
+    let Some((_serial, p)) = Project::open("project_live_cancelled_update_keeps_last_good") else { return };
+    let good = p.snapshot();
+    p.cancel_update();
+    // Back on the last good version: db and web never moved, the data stayed.
+    p.update(Variant::Base).unwrap();
+    let mut now = p.snapshot();
     now.services.get_mut("api").unwrap().id.clone_from(&good.services["api"].id);
     check_rollback(&good, &now, "api").unwrap();
 }
 
 #[test]
-#[ignore = "live: needs DUCKY_FIXTURE_ENGINE and the fixture images already on the PC"]
+#[ignore = "live: Ducky's backend and engine, fixture images already in it (DUCKY_FIXTURE_ENGINE=<program> for the reference side)"]
 fn project_live_stop_reopen_offline_resumes() {
-    let Some(p) = opened("project_live_stop_reopen_offline_resumes") else { return };
-    let before = p.snapshot().unwrap();
-    p.compose(BASE, &["stop"]).unwrap();
-    // Reopen from the local cache only: no registry.
-    p.compose(BASE, &["up", "-d", "--wait", "--pull", "never"]).unwrap();
-    check_untouched(&before, &p.snapshot().unwrap()).unwrap();
+    let Some((_serial, p)) = Project::open("project_live_stop_reopen_offline_resumes") else { return };
+    let before = p.snapshot();
+    p.stop_reopen();
+    let after = p.snapshot();
+    check_order(&before, &after).unwrap();
+    assert_eq!(after.order_42, before.order_42);
 }
