@@ -147,7 +147,7 @@ fn gateway_id(id: &str) -> bool {
 }
 
 /// `PanelSettings.validate()` on the patched fields: a refusal, else the values it keeps.
-fn validate(values: &mut Map<String, Value>) -> Result<(), String> {
+pub fn validate(values: &mut Map<String, Value>) -> Result<(), String> {
     for (key, value) in values.iter_mut() {
         let number = py_float(value);
         let clamp = |lo: f64, hi: f64, fallback: f64| json!(number.map_or(fallback, |x| x.clamp(lo, hi)));
@@ -161,6 +161,9 @@ fn validate(values: &mut Map<String, Value>) -> Result<(), String> {
             "tts_volume" => *value = clamp(0.0, 1.0, 1.0),
             "voice_process_talk" => *value = clamp(0.0, 1.0, 0.7),
             "uefn_memory_growth_limit_gb" => *value = clamp(0.1, 64.0, 4.0),
+            "sandbox_memory_budget_gb" | "sandbox_cluster_memory_gb" | "sandbox_apps_memory_gb" => *value = clamp(0.0, 64.0, 0.0),
+            "sandbox_cpu_budget" | "sandbox_cluster_cpu_budget" | "sandbox_apps_cpu_budget" => *value = json!(number.map_or(0, |x| x.clamp(0.0, 64.0) as i64)),
+            "sandbox_idle_stop_minutes" => *value = json!(number.map_or(10, |x| x.clamp(1.0, 240.0) as i64)),
             "voice_live_model" | "mic_device_id" | "output_device_id" => *value = json!(if truthy(value) { pystr(value).trim().to_string() } else { String::new() }),
             "voice_stt_provider" => {
                 let stt = if truthy(value) { pystr(value).trim().to_lowercase() } else { String::new() };
@@ -223,8 +226,49 @@ pub async fn apply_patch(api: &Api, patch: &Value, dry_run: bool) -> Result<Valu
         out["dry_run"] = json!(true);
         return Ok(out);
     }
+    save(api, &after).await?;
+    Ok(out)
+}
+
+/// The end of a write: save the checked values, then tell the panel which keys changed.
+pub async fn save(api: &Api, after: &Map<String, Value>) -> Result<(), String> {
     let repo = api.repos.settings().await.map_err(crate::api::settings::failed)?;
     repo.save_fields(after.clone(), defaults(), None).await.map_err(crate::api::settings::failed)?;
     api.publish(vec![json!({"type": "settings_changed", "keys": after.keys().collect::<Vec<_>>()})]);
-    Ok(out)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sandbox_fields_are_settable_within_their_ranges() {
+        let keys = settable_keys();
+        for (name, low, high) in [
+            ("sandbox_memory_budget_gb", 0.0, 64.0),
+            ("sandbox_cpu_budget", 0.0, 64.0),
+            ("sandbox_cluster_memory_gb", 0.0, 64.0),
+            ("sandbox_cluster_cpu_budget", 0.0, 64.0),
+            ("sandbox_apps_memory_gb", 0.0, 64.0),
+            ("sandbox_apps_cpu_budget", 0.0, 64.0),
+            ("sandbox_idle_stop_minutes", 1.0, 240.0),
+        ] {
+            assert!(keys.contains(&name.to_string()), "{name} settable");
+            assert_eq!(fields()[name]["tab"], "Agent");
+            assert!(coerce(name, &json!(low)).is_ok() && coerce(name, &json!(high)).is_ok(), "{name} ends");
+            assert!(coerce(name, &json!(low - 1.0)).is_err() && coerce(name, &json!(high + 1.0)).is_err(), "{name} outside");
+        }
+        assert_eq!(coerce("sandbox_memory_budget_gb", &json!(6)).unwrap(), json!(6.0));
+        assert_eq!(coerce("sandbox_cpu_budget", &json!("4")).unwrap(), json!(4));
+        assert_eq!(fields()["sandbox_idle_stop_minutes"]["default"], json!(10));
+        let mut values = Map::new();
+        values.insert("sandbox_cpu_budget".into(), json!(99));
+        values.insert("sandbox_idle_stop_minutes".into(), json!(0));
+        values.insert("sandbox_apps_memory_gb".into(), json!(70.5));
+        validate(&mut values).unwrap();
+        assert_eq!(values["sandbox_cpu_budget"], json!(64));
+        assert_eq!(values["sandbox_idle_stop_minutes"], json!(1));
+        assert_eq!(values["sandbox_apps_memory_gb"], json!(64.0));
+    }
 }

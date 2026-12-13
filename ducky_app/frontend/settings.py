@@ -395,6 +395,27 @@ class PanelSettings:
     uefn_memory_growth_limit_gb: float = 4.0
     """Editor gateway: GB UEFN may grow since its island loaded before heavy calls are refused (0.1–64)."""
 
+    sandbox_memory_budget_gb: float = 0.0
+    """Sandbox containers: GB of memory they may share (0–64, 0 = automatic)."""
+
+    sandbox_cpu_budget: int = 0
+    """Sandbox containers: cores they may share (0–64, 0 = automatic)."""
+
+    sandbox_cluster_memory_gb: float = 0.0
+    """Sandbox Kubernetes clusters: GB of memory (0–64, 0 = automatic)."""
+
+    sandbox_cluster_cpu_budget: int = 0
+    """Sandbox Kubernetes clusters: cores (0–64, 0 = automatic)."""
+
+    sandbox_apps_memory_gb: float = 0.0
+    """Sandbox apps and terminals: GB of memory (0–64, 0 = automatic)."""
+
+    sandbox_apps_cpu_budget: int = 0
+    """Sandbox apps and terminals: cores (0–64, 0 = automatic)."""
+
+    sandbox_idle_stop_minutes: int = 10
+    """Minutes an idle sandbox VM stays up before it stops (1–240)."""
+
     prompt_caching_enabled: bool = True
     """Legacy fallback when Anthropic/OpenAI plugin prefs omit promptCaching."""
 
@@ -588,6 +609,19 @@ class PanelSettings:
             self.uefn_memory_growth_limit_gb = max(0.1, min(64.0, float(self.uefn_memory_growth_limit_gb)))
         except (TypeError, ValueError):
             self.uefn_memory_growth_limit_gb = 4.0
+        for name, low, high, cast, fallback in (
+            ("sandbox_memory_budget_gb", 0.0, 64.0, float, 0.0),
+            ("sandbox_cpu_budget", 0, 64, int, 0),
+            ("sandbox_cluster_memory_gb", 0.0, 64.0, float, 0.0),
+            ("sandbox_cluster_cpu_budget", 0, 64, int, 0),
+            ("sandbox_apps_memory_gb", 0.0, 64.0, float, 0.0),
+            ("sandbox_apps_cpu_budget", 0, 64, int, 0),
+            ("sandbox_idle_stop_minutes", 1, 240, int, 10),
+        ):
+            try:
+                setattr(self, name, max(low, min(high, cast(getattr(self, name)))))
+            except (TypeError, ValueError):
+                setattr(self, name, fallback)
         try:
             self.voice_process_talk = max(0.0, min(1.0, float(self.voice_process_talk)))
         except (TypeError, ValueError):

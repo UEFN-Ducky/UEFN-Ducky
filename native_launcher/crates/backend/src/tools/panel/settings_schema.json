@@ -588,6 +588,83 @@
    "max": 64.0,
    "description": "Heavy UEFN calls (Verse build, play, import) are refused once UEFN grew this many GB since its island loaded (0.1–64)."
   },
+  "sandbox_memory_budget_gb": {
+   "type": "float",
+   "default": 0.0,
+   "label": "Sandbox containers memory (GB)",
+   "tab": "Agent",
+   "settable": true,
+   "restart_required": false,
+   "min": 0.0,
+   "max": 64.0,
+   "description": "Memory every sandbox container shares (0–64 GB). 0 = automatic: a quarter of the PC's memory, 2–8 GB."
+  },
+  "sandbox_cpu_budget": {
+   "type": "int",
+   "default": 0,
+   "label": "Sandbox containers cores",
+   "tab": "Agent",
+   "settable": true,
+   "restart_required": false,
+   "min": 0,
+   "max": 64,
+   "description": "Cores every sandbox container shares (0–64). 0 = automatic: half the PC's threads."
+  },
+  "sandbox_cluster_memory_gb": {
+   "type": "float",
+   "default": 0.0,
+   "label": "Sandbox clusters memory (GB)",
+   "tab": "Agent",
+   "settable": true,
+   "restart_required": false,
+   "min": 0.0,
+   "max": 64.0,
+   "description": "Memory a sandbox Kubernetes cluster may take (0–64 GB). 0 = automatic: 4 GB."
+  },
+  "sandbox_cluster_cpu_budget": {
+   "type": "int",
+   "default": 0,
+   "label": "Sandbox clusters cores",
+   "tab": "Agent",
+   "settable": true,
+   "restart_required": false,
+   "min": 0,
+   "max": 64,
+   "description": "Cores a sandbox Kubernetes cluster may take (0–64). 0 = automatic: 2 cores."
+  },
+  "sandbox_apps_memory_gb": {
+   "type": "float",
+   "default": 0.0,
+   "label": "Sandbox apps memory (GB)",
+   "tab": "Agent",
+   "settable": true,
+   "restart_required": false,
+   "min": 0.0,
+   "max": 64.0,
+   "description": "Memory sandbox apps and terminals share (0–64 GB). 0 = automatic: a quarter of the PC's memory, 2–8 GB."
+  },
+  "sandbox_apps_cpu_budget": {
+   "type": "int",
+   "default": 0,
+   "label": "Sandbox apps cores",
+   "tab": "Agent",
+   "settable": true,
+   "restart_required": false,
+   "min": 0,
+   "max": 64,
+   "description": "Cores sandbox apps and terminals share (0–64). 0 = automatic: half the PC's threads."
+  },
+  "sandbox_idle_stop_minutes": {
+   "type": "int",
+   "default": 10,
+   "label": "Sandbox VM idle stop (minutes)",
+   "tab": "Agent",
+   "settable": true,
+   "restart_required": false,
+   "min": 1,
+   "max": 240,
+   "description": "Minutes an idle sandbox VM stays up before Ducky stops it (1–240)."
+  },
   "prompt_caching_enabled": {
    "type": "bool",
    "default": true,

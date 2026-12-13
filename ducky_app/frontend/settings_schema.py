@@ -269,6 +269,34 @@ FIELD_META: dict[str, FieldMeta] = {
         "UEFN memory growth limit (GB)", "Agent", settable=True, value_range=(0.1, 64.0),
         description="Heavy UEFN calls (Verse build, play, import) are refused once UEFN grew this many GB since its island loaded (0.1–64).",
     ),
+    "sandbox_memory_budget_gb": FieldMeta(
+        "Sandbox containers memory (GB)", "Agent", settable=True, value_range=(0.0, 64.0),
+        description="Memory every sandbox container shares (0–64 GB). 0 = automatic: a quarter of the PC's memory, 2–8 GB.",
+    ),
+    "sandbox_cpu_budget": FieldMeta(
+        "Sandbox containers cores", "Agent", settable=True, value_range=(0, 64),
+        description="Cores every sandbox container shares (0–64). 0 = automatic: half the PC's threads.",
+    ),
+    "sandbox_cluster_memory_gb": FieldMeta(
+        "Sandbox clusters memory (GB)", "Agent", settable=True, value_range=(0.0, 64.0),
+        description="Memory a sandbox Kubernetes cluster may take (0–64 GB). 0 = automatic: 4 GB.",
+    ),
+    "sandbox_cluster_cpu_budget": FieldMeta(
+        "Sandbox clusters cores", "Agent", settable=True, value_range=(0, 64),
+        description="Cores a sandbox Kubernetes cluster may take (0–64). 0 = automatic: 2 cores.",
+    ),
+    "sandbox_apps_memory_gb": FieldMeta(
+        "Sandbox apps memory (GB)", "Agent", settable=True, value_range=(0.0, 64.0),
+        description="Memory sandbox apps and terminals share (0–64 GB). 0 = automatic: a quarter of the PC's memory, 2–8 GB.",
+    ),
+    "sandbox_apps_cpu_budget": FieldMeta(
+        "Sandbox apps cores", "Agent", settable=True, value_range=(0, 64),
+        description="Cores sandbox apps and terminals share (0–64). 0 = automatic: half the PC's threads.",
+    ),
+    "sandbox_idle_stop_minutes": FieldMeta(
+        "Sandbox VM idle stop (minutes)", "Agent", settable=True, value_range=(1, 240),
+        description="Minutes an idle sandbox VM stays up before Ducky stops it (1–240).",
+    ),
     "prompt_caching_enabled": FieldMeta(
         "Legacy provider cache markers fallback", "LLMs", settable=True
     ),
