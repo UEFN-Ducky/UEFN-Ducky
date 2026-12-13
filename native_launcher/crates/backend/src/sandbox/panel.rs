@@ -20,6 +20,8 @@ use std::sync::{Arc, RwLock};
 use serde_json::{json, Map, Value};
 
 use crate::api::{Api, Method, Reach};
+use crate::sandbox::changes::{self, Probe, Recovery, Snapshot, Spec};
+use crate::sandbox::events::Reader;
 
 type Fields = Map<String, Value>;
 
@@ -46,9 +48,11 @@ pub enum Service {
     Jobs,
     Revisions,
     Recovery,
+    /// The last-healthy comparison and its checked fix (S8.52), see [`connect_changes`].
+    Changes,
 }
 
-pub const SERVICES: [Service; 15] = [
+pub const SERVICES: [Service; 16] = [
     Service::Overview,
     Service::Rows,
     Service::Settings,
@@ -64,6 +68,7 @@ pub const SERVICES: [Service; 15] = [
     Service::Jobs,
     Service::Revisions,
     Service::Recovery,
+    Service::Changes,
 ];
 
 impl Service {
@@ -102,7 +107,7 @@ macro_rules! catalog {
 }
 
 /// Every dashboard method, as `SANDBOX_PANEL_METHODS` names them.
-pub static CATALOG: [PanelMethod; 19] = catalog! {
+pub static CATALOG: [PanelMethod; 23] = catalog! {
     "sandbox_overview" => Overview, Read, [];
     "sandbox_rows" => Rows, Read, ["cursor=''", "limit=100", "kind=''"];
     "sandbox_settings_get" => Settings, Read, [];
@@ -122,6 +127,10 @@ pub static CATALOG: [PanelMethod; 19] = catalog! {
     "sandbox_revisions" => Revisions, Read, ["cursor=''", "limit=100"];
     "sandbox_recovery" => Recovery, Read, [];
     "sandbox_recover" => Recovery, Write, ["action", "generation"];
+    "sandbox_change_compare" => Changes, Read, ["project", "service"];
+    "sandbox_change_propose" => Changes, Read, ["project", "service", "field"];
+    "sandbox_change_apply" => Changes, Write, ["project", "service", "preview_id"];
+    "sandbox_change_undo" => Changes, Write, ["project", "service"];
 };
 
 pub fn find(name: &str) -> Option<&'static PanelMethod> {
@@ -221,6 +230,122 @@ pub fn methods() -> HashMap<&'static str, Method> {
         "sandbox_revisions",
         "sandbox_recovery",
         "sandbox_recover",
+        "sandbox_change_compare",
+        "sandbox_change_propose",
+        "sandbox_change_apply",
+        "sandbox_change_undo",
+    }
+}
+
+// ── the last-healthy comparison (S8.52) ─────────────────────────────────────
+
+/// What the four `sandbox_change_*` methods need from their owners. `changes.rs` itself
+/// never writes: a fix goes through `write` after the recheck.
+#[derive(Clone, Copy)]
+pub struct ChangeHooks {
+    /// `(project, service)` -> the owning chat and the service's state now, from its row.
+    pub current: fn(&str, &str) -> Option<(String, Snapshot)>,
+    /// `(owner, spec)`: a new cap fits that chat's budget.
+    pub fits: fn(&str, &Spec) -> Result<(), String>,
+    /// `(owner, project, service, field, spec)`: `cap` through the limits service, `image`
+    /// through the image runner.
+    pub write: fn(&str, &str, &str, &str, &Spec) -> Result<(), String>,
+    /// `(owner, project, service)`: one run of the readiness probe and matched workload.
+    pub probe: fn(&str, &str, &str) -> Option<Probe>,
+}
+
+static CHANGE_HOOKS: RwLock<Option<ChangeHooks>> = RwLock::new(None);
+
+/// Connects the Changes family; until then its methods answer `unsupported`.
+pub fn connect_changes(hooks: ChangeHooks) {
+    *CHANGE_HOOKS.write().unwrap_or_else(|poison| poison.into_inner()) = Some(hooks);
+    connect(Service::Changes, changes_handler);
+}
+
+fn changes_handler(_api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
+    Box::pin(async move {
+        let Some(hooks) = *CHANGE_HOOKS.read().unwrap_or_else(|poison| poison.into_inner()) else {
+            return refusal("unsupported", format!("'{name}' is not available in this Ducky yet; nothing ran."), None);
+        };
+        // The writers run podman: off the async threads.
+        tokio::task::spawn_blocking(move || change_answer(&hooks, changes::recovery(), name, &args))
+            .await
+            .unwrap_or_else(|error| refusal("invalid", format!("'{name}' stopped: {error}"), None))
+    })
+}
+
+fn arg(args: &Fields, key: &str) -> String {
+    args.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string()
+}
+
+/// `changes.rs`'s `code: sentence` errors as `SandboxRefusal`s.
+fn change_refusal(error: String) -> Value {
+    if error.starts_with("These events belong to another chat") {
+        return refusal("forbidden", error, None);
+    }
+    let code = match error.split_once(':') {
+        Some(("bad_argument", _)) => "invalid",
+        Some((code, _)) if !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c == '_') => code,
+        _ => "invalid",
+    };
+    refusal(code, error.clone(), None)
+}
+
+fn ok(mut out: Value) -> Value {
+    if let Some(map) = out.as_object_mut() {
+        map.insert("ok".into(), true.into());
+    }
+    out
+}
+
+/// Which writer a spec change needs.
+fn field_of(from: &Spec, to: &Spec) -> &'static str {
+    if from.image != to.image { "image" } else { "cap" }
+}
+
+/// One `sandbox_change_*` call. `chat_id` (an agent asking through the panel) reads as that
+/// chat; the tab itself reads every owner's.
+fn change_answer(hooks: &ChangeHooks, recovery: &Recovery, name: &str, args: &Fields) -> Value {
+    let (project, service, chat) = (arg(args, "project"), arg(args, "service"), arg(args, "chat_id"));
+    if project.is_empty() || service.is_empty() {
+        return refusal("invalid", "project and service are required.".into(), None);
+    }
+    let reader = if chat.is_empty() { Reader::Ui } else { Reader::Agent(&chat) };
+    let Some((owner, current)) = (hooks.current)(&project, &service) else {
+        return refusal("not_found", format!("No service '{service}' in project '{project}'."), None);
+    };
+    let result = match name {
+        "sandbox_change_compare" => {
+            let diagnosis = crate::sandbox::events::store().diagnose(reader, &owner, &project, &service);
+            diagnosis.and_then(|diagnosis| recovery.compare(reader, &owner, &project, &service, &current, &diagnosis))
+        }
+        "sandbox_change_propose" => recovery.propose(reader, &owner, &project, &service, &current, &arg(args, "field")),
+        "sandbox_change_apply" => {
+            let id = args.get("preview_id").and_then(Value::as_u64).unwrap_or(0);
+            let revision = arg(args, "revision");
+            if !revision.is_empty() && revision != current.revision {
+                return refusal("stale_preview", "stale_preview: the service's revision changed since the preview; make a new one.".into(), None);
+            }
+            let before = (hooks.probe)(&owner, &project, &service);
+            recovery.apply(reader, &owner, &project, &service, id, &current, |to| (hooks.fits)(&owner, to)).and_then(|to| {
+                (hooks.write)(&owner, &project, &service, field_of(&current.spec, &to), &to)?;
+                let after = (hooks.probe)(&owner, &project, &service);
+                Ok(match (before, after) {
+                    (Some(before), Some(after)) => json!({"spec": to, "result": changes::verdict(&before, &after)}),
+                    _ => json!({"spec": to, "result": {"verdict": "inconclusive", "why": "No probe to compare."}}),
+                })
+            })
+        }
+        "sandbox_change_undo" => recovery.undo(reader, &owner, &project, &service, |prior| (hooks.fits)(&owner, prior)).and_then(|prior| {
+            // ponytail: a failed write here drops the undo entry; the prior spec is in the error for a retry by hand.
+            (hooks.write)(&owner, &project, &service, field_of(&current.spec, &prior), &prior).map_err(|error| format!("{error} (prior spec: {})", json!(prior)))?;
+            Ok(json!({"spec": prior}))
+        }),
+        _ => Err(format!("bad_argument: no change method {name}")),
+    };
+    match result {
+        Ok(out) => ok(out),
+        Err(error) => change_refusal(error),
     }
 }
 
@@ -259,7 +384,7 @@ mod tests {
         }
         assert!(methods().values().all(|m| m.reach == Reach::ThisPc), "a dashboard method is reachable off this PC");
         let writes: HashSet<&str> = CATALOG.iter().filter(|m| m.access == Access::Write).map(|m| m.name).collect();
-        assert_eq!(writes, HashSet::from(["sandbox_settings_set", "sandbox_action", "sandbox_transfer", "sandbox_backup", "sandbox_restore", "sandbox_recover"]));
+        assert_eq!(writes, HashSet::from(["sandbox_settings_set", "sandbox_action", "sandbox_transfer", "sandbox_backup", "sandbox_restore", "sandbox_recover", "sandbox_change_apply", "sandbox_change_undo"]));
         assert_eq!(find("sandbox_restore").map(|m| m.params), Some(&["backup_id", "generation"][..]));
     }
 
@@ -317,5 +442,88 @@ mod tests {
         let method = methods().remove("sandbox_recover").expect("registered");
         let out = (method.run)(api(), Fields::new()).await.expect("an answer, not an error");
         assert_eq!(out["code"], "unsupported");
+    }
+
+    // ── sandbox_change_* fixtures: owner "chat-a", service names unique per test ──
+
+    static WRITES: std::sync::Mutex<Vec<(String, String, Spec)>> = std::sync::Mutex::new(Vec::new());
+
+    fn spec(memory_mb: u64) -> Spec {
+        Spec { image: "api:1".into(), memory_mb, cpus: 1.0 }
+    }
+
+    fn snapshot(revision: &str, memory_mb: u64) -> Snapshot {
+        Snapshot { revision: revision.into(), spec: spec(memory_mb), health: "ok".into(), ..Snapshot::default() }
+    }
+
+    fn hooks() -> ChangeHooks {
+        ChangeHooks {
+            // The service is at 256 MB on revision r1 now.
+            current: |_project, _service| Some(("chat-a".into(), snapshot("r1", 256))),
+            fits: |_owner, _spec| Ok(()),
+            write: |_owner, _project, service, field, spec| {
+                WRITES.lock().unwrap().push((service.into(), field.into(), spec.clone()));
+                Ok(())
+            },
+            probe: |_owner, _project, _service| None,
+        }
+    }
+
+    fn writes_for(service: &str) -> Vec<(String, Spec)> {
+        WRITES.lock().unwrap().iter().filter(|(s, _, _)| s == service).map(|(_, f, spec)| (f.clone(), spec.clone())).collect()
+    }
+
+    fn args(pairs: &[(&str, Value)]) -> Fields {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+
+    #[test]
+    fn compare_without_a_baseline_is_insufficient_evidence() {
+        let out = change_answer(&hooks(), &Recovery::default(), "sandbox_change_compare", &args(&[("project", json!("p")), ("service", json!("cmp-api"))]));
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["verdict"], "insufficient_evidence");
+    }
+
+    #[test]
+    fn a_stale_preview_is_refused_and_writes_nothing() {
+        let recovery = Recovery::default();
+        recovery.save_healthy("chat-a", "p", "stale-api", snapshot("r0", 512));
+        let at = |extra: &[(&str, Value)]| args(&[&[("project", json!("p")), ("service", json!("stale-api"))][..], extra].concat());
+        let preview = change_answer(&hooks(), &recovery, "sandbox_change_propose", &at(&[("field", json!("cap"))]));
+        assert_eq!(preview["writes"], false, "{preview}");
+        let id = preview["preview"]["id"].as_u64().unwrap();
+        // A preview id that is not the current one.
+        let out = change_answer(&hooks(), &recovery, "sandbox_change_apply", &at(&[("preview_id", json!(id + 7))]));
+        assert_eq!(out["code"], "stale_preview", "{out}");
+        // The revision moved on since the preview.
+        let out = change_answer(&hooks(), &recovery, "sandbox_change_apply", &at(&[("preview_id", json!(id)), ("revision", json!("r2"))]));
+        assert_eq!(out["code"], "stale_preview", "{out}");
+        assert!(writes_for("stale-api").is_empty(), "a stale preview wrote");
+    }
+
+    #[test]
+    fn another_chats_agent_is_refused() {
+        let recovery = Recovery::default();
+        recovery.save_healthy("chat-a", "p", "other-api", snapshot("r0", 512));
+        for name in ["sandbox_change_compare", "sandbox_change_propose", "sandbox_change_apply", "sandbox_change_undo"] {
+            let out = change_answer(&hooks(), &recovery, name, &args(&[("project", json!("p")), ("service", json!("other-api")), ("field", json!("cap")), ("preview_id", json!(1)), ("chat_id", json!("chat-b"))]));
+            assert_eq!(out["code"], "forbidden", "{name}: {out}");
+        }
+        assert!(writes_for("other-api").is_empty());
+    }
+
+    #[test]
+    fn undo_writes_the_prior_spec() {
+        let recovery = Recovery::default();
+        recovery.save_healthy("chat-a", "p", "undo-api", snapshot("r0", 512));
+        let at = |extra: &[(&str, Value)]| args(&[&[("project", json!("p")), ("service", json!("undo-api"))][..], extra].concat());
+        let preview = change_answer(&hooks(), &recovery, "sandbox_change_propose", &at(&[("field", json!("cap"))]));
+        let id = preview["preview"]["id"].as_u64().unwrap();
+        let applied = change_answer(&hooks(), &recovery, "sandbox_change_apply", &at(&[("preview_id", json!(id)), ("revision", json!("r1"))]));
+        assert_eq!(applied["ok"], true, "{applied}");
+        assert_eq!(applied["result"]["verdict"], "inconclusive", "no probe to compare");
+        let undone = change_answer(&hooks(), &recovery, "sandbox_change_undo", &at(&[]));
+        assert_eq!(undone["ok"], true, "{undone}");
+        assert_eq!(writes_for("undo-api"), vec![("cap".to_string(), spec(512)), ("cap".to_string(), spec(256))]);
     }
 }
