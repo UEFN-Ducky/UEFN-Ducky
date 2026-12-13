@@ -286,6 +286,7 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
         }
     }
     let (api, sid, conv, cmd, sandbox) = (Arc::clone(api), session.clone(), conv_id.to_string(), command.to_string(), sandbox.to_path_buf());
+    let cmd_for_notice = cmd.clone();
     let started = Instant::now();
     tokio::spawn(async move {
         let result = MANAGER.run_agent_command(&api, &sid, &cmd, "sandbox_run", &conv, false, true, 120.0, timeout, true, 0.0).await;
@@ -303,14 +304,36 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
         let _ = blocking(move || paths::record(&sandbox, "run_done", json!({"command": cmd, "exit_code": code}))).await;
         let kept = live_output(&sid);
         MANAGER.kill(&api, &sid, true);
-        let mut runs = locked(&BACKGROUND);
-        if let Some((_, run)) = runs.iter_mut().find(|(id, _)| *id == sid) {
-            run.output_full = kept;
-            run.result = Some(result);
+        let body = background_notice(&cmd_for_notice, &sid, &line, &kept);
+        {
+            let mut runs = locked(&BACKGROUND);
+            if let Some((_, run)) = runs.iter_mut().find(|(id, _)| *id == sid) {
+                run.output_full = kept;
+                run.result = Some(result);
+            }
         }
-        drop(runs);
+        // Wake the chat: an agent that ended its turn on this run (as told) slept until the
+        // person typed (Dec 13 2026). The same notice ducky_terminal_run's background jobs send.
+        if !conv.is_empty() {
+            if let Ok(mail) = crate::agent::teams::broker::shared(&api).await {
+                let _ = mail.notice(&format!("terminal:{sid}"), &conv, &body, crate::terminals::session::now()).await;
+            }
+        }
     });
     json!({"ok": true, "session_id": session, "running": true, "read_with": format!("sandbox_output(session_id=\"{session}\")")})
+}
+
+/// The note that wakes the chat when its background run ends: what ran, how, its last 20 lines.
+fn background_notice(command: &str, session_id: &str, ended: &str, output: &str) -> String {
+    let cmd: String = command.chars().take(200).collect();
+    let mut body = format!("[Background] sandbox run `{cmd}` ended: {ended}. Read it with sandbox_output(session_id=\"{session_id}\"), then go on with the work it was for.");
+    let lines: Vec<&str> = output.trim().lines().collect();
+    let last = &lines[lines.len().saturating_sub(20)..];
+    if !last.is_empty() {
+        body.push_str("\nLast output:\n");
+        body.push_str(&last.join("\n"));
+    }
+    body
 }
 
 /// A background run's output from `offset` on, and whether it still runs (this chat's own only).
@@ -999,6 +1022,15 @@ pub fn routes(_api: Arc<Api>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_background_run_notice_names_the_run_and_its_last_lines() {
+        let out = (1..=30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let body = background_notice("npm ci", "s1", "sandbox run finished, exit ?, 21 s (shell ended)", &out);
+        assert!(body.starts_with("[Background] sandbox run `npm ci` ended: sandbox run finished, exit ?"), "{body}");
+        assert!(body.contains("sandbox_output(session_id=\"s1\")"), "{body}");
+        assert!(body.contains("line 11") && body.contains("line 30") && !body.contains("line 10\n"), "{body}");
+    }
 
     #[test]
     fn every_method_here_is_in_the_contract() {

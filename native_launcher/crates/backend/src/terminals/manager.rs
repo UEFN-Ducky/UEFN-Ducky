@@ -961,7 +961,10 @@ impl Manager {
         let (asked, held) = (self.asked_sessions(), locked(&self.held).clone());
         let mut closed = Vec::new();
         for session in mine {
-            if asked.contains(&session.id) || held.contains(&session.id) || session.background_alive(procs) != Some(false) {
+            // Busy = a command still runs in it: a background sandbox_run is one (a waited run on
+            // its own task), and closing it here killed it the moment the agent ended its turn on
+            // "WAITING" (Dec 13 2026). close_idle still ends a stuck one after AGENT_STALE_CLOSE_S.
+            if asked.contains(&session.id) || held.contains(&session.id) || session.is_busy() || session.background_alive(procs) != Some(false) {
                 continue;
             }
             if self.kill(api, &session.id, true)["ok"] == true {
@@ -1162,6 +1165,19 @@ mod tests {
         let chat_card = mgr.spawn(&api, "bash", &cwd, "c3", false, "chat-a", false, false, true, &[]).await;
         let sid_chat_card = chat_card["session_id"].as_str().unwrap().to_string();
         let pending = mgr.request(&api, &sid_chat_card, "echo hi", "ducky_terminal_run", "chat-a", false, true, true, 30.0).unwrap();
+        // One running a command (as a background sandbox_run does): the turn's end leaves it.
+        let chat_busy = mgr.spawn(&api, "bash", &cwd, "c4", false, "chat-a", false, false, true, &[]).await;
+        let sid_chat_busy = chat_busy["session_id"].as_str().unwrap().to_string();
+        let busy_session = mgr.get(&sid_chat_busy).unwrap();
+        let runner = Arc::clone(&busy_session);
+        tokio::spawn(async move { runner.run_command("sleep 30", false, 60.0).await });
+        for _ in 0..100 {
+            if busy_session.is_busy() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(busy_session.is_busy());
 
         let empty_procs = crate::proc::Table::new();
         let future_15s = super::now() + 15.0;
@@ -1178,11 +1194,13 @@ mod tests {
         assert!(mgr.get(&sid_chat_idle).is_none());
         assert!(mgr.get(&sid_chat_held).is_some());
         assert!(mgr.get(&sid_chat_card).is_some());
+        assert!(mgr.get(&sid_chat_busy).is_some(), "a running command survives the turn's end");
         assert!(mgr.get(&sid_user).is_some());
 
         // Even 2 hours later, user-opened terminal is NEVER touched by close_idle.
         let closed_later = mgr.close_idle_with(&api, super::now() + 7200.0, &HashSet::new(), &empty_procs);
-        assert!(closed_later.is_empty());
+        // Only the stuck busy one goes, past AGENT_STALE_CLOSE_S on a done chat.
+        assert_eq!(closed_later, vec![sid_chat_busy.clone()]);
         assert!(mgr.get(&sid_user).is_some());
 
         // Clean up test sessions.
