@@ -1243,6 +1243,228 @@ export interface SandboxApp {
   picture: string;
 }
 
+// ── Sandbox dashboard (S8.4–S8.52): local-only panel methods, served by Ducky-Backend. ──
+// Every reply carries `generation`: it rises whenever the saved rows change, so a page holding
+// an older one refetches instead of acting on stale rows. Fixtures: types/sandboxFixtures.ts.
+
+/** Why a sandbox call was refused. `fix` says what the person can do about it. */
+export type SandboxErrorCode =
+  | "forbidden" // this chat or person may not do it
+  | "unsupported" // this OS / engine has no such operation
+  | "disconnected" // the engine or backend is not answering
+  | "stale_generation" // the caller's generation is older than the saved rows
+  | "not_found"
+  | "invalid"
+  | "busy"
+  | "over_budget"
+  | "unknown_version";
+
+export interface SandboxRefusal {
+  ok: false;
+  code: SandboxErrorCode;
+  error: string;
+  fix?: string;
+  /** The current generation, when known (stale_generation always has it). */
+  generation?: number;
+}
+
+/** Every sandbox dashboard reply: the payload with ok/generation, or a refusal. */
+export type SandboxReply<T> = ({ ok: true; generation: number } & T) | SandboxRefusal;
+
+/** One page of a list; `next_cursor` null = last page. */
+export interface SandboxPage<T> {
+  items: T[];
+  next_cursor: string | null;
+}
+
+export type SandboxEngineState = "running" | "starting" | "stopped" | "disconnected" | "unavailable";
+export type SandboxWall = "native" | "linux_vm" | "none";
+export type SandboxRowKind =
+  | "sandbox"
+  | "container"
+  | "stack"
+  | "network"
+  | "volume"
+  | "image"
+  | "cluster"
+  | "app"
+  | "terminal";
+export type SandboxRowState = "running" | "stopped" | "starting" | "stopping" | "failed" | "unknown";
+export type SandboxBudgetKind = "containers" | "clusters" | "apps";
+
+/** Live use of one row; absent or null = no current meter (show "unavailable"). */
+export interface SandboxMeter {
+  memory_mb: number;
+  cpu_percent: number;
+  /** Unix seconds the meter was read. */
+  at: number;
+  disk_mb?: number;
+  net_in_kbps?: number;
+  net_out_kbps?: number;
+}
+
+export interface SandboxLimits {
+  memory_mb: number;
+  cpus: number;
+  /** Who holds the cap: the OS, or Ducky's watchdog where the OS can't. */
+  enforced_by: "os" | "watchdog";
+}
+
+/** One saved row; `id` is stable across restarts and generations. */
+export interface SandboxRow {
+  id: string;
+  kind: SandboxRowKind;
+  name: string;
+  state: SandboxRowState;
+  budget: SandboxBudgetKind;
+  /** Unix seconds this row was last confirmed by a live engine. */
+  updated: number;
+  /** True when the engine is not answering and `state`/`meter` are from `updated`. */
+  stale?: boolean;
+  conv_id?: string;
+  project?: string;
+  image?: string;
+  ports?: number[];
+  parent_id?: string;
+  limits?: SandboxLimits;
+  meter?: SandboxMeter | null;
+}
+
+export interface SandboxBudget {
+  kind: SandboxBudgetKind;
+  /** True = automatic (a quarter of memory 2–8 GB, half the threads; clusters 4 GB / 2 cores). */
+  auto: boolean;
+  memory_mb: number;
+  cpus: number;
+  used_memory_mb?: number;
+  used_cpus?: number;
+}
+
+/** sandbox_overview: engine, wall and budgets. A stopped engine still lists saved rows. */
+export interface SandboxOverview {
+  engine: SandboxEngineState;
+  wall: SandboxWall;
+  os: "windows" | "macos" | "linux";
+  /** Engine version, '' when stopped. */
+  engine_version: string;
+  budgets: SandboxBudget[];
+  rows: number;
+  /** Operations this OS/engine supports; anything else answers `unsupported`. */
+  supports: SandboxActionName[];
+  /** What this caller may do; a missing one answers `forbidden`. */
+  permissions: SandboxPermission[];
+}
+
+export type SandboxPermission = "view" | "act" | "settings" | "terminal" | "transfer" | "backup" | "restore" | "recover";
+
+export type SandboxActionName =
+  | "start"
+  | "stop"
+  | "restart"
+  | "delete"
+  | "pull"
+  | "build"
+  | "preview"
+  | "transfer"
+  | "backup"
+  | "restore"
+  | "terminal"
+  | "inspect";
+
+export interface SandboxSettings {
+  budgets: SandboxBudget[];
+  /** Per-row overrides (row id → limits). */
+  row_limits?: Record<string, Omit<SandboxLimits, "enforced_by">>;
+  network?: { loopback: boolean; outbound: "allow" | "deny" | "ask" };
+  keep_logs_days?: number;
+}
+
+export interface SandboxCheck {
+  id: string;
+  label: string;
+  status: "pass" | "warn" | "fail" | "skipped";
+  detail?: string;
+  fix?: string;
+}
+
+export interface SandboxLogLine {
+  at: number;
+  stream: "stdout" | "stderr" | "system";
+  text: string;
+}
+
+export interface SandboxTerminal {
+  session_id: string;
+  row_id: string;
+  title: string;
+  alive: boolean;
+  started: number;
+}
+
+export interface SandboxMetricPoint {
+  at: number;
+  memory_mb: number;
+  cpu_percent: number;
+}
+
+export interface SandboxPreview {
+  row_id: string;
+  /** Loopback URL only ('' when the row serves nothing). */
+  url: string;
+  picture?: string;
+}
+
+export interface SandboxJob {
+  id: string;
+  row_id?: string;
+  action: SandboxActionName | "recover";
+  state: "queued" | "running" | "done" | "failed" | "cancelled";
+  started: number;
+  ended?: number;
+  progress?: number;
+  error?: string;
+}
+
+export interface SandboxBackup {
+  id: string;
+  row_id: string;
+  created: number;
+  size_mb: number;
+  label?: string;
+}
+
+export interface SandboxRevision {
+  generation: number;
+  at: number;
+  /** What changed, in plain words. */
+  summary: string;
+  row_ids?: string[];
+}
+
+/** Inspection: the row's resolved config with secrets already removed by the backend. */
+export interface SandboxInspection {
+  row: SandboxRow;
+  config: Record<string, unknown>;
+  mounts?: { host: string; guest: string; read_only: boolean }[];
+  env_keys?: string[];
+}
+
+export interface SandboxRecoveryState {
+  needed: boolean;
+  /** Rows found running with no owner after a crash. */
+  orphans: SandboxRow[];
+  actions: ("adopt" | "stop_all" | "forget")[];
+}
+
+/** Reserved for S8.11: the dashboard's tab and route. */
+export type SandboxTabId = "sandboxes";
+export type SandboxView = "rows" | "settings" | "checks" | "jobs" | "recovery";
+export interface SandboxRoute {
+  tab: SandboxTabId;
+  view: SandboxView;
+  row_id?: string;
+}
+
 export interface KnownProjectsListing {
   sources: { id: string; label: string; icon?: string }[];
   projects: KnownProject[];
@@ -4886,6 +5108,27 @@ export interface PanelApi {
   sandbox_apps?(): Promise<{ ok: boolean; apps?: SandboxApp[]; error?: string }>;
   sandbox_relaunch?(conv_id: string, name: string): Promise<{ ok: boolean; pid?: number; error?: string }>;
   sandbox_open_folder?(conv_id: string): Promise<{ ok: boolean; path?: string; error?: string }>;
+  // Sandbox dashboard (S8.4–S8.52). Optional until Ducky-Backend serves each; names and
+  // parameters: SANDBOX_PANEL_METHODS in types/sandboxFixtures.ts.
+  sandbox_overview?(): Promise<SandboxReply<SandboxOverview>>;
+  sandbox_rows?(cursor?: string, limit?: number, kind?: SandboxRowKind | ""): Promise<SandboxReply<SandboxPage<SandboxRow>>>;
+  sandbox_settings_get?(): Promise<SandboxReply<{ settings: SandboxSettings }>>;
+  sandbox_settings_set?(settings: Partial<SandboxSettings>, generation: number): Promise<SandboxReply<{ settings: SandboxSettings }>>;
+  sandbox_checks?(): Promise<SandboxReply<{ checks: SandboxCheck[] }>>;
+  sandbox_logs?(row_id: string, cursor?: string, limit?: number): Promise<SandboxReply<SandboxPage<SandboxLogLine>>>;
+  sandbox_terminals?(row_id?: string): Promise<SandboxReply<{ terminals: SandboxTerminal[] }>>;
+  sandbox_metrics?(row_ids: string[], since?: number): Promise<SandboxReply<{ series: Record<string, SandboxMetricPoint[]> }>>;
+  sandbox_action?(row_id: string, action: SandboxActionName, generation: number): Promise<SandboxReply<{ job: SandboxJob }>>;
+  sandbox_preview?(row_id: string): Promise<SandboxReply<{ preview: SandboxPreview }>>;
+  sandbox_transfer?(row_id: string, direction: "in" | "out", host_path: string, guest_path: string): Promise<SandboxReply<{ job: SandboxJob }>>;
+  sandbox_backup?(row_id: string, label?: string): Promise<SandboxReply<{ job: SandboxJob }>>;
+  sandbox_backups?(row_id: string, cursor?: string): Promise<SandboxReply<SandboxPage<SandboxBackup>>>;
+  sandbox_restore?(backup_id: string, generation: number): Promise<SandboxReply<{ job: SandboxJob }>>;
+  sandbox_inspect?(row_id: string): Promise<SandboxReply<{ inspection: SandboxInspection }>>;
+  sandbox_jobs?(cursor?: string, limit?: number): Promise<SandboxReply<SandboxPage<SandboxJob>>>;
+  sandbox_revisions?(cursor?: string, limit?: number): Promise<SandboxReply<SandboxPage<SandboxRevision>>>;
+  sandbox_recovery?(): Promise<SandboxReply<{ recovery: SandboxRecoveryState }>>;
+  sandbox_recover?(action: "adopt" | "stop_all" | "forget", generation: number): Promise<SandboxReply<{ job: SandboxJob }>>;
   /** Dispatch a plugin panel RPC registered via ``api.register_panel_rpc``. */
   plugin_call?(
     plugin_id: string,
