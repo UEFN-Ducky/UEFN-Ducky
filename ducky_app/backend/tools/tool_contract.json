@@ -6310,6 +6310,40 @@
    "type": "object"
   }
  },
+ "sandbox_limits": {
+  "description": "Read or change this chat's caps. No name: the budgets and this chat's rows with their\nmemory_mb, cpus and who holds the cap. name with memory_mb and/or cpus sets that row's\ncap; force=true allows a cap below what it uses now. Asks first unless the chat allows\nsandbox commands; never in Ask or Plan mode.\nRefuses another chat's row, a cap above its budget, or below its use without force=true.",
+  "input": {
+   "properties": {
+    "cpus": {
+     "default": 0.0,
+     "title": "Cpus",
+     "type": "number"
+    },
+    "force": {
+     "default": false,
+     "title": "Force",
+     "type": "boolean"
+    },
+    "memory_mb": {
+     "default": 0,
+     "title": "Memory Mb",
+     "type": "integer"
+    },
+    "name": {
+     "default": "",
+     "title": "Name",
+     "type": "string"
+    },
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    }
+   },
+   "title": "sandbox_limitsArguments",
+   "type": "object"
+  }
+ },
  "sandbox_look": {
   "description": "A sandbox program's state: alive, memory, CPU, listening ports, recent output and its\nwindows; capture=true (or an hwnd) saves a picture of its window in this chat (open it\nwith view_image). No pid: every program running in this chat's sandbox.\nopen_ports names the port to open from outside.",
   "input": {
@@ -6607,6 +6641,46 @@
     "runtime"
    ],
    "title": "sandbox_setupArguments",
+   "type": "object"
+  }
+ },
+ "sandbox_stats": {
+  "description": "This chat's sandbox use: memory, CPU, disk and network per row and in total, plus one\nnumber for other sandboxes and a hint. seconds (at most 30) waits and measures again;\nrange (10m, 1h, 24h) gives the history; pods=true with name = one of this chat's\nclusters lists its pods. Only reads.\nOther chats' rows never show: they are one number.",
+  "input": {
+   "properties": {
+    "name": {
+     "default": "",
+     "title": "Name",
+     "type": "string"
+    },
+    "pods": {
+     "default": false,
+     "title": "Pods",
+     "type": "boolean"
+    },
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    },
+    "range": {
+     "default": "",
+     "enum": [
+      "",
+      "10m",
+      "1h",
+      "24h"
+     ],
+     "title": "Range",
+     "type": "string"
+    },
+    "seconds": {
+     "default": 0,
+     "title": "Seconds",
+     "type": "integer"
+    }
+   },
+   "title": "sandbox_statsArguments",
    "type": "object"
   }
  },

@@ -384,14 +384,13 @@ pub const SANDBOX_TOOLS: &[SandboxTool] = &[
     SandboxTool { name: "sandbox_run", step: "S3.9", live: true, access: Access::Mutate, preview: NeedsPreview::Never, args: RUN_ARGS,
         streams: true, cancellable: true, timeout_s: 600, max_output_chars: 20_000 },
     // S8.25 + S8.33: `seconds` at most 30, `range` 10m / 1h / 24h, `pods` with `name` = one of this
-    // chat's clusters. Unlisted (`live: false`): `sandbox::tools::planned_tools()` answers only the
-    // typed `unsupported` refusal until `sandbox/mod.rs` declares stats and stats_tool.
-    SandboxTool { name: "sandbox_stats", step: "S8.25", live: false, access: Access::Read, preview: NeedsPreview::Never,
+    // chat's clusters. Measures only the calling chat's watched rows.
+    SandboxTool { name: "sandbox_stats", step: "S8.25", live: true, access: Access::Read, preview: NeedsPreview::Never,
         args: &[("seconds", "integer", false), ("range", "string", false), ("pods", "boolean", false), ("name", "string", false)],
         streams: false, cancellable: false, timeout_s: 35, max_output_chars: 8_000 },
     // S8.26: reads and changes caps, so the whole tool is an action (`toolsets::BLOCK_EXACT`), its
-    // reads included. Unlisted: no production `LimitsHost` yet, so it answers `unsupported`.
-    SandboxTool { name: "sandbox_limits", step: "S8.26", live: false, access: Access::Mutate,
+    // reads included. Runs against the chat's own `resource_control::limits_host`.
+    SandboxTool { name: "sandbox_limits", step: "S8.26", live: true, access: Access::Mutate,
         preview: NeedsPreview::Never,
         args: &[("name", "string", false), ("memory_mb", "integer", false), ("cpus", "number", false), ("force", "boolean", false)],
         streams: false, cancellable: false, timeout_s: 60, max_output_chars: 8_000 },
@@ -766,8 +765,8 @@ mod sandbox_contract_tests {
             assert_eq!(ours, keys(&schema["properties"]), "{name}: SANDBOX_TOOLS args");
             assert_eq!(is_read_call(tool, &json!({})), crate::sandbox::tools::agent_reads::READ_ONLY_TOOLS.contains(&name.as_str()), "{name}: read or action");
         }
-        // sandbox_stats and sandbox_limits have no schemas() yet: once one is live its contract row
-        // must take exactly SANDBOX_TOOLS' arguments; until then it has no row.
+        // sandbox_stats and sandbox_limits have no schemas(): their contract rows must take
+        // exactly SANDBOX_TOOLS' arguments.
         for name in ["sandbox_stats", "sandbox_limits"] {
             let tool = sandbox_tool(name).expect("in SANDBOX_TOOLS");
             match crate::tools::CONTRACT.get(name) {
@@ -795,10 +794,10 @@ mod sandbox_contract_tests {
         assert_eq!(call("sandbox_stats", json!({"seconds": 5}), &asker, None, None), Ok(()));
         assert_eq!(call("sandbox_limits", json!({}), &asker, None, None), Err("mode_read_only"));
         assert_eq!(call("sandbox_limits", json!({"name": "shop/db", "memory_mb": 2048}), &ME, Some(&MINE), None), Ok(()));
-        // Both stay unlisted while their handlers answer only `unsupported`.
-        let planned = crate::sandbox::tools::planned_tools();
+        // Both are listed: real handlers in tools(), rows in the contract.
+        let listed = crate::sandbox::tools::tools();
         for t in [stats, limits] {
-            assert!(!t.live && planned.contains_key(t.name), "{}", t.name);
+            assert!(t.live && listed.contains_key(t.name) && crate::tools::CONTRACT.get(t.name).is_some(), "{}", t.name);
         }
     }
 

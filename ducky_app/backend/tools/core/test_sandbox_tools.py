@@ -26,7 +26,7 @@ def _contract() -> dict[str, dict]:
 def test_each_contract_sandbox_tool_is_registered_once() -> None:
     registered, contract = _registered(), _contract()
     assert sorted(registered) == sorted(contract)
-    assert len(registered) == 21
+    assert len(registered) == 23
     source = Path(backend.tools.core.sandbox_tools.__file__).read_text(encoding="utf-8")
     for name, schema in registered.items():
         assert source.count(f"def {name}(") == 1, name

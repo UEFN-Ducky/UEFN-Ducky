@@ -335,6 +335,34 @@ def sandbox_service_action(name: str, action: Literal["start", "stop", "restart"
 
 
 @mcp.tool()
+def sandbox_stats(seconds: int = 0, range: Literal["", "10m", "1h", "24h"] = "",  # noqa: A002 - the contract's argument name
+                  pods: bool = False, name: str = "", pretty: bool = False) -> str:
+    """This chat's sandbox use: memory, CPU, disk and network per row and in total, plus one
+    number for other sandboxes and a hint. seconds (at most 30) waits and measures again;
+    range (10m, 1h, 24h) gives the history; pods=true with name = one of this chat's
+    clusters lists its pods. Only reads.
+    Other chats' rows never show: they are one number."""
+    return tool_json(_forward("stats", seconds=max(0, min(30, int(seconds or 0))), range=range, pods=bool(pods),
+                              name=name), pretty=pretty)
+
+
+@mcp.tool()
+def sandbox_limits(name: str = "", memory_mb: int = 0, cpus: float = 0.0, force: bool = False,
+                   pretty: bool = False) -> str:
+    """Read or change this chat's caps. No name: the budgets and this chat's rows with their
+    memory_mb, cpus and who holds the cap. name with memory_mb and/or cpus sets that row's
+    cap; force=true allows a cap below what it uses now. Asks first unless the chat allows
+    sandbox commands; never in Ask or Plan mode.
+    Refuses another chat's row, a cap above its budget, or below its use without force=true."""
+    why = _approved(f"Change the caps of {name}" if name else "Read the sandbox caps",
+                    f"memory_mb={memory_mb}, cpus={cpus}, force={force}" if name else "Only reads.")
+    if why:
+        return tool_json({"ok": False, "error": why}, pretty=pretty)
+    return tool_json(_forward("limits", name=name, memory_mb=int(memory_mb or 0), cpus=float(cpus or 0),
+                              force=bool(force)), pretty=pretty)
+
+
+@mcp.tool()
 def sandbox_job_cancel(id: int, pretty: bool = False) -> str:  # noqa: A002 - the contract's argument name
     """Cancel a build, pull or service action this chat started; what it changed so far stays
     and sandbox_job_status shows it.
