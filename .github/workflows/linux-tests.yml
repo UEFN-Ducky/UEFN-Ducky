@@ -200,7 +200,7 @@ jobs:
                "may_be_unsupported": True},
               {"case": "rootless-cluster", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "kube k8s",
                "ignored": True, "needs": "podman-rootless,cgroup2,delegation", "heavy": True, "timeout": 60,
-               "requires": "podman>=4.0 rootless, cgroup v2 memory+cpu delegated"},
+               "requires": "podman>=4.0 rootless, cgroup v2 memory+cpu delegated", "may_be_unsupported": True},
           ]
           # case -> reason. A disabled case shows in the summary as disabled, never as passed.
           DISABLED = {}
