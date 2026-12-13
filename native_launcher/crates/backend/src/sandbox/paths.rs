@@ -655,22 +655,8 @@ pub fn sandbox_env(sandbox: &Path, extra: &Map<String, Value>) -> BTreeMap<Strin
 
 pub use super::walls::windows::Letters;
 
-/// `path` (under `root`) written on `letter`; any other path comes back unchanged.
-// ponytail: a copy of `walls::drives::spell` (as `walls::windows` keeps one); swap to it once
-// `walls.rs` registers `pub mod drives;`.
-fn spell(letter: char, root: &Path, path: &Path) -> PathBuf {
-    let text = |part: Component| part.as_os_str().to_string_lossy().to_lowercase();
-    let mut rest = path.components();
-    for part in root.components() {
-        match rest.next() {
-            Some(mine) if text(mine) == text(part) => {}
-            _ => return path.to_path_buf(),
-        }
-    }
-    let mut out = PathBuf::from(format!("{letter}:\\"));
-    out.extend(rest);
-    out
-}
+/// The one spelling the rules, the environment and the launch share.
+use super::walls::drives::spell;
 
 /// Windows' own program folders, the only PATH entries a walled run gets besides Ducky's tools.
 fn windows_folders() -> Vec<PathBuf> {
@@ -989,6 +975,21 @@ pub(super) mod tests {
         assert_eq!(env["STRIPE_SECRET"], "sk-test");
         assert_eq!(env["PORT"], "8080");
         assert!(env.contains_key("DUCKY_SANDBOX") && env.contains_key("DUCKY_SKIP_CLI_UPDATE"));
+    }
+
+    #[test]
+    fn the_environment_spells_like_the_drives_module() {
+        let sandbox = root().join("chat-spell");
+        let outside = PathBuf::from(if cfg!(windows) { r"C:\Elsewhere\data" } else { "/elsewhere/data" });
+        let extra = Map::from_iter([
+            ("INSIDE".to_string(), json!(sandbox.join("temp").to_string_lossy())),
+            ("OUTSIDE".to_string(), json!(outside.to_string_lossy())),
+        ]);
+        let env = sandbox_env_on(&sandbox, &extra, letters());
+        let drives = |path: &Path| crate::sandbox::walls::drives::spell('S', &sandbox, path).to_string_lossy().into_owned();
+        assert_eq!(env["INSIDE"], drives(&sandbox.join("temp")));
+        assert_eq!(env["OUTSIDE"], drives(&outside));
+        assert_eq!(env["OUTSIDE"], outside.to_string_lossy(), "a path outside the root comes back unchanged");
     }
 
     #[test]
