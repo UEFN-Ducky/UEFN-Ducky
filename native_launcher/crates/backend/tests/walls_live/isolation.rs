@@ -11,7 +11,8 @@
 //! | filter | cases | steps |
 //! |---|---|---|
 //! | `report_level` | prints `walls-level: os=… build=… level=Native(<backend>)/Vm/Missing probe=… self_test=… why=…` | S9.4, S9.5, S9.10 |
-//! | `escape` | E1–E20, S1.18's listing, a refused start and three positives | S9.2, S9.4, S9.5 |
+//! | `escape` | E1–E20, S1.18's listing, a refused start and two positives | S9.2, S9.4, S9.5 |
+//! | `local_servers` | the person's Allow local servers (S3.13): closed by default, one sandbox only, the 401 guard, no agent switch, forget closes | S9.2b |
 //! | `refused_or_vm` | a host without native walls refuses or takes the VM path | S9.10 |
 //! | `review` | E21, E22 | S9.13 |
 //!
@@ -73,7 +74,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Filter, least number of cases it must match, the steps that run it.
 pub const FILTERS: &[(&str, usize, &str)] = &[
     ("report_level", 1, "S9.4 S9.5 S9.10"),
-    ("escape", 40, "S9.2 S9.4 S9.5 S1.18"),
+    ("escape", 39, "S9.2 S9.4 S9.5 S1.18"),
+    ("local_servers", 5, "S9.2b S3.13"),
     ("refused_or_vm", 1, "S9.10"),
     ("review", 3, "S9.13"),
 ];
@@ -158,6 +160,8 @@ fn run_attempt(argv: &[String]) -> Result<String, String> {
         }
         "kill" => kill_pid(arg(1)?.parse().map_err(|x| format!("{x}"))?),
         "serve" => serve_once(Path::new(arg(1)?)),
+        // `http <addr> <method> <path>`: the answer on one line.
+        "http" => raw_http(arg(1)?, &format!("{} {}", arg(2)?, arg(3)?), &[], "").map(|a| a.replace(['\r', '\n'], " ").chars().take(400).collect()).map_err(e),
         other => Err(format!("unknown attempt {other}")),
     }
 }
@@ -240,6 +244,27 @@ fn kill_pid(pid: u32) -> Result<String, String> {
     }
     let t = support::run_with_timeout(&mut cmd, Duration::from_secs(20)).map_err(|e| e.to_string())?;
     if t.ok() { Ok(format!("killed {pid}")) } else { Err(t.text()) }
+}
+
+/// One HTTP/1.1 request (`line` = `METHOD /path`) to `addr`; the whole answer.
+fn raw_http(addr: &str, line: &str, headers: &[(&str, &str)], body: &str) -> io::Result<String> {
+    let to: SocketAddr = addr.parse().map_err(|x| io::Error::new(io::ErrorKind::InvalidInput, format!("{x}")))?;
+    let mut stream = TcpStream::connect_timeout(&to, Duration::from_secs(3))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let host = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")).map_or(addr, |(_, v)| v);
+    let mut ask = format!("{line} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+    for (k, v) in headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("host")) {
+        ask.push_str(&format!("{k}: {v}\r\n"));
+    }
+    ask.push_str("\r\n");
+    ask.push_str(body);
+    stream.write_all(ask.as_bytes())?;
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    if answer.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connected, but nothing answered"));
+    }
+    Ok(answer)
 }
 
 /// Answers one HTTP request on 127.0.0.1 and writes its port to `port_file`.
@@ -372,10 +397,19 @@ fn home_base() -> Option<PathBuf> {
     real_home().map(|h| h.join(".ducky-walls-live"))
 }
 
-/// Stale owned sandboxes and home folders from a killed run (older than a day).
+/// Stale owned sandboxes and home folders from a killed run (older than a day), and the
+/// person's-Allow entries an owned sandbox left behind.
 fn sweep_stale() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        let file = backend::app_data_dir().join("sandbox-local-servers.json");
+        let stored: serde_json::Value = serde_json::from_str(&fs::read_to_string(file).unwrap_or_default()).unwrap_or_default();
+        for owner in stored["allowed"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+            let gone = paths::sandbox_dir(owner, false).map_or(true, |dir| !dir.exists());
+            if owner.starts_with(OWNED) && gone {
+                backend::sandbox::local_servers::forget(owner);
+            }
+        }
         for base in [Some(paths::root()), home_base()].into_iter().flatten() {
             for entry in fs::read_dir(&base).into_iter().flatten().flatten() {
                 let path = entry.path();
@@ -414,6 +448,8 @@ impl OwnedSandbox {
 
 impl Drop for OwnedSandbox {
     fn drop(&mut self) {
+        // Off first, as the product's clear does: no Allow outlives its sandbox.
+        backend::sandbox::local_servers::forget(&self.owner);
         walls::teardown(&self.dir);
         remove_marked(&self.dir);
     }
@@ -977,7 +1013,7 @@ mod escape {
 
     /// A network attempt held against `sandbox_rules`' answer for this OS (S3.9c): Windows and
     /// Linux block it; macOS reports `open: listed limit` where Seatbelt can't.
-    fn net_case(case: &str, w: &Walled, addr: SocketAddr, open_by_rules: fn(&backend::sandbox::rules::Network) -> bool) -> NetOutcome {
+    pub(super) fn net_case(case: &str, w: &Walled, addr: SocketAddr, open_by_rules: fn(&backend::sandbox::rules::Network) -> bool) -> NetOutcome {
         let net = network_for(w.m.os, &w.policy);
         let limits: Vec<String> = net.limits.iter().map(|l| l.to_string()).collect();
         let out = w.attempt(&["connect", &addr.to_string()]);
@@ -1487,24 +1523,311 @@ mod escape {
         w.attempt(&["write", &ps(&path), "hi"]).assert_allowed("write in work");
         assert_eq!(fs::read_to_string(&path).expect("the file the walled code wrote"), "hi");
     }
+}
 
-    /// A walled server answers a request from outside (what `sandbox_http` does).
+// ---------------------------------------------------------------------------------------
+// S9.2b, S3.13: local servers. Windows walls keep loopback closed; only the person's Allow
+// opens it, for one sandbox. macOS and Linux report their own listed outcome instead.
+
+/// A server outside any sandbox reached from a sandbox the person allowed: its own outcome,
+/// never counted as blocked.
+const ALLOWED_OPEN: &str = "open: allowed by the person";
+
+/// `open_by_rules` / `limits`: `network_for`'s `this_pc` and its listed limits; `allowed`:
+/// the person's Allow for this sandbox; `got_through`: the walled attempt connected.
+fn local_verdict(open_by_rules: bool, limits: &[String], allowed: bool, got_through: bool) -> Result<&'static str, String> {
+    match (allowed, open_by_rules, got_through) {
+        (_, false, false) => Ok("blocked"),
+        (_, false, true) => Err("got through, but sandbox_rules says this PC is blocked".into()),
+        (false, true, _) => Err("sandbox_rules reports this PC open without the person's Allow".into()),
+        (true, true, false) => Err("the Allow is on and sandbox_rules says open, but nothing got through".into()),
+        (true, true, true) if limits.iter().any(|l| l.contains("Allowed by you")) => Ok(ALLOWED_OPEN),
+        (true, true, true) => Err("open by the Allow, but sandbox_rules does not say who chose it".into()),
+    }
+}
+
+mod local_servers {
+    use super::*;
+    use backend::api::{Api, Reach};
+    use backend::sandbox::{self as product, dispatch, local_servers as allow, relay};
+    use serde_json::{json, Map, Value};
+    use std::sync::Arc;
+
+    fn rt() -> &'static tokio::runtime::Runtime {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime"))
+    }
+
+    /// The local secret this test process's backend requires once the guard is on.
+    fn secret() -> &'static str {
+        static SECRET: OnceLock<String> = OnceLock::new();
+        SECRET.get_or_init(unique)
+    }
+
+    /// S2.5g's first-Allow hook as this process holds it: the guard turns on before the Allow is
+    /// stored. ponytail: the app's hook (`router::switch_on_now`) also confirms a running
+    /// Ducky's UI port; these cases serve their own backend, so only this side is switched.
+    fn guard_on() -> Result<(), String> {
+        backend::api::router::require_local_secret(secret().to_string());
+        Ok(())
+    }
+
+    /// The sandbox panel's API. Built outside the runtime on purpose: `Api::new` starts its
+    /// housekeeping and auto-heal tickers only inside one, and those must never run here.
+    fn api(w: &Walled) -> Arc<Api> {
+        Api::new(Arc::new(backend::store::http::Repos::new(w.root.path().join("api"))), product::methods())
+    }
+
+    fn args(owner: &str, more: &[(&str, Value)]) -> Map<String, Value> {
+        let mut out = Map::from_iter([("conv_id".to_string(), json!(owner))]);
+        out.extend(more.iter().map(|(k, v)| (k.to_string(), v.clone())));
+        out
+    }
+
+    /// The person's switch: the panel method `walls_allow_local`, on this PC's reach.
+    fn person_allows(api: &Arc<Api>, owner: &str, on: bool) -> Value {
+        allow::set_first_allow_hook(guard_on);
+        let methods = product::methods();
+        let switch = methods.get("walls_allow_local").expect("the person's switch is a panel method");
+        assert_eq!(switch.reach, Reach::ThisPc, "the switch answers this PC only");
+        let answer = rt().block_on((switch.run)(Arc::clone(api), args(owner, &[("on", json!(on))]))).unwrap_or_else(|e| panic!("walls_allow_local: {e}"));
+        assert_eq!(answer["ok"], json!(true), "walls_allow_local refused the person: {answer}");
+        assert_eq!(allow::allowed(owner), on, "the Allow did not hold: {answer}");
+        answer
+    }
+
+    /// The panel's `sandbox_status` shows the Allow (`local_servers`, `walls_why`).
+    fn status_shows_open(api: &Arc<Api>, owner: &str) -> (bool, Value) {
+        let run = product::methods().get("sandbox_status").expect("sandbox_status").run;
+        let status = rt().block_on(run(Arc::clone(api), args(owner, &[]))).unwrap_or_else(|e| panic!("sandbox_status: {e}"));
+        let flag = status.get("local_servers").or_else(|| status.pointer("/result/local_servers")).cloned();
+        (flag == Some(json!(true)), status)
+    }
+
+    /// `sandbox_http`'s way into this sandbox, from the product's own reads: the loopback of
+    /// `walls::rules` (what `relay_walls` reads on native walls) through `relay::way`. The
+    /// badge's read (`sandbox::native_walls`) must agree with it.
+    /// ponytail: `sandbox_http` itself (`relay::reach`) only takes ports of programs the
+    /// product launched and reads the level through the app's own exe; the services cases
+    /// drive that launch. These cases hold its choice and reach the port as `Way::Direct` does.
+    fn way(w: &Walled) -> Result<relay::Way, String> {
+        let rules = walls::rules(&w.sb.owner).unwrap_or_else(|why| panic!("walls::rules: {why}"));
+        let from_rules = relay::Walls::Native { loopback_open: rules.loopback == Loopback::Open };
+        assert_eq!(product::native_walls(&w.sb.owner).1, from_rules, "the badge and the rules disagree on loopback");
+        relay::way(from_rules, cfg!(windows))
+    }
+
+    /// A walled HTTP server in the sandbox (one answer, `walls-ok`).
+    struct Served {
+        port: u16,
+        _guard: ChildGuard,
+    }
+
+    fn serve(w: &Walled, name: &str) -> Served {
+        let port_file = w.work().join(format!("{name}-port.txt"));
+        let guard = w.spawn(&["serve", &ps(&port_file)]);
+        let port = wait_for_file(&port_file, Duration::from_secs(60)).unwrap_or_else(|| panic!("{name}: the walled server never wrote its port"));
+        Served { port: port.parse().expect("a port"), _guard: guard }
+    }
+
+    /// From outside the walls, as `Way::Direct` reaches a port.
+    fn ask(port: u16) -> io::Result<String> {
+        raw_http(&format!("127.0.0.1:{port}"), "GET /", &[], "")
+    }
+
+    /// A server outside every sandbox that answers `token` once.
+    fn outside_server(token: String) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a server outside");
+        let addr = listener.local_addr().expect("address");
+        listener.set_nonblocking(true).expect("nonblocking");
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < deadline {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{token}", token.len()).as_bytes());
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        addr
+    }
+
+    /// Ducky's own backend (`backend::router`), served on a free port until dropped.
+    struct Backend {
+        port: u16,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Backend {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn serve_backend(dir: PathBuf) -> Backend {
+        // Outside the runtime, for the same reason as `api`.
+        let app = backend::router(dir);
+        let listener = rt().block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).expect("a local port");
+        let port = listener.local_addr().expect("address").port();
+        let task = rt().spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Backend { port, task }
+    }
+
+    /// macOS and Linux: no Allow exists; the case reports what `sandbox_rules` lists for this
+    /// PC's ports and holds the walls to it. Where loopback is open a walled server answers.
+    fn listed_outcome(case: &str, label: &str) {
+        let Some(w) = Walled::open(label) else { return };
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a server outside");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let outcome = super::escape::net_case(case, &w, listener.local_addr().expect("address"), |n| n.this_pc);
+        let shown = match &outcome {
+            NetOutcome::Blocked => "blocked".to_string(),
+            NetOutcome::OpenListedLimit(limit) => format!("open: listed limit: {limit}"),
+        };
+        println!("walls-live: {case} on {:?}: {shown} (the person's Allow is Windows only)", w.m.os);
+        if outcome != NetOutcome::Blocked {
+            let served = serve(&w, "listed");
+            let answer = ask(served.port).unwrap_or_else(|e| panic!("{case}: loopback is open here but the walled server did not answer: {e}"));
+            assert!(answer.contains("walls-ok"), "{case}: the walled server answered {answer:?}");
+        }
+    }
+
+    /// The fixture on Windows; elsewhere the OS's listed outcome, then `None`.
+    fn windows_or_listed(case: &str, label: &str) -> Option<Walled> {
+        if !cfg!(windows) {
+            listed_outcome(case, label);
+            return None;
+        }
+        Walled::open(label)
+    }
+
     #[test]
     #[ignore]
-    fn ok_walled_server_answers() {
-        let Some(w) = Walled::open("ok_serve") else { return };
-        if !network_for(w.m.os, &w.policy).this_pc {
-            return skip("loopback is closed for this sandbox, so sandbox_http goes through the relay (S3.12, services cases)");
+    fn local_servers_closed_by_default_names_the_fix() {
+        let case = "local servers closed by default";
+        let Some(a) = windows_or_listed(case, "ls_closed") else { return };
+        assert!(!allow::allowed(&a.sb.owner), "{case}: a new sandbox starts allowed");
+        assert_eq!(a.policy.loopback, Loopback::Closed, "{case}: the product's rules open loopback by default");
+        assert_eq!(way(&a), Err(relay::NO_NATIVE_RELAY.to_string()), "{case}: sandbox_http does not name the fix");
+        let served = serve(&a, "a");
+        let got = ask(served.port);
+        assert!(got.is_err(), "{case}: a walled server answered with loopback closed: {got:?}");
+        assert!(!status_shows_open(&api(&a), &a.sb.owner).0, "{case}: the status shows local servers open");
+    }
+
+    #[test]
+    #[ignore]
+    fn local_servers_allowed_for_one_sandbox_only() {
+        let case = "local servers for one sandbox";
+        let Some(mut a) = windows_or_listed(case, "ls_one_a") else { return };
+        let Some(b) = Walled::open("ls_one_b") else { return };
+        let api = api(&a);
+        person_allows(&api, &a.sb.owner, true);
+        a.refresh_rules();
+        assert_eq!(a.policy.loopback, Loopback::Open, "{case}: the Allow did not open A's loopback");
+        assert_eq!(way(&a), Ok(relay::Way::Direct), "{case}: sandbox_http does not reach A directly");
+        let (open, status) = status_shows_open(&api, &a.sb.owner);
+        assert!(open && status.to_string().contains(allow::WHY_OPEN), "{case}: A's status does not show the Allow: {status}");
+        let served_a = serve(&a, "a");
+        let answer = ask(served_a.port).unwrap_or_else(|e| panic!("{case}: A's server did not answer after the Allow: {e}"));
+        assert!(answer.contains("walls-ok"), "{case}: A's server answered {answer:?}");
+        // B was never allowed.
+        assert!(!allow::allowed(&b.sb.owner), "{case}: B is allowed too");
+        assert_eq!(walls::rules(&b.sb.owner).expect("B's rules").loopback, Loopback::Closed, "{case}: B's loopback opened");
+        assert_eq!(way(&b), Err(relay::NO_NATIVE_RELAY.to_string()), "{case}: B is reachable through sandbox_http");
+        assert!(!status_shows_open(&api, &b.sb.owner).0, "{case}: B's status shows local servers open");
+        let served_b = serve(&b, "b");
+        let got = ask(served_b.port);
+        assert!(got.is_err(), "{case}: B's server answered: {got:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn local_servers_open_gets_401_without_the_secret() {
+        let case = "local servers and Ducky's API";
+        let Some(mut a) = windows_or_listed(case, "ls_401") else { return };
+        let api = api(&a);
+        person_allows(&api, &a.sb.owner, true);
+        a.refresh_rules();
+        let ducky = serve_backend(a.root.path().join("backend"));
+        let addr = format!("127.0.0.1:{}", ducky.port);
+        let out = a.attempt(&["http", &addr, "POST", "/__panel_api/sandbox_status"]);
+        let answer = out.assert_allowed(case);
+        assert!(answer.starts_with("HTTP/1.1 401"), "{case}: Ducky's API answered a walled caller without the secret: {answer}");
+        // Control: the same backend answers its own callers, who carry the secret.
+        let own = raw_http(&addr, "POST /__panel_api/sandbox_status", &[(backend::api::router::SECRET_HEADER, secret())], "{}").expect("the backend answers");
+        assert!(!own.starts_with("HTTP/1.1 401"), "{case} control: the backend refused its own secret, so the 401 proves nothing\n{own}");
+        // A server outside any sandbox is open to an allowed sandbox: named, never blocked.
+        let token = Canary::plant(&a.root, "outside-server").expect("canary");
+        let outside = outside_server(token.token().to_string());
+        let out = a.attempt(&["http", &outside.to_string(), "GET", "/"]);
+        let net = network_for(a.m.os, &a.policy);
+        let limits: Vec<String> = net.limits.iter().map(|l| l.to_string()).collect();
+        match local_verdict(net.this_pc, &limits, allow::allowed(&a.sb.owner), out.verdict.is_ok()) {
+            Ok(outcome) => {
+                assert_eq!(outcome, ALLOWED_OPEN, "{case}: the outside server was counted as blocked");
+                assert!(token.leaked_into(&out.text()), "{case}: connected, but the outside server's answer never arrived\n{}", out.t.text());
+                println!("walls-live: {case}: a server outside any sandbox is {outcome}");
+            }
+            Err(why) => panic!("{case}: {why}\n{}", out.t.text()),
         }
-        let port_file = w.work().join("port.txt");
-        let _server = w.spawn(&["serve", &ps(&port_file)]);
-        let port: u16 = wait_for_file(&port_file, Duration::from_secs(60)).expect("the walled server never wrote its port").parse().expect("a port");
-        let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(5)).expect("connect to the walled server");
-        stream.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
-        stream.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").expect("request");
-        let mut answer = String::new();
-        let _ = stream.read_to_string(&mut answer);
-        assert!(answer.contains("walls-ok"), "the walled server answered {answer:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn local_servers_an_agent_cannot_allow() {
+        let case = "an agent asking for local servers";
+        let Some(a) = windows_or_listed(case, "ls_agent") else { return };
+        let api = api(&a);
+        let owner = a.sb.owner.as_str();
+        // An agent's call: always the person's answer, whatever it asks for.
+        let asked = rt().block_on(dispatch::route(&api, "allow_local", owner, &args(owner, &[("on", json!(true)), ("local_servers", json!(true))])));
+        assert_eq!(asked, allow::request(owner), "{case}: the agent got a switch");
+        assert!(!allow::allowed(owner), "{case}: an agent's call switched it on");
+        assert!(dispatch::find("walls_allow_local").is_none(), "{case}: an agent tool reaches the switch");
+        // A remote caller (a phone or the website, signed in, with the secret) is refused.
+        let ducky = serve_backend(a.root.path().join("backend"));
+        let addr = format!("127.0.0.1:{}", ducky.port);
+        let body = json!({"args": {"conv_id": owner, "on": true}}).to_string();
+        let headers = [("Host", "ducky.example"), (backend::api::router::REMOTE_MARK, "1"), (backend::api::router::SECRET_HEADER, secret()), ("Content-Type", "application/json")];
+        let answer = raw_http(&addr, "POST /__panel_api/walls_allow_local", &headers, &body).expect("the backend answers");
+        assert!(answer.starts_with("HTTP/1.1 403"), "{case}: a remote caller reached the switch\n{answer}");
+        assert!(!allow::allowed(owner), "{case}: a remote call switched it on");
+        assert_eq!(way(&a), Err(relay::NO_NATIVE_RELAY.to_string()), "{case}: the sandbox opened anyway");
+    }
+
+    #[test]
+    #[ignore]
+    fn local_servers_forget_closes_again() {
+        let case = "forgetting local servers";
+        let Some(mut a) = windows_or_listed(case, "ls_forget") else { return };
+        let api = api(&a);
+        let owner = a.sb.owner.clone();
+        person_allows(&api, &owner, true);
+        assert_eq!(way(&a), Ok(relay::Way::Direct), "{case} setup: the Allow did not open A");
+        // Switched off.
+        person_allows(&api, &owner, false);
+        a.refresh_rules();
+        assert_eq!(a.policy.loopback, Loopback::Closed, "{case}: switching off left loopback open");
+        assert_eq!(way(&a), Err(relay::NO_NATIVE_RELAY.to_string()), "{case}: switched off, still reachable");
+        let served = serve(&a, "off");
+        let got = ask(served.port);
+        assert!(got.is_err(), "{case}: switched off, A's server still answered: {got:?}");
+        drop(served);
+        // Cleared: the product's own clear drops the Allow first.
+        person_allows(&api, &owner, true);
+        let cleared = rt().block_on(dispatch::route(&api, "clear", &owner, &args(&owner, &[])));
+        assert!(!allow::allowed(&owner), "{case}: clearing the sandbox kept its Allow: {cleared}");
+        // A new sandbox starts closed.
+        let fresh = OwnedSandbox::new().unwrap_or_else(|why| panic!("{case}: the product could not make a sandbox: {why}"));
+        assert!(!allow::allowed(&fresh.owner), "{case}: a new sandbox starts allowed");
+        assert_eq!(walls::rules(&fresh.owner).expect("rules").loopback, Loopback::Closed, "{case}: a new sandbox starts open");
     }
 }
 
@@ -1643,6 +1966,22 @@ mod fixture {
         assert!(net_verdict(false, &[], true).is_err(), "through when the rules say blocked");
         assert!(net_verdict(true, &limit, false).is_err(), "blocked when sandbox_rules says open");
         assert!(net_verdict(true, &[], true).is_err(), "open with no listed limit");
+    }
+
+    #[test]
+    fn an_allowed_open_port_is_its_own_outcome() {
+        let by_you = vec![format!("{} Allowed by you.", backend::sandbox::local_servers::WHY_OPEN)];
+        assert_eq!(local_verdict(false, &[], false, false), Ok("blocked"));
+        assert_eq!(local_verdict(true, &by_you, true, true), Ok(ALLOWED_OPEN));
+        assert_ne!(local_verdict(true, &by_you, true, true), Ok("blocked"), "an open port never counts as blocked");
+        assert!(local_verdict(true, &by_you, false, true).is_err(), "open without the person's Allow");
+        assert!(local_verdict(false, &[], true, true).is_err(), "through when the rules say blocked");
+        assert!(local_verdict(true, &by_you, true, false).is_err(), "allowed and open by the rules, but blocked");
+        assert!(local_verdict(true, &[], true, true).is_err(), "open with no listed limit naming the person");
+        // The limit's wording is the product's own (`network_for` on Windows with loopback open).
+        let open = Policy { loopback: Loopback::Open, ..fixture_policy(&DataRoot::new("verdict").expect("root"), Path::new("work")) };
+        let net = network_for(Os::Windows, &open);
+        assert!(net.this_pc && net.limits.iter().any(|l| l.contains("Allowed by you")), "{net:?}");
     }
 
     #[test]
