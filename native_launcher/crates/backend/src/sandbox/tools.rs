@@ -44,12 +44,17 @@ macro_rules! table {
     };
 }
 
-/// The agent tools here, in `tools::table()`'s shape: the sandbox's own, the scoped reads and
-/// the scoped actions.
+/// The agent tools here, in `tools::table()`'s shape: the sandbox's own, the scoped reads,
+/// the scoped actions and the meter and caps (`sandbox_stats` reads; `sandbox_limits` changes
+/// caps, so it is an action: `toolsets::BLOCK_EXACT`).
 pub fn tools() -> HashMap<&'static str, Run> {
     let mut all = own_tools();
     all.extend(read_tools());
     all.extend(action_tools());
+    all.extend(table! {
+        sandbox_stats,
+        sandbox_limits,
+    });
     all
 }
 
@@ -93,14 +98,10 @@ pub fn action_tools() -> HashMap<&'static str, Run> {
     }
 }
 
-/// Written, not listed: `mcp::catalog::SANDBOX_TOOLS` has them `live: false` and the contract
-/// has no rows yet. Move them into [`tools`] when both flip. `sandbox_stats` is a read;
-/// `sandbox_limits` changes caps, so it is an action (`toolsets::BLOCK_EXACT`).
+/// Written, not listed: none now (`sandbox_stats` and `sandbox_limits` moved into [`tools`]).
+// ponytail: kept empty because `mcp::catalog`'s tests still name it; its owner drops it with the `live` flip.
 pub fn planned_tools() -> HashMap<&'static str, Run> {
-    table! {
-        sandbox_stats,
-        sandbox_limits,
-    }
+    HashMap::new()
 }
 
 /// The shared inventory (S6.19b) as the reads' feed: its cached rows only, never a probe.
@@ -478,31 +479,24 @@ async fn sandbox_events(args: Value, who: Value) -> Value {
     reply(&args, &agent_reads::answer(&who, scoped_feed(), |feed, me| agent_reads::events(feed, me, &name, since)))
 }
 
-const NO_METER: &str = "Measuring from a chat isn't connected on this Ducky yet; the Sandbox tab shows the numbers.";
+use live_stats::sandbox_stats;
 
-/// `sandbox_stats(seconds)`: read-only. `sandbox/stats.rs` and `stats_tool.rs` (S8.24/25)
-/// are not declared in `sandbox/mod.rs` yet, so this answers the typed `unsupported`
-/// refusal. Once they are, the body is: `spawn_blocking` of
-/// `stats_tool::sandbox_stats(stats::meter(), &stats::Live, &Ask { sandbox: &me.chat, targets, .. }, seconds.min(MAX_SECONDS), &mut real_wait)`
-/// (the chat is the sandbox, never an argument).
-async fn sandbox_stats(args: Value, who: Value) -> Value {
-    if agent_reads::caller(&who).is_none() {
-        return reply(&args, &no_chat());
-    }
-    reply(&args, &agent_reads::failed(NO_METER, "unsupported"))
-}
-
-/// The real `sandbox_stats` (S8.25 + S8.33: `range`, a cluster's `pods`), written and kept out
-/// of the build: `sandbox/stats.rs` and `stats_tool.rs` are not declared in `sandbox/mod.rs`
-/// yet. Whoever declares them deletes the `cfg(any())` line and points `planned_tools()` at
-/// `live_stats::sandbox_stats`.
-#[cfg(any())]
+/// `sandbox_stats(seconds, range, pods, name)` (S8.25 + S8.33): read-only, for the calling
+/// chat's own watched rows (the chat is the sandbox, never an argument).
 mod live_stats {
     use serde_json::{json, Value};
 
     use super::super::vm::{cluster, kind, pod_stats};
-    use super::super::{stats, stats_tool};
+    use super::super::{stats, stats_tool, watchdog};
     use super::{agent_reads, no_chat, reply, scoped_feed};
+
+    /// This chat's watched rows as the meter's targets: its running apps and its handed-off
+    /// pids. Another chat's rows never reach the meter. Blocks (the program list).
+    // ponytail: the watchdog host's own rows (terminal commands, containers) are private to
+    // `watchdog.rs`; add them when it has a public reader.
+    pub fn my_targets(rows: Vec<watchdog::Watched>, chat: &str) -> Vec<stats::Target> {
+        rows.into_iter().filter(|w| w.target.sandbox == chat).map(|w| w.target).collect()
+    }
 
     /// One of this chat's clusters by name or id; another chat's reads as missing.
     fn my_cluster(feed: &dyn agent_reads::Feed, me: &agent_reads::Caller, name: &str) -> Result<agent_reads::Resource, Value> {
@@ -567,16 +561,17 @@ mod live_stats {
                 }
             }
         }
-        // ponytail: no production row list (targets) reaches the tools yet; `over` and the rows
-        // fill in when the watchdog's rows are passed here.
         let asked = args.clone();
         let out = tokio::task::spawn_blocking(move || {
             let pods = |name: &str| match &tools {
                 Some((kubectl, kubeconfig)) => pod_stats::pods(kubectl, kubeconfig, name).map_err(|e| e.to_string()),
                 None => Err("kubectl isn't set up for this cluster".to_string()),
             };
+            let mut rows = watchdog::app_rows();
+            rows.extend(watchdog::pid_rows());
+            let targets = my_targets(rows, &me.chat);
             let mut wait = stats_tool::real_wait;
-            stats_answer(stats::meter(), &stats::Live, feed.as_ref(), &me, &[], &asked, &pods, &mut wait)
+            stats_answer(stats::meter(), &stats::Live, feed.as_ref(), &me, &targets, &asked, &pods, &mut wait)
         })
         .await;
         let out = out.unwrap_or_else(|_| agent_reads::failed("Measuring stopped unexpectedly.", "internal"));
@@ -618,6 +613,19 @@ mod live_stats {
 
         fn pod(name: &str) -> pod_stats::Pod {
             pod_stats::Pod { namespace: "default".into(), name: name.into(), cpu_percent: 12.5, memory_mb: 300 }
+        }
+
+        #[test]
+        fn only_my_watched_rows_are_measured() {
+            use super::super::super::watchdog::{Kind, Watched};
+            let row = |name: &str, chat: &str| Watched {
+                target: Target { name: name.into(), kind: "app".into(), sandbox: chat.into(), measure: Measure::Tree(10), limit_mb: None },
+                kind: Kind::App,
+                cpus: None,
+                held_by_os: false,
+            };
+            let mine = my_targets(vec![row("chat-a/api", "chat-a"), row("chat-b/db", "chat-b")], "chat-a");
+            assert_eq!(mine.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["chat-a/api"]);
         }
 
         #[test]
@@ -675,17 +683,18 @@ mod live_stats {
     }
 }
 
-const NO_LIMITS_HOST: &str = "Reading and changing caps from a chat isn't connected on this Ducky yet; the Sandbox tab changes them.";
-
-/// `sandbox_limits`: reads and changes caps, so an action. `vm/limits.rs` (S8.26) is not
-/// declared in `vm.rs` and there is no production `LimitsHost`, so it answers the typed
-/// `unsupported` refusal; with both, it calls
-/// `vm::limits::sandbox_limits(host, budgets, level, &args)` for this chat's rows.
+/// `sandbox_limits(name, memory_mb, cpus, force)`: reads and changes caps, so an action (never
+/// in Ask or Plan). The chat's own production host ([`super::resource_control::limits_host`]),
+/// the budgets and caps level now; a `conv_id` argument is `untrusted_caller`. Blocks.
 async fn sandbox_limits(args: Value, who: Value) -> Value {
-    if agent_reads::caller(&who).is_none() {
-        return reply(&args, &no_chat());
-    }
-    reply(&args, &agent_reads::failed(NO_LIMITS_HOST, "unsupported"))
+    use super::resource_control as rc;
+    let Some(me) = agent_reads::caller(&who) else { return reply(&args, &no_chat()) };
+    let asked = args.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        super::vm::limits::sandbox_limits(&rc::limits_host(&me.chat), rc::budgets(), rc::caps_level(), &asked)
+    })
+    .await;
+    reply(&args, &out.unwrap_or_else(|_| agent_reads::failed("Changing caps stopped unexpectedly.", "internal")))
 }
 
 #[cfg(test)]
@@ -697,10 +706,14 @@ mod tests {
         for name in super::tools().keys() {
             assert!(crate::tools::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
-        assert_eq!(super::tools().len(), 21);
-        for name in super::planned_tools().keys() {
-            assert!(!super::tools().contains_key(name), "{name} is planned: not listed until its contract row lands");
-        }
+        assert_eq!(super::tools().len(), 23);
+        assert!(super::planned_tools().is_empty());
+    }
+
+    #[test]
+    fn stats_and_limits_are_listed_tools() {
+        let tools = super::tools();
+        assert!(tools.contains_key("sandbox_stats") && tools.contains_key("sandbox_limits"));
     }
 
     fn said(out: serde_json::Value) -> serde_json::Value {
@@ -709,11 +722,25 @@ mod tests {
 
     #[tokio::test]
     async fn stats_shows_one_number_for_other_chats() {
-        // Until the meter is declared it says so, for this chat only, and names no other chat.
-        let tools = super::planned_tools();
-        let out = said(tools["sandbox_stats"](json!({"seconds": 5, "conv_id": "chat-b"}), json!({"conv_id": "chat-a"})).await);
-        assert_eq!(out["code"], "unsupported");
-        assert!(!out.to_string().contains("chat-b"));
+        // A conv_id argument never picks the sandbox: chat-b is neither measured nor named.
+        let tools = super::tools();
+        let out = said(tools["sandbox_stats"](json!({"seconds": 0, "conv_id": "chat-b"}), json!({"conv_id": "chat-a"})).await);
+        assert!(!out.to_string().contains("chat-b"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn limits_reach_the_production_host() {
+        // A chat with no running rows: the read answers from `ChatLimits`, a change of a row it
+        // doesn't have is `not_found`, another chat's name is no way in.
+        let tools = super::tools();
+        let who = json!({"conv_id": "limits-test-chat"});
+        let read = said(tools["sandbox_limits"](json!({}), who.clone()).await);
+        assert_eq!(read["ok"], true, "{read}");
+        assert!(read.get("budgets").is_some(), "{read}");
+        let theirs = said(tools["sandbox_limits"](json!({"name": "chat-b/db", "memory_mb": 512}), who.clone()).await);
+        assert_eq!(theirs["code"], "not_found", "{theirs}");
+        let spoofed = said(tools["sandbox_limits"](json!({"conv_id": "chat-b"}), who).await);
+        assert_eq!(spoofed["code"], "untrusted_caller");
     }
 
     #[tokio::test]
@@ -722,9 +749,7 @@ mod tests {
         let none = std::collections::BTreeSet::new();
         assert!(!is_plan_safe_tool("sandbox_limits", &none, &none));
         assert!(is_plan_safe_tool("sandbox_stats", &none, &none));
-        let tools = super::planned_tools();
-        let out = said(tools["sandbox_limits"](json!({"name": "shop/db", "memory_mb": 2048}), json!({"conv_id": "chat-a"})).await);
-        assert_eq!(out["code"], "unsupported");
+        let tools = super::tools();
         assert_eq!(said(tools["sandbox_limits"](json!({}), json!({})).await)["code"], "no_chat");
         assert_eq!(said(tools["sandbox_stats"](json!({"conv_id": "chat-b"}), json!({})).await)["code"], "no_chat");
     }
