@@ -75,6 +75,11 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_set_limits: ["row_id", "limits", "force=False"],
   sandbox_storage_usage: [],
   sandbox_restore_copy: ["backup_id", "target_project", "generation"],
+  // ActivityPane's RecoveryApi (last-healthy comparison), passed in as props: no page names these.
+  sandbox_change_compare: ["project", "service"],
+  sandbox_change_propose: ["project", "service", "field"],
+  sandbox_change_apply: ["project", "service", "preview_id"],
+  sandbox_change_undo: ["project", "service"],
   // The person's own clicks (SandboxSection, CheckDialog): never agent tools.
   walls_enable_wsl: [],
   walls_allow_apparmor: [],

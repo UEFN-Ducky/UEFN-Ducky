@@ -1,5 +1,13 @@
 // Type-only: the sandbox pages own their reply shapes; PanelApi names the methods they call.
-import type { DiagnosticPreview, TimelineFilter, TimelineReply } from "../views/sandbox/ActivityPane";
+import type {
+  Comparison,
+  DiagnosticPreview,
+  RecoveryField,
+  RecoveryPreview,
+  RecoveryResult,
+  TimelineFilter,
+  TimelineReply,
+} from "../views/sandbox/ActivityPane";
 import type { BuildRecord, BuildRequest } from "../views/sandbox/BuildsPage";
 import type { CheckApi } from "../views/sandbox/CheckDialog";
 import type { ActionResult, ComposeInputs, ComposePreview, ServiceAction } from "../views/sandbox/ComposeProject";
@@ -1273,6 +1281,7 @@ export type SandboxErrorCode =
   | "invalid"
   | "busy"
   | "over_budget"
+  | "stale_preview" // sandbox_change_apply: the preview no longer matches; propose again
   | "unknown_version";
 
 export interface SandboxRefusal {
@@ -5189,6 +5198,12 @@ export interface PanelApi {
   sandbox_storage_preview?: StorageApi["storage_preview"];
   sandbox_storage_apply?: StorageApi["storage_apply"];
   sandbox_storage_usage?: StorageApi["storage_usage"];
+  // Last-healthy comparison (ActivityPane's RecoveryApi, served by changes.rs): this PC's only.
+  sandbox_change_compare?(project: string, service: string): Promise<SandboxAnswer<Comparison>>;
+  sandbox_change_propose?(project: string, service: string, field: RecoveryField): Promise<SandboxAnswer<RecoveryPreview>>;
+  /** Refused with `stale_preview` when the preview no longer matches. */
+  sandbox_change_apply?(project: string, service: string, preview_id: number): Promise<SandboxAnswer<RecoveryResult>>;
+  sandbox_change_undo?(project: string, service: string): Promise<SandboxAnswer<RecoveryResult>>;
   sandbox_restore_copy?: VolumesApi["restore_copy"];
   /** Per-row caps; a refusal with `ask` is confirmed and sent again with force. */
   sandbox_set_limits?: SetLimits;

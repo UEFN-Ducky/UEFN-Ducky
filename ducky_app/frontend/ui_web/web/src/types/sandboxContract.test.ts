@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import contract from "../../../api_contract.json";
 import { BUILDS_PANEL_METHODS } from "../views/sandbox/BuildsPage";
-import type { EditorTabKind, SandboxReply, SandboxRow, SandboxStatus, SandboxApp } from "./panel";
+import type { EditorTabKind, PanelApi, SandboxReply, SandboxRow, SandboxStatus, SandboxApp } from "./panel";
 import {
   LEGACY_SANDBOX_APP,
   LEGACY_SANDBOX_STATUS,
@@ -92,6 +92,18 @@ describe("sandbox method list", () => {
     expect(SANDBOX_PANEL_METHODS.sandbox_set_limits).toEqual(["row_id", "limits", "force=False"]);
     expect(SANDBOX_PANEL_METHODS.sandbox_copy_out).toEqual(["row_id", "path", "dry_run=False"]);
     expect(SANDBOX_PANEL_METHODS.wsl_open_settings).toEqual([]);
+  });
+
+  it("carries the last-healthy comparison methods (passed to ActivityPane as props)", () => {
+    expect(SANDBOX_PANEL_METHODS.sandbox_change_compare).toEqual(["project", "service"]);
+    expect(SANDBOX_PANEL_METHODS.sandbox_change_propose).toEqual(["project", "service", "field"]);
+    expect(SANDBOX_PANEL_METHODS.sandbox_change_apply).toEqual(["project", "service", "preview_id"]);
+    expect(SANDBOX_PANEL_METHODS.sandbox_change_undo).toEqual(["project", "service"]);
+    // stale_preview is a known refusal code (tsconfig leaves tests out: check the union's source).
+    expect(read("./panel.ts")).toMatch(/export type SandboxErrorCode =[^;]*\| "stale_preview"/);
+    expect(sandboxReplyState({ ok: false, code: "stale_preview", error: "Propose again." }, 7)).toBe("refused");
+    type Apply = NonNullable<PanelApi["sandbox_change_apply"]>;
+    expectTypeOf<Parameters<Apply>>().toEqualTypeOf<[project: string, service: string, preview_id: number]>();
   });
 
   it("names the Kubernetes pane's methods as the pane calls them", () => {

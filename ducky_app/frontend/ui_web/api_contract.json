@@ -1548,6 +1548,24 @@
   "name",
   "args=None"
  ],
+ "sandbox_change_apply": [
+  "project",
+  "service",
+  "preview_id"
+ ],
+ "sandbox_change_compare": [
+  "project",
+  "service"
+ ],
+ "sandbox_change_propose": [
+  "project",
+  "service",
+  "field"
+ ],
+ "sandbox_change_undo": [
+  "project",
+  "service"
+ ],
  "sandbox_check": [
   "mode"
  ],
