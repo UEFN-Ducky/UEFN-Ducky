@@ -255,7 +255,8 @@ pub fn fstab_line(windows: &Path) -> Option<String> {
     Some(format!("{} {} drvfs rw,noatime,uid=1000,gid=1000 0 0", fstab_escape(&source), fstab_escape(&mount_point(windows)?)))
 }
 
-fn quote(text: &str) -> String {
+/// One POSIX shell word.
+pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 

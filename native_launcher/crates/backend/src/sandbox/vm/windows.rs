@@ -24,6 +24,7 @@ const NAME: &str = "machine-name";
 const READY: &str = "machine-ready";
 const MOUNTS: &str = "mounts";
 const ONE_FOLDER: &str = "one-folder";
+const EXE: &str = "podman-exe";
 
 pub const NEEDS_OPENSSH: &str = "Ducky's Podman machine needs Windows' OpenSSH client (ssh-keygen). Add it in Settings > System > Optional features > OpenSSH Client.";
 
@@ -193,7 +194,8 @@ impl Podman {
         if root {
             args.push("sudo".into());
         }
-        args.extend(["sh".into(), "-c".into(), script.into()]);
+        // ssh joins its arguments into one remote command line: the script travels quoted.
+        args.extend(["sh".into(), "-c".into(), wsl::quote(script)]);
         self.run(&args, 120).await
     }
 
@@ -217,6 +219,8 @@ trait Machine {
     async fn sh(&self, root: bool, script: &str) -> Result<String, String>;
     /// Running WSL distros other than this machine's.
     async fn others(&self) -> Vec<String>;
+    /// A podman command from the PC (through the machine's socket).
+    async fn podman(&self, args: &[&str]) -> Result<String, String>;
 }
 
 impl Machine for Podman {
@@ -229,6 +233,10 @@ impl Machine for Podman {
     async fn others(&self) -> Vec<String> {
         let ours = format!("podman-{}", self.name);
         wsl::running_distros().await.into_iter().filter(|name| *name != ours).collect()
+    }
+    async fn podman(&self, args: &[&str]) -> Result<String, String> {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        self.run(&args, 120).await
     }
 }
 
@@ -259,10 +267,6 @@ pub fn bridges_from(said: &Result<String, String>) -> (bool, Option<String>) {
     }
 }
 
-async fn load_bridges(machine: &impl Machine) -> (bool, Option<String>) {
-    bridges_from(&machine.sh(true, &fib_script()).await)
-}
-
 /// Root part of the hand start: the user's runtime folder, which a failed user session never made.
 pub const HAND_START_ROOT: &str = "mkdir -p /run/user/1000 && chown 1000:1000 /run/user/1000 && chmod 700 /run/user/1000";
 /// The user's engine without the systemd session another distro holds (S1.5: cgroupfs works).
@@ -291,6 +295,110 @@ async fn engine_up(machine: &impl Machine) -> Result<(), String> {
         }
     }
     Err(busy_answer(&last, &machine.others().await))
+}
+
+/// The fib modules `fib_script` named as absent (S1.9: this WSL kernel has no `nft_fib_inet`).
+pub fn absent_modules(said: &Result<String, String>) -> Vec<String> {
+    said.as_ref()
+        .ok()
+        .and_then(|text| text.lines().find_map(|line| line.trim().strip_prefix("ducky-fib-missing:")))
+        .map(|missing| missing.split_whitespace().map(String::from).collect())
+        .unwrap_or_default()
+}
+
+pub const NO_FIREWALL_DROPIN: &str = "/etc/containers/containers.conf.d/50-ducky-no-firewall.conf";
+
+/// Root script: write the drop-in once. Prints `ducky-dropin-new` only when it changed.
+pub fn no_firewall_script() -> String {
+    let body = "[network]\nfirewall_driver=\"none\"\n";
+    format!(
+        "mkdir -p /etc/containers/containers.conf.d; if [ \"$(cat {NO_FIREWALL_DROPIN} 2>/dev/null)\" = \"$(printf '%s' '{}')\" ]; then echo ducky-dropin-kept; else printf '%s' '{}' > {NO_FIREWALL_DROPIN} && echo ducky-dropin-new; fi",
+        body.trim_end(),
+        body
+    )
+}
+
+/// User script: stop the engine so it reads the drop-in; [`engine_up`] starts it again.
+pub const STOP_ENGINE: &str = "systemctl --user stop podman.service podman.socket 2>/dev/null; pkill -u $(id -u) -f 'podman.* system service' 2>/dev/null; systemctl --user start podman.socket 2>/dev/null; true";
+
+/// The network `no_firewall_mode` creates and removes to prove bridges work.
+pub const PROBE_NETWORK: &str = "ducky-probe";
+
+/// User script: without Podman's firewall nothing stops one bridge network reaching another,
+/// so Ducky drops whatever is routed between two Podman bridges in the rootless network
+/// namespace. Traffic inside one bridge is switched, not routed, and stays. Prints
+/// `ducky-bridges-isolated` when in place.
+pub const BETWEEN_BRIDGES_SCRIPT: &str = "podman unshare --rootless-netns sh -c \"nft delete table inet ducky_bridges 2>/dev/null; nft add table inet ducky_bridges && nft add chain inet ducky_bridges fwd '{ type filter hook forward priority -10; policy accept; }' && nft add rule inet ducky_bridges fwd iifname 'podman*' oifname 'podman*' drop && echo ducky-bridges-isolated\"";
+
+/// S6.2d: on a kernel without a fib module, run Podman without its firewall, prove a
+/// network can be made, and put Ducky's between-bridges drop in place. Any step failing
+/// leaves bridges off (closed, not open).
+async fn no_firewall_mode(machine: &impl Machine) -> (bool, Option<String>) {
+    let off = |why: String| (false, Some(format!("Bridge networks are off: {why}")));
+    match machine.sh(true, &no_firewall_script()).await {
+        Err(error) => return off(format!("the no-firewall setting could not be written ({error}).")),
+        Ok(said) if said.contains("ducky-dropin-new") => {
+            let _ = machine.sh(false, STOP_ENGINE).await;
+            if let Err(error) = engine_up(machine).await {
+                return off(error);
+            }
+        }
+        Ok(_) => {}
+    }
+    let _ = machine.podman(&["network", "rm", "-f", PROBE_NETWORK]).await;
+    if let Err(error) = machine.podman(&["network", "create", PROBE_NETWORK]).await {
+        return off(format!("a test network could not be made ({error})."));
+    }
+    let _ = machine.podman(&["network", "rm", "-f", PROBE_NETWORK]).await;
+    match machine.sh(false, BETWEEN_BRIDGES_SCRIPT).await {
+        Ok(said) if said.contains("ducky-bridges-isolated") => (true, Some("no-firewall mode".into())),
+        Ok(said) => off(format!("Ducky could not keep networks apart ({}).", said.trim())),
+        Err(error) => off(format!("Ducky could not keep networks apart ({error}).")),
+    }
+}
+
+/// What a podman client says when the machine's engine is gone (S1.9: another machine's
+/// teardown killed `user@1000.service`).
+pub fn engine_unreachable(error: &str) -> bool {
+    let error = error.to_lowercase();
+    ["cannot connect to podman", "unable to connect to podman", "podman.sock: connect"].iter().any(|said| error.contains(said))
+}
+
+/// Run a container command; when it can't reach the engine, clear `ready` (so status doesn't
+/// claim a live engine), bring the engine back once with [`engine_up`] and run it once more.
+async fn with_live_engine<T, F, Fut>(machine: &impl Machine, ready: &Path, mut run: F) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    match run().await {
+        Err(error) if engine_unreachable(&error) => {
+            let _ = tokio::fs::remove_file(ready).await;
+            engine_up(machine).await?;
+            let _ = tokio::fs::write(ready, "").await;
+            run().await
+        }
+        other => other,
+    }
+}
+
+/// Ducky's machine as `ensure_ready` last left it, or None before the first setup.
+async fn existing() -> Option<Podman> {
+    let data = data_dir();
+    let exe = PathBuf::from(tokio::fs::read_to_string(data.join(EXE)).await.ok()?.trim());
+    let name = tokio::fs::read_to_string(data.join(NAME)).await.ok()?.trim().to_string();
+    let bin = exe.parent()?.to_path_buf();
+    Some(Podman { env: machine_env(&data, &bin), exe, name })
+}
+
+/// For container commands (S7.x): run `args` against Ducky's machine; a dead engine is
+/// restarted once (and the ready marker cleared meanwhile) before the answer.
+pub async fn podman_cmd(args: &[&str]) -> Result<String, String> {
+    let Some(podman) = existing().await else {
+        return Err("Ducky's Podman machine is not set up yet.".into());
+    };
+    let ready = data_dir().join(READY);
+    with_live_engine(&podman, &ready, || Machine::podman(&podman, args)).await
 }
 
 /// Turn the automount of every drive off and mount only `root`; if the check after the
@@ -349,11 +457,17 @@ pub async fn ensure_ready() -> Value {
             hidden
         }
     };
-    let (bridges, bridges_why) = load_bridges(&podman).await;
+    let fib = podman.sh(true, &fib_script()).await;
+    let (mut bridges, mut bridges_why) = bridges_from(&fib);
     let blocked = podman.sh(true, &host_block_script(&pc_addresses().await)).await.is_ok_and(|said| said.contains("ducky-host-blocked"));
     if let Err(answer) = engine_up(&podman).await {
         return json!({"ok": false, "runtime": "podman", "machine": podman.name, "error": answer});
     }
+    if !absent_modules(&fib).is_empty() {
+        // Rebuilt with the host table on every run: the rootless namespace's rules don't last.
+        (bridges, bridges_why) = no_firewall_mode(&podman).await;
+    }
+    let _ = tokio::fs::write(data.join(EXE), podman.exe.to_string_lossy().as_bytes()).await;
     let _ = tokio::fs::write(data.join(READY), &podman.name).await;
     json!({
         "ok": true, "runtime": "podman", "path": podman.exe.to_string_lossy(), "version": wsl::PODMAN_VERSION,
@@ -446,18 +560,27 @@ mod tests {
     }
 
     /// Answers `info` from `infos` in turn (the last one repeats) and records every script.
+    type Says = Box<dyn Fn(bool, &str) -> Result<String, String> + Send + Sync>;
+
     struct Fake {
         infos: std::sync::Mutex<Vec<Result<String, String>>>,
-        sh_says: Result<String, String>,
+        sh_says: Says,
         scripts: std::sync::Mutex<Vec<(bool, String)>>,
+        calls: std::sync::Mutex<Vec<String>>,
     }
 
     impl Fake {
-        fn new(infos: Vec<Result<String, String>>, sh_says: Result<String, String>) -> Self {
-            Fake { infos: std::sync::Mutex::new(infos), sh_says, scripts: std::sync::Mutex::new(Vec::new()) }
+        fn new(infos: Vec<Result<String, String>>, said: Result<String, String>) -> Self {
+            Self::with(infos, Box::new(move |_, _| said.clone()))
+        }
+        fn with(infos: Vec<Result<String, String>>, sh_says: Says) -> Self {
+            Fake { infos: std::sync::Mutex::new(infos), sh_says, scripts: Default::default(), calls: Default::default() }
         }
         fn scripts(&self) -> Vec<(bool, String)> {
             self.scripts.lock().unwrap().clone()
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
         }
     }
 
@@ -468,17 +591,105 @@ mod tests {
         }
         async fn sh(&self, root: bool, script: &str) -> Result<String, String> {
             self.scripts.lock().unwrap().push((root, script.to_string()));
-            self.sh_says.clone()
+            (self.sh_says)(root, script)
         }
         async fn others(&self) -> Vec<String> {
             vec!["Ubuntu-24.04".into()]
         }
+        async fn podman(&self, args: &[&str]) -> Result<String, String> {
+            self.calls.lock().unwrap().push(args.join(" "));
+            Ok(String::new())
+        }
+    }
+
+    /// The machine of S1.9: no nft_fib_inet; the drop-in is new; the between-bridges drop
+    /// prints `isolated` (or not).
+    fn s19(isolated: bool) -> Says {
+        Box::new(move |_, script: &str| {
+            Ok(if script.contains("firewall_driver") {
+                "ducky-dropin-new".into()
+            } else if script.contains("ducky_bridges") && isolated {
+                "ducky-bridges-isolated".into()
+            } else if script.contains("ducky_bridges") {
+                "Error: could not join the rootless network namespace".into()
+            } else {
+                String::new()
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn a_kernel_without_fib_inet_gets_no_firewall_mode() {
+        let fib = Ok("ducky-fib-missing: nft_fib_inet\n".to_string());
+        assert_eq!(absent_modules(&fib), ["nft_fib_inet"]);
+        assert!(absent_modules(&Ok("ducky-fib-missing:\n".into())).is_empty());
+        let fake = Fake::with(vec![Ok("up".into())], s19(true));
+        assert_eq!(no_firewall_mode(&fake).await, (true, Some("no-firewall mode".into())));
+        let scripts = fake.scripts();
+        assert!(scripts[0].0 && scripts[0].1.contains(NO_FIREWALL_DROPIN) && scripts[0].1.contains("firewall_driver=\"none\""));
+        assert!(scripts.iter().any(|(root, s)| !root && s == STOP_ENGINE), "the engine restarts once to read it");
+        assert!(fake.calls().contains(&format!("network create {PROBE_NETWORK}")));
+        assert_eq!(fake.calls().last().unwrap(), &format!("network rm -f {PROBE_NETWORK}"));
+        // Idempotent: a kept drop-in restarts nothing.
+        let kept = Fake::with(vec![Ok("up".into())], Box::new(|_, s: &str| Ok(if s.contains("ducky_bridges") { "ducky-bridges-isolated" } else { "ducky-dropin-kept" }.into())));
+        assert!(no_firewall_mode(&kept).await.0);
+        assert!(!kept.scripts().iter().any(|(_, s)| s == STOP_ENGINE));
+        let source = include_str!("windows.rs");
+        let body = &source[source.find("pub async fn ensure_ready").unwrap()..];
+        assert!(body.find("no_firewall_mode(&podman)").unwrap() < body.find("data.join(READY)").unwrap());
+    }
+
+    #[tokio::test]
+    async fn no_firewall_mode_adds_the_between_bridges_drop() {
+        let fake = Fake::with(vec![Ok("up".into())], s19(true));
+        assert!(no_firewall_mode(&fake).await.0);
+        let drop = fake.scripts().into_iter().find(|(_, s)| s == BETWEEN_BRIDGES_SCRIPT).expect("the drop is placed");
+        assert!(!drop.0, "rootless namespace: the user, not root");
+        assert!(BETWEEN_BRIDGES_SCRIPT.contains("podman unshare --rootless-netns"));
+        assert!(BETWEEN_BRIDGES_SCRIPT.contains("hook forward") && BETWEEN_BRIDGES_SCRIPT.contains("iifname 'podman*' oifname 'podman*' drop"));
+        assert!(BETWEEN_BRIDGES_SCRIPT.contains("nft delete table inet ducky_bridges"), "rebuilt, never stacked");
+    }
+
+    #[tokio::test]
+    async fn an_unplaceable_drop_keeps_bridges_off() {
+        let fake = Fake::with(vec![Ok("up".into())], s19(false));
+        let (ready, why) = no_firewall_mode(&fake).await;
+        assert!(!ready);
+        assert!(why.unwrap().contains("could not keep networks apart"));
+        let refused = Fake::with(vec![Ok("up".into())], Box::new(|_, _: &str| Err("sudo: exit 1".into())));
+        assert!(!no_firewall_mode(&refused).await.0);
+    }
+
+    #[tokio::test]
+    async fn a_dead_engine_is_restarted_once() {
+        let dir = scratch();
+        let ready = dir.join(READY);
+        std::fs::write(&ready, "m").unwrap();
+        let fake = Fake::new(vec![Err("down".into()), Ok("up".into())], Ok(String::new()));
+        let runs = std::sync::atomic::AtomicU32::new(0);
+        let answer = with_live_engine(&fake, &ready, || {
+            let n = runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if n == 0 { Err("Cannot connect to Podman. Please verify your connection".to_string()) } else { Ok("ran".to_string()) }
+            }
+        })
+        .await;
+        assert_eq!(answer, Ok("ran".into()));
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(fake.scripts().iter().filter(|(_, s)| s == HAND_START).count(), 1, "engine_up once");
+        assert!(ready.is_file(), "marked ready again once it answers");
+        // Any other error is answered as it is, nothing restarted.
+        let other = Fake::new(vec![Ok("up".into())], Ok(String::new()));
+        let said: Result<String, String> = with_live_engine(&other, &ready, || async { Err("Error: no such image".to_string()) }).await;
+        assert_eq!(said.unwrap_err(), "Error: no such image");
+        assert!(other.scripts().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn the_fib_modules_are_loaded_before_the_first_container() {
         let fake = Fake::new(vec![Ok("up".into())], Ok("ducky-fib-missing:\n".into()));
-        assert_eq!(load_bridges(&fake).await, (true, None));
+        assert_eq!(bridges_from(&Machine::sh(&fake, true, &fib_script()).await), (true, None));
         let scripts = fake.scripts();
         assert_eq!(scripts.len(), 1);
         assert!(scripts[0].0, "modprobe needs root");
@@ -488,7 +699,7 @@ mod tests {
         // ensure_ready loads them before it reports the machine ready.
         let source = include_str!("windows.rs");
         let body = &source[source.find("pub async fn ensure_ready").unwrap()..];
-        assert!(body.find("load_bridges(&podman)").unwrap() < body.find("data.join(READY)").unwrap());
+        assert!(body.find("podman.sh(true, &fib_script())").unwrap() < body.find("data.join(READY)").unwrap());
     }
 
     #[test]
