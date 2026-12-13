@@ -316,6 +316,8 @@ struct Routes {
     rust_paths: &'static [&'static str],
     remote: Option<Arc<remote::Auth>>,
     secret: Option<String>,
+    /// The server's own slot: [`REQUIRE_SECRET_PATH`] switches the guard on through it.
+    slot: SecretSlot,
 }
 
 impl Server {
@@ -378,6 +380,7 @@ impl Server {
                         rust_paths,
                         remote: rm.lock().unwrap().clone(),
                         secret: sc.lock().unwrap().clone(),
+                        slot: sc.clone(),
                     };
                     thread::spawn(move || {
                         let _ = handle(stream, &routes);
@@ -535,6 +538,9 @@ fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
     if head.path == LOCAL_SECRET_PATH {
         return give_secret(&mut client, routes, &head, &buf[..end]);
     }
+    if head.path == REQUIRE_SECRET_PATH {
+        return switch_on(&mut client, routes, &head, &buf[..end]);
+    }
     client.set_read_timeout(None)?;
     let mut signed_in = false;
     if let Some(auth) = &routes.remote {
@@ -580,7 +586,35 @@ pub fn secret_required(os: &str, test_switch: bool) -> bool {
 /// The secret [`Server::require_secret`] should want on this PC, or none ([`secret_required`]).
 pub fn secret_if_required() -> Option<String> {
     let test_switch = std::env::var(REQUIRE_SECRET_ENV).is_ok_and(|v| v.trim() == "1");
-    secret_required(std::env::consts::OS, test_switch).then(|| local_secret().to_string())
+    guard_needed(std::env::consts::OS, test_switch, &app_data_dir()).then(|| local_secret().to_string())
+}
+
+/// [`secret_required`], or on Windows a sandbox the person allowed local servers (S3.13):
+/// its walled programs reach every local port from then on.
+pub fn guard_needed(os: &str, test_switch: bool, app_data: &Path) -> bool {
+    secret_required(os, test_switch) || (os == "windows" && local_servers_allowed(app_data))
+}
+
+/// `backend::sandbox::local_servers::any_allowed`, read by the same path rule: this crate
+/// can't see the backend. Missing or unreadable = none.
+/// ponytail: a copy of the file rule; a change to `local_servers.rs` changes it here too.
+pub fn local_servers_allowed(app_data: &Path) -> bool {
+    let text = std::fs::read_to_string(app_data.join("sandbox-local-servers.json")).unwrap_or_default();
+    serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["allowed"].as_array().map(|a| !a.is_empty())).unwrap_or(false)
+}
+
+/// `POST` here with the secret header turns this port's guard on for the rest of the run:
+/// the backend's first "Allow local servers" asks it before the Allow is stored (S2.5g).
+pub const REQUIRE_SECRET_PATH: &str = "/__require_secret";
+
+fn switch_on(client: &mut TcpStream, routes: &Routes, head: &Head, raw: &[u8]) -> io::Result<()> {
+    let secret = local_secret();
+    if head.method != "POST" || !head.local || !carries_secret(raw, secret) {
+        return respond(client, 401, "text/plain", REFUSED.as_bytes(), false);
+    }
+    // Never off again, never a different secret: only an empty slot is filled.
+    routes.slot.lock().unwrap().get_or_insert_with(|| secret.to_string());
+    respond(client, 200, "text/plain", b"ok", false)
 }
 
 /// `<app data>/run/local_secret`: this run's secret, for Ducky's other local callers (the
@@ -1213,6 +1247,58 @@ mod tests {
         std::fs::write(root.join("project-media").join("a.png"), "png").unwrap();
         let server = Server::bind(0, root, Duration::ZERO).unwrap();
         assert_eq!(status(&server, &format!("/project-media/~{}/a.png", "0".repeat(32)), ""), 200);
+    }
+
+    fn temp_app_data(name: &str, allowed: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-local-servers-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sandbox-local-servers.json"), format!(r#"{{"v":1,"allowed":[{allowed}]}}"#)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn windows_starts_guarded_when_a_sandbox_has_local_servers() {
+        let dir = temp_app_data("on", r#""chat-1""#);
+        assert!(guard_needed("windows", false, &dir));
+        assert!(guard_needed("macos", false, &dir));
+    }
+
+    #[test]
+    fn windows_without_an_allow_requires_nothing() {
+        let dir = temp_app_data("off", "");
+        assert!(!guard_needed("windows", false, &dir));
+        assert!(!guard_needed("windows", false, &dir.join("missing")));
+        std::fs::write(dir.join("sandbox-local-servers.json"), "not json").unwrap();
+        assert!(!guard_needed("windows", false, &dir));
+        assert!(guard_needed("windows", true, &dir));
+    }
+
+    /// The status code for `method path` with `extra` headers, Host 127.0.0.1.
+    fn status_of(server: &Server, method: &str, path: &str, extra: &str) -> u16 {
+        let mut c = TcpStream::connect(server.addr()).unwrap();
+        write!(c, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\n{extra}\r\n", server.addr().port()).unwrap();
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        out.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or(0)
+    }
+
+    #[test]
+    fn the_first_allow_switches_both_servers_on() {
+        // The UI port's half; the backend's is `router` `the_first_allow_switches_both_servers_on`.
+        let root = std::env::temp_dir().join(format!("ducky-switch-on-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let server = Server::bind(0, root, Duration::ZERO).unwrap();
+        let header = format!("{SECRET_HEADER}: {}\r\n", local_secret());
+        assert_eq!(status_of(&server, "GET", "/__panel_api/x", ""), 503, "off: no guard yet");
+        assert_eq!(status_of(&server, "POST", REQUIRE_SECRET_PATH, ""), 401);
+        assert_eq!(status_of(&server, "POST", REQUIRE_SECRET_PATH, "X-Ducky-Local-Secret: wrong\r\n"), 401);
+        assert_eq!(status_of(&server, "GET", REQUIRE_SECRET_PATH, &header), 401);
+        assert_eq!(status_of(&server, "POST", REQUIRE_SECRET_PATH, &header), 200);
+        assert_eq!(status_of(&server, "GET", "/__panel_api/x", ""), 401);
+        assert_eq!(status_of(&server, "GET", "/__panel_api/x", &header), 503);
+        // Asking again changes nothing: still on, same secret.
+        assert_eq!(status_of(&server, "POST", REQUIRE_SECRET_PATH, &header), 200);
+        assert_eq!(status_of(&server, "GET", "/__panel_api/x", ""), 401);
     }
 
     #[test]

@@ -208,7 +208,47 @@ pub fn secret_required(os: &str, test_switch: bool) -> bool {
 /// [`require_local_secret`] at start. None when not needed or not written yet.
 pub fn secret_if_required() -> Option<String> {
     let test_switch = std::env::var(REQUIRE_SECRET_ENV).is_ok_and(|v| v.trim() == "1");
-    secret_required(std::env::consts::OS, test_switch).then(crate::local_secret).flatten()
+    guard_needed(std::env::consts::OS, test_switch, &crate::app_data_dir()).then(crate::local_secret).flatten()
+}
+
+/// `server::guard_needed`: [`secret_required`], or on Windows a sandbox the person allowed
+/// local servers (S3.13), read by `local_servers`' own file rule.
+pub fn guard_needed(os: &str, test_switch: bool, app_data: &std::path::Path) -> bool {
+    let text = std::fs::read_to_string(app_data.join("sandbox-local-servers.json")).unwrap_or_default();
+    let allowed = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["allowed"].as_array().map(|a| !a.is_empty())).unwrap_or(false);
+    secret_required(os, test_switch) || (os == "windows" && allowed)
+}
+
+/// `server::REQUIRE_SECRET_PATH`: the UI port's switch for its own guard.
+pub const REQUIRE_SECRET_PATH: &str = "/__require_secret";
+
+/// `sandbox::local_servers::FirstAllow` (S2.5g): the first "Allow local servers" turns the
+/// guard on here at once, then on the UI port. No confirmation from the UI port refuses the
+/// Allow; this side stays on either way (never off in a run).
+/// ponytail: a blocking 5 s socket on the caller's thread, once per run at most.
+pub fn switch_on_now() -> Result<(), String> {
+    let secret = crate::local_secret().ok_or("Ducky's local secret is missing (restart Ducky), so local servers stay off.")?;
+    require_local_secret(secret.clone());
+    let port = crate::workflows::nodes::files::page_port(&crate::app_data_dir());
+    confirm_ui_port(port, &secret)
+}
+
+/// `POST /__require_secret` on Ducky's UI port with the secret header; Ok only on its 200.
+fn confirm_ui_port(port: i64, secret: &str) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let fail = |why: String| format!("Ducky's page server did not switch its guard on ({why}), so local servers stay off.");
+    let port = u16::try_from(port).map_err(|_| fail(format!("no port {port}")))?;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| fail(e.to_string()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let ask = format!("POST {REQUIRE_SECRET_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{SECRET_HEADER}: {secret}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    stream.write_all(ask.as_bytes()).map_err(|e| fail(e.to_string()))?;
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    match answer.split(' ').nth(1) {
+        Some("200") => Ok(()),
+        code => Err(fail(format!("answered {}", code.unwrap_or("nothing")))),
+    }
 }
 
 fn has_secret(headers: &HeaderMap) -> bool {
@@ -548,6 +588,62 @@ mod tests {
     fn linux_follows_its_loopback_rule() {
         assert_eq!(secret_required("linux", false), !LINUX_WALLS_CLOSE_LOOPBACK);
         assert!(secret_required("linux", true));
+    }
+
+    fn local_servers_dir(name: &str, allowed: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-router-local-servers-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sandbox-local-servers.json"), format!(r#"{{"v":1,"allowed":[{allowed}]}}"#)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn windows_starts_guarded_when_a_sandbox_has_local_servers() {
+        assert!(guard_needed("windows", false, &local_servers_dir("on", r#""chat-1""#)));
+    }
+
+    #[test]
+    fn windows_without_an_allow_requires_nothing() {
+        let dir = local_servers_dir("off", "");
+        assert!(!guard_needed("windows", false, &dir));
+        assert!(!guard_needed("windows", false, &dir.join("missing")));
+        assert!(guard_needed("windows", true, &dir));
+    }
+
+    /// A one-shot UI port answering `status`; gives back the request it got.
+    fn fake_ui_port(status: u16) -> (u16, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = c.read(&mut buf).unwrap();
+            let _ = write!(c, "HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        (port, seen)
+    }
+
+    #[test]
+    fn the_first_allow_switches_both_servers_on() {
+        // The backend's half of the ask (the UI port's: `server` `the_first_allow_switches_both_servers_on`).
+        let (port, seen) = fake_ui_port(200);
+        assert_eq!(confirm_ui_port(i64::from(port), "s3cret"), Ok(()));
+        let ask = seen.join().unwrap().to_lowercase();
+        assert!(ask.starts_with("post /__require_secret "));
+        assert!(ask.contains("x-ducky-local-secret: s3cret\r\n"));
+    }
+
+    #[test]
+    fn an_unconfirmed_ui_server_refuses_the_allow() {
+        let (port, seen) = fake_ui_port(401);
+        let err = confirm_ui_port(i64::from(port), "s3cret").unwrap_err();
+        assert!(err.contains("local servers stay off") && !err.contains("s3cret"), "{err}");
+        seen.join().unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(confirm_ui_port(i64::from(closed), "s3cret").is_err());
+        assert!(confirm_ui_port(0x1_0000, "s3cret").is_err());
     }
 
     #[test]

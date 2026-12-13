@@ -232,6 +232,9 @@ impl Host for UiHost {
         let Ok(srv) = server::Server::bind_ui(wanted, dist, server::DEFAULT_HOLD, server::PORT_WAIT) else {
             return false;
         };
+        if let Some(secret) = server::secret_if_required() {
+            srv.require_secret(secret);
+        }
         let port = srv.addr().port();
         if port != wanted {
             self.stage("ui_port_taken");
