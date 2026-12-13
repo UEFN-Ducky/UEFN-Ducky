@@ -14,10 +14,8 @@ use crate::store::kv;
 use crate::store::pyjson::{pystr, truthy};
 use crate::verse_editor::agent_sync;
 
-/// The sandbox dashboard's local method table (S8). Declared here, not in `sandbox/mod.rs`,
-/// so the tab's registration lives with the remote deny list that guards it.
-#[path = "../sandbox/panel.rs"]
-pub mod sandbox_panel;
+/// The Sandbox tab's local method table (S8); every name in it is on the deny list below.
+pub use crate::sandbox::panel as sandbox_panel;
 
 type Fields = Map<String, Value>;
 const TABLE: &str = "workspace_state";

@@ -1,19 +1,20 @@
-//! The sandbox dashboard's local panel methods (`SANDBOX_PANEL_METHODS` in
-//! `types/sandboxFixtures.ts`): one narrow adapter the tab registers through, so a backend
-//! service that is not ready yet never blocks the whole tab.
+//! The Sandbox tab's local panel methods: every `sandbox_*`, `walls_*` and `wsl_*` name in
+//! `api_contract.json` but the seven legacy ones `sandbox::methods()` keeps (`sandbox_apps`,
+//! `sandbox_call`, …), plus S8.52's `sandbox_change_*`. One narrow adapter the tab registers
+//! through, so a backend service that is not ready yet never blocks the whole tab.
 //!
-//! Every method belongs to one service family ([`Service`]); each family has one reserved
-//! handler slot that its owner fills with [`connect`]. A family nobody connected answers a
-//! typed `unsupported` refusal and runs nothing. Every method is this PC's alone: a remote
-//! caller (Remote View, a phone, an agent route) is refused before any handler runs, reads
-//! and writes alike.
+//! Every method belongs to one service family ([`Service`]) with one handler slot. Each slot
+//! starts on [`builtin`], which serves the methods whose backend is on main and answers the
+//! rest with the typed `unsupported` refusal (never a made-up reply); an owner can replace a
+//! family with [`connect`]. Every method is this PC's alone: a remote caller (Remote View, a
+//! phone, an agent route) is refused before any handler runs, reads and writes alike.
 //!
-//! Declared from `panel_rest/workspace.rs` (`workspace::sandbox_panel`), whose
-//! `remote_deny_methods` lists these names. The methods join `api::methods()` once
-//! `api_contract.json` names them (the contract tests refuse a method nobody declared).
+//! `panel_rest::workspace::remote_deny_methods` lists these names; `sandbox::methods()` adds
+//! [`methods`] to the API.
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
@@ -22,6 +23,7 @@ use serde_json::{json, Map, Value};
 use crate::api::{Api, Method, Reach};
 use crate::sandbox::changes::{self, Probe, Recovery, Snapshot, Spec};
 use crate::sandbox::events::Reader;
+use crate::sandbox::walls::{self, level};
 
 type Fields = Map<String, Value>;
 
@@ -50,9 +52,19 @@ pub enum Service {
     Recovery,
     /// The last-healthy comparison and its checked fix (S8.52), see [`connect_changes`].
     Changes,
+    /// Image preview, transfer and removal, registries, new containers.
+    Images,
+    Builds,
+    Kube,
+    Compose,
+    Storage,
+    Rules,
+    Limits,
+    /// The person's own clicks: turn on or update WSL, AppArmor, local access.
+    Walls,
 }
 
-pub const SERVICES: [Service; 16] = [
+pub const SERVICES: [Service; 24] = [
     Service::Overview,
     Service::Rows,
     Service::Settings,
@@ -69,6 +81,14 @@ pub const SERVICES: [Service; 16] = [
     Service::Revisions,
     Service::Recovery,
     Service::Changes,
+    Service::Images,
+    Service::Builds,
+    Service::Kube,
+    Service::Compose,
+    Service::Storage,
+    Service::Rules,
+    Service::Limits,
+    Service::Walls,
 ];
 
 impl Service {
@@ -100,30 +120,50 @@ pub struct PanelMethod {
     pub params: &'static [&'static str],
 }
 
+/// One list makes both [`CATALOG`] and [`methods`], so they can't drift apart.
 macro_rules! catalog {
     ($($name:literal => $service:ident, $access:ident, [$($param:literal),*];)*) => {
-        [$(PanelMethod { name: $name, service: Service::$service, access: Access::$access, params: &[$($param),*] },)*]
+        /// Every method this adapter registers, with its `api_contract.json` parameters.
+        pub static CATALOG: &[PanelMethod] = &[$(PanelMethod { name: $name, service: Service::$service, access: Access::$access, params: &[$($param),*] },)*];
+
+        /// The tab's panel methods, this PC's alone (`OFF_PC_DENY`).
+        pub fn methods() -> HashMap<&'static str, Method> {
+            HashMap::from([$(($name, Method { run: |api, args| Box::pin(async move { Ok(call(api, $name, args, Caller::Local).await) }), reach: Reach::ThisPc }),)*])
+        }
     };
 }
 
-/// Every dashboard method, as `SANDBOX_PANEL_METHODS` names them.
-pub static CATALOG: [PanelMethod; 23] = catalog! {
+catalog! {
     "sandbox_overview" => Overview, Read, [];
     "sandbox_rows" => Rows, Read, ["cursor=''", "limit=100", "kind=''"];
     "sandbox_settings_get" => Settings, Read, [];
     "sandbox_settings_set" => Settings, Write, ["settings", "generation"];
+    "sandbox_set_budget" => Settings, Write, ["patch"];
+    "sandbox_vm_remove" => Settings, Write, [];
     "sandbox_checks" => Checks, Read, [];
+    "sandbox_check" => Checks, Write, ["mode"];
+    "sandbox_check_result" => Checks, Read, ["id"];
     "sandbox_logs" => Logs, Read, ["row_id", "cursor=''", "limit=500"];
+    "sandbox_timeline" => Logs, Read, ["job_id", "filter=None"];
+    "sandbox_diagnostic_preview" => Logs, Read, [];
     "sandbox_terminals" => Terminals, Read, ["row_id=''"];
-    "sandbox_metrics" => Metrics, Read, ["row_ids", "since=0"];
+    "sandbox_shell" => Terminals, Write, ["row_id"];
+    "sandbox_metrics" => Metrics, Read, ["row_ids", "since=0", "range=''"];
+    "sandbox_pods" => Metrics, Read, ["row_id"];
     "sandbox_action" => Actions, Write, ["row_id", "action", "generation"];
+    "sandbox_stop_container" => Actions, Write, ["conv_id", "name"];
     "sandbox_preview" => Preview, Read, ["row_id"];
     "sandbox_transfer" => Transfer, Write, ["row_id", "direction", "host_path", "guest_path"];
     "sandbox_backup" => Backups, Write, ["row_id", "label=''"];
     "sandbox_backups" => Backups, Read, ["row_id", "cursor=''"];
     "sandbox_restore" => Backups, Write, ["backup_id", "generation"];
+    "sandbox_restore_copy" => Backups, Write, ["backup_id", "target_project", "generation"];
     "sandbox_inspect" => Inspect, Read, ["row_id"];
+    "sandbox_files" => Inspect, Read, ["row_id", "path"];
+    "sandbox_copy_out" => Inspect, Write, ["row_id", "path", "dry_run=False"];
     "sandbox_jobs" => Jobs, Read, ["cursor=''", "limit=100"];
+    "sandbox_job" => Jobs, Read, ["job_id"];
+    "sandbox_job_cancel" => Jobs, Write, ["job_id"];
     "sandbox_revisions" => Revisions, Read, ["cursor=''", "limit=100"];
     "sandbox_recovery" => Recovery, Read, [];
     "sandbox_recover" => Recovery, Write, ["action", "generation"];
@@ -131,7 +171,49 @@ pub static CATALOG: [PanelMethod; 23] = catalog! {
     "sandbox_change_propose" => Changes, Read, ["project", "service", "field"];
     "sandbox_change_apply" => Changes, Write, ["project", "service", "preview_id"];
     "sandbox_change_undo" => Changes, Write, ["project", "service"];
-};
+    "sandbox_image_preview" => Images, Read, ["ref", "project"];
+    "sandbox_image_transfer" => Images, Write, ["req"];
+    "sandbox_image_remove" => Images, Write, ["id", "force=False"];
+    "sandbox_registry_connect" => Images, Write, ["req"];
+    "sandbox_registry_revoke" => Images, Write, ["project", "registry"];
+    "sandbox_container_create" => Images, Write, ["spec", "generation"];
+    "sandbox_build_history" => Builds, Read, ["cursor=''", "limit=100"];
+    "sandbox_build_start" => Builds, Write, ["request"];
+    "sandbox_build_cancel" => Builds, Write, ["job_id"];
+    "sandbox_build_watch" => Builds, Read, ["job_id"];
+    "sandbox_kube_overview" => Kube, Read, ["project=''"];
+    "sandbox_kube_action" => Kube, Write, ["action", "args", "generation"];
+    "sandbox_compose_preview" => Compose, Read, ["inputs"];
+    "sandbox_service_action" => Compose, Write, ["service", "action"];
+    "sandbox_storage_usage" => Storage, Read, [];
+    "sandbox_storage_preview" => Storage, Read, [];
+    "sandbox_storage_apply" => Storage, Write, ["preview_id", "ids"];
+    "sandbox_rules" => Rules, Read, ["conv_id"];
+    "sandbox_set_limits" => Limits, Write, ["row_id", "limits", "force=False"];
+    "walls_enable_wsl" => Walls, Write, [];
+    "walls_update_wsl" => Walls, Write, [];
+    "wsl_open_settings" => Walls, Write, [];
+    "walls_allow_apparmor" => Walls, Write, [];
+    "walls_allow_local" => Walls, Write, ["conv_id", "on"];
+}
+
+/// The methods [`builtin`] serves; every other catalog name answers `unsupported` there.
+pub const SERVED: &[&str] = &[
+    "sandbox_overview",
+    "sandbox_rows",
+    "sandbox_logs",
+    "sandbox_set_budget",
+    "sandbox_check",
+    "sandbox_check_result",
+    "sandbox_rules",
+    "walls_enable_wsl",
+    "walls_update_wsl",
+    "wsl_open_settings",
+    "sandbox_change_compare",
+    "sandbox_change_propose",
+    "sandbox_change_apply",
+    "sandbox_change_undo",
+];
 
 pub fn find(name: &str) -> Option<&'static PanelMethod> {
     CATALOG.iter().find(|method| method.name == name)
@@ -141,13 +223,18 @@ pub fn names() -> impl Iterator<Item = &'static str> {
     CATALOG.iter().map(|method| method.name)
 }
 
-/// The handler slots, one per family; `None` = not connected yet.
+/// The handler slots, one per family; `None` = not connected.
 #[derive(Clone, Copy, Default)]
 pub struct Services([Option<ServiceHandler>; SERVICES.len()]);
 
 impl Services {
     pub const fn empty() -> Self {
         Services([None; SERVICES.len()])
+    }
+
+    /// Every family on [`builtin`].
+    pub const fn builtin() -> Self {
+        Services([Some(builtin as ServiceHandler); SERVICES.len()])
     }
 
     pub fn set(&mut self, service: Service, handler: ServiceHandler) {
@@ -159,7 +246,7 @@ impl Services {
     }
 }
 
-static CONNECTED: RwLock<Services> = RwLock::new(Services::empty());
+static CONNECTED: RwLock<Services> = RwLock::new(Services::builtin());
 
 /// A family's owner connects its handler (a later one replaces it).
 pub fn connect(service: Service, handler: ServiceHandler) {
@@ -179,6 +266,13 @@ pub fn refusal(code: &str, error: String, fix: Option<&str>) -> Value {
     out
 }
 
+/// A method whose service is not on this build: nothing ran.
+pub fn unsupported(name: &str) -> Value {
+    let mut out = refusal("unsupported", format!("'{name}' is not available in this Ducky yet; nothing ran."), Some("Update Ducky; this part of the Sandbox tab comes with a newer version."));
+    out["unavailable"] = true.into();
+    out
+}
+
 /// One dashboard call through the connected handlers.
 pub async fn call(api: Arc<Api>, name: &str, args: Fields, caller: Caller) -> Value {
     call_in(&connected(), api, name, args, caller).await
@@ -195,45 +289,95 @@ pub async fn call_in(services: &Services, api: Arc<Api>, name: &str, args: Field
     }
     match services.get(method.service) {
         Some(handler) => handler(api, method.name, args).await,
-        None => {
-            let mut out = refusal("unsupported", format!("'{name}' is not available in this Ducky yet; nothing ran."), Some("Update Ducky; this part of the Sandbox tab comes with a newer version."));
-            out["unavailable"] = true.into();
-            out
-        }
+        None => unsupported(name),
     }
 }
 
-/// The dashboard's panel methods, this PC's alone (`OFF_PC_DENY`).
-pub fn methods() -> HashMap<&'static str, Method> {
-    macro_rules! table {
-        ($($name:literal,)*) => {
-            HashMap::from([$(($name, Method { run: |api, args| Box::pin(async move { Ok(call(api, $name, args, Caller::Local).await) }), reach: Reach::ThisPc }),)*])
-        };
+// ── the built-in handler: the services on main ──────────────────────────────
+
+fn no_engine() -> Value {
+    refusal("disconnected", "No container engine is set up on this PC yet.".into(), Some("Open the Sandbox tab's Linux setup."))
+}
+
+fn limit(args: &Fields, default: usize) -> usize {
+    args.get("limit").and_then(Value::as_u64).map_or(default, |n| n as usize)
+}
+
+/// Serves [`SERVED`]; the rest of the catalog answers [`unsupported`]. Only reached by a
+/// local caller ([`call_in`] refuses a remote one first).
+fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
+    use crate::sandbox::{check, inventory, logs, overview, rows, settings, wsl};
+    Box::pin(async move {
+        match name {
+            "sandbox_overview" => inventory::shared().map_or_else(no_engine, |inv| ok(overview::overview(&inv))),
+            "sandbox_rows" => match inventory::shared() {
+                Some(inv) => ok(rows::rows(&inv, &arg(&args, "cursor"), limit(&args, 100), &arg(&args, "kind"))),
+                None => no_engine(),
+            },
+            "sandbox_logs" => match inventory::shared() {
+                Some(inv) => {
+                    let engine = crate::sandbox::vm::production();
+                    let limit = limit(&args, logs::PANEL_LIMIT_DEFAULT).min(logs::PANEL_LIMIT_MAX);
+                    logs::panel_logs(&inv, engine.as_deref(), &arg(&args, "chat_id"), &arg(&args, "row_id"), &arg(&args, "cursor"), limit).await
+                }
+                None => no_engine(),
+            },
+            "sandbox_set_budget" => match settings::set_budget(&api, args.get("patch").unwrap_or(&Value::Null)).await {
+                Ok(out) => ok(out),
+                Err(error) => refusal("invalid", error, None),
+            },
+            "sandbox_check" => ok(check::sandbox_check(&Value::Object(args))),
+            "sandbox_check_result" => ok(check::sandbox_check_result(&Value::Object(args))),
+            "sandbox_rules" => {
+                // `level()` may run the walls' self-test once: off the async threads.
+                tokio::task::spawn_blocking(move || {
+                    let level = level::level();
+                    rules_answer(&args, &level.to_select(), backend_of(level), home().as_deref())
+                })
+                .await
+                .unwrap_or_else(|error| refusal("invalid", format!("'{name}' stopped: {error}"), None))
+            }
+            "walls_enable_wsl" => wsl::enable_wsl().await,
+            "walls_update_wsl" | "wsl_open_settings" => match wsl::LocalClick::from_panel(true) {
+                Ok(click) if name == "walls_update_wsl" => wsl::update_wsl(&click).await,
+                Ok(click) => wsl::open_settings(&click).await,
+                Err(error) => refusal("forbidden", error, None),
+            },
+            n if n.starts_with("sandbox_change_") => changes_handler(api, name, args).await,
+            _ => unsupported(name),
+        }
+    })
+}
+
+fn backend_of(level: &level::Level) -> &'static str {
+    match level {
+        level::Level::Native(backend) => *backend,
+        level::Level::Vm => "vm",
+        level::Level::Missing(_) => "none",
+        level::Level::Off => "off",
     }
-    table! {
-        "sandbox_overview",
-        "sandbox_rows",
-        "sandbox_settings_get",
-        "sandbox_settings_set",
-        "sandbox_checks",
-        "sandbox_logs",
-        "sandbox_terminals",
-        "sandbox_metrics",
-        "sandbox_action",
-        "sandbox_preview",
-        "sandbox_transfer",
-        "sandbox_backup",
-        "sandbox_backups",
-        "sandbox_restore",
-        "sandbox_inspect",
-        "sandbox_jobs",
-        "sandbox_revisions",
-        "sandbox_recovery",
-        "sandbox_recover",
-        "sandbox_change_compare",
-        "sandbox_change_propose",
-        "sandbox_change_apply",
-        "sandbox_change_undo",
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
+/// `sandbox_rules(conv_id)`: the tab reads as that chat; an agent asking through the panel
+/// (`chat_id`) reads only its own. `sandbox_rules`' errors pass through unchanged.
+fn rules_answer(args: &Fields, level: &walls::Level, backend: &str, home: Option<&Path>) -> Value {
+    let conv = arg(args, "conv_id");
+    let chat = arg(args, "chat_id");
+    let caller = if chat.is_empty() { conv.clone() } else { chat };
+    // A foreign caller is refused by `sandbox_rules` before it reads the folder.
+    let sandbox = match crate::sandbox::paths::sandbox_dir(&conv, false) {
+        Ok(dir) => dir,
+        Err(error) if caller == conv => return refusal("invalid", error, None),
+        Err(_) => PathBuf::new(),
+    };
+    match crate::sandbox::rules::sandbox_rules(&caller, &conv, &sandbox, level, backend, home, walls::rules) {
+        Ok(rules) => ok(serde_json::to_value(rules).unwrap_or(Value::Null)),
+        Err(error) if error == crate::sandbox::rules::NOT_YOURS => refusal("forbidden", error, None),
+        Err(error) => refusal("invalid", error, None),
     }
 }
 
@@ -259,13 +403,12 @@ static CHANGE_HOOKS: RwLock<Option<ChangeHooks>> = RwLock::new(None);
 /// Connects the Changes family; until then its methods answer `unsupported`.
 pub fn connect_changes(hooks: ChangeHooks) {
     *CHANGE_HOOKS.write().unwrap_or_else(|poison| poison.into_inner()) = Some(hooks);
-    connect(Service::Changes, changes_handler);
 }
 
 fn changes_handler(_api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
     Box::pin(async move {
         let Some(hooks) = *CHANGE_HOOKS.read().unwrap_or_else(|poison| poison.into_inner()) else {
-            return refusal("unsupported", format!("'{name}' is not available in this Ducky yet; nothing ran."), None);
+            return unsupported(name);
         };
         // The writers run podman: off the async threads.
         tokio::task::spawn_blocking(move || change_answer(&hooks, changes::recovery(), name, &args))
@@ -291,9 +434,10 @@ fn change_refusal(error: String) -> Value {
     refusal(code, error.clone(), None)
 }
 
+/// `ok: true` on a success answer; an answer that already says `ok` keeps it.
 fn ok(mut out: Value) -> Value {
     if let Some(map) = out.as_object_mut() {
-        map.insert("ok".into(), true.into());
+        map.entry("ok").or_insert(true.into());
     }
     out
 }
@@ -383,8 +527,13 @@ mod tests {
             assert!(CATALOG.iter().any(|m| m.service == service), "{service:?} has no method");
         }
         assert!(methods().values().all(|m| m.reach == Reach::ThisPc), "a dashboard method is reachable off this PC");
-        let writes: HashSet<&str> = CATALOG.iter().filter(|m| m.access == Access::Write).map(|m| m.name).collect();
-        assert_eq!(writes, HashSet::from(["sandbox_settings_set", "sandbox_action", "sandbox_transfer", "sandbox_backup", "sandbox_restore", "sandbox_recover", "sandbox_change_apply", "sandbox_change_undo"]));
+        let access = |name| find(name).map(|m| m.access);
+        for write in ["sandbox_restore", "sandbox_set_budget", "sandbox_change_apply", "walls_update_wsl", "sandbox_kube_action", "sandbox_storage_apply"] {
+            assert_eq!(access(write), Some(Access::Write), "{write}");
+        }
+        for read in ["sandbox_rows", "sandbox_rules", "sandbox_check_result", "sandbox_change_propose", "sandbox_kube_overview"] {
+            assert_eq!(access(read), Some(Access::Read), "{read}");
+        }
         assert_eq!(find("sandbox_restore").map(|m| m.params), Some(&["backup_id", "generation"][..]));
     }
 
@@ -428,6 +577,77 @@ mod tests {
         }
         assert_eq!(ROWS_RAN.load(Ordering::SeqCst), rows_before, "another family's handler ran");
         assert_eq!(BACKUPS_RAN.load(Ordering::SeqCst), backups_before);
+    }
+
+    /// The seven `sandbox::methods()` keeps; everything else in the contract is this table's.
+    const LEGACY: [&str; 7] = ["sandbox_apps", "sandbox_call", "sandbox_delete", "sandbox_open_folder", "sandbox_relaunch", "sandbox_status", "sandbox_stop_program"];
+
+    #[test]
+    fn the_catalog_matches_api_contract() {
+        let contract: Map<String, Value> = serde_json::from_str(include_str!("../../../../../ducky_app/frontend/ui_web/api_contract.json")).expect("api_contract.json");
+        let ours = |name: &str| name.starts_with("sandbox_") || name.starts_with("walls_") || name.starts_with("wsl_");
+        for (name, params) in contract.iter().filter(|(name, _)| ours(name) && !LEGACY.contains(&name.as_str())) {
+            let method = find(name).unwrap_or_else(|| panic!("{name} is in api_contract.json but has no handler slot here"));
+            let params: Vec<&str> = params.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            assert_eq!(method.params, &params[..], "{name}'s params differ from api_contract.json");
+        }
+        for method in CATALOG {
+            // ponytail: S8.52's `sandbox_change_*` wait for their contract entries (api-types' generator).
+            if !method.name.starts_with("sandbox_change_") {
+                assert!(contract.contains_key(method.name), "{} is served but not in api_contract.json", method.name);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_catalog_method_has_a_handler() {
+        let services = connected();
+        for method in CATALOG {
+            assert!(services.get(method.service).is_some(), "{} has no handler", method.name);
+        }
+        for name in SERVED {
+            assert!(find(name).is_some(), "{name} is served but not in the catalog");
+        }
+        // The rest answer the typed refusal and run nothing (the served ones are not run
+        // here: they would start a PC check or a WSL prompt).
+        for method in CATALOG.iter().filter(|m| !SERVED.contains(&m.name)) {
+            let out = builtin(api(), method.name, Fields::new()).await;
+            assert_eq!(out["code"], "unsupported", "{}: {out}", method.name);
+            assert_eq!(out["unavailable"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_method_refuses_a_remote_caller() {
+        // The real handlers are connected: a remote caller still runs none of them.
+        for method in CATALOG {
+            let out = call(api(), method.name, Fields::new(), Caller::Remote).await;
+            assert_eq!(out["code"], "forbidden", "{}: {out}", method.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_click_reaches_the_served_handler() {
+        // An unknown check id is a harmless served read: the PC check's own answer comes back.
+        let args = Fields::from_iter([("id".to_string(), json!("no-such-check"))]);
+        let out = call(api(), "sandbox_check_result", args, Caller::Local).await;
+        assert_ne!(out["code"], "unsupported", "{out}");
+        assert_ne!(out["code"], "forbidden", "{out}");
+    }
+
+    #[test]
+    fn the_rules_method_refuses_a_foreign_chat() {
+        let args = Fields::from_iter([("conv_id".to_string(), json!("chat-a")), ("chat_id".to_string(), json!("chat-b"))]);
+        let out = rules_answer(&args, &walls::Level::Off, "off", None);
+        assert_eq!(out["ok"], false, "{out}");
+        assert_eq!(out["code"], "forbidden");
+        assert_eq!(out["error"], crate::sandbox::rules::NOT_YOURS, "the error passes through unchanged");
+    }
+
+    #[test]
+    fn an_answer_that_says_ok_false_keeps_it() {
+        assert_eq!(ok(json!({"ok": false, "error": "x"}))["ok"], false);
+        assert_eq!(ok(json!({"id": "c1"}))["ok"], true);
     }
 
     #[tokio::test]
