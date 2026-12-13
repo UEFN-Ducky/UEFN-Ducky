@@ -1,0 +1,67 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.badge {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 0.85em;
+  color: var(--blue);
+  border: 1px solid var(--blue);
+}
+
+.spacer {
+  flex: 1;
+}
+
+.button {
+  padding: 2px 8px;
+}
+
+.body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.message {
+  padding: 12px;
+  color: var(--muted, var(--fg));
+}
+
+.refusal {
+  padding: 12px;
+}
+
+.error {
+  color: var(--red);
+  margin: 0 0 4px;
+}
+
+.fix {
+  margin: 0 0 8px;
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
