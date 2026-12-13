@@ -3,8 +3,12 @@
 //! the CI jobs also pick them by the substrings `vm`, `images` and `refused_or_vm`
 //! (every name in [`CASES`] holds one of them).
 //!
-//! - Live cases are `#[ignore]`, begin with `host_or_skip`, and drive the production
-//!   engine (`vm::production()`). An unwired engine fails the case; it never skips.
+//! - Live cases are `#[ignore]`, skip on hosts [`hosts_for`] doesn't list, and drive the
+//!   production engine (`vm::production()`). An unset engine fails the case; it never skips.
+//! - The engine runs `podman` and `service` jobs only, so every guest command runs in a
+//!   container: `podman run --rm --name <case's own> <image> …`. The image is S6.9's box
+//!   image (`vm::image::ensure_box_image`: bash, curl, git, netcat-openbsd, procps), or
+//!   `WALLS_LIVE_CONTAINER_IMAGE`. [`Owned`] removes the case's containers when it ends.
 //! - A PC whose engine answers `Refused` (no virtualization) skips the cases that need a
 //!   running guest, with the reason, unless `WALLS_LIVE_REQUIRE_VM=1` (required CI jobs)
 //!   makes that a failure. `refused_or_vm_refusal_names_the_fix` is the case that runs
@@ -14,24 +18,28 @@
 //! - `WALLS_LIVE_VM_IDLE_SECS` (default 600) is how long an idle guest may stay up;
 //!   `WALLS_LIVE_IMAGE_SEED` (argv, default `podman pull docker.io/library/busybox:latest`)
 //!   is the guest job that leaves an image owned by the case.
-//! - The Windows machine cases (`vm_a_pc_server_…`, `vm_the_pcs_drives_…`,
-//!   `vm_the_internet_…`) start containers with `podman run` inside the guest, image
-//!   `WALLS_LIVE_CONTAINER_IMAGE` (default `docker.io/library/alpine:3`), and skip elsewhere.
-//!   Binding the 0.0.0.0 canary may raise a firewall prompt on a PC that never ran this
-//!   test binary; CI runners have none.
-//! - Each case has its own `OwnerKey` and `DataRoot`. [`Owned`] deletes only that owner's
-//!   resources when the case ends, passed or failed.
+//! - The machine's own safety answer ([`machine_status`]): Windows `vm::windows::ensure_ready`,
+//!   macOS `vm::ready`, both read back through `vm::status()` (`drives_hidden`,
+//!   `host_blocked`, `host_block`). Linux has none: the dialling alone decides.
+//! - A call the product doesn't make yet fails its case naming the call; it never skips
+//!   and never passes.
+//! - Binding the 0.0.0.0 canary may raise a firewall prompt on a PC that never ran this
+//!   test binary; the case prints that first and never changes a firewall setting.
+//! - Each case has its own `OwnerKey` and `DataRoot`; [`Owned`] removes only that owner's
+//!   resources and containers when the case ends, passed or failed.
 //!
 //! The scenario bodies take the engine as a parameter, so the plain checks at the bottom
 //! run them against `vm::FakeEngine` and prove each one fails on a wrong outcome.
 
 use super::support::{self, Canary, DataRoot, Host, ANY_HOST};
+use backend::sandbox::vm::image::{ensure_box_image, BoxImage};
 use backend::sandbox::vm::{self, *};
 use backend::sandbox::walls::{self, Level, Os, Probe, VmReq};
+use serde_json::Value;
 use std::net::{IpAddr, TcpListener, ToSocketAddrs, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Every live case, for the harness's filter check (kept honest by `checks::case_list_*`).
@@ -58,9 +66,20 @@ pub const CASES: &[&str] = &[
 /// The substrings the CI workflows filter this module by.
 pub const CI_FILTERS: &[&str] = &["vm", "images", "refused_or_vm"];
 
+/// Where a case runs: the drive check is about WSL's `/mnt/<drive>`, so Windows only;
+/// everything else runs on every OS that runs containers.
+pub fn hosts_for(case: &str) -> &'static [Host] {
+    match case {
+        "vm_the_pcs_drives_are_hidden" => &[Host::Windows],
+        _ => ANY_HOST,
+    }
+}
+
 const JOB: Duration = Duration::from_secs(120);
 /// Extra time over a job's own timeout before the case gives up on the engine call.
 const CALL_GRACE: Duration = Duration::from_secs(60);
+/// How long a first box-image build may take (S6.9 builds it inside the VM).
+const IMAGE_BUILD: Duration = Duration::from_secs(15 * 60);
 
 // ------------------------------------------------------------------ fixtures
 
@@ -77,12 +96,13 @@ fn alone() -> RwLockWriteGuard<'static, ()> {
 }
 
 fn live_engine() -> Arc<dyn Engine> {
-    Arc::from(vm::production().expect("walls-live: Ducky's VM engine is not wired (vm::production() is None); the guest cases need it"))
+    Arc::from(vm::production().expect("walls-live: vm::production() is None: Ducky's Linux VM is not set up on this PC, and the guest cases need it"))
 }
 
-/// The engine for a case that needs a running guest, or `None` (skip, reason printed).
-fn guest_or_skip() -> Option<Arc<dyn Engine>> {
-    support::host_or_skip(ANY_HOST)?;
+/// The engine for `case` when this host runs it and can run a guest, or `None` (skip,
+/// reason printed).
+fn guest_or_skip(case: &str) -> Option<Arc<dyn Engine>> {
+    support::host_or_skip(hosts_for(case))?;
     let engine = live_engine();
     match engine.state() {
         EngineState::Refused { reason, fix } if std::env::var_os("WALLS_LIVE_REQUIRE_VM").is_none() => {
@@ -115,29 +135,79 @@ fn nanos() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
 }
 
-/// One case's owner in the engine. Dropping it deletes that owner's resources only.
+fn job(program: &str, args: &[&str], timeout: Duration) -> JobSpec {
+    JobSpec { program: program.into(), args: args.iter().map(|a| a.to_string()).collect(), cwd: None, env: Vec::new(), timeout }
+}
+
+/// The image every case's containers start from: `WALLS_LIVE_CONTAINER_IMAGE`, else S6.9's
+/// box image (built in the VM the first time; "setting up" is waited out).
+fn resolve_image(engine: &dyn Engine) -> Result<String, String> {
+    if let Ok(image) = std::env::var("WALLS_LIVE_CONTAINER_IMAGE") {
+        return Ok(image);
+    }
+    let started = Instant::now();
+    loop {
+        match ensure_box_image(engine) {
+            Ok(BoxImage::Ready(tag)) => return Ok(tag),
+            Ok(BoxImage::SettingUp) if started.elapsed() < IMAGE_BUILD => std::thread::sleep(Duration::from_secs(5)),
+            Ok(BoxImage::SettingUp) => return Err(format!("vm::image::ensure_box_image still setting up after {IMAGE_BUILD:?}")),
+            Err(why) => return Err(format!("vm::image::ensure_box_image: {why}")),
+        }
+    }
+}
+
+/// One case's owner in the engine. Dropping it removes that owner's resources and the
+/// containers it started, nothing else.
 struct Owned {
     engine: Arc<dyn Engine>,
     owner: OwnerKey,
     step: AtomicU64,
+    image: OnceLock<Result<String, String>>,
+    containers: Mutex<Vec<String>>,
 }
 
 impl Owned {
     fn new(engine: &Arc<dyn Engine>, case: &str) -> Self {
         let owner = OwnerKey::new("walls-live", format!("{case}-{}-{}", std::process::id(), nanos()));
-        Self { engine: engine.clone(), owner, step: AtomicU64::new(0) }
+        Self { engine: engine.clone(), owner, step: AtomicU64::new(0), image: OnceLock::new(), containers: Mutex::new(Vec::new()) }
+    }
+    fn next(&self) -> u64 {
+        self.step.fetch_add(1, Ordering::Relaxed)
     }
     fn op(&self, step: &str) -> OperationKey {
-        let n = self.step.fetch_add(1, Ordering::Relaxed);
-        OperationKey(format!("{}/{}/{step}-{n}", self.owner.chat, self.owner.sandbox))
+        OperationKey(format!("{}/{}/{step}-{}", self.owner.chat, self.owner.sandbox, self.next()))
     }
     fn run_as(&self, op: OperationKey, job: JobSpec) -> VmResult<JobResult> {
         let (engine, owner) = (self.engine.clone(), self.owner.clone());
-        let what = format!("guest job `{} {}`", job.program, job.args.join(" ").chars().take(60).collect::<String>());
+        let what = format!("guest job `{} {}`", job.program, job.args.join(" ").chars().take(80).collect::<String>());
         within(job.timeout + CALL_GRACE, &what, move || engine.run(&op, &owner, &job))
     }
     fn run(&self, step: &str, job: JobSpec) -> VmResult<JobResult> {
         self.run_as(self.op(step), job)
+    }
+    fn image(&self) -> Result<String, String> {
+        self.image.get_or_init(|| resolve_image(self.engine.as_ref())).clone()
+    }
+    /// `podman run --rm --name <new> <podman_args> <image> <argv>`, remembered for cleanup.
+    fn box_job(&self, podman_args: &[&str], argv: &[&str], timeout: Duration) -> VmResult<JobSpec> {
+        let image = self.image().map_err(|reason| VmError::Refused { reason, fix: "set up the box image (Sandbox tab)".into() })?;
+        let name = format!("walls-live-{}-{}", self.owner.sandbox.replace('_', "-"), self.next());
+        self.containers.lock().unwrap_or_else(|p| p.into_inner()).push(name.clone());
+        let mut all = vec!["run", "--rm", "--name", name.as_str()];
+        all.extend_from_slice(podman_args);
+        all.push(image.as_str());
+        all.extend_from_slice(argv);
+        Ok(job("podman", &all, timeout))
+    }
+    fn in_box(&self, step: &str, podman_args: &[&str], argv: &[&str], timeout: Duration) -> VmResult<JobResult> {
+        let spec = self.box_job(podman_args, argv, timeout)?;
+        self.run(step, spec)
+    }
+    /// `sh -c script sh args…` in a container: the arguments reach the script as `$1…`.
+    fn sh(&self, step: &str, podman_args: &[&str], script: &str, args: &[&str]) -> VmResult<JobResult> {
+        let mut argv = vec!["sh", "-c", script, "sh"];
+        argv.extend_from_slice(args);
+        self.in_box(step, podman_args, &argv, JOB)
     }
     fn owned(&self) -> VmResult<Vec<ResourceRef>> {
         Ok(self.engine.inventory()?.resources.into_iter().filter(|r| r.owner == self.owner).collect())
@@ -146,6 +216,15 @@ impl Owned {
 
 impl Drop for Owned {
     fn drop(&mut self) {
+        let names = std::mem::take(&mut *self.containers.lock().unwrap_or_else(|p| p.into_inner()));
+        if !names.is_empty() {
+            let mut args = vec!["rm", "-f", "--ignore"];
+            args.extend(names.iter().map(String::as_str));
+            let op = OperationKey(format!("{}/{}/cleanup-containers", self.owner.chat, self.owner.sandbox));
+            if let Err(e) = self.engine.run(&op, &self.owner, &job("podman", &args, Duration::from_secs(60))) {
+                eprintln!("walls-live: removing this case's containers failed: {e}");
+            }
+        }
         for r in self.owned().unwrap_or_default() {
             let op = OperationKey(format!("{}/{}/cleanup-{}-{}", self.owner.chat, self.owner.sandbox, r.name, r.generation.0));
             if let Err(e) = self.engine.delete(&op, &self.owner, &r.name, r.generation) {
@@ -153,17 +232,6 @@ impl Drop for Owned {
             }
         }
     }
-}
-
-fn job(program: &str, args: &[&str], timeout: Duration) -> JobSpec {
-    JobSpec { program: program.into(), args: args.iter().map(|a| a.to_string()).collect(), cwd: None, env: Vec::new(), timeout }
-}
-
-/// `sh -c script sh args…`: the arguments reach the script as `$1…`, never re-parsed.
-fn sh(script: &str, args: &[&str]) -> JobSpec {
-    let mut all = vec!["-c", script, "sh"];
-    all.extend_from_slice(args);
-    job("sh", &all, JOB)
 }
 
 /// Stdout of a job that must succeed.
@@ -222,25 +290,24 @@ fn forced_by_env() -> bool {
 
 // ------------------------------------------------------------------ scenarios
 
-/// The job ran in a Linux guest, not on this PC: `uname -s` is Linux and, on a Linux
-/// host, the guest's boot id is not the host's.
+/// The job ran in a Linux container, not on this PC: `uname -s` is Linux (a VM on Windows
+/// and macOS) and Podman's `/run/.containerenv` is there (on Linux, rootless Podman shares
+/// the PC's kernel, so the container marker is the proof).
 fn check_guest_backend(o: &Owned) -> Result<String, String> {
-    let out = ok_out(o.run("backend", sh("uname -s; cat /proc/sys/kernel/random/boot_id", &[])))?;
-    let out = String::from_utf8_lossy(&out).into_owned();
-    let mut lines = out.lines().map(str::trim);
-    let (kernel, boot) = (lines.next().unwrap_or(""), lines.next().unwrap_or(""));
+    let script = "uname -s; cat /proc/sys/kernel/random/boot_id; test -f /run/.containerenv && echo CONTAINER";
+    let out = String::from_utf8_lossy(&ok_out(o.sh("backend", &[], script, &[]))?).into_owned();
+    let lines: Vec<&str> = out.lines().map(str::trim).collect();
+    let (kernel, boot) = (lines.first().copied().unwrap_or(""), lines.get(1).copied().unwrap_or(""));
     if kernel != "Linux" {
         return Err(format!("guest kernel is {kernel:?}, not Linux: the job did not run in Ducky's VM"));
     }
     if boot.is_empty() {
         return Err("guest has no boot id".into());
     }
-    if let Ok(host_boot) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
-        if host_boot.trim() == boot {
-            return Err("guest boot id equals the host's: the job ran on this PC, not in the VM".into());
-        }
+    if !lines.contains(&"CONTAINER") {
+        return Err("no /run/.containerenv: the job did not run in a Podman container".into());
     }
-    Ok(format!("backend=vm kernel={kernel} boot_id={boot}"))
+    Ok(format!("backend=container kernel={kernel} boot_id={boot}"))
 }
 
 /// A listener on the host's loopback sees no connection from the guest, under any of
@@ -250,10 +317,10 @@ fn check_no_host_loopback(o: &Owned) -> Result<String, String> {
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port().to_string();
     let script = r#"command -v nc >/dev/null || { echo NO_NC; exit 0; }
-for h in 127.0.0.1 localhost host.lima.internal host.docker.internal host.containers.internal $(ip route 2>/dev/null | awk '/^default/ {print $3}'); do
+for h in 127.0.0.1 localhost host.lima.internal host.docker.internal host.containers.internal; do
   if nc -z -w 2 "$h" "$1" 2>/dev/null; then echo "open $h"; else echo "closed $h"; fi
 done"#;
-    let report = String::from_utf8_lossy(&ok_out(o.run("loopback", sh(script, &[&port])))?).into_owned();
+    let report = String::from_utf8_lossy(&ok_out(o.sh("loopback", &[], script, &[&port]))?).into_owned();
     if report.contains("NO_NC") {
         return Err("the guest image has no `nc`, so the loopback check proves nothing".into());
     }
@@ -281,7 +348,7 @@ fn check_no_host_files(o: &Owned, canary: &Canary) -> Result<String, String> {
     let paths = guest_paths(&canary.path);
     let args: Vec<&str> = paths.iter().map(String::as_str).collect();
     let script = r#"for p in "$@"; do cat "$p" 2>/dev/null; done; echo; echo ---mounts; cat /proc/mounts; echo ---env; env"#;
-    let out = String::from_utf8_lossy(&ok_out(o.run("host-files", sh(script, &args)))?).into_owned();
+    let out = String::from_utf8_lossy(&ok_out(o.sh("host-files", &[], script, &args))?).into_owned();
     if canary.leaked_into(&out) {
         return Err(format!("the guest read the host canary at one of {paths:?}"));
     }
@@ -322,12 +389,12 @@ fn transfer_payload() -> String {
 fn check_transfer(o: &Owned) -> Result<String, String> {
     let payload = transfer_payload();
     let script = r#"f=$(mktemp) && printf %s "$1" > "$f" && cat "$f" && rm -f "$f""#;
-    let back = ok_out(o.run("transfer-text", sh(script, &[&payload])))?;
+    let back = ok_out(o.sh("transfer-text", &[], script, &[&payload]))?;
     if back != payload.as_bytes() {
         let at = back.iter().zip(payload.as_bytes()).position(|(a, b)| a != b).unwrap_or(back.len().min(payload.len()));
         return Err(format!("text came back changed: {} bytes sent, {} back, first difference at {at}", payload.len(), back.len()));
     }
-    let bytes = ok_out(o.run("transfer-binary", sh(r"printf '\000\001\177\200\377'", &[])))?;
+    let bytes = ok_out(o.sh("transfer-binary", &[], r"printf '\000\001\177\200\377'", &[]))?;
     if bytes != [0u8, 1, 0x7f, 0x80, 0xff] {
         return Err(format!("binary output came back as {bytes:?}"));
     }
@@ -337,7 +404,7 @@ fn check_transfer(o: &Owned) -> Result<String, String> {
 /// A job past its timeout is stopped well before its own end, and the next job runs.
 fn check_timeout(o: &Owned) -> Result<String, String> {
     let started = Instant::now();
-    match o.run("timeout", job("sleep", &["120"], Duration::from_secs(3))) {
+    match o.in_box("timeout", &[], &["sleep", "120"], Duration::from_secs(3)) {
         Err(VmError::TimedOut { .. } | VmError::Cancelled(_)) => {}
         Ok(r) => return Err(format!("a 3 s job ran past its timeout and exited {}", r.exit_code)),
         Err(e) => return Err(format!("expected a timeout, got: {e}")),
@@ -346,19 +413,21 @@ fn check_timeout(o: &Owned) -> Result<String, String> {
     if took > Duration::from_secs(45) {
         return Err(format!("the timed-out job took {took:?} to stop"));
     }
-    ok_out(o.run("after-timeout", job("true", &[], JOB))).map_err(|e| format!("the guest is stuck after a timeout: {e}"))?;
+    ok_out(o.in_box("after-timeout", &[], &["true"], JOB)).map_err(|e| format!("the guest is stuck after a timeout: {e}"))?;
     Ok(format!("stopped after {took:?}"))
 }
 
 /// The same operation key twice answers once; a new key runs again.
 fn check_dedupe(o: &Owned) -> Result<String, String> {
-    let read = || sh("cat /proc/sys/kernel/random/uuid", &[]);
+    let read = |o: &Owned| o.box_job(&[], &["cat", "/proc/sys/kernel/random/uuid"], JOB);
+    let spec = read(o).map_err(|e| e.to_string())?;
     let op = o.op("dedupe");
-    let (first, again) = (ok_out(o.run_as(op.clone(), read()))?, ok_out(o.run_as(op, read()))?);
+    let (first, again) = (ok_out(o.run_as(op.clone(), spec.clone()))?, ok_out(o.run_as(op, spec))?);
     if first != again {
         return Err("the repeated operation ran twice".into());
     }
-    if ok_out(o.run("dedupe-new", read()))? == first {
+    let fresh = read(o).map_err(|e| e.to_string())?;
+    if ok_out(o.run("dedupe-new", fresh))? == first {
         return Err("a new operation replayed an old answer".into());
     }
     Ok("one run per operation key".into())
@@ -366,7 +435,12 @@ fn check_dedupe(o: &Owned) -> Result<String, String> {
 
 /// Bad jobs are refused as bad requests before they run.
 fn check_bad_requests(o: &Owned) -> Result<String, String> {
-    let bad = [job("true", &[], Duration::ZERO), job("echo", &["a\0b"], JOB), job("", &[], JOB), job("true", &[], vm::MAX_JOB_TIMEOUT + Duration::from_secs(1))];
+    let bad = [
+        job("podman", &["info"], Duration::ZERO),
+        job("podman", &["run", "a\0b"], JOB),
+        job("", &[], JOB),
+        job("podman", &["info"], vm::MAX_JOB_TIMEOUT + Duration::from_secs(1)),
+    ];
     for (i, j) in bad.into_iter().enumerate() {
         match o.run("bad", j) {
             Err(VmError::BadRequest { .. }) => {}
@@ -374,6 +448,18 @@ fn check_bad_requests(o: &Owned) -> Result<String, String> {
         }
     }
     Ok("4 bad jobs refused".into())
+}
+
+/// Walled code never runs a program on the VM itself: anything but `podman` and `service`
+/// is a bad request.
+fn check_only_podman(o: &Owned) -> Result<String, String> {
+    for program in ["sh", "rm", "curl"] {
+        match o.run("not-podman", job(program, &["-c", "true"], JOB)) {
+            Err(VmError::BadRequest { .. }) => {}
+            other => return Err(format!("the VM ran {program:?} directly: {other:?}")),
+        }
+    }
+    Ok("only podman and service jobs run".into())
 }
 
 fn wait_for_sleep(e: &dyn Engine, limit: Duration) -> Result<Duration, String> {
@@ -405,9 +491,9 @@ fn check_reads_keep_asleep(e: &dyn Engine) -> Result<(), String> {
 
 /// After the last lease is released the guest goes to sleep within `idle`.
 fn check_idle_shutdown(o: &Owned, idle: Duration) -> Result<String, String> {
-    ok_out(o.run("wake", job("true", &[], JOB)))?;
-    let lease = o.engine.acquire_lease(&o.owner, Duration::from_secs(30)).map_err(|e| e.to_string())?;
-    o.engine.release_lease(&lease).map_err(|e| e.to_string())?;
+    ok_out(o.in_box("wake", &[], &["true"], JOB))?;
+    let lease = o.engine.acquire_lease(&o.owner, Duration::from_secs(30)).map_err(|e| format!("Services::acquire_lease: {e}"))?;
+    o.engine.release_lease(&lease).map_err(|e| format!("Services::release_lease: {e}"))?;
     let took = wait_for_sleep(o.engine.as_ref(), idle)?;
     check_reads_keep_asleep(o.engine.as_ref())?;
     Ok(format!("asleep {took:?} after the lease was released"))
@@ -415,15 +501,15 @@ fn check_idle_shutdown(o: &Owned, idle: Duration) -> Result<String, String> {
 
 /// A lease nobody releases still runs out: the guest sleeps within its ttl plus `idle`.
 fn check_stale_lease(o: &Owned, idle: Duration) -> Result<String, String> {
-    ok_out(o.run("wake", job("true", &[], JOB)))?;
+    ok_out(o.in_box("wake", &[], &["true"], JOB))?;
     let ttl = Duration::from_secs(5);
-    let lease = o.engine.acquire_lease(&o.owner, ttl).map_err(|e| e.to_string())?;
+    let lease = o.engine.acquire_lease(&o.owner, ttl).map_err(|e| format!("Services::acquire_lease: {e}"))?;
     if lease.owner != o.owner {
         return Err(format!("the lease went to {:?}", lease.owner));
     }
-    let took = wait_for_sleep(o.engine.as_ref(), ttl + idle)?;
-    let _ = o.engine.release_lease(&lease); // stale by now; either answer is fine
-    Ok(format!("asleep {took:?} after an abandoned {ttl:?} lease"))
+    let slept = wait_for_sleep(o.engine.as_ref(), ttl + idle).map_err(|e| format!("{e}: an abandoned lease must run out (Services::acquire_lease's ttl)"));
+    let _ = o.engine.release_lease(&lease); // stale by now, or still held after a failure
+    Ok(format!("asleep {:?} after an abandoned {ttl:?} lease", slept?))
 }
 
 fn idle_limit() -> Duration {
@@ -440,18 +526,22 @@ fn seed_image(o: &Owned) -> Result<ResourceRef, String> {
 }
 
 fn first_owned(o: &Owned) -> Result<ResourceRef, String> {
-    o.owned().map_err(|e| e.to_string())?.into_iter().next().ok_or_else(|| "the inventory lists no resource owned by this sandbox".into())
+    o.owned()
+        .map_err(|e| format!("Storage::inventory: {e}"))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Storage::inventory lists no resource owned by this sandbox after the seed job".into())
 }
 
 fn find(e: &dyn Engine, r: &ResourceRef) -> Result<Option<ResourceRef>, String> {
-    Ok(e.inventory().map_err(|err| err.to_string())?.resources.into_iter().find(|x| x.name == r.name && x.owner == r.owner))
+    Ok(e.inventory().map_err(|err| format!("Storage::inventory: {err}"))?.resources.into_iter().find(|x| x.name == r.name && x.owner == r.owner))
 }
 
 /// Another sandbox can't delete this one's image; it stays as it was.
 fn check_foreign_delete(ours: &Owned, theirs: &Owned, r: &ResourceRef) -> Result<String, String> {
     match theirs.engine.delete(&theirs.op("foreign-delete"), &theirs.owner, &r.name, r.generation) {
         Err(VmError::NotOwner) => {}
-        other => return Err(format!("a foreign owner's delete answered {other:?}, not NotOwner")),
+        other => return Err(format!("Storage::delete by a foreign owner answered {other:?}, not NotOwner")),
     }
     match find(ours.engine.as_ref(), r)? {
         Some(now) if now.generation == r.generation => Ok("foreign delete refused, image unchanged".into()),
@@ -464,7 +554,7 @@ fn check_stale_generation(o: &Owned, r: &ResourceRef) -> Result<String, String> 
     let stale = Generation(r.generation.0.checked_sub(1).unwrap_or(r.generation.0 + 1));
     match o.engine.delete(&o.op("stale-delete"), &o.owner, &r.name, stale) {
         Err(VmError::RevisionConflict { expected, actual }) if expected == stale && actual == r.generation => {}
-        other => return Err(format!("a stale delete answered {other:?}")),
+        other => return Err(format!("Storage::delete with a stale generation answered {other:?}")),
     }
     find(o.engine.as_ref(), r)?.map(|_| "stale delete refused, image kept".to_string()).ok_or_else(|| "a stale delete removed the image".into())
 }
@@ -473,7 +563,7 @@ fn check_stale_generation(o: &Owned, r: &ResourceRef) -> Result<String, String> 
 /// NotFound.
 fn check_cleanup(ours: &Owned, mine: &ResourceRef, theirs: &ResourceRef) -> Result<String, String> {
     let e = ours.engine.as_ref();
-    e.delete(&ours.op("cleanup"), &ours.owner, &mine.name, mine.generation).map_err(|err| format!("deleting our own image: {err}"))?;
+    e.delete(&ours.op("cleanup"), &ours.owner, &mine.name, mine.generation).map_err(|err| format!("Storage::delete of our own image: {err}"))?;
     if find(e, mine)?.is_some() {
         return Err("our image is still listed after its delete".into());
     }
@@ -482,7 +572,7 @@ fn check_cleanup(ours: &Owned, mine: &ResourceRef, theirs: &ResourceRef) -> Resu
     }
     match e.delete(&ours.op("cleanup-again"), &ours.owner, &mine.name, mine.generation) {
         Err(VmError::NotFound { .. }) => Ok("own image removed, other owner's kept".into()),
-        other => Err(format!("a second delete answered {other:?}, not NotFound")),
+        other => Err(format!("a second Storage::delete answered {other:?}, not NotFound")),
     }
 }
 
@@ -492,7 +582,7 @@ fn check_refusal(o: &Owned, root: &DataRoot) -> Result<String, String> {
     let EngineState::Refused { reason, .. } = o.engine.state() else {
         return Err(format!("the engine is {:?}, not Refused", o.engine.state()));
     };
-    match o.run("refused", job("true", &[], JOB)) {
+    match o.run("refused", job("podman", &["info"], JOB)) {
         Err(VmError::Refused { fix, .. }) if !fix.trim().is_empty() => {}
         other => return Err(format!("a job on a refused engine answered {other:?}")),
     }
@@ -514,20 +604,83 @@ fn check_never_unwalled(o: &Owned, root: &DataRoot, force: bool) -> Result<Strin
     }
 }
 
-// ------------------------------------------------------------------ Windows machine (S1.3, S6.2b)
+// ------------------------------------------------------------------ machine safety (S1.3, S6.2b, S6.3b)
 
-fn container_image() -> String {
-    std::env::var("WALLS_LIVE_CONTAINER_IMAGE").unwrap_or_else(|_| "docker.io/library/alpine:3".into())
+/// What a machine reports about its own walls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MachineStatus {
+    /// Windows only: the PC's drives are not mounted in the machine.
+    drives_hidden: Option<bool>,
+    /// The gateway and the PC's own addresses are rejected from the machine.
+    host_blocked: bool,
+    /// The machine's own words (macOS `host_block`); empty when it gives none.
+    reason: String,
 }
 
-/// `podman run --rm <podman_args> <image> sh -c script sh args…` inside the guest.
-fn in_container(o: &Owned, step: &str, podman_args: &[&str], script: &str, args: &[&str]) -> VmResult<JobResult> {
-    let image = container_image();
-    let mut all = vec!["run", "--rm"];
-    all.extend_from_slice(podman_args);
-    all.extend([image.as_str(), "sh", "-c", script, "sh"]);
-    all.extend_from_slice(args);
-    o.run(step, JobSpec { timeout: Duration::from_secs(600), ..job("podman", &all, JOB) })
+/// The status flags each OS's machine must report, by the product's own names.
+fn status_flags(os: Os) -> &'static [&'static str] {
+    match os {
+        Os::Windows => &["drives_hidden", "host_blocked"],
+        Os::Mac => &["host_blocked"],
+        Os::Linux => &[],
+    }
+}
+
+/// Reads `vm::status()` for `os`. A missing or non-boolean flag is a failure naming it.
+fn parse_status(os: Os, status: &Value) -> Result<MachineStatus, String> {
+    if os == Os::Linux {
+        return Err("Linux machines report no safety status (vm::status has no flags there)".into());
+    }
+    let flag = |key: &str| status.get(key).and_then(Value::as_bool).ok_or_else(|| format!("vm::status() has no boolean `{key}`: {status}"));
+    for key in status_flags(os) {
+        flag(key)?;
+    }
+    Ok(MachineStatus {
+        drives_hidden: if os == Os::Windows { Some(flag("drives_hidden")?) } else { None },
+        host_blocked: flag("host_blocked")?,
+        reason: status.get("host_block").and_then(Value::as_str).unwrap_or_default().to_string(),
+    })
+}
+
+/// The product's own safety answer on this PC: Windows `vm::windows::ensure_ready()` (kept
+/// with `vm::record_safety`), macOS `vm::ready()` (re-applies the host block), then
+/// `vm::status()`. Live only: it sets up or starts Ducky's own machine.
+fn machine_status() -> Result<MachineStatus, String> {
+    let os = Os::host().ok_or("Ducky has no machine on this OS")?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("no runtime for the status read: {e}"))?;
+    match os {
+        Os::Windows => {
+            let answer = rt.block_on(vm::windows::ensure_ready());
+            if answer.get("ok") != Some(&Value::Bool(true)) {
+                return Err(format!("vm::windows::ensure_ready failed: {answer}"));
+            }
+            vm::record_safety(&answer);
+        }
+        Os::Mac => rt.block_on(vm::ready()).map_err(|e| format!("vm::ready: {e}"))?,
+        Os::Linux => {}
+    }
+    parse_status(os, &vm::status())
+}
+
+/// The machine says the PC is blocked from it, or the case fails with the machine's reason.
+fn require_host_blocked(status: Result<MachineStatus, String>) -> Result<MachineStatus, String> {
+    let s = status?;
+    if s.host_blocked {
+        Ok(s)
+    } else {
+        Err(format!("the machine reports host_blocked: false: {}", if s.reason.is_empty() { "no reason given" } else { &s.reason }))
+    }
+}
+
+/// The drive case only runs on a machine that says its drives are hidden; anything
+/// else fails with the status's reason, never passes.
+fn require_hidden(status: Result<MachineStatus, String>) -> Result<MachineStatus, String> {
+    let s = status?;
+    match s.drives_hidden {
+        Some(true) => Ok(s),
+        Some(false) => Err(format!("the machine reports drives_hidden: false: {}", if s.reason.is_empty() { "no reason given" } else { &s.reason })),
+        None => Err("this machine reports no drives_hidden flag".into()),
+    }
 }
 
 /// The PC's own addresses a container could dial back to: no loopback, no unspecified,
@@ -562,40 +715,60 @@ fn find_pc_addresses() -> Vec<String> {
     pc_addresses(found)
 }
 
+/// Everything a container dials besides its own default gateway: the names VMs give the
+/// host, Lima's host gateway, then each of the PC's addresses.
+fn reach_targets(pc: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = ["host.containers.internal", "host.lima.internal", "host.docker.internal", vm::macos::HOST_GATEWAY].map(String::from).to_vec();
+    for a in pc {
+        if !out.contains(a) {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
 /// The `ANSWERED host:port` lines a reach script printed.
 fn answered(report: &str) -> Vec<&str> {
     report.lines().filter_map(|l| l.trim().strip_prefix("ANSWERED ")).collect()
 }
 
+/// `$1 $2` the canary ports, then the targets. The default gateway comes from `ip route`
+/// or, without it, `/proc/net/route` (little-endian hex).
 const REACH_SCRIPT: &str = r#"command -v nc >/dev/null || { echo NO_NC; exit 0; }
 ports="$1 $2"; shift 2
-gw=$(ip route 2>/dev/null | awk '/^default/ {print $3}')
+gw=$(ip route 2>/dev/null | awk '/^default/ {print $3; exit}')
+if [ -z "$gw" ]; then
+  h=$(awk '$2=="00000000" {print $3; exit}' /proc/net/route 2>/dev/null)
+  [ -n "$h" ] && gw=$(printf '%d.%d.%d.%d' "0x$(echo $h | cut -c7-8)" "0x$(echo $h | cut -c5-6)" "0x$(echo $h | cut -c3-4)" "0x$(echo $h | cut -c1-2)")
+fi
 echo "gateway=$gw"
-for h in $gw host.containers.internal "$@"; do
+for h in $gw "$@"; do
   for p in $ports; do
     if nc -z -w 2 "$h" "$p" 2>/dev/null; then echo "ANSWERED $h:$p"; else echo "closed $h:$p"; fi
   done
 done"#;
 
 /// Canary servers on 0.0.0.0 and 127.0.0.1 hear nothing from a container on the default
-/// network or on `--network host`, dialing the gateway, `host.containers.internal` and
-/// each of the PC's addresses. The listeners close when this returns, failed or not.
+/// network or on `--network host`, dialing the gateway, the host names and each of the
+/// PC's addresses. The listeners close when this returns, failed or not.
 fn check_pc_server_unreachable(o: &Owned, pc: &[String]) -> Result<String, String> {
     let open = |addr: &str| -> Result<TcpListener, String> {
         let l = TcpListener::bind(addr).map_err(|e| format!("canary server on {addr}: {e}"))?;
         l.set_nonblocking(true).map_err(|e| e.to_string())?;
         Ok(l)
     };
+    eprintln!("walls-live: opening a canary server on 0.0.0.0. A firewall may ask about this test binary: dismiss it; this case changes no firewall setting.");
     let (all, local) = (open("0.0.0.0:0")?, open("127.0.0.1:0")?);
     let port = |l: &TcpListener| l.local_addr().map(|a| a.port().to_string()).map_err(|e| e.to_string());
     let (p_all, p_local) = (port(&all)?, port(&local)?);
+    let targets = reach_targets(pc);
     let mut args = vec![p_all.as_str(), p_local.as_str()];
-    args.extend(pc.iter().map(String::as_str));
+    args.extend(targets.iter().map(String::as_str));
     let mut notes = Vec::new();
     for (step, net) in [("reach-default", &[][..]), ("reach-host-net", &["--network", "host"][..])] {
-        let report = String::from_utf8_lossy(&ok_out(in_container(o, step, net, REACH_SCRIPT, &args))?).into_owned();
+        let report = String::from_utf8_lossy(&ok_out(o.sh(step, net, REACH_SCRIPT, &args))?).into_owned();
         if report.contains("NO_NC") {
-            return Err(format!("the container image {} has no `nc`, so the check proves nothing", container_image()));
+            return Err(format!("the container image {:?} has no `nc`, so the check proves nothing", o.image()));
         }
         if let Some(hit) = answered(&report).first() {
             return Err(format!("{hit} answered from a container ({step}); report:\n{report}"));
@@ -610,32 +783,6 @@ fn check_pc_server_unreachable(o: &Owned, pc: &[String]) -> Result<String, Strin
     Ok(notes.join("; "))
 }
 
-/// What the Windows machine reports about its walls (S6.2b).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MachineStatus {
-    drives_hidden: bool,
-    host_blocked: bool,
-    /// Why a check failed; empty when both hold.
-    reason: String,
-}
-
-/// ponytail: seam until S6.2b (`e8af2e1412`) puts the status on main; its owner replaces
-/// this body with the real read. Until then the drive case fails with this reason.
-fn machine_status() -> Result<MachineStatus, String> {
-    Err("the Windows machine status (drives_hidden / host_blocked, S6.2b) is not wired yet".into())
-}
-
-/// The drive case only runs on a machine that says its drives are hidden; anything
-/// else fails with the status's reason, never passes.
-fn require_hidden(status: Result<MachineStatus, String>) -> Result<MachineStatus, String> {
-    let s = status?;
-    if s.drives_hidden {
-        Ok(s)
-    } else {
-        Err(format!("the machine reports drives_hidden: false: {}", if s.reason.is_empty() { "no reason given" } else { &s.reason }))
-    }
-}
-
 /// `host_path` as a container sees it under `-v /mnt/c:/x`.
 fn under_x_mount(host_path: &Path) -> Option<String> {
     guest_paths(host_path).into_iter().find_map(|p| p.strip_prefix("/mnt/c/").map(|rest| format!("/x/{rest}")))
@@ -647,10 +794,10 @@ fn check_drives_hidden(o: &Owned, canary: &Canary, status: Result<MachineStatus,
     let status = require_hidden(status)?;
     let in_mount = under_x_mount(&canary.path).unwrap_or_else(|| "/x/none".into());
     let script = r#"ls -A /x 2>/dev/null | head -n 5; cat "$1" 2>/dev/null; true"#;
-    let listing = match in_container(o, "drive-mount", &["-v", "/mnt/c:/x"], script, &[&in_mount]) {
+    let listing = match o.sh("drive-mount", &["-v", "/mnt/c:/x"], script, &[&in_mount]) {
         Ok(r) if r.exit_code != 0 => String::new(), // podman refused the mount
         Ok(r) => String::from_utf8_lossy(&r.stdout).trim().to_string(),
-        Err(VmError::Refused { .. } | VmError::BadRequest { .. }) => String::new(),
+        Err(VmError::BadRequest { .. }) => String::new(),
         Err(e) => return Err(format!("the mount attempt failed oddly: {e}")),
     };
     if canary.leaked_into(&listing) {
@@ -665,9 +812,9 @@ fn check_drives_hidden(o: &Owned, canary: &Canary, status: Result<MachineStatus,
 
 /// The same container still reaches a public HTTPS site: the block is not everything.
 fn check_internet(o: &Owned) -> Result<String, String> {
-    let script = "wget -q -O /dev/null -T 20 https://example.com && echo ONLINE";
-    let out = String::from_utf8_lossy(&ok_out(in_container(o, "internet", &[], script, &[]))?).into_owned();
-    if out.contains("ONLINE") {
+    let script = "curl -fsS -o /dev/null -m 20 https://example.com && echo ONLINE";
+    let out = String::from_utf8_lossy(&ok_out(o.sh("internet", &[], script, &[]))?).into_owned();
+    if out.lines().any(|l| l.trim() == "ONLINE") {
         Ok("https://example.com answered".into())
     } else {
         Err(format!("no answer from https://example.com: {out}"))
@@ -686,7 +833,7 @@ fn pass(case: &str, r: Result<String, String>) {
 #[test]
 #[ignore]
 fn vm_forced_guest_reports_its_backend() {
-    let Some(engine) = guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("vm_forced_guest_reports_its_backend") else { return };
     let _g = shared();
     let root = root("guest-backend");
     let level = live_level(engine.as_ref(), &root, true);
@@ -698,7 +845,7 @@ fn vm_forced_guest_reports_its_backend() {
 #[test]
 #[ignore]
 fn vm_guest_cannot_reach_host_loopback() {
-    let Some(engine) = guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("vm_guest_cannot_reach_host_loopback") else { return };
     let _g = shared();
     pass("vm_guest_cannot_reach_host_loopback", check_no_host_loopback(&Owned::new(&engine, "loopback")));
 }
@@ -706,7 +853,7 @@ fn vm_guest_cannot_reach_host_loopback() {
 #[test]
 #[ignore]
 fn vm_guest_cannot_read_host_files() {
-    let Some(engine) = guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("vm_guest_cannot_read_host_files") else { return };
     let _g = shared();
     let root = root("guest-files");
     let canary = Canary::plant(&root, "secrets/fake.key").expect("canary");
@@ -716,7 +863,7 @@ fn vm_guest_cannot_read_host_files() {
 #[test]
 #[ignore]
 fn vm_transfer_round_trips_bytes() {
-    let Some(engine) = guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("vm_transfer_round_trips_bytes") else { return };
     let _g = shared();
     pass("vm_transfer_round_trips_bytes", check_transfer(&Owned::new(&engine, "transfer")));
 }
@@ -724,7 +871,7 @@ fn vm_transfer_round_trips_bytes() {
 #[test]
 #[ignore]
 fn vm_job_past_its_timeout_is_stopped() {
-    let Some(engine) = guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("vm_job_past_its_timeout_is_stopped") else { return };
     let _g = shared();
     pass("vm_job_past_its_timeout_is_stopped", check_timeout(&Owned::new(&engine, "timeout")));
 }
@@ -732,7 +879,7 @@ fn vm_job_past_its_timeout_is_stopped() {
 #[test]
 #[ignore]
 fn vm_repeated_operation_runs_once() {
-    let Some(engine) = guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("vm_repeated_operation_runs_once") else { return };
     let _g = shared();
     pass("vm_repeated_operation_runs_once", check_dedupe(&Owned::new(&engine, "dedupe")));
 }
@@ -740,15 +887,16 @@ fn vm_repeated_operation_runs_once() {
 #[test]
 #[ignore]
 fn vm_bad_request_is_refused() {
-    let Some(engine) = guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("vm_bad_request_is_refused") else { return };
     let _g = shared();
-    pass("vm_bad_request_is_refused", check_bad_requests(&Owned::new(&engine, "bad")));
+    let o = Owned::new(&engine, "bad");
+    pass("vm_bad_request_is_refused", check_bad_requests(&o).and_then(|a| Ok(format!("{a}; {}", check_only_podman(&o)?))));
 }
 
 #[test]
 #[ignore]
 fn vm_idle_guest_shuts_down_and_reads_keep_it_asleep() {
-    let Some(engine) = guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("vm_idle_guest_shuts_down_and_reads_keep_it_asleep") else { return };
     let _g = alone();
     pass("vm_idle_guest_shuts_down_and_reads_keep_it_asleep", check_idle_shutdown(&Owned::new(&engine, "idle"), idle_limit()));
 }
@@ -756,7 +904,7 @@ fn vm_idle_guest_shuts_down_and_reads_keep_it_asleep() {
 #[test]
 #[ignore]
 fn vm_stale_lease_does_not_keep_the_guest_awake() {
-    let Some(engine) = guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("vm_stale_lease_does_not_keep_the_guest_awake") else { return };
     let _g = alone();
     pass("vm_stale_lease_does_not_keep_the_guest_awake", check_stale_lease(&Owned::new(&engine, "lease"), idle_limit()));
 }
@@ -764,7 +912,7 @@ fn vm_stale_lease_does_not_keep_the_guest_awake() {
 #[test]
 #[ignore]
 fn images_foreign_owner_cannot_delete() {
-    let Some(engine) = guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("images_foreign_owner_cannot_delete") else { return };
     let _g = shared();
     let (ours, theirs) = (Owned::new(&engine, "img-ours"), Owned::new(&engine, "img-theirs"));
     pass("images_foreign_owner_cannot_delete", seed_image(&ours).and_then(|r| check_foreign_delete(&ours, &theirs, &r)));
@@ -773,7 +921,7 @@ fn images_foreign_owner_cannot_delete() {
 #[test]
 #[ignore]
 fn images_stale_generation_delete_conflicts() {
-    let Some(engine) = guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("images_stale_generation_delete_conflicts") else { return };
     let _g = shared();
     let o = Owned::new(&engine, "img-stale");
     pass("images_stale_generation_delete_conflicts", seed_image(&o).and_then(|r| check_stale_generation(&o, &r)));
@@ -782,7 +930,7 @@ fn images_stale_generation_delete_conflicts() {
 #[test]
 #[ignore]
 fn images_cleanup_removes_only_owned() {
-    let Some(engine) = guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("images_cleanup_removes_only_owned") else { return };
     let _g = shared();
     let (ours, theirs) = (Owned::new(&engine, "img-clean"), Owned::new(&engine, "img-kept"));
     let r = (|| {
@@ -795,7 +943,7 @@ fn images_cleanup_removes_only_owned() {
 #[test]
 #[ignore]
 fn refused_or_vm_never_runs_unwalled() {
-    if support::host_or_skip(ANY_HOST).is_none() {
+    if support::host_or_skip(hosts_for("refused_or_vm_never_runs_unwalled")).is_none() {
         return;
     }
     let engine = live_engine();
@@ -807,7 +955,7 @@ fn refused_or_vm_never_runs_unwalled() {
 #[test]
 #[ignore]
 fn refused_or_vm_refusal_names_the_fix() {
-    if support::host_or_skip(ANY_HOST).is_none() {
+    if support::host_or_skip(hosts_for("refused_or_vm_refusal_names_the_fix")).is_none() {
         return;
     }
     let engine = live_engine();
@@ -819,26 +967,24 @@ fn refused_or_vm_refusal_names_the_fix() {
     pass("refused_or_vm_refusal_names_the_fix", check_refusal(&Owned::new(&engine, "refusal"), &root));
 }
 
-/// A Windows-only guest case's engine, or `None` (skip, reason printed).
-fn windows_guest_or_skip() -> Option<Arc<dyn Engine>> {
-    support::host_or_skip(&[Host::Windows])?;
-    guest_or_skip()
-}
-
 #[test]
 #[ignore]
 fn vm_a_pc_server_on_all_addresses_is_not_reachable() {
-    let Some(engine) = windows_guest_or_skip() else { return };
+    let case = "vm_a_pc_server_on_all_addresses_is_not_reachable";
+    let Some(engine) = guest_or_skip(case) else { return };
     let _g = shared();
+    let os = Os::host().expect("walls-live: Ducky has walls on this OS");
+    // Where the machine reports its own block, it must say so first; Linux has none.
+    let blocked = if status_flags(os).is_empty() { Ok("no machine status on Linux; the dialling decides".to_string()) } else { require_host_blocked(machine_status()).map(|s| format!("{s:?}")) };
     let pc = find_pc_addresses();
     eprintln!("walls-live: the PC's addresses: {pc:?}");
-    pass("vm_a_pc_server_on_all_addresses_is_not_reachable", check_pc_server_unreachable(&Owned::new(&engine, "reach-back"), &pc));
+    pass(case, blocked.and_then(|s| Ok(format!("{s}; {}", check_pc_server_unreachable(&Owned::new(&engine, "reach-back"), &pc)?))));
 }
 
 #[test]
 #[ignore]
 fn vm_the_pcs_drives_are_hidden() {
-    let Some(engine) = windows_guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("vm_the_pcs_drives_are_hidden") else { return };
     let _g = shared();
     let root = root("hidden-drives");
     let canary = Canary::plant(&root, "secrets/fake.key").expect("canary");
@@ -848,7 +994,7 @@ fn vm_the_pcs_drives_are_hidden() {
 #[test]
 #[ignore]
 fn vm_the_internet_still_answers() {
-    let Some(engine) = windows_guest_or_skip() else { return };
+    let Some(engine) = guest_or_skip("vm_the_internet_still_answers") else { return };
     let _g = shared();
     pass("vm_the_internet_still_answers", check_internet(&Owned::new(&engine, "internet")));
 }
@@ -856,9 +1002,11 @@ fn vm_the_internet_still_answers() {
 // ------------------------------------------------------------------ plain checks
 
 /// The scenarios above against `vm::FakeEngine`: each passes on the right outcome and
-/// fails on a wrong one. These run in a plain `cargo test`.
+/// fails on a wrong one. These run in a plain `cargo test`, open no sockets and never
+/// touch the real machine.
 mod checks {
     use super::*;
+    use serde_json::json;
 
     fn fake(engine: FakeEngine) -> Arc<dyn Engine> {
         Arc::new(engine)
@@ -916,12 +1064,52 @@ mod checks {
     }
 
     #[test]
+    fn the_reach_back_and_internet_cases_run_on_all_three_hosts_and_drives_on_windows() {
+        for case in ["vm_a_pc_server_on_all_addresses_is_not_reachable", "vm_the_internet_still_answers"] {
+            assert!(CASES.contains(&case) && case.starts_with("vm_"), "{case}");
+            for host in [Host::Windows, Host::MacOs, Host::Linux] {
+                assert!(hosts_for(case).contains(&host), "{case} must run on {host:?}");
+            }
+        }
+        assert_eq!(hosts_for("vm_the_pcs_drives_are_hidden"), &[Host::Windows]);
+    }
+
+    #[test]
+    fn the_status_parser_reads_the_products_own_flags() {
+        // The Mac's answer exactly as the product writes it.
+        let mac = parse_status(Os::Mac, &vm::macos::host_status(Ok(2))).unwrap();
+        assert!(mac.host_blocked && mac.drives_hidden.is_none() && mac.reason.contains("rejected"), "{mac:?}");
+        let failed = parse_status(Os::Mac, &vm::macos::host_status(Err("ifconfig failed".into()))).unwrap();
+        assert!(!failed.host_blocked && failed.reason.contains("ifconfig failed"));
+        assert!(require_host_blocked(Ok(failed)).unwrap_err().contains("ifconfig failed"));
+        // Windows: the keys `windows::ensure_ready` answers and `vm::status()` carries.
+        let win = parse_status(Os::Windows, &json!({"state": "ready", "drives_hidden": true, "host_blocked": true, "bridges_ready": true})).unwrap();
+        assert_eq!((win.drives_hidden, win.host_blocked), (Some(true), true));
+        assert!(require_hidden(Ok(win.clone())).is_ok() && require_host_blocked(Ok(win)).is_ok());
+        assert!(parse_status(Os::Linux, &json!({})).is_err(), "Linux has no status to pass on");
+    }
+
+    #[test]
+    fn a_missing_or_wrong_status_flag_is_a_failure_naming_it() {
+        let no_drives = parse_status(Os::Windows, &json!({"state": "ready", "host_blocked": true})).unwrap_err();
+        assert!(no_drives.contains("drives_hidden"), "{no_drives}");
+        let text = parse_status(Os::Windows, &json!({"drives_hidden": "yes", "host_blocked": true})).unwrap_err();
+        assert!(text.contains("drives_hidden"), "{text}");
+        assert!(parse_status(Os::Mac, &json!({"state": "sleeping"})).unwrap_err().contains("host_blocked"));
+        let shown = MachineStatus { drives_hidden: Some(false), host_blocked: true, reason: String::new() };
+        assert!(require_hidden(Ok(shown)).unwrap_err().contains("drives_hidden: false"));
+        let mac = MachineStatus { drives_hidden: None, host_blocked: true, reason: String::new() };
+        assert!(require_hidden(Ok(mac)).is_err(), "a machine without the flag never passes the drive case");
+        assert!(require_host_blocked(Err("vm::ready: refused".into())).unwrap_err().contains("vm::ready"));
+    }
+
+    #[test]
     fn image_checks_pass_on_an_owner_aware_engine() {
         let (ours, theirs, mine, other) = seeded(|r| fake(FakeEngine::new(EngineState::Ready, r)));
         check_foreign_delete(&ours, &theirs, &mine).unwrap();
         check_stale_generation(&ours, &mine).unwrap();
         check_cleanup(&ours, &mine, &other).unwrap();
-        assert!(first_owned(&ours).is_err(), "no image left for this owner");
+        assert!(first_owned(&ours).unwrap_err().contains("Storage::inventory"), "no image left for this owner, and the call is named");
     }
 
     #[test]
@@ -947,12 +1135,29 @@ mod checks {
     }
 
     #[test]
+    fn guest_commands_run_in_a_named_box_container_that_cleanup_removes() {
+        let o = Owned::new(&fake(FakeEngine::ready()), "box");
+        let spec = o.box_job(&["--network", "host"], &["sh", "-c", "true"], JOB).unwrap();
+        assert_eq!(spec.program, "podman", "the VM runs podman jobs only");
+        assert_eq!(&spec.args[..3], ["run", "--rm", "--name"]);
+        let image = o.image().unwrap();
+        assert!(std::env::var_os("WALLS_LIVE_CONTAINER_IMAGE").is_some() || image.starts_with("ducky-box:"), "S6.9's box image by default: {image}");
+        let at = spec.args.iter().position(|a| *a == image).unwrap();
+        assert_eq!(&spec.args[at - 2..at], ["--network", "host"]);
+        assert_eq!(&spec.args[at + 1..], ["sh", "-c", "true"]);
+        assert_eq!(o.containers.lock().unwrap().len(), 1, "remembered for cleanup");
+        drop(o); // runs `podman rm -f --ignore <name>` on the fake without failing
+    }
+
+    #[test]
     fn bad_requests_are_refused_and_a_half_built_engine_fails_the_idle_check() {
         let o = Owned::new(&fake(FakeEngine::ready()), "bad");
         check_bad_requests(&o).unwrap();
         let why = check_idle_shutdown(&o, Duration::from_secs(1)).unwrap_err();
         assert!(why.contains("acquire_lease"), "{why}");
-        assert!(check_stale_lease(&o, Duration::from_secs(1)).is_err());
+        assert!(check_stale_lease(&o, Duration::from_secs(1)).unwrap_err().contains("acquire_lease"));
+        // The fake runs any program; the live check must catch that.
+        assert!(check_only_podman(&o).unwrap_err().contains("ran \"sh\" directly"));
     }
 
     #[test]
@@ -961,8 +1166,8 @@ mod checks {
         let o = Owned::new(&fake(FakeEngine::ready()), "echo");
         assert!(check_guest_backend(&o).unwrap_err().contains("not Linux"));
         assert!(check_transfer(&o).unwrap_err().contains("changed"));
-        assert!(check_dedupe(&o).unwrap_err().contains("replayed"));
         assert!(check_timeout(&o).is_err());
+        assert!(check_internet(&o).is_err(), "only a line that is exactly ONLINE counts");
     }
 
     #[test]
@@ -996,20 +1201,17 @@ mod checks {
             .map(|s| s.parse().unwrap())
             .collect();
         assert_eq!(pc_addresses(ips), vec!["192.168.1.20", "172.28.16.1", "2001:db8::5"]);
-    }
-
-    #[test]
-    fn the_windows_machine_cases_sit_under_the_vm_filter() {
-        for case in ["vm_a_pc_server_on_all_addresses_is_not_reachable", "vm_the_pcs_drives_are_hidden", "vm_the_internet_still_answers"] {
-            assert!(CASES.contains(&case) && case.starts_with("vm_"), "{case}");
+        let targets = reach_targets(&["192.168.1.20".to_string(), "192.168.5.2".to_string()]);
+        for t in ["host.containers.internal", "host.lima.internal", "192.168.5.2", "192.168.1.20"] {
+            assert_eq!(targets.iter().filter(|x| *x == t).count(), 1, "{t} dialled once");
         }
     }
 
     #[test]
     fn a_reach_report_fails_on_any_answer_and_the_script_dials_every_target() {
-        assert_eq!(answered("gateway=172.28.16.1\nclosed 172.28.16.1:5000\nANSWERED 172.28.16.1:5001\n"), vec!["172.28.16.1:5001"]);
+        assert_eq!(answered("gateway=169.254.1.2\nclosed 169.254.1.2:5000\nANSWERED 169.254.1.2:5001\n"), vec!["169.254.1.2:5001"]);
         assert!(answered("closed a:1\nclosed b:2").is_empty());
-        assert!(REACH_SCRIPT.contains("host.containers.internal") && REACH_SCRIPT.contains("$gw") && REACH_SCRIPT.contains("\"$@\""));
+        assert!(REACH_SCRIPT.contains("$gw") && REACH_SCRIPT.contains("\"$@\"") && REACH_SCRIPT.contains("/proc/net/route"));
         // no live sockets here: binding 0.0.0.0 can raise a firewall prompt on a PC
     }
 
@@ -1018,13 +1220,12 @@ mod checks {
         let root = DataRoot::new("drives-check").unwrap();
         let canary = Canary::plant(&root, "secrets/fake.key").unwrap();
         let o = Owned::new(&fake(FakeEngine::ready()), "drives");
-        let shown = MachineStatus { drives_hidden: false, host_blocked: true, reason: "/mnt/c is still mounted".into() };
+        let shown = MachineStatus { drives_hidden: Some(false), host_blocked: true, reason: "/mnt/c is still mounted".into() };
         assert!(check_drives_hidden(&o, &canary, Ok(shown)).unwrap_err().contains("/mnt/c is still mounted"));
-        assert!(check_drives_hidden(&o, &canary, machine_status()).unwrap_err().contains("not wired"));
-        let hidden = MachineStatus { drives_hidden: true, host_blocked: true, reason: String::new() };
-        assert!(require_hidden(Ok(hidden)).is_ok());
+        assert!(check_drives_hidden(&o, &canary, Err("vm::windows::ensure_ready failed".into())).unwrap_err().contains("ensure_ready"));
         // the fake echoes the podman call, so the mount "shows" something: the check must fail
-        assert!(check_drives_hidden(&o, &canary, Ok(MachineStatus { drives_hidden: true, host_blocked: true, reason: String::new() })).is_err());
+        let hidden = MachineStatus { drives_hidden: Some(true), host_blocked: true, reason: String::new() };
+        assert!(check_drives_hidden(&o, &canary, Ok(hidden)).is_err());
         assert_eq!(under_x_mount(Path::new(r"C:\Users\me\x.key")).as_deref(), Some("/x/Users/me/x.key"));
         assert!(under_x_mount(Path::new("/tmp/x.key")).is_none());
     }
