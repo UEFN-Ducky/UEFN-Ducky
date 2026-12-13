@@ -83,6 +83,18 @@ fn label<'a>(labels: &'a Value, key: &str) -> &'a str {
     labels[key].as_str().unwrap_or_default()
 }
 
+/// A health check's answer from podman's status text: `Up 3 minutes (healthy)` → true,
+/// `(unhealthy)` → false, no check or still starting → None.
+fn health(status: &str) -> Value {
+    if status.contains("(unhealthy)") {
+        json!(false)
+    } else if status.contains("(healthy)") {
+        json!(true)
+    } else {
+        Value::Null
+    }
+}
+
 /// `podman ps -a --format json` as inventory rows (kind `service`). Only vetted fields
 /// go into `detail`: never environment, mounts or the full label set.
 pub fn parse_ps(text: &str) -> Result<Vec<Row>, String> {
@@ -108,6 +120,13 @@ pub fn parse_ps(text: &str) -> Result<Vec<Row>, String> {
                 "ports": ports, "networks": c["Networks"].as_array().cloned().unwrap_or_default(), "created": c["Created"].as_f64().unwrap_or(0.0),
                 "project": label(labels, "com.docker.compose.project"), "service": label(labels, "com.docker.compose.service"),
                 "cluster": cluster, "box": !label(labels, "ducky.box").is_empty() || name.starts_with("ducky-box"),
+                // For the baseline (`inventory::services`): health from the status text, restarts,
+                // start time, a revision label and config-hash labels (never env or other labels).
+                "health": health(c["Status"].as_str().unwrap_or_default()), "restarts": c["Restarts"].as_u64().unwrap_or(0),
+                "started": c["StartedAt"].as_u64().unwrap_or(0), "revision": label(labels, "ducky.revision"),
+                "config": labels.as_object().into_iter().flatten()
+                    .filter(|(k, _)| k.starts_with("ducky.config.") || k.ends_with("config-hash"))
+                    .map(|(k, v)| json!([k, v.as_str().unwrap_or_default()])).collect::<Vec<_>>(),
             });
             Row {
                 id: c["Id"].as_str().unwrap_or(&name).to_string(),

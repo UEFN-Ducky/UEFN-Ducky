@@ -155,6 +155,58 @@ fn shared_in(slot: &std::sync::OnceLock<Arc<Inventory>>, engine: impl FnOnce() -
     Some(slot.get_or_init(|| Inventory::new(probe, KINDS, system_clock())).clone())
 }
 
+/// Every owned service as the shared inventory last listed it, for the baseline monitor
+/// (`resource_control::Sources.services`). Reads the cache only: no engine call, nothing
+/// woken. No engine, or nothing listed yet: an empty list.
+pub fn services() -> Vec<super::resource_control::Service> {
+    shared().map(|inv| services_of(&inv)).unwrap_or_default()
+}
+
+fn services_of(inv: &Inventory) -> Vec<super::resource_control::Service> {
+    let Some(snap) = inv.snapshot("service") else { return Vec::new() };
+    let now_s = (inv.clock)() / 1000;
+    snap.rows
+        .iter()
+        .filter_map(|r| {
+            let d: serde_json::Value = serde_json::from_str(&r.detail).ok()?;
+            if r.owner_chat.is_empty() || d["box"] == true || d["infra"] == true {
+                return None;
+            }
+            let s = |k: &str| d[k].as_str().unwrap_or_default().to_string();
+            let project = [s("project"), s("pod"), s("cluster")].into_iter().find(|p| !p.is_empty()).unwrap_or_default();
+            let service = if s("service").is_empty() { r.name.clone() } else { s("service") };
+            let started = d["started"].as_u64().unwrap_or(0);
+            // Only a current listing says it runs; a saved row is never reported running.
+            let running = snap.live && r.state == "running";
+            Some(super::resource_control::Service {
+                owner: r.owner_chat.clone(),
+                project,
+                service,
+                row: r.name.clone(),
+                running,
+                restarting: snap.live && r.state == "restarting",
+                healthy: d["health"].as_bool(),
+                up_secs: if running && started > 0 { now_s.saturating_sub(started) } else { 0 },
+                // A `ducky.revision` label when the owner set one, else the container id: a
+                // recreated container is a new revision.
+                revision: if s("revision").is_empty() { r.id.clone() } else { s("revision") },
+                image: s("image"),
+                // ponytail: `podman ps` holds no caps; resource_control's own cgroup read has them.
+                memory_mb: 0,
+                cpus: 0.0,
+                config: d["config"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string())))
+                    .collect(),
+                ports: d["ports"].as_array().into_iter().flatten().filter_map(|p| p.as_u64().map(|n| n as u16)).collect(),
+                seq: snap.revision,
+            })
+        })
+        .collect()
+}
+
 /// True when the engine answers without being started.
 pub fn awake(state: &EngineState) -> bool {
     matches!(state, EngineState::Ready | EngineState::Starting)
@@ -707,6 +759,67 @@ pub(crate) mod tests {
         let weak = Arc::downgrade(&inv);
         drop(inv);
         assert!(wait_until(|| weak.upgrade().is_none()), "dropping the last Arc frees the inventory");
+    }
+
+    const SERVICES_PS: &str = r#"[
+      {"Id":"c-web","Names":["shop-web-1"],"Image":"localhost/shop:latest","State":"running","Status":"Up 10 minutes (healthy)",
+       "StartedAt":400,"Restarts":0,"Created":300,
+       "Labels":{"ducky.chat":"chat-1","com.docker.compose.project":"shop","com.docker.compose.service":"web",
+                 "com.docker.compose.config-hash":"abc123","DB_PASSWORD":"hunter2"},
+       "Ports":[{"host_port":8080,"range":1}]},
+      {"Id":"c-api","Names":["api"],"Image":"python:3.12","State":"exited","Status":"Exited (0)","Labels":{"ducky.chat":"chat-2","ducky.revision":"7"}},
+      {"Id":"c-box","Names":["ducky-box-chat-1"],"Image":"ducky-box","State":"running","Labels":{"ducky.chat":"chat-1","ducky.box":"1"}}
+    ]"#;
+
+    fn with_services(engine: EngineState) -> (Arc<Inventory>, Arc<FakeProbe>) {
+        let (inv, probe, _) = setup(engine, 0);
+        *probe.rows.lock().unwrap() = crate::sandbox::rows::parse_ps(SERVICES_PS).unwrap();
+        inv.refresh("service");
+        (inv, probe)
+    }
+
+    #[test]
+    fn a_cached_service_row_becomes_a_service() {
+        let (inv, probe) = with_services(EngineState::Ready);
+        let calls = probe.calls();
+        let all = services_of(&inv);
+        assert_eq!(probe.calls(), calls, "reads the cache only");
+        assert_eq!(all.len(), 2, "the VM box is not a service");
+        let web = all.iter().find(|s| s.service == "web").unwrap();
+        assert_eq!((web.owner.as_str(), web.project.as_str(), web.row.as_str()), ("chat-1", "shop", "shop-web-1"));
+        assert!(web.running && !web.restarting);
+        assert_eq!(web.healthy, Some(true));
+        assert_eq!(web.up_secs, 600);
+        assert_eq!(web.image, "localhost/shop:latest");
+        assert_eq!(web.revision, "c-web");
+        assert_eq!(web.ports, vec![8080]);
+        assert_eq!(web.config, vec![("com.docker.compose.config-hash".to_string(), "abc123".to_string())]);
+        assert!(!format!("{all:?}").contains("hunter2"), "other labels never leave");
+        assert_eq!(web.seq, inv.snapshot("service").unwrap().revision);
+    }
+
+    #[test]
+    fn a_cold_cache_gives_no_services_and_probes_nothing() {
+        let (inv, probe, _) = setup(EngineState::Ready, 0);
+        *probe.rows.lock().unwrap() = crate::sandbox::rows::parse_ps(SERVICES_PS).unwrap();
+        assert!(services_of(&inv).is_empty());
+        assert_eq!(probe.calls(), 0);
+        let (asleep, probe) = with_services(EngineState::Sleeping);
+        assert!(services_of(&asleep).is_empty(), "a sleeping engine was never listed");
+        assert_eq!(probe.calls(), 0);
+    }
+
+    #[test]
+    fn another_chats_service_keeps_its_own_owner() {
+        let (inv, _) = with_services(EngineState::Ready);
+        let api = services_of(&inv).into_iter().find(|s| s.row == "api").unwrap();
+        assert_eq!(api.owner, "chat-2");
+        assert_eq!((api.project.as_str(), api.service.as_str()), ("", "api"));
+        assert!(!api.running);
+        assert_eq!(api.revision, "7");
+        assert_eq!(api.healthy, None);
+        inv.set_engine(EngineState::Sleeping);
+        assert!(services_of(&inv).iter().all(|s| !s.running), "a saved row is never reported running");
     }
 
     #[test]
