@@ -21,6 +21,7 @@ pub mod gitops;
 pub mod http;
 pub mod inspect;
 pub mod inventory;
+pub mod local_servers;
 pub mod logs;
 pub mod mcp;
 pub mod network_view;
@@ -63,7 +64,7 @@ const HTTP_MAX: usize = 200_000;
 const OUTPUT_PAGE: usize = 20_000;
 const MAX_BACKGROUND_RUNS: usize = 50;
 const DEFAULT_MEMORY_MB: f64 = 4096.0;
-const CALLS: [&str; 16] = ["open", "run", "launch", "look", "stop", "clear", "http", "status", "fetch", "clone", "worktree", "setup", "mcp", "relaunch", "output", "ports"];
+const CALLS: [&str; 17] = ["open", "run", "launch", "look", "stop", "clear", "http", "status", "fetch", "clone", "worktree", "setup", "mcp", "relaunch", "output", "ports", "allow_local"];
 
 fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -574,6 +575,9 @@ async fn picture(api: &Arc<Api>, conv_id: &str, win: capture::Window) -> Value {
 /// Stop the chat's programs, remove its worktrees, delete its sandbox folder.
 async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     programs::stop(conv_id, 0).await;
+    // First: a clear that fails later still leaves no Allow behind (off is the safe side).
+    let cid = conv_id.to_string();
+    blocking(move || local_servers::forget(&cid)).await?;
     // Its background runs end first: one that finished mid-delete wrote its record into the
     // folder and the delete failed (seen on CI Macs). Each run records, then says it is done.
     let running = |cid: &str| -> Vec<String> { locked(&BACKGROUND).iter().filter(|(_, run)| run.conv_id == cid && run.result.is_none()).map(|(id, _)| id.clone()).collect() };
@@ -670,12 +674,32 @@ async fn status(conv_id: &str) -> Result<Value, String> {
             .collect();
         let size = size_of(&cid);
         let from = pictures.len().saturating_sub(8);
-        Ok(json!({
+        let out = json!({
             "ok": true, "exists": true, "path": sandbox.to_string_lossy(), "size_mb": mb(size), "size_warning": size > paths::SIZE_WARN_BYTES,
             "programs": progs, "events": events, "pictures": pictures[from..],
-        }))
+        });
+        Ok(with_local_servers(out, local_servers::allowed(&cid)))
     })
     .await?
+}
+
+/// `local_servers` on a status or walls answer; allowed: the weaker-walls reason (S3.13).
+pub fn with_local_servers(mut out: Value, open: bool) -> Value {
+    out["local_servers"] = json!(open);
+    if open {
+        out["walls_why"] = json!(local_servers::WHY_OPEN);
+    }
+    out
+}
+
+/// The one read of the person's Allow that the Windows rules (`win_rules(.., local_servers)`)
+/// and the relay (`relay::Walls::Native`) both take, so the two can't disagree.
+pub fn native_walls(conv_id: &str) -> (bool, relay::Walls) {
+    native_walls_for(local_servers::allowed(conv_id))
+}
+
+fn native_walls_for(open: bool) -> (bool, relay::Walls) {
+    (open, relay::Walls::Native { loopback_open: open })
 }
 
 /// The latest launch event of each app name, in the order the names first launched.
@@ -947,6 +971,17 @@ async fn sandbox_open_folder(_api: Arc<Api>, args: Fields) -> Result<Value, Stri
     Ok(json!({"ok": true, "path": folder.to_string_lossy()}))
 }
 
+/// The person's own switch for local servers (S3.13): this PC's panel only, never an agent
+/// tool; an agent's call gets `local_servers::request` (dispatch's `allow_local`).
+async fn walls_allow_local(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let conv_id = match paths::valid_conv(&text(&args, "conv_id")) {
+        Ok(cid) => cid,
+        Err(error) => return Ok(fail(error)),
+    };
+    let on = crate::store::pyjson::truthy(args.get("on").unwrap_or(&Value::Null));
+    Ok(blocking(move || local_servers::set(&conv_id, on)).await?.unwrap_or_else(fail))
+}
+
 /// This area's methods, by their names in `api_contract.json` (all `OFF_PC_DENY`).
 pub fn methods() -> HashMap<&'static str, Method> {
     macro_rules! table {
@@ -962,6 +997,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         sandbox_relaunch,
         sandbox_status,
         sandbox_stop_program,
+        walls_allow_local,
     }
 }
 
@@ -1032,6 +1068,41 @@ mod tests {
         assert_eq!(sig.len(), 32);
         assert_eq!(url, format!("http://127.0.0.1:4199/chat-attachments/~{sig}/c1/shot.png"));
         assert_eq!(url.trim_start_matches("http://127.0.0.1:4199"), crate::sources::known::signed_path_with(Some("s3cret"), "chat-attachments", "c1/shot.png", "c1/shot.png"));
+    }
+
+    #[test]
+    fn the_rules_and_the_relay_get_the_same_flag() {
+        for open in [false, true] {
+            let (rules, relay_walls) = native_walls_for(open);
+            assert_eq!(rules, open);
+            assert_eq!(relay_walls, relay::Walls::Native { loopback_open: rules });
+        }
+        // Allowed: the relay reaches the port directly; not allowed on Windows: refused with the fix.
+        assert_eq!(relay::way(native_walls_for(true).1, true), Ok(relay::Way::Direct));
+        assert_eq!(relay::way(native_walls_for(false).1, true), Err(relay::NO_NATIVE_RELAY.to_string()));
+    }
+
+    #[test]
+    fn status_shows_the_allow_and_the_weaker_walls_reason() {
+        let open = with_local_servers(json!({"ok": true}), true);
+        assert_eq!((&open["local_servers"], &open["walls_why"]), (&json!(true), &json!(local_servers::WHY_OPEN)));
+        let shut = with_local_servers(json!({"ok": true}), false);
+        assert_eq!(shut["local_servers"], false);
+        assert!(shut.get("walls_why").is_none());
+    }
+
+    // ponytail: uses the real `sandbox-local-servers.json` (app_data_dir has no test redirect on
+    // Windows) with a throwaway chat id it removes again; a lost entry only turns an Allow off.
+    #[tokio::test]
+    async fn a_cleared_sandbox_forgets_its_allow() {
+        let conv = format!("chat-allow-{}", crate::api::uuid4());
+        let base = std::env::temp_dir().join(format!("ducky-box-allow-{conv}"));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(base.join("data"))), HashMap::new());
+        local_servers::set(&conv, true).unwrap();
+        assert!(local_servers::allowed(&conv));
+        let _ = clear(&api, &conv).await;
+        assert!(!local_servers::allowed(&conv), "clearing the sandbox drops its Allow");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

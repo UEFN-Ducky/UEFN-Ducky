@@ -47,7 +47,7 @@ macro_rules! routes {
 }
 
 /// Every call by name; `CALLS` in `mod.rs` lists the same names.
-pub static TABLE: [Route; 16] = routes! {
+pub static TABLE: [Route; 17] = routes! {
     "open" => Lifecycle, open;
     "status" => Lifecycle, status;
     "clear" => Lifecycle, clear;
@@ -64,6 +64,7 @@ pub static TABLE: [Route; 16] = routes! {
     "worktree" => Service, worktree;
     "setup" => Service, setup;
     "mcp" => Service, mcp_call;
+    "allow_local" => Lifecycle, allow_local;
 };
 
 pub fn find(name: &str) -> Option<&'static Route> {
@@ -167,6 +168,12 @@ fn relaunch<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answe
 
 // The plugin host's owned_ports (Browser tools) asks here: Rust launches the programs, so
 // Python's own list is empty and every sandbox page was refused (Dec 13 2026).
+/// An agent asking for local servers (S3.13): always the person's answer, never a switch and
+/// never an Allow card; any `on` argument is ignored. The switch is the panel's `walls_allow_local`.
+fn allow_local<'a>(_api: &'a Arc<Api>, conv_id: &'a str, _args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move { Ok(super::local_servers::request(conv_id)) })
+}
+
 fn ports<'a>(_api: &'a Arc<Api>, conv_id: &'a str, _args: &'a Fields) -> Answer<'a> {
     Box::pin(async move { Ok(json!({"ok": true, "ports": super::owned_ports(conv_id).await})) })
 }
@@ -228,9 +235,27 @@ mod tests {
     #[test]
     fn every_panel_method_is_still_registered() {
         let methods = super::super::methods();
-        for name in ["sandbox_apps", "sandbox_call", "sandbox_delete", "sandbox_open_folder", "sandbox_relaunch", "sandbox_status", "sandbox_stop_program"] {
+        for name in ["sandbox_apps", "sandbox_call", "sandbox_delete", "sandbox_open_folder", "sandbox_relaunch", "sandbox_status", "sandbox_stop_program", "walls_allow_local"] {
             assert!(methods.contains_key(name), "{name} is gone from methods()");
         }
+    }
+
+    #[test]
+    fn the_allow_is_a_panel_method_and_not_a_tool() {
+        assert!(super::super::methods().contains_key("walls_allow_local"), "the person's switch is a panel method");
+        assert!(find("walls_allow_local").is_none(), "no call path reaches the switch");
+        assert!(find("allow_local").is_some_and(|route| route.run.is_some()), "an agent's ask has its own answer");
+    }
+
+    #[tokio::test]
+    async fn an_agent_asking_gets_the_person_answer() {
+        let api = api();
+        let conv = format!("chat-dispatch-allow-{}", crate::api::uuid4());
+        let args = Fields::from_iter([("on".to_string(), json!(true)), ("local_servers".to_string(), json!(true))]);
+        let out = route(&api, "allow_local", &conv, &args).await;
+        assert_eq!(out, super::super::local_servers::request(&conv));
+        assert_eq!(out["needs"], "person");
+        assert!(!super::super::local_servers::allowed(&conv), "an agent's call never switches it on");
     }
 
     #[test]
