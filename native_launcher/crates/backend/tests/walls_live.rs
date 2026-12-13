@@ -34,7 +34,8 @@
 mod support;
 // #[path = "walls_live/native.rs"] mod native;
 // #[path = "walls_live/tools.rs"] mod tools;
-// #[path = "walls_live/guests.rs"] mod guests;
+#[path = "walls_live/guests.rs"]
+mod guests;
 // #[path = "walls_live/services.rs"] mod services;
 // #[path = "walls_live/caps.rs"] mod caps;
 // #[path = "walls_live/loops.rs"] mod loops;
