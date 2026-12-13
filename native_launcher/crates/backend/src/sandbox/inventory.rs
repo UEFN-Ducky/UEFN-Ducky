@@ -181,7 +181,7 @@ fn shared_in(slot: &std::sync::OnceLock<Arc<Inventory>>, engine: impl FnOnce() -
     }
     let engine: Arc<dyn vm::Engine> = Arc::from(engine()?);
     // The install-wide owner `vm::guest` uses for its own podman calls.
-    let probe = Arc::new(PodmanProbe::new(engine, vm::OwnerKey::new("ducky", "box")));
+    let probe = Arc::new(PodmanProbe::new(engine, vm::OwnerKey::new("ducky", "box")).with_clusters(vm::cluster::list));
     Some(slot.get_or_init(|| Inventory::new(probe, KINDS, system_clock())).clone())
 }
 
@@ -233,6 +233,94 @@ fn services_of(inv: &Inventory) -> Vec<super::resource_control::Service> {
                 ports: d["ports"].as_array().into_iter().flatten().filter_map(|p| p.as_u64().map(|n| n as u16)).collect(),
                 seq: snap.revision,
             })
+        })
+        .collect()
+}
+
+/// One owned group in the cache: (chat, name, kind word from `chat_rows`, its containers as
+/// `(service, container)`). A cluster known only from the registry measures its node container.
+fn groups(inv: &Inventory) -> Vec<(String, String, String, Vec<(String, String)>)> {
+    let mut out: Vec<(String, String, String, Vec<(String, String)>)> = super::rows::chat_rows(inv)
+        .iter()
+        .map(|r| {
+            let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+            let parts = if r["kind"] == "container" {
+                vec![(String::new(), s(&r["container"]))]
+            } else {
+                r["services"].as_array().into_iter().flatten().map(|svc| (s(&svc["name"]), s(&svc["container"]))).collect()
+            };
+            (s(&r["conv_id"]), s(&r["name"]), s(&r["kind"]), parts)
+        })
+        .collect();
+    for c in inv.snapshot("cluster").map(|s| s.rows).unwrap_or_default() {
+        if !out.iter().any(|(_, name, kind, _)| kind == "cluster" && *name == c.name) {
+            let node = format!("{}-control-plane", c.name);
+            out.push((c.owner_chat, c.name, "cluster".into(), vec![(String::new(), node)]));
+        }
+    }
+    out
+}
+
+/// Every owned container, stack (or pod) and cluster in the cache, for the watchdog
+/// (`resource_control::Sources.watched`). Cache only: no engine call, no timer, nothing woken.
+pub fn watched() -> Vec<super::watchdog::Watched> {
+    shared().map(|inv| watched_of(&inv)).unwrap_or_default()
+}
+
+fn watched_of(inv: &Inventory) -> Vec<super::watchdog::Watched> {
+    use super::stats::{Measure, Target};
+    use super::watchdog::{Kind, Watched};
+    groups(inv)
+        .into_iter()
+        .map(|(chat, name, kind, parts)| {
+            let (word, kind) = match kind.as_str() {
+                "container" => ("container", Kind::Container),
+                "cluster" => ("cluster", Kind::Cluster),
+                _ => ("stack", Kind::Container), // a compose stack or a kube pod: all its containers
+            };
+            Watched {
+                target: Target {
+                    name,
+                    kind: word.into(),
+                    sandbox: chat,
+                    measure: Measure::Containers(parts.into_iter().map(|(_, c)| c).collect()),
+                    // ponytail: caps live in the limits store, not the cache; resource_control merges them.
+                    limit_mb: None,
+                },
+                kind,
+                cpus: None,
+                held_by_os: false,
+            }
+        })
+        .collect()
+}
+
+/// One chat's containers, stack services (`stack/service`) and clusters in the cache, for
+/// `sandbox_limits` (`resource_control::Sources.limit_rows`). Cache only.
+pub fn limit_rows(chat: &str) -> Vec<super::vm::limits::Row> {
+    shared().map(|inv| limit_rows_of(&inv, chat)).unwrap_or_default()
+}
+
+fn limit_rows_of(inv: &Inventory, chat: &str) -> Vec<super::vm::limits::Row> {
+    use super::vm::limits::{HeldBy, Row as LimitRow, RowKind};
+    let row = |name: String, kind: RowKind, container: String| LimitRow {
+        name,
+        kind,
+        memory_mb: 0,
+        cpus: 0.0,
+        used_mb: 0,
+        held_by: HeldBy::Ducky,
+        container: Some(container),
+    };
+    groups(inv)
+        .into_iter()
+        .filter(|(owner, ..)| !chat.is_empty() && owner == chat)
+        .flat_map(|(_, name, kind, parts)| -> Vec<LimitRow> {
+            match kind.as_str() {
+                "container" => parts.into_iter().map(|(_, c)| row(c.clone(), RowKind::Container, c)).collect(),
+                "cluster" => parts.into_iter().take(1).map(|(_, c)| row(name.clone(), RowKind::Cluster, c)).collect(),
+                _ => parts.into_iter().map(|(svc, c)| row(format!("{name}/{svc}"), RowKind::Service, c)).collect(),
+            }
         })
         .collect()
 }
@@ -915,6 +1003,72 @@ pub(crate) mod tests {
         let rows = inv.refresh("cluster").unwrap().rows;
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!((rows[0].owner_chat.as_str(), rows[0].state.as_str()), ("chat-1", "stopped"));
+    }
+
+    const WATCH_PS: &str = r#"[
+      {"Id":"w1","Names":["ducky-c1-web"],"Image":"nginx","State":"running","Labels":{"ducky.chat":"c1"}},
+      {"Id":"w2","Names":["shop-web-1"],"Image":"node","State":"running",
+       "Labels":{"ducky.chat":"c2","com.docker.compose.project":"shop","com.docker.compose.service":"web"}},
+      {"Id":"w3","Names":["shop-db-1"],"Image":"postgres","State":"running",
+       "Labels":{"ducky.chat":"c2","com.docker.compose.project":"shop","com.docker.compose.service":"db"}},
+      {"Id":"w4","Names":["ducky-box-c1"],"Image":"ducky-box","State":"running","Labels":{"ducky.chat":"c1","ducky.box":"1"}}
+    ]"#;
+
+    fn c1_cluster() -> String {
+        vm::cluster::cluster_name(&vm::OwnerKey::new("c1", "c1"))
+    }
+
+    /// A ready inventory with WATCH_PS listed and one registry cluster for c1; `listed=false` leaves it cold.
+    fn watch_inventory(listed: bool) -> (Arc<Inventory>, Arc<FakeProbe>) {
+        let (inv, probe, _) = setup(EngineState::Ready, 0);
+        let mut rows = crate::sandbox::rows::parse_ps(WATCH_PS).unwrap();
+        rows.push(Row { id: c1_cluster(), kind: "cluster".into(), name: c1_cluster(), owner_chat: "c1".into(), state: "running".into(), detail: "{}".into() });
+        *probe.rows.lock().unwrap() = rows;
+        if listed {
+            inv.refresh("service");
+            inv.refresh("cluster");
+        }
+        (inv, probe)
+    }
+
+    #[test]
+    fn the_cache_gives_the_watchdog_its_rows() {
+        use crate::sandbox::stats::Measure;
+        use crate::sandbox::watchdog::Kind;
+        let (cold, probe) = watch_inventory(false);
+        assert!(watched_of(&cold).is_empty());
+        assert_eq!(probe.calls(), 0, "a cold cache probes nothing");
+
+        let (inv, probe) = watch_inventory(true);
+        let calls = probe.calls();
+        let all = watched_of(&inv);
+        assert_eq!(probe.calls(), calls, "cache only");
+        assert_eq!(all.len(), 3, "{all:?}");
+        let web = all.iter().find(|w| w.target.name == "ducky-c1-web").unwrap();
+        assert_eq!((web.kind, web.target.kind.as_str(), web.target.sandbox.as_str()), (Kind::Container, "container", "c1"));
+        assert_eq!(web.target.measure, Measure::Containers(vec!["ducky-c1-web".into()]));
+        let shop = all.iter().find(|w| w.target.name == "shop").unwrap();
+        assert_eq!(shop.target.kind, "stack");
+        assert_eq!(shop.target.measure, Measure::Containers(vec!["shop-web-1".into(), "shop-db-1".into()]));
+        let cluster = all.iter().find(|w| w.kind == Kind::Cluster).unwrap();
+        assert_eq!(cluster.target.name, c1_cluster());
+        assert_eq!(cluster.target.measure, Measure::Containers(vec![format!("{}-control-plane", c1_cluster())]));
+        assert!(!all.iter().any(|w| w.target.name.contains("ducky-box")), "a VM box is not watched as a row");
+    }
+
+    #[test]
+    fn limit_rows_are_one_chats_only() {
+        use crate::sandbox::vm::limits::RowKind;
+        let (inv, _) = watch_inventory(true);
+        let c1 = limit_rows_of(&inv, "c1");
+        let names: Vec<&str> = c1.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["ducky-c1-web".to_string(), c1_cluster()].iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!((c1[0].kind, c1[0].container.as_deref()), (RowKind::Container, Some("ducky-c1-web")));
+        assert_eq!(c1[1].kind, RowKind::Cluster);
+        let c2 = limit_rows_of(&inv, "c2");
+        assert_eq!(c2.iter().map(|r| (r.name.as_str(), r.kind)).collect::<Vec<_>>(), vec![("shop/web", RowKind::Service), ("shop/db", RowKind::Service)]);
+        assert!(limit_rows_of(&inv, "c3").is_empty());
+        assert!(limit_rows_of(&inv, "").is_empty());
     }
 
     #[test]
