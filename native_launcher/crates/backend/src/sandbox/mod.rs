@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod paths;
 pub mod policy;
 pub mod programs;
+pub mod relay;
 pub mod rules;
 pub mod runtimes;
 pub mod stack_check;
@@ -575,6 +576,7 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     })
     .await?;
     forget_size(conv_id);
+    relay::close_chat(conv_id);
     Ok(json!({"ok": failed.is_empty(), "worktrees_removed": removed, "could_not_remove": failed.iter().take(10).collect::<Vec<_>>()}))
 }
 
@@ -986,6 +988,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
 
 /// Every sandbox program ends with the backend.
 pub async fn shutdown() -> usize {
+    relay::close_all();
     programs::stop_everything().await
 }
 

@@ -1,0 +1,391 @@
+//! Ducky's way into a sandbox's own servers (S3.6).
+//!
+//! With the sandbox's loopback closed nothing outside the walls can connect to a walled
+//! server, Ducky included. [`reach`] answers the port itself when the loopback is open (walls
+//! off; macOS and Linux native walls), else [`ensure`]: one listener on `127.0.0.1:0` per
+//! (chat, port), each connection pumped through the sandbox's [`Spawner`]. A VM box relays
+//! with `podman exec -i ducky-<chat> nc 127.0.0.1 <port>`. Windows native walls have no relay
+//! yet (S1.6: a walled relay is its own container and can't reach the server either, 10013):
+//! they answer [`NO_NATIVE_RELAY`] until S3.6b.
+//!
+//! Which walls a chat has is the walls' answer: `wall-link` connects it with
+//! [`connect_walls`]; until then every forward is refused with [`NO_WALLS`].
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
+
+/// Forwards one chat may hold at once.
+pub const MAX_PER_CHAT: usize = 16;
+/// A forward with no connection for this long closes.
+pub const IDLE: Duration = Duration::from_secs(600);
+/// Windows native walls: nothing relays through them yet (S3.6b).
+pub const NO_NATIVE_RELAY: &str = "This sandbox's servers can't be reached from outside its walls on Windows.";
+/// Answered while the walls have not connected [`connect_walls`].
+pub const NO_WALLS: &str = "The sandbox relay is not connected in this build; walled servers can't be reached yet.";
+
+pub fn not_owned(port: u16) -> String {
+    format!("Port {port} isn't one this chat's sandbox programs use.")
+}
+
+/// A chat's walls, as the relay needs them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Walls {
+    /// No walls: the sandbox's loopback is the PC's.
+    Off,
+    /// Native walls; `loopback_open` = the host reaches its servers directly.
+    Native { loopback_open: bool },
+    /// The sandbox runs in Ducky's Linux VM.
+    Vm,
+}
+
+/// How a chat's port is reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Way {
+    /// Connect to the port itself.
+    Direct,
+    /// Forward through the VM box's relay.
+    Vm,
+}
+
+/// The pure choice: `windows` = this PC is Windows.
+pub fn way(walls: Walls, windows: bool) -> Result<Way, String> {
+    match walls {
+        Walls::Off | Walls::Native { loopback_open: true } => Ok(Way::Direct),
+        Walls::Native { loopback_open: false } if windows => Err(NO_NATIVE_RELAY.to_string()),
+        // ponytail: closed native loopback off Windows has no relay either; S3.6b covers both.
+        Walls::Native { loopback_open: false } => Err(NO_NATIVE_RELAY.replace(" on Windows", "")),
+        Walls::Vm => Ok(Way::Vm),
+    }
+}
+
+/// Reads a chat's walls (`wall-link` connects it).
+pub type WallsOf = fn(conv_id: &str) -> Result<Walls, String>;
+
+static WALLS: OnceLock<WallsOf> = OnceLock::new();
+
+/// `wall-link` connects the walls' answer here once at startup.
+pub fn connect_walls(walls: WallsOf) {
+    let _ = WALLS.set(walls);
+}
+
+fn walls_of(conv_id: &str) -> Result<Walls, String> {
+    WALLS.get().map_or_else(|| Err(NO_WALLS.to_string()), |walls| walls(conv_id))
+}
+
+/// One relay's byte streams, and what keeps it alive.
+pub struct Pipe {
+    pub read: Box<dyn AsyncRead + Send + Unpin>,
+    pub write: Box<dyn AsyncWrite + Send + Unpin>,
+    pub keep: Option<tokio::process::Child>,
+}
+
+pub type Opening = Pin<Box<dyn Future<Output = std::io::Result<Pipe>> + Send>>;
+
+/// Opens one byte-stream pair to the sandbox's `port` per accepted connection.
+pub trait Spawner: Send + Sync {
+    fn open(&self, port: u16) -> Opening;
+}
+
+/// A VM box's relay: `podman exec -i ducky-<chat> nc 127.0.0.1 <port>`.
+/// ponytail: plain `podman` on PATH; the engine owner swaps in its resolved program.
+pub struct Vm {
+    pub conv_id: String,
+}
+
+impl Vm {
+    pub fn args(&self, port: u16) -> Vec<String> {
+        let name = super::vm::guest::box_name(&self.conv_id);
+        ["exec", "-i", name.as_str(), "nc", "127.0.0.1", port.to_string().as_str()].map(str::to_string).to_vec()
+    }
+}
+
+impl Spawner for Vm {
+    fn open(&self, port: u16) -> Opening {
+        let args = self.args(port);
+        Box::pin(async move {
+            let mut command = tokio::process::Command::new("podman");
+            command.args(&args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+            #[cfg(windows)]
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            let mut child = command.spawn()?;
+            let (Some(write), Some(read)) = (child.stdin.take(), child.stdout.take()) else {
+                return Err(std::io::Error::other("the sandbox relay has no pipes"));
+            };
+            Ok(Pipe { read: Box::new(read), write: Box::new(write), keep: Some(child) })
+        })
+    }
+}
+
+struct Forward {
+    local: u16,
+    task: tokio::task::AbortHandle,
+}
+
+type Key = (String, u16);
+
+/// Every open forward, by (chat, sandbox port).
+pub struct Relays {
+    forwards: Mutex<HashMap<Key, Forward>>,
+    idle: Duration,
+}
+
+static RELAYS: LazyLock<Arc<Relays>> = LazyLock::new(|| Relays::new(IDLE));
+
+impl Relays {
+    pub fn new(idle: Duration) -> Arc<Relays> {
+        Arc::new(Relays { forwards: Mutex::new(HashMap::new()), idle })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Key, Forward>> {
+        self.forwards.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The local port forwarding to `conv_id`'s `port`: reused when open, else a new one
+    /// whose connections each open a relay with `spawner`. `owned` = the sandbox's ports.
+    pub async fn open(self: &Arc<Self>, conv_id: &str, port: u16, owned: &[i64], spawner: Arc<dyn Spawner>) -> Result<u16, String> {
+        if !owned.contains(&i64::from(port)) {
+            return Err(not_owned(port));
+        }
+        let key = (conv_id.to_string(), port);
+        if let Some(local) = self.lock().get(&key).filter(|f| !f.task.is_finished()).map(|f| f.local) {
+            return Ok(local);
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| format!("no local port for the relay: {e}"))?;
+        let local = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let mut forwards = self.lock();
+        forwards.retain(|_, f| !f.task.is_finished());
+        if let Some(forward) = forwards.get(&key) {
+            return Ok(forward.local); // another call opened it meanwhile
+        }
+        if forwards.keys().filter(|(chat, _)| chat == conv_id).count() >= MAX_PER_CHAT {
+            return Err(format!("This chat already has {MAX_PER_CHAT} forwards open; one closes after {} idle minutes.", self.idle.as_secs() / 60));
+        }
+        let task = tokio::spawn(Arc::clone(self).serve(key.clone(), local, listener, spawner)).abort_handle();
+        forwards.insert(key, Forward { local, task });
+        Ok(local)
+    }
+
+    async fn serve(self: Arc<Self>, key: Key, local: u16, listener: TcpListener, spawner: Arc<dyn Spawner>) {
+        let active = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(Mutex::new(Instant::now()));
+        let quiet = |last: &Mutex<Instant>| last.lock().map(|t| t.elapsed()).unwrap_or_default();
+        loop {
+            let wait = self.idle.saturating_sub(quiet(&last)).max(Duration::from_millis(10));
+            match tokio::time::timeout(wait, listener.accept()).await {
+                Ok(Ok((socket, _))) => {
+                    active.fetch_add(1, Ordering::SeqCst);
+                    let (spawner, active, last) = (Arc::clone(&spawner), Arc::clone(&active), Arc::clone(&last));
+                    let port = key.1;
+                    tokio::spawn(async move {
+                        if let Ok(Pipe { mut read, mut write, keep }) = spawner.open(port).await {
+                            let (mut down, mut up) = socket.into_split();
+                            // Either way ending ends the connection, and its relay with it.
+                            tokio::select! {
+                                _ = tokio::io::copy(&mut down, &mut write) => {}
+                                _ = tokio::io::copy(&mut read, &mut up) => {}
+                            }
+                            drop(keep);
+                        }
+                        if let Ok(mut t) = last.lock() {
+                            *t = Instant::now();
+                        }
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+                Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
+                Err(_) if active.load(Ordering::SeqCst) == 0 && quiet(&last) >= self.idle => {
+                    let mut forwards = self.lock();
+                    if forwards.get(&key).is_some_and(|f| f.local == local) {
+                        forwards.remove(&key);
+                    }
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Close `conv_id`'s forwards; `""` closes every chat's.
+    pub fn close(&self, conv_id: &str) -> usize {
+        let mut forwards = self.lock();
+        let before = forwards.len();
+        forwards.retain(|(chat, _), f| {
+            let keep = !conv_id.is_empty() && chat != conv_id;
+            if !keep {
+                f.task.abort();
+            }
+            keep
+        });
+        before - forwards.len()
+    }
+
+    pub fn count(&self, conv_id: &str) -> usize {
+        self.lock().iter().filter(|((chat, _), f)| chat == conv_id && !f.task.is_finished()).count()
+    }
+}
+
+/// A local port forwarding to `conv_id`'s sandbox `port` (VM boxes), or why there is none.
+pub async fn ensure(conv_id: &str, port: u16) -> Result<u16, String> {
+    let owned = super::owned_ports(conv_id).await;
+    if !owned.contains(&i64::from(port)) {
+        return Err(not_owned(port));
+    }
+    match way(walls_of(conv_id)?, cfg!(windows))? {
+        Way::Direct => Ok(port),
+        Way::Vm => RELAYS.open(conv_id, port, &owned, Arc::new(Vm { conv_id: conv_id.to_string() })).await,
+    }
+}
+
+/// Where Ducky connects for `conv_id`'s sandbox `port`: the port itself when the sandbox's
+/// loopback is open, else a forward ([`ensure`]). Only ports the sandbox owns.
+pub async fn reach(conv_id: &str, port: u16) -> Result<u16, String> {
+    ensure(conv_id, port).await
+}
+
+/// The sandbox was cleared: its forwards close.
+pub fn close_chat(conv_id: &str) -> usize {
+    if conv_id.is_empty() {
+        return 0;
+    }
+    RELAYS.close(conv_id)
+}
+
+/// Every forward closes with the backend.
+pub fn close_all() -> usize {
+    RELAYS.close("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The sandbox's own server: answers `echo:<bytes>`.
+    async fn echo_server() -> u16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = socket.read(&mut buf).await {
+                        if n == 0 || socket.write_all(&[b"echo:", &buf[..n]].concat()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// A made-up spawner: the "relay" is a straight connection to the port.
+    struct Straight;
+    impl Spawner for Straight {
+        fn open(&self, port: u16) -> Opening {
+            Box::pin(async move {
+                let (read, write) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?.into_split();
+                Ok(Pipe { read: Box::new(read), write: Box::new(write), keep: None })
+            })
+        }
+    }
+
+    fn straight() -> Arc<dyn Spawner> {
+        Arc::new(Straight)
+    }
+
+    async fn round_trip(local: u16, text: &[u8]) -> Vec<u8> {
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+        socket.write_all(text).await.unwrap();
+        let mut buf = vec![0u8; 5 + text.len()];
+        tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut buf)).await.unwrap().unwrap();
+        buf
+    }
+
+    #[tokio::test]
+    async fn bytes_go_both_ways_through_a_forward() {
+        let server = echo_server().await;
+        let relays = Relays::new(IDLE);
+        let local = relays.open("chat", server, &[i64::from(server)], straight()).await.unwrap();
+        assert_ne!(local, server);
+        assert_eq!(round_trip(local, b"hello").await, b"echo:hello");
+        assert_eq!(round_trip(local, b"again").await, b"echo:again", "every connection gets its own relay");
+    }
+
+    #[tokio::test]
+    async fn a_port_the_sandbox_does_not_own_is_refused() {
+        let relays = Relays::new(IDLE);
+        let err = relays.open("chat", 5173, &[3000], straight()).await.unwrap_err();
+        assert_eq!(err, "Port 5173 isn't one this chat's sandbox programs use.");
+        assert_eq!(relays.count("chat"), 0);
+    }
+
+    #[tokio::test]
+    async fn one_forward_per_chat_and_port_is_reused() {
+        let server = echo_server().await;
+        let relays = Relays::new(IDLE);
+        let owned = [i64::from(server)];
+        let first = relays.open("chat", server, &owned, straight()).await.unwrap();
+        assert_eq!(relays.open("chat", server, &owned, straight()).await.unwrap(), first);
+        let other = relays.open("other", server, &owned, straight()).await.unwrap();
+        assert_ne!(other, first, "another chat gets its own forward");
+        assert_eq!((relays.count("chat"), relays.count("other")), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_forward_closes_with_its_sandbox_and_when_idle() {
+        let server = echo_server().await;
+        let owned = [i64::from(server)];
+        let relays = Relays::new(IDLE);
+        let local = relays.open("chat", server, &owned, straight()).await.unwrap();
+        relays.open("other", server, &owned, straight()).await.unwrap();
+        assert_eq!(relays.close("chat"), 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", local)).await.is_err(), "the cleared chat's listener is gone");
+        assert_eq!(relays.count("other"), 1, "other chats keep theirs");
+        assert_eq!(relays.close(""), 1, "shutdown closes the rest");
+
+        let quick = Relays::new(Duration::from_millis(100));
+        let local = quick.open("chat", server, &owned, straight()).await.unwrap();
+        assert_eq!(round_trip(local, b"x").await, b"echo:x");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(quick.count("chat"), 0, "an idle forward closes itself");
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", local)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_seventeenth_forward_of_a_chat_is_refused() {
+        let relays = Relays::new(IDLE);
+        let owned: Vec<i64> = (4000..4020).collect();
+        for port in 4000..4016u16 {
+            relays.open("chat", port, &owned, straight()).await.unwrap();
+        }
+        let err = relays.open("chat", 4016, &owned, straight()).await.unwrap_err();
+        assert!(err.contains("already has 16 forwards"), "{err}");
+        assert!(relays.open("other", 4016, &owned, straight()).await.is_ok(), "the cap is per chat");
+    }
+
+    #[test]
+    fn an_open_loopback_port_is_reached_directly() {
+        for windows in [true, false] {
+            assert_eq!(way(Walls::Off, windows), Ok(Way::Direct));
+            assert_eq!(way(Walls::Native { loopback_open: true }, windows), Ok(Way::Direct));
+            assert_eq!(way(Walls::Vm, windows), Ok(Way::Vm));
+        }
+        assert_eq!(walls_of("chat"), Err(NO_WALLS.to_string()), "refused until the walls connect");
+        assert_eq!(Vm { conv_id: "c1".into() }.args(80), ["exec", "-i", "ducky-c1", "nc", "127.0.0.1", "80"]);
+    }
+
+    #[test]
+    fn windows_native_walls_answer_no_native_relay() {
+        assert_eq!(way(Walls::Native { loopback_open: false }, true), Err(NO_NATIVE_RELAY.to_string()));
+        assert_eq!(NO_NATIVE_RELAY, "This sandbox's servers can't be reached from outside its walls on Windows.");
+    }
+}
