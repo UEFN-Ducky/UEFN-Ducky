@@ -454,6 +454,34 @@ pub fn status() -> Value {
     }
 }
 
+// ---------------------------------------------------------------- the walls level's VM check
+
+/// What the walls level needs from the VM, from the engine's state alone (`None`: this PC
+/// never set the VM up). Unknown virtualization is not "off": only a refusal that names it is.
+/// The box image counts with the machine: `ensure_box` builds it on first use and answers
+/// setting up meanwhile, and nothing records it in a way readable while the machine sleeps.
+pub fn req_from(state: Option<EngineState>) -> super::walls::VmReq {
+    use super::walls::VmReq;
+    match state {
+        None | Some(EngineState::Absent) => VmReq { virtualization: true, installed: false, image: false },
+        Some(EngineState::Refused { reason, .. }) => {
+            VmReq { virtualization: !reason.to_ascii_lowercase().contains("virtualiz"), installed: false, image: false }
+        }
+        // Out of date: not ready until updated.
+        Some(EngineState::Stale) => VmReq { virtualization: true, installed: true, image: false },
+        Some(EngineState::Ready | EngineState::Sleeping | EngineState::Starting | EngineState::Stopping) => {
+            VmReq { virtualization: true, installed: true, image: true }
+        }
+    }
+}
+
+/// `walls::level::connect_vm(crate::sandbox::vm::level_check)`: can the VM stand in for
+/// native walls here. Reads the engine's state only (a quick probe, never the machine
+/// itself): it never sets up, starts or wakes anything.
+pub fn level_check() -> super::walls::VmReq {
+    req_from(connected().map(|vm| vm.state()))
+}
+
 // ---------------------------------------------------------------- a sandbox's box
 
 /// Answered by [`start_box`] on a PC where Ducky's Linux VM was never set up.
@@ -1015,6 +1043,32 @@ mod tests {
         assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), None), None);
         let lima = engine::EngineCmd { program: "limactl".into(), first_args: vec!["shell".into(), "ducky".into(), "podman".into()], env: Vec::new() };
         assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), Some(lima)), None);
+    }
+
+    // ---- the walls level's VM check
+
+    #[test]
+    fn a_pc_that_never_set_up_the_vm_is_not_ready() {
+        let req = req_from(None);
+        assert!(!req.holds());
+        assert!(req.virtualization, "unknown is not off: the fix names the install, not the firmware");
+        assert!(!req_from(Some(EngineState::Absent)).holds());
+        assert!(!req_from(Some(EngineState::Stale)).holds());
+        let no_vt = req_from(Some(EngineState::Refused { reason: "Virtualization is off".into(), fix: "f".into() }));
+        assert!(!no_vt.virtualization && !no_vt.holds());
+        assert!(req_from(Some(EngineState::Refused { reason: "WSL 2 is missing".into(), fix: "f".into() })).virtualization);
+    }
+
+    #[test]
+    fn the_level_check_never_wakes_a_sleeping_machine() {
+        let (vm, fake) = vm_on(Os::Windows, Duration::ZERO, Duration::from_secs(10));
+        *fake.state.lock().unwrap() = (true, false);
+        let req = req_from(Some(vm.state()));
+        assert!(req.holds(), "set up and asleep counts as ready: {req:?}");
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.set_up.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.ps_asked.load(Ordering::SeqCst), 0);
+        assert_eq!(vm.state(), EngineState::Sleeping);
     }
 
     // ---- jobs through the engine's podman client
