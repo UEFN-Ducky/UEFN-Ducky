@@ -2,6 +2,11 @@
 //! from walled code. Every image is named after its chat (`ducky-<short>/<tag>`), so one
 //! chat never sees, runs or overwrites another chat's image.
 //!
+//! S7.21: a build goes to a staging tag first; the chat's tag moves to it only once the new
+//! image's id is verified, and the image it replaces keeps a `-rollback` tag. The output is
+//! split into stages with each step's cache status (unknown when the builder doesn't say),
+//! redacted, with build-argument values never kept.
+//!
 //! Dockerfile `RUN` steps run in Podman's build containers: Podman walls them, not Ducky's
 //! rules (a listed limit). The context is read outside the walls, which is why
 //! `sandbox::builds` refuses a context holding a link that leaves the sandbox.
@@ -10,16 +15,27 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
-use super::{Engine, JobSpec, OperationKey, OwnerKey};
+use super::{CancelReason, Engine, JobSpec, OperationKey, OwnerKey, VmError};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1800);
 /// The answer keeps the end of the build's output, where the error is.
 pub const OUTPUT_CHARS: usize = 4000;
+/// Each stage keeps the end of its own log.
+pub const STAGE_LOG_CHARS: usize = 2000;
 /// Chat id characters an image name keeps (matches `resources::Owner::short`).
 const SHORT: usize = 8;
+/// Inspect, tag and version calls.
+const QUICK: Duration = Duration::from_secs(30);
 
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,62}(:[A-Za-z0-9._-]{1,62})?$").expect("tag"));
+/// `STEP 2/5: RUN …`, or `[1/2] STEP 2/5: RUN …` in a multi-stage build.
+static STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:\[(\d+)/\d+\]\s+)?STEP\s+\d+/\d+:\s*(.*)$").expect("step"));
+static CACHED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-->\s+Using cache\b").expect("cached"));
+static LAYER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-->\s+[0-9a-f]{6,}\s*$").expect("layer"));
+/// Build-argument values: `ARG NAME=value` and `--build-arg NAME=value`.
+static ARG_VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\bARG\s+[A-Za-z_][A-Za-z0-9_]*|--build-arg[= ]\s*[A-Za-z_][A-Za-z0-9_]*)=\S*").expect("arg"));
 
 pub fn tag_ok(tag: &str) -> bool {
     TAG.is_match(tag)
@@ -33,6 +49,21 @@ pub fn short(owner: &OwnerKey) -> String {
 /// `ducky-<short>/<tag>`: the only name a chat's build gets.
 pub fn image_name(owner: &OwnerKey, tag: &str) -> String {
     format!("ducky-{}/{tag}", short(owner))
+}
+
+/// Where build `build` lands before it is verified; the chat's tag doesn't move meanwhile.
+pub fn staging_name(owner: &OwnerKey, build: u64) -> String {
+    format!("ducky-{}/staging-{build}", short(owner))
+}
+
+/// The tag that keeps the image a rebuild replaced (`app:dev` → `app:dev-rollback`).
+pub fn rollback_name(image: &str) -> String {
+    let name = &image[image.rfind('/').map_or(0, |slash| slash + 1)..];
+    if name.contains(':') {
+        format!("{image}-rollback")
+    } else {
+        format!("{image}:latest-rollback")
+    }
 }
 
 /// What `sandbox_run(image=<tag>)` starts: the chat's own image of that tag when `owned`
@@ -72,9 +103,40 @@ pub fn base_images(dockerfile: &str) -> Vec<String> {
     out
 }
 
-/// `podman build --pull=never -t <image> [-f <dockerfile>] <context>`; paths as the VM sees them.
-pub fn build_args(image: &str, dockerfile: Option<&str>, context: &str) -> Vec<String> {
-    let mut args = vec!["build".to_string(), "--pull=never".into(), "-t".into(), image.into()];
+/// Before the build: what Podman won't do as the Dockerfile asks (BuildKit-only features,
+/// another platform than the VM's `platform`, e.g. `linux/amd64`).
+pub fn preflight(dockerfile: &str, platform: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    let mut note = |text: String| {
+        if !notes.contains(&text) {
+            notes.push(text);
+        }
+    };
+    for line in dockerfile.lines().map(str::trim) {
+        let lower = line.to_lowercase();
+        if lower.starts_with('#') && lower.trim_start_matches('#').trim_start().starts_with("syntax=") {
+            note(format!("BuildKit-only: the '{line}' directive is ignored; Podman uses its own Dockerfile parser."));
+        }
+        if lower.contains("--mount=type=ssh") {
+            note("BuildKit-only: RUN --mount=type=ssh isn't available in Ducky's builds.".into());
+        }
+        if lower.starts_with("from ") {
+            let wanted = line.split_whitespace().find_map(|word| word.strip_prefix("--platform="));
+            if let Some(wanted) = wanted.filter(|w| !w.starts_with('$') && !platform.is_empty() && *w != platform) {
+                note(format!("Needs platform {wanted}; this VM builds {platform}."));
+            }
+        }
+    }
+    notes
+}
+
+/// `podman build --pull=never [--no-cache] -t <image> [-f <dockerfile>] <context>`; paths as the VM sees them.
+pub fn build_args(image: &str, dockerfile: Option<&str>, context: &str, no_cache: bool) -> Vec<String> {
+    let mut args = vec!["build".to_string(), "--pull=never".into()];
+    if no_cache {
+        args.push("--no-cache".into());
+    }
+    args.extend(["-t".to_string(), image.into()]);
     if let Some(file) = dockerfile {
         args.extend(["-f".to_string(), file.to_string()]);
     }
@@ -82,56 +144,323 @@ pub fn build_args(image: &str, dockerfile: Option<&str>, context: &str) -> Vec<S
     args
 }
 
-#[derive(Debug, PartialEq)]
-pub struct Built {
-    pub image: String,
-    /// The last `OUTPUT_CHARS` characters of stdout then stderr.
-    pub output: String,
-    pub seconds: f64,
+// ---------------------------------------------------------------- stages
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    pub text: String,
+    /// Some(true) reused a cached layer, Some(false) built one, None: the builder didn't say.
+    pub cached: Option<bool>,
 }
 
-fn tail(text: &str) -> String {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stage {
+    pub name: String,
+    pub steps: Vec<Step>,
+    /// The end of what this stage printed (`STAGE_LOG_CHARS`), redacted.
+    pub log: String,
+}
+
+impl Stage {
+    /// (cached, built, unknown) steps.
+    pub fn cache(&self) -> (usize, usize, usize) {
+        let count = |want: Option<bool>| self.steps.iter().filter(|step| step.cached == want).count();
+        (count(Some(true)), count(Some(false)), count(None))
+    }
+}
+
+fn tail(text: &str, chars: usize) -> String {
     let count = text.chars().count();
-    text.chars().skip(count.saturating_sub(OUTPUT_CHARS)).collect()
+    text.chars().skip(count.saturating_sub(chars)).collect()
 }
 
-/// Runs the build in the VM. A failing build is an error carrying the output's tail.
-pub fn build(engine: &dyn Engine, owner: &OwnerKey, tag: &str, dockerfile: Option<&str>, context: &str, timeout: Duration) -> Result<Built, String> {
-    if !tag_ok(tag) {
-        return Err(format!("'{tag}' is not an image tag: lowercase letters, digits, '.', '_' and '-', then an optional ':version'."));
+/// One output line as Ducky keeps it: build-argument values dropped, personal data and secrets redacted.
+pub fn clean(line: &str) -> String {
+    crate::api::privacy::scrub(&ARG_VALUE.replace_all(line, "$1=…"))
+}
+
+fn clean_all(text: &str) -> String {
+    text.lines().map(clean).collect::<Vec<_>>().join("\n")
+}
+
+fn stage_name(from: &str) -> String {
+    let words: Vec<&str> = from.split_whitespace().filter(|w| !w.starts_with("--")).collect();
+    match words.as_slice() {
+        [_, _, as_word, alias, ..] if as_word.eq_ignore_ascii_case("AS") => alias.to_string(),
+        [_, image, ..] => image.to_string(),
+        _ => "stage".into(),
     }
-    let image = image_name(owner, tag);
-    let job = JobSpec { program: "podman".into(), args: build_args(&image, dockerfile, context), cwd: None, env: Vec::new(), timeout };
-    let op = OperationKey(format!("image-build-{}", crate::api::uuid4()));
-    let started = Instant::now();
+}
+
+/// Splits builder output into stages and steps. Lines before the first step are dropped;
+/// a builder that prints no `STEP` lines gives no stages (the history says so).
+pub fn parse_stages(output: &str) -> Vec<Stage> {
+    let (mut stages, mut current) = (Vec::<Stage>::new(), None::<String>);
+    for raw in output.lines() {
+        let line = clean(raw.trim_end());
+        if let Some(found) = STEP.captures(&line) {
+            let index = found.get(1).map_or("1", |m| m.as_str()).to_string();
+            let text = found[2].to_string();
+            if current.as_deref() != Some(index.as_str()) {
+                current = Some(index);
+                stages.push(Stage { name: stage_name(&text), ..Default::default() });
+            }
+            stages.last_mut().expect("pushed").steps.push(Step { text, cached: None });
+            continue;
+        }
+        let Some(stage) = stages.last_mut() else { continue };
+        if let Some(step) = stage.steps.last_mut() {
+            if CACHED.is_match(&line) {
+                step.cached = Some(true);
+            } else if LAYER.is_match(&line) && step.cached.is_none() {
+                step.cached = Some(false);
+            }
+        }
+        stage.log.push_str(&line);
+        stage.log.push('\n');
+        if stage.log.len() > STAGE_LOG_CHARS * 8 {
+            stage.log = tail(&stage.log, STAGE_LOG_CHARS);
+        }
+    }
+    for stage in &mut stages {
+        stage.log = tail(&stage.log, STAGE_LOG_CHARS);
+    }
+    stages
+}
+
+// ---------------------------------------------------------------- the build
+
+/// One build as the caller asks for it.
+pub struct Spec<'a> {
+    pub tag: &'a str,
+    /// Paths as the VM sees them.
+    pub dockerfile: Option<&'a str>,
+    pub context: &'a str,
+    pub timeout: Duration,
+    pub no_cache: bool,
+    /// The chat's build number (names the staging tag).
+    pub build: u64,
+    /// The job id; `cancel` stops it by this.
+    pub op: OperationKey,
+}
+
+/// What a build did. `error` is None only when the chat's tag points at the verified new image.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Run {
+    /// The last `OUTPUT_CHARS` characters of stdout then stderr, redacted.
+    pub output: String,
+    pub stages: Vec<Stage>,
+    pub seconds: f64,
+    pub image_id: Option<String>,
+    /// The tag now holding the image this build replaced.
+    pub rollback: Option<String>,
+    pub error: Option<String>,
+    pub cancelled: bool,
+}
+
+impl Run {
+    /// The stage a failed build stopped in.
+    pub fn failed_stage(&self) -> Option<&str> {
+        if self.error.is_some() && !self.cancelled {
+            self.stages.last().map(|stage| stage.name.as_str())
+        } else {
+            None
+        }
+    }
+}
+
+fn quick(engine: &dyn Engine, owner: &OwnerKey, args: &[&str]) -> Result<String, String> {
+    let job = JobSpec { program: "podman".into(), args: args.iter().map(|a| a.to_string()).collect(), cwd: None, env: Vec::new(), timeout: QUICK };
+    let op = OperationKey(format!("image-{}-{}", args[0], crate::api::uuid4()));
     let out = engine.run(&op, owner, &job).map_err(|error| error.to_string())?;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    let output = tail(&text);
     if out.exit_code != 0 {
-        return Err(format!("The image build failed (exit {}):\n{output}", out.exit_code));
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    Ok(Built { image, output, seconds: (started.elapsed().as_secs_f64() * 10.0).round() / 10.0 })
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn image_id(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> Option<String> {
+    quick(engine, owner, &["image", "inspect", "--format", "{{.Id}}", name]).ok().filter(|id| !id.is_empty())
+}
+
+/// The builder's version and the platform it builds (`podman version`); empty when unknown.
+pub fn builder(engine: &dyn Engine, owner: &OwnerKey) -> (String, String) {
+    let text = quick(engine, owner, &["version", "--format", "{{.Client.Version}} {{.Client.OsArch}}"]).unwrap_or_default();
+    let mut words = text.split_whitespace();
+    (words.next().unwrap_or("").to_string(), words.next().unwrap_or("").to_string())
+}
+
+/// Moves the chat's tag to the verified staging image; the image it replaces keeps `-rollback`.
+fn promote(engine: &dyn Engine, owner: &OwnerKey, staging: &str, image: &str) -> Result<(String, Option<String>), String> {
+    const KEPT: &str = "the previous image keeps its tag";
+    let new = image_id(engine, owner, staging).ok_or_else(|| format!("The new image could not be verified; {KEPT}."))?;
+    let mut rollback = None;
+    if let Some(previous) = image_id(engine, owner, image).filter(|previous| *previous != new) {
+        let name = rollback_name(image);
+        quick(engine, owner, &["tag", &previous, &name]).map_err(|error| format!("Couldn't keep the previous image ({error}); {KEPT}."))?;
+        rollback = Some(name);
+    }
+    quick(engine, owner, &["tag", staging, image]).map_err(|error| format!("Couldn't tag the new image ({error}); {KEPT}."))?;
+    if image_id(engine, owner, image).as_deref() != Some(new.as_str()) {
+        return Err(format!("{image} doesn't point at the new image after tagging."));
+    }
+    let _ = quick(engine, owner, &["untag", staging]);
+    Ok((new, rollback))
+}
+
+/// Runs the build in the VM, then verifies and promotes it. Never panics on engine errors.
+pub fn build(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec) -> Run {
+    let started = Instant::now();
+    let mut run = Run::default();
+    if !tag_ok(spec.tag) {
+        run.error = Some(format!("'{}' is not an image tag: lowercase letters, digits, '.', '_' and '-', then an optional ':version'.", spec.tag));
+        return run;
+    }
+    let (image, staging) = (image_name(owner, spec.tag), staging_name(owner, spec.build));
+    let job = JobSpec { program: "podman".into(), args: build_args(&staging, spec.dockerfile, spec.context, spec.no_cache), cwd: None, env: Vec::new(), timeout: spec.timeout };
+    match engine.run(&spec.op, owner, &job) {
+        Err(VmError::Cancelled(_)) => {
+            run.cancelled = true;
+            run.error = Some("The build was cancelled.".into());
+        }
+        Err(error) => run.error = Some(error.to_string()),
+        Ok(out) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            run.stages = parse_stages(&text);
+            run.output = tail(&clean_all(&text), OUTPUT_CHARS);
+            if out.exit_code != 0 {
+                run.error = Some(format!("The image build failed (exit {}).", out.exit_code));
+            } else {
+                match promote(engine, owner, &staging, &image) {
+                    Ok((id, rollback)) => (run.image_id, run.rollback) = (Some(id), rollback),
+                    Err(error) => run.error = Some(error),
+                }
+            }
+        }
+    }
+    run.seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    run
+}
+
+/// Stops a running build by its job id.
+pub fn cancel(engine: &dyn Engine, op: &OperationKey) -> Result<(), String> {
+    engine.cancel(op, CancelReason::ByCaller).map_err(|error| error.to_string())
+}
+
+/// A scripted Podman for tests: tags map to ids; `build` tags its `-t` with a new id.
+#[cfg(test)]
+pub mod fake {
+    use super::super::{Capacity, Commands, EngineState, Health, Installer, JobResult, Recovery, Services, Storage, VmResult};
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    pub struct State {
+        pub tags: HashMap<String, String>,
+        pub builds: u64,
+        pub output: String,
+        pub exit: i32,
+        pub cancelled: bool,
+        /// Every build gives the same id (a fully cached rebuild).
+        pub same_id: bool,
+        pub calls: Vec<Vec<String>>,
+    }
+
+    #[derive(Default)]
+    pub struct Podman(pub Mutex<State>);
+
+    impl Podman {
+        pub fn with(output: &str, exit: i32) -> Self {
+            Self(Mutex::new(State { output: output.into(), exit, ..Default::default() }))
+        }
+        pub fn id(&self, name: &str) -> Option<String> {
+            self.0.lock().unwrap().tags.get(name).cloned()
+        }
+        pub fn builds(&self) -> usize {
+            self.0.lock().unwrap().calls.iter().filter(|call| call[0] == "build").count()
+        }
+    }
+
+    fn answer(exit_code: i32, stdout: &str) -> VmResult<JobResult> {
+        Ok(JobResult { exit_code, stdout: stdout.as_bytes().to_vec(), stderr: Vec::new() })
+    }
+
+    impl Commands for Podman {
+        fn run(&self, _: &OperationKey, _: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+            let mut s = self.0.lock().unwrap();
+            s.calls.push(job.args.clone());
+            let args: Vec<&str> = job.args.iter().map(String::as_str).collect();
+            match args.as_slice() {
+                ["build", rest @ ..] => {
+                    if s.cancelled {
+                        return Err(VmError::Cancelled(CancelReason::ByCaller));
+                    }
+                    if s.exit == 0 {
+                        let target = rest[rest.iter().position(|a| *a == "-t").unwrap() + 1].to_string();
+                        s.builds += 1;
+                        let id = if s.same_id { "sha-same".to_string() } else { format!("sha-{}", s.builds) };
+                        s.tags.insert(target, id);
+                    }
+                    answer(s.exit, &s.output.clone())
+                }
+                ["image", "inspect", _, _, name] => match s.tags.get(*name) {
+                    Some(id) => answer(0, &id.clone()),
+                    None => answer(1, ""),
+                },
+                ["tag", from, to] => {
+                    let id = s.tags.get(*from).cloned().unwrap_or_else(|| from.to_string());
+                    s.tags.insert(to.to_string(), id);
+                    answer(0, "")
+                }
+                ["untag", name] => {
+                    s.tags.remove(*name);
+                    answer(0, "")
+                }
+                ["version", ..] => answer(0, "5.4.2 linux/amd64"),
+                _ => answer(125, ""),
+            }
+        }
+    }
+    impl Health for Podman {
+        fn state(&self) -> EngineState {
+            EngineState::Ready
+        }
+    }
+    impl Storage for Podman {}
+    impl Capacity for Podman {}
+    impl Services for Podman {}
+    impl Recovery for Podman {}
+    impl Installer for Podman {}
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::FakeEngine;
+    use super::fake::Podman;
     use super::*;
 
     fn owner() -> OwnerKey {
         OwnerKey::new("b2e65e88-ecd9-49b7-9e34-e0d9a5c51312", "b2e65e88-ecd9-49b7-9e34-e0d9a5c51312")
     }
 
+    fn spec(tag: &str, build: u64) -> Spec<'_> {
+        Spec { tag, dockerfile: None, context: "/sbx/work/app", timeout: DEFAULT_TIMEOUT, no_cache: false, build, op: OperationKey(format!("b-{build}")) }
+    }
+
+    const TWO_STAGES: &str = "[1/2] STEP 1/3: FROM rust:1.85 AS build\n--> Using cache 1a2b3c4d\n--> 1a2b3c4d\n[1/2] STEP 2/3: ARG TOKEN=hunter2\n--> Using cache 2b3c4d5e\n[1/2] STEP 3/3: RUN cargo build\nCompiling app\n--> 3c4d5e6f\n[2/2] STEP 1/2: FROM alpine:3.20\n[2/2] STEP 2/2: COPY --from=build /app /app\n--> 4d5e6f70\n[2/2] COMMIT ducky-b2e65e88/staging-1\n";
+
     #[test]
     fn a_built_image_is_named_after_its_chat() {
-        let fake = FakeEngine::ready();
-        let built = build(&fake, &owner(), "app:dev", None, "/sbx/work/app", DEFAULT_TIMEOUT).unwrap();
-        assert_eq!(built.image, "ducky-b2e65e88/app:dev");
-        // The fake echoes its arguments: the exact podman call.
-        assert_eq!(built.output, "build --pull=never -t ducky-b2e65e88/app:dev /sbx/work/app");
-        let with_file = build_args("i", Some("/sbx/work/app/Dockerfile.dev"), "/sbx/work/app");
-        assert_eq!(with_file, ["build", "--pull=never", "-t", "i", "-f", "/sbx/work/app/Dockerfile.dev", "/sbx/work/app"]);
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
+        let run = build(&podman, &owner(), &spec("app:dev", 1));
+        assert_eq!(run.error, None);
+        assert_eq!(podman.id("ducky-b2e65e88/app:dev"), run.image_id);
+        assert_eq!(podman.id("ducky-b2e65e88/staging-1"), None, "the staging tag is dropped once promoted");
+        let first = &podman.0.lock().unwrap().calls.iter().find(|c| c[0] == "build").cloned().unwrap();
+        assert_eq!(first, &build_args("ducky-b2e65e88/staging-1", None, "/sbx/work/app", false));
+        let with_file = build_args("i", Some("/sbx/work/app/Dockerfile.dev"), "/sbx/work/app", true);
+        assert_eq!(with_file, ["build", "--pull=never", "--no-cache", "-t", "i", "-f", "/sbx/work/app/Dockerfile.dev", "/sbx/work/app"]);
     }
 
     #[test]
@@ -142,9 +471,9 @@ mod tests {
         for good in ["app", "app:dev", "my-app.v2_x:1.0-RC", &"a".repeat(63)] {
             assert!(tag_ok(good), "{good:?}");
         }
-        let fake = FakeEngine::ready();
-        assert!(build(&fake, &owner(), "App", None, "/sbx", DEFAULT_TIMEOUT).is_err());
-        assert_eq!(fake.executions(), 0);
+        let podman = Podman::default();
+        assert!(build(&podman, &owner(), &spec("App", 1)).error.is_some());
+        assert_eq!(podman.builds(), 0);
     }
 
     #[test]
@@ -164,26 +493,79 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_build_answers_the_end_of_its_output() {
-        struct Failing;
-        impl super::super::Commands for Failing {
-            fn run(&self, _: &OperationKey, _: &OwnerKey, _: &JobSpec) -> super::super::VmResult<super::super::JobResult> {
-                Ok(super::super::JobResult { exit_code: 1, stdout: "x".repeat(OUTPUT_CHARS + 10).into_bytes(), stderr: b"Error: no such image".to_vec() })
-            }
-        }
-        impl super::super::Health for Failing {
-            fn state(&self) -> super::super::EngineState {
-                super::super::EngineState::Ready
-            }
-        }
-        impl super::super::Storage for Failing {}
-        impl super::super::Capacity for Failing {}
-        impl super::super::Services for Failing {}
-        impl super::super::Recovery for Failing {}
-        impl super::super::Installer for Failing {}
-        let err = build(&Failing, &owner(), "app", None, "/sbx", DEFAULT_TIMEOUT).unwrap_err();
-        assert!(err.starts_with("The image build failed (exit 1):"));
-        assert!(err.ends_with("Error: no such image"));
-        assert_eq!(err.lines().last().unwrap().chars().count(), OUTPUT_CHARS);
+    fn stages_carry_their_cache_status_and_never_a_build_arg_value() {
+        let stages = parse_stages(TWO_STAGES);
+        assert_eq!(stages.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["build", "alpine:3.20"]);
+        assert_eq!(stages[0].cache(), (2, 1, 0));
+        assert_eq!(stages[1].cache(), (0, 1, 1), "FROM with no layer line is unknown");
+        assert!(stages[0].steps[1].text.starts_with("ARG TOKEN="));
+        assert!(!format!("{stages:?}").contains("hunter2"));
+        assert!(stages[0].log.contains("Compiling app"));
+        let arg = clean("--build-arg NPM_TOKEN=abc123 x");
+        assert!(arg.starts_with("--build-arg NPM_TOKEN=") && !arg.contains("abc123"), "{arg}");
+    }
+
+    #[test]
+    fn output_without_stage_lines_has_no_stages() {
+        assert!(parse_stages("Building...\nDone\n").is_empty());
+    }
+
+    #[test]
+    fn a_huge_stage_log_is_bounded() {
+        let text = format!("STEP 1/1: RUN yes\n{}", "y\n".repeat(50_000));
+        let stages = parse_stages(&text);
+        assert_eq!(stages[0].log.chars().count(), STAGE_LOG_CHARS);
+        let podman = Podman::with(&text, 0);
+        assert_eq!(build(&podman, &owner(), &spec("app", 1)).output.chars().count(), OUTPUT_CHARS);
+    }
+
+    #[test]
+    fn a_failed_later_stage_keeps_the_previous_image() {
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
+        let first = build(&podman, &owner(), &spec("app", 1));
+        let failing = TWO_STAGES.replace("[2/2] COMMIT ducky-b2e65e88/staging-1\n", "Error: building at STEP \"COPY --from=build /app /app\": no such file\n");
+        podman.0.lock().unwrap().output = failing;
+        podman.0.lock().unwrap().exit = 1;
+        let second = build(&podman, &owner(), &spec("app", 2));
+        assert_eq!(second.error.as_deref(), Some("The image build failed (exit 1)."));
+        assert_eq!(second.failed_stage(), Some("alpine:3.20"));
+        assert_eq!(podman.id("ducky-b2e65e88/app"), first.image_id, "the chat's tag still points at the last good image");
+        assert!(second.output.ends_with("no such file"));
+    }
+
+    #[test]
+    fn a_rebuild_keeps_the_image_it_replaced_as_rollback() {
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
+        let first = build(&podman, &owner(), &spec("app:dev", 1));
+        let second = build(&podman, &owner(), &spec("app:dev", 2));
+        assert_eq!(second.rollback.as_deref(), Some("ducky-b2e65e88/app:dev-rollback"));
+        assert_eq!(podman.id("ducky-b2e65e88/app:dev-rollback"), first.image_id);
+        assert_eq!(podman.id("ducky-b2e65e88/app:dev"), second.image_id);
+        assert_eq!(rollback_name("ducky-x/app"), "ducky-x/app:latest-rollback");
+        // An identical rebuild replaces nothing.
+        podman.0.lock().unwrap().same_id = true;
+        build(&podman, &owner(), &spec("same", 3));
+        assert_eq!(build(&podman, &owner(), &spec("same", 4)).rollback, None);
+    }
+
+    #[test]
+    fn a_cancelled_build_is_marked_and_moves_nothing() {
+        let podman = Podman::default();
+        podman.0.lock().unwrap().cancelled = true;
+        let run = build(&podman, &owner(), &spec("app", 1));
+        assert!(run.cancelled);
+        assert_eq!(run.failed_stage(), None);
+        assert_eq!(podman.id("ducky-b2e65e88/app"), None);
+    }
+
+    #[test]
+    fn preflight_names_buildkit_only_features_and_other_platforms() {
+        let file = "# syntax=docker/dockerfile:1\nFROM --platform=linux/arm64 alpine\nFROM --platform=$BUILDPLATFORM alpine\nRUN --mount=type=ssh git clone x\n";
+        let notes = preflight(file, "linux/amd64");
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes[0].contains("syntax"));
+        assert!(notes[1].contains("Needs platform linux/arm64"));
+        assert!(notes[2].contains("type=ssh"));
+        assert!(preflight("FROM alpine\n", "linux/amd64").is_empty());
     }
 }
