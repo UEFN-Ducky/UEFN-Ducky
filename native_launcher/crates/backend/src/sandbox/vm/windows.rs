@@ -210,6 +210,89 @@ impl Podman {
     }
 }
 
+/// What S6.2c's steps need from the machine; a fake in tests.
+trait Machine {
+    /// `podman info` from the PC: the user's socket answers.
+    async fn info(&self) -> Result<String, String>;
+    async fn sh(&self, root: bool, script: &str) -> Result<String, String>;
+    /// Running WSL distros other than this machine's.
+    async fn others(&self) -> Vec<String>;
+}
+
+impl Machine for Podman {
+    async fn info(&self) -> Result<String, String> {
+        self.run(&["info".into()], 60).await
+    }
+    async fn sh(&self, root: bool, script: &str) -> Result<String, String> {
+        Podman::sh(self, root, script).await
+    }
+    async fn others(&self) -> Vec<String> {
+        let ours = format!("podman-{}", self.name);
+        wsl::running_distros().await.into_iter().filter(|name| *name != ours).collect()
+    }
+}
+
+/// Bridge networks need these nftables modules; a rootless user can't load them (S1.5).
+pub const FIB_MODULES: [&str; 4] = ["nft_fib", "nft_fib_ipv4", "nft_fib_ipv6", "nft_fib_inet"];
+
+/// Root script: load each module; one that is built in passes, one that is absent is named.
+pub fn fib_script() -> String {
+    format!(
+        "missing=''; for m in {}; do modprobe $m 2>/dev/null || [ -d /sys/module/$m ] || grep -qs \"/$m.ko\" /lib/modules/$(uname -r)/modules.builtin || missing=\"$missing $m\"; done; echo \"ducky-fib-missing:$missing\"",
+        FIB_MODULES.join(" ")
+    )
+}
+
+/// `(bridges_ready, reason)` from what [`fib_script`] printed.
+pub fn bridges_from(said: &Result<String, String>) -> (bool, Option<String>) {
+    let text = match said {
+        Err(error) => return (false, Some(format!("Bridge networks are off: the module check failed ({error})."))),
+        Ok(text) => text,
+    };
+    match text.lines().find_map(|line| line.trim().strip_prefix("ducky-fib-missing:")) {
+        None => (false, Some("Bridge networks are off: the module check printed nothing.".into())),
+        Some(missing) if missing.trim().is_empty() => (true, None),
+        Some(missing) => (
+            false,
+            Some(format!("Bridge networks are off: this WSL kernel lacks {}. Containers still run on the default network.", missing.trim())),
+        ),
+    }
+}
+
+async fn load_bridges(machine: &impl Machine) -> (bool, Option<String>) {
+    bridges_from(&machine.sh(true, &fib_script()).await)
+}
+
+/// Root part of the hand start: the user's runtime folder, which a failed user session never made.
+pub const HAND_START_ROOT: &str = "mkdir -p /run/user/1000 && chown 1000:1000 /run/user/1000 && chmod 700 /run/user/1000";
+/// The user's engine without the systemd session another distro holds (S1.5: cgroupfs works).
+pub const HAND_START: &str = "export XDG_RUNTIME_DIR=/run/user/$(id -u); mkdir -p $XDG_RUNTIME_DIR/podman; setsid nohup podman --cgroup-manager=cgroupfs system service --time=0 unix://$XDG_RUNTIME_DIR/podman/podman.sock >/dev/null 2>&1 < /dev/null &";
+
+/// The fix when another distro holds the session. Ducky never terminates a distro itself.
+pub fn busy_answer(error: &str, others: &[String]) -> String {
+    let last = error.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or("no answer");
+    let name = if others.is_empty() { "<the other distro>".to_string() } else { others.join(", ") };
+    format!("The sandbox VM could not start its engine: another Linux distro on this PC holds the session ({last}). Close it with wsl --terminate {name}, then try again.")
+}
+
+/// The user's socket answers, or gets one hand-started service and a second look.
+async fn engine_up(machine: &impl Machine) -> Result<(), String> {
+    if machine.info().await.is_ok() {
+        return Ok(());
+    }
+    let _ = machine.sh(true, HAND_START_ROOT).await;
+    let _ = machine.sh(false, HAND_START).await;
+    let mut last = String::new();
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        match machine.info().await {
+            Ok(_) => return Ok(()),
+            Err(error) => last = error,
+        }
+    }
+    Err(busy_answer(&last, &machine.others().await))
+}
+
 /// Turn the automount of every drive off and mount only `root`; if the check after the
 /// restart fails, put automount back. True when the drives are hidden.
 async fn mount_one_folder(podman: &Podman, root: &Path) -> bool {
@@ -224,9 +307,14 @@ async fn mount_one_folder(podman: &Podman, root: &Path) -> bool {
     false
 }
 
+/// WSL ignores `machine init --cpus/--memory` (S1.5 saw 8 CPUs and 11.9 GB): Windows holds them.
+pub const LIMITS_NOTE: &str = "Windows holds this machine's CPU and memory (WSL ignores Podman's --cpus and --memory).";
+
 /// S6.2: Podman's zip, then Ducky's machine (created once, started when stopped), drives
-/// hidden once, host addresses rejected every time. Answers like `runtimes::setup` plus
-/// `drives_hidden` and `host_blocked`; without WSL 2 it answers S8.5's reason and tries nothing.
+/// hidden once, bridge modules loaded and host addresses rejected every time, the engine
+/// checked (hand-started once when another distro holds the session). Answers like
+/// `runtimes::setup` plus `drives_hidden`, `host_blocked`, `bridges_ready`; without WSL 2 it
+/// answers S8.5's reason and tries nothing. Only Ducky's own machine is touched.
 pub async fn ensure_ready() -> Value {
     let _held = LOCK.lock().await;
     let wsl_state = wsl::state().await;
@@ -261,11 +349,16 @@ pub async fn ensure_ready() -> Value {
             hidden
         }
     };
+    let (bridges, bridges_why) = load_bridges(&podman).await;
     let blocked = podman.sh(true, &host_block_script(&pc_addresses().await)).await.is_ok_and(|said| said.contains("ducky-host-blocked"));
+    if let Err(answer) = engine_up(&podman).await {
+        return json!({"ok": false, "runtime": "podman", "machine": podman.name, "error": answer});
+    }
     let _ = tokio::fs::write(data.join(READY), &podman.name).await;
     json!({
         "ok": true, "runtime": "podman", "path": podman.exe.to_string_lossy(), "version": wsl::PODMAN_VERSION,
-        "machine": podman.name, "drives_hidden": hidden, "host_blocked": blocked, "already": made,
+        "machine": podman.name, "drives_hidden": hidden, "host_blocked": blocked,
+        "bridges_ready": bridges, "bridges_why": bridges_why, "limits": LIMITS_NOTE, "already": made,
     })
 }
 
@@ -350,6 +443,89 @@ mod tests {
             assert!(!source.contains(&exec) && !source.contains(&distro));
         }
         assert!(include_str!("windows.rs").contains("self.machine(\"ssh\")"));
+    }
+
+    /// Answers `info` from `infos` in turn (the last one repeats) and records every script.
+    struct Fake {
+        infos: std::sync::Mutex<Vec<Result<String, String>>>,
+        sh_says: Result<String, String>,
+        scripts: std::sync::Mutex<Vec<(bool, String)>>,
+    }
+
+    impl Fake {
+        fn new(infos: Vec<Result<String, String>>, sh_says: Result<String, String>) -> Self {
+            Fake { infos: std::sync::Mutex::new(infos), sh_says, scripts: std::sync::Mutex::new(Vec::new()) }
+        }
+        fn scripts(&self) -> Vec<(bool, String)> {
+            self.scripts.lock().unwrap().clone()
+        }
+    }
+
+    impl Machine for Fake {
+        async fn info(&self) -> Result<String, String> {
+            let mut infos = self.infos.lock().unwrap();
+            if infos.len() > 1 { infos.remove(0) } else { infos[0].clone() }
+        }
+        async fn sh(&self, root: bool, script: &str) -> Result<String, String> {
+            self.scripts.lock().unwrap().push((root, script.to_string()));
+            self.sh_says.clone()
+        }
+        async fn others(&self) -> Vec<String> {
+            vec!["Ubuntu-24.04".into()]
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fib_modules_are_loaded_before_the_first_container() {
+        let fake = Fake::new(vec![Ok("up".into())], Ok("ducky-fib-missing:\n".into()));
+        assert_eq!(load_bridges(&fake).await, (true, None));
+        let scripts = fake.scripts();
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].0, "modprobe needs root");
+        for module in FIB_MODULES {
+            assert!(scripts[0].1.contains(module), "{module}");
+        }
+        // ensure_ready loads them before it reports the machine ready.
+        let source = include_str!("windows.rs");
+        let body = &source[source.find("pub async fn ensure_ready").unwrap()..];
+        assert!(body.find("load_bridges(&podman)").unwrap() < body.find("data.join(READY)").unwrap());
+    }
+
+    #[test]
+    fn a_missing_module_is_tolerated_and_reported() {
+        let (ready, why) = bridges_from(&Ok("ducky-fib-missing: nft_fib_inet\n".into()));
+        assert!(!ready);
+        assert!(why.unwrap().contains("nft_fib_inet"));
+        assert!(fib_script().contains("/sys/module/$m") && fib_script().contains("modules.builtin"));
+        assert!(!bridges_from(&Err("ssh: exit 1".into())).0);
+        assert!(!bridges_from(&Ok(String::new())).0);
+    }
+
+    #[tokio::test]
+    async fn a_silent_socket_gets_one_hand_started_service() {
+        let fake = Fake::new(vec![Err("cannot connect to Podman".into()), Ok("up".into())], Ok(String::new()));
+        assert_eq!(engine_up(&fake).await, Ok(()));
+        let started: Vec<_> = fake.scripts().into_iter().filter(|(root, script)| !root && script.contains("system service")).collect();
+        assert_eq!(started.len(), 1);
+        assert!(started[0].1.contains("--cgroup-manager=cgroupfs") && started[0].1.contains("--time=0"));
+        let fine = Fake::new(vec![Ok("up".into())], Ok(String::new()));
+        assert_eq!(engine_up(&fine).await, Ok(()));
+        assert!(fine.scripts().is_empty(), "a live socket is left alone");
+    }
+
+    #[tokio::test]
+    async fn a_busy_session_answers_the_fix_and_terminates_nothing() {
+        let busy = "podman info: Error: unable to connect\nuser@1000.service: Failed to spawn executor: Device or resource busy\n";
+        let fake = Fake::new(vec![Err(busy.into())], Ok(String::new()));
+        let answer = engine_up(&fake).await.unwrap_err();
+        assert_eq!(
+            answer,
+            "The sandbox VM could not start its engine: another Linux distro on this PC holds the session (user@1000.service: Failed to spawn executor: Device or resource busy). Close it with wsl --terminate Ubuntu-24.04, then try again."
+        );
+        for (_, script) in fake.scripts() {
+            assert!(!script.contains("terminate") && !script.contains("shutdown") && !script.contains("wslconfig"), "{script}");
+        }
+        assert!(!include_str!("windows.rs").contains(&["wsl.exe\", \"--", "terminate"].concat()));
     }
 
     #[tokio::test]

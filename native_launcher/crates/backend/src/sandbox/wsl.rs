@@ -100,11 +100,11 @@ fn wsl_exe() -> std::path::PathBuf {
     std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into()).join("System32").join("wsl.exe")
 }
 
-/// Runs `wsl <arg>`: (stdout + stderr, exit code), None when it did not run.
-async fn wsl_says(arg: &str) -> Option<(String, Option<i32>)> {
+/// Runs `wsl <args>`: (stdout + stderr, exit code), None when it did not run.
+async fn wsl_says(args: &[&str]) -> Option<(String, Option<i32>)> {
     let mut command = tokio::process::Command::new(wsl_exe());
     command
-        .arg(arg)
+        .args(args)
         .env("WSL_UTF8", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -123,14 +123,29 @@ pub async fn state() -> WslState {
     if !cfg!(windows) {
         return WslState::NotInstalled;
     }
-    let Some((status, code)) = wsl_says("--status").await else {
+    let Some((status, code)) = wsl_says(&["--status"]).await else {
         return WslState::NotInstalled;
     };
     let version = match code {
-        Some(0) => wsl_says("--version").await.map(|(said, _)| said).unwrap_or_default(),
+        Some(0) => wsl_says(&["--version"]).await.map(|(said, _)| said).unwrap_or_default(),
         _ => String::new(),
     };
     state_from(&format!("{status}\n{version}"), code)
+}
+
+/// Names of the running WSL distros (read only: Ducky never stops one).
+pub async fn running_distros() -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    match wsl_says(&["--list", "--running", "--quiet"]).await {
+        Some((said, Some(0))) => distro_names(&said),
+        _ => Vec::new(),
+    }
+}
+
+fn distro_names(said: &str) -> Vec<String> {
+    said.lines().map(|line| line.trim().trim_matches('\u{feff}')).filter(|line| !line.is_empty()).map(String::from).collect()
 }
 
 /// Refuse before any download or `machine init` unless WSL is ready.
