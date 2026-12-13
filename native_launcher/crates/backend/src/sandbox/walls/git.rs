@@ -1,20 +1,16 @@
 //! Git rules for a sandbox's worktrees (S3.2): git inside the walls reaches only what a
 //! commit needs in the person's repo, and nothing that later runs outside the walls.
 //!
-//! For each worktree the sandbox recorded (`worktrees.json`, written by `gitops::worktree`):
+//! For each worktree the sandbox recorded that checks out (`gitops::checked_worktrees`):
 //! read-write `<repo>/.git/{objects,refs,logs,lfs}` and that worktree's own
 //! `<repo>/.git/worktrees/<name>`; read-only the rest of `<repo>/.git` (`config`, `hooks`,
 //! `info`, `modules`, `packed-refs`, other worktrees). `packed-refs.lock` can't be made, so
 //! deleting a packed branch, `git pack-refs` and `git gc` belong in the project (S8.1).
-//!
-//! `worktrees.json` sits in the sandbox root (unwritable from inside, S3.1); the check that
-//! the repo really has that worktree, and that it lives in this sandbox, is the second lock.
 //! Touches the disk: call it from `spawn_blocking`.
-#![allow(clippy::disallowed_methods)]
 
 use std::path::{Path, PathBuf};
 
-use super::super::{gitops, paths};
+use super::super::gitops;
 
 /// Folders of the shared `.git` a worktree's commits write. Missing ones (`lfs` without
 /// git-lfs) are left out: a rule for a path that isn't there is not granted.
@@ -29,19 +25,10 @@ pub struct GitPaths {
 
 /// The git paths `sandbox`'s recorded worktrees may use; rows that don't check out grant nothing.
 pub fn git_paths(sandbox: &Path) -> GitPaths {
-    let within = paths::norm(sandbox);
     let mut out = GitPaths::default();
-    for row in gitops::records(sandbox) {
-        let (Some(repo), Some(path)) = (row["repo"].as_str(), row["path"].as_str()) else { continue };
-        let tree = paths::norm(Path::new(path));
-        if tree == within || !tree.starts_with(&within) {
-            continue;
-        }
-        // ponytail: a repo whose `.git` is a file (itself a linked worktree or a submodule) grants nothing; follow its commondir if someone needs it.
-        let git_dir = paths::norm(&Path::new(repo).join(".git"));
-        let Some(own) = own_entry(&git_dir, &tree) else { continue };
+    for gitops::Checked { git_dir, entry } in gitops::checked_worktrees(sandbox) {
         let shared = SHARED_RW.iter().map(|part| git_dir.join(part)).filter(|dir| dir.is_dir());
-        for dir in shared.chain([own]) {
+        for dir in shared.chain([entry]) {
             if !out.rw.contains(&dir) {
                 out.rw.push(dir);
             }
@@ -53,25 +40,12 @@ pub fn git_paths(sandbox: &Path) -> GitPaths {
     out
 }
 
-/// `<git_dir>/worktrees/<name>` whose `gitdir` file points at `<tree>/.git`.
-fn own_entry(git_dir: &Path, tree: &Path) -> Option<PathBuf> {
-    let want = paths::norm(&tree.join(".git"));
-    std::fs::read_dir(git_dir.join("worktrees")).ok()?.flatten().map(|entry| paths::norm(&entry.path())).find(|entry| {
-        entry.is_dir() && std::fs::read_to_string(entry.join("gitdir")).is_ok_and(|text| paths::norm(Path::new(text.trim())) == want)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::sandbox::gitops::tests::{record_rows, repo_with_worktree, run_git};
+    use crate::sandbox::paths;
 
-    fn run_git(args: &[&str], cwd: &Path) {
-        let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    /// A repo with one commit, a sandbox, and a worktree of the repo in the sandbox's work folder.
     struct Setup {
         base: PathBuf,
         repo: PathBuf,
@@ -82,19 +56,12 @@ mod tests {
     impl Setup {
         fn new() -> Self {
             let base = std::env::temp_dir().join(format!("ducky-wall-git-{}", crate::api::uuid4()));
-            let (repo, sandbox) = (base.join("repo"), base.join("box"));
-            std::fs::create_dir_all(&repo).unwrap();
-            std::fs::create_dir_all(sandbox.join("work")).unwrap();
-            run_git(&["init", "-q"], &repo);
-            run_git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"], &repo);
-            let tree = sandbox.join("work").join("wt");
-            run_git(&["worktree", "add", "-q", "--detach", &tree.to_string_lossy(), "HEAD"], &repo);
+            let (repo, sandbox, tree) = repo_with_worktree(&base);
             Setup { base, repo, sandbox, tree }
         }
 
         fn rows(&self, rows: &[(&Path, &Path)]) -> GitPaths {
-            let rows: Vec<_> = rows.iter().map(|(repo, path)| json!({"repo": repo.to_string_lossy(), "path": path.to_string_lossy()})).collect();
-            std::fs::write(self.sandbox.join("worktrees.json"), serde_json::to_string(&rows).unwrap()).unwrap();
+            record_rows(&self.sandbox, rows);
             git_paths(&self.sandbox)
         }
 

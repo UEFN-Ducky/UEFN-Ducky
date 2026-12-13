@@ -144,6 +144,39 @@ pub(crate) fn records(sandbox: &Path) -> Vec<Value> {
     rows.and_then(|rows| rows.as_array().cloned()).unwrap_or_default().into_iter().filter(Value::is_object).collect()
 }
 
+/// One recorded worktree that checks out: its repo's `.git` and its own `.git/worktrees/<name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Checked {
+    pub git_dir: PathBuf,
+    pub entry: PathBuf,
+}
+
+/// The rows of `sandbox`'s `worktrees.json` that are real: the path is inside the sandbox
+/// (not its root) and the repo has a worktree entry whose `gitdir` points at `<path>/.git`.
+/// The record is a file in the sandbox root, so this is the second lock (S3.2, S3.11).
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+pub(crate) fn checked_worktrees(sandbox: &Path) -> Vec<Checked> {
+    let within = paths::norm(sandbox);
+    let mut out = Vec::new();
+    for row in records(sandbox) {
+        let (Some(repo), Some(path)) = (row["repo"].as_str(), row["path"].as_str()) else { continue };
+        let tree = paths::norm(Path::new(path));
+        if tree == within || !tree.starts_with(&within) {
+            continue;
+        }
+        // ponytail: a repo whose `.git` is a file (itself a linked worktree or a submodule) never checks out; follow its commondir if someone needs it.
+        let git_dir = paths::norm(&Path::new(repo).join(".git"));
+        let want = paths::norm(&tree.join(".git"));
+        let entry = std::fs::read_dir(git_dir.join("worktrees")).into_iter().flatten().flatten().map(|entry| paths::norm(&entry.path())).find(|entry| {
+            entry.is_dir() && std::fs::read_to_string(entry.join("gitdir")).is_ok_and(|text| paths::norm(Path::new(text.trim())) == want)
+        });
+        if let Some(entry) = entry {
+            out.push(Checked { git_dir, entry });
+        }
+    }
+    out
+}
+
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
 fn save_records(sandbox: &Path, rows: &[Value]) {
     let _ = std::fs::write(sandbox.join("worktrees.json"), serde_json::to_string_pretty(rows).unwrap_or_default());
@@ -191,7 +224,10 @@ pub async fn worktree(api: &Arc<Api>, conv_id: &str, repo_path: &str, commit: &s
     })
     .await?;
     let path = sandbox.join("work").join(folder_name(if name.is_empty() { &default_name } else { name }, "worktree"));
-    Ok(json!({"ok": true, "path": path.to_string_lossy(), "commit": sha, "copied": copied, "missing": missing}))
+    // A sandbox's first worktree moves its builds into the shared folder from its next command on (S3.11).
+    let box_dir = sandbox.clone();
+    let build_folder = blocking(move || paths::build_folder(&box_dir)).await?;
+    Ok(json!({"ok": true, "path": path.to_string_lossy(), "commit": sha, "copied": copied, "missing": missing, "build_folder": build_folder.to_string_lossy()}))
 }
 
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
@@ -268,8 +304,27 @@ async fn remove_worktrees_in(sandbox: PathBuf) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Under `base`: a repo with one commit, a sandbox (`box`), and a worktree of the repo in
+    /// the sandbox's work folder. `(repo, sandbox, tree)`.
+    pub(crate) fn repo_with_worktree(base: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let (repo, sandbox) = (base.join("repo"), base.join("box"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(sandbox.join("work")).unwrap();
+        run_git(&["init", "-q"], &repo);
+        run_git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"], &repo);
+        let tree = sandbox.join("work").join("wt");
+        run_git(&["worktree", "add", "-q", "--detach", &tree.to_string_lossy(), "HEAD"], &repo);
+        (repo, sandbox, tree)
+    }
+
+    /// `sandbox`'s `worktrees.json` set to these `(repo, path)` rows.
+    pub(crate) fn record_rows(sandbox: &Path, rows: &[(&Path, &Path)]) {
+        let rows: Vec<Value> = rows.iter().map(|(repo, path)| json!({"repo": repo.to_string_lossy(), "path": path.to_string_lossy()})).collect();
+        save_records(sandbox, &rows);
+    }
 
     #[test]
     fn folder_names_are_short_and_plain() {
@@ -278,7 +333,7 @@ mod tests {
         assert_eq!(folder_name(&"x".repeat(81), "repo"), "repo");
     }
 
-    fn run_git(args: &[&str], cwd: &Path) -> String {
+    pub(crate) fn run_git(args: &[&str], cwd: &Path) -> String {
         let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()

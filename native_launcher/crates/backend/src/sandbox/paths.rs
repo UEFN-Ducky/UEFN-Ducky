@@ -39,6 +39,17 @@ pub fn cargo_target_root() -> PathBuf {
     crate::app_data_dir().join("cargo-target")
 }
 
+/// Where `sandbox` builds Rust (S3.11): build output is code, so only a sandbox holding a real
+/// worktree of the person's repo shares [`cargo_target_root`]; any other builds in its own
+/// `temp/cargo-target`. The walls grant this folder and `CARGO_TARGET_DIR` names it.
+pub fn build_folder(sandbox: &Path) -> PathBuf {
+    if super::gitops::checked_worktrees(sandbox).is_empty() {
+        sandbox.join("temp").join("cargo-target")
+    } else {
+        cargo_target_root()
+    }
+}
+
 pub fn valid_conv(conv_id: &str) -> Result<String, String> {
     let cid = conv_id.trim();
     if !CONV_ID.is_match(cid) || cid == "." || cid == ".." {
@@ -351,7 +362,7 @@ pub fn sandbox_env(sandbox: &Path, extra: &Map<String, Value>) -> BTreeMap<Strin
         ("npm_config_cache", at("appdata/Local/npm-cache")),
         ("npm_config_prefix", at("appdata/Roaming/npm")),
         ("CARGO_HOME", at("home/.cargo")),
-        ("CARGO_TARGET_DIR", cargo_target_root().to_string_lossy().into_owned()),
+        ("CARGO_TARGET_DIR", build_folder(sandbox).to_string_lossy().into_owned()),
         ("GOPATH", at("home/go")),
         ("GIT_CONFIG_NOSYSTEM", "1".into()),
         // Deep node_modules trees pass Windows' 260-character limit; git refuses them unless told.
@@ -408,13 +419,53 @@ pub(super) mod tests {
         assert!(!is_sandbox_path(&root().join("..").join("elsewhere"), ""));
     }
 
+    use crate::sandbox::gitops::tests::{record_rows, repo_with_worktree, run_git};
+
+    fn temp_base(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ducky-build-{tag}-{}", crate::api::uuid4()))
+    }
+
     #[test]
-    fn every_sandbox_shares_one_cargo_target() {
+    fn a_sandbox_with_a_worktree_shares_the_build_folder() {
+        let base = temp_base("shared");
+        let (repo, sandbox, tree) = repo_with_worktree(&base);
+        record_rows(&sandbox, &[(&repo, &tree)]);
+        assert_eq!(build_folder(&sandbox), cargo_target_root());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_sandbox_without_one_builds_in_its_own_temp() {
+        let base = temp_base("own");
+        let sandbox = base.join("box");
+        std::fs::create_dir_all(sandbox.join("work")).unwrap();
+        assert_eq!(build_folder(&sandbox), sandbox.join("temp").join("cargo-target"));
         let none = Map::new();
-        let a = sandbox_env(&root().join("chat-a"), &none);
-        let b = sandbox_env(&root().join("chat-b"), &none);
-        assert_eq!(a["CARGO_TARGET_DIR"], cargo_target_root().to_string_lossy());
-        assert_eq!(a["CARGO_TARGET_DIR"], b["CARGO_TARGET_DIR"]);
+        assert_ne!(sandbox_env(&root().join("chat-a"), &none)["CARGO_TARGET_DIR"], sandbox_env(&root().join("chat-b"), &none)["CARGO_TARGET_DIR"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_worktree_row_pointing_outside_the_sandbox_does_not_count() {
+        let base = temp_base("outside");
+        let (repo, sandbox, _) = repo_with_worktree(&base);
+        let outside = base.join("outside");
+        run_git(&["worktree", "add", "-q", "--detach", &outside.to_string_lossy(), "HEAD"], &repo);
+        record_rows(&sandbox, &[(&repo, &outside)]);
+        assert_eq!(build_folder(&sandbox), sandbox.join("temp").join("cargo-target"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // The rules side is `policy_for` (S3.1), which grants `build_folder`; this pins the env to it.
+    #[test]
+    fn the_environment_and_the_rules_name_the_same_folder() {
+        let base = temp_base("same");
+        let (repo, sandbox, tree) = repo_with_worktree(&base);
+        let none = Map::new();
+        assert_eq!(sandbox_env(&sandbox, &none)["CARGO_TARGET_DIR"], build_folder(&sandbox).to_string_lossy());
+        record_rows(&sandbox, &[(&repo, &tree)]);
+        assert_eq!(sandbox_env(&sandbox, &none)["CARGO_TARGET_DIR"], build_folder(&sandbox).to_string_lossy());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// `link` pointing at the folder `target`: a junction on Windows (no admin needed).
