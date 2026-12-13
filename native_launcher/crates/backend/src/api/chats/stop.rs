@@ -8,7 +8,8 @@ use std::time::Duration;
 use super::Api;
 use crate::agent::turn::agents::stop_agent;
 use crate::agent::turn::state::RUNS;
-use crate::sandbox::{gitops, paths, programs};
+use crate::sandbox::paths;
+use crate::sandbox::teardown::{self, Why};
 use crate::store::now;
 use crate::terminals::manager::MANAGER;
 use crate::tools::panel::permission::{forget_chat, Kv};
@@ -53,16 +54,20 @@ pub(super) async fn stop_before_delete(api: &Api, conv_ids: &[String]) {
     let _ = tokio::time::timeout(STOP_BEFORE_DELETE, stopping).await;
 }
 
-/// `sandbox.service.clear`: the chat's programs, its worktrees and its sandbox folder.
-async fn clear_sandbox(conv_id: &str) {
+/// `sandbox.service.clear`: everything the chat's sandbox runs ends through teardown (its
+/// programs, relay forwards, worktrees and VM box; its terminals already went in
+/// `stop_before_delete`), then its folder goes. What teardown did (`Null`: no sandbox).
+/// A teardown step that fails never keeps the folder.
+async fn clear_sandbox(conv_id: &str) -> serde_json::Value {
     let id = conv_id.to_string();
     if !tokio::task::spawn_blocking(move || paths::exists(&id)).await.unwrap_or(false) {
-        return;
+        return serde_json::Value::Null;
     }
-    programs::stop(conv_id, 0).await;
-    gitops::remove_worktrees(conv_id).await;
-    let Ok(dir) = paths::sandbox_dir(conv_id, false) else { return };
-    let _ = tokio::task::spawn_blocking(move || paths::remove_tree(&dir)).await;
+    let ended = teardown::chat(None, conv_id, Why::Clear).await;
+    if let Ok(dir) = paths::sandbox_dir(conv_id, false) {
+        let _ = tokio::task::spawn_blocking(move || paths::remove_tree(&dir)).await;
+    }
+    ended
 }
 
 /// What a deleted chat leaves outside its own rows: its remembered approvals (its "Allow
@@ -90,5 +95,26 @@ mod tests {
         let ids = ["seat", "", " lead ", "seat"].map(String::from);
         assert_eq!(unique(&ids), vec!["lead".to_string(), "seat".to_string()]);
         assert!(unique(&[String::new()]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deleted_chat_s_box_and_forwards_go_with_it() {
+        let id = "stop-rs-deleted-chat";
+        paths::sandbox_dir(id, true).unwrap();
+        teardown::TEST_BOXES.lock().unwrap().insert(id.into());
+        let ended = clear_sandbox(id).await;
+        assert_eq!(ended["box_removed"], serde_json::json!(true));
+        assert!(ended.get("relays_closed").is_some());
+        assert!(ended.get("programs").is_some());
+        assert!(!teardown::TEST_BOXES.lock().unwrap().contains(id));
+        assert!(!paths::exists(id));
+    }
+
+    #[tokio::test]
+    async fn a_chat_without_a_sandbox_tears_nothing_down() {
+        let id = "stop-rs-no-sandbox";
+        teardown::TEST_BOXES.lock().unwrap().insert(id.into());
+        assert_eq!(clear_sandbox(id).await, serde_json::Value::Null);
+        assert!(teardown::TEST_BOXES.lock().unwrap().remove(id));
     }
 }

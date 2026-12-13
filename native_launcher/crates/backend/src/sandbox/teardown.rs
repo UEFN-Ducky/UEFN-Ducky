@@ -52,10 +52,13 @@ pub fn is_chats(cwd: &str, sandbox: &Path) -> bool {
 /// End `conv_id`'s things for `why` (never another chat's). The answer names what went:
 /// `terminals_closed`, `programs` (programs::stop's answer), `relays_closed`,
 /// `worktrees_removed` (paths only, never a remote URL) and `box_removed`.
-pub async fn chat(api: &Arc<Api>, conv_id: &str, why: Why) -> Value {
+/// `api` = `None` for a caller with no `Api` (a deleted chat, whose terminals
+/// `stop_before_delete` already closed): the terminal step is skipped, the rest runs.
+/// A step that fails never stops the next one.
+pub async fn chat(api: Option<&Arc<Api>>, conv_id: &str, why: Why) -> Value {
     let todo = steps(why);
     let mut answer = json!({"ok": true, "why": format!("{why:?}").to_lowercase()});
-    if todo.terminals {
+    if let (true, Some(api)) = (todo.terminals, api) {
         let closed = match why {
             Why::Cancel => MANAGER.close_for_turn_end(api, conv_id).await,
             _ => close_terminals_in(api, conv_id).await,
@@ -105,8 +108,17 @@ async fn close_terminals_in(api: &Arc<Api>, conv_id: &str) -> Vec<String> {
     shells.iter().map(|shell| shell.id.clone()).collect()
 }
 
+/// Test hook: chats that "have" a box in tests. `remove_box` removes theirs (`Ok(true)`)
+/// without a VM engine. Each test uses its own chat id, so parallel tests never meet.
+#[cfg(test)]
+pub(crate) static TEST_BOXES: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 /// The chat's box in Ducky's Linux VM; `Ok(false)` when there is no VM engine on this PC.
 async fn remove_box(conv_id: &str) -> Result<bool, String> {
+    #[cfg(test)]
+    if TEST_BOXES.lock().unwrap_or_else(|p| p.into_inner()).remove(conv_id) {
+        return Ok(true);
+    }
     let cid = conv_id.to_string();
     tokio::task::spawn_blocking(move || match super::vm::production() {
         Some(engine) => super::vm::guest::remove_box(engine.as_ref(), &cid).map(|()| true),
@@ -148,6 +160,16 @@ mod tests {
         assert!(!is_chats(&two.join("work").to_string_lossy(), &one));
         assert!(!is_chats(&root.to_string_lossy(), &one));
         assert!(!is_chats("", &one));
+    }
+
+    #[tokio::test]
+    async fn a_clear_without_an_api_still_ends_the_box_and_forwards() {
+        TEST_BOXES.lock().unwrap().insert("teardown-no-api".into());
+        let answer = chat(None, "teardown-no-api", Why::Clear).await;
+        assert_eq!(answer["box_removed"], json!(true));
+        assert_eq!(answer["relays_closed"], json!(0));
+        assert!(answer.get("terminals_closed").is_none());
+        assert!(!TEST_BOXES.lock().unwrap().contains("teardown-no-api"));
     }
 
     #[tokio::test]
