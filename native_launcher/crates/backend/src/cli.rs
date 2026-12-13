@@ -22,6 +22,11 @@
 //! its `panel-dist.zip`, else a copy rebuilt from it (the launcher asks).
 //!
 //! `mcp`: the MCP server on stdin/stdout, for an IDE's agent.
+//!
+//! `sandbox-*` ([`SandboxRole`]): the walled sandbox's helper, relay, health check and
+//! engine removal, each `<role> --flag value ...` with exact flags. Routed before any app
+//! start: a bad call prints its usage and exits [`EXIT_USAGE`]; a role this build has no
+//! handler for exits [`EXIT_UNAVAILABLE`]. No window, no server either way.
 #![allow(clippy::disallowed_methods)] // the process's entry: blocking stdin and exits by design
 
 use std::io::{BufRead, Write};
@@ -38,6 +43,139 @@ static HEAP: dhat::Alloc = dhat::Alloc;
 
 /// The first word of each command this answers, `--backend`'s own arguments aside.
 pub const COMMANDS: [&str; 7] = ["mcp", "bridge", "migrate", "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel"];
+
+/// Every `sandbox-*` first word belongs to the backend, unknown ones too (they are refused
+/// there with usage, never taken for a launch).
+pub const SANDBOX_PREFIX: &str = "sandbox-";
+
+/// Whether `word`, argv's first, is a backend command rather than a launch.
+pub fn is_command(word: &str) -> bool {
+    COMMANDS.contains(&word) || word.starts_with(SANDBOX_PREFIX)
+}
+
+/// A malformed sandbox call: unknown role, missing, repeated or unknown flag (`EX_USAGE`).
+pub const EXIT_USAGE: u8 = 64;
+/// A well-formed sandbox call this build has no handler for (`EX_UNAVAILABLE`).
+pub const EXIT_UNAVAILABLE: u8 = 69;
+
+/// The walled sandbox's backend roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxRole {
+    /// `sandbox-exec --spec <run.json>`: start one walled command from its spec.
+    Exec,
+    /// `sandbox-relay --spec <relay.json>`: the network relay for a walled run.
+    Relay,
+    /// `sandbox-check [--out <report.json>]`: which walls this PC can hold.
+    Check,
+    /// `sandbox-engine-remove --engine <id> --confirm <token>`: remove an installed engine.
+    EngineRemove,
+}
+
+impl SandboxRole {
+    pub const ALL: [SandboxRole; 4] = [SandboxRole::Exec, SandboxRole::Relay, SandboxRole::Check, SandboxRole::EngineRemove];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SandboxRole::Exec => "sandbox-exec",
+            SandboxRole::Relay => "sandbox-relay",
+            SandboxRole::Check => "sandbox-check",
+            SandboxRole::EngineRemove => "sandbox-engine-remove",
+        }
+    }
+
+    pub fn from_name(word: &str) -> Option<SandboxRole> {
+        SandboxRole::ALL.into_iter().find(|r| r.name() == word)
+    }
+
+    /// (required, optional) flags; each takes exactly one non-empty value.
+    pub fn flags(self) -> (&'static [&'static str], &'static [&'static str]) {
+        match self {
+            SandboxRole::Exec | SandboxRole::Relay => (&["--spec"], &[]),
+            SandboxRole::Check => (&[], &["--out"]),
+            SandboxRole::EngineRemove => (&["--engine", "--confirm"], &[]),
+        }
+    }
+
+    pub fn usage(self) -> String {
+        let (required, optional) = self.flags();
+        let mut line = format!("usage: {}", self.name());
+        for flag in required {
+            line.push_str(&format!(" {flag} <value>"));
+        }
+        for flag in optional {
+            line.push_str(&format!(" [{flag} <value>]"));
+        }
+        line
+    }
+}
+
+/// A parsed sandbox call: its role and its flags with their values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxCall {
+    pub role: SandboxRole,
+    pub flags: Vec<(String, String)>,
+}
+
+impl SandboxCall {
+    pub fn get(&self, flag: &str) -> Option<&str> {
+        self.flags.iter().find(|(f, _)| f == flag).map(|(_, v)| v.as_str())
+    }
+}
+
+/// The entry `cli-link` attaches per role; its return is the process's exit code.
+pub type SandboxHandler = fn(&SandboxCall) -> u8;
+
+/// Read `args` (the role first). Err is the message to print, usage included.
+pub fn parse_sandbox(args: &[String]) -> Result<SandboxCall, String> {
+    let word = args.first().map_or("", String::as_str);
+    let Some(role) = SandboxRole::from_name(word) else {
+        let known: Vec<&str> = SandboxRole::ALL.iter().map(|r| r.name()).collect();
+        return Err(format!("unknown sandbox command `{word}`; known: {}", known.join(", ")));
+    };
+    let (required, optional) = role.flags();
+    let mut flags: Vec<(String, String)> = Vec::new();
+    let mut rest = args[1..].iter();
+    while let Some(flag) = rest.next() {
+        if !required.contains(&flag.as_str()) && !optional.contains(&flag.as_str()) {
+            return Err(format!("{}: unknown option `{flag}`\n{}", role.name(), role.usage()));
+        }
+        if flags.iter().any(|(f, _)| f == flag) {
+            return Err(format!("{}: `{flag}` given twice\n{}", role.name(), role.usage()));
+        }
+        match rest.next() {
+            Some(value) if !value.is_empty() && !value.starts_with("--") => flags.push((flag.clone(), value.clone())),
+            _ => return Err(format!("{}: `{flag}` needs a value\n{}", role.name(), role.usage())),
+        }
+    }
+    if let Some(missing) = required.iter().find(|r| !flags.iter().any(|(f, _)| f == *r)) {
+        return Err(format!("{}: missing `{missing}`\n{}", role.name(), role.usage()));
+    }
+    Ok(SandboxCall { role, flags })
+}
+
+/// The handler each role runs in this build. ponytail: none attached yet; `cli-link` fills
+/// these in, so every well-formed call answers [`EXIT_UNAVAILABLE`] until then.
+pub fn sandbox_handler(_role: SandboxRole) -> Option<SandboxHandler> {
+    None
+}
+
+/// Parse and run one sandbox call with `handler`'s table; returns the exit code.
+pub fn dispatch_sandbox(args: &[String], handler: impl Fn(SandboxRole) -> Option<SandboxHandler>) -> u8 {
+    let call = match parse_sandbox(args) {
+        Ok(call) => call,
+        Err(message) => {
+            eprintln!("{message}");
+            return EXIT_USAGE;
+        }
+    };
+    match handler(call.role) {
+        Some(run) => run(&call),
+        None => {
+            eprintln!("{}: not available in this build", call.role.name());
+            EXIT_UNAVAILABLE
+        }
+    }
+}
 
 pub fn port_arg(args: &[String]) -> u16 {
     let mut args = args.iter();
@@ -73,6 +211,9 @@ fn launcher_lines() -> (oneshot::Receiver<()>, crate::LauncherCalls) {
 /// Run the backend with `args` (argv without the program, and without `--backend`).
 pub fn run(args: Vec<String>) -> ExitCode {
     let first = args.first().map(String::as_str);
+    if first.is_some_and(|w| w.starts_with(SANDBOX_PREFIX)) {
+        return ExitCode::from(dispatch_sandbox(&args, sandbox_handler));
+    }
     if first == Some("migrate") {
         let (ok, line) = crate::store::migrate::cli(&args[1..]);
         println!("{line}");
@@ -179,5 +320,63 @@ mod tests {
         assert_eq!(port_arg(&words(&["--port", "4200"])), 4200);
         assert_eq!(port_arg(&words(&["--x", "--port", "7"])), 7);
         assert_eq!((port_arg(&words(&[])), port_arg(&words(&["--port"])), port_arg(&words(&["--port", "x"]))), (0, 0, 0));
+    }
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|w| w.to_string()).collect()
+    }
+
+    fn ok_handler(_: &SandboxCall) -> u8 {
+        7
+    }
+
+    #[test]
+    fn every_sandbox_role_is_a_backend_command() {
+        for role in SandboxRole::ALL {
+            assert!(is_command(role.name()));
+            assert_eq!(SandboxRole::from_name(role.name()), Some(role));
+        }
+        assert!(is_command("sandbox-nope"), "unknown sandbox words still go to the backend, to be refused");
+        assert!(is_command("mcp") && !is_command("C:/a.verse") && !is_command(""));
+    }
+
+    #[test]
+    fn well_formed_calls_parse_their_flags() {
+        let call = parse_sandbox(&words(&["sandbox-exec", "--spec", "C:/a b/run.json"])).unwrap();
+        assert_eq!((call.role, call.get("--spec")), (SandboxRole::Exec, Some("C:/a b/run.json")));
+        assert_eq!(parse_sandbox(&words(&["sandbox-check"])).unwrap().flags, vec![]);
+        let remove = parse_sandbox(&words(&["sandbox-engine-remove", "--confirm", "t", "--engine", "podman"])).unwrap();
+        assert_eq!((remove.get("--engine"), remove.get("--confirm")), (Some("podman"), Some("t")));
+    }
+
+    #[test]
+    fn missing_arguments_answer_usage() {
+        let err = parse_sandbox(&words(&["sandbox-exec"])).unwrap_err();
+        assert!(err.contains("missing `--spec`") && err.contains("usage: sandbox-exec --spec <value>"), "{err}");
+        assert!(parse_sandbox(&words(&["sandbox-relay", "--spec"])).unwrap_err().contains("needs a value"));
+        assert!(parse_sandbox(&words(&["sandbox-relay", "--spec", ""])).unwrap_err().contains("needs a value"));
+        assert!(parse_sandbox(&words(&["sandbox-engine-remove", "--engine", "x"])).unwrap_err().contains("missing `--confirm`"));
+        assert_eq!(dispatch_sandbox(&words(&["sandbox-exec"]), |_| Some(ok_handler as SandboxHandler)), EXIT_USAGE, "no handler runs on a bad call");
+    }
+
+    #[test]
+    fn invalid_options_and_unknown_commands_are_refused() {
+        assert!(parse_sandbox(&words(&["sandbox-exec", "--spec", "a", "--net", "x"])).unwrap_err().contains("unknown option `--net`"));
+        assert!(parse_sandbox(&words(&["sandbox-exec", "--spec=a"])).unwrap_err().contains("unknown option"));
+        assert!(parse_sandbox(&words(&["sandbox-exec", "--spec", "a", "--spec", "b"])).unwrap_err().contains("given twice"));
+        assert!(parse_sandbox(&words(&["sandbox-exec", "--spec", "--out"])).unwrap_err().contains("needs a value"));
+        assert!(parse_sandbox(&words(&["sandbox-check", "stray"])).unwrap_err().contains("unknown option `stray`"));
+        assert!(parse_sandbox(&words(&["sandbox-nope"])).unwrap_err().contains("unknown sandbox command `sandbox-nope`"));
+        assert_eq!(dispatch_sandbox(&words(&["sandbox-nope"]), |_| Some(ok_handler as SandboxHandler)), EXIT_USAGE);
+    }
+
+    #[test]
+    fn absent_handlers_answer_unavailable_and_attached_ones_run() {
+        for role in SandboxRole::ALL {
+            assert!(sandbox_handler(role).is_none(), "inert until cli-link");
+        }
+        assert_eq!(dispatch_sandbox(&words(&["sandbox-check"]), sandbox_handler), EXIT_UNAVAILABLE);
+        assert_eq!(dispatch_sandbox(&words(&["sandbox-check"]), |_| Some(ok_handler as SandboxHandler)), 7);
+        assert_eq!(dispatch_sandbox(&words(&["sandbox-check"]), |r| (r != SandboxRole::Check).then_some(ok_handler as SandboxHandler)), EXIT_UNAVAILABLE);
     }
 }

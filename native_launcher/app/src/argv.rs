@@ -1,5 +1,6 @@
 //! Command line: `--version`; `--backend` (and the backend's own commands, `mcp` …) run the
 //! backend in this binary; else every argument passes through to the backend unchanged.
+//! `sandbox-*` words are backend commands too: decided here, before any window or app start.
 
 use std::ffi::OsString;
 
@@ -27,7 +28,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(argv: I) -> Command {
         Command::Version
     } else if first == BACKEND_FLAG {
         Command::Backend(words(1))
-    } else if backend::cli::COMMANDS.contains(&first.as_str()) {
+    } else if backend::cli::is_command(&first) {
         Command::Backend(words(0))
     } else {
         Command::Launch(rest)
@@ -72,6 +73,20 @@ mod tests {
         assert_eq!(parse(os(&["UEFN-Ducky.exe", "bridge", "--port", "8765"])), Command::Backend(words(&["bridge", "--port", "8765"])));
         assert_eq!(parse(os(&["Ducky-Launcher.exe", "--browser-relock", "42"])), Command::Backend(words(&["--browser-relock", "42"])));
         assert_eq!(parse(os(&["x.exe", "C:/a.verse", "--backend"])), Command::Launch(os(&["C:/a.verse", "--backend"])), "only as the first argument");
+    }
+
+    #[test]
+    fn sandbox_roles_run_the_backend_never_a_window() {
+        let words = |v: &[&str]| v.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse(os(&["x.exe", "sandbox-exec", "--spec", "C:/a b/r.json"])), Command::Backend(words(&["sandbox-exec", "--spec", "C:/a b/r.json"])));
+        // Incomplete or unknown: still the backend, which prints usage and exits.
+        assert_eq!(parse(os(&["x.exe", "sandbox-exec"])), Command::Backend(words(&["sandbox-exec"])));
+        assert_eq!(parse(os(&["x.exe", "sandbox-nope", "--x"])), Command::Backend(words(&["sandbox-nope", "--x"])));
+        for role in ["sandbox-relay", "sandbox-check", "sandbox-engine-remove"] {
+            assert_eq!(parse(os(&["x.exe", role])), Command::Backend(words(&[role])));
+        }
+        assert_eq!(parse(os(&["x.exe", "--backend", "sandbox-check"])), Command::Backend(words(&["sandbox-check"])));
+        assert_eq!(parse(os(&["x.exe", "C:/f.txt", "sandbox-check"])), Command::Launch(os(&["C:/f.txt", "sandbox-check"])), "only as the first argument");
     }
 
     #[test]
