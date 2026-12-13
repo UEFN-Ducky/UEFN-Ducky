@@ -1,12 +1,13 @@
-/* Sandbox tab (SandboxView): toolbar, a group per sandbox, and the detail pane beside the
-   list from 900 px wide, under it below that. Scoped under .sandbox-tab. */
+/* Sandbox tab (SandboxView): toolbar, a group per sandbox, and the detail pane. data-layout:
+   split (900 px and up, pane beside the list), stacked (pane under it), single (narrow tab or
+   200% zoom: list and pane take turns). Theme variables only, so dark and light both hold.
+   Scoped under .sandbox-tab. */
 .sandbox-tab {
-  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 10px;
   height: 100%;
-  min-width: 360px;
+  min-width: 0;
   padding: 12px;
   overflow: auto;
   color: var(--fg);
@@ -83,21 +84,79 @@
   color: var(--fg-dim);
 }
 
-/* Under 900 px the pane sits under the list; from 900 px beside it. */
 .sandbox-tab__body {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   align-items: start;
 }
-@container (min-width: 900px) {
-  .sandbox-tab__body {
-    grid-template-columns: minmax(0, 1fr) minmax(320px, 40%);
-  }
-  .sandbox-tab__pane {
-    position: sticky;
-    top: 0;
-  }
+.sandbox-tab[data-layout="split"] .sandbox-tab__body {
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 40%);
+}
+.sandbox-tab[data-layout="split"] .sandbox-tab__pane {
+  position: sticky;
+  top: 0;
+}
+/* Narrow: names wrap instead of pushing the primary actions off screen. */
+.sandbox-tab[data-layout="single"] {
+  padding: 8px;
+}
+.sandbox-tab[data-layout="single"] .sandbox-tab__name,
+.sandbox-tab[data-layout="single"] .sandbox-tab__sub,
+.sandbox-tab[data-layout="single"] .sandbox-tab__group-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.sandbox-tab[data-layout="single"] .sandbox-tab__actions {
+  flex-shrink: 0;
+}
+.sandbox-tab__back,
+.sandbox-tab__more-rows {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--btn-bg);
+  color: var(--fg);
+  cursor: pointer;
+}
+.sandbox-tab__more-rows {
+  margin: 0 10px 8px;
+}
+.sandbox-tab__more {
+  position: relative;
+  display: inline-flex;
+}
+.sandbox-tab__menu {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--dropdown-bg, var(--card));
+}
+.sandbox-tab__menu [role="menuitem"] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+}
+.sandbox-tab__menu [role="menuitem"]:hover,
+.sandbox-tab__menu [role="menuitem"]:focus-visible {
+  background: var(--tab-hover);
 }
 
 .sandbox-tab__list {
@@ -188,6 +247,7 @@
 }
 .sandbox-tab__row.is-selected > .sandbox-tab__row-line {
   background: var(--tab-active);
+  box-shadow: inset 3px 0 0 var(--accent); /* a shape too, not only a color */
 }
 .sandbox-tab__row-line:hover {
   background: var(--tab-hover);

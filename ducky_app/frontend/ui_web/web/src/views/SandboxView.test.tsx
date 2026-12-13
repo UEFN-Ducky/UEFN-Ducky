@@ -21,14 +21,17 @@ vi.mock("../hooks/usePanelApi", () => ({ getApi: () => api }));
 vi.mock("../contexts/ConfirmModalContext", () => ({ confirmFromHost: confirm }));
 vi.mock("../navigation/openChatReference", () => ({ requestOpenChatTab: openChat }));
 
-import { SandboxView } from "./SandboxView";
+import { SANDBOX_ROWS_PAGE, SandboxView, forgetSandboxSelection } from "./SandboxView";
+import { readFileSync } from "node:fs";
+
+const sandboxCss = readFileSync("src/theme/styles/sandbox.css", "utf8"); // vitest runs in the web folder
 
 const meter = (memory_mb: number, disk_mb?: number) => ({ memory_mb, cpu_percent: 1, at: 1, ...(disk_mb ? { disk_mb } : {}) });
 const ROWS: SandboxRow[] = [
   fixtureRow({ id: "sb-1", kind: "sandbox", name: "Chat padding and bullets", conv_id: "c1", ports: [], image: undefined, meter: meter(0, 212) }),
   fixtureRow({ id: "app-1", kind: "app", name: "ducky-ui-dev", conv_id: "c1", budget: "apps", ports: [63466], image: undefined, meter: meter(212) }),
   fixtureRow({ id: "stack-1", kind: "stack", name: "shop", conv_id: "c1", ports: [] }),
-  fixtureRow({ id: "svc-1", kind: "container", name: "shop-db", conv_id: "c1", parent_id: "stack-1" }),
+  fixtureRow({ id: "svc-1", kind: "container", name: "shop-db", conv_id: "c1", parent_id: "stack-1", state: "stopped", meter: null }),
   fixtureRow({ id: "vol-1", kind: "volume", name: "pgdata", conv_id: "c1", state: "stopped", ports: [], meter: null }),
   fixtureRow({ id: "net-1", kind: "network", name: "shopnet", conv_id: "c1" }),
   fixtureRow({ id: "sb-2", kind: "sandbox", name: "Empty chat", conv_id: "c2", ports: [] }),
@@ -44,6 +47,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  forgetSandboxSelection();
   vi.clearAllMocks();
   vi.useRealTimers();
 });
@@ -153,4 +157,169 @@ it("asks only while visible", async () => {
   await act(() => vi.advanceTimersByTimeAsync(0));
   expect(api.sandbox_overview).toHaveBeenCalledTimes(3);
   delete (document as { hidden?: boolean }).hidden;
+});
+
+// ── S8.49: keyboard, small screens, many rows ──
+
+const flush = () => act(() => vi.advanceTimersByTimeAsync(0));
+
+it("keyboard only: finds a stopped service, opens its logs and returns to the same row", async () => {
+  render(<SandboxView widthPx={1200} />);
+  await screen.findByText("ducky-ui-dev");
+  fireEvent.click(screen.getByRole("button", { name: "Stopped 1" }));
+  fireEvent.change(screen.getByLabelText("Search sandboxes"), { target: { value: "shop-db" } });
+  // The stack opens by itself to show the matching service.
+  expect(screen.getByRole("button", { name: "Hide services of shop" }).getAttribute("aria-expanded")).toBe("true");
+  const logs = screen.getByRole("button", { name: "Logs for shop-db" });
+  logs.focus();
+  fireEvent.click(logs);
+  const pane = screen.getByRole("region", { name: "Details for shop-db" });
+  expect(within(pane).getByRole("tab", { name: "Logs" }).getAttribute("aria-selected")).toBe("true");
+  fireEvent.keyDown(within(pane).getByRole("tab", { name: "Logs" }), { key: "Escape" });
+  expect(screen.queryByRole("region", { name: "Details for shop-db" })).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Logs for shop-db" }));
+});
+
+it("arrow keys move between rows and focus stays on the same row after a refresh", async () => {
+  vi.useFakeTimers();
+  render(<SandboxView widthPx={1200} />);
+  await flush();
+  const rowButton = (name: string) => screen.getByText(name).closest("button") as HTMLElement;
+  rowButton("ducky-ui-dev").focus();
+  fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+  expect(document.activeElement).toBe(rowButton("shop"));
+  fireEvent.keyDown(document.activeElement!, { key: "End" });
+  expect(document.activeElement).toBe(rowButton("pgdata"));
+  rowButton("shop").focus();
+  // The next poll lists the rows in another order: focus stays on 'shop'.
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 8, items: [...ROWS].reverse(), next_cursor: null });
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  expect(api.sandbox_rows).toHaveBeenCalledTimes(2);
+  expect(document.activeElement).toBe(rowButton("shop"));
+});
+
+it("announces a repeated error once", async () => {
+  vi.useFakeTimers();
+  api.sandbox_rows.mockResolvedValue({ ok: false, code: "disconnected", error: "Ducky-Backend is not answering." });
+  render(<SandboxView />);
+  await flush();
+  const first = screen.getByRole("alert");
+  await act(() => vi.advanceTimersByTimeAsync(10000));
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
+  expect(screen.getByRole("alert")).toBe(first);
+  expect(first.textContent).toContain("Ducky-Backend is not answering.");
+});
+
+it("lays out split at 900 px and wide, stacked below, single with Back at 360 px", async () => {
+  const { container, rerender } = render(<SandboxView widthPx={1600} route={{ tab: "sandboxes", view: "rows", row_id: "app-1" }} />);
+  await screen.findByRole("region", { name: "Details for ducky-ui-dev" });
+  const root = container.firstElementChild as HTMLElement;
+  expect(root.dataset.layout).toBe("split");
+  expect(screen.getByRole("region", { name: "Chat padding and bullets" })).toBeTruthy();
+  rerender(<SandboxView widthPx={900} route={{ tab: "sandboxes", view: "rows", row_id: "app-1" }} />);
+  expect(root.dataset.layout).toBe("split");
+  rerender(<SandboxView widthPx={700} route={{ tab: "sandboxes", view: "rows", row_id: "app-1" }} />);
+  expect(root.dataset.layout).toBe("stacked");
+  expect(screen.getByRole("region", { name: "Chat padding and bullets" })).toBeTruthy();
+
+  // 360 px: the pane alone, with Back; Back brings the list and focus on the row.
+  rerender(<SandboxView widthPx={360} route={{ tab: "sandboxes", view: "rows", row_id: "app-1" }} />);
+  expect(root.dataset.layout).toBe("single");
+  expect(screen.queryByRole("region", { name: "Chat padding and bullets" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Back to the list" }));
+  expect(screen.getByRole("region", { name: "Chat padding and bullets" })).toBeTruthy();
+  expect(document.activeElement).toBe(screen.getByText("ducky-ui-dev").closest("button"));
+});
+
+it("at 200% zoom keeps primary actions and the confirm scope, with secondary ones in a menu", async () => {
+  // A 900 px window at 200% zoom is 450 CSS px.
+  render(<SandboxView widthPx={450} />);
+  await screen.findByText("ducky-ui-dev");
+  expect(screen.getByRole("button", { name: "Stop ducky-ui-dev" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Logs for ducky-ui-dev" })).toBeNull();
+  const more = screen.getByRole("button", { name: "More actions for ducky-ui-dev" });
+  fireEvent.click(more);
+  const menu = screen.getByRole("menu", { name: "Actions for ducky-ui-dev" });
+  expect(document.activeElement).toBe(within(menu).getAllByRole("menuitem")[0]);
+  fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+  expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "Logs for ducky-ui-dev" }));
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(document.activeElement).toBe(more);
+
+  fireEvent.click(screen.getByLabelText("Select Chat padding and bullets"));
+  fireEvent.click(screen.getByLabelText("Select Empty chat"));
+  fireEvent.click(screen.getByRole("button", { name: /Clear 2/ }));
+  const asked = (confirm.mock.calls[0] as unknown as [{ message: string }])[0];
+  expect(asked.message).toContain("Clears Chat padding and bullets, Empty chat.");
+});
+
+it("pages 500 rows and still finds the last one by search", async () => {
+  const many = Array.from({ length: 500 }, (_, i) =>
+    fixtureRow({ id: `c-${i}`, kind: "container", name: `worker-${i}`, conv_id: "c9", ports: [] }));
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: [
+    fixtureRow({ id: "sb-9", kind: "sandbox", name: "Load test", conv_id: "c9" }), ...many,
+  ], next_cursor: null });
+  render(<SandboxView />);
+  const list = await screen.findByRole("list", { name: "In Load test" });
+  expect(within(list).getAllByRole("listitem")).toHaveLength(SANDBOX_ROWS_PAGE);
+  fireEvent.click(screen.getByRole("button", { name: "Show 100 more of 400 in Load test" }));
+  expect(within(list).getAllByRole("listitem")).toHaveLength(2 * SANDBOX_ROWS_PAGE);
+  fireEvent.change(screen.getByLabelText("Search sandboxes"), { target: { value: "worker-499" } });
+  expect(screen.getByText("worker-499")).toBeTruthy();
+});
+
+it("an update while a dialog is open never changes what it clears", async () => {
+  let answer: (ok: boolean) => void = () => {};
+  confirm.mockImplementationOnce(() => new Promise<boolean>((r) => (answer = r)));
+  vi.useFakeTimers();
+  render(<SandboxView />);
+  await flush();
+  fireEvent.click(screen.getByLabelText("Select Chat padding and bullets"));
+  fireEvent.click(screen.getByRole("button", { name: /Clear 1/ }));
+  // A new sandbox shows up while the dialog is open.
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 8, items: [
+    ...ROWS, fixtureRow({ id: "sb-3", kind: "sandbox", name: "New chat", conv_id: "c3" }),
+  ], next_cursor: null });
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  expect(screen.getByRole("region", { name: "New chat" })).toBeTruthy();
+  await act(async () => answer(true));
+  await flush();
+  expect(api.sandbox_delete).toHaveBeenCalledTimes(1);
+  expect(api.sandbox_delete).toHaveBeenCalledWith("c1");
+});
+
+it("shows a missing item instead of selecting another row, and remembers the selection on reopen", async () => {
+  const { unmount } = render(<SandboxView route={{ tab: "sandboxes", view: "rows", row_id: "gone-1" }} />);
+  const missing = await screen.findByRole("region", { name: "Missing item" });
+  expect(missing.textContent).toContain("gone-1 is no longer listed");
+  expect(within(missing).queryAllByRole("button", { name: /Remove|Stop|Clear/ })).toHaveLength(0);
+  unmount();
+
+  const first = render(<SandboxView />);
+  fireEvent.click((await screen.findByText("ducky-ui-dev")).closest("button")!);
+  expect(screen.getByRole("region", { name: "Details for ducky-ui-dev" })).toBeTruthy();
+  first.unmount();
+  render(<SandboxView />);
+  expect(await screen.findByRole("region", { name: "Details for ducky-ui-dev" })).toBeTruthy();
+});
+
+it("aborts an obsolete detail request when the target changes", async () => {
+  const signals: AbortSignal[] = [];
+  const detail = vi.fn((_t: unknown, _tab: unknown, signal: AbortSignal) => {
+    signals.push(signal);
+    return null;
+  });
+  render(<SandboxView detail={detail} />);
+  fireEvent.click((await screen.findByText("ducky-ui-dev")).closest("button")!);
+  const firstSignal = signals[signals.length - 1];
+  expect(firstSignal.aborted).toBe(false);
+  fireEvent.click(screen.getByText("shop").closest("button")!);
+  expect(firstSignal.aborted).toBe(true);
+  expect(signals[signals.length - 1].aborted).toBe(false);
+});
+
+it("uses theme variables only, with visible focus, so dark and light themes both hold", () => {
+  expect(sandboxCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/);
+  expect(sandboxCss).toContain(":focus-visible");
 });
