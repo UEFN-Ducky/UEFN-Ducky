@@ -5,6 +5,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import type { SandboxRow, SandboxWall } from "../../types/panel";
 import { sandboxMeterMissing } from "../../types/sandboxFixtures";
 import styles from "./DetailsPane.module.css";
+import InspectPane, { type InspectApi } from "./InspectPane";
 
 /** One entry of the newest `logs/denials-*.json` (S3.9), as `sandbox_rules` returns it. */
 export interface SandboxDenial {
@@ -62,7 +63,13 @@ export interface DetailsPaneProps {
   /** Rules already in hand; when absent, `fetchRules` reads them for `row.conv_id`. */
   rules?: SandboxRules | null;
   fetchRules?: (convId: string, signal: AbortSignal) => Promise<SandboxRules>;
+  /** Files and processes for containers and apps (S8.43); absent = no Inspect section. */
+  inspect?: InspectApi;
+  /** The pane is off screen: Inspect loads nothing. */
+  hidden?: boolean;
 }
+
+const INSPECTABLE: ReadonlySet<SandboxRow["kind"]> = new Set(["container", "app"]);
 
 const WALL_LABEL: Record<SandboxWall, string> = {
   native: "Walled",
@@ -201,7 +208,7 @@ function WallsSection({ rules }: { rules: SandboxRules }) {
   );
 }
 
-export default function DetailsPane({ row, details, sandbox, rules: given, fetchRules }: DetailsPaneProps) {
+export default function DetailsPane({ row, details, sandbox, rules: given, fetchRules, inspect, hidden }: DetailsPaneProps) {
   const { rules, error, loading } = useRules(row, given, fetchRules);
   if (!row) {
     return (
@@ -258,6 +265,7 @@ export default function DetailsPane({ row, details, sandbox, rules: given, fetch
           Couldn't read the walls: {error}
         </p>
       ) : null}
+      {inspect && INSPECTABLE.has(row.kind) ? <InspectPane row={row} api={inspect} hidden={hidden} /> : null}
     </aside>
   );
 }

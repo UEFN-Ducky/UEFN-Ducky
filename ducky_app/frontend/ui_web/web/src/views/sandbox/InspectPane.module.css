@@ -1,0 +1,201 @@
+.pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  padding-top: 8px;
+  min-width: 0;
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.tab,
+.tabActive {
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 2px 8px;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.tabActive {
+  border-bottom-color: var(--blue);
+  opacity: 1;
+}
+
+.block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+}
+
+.grid dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.heading {
+  margin: 4px 0 0;
+  font-size: 1em;
+}
+
+.list {
+  margin: 0;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
+
+.mono {
+  font-family: var(--mono, monospace);
+  overflow-wrap: anywhere;
+}
+
+.muted {
+  margin: 0;
+  opacity: 0.7;
+}
+
+.note {
+  margin: 0;
+  color: var(--amber);
+}
+
+.denied {
+  margin: 0;
+  color: var(--red);
+}
+
+.error {
+  margin: 0;
+  color: var(--red);
+}
+
+.ok {
+  margin: 0;
+  color: var(--green);
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.button {
+  font: inherit;
+  padding: 1px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.4));
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.table th,
+.table td {
+  text-align: left;
+  padding: 2px 6px;
+}
+
+.crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.crumb {
+  background: none;
+  border: none;
+  padding: 0 2px;
+  color: var(--blue);
+  font: inherit;
+  cursor: pointer;
+}
+
+.crumb[aria-current] {
+  color: inherit;
+  font-weight: 600;
+}
+
+.sep {
+  opacity: 0.5;
+}
+
+.files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 240px;
+  overflow: auto;
+  outline-offset: 2px;
+}
+
+.entry,
+.activeEntry {
+  display: flex;
+  gap: 6px;
+  padding: 1px 4px;
+  cursor: pointer;
+}
+
+.activeEntry {
+  background: rgba(127, 127, 127, 0.18);
+}
+
+.kind {
+  width: 1em;
+  text-align: center;
+  opacity: 0.7;
+}
+
+.size {
+  margin-left: auto;
+  opacity: 0.7;
+}
+
+.viewer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pre {
+  margin: 0;
+  max-height: 320px;
+  overflow: auto;
+  font-family: var(--mono, monospace);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.confirm {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
