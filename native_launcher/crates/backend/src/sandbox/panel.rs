@@ -279,7 +279,7 @@ pub const SERVED_ELSEWHERE: &[&str] = &["walls_allow_local"];
 pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_settings_get", "no panel arm over settings::load (sandbox/panel.rs over sandbox/settings.rs)"),
     ("sandbox_settings_set", "no whole-settings save with a generation check (sandbox/settings.rs)"),
-    ("sandbox_vm_remove", "no panel adapter over the VM removal (sandbox/vm/uninstall.rs)"),
+    ("sandbox_vm_remove", "cli::read_vm_facts is private, so the panel can't read the facts the CLI removal uses (make it pub in cli.rs); panel.rs vm_remove_answer is ready"),
     ("sandbox_checks", "check.rs keeps its check jobs private: no `check::recent() -> Vec<String>` (ids, newest first) to list past checks (sandbox/check.rs); panel.rs checks_from is ready"),
     ("sandbox_terminals", "no per-row terminal list in terminals::manager (terminals/manager.rs)"),
     ("sandbox_stop_container", "no panel adapter over containers::stop with the chat (sandbox/containers.rs)"),
@@ -287,8 +287,8 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_restore", "no in-place restore in backup.rs (sandbox/backup.rs)"),
     ("sandbox_volume_cutover", "no function points a stopped service's mount at another volume: backup::cut_over's apply (sandbox/vm/stacks.rs or sandbox/containers.rs); panel.rs cutover_answer is ready"),
     ("sandbox_revisions", "no panel reader over saved revisions (sandbox/services.rs)"),
-    ("sandbox_recovery", "no panel reader over the VM's recovery state (sandbox/vm.rs)"),
-    ("sandbox_recover", "no panel adapter over the VM's recover (sandbox/vm.rs)"),
+    ("sandbox_recovery", "no function lists rows left running with no owner after a crash (orphans) in sandbox/vm.rs or sandbox/vm/engine.rs"),
+    ("sandbox_recover", "no adopt / stop_all / forget for orphaned rows in sandbox/vm.rs or sandbox/vm/engine.rs"),
     ("sandbox_kube_overview", "no cluster overview function (sandbox/vm/cluster.rs)"),
     ("sandbox_service_publish", "no loopback publish for a running service's port (sandbox/local_servers.rs or sandbox/vm/networks.rs)"),
     ("sandbox_storage_preview", "no production storage::Disk over Ducky's Podman (items with layers and tokens, usage, remove) for storage::preview_cleanup (sandbox/storage.rs or sandbox/vm/engine.rs); panel.rs storage_preview_answer is ready"),
@@ -1809,6 +1809,35 @@ fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
     answer.unwrap_or_else(|error| refusal("disconnected", error, Some("Open the Sandbox tab's Linux setup.")))
 }
 
+// ── Settings: remove the sandbox VM ──
+
+/// `sandbox_vm_remove`: the removal `--remove-sandbox-vm` runs (`cli::vm_removal` then
+/// `uninstall::remove_everything`). Saved volumes with no verified recovery copy, running
+/// work or an unconfirmed machine refuse it before anything runs; the page sends no
+/// confirmation that could override that.
+#[cfg_attr(not(test), allow(dead_code))]
+fn vm_remove_answer(facts: &crate::cli::VmFacts, run: impl FnMut(&Path, &[String], &[(String, String)]) -> Result<(), String>, remove_dir: impl FnMut(&Path) -> std::io::Result<()>) -> Value {
+    use crate::sandbox::vm::uninstall;
+    let (place, blockers) = crate::cli::vm_removal(facts);
+    match uninstall::remove_everything(&place, &blockers, run, remove_dir) {
+        Ok(removed) => {
+            let mut out = removed.to_json();
+            if !removed.ok() {
+                out["code"] = "conflict".into();
+                out["error"] = format!("Part of the sandbox VM stayed: {}", removed.failed.join("; ")).into();
+            }
+            out
+        }
+        Err(why) if !blockers.unrecovered.is_empty() => {
+            let n = blockers.unrecovered.len();
+            let mut out = refusal("conflict", format!("{n} {} with data would be lost: {}", if n == 1 { "volume" } else { "volumes" }, blockers.unrecovered.join(", ")), Some(why.as_str()));
+            out["would_lose"] = json!(blockers.unrecovered);
+            out
+        }
+        Err(why) => refusal("conflict", why, None),
+    }
+}
+
 // ── previews and past checks ──
 
 /// `sandbox_preview(row_id)`: `{preview: SandboxPreview}` from the row's own detail: its
@@ -3177,6 +3206,63 @@ mod tests {
             assert_eq!(out["code"], "forbidden", "{name}: {out}");
         }
         assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    fn vm_facts(running: bool, volumes: &[&str]) -> crate::cli::VmFacts {
+        let dir = std::env::temp_dir().join("ducky-panel-vm-remove");
+        crate::cli::VmFacts {
+            os: crate::sandbox::vm::uninstall::Os::Windows,
+            tools_root: dir.join("tools"),
+            podman: Some(dir.join("podman.exe")),
+            app_data: dir.join("data"),
+            lima_home: dir.join("lima"),
+            machine: Ok(Some(crate::cli::VmState { name: "ducky-1".into(), running, containers: 0, volumes: volumes.iter().map(|v| v.to_string()).collect() })),
+            k8s_machine: Ok(None),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_cannot_remove_the_vm() {
+        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn spy(_: Arc<Api>, _: &'static str, _: Fields) -> Reply {
+            RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { json!({"ok": true}) })
+        }
+        let mut services = Services::empty();
+        services.set(Service::Settings, spy);
+        services.set(Service::Recovery, spy);
+        for name in ["sandbox_vm_remove", "sandbox_recover", "sandbox_recovery"] {
+            let out = call_in(&services, api(), name, fields(&[("action", json!("forget")), ("generation", json!(1))]), Caller::Remote).await;
+            assert_eq!(out["code"], "forbidden", "{name}: {out}");
+        }
+        assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn removal_with_kept_volumes_needs_the_confirmation() {
+        let out = vm_remove_answer(&vm_facts(true, &["shop_db"]), |_, _, _| panic!("nothing runs while data would be lost"), |_| panic!("no folder is deleted"));
+        assert_eq!(out["code"], "conflict", "{out}");
+        assert_eq!(out["error"], "1 volume with data would be lost: shop_db");
+        assert_eq!(out["would_lose"], json!(["shop_db"]));
+        // A stopped machine's data counts as unrecovered too: it isn't started to check.
+        let stopped = vm_remove_answer(&vm_facts(false, &[]), |_, _, _| panic!("nothing runs"), |_| panic!("nothing deleted"));
+        assert_eq!(stopped["code"], "conflict", "{stopped}");
+        // No data and nothing running: the removal's own steps run.
+        let mut ran = 0;
+        let out = vm_remove_answer(&vm_facts(true, &[]), |_, _, _| {
+            ran += 1;
+            Ok(())
+        }, |_| Ok(()));
+        assert!(ran > 0 && out["ok"] == true, "{out}");
+    }
+
+    #[tokio::test]
+    async fn recovery_state_never_wakes_the_vm() {
+        // No orphan reader exists yet: the read answers `unsupported` at once and touches no engine.
+        let out = call(api(), "sandbox_recovery", Fields::new(), Caller::Local).await;
+        assert_eq!(out["unavailable"], true, "{out}");
+        assert!(UNSERVED.iter().any(|(name, _)| *name == "sandbox_recovery"));
+        assert!(!body_of("builtin").contains("\"sandbox_recovery\""), "no arm reaches the VM for it");
     }
 
     #[test]
