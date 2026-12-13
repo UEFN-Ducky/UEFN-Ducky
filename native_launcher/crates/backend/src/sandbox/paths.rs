@@ -542,7 +542,8 @@ pub fn tool_bins() -> Vec<String> {
         }
         for sub in ["", "bin", "cmd", "Scripts", "mingw64/bin", "usr/bin"] {
             let folder = if sub.is_empty() { child.clone() } else { child.join(sub) };
-            if folder.is_dir() && ["node.exe", "uv.exe", "python.exe", "git.exe", "npm.cmd"].iter().any(|exe| folder.join(exe).is_file()) {
+            // `cargo.exe`: the rustup proxies in `<tools>\cargo-bin` (S1.18g).
+            if folder.is_dir() && ["node.exe", "uv.exe", "python.exe", "git.exe", "npm.cmd", "cargo.exe"].iter().any(|exe| folder.join(exe).is_file()) {
                 out.push(folder.to_string_lossy().into_owned());
             }
         }
@@ -552,7 +553,9 @@ pub fn tool_bins() -> Vec<String> {
 
 /// This process's environment with every profile and cache folder pointed into `sandbox`.
 pub fn sandbox_env(sandbox: &Path, extra: &Map<String, Value>) -> BTreeMap<String, String> {
-    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    // The person's secrets (tokens, keys, Ducky's own run ids and MCP bridges) never reach a
+    // sandbox program (S2.7); what the caller passes in `extra` is added after, so it stays.
+    let mut env = super::walls::environment::clean_env(std::env::vars(), &[]);
     let at = |rel: &str| sandbox.join(rel).to_string_lossy().into_owned();
     let (home, temp) = (at("home"), at("temp"));
     for (key, value) in [
@@ -582,10 +585,6 @@ pub fn sandbox_env(sandbox: &Path, extra: &Map<String, Value>) -> BTreeMap<Strin
     ] {
         env.insert(key.into(), value);
     }
-    // What an IDE or this Ducky set for its own MCP bridge would point a program at the person's app.
-    for key in ["UEFN_DUCKY_SHARED_MCP", "DUCKY_CONV_ID", "DUCKY_RUN_ID", "UEFN_DUCKY_MCP_BRIDGE"] {
-        env.remove(key);
-    }
     let bins = tool_bins();
     if !bins.is_empty() {
         let sep = if cfg!(windows) { ";" } else { ":" };
@@ -598,6 +597,111 @@ pub fn sandbox_env(sandbox: &Path, extra: &Map<String, Value>) -> BTreeMap<Strin
         }
     }
     env
+}
+
+pub use super::walls::windows::Letters;
+
+/// `path` (under `root`) written on `letter`; any other path comes back unchanged.
+// ponytail: a copy of `walls::drives::spell` (as `walls::windows` keeps one); swap to it once
+// `walls.rs` registers `pub mod drives;`.
+fn spell(letter: char, root: &Path, path: &Path) -> PathBuf {
+    let text = |part: Component| part.as_os_str().to_string_lossy().to_lowercase();
+    let mut rest = path.components();
+    for part in root.components() {
+        match rest.next() {
+            Some(mine) if text(mine) == text(part) => {}
+            _ => return path.to_path_buf(),
+        }
+    }
+    let mut out = PathBuf::from(format!("{letter}:\\"));
+    out.extend(rest);
+    out
+}
+
+/// Windows' own program folders, the only PATH entries a walled run gets besides Ducky's tools.
+fn windows_folders() -> Vec<PathBuf> {
+    let windows = std::env::var_os("SystemRoot").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    vec![windows.join("System32"), windows.clone(), windows.join("System32").join("WindowsPowerShell").join("v1.0")]
+}
+
+/// [`sandbox_env`] for a walled run on its drive letters (S1.18d): every path a tool sees is on
+/// the sandbox's letter, the tools' letter or the shared build letter, so Node and libgit2 never
+/// walk up into a folder no rule lists. PATH holds only Ducky's tools and Windows' own folders,
+/// and nothing inherited that names the profile or the real root stays. Without letters (macOS,
+/// Linux, a Windows PC without native walls) it is exactly [`sandbox_env`].
+pub fn sandbox_env_on(sandbox: &Path, extra: &Map<String, Value>, letters: Option<Letters>) -> BTreeMap<String, String> {
+    let Some(letters) = letters else { return sandbox_env(sandbox, extra) };
+    let (tools, target) = (tools_root(), cargo_target_root());
+    let on = |path: &Path| -> PathBuf {
+        let mut out = spell(letters.sandbox, sandbox, path);
+        if out == path {
+            out = spell(letters.tools, &tools, path);
+        }
+        match letters.build {
+            Some(build) if out == path => spell(build, &target, path),
+            _ => out,
+        }
+    };
+    let mut env: BTreeMap<String, String> = sandbox_env(sandbox, &Map::new())
+        .into_iter()
+        .filter(|(key, _)| !key.eq_ignore_ascii_case("PATH"))
+        .map(|(key, value)| {
+            let spelled = on(Path::new(&value)).to_string_lossy().into_owned();
+            (key, spelled)
+        })
+        .collect();
+    // The real folders no value may name: the profile, Ducky's app data, the root and its parts.
+    let real = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute() && p.parent().is_some());
+    let forbidden: Vec<String> = [real("USERPROFILE"), real("HOME"), real("APPDATA"), real("LOCALAPPDATA")]
+        .into_iter()
+        .flatten()
+        .chain([crate::app_data_dir(), base(), sandbox.to_path_buf(), tools.clone(), target.clone()])
+        .map(|p| p.to_string_lossy().to_lowercase())
+        .filter(|text| text.len() > 3)
+        .collect();
+    env.retain(|_, value| {
+        let value = value.to_lowercase();
+        !forbidden.iter().any(|folder| value.contains(folder.as_str()))
+    });
+    let s = |rel: &str| under_letter(letters.sandbox, rel);
+    let t = |rel: &str| under_letter(letters.tools, rel);
+    // The shared build folder only for a sandbox holding a checked worktree (S3.11); without its
+    // letter it builds in its own temp rather than name the real folder.
+    let build = build_folder(sandbox);
+    let cargo_target = match letters.build {
+        Some(letter) if build == target => under_letter(letter, ""),
+        _ if build == target => s("temp/cargo-target"),
+        _ => on(&build).to_string_lossy().into_owned(),
+    };
+    for (key, value) in [
+        ("HOMEDRIVE", format!("{}:", letters.sandbox)),
+        ("HOMEPATH", "\\home".to_string()),
+        ("PLAYWRIGHT_BROWSERS_PATH", s("appdata/Local/ms-playwright")),
+        ("RUSTUP_HOME", t("rustup")),
+        ("UV_PYTHON_INSTALL_DIR", t("uv-python")),
+        ("CARGO_TARGET_DIR", cargo_target),
+    ] {
+        env.insert(key.into(), value);
+    }
+    let path: Vec<String> = tool_bins()
+        .iter()
+        .map(|bin| on(Path::new(bin)).to_string_lossy().into_owned())
+        .chain(windows_folders().iter().map(|folder| folder.to_string_lossy().into_owned()))
+        .collect();
+    env.insert("PATH".into(), path.join(";"));
+    for (key, value) in extra {
+        if let (false, Value::String(value)) = (key.is_empty(), value) {
+            env.insert(key.clone(), on(Path::new(value)).to_string_lossy().into_owned());
+        }
+    }
+    env
+}
+
+/// `<letter>:\rel`, `rel` written with `/`.
+fn under_letter(letter: char, rel: &str) -> String {
+    let mut out = PathBuf::from(format!("{letter}:\\"));
+    out.extend(rel.split('/').filter(|part| !part.is_empty()));
+    out.to_string_lossy().into_owned()
 }
 
 /// A TCP port nothing listens on right now (127.0.0.1).
@@ -716,6 +820,71 @@ pub(super) mod tests {
         let cut = short(&json!({"command": "x".repeat(2000), "list": (0..60).collect::<Vec<_>>()}));
         assert!(cut["command"].as_str().unwrap().chars().count() < 700);
         assert_eq!(cut["list"].as_array().unwrap().len(), 40);
+    }
+
+    // ── the walled environment on drive letters (S1.18d) ──
+
+    fn letters() -> Option<Letters> {
+        Some(Letters { sandbox: 'S', tools: 'T', build: None })
+    }
+
+    #[test]
+    fn with_letters_no_value_names_the_real_root_or_the_profile() {
+        let sandbox = root().join("chat-letters");
+        let extra = Map::from_iter([("MY_SETTING".to_string(), json!("on"))]);
+        let env = sandbox_env_on(&sandbox, &extra, letters());
+        let real = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute() && p.parent().is_some());
+        let forbidden: Vec<String> = [real("USERPROFILE"), real("HOME"), real("LOCALAPPDATA")]
+            .into_iter()
+            .flatten()
+            .chain([crate::app_data_dir(), root(), sandbox.clone(), tools_root(), cargo_target_root()])
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .collect();
+        for (key, value) in &env {
+            for folder in &forbidden {
+                assert!(!value.to_lowercase().contains(folder.as_str()), "{key}={value} names {folder}");
+            }
+        }
+        let s = PathBuf::from(r"S:\");
+        assert_eq!(env["TEMP"], s.join("temp").to_string_lossy());
+        assert_eq!(env["USERPROFILE"], s.join("home").to_string_lossy());
+        assert_eq!(env["RUSTUP_HOME"], PathBuf::from(r"T:\").join("rustup").to_string_lossy());
+        assert_eq!(env["UV_PYTHON_INSTALL_DIR"], PathBuf::from(r"T:\").join("uv-python").to_string_lossy());
+        assert_eq!(env["CARGO_TARGET_DIR"], s.join("temp").join("cargo-target").to_string_lossy());
+        assert_eq!(env["MY_SETTING"], "on", "the caller's values stay");
+    }
+
+    #[test]
+    fn a_sandbox_environment_drops_secret_names_and_keeps_the_callers() {
+        use crate::sandbox::walls::environment::secret_name;
+        let extra = Map::from_iter([("STRIPE_SECRET".to_string(), json!("sk-test")), ("PORT".to_string(), json!("8080"))]);
+        let env = sandbox_env(&root().join("chat-secrets"), &extra);
+        for key in env.keys() {
+            assert!(!secret_name(key) || extra.contains_key(key), "{key} came from Ducky's own environment");
+        }
+        assert_eq!(env["STRIPE_SECRET"], "sk-test");
+        assert_eq!(env["PORT"], "8080");
+        assert!(env.contains_key("DUCKY_SANDBOX") && env.contains_key("DUCKY_SKIP_CLI_UPDATE"));
+    }
+
+    #[test]
+    fn without_letters_the_environment_is_unchanged() {
+        let sandbox = root().join("chat-plain");
+        let extra = Map::from_iter([("PORT".to_string(), json!("8080"))]);
+        assert_eq!(sandbox_env_on(&sandbox, &extra, None), sandbox_env(&sandbox, &extra));
+    }
+
+    #[test]
+    fn the_path_holds_only_tool_and_windows_folders() {
+        let env = sandbox_env_on(&root().join("chat-path"), &Map::new(), letters());
+        assert_eq!(env.keys().filter(|key| key.eq_ignore_ascii_case("PATH")).count(), 1);
+        let windows: Vec<String> = windows_folders().iter().map(|f| f.to_string_lossy().into_owned()).collect();
+        for entry in env["PATH"].split(';') {
+            assert!(entry.starts_with("T:") || windows.iter().any(|w| w == entry), "{entry}");
+        }
+        for folder in &windows {
+            assert!(env["PATH"].split(';').any(|entry| entry == folder), "{folder}");
+        }
     }
 
     // ── the Windows layout (S1.18) ──
