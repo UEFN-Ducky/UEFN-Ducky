@@ -34,15 +34,20 @@ pub struct Steps {
     pub relays: bool,
     pub worktrees: bool,
     pub vm_box: bool,
+    /// The walls' leftovers in the sandbox (`Packages\sandbox.*` on Windows), last.
+    pub sweep: bool,
 }
 
 pub const fn steps(why: Why) -> Steps {
     match why {
-        Why::Cancel => Steps { terminals: true, programs: false, relays: false, worktrees: false, vm_box: false },
-        Why::Clear => Steps { terminals: true, programs: true, relays: true, worktrees: true, vm_box: true },
-        Why::Shutdown => Steps { terminals: false, programs: true, relays: true, worktrees: false, vm_box: false },
+        Why::Cancel => Steps { terminals: true, programs: false, relays: false, worktrees: false, vm_box: false, sweep: false },
+        Why::Clear => Steps { terminals: true, programs: true, relays: true, worktrees: true, vm_box: true, sweep: true },
+        Why::Shutdown => Steps { terminals: false, programs: true, relays: true, worktrees: false, vm_box: false, sweep: false },
     }
 }
+
+/// What sweeps a sandbox folder of the walls' leftovers (tests pass their own).
+type Sweep = fn(&Path);
 
 /// A terminal in `cwd` belongs to the chat whose sandbox is `sandbox`.
 pub fn is_chats(cwd: &str, sandbox: &Path) -> bool {
@@ -51,11 +56,16 @@ pub fn is_chats(cwd: &str, sandbox: &Path) -> bool {
 
 /// End `conv_id`'s things for `why` (never another chat's). The answer names what went:
 /// `terminals_closed`, `programs` (programs::stop's answer), `relays_closed`,
-/// `worktrees_removed` (paths only, never a remote URL) and `box_removed`.
+/// `worktrees_removed` (paths only, never a remote URL), `box_removed` and `swept`.
 /// `api` = `None` for a caller with no `Api` (a deleted chat, whose terminals
 /// `stop_before_delete` already closed): the terminal step is skipped, the rest runs.
 /// A step that fails never stops the next one.
 pub async fn chat(api: Option<&Arc<Api>>, conv_id: &str, why: Why) -> Value {
+    // Every OS: it does nothing where the walls leave nothing behind.
+    chat_with(api, conv_id, why, |sandbox| super::walls::teardown(sandbox)).await
+}
+
+async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep) -> Value {
     let todo = steps(why);
     let mut answer = json!({"ok": true, "why": format!("{why:?}").to_lowercase()});
     if let (true, Some(api)) = (todo.terminals, api) {
@@ -80,6 +90,19 @@ pub async fn chat(api: Option<&Arc<Api>>, conv_id: &str, why: Why) -> Value {
             Err(error) => {
                 answer["box_removed"] = json!(false);
                 answer["box_error"] = json!(error);
+            }
+        }
+    }
+    // After every stop (nothing walled still uses the folders), before the caller deletes
+    // the sandbox. A sweep that fails is recorded; the teardown goes on.
+    if todo.sweep {
+        if let Ok(sandbox) = paths::sandbox_dir(conv_id, false) {
+            match tokio::task::spawn_blocking(move || sandbox.is_dir().then(|| sweep(&sandbox)).is_some()).await {
+                Ok(swept) => answer["swept"] = json!(swept),
+                Err(error) => {
+                    answer["swept"] = json!(false);
+                    answer["sweep_error"] = json!(error.to_string());
+                }
             }
         }
     }
@@ -141,14 +164,56 @@ mod tests {
 
     #[test]
     fn a_clear_ends_everything_of_that_chat() {
-        assert_eq!(steps(Why::Clear), Steps { terminals: true, programs: true, relays: true, worktrees: true, vm_box: true });
+        assert_eq!(steps(Why::Clear), Steps { terminals: true, programs: true, relays: true, worktrees: true, vm_box: true, sweep: true });
     }
 
     #[test]
     fn a_shutdown_stops_programs_and_keeps_worktrees_and_boxes() {
         let quit = steps(Why::Shutdown);
         assert!(quit.programs && quit.relays);
-        assert!(!quit.worktrees && !quit.vm_box);
+        assert!(!quit.worktrees && !quit.vm_box && !quit.sweep);
+        assert!(!steps(Why::Cancel).sweep);
+    }
+
+    /// What the fake sweeper saw: (sandbox, folder still there, chat's programs left).
+    static SWEPT: std::sync::Mutex<Vec<(std::path::PathBuf, bool, usize)>> = std::sync::Mutex::new(Vec::new());
+
+    fn record_sweep(sandbox: &Path) {
+        let conv = sandbox.file_name().unwrap().to_string_lossy().into_owned();
+        SWEPT.lock().unwrap().push((sandbox.to_path_buf(), sandbox.is_dir(), programs::of(&conv).len()));
+    }
+
+    #[tokio::test]
+    async fn teardown_sweeps_after_the_programs_stop() {
+        let id = "teardown-sweep-order";
+        let sandbox = paths::sandbox_dir(id, true).unwrap();
+        let answer = chat_with(None, id, Why::Clear, record_sweep).await;
+        let seen: Vec<_> = SWEPT.lock().unwrap().iter().filter(|(dir, ..)| *dir == sandbox).cloned().collect();
+        // Swept once, with no program of the chat left, while the folder was still there
+        // (the caller deletes it after).
+        assert_eq!(seen, vec![(sandbox.clone(), true, 0)]);
+        assert_eq!(answer["swept"], json!(true));
+        paths::remove_tree(&sandbox);
+        // And in the code: stop, then sweep.
+        let body = include_str!("teardown.rs");
+        let (stop, sweep) = (body.find("programs::stop(conv_id, 0)").unwrap(), body.find("sweep(&sandbox)").unwrap());
+        assert!(stop < sweep, "the sweep comes after the programs stop");
+        assert!(body.contains("super::walls::teardown(sandbox)"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_sweep_does_not_fail_the_teardown() {
+        let id = "teardown-failed-sweep";
+        let sandbox = paths::sandbox_dir(id, true).unwrap();
+        TEST_BOXES.lock().unwrap().insert(id.into());
+        let answer = chat_with(None, id, Why::Clear, |_| panic!("the folder is in use")).await;
+        assert_eq!(answer["ok"], json!(true));
+        assert_eq!(answer["swept"], json!(false));
+        assert!(answer["sweep_error"].as_str().is_some());
+        // The steps before it still ran.
+        assert_eq!(answer["box_removed"], json!(true));
+        assert!(answer.get("programs").is_some());
+        paths::remove_tree(&sandbox);
     }
 
     #[test]
