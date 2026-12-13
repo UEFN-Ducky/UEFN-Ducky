@@ -193,7 +193,7 @@ jobs:
                "ignored": True, "needs": "podman-rootless,cgroup2", "heavy": False, "timeout": 45, "requires": "podman>=4.0 rootless, uidmap"},
               {"case": "desktop-fixture", "runner": "ubuntu-24.04", "target": "desktop_cases", "filters": "project_ data_ images_",
                "ignored": True, "needs": "podman-rootless,cgroup2", "heavy": False, "timeout": 45, "requires": "podman>=4.0 rootless"},
-              {"case": "memcg-fallback", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "resources watchdog",
+              {"case": "memcg-fallback", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "caps::container_ caps::watchdog_",
                "ignored": True, "needs": "cgroup2", "heavy": False, "timeout": 30, "requires": "cgroup v2", "no_memcg": "1"},
               {"case": "vm-fallback", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "vm refused_or_vm",
                "ignored": True, "needs": "kvm", "heavy": True, "timeout": 60, "requires": "writable /dev/kvm, qemu-system-x86",
@@ -224,6 +224,26 @@ jobs:
               assert c["requires"].strip(), f"{n}: required host versions missing"
               c.setdefault("no_memcg", "")
               c.setdefault("may_be_unsupported", False)
+          # walls_live words must select live cases: the harness's CI_WORDS or a MANIFEST prefix,
+          # never a DEAD_CI_WORDS entry, never bare caps:: (it would pull in caps::net::sockets_,
+          # the connection-loop cases that run on a PC only).
+          harness = Path("native_launcher/crates/backend/tests/walls_live.rs")
+          if harness.is_file():
+              src = harness.read_text(encoding="utf-8")
+              def const(name):
+                  m = re.search(rf"pub const {name}: [^=]+= &\[(.*?)\];", src, re.S)
+                  return m.group(1) if m else ""
+              ci_words = set(re.findall(r'"([^"]+)"', const("CI_WORDS")))
+              dead = dict(re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', const("DEAD_CI_WORDS")))
+              prefixes = set(re.findall(r'group\("([^"]+)"', const("MANIFEST")))
+              assert ci_words and prefixes, "walls_live.rs: CI_WORDS or MANIFEST not found"
+              for c in CASES:
+                  if c["target"] != "walls_live":
+                      continue
+                  for w in c["filters"].split():
+                      assert w not in dead, f"{c['case']}: {w!r} selects nothing now, use {dead[w]!r}"
+                      assert w.rstrip(":") != "caps", f"{c['case']}: bare caps:: also selects caps::net::sockets_"
+                      assert w in ci_words or w in prefixes, f"{c['case']}: {w!r} is not a CI word or manifest prefix"
           for name, why in DISABLED.items():
               assert name in names, f"disabled case {name} does not exist"
               assert why.strip(), f"disabled case {name} needs a reason"
