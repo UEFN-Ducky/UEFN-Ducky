@@ -44,6 +44,19 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # The runner really is the arch it claims, before a download: a wrong runner records
+      # its limitation and stops instead of testing the other arch's Setup.
+      - name: Capabilities
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $real = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+          "HOST_OS=$($os.Caption) $($os.BuildNumber) ($real)" >> $env:GITHUB_ENV
+          if ($real -ne $env:ARCH) {
+            "LIMITATION=runner is $real, this case needs $($env:ARCH)" >> $env:GITHUB_ENV
+            throw "runner is $real, this case needs $($env:ARCH)"
+          }
+
       # The Store release feed the app's updater reads (same as macos-install-check.yml):
       # one row per (os, arch, package). The site page no longer links the arm64 Setup.
       - name: Download the live x64 and arm64 Setups
@@ -134,10 +147,38 @@ jobs:
           fi
           # shellcheck disable=SC2086 — ids are words
           python build/plugin_smoke.py ${ONLY:-$PLUGINS} --out "plugins-$ARCH.json"
+      # Mandatory: the installed app's processes never outlive the job.
+      - name: Cleanup
+        if: ${{ always() }}
+        shell: pwsh
+        run: |
+          Stop-Process -Name UEFN-Ducky, UEFN-Ducky-Bridge, Ducky-Launcher, Ducky-Backend -Force -ErrorAction SilentlyContinue
+          $left = @(Get-Process -Name UEFN-Ducky*, Ducky-* -ErrorAction SilentlyContinue)
+          if ($left.Count) { throw "$($left.Count) Ducky process(es) still running" }
+      # Same fields as windows-tests.yml's walls results (supported ARM runner results).
+      - name: Result
+        if: ${{ always() }}
+        shell: pwsh
+        env:
+          STATUS: ${{ job.status }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          $status = if ($env:LIMITATION) { 'unsupported' } elseif ($env:STATUS -eq 'success') { 'passed' } else { $env:STATUS -replace 'failure', 'failed' }
+          [ordered]@{
+            schema = 'ducky.walls.ci/1'
+            case = "install-$($env:ARCH)"; os = 'windows'; arch = $env:ARCH; runner = $env:RUNNER_LABEL
+            commit = $env:GITHUB_SHA; run_id = $env:GITHUB_RUN_ID; run_attempt = $env:GITHUB_RUN_ATTEMPT
+            required = $true; status = $status; limitation = "$env:LIMITATION"
+            host = [ordered]@{ os = $env:HOST_OS }
+            finished_at = (Get-Date).ToUniversalTime().ToString('o')
+          } | ConvertTo-Json -Depth 3 | Set-Content "install-$($env:ARCH).json" -Encoding utf8
+          Get-Content "install-$($env:ARCH).json"
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
           name: windows-install-${{ matrix.arch }}
-          path: plugins-${{ matrix.arch }}.json
+          path: |
+            plugins-${{ matrix.arch }}.json
+            install-${{ matrix.arch }}.json
           if-no-files-found: warn
           retention-days: 14
