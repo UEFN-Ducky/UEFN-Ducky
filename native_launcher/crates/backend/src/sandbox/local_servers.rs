@@ -118,6 +118,43 @@ fn forget_at(path: &Path, conv_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ---- naming the fix when a walled tool fails on closed loopback (S3.13b) ----------------------
+
+/// The answer's `hint` when a tool failed because the sandbox's loopback is closed.
+pub const NEEDS_LOCAL_PORTS: &str =
+    "This tool needs local ports, which are closed inside the sandbox walls. Only you can allow them: Allow local servers for this sandbox in the Sandbox tab (weaker walls).";
+
+/// What tools print when closed loopback stops them (S1.17): libcurl before 8.21 resolves
+/// names on a thread it reaches over a local socket pair. Each is the tool's own wording, never
+/// a bare 10013 (a program's own connection to another host can get that too).
+const CLOSED_LOOPBACK_TEXTS: [&str; 3] = [
+    // cargo ≤ 1.95 (libcurl 8.15): `[6] Could not resolve hostname (getaddrinfo() thread failed to start)`
+    "Could not resolve hostname (getaddrinfo() thread failed to start)",
+    // mingw / Git for Windows curl 8.12: `curl: (6) getaddrinfo() thread failed to start`
+    "curl: (6) getaddrinfo() thread failed to start",
+    // git clone over https (Git for Windows 2.49): `unable to access '…': getaddrinfo() thread failed to start`
+    "': getaddrinfo() thread failed to start",
+];
+
+/// Environment for walled commands that fixes a tool without opening anything. S1.17 found
+/// none: the fix is a newer tool (libcurl ≥ 8.21: cargo ≥ 1.100.1, Windows' own curl.exe).
+pub fn env_fixes() -> &'static [(&'static str, &'static str)] {
+    &[]
+}
+
+/// The hint for a walled command's failed `output`, or None. Never switches anything on and
+/// never offers an Allow card.
+pub fn hint(conv_id: &str, output: &str) -> Option<&'static str> {
+    let walls = super::relay::walls_of(conv_id).ok()?;
+    hint_for(cfg!(windows), walls, allowed(conv_id), output)
+}
+
+/// The pure choice: only Windows native walls with loopback closed, in a sandbox not allowed.
+fn hint_for(windows: bool, walls: super::relay::Walls, allowed: bool, output: &str) -> Option<&'static str> {
+    let closed = walls == super::relay::Walls::Native { loopback_open: false };
+    (windows && closed && !allowed && CLOSED_LOOPBACK_TEXTS.iter().any(|text| output.contains(text))).then_some(NEEDS_LOCAL_PORTS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +230,44 @@ mod tests {
         assert_eq!(read(&path), BTreeSet::from(["y".to_string()]));
         forget_at(&path, "nope").unwrap();
         assert!(!path.with_extension("json.tmp").exists(), "no temp file left");
+    }
+
+    use super::super::relay::Walls;
+    const CLOSED: Walls = Walls::Native { loopback_open: false };
+    const CARGO: &str = "error: failed to download from `https://index.crates.io/config.json`\n\nCaused by:\n  [6] Could not resolve hostname (getaddrinfo() thread failed to start)";
+
+    #[test]
+    fn a_cargo_download_refused_by_closed_loopback_names_the_fix() {
+        assert_eq!(hint_for(true, CLOSED, false, CARGO), Some(NEEDS_LOCAL_PORTS));
+        assert_eq!(hint_for(true, CLOSED, false, "curl: (6) getaddrinfo() thread failed to start"), Some(NEEDS_LOCAL_PORTS));
+        let git = "fatal: unable to access 'https://github.com/a/b.git/': getaddrinfo() thread failed to start";
+        assert_eq!(hint_for(true, CLOSED, false, git), Some(NEEDS_LOCAL_PORTS));
+        assert!(NEEDS_LOCAL_PORTS.contains("Only you can allow them"));
+        assert!(env_fixes().is_empty(), "S1.17 found no setting that fixes a tool");
+    }
+
+    #[test]
+    fn an_allowed_sandbox_gets_no_hint() {
+        assert_eq!(hint_for(true, CLOSED, true, CARGO), None);
+        assert_eq!(hint_for(true, Walls::Native { loopback_open: true }, false, CARGO), None, "open loopback");
+    }
+
+    #[test]
+    fn an_unrelated_connection_error_gets_no_hint() {
+        for output in [
+            "Error: connect EACCES 10013 140.82.112.3:443",
+            "os error 10013",
+            "curl: (7) Failed to connect to example.com port 443",
+            "[6] Could not resolve hostname (Could not resolve host: index.crates.io)",
+        ] {
+            assert_eq!(hint_for(true, CLOSED, false, output), None, "{output}");
+        }
+    }
+
+    #[test]
+    fn macos_and_linux_get_no_hint() {
+        assert_eq!(hint_for(false, CLOSED, false, CARGO), None);
+        assert_eq!(hint_for(true, Walls::Vm, false, CARGO), None, "the VM has its own loopback");
+        assert_eq!(hint_for(true, Walls::Off, false, CARGO), None);
     }
 }

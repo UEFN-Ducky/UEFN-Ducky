@@ -85,7 +85,7 @@ pub fn connect_walls(walls: WallsOf) {
 }
 
 /// Not connected = no walls are live in this build: the sandbox shares the PC's loopback.
-fn walls_of(conv_id: &str) -> Result<Walls, String> {
+pub(super) fn walls_of(conv_id: &str) -> Result<Walls, String> {
     WALLS.get().map_or(Ok(Walls::Off), |walls| walls(conv_id))
 }
 
