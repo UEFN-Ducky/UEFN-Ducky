@@ -12,6 +12,10 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+// ponytail: hung off this file so `sandbox/mod.rs` stays untouched; move to mod.rs when it next changes.
+#[path = "agent_reads.rs"]
+pub mod agent_reads;
+
 use super::policy::refusal;
 use crate::api::Api;
 use crate::store::pyjson::{pystr, truthy};
@@ -26,13 +30,14 @@ const NO_CARD: &str = "The approval card could not be shown.";
 // ponytail: the card waits as long as `ducky_ask_user` would; Stop or the chat moving on ends it sooner.
 const CARD_WAIT: Duration = Duration::from_secs(24 * 3600);
 
+macro_rules! table {
+    ($($name:ident,)*) => {
+        HashMap::from([$((stringify!($name), (|args, who| Box::pin($name(args, who))) as Run),)*])
+    };
+}
+
 /// The agent tools here, in `tools::table()`'s shape.
 pub fn tools() -> HashMap<&'static str, Run> {
-    macro_rules! table {
-        ($($name:ident,)*) => {
-            HashMap::from([$((stringify!($name), (|args, who| Box::pin($name(args, who))) as Run),)*])
-        };
-    }
     table! {
         sandbox_open,
         sandbox_fetch,
@@ -47,6 +52,18 @@ pub fn tools() -> HashMap<&'static str, Run> {
         sandbox_mcp,
         sandbox_stop,
         sandbox_clear,
+    }
+}
+
+/// The scoped reads ([`agent_reads`]), in the same shape. Kept apart from [`tools`] until the
+/// tool contract and the Ask/Plan gates list them (S8.22); [`agent_reads::schemas`] has their
+/// input schemas and [`agent_reads::READ_ONLY_TOOLS`] their names.
+pub fn read_tools() -> HashMap<&'static str, Run> {
+    table! {
+        sandbox_inventory,
+        sandbox_inspect_service,
+        sandbox_job_status,
+        sandbox_events,
     }
 }
 
@@ -317,6 +334,28 @@ async fn sandbox_clear(args: Value, who: Value) -> Value {
     reply(&args, &forward(&who, "clear", json!({})).await)
 }
 
+// The reads take scope from `who` only: a `conv_id` in the arguments is never looked at.
+async fn sandbox_inventory(args: Value, who: Value) -> Value {
+    let (kind, cursor) = (arg_str(&args, "kind"), arg_str(&args, "cursor"));
+    reply(&args, &agent_reads::answer(&who, |feed, me| agent_reads::inventory(feed, me, &kind, &cursor)))
+}
+
+async fn sandbox_inspect_service(args: Value, who: Value) -> Value {
+    let name = arg_str(&args, "name");
+    reply(&args, &agent_reads::answer(&who, |feed, me| agent_reads::inspect_service(feed, me, &name)))
+}
+
+async fn sandbox_job_status(args: Value, who: Value) -> Value {
+    let id = arg_str(&args, "id");
+    reply(&args, &agent_reads::answer(&who, |feed, me| agent_reads::job_status(feed, me, &id)))
+}
+
+async fn sandbox_events(args: Value, who: Value) -> Value {
+    let since = given(&args, "since", json!(0)).as_u64().unwrap_or(0);
+    let name = arg_str(&args, "name");
+    reply(&args, &agent_reads::answer(&who, |feed, me| agent_reads::events(feed, me, &name, since)))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -352,6 +391,32 @@ mod tests {
         let held = hold(Grant { typed_command: "npm test".into(), ..Default::default() });
         assert!(!super::skips_card(&held.identity()).await);
         assert_eq!(super::approved(&held.identity(), "Run a command", "npm test").await, super::NO_CHAT);
+    }
+
+    #[test]
+    fn the_read_tools_match_their_schemas_and_read_only_list() {
+        let schemas = super::agent_reads::schemas();
+        let mut names: Vec<&str> = super::read_tools().keys().copied().collect();
+        names.sort();
+        let mut listed = super::agent_reads::READ_ONLY_TOOLS.to_vec();
+        listed.sort();
+        assert_eq!(names, listed);
+        for name in names {
+            assert!(schemas.get(name).is_some(), "{name} has no schema");
+            assert!(!super::tools().contains_key(name), "{name} must not need the Allow card");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_ignores_a_conv_id_in_its_arguments() {
+        let tools = super::read_tools();
+        let run = &tools["sandbox_inventory"];
+        let said = run(json!({"conv_id": "someone-else"}), json!({})).await;
+        let body: serde_json::Value = serde_json::from_str(said["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["code"], "no_chat");
+        let said = run(json!({"conv_id": "someone-else", "kind": "service"}), json!({"conv_id": "chat-a"})).await;
+        let body: serde_json::Value = serde_json::from_str(said["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!((body["ok"].clone(), body["kind"].clone()), (json!(true), json!("service")));
     }
 
     #[tokio::test]
