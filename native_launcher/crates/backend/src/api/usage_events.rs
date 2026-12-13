@@ -1103,10 +1103,11 @@ pub async fn sandbox_vm(api: &Api, what: &str, ok: bool, seconds: f64) {
 }
 
 fn images_props(kind: &str, ok: bool) -> Value {
-    on_this_pc(json!({"kind": pick(kind, &["run", "build", "stack", "kube", "k8s", "network"]), "ok": ok}))
+    on_this_pc(json!({"kind": pick(kind, &["run", "build", "stack", "kube", "k8s", "network", "start", "remove", "image_remove"]), "ok": ok}))
 }
 
-/// `sandbox.images`: one image, stack, kube, cluster or network tool call.
+/// `sandbox.images`: one image, stack, kube, cluster or network tool call, or a row action
+/// (`start`, `remove`, `image_remove`).
 pub async fn sandbox_images(api: &Api, kind: &str, ok: bool) {
     queue(api, "sandbox.images", images_props(kind, ok)).await;
 }
@@ -1270,6 +1271,14 @@ mod sandbox_event_tests {
         assert_eq!(cap_hit_props("sockets", "watchdog"), json!({"kind": "sockets", "by": "watchdog"}));
         assert_eq!(cap_hit_props("shop/db", "C:/x"), json!({"kind": "other", "by": "other"}));
         assert_eq!(walls_props(&Level::Vm, "vm", "", "watched")["caps"], "watched");
+    }
+
+    #[test]
+    fn row_actions_keep_their_own_word() {
+        for word in ["start", "remove", "image_remove"] {
+            assert_eq!(images_props(word, true)["kind"], word);
+        }
+        assert_eq!(images_props("restart", true)["kind"], "other");
     }
 
     #[test]
