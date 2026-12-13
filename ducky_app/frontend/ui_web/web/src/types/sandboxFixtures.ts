@@ -63,7 +63,7 @@ export const SANDBOX_PANEL_METHODS = {
   // ActivityPane, ComposeProject, InspectPane (S8.43), StoragePage (S8.40)
   sandbox_timeline: ["job_id", "filter=None"],
   sandbox_diagnostic_preview: [],
-  sandbox_compose_preview: ["inputs"],
+  sandbox_compose_preview: ["inputs", "chat_id=''"],
   sandbox_service_action: ["service", "action"],
   sandbox_files: ["row_id", "path"],
   sandbox_copy_out: ["row_id", "path", "dry_run=False"],
@@ -82,7 +82,7 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_volume_cutover: ["volume_id", "copy_id", "generation"],
   sandbox_volume_remove: ["volume_id", "identity", "generation"],
   sandbox_delete_volumes: ["row_ids", "generation"],
-  sandbox_compose_apply: ["token"],
+  sandbox_compose_apply: ["token", "chat_id=''"],
   sandbox_compose_services: [],
   sandbox_service_publish: ["row_ids", "generation"],
   sandbox_network_join: ["row_ids", "generation"],

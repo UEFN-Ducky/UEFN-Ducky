@@ -106,6 +106,11 @@ describe("sandbox method list", () => {
     }
   });
 
+  it("compose preview and apply take the chat as a second argument", () => {
+    expect(CONTRACT.sandbox_compose_preview).toEqual(["inputs", "chat_id=''"]);
+    expect(CONTRACT.sandbox_compose_apply).toEqual(["token", "chat_id=''"]);
+  });
+
   it("lists the mounted tab's methods with panel.rs's params", () => {
     expect(CONTRACT.sandbox_volume_remove).toEqual(["volume_id", "identity", "generation"]);
     for (const name of [

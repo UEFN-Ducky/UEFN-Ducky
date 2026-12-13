@@ -5191,7 +5191,7 @@ export interface PanelApi {
   sandbox_image_remove?(id: string, force?: boolean): Promise<{ ok: boolean; error?: string }>;
   sandbox_timeline?(job_id: string, filter?: TimelineFilter): Promise<SandboxAnswer<TimelineReply>>;
   sandbox_diagnostic_preview?(): Promise<SandboxAnswer<DiagnosticPreview>>;
-  sandbox_compose_preview?(inputs: ComposeInputs): Promise<SandboxAnswer<ComposePreview>>;
+  sandbox_compose_preview?(inputs: ComposeInputs, chat_id?: string): Promise<SandboxAnswer<ComposePreview>>;
   sandbox_service_action?(service: string, action: ServiceAction): Promise<ActionResult | SandboxRefusal>;
   sandbox_files?(row_id: string, path: string): Promise<SandboxAnswer<InspectDir | InspectFile>>;
   sandbox_copy_out?(row_id: string, path: string, dry_run?: boolean): Promise<SandboxAnswer<CopyResult>>;
@@ -5212,7 +5212,7 @@ export interface PanelApi {
   sandbox_volume_cutover?: VolumesApi["cutover"];
   sandbox_volume_remove?: VolumesApi["remove"];
   sandbox_delete_volumes?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;
-  sandbox_compose_apply?(token: string): Promise<SandboxAnswer<Record<string, unknown>>>;
+  sandbox_compose_apply?(token: string, chat_id?: string): Promise<SandboxAnswer<Record<string, unknown>>>;
   sandbox_compose_services?(): Promise<SandboxAnswer<Record<string, unknown>>>;
   sandbox_service_publish?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;
   sandbox_network_join?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;

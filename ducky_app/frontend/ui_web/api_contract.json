@@ -1578,10 +1578,12 @@
   "generation"
  ],
  "sandbox_compose_apply": [
-  "token"
+  "token",
+  "chat_id=''"
  ],
  "sandbox_compose_preview": [
-  "inputs"
+  "inputs",
+  "chat_id=''"
  ],
  "sandbox_compose_services": [],
  "sandbox_container_create": [
