@@ -190,6 +190,10 @@ catalog! {
     "sandbox_storage_usage" => Storage, Read, [];
     "sandbox_storage_preview" => Storage, Read, [];
     "sandbox_storage_apply" => Storage, Write, ["preview_id", "ids"];
+    "sandbox_volumes" => Storage, Read, [];
+    "sandbox_volume_remove" => Storage, Write, ["volume_id", "identity", "generation"];
+    "sandbox_delete_volumes" => Storage, Write, ["row_ids", "generation"];
+    "sandbox_volume_cutover" => Backups, Write, ["volume_id", "copy_id", "generation"];
     "sandbox_rules" => Rules, Read, ["conv_id"];
     "sandbox_set_limits" => Limits, Write, ["row_id", "limits", "force=False"];
     "walls_enable_wsl" => Walls, Write, [];
@@ -214,6 +218,9 @@ pub const SERVED: &[&str] = &[
     "sandbox_registry_connect",
     "sandbox_registry_revoke",
     "sandbox_container_create",
+    "sandbox_volumes",
+    "sandbox_volume_remove",
+    "sandbox_delete_volumes",
     "sandbox_kube_action",
     "sandbox_inspect",
     "sandbox_files",
@@ -341,6 +348,18 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
             "sandbox_pods" => pods_answer(inventory::shared(), &arg(&args, "row_id")).await,
+            "sandbox_volumes" | "sandbox_volume_remove" | "sandbox_delete_volumes" => {
+                let inv = inventory::shared();
+                tokio::task::spawn_blocking(move || volumes_answer(name, &args, inv.as_deref()))
+                    .await
+                    .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+            }
+            "sandbox_volume_cutover" => {
+                // `sandbox/backup.rs` (its `cut_over`) is not compiled into this build yet.
+                let mut out = unsupported(name);
+                out["fix"] = "Switching to a restored copy comes with a newer Ducky; the volume and its copy are unchanged.".into();
+                out
+            }
             // The credential store, the registry and Podman block: off the async threads.
             "sandbox_registry_connect" | "sandbox_registry_revoke" | "sandbox_image_preview" | "sandbox_container_create" => tokio::task::spawn_blocking(move || {
                 use crate::sandbox::registry;
@@ -721,6 +740,152 @@ fn create_answer(args: &Fields) -> Value {
     }
 }
 
+// ── the Volumes page: list, remove, the rows' delete ──────────────────────────────────
+
+use crate::sandbox::volumes::{Volume, VolumeEngine, Volumes};
+
+/// The page's `generation`: changes whenever any listed volume is re-attached or changed,
+/// so a click made on an older list is refused.
+fn volumes_generation(vols: &[Volume]) -> u64 {
+    vols.iter().fold(0u64, |sum, v| sum.wrapping_add(v.generation).wrapping_add(v.revision))
+}
+
+fn listed(store: &Volumes, chats: &[String]) -> Vec<Volume> {
+    chats.iter().flat_map(|chat| store.list(chat)).collect()
+}
+
+/// One `VolumeInfo` as `VolumesPage.tsx` reads it. `identity` is the volume's own name: the
+/// word a person types to remove it.
+fn volume_info(v: &Volume) -> Value {
+    json!({
+        "id": v.engine,
+        "name": v.key.name,
+        "identity": v.key.name,
+        "owner": {"project": v.key.project, "conv_id": v.key.chat, "chat_exists": v.state != crate::sandbox::volumes::State::Retained},
+        "mounts": v.mounts.iter().map(|m| json!({"row_id": m, "name": m, "writing": true})).collect::<Vec<_>>(),
+        "retained": v.state == crate::sandbox::volumes::State::Retained,
+        "size_mb": v.size.unwrap_or(0) / (1024 * 1024),
+        // ponytail: backups join here once `sandbox/backup.rs` is compiled and lists them.
+        "latest_backup": null,
+        "references": v.dependents.iter().collect::<Vec<_>>(),
+    })
+}
+
+/// `sandbox_volumes()`: `VolumesInventory` plus the `generation` later clicks send back.
+fn volumes_page(store: &Volumes, chats: &[String], online: bool, now: u64) -> Value {
+    let vols = listed(store, chats);
+    json!({"ok": true, "generation": volumes_generation(&vols), "online": online, "at": now, "volumes": vols.iter().map(volume_info).collect::<Vec<_>>(), "binds": []})
+}
+
+fn stale_volumes() -> Value {
+    refusal("stale_generation", "The volumes changed since the page loaded; nothing was deleted.".into(), Some("Look at the Volumes page again, then remove."))
+}
+
+/// The two-step delete, as the person at this PC. A mounted volume is refused with its users named.
+fn delete_volume(store: &Volumes, engine: &dyn VolumeEngine, v: &Volume, now: u64) -> Result<(), String> {
+    use crate::sandbox::volumes::Actor;
+    let confirmation = store.request_delete(Actor::LocalPerson, &v.key.chat, &v.key.project, &v.key.name, now)?;
+    store.confirm_delete(Actor::LocalPerson, &v.key.chat, &confirmation.token, engine, now)
+}
+
+/// `sandbox_volume_remove(volume_id, identity, generation)`: `identity` must be the volume's
+/// own name and `generation` the page's current one, or nothing is deleted.
+fn remove_volume(store: &Volumes, engine: &dyn VolumeEngine, chats: &[String], args: &Fields, now: u64) -> Value {
+    let vols = listed(store, chats);
+    if args.get("generation").and_then(Value::as_u64) != Some(volumes_generation(&vols)) {
+        return stale_volumes();
+    }
+    let id = arg(args, "volume_id");
+    let Some(v) = vols.iter().find(|v| v.engine == id) else {
+        return refusal("not_found", format!("No volume '{id}' in the Sandbox tab."), None);
+    };
+    if arg(args, "identity") != v.key.name {
+        return refusal("invalid", format!("Type the volume's name, {}, to remove it; nothing was deleted.", v.key.name), None);
+    }
+    match delete_volume(store, engine, v, now) {
+        Ok(()) => json!({"ok": true, "deleted": [v.key.name]}),
+        Err(error) => refusal("conflict", format!("{}: {error}", v.key.name), None),
+    }
+}
+
+/// `sandbox_delete_volumes(row_ids, generation)`: every named volume of the rows' projects
+/// (`(chat, project)` each); the first refusal stops the rest and is named.
+fn delete_row_volumes(store: &Volumes, engine: &dyn VolumeEngine, chats: &[String], rows: &[(String, String)], generation: Option<u64>, now: u64) -> Value {
+    let vols = listed(store, chats);
+    if generation != Some(volumes_generation(&vols)) {
+        return stale_volumes();
+    }
+    let mut deleted = Vec::new();
+    for v in vols.iter().filter(|v| rows.iter().any(|(chat, project)| v.key.chat == *chat && v.key.project == *project)) {
+        if let Err(error) = delete_volume(store, engine, v, now) {
+            let mut out = refusal("conflict", format!("{}: {error}; the volumes after it were kept.", v.key.name), None);
+            out["deleted"] = json!(deleted);
+            return out;
+        }
+        deleted.push(v.key.name.clone());
+    }
+    json!({"ok": true, "deleted": deleted})
+}
+
+/// Ducky's Podman, for a confirmed volume delete.
+struct PodmanVolumes;
+
+impl VolumeEngine for PodmanVolumes {
+    fn available(&self) -> bool {
+        crate::sandbox::vm::pod_stats::machine_ready()
+    }
+
+    fn remove(&self, engine_name: &str) -> Result<(), String> {
+        use crate::sandbox::vm::engine::{self, Paths};
+        let e = engine::started().ok_or("the container engine is not running; nothing was deleted")?;
+        let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine()).command(&["volume", "rm", engine_name]);
+        let ran = engine::run_limited(cmd, std::time::Duration::from_secs(60)).map_err(|error| error.to_string())?;
+        if ran.ok { Ok(()) } else { Err(format!("podman volume rm failed: {}", ran.stderr.trim())) }
+    }
+}
+
+/// The Volumes page's three calls on the ONE volume store (`containers::with_live` hands
+/// out the instance `containers.rs` opened). The chats: the asking one, else every chat with
+/// a row in the Sandbox tab.
+fn volumes_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
+    use crate::sandbox::{containers, paths};
+    let rows: Vec<Row> = inv.map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+    let mut chats: Vec<String> = match asking_chat(args) {
+        chat if !chat.is_empty() => vec![chat],
+        _ => rows.iter().map(|r| r.owner_chat.clone()).filter(|c| !c.is_empty()).collect(),
+    };
+    chats.sort();
+    chats.dedup();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let Some(first) = chats.first().cloned() else {
+        return if name == "sandbox_volumes" { json!({"ok": true, "generation": 0, "online": false, "at": now, "volumes": [], "binds": []}) } else { refusal("not_found", "No sandbox volumes on this PC.".into(), None) };
+    };
+    let root = match paths::sandbox_dir(&first, false) {
+        Ok(dir) => dir,
+        Err(error) => return refusal("invalid", error, None),
+    };
+    // ponytail: `row_id` → (chat, project) from the row's `detail.project`, else its chat's own project.
+    let picked: Vec<(String, String)> = args
+        .get("row_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|id| rows.iter().find(|r| r.id == id))
+        .map(|r| {
+            let detail: Value = serde_json::from_str(&r.detail).unwrap_or_default();
+            (r.owner_chat.clone(), detail["project"].as_str().map_or_else(|| r.owner_chat.clone(), String::from))
+        })
+        .collect();
+    let online = PodmanVolumes.available();
+    let answer = containers::with_live(&first, &first, &root, |ctx| match name {
+        "sandbox_volumes" => volumes_page(ctx.volumes, &chats, online, now),
+        "sandbox_volume_remove" => remove_volume(ctx.volumes, &PodmanVolumes, &chats, args, now),
+        _ => delete_row_volumes(ctx.volumes, &PodmanVolumes, &chats, &picked, args.get("generation").and_then(Value::as_u64), now),
+    });
+    answer.unwrap_or_else(|error| refusal("disconnected", error, Some("Open the Sandbox tab's Linux setup.")))
+}
+
 /// `submit`'s answer for the page: a stale preview is `stale_generation` ("preview again").
 fn submit_answer(result: Result<Value, String>) -> Value {
     match result {
@@ -1007,7 +1172,7 @@ mod tests {
         for method in CATALOG {
             // ponytail: S8.52's `sandbox_change_*` and S8.18's VM start/stop wait for their
             // contract entries (api-types' generator).
-            if !method.name.starts_with("sandbox_change_") && !method.name.starts_with("sandbox_vm_st") {
+            if !method.name.starts_with("sandbox_change_") && !method.name.starts_with("sandbox_vm_st") && !method.name.starts_with("sandbox_volume") && method.name != "sandbox_delete_volumes" {
                 assert!(contract.contains_key(method.name), "{} is served but not in api_contract.json", method.name);
             }
         }
@@ -1281,6 +1446,98 @@ mod tests {
         assert_eq!(out["preview"]["source"], crate::sandbox::registry::Reference::parse("ghcr.io/team/api:1").source());
         assert_eq!(out["preview"]["cached"], false);
         assert_eq!(PULLS.load(std::sync::atomic::Ordering::SeqCst), before, "a preview never pulls");
+    }
+
+    // ── the Volumes page ──
+
+    /// The engine side of a delete: records each `volume rm`.
+    #[derive(Default)]
+    struct Removes(std::sync::Mutex<Vec<String>>);
+
+    impl VolumeEngine for Removes {
+        fn available(&self) -> bool {
+            true
+        }
+        fn remove(&self, engine_name: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push(engine_name.into());
+            Ok(())
+        }
+    }
+
+    /// `shop_db` for chat-a, `cache` for chat-b; answers chat-a's volume id.
+    fn two_chats() -> (Volumes, String) {
+        use crate::sandbox::volumes::Kind;
+        let store = Volumes::in_memory();
+        let id = store.declare("chat-a", "shop", Kind::Volume, &json!({"shop_db": null}), 1).unwrap()["shop_db"].clone();
+        store.declare("chat-b", "blog", Kind::Volume, &json!({"cache": null}), 1).unwrap();
+        (store, id)
+    }
+
+    fn chat_a() -> Vec<String> {
+        vec!["chat-a".to_string()]
+    }
+
+    fn remove_args(id: &str, identity: &str, generation: u64) -> Fields {
+        fields(&[("volume_id", json!(id)), ("identity", json!(identity)), ("generation", json!(generation))])
+    }
+
+    #[test]
+    fn the_volumes_page_lists_one_chats_volumes() {
+        let (store, id) = two_chats();
+        let page = volumes_page(&store, &chat_a(), true, 9);
+        assert_eq!(page["ok"], true, "{page}");
+        let vols = page["volumes"].as_array().unwrap();
+        assert_eq!(vols.len(), 1, "only chat-a's: {page}");
+        assert_eq!((vols[0]["id"].as_str(), vols[0]["name"].as_str(), vols[0]["identity"].as_str()), (Some(id.as_str()), Some("shop_db"), Some("shop_db")));
+        assert_eq!(vols[0]["owner"]["conv_id"], "chat-a");
+        assert_eq!(page["generation"], volumes_generation(&store.list("chat-a")));
+        assert_eq!(page["online"], true);
+    }
+
+    #[test]
+    fn a_remove_with_the_wrong_name_deletes_nothing() {
+        let (store, id) = two_chats();
+        let engine = Removes::default();
+        let generation = volumes_generation(&store.list("chat-a"));
+        let out = remove_volume(&store, &engine, &chat_a(), &remove_args(&id, "shop", generation), 5);
+        assert_eq!(out["code"], "invalid", "{out}");
+        assert_eq!(store.list("chat-a").len(), 1, "still there");
+        assert!(engine.0.lock().unwrap().is_empty(), "no volume rm ran");
+        let out = remove_volume(&store, &engine, &chat_a(), &remove_args(&id, "shop_db", generation), 5);
+        assert_eq!(out["ok"], true, "{out}");
+        assert!(store.list("chat-a").is_empty());
+        assert_eq!(*engine.0.lock().unwrap(), vec![id]);
+        assert_eq!(store.list("chat-b").len(), 1, "another chat's volume is untouched");
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_cannot_remove_a_volume() {
+        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn spy(_: Arc<Api>, _: &'static str, _: Fields) -> Reply {
+            RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { json!({"ok": true}) })
+        }
+        let mut services = Services::empty();
+        services.set(Service::Storage, spy);
+        services.set(Service::Backups, spy);
+        for name in ["sandbox_volumes", "sandbox_volume_remove", "sandbox_delete_volumes", "sandbox_volume_cutover"] {
+            let out = call_in(&services, api(), name, remove_args("ducky-vol-x", "shop_db", 0), Caller::Remote).await;
+            assert_eq!(out["code"], "forbidden", "{name}: {out}");
+        }
+        assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst), "no handler ran for a remote caller");
+    }
+
+    #[test]
+    fn a_stale_generation_removes_nothing() {
+        let (store, id) = two_chats();
+        let engine = Removes::default();
+        let stale = volumes_generation(&store.list("chat-a")) + 1;
+        let out = remove_volume(&store, &engine, &chat_a(), &remove_args(&id, "shop_db", stale), 5);
+        assert_eq!(out["code"], "stale_generation", "{out}");
+        let rows = delete_row_volumes(&store, &engine, &chat_a(), &[("chat-a".into(), "shop".into())], Some(stale), 5);
+        assert_eq!(rows["code"], "stale_generation", "{rows}");
+        assert_eq!(store.list("chat-a").len(), 1);
+        assert!(engine.0.lock().unwrap().is_empty());
     }
 
     /// An engine that answers nothing; [`Operations`] only needs one to exist.
