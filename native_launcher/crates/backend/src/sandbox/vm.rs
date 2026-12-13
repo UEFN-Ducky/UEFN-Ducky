@@ -4,6 +4,7 @@
 //! start a VM.
 
 pub mod contracts;
+pub mod image;
 pub mod logs;
 pub mod rootless;
 
