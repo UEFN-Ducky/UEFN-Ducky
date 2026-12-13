@@ -39,6 +39,12 @@ pub fn cargo_target_root() -> PathBuf {
     base().join("cargo-target")
 }
 
+/// Each sandbox's OS choice (`walls::level::choose_os`). Beside `sandboxes`, never inside one,
+/// so no walled program can write it.
+pub fn os_choices_path() -> PathBuf {
+    base().join("sandbox-os.json")
+}
+
 // ── the Windows layout (S1.18) ───────────────────────────────────────────────
 // Walled programs must see nothing of the user folder, so on Windows sandboxes, tools and the
 // build folder live in `%ProgramData%\UEFN-Ducky-<user SID>`, owner-only (the user and SYSTEM).

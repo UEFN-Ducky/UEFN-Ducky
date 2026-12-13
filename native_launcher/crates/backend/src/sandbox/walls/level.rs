@@ -207,6 +207,78 @@ fn level_with(
     level
 }
 
+// ---- each sandbox's OS choice --------------------------------------------------------------
+
+/// The saved OS id for `chat` (`"ubuntu"`, ...), `""` when none or the file is unreadable.
+pub fn chosen_os(chat: &str) -> String {
+    chosen_in(&crate::sandbox::paths::os_choices_path(), chat)
+}
+
+/// Saves `id` for `chat`; `""` removes the entry.
+pub fn choose_os(chat: &str, id: &str) -> Result<(), String> {
+    choose_in(&crate::sandbox::paths::os_choices_path(), chat, id)
+}
+
+/// The level for one sandbox: the PC's [`level`] unless the sandbox chose a Linux box.
+/// Blocks like [`level`].
+pub fn level_for(chat: &str) -> Level {
+    let chosen = if chat.is_empty() { String::new() } else { chosen_os(chat) };
+    if chosen.is_empty() {
+        return level().clone();
+    }
+    let vm = VM_CHECK.get().map(|check| check()).unwrap_or_default();
+    level_for_choice(level(), &chosen, &vm)
+}
+
+/// The pure answer: a chosen Linux box runs in the VM or is refused, never on the native walls.
+fn level_for_choice(pc: &Level, chosen: &str, vm: &VmReq) -> Level {
+    match pc {
+        _ if chosen.is_empty() => pc.clone(),
+        Level::Off => Level::Off,
+        _ if vm.holds() => Level::Vm,
+        _ => Level::Missing(format!(
+            "This sandbox is set to run Linux in Ducky's Linux VM, which this PC can't start: {}. Set the VM up in the Sandbox tab, or switch this sandbox back to this PC.",
+            vm.missing().join("; ").trim_end_matches('.')
+        )),
+    }
+}
+
+fn read_choices(file: &Path) -> Map<String, Value> {
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn chosen_in(file: &Path, chat: &str) -> String {
+    read_choices(file).get(chat).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+fn choose_in(file: &Path, chat: &str, id: &str) -> Result<(), String> {
+    if chat.is_empty() {
+        return Err(crate::sandbox::paths::NO_CHAT.to_string());
+    }
+    if !id.is_empty() && (id.len() > 16 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())) {
+        return Err(format!("'{id}' is not an OS id: use 1 to 16 lowercase letters or digits, like ubuntu."));
+    }
+    // ponytail: read-modify-write without a cross-process lock; two Ducky processes choosing at the same instant can lose one choice.
+    let mut choices = read_choices(file);
+    if id.is_empty() {
+        choices.remove(chat);
+    } else {
+        choices.insert(chat.to_string(), Value::from(id));
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Could not save the sandbox's OS choice: {e}"))?;
+    }
+    let part = file.with_extension("json.part");
+    let text = serde_json::to_string_pretty(&Value::Object(choices)).map_err(|e| e.to_string())?;
+    std::fs::write(&part, text)
+        .and_then(|_| std::fs::rename(&part, file))
+        .map_err(|e| format!("Could not save the sandbox's OS choice in {}: {e}", file.display()))
+}
+
 /// [`level`] off the async runtime.
 pub async fn level_async() -> Level {
     match LEVEL.get() {
@@ -314,6 +386,69 @@ mod tests {
 
     fn err(s: &str) -> Result<(), String> {
         Err(s.to_string())
+    }
+
+    fn choices_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-os-choice-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("sandbox-os.json")
+    }
+
+    #[test]
+    fn no_choice_keeps_the_pcs_level() {
+        let native = Level::Native("processcontainer");
+        assert_eq!(level_for_choice(&native, "", &vm_ready()), native);
+        let missing = Level::Missing("no walls".into());
+        assert_eq!(level_for_choice(&missing, "", &VmReq::default()), missing);
+        let file = choices_file("none");
+        assert_eq!(chosen_in(&file, "chat-1"), "", "a missing file reads as no choice");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "not json").unwrap();
+        assert_eq!(chosen_in(&file, "chat-1"), "", "an unreadable file reads as no choice");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_linux_choice_uses_the_vm() {
+        assert_eq!(level_for_choice(&Level::Native("processcontainer"), "ubuntu", &vm_ready()), Level::Vm);
+        assert_eq!(level_for_choice(&Level::Vm, "debian", &vm_ready()), Level::Vm);
+        assert_eq!(level_for_choice(&Level::Off, "ubuntu", &vm_ready()), Level::Off, "off stays off");
+    }
+
+    #[test]
+    fn a_linux_choice_without_a_vm_is_refused_with_the_fix() {
+        let answer = level_for_choice(&Level::Native("processcontainer"), "ubuntu", &VmReq::default());
+        let Level::Missing(why) = answer else { panic!("a Linux sandbox never falls back to the native walls: {answer:?}") };
+        assert!(why.starts_with("This sandbox is set to run Linux in Ducky's Linux VM, which this PC can't start: "), "{why}");
+        assert!(why.ends_with(". Set the VM up in the Sandbox tab, or switch this sandbox back to this PC."), "{why}");
+        assert!(!why.contains(".."), "{why}");
+    }
+
+    #[test]
+    fn choosing_and_clearing_round_trips() {
+        let file = choices_file("round-trip");
+        choose_in(&file, "chat-1", "ubuntu").unwrap();
+        choose_in(&file, "chat-2", "debian").unwrap();
+        assert_eq!(chosen_in(&file, "chat-1"), "ubuntu");
+        assert_eq!(chosen_in(&file, "chat-2"), "debian");
+        choose_in(&file, "chat-1", "").unwrap();
+        assert_eq!(chosen_in(&file, "chat-1"), "");
+        assert_eq!(chosen_in(&file, "chat-2"), "debian", "clearing one chat keeps the others");
+        assert!(!file.with_extension("json.part").exists(), "the temp file is renamed away");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_bad_id_is_refused() {
+        let file = choices_file("bad-id");
+        for bad in ["Ubuntu", "ubuntu-22", "../x", "a b", "seventeen-chars-x", "abcdefghijklmnopq"] {
+            assert!(choose_in(&file, "chat-1", bad).is_err(), "{bad}");
+        }
+        assert!(choose_in(&file, "", "ubuntu").is_err(), "an empty chat is refused");
+        assert!(!file.exists(), "a refused choice writes nothing");
+        choose_in(&file, "chat-1", "abcdefghijklmnop").unwrap();
+        assert_eq!(chosen_in(&file, "chat-1"), "abcdefghijklmnop");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     #[test]
