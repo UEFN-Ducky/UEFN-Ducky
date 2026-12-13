@@ -390,6 +390,10 @@ pub async fn load_messages(api: Arc<Api>, args: Fields) -> Result<Value, String>
     let conv_id = arg(&args, "conv_id");
     let full = args.get("full_results").is_some_and(truthy);
     let rows = sidebar.rows(&conv_id, number("before_id"), number("limit"), true, full).await?;
+    if number("before_id").is_none() {
+        // A window that opens the chat mid-turn missed the turn's start: tell it which AI runs it.
+        api.publish(crate::agent::turn::state::RUNS.turn_ai(&conv_id).into_iter().collect());
+    }
     Ok(Value::Array(with_media(&api, &conv_id, rows).await))
 }
 

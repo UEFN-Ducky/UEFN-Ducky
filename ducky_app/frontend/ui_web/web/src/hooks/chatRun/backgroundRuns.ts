@@ -1,6 +1,7 @@
 import type { AgentEvent } from "../../types/panel";
 import { getCachedChatMessages, setCachedChatMessages, type CachedChatMessagesState } from "../chatMessagesCache";
 import { getPromptQueue, removePrompt, setPromptQueue } from "../promptQueue";
+import { setTurnAi } from "../turnAi";
 import { subscribeAgentEvents } from "../useAgentEventBus";
 import { chatRunReducer, type RunState } from "./chatRunReducer";
 
@@ -40,6 +41,8 @@ function onEvent(event: AgentEvent): void {
     const queue = getPromptQueue(chatId);
     if (queue.some((p) => p.id === event.steer_id)) setPromptQueue(chatId, removePrompt(queue, event.steer_id));
   }
+  // Which AI the chat's turn runs on (its working row shows that gateway's logo), mounted or not.
+  if (chatId && event.type === "turn_ai") setTurnAi(chatId, event);
   if (!chatId || mounted.has(chatId)) return;
   const run = getCachedChatMessages(chatId)?.run;
   if (!run) return;

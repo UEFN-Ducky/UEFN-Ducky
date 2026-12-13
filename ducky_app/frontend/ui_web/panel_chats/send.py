@@ -233,10 +233,12 @@ def cancel_agent(self, conv_id: str = "") -> bool:
     return True
 
 
-def steer_message(self, conv_id: str, steer_id: str, text: str) -> dict[str, Any]:
+def steer_message(self, conv_id: str, steer_id: str, text: str, coding_agent: str = "", model: str = "") -> dict[str, Any]:
     """Send now on a queued message: the running turn takes it at its next tool call
     (frontend/ui_web/steer.py). ok False: no turn runs, send it as a normal message.
-    delivered True: a turn already took this queued message in, so it must not be sent again."""
+    delivered True: a turn already took this queued message in, so it must not be sent again.
+    coding_agent and model name the AI the message was written for: Rust (send.rs) keeps it
+    out of a turn another AI runs; this twin never knew which AI a turn runs on."""
     from frontend.ui_web import steer
 
     return {"ok": steer.post(conv_id, steer_id, text), "delivered": steer.was_delivered(conv_id, steer_id)}

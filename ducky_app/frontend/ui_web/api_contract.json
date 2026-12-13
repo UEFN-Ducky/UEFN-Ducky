@@ -1834,7 +1834,9 @@
  "steer_message": [
   "conv_id",
   "steer_id",
-  "text"
+  "text",
+  "coding_agent=''",
+  "model=''"
  ],
  "stop_verse_diagnostics_scan": [
   "project_root=''"

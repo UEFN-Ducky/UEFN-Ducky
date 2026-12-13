@@ -315,7 +315,9 @@ def sync_skill_snapshot(
     return changed
 
 
-# What apply_ducky_config and the web tools set. A turn holds a copy loaded before the edit.
+# What apply_ducky_config, the web tools and the model picker set. A turn holds a copy loaded
+# before the edit. The chat's AI is one of them: Dec 13 2026, Claude Code picked while a Codex
+# turn ran was put back to Codex by that turn's save, so Ducky's next turns ran on Codex.
 _DUCKY_SETTINGS = (
     "ducky_style",
     "ducky_name",
@@ -327,6 +329,9 @@ _DUCKY_SETTINGS = (
     "web_access_allowed",
     "web_access_denied",
     "web_fetch_urls",
+    "coding_agent",
+    "model",
+    "provider",
 )
 
 

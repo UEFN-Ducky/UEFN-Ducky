@@ -17,6 +17,7 @@ import {
 import { Icons } from "../icons/Icons";
 
 import { AgentActivityPanel } from "./AgentActivityPanel";
+import type { TurnAi } from "../hooks/turnAi";
 
 import { MessageBubble } from "./MessageBubble";
 
@@ -103,6 +104,8 @@ interface VirtualChatMessageListProps {
   allChats: ChatTab[];
   linkedAgents: LinkedAgent[];
   duckyStyle?: string;
+  /** The chat's own AI: the working row shows it until the turn says which AI runs it. */
+  chatAi?: TurnAi;
   activityLines: ActivityLine[];
   chatPlan: ChatPlan | null;
   chatPlanProgress: PlanProgress | null;
@@ -584,6 +587,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
       allChats,
       linkedAgents,
       duckyStyle,
+      chatAi,
       activityLines,
       chatPlan,
       chatPlanProgress,
@@ -1150,6 +1154,9 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
                   <AgentActivityPanel
                     lines={activityLines}
                     duckyStyle={duckyStyle}
+                    chatCodingAgent={chatAi?.codingAgent}
+                    chatProvider={chatAi?.provider}
+                    chatModel={chatAi?.model}
                     headerOnly={activityHeaderOnly || showIdleTurnTimer}
                     isWaitingOnLinked={isWaitingOnLinked}
                     waitingTitle={waitingLinked.length === 1 ? waitingLinked[0].title : undefined}

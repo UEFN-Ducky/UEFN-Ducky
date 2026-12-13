@@ -84,6 +84,33 @@ export function buildPickerGateways(
   return out.sort((a, b) => a.order - b.order || a.label.localeCompare(b.label));
 }
 
+/** A coding agent's name as the picker shows it ("Claude Code"); "Ducky" for Ducky's own. */
+export function agentShortLabel(agentId: string, agents: CodingAgentDto[]): string {
+  const key = norm(agentId);
+  if (key === "ducky") return "Ducky";
+  for (const a of agents) {
+    if (norm(a.id) === key) {
+      const label = String(a.label || "").trim();
+      if (label) return label;
+    }
+  }
+  return key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()) || "Model";
+}
+
+/** An AI in one line with its gateway's logo: "Codex · gpt-5.2" under OpenAI's. No logo
+ *  when no enabled gateway owns it. */
+export function describeAi(
+  gateways: PickerGateway[],
+  agents: CodingAgentDto[],
+  ai: { codingAgent: string; provider: string; model: string },
+): { label: string; iconDataUrl: string } {
+  const gateway = gatewayForSelection(gateways, ai.codingAgent, ai.provider);
+  const agent = norm(ai.codingAgent);
+  const who = agent && agent !== "ducky" ? agentShortLabel(agent, agents) : gateway?.label || "Ducky";
+  const model = (ai.model || "").trim();
+  return { label: model && model.toLowerCase() !== "auto" ? `${who} · ${model}` : who, iconDataUrl: gateway?.iconDataUrl || "" };
+}
+
 /** Which gateway owns the current chat selection (for open-to-current). */
 export function gatewayForSelection(
   gateways: PickerGateway[],

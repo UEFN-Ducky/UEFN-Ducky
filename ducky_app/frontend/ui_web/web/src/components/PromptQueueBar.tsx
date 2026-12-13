@@ -40,7 +40,12 @@ export function PromptQueueBar({ items, onEdit, onSendNow, onDelete, steeringId 
                 {item.attachments.length} file{item.attachments.length === 1 ? "" : "s"}
               </div>
             ) : null}
-            {item.id === steeringId ? (
+            {item.otherAi ? (
+              // Written for another AI than the one working: it never goes into that turn.
+              <div className="prompt-queue-meta prompt-queue-meta--next-ai">
+                Runs on {item.aiLabel || "the AI you picked"} when this turn ends
+              </div>
+            ) : item.id === steeringId ? (
               <div className="prompt-queue-meta prompt-queue-meta--steering" role="status">
                 Goes in at the agent's next step
               </div>
@@ -60,9 +65,11 @@ export function PromptQueueBar({ items, onEdit, onSendNow, onDelete, steeringId 
                 className={`prompt-queue-icon-btn${item.id === steeringId ? " is-armed" : ""}`}
                 title={item.id === steeringId
                   ? "Stop the current step and send this now"
-                  : item.attachments.length
-                    ? "Send now (stops current turn)"
-                    : "Send now (the agent reads it at its next step)"}
+                  : item.otherAi
+                    ? `Send now (stops current turn; ${item.aiLabel || "the AI you picked"} takes it)`
+                    : item.attachments.length
+                      ? "Send now (stops current turn)"
+                      : "Send now (the agent reads it at its next step)"}
                 aria-label={item.id === steeringId ? "Stop the current step and send this now" : "Send queued prompt now"}
                 onClick={() => onSendNow(item.id)}
               >

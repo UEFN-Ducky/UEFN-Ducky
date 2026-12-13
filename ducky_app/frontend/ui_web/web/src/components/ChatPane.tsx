@@ -39,6 +39,7 @@ import {
   releasePromptDrainLock,
   takePromptForEdit,
   queuedPromptStillOwed,
+  steerQueuedPrompt,
   type QueuedPrompt,
 } from "../hooks/promptQueue";
 import { PromptQueueBar } from "./PromptQueueBar";
@@ -390,8 +391,9 @@ function ChatPaneView({
   }, []);
   // Texts sent into the running turn that it hasn't taken in yet (ChatComposer steers every
   // text-only prompt queued mid-turn): the chat shows them at once, not only the Queued bar.
+  // One written for another AI than the turn's is not in that turn: it shows in the bar only.
   const waitingPrompts = useMemo(
-    () => (agentRunning ? promptQueue.filter((p) => p.text && !p.attachments.length).map((p) => ({ id: p.id, text: p.text })) : []),
+    () => (agentRunning ? promptQueue.filter((p) => p.text && !p.attachments.length && !p.otherAi).map((p) => ({ id: p.id, text: p.text })) : []),
     [agentRunning, promptQueue],
   );
   const { rows, editableRowId, hasInlineTurnContent, activityLines } = useChatRowModel({
@@ -866,6 +868,7 @@ function ChatPaneView({
         agentMode,
         selectedModel,
         codingAgent,
+        aiLabel: selectedModelDisplayName || selectedModel,
         dispatchSend,
       },
       overrideText,
@@ -1213,6 +1216,7 @@ function ChatPaneView({
               allChats,
               linkedAgents,
               duckyStyle: chat.duckyStyle,
+              chatAi: { codingAgent: chat.codingAgent || "ducky", provider: chat.provider || "", model: chat.model || "" },
               activityLines,
               chatPlan,
               translateMessages,
@@ -1258,7 +1262,13 @@ function ChatPaneView({
                 // Shown on the prompt ("Goes in at the agent's next step"): pressed with no
                 // sign of it, the button looked dead while a long step ran.
                 setSteeringId(id);
-                void getApi()?.steer_message?.(chat.id, item.id, item.text);
+                void steerQueuedPrompt(getApi(), chat.id, item).then((otherAi) => {
+                  // Written for another AI than the one working: it can't go into this turn,
+                  // so Send now stops the turn and the idle drain sends it on its own AI.
+                  if (!otherAi) return;
+                  setSteeringId(null);
+                  handleStop();
+                });
               }
               return;
             }

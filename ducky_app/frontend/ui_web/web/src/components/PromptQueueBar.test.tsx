@@ -38,6 +38,18 @@ describe("PromptQueueBar", () => {
     expect(files.getAttribute("title")).toBe("Send now (stops current turn)");
   });
 
+  it("says which AI a prompt waits for when another AI's turn is running", () => {
+    // Dec 13 2026: written with Claude Code picked while Codex worked, and nothing said where it went.
+    const waiting = { ...makeQueuedPrompt("for claude", { id: "o", mode: "agent", model: "m", aiLabel: "Claude Code · Fable 5.2" })!, otherAi: true };
+    render(<PromptQueueBar items={[waiting]} steeringId="o" onEdit={vi.fn()} onSendNow={vi.fn()} onDelete={vi.fn()} />);
+    expect(screen.getByText("Runs on Claude Code · Fable 5.2 when this turn ends")).toBeTruthy();
+    expect(screen.queryByText("Goes in at the agent's next step")).toBeNull();
+    cleanup();
+    render(<PromptQueueBar items={[waiting]} onEdit={vi.fn()} onSendNow={vi.fn()} onDelete={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Send queued prompt now" }).getAttribute("title"))
+      .toBe("Send now (stops current turn; Claude Code · Fable 5.2 takes it)");
+  });
+
   it("shows a prompt handed to the running agent, and its button then interrupts", () => {
     const onSendNow = vi.fn();
     const items = [

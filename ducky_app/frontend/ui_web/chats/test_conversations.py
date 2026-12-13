@@ -50,6 +50,24 @@ def test_a_stale_copy_never_undoes_a_rename(tmp_path) -> None:
     assert convs.load_conversation(conv.id, root).title == "After"
 
 
+def test_a_turns_stale_copy_never_undoes_the_ai_picked_meanwhile(tmp_path) -> None:
+    # Dec 13 2026: Claude Code was picked while a Codex turn ran; that turn's save put Codex back.
+    root = str(tmp_path)
+    conv = convs.create_conversation(PanelSettings.load(), "", title="Builder", project_root=root)
+    conv.coding_agent, conv.model = "codex", "gpt"
+    save_conversation(conv, root, wait=True)
+    turn_copy = convs.load_conversation(conv.id, root)
+    picked = convs.load_conversation(conv.id, root)
+    picked.coding_agent, picked.model, picked.provider = "claude_code", "fable", ""
+    picked.settings_edited = (picked.settings_edited or 0.0) + 1.0  # the picker's save is a settings edit
+    save_conversation(picked, root, wait=True)
+    turn_copy.messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "done"}]
+    save_conversation(turn_copy, root, wait=True)
+    stored = convs.load_conversation(conv.id, root)
+    assert (stored.coding_agent, stored.model) == ("claude_code", "fable")
+    assert len(stored.messages) == 2
+
+
 def test_delete_takes_the_chat_and_its_sub_agents(tmp_path) -> None:
     root = str(tmp_path)
     settings = PanelSettings.load()

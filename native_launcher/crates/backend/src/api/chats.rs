@@ -173,9 +173,12 @@ async fn sidebar(api: &Api) -> Result<Sidebar<'_>, String> {
     Ok(Sidebar { api, roots, chats: api.repos.chats().await.map_err(failed)?, who: api.repos.who().await.map_err(failed)?, custom, held: Default::default() })
 }
 
-/// `_DUCKY_SETTINGS`: what a settings edit sets; a turn holds a copy loaded before it.
-const DUCKY_SETTINGS: [&str; 10] =
-    ["ducky_style", "ducky_name", "profile_id", "ducky_personality", "tts_voice", "tts_speed", "thinking_effort", "web_access_allowed", "web_access_denied", "web_fetch_urls"];
+/// `_DUCKY_SETTINGS`: what a settings edit sets; a turn holds a copy loaded before it. The
+/// chat's AI (agent, model, gateway) is one: picked mid-turn, it must outlive that turn's save.
+const DUCKY_SETTINGS: [&str; 13] = [
+    "ducky_style", "ducky_name", "profile_id", "ducky_personality", "tts_voice", "tts_speed", "thinking_effort", "web_access_allowed", "web_access_denied", "web_fetch_urls",
+    "coding_agent", "model", "provider",
+];
 /// `_PLACEMENT`: where a chat sits and what it's called (mute rides along).
 const PLACEMENT: [&str; 6] = ["title", "folder_id", "sort_order", "parent_conv_id", "leader_conv_id", "muted"];
 
@@ -691,6 +694,10 @@ mod tests {
         assert_eq!(chat["ducky_name"], "Old");
         keep_newer_settings(&mut chat, &fields(json!({"ducky_name": "New", "settings_edited": 9.0})));
         assert_eq!((&chat["ducky_name"], &chat["tts_voice"], &chat["settings_edited"]), (&json!("New"), &json!(null), &json!(9.0)));
+        // The AI picked while a turn ran outlives that turn's older copy.
+        let mut turn_copy = fields(json!({"coding_agent": "codex", "model": "gpt", "provider": "", "settings_edited": 5.0}));
+        keep_newer_settings(&mut turn_copy, &fields(json!({"coding_agent": "claude_code", "model": "fable", "provider": "", "settings_edited": 6.0})));
+        assert_eq!((&turn_copy["coding_agent"], &turn_copy["model"]), (&json!("claude_code"), &json!("fable")));
         // Placement: a field this copy left as read takes the stored one; a changed one stays.
         let held = fields(json!({"title": "T", "folder_id": "f1", "muted": false}));
         let mut chat = fields(json!({"title": "T", "folder_id": "f2", "muted": false}));

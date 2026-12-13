@@ -2174,6 +2174,8 @@ export interface AgentEvent {
     | "model_adopted"
     | "provider_not_connected"
     | "user_steered"
+    /** Which AI the chat's turn runs on (coding_agent, model, provider): hooks/turnAi. */
+    | "turn_ai"
     | "run_expect"
     /** Phone panel only (local): the link to the PC is back after a drop; reload what was missed. */
     | "remote_resync"
@@ -2304,7 +2306,8 @@ export interface AgentEvent {
   url?: string;
   /** model_needed: messages this chat keeps until a model is picked. */
   held?: number;
-  /** model_adopted: the model a chat with none just took (the Default Model or Ducky AI). */
+  /** model_adopted: the model a chat with none just took (the Default Model or Ducky AI).
+   *  turn_ai: the AI the running turn is on. */
   model?: string;
   coding_agent?: string;
   provider?: string;
@@ -4492,7 +4495,9 @@ export interface PanelApi {
   cancel_agent(conv_id?: string): Promise<boolean>;
   /** Send now while a turn runs: it takes the message at its next tool call. ok false = no turn runs.
    *  Empty text takes it back; delivered true = a turn already took it in (never send it again). */
-  steer_message?(conv_id: string, steer_id: string, text: string): Promise<{ ok?: boolean; delivered?: boolean }>;
+  /** coding_agent, model: the AI the message was written for. other_ai: the turn runs on
+   *  another one, so it was not offered and runs as the next turn. */
+  steer_message?(conv_id: string, steer_id: string, text: string, coding_agent?: string, model?: string): Promise<{ ok?: boolean; delivered?: boolean; other_ai?: boolean }>;
   /** Wait until the agent thread for this chat is gone (e.g. after Stop). */
   wait_for_agent_idle?(conv_id: string, timeout?: number): Promise<boolean>;
   report_ui_perf(entries: Array<Record<string, unknown>>): Promise<boolean>;

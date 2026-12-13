@@ -32,6 +32,9 @@ const CHANGED: &str = "This chat changed. Reload it and try again.";
 const NO_MODEL: &str = "This chat has no model. Pick a model below and your message runs.";
 /// `run_group_turn`'s default wait for each member.
 const GROUP_TIMEOUT_S: f64 = 180.0;
+/// A send that waits as the chat's next turn because the turn that runs is another AI's
+/// ([`other_ai`]); "queued" is one the running turn may take.
+const QUEUED_NEXT: &str = "queued_next";
 
 /// The parity probe's provider: set, every turn streams from it with no tools.
 static FAKE_PROVIDER: Mutex<Option<String>> = Mutex::new(None);
@@ -127,6 +130,19 @@ fn turn_model(model: &str) -> String {
     if model.eq_ignore_ascii_case("default") { String::new() } else { model.to_string() }
 }
 
+/// The pick (the composer's, or the chat's own) names another AI than the one the chat's
+/// turn runs on: another agent or another model; an empty pick names none. Such a message
+/// stays out of that turn and runs as the next one, on the AI the person picked (Dec 13
+/// 2026: sent with Claude Code picked, it went into a running Codex turn and nothing said so).
+async fn other_ai(conv_id: &str, model: &str, coding_agent: &str) -> bool {
+    let Some(turn) = RUNS.turn_ai(conv_id) else { return false };
+    let model = turn_model(model);
+    if !model.is_empty() && model != pystr(&turn["model"]).trim() {
+        return true;
+    }
+    !coding_agent.trim().is_empty() && resolve_agent(coding_agent).await != pystr(&turn["coding_agent"])
+}
+
 /// `_sync_composer_selection`: the composer's model and agent go on this chat before its
 /// turn starts (the picker's own save can lose to a turn saving a stale copy).
 async fn sync_composer_selection(api: &Api, conv_id: &str, model: &str, coding_agent: &str) -> Result<(), String> {
@@ -159,6 +175,8 @@ async fn sync_composer_selection(api: &Api, conv_id: &str, model: &str, coding_a
         }
     }
     if changed {
+        // A settings edit: a running turn's older copy of the chat can't put the old AI back.
+        doc.insert("settings_edited".into(), json!(now()));
         save(api, &project_id, doc, None).await?;
     }
     Ok(())
@@ -189,14 +207,15 @@ fn error(api: &Api, conv_id: &str, text: &str) {
 /// offered as a steer too; its files are saved in the chat first and named in that text
 /// (Dec 4 2026: a screenshot sent mid-turn waited for the whole turn to end). Files that
 /// can't be saved make their own next turn. A stopped turn that is still ending takes no
-/// steer: the send, files and all, is the chat's next turn ([`turns`] starts it).
-async fn queue_person_send(api: &Api, conv_id: &str, text: &str, mode: &str, attachments: Vec<Value>) -> String {
-    if RUNS.is_stopping(conv_id) {
+/// steer, and neither does a turn of another AI than the one picked (`other_ai`): the
+/// send, files and all, is the chat's next turn ([`turns`] starts it).
+async fn queue_person_send(api: &Api, conv_id: &str, text: &str, mode: &str, attachments: Vec<Value>, other_ai: bool) -> String {
+    if other_ai || RUNS.is_stopping(conv_id) {
         if text.trim().is_empty() && attachments.is_empty() {
-            return String::new(); // a resume: nothing to go on with until the stop has ended
+            return String::new(); // a resume: nothing to go on with until that turn has ended
         }
         RUNS.queue_person_send(conv_id, text, mode, attachments);
-        return "queued".into();
+        return if other_ai { QUEUED_NEXT } else { "queued" }.into();
     }
     let mut text = text.to_string();
     if !attachments.is_empty() {
@@ -220,9 +239,9 @@ async fn queue_person_send(api: &Api, conv_id: &str, text: &str, mode: &str, att
 
 /// [`queue_person_send`] for a send. A turn that ended while the send was being queued left
 /// nothing to take it: it runs now.
-async fn queued_send(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, attachments: Vec<Value>) -> String {
-    let queued = queue_person_send(api, conv_id, text, mode, attachments).await;
-    if queued == "queued" && !RUNS.is_running(conv_id) {
+async fn queued_send(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, attachments: Vec<Value>, other_ai: bool) -> String {
+    let queued = queue_person_send(api, conv_id, text, mode, attachments, other_ai).await;
+    if !queued.is_empty() && !RUNS.is_running(conv_id) {
         run_waiting(Arc::clone(api), conv_id.to_string(), if mode.is_empty() { "agent".to_string() } else { mode.to_lowercase() });
     }
     queued
@@ -311,7 +330,12 @@ async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras:
     let run_id = RUNS.run_id(conv_id).unwrap_or_default();
     // Every turn starts here: kept for its `chat.turn` (the run's end sends it).
     if let Ok(Some((_, doc))) = load(api, conv_id, false).await {
-        crate::api::usage_events::run_begin(api, &run_id, conv_id, &field(&doc, "coding_agent"), &field(&doc, "provider"), &field(&doc, "model")).await;
+        let (agent, provider, model) = (field(&doc, "coding_agent"), field(&doc, "provider"), field(&doc, "model"));
+        // Which AI this turn runs on: the windows show it, and a send for another AI waits for
+        // the turn's end ([`other_ai`]).
+        RUNS.set_ai(conv_id, json!({"coding_agent": agent_id(&agent), "model": model, "provider": provider}));
+        api.publish(RUNS.turn_ai(conv_id).into_iter().collect());
+        crate::api::usage_events::run_begin(api, &run_id, conv_id, &agent, &provider, &model).await;
     }
     if fake_provider().is_none() {
         match chat::coding_agent_turn(api, conv_id, &run_id, mode, text, &extras, cancel.clone()).await {
@@ -406,7 +430,9 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
                 return Ok("queued".into());
             }
         }
-        return Ok(queued_send(api, conv_id, text, mode, attachments).await);
+        // The chat's AI is the composer's pick by now (`sync_composer_selection`).
+        let other = other_ai(conv_id, &field(&doc, "model"), &field(&doc, "coding_agent")).await;
+        return Ok(queued_send(api, conv_id, text, mode, attachments, other).await);
     }
     let saved_model = field(&doc, "model");
     let mut chosen = turn_model(if model.trim().is_empty() { &saved_model } else { model });
@@ -440,7 +466,10 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
     let (api2, cid, mode2, first) = (Arc::clone(api), conv_id.to_string(), if mode.is_empty() { "agent".to_string() } else { mode.to_lowercase() }, text.clone());
     match RUNS.start(conv_id, &run_id, move |cancel| turns(api2, cid, mode2, Some((first, extras)), cancel)) {
         Ok(()) => Ok(run_id),
-        Err(_) => Ok(queued_send(api, conv_id, &text, mode, attachments).await),
+        Err(_) => {
+            let other = other_ai(conv_id, &field(&doc, "model"), &field(&doc, "coding_agent")).await;
+            Ok(queued_send(api, conv_id, &text, mode, attachments, other).await)
+        }
     }
 }
 
@@ -455,6 +484,7 @@ async fn take_chat_model(api: &Api, project_id: &str, doc: &mut Map<String, Valu
     if !choice.provider.is_empty() || choice.coding_agent != "ducky" {
         doc.insert("provider".into(), json!(choice.provider));
     }
+    doc.insert("settings_edited".into(), json!(now()));
     save(api, project_id, doc.clone(), None).await?;
     chats_changed(api, doc);
     api.publish(vec![json!({"type": "model_adopted", "conv_id": doc["id"], "model": choice.model, "coding_agent": choice.coding_agent, "provider": choice.provider})]);
@@ -515,6 +545,7 @@ pub(super) async fn send_message(api: Arc<Api>, args: Map<String, Value>) -> Res
     Ok(match run_message(&api, &cid, &text, &mode, &model, attachments, false).await?.as_str() {
         HELD_FOR_MODEL => json!({"run_id": "", "held_for_model": "1"}),
         "queued" => json!({"ok": true, "queued": true, "note": "Sent — the agent takes it at its next step"}),
+        QUEUED_NEXT => json!({"ok": true, "queued": true, "note": "Sent — it runs on the AI you picked when this turn ends"}),
         run_id => json!({"run_id": run_id}),
     })
 }
@@ -645,12 +676,19 @@ pub(super) async fn cancel_agent(api: Arc<Api>, args: Map<String, Value>) -> Res
 
 /// Send now on a queued message: the running turn takes it at its next tool call. ok
 /// false: no turn runs, or it was stopped and is still ending (send it as a normal
-/// message); delivered: a turn already took it.
+/// message); delivered: a turn already took it. `coding_agent` and `model` are the AI the
+/// message was written for: when the turn runs on another one it is not offered
+/// (`other_ai: true`), and it runs as the next turn.
 pub(super) async fn steer_message(_api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
-    let (cid, sid) = (s(&args, "conv_id"), s(&args, "steer_id"));
+    let (cid, sid, text) = (s(&args, "conv_id"), s(&args, "steer_id"), s(&args, "text"));
+    let other = !text.trim().is_empty() && other_ai(&cid, &s(&args, "model"), &s(&args, "coding_agent")).await;
     let mut steer = STEER.lock().unwrap_or_else(|e| e.into_inner());
-    let ok = steer.post(&cid, &sid, &s(&args, "text"), RUNS.is_running(&cid) && !RUNS.is_stopping(&cid), now());
-    Ok(json!({"ok": ok, "delivered": steer.was_delivered(&cid, &sid)}))
+    let ok = !other && steer.post(&cid, &sid, &text, RUNS.is_running(&cid) && !RUNS.is_stopping(&cid), now());
+    let mut out = json!({"ok": ok, "delivered": steer.was_delivered(&cid, &sid)});
+    if other {
+        out["other_ai"] = json!(true);
+    }
+    Ok(out)
 }
 
 pub(super) async fn list_running_agents(_api: Arc<Api>, _args: Map<String, Value>) -> Result<Value, String> {
@@ -712,8 +750,8 @@ mod tests {
         .unwrap();
         RUNS.cancel(&conv, true);
         assert!(RUNS.is_stopping(&conv));
-        assert_eq!(queue_person_send(&api, &conv, "after the stop", "plan", Vec::new()).await, "queued");
-        assert_eq!(queue_person_send(&api, &conv, " ", "agent", Vec::new()).await, "", "a resume waits for the stop");
+        assert_eq!(queue_person_send(&api, &conv, "after the stop", "plan", Vec::new(), false).await, "queued");
+        assert_eq!(queue_person_send(&api, &conv, " ", "agent", Vec::new(), false).await, "", "a resume waits for the stop");
         let steered = STEER.lock().unwrap().has_queued(&conv, now());
         assert!(!steered && !QUEUED.lock().unwrap().contains_key(&conv), "a stopped turn is offered no steer");
         // Its end wakes the chat for the send: the next run's own turn, in the send's mode.
@@ -721,6 +759,37 @@ mod tests {
         assert!(RUNS.take_woken(&conv));
         let waiting: Vec<(String, String)> = next_turns(&conv, "agent").into_iter().map(|(text, mode, _)| (text, mode)).collect();
         assert_eq!(waiting, vec![("after the stop".to_string(), "plan".to_string())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_message_for_another_ai_stays_out_of_the_running_turn() {
+        let dir = std::env::temp_dir().join(format!("ducky-send-other-ai-{}", uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let conv = format!("other-ai-{}", uuid4());
+        RUNS.start(&conv, "r", |cancel| async move { cancel.wait().await }).unwrap();
+        assert!(!other_ai(&conv, "gpt-mini", "claude_code").await, "a turn that named no AI takes any message");
+        RUNS.set_ai(&conv, json!({"coding_agent": "codex", "model": "gpt", "provider": ""}));
+        assert!(!other_ai(&conv, "gpt", "codex").await && !other_ai(&conv, "", "").await && !other_ai(&conv, " Default ", "Codex").await);
+        assert!(other_ai(&conv, "gpt", "claude-code").await, "another agent");
+        assert!(other_ai(&conv, "gpt-mini", "codex").await, "another model");
+        // Sent with the composer's pick: kept out of another AI's turn, taken by the turn's own.
+        let steer = |sid: &str, agent: &str| {
+            let args = json!({"conv_id": conv, "steer_id": sid, "text": "use blue", "coding_agent": agent, "model": "gpt"});
+            steer_message(Arc::clone(&api), args.as_object().cloned().unwrap())
+        };
+        assert_eq!(steer("s1", "claude_code").await.unwrap(), json!({"ok": false, "delivered": false, "other_ai": true}));
+        assert!(!STEER.lock().unwrap().has_queued(&conv, now()), "never offered to the Codex turn");
+        assert_eq!(steer("s2", "codex").await.unwrap(), json!({"ok": true, "delivered": false}));
+        // A send while it runs is the chat's next turn, files and all, never a steer.
+        assert_eq!(queue_person_send(&api, &conv, "for claude", "agent", Vec::new(), true).await, QUEUED_NEXT);
+        assert_eq!(queue_person_send(&api, &conv, "", "agent", Vec::new(), true).await, "");
+        assert!(!QUEUED.lock().unwrap().contains_key(&conv));
+        RUNS.cancel(&conv, false);
+        assert!(RUNS.wait_for_idle(&conv, Duration::from_secs(5)).await);
+        STEER.lock().unwrap().end_run(&conv);
+        let waiting: Vec<String> = next_turns(&conv, "agent").into_iter().map(|(text, _, _)| text).collect();
+        assert_eq!(waiting, vec!["for claude".to_string()]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -744,6 +744,11 @@
   color: var(--accent, #4f8cff);
 }
 
+/* Written for another AI than the one working: it waits for the turn to end. */
+.prompt-queue-meta--next-ai {
+  color: var(--amber, #d9a441);
+}
+
 .prompt-queue-icon-btn.is-armed {
   color: var(--danger, #e85d5d);
 }
@@ -3345,6 +3350,16 @@
   animation: virtual-chat-ducky-thinking-bob 1.4s ease-in-out infinite;
   transform-origin: center bottom;
   cursor: default;
+}
+
+/* The gateway's logo of the AI that runs the turn, in the duck's place. */
+.agent-activity-panel-ai {
+  display: block;
+  width: 18px;
+  height: 18px;
+  margin: 2px;
+  object-fit: contain;
+  border-radius: 4px;
 }
 
 .agent-activity-panel-duck-preview {

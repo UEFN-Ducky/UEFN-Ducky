@@ -37,6 +37,7 @@ import {
   getPromptQueue,
   isPromptDrainLocked,
   makeQueuedPrompt,
+  steerQueuedPrompt,
 } from "../hooks/promptQueue";
 import { ChatInputResizeHandle } from "./ChatInputResizeHandle";
 import { ModelSetupNotice } from "./ModelSetupNotice";
@@ -231,6 +232,8 @@ export interface ComposerSendContext {
   agentMode: AgentMode;
   selectedModel: string;
   codingAgent: string;
+  /** The picked AI as the composer names it: a queued prompt says which AI it waits for. */
+  aiLabel?: string;
   dispatchSend: (
     text: string,
     apiAttachments: MessageAttachmentDto[],
@@ -299,13 +302,15 @@ export function composerSend(
       mode: ctx.agentMode,
       model: ctx.selectedModel,
       codingAgent: ctx.codingAgent,
+      aiLabel: ctx.aiLabel,
     });
     if (!item) return;
     enqueuePrompt(ctx.chatId, item);
     // Text sent mid-turn goes into that turn at its next tool call (it stays queued
-    // until then, and runs as the next turn if this one ends first).
+    // until then, and runs as the next turn if this one ends first). A turn another AI
+    // runs never takes it: it waits, marked, and runs on the AI picked here.
     if (ctx.agentRunning && item.text && !item.attachments.length) {
-      void getApi()?.steer_message?.(ctx.chatId, item.id, item.text);
+      void steerQueuedPrompt(getApi(), ctx.chatId, item);
     }
     if (!keepDraft) ctx.setInputText("");
     if (!overrideText) ctx.clearAttachments();

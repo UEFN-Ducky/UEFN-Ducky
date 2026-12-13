@@ -1,4 +1,4 @@
-import { memo, useRef, useState, useEffect } from "react";
+import { memo, useMemo, useRef, useState, useEffect } from "react";
 import { subscribeClock } from "../utils/sharedClock";
 import { createPortal } from "react-dom";
 import { Icons } from "../icons/Icons";
@@ -10,6 +10,10 @@ import {
 import { ElapsedTimer } from "./ElapsedTimer";
 import { formatElapsedMs } from "../hooks/chatTurnTimer";
 import { routedModelLabel, useRoutedModel } from "../hooks/routedModel";
+import { useTurnAi } from "../hooks/turnAi";
+import { usePluginContributions } from "../hooks/usePluginContributions";
+import { getCachedCodingAgents, subscribeCodingAgents } from "../hooks/codingAgentsCache";
+import { buildPickerGateways, describeAi } from "./modelPickerGateways";
 
 const DRAG_THRESHOLD_PX = 4;
 const COLLAPSED_MAX_LINES = 5;
@@ -25,6 +29,10 @@ const QUIET_HINT =
 interface AgentActivityPanelProps {
   lines: ActivityLine[];
   duckyStyle?: string;
+  /** The chat's own AI: its gateway's logo shows until the turn says which AI runs it. */
+  chatCodingAgent?: string;
+  chatProvider?: string;
+  chatModel?: string;
   /** Render just the status header (tool cards/stream already shown inline in the chat). */
   headerOnly?: boolean;
   isWaitingOnLinked: boolean;
@@ -42,6 +50,9 @@ interface AgentActivityPanelProps {
 export const AgentActivityPanel = memo(function AgentActivityPanel({
   lines,
   duckyStyle,
+  chatCodingAgent,
+  chatProvider = "",
+  chatModel = "",
   headerOnly = false,
   isWaitingOnLinked,
   waitingTitle,
@@ -53,6 +64,27 @@ export const AgentActivityPanel = memo(function AgentActivityPanel({
 }: AgentActivityPanelProps) {
   const [expanded, setExpanded] = useState(autoExpand);
   const routed = useRoutedModel(chatId);
+  // The AI that runs the turn, by its gateway's logo: it need not be the one picked in the
+  // composer (Dec 13 2026: Claude Code picked, Codex working, a ducky that told neither).
+  const turnAi = useTurnAi(chatId);
+  const contrib = usePluginContributions();
+  const [codingAgents, setCodingAgents] = useState(getCachedCodingAgents);
+  useEffect(() => subscribeCodingAgents(() => setCodingAgents(getCachedCodingAgents())), []);
+  const aiAgent = turnAi?.codingAgent ?? chatCodingAgent;
+  const aiProvider = turnAi ? turnAi.provider : chatProvider;
+  const aiModel = turnAi ? turnAi.model : chatModel;
+  const ai = useMemo(
+    () =>
+      aiAgent
+        ? describeAi(buildPickerGateways(contrib.llm_providers, codingAgents, contrib.llm_coding_agents), codingAgents, {
+            codingAgent: aiAgent,
+            provider: aiProvider,
+            model: aiModel,
+          })
+        : null,
+    [aiAgent, aiProvider, aiModel, contrib.llm_providers, contrib.llm_coding_agents, codingAgents],
+  );
+  const aiLogo = ai?.iconDataUrl || "";
   const [duckPreviewPos, setDuckPreviewPos] = useState<{ left: number; top: number } | null>(null);
   const pointerStart = useRef({ x: 0, y: 0, dragging: false });
   const duckRef = useRef<HTMLDivElement>(null);
@@ -161,15 +193,20 @@ export const AgentActivityPanel = memo(function AgentActivityPanel({
           <div
             ref={duckRef}
             className="agent-activity-panel-duck"
-            onMouseEnter={showDuckPreview}
+            title={aiLogo ? ai?.label : undefined}
+            onMouseEnter={aiLogo ? undefined : showDuckPreview}
             onMouseLeave={hideDuckPreview}
             onPointerDown={(event) => event.stopPropagation()}
           >
-            <DuckyAvatar
-              styleId={duckyStyle}
-              size={22}
-              className="ducky-avatar--22"
-            />
+            {aiLogo ? (
+              <img className="agent-activity-panel-ai" src={aiLogo} alt={ai?.label || ""} draggable={false} />
+            ) : (
+              <DuckyAvatar
+                styleId={duckyStyle}
+                size={22}
+                className="ducky-avatar--22"
+              />
+            )}
           </div>
           {/* Title, then the quiet note and timer; they wrap under a long title instead of
               squeezing it into a narrow column. */}

@@ -7,6 +7,10 @@ export interface QueuedPrompt {
   mode: AgentMode;
   model: string;
   codingAgent?: string;
+  /** The AI it was written for, as the composer names it ("Claude Code · Fable 5.2"). */
+  aiLabel?: string;
+  /** The turn that runs is another AI's: this waits for its end, then runs on its own AI. */
+  otherAi?: boolean;
 }
 
 /** Pure helpers — easy to unit-test without the store. */
@@ -55,6 +59,7 @@ export function makeQueuedPrompt(
     mode: AgentMode;
     model: string;
     codingAgent?: string;
+    aiLabel?: string;
     id?: string;
   },
 ): QueuedPrompt | null {
@@ -68,6 +73,7 @@ export function makeQueuedPrompt(
     mode: opts.mode,
     model: opts.model,
     codingAgent: opts.codingAgent,
+    ...(opts.aiLabel ? { aiLabel: opts.aiLabel } : {}),
   };
 }
 
@@ -128,10 +134,37 @@ export function isPromptDrainLocked(chatId: string): boolean {
   return drainLocks.has(chatId);
 }
 
-/** The api calls {@link queuedPromptStillOwed} needs (PanelApi's, narrowed for tests). */
+/** The api calls {@link queuedPromptStillOwed} and {@link steerQueuedPrompt} need (PanelApi's, narrowed for tests). */
 export interface QueuedPromptCheckApi {
   wait_for_agent_idle?(conv_id: string, timeout?: number): Promise<boolean>;
-  steer_message?(conv_id: string, steer_id: string, text: string): Promise<{ ok?: boolean; delivered?: boolean }>;
+  steer_message?(
+    conv_id: string,
+    steer_id: string,
+    text: string,
+    coding_agent?: string,
+    model?: string,
+  ): Promise<{ ok?: boolean; delivered?: boolean; other_ai?: boolean }>;
+}
+
+/**
+ * Offer a queued text to the chat's running turn (it goes in at the turn's next tool call),
+ * with the AI it was written for. A turn that runs on another AI is never given it: the
+ * prompt is marked `otherAi`, stays queued and runs as the next turn on its own AI
+ * (Dec 13 2026: a message written with Claude Code picked went into a running Codex turn).
+ * Resolves true when it was kept out for that reason.
+ */
+export async function steerQueuedPrompt(
+  api: QueuedPromptCheckApi | null | undefined,
+  chatId: string,
+  item: QueuedPrompt,
+): Promise<boolean> {
+  const res = await Promise.resolve(api?.steer_message?.(chatId, item.id, item.text, item.codingAgent ?? "", item.model)).catch(() => null);
+  const other = !!res?.other_ai;
+  const queue = getPromptQueue(chatId);
+  if (queue.some((p) => p.id === item.id && !!p.otherAi !== other)) {
+    setPromptQueue(chatId, queue.map((p) => (p.id === item.id ? { ...p, otherAi: other } : p)));
+  }
+  return other;
 }
 
 /**

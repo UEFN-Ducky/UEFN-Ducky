@@ -15,6 +15,7 @@ import {
   isPromptDrainLocked,
   getPromptQueue,
   queuedPromptStillOwed,
+  steerQueuedPrompt,
   _resetPromptQueuesForTests,
   type QueuedPrompt,
 } from "./promptQueue";
@@ -36,6 +37,36 @@ describe("queuedPromptStillOwed", () => {
     expect(await queuedPromptStillOwed(api, "c1", "fresh")).toBe(true);
     expect(calls).toEqual(["idle", "steer:taken:", "idle", "steer:fresh:"]);
     expect(await queuedPromptStillOwed({}, "c1", "old-backend")).toBe(true);
+  });
+});
+
+describe("steerQueuedPrompt", () => {
+  beforeEach(() => _resetPromptQueuesForTests());
+
+  it("offers the text with the AI it was written for, and marks one another AI's turn can't take", async () => {
+    // Dec 13 2026: sent with Claude Code picked, the text went into a running Codex turn.
+    const sent: unknown[][] = [];
+    let other = true;
+    const api = {
+      steer_message: async (...args: unknown[]) => {
+        sent.push(args);
+        return { ok: !other, delivered: false, other_ai: other };
+      },
+    };
+    const item = makeQueuedPrompt("fix it", {
+      id: "p1", mode: "agent", model: "claude-fable-5-2", codingAgent: "claude_code", aiLabel: "Claude Code · Fable 5.2",
+    })!;
+    enqueuePrompt("c1", item);
+    expect(await steerQueuedPrompt(api, "c1", item)).toBe(true);
+    expect(sent[0]).toEqual(["c1", "p1", "fix it", "claude_code", "claude-fable-5-2"]);
+    expect(getPromptQueue("c1")[0]).toMatchObject({ id: "p1", otherAi: true, aiLabel: "Claude Code · Fable 5.2" });
+    // A later turn is its own AI's: Send now steers it, and the mark goes.
+    other = false;
+    expect(await steerQueuedPrompt(api, "c1", getPromptQueue("c1")[0])).toBe(false);
+    expect(getPromptQueue("c1")[0].otherAi).toBe(false);
+    // A backend that answers nothing changes nothing.
+    expect(await steerQueuedPrompt({}, "c1", item)).toBe(false);
+    expect(await steerQueuedPrompt(null, "c1", item)).toBe(false);
   });
 });
 

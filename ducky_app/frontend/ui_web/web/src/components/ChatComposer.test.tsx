@@ -190,3 +190,10 @@ it("Send with no open question steers the running turn as before", () => {
   expect(steers).toHaveLength(1);
   expect(steers[0].args[2]).toBe("keep going");
 });
+
+it("a text sent mid-turn names the AI picked in the composer, so another AI's turn never takes it", () => {
+  // Dec 13 2026: sent with Claude Code picked, it went into the Codex turn that was running.
+  composerSend(sendCtx("use the new strategy", { codingAgent: "claude_code", selectedModel: "claude-fable-5-2" }));
+  const steer = calls.find((call) => call.method === "steer_message");
+  expect(steer?.args.slice(2)).toEqual(["use the new strategy", "claude_code", "claude-fable-5-2"]);
+});

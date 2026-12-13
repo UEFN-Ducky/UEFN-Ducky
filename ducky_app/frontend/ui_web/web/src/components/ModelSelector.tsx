@@ -12,6 +12,7 @@ import { installPanelPushBus, subscribePanelPush } from "../hooks/usePanelPushBu
 import { groupByVendor } from "./modelVendors";
 import { ModelSection } from "./ModelSection";
 import {
+  agentShortLabel,
   buildPickerGateways,
   gatewayForSelection,
   type PickerGateway,
@@ -93,18 +94,6 @@ function catalogRowFor(id: string, rows: CatalogModelRow[]): CatalogModelRow | u
     rows.find((c) => c.id === bare) ||
     rows.find((c) => c.id.endsWith(`:${bare}`))
   );
-}
-
-function agentShortLabel(agentId: string, agents: CodingAgentDto[]): string {
-  const key = normId(agentId);
-  if (key === "ducky") return "Ducky";
-  for (const a of agents) {
-    if (normId(a.id) === key) {
-      const label = String(a.label || "").trim();
-      if (label) return label;
-    }
-  }
-  return key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()) || "Model";
 }
 
 interface ModelSelectorProps {

@@ -29,6 +29,8 @@ struct Session {
     last_output: f64,
     /// Tools started and not done: id → (name, started).
     tools: HashMap<String, (String, f64)>,
+    /// The AI its turn runs on, `{coding_agent, model, provider}` ([`Runs::set_ai`]); null until a turn names it.
+    ai: Value,
 }
 
 #[derive(Default)]
@@ -99,7 +101,7 @@ impl Runs {
             if state.sessions.contains_key(conv_id) {
                 return Err(NotStarted::Busy);
             }
-            let session = Session { run_id: run_id.into(), stop, last_output: 0.0, tools: HashMap::new() };
+            let session = Session { run_id: run_id.into(), stop, last_output: 0.0, tools: HashMap::new(), ai: Value::Null };
             state.sessions.insert(conv_id.into(), session);
             state.live.insert(run_id.into());
             // This run takes what waits after its own turn.
@@ -169,6 +171,26 @@ impl Runs {
     /// The chat's running turn, if any.
     pub fn run_id(&self, conv_id: &str) -> Option<String> {
         self.lock().sessions.get(conv_id).map(|s| s.run_id.clone())
+    }
+
+    /// The AI the chat's turn runs on (`{coding_agent, model, provider}`), told as each turn
+    /// starts: a run's next turn may be another AI's.
+    pub fn set_ai(&self, conv_id: &str, ai: Value) {
+        if let Some(session) = self.lock().sessions.get_mut(conv_id) {
+            session.ai = ai;
+        }
+    }
+
+    /// The running turn's AI as the windows hear it (a `turn_ai` event); None with no turn,
+    /// or one that named no AI (a group's).
+    pub fn turn_ai(&self, conv_id: &str) -> Option<Value> {
+        let state = self.lock();
+        let session = state.sessions.get(conv_id).filter(|s| s.ai.is_object())?;
+        let mut event = session.ai.clone();
+        event["type"] = json!("turn_ai");
+        event["conv_id"] = json!(conv_id);
+        event["run_id"] = json!(session.run_id);
+        Some(event)
     }
 
     /// Stop the chat's turn. A person's Stop also drops what waited for it.
@@ -383,12 +405,19 @@ mod tests {
         assert!(runs.last_output_age_s("c").is_some());
         runs.note_activity("c", "r", &json!({"type": "tool_done", "tool": {"id": "t", "name": "ping"}}));
         assert!(runs.running_tool("c").is_none());
+        // The turn's AI: none until told, gone with the run, never kept for an idle chat.
+        assert!(runs.turn_ai("c").is_none());
+        runs.set_ai("c", json!({"coding_agent": "codex", "model": "gpt", "provider": ""}));
+        runs.set_ai("idle", json!({"coding_agent": "codex"}));
+        assert_eq!(runs.turn_ai("c").unwrap(), json!({"type": "turn_ai", "conv_id": "c", "run_id": "r", "coding_agent": "codex", "model": "gpt", "provider": ""}));
+        assert!(runs.turn_ai("idle").is_none());
         for n in 0..12 {
             runs.hold_for_model("d", json!({"text": format!("m{n}")}));
         }
         assert_eq!(runs.hold_for_model("d", json!({"text": "m11"})), HELD_MAX);
         assert_eq!(runs.release_held("d")[0]["text"], "m2");
         runs.cancel("c", true);
+        assert!(runs.wait_for_idle("c", Duration::from_secs(5)).await && runs.turn_ai("c").is_none());
     }
 
     #[tokio::test]

@@ -382,6 +382,9 @@ pub async fn set_conversation_coding_agent(api: Arc<Api>, args: Fields) -> Resul
     } else if agent != "ducky" {
         doc.insert("provider".into(), json!(""));
     }
+    // A settings edit: the pick made while a turn runs outlives that turn's save of its
+    // older copy of the chat (Dec 13 2026: Claude Code picked mid-turn went back to Codex).
+    doc.insert("settings_edited".into(), json!(crate::store::now()));
     let (cid, provider) = (text(&doc, "id"), text(&doc, "provider"));
     save_chat(&api, &project_id, doc).await?;
     if !model.is_empty() {
@@ -416,6 +419,7 @@ pub async fn adopt_default_model(api: Arc<Api>, args: Fields) -> Result<Value, S
     doc.insert("coding_agent".into(), json!(choice.coding_agent));
     doc.insert("model".into(), json!(choice.model));
     doc.insert("provider".into(), json!(provider));
+    doc.insert("settings_edited".into(), json!(crate::store::now()));
     save_chat(&api, &project_id, doc).await?;
     release_held(&api, &cid, &choice.model, &choice.coding_agent).await?;
     Ok(json!({"ok": true, "coding_agent": choice.coding_agent, "model": choice.model, "provider": provider}))
