@@ -614,12 +614,28 @@ pub struct BoxInputs {
     pub host: Host,
     /// This machine boot (`Vm::boot_key`).
     pub boot: String,
+    /// The Linux the sandbox chose ([`os_for`] of `walls::level::chosen_os`).
+    pub os: &'static image::BoxOs,
 }
 
-/// The box's spec: the containers budget for this PC, its git mounts as `-v` values.
+/// The box OS for a saved choice: `""` or an id this Ducky doesn't know is debian, never an
+/// error at start.
+pub fn os_for(chosen: &str) -> &'static image::BoxOs {
+    image::box_os(chosen).or_else(|| image::box_os("")).expect("image::BOX_OSES has debian")
+}
+
+/// The box's spec: the containers budget for this PC, its git mounts as `-v` values, its OS.
 pub fn box_spec_for<'a>(conv_id: &'a str, sandbox: &'a Path, inputs: &BoxInputs, caps: CapsLevel) -> BoxSpec<'a> {
     let b = budget::budget(inputs.row, inputs.pc_mb, inputs.threads).budget;
-    BoxSpec { conv_id, sandbox, memory_mb: b.memory_mb, cpus: f64::from(b.cpus), caps, git: inputs.git.iter().map(mounts::Mount::volume).collect() }
+    BoxSpec {
+        conv_id,
+        sandbox,
+        memory_mb: b.memory_mb,
+        cpus: f64::from(b.cpus),
+        caps,
+        os: inputs.os,
+        git: inputs.git.iter().map(mounts::Mount::volume).collect(),
+    }
 }
 
 /// `podman info` in the machine, read as caps facts. Unreadable reads as unknown, which
@@ -669,6 +685,7 @@ pub fn start_box(conv_id: &str, sandbox: &Path) -> Result<BoxReady, String> {
         git: mounts::git_mounts(sandbox),
         host: caps_host(vm.os),
         boot: vm.boot_key(),
+        os: os_for(&super::walls::level::chosen_os(conv_id)),
     };
     // Decided here once per boot (start_box_with then reads it from the cache) and kept for caps_level().
     let level = caps_cache().get_or_decide(&inputs.boot, || probe_caps(vm.as_ref(), inputs.host));
@@ -749,7 +766,9 @@ impl Vm {
 /// Where the sandbox folder sits inside a box.
 pub const BOX_ROOT: &str = "/sandbox";
 
-/// [`box_for`] with everything passed in: a box only on VM walls, once `started` is ready,
+/// [`box_for`] with everything passed in: a box only on VM walls (the sandbox's own level,
+/// `walls::level::level_for(chat)`: a sandbox set to Linux is on the VM even on a PC with
+/// native walls), once `started` is ready,
 /// through a podman client that takes its arguments directly. Anything else is `None`, so
 /// the caller's wrapper refuses (`IN_THE_VM`) and nothing runs unwalled.
 pub fn box_from(level: &super::walls::level::Level, sandbox: &Path, started: Result<BoxReady, String>, podman: Option<engine::EngineCmd>) -> Option<apps::VmBox> {
@@ -765,20 +784,20 @@ pub fn box_from(level: &super::walls::level::Level, sandbox: &Path, started: Res
 }
 
 /// `apps::VmFor`: the running box for a program about to start in `cwd`, or `None` when `cwd`
-/// is in no sandbox, the walls are native, or the box isn't ready. Blocks (it may start the
-/// machine and the box): `walls.rs` connects it with `apps::connect_vm(box_for)`.
+/// is in no sandbox, that sandbox's walls are native, or the box isn't ready. Blocks (it may
+/// start the machine and the box): `walls.rs` connects it with `apps::connect_vm(box_for)`.
 pub fn box_for(cwd: &Path) -> Option<apps::VmBox> {
     let owner = super::paths::owner_of(cwd);
     if owner.is_empty() {
         return None;
     }
-    let level = super::walls::level::level();
-    if *level != super::walls::level::Level::Vm {
+    let level = super::walls::level::level_for(&owner);
+    if level != super::walls::level::Level::Vm {
         return None;
     }
     let sandbox = super::paths::sandbox_dir(&owner, false).ok()?;
     let podman = connected().map(|vm| vm.podman());
-    box_from(level, &sandbox, start_box(&owner, &sandbox), podman)
+    box_from(&level, &sandbox, start_box(&owner, &sandbox), podman)
 }
 
 /// In-memory engine with fixed responses for ready, sleeping, stale and refused.
@@ -1109,7 +1128,32 @@ mod tests {
             git: vec![mounts::Mount { source: "/c/repo/.git".into(), guest: "/repo-git/0".into(), read_only: true }],
             host: Host::Windows,
             boot: boot.into(),
+            os: os_for(""),
         }
+    }
+
+    #[test]
+    fn a_sandbox_set_to_ubuntu_gets_an_ubuntu_box_spec() {
+        let ubuntu = BoxInputs { os: os_for("ubuntu"), ..inputs(AUTOMATIC, "b1") };
+        assert_eq!(box_spec_for("c1", Path::new("/sbx"), &ubuntu, CapsLevel::Total).os.id, "ubuntu");
+        // No choice, or an id this Ducky doesn't know: debian, never an error.
+        assert_eq!(box_spec_for("c1", Path::new("/sbx"), &inputs(AUTOMATIC, "b1"), CapsLevel::Total).os.id, "debian");
+        assert_eq!(os_for("no-such-linux").id, "debian");
+    }
+
+    #[test]
+    fn a_sandbox_set_to_linux_has_a_box_on_a_pc_with_native_walls() {
+        // `level_for(chat)` answers Vm for a sandbox that chose Linux, whatever the PC's walls.
+        let sandbox = Path::new("C:/ducky/sandboxes/c1");
+        let found = box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-c1".into())), Some(windows_podman()));
+        assert_eq!(found.map(|b| b.container), Some("ducky-c1".to_string()));
+    }
+
+    #[test]
+    fn a_sandbox_with_no_choice_has_no_box_on_a_pc_with_native_walls() {
+        // No choice: `level_for(chat)` is the PC's level, here native walls.
+        let found = box_from(&Level::Native("bubblewrap"), Path::new("C:/ducky/sandboxes/c1"), Ok(BoxReady::Ready("ducky-c1".into())), Some(windows_podman()));
+        assert_eq!(found, None);
     }
 
     const SIX_GB_THREE_CORES: BudgetRow = BudgetRow { memory_gb: 6.0, cores: 3 };
