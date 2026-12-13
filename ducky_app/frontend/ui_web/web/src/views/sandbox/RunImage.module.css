@@ -1,0 +1,159 @@
+/* Images tab: run one image (S8.37). Scoped by CSS modules; colours follow the app theme. */
+.root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.root label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.9em;
+}
+
+.root input,
+.root textarea {
+  min-width: 0;
+  font: inherit;
+}
+
+.lookup,
+.paths {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.lookup label,
+.paths label {
+  flex: 1 1 180px;
+}
+
+.facts,
+.preview {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 12px;
+  margin: 0;
+}
+
+.facts dt,
+.preview dt {
+  opacity: 0.7;
+}
+
+.facts dd,
+.preview dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.action {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: 260px;
+}
+
+.why {
+  font-size: 0.8em;
+  opacity: 0.75;
+}
+
+.note,
+.warn,
+.error,
+.ok,
+.job {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border-left: 3px solid var(--blue, #4a8cff);
+}
+
+.warn {
+  border-left-color: var(--amber, #e0a030);
+}
+
+.error {
+  border-left-color: var(--red, #e05050);
+}
+
+.ok {
+  border-left-color: var(--green, #40b060);
+}
+
+.job {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--amber, #e0a030);
+  border-radius: 6px;
+}
+
+.confirm p {
+  flex: 1 1 100%;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.registry form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.run {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 8px;
+}
+
+.run fieldset,
+.run .preview,
+.run .problems,
+.run .actions {
+  grid-column: 1 / -1;
+}
+
+.mount {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.mount label {
+  flex-direction: row;
+  align-items: center;
+}
+
+.problems {
+  margin: 0;
+  color: var(--red, #e05050);
+}
+
+@media (max-width: 480px) {
+  .facts,
+  .preview {
+    grid-template-columns: 1fr;
+  }
+}
