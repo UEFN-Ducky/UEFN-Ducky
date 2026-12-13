@@ -20,6 +20,8 @@ const api = vi.hoisted(() => ({
   sandbox_compose_preview: vi.fn(async () => ({ ok: true, token: "tok-1", errors: [], services: [], conflicts: [], capacity: { memoryMb: 0, cpus: 0, fits: true } })),
   sandbox_compose_apply: vi.fn(async () => ({ ok: true })),
   sandbox_compose_services: vi.fn(async () => ({ ok: true, services: [] })),
+  sandbox_os_get: vi.fn(),
+  sandbox_os_set: vi.fn(),
   plugin_call: vi.fn(),
 }));
 const confirm = vi.hoisted(() => vi.fn(async () => true));
@@ -57,7 +59,14 @@ const ROWS: SandboxRow[] = [
   fixtureRow({ id: "sb-2", kind: "sandbox", name: "Empty chat", conv_id: "c2", ports: [] }),
 ];
 
+const OS_INFO = {
+  ok: true, os: "", pc: "windows", vm_ready: true,
+  choices: [{ id: "ubuntu", label: "Ubuntu 24.04" }, { id: "debian", label: "Debian 12" }, { id: "fedora", label: "Fedora 41" }, { id: "alpine", label: "Alpine 3.21" }],
+};
+
 beforeEach(() => {
+  api.sandbox_os_get.mockResolvedValue(OS_INFO);
+  api.sandbox_os_set.mockResolvedValue({ ok: true, os: "ubuntu" });
   api.sandbox_logs.mockResolvedValue({ ok: true, generation: 7, items: [], next_cursor: null });
   api.sandbox_overview.mockResolvedValue(SANDBOX_FIXTURES.success.overview);
   api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: ROWS, next_cursor: null });
@@ -509,6 +518,48 @@ it("no chat shows the pick-a-chat state and calls nothing", async () => {
   expect(api.sandbox_compose_preview).not.toHaveBeenCalled();
   expect(api.sandbox_compose_apply).not.toHaveBeenCalled();
   expect(api.sandbox_compose_services).not.toHaveBeenCalled();
+});
+
+// ── OS14: the sandbox OS picker ──
+
+const openApp = () => render(<SandboxView widthPx={1200} route={{ tab: "sandboxes", view: "rows", row_id: "app-1" }} />);
+
+it("the OS picker lists this PC and the Linux choices", async () => {
+  openApp();
+  const select = (await screen.findByLabelText("Operating system")) as HTMLSelectElement;
+  expect(api.sandbox_os_get).toHaveBeenCalledWith("c1");
+  expect([...select.options].map((o) => o.textContent)).toEqual(["This PC (Windows)", "Ubuntu 24.04", "Debian 12", "Fedora 41", "Alpine 3.21"]);
+  expect(select.value).toBe("");
+  expect(screen.getByText(/Linux runs in Ducky's Linux VM/)).toBeTruthy();
+  expect(screen.queryByText(/isn't set up on this PC yet/)).toBeNull();
+});
+
+it("changing the OS sends the chat", async () => {
+  openApp();
+  const select = (await screen.findByLabelText("Operating system")) as HTMLSelectElement;
+  fireEvent.change(select, { target: { value: "ubuntu" } });
+  // Positional (os, chat_id): the panel binds them as {os: "ubuntu", chat_id: "c1"}.
+  await waitFor(() => expect(api.sandbox_os_set).toHaveBeenCalledWith("ubuntu", "c1"));
+  await waitFor(() => expect(api.sandbox_os_get).toHaveBeenCalledTimes(2));
+});
+
+it("a refusal restores the saved OS", async () => {
+  api.sandbox_os_set.mockResolvedValueOnce({ ok: false, code: "busy", error: "A command is still running." });
+  openApp();
+  const select = (await screen.findByLabelText("Operating system")) as HTMLSelectElement;
+  fireEvent.change(select, { target: { value: "debian" } });
+  expect(await screen.findByText("A command is still running.")).toBeTruthy();
+  expect(select.value).toBe("");
+});
+
+it("no chat shows no picker", async () => {
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: [
+    ...ROWS, fixtureRow({ id: "loose-1", kind: "container", name: "loose", conv_id: undefined }),
+  ], next_cursor: null });
+  render(<SandboxView widthPx={1200} route={{ tab: "sandboxes", view: "rows", row_id: "loose-1" }} />);
+  expect(await screen.findByRole("region", { name: "Details for loose" })).toBeTruthy();
+  expect(screen.queryByLabelText("Operating system")).toBeNull();
+  expect(api.sandbox_os_get).not.toHaveBeenCalled();
 });
 
 it("compare sends the row's project", async () => {

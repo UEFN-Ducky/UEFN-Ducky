@@ -717,6 +717,82 @@ const LimitsPopover = lazy(() => import("./sandbox/LimitsPopover").then((m) => (
 
 const LOG_KINDS = new Set<SandboxRowKind>(["app", "container", "stack"]);
 
+// ── OS picker (OS14): run a sandbox as a Linux distribution instead of this PC's own OS ──
+
+interface SandboxOsInfo {
+  /** "" = this PC. */
+  os: string;
+  choices: { id: string; label: string }[];
+  pc: string;
+  vm_ready: boolean;
+}
+
+const PC_NAMES: Record<string, string> = { windows: "Windows", macos: "macOS", linux: "Linux" };
+export const OS_HELP = "Linux runs in Ducky's Linux VM. Files in work stay; programs installed in the old one are gone. It applies to the next command.";
+export const VM_NOT_READY = "Ducky's Linux VM isn't set up on this PC yet.";
+
+/** The selected sandbox's OS. Calls go positionally (`sandbox_os_get(chat_id)`, `sandbox_os_set(os, chat_id)`):
+ * the panel binds them by name, so the backend reads `{chat_id}` and `{os, chat_id}`. Never called without a chat. */
+function OsPicker({ chatId, setUpVm }: { chatId: string; setUpVm?: () => Promise<unknown> }) {
+  const [info, setInfo] = useState<SandboxOsInfo | null>(null);
+  const [value, setValue] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [reloads, setReloads] = useState(0);
+  const selectId = `sandbox-os-${chatId}`;
+
+  useEffect(() => {
+    let live = true;
+    void panelCall<({ ok: true } & SandboxOsInfo) | Refused>("sandbox_os_get", chatId).then((r) => {
+      if (!live) return;
+      // A Ducky without the picker (unsupported) shows nothing rather than an error.
+      if (refused(r)) return setError(r.code === "unsupported" ? "" : r.error ?? "Couldn't read the sandbox's OS.");
+      setInfo(r);
+      setValue(r.os);
+    });
+    return () => void (live = false);
+  }, [chatId, reloads]);
+
+  const change = async (next: string) => {
+    setValue(next);
+    setError("");
+    setBusy(true);
+    const r = await panelCall<{ ok: true; os: string } | Refused>("sandbox_os_set", next, chatId);
+    setBusy(false);
+    if (refused(r)) {
+      setError(r.error ?? "The OS wasn't changed.");
+      setValue(info?.os ?? ""); // back to the saved value
+      return;
+    }
+    setReloads((n) => n + 1);
+  };
+
+  if (!info) return error ? <p className="sandbox-tab__os-error" role="alert">{error}</p> : null;
+  return (
+    <div className="sandbox-tab__os">
+      <label htmlFor={selectId}>Operating system</label>
+      <select id={selectId} value={value} disabled={busy} onChange={(e) => void change(e.target.value)}
+        aria-describedby={`${selectId}-help`}>
+        <option value="">This PC ({PC_NAMES[info.pc] ?? info.pc})</option>
+        {info.choices.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+      </select>
+      {error ? <span className="sandbox-tab__os-error" role="alert">{error}</span> : null}
+      <p id={`${selectId}-help`} className="sandbox-tab__muted">{OS_HELP}</p>
+      {info.vm_ready ? null : (
+        <p className="sandbox-tab__muted">
+          {VM_NOT_READY}{" "}
+          {setUpVm ? (
+            <button type="button" className="sandbox-tab__back"
+              onClick={() => void setUpVm().then(() => setReloads((n) => n + 1), (e: Error) => setError(e.message))}>
+              Set up the Linux VM
+            </button>
+          ) : null}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /** Every dashboard page but the Sandboxes list, in tab order, each with its own API props. */
 function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
   const runImageApi = makeRunImageApi(env); // one object for the tab's life: RunImage keys effects on it
@@ -1313,6 +1389,10 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       </div>
       {target ? (
         <div role="tabpanel" id="sandbox-tab-panel" aria-labelledby={`sandbox-tab-${tab}`} className="sandbox-tab__pane-body">
+          {env.chatId() ? (
+            <OsPicker key={env.chatId()} chatId={env.chatId()}
+              setUpVm={overview?.os === "windows" ? () => unwrap(panelCall("walls_enable_wsl")) : undefined} />
+          ) : null}
           {detail?.(target, tab, detailSignal.signal) ?? (
             <PaneDetail key={`${selKey}:${tab}`} target={target} tab={tab} wall={overview?.wall} tick={tick}
               services={target.kind === "row" ? groups.flatMap((g) => g.services.get(target.row.id) ?? []) : []} />

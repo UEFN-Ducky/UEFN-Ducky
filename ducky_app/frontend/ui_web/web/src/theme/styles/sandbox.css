@@ -364,6 +364,40 @@
   padding: 10px;
   min-height: 120px;
 }
+/* OS picker: a real label and select at the top of the pane. */
+.sandbox-tab__os {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-bottom: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+}
+.sandbox-tab__os label {
+  font-weight: 600;
+}
+.sandbox-tab__os select {
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+  color: var(--fg);
+}
+.sandbox-tab__os p {
+  flex-basis: 100%;
+  margin: 0;
+}
+.sandbox-tab__os-error {
+  color: var(--red);
+}
+.sandbox-tab__os select:focus-visible {
+  outline: 2px solid var(--border-focus, var(--accent));
+  outline-offset: 1px;
+}
+
 .sandbox-tab__facts {
   display: grid;
   gap: 4px;
