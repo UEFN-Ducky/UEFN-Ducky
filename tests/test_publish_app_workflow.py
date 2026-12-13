@@ -133,6 +133,60 @@ def test_flatpak_builds_on_24_04_and_the_release_waits_for_it():
     assert "linux-flatpak" in jobs["publish"]["needs"]
 
 
+GATES = {"linux-tests": "./.github/workflows/linux-tests.yml", "walls-macos": "./.github/workflows/macos-tests.yml",
+         "walls-windows": "./.github/workflows/windows-tests.yml"}
+
+
+def test_publish_needs_the_walls_gate_on_three_systems():
+    jobs = _jobs()
+    publish = jobs["publish"]
+    assert set(GATES) <= set(publish["needs"])
+    assert "always()" not in str(publish.get("if", "")) and "cancelled()" not in str(publish.get("if", ""))
+    for name, uses in GATES.items():
+        job = jobs[name]
+        assert job["uses"] == uses, name
+        assert job["if"] == "inputs.mode == 'release'", name  # a dry run is a release run too
+        assert "needs" not in job, name  # beside the builds, not after them
+
+
+def test_the_release_passes_walls_all_to_each_os():
+    jobs = _jobs()
+    assert jobs["linux-tests"]["with"] == {"walls": "all", "commit": "${{ github.sha }}"}
+    assert jobs["walls-macos"]["with"] == {"walls": "all", "candidate_sha": "${{ github.sha }}", "vm_runner": "macos-15-intel"}
+    assert jobs["walls-windows"]["with"] == {"suite": "walls", "wsl": True, "commit": "${{ github.sha }}"}
+    # github.sha is what the builds test: none of them checks out another ref.
+    for name in ("linux-build", "macos-build", "windows-build", "windows-arm64"):
+        for step in jobs[name]["steps"]:
+            if step.get("uses", "").startswith("actions/checkout"):
+                assert "ref" not in (step.get("with") or {}), name
+
+
+def test_no_gate_job_may_fail_softly():
+    import importlib.util
+
+    jobs = _jobs()
+    for name in GATES:
+        assert not jobs[name].get("continue-on-error"), name
+    spec = importlib.util.spec_from_file_location("github_builds", ROOT / "release" / "github_builds.py")
+    builds = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builds)
+    for name in ("walls-macos", "walls-windows"):
+        shown = jobs[name]["name"]
+        assert shown.startswith("walls"), name
+        assert builds.platform_of(f"{shown} / walls summary") is None, name  # a gate is never a platform build
+        assert builds.release_result([{"name": f"{shown} / walls summary", "conclusion": "failure"}])[0] == "failed"
+
+
+def test_gate_jobs_get_no_secrets():
+    import yaml
+
+    for name in GATES:
+        job = _jobs()[name]
+        assert "secrets" not in job, name  # never secrets: inherit
+        assert "secrets." not in yaml.safe_dump(job), name
+        assert set((job.get("permissions") or {"contents": "read"}).values()) == {"read"}, name
+
+
 def test_linux_repo_writes_only_an_armored_uefn_ducky_gpg_at_the_root():
     run = "\n".join(s.get("run", "") for s in _jobs()["linux-repo"]["steps"])
     assert "uefn-ducky.asc" not in run  # the Store's uds_linux_repo refuses any other root file
