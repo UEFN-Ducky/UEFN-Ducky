@@ -127,7 +127,65 @@ pub const PORTABLE: [Manifest; 3] = [
 /// `pub const MANIFESTS` and gets one line here, nothing else. A name lives in one row only.
 // Waiting for `pub mod macos; pub mod compose; pub mod kind;` in vm.rs, then:
 // ("", &super::vm::macos::MANIFESTS), ("compose", &super::vm::compose::MANIFESTS), ("k8s", &super::vm::kind::TOOLS)
-const ADAPTERS: &[(&str, &[Manifest])] = &[("", &super::wsl::MANIFESTS)];
+const ADAPTERS: &[(&str, &[Manifest])] = &[("", &super::wsl::MANIFESTS), ("sh", &SH)];
+
+/// busybox-w32's `sh`, the POSIX shell of a walled Windows sandbox: Git Bash's msys2 runtime
+/// dies at start inside the walls, busybox-w32 passed 7 of 7 console checks there. Windows
+/// only (macOS and Linux have their own shells), downloaded on first use by
+/// `setup_pinned("sh")`. Unicode builds, hashed 2026-12-13 from the author's versioned files.
+pub const SH: [Manifest; 2] = [
+    Manifest {
+        name: "sh",
+        version: "1.39.0",
+        os: Os::Windows,
+        arch: Arch::X64,
+        kind: Kind::File,
+        url: "https://frippery.org/files/busybox/busybox-w64u-FRP-6354-g5f09fb446.exe",
+        sha256: "36b266923fc5765b42f5f981319f39568498fba60b53ccf26e8fc1e575e2a9a9",
+        folder: "sh-1.39.0",
+        strip: "",
+        check: "busybox64.exe",
+    },
+    Manifest {
+        name: "sh",
+        version: "1.39.0",
+        os: Os::Windows,
+        arch: Arch::Arm64,
+        kind: Kind::File,
+        url: "https://frippery.org/files/busybox/busybox-w64a-FRP-6354-g5f09fb446.exe",
+        sha256: "ef426a4967f0a4657343242e85c290a8fb3272c6145c230439c587a0a97f9969",
+        folder: "sh-1.39.0",
+        strip: "",
+        check: "busybox64.exe",
+    },
+];
+/// For the app's third-party notices: busybox-w32's licence and the source of this exact build.
+pub const SH_LICENSE: &str = "GPL-2.0-only";
+pub const SH_SOURCE: &str = "https://frippery.org/files/busybox/busybox-w32-FRP-6354-g5f09fb446.tgz";
+
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn sha256_of(file: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(file).ok()?, &mut hasher).ok()?;
+    Some(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// The pinned shell for `target` under `base`, only when its bytes still hash to the pin.
+fn walled_sh_in(list: &[Manifest], base: &Path, target: Option<Target>) -> Option<PathBuf> {
+    let target = target?;
+    let spec = list.iter().find(|spec| spec.os == target.os && spec.arch == target.arch)?;
+    let exe = base.join(spec.folder).join(spec.check);
+    (sha256_of(&exe)?.eq_ignore_ascii_case(spec.sha256)).then_some(exe)
+}
+
+/// The installed, hash-checked busybox-w32 for this CPU, or None. Never downloads (that is
+/// `setup_pinned("sh")`) and never looks on PATH. Only run it inside the walls. Call from
+/// `spawn_blocking`.
+pub fn walled_sh() -> Option<PathBuf> {
+    let (base, list) = group_of("sh")?;
+    walled_sh_in(list, &base, Target::current())
+}
 
 pub const PYTHON_VERSION: &str = "3.12";
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -626,6 +684,54 @@ mod tests {
     fn tar_entries_outside_the_folder_are_spotted() {
         assert!(escapes("../evil") && escapes("/etc/passwd") && escapes("a/../../b"));
         assert!(!escapes("lima-1.0/bin/limactl") && !escapes("./bin/x"));
+    }
+
+    #[test]
+    fn the_walled_shell_is_registered_for_windows_only() {
+        let (base, list) = group_of("sh").unwrap();
+        assert!(base.ends_with("sh"));
+        assert_eq!(list.len(), 2);
+        for spec in list {
+            assert!(pinned(spec) && spec.kind == Kind::File && spec.os == Os::Windows && spec.check == "busybox64.exe", "{spec:?}");
+            assert!(spec.url.starts_with("https://frippery.org/files/busybox/") && spec.url.contains("FRP-6354"), "{}", spec.url);
+        }
+        assert!(list.iter().any(|spec| spec.arch == Arch::X64) && list.iter().any(|spec| spec.arch == Arch::Arm64));
+        assert_ne!(list[0].sha256, list[1].sha256);
+        let dir = scratch();
+        for os in [Os::Macos, Os::Linux] {
+            for arch in [Arch::X64, Arch::Arm64] {
+                assert!(select_in(list, "sh", Some(Target { os, arch }), &dir).is_err());
+                assert_eq!(walled_sh_in(list, &dir, Some(Target { os, arch })), None);
+            }
+        }
+        assert_eq!((SH_LICENSE, SH_SOURCE.starts_with("https://")), ("GPL-2.0-only", true));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_wrong_hash_is_never_the_walled_shell() {
+        let dir = scratch();
+        // sha256("x")
+        let list = [Manifest { name: "sh", version: "1.39.0", os: Os::Windows, arch: Arch::X64, kind: Kind::File, url: "https://example.test/sh.exe", sha256: "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881", folder: "sh-1.39.0", strip: "", check: "busybox64.exe" }];
+        let exe = dir.join("sh-1.39.0/busybox64.exe");
+        put(&exe, "y");
+        assert_eq!(walled_sh_in(&list, &dir, WIN_X64), None);
+        put(&exe, "x");
+        assert_eq!(walled_sh_in(&list, &dir, WIN_X64), Some(exe.clone()));
+        let arm = Some(Target { os: Os::Windows, arch: Arch::Arm64 });
+        assert_eq!(walled_sh_in(&list, &dir, arm), None, "another CPU's pin never matches");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn walled_sh_is_none_until_it_is_installed() {
+        let dir = scratch();
+        for target in [WIN_X64, Some(Target { os: Os::Windows, arch: Arch::Arm64 }), None] {
+            assert_eq!(walled_sh_in(&SH, &dir, target), None);
+        }
+        put(&dir.join("busybox64.exe"), "on PATH somewhere");
+        assert_eq!(walled_sh_in(&SH, &dir, WIN_X64), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     const TARGETS: [Target; 6] = [
