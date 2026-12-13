@@ -942,6 +942,11 @@ async fn perf_sample(api: &Api) {
         if let Some(pct) = cpu.get(&me) {
             props["idle_cpu_pct"] = (*pct).into();
         }
+        let apps: Vec<i64> = crate::sandbox::programs::all().iter().filter(|p| p.alive()).map(|p| i64::from(p.pid)).collect();
+        let (vm_names, containers_n) = *SANDBOX_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, value) in sandbox_perf(&procs, &apps, vm_names, containers_n) {
+            props[key] = value;
+        }
     }
     queue(api, "perf.sample", props).await;
 }
@@ -1057,7 +1062,12 @@ fn backend_word(backend: &str) -> String {
     if is_slug(&lower) { lower } else { "other".into() }
 }
 
-fn walls_props(level: &crate::sandbox::walls::Level, backend: &str, why: &str) -> Value {
+/// `word` when it is one of `allowed`, else `other`.
+fn pick<'a>(word: &'a str, allowed: &[&str]) -> &'a str {
+    if allowed.contains(&word) { word } else { "other" }
+}
+
+fn walls_props(level: &crate::sandbox::walls::Level, backend: &str, why: &str, caps: &str) -> Value {
     use crate::sandbox::walls::Level;
     let (level, why) = match level {
         Level::Off => ("off", why),
@@ -1065,7 +1075,7 @@ fn walls_props(level: &crate::sandbox::walls::Level, backend: &str, why: &str) -
         Level::Vm => ("vm", why),
         Level::Missing(fix) => ("missing", if why.is_empty() { fix.as_str() } else { why }),
     };
-    on_this_pc(json!({"level": level, "backend": backend_word(backend), "why": why_word(why)}))
+    on_this_pc(json!({"level": level, "backend": backend_word(backend), "why": why_word(why), "caps": pick(caps, &["total", "each", "watched"])}))
 }
 
 /// True the first time `chat` is seen this run.
@@ -1075,16 +1085,16 @@ fn first_for(chat: &str) -> bool {
 
 /// `sandbox.walls`: the walls a chat's sandbox got, once per chat per run. `why` is the
 /// reason native walls were missing (text is fine: only its word leaves); a refusal's fix
-/// is read when `why` is empty.
-pub async fn sandbox_walls(api: &Api, chat: &str, level: &crate::sandbox::walls::Level, backend: &str, why: &str) {
+/// is read when `why` is empty. `caps` is who holds the limits (S6.14's `CapsLevel` word:
+/// `total`, `each` or `watched`).
+pub async fn sandbox_walls(api: &Api, chat: &str, level: &crate::sandbox::walls::Level, backend: &str, why: &str, caps: &str) {
     if first_for(chat) {
-        queue(api, "sandbox.walls", walls_props(level, backend, why)).await;
+        queue(api, "sandbox.walls", walls_props(level, backend, why, caps)).await;
     }
 }
 
 fn vm_props(what: &str, ok: bool, seconds: f64) -> Value {
-    let what = if ["setup", "start", "box", "image"].contains(&what) { what } else { "other" };
-    on_this_pc(json!({"what": what, "ok": ok, "time": time_bucket(seconds)}))
+    on_this_pc(json!({"what": pick(what, &["setup", "start", "box", "image"]), "ok": ok, "time": time_bucket(seconds)}))
 }
 
 /// `sandbox.vm`: the VM's `setup|start|box|image` step, whether it worked and how long it took.
@@ -1093,8 +1103,7 @@ pub async fn sandbox_vm(api: &Api, what: &str, ok: bool, seconds: f64) {
 }
 
 fn images_props(kind: &str, ok: bool) -> Value {
-    let kind = if ["run", "build", "stack", "kube", "k8s", "network"].contains(&kind) { kind } else { "other" };
-    on_this_pc(json!({"kind": kind, "ok": ok}))
+    on_this_pc(json!({"kind": pick(kind, &["run", "build", "stack", "kube", "k8s", "network"]), "ok": ok}))
 }
 
 /// `sandbox.images`: one image, stack, kube, cluster or network tool call.
@@ -1115,6 +1124,55 @@ pub async fn walls_failed(api: &Api, exit_code: i32, class: &str) {
     }
 }
 
+// Sandbox memory and caps (S8.29): numbers and words only, never a name, path or chat id.
+
+/// What the meter (S8.24) last saw: the VM's host process names and how many containers it
+/// measured. Nothing is measured for the perf sample itself.
+static SANDBOX_SEEN: Mutex<(&[&str], Option<usize>)> = Mutex::new((&[], None));
+
+/// The meter calls this with each snapshot (`containers_n` only when it measured them).
+pub fn sandbox_seen(vm_names: &'static [&'static str], containers_n: Option<usize>) {
+    let mut seen = SANDBOX_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    *seen = (vm_names, containers_n.or(seen.1));
+}
+
+/// `perf.sample`'s sandbox numbers from the table it already read: the sandbox apps' trees
+/// and the VM's own process, each only above 0 MB, and the last container count.
+fn sandbox_perf(procs: &crate::proc::Table, app_roots: &[i64], vm_names: &[&str], containers_n: Option<usize>) -> Fields {
+    let mut pids = std::collections::HashSet::new();
+    let apps: u64 = app_roots.iter().flat_map(|root| crate::proc::tree(procs, *root)).filter(|pid| pids.insert(*pid)).map(|pid| procs[&pid].rss).sum();
+    let vm: u64 = procs.values().filter(|p| vm_names.iter().any(|n| p.name.trim_end_matches(".exe").eq_ignore_ascii_case(n))).map(|p| p.rss).sum();
+    let mut out = Map::new();
+    for (key, bytes) in [("sandbox_apps_mb", apps), ("sandbox_vm_mb", vm)] {
+        if bytes / 1048576 > 0 {
+            out.insert(key.into(), (bytes / 1048576).into());
+        }
+    }
+    if let Some(n) = containers_n {
+        out.insert("sandbox_containers_n".into(), n.into());
+    }
+    out
+}
+
+fn cap_hit_props(kind: &str, by: &str) -> Value {
+    json!({"kind": pick(kind, &["container", "app", "budget", "sockets"]), "by": pick(by, &["os", "watchdog"])})
+}
+
+/// `sandbox.cap_hit`: a `container`, `app`, `budget` or `sockets` (S8.53) cap stopped
+/// something, held `by` the `os` or Ducky's `watchdog` (S7.13, S8.31, S8.53).
+pub async fn sandbox_cap_hit(api: &Api, kind: &str, by: &str) {
+    queue(api, "sandbox.cap_hit", cap_hit_props(kind, by)).await;
+}
+
+fn limits_props(what: &str, by: &str) -> Value {
+    json!({"what": pick(what, &["row", "budget"]), "by": pick(by, &["agent", "person"])})
+}
+
+/// `sandbox.limits`: a `row` cap or a `budget` was changed by an `agent` or the `person`.
+pub async fn sandbox_limits_set(api: &Api, what: &str, by: &str) {
+    queue(api, "sandbox.limits", limits_props(what, by)).await;
+}
+
 #[cfg(test)]
 mod sandbox_event_tests {
     use super::*;
@@ -1132,8 +1190,8 @@ mod sandbox_event_tests {
     fn walls_events_carry_only_words() {
         let fix = Level::Missing("Install bubblewrap: sudo apt install bubblewrap (C:/Users/me/x)".into());
         let all = [
-            walls_props(&fix, "C:/Users/me/helper.exe", ""),
-            walls_props(&Level::Native, "ProcessContainer", "chat-1234 C:/secret"),
+            walls_props(&fix, "C:/Users/me/helper.exe", "", "watched"),
+            walls_props(&Level::Native, "ProcessContainer", "chat-1234 C:/secret", "C:/x"),
             vm_props("/home/me/vm.img", false, 12.0),
             images_props("node:22", true),
             walls_failed_props(125, "Mxc.SpawnFailed").unwrap(),
@@ -1168,8 +1226,8 @@ mod sandbox_event_tests {
             assert_eq!(why_word(text), word, "{text}");
             assert_eq!(why_word(word), word);
         }
-        assert_eq!(walls_props(&Level::Missing("Install WSL".into()), "", "")["why"], "wsl");
-        assert_eq!(walls_props(&Level::Off, "", "")["level"], "off");
+        assert_eq!(walls_props(&Level::Missing("Install WSL".into()), "", "", "total")["why"], "wsl");
+        assert_eq!(walls_props(&Level::Off, "", "", "total")["level"], "off");
     }
 
     #[test]
@@ -1183,10 +1241,42 @@ mod sandbox_event_tests {
     fn each_event_names_its_os_and_arch() {
         let (os, arch) = os_arch();
         assert!(["windows", "macos", "linux", "other"].contains(&os) && ["x64", "arm64", "other"].contains(&arch));
-        for props in [walls_props(&Level::Vm, "vm", ""), vm_props("start", true, 1.0), images_props("run", true), walls_failed_props(125, "X").unwrap()] {
+        for props in [walls_props(&Level::Vm, "vm", "", "each"), vm_props("start", true, 1.0), images_props("run", true), walls_failed_props(125, "X").unwrap()] {
             assert_eq!((&props["os"], &props["arch"]), (&json!(os), &json!(arch)));
         }
         assert!(walls_failed_props(1, "X").is_none() && walls_failed_props(137, "X").is_none());
+    }
+
+    fn proc(pid: i64, ppid: i64, name: &str, mb: u64) -> crate::proc::Proc {
+        crate::proc::Proc { pid, ppid, name: name.into(), rss: mb * 1048576, started: 1.0, ..Default::default() }
+    }
+
+    #[test]
+    fn perf_sample_adds_sandbox_numbers_only_when_in_use() {
+        let table: crate::proc::Table =
+            [proc(1, 0, "ducky", 300), proc(10, 1, "node", 200), proc(11, 10, "esbuild", 50), proc(20, 1, "vmmemWSL", 900)].into_iter().map(|p| (p.pid, p)).collect();
+        let none = sandbox_perf(&table, &[], &[], None);
+        assert!(none.is_empty(), "{none:?}");
+        let used = sandbox_perf(&table, &[10, 11, 99], &["vmmemWSL", "vmmem"], Some(3));
+        assert_eq!(Value::Object(used), json!({"sandbox_apps_mb": 250, "sandbox_vm_mb": 900, "sandbox_containers_n": 3}));
+        // A container count of 0 is a measured 0; a VM name that isn't running adds nothing.
+        let idle = sandbox_perf(&table, &[], &["qemu-system-aarch64"], Some(0));
+        assert_eq!(Value::Object(idle), json!({"sandbox_containers_n": 0}));
+    }
+
+    #[test]
+    fn a_cap_hit_says_what_and_who_held_it() {
+        assert_eq!(cap_hit_props("container", "os"), json!({"kind": "container", "by": "os"}));
+        assert_eq!(cap_hit_props("sockets", "watchdog"), json!({"kind": "sockets", "by": "watchdog"}));
+        assert_eq!(cap_hit_props("shop/db", "C:/x"), json!({"kind": "other", "by": "other"}));
+        assert_eq!(walls_props(&Level::Vm, "vm", "", "watched")["caps"], "watched");
+    }
+
+    #[test]
+    fn a_limits_change_says_who_and_what() {
+        assert_eq!(limits_props("row", "agent"), json!({"what": "row", "by": "agent"}));
+        assert_eq!(limits_props("budget", "person"), json!({"what": "budget", "by": "person"}));
+        assert_eq!(limits_props("shop/api", "chat-1"), json!({"what": "other", "by": "other"}));
     }
 }
 
