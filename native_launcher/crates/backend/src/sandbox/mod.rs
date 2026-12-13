@@ -1135,6 +1135,8 @@ fn connect_hooks(api: &Arc<Api>) {
     check::connect_production();
     // The dashboard's last-healthy comparison (S8.52); else it answers `unsupported`.
     panel::connect_changes(resource_control::change_hooks());
+    // The tab's Start, Remove, image remove and VM start / stop (S8.18).
+    panel::connect_row_actions(row_actions);
     // The walls level's VM check (S6.4).
     walls::level::connect_vm(vm_req);
     // Off the caller's thread: start_up never waits on settings, the job journal or the inventory.
@@ -1144,6 +1146,72 @@ fn connect_hooks(api: &Arc<Api>) {
             apply_saved_budgets(&api).await;
             connect_reads().await;
         });
+    }
+}
+
+/// What a cluster row's Remove answers: its guarded teardown (S7.10) has no adapter here yet.
+const CLUSTER_REMOVE: &str = "Remove a cluster from its Kubernetes page.";
+
+/// `panel::RowActions`, on `row_action`'s blocking thread: the tab's Start / Remove, image
+/// remove and VM start / stop. The row and its owner come from the inventory, never from the
+/// caller's text.
+fn row_actions(name: &'static str, args: Fields) -> Value {
+    row_actions_with(name, &args, inventory::shared().as_deref(), vm::production().as_deref())
+}
+
+fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory>, engine: Option<&dyn vm::Engine>) -> Value {
+    let refuse = |code: &str, error: String| json!({"ok": false, "code": code, "error": error});
+    let action = text(args, "action");
+    let served = match name {
+        "sandbox_action" => matches!(action.as_str(), "start" | "delete"),
+        _ => matches!(name, "sandbox_image_remove" | "sandbox_vm_start" | "sandbox_vm_stop"),
+    };
+    if !served {
+        let what = if name == "sandbox_action" { format!("the '{action}' action") } else { format!("'{name}'") };
+        return refuse("unsupported", format!("The Sandbox tab's {what} isn't served yet."));
+    }
+    let click = match wsl::LocalClick::from_panel(true) {
+        Ok(click) => click,
+        Err(error) => return refuse("forbidden", error),
+    };
+    let linux = cfg!(target_os = "linux");
+    // Start is how the VM first comes up: it needs neither the inventory nor a running engine.
+    if name == "sandbox_vm_start" {
+        return actions::vm_start(linux, &click, || vm::vm().ready_blocking().map_err(|error| error.to_string()));
+    }
+    let (Some(inv), Some(engine)) = (inv, engine) else {
+        return refuse("disconnected", "Ducky's Linux VM is not set up on this PC yet.".into());
+    };
+    let target = if name == "sandbox_image_remove" { text(args, "id") } else { text(args, "row_id") };
+    let generation = args.get("generation").map(Value::to_string).unwrap_or_default();
+    let op = vm::OperationKey(format!("tab-{name}-{action}-{target}-{generation}"));
+    match name {
+        // Nothing running to stop is a stopped VM too.
+        "sandbox_vm_stop" => actions::vm_stop(inv, linux, &click, || {
+            let _ = vm::engine::started().map(|engine| engine.stop_now());
+            Ok(())
+        }),
+        "sandbox_image_remove" => {
+            // ponytail: an image row with no chat runs under the tab's own owner key.
+            let owner = inv.snapshot("image").and_then(|s| s.rows.into_iter().find(|r| r.id == target || r.name == target)).map(|r| r.owner_chat).filter(|o| !o.is_empty()).unwrap_or_else(|| "sandbox-tab".into());
+            let force = crate::store::pyjson::truthy(args.get("force").unwrap_or(&Value::Null));
+            actions::image_remove(inv, Some(engine), &vm::OwnerKey::new(owner.clone(), owner), &click, &target, force, &op)
+        }
+        _ => {
+            let Some(row) = inv.snapshots().into_iter().flat_map(|s| s.rows).find(|r| r.id == target) else {
+                return refuse("not_found", format!("No row '{target}' in the Sandbox tab: refresh it."));
+            };
+            let owner = vm::OwnerKey::new(row.owner_chat.clone(), row.owner_chat.clone());
+            // ponytail: no reader of the verified private compose / kube file on main yet, so a
+            // stack or pod row answers `unsupported` from `start_job` / `remove_jobs`.
+            let model = |_: &str, _: &str| -> Option<String> { None };
+            let ctx = actions::Ctx { inv, engine: Some(engine), owner: &owner, model: &model };
+            if action == "start" {
+                actions::start_container(&ctx, &click, &row.owner_chat, &row.name, &op)
+            } else {
+                actions::remove_container(&ctx, &click, &row.owner_chat, &row.name, &|_| Err(CLUSTER_REMOVE.to_string()), &op)
+            }
+        }
     }
 }
 
@@ -1380,6 +1448,34 @@ mod tests {
     }
 
     #[test]
+    fn connect_hooks_connects_the_row_actions() {
+        assert!(body_of("fn connect_hooks(").contains("panel::connect_row_actions(row_actions)"));
+    }
+
+    #[test]
+    fn an_unknown_row_action_is_unsupported() {
+        let pause = Fields::from_iter([("action".to_string(), json!("pause")), ("row_id".to_string(), json!("svc-1"))]);
+        let answer = row_actions_with("sandbox_action", &pause, None, None);
+        assert_eq!(answer["code"], "unsupported");
+        assert!(answer["error"].as_str().unwrap().contains("pause"), "{answer}");
+        assert_eq!(row_actions_with("sandbox_frobnicate", &Fields::new(), None, None)["code"], "unsupported");
+    }
+
+    #[test]
+    fn a_row_action_without_a_vm_is_disconnected() {
+        let start = Fields::from_iter([("action".to_string(), json!("start")), ("row_id".to_string(), json!("svc-1"))]);
+        let image = Fields::from_iter([("id".to_string(), json!("sha256:abc"))]);
+        for (name, args) in [("sandbox_action", &start), ("sandbox_image_remove", &image), ("sandbox_vm_stop", &Fields::new())] {
+            let answer = row_actions_with(name, args, None, None);
+            assert_eq!(answer["code"], "disconnected", "{name}: {answer}");
+            assert_eq!(answer["ok"], false);
+        }
+        // The owner is read from the row, never from the caller.
+        let body = body_of("fn row_actions_with(");
+        assert!(body.contains("OwnerKey::new(row.owner_chat.clone(), row.owner_chat.clone())") && !body.contains("text(args, \"conv_id\")"));
+    }
+
+    #[test]
     fn a_walled_git_login_failure_in_sandbox_run_gets_the_hint() {
         let mut answer = json!({"ok": true, "exit_code": 128, "output": "fatal: could not read Username for 'https://github.com': terminal prompts disabled"});
         add_login_hint(&mut answer);
@@ -1425,10 +1521,9 @@ mod tests {
     #[test]
     fn every_connect_hook_has_a_caller() {
         // ponytail: hooks whose production argument doesn't exist on main yet.
-        const WAITING: [&str; 4] = [
+        const WAITING: [&str; 3] = [
             "connect_sources",        // DEFAULT_SOURCES serve until an owner has live rows
             "connect_recovery_check", // S7.16's verified-recovery check (backup.rs has none yet)
-            "connect_row_actions",    // the panel's adapter over actions.rs
             "connect_login",          // Registry's method for the panel's Images service
         ];
         fn walk(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
