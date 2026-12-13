@@ -210,17 +210,43 @@ async fn open_sandbox(conv_id: &str) -> Result<Value, String> {
     .await??;
     programs::reap().await;
     out["programs"] = programs::of(conv_id).iter().map(|prog| prog.row(None)).collect();
-    // VM walls (S6.4): the chat's box runs from open on (wakes the machine; status never does).
-    if *blocking(walls::level::level).await? == walls::level::Level::Vm {
-        let (cid, dir) = (conv_id.to_string(), PathBuf::from(crate::store::pyjson::pystr(&out["path"])));
-        out["walls"] = json!("vm");
-        match blocking(move || vm::start_box(&cid, &dir)).await? {
-            Ok(vm::guest::BoxReady::Ready(_)) => out["box"] = json!("ready"),
-            Ok(vm::guest::BoxReady::SettingUp) => out["box"] = json!("setting_up"),
-            Err(error) => out["box_error"] = json!(error),
+    // This sandbox's level: the PC's, or the VM for a sandbox set to a Linux box (OS11).
+    let cid = conv_id.to_string();
+    let (level, os) = blocking(move || (walls::level::level_for(&cid), walls::level::chosen_os(&cid))).await?;
+    out["os"] = json!(os);
+    match box_at_open(&level, &os) {
+        // VM walls (S6.4): the chat's box runs from open on (wakes the machine; status never does).
+        BoxAtOpen::Start => {
+            let (cid, dir) = (conv_id.to_string(), PathBuf::from(crate::store::pyjson::pystr(&out["path"])));
+            out["walls"] = json!("vm");
+            match blocking(move || vm::start_box(&cid, &dir)).await? {
+                Ok(vm::guest::BoxReady::Ready(_)) => out["box"] = json!("ready"),
+                Ok(vm::guest::BoxReady::SettingUp) => out["box"] = json!("setting_up"),
+                Err(error) => out["box_error"] = json!(error),
+            }
         }
+        BoxAtOpen::Refused(fix) => out["box_error"] = json!(fix),
+        BoxAtOpen::Nothing => {}
     }
     Ok(out)
+}
+
+/// What `open` does with a sandbox's box.
+#[derive(Debug, PartialEq, Eq)]
+enum BoxAtOpen {
+    Start,
+    /// A sandbox set to a Linux box on a PC that can't run one: the fix, nothing started.
+    Refused(String),
+    Nothing,
+}
+
+/// `level` is [`walls::level::level_for`]'s, `os` the sandbox's chosen OS (`""` = this PC's).
+fn box_at_open(level: &walls::level::Level, os: &str) -> BoxAtOpen {
+    match level {
+        walls::level::Level::Vm => BoxAtOpen::Start,
+        walls::level::Level::Missing(fix) if !os.is_empty() => BoxAtOpen::Refused(fix.clone()),
+        _ => BoxAtOpen::Nothing,
+    }
 }
 
 /// Every sandbox run starts in work/: a reused shell is still wherever the last command cd'd.
@@ -346,7 +372,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
     let timeout = timeout_s.clamp(5.0, 3600.0);
     // The sandbox's drive letter stays leased until the command ends (S1.18p). `NO_LETTER`
     // goes back as it is: nothing runs without the letter.
-    let letter = match hold_letter(&sandbox).await {
+    let letter = match hold_letter(conv_id, &sandbox).await {
         Ok(letter) => letter,
         Err(error) => return Ok(fail(error)),
     };
@@ -392,12 +418,13 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
 /// walled on, held so no other sandbox is handed it mid-run. `None` elsewhere.
 // ponytail: the terminal's own `Wrap` drops its leases once the shell starts (terminals keep a
 // letterless Wrap); this lease covers sandbox_run until that one is kept for the session.
-async fn hold_letter(sandbox: &Path) -> Result<Option<walls::drives::Lease>, String> {
+async fn hold_letter(conv_id: &str, sandbox: &Path) -> Result<Option<walls::drives::Lease>, String> {
     if !cfg!(windows) {
         return Ok(None);
     }
-    let dir = sandbox.to_path_buf();
-    blocking(move || match walls::level::level() {
+    let (cid, dir) = (conv_id.to_string(), sandbox.to_path_buf());
+    // A sandbox set to a Linux box runs in the VM: no letter.
+    blocking(move || match walls::level::level_for(&cid) {
         walls::level::Level::Native(_) => walls::drives::lease(&dir).map(Some),
         _ => Ok(None),
     })
@@ -1011,9 +1038,10 @@ pub async fn call(api: &Arc<Api>, name: &str, args: &Fields) -> Value {
         Err(error) => return fail(error),
     };
     prune_now_and_then(api).await;
-    match blocking(walls::level::level).await {
+    let cid = conv_id.clone();
+    match blocking(move || walls::level::level_for(&cid)).await {
         Ok(level) => {
-            if let Some(no) = refused_without_walls(name, level) {
+            if let Some(no) = refused_without_walls(name, &level) {
                 return no;
             }
         }
@@ -1526,7 +1554,7 @@ mod tests {
     #[test]
     fn a_background_run_keeps_its_letter_until_it_ends() {
         let run = body_of("async fn run_command(");
-        let held = run.find("hold_letter(&sandbox).await").expect("sandbox_run leases the letter");
+        let held = run.find("hold_letter(conv_id, &sandbox).await").expect("sandbox_run leases the letter");
         assert!(held < run.find("start_background(").unwrap() && held < run.find("MANAGER.spawn(").unwrap(), "leased before anything starts");
         assert!(run.contains("Err(error) => return Ok(fail(error))"), "NO_LETTER goes back as it is");
         assert!(run.find("drop(letter)").unwrap() > run.find("run_agent_command(").unwrap(), "a foreground run holds it to the end");
@@ -1590,6 +1618,34 @@ mod tests {
         assert!(!stop.contains("ensure_ready"), "{stop}");
         assert!(stop.find("return Ok(Status::Stopped)").unwrap() < stop.find("job(ctx, \"stop\"").unwrap());
         assert!(body_of("fn stop_container_row(").contains("out[\"note\"] = json!(ASLEEP_STOPPED)"));
+    }
+
+    #[test]
+    fn opening_a_sandbox_set_to_linux_starts_its_box() {
+        assert_eq!(box_at_open(&walls::level::Level::Vm, "ubuntu"), BoxAtOpen::Start);
+        // A PC that can't run the box: the fix, and nothing starts.
+        let missing = walls::level::Level::Missing("Turn on virtualization.".into());
+        assert_eq!(box_at_open(&missing, "ubuntu"), BoxAtOpen::Refused("Turn on virtualization.".into()));
+        let open = body_of("async fn open_sandbox(");
+        assert!(open.contains("walls::level::level_for(&cid)") && !open.contains("blocking(walls::level::level)"), "{open}");
+        // Every level read for one chat is the chat's own.
+        assert!(body_of("pub async fn call(").contains("walls::level::level_for(&cid)"));
+        assert!(body_of("async fn hold_letter(").contains("walls::level::level_for(&cid)"));
+    }
+
+    #[test]
+    fn opening_a_sandbox_with_no_choice_starts_no_box_on_a_pc_with_native_walls() {
+        assert_eq!(box_at_open(&walls::level::Level::Native("processcontainer"), ""), BoxAtOpen::Nothing);
+        // No choice and no walls: `call` already answers the fix; open starts nothing.
+        assert_eq!(box_at_open(&walls::level::Level::Missing("fix".into()), ""), BoxAtOpen::Nothing);
+        assert_eq!(box_at_open(&walls::level::Level::Off, ""), BoxAtOpen::Nothing);
+    }
+
+    #[test]
+    fn the_open_answer_names_the_os() {
+        let open = body_of("async fn open_sandbox(");
+        assert!(open.contains("walls::level::chosen_os(&cid)") && open.contains("out[\"os\"] = json!(os)"), "{open}");
+        assert!(open.find("out[\"os\"]").unwrap() < open.find("box_at_open(").unwrap(), "every open names it, box or not");
     }
 
     #[test]
