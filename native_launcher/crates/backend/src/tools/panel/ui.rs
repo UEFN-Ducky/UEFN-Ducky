@@ -374,7 +374,7 @@ async fn window_rpc(params: Value, budget: Duration) -> Value {
     let round = |left: Duration| (left + Duration::from_secs(2)).min(Duration::from_secs(45));
     let client = reqwest::Client::new();
     let body = json!({"method": "window_show", "params": params}).to_string();
-    let first = client.post(&url).header("Content-Type", "application/json").body(body).timeout(round(budget));
+    let first = crate::send_secret(client.post(&url)).header("Content-Type", "application/json").body(body).timeout(round(budget));
     let mut resp = match rpc_answer(first).await {
         Ok(resp) => resp,
         Err(true) => return json!({"error": "panel not open", "timed_out": true}),
@@ -387,7 +387,7 @@ async fn window_rpc(params: Value, budget: Duration) -> Value {
             return json!({"error": "timeout", "timed_out": true});
         }
         let id: String = rid.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
-        resp = match rpc_answer(client.get(format!("{url}?id={id}")).timeout(round(left))).await {
+        resp = match rpc_answer(crate::send_secret(client.get(format!("{url}?id={id}"))).timeout(round(left))).await {
             Ok(resp) => resp,
             Err(true) => json!({"pending": true, "request_id": rid}),
             Err(false) => return json!({"error": "panel not open"}),
@@ -504,8 +504,7 @@ async fn ducky_walkthrough_run(args: Value) -> Value {
 /// `POST` one panel call to the page server and parse its answer.
 async fn page_call(method: &str, body: String) -> Result<Value, String> {
     let port = crate::workflows::nodes::files::page_port(&crate::app_data_dir());
-    let reply = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{port}/__panel_api/{method}"))
+    let reply = crate::send_secret(reqwest::Client::new().post(format!("http://127.0.0.1:{port}/__panel_api/{method}")))
         .header("Content-Type", "application/json")
         .body(body)
         .timeout(Duration::from_secs(15))
@@ -559,6 +558,20 @@ async fn ducky_i18n_set_language(args: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    /// Every request these files make to Ducky's own ports (the page server, the window
+    /// process, the shell) goes through `crate::send_secret` (S2.5d): a request built any
+    /// other way would get the guard's 401 once it is on.
+    #[test]
+    fn backend_calls_to_its_own_ports_carry_the_secret() {
+        for (name, source, calls) in [("tools/panel/ui.rs", include_str!("ui.rs"), 3), ("port_window/shell.rs", include_str!("../../port_window/shell.rs"), 1)] {
+            let code: String = source.split("#[cfg(test)]").next().unwrap_or_default().to_string();
+            let wrapped = code.matches("crate::send_secret(").count();
+            let built = code.matches(".post(").count() + code.matches(".get(format!(").count();
+            assert_eq!(wrapped, calls, "{name}: requests wrapped in send_secret");
+            assert_eq!(built, calls, "{name}: every request built is a wrapped one");
+        }
+    }
 
     #[test]
     fn a_plugin_panel_runs_here_and_names_its_item() {

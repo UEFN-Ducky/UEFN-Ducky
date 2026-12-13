@@ -452,12 +452,27 @@ fn post(webview: &WebView, msg: &str) {
     let _ = webview.evaluate_script(&format!("window.__duckyPost&&window.__duckyPost({msg})"));
 }
 
+/// The port Ducky's page is served on, once the UI server is bound.
+static UI_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
+/// The init script that gives the page the launcher's local secret (S2.5): WKWebView and
+/// WebKitGTK can't add a header to the page's requests, so `remoteSocket.ts`
+/// `loadLocalSecret()` reads `window.__duckyLocalSecret` and sends it itself. It is set only
+/// when the document's origin is the UI port's own, so a pop-out or frame showing any other
+/// page (a sandbox's port) never sees it. Empty before the port is known.
+fn local_secret_script(port: Option<u16>, secret: &str) -> String {
+    let Some(port) = port.filter(|p| *p != 0) else { return String::new() };
+    let own = format!("[\"http://127.0.0.1:{port}\", \"http://localhost:{port}\"]");
+    format!("(function(){{if({own}.indexOf(location.origin)>=0){{Object.defineProperty(window,\"__duckyLocalSecret\",{{value:\"{secret}\"}});}}}})();")
+}
+
 /// The page in `window`: the main one (`wid` None) or pop-out `wid`, its calls tagged so.
 fn build_webview(window: &Window, url: &str, wid: Option<String>, proxy: EventLoopProxy<UserEvent>) -> wry::Result<WebView> {
     let drops = proxy.clone();
     let builder = wry::WebViewBuilder::new()
         .with_url(url)
         .with_devtools(true)
+        .with_initialization_script(local_secret_script(UI_PORT.get().copied(), server::local_secret()))
         .with_initialization_script(WRY_ADAPTER_JS)
         .with_initialization_script(shim::SHIM_JS)
         .with_ipc_handler(move |req: wry::http::Request<String>| {
@@ -504,6 +519,7 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
     let wanted = server::port::pick_panel_port(&app_data).ui_port();
     let server = server::Server::bind_ui(wanted, dist, server::DEFAULT_HOLD, server::PORT_WAIT).map_err(|e| format!("UI port {wanted}: {e}"))?;
     let port = server.addr().port();
+    let _ = UI_PORT.set(port);
     if let Some(own) = start::web_dist(&anchor_exe(&launcher)) {
         server.fallback_root(own);
     }
@@ -590,5 +606,15 @@ mod tests {
     fn the_adapter_runs_before_the_shim_and_feeds_it() {
         assert!(WRY_ADAPTER_JS.contains("window.ipc.postMessage") && WRY_ADAPTER_JS.contains("__duckyPost"));
         assert!(shim::SHIM_JS.contains("window.chrome && window.chrome.webview"));
+    }
+
+    #[test]
+    fn the_window_gives_the_page_the_secret_for_its_own_origin_only() {
+        let script = local_secret_script(Some(4199), "ab12");
+        assert!(script.contains("\"http://127.0.0.1:4199\"") && script.contains("\"http://localhost:4199\""), "{script}");
+        assert!(script.contains("indexOf(location.origin)>=0") && script.contains("__duckyLocalSecret") && script.contains("\"ab12\""), "{script}");
+        // No port yet, or port 0: no script, so no page gets it.
+        assert_eq!(local_secret_script(None, "ab12"), "");
+        assert_eq!(local_secret_script(Some(0), "ab12"), "");
     }
 }

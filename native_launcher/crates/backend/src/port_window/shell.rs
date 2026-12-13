@@ -31,8 +31,7 @@ pub fn shell_base() -> String {
 
 /// `method` run by the shell with `args` (by name): its result, or its refusal.
 pub async fn forward(method: &'static str, args: Fields) -> Result<Value, String> {
-    let sent = CLIENT
-        .post(format!("{}/__panel_api/{method}", shell_base()))
+    let sent = crate::send_secret(CLIENT.post(format!("{}/__panel_api/{method}", shell_base())))
         .header("Content-Type", "application/json")
         .body(json!({"args": args}).to_string())
         .timeout(WAIT)
