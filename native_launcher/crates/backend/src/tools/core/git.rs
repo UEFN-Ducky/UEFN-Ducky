@@ -59,6 +59,13 @@ fn git_argv(cmd: &str, args: &[String]) -> Vec<String> {
     argv
 }
 
+/// Positions in [`git_argv`] holding an absolute PC path (an agent's pathspec): a VM sandbox's
+/// box maps them to its own paths. The folder itself is the `cwd`, never an argument.
+/// ponytail: `--opt=<path>` forms stay as written.
+fn host_paths(git_args: &[String]) -> Vec<usize> {
+    git_args.iter().enumerate().skip(4).filter(|(_, a)| std::path::Path::new(a.as_str()).is_absolute()).map(|(i, _)| i).collect()
+}
+
 /// Python's `s[:n]` on characters.
 fn chars(text: &str, n: usize) -> &str {
     text.char_indices().nth(n).map_or(text, |(i, _)| &text[..i])
@@ -85,11 +92,11 @@ async fn git(access: Access, args: Value) -> Result<String, String> {
     let path = args.get("path").filter(|v| crate::store::pyjson::truthy(v)).map(pystr).unwrap_or_else(|| ".".into());
     let git_args = git_argv(&cmd, &argv);
     // In a sandbox folder the walled code owns .git/config and the hooks: git runs inside the
-    // walls there, or not at all (the fix is the answer).
+    // walls there (a VM sandbox's in its box), or not at all (the fix is the answer).
     let resolved = tokio::task::spawn_blocking(move || {
         let cwd = access.resolve(&path)?;
         let cwd = if cwd.is_file() { cwd.parent().map(|p| p.to_path_buf()).unwrap_or(cwd) } else { cwd };
-        crate::sandbox::walls::wrapper::tokio_command("git", &git_args, &cwd)
+        crate::sandbox::walls::git_command::tokio_command("git", &git_args, &cwd, &host_paths(&git_args))
     });
     let mut command = resolved.await.map_err(|e| e.to_string())??;
     command
@@ -194,6 +201,35 @@ mod tests {
             let cmd = wrapper::command("git", &argv[1..], &std::env::temp_dir()).unwrap();
             assert_eq!(cmd.get_program(), "git");
             assert_eq!(cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(), argv[1..]);
+        }
+
+        #[test]
+        fn workspace_git_in_a_vm_sandbox_runs_in_its_box() {
+            use crate::sandbox::walls::git_command::vm_argv;
+            let sandbox = Path::new("/data/sandboxes/chat-1");
+            let cwd = sandbox.join("work").join("repo");
+            let file = cwd.join("src").join("a.rs").to_string_lossy().into_owned();
+            let args = super::super::git_argv("diff", &["--stat".to_string(), "--".into(), file.clone()]);
+            let at = super::super::host_paths(&args);
+            if Path::new(&file).is_absolute() {
+                assert_eq!(at, [args.len() - 1], "only the agent's absolute pathspec");
+            }
+            let argv = vm_argv("ducky-chat-1", sandbox, &cwd, "git", &args, &at, &[]).unwrap();
+            assert_eq!(argv[..4], ["podman", "exec", "-w", "/sandbox/work/repo"]);
+            assert_eq!(argv[4..10], ["ducky-chat-1", "git", "-c", "core.quotepath=off", "--no-pager", "diff"]);
+            if !at.is_empty() {
+                assert_eq!(argv.last().unwrap(), "/sandbox/work/repo/src/a.rs");
+            }
+        }
+
+        #[test]
+        fn outside_a_sandbox_the_launch_is_unchanged() {
+            let args = super::super::git_argv("log", &["--oneline".to_string(), "-5".into()]);
+            let cmd = crate::sandbox::walls::git_command::command("git", &args, &std::env::temp_dir(), &super::super::host_paths(&args)).unwrap();
+            assert_eq!(cmd.get_program(), "git");
+            assert_eq!(cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(), args);
+            assert_eq!(cmd.get_current_dir(), Some(std::env::temp_dir().as_path()));
+            assert!(super::super::host_paths(&args).is_empty(), "no PC paths in these arguments");
         }
 
         #[test]
