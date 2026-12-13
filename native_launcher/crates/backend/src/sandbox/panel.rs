@@ -269,6 +269,8 @@ pub const SERVED: &[&str] = &[
     "walls_update_wsl",
     "wsl_open_settings",
     "walls_allow_apparmor",
+    "sandbox_vm_remove",
+    "sandbox_checks",
     "sandbox_change_compare",
     "sandbox_change_propose",
     "sandbox_change_apply",
@@ -284,8 +286,6 @@ pub const SERVED_ELSEWHERE: &[&str] = &["walls_allow_local"];
 pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_settings_get", "no panel arm over settings::load (sandbox/panel.rs over sandbox/settings.rs)"),
     ("sandbox_settings_set", "no whole-settings save with a generation check (sandbox/settings.rs)"),
-    ("sandbox_vm_remove", "cli::read_vm_facts is private, so the panel can't read the facts the CLI removal uses (make it pub in cli.rs); panel.rs vm_remove_answer is ready"),
-    ("sandbox_checks", "check.rs keeps its check jobs private: no `check::recent() -> Vec<String>` (ids, newest first) to list past checks (sandbox/check.rs); panel.rs checks_from is ready"),
     ("sandbox_terminals", "no per-row terminal list in terminals::manager (terminals/manager.rs)"),
     ("sandbox_stop_container", "no panel adapter over containers::stop with the chat (sandbox/containers.rs)"),
     ("sandbox_transfer", "no PC-to-container file copy: inspect.rs only copies out (sandbox/inspect.rs)"),
@@ -563,6 +563,18 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             }
             "sandbox_check" => ok(check::sandbox_check(&Value::Object(args))),
             "sandbox_check_result" => ok(check::sandbox_check_result(&Value::Object(args))),
+            // A read of the job list: starts no check and never reaches the VM.
+            "sandbox_checks" => {
+                let mut results: Vec<Value> = check::recent().iter().map(|id| check::sandbox_check_result(&json!({"id": id}))).collect();
+                results.reverse(); // `checks_from` takes them oldest first
+                checks_from(&results)
+            }
+            // `builtin` is only reached by a local caller, and the name is no agent tool.
+            "sandbox_vm_remove" => tokio::task::spawn_blocking(|| {
+                local_only(true, "remove the sandbox VM", || vm_remove_answer(&crate::cli::read_vm_facts(), crate::sandbox::vm::uninstall::run_program, remove_tree))
+            })
+            .await
+            .unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
             "sandbox_rules" => {
                 // `level()` may run the walls' self-test once: off the async threads.
                 tokio::task::spawn_blocking(move || {
@@ -597,6 +609,20 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             _ => unsupported(name),
         }
     })
+}
+
+/// A change only the person's own click on this PC may make (`this_pc`, the check
+/// `wsl::LocalClick` holds): an agent or remote caller is refused and `run` never starts.
+fn local_only(this_pc: bool, what: &str, run: impl FnOnce() -> Value) -> Value {
+    match crate::sandbox::wsl::LocalClick::from_panel(this_pc) {
+        Ok(_) => run(),
+        Err(_) => refusal("forbidden", format!("Only your own click in Ducky on this PC can {what}; nothing ran."), None),
+    }
+}
+
+#[allow(clippy::disallowed_methods)] // sync: the VM removal runs inside spawn_blocking
+fn remove_tree(dir: &Path) -> std::io::Result<()> {
+    std::fs::remove_dir_all(dir)
 }
 
 /// `walls_allow_apparmor` (S5.4): `{ok, message}` or `{ok: false, error}`. It asks for admin
@@ -1848,7 +1874,6 @@ fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
 /// `uninstall::remove_everything`). Saved volumes with no verified recovery copy, running
 /// work or an unconfirmed machine refuse it before anything runs; the page sends no
 /// confirmation that could override that.
-#[cfg_attr(not(test), allow(dead_code))]
 fn vm_remove_answer(facts: &crate::cli::VmFacts, run: impl FnMut(&Path, &[String], &[(String, String)]) -> Result<(), String>, remove_dir: impl FnMut(&Path) -> std::io::Result<()>) -> Value {
     use crate::sandbox::vm::uninstall;
     let (place, blockers) = crate::cli::vm_removal(facts);
@@ -1919,7 +1944,6 @@ fn diagnostic_answer(store: &crate::sandbox::events::Store, rows: &[Row], asking
 
 /// `sandbox_checks`: `{checks: SandboxCheck[]}` from `sandbox_check_result` answers (oldest
 /// first): the newest check's lines first.
-#[cfg_attr(not(test), allow(dead_code))]
 fn checks_from(results: &[Value]) -> Value {
     let checks: Vec<Value> = results
         .iter()
@@ -3410,6 +3434,34 @@ mod tests {
             Ok(())
         }, |_| Ok(()));
         assert!(ran > 0 && out["ok"] == true, "{out}");
+    }
+
+    #[tokio::test]
+    async fn an_agent_or_remote_caller_cannot_remove_the_vm() {
+        let out = local_only(false, "remove the sandbox VM", || panic!("the removal ran for an agent"));
+        assert_eq!(out["code"], "forbidden", "{out}");
+        assert!(out["error"].as_str().is_some_and(|e| e.contains("remove the sandbox VM") && e.ends_with("nothing ran.")), "{out}");
+        let out = call_in(&Services::builtin(), api(), "sandbox_vm_remove", Fields::new(), Caller::Remote).await;
+        assert_eq!(out["code"], "forbidden", "{out}");
+        // A local click reaches the removal with the facts the CLI reads; its refusals pass through.
+        let arm = body_of("builtin");
+        assert!(arm.contains("local_only(true, \"remove the sandbox VM\", || vm_remove_answer(&crate::cli::read_vm_facts(),"), "the arm is gated and reads the CLI's facts");
+        let stayed = local_only(true, "remove the sandbox VM", || vm_remove_answer(&vm_facts(true, &["shop_db"]), |_, _, _| panic!("nothing runs"), |_| panic!("nothing deleted")));
+        assert_eq!(stayed["error"], "1 volume with data would be lost: shop_db", "{stayed}");
+        assert!(SERVED.contains(&"sandbox_vm_remove") && !UNSERVED.iter().any(|(name, _)| *name == "sandbox_vm_remove"));
+    }
+
+    #[tokio::test]
+    async fn past_checks_are_served_from_the_job_list() {
+        assert_eq!(checks_from(&[]), json!({"ok": true, "checks": []}));
+        let out = builtin(api(), "sandbox_checks", Fields::new()).await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert!(out["checks"].is_array(), "{out}");
+        let arm = body_of("builtin");
+        let arm = &arm[arm.find("\"sandbox_checks\" =>").expect("the arm")..];
+        let arm = &arm[..arm.find("\"sandbox_vm_remove\"").expect("the next arm")];
+        assert!(arm.contains("check::recent()") && arm.contains("results.reverse()"), "newest-first ids are handed over oldest first");
+        assert!(!arm.contains("sandbox_check("), "listing starts no check");
     }
 
     #[tokio::test]
