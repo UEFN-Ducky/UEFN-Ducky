@@ -7,21 +7,29 @@
 //! There is no unwalled fallback: a sandbox run with no registered adapter for this OS
 //! is refused ([`adapter_for`]), and a failed native self-test picks Ducky's Linux VM only
 //! when every VM requirement holds ([`select`]), else [`Level::Missing`] with the fix.
+//!
+//! [`connect`] plugs the walls into everything that starts a program in a sandbox folder
+//! (programs, MCP sessions, terminals, the relay) and hands [`rules`] to the wrapper; call it
+//! once at startup. Until then every sandbox path is refused with `wrapper::NO_RULES`.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-// The implementation modules. Each stays gated until its owner's file is on main and the
-// wall-link step registers it here (a gated `mod` is never looked up, so main builds).
-#[cfg(any())]
-mod policy; // to_json / from_json / MXC request / policy_for (S2.4)
-#[cfg(any())]
-mod quote; // MXC commandLine quoting (S2.4, S2.6)
-#[cfg(any())]
-mod level; // the real native self-test feeding `select` (S2.9)
-#[cfg(any())]
-mod wrapper; // wrap / for_path / command / tokio_command (S2.9)
+// Every file under `walls/` is one of these; `every_walls_file_is_a_declared_module` checks.
+pub mod bwrap; // the AppImage's bubblewrap first on MXC's PATH (S5.3)
 pub mod denials; // what a traced run's walls denied (S3.9)
+pub mod environment; // secrets out of the walled child's environment (S2.7)
+pub mod git; // a sandbox's worktree grants (S3.2)
+pub mod handles; // only stdio passes into the walls (S2.10)
+pub mod helper; // the `sandbox-exec` helper (S2.3)
+pub mod level; // this machine's level and its self-test (S2.2)
+pub mod linux; // Linux rules (S5.1)
+pub mod macos; // macOS rules (S4.1)
+pub mod policy; // rules JSON and the MXC request (S2.4)
+pub mod quote; // MXC commandLine quoting (S2.6)
+pub mod toolchains; // read-only toolchain grants (S2.8)
+pub mod windows; // Windows rules (S3.1)
+pub mod wrapper; // one wrapper decision for every start (S2.9)
 
 /// The rules format this build reads and writes. A policy with any other `v` is refused.
 pub const POLICY_VERSION: u32 = 1;
@@ -209,9 +217,16 @@ pub trait Adapter: Send + Sync {
     fn wrap(&self, cmd: &CommandSpec, inherit: &Inherit, policy: &Policy) -> Result<WrapSpec, String>;
 }
 
-/// The production adapters. Empty until wall-link registers the platform modules, so
-/// every sandbox run is refused until then. Private: only the test harness can fake one.
-static REGISTERED: &[&(dyn Adapter)] = &[];
+/// The production adapters: this host's own walls only. Private: only the test harness can
+/// fake one, and an OS with no entry refuses every sandbox run.
+#[cfg(target_os = "windows")]
+static REGISTERED: &[&dyn Adapter] = &[&Native(Os::Windows)];
+#[cfg(target_os = "macos")]
+static REGISTERED: &[&dyn Adapter] = &[&Native(Os::Mac)];
+#[cfg(target_os = "linux")]
+static REGISTERED: &[&dyn Adapter] = &[&Native(Os::Linux)];
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+static REGISTERED: &[&dyn Adapter] = &[];
 
 /// The registered adapter for `os`, or a refusal.
 pub fn adapter_for(os: Os) -> Result<&'static dyn Adapter, String> {
@@ -224,6 +239,205 @@ fn adapter_in<'a>(registry: &[&'a dyn Adapter], os: Os) -> Result<&'a dyn Adapte
         .copied()
         .find(|a| a.os() == os)
         .ok_or_else(|| format!("no sandbox walls are registered for {os:?}; sandbox runs are refused"))
+}
+
+// ---- the production walls ------------------------------------------------------------------
+
+/// The OS's own walls through MXC: Windows ProcessContainer, macOS Seatbelt, Linux bubblewrap.
+struct Native(Os);
+
+impl Adapter for Native {
+    fn os(&self) -> Os {
+        self.0
+    }
+
+    /// The request-aware probe: our real request for `policy` must build, and MXC must say
+    /// this host can hold it. `level` then runs one walled no-op through the helper.
+    fn probe(&self, policy: &Policy) -> Result<(), String> {
+        let dir = policy.rw.first().cloned().unwrap_or_else(std::env::temp_dir);
+        let req = policy::request(self.0, policy, &level::no_op(self.0, &dir))?;
+        host_probe(self.0, &req)
+    }
+
+    /// `<this exe> sandbox-exec -- program args…` with the rules; a policy that won't load or
+    /// build a request is refused here, before anything is spawned.
+    fn wrap(&self, cmd: &CommandSpec, inherit: &Inherit, policy: &Policy) -> Result<WrapSpec, String> {
+        policy::to_json(policy)?;
+        policy::request(self.0, policy, cmd)?;
+        let exe = std::env::current_exe().map_err(|e| format!("Ducky could not find its own program: {e}"))?;
+        let mut argv = vec![cmd.program.display().to_string()];
+        argv.extend(cmd.args.iter().cloned());
+        let wrapper = wrapper::Wrapper { exe, policy: policy.clone() };
+        Ok(wrapper.wrap(&argv, &inherit.env_keep, inherit.pidfile.clone(), inherit.trace))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn host_probe(_os: Os, req: &mxc_sdk::v1::ContainerRequest) -> Result<(), String> {
+    let out = mxc_sdk::v1::probe(Some(req)).map_err(|e| e.to_string())?;
+    windows_verdict(out.tier, out.error.as_deref())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn host_probe(os: Os, _req: &mxc_sdk::v1::ContainerRequest) -> Result<(), String> {
+    // MXC's request probe is ProcessContainer-only; elsewhere it lists the backends this host
+    // runs and the self-test's real launch validates the request.
+    let names: Vec<String> = mxc_sdk::v1::available_backends().into_iter().map(|b| b.backend).collect();
+    let bundled = os == Os::Linux && bwrap::bundled().and_then(|b| bwrap::bwrap_dir(false, &b)).is_some();
+    backend_verdict(os, &names, bundled, &std::fs::read_to_string("/etc/os-release").unwrap_or_default())
+}
+
+/// ProcessContainer serves the request when MXC names a tier and no error.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_verdict(tier: Option<&str>, error: Option<&str>) -> Result<(), String> {
+    match (tier, error.map(str::trim).filter(|e| !e.is_empty())) {
+        (_, Some(error)) => Err(error.to_string()),
+        (Some(_), None) => Ok(()),
+        (None, None) => Err("ProcessContainer can't hold these rules on this PC".into()),
+    }
+}
+
+/// The host runs `os`'s backend, or (Linux) the AppImage brings its own bwrap, which the
+/// helper puts first on MXC's PATH (S5.3). Else the fix for that OS.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn backend_verdict(os: Os, available: &[String], bundled_bwrap: bool, os_release: &str) -> Result<(), String> {
+    if available.iter().any(|b| b == level::backend(os)) || (os == Os::Linux && bundled_bwrap) {
+        return Ok(());
+    }
+    Err(match os {
+        Os::Linux => linux::linux_reason("bubblewrap (bwrap) is not installed", os_release),
+        Os::Mac => macos::NEEDS_MACOS_15.to_string(),
+        Os::Windows => level::WINDOWS_FIX.to_string(),
+    })
+}
+
+// ---- one chat's rules ----------------------------------------------------------------------
+
+/// The person's real profile, as Ducky itself sees it (never a sandbox's redirected one).
+fn real_profile() -> Result<toolchains::Profile, String> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .ok_or("Ducky could not find your home folder, so sandbox runs are refused.")?;
+    Ok(toolchains::Profile { home, appdata: var("APPDATA"), local_appdata: var("LOCALAPPDATA") })
+}
+
+/// `owner`'s rules on this host: what [`connect`] hands `wrapper::connect_rules`. Rebuilt on
+/// every call (a new worktree changes them); starts no process.
+pub fn rules(owner: &str) -> Result<Policy, String> {
+    let os = Os::host().ok_or_else(|| level::NO_WALLS_OS.to_string())?;
+    let sandbox = super::paths::sandbox_dir(owner, false)?;
+    let profile = real_profile()?;
+    let path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    // ponytail: no `found` folders (MXC's available_tools_policy) yet; PATH and known homes cover the usual toolchains.
+    let tools = toolchains::toolchain_grants(os, &path, &profile, &[], &[super::paths::root()], |p| p.exists());
+    // ponytail: `sandbox/local_servers.rs` is not a declared module yet, so the person's Allow
+    // can't be read: Windows loopback stays closed (the stricter side) until it is.
+    rules_in(os, &sandbox, &profile.home, &tools, owner, false, git::git_paths(&sandbox))
+}
+
+/// [`rules`] with every input given: the OS branch, plus that sandbox's git grants. The build
+/// folder grant is each branch's `paths::build_folder(sandbox)` (S3.11).
+pub fn rules_in(
+    os: Os,
+    sandbox: &Path,
+    home: &Path,
+    toolchains: &[PathBuf],
+    owner: &str,
+    local_servers: bool,
+    git: git::GitPaths,
+) -> Result<Policy, String> {
+    let container = policy::container_name(owner, level::backend(os));
+    let mut p = match os {
+        Os::Windows => windows::win_rules(sandbox, home, toolchains, &container, local_servers),
+        Os::Mac => macos::mac_rules(sandbox, home, toolchains, &container),
+        Os::Linux => linux::linux_rules(sandbox, home, toolchains, &container),
+    };
+    for dir in git.rw {
+        if !p.rw.contains(&dir) {
+            p.rw.push(dir);
+        }
+    }
+    for dir in git.ro {
+        if !p.ro.contains(&dir) {
+            p.ro.push(dir);
+        }
+    }
+    // Too big for the rules variable: refuse now, not inside the helper.
+    policy::to_json(&p)?;
+    Ok(p)
+}
+
+// ---- connecting the walls at startup -------------------------------------------------------
+
+/// Answered for a terminal when the walls live in the VM but no VM box starter is connected.
+pub const NO_VM_BOX: &str = "Ducky's Linux VM can't start this sandbox's terminal yet; sandbox runs are refused.";
+
+/// Plug the walls into everything that starts a program in a sandbox folder. Call once at
+/// startup, before any sandbox call; a second call changes nothing.
+pub fn connect() {
+    wrapper::connect_rules(rules);
+    super::programs::connect_walls(programs_walls);
+    super::mcp::mcp_session::connect_walls(mcp_walls);
+    super::relay::connect_walls(relay_walls);
+    crate::terminals::manager::connect_walls(crate::terminals::manager::WallsLink {
+        level: this_level,
+        wrap: terminal_wrap,
+        vm_box: no_vm_box,
+    });
+}
+
+fn this_level() -> Level {
+    level::level().to_select()
+}
+
+fn programs_walls(cwd: &Path, argv: &[String], env_keep: &[String], pidfile: &Path) -> Option<Result<Wrap, String>> {
+    match wrapper::for_path(cwd) {
+        Ok(None) => None,
+        Ok(Some(w)) => Some(Ok(w.wrap(argv, env_keep, Some(pidfile.to_path_buf()), false))),
+        Err(fix) => Some(Err(fix)),
+    }
+}
+
+fn mcp_walls(
+    workdir: &Path,
+    launch: super::mcp::mcp_session::Launch,
+    env_keep: &[String],
+) -> Option<Result<super::mcp::mcp_session::Launch, String>> {
+    let wrapped = wrapper::for_launch(workdir, &launch.program, &launch.args, env_keep)?;
+    Some(wrapped.map(|w| mcp_launch(launch, w)))
+}
+
+/// The wrapped launch, keeping the variables the session already added.
+fn mcp_launch(launch: super::mcp::mcp_session::Launch, w: Wrap) -> super::mcp::mcp_session::Launch {
+    super::mcp::mcp_session::Launch { program: w.program, args: w.args, env: launch.env.into_iter().chain(w.env).collect() }
+}
+
+fn terminal_wrap(workdir: &Path, argv: &[String], env_keep: &[String]) -> Result<Wrap, String> {
+    wrapper::for_path(workdir)?.map(|w| w.wrap(argv, env_keep, None, false)).ok_or_else(|| wrapper::NO_RULES.to_string())
+}
+
+// ponytail: refuses until the VM owner (S6.5) has a `vm_box` to connect; Vm only arises once
+// S6.4 connects its readiness check, so native terminals are unaffected.
+fn no_vm_box(_conv_id: &str, _sandbox: &Path) -> Result<super::vm::guest::BoxReady, String> {
+    Err(NO_VM_BOX.to_string())
+}
+
+fn relay_walls(conv_id: &str) -> Result<super::relay::Walls, String> {
+    relay_walls_in(level::level(), || rules(conv_id).map(|p| p.loopback))
+}
+
+/// The relay's view of a chat's walls for `level`; `loopback` reads its rules when native.
+fn relay_walls_in(
+    level: &level::Level,
+    loopback: impl FnOnce() -> Result<Loopback, String>,
+) -> Result<super::relay::Walls, String> {
+    use super::relay::Walls;
+    Ok(match level {
+        level::Level::Off => Walls::Off,
+        level::Level::Vm => Walls::Vm,
+        level::Level::Missing(why) => return Err(why.clone()),
+        level::Level::Native(_) => Walls::Native { loopback_open: loopback()? == Loopback::Open },
+    })
 }
 
 /// Owned fixtures for every wall author's tests.
@@ -338,9 +552,10 @@ mod tests {
     }
 
     #[test]
-    fn with_no_registered_adapter_a_sandbox_run_is_refused() {
+    fn each_host_registers_only_its_own_walls() {
+        let host = Os::host();
         for os in [Os::Windows, Os::Mac, Os::Linux] {
-            assert!(adapter_for(os).is_err());
+            assert_eq!(adapter_for(os).is_ok(), host == Some(os), "{os:?} on {host:?}");
         }
         let linux = Fake(Os::Linux, Ok(()));
         let registry: [&dyn Adapter; 1] = [&linux];
@@ -385,5 +600,142 @@ mod tests {
     fn a_failed_probe_refuses_the_wrap() {
         let broken = Fake(Os::Mac, Err("seatbelt refused the profile".into()));
         assert!(broken.wrap(&command(), &Inherit::default(), &policy()).is_err());
+    }
+
+    // ---- wall-link: the production walls ----
+
+    const OS_ALL: [Os; 3] = [Os::Windows, Os::Mac, Os::Linux];
+    const UBUNTU: &str = "ID=ubuntu\nID_LIKE=debian\n";
+
+    #[test]
+    fn every_walls_file_is_a_declared_module() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sandbox/walls");
+        let source = include_str!("walls.rs");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            assert!(source.contains(&format!("\npub mod {stem};")), "walls/{stem}.rs is never compiled: declare `pub mod {stem};`");
+            seen += 1;
+        }
+        assert!(seen >= 14, "only {seen} files under walls/");
+        assert!(!source.contains(&["#[cfg(", "any())]"].concat()), "no gated module is left");
+    }
+
+    #[test]
+    fn a_native_wrap_goes_through_this_exe_and_the_helper() {
+        let inherit = Inherit { env_keep: vec!["NODE_OPTIONS".into()], pidfile: Some("/sbx/logs/a.pid".into()), trace: true };
+        for os in OS_ALL {
+            let w = Native(os).wrap(&command(), &inherit, &policy()).unwrap();
+            assert_eq!(w.program, std::env::current_exe().unwrap(), "{os:?}");
+            assert_eq!(w.args, ["sandbox-exec", "--", "git", "status"]);
+            assert_eq!(w.env[0].0, wrapper::POLICY_ENV);
+            let carried = policy::from_json(&w.env[0].1).unwrap();
+            assert!(carried.env_keep.contains(&"NODE_OPTIONS".to_string()));
+            assert_eq!(carried.pidfile, Some(PathBuf::from("/sbx/logs/a.pid")));
+            assert!(carried.trace);
+        }
+    }
+
+    #[test]
+    fn a_failed_policy_load_refuses_before_spawning() {
+        for os in OS_ALL {
+            let old = Policy { v: 2, ..policy() };
+            assert!(Native(os).wrap(&command(), &Inherit::default(), &old).unwrap_err().contains("version 2"));
+            let huge = Policy { ro: (0..3000).map(|i| PathBuf::from(format!("/tools/{i:05}"))).collect(), ..policy() };
+            assert_eq!(Native(os).wrap(&command(), &Inherit::default(), &huge).unwrap_err(), "too many folders in the sandbox rules");
+        }
+        // Windows: open loopback with port blocks can't hold, so it is refused, never half-walled.
+        let ports = Policy { loopback: Loopback::Open, deny_ports: vec![445], ..policy() };
+        assert!(Native(Os::Windows).wrap(&command(), &Inherit::default(), &ports).is_err());
+    }
+
+    #[test]
+    fn each_host_probe_names_its_fix() {
+        assert_eq!(windows_verdict(Some("base-container"), None), Ok(()));
+        assert_eq!(windows_verdict(Some("base-container"), Some("deniedPaths unsupported")), Err("deniedPaths unsupported".into()));
+        assert!(windows_verdict(None, None).is_err());
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(backend_verdict(Os::Mac, &names(&["seatbelt"]), false, ""), Ok(()));
+        assert_eq!(backend_verdict(Os::Linux, &names(&["bubblewrap", "lxc"]), false, UBUNTU), Ok(()));
+        assert_eq!(backend_verdict(Os::Windows, &names(&["processcontainer"]), false, ""), Ok(()));
+    }
+
+    #[test]
+    fn unsupported_containment_is_refused_with_the_fix() {
+        let lxc = vec!["lxc".to_string()];
+        assert_eq!(backend_verdict(Os::Mac, &[], false, ""), Err(macos::NEEDS_MACOS_15.into()));
+        assert_eq!(backend_verdict(Os::Windows, &lxc, false, ""), Err(level::WINDOWS_FIX.into()));
+        let linux = backend_verdict(Os::Linux, &lxc, false, UBUNTU).unwrap_err();
+        assert!(linux.contains("sudo apt install bubblewrap"), "{linux}");
+        // Another OS's backend never counts.
+        assert!(backend_verdict(Os::Mac, &["bubblewrap".to_string()], true, "").is_err());
+    }
+
+    #[test]
+    fn the_bundled_bwrap_goes_first_on_the_path() {
+        // No system bwrap but the AppImage's: the probe passes and leaves it to the self-test.
+        assert_eq!(backend_verdict(Os::Linux, &[], true, UBUNTU), Ok(()));
+        let bundled = PathBuf::from("/app/bwrap");
+        let path = bwrap::path_first(&bundled, Some(std::ffi::OsStr::new("/usr/bin:/bin")));
+        assert_eq!(std::env::split_paths(&path).next(), Some(bundled.clone()));
+        assert_eq!(bwrap::bwrap_dir(true, &bundled), None, "the PC's own bwrap wins");
+        let helper = include_str!("walls/helper.rs");
+        assert!(helper.contains("bundled_bwrap_first();"), "exec_main puts it first before MXC runs");
+    }
+
+    #[test]
+    fn helper_failure_or_no_guest_refuses_the_run() {
+        let failed = Err("sandbox walls: the helper exited with 125".to_string());
+        for os in OS_ALL {
+            let no_vm = level::level_in(true, os, &Ok(()), &failed, &VmReq::default(), None);
+            assert!(matches!(no_vm, level::Level::Missing(ref why) if why.contains("125")), "{os:?}: {no_vm:?}");
+            assert_eq!(level::level_in(true, os, &Ok(()), &failed, &vm_ready(), None), level::Level::Vm);
+            let probe = level::level_in(true, os, &Err("no backend".into()), &Err("not run".into()), &VmReq::default(), None);
+            assert!(matches!(probe, level::Level::Missing(_)));
+        }
+        assert_eq!(no_vm_box("chat", Path::new("/sbx")).unwrap_err(), NO_VM_BOX);
+    }
+
+    #[test]
+    fn the_rules_are_connected_at_startup() {
+        // `connect` hands `rules` to the wrapper; `rules_in` is all of it but the machine reads.
+        let sandbox = super::super::paths::root().join("walls-link-chat");
+        let home = PathBuf::from(if cfg!(windows) { r"C:\Users\p" } else { "/home/p" });
+        let extra = git::GitPaths { rw: vec![PathBuf::from("/repo/.git/objects")], ro: vec![PathBuf::from("/repo/.git")] };
+        for os in OS_ALL {
+            let p = rules_in(os, &sandbox, &home, &[], "walls-link-chat", false, extra.clone()).unwrap();
+            assert_eq!(p.container, policy::container_name("walls-link-chat", level::backend(os)));
+            assert!(p.rw.contains(&super::super::paths::build_folder(&sandbox)), "{os:?}: S3.11 build folder");
+            assert!(!p.rw.contains(&super::super::paths::cargo_target_root()), "{os:?}: never the shared target root");
+            assert!(p.rw.contains(&extra.rw[0]) && p.ro.contains(&extra.ro[0]), "{os:?}: git grants");
+            assert_eq!(p.windows, os == Os::Windows);
+        }
+        assert!(rules("not a chat id!").is_err(), "a bad owner is refused, never walled with empty rules");
+        let source = include_str!("walls.rs");
+        for hook in ["wrapper::connect_rules(rules)", "programs::connect_walls(", "mcp_session::connect_walls(", "relay::connect_walls(", "manager::connect_walls("] {
+            assert!(source.contains(hook), "connect() misses {hook}");
+        }
+    }
+
+    #[test]
+    fn the_relay_and_mcp_hooks_follow_the_level() {
+        use super::super::relay::Walls;
+        let open = || Ok(Loopback::Open);
+        assert_eq!(relay_walls_in(&level::Level::Native("seatbelt"), open), Ok(Walls::Native { loopback_open: true }));
+        assert_eq!(relay_walls_in(&level::Level::Native("bubblewrap"), || Ok(Loopback::Closed)), Ok(Walls::Native { loopback_open: false }));
+        assert_eq!(relay_walls_in(&level::Level::Vm, open), Ok(Walls::Vm));
+        assert_eq!(relay_walls_in(&level::Level::Off, open), Ok(Walls::Off));
+        assert_eq!(relay_walls_in(&level::Level::Missing("fix".into()), open), Err("fix".into()));
+        assert!(relay_walls_in(&level::Level::Native("seatbelt"), || Err(wrapper::NO_RULES.into())).is_err());
+
+        let launch = super::super::mcp::mcp_session::Launch { program: "node".into(), args: vec!["s.js".into()], env: vec![("A".into(), "1".into())] };
+        let w = Wrap { program: "/ducky".into(), args: vec!["sandbox-exec".into(), "--".into(), "node".into(), "s.js".into()], env: vec![(wrapper::POLICY_ENV.into(), "{}".into())] };
+        let got = mcp_launch(launch, w);
+        assert_eq!(got.program, PathBuf::from("/ducky"));
+        assert_eq!(got.env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["A", wrapper::POLICY_ENV]);
     }
 }
