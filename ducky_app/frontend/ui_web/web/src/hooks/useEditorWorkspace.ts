@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef } from "react";
 import type { ChatTab, EditorTab, EditorLayoutState, EditorWorkspaceSnapshot, FocusWindowSnapshot } from "../types/panel";
 import { changesTabId, isLegacyWorkflowsTabId, workflowsTabId } from "../types/panel";
 import { getApi } from "./usePanelApi";
+import { SANDBOX_TAB_KIND, sandboxTabId } from "../navigation/openSandboxTab";
 import { subscribeAgentEvents } from "./useAgentEventBus";
 import { collectTabIds, createDefaultLayout, repairLayout } from "../utils/editorLayoutOps";
 
@@ -98,7 +99,7 @@ async function existingSnapshotFiles(snapshot: EditorWorkspaceSnapshot, cancelle
   return existing;
 }
 
-function validateSnapshot(
+export function validateSnapshot(
   snapshot: EditorWorkspaceSnapshot,
   allChats: ChatTab[],
   existingFiles: Set<string>,
@@ -136,6 +137,10 @@ function validateSnapshot(
       // Older builds saved separate Automations and Pipelines tabs: both become Workflows.
       if (!openTabs.some((item) => item.id === workflowsTabId())) {
         openTabs.push({ id: workflowsTabId(), kind: "workflows", name: "Workflows" });
+      }
+    } else if (tab.kind === SANDBOX_TAB_KIND) {
+      if (!openTabs.some((item) => item.id === sandboxTabId())) {
+        openTabs.push({ id: sandboxTabId(), kind: SANDBOX_TAB_KIND, name: "Sandbox" });
       }
     } else if (tab.kind === "ducky-profile" && tab.path) {
       openTabs.push({

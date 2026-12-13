@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   SANDBOX_SELECT_EVENT,
+  SANDBOX_TAB_KIND,
   canOpenSandboxTab,
   registerOpenSandboxTab,
   requestOpenSandboxTab,
@@ -11,7 +12,10 @@ import {
 import { openPanelRoute } from "./openPanelRoute";
 
 const remote = vi.hoisted(() => ({ value: false }));
-vi.mock("../hooks/usePanelApi", () => ({ isRemote: () => remote.value }));
+vi.mock("../hooks/usePanelApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../hooks/usePanelApi")>()),
+  isRemote: () => remote.value,
+}));
 
 afterEach(() => {
   takeSandboxTarget();
@@ -58,6 +62,21 @@ describe("openSandboxTab", () => {
     expect(canOpenSandboxTab()).toBe(true);
     stop();
     expect(canOpenSandboxTab()).toBe(false);
+  });
+});
+
+describe("sandbox tab kind", () => {
+  it("a focus window parses and builds the tab", async () => {
+    const { focusIdToEditorTab, parseFocusId } = await import("../hooks/useFocusWindow");
+    expect(parseFocusId("sandbox:main")).toEqual({ kind: "sandbox" });
+    expect(focusIdToEditorTab("sandbox:main", "")).toEqual({ id: "sandbox:main", kind: "sandbox", name: "Sandbox" });
+  });
+
+  it("restores a sandbox tab once", async () => {
+    const { validateSnapshot } = await import("../hooks/useEditorWorkspace");
+    const tab = { id: "sandbox:main", kind: SANDBOX_TAB_KIND, name: "Sandbox" };
+    const { openTabs } = validateSnapshot({ openTabs: [tab, { ...tab }] } as Parameters<typeof validateSnapshot>[0], [], new Set());
+    expect(openTabs).toEqual([{ id: "sandbox:main", kind: "sandbox", name: "Sandbox" }]);
   });
 });
 

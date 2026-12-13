@@ -24,6 +24,7 @@ import {
   requestChatTranslateWalk,
 } from "../navigation/openTranslatedChat";
 import { openVerseTranslatedTab } from "../navigation/openVerseTranslatedTab";
+import { SANDBOX_TAB_KIND } from "../navigation/openSandboxTab";
 import {
   canVisualTranslateFile,
   isAutoTranslateChat,
@@ -124,6 +125,7 @@ export function EditorTabGlyph({ tab, diagnosticErrors = 0, diagnosticWarnings =
   if (tab.kind === "settings") return <Icons.Settings />;
   if (tab.kind === "changes") return <Icons.Diff />;
   if (tab.kind === "workflows") return <Icons.Workflow />;
+  if (tab.kind === SANDBOX_TAB_KIND) return <Icons.Grid />;
   if (tab.kind === "verse-translated") return <Icons.Globe />;
   if (tab.kind === "plugin") return pluginTabIcon(tab, pluginContrib);
   return <DuckyAvatar styleId={tab.duckyStyle} size={DUCKY_AVATAR_SIZES.tab} />;

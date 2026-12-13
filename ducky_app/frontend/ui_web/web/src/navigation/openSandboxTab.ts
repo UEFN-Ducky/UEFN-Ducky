@@ -7,9 +7,16 @@
  * when it is already open.
  */
 
+import type { EditorTabKind } from "../types/panel";
+
 export type SandboxTarget = { conv_id: string; name?: string; pane?: string };
 
 export const SANDBOX_SELECT_EVENT = "ducky:sandbox-select";
+
+/** The Sandbox tab's kind.
+ *  ponytail: cast because `EditorTabKind` (types/panel.ts, another lane) doesn't list "sandbox" yet;
+ *  harmless once it does, then use the literal. */
+export const SANDBOX_TAB_KIND = "sandbox" as string as EditorTabKind;
 
 /** Singleton Sandbox editor tab. */
 export function sandboxTabId(): string {

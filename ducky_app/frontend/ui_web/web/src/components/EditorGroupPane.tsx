@@ -19,6 +19,7 @@ import { dropZoneFromPointer } from "../utils/editorLayoutOps";
 import { getEditorTabDragData, getEditorTabGroupDragData, handleExternalTabDrop, isEditorTabDrag, markEditorTabDropped } from "../utils/editorTabDrag";
 import { useDragOverlayIdle } from "../hooks/useDragOverlayIdle";
 import { getApi } from "../hooks/usePanelApi";
+import { SANDBOX_TAB_KIND } from "../navigation/openSandboxTab";
 import { dragHasOsFiles, isChatAttachDropTarget, OPEN_EXTERNAL_TARGET } from "../utils/osFileDrag";
 import type { ChatTab, FolderItem } from "../types/panel";
 import {
@@ -369,6 +370,15 @@ export const EditorGroupPane = memo(function EditorGroupPane({
         <Suspense fallback={<p className="aw-empty-hint">Loading workflows…</p>}>
           <AutomationsView />
         </Suspense>
+      );
+    }
+    if (activeTab.kind === SANDBOX_TAB_KIND) {
+      // ponytail: empty view until SandboxView (S8.12+) lands; swap in its lazy import here then.
+      return (
+        <div className="aw-empty-hint">
+          <h2>Sandbox</h2>
+          <p>No sandboxes yet.</p>
+        </div>
       );
     }
     if (activeTab.kind === "plugin") {

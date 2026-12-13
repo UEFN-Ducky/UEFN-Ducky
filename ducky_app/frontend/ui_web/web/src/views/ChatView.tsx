@@ -57,6 +57,7 @@ import { registerShowChatComposer } from "../navigation/openChatComposer";
 import { registerOpenSettingsEditorTab } from "../navigation/openSettingsTab";
 import { registerOpenChangesTab } from "../navigation/openChangesTab";
 import { registerOpenWorkflowsTab } from "../navigation/openWorkflowsTab";
+import { SANDBOX_TAB_KIND, registerOpenSandboxTab, sandboxTabId } from "../navigation/openSandboxTab";
 import { registerOpenTerminalTab } from "../navigation/openTerminalTab";
 import { emitAppHook } from "../sfx/appHooks";
 import { registerOpenDiscordTab, setDiscordTabOpen } from "../navigation/openDiscordTab";
@@ -352,6 +353,17 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
   useEffect(() => {
     return registerOpenWorkflowsTab(openWorkflowsTab);
   }, [openWorkflowsTab]);
+
+  const openSandboxTab = useCallback(() => {
+    const id = sandboxTabId();
+    void openOrFocusTab(id, () =>
+      openBesideChat({ id, kind: SANDBOX_TAB_KIND, name: "Sandbox" }),
+    );
+  }, [openBesideChat]);
+
+  useEffect(() => {
+    return registerOpenSandboxTab(openSandboxTab);
+  }, [openSandboxTab]);
 
   const openDuckyProfileTab = useCallback(
     (req: { profileId: string; name: string; duckyStyle?: string }) => {
