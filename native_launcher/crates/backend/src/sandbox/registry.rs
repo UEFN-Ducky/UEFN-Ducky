@@ -15,8 +15,12 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde_json::{json, Value};
 
 use super::vm::names::{with_registry, REGISTRIES_CONF};
 use super::vm::run_image::{Resolved, Resolver, Unresolved};
@@ -287,11 +291,44 @@ impl Registry {
         format!("{} for {} → {}", Reference::parse(image).source(), self.platform, resolved.id)
     }
 
+    /// The grant for `registry/repository`, else the project's login for the registry host.
     fn grant(&self, owner: &OwnerKey, scope: &str) -> Result<Option<Secret>, String> {
-        match (self.project)(owner) {
-            Some(project) => self.vault.get(&grant_key(&project, scope)),
+        let Some(project) = (self.project)(owner) else { return Ok(None) };
+        if let Some(secret) = self.vault.get(&grant_key(&project, scope))? {
+            return Ok(Some(secret));
+        }
+        match scope.split_once('/') {
+            Some((host, _)) => self.vault.get(&grant_key(&project, host)),
             None => Ok(None),
         }
+    }
+
+    /// Whether `owner`'s project may pull `scope` (`registry/repository`): a store that
+    /// can't be read answers false.
+    pub fn has_grant(&self, owner: &OwnerKey, scope: &str) -> bool {
+        matches!(self.grant(owner, scope), Ok(Some(_)))
+    }
+
+    /// The Images page's Connect: a login for the `registry` host, for `project` only.
+    /// Answers the page's `connection`; the secret is never in it.
+    pub fn connect_login(&self, project: &str, registry: &str, username: &str, secret: &Secret) -> Value {
+        let bad = project.is_empty() || registry.is_empty() || registry.contains('/') || username.is_empty() || username.contains(':');
+        let saved = if bad {
+            Err("Connect needs a project, a registry host (like ghcr.io) and a user name without ':'.".to_string())
+        } else if secret.expose().is_empty() {
+            Err("Connect needs a password or token.".to_string())
+        } else {
+            let login = Secret::new(format!("{username}:{}", secret.expose()));
+            self.vault.put(&grant_key(project, registry), &login).map_err(|why| off(&why))
+        };
+        connection(project, registry, username, saved.map(|()| "connected"))
+    }
+
+    /// The Images page's Revoke: future pulls lose the login; running containers keep going.
+    pub fn revoke_login(&self, project: &str, registry: &str) -> Value {
+        let username = self.vault.get(&grant_key(project, registry)).ok().flatten().and_then(|s| s.expose().split_once(':').map(|(u, _)| u.to_string()));
+        let removed = self.vault.remove(&grant_key(project, registry)).map_err(|why| off(&why));
+        connection(project, registry, &username.unwrap_or_default(), removed.map(|()| "revoked"))
     }
 
     /// A digest from a private scope runs only for a project holding that scope's grant.
@@ -309,6 +346,9 @@ impl Registry {
         let mut private = self.private.lock().unwrap();
         if private.insert(digest.into(), scope.into()).as_deref() != Some(scope) {
             if let Some(path) = &self.private_file {
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
                 // ponytail: rewrite the whole small map; a failed write only re-asks after a restart.
                 let _ = serde_json::to_vec(&*private).map(|b| std::fs::write(path, b));
             }
@@ -355,6 +395,223 @@ impl Registry {
         }
         Ok(m)
     }
+}
+
+/// `RegistryConnection` in the Images page (`RunImage.tsx`).
+fn connection(project: &str, registry: &str, username: &str, state: Result<&str, String>) -> Value {
+    let mut out = json!({ "registry": registry, "username": username, "project": project, "state": "failed" });
+    match state {
+        Ok(state) => out["state"] = state.into(),
+        Err(why) => out["error"] = why.into(),
+    }
+    out
+}
+
+/// The registry Ducky's sandboxes use: Ducky's own Podman, the OS credential store, and the
+/// private-digest file under Ducky's app data. A chat's project is its owner's `sandbox`
+/// (the project root), as the inventory and `project_services::checks` match it.
+pub fn shared() -> &'static Registry {
+    static SHARED: OnceLock<Registry> = OnceLock::new();
+    SHARED.get_or_init(|| {
+        let root = crate::app_data_dir().join("sandbox").join("registry");
+        Registry::new(
+            Box::new(PodmanClient::new(root.join("auth"), podman_runner(), Box::new(engine_ready))),
+            Box::new(OsVault::new(root.join("grants"))),
+            Box::new(|owner: &OwnerKey| (!owner.sandbox.is_empty()).then(|| owner.sandbox.clone())),
+            Some(root.join("private.json")),
+        )
+    })
+}
+
+// ---------------------------------------------------------------- Podman as the client
+
+/// Runs Podman with `args` within `timeout`: `(succeeded, stdout, stderr)`, or why it
+/// didn't finish ("timed out" when it ran out of time).
+pub type Runner = Box<dyn Fn(&[String], Duration) -> Result<(bool, String, String), String> + Send + Sync>;
+
+const TIMED_OUT: &str = "timed out";
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(600);
+static AUTH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// [`Client`] over Ducky's own Podman (`vm::engine`), built per call. Credentials travel in
+/// a per-pull auth file that is removed when the call ends: never argv, env or a log. The
+/// person's own Podman logins are never read (`--authfile` always names Ducky's file, or a
+/// missing one for public pulls).
+pub struct PodmanClient {
+    auth_dir: PathBuf,
+    run: Runner,
+    /// The engine is up: `cached` never starts or wakes it.
+    ready: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl PodmanClient {
+    pub fn new(auth_dir: PathBuf, run: Runner, ready: Box<dyn Fn() -> bool + Send + Sync>) -> Self {
+        Self { auth_dir, run, ready }
+    }
+
+    /// `pull -q` then read back the digest and platform that landed.
+    fn pull_and_read(&self, r: &Reference, name: &str, platform: &str, auth: Option<&Secret>, timeout: Duration) -> Result<(String, String), PullError> {
+        let file = AuthFile::write(&self.auth_dir, &r.registry, auth)?;
+        let started = Instant::now();
+        let mut args: Vec<String> = ["pull", "-q", "--tls-verify=true", "--platform", platform, "--authfile"].iter().map(|a| a.to_string()).collect();
+        args.push(file.path_str());
+        args.push(name.into());
+        match (self.run)(&args, timeout) {
+            Ok((true, _, _)) => {}
+            Ok((false, _, stderr)) => return Err(classify(&stderr, auth)),
+            Err(why) if why == TIMED_OUT => return Err(PullError::Interrupted),
+            Err(why) => return Err(PullError::Other(scrub(&why, auth))),
+        }
+        drop(file);
+        let left = timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(5));
+        let out = self.inspect(name, "{{.Digest}} {{.Os}}/{{.Architecture}}", left).ok_or(PullError::Other(format!("{name} was pulled but can't be read back")))?;
+        let (digest, platform) = out.split_once(' ').ok_or(PullError::Other(format!("{name}: unexpected answer from Podman")))?;
+        Ok((digest.to_string(), platform.to_string()))
+    }
+
+    fn inspect(&self, name: &str, format: &str, timeout: Duration) -> Option<String> {
+        let args: Vec<String> = ["image", "inspect", "--format", format, name].iter().map(|a| a.to_string()).collect();
+        match (self.run)(&args, timeout) {
+            Ok((true, out, _)) => Some(out.trim().to_string()).filter(|o| !o.is_empty()),
+            _ => None,
+        }
+    }
+}
+
+impl Client for PodmanClient {
+    // ponytail: Podman has no platform-aware remote digest read, so the manifest step pulls
+    // (`-q`) and reads the digest back; the later `pull` of that digest is then a cache hit.
+    fn manifest(&self, r: &Reference, platform: &str, auth: Option<&Secret>) -> Result<Manifest, PullError> {
+        let (digest, platform) = self.pull_and_read(r, &r.source(), platform, auth, MANIFEST_TIMEOUT)?;
+        Ok(Manifest { digest, platform })
+    }
+
+    fn pull(&self, r: &Reference, digest: &str, platform: &str, auth: Option<&Secret>, timeout: Duration) -> Result<String, PullError> {
+        let name = format!("{}@{digest}", r.scope());
+        self.pull_and_read(r, &name, platform, auth, timeout).map(|(digest, _)| digest)
+    }
+
+    fn cached(&self, r: &Reference, digest: Option<&str>) -> Option<String> {
+        if !(self.ready)() {
+            return None;
+        }
+        let name = digest.map_or_else(|| r.source(), |d| format!("{}@{d}", r.scope()));
+        self.inspect(&name, "{{.Digest}}", INSPECT_TIMEOUT)
+    }
+}
+
+/// A Docker-format auth file for one registry, private to this user, gone on drop. A public
+/// pull gets an empty one (`{"auths":{}}`), so Podman never falls back to the person's logins.
+struct AuthFile(PathBuf);
+
+impl AuthFile {
+    fn write(dir: &Path, registry: &str, auth: Option<&Secret>) -> Result<Self, PullError> {
+        let path = dir.join(format!("auth-{}-{}.json", std::process::id(), AUTH_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let failed = |e: std::io::Error| PullError::Other(format!("Ducky couldn't prepare the registry login: {e}"));
+        std::fs::create_dir_all(dir).map_err(failed)?;
+        let mut auths = serde_json::Map::new();
+        if let Some(secret) = auth {
+            auths.insert(registry.to_string(), json!({ "auth": base64::engine::general_purpose::STANDARD.encode(secret.expose()) }));
+        }
+        let body = json!({ "auths": auths }).to_string();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = Self(path);
+        use std::io::Write as _;
+        options.open(&file.0).and_then(|mut f| f.write_all(body.as_bytes())).map_err(failed)?;
+        Ok(file)
+    }
+
+    fn path_str(&self) -> String {
+        self.0.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for AuthFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Podman's error text as a [`PullError`], with the secret scrubbed from anything kept.
+fn classify(stderr: &str, auth: Option<&Secret>) -> PullError {
+    let text = stderr.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    if has(&["toomanyrequests", "too many requests", "rate limit"]) {
+        PullError::RateLimited { retry_after: Duration::from_secs(60) }
+    } else if has(&["expired"]) {
+        PullError::Expired
+    } else if has(&["unauthorized", "denied", "authentication required", "forbidden"]) {
+        PullError::Denied
+    } else if has(&["x509", "certificate", "tls:"]) {
+        PullError::Tls(scrub(stderr.trim().lines().last().unwrap_or_default(), auth))
+    } else if has(&["manifest unknown", "not found", "no image found", "no matching manifest"]) {
+        PullError::NotFound
+    } else if has(&["no such host", "network is unreachable", "dial tcp", "connection refused", "i/o timeout"]) {
+        PullError::Offline
+    } else {
+        PullError::Other(scrub(stderr.trim().lines().last().unwrap_or("Podman failed"), auth))
+    }
+}
+
+fn scrub(text: &str, auth: Option<&Secret>) -> String {
+    let Some(secret) = auth else { return text.to_string() };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(secret.expose());
+    let mut out = text.replace(&encoded, "***");
+    for part in std::iter::once(secret.expose()).chain(secret.expose().split_once(':').map(|(_, s)| s)) {
+        if !part.is_empty() {
+            out = out.replace(part, "***");
+        }
+    }
+    out
+}
+
+fn engine_ready() -> bool {
+    use super::vm::Health as _;
+    matches!(super::vm::engine::global().state(), super::vm::EngineState::Ready)
+}
+
+/// Ducky's Podman for this PC (`project_services::inspect_engine`'s command), with a deadline.
+// ponytail: on macOS Podman runs inside Lima (`limactl shell`), so the host auth file must sit
+// under a folder Lima mounts; app data under $HOME is, by Lima's default home mount.
+fn podman_runner() -> Runner {
+    Box::new(|args: &[String], timeout: Duration| {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        let vm = super::vm::engine::global();
+        let cmd = super::vm::engine::podman(vm.os(), &super::vm::engine::Paths::this_ducky(), vm.machine());
+        let mut child = cmd.command(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        let read = |mut pipe: Box<dyn std::io::Read + Send>| {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = pipe.read_to_string(&mut text);
+                text
+            })
+        };
+        let out = child.stdout.take().map(|p| read(Box::new(p)));
+        let err = child.stderr.take().map(|p| read(Box::new(p)));
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait().map_err(|e| e.to_string())? {
+                Some(status) => break Some(status),
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                None => std::thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        let text = |h: Option<std::thread::JoinHandle<String>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
+        let (stdout, stderr) = (text(out), text(err));
+        match status {
+            Some(status) => Ok((status.success(), stdout, stderr)),
+            None => Err(TIMED_OUT.into()),
+        }
+    })
 }
 
 fn off(why: &str) -> String {
@@ -455,7 +712,7 @@ mod tests {
                 self.seen_auth.lock().unwrap().push(a.expose().into());
             }
             let (digest, private) = self.repos.get(&r.scope()).ok_or(PullError::NotFound)?;
-            if *private && auth.map(Secret::expose) != Some(CANARY) {
+            if *private && !auth.is_some_and(|a| a.expose().ends_with(CANARY)) {
                 return Err(PullError::Denied);
             }
             Ok(digest.clone())
@@ -684,6 +941,116 @@ mod tests {
         assert_eq!(fake.seen_auth.lock().unwrap().first().map(String::as_str), Some(CANARY));
         no_canary(&[format!("{secret:?}"), format!("{got:?}"), reg.describe(API, &got), format!("{:?}", reg.private.lock().unwrap())]);
         no_canary(&fake.store.lock().unwrap().clone());
+    }
+
+    #[test]
+    fn a_login_covers_its_host_for_one_project_only() {
+        let fake = Fake::with(&[(API, "sha256:p1", true)]);
+        let vault = Arc::new(MemVault::default());
+        let reg = registry(&fake, &vault);
+        let answer = reg.connect_login("A", "registry.example", "bob", &Secret::new(CANARY));
+        assert_eq!(answer, json!({ "registry": "registry.example", "username": "bob", "project": "A", "state": "connected" }));
+        assert!(get(&reg, &chat("a1"), &format!("{API}:1")).is_ok());
+        assert!(reg.has_grant(&chat("a1"), "registry.example/any/repo"), "the login covers the whole host");
+        assert!(!reg.has_grant(&chat("a1"), "ghcr.io/team/api"));
+        assert!(!reg.has_grant(&chat("c1"), API));
+        assert!(get(&reg, &chat("c1"), &format!("{API}:1")).unwrap_err().contains("Reconnect registry.example"));
+        let revoked = reg.revoke_login("A", "registry.example");
+        assert_eq!(revoked["state"], "revoked");
+        assert_eq!(revoked["username"], "bob");
+        assert!(!reg.has_grant(&chat("a1"), API));
+        no_canary(&[answer.to_string(), revoked.to_string()]);
+        let refused = reg.connect_login("A", "registry.example/team", "bob", &Secret::new(CANARY));
+        assert_eq!(refused["state"], "failed");
+        no_canary(&[refused.to_string()]);
+    }
+
+    #[test]
+    fn has_grant_is_false_without_a_login() {
+        let fake = Fake::with(&[(API, "sha256:p1", true)]);
+        let reg = registry(&fake, &Arc::default());
+        assert!(!reg.has_grant(&chat("a1"), API));
+        let broken = registry(&fake, &Arc::new(MemVault { broken: true, ..MemVault::default() }));
+        assert!(!broken.has_grant(&chat("a1"), API), "a store that can't be read is no grant");
+        assert_eq!(broken.connect_login("A", "registry.example", "bob", &Secret::new(CANARY))["state"], "failed");
+    }
+
+    /// A runner that answers `pull` and `inspect` and records each call, plus whether the
+    /// auth file existed (and what it held) while Podman ran.
+    fn podman_fake(ok: bool, dir: &Path) -> (PodmanClient, Arc<Mutex<Vec<(Vec<String>, Option<String>)>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let run: Runner = Box::new(move |args: &[String], _| {
+            let file = args.iter().position(|a| a == "--authfile").map(|i| std::fs::read_to_string(&args[i + 1]).ok()).flatten();
+            seen.lock().unwrap().push((args.to_vec(), file));
+            match (args[0].as_str(), ok) {
+                ("pull", true) => Ok((true, "abc\n".into(), String::new())),
+                ("pull", false) => Ok((false, String::new(), format!("Error: unauthorized: bad login {CANARY}"))),
+                _ => Ok((true, "sha256:p1 linux/amd64\n".into(), String::new())),
+            }
+        });
+        (PodmanClient::new(dir.to_path_buf(), run, Box::new(|| true)), calls)
+    }
+
+    #[test]
+    fn the_auth_file_is_gone_after_a_pull() {
+        let dir = std::env::temp_dir().join(format!("ducky-auth-{}", std::process::id()));
+        let r = Reference::parse(API);
+        let secret = Secret::new(format!("bob:{CANARY}"));
+        for ok in [true, false] {
+            let (client, calls) = podman_fake(ok, &dir);
+            let got = client.pull(&r, "sha256:p1", "linux/amd64", Some(&secret), Duration::from_secs(60));
+            let calls = calls.lock().unwrap().clone();
+            let (args, file) = &calls[0];
+            assert_eq!(args[0], "pull");
+            assert!(args.iter().all(|a| !a.contains(CANARY)), "never in argv: {args:?}");
+            let file = file.clone().expect("the auth file existed during the pull");
+            assert!(file.contains(&base64::engine::general_purpose::STANDARD.encode(secret.expose())) && file.contains("registry.example"));
+            let path = &args[args.iter().position(|a| a == "--authfile").unwrap() + 1];
+            assert!(!Path::new(path).exists(), "removed when the call ends");
+            match got {
+                Ok(digest) => assert_eq!(digest, "sha256:p1"),
+                Err(e) => {
+                    assert_eq!(e, PullError::Denied);
+                    no_canary(&[format!("{e:?}")]);
+                }
+            }
+        }
+        let (client, calls) = podman_fake(true, &dir);
+        client.pull(&r, "sha256:p1", "linux/amd64", None, Duration::from_secs(60)).unwrap();
+        assert_eq!(calls.lock().unwrap()[0].1.as_deref(), Some(r#"{"auths":{}}"#), "a public pull reads no credentials");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_never_starts_the_engine() {
+        let calls = Arc::new(Mutex::new(0));
+        let seen = calls.clone();
+        let run: Runner = Box::new(move |_, _| {
+            *seen.lock().unwrap() += 1;
+            Ok((true, "sha256:p1\n".into(), String::new()))
+        });
+        let asleep = PodmanClient::new(std::env::temp_dir(), run, Box::new(|| false));
+        assert_eq!(asleep.cached(&Reference::parse(API), None), None);
+        assert_eq!(*calls.lock().unwrap(), 0, "a sleeping engine is never asked");
+    }
+
+    #[test]
+    fn podman_errors_become_clear_answers_without_the_secret() {
+        let secret = Secret::new(format!("bob:{CANARY}"));
+        assert_eq!(classify("Error: toomanyrequests: slow down", None), PullError::RateLimited { retry_after: Duration::from_secs(60) });
+        assert_eq!(classify("Error: unauthorized: authentication required", None), PullError::Denied);
+        assert_eq!(classify("Error: token expired", None), PullError::Expired);
+        assert_eq!(classify("dial tcp: lookup ghcr.io: no such host", None), PullError::Offline);
+        assert_eq!(classify("manifest unknown", None), PullError::NotFound);
+        match classify(&format!("x509: certificate signed by unknown authority ({CANARY})"), Some(&secret)) {
+            PullError::Tls(why) => assert!(why.contains("x509") && !why.contains(CANARY), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        match classify(&format!("weird {CANARY}"), Some(&secret)) {
+            PullError::Other(why) => assert!(!why.contains(CANARY), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
