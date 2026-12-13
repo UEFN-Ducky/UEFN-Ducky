@@ -21,6 +21,7 @@ mod quote; // MXC commandLine quoting (S2.4, S2.6)
 mod level; // the real native self-test feeding `select` (S2.9)
 #[cfg(any())]
 mod wrapper; // wrap / for_path / command / tokio_command (S2.9)
+pub mod denials; // what a traced run's walls denied (S3.9)
 
 /// The rules format this build reads and writes. A policy with any other `v` is refused.
 pub const POLICY_VERSION: u32 = 1;

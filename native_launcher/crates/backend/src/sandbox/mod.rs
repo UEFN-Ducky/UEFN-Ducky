@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod paths;
 pub mod policy;
 pub mod programs;
+pub mod rules;
 pub mod runtimes;
 pub mod tools;
 pub mod vm;
