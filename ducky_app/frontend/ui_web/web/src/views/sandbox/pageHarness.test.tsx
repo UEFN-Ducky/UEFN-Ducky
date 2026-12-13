@@ -2,13 +2,17 @@
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
+import type { BuildRecord, BuildsApi, BuildsPageProps } from "./BuildsPage";
 import {
   EMPTY_ROW_STATE,
   MIN_WIDTH_PX,
+  SANDBOX_PAGE_SLOTS,
+  definePage,
   reconcileRowState,
   rovingIndex,
   withPending,
   type SandboxPageProps,
+  type SandboxTransport,
 } from "./pageContract";
 import { PageHarness, createFakeTransport, harnessFor, makeRows } from "./pageHarness";
 
@@ -115,6 +119,49 @@ describe("unmount", () => {
     unmount();
     expect(t.calls[0].signal.aborted).toBe(true);
     await act(async () => t.flush());
+  });
+});
+
+describe("page slots", () => {
+  it("every_page_file_has_a_slot", () => {
+    const ids = Object.keys(import.meta.glob("./*Page.tsx")).map((f) => f.slice(2, -"Page.tsx".length).toLowerCase());
+    expect(ids).toContain("builds");
+    for (const id of ids) expect(SANDBOX_PAGE_SLOTS).toContain(id);
+  });
+
+  it("mounts a page with its own API built from the transport", async () => {
+    const buildsApi = (t: SandboxTransport): BuildsApi => ({
+      history: async (signal) => ({
+        ok: true,
+        generation: 1,
+        items: (await t.list("builds", signal)) as unknown as BuildRecord[],
+        next_cursor: null,
+      }),
+      start: async (request, signal) => {
+        await t.run("builds", "start", [], signal);
+        return { ok: false, code: "invalid", error: `not started: ${request.tag}` };
+      },
+      cancel: async (jobId) => {
+        await t.run("builds", "cancel", [jobId], new AbortController().signal);
+        return { ok: false, code: "not_found", error: jobId };
+      },
+    });
+    const apis = new WeakMap<SandboxTransport, BuildsApi>();
+    const apiFor = (t: SandboxTransport) => apis.get(t) ?? apis.set(t, buildsApi(t)).get(t)!;
+    const entry = definePage<BuildsPageProps>({
+      id: "builds",
+      title: "Builds",
+      load: () => import("./BuildsPage"),
+      props: (ctx) => ({ api: apiFor(ctx.transport), narrow: ctx.narrow, storage: null }),
+    });
+    const Builds = await entry.load();
+    const h = harnessFor("empty", Builds);
+    render(<PageHarness {...h} id="builds" />);
+    await flush();
+    const builds = h.transport.calls.filter((c) => c.kind === "list" && c.page === "builds");
+    // The harness's own load and one BuildsApi.history: the API stays the same object across renders.
+    expect(builds).toHaveLength(2);
+    expect(entry.id).toBe("builds");
   });
 });
 

@@ -14,8 +14,8 @@ import {
   type LoadState,
   type RowState,
   type SandboxCommand,
+  type SandboxPageContext,
   type SandboxPageId,
-  type SandboxPageProps,
   type SandboxRow,
   type SandboxTransport,
 } from "./pageContract";
@@ -115,7 +115,8 @@ export const HARNESS_COMMANDS: readonly SandboxCommand[] = [
 ];
 
 export interface PageHarnessProps {
-  page: ComponentType<SandboxPageProps>;
+  /** A contract page, or a `definePage(...).load()` result that builds its own API from `transport`. */
+  page: ComponentType<SandboxPageContext>;
   transport: SandboxTransport;
   id?: SandboxPageId;
   widthPx?: number;
@@ -180,6 +181,7 @@ export function PageHarness({ page: Page, transport, id = "containers", widthPx 
           runCommand={runCommand}
           narrow={narrow}
           captureFocus={captureFocusReturn}
+          transport={transport}
         />
       </div>
     </div>
@@ -187,7 +189,7 @@ export function PageHarness({ page: Page, transport, id = "containers", widthPx 
 }
 
 /** Harness props for a named state, with its transport. */
-export function harnessFor(name: HarnessStateName, page: ComponentType<SandboxPageProps>): PageHarnessProps & { transport: FakeTransport } {
+export function harnessFor(name: HarnessStateName, page: ComponentType<SandboxPageContext>): PageHarnessProps & { transport: FakeTransport } {
   const s = HARNESS_STATES[name]();
   return { page, transport: createFakeTransport({ rows: s.rows, offline: s.offline }), widthPx: s.widthPx };
 }

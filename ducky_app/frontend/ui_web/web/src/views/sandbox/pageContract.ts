@@ -2,7 +2,7 @@
 // shell keeps selection and pending commands tied to row identity. The view
 // owner implements the registry, shell and shared styling against these types;
 // pages mount independently through `SandboxPageEntry.load`.
-import type { ComponentType } from "react";
+import { createElement, type ComponentType } from "react";
 
 /** Route slots the SandboxView reserves, in tab order. */
 export const SANDBOX_PAGE_SLOTS = [
@@ -13,6 +13,9 @@ export const SANDBOX_PAGE_SLOTS = [
   "networks",
   "clusters",
   "budgets",
+  "builds",
+  "volumes",
+  "storage",
 ] as const;
 export type SandboxPageId = (typeof SANDBOX_PAGE_SLOTS)[number];
 
@@ -60,11 +63,41 @@ export interface SandboxPageProps<R extends SandboxRow = SandboxRow> {
   captureFocus(): () => void;
 }
 
-export interface SandboxPageEntry {
+/** What the shell hands every page entry: the page props plus the transport its API is built from. */
+export interface SandboxPageContext extends SandboxPageProps {
+  transport: SandboxTransport;
+}
+
+/** One page. `P` is the page's own props (e.g. `BuildsPageProps` with a `BuildsApi`);
+ * `props` builds them from the shell context, so no cast is needed to mount it. */
+export interface SandboxPageEntry<P extends object = SandboxPageProps> {
   id: SandboxPageId;
   title: string;
   /** Lazy: a page module is imported only once it exists and its tab opens. */
-  load(): Promise<{ default: ComponentType<SandboxPageProps> }>;
+  load(): Promise<{ default: ComponentType<P> }>;
+  /** Runs on every render: return the same API object per transport (e.g. a WeakMap),
+   * or pages that load in an effect keyed on `api` reload each time. */
+  props(ctx: SandboxPageContext): P;
+}
+
+/** A page entry with its props type erased: what the registry holds and the shell mounts. */
+export interface SandboxPageMount {
+  id: SandboxPageId;
+  title: string;
+  load(): Promise<ComponentType<SandboxPageContext>>;
+}
+
+export function definePage<P extends object>(entry: SandboxPageEntry<P>): SandboxPageMount {
+  return {
+    id: entry.id,
+    title: entry.title,
+    async load() {
+      const Page = (await entry.load()).default;
+      return function MountedSandboxPage(ctx: SandboxPageContext) {
+        return createElement(Page, entry.props(ctx));
+      };
+    },
+  };
 }
 
 export const NARROW_WIDTH_PX = 480;
