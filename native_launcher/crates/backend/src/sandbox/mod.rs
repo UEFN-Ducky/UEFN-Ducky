@@ -39,6 +39,7 @@ pub mod runtimes;
 pub mod services;
 pub mod settings;
 pub mod stack_check;
+pub mod teardown;
 pub mod tools;
 pub mod vm;
 pub mod walls;
@@ -620,12 +621,13 @@ async fn picture(api: &Arc<Api>, conv_id: &str, win: capture::Window) -> Value {
     json!({"ok": true, "hwnd": win.hwnd, "title": win.title, "path": saved["path"], "media_url": saved["media_url"], "width": width, "height": height})
 }
 
-/// Stop the chat's programs, remove its worktrees, delete its sandbox folder.
+/// End the chat's work (`teardown::chat`: terminals, programs, forwards, worktrees, VM box),
+/// then delete its sandbox folder. A teardown part that fails never stops the clear: the
+/// answer names it (`box_error`, `could_not_remove`).
 async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
-    programs::stop(conv_id, 0).await;
     // First: a clear that fails later still leaves no Allow behind (off is the safe side).
     let cid = conv_id.to_string();
-    blocking(move || local_servers::forget(&cid)).await?;
+    let _ = blocking(move || local_servers::forget(&cid)).await;
     // Its background runs end first: one that finished mid-delete wrote its record into the
     // folder and the delete failed (seen on CI Macs). Each run records, then says it is done.
     let running = |cid: &str| -> Vec<String> { locked(&BACKGROUND).iter().filter(|(_, run)| run.conv_id == cid && run.result.is_none()).map(|(id, _)| id.clone()).collect() };
@@ -639,9 +641,7 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let sandbox = paths::sandbox_dir(conv_id, false)?;
-    close_shells_in(api, &sandbox).await?;
-    let cid = conv_id.to_string();
-    let removed = if blocking(move || paths::exists(&cid)).await? { gitops::remove_worktrees(conv_id).await } else { Vec::new() };
+    let mut answer = teardown::chat(api, conv_id, teardown::Why::Clear).await;
     let failed = blocking(move || {
         let failed = paths::remove_tree(&sandbox);
         // Something outside Ducky still holds what stayed: gone to the person now, and the
@@ -653,26 +653,11 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     })
     .await?;
     forget_size(conv_id);
-    relay::close_chat(conv_id);
-    Ok(json!({"ok": failed.is_empty(), "worktrees_removed": removed, "could_not_remove": failed.iter().take(10).collect::<Vec<_>>()}))
+    answer["ok"] = json!(failed.is_empty());
+    answer["could_not_remove"] = json!(failed.iter().take(10).collect::<Vec<_>>());
+    Ok(answer)
 }
 
-/// End every terminal sitting in `sandbox` (the chat's reused `sandbox_run` shell, one an agent
-/// opened in a worktree) with what each started, and wait for them to go: Windows keeps a
-/// folder that is a live shell's current folder (Dec 12 2026: `sandbox_clear` answered
-/// could_not_remove [work] until that terminal was closed by hand). Anyone's terminal in there
-/// goes too: its folder is about to.
-async fn close_shells_in(api: &Arc<Api>, sandbox: &Path) -> Result<(), String> {
-    let (api, folder) = (Arc::clone(api), sandbox.to_path_buf());
-    let shells = blocking(move || MANAGER.close_where(&api, |cwd| paths::is_inside(Path::new(cwd), &folder))).await?;
-    for _ in 0..50 {
-        if shells.iter().all(|shell| !shell.is_alive()) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Ok(())
-}
 
 /// Ports sandbox programs own (one chat's, or every chat's): the ones they were given and the
 /// ones their process trees listen on.
@@ -1049,10 +1034,9 @@ pub fn methods() -> HashMap<&'static str, Method> {
     }
 }
 
-/// Every sandbox program ends with the backend.
+/// Every sandbox program and forward ends with the backend (`teardown::shutdown`).
 pub async fn shutdown() -> usize {
-    relay::close_all();
-    programs::stop_everything().await
+    teardown::shutdown().await
 }
 
 /// The refusals and the folder rules on what a test makes up.
@@ -1204,6 +1188,30 @@ mod tests {
         assert_eq!(answer["hint"].as_str().unwrap().matches(local_servers::NEEDS_LOCAL_PORTS).count(), 1, "never twice");
     }
 
+    /// The body of the first `fn` in this file whose line starts with `head`.
+    fn body_of(head: &str) -> &'static str {
+        let source = include_str!("mod.rs");
+        let start = source.find(head).unwrap_or_else(|| panic!("{head} not found"));
+        &source[start..start + source[start..].find("\n}\n").expect("end of the fn")]
+    }
+
+    #[test]
+    fn shutdown_goes_through_teardown() {
+        let body = body_of("pub async fn shutdown() -> usize {");
+        assert!(body.contains("teardown::shutdown().await"), "{body}");
+    }
+
+    #[test]
+    fn a_clear_ends_the_chats_work_before_removing_the_folder() {
+        let body = body_of("async fn clear(api: &Arc<Api>, conv_id: &str)");
+        let ended = body.find("teardown::chat(api, conv_id, teardown::Why::Clear)").expect("clear calls teardown::chat");
+        let removed = body.find("paths::remove_tree(").expect("clear removes the folder");
+        assert!(ended < removed, "the chat's work ends before its folder goes");
+        // teardown::chat answers a Value, never an Err: no `?` there can skip the removal.
+        assert!(!body.contains("teardown::Why::Clear).await?"), "a teardown part never stops the removal");
+        assert!(body.contains("let mut answer = teardown::chat"), "teardown's counts are the clear's answer");
+    }
+
     #[test]
     fn an_attachment_link_without_a_chat_is_unchanged() {
         assert_eq!(attachment_url_with(4199, "", "shot.png", Some("s3cret")), "http://127.0.0.1:4199/chat-attachments//shot.png");
@@ -1255,7 +1263,16 @@ mod tests {
             // The bug (Dec 12 2026): Windows keeps a folder that is a live shell's current folder.
             assert!(!paths::remove_tree(&sandbox).is_empty(), "work stays while its shell runs");
         }
-        close_shells_in(&api, &sandbox).await.unwrap();
+        // teardown's own rule for a chat's terminals (Dec 12 2026: `sandbox_clear` answered
+        // could_not_remove [work] until that terminal was closed by hand).
+        let (closer, folder) = (Arc::clone(&api), sandbox.clone());
+        let shells = blocking(move || MANAGER.close_where(&closer, |cwd| teardown::is_chats(cwd, &folder))).await.unwrap();
+        for _ in 0..50 {
+            if shells.iter().all(|shell| !shell.is_alive()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         assert_eq!(paths::remove_tree(&sandbox), Vec::<String>::new());
         assert!(MANAGER.get(&inside).is_none(), "the shell in the sandbox is closed");
         assert!(MANAGER.get(&outside).is_some_and(|shell| shell.is_alive()), "a shell elsewhere keeps running");
