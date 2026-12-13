@@ -39,11 +39,17 @@ pub fn qualify(owner: &OwnerKey, name: &str, owned: impl Fn(&str) -> bool) -> Re
             return Ok(format!("localhost/{local}"));
         }
     }
-    Ok(match name.split_once('/') {
+    Ok(with_registry(name))
+}
+
+/// Docker's rule alone: `alpine` → `docker.io/library/alpine`, `a/b` → `docker.io/a/b`, a
+/// name whose first part has a `.` or `:` or is `localhost` stays as it is.
+pub fn with_registry(name: &str) -> String {
+    match name.split_once('/') {
         None => format!("{DEFAULT_REGISTRY}/library/{name}"),
         Some((first, _)) if first.contains('.') || first.contains(':') || first == "localhost" => name.to_string(),
         Some(_) => format!("{DEFAULT_REGISTRY}/{name}"),
-    })
+    }
 }
 
 /// A compose or Kubernetes file with every `image:` value qualified: the checked copy that
