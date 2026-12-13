@@ -1,0 +1,604 @@
+//! One shared reader of the sandbox's resources (S6.19): the menu, the tab and the agent
+//! tools all read the same cache, so a row, a view or a closed-menu poll never starts a
+//! process of its own.
+//!
+//! - [`Inventory::snapshot`] only reads the cache. It never probes.
+//! - [`Inventory::refresh`] lists one kind of resource. A second caller arriving while that
+//!   kind is being listed waits for that answer instead of asking again. An engine that is
+//!   not awake (sleeping, stopped, absent) is never probed: its saved rows stay, marked stale.
+//! - Every answer carries the engine epoch ([`Inventory::restart`] bumps it) and a revision:
+//!   a late answer from before a restart, or one older than what is shown, is dropped.
+//! - A failed probe keeps the last rows and sets `error`; it is never read as "zero".
+//! - [`Inventory::tick`] is the timer. With nobody watching ([`Inventory::watch`]) or the
+//!   engine asleep it does nothing. While engine events arrive it only refreshes what an
+//!   event (or a gap in them) marked dirty; otherwise one interval, [`INTERVAL_MS`].
+//!
+//! The memory/CPU watchdog (S8.31) does not read through here: safety stays on its own clock.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+use super::vm::{self, EngineState};
+
+/// The timer's one refresh interval while someone watches and no events arrive.
+pub const INTERVAL_MS: u64 = 5_000;
+/// Rows older than this read as stale.
+pub const STALE_MS: u64 = 60_000;
+/// Reconnect backoff for the engine's event stream: first and longest wait.
+pub const BACKOFF_FIRST_MS: u64 = 1_000;
+pub const BACKOFF_MAX_MS: u64 = 30_000;
+
+/// The resource kinds the dashboard lists, one batch each.
+pub const KINDS: &[&str] = &["service", "stack", "volume", "image", "network", "cluster"];
+
+/// Milliseconds now; tests pass a fake.
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+pub fn system_clock() -> Clock {
+    Arc::new(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0))
+}
+
+/// One resource as the engine lists it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Row {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub owner_chat: String,
+    /// The engine's own word ("running", "exited", ...).
+    pub state: String,
+    pub detail: String,
+}
+
+/// What the inventory asks the engine. `state` is a health read and never wakes it;
+/// `list` is the one real probe, one call per kind however many rows come back.
+pub trait Probe: Send + Sync {
+    fn state(&self) -> EngineState;
+    fn list(&self, kind: &str) -> Result<Vec<Row>, String>;
+}
+
+/// Ducky's VM engine as a [`Probe`].
+pub struct VmProbe(pub Arc<dyn vm::Engine>);
+
+impl Probe for VmProbe {
+    fn state(&self) -> EngineState {
+        self.0.state()
+    }
+    fn list(&self, kind: &str) -> Result<Vec<Row>, String> {
+        // ponytail: the engine's inventory has no kinds yet, so it all reads as services and the
+        // other kinds stay empty without a call; split here once `ResourceRef` carries a kind.
+        if kind != "service" {
+            return Ok(Vec::new());
+        }
+        let snap = self.0.inventory().map_err(|e| format!("{e:?}"))?;
+        Ok(snap
+            .resources
+            .into_iter()
+            .map(|r| Row {
+                id: format!("{}/{}", r.owner.sandbox, r.name),
+                kind: kind.into(),
+                name: r.name,
+                owner_chat: r.owner.chat,
+                state: "present".into(),
+                detail: String::new(),
+            })
+            .collect())
+    }
+}
+
+/// True when the engine answers without being started.
+pub fn awake(state: &EngineState) -> bool {
+    matches!(state, EngineState::Ready | EngineState::Starting)
+}
+
+/// The engine state as one word for the dashboard.
+pub fn engine_word(state: &EngineState) -> &'static str {
+    match state {
+        EngineState::Absent => "absent",
+        EngineState::Starting => "starting",
+        EngineState::Ready => "ready",
+        EngineState::Sleeping => "sleeping",
+        EngineState::Stale => "stale",
+        EngineState::Refused { .. } => "refused",
+        _ => "stopped",
+    }
+}
+
+/// One kind's cached answer as readers see it.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub kind: String,
+    pub rows: Vec<Row>,
+    pub engine: EngineState,
+    /// Never listed successfully: counts are unknown, not zero.
+    pub known: bool,
+    pub stale: bool,
+    pub last_seen_ms: Option<u64>,
+    pub error: Option<String>,
+    /// Start/stop buttons may act: the rows came from this engine epoch's successful refresh.
+    pub live: bool,
+    pub epoch: u64,
+    pub revision: u64,
+}
+
+#[derive(Default)]
+struct Shelf {
+    rows: Vec<Row>,
+    last_ok_ms: Option<u64>,
+    last_try_ms: Option<u64>,
+    error: Option<String>,
+    applied_rev: u64,
+    applied_epoch: u64,
+    /// The issued revision when it was invalidated; a refresh started after it clears it.
+    dirty_since: Option<u64>,
+    busy: bool,
+}
+
+struct State {
+    epoch: u64,
+    issued: u64,
+    engine: EngineState,
+    shelves: BTreeMap<String, Shelf>,
+    viewers: usize,
+    /// Events arrive and the stream is connected: the timer stops polling.
+    events_live: bool,
+    last_seq: Option<u64>,
+    reconnects: u32,
+}
+
+pub struct Inventory {
+    probe: Arc<dyn Probe>,
+    clock: Clock,
+    state: Mutex<State>,
+    done: Condvar,
+}
+
+/// Someone is looking (the open menu or tab). Dropping the last one stops the timer.
+pub struct Viewer(Arc<Inventory>);
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        let mut s = self.0.lock();
+        s.viewers = s.viewers.saturating_sub(1);
+        if s.viewers == 0 {
+            // Hidden: unsubscribe; the next viewer reconnects and refreshes once.
+            s.events_live = false;
+        }
+    }
+}
+
+impl Inventory {
+    pub fn new(probe: Arc<dyn Probe>, kinds: &[&str], clock: Clock) -> Arc<Self> {
+        let shelves = kinds.iter().map(|k| (k.to_string(), Shelf::default())).collect();
+        Arc::new(Self {
+            probe,
+            clock,
+            state: Mutex::new(State {
+                epoch: 1,
+                issued: 0,
+                engine: EngineState::Sleeping,
+                shelves,
+                viewers: 0,
+                events_live: false,
+                last_seq: None,
+                reconnects: 0,
+            }),
+            done: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn kinds(&self) -> Vec<String> {
+        self.lock().shelves.keys().cloned().collect()
+    }
+
+    pub fn engine(&self) -> EngineState {
+        self.lock().engine.clone()
+    }
+
+    /// The cached answer for `kind`. Never probes.
+    pub fn snapshot(&self, kind: &str) -> Option<Snapshot> {
+        let now = (self.clock)();
+        let s = self.lock();
+        let shelf = s.shelves.get(kind)?;
+        let up = awake(&s.engine);
+        let fresh = shelf.last_ok_ms.is_some_and(|t| now.saturating_sub(t) <= STALE_MS);
+        let current = shelf.applied_epoch == s.epoch;
+        Some(Snapshot {
+            kind: kind.into(),
+            rows: shelf.rows.clone(),
+            engine: s.engine.clone(),
+            known: shelf.last_ok_ms.is_some(),
+            stale: !up || !fresh || !current || shelf.error.is_some() || shelf.dirty_since.is_some(),
+            last_seen_ms: shelf.last_ok_ms,
+            error: shelf.error.clone(),
+            live: up && current && shelf.last_ok_ms.is_some() && shelf.error.is_none(),
+            epoch: s.epoch,
+            revision: shelf.applied_rev,
+        })
+    }
+
+    /// Every kind's cached answer, in kind order. Never probes.
+    pub fn snapshots(&self) -> Vec<Snapshot> {
+        self.kinds().iter().filter_map(|k| self.snapshot(k)).collect()
+    }
+
+    /// List `kind` now, or share the listing already under way. An engine that is not
+    /// awake is not probed.
+    pub fn refresh(&self, kind: &str) -> Option<Snapshot> {
+        let engine = self.probe.state();
+        let mut s = self.lock();
+        s.engine = engine.clone();
+        if !s.shelves.contains_key(kind) {
+            return None;
+        }
+        if s.shelves[kind].busy {
+            while s.shelves[kind].busy {
+                s = self.done.wait(s).unwrap_or_else(|p| p.into_inner());
+            }
+            drop(s);
+            return self.snapshot(kind);
+        }
+        if !awake(&engine) {
+            drop(s);
+            return self.snapshot(kind);
+        }
+        s.issued += 1;
+        let (rev, epoch) = (s.issued, s.epoch);
+        s.shelves.get_mut(kind)?.busy = true;
+        drop(s);
+
+        let answer = self.probe.list(kind);
+        let now = (self.clock)();
+
+        let mut s = self.lock();
+        let current_epoch = s.epoch;
+        if let Some(shelf) = s.shelves.get_mut(kind) {
+            shelf.busy = false;
+            // Late or out-of-order: a restart happened, or a newer answer is already shown.
+            if epoch == current_epoch && rev > shelf.applied_rev {
+                shelf.last_try_ms = Some(now);
+                match answer {
+                    Ok(rows) => {
+                        shelf.rows = rows;
+                        shelf.last_ok_ms = Some(now);
+                        shelf.error = None;
+                        shelf.applied_rev = rev;
+                        shelf.applied_epoch = epoch;
+                        if shelf.dirty_since.is_some_and(|d| rev > d) {
+                            shelf.dirty_since = None;
+                        }
+                    }
+                    // Keep the rows: a failed probe is never an empty list.
+                    Err(why) => shelf.error = Some(why),
+                }
+            }
+        }
+        drop(s);
+        self.done.notify_all();
+        self.snapshot(kind)
+    }
+
+    /// A change was made to `kind` (or every kind for `None`): the next tick lists it again.
+    pub fn invalidate(&self, kind: Option<&str>) {
+        let mut s = self.lock();
+        let issued = s.issued;
+        for (k, shelf) in s.shelves.iter_mut() {
+            if kind.is_none_or(|want| want == k) && shelf.dirty_since.is_none() {
+                shelf.dirty_since = Some(issued);
+            }
+        }
+    }
+
+    /// The engine (or the backend talking to it) restarted: answers already under way are
+    /// dropped and live controls wait for a fresh listing.
+    pub fn restart(&self) {
+        let mut s = self.lock();
+        s.epoch += 1;
+        s.last_seq = None;
+        drop(s);
+        self.invalidate(None);
+    }
+
+    /// The engine changed state (from the VM's own lifecycle, not a probe).
+    pub fn set_engine(&self, engine: EngineState) {
+        self.lock().engine = engine;
+    }
+
+    /// An engine event for `kind` with sequence `seq`. A gap means events were missed:
+    /// every kind is listed once.
+    pub fn event(&self, seq: u64, kind: &str) {
+        let gap = {
+            let mut s = self.lock();
+            let gap = s.last_seq.is_some_and(|last| seq != last + 1);
+            if s.last_seq.is_some_and(|last| seq <= last) {
+                return; // a repeat or out-of-order event
+            }
+            s.last_seq = Some(seq);
+            s.events_live = s.viewers > 0;
+            s.reconnects = 0;
+            gap
+        };
+        self.invalidate(if gap { None } else { Some(kind) });
+    }
+
+    /// The event stream dropped: poll on the interval and wait this long before reconnecting.
+    /// Everything is listed once on the way back, since events may have been missed.
+    pub fn events_lost(&self) -> u64 {
+        let wait = {
+            let mut s = self.lock();
+            s.events_live = false;
+            s.last_seq = None;
+            let wait = BACKOFF_FIRST_MS.saturating_mul(1u64 << s.reconnects.min(16)).min(BACKOFF_MAX_MS);
+            s.reconnects += 1;
+            wait
+        };
+        self.invalidate(None);
+        wait
+    }
+
+    /// The menu or tab is open. Keep the guard while it is.
+    pub fn watch(self: &Arc<Self>) -> Viewer {
+        self.lock().viewers += 1;
+        Viewer(self.clone())
+    }
+
+    /// Events are flowing and someone watches: the event stream should be subscribed.
+    pub fn subscribed(&self) -> bool {
+        let s = self.lock();
+        s.viewers > 0 && s.events_live
+    }
+
+    /// The timer. Lists the kinds that need it and returns how many it listed.
+    pub fn tick(&self) -> usize {
+        let due: Vec<String> = {
+            let s = self.lock();
+            if s.viewers == 0 {
+                return 0; // closed menu and tab: the cache answers
+            }
+            let now = (self.clock)();
+            let polling = !s.events_live;
+            s.shelves
+                .iter()
+                .filter(|(_, sh)| {
+                    !sh.busy
+                        && (sh.dirty_since.is_some()
+                            || sh.applied_epoch != s.epoch
+                            || (polling && sh.last_try_ms.is_none_or(|t| now.saturating_sub(t) >= INTERVAL_MS)))
+                })
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        if due.is_empty() {
+            return 0;
+        }
+        let engine = self.probe.state();
+        self.set_engine(engine.clone());
+        if !awake(&engine) {
+            return 0; // never wake a sleeping engine on a timer
+        }
+        due.iter().filter(|k| self.refresh(k).is_some()).count()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Weak;
+    use std::time::Duration;
+
+    /// Test engine: counts `list` calls, can fail, sleep, or restart the inventory mid-call.
+    pub(crate) struct FakeProbe {
+        pub engine: Mutex<EngineState>,
+        pub rows: Mutex<Vec<Row>>,
+        pub fail: Mutex<Option<String>>,
+        pub calls: AtomicUsize,
+        pub delay_ms: AtomicU64,
+        pub restart_during: Mutex<Option<Weak<Inventory>>>,
+    }
+
+    impl FakeProbe {
+        pub(crate) fn new(engine: EngineState, rows: usize) -> Arc<Self> {
+            let rows = (0..rows)
+                .map(|i| Row {
+                    id: format!("svc-{i:03}"),
+                    kind: "service".into(),
+                    name: format!("web{i}"),
+                    owner_chat: "chat-a".into(),
+                    state: "running".into(),
+                    detail: String::new(),
+                })
+                .collect();
+            Arc::new(Self {
+                engine: Mutex::new(engine),
+                rows: Mutex::new(rows),
+                fail: Mutex::new(None),
+                calls: AtomicUsize::new(0),
+                delay_ms: AtomicU64::new(0),
+                restart_during: Mutex::new(None),
+            })
+        }
+        pub(crate) fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Probe for FakeProbe {
+        fn state(&self) -> EngineState {
+            self.engine.lock().unwrap().clone()
+        }
+        fn list(&self, kind: &str) -> Result<Vec<Row>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let delay = self.delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            if let Some(inv) = self.restart_during.lock().unwrap().take().and_then(|w| w.upgrade()) {
+                inv.restart();
+            }
+            if let Some(why) = self.fail.lock().unwrap().clone() {
+                return Err(why);
+            }
+            Ok(self.rows.lock().unwrap().iter().filter(|r| r.kind == kind).cloned().collect())
+        }
+    }
+
+    pub(crate) fn fake_clock() -> (Clock, Arc<AtomicU64>) {
+        let t = Arc::new(AtomicU64::new(1_000_000));
+        let read = t.clone();
+        (Arc::new(move || read.load(Ordering::SeqCst)), t)
+    }
+
+    pub(crate) fn setup(engine: EngineState, rows: usize) -> (Arc<Inventory>, Arc<FakeProbe>, Arc<AtomicU64>) {
+        let probe = FakeProbe::new(engine, rows);
+        let (clock, t) = fake_clock();
+        (Inventory::new(probe.clone(), KINDS, clock), probe, t)
+    }
+
+    #[test]
+    fn engine_calls_do_not_grow_with_rows() {
+        for n in [1, 100] {
+            let (inv, probe, _) = setup(EngineState::Ready, n);
+            let _v = inv.watch();
+            assert_eq!(inv.tick(), KINDS.len());
+            for _ in 0..50 {
+                assert_eq!(inv.snapshot("service").unwrap().rows.len(), n);
+            }
+            assert_eq!(probe.calls(), KINDS.len(), "one call per kind for {n} rows");
+            assert!(inv.snapshot("service").unwrap().live);
+        }
+    }
+
+    #[test]
+    fn two_readers_share_one_refresh() {
+        let (inv, probe, _) = setup(EngineState::Ready, 100);
+        probe.delay_ms.store(200, Ordering::SeqCst);
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let inv = inv.clone();
+                std::thread::spawn(move || inv.refresh("service").unwrap().rows.len())
+            })
+            .collect();
+        let got: Vec<usize> = readers.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(got, vec![100, 100]);
+        assert_eq!(probe.calls(), 1);
+    }
+
+    #[test]
+    fn a_sleeping_engine_keeps_saved_rows_and_is_never_probed() {
+        let (inv, probe, t) = setup(EngineState::Ready, 3);
+        let _v = inv.watch();
+        inv.tick();
+        let seen = inv.snapshot("service").unwrap().last_seen_ms;
+        let before = probe.calls();
+        *probe.engine.lock().unwrap() = EngineState::Sleeping;
+        t.fetch_add(120_000, Ordering::SeqCst);
+        assert_eq!(inv.tick(), 0);
+        let snap = inv.refresh("service").unwrap();
+        assert_eq!(probe.calls(), before, "no probe while asleep");
+        assert_eq!(snap.rows.len(), 3);
+        assert!(snap.stale && !snap.live);
+        assert_eq!(snap.last_seen_ms, seen);
+        assert_eq!(engine_word(&snap.engine), "sleeping");
+    }
+
+    #[test]
+    fn a_failed_probe_is_not_zero() {
+        let (inv, probe, _) = setup(EngineState::Ready, 4);
+        inv.refresh("service");
+        *probe.fail.lock().unwrap() = Some("engine timed out".into());
+        let snap = inv.refresh("service").unwrap();
+        assert_eq!(snap.rows.len(), 4);
+        assert_eq!(snap.error.as_deref(), Some("engine timed out"));
+        assert!(snap.stale && !snap.live && snap.known);
+        let (never, probe2, _) = setup(EngineState::Ready, 0);
+        *probe2.fail.lock().unwrap() = Some("no".into());
+        assert!(!never.refresh("service").unwrap().known);
+    }
+
+    #[test]
+    fn invalidate_lists_once_and_the_timer_waits_its_interval() {
+        let (inv, probe, t) = setup(EngineState::Ready, 2);
+        let _v = inv.watch();
+        inv.tick();
+        let base = probe.calls();
+        assert_eq!(inv.tick(), 0, "nothing due inside the interval");
+        inv.invalidate(Some("service"));
+        assert!(inv.snapshot("service").unwrap().stale);
+        assert_eq!(inv.tick(), 1);
+        assert_eq!(probe.calls(), base + 1);
+        t.fetch_add(INTERVAL_MS, Ordering::SeqCst);
+        assert_eq!(inv.tick(), KINDS.len());
+    }
+
+    #[test]
+    fn events_replace_polling_and_a_gap_lists_everything_once() {
+        let (inv, probe, t) = setup(EngineState::Ready, 2);
+        let _v = inv.watch();
+        inv.tick();
+        inv.event(1, "service");
+        assert!(inv.subscribed());
+        assert_eq!(inv.tick(), 1);
+        t.fetch_add(INTERVAL_MS * 10, Ordering::SeqCst);
+        assert_eq!(inv.tick(), 0, "events flowing: no timer polling");
+        inv.event(2, "volume");
+        inv.event(2, "volume"); // repeat ignored
+        assert_eq!(inv.tick(), 1);
+        let base = probe.calls();
+        inv.event(5, "service"); // missed 3 and 4
+        assert_eq!(inv.tick(), KINDS.len());
+        assert_eq!(probe.calls(), base + KINDS.len());
+        assert_eq!(inv.tick(), 0);
+    }
+
+    #[test]
+    fn a_lost_stream_backs_off_and_refreshes_once() {
+        let (inv, _probe, _) = setup(EngineState::Ready, 1);
+        let _v = inv.watch();
+        inv.event(1, "service");
+        let waits: Vec<u64> = (0..7).map(|_| inv.events_lost()).collect();
+        assert_eq!(waits, vec![1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+        assert!(!inv.subscribed());
+        assert_eq!(inv.tick(), KINDS.len());
+    }
+
+    #[test]
+    fn a_restart_drops_late_answers_and_holds_live_controls() {
+        let (inv, probe, _) = setup(EngineState::Ready, 2);
+        inv.refresh("service");
+        assert!(inv.snapshot("service").unwrap().live);
+        probe.rows.lock().unwrap().clear();
+        *probe.restart_during.lock().unwrap() = Some(Arc::downgrade(&inv));
+        let snap = inv.refresh("service").unwrap();
+        assert_eq!(snap.rows.len(), 2, "the pre-restart answer was dropped");
+        assert!(!snap.live && snap.stale);
+        let snap = inv.refresh("service").unwrap();
+        assert!(snap.live && snap.rows.is_empty());
+        assert_eq!(snap.epoch, 2);
+    }
+
+    #[test]
+    fn the_last_viewer_leaving_stops_the_timer() {
+        let (inv, probe, t) = setup(EngineState::Ready, 2);
+        let a = inv.watch();
+        let b = inv.watch();
+        inv.event(1, "service");
+        inv.tick();
+        drop(a);
+        assert!(inv.subscribed());
+        drop(b);
+        assert!(!inv.subscribed());
+        let base = probe.calls();
+        inv.invalidate(None);
+        t.fetch_add(INTERVAL_MS * 100, Ordering::SeqCst);
+        for _ in 0..10 {
+            assert_eq!(inv.tick(), 0);
+        }
+        assert_eq!(probe.calls(), base);
+        assert_eq!(inv.snapshot("service").unwrap().rows.len(), 2, "closed menu reads the cache");
+    }
+}
