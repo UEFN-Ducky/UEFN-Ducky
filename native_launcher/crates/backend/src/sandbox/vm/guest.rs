@@ -54,6 +54,9 @@ pub struct BoxSpec<'a> {
     pub cpus: f64,
     /// Who holds the caps on this PC (S6.14's `CapsCache`); the caller passes it.
     pub caps: CapsLevel,
+    /// The Linux OS the box runs (OS1's `image::BOX_OSES`); the caller passes it. Switching
+    /// makes the box again; the mounted folders stay, what was installed inside is lost.
+    pub os: &'static image::BoxOs,
     /// S6.8's git mounts as `-v` values (`mounts::git_mounts(sandbox)` mapped by `Mount::volume`).
     pub git: Vec<String>,
 }
@@ -117,7 +120,7 @@ pub enum BoxReady {
 /// Make sure `spec`'s box runs: made when missing (or when its mounts or image changed),
 /// started when stopped. Errors are the person-facing sentence.
 pub fn ensure_box(engine: &dyn Commands, spec: &BoxSpec) -> Result<BoxReady, String> {
-    let image = match image::ensure_box_image(engine)? {
+    let image = match image::ensure_box_image_for(engine, spec.os)? {
         BoxImage::SettingUp => return Ok(BoxReady::SettingUp),
         BoxImage::Ready(tag) => tag,
     };
@@ -239,11 +242,56 @@ mod tests {
 
     // Tests default to `Watched` (this PC, S1.10); BoxSpec itself has no default.
     fn spec(sandbox: &Path) -> BoxSpec<'_> {
-        BoxSpec { conv_id: "chat-1", sandbox, memory_mb: 4096, cpus: 2.0, caps: CapsLevel::Watched, git: Vec::new() }
+        BoxSpec {
+            conv_id: "chat-1",
+            sandbox,
+            memory_mb: 4096,
+            cpus: 2.0,
+            caps: CapsLevel::Watched,
+            os: image::box_os("").unwrap(),
+            git: Vec::new(),
+        }
     }
 
     fn current(spec: &BoxSpec) -> (String, String, String) {
-        (mounts_label(&spec.volumes()), image::box_image(), mounts_label(&spec.limits()))
+        (mounts_label(&spec.volumes()), image::box_image_for(spec.os), mounts_label(&spec.limits()))
+    }
+
+    fn ubuntu(root: &Path) -> BoxSpec<'_> {
+        BoxSpec { os: image::box_os("ubuntu").unwrap(), ..spec(root) }
+    }
+
+    #[test]
+    fn a_box_is_made_from_its_os_image() {
+        let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = PathBuf::from("/data/sandboxes/chat-1");
+        let podman = Podman::new(None);
+        assert_eq!(ensure_box(&podman, &ubuntu(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())));
+        let tag = image::box_image_for(image::box_os("ubuntu").unwrap());
+        let jobs = podman.jobs.lock().unwrap();
+        let run = jobs.iter().find(|j| j[0] == "run").expect("the box was made");
+        assert_eq!(&run[run.len() - 3..], [tag.as_str(), "sleep", "infinity"]);
+        assert!(run.contains(&format!("{IMAGE_LABEL}={tag}")));
+    }
+
+    #[test]
+    fn a_change_of_os_makes_the_box_again() {
+        let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = PathBuf::from("/data/sandboxes/chat-1");
+        // The running box was made from Debian; the sandbox now says Ubuntu.
+        let (mounts, debian, caps) = current(&spec(&root));
+        let podman = Podman::new(Some((true, mounts, debian, caps)));
+        assert_eq!(ensure_box(&podman, &ubuntu(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())));
+        assert_eq!(podman.verbs(), ["container", "rm", "run"]);
+    }
+
+    #[test]
+    fn the_mounts_are_the_same_for_every_os() {
+        let root = PathBuf::from("/data/sandboxes/chat-1");
+        let debian = spec(&root).volumes();
+        for os in image::BOX_OSES {
+            assert_eq!(BoxSpec { os, ..spec(&root) }.volumes(), debian, "{}", os.id);
+        }
     }
 
     #[test]
