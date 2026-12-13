@@ -268,6 +268,7 @@ pub const SERVED: &[&str] = &[
     "walls_enable_wsl",
     "walls_update_wsl",
     "wsl_open_settings",
+    "walls_allow_apparmor",
     "sandbox_change_compare",
     "sandbox_change_propose",
     "sandbox_change_apply",
@@ -298,7 +299,6 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_storage_preview", "no production storage::Disk over Ducky's Podman (items with layers and tokens, usage, remove) for storage::preview_cleanup (sandbox/storage.rs or sandbox/vm/engine.rs); panel.rs storage_preview_answer is ready"),
     ("sandbox_storage_apply", "no production storage::Disk over Ducky's Podman for storage::apply_cleanup (sandbox/storage.rs or sandbox/vm/engine.rs); panel.rs storage_apply_answer is ready"),
     ("sandbox_set_limits", "no live per-row limits writer (sandbox/resource_control.rs)"),
-    ("walls_allow_apparmor", "no panel arm over apparmor::allow (sandbox/panel.rs over sandbox/apparmor.rs)"),
 ];
 
 pub fn find(name: &str) -> Option<&'static PanelMethod> {
@@ -589,10 +589,27 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 Ok(click) => wsl::open_settings(&click).await,
                 Err(error) => refusal("forbidden", error, None),
             },
+            // `builtin` is only reached by a local caller, and the name is no agent tool.
+            "walls_allow_apparmor" => tokio::task::spawn_blocking(|| apparmor_answer(true, crate::sandbox::apparmor::allow))
+                .await
+                .unwrap_or_else(|error| json!({"ok": false, "error": format!("'{name}' stopped: {error}")})),
             n if n.starts_with("sandbox_change_") => changes_handler(api, name, args).await,
             _ => unsupported(name),
         }
     })
+}
+
+/// `walls_allow_apparmor` (S5.4): `{ok, message}` or `{ok: false, error}`. It asks for admin
+/// rights, so only the person's own click on this PC (`this_pc`) runs `allow`. A `Missing`
+/// level is measured again within `level::RECHECK`, so the next sandbox call is walled.
+fn apparmor_answer(this_pc: bool, allow: impl FnOnce() -> Result<String, String>) -> Value {
+    if !this_pc {
+        return refusal("forbidden", "Only your own click in Ducky on this PC can allow the AppArmor rule; nothing ran.".into(), None);
+    }
+    match allow() {
+        Ok(message) => json!({"ok": true, "message": message}),
+        Err(error) => json!({"ok": false, "error": error}),
+    }
 }
 
 // ── row actions (S8.18), the shell (S8.16) and the logs pane (S8.14) ─────────────────
@@ -3289,6 +3306,26 @@ mod tests {
             machine: Ok(Some(crate::cli::VmState { name: "ducky-1".into(), running, containers: 0, volumes: volumes.iter().map(|v| v.to_string()).collect() })),
             k8s_machine: Ok(None),
         }
+    }
+
+    #[tokio::test]
+    async fn an_agent_or_remote_caller_cannot_allow_apparmor() {
+        let out = apparmor_answer(false, || panic!("the admin call ran for an agent"));
+        assert_eq!(out["code"], "forbidden", "{out}");
+        assert_eq!(out["ok"], false);
+        let out = call_in(&Services::builtin(), api(), "walls_allow_apparmor", Fields::new(), Caller::Remote).await;
+        assert_eq!(out["code"], "forbidden", "{out}");
+        assert!(methods()["walls_allow_apparmor"].reach == Reach::ThisPc);
+        assert_eq!(apparmor_answer(true, || Ok("installed".into())), json!({"ok": true, "message": "installed"}));
+        assert_eq!(apparmor_answer(true, || Err("dismissed".into())), json!({"ok": false, "error": "dismissed"}));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn allowing_apparmor_off_linux_is_the_linux_only_error() {
+        let out = call_in(&Services::builtin(), api(), "walls_allow_apparmor", Fields::new(), Caller::Local).await;
+        assert_eq!(out["ok"], false, "{out}");
+        assert!(out["error"].as_str().is_some_and(|e| e.contains("Linux only")), "{out}");
     }
 
     #[tokio::test]
