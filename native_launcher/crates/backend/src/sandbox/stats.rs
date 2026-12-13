@@ -6,7 +6,11 @@
 //! while the machine is already `Ready`; measuring never starts it. The watchdog asks
 //! without containers.
 //!
-//! History: the last 120 fresh snapshots in memory (ten minutes at 5 s).
+//! History: the last 120 fresh snapshots in memory (ten minutes at 5 s), and (S8.33) one
+//! point a minute per row, sandbox, `vm` and `budget` for 24 hours while anything sandboxed
+//! runs. A stopped row keeps its points until they are a day old. All of it is in memory: it
+//! starts again when Ducky restarts. The watchdog's [`Meter::tick`] measures containers once a
+//! minute, the only cost while nobody watches.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
@@ -21,6 +25,8 @@ use super::vm::Budget;
 
 pub const REUSE: Duration = Duration::from_secs(4);
 pub const HISTORY: usize = 120;
+pub const MINUTE: Duration = Duration::from_secs(60);
+pub const DAY: Duration = Duration::from_secs(24 * 3600);
 const MB: u64 = 1024 * 1024;
 
 /// What a row is made of.
@@ -133,8 +139,40 @@ pub struct Point {
     pub memory_mb: u64,
 }
 
+/// How far back a chart or `sandbox_stats` looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Range {
+    /// The 5 s ring.
+    TenMinutes,
+    /// Minute points.
+    Hour,
+    Day,
+}
+
+impl Range {
+    pub fn parse(word: &str) -> Option<Range> {
+        match word {
+            "10m" => Some(Range::TenMinutes),
+            "1h" => Some(Range::Hour),
+            "24h" => Some(Range::Day),
+            _ => None,
+        }
+    }
+    pub fn word(self) -> &'static str {
+        match self {
+            Range::TenMinutes => "10m",
+            Range::Hour => "1h",
+            Range::Day => "24h",
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
+    /// Minute points by row, sandbox, `vm` and `budget`.
+    minutes: HashMap<String, VecDeque<(Instant, Point)>>,
+    /// When containers were last measured.
+    containers_at: Option<Instant>,
     procs: Option<(Instant, Table)>,
     nanos: HashMap<String, (Instant, u64)>,
     last: Option<(Instant, Snapshot)>,
@@ -269,12 +307,44 @@ impl Meter {
             pc: Pc { total_mb: total / MB, free_mb: free / MB },
         };
         s.procs = Some((now, table));
+        if measured {
+            s.containers_at = Some(now);
+        }
+        s.keep_minutes(&snap, budget, now);
         s.last = Some((now, snap.clone()));
         s.history.push_back(snap.clone());
         while s.history.len() > HISTORY {
             s.history.pop_front();
         }
         snap
+    }
+
+    /// The watchdog's tick: processes every time, containers once a minute (only while the
+    /// machine is `Ready`).
+    pub fn tick(&self, src: &dyn Source, targets: &[Target], budget: Option<Budget>, now: Instant) -> Snapshot {
+        let due = {
+            let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            s.containers_at.is_none_or(|at| now.duration_since(at) >= MINUTE)
+        };
+        self.snapshot(src, targets, budget, due, now)
+    }
+
+    /// `name`'s points over `range`, oldest first: the ring for ten minutes, else the minute
+    /// points.
+    pub fn history_range(&self, name: &str, range: Range, now: Instant) -> Vec<Point> {
+        let span = match range {
+            Range::TenMinutes => return self.history(name),
+            Range::Hour => Duration::from_secs(3600),
+            Range::Day => DAY,
+        };
+        let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        s.minutes
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|(at, _)| now.duration_since(*at) < span)
+            .map(|(_, point)| point.clone())
+            .collect()
     }
 
     /// One row's, sandbox's, `vm`'s or `pc`'s figures over the kept snapshots, oldest first.
@@ -297,6 +367,34 @@ impl Meter {
                 Some(Point { at_ms: snap.at_ms, cpu_percent, memory_mb })
             })
             .collect()
+    }
+}
+
+impl State {
+    /// A point per key when its last one is a minute old; points older than a day go.
+    fn keep_minutes(&mut self, snap: &Snapshot, budget: Option<Budget>, now: Instant) {
+        for points in self.minutes.values_mut() {
+            while points.front().is_some_and(|(at, _)| now.duration_since(*at) >= DAY) {
+                points.pop_front();
+            }
+        }
+        self.minutes.retain(|_, points| !points.is_empty());
+        // Only while anything sandboxed runs.
+        if snap.rows.is_empty() {
+            return;
+        }
+        let point = |cpu_percent, memory_mb| Point { at_ms: snap.at_ms, cpu_percent, memory_mb };
+        let mut fresh: Vec<(String, Point)> = Vec::new();
+        fresh.extend(snap.rows.iter().map(|r| (r.name.clone(), point(r.cpu_percent, r.memory_mb))));
+        fresh.extend(snap.sandboxes.iter().map(|(name, s)| (name.clone(), point(s.cpu_percent, s.memory_mb))));
+        fresh.extend(snap.vm.as_ref().map(|vm| ("vm".to_string(), point(vm.cpu_percent, vm.memory_mb))));
+        fresh.extend(budget.map(|b| ("budget".to_string(), point(0.0, b.memory_mb))));
+        for (key, p) in fresh {
+            let points = self.minutes.entry(key).or_default();
+            if points.back().is_none_or(|(at, _)| now.duration_since(*at) >= MINUTE) {
+                points.push_back((now, p));
+            }
+        }
     }
 }
 
@@ -432,6 +530,88 @@ pub(crate) mod tests {
         set(&fake, &[p(10, 1, "node", 3, 0.0)]);
         let snap = meter.snapshot(&fake, &[app("shop", 10)], None, false, t0 + Duration::from_secs(5000));
         assert_eq!((snap.rows[0].memory_mb, snap.rows[0].peak_mb), (3, 129));
+    }
+
+    #[test]
+    fn minute_points_are_kept_for_a_day_and_no_longer() {
+        let (fake, meter, t0) = (Fake::default(), Meter::default(), Instant::now());
+        set(&fake, &[p(10, 1, "node", 600, 0.0), p(77, 4, "vmmemWSL", 1900, 0.0)]);
+        let budget = Some(Budget { memory_mb: 8192, cpus: 4 });
+        // A watchdog tick every 20 s for 25 hours.
+        let mut now = t0;
+        for _ in 0..(25 * 180) {
+            meter.tick(&fake, &[app("shop", 10)], budget, now);
+            now += Duration::from_secs(20);
+        }
+        let last = now - Duration::from_secs(20);
+        assert_eq!(meter.history_range("shop", Range::Day, last).len(), 1440);
+        assert_eq!(meter.history_range("s1", Range::Day, last).len(), 1440);
+        assert_eq!(meter.history_range("vm", Range::Hour, last).len(), 60);
+        assert_eq!(meter.history_range("budget", Range::Hour, last)[0].memory_mb, 8192);
+        // Nothing older than a day is kept, even unasked.
+        let s = meter.state.lock().unwrap();
+        assert!(s.minutes.values().all(|points| points.len() <= 1440));
+    }
+
+    #[test]
+    fn a_stopped_row_keeps_its_points() {
+        let (fake, meter, t0) = (Fake::default(), Meter::default(), Instant::now());
+        set(&fake, &[p(10, 1, "node", 600, 0.0), p(20, 1, "other", 50, 0.0)]);
+        meter.tick(&fake, &[app("shop", 10), app("tests", 20)], None, t0);
+        // `shop` stopped; `tests` keeps running.
+        for i in 1..=120u64 {
+            meter.tick(&fake, &[app("tests", 20)], None, t0 + MINUTE * i as u32);
+        }
+        let two_hours = t0 + MINUTE * 120;
+        assert_eq!(meter.history_range("shop", Range::Day, two_hours).len(), 1);
+        assert_eq!(meter.history_range("shop", Range::Day, two_hours)[0].memory_mb, 600);
+        assert!(meter.history_range("shop", Range::Hour, two_hours).is_empty());
+        // A day later the point is gone.
+        meter.tick(&fake, &[app("tests", 20)], None, t0 + DAY);
+        assert!(meter.history_range("shop", Range::Day, t0 + DAY).is_empty());
+    }
+
+    #[test]
+    fn the_range_picks_the_ring_or_the_minute_points() {
+        let (fake, meter, t0) = (Fake::default(), Meter::default(), Instant::now());
+        set(&fake, &[p(10, 1, "node", 600, 0.0)]);
+        for i in 0..24u32 {
+            meter.snapshot(&fake, &[app("shop", 10)], None, false, t0 + Duration::from_secs(5) * i);
+        }
+        let now = t0 + Duration::from_secs(115);
+        assert_eq!(meter.history_range("shop", Range::TenMinutes, now).len(), 24);
+        assert_eq!(meter.history_range("shop", Range::Hour, now).len(), 2);
+        assert_eq!(Range::parse("10m"), Some(Range::TenMinutes));
+        assert_eq!(Range::parse("1h"), Some(Range::Hour));
+        assert_eq!(Range::parse("24h").map(Range::word), Some("24h"));
+        assert_eq!(Range::parse("1w"), None);
+    }
+
+    #[test]
+    fn the_watchdog_measures_containers_once_a_minute() {
+        let (fake, meter, t0) = (Fake::default(), Meter::default(), Instant::now());
+        fake.ready.set(true);
+        for i in 0..12u32 {
+            meter.tick(&fake, &[app("a", 10)], None, t0 + Duration::from_secs(10) * i);
+        }
+        assert_eq!(fake.podman_calls.get(), 2);
+    }
+
+    #[test]
+    fn pod_figures_are_read_from_a_sample_summary() {
+        let summary = r#"{"node":{"nodeName":"ducky-x-control-plane"},"pods":[
+            {"podRef":{"name":"coredns-1","namespace":"kube-system"},"cpu":{"usageNanoCores":2500000},"memory":{"workingSetBytes":15728640}},
+            {"podRef":{"name":"api-7f","namespace":"shop"},"cpu":{"usageNanoCores":140000000},"memory":{"workingSetBytes":641728512}},
+            {"podRef":{"name":"idle","namespace":"shop"}}]}"#;
+        let pods = pod_stats::parse_summary(summary);
+        let names: Vec<&str> = pods.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["api-7f", "coredns-1", "idle"]);
+        assert_eq!((pods[0].namespace.as_str(), pods[0].cpu_percent, pods[0].memory_mb), ("shop", 14.0, 612));
+        assert_eq!((pods[1].cpu_percent, pods[1].memory_mb), (0.3, 15));
+        assert!(pod_stats::parse_summary("Error from server").is_empty());
+        let args = pod_stats::summary_args(&pod_stats::node_of("ducky-x"), std::path::Path::new("k.yaml"));
+        assert_eq!(args[2], "/api/v1/nodes/ducky-x-control-plane/proxy/stats/summary");
+        assert_eq!(&args[3..], ["--kubeconfig", "k.yaml"]);
     }
 
     #[test]

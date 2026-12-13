@@ -58,6 +58,61 @@ pub fn read() -> Option<String> {
     engine::run_limited(cmd, LIMIT).ok().filter(|ran| ran.ok).map(|ran| ran.stdout)
 }
 
+/// One pod's figures from the kubelet's summary (S8.33).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Pod {
+    pub namespace: String,
+    pub name: String,
+    /// 100 = one full core.
+    pub cpu_percent: f64,
+    /// Working set.
+    pub memory_mb: u64,
+}
+
+const POD_LIMIT: Duration = Duration::from_secs(10);
+
+/// A kind cluster's only node.
+pub fn node_of(cluster: &str) -> String {
+    format!("{cluster}-control-plane")
+}
+
+/// `kubectl` arguments for the node's stats summary with that cluster's kubeconfig (S1.10 §8).
+pub fn summary_args(node: &str, kubeconfig: &std::path::Path) -> Vec<String> {
+    vec![
+        "get".into(),
+        "--raw".into(),
+        format!("/api/v1/nodes/{node}/proxy/stats/summary"),
+        "--kubeconfig".into(),
+        kubeconfig.to_string_lossy().into_owned(),
+    ]
+}
+
+/// Each pod's CPU and memory, heaviest first. A summary that isn't JSON gives none.
+pub fn parse_summary(text: &str) -> Vec<Pod> {
+    let summary: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    let mut pods: Vec<Pod> = summary["pods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| Pod {
+            namespace: p["podRef"]["namespace"].as_str().unwrap_or_default().into(),
+            name: p["podRef"]["name"].as_str().unwrap_or_default().into(),
+            cpu_percent: (p["cpu"]["usageNanoCores"].as_f64().unwrap_or(0.0) / 1e6).round() / 10.0,
+            memory_mb: p["memory"]["workingSetBytes"].as_u64().unwrap_or(0) / (1024 * 1024),
+        })
+        .collect();
+    pods.sort_by(|a, b| b.memory_mb.cmp(&a.memory_mb).then_with(|| a.name.cmp(&b.name)));
+    pods
+}
+
+/// Asked only while a cluster's Stats page is open, or by `sandbox_stats(pods=true)`; 10 s limit.
+pub fn pods(kubectl: &std::path::Path, kubeconfig: &std::path::Path, cluster: &str) -> super::VmResult<Vec<Pod>> {
+    let mut cmd = std::process::Command::new(kubectl);
+    cmd.args(summary_args(&node_of(cluster), kubeconfig));
+    let ran = engine::run_limited(cmd, POD_LIMIT)?;
+    Ok(if ran.ok { parse_summary(&ran.stdout) } else { Vec::new() })
+}
+
 /// The host processes that are Ducky's VM on `os`, and what the label must say about them.
 pub fn vm_processes(os: Os) -> (&'static [&'static str], &'static str) {
     match os {

@@ -1,7 +1,7 @@
 //! The meter's figures as JSON (S8.24, S8.25).
 //!
 //! [`figures`] feeds `sandbox_overview`: one snapshot with containers, plus `history` for the
-//! row named in `history_for`.
+//! row named in `history_for` over `range` (`10m`, `1h` or `24h`; S8.33).
 //!
 //! [`sandbox_stats`] is the agents' read-only tool: what this chat's sandbox costs, the other
 //! sandboxes as one number (their row names never leave), the VM, the budget, the caps and
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::stats::{Meter, Snapshot, Source, Target, REUSE};
+use super::stats::{Meter, Point, Range, Snapshot, Source, Target, REUSE};
 use super::vm::Budget;
 
 pub const MAX_SECONDS: u64 = 30;
@@ -23,12 +23,32 @@ const NEAR: f64 = 0.9;
 const LOW_PC_MB: u64 = 1024;
 
 pub fn figures(meter: &Meter, src: &dyn Source, targets: &[Target], budget: Option<Budget>, args: &Value) -> Value {
-    let snap = meter.snapshot(src, targets, budget, true, Instant::now());
+    let now = Instant::now();
+    let snap = meter.snapshot(src, targets, budget, true, now);
     let mut out = serde_json::to_value(&snap).unwrap_or_else(|_| json!({}));
     if let Some(name) = args["history_for"].as_str() {
-        out["history"] = json!(meter.history(name));
+        let Some(range) = Range::parse(args["range"].as_str().unwrap_or("10m")) else {
+            return json!({"ok": false, "error": "range is 10m, 1h or 24h"});
+        };
+        out["history"] = json!(meter.history_range(name, range, now));
+        out["range"] = json!(range.word());
+        // ponytail: in memory only; persist when people ask for more than since-start.
+        out["history_note"] = json!("kept in memory: it starts again when Ducky restarts");
     }
     out
+}
+
+/// The average and the peak over `points`.
+fn over(points: &[Point], range: Range) -> Value {
+    let n = points.len().max(1) as f64;
+    json!({
+        "range": range.word(),
+        "points": points.len(),
+        "cpu_percent": round1(points.iter().map(|p| p.cpu_percent).sum::<f64>() / n),
+        "cpu_peak": points.iter().map(|p| p.cpu_percent).fold(0.0, f64::max),
+        "memory_mb": (points.iter().map(|p| p.memory_mb).sum::<u64>() as f64 / n) as u64,
+        "peak_mb": points.iter().map(|p| p.memory_mb).max().unwrap_or(0),
+    })
 }
 
 /// What `sandbox_stats` is asked about.
@@ -40,6 +60,8 @@ pub struct Ask<'a> {
     pub budget: Option<Budget>,
     /// The caps each row runs under (S6.14), passed through.
     pub caps: Value,
+    /// Also answer the average and the peak over this range (S8.33).
+    pub range: Option<Range>,
 }
 
 /// Sleep, then say what time it is (a fake clock in tests).
@@ -124,9 +146,18 @@ pub fn sandbox_stats(meter: &Meter, src: &dyn Source, ask: &Ask, seconds: u64, w
         None => vm = json!({ "state": state }),
     }
 
+    let over_range = ask.range.map(|range| {
+        let mut rows = serde_json::Map::new();
+        for r in last.rows.iter().filter(|r| r.sandbox == ask.sandbox) {
+            rows.insert(r.name.clone(), over(&meter.history_range(&r.name, range, now), range));
+        }
+        json!({"sandbox": over(&meter.history_range(ask.sandbox, range, now), range), "rows": rows})
+    });
+
     json!({
         "ok": true,
         "seconds": seconds,
+        "over": over_range,
         "samples": snaps.len(),
         "rows": rows,
         "sandbox": sandbox,
@@ -154,7 +185,7 @@ mod tests {
     }
 
     fn ask<'a>(targets: &'a [Target]) -> Ask<'a> {
-        Ask { sandbox: "mine", targets, budget: Some(Budget { memory_mb: 8192, cpus: 4 }), caps: json!({"level": "watched"}) }
+        Ask { sandbox: "mine", targets, budget: Some(Budget { memory_mb: 8192, cpus: 4 }), caps: json!({"level": "watched"}), range: None }
     }
 
     #[test]
@@ -168,6 +199,29 @@ mod tests {
         assert!(out.get("history").is_none());
         let out = figures(&meter, &fake, &shop, None, &json!({"history_for": "shop"}));
         assert_eq!(out["history"][0]["memory_mb"], 612);
+        assert_eq!(out["range"], "10m");
+        let out = figures(&meter, &fake, &shop, None, &json!({"history_for": "shop", "range": "24h"}));
+        assert_eq!(out["history"].as_array().unwrap().len(), 1);
+        assert!(out["history_note"].as_str().unwrap().contains("restarts"));
+        assert_eq!(figures(&meter, &fake, &shop, None, &json!({"history_for": "shop", "range": "1w"}))["ok"], false);
+    }
+
+    #[test]
+    fn a_range_answers_the_average_and_the_peak_over_it() {
+        let (fake, meter, t0) = (Fake::default(), Meter::default(), Instant::now());
+        let targets = [row("shop", "mine", 10, None)];
+        for (i, mb) in [600u64, 2100, 600, 600].into_iter().enumerate() {
+            set(&fake, &[p(10, 1, "node", mb, 0.0)]);
+            meter.snapshot(&fake, &targets, None, false, t0 + crate::sandbox::stats::MINUTE * i as u32);
+        }
+        let now = t0 + crate::sandbox::stats::MINUTE * 3;
+        let mut a = ask(&targets);
+        a.range = Some(Range::Day);
+        let out = sandbox_stats(&meter, &fake, &a, 0, &mut |_| now);
+        assert_eq!(out["over"]["sandbox"]["peak_mb"], 2100);
+        assert_eq!(out["over"]["rows"]["shop"]["memory_mb"], 975);
+        assert_eq!(out["over"]["rows"]["shop"]["range"], "24h");
+        assert!(sandbox_stats(&meter, &fake, &ask(&targets), 0, &mut |_| now)["over"].is_null());
     }
 
     #[test]
