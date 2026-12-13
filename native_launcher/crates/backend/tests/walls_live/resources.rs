@@ -7,7 +7,7 @@
 //! | step | filters | cases |
 //! |---|---|---|
 //! | S9.15 | `caps::container_`, `caps::budget_` | [`LIVE_CASES`] with those prefixes |
-//! | S9.20 | `caps::watchdog_`, `caps::apps_`, `caps::cost_` | [`LIVE_CASES`] with those prefixes (`cost_` belongs to the cost owner) |
+//! | S9.20 | `caps::watchdog_`, `caps::apps_`, `caps::cost_` | [`LIVE_CASES`] with those prefixes |
 //!
 //! Every scenario is written once against [`Budgets`] and returns `Err(why)` on a wrong
 //! outcome. The plain `cargo test` runs each one on [`Model`] (a fixture) and on a broken
@@ -120,6 +120,22 @@ pub trait Budgets {
     fn tick(&mut self) {
         std::thread::sleep(Duration::from_millis(200));
     }
+    /// Watches the budgets for `for_` with nobody asking for numbers (no panel, no
+    /// `sandbox_stats`) and reports what measuring cost.
+    fn observe(&mut self, for_: Duration) -> Result<Observed, String>;
+}
+
+/// What measuring cost over one [`Budgets::observe`] window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Observed {
+    /// Container-engine (`podman`) processes started, per whole minute of the window.
+    pub engine_starts_per_minute: Vec<u32>,
+    /// Engine calls of any kind (process starts and API requests).
+    pub engine_calls: u32,
+    /// Sampling ticks the budgets ran.
+    pub ticks: u32,
+    /// CPU time the backend process used in the window.
+    pub backend_cpu: Duration,
 }
 
 /// Opens the budgets for one data root (reopening = a new session, same history).
@@ -304,6 +320,28 @@ fn check_watchdog_history_retained(b: &mut dyn Budgets, root: &DataRoot, open: O
     check(h.iter().any(|e| e.job == hog && e.kind == "stopped" && !e.reason.is_empty()), || "the stop event has no reason".into())
 }
 
+/// Two minutes with one stack and one walled app running: at most one engine process
+/// a minute and under 1% of one core for the backend (S9.20 point 5).
+fn check_cost_measuring_is_almost_free(b: &mut dyn Budgets, root: &DataRoot, _: Open) -> Result<(), String> {
+    b.start(&JobSpec::new(Pool::Containers, "stack", 256, 32, 1), root)?;
+    b.start(&JobSpec::new(Pool::Apps, "app", 256, 32, 1), root)?;
+    let window = Duration::from_secs(120);
+    let seen = b.observe(window)?;
+    let share = seen.backend_cpu.as_secs_f64() / window.as_secs_f64() * 100.0;
+    eprintln!("walls-live: cost {:?} podman starts per minute, {} engine calls, {} ticks, {share:.2}% of a core", seen.engine_starts_per_minute, seen.engine_calls, seen.ticks);
+    check(seen.engine_starts_per_minute.len() >= 2, || format!("the window covered {} whole minutes, not 2", seen.engine_starts_per_minute.len()))?;
+    check(seen.engine_starts_per_minute.iter().all(|&n| n <= 1), || format!("more than one podman start in a minute: {:?}", seen.engine_starts_per_minute))?;
+    check(seen.ticks >= 1, || "no sampling tick with programs running: nothing was measured".into())?;
+    check(share < 1.0, || format!("the backend used {share:.2}% of a core while measuring"))
+}
+
+/// Two minutes with nothing sandboxed running: no sampling tick and no engine call.
+fn check_cost_nothing_running_means_no_tick(b: &mut dyn Budgets, _: &DataRoot, _: Open) -> Result<(), String> {
+    let seen = b.observe(Duration::from_secs(120))?;
+    eprintln!("walls-live: idle {} ticks, {} engine calls", seen.ticks, seen.engine_calls);
+    check(seen.ticks == 0 && seen.engine_calls == 0 && seen.engine_starts_per_minute.iter().all(|&n| n == 0), || format!("idle, yet measuring ran: {seen:?}"))
+}
+
 /// Live case names, in module order; the filters' nonzero-match check reads this.
 pub const LIVE_CASES: &[&str] = &[
     "budget_automatic_rows",
@@ -316,6 +354,8 @@ pub const LIVE_CASES: &[&str] = &[
     "watchdog_low_priority_fallback",
     "watchdog_shutdown_owned_only",
     "watchdog_history_retained",
+    "cost_measuring_is_almost_free",
+    "cost_nothing_running_means_no_tick",
 ];
 
 // ---------------------------------------------------------------- live cases
@@ -366,6 +406,8 @@ live_cases! {
     watchdog_low_priority_fallback: [Apps] => check_watchdog_low_priority_fallback;
     watchdog_shutdown_owned_only: [Apps, Containers] => check_watchdog_shutdown_owned_only;
     watchdog_history_retained: [Apps] => check_watchdog_history_retained;
+    cost_measuring_is_almost_free: [Containers, Apps] => check_cost_measuring_is_almost_free;
+    cost_nothing_running_means_no_tick: [] => check_cost_nothing_running_means_no_tick;
 }
 
 fn hog_name() -> String {
@@ -411,6 +453,8 @@ enum Bug {
     LowersEveryone,
     ShutdownForgets,
     ForgetsHistory,
+    SamplesEverySecond,
+    TicksWhileIdle,
 }
 
 struct FJob {
@@ -534,6 +578,16 @@ impl Budgets for Model {
         self.end(job, "process ended outside Ducky");
         Ok(())
     }
+    /// One sample a minute while anything runs (one `podman stats` each, 5 ms of CPU);
+    /// none while idle.
+    fn observe(&mut self, for_: Duration) -> Result<Observed, String> {
+        let running = self.jobs.iter().any(|j| j.outcome == Outcome::Running);
+        let every = if self.bug == Some(Bug::SamplesEverySecond) { 1 } else { 60 };
+        let minutes = (for_.as_secs() / 60) as u32;
+        let per_minute = if running || self.bug == Some(Bug::TicksWhileIdle) { 60 / every } else { 0 };
+        let ticks = per_minute * minutes;
+        Ok(Observed { engine_starts_per_minute: vec![per_minute as u32; minutes as usize], engine_calls: ticks as u32, ticks: ticks as u32, backend_cpu: Duration::from_millis(5) * ticks as u32 })
+    }
     fn deadline(&self) -> Duration {
         Duration::from_millis(50)
     }
@@ -580,6 +634,8 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     ("watchdog_low_priority_fallback", check_watchdog_low_priority_fallback),
     ("watchdog_shutdown_owned_only", check_watchdog_shutdown_owned_only),
     ("watchdog_history_retained", check_watchdog_history_retained),
+    ("cost_measuring_is_almost_free", check_cost_measuring_is_almost_free),
+    ("cost_nothing_running_means_no_tick", check_cost_nothing_running_means_no_tick),
 ];
 
 mod fixture {
@@ -607,6 +663,8 @@ mod fixture {
             (Bug::LowersEveryone, check_watchdog_low_priority_fallback),
             (Bug::ShutdownForgets, check_watchdog_shutdown_owned_only),
             (Bug::ForgetsHistory, check_watchdog_history_retained),
+            (Bug::SamplesEverySecond, check_cost_measuring_is_almost_free),
+            (Bug::TicksWhileIdle, check_cost_nothing_running_means_no_tick),
         ];
         for (bug, scenario) in cases {
             let why = on_fixture(Some(*bug), Hold::Watchdog, *scenario).expect_err(&format!("{bug:?} passed its scenario"));
@@ -653,7 +711,7 @@ mod fixture {
         let module = hog_name().split_once("::").map(|(m, _)| m.to_string()).unwrap();
         for step in ["S9.15", "S9.20"] {
             let step = crate::STEPS.iter().find(|s| s.id == step).unwrap();
-            for filter in step.filters.iter().filter(|f| !f.ends_with("cost_")) {
+            for filter in step.filters.iter() {
                 let prefix = filter.strip_prefix(&format!("{module}::")).unwrap_or_else(|| panic!("{filter} is not in `{module}`: mount this file as `mod caps`"));
                 assert!(LIVE_CASES.iter().any(|c| c.starts_with(prefix)), "{} {filter} matches no case", step.id);
             }
