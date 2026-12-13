@@ -5,14 +5,29 @@
 //! Opened on first use with the VM's engine, a [`FileJournal`] in Ducky's app data and
 //! `max_heavy` from the containers budget ([`set_containers_budget`] at app start; automatic
 //! otherwise). A journal that can't be opened refuses every job instead of running unjournaled.
+//!
+//! [`submit`] is the one path for a change to a chat's services (build, pull, transfer, up,
+//! down, update, cluster start): checked name, Compose / Kubernetes validators, a fresh
+//! registry grant, the cluster gate and a generation recheck, then one journaled job. A
+//! failed update or build falls back to the last good image. Pinned digests and grants never
+//! reach the answer. [`PodmanInspect`] is the read-only `inspect::Engine` over the VM's Podman.
 
+use std::io::{self, Read};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::Duration;
 
-use super::operations::{FileJournal, Journal, MemJournal, Operations};
+use regex::Regex;
+use serde_json::{json, Value};
+
+use super::inspect::{self, Node, NodeKind, RawProcess, Ticket};
+use super::kube_check::check_kube;
+use super::operations::{Action, FileJournal, Job, JobState, Journal, MemJournal, Operations, Request};
 use super::settings::Budget as Row;
+use super::stack_check::check_compose;
 use super::tools::agent_actions;
-use super::vm::{budget, engine, Engine};
+use super::vm::{budget, engine, CancelReason, Engine, EngineState, Generation, JobSpec, OperationKey, OwnerKey, VmError, VmResult};
 
 static OPS: OnceLock<Arc<Operations>> = OnceLock::new();
 static CONTAINERS: OnceLock<Row> = OnceLock::new();
@@ -59,10 +74,458 @@ fn install(make: impl FnOnce() -> Operations) -> &'static Operations {
     })
 }
 
+// ---------------------------------------------------------------- service changes
+
+const JOB_TIMEOUT: Duration = Duration::from_secs(3600);
+static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_.-]{0,62}$").expect("name"));
+static DIGEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"sha256:[0-9a-f]{12,64}").expect("digest"));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verb {
+    Build,
+    Pull,
+    Transfer,
+    Up,
+    Down,
+    Update,
+    ClusterStart,
+}
+
+impl Verb {
+    pub fn word(self) -> &'static str {
+        match self {
+            Verb::Build => "build",
+            Verb::Pull => "pull",
+            Verb::Transfer => "transfer",
+            Verb::Up => "up",
+            Verb::Down => "down",
+            Verb::Update => "update",
+            Verb::ClusterStart => "cluster-start",
+        }
+    }
+    fn heavy(self) -> bool {
+        matches!(self, Verb::Build | Verb::Pull | Verb::Transfer | Verb::ClusterStart)
+    }
+}
+
+/// The project files a change carries, checked before any job starts.
+#[derive(Clone, Debug)]
+pub enum Input {
+    None,
+    /// A resolved compose model, its project folder and the shared networks it joined.
+    Compose { model: Value, root: PathBuf, joined: Vec<String> },
+    Kube { yaml: String, dir: PathBuf },
+}
+
+/// One change to a chat's service, from a tab click or an agent tool.
+#[derive(Clone, Debug)]
+pub struct Change {
+    /// The caller's request id: the same id is the same job, however often it is sent.
+    pub request: String,
+    pub owner: OwnerKey,
+    pub resource: String,
+    /// The generation the caller previewed (0: it does not exist yet).
+    pub seen: Generation,
+    pub verb: Verb,
+    /// Checked engine arguments; never secrets.
+    pub args: Vec<String>,
+    pub input: Input,
+    /// A registry grant id for a private pull; handed to the job in its environment only.
+    pub grant: Option<String>,
+    /// The image to go back to when an update or build fails.
+    pub last_good: Option<String>,
+    pub temps: Vec<String>,
+}
+
+impl Change {
+    fn key(&self) -> OperationKey {
+        OperationKey(format!("{}/{}/{}/{}@{}", self.verb.word(), self.request, self.owner.sandbox, self.resource, self.seen.0))
+    }
+}
+
+/// What a change is checked against right before it starts.
+pub trait Checks {
+    /// The resource's generation now (0: absent), from the inventory; never wakes the engine.
+    fn generation(&self, owner: &OwnerKey, resource: &str) -> Result<Generation, String>;
+    /// The grant is still valid for this owner.
+    fn grant(&self, owner: &OwnerKey, grant: &str) -> bool;
+    /// A cluster may start now; Err is the refusal with its fix.
+    fn cluster(&self) -> Result<(), String>;
+}
+
+/// Check `change` and run it as one journaled job (plus the last-good fallback when it
+/// fails). A retry of the same request answers the first jobs without checking again.
+pub fn submit(ops: &Operations, checks: &dyn Checks, change: Change) -> Result<Value, String> {
+    let key = change.key();
+    let fallback_key = OperationKey(format!("{}#last-good", key.0));
+    let grant = change.grant.as_deref();
+    let jobs = ops.list(&change.owner.chat);
+    if let Some(first) = jobs.iter().find(|j| j.key == key) {
+        return Ok(answer(first, jobs.iter().find(|j| j.key == fallback_key), grant));
+    }
+
+    if !NAME.is_match(&change.resource) {
+        return Err(format!("{:?} is not a service name (lowercase letters, digits, . _ -)", change.resource));
+    }
+    let payload = match &change.input {
+        Input::None => None,
+        Input::Compose { model, root, joined } => Some(check_compose(model, root, joined)?.to_string()),
+        Input::Kube { yaml, dir } => Some(check_kube(yaml, dir, &change.owner)?),
+    };
+    if let Some(g) = grant {
+        if !checks.grant(&change.owner, g) {
+            return Err("the registry sign-in for this pull expired or was withdrawn; sign in again".into());
+        }
+    }
+    if change.verb == Verb::ClusterStart {
+        checks.cluster()?;
+    }
+    let now = checks.generation(&change.owner, &change.resource)?;
+    if now != change.seen {
+        return Err(format!("{} changed since the preview (generation {} → {}); preview again", change.resource, change.seen.0, now.0));
+    }
+
+    let mut args = vec![change.verb.word().to_string(), change.resource.clone()];
+    args.extend(change.args.iter().cloned());
+    args.extend(payload);
+    let env = grant.map(|g| vec![("DUCKY_REGISTRY_GRANT".to_string(), g.to_string())]).unwrap_or_default();
+    let request = |key: OperationKey, args: Vec<String>, heavy: bool| Request {
+        key,
+        owner: change.owner.clone(),
+        resource: change.resource.clone(),
+        generation: change.seen,
+        action: Action::Run(JobSpec { program: "service".into(), args, cwd: None, env: env.clone(), timeout: JOB_TIMEOUT }),
+        heavy,
+        temps: change.temps.clone(),
+    };
+    let first = ops.start(request(key, args, change.verb.heavy())).map_err(|e| e.to_string())?;
+
+    let fallback = match (&first.state, &change.last_good) {
+        (JobState::Failed(_), Some(image)) if matches!(change.verb, Verb::Update | Verb::Build) => {
+            let args = vec!["up".into(), change.resource.clone(), "--image".into(), image.clone()];
+            Some(ops.start(request(fallback_key, args, false)).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+    Ok(answer(&first, fallback.as_ref(), grant))
+}
+
+fn answer(first: &Job, fallback: Option<&Job>, grant: Option<&str>) -> Value {
+    json!({"job": job_json(first, grant), "fallback": fallback.map(|j| job_json(j, grant))})
+}
+
+/// A job for the tab or a tool: digests and the grant redacted out of every text.
+pub fn job_json(job: &Job, grant: Option<&str>) -> Value {
+    let clean = |s: &str| {
+        let s = DIGEST.replace_all(s, "sha256:[pinned]").into_owned();
+        match grant.filter(|g| !g.is_empty()) {
+            Some(g) => s.replace(g, "[grant]"),
+            None => s,
+        }
+    };
+    let (state, detail) = match &job.state {
+        JobState::Queued => ("queued", String::new()),
+        JobState::Running => ("running", String::new()),
+        JobState::Succeeded => ("succeeded", String::new()),
+        JobState::Failed(d) => ("failed", clean(d)),
+        JobState::Cancelled => ("cancelled", String::new()),
+        JobState::Interrupted => ("interrupted", String::new()),
+        JobState::Uncertain(d) => ("uncertain", clean(d)),
+    };
+    json!({
+        "id": job.id, "resource": job.resource, "state": state, "detail": detail,
+        "progress": job.progress.iter().map(|l| clean(l)).collect::<Vec<_>>(),
+        "exit_code": job.outcome.as_ref().map(|o| o.exit_code),
+        "stdout": job.outcome.as_ref().map(|o| clean(&o.stdout)),
+        "stderr": job.outcome.as_ref().map(|o| clean(&o.stderr)),
+    })
+}
+
+// ---------------------------------------------------------------- read-only inspection
+
+/// A Podman call whose stdout is streamed. Production is [`CommandPodman`].
+pub trait Podman: Send + Sync {
+    fn stream(&self, args: &[&str]) -> Result<Box<dyn Read>, String>;
+}
+
+/// Podman through the VM's command builder (`EngineCmd::command`).
+pub struct CommandPodman(pub Box<dyn Fn(&[&str]) -> Command + Send + Sync>);
+
+impl Podman for CommandPodman {
+    fn stream(&self, args: &[&str]) -> Result<Box<dyn Read>, String> {
+        let mut child = (self.0)(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("podman did not start: {e}"))?;
+        let out = child.stdout.take().ok_or("podman gave no output")?;
+        let err = child.stderr.take();
+        Ok(Box::new(ChildOut { child, out, err }))
+    }
+}
+
+/// The stream: a non-zero exit is an error at its end; dropping it early stops podman.
+// ponytail: stderr is read only after exit; fine for podman's short errors.
+struct ChildOut {
+    child: Child,
+    out: ChildStdout,
+    err: Option<ChildStderr>,
+}
+
+impl Read for ChildOut {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.out.read(buf)?;
+        if n == 0 && !buf.is_empty() {
+            let status = self.child.wait()?;
+            if !status.success() {
+                let mut text = String::new();
+                if let Some(mut e) = self.err.take() {
+                    let _ = e.read_to_string(&mut text);
+                }
+                return Err(io::Error::other(format!("podman exited {status}: {}", text.trim())));
+            }
+        }
+        Ok(n)
+    }
+}
+
+impl Drop for ChildOut {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// [`inspect::Engine`] over the VM's Podman. Only `container inspect`, `top` and `cp <id>:<path> -`
+/// (the archive read, to stdout) are ever run: no exec, start or write, and nothing runs
+/// unless the engine is already Ready. The panel reaches it through `inspect::Ctx`; it is never
+/// an agent tool.
+pub struct PodmanInspect {
+    pub podman: Box<dyn Podman>,
+    pub engine_id: String,
+    /// Health read; never wakes the engine.
+    pub state: Box<dyn Fn() -> EngineState + Send + Sync>,
+}
+
+fn exact(id: &str) -> VmResult<()> {
+    if id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        Ok(())
+    } else {
+        Err(VmError::BadRequest { reason: "inspection needs the exact 64-character container id".into() })
+    }
+}
+
+fn missing(text: &str) -> bool {
+    let t = text.to_lowercase();
+    ["no such", "could not find", "not found", "does not exist"].iter().any(|k| t.contains(k))
+}
+
+fn engine_err(text: impl ToString) -> VmError {
+    VmError::Refused { reason: text.to_string(), fix: "refresh, or check the sandbox's services".into() }
+}
+
+impl PodmanInspect {
+    fn call(&self, args: &[&str]) -> VmResult<Box<dyn Read>> {
+        if (self.state)() != EngineState::Ready {
+            return Err(VmError::Refused { reason: "the container engine is not running".into(), fix: "start the sandbox's services first".into() });
+        }
+        let read_only = matches!(args, ["container", "inspect", ..] | ["top", ..]) || matches!(args, ["cp", src, "-"] if src.contains(':'));
+        if !read_only {
+            return Err(VmError::BadRequest { reason: "inspection only reads".into() });
+        }
+        self.podman.stream(args).map_err(engine_err)
+    }
+
+    /// The archive of `path` in container `id`, or None when the path or id is gone.
+    fn archive(&self, id: &str, path: &str) -> VmResult<Option<(Box<dyn Read>, Head)>> {
+        exact(id)?;
+        let src = format!("{id}:{path}");
+        let mut r = match self.call(&["cp", &src, "-"]) {
+            Ok(r) => r,
+            Err(VmError::Refused { reason, .. }) if missing(&reason) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match next_head(&mut *r) {
+            Ok(Some(h)) => Ok(Some((r, h))),
+            Ok(None) => Ok(None),
+            Err(e) if missing(&e.to_string()) => Ok(None),
+            Err(e) => Err(engine_err(e)),
+        }
+    }
+}
+
+impl inspect::Engine for PodmanInspect {
+    fn engine_id(&self) -> String {
+        self.engine_id.clone()
+    }
+
+    fn state(&self) -> EngineState {
+        (self.state)()
+    }
+
+    fn inspect(&self, id: &str) -> VmResult<Option<Value>> {
+        exact(id)?;
+        let mut text = String::new();
+        let read = self.call(&["container", "inspect", "--format", "json", id]).and_then(|mut r| r.read_to_string(&mut text).map_err(engine_err));
+        match read {
+            Ok(_) => {}
+            Err(VmError::Refused { reason, .. }) if missing(&reason) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|e| engine_err(format!("unreadable inspect answer: {e}")))?;
+        let doc = v.as_array().and_then(|a| a.first()).cloned().unwrap_or(v);
+        // Podman matches id prefixes: only the exact id counts.
+        Ok((doc.get("Id").and_then(Value::as_str) == Some(id)).then_some(doc))
+    }
+
+    fn processes(&self, id: &str, limit: usize) -> VmResult<Vec<RawProcess>> {
+        exact(id)?;
+        let mut text = String::new();
+        self.call(&["top", id, "pid", "args"])?.read_to_string(&mut text).map_err(engine_err)?;
+        Ok(text
+            .lines()
+            .skip(1)
+            .filter_map(|l| {
+                let (pid, command) = l.trim().split_once(char::is_whitespace)?;
+                Some(RawProcess { pid: pid.parse().ok()?, command: command.trim().into(), memory_mb: None, cpu_percent: None })
+            })
+            .take(limit)
+            .collect())
+    }
+
+    fn stat(&self, id: &str, path: &str) -> VmResult<Option<Node>> {
+        Ok(self.archive(id, path)?.map(|(_, h)| h.node(base(&h.path))))
+    }
+
+    // ponytail: the archive streams the whole subtree, read until `limit` children; the REST
+    // archive endpoint costs the same, a guest-side lister would not.
+    fn list(&self, id: &str, path: &str, limit: usize) -> VmResult<Vec<Node>> {
+        let Some((mut r, first)) = self.archive(id, path)? else { return Ok(Vec::new()) };
+        let prefix = format!("{}/", first.path);
+        let mut out = Vec::new();
+        skip(&mut *r, padded(first.data)).map_err(engine_err)?;
+        while out.len() < limit {
+            let Some(h) = next_head(&mut *r).map_err(engine_err)? else { break };
+            skip(&mut *r, padded(h.data)).map_err(engine_err)?;
+            if let Some(rest) = h.path.strip_prefix(&prefix).filter(|rest| !rest.is_empty() && !rest.contains('/')) {
+                out.push(h.node(rest.to_string()));
+            }
+        }
+        Ok(out)
+    }
+
+    fn read(&self, id: &str, path: &str, max: usize, ticket: &Ticket) -> VmResult<Vec<u8>> {
+        let (mut r, h) = self.archive(id, path)?.ok_or_else(|| VmError::NotFound { name: path.into() })?;
+        if h.kind != NodeKind::File {
+            return Err(VmError::BadRequest { reason: format!("{path} is not a regular file") });
+        }
+        let want = h.size.min(max as u64) as usize;
+        let mut out = Vec::with_capacity(want.min(1 << 16));
+        let mut buf = [0u8; 8192];
+        while out.len() < want {
+            if ticket.cancelled() {
+                return Err(VmError::Cancelled(CancelReason::ByCaller));
+            }
+            let n = r.read(&mut buf[..(want - out.len()).min(8192)]).map_err(engine_err)?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        Ok(out)
+    }
+
+    fn confined_reads(&self) -> bool {
+        true // `podman cp` resolves every path inside the container's root
+    }
+}
+
+// --- just enough tar to read the archive stream
+
+struct Head {
+    path: String,
+    kind: NodeKind,
+    /// Data bytes after the header.
+    data: u64,
+    link: Option<String>,
+}
+
+impl Head {
+    fn node(&self, name: String) -> Node {
+        Node { name, kind: self.kind, size: if self.kind == NodeKind::File { self.data } else { 0 }, link: self.link.clone() }
+    }
+}
+
+fn base(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_string()
+}
+
+fn padded(size: u64) -> u64 {
+    size.div_ceil(512) * 512
+}
+
+fn skip(r: &mut dyn Read, n: u64) -> io::Result<()> {
+    io::copy(&mut Read::take(r, n), &mut io::sink()).map(|_| ())
+}
+
+fn field(f: &[u8]) -> String {
+    String::from_utf8_lossy(&f[..f.iter().position(|b| *b == 0).unwrap_or(f.len())]).into_owned()
+}
+
+fn octal(f: &[u8]) -> u64 {
+    u64::from_str_radix(field(f).trim(), 8).unwrap_or(0)
+}
+
+fn block(r: &mut dyn Read, buf: &mut [u8; 512]) -> io::Result<bool> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..])? {
+            0 if got == 0 => return Ok(false),
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => got += n,
+        }
+    }
+    Ok(true)
+}
+
+fn next_head(r: &mut dyn Read) -> io::Result<Option<Head>> {
+    let mut long: Option<String> = None;
+    let mut h = [0u8; 512];
+    loop {
+        if !block(r, &mut h)? || h.iter().all(|b| *b == 0) {
+            return Ok(None);
+        }
+        let size = octal(&h[124..136]);
+        let flag = h[156];
+        if flag == b'x' || flag == b'L' {
+            let mut body = Vec::new();
+            Read::take(&mut *r, size).read_to_end(&mut body)?;
+            skip(r, padded(size) - size)?;
+            long = if flag == b'L' { Some(field(&body)) } else { pax_path(&body).or(long) };
+            continue;
+        }
+        let path = long.take().unwrap_or_else(|| {
+            let (prefix, name) = (field(&h[345..500]), field(&h[..100]));
+            if prefix.is_empty() { name } else { format!("{prefix}/{name}") }
+        });
+        let kind = match flag {
+            b'5' => NodeKind::Dir,
+            b'0' | 0 | b'7' | b'1' => NodeKind::File,
+            b'2' => NodeKind::Link,
+            _ => NodeKind::Special,
+        };
+        let path = path.trim_start_matches("./").trim_end_matches('/').to_string();
+        return Ok(Some(Head { path: if path.is_empty() { ".".into() } else { path }, kind, data: size, link: (flag == b'2').then(|| field(&h[157..257])) }));
+    }
+}
+
+fn pax_path(body: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(body).lines().find_map(|l| l.split_once(' ')?.1.strip_prefix("path=").map(str::to_string))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::vm::{Capacity, Commands, EngineState, Health, Installer, Recovery, Services, Storage};
+    use crate::sandbox::vm::{Capacity, Commands, Health, Installer, InventorySnapshot, JobResult, Recovery, ResourceRef, Services, Storage};
+    use std::collections::HashSet;
+    use std::io::Cursor;
+    use std::sync::{Condvar, Mutex, MutexGuard};
 
     struct Idle;
     impl Commands for Idle {}
@@ -89,5 +552,307 @@ mod tests {
     fn heavy_slots_follow_the_containers_budget() {
         assert_eq!(max_heavy(Row { memory_gb: 0.0, cores: 3 }), 3);
         assert!(max_heavy(Row { memory_gb: 0.0, cores: 0 }) >= 2, "automatic is at least 2");
+    }
+
+    // --- service changes ---------------------------------------------------------------
+
+    const SHA: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[derive(Default)]
+    struct S {
+        resources: Vec<ResourceRef>,
+        /// `verb resource` of every run, in order.
+        runs: Vec<String>,
+        fail: HashSet<String>,
+        block: bool,
+        entered: u32,
+        cancelled: HashSet<String>,
+    }
+
+    #[derive(Default)]
+    struct Eng {
+        s: Mutex<S>,
+        cv: Condvar,
+    }
+
+    impl Eng {
+        fn with(names: &[&str]) -> Arc<Eng> {
+            let e = Eng::default();
+            e.s().resources = names.iter().map(|n| ResourceRef { owner: me(), name: n.to_string(), generation: Generation(1) }).collect();
+            Arc::new(e)
+        }
+        fn s(&self) -> MutexGuard<'_, S> {
+            self.s.lock().unwrap()
+        }
+        fn gen(&self, name: &str) -> u64 {
+            self.s().resources.iter().find(|r| r.name == name).map_or(0, |r| r.generation.0)
+        }
+    }
+
+    impl Commands for Eng {
+        fn run(&self, op: &OperationKey, owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+            let mut s = self.s();
+            let what = format!("{} {}", job.args[0], job.args[1]);
+            s.runs.push(what.clone());
+            s.entered += 1;
+            self.cv.notify_all();
+            while s.block && !s.cancelled.contains(&op.0) {
+                s = self.cv.wait(s).unwrap();
+            }
+            if s.cancelled.remove(&op.0) {
+                return Err(VmError::Cancelled(CancelReason::ByCaller));
+            }
+            if s.fail.contains(&what) {
+                return Err(VmError::Refused { reason: format!("{what} failed pulling {SHA}"), fix: "retry".into() });
+            }
+            let name = job.args[1].clone();
+            match s.resources.iter_mut().find(|r| &r.owner == owner && r.name == name) {
+                Some(r) => r.generation.0 += 1,
+                None => s.resources.push(ResourceRef { owner: owner.clone(), name, generation: Generation(1) }),
+            }
+            let grant = job.env.first().map(|(_, v)| v.as_str()).unwrap_or("");
+            Ok(JobResult { exit_code: 0, stdout: format!("pulled {SHA} with {grant}").into_bytes(), stderr: Vec::new() })
+        }
+        fn cancel(&self, op: &OperationKey, _: CancelReason) -> VmResult<()> {
+            self.s().cancelled.insert(op.0.clone());
+            self.cv.notify_all();
+            Ok(())
+        }
+    }
+    impl Health for Eng {
+        fn state(&self) -> EngineState {
+            EngineState::Ready
+        }
+    }
+    impl Storage for Eng {
+        fn inventory(&self) -> VmResult<InventorySnapshot> {
+            Ok(InventorySnapshot { state: EngineState::Ready, resources: self.s().resources.clone() })
+        }
+    }
+    impl Capacity for Eng {}
+    impl Services for Eng {}
+    impl Recovery for Eng {}
+    impl Installer for Eng {}
+
+    struct Ck {
+        eng: Arc<Eng>,
+        grants: HashSet<String>,
+        cluster: Result<(), String>,
+    }
+
+    impl Checks for Ck {
+        fn generation(&self, _: &OwnerKey, resource: &str) -> Result<Generation, String> {
+            Ok(Generation(self.eng.gen(resource)))
+        }
+        fn grant(&self, _: &OwnerKey, grant: &str) -> bool {
+            self.grants.contains(grant)
+        }
+        fn cluster(&self) -> Result<(), String> {
+            self.cluster.clone()
+        }
+    }
+
+    fn me() -> OwnerKey {
+        OwnerKey::new("chat-1", "box-1")
+    }
+
+    fn setup(names: &[&str]) -> (Arc<Eng>, Arc<Operations>, Ck) {
+        let eng = Eng::with(names);
+        let ops = Arc::new(Operations::open(eng.clone(), Arc::new(MemJournal::default()), 2));
+        let ck = Ck { eng: eng.clone(), grants: HashSet::new(), cluster: Ok(()) };
+        (eng, ops, ck)
+    }
+
+    fn change(verb: Verb, resource: &str, seen: u64) -> Change {
+        Change {
+            request: "r1".into(),
+            owner: me(),
+            resource: resource.into(),
+            seen: Generation(seen),
+            verb,
+            args: Vec::new(),
+            input: Input::None,
+            grant: None,
+            last_good: None,
+            temps: Vec::new(),
+        }
+    }
+
+    fn state(v: &Value, which: &str) -> String {
+        v[which]["state"].as_str().unwrap_or("none").to_string()
+    }
+
+    #[test]
+    fn a_retried_build_returns_the_first_job() {
+        let (eng, ops, ck) = setup(&[]);
+        let a = submit(&ops, &ck, change(Verb::Build, "web", 0)).unwrap();
+        assert_eq!(eng.gen("web"), 1, "the build bumped the generation");
+        let b = submit(&ops, &ck, change(Verb::Build, "web", 0)).unwrap();
+        assert_eq!(a, b, "the retry is answered from the first job, not refused as stale");
+        assert_eq!(eng.s().runs, ["build web"]);
+    }
+
+    #[test]
+    fn rebuilding_one_service_leaves_the_database_and_its_order_alone() {
+        let (eng, ops, ck) = setup(&["api", "db"]);
+        let out = submit(&ops, &ck, change(Verb::Build, "api", 1)).unwrap();
+        assert_eq!(state(&out, "job"), "succeeded");
+        assert_eq!(eng.s().runs, ["build api"]);
+        assert_eq!((eng.gen("api"), eng.gen("db")), (2, 1), "db was never touched");
+    }
+
+    #[test]
+    fn an_invalid_compose_file_starts_nothing() {
+        let (eng, ops, ck) = setup(&[]);
+        let mut c = change(Verb::Up, "shop", 0);
+        c.input = Input::Compose { model: json!({"name": "shop", "volumes": {"data": {"external": true}}}), root: std::env::temp_dir(), joined: Vec::new() };
+        let err = submit(&ops, &ck, c).unwrap_err();
+        assert!(err.contains("external volume"), "{err}");
+        assert!(eng.s().runs.is_empty() && ops.list("chat-1").is_empty());
+    }
+
+    #[test]
+    fn a_stale_grant_is_refused_without_naming_it_and_a_good_one_never_reaches_the_answer() {
+        let (eng, ops, mut ck) = setup(&[]);
+        let mut c = change(Verb::Pull, "cache", 0);
+        c.grant = Some("g-secret-7".into());
+        let err = submit(&ops, &ck, c.clone()).unwrap_err();
+        assert!(!err.contains("g-secret-7") && eng.s().runs.is_empty(), "{err}");
+
+        ck.grants.insert("g-secret-7".into());
+        let text = submit(&ops, &ck, c).unwrap().to_string();
+        assert!(text.contains("[grant]") && text.contains("sha256:[pinned]"), "{text}");
+        assert!(!text.contains("g-secret-7") && !text.contains(&SHA[7..]), "{text}");
+    }
+
+    #[test]
+    fn a_change_since_the_preview_is_refused() {
+        let (eng, ops, ck) = setup(&["api"]);
+        let err = submit(&ops, &ck, change(Verb::Update, "api", 0)).unwrap_err();
+        assert!(err.contains("preview again"), "{err}");
+        assert!(eng.s().runs.is_empty());
+    }
+
+    #[test]
+    fn cancelling_a_slow_pull_stops_only_that_job() {
+        let (eng, ops, ck) = setup(&[]);
+        eng.s().block = true;
+        let pull = {
+            let (ops, ck) = (ops.clone(), Ck { eng: eng.clone(), grants: HashSet::new(), cluster: Ok(()) });
+            std::thread::spawn(move || submit(&ops, &ck, change(Verb::Pull, "cache", 0)))
+        };
+        {
+            let mut s = eng.s();
+            while s.entered < 1 {
+                s = eng.cv.wait(s).unwrap();
+            }
+        }
+        let id = ops.list("chat-1")[0].id;
+        ops.cancel(id, &me()).unwrap();
+        let out = pull.join().unwrap().unwrap();
+        assert_eq!(state(&out, "job"), "cancelled");
+        assert_eq!(eng.gen("cache"), 0, "nothing was created");
+    }
+
+    #[test]
+    fn a_refused_cluster_starts_nothing() {
+        let (eng, ops, mut ck) = setup(&[]);
+        ck.cluster = Err("a cluster needs 4 GB free; stop the shop stack or raise the cluster budget".into());
+        let err = submit(&ops, &ck, change(Verb::ClusterStart, "kind", 0)).unwrap_err();
+        assert!(err.contains("4 GB"), "{err}");
+        assert!(eng.s().runs.is_empty() && ops.list("chat-1").is_empty());
+    }
+
+    #[test]
+    fn a_failed_update_retries_the_last_good_image_once() {
+        let (eng, ops, ck) = setup(&["api", "db"]);
+        eng.s().fail.insert("update api".into());
+        let mut c = change(Verb::Update, "api", 1);
+        c.last_good = Some(format!("shop-api@{SHA}"));
+        let out = submit(&ops, &ck, c.clone()).unwrap();
+        assert_eq!((state(&out, "job"), state(&out, "fallback")), ("failed".to_string(), "succeeded".to_string()));
+        assert!(!out.to_string().contains(&SHA[7..]), "pinned digest redacted");
+        let again = submit(&ops, &ck, c).unwrap();
+        assert_eq!(out, again);
+        assert_eq!(eng.s().runs, ["update api", "up api"]);
+        assert_eq!(eng.gen("db"), 1);
+    }
+
+    // --- inspection ----------------------------------------------------------------------
+
+    struct FakePodman {
+        calls: Arc<Mutex<Vec<Vec<String>>>>,
+        doc: String,
+    }
+
+    impl Podman for FakePodman {
+        fn stream(&self, args: &[&str]) -> Result<Box<dyn Read>, String> {
+            self.calls.lock().unwrap().push(args.iter().map(|a| a.to_string()).collect());
+            let body = match args {
+                ["container", "inspect", ..] => self.doc.clone().into_bytes(),
+                ["top", ..] => b"PID   COMMAND\n1     nginx: master process\n7     nginx: worker\n".to_vec(),
+                ["cp", src, "-"] if src.ends_with(":/gone") => return Err("Error: could not find /gone".into()),
+                ["cp", src, "-"] if src.ends_with("/etc/motd") => tar(&[("motd", b'0', b"hello order 42")]),
+                ["cp", ..] => tar(&[("etc/", b'5', b""), ("etc/motd", b'0', b"hello"), ("etc/ssl/", b'5', b""), ("etc/ssl/cert.pem", b'0', b"x"), ("etc/rc", b'2', b"")]),
+                _ => Vec::new(),
+            };
+            Ok(Box::new(Cursor::new(body)))
+        }
+    }
+
+    fn tar(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        let mut t = Vec::new();
+        for (name, flag, data) in entries {
+            let mut h = [0u8; 512];
+            h[..name.len()].copy_from_slice(name.as_bytes());
+            h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+            h[156] = *flag;
+            if *flag == b'2' {
+                h[157..166].copy_from_slice(b"/etc/motd");
+            }
+            t.extend_from_slice(&h);
+            t.extend_from_slice(data);
+            t.extend(vec![0u8; (padded(data.len() as u64) as usize) - data.len()]);
+        }
+        t.extend(vec![0u8; 1024]);
+        t
+    }
+
+    const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn podman(ready: bool) -> (PodmanInspect, Arc<Mutex<Vec<Vec<String>>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let fake = FakePodman { calls: calls.clone(), doc: format!(r#"[{{"Id":"{ID}","State":{{"Status":"exited"}}}}]"#) };
+        let state = if ready { EngineState::Ready } else { EngineState::Sleeping };
+        (PodmanInspect { podman: Box::new(fake), engine_id: "podman-1".into(), state: Box::new(move || state.clone()) }, calls)
+    }
+
+    #[test]
+    fn the_inspect_engine_has_no_write_call() {
+        use inspect::Engine as _;
+        let (eng, calls) = podman(true);
+        let ticket = inspect::SELECTIONS.select("project-services-test");
+        assert_eq!(eng.inspect(ID).unwrap().unwrap()["Id"], ID);
+        assert_eq!(eng.processes(ID, 10).unwrap().iter().map(|p| p.pid).collect::<Vec<_>>(), [1, 7]);
+        let names: Vec<String> = eng.list(ID, "/etc", 10).unwrap().into_iter().map(|n| n.name).collect();
+        assert_eq!(names, ["motd", "ssl", "rc"], "direct children only");
+        assert_eq!(eng.stat(ID, "/etc/motd").unwrap().unwrap().size, 14);
+        assert_eq!(eng.read(ID, "/etc/motd", 5, &ticket).unwrap(), b"hello");
+        assert!(eng.stat(ID, "/gone").unwrap().is_none());
+        assert!(eng.inspect("aaaa").is_err(), "a prefix is not an exact id");
+        for argv in calls.lock().unwrap().iter() {
+            let ok = matches!(argv.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["container", "inspect", ..] | ["top", ..])
+                || (argv[0] == "cp" && argv.len() == 3 && argv[1].starts_with(ID) && argv[2] == "-");
+            assert!(ok, "not a read: {argv:?}");
+        }
+        assert!(eng.call(&["exec", ID, "sh"]).is_err() && eng.call(&["cp", "-", &format!("{ID}:/etc")]).is_err());
+    }
+
+    #[test]
+    fn a_sleeping_engine_is_never_called() {
+        use inspect::Engine as _;
+        let (eng, calls) = podman(false);
+        assert!(eng.inspect(ID).is_err() && eng.list(ID, "/", 5).is_err());
+        assert!(calls.lock().unwrap().is_empty());
     }
 }
