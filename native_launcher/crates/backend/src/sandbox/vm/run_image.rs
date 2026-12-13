@@ -1,7 +1,9 @@
 //! One-off image runs (S7.1): `sandbox_run(command, image=…)` runs `sh -c <command>` in a
 //! throwaway container inside Ducky's Linux VM. Walled code never talks to Podman: the
 //! backend hands the engine one argv (never a shell string), with only the chat's `work`
-//! folder mounted, a memory cap, a pids cap and no new privileges.
+//! folder mounted, the caps the OS can hold ([`super::caps::limit_flags`]: none on a
+//! `Watched` machine, where crun refuses them and the watchdog holds them) and no new
+//! privileges.
 //!
 //! The image is resolved through [`Resolver`] (S7.18's registry port) before anything
 //! starts: a private image needs this project's grant, and an offline PC only runs what is
@@ -11,9 +13,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use super::caps::{limit_flags, CapsLevel};
 use super::{Engine, EngineState, JobSpec, OperationKey, OwnerKey, VmError};
 
-pub const PIDS_LIMIT: &str = "2048";
+pub const PIDS_LIMIT: u32 = 2048;
 /// How long `podman rm -f` may take after a run timed out.
 pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const TIMED_OUT: &str = "command timed out";
@@ -94,24 +97,33 @@ pub fn ensure_ready(engine: Option<&dyn Engine>) -> Result<&dyn Engine, String> 
 
 static RUNS: AtomicU64 = AtomicU64::new(0);
 
-/// `ducky-<ownerKey>-run-<n>`: the chat id cut to what a container name takes.
+/// The chat id cut to what a container name takes (`chat` when nothing is left).
+pub fn chat_key(chat: &str) -> String {
+    let key: String = chat.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(36).collect::<String>().to_ascii_lowercase();
+    if key.is_empty() { "chat".into() } else { key }
+}
+
+/// `ducky-<ownerKey>-run-<n>`.
 pub fn container_name(owner: &OwnerKey, n: u64) -> String {
-    let key: String = owner.chat.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(36).collect::<String>().to_ascii_lowercase();
-    format!("ducky-{}-run-{n}", if key.is_empty() { "chat" } else { &key })
+    format!("ducky-{}-run-{n}", chat_key(&owner.chat))
+}
+
+/// The caps a run asks the OS for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Caps {
+    pub level: CapsLevel,
+    pub memory_mb: u64,
+    pub cpus: f64,
 }
 
 /// The `podman run` argv: one item per argument. Only `work` is mounted, Podman's default
 /// network, never `--privileged` or `--network host`.
-pub fn run_args(name: &str, chat: &str, memory_mb: u64, work: &Path, image_id: &str, command: &str) -> Vec<String> {
-    let (label, memory, mount) = (format!("ducky.chat={chat}"), format!("{memory_mb}m"), format!("{}:/work", work.display()));
-    [
-        "run", "--rm", "--name", name, "--label", label.as_str(), "--pull=never",
-        "--memory", memory.as_str(), "--pids-limit", PIDS_LIMIT, "--security-opt", "no-new-privileges",
-        "-v", mount.as_str(), "-w", "/work", image_id, "sh", "-c", command,
-    ]
-    .iter()
-    .map(|item| item.to_string())
-    .collect()
+pub fn run_args(name: &str, chat: &str, caps: Caps, work: &Path, image_id: &str, command: &str) -> Vec<String> {
+    let (label, mount) = (format!("ducky.chat={chat}"), format!("{}:/work", work.display()));
+    let mut args: Vec<String> = ["run", "--rm", "--name", name, "--label", label.as_str(), "--pull=never"].map(String::from).into();
+    args.extend(limit_flags(caps.level, caps.memory_mb, caps.cpus, PIDS_LIMIT));
+    args.extend(["--security-opt", "no-new-privileges", "-v", mount.as_str(), "-w", "/work", image_id, "sh", "-c", command].map(String::from));
+    args
 }
 
 pub struct Request<'a> {
@@ -120,7 +132,7 @@ pub struct Request<'a> {
     pub command: &'a str,
     /// The chat's own sandbox `work` folder, the only mount.
     pub work: &'a Path,
-    pub memory_mb: u64,
+    pub caps: Caps,
     /// Covers the pull and the run together.
     pub timeout: Duration,
 }
@@ -156,7 +168,7 @@ pub fn run(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Request) 
     }
     let job = JobSpec {
         program: "podman".into(),
-        args: run_args(&name, &req.owner.chat, req.memory_mb, req.work, &resolved.id, req.command),
+        args: run_args(&name, &req.owner.chat, req.caps, req.work, &resolved.id, req.command),
         cwd: None,
         env: Vec::new(),
         timeout: left,
@@ -188,19 +200,37 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// An engine that records every job and answers from a script.
+    type Answer = Box<dyn Fn(&JobSpec) -> VmResult<JobResult> + Send + Sync>;
+
+    /// An engine that records every job and answers through `answer`.
     pub struct Recorder {
         pub state: EngineState,
         pub jobs: Mutex<Vec<JobSpec>>,
-        pub time_out: bool,
+        answer: Answer,
+    }
+
+    pub fn said(exit_code: i32, stdout: &str) -> VmResult<JobResult> {
+        Ok(JobResult { exit_code, stdout: stdout.as_bytes().to_vec(), stderr: Vec::new() })
     }
 
     impl Recorder {
+        /// Every job exits 0 printing `x86_64`.
         pub fn new(state: EngineState) -> Self {
-            Self { state, jobs: Mutex::default(), time_out: false }
+            Self::with(state, |_| said(0, "x86_64\n"))
+        }
+        pub fn with(state: EngineState, answer: impl Fn(&JobSpec) -> VmResult<JobResult> + Send + Sync + 'static) -> Self {
+            Self { state, jobs: Mutex::default(), answer: Box::new(answer) }
+        }
+        /// `podman run` times out; everything else exits 0.
+        pub fn timing_out() -> Self {
+            Self::with(EngineState::Ready, |job| if job.args[0] == "run" { Err(VmError::TimedOut { after: job.timeout }) } else { said(0, "") })
         }
         pub fn jobs(&self) -> Vec<JobSpec> {
             self.jobs.lock().unwrap().clone()
+        }
+        /// The argv of every job, first word first.
+        pub fn argvs(&self) -> Vec<Vec<String>> {
+            self.jobs().into_iter().map(|job| job.args).collect()
         }
     }
 
@@ -208,10 +238,7 @@ pub(crate) mod tests {
         fn run(&self, _op: &OperationKey, _owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
             job.validate()?;
             self.jobs.lock().unwrap().push(job.clone());
-            if self.time_out && job.args[0] == "run" {
-                return Err(VmError::TimedOut { after: job.timeout });
-            }
-            Ok(JobResult { exit_code: 0, stdout: b"x86_64\n".to_vec(), stderr: Vec::new() })
+            (self.answer)(job)
         }
     }
     impl Health for Recorder {
@@ -261,7 +288,8 @@ pub(crate) mod tests {
     }
 
     fn req<'a>(owner: &'a OwnerKey, image: &'a str, command: &'a str) -> Request<'a> {
-        Request { owner, image, command, work: Path::new("/sandboxes/chat-1/work"), memory_mb: 1024, timeout: Duration::from_secs(60) }
+        let caps = Caps { level: CapsLevel::Total, memory_mb: 1024, cpus: 2.0 };
+        Request { owner, image, command, work: Path::new("/sandboxes/chat-1/work"), caps, timeout: Duration::from_secs(60) }
     }
 
     #[test]
@@ -289,7 +317,7 @@ pub(crate) mod tests {
         assert_eq!(args.iter().filter(|a| *a == "-v").count(), 1);
         let mount = &args[args.iter().position(|a| a == "-v").unwrap() + 1];
         assert_eq!(mount, &format!("{}:/work", Path::new("/sandboxes/chat-1/work").display()));
-        for want in ["--rm", "--pull=never", "1024m", PIDS_LIMIT, "no-new-privileges", "ducky.chat=Chat-1_x"] {
+        for want in ["--rm", "--pull=never", "--memory=1024m", "--cpus=2", "--pids-limit=2048", "no-new-privileges", "ducky.chat=Chat-1_x"] {
             assert!(args.iter().any(|a| a.contains(want)), "{want} in {args:?}");
         }
         assert!(!args.iter().any(|a| a == "--privileged" || a == "--network" || a.contains("host")));
@@ -308,8 +336,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_timed_out_run_removes_its_container() {
-        let mut engine = Recorder::new(EngineState::Ready);
-        engine.time_out = true;
+        let engine = Recorder::timing_out();
         let out = run(Some(&engine), &Registry::public(), &req(&owner(), "alpine", "sleep 999")).unwrap();
         assert_eq!(out.exit_code, None);
         assert_eq!(out.error.as_deref(), Some(TIMED_OUT));
@@ -340,6 +367,17 @@ pub(crate) mod tests {
         let online = Registry::public();
         assert!(run(Some(&engine), &online, &req(&owner(), "busybox", "ls")).is_ok());
         assert_eq!(*online.pulls.lock().unwrap(), 1, "an uncached image is pulled first");
+    }
+
+    #[test]
+    fn a_one_off_run_has_no_cap_flags_on_a_watched_machine() {
+        let engine = Recorder::new(EngineState::Ready);
+        let mut r = req(&owner(), "alpine", "ls");
+        r.caps.level = CapsLevel::Watched;
+        run(Some(&engine), &Registry::public(), &r).unwrap();
+        let args = &engine.argvs()[0];
+        assert!(!args.iter().any(|a| a.starts_with("--memory") || a.starts_with("--cpus") || a.starts_with("--pids-limit")), "{args:?}");
+        assert!(args.contains(&"no-new-privileges".to_string()));
     }
 
     #[test]
