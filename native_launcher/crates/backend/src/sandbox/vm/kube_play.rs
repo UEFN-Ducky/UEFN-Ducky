@@ -1,0 +1,359 @@
+//! `sandbox_kube_apply` / `sandbox_kube_delete` (S7.8): a Kubernetes file run by
+//! `podman kube play` in Ducky's Linux VM, without a cluster.
+//!
+//! The file must sit in the chat's sandbox. `kube_check::check_kube` makes the checked copy;
+//! that copy is written to a private runtime file outside the sandbox (never logged: it can
+//! hold Secrets) and is what Podman plays, on the chat's own network `ducky-<short>-kube`.
+//! `kube down` runs on the same copy and never `--force`: persistent claims stay (S7.15).
+//!
+//! S1.9: a `hostPort` did not answer on a rootful WSL machine in no-firewall mode, so each
+//! published port is tried once after play; a silent one is reported, never listed as open.
+
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::build::short;
+use super::paths::machine_path;
+use super::{Commands, JobSpec, OperationKey, OwnerKey, VmError};
+use crate::sandbox::kube_check::{check_kube, prefix};
+use crate::sandbox::paths;
+
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const PLAY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const STEP_TIMEOUT: Duration = Duration::from_secs(120);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub const NOT_A_CLUSTER: &str = "Not a cluster: one copy of each pod, no Service load balancing, no Ingress. \
+For a real cluster use sandbox_k8s_start.";
+
+/// The two tools, for the catalog and the contract.
+pub const TOOLS: [(&str, &str); 2] = [
+    (
+        "sandbox_kube_apply",
+        "Run a Kubernetes file from this sandbox with podman kube play (Pod, Deployment, ConfigMap, Secret, \
+PersistentVolumeClaim). It is checked first: host network, PID, IPC, privileged, added capabilities and host \
+folders outside the sandbox are refused; host ports open on 127.0.0.1 only. Not a cluster: one copy of each \
+pod, no Service load balancing, no Ingress. For a real cluster use sandbox_k8s_start.",
+    ),
+    (
+        "sandbox_kube_delete",
+        "Stop and remove what sandbox_kube_apply started from this file. Persistent volume claims are kept.",
+    ),
+];
+
+/// The chat's own network for its Kubernetes pods.
+pub fn network(owner: &OwnerKey) -> String {
+    format!("{}kube", prefix(owner))
+}
+
+/// Where the checked copies live: outside every sandbox.
+pub fn runtime_dir() -> PathBuf {
+    crate::app_data_dir().join("kube-checked")
+}
+
+/// FNV-1a: stable across builds, so a delete after an update finds the copy.
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The checked copy of the person's `file`: `<short>-<hash>.yaml`.
+pub fn runtime_file(runtime: &Path, owner: &OwnerKey, file: &Path) -> PathBuf {
+    runtime.join(format!("{}-{:016x}.yaml", short(owner), fnv(&paths::norm(file).to_string_lossy())))
+}
+
+/// `file` (relative to the sandbox's `work`, or absolute) if it is a file inside the sandbox.
+fn in_sandbox(sandbox: &Path, file: &str) -> Result<PathBuf, String> {
+    let given = Path::new(file);
+    let full = if given.is_absolute() { given.to_path_buf() } else { sandbox.join("work").join(given) };
+    if file.is_empty() || !paths::is_inside(&full, sandbox) {
+        return Err(format!("The Kubernetes file must be in this sandbox: {file}"));
+    }
+    let meta = std::fs::metadata(&full).map_err(|_| format!("No such file in this sandbox: {file}"))?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return Err(format!("Not a Kubernetes file of at most 1 MB: {file}"));
+    }
+    Ok(paths::norm(&full))
+}
+
+/// The checked JSON array as a multi-document file (JSON is YAML).
+fn play_text(checked: &str) -> Result<String, String> {
+    let docs: Vec<Value> = serde_json::from_str(checked).map_err(|e| e.to_string())?;
+    Ok(docs.iter().map(Value::to_string).collect::<Vec<_>>().join("\n---\n") + "\n")
+}
+
+/// Owner-only file (it can hold Secrets).
+fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Could not save the checked copy: {e}"))?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut out = options.open(path).map_err(|e| format!("Could not save the checked copy: {e}"))?;
+    out.write_all(text.as_bytes()).map_err(|e| format!("Could not save the checked copy: {e}"))
+}
+
+/// Pods Podman makes from the checked documents (a Deployment's is `<name>-pod`) and their host ports.
+pub fn pods_and_ports(checked: &str) -> (Vec<String>, Vec<u16>) {
+    let docs: Vec<Value> = serde_json::from_str(checked).unwrap_or_default();
+    let (mut pods, mut ports) = (Vec::new(), Vec::new());
+    for doc in &docs {
+        let name = doc.pointer("/metadata/name").and_then(Value::as_str).unwrap_or_default();
+        let spec = match doc["kind"].as_str() {
+            Some("Pod") => {
+                pods.push(name.to_string());
+                &doc["spec"]
+            }
+            Some("Deployment") => {
+                pods.push(format!("{name}-pod"));
+                &doc["spec"]["template"]["spec"]
+            }
+            _ => continue,
+        };
+        for container in spec["containers"].as_array().into_iter().flatten() {
+            for port in container["ports"].as_array().into_iter().flatten() {
+                if let Some(p) = port["hostPort"].as_u64().and_then(|p| u16::try_from(p).ok()) {
+                    ports.push(p);
+                }
+            }
+        }
+    }
+    (pods, ports)
+}
+
+/// Claims a file makes: `kube down` keeps them (S7.15).
+fn claims(checked: &str) -> Vec<String> {
+    let docs: Vec<Value> = serde_json::from_str(checked).unwrap_or_default();
+    docs.iter().filter(|d| d["kind"] == "PersistentVolumeClaim").filter_map(|d| d.pointer("/metadata/name")?.as_str().map(String::from)).collect()
+}
+
+/// Does `127.0.0.1:port` take a connection within 2 s?
+pub fn port_answers(port: u16) -> bool {
+    TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), PROBE_TIMEOUT).is_ok()
+}
+
+fn podman<E: Commands + ?Sized>(engine: &E, owner: &OwnerKey, args: &[&str], timeout: Duration) -> Result<i32, String> {
+    let job = JobSpec { program: "podman".into(), args: args.iter().map(|a| a.to_string()).collect(), cwd: None, env: Vec::new(), timeout };
+    // A fresh key each call: applying the same file again must run again.
+    let op = OperationKey(format!("kube-{}-{}-{}", owner.chat, args[..2].join("-"), paths::now()));
+    let shown = args[..2].join(" ");
+    match engine.run(&op, owner, &job) {
+        Ok(out) if out.exit_code == 0 || args[1] == "exists" => Ok(out.exit_code),
+        // Podman's own words only, cut short: never the documents.
+        Ok(out) => Err(format!("podman {shown} failed: {}", String::from_utf8_lossy(&out.stderr).trim().chars().take(400).collect::<String>())),
+        Err(VmError::TimedOut { .. }) => Err(format!("podman {shown} timed out")),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn guest(path: &Path) -> Result<String, String> {
+    machine_path(&path.to_string_lossy()).ok_or_else(|| format!("The checked copy has no path in the Linux machine: {}", path.display()))
+}
+
+/// `sandbox_kube_apply(file)`. `probe` tries a host port once (`port_answers` in the app).
+pub fn sandbox_kube_apply<E: Commands + ?Sized>(
+    engine: &E,
+    owner: &OwnerKey,
+    sandbox: &Path,
+    runtime: &Path,
+    file: &str,
+    probe: &dyn Fn(u16) -> bool,
+) -> Result<Value, String> {
+    let source = in_sandbox(sandbox, file)?;
+    let text = std::fs::read_to_string(&source).map_err(|e| format!("Could not read {file}: {e}"))?;
+    let checked = check_kube(&text, sandbox, owner)?;
+    let copy = runtime_file(runtime, owner, &source);
+    write_private(&copy, &play_text(&checked)?)?;
+    let net = network(owner);
+    if podman(engine, owner, &["network", "exists", &net], STEP_TIMEOUT)? != 0 {
+        podman(engine, owner, &["network", "create", &net], STEP_TIMEOUT)?;
+    }
+    podman(engine, owner, &["kube", "play", "--replace", "--network", &net, &guest(&copy)?], PLAY_TIMEOUT)?;
+    let (pods, ports) = pods_and_ports(&checked);
+    let (open, silent): (Vec<u16>, Vec<u16>) = ports.into_iter().partition(|p| probe(*p));
+    Ok(json!({
+        "ok": true,
+        "pods": pods,
+        "ports": open.iter().map(|p| json!({"port": p, "url": format!("http://127.0.0.1:{p}")})).collect::<Vec<_>>(),
+        "unreachable": silent.iter().map(|p| format!("port {p} is not reachable on this PC")).collect::<Vec<_>>(),
+        "network": net,
+        "note": NOT_A_CLUSTER,
+    }))
+}
+
+/// `kube down` on a checked copy, then the copy goes. Claims stay.
+fn down<E: Commands + ?Sized>(engine: &E, owner: &OwnerKey, copy: &Path) -> Result<Value, String> {
+    let checked_text = std::fs::read_to_string(copy).map_err(|e| e.to_string())?;
+    podman(engine, owner, &["kube", "down", &guest(copy)?], STEP_TIMEOUT)?;
+    let _ = std::fs::remove_file(copy);
+    // The copy is a multi-document file of JSON documents: read it back the same way.
+    let docs: Vec<Value> = checked_text.split("\n---\n").filter_map(|d| serde_json::from_str(d.trim()).ok()).collect();
+    let checked = Value::Array(docs).to_string();
+    Ok(json!({"ok": true, "removed": pods_and_ports(&checked).0, "kept_claims": claims(&checked)}))
+}
+
+/// `sandbox_kube_delete(file)`: the checked copy of the last apply, or a fresh check of the file.
+pub fn sandbox_kube_delete<E: Commands + ?Sized>(engine: &E, owner: &OwnerKey, sandbox: &Path, runtime: &Path, file: &str) -> Result<Value, String> {
+    let source = in_sandbox(sandbox, file)?;
+    let copy = runtime_file(runtime, owner, &source);
+    if !copy.is_file() {
+        let text = std::fs::read_to_string(&source).map_err(|e| format!("Could not read {file}: {e}"))?;
+        write_private(&copy, &play_text(&check_kube(&text, sandbox, owner)?)?)?;
+    }
+    down(engine, owner, &copy)
+}
+
+/// `clear` (S7.3): every file this chat played goes down; claims stay (S7.15).
+pub fn clear<E: Commands + ?Sized>(engine: &E, owner: &OwnerKey, runtime: &Path) -> Result<Vec<String>, String> {
+    let mine = format!("{}-", short(owner));
+    let mut removed = Vec::new();
+    for entry in std::fs::read_dir(runtime).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&mine) && name.ends_with(".yaml") {
+            let answer = down(engine, owner, &entry.path())?;
+            removed.extend(answer["removed"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)));
+        }
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{JobResult, VmResult};
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Vm {
+        jobs: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Commands for Vm {
+        fn run(&self, _op: &OperationKey, _owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+            job.validate()?;
+            self.jobs.lock().unwrap().push(job.args.clone());
+            let code = i32::from(job.args[1] == "exists");
+            Ok(JobResult { exit_code: code, stdout: Vec::new(), stderr: Vec::new() })
+        }
+    }
+
+    impl Vm {
+        fn jobs(&self) -> Vec<Vec<String>> {
+            self.jobs.lock().unwrap().clone()
+        }
+    }
+
+    struct Setup {
+        root: PathBuf,
+        sandbox: PathBuf,
+        runtime: PathBuf,
+        owner: OwnerKey,
+    }
+
+    impl Drop for Setup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn setup(yaml: &str) -> Setup {
+        let root = std::env::temp_dir().join(format!("ducky-kube-play-{}", crate::api::uuid4()));
+        let sandbox = root.join("sandbox");
+        std::fs::create_dir_all(sandbox.join("work").join("kube")).unwrap();
+        std::fs::write(sandbox.join("work").join("kube").join("web.yaml"), yaml).unwrap();
+        Setup { runtime: root.join("runtime"), sandbox, root, owner: OwnerKey::new("abcdef0123456789", "box") }
+    }
+
+    const WEB: &str = "kind: Secret\nmetadata:\n  name: key\nstringData:\n  token: s3cret\n---\n\
+kind: PersistentVolumeClaim\nmetadata:\n  name: orders\nspec: {}\n---\n\
+kind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n      - name: web\n        image: nginx\n        ports:\n        - containerPort: 80\n          hostPort: 8080\n        - containerPort: 81\n          hostPort: 8081\n";
+
+    #[test]
+    fn apply_plays_the_checked_copy_on_the_chats_network() {
+        let s = setup(WEB);
+        let vm = Vm::default();
+        let answer = sandbox_kube_apply(&vm, &s.owner, &s.sandbox, &s.runtime, "kube/web.yaml", &|p| p == 8080).unwrap();
+        let p = prefix(&s.owner);
+        let net = format!("{p}kube");
+        let copy = runtime_file(&s.runtime, &s.owner, &s.sandbox.join("work").join("kube").join("web.yaml"));
+        assert!(copy.is_file() && !paths::is_inside(&copy, &s.sandbox), "the copy lives outside the sandbox");
+        let jobs = vm.jobs();
+        assert_eq!(jobs[0], ["network", "exists", net.as_str()]);
+        assert_eq!(jobs[1], ["network", "create", net.as_str()]);
+        assert_eq!(jobs[2], ["kube", "play", "--replace", "--network", net.as_str(), machine_path(&copy.to_string_lossy()).unwrap().as_str()]);
+        assert_eq!(answer["pods"], json!([format!("{p}web-pod")]));
+        assert_eq!(answer["network"], net);
+        assert!(answer["note"].as_str().unwrap().contains("sandbox_k8s_start"));
+        let played = std::fs::read_to_string(&copy).unwrap();
+        assert!(played.contains("\"hostIP\":\"127.0.0.1\"") && played.contains(&format!("{p}orders")));
+    }
+
+    #[test]
+    fn a_silent_port_is_reported_not_listed() {
+        let s = setup(WEB);
+        let answer = sandbox_kube_apply(&Vm::default(), &s.owner, &s.sandbox, &s.runtime, "kube/web.yaml", &|p| p == 8080).unwrap();
+        assert_eq!(answer["ports"], json!([{"port": 8080, "url": "http://127.0.0.1:8080"}]));
+        assert_eq!(answer["unreachable"], json!(["port 8081 is not reachable on this PC"]));
+    }
+
+    #[test]
+    fn a_file_outside_the_sandbox_or_refused_runs_nothing() {
+        let s = setup("kind: Pod\nmetadata:\n  name: x\nspec:\n  hostNetwork: true\n  containers: []\n");
+        let vm = Vm::default();
+        let away = s.root.join("away.yaml");
+        std::fs::write(&away, WEB).unwrap();
+        for file in [away.to_string_lossy().into_owned(), "../../away.yaml".into(), "".into(), "kube/missing.yaml".into()] {
+            assert!(sandbox_kube_apply(&vm, &s.owner, &s.sandbox, &s.runtime, &file, &|_| true).is_err(), "{file}");
+        }
+        let err = sandbox_kube_apply(&vm, &s.owner, &s.sandbox, &s.runtime, "kube/web.yaml", &|_| true).unwrap_err();
+        assert!(err.starts_with("hostNetwork is not allowed"), "{err}");
+        assert!(vm.jobs().is_empty(), "a refused file reached podman");
+        assert!(!err.contains("s3cret"));
+    }
+
+    #[test]
+    fn delete_downs_the_same_copy_and_keeps_claims() {
+        let s = setup(WEB);
+        let vm = Vm::default();
+        sandbox_kube_apply(&vm, &s.owner, &s.sandbox, &s.runtime, "kube/web.yaml", &|_| true).unwrap();
+        let copy = runtime_file(&s.runtime, &s.owner, &s.sandbox.join("work").join("kube").join("web.yaml"));
+        let guest_copy = machine_path(&copy.to_string_lossy()).unwrap();
+        let answer = sandbox_kube_delete(&vm, &s.owner, &s.sandbox, &s.runtime, "kube/web.yaml").unwrap();
+        let p = prefix(&s.owner);
+        assert_eq!(vm.jobs().last().unwrap(), &["kube", "down", guest_copy.as_str()], "no --force: claims stay");
+        assert_eq!(answer["removed"], json!([format!("{p}web-pod")]));
+        assert_eq!(answer["kept_claims"], json!([format!("{p}orders")]));
+        assert!(!copy.exists());
+        // Without a copy (Ducky restarted), the file is checked again and downed.
+        sandbox_kube_delete(&vm, &s.owner, &s.sandbox, &s.runtime, "kube/web.yaml").unwrap();
+        assert_eq!(vm.jobs().last().unwrap()[..2], ["kube", "down"]);
+    }
+
+    #[test]
+    fn clear_downs_only_this_chats_files() {
+        let s = setup(WEB);
+        let vm = Vm::default();
+        sandbox_kube_apply(&vm, &s.owner, &s.sandbox, &s.runtime, "kube/web.yaml", &|_| true).unwrap();
+        std::fs::write(s.runtime.join("zzzzother-0000000000000000.yaml"), "{}").unwrap();
+        let removed = clear(&vm, &s.owner, &s.runtime).unwrap();
+        assert_eq!(removed, [format!("{}web-pod", prefix(&s.owner))]);
+        assert!(s.runtime.join("zzzzother-0000000000000000.yaml").exists(), "another chat's copy stays");
+    }
+
+    #[test]
+    fn contract_and_catalog_list_both_tools() {
+        let names: Vec<&str> = TOOLS.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["sandbox_kube_apply", "sandbox_kube_delete"]);
+        assert!(TOOLS[0].1.contains("Not a cluster") && TOOLS[0].1.contains("sandbox_k8s_start"));
+        assert!(TOOLS[1].1.contains("claims are kept"));
+        assert!(NOT_A_CLUSTER.contains("no Ingress"));
+    }
+}
