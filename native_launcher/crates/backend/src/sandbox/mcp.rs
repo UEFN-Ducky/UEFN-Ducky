@@ -447,6 +447,22 @@ mod tests {
     }
 
     #[test]
+    fn an_mcp_server_on_a_box_that_is_not_ready_says_so() {
+        use crate::sandbox::{vm::apps::BOX_NOT_READY, walls::wrapper::IN_THE_VM};
+        // `plan` only answers; the spawn comes after it, so an Err means nothing started.
+        fn in_the_vm(_: &Path, _: mcp_session::Launch, _: &[String]) -> Option<Result<mcp_session::Launch, String>> {
+            Some(Err(IN_THE_VM.into()))
+        }
+        assert_eq!(mcp_session::plan(in_the_vm, Path::new("w"), &exe(), &[], &[]), Err(BOX_NOT_READY.to_string()));
+        // Any other refusal is passed on as is.
+        fn other(_: &Path, _: mcp_session::Launch, _: &[String]) -> Option<Result<mcp_session::Launch, String>> {
+            Some(Err("Turn on virtualization.".into()))
+        }
+        assert_eq!(mcp_session::plan(other, Path::new("w"), &exe(), &[], &[]), Err("Turn on virtualization.".to_string()));
+        assert_eq!(mcp_session::box_not_ready_or("x".into()), "x");
+    }
+
+    #[test]
     fn an_mcp_server_is_a_watched_row_for_its_session() {
         let name = mcp_session::watched_name(&exe());
         assert_eq!(name, "mcp server.exe");

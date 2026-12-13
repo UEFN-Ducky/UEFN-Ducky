@@ -48,13 +48,19 @@ pub fn walls() -> Walls {
     WALLS.get().copied().unwrap_or(from_wrapper)
 }
 
-/// What to start for `exe args` in `workdir`, and whether the walls wrap it.
+/// A refusal as the agent reads it: "start it through the VM" with no box for the folder (the
+/// caller found none) means the box is still starting or failed, which is what it says.
+pub fn box_not_ready_or(fix: String) -> String {
+    if fix == crate::sandbox::walls::wrapper::IN_THE_VM { super::apps::BOX_NOT_READY.to_string() } else { fix }
+}
+
+/// What to start for `exe args` in `workdir` (no VM box holds it), and whether the walls wrap it.
 pub fn plan(walls: Walls, workdir: &Path, exe: &Path, args: &[String], env_keep: &[String]) -> Result<(Launch, bool), String> {
     let launch = Launch { program: exe.to_path_buf(), args: args.to_vec(), env: Vec::new() };
     match walls(workdir, launch.clone(), env_keep) {
         None => Ok((launch, false)),
         Some(Ok(wrapped)) => Ok((wrapped, true)),
-        Some(Err(fix)) => Err(fix),
+        Some(Err(fix)) => Err(box_not_ready_or(fix)),
     }
 }
 
