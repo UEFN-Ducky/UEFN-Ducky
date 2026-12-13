@@ -34,19 +34,21 @@ afterEach(() => {
   vi.resetModules();
 });
 
-it("waits for pywebview in the desktop window instead of handing out the HTTP proxy", async () => {
+it("answers at once in the desktop window over HTTP, then the same api moves to pywebview", async () => {
   w.chrome = { webview: {} };
   const ready = vi.fn();
   const stop = onApiReady(ready);
-  expect(ready).not.toHaveBeenCalled();
+  // No ~30 s of empty sidebar while pywebview waits for the page to finish loading.
+  expect(ready).toHaveBeenCalledTimes(1);
+  const handed = ready.mock.calls[0][0] as PanelApi;
+  await handed.get_version();
+  expect(String(fetchSpy.mock.calls[0][0])).toBe("/__panel_api/get_version");
 
   const api = injectPywebview();
   expect(ready).toHaveBeenCalledTimes(1);
-  // getApi() hands out the bridge wrapped (big replies over HTTP); calls still reach pywebview.
-  const handed = ready.mock.calls[0][0] as PanelApi;
   await expect(handed.get_version()).resolves.toBe("1");
   expect(api.get_version).toHaveBeenCalledTimes(1);
-  expect(fetchSpy).not.toHaveBeenCalled();
+  expect(fetchSpy).toHaveBeenCalledTimes(1);
   stop();
 });
 
@@ -112,9 +114,10 @@ it("keeps the desktop listener poll on pywebview for the life of the page", asyn
 
   await vi.advanceTimersByTimeAsync(1000);
   const api = injectPywebview();
+  const beforeBridge = fetchSpy.mock.calls.length;
   await vi.advanceTimersByTimeAsync(8000 * 5);
 
   expect(vi.mocked(api.get_listener_status).mock.calls.length).toBeGreaterThanOrEqual(5);
-  expect(fetchSpy).not.toHaveBeenCalled();
+  expect(fetchSpy.mock.calls.length).toBe(beforeBridge);
   unmount();
 });

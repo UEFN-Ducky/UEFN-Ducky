@@ -9,6 +9,8 @@ interface ChatEmptyStateProps {
   /** Chats that live outside any folder — ignoring them showed "No duckies yet"
    * while the sidebar clearly listed duckies. */
   rootChats?: ChatTab[];
+  /** False until the first list arrives: an unread library is not an empty one. */
+  loaded?: boolean;
   onChatSelect: (chat: ChatTab) => void;
   onCreateChat: () => void;
 }
@@ -26,7 +28,7 @@ function collectChats(folders: FolderItem[]): ChatTab[] {
   return out;
 }
 
-export function ChatEmptyState({ folders, rootChats = [], onChatSelect, onCreateChat }: ChatEmptyStateProps) {
+export function ChatEmptyState({ folders, rootChats = [], loaded = true, onChatSelect, onCreateChat }: ChatEmptyStateProps) {
   // Only the last 5 recent duckies — no full root/folder dump below.
   const recentChats = [...rootChats, ...collectChats(folders)]
     .sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0))
@@ -62,6 +64,8 @@ export function ChatEmptyState({ folders, rootChats = [], onChatSelect, onCreate
       </div>
     </div>
   );
+
+  if (!hasChats && !loaded) return <div className="app-drag-surface chat-empty-state-root" />;
 
   return (
     <div className="app-drag-surface chat-empty-state-root">

@@ -15,15 +15,39 @@ function awaitingDesktopBridge(): boolean {
   return !!(window as Window & { chrome?: { webview?: unknown } }).chrome?.webview && !isRemoteDuckyWindow();
 }
 
+type Api = NonNullable<ReturnType<typeof getApi>>;
+let _lateApi: Api | null = null;
+
 /**
- * Run callback once when pywebview API is available (immediate or on pywebviewready).
- *
- * In the desktop window this waits for pywebview even though getApi() already answers
- * over HTTP: callers keep the API they are handed (the listener and project polls), and
- * the HTTP one would stay in use for the life of the page.
+ * The desktop window before pywebview: every call goes to whatever getApi() is at that
+ * moment, HTTP now and the bridge once it is injected. Callers keep the API they are
+ * handed (the listener and project polls), so this one never strands them on HTTP.
  */
-export function onApiReady(cb: (api: NonNullable<ReturnType<typeof getApi>>) => void): () => void {
-  const readyApi = () => (awaitingDesktopBridge() ? null : getApi());
+function lateBoundApi(): Api {
+  return (_lateApi ??= new Proxy({} as Api, {
+    get(_target, prop) {
+      if (typeof prop !== "string" || prop === "then") return undefined;
+      return (...args: unknown[]) => {
+        const fn = (getApi() as unknown as Record<string, unknown> | null)?.[prop];
+        return typeof fn === "function" ? fn(...args) : Promise.resolve(undefined);
+      };
+    },
+  }));
+}
+
+/**
+ * Run callback once the panel API answers (immediately, or once pywebview binds it).
+ *
+ * The desktop window does not wait for pywebview: it is injected only when the page has
+ * finished loading, which took ~30 s at start-up while the sidebar, project, header and
+ * plugins sat empty. Until then the callback gets lateBoundApi(), already answering over
+ * the same local server's `/__panel_api`.
+ */
+export function onApiReady(cb: (api: Api) => void): () => void {
+  const readyApi = () => {
+    const api = getApi();
+    return api && awaitingDesktopBridge() ? lateBoundApi() : api;
+  };
   const existing = readyApi();
   if (existing) {
     cb(existing);

@@ -1419,6 +1419,7 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
         setRootChats={setRootChats}
         archiveChats={archiveChats}
         setArchiveChats={setArchiveChats}
+        foldersLoaded={foldersLoaded}
         load={load}
         sidebarRef={sidebarRef}
         sidebarActiveChats={sidebarActiveChats}
@@ -1494,6 +1495,7 @@ interface ChatViewEditorChromeProps {
   setRootChats: React.Dispatch<React.SetStateAction<ChatTab[]>>;
   archiveChats: FolderItem["chats"];
   setArchiveChats: React.Dispatch<React.SetStateAction<FolderItem["chats"]>>;
+  foldersLoaded: boolean;
   load: () => Promise<void>;
   sidebarRef: React.RefObject<ChatSidebarHandle | null>;
   sidebarActiveChats: string[];
@@ -1570,6 +1572,7 @@ function ChatViewEditorChrome({
   setRootChats,
   archiveChats,
   setArchiveChats,
+  foldersLoaded,
   load,
   sidebarRef,
   sidebarActiveChats,
@@ -1786,7 +1789,7 @@ function ChatViewEditorChrome({
                     onDropTab={dropTabOnGroup}
                     className="editor-tab-drop-surface--fill"
                   >
-                    <ChatEmptyState folders={folders} rootChats={rootChats} onChatSelect={openChatTab} onCreateChat={handleCreateChat} />
+                    <ChatEmptyState loaded={foldersLoaded} folders={folders} rootChats={rootChats} onChatSelect={openChatTab} onCreateChat={handleCreateChat} />
                   </EditorTabDropSurface>
                 ) : (
                   <SplitEditorLayout
