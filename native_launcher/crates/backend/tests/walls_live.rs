@@ -67,8 +67,9 @@ const fn manual(id: &'static str, title: &'static str, manual: &'static str) -> 
 
 /// The exact filters of S9.2 to S9.20 and S9.29.
 pub const STEPS: &[Step] = &[
-    cases("S9.2", "Escape attempts on this PC", ANY_HOST, &["native::escape::"]),
-    cases("S9.3", "VM and image checks on this PC", ANY_HOST, &["guests::"]),
+    cases("S9.2", "Escape attempts on this PC", ANY_HOST, &["native::escape::", "native::local_servers::"]),
+    // tools::os_ needs the VM like the guest cases; S9.9 stays a native-walls step.
+    cases("S9.3", "VM and image checks on this PC", ANY_HOST, &["guests::", "tools::os_"]),
     cases("S9.4", "Walls checks on macOS in CI", &[Host::MacOs], &["native::report_level", "native::escape::"]),
     cases("S9.5", "Walls and package checks on Linux in CI", &[Host::Linux], &["native::report_level", "native::escape::"]),
     manual("S9.6", "One walled chat in a test build", "UI step in a test build of Ducky; no cargo cases"),
@@ -78,14 +79,13 @@ pub const STEPS: &[Step] = &[
     cases("S9.10", "What GitHub's Windows runners support", &[Host::Windows], &["native::report_level", "native::refused_or_vm"]),
     cases("S9.11", "Speed budgets with the walls on", ANY_HOST, &["speed::"]),
     manual("S9.12", "The Sandbox tab in the test build", "UI step in a test build of Ducky; no cargo cases"),
-    cases("S9.13", "The second review's checks on this PC", ANY_HOST, &["native::escape::review_", "tools::review_"]),
+    cases("S9.13", "The second review's checks on this PC", ANY_HOST, &["native::review::", "tools::review_"]),
     manual("S9.14", "Walk the coverage list before the release", "reads the coverage list; no cargo cases"),
     cases("S9.15", "Container cap and budget checks on this PC", ANY_HOST, &["caps::container_", "caps::budget_"]),
     cases("S9.16", "Container and memory checks on Linux in CI", &[Host::Linux], &["guests::", "services::", "caps::container_", "caps::watchdog_"]),
     cases("S9.17", "The Mac's Linux VM and containers on Intel in CI", &[Host::MacOs], &["guests::", "services::"]),
     cases("S9.18", "VM fallback on Windows without native walls in CI", &[Host::Windows], &["guests::", "services::files_"]),
     cases("S9.19", "Apple silicon hardware coverage", &[Host::MacOs], &["native::escape::", "tools::", "guests::"]),
-    // caps::cost_ belongs to the cost owner; until its cases land, `launch` fails S9.20 on it.
     cases("S9.20", "Watchdog, apps budget and cost checks on this PC", ANY_HOST, &["caps::watchdog_", "caps::apps_", "caps::cost_"]),
     cases("S9.29", "Connection-loop checks on this PC", ANY_HOST, &["sockets"]),
 ];
@@ -109,9 +109,12 @@ const fn group(prefix: &'static str, hosts: &'static [Host], engine: &'static st
 pub const MANIFEST: &[Group] = &[
     group("native::report_level", ANY_HOST, "native walls", "prints the walls level and its reason", 1, "nothing to clear"),
     group("native::refused_or_vm", ANY_HOST, "native walls or Ducky's VM", "a host without native walls refuses or takes the VM, never unwalled", 1, "its DataRoot"),
-    group("native::escape::", ANY_HOST, "native walls (AppContainer, Seatbelt, Landlock)", "escape attempts E1–E22, a refused start, positives", 39, "its DataRoot; canaries checked intact"),
-    group("tools::c", ANY_HOST, "native walls + sandbox tools in-process", "agent tools C1–C14 (C13 twice)", 15, "child clears its sandbox; parent removes the DataRoot"),
+    group("native::escape::", ANY_HOST, "native walls (AppContainer, Seatbelt, Landlock)", "escape attempts E1–E20 and E23, a refused start, positives", 39, "its DataRoot; canaries checked intact"),
+    group("native::local_servers::", ANY_HOST, "native walls + the local-servers grant", "PC servers closed by default, allowed per sandbox, secret required, agents can't allow", 5, "its DataRoot; the grant is forgotten"),
+    group("native::review::", ANY_HOST, "native walls", "E21, E22: shared build folder, inherited handle", 3, "its DataRoot"),
+    group("tools::c", ANY_HOST, "native walls + sandbox tools in-process", "agent tools C1–C16 (C13 twice)", 17, "child clears its sandbox; parent removes the DataRoot"),
     group("tools::review_", ANY_HOST, "native walls + sandbox tools in-process", "the second review's tool checks", 8, "child clears its sandbox; parent removes the DataRoot"),
+    group("tools::os_", ANY_HOST, "Ducky's Linux VM + sandbox tools in-process", "a sandbox that runs as Ubuntu instead of this PC's OS", 5, "the case clears its OS choice; the sandbox's clear removes the box"),
     group("guests::vm_", ANY_HOST, "Ducky's Linux VM (vm::production)", "VM walls, transfers, timeouts, idle stop; Windows reach-back and drives", 12, "Owned: only the case's OwnerKey resources"),
     group("guests::images_", ANY_HOST, "Ducky's Linux VM (vm::production)", "owner-aware image delete and cleanup", 3, "Owned: only the case's OwnerKey images"),
     group("guests::refused_or_vm_", ANY_HOST, "Ducky's Linux VM or none", "refusal names the fix; never unwalled", 2, "its DataRoot"),
@@ -121,8 +124,9 @@ pub const MANIFEST: &[Group] = &[
     group("caps::container_", ANY_HOST, "budgets API + container engine", "container cap stops alone, full budget refuses", 2, "Session shutdown, then its DataRoot"),
     group("caps::apps_", ANY_HOST, "budgets API (apps and terminals)", "an app over its cap stops alone", 1, "Session shutdown, then its DataRoot"),
     group("caps::watchdog_", ANY_HOST, "Ducky's watchdog", "attribution, low-priority fallback, owned shutdown, history", 4, "Session shutdown, then its DataRoot"),
+    group("caps::cost_", ANY_HOST, "budgets API (product)", "measuring is almost free; nothing running means no tick", 2, "Session shutdown, then its DataRoot"),
     group("caps::net::sockets_", ANY_HOST, "walls relay + watchdog", "connection loops stopped at their cap (bounded: 4,000 or 20 s)", 7, "programs stopped, then its DataRoot"),
-    group("speed::", ANY_HOST, "native walls vs unwalled control", "launch-speed medians of 20 ABBA trials after 2 warmups", 4, "its DataRoot"),
+    group("speed::", ANY_HOST, "native walls vs unwalled control", "launch-speed medians of 20 ABBA trials after 2 warmups; leaks back to baseline", 8, "its DataRoot"),
 ];
 
 /// Ignored entries that are not live cases: children and helpers other cases start.
@@ -214,7 +218,7 @@ mod index {
         for step in STEPS.iter().filter(|s| !s.filters.is_empty()) {
             let found = listed(step.filters);
             assert!(!found.is_empty(), "{}: its filters {:?} select no case", step.id, step.filters);
-            for f in step.filters.iter().filter(|f| !f.ends_with("cost_")) {
+            for f in step.filters {
                 assert!(!listed(&[*f]).is_empty(), "{}: {f} selects no case", step.id);
             }
         }
@@ -226,6 +230,18 @@ mod index {
         let found = listed(step.filters);
         assert!(found.iter().any(|n| n.contains("::sockets_")), "{found:?}");
         assert!(found.iter().all(|n| n.starts_with("caps::net::sockets_")), "sockets selects only the loop cases: {found:?}");
+    }
+
+    #[test]
+    fn the_ubuntu_cases_are_in_a_group_and_run_with_the_vm_step() {
+        let step = STEPS.iter().find(|s| s.id == "S9.3").expect("S9.3 in STEPS");
+        assert_eq!(step.filters, ["guests::", "tools::os_"]);
+        assert!(!STEPS.iter().find(|s| s.id == "S9.9").unwrap().filters.contains(&"tools::os_"), "S9.9 stays native walls only");
+        let group = MANIFEST.iter().find(|g| g.prefix == "tools::os_").expect("a tools::os_ group");
+        assert_eq!(group.samples, 5);
+        let found = listed(&["tools::os_"]);
+        assert_eq!(found.len(), 5, "{found:?}");
+        assert!(listed(step.filters).iter().filter(|n| n.starts_with("tools::os_")).count() == 5);
     }
 
     #[test]
