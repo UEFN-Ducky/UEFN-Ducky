@@ -299,7 +299,8 @@ def sandbox_events(name: str = "", since: int = 0, pretty: bool = False) -> str:
 
 
 @mcp.tool()
-def sandbox_project_preview(service: str, image: str = "", files: list[str] | None = None, pretty: bool = False) -> str:
+def sandbox_project_preview(service: str, image: str = "", files: list[str] = [],  # noqa: B006 - pydantic copies it; type: array in the contract
+                            pretty: bool = False) -> str:
     """Check a change before it is made: an image reference, or the project files a service is
     built from. Answers a revision (valid 10 minutes, pinned to the service and the ones next
     to it) and what would change; nothing starts or changes yet. Pass the revision to
@@ -360,6 +361,100 @@ def sandbox_limits(name: str = "", memory_mb: int = 0, cpus: float = 0.0, force:
         return tool_json({"ok": False, "error": why}, pretty=pretty)
     return tool_json(_forward("limits", name=name, memory_mb=int(memory_mb or 0), cpus=float(cpus or 0),
                               force=bool(force)), pretty=pretty)
+
+
+def _change(what: str, detail: str, call: str, pretty: bool, **args: Any) -> str:
+    """An engine change: the sandbox Allow card first, then the call."""
+    why = _approved(what, detail)
+    if why:
+        return tool_json({"ok": False, "error": why}, pretty=pretty)
+    return tool_json(_forward(call, **args), pretty=pretty)
+
+
+@mcp.tool()
+def sandbox_stack_up(file: str, name: str, revision: str = "", pretty: bool = False) -> str:
+    """Start a compose stack from a file in this chat's sandbox, on its own network. Leave
+    revision empty to check the file: the answer gives a revision and what would start; pass
+    it back to start the stack. At most 4 stacks per chat.
+    Refuses a file outside this chat's sandbox, a fifth stack, and Ask and Plan mode."""
+    return _change(f"Start the stack {name} from {file}", f"Revision: {revision}" if revision else "Checks the file first.",
+                   "stack_up", pretty, file=file, name=name, revision=revision)
+
+
+@mcp.tool()
+def sandbox_stack_down(name: str, pretty: bool = False) -> str:
+    """Take down one stack of this chat: its containers and network stop and go.
+    Refuses another chat's stack; named volumes keep their data."""
+    return _change(f"Take down the stack {name}", "Named volumes keep their data.", "stack_down", pretty, name=name)
+
+
+@mcp.tool()
+def sandbox_stack_logs(name: str, service: str = "", lines: int = 200, pretty: bool = False) -> str:
+    """The last lines (default 200, at most 5000) of one stack's logs, or one service's.
+    Only reads.
+    Refuses another chat's stack; lines are bounded."""
+    return tool_json(_forward("stack_logs", name=name, service=service, lines=max(1, min(5000, int(lines or 200)))),
+                     pretty=pretty)
+
+
+@mcp.tool()
+def sandbox_image_build(context: str, tag: str, dockerfile: str = "", timeout_s: float = 1800, no_cache: bool = False,
+                        pretty: bool = False) -> str:
+    """Build an image from a folder in this chat's sandbox in Ducky's Linux VM, with no network
+    beyond the base image pull. tag: lowercase name and optional :version; dockerfile defaults
+    to the context's Dockerfile; timeout_s at most 6 hours (default 30 minutes).
+    Asks first unless the chat allows sandbox commands.
+    Refuses a context or dockerfile outside this chat's sandbox."""
+    return _change(f"Build the image {tag}", f"From {context}", "image_build", pretty, context=context, tag=tag,
+                   dockerfile=dockerfile, timeout_s=float(timeout_s or 1800), no_cache=bool(no_cache))
+
+
+@mcp.tool()
+def sandbox_kube_apply(file: str, pretty: bool = False) -> str:
+    """Run a Kubernetes file from this sandbox with podman kube play (Pod, Deployment,
+    ConfigMap, Secret, PersistentVolumeClaim); host ports open on 127.0.0.1 only. Not a
+    cluster: one copy of each pod, no Service load balancing, no Ingress. For a real cluster
+    use sandbox_k8s_start. Asks first unless the chat allows sandbox commands. Checked first:
+    host network, PID, IPC, privileged, added capabilities and host folders outside the sandbox are refused."""
+    return _change(f"Run the Kubernetes file {file}", file, "kube_apply", pretty, file=file)
+
+
+@mcp.tool()
+def sandbox_kube_delete(file: str, pretty: bool = False) -> str:
+    """Stop and remove what sandbox_kube_apply started from this file.
+    Refuses a file outside this chat's sandbox; persistent volume claims are kept."""
+    return _change(f"Stop what the Kubernetes file {file} started", file, "kube_delete", pretty, file=file)
+
+
+@mcp.tool()
+def sandbox_k8s_start(pretty: bool = False) -> str:
+    """Start this chat's own Kubernetes test cluster (one per chat, in Ducky's Linux VM, within
+    the clusters budget). Answers a job_id; sandbox_job_status follows it.
+    Refuses on a PC that can't run clusters, with the fix."""
+    return _change("Start this sandbox's Kubernetes cluster", "One cluster per chat.", "k8s_start", pretty)
+
+
+@mcp.tool()
+def sandbox_k8s(command: str, pretty: bool = False) -> str:
+    """One checked kubectl or helm command against this chat's cluster, like
+    'kubectl get pods' or 'helm install web ./chart'.
+    Refuses another chat's cluster and anything but one kubectl or helm command."""
+    return _change(f"Run on this sandbox's cluster: {command}", command, "k8s", pretty, command=command)
+
+
+@mcp.tool()
+def sandbox_k8s_load(tag: str = "", image: str = "", pretty: bool = False) -> str:
+    """Load an image this chat built (sandbox_image_build) into its cluster, by tag.
+    Refuses images this chat didn't build."""
+    what = tag or image
+    return _change(f"Load the image {what} into this sandbox's cluster", what, "k8s_load", pretty, tag=tag, image=image)
+
+
+@mcp.tool()
+def sandbox_k8s_stop(pretty: bool = False) -> str:
+    """Delete this chat's disposable test cluster.
+    Refuses while the cluster keeps data in named volumes."""
+    return _change("Delete this sandbox's test cluster", "Only this chat's cluster.", "k8s_stop", pretty)
 
 
 @mcp.tool()

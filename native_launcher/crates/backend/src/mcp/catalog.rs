@@ -414,6 +414,40 @@ pub const SANDBOX_TOOLS: &[SandboxTool] = &[
         streams: true, cancellable: true, timeout_s: 300, max_output_chars: 8_000 },
     SandboxTool { name: "sandbox_job_cancel", step: "S8.47", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
         args: &[("id", "integer", true)], streams: false, cancellable: false, timeout_s: 15, max_output_chars: 2_000 },
+    // Stacks (`vm::stacks::schemas()`): stack_up with no revision checks the file and answers one.
+    // Only stack_logs is a read (`toolsets` lets Ask and Plan call it).
+    SandboxTool { name: "sandbox_stack_up", step: "S7.6", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("file", "string", true), ("name", "string", true), ("revision", "string", false)],
+        streams: false, cancellable: false, timeout_s: 600, max_output_chars: 12_000 },
+    SandboxTool { name: "sandbox_stack_down", step: "S7.6", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("name", "string", true)], streams: false, cancellable: false, timeout_s: 300, max_output_chars: 8_000 },
+    SandboxTool { name: "sandbox_stack_logs", step: "S7.6", live: true, access: Access::Read, preview: NeedsPreview::Never,
+        args: &[("name", "string", true), ("service", "string", false), ("lines", "integer", false)],
+        streams: false, cancellable: false, timeout_s: 60, max_output_chars: 20_000 },
+    // `builds::parse`: context and dockerfile inside the sandbox, timeout_s up to 6 h (default 30 min).
+    SandboxTool { name: "sandbox_image_build", step: "S7.2", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("context", "string", true), ("tag", "string", true), ("dockerfile", "string", false), ("timeout_s", "number", false), ("no_cache", "boolean", false)],
+        streams: false, cancellable: false, timeout_s: 1_800, max_output_chars: 12_000 },
+    // `vm::kube_play::TOOLS`: podman kube play on the chat's own network.
+    SandboxTool { name: "sandbox_kube_apply", step: "S7.8", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("file", "string", true)], streams: false, cancellable: false, timeout_s: 600, max_output_chars: 12_000 },
+    SandboxTool { name: "sandbox_kube_delete", step: "S7.8", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("file", "string", true)], streams: false, cancellable: false, timeout_s: 300, max_output_chars: 8_000 },
+    // The chat's one cluster: always `cluster::cluster_name(owner)`, never a name argument.
+    SandboxTool { name: "sandbox_k8s_start", step: "S7.9", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[], streams: false, cancellable: false, timeout_s: 600, max_output_chars: 8_000 },
+    SandboxTool { name: "sandbox_k8s", step: "S7.9", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("command", "string", true)], streams: false, cancellable: false, timeout_s: 300, max_output_chars: 20_000 },
+    SandboxTool { name: "sandbox_k8s_load", step: "S7.9", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("tag", "string", false), ("image", "string", false)], streams: false, cancellable: false, timeout_s: 600, max_output_chars: 8_000 },
+    SandboxTool { name: "sandbox_k8s_stop", step: "S7.9", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[], streams: false, cancellable: false, timeout_s: 300, max_output_chars: 8_000 },
+];
+
+/// The engine tools (stacks, builds, Kubernetes files, the cluster): all in `sandbox::tools::tools()`.
+pub const ENGINE_TOOLS: &[&str] = &[
+    "sandbox_stack_up", "sandbox_stack_down", "sandbox_stack_logs", "sandbox_image_build", "sandbox_kube_apply",
+    "sandbox_kube_delete", "sandbox_k8s_start", "sandbox_k8s", "sandbox_k8s_load", "sandbox_k8s_stop",
 ];
 
 /// Arguments agreed for a live tool and not in its contract yet: (tool, argument).
@@ -432,6 +466,16 @@ pub const REFUSES: &[(&str, &str)] = &[
     ("sandbox_container_create", "Refuses without this chat's unexpired preview revision."),
     ("sandbox_service_action", "Refuses another chat's service, and rebuild without a current preview revision."),
     ("sandbox_job_cancel", "Refuses jobs this chat didn't start."),
+    ("sandbox_stack_up", "Refuses a file outside this chat's sandbox, a fifth stack, and Ask and Plan mode."),
+    ("sandbox_stack_down", "Refuses another chat's stack; named volumes keep their data."),
+    ("sandbox_stack_logs", "Refuses another chat's stack; lines are bounded."),
+    ("sandbox_image_build", "Refuses a context or dockerfile outside this chat's sandbox."),
+    ("sandbox_kube_apply", "host network, PID, IPC, privileged, added capabilities and host folders outside the sandbox are refused"),
+    ("sandbox_kube_delete", "Refuses a file outside this chat's sandbox; persistent volume claims are kept."),
+    ("sandbox_k8s_start", "Refuses on a PC that can't run clusters, with the fix."),
+    ("sandbox_k8s", "Refuses another chat's cluster and anything but one kubectl or helm command."),
+    ("sandbox_k8s_load", "Refuses images this chat didn't build."),
+    ("sandbox_k8s_stop", "Refuses while the cluster keeps data in named volumes."),
 ];
 
 /// `agent_actions::SERVICE_ACTIONS`. No delete, prune or volume removal: never through MCP.
@@ -572,6 +616,17 @@ pub const SANDBOX_REQUESTS: &[(&str, &str)] = &[
     ("sandbox_service_action", r#"{"name": "shop/api", "action": "rebuild", "revision": "rev2"}"#),
     ("sandbox_service_action", r#"{"name": "shop/api", "action": "stop"}"#),
     ("sandbox_job_cancel", r#"{"id": 7}"#),
+    ("sandbox_stack_up", r#"{"file": "work/compose.yaml", "name": "shop"}"#),
+    ("sandbox_stack_up", r#"{"file": "work/compose.yaml", "name": "shop", "revision": "rev2"}"#),
+    ("sandbox_stack_down", r#"{"name": "shop"}"#),
+    ("sandbox_stack_logs", r#"{"name": "shop", "service": "api", "lines": 100}"#),
+    ("sandbox_image_build", r#"{"context": "work/api", "tag": "shop-api:2", "no_cache": true}"#),
+    ("sandbox_kube_apply", r#"{"file": "work/k8s/shop.yaml"}"#),
+    ("sandbox_kube_delete", r#"{"file": "work/k8s/shop.yaml"}"#),
+    ("sandbox_k8s_start", r#"{}"#),
+    ("sandbox_k8s", r#"{"command": "kubectl get pods"}"#),
+    ("sandbox_k8s_load", r#"{"tag": "shop-api:2"}"#),
+    ("sandbox_k8s_stop", r#"{}"#),
 ];
 
 #[cfg(test)]
@@ -799,6 +854,36 @@ mod sandbox_contract_tests {
         for t in [stats, limits] {
             assert!(t.live && listed.contains_key(t.name) && crate::tools::CONTRACT.get(t.name).is_some(), "{}", t.name);
         }
+    }
+
+    #[test]
+    fn the_engine_tools_are_live_and_in_the_contract() {
+        let listed = crate::sandbox::tools::tools();
+        for name in ENGINE_TOOLS {
+            let tool = sandbox_tool(name).unwrap_or_else(|| panic!("{name} is not in SANDBOX_TOOLS"));
+            assert!(tool.live && listed.contains_key(name) && crate::tools::CONTRACT.get(*name).is_some(), "{name}");
+        }
+        // Every tools() entry has a catalog row, except the sandbox's own 13.
+        let own = 13;
+        assert_eq!(listed.len(), own + SANDBOX_TOOLS.len() - 1, "tools() and SANDBOX_TOOLS (sandbox_run is in both)");
+        // The stacks' own schemas and the contract agree.
+        let keys = |v: &Value| v.as_object().map(|o| o.keys().cloned().collect::<BTreeSet<_>>()).unwrap_or_default();
+        let stacks = crate::sandbox::vm::stacks::schemas();
+        for (name, schema) in stacks.as_object().into_iter().flatten() {
+            let ours: BTreeSet<String> = sandbox_tool(name).expect("stack tool").args.iter().map(|(n, ..)| n.to_string()).chain(["pretty".to_string()]).collect();
+            assert_eq!(ours, keys(&schema["properties"]), "{name}");
+            assert_eq!(keys(&crate::tools::CONTRACT[name.as_str()]["input"]["properties"]), ours, "{name}'s contract");
+        }
+        let kube: Vec<&str> = crate::sandbox::vm::kube_play::TOOLS.iter().map(|(n, _)| *n).collect();
+        assert!(kube.iter().all(|n| ENGINE_TOOLS.contains(n)));
+        // Ask and Plan read logs and never start a stack.
+        for mode in ["ask", "plan"] {
+            let caller = Caller { mode, ..ME };
+            assert_eq!(call("sandbox_stack_logs", json!({"name": "shop"}), &caller, Some(&MINE), None), Ok(()));
+            assert_eq!(call("sandbox_stack_up", json!({"file": "work/compose.yaml", "name": "shop"}), &caller, Some(&MINE), None), Err("mode_read_only"));
+            assert_eq!(call("sandbox_k8s", json!({"command": "kubectl get pods"}), &caller, Some(&MINE), None), Err("mode_read_only"));
+        }
+        assert_eq!(call("sandbox_stack_up", json!({"file": "work/compose.yaml", "name": "shop"}), &ME, Some(&MINE), None), Ok(()));
     }
 
     #[test]
