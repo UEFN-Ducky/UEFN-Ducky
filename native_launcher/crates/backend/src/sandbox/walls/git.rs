@@ -12,10 +12,6 @@ use std::path::{Path, PathBuf};
 
 use super::super::gitops;
 
-/// Folders of the shared `.git` a worktree's commits write. Missing ones (`lfs` without
-/// git-lfs) are left out: a rule for a path that isn't there is not granted.
-const SHARED_RW: [&str; 4] = ["objects", "refs", "logs", "lfs"];
-
 /// What a sandbox's worktrees add to its [`super::Policy`]: `rw` to `Policy.rw`, `ro` to `Policy.ro`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitPaths {
@@ -26,8 +22,8 @@ pub struct GitPaths {
 /// The git paths `sandbox`'s recorded worktrees may use; rows that don't check out grant nothing.
 pub fn git_paths(sandbox: &Path) -> GitPaths {
     let mut out = GitPaths::default();
-    for gitops::Checked { git_dir, entry } in gitops::checked_worktrees(sandbox) {
-        let shared = SHARED_RW.iter().map(|part| git_dir.join(part)).filter(|dir| dir.is_dir());
+    for gitops::Checked { git_dir, entry, .. } in gitops::checked_worktrees(sandbox) {
+        let shared = gitops::SHARED_RW.iter().map(|part| git_dir.join(part)).filter(|dir| dir.is_dir());
         for dir in shared.chain([entry]) {
             if !out.rw.contains(&dir) {
                 out.rw.push(dir);

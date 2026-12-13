@@ -144,9 +144,14 @@ pub(crate) fn records(sandbox: &Path) -> Vec<Value> {
     rows.and_then(|rows| rows.as_array().cloned()).unwrap_or_default().into_iter().filter(Value::is_object).collect()
 }
 
-/// One recorded worktree that checks out: its repo's `.git` and its own `.git/worktrees/<name>`.
+/// Folders of a repo's shared `.git` that a worktree's commits write (S3.2, S6.8). Missing
+/// ones (`lfs` without git-lfs) are never granted or mounted.
+pub(crate) const SHARED_RW: [&str; 4] = ["objects", "refs", "logs", "lfs"];
+
+/// One recorded worktree that checks out: its folder, its repo's `.git` and its own `.git/worktrees/<name>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Checked {
+    pub tree: PathBuf,
     pub git_dir: PathBuf,
     pub entry: PathBuf,
 }
@@ -171,7 +176,7 @@ pub(crate) fn checked_worktrees(sandbox: &Path) -> Vec<Checked> {
             entry.is_dir() && std::fs::read_to_string(entry.join("gitdir")).is_ok_and(|text| paths::norm(Path::new(text.trim())) == want)
         });
         if let Some(entry) = entry {
-            out.push(Checked { git_dir, entry });
+            out.push(Checked { tree, git_dir, entry });
         }
     }
     out
