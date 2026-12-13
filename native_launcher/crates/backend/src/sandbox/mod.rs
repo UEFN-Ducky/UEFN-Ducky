@@ -13,6 +13,7 @@
 pub mod apparmor;
 pub mod builds;
 pub mod capture;
+pub mod compose_preview;
 pub mod containers;
 pub mod dispatch;
 pub mod fetch;
@@ -33,6 +34,7 @@ pub mod resources;
 pub mod rows;
 pub mod rules;
 pub mod runtimes;
+pub mod services;
 pub mod settings;
 pub mod stack_check;
 pub mod tools;
