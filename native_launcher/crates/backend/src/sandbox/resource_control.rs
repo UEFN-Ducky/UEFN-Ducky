@@ -14,7 +14,8 @@
 //!
 //! Baselines (S8.52): each memory look also keeps every healthy owned service's last healthy
 //! run for the recovery comparison, at most once a minute each, from the look's own numbers
-//! and what its owner already knows ([`Service`]): no engine call of its own.
+//! and what its owner already knows ([`Service`]): no engine call of its own. The same rows
+//! and builder answer the comparison's hooks ([`change_hooks`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
@@ -27,13 +28,15 @@ use crate::api::Api;
 use crate::proc;
 
 use super::changes;
+use super::containers;
+use super::panel::ChangeHooks;
 use super::programs;
 use super::settings::{self, SandboxSettings};
 use super::stats::{Measure, Snapshot, Target};
 use super::vm::budget;
 use super::vm::caps::{self, CapsLevel};
-use super::vm::limits::{Budgets, HeldBy, LimitsHost, Row, RowKind};
-use super::vm::Budget;
+use super::vm::limits::{self, Budgets, HeldBy, LimitsHost, Row, RowKind};
+use super::vm::{Budget, EngineState};
 use super::watchdog::{self, HeldByOs, Kind, Watched};
 
 /// The guest's own share, kept out of what workloads may hold (as in `vm/budget.rs`).
@@ -217,6 +220,34 @@ impl Service {
     fn key(&self) -> (String, String, String) {
         (self.owner.clone(), self.project.clone(), self.service.clone())
     }
+
+    /// `ok`, or the reason code the comparison shows.
+    fn health(&self) -> &'static str {
+        match () {
+            _ if !self.running => "stopped",
+            _ if self.restarting => "restarting",
+            _ if self.healthy == Some(false) => "unhealthy",
+            _ if self.is_healthy() => "ok",
+            _ => "starting",
+        }
+    }
+
+    /// Its comparison state with the CPU and memory a look measured: the one builder for
+    /// baselines and for the state now.
+    fn snapshot(&self, cpu_pct: f64, memory_used_mb: u64, at: &str) -> changes::Snapshot {
+        let pairs: Vec<(&str, &str)> = self.config.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        changes::Snapshot {
+            revision: self.revision.clone(),
+            spec: changes::Spec { image: self.image.clone(), memory_mb: self.memory_mb, cpus: self.cpus },
+            config: changes::fingerprints(&pairs),
+            ports: self.ports.clone(),
+            health: self.health().into(),
+            cpu_pct,
+            memory_used_mb,
+            at: at.to_string(),
+            seq: self.seq,
+        }
+    }
 }
 
 /// When each service's baseline was last saved.
@@ -240,18 +271,7 @@ impl Baselines {
                 continue;
             }
             self.saved.insert(k, now);
-            let pairs: Vec<(&str, &str)> = s.config.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-            save(&s.owner, &s.project, &s.service, changes::Snapshot {
-                revision: s.revision.clone(),
-                spec: changes::Spec { image: s.image.clone(), memory_mb: s.memory_mb, cpus: s.cpus },
-                config: changes::fingerprints(&pairs),
-                ports: s.ports.clone(),
-                health: "ok".into(),
-                cpu_pct: used.cpu_percent,
-                memory_used_mb: used.memory_mb,
-                at: at.to_string(),
-                seq: s.seq,
-            });
+            save(&s.owner, &s.project, &s.service, s.snapshot(used.cpu_percent, used.memory_mb, at));
         }
     }
 }
@@ -413,6 +433,7 @@ impl watchdog::Host for Monitor {
 pub fn connect_monitor(api: Arc<Api>) {
     watchdog::connect(Arc::new(Monitor { api: Arc::clone(&api), baselines: Mutex::default() }));
     programs::connect_watchdog(watchdog::wake);
+    super::panel::connect_changes(change_hooks());
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         rt.spawn(async move { budget_changed(&api).await });
     }
@@ -469,6 +490,102 @@ impl LimitsHost for ChatLimits {
         }
         (sources().keep)(&self.chat, name, memory_mb, cpus)
     }
+}
+
+// ── the last-healthy comparison's hooks (S8.52) ─────────────────────────────
+
+/// The comparison's hooks on this PC: the monitor's service rows and builder, `ChatLimits`
+/// for caps, the saved-container runner for images. Nothing here wakes a sleeping engine.
+pub fn change_hooks() -> ChangeHooks {
+    ChangeHooks { current: current_now, fits: fits_now, write: write_now, probe: probe_now }
+}
+
+/// The meter's last numbers for a row, or none yet.
+fn usage_now(row: &str) -> (f64, u64) {
+    super::stats::meter().history(row).last().map_or((0.0, 0), |p| (p.cpu_percent, p.memory_mb))
+}
+
+fn find<'a>(services: &'a [Service], project: &str, service: &str) -> Option<&'a Service> {
+    // ponytail: the first owner wins if two chats reuse a project and service name.
+    services.iter().find(|s| s.project == project && s.service == service)
+}
+
+/// `(owner, state now)` of `project/service`, built as the monitor builds a baseline.
+fn current_in(services: &[Service], project: &str, service: &str, usage: impl Fn(&str) -> (f64, u64), at: &str) -> Option<(String, changes::Snapshot)> {
+    let s = find(services, project, service)?;
+    let (cpu, mb) = usage(&s.row);
+    Some((s.owner.clone(), s.snapshot(cpu, mb, at)))
+}
+
+fn current_now(project: &str, service: &str) -> Option<(String, changes::Snapshot)> {
+    current_in(&(sources().services)(), project, service, usage_now, &crate::skills::memory::iso_now())
+}
+
+/// The recheck `sandbox_limits` makes for a service's cap (`limits::change`): the
+/// containers budget and the smallest cap.
+fn fits_in(b: Budgets, spec: &changes::Spec) -> Result<(), String> {
+    if spec.memory_mb < limits::MIN_MB || spec.cpus < limits::MIN_CPUS {
+        return Err(format!("bad_argument: a cap is at least {} MB and {} core.", limits::MIN_MB, limits::MIN_CPUS));
+    }
+    let c = b.containers;
+    if spec.memory_mb > c.memory_mb || spec.cpus > f64::from(c.cpus) {
+        return Err(format!("over_budget: the containers budget is {} MB and {} cores: raise it in Settings first.", c.memory_mb, c.cpus));
+    }
+    Ok(())
+}
+
+fn fits_now(_owner: &str, spec: &changes::Spec) -> Result<(), String> {
+    fits_in(budgets(), spec)
+}
+
+/// A `limits` answer as the comparison's `code: sentence`.
+fn limits_result(out: &Value) -> Result<(), String> {
+    if out["ok"] == true {
+        return Ok(());
+    }
+    Err(format!("{}: {}", out["code"].as_str().unwrap_or("engine_unavailable"), out["error"].as_str().unwrap_or_default()))
+}
+
+fn write_now(owner: &str, project: &str, service: &str, field: &str, spec: &changes::Spec) -> Result<(), String> {
+    match field {
+        // The service's row as `sandbox_limits` names it (`stack/service`); never forced past its use.
+        "cap" => limits_result(&limits::change(&limits_host(owner), budgets(), caps_level(), &format!("{project}/{service}"), spec.memory_mb, spec.cpus, false)),
+        "image" => write_image(owner, project, service, &spec.image),
+        other => Err(format!("bad_argument: no writer for {other}")),
+    }
+}
+
+/// The saved container `service` back on `image`, through the runner's replace (the old one
+/// stays until the new one is healthy). A sleeping VM is refused, never started.
+fn write_image(owner: &str, project: &str, service: &str, image: &str) -> Result<(), String> {
+    let root = super::paths::sandbox_dir(owner, false)?;
+    containers::with_live(owner, project, &root, |ctx| {
+        if !matches!(ctx.engine.map(|e| e.state()), Some(EngineState::Ready)) {
+            return Err("engine_unavailable: the sandbox VM is asleep; start it, then apply again.".to_string());
+        }
+        let rec = ctx.saved.get(owner, service).ok_or_else(|| format!("not_found: no saved container '{service}' in this chat (a stack service changes through its compose file)."))?;
+        let new = containers::Spec { image: image.to_string(), image_id: String::new(), ..rec.spec };
+        containers::replace(ctx, &new).map(|_| ()).map_err(|p| match p {
+            containers::Problem::Refused(why) => format!("refused: {why}"),
+            containers::Problem::Conflict { port, .. } => format!("conflict: port {port} is taken on this PC."),
+        })
+    })?
+}
+
+/// One look at the row's health: the owner's own service, with a health check only.
+fn probe_in(services: &[Service], owner: &str, project: &str, service: &str, usage: impl Fn(&str) -> (f64, u64)) -> Option<changes::Probe> {
+    let s = find(services, project, service).filter(|s| s.owner == owner)?;
+    let checked = s.healthy?;
+    Some(changes::Probe {
+        workload: format!("{project}/{service}"),
+        ok: checked && s.running && !s.restarting,
+        latency_ms: 0,
+        memory_mb: usage(&s.row).1,
+    })
+}
+
+fn probe_now(owner: &str, project: &str, service: &str) -> Option<changes::Probe> {
+    probe_in(&(sources().services)(), owner, project, service, usage_now)
 }
 
 #[cfg(test)]
@@ -756,6 +873,51 @@ mod tests {
         assert!((DEFAULT_SOURCES.watched)().is_empty() && (DEFAULT_SOURCES.limit_rows)("c").is_empty());
         assert_eq!((DEFAULT_SOURCES.podman)(&[]), Err(NO_VM.into()));
         assert_eq!((DEFAULT_SOURCES.keep)("c", "db", 512, 1.0), Err(NO_VM.into()));
+    }
+
+    #[test]
+    fn current_reads_the_same_snapshot_the_monitor_saves() {
+        let all = [service("db"), service("api")];
+        let saved = pass_at(&mut Baselines::default(), &all, &[("shop/db", 300)], Instant::now());
+        let usage = |row: &str| if row == "shop/db" { (12.5, 300) } else { (0.0, 0) };
+        let (owner, now) = current_in(&all, "shop", "db", usage, "2026-12-13T12:00:00Z").expect("a known service");
+        assert_eq!(owner, "chat-1");
+        assert_eq!(serde_json::to_value(&now).unwrap(), serde_json::to_value(&saved[0].1).unwrap());
+        // A restarting service reads as such, with the same spec.
+        let mut restarting = service("db");
+        restarting.restarting = true;
+        let (_, now) = current_in(&[restarting], "shop", "db", usage, "t").unwrap();
+        assert_eq!((now.health.as_str(), now.spec.memory_mb), ("restarting", 1024));
+    }
+
+    #[test]
+    fn an_unknown_service_has_no_current() {
+        let all = [service("db")];
+        let none = |_: &str| (0.0, 0);
+        assert!(current_in(&all, "shop", "nope", none, "t").is_none());
+        assert!(current_in(&all, "other", "db", none, "t").is_none());
+        assert!(current_in(&[], "shop", "db", none, "t").is_none());
+        // No health check: no probe (the panel says inconclusive); another chat: none either.
+        assert!(probe_in(&all, "chat-1", "shop", "db", none).is_none());
+        let mut checked = service("db");
+        checked.healthy = Some(false);
+        let probe = probe_in(std::slice::from_ref(&checked), "chat-1", "shop", "db", none).unwrap();
+        assert_eq!((probe.workload.as_str(), probe.ok), ("shop/db", false));
+        assert!(probe_in(&[checked], "chat-2", "shop", "db", none).is_none());
+    }
+
+    #[test]
+    fn a_cap_that_does_not_fit_is_refused() {
+        let spec = |memory_mb, cpus| changes::Spec { image: "postgres:16".into(), memory_mb, cpus };
+        assert_eq!(fits_in(BUDGETS, &spec(512, 1.0)), Ok(()));
+        assert_eq!(fits_in(BUDGETS, &spec(8192, 8.0)), Ok(()), "the whole budget fits");
+        assert!(fits_in(BUDGETS, &spec(9000, 1.0)).unwrap_err().starts_with("over_budget:"));
+        assert!(fits_in(BUDGETS, &spec(512, 9.0)).unwrap_err().starts_with("over_budget:"));
+        assert!(fits_in(BUDGETS, &spec(32, 1.0)).unwrap_err().starts_with("bad_argument:"));
+        // Nothing connected: a cap write is refused by the limits service, not run.
+        let refused = write_now("chat-none", "shop", "db", "cap", &spec(512, 1.0)).unwrap_err();
+        assert!(refused.starts_with("not_found:"), "{refused}");
+        assert!(write_now("chat-none", "shop", "db", "env", &spec(512, 1.0)).unwrap_err().starts_with("bad_argument:"));
     }
 
     fn echo_budget(_: &[Target], _: bool, budget: Option<Budget>) -> Snapshot {
