@@ -45,6 +45,7 @@ pub mod runtimes;
 pub mod services;
 pub mod settings;
 pub mod stack_check;
+pub mod stats;
 pub mod teardown;
 pub mod tools;
 pub mod vm;
@@ -648,7 +649,7 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let sandbox = paths::sandbox_dir(conv_id, false)?;
-    let mut answer = teardown::chat(api, conv_id, teardown::Why::Clear).await;
+    let mut answer = teardown::chat(Some(api), conv_id, teardown::Why::Clear).await;
     let failed = blocking(move || {
         let failed = paths::remove_tree(&sandbox);
         // Something outside Ducky still holds what stayed: gone to the person now, and the
@@ -1015,25 +1016,28 @@ fn connect_hooks(api: &Arc<Api>) {
     check::connect_production();
     // ponytail: `walls::level::connect_vm` waits for a production `fn() -> VmReq` (none on
     // main yet); until then the VM level never counts as ready, which refuses with the fix.
-    connect_agent_runner(api);
+    // Off the caller's thread: start_up never waits on settings or the job journal.
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let api = Arc::clone(api);
+        rt.spawn(async move { apply_saved_budgets(&api).await });
+    }
 }
 
-/// The agent tools' job runner (S6.18): the saved containers budget, then the app's one
-/// `Operations`, which connects `agent_actions`. Off the caller's thread: opening reads and
-/// rewrites the job journal; the engine only starts its idle watch (its inventory never wakes
-/// the VM). A settings read that fails leaves the budget automatic and still connects it.
-fn connect_agent_runner(api: &Arc<Api>) {
-    let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
-    let api = Arc::clone(api);
-    rt.spawn(async move {
-        if let Ok(saved) = settings::load(&api).await {
-            project_services::set_containers_budget(saved.containers);
-        }
-        let _ = blocking(|| {
-            project_services::operations();
-        })
-        .await;
-    });
+/// The saved containers budget for heavy jobs and new boxes, then the agent tools' job runner
+/// (S6.18): the app's one `Operations`, which connects `agent_actions`. A settings read that
+/// fails leaves both budgets automatic and still connects the runner. Opening the runner reads
+/// and rewrites the job journal (on a blocking thread); the engine only starts its idle watch
+/// (its inventory never wakes the VM). Safe to call again: the runner and its slots are set
+/// once, the box budget is replaced.
+pub async fn apply_saved_budgets(api: &Arc<Api>) {
+    if let Ok(saved) = settings::load(api).await {
+        project_services::set_containers_budget(saved.containers);
+        vm::apply_containers_budget(saved.containers);
+    }
+    let _ = blocking(|| {
+        project_services::operations();
+    })
+    .await;
 }
 
 /// Every sandbox program and forward ends with the backend (`teardown::shutdown`).
@@ -1226,21 +1230,22 @@ mod tests {
     // ponytail: a source check, not a live run: `project_services::operations()` opens the real
     // job journal in app data (no test redirect on Windows) and would rewrite the person's.
     #[test]
-    fn start_up_connects_the_agent_tools_runner() {
-        assert!(body_of("fn connect_hooks(api: &Arc<Api>) {").contains("connect_agent_runner(api);"));
-        assert!(body_of("fn connect_agent_runner(api: &Arc<Api>) {").contains("project_services::operations();"));
+    fn apply_saved_budgets_connects_the_agent_tools_runner() {
+        assert!(body_of("pub async fn apply_saved_budgets(api: &Arc<Api>) {").contains("project_services::operations();"));
+        assert!(body_of("fn connect_hooks(api: &Arc<Api>) {").contains("apply_saved_budgets(&api).await"), "start_up runs it");
         // operations() is what connects the agent tools (`agent_actions::operations()` is Some after it).
         let services = include_str!("project_services.rs");
         assert!(services.contains("agent_actions::connect_operations(Arc::clone(&ops));"));
     }
 
     #[test]
-    fn start_up_sets_the_containers_budget_before_the_runner() {
-        let body = body_of("fn connect_agent_runner(api: &Arc<Api>) {");
-        let budget = body.find("project_services::set_containers_budget(saved.containers)").expect("the saved budget is set");
+    fn the_budgets_are_set_before_the_runner() {
+        let body = body_of("pub async fn apply_saved_budgets(api: &Arc<Api>) {");
+        let jobs = body.find("project_services::set_containers_budget(saved.containers)").expect("heavy-job slots get the saved row");
+        let boxes = body.find("vm::apply_containers_budget(saved.containers)").expect("new boxes get the saved row");
         let runner = body.find("project_services::operations();").expect("the runner is opened");
-        assert!(budget < runner, "the runner opens with the saved budget");
-        assert!(!body.contains("settings::load(&api).await?"), "a failed settings read still connects the runner");
+        assert!(jobs < runner && boxes < runner, "the runner opens with the saved budgets");
+        assert!(!body.contains("settings::load(api).await?"), "a failed settings read still connects the runner");
     }
 
     #[test]
@@ -1252,7 +1257,7 @@ mod tests {
     #[test]
     fn a_clear_ends_the_chats_work_before_removing_the_folder() {
         let body = body_of("async fn clear(api: &Arc<Api>, conv_id: &str)");
-        let ended = body.find("teardown::chat(api, conv_id, teardown::Why::Clear)").expect("clear calls teardown::chat");
+        let ended = body.find("teardown::chat(Some(api), conv_id, teardown::Why::Clear)").expect("clear calls teardown::chat");
         let removed = body.find("paths::remove_tree(").expect("clear removes the folder");
         assert!(ended < removed, "the chat's work ends before its folder goes");
         // teardown::chat answers a Value, never an Err: no `?` there can skip the removal.
