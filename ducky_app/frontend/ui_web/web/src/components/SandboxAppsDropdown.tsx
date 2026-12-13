@@ -2,14 +2,58 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { setVisibleInterval } from "../utils/visibleInterval";
 import { createPortal } from "react-dom";
 import { confirmFromHost } from "../contexts/ConfirmModalContext";
-import { getApi } from "../hooks/usePanelApi";
+import { getApi, isRemote } from "../hooks/usePanelApi";
+import { requestOpenSandboxTab } from "../navigation/openSandboxTab";
 import { popOrigin, useDropdownDismiss, useMenuPop } from "./DropdownPanel";
 import { Icons } from "../icons/Icons";
 import type { SandboxApp as PanelSandboxApp } from "../types/panel";
 import type { SandboxWallsInfo } from "./SandboxSection";
 
-/** An app plus how its sandbox is walled (S8.4). */
-type SandboxApp = PanelSandboxApp & SandboxWallsInfo;
+/** What a row is (S8.7): an app a sandbox launched, or a container, compose stack, Kubernetes
+ * pod file or cluster it runs. Rows without `kind` are apps. */
+export type SandboxAppKind = "app" | "container" | "stack" | "kube" | "cluster";
+export interface SandboxAppService {
+  name: string;
+  container?: string;
+  image?: string;
+  running?: boolean;
+  ports?: number[];
+}
+/** An app or container row, plus how its sandbox is walled (S8.4). */
+export type SandboxApp = PanelSandboxApp & SandboxWallsInfo & {
+  kind?: SandboxAppKind;
+  /** Ports the person can open on this PC (a stack's published ones). */
+  open_ports?: number[];
+  services?: SandboxAppService[];
+  /** Shared networks the sandbox joined. */
+  networks?: string[];
+  container?: string;
+  image?: string;
+};
+/** S8.7's stop for container kinds; it keeps the container. */
+interface ContainerApi {
+  sandbox_stop_container?(conv_id: string, name: string): Promise<{ ok: boolean; error?: string }>;
+}
+
+const isApp = (a: SandboxApp) => !a.kind || a.kind === "app";
+const CLUSTER_STOP = "Removing is the only way to stop a cluster.";
+/** Running and stoppable from the menu (a cluster can only be removed). */
+const canStop = (a: SandboxApp) => a.running && a.kind !== "cluster";
+const openPort = (a: SandboxApp): number | undefined => (a.open_ports ?? a.ports ?? [])[0];
+function kindLabel(a: SandboxApp): string {
+  if (isApp(a)) return "";
+  if (a.kind === "stack") {
+    const n = a.services?.length ?? 0;
+    return `stack · ${n} service${n === 1 ? "" : "s"}`;
+  }
+  return a.kind ?? "";
+}
+const KIND_ICON: Record<Exclude<SandboxAppKind, "app">, typeof Icons.Box> = {
+  container: Icons.Box,
+  stack: Icons.Layers,
+  kube: Icons.Helm,
+  cluster: Icons.Workflow,
+};
 
 const MENU_WIDTH = 440;
 const FILTERS = [
@@ -25,12 +69,17 @@ const POLL_CLOSED_MS = 30000;
 
 /** The app's own favicon while it runs, else the last screenshot of it, else a box. */
 function AppIcon({ app }: { app: SandboxApp }) {
-  const sources = [app.running && app.ports[0] ? `http://localhost:${app.ports[0]}/favicon.ico` : "", app.picture]
-    .filter(Boolean);
+  const port = openPort(app);
+  const sources = isApp(app) ? [app.running && port ? `http://localhost:${port}/favicon.ico` : "", app.picture]
+    .filter(Boolean) : [];
   const key = sources.join("|");
   const [at, setAt] = useState(0);
   useEffect(() => setAt(0), [key]);
   const src = sources[at];
+  if (app.kind && app.kind !== "app") {
+    const KindIcon = KIND_ICON[app.kind];
+    return <span className={`sandbox-app-icon sandbox-app-icon--${app.kind}`} aria-hidden="true"><KindIcon /></span>;
+  }
   return src ? (
     <img className="sandbox-app-icon" src={src} alt="" draggable={false} onError={() => setAt((i) => i + 1)} />
   ) : (
@@ -83,12 +132,22 @@ export function SandboxAppsDropdown() {
   // front: the person's own click brings the Browser tab up (an agent's open stays behind their tab).
   const openHere = (port: number) => void getApi()?.plugin_call?.("browser", "open_page", { url: `localhost:${port}`, front: true });
   const openOutside = (port: number) => void getApi()?.open_external_url?.(`http://localhost:${port}`);
+  // Stop with each row's own method: apps by pid, container kinds by name (kept, not removed).
+  const stopRow = (a: SandboxApp) =>
+    isApp(a)
+      ? getApi()?.sandbox_stop_program?.(a.conv_id, a.pid)
+      : (getApi() as ContainerApi | null | undefined)?.sandbox_stop_container?.(a.conv_id, a.name);
+  const openLogs = (a: SandboxApp) => {
+    requestOpenSandboxTab({ conv_id: a.conv_id, name: a.name, pane: "logs" });
+    setOpen(false);
+  };
   const remove = async (app: SandboxApp) => {
-    const others = apps.filter((a) => a.conv_id === app.conv_id && a.name !== app.name).map((a) => a.name);
+    const mates = apps.filter((a) => a.conv_id === app.conv_id && appId(a) !== appId(app));
+    const others = mates.map((a) => a.name);
     // The header also renders outside the modal provider (focus view, tests): no dialog, no delete.
     const ok = await confirmFromHost({
       title: `Delete ${app.name}?`,
-      message: `Stops it and deletes the sandbox it was built in${others.length ? ` (with ${others.join(", ")})` : ""}. Your projects don't change.`,
+      message: `Stops it and deletes the sandbox it was built in${others.length ? ` (with ${others.join(", ")})` : ""}, with its local files.${keptNote([app, ...mates])} Your projects don't change.`,
       confirmLabel: "Delete",
       danger: true,
     }).catch(() => false);
@@ -102,7 +161,7 @@ export function SandboxAppsDropdown() {
     const others = apps.filter((a) => convs.includes(a.conv_id) && !names.has(a.name)).map((a) => a.name);
     const ok = await confirmFromHost({
       title: `Delete ${picked.length} app${picked.length === 1 ? "" : "s"}?`,
-      message: `Stops ${picked.length === 1 ? "it" : "them"} and deletes the sandbox${convs.length === 1 ? "" : "es"} they were built in${others.length ? ` (with ${others.join(", ")})` : ""}. Your projects don't change.`,
+      message: `Stops ${picked.length === 1 ? "it" : "them"} and deletes the sandbox${convs.length === 1 ? "" : "es"} they were built in${others.length ? ` (with ${others.join(", ")})` : ""}, with their local files.${keptNote(apps.filter((a) => convs.includes(a.conv_id)))} Your projects don't change.`,
       confirmLabel: "Delete",
       danger: true,
     }).catch(() => false);
@@ -114,8 +173,11 @@ export function SandboxAppsDropdown() {
 
   const stopMany = (picked: SandboxApp[]) =>
     void act("bulk", async () => {
-      for (const a of picked) if (a.running) await getApi()?.sandbox_stop_program?.(a.conv_id, a.pid);
+      for (const a of picked) if (canStop(a)) await stopRow(a);
     });
+  // Named data (volumes) outlives a delete from this menu; the Sandbox tab removes it.
+  const keptNote = (rows: SandboxApp[]) =>
+    rows.some((a) => !isApp(a)) ? " Named volumes stay: remove them in the Sandbox tab." : "";
 
   const running = apps.filter((a) => a.running).length;
   const title = running ? `Apps · ${running} running` : "Apps";
@@ -124,7 +186,9 @@ export function SandboxAppsDropdown() {
     (filter === "all" || a.running === (filter === "running")) &&
     (!q || a.name.toLowerCase().includes(q) || (a.chat ?? "").toLowerCase().includes(q)));
   const counts: Record<Filter, number> = { all: apps.length, running, stopped: apps.length - running };
-  const appId = (a: SandboxApp) => `${a.conv_id}:${a.name}`;
+  function appId(a: SandboxApp) {
+    return isApp(a) ? `${a.conv_id}:${a.name}` : `${a.conv_id}:${a.kind}:${a.name}`;
+  }
   // Only what is on screen: a filter never hides an app that a bulk delete would take.
   const picked = shown.filter((a) => selected.has(appId(a)));
   const toggle = (id: string, range: boolean) => {
@@ -149,6 +213,12 @@ export function SandboxAppsDropdown() {
         <div className="sandbox-apps-title">
           <Icons.Grid />
           <span>Apps you built</span>
+          {!isRemote() ? (
+            <button type="button" className="sandbox-apps-selection-btn sandbox-apps-open-tab"
+              onClick={() => { requestOpenSandboxTab(); setOpen(false); }}>
+              Open Sandbox
+            </button>
+          ) : null}
         </div>
         {apps.length ? (<>
         <input className="sandbox-apps-search" type="search" placeholder="Search apps or chats…" value={query}
@@ -168,7 +238,7 @@ export function SandboxAppsDropdown() {
               <button type="button" className="sandbox-apps-selection-btn"
                 onClick={() => setSelected(new Set(shown.map(appId)))}>Select all</button>
             ) : null}
-            {picked.some((a) => a.running) ? (
+            {picked.some(canStop) ? (
               <button type="button" className="sandbox-apps-selection-btn" disabled={busy === "bulk"}
                 onClick={() => stopMany(picked)}>
                 <Icons.Stop /> Stop
@@ -195,8 +265,9 @@ export function SandboxAppsDropdown() {
           </div>
         ) : !shown.length ? <p className="terminal-header-empty">No apps match.</p> : null}
         {shown.map((app) => {
-          const id = `${app.conv_id}:${app.name}`;
-          const port = app.ports[0];
+          const id = appId(app);
+          const port = openPort(app);
+          const label = kindLabel(app);
           return (
             <div key={id}
               className={`terminal-header-item sandbox-app-row${app.running ? " is-running" : ""}${selected.has(id) ? " is-selected" : ""}${picked.length ? " is-selecting" : ""}`}>
@@ -219,8 +290,14 @@ export function SandboxAppsDropdown() {
                     ) : null}
                   </span>
                   <span className="terminal-header-item-owner">
+                    {label ? `${label} · ` : ""}
                     {app.running ? `running${port ? ` · :${port}` : ""}` : "stopped"}
                     {app.chat ? ` · ${app.chat}` : ""}
+                    {app.networks?.length ? (
+                      <span className="sandbox-app-tag" title="This sandbox joined a shared network">
+                        shared: {app.networks.join(", ")}
+                      </span>
+                    ) : null}
                   </span>
                 </span>
               </button>
@@ -230,19 +307,24 @@ export function SandboxAppsDropdown() {
                   <Icons.Globe />
                 </button>
               ) : null}
+              <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Logs"
+                aria-label={`Logs of ${app.name}`} onClick={() => openLogs(app)}>
+                <Icons.List />
+              </button>
               {app.running ? (
-                <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Stop"
-                  aria-label={`Stop ${app.name}`} disabled={busy === id}
-                  onClick={() => void act(id, () => getApi()?.sandbox_stop_program?.(app.conv_id, app.pid))}>
+                <button type="button" className="terminal-header-item-close icon-btn no-drag"
+                  title={app.kind === "cluster" ? CLUSTER_STOP : "Stop"}
+                  aria-label={`Stop ${app.name}`} disabled={busy === id || app.kind === "cluster"}
+                  onClick={() => void act(id, () => stopRow(app))}>
                   <Icons.Stop />
                 </button>
-              ) : (
+              ) : isApp(app) ? (
                 <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Run"
                   aria-label={`Run ${app.name}`} disabled={busy === id}
                   onClick={() => void act(id, () => getApi()?.sandbox_relaunch?.(app.conv_id, app.name))}>
                   <Icons.Play />
                 </button>
-              )}
+              ) : null}
               <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Delete"
                 aria-label={`Delete ${app.name}`} disabled={busy === `del-${app.conv_id}`}
                 onClick={() => void remove(app)}>

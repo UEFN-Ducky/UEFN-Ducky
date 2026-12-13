@@ -7,19 +7,24 @@ const api = vi.hoisted(() => ({
   sandbox_apps: vi.fn(),
   sandbox_relaunch: vi.fn(async () => ({ ok: true })),
   sandbox_stop_program: vi.fn(async () => ({ ok: true })),
+  sandbox_stop_container: vi.fn(async () => ({ ok: true })),
   sandbox_delete: vi.fn(async () => ({ ok: true })),
   plugin_call: vi.fn(),
   open_external_url: vi.fn(),
 }));
 const confirm = vi.hoisted(() => vi.fn(async () => true));
-vi.mock("../hooks/usePanelApi", () => ({ getApi: () => api }));
+const remote = vi.hoisted(() => ({ on: false }));
+const openTab = vi.hoisted(() => vi.fn());
+vi.mock("../hooks/usePanelApi", () => ({ getApi: () => api, isRemote: () => remote.on }));
 vi.mock("../contexts/ConfirmModalContext", () => ({ confirmFromHost: confirm }));
+vi.mock("../navigation/openSandboxTab", () => ({ requestOpenSandboxTab: openTab }));
 
-import { SandboxAppsDropdown } from "./SandboxAppsDropdown";
+import { SandboxAppsDropdown, type SandboxApp as Row } from "./SandboxAppsDropdown";
 
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  remote.on = false;
 });
 
 const app = (over: Partial<SandboxApp>): SandboxApp => ({
@@ -134,6 +139,122 @@ it("Select all ticks every shown app and the X clears it", async () => {
   expect(screen.getByText("2 selected")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
   expect(screen.queryByText(/selected$/)).toBeNull();
+});
+
+const shop = (over: Partial<Row> = {}): Row => ({
+  conv_id: "c9", name: "shop", chat: "Shop", running: true, pid: 0, ports: [8080], open_ports: [8080], launched: 2,
+  picture: "", kind: "stack",
+  services: [{ name: "web" }, { name: "api" }, { name: "db" }],
+  ...over,
+});
+
+it("renders a stack row with its services", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [shop()] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: "Apps · 1 running" }));
+  expect(screen.getByText(/stack · 3 services · running · :8080/)).toBeTruthy();
+  expect(document.querySelector(".sandbox-app-icon--stack")).toBeTruthy();
+  // A stack has no favicon or screenshot: its own icon only.
+  expect(document.querySelector("img.sandbox-app-icon")).toBeNull();
+  fireEvent.click(screen.getByTitle("Open localhost:8080 in the Browser tab"));
+  expect(api.plugin_call).toHaveBeenCalledWith("browser", "open_page", { url: "localhost:8080", front: true });
+});
+
+it("stops a stack with sandbox_stop_container", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [shop()] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Stop shop" }));
+  await waitFor(() => expect(api.sandbox_stop_container).toHaveBeenCalledWith("c9", "shop"));
+  expect(api.sandbox_stop_program).not.toHaveBeenCalled();
+});
+
+it("Logs opens the Sandbox tab on that row", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [shop()] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Logs of shop" }));
+  expect(openTab).toHaveBeenCalledWith({ conv_id: "c9", name: "shop", pane: "logs" });
+  await waitFor(() => expect(screen.queryByText("Apps you built")).toBeNull());
+});
+
+it("Open Sandbox asks for the tab and closes the menu; a remote window has no button", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: "Apps" }));
+  fireEvent.click(screen.getByRole("button", { name: "Open Sandbox" }));
+  expect(openTab).toHaveBeenCalledWith();
+  await waitFor(() => expect(screen.queryByText("Apps you built")).toBeNull());
+  remote.on = true;
+  fireEvent.click(screen.getByRole("button", { name: "Apps" }));
+  expect(screen.getByText("Apps you built")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Open Sandbox" })).toBeNull();
+});
+
+it("tags a shared sandbox", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [shop({ networks: ["team-net"] }), app({ name: "solo" })] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  expect(screen.getAllByText("shared: team-net")).toHaveLength(1);
+});
+
+it("counts container rows in the filters", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
+    shop(),
+    shop({ conv_id: "c8", name: "redis", kind: "container", running: false, services: undefined }),
+    app({ name: "web", running: true, pid: 3, ports: [5173] }),
+  ] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: "Apps · 2 running" }));
+  expect(screen.getByRole("button", { name: /All/ }).textContent).toContain("3");
+  expect(screen.getByRole("button", { name: /^Running/ }).textContent).toContain("2");
+  fireEvent.click(screen.getByRole("button", { name: /Stopped/ }));
+  expect(screen.getByText("redis")).toBeTruthy();
+  expect(screen.getByText(/^container · stopped/)).toBeTruthy();
+  expect(screen.queryByText("shop")).toBeNull();
+});
+
+it("bulk stop uses each row's own method", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
+    app({ name: "web", running: true, pid: 11, ports: [5173] }),
+    shop(),
+    shop({ conv_id: "c7", name: "kind-ducky", kind: "cluster", services: undefined }),
+  ] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  fireEvent.click(screen.getByLabelText("Select web"));
+  fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+  fireEvent.click(screen.getByRole("button", { name: /Stop$/ }));
+  await waitFor(() => expect(api.sandbox_stop_container).toHaveBeenCalledWith("c9", "shop"));
+  expect(api.sandbox_stop_program).toHaveBeenCalledWith("c1", 11);
+  // A cluster can only be removed: never asked to stop, its own Stop is off and says why.
+  expect(api.sandbox_stop_container).toHaveBeenCalledTimes(1);
+  const clusterStop = screen.getByRole("button", { name: "Stop kind-ducky" });
+  expect(clusterStop).toHaveProperty("disabled", true);
+  expect(clusterStop.getAttribute("title")).toBe("Removing is the only way to stop a cluster.");
+});
+
+it("Run shows only for apps", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
+    app({ name: "game" }),
+    shop({ running: false }),
+  ] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  expect(screen.getByRole("button", { name: "Run game" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Run shop" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Stop shop" })).toBeNull();
+});
+
+it("deleting a container row's sandbox says its named volumes stay", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [shop()] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete shop" }));
+  await waitFor(() => expect(api.sandbox_delete).toHaveBeenCalledWith("c9"));
+  expect((confirm.mock.calls[0] as unknown[])[0]).toMatchObject({
+    message: expect.stringContaining("Named volumes stay"),
+  });
 });
 
 it("tags a VM app", async () => {

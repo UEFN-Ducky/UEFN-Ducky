@@ -168,6 +168,22 @@ export const Icons = {
       <path d="M12 22.08V12" />
     </svg>
   ),
+  /** A stack of services (compose). */
+  Layers: () => (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round">
+      <path d="M12 2l10 5-10 5L2 7l10-5z" />
+      <path d="M2 12l10 5 10-5" />
+      <path d="M2 17l10 5 10-5" />
+    </svg>
+  ),
+  /** A Kubernetes pod or cluster (a helm-like wheel). */
+  Helm: () => (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+      <circle cx="12" cy="12" r="6" />
+      <circle cx="12" cy="12" r="2" />
+      <path d="M12 2v4M12 18v4M2 12h4M18 12h4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8" />
+    </svg>
+  ),
   Puzzle: () => (
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
       <path d="M8 4a2 2 0 114 0v1h3a2 2 0 012 2v3h1a2 2 0 110 4h-1v3a2 2 0 01-2 2h-3v1a2 2 0 11-4 0v-1H5a2 2 0 01-2-2v-3H2a2 2 0 110-4h1V7a2 2 0 012-2h3z" />
