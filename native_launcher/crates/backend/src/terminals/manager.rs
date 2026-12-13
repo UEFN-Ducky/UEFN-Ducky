@@ -205,10 +205,56 @@ pub fn walled_shell(requested: &str, posix_sh: Option<PathBuf>) -> (String, Opti
     }
 }
 
-/// A POSIX sh that runs inside the walls on Windows. ponytail: none ships yet, so walled
-/// `bash` is PowerShell; return its path here once one is bundled.
-fn walled_sh() -> Option<PathBuf> {
-    None
+/// Said when a walled `bash` on Windows runs in the pinned busybox `sh`.
+pub const WALLED_SH: &str = "Git Bash can't run inside the sandbox walls: this terminal is busybox sh, so bash-only syntax may fail.";
+/// How long a first use waits for the pinned `sh` download.
+const SH_DOWNLOAD_LIMIT: Duration = Duration::from_secs(60);
+/// One `sh` download at a time: a second caller waits for it, then finds it installed.
+static SH_DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Only a walled `bash` on Windows changes shell; unwalled and macOS/Linux keep Git Bash / bash.
+pub fn needs_walled_sh(windows: bool, label: &str, walled: bool) -> bool {
+    windows && walled && label == "bash"
+}
+
+/// The pinned `sh`: `installed()` first; else `fetch()` once (callers queue on `lock`, so the
+/// second finds the first's install), within `limit`. `Err` = why there is none.
+pub async fn pinned_sh_with<F, Fut>(lock: &tokio::sync::Mutex<()>, installed: impl Fn() -> Option<PathBuf>, fetch: F, limit: Duration) -> Result<PathBuf, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Value>,
+{
+    if let Some(sh) = installed() {
+        return Ok(sh);
+    }
+    let _one = lock.lock().await;
+    if let Some(sh) = installed() {
+        return Ok(sh);
+    }
+    let got = tokio::time::timeout(limit, fetch()).await.map_err(|_| format!("the busybox sh download took longer than {} s", limit.as_secs()))?;
+    if got["ok"] != true {
+        return Err(got["error"].as_str().unwrap_or("the busybox sh download failed").to_string());
+    }
+    installed().ok_or_else(|| "busybox sh was downloaded but did not pass its check".to_string())
+}
+
+/// The installed, hash-checked busybox-w32 (`runtimes::walled_sh`, never PATH), downloaded on
+/// first use.
+async fn pinned_sh() -> Result<PathBuf, String> {
+    // ponytail: walled_sh() is a stat and a hash check of one small exe, run inline here.
+    pinned_sh_with(&SH_DOWNLOAD, crate::sandbox::runtimes::walled_sh, || crate::sandbox::runtimes::setup_pinned("sh"), SH_DOWNLOAD_LIMIT).await
+}
+
+/// What the answer adds for a walled `bash`: the shell that ran (`sh`) or PowerShell and why.
+pub fn walled_shell_extra(sh: bool, why: Option<&str>) -> Value {
+    if sh {
+        return json!({"shell": "sh", "shell_note": WALLED_SH});
+    }
+    let note = match why {
+        Some(why) => format!("{GIT_BASH_WALLED} busybox sh is not available: {why}"),
+        None => GIT_BASH_WALLED.to_string(),
+    };
+    json!({"shell": "powershell", "shell_note": note})
 }
 
 /// Whether a terminal in `workdir` would start inside native walls (cheap: path + level).
@@ -619,12 +665,16 @@ impl Manager {
         // Never Git's bash.exe inside the walls on Windows (S3.3).
         let mut shell_note = None;
         let mut walled_argv0 = None;
-        if cfg!(windows) && shell_norm == "bash" && walls_hold(Path::new(&workdir)) {
-            let (label, argv) = walled_shell(&shell_norm, walled_sh());
-            if argv.is_none() {
-                shell_note = Some(GIT_BASH_WALLED);
-                fallback = true;
-            }
+        let (folder, label) = (workdir.clone(), shell_norm.clone());
+        let walled = shell_norm == "bash" && tokio::task::spawn_blocking(move || needs_walled_sh(cfg!(windows), &label, walls_hold(Path::new(&folder)))).await.unwrap_or(false);
+        if walled {
+            let (sh, why) = match pinned_sh().await {
+                Ok(sh) => (Some(sh), None),
+                Err(why) => (None, Some(why)),
+            };
+            let (label, argv) = walled_shell(&shell_norm, sh);
+            fallback = argv.is_none();
+            shell_note = Some(walled_shell_extra(argv.is_some(), why.as_deref()));
             (shell_norm, walled_argv0) = (label, argv);
         }
         let start = |label: String| {
@@ -692,8 +742,10 @@ impl Manager {
             }
         }));
         let mut extra = if closed.is_empty() { json!({}) } else { json!({"closed": closed}) };
-        if let Some(note) = shell_note {
-            extra["shell_note"] = json!(note);
+        if let Some(Value::Object(fields)) = shell_note {
+            for (key, value) in fields {
+                extra[key] = value;
+            }
         }
         if push_open {
             Self::emit_open(api, &session, conv_id, activate);
@@ -1619,8 +1671,79 @@ mod tests {
         assert_eq!(label, "bash");
         assert_eq!(argv.unwrap(), words(&[r"C:\Ducky\tools\busybox.exe", "sh", "-i"]));
         assert_eq!(walled_shell("powershell", None), ("powershell".to_string(), None));
-        assert!(super::walled_sh().is_none(), "no walled sh ships yet");
         assert!(GIT_BASH_WALLED.contains("PowerShell"));
+    }
+
+    // ---- S3.3b: walled bash on Windows runs in the pinned busybox sh ----
+
+    #[tokio::test]
+    async fn walled_bash_on_windows_uses_the_pinned_shell() {
+        let lock = tokio::sync::Mutex::new(());
+        let exe = PathBuf::from(r"C:\Ducky\tools\busybox-w32\busybox.exe");
+        let got = super::pinned_sh_with(&lock, || Some(exe.clone()), || -> std::future::Ready<serde_json::Value> { panic!("installed: never downloads") }, std::time::Duration::from_secs(60)).await;
+        assert_eq!(got.as_ref(), Ok(&exe));
+        let (label, argv) = super::walled_shell("bash", got.ok());
+        assert_eq!(label, "bash", "commands keep the POSIX marker line");
+        assert_eq!(argv.unwrap(), words(&[r"C:\Ducky\tools\busybox-w32\busybox.exe", "sh", "-i"]), "-i, never -l (which changes to HOME)");
+        assert!(super::needs_walled_sh(true, "bash", true));
+        assert!(!super::needs_walled_sh(true, "powershell", true), "a PowerShell request never waits on the download");
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_falls_back_to_powershell_and_says_why() {
+        let lock = tokio::sync::Mutex::new(());
+        let offline = || std::future::ready(serde_json::json!({"ok": false, "error": "no internet"}));
+        let why = super::pinned_sh_with(&lock, || None, offline, std::time::Duration::from_secs(60)).await.unwrap_err();
+        assert_eq!(why, "no internet");
+        let slow = || async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            serde_json::json!({"ok": true})
+        };
+        let late = super::pinned_sh_with(&lock, || None, slow, std::time::Duration::from_millis(20)).await.unwrap_err();
+        assert!(late.contains("longer than"), "{late}");
+        let (label, argv) = super::walled_shell("bash", None);
+        assert_eq!((label.as_str(), argv), ("powershell", None));
+        let extra = super::walled_shell_extra(false, Some(&why));
+        assert_eq!(extra["shell"], "powershell");
+        let note = extra["shell_note"].as_str().unwrap();
+        assert!(note.starts_with(super::GIT_BASH_WALLED) && note.ends_with("no internet"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn the_download_starts_once_for_two_callers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        static FETCHES: AtomicUsize = AtomicUsize::new(0);
+        static INSTALLED: AtomicBool = AtomicBool::new(false);
+        let installed = || INSTALLED.load(Ordering::SeqCst).then(|| PathBuf::from("busybox.exe"));
+        let fetch = || async {
+            FETCHES.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            INSTALLED.store(true, Ordering::SeqCst);
+            serde_json::json!({"ok": true})
+        };
+        let limit = std::time::Duration::from_secs(60);
+        let (a, b) = tokio::join!(super::pinned_sh_with(&LOCK, installed, fetch, limit), super::pinned_sh_with(&LOCK, installed, fetch, limit));
+        assert_eq!((a.unwrap(), b.unwrap()), (PathBuf::from("busybox.exe"), PathBuf::from("busybox.exe")));
+        assert_eq!(FETCHES.load(Ordering::SeqCst), 1, "one download for both");
+    }
+
+    #[test]
+    fn an_unwalled_bash_is_still_git_bash() {
+        assert!(!super::needs_walled_sh(true, "bash", false), "unwalled Windows keeps Git Bash");
+        assert!(!super::needs_walled_sh(false, "bash", true), "macOS/Linux keep their bash");
+        // Not walled: walled_argv starts the resolved shell as is.
+        let shell = words(&[r"C:\Program Files\Git\bin\bash.exe", "--login", "-i"]);
+        let (argv, _, walled) = walled_argv(shell.clone(), Vec::new(), &[], &std::env::temp_dir(), None).unwrap();
+        assert_eq!((argv, walled), (shell, false));
+    }
+
+    #[test]
+    fn the_answer_names_sh() {
+        let extra = super::walled_shell_extra(true, None);
+        assert_eq!(extra["shell"], "sh");
+        assert!(extra["shell_note"].as_str().unwrap().contains("bash-only syntax may fail"));
+        assert_eq!(super::walled_shell_extra(false, None)["shell_note"], super::GIT_BASH_WALLED);
     }
 
     #[test]
