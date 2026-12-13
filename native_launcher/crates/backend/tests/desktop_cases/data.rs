@@ -5,27 +5,50 @@
 //! | run | filter | cases |
 //! |---|---|---|
 //! | build / CI | `data::model::data_` plus `data::data_` | every case on [`Model`], and on the broken model it must fail |
-//! | final test (S9.22) | `cargo test -p backend --test desktop_cases -- --ignored data::live::data_` | every case on the engine-backed store from [`product`] |
+//! | final test (S9.22) | `cargo test -p backend --test desktop_cases -- --ignored data::live::data_` | every case on Ducky's own store ([`product`]) |
 //!
 //! Each scenario is written once against [`Store`] and returns `Err(why)` on a wrong outcome.
-//! A live case with no test store fails ("untested"), never passes; a PC with no Linux image
-//! platform prints `SKIP <case>: <why>`. Records land in `$CARGO_TARGET_TMPDIR/data-records/`.
+//!
+//! The live store ([`Live`]) is the real product: it starts `Ducky-Backend --port 0` with its
+//! home and app data in the run's own folder (`DUCKY_TESTS_ISOLATED_APPDATA=1`), opens one MCP
+//! session per made-up chat and calls the agents' `sandbox_*` tools (`/mcp`) and the Sandbox
+//! tab's methods (`/__panel_api/<method>`). Each store is one S8.50 stack in that chat's
+//! sandbox; orders are read through the fixture app on the stack's own 127.0.0.1 endpoint.
+//! [`PRODUCT_CALLS`] names the one product call behind every [`Store`] method. A call this
+//! Ducky lacks (a `Missing` row, an `unsupported` panel answer, an unknown tool) marks the
+//! case untested: it fails naming the call, even when the scenario expected a refusal there.
+//! No backend binary also fails as untested; a PC with no Linux image platform prints
+//! `SKIP <case>: <why>`. Records land in `$CARGO_TARGET_TMPDIR/data-records/`.
+//!
+//! Environment (all optional): `WALLS_LIVE_BACKEND` (the backend binary), `WALLS_LIVE_DATA`
+//! (a prepared data folder's parent, as in `walls_live`; then the backups live outside the
+//! run's folder and `corrupt` refuses to touch them, so that case reads untested).
 
 use super::support::*;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub type R<T> = Result<T, String>;
 pub type Notes = Map<String, Value>;
 pub type Scenario = fn(&mut dyn Store, &mut Notes) -> R<()>;
+/// The product calls a live case found missing; any entry fails the case.
+pub type Untested = Arc<Mutex<Vec<String>>>;
 
 /// The filters the S9.22 harness runs; each must match at least one case.
 pub const FILTERS: &[&str] = &["data::live::data_", "data::model::data_"];
 pub const MODEL_LIMIT: Duration = Duration::from_secs(30);
-pub const LIVE_LIMIT: Duration = Duration::from_secs(300);
+/// One live case: brings stacks up in a fresh backend (an engine may set up on first use).
+pub const LIVE_LIMIT: Duration = Duration::from_secs(45 * 60);
+const CALL: Duration = Duration::from_secs(120);
+const UP: Duration = Duration::from_secs(15 * 60);
+const READY: Duration = Duration::from_secs(180);
 
 // ---------------------------------------------------------------- the seam
 
@@ -36,7 +59,7 @@ pub enum Life {
     DownUp,
     /// The containers are removed; the named volume stays.
     Remove,
-    /// The sandbox is cleared: its volumes go, backups (kept outside it) stay.
+    /// The chat's sandbox is cleared; its named volumes are retained (S7.15) and come back.
     Clear,
 }
 
@@ -46,8 +69,8 @@ pub enum Fault {
     DiskFull,
 }
 
-/// One database store of the fixture (a named volume) seen through the application. The
-/// engine-backed adapter implements it for the live run; [`Model`] for the plain one.
+/// One database store of the fixture (a named volume) seen through the application. [`Live`]
+/// implements it on the product for the live run; [`Model`] for the plain one.
 pub trait Store: Send {
     fn insert(&mut self, store: &str, row: &Value) -> R<()>;
     /// Flushes the database and stops the writer.
@@ -57,11 +80,11 @@ pub trait Store: Send {
     /// `/hash` of the store's rows.
     fn hash(&self, store: &str) -> R<String>;
     /// The stores this run owns (leftovers included), never foreign ones.
-    fn stores(&self) -> Vec<String>;
+    fn stores(&self) -> R<Vec<String>>;
     fn life(&mut self, store: &str, step: Life) -> R<()>;
     fn backup(&mut self, store: &str, protect: bool) -> R<String>;
-    fn backups(&self) -> Vec<String>;
-    /// Test hook: changes one row inside the archive, leaving it valid JSON.
+    fn backups(&self) -> R<Vec<String>>;
+    /// Test hook: changes the archive's bytes, in this run's own folder only.
     fn corrupt(&mut self, backup: &str) -> R<()>;
     /// Restores into a fresh store only; validates the file and row hashes first.
     fn restore(&mut self, backup: &str, into: &str) -> R<()>;
@@ -73,17 +96,17 @@ pub trait Store: Send {
     /// What the app does at start: removes this run's own leftovers.
     fn recover(&mut self) -> R<()>;
     fn attach(&mut self, store: &str, who: &str) -> R<()>;
-    fn detach(&mut self, store: &str, who: &str);
+    fn detach(&mut self, store: &str, who: &str) -> R<()>;
     /// The confirmation that deletes `store` now; any change makes it stale.
-    fn confirm(&self, store: &str) -> String;
+    fn confirm(&self, store: &str) -> R<String>;
     fn delete(&mut self, store: &str, confirm: &str) -> R<()>;
     /// Test hook: a store with a similar name that another owner holds, with a sentinel.
     fn plant_foreign(&mut self, name: &str) -> R<()>;
-    fn foreign_intact(&self, name: &str) -> bool;
+    fn foreign_intact(&self, name: &str) -> R<bool>;
     /// Automatic prune: keeps the newest `keep` unprotected backups and every protected one.
     fn prune(&mut self, keep: usize) -> R<Vec<String>>;
     /// What a cleanup would remove, removing nothing.
-    fn cleanup_preview(&mut self) -> Vec<String>;
+    fn cleanup_preview(&mut self) -> R<Vec<String>>;
     /// Uninstall simulation: stores and unprotected backups go, protected backups stay.
     fn uninstall(&mut self) -> R<()>;
 }
@@ -94,21 +117,33 @@ const MAIN: &str = "main";
 const COPY: &str = "copy";
 
 fn check(ok: bool, why: impl Into<String>) -> R<()> {
-    if ok { Ok(()) } else { Err(why.into()) }
+    if ok {
+        Ok(())
+    } else {
+        Err(why.into())
+    }
 }
 
 fn probe() -> Value {
     json!({"id": 900, "item": "recovery probe", "qty": 1, "unit_cents": 100})
 }
 
+fn seed_rows() -> Vec<Value> {
+    json_file("seed/orders.json").as_array().unwrap().clone()
+}
+
 fn order_42_v1() -> String {
     json_file("expected.json")["order_42"]["v1"].as_str().unwrap().to_owned()
 }
 
+fn has(s: &dyn Store, store: &str) -> R<bool> {
+    Ok(s.stores()?.iter().any(|x| x == store))
+}
+
 /// Seeds `main`, inserts the probe order, checkpoints and notes the hash.
 fn seeded(s: &mut dyn Store, n: &mut Notes) -> R<String> {
-    for row in json_file("seed/orders.json").as_array().unwrap() {
-        s.insert(MAIN, row)?;
+    for row in seed_rows() {
+        s.insert(MAIN, &row)?;
     }
     s.insert(MAIN, &probe())?;
     s.checkpoint(MAIN)?;
@@ -119,7 +154,7 @@ fn seeded(s: &mut dyn Store, n: &mut Notes) -> R<String> {
 
 /// Order 42 and the probe read back through the app from `store`, with the hash `h`.
 fn intact(s: &dyn Store, store: &str, h: &str) -> R<()> {
-    check(s.stores().iter().any(|x| x == store), format!("{store} is gone"))?;
+    check(has(s, store)?, format!("{store} is gone"))?;
     check(s.hash(store)? == h, format!("{store}: rows changed"))?;
     check(s.read(store, 42)? == Some(order_42_v1()), format!("{store}: order 42 lost or changed"))?;
     check(s.read(store, 900)? == Some(order_json(&probe(), 1)), format!("{store}: the inserted order is lost"))
@@ -132,13 +167,8 @@ fn after(s: &dyn Store, n: &mut Notes, store: &str) -> R<()> {
 
 fn life_case(s: &mut dyn Store, n: &mut Notes, step: Life) -> R<()> {
     let h = seeded(s, n)?;
-    let b = s.backup(MAIN, false)?;
     s.life(MAIN, step)?;
-    if step == Life::Clear {
-        check(!s.stores().iter().any(|x| x == MAIN), "clear left the sandbox's volume")?;
-        s.restore(&b, MAIN)?;
-    }
-    intact(s, MAIN, &h)?;
+    intact(s, MAIN, &h).map_err(|e| format!("{step:?}: {e}"))?;
     after(s, n, MAIN)
 }
 
@@ -172,7 +202,8 @@ fn migration_fault(s: &mut dyn Store, n: &mut Notes, fault: Fault) -> R<()> {
     let h = seeded(s, n)?;
     check(s.migrate(MAIN, Some(fault)).is_err(), format!("{fault:?}: the migration reported success"))?;
     s.recover()?;
-    check(s.stores() == [MAIN], format!("{fault:?}: left {:?}", s.stores()))?;
+    let left = s.stores()?;
+    check(left == [MAIN], format!("{fault:?}: left {left:?}"))?;
     intact(s, MAIN, &h).map_err(|e| format!("{fault:?}: the original was not recovered: {e}"))?;
     s.migrate(MAIN, None)?;
     intact(s, MAIN, &h)?;
@@ -191,7 +222,7 @@ fn corrupt_archive(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     let bad = s.backup(MAIN, false)?;
     s.corrupt(&bad)?;
     check(s.restore(&bad, COPY).is_err(), "a corrupt archive restored")?;
-    check(!s.stores().iter().any(|x| x == COPY), "the refused restore left a store")?;
+    check(!has(s, COPY)?, "the refused restore left a store")?;
     intact(s, MAIN, &h)?;
     let good = s.backup(MAIN, false)?;
     s.restore(&good, COPY)?;
@@ -203,7 +234,8 @@ fn stale_state(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     let h = seeded(s, n)?;
     s.plant_stale(MAIN)?;
     s.recover()?;
-    check(s.stores() == [MAIN], format!("a dead run's leftover stayed: {:?}", s.stores()))?;
+    let left = s.stores()?;
+    check(left == [MAIN], format!("a dead run's leftover stayed: {left:?}"))?;
     s.migrate(MAIN, None)?;
     intact(s, MAIN, &h)?;
     after(s, n, MAIN)
@@ -213,7 +245,7 @@ fn stale_confirmation(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     let h = seeded(s, n)?;
     let b = s.backup(MAIN, false)?;
     s.restore(&b, COPY)?;
-    let old = s.confirm(COPY);
+    let old = s.confirm(COPY)?;
     s.backup(MAIN, false)?;
     check(s.delete(COPY, &old).is_err(), "a stale confirmation deleted a store")?;
     check(s.delete(COPY, "yes").is_err(), "a wrong confirmation deleted a store")?;
@@ -225,9 +257,9 @@ fn concurrent_attach(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     let h = seeded(s, n)?;
     s.attach(MAIN, "writer-a")?;
     check(s.attach(MAIN, "writer-b").is_err(), "two writers attached to one store")?;
-    s.detach(MAIN, "writer-a");
+    s.detach(MAIN, "writer-a")?;
     s.attach(MAIN, "writer-b")?;
-    s.detach(MAIN, "writer-b");
+    s.detach(MAIN, "writer-b")?;
     intact(s, MAIN, &h)?;
     after(s, n, MAIN)
 }
@@ -236,10 +268,10 @@ fn foreign_cleanup(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     let h = seeded(s, n)?;
     let foreign = format!("{MAIN}-old");
     s.plant_foreign(&foreign)?;
-    let c = s.confirm(&foreign);
+    let c = s.confirm(&foreign)?;
     check(s.delete(&foreign, &c).is_err(), "deleted a similarly named foreign store")?;
-    check(!s.cleanup_preview().contains(&foreign), "the cleanup preview lists a foreign store")?;
-    check(s.foreign_intact(&foreign), "the foreign sentinel changed")?;
+    check(!s.cleanup_preview()?.contains(&foreign), "the cleanup preview lists a foreign store")?;
+    check(s.foreign_intact(&foreign)?, "the foreign sentinel changed")?;
     intact(s, MAIN, &h)?;
     after(s, n, MAIN)
 }
@@ -251,7 +283,7 @@ fn retention(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     n.insert("protected".into(), json!([kept]));
     let removed = s.prune(1)?;
     check(removed == all[..2], format!("prune removed {removed:?}, not the two oldest unprotected"))?;
-    let left = s.backups();
+    let left = s.backups()?;
     check(left.contains(&kept), "prune removed a protected backup")?;
     check(left.contains(&all[2]), "prune removed the newest backup")?;
     let h = s.hash(MAIN)?;
@@ -264,11 +296,11 @@ fn cleanup_preview(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     let kept = s.backup(MAIN, true)?;
     let loose = s.backup(MAIN, false)?;
     s.restore(&loose, COPY)?;
-    let (stores, backups) = (s.stores(), s.backups());
-    let preview = s.cleanup_preview();
+    let (stores, backups) = (s.stores()?, s.backups()?);
+    let preview = s.cleanup_preview()?;
     check(preview.contains(&COPY.to_owned()) && preview.contains(&loose), format!("preview misses owned data: {preview:?}"))?;
     check(!preview.contains(&kept) && !preview.contains(&MAIN.to_owned()), format!("preview offers protected data: {preview:?}"))?;
-    check(s.stores() == stores && s.backups() == backups, "the preview removed something")?;
+    check(s.stores()? == stores && s.backups()? == backups, "the preview removed something")?;
     intact(s, MAIN, &h)?;
     after(s, n, MAIN)
 }
@@ -278,8 +310,9 @@ fn uninstall_keeps_backups(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     let kept = s.backup(MAIN, true)?;
     n.insert("protected".into(), json!([kept]));
     s.uninstall()?;
-    check(s.stores().is_empty(), format!("uninstall left {:?}", s.stores()))?;
-    check(s.backups() == [kept.clone()], format!("uninstall kept {:?}", s.backups()))?;
+    let (left, kept_now) = (s.stores()?, s.backups()?);
+    check(left.is_empty(), format!("uninstall left {left:?}"))?;
+    check(kept_now == [kept.clone()], format!("uninstall kept {kept_now:?}"))?;
     s.restore(&kept, MAIN)?;
     intact(s, MAIN, &h)?;
     after(s, n, MAIN)
@@ -291,12 +324,12 @@ fn explicit_delete(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     s.restore(&b, COPY)?;
     let foreign = format!("{COPY}-other");
     s.plant_foreign(&foreign)?;
-    let c = s.confirm(MAIN);
+    let c = s.confirm(MAIN)?;
     check(s.delete(MAIN, &c).is_err(), "deleted the active store")?;
-    let c = s.confirm(COPY);
+    let c = s.confirm(COPY)?;
     s.delete(COPY, &c)?;
-    check(!s.stores().iter().any(|x| x == COPY), "the test copy is still there")?;
-    check(s.foreign_intact(&foreign), "the foreign store changed")?;
+    check(!has(s, COPY)?, "the test copy is still there")?;
+    check(s.foreign_intact(&foreign)?, "the foreign store changed")?;
     intact(s, MAIN, &h)?;
     after(s, n, MAIN)
 }
@@ -309,7 +342,7 @@ pub enum Bug {
     StopLosesVolume,
     DownDropsVolume,
     RemoveDropsVolume,
-    ClearDropsBackups,
+    ClearDropsVolume,
     SwitchDropsOriginal,
     MigrateInPlace,
     IgnoreDiskSpace,
@@ -382,6 +415,23 @@ impl Model {
     fn archive(&self, id: &str) -> PathBuf {
         self.run.root.join("backups").join(format!("{id}.json"))
     }
+
+    /// The stores whose owner file names this run.
+    fn owned(&self) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(self.run.root.join("stores"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| std::fs::read_to_string(e.path().join(OWNER_FILE)).is_ok_and(|o| o == self.run.ns))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn token(&self, store: &str) -> String {
+        format!("delete {store} at {}", self.gen)
+    }
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -408,16 +458,8 @@ impl Store for Model {
         Ok(data_hash(&self.rows(store)?))
     }
 
-    fn stores(&self) -> Vec<String> {
-        let mut out: Vec<String> = std::fs::read_dir(self.run.root.join("stores"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| std::fs::read_to_string(e.path().join(OWNER_FILE)).is_ok_and(|o| o == self.run.ns))
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        out.sort();
-        out
+    fn stores(&self) -> R<Vec<String>> {
+        Ok(self.owned())
     }
 
     fn life(&mut self, store: &str, step: Life) -> R<()> {
@@ -425,17 +467,12 @@ impl Store for Model {
             Life::StopStart => self.bug(Bug::StopLosesVolume),
             Life::DownUp => self.bug(Bug::DownDropsVolume),
             Life::Remove => self.bug(Bug::RemoveDropsVolume),
-            Life::Clear => true,
+            Life::Clear => {
+                self.attached.clear();
+                self.bug(Bug::ClearDropsVolume)
+            }
         };
-        if step == Life::Clear {
-            self.attached.clear();
-            for s in self.stores() {
-                self.drop_store(&s)?;
-            }
-            if self.bug(Bug::ClearDropsBackups) {
-                self.backups.clear();
-            }
-        } else if lost {
+        if lost {
             self.drop_store(store)?;
         }
         Ok(())
@@ -451,19 +488,20 @@ impl Store for Model {
         Ok(id)
     }
 
-    fn backups(&self) -> Vec<String> {
-        self.backups.iter().map(|b| b.id.clone()).collect()
+    fn backups(&self) -> R<Vec<String>> {
+        Ok(self.backups.iter().map(|b| b.id.clone()).collect())
     }
 
     fn corrupt(&mut self, backup: &str) -> R<()> {
         let path = self.archive(backup);
-        let mut rows: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let mut rows: Vec<Value> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         rows[0]["qty"] = (rows[0]["qty"].as_i64().unwrap_or_default() + 1).into();
         std::fs::write(&path, Value::from(rows).to_string()).map_err(|e| e.to_string())
     }
 
     fn restore(&mut self, backup: &str, into: &str) -> R<()> {
-        if self.stores().iter().any(|s| s == into) {
+        if self.owned().iter().any(|s| s == into) {
             return Err(format!("{into} is not a fresh store"));
         }
         let b = self.backups.iter().find(|b| b.id == backup).ok_or_else(|| format!("no backup {backup}"))?;
@@ -496,7 +534,7 @@ impl Store for Model {
 
     fn migrate(&mut self, store: &str, fault: Option<Fault>) -> R<()> {
         let temp = format!("{store}{STALE}");
-        if self.stores().contains(&temp) {
+        if self.owned().contains(&temp) {
             return Err(format!("{temp} is left from an earlier run: recover first"));
         }
         let rows = self.rows(store)?;
@@ -533,7 +571,7 @@ impl Store for Model {
         if self.bug(Bug::KeepStale) {
             return Ok(());
         }
-        for s in self.stores().into_iter().filter(|s| s.ends_with(STALE)) {
+        for s in self.owned().into_iter().filter(|s| s.ends_with(STALE)) {
             self.drop_store(&s)?;
         }
         Ok(())
@@ -549,18 +587,19 @@ impl Store for Model {
         Ok(())
     }
 
-    fn detach(&mut self, store: &str, who: &str) {
+    fn detach(&mut self, store: &str, who: &str) -> R<()> {
         if self.attached.get(store).is_some_and(|w| w == who) {
             self.attached.remove(store);
         }
+        Ok(())
     }
 
-    fn confirm(&self, store: &str) -> String {
-        format!("delete {store} at {}", self.gen)
+    fn confirm(&self, store: &str) -> R<String> {
+        Ok(self.token(store))
     }
 
     fn delete(&mut self, store: &str, confirm: &str) -> R<()> {
-        let fresh = confirm == self.confirm(store) || (self.bug(Bug::StaleToken) && confirm.starts_with(&format!("delete {store} ")));
+        let fresh = confirm == self.token(store) || (self.bug(Bug::StaleToken) && confirm.starts_with(&format!("delete {store} ")));
         if !fresh {
             return Err(format!("stale or wrong confirmation for {store}"));
         }
@@ -578,7 +617,7 @@ impl Store for Model {
             return std::fs::remove_dir_all(self.dir(store)).map_err(|e| e.to_string());
         }
         if self.bug(Bug::DeleteAll) {
-            for s in self.stores() {
+            for s in self.owned() {
                 self.drop_store(&s)?;
             }
             return Ok(());
@@ -593,14 +632,14 @@ impl Store for Model {
         std::fs::write(d.join("sentinel"), "keep").map_err(|e| e.to_string())
     }
 
-    fn foreign_intact(&self, name: &str) -> bool {
+    fn foreign_intact(&self, name: &str) -> R<bool> {
         let d = self.dir(name);
-        std::fs::read_to_string(d.join("sentinel")).is_ok_and(|s| s == "keep") && std::fs::read_to_string(d.join(OWNER_FILE)).is_ok_and(|o| o == FOREIGN_OWNER)
+        Ok(std::fs::read_to_string(d.join("sentinel")).is_ok_and(|s| s == "keep") && std::fs::read_to_string(d.join(OWNER_FILE)).is_ok_and(|o| o == FOREIGN_OWNER))
     }
 
     fn prune(&mut self, keep: usize) -> R<Vec<String>> {
-        let all_count = !self.bug(Bug::PruneProtected);
-        let candidates: Vec<String> = self.backups.iter().filter(|b| !(all_count && b.protected)).map(|b| b.id.clone()).collect();
+        let skip_protected = !self.bug(Bug::PruneProtected);
+        let candidates: Vec<String> = self.backups.iter().filter(|b| !(skip_protected && b.protected)).map(|b| b.id.clone()).collect();
         let removed: Vec<String> = candidates[..candidates.len().saturating_sub(keep)].to_vec();
         for id in &removed {
             std::fs::remove_file(self.archive(id)).map_err(|e| e.to_string())?;
@@ -609,19 +648,19 @@ impl Store for Model {
         Ok(removed)
     }
 
-    fn cleanup_preview(&mut self) -> Vec<String> {
-        let mut out: Vec<String> = self.stores().into_iter().filter(|s| *s != self.active).collect();
+    fn cleanup_preview(&mut self) -> R<Vec<String>> {
+        let mut out: Vec<String> = self.owned().into_iter().filter(|s| *s != self.active).collect();
         out.extend(self.backups.iter().filter(|b| !b.protected).map(|b| b.id.clone()));
         if self.bug(Bug::PreviewDeletes) {
             for s in out.clone() {
                 let _ = self.drop_store(&s);
             }
         }
-        out
+        Ok(out)
     }
 
     fn uninstall(&mut self) -> R<()> {
-        for s in self.stores() {
+        for s in self.owned() {
             self.drop_store(&s)?;
         }
         let drop_all = self.bug(Bug::UninstallDropsBackups);
@@ -634,16 +673,900 @@ impl Store for Model {
     }
 }
 
+// ---------------------------------------------------------------- the product calls
+
+/// Where one [`Store`] method goes in the product.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    /// An agent tool over `/mcp`.
+    Tool(&'static str),
+    /// A Sandbox tab method over `/__panel_api/<method>`.
+    Panel(&'static str),
+    /// The fixture app on the stack's own 127.0.0.1 endpoint.
+    App(&'static str),
+    /// A flag of the backend binary.
+    Cli(&'static str),
+    /// A file in this run's own folder (the seed a stack loads, the test hooks).
+    File(&'static str),
+    /// No product call on main: the case is untested, never passed and never skipped.
+    Missing(&'static str),
+}
+
+/// Every [`Store`] method (keep in step with the trait).
+pub const STORE_METHODS: &[&str] = &[
+    "insert", "checkpoint", "read", "hash", "stores", "life", "backup", "backups", "corrupt", "restore", "switch", "active", "migrate", "plant_stale", "recover", "attach",
+    "detach", "confirm", "delete", "plant_foreign", "foreign_intact", "prune", "cleanup_preview", "uninstall",
+];
+
+const NO_ATTACH: &str = "a second writer on a named volume: no agent tool or panel method attaches one on main";
+
+/// The one product call behind each [`Store`] method (`life` per [`Life`] step).
+pub const PRODUCT_CALLS: &[(&str, Call)] = &[
+    ("insert", Call::File("<stack>/seed/orders.json, which the stack's seed service loads at checkpoint")),
+    ("checkpoint", Call::Tool("sandbox_stack_up")),
+    ("read", Call::App("GET /api/orders/<id>")),
+    ("hash", Call::App("GET /api/ready")),
+    ("stores", Call::Panel("sandbox_volumes")),
+    ("life:stop_start", Call::Panel("sandbox_service_action")),
+    ("life:down_up", Call::Tool("sandbox_stack_down")),
+    ("life:remove", Call::Panel("sandbox_service_action")),
+    ("life:clear", Call::Tool("sandbox_clear")),
+    ("backup", Call::Panel("sandbox_backup")),
+    ("backups", Call::Panel("sandbox_backups")),
+    ("corrupt", Call::File("the backup's archive under this run's app data")),
+    ("restore", Call::Panel("sandbox_restore_copy")),
+    ("switch", Call::Panel("sandbox_volume_cutover")),
+    ("active", Call::File("the case's own record of its last switch")),
+    ("migrate", Call::Missing("engine migration (S6.15): project_lifecycle::migrate has no agent tool or panel method on main")),
+    ("plant_stale", Call::Missing("a half-done migration (S6.15): main publishes no leftover format to plant")),
+    ("recover", Call::Panel("sandbox_recover")),
+    ("attach", Call::Missing(NO_ATTACH)),
+    ("detach", Call::Missing(NO_ATTACH)),
+    ("confirm", Call::Panel("sandbox_volumes")),
+    ("delete", Call::Panel("sandbox_volume_remove")),
+    ("plant_foreign", Call::Tool("sandbox_stack_up")),
+    ("foreign_intact", Call::Panel("sandbox_volumes")),
+    ("prune", Call::Panel("sandbox_storage_apply")),
+    ("cleanup_preview", Call::Panel("sandbox_storage_preview")),
+    ("uninstall", Call::Cli("--remove-sandbox-vm")),
+];
+
+/// The product call behind `key`, or why the case is untested.
+pub fn need(key: &str) -> R<Call> {
+    match PRODUCT_CALLS.iter().find(|(k, _)| *k == key) {
+        Some((_, Call::Missing(why))) => Err(format!("untested: {key}: {why}")),
+        Some((_, call)) => Ok(*call),
+        None => Err(format!("untested: {key} maps to no product call")),
+    }
+}
+
+pub fn life_key(step: Life) -> &'static str {
+    match step {
+        Life::StopStart => "life:stop_start",
+        Life::DownUp => "life:down_up",
+        Life::Remove => "life:remove",
+        Life::Clear => "life:clear",
+    }
+}
+
+// ---------------------------------------------------------------- HTTP and MCP
+
+/// One HTTP/1.1 answer: status, headers, body.
+pub type Http = (u16, Vec<(String, String)>, String);
+
+fn http(port: u16, method: &str, path: &str, headers: &[(&str, String)], body: &str, limit: Duration) -> R<Http> {
+    let what = |e: std::io::Error| format!("{method} {path}: {e}");
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, limit.min(Duration::from_secs(10))).map_err(what)?;
+    stream.set_read_timeout(Some(limit)).map_err(what)?;
+    stream.set_write_timeout(Some(limit)).map_err(what)?;
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).map_err(what)?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(what)?;
+    parse_http(&raw)
+}
+
+pub fn parse_http(raw: &[u8]) -> R<Http> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("an HTTP answer with no end of headers")?;
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let mut lines = head.lines();
+    let status = lines.next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse().ok()).ok_or("an HTTP answer with no status line")?;
+    let headers: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+    let mut body = raw[split + 4..].to_vec();
+    if headers.iter().any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked")) {
+        body = dechunk(&body).ok_or("a broken chunked body")?;
+    }
+    Ok((status, headers, String::from_utf8_lossy(&body).into_owned()))
+}
+
+fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let eol = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size = usize::from_str_radix(String::from_utf8_lossy(&rest[..eol]).split(';').next()?.trim(), 16).ok()?;
+        rest = &rest[eol + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(rest.get(..size)?);
+        rest = rest.get(size + 2..)?;
+    }
+}
+
+/// The body, or the last `data:` event of a `text/event-stream` answer.
+fn payload(answer: &Http) -> String {
+    let stream = answer.1.iter().any(|(k, v)| k == "content-type" && v.contains("event-stream"));
+    if !stream {
+        return answer.2.clone();
+    }
+    answer.2.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).filter(|d| !d.is_empty()).last().unwrap_or_default().to_string()
+}
+
+/// A `tools/call` answer: the tool's JSON (or `{"text": ..}`), its refusal, or untested when
+/// this Ducky has no such tool.
+pub fn tool_answer(tool: &str, rpc: &Value) -> R<Value> {
+    let unknown = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("unknown tool") || lower.contains("tool not found") || lower.contains("no such tool")
+    };
+    if let Some(error) = rpc.get("error").filter(|e| e.is_object()) {
+        let text = error.to_string();
+        return Err(if unknown(&text) { format!("untested: {tool} is not a tool of this Ducky: {text}") } else { format!("{tool}: JSON-RPC error {text}") });
+    }
+    let result = rpc.get("result").filter(|r| r.is_object()).ok_or_else(|| format!("{tool}: no result in {rpc}"))?;
+    let text: Vec<&str> = result["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect();
+    let text = text.join("\n");
+    if unknown(&text) {
+        return Err(format!("untested: {tool} is not a tool of this Ducky: {text}"));
+    }
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"text": text}));
+    if result["isError"] == true || value["ok"] == false || value.get("error").is_some_and(|e| !e.is_null() && e != "") {
+        return Err(format!("{tool} refused: {text}"));
+    }
+    Ok(value)
+}
+
+/// A `/__panel_api/<method>` answer: the method's reply, its refusal, or untested when this
+/// Ducky lacks the method or answers it `unsupported`.
+pub fn panel_answer(method: &str, status: u16, body: &str) -> R<Value> {
+    if status == 404 {
+        return Err(format!("untested: {method} is not a method of this Ducky"));
+    }
+    let answer: Value = serde_json::from_str(body).map_err(|e| format!("{method}: HTTP {status}: {e}: {body}"))?;
+    if answer["ok"] != true {
+        return Err(format!("{method}: HTTP {status}: {}", answer["error"].as_str().unwrap_or(body)));
+    }
+    let reply = answer["result"].clone();
+    if reply["code"] == "unsupported" || reply["unavailable"] == true {
+        return Err(format!("untested: {method} is not in this Ducky: {}", reply["error"].as_str().unwrap_or_default()));
+    }
+    if reply["ok"] == false {
+        return Err(format!("{method} refused ({}): {}", reply["code"].as_str().unwrap_or("?"), reply["error"].as_str().unwrap_or_default()));
+    }
+    Ok(reply)
+}
+
+static RPC_ID: AtomicU64 = AtomicU64::new(1);
+
+fn rpc(port: u16, session: Option<&str>, identity: Option<&Value>, msg: &Value, limit: Duration) -> R<(Value, Http)> {
+    let mut headers = vec![("Content-Type", "application/json".to_string()), ("Accept", "application/json, text/event-stream".to_string())];
+    if let Some(session) = session {
+        headers.push(("mcp-session-id", session.to_string()));
+    }
+    if let Some(identity) = identity {
+        headers.push(("x-ducky-identity", identity.to_string()));
+    }
+    let answer = http(port, "POST", "/mcp", &headers, &msg.to_string(), limit)?;
+    if answer.0 >= 400 {
+        return Err(format!("POST /mcp: HTTP {} {}", answer.0, answer.2));
+    }
+    let text = payload(&answer);
+    let value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).map_err(|e| format!("POST /mcp: {e}: {text}"))? };
+    Ok((value, answer))
+}
+
+/// One made-up chat's MCP session on the test backend.
+struct Chat {
+    port: u16,
+    session: String,
+    conv: String,
+}
+
+impl Chat {
+    fn open(port: u16, conv: &str) -> R<Chat> {
+        let identity = json!({"conv_id": conv, "agent_id": conv, "run_id": format!("data-live-{conv}")});
+        let init = json!({"jsonrpc": "2.0", "id": RPC_ID.fetch_add(1, Ordering::Relaxed), "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "data-live", "version": "1"}}});
+        let (answer, http) = rpc(port, None, Some(&identity), &init, CALL)?;
+        let session = http.1.iter().find(|(k, _)| k == "mcp-session-id").map(|(_, v)| v.clone()).filter(|s| !s.is_empty());
+        let session = session.ok_or_else(|| format!("initialize gave no session: {answer}"))?;
+        rpc(port, Some(&session), None, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), CALL)?;
+        Ok(Chat { port, session, conv: conv.into() })
+    }
+
+    fn call(&self, tool: &str, args: Value, limit: Duration) -> R<Value> {
+        let msg = json!({"jsonrpc": "2.0", "id": RPC_ID.fetch_add(1, Ordering::Relaxed), "method": "tools/call", "params": {"name": tool, "arguments": args}});
+        let out = rpc(self.port, Some(&self.session), None, &msg, limit).and_then(|(answer, _)| tool_answer(tool, &answer));
+        eprintln!("data-live: {} {tool} -> {}", self.conv, match &out {
+            Ok(v) => v.to_string().chars().take(400).collect::<String>(),
+            Err(e) => e.chars().take(400).collect(),
+        });
+        out
+    }
+}
+
+// ---------------------------------------------------------------- the backend
+
+fn backend_exe() -> Option<PathBuf> {
+    std::env::var_os("WALLS_LIVE_BACKEND").map(PathBuf::from).or_else(|| option_env!("CARGO_BIN_EXE_Ducky-Backend").map(PathBuf::from)).filter(|p| p.is_file())
+}
+
+/// A prepared data folder's parent (`WALLS_LIVE_DATA`), shared with `walls_live`.
+fn shared_data() -> Option<PathBuf> {
+    std::env::var_os("WALLS_LIVE_DATA").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
+}
+
+/// `exe` with `root`'s own home, app data and temp folders (as `walls_live`'s `DataRoot`).
+fn isolated(exe: &Path, root: &Path) -> Command {
+    let (home, local, roaming, tmp) = (root.join("home"), root.join("local"), root.join("roaming"), root.join("tmp"));
+    let mut cmd = Command::new(exe);
+    cmd.env("DUCKY_TESTS_ISOLATED_APPDATA", "1")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("LOCALAPPDATA", &local)
+        .env("APPDATA", &roaming)
+        .env("XDG_DATA_HOME", &local)
+        .env("XDG_CONFIG_HOME", &roaming)
+        .env("XDG_CACHE_HOME", tmp.join("cache"))
+        .env("TMP", &tmp)
+        .env("TEMP", &tmp)
+        .env("TMPDIR", &tmp)
+        .current_dir(root);
+    if let Some(shared) = shared_data() {
+        cmd.env("LOCALAPPDATA", &shared).env("XDG_DATA_HOME", &shared);
+    }
+    cmd
+}
+
+fn app_data(root: &Path) -> PathBuf {
+    shared_data().unwrap_or_else(|| root.join("local")).join("UEFN-Ducky")
+}
+
+/// The test backend; dropping it closes its stdin (its normal stop), then kills what is left.
+struct Backend {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    port: u16,
+}
+
+impl Backend {
+    fn start(root: &Path) -> R<Backend> {
+        let exe = backend_exe().ok_or("no backend binary: run through `cargo test -p backend` or set WALLS_LIVE_BACKEND")?;
+        for d in ["home", "local", "roaming", "tmp/cache"] {
+            std::fs::create_dir_all(root.join(d)).map_err(|e| e.to_string())?;
+        }
+        let mut cmd = isolated(&exe, root);
+        cmd.args(["--port", "0"]).env("DUCKY_MCP_PUBLISH", "off").env("DUCKY_WORKFLOW_SCHEDULER", "off");
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        let mut child = cmd.spawn().map_err(|e| format!("start {}: {e}", exe.display()))?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let mut backend = Backend { child, stdin, port: 0 };
+        let stdout = stdout.ok_or("the backend has no stdout")?;
+        let (tx, rx) = mpsc::channel();
+        // Keeps reading after the hello, so the backend never blocks on a full pipe.
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let line = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_| "the backend said no hello within 60 s".to_string())?;
+            let Ok(hello) = serde_json::from_str::<Value>(&line) else { continue };
+            if hello["t"] == "hello" {
+                backend.port = hello["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0).ok_or(format!("hello without a port: {line}"))?;
+                return Ok(backend);
+            }
+        }
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Runs `cmd` to its end or kills it at `limit`; its output when it succeeded.
+fn run_limited(mut cmd: Command, limit: Duration) -> R<String> {
+    let log = std::env::temp_dir().join(format!("ducky-data-cli-{}-{}.log", std::process::id(), RPC_ID.fetch_add(1, Ordering::Relaxed)));
+    let file = std::fs::File::create(&log).map_err(|e| e.to_string())?;
+    let mut child = cmd.stdout(file.try_clone().map_err(|e| e.to_string())?).stderr(file).spawn().map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break Some(status),
+            None if Instant::now() >= deadline => break None,
+            None => std::thread::sleep(Duration::from_millis(200)),
+        }
+    };
+    let out = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_file(&log);
+    match status {
+        Some(s) if s.success() => Ok(out),
+        Some(s) => Err(format!("exit {s}: {out}")),
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("still running after {limit:?}: {out}"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the live store
+
+/// A sandbox stack name (`^[a-z0-9][a-z0-9-]{0,30}$`) for `store`, unique to the run.
+pub fn stack_name(ns: &str, store: &str) -> String {
+    let tail: String = ns.rsplit('-').next().unwrap_or_default().chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+    let store: String = store.to_ascii_lowercase().chars().map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '-' }).collect();
+    let mut name = format!("fx{tail}-{store}");
+    name.truncate(31);
+    name.trim_end_matches('-').to_string()
+}
+
+/// The fixture's compose.yaml for one stack: its name, port and pinned images filled in; the
+/// seed service kept (first start) or cut (every later start, so a lost volume stays empty).
+pub fn render(compose: &str, stack: &str, port: u16, lock: &Value, platform: &str, seed: bool) -> R<String> {
+    let mut out = compose.replace("\r\n", "\n");
+    if seed {
+        out = out.replace("    profiles: [\"seed\"]\n", "");
+    } else {
+        let start = out.find("\n  seed:\n").ok_or("compose.yaml has no seed service")?;
+        let end = out[start..].find("\nnetworks:\n").map(|i| start + i).ok_or("compose.yaml has no networks after its seed service")?;
+        out.replace_range(start..end, "");
+    }
+    out = out.replace("${SEED_FILE:-/seed/orders.json}", "/seed/orders.json").replace("${DUCKY_FIXTURE_NS:?}", stack).replace("${DUCKY_FIXTURE_PORT:?}", &port.to_string());
+    for var in image_vars(&out) {
+        let image = pinned(lock, &var, Some(platform)).ok_or_else(|| format!("{var} is not in the lock for {platform}"))?;
+        out = out.replace(&format!("${{{var}:?}}"), &image);
+    }
+    check(!out.contains("${"), format!("compose.yaml still has a variable: {out}"))?;
+    Ok(out)
+}
+
+struct Stack {
+    name: String,
+    port: u16,
+    seeded: bool,
+}
+
+/// A store planted in another made-up chat: its session, stack and seeded hash.
+struct Foreign {
+    chat: Chat,
+    port: u16,
+    hash: String,
+}
+
+/// Ducky's own store, driven as an agent and the Sandbox tab drive it. Drop clears only its
+/// chats' sandboxes and removes only their volumes, then the backend stops and the run's
+/// folder goes.
+pub struct Live {
+    // Field order is drop order: the chats' cleanup runs in Drop, the backend stops before
+    // the run's folder is removed.
+    chat: Chat,
+    foreign: BTreeMap<String, Foreign>,
+    backend: Backend,
+    run: Run,
+    root: PathBuf,
+    work: PathBuf,
+    stacks: BTreeMap<String, Stack>,
+    pending: BTreeMap<String, Vec<Value>>,
+    active: String,
+    lock: Value,
+    platform: &'static str,
+    untested: Untested,
+}
+
+fn free_port() -> R<u16> {
+    std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())
+}
+
+fn open_sandbox(chat: &Chat) -> R<PathBuf> {
+    let open = chat.call("sandbox_open", json!({}), UP)?;
+    open["work"].as_str().map(PathBuf::from).ok_or_else(|| format!("sandbox_open named no work folder: {open}"))
+}
+
+fn copy_file(from: &Path, to: &Path) -> R<()> {
+    std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::copy(from, to).map(|_| ()).map_err(|e| format!("{}: {e}", from.display()))
+}
+
+/// The files under `dir` (to `depth`) whose name contains `needle`.
+fn files_named(dir: &Path, needle: &str, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let path = e.path();
+        if path.is_dir() {
+            if depth > 0 {
+                files_named(&path, needle, depth - 1, out);
+            }
+        } else if e.file_name().to_string_lossy().contains(needle) {
+            out.push(path);
+        }
+    }
+}
+
+/// Every string under `keys` anywhere in `v`.
+fn strings_at(v: &Value, keys: &[&str], out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                if let Some(s) = x.as_str().filter(|_| keys.contains(&k.as_str())) {
+                    out.push(s.to_string());
+                }
+                strings_at(x, keys, out);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| strings_at(x, keys, out)),
+        _ => {}
+    }
+}
+
+impl Live {
+    fn start(untested: Untested) -> R<Live> {
+        let platform = native_platform().ok_or("no Linux image platform on this PC")?;
+        let run = Run::new();
+        let root = run.root.join("ducky");
+        let backend = Backend::start(&root)?;
+        let chat = Chat::open(backend.port, &format!("{}-main", run.ns))?;
+        let work = open_sandbox(&chat)?;
+        Ok(Live {
+            chat,
+            foreign: BTreeMap::new(),
+            backend,
+            run,
+            root,
+            work,
+            stacks: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            active: MAIN.into(),
+            lock: lock(),
+            platform,
+            untested,
+        })
+    }
+
+    /// Records an untested call, so a case that expected a refusal there still fails.
+    fn mark<T>(&self, out: R<T>) -> R<T> {
+        if let Err(e) = &out {
+            if e.starts_with("untested:") {
+                self.untested.lock().unwrap_or_else(|p| p.into_inner()).push(e.clone());
+            }
+        }
+        out
+    }
+
+    fn need(&self, key: &str) -> R<Call> {
+        self.mark(need(key))
+    }
+
+    /// A method whose row is mapped but has no adapter here (a `Missing` row never gets past `need`).
+    fn unmapped(&self, key: &str) -> R<()> {
+        let call = self.need(key)?;
+        self.mark(Err(format!("untested: {key}: {call:?} has no adapter in data.rs yet")))
+    }
+
+    fn tool(&self, chat: &Chat, name: &str, args: Value, limit: Duration) -> R<Value> {
+        self.mark(chat.call(name, args, limit))
+    }
+
+    fn panel(&self, method: &str, args: Value) -> R<Value> {
+        let mut headers = vec![("Content-Type", "application/json".to_string())];
+        if let Some(secret) = std::fs::read_to_string(app_data(&self.root).join("run").join("local_secret")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            headers.push(("x-ducky-local-secret", secret));
+        }
+        let out = http(self.backend.port, "POST", &format!("/__panel_api/{method}"), &headers, &json!({"args": args}).to_string(), UP).and_then(|(status, _, body)| panel_answer(method, status, &body));
+        eprintln!("data-live: panel {method} -> {}", match &out {
+            Ok(v) => v.to_string().chars().take(400).collect::<String>(),
+            Err(e) => e.chars().take(400).collect(),
+        });
+        self.mark(out)
+    }
+
+    fn stack(&self, store: &str) -> R<&Stack> {
+        self.stacks.get(store).ok_or_else(|| format!("no store {store} in this run"))
+    }
+
+    fn add_stack(&mut self, store: &str) -> R<()> {
+        if !self.stacks.contains_key(store) {
+            let stack = Stack { name: stack_name(&self.run.ns, store), port: free_port()?, seeded: false };
+            self.stacks.insert(store.into(), stack);
+        }
+        Ok(())
+    }
+
+    /// Writes a stack's files into `work` and gives back its compose file inside the sandbox.
+    fn write_stack(&self, work: &Path, name: &str, port: u16, seed: Option<&[Value]>) -> R<String> {
+        let dir = work.join(name);
+        for rel in ["db/db.py", "api/app.py", "web/default.conf"] {
+            copy_file(&super::support::dir().join(rel), &dir.join(rel))?;
+        }
+        std::fs::create_dir_all(dir.join("seed")).map_err(|e| e.to_string())?;
+        if let Some(rows) = seed {
+            std::fs::write(dir.join("seed/orders.json"), Value::from(rows.to_vec()).to_string()).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(dir.join("compose.yaml"), render(&read("compose.yaml"), name, port, &self.lock, self.platform, seed.is_some())?).map_err(|e| e.to_string())?;
+        let folder = work.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "work".into());
+        Ok(format!("{folder}/{name}/compose.yaml"))
+    }
+
+    /// `sandbox_stack_up` twice: check the file, then start the checked revision.
+    fn up(&self, chat: &Chat, name: &str, file: &str) -> R<()> {
+        let checked = self.tool(chat, "sandbox_stack_up", json!({"file": file, "name": name}), CALL)?;
+        let revision = checked["revision"].as_str().ok_or_else(|| format!("sandbox_stack_up gave no revision: {checked}"))?.to_string();
+        self.tool(chat, "sandbox_stack_up", json!({"file": file, "name": name, "revision": revision}), UP).map(|_| ())
+    }
+
+    /// Brings `store`'s stack up again without its seed service.
+    fn restart(&self, store: &str) -> R<()> {
+        let st = self.stack(store)?;
+        let file = self.write_stack(&self.work, &st.name, st.port, None)?;
+        self.up(&self.chat, &st.name, &file)?;
+        ready(st.port, None).map(|_| ())
+    }
+
+    fn volumes(&self) -> R<Value> {
+        self.panel("sandbox_volumes", json!({}))
+    }
+
+    /// This run's volume entries owned by `conv`, with the page's generation.
+    fn owned_volumes(&self, conv: &str) -> R<(Value, Vec<Value>)> {
+        let page = self.volumes()?;
+        let mine = page["volumes"].as_array().into_iter().flatten().filter(|v| v["owner"]["conv_id"] == conv).cloned().collect();
+        Ok((page["generation"].clone(), mine))
+    }
+
+    fn volume_of(&self, store: &str) -> R<(Value, Value)> {
+        let name = stack_name(&self.run.ns, store);
+        let (generation, mine) = self.owned_volumes(&self.chat.conv)?;
+        let v = mine.into_iter().find(|v| v["owner"]["project"] == name.as_str()).ok_or_else(|| format!("{store} has no volume of this run"))?;
+        Ok((generation, v))
+    }
+
+    fn store_of(&self, project: &str) -> String {
+        self.stacks.iter().find(|(_, s)| s.name == project).map(|(k, _)| k.clone()).unwrap_or_else(|| project.to_string())
+    }
+
+    /// The `db` service's row of `store`, which backups are made from.
+    fn db_row(&self, store: &str) -> R<String> {
+        let name = &self.stack(store)?.name;
+        let services = self.panel("sandbox_compose_services", json!({}))?;
+        let row = services["services"].as_array().into_iter().flatten().find(|s| s["project"] == name.as_str() && s["name"] == "db");
+        row.and_then(|s| s["row"].as_str()).map(String::from).ok_or_else(|| format!("{store}: no db row in sandbox_compose_services"))
+    }
+}
+
+/// `GET /api/ready` until it answers (with `want`'s data hash, when given); its data hash.
+fn ready(port: u16, want: Option<&str>) -> R<String> {
+    let deadline = Instant::now() + READY;
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        match http(port, "GET", "/api/ready", &[], "", Duration::from_secs(10)) {
+            Ok((200, _, body)) => {
+                let data = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["data"].as_str().map(String::from)).unwrap_or_default();
+                if want.is_none_or(|w| w == data) && !data.is_empty() {
+                    return Ok(data);
+                }
+                last = body;
+            }
+            Ok((status, _, body)) => last = format!("HTTP {status} {body}"),
+            Err(e) => last = e,
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    Err(format!("127.0.0.1:{port}/api/ready not ready in {READY:?}: {last}"))
+}
+
+impl Store for Live {
+    fn insert(&mut self, store: &str, row: &Value) -> R<()> {
+        self.need("insert")?;
+        self.add_stack(store)?;
+        let rows = self.pending.entry(store.into()).or_default();
+        rows.retain(|r| r["id"] != row["id"]);
+        rows.push(row.clone());
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, store: &str) -> R<()> {
+        self.need("checkpoint")?;
+        let (name, port, seeded) = {
+            let st = self.stack(store)?;
+            (st.name.clone(), st.port, st.seeded)
+        };
+        if seeded {
+            return ready(port, None).map(|_| ());
+        }
+        let rows = self.pending.get(store).cloned().unwrap_or_default();
+        let file = self.write_stack(&self.work, &name, port, Some(&rows))?;
+        self.up(&self.chat, &name, &file)?;
+        ready(port, Some(&data_hash(&rows)))?;
+        // Every later start runs without the seed: a volume that lost its rows stays empty.
+        self.write_stack(&self.work, &name, port, None)?;
+        if let Some(st) = self.stacks.get_mut(store) {
+            st.seeded = true;
+        }
+        Ok(())
+    }
+
+    fn read(&self, store: &str, id: i64) -> R<Option<String>> {
+        self.need("read")?;
+        match http(self.stack(store)?.port, "GET", &format!("/api/orders/{id}"), &[], "", Duration::from_secs(10))? {
+            (200, _, body) => Ok(Some(body.trim().to_string())),
+            (404 | 503, _, _) => Ok(None),
+            (status, _, body) => Err(format!("{store}: /api/orders/{id}: HTTP {status} {body}")),
+        }
+    }
+
+    fn hash(&self, store: &str) -> R<String> {
+        self.need("hash")?;
+        ready(self.stack(store)?.port, None)
+    }
+
+    fn stores(&self) -> R<Vec<String>> {
+        self.need("stores")?;
+        let (_, mine) = self.owned_volumes(&self.chat.conv)?;
+        let mut out: Vec<String> = mine.iter().filter_map(|v| v["owner"]["project"].as_str()).map(|p| self.store_of(p)).collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    fn life(&mut self, store: &str, step: Life) -> R<()> {
+        self.need(life_key(step))?;
+        let name = self.stack(store)?.name.clone();
+        match step {
+            Life::StopStart => {
+                for action in ["stop", "start"] {
+                    self.panel("sandbox_service_action", json!({"service": format!("{name}/db"), "action": action}))?;
+                }
+                ready(self.stack(store)?.port, None).map(|_| ())
+            }
+            Life::DownUp => {
+                self.tool(&self.chat, "sandbox_stack_down", json!({"name": name}), UP)?;
+                self.restart(store)
+            }
+            Life::Remove => {
+                for service in ["web", "api", "db"] {
+                    self.panel("sandbox_service_action", json!({"service": format!("{name}/{service}"), "action": "remove"}))?;
+                }
+                self.restart(store)
+            }
+            Life::Clear => {
+                self.tool(&self.chat, "sandbox_clear", json!({}), Duration::from_secs(300))?;
+                self.work = open_sandbox(&self.chat)?;
+                let seeded: Vec<String> = self.stacks.iter().filter(|(_, s)| s.seeded).map(|(k, _)| k.clone()).collect();
+                for s in seeded {
+                    self.restart(&s)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn backup(&mut self, store: &str, protect: bool) -> R<String> {
+        self.need("backup")?;
+        let row = self.db_row(store)?;
+        let made = self.panel("sandbox_backup", json!({"row_id": row, "label": if protect { "protected" } else { "" }}))?;
+        let id = made["backup_id"].as_str().or_else(|| made["id"].as_str()).or_else(|| made["backup"]["id"].as_str());
+        id.map(String::from).ok_or_else(|| format!("sandbox_backup named no backup: {made}"))
+    }
+
+    fn backups(&self) -> R<Vec<String>> {
+        self.need("backups")?;
+        let row = self.db_row(MAIN)?;
+        let page = self.panel("sandbox_backups", json!({"row_id": row}))?;
+        let list = page["backups"].as_array().ok_or_else(|| format!("sandbox_backups listed no backups: {page}"))?;
+        Ok(list.iter().filter_map(|b| b["id"].as_str().or_else(|| b["backup_id"].as_str())).map(String::from).collect())
+    }
+
+    fn corrupt(&mut self, backup: &str) -> R<()> {
+        self.need("corrupt")?;
+        // Only this run's folder: with WALLS_LIVE_DATA the archives live elsewhere and stay untouched.
+        let mut found = Vec::new();
+        files_named(&self.root, backup, 12, &mut found);
+        let path = found.into_iter().next();
+        let path = self.mark(path.ok_or_else(|| format!("untested: corrupt: no archive named for {backup} in this run's folder")))?;
+        let mut bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let middle = bytes.len() / 2;
+        let byte = bytes.get_mut(middle).ok_or_else(|| format!("{} is empty", path.display()))?;
+        *byte ^= 0xff;
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())
+    }
+
+    fn restore(&mut self, backup: &str, into: &str) -> R<()> {
+        self.need("restore")?;
+        self.add_stack(into)?;
+        let (target, port) = {
+            let st = self.stack(into)?;
+            (st.name.clone(), st.port)
+        };
+        let generation = self.volumes()?["generation"].clone();
+        self.panel("sandbox_restore_copy", json!({"backup_id": backup, "target_project": target, "generation": generation}))?;
+        let file = self.write_stack(&self.work, &target, port, None)?;
+        self.up(&self.chat, &target, &file)?;
+        ready(port, None)?;
+        if let Some(st) = self.stacks.get_mut(into) {
+            st.seeded = true;
+        }
+        Ok(())
+    }
+
+    fn switch(&mut self, to: &str) -> R<()> {
+        self.need("switch")?;
+        let (generation, from) = self.volume_of(&self.active)?;
+        let (_, copy) = self.volume_of(to)?;
+        self.panel("sandbox_volume_cutover", json!({"volume_id": from["id"], "copy_id": copy["id"], "generation": generation}))?;
+        self.active = to.into();
+        Ok(())
+    }
+
+    fn active(&self) -> String {
+        self.active.clone()
+    }
+
+    fn migrate(&mut self, _store: &str, _fault: Option<Fault>) -> R<()> {
+        self.unmapped("migrate")
+    }
+
+    fn plant_stale(&mut self, _store: &str) -> R<()> {
+        self.unmapped("plant_stale")
+    }
+
+    fn recover(&mut self) -> R<()> {
+        self.need("recover")?;
+        let generation = self.panel("sandbox_recovery", json!({}))?["generation"].clone();
+        self.panel("sandbox_recover", json!({"action": "clean_leftovers", "generation": generation})).map(|_| ())
+    }
+
+    fn attach(&mut self, _store: &str, _who: &str) -> R<()> {
+        self.unmapped("attach")
+    }
+
+    fn detach(&mut self, _store: &str, _who: &str) -> R<()> {
+        self.unmapped("detach")
+    }
+
+    fn confirm(&self, _store: &str) -> R<String> {
+        self.need("confirm")?;
+        Ok(self.volumes()?["generation"].to_string())
+    }
+
+    fn delete(&mut self, store: &str, confirm: &str) -> R<()> {
+        self.need("delete")?;
+        let generation: u64 = confirm.trim().parse().map_err(|_| format!("'{confirm}' is not a confirmation; nothing was deleted"))?;
+        // Only this run's own volumes: a similarly named one in another chat is never asked for.
+        let (_, v) = self.volume_of(store)?;
+        if store != self.active {
+            // The app stops a copy before deleting it; the active store keeps running, so the
+            // product must refuse it as in use.
+            let name = self.stack(store)?.name.clone();
+            self.tool(&self.chat, "sandbox_stack_down", json!({"name": name}), UP)?;
+        }
+        self.panel("sandbox_volume_remove", json!({"volume_id": v["id"], "identity": v["identity"], "generation": generation})).map(|_| ())
+    }
+
+    fn plant_foreign(&mut self, name: &str) -> R<()> {
+        self.need("plant_foreign")?;
+        let stack = stack_name(&self.run.ns, name);
+        let chat = Chat::open(self.backend.port, &format!("{}-foreign-{stack}", self.run.ns))?;
+        let work = open_sandbox(&chat)?;
+        let port = free_port()?;
+        let rows = seed_rows();
+        let file = self.write_stack(&work, &stack, port, Some(&rows))?;
+        self.foreign.insert(name.into(), Foreign { chat, port, hash: data_hash(&rows) });
+        let f = &self.foreign[name];
+        self.up(&f.chat, &stack, &file)?;
+        ready(port, Some(&f.hash)).map(|_| ())
+    }
+
+    fn foreign_intact(&self, name: &str) -> R<bool> {
+        self.need("foreign_intact")?;
+        let f = self.foreign.get(name).ok_or_else(|| format!("no foreign store {name}"))?;
+        let (_, theirs) = self.owned_volumes(&f.chat.conv)?;
+        let data = ready(f.port, None).unwrap_or_default();
+        Ok(!theirs.is_empty() && data == f.hash)
+    }
+
+    fn prune(&mut self, keep: usize) -> R<Vec<String>> {
+        self.need("prune")?;
+        let before = self.backups()?;
+        let preview = self.panel("sandbox_storage_preview", json!({}))?;
+        let mut offered = Vec::new();
+        strings_at(&preview, &["id", "backup_id"], &mut offered);
+        // ponytail: the preview's own order is taken as oldest first; the newest `keep` stay.
+        let mut ids: Vec<String> = offered.into_iter().filter(|id| before.contains(id)).collect();
+        ids.truncate(ids.len().saturating_sub(keep));
+        self.panel("sandbox_storage_apply", json!({"preview_id": preview["preview_id"], "ids": ids}))?;
+        let after = self.backups()?;
+        Ok(before.into_iter().filter(|b| !after.contains(b)).collect())
+    }
+
+    fn cleanup_preview(&mut self) -> R<Vec<String>> {
+        self.need("cleanup_preview")?;
+        let preview = self.panel("sandbox_storage_preview", json!({}))?;
+        let mut found = Vec::new();
+        strings_at(&preview, &["id", "backup_id", "project", "name"], &mut found);
+        let mut out: Vec<String> = found.iter().map(|s| self.store_of(s)).collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    fn uninstall(&mut self) -> R<()> {
+        self.need("uninstall")?;
+        let names: Vec<String> = self.stacks.values().map(|s| s.name.clone()).collect();
+        for name in names {
+            self.tool(&self.chat, "sandbox_stack_down", json!({"name": name}), UP)?;
+        }
+        let exe = backend_exe().ok_or("no backend binary")?;
+        let mut cmd = isolated(&exe, &self.root);
+        cmd.arg("--remove-sandbox-vm");
+        run_limited(cmd, UP).map(|_| ())
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        // Cleanup's own misses are not the case's: only what the scenario hit counts.
+        let hit = self.untested.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        // Exact ownership: only this run's chats, and only volumes those chats own.
+        let convs: Vec<&Chat> = std::iter::once(&self.chat).chain(self.foreign.values().map(|f| &f.chat)).collect();
+        for chat in &convs {
+            let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
+        }
+        for chat in &convs {
+            // ponytail: at most 16 volumes per chat; a run makes four.
+            for _ in 0..16 {
+                let Ok((generation, mine)) = self.owned_volumes(&chat.conv) else { break };
+                let Some(v) = mine.first() else { break };
+                let gone = self.panel("sandbox_volume_remove", json!({"volume_id": v["id"], "identity": v["identity"], "generation": generation}));
+                if gone.is_err() {
+                    eprintln!("data-live: left {} ({}): {}", v["identity"], chat.conv, gone.unwrap_err());
+                    break;
+                }
+            }
+        }
+        *self.untested.lock().unwrap_or_else(|p| p.into_inner()) = hit;
+    }
+}
+
 // ---------------------------------------------------------------- running a case
 
 /// Runs `f` on its own thread; a case that hangs fails after `limit` instead of the suite.
 pub fn within<T: Send + 'static>(case: &str, limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> R<T> {
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
     // ponytail: a timed-out thread keeps running until it ends; its Run cleans up then.
-    rx.recv_timeout(limit).map_err(|_| format!("{case} timed out after {limit:?}"))
+    match rx.recv_timeout(limit) {
+        Ok(out) => Ok(out),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!("{case} timed out after {limit:?}")),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(format!("{case} panicked (its message is above)")),
+    }
 }
 
 fn run_on(case: &str, store: Box<dyn Store>, scenario: Scenario, limit: Duration) -> R<Notes> {
@@ -654,29 +1577,45 @@ fn run_on(case: &str, store: Box<dyn Store>, scenario: Scenario, limit: Duration
     })?
 }
 
+/// A live case's verdict: any untested product call fails it, whatever the scenario said.
+pub fn verdict(case: &str, out: R<Notes>, untested: &[String]) -> R<Notes> {
+    if !untested.is_empty() {
+        return Err(format!("{case} untested: {}", untested.join("; ")));
+    }
+    out.map_err(|e| format!("{case}: {e}"))
+}
+
 /// Why the live store isn't there: a missing platform capability is skipped out loud; a
-/// store nobody connected is a failure ("untested"), never a pass.
+/// store that can't start is a failure ("untested"), never a pass.
 pub enum Unavailable {
     Platform(String),
     Missing(String),
 }
 
-/// The engine-backed store for the live run (S9.22 host adapters).
-pub fn product() -> Result<Box<dyn Store>, Unavailable> {
+/// Ducky's own store for the live run.
+pub fn product() -> Result<(Box<dyn Store>, Untested), Unavailable> {
     if native_platform().is_none() {
         return Err(Unavailable::Platform(format!("no Linux image platform for {}", std::env::consts::ARCH)));
     }
-    // ponytail: the host adapter owner connects the engine-backed store here.
-    Err(Unavailable::Missing("no engine-backed test store is connected (DUCKY_DATA_ADAPTER)".into()))
+    if backend_exe().is_none() {
+        return Err(Unavailable::Missing("no backend binary: run through `cargo test -p backend` or set WALLS_LIVE_BACKEND".into()));
+    }
+    let untested = Untested::default();
+    match Live::start(untested.clone()) {
+        Ok(live) => Ok((Box::new(live), untested)),
+        Err(why) => Err(Unavailable::Missing(format!("the test backend did not open a sandbox: {why}"))),
+    }
 }
 
 fn live(case: &str, scenario: Scenario) {
-    let store = match product() {
+    let (store, untested) = match product() {
         Ok(s) => s,
         Err(Unavailable::Platform(why)) => return eprintln!("SKIP {case}: {why}"),
         Err(Unavailable::Missing(why)) => panic!("{case} untested: {why}"),
     };
-    let mut notes = run_on(case, store, scenario, LIVE_LIMIT).unwrap_or_else(|e| panic!("{case}: {e}"));
+    let out = run_on(case, store, scenario, LIVE_LIMIT);
+    let missed = untested.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let mut notes = verdict(case, out, &missed).unwrap_or_else(|e| panic!("{e}"));
     notes.insert("case".into(), case.into());
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data-records");
     std::fs::create_dir_all(&dir).unwrap();
@@ -686,7 +1625,7 @@ fn live(case: &str, scenario: Scenario) {
 /// The plain check: passes on the model, and fails on the model with its bug.
 fn model_case(case: &str, scenario: Scenario, bug: Bug) {
     let notes = run_on(case, Box::new(Model::new(None)), scenario, MODEL_LIMIT).unwrap_or_else(|e| panic!("{case}: {e}"));
-    assert!(notes["hash_before"].as_str().is_some_and(|h| h.starts_with("sha256:")), "{case}: no hash recorded");
+    assert!(notes.get("hash_before").and_then(Value::as_str).is_some_and(|h| h.starts_with("sha256:")), "{case}: no hash recorded");
     let refused = run_on(case, Box::new(Model::new(Some(bug))), scenario, MODEL_LIMIT);
     assert!(refused.is_err(), "{case}: passed with {bug:?}");
 }
@@ -702,7 +1641,7 @@ macro_rules! cases {
 
         pub mod live {
             use super::*;
-            $(#[test] #[ignore = "live S9.22: needs the engine-backed test store"] fn $name() { live(stringify!($name), $scenario) })*
+            $(#[test] #[ignore = "live S9.22: drives Ducky's own backend and engine"] fn $name() { live(stringify!($name), $scenario) })*
         }
     };
 }
@@ -711,7 +1650,7 @@ cases! {
     data_order_survives_stop_start => stop_start, Bug::StopLosesVolume;
     data_order_survives_down_up => down_up, Bug::DownDropsVolume;
     data_order_survives_container_removal => removal, Bug::RemoveDropsVolume;
-    data_order_restores_after_sandbox_clear => sandbox_clear, Bug::ClearDropsBackups;
+    data_sandbox_clear => sandbox_clear, Bug::ClearDropsVolume;
     data_backup_restores_to_a_separate_store_and_switches => restore_and_switch, Bug::SwitchDropsOriginal;
     data_interrupted_migration_keeps_the_original => interrupted_migration, Bug::MigrateInPlace;
     data_full_disk_migration_keeps_the_original => full_disk, Bug::IgnoreDiskSpace;
@@ -732,7 +1671,7 @@ const ALL_BUGS: &[Bug] = &[
     Bug::StopLosesVolume,
     Bug::DownDropsVolume,
     Bug::RemoveDropsVolume,
-    Bug::ClearDropsBackups,
+    Bug::ClearDropsVolume,
     Bug::SwitchDropsOriginal,
     Bug::MigrateInPlace,
     Bug::IgnoreDiskSpace,
@@ -763,9 +1702,88 @@ fn data_cases_are_discovered_and_every_filter_matches() {
 }
 
 #[test]
+fn data_every_store_method_maps_to_one_product_call() {
+    let keys: Vec<&str> = PRODUCT_CALLS.iter().map(|(k, _)| *k).collect();
+    let unique: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!(unique.len(), keys.len(), "one row per method");
+    for key in &keys {
+        let method = key.split(':').next().unwrap();
+        assert!(STORE_METHODS.contains(&method), "{key} is no Store method");
+    }
+    for method in STORE_METHODS.iter().filter(|m| **m != "life") {
+        assert!(keys.contains(method), "{method} maps to no product call");
+    }
+    for step in [Life::StopStart, Life::DownUp, Life::Remove, Life::Clear] {
+        assert!(keys.contains(&life_key(step)), "{step:?} maps to no product call");
+    }
+    for (key, call) in PRODUCT_CALLS {
+        let named = match call {
+            Call::Tool(n) | Call::Panel(n) | Call::App(n) | Call::Cli(n) | Call::File(n) | Call::Missing(n) => n,
+        };
+        assert!(!named.trim().is_empty(), "{key}: an unnamed call");
+        if let Call::Tool(n) | Call::Panel(n) = call {
+            assert!(n.starts_with("sandbox_"), "{key}: {n} is not a sandbox call");
+        }
+    }
+    assert_eq!(need("delete"), Ok(Call::Panel("sandbox_volume_remove")));
+    assert_eq!(need("life:clear"), Ok(Call::Tool("sandbox_clear")));
+}
+
+#[test]
+fn data_a_missing_product_call_reads_as_untested() {
+    for key in ["migrate", "plant_stale", "attach", "detach"] {
+        let why = need(key).unwrap_err();
+        assert!(why.starts_with(&format!("untested: {key}: ")), "{why}");
+    }
+    assert!(need("no_such_method").unwrap_err().starts_with("untested:"));
+    // The panel's `unsupported` answer and an unknown method are untested; a refusal is not.
+    let unsupported = json!({"ok": true, "result": {"ok": false, "code": "unsupported", "unavailable": true, "error": "not yet"}}).to_string();
+    assert!(panel_answer("sandbox_backup", 200, &unsupported).unwrap_err().starts_with("untested: sandbox_backup"));
+    assert!(panel_answer("sandbox_nope", 404, "{}").unwrap_err().starts_with("untested:"));
+    let refused = json!({"ok": true, "result": {"ok": false, "code": "stale_generation", "error": "changed"}}).to_string();
+    let why = panel_answer("sandbox_volume_remove", 200, &refused).unwrap_err();
+    assert!(!why.starts_with("untested:") && why.contains("stale_generation"), "{why}");
+    let fine = json!({"ok": true, "result": {"ok": true, "generation": 7}}).to_string();
+    assert_eq!(panel_answer("sandbox_volumes", 200, &fine).unwrap()["generation"], 7);
+    // The same for agent tools.
+    let unknown = json!({"jsonrpc": "2.0", "error": {"code": -32602, "message": "Unknown tool: sandbox_nope"}});
+    assert!(tool_answer("sandbox_nope", &unknown).unwrap_err().starts_with("untested:"));
+    let said = |text: &str, err: bool| json!({"result": {"content": [{"type": "text", "text": text}], "isError": err}});
+    assert!(!tool_answer("sandbox_stack_up", &said("{\"ok\": false, \"error\": \"bad file\"}", false)).unwrap_err().starts_with("untested:"));
+    assert_eq!(tool_answer("sandbox_stack_up", &said("{\"revision\": \"r1\"}", false)).unwrap()["revision"], "r1");
+    // And an untested call fails a case even when the scenario itself passed.
+    assert!(verdict("c", Ok(Notes::new()), &["untested: migrate: x".into()]).unwrap_err().contains("untested: migrate"));
+    assert!(verdict("c", Ok(Notes::new()), &[]).is_ok());
+    assert!(verdict("c", Err("rows changed".into()), &[]).unwrap_err().contains("rows changed"));
+}
+
+#[test]
+fn data_stacks_render_from_the_fixture() {
+    let lock = lock();
+    let platform = native_platform().unwrap();
+    let run = Run::new();
+    let names: Vec<String> = ["main", "copy", "main-old", "copy-other", "main.migrating"].iter().map(|s| stack_name(&run.ns, s)).collect();
+    let unique: std::collections::BTreeSet<_> = names.iter().collect();
+    assert_eq!(unique.len(), names.len(), "{names:?}");
+    for n in &names {
+        let b = n.as_bytes();
+        assert!((1..=31).contains(&b.len()) && b[0].is_ascii_lowercase() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-'), "{n}");
+    }
+    let compose = read("compose.yaml");
+    let seeded = render(&compose, &names[0], 4242, &lock, platform, true).unwrap();
+    assert!(seeded.contains("\n  seed:\n") && !seeded.contains("profiles:"), "the first start runs the seed");
+    assert!(seeded.contains(&format!("name: {}-data", names[0])) && seeded.contains("127.0.0.1:4242:8080"));
+    assert!(seeded.contains(&pinned(&lock, "PYTHON_IMAGE", Some(platform)).unwrap()));
+    let later = render(&compose.replace("\r\n", "\n").replace('\n', "\r\n"), &names[0], 4242, &lock, platform, false).unwrap();
+    assert!(!later.contains("seed:") && later.contains("\nnetworks:\n") && later.contains("  web:\n"), "later starts never seed");
+}
+
+#[test]
 fn data_a_hung_case_times_out() {
     let err = within("hang", Duration::from_millis(50), || std::thread::sleep(Duration::from_secs(2))).unwrap_err();
     assert!(err.contains("timed out"), "{err}");
+    let err = within("boom", Duration::from_secs(5), || panic!("boom")).unwrap_err();
+    assert!(err.contains("panicked"), "{err}");
 }
 
 #[test]
@@ -782,17 +1800,4 @@ fn data_a_failed_case_cleans_only_owned_data() {
     assert!(!root.exists(), "the run's own data went with it");
     assert_eq!(std::fs::read_to_string(sibling.join("sentinel")).unwrap(), "keep");
     std::fs::remove_dir_all(&sibling).unwrap();
-}
-
-#[test]
-fn data_an_unconnected_live_store_is_untested_not_passed() {
-    match product() {
-        Err(Unavailable::Missing(why)) => assert!(why.contains("not") || why.contains("no "), "{why}"),
-        Err(Unavailable::Platform(why)) => eprintln!("SKIP data_an_unconnected_live_store_is_untested_not_passed: {why}"),
-        Ok(_) => {}
-    }
-    if native_platform().is_some() && product().is_err() {
-        let caught = std::panic::catch_unwind(|| live("data_probe", stop_start));
-        assert!(caught.is_err(), "a live case with no store must fail");
-    }
 }
