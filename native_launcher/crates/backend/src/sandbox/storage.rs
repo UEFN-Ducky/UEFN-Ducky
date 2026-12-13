@@ -7,6 +7,8 @@
 //! picks only unreferenced Ducky-owned images, finished build cache and disposable
 //! artifacts (every other item says why it stays), and `apply_cleanup` removes a preview's
 //! items after rechecking each one, then reports what the store and the host freed.
+//! `PodmanDisk` is the real engine behind them; `production_disk` is None unless Ducky's
+//! engine is already running.
 //!
 //! Disk work: call from `spawn_blocking`.
 #![allow(clippy::disallowed_methods)]
@@ -14,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -22,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use super::paths::SIZE_WARN_BYTES;
 use super::resources::{Index, Kind, State, INVENTORY_LIMIT};
-use super::vm::{EngineState, VmResult};
+use super::vm::{EngineState, VmError, VmResult};
 
 pub const VERSION: u64 = 1;
 
@@ -484,6 +486,242 @@ pub fn apply_cleanup(actor: Actor, preview_id: &str, disk: &dyn Disk, index: &In
     Ok(out)
 }
 
+// ---------------------------------------------------------------- S7.17 the real disk
+
+/// The image label that carries Ducky's creation token (`resources::Record::token`). An
+/// image without it is "not made by Ducky" and stays.
+pub const TOKEN_LABEL: &str = "ducky.token";
+
+/// `podman <argv>` on the engine: its stdout, or why it failed. It must never wake or
+/// start the engine.
+pub type Podman = Box<dyn Fn(&[&str]) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// [`Disk`] over Ducky's Podman. Reads are `image ls`, `image inspect`, `image history`,
+/// `ps`, `volume ls` and `system df`; the only change it can make is `image rm <id>`.
+/// Never a prune, never `--force`.
+pub struct PodmanDisk {
+    pub podman: Podman,
+    /// The machine's name, as `project_services::inspect_engine`.
+    pub engine_id: String,
+    /// Health read; never wakes the engine.
+    pub state: Box<dyn Fn() -> EngineState + Send + Sync>,
+    pub ducky_machine: bool,
+    /// `(allocation, host bytes)` of the machine's disk; None = unknown.
+    pub machine_disk: Box<dyn Fn() -> (Option<u64>, Option<u64>) + Send + Sync>,
+}
+
+fn bad(reason: String) -> VmError {
+    VmError::BadRequest { reason }
+}
+
+/// A required text field. Missing is an error: a guessed id could remove the wrong thing.
+fn text(v: &Value, key: &str, what: &str) -> VmResult<String> {
+    let found = v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+    found.map(|s| s.trim_start_matches("sha256:").to_string()).ok_or_else(|| bad(format!("podman {what} answered a row without {key}")))
+}
+
+/// The name the index reserved, from the reference Podman shows for it.
+fn engine_name(reference: &str) -> &str {
+    let name = reference.strip_prefix("localhost/").unwrap_or(reference);
+    name.strip_suffix(":latest").unwrap_or(name)
+}
+
+/// Each layer digest (oldest first) with its size from `image history` (newest first,
+/// where a step without a layer reports 0 bytes). The two line up only when the sized
+/// steps are exactly the layers; anything else leaves every size unknown.
+fn layer_sizes(digests: Vec<String>, history: &[Value]) -> Vec<(String, Option<u64>)> {
+    let sizes: Vec<u64> = history.iter().rev().filter_map(|h| h.get("size").or_else(|| h.get("Size")).and_then(Value::as_u64)).filter(|b| *b > 0).collect();
+    let known = sizes.len() == digests.len();
+    digests.into_iter().enumerate().map(|(i, d)| (d, known.then(|| sizes[i]))).collect()
+}
+
+/// Podman's JSON list. Unreadable output is an error, never an empty list: an empty list
+/// would offer nothing and hide the fault.
+fn rows(out: &[u8], what: &str) -> VmResult<Vec<Value>> {
+    match serde_json::from_slice::<Value>(out) {
+        Ok(Value::Array(rows)) => Ok(rows),
+        Ok(_) => Err(bad(format!("podman {what} did not answer a list"))),
+        Err(e) => Err(bad(format!("podman {what} answered something unreadable: {e}"))),
+    }
+}
+
+impl PodmanDisk {
+    /// One podman call that must answer a JSON list.
+    fn list(&self, args: &[&str]) -> VmResult<Vec<Value>> {
+        let what = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+        rows(&(self.podman)(args).map_err(bad)?, &what)
+    }
+}
+
+impl Disk for PodmanDisk {
+    fn engine_id(&self) -> String {
+        self.engine_id.clone()
+    }
+
+    fn state(&self) -> EngineState {
+        (self.state)()
+    }
+
+    fn ducky_machine(&self) -> bool {
+        self.ducky_machine
+    }
+
+    // ponytail: one `image history` call per image (Podman has no per-layer sizes in one
+    // call); cache by image id if a store with hundreds of images makes the page slow.
+    // ponytail: no build cache or leftover rows. Podman lists no build cache (`system df`
+    // has no such row, and `-v` refuses `--format json`); intermediate images can't be told
+    // from a running build's, so they are not offered. Add them with a build-owner signal.
+    fn items(&self, limit: usize) -> VmResult<Vec<Item>> {
+        let mut ids: Vec<String> = Vec::new();
+        let mut shown: BTreeMap<String, String> = BTreeMap::new();
+        for row in self.list(&["image", "ls", "--format", "json"])? {
+            let id = text(&row, "Id", "image ls")?;
+            if !ids.contains(&id) {
+                shown.insert(id.clone(), row["Names"][0].as_str().unwrap_or_default().to_string());
+                ids.push(id);
+            }
+        }
+        // Every container, build containers included (`--external`), holds its image.
+        let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in self.list(&["ps", "-a", "--external", "--format", "json"])? {
+            let name = match row["Names"][0].as_str() {
+                Some(name) if !name.is_empty() => name.to_string(),
+                _ => text(&row, "Id", "ps")?,
+            };
+            // A build from scratch has no image.
+            if let Some(image) = row.get("ImageID").and_then(Value::as_str).filter(|i| !i.is_empty()) {
+                users.entry(image.trim_start_matches("sha256:").to_string()).or_default().push(name);
+            }
+        }
+        let mut out = Vec::new();
+        if !ids.is_empty() {
+            let mut args = vec!["image", "inspect"];
+            args.extend(ids.iter().map(String::as_str));
+            let mut inspected: BTreeMap<String, Value> = BTreeMap::new();
+            for doc in self.list(&args)? {
+                inspected.insert(text(&doc, "Id", "image inspect")?, doc);
+            }
+            for id in &ids {
+                let doc = inspected.get(id).ok_or_else(|| bad(format!("podman image inspect did not answer for image {id}")))?;
+                let digests = doc["RootFS"]["Layers"]
+                    .as_array()
+                    .and_then(|layers| layers.iter().map(|l| l.as_str().map(String::from)).collect::<Option<Vec<String>>>())
+                    .ok_or_else(|| bad(format!("podman image inspect answered no layers for image {id}")))?;
+                let history = self.list(&["image", "history", "--format", "json", id.as_str()])?;
+                let reference = doc["RepoTags"][0].as_str().filter(|r| !r.is_empty()).unwrap_or(shown[id].as_str());
+                let label = |at: &Value| at["Labels"][TOKEN_LABEL].as_str().map(String::from);
+                out.push(Item {
+                    id: id.clone(),
+                    name: if reference.is_empty() { id.chars().take(12).collect() } else { engine_name(reference).to_string() },
+                    piece: Piece::Image,
+                    token: label(doc).or_else(|| label(&doc["Config"])),
+                    layers: layer_sizes(digests, &history),
+                    bytes: None,
+                    users: users.remove(id).unwrap_or_default(),
+                    done: true,
+                });
+            }
+        }
+        // Volumes are only ever shown as kept. An old Podman prints nothing for none.
+        let listed = (self.podman)(&["volume", "ls", "--format", "json"]).map_err(bad)?;
+        let volumes = if listed.iter().all(u8::is_ascii_whitespace) { Vec::new() } else { rows(&listed, "volume ls")? };
+        for row in volumes {
+            let name = text(&row, "Name", "volume ls")?;
+            // ponytail: no size per volume in any JSON Podman prints (`system df -v` is a text table); unknown.
+            out.push(Item { id: name.clone(), name, piece: Piece::Volume, token: None, layers: Vec::new(), bytes: None, users: Vec::new(), done: true });
+        }
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// `store` is `system df`'s three rows (images with each layer once, containers,
+    /// volumes) added up; unreadable is unknown.
+    fn usage(&self) -> Usage {
+        let (allocation, host) = (self.machine_disk)();
+        let rows = self.list(&["system", "df", "--format", "json"]).unwrap_or_default();
+        let store = if rows.is_empty() { None } else { sum(rows.iter().map(|r| r.get("RawSize").and_then(Value::as_u64))) };
+        Usage { allocation, host, store }
+    }
+
+    /// `podman image rm <id>` for one full image id. No name, no flag, no force: an image
+    /// something still uses is refused by Podman and reported as failed.
+    fn remove(&self, item: &Item) -> VmResult<()> {
+        if item.piece != Piece::Image {
+            return Err(bad(format!("{} is not an image; only images are removed here", item.name)));
+        }
+        if item.id.len() < 12 || !item.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad(format!("{:?} is not an image id", item.id)));
+        }
+        (self.podman)(&["image", "rm", item.id.as_str()]).map(drop).map_err(bad)
+    }
+}
+
+/// What disk files under `root` take on the host: files with one of `extensions` or named
+/// one of `names`. None when the folder or every such file is missing (unknown, not 0).
+fn disk_files_bytes(root: &Path, extensions: &[&str], names: &[&str]) -> Option<u64> {
+    let mut found = None;
+    // ponytail: 8 folders deep covers a machine folder; no symlinks followed.
+    let mut todo = vec![(root.to_path_buf(), 0u8)];
+    while let Some((dir, depth)) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            let path = entry.path();
+            if meta.is_dir() {
+                if depth < 8 {
+                    todo.push((path, depth + 1));
+                }
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if meta.is_file() && (extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)) || names.contains(&name)) {
+                // A sparse disk takes its blocks, not its length.
+                #[cfg(unix)]
+                let bytes = std::os::unix::fs::MetadataExt::blocks(&meta).saturating_mul(512);
+                #[cfg(not(unix))]
+                let bytes = meta.len();
+                found = Some(found.unwrap_or(0u64).saturating_add(bytes));
+            }
+        }
+    }
+    found
+}
+
+/// [`production_disk`] with everything passed in: None unless `engine` is there and
+/// already Ready. Runs nothing.
+fn production_disk_from(
+    engine: Option<Arc<dyn super::vm::Engine>>,
+    podman: Podman,
+    engine_id: String,
+    ducky_machine: bool,
+    machine_disk: Box<dyn Fn() -> (Option<u64>, Option<u64>) + Send + Sync>,
+) -> Option<PodmanDisk> {
+    let engine = engine?;
+    if engine.state() != EngineState::Ready {
+        return None;
+    }
+    Some(PodmanDisk { podman, engine_id, state: Box::new(move || engine.state()), ducky_machine, machine_disk })
+}
+
+/// The Storage page's disk: Ducky's Podman, only while its engine is already running.
+/// None when there is no engine on this PC or it is asleep; it is never started or woken
+/// for cleanup (`vm::podman_quiet_output` refuses anything but a ready machine).
+pub fn production_disk() -> Option<PodmanDisk> {
+    let engine: Arc<dyn super::vm::Engine> = Arc::from(super::vm::production()?);
+    let driver = super::vm::engine::PodmanDriver::for_this_ducky();
+    let podman: Podman = Box::new(|args: &[&str]| super::vm::podman_quiet_output(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()));
+    // Windows keeps the machine's `*.vhdx` under its private folder, macOS its Lima disks
+    // under `LIMA_HOME/<machine>`. Linux has no machine: there `podman` is the person's own,
+    // so its build cache and leftovers are not Ducky's.
+    let mac = cfg!(target_os = "macos");
+    let root = if mac { driver.paths.lima_home.join(&driver.machine) } else { super::vm::engine::windows_data(&driver.paths) };
+    let names: &'static [&'static str] = if mac { &["diffdisk", "basedisk"] } else { &[] };
+    // ponytail: the disk's ceiling is not read (a WSL disk grows on demand); allocation stays unknown.
+    let machine_disk = Box::new(move || (None::<u64>, if cfg!(target_os = "linux") { None } else { disk_files_bytes(&root, &["vhdx"], names) }));
+    production_disk_from(Some(engine), podman, driver.machine, !cfg!(target_os = "linux"), machine_disk)
+}
+
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
@@ -729,6 +967,193 @@ mod cleanup_tests {
         assert!(!cached.live);
         assert!(cached.to_json()["age_s"].as_f64().is_some());
         assert_eq!(cached.work_folders, Some(1));
+    }
+
+    // ------------------------------------------------------------ PodmanDisk
+
+    const IMG_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const IMG_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    type Calls = std::sync::Arc<Mutex<Vec<String>>>;
+
+    /// Podman answering recorded output: two images sharing the `base` layer, image B in
+    /// use by `box-1`, one volume. `image_ls` replaces the image list's answer.
+    fn recorded(name_a: &str, token_a: &str, image_ls: Option<&str>) -> (PodmanDisk, Calls) {
+        let calls = Calls::default();
+        let seen = calls.clone();
+        let ls = image_ls.map(String::from).unwrap_or_else(|| {
+            format!(r#"[{{"Id":"{IMG_A}","Names":["localhost/{name_a}:latest"],"Size":107}},
+                       {{"Id":"{IMG_B}","Names":["docker.io/library/postgres:16"],"Size":109}}]"#)
+        });
+        let inspect = format!(
+            r#"[{{"Id":"{IMG_A}","RepoTags":["localhost/{name_a}:latest"],"Labels":{{"ducky.token":"{token_a}"}},
+                  "RootFS":{{"Type":"layers","Layers":["sha256:base","sha256:v1"]}}}},
+                {{"Id":"{IMG_B}","RepoTags":["docker.io/library/postgres:16"],"Labels":null,
+                  "RootFS":{{"Type":"layers","Layers":["sha256:base","sha256:v2"]}}}}]"#
+        );
+        let podman: Podman = Box::new(move |args: &[&str]| {
+            let line = args.join(" ");
+            seen.lock().unwrap().push(line.clone());
+            let out = match line.as_str() {
+                "image ls --format json" => ls.clone(),
+                "ps -a --external --format json" => format!(r#"[{{"Id":"c1","ImageID":"{IMG_B}","Names":["box-1"],"State":"running"}}]"#),
+                "volume ls --format json" => r#"[{"Name":"ducky-vol-db","Driver":"local"}]"#.into(),
+                "system df --format json" => r#"[{"Type":"Images","RawSize":116},{"Type":"Containers","RawSize":4},{"Type":"Local Volumes","RawSize":500}]"#.into(),
+                l if l == format!("image inspect {IMG_A} {IMG_B}") => inspect.clone(),
+                // Newest first; a step without a layer (ENV, CMD) reports 0 bytes.
+                l if l == format!("image history --format json {IMG_A}") => r#"[{"id":"x","size":7},{"id":"<missing>","size":0},{"id":"<missing>","size":100}]"#.into(),
+                l if l == format!("image history --format json {IMG_B}") => r#"[{"id":"y","size":9},{"id":"<missing>","size":100}]"#.into(),
+                l if l == format!("image rm {IMG_A}") => String::new(),
+                other => return Err(format!("unexpected podman call: {other}")),
+            };
+            Ok(out.into_bytes())
+        });
+        let disk = PodmanDisk {
+            podman,
+            engine_id: "vm-1".into(),
+            state: Box::new(|| EngineState::Ready),
+            ducky_machine: true,
+            machine_disk: Box::new(|| (None, Some(10_000))),
+        };
+        (disk, calls)
+    }
+
+    #[test]
+    fn recorded_podman_output_becomes_items_and_usage() {
+        let (disk, _) = recorded("ducky-image-chat-a-web", "tok-1", None);
+        let items = disk.items(INVENTORY_LIMIT).unwrap();
+        let a = Item {
+            id: IMG_A.into(),
+            name: "ducky-image-chat-a-web".into(),
+            piece: Piece::Image,
+            token: Some("tok-1".into()),
+            layers: vec![("sha256:base".into(), Some(100)), ("sha256:v1".into(), Some(7))],
+            bytes: None,
+            users: vec![],
+            done: true,
+        };
+        let b = Item {
+            id: IMG_B.into(),
+            name: "docker.io/library/postgres:16".into(),
+            piece: Piece::Image,
+            token: None,
+            layers: vec![("sha256:base".into(), Some(100)), ("sha256:v2".into(), Some(9))],
+            bytes: None,
+            users: vec!["box-1".into()],
+            done: true,
+        };
+        let volume = Item { id: "ducky-vol-db".into(), name: "ducky-vol-db".into(), piece: Piece::Volume, token: None, layers: vec![], bytes: None, users: vec![], done: true };
+        assert_eq!(items, vec![a, b, volume], "the shared layer is in both images");
+        assert_eq!(disk.usage(), Usage { allocation: None, host: Some(10_000), store: Some(620) }, "an unknown allocation stays unknown");
+        assert_eq!(disk.items(2).unwrap().len(), 2, "capped");
+    }
+
+    #[test]
+    fn two_podman_images_sharing_a_layer_count_it_once() {
+        let (path, owner) = setup("podman-disk");
+        let rec = update(&path, |ix| ix.reserve(&owner, Kind::Image, "web", &[], &Default::default())).unwrap();
+        struct Made(crate::sandbox::resources::Seen);
+        impl crate::sandbox::resources::Store for Made {
+            fn engine_id(&self) -> String {
+                "vm-1".into()
+            }
+            fn state(&self) -> EngineState {
+                EngineState::Ready
+            }
+            fn list(&self, _: usize) -> VmResult<Vec<crate::sandbox::resources::Seen>> {
+                Ok(vec![self.0.clone()])
+            }
+            fn remove(&self, _: &str) -> VmResult<()> {
+                unreachable!()
+            }
+        }
+        let made = Made(crate::sandbox::resources::Seen { id: IMG_A.into(), name: rec.name.clone(), kind: Kind::Image, token: Some(rec.token.clone()), labels: Default::default() });
+        update(&path, |ix| ix.confirm(&rec.name, IMG_A, &made)).unwrap();
+        let ix = Index::load(&path).unwrap();
+        let (disk, calls) = recorded(&rec.name, &rec.token, None);
+
+        let inv = inventory(&disk, &path.with_file_name("usage.json"), None).unwrap();
+        assert_eq!((inv.private_layers, inv.shared_layers), (Some(16), Some(100)));
+        assert_eq!(inv.volumes, None, "podman lists no size per volume");
+
+        let p = preview_cleanup(&disk, &ix, &BTreeMap::new()).unwrap();
+        assert_eq!(p.remove.iter().map(|(id, name, _)| (id.as_str(), name.as_str())).collect::<Vec<_>>(), vec![(IMG_A, rec.name.as_str())]);
+        assert_eq!(p.reclaim, Some(7), "the base layer stays with postgres");
+        let why = |n: &str| p.retained.iter().find(|(x, _)| x == n).unwrap().1.clone();
+        assert_eq!(why("docker.io/library/postgres:16"), "in use by box-1");
+        assert_eq!(why("ducky-vol-db"), "data volume");
+
+        let done = apply_cleanup(Actor::LocalPerson, &p.id, &disk, &ix, &BTreeMap::new()).unwrap();
+        assert_eq!(done.removed, vec![rec.name]);
+        let calls = calls.lock().unwrap();
+        let changing: Vec<&String> = calls.iter().filter(|c| c.contains(" rm") || c.contains("prune") || c.contains("--force") || c.contains("-f ")).collect();
+        assert_eq!(changing, vec![&format!("image rm {IMG_A}")], "one exact id, no force, no prune");
+    }
+
+    #[test]
+    fn unreadable_podman_output_is_an_error_not_an_empty_list() {
+        for broken in ["{nope", "", r#"{"Id":"x"}"#, r#"[{"Names":["no-id"]}]"#] {
+            let (disk, _) = recorded("a", "t", Some(broken));
+            assert!(disk.items(INVENTORY_LIMIT).is_err(), "{broken:?}");
+        }
+        // An image the list names and inspect can't answer for.
+        let other = "c".repeat(64);
+        let (disk, _) = recorded("a", "t", Some(&format!(r#"[{{"Id":"{other}"}}]"#)));
+        assert!(disk.items(INVENTORY_LIMIT).is_err());
+        let (path, _) = setup("podman-broken");
+        let (disk, calls) = recorded("a", "t", Some("{nope"));
+        assert!(preview_cleanup(&disk, &Index::load(&path).unwrap(), &BTreeMap::new()).is_err());
+        assert!(inventory(&disk, &path.with_file_name("usage.json"), None).is_none(), "never a made-up inventory");
+        assert!(!calls.lock().unwrap().iter().any(|c| c.contains(" rm")));
+    }
+
+    #[test]
+    fn remove_takes_one_exact_image_id_only() {
+        let (disk, calls) = recorded("a", "t", None);
+        let image = |id: &str| item(id, "x", Piece::Image, &[], None);
+        disk.remove(&image(IMG_A)).unwrap();
+        for bad in ["", "--all", "-a", "web:latest", "aaaa bbbb"] {
+            assert!(disk.remove(&image(bad)).is_err(), "{bad:?}");
+        }
+        assert!(disk.remove(&item("ducky-vol-db", "ducky-vol-db", Piece::Volume, &[], None)).is_err(), "volumes are never removed here");
+        assert_eq!(*calls.lock().unwrap(), vec![format!("image rm {IMG_A}")]);
+    }
+
+    #[test]
+    fn engine_off_means_no_disk_and_no_podman_call() {
+        let called = std::sync::Arc::new(AtomicU64::new(0));
+        let runner = |count: std::sync::Arc<AtomicU64>| -> Podman {
+            Box::new(move |_: &[&str]| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(b"[]".to_vec())
+            })
+        };
+        let disk_of = |engine: Option<std::sync::Arc<dyn crate::sandbox::vm::Engine>>| {
+            production_disk_from(engine, runner(called.clone()), "vm-1".into(), true, Box::new(|| (None, None)))
+        };
+        assert!(disk_of(None).is_none(), "no VM on this PC");
+        let asleep = std::sync::Arc::new(crate::sandbox::vm::FakeEngine::sleeping());
+        let engine: std::sync::Arc<dyn crate::sandbox::vm::Engine> = asleep.clone();
+        assert!(disk_of(Some(engine)).is_none());
+        assert_eq!(asleep.starts(), 0, "never started for cleanup");
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+        let engine: std::sync::Arc<dyn crate::sandbox::vm::Engine> = std::sync::Arc::new(crate::sandbox::vm::FakeEngine::ready());
+        let ready = disk_of(Some(engine)).unwrap();
+        assert_eq!((ready.engine_id(), ready.state(), ready.ducky_machine()), ("vm-1".to_string(), EngineState::Ready, true));
+        assert_eq!(called.load(Ordering::SeqCst), 0, "building it runs nothing");
+    }
+
+    #[test]
+    fn the_machine_disk_size_is_unknown_until_a_disk_file_is_found() {
+        let root = tmp("machine-disk").with_file_name("machine");
+        assert_eq!(disk_files_bytes(&root, &["vhdx"], &[]), None, "no folder");
+        std::fs::create_dir_all(root.join("wsl").join("dist")).unwrap();
+        std::fs::write(root.join("wsl").join("notes.txt"), b"x").unwrap();
+        assert_eq!(disk_files_bytes(&root, &["vhdx"], &[]), None, "no disk file");
+        std::fs::write(root.join("wsl").join("dist").join("ext4.vhdx"), vec![7u8; 4096]).unwrap();
+        std::fs::write(root.join("diffdisk"), vec![7u8; 4096]).unwrap();
+        assert!(disk_files_bytes(&root, &["vhdx"], &[]).unwrap() >= 4096);
+        assert!(disk_files_bytes(&root, &["vhdx"], &["diffdisk"]).unwrap() >= 8192);
     }
 }
 
