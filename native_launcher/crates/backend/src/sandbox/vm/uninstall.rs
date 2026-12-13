@@ -141,6 +141,9 @@ pub struct Where {
     pub os: Os,
     /// Shared portable tools (`sandbox::paths::tools_root`).
     pub tools_root: PathBuf,
+    /// Windows: the Podman client the machine was made with ([`windows_podman`]); None when
+    /// neither it nor the tools folder's is there (no machine is then removed).
+    pub podman: Option<PathBuf>,
     /// This Ducky's data root (`app_data_dir`).
     pub app_data: PathBuf,
     /// macOS `LIMA_HOME` (`~/.ducky-lima`).
@@ -164,6 +167,20 @@ pub enum Owned {
 /// The Windows machine's private profile under `app_data`: `windows::data_dir`.
 pub fn windows_data(app_data: &Path) -> PathBuf {
     app_data.join("vm").join("podman")
+}
+
+/// A kept machine and no Podman to remove it with: refused, folders kept.
+pub const PODMAN_MISSING: &str = "Ducky's Podman is missing, so the sandbox VM can't be removed safely.";
+
+/// Windows' `podman.exe` as `engine::windows_exe` picks it: the path `windows::ensure_ready`
+/// saved in `podman-exe` (`<tools>/podman-<version>/usr/bin/podman.exe`), else the tools
+/// folder's. Only a program that is there; None when neither is.
+pub fn windows_podman(app_data: &Path, tools_root: &Path) -> Option<PathBuf> {
+    let saved = std::fs::read_to_string(windows_data(app_data).join("podman-exe"))
+        .ok()
+        .map(|saved| PathBuf::from(saved.trim()))
+        .filter(|saved| !saved.as_os_str().is_empty() && saved.is_file());
+    saved.or_else(|| Some(tools_root.join("podman").join("podman.exe")).filter(|p| p.is_file()))
 }
 
 /// The Windows machine's Podman environment, as `windows::machine_env` sets it: the whole
@@ -250,7 +267,7 @@ fn under(path: &Path, root: &Path) -> bool {
 pub fn plan(w: &Where) -> Result<Vec<Step>, String> {
     let s = |v: &str| v.to_string();
     let mut steps = Vec::new();
-    let podman_exe = w.tools_root.join("podman").join("podman.exe");
+    let podman = || w.podman.clone().ok_or_else(|| PODMAN_MISSING.to_string());
     let limactl = w.tools_root.join("lima").join("bin").join("limactl");
     let lima_env = vec![(s("LIMA_HOME"), w.lima_home.to_string_lossy().into_owned())];
     match w.os {
@@ -259,7 +276,7 @@ pub fn plan(w: &Where) -> Result<Vec<Step>, String> {
                 if !is_duckys_machine(name) {
                     return Err(format!("{name} is not Ducky's machine"));
                 }
-                steps.push(Step::Run { program: podman_exe.clone(), args: vec![s("machine"), s("rm"), s("-f"), name.clone()], env: windows_machine_env(&w.app_data) });
+                steps.push(Step::Run { program: podman()?, args: vec![s("machine"), s("rm"), s("-f"), name.clone()], env: windows_machine_env(&w.app_data) });
             }
             if let Some(name) = &w.k8s_machine {
                 if !is_duckys_cluster(name) {
@@ -274,7 +291,7 @@ pub fn plan(w: &Where) -> Result<Vec<Step>, String> {
                     (s("XDG_DATA_HOME"), at("data")),
                     (s("APPDATA"), at("appdata")),
                 ];
-                steps.push(Step::Run { program: podman_exe, args: vec![s("machine"), s("rm"), s("-f"), name.clone()], env });
+                steps.push(Step::Run { program: podman()?, args: vec![s("machine"), s("rm"), s("-f"), name.clone()], env });
             }
         }
         Os::MacOs => {
@@ -399,6 +416,7 @@ mod tests {
         Where {
             os: Os::Windows,
             tools_root: PathBuf::from("C:/Ducky/tools"),
+            podman: Some(PathBuf::from("C:/Ducky/tools/podman-5.4.2/usr/bin/podman.exe")),
             app_data: PathBuf::from("C:/Ducky/data"),
             lima_home: PathBuf::from("C:/unused/.ducky-lima"),
             machine: Some("ducky-0123456789ab".into()),
@@ -412,6 +430,7 @@ mod tests {
         Where {
             os: Os::MacOs,
             tools_root: PathBuf::from("/t"),
+            podman: None,
             app_data: PathBuf::from("/u/Library/Application Support/UEFN-Ducky"),
             lima_home: PathBuf::from("/u/.ducky-lima"),
             machine: Some("ducky-0123456789ab".into()),
@@ -598,6 +617,72 @@ mod tests {
             assert!(env.contains(&(key.to_string(), at(sub))), "{key}");
         }
         assert!(env.iter().all(|(k, _)| k != "XDG_CONFIG_HOME"), "ignored on Windows");
+    }
+
+    /// A throwaway app data and tools root.
+    fn roots(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("ducky-uninstall-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (app, tools) = (base.join("data"), base.join("tools"));
+        std::fs::create_dir_all(windows_data(&app)).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        (base, app, tools)
+    }
+
+    fn program(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"exe").unwrap();
+    }
+
+    #[test]
+    fn the_removal_uses_the_saved_podman() {
+        let (base, app, tools) = roots("saved");
+        let real = tools.join("podman-5.4.2").join("usr").join("bin").join("podman.exe");
+        program(&real);
+        program(&tools.join("podman").join("podman.exe"));
+        std::fs::write(windows_data(&app).join("podman-exe"), format!("{}\r\n", real.display())).unwrap();
+        assert_eq!(windows_podman(&app, &tools), Some(real.clone()), "the saved one wins over the tools folder's");
+        let mut w = win();
+        w.podman = windows_podman(&app, &tools);
+        let Step::Run { program, .. } = &plan(&w).unwrap()[0] else { panic!() };
+        assert_eq!(program, &real);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn no_saved_path_falls_back_to_the_tools_folder() {
+        let (base, app, tools) = roots("fallback");
+        assert_eq!(windows_podman(&app, &tools), None, "neither is there");
+        let fallback = tools.join("podman").join("podman.exe");
+        program(&fallback);
+        assert_eq!(windows_podman(&app, &tools), Some(fallback.clone()));
+        // A saved path whose program is gone, or an empty file: the tools folder's.
+        std::fs::write(windows_data(&app).join("podman-exe"), tools.join("podman-9").join("podman.exe").display().to_string()).unwrap();
+        assert_eq!(windows_podman(&app, &tools), Some(fallback.clone()));
+        std::fs::write(windows_data(&app).join("podman-exe"), "  \n").unwrap();
+        assert_eq!(windows_podman(&app, &tools), Some(fallback));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_missing_podman_refuses_and_keeps_the_folders() {
+        for (machine, k8s) in [(Some("uefn-ducky-1a2b3c4d"), None), (None, Some("uefn-ducky-1a2b3c4d-k8s"))] {
+            let mut w = win();
+            w.podman = None;
+            w.machine = machine.map(String::from);
+            w.k8s_machine = k8s.map(String::from);
+            assert_eq!(plan(&w).unwrap_err(), PODMAN_MISSING);
+            let touched = RefCell::new(0);
+            let out = remove_everything(&w, &Blockers::default(), |_, _, _| { *touched.borrow_mut() += 1; Ok(()) }, |_| { *touched.borrow_mut() += 1; Ok(()) });
+            assert_eq!(out.unwrap_err(), PODMAN_MISSING);
+            assert_eq!(*touched.borrow(), 0, "no machine rm, so no folder goes");
+        }
+        // No machine kept: nothing needs Podman, only Ducky's own folders go.
+        let mut w = win();
+        w.podman = None;
+        w.machine = None;
+        w.k8s_machine = None;
+        assert!(plan(&w).unwrap().iter().all(|s| matches!(s, Step::RemoveDir(_))));
     }
 
     #[test]

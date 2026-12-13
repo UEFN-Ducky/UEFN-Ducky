@@ -253,6 +253,8 @@ pub struct VmState {
 pub struct VmFacts {
     pub os: crate::sandbox::vm::uninstall::Os,
     pub tools_root: std::path::PathBuf,
+    /// Windows: `uninstall::windows_podman`, None when missing.
+    pub podman: Option<std::path::PathBuf>,
     pub app_data: std::path::PathBuf,
     pub lima_home: std::path::PathBuf,
     pub machine: Result<Option<VmState>, String>,
@@ -290,6 +292,7 @@ pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, cra
     let w = Where {
         os: facts.os,
         tools_root: facts.tools_root.clone(),
+        podman: facts.podman.clone(),
         app_data: facts.app_data.clone(),
         lima_home: facts.lima_home.clone(),
         machine,
@@ -351,8 +354,10 @@ fn inspect_running(json: &str) -> Result<bool, String> {
 
 /// A Podman machine (Windows): its state, and while it runs its containers and volumes.
 /// A kept name the engine doesn't know is an unread fact, not "gone".
-fn podman_vm(podman: &std::path::Path, env: &[(String, String)], name: Result<Option<String>, String>) -> Result<Option<VmState>, String> {
+/// A kept name with no Podman to ask is an unread fact (`PODMAN_MISSING`).
+fn podman_vm(podman: Option<&std::path::Path>, env: &[(String, String)], name: Result<Option<String>, String>) -> Result<Option<VmState>, String> {
     let Some(name) = name? else { return Ok(None) };
+    let podman = podman.ok_or(crate::sandbox::vm::uninstall::PODMAN_MISSING)?;
     let running = inspect_running(&read_program(podman, &["machine", "inspect", &name], env)?)?;
     let mut vm = VmState { name, running, containers: 0, volumes: Vec::new() };
     if running {
@@ -393,9 +398,10 @@ fn read_vm_facts() -> VmFacts {
         Os::Linux
     };
     let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let mut podman = None;
     let (machine, k8s_machine) = match os {
         Os::Windows => {
-            let podman = tools_root.join("podman").join("podman.exe");
+            podman = crate::sandbox::vm::uninstall::windows_podman(&app_data, &tools_root);
             // The profile `uninstall::plan` removes it with (`windows::machine_env`).
             let env = crate::sandbox::vm::uninstall::windows_machine_env(&app_data);
             let k8s = app_data.join("vm").join("k8s");
@@ -403,8 +409,8 @@ fn read_vm_facts() -> VmFacts {
                 [("USERPROFILE", "home"), ("HOME", "home"), ("XDG_DATA_HOME", "data"), ("APPDATA", "appdata")].iter().map(|(k, sub)| (k.to_string(), s(&k8s.join(sub)))).collect();
             // The names `vm::windows::machine_name` / `vm::cluster::machine_name` keep; read, never
             // made (those functions write a new name when none is kept).
-            let main = podman_vm(&podman, &env, kept_name(&crate::sandbox::vm::uninstall::windows_data(&app_data).join("machine-name")));
-            (main, podman_vm(&podman, &k8s_env, kept_name(&k8s.join("machine-name"))))
+            let main = podman_vm(podman.as_deref(), &env, kept_name(&crate::sandbox::vm::uninstall::windows_data(&app_data).join("machine-name")));
+            (main, podman_vm(podman.as_deref(), &k8s_env, kept_name(&k8s.join("machine-name"))))
         }
         Os::MacOs => {
             let limactl = tools_root.join("lima").join("bin").join("limactl");
@@ -418,7 +424,7 @@ fn read_vm_facts() -> VmFacts {
         // No machine: the engine is the host's own Podman.
         Os::Linux => (Ok(None), Ok(None)),
     };
-    VmFacts { os, tools_root, app_data, lima_home, machine, k8s_machine }
+    VmFacts { os, tools_root, podman, app_data, lima_home, machine, k8s_machine }
 }
 
 /// `--remove-sandbox-vm`: remove Ducky's sandbox VM unless something stands in the way. Prints
@@ -726,6 +732,7 @@ mod tests {
         VmFacts {
             os: Os::Windows,
             tools_root: PathBuf::from("C:/D/tools/sandbox"),
+            podman: Some(PathBuf::from("C:/D/tools/sandbox/podman-5.4.2/usr/bin/podman.exe")),
             app_data: PathBuf::from("C:/D"),
             lima_home: PathBuf::from("C:/u/.ducky-lima"),
             machine,
@@ -801,6 +808,9 @@ mod tests {
         assert_eq!(inspect_running(r#"[{"State":"running"}]"#), Ok(true));
         assert_eq!(inspect_running(r#"[{"State":"stopped"}]"#), Ok(false));
         assert!(inspect_running("[]").is_err(), "no state is an unread fact");
+        // A kept machine with no Podman to ask: unread (so refused); no machine: nothing to ask.
+        assert_eq!(podman_vm(None, &[], Ok(Some("uefn-ducky-1a2b3c4d".into()))), Err(uninstall::PODMAN_MISSING.to_string()));
+        assert_eq!(podman_vm(None, &[], Ok(None)), Ok(None));
         let dir = std::env::temp_dir().join(format!("ducky-cli-kept-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(kept_name(&dir.join("absent")), Ok(None));
