@@ -337,8 +337,8 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             "sandbox_service_action" | "sandbox_build_start" | "sandbox_image_transfer" | "sandbox_kube_action" => match service_change(name, &args) {
                 // The one checked path: no change starts around `submit`'s checks.
                 Ok(change) => {
-                    use crate::sandbox::project_services::{checks, operations, submit};
-                    tokio::task::spawn_blocking(move || submit_answer(submit(operations(), checks(), change)))
+                    use crate::sandbox::project_services;
+                    tokio::task::spawn_blocking(move || submit_answer(project_services::submit(project_services::operations(), project_services::checks(), change)))
                         .await
                         .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
                 }
@@ -974,7 +974,7 @@ mod tests {
     #[test]
     fn inspect_uses_the_shared_engine() {
         assert!(body_of("inspect_answer").contains("project_services::inspect_engine()"));
-        assert!(body_of("builtin").contains("submit(operations(), checks(), change)"), "service changes take the checked path");
+        assert!(body_of("builtin").contains("project_services::submit(project_services::operations(), project_services::checks(), change)"), "service changes take the checked path");
         for name in ["sandbox_inspect", "sandbox_files", "sandbox_copy_out", "sandbox_service_action", "sandbox_kube_action"] {
             assert!(SERVED.contains(&name), "{name}");
         }
