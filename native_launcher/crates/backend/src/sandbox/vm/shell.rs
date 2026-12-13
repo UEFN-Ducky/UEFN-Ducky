@@ -96,26 +96,43 @@ pub fn from_work_in_box(command: &str) -> String {
     format!("cd -- {} && {command}", crate::terminals::session::sh_quote(&format!("{BOX_ROOT}/work")))
 }
 
-/// What `sandbox_setup` installs in the box for a runtime: apt packages, or what to say.
-pub fn setup_packages(runtime: &str) -> Result<Vec<&'static str>, String> {
+/// The box's package manager (`"apt"`, `"dnf"`, `"apk"`) from the sandbox's chosen OS (OS6);
+/// no choice or an unknown one is apt.
+pub fn packages_kind(conv_id: &str) -> &'static str {
+    super::image::box_os(&crate::sandbox::walls::level::chosen_os(conv_id)).map_or("apt", |os| os.packages)
+}
+
+/// What `sandbox_setup` installs in the box for a runtime with package manager `packages`
+/// (`"apt"`, `"dnf"`, `"apk"`; anything else is apt), or what to say.
+pub fn setup_packages(runtime: &str, packages: &str) -> Result<Vec<&'static str>, String> {
     match runtime.trim().to_ascii_lowercase().as_str() {
         "node" | "nodejs" => Ok(vec!["nodejs", "npm"]),
-        "python" | "python3" => Ok(vec!["python3", "python3-venv", "python3-pip"]),
+        "python" | "python3" => Ok(match packages {
+            "dnf" => vec!["python3", "python3-pip"],
+            "apk" => vec!["python3", "py3-pip"],
+            _ => vec!["python3", "python3-venv", "python3-pip"],
+        }),
         "git" => Ok(Vec::new()), // already in the box image
         "uv" => Err(USE_PIP.into()),
         other => Err(format!("Ducky can't set up '{other}' in a VM sandbox.")),
     }
 }
 
-/// `podman exec -u 0 <box> apt-get install -y <packages>`; `None` when nothing is needed.
-pub fn setup_argv(conv_id: &str, packages: &[&str]) -> Option<Vec<String>> {
-    if packages.is_empty() {
+/// `podman exec -u 0 <box> <install> <names>` with the box's package manager:
+/// `apt-get install -y`, `dnf install -y` or `apk add --no-cache`. `None` when nothing is needed.
+pub fn setup_argv(conv_id: &str, packages_kind: &str, names: &[&str]) -> Option<Vec<String>> {
+    if names.is_empty() {
         return None;
     }
+    let install: &[&str] = match packages_kind {
+        "dnf" => &["dnf", "install", "-y"],
+        "apk" => &["apk", "add", "--no-cache"],
+        _ => &["apt-get", "install", "-y"],
+    };
     let mut argv: Vec<String> =
         ["podman", "exec", "-u", "0"].iter().map(|s| s.to_string()).chain([box_name(conv_id)]).collect();
-    argv.extend(["apt-get", "install", "-y"].iter().map(|s| s.to_string()));
-    argv.extend(packages.iter().map(|p| p.to_string()));
+    argv.extend(install.iter().map(|s| s.to_string()));
+    argv.extend(names.iter().map(|p| p.to_string()));
     Some(argv)
 }
 
@@ -193,11 +210,41 @@ mod tests {
 
     #[test]
     fn setup_maps_runtimes_to_apt_packages() {
-        assert_eq!(setup_packages("node").unwrap(), ["nodejs", "npm"]);
-        assert_eq!(setup_packages("python").unwrap(), ["python3", "python3-venv", "python3-pip"]);
-        assert!(setup_packages("git").unwrap().is_empty());
-        assert_eq!(setup_packages("uv").unwrap_err(), USE_PIP);
-        assert_eq!(setup_argv("chat-1", &["nodejs", "npm"]).unwrap(), ["podman", "exec", "-u", "0", "ducky-chat-1", "apt-get", "install", "-y", "nodejs", "npm"]);
-        assert_eq!(setup_argv("chat-1", &[]), None);
+        assert_eq!(setup_packages("node", "apt").unwrap(), ["nodejs", "npm"]);
+        assert_eq!(setup_packages("python", "apt").unwrap(), ["python3", "python3-venv", "python3-pip"]);
+        assert!(setup_packages("git", "apt").unwrap().is_empty());
+        assert_eq!(setup_packages("uv", "apt").unwrap_err(), USE_PIP);
+        assert_eq!(setup_argv("chat-1", "apt", &["nodejs", "npm"]).unwrap(), ["podman", "exec", "-u", "0", "ducky-chat-1", "apt-get", "install", "-y", "nodejs", "npm"]);
+        assert_eq!(setup_argv("chat-1", "apt", &[]), None);
+    }
+
+    #[test]
+    fn fedora_installs_with_dnf() {
+        let kind = super::super::image::box_os("fedora").unwrap().packages;
+        assert_eq!(kind, "dnf");
+        let names = setup_packages("python", kind).unwrap();
+        assert_eq!(setup_argv("c1", kind, &names).unwrap(), ["podman", "exec", "-u", "0", "ducky-c1", "dnf", "install", "-y", "python3", "python3-pip"]);
+        assert_eq!(setup_packages("node", kind).unwrap(), ["nodejs", "npm"]);
+    }
+
+    #[test]
+    fn alpine_installs_with_apk() {
+        let kind = super::super::image::box_os("alpine").unwrap().packages;
+        assert_eq!(kind, "apk");
+        let names = setup_packages("python", kind).unwrap();
+        assert_eq!(setup_argv("c1", kind, &names).unwrap(), ["podman", "exec", "-u", "0", "ducky-c1", "apk", "add", "--no-cache", "python3", "py3-pip"]);
+        assert_eq!(setup_packages("node", kind).unwrap(), ["nodejs", "npm"]);
+    }
+
+    #[test]
+    fn debian_and_ubuntu_install_with_apt() {
+        for id in ["debian", "ubuntu", ""] {
+            let kind = super::super::image::box_os(id).unwrap().packages;
+            assert_eq!(kind, "apt", "{id}");
+            let names = setup_packages("python", kind).unwrap();
+            assert_eq!(setup_argv("c1", kind, &names).unwrap()[5..8], ["apt-get", "install", "-y"]);
+        }
+        assert_eq!(setup_argv("c1", "zypper", &["x"]).unwrap()[5], "apt-get", "unknown is apt");
+        assert_eq!(packages_kind("chat-with-no-choice-saved"), "apt");
     }
 }

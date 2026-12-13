@@ -37,12 +37,23 @@ pub struct WallsLink {
     pub vm_box: fn(conv_id: &str, sandbox: &Path) -> Result<crate::sandbox::vm::guest::BoxReady, String>,
 }
 
+/// One sandbox's level (OS6): a sandbox that chose a Linux box gets `level_for(owner)`; with no
+/// choice saved the PC's level from the link, exactly as before.
+pub fn sandbox_level(link_level: impl FnOnce() -> walls::Level, chosen: &str, chosen_level: impl FnOnce() -> walls::Level) -> walls::Level {
+    if chosen.is_empty() { link_level() } else { chosen_level() }
+}
+
+fn level_of(link: WallsLink, owner: &str) -> walls::Level {
+    let chosen = if owner.is_empty() { String::new() } else { walls::level::chosen_os(owner) };
+    sandbox_level(link.level, &chosen, || walls::level::level_for(owner).to_select())
+}
+
 /// `Vm` mode, a terminal in a sandbox folder: `podman exec` into the chat's box (S6.5).
 /// `None` = not a VM sandbox terminal, start it the usual way.
 fn vm_start(label: &str, caller: &[(String, String)], workdir: &Path, link: Option<WallsLink>) -> Option<Result<Vec<String>, String>> {
     let link = link?;
     let owner = crate::sandbox::paths::owner_of(workdir);
-    if owner.is_empty() || (link.level)() != walls::Level::Vm {
+    if owner.is_empty() || level_of(link, &owner) != walls::Level::Vm {
         return None;
     }
     let sandbox = match crate::sandbox::paths::sandbox_dir(&owner, false) {
@@ -132,7 +143,8 @@ fn walled_launch(
     let mut keep: Vec<String> = caller.iter().map(|(name, _)| name.clone()).collect();
     keep.extend(added.iter().map(|(name, _)| name.clone()));
     // A `NO_LETTER` refusal comes back here as `Err`: the terminal doesn't open.
-    let wrapped = walled_start(&argv, workdir, &(link.level)(), |argv| (link.wrap)(workdir, argv, &keep))?;
+    let level = level_of(link, &crate::sandbox::paths::owner_of(workdir));
+    let wrapped = walled_start(&argv, workdir, &level, |argv| (link.wrap)(workdir, argv, &keep))?;
     env.extend(added);
     match wrapped {
         None => Ok(plain(argv, env)),
@@ -283,7 +295,8 @@ pub fn walled_shell_extra(sh: bool, why: Option<&str>) -> Value {
 
 /// Whether a terminal in `workdir` would start inside native walls (cheap: path + level).
 fn walls_hold(workdir: &Path) -> bool {
-    WALLS.get().is_some_and(|link| (link.level)() == walls::Level::Native) && !crate::sandbox::paths::owner_of(workdir).is_empty()
+    let owner = crate::sandbox::paths::owner_of(workdir);
+    !owner.is_empty() && WALLS.get().is_some_and(|link| level_of(*link, &owner) == walls::Level::Native)
 }
 
 /// A walled shell that ended at once with the helper's [`WALLS_EXIT`]: the walls failed,
@@ -1691,6 +1704,22 @@ mod tests {
         mgr.kill(&api, opened["session_id"].as_str().unwrap(), false);
         assert_eq!(HELD.load(Ordering::SeqCst), 0, "let go with the session");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_terminal_of_a_sandbox_set_to_linux_opens_in_its_box() {
+        use super::sandbox_level;
+        // No choice saved: the PC's level, as before (the chosen level is never asked).
+        assert_eq!(sandbox_level(native, "", || panic!("no choice, no lookup")), walls::Level::Native);
+        // Chose fedora on a PC with native walls: its own level (the VM), not the PC's.
+        assert_eq!(sandbox_level(native, "fedora", vm), walls::Level::Vm);
+        // And a Vm level opens the box's bash through shell::terminal.
+        let sbx = SandboxWork::new();
+        let owner = crate::sandbox::paths::owner_of(&sbx.1);
+        let sandbox = crate::sandbox::paths::sandbox_dir(&owner, false).unwrap();
+        let argv = crate::sandbox::vm::shell::terminal(&owner, &sandbox, &sbx.1, "bash", &[], || Ok(crate::sandbox::vm::guest::BoxReady::Ready(format!("ducky-{owner}")))).unwrap();
+        assert_eq!(argv[..2], words(&["podman", "exec"]));
+        assert_eq!(argv[argv.len() - 3..], [format!("ducky-{owner}"), "bash".into(), "-l".into()]);
     }
 
     #[test]
