@@ -4,11 +4,16 @@
 //! Pure: the caller passes the real profile (never the sandbox's redirected one), the
 //! sandbox's PATH, the folders the probes found (`available_tools_policy`, S1.4, S1.7,
 //! S1.8: Ducky's `tools\sandbox`, a C toolchain) and an `exists` check.
+//!
+//! Windows grants nothing inside the profile (S1.18c): a toolchain there only runs walled when
+//! the rules list the user folder, which the person ruled out. Walled programs use Ducky's own
+//! copies under the tools root (passed in `found`) and PATH folders outside the profile.
 
 use super::Os;
 use std::path::{Path, PathBuf};
 
-/// The person's real profile folders (`%APPDATA%` / `%LOCALAPPDATA%` only on Windows).
+/// The person's real profile folders (`%APPDATA%` / `%LOCALAPPDATA%` only on Windows, where
+/// nothing inside any of the three is granted).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Profile {
     pub home: PathBuf,
@@ -16,11 +21,6 @@ pub struct Profile {
     pub local_appdata: Option<PathBuf>,
 }
 
-const WINDOWS_HOME: &[&str] = &[
-    ".rustup", ".cargo/bin", ".pyenv", ".bun/bin", ".deno/bin", ".jdks", ".dotnet", "go/bin", "scoop/shims", "scoop/apps",
-];
-const WINDOWS_APPDATA: &[&str] = &["nvm", "npm"];
-const WINDOWS_LOCAL_APPDATA: &[&str] = &["Programs/Python", "pnpm", "Volta", "fnm_multishells", "Microsoft/WindowsApps"];
 const UNIX_HOME: &[&str] = &[
     ".rustup", ".cargo/bin", ".nvm", ".volta", ".local/share/fnm", ".pyenv", ".bun/bin", ".deno/bin", ".local/bin", "go/bin",
     ".sdkman/candidates",
@@ -42,18 +42,13 @@ fn key(os: Os, p: &Path) -> PathBuf {
     }
 }
 
-/// The known toolchain homes for `os` (whether or not they exist).
+/// The known toolchain homes for `os` (whether or not they exist); none on Windows.
 pub fn known_homes(os: Os, profile: &Profile) -> Vec<PathBuf> {
     let at = |base: Option<&PathBuf>, rels: &[&str]| -> Vec<PathBuf> {
         base.map(|b| rels.iter().map(|r| under(b, r)).collect()).unwrap_or_default()
     };
     match os {
-        Os::Windows => [
-            at(Some(&profile.home), WINDOWS_HOME),
-            at(profile.appdata.as_ref(), WINDOWS_APPDATA),
-            at(profile.local_appdata.as_ref(), WINDOWS_LOCAL_APPDATA),
-        ]
-        .concat(),
+        Os::Windows => Vec::new(),
         Os::Mac => [at(Some(&profile.home), UNIX_HOME), MAC_SYSTEM.iter().map(PathBuf::from).collect()].concat(),
         Os::Linux => at(Some(&profile.home), UNIX_HOME),
     }
@@ -61,7 +56,8 @@ pub fn known_homes(os: Os, profile: &Profile) -> Vec<PathBuf> {
 
 /// The read-only toolchain grants: existing `path` entries outside every sandbox, the
 /// known homes that exist, and `found`; sorted, without duplicates or folders inside
-/// another grant. Never the home folder, a drive root, a login folder or a folder holding one.
+/// another grant. Never the home folder, a drive root, a login folder or a folder holding one;
+/// on Windows nothing inside the profile at all.
 pub fn toolchain_grants(
     os: Os,
     path: &[PathBuf],
@@ -73,10 +69,20 @@ pub fn toolchain_grants(
     let home = key(os, &profile.home);
     let logins: Vec<PathBuf> = LOGIN_FOLDERS.iter().map(|l| key(os, &under(&profile.home, l))).collect();
     let sandboxes: Vec<PathBuf> = sandboxes.iter().map(|s| key(os, s)).collect();
+    let profile_folders: Vec<PathBuf> = match os {
+        Os::Windows => [Some(&profile.home), profile.appdata.as_ref(), profile.local_appdata.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| key(os, p))
+            .collect(),
+        _ => Vec::new(),
+    };
     let safe = |p: &PathBuf| {
         let k = key(os, p);
         k.parent().is_some()
             && !home.starts_with(&k)
+            && !profile_folders.iter().any(|f| k.starts_with(f))
             && !logins.iter().any(|l| l.starts_with(&k))
             && !sandboxes.iter().any(|s| k.starts_with(s))
     };
@@ -133,13 +139,8 @@ mod tests {
     fn known_homes_are_added_per_os() {
         let p = profile();
         let all = |_: &Path| true;
-        let win = toolchain_grants(Os::Windows, &[], &p, &[], &[], all);
-        assert!(win.contains(&under(&p.home, ".rustup")));
-        assert!(win.contains(&under(&p.home, ".cargo/bin")));
-        assert!(!win.contains(&under(&p.home, ".cargo")));
-        assert!(win.contains(&under(p.appdata.as_ref().unwrap(), "nvm")));
-        assert!(win.contains(&under(p.local_appdata.as_ref().unwrap(), "Microsoft/WindowsApps")));
-        assert!(!win.contains(&under(&p.home, ".nvm")));
+        assert!(known_homes(Os::Windows, &p).is_empty());
+        assert!(toolchain_grants(Os::Windows, &[], &p, &[], &[], all).is_empty());
         let mac = toolchain_grants(Os::Mac, &[], &p, &[], &[], all);
         assert!(mac.contains(&under(&p.home, ".nvm")));
         assert!(mac.contains(&PathBuf::from("/opt/homebrew")));
@@ -149,6 +150,24 @@ mod tests {
         // Only those that exist.
         let rustup = under(&p.home, ".rustup");
         assert_eq!(toolchain_grants(Os::Linux, &[], &p, &[], &[], |x| x == rustup.as_path()), [rustup.clone()]);
+    }
+
+    #[test]
+    fn on_windows_nothing_under_the_profile_is_granted() {
+        let p = profile();
+        let rustup = under(&p.home, ".rustup/toolchains/stable");
+        let cargo_bin = under(&p.home, ".cargo/bin");
+        let node = under(p.local_appdata.as_ref().unwrap(), "UEFN-Ducky/tools/sandbox/node");
+        let npm = under(p.appdata.as_ref().unwrap(), "npm");
+        let tools = under(&root(), "ProgramData/UEFN-Ducky-S-1-5-21-1/tools/node");
+        let system = under(&root(), "Windows/System32");
+        let g = toolchain_grants(Os::Windows, &[cargo_bin, npm, system.clone()], &p, &[rustup, node, tools.clone()], &[], |_| true);
+        assert_eq!(g, [tools, system]);
+        // Case does not sneak a profile folder past the check.
+        let shouty = PathBuf::from(under(&p.home, ".rustup").to_string_lossy().to_uppercase());
+        assert!(toolchain_grants(Os::Windows, &[shouty], &p, &[], &[], |_| true).is_empty());
+        // macOS and Linux keep their homes.
+        assert!(toolchain_grants(Os::Linux, &[], &p, &[], &[], |_| true).contains(&under(&p.home, ".cargo/bin")));
     }
 
     #[test]
