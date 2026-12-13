@@ -19,7 +19,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -291,6 +291,8 @@ pub fn origin_addr(origin: &str) -> Option<SocketAddr> {
 type Roots = Arc<Mutex<Vec<PathBuf>>>;
 /// The remote sign-in, once this port owns it ([`Server::own_remote_auth`]).
 type RemoteSlot = Arc<Mutex<Option<Arc<remote::Auth>>>>;
+/// The local secret a request from this PC must carry, once [`Server::require_secret`] set it.
+type SecretSlot = Arc<Mutex<Option<String>>>;
 
 /// A running UI server.
 pub struct Server {
@@ -300,6 +302,7 @@ pub struct Server {
     stop: Arc<AtomicBool>,
     roots: Roots,
     remote: RemoteSlot,
+    secret: SecretSlot,
 }
 
 /// What one connection needs to route its request.
@@ -309,6 +312,7 @@ struct Routes {
     rust: Arc<Gate>,
     rust_paths: &'static [&'static str],
     remote: Option<Arc<remote::Auth>>,
+    secret: Option<String>,
 }
 
 impl Server {
@@ -356,21 +360,37 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let roots: Roots = Arc::new(Mutex::new(vec![root]));
         let remote: RemoteSlot = Arc::new(Mutex::new(Some(Arc::new(remote::Auth::new(app_data_dir())))));
-        let (g, rs, s, r, rm) = (gate.clone(), rust.clone(), stop.clone(), roots.clone(), remote.clone());
+        let secret: SecretSlot = Arc::default();
+        let (g, rs, s, r, rm, sc) = (gate.clone(), rust.clone(), stop.clone(), roots.clone(), remote.clone(), secret.clone());
         thread::spawn(move || {
             for conn in listener.incoming() {
                 if s.load(Ordering::SeqCst) {
                     break;
                 }
                 if let Ok(stream) = conn {
-                    let routes = Routes { roots: r.lock().unwrap().clone(), gate: g.clone(), rust: rs.clone(), rust_paths, remote: rm.lock().unwrap().clone() };
+                    let routes = Routes {
+                        roots: r.lock().unwrap().clone(),
+                        gate: g.clone(),
+                        rust: rs.clone(),
+                        rust_paths,
+                        remote: rm.lock().unwrap().clone(),
+                        secret: sc.lock().unwrap().clone(),
+                    };
                     thread::spawn(move || {
                         let _ = handle(stream, &routes);
                     });
                 }
             }
         });
-        Server { addr, gate, rust, stop, roots, remote }
+        Server { addr, gate, rust, stop, roots, remote, secret }
+    }
+
+    /// From now on a request naming this PC as its Host gets a 401 unless it carries
+    /// `secret` ([`carries_secret`]); the UI build's own files need none. A sandbox that can
+    /// reach loopback must not inherit this port's trust (S2.5). The launcher passes
+    /// [`local_secret`]; a remote browser stays the sign-in's ([`remote`]).
+    pub fn require_secret(&self, secret: impl Into<String>) {
+        *self.secret.lock().unwrap() = Some(secret.into());
     }
 
     /// This port signs remote browsers in and refuses the ones it did not (`/__remote_login`,
@@ -493,6 +513,11 @@ fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
     };
     // A request that got this far past an owned remote sign-in was authorized by it.
     let to_rust = to_rust(routes.rust_paths, &head, routes.remote.is_some());
+    if let Some(secret) = &routes.secret {
+        if head.local && !carries_secret(&buf[..end], secret) && !is_static(routes, &head, to_rust) {
+            return respond(&mut client, 401, "text/plain", b"unauthorized", false);
+        }
+    }
     client.set_read_timeout(None)?;
     let mut signed_in = false;
     if let Some(auth) = &routes.remote {
@@ -502,7 +527,68 @@ fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
         let host = header(&buf[..end], "host").unwrap_or_default().trim().to_lowercase();
         signed_in = !head.local && auth.cookie_ok(header(&buf[..end], "cookie"), &host);
     }
-    route(client, routes, &head, &marked(&buf, end, signed_in, head.websocket), to_rust)
+    // A remote browser never holds the secret: a request its cookie signed in carries ours.
+    let vouch = routes.secret.as_deref().filter(|_| signed_in);
+    route(client, routes, &head, &marked(&buf, end, signed_in, head.websocket, vouch), to_rust)
+}
+
+/// The header a local caller sends the secret in ([`Server::require_secret`]).
+pub const SECRET_HEADER: &str = "x-ducky-local-secret";
+/// A websocket can't set headers: it offers the subprotocol `ducky-secret.<secret>`, and the
+/// endpoint answering it must echo that value back (a browser drops a socket whose offered
+/// protocol is not answered).
+pub const SECRET_PROTOCOL: &str = "ducky-secret.";
+
+/// `<app data>/run/local_secret`: this run's secret, for Ducky's other local callers (the
+/// MCP bridge, plugin hosts, the backend). Sandbox walls deny the folder.
+pub fn local_secret_path(app_data: &Path) -> PathBuf {
+    app_data.join("run").join("local_secret")
+}
+
+/// This process's secret: 32 random bytes as hex, made at the first call and written to
+/// [`local_secret_path`] then. Never a cookie: cookies ignore ports, so the window would
+/// send it to a sandbox's page on another port.
+/// ponytail: one secret per launcher run; a caller started before it re-reads the file on a 401.
+pub fn local_secret() -> &'static str {
+    static SECRET: OnceLock<String> = OnceLock::new();
+    SECRET.get_or_init(|| {
+        let mut bytes = [0u8; 32];
+        getrandom::getrandom(&mut bytes).expect("the OS random source");
+        let secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let _ = write_secret(&app_data_dir(), &secret);
+        secret
+    })
+}
+
+/// Write `secret` to [`local_secret_path`] (owner-only on macOS and Linux), whole or not at all.
+pub fn write_secret(app_data: &Path, secret: &str) -> io::Result<()> {
+    let path = local_secret_path(app_data);
+    std::fs::create_dir_all(app_data.join("run"))?;
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+    file.open(&tmp)?.write_all(secret.as_bytes())?;
+    std::fs::rename(&tmp, &path)
+}
+
+/// The secret a running Ducky wrote ([`local_secret`]), for a caller in another process.
+pub fn read_secret(app_data: &Path) -> Option<String> {
+    std::fs::read_to_string(local_secret_path(app_data)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// The request head carries `secret`: in [`SECRET_HEADER`], or offered as a websocket
+/// subprotocol ([`SECRET_PROTOCOL`]). Compared in constant time.
+pub fn carries_secret(raw: &[u8], secret: &str) -> bool {
+    let same = |given: &str| given.len() == secret.len() && given.bytes().zip(secret.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    let offered = |v: &str| v.split(',').filter_map(|p| p.trim().strip_prefix(SECRET_PROTOCOL)).any(same);
+    header(raw, SECRET_HEADER).is_some_and(same) || header(raw, "sec-websocket-protocol").is_some_and(offered)
+}
+
+/// A UI build file this port serves itself: the page must paint before it has any secret.
+fn is_static(routes: &Routes, head: &Head, to_rust: bool) -> bool {
+    !to_rust && !is_backend(head) && routes.roots.iter().any(|r| resolve_static(r, &head.path).is_some_and(|f| f.is_file()))
 }
 
 /// Set on a request from another Host whose remote cookie this port checked, so the Rust
@@ -513,10 +599,10 @@ pub const REMOTE_MARK: &str = "x-ducky-remote-signed-in";
 const KEEP_ALIVE_HEADERS: [&str; 3] = ["connection", "keep-alive", "proxy-connection"];
 
 /// The request with any [`REMOTE_MARK`] the browser sent dropped, and ours added when
-/// `signed_in`. A tunnel pipes the whole connection, so a kept-alive one would carry the
+/// `signed_in` (with the local secret `vouch` when one is required). A tunnel pipes the whole connection, so a kept-alive one would carry the
 /// browser's next request (a UI file) to the backend, which has none: every request but a
 /// websocket's says `Connection: close`, and the next one comes back to this port.
-fn marked(buf: &[u8], end: usize, signed_in: bool, websocket: bool) -> Vec<u8> {
+fn marked(buf: &[u8], end: usize, signed_in: bool, websocket: bool, vouch: Option<&str>) -> Vec<u8> {
     let head = String::from_utf8_lossy(&buf[..end - 2]);
     let mut out: String = head
         .split_inclusive("\r\n")
@@ -529,6 +615,9 @@ fn marked(buf: &[u8], end: usize, signed_in: bool, websocket: bool) -> Vec<u8> {
         .collect();
     if signed_in {
         out.push_str(&format!("{REMOTE_MARK}: 1\r\n"));
+    }
+    if let Some(secret) = vouch {
+        out.push_str(&format!("{SECRET_HEADER}: {secret}\r\n"));
     }
     if !websocket {
         out.push_str("Connection: close\r\n");
@@ -792,6 +881,7 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         302 => "Found",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -844,5 +934,69 @@ mod tests {
         // One method moving must not take the methods that start with its name.
         assert!(!routed(&paths, "/__panel_api/get_settings_schema"));
         assert!(!routed(&paths, "/__panel_api/") && !routed(&paths, "/__rs"));
+    }
+
+    /// A server on a free port serving `index.html`, holding no backend, wanting `secret`.
+    fn guarded(name: &str) -> Server {
+        let root = std::env::temp_dir().join(format!("ducky-secret-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("index.html"), "<!doctype html>").unwrap();
+        let server = Server::bind(0, root, Duration::ZERO).unwrap();
+        server.require_secret("s3cret");
+        server
+    }
+
+    /// The status line's code for `extra` headers sent to `path` as Host 127.0.0.1.
+    fn status(server: &Server, path: &str, extra: &str) -> u16 {
+        let mut c = TcpStream::connect(server.addr()).unwrap();
+        write!(c, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{extra}\r\n", server.addr().port()).unwrap();
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        out.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or(0)
+    }
+
+    #[test]
+    fn a_local_request_without_the_secret_is_refused() {
+        let server = guarded("refused");
+        assert_eq!(status(&server, "/__panel_api/sandbox_apps", ""), 401);
+        assert_eq!(status(&server, "/chat-attachments/a.png", ""), 401);
+        assert_eq!(status(&server, "/__panel_api/sandbox_apps", "X-Ducky-Local-Secret: s3cres\r\n"), 401);
+    }
+
+    #[test]
+    fn with_the_secret_it_passes() {
+        let server = guarded("passes");
+        // Past the guard: no backend is up, so the hold answers.
+        assert_eq!(status(&server, "/__panel_api/sandbox_apps", "X-Ducky-Local-Secret: s3cret\r\n"), 503);
+    }
+
+    #[test]
+    fn static_files_need_none() {
+        let server = guarded("static");
+        assert_eq!(status(&server, "/", ""), 200);
+        assert_eq!(status(&server, "/index.html", ""), 200);
+    }
+
+    #[test]
+    fn a_websocket_carries_it_as_a_protocol() {
+        let server = guarded("websocket");
+        let ws = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+        assert_eq!(status(&server, "/__terminal_ws", ws), 401);
+        assert_eq!(status(&server, "/__terminal_ws", &format!("{ws}Sec-WebSocket-Protocol: chat, ducky-secret.s3cret\r\n")), 503);
+    }
+
+    #[test]
+    fn a_signed_in_remote_request_reaches_the_backend_with_the_secret() {
+        let raw = b"GET /__panel_api/x HTTP/1.1\r\nHost: pc.example\r\n\r\n";
+        let out = String::from_utf8(marked(raw, raw.len(), true, false, Some("s3cret"))).unwrap();
+        assert!(carries_secret(out.as_bytes(), "s3cret"));
+        assert!(!carries_secret(&marked(raw, raw.len(), false, false, None), "s3cret"));
+    }
+
+    #[test]
+    fn the_secret_file_holds_what_was_written() {
+        let dir = std::env::temp_dir().join(format!("ducky-secret-file-{}", std::process::id()));
+        write_secret(&dir, "abc123").unwrap();
+        assert_eq!(read_secret(&dir).as_deref(), Some("abc123"));
     }
 }

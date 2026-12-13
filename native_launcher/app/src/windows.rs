@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 use shim::NativeOp;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
-use webview2_com::{take_pwstr, ContextMenuRequestedEventHandler, ExecuteScriptCompletedHandler};
+use webview2_com::{take_pwstr, ContextMenuRequestedEventHandler, ExecuteScriptCompletedHandler, WebResourceRequestedEventHandler};
 use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -111,6 +111,7 @@ fn open_extra(wid: &str, data: &Value) {
         hit: Default::default(),
         on_painted: Some(Box::new(move |_ok, hwnd| {
             if let Some(wv) = window::win::webview(hwnd) {
+                let _ = send_local_secret(&wv);
                 let _ = hook_page(&wv, Some(key.clone()));
                 with(|u| u.extras.by_wid.get_mut(&key).map(|e| e.webview = Some(wv.clone())));
                 unsafe {
@@ -421,6 +422,7 @@ pub(super) fn create_main() -> windows::core::Result<HWND> {
         hit: Default::default(),
         on_painted: Some(Box::new(|_ok, hwnd| {
             if let Some(wv) = window::win::webview(hwnd) {
+                let _ = send_local_secret(&wv);
                 let _ = on_page_host(wv);
             }
         })),
@@ -443,6 +445,37 @@ pub(super) fn create_main() -> windows::core::Result<HWND> {
         });
     }
     Ok(hwnd)
+}
+
+/// Every request the page makes to Ducky's own origin (the UI port) carries the local
+/// secret (`server::SECRET_HEADER`, S2.5), added here and nowhere else: never a cookie,
+/// which ignores ports and would reach a sandbox's page on another port.
+fn send_local_secret(webview: &ICoreWebView2) -> windows::core::Result<()> {
+    let secret = HSTRING::from(server::local_secret());
+    unsafe {
+        for filter in [w!("http://127.0.0.1:*"), w!("http://localhost:*")] {
+            webview.AddWebResourceRequestedFilter(filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+        }
+        let requested = WebResourceRequestedEventHandler::create(Box::new(move |_, args: Option<ICoreWebView2WebResourceRequestedEventArgs>| {
+            let Some(a) = args else { return Ok(()) };
+            let req = a.Request()?;
+            let mut uri = PWSTR::null();
+            req.Uri(&mut uri)?;
+            if is_own_origin(&take_pwstr(uri), super::ui_port()) {
+                req.Headers()?.SetHeader(&HSTRING::from(server::SECRET_HEADER), &secret)?;
+            }
+            Ok(())
+        }));
+        let mut token = Default::default();
+        webview.add_WebResourceRequested(&requested, &mut token)?;
+    }
+    Ok(())
+}
+
+/// `url` is on this PC's UI port (0: not known yet, so nothing is).
+fn is_own_origin(url: &str, port: u16) -> bool {
+    let rest = ["http://127.0.0.1:", "http://localhost:"].iter().find_map(|p| url.get(..p.len()).filter(|h| h.eq_ignore_ascii_case(p)).map(|_| &url[p.len()..]));
+    port != 0 && rest.is_some_and(|r| r.split(['/', '?', '#']).next() == Some(port.to_string().as_str()))
 }
 
 const TRIM_TIMER: usize = 0x7d1;
@@ -730,6 +763,16 @@ mod tests {
         // WebView2 brought its own spelling rows: nothing to add.
         let with_fixes = [cmd("spellcheck", "read", 1), cmd("addToDictionary", "Add to dictionary", 2)];
         assert_eq!(misspelled_word(&with_fixes, "reda"), None);
+    }
+
+    #[test]
+    fn the_secret_goes_to_the_ui_port_only() {
+        assert!(is_own_origin("http://127.0.0.1:4199/__panel_api/x", 4199));
+        assert!(is_own_origin("http://localhost:4199", 4199));
+        assert!(!is_own_origin("http://127.0.0.1:41990/", 4199), "another port that starts the same");
+        assert!(!is_own_origin("http://127.0.0.1:8080/", 4199), "a sandbox's page");
+        assert!(!is_own_origin("https://uefnducky.org/", 4199));
+        assert!(!is_own_origin("http://127.0.0.1:4199/", 0));
     }
 
     #[test]

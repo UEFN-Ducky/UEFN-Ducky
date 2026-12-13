@@ -15,7 +15,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -162,6 +162,33 @@ pub const REMOTE_MARK: &str = "x-ducky-remote-signed-in";
 /// This PC, or a phone or website the page's server signed in ([`REMOTE_MARK`]).
 fn signed_in(headers: &HeaderMap) -> bool {
     host_is_local(headers) || headers.contains_key(REMOTE_MARK)
+}
+
+/// The header Ducky's own callers send the launcher's local secret in (`server::SECRET_HEADER`),
+/// or a websocket's offered subprotocol `ducky-secret.<secret>` (`server::SECRET_PROTOCOL`).
+pub const SECRET_HEADER: &str = "x-ducky-local-secret";
+const SECRET_PROTOCOL: &str = "ducky-secret.";
+
+static LOCAL_SECRET: OnceLock<String> = OnceLock::new();
+
+/// From now on every panel call, poll and publish must carry `secret` (`<app data>/run/local_secret`,
+/// which the launcher wrote): a sandbox that reaches loopback must not inherit this port's
+/// trust, and [`REMOTE_MARK`] alone no longer vouches for a caller (S2.5). Set once.
+pub fn require_local_secret(secret: String) {
+    let _ = LOCAL_SECRET.set(secret);
+}
+
+/// The request carries `secret` (none required: true). Compared in constant time.
+fn carries_secret(headers: &HeaderMap, secret: Option<&str>) -> bool {
+    let Some(secret) = secret else { return true };
+    let same = |given: &str| given.len() == secret.len() && given.bytes().zip(secret.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    let value = |name: &str| headers.get(name).and_then(|h| h.to_str().ok()).map(str::trim);
+    value(SECRET_HEADER).is_some_and(same)
+        || value("sec-websocket-protocol").is_some_and(|v| v.split(',').filter_map(|p| p.trim().strip_prefix(SECRET_PROTOCOL)).any(same))
+}
+
+fn has_secret(headers: &HeaderMap) -> bool {
+    carries_secret(headers, LOCAL_SECRET.get().map(String::as_str))
 }
 
 /// True for a caller this backend may answer: this PC or a signed-in remote browser, and
@@ -329,6 +356,9 @@ pub async fn call(
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
+    if !has_secret(&headers) {
+        return refused(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
     if !caller_ok(&headers) {
         return refused(StatusCode::FORBIDDEN, "forbidden");
     }
@@ -377,6 +407,9 @@ pub async fn call(
 
 /// `GET /__panel_events?since=N`: a window's long-poll.
 pub async fn events(State(api): State<Arc<Api>>, headers: HeaderMap, uri: Uri) -> (StatusCode, Json<Value>) {
+    if !has_secret(&headers) {
+        return refused(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
     if !signed_in(&headers) {
         return refused(StatusCode::FORBIDDEN, "forbidden");
     }
@@ -392,6 +425,9 @@ pub async fn events(State(api): State<Arc<Api>>, headers: HeaderMap, uri: Uri) -
 /// `POST /__panel_event`: another process on this PC (an agent's MCP bridge) publishes
 /// one event or a list of them.
 pub async fn publish(State(api): State<Arc<Api>>, headers: HeaderMap, body: Bytes) -> StatusCode {
+    if !has_secret(&headers) {
+        return StatusCode::UNAUTHORIZED;
+    }
     if !host_is_local(&headers) {
         return StatusCode::FORBIDDEN;
     }
@@ -471,6 +507,17 @@ mod tests {
         let body = if body.is_null() { Bytes::new() } else { Bytes::from(body.to_string()) };
         let (status, Json(reply)) = call(State(Arc::clone(api)), Path(method.to_string()), headers, body).await;
         (status.as_u16(), reply)
+    }
+
+    #[test]
+    fn a_required_secret_is_checked_in_its_header_or_a_websocket_protocol() {
+        let none = headers(&[]);
+        assert!(carries_secret(&none, None), "nothing required, nothing needed");
+        assert!(!carries_secret(&none, Some("s3cret")));
+        assert!(!carries_secret(&headers(&[("x-ducky-remote-signed-in", "1")]), Some("s3cret")), "the remote mark alone is not enough");
+        assert!(!carries_secret(&headers(&[("x-ducky-local-secret", "s3cres")]), Some("s3cret")));
+        assert!(carries_secret(&headers(&[("x-ducky-local-secret", "s3cret")]), Some("s3cret")));
+        assert!(carries_secret(&headers(&[("sec-websocket-protocol", "chat, ducky-secret.s3cret")]), Some("s3cret")));
     }
 
     #[tokio::test]
