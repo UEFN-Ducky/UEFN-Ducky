@@ -17,10 +17,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::task::JoinHandle;
 
-use super::{capture, paths};
-
-#[path = "vm/mcp_session.rs"]
-pub mod mcp_session;
+use super::vm::mcp_session;
+use super::{capture, paths, watchdog};
 use crate::api::Api;
 
 const TEXT_MAX: usize = 30_000;
@@ -237,6 +235,17 @@ async fn run_session(api: &Arc<Api>, conv_id: &str, mut session: Session, calls:
     Ok(out)
 }
 
+/// The tool's answer for a session that ended with `ran` (`None` = out of time); `stopped` =
+/// the watchdog's sentence when it ended the server, which is then the answer.
+fn finish(ran: Option<Result<Value, String>>, stopped: Option<String>) -> Value {
+    match (ran, stopped) {
+        (Some(Ok(out)), None) => out,
+        (_, Some(said)) => json!({"ok": false, "error": said}),
+        (None, None) => json!({"ok": false, "error": "The MCP server didn't finish in time."}),
+        (Some(Err(error)), None) => json!({"ok": false, "error": format!("MCP session failed: {error}")}),
+    }
+}
+
 /// Where a stdio server may start, or why it may not.
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
 fn stdio_target(sandbox: &Path, conv_id: &str, command: &str, cwd: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -270,7 +279,7 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
         Err(error) => return fail(&error.to_string()),
     };
     let timeout = Duration::from_secs_f64(timeout_s.max(5.0));
-    let (session, cleanup) = if !url.is_empty() {
+    let (session, after) = if !url.is_empty() {
         let parsed = Url::parse(url).ok();
         let host_ok = parsed.as_ref().and_then(Url::host_str).is_some_and(|host| host == "127.0.0.1" || host == "localhost");
         let port = parsed.as_ref().and_then(Url::port_or_known_default).map_or(0, i64::from);
@@ -306,6 +315,8 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
             Ok(Err(error)) => return fail(&error),
             Err(error) => return fail(&error.to_string()),
         };
+        // A VM server runs in the box (its caps are the box's); a PC one is a watched row.
+        let watched = cleanup.is_none().then(|| mcp_session::watched_name(Path::new(command)));
         let mut start = tokio::process::Command::new(&launch.program);
         let stderr = if walled { Stdio::piped() } else { Stdio::null() };
         start.args(&launch.args).current_dir(&workdir).env_clear().envs(run_env.unwrap_or_default()).envs(launch.env.iter().cloned()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).kill_on_drop(true);
@@ -317,7 +328,15 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
         };
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { return fail("MCP session failed: no pipes") };
         let stderr = child.stderr.take().map(mcp_session::keep_stderr);
-        (Session { link: Link::Stdio { child, stdin, lines: BufReader::new(stdout).lines(), stderr }, next_id: 0, answered: false }, cleanup)
+        // Walled: the helper's pid; the watchdog joins the walled child's tree below it.
+        let guard = watched.as_ref().zip(child.id()).map(|(name, pid)| watchdog::watch_pid(conv_id, name, i64::from(pid)));
+        (Session { link: Link::Stdio { child, stdin, lines: BufReader::new(stdout).lines(), stderr }, next_id: 0, answered: false }, cleanup.map(Ok).or(guard.map(Err)))
+    };
+    // `Ok` = the VM box's cleanup; `Err` = the watchdog row, held for the session's life.
+    let (cleanup, guard) = match after {
+        Some(Ok(cleanup)) => (Some(cleanup), None),
+        Some(Err(guard)) => (None, Some(guard)),
+        None => (None, None),
     };
     let calls: Vec<Map<String, Value>> = calls.into_iter().filter_map(|c| c.as_object().cloned()).take(MAX_CALLS).collect();
     let whole = Duration::from_secs_f64((timeout_s * (calls.len() as f64 + 2.0)).max(10.0));
@@ -326,11 +345,12 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
     if let Some(cleanup) = cleanup {
         mcp_session::run_cleanup(cleanup).await;
     }
-    let out = match ran {
-        Err(_) => return fail("The MCP server didn't finish in time."),
-        Ok(Ok(out)) => out,
-        Ok(Err(error)) => fail(&format!("MCP session failed: {error}")),
-    };
+    // The row goes with the session; the watchdog's sentence, when it ended the server, is read once.
+    let stopped = guard.and_then(|guard| {
+        drop(guard);
+        watchdog::reason(&format!("{conv_id}/{}", mcp_session::watched_name(Path::new(command))))
+    });
+    let out = finish(ran.ok(), stopped);
     let tools: Vec<Value> = calls.iter().map(|c| c.get("tool").cloned().unwrap_or(Value::Null)).collect();
     let fields = json!({"target": if url.is_empty() { command } else { url }, "tools": tools, "ok": out["ok"]});
     let _ = tokio::task::spawn_blocking(move || paths::record(&sandbox, "mcp", fields)).await;
@@ -383,7 +403,7 @@ mod tests {
         let server = exe();
         let before = mcp_session::Launch { program: server.clone(), args: vec!["a".into()], env: Vec::new() };
         assert_eq!(mcp_session::plan(mcp_session::walls_off, Path::new("w"), &server, &["a".into()], &[]), Ok((before.clone(), false)));
-        // Nothing connected walls::for_path in this test run: sessions start as before.
+        // The default walls (the wrapper) never wrap a path outside every sandbox.
         assert_eq!(mcp_session::plan(mcp_session::walls(), Path::new("w"), &server, &["a".into()], &[]), Ok((before, false)));
     }
 
@@ -401,6 +421,51 @@ mod tests {
         assert_eq!(format!("MCP session failed: {said}"), "MCP session failed: the sandbox walls did not start: AppContainer profile refused");
         assert_eq!(mcp_session::walls_failed(Some(1), "x"), None);
         assert_eq!(mcp_session::walls_failed(None, "x"), None);
+    }
+
+    #[test]
+    fn the_default_walls_come_from_the_wrapper() {
+        assert_eq!(mcp_session::walls() as usize, mcp_session::from_wrapper as usize);
+        let wrap = crate::sandbox::walls::Wrap { program: "ducky.exe".into(), args: vec!["sandbox-exec".into(), "--".into(), "server.exe".into()], env: vec![("DUCKY_WALLS_POLICY".into(), "{}".into())] };
+        let launch = mcp_session::Launch { program: wrap.program.clone(), args: wrap.args.clone(), env: wrap.env.clone() };
+        assert_eq!(mcp_session::as_launch(Some(Ok(wrap))), Some(Ok(launch)));
+        assert_eq!(mcp_session::as_launch(None), None);
+    }
+
+    #[test]
+    fn a_wrapper_error_is_the_answer_not_an_unwalled_start() {
+        use crate::sandbox::walls::{level::Level, wrapper};
+        let rules = |_: &str| -> Result<crate::sandbox::walls::Policy, String> { Err(wrapper::NO_RULES.into()) };
+        for (level, fix) in [(Level::Missing("Turn on virtualization.".into()), "Turn on virtualization."), (Level::Vm, wrapper::IN_THE_VM)] {
+            let got = mcp_session::as_launch(wrapper::wrapped_for(Path::new("ducky.exe"), &["server.exe".into()], "chat-1", &level, rules).transpose());
+            assert_eq!(got, Some(Err(fix.to_string())));
+        }
+        fn refused(_: &Path, _: mcp_session::Launch, _: &[String]) -> Option<Result<mcp_session::Launch, String>> {
+            Some(Err(wrapper::NO_RULES.into()))
+        }
+        assert_eq!(mcp_session::plan(refused, Path::new("w"), &exe(), &[], &[]), Err(wrapper::NO_RULES.to_string()));
+    }
+
+    #[test]
+    fn an_mcp_server_is_a_watched_row_for_its_session() {
+        let name = mcp_session::watched_name(&exe());
+        assert_eq!(name, "mcp server.exe");
+        let row = |rows: Vec<watchdog::Watched>| rows.into_iter().any(|w| w.target.name == "chat-watch/mcp server.exe");
+        let guard = watchdog::watch_pid("chat-watch", &name, 4242);
+        assert!(row(watchdog::pid_rows()));
+        drop(guard);
+        assert!(!row(watchdog::pid_rows()), "a dead pid must not stay a row");
+    }
+
+    #[test]
+    fn a_server_stopped_for_its_sockets_says_why() {
+        let said = format!("{} Held by Ducky.", watchdog::socket_notice("mcp server.exe", 1600));
+        let out = finish(Some(Err("McpError: Connection closed".into())), Some(said.clone()));
+        assert_eq!(out, json!({"ok": false, "error": said}));
+        assert!(out["error"].as_str().unwrap().starts_with("[Sandbox] Stopped `mcp server.exe`: its processes held 1600 network sockets"));
+        assert_eq!(finish(None, None)["error"], "The MCP server didn't finish in time.");
+        assert_eq!(finish(Some(Err("x".into())), None)["error"], "MCP session failed: x");
+        assert_eq!(finish(Some(Ok(json!({"ok": true}))), None), json!({"ok": true}));
     }
 
     fn vm_box() -> mcp_session::VmBox {

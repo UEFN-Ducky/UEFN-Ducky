@@ -16,26 +16,36 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
 }
 
-/// `walls::for_path` as MCP sessions use it, given the server's working folder, its launch and
-/// the env names it keeps: `None` = walls off (start as before); `Some(Ok)` = start this
-/// wrapped launch (the helper and its rules variable); `Some(Err)` = no walls here, the error
-/// is the fix and the tool's answer.
+/// The walls for a launch, given the server's working folder, its launch and the env names it
+/// keeps: `None` = walls off (start as before); `Some(Ok)` = start this wrapped launch (the
+/// helper and its rules variable); `Some(Err)` = refused, the error is the fix and the tool's
+/// answer (never an unwalled start).
 pub type Walls = fn(workdir: &Path, launch: Launch, env_keep: &[String]) -> Option<Result<Launch, String>>;
 
 static WALLS: OnceLock<Walls> = OnceLock::new();
 
-/// The walls owner connects `walls::for_path` here once at startup.
+/// Swaps the walls decision (tests, a future owner); the default is [`from_wrapper`].
 pub fn connect_walls(walls: Walls) {
     let _ = WALLS.set(walls);
 }
 
-// ponytail: until walls::for_path is connected, sessions start as before.
+/// No walls: the launch as given.
 pub fn walls_off(_: &Path, _: Launch, _: &[String]) -> Option<Result<Launch, String>> {
     None
 }
 
+/// S2.9's one wrapper decision (`walls::wrapper::for_launch`) as MCP sessions take it.
+pub fn from_wrapper(workdir: &Path, launch: Launch, env_keep: &[String]) -> Option<Result<Launch, String>> {
+    as_launch(crate::sandbox::walls::wrapper::for_launch(workdir, &launch.program, &launch.args, env_keep))
+}
+
+/// A wrapper answer as a [`Launch`]: an error stays the answer.
+pub fn as_launch(got: Option<Result<crate::sandbox::walls::Wrap, String>>) -> Option<Result<Launch, String>> {
+    got.map(|got| got.map(|w| Launch { program: w.program, args: w.args, env: w.env }))
+}
+
 pub fn walls() -> Walls {
-    WALLS.get().copied().unwrap_or(walls_off)
+    WALLS.get().copied().unwrap_or(from_wrapper)
 }
 
 /// What to start for `exe args` in `workdir`, and whether the walls wrap it.
@@ -48,53 +58,21 @@ pub fn plan(walls: Walls, workdir: &Path, exe: &Path, args: &[String], env_keep:
     }
 }
 
-/// A sandbox that lives in Ducky's Linux VM (S6.7): the podman client that reaches it, the
-/// variables that client needs (its private profile), the container (`ducky-<ownerKey>`) and
-/// where the sandbox folder sits inside the box.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VmBox {
-    pub podman: PathBuf,
-    pub podman_env: Vec<(String, String)>,
-    pub container: String,
-    pub host_root: PathBuf,
-    pub box_root: String,
+/// The watchdog row's name for a server (`<chat>/<this>`; the socket notice shows it).
+pub fn watched_name(exe: &Path) -> String {
+    format!("mcp {}", exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
 }
 
-/// The VM box for a sandbox folder, `None` when it runs natively.
-pub type VmFor = fn(sandbox: &Path) -> Option<VmBox>;
-
-static VM: OnceLock<VmFor> = OnceLock::new();
-
-/// The VM engine owner connects its lookup here once at startup.
-pub fn connect_vm(vm: VmFor) {
-    let _ = VM.set(vm);
-}
-
-// ponytail: until the VM engine is connected, every sandbox runs natively.
-pub fn no_vm(_: &Path) -> Option<VmBox> {
-    None
-}
-
-pub fn vm_for() -> VmFor {
-    VM.get().copied().unwrap_or(no_vm)
-}
-
-/// `host` inside the box (`vm::box_path`): the same place under `box_root`, `/`-separated.
-pub fn box_path(vm: &VmBox, host: &Path) -> Option<String> {
-    let rest = host.strip_prefix(&vm.host_root).ok()?;
-    let parts: Vec<String> = rest.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
-    Some(std::iter::once(vm.box_root.trim_end_matches('/').to_string()).chain(parts).collect::<Vec<_>>().join("/"))
-}
+// A VM sandbox (S6.7) is the one sandbox apps use: same box, same engine hook
+// (`apps::connect_vm`; no engine lookup on main yet, so `vm_for` answers natively until then).
+pub use super::apps::{box_path, vm_for, VmBox};
 
 pub const LINUX_HINT: &str = "This sandbox is a Linux VM: start the server with node or python.";
 /// `look` in a VM sandbox lists `windows: []`; `capture` answers this.
 pub const NO_WINDOWS: &str = "A VM sandbox has no windows.";
 
-// Makes the server its own process group's leader (re-exec under setsid when it isn't),
-// writes that group's id to the pid file ($1), then becomes the server.
-const GROUP_LEADER: &str = r#"[ "$(cut -d' ' -f5 /proc/$$/stat)" = "$$" ] || exec setsid sh -c "$0" "$0" "$@"; echo $$ > "$1"; shift; exec "$@""#;
-// Kills the group the pid file names (never group 0 or 1), then drops the file.
-const KILL_GROUP: &str = r#"g=$(cat "$0" 2>/dev/null); [ "${g:-0}" -gt 1 ] && kill -KILL -- "-$g"; rm -f "$0""#;
+// The server leads its own process group (pid file $1); the stop ends that group.
+use super::apps::{SESSION as GROUP_LEADER, STOP as KILL_GROUP};
 
 /// The `podman exec -i` that starts `exe args` in the VM box with stdin and stdout passed
 /// straight through, and the one that kills what it left running (its process group).
