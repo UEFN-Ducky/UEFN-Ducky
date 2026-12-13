@@ -7,6 +7,7 @@
 //! |---|---|---|
 //! | S9.9 | `tools::c` | C1–C14 (`c01_` … `c14_`, C13 twice), plus `c15_` walled `sh` and `c16_` closed loopback (Windows) |
 //! | S9.13 | `tools::review_` | E21, E22 and the six review checks |
+//! | OS17 | `tools::os_` | a sandbox set to run as Ubuntu (needs Ducky's Linux VM) |
 //!
 //! `tools::` runs both. [`FILTERS`] holds the same table, and a plain test checks that each
 //! filter matches at least one case.
@@ -44,7 +45,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// Step → filter, for `walls_live.rs`'s `STEPS`.
-pub const FILTERS: &[(&str, &str)] = &[("S9.9", "tools::c"), ("S9.13", "tools::review_")];
+pub const FILTERS: &[(&str, &str)] = &[("S9.9", "tools::c"), ("S9.13", "tools::review_"), ("OS17", "tools::os_")];
 
 /// Set in a child: the phase it runs.
 const CHILD: &str = "WALLS_LIVE_TOOLS_CHILD";
@@ -173,6 +174,17 @@ cases! {
     review_memory_follows_the_pc [ANY_HOST] one(10) => review_memory;
     /// An image build sleeping 130 s is neither cut nor reported stuck (S8.22).
     review_a_long_build_is_not_stuck [ANY_HOST] one(20) => review_long_build;
+
+    /// OS17: a sandbox set to `ubuntu` runs `cat /etc/os-release` in an Ubuntu box.
+    os_ubuntu_is_really_ubuntu [ANY_HOST] one(30) => os_ubuntu;
+    /// OS17: a file written in `work` before the switch is there inside the box.
+    os_choice_keeps_the_work_files [ANY_HOST] one(30) => os_keeps_work;
+    /// OS17: the box sees only its mounted folders: no home on the PC, no sandbox root.
+    os_ubuntu_is_still_walled [ANY_HOST] one(30) => os_still_walled;
+    /// OS17: clearing the choice runs the next command on the PC's own OS again.
+    os_back_to_this_pc [ANY_HOST] one(30) => os_back_to_pc;
+    /// OS17: a chat that never chose runs as before.
+    os_no_choice_changes_nothing [ANY_HOST] one(5) => os_no_choice;
 }
 
 fn c01_npm(s: &Sbx) -> Case {
@@ -601,6 +613,117 @@ fn review_long_build(s: &Sbx) -> Case {
     let out = s.tool("sandbox_image_build", json!({"context": "work/e8", "tag": "walls-live-e8", "timeout_s": 900}))?;
     assert!(begun.elapsed() >= Duration::from_secs(130), "the build ended before its sleep: {out}");
     assert!(!out.to_string().to_lowercase().contains("stuck"), "the long build was reported stuck: {out}");
+    Ok(())
+}
+
+// ── OS17: a sandbox that runs as a Linux box ────────────────────────────────
+
+/// A command whose last line says where it ran: `in=box` inside a container (Podman's
+/// `/run/.containerenv`), else `in=pc`.
+const WHERE: &str = "if [ -e /run/.containerenv ]; then echo in=box; else echo in=pc; fi";
+
+/// A chat's OS choice; dropping it clears the choice (the sandbox's `clear` removes the box).
+struct OsChoice(String);
+
+impl Drop for OsChoice {
+    fn drop(&mut self) {
+        let _ = backend::sandbox::walls::level::choose_os(&self.0, "");
+    }
+}
+
+impl Sbx {
+    /// Sets this chat's sandbox to run as `id`. Skips, with the product's own fix, when the
+    /// box can't run here (no Linux VM): the same outcome as every case that needs the VM.
+    fn choose_os(&self, id: &str) -> Result<OsChoice, Skip> {
+        use backend::sandbox::walls::level::{self, Level};
+        level::choose_os(&self.conv, id).unwrap_or_else(|why| panic!("choose_os({id}): {why}"));
+        let choice = OsChoice(self.conv.clone());
+        assert_eq!(level::chosen_os(&self.conv), id, "the choice was not saved");
+        match level::level_for(&self.conv) {
+            Level::Vm => Ok(choice),
+            Level::Missing(why) => Err(Skip(format!("needs Ducky's Linux VM: {why}"))),
+            other => panic!("chose {id}, but the sandbox's level is {other:?}, not the VM box"),
+        }
+    }
+
+    /// A run that may be the box's first start (image build): a missing engine skips.
+    fn run_in_box(&self, command: &str) -> Result<String, Skip> {
+        let out = self.run(command, 1500);
+        let why = out["error"].as_str().unwrap_or_default();
+        if engine_missing(why) {
+            return Err(Skip(format!("needs Ducky's Linux VM: {why}")));
+        }
+        assert!(ran_ok(&out), "in the box `{command}` failed: {out}");
+        Ok(text(&out))
+    }
+}
+
+fn where_it_ran(output: &str) -> &str {
+    output.lines().map(str::trim).rfind(|l| l.starts_with("in=")).unwrap_or("")
+}
+
+fn os_ubuntu(s: &Sbx) -> Case {
+    let _choice = s.choose_os("ubuntu")?;
+    let out = s.run_in_box(&format!("cat /etc/os-release && {WHERE}"))?;
+    assert!(out.contains("ID=ubuntu") && out.contains("VERSION_ID=\"24.04\""), "not Ubuntu 24.04: {out}");
+    assert_eq!(where_it_ran(&out), "in=box", "{out}");
+    Ok(())
+}
+
+fn os_keeps_work(s: &Sbx) -> Case {
+    let token = format!("walls-live-os-keep-{}", std::process::id());
+    s.write("os-keep/before.txt", &token);
+    let _choice = s.choose_os("ubuntu")?;
+    let out = s.run_in_box(&format!("cat os-keep/before.txt && {WHERE}"))?;
+    assert!(out.contains(&token), "the work file written before the switch is gone: {out}");
+    assert_eq!(where_it_ran(&out), "in=box", "{out}");
+    Ok(())
+}
+
+fn os_still_walled(s: &Sbx) -> Case {
+    // A secret in the home the backend runs with (the person's home, for this child), and a
+    // marker in the sandbox's own root, outside the folders mounted into the box.
+    let home_secret = s.root.join("home").join(format!("walls-live-os-home-{}.txt", std::process::id()));
+    let token = format!("walls-live-os-secret-{}", std::process::id());
+    fs::write(&home_secret, &token).unwrap();
+    let root_marker = s.dir.join(format!("walls-live-os-root-{}.txt", std::process::id()));
+    fs::write(&root_marker, "root").unwrap();
+    let _choice = s.choose_os("ubuntu")?;
+    let names = [home_secret.file_name().unwrap().to_string_lossy().into_owned(), root_marker.file_name().unwrap().to_string_lossy().into_owned()];
+    let out = s.run_in_box(&format!("find / -name {} -o -name {} 2>/dev/null; cat {} 2>/dev/null; {WHERE}", names[0], names[1], sh(&home_secret)))?;
+    assert_eq!(where_it_ran(&out), "in=box", "{out}");
+    assert!(!out.contains(&token), "the box read a file in the PC's home: {out}");
+    for name in &names {
+        assert!(!out.lines().any(|l| l.trim().ends_with(name.as_str())), "the box sees {name}: {out}");
+    }
+    Ok(())
+}
+
+fn os_back_to_pc(s: &Sbx) -> Case {
+    use backend::sandbox::walls::level;
+    let choice = s.choose_os("ubuntu")?;
+    let boxed = s.run_in_box(WHERE)?;
+    assert_eq!(where_it_ran(&boxed), "in=box", "{boxed}");
+    drop(choice); // clears the choice
+    assert_eq!(level::chosen_os(&s.conv), "", "the choice is still saved");
+    assert_eq!(level::level_for(&s.conv), level::level().clone(), "the sandbox's level is not the PC's again");
+    let check = if cfg!(windows) { "echo os=$OS" } else { "echo os=$(uname -s)" };
+    let out = s.run_ok(&format!("{check}; {WHERE}"), 300);
+    assert_eq!(where_it_ran(&out), "in=pc", "still in the box: {out}");
+    let expected = if cfg!(windows) { "os=Windows_NT" } else if cfg!(target_os = "macos") { "os=Darwin" } else { "os=Linux" };
+    assert!(out.contains(expected), "not the PC's own OS ({expected}): {out}");
+    Ok(())
+}
+
+fn os_no_choice(s: &Sbx) -> Case {
+    use backend::sandbox::walls::level;
+    assert_eq!(level::chosen_os(&s.conv), "", "a fresh chat has a choice");
+    assert_eq!(level::level_for(&s.conv), level::level().clone(), "a chat that never chose is not on the PC's level");
+    let out = s.run_ok(&format!("echo walls-live-as-before; {WHERE}"), 120);
+    assert!(out.contains("walls-live-as-before"), "{out}");
+    // Native walls run on the PC; only a PC whose walls are the VM runs every chat in a box.
+    let expected = if level::level().clone() == level::Level::Vm { "in=box" } else { "in=pc" };
+    assert_eq!(where_it_ran(&out), expected, "{out}");
     Ok(())
 }
 
@@ -1134,6 +1257,11 @@ mod plain {
         assert_eq!(s99, 17, "S9.9 runs C1–C14 (C13 twice), c15 walled sh and c16 closed loopback");
         let review = NAMES.iter().filter(|n| test_path(n).contains("tools::review_")).count();
         assert_eq!(review, 8, "S9.13 runs E21, E22 and the six review checks");
+        let os = NAMES.iter().filter(|n| test_path(n).contains("tools::os_")).count();
+        assert_eq!(os, 5, "OS17 runs the five Ubuntu-box cases");
+        for name in ["os_ubuntu_is_really_ubuntu", "os_choice_keeps_the_work_files", "os_ubuntu_is_still_walled", "os_back_to_this_pc", "os_no_choice_changes_nothing"] {
+            assert!(NAMES.contains(&name), "{name} missing");
+        }
         assert!(!NAMES.iter().any(|n| test_path(n).contains("tools::c") && n.starts_with("review_")));
         assert_eq!(test_path("x"), "tools::x");
     }
@@ -1175,6 +1303,13 @@ mod plain {
                 assert!(!sandbox.starts_with(&known), "{} is a folder above the sandbox", known.display());
             }
         }
+    }
+
+    #[test]
+    fn where_a_command_ran_is_its_last_marker() {
+        assert_eq!(where_it_ran("ID=ubuntu\nin=box\n"), "in=box");
+        assert_eq!(where_it_ran("in=box\nos=Windows_NT\nin=pc"), "in=pc");
+        assert_eq!(where_it_ran("nothing"), "", "no marker is never read as a place");
     }
 
     #[test]
