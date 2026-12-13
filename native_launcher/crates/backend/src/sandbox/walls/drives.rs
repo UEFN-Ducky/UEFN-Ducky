@@ -6,6 +6,9 @@
 //! the sandbox, so the next run asks for the same one. Out of letters, the sandbox idle the
 //! longest gives its letter up; none idle, the call waits, then answers [`NO_LETTER`].
 //! Every OS call goes through [`Dos`], so the tests run on any OS.
+//!
+//! Every letter a run maps is recorded (with its folder and the process) in one file under
+//! Ducky's Windows root, so the next run's first lease unmaps what a crash left ([`release_stale`]).
 #![allow(clippy::disallowed_methods)] // called in spawn_blocking
 
 use std::path::{Component, Path, PathBuf};
@@ -16,6 +19,54 @@ pub const NO_LETTER: &str = "No drive letter is free";
 /// The letter a sandbox had last time, in its own folder.
 const SAVED: &str = ".drive-letter";
 const WAIT: Duration = Duration::from_secs(60);
+/// The record of mapped letters, in Ducky's Windows root (next to `sandboxes` and `tools`).
+const RECORD: &str = "drive-letters.json";
+
+/// Where this run records its letters, and how it tells a live Ducky from a crashed one.
+pub(crate) struct Record {
+    pub file: PathBuf,
+    /// Ducky's own root: only a letter pointing inside it is ever unmapped.
+    pub own_root: PathBuf,
+    pub pid: u32,
+    pub alive: fn(u32) -> bool,
+}
+
+/// One recorded mapping.
+#[derive(Debug, Clone, PartialEq)]
+struct Mapped {
+    letter: char,
+    target: PathBuf,
+    pid: u32,
+}
+
+fn read_record(file: &Path) -> Vec<Mapped> {
+    let Some(rows) = std::fs::read_to_string(file).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else { return Vec::new() };
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let letter = row["letter"].as_str()?.chars().next()?.to_ascii_uppercase();
+            let pid = u32::try_from(row["pid"].as_u64()?).ok()?;
+            Some(Mapped { letter, target: PathBuf::from(row["target"].as_str()?), pid })
+        })
+        .collect()
+}
+
+/// Temp file, then rename; a failed write only means the next run has less to clean.
+fn write_record(file: &Path, rows: &[Mapped]) {
+    let rows: Vec<serde_json::Value> = rows.iter().map(|m| serde_json::json!({"letter": m.letter.to_string(), "target": m.target.to_string_lossy(), "pid": m.pid})).collect();
+    let part = file.with_extension("json.part");
+    if std::fs::write(&part, serde_json::to_string_pretty(&rows).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&part, file);
+    }
+}
+
+/// `path` is `root` or inside it (Windows: any case).
+fn inside(path: &Path, root: &Path) -> bool {
+    let text = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let (path, root) = (text(path), text(root));
+    !root.is_empty() && (path == root || path.starts_with(&format!("{root}\\")))
+}
 
 /// The OS side: which letters exist and what a mapped one points at.
 pub(crate) trait Dos: Send {
@@ -39,6 +90,8 @@ struct Slot {
 struct State {
     slots: Vec<Slot>,
     dos: Box<dyn Dos>,
+    /// `release_stale` ran this run.
+    stale_checked: bool,
 }
 
 pub(crate) struct Drives {
@@ -46,6 +99,7 @@ pub(crate) struct Drives {
     freed: Condvar,
     letters: Vec<char>,
     wait: Duration,
+    record: Option<Record>,
 }
 
 /// A held letter: dropping it gives it back (the mapping stays until another sandbox needs it).
@@ -91,7 +145,50 @@ fn same(a: &Path, b: &Path) -> bool {
 
 impl Drives {
     pub(crate) fn new(dos: Box<dyn Dos>, letters: Vec<char>, wait: Duration) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::new(State { slots: Vec::new(), dos }), freed: Condvar::new(), letters, wait })
+        Self::recorded(dos, letters, wait, None)
+    }
+
+    pub(crate) fn recorded(dos: Box<dyn Dos>, letters: Vec<char>, wait: Duration, record: Option<Record>) -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(State { slots: Vec::new(), dos, stale_checked: false }), freed: Condvar::new(), letters, wait, record })
+    }
+
+    /// What a crashed run left: each recorded letter of a process that is gone, not leased by
+    /// this run, still pointing at its recorded folder inside Ducky's own root, is unmapped.
+    /// A letter that points anywhere else now is left alone. A live Ducky's rows stay.
+    fn release_stale(&self, state: &mut State) {
+        state.stale_checked = true;
+        let Some(record) = &self.record else { return };
+        let mut keep = Vec::new();
+        for row in read_record(&record.file) {
+            if row.pid == record.pid {
+                continue; // ours: rewritten from the slots below
+            }
+            if (record.alive)(row.pid) {
+                keep.push(row);
+                continue;
+            }
+            let leased = state.slots.iter().any(|slot| slot.letter == row.letter);
+            let still_ours = state.dos.target(row.letter).is_some_and(|target| same(&target, &row.target));
+            if !leased && still_ours && inside(&row.target, &record.own_root) {
+                state.dos.unmap(row.letter);
+            }
+        }
+        Self::write(record, state, keep);
+    }
+
+    /// The record: other live processes' rows, then this run's letters.
+    fn write(record: &Record, state: &State, others: Vec<Mapped>) {
+        let ours = state.slots.iter().map(|slot| Mapped { letter: slot.letter, target: slot.path.clone(), pid: record.pid });
+        write_record(&record.file, &others.into_iter().chain(ours).collect::<Vec<_>>());
+    }
+
+    /// Record this run's letters now (after a map or an unmap).
+    // ponytail: read, merge, rename without a cross-process lock; two Duckys writing at the
+    // same instant can drop one row, which only leaves one letter for that run's own shutdown.
+    fn save(&self, state: &State) {
+        let Some(record) = &self.record else { return };
+        let others: Vec<Mapped> = read_record(&record.file).into_iter().filter(|row| row.pid != record.pid).collect();
+        Self::write(record, state, others);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -101,8 +198,12 @@ impl Drives {
     pub(crate) fn lease(self: &Arc<Self>, path: &Path, saved: Option<char>, shared: bool) -> Result<Lease, String> {
         let deadline = Instant::now() + self.wait;
         let mut state = self.lock();
+        if !state.stale_checked {
+            self.release_stale(&mut state);
+        }
         loop {
             if let Some(letter) = self.take(&mut state, path, saved, shared)? {
+                self.save(&state);
                 return Ok(Lease { letter: Some(letter), path: path.to_path_buf(), drives: Some(Arc::clone(self)) });
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -178,6 +279,32 @@ impl Drives {
         for letter in letters {
             state.dos.unmap(letter);
         }
+        self.save(&state);
+    }
+}
+
+/// The process is still running (Windows; a reused id counts as running: the safe side).
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: a handle we open and close here; the exit code is written to a local.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code) != 0;
+            CloseHandle(handle);
+            !ok || code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -224,7 +351,25 @@ impl Dos for Subst {
     }
 }
 
-static DRIVES: LazyLock<Arc<Drives>> = LazyLock::new(|| Drives::new(Box::new(Subst), ('D'..='Z').collect(), WAIT));
+static DRIVES: LazyLock<Arc<Drives>> = LazyLock::new(|| {
+    // Windows only: macOS and Linux never map a letter, so there is nothing to record.
+    let record = cfg!(windows).then(|| crate::sandbox::paths::root().parent().map(Path::to_path_buf)).flatten().map(|own_root| Record {
+        file: own_root.join(RECORD),
+        own_root,
+        pid: std::process::id(),
+        alive: pid_alive,
+    });
+    Drives::recorded(Box::new(Subst), ('D'..='Z').collect(), WAIT, record)
+});
+
+/// Unmap what a crashed run left (see [`Drives`]); the first `lease` / `tools` / `build` of a
+/// run does it before picking a letter, so this is only for a caller that wants it sooner.
+pub fn release_stale() {
+    if cfg!(windows) {
+        let mut state = DRIVES.lock();
+        DRIVES.release_stale(&mut state);
+    }
+}
 
 /// `sandbox` on its own drive letter: the same letter as last time when it is free.
 pub fn lease(sandbox: &Path) -> Result<Lease, String> {
@@ -399,6 +544,86 @@ mod tests {
         assert_eq!(drives.lease(&sbx("a"), None, false).unwrap().letter(), Some('X'));
         let pc = pc.lock().unwrap();
         assert_eq!((pc.mapped, &pc.maps[&'X']), (2, &sbx("a")));
+    }
+
+    // ── letters a crashed run left (S1.18w) ──
+
+    const OURS: u32 = 1;
+    const CRASHED: u32 = 999;
+
+    fn own_root() -> PathBuf {
+        PathBuf::from(r"C:\ProgramData\UEFN-Ducky-S-1-5-21-1")
+    }
+
+    fn record_file(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-letters-{tag}-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(RECORD)
+    }
+
+    /// Drives over a pretend PC whose letters `maps` are mapped, with `rows` recorded before.
+    fn recorded_setup(file: &Path, alive: fn(u32) -> bool, maps: &[(char, PathBuf)], rows: &[Mapped]) -> (Arc<Drives>, Arc<Mutex<Pc>>) {
+        write_record(file, rows);
+        let pc = Arc::new(Mutex::new(Pc { maps: maps.iter().cloned().collect(), ..Pc::default() }));
+        let record = Record { file: file.to_path_buf(), own_root: own_root(), pid: OURS, alive };
+        (Drives::recorded(Box::new(Fake(Arc::clone(&pc))), "ST".chars().collect(), Duration::from_millis(10), Some(record)), pc)
+    }
+
+    #[test]
+    fn a_crashed_runs_letters_are_unmapped_at_the_first_lease() {
+        let file = record_file("crashed");
+        let (old_sbx, tools) = (sbx("a"), own_root().join("tools"));
+        let rows = [Mapped { letter: 'S', target: old_sbx.clone(), pid: CRASHED }, Mapped { letter: 'T', target: tools.clone(), pid: CRASHED }];
+        let (drives, pc) = recorded_setup(&file, |_| false, &[('S', old_sbx), ('T', tools)], &rows);
+        let lease = drives.lease(&sbx("b"), Some('S'), false).unwrap();
+        assert_eq!(lease.letter(), Some('S'), "S is free again and leased fresh");
+        let maps = pc.lock().unwrap().maps.clone();
+        assert_eq!(maps.get(&'S'), Some(&sbx("b")));
+        assert!(!maps.contains_key(&'T'), "the crashed run's T is unmapped");
+        assert_eq!(read_record(&file), [Mapped { letter: 'S', target: sbx("b"), pid: OURS }]);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_letter_someone_else_now_uses_is_left_alone() {
+        let file = record_file("elsewhere");
+        let theirs = PathBuf::from(r"C:\Users\p\Projects");
+        let outside = PathBuf::from(r"D:\Shared");
+        // S was ours, now points elsewhere; T was recorded pointing outside Ducky's root.
+        let rows = [Mapped { letter: 'S', target: sbx("a"), pid: CRASHED }, Mapped { letter: 'T', target: outside.clone(), pid: CRASHED }];
+        let (drives, pc) = recorded_setup(&file, |_| false, &[('S', theirs.clone()), ('T', outside.clone())], &rows);
+        assert!(drives.lease(&sbx("b"), None, false).is_err(), "both letters are someone else's: none is taken");
+        let maps = pc.lock().unwrap().maps.clone();
+        assert_eq!((maps.get(&'S'), maps.get(&'T')), (Some(&theirs), Some(&outside)));
+        assert!(read_record(&file).is_empty(), "their rows are dropped from the record");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_live_ducky_keeps_its_letters() {
+        let file = record_file("live");
+        let row = Mapped { letter: 'S', target: sbx("a"), pid: CRASHED };
+        let (drives, pc) = recorded_setup(&file, |pid| pid == CRASHED, &[('S', sbx("a"))], std::slice::from_ref(&row));
+        assert_eq!(drives.lease(&sbx("b"), Some('S'), false).unwrap().letter(), Some('T'));
+        assert_eq!(pc.lock().unwrap().maps.get(&'S'), Some(&sbx("a")), "the other Ducky's letter stays");
+        let rows = read_record(&file);
+        assert!(rows.contains(&row) && rows.contains(&Mapped { letter: 'T', target: sbx("b"), pid: OURS }));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn an_unreadable_record_never_blocks_a_lease() {
+        let file = record_file("garbage");
+        let (drives, _) = recorded_setup(&file, |_| false, &[], &[]);
+        std::fs::write(&file, "{{ not json").unwrap();
+        assert_eq!(drives.lease(&sbx("a"), None, false).unwrap().letter(), Some('S'));
+        // No record folder at all: still leases.
+        let gone = std::env::temp_dir().join(format!("ducky-letters-none-{}", crate::api::uuid4())).join(RECORD);
+        let pc = Arc::new(Mutex::new(Pc::default()));
+        let record = Record { file: gone, own_root: own_root(), pid: OURS, alive: |_| false };
+        let drives = Drives::recorded(Box::new(Fake(pc)), "S".chars().collect(), Duration::from_millis(10), Some(record));
+        assert_eq!(drives.lease(&sbx("a"), None, false).unwrap().letter(), Some('S'));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     #[test]
