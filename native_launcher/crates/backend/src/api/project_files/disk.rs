@@ -180,8 +180,11 @@ pub(crate) fn panel_port(data_dir: &Path) -> i64 {
     pinned.or_else(saved).unwrap_or(DEFAULT_PANEL_LISTENER_PORT) - 1
 }
 
+/// Signed (`sources::known::signed_path`): the macOS and Linux window's `<img>` can't send
+/// the secret header.
 fn media_url(port: i64, tree_path: &str) -> String {
-    format!("http://127.0.0.1:{port}/project-media/{}", quote(tree_path))
+    let file = quote(tree_path);
+    format!("http://127.0.0.1:{port}{}", crate::sources::known::signed_path("project-media", &file, &file))
 }
 
 /// `build_model_media_urls`: `(the folder's URL, the file's name)`, so a model can load
@@ -190,7 +193,9 @@ fn model_urls(port: i64, tree_path: &str) -> Result<(String, String), String> {
     let norm = clean(tree_path);
     let prefix = if starts(&norm, "ext:") || starts(&norm, "abs:") { 4 } else { 0 };
     let (dir, name) = norm[prefix..].rsplit_once('/').ok_or("Model path has no directory")?;
-    Ok((format!("http://127.0.0.1:{port}/model-files/{}/", quote(&format!("{}{dir}", &norm[..prefix]))), name.to_string()))
+    // Signed for the folder: the model loads the textures beside it by relative URL.
+    let folder = quote(&format!("{}{dir}", &norm[..prefix]));
+    Ok((format!("http://127.0.0.1:{port}{}/", crate::sources::known::signed_path("model-files", &folder, &folder)), name.to_string()))
 }
 
 type Rows = Arc<Vec<(String, String)>>;
@@ -762,9 +767,11 @@ mod tests {
         assert_eq!((commas(0), commas(999), commas(1000), commas(12_345_678)), ("0".into(), "999".into(), "1,000".into(), "12,345,678".into()));
         let port = panel_port(&temp.0);
         let picture = project.read("art/pic one.png").unwrap();
-        assert_eq!(picture["media_url"], format!("http://127.0.0.1:{port}/project-media/art%2Fpic%20one.png"));
+        let signed = |route: &str, part: &str| crate::sources::known::signed_path(route, part, part);
+        assert_eq!(picture["media_url"], format!("http://127.0.0.1:{port}{}", signed("project-media", "art%2Fpic%20one.png")));
+        assert_eq!(picture["media_url"].as_str().unwrap().contains("/~"), crate::local_secret().is_some());
         assert_eq!((&picture["kind"], &picture["size"], &picture["content"]), (&json!("image"), &json!("3"), &json!("")));
-        let base = format!("http://127.0.0.1:{port}/model-files/art/");
+        let base = format!("http://127.0.0.1:{port}{}/", signed("model-files", "art"));
         let model = json!({"path": "art/mesh.glb", "media_url": format!("{base}mesh.glb"), "mime": "model/gltf-binary", "kind": "model", "media_base_url": base, "media_filename": "mesh.glb"});
         assert_eq!(project.media("art/mesh.glb").unwrap(), model);
         assert_eq!(quote("abs:C:/a b/é~_.-"), "abs%3AC%3A%2Fa%20b%2F%C3%A9~_.-");

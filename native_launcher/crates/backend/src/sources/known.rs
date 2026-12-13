@@ -130,7 +130,35 @@ fn quote(text: &str) -> String {
 
 /// `build_project_thumb_url`: the Projects window card's key art.
 fn thumb_url(port: i64, slug: &str) -> String {
-    format!("http://127.0.0.1:{port}/project-thumb/{}", quote(slug))
+    thumb_url_with(port, slug, crate::local_secret().as_deref())
+}
+
+fn thumb_url_with(port: i64, slug: &str, secret: Option<&str>) -> String {
+    let slug = quote(slug);
+    format!("http://127.0.0.1:{port}{}", signed_path_with(secret, "project-thumb", &slug, &slug))
+}
+
+/// The UI port's `server::media_signature`: HMAC-SHA256 of `ducky-media:<scope>` keyed with
+/// the local secret, as 32 hex characters.
+pub fn media_signature(secret: &str, scope: &str) -> String {
+    let mac = crate::workflows::nodes::files::hmac_sha256(secret.as_bytes(), format!("ducky-media:{scope}").as_bytes());
+    mac.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// A media link the window's `<img>`, `<video>` or iframe can open on macOS and Linux, where
+/// it can't send the secret header: `/<route>/~<sig>/<rest>`, the signature over
+/// `<route>/<scope>` (`scope` = `rest` for one file, its first folder for a model's or a
+/// plugin's files; both percent-encoded as in the URL). The UI port checks it and strips it
+/// (`server::SIGNED_ROUTES`). No secret file yet: the plain path.
+pub fn signed_path(route: &str, scope: &str, rest: &str) -> String {
+    signed_path_with(crate::local_secret().as_deref(), route, scope, rest)
+}
+
+pub fn signed_path_with(secret: Option<&str>, route: &str, scope: &str, rest: &str) -> String {
+    match secret {
+        Some(secret) => format!("/{route}/~{}/{rest}", media_signature(secret, &format!("{route}/{scope}"))),
+        None => format!("/{route}/{rest}"),
+    }
 }
 
 /// Islands whose one-time deploy a rescan started in this process (`_deployed_roots`).
@@ -212,6 +240,15 @@ pub async fn list_known_projects(api: Arc<Api>, args: Map<String, Value>) -> Res
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_signature_matches_the_servers() {
+        // Same vector as `server` `the_signature_matches_the_backends`.
+        assert_eq!(media_signature("s3cret", "project-media/art%2Fpic%20one.png"), "27db0706f8d542a4cc232c61565e7ec1");
+        let model = signed_path_with(Some("s3cret"), "model-files", "art", "art/");
+        assert_eq!(model, format!("/model-files/~{}/art/", media_signature("s3cret", "model-files/art")));
+        assert_eq!(signed_path_with(None, "plugin-ui", "rojo", "rojo/index.html"), "/plugin-ui/rojo/index.html");
+    }
+
     fn island(parent: &Path, name: &str, key_art: bool) -> String {
         let root = parent.join(name);
         std::fs::create_dir_all(root.join("Content")).unwrap();
@@ -247,7 +284,9 @@ mod tests {
         let labels: Vec<&Value> = out["sources"].as_array().unwrap().iter().map(|s| &s["label"]).collect();
         assert_eq!(labels, [&json!("UEFN"), &json!("Other"), &json!("Roblox")]);
         assert!(thumbnail_path(&a).ends_with("Icon128.png"));
-        assert_eq!(thumb_url(4199, "a b_1"), "http://127.0.0.1:4199/project-thumb/a%20b_1");
+        assert_eq!(thumb_url_with(4199, "a b_1", None), "http://127.0.0.1:4199/project-thumb/a%20b_1");
+        let sig = media_signature("s3cret", "project-thumb/a%20b_1");
+        assert_eq!(thumb_url_with(4199, "a b_1", Some("s3cret")), format!("http://127.0.0.1:4199/project-thumb/~{sig}/a%20b_1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

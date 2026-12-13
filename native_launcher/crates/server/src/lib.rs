@@ -23,6 +23,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
 pub const DEFAULT_HOLD: Duration = Duration::from_secs(30);
 /// How long a start waits for the UI port the closing Ducky still holds ([`Server::bind_when_free`]).
 pub const PORT_WAIT: Duration = Duration::from_secs(30);
@@ -507,14 +510,25 @@ fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
             return respond(&mut client, 431, "text/plain", b"request head too large", false);
         }
     };
-    let head = match parse_head(&buf[..end]) {
+    let mut head = match parse_head(&buf[..end]) {
         Some(h) => h,
         None => return respond(&mut client, 400, "text/plain", b"bad request", false),
     };
+    let mut end = end;
+    let mut signed = false;
+    if let Some(link) = split_signed(&head) {
+        let carried = routes.secret.as_deref().is_some_and(|s| carries_secret(&buf[..end], s));
+        signed = link.valid(routes.secret.as_deref().unwrap_or_else(|| local_secret()));
+        // Off, or a caller that sent the header anyway: an old link still opens its file.
+        if signed || carried || routes.secret.is_none() {
+            (buf, end) = unsigned(&buf, end, &link.sig);
+            head.path = link.plain;
+        }
+    }
     // A request that got this far past an owned remote sign-in was authorized by it.
     let to_rust = to_rust(routes.rust_paths, &head, routes.remote.is_some());
     if let Some(secret) = &routes.secret {
-        if head.local && !carries_secret(&buf[..end], secret) && !is_static(routes, &head, to_rust) {
+        if head.local && !signed && !carries_secret(&buf[..end], secret) && !is_static(routes, &head, to_rust) && !is_public(&head) {
             return respond(&mut client, 401, "text/plain", REFUSED.as_bytes(), false);
         }
     }
@@ -645,6 +659,91 @@ pub fn secret_protocol_echo(raw: &[u8]) -> String {
 /// A UI build file this port serves itself: the page must paint before it has any secret.
 fn is_static(routes: &Routes, head: &Head, to_rust: bool) -> bool {
     !to_rust && !is_backend(head) && routes.roots.iter().any(|r| resolve_static(r, &head.path).is_some_and(|f| f.is_file()))
+}
+
+/// Read-only files with nothing private in them: cached web fonts and the plugin panels'
+/// shared kit, which a plugin page loads by absolute path (no token).
+fn is_public(head: &Head) -> bool {
+    let read = head.method == "GET" || head.method == "HEAD";
+    read && !head.websocket && !head.path.contains("..") && (["/__fonts/", "/plugin-ui/_kit/"].iter().any(|p| head.path.starts_with(p)) || workflow_signed(&head.path))
+}
+
+/// `/workflow-media/<sig>/<token>/<name>`: signed with the workflow key the backend holds,
+/// which checks it before it opens the file (`files::serve`).
+fn workflow_signed(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/workflow-media/") else { return false };
+    let mut parts = rest.splitn(3, '/');
+    let sig = parts.next().unwrap_or_default();
+    sig.len() == 32 && sig.bytes().all(|b| b.is_ascii_hexdigit()) && parts.next().is_some_and(|t| !t.is_empty()) && parts.next().is_some_and(|n| !n.is_empty())
+}
+
+/// The media routes a signed link opens without the secret header (the macOS and Linux
+/// web views can't add one to `<img>`, `<video>`, fonts or an iframe), and whether its
+/// signature covers the folder (the first segment: a model's textures, a plugin's assets)
+/// rather than the one file. `/workflow-media/` signs with its own key, checked by the backend.
+pub const SIGNED_ROUTES: [(&str, bool); 8] = [
+    ("project-media", false),
+    ("project-thumb", false),
+    ("chat-attachments", false),
+    ("generated-images", false),
+    ("tool-captures", false),
+    ("user-sounds", false),
+    ("model-files", true),
+    ("plugin-ui", true),
+];
+
+/// What a link's signature is made over: `ducky-media:<route>/<file or folder>`, the URL's
+/// own (percent-encoded) text.
+pub const SIGNED_PREFIX: &str = "ducky-media:";
+
+/// The 32 hex characters a link carries as `/<route>/~<sig>/<rest>`: HMAC-SHA256 of
+/// [`SIGNED_PREFIX`] + `scope`, keyed with the local secret. In the path, not the query:
+/// a relative URL (a texture, a plugin's script) keeps it.
+pub fn media_signature(secret: &str, scope: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
+    mac.update(SIGNED_PREFIX.as_bytes());
+    mac.update(scope.as_bytes());
+    mac.finalize().into_bytes().iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// A request for `/<route>/~<sig>/<rest>` under [`SIGNED_ROUTES`].
+struct SignedLink {
+    sig: String,
+    /// The path without the token, as the backend routes it.
+    plain: String,
+    scope: String,
+}
+
+impl SignedLink {
+    fn valid(&self, secret: &str) -> bool {
+        let want = media_signature(secret, &self.scope);
+        want.len() == self.sig.len() && want.bytes().zip(self.sig.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    }
+}
+
+/// A read of a signed media link: one file, or one folder for the folder routes; never a
+/// websocket, a write, `..`, or a path outside [`SIGNED_ROUTES`].
+fn split_signed(head: &Head) -> Option<SignedLink> {
+    if !(head.method == "GET" || head.method == "HEAD") || head.websocket {
+        return None;
+    }
+    let path = head.path.strip_prefix('/')?;
+    let (route, folder) = SIGNED_ROUTES.iter().copied().find(|(r, _)| path.strip_prefix(r).is_some_and(|p| p.starts_with("/~")))?;
+    let (sig, rest) = path[route.len() + 2..].split_once('/')?;
+    if sig.len() != 32 || !sig.bytes().all(|b| b.is_ascii_hexdigit()) || rest.is_empty() || rest.contains("..") {
+        return None;
+    }
+    let part = if folder { rest.split('/').next().filter(|s| !s.is_empty())? } else { rest };
+    Some(SignedLink { sig: sig.to_string(), plain: format!("/{route}/{rest}"), scope: format!("{route}/{part}") })
+}
+
+/// The request with `/~<sig>` taken out of its request line, and the head's new end.
+fn unsigned(buf: &[u8], end: usize, sig: &str) -> (Vec<u8>, usize) {
+    let line_end = find(buf, b"\r\n").unwrap_or(end);
+    let line = String::from_utf8_lossy(&buf[..line_end]).replacen(&format!("/~{sig}"), "", 1);
+    let out = [line.as_bytes(), &buf[line_end..]].concat();
+    let cut = buf.len() - out.len();
+    (out, end - cut)
 }
 
 /// Set on a request from another Host whose remote cookie this port checked, so the Rust
@@ -1031,6 +1130,89 @@ mod tests {
         let server = guarded("static");
         assert_eq!(status(&server, "/", ""), 200);
         assert_eq!(status(&server, "/index.html", ""), 200);
+    }
+
+    /// `/<route>/~<sig>/<rest>`, signed for `scope` with the test server's secret.
+    fn signed(route: &str, scope: &str, rest: &str) -> String {
+        format!("/{route}/~{}/{rest}", media_signature("s3cret", &format!("{route}/{scope}")))
+    }
+
+    #[test]
+    fn the_signature_matches_the_backends() {
+        // Same vector as backend `sources::known` `the_signature_matches_the_servers`.
+        assert_eq!(media_signature("s3cret", "project-media/art%2Fpic%20one.png"), "27db0706f8d542a4cc232c61565e7ec1");
+    }
+
+    #[test]
+    fn a_signed_media_link_passes_without_the_header() {
+        let server = guarded("signed");
+        // Past the guard: no backend and no file here, so a 404.
+        for (route, rest) in [("project-media", "art%2Fpic%20one.png"), ("project-thumb", "a%20b_1"), ("chat-attachments", "abc/x.png")] {
+            assert_eq!(status(&server, &signed(route, rest, rest), ""), 404, "{route}");
+        }
+        assert_eq!(status(&server, &signed("model-files", "art", "art/tex/a.png"), ""), 404);
+        let head = |m: &str, p: &str| parse_head(format!("{m} {p} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).unwrap();
+        let link = split_signed(&head("GET", &signed("project-media", "a.png", "a.png"))).unwrap();
+        assert_eq!(link.plain, "/project-media/a.png");
+        assert!(split_signed(&head("POST", &signed("project-media", "a.png", "a.png"))).is_none());
+        let raw = format!("GET {}?v=2 HTTP/1.1\r\nHost: x\r\n\r\nbody", signed("project-media", "a.png", "a.png"));
+        let (out, end) = unsigned(raw.as_bytes(), raw.len() - 4, &link.sig);
+        assert_eq!(String::from_utf8(out.clone()).unwrap(), "GET /project-media/a.png?v=2 HTTP/1.1\r\nHost: x\r\n\r\nbody");
+        assert_eq!(&out[end..], b"body");
+    }
+
+    #[test]
+    fn an_unsigned_or_altered_link_gets_401() {
+        let server = guarded("altered");
+        assert_eq!(status(&server, "/project-media/a.png", ""), 401);
+        let good = signed("project-media", "a.png", "a.png");
+        assert_eq!(status(&server, &good, ""), 404, "the same link, untouched");
+        let sig = &good["/project-media/~".len().."/project-media/~".len() + 32];
+        let bad_sig: String = sig.chars().map(|c| if c == '0' { '1' } else { '0' }).collect();
+        assert_eq!(status(&server, &good.replace(sig, &bad_sig), ""), 401);
+        assert_eq!(status(&server, &format!("/project-media/~{}/a.png", media_signature("other", "project-media/a.png")), ""), 401);
+        // A signature never opens the panel API.
+        assert_eq!(status(&server, &format!("/__panel_api/~{sig}/sandbox_apps"), ""), 401);
+    }
+
+    #[test]
+    fn a_signature_for_one_file_does_not_open_another() {
+        let server = guarded("another");
+        let for_a = media_signature("s3cret", "project-media/a.png");
+        assert_eq!(status(&server, &format!("/project-media/~{for_a}/b.png"), ""), 401);
+        assert_eq!(status(&server, &format!("/project-thumb/~{for_a}/a.png"), ""), 401);
+        assert_eq!(status(&server, &format!("/project-media/~{for_a}/a.png/../b.png"), ""), 401);
+        // A folder's signature opens that folder only.
+        assert_eq!(status(&server, &signed("model-files", "art", "other/a.png"), ""), 401);
+    }
+
+    #[test]
+    fn fonts_need_no_secret() {
+        let server = guarded("fonts");
+        assert_ne!(status(&server, "/__fonts/inter/font.css", ""), 401);
+        assert_ne!(status(&server, "/plugin-ui/_kit/kit.css", ""), 401);
+        assert_eq!(status(&server, "/__fonts/../__panel_api/x", ""), 401);
+        assert_ne!(status(&server, &format!("/workflow-media/{}/dG9r/a.png", "ab".repeat(16)), ""), 401);
+        assert_eq!(status(&server, "/workflow-media/nothex/dG9r/a.png", ""), 401);
+    }
+
+    #[test]
+    fn a_plugin_token_covers_only_its_plugin() {
+        let server = guarded("plugin");
+        let token = media_signature("s3cret", "plugin-ui/rojo");
+        assert_eq!(status(&server, &format!("/plugin-ui/~{token}/rojo/index.html"), ""), 404);
+        assert_eq!(status(&server, &format!("/plugin-ui/~{token}/rojo/js/app.js"), ""), 404);
+        assert_eq!(status(&server, &format!("/plugin-ui/~{token}/blender/index.html"), ""), 401);
+        assert_eq!(status(&server, "/plugin-ui/rojo/index.html", ""), 401);
+    }
+
+    #[test]
+    fn with_the_guard_off_a_signed_link_still_reaches_its_route() {
+        let root = std::env::temp_dir().join(format!("ducky-secret-off-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("project-media")).unwrap();
+        std::fs::write(root.join("project-media").join("a.png"), "png").unwrap();
+        let server = Server::bind(0, root, Duration::ZERO).unwrap();
+        assert_eq!(status(&server, &format!("/project-media/~{}/a.png", "0".repeat(32)), ""), 200);
     }
 
     #[test]
