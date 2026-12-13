@@ -23,6 +23,7 @@ pub mod inspect;
 pub mod inventory;
 pub mod logs;
 pub mod mcp;
+pub mod network_view;
 pub mod operations;
 pub mod overview;
 pub mod panel;

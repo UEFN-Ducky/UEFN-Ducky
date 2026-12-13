@@ -213,6 +213,14 @@ pub fn remembered(sandbox: &Path) -> Vec<String> {
     names
 }
 
+/// The shared networks this chat may name as external in a compose file (`check_compose`'s
+/// `joined`): remembered in its own manifest AND seated in the ledger. Either record alone
+/// (a copied manifest, a stale seat) is not membership.
+pub fn verified(ledger: &Ledger, me: &Chat) -> Vec<String> {
+    let seats = ledger.read();
+    remembered(me.sandbox).into_iter().filter(|n| seats.get(n).is_some_and(|c| c.contains_key(&me.owner.chat))).collect()
+}
+
 /// A stack (or pod, or box) started after a join: connect it to every remembered network.
 pub fn join_remembered<E: Commands + ?Sized>(engine: &E, ledger: &Ledger, me: &Chat, members: &[Member]) -> Result<Vec<String>, String> {
     let names = remembered(me.sandbox);
@@ -383,6 +391,19 @@ mod tests {
         assert_eq!(joined, ["team-dev"]);
         assert_eq!(vm.jobs("connect"), [["network", "connect", "--alias", "api", "ducky-net-team-dev", "a-api"]]);
         assert_eq!(status(&s.ledger, "a")[0]["services"], json!(["api"]));
+    }
+
+    #[test]
+    fn only_a_membership_on_both_records_is_verified() {
+        let (s, vm) = (setup(), Vm::default());
+        join(&vm, &s.ledger, &s.chat(0), "team-dev", &[]).unwrap();
+        assert_eq!(verified(&s.ledger, &s.chat(0)), ["team-dev"]);
+        assert!(verified(&s.ledger, &s.chat(1)).is_empty(), "another chat's seat is not this chat's");
+        paths::record(s.chat(1).sandbox, "network", json!({"action": "join", "name": "team-dev"}));
+        assert!(verified(&s.ledger, &s.chat(1)).is_empty(), "a manifest line alone is not membership");
+        leave(&vm, &s.ledger, &s.chat(0), "team-dev").unwrap();
+        let reloaded = Ledger::new(s.ledger.path.clone());
+        assert!(verified(&reloaded, &s.chat(0)).is_empty(), "a leave survives a restart");
     }
 
     #[test]
