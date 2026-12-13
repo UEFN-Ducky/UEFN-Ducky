@@ -492,6 +492,189 @@ async fn sandbox_stats(args: Value, who: Value) -> Value {
     reply(&args, &agent_reads::failed(NO_METER, "unsupported"))
 }
 
+/// The real `sandbox_stats` (S8.25 + S8.33: `range`, a cluster's `pods`), written and kept out
+/// of the build: `sandbox/stats.rs` and `stats_tool.rs` are not declared in `sandbox/mod.rs`
+/// yet. Whoever declares them deletes the `cfg(any())` line and points `planned_tools()` at
+/// `live_stats::sandbox_stats`.
+#[cfg(any())]
+mod live_stats {
+    use serde_json::{json, Value};
+
+    use super::super::vm::{cluster, kind, pod_stats};
+    use super::super::{stats, stats_tool};
+    use super::{agent_reads, no_chat, reply, scoped_feed};
+
+    /// One of this chat's clusters by name or id; another chat's reads as missing.
+    fn my_cluster(feed: &dyn agent_reads::Feed, me: &agent_reads::Caller, name: &str) -> Result<agent_reads::Resource, Value> {
+        let name = name.trim();
+        feed.resources()
+            .into_iter()
+            .find(|r| r.kind == "cluster" && r.owner_chat == me.chat && (r.project.is_empty() || r.project == me.project) && (r.name == name || r.id == name))
+            .ok_or_else(|| agent_reads::failed(&format!("No cluster {name:?} in this chat's sandbox."), "not_found"))
+    }
+
+    /// `sandbox_stats(seconds, range, pods, name)` for one chat. `pods` is asked only for a
+    /// running cluster of this chat's; a stopped one answers its state and no pods.
+    pub fn stats_answer(
+        meter: &stats::Meter,
+        src: &dyn stats::Source,
+        feed: &dyn agent_reads::Feed,
+        me: &agent_reads::Caller,
+        targets: &[stats::Target],
+        args: &Value,
+        pods: &dyn Fn(&str) -> Result<Vec<pod_stats::Pod>, String>,
+        wait: stats_tool::Wait,
+    ) -> Value {
+        let range = match args.get("range").and_then(Value::as_str).map(str::trim) {
+            None | Some("") => None,
+            Some(word) => match stats::Range::parse(word) {
+                Some(range) => Some(range),
+                None => return json!({"ok": false, "code": "bad_request", "error": "range is 10m, 1h or 24h"}),
+            },
+        };
+        let cluster = if args.get("pods").and_then(Value::as_bool) == Some(true) {
+            let c = match my_cluster(feed, me, args["name"].as_str().unwrap_or("")) {
+                Ok(c) => c,
+                Err(refused) => return refused,
+            };
+            let listed = if c.state == "running" { pods(&c.name) } else { Ok(Vec::new()) };
+            Some(match listed {
+                Ok(list) => json!({"name": c.name, "state": c.state, "pods": list}),
+                Err(why) => json!({"name": c.name, "state": c.state, "pods": [], "error": agent_reads::clean(&why)}),
+            })
+        } else {
+            None
+        };
+        let seconds = args["seconds"].as_u64().unwrap_or(0).min(stats_tool::MAX_SECONDS);
+        let ask = stats_tool::Ask { sandbox: &me.chat, targets, budget: None, caps: Value::Null, range };
+        let mut out = stats_tool::sandbox_stats(meter, src, &ask, seconds, wait);
+        if let Some(c) = cluster {
+            out["cluster"] = c;
+        }
+        out
+    }
+
+    pub async fn sandbox_stats(args: Value, who: Value) -> Value {
+        let Some(me) = agent_reads::caller(&who) else { return reply(&args, &no_chat()) };
+        let Some(feed) = scoped_feed() else { return reply(&args, &agent_reads::unsupported()) };
+        // kubectl only for a running cluster of this chat's: its tools are installed (the
+        // cluster needed them), so `ensure_tools` finds them and downloads nothing.
+        let mut tools = None;
+        if args.get("pods").and_then(Value::as_bool) == Some(true) {
+            if let Ok(c) = my_cluster(feed.as_ref(), &me, args["name"].as_str().unwrap_or("")) {
+                if c.state == "running" {
+                    tools = kind::ensure_tools().await.ok().map(|t| (t.kubectl, cluster::MACHINE.kubeconfig(&c.name)));
+                }
+            }
+        }
+        // ponytail: no production row list (targets) reaches the tools yet; `over` and the rows
+        // fill in when the watchdog's rows are passed here.
+        let asked = args.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let pods = |name: &str| match &tools {
+                Some((kubectl, kubeconfig)) => pod_stats::pods(kubectl, kubeconfig, name).map_err(|e| e.to_string()),
+                None => Err("kubectl isn't set up for this cluster".to_string()),
+            };
+            let mut wait = stats_tool::real_wait;
+            stats_answer(stats::meter(), &stats::Live, feed.as_ref(), &me, &[], &asked, &pods, &mut wait)
+        })
+        .await;
+        let out = out.unwrap_or_else(|_| agent_reads::failed("Measuring stopped unexpectedly.", "internal"));
+        reply(&args, &out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::cell::Cell;
+        use std::time::Instant;
+
+        use serde_json::json;
+
+        use super::super::super::stats::tests::{p, set, Fake};
+        use super::super::super::stats::{Measure, Meter, Target, MINUTE};
+        use super::super::agent_reads::{Caller, Event, Feed, Job, Resource};
+        use super::*;
+
+        struct Clusters(Vec<Resource>);
+        impl Feed for Clusters {
+            fn resources(&self) -> Vec<Resource> {
+                self.0.clone()
+            }
+            fn jobs(&self) -> Vec<Job> {
+                Vec::new()
+            }
+            fn events(&self) -> Vec<Event> {
+                Vec::new()
+            }
+        }
+
+        fn cluster(name: &str, chat: &str, state: &str) -> Resource {
+            Resource { id: name.into(), kind: "cluster".into(), name: name.into(), owner_chat: chat.into(), state: state.into(), ..Default::default() }
+        }
+
+        fn me() -> Caller {
+            Caller { chat: "chat-a".into(), project: "P".into() }
+        }
+
+        fn pod(name: &str) -> pod_stats::Pod {
+            pod_stats::Pod { namespace: "default".into(), name: name.into(), cpu_percent: 12.5, memory_mb: 300 }
+        }
+
+        #[test]
+        fn stats_over_an_hour_answers_average_and_peak() {
+            let (fake, meter, t0) = (Fake::default(), Meter::default(), Instant::now());
+            let targets = [Target { name: "shop/api".into(), kind: "app".into(), sandbox: "chat-a".into(), measure: Measure::Tree(10), limit_mb: None }];
+            for (i, mb) in [600u64, 2100, 600, 600].into_iter().enumerate() {
+                set(&fake, &[p(10, 1, "node", mb, 0.0)]);
+                meter.snapshot(&fake, &targets, None, false, t0 + MINUTE * i as u32);
+            }
+            let now = t0 + MINUTE * 3;
+            let none = |_: &str| -> Result<Vec<pod_stats::Pod>, String> { panic!("no pods asked") };
+            let out = stats_answer(&meter, &fake, &Clusters(Vec::new()), &me(), &targets, &json!({"name": "shop", "range": "1h"}), &none, &mut |_| now);
+            assert_eq!(out["over"]["rows"]["shop/api"]["peak_mb"], 2100);
+            assert_eq!(out["over"]["rows"]["shop/api"]["memory_mb"], 975);
+            assert_eq!(out["over"]["rows"]["shop/api"]["range"], "1h");
+            let bad = stats_answer(&meter, &fake, &Clusters(Vec::new()), &me(), &targets, &json!({"range": "1w"}), &none, &mut |_| now);
+            assert_eq!((bad["ok"].clone(), bad["code"].clone()), (json!(false), json!("bad_request")));
+        }
+
+        #[test]
+        fn pods_are_listed_for_my_cluster_only() {
+            let (fake, meter, t0) = (Fake::default(), Meter::default(), Instant::now());
+            let feed = Clusters(vec![cluster("ducky-chat-a-1", "chat-a", "running"), cluster("ducky-chat-b-2", "chat-b", "running")]);
+            let asked = Cell::new(0);
+            let pods = |name: &str| {
+                asked.set(asked.get() + 1);
+                assert_eq!(name, "ducky-chat-a-1");
+                Ok(vec![pod("api-7d9"), pod("db-0")])
+            };
+            let out = stats_answer(&meter, &fake, &feed, &me(), &[], &json!({"pods": true, "name": "ducky-chat-a-1"}), &pods, &mut |_| t0);
+            assert_eq!(out["cluster"]["pods"].as_array().unwrap().len(), 2, "{out}");
+            assert_eq!(out["cluster"]["pods"][0]["name"], "api-7d9");
+            let theirs = stats_answer(&meter, &fake, &feed, &me(), &[], &json!({"pods": true, "name": "ducky-chat-b-2"}), &pods, &mut |_| t0);
+            assert_eq!(theirs["code"], "not_found");
+            assert!(!theirs.to_string().contains("chat-b"));
+            assert_eq!(asked.get(), 1, "another chat's cluster is never asked");
+        }
+
+        #[test]
+        fn a_stopped_cluster_lists_no_pods_and_starts_nothing() {
+            let (fake, meter, t0) = (Fake::default(), Meter::default(), Instant::now());
+            let feed = Clusters(vec![cluster("ducky-chat-a-1", "chat-a", "stopped")]);
+            let asked = Cell::new(0);
+            let pods = |_: &str| {
+                asked.set(asked.get() + 1);
+                Ok(Vec::new())
+            };
+            let out = stats_answer(&meter, &fake, &feed, &me(), &[], &json!({"pods": true, "name": "ducky-chat-a-1"}), &pods, &mut |_| t0);
+            assert_eq!(out["cluster"]["state"], "stopped");
+            assert_eq!(out["cluster"]["pods"], json!([]));
+            assert_eq!(asked.get(), 0, "nothing asked of a stopped cluster");
+            assert_eq!(fake.podman_calls.get(), 0, "the machine isn't woken");
+        }
+    }
+}
+
 const NO_LIMITS_HOST: &str = "Reading and changing caps from a chat isn't connected on this Ducky yet; the Sandbox tab changes them.";
 
 /// `sandbox_limits`: reads and changes caps, so an action. `vm/limits.rs` (S8.26) is not
