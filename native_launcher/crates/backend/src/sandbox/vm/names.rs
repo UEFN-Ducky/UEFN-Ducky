@@ -89,21 +89,54 @@ pub fn setup_script() -> String {
     format!("mkdir -p /etc/containers/registries.conf.d && printf '%s' '{REGISTRIES_CONF}' > {REGISTRIES_PATH}")
 }
 
-/// The machine-setup job (S6.2): `podman machine ssh <machine> sudo sh -c <script>`, one
-/// argv item per argument.
+/// The machine-setup job: `podman machine ssh <machine> sudo sh -c '<script>'`. For the Mac
+/// and Linux machine set-up; Windows runs [`setup_script`] through its own `Podman::sh`.
+/// `podman machine ssh` joins its argv into one remote line, so the script travels as one
+/// single-quoted argument.
 pub fn setup_job(machine: &str) -> JobSpec {
     JobSpec {
         program: "podman".into(),
-        args: ["machine", "ssh", machine, "sudo", "sh", "-c", &setup_script()].iter().map(|a| a.to_string()).collect(),
+        args: ["machine", "ssh", machine, "sudo", "sh", "-c", &sh_quote(&setup_script())].iter().map(|a| a.to_string()).collect(),
         cwd: None,
         env: Vec::new(),
         timeout: SETUP_TIMEOUT,
     }
 }
 
+/// `text` as one single-quoted word for a POSIX shell (`'` becomes `'\''`).
+pub fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a POSIX shell makes of a line of single-quoted and bare words.
+    fn sh_words(line: &str) -> Vec<String> {
+        let (mut words, mut word, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => {
+                    quoted = !quoted;
+                    any = true;
+                }
+                '\\' if !quoted => word.extend(chars.next()),
+                ' ' if !quoted => {
+                    if any || !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                    }
+                    any = false;
+                }
+                c => word.push(c),
+            }
+        }
+        if any || !word.is_empty() {
+            words.push(word);
+        }
+        words
+    }
 
     fn owner() -> OwnerKey {
         OwnerKey::new("b2e65e88-ecd9", "box")
@@ -167,9 +200,27 @@ mod tests {
         let job = setup_job("ducky");
         assert!(job.validate().is_ok());
         assert_eq!(&job.args[..6], ["machine", "ssh", "ducky", "sudo", "sh", "-c"]);
-        let script = &job.args[6];
+        let script = &sh_words(&job.args[6])[0];
         assert!(script.ends_with(&format!("> {REGISTRIES_PATH}")), "{script}");
         assert!(script.contains(r#"unqualified-search-registries = ["docker.io"]"#));
         assert!(script.contains(r#"short-name-mode = "permissive""#));
+    }
+
+    #[test]
+    fn the_setup_job_sends_its_script_as_one_argument() {
+        let job = setup_job("ducky");
+        assert_eq!(&job.args[3..6], ["sudo", "sh", "-c"]);
+        assert_eq!(job.args.len(), 7, "one element after sh -c");
+        assert!(job.args[6].starts_with("'mkdir -p /etc/containers/registries.conf.d && "), "{}", job.args[6]);
+        // The remote shell sees the joined line; the script must come back whole.
+        let remote = sh_words(&job.args[3..].join(" "));
+        assert_eq!(remote, ["sudo", "sh", "-c", &setup_script()]);
+    }
+
+    #[test]
+    fn a_quote_inside_the_script_survives() {
+        for text in ["printf '%s' 'a b' > /x", "it's", "''", ""] {
+            assert_eq!(sh_words(&sh_quote(text)), [text], "{text}");
+        }
     }
 }
