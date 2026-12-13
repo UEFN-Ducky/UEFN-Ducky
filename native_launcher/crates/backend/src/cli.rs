@@ -383,8 +383,11 @@ fn lima_vm(limactl: &std::path::Path, env: &[(String, String)], lima_home: &std:
     Ok(Some(vm))
 }
 
-/// Read this PC's facts without starting anything.
-fn read_vm_facts() -> VmFacts {
+/// This PC's sandbox VM facts, for `vm_removal`: what `--remove-sandbox-vm` and the Sandbox
+/// tab's `sandbox_vm_remove` both decide from. Only reads: kept machine-name files, and the
+/// engine's own list/inspect answers. Starts nothing (a stopped machine stays stopped, no
+/// machine name is made); a fact it couldn't read is that field's `Err`.
+pub fn read_vm_facts() -> VmFacts {
     use crate::sandbox::vm::uninstall::Os;
     let app_data = crate::app_data_dir();
     let tools_root = crate::sandbox::paths::tools_root();
@@ -757,6 +760,13 @@ mod tests {
             },
         );
         (got, ran.into_inner())
+    }
+
+    /// The panel (`sandbox::panel`) reads the same facts the CLI removal does.
+    #[test]
+    fn the_vm_facts_reader_is_callable_with_no_arguments() {
+        let _: fn() -> VmFacts = read_vm_facts;
+        let _: fn() -> crate::cli::VmFacts = crate::cli::read_vm_facts;
     }
 
     #[test]
