@@ -105,13 +105,15 @@ impl Probe for PodmanProbe {
         self.engine.state()
     }
     fn list(&self, kind: &str) -> Result<Vec<Row>, String> {
-        if kind != "service" {
-            return Ok(Vec::new());
-        }
+        let args: &[&str] = match kind {
+            "service" => &["ps", "-a", "--format", "json"],
+            "image" => &["image", "ls", "--format", "json"],
+            _ => return Ok(Vec::new()),
+        };
         let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let job = vm::JobSpec {
             program: "podman".into(),
-            args: ["ps", "-a", "--format", "json"].map(String::from).to_vec(),
+            args: args.iter().map(|a| a.to_string()).collect(),
             cwd: None,
             env: Vec::new(),
             timeout: std::time::Duration::from_secs(10),
@@ -120,7 +122,8 @@ impl Probe for PodmanProbe {
         if done.exit_code != 0 {
             return Err(String::from_utf8_lossy(&done.stderr).trim().to_string());
         }
-        super::rows::parse_ps(&String::from_utf8_lossy(&done.stdout))
+        let text = String::from_utf8_lossy(&done.stdout);
+        if kind == "image" { super::overview::parse_images(&text) } else { super::rows::parse_ps(&text) }
     }
 }
 

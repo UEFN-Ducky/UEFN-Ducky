@@ -2,10 +2,19 @@
 //! the shared [`Inventory`] cache. Never probes, so a closed menu polling it starts nothing.
 //!
 //! A kind never listed successfully counts `null` (unknown), never 0.
+//!
+//! S8.12: [`sandbox_overview`] answers the tab's one call: each sandbox (also one with only
+//! a clone or worktree), its size from the 30 s [`Sizes`] store, its rows with process
+//! figures, the VM's state and the permitted images.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{json, Map, Value};
 
-use super::inventory::{engine_word, Inventory};
+use super::inventory::{engine_word, system_clock, Clock, Inventory, Row};
+use super::paths;
+use super::rows::{chat_rows, merge_apps};
 
 pub fn overview(inv: &Inventory) -> Value {
     let snaps = inv.snapshots();
@@ -32,11 +41,388 @@ pub fn overview(inv: &Inventory) -> Value {
     })
 }
 
+// ── S8.12: every sandbox and what is in it, for the tab ──────────────────────────────────
+
+/// Sizes are fresh this long; older ones answer null and are measured again.
+pub const SIZE_TTL_MS: u64 = 30_000;
+const WARN_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+fn mb(bytes: u64) -> f64 {
+    ((bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0
+}
+
+#[derive(Default)]
+struct SizeState {
+    known: HashMap<String, (u64, u64)>,
+    queue: VecDeque<String>,
+    busy: bool,
+}
+
+/// The 30 s size store. Asking for a size it doesn't hold answers None and queues the
+/// sandbox; one background thread measures the queue one sandbox at a time.
+pub struct Sizes {
+    state: Mutex<SizeState>,
+    measure: Arc<dyn Fn(&str) -> u64 + Send + Sync>,
+    clock: Clock,
+}
+
+impl Sizes {
+    pub fn new(measure: Arc<dyn Fn(&str) -> u64 + Send + Sync>, clock: Clock) -> Arc<Self> {
+        Arc::new(Self { state: Mutex::default(), measure, clock })
+    }
+
+    /// Sandbox folders on disk (`paths::dir_size`, the same 200 000-file cap as `size_of`).
+    pub fn production() -> Arc<Self> {
+        Self::new(Arc::new(|conv| paths::sandbox_dir(conv, false).map_or(0, |dir| paths::dir_size(&dir, 200_000))), system_clock())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SizeState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The size if measured in the last [`SIZE_TTL_MS`], else None (and it gets measured).
+    pub fn get(self: &Arc<Self>, conv_id: &str) -> Option<u64> {
+        let now = (self.clock)();
+        let mut s = self.lock();
+        if let Some((at, bytes)) = s.known.get(conv_id) {
+            if now.saturating_sub(*at) < SIZE_TTL_MS {
+                return Some(*bytes);
+            }
+        }
+        if !s.queue.iter().any(|q| q == conv_id) {
+            s.queue.push_back(conv_id.to_string());
+        }
+        if !s.busy {
+            s.busy = true;
+            let me = self.clone();
+            std::thread::spawn(move || me.drain());
+        }
+        None
+    }
+
+    fn drain(&self) {
+        loop {
+            let Some(conv) = ({
+                let mut s = self.lock();
+                let next = s.queue.pop_front();
+                s.busy = next.is_some();
+                next
+            }) else {
+                return;
+            };
+            let bytes = (self.measure)(&conv);
+            let at = (self.clock)();
+            self.lock().known.insert(conv, (at, bytes));
+        }
+    }
+}
+
+/// `podman image ls --format json` as inventory rows (kind `image`); `detail` holds
+/// `{size_mb, created, conv_id, own}`.
+pub fn parse_images(text: &str) -> Result<Vec<Row>, String> {
+    let list: Vec<Value> = serde_json::from_str(text).map_err(|e| format!("podman image ls answered something unreadable: {e}"))?;
+    Ok(list
+        .iter()
+        .map(|i| {
+            let name = i["Names"][0].as_str().or_else(|| i["RepoTags"][0].as_str()).unwrap_or_default().to_string();
+            let conv = i["Labels"]["ducky.chat"].as_str().unwrap_or_default().to_string();
+            let detail = json!({
+                "size_mb": mb(i["Size"].as_u64().unwrap_or(0)), "created": i["Created"].as_f64().unwrap_or(0.0),
+                "conv_id": conv, "own": name.contains("ducky-box"),
+            });
+            Row { id: i["Id"].as_str().unwrap_or_default().to_string(), kind: "image".into(), name, owner_chat: conv, state: String::new(), detail: detail.to_string() }
+        })
+        .collect())
+}
+
+/// What the VM side knows that the inventory doesn't (all optional until its owner fills it).
+#[derive(Clone, Debug, Default)]
+pub struct VmFigures {
+    pub why: String,
+    pub progress: Option<f64>,
+    pub machine_mb: Option<f64>,
+    pub k8s_mb: Option<f64>,
+}
+
+/// What `sandbox_overview` is built from; the callers that own each part pass it in.
+pub struct Inputs<'a> {
+    /// `paths::list_sandboxes()` rows; `walls`, `walls_why`, `networks`, `worktrees` and
+    /// `pictures` are copied when present.
+    pub sandboxes: Vec<Value>,
+    /// The Apps menu's own rows (`app_rows`), each with `conv_id` and, for a program,
+    /// `pid`, `command`, `cwd` and `env`.
+    pub apps: Vec<Value>,
+    /// The shared S8.24 sampler: a pid's `(memory_mb, cpu_percent)`.
+    pub figures: &'a dyn Fn(i64) -> (Option<f64>, Option<f64>),
+    pub title: &'a dyn Fn(&str) -> String,
+    pub vm: VmFigures,
+}
+
+/// One row for the tab: the Apps menu's fields plus process figures. `env` leaves as its
+/// names only.
+fn with_figures(mut row: Value, figures: &dyn Fn(i64) -> (Option<f64>, Option<f64>)) -> Value {
+    let mut names: Vec<String> = match row.get("env") {
+        Some(Value::Object(env)) => env.keys().cloned().collect(),
+        Some(Value::Array(list)) => list.iter().filter_map(|e| e.as_str()).map(|e| e.split('=').next().unwrap_or_default().to_string()).collect(),
+        _ => Vec::new(),
+    };
+    names.sort();
+    if let Some(obj) = row.as_object_mut() {
+        obj.remove("env");
+    }
+    let pid = row["pid"].as_i64().filter(|p| *p > 0);
+    let (memory, cpu) = pid.map(figures).unwrap_or((None, None));
+    row["pid"] = pid.map_or(Value::Null, |p| json!(p));
+    for key in ["command", "cwd"] {
+        if row[key].is_null() {
+            row[key] = json!("");
+        }
+    }
+    row["env_names"] = json!(names);
+    row["memory_mb"] = json!(memory);
+    row["cpu_percent"] = json!(cpu);
+    row
+}
+
+/// `sandbox_overview()`: `{ok, vm, sandboxes, images, totals}` in one call. Reads the shared
+/// inventory only: listing never starts the VM. While the VM's rows aren't current they
+/// leave as `saved_rows` / `saved_images`, apart from the (empty) live lists.
+pub fn sandbox_overview(inv: &Inventory, sizes: &Arc<Sizes>, input: Inputs) -> Value {
+    let live = inv.snapshot("service").is_some_and(|s| s.live);
+    let containers = chat_rows(inv);
+    let images_snap = inv.snapshot("image");
+    let images_live = images_snap.as_ref().is_some_and(|s| s.live);
+    let in_use: Vec<&str> = containers.iter().flat_map(|c| {
+        let own = c["image"].as_str().into_iter();
+        let svcs = c["services"].as_array().into_iter().flatten().filter_map(|s| s["image"].as_str());
+        own.chain(svcs).collect::<Vec<_>>()
+    }).collect();
+    let images: Vec<Value> = images_snap
+        .iter()
+        .flat_map(|s| s.rows.iter())
+        .filter_map(|r| {
+            let d: Value = serde_json::from_str(&r.detail).ok()?;
+            let own = d["own"] == true;
+            // Only images a chat built (labelled) and Ducky's own box image are listed.
+            (own || !r.owner_chat.is_empty()).then(|| {
+                let short = r.name.rsplit('/').next().unwrap_or(&r.name).trim_end_matches(":latest");
+                json!({
+                    "id": r.id, "name": r.name, "size_mb": d["size_mb"], "created": d["created"], "conv_id": r.owner_chat,
+                    "in_use": in_use.iter().any(|u| *u == r.name || *u == r.id || u.trim_end_matches(":latest") == short), "own": own,
+                })
+            })
+        })
+        .collect();
+
+    let mut total_bytes = 0u64;
+    let mut unmeasured = 0usize;
+    let (mut row_count, mut running) = (0usize, 0usize);
+    let sandboxes: Vec<Value> = input
+        .sandboxes
+        .iter()
+        .map(|sb| {
+            let conv = sb["conv_id"].as_str().unwrap_or_default();
+            let size = sizes.get(conv);
+            match size {
+                Some(b) => total_bytes += b,
+                None => unmeasured += 1,
+            }
+            let apps: Vec<Value> = input.apps.iter().filter(|a| a["conv_id"] == conv).cloned().collect();
+            let mine: Vec<Value> = containers.iter().filter(|c| c["conv_id"] == conv).cloned().collect();
+            let (now, saved) = if live { (mine, Vec::new()) } else { (Vec::new(), mine) };
+            let rows: Vec<Value> = merge_apps(apps, now, input.title).into_iter().map(|r| with_figures(r, input.figures)).collect();
+            let saved: Vec<Value> = saved.into_iter().map(|r| with_figures(r, input.figures)).collect();
+            row_count += rows.len();
+            running += rows.iter().filter(|r| r["running"] == true).count();
+            let copy = |key: &str, empty: Value| if sb[key].is_null() { empty } else { sb[key].clone() };
+            json!({
+                "conv_id": conv, "chat": (input.title)(conv), "path": sb["path"], "work": copy("work", Value::Null),
+                "size_mb": size.map(mb), "size_warning": size.is_some_and(|b| b > WARN_BYTES), "last_used": sb["last_used"],
+                "walls": copy("walls", json!("")), "walls_why": copy("walls_why", json!("")), "networks": copy("networks", json!([])),
+                "worktrees": copy("worktrees", json!([])), "pictures": copy("pictures", json!([])), "rows": rows, "saved_rows": saved,
+            })
+        })
+        .collect();
+
+    let images_mb: Option<f64> = images_snap.as_ref().filter(|s| s.known).map(|s| {
+        s.rows.iter().filter_map(|r| serde_json::from_str::<Value>(&r.detail).ok()?["size_mb"].as_f64()).sum()
+    });
+    let engine = inv.engine();
+    let (images, saved_images) = if images_live { (images, Vec::new()) } else { (Vec::new(), images) };
+    json!({
+        "ok": true,
+        "vm": {
+            "state": engine_word(&engine), "why": input.vm.why, "progress": input.vm.progress, "machine_mb": input.vm.machine_mb,
+            "images_mb": images_mb, "k8s_mb": input.vm.k8s_mb, "containers": if live { json!(containers.len()) } else { Value::Null },
+            "stale": inv.snapshots().iter().any(|s| s.stale), "last_seen_ms": inv.snapshot("service").and_then(|s| s.last_seen_ms),
+        },
+        "sandboxes": sandboxes,
+        "images": images,
+        "saved_images": saved_images,
+        "totals": {
+            "sandboxes": input.sandboxes.len(), "size_mb": mb(total_bytes), "unmeasured": unmeasured,
+            "rows": row_count, "running": running,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::inventory::tests::setup;
+    use crate::sandbox::inventory::tests::{fake_clock, setup};
     use crate::sandbox::vm::EngineState;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const PS: &str = r#"[
+      {"Id":"a1","Names":["shop-web-1"],"Image":"localhost/shop:latest","State":"running","Created":1700000300,
+       "Labels":{"ducky.chat":"chat-a","com.docker.compose.project":"shop","com.docker.compose.service":"web"},
+       "Ports":[{"host_port":5173,"range":1}],"Networks":["shop_default"]}
+    ]"#;
+    const IMAGES: &str = r#"[
+      {"Id":"i1","Names":["localhost/shop:latest"],"Size":104857600,"Created":1700000000,"Labels":{"ducky.chat":"chat-a"}},
+      {"Id":"i2","Names":["localhost/ducky-box:3"],"Size":209715200,"Created":1700000001},
+      {"Id":"i3","Names":["docker.io/someone/private:1"],"Size":1,"Created":1}
+    ]"#;
+
+    fn sandboxes() -> Vec<Value> {
+        vec![
+            json!({"conv_id": "chat-a", "path": "C:/sb/chat-a", "last_used": 10.0, "walls": "native", "worktrees": []}),
+            json!({"conv_id": "chat-b", "path": "C:/sb/chat-b", "last_used": 5.0, "worktrees": [{"repo": "r", "path": "p"}]}),
+        ]
+    }
+
+    fn apps() -> Vec<Value> {
+        vec![json!({"conv_id": "chat-a", "name": "vite", "running": true, "pid": 42, "ports": [5174], "launched": 9.0,
+                    "command": "npm run dev", "cwd": "work", "env": {"API_KEY": "sk-secret-value", "PORT": "5174"}})]
+    }
+
+    fn sizes_now(bytes: u64) -> Arc<Sizes> {
+        let s = Sizes::new(Arc::new(move |_| bytes), fake_clock().0);
+        for conv in ["chat-a", "chat-b"] {
+            s.lock().known.insert(conv.into(), (1_000_000, bytes));
+        }
+        s
+    }
+
+    fn loaded(engine: EngineState) -> (Arc<Inventory>, Arc<crate::sandbox::inventory::tests::FakeProbe>) {
+        let (inv, probe, _) = setup(engine, 0);
+        let mut rows = crate::sandbox::rows::parse_ps(PS).unwrap();
+        rows.extend(parse_images(IMAGES).unwrap());
+        *probe.rows.lock().unwrap() = rows;
+        inv.refresh("service");
+        inv.refresh("image");
+        (inv, probe)
+    }
+
+    fn build(inv: &Inventory, sizes: &Arc<Sizes>) -> Value {
+        let figures = |pid: i64| if pid == 42 { (Some(212.0), Some(3.5)) } else { (None, None) };
+        let title = |c: &str| format!("Chat {c}");
+        sandbox_overview(inv, sizes, Inputs { sandboxes: sandboxes(), apps: apps(), figures: &figures, title: &title, vm: VmFigures::default() })
+    }
+
+    #[test]
+    fn a_sandbox_without_apps_is_listed() {
+        let (inv, _) = loaded(EngineState::Ready);
+        let out = build(&inv, &sizes_now(1_500 * 1024 * 1024));
+        let b = &out["sandboxes"][1];
+        assert_eq!(b["conv_id"], "chat-b");
+        assert_eq!(b["rows"], json!([]));
+        assert_eq!(b["worktrees"][0]["repo"], "r");
+        assert_eq!(b["size_mb"], 1500.0);
+        assert_eq!(b["chat"], "Chat chat-b");
+        assert_eq!(out["totals"]["sandboxes"], 2);
+    }
+
+    #[test]
+    fn rows_match_the_apps_menu_and_add_figures() {
+        let (inv, _) = loaded(EngineState::Ready);
+        let out = build(&inv, &sizes_now(1));
+        let rows = out["sandboxes"][0]["rows"].as_array().unwrap();
+        let menu = merge_apps(apps(), chat_rows(&inv), &|c: &str| format!("Chat {c}"));
+        let names = |list: &[Value]| list.iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(rows), names(&menu));
+        let vite = rows.iter().find(|r| r["name"] == "vite").unwrap();
+        assert_eq!((vite["memory_mb"].as_f64(), vite["cpu_percent"].as_f64()), (Some(212.0), Some(3.5)));
+        assert_eq!(vite["command"], "npm run dev");
+        let shop = rows.iter().find(|r| r["name"] == "shop").unwrap();
+        assert!(shop["pid"].is_null() && shop["memory_mb"].is_null());
+        assert_eq!(shop["kind"], "stack");
+        assert_eq!(out["vm"]["containers"], 1);
+        assert_eq!(out["totals"]["running"], 2);
+    }
+
+    #[test]
+    fn an_unmeasured_size_is_null_then_filled() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let (a, m) = (active.clone(), most.clone());
+        let sizes = Sizes::new(
+            Arc::new(move |_| {
+                let now = a.fetch_add(1, Ordering::SeqCst) + 1;
+                m.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                a.fetch_sub(1, Ordering::SeqCst);
+                7 * 1024 * 1024
+            }),
+            fake_clock().0,
+        );
+        let (inv, _) = loaded(EngineState::Ready);
+        let out = build(&inv, &sizes);
+        assert!(out["sandboxes"][0]["size_mb"].is_null());
+        assert_eq!(out["totals"]["unmeasured"], 2);
+        for _ in 0..200 {
+            if sizes.lock().known.len() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let out = build(&inv, &sizes);
+        assert_eq!(out["sandboxes"][0]["size_mb"], 7.0);
+        assert_eq!(out["totals"]["unmeasured"], 0);
+        assert_eq!(most.load(Ordering::SeqCst), 1, "one at a time");
+    }
+
+    #[test]
+    fn env_values_never_leave() {
+        let (inv, _) = loaded(EngineState::Ready);
+        let out = build(&inv, &sizes_now(1)).to_string();
+        assert!(!out.contains("sk-secret-value"));
+        assert!(out.contains(r#""env_names":["API_KEY","PORT"]"#), "{out}");
+    }
+
+    #[test]
+    fn no_podman_call_while_the_machine_is_stopped() {
+        let (inv, probe) = loaded(EngineState::Sleeping);
+        for _ in 0..5 {
+            build(&inv, &sizes_now(1));
+        }
+        assert_eq!(probe.calls(), 0);
+        let out = build(&inv, &sizes_now(1));
+        assert_eq!(out["vm"]["state"], "sleeping");
+        assert!(out["vm"]["containers"].is_null());
+        assert!(out["vm"]["images_mb"].is_null());
+        assert_eq!(out["sandboxes"][0]["rows"].as_array().unwrap().len(), 1, "the host app still lists");
+    }
+
+    #[test]
+    fn only_permitted_images_and_saved_rows_are_listed() {
+        let (inv, probe) = loaded(EngineState::Ready);
+        let out = build(&inv, &sizes_now(1));
+        let names: Vec<&str> = out["images"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["localhost/shop:latest", "localhost/ducky-box:3"]);
+        assert_eq!(out["images"][0]["in_use"], true);
+        assert_eq!(out["images"][1]["own"], true);
+        assert_eq!(out["vm"]["images_mb"], 300.0);
+        *probe.engine.lock().unwrap() = EngineState::Sleeping;
+        inv.set_engine(EngineState::Sleeping);
+        let out = build(&inv, &sizes_now(1));
+        assert_eq!(out["images"], json!([]));
+        assert_eq!(out["saved_images"].as_array().unwrap().len(), 2);
+        let a = &out["sandboxes"][0];
+        assert_eq!(a["rows"].as_array().unwrap().len(), 1, "live list: the host app only");
+        assert_eq!(a["saved_rows"][0]["name"], "shop");
+        assert_eq!(a["saved_rows"][0]["state"], "saved");
+    }
 
     #[test]
     fn unknown_counts_are_null_and_reading_never_probes() {
