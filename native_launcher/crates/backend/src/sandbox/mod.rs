@@ -783,6 +783,54 @@ async fn relaunch(conv_id: &str, name: &str) -> Result<Value, String> {
 }
 
 static LAST_PRUNE: Mutex<Option<Instant>> = Mutex::new(None);
+static SOCKET_GUARD: std::sync::Once = std::sync::Once::new();
+
+/// Every 3 s while sandbox programs run: one whose process tree holds more than
+/// `programs::SOCKET_CAP` sockets is stopped and its chat told why. A test copy of Ducky
+/// that dialled itself in a loop held ~3,700 and ran Windows out of ports until the PC
+/// crashed (Dec 13 2026); nothing stopped it but the person.
+fn ensure_socket_guard(api: &Arc<Api>) {
+    let api = Arc::clone(api);
+    SOCKET_GUARD.call_once(move || {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let progs = programs::all();
+                if progs.is_empty() {
+                    continue;
+                }
+                let Ok((procs, counts)) = blocking(|| (crate::proc::table(), programs::sockets_by_pid())).await else { continue };
+                for prog in progs {
+                    let held = programs::tree_sockets(&prog.tree(&procs), &counts);
+                    if held > programs::SOCKET_CAP {
+                        stop_for_sockets(&api, &prog, held).await;
+                    }
+                }
+            }
+        });
+    });
+}
+
+async fn stop_for_sockets(api: &Arc<Api>, prog: &programs::Program, held: usize) {
+    let (conv, name, pid) = (prog.conv_id.clone(), prog.name.clone(), prog.pid);
+    programs::stop(&conv, pid).await;
+    let (c, n) = (conv.clone(), name.clone());
+    let _ = blocking(move || {
+        if let Ok(dir) = paths::sandbox_dir(&c, false) {
+            paths::record(&dir, "stopped_sockets", json!({"pid": pid, "name": n, "sockets": held}));
+        }
+    })
+    .await;
+    let body = format!(
+        "[Sandbox] Stopped `{name}` (pid {pid}): its processes held {held} network sockets (the cap is {}). \
+         A program that opens connections in a loop runs Windows out of ports and can take the PC down. \
+         Find the loop before launching it again.",
+        programs::SOCKET_CAP
+    );
+    if let Ok(mail) = crate::agent::teams::broker::shared(api).await {
+        let _ = mail.notice(&format!("sandbox:{pid}"), &conv, &body, crate::terminals::session::now()).await;
+    }
+}
 
 /// Chats with a sandbox that the chat store has no row for (any account's). A store that
 /// can't be read names none: a sandbox is never deleted on a failed lookup.
@@ -845,6 +893,7 @@ pub async fn call(api: &Arc<Api>, name: &str, args: &Fields) -> Value {
         // Python's own list is empty and every sandbox page was refused (Dec 13 2026).
         "ports" => Ok(json!({"ok": true, "ports": owned_ports(&conv_id).await})),
         "launch" => {
+            ensure_socket_guard(api);
             let object = |key: &str| args.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
             let memory_mb = number(args, "memory_mb", DEFAULT_MEMORY_MB) as i64;
             launch(&conv_id, &text(args, "program"), strings(args.get("args")), &text(args, "cwd"), &text(args, "name"), strings(args.get("ports")), object("env"), object("files"), memory_mb).await

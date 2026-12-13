@@ -10,7 +10,7 @@
 //! ends them all with the program's stop (or with Ducky). Elsewhere it leads its own process
 //! group with an address-space limit (Linux: it also dies with Ducky).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -147,6 +147,25 @@ pub fn of(conv_id: &str) -> Vec<Arc<Program>> {
 
 fn forget(pid: u32) {
     locked(&PROGRAMS).retain(|prog| prog.pid != pid);
+}
+
+/// Sockets one program's process tree may hold before the guard stops it. A healthy test
+/// Ducky holds about 150; 1.2.548's self-forwarding loop held about 3,700 and ran Windows
+/// out of ports until the PC crashed (Dec 13 2026).
+pub const SOCKET_CAP: usize = 1500;
+
+/// Open TCP sockets per owning process, from one look at the system's table.
+pub fn sockets_by_pid() -> HashMap<i64, usize> {
+    let mut counts = HashMap::new();
+    for pid in ports::owners() {
+        *counts.entry(pid).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// The sockets the processes of `tree` hold together.
+pub fn tree_sockets(tree: &[i64], counts: &HashMap<i64, usize>) -> usize {
+    tree.iter().map(|pid| counts.get(pid).copied().unwrap_or(0)).sum()
 }
 
 /// Drop programs that ended on their own, each noted in its sandbox's record.
@@ -433,22 +452,38 @@ mod ports {
     /// (pid, port) of every listening TCP socket of `pids` (all of them on Windows).
     #[cfg(windows)]
     pub fn listening(_pids: &[i64]) -> Vec<(i64, u16)> {
+        tcp_table(3) // TCP_TABLE_OWNER_PID_LISTENER
+    }
+
+    /// The owner pid of every TCP socket that has one (TIME_WAIT rows have none).
+    #[cfg(windows)]
+    pub fn owners() -> Vec<i64> {
+        tcp_table(5).into_iter().map(|(pid, _)| pid).filter(|pid| *pid != 0).collect() // TCP_TABLE_OWNER_PID_ALL
+    }
+
+    /// ponytail: Windows only; a POSIX sandbox program has its rlimits instead.
+    #[cfg(not(windows))]
+    pub fn owners() -> Vec<i64> {
+        Vec::new()
+    }
+
+    #[cfg(windows)]
+    fn tcp_table(class: u32) -> Vec<(i64, u16)> {
         use std::ffi::c_void;
         #[link(name = "iphlpapi")]
         unsafe extern "system" {
             fn GetExtendedTcpTable(table: *mut c_void, size: *mut u32, order: i32, family: u32, class: u32, reserved: u32) -> u32;
         }
-        const LISTENER: u32 = 3; // TCP_TABLE_OWNER_PID_LISTENER
         let mut out = Vec::new();
-        // (family, row size, port offset, pid offset)
+        // (family, row size, port offset, pid offset): the same rows for every owner-pid class.
         for (family, row, port_at, pid_at) in [(2u32, 24usize, 8usize, 20usize), (23, 56, 20, 52)] {
             let mut size = 0u32;
             // SAFETY: a null table asks for the size only.
-            unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, family, LISTENER, 0) };
+            unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, family, class, 0) };
             let mut buf = vec![0u8; size as usize + 4096];
             let mut size = buf.len() as u32;
             // SAFETY: `buf` holds `size` bytes.
-            if unsafe { GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut size, 0, family, LISTENER, 0) } != 0 {
+            if unsafe { GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut size, 0, family, class, 0) } != 0 {
                 continue;
             }
             out.extend(parse_table(&buf[..size as usize], row, port_at, pid_at));
@@ -543,6 +578,25 @@ mod tests {
         assert_eq!(ports::parse_table(&buf, 24, 8, 20), vec![(4242, 8080)]);
         let net = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555 1\n   1: 0100007F:0050 00000000:0000 01 00000000:00000000 00:00000000 00000000  1000        0 556 1\n";
         assert_eq!(ports::parse_proc_net(net), vec![("555".to_string(), 8080)]);
+    }
+
+    #[test]
+    fn a_tree_counts_every_process_s_sockets_and_only_those() {
+        let counts = std::collections::HashMap::from([(10, 3000), (11, 900), (99, 5000)]);
+        assert_eq!(super::tree_sockets(&[10, 11, 12], &counts), 3900);
+        assert!(super::tree_sockets(&[10, 11], &counts) > super::SOCKET_CAP);
+        assert_eq!(super::tree_sockets(&[12], &counts), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_socket_count_sees_this_process_s_own_sockets() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let (_accepted, _) = server.accept().unwrap();
+        let mine = super::sockets_by_pid().get(&i64::from(std::process::id())).copied().unwrap_or(0);
+        assert!(mine >= 3, "listener + both ends, got {mine}");
+        drop(client);
     }
 
     #[test]
