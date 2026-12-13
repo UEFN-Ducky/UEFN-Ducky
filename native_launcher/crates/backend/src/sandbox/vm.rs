@@ -349,6 +349,48 @@ pub fn start_box(conv_id: &str, sandbox: &Path) -> Result<BoxReady, String> {
     start_box_with(Some(vm.as_ref()), caps_cache(), conv_id, sandbox, &inputs)
 }
 
+impl Vm {
+    /// How this engine calls Podman for its machine (the client path and its private profile).
+    pub fn podman(&self) -> engine::EngineCmd {
+        engine::podman(self.os, &engine::Paths::this_ducky(), self.engine.machine())
+    }
+}
+
+/// Where the sandbox folder sits inside a box.
+pub const BOX_ROOT: &str = "/sandbox";
+
+/// [`box_for`] with everything passed in: a box only on VM walls, once `started` is ready,
+/// through a podman client that takes its arguments directly. Anything else is `None`, so
+/// the caller's wrapper refuses (`IN_THE_VM`) and nothing runs unwalled.
+pub fn box_from(level: &super::walls::level::Level, sandbox: &Path, started: Result<BoxReady, String>, podman: Option<engine::EngineCmd>) -> Option<apps::VmBox> {
+    if *level != super::walls::level::Level::Vm {
+        return None;
+    }
+    let BoxReady::Ready(container) = started.ok()? else {
+        return None;
+    };
+    // macOS reaches Podman through `limactl shell …`: VmBox has no field for those first arguments.
+    let podman = podman.filter(|cmd| cmd.first_args.is_empty())?;
+    Some(apps::VmBox { podman: podman.program, podman_env: podman.env, container, host_root: sandbox.to_path_buf(), box_root: BOX_ROOT.into() })
+}
+
+/// `apps::VmFor`: the running box for a program about to start in `cwd`, or `None` when `cwd`
+/// is in no sandbox, the walls are native, or the box isn't ready. Blocks (it may start the
+/// machine and the box): `walls.rs` connects it with `apps::connect_vm(box_for)`.
+pub fn box_for(cwd: &Path) -> Option<apps::VmBox> {
+    let owner = super::paths::owner_of(cwd);
+    if owner.is_empty() {
+        return None;
+    }
+    let level = super::walls::level::level();
+    if *level != super::walls::level::Level::Vm {
+        return None;
+    }
+    let sandbox = super::paths::sandbox_dir(&owner, false).ok()?;
+    let podman = connected().map(|vm| vm.podman());
+    box_from(level, &sandbox, start_box(&owner, &sandbox), podman)
+}
+
 /// In-memory engine with fixed responses for ready, sleeping, stale and refused.
 /// Implements run, delete, inventory and state; everything else keeps the
 /// Unavailable defaults.
@@ -720,6 +762,53 @@ mod tests {
         let silent = Podman::new("");
         start_box_with(Some(&silent), &CapsCache::default(), "chat-1", Path::new("/sbx"), &inputs(AUTOMATIC, "b1")).unwrap();
         assert!(!silent.calls("run")[0].iter().any(|a| a.starts_with("--memory")));
+    }
+
+    // ---- the box lookup for apps and MCP servers
+
+    use crate::sandbox::walls::level::Level;
+
+    fn windows_podman() -> engine::EngineCmd {
+        engine::EngineCmd {
+            program: "C:/ducky/tools/podman/usr/bin/podman.exe".into(),
+            first_args: Vec::new(),
+            env: vec![("CONTAINER_CONNECTION".into(), "uefn-ducky-1".into()), ("XDG_CONFIG_HOME".into(), "C:/ducky/vm/podman/home".into())],
+        }
+    }
+
+    #[test]
+    fn a_folder_outside_any_sandbox_has_no_box() {
+        assert_eq!(box_for(&std::env::temp_dir().join("ducky-not-a-sandbox")), None);
+    }
+
+    #[test]
+    fn native_walls_have_no_box() {
+        let ready = || Ok(BoxReady::Ready("ducky-chat-1".into()));
+        for level in [Level::Native("bubblewrap"), Level::Missing("no walls".into()), Level::Off] {
+            assert_eq!(box_from(&level, Path::new("/sbx/chat-1"), ready(), Some(windows_podman())), None, "{level:?}");
+        }
+    }
+
+    #[test]
+    fn a_ready_box_maps_the_sandbox_folder_to_slash_sandbox() {
+        let sandbox = Path::new("C:/ducky/sandboxes/chat-1");
+        let found = box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), Some(windows_podman()));
+        assert_eq!(
+            found,
+            Some(apps::VmBox {
+                podman: "C:/ducky/tools/podman/usr/bin/podman.exe".into(),
+                podman_env: windows_podman().env,
+                container: "ducky-chat-1".into(),
+                host_root: sandbox.to_path_buf(),
+                box_root: "/sandbox".into(),
+            })
+        );
+        // Not ready, failed, no engine, or a client that needs first arguments: no box, so the run is refused.
+        assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::SettingUp), Some(windows_podman())), None);
+        assert_eq!(box_from(&Level::Vm, sandbox, Err("no space left".into()), Some(windows_podman())), None);
+        assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), None), None);
+        let lima = engine::EngineCmd { program: "limactl".into(), first_args: vec!["shell".into(), "ducky".into(), "podman".into()], env: Vec::new() };
+        assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), Some(lima)), None);
     }
 
     #[test]
