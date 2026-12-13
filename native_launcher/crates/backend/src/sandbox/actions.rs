@@ -1,0 +1,375 @@
+//! S8.18: the Sandbox tab's lifecycle clicks. `sandbox_start_container`,
+//! `sandbox_remove_container`, `sandbox_image_remove`, `sandbox_vm_start` and
+//! `sandbox_vm_stop` are the person's own click on this PC (`Reach::ThisPc`, a
+//! [`LocalClick`]), never agent tools. Each answers `{ok, error?}`.
+//!
+//! A click names a row; the row is resolved from the chat's current rows (label
+//! `ducky.chat`), never from the caller's text. Named data always stays: no `-v`, no
+//! `--volumes`, no forced `kube down`.
+
+use serde_json::{json, Value};
+
+use super::inventory::Inventory;
+use super::rows::chat_rows;
+use super::vm::control::{self, image_matches, is_box_image, owner_job, remove_jobs, rmi_job, start_job};
+use super::vm::{Engine, EngineState, JobSpec, OperationKey, OwnerKey};
+use super::wsl::LocalClick;
+
+/// The `sandbox.images` kinds these clicks count under (S8.3).
+pub const COUNT_START: &str = "start";
+pub const COUNT_REMOVE: &str = "remove";
+pub const COUNT_IMAGE_REMOVE: &str = "image_remove";
+
+/// What a row click needs. `model` answers the verified private compose or kube file for
+/// a `(kind, name)` row (S7.5 / S7.8), None when there is none.
+pub struct Ctx<'a> {
+    pub inv: &'a Inventory,
+    pub engine: Option<&'a dyn Engine>,
+    pub owner: &'a OwnerKey,
+    pub model: &'a dyn Fn(&str, &str) -> Option<String>,
+}
+
+fn fail(code: &str, error: impl Into<String>) -> Value {
+    json!({"ok": false, "code": code, "error": error.into()})
+}
+
+/// The engine, ready for a click (a sleeping one wakes on the run), or why not.
+fn ready<'a>(engine: Option<&'a dyn Engine>) -> Result<&'a dyn Engine, Value> {
+    let Some(engine) = engine else {
+        return Err(fail("disconnected", "Ducky's Linux VM is not set up on this PC yet."));
+    };
+    match engine.state() {
+        EngineState::Ready | EngineState::Starting | EngineState::Sleeping => Ok(engine),
+        EngineState::Refused { reason, fix } => Err(fail("refused", format!("{reason}. Fix: {fix}."))),
+        EngineState::Absent => Err(fail("refused", "Ducky's Linux VM is not installed: install it from Settings.")),
+        EngineState::Stale => Err(fail("refused", "Ducky's Linux VM is out of date: update it in Settings.")),
+        EngineState::Stopping => Err(fail("disconnected", "Ducky's Linux VM is stopping: try again in a moment.")),
+    }
+}
+
+fn exec(engine: &dyn Engine, owner: &OwnerKey, op: &OperationKey, step: usize, job: &JobSpec) -> Result<String, Value> {
+    match engine.run(&OperationKey(format!("{}-{step}", op.0)), owner, job) {
+        Ok(done) if done.exit_code == 0 => Ok(String::from_utf8_lossy(&done.stdout).trim().to_string()),
+        Ok(done) => Err(fail("unknown", String::from_utf8_lossy(&done.stderr).trim().to_string())),
+        Err(e) => Err(fail("unknown", e.to_string())),
+    }
+}
+
+fn find_row(inv: &Inventory, conv_id: &str, name: &str) -> Result<Value, Value> {
+    chat_rows(inv)
+        .into_iter()
+        .find(|r| r["conv_id"] == conv_id && r["name"] == name)
+        .ok_or_else(|| fail("not_found", format!("No container, stack or cluster '{name}' in this chat.")))
+}
+
+/// `sandbox_start_container(conv_id, name)`: starts the chat's own stopped stack, pod or
+/// container. A cluster answers how to start one.
+pub fn start_container(ctx: &Ctx, _click: &LocalClick, conv_id: &str, name: &str, op: &OperationKey) -> Value {
+    let row = match find_row(ctx.inv, conv_id, name) {
+        Ok(row) => row,
+        Err(answer) => return answer,
+    };
+    let kind = row["kind"].as_str().unwrap_or_default();
+    let job = match start_job(kind, name, (ctx.model)(kind, name).as_deref()) {
+        Ok(job) => job,
+        Err(why) => return fail("unsupported", why),
+    };
+    let done = ready(ctx.engine).and_then(|engine| exec(engine, ctx.owner, op, 0, &job));
+    ctx.inv.invalidate(Some("service"));
+    match done {
+        Ok(_) => json!({"ok": true, "name": name, "kind": kind, "started": true}),
+        Err(answer) => answer,
+    }
+}
+
+/// `sandbox_remove_container(conv_id, name)`: removes the chat's own row and keeps its
+/// named data. A cluster goes only through `teardown` (S7.10's guarded teardown), which
+/// answers the impact it had. A container is checked against the engine itself right
+/// before it is removed.
+pub fn remove_container(
+    ctx: &Ctx,
+    _click: &LocalClick,
+    conv_id: &str,
+    name: &str,
+    teardown: &dyn Fn(&str) -> Result<String, String>,
+    op: &OperationKey,
+) -> Value {
+    let row = match find_row(ctx.inv, conv_id, name) {
+        Ok(row) => row,
+        Err(answer) => return answer,
+    };
+    let kind = row["kind"].as_str().unwrap_or_default();
+    if kind == "cluster" {
+        ctx.inv.invalidate(None);
+        return match teardown(name) {
+            Ok(impact) => json!({"ok": true, "name": name, "kind": kind, "removed": true, "impact": impact}),
+            Err(why) => fail("unknown", why),
+        };
+    }
+    let jobs = match remove_jobs(kind, name, (ctx.model)(kind, name).as_deref()) {
+        Ok(jobs) => jobs,
+        Err(why) => return fail("unsupported", why),
+    };
+    let engine = match ready(ctx.engine) {
+        Ok(engine) => engine,
+        Err(answer) => return answer,
+    };
+    if kind == "container" {
+        match exec(engine, ctx.owner, op, 0, &owner_job(name)) {
+            Ok(label) if label == conv_id => {}
+            Ok(_) => return fail("not_found", format!("'{name}' is no longer this chat's: nothing was removed.")),
+            Err(answer) => return answer,
+        }
+    }
+    let done = jobs.iter().enumerate().try_for_each(|(i, job)| exec(engine, ctx.owner, op, i + 1, job).map(|_| ()));
+    ctx.inv.invalidate(Some("service"));
+    match done {
+        Ok(()) => json!({"ok": true, "name": name, "kind": kind, "removed": true, "kept": "named volumes"}),
+        Err(answer) => answer,
+    }
+}
+
+/// `sandbox_image_remove(id, force)`: removes one image the tab lists (S8.12). An image a
+/// container uses (any chat, stopped too) or one listed more than once is never removed,
+/// force or not; `force` only lets Ducky's own `ducky-box` image go.
+pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerKey, _click: &LocalClick, id: &str, force: bool, op: &OperationKey) -> Value {
+    let images = inv.snapshot("image").map(|s| s.rows).unwrap_or_default();
+    let Some(image) = images.iter().find(|r| r.id == id || r.name == id) else {
+        return fail("not_found", "Ducky doesn't list that image: refresh the Images page.");
+    };
+    if images.iter().filter(|r| r.id == image.id).count() > 1 {
+        return fail("in_use", format!("{} is shared by several names: remove those first.", image.name));
+    }
+    let services = inv.snapshot("service").map(|s| s.rows).unwrap_or_default();
+    let users: Vec<&str> = services
+        .iter()
+        .filter(|r| {
+            let detail: Value = serde_json::from_str(&r.detail).unwrap_or_default();
+            image_matches(detail["image"].as_str().unwrap_or_default(), &image.name, &image.id)
+        })
+        .map(|r| r.name.as_str())
+        .collect();
+    if !users.is_empty() {
+        return fail("in_use", format!("In use by {}: remove those first.", users.join(", ")));
+    }
+    if is_box_image(&image.name) && !force {
+        return fail("confirm", "This is Ducky's own box image: remove it with force.");
+    }
+    let done = ready(engine).and_then(|engine| exec(engine, owner, op, 0, &rmi_job(&image.id)));
+    inv.invalidate(Some("image"));
+    match done {
+        Ok(_) => json!({"ok": true, "id": image.id, "name": image.name, "removed": true}),
+        Err(answer) => answer,
+    }
+}
+
+/// `sandbox_vm_start()`: `ensure` is `vm::ensure_ready()`.
+pub fn vm_start(linux: bool, _click: &LocalClick, ensure: impl FnOnce() -> Result<(), String>) -> Value {
+    match control::vm_start(linux, ensure) {
+        Ok(()) => json!({"ok": true}),
+        Err(why) => fail("unsupported", why),
+    }
+}
+
+/// `sandbox_vm_stop()`: stops the machine (`stop`) and names the rows that were running.
+pub fn vm_stop(inv: &Inventory, linux: bool, _click: &LocalClick, stop: impl FnOnce() -> Result<(), String>) -> Value {
+    let running: Vec<String> = chat_rows(inv).into_iter().filter(|r| r["running"] == true).filter_map(|r| r["name"].as_str().map(String::from)).collect();
+    let answer = match control::vm_stop(linux, running, stop) {
+        Ok(stopped) => json!({"ok": true, "stopped": stopped}),
+        Err(why) => fail("unsupported", why),
+    };
+    inv.invalidate(None);
+    answer
+}
+
+/// Counts one click under `sandbox.images` (S8.3).
+pub async fn count(api: &crate::api::Api, kind: &str, answer: &Value) {
+    crate::api::usage_events::sandbox_images(api, kind, answer["ok"] == true).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::inventory::tests::setup;
+    use crate::sandbox::inventory::Row;
+    use crate::sandbox::overview::parse_images;
+    use crate::sandbox::rows::parse_ps;
+    use crate::sandbox::vm::{Capacity, Commands, Health, Installer, JobResult, Recovery, Services, Storage, VmResult};
+    use std::sync::{Arc, Mutex};
+
+    const PS: &str = r#"[
+      {"Id":"a1","Names":["shop-web-1"],"Image":"node:22","State":"exited","Labels":{"ducky.chat":"chat-a","com.docker.compose.project":"shop","com.docker.compose.service":"web"}},
+      {"Id":"a2","Names":["shop-db-1"],"Image":"postgres:16","State":"exited","Labels":{"ducky.chat":"chat-a","com.docker.compose.project":"shop","com.docker.compose.service":"db"}},
+      {"Id":"a3","Names":["shop-cache-1"],"Image":"redis:7","State":"exited","Labels":{"ducky.chat":"chat-a","com.docker.compose.project":"shop","com.docker.compose.service":"cache"}},
+      {"Id":"b1","Names":["api"],"Image":"localhost/api:1","State":"running","Labels":{"ducky.chat":"chat-a"}},
+      {"Id":"c1","Names":["blog-pod-wp"],"Image":"wordpress","State":"running","PodName":"blog-pod","Labels":{"ducky.chat":"chat-a"}},
+      {"Id":"d1","Names":["dev-control-plane"],"Image":"kindest/node","State":"running","Labels":{"ducky.chat":"chat-a","io.x-k8s.kind.cluster":"dev"}},
+      {"Id":"e1","Names":["ducky-box-chat-a"],"Image":"localhost/ducky-box:3","State":"running","Labels":{"ducky.chat":"chat-a","ducky.box":"1"}}
+    ]"#;
+    const IMAGES: &str = r#"[
+      {"Id":"i1","Names":["localhost/api:1"],"Size":1,"Created":1},
+      {"Id":"i2","Names":["localhost/ducky-box:3"],"Size":1,"Created":1},
+      {"Id":"i3","Names":["localhost/old:1"],"Size":1,"Created":1},
+      {"Id":"i4","Names":["localhost/ducky-box:2"],"Size":1,"Created":1},
+      {"Id":"i5","Names":["localhost/twin:a"],"Size":1,"Created":1},
+      {"Id":"i5","Names":["localhost/twin:b"],"Size":1,"Created":1}
+    ]"#;
+
+    struct Rec {
+        jobs: Mutex<Vec<String>>,
+        label: String,
+        state: EngineState,
+    }
+    impl Commands for Rec {
+        fn run(&self, _op: &OperationKey, _owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+            self.jobs.lock().unwrap().push(format!("{} {}", job.program, job.args.join(" ")));
+            let stdout = if job.args[0] == "inspect" { self.label.clone().into_bytes() } else { Vec::new() };
+            Ok(JobResult { exit_code: 0, stdout, stderr: Vec::new() })
+        }
+    }
+    impl Health for Rec {
+        fn state(&self) -> EngineState {
+            self.state.clone()
+        }
+    }
+    impl Storage for Rec {}
+    impl Capacity for Rec {}
+    impl Services for Rec {}
+    impl Recovery for Rec {}
+    impl Installer for Rec {}
+
+    fn rec(label: &str) -> Rec {
+        Rec { jobs: Mutex::default(), label: label.into(), state: EngineState::Sleeping }
+    }
+
+    fn loaded() -> Arc<Inventory> {
+        let (inv, probe, _) = setup(EngineState::Ready, 0);
+        let mut rows: Vec<Row> = parse_ps(PS).unwrap();
+        rows.extend(parse_images(IMAGES).unwrap());
+        *probe.rows.lock().unwrap() = rows;
+        inv.refresh("service");
+        inv.refresh("image");
+        inv
+    }
+
+    fn click() -> LocalClick {
+        LocalClick::from_panel(true).unwrap()
+    }
+
+    fn model(kind: &str, name: &str) -> Option<String> {
+        (kind == "stack" || kind == "kube").then(|| format!("/models/{name}.yml"))
+    }
+
+    fn op() -> OperationKey {
+        OperationKey("t".into())
+    }
+
+    #[test]
+    fn start_brings_a_stopped_stack_back_after_a_restart() {
+        let inv = loaded();
+        let engine = rec("chat-a");
+        let owner = OwnerKey::new("chat-a", "box");
+        let ctx = Ctx { inv: &inv, engine: Some(&engine), owner: &owner, model: &model };
+        let out = start_container(&ctx, &click(), "chat-a", "shop", &op());
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(*engine.jobs.lock().unwrap(), ["docker-compose -p shop -f /models/shop.yml start"]);
+        assert_eq!(start_container(&ctx, &click(), "chat-a", "dev", &op())["error"], control::CLUSTER_START);
+        assert_eq!(start_container(&ctx, &click(), "chat-b", "shop", &op())["code"], "not_found", "another chat's row");
+        let none = |_: &str, _: &str| None;
+        let ctx = Ctx { inv: &inv, engine: Some(&engine), owner: &owner, model: &none };
+        assert_eq!(start_container(&ctx, &click(), "chat-a", "shop", &op())["error"], control::NO_MODEL);
+        assert_eq!(engine.jobs.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn remove_checks_ownership_fresh_and_keeps_data() {
+        let inv = loaded();
+        let owner = OwnerKey::new("chat-a", "box");
+        let no_teardown = |_: &str| -> Result<String, String> { panic!("not a cluster") };
+        let engine = rec("chat-a");
+        let ctx = Ctx { inv: &inv, engine: Some(&engine), owner: &owner, model: &model };
+        let out = remove_container(&ctx, &click(), "chat-a", "api", &no_teardown, &op());
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(*engine.jobs.lock().unwrap(), ["podman inspect --format {{index .Config.Labels \"ducky.chat\"}} api", "podman stop api", "podman rm api"]);
+
+        let inv = loaded();
+        let moved = rec("chat-z");
+        let ctx = Ctx { inv: &inv, engine: Some(&moved), owner: &owner, model: &model };
+        assert_eq!(remove_container(&ctx, &click(), "chat-a", "api", &no_teardown, &op())["code"], "not_found");
+        assert_eq!(moved.jobs.lock().unwrap().len(), 1, "only the check ran");
+
+        let inv = loaded();
+        let ctx = Ctx { inv: &inv, engine: Some(&engine), owner: &owner, model: &model };
+        let out = remove_container(&ctx, &click(), "chat-a", "dev", &|name| Ok(format!("cluster {name} and its 1 node")), &op());
+        assert_eq!(out["impact"], "cluster dev and its 1 node");
+    }
+
+    #[test]
+    fn an_image_in_use_is_not_removed() {
+        let inv = loaded();
+        let engine = rec("chat-a");
+        let owner = OwnerKey::new("chat-a", "box");
+        for force in [false, true] {
+            let out = image_remove(&inv, Some(&engine), &owner, &click(), "i1", force, &op());
+            assert_eq!(out["error"], "In use by api: remove those first.");
+            assert_eq!(image_remove(&inv, Some(&engine), &owner, &click(), "i5", force, &op())["code"], "in_use", "shared");
+        }
+        assert_eq!(image_remove(&inv, Some(&engine), &owner, &click(), "nope", true, &op())["code"], "not_found", "only listed images");
+        assert!(engine.jobs.lock().unwrap().is_empty());
+        let out = image_remove(&inv, Some(&engine), &owner, &click(), "i3", false, &op());
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(*engine.jobs.lock().unwrap(), ["podman rmi i3"]);
+    }
+
+    #[test]
+    fn duckys_own_image_needs_force() {
+        let inv = loaded();
+        let engine = rec("chat-a");
+        let owner = OwnerKey::new("chat-a", "box");
+        assert_eq!(image_remove(&inv, Some(&engine), &owner, &click(), "i4", false, &op())["code"], "confirm");
+        assert!(engine.jobs.lock().unwrap().is_empty());
+        assert_eq!(image_remove(&inv, Some(&engine), &owner, &click(), "i4", true, &op())["ok"], true);
+        assert_eq!(image_remove(&inv, Some(&engine), &owner, &click(), "i2", true, &op())["code"], "in_use", "the running box keeps its image");
+    }
+
+    #[test]
+    fn stopping_the_vm_names_the_running_rows() {
+        let inv = loaded();
+        let out = vm_stop(&inv, false, &click(), || Ok(()));
+        assert_eq!(out["stopped"], json!(["api", "blog-pod", "dev"]), "{out}");
+        assert_eq!(vm_stop(&inv, true, &click(), || Ok(()))["error"], control::NO_VM_ON_LINUX);
+        assert_eq!(vm_start(true, &click(), || Ok(()))["error"], control::NO_VM_ON_LINUX);
+        assert_eq!(vm_start(false, &click(), || Err("no VM".into()))["error"], "no VM");
+    }
+
+    /// Every answer is `{ok: bool}` plus a non-empty `error` string exactly when not ok.
+    #[test]
+    fn every_answer_keeps_the_contract() {
+        let inv = loaded();
+        let owner = OwnerKey::new("chat-a", "box");
+        let ok = rec("chat-a");
+        let refused = Rec { state: EngineState::Stale, ..rec("chat-a") };
+        let teardown = |_: &str| Err("busy".to_string());
+        let mut answers = Vec::new();
+        for engine in [Some(&ok as &dyn Engine), Some(&refused as &dyn Engine), None] {
+            let ctx = Ctx { inv: &inv, engine, owner: &owner, model: &model };
+            for name in ["shop", "api", "blog-pod", "dev", "missing"] {
+                answers.push(start_container(&ctx, &click(), "chat-a", name, &op()));
+                answers.push(remove_container(&ctx, &click(), "chat-a", name, &teardown, &op()));
+            }
+            for id in ["i1", "i3", "i4", "i5", "x"] {
+                answers.push(image_remove(&inv, engine, &owner, &click(), id, false, &op()));
+            }
+        }
+        answers.push(vm_start(false, &click(), || Ok(())));
+        answers.push(vm_stop(&inv, true, &click(), || Ok(())));
+        assert!(answers.iter().any(|a| a["ok"] == true) && answers.iter().any(|a| a["ok"] == false));
+        for a in answers {
+            let ok = a["ok"].as_bool().unwrap_or_else(|| panic!("no ok: {a}"));
+            assert_eq!(ok, a.get("error").is_none(), "{a}");
+            if !ok {
+                assert!(!a["error"].as_str().unwrap().is_empty(), "{a}");
+            }
+        }
+    }
+}
