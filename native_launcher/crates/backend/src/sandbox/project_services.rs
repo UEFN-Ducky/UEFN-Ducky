@@ -27,6 +27,7 @@ use super::operations::{Action, FileJournal, Job, JobState, Journal, MemJournal,
 use super::settings::Budget as Row;
 use super::stack_check::check_compose;
 use super::inventory;
+use super::registry;
 use super::runtimes::Target;
 use super::tools::agent_reads::{self, Feed};
 use super::tools::{agent_actions, InventoryFeed};
@@ -264,7 +265,8 @@ type GrantStore = Box<dyn Fn(&OwnerKey, &str) -> bool + Send + Sync>;
 pub struct ProdChecks {
     /// The reads' feed: a connected feed, else the shared inventory's cached rows.
     feed: FeedSource,
-    /// None: no grant store to ask, so every grant is refused.
+    /// None: no grant store to ask, so every grant is refused. A store that can't be read
+    /// answers false (`Registry::has_grant`).
     grants: Option<GrantStore>,
     facts: Box<dyn Fn() -> cluster::Facts + Send + Sync>,
 }
@@ -307,9 +309,7 @@ pub fn checks() -> &'static dyn Checks {
     static CHECKS: OnceLock<ProdChecks> = OnceLock::new();
     CHECKS.get_or_init(|| ProdChecks {
         feed: Box::new(|| agent_reads::feed().or_else(|| inventory::shared().map(|inv| Arc::new(InventoryFeed(inv)) as Arc<dyn Feed>))),
-        // ponytail: registry.rs keeps grants private (`Registry::grant`) and no shared
-        // `Registry` exists, so nothing can answer "is this grant current": refused until it does.
-        grants: None,
+        grants: Some(Box::new(|owner, grant| registry::shared().has_grant(owner, grant))),
         facts: Box::new(local_facts),
     })
 }
@@ -323,7 +323,17 @@ pub fn checks() -> &'static dyn Checks {
 /// `-f <root>/checked/<sha256>.json`; the caller stores it with `Stacks::store_checked`
 /// first). The job's environment (`DUCKY_REGISTRY_GRANT`) is carried as is and never becomes
 /// an argument. Like `stacks`, nothing builds or pulls implicitly and `down` never takes `-v`.
+///
+/// `create`/`rebuild <svc> --image <ref>` become `containers::service_steps` (which resolves
+/// the image to its digest first), each step with this job's cwd, env and timeout.
 pub fn service_jobs(job: &JobSpec, owner: &OwnerKey) -> Result<Vec<JobSpec>, String> {
+    jobs_with(job, owner, &super::containers::service_steps)
+}
+
+/// `containers::service_steps`' shape: (owner, project, verb, service, image) → podman argument lists.
+type ImageSteps = dyn Fn(&OwnerKey, &str, &str, &str, &str) -> Result<Vec<Vec<String>>, String>;
+
+fn jobs_with(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps) -> Result<Vec<JobSpec>, String> {
     use super::vm::build::{build_args, image_name};
     use super::vm::run_image::image_ok;
     use super::vm::stacks::{default_root, project_name};
@@ -382,8 +392,16 @@ pub fn service_jobs(job: &JobSpec, owner: &OwnerKey) -> Result<Vec<JobSpec>, Str
         "create" | "rebuild" if rest.first().is_some_and(|a| a == "--files") => {
             vec![build()?, podman(compose(None, &["up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--no-deps", svc]))]
         }
-        "create" | "rebuild" => return Err(format!("{verb} {svc} from an image: no builder on main turns an image into this project's service (containers::create_args needs its spec)")),
+        "create" | "rebuild" => match rest {
+            // The project is the owner's sandbox, as the inventory matches `ducky.project`.
+            [flag, image, ..] if flag == "--image" => image_steps(owner, &owner.sandbox, verb, svc, image)?.into_iter().map(&podman).collect(),
+            _ => return Err(format!("{verb} {svc}: needs --files or --image <ref>")),
+        },
+        // The job runner in sandbox/vm.rs runs transfer itself (the image archive store)
+        // before it calls service_jobs; one reaching here is refused.
         "transfer" => return Err(format!("transfer {svc}: image archives go through image_archive's ImageStore, not podman arguments")),
+        // The job runner in sandbox/vm.rs runs cluster-start itself (the cluster machine)
+        // before it calls service_jobs; one reaching here is refused.
         "cluster-start" => return Err(format!("cluster-start {svc}: clusters are kind clusters run by vm::cluster::ClusterMachine, not podman")),
         other => return Err(format!("unknown service verb {other:?}")),
     })
@@ -563,7 +581,7 @@ impl inspect::Engine for PodmanInspect {
         if h.kind != NodeKind::File {
             return Err(VmError::BadRequest { reason: format!("{path} is not a regular file") });
         }
-        let want = h.size.min(max as u64) as usize;
+        let want = h.data.min(max as u64) as usize;
         let mut out = Vec::with_capacity(want.min(1 << 16));
         let mut buf = [0u8; 8192];
         while out.len() < want {
@@ -999,12 +1017,53 @@ mod tests {
     #[test]
     fn a_grant_the_store_does_not_know_is_refused() {
         let me = OwnerKey::new("chat-1", "shop");
-        assert!(!checks().grant(&me, "registry.example/shop/api"), "no grant store on main: refused");
-        let store: GrantStore = Box::new(|owner, grant| owner.sandbox == "shop" && grant == "g1");
-        let ck = prod(None, Some(store));
-        assert!(ck.grant(&me, "g1"));
-        assert!(!ck.grant(&me, "g2"));
-        assert!(!ck.grant(&OwnerKey::new("chat-1", "other"), "g1"));
+        let reg = fake_registry(Ok(()));
+        reg.connect("shop", "registry.example", "shop/api", &registry::Secret::new("t-1")).unwrap();
+        let ck = prod(None, Some(Box::new(move |owner, grant| reg.has_grant(owner, grant))));
+        assert!(ck.grant(&me, "registry.example/shop/api"));
+        assert!(!ck.grant(&me, "registry.example/shop/web"), "another repository");
+        assert!(!ck.grant(&OwnerKey::new("chat-1", "other"), "registry.example/shop/api"), "another project");
+        assert!(!prod(None, None).grant(&me, "registry.example/shop/api"), "no store");
+
+        let down = fake_registry(Err("credential store locked".into()));
+        let ck = prod(None, Some(Box::new(move |owner, grant| down.has_grant(owner, grant))));
+        assert!(!ck.grant(&me, "registry.example/shop/api"), "a store that can't be read fails closed");
+    }
+
+    /// A vault in memory; `Err` makes every read fail like a locked credential store.
+    struct MapVault(std::sync::Mutex<std::collections::HashMap<String, registry::Secret>>, Result<(), String>);
+    impl registry::Vault for MapVault {
+        fn put(&self, key: &str, value: &registry::Secret) -> Result<(), String> {
+            self.0.lock().unwrap().insert(key.into(), value.clone());
+            Ok(())
+        }
+        fn get(&self, key: &str) -> Result<Option<registry::Secret>, String> {
+            self.1.clone()?;
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+        fn remove(&self, key: &str) -> Result<(), String> {
+            self.0.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    /// A registry that is never reached: grant checks read only the vault.
+    struct NoClient;
+    impl registry::Client for NoClient {
+        fn manifest(&self, _: &registry::Reference, _: &str, _: Option<&registry::Secret>) -> Result<registry::Manifest, registry::PullError> {
+            Err(registry::PullError::Offline)
+        }
+        fn pull(&self, _: &registry::Reference, _: &str, _: &str, _: Option<&registry::Secret>, _: Duration) -> Result<String, registry::PullError> {
+            Err(registry::PullError::Offline)
+        }
+        fn cached(&self, _: &registry::Reference, _: Option<&str>) -> Option<String> {
+            None
+        }
+    }
+
+    fn fake_registry(reads: Result<(), String>) -> registry::Registry {
+        let vault = MapVault(Default::default(), reads);
+        registry::Registry::new(Box::new(NoClient), Box::new(vault), Box::new(|o: &OwnerKey| Some(o.sandbox.clone())), None)
     }
 
     #[test]
@@ -1069,7 +1128,7 @@ mod tests {
         assert!(up[0].args[f + 1].ends_with(".json") && !up[0].args.iter().any(|a| a.contains("postgres")));
 
         // Verbs whose builder isn't podman arguments on main: refused, naming the verb.
-        for args in [&["transfer", "img"][..], &["cluster-start", "kind"], &["create", "web", "--image", "web:1"], &["build", "api"]] {
+        for args in [&["transfer", "img"][..], &["cluster-start", "kind"], &["create", "web"], &["build", "api"]] {
             let err = service_jobs(&svc_job(args, None, &[]), &shop()).unwrap_err();
             assert!(err.contains(args[0]), "{err}");
         }
@@ -1088,6 +1147,52 @@ mod tests {
                 assert!(!j.args.iter().any(|a| a.contains("g-secret-7")), "{:?}", j.args);
                 assert_eq!(j.env, vec![("DUCKY_REGISTRY_GRANT".to_string(), "g-secret-7".to_string())]);
             }
+        }
+    }
+
+    /// `containers::service_steps` stand-in: records what it was asked, answers fixed steps.
+    fn fake_steps(asked: &std::sync::Mutex<Vec<String>>) -> impl Fn(&OwnerKey, &str, &str, &str, &str) -> Result<Vec<Vec<String>>, String> + '_ {
+        move |owner, project, verb, svc, image| {
+            asked.lock().unwrap().push(format!("{}|{project}|{verb}|{svc}|{image}", owner.chat));
+            let name = format!("ducky-c1-{svc}");
+            let create = |c: &str| ["container", "create", "--name", c, "--pull=never", "sha256:abc"].map(String::from).to_vec();
+            Ok(if verb == "create" {
+                vec![create(&name), vec!["start".into(), name]]
+            } else {
+                let next = format!("{name}-next");
+                vec![create(&next), vec!["stop".into(), name.clone()], vec!["rm".into(), "-f".into(), name.clone()], vec!["rename".into(), next, name.clone()], vec!["start".into(), name]]
+            })
+        }
+    }
+
+    #[test]
+    fn a_create_from_an_image_becomes_podman_jobs() {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let steps = fake_steps(&asked);
+        let jobs = jobs_with(&svc_job(&["create", "api", "--image", "shop/api:dev"], None, &[]), &shop(), &steps).unwrap();
+        assert_eq!(asked.lock().unwrap().as_slice(), ["chat-1|shop|create|api|shop/api:dev"], "scoped to the owner's project");
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|j| j.program == "podman" && j.timeout == Duration::from_secs(60)));
+        assert_eq!(jobs[0].args[..2], ["container", "create"]);
+        assert_eq!(jobs[1].args, ["start", "ducky-c1-api"]);
+
+        let failing = |_: &OwnerKey, _: &str, _: &str, _: &str, _: &str| -> Result<Vec<Vec<String>>, String> { Err("shop/api:dev isn't in the cache".into()) };
+        let err = jobs_with(&svc_job(&["rebuild", "api", "--image", "shop/api:dev"], None, &[]), &shop(), &failing).unwrap_err();
+        assert_eq!(err, "shop/api:dev isn't in the cache", "service_steps' error passes through unchanged");
+        assert!(jobs_with(&svc_job(&["create", "api", "--image"], None, &[]), &shop(), &steps).is_err(), "no image named");
+    }
+
+    #[test]
+    fn a_rebuild_keeps_the_grant_out_of_the_arguments() {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let steps = fake_steps(&asked);
+        let env = [("DUCKY_REGISTRY_GRANT", "g-secret-7")];
+        let jobs = jobs_with(&svc_job(&["rebuild", "api", "--image", "registry.example/shop/api:2"], Some("/sandbox/work/shop"), &env), &shop(), &steps).unwrap();
+        assert_eq!(jobs.len(), 5);
+        for j in &jobs {
+            assert!(!j.args.iter().any(|a| a.contains("g-secret-7")), "{:?}", j.args);
+            assert_eq!(j.env, vec![("DUCKY_REGISTRY_GRANT".to_string(), "g-secret-7".to_string())]);
+            assert_eq!(j.cwd.as_deref(), Some("/sandbox/work/shop"));
         }
     }
 
