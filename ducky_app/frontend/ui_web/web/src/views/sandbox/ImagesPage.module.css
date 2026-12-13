@@ -1,0 +1,74 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.heading {
+  margin: 0;
+  font-size: 1em;
+}
+
+.note {
+  margin: 0;
+  opacity: 0.8;
+}
+
+.error {
+  display: block;
+  color: var(--red, inherit);
+}
+
+.reason {
+  display: block;
+  font-size: 0.85em;
+  opacity: 0.75;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.table th,
+.table td {
+  padding: 4px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  vertical-align: top;
+}
+
+.table tr[data-stale="true"] td {
+  opacity: 0.7;
+}
+
+.hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+
+/* Narrow (under 480 px): each row stacks its cells with their labels. */
+.page[data-narrow="true"] .table thead {
+  display: none;
+}
+
+.page[data-narrow="true"] .table tr {
+  display: block;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+}
+
+.page[data-narrow="true"] .table td {
+  display: block;
+  border: 0;
+  padding: 1px 0;
+}
+
+.page[data-narrow="true"] .table td[data-label]:not([data-label=""])::before {
+  content: attr(data-label) ": ";
+  opacity: 0.7;
+}
