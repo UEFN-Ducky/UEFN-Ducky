@@ -210,6 +210,10 @@ pub const SERVED: &[&str] = &[
     "sandbox_service_action",
     "sandbox_build_start",
     "sandbox_image_transfer",
+    "sandbox_image_preview",
+    "sandbox_registry_connect",
+    "sandbox_registry_revoke",
+    "sandbox_container_create",
     "sandbox_kube_action",
     "sandbox_inspect",
     "sandbox_files",
@@ -337,6 +341,17 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
             "sandbox_pods" => pods_answer(inventory::shared(), &arg(&args, "row_id")).await,
+            // The credential store, the registry and Podman block: off the async threads.
+            "sandbox_registry_connect" | "sandbox_registry_revoke" | "sandbox_image_preview" | "sandbox_container_create" => tokio::task::spawn_blocking(move || {
+                use crate::sandbox::registry;
+                match name {
+                    "sandbox_image_preview" => preview_answer(registry::shared(), &args),
+                    "sandbox_container_create" => create_answer(&args),
+                    _ => registry_answer(registry::shared(), name, &args),
+                }
+            })
+            .await
+            .unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
             "sandbox_action" | "sandbox_image_remove" | "sandbox_vm_start" | "sandbox_vm_stop" => {
                 let answer = row_action(name, args).await;
                 if let Some(word) = count_word(name, &answer) {
@@ -594,6 +609,116 @@ fn service_change(name: &str, args: &Fields) -> Result<crate::sandbox::project_s
         last_good: None,
         temps: Vec::new(),
     })
+}
+
+// ── the Images page: registry logins, image preview, new saved containers ───────────
+
+/// `sandbox_registry_connect(req)` / `sandbox_registry_revoke(project, registry)`: the page's
+/// `{connection}`. The secret goes to the credential store only: never in an answer or error.
+fn registry_answer(reg: &crate::sandbox::registry::Registry, name: &str, args: &Fields) -> Value {
+    use crate::sandbox::registry::Secret;
+    let (project, registry) = (pick(args, "project"), pick(args, "registry"));
+    let connection = if name == "sandbox_registry_connect" {
+        reg.connect_login(&project, &registry, &pick(args, "username"), &Secret::new(pick(args, "secret")))
+    } else {
+        reg.revoke_login(&project, &registry)
+    };
+    if connection["state"] == "failed" {
+        let error = connection["error"].as_str().unwrap_or("The registry login didn't change.").to_string();
+        let mut out = refusal("invalid", error, None);
+        out["connection"] = connection;
+        return out;
+    }
+    json!({"ok": true, "connection": connection})
+}
+
+/// The asking chat (`chat_id`, else `conv_id`), or "".
+fn asking_chat(args: &Fields) -> String {
+    [pick(args, "chat_id"), pick(args, "conv_id")].into_iter().find(|c| !c.is_empty()).unwrap_or_default()
+}
+
+/// `sandbox_image_preview(ref, project)`: source, platform and digest from the registry's
+/// manifest or the VM's store. Pulls nothing.
+fn preview_answer(reg: &crate::sandbox::registry::Registry, args: &Fields) -> Value {
+    use crate::sandbox::registry::Reference;
+    use crate::sandbox::vm::run_image::{unresolved_message, Resolver, Unresolved};
+    use crate::sandbox::vm::OwnerKey;
+    let image = pick(args, "ref");
+    if image.trim().is_empty() {
+        return refusal("invalid", "Name an image, like alpine:3.".into(), None);
+    }
+    let r = Reference::parse(&image);
+    let owner = OwnerKey::new(asking_chat(args), pick(args, "project"));
+    // ponytail: `image` (ImageInfo) stays null: no image inspect is on main for the panel yet.
+    let mut preview = json!({"ref": image, "image": null, "cached": false, "registry": if r.is_local() { "local_only" } else { "reachable" }, "host_platform": reg.platform, "platform_ok": true, "source": r.source(), "platform": reg.platform});
+    match reg.resolve(&owner, &image) {
+        Ok(resolved) => {
+            preview["cached"] = resolved.cached.into();
+            preview["describe"] = reg.describe(&image, &resolved).into();
+            preview["digest"] = resolved.id.into();
+        }
+        Err(why @ (Unresolved::NoGrant { .. } | Unresolved::NotCached)) => {
+            preview["registry"] = if matches!(why, Unresolved::NotCached) { "offline" } else { "needs_login" }.into();
+            preview["error"] = unresolved_message(&image, &why).into();
+        }
+        Err(why) => return refusal("invalid", unresolved_message(&image, &why), None),
+    }
+    json!({"ok": true, "preview": preview})
+}
+
+/// The page's `ContainerSpec` as a saved container's [`Spec`](crate::sandbox::containers::Spec).
+fn container_spec(page: &Value) -> Result<crate::sandbox::containers::Spec, String> {
+    use crate::sandbox::containers::{Data, Port, Spec};
+    // ponytail: approved mounts need the mount-id-to-folder table; refused until it is on main.
+    if page["mounts"].as_array().is_some_and(|m| !m.is_empty()) {
+        return Err("Approved folders can't be mounted into a new container in this Ducky yet; remove them and try again.".into());
+    }
+    let host = crate::sandbox::registry::host_platform();
+    let platform = page["platform"].as_str().unwrap_or_default();
+    if !platform.is_empty() && platform != host {
+        return Err(format!("This PC runs {host} images only; {platform} isn't run here."));
+    }
+    let words = |key: &str| page[key].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>());
+    let command = match (words("command"), words("args")) {
+        (None, None) => None,
+        (command, args) => Some(command.unwrap_or_default().into_iter().chain(args.unwrap_or_default()).collect()),
+    };
+    let list = |key: &str| page[key].as_array().cloned().unwrap_or_default();
+    Ok(Spec {
+        name: page["name"].as_str().unwrap_or_default().to_string(),
+        image: page["image"].as_str().unwrap_or_default().to_string(),
+        command,
+        ports: list("ports").iter().map(|p| Port { container: p["guest_port"].as_u64().unwrap_or(0) as u16, host: p["host_port"].as_u64().unwrap_or(0) as u16 }).collect(),
+        data: list("volumes").iter().map(|v| Data { name: v["name"].as_str().unwrap_or_default().into(), target: v["guest"].as_str().unwrap_or_default().into() }).collect(),
+        env: page["env"].as_object().map(|env| env.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default(),
+        memory_mb: page["limits"]["memory_mb"].as_u64().unwrap_or(0),
+        cpus: page["limits"]["cpus"].as_f64().unwrap_or(0.0),
+        ..Spec::default()
+    })
+}
+
+/// `sandbox_container_create(spec, generation)`: through the saved containers on Ducky's VM
+/// (`containers::with_live`), answered by `containers::saved_reply`.
+fn create_answer(args: &Fields) -> Value {
+    use crate::sandbox::{containers, paths};
+    let page = args.get("spec").cloned().unwrap_or(Value::Null);
+    let chat = Some(asking_chat(args)).filter(|c| !c.is_empty()).or_else(|| page["chat_id"].as_str().map(String::from)).unwrap_or_default();
+    if chat.is_empty() {
+        return refusal("invalid", "sandbox_container_create needs the chat whose sandbox runs it (chat_id).".into(), None);
+    }
+    let spec = match container_spec(&page) {
+        Ok(spec) => spec,
+        Err(error) => return refusal("invalid", error, None),
+    };
+    let project = Some(page["project"].as_str().unwrap_or_default().to_string()).filter(|p| !p.is_empty()).unwrap_or_else(|| chat.clone());
+    let root = match paths::sandbox_dir(&chat, false) {
+        Ok(dir) => dir,
+        Err(error) => return refusal("invalid", error, None),
+    };
+    match containers::with_live(&chat, &project, &root, |ctx| containers::saved_reply(&spec.name, containers::create(ctx, &spec))) {
+        Ok(out) => out,
+        Err(error) => refusal("disconnected", error, Some("Open the Sandbox tab's Linux setup.")),
+    }
 }
 
 /// `submit`'s answer for the page: a stale preview is `stale_generation` ("preview again").
@@ -1043,6 +1168,119 @@ mod tests {
         assert_eq!(out["ok"], true, "{out}");
         assert_eq!(out["state"], "stopped");
         assert_eq!(out["pods"], json!([]));
+    }
+
+    // ── the Images page ──
+
+    const CANARY: &str = "canary-t0ken-9e2b";
+
+    /// The credential store in memory; `down` makes every write fail.
+    #[derive(Default)]
+    struct MemVault {
+        keys: std::sync::Mutex<HashMap<String, String>>,
+        down: bool,
+    }
+
+    impl crate::sandbox::registry::Vault for MemVault {
+        fn put(&self, key: &str, value: &crate::sandbox::registry::Secret) -> Result<(), String> {
+            if self.down {
+                return Err("the credential store is locked".into());
+            }
+            self.keys.lock().unwrap().insert(key.into(), value.expose().into());
+            Ok(())
+        }
+        fn get(&self, key: &str) -> Result<Option<crate::sandbox::registry::Secret>, String> {
+            Ok(self.keys.lock().unwrap().get(key).map(|v| crate::sandbox::registry::Secret::new(v.clone())))
+        }
+        fn remove(&self, key: &str) -> Result<(), String> {
+            self.keys.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    static PULLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// A registry that offers one digest for this PC's platform and counts pulls.
+    struct Offers;
+
+    impl crate::sandbox::registry::Client for Offers {
+        fn manifest(&self, _: &crate::sandbox::registry::Reference, platform: &str, _: Option<&crate::sandbox::registry::Secret>) -> Result<crate::sandbox::registry::Manifest, crate::sandbox::registry::PullError> {
+            Ok(crate::sandbox::registry::Manifest { digest: format!("sha256:{}", "a".repeat(64)), platform: platform.into() })
+        }
+        fn pull(&self, _: &crate::sandbox::registry::Reference, digest: &str, _: &str, _: Option<&crate::sandbox::registry::Secret>, _: std::time::Duration) -> Result<String, crate::sandbox::registry::PullError> {
+            PULLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(digest.into())
+        }
+        fn cached(&self, _: &crate::sandbox::registry::Reference, _: Option<&str>) -> Option<String> {
+            None
+        }
+    }
+
+    fn test_registry(vault: MemVault) -> crate::sandbox::registry::Registry {
+        crate::sandbox::registry::Registry::new(Box::new(Offers), Box::new(vault), Box::new(|o: &crate::sandbox::vm::OwnerKey| Some(o.sandbox.clone())), None)
+    }
+
+    fn connect_req(username: &str) -> Fields {
+        fields(&[("req", json!({"project": "P", "registry": "ghcr.io", "username": username, "secret": CANARY}))])
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_cannot_connect_a_registry() {
+        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn spy(_: Arc<Api>, _: &'static str, _: Fields) -> Reply {
+            RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { json!({"ok": true}) })
+        }
+        let mut services = Services::empty();
+        services.set(Service::Images, spy);
+        for name in ["sandbox_registry_connect", "sandbox_registry_revoke", "sandbox_container_create"] {
+            let out = call_in(&services, api(), name, connect_req("me"), Caller::Remote).await;
+            assert_eq!(out["code"], "forbidden", "{name}: {out}");
+            assert!(!out.to_string().contains(CANARY));
+        }
+        assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst), "no handler ran for a remote caller");
+    }
+
+    #[test]
+    fn the_secret_is_in_no_answer_and_no_error() {
+        let reg = test_registry(MemVault::default());
+        let ok = registry_answer(&reg, "sandbox_registry_connect", &connect_req("me"));
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["connection"]["state"], "connected");
+        let bad_name = registry_answer(&reg, "sandbox_registry_connect", &connect_req("me:you"));
+        assert_eq!(bad_name["code"], "invalid", "{bad_name}");
+        let down = registry_answer(&test_registry(MemVault { down: true, ..Default::default() }), "sandbox_registry_connect", &connect_req("me"));
+        assert_eq!(down["ok"], false, "{down}");
+        let revoked = registry_answer(&reg, "sandbox_registry_revoke", &fields(&[("project", json!("P")), ("registry", json!("ghcr.io"))]));
+        assert_eq!(revoked["connection"]["state"], "revoked", "{revoked}");
+        for out in [ok, bad_name, down, revoked] {
+            assert!(!out.to_string().contains(CANARY), "the secret leaked: {out}");
+        }
+    }
+
+    #[test]
+    fn a_create_goes_through_the_saved_containers() {
+        let body = body_of("create_answer");
+        assert!(body.contains("containers::with_live(") && body.contains("containers::create(ctx, &spec)") && body.contains("containers::saved_reply("), "{body}");
+        let page = json!({"project": "P", "image": "nginx:1", "name": "web", "command": null, "args": ["-g", "daemon off;"], "ports": [{"host_ip": "127.0.0.1", "host_port": 0, "guest_port": 80}], "volumes": [{"name": "data", "guest": "/data"}], "mounts": [], "env": {"A": "1"}, "limits": {"memory_mb": 256, "cpus": 0.5}, "platform": ""});
+        let spec = container_spec(&page).unwrap();
+        assert_eq!((spec.name.as_str(), spec.image.as_str(), spec.memory_mb), ("web", "nginx:1", 256));
+        assert_eq!(spec.command, Some(vec!["-g".to_string(), "daemon off;".to_string()]));
+        assert_eq!((spec.ports[0].container, spec.ports[0].host), (80, 0));
+        assert_eq!(spec.data[0].target, "/data");
+        let no_chat = create_answer(&fields(&[("spec", page)]));
+        assert_eq!(no_chat["code"], "invalid", "a create without its chat starts nothing: {no_chat}");
+    }
+
+    #[test]
+    fn a_preview_pulls_nothing() {
+        let before = PULLS.load(std::sync::atomic::Ordering::SeqCst);
+        let out = preview_answer(&test_registry(MemVault::default()), &fields(&[("ref", json!("ghcr.io/team/api:1")), ("project", json!("P"))]));
+        assert_eq!(out["ok"], true, "{out}");
+        assert!(out["preview"]["digest"].as_str().unwrap().starts_with("sha256:"), "{out}");
+        assert_eq!(out["preview"]["source"], crate::sandbox::registry::Reference::parse("ghcr.io/team/api:1").source());
+        assert_eq!(out["preview"]["cached"], false);
+        assert_eq!(PULLS.load(std::sync::atomic::Ordering::SeqCst), before, "a preview never pulls");
     }
 
     /// An engine that answers nothing; [`Operations`] only needs one to exist.
