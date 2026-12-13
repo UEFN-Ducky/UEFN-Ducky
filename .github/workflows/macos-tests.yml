@@ -3,16 +3,36 @@
 # No retry: a test that fails here is fixed, never re-run until it passes.
 #
 # The sandbox walls checks (S9.4 native Seatbelt, S9.17 the Mac's Linux VM, its cluster set and
-# the S9.21/22/24 desktop project cases) run only when a run is started by hand with `walls` set
-# and `candidate_sha` naming the one commit under test. Each group is its own job and writes an
+# the S9.21/22/24/26 desktop project cases, the native leak cases and the macOS-only unit tests)
+# run only when `walls` is set and `candidate_sha` names the one commit under test: started by
+# hand, or called by the release (`workflow_call`). Each group is its own job and writes an
 # S9.27 result row; a runner that can't run a set records why instead of passing it.
-# Required hosts: macOS 15+ for the native sets, macOS 13+ with nested virtualization
+# Required hosts: macOS 15+ for the native and unit sets, macOS 13+ with nested virtualization
 # (kern.hv_support=1) and Lima for the VM sets, 14 GB or more for the k8s set.
 name: macos-tests
 
-# Manual or PR only: a push to main starts nothing (each run costs CI credits).
+# Manual, PR or called by the release: a push to main starts nothing (each run costs CI credits).
 on:
   pull_request:
+  # The release calls the walls jobs with the same inputs as a hand-started run; no secrets.
+  workflow_call:
+    inputs:
+      walls:
+        description: "none, native, vm, cluster or all"
+        type: string
+        default: none
+      candidate_sha:
+        description: "Full 40-character commit the walls checks test"
+        type: string
+        default: ""
+      vm_runner:
+        description: "macos-15-intel or macos-15-large"
+        type: string
+        default: macos-15-intel
+      rust_toolchain:
+        description: "Rust toolchain for the walls jobs"
+        type: string
+        default: stable
   workflow_dispatch:
     inputs:
       walls:
@@ -34,9 +54,10 @@ on:
         type: string
         default: stable
 
-# A newer run on the same ref and selection replaces the older one.
+# A newer suite run on the same ref replaces the older one. A walls run (a release call or a
+# hand start) is keyed by its own run id: it never cancels another run and is never cancelled.
 concurrency:
-  group: macos-tests-${{ github.ref }}-${{ inputs.walls || 'none' }}
+  group: macos-tests-${{ github.ref }}-${{ (inputs.walls || 'none') == 'none' && 'suite' || format('walls-{0}', github.run_id) }}
   cancel-in-progress: true
 
 permissions:
@@ -51,7 +72,7 @@ jobs:
   macos-tests:
     name: pytest (${{ matrix.arch }})
     # The walls checks are a separate, expensive run: they never start the whole suite again.
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.walls == 'none' }}
+    if: ${{ (inputs.walls || 'none') == 'none' }}
     strategy:
       fail-fast: false
       matrix:
@@ -155,7 +176,7 @@ jobs:
   # not selected is written down as untested, so the summary never reads a missing set as a pass.
   walls-select:
     name: walls · check selection
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.walls != 'none' }}
+    if: ${{ (inputs.walls || 'none') != 'none' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -180,29 +201,40 @@ jobs:
           elif subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"]).returncode != 0:
               errors.append(f"candidate_sha {sha} is not a commit in this repository")
 
+          # sets = walls_live filters, desktop = desktop_cases filters, lib = crate=filter unit runs.
+          # required: a runner that can't run the job fails it (unsupported never passes the gate).
+          # Speed budgets (speed::speed_) stay out: shared runners are too noisy for them.
           ALL = [
               {"id": "native-arm64", "group": "native", "runner": "macos-26", "arch": "arm64",
-               "mode": "native", "sets": "report_level escape tools", "desktop": "",
-               "expect_level": "Native(seatbelt)", "min_mem_gb": 0, "min_macos": 15,
-               "sandbox_check": False},
+               "mode": "native", "sets": "report_level escape tools speed::leak_", "desktop": "",
+               "lib": "", "expect_level": "Native(seatbelt)", "min_mem_gb": 0, "min_macos": 15,
+               "sandbox_check": False, "required": True},
               {"id": "native-x64", "group": "native", "runner": "macos-15-intel", "arch": "x64",
-               "mode": "native", "sets": "report_level escape tools", "desktop": "",
-               "expect_level": "Native(seatbelt)", "min_mem_gb": 0, "min_macos": 15,
-               "sandbox_check": False},
+               "mode": "native", "sets": "report_level escape tools speed::leak_", "desktop": "",
+               "lib": "", "expect_level": "Native(seatbelt)", "min_mem_gb": 0, "min_macos": 15,
+               "sandbox_check": False, "required": True},
+              # The macOS-only unit tests run nowhere else in a release: in every selection.
+              {"id": "lib-arm64", "group": "always", "runner": "macos-26", "arch": "arm64",
+               "mode": "lib", "sets": "", "desktop": "", "lib": "backend=sandbox:: server=",
+               "expect_level": "", "min_mem_gb": 0, "min_macos": 15,
+               "sandbox_check": False, "required": True},
               {"id": "vm-x64", "group": "vm", "runner": vm_runner, "arch": "x64",
                # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
                "mode": "vm", "sets": "vm images stacks kube caps::container_ caps::budget_",
-               "desktop": "project_ data_ images_", "expect_level": "",
-               "min_mem_gb": 0, "min_macos": 13, "sandbox_check": True},
+               "desktop": "project_ data_ images_ soak_", "lib": "", "expect_level": "",
+               "min_mem_gb": 0, "min_macos": 13, "sandbox_check": True, "required": False},
               # A second VM: only on a runner with 14 GB or more.
               {"id": "cluster-x64", "group": "cluster", "runner": vm_runner, "arch": "x64",
-               "mode": "vm", "sets": "k8s", "desktop": "", "expect_level": "",
-               "min_mem_gb": 14, "min_macos": 13, "sandbox_check": False},
+               "mode": "vm", "sets": "k8s", "desktop": "", "lib": "", "expect_level": "",
+               "min_mem_gb": 14, "min_macos": 13, "sandbox_check": False, "required": False},
           ]
           INTEL, ARM = {"macos-15-intel", "macos-15-large"}, {"macos-26"}
           for e in ALL:
-              if not e["sets"].split():
+              words = (e["sets"] + " " + e["desktop"] + " " + e["lib"]).split()
+              if not words:
                   errors.append(f"{e['id']}: empty test filter list")
+              if any(w.startswith("speed::speed_") for w in words):
+                  errors.append(f"{e['id']}: speed budgets don't run on shared runners")
               if e["arch"] == "x64" and e["runner"] not in INTEL:
                   errors.append(f"{e['id']}: {e['runner']} is not an Intel runner")
               if e["arch"] == "arm64" and e["runner"] not in ARM:
@@ -215,13 +247,13 @@ jobs:
           if groups is None:
               errors.append(f"unknown walls selection {walls!r}")
               groups = set()
-          chosen = [e for e in ALL if e["group"] in groups]
+          chosen = [e for e in ALL if groups and (e["group"] in groups or e["group"] == "always")]
           if not chosen:
               errors.append("the selection picks no job")
 
           disabled = [{"job": e["id"], "runner": e["runner"], "arch": e["arch"],
                        "sets": [{"name": s, "outcome": "untested", "cause": f"not selected (walls={walls})"}
-                                for s in (e["sets"] + " " + e["desktop"]).split()]}
+                                for s in (e["sets"] + " " + e["desktop"] + " " + e["lib"]).split()]}
                       for e in ALL if e not in chosen]
           os.makedirs("walls-results", exist_ok=True)
           with open("walls-results/selection.json", "w", encoding="utf-8") as f:
@@ -242,7 +274,7 @@ jobs:
 
   # One job per group and runner, so each reports on its own. Order inside a job: pin the
   # commit → check the runner can do it → build → run each filter alone (a filter that matches
-  # no test fails) → write the S9.27 row → clean up (always, and checked).
+  # no test fails) → clean up (always, and checked) → write the S9.27 row.
   walls:
     name: walls · ${{ matrix.id }} (${{ matrix.runner }})
     needs: walls-select
@@ -285,6 +317,7 @@ jobs:
           MODE: ${{ matrix.mode }}
           MIN_MEM_GB: ${{ matrix.min_mem_gb }}
           MIN_MACOS: ${{ matrix.min_macos }}
+          REQUIRED: ${{ matrix.required }}
         run: |
           os_ver="$(sw_vers -productVersion)"; os_build="$(sw_vers -buildVersion)"
           machine="$(uname -m)"; mem_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
@@ -306,6 +339,8 @@ jobs:
           if [ -n "$why" ]; then
             echo "::warning::$JOB_ID unsupported on this runner: $why"
             echo "ok=false" >> "$GITHUB_OUTPUT"; echo "limitation=$why" >> "$GITHUB_OUTPUT"
+            # The release gate needs these jobs: unsupported here fails, it never passes.
+            if [ "$REQUIRED" = true ]; then echo "::error::$JOB_ID is required and unsupported: $why"; exit 1; fi
           else
             echo "ok=true" >> "$GITHUB_OUTPUT"
           fi
@@ -327,7 +362,7 @@ jobs:
           echo "DUCKY_VM_CPUS=1" >> "$GITHUB_ENV"
 
       - name: Build
-        if: ${{ steps.cap.outputs.ok == 'true' }}
+        if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode != 'lib' }}
         env:
           SANDBOX_CHECK: ${{ matrix.sandbox_check }}
         run: |
@@ -336,20 +371,23 @@ jobs:
 
       # Each filter runs alone so its count is its own. libtest prints `running N tests`; a filter
       # with no `running` line or N = 0 fails (an empty match is never a pass).
-      - name: Walls sets
+      - name: Test sets
         if: ${{ steps.cap.outputs.ok == 'true' }}
         env:
           SETS: ${{ matrix.sets }}
           DESKTOP: ${{ matrix.desktop }}
+          LIB: ${{ matrix.lib }}
           EXPECT_LEVEL: ${{ matrix.expect_level }}
         run: |
           bad=0
-          run_set() {  # $1 = test target, $2 = filter
-            log="$WALLS_ROOT/$1-$2.log"
+          run_set() {  # $1 = target, $2 = set name, the rest = cargo test arguments
+            local t="$1" n="$2"; shift 2
+            log="$WALLS_ROOT/$t-${n//:/_}.log"
             set +e
-            cargo test -p backend --test "$1" --manifest-path native_launcher/Cargo.toml -- --ignored "$2" 2>&1 | tee "$log"
+            cargo test --manifest-path native_launcher/Cargo.toml "$@" 2>&1 | tee "$log"
             code=${PIPESTATUS[0]}
             set -e
+            set -- "$t" "$n"
             matched=$(grep -Eo '^running [0-9]+ tests?' "$log" | awk '{s+=$2} END {print s+0}')
             passed=$(grep -Eo '[0-9]+ passed' "$log" | awk '{s+=$1} END {print s+0}')
             failed=$(grep -Eo '[0-9]+ failed' "$log" | awk '{s+=$1} END {print s+0}')
@@ -365,8 +403,13 @@ jobs:
             printf '{"target":"%s","name":"%s","outcome":"%s","tests_matched":%s,"passed":%s,"failed":%s,"skipped":%s,"cause":"%s"}\n' \
               "$1" "$2" "$outcome" "$matched" "$passed" "$failed" "$skipped" "$cause" >> "$RESULTS/sets.jsonl"
           }
-          for f in $SETS; do run_set walls_live "$f"; done
-          for f in $DESKTOP; do run_set desktop_cases "$f"; done
+          for f in $SETS; do run_set walls_live "$f" -p backend --test walls_live -- --ignored "$f"; done
+          for f in $DESKTOP; do run_set desktop_cases "$f" -p backend --test desktop_cases -- --ignored "$f"; done
+          # crate=filter; an empty filter runs the crate's whole lib suite.
+          for p in $LIB; do
+            c="${p%%=*}"; f="${p#*=}"
+            if [ -n "$f" ]; then run_set "$c-lib" "$f" -p "$c" --lib -- "$f"; else run_set "$c-lib" all -p "$c" --lib; fi
+          done
           exit $bad
 
       - name: sandbox-check --full
@@ -383,7 +426,28 @@ jobs:
             "$o" "$p" "$f" "$c" >> "$RESULTS/sets.jsonl"
           exit $code
 
-      # The S9.27 row for this job: host, backend, versions, limits and one entry per set.
+      # Mandatory: removes only what this job made (its VMs under LIMA_HOME, its data root) and
+      # fails the job when a process or a file of this run is left behind. It runs before the
+      # result row, so the row carries its outcome to the verdict.
+      - name: Cleanup
+        id: clean
+        if: always()
+        run: |
+          # Never empty: an empty pattern would match every process on the runner.
+          WALLS_ROOT="$RUNNER_TEMP/ducky-walls"; LIMA_HOME="$WALLS_ROOT/lima"; export LIMA_HOME
+          if command -v limactl >/dev/null && [ -d "$LIMA_HOME" ]; then
+            for vm in $(limactl list -q 2>/dev/null); do limactl delete -f "$vm" || true; done
+          fi
+          pkill -f "$WALLS_ROOT" || true
+          sleep 2
+          rm -rf "$WALLS_ROOT"
+          left=""
+          pgrep -fl "$WALLS_ROOT" && left="processes under $WALLS_ROOT"
+          [ ! -e "$WALLS_ROOT" ] || left="$left $WALLS_ROOT still exists"
+          if [ -n "$left" ]; then echo "::error::cleanup left $left"; exit 1; fi
+          echo "cleanup complete"
+
+      # The S9.27 row for this job: host, backend, versions, limits, cleanup and one entry per set.
       # Paths under the runner's home are written as ~; no environment or secrets are copied.
       - name: Result row
         if: always()
@@ -393,6 +457,9 @@ jobs:
           MODE: ${{ matrix.mode }}
           SETS: ${{ matrix.sets }}
           DESKTOP: ${{ matrix.desktop }}
+          LIB: ${{ matrix.lib }}
+          REQUIRED: ${{ matrix.required }}
+          CLEANUP: ${{ steps.clean.outcome }}
           SANDBOX_CHECK: ${{ matrix.sandbox_check }}
           CAP_OK: ${{ steps.cap.outputs.ok }}
           LIMITATION: ${{ steps.cap.outputs.limitation }}
@@ -420,7 +487,8 @@ jobs:
           sets_file = results / "sets.jsonl"
           ran = [json.loads(l) for l in sets_file.read_text().splitlines() if l.strip()] if sets_file.exists() else []
           expected = [("walls_live", s) for s in env["SETS"].split()] + \
-                     [("desktop_cases", s) for s in env["DESKTOP"].split()]
+                     [("desktop_cases", s) for s in env["DESKTOP"].split()] + \
+                     [(p.split("=")[0] + "-lib", p.split("=", 1)[1] or "all") for p in env["LIB"].split()]
           if env["SANDBOX_CHECK"] == "true":
               expected.append(("sandbox-check", "full"))
           done = {(r["target"], r["name"]) for r in ran}
@@ -436,7 +504,8 @@ jobs:
               "job": env["JOB_ID"], "sha": env["CANDIDATE_SHA"], "result_ref": env["RUN_URL"],
               "runner": env["RUNNER_LABEL"], "os": "macOS", "os_version": env.get("OS_VERSION"),
               "os_build": env.get("OS_BUILD"), "arch": env.get("ARCH"),
-              "machine_backend": "lima-vz" if env["MODE"] == "vm" else "native(seatbelt)",
+              "machine_backend": {"vm": "lima-vz", "lib": "none (unit tests)"}.get(env["MODE"], "native(seatbelt)"),
+              "required": env["REQUIRED"] == "true", "cleanup": env.get("CLEANUP") or "not run",
               "runtime_versions": {"rustc": ver("rustc", "--version"), "cargo": ver("cargo", "--version"),
                                    "lima": ver("limactl", "--version") if env["MODE"] == "vm" else None},
               "limits": {"host_mem_gb": env.get("MEM_GB"), "host_cpus": env.get("CPUS"),
@@ -453,27 +522,9 @@ jobs:
           path: walls-results/${{ matrix.id }}.json
           if-no-files-found: error
 
-      # Mandatory: removes only what this job made (its VMs under LIMA_HOME, its data root) and
-      # fails the job when a process or a file of this run is left behind.
-      - name: Cleanup
-        if: always()
-        run: |
-          # Never empty: an empty pattern would match every process on the runner.
-          WALLS_ROOT="$RUNNER_TEMP/ducky-walls"; LIMA_HOME="$WALLS_ROOT/lima"; export LIMA_HOME
-          if command -v limactl >/dev/null && [ -d "$LIMA_HOME" ]; then
-            for vm in $(limactl list -q 2>/dev/null); do limactl delete -f "$vm" || true; done
-          fi
-          pkill -f "$WALLS_ROOT" || true
-          sleep 2
-          rm -rf "$WALLS_ROOT"
-          left=""
-          pgrep -fl "$WALLS_ROOT" && left="processes under $WALLS_ROOT"
-          [ ! -e "$WALLS_ROOT" ] || left="$left $WALLS_ROOT still exists"
-          if [ -n "$left" ]; then echo "::error::cleanup left $left"; exit 1; fi
-          echo "cleanup complete"
-
-  # One table for S9.27: every chosen job must have written its row for the same commit, and the
-  # run fails on any fail or a missing row. Unsupported and untested stay visible, never passes.
+  # The verdict and one table for S9.27, the same for a release call and a hand start. It fails
+  # on a failed, missing or cancelled row, a wrong commit or a dirty cleanup, and on a required
+  # job that was unsupported. Unsupported shows with its reason and never counts as passed.
   walls-summary:
     name: walls · summary
     needs: [walls-select, walls]
@@ -485,6 +536,8 @@ jobs:
         with: { pattern: walls-result-*, path: walls-results, merge-multiple: true }
       - name: Summarize
         shell: python
+        env:
+          WALLS_RESULT: ${{ needs.walls.result }}
         run: |
           import json, os, sys
           from pathlib import Path
@@ -502,10 +555,21 @@ jobs:
               if r["sha"] != sel["sha"]:
                   rows.append((job, r["runner"], r.get("arch"), "-", "fail", 0, f"tested {r['sha']}, not {sel['sha']}"))
                   failed = True
+              if r.get("cleanup") != "success":
+                  rows.append((job, r["runner"], r.get("arch"), "cleanup", "fail", 0, f"cleanup {r.get('cleanup')}"))
+                  failed = True
               for s in r["sets"]:
-                  failed |= s["outcome"] == "fail"
+                  cause = s.get("cause", "")
+                  # In a chosen job, untested means it didn't run (failed earlier or cancelled).
+                  bad = s["outcome"] in ("fail", "untested") or (s["outcome"] == "unsupported" and r.get("required"))
+                  if s["outcome"] == "unsupported" and r.get("required"):
+                      cause += " (required job)"
+                  failed |= bad
                   rows.append((job, r["runner"], r.get("arch"), f"{s['target']}:{s['name']}",
-                               s["outcome"], s.get("tests_matched", 0), s.get("cause", "")))
+                               s["outcome"], s.get("tests_matched", 0), cause))
+          if os.environ["WALLS_RESULT"] == "cancelled":
+              rows.append(("walls", "-", "-", "-", "fail", 0, "the walls jobs were cancelled"))
+              failed = True
           for j in sel["disabled"]:
               for s in j["sets"]:
                   rows.append((j["job"], j["runner"], j["arch"], s["name"], "untested", 0, s["cause"]))
