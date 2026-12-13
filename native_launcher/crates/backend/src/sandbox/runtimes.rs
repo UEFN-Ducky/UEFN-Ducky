@@ -888,6 +888,21 @@ mod tests {
     }
 
     #[test]
+    fn the_notices_name_each_tool_ducky_downloads() {
+        let notices = [
+            include_str!("../../../../../THIRD_PARTY_NOTICES.md"),
+            include_str!("../../../../../release/portable/THIRD_PARTY_NOTICES.txt"),
+        ];
+        let git = PORTABLE.iter().find(|spec| spec.name == "git").unwrap();
+        for text in notices {
+            for (tool, version) in [("busybox-w32", SH[0].version), ("MinGit", git.version), ("rustup-init", RUSTUP_INIT[0].version)] {
+                assert!(text.contains(tool) && text.contains(version), "{tool} {version}: bump the notices with the pin");
+            }
+            assert!(text.contains(SH_SOURCE) && text.contains(SH_LICENSE));
+        }
+    }
+
+    #[test]
     fn the_walled_shell_is_registered_for_windows_only() {
         let (base, list) = group_of("sh").unwrap();
         assert!(base.ends_with("sh"));

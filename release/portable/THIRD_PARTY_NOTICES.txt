@@ -24,6 +24,25 @@ together with its LICENSE.txt. It is used to extract frames and audio from chat 
 - UEFN-Ducky runs FFmpeg only as a separate process and does not link against it.
 - Source: https://ffmpeg.org and https://github.com/BtbN/FFmpeg-Builds
 
+Downloaded on first use (walled Windows sandboxes)
+--------------------------------------------------
+
+A walled Windows sandbox gets these pinned tools when it first asks for them, each checked
+by SHA-256 before it is unpacked or run, under %LOCALAPPDATA%\UEFN-Ducky\tools\sandbox\.
+
+- busybox-w32 1.39.0 (FRP-6354-g5f09fb446), the sandbox's sh. License: GPL-2.0-only.
+  Source: https://frippery.org/files/busybox/busybox-w32-FRP-6354-g5f09fb446.tgz
+  Downloaded on first use; not part of the installer.
+- MinGit (Git for Windows) 2.56.0.2. License: GPL-2.0-only; the archive carries the licences
+  of the components it bundles.
+  Source: https://github.com/git-for-windows/git/releases/tag/v2.56.0.windows.2
+  Downloaded on first use; not part of the installer.
+- rustup-init 1.29.3 (x86_64-pc-windows-gnu) and the stable-x86_64-pc-windows-gnu Rust
+  toolchain. License: MIT OR Apache-2.0; the toolchain's third-party parts are listed in the
+  COPYRIGHT.html shipped with it.
+  Source: https://github.com/rust-lang/rustup and https://github.com/rust-lang/rust
+  Downloaded on first use; not part of the installer.
+
 Epic / UEFN
 -----------
 

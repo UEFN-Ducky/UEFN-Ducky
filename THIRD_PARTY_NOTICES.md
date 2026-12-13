@@ -39,6 +39,36 @@ The first installation of desktop dictation downloads the multilingual Whisper S
 model and the Windows CPU build of whisper.cpp. Both projects use the MIT license.
 [Whisper](https://github.com/openai/whisper/blob/main/LICENSE) · [whisper.cpp](https://github.com/ggml-org/whisper.cpp/blob/v1.9.2/LICENSE)
 
+## Downloaded on first use — walled Windows sandboxes
+
+A walled Windows sandbox gets these pinned tools when it first asks for them. Each download is
+checked against its SHA-256 before it is unpacked or run, and lands under
+`%LOCALAPPDATA%\UEFN-Ducky\tools\sandbox\`.
+
+### busybox-w32 (the sandbox's `sh`)
+- **Version:** 1.39.0, build FRP-6354-g5f09fb446 (x64 and arm64 Unicode builds)
+- **License:** GPL-2.0-only (BusyBox's `LICENSE`: version 2 is the only version it may be
+  distributed under)
+- **Source:** https://frippery.org/files/busybox/busybox-w32-FRP-6354-g5f09fb446.tgz (this exact
+  build); binaries from https://frippery.org/files/busybox/
+- Downloaded on first use; not part of the installer.
+
+### MinGit (Git for Windows)
+- **Version:** 2.56.0.2 (`MinGit-2.56.0.2-64-bit.zip`)
+- **License:** GPL-2.0-only (Git's `COPYING`); the archive carries the licences of the
+  components it bundles
+- **Source:** https://github.com/git-for-windows/git/releases/tag/v2.56.0.windows.2
+- Downloaded on first use; not part of the installer.
+
+### rustup and the Rust toolchain
+- **Version:** rustup-init 1.29.3 (x86_64-pc-windows-gnu), installing the
+  `stable-x86_64-pc-windows-gnu` toolchain
+- **License:** MIT OR Apache-2.0 (rustup's `Cargo.toml`, Rust's `COPYRIGHT`); the toolchain's
+  third-party parts are listed in the `COPYRIGHT.html` shipped with it
+- **Source:** https://github.com/rust-lang/rustup · https://github.com/rust-lang/rust ·
+  https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-gnu/rustup-init.exe
+- Downloaded on first use; not part of the installer.
+
 ## Bundled dependencies
 
 ### FFmpeg
