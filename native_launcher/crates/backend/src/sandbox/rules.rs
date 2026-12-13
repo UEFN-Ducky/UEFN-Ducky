@@ -4,6 +4,7 @@
 //! `captureDenials` report file, with `retainEtl` false.
 
 use super::vm::guest::{BOX_ROOT, FOLDERS};
+use super::vm::mounts::git_mounts;
 use super::walls::denials::{blocked, redact, report_in};
 use super::walls::{Level, Loopback, Os, Policy};
 use serde::Serialize;
@@ -36,7 +37,11 @@ pub fn traced(policy: &Policy, sandbox: &Path, ms: u64) -> Traced {
     policy.trace = true;
     let (inside, rw): (Vec<_>, Vec<_>) = policy.rw.drain(..).partition(|p| p.starts_with(&logs));
     policy.rw = rw;
-    policy.ro.extend(inside.into_iter().filter(|p| !policy.ro.contains(p)));
+    for p in inside {
+        if !policy.ro.contains(&p) {
+            policy.ro.push(p);
+        }
+    }
     let env = (DENIALS_ENV.to_string(), report.display().to_string());
     Traced { policy, report, env }
 }
@@ -127,8 +132,12 @@ pub fn sandbox_rules(
         return Err(NOT_YOURS.to_string());
     }
     let shown = |paths: &[PathBuf]| -> Vec<String> { paths.iter().map(|p| redact(&p.to_string_lossy(), home)).collect() };
+    // The box's folders, then S6.8's git mounts (paths inside the box), each by its own
+    // read-only flag. Read from the sandbox's records only: no engine, no guest start.
     let box_paths = |ro: bool| -> Vec<String> {
-        FOLDERS.iter().filter(|&&(_, r)| r == ro).map(|(n, _)| format!("{BOX_ROOT}/{n}")).collect()
+        let folders = FOLDERS.iter().filter(|&&(_, r)| r == ro).map(|(n, _)| format!("{BOX_ROOT}/{n}"));
+        let git = git_mounts(sandbox).into_iter().filter(|m| m.read_only == ro).map(|m| redact(&m.guest, home));
+        folders.chain(git).collect()
     };
     let (walls, walls_backend, write, read, network) = match level {
         Level::Native => {
@@ -228,6 +237,25 @@ mod tests {
         assert_eq!(r.read, ["/sandbox/logs"]);
         assert_eq!(r.network, Network { internet: true, home_network: false, this_pc: false, limits: vec![] });
         let _ = std::fs::remove_dir_all(&sbx);
+    }
+
+    #[test]
+    fn a_guest_sandbox_lists_its_git_mounts() {
+        use crate::sandbox::gitops::tests::{record_rows, repo_with_worktree};
+        let base = std::env::temp_dir().join(format!("ducky-rules-git-{}", crate::api::uuid4()));
+        let (repo, sandbox, tree) = repo_with_worktree(&base);
+        record_rows(&sandbox, &[(&repo, &tree)]);
+
+        // `never` panics if a policy is built; no engine is passed, so no guest can start.
+        let r = sandbox_rules("c", "c", &sandbox, &Level::Vm, "", None, never).unwrap();
+        assert_eq!(r.write[0], "/sandbox/work");
+        for part in ["/repo-git/0/objects", "/repo-git/0/worktrees/wt"] {
+            assert!(r.write.iter().any(|w| w == part), "{part} writable: {:?}", r.write);
+        }
+        assert!(r.read.contains(&"/sandbox/logs".to_string()));
+        assert!(r.read.contains(&"/repo-git/0".to_string()), "the repo's git folder is read-only: {:?}", r.read);
+        assert!(r.write.iter().chain(&r.read).all(|p| p.starts_with('/')), "only paths inside the box: {r:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
