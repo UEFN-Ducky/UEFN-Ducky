@@ -14,6 +14,11 @@ use crate::store::kv;
 use crate::store::pyjson::{pystr, truthy};
 use crate::verse_editor::agent_sync;
 
+/// The sandbox dashboard's local method table (S8). Declared here, not in `sandbox/mod.rs`,
+/// so the tab's registration lives with the remote deny list that guards it.
+#[path = "../sandbox/panel.rs"]
+pub mod sandbox_panel;
+
 type Fields = Map<String, Value>;
 const TABLE: &str = "workspace_state";
 const RAILS_KEY: &str = "_rails";
@@ -96,9 +101,17 @@ pub async fn save_header_visibility(api: Arc<Api>, args: Fields) -> Result<Value
     Ok(Value::Null)
 }
 
-/// What a Remote View viewer may not call (`sorted(REMOTE_DENY | OFF_PC_DENY)`).
+/// What a Remote View viewer may not call (`sorted(REMOTE_DENY | OFF_PC_DENY)`), plus the
+/// sandbox dashboard's methods: every one of them is this PC's alone.
 pub async fn remote_deny_methods(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
-    Ok(REMOTE_DENY_METHODS.to_vec().into())
+    Ok(remote_denied_names().into())
+}
+
+fn remote_denied_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = REMOTE_DENY_METHODS.iter().copied().chain(sandbox_panel::names()).collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// `duckyos_account.REMOTE_DENY | OFF_PC_DENY`, sorted. `test_panel_rest_workspace` holds
@@ -329,4 +342,19 @@ pub async fn save_editor_workspace(api: Arc<Api>, args: Fields) -> Result<Value,
         api.publish(vec![json!({"type": "editor_workspace_changed", "origin": origin})]);
     }
     Ok(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_viewer_is_denied_every_sandbox_dashboard_method() {
+        let denied = remote_denied_names();
+        for name in sandbox_panel::names().chain(["sandbox_call", "sandbox_status", "start_verse_lsp"]) {
+            assert!(denied.contains(&name), "{name} is reachable by a remote viewer");
+        }
+        assert!(denied.windows(2).all(|pair| pair[0] < pair[1]), "the deny list is not sorted and unique");
+        assert!(!denied.contains(&"get_workspace_dock"));
+    }
 }
