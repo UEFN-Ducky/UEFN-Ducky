@@ -187,6 +187,30 @@ fn carries_secret(headers: &HeaderMap, secret: Option<&str>) -> bool {
         || value("sec-websocket-protocol").is_some_and(|v| v.split(',').filter_map(|p| p.trim().strip_prefix(SECRET_PROTOCOL)).any(same))
 }
 
+/// A refused call's error (`server::REFUSED`): it names the header, so a forgotten caller
+/// shows up in its first test run.
+pub const REFUSED: &str = "unauthorized: this PC's callers send the x-ducky-local-secret header (websockets: the ducky-secret.<secret> protocol), read from <app data>/run/local_secret";
+
+/// `server::REQUIRE_SECRET_ENV`: `1` turns the guard on whatever the OS. Never off.
+pub const REQUIRE_SECRET_ENV: &str = "DUCKY_REQUIRE_LOCAL_SECRET";
+
+/// `sandbox::walls::linux::MXC_OWN_NETWORK_WITH_EGRESS` (S1.4): Linux walls close loopback.
+/// ponytail: the same copy `server` holds; a change to Linux walls changes both.
+const LINUX_WALLS_CLOSE_LOOPBACK: bool = true;
+
+/// `server::secret_required`: walled programs on `os` reach local ports (macOS; Linux only
+/// if its walls left loopback open; Windows never), or the test switch is set.
+pub fn secret_required(os: &str, test_switch: bool) -> bool {
+    test_switch || os == "macos" || (os == "linux" && !LINUX_WALLS_CLOSE_LOOPBACK)
+}
+
+/// The launcher's secret when this PC needs the guard ([`secret_required`]), for
+/// [`require_local_secret`] at start. None when not needed or not written yet.
+pub fn secret_if_required() -> Option<String> {
+    let test_switch = std::env::var(REQUIRE_SECRET_ENV).is_ok_and(|v| v.trim() == "1");
+    secret_required(std::env::consts::OS, test_switch).then(crate::local_secret).flatten()
+}
+
 fn has_secret(headers: &HeaderMap) -> bool {
     carries_secret(headers, LOCAL_SECRET.get().map(String::as_str))
 }
@@ -357,7 +381,7 @@ pub async fn call(
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
     if !has_secret(&headers) {
-        return refused(StatusCode::UNAUTHORIZED, "unauthorized");
+        return refused(StatusCode::UNAUTHORIZED, REFUSED);
     }
     if !caller_ok(&headers) {
         return refused(StatusCode::FORBIDDEN, "forbidden");
@@ -408,7 +432,7 @@ pub async fn call(
 /// `GET /__panel_events?since=N`: a window's long-poll.
 pub async fn events(State(api): State<Arc<Api>>, headers: HeaderMap, uri: Uri) -> (StatusCode, Json<Value>) {
     if !has_secret(&headers) {
-        return refused(StatusCode::UNAUTHORIZED, "unauthorized");
+        return refused(StatusCode::UNAUTHORIZED, REFUSED);
     }
     if !signed_in(&headers) {
         return refused(StatusCode::FORBIDDEN, "forbidden");
@@ -507,6 +531,28 @@ mod tests {
         let body = if body.is_null() { Bytes::new() } else { Bytes::from(body.to_string()) };
         let (status, Json(reply)) = call(State(Arc::clone(api)), Path(method.to_string()), headers, body).await;
         (status.as_u16(), reply)
+    }
+
+    #[test]
+    fn macos_requires_the_secret() {
+        assert!(secret_required("macos", false));
+    }
+
+    #[test]
+    fn windows_does_not_unless_the_test_switch_is_set() {
+        assert!(!secret_required("windows", false));
+        assert!(secret_required("windows", true));
+    }
+
+    #[test]
+    fn linux_follows_its_loopback_rule() {
+        assert_eq!(secret_required("linux", false), !LINUX_WALLS_CLOSE_LOOPBACK);
+        assert!(secret_required("linux", true));
+    }
+
+    #[test]
+    fn a_refusal_names_the_header() {
+        assert!(REFUSED.contains(SECRET_HEADER) && REFUSED.contains(SECRET_PROTOCOL));
     }
 
     #[test]

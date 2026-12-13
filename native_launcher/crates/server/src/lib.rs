@@ -515,7 +515,7 @@ fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
     let to_rust = to_rust(routes.rust_paths, &head, routes.remote.is_some());
     if let Some(secret) = &routes.secret {
         if head.local && !carries_secret(&buf[..end], secret) && !is_static(routes, &head, to_rust) {
-            return respond(&mut client, 401, "text/plain", b"unauthorized", false);
+            return respond(&mut client, 401, "text/plain", REFUSED.as_bytes(), false);
         }
     }
     if head.path == LOCAL_SECRET_PATH {
@@ -541,6 +541,33 @@ pub const SECRET_HEADER: &str = "x-ducky-local-secret";
 /// endpoint answering it must echo that value back (a browser drops a socket whose offered
 /// protocol is not answered).
 pub const SECRET_PROTOCOL: &str = "ducky-secret.";
+
+/// A refused local request's body: it names what was missing, so a caller someone forgot
+/// shows up in its first test run instead of as a blank page.
+pub const REFUSED: &str = "unauthorized: this PC's callers send the x-ducky-local-secret header (websockets: the ducky-secret.<secret> protocol), read from <app data>/run/local_secret";
+
+/// Set to `1`, the guard is on whatever the OS (the test build, S9.6b). It only ever turns
+/// the guard on: there is no switch that turns it off.
+pub const REQUIRE_SECRET_ENV: &str = "DUCKY_REQUIRE_LOCAL_SECRET";
+
+/// `backend::sandbox::walls::linux::MXC_OWN_NETWORK_WITH_EGRESS` (S1.4): Linux walls get
+/// their own network, so walled programs can't reach this PC's loopback.
+/// ponytail: a copy, this crate can't link the backend; `backend::api::router` holds its own
+/// copy of the same rule, and a change to Linux walls changes both.
+const LINUX_WALLS_CLOSE_LOOPBACK: bool = true;
+
+/// Whether walled programs on `os` (`std::env::consts::OS`) can reach this port, so it
+/// must want the secret: macOS (S1.8: loopback stays open), Linux only if its walls left
+/// loopback open, Windows never (S1.6 closes it), any OS with `test_switch`.
+pub fn secret_required(os: &str, test_switch: bool) -> bool {
+    test_switch || os == "macos" || (os == "linux" && !LINUX_WALLS_CLOSE_LOOPBACK)
+}
+
+/// The secret [`Server::require_secret`] should want on this PC, or none ([`secret_required`]).
+pub fn secret_if_required() -> Option<String> {
+    let test_switch = std::env::var(REQUIRE_SECRET_ENV).is_ok_and(|v| v.trim() == "1");
+    secret_required(std::env::consts::OS, test_switch).then(|| local_secret().to_string())
+}
 
 /// `<app data>/run/local_secret`: this run's secret, for Ducky's other local callers (the
 /// MCP bridge, plugin hosts, the backend). Sandbox walls deny the folder.
@@ -602,7 +629,7 @@ pub const LOCAL_SECRET_PATH: &str = "/__local_secret";
 fn give_secret(client: &mut TcpStream, routes: &Routes, head: &Head, raw: &[u8]) -> io::Result<()> {
     let secret = routes.secret.clone().unwrap_or_else(|| local_secret().to_string());
     if head.method != "GET" || !head.local || !carries_secret(raw, &secret) {
-        return respond(client, 401, "text/plain", b"unauthorized", false);
+        return respond(client, 401, "text/plain", REFUSED.as_bytes(), false);
     }
     respond(client, 200, "application/json", serde_json::json!({"secret": secret}).to_string().as_bytes(), false)
 }
@@ -1045,6 +1072,30 @@ mod tests {
         let raw = b"GET /ws HTTP/1.1\r\nSec-WebSocket-Protocol: chat, ducky-secret.ab12\r\n\r\n";
         assert_eq!(secret_protocol_echo(raw), "Sec-WebSocket-Protocol: ducky-secret.ab12\r\n");
         assert_eq!(secret_protocol_echo(b"GET /ws HTTP/1.1\r\nSec-WebSocket-Protocol: chat\r\n\r\n"), "");
+    }
+
+    #[test]
+    fn macos_requires_the_secret() {
+        assert!(secret_required("macos", false));
+    }
+
+    #[test]
+    fn windows_does_not_unless_the_test_switch_is_set() {
+        assert!(!secret_required("windows", false));
+        assert!(secret_required("windows", true));
+    }
+
+    #[test]
+    fn linux_follows_its_loopback_rule() {
+        assert_eq!(secret_required("linux", false), !LINUX_WALLS_CLOSE_LOOPBACK);
+        assert!(secret_required("linux", true));
+    }
+
+    #[test]
+    fn a_refusal_names_the_header() {
+        let server = guarded("names");
+        let refused = answer(&server, "/__panel_api/sandbox_apps", "");
+        assert!(refused.starts_with("HTTP/1.1 401") && refused.contains(SECRET_HEADER) && refused.contains(SECRET_PROTOCOL), "{refused}");
     }
 
     #[test]
