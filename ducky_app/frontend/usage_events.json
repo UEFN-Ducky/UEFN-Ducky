@@ -1835,6 +1835,162 @@
     "slug"
    ]
   },
+  "sandbox.walls": {
+   "level": [
+    "enum",
+    "native",
+    "vm",
+    "missing",
+    "off"
+   ],
+   "backend": [
+    "slug"
+   ],
+   "why": [
+    "enum",
+    "",
+    "build",
+    "wsl",
+    "virtualization",
+    "macos",
+    "bwrap",
+    "apparmor",
+    "podman",
+    "selftest"
+   ],
+   "caps": [
+    "enum",
+    "total",
+    "each",
+    "watched",
+    "other"
+   ],
+   "os": [
+    "enum",
+    "windows",
+    "macos",
+    "linux",
+    "other"
+   ],
+   "arch": [
+    "enum",
+    "x64",
+    "arm64",
+    "other"
+   ]
+  },
+  "sandbox.vm": {
+   "what": [
+    "enum",
+    "setup",
+    "start",
+    "box",
+    "image",
+    "other"
+   ],
+   "ok": [
+    "yes_no"
+   ],
+   "time": [
+    "enum",
+    "<10s",
+    "<1m",
+    "<5m",
+    "5m+"
+   ],
+   "os": [
+    "enum",
+    "windows",
+    "macos",
+    "linux",
+    "other"
+   ],
+   "arch": [
+    "enum",
+    "x64",
+    "arm64",
+    "other"
+   ]
+  },
+  "sandbox.images": {
+   "kind": [
+    "enum",
+    "run",
+    "build",
+    "stack",
+    "kube",
+    "k8s",
+    "network",
+    "start",
+    "remove",
+    "image_remove",
+    "other"
+   ],
+   "ok": [
+    "yes_no"
+   ],
+   "os": [
+    "enum",
+    "windows",
+    "macos",
+    "linux",
+    "other"
+   ],
+   "arch": [
+    "enum",
+    "x64",
+    "arm64",
+    "other"
+   ]
+  },
+  "sandbox.walls_failed": {
+   "word": [
+    "slug"
+   ],
+   "os": [
+    "enum",
+    "windows",
+    "macos",
+    "linux",
+    "other"
+   ],
+   "arch": [
+    "enum",
+    "x64",
+    "arm64",
+    "other"
+   ]
+  },
+  "sandbox.cap_hit": {
+   "kind": [
+    "enum",
+    "container",
+    "app",
+    "budget",
+    "sockets",
+    "other"
+   ],
+   "by": [
+    "enum",
+    "os",
+    "watchdog",
+    "other"
+   ]
+  },
+  "sandbox.limits": {
+   "what": [
+    "enum",
+    "row",
+    "budget",
+    "other"
+   ],
+   "by": [
+    "enum",
+    "agent",
+    "person",
+    "other"
+   ]
+  },
   "perf.sample": {
    "startup": [
     "bucket",
@@ -1901,6 +2057,72 @@
    "agents": [
     "bucket",
     "agents_running_n",
+    [
+     [
+      0,
+      "0"
+     ],
+     [
+      1,
+      "1"
+     ],
+     [
+      4,
+      "2-4"
+     ],
+     [
+      null,
+      "more"
+     ]
+    ]
+   ],
+   "sandbox_apps": [
+    "bucket",
+    "sandbox_apps_mb",
+    [
+     [
+      500,
+      "500mb"
+     ],
+     [
+      2048,
+      "2gb"
+     ],
+     [
+      8192,
+      "8gb"
+     ],
+     [
+      null,
+      "more"
+     ]
+    ]
+   ],
+   "sandbox_vm": [
+    "bucket",
+    "sandbox_vm_mb",
+    [
+     [
+      500,
+      "500mb"
+     ],
+     [
+      2048,
+      "2gb"
+     ],
+     [
+      8192,
+      "8gb"
+     ],
+     [
+      null,
+      "more"
+     ]
+    ]
+   ],
+   "sandbox_containers": [
+    "bucket",
+    "sandbox_containers_n",
     [
      [
       0,

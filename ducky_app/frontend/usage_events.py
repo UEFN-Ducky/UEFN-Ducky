@@ -126,6 +126,13 @@ PLATFORMS = ("windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-
 # Which of the site's two storage hosts a download used: its usual one, or the second.
 STORAGE_HOSTS = ("main", "alt")
 
+# Sandbox walls, the VM and images (api/usage_events.rs sandbox_*): this PC's os and arch.
+SANDBOX_OS = ("windows", "macos", "linux", "other")
+SANDBOX_ARCH = ("x64", "arm64", "other")
+# perf.sample: the sandbox apps' and the VM's memory, and the containers the meter last saw.
+SANDBOX_MB: Buckets = ((500, "500mb"), (2048, "2gb"), (8192, "8gb"), (None, "more"))
+SANDBOX_N: Buckets = ((0, "0"), (1, "1"), (4, "2-4"), (None, "more"))
+
 # name -> {prop: enum tuple | ("bucket", Buckets, source numeric prop) | ("slug",) | ("version",)}
 EVENTS: dict[str, dict[str, Any]] = {
     "app.open": {
@@ -283,11 +290,34 @@ EVENTS: dict[str, dict[str, Any]] = {
     # Epic answers that read as success but are not: an empty property read, a Verse string
     # Python can't read.
     "epic.answer": {"kind": ("empty_props", "verse_string"), "uefn": ("slug",)},
+    # The walls a chat's sandbox got (once per chat per run), why native walls were missing,
+    # and who holds the memory caps.
+    "sandbox.walls": {
+        "level": ("native", "vm", "missing", "off"),
+        "backend": ("slug",),
+        "why": ("", "build", "wsl", "virtualization", "macos", "bwrap", "apparmor", "podman", "selftest"),
+        "caps": ("total", "each", "watched", "other"),
+        "os": SANDBOX_OS, "arch": SANDBOX_ARCH,
+    },
+    "sandbox.vm": {"what": ("setup", "start", "box", "image", "other"), "ok": YES_NO,
+                   "time": ("<10s", "<1m", "<5m", "5m+"), "os": SANDBOX_OS, "arch": SANDBOX_ARCH},
+    # An image, stack, kube, cluster or network tool call, or a row action.
+    "sandbox.images": {"kind": ("run", "build", "stack", "kube", "k8s", "network", "start", "remove",
+                                "image_remove", "other"),
+                       "ok": YES_NO, "os": SANDBOX_OS, "arch": SANDBOX_ARCH},
+    # A walls helper exited 125: MXC's error class as a slug (code_of).
+    "sandbox.walls_failed": {"word": ("slug",), "os": SANDBOX_OS, "arch": SANDBOX_ARCH},
+    "sandbox.cap_hit": {"kind": ("container", "app", "budget", "sockets", "other"),
+                        "by": ("os", "watchdog", "other")},
+    "sandbox.limits": {"what": ("row", "budget", "other"), "by": ("agent", "person", "other")},
     "perf.sample": {
         "startup": ("bucket", STARTUP_S, "startup_s"),
         "idle_cpu": ("bucket", IDLE_CPU_PCT, "idle_cpu_pct"),
         "memory": ("bucket", MEMORY_MB, "memory_mb"),
         "agents": ("bucket", AGENTS_N, "agents_running_n"),
+        "sandbox_apps": ("bucket", SANDBOX_MB, "sandbox_apps_mb"),
+        "sandbox_vm": ("bucket", SANDBOX_MB, "sandbox_vm_mb"),
+        "sandbox_containers": ("bucket", SANDBOX_N, "sandbox_containers_n"),
         # Over 5% idle CPU only: the busiest thread's name as a slug (usage_stats.thread_slug).
         "hot": ("slug",),
     },
