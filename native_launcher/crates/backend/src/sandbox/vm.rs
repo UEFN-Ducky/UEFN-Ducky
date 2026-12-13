@@ -44,7 +44,7 @@ const WAITING: [&str; 0] = [];
 
 pub use contracts::*;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -512,7 +512,10 @@ static VM: OnceLock<Arc<Vm>> = OnceLock::new();
 
 /// This Ducky's VM; makes the engine (and its idle watch) on first use.
 pub fn vm() -> &'static Arc<Vm> {
-    VM.get_or_init(|| Vm::new(Arc::clone(engine::global())))
+    VM.get_or_init(|| {
+        born(); // before this run can start a container: older rows are an earlier run's
+        Vm::new(Arc::clone(engine::global()))
+    })
 }
 
 /// The VM when this run made its engine or an earlier run set it up; None on a PC that
@@ -838,6 +841,269 @@ pub fn box_for(cwd: &Path) -> Option<apps::VmBox> {
     let sandbox = super::paths::sandbox_dir(&owner, false).ok()?;
     let podman = connected().map(|vm| vm.podman());
     box_from(&level, &sandbox, start_box(&owner, &sandbox), podman)
+}
+
+// ---------------------------------------------------------------- rows left running after a crash
+
+/// What the Recovery view may ask [`recover`] for.
+pub const RECOVERY_ACTIONS: [&str; 3] = ["adopt", "stop_all", "forget"];
+
+/// One container, stack or pod an earlier run of Ducky left running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Orphan {
+    /// `container`, `stack` or `pod`.
+    pub kind: &'static str,
+    pub name: String,
+    /// The recorded owner: the row's exact `ducky.chat` label.
+    pub conv_id: String,
+    pub image: String,
+    pub ports: Vec<u16>,
+    /// Its containers' ids (what the book records) and names (what `podman stop` gets).
+    pub ids: Vec<String>,
+    pub containers: Vec<String>,
+}
+
+impl Orphan {
+    pub fn id(&self) -> String {
+        format!("{}:{}:{}", self.kind, self.conv_id, self.name)
+    }
+
+    /// The tab's `SandboxRow`. It has no pod kind: a pod shows as a group, like a stack.
+    fn to_json(&self, at: u64) -> Value {
+        let mut row = serde_json::json!({
+            "id": self.id(), "kind": if self.kind == "container" { "container" } else { "stack" }, "name": self.name,
+            "state": "running", "budget": "containers", "updated": at, "conv_id": self.conv_id, "ports": self.ports,
+        });
+        if self.kind == "stack" {
+            row["project"] = self.name.as_str().into();
+        }
+        if !self.image.is_empty() {
+            row["image"] = self.image.as_str().into();
+        }
+        row
+    }
+}
+
+/// The tab's `SandboxRecoveryState`, plus the `generation` a later [`recover`] must name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryState {
+    pub orphans: Vec<Orphan>,
+    pub generation: u64,
+    /// Why nothing is listed (the engine is not running); empty while it is.
+    pub note: String,
+    /// Unix seconds of this listing.
+    pub at: u64,
+}
+
+impl RecoveryState {
+    pub fn to_json(&self) -> Value {
+        let needed = !self.orphans.is_empty();
+        let mut out = serde_json::json!({
+            "needed": needed,
+            "orphans": self.orphans.iter().map(|o| o.to_json(self.at)).collect::<Vec<_>>(),
+            "actions": if needed { RECOVERY_ACTIONS.to_vec() } else { Vec::new() },
+            "generation": self.generation,
+            "engine": if self.note.is_empty() { "running" } else { "stopped" },
+        });
+        if !self.note.is_empty() {
+            out["note"] = self.note.as_str().into();
+        }
+        out
+    }
+}
+
+/// What one [`recover`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovered {
+    pub action: String,
+    /// The generation after it (the next click sends this one).
+    pub generation: u64,
+    /// Rows the action was done for, by name.
+    pub done: Vec<String>,
+    /// Rows it left as they were, each with why.
+    pub left: Vec<(String, String)>,
+    pub at: u64,
+}
+
+impl Recovered {
+    /// The tab's `SandboxJob` (`action: "recover"`, already finished), plus what it did.
+    pub fn to_json(&self) -> Value {
+        let failed = self.done.is_empty() && !self.left.is_empty();
+        let mut out = serde_json::json!({
+            "id": format!("recover-{}-{}", self.action, self.generation), "action": "recover",
+            "state": if failed { "failed" } else { "done" }, "started": self.at, "ended": self.at,
+            "verb": self.action, "generation": self.generation, "rows": self.done,
+            "left": self.left.iter().map(|(name, why)| serde_json::json!({"name": name, "why": why})).collect::<Vec<_>>(),
+        });
+        if !self.left.is_empty() {
+            out["error"] = self.left.iter().map(|(name, why)| format!("{name}: {why}")).collect::<Vec<_>>().join(" ").into();
+        }
+        out
+    }
+}
+
+/// The orphan records of this run: what the last listing found, and the container ids
+/// already adopted or forgotten (never listed again).
+// ponytail: in memory, so a forgotten row is listed again after Ducky restarts; save `settled` if that bothers.
+#[derive(Default)]
+pub struct RecoveryBook(Mutex<BookInner>);
+
+#[derive(Default)]
+struct BookInner {
+    generation: u64,
+    records: Vec<Orphan>,
+    settled: HashSet<String>,
+}
+
+fn recovery_book() -> &'static RecoveryBook {
+    static BOOK: OnceLock<RecoveryBook> = OnceLock::new();
+    BOOK.get_or_init(RecoveryBook::default)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// When this run of Ducky first reached for the VM (unix seconds). A row started before it
+/// was started by an earlier run, so no live owner in this run holds it.
+fn born() -> u64 {
+    static BORN: OnceLock<u64> = OnceLock::new();
+    *BORN.get_or_init(unix_now)
+}
+
+/// The orphans in one `podman ps --format json`: running, carrying Ducky's exact
+/// `ducky.chat` label (never a name match), started before `born`, not settled. A VM box, a
+/// pod's infra container and a cluster node are not rows; a row with no start time is
+/// left alone (unknown is not orphaned).
+fn orphan_rows(ps: &str, born: u64, settled: &HashSet<String>) -> Result<Vec<Orphan>, String> {
+    let mut found: Vec<Orphan> = Vec::new();
+    for row in super::rows::parse_ps(ps)? {
+        let d: Value = serde_json::from_str(&row.detail).unwrap_or_default();
+        let text = |key: &str| d[key].as_str().unwrap_or_default().to_string();
+        let started = d["started"].as_u64().unwrap_or(0);
+        if row.owner_chat.is_empty() || row.state != "running" || d["box"] == true || d["infra"] == true || !text("cluster").is_empty() {
+            continue;
+        }
+        if started == 0 || started >= born || settled.contains(&row.id) {
+            continue;
+        }
+        let (kind, name) = if !text("project").is_empty() {
+            ("stack", text("project"))
+        } else if !text("pod").is_empty() {
+            ("pod", text("pod"))
+        } else {
+            ("container", row.name.clone())
+        };
+        let ports = d["ports"].as_array().into_iter().flatten().filter_map(|p| p.as_u64().map(|n| n as u16));
+        match found.iter_mut().find(|o| o.kind == kind && o.name == name && o.conv_id == row.owner_chat) {
+            Some(orphan) => {
+                orphan.ids.push(row.id);
+                orphan.containers.push(row.name);
+                orphan.ports.extend(ports);
+            }
+            None => found.push(Orphan {
+                kind,
+                name,
+                conv_id: row.owner_chat,
+                image: if kind == "container" { text("image") } else { String::new() },
+                ports: ports.collect(),
+                ids: vec![row.id],
+                containers: vec![row.name],
+            }),
+        }
+    }
+    Ok(found)
+}
+
+/// [`orphans`] with everything passed in. Only a ready engine is asked (one `podman ps`);
+/// any other state answers an empty listing that says why, and runs nothing.
+pub fn orphans_with(engine: Option<&dyn Engine>, book: &RecoveryBook, born: u64, now: u64) -> RecoveryState {
+    let mut book = book.0.lock().unwrap_or_else(|p| p.into_inner());
+    let ps: Vec<String> = ["ps", "--format", "json"].map(String::from).to_vec();
+    let found = quiet_podman(engine, &ps).and_then(|out| orphan_rows(&String::from_utf8_lossy(&out), born, &book.settled));
+    match found {
+        Err(note) => RecoveryState { orphans: Vec::new(), generation: book.generation, note, at: now },
+        Ok(orphans) => {
+            if orphans != book.records {
+                book.generation += 1;
+                book.records = orphans.clone();
+            }
+            RecoveryState { orphans, generation: book.generation, note: String::new(), at: now }
+        }
+    }
+}
+
+/// The rows an earlier run of Ducky left running with nobody owning them (it crashed, or
+/// was closed over a running machine). Asks only a machine that is already up: with the
+/// engine off the listing is empty and says so. It never sets up, starts or wakes the VM.
+pub fn orphans() -> RecoveryState {
+    let engine = production();
+    orphans_with(engine.as_deref(), recovery_book(), born(), unix_now())
+}
+
+/// [`recover`] with everything passed in; `exists` says whether a chat is still there.
+/// Acts only on the rows the last listing recorded, which all carry Ducky's exact owner
+/// label. The only engine calls are `podman stop` and `podman pod stop`: nothing is
+/// removed, so containers, their data and every volume stay.
+pub fn recover_with(engine: Option<&dyn Engine>, book: &RecoveryBook, exists: &dyn Fn(&str) -> bool, action: &str, generation: u64, now: u64) -> Result<Recovered, String> {
+    if !RECOVERY_ACTIONS.contains(&action) {
+        return Err(format!("'{action}' is not a recovery action (adopt, stop_all or forget); nothing changed."));
+    }
+    // ponytail: one lock over the stops, so a listing waits for them; clone and re-lock if that wait shows.
+    let mut book = book.0.lock().unwrap_or_else(|p| p.into_inner());
+    if generation != book.generation {
+        return Err("The rows left running changed since the Recovery view loaded; nothing changed. Look again, then retry.".into());
+    }
+    if action == "stop_all" && engine.map(|e| e.state()) != Some(EngineState::Ready) {
+        return Err("Ducky's Linux VM isn't running, so nothing in it is running either; nothing changed.".into());
+    }
+    let records = std::mem::take(&mut book.records);
+    let (mut done, mut left) = (Vec::new(), Vec::new());
+    for orphan in records {
+        let outcome = match action {
+            "adopt" if !exists(&orphan.conv_id) => Err("its chat no longer exists; stop or forget it.".to_string()),
+            "stop_all" => {
+                let args: Vec<String> = match orphan.kind {
+                    "pod" => vec!["pod".into(), "stop".into(), orphan.name.clone()],
+                    _ => std::iter::once("stop".to_string()).chain(orphan.containers.iter().cloned()).collect(),
+                };
+                // A name is never read as a flag.
+                if args.iter().any(|a| a.is_empty() || a.starts_with('-')) {
+                    Err("that is not a container name.".to_string())
+                } else {
+                    quiet_podman(engine, &args).map(drop)
+                }
+            }
+            _ => Ok(()), // adopt (the chat exists) and forget: the record goes, the engine is untouched
+        };
+        match outcome {
+            Ok(()) => {
+                if action != "stop_all" {
+                    book.settled.extend(orphan.ids.iter().cloned());
+                }
+                done.push(orphan.name);
+            }
+            Err(why) => {
+                left.push((orphan.name.clone(), why));
+                book.records.push(orphan);
+            }
+        }
+    }
+    if !done.is_empty() {
+        book.generation += 1;
+    }
+    Ok(Recovered { action: action.to_string(), generation: book.generation, done, left, at: now })
+}
+
+/// The Recovery view's click, for the rows [`orphans`] last listed (`generation` is that
+/// listing's): `adopt` gives each row back to its recorded chat when that chat still
+/// exists (it shows under the chat again), `stop_all` stops them and keeps their data,
+/// `forget` drops the records and touches nothing in the engine. A stale `generation` or
+/// any other action is refused and changes nothing. Blocks while `stop_all` stops rows.
+pub fn recover(action: &str, generation: u64) -> Result<Recovered, String> {
+    let engine = production();
+    let exists = |chat: &str| super::paths::sandbox_dir_in_place(chat).is_ok_and(|dir| dir.is_dir());
+    recover_with(engine.as_deref(), recovery_book(), &exists, action, generation, unix_now())
 }
 
 /// In-memory engine with fixed responses for ready, sleeping, stale and refused.
@@ -1703,5 +1969,181 @@ mod tests {
         j.env.push(("A=B".into(), "x".into()));
         assert!(j.validate().is_err());
         assert!(job().validate().is_ok());
+    }
+
+    // ---- rows left running after a crash
+
+    /// This run of Ducky began at 1000: rows started before it are an earlier run's.
+    const BORN: u64 = 1000;
+
+    const CRASH_PS: &str = r#"[
+      {"Id":"o1","Names":["web"],"Image":"nginx","State":"running","StartedAt":100,"Labels":{"ducky.chat":"c1"},"Ports":[{"host_port":8080,"range":1}]},
+      {"Id":"n1","Names":["api"],"Image":"python:3.12","State":"running","StartedAt":2000,"Labels":{"ducky.chat":"c1"}},
+      {"Id":"f1","Names":["ducky-c1-lookalike"],"Image":"nginx","State":"running","StartedAt":100,"Labels":{"ducky.chatty":"c1"}},
+      {"Id":"s1","Names":["shop-web"],"Image":"nginx","State":"running","StartedAt":100,
+       "Labels":{"ducky.chat":"c2","com.docker.compose.project":"shop","com.docker.compose.service":"web"}},
+      {"Id":"s2","Names":["shop-db"],"Image":"postgres","State":"running","StartedAt":100,
+       "Labels":{"ducky.chat":"c2","com.docker.compose.project":"shop","com.docker.compose.service":"db"}},
+      {"Id":"p0","Names":["blog-pod-infra"],"Image":"pause","State":"running","StartedAt":100,"PodName":"blog-pod","IsInfra":true,"Labels":{"ducky.chat":"gone"}},
+      {"Id":"p1","Names":["blog-pod-wp"],"Image":"wordpress","State":"running","StartedAt":100,"PodName":"blog-pod","Labels":{"ducky.chat":"gone"}},
+      {"Id":"b1","Names":["ducky-box-c1"],"Image":"ducky-box","State":"running","StartedAt":100,"Labels":{"ducky.chat":"c1","ducky.box":"1"}},
+      {"Id":"x1","Names":["old-job"],"Image":"alpine","State":"exited","StartedAt":100,"Labels":{"ducky.chat":"c1"}}
+    ]"#;
+
+    /// An engine found after a crash: `ps` answers [`CRASH_PS`], every call is recorded.
+    struct Crashed {
+        state: EngineState,
+        calls: Mutex<Vec<Vec<String>>>,
+        /// An argument whose call exits 1.
+        fail: Option<&'static str>,
+    }
+
+    impl Crashed {
+        fn new(state: EngineState) -> Crashed {
+            Crashed { state, calls: Mutex::new(Vec::new()), fail: None }
+        }
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Commands for Crashed {
+        fn run(&self, _op: &OperationKey, _owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+            self.calls.lock().unwrap().push(job.args.clone());
+            let failed = self.fail.is_some_and(|f| job.args.iter().any(|a| a == f));
+            let stdout = if job.args[0] == "ps" { CRASH_PS.as_bytes().to_vec() } else { Vec::new() };
+            Ok(JobResult { exit_code: i32::from(failed), stdout, stderr: b"no such container".to_vec() })
+        }
+    }
+    impl Health for Crashed {
+        fn state(&self) -> EngineState {
+            self.state.clone()
+        }
+    }
+    impl Storage for Crashed {}
+    impl Capacity for Crashed {}
+    impl Services for Crashed {}
+    impl Recovery for Crashed {}
+    impl Installer for Crashed {}
+
+    fn chat_exists(chat: &str) -> bool {
+        chat != "gone"
+    }
+
+    fn listed(engine: &Crashed, book: &RecoveryBook) -> RecoveryState {
+        orphans_with(Some(engine), book, BORN, 5000)
+    }
+
+    fn names(state: &RecoveryState) -> Vec<&str> {
+        state.orphans.iter().map(|o| o.name.as_str()).collect()
+    }
+
+    #[test]
+    fn only_an_earlier_runs_labelled_rows_are_orphans() {
+        let (engine, book) = (Crashed::new(EngineState::Ready), RecoveryBook::default());
+        let state = listed(&engine, &book);
+        // `api` started in this run, the lookalike has no `ducky.chat` label, the box and
+        // the exited job are not rows left running.
+        assert_eq!(names(&state), ["web", "shop", "blog-pod"]);
+        assert_eq!(engine.calls(), [["ps", "--format", "json"]]);
+
+        let out = state.to_json();
+        assert_eq!(out["needed"], true);
+        assert_eq!(out["actions"], json!(["adopt", "stop_all", "forget"]));
+        assert_eq!(out["generation"], state.generation);
+        let web = &out["orphans"][0];
+        assert_eq!(
+            (web["id"].as_str(), web["kind"].as_str(), web["name"].as_str(), web["state"].as_str(), web["budget"].as_str()),
+            (Some("container:c1:web"), Some("container"), Some("web"), Some("running"), Some("containers"))
+        );
+        assert_eq!((web["conv_id"].as_str(), web["image"].as_str(), &web["ports"], web["updated"].as_u64()), (Some("c1"), Some("nginx"), &json!([8080]), Some(5000)));
+        assert_eq!((out["orphans"][1]["kind"].as_str(), out["orphans"][1]["project"].as_str()), (Some("stack"), Some("shop")));
+        assert_eq!(out["orphans"][2]["kind"], "stack", "a pod shows as a group: the tab has no pod kind");
+        assert!(!out.to_string().contains("lookalike"), "a foreign container is never listed");
+
+        // The same rows again: the same generation.
+        assert_eq!(listed(&engine, &book).generation, state.generation);
+    }
+
+    #[test]
+    fn adopt_gives_rows_back_to_chats_that_still_exist() {
+        let (engine, book) = (Crashed::new(EngineState::Ready), RecoveryBook::default());
+        let seen = listed(&engine, &book).generation;
+        let done = recover_with(Some(&engine), &book, &chat_exists, "adopt", seen, 5001).unwrap();
+        assert_eq!(done.done, ["web", "shop"]);
+        assert_eq!(done.left.len(), 1, "blog-pod's chat is gone: {:?}", done.left);
+        assert_ne!(done.generation, seen);
+        assert_eq!(engine.calls().len(), 1, "adopting runs nothing in the engine");
+
+        let job = done.to_json();
+        assert_eq!((job["action"].as_str(), job["state"].as_str(), job["verb"].as_str()), (Some("recover"), Some("done"), Some("adopt")));
+        assert!(job["error"].as_str().is_some_and(|e| e.contains("blog-pod")));
+
+        // `web` and `shop` are under their chats again; only the ownerless pod is left.
+        assert_eq!(names(&listed(&engine, &book)), ["blog-pod"]);
+    }
+
+    #[test]
+    fn stop_all_stops_the_orphans_and_keeps_their_data() {
+        let (engine, book) = (Crashed::new(EngineState::Ready), RecoveryBook::default());
+        let seen = listed(&engine, &book).generation;
+        let done = recover_with(Some(&engine), &book, &chat_exists, "stop_all", seen, 5001).unwrap();
+        assert_eq!(done.done, ["web", "shop", "blog-pod"]);
+        let calls = engine.calls();
+        assert_eq!(calls[1..], [vec!["stop", "web"], vec!["stop", "shop-web", "shop-db"], vec!["pod", "stop", "blog-pod"]]);
+        let words: Vec<&String> = calls.iter().flatten().collect();
+        for never in ["rm", "volume", "prune", "kill", "api", "ducky-c1-lookalike", "ducky-box-c1"] {
+            assert!(!words.iter().any(|w| *w == never), "{never} in {calls:?}");
+        }
+
+        // A stop that fails leaves its row listed and says why.
+        let (mut engine, book) = (Crashed::new(EngineState::Ready), RecoveryBook::default());
+        engine.fail = Some("web");
+        let seen = listed(&engine, &book).generation;
+        let done = recover_with(Some(&engine), &book, &chat_exists, "stop_all", seen, 5001).unwrap();
+        assert_eq!(done.done, ["shop", "blog-pod"]);
+        assert!(done.left[0].0 == "web" && done.left[0].1.contains("no such container"), "{:?}", done.left);
+    }
+
+    #[test]
+    fn forget_drops_the_records_and_touches_nothing() {
+        let (engine, book) = (Crashed::new(EngineState::Ready), RecoveryBook::default());
+        let seen = listed(&engine, &book).generation;
+        let done = recover_with(Some(&engine), &book, &chat_exists, "forget", seen, 5001).unwrap();
+        assert_eq!(done.done.len(), 3);
+        assert_eq!(engine.calls().len(), 1, "only the listing ran");
+        let after = listed(&engine, &book);
+        assert!(after.orphans.is_empty());
+        assert_eq!(after.to_json()["needed"], false);
+        assert_eq!(after.to_json()["actions"], json!([]));
+    }
+
+    #[test]
+    fn a_stale_generation_and_an_unknown_action_change_nothing() {
+        let (engine, book) = (Crashed::new(EngineState::Ready), RecoveryBook::default());
+        let seen = listed(&engine, &book).generation;
+        assert!(recover_with(Some(&engine), &book, &chat_exists, "stop_all", seen + 1, 5001).is_err_and(|e| e.contains("changed")));
+        for action in ["delete", "remove", "", "ADOPT", "stop"] {
+            assert!(recover_with(Some(&engine), &book, &chat_exists, action, seen, 5001).is_err(), "{action}");
+        }
+        assert_eq!(engine.calls().len(), 1, "nothing ran");
+        let again = listed(&engine, &book);
+        assert_eq!((names(&again), again.generation), (vec!["web", "shop", "blog-pod"], seen));
+    }
+
+    #[test]
+    fn an_engine_that_is_off_is_never_called() {
+        for state in [EngineState::Sleeping, EngineState::Absent, EngineState::Starting, EngineState::Stopping] {
+            let (engine, book) = (Crashed::new(state.clone()), RecoveryBook::default());
+            let found = listed(&engine, &book);
+            assert!(found.orphans.is_empty() && !found.note.is_empty(), "{state:?}");
+            let out = found.to_json();
+            assert_eq!((out["needed"].as_bool(), out["engine"].as_str()), (Some(false), Some("stopped")), "{state:?}");
+            assert!(recover_with(Some(&engine), &book, &chat_exists, "stop_all", found.generation, 5001).is_err(), "{state:?}");
+            assert!(engine.calls().is_empty(), "{state:?}");
+        }
+        // A PC that never set the VM up.
+        let found = orphans_with(None, &RecoveryBook::default(), BORN, 5000);
+        assert!(found.orphans.is_empty() && !found.note.is_empty());
     }
 }
