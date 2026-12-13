@@ -1,0 +1,62 @@
+.pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  gap: 6px;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.control {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.filter {
+  flex: 1 1 120px;
+  min-width: 80px;
+}
+
+.log {
+  flex: 1 1 auto;
+  min-height: 120px;
+  margin: 0;
+  padding: 6px 8px;
+  overflow: auto;
+  white-space: pre;
+  font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: 0.9em;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.3));
+  border-radius: 4px;
+}
+
+.wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.stderr {
+  color: var(--red);
+}
+
+.divider {
+  display: block;
+  margin: 4px 0;
+  text-align: center;
+  opacity: 0.7;
+  border-top: 1px dashed currentColor;
+}
+
+.error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--red);
+}
