@@ -213,6 +213,7 @@ pub fn secret_if_required() -> Option<String> {
 
 /// `server::guard_needed`: [`secret_required`], or on Windows a sandbox the person allowed
 /// local servers (S3.13), read by `local_servers`' own file rule.
+#[allow(clippy::disallowed_methods)] // one small file
 pub fn guard_needed(os: &str, test_switch: bool, app_data: &std::path::Path) -> bool {
     let text = std::fs::read_to_string(app_data.join("sandbox-local-servers.json")).unwrap_or_default();
     let allowed = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["allowed"].as_array().map(|a| !a.is_empty())).unwrap_or(false);

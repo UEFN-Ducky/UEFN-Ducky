@@ -312,7 +312,7 @@ fn retain_reason(item: &Item, index: &Index, engine: &str, ducky_machine: bool, 
             let users: Vec<&str> = index
                 .records
                 .iter()
-                .filter(|r| r.state != State::Missing && r.refs.iter().any(|n| *n == rec.name))
+                .filter(|r| r.state != State::Missing && r.refs.contains(&rec.name))
                 .map(|r| r.display.as_str())
                 .collect();
             (!users.is_empty()).then(|| format!("used by {}", users.join(", ")))

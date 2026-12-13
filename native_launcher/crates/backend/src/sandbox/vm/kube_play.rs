@@ -9,6 +9,8 @@
 //! S1.9: a `hostPort` did not answer on a rootful WSL machine in no-firewall mode, so each
 //! published port is tried once after play; a silent one is reported, never listed as open.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;

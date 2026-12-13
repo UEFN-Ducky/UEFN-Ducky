@@ -556,7 +556,7 @@ async fn image_run(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value
     let started = Instant::now();
     tokio::spawn(async move {
         let conv = cid.clone();
-        let result = blocking(move || image_run_now(&cid, &given)).await.and_then(|run| run).unwrap_or_else(|error| fail(error));
+        let result = blocking(move || image_run_now(&cid, &given)).await.and_then(|run| run).unwrap_or_else(fail);
         let code = result["exit_code"].clone();
         let mut line = format!("sandbox run finished, exit {}, {}", if code.is_null() { "?".to_string() } else { code.to_string() }, took(started.elapsed().as_secs_f64()));
         if code.is_null() && crate::store::pyjson::truthy(&result["error"]) {

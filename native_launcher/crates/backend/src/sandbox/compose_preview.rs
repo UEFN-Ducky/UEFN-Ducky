@@ -11,6 +11,8 @@
 //! rechecks that binding and hands back the stored checked spec, never the source.
 //! UI and tools both show `result(&preview)`.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};

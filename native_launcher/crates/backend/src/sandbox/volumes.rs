@@ -9,6 +9,8 @@
 //! cutover ([`Volumes::cut_over`]) makes the declared volume resolve to the copy's engine
 //! volume and keeps the old engine volume as a retained rollback entry; nothing is deleted.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;

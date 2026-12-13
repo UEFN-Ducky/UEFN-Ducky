@@ -13,6 +13,8 @@
 //!
 //! Every engine call goes through `Compose`, the same call shape as vm::stacks::Runner.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -11,6 +11,8 @@
 //! The rows (`targets`), the budget and the caps (S6.14) come from their owners; this only
 //! measures. Read-only: Ask and Plan mode may call it.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};

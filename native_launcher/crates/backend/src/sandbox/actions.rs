@@ -34,7 +34,7 @@ fn fail(code: &str, error: impl Into<String>) -> Value {
 }
 
 /// The engine, ready for a click (a sleeping one wakes on the run), or why not.
-fn ready<'a>(engine: Option<&'a dyn Engine>) -> Result<&'a dyn Engine, Value> {
+fn ready(engine: Option<&dyn Engine>) -> Result<&dyn Engine, Value> {
     let Some(engine) = engine else {
         return Err(fail("disconnected", "Ducky's Linux VM is not set up on this PC yet."));
     };

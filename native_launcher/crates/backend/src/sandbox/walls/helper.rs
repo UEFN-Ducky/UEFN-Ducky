@@ -12,6 +12,8 @@
 //! SIGTERM or SIGHUP stopped it. Ctrl+C and Ctrl+Break are swallowed here: the walled
 //! program gets them from the console itself ([`ctrl_action`]).
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use super::environment::clean_env;
 use super::handles::only_stdio;
 use super::policy::{from_json, request, TELEMETRY_OFF};

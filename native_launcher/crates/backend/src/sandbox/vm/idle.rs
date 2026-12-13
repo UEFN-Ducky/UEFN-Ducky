@@ -89,6 +89,7 @@ impl Drop for Hold {
 }
 
 /// Look every 30 s and stop `engine`'s machine once it has been idle long enough.
+#[allow(clippy::disallowed_methods)] // the sleep is on its own thread
 pub fn watch(engine: Arc<VmEngine>) {
     let _ = std::thread::Builder::new().name("sandbox-vm-idle".into()).spawn(move || loop {
         std::thread::sleep(LOOK_EVERY);
@@ -116,6 +117,7 @@ pub fn apply_setting(after: Duration) {
 
 /// At start-up: 60 s later, if Ducky's Podman or Lima folder exists, a machine an earlier
 /// run left running gets the idle timer. A PC that never used the VM runs no program.
+#[allow(clippy::disallowed_methods)] // the sleep is on its own thread
 pub fn check_left_running_soon() {
     let _ = std::thread::Builder::new().name("sandbox-vm-left-running".into()).spawn(|| {
         std::thread::sleep(LEFT_RUNNING_AFTER);

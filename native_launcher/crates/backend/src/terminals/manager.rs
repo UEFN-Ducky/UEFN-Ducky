@@ -109,6 +109,7 @@ pub fn sandbox_env_for(workdir: &Path, caller: &[(String, String)]) -> Vec<(Stri
 /// `argv` and `env` as the terminal starts them: the sandbox environment added, then the
 /// walls' launch around the shell. `env_keep` = the caller's names plus the sandbox's own,
 /// so the walled shell still sees them.
+#[cfg(test)]
 fn walled_argv(
     argv: Vec<String>,
     env: Vec<(String, String)>,

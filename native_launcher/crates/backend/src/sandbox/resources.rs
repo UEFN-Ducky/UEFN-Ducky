@@ -364,7 +364,7 @@ impl Index {
         let users: Vec<&str> = self
             .records
             .iter()
-            .filter(|r| r.state != State::Missing && r.refs.iter().any(|n| *n == rec.name))
+            .filter(|r| r.state != State::Missing && r.refs.contains(&rec.name))
             .map(|r| r.display.as_str())
             .collect();
         if !users.is_empty() {

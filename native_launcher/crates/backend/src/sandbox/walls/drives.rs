@@ -150,6 +150,7 @@ fn same(a: &Path, b: &Path) -> bool {
 }
 
 impl Drives {
+    #[cfg(test)]
     pub(crate) fn new(dos: Box<dyn Dos>, letters: Vec<char>, wait: Duration) -> Arc<Self> {
         Self::recorded(dos, letters, wait, None)
     }

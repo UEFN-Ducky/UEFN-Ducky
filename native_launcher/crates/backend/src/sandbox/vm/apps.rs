@@ -3,6 +3,8 @@
 //! find a program on the box's PATH. `programs` runs these; the local `podman` client's
 //! output feeds its log as a native program's does.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;

@@ -1672,6 +1672,7 @@ fn backup_id(m: &Manifest) -> String {
 }
 
 /// `engine`'s backups in `dir` (their manifests), newest first.
+#[allow(clippy::disallowed_methods)] // sync: the backup arms run inside spawn_blocking
 fn backups_of(dir: &Path, engine: &str) -> Vec<(PathBuf, Manifest)> {
     let mut out: Vec<(PathBuf, Manifest)> = std::fs::read_dir(dir)
         .into_iter()
@@ -2001,6 +2002,7 @@ fn storage_usage_answer(inv: Option<storage::Inventory>, host_free: u64) -> Valu
 }
 
 /// The ids each storage preview offers, by preview id: apply takes only these.
+#[allow(dead_code)] // nothing reads it yet: sandbox_storage_preview/apply are unserved (see UNSERVED)
 static STORAGE_PREVIEWS: std::sync::Mutex<Vec<(String, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
 
 /// `sandbox_storage_preview`: `CleanupPreview` over `storage::preview_cleanup` (only while
@@ -2196,7 +2198,7 @@ fn inspect_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
 
 fn backend_of(level: &level::Level) -> &'static str {
     match level {
-        level::Level::Native(backend) => *backend,
+        level::Level::Native(backend) => backend,
         level::Level::Vm => "vm",
         level::Level::Missing(_) => "none",
         level::Level::Off => "off",

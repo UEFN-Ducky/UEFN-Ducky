@@ -318,7 +318,7 @@ async fn socket_look(host: &Arc<dyn Host>, dog: &mut Watchdog, rows: &[Watched])
 }
 
 async fn memory_tick(host: &Arc<dyn Host>, dog: &mut Watchdog, rows: &[Watched], n: u32) {
-    let with_containers = n % CONTAINER_EVERY == 0 && rows.iter().any(|w| w.kind.is_container());
+    let with_containers = n.is_multiple_of(CONTAINER_EVERY) && rows.iter().any(|w| w.kind.is_container());
     let targets: Vec<Target> = rows.iter().map(|w| w.target.clone()).collect();
     // The containers budget is the VM's (S6.13); 0: none to show.
     let budget = Some(host.budgets().containers).filter(|b| b.memory_mb > 0);

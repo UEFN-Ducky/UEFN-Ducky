@@ -12,6 +12,8 @@
 //! Archive contents never leave this module: [`Backup::summary`] carries counts only, for
 //! telemetry, chats and MCP.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
@@ -145,6 +147,7 @@ impl Backup {
 
 /// A restored, read-back-verified copy. Only [`restore_copy`] makes one.
 #[derive(Clone, Debug)]
+#[allow(clippy::manual_non_exhaustive)] // the private field keeps other modules of this crate from making one too
 pub struct Restored {
     pub engine: String,
     pub from: PathBuf,

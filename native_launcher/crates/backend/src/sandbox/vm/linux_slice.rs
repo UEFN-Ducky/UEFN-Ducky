@@ -7,6 +7,8 @@
 //! `kube play` has no `--cgroup-parent` (S1.11): its pods stay out, under the watchdog (S8.31).
 //! Without a slice `caps_level()` is `each` (S6.14): each container keeps its own cap.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::process::Command;
 use std::sync::OnceLock;
 

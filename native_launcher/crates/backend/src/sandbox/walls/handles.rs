@@ -18,6 +18,7 @@ mod imp {
     unsafe extern "system" {
         fn GetStdHandle(which: u32) -> Handle;
         pub fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+        #[cfg(test)]
         pub fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32;
     }
 

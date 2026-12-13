@@ -177,7 +177,7 @@ fn ok(out: JobResult, what: &str) -> Result<(), String> {
     if out.exit_code == 0 {
         return Ok(());
     }
-    let text = |b: &[u8]| String::from_utf8_lossy(b).lines().map(str::trim).filter(|l| !l.is_empty()).last().map(String::from);
+    let text = |b: &[u8]| String::from_utf8_lossy(b).lines().map(str::trim).rfind(|l| !l.is_empty()).map(String::from);
     let line = text(&out.stderr).or_else(|| text(&out.stdout)).unwrap_or_else(|| format!("exit code {}", out.exit_code));
     Err(format!("The sandbox box could not be {what}: {line}"))
 }

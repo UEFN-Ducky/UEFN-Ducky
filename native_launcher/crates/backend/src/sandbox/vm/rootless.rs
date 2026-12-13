@@ -4,6 +4,8 @@
 //! checks the host. Std only: callers run the commands (S7.10 owns `kind`).
 //! Nothing of the PC is mounted into the node: no extra mounts are added here.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use super::contracts::Budget;
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -11,6 +11,8 @@
 //!   again), anything else → uncertain with `refresh`. A deletion is never replayed.
 //! - The last `KEEP_PER_CHAT` finished jobs per chat are kept, under `MAX_RESULT_BYTES`.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};

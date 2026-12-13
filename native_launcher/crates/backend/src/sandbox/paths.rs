@@ -123,7 +123,7 @@ fn owner_only(sddl: &str, sid: &str) -> bool {
     rest[..end] == *sid
         && flags.contains('P')
         && dacl.split('(').skip(1).all(|ace| {
-            let fields: Vec<&str> = ace.trim_end_matches(|c| c == ')' || c == ' ').split(';').collect();
+            let fields: Vec<&str> = ace.trim_end_matches([')', ' ']).split(';').collect();
             // Deny entries only take away; any allow entry must be ours.
             fields.first().is_some_and(|kind| kind.starts_with('D')) || fields.get(5).is_some_and(|who| ours(who))
         })

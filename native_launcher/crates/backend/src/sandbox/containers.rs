@@ -15,6 +15,8 @@
 //! Changing a spec keeps the previous container and image until the new one is healthy.
 //! Podman itself is only ever reached through the VM engine.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -354,7 +356,7 @@ pub fn validate(spec: &Spec) -> Result<(), String> {
     if spec.ports.len() > MAX_PORTS || spec.ports.iter().any(|p| p.container == 0) {
         return Err(format!("ports: at most {MAX_PORTS}, each with a container port"));
     }
-    if spec.memory_mb < MIN_MEMORY_MB || !(spec.cpus > 0.0) {
+    if spec.memory_mb < MIN_MEMORY_MB || spec.cpus.is_nan() || spec.cpus <= 0.0 {
         return Err(format!("memory_mb must be at least {MIN_MEMORY_MB} and cpus above 0"));
     }
     Ok(())

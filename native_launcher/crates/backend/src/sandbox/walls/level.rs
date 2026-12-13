@@ -243,6 +243,7 @@ fn level_for_choice(pc: &Level, chosen: &str, vm: &VmReq) -> Level {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // sync: a small settings file, callers use spawn_blocking
 fn read_choices(file: &Path) -> Map<String, Value> {
     std::fs::read_to_string(file)
         .ok()
@@ -255,6 +256,7 @@ fn chosen_in(file: &Path, chat: &str) -> String {
     read_choices(file).get(chat).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
+#[allow(clippy::disallowed_methods)] // sync: a small settings file, callers use spawn_blocking
 fn choose_in(file: &Path, chat: &str, id: &str) -> Result<(), String> {
     if chat.is_empty() {
         return Err(crate::sandbox::paths::NO_CHAT.to_string());
@@ -344,6 +346,7 @@ pub fn no_op(os: Os, dir: &Path) -> CommandSpec {
 }
 
 /// One walled no-op through the helper, within [`SELF_TEST_LIMIT`].
+#[allow(clippy::disallowed_methods)] // sync: measuring the level blocks, callers use spawn_blocking (`level_async`)
 fn self_test(adapter: &dyn Adapter, dir: &Path, policy: &Policy) -> Result<(), String> {
     let os = adapter.os();
     let wrap = adapter.wrap(&no_op(os, dir), &Inherit::default(), policy)?;

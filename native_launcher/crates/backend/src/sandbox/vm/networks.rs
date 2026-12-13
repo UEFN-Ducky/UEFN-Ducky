@@ -8,6 +8,8 @@
 //! chat joined live in its sandbox manifest (kind `network`), so a stack started later joins
 //! them too ([`remembered`], [`join_remembered`]).
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

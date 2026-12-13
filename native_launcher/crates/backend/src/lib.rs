@@ -116,6 +116,7 @@ pub fn app_data_dir() -> PathBuf {
 
 /// The launcher's local secret (`server::local_secret`, `<app data>/run/local_secret`),
 /// read each time: a relaunch writes a new one. None before the launcher wrote it.
+#[allow(clippy::disallowed_methods)] // one small file
 pub fn local_secret() -> Option<String> {
     let text = std::fs::read_to_string(app_data_dir().join("run").join("local_secret")).ok()?;
     Some(text.trim().to_string()).filter(|s| !s.is_empty())

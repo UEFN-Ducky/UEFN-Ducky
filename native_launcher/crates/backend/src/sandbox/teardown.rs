@@ -62,7 +62,7 @@ pub fn is_chats(cwd: &str, sandbox: &Path) -> bool {
 /// A step that fails never stops the next one.
 pub async fn chat(api: Option<&Arc<Api>>, conv_id: &str, why: Why) -> Value {
     // Every OS: it does nothing where the walls leave nothing behind.
-    chat_with(api, conv_id, why, |sandbox| super::walls::teardown(sandbox)).await
+    chat_with(api, conv_id, why, super::walls::teardown).await
 }
 
 async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep) -> Value {

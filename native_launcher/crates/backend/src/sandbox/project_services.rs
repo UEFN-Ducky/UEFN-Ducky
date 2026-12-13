@@ -12,6 +12,8 @@
 //! failed update or build falls back to the last good image. Pinned digests and grants never
 //! reach the answer. [`PodmanInspect`] is the read-only `inspect::Engine` over the VM's Podman.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};

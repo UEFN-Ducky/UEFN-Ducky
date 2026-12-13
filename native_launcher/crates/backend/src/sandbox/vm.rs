@@ -423,6 +423,7 @@ impl Vm {
 
     /// `service transfer <service> …`: the archive path gets what follows the service name. A
     /// cancel or the job's timeout sets its stop flag.
+    #[allow(clippy::disallowed_methods)] // sync: the sleep is on the transfer's own watcher thread
     fn transfer_job(&self, owner: &OwnerKey, job: &JobSpec, cancel: &Cancel) -> VmResult<JobResult> {
         let args = job.args.get(2..).unwrap_or_default();
         let (stop, done) = (AtomicBool::new(false), AtomicBool::new(false));
@@ -723,7 +724,7 @@ fn setup_in_box_with(
     if ran.exit_code == 0 {
         return Ok(serde_json::json!({"ok": true, "runtime": runtime, "in_box": true, "packages": names}));
     }
-    let last = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().map(str::trim).filter(|l| !l.is_empty()).last().map(String::from);
+    let last = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().map(str::trim).rfind(|l| !l.is_empty()).map(String::from);
     Err(last(&ran.stderr).or_else(|| last(&ran.stdout)).unwrap_or_else(|| format!("the install exited with {}", ran.exit_code)))
 }
 

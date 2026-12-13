@@ -12,6 +12,8 @@
 //! A digest that came from a private scope is authorized again on every use, cache hits
 //! included, so an image name alone never opens another project's private image.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};

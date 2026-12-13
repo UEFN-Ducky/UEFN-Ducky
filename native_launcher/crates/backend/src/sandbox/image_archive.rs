@@ -849,7 +849,7 @@ impl Runner for CommandRunner {
         fed.map_err(io_err)?;
         let text = out.map_err(|e| format!("podman {what}: {e}"))?;
         if !status.success() {
-            let last = err.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("").to_string();
+            let last = err.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();
             return Err(format!("podman {what} failed ({status}): {last}"));
         }
         Ok(String::from_utf8_lossy(&text).into_owned())

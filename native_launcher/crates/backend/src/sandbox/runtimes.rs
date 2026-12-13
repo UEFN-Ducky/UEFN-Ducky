@@ -519,6 +519,7 @@ fn tar_command() -> std::process::Command {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // sync: callers run it on a blocking thread
 fn tar_run(args: &[&std::ffi::OsStr]) -> Result<String, String> {
     let out = tar_command().args(args).stdin(Stdio::null()).output().map_err(|error| format!("tar: {error}"))?;
     if !out.status.success() {

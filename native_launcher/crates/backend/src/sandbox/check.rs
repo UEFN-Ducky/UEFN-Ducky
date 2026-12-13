@@ -154,6 +154,7 @@ struct Made {
 }
 
 impl Drop for Made {
+    #[allow(clippy::disallowed_methods)] // sync: dropped where the check ran, on a blocking thread
     fn drop(&mut self) {
         for dir in &self.dirs {
             // Only our own `check-<hex>` names: never the person's sandboxes.
@@ -166,6 +167,7 @@ impl Drop for Made {
 }
 
 /// Run `mode` under `root` (the sandboxes folder); `on_line` gets each line as it lands.
+#[allow(clippy::disallowed_methods)] // sync: a check runs on a blocking thread
 pub fn run_in(root: &Path, mode: Mode, runner: &mut dyn Runner, mut on_line: impl FnMut(&Line)) -> Vec<Line> {
     let name = format!("check-{}", hex8());
     let sandbox = root.join(&name);
@@ -280,6 +282,7 @@ fn walls_step() -> Result<String, Failed> {
 
 /// Start `program args` walled in `cwd` (the check's sandbox), wait up to [`STEP_LIMIT`];
 /// answers (exit code, stdout). Its output file sits in the sandbox, so `run` removes it.
+#[allow(clippy::disallowed_methods)] // sync: a check's steps run on a blocking thread
 fn walled(ctx: &Ctx, program: &str, args: &[&str], cwd: &Path) -> Result<(Option<i32>, String), Failed> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let mut cmd = super::walls::wrapper::command(program, &args, cwd).map_err(|fix| Failed::new("no walls", fix))?;
@@ -486,6 +489,7 @@ fn stack_step<E: super::vm::Commands + ?Sized>(engine: &E, owner: &super::vm::Ow
     result.map_err(|text| Failed::new(text, STACK_FIX))
 }
 
+#[allow(clippy::disallowed_methods)] // sync: a check's steps run on a blocking thread
 fn kube_step<E: super::vm::Commands + ?Sized>(engine: &E, owner: &super::vm::OwnerKey, ctx: &Ctx, name: &str) -> Result<String, Failed> {
     // ponytail: raw `podman kube play` on a file in the check's work folder; `vm::kube_play`
     // (sandbox_kube_apply / _delete) isn't compiled on main yet. Switch to it once vm.rs declares it.
@@ -576,6 +580,7 @@ pub fn command_in(root: &Path, mode: Mode, runner: &mut dyn Runner, out: &mut dy
 
 /// The `sandbox-check` handler: `--cluster` / `--full` (or `--mode <quick|full|cluster>`),
 /// `--out <report.json>` writes the lines too.
+#[allow(clippy::disallowed_methods)] // the CLI's own thread, no async worker
 pub fn handle(call: &crate::cli::SandboxCall) -> u8 {
     let has = |flag: &str| call.flags.iter().any(|(f, _)| f == flag);
     let mode = if has("--cluster") {

@@ -19,6 +19,8 @@
 //! may be listed in Ask or Plan ([`ACTION_TOOLS`]); the Allow card comes first
 //! (`tools.rs`). `stack_up` must plan through [`preflight`] too.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;

@@ -8,6 +8,8 @@
 //! path [`APPIMAGE_BWRAP`] and installs the profile for it with one `pkexec` call. The
 //! caller clears the walls level cache after `Ok`, so the next sandbox call is walled.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

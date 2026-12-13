@@ -64,19 +64,19 @@ pub fn win_quote(arg: &str) -> String {
             '\\' => slashes += 1,
             '"' => {
                 // Backslashes before a quote double, and the quote itself is escaped.
-                out.extend(std::iter::repeat('\\').take(slashes * 2 + 1));
+                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
                 out.push('"');
                 slashes = 0;
             }
             _ => {
-                out.extend(std::iter::repeat('\\').take(slashes));
+                out.extend(std::iter::repeat_n('\\', slashes));
                 out.push(c);
                 slashes = 0;
             }
         }
     }
     // Backslashes before the closing quote double too.
-    out.extend(std::iter::repeat('\\').take(slashes * 2));
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
     out.push('"');
     out
 }

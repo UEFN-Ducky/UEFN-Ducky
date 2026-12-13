@@ -9,6 +9,8 @@
 //! Kept in one file under `app_data_dir()`, outside every sandbox (the walls deny that folder),
 //! written atomically.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};

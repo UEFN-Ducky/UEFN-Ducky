@@ -215,7 +215,7 @@ fn job(
 /// Exit code plus the last line it printed (stderr first), for the error.
 fn run(engine: &dyn Commands, step: &str, program: &str, args: &[&str], timeout: Duration) -> Result<(i32, String), String> {
     let out = job(engine, step, program, args, timeout)?;
-    let last = |b: &[u8]| String::from_utf8_lossy(b).lines().map(str::trim).filter(|l| !l.is_empty()).last().map(String::from);
+    let last = |b: &[u8]| String::from_utf8_lossy(b).lines().map(str::trim).rfind(|l| !l.is_empty()).map(String::from);
     let line = last(&out.stderr).or_else(|| last(&out.stdout)).unwrap_or_else(|| format!("exit code {}", out.exit_code));
     Ok((out.exit_code, line))
 }

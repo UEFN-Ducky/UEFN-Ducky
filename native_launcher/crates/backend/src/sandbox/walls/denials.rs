@@ -3,6 +3,8 @@
 //! reads that report into the answer's `denied` list. Elsewhere the answer says it is not
 //! available. The report can name the person's paths: it stays in `logs` and is sent nowhere.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 

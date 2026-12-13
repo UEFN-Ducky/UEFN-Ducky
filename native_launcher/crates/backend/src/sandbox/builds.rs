@@ -15,6 +15,8 @@
 //! the VM sees, `vm::mcp_session::box_path`) and `bases_ok` (S7.18, permitted base images).
 //! Compose builds (S7.x) reuse `begin`/`finish` with their checked context.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

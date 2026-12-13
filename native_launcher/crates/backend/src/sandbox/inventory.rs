@@ -19,6 +19,8 @@
 //!
 //! The memory/CPU watchdog (S8.31) does not read through here: safety stays on its own clock.
 
+#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): the sleep is on the inventory's own thread
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 

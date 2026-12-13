@@ -687,6 +687,7 @@ mod job {
         }
 
         /// The job's memory cap now, in MB (0: none).
+        #[cfg(test)]
         pub fn memory_mb(&self) -> usize {
             let info = self.limits();
             if info.basic.limit_flags & LIMIT_JOB_MEMORY == 0 { 0 } else { info.job_memory_limit / MB }
