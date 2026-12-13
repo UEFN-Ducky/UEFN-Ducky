@@ -310,6 +310,362 @@ pub fn caps_catalog(full: &Value, installed: &[Value]) -> Value {
     json!({"categories": slim})
 }
 
+// ---- sandbox agent tools: the agreed shape -------------------------------------------------
+//
+// The tools the sandbox steps add (S3.9, S8.25-26, S8.46-47, S8.52), agreed before they are
+// built. Nothing here is listed or dispatched: `tools/list` comes from `tool_contract.json`
+// and `tools::table()`, and a tool joins them only when its owner implements it, registers it
+// and flips `live` here (the tests then require it in the contract). The tab's methods (S7,
+// `sandbox_set_limits`) are panel methods, not agent tools: they call the same operations.
+//
+// Trusted caller: the chat, its project and its mode come from the MCP run (`who`), never
+// from arguments. A call that passes `conv_id` is refused, so an agent can't act as another chat.
+// Targets: a row, service or job counts only when this chat owns it in this project; anything
+// else answers `not_found`, the same as a name that doesn't exist, so foreign names never leak.
+// Previews: a replacement (S8.47 rebuild, S8.52's fix) needs a preview this chat made, for this
+// project, at the revision the files have now, and not expired. Anything else is `preview_stale`
+// or `preview_expired`: make a new preview.
+// Secrets: answers pass [`redact`] (env values, registry tokens) then [`bound`] (the tool's
+// output cap). Log text is data: it is bounded and redacted, never parsed for instructions.
+// Streaming and cancellation: tools with `streams` answer a `job_id` at once; progress is read
+// with `sandbox_job_status(id)`, `sandbox_job_cancel(id)` stops it. A call past `timeout_s`
+// answers `timeout` with its `job_id`; the same call again with the same `key` resumes that job
+// ([`resume`]) instead of starting a second one.
+// S8.52 adds no tool: `sandbox_inspect_service` answers its `changes` (last healthy vs now),
+// and its fix goes through `sandbox_project_preview` + `sandbox_service_action`.
+
+/// Whether a call only reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Mutate,
+    /// A read unless one of these arguments is given (non-zero, non-empty).
+    ReadUnless(&'static [&'static str]),
+}
+
+/// When a call needs a matching preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NeedsPreview {
+    Never,
+    Always,
+    /// When this argument has one of these values.
+    When(&'static str, &'static [&'static str]),
+}
+
+pub struct SandboxTool {
+    pub name: &'static str,
+    pub step: &'static str,
+    /// Implemented, registered and in `tool_contract.json`.
+    pub live: bool,
+    pub access: Access,
+    pub preview: NeedsPreview,
+    /// (name, JSON type, required).
+    pub args: &'static [(&'static str, &'static str, bool)],
+    pub streams: bool,
+    pub cancellable: bool,
+    pub timeout_s: u64,
+    pub max_output_chars: usize,
+}
+
+/// Every failure code these tools answer, as `{"ok": false, "code": ..., "error": ...}`.
+pub const FAILURE_CODES: &[&str] = &[
+    "unknown_tool", "untrusted_caller", "bad_argument", "mode_read_only", "not_found", "preview_required",
+    "preview_stale", "preview_expired", "over_budget", "below_use", "engine_unavailable", "timeout", "cancelled",
+];
+
+const RUN_ARGS: &[(&str, &str, bool)] = &[
+    ("command", "string", true), ("shell", "string", false), ("background", "boolean", false),
+    ("timeout_s", "number", false), ("expect_minutes", "number", false), ("trace", "boolean", false),
+];
+
+pub const SANDBOX_TOOLS: &[SandboxTool] = &[
+    SandboxTool { name: "sandbox_run", step: "S3.9", live: true, access: Access::Mutate, preview: NeedsPreview::Never, args: RUN_ARGS,
+        streams: true, cancellable: true, timeout_s: 600, max_output_chars: 20_000 },
+    SandboxTool { name: "sandbox_stats", step: "S8.25", live: false, access: Access::Read, preview: NeedsPreview::Never,
+        args: &[("seconds", "integer", false)], streams: false, cancellable: false, timeout_s: 35, max_output_chars: 8_000 },
+    SandboxTool { name: "sandbox_limits", step: "S8.26", live: false, access: Access::ReadUnless(&["memory_mb", "cpus"]),
+        preview: NeedsPreview::Never,
+        args: &[("name", "string", false), ("memory_mb", "integer", false), ("cpus", "number", false), ("force", "boolean", false)],
+        streams: false, cancellable: false, timeout_s: 60, max_output_chars: 8_000 },
+    SandboxTool { name: "sandbox_inventory", step: "S8.46", live: false, access: Access::Read, preview: NeedsPreview::Never,
+        args: &[("kind", "string", false), ("cursor", "string", false)], streams: false, cancellable: false, timeout_s: 15, max_output_chars: 12_000 },
+    SandboxTool { name: "sandbox_inspect_service", step: "S8.46", live: false, access: Access::Read, preview: NeedsPreview::Never,
+        args: &[("name", "string", true)], streams: false, cancellable: false, timeout_s: 15, max_output_chars: 12_000 },
+    SandboxTool { name: "sandbox_job_status", step: "S8.46", live: false, access: Access::Read, preview: NeedsPreview::Never,
+        args: &[("id", "string", true), ("offset", "integer", false)], streams: false, cancellable: false, timeout_s: 15, max_output_chars: 12_000 },
+    SandboxTool { name: "sandbox_events", step: "S8.46", live: false, access: Access::Read, preview: NeedsPreview::Never,
+        args: &[("name", "string", true), ("since", "string", false)], streams: false, cancellable: false, timeout_s: 15, max_output_chars: 12_000 },
+    // Mutate: a preview may build or pull to check an image spec.
+    SandboxTool { name: "sandbox_project_preview", step: "S8.47", live: false, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("path", "string", false), ("image", "string", false), ("service", "string", false)],
+        streams: true, cancellable: true, timeout_s: 120, max_output_chars: 12_000 },
+    SandboxTool { name: "sandbox_container_create", step: "S8.47", live: false, access: Access::Mutate, preview: NeedsPreview::Always,
+        args: &[("preview_id", "string", true), ("key", "string", false)], streams: true, cancellable: true, timeout_s: 300, max_output_chars: 8_000 },
+    SandboxTool { name: "sandbox_service_action", step: "S8.47", live: false, access: Access::Mutate,
+        preview: NeedsPreview::When("action", &["rebuild", "recover"]),
+        args: &[("name", "string", true), ("action", "string", true), ("preview_id", "string", false), ("key", "string", false)],
+        streams: true, cancellable: true, timeout_s: 300, max_output_chars: 8_000 },
+    SandboxTool { name: "sandbox_job_cancel", step: "S8.47", live: false, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("id", "string", true)], streams: false, cancellable: false, timeout_s: 15, max_output_chars: 2_000 },
+];
+
+/// Arguments agreed for a live tool and not in its contract yet: (tool, argument).
+pub const PENDING_ARGS: &[(&str, &str)] = &[("sandbox_run", "trace")];
+
+pub const SERVICE_ACTIONS: &[&str] = &["start", "stop", "restart", "rebuild", "recover"];
+
+pub fn sandbox_tool(name: &str) -> Option<&'static SandboxTool> {
+    SANDBOX_TOOLS.iter().find(|t| t.name == name)
+}
+
+fn given(args: &Value, key: &str) -> bool {
+    args.get(key).is_some_and(truthy)
+}
+
+/// The read-only predicate: Ask and Plan may call it with these arguments.
+pub fn is_read_call(tool: &SandboxTool, args: &Value) -> bool {
+    match tool.access {
+        Access::Read => true,
+        Access::Mutate => false,
+        Access::ReadUnless(keys) => !keys.iter().any(|k| given(args, k)),
+    }
+}
+
+pub fn needs_preview(tool: &SandboxTool, args: &Value) -> bool {
+    match tool.preview {
+        NeedsPreview::Never => false,
+        NeedsPreview::Always => true,
+        NeedsPreview::When(key, values) => args.get(key).and_then(Value::as_str).is_some_and(|v| values.contains(&v)),
+    }
+}
+
+/// Who calls, from the MCP run: never from arguments.
+#[derive(Clone, Copy)]
+pub struct Caller<'a> {
+    pub conv_id: &'a str,
+    pub project: &'a str,
+    pub mode: &'a str,
+}
+
+/// The row, service or job the call names, as the sandbox found it.
+pub struct Target<'a> {
+    pub owner_conv: &'a str,
+    pub project: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub struct Preview<'a> {
+    pub conv_id: &'a str,
+    pub project: &'a str,
+    pub revision: &'a str,
+    pub expires_ms: u64,
+}
+
+/// The permission matrix: Ok, or the failure code. `target` = None when nothing by that name
+/// exists; `revision` = the files' revision now.
+pub fn gate(name: &str, args: &Value, caller: &Caller, target: Option<&Target>, preview: Option<&Preview>, revision: &str, now_ms: u64) -> Result<(), &'static str> {
+    let tool = sandbox_tool(name).ok_or("unknown_tool")?;
+    if args.get("conv_id").is_some() {
+        return Err("untrusted_caller");
+    }
+    let known: BTreeSet<&str> = tool.args.iter().map(|(n, ..)| *n).chain(["pretty"]).collect();
+    if args.as_object().is_some_and(|o| o.keys().any(|k| !known.contains(k.as_str())))
+        || tool.args.iter().any(|(n, _, required)| *required && !given(args, n))
+        || (name == "sandbox_service_action" && !SERVICE_ACTIONS.contains(&args["action"].as_str().unwrap_or("")))
+    {
+        return Err("bad_argument");
+    }
+    let read = is_read_call(tool, args);
+    if !read && matches!(caller.mode, "ask" | "plan") {
+        return Err("mode_read_only");
+    }
+    if let Some(t) = target {
+        if t.owner_conv != caller.conv_id || t.project != caller.project {
+            return Err("not_found");
+        }
+    }
+    if read || !needs_preview(tool, args) {
+        return Ok(());
+    }
+    let p = preview.ok_or("preview_required")?;
+    if p.conv_id != caller.conv_id || p.project != caller.project || p.revision != revision {
+        return Err("preview_stale");
+    }
+    if now_ms >= p.expires_ms {
+        return Err("preview_expired");
+    }
+    Ok(())
+}
+
+pub struct Job<'a> {
+    pub id: &'a str,
+    pub conv_id: &'a str,
+    pub key: &'a str,
+}
+
+/// A repeated call (after a timeout or reconnect) with the same `key` gets this chat's job back.
+pub fn resume<'a>(jobs: &'a [Job<'a>], conv_id: &str, key: &str) -> Option<&'a Job<'a>> {
+    (!key.is_empty()).then(|| jobs.iter().find(|j| j.conv_id == conv_id && j.key == key)).flatten()
+}
+
+/// Secret values out of an answer. ponytail: exact-value replace; values under 4 chars stay (too many false hits).
+pub fn redact(text: &str, secrets: &[&str]) -> String {
+    secrets.iter().filter(|s| s.len() >= 4).fold(text.to_string(), |t, s| t.replace(s, "[redacted]"))
+}
+
+/// The tool's output cap, cut on a char boundary: (text, truncated).
+pub fn bound(text: &str, max_chars: usize) -> (String, bool) {
+    match text.char_indices().nth(max_chars) {
+        Some((at, _)) => (text[..at].to_string(), true),
+        None => (text.to_string(), false),
+    }
+}
+
+/// Representative requests per tool, for skills and contract tests.
+pub const SANDBOX_REQUESTS: &[(&str, &str)] = &[
+    ("sandbox_run", r#"{"command": "cargo build", "trace": true}"#),
+    ("sandbox_stats", r#"{"seconds": 10}"#),
+    ("sandbox_limits", r#"{}"#),
+    ("sandbox_limits", r#"{"name": "shop/db", "memory_mb": 2048}"#),
+    ("sandbox_inventory", r#"{"kind": "service"}"#),
+    ("sandbox_inspect_service", r#"{"name": "shop/api"}"#),
+    ("sandbox_job_status", r#"{"id": "job-1", "offset": 0}"#),
+    ("sandbox_events", r#"{"name": "shop/api", "since": "2026-12-13T10:00:00Z"}"#),
+    ("sandbox_project_preview", r#"{"path": "compose.yaml", "service": "shop/api"}"#),
+    ("sandbox_container_create", r#"{"preview_id": "pv-1", "key": "create-api"}"#),
+    ("sandbox_service_action", r#"{"name": "shop/api", "action": "rebuild", "preview_id": "pv-1", "key": "rebuild-api"}"#),
+    ("sandbox_job_cancel", r#"{"id": "job-1"}"#),
+];
+
+#[cfg(test)]
+mod sandbox_contract_tests {
+    use super::*;
+
+    const ME: Caller = Caller { conv_id: "c1", project: "p1", mode: "agent" };
+    const MINE: Target = Target { owner_conv: "c1", project: "p1" };
+    const GOOD: Preview = Preview { conv_id: "c1", project: "p1", revision: "rev2", expires_ms: 2_000 };
+
+    fn call(name: &str, args: Value, caller: &Caller, target: Option<&Target>, preview: Option<&Preview>) -> Result<(), &'static str> {
+        gate(name, &args, caller, target, preview, "rev2", 1_000)
+    }
+
+    #[test]
+    fn owned_and_foreign_targets() {
+        let other_chat = Target { owner_conv: "c2", project: "p1" };
+        let other_project = Target { owner_conv: "c1", project: "p2" };
+        let cases: [(Option<&Target>, Result<(), &str>); 4] =
+            [(Some(&MINE), Ok(())), (Some(&other_chat), Err("not_found")), (Some(&other_project), Err("not_found")), (None, Ok(()))];
+        for (target, want) in cases {
+            assert_eq!(call("sandbox_inspect_service", json!({"name": "shop/api"}), &ME, target, None), want);
+        }
+        assert_eq!(call("sandbox_inspect_service", json!({"name": "x", "conv_id": "c1"}), &ME, Some(&MINE), None), Err("untrusted_caller"));
+    }
+
+    #[test]
+    fn read_versus_mutate_per_mode() {
+        let cases = [
+            ("sandbox_stats", json!({}), true),
+            ("sandbox_limits", json!({}), true),
+            ("sandbox_limits", json!({"name": "shop/db"}), true),
+            ("sandbox_limits", json!({"name": "shop/db", "memory_mb": 2048}), false),
+            ("sandbox_limits", json!({"name": "shop/db", "cpus": 0.5}), false),
+            ("sandbox_events", json!({"name": "shop/api"}), true),
+            ("sandbox_project_preview", json!({"path": "compose.yaml"}), false),
+            ("sandbox_service_action", json!({"name": "shop/api", "action": "stop"}), false),
+            ("sandbox_job_cancel", json!({"id": "j"}), false),
+            ("sandbox_run", json!({"command": "ls"}), false),
+        ];
+        for (name, args, read) in cases {
+            for mode in ["ask", "plan", "agent"] {
+                let caller = Caller { mode, ..ME };
+                let want = if read || mode == "agent" { Ok(()) } else { Err("mode_read_only") };
+                assert_eq!(call(name, args.clone(), &caller, Some(&MINE), None), want, "{name} {args} in {mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn stale_approvals_never_authorize_a_change() {
+        let rebuild = || json!({"name": "shop/api", "action": "rebuild", "preview_id": "pv"});
+        let cases: [(Option<Preview>, Result<(), &str>); 6] = [
+            (Some(GOOD), Ok(())),
+            (None, Err("preview_required")),
+            // A project preview cannot authorize a later change against another revision.
+            (Some(Preview { revision: "rev1", ..GOOD }), Err("preview_stale")),
+            (Some(Preview { project: "p2", ..GOOD }), Err("preview_stale")),
+            (Some(Preview { conv_id: "c2", ..GOOD }), Err("preview_stale")),
+            (Some(Preview { expires_ms: 1_000, ..GOOD }), Err("preview_expired")),
+        ];
+        for (preview, want) in cases {
+            assert_eq!(call("sandbox_service_action", rebuild(), &ME, Some(&MINE), preview.as_ref()), want);
+        }
+        // restart replaces nothing: no preview.
+        assert_eq!(call("sandbox_service_action", json!({"name": "shop/api", "action": "restart"}), &ME, Some(&MINE), None), Ok(()));
+        assert_eq!(call("sandbox_container_create", json!({"preview_id": "pv"}), &ME, None, None), Err("preview_required"));
+    }
+
+    #[test]
+    fn bad_arguments_are_refused() {
+        assert_eq!(call("sandbox_nope", json!({}), &ME, None, None), Err("unknown_tool"));
+        assert_eq!(call("sandbox_inspect_service", json!({}), &ME, None, None), Err("bad_argument"));
+        assert_eq!(call("sandbox_stats", json!({"shell": "x"}), &ME, None, None), Err("bad_argument"));
+        assert_eq!(call("sandbox_service_action", json!({"name": "a", "action": "rm -rf"}), &ME, None, None), Err("bad_argument"));
+    }
+
+    #[test]
+    fn timeout_then_resume_finds_the_same_job_once() {
+        let jobs = [Job { id: "j1", conv_id: "c1", key: "rebuild-api" }, Job { id: "j2", conv_id: "c2", key: "rebuild-api" }];
+        assert_eq!(resume(&jobs, "c1", "rebuild-api").map(|j| j.id), Some("j1"));
+        assert_eq!(resume(&jobs, "c3", "rebuild-api").map(|j| j.id), None);
+        assert!(resume(&jobs, "c1", "").is_none());
+        for t in SANDBOX_TOOLS.iter().filter(|t| t.streams) {
+            assert!(t.cancellable, "{} streams, so it can be cancelled", t.name);
+        }
+        for t in SANDBOX_TOOLS.iter().filter(|t| t.preview != NeedsPreview::Never) {
+            assert!(t.args.iter().any(|(n, ..)| *n == "key"), "{} replaces something, so a retry needs its key", t.name);
+        }
+    }
+
+    #[test]
+    fn answers_are_redacted_and_bounded() {
+        assert_eq!(redact("TOKEN=hunter22 ok", &["hunter22", "ab"]), "TOKEN=[redacted] ok");
+        assert_eq!(bound("ééé", 2), ("éé".to_string(), true));
+        assert_eq!(bound("ab", 2), ("ab".to_string(), false));
+        assert!(SANDBOX_TOOLS.iter().all(|t| t.max_output_chars > 0 && t.timeout_s > 0));
+    }
+
+    #[test]
+    fn planned_tools_stay_unlisted_and_live_ones_match_the_contract() {
+        let table = crate::tools::table();
+        for t in SANDBOX_TOOLS {
+            let contract = crate::tools::CONTRACT.get(t.name);
+            assert_eq!(contract.is_some(), t.live, "{}: live must match tool_contract.json", t.name);
+            assert_eq!(table.contains_key(t.name), t.live, "{}: live must match tools::table()", t.name);
+            let Some(contract) = contract else { continue };
+            let props = &contract["input"]["properties"];
+            for (arg, kind, _) in t.args {
+                if PENDING_ARGS.contains(&(t.name, *arg)) {
+                    assert!(props.get(*arg).is_none(), "{}.{arg} shipped: drop it from PENDING_ARGS", t.name);
+                    continue;
+                }
+                assert_eq!(props[*arg]["type"], *kind, "{}.{arg}", t.name);
+            }
+        }
+    }
+
+    #[test]
+    fn every_tool_has_a_valid_example_request() {
+        for t in SANDBOX_TOOLS {
+            assert!(SANDBOX_REQUESTS.iter().any(|(n, _)| *n == t.name), "{} has no example", t.name);
+        }
+        for (name, body) in SANDBOX_REQUESTS {
+            let args: Value = serde_json::from_str(body).expect("an example's JSON");
+            assert_eq!(call(name, args, &ME, Some(&MINE), Some(&GOOD)), Ok(()), "{name} {body}");
+        }
+        assert_eq!(FAILURE_CODES.len(), FAILURE_CODES.iter().collect::<BTreeSet<_>>().len());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
