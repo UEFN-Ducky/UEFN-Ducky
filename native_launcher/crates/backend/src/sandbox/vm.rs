@@ -8,6 +8,7 @@ pub mod guest;
 pub mod image;
 pub mod logs;
 pub mod paths;
+pub mod networks;
 pub mod rootless;
 
 pub use contracts::*;
