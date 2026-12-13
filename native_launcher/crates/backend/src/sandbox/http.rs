@@ -50,9 +50,24 @@ pub async fn http(conv_id: &str, port: i64, method: &str, path: &str, body: Opti
     let Ok(port) = u16::try_from(port) else {
         return fail(format!("Port {port} isn't one this chat's sandbox programs use."));
     };
+    let before = relay::refused(conv_id, port);
     match relay::reach(conv_id, port).await {
-        Ok(open) => request(port, open, method, path, body, headers, timeout_s).await,
+        Ok(open) => {
+            let out = request(port, open, method, path, body, headers, timeout_s).await;
+            name_the_cap(out, relay::refused(conv_id, port) > before)
+        }
         Err(why) => fail(why),
+    }
+}
+
+/// A call that failed while its forward refused connections met the cap (S3.12): say so.
+/// ponytail: a refusal by another caller at the same moment is named too; it is the same flood.
+fn name_the_cap(out: Value, refused_meanwhile: bool) -> Value {
+    let failed = out["ok"] == false && out.get("status").is_none();
+    if failed && refused_meanwhile {
+        fail(relay::AT_CAP)
+    } else {
+        out
     }
 }
 
@@ -144,6 +159,20 @@ mod tests {
         assert_eq!(target(app, app, "/api"), (format!("http://127.0.0.1:{app}/api"), format!("127.0.0.1:{app}")));
         let out = request(app, app, "GET", "x", None, &Map::new(), 5.0).await;
         assert_eq!(out["text"], format!("127.0.0.1:{app}"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn http_names_the_cap_when_it_meets_it() {
+        let app = host_echo().await;
+        let relays = relay::Relays::with_caps(relay::IDLE, 0, 0);
+        let open = relays.open("chat", app, &[i64::from(app)], relay::tests::straight()).await.unwrap();
+        let out = request(app, open, "GET", "/", None, &Map::new(), 5.0).await;
+        assert_eq!(relays.refused("chat", app), 1, "the forward closed it at the cap: {out}");
+        assert_eq!(name_the_cap(out, true)["error"], relay::AT_CAP);
+        let answered = json!({"ok": false, "status": 500});
+        assert_eq!(name_the_cap(answered.clone(), true), answered, "an app's own error stays");
+        let down = fail("Nothing answered on port 1: x");
+        assert_eq!(name_the_cap(down.clone(), false), down, "no refusal: not the cap");
     }
 
     #[test]

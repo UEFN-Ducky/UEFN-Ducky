@@ -25,6 +25,15 @@ use tokio::net::TcpListener;
 pub const MAX_PER_CHAT: usize = 16;
 /// A forward with no connection for this long closes.
 pub const IDLE: Duration = Duration::from_secs(600);
+/// Connections open at once through one forward (S3.12); past it a connection is closed at
+/// once and no relay starts. A cap on open connections, never on new ones a second.
+pub const MAX_LIVE_PER_FORWARD: usize = 64;
+/// Connections open at once through all of one chat's forwards.
+pub const MAX_LIVE_PER_CHAT: usize = 256;
+/// What `http` answers when its call met the cap.
+pub const AT_CAP: &str = "This sandbox port already has 64 connections open through Ducky: close some, or look for a client that reconnects in a loop.";
+/// At most one refusal line per forward this often.
+const LOG_EVERY: Duration = Duration::from_secs(60);
 /// Windows native walls: nothing relays through them yet (S3.6b).
 pub const NO_NATIVE_RELAY: &str = "This sandbox's servers can't be reached from outside its walls on Windows.";
 
@@ -129,17 +138,84 @@ struct Forward {
 
 type Key = (String, u16);
 
+/// Refusals at the cap on one forward, and when the last line was written.
+#[derive(Default)]
+struct Refusals {
+    count: u64,
+    logged: Option<Instant>,
+}
+
 /// Every open forward, by (chat, sandbox port).
 pub struct Relays {
     forwards: Mutex<HashMap<Key, Forward>>,
     idle: Duration,
+    /// (per forward, per chat) live connection caps.
+    caps: (usize, usize),
+    /// Live connections per chat, across its forwards.
+    live: Mutex<HashMap<String, usize>>,
+    refusals: Mutex<HashMap<Key, Refusals>>,
+}
+
+/// One live connection's place under the caps; freed when either side closes (dropped).
+struct Place {
+    relays: Arc<Relays>,
+    conv_id: String,
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        let mut live = self.relays.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = live.get_mut(&self.conv_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                live.remove(&self.conv_id);
+            }
+        }
+    }
 }
 
 static RELAYS: LazyLock<Arc<Relays>> = LazyLock::new(|| Relays::new(IDLE));
 
 impl Relays {
     pub fn new(idle: Duration) -> Arc<Relays> {
-        Arc::new(Relays { forwards: Mutex::new(HashMap::new()), idle })
+        Relays::with_caps(idle, MAX_LIVE_PER_FORWARD, MAX_LIVE_PER_CHAT)
+    }
+
+    /// Tests use small caps; Ducky always runs [`new`](Relays::new)'s constants.
+    pub fn with_caps(idle: Duration, per_forward: usize, per_chat: usize) -> Arc<Relays> {
+        Arc::new(Relays { forwards: Mutex::default(), idle, caps: (per_forward, per_chat), live: Mutex::default(), refusals: Mutex::default() })
+    }
+
+    /// A place for one more live connection on `key`'s forward, or None at either cap.
+    fn take_place(self: &Arc<Self>, conv_id: &str, active: &Arc<AtomicUsize>) -> Option<Place> {
+        let mut live = self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let chat = live.entry(conv_id.to_string()).or_default();
+        if active.load(Ordering::SeqCst) >= self.caps.0 || *chat >= self.caps.1 {
+            return None;
+        }
+        *chat += 1;
+        active.fetch_add(1, Ordering::SeqCst);
+        Some(Place { relays: Arc::clone(self), conv_id: conv_id.to_string(), active: Arc::clone(active) })
+    }
+
+    /// Count one refusal on `key`'s forward; the line to log when none was this minute.
+    fn refuse(&self, key: &Key, now: Instant) -> Option<String> {
+        let mut refusals = self.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let r = refusals.entry(key.clone()).or_default();
+        r.count += 1;
+        if r.logged.is_some_and(|at| now.saturating_duration_since(at) < LOG_EVERY) {
+            return None;
+        }
+        r.logged = Some(now);
+        Some(format!("relay: {} connections refused on the forward for port {}", r.count, key.1))
+    }
+
+    /// Connections refused at the cap on `conv_id`'s forward for `port`, ever.
+    pub fn refused(&self, conv_id: &str, port: u16) -> u64 {
+        let refusals = self.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        refusals.get(&(conv_id.to_string(), port)).map_or(0, |r| r.count)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Key, Forward>> {
@@ -179,8 +255,14 @@ impl Relays {
             let wait = self.idle.saturating_sub(quiet(&last)).max(Duration::from_millis(10));
             match tokio::time::timeout(wait, listener.accept()).await {
                 Ok(Ok((socket, _))) => {
-                    active.fetch_add(1, Ordering::SeqCst);
-                    let (spawner, active, last) = (Arc::clone(&spawner), Arc::clone(&active), Arc::clone(&last));
+                    let Some(place) = self.take_place(&key.0, &active) else {
+                        drop(socket); // closed at once: no relay starts for it
+                        if let Some(line) = self.refuse(&key, Instant::now()) {
+                            eprintln!("{line}");
+                        }
+                        continue;
+                    };
+                    let (spawner, last) = (Arc::clone(&spawner), Arc::clone(&last));
                     let port = key.1;
                     tokio::spawn(async move {
                         if let Ok(Pipe { mut read, mut write, keep }) = spawner.open(port).await {
@@ -195,7 +277,7 @@ impl Relays {
                         if let Ok(mut t) = last.lock() {
                             *t = Instant::now();
                         }
-                        active.fetch_sub(1, Ordering::SeqCst);
+                        drop(place);
                     });
                 }
                 Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -259,6 +341,11 @@ pub fn close_chat(conv_id: &str) -> usize {
 /// Every forward closes with the backend.
 pub fn close_all() -> usize {
     RELAYS.close("")
+}
+
+/// Connections refused at the cap on `conv_id`'s forward for `port`.
+pub fn refused(conv_id: &str, port: u16) -> u64 {
+    RELAYS.refused(conv_id, port)
 }
 
 #[cfg(test)]
@@ -369,6 +456,83 @@ pub(super) mod tests {
         let err = relays.open("chat", 4016, &owned, straight()).await.unwrap_err();
         assert!(err.contains("already has 16 forwards"), "{err}");
         assert!(relays.open("other", 4016, &owned, straight()).await.is_ok(), "the cap is per chat");
+    }
+
+    /// [`Straight`], counting the relays it starts.
+    struct Counting(Arc<AtomicUsize>);
+    impl Spawner for Counting {
+        fn open(&self, port: u16) -> Opening {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Straight.open(port)
+        }
+    }
+
+    /// A connection through `local` that went through its relay, kept open.
+    async fn held(local: u16) -> tokio::net::TcpStream {
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+        socket.write_all(b"hi").await.unwrap();
+        let mut buf = [0u8; 7];
+        tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut buf)).await.unwrap().unwrap();
+        socket
+    }
+
+    /// A connection past the cap: closed at once, no bytes.
+    async fn closed_at_once(local: u16) -> bool {
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+        let _ = socket.write_all(b"hi").await;
+        let mut buf = [0u8; 8];
+        matches!(tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf)).await, Ok(Ok(0) | Err(_)))
+    }
+
+    #[tokio::test]
+    async fn the_connection_past_a_forwards_cap_is_closed_and_starts_no_relay() {
+        let server = echo_server().await;
+        let starts = Arc::new(AtomicUsize::new(0));
+        let relays = Relays::with_caps(IDLE, 2, 10);
+        let local = relays.open("chat", server, &[i64::from(server)], Arc::new(Counting(Arc::clone(&starts)))).await.unwrap();
+        let _a = held(local).await;
+        let _b = held(local).await;
+        assert!(closed_at_once(local).await, "the third is closed");
+        assert_eq!(starts.load(Ordering::SeqCst), 2, "no relay started for it");
+        assert_eq!(relays.refused("chat", server), 1);
+        assert_eq!((MAX_LIVE_PER_FORWARD, MAX_LIVE_PER_CHAT), (64, 256));
+    }
+
+    #[tokio::test]
+    async fn a_chats_forwards_share_one_cap() {
+        let (one, two) = (echo_server().await, echo_server().await);
+        let owned = [i64::from(one), i64::from(two)];
+        let relays = Relays::with_caps(IDLE, 5, 3);
+        let a = relays.open("chat", one, &owned, straight()).await.unwrap();
+        let b = relays.open("chat", two, &owned, straight()).await.unwrap();
+        let _held = [held(a).await, held(a).await, held(b).await];
+        assert!(closed_at_once(b).await, "the chat's fourth, on another forward, is closed");
+        assert_eq!(relays.refused("chat", two), 1);
+        let other = relays.open("other", two, &owned, straight()).await.unwrap();
+        let _ok = held(other).await; // another chat has its own cap
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_frees_its_place() {
+        let server = echo_server().await;
+        let relays = Relays::with_caps(IDLE, 1, 1);
+        let local = relays.open("chat", server, &[i64::from(server)], straight()).await.unwrap();
+        drop(held(local).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _again = held(local).await; // the place came back
+        assert!(closed_at_once(local).await, "and is taken again");
+        assert_eq!(relays.live.lock().unwrap().get("chat"), Some(&1));
+    }
+
+    #[test]
+    fn refusals_are_logged_once_a_minute() {
+        let relays = Relays::new(IDLE);
+        let (key, t0) = (("chat".to_string(), 5173), Instant::now());
+        assert_eq!(relays.refuse(&key, t0).as_deref(), Some("relay: 1 connections refused on the forward for port 5173"));
+        assert_eq!(relays.refuse(&key, t0 + Duration::from_secs(10)), None, "once a minute");
+        assert_eq!(relays.refuse(&key, t0 + Duration::from_secs(61)).as_deref(), Some("relay: 3 connections refused on the forward for port 5173"));
+        assert_eq!(relays.refused("chat", 5173), 3);
+        assert_eq!(relays.refused("chat", 80), 0);
     }
 
     #[test]
