@@ -1,0 +1,52 @@
+# Ducky's Linux VM on macOS (Lima). vm/macos.rs fills in the folder and CPU count before `limactl start`.
+# Not based on Lima's default mounts template: it mounts the home folder by default, this VM must not.
+minimumLimaVersion: 2.3.0
+vmType: vz
+base:
+- template:_images/fedora
+cpus: @CPUS@
+memory: 2GiB
+disk: 20GiB
+containerd:
+  system: false
+  user: false
+# The only folder the guest sees: Ducky's sandboxes.
+mounts:
+- location: @SANDBOXES@
+  writable: true
+networkOpts:
+  # The guest cannot reach the Mac's loopback services through host.lima.internal.
+  hostLoopback: false
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    command -v podman >/dev/null 2>&1 || dnf -y install --best podman
+    command -v iptables >/dev/null 2>&1 || dnf -y install --best iptables-nft
+    # host.lima.internal (192.168.5.2) is the Mac's 127.0.0.1: closed again on every boot, in case
+    # hostLoopback above is ignored. DNS on 192.168.5.3 stays open.
+    iptables -C OUTPUT -d 192.168.5.2 -j REJECT 2>/dev/null || iptables -I OUTPUT 1 -d 192.168.5.2 -j REJECT
+    iptables -C FORWARD -d 192.168.5.2 -j REJECT 2>/dev/null || iptables -I FORWARD 1 -d 192.168.5.2 -j REJECT
+    # Pulls resolve short names on docker.io only, never through a registry the person set up.
+    mkdir -p /etc/containers/registries.conf.d
+    printf 'unqualified-search-registries = ["docker.io"]\nshort-name-mode = "enforcing"\n' > /etc/containers/registries.conf.d/50-ducky.conf
+- mode: user
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    systemctl --user enable --now podman.socket
+probes:
+- script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    timeout 300s bash -c "until command -v podman >/dev/null 2>&1; do sleep 3; done"
+  hint: See /var/log/cloud-init-output.log in the guest
+# Every forward lands on the Mac's 127.0.0.1, never another interface.
+portForwards:
+- guestSocket: "/run/user/{{.UID}}/podman/podman.sock"
+  hostSocket: "{{.Dir}}/sock/podman.sock"
+- guestIP: 0.0.0.0
+  guestIPMustBeZero: false
+  proto: any
+  hostIP: 127.0.0.1
