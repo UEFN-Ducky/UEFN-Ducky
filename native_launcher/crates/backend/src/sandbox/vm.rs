@@ -19,6 +19,7 @@ pub mod guest;
 pub mod idle;
 pub mod image;
 pub mod kind;
+pub mod kube_play;
 pub mod limits;
 pub mod linux_slice;
 pub mod logs;
@@ -36,12 +37,13 @@ pub mod size;
 pub mod uninstall;
 pub mod upgrade;
 pub mod windows;
-// Not built yet, each waiting on modules sandbox/mod.rs does not declare (see WAITING below):
-// stacks (agent_actions, agent_reads, volumes, walls::command), kube_play (kube_check).
+// Not built yet, waiting on what it imports (see WAITING below): stacks needs
+// sandbox::agent_actions / agent_reads (they live under sandbox::tools now), sandbox::volumes
+// and walls::command.
 
 /// Files under `vm/` that stay undeclared until what they import exists.
 #[cfg(test)]
-const WAITING: [&str; 2] = ["stacks", "kube_play"];
+const WAITING: [&str; 1] = ["stacks"];
 
 pub use contracts::*;
 
@@ -71,9 +73,9 @@ fn safety_keys(os: Os) -> &'static [&'static str] {
 }
 
 /// `engine::VmEngine` behind the engine interface: state and inventory read without waking
-/// it, leases are the engine's idle holds, and the machine's safety flags ride along in the
-/// status. Commands, storage writes, capacity, recovery and install keep answering
-/// Unavailable here: their own modules run them.
+/// it, `podman` and `service` jobs run through the engine's own podman client, leases are
+/// the engine's idle holds, and the machine's safety flags ride along in the status. Storage
+/// writes, capacity, recovery and install keep answering Unavailable here.
 pub struct Vm {
     engine: Arc<VmEngine>,
     os: Os,
@@ -81,12 +83,27 @@ pub struct Vm {
     safety: Mutex<Map<String, Value>>,
     /// Machine starts this run made: the boot key while the engine reports no boot id.
     boots: AtomicU64,
+    client: Arc<dyn Client>,
+    jobs: Jobs,
 }
 
 impl Vm {
     pub fn new(engine: Arc<VmEngine>) -> Arc<Vm> {
-        let os = engine.os();
-        Arc::new(Vm { engine, os, leases: Mutex::new((0, HashMap::new())), safety: Mutex::new(Map::new()), boots: AtomicU64::new(0) })
+        let (os, machine) = (engine.os(), engine.machine().to_string());
+        Vm::with_client(engine, os, Arc::new(EngineClient { os, machine }))
+    }
+
+    /// A `Vm` whose jobs go to `client` (tests pass a fake).
+    pub fn with_client(engine: Arc<VmEngine>, os: Os, client: Arc<dyn Client>) -> Arc<Vm> {
+        Arc::new(Vm {
+            engine,
+            os,
+            leases: Mutex::new((0, HashMap::new())),
+            safety: Mutex::new(Map::new()),
+            boots: AtomicU64::new(0),
+            client,
+            jobs: Jobs::default(),
+        })
     }
 
     /// This boot of the machine, for `CapsCache`: a restarted machine gets a new key.
@@ -96,19 +113,34 @@ impl Vm {
 
     /// `ensure_ready` (blocking), counting a start this run made.
     // ponytail: one extra machine probe per call to see whether it was up; drop it once the engine reports a boot id.
-    fn ensure(&self) -> VmResult<()> {
+    /// True when this call started the machine.
+    fn ensure(&self) -> VmResult<bool> {
         let was_ready = self.engine.state() == EngineState::Ready;
         self.engine.ensure_ready()?;
         if !was_ready {
             self.boots.fetch_add(1, Ordering::SeqCst);
         }
-        Ok(())
+        Ok(!was_ready)
     }
 
     /// Blocking [`Vm::ready_with`] for sync callers (a command about to run): the Mac's
     /// block runs on its own thread and runtime, so any caller thread is fine.
     pub fn ready_blocking(&self) -> VmResult<()> {
         self.ensure()?;
+        self.block_mac_host();
+        Ok(())
+    }
+
+    /// The engine's rule for a command: set up or start it when needed (one start for every
+    /// caller); the Mac's host block runs again only when this call started the machine.
+    fn wake_for_job(&self) -> VmResult<()> {
+        if self.ensure()? {
+            self.block_mac_host();
+        }
+        Ok(())
+    }
+
+    fn block_mac_host(&self) {
         if self.os == Os::MacOs {
             let answer = std::thread::spawn(|| {
                 tokio::runtime::Builder::new_current_thread()
@@ -121,7 +153,6 @@ impl Vm {
             .unwrap_or_else(|_| macos::host_status(Err("the host block stopped unexpectedly".into())));
             self.record_safety(&answer);
         }
-        Ok(())
     }
 
     pub fn engine(&self) -> &Arc<VmEngine> {
@@ -207,7 +238,181 @@ impl Services for Vm {
     }
 }
 
-impl Commands for Vm {}
+// ---------------------------------------------------------------- jobs
+
+/// A cancel request for one running job; the client polls it.
+#[derive(Default)]
+pub struct Cancel(Mutex<Option<CancelReason>>);
+
+impl Cancel {
+    pub fn reason(&self) -> Option<CancelReason> {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn set(&self, reason: CancelReason) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
+    }
+}
+
+/// Runs `podman <args>` for the engine. The real one is [`EngineClient`]; tests fake it.
+pub trait Client: Send + Sync {
+    /// `args` after the client's own first arguments, `env` added to its environment. Ends with
+    /// `TimedOut` past `timeout` and `Cancelled` once `cancel` is set, the process killed.
+    fn run(&self, args: &[String], env: &[(String, String)], timeout: Duration, cancel: &Cancel) -> VmResult<JobResult>;
+}
+
+/// The engine's own podman client (`engine::podman` for its OS and machine), built per run so
+/// a client that setup or an update moved is the one used. Never a shell.
+pub struct EngineClient {
+    pub os: Os,
+    pub machine: String,
+}
+
+impl Client for EngineClient {
+    #[allow(clippy::disallowed_methods)] // runs a program on a blocking caller's thread, as engine.rs
+    fn run(&self, args: &[String], env: &[(String, String)], timeout: Duration, cancel: &Cancel) -> VmResult<JobResult> {
+        use std::io::Read;
+        use std::process::Stdio;
+        let mut cmd = engine::podman(self.os, &engine::Paths::this_ducky(), &self.machine).command(args);
+        cmd.envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| VmError::Refused {
+            reason: format!("Ducky's podman client did not start: {e}"),
+            fix: "Set the Linux VM up again in the Sandbox tab.".into(),
+        })?;
+        fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut buf);
+                }
+                buf
+            })
+        }
+        let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+        let deadline = std::time::Instant::now() + timeout;
+        // ponytail: kills podman itself; a child it started (Windows' ssh to the machine) ends with its pipe.
+        let stopped = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {}
+                Err(e) => break Err(VmError::Refused { reason: format!("podman: {e}"), fix: "Try again.".into() }),
+            }
+            if let Some(reason) = cancel.reason() {
+                break Err(VmError::Cancelled(reason));
+            }
+            if std::time::Instant::now() >= deadline {
+                break Err(VmError::TimedOut { after: timeout });
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if stopped.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let status = stopped?;
+        Ok(JobResult { exit_code: status.code().unwrap_or(-1), stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+    }
+}
+
+/// One operation's run: its answer once done, and its cancel request.
+#[derive(Default)]
+struct Slot {
+    answer: Mutex<Option<VmResult<JobResult>>>,
+    done: std::sync::Condvar,
+    cancel: Cancel,
+}
+
+/// Runs by `OperationKey`: the same key twice runs once and both callers get its answer.
+#[derive(Default)]
+struct Jobs {
+    slots: Mutex<HashMap<OperationKey, Arc<Slot>>>,
+}
+
+/// Finished answers kept for repeated keys.
+// ponytail: the oldest answers go in bulk past this; an LRU if callers repeat keys long after.
+const KEPT_ANSWERS: usize = 4096;
+
+impl Jobs {
+    fn once(&self, op: &OperationKey, work: impl FnOnce(&Cancel) -> VmResult<JobResult>) -> VmResult<JobResult> {
+        let (slot, mine) = {
+            let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            match slots.get(op) {
+                Some(slot) => (Arc::clone(slot), false),
+                None => {
+                    if slots.len() >= KEPT_ANSWERS {
+                        slots.retain(|_, s| s.answer.lock().map(|a| a.is_none()).unwrap_or(false));
+                    }
+                    let slot = Arc::new(Slot::default());
+                    slots.insert(op.clone(), Arc::clone(&slot));
+                    (slot, true)
+                }
+            }
+        };
+        if mine {
+            let out = work(&slot.cancel);
+            *slot.answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(out.clone());
+            slot.done.notify_all();
+            return out;
+        }
+        let mut answer = slot.answer.lock().unwrap_or_else(|p| p.into_inner());
+        while answer.is_none() {
+            answer = slot.done.wait(answer).unwrap_or_else(|p| p.into_inner());
+        }
+        answer.clone().unwrap_or(Err(VmError::Unavailable { op: "run" }))
+    }
+
+    fn cancel(&self, op: &OperationKey, reason: CancelReason) -> VmResult<()> {
+        let slot = self.slots.lock().unwrap_or_else(|p| p.into_inner()).get(op).cloned();
+        let slot = slot.ok_or_else(|| VmError::NotFound { name: format!("operation {}", op.0) })?;
+        slot.cancel.set(reason);
+        Ok(())
+    }
+}
+
+impl Vm {
+    fn podman_job(&self, job: &JobSpec, cancel: &Cancel) -> VmResult<JobResult> {
+        job.validate()?;
+        self.client.run(&job.args, &job.env, job.timeout, cancel)
+    }
+
+    /// One job: `podman` runs as is; `service` runs `project_services::service_jobs` in order,
+    /// stopping at the first failure. Nothing else runs.
+    fn job(&self, owner: &OwnerKey, job: &JobSpec, cancel: &Cancel) -> VmResult<JobResult> {
+        let jobs = match job.program.as_str() {
+            "podman" => vec![job.clone()],
+            "service" => super::project_services::service_jobs(job, owner).map_err(|reason| VmError::BadRequest { reason })?,
+            other => return Err(VmError::BadRequest { reason: format!("the VM runs podman and service jobs, not {other:?}") }),
+        };
+        match self.engine.state() {
+            EngineState::Stale => return Err(gate(&EngineState::Stale).unwrap_err()),
+            refused @ EngineState::Refused { .. } => return Err(gate(&refused).unwrap_err()),
+            _ => {}
+        }
+        self.wake_for_job()?;
+        let _held = self.engine.hold();
+        let mut last = Err(VmError::BadRequest { reason: "the service job has no steps".into() });
+        for step in &jobs {
+            if step.program != "podman" {
+                return Err(VmError::BadRequest { reason: format!("a service step must be podman, not {:?}", step.program) });
+            }
+            last = self.podman_job(step, cancel);
+            if !matches!(&last, Ok(r) if r.exit_code == 0) {
+                break;
+            }
+        }
+        last
+    }
+}
+
+impl Commands for Vm {
+    fn run(&self, op: &OperationKey, owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+        self.jobs.once(op, |cancel| self.job(owner, job, cancel))
+    }
+
+    /// End that operation's run (its process is killed); a finished one stays as it ended.
+    fn cancel(&self, op: &OperationKey, reason: CancelReason) -> VmResult<()> {
+        self.jobs.cancel(op, reason)
+    }
+}
 impl Capacity for Vm {}
 impl Recovery for Vm {}
 impl Installer for Vm {}
@@ -549,7 +754,7 @@ mod tests {
 
     fn vm_on(os: Os, slow: Duration, patience: Duration) -> (Arc<Vm>, Arc<FakeDriver>) {
         let (engine, fake) = engine::tests::engine(slow, patience);
-        let vm = Arc::new(Vm { engine, os, leases: Mutex::new((0, HashMap::new())), safety: Mutex::new(Map::new()), boots: AtomicU64::new(0) });
+        let vm = Vm::with_client(engine, os, Arc::new(FakeClient::default()));
         (vm, fake)
     }
 
@@ -633,7 +838,8 @@ mod tests {
         assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
         assert_eq!(fake.set_up.load(Ordering::SeqCst), 0);
         assert_eq!(fake.ps_asked.load(Ordering::SeqCst), 0, "no podman call");
-        assert_eq!(shared.run(&OperationKey("x".into()), &owner(), &job()), Err(VmError::Unavailable { op: "run" }));
+        assert!(matches!(shared.run(&OperationKey("x".into()), &owner(), &job()), Err(VmError::BadRequest { .. })), "echo is not a VM job");
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0, "a refused job starts nothing");
     }
 
     #[tokio::test]
@@ -809,6 +1015,123 @@ mod tests {
         assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), None), None);
         let lima = engine::EngineCmd { program: "limactl".into(), first_args: vec!["shell".into(), "ducky".into(), "podman".into()], env: Vec::new() };
         assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), Some(lima)), None);
+    }
+
+    // ---- jobs through the engine's podman client
+
+    #[derive(Default)]
+    struct FakeClient {
+        calls: Mutex<Vec<Vec<String>>>,
+        /// A first argument that exits 1.
+        fail: Mutex<Option<String>>,
+        /// Run until cancelled (or the timeout).
+        hang: std::sync::atomic::AtomicBool,
+    }
+
+    impl Client for FakeClient {
+        fn run(&self, args: &[String], _env: &[(String, String)], timeout: Duration, cancel: &Cancel) -> VmResult<JobResult> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            if self.hang.load(Ordering::SeqCst) {
+                let until = Instant::now() + timeout;
+                while Instant::now() < until {
+                    if let Some(reason) = cancel.reason() {
+                        return Err(VmError::Cancelled(reason));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return Err(VmError::TimedOut { after: timeout });
+            }
+            let failed = self.fail.lock().unwrap().as_deref() == args.first().map(String::as_str);
+            Ok(JobResult { exit_code: i32::from(failed), stdout: args.join(" ").into_bytes(), stderr: Vec::new() })
+        }
+    }
+
+    fn with_fake_client(machine: (bool, bool)) -> (Arc<Vm>, Arc<FakeDriver>, Arc<FakeClient>) {
+        let (engine, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
+        *fake.state.lock().unwrap() = machine;
+        let client = Arc::new(FakeClient::default());
+        (Vm::with_client(engine, Os::Windows, client.clone()), fake, client)
+    }
+
+    fn podman_job(args: &[&str]) -> JobSpec {
+        JobSpec { program: "podman".into(), args: args.iter().map(|a| a.to_string()).collect(), cwd: None, env: Vec::new(), timeout: Duration::from_secs(5) }
+    }
+
+    #[test]
+    fn a_podman_job_runs_the_engines_client() {
+        let (vm, fake, client) = with_fake_client((true, false));
+        let ran = vm.run(&OperationKey("p1".into()), &owner(), &podman_job(&["container", "inspect", "ducky-chat-1"])).unwrap();
+        assert_eq!((ran.exit_code, ran.stdout), (0, b"container inspect ducky-chat-1".to_vec()));
+        assert_eq!(*client.calls.lock().unwrap(), [["container", "inspect", "ducky-chat-1"]]);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "a stopped machine is started for a command");
+
+        // Stale and refused machines answer their fix and run nothing.
+        for state in [EngineState::Stale, EngineState::Refused { reason: "r".into(), fix: "f".into() }] {
+            assert!(matches!(gate(&state), Err(VmError::Refused { .. })), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_service_job_runs_its_podman_jobs_in_order() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        let service = JobSpec {
+            program: "service".into(),
+            args: ["rebuild", "web", "--files"].map(String::from).to_vec(),
+            cwd: Some("/sbx/work".into()),
+            env: Vec::new(),
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(vm.run(&OperationKey("s1".into()), &owner(), &service).unwrap().exit_code, 0);
+        let firsts: Vec<String> = client.calls.lock().unwrap().iter().map(|a| a[0].clone()).collect();
+        assert_eq!(firsts, ["build", "compose"]);
+
+        // The first failure stops the rest.
+        *client.fail.lock().unwrap() = Some("build".into());
+        assert_eq!(vm.run(&OperationKey("s2".into()), &owner(), &service).unwrap().exit_code, 1);
+        assert_eq!(client.calls.lock().unwrap().len(), 3, "compose never ran after the failed build");
+    }
+
+    #[test]
+    fn another_program_is_a_bad_request() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        for program in ["sh", "cmd.exe", "/usr/bin/podman", ""] {
+            let job = JobSpec { program: program.into(), ..podman_job(&["ps"]) };
+            assert!(matches!(vm.run(&OperationKey(format!("x-{program}")), &owner(), &job), Err(VmError::BadRequest { .. })), "{program}");
+        }
+        assert!(client.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_same_operation_runs_once() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        let op = OperationKey("same".into());
+        let callers: Vec<_> = (0..2)
+            .map(|_| {
+                let (vm, op) = (Arc::clone(&vm), op.clone());
+                std::thread::spawn(move || vm.run(&op, &owner(), &podman_job(&["ps"])))
+            })
+            .collect();
+        let answers: Vec<_> = callers.into_iter().map(|c| c.join().unwrap()).collect();
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(vm.run(&op, &owner(), &podman_job(&["ps"])), answers[0]);
+        assert_eq!(client.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cancel_ends_the_run() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        client.hang.store(true, Ordering::SeqCst);
+        let op = OperationKey("long".into());
+        let running = {
+            let (vm, op) = (Arc::clone(&vm), op.clone());
+            std::thread::spawn(move || vm.run(&op, &owner(), &podman_job(&["build", "."])))
+        };
+        while client.calls.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(vm.cancel(&op, CancelReason::ByCaller), Ok(()));
+        assert_eq!(running.join().unwrap(), Err(VmError::Cancelled(CancelReason::ByCaller)));
+        assert!(matches!(vm.cancel(&OperationKey("never".into()), CancelReason::ByCaller), Err(VmError::NotFound { .. })));
     }
 
     #[test]
