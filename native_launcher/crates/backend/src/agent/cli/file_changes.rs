@@ -14,7 +14,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -294,15 +294,23 @@ fn sandbox_origin(root: &Path) -> Option<PathBuf> {
     dot_git.parent().filter(|origin| !is_sandbox_path(origin, "")).map(Path::to_path_buf)
 }
 
+fn git_argv(root: &Path, args: &[&str], optional_locks: bool) -> Vec<String> {
+    let mut argv = Vec::new();
+    if !optional_locks {
+        argv.push("--no-optional-locks".to_string());
+    }
+    argv.extend(["-C".to_string(), root.to_string_lossy().into_owned()]);
+    argv.extend(args.iter().map(|a| a.to_string()));
+    argv
+}
+
 /// `git --no-optional-locks -C <root> <args>`: stdout, Err when it fails or takes over 15 s.
-/// `check`: a non-zero exit is an error (`check=True`).
+/// `check`: a non-zero exit is an error (`check=True`). In a sandbox folder git runs inside
+/// the walls, or is refused with the fix.
 #[allow(clippy::disallowed_methods)] // blocking by design: see the module doc
 fn git_raw(root: &Path, args: &[&str], stdin: Option<Vec<u8>>, check: bool, optional_locks: bool) -> Result<Vec<u8>, String> {
-    let mut command = Command::new("git");
-    if !optional_locks {
-        command.arg("--no-optional-locks");
-    }
-    command.arg("-C").arg(root).args(args).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut command = crate::sandbox::walls::wrapper::command("git", &git_argv(root, args, optional_locks), root)?;
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
     command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
     #[cfg(windows)]
     {
@@ -1060,6 +1068,32 @@ pub async fn probe(api: &crate::api::Api, body: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    mod walled {
+        use crate::sandbox::walls::{fixtures::policy, level::Level, wrapper};
+        use std::path::Path;
+
+        fn argv() -> Vec<String> {
+            [vec!["git".to_string()], super::super::git_argv(Path::new("/sbx/work/repo"), &["status", "--porcelain"], false)].concat()
+        }
+
+        #[test]
+        fn git_for_a_sandbox_folder_is_wrapped() {
+            let argv = argv();
+            assert_eq!(argv[1..4], ["--no-optional-locks", "-C", "/sbx/work/repo"]);
+            let w = wrapper::wrapped_for(Path::new("ducky"), &argv, "chat-1", &Level::Native("test"), |_| Ok(policy())).unwrap().expect("wrapped");
+            assert_eq!(w.args[..2], ["sandbox-exec", "--"]);
+            assert_eq!(w.args[2..], argv[..]);
+        }
+
+        #[test]
+        fn git_for_a_project_folder_is_not() {
+            assert_eq!(wrapper::wrapped_for(Path::new("ducky"), &argv(), "", &Level::Native("test"), |_| Ok(policy())), Ok(None));
+            let cmd = wrapper::command("git", &argv()[1..], &std::env::temp_dir()).unwrap();
+            assert_eq!(cmd.get_program(), "git");
+        }
+    }
 
     #[test]
     fn relative_file_names_follow_pythons_lookarounds() {

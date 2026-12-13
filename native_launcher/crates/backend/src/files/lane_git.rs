@@ -12,10 +12,18 @@ use super::lanes::{self, Env};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// `_git`: stdout, None when git fails.
+fn git_argv(cwd: &Path, args: &[&str]) -> Vec<String> {
+    let mut argv: Vec<String> = ["--no-optional-locks", "-c", "core.quotepath=off", "-C"].map(String::from).to_vec();
+    argv.push(cwd.to_string_lossy().into_owned());
+    argv.extend(args.iter().map(|a| a.to_string()));
+    argv
+}
+
+/// `_git`: stdout, None when git fails or is refused (a sandbox folder with no walls);
+/// inside the walls in a sandbox folder.
 async fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let mut command = tokio::process::Command::new("git");
-    command.args(["--no-optional-locks", "-c", "core.quotepath=off", "-C"]).arg(cwd).args(args);
+    let (argv, at) = (git_argv(cwd, args), cwd.to_path_buf());
+    let mut command = tokio::task::spawn_blocking(move || crate::sandbox::walls::wrapper::tokio_command("git", &argv, &at)).await.ok()?.ok()?;
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -148,6 +156,31 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
+
+    mod walled {
+        use crate::sandbox::walls::{fixtures::policy, level::Level, wrapper};
+        use std::path::Path;
+
+        fn argv() -> Vec<String> {
+            [vec!["git".to_string()], super::super::git_argv(Path::new("/sbx/work/repo"), &["status", "--porcelain=v1"])].concat()
+        }
+
+        #[test]
+        fn git_for_a_sandbox_folder_is_wrapped() {
+            let argv = argv();
+            assert_eq!(argv[4..6], ["-C", "/sbx/work/repo"]);
+            let w = wrapper::wrapped_for(Path::new("ducky"), &argv, "chat-1", &Level::Native("test"), |_| Ok(policy())).unwrap().expect("wrapped");
+            assert_eq!(w.args[..2], ["sandbox-exec", "--"]);
+            assert_eq!(w.args[2..], argv[..]);
+        }
+
+        #[test]
+        fn git_for_a_project_folder_is_not() {
+            assert_eq!(wrapper::wrapped_for(Path::new("ducky"), &argv(), "", &Level::Native("test"), |_| Ok(policy())), Ok(None));
+            let cmd = wrapper::command("git", &argv()[1..], &std::env::temp_dir()).unwrap();
+            assert_eq!(cmd.get_program(), "git");
+        }
+    }
 
     fn run(root: &Path, args: &[&str]) -> bool {
         let env = [("GIT_AUTHOR_NAME", "T"), ("GIT_AUTHOR_EMAIL", "t@example.invalid"), ("GIT_COMMITTER_NAME", "T"), ("GIT_COMMITTER_EMAIL", "t@example.invalid")];

@@ -186,10 +186,18 @@ pub fn scratch_refusal(command: &str, cwd: &Path, sandboxes: &Path) -> String {
     String::new()
 }
 
-/// `git -C <cwd> <args>`'s output; '' when git fails, is missing or takes over 10 s.
+fn git_argv(cwd: &Path, args: &[&str]) -> Vec<String> {
+    ["-C".to_string(), cwd.to_string_lossy().into_owned()].into_iter().chain(args.iter().map(|a| a.to_string())).collect()
+}
+
+/// `git -C <cwd> <args>`'s output; '' when git fails, is missing, takes over 10 s, or is
+/// refused because `cwd` is a sandbox folder with no walls (inside the walls otherwise).
 async fn git(cwd: &Path, args: &[&str]) -> String {
-    let mut command = tokio::process::Command::new("git");
-    command.arg("-C").arg(cwd).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    let (argv, at) = (git_argv(cwd, args), cwd.to_path_buf());
+    let Ok(Ok(mut command)) = tokio::task::spawn_blocking(move || crate::sandbox::walls::wrapper::tokio_command("git", &argv, &at)).await else {
+        return String::new();
+    };
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     match tokio::time::timeout(Duration::from_secs(10), command.output()).await {
@@ -376,6 +384,31 @@ pub async fn check(command: &str, cwd: &Path, conv_id: &str, writer: impl Fn(&st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod walled {
+        use crate::sandbox::walls::{fixtures::policy, level::Level, wrapper};
+        use std::path::Path;
+
+        fn argv() -> Vec<String> {
+            [vec!["git".to_string()], super::super::git_argv(Path::new("/sbx/work/repo"), &["diff", "--cached", "--name-only", "-z"])].concat()
+        }
+
+        #[test]
+        fn git_for_a_sandbox_folder_is_wrapped() {
+            let argv = argv();
+            assert_eq!(argv[1..3], ["-C", "/sbx/work/repo"]);
+            let w = wrapper::wrapped_for(Path::new("ducky"), &argv, "chat-1", &Level::Native("test"), |_| Ok(policy())).unwrap().expect("wrapped");
+            assert_eq!(w.args[..2], ["sandbox-exec", "--"]);
+            assert_eq!(w.args[2..], argv[..]);
+        }
+
+        #[test]
+        fn git_for_a_project_folder_is_not() {
+            assert_eq!(wrapper::wrapped_for(Path::new("ducky"), &argv(), "", &Level::Native("test"), |_| Ok(policy())), Ok(None));
+            let cmd = wrapper::command("git", &argv()[1..], &std::env::temp_dir()).unwrap();
+            assert_eq!(cmd.get_program(), "git");
+        }
+    }
 
     #[test]
     fn shlex_reads_quotes_and_escapes_as_python() {

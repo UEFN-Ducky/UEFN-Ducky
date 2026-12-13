@@ -325,12 +325,14 @@ struct GitRun {
     timed_out: bool,
 }
 
-fn git_command(args: &[&str], cwd: &Path) -> Command {
-    let mut command = Command::new("git");
+fn git_argv(args: &[&str]) -> Vec<String> {
+    ["-c", "core.quotepath=off", "--no-pager"].iter().chain(args).map(|a| a.to_string()).collect()
+}
+
+/// git in `cwd`, inside the walls when `cwd` is a sandbox folder; Err = refused with the fix.
+fn git_command(args: &[&str], cwd: &Path) -> Result<Command, String> {
+    let mut command = crate::sandbox::walls::wrapper::command("git", &git_argv(args), cwd)?;
     command
-        .args(["-c", "core.quotepath=off", "--no-pager"])
-        .args(args)
-        .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
@@ -340,7 +342,7 @@ fn git_command(args: &[&str], cwd: &Path) -> Command {
         .stderr(Stdio::piped());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
-    command
+    Ok(command)
 }
 
 /// `_kill_git`: Git for Windows' cmd\git.exe is a launcher, so the whole tree goes.
@@ -360,7 +362,7 @@ fn kill_tree(pid: u32) {
 /// Run git, handing each stdout line (without its "\n") to `each` until it returns false,
 /// killed at `deadline`. None when git can't start.
 fn git_lines(args: &[&str], cwd: &Path, deadline: Instant, mut each: impl FnMut(&[u8]) -> bool) -> Option<GitRun> {
-    let mut child = git_command(args, cwd).spawn().ok()?;
+    let mut child = git_command(args, cwd).ok()?.spawn().ok()?;
     let pid = child.id();
     let mut stderr = child.stderr.take()?;
     let errors = std::thread::spawn(move || {
@@ -994,6 +996,30 @@ pub async fn workspace_tree(args: Value, identity: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod walled {
+        use crate::sandbox::walls::{fixtures::policy, level::Level, wrapper};
+        use std::path::Path;
+
+        fn argv() -> Vec<String> {
+            [vec!["git".to_string()], super::super::git_argv(&["ls-files", "-z"])].concat()
+        }
+
+        #[test]
+        fn git_for_a_sandbox_folder_is_wrapped() {
+            let argv = argv();
+            let w = wrapper::wrapped_for(Path::new("ducky"), &argv, "chat-1", &Level::Native("test"), |_| Ok(policy())).unwrap().expect("wrapped");
+            assert_eq!(w.args[..2], ["sandbox-exec", "--"]);
+            assert_eq!(w.args[2..], argv[..]);
+        }
+
+        #[test]
+        fn git_for_a_project_folder_is_not() {
+            assert_eq!(wrapper::wrapped_for(Path::new("ducky"), &argv(), "", &Level::Native("test"), |_| Ok(policy())), Ok(None));
+            let cmd = super::super::git_command(&["ls-files"], &std::env::temp_dir()).unwrap();
+            assert_eq!(cmd.get_program(), "git");
+        }
+    }
 
     #[test]
     fn folder_globs_read_as_git_reads_them() {

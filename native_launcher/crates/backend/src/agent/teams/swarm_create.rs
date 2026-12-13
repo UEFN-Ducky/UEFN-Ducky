@@ -359,8 +359,10 @@ async fn repo_file_list(repo: &str) -> Option<Vec<String>> {
     if repo.is_empty() || !tokio::fs::metadata(repo).await.is_ok_and(|m| m.is_dir()) {
         return None;
     }
-    let mut command = tokio::process::Command::new("git");
-    command.args(["-C", repo, "ls-files"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    // Inside the walls when the repo is a sandbox folder; refused there without walls.
+    let (argv, at) = (vec!["-C".to_string(), repo.to_string(), "ls-files".to_string()], std::path::PathBuf::from(repo));
+    let mut command = tokio::task::spawn_blocking(move || crate::sandbox::walls::wrapper::tokio_command("git", &argv, &at)).await.ok()?.ok()?;
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let out = tokio::time::timeout(std::time::Duration::from_secs(30), command.output()).await.ok()?.ok()?;

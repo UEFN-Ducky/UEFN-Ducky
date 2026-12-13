@@ -99,8 +99,10 @@ async fn uncommitted(clone: &str) -> Vec<String> {
     if clone.is_empty() || !Path::new(clone).is_dir() {
         return Vec::new();
     }
-    let mut command = tokio::process::Command::new("git");
-    command.arg("status").arg("--porcelain").current_dir(clone).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    // Inside the walls when the clone is a sandbox folder; refused there without walls.
+    let (argv, at) = (vec!["status".to_string(), "--porcelain".to_string()], std::path::PathBuf::from(clone));
+    let Ok(Ok(mut command)) = tokio::task::spawn_blocking(move || crate::sandbox::walls::wrapper::tokio_command("git", &argv, &at)).await else { return Vec::new() };
+    command.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(60), command.output()).await else { return Vec::new() };

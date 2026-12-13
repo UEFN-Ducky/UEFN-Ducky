@@ -52,6 +52,13 @@ pub fn args_refused(command: &str, args: &[String]) -> String {
     String::new()
 }
 
+/// git's argv after the program: `-c core.quotepath=off --no-pager <cmd> <args>`.
+fn git_argv(cmd: &str, args: &[String]) -> Vec<String> {
+    let mut argv: Vec<String> = ["-c", "core.quotepath=off", "--no-pager", cmd].map(String::from).to_vec();
+    argv.extend(args.iter().cloned());
+    argv
+}
+
 /// Python's `s[:n]` on characters.
 fn chars(text: &str, n: usize) -> &str {
     text.char_indices().nth(n).map_or(text, |(i, _)| &text[..i])
@@ -76,16 +83,16 @@ async fn git(access: Access, args: Value) -> Result<String, String> {
         return Err(refused);
     }
     let path = args.get("path").filter(|v| crate::store::pyjson::truthy(v)).map(pystr).unwrap_or_else(|| ".".into());
+    let git_args = git_argv(&cmd, &argv);
+    // In a sandbox folder the walled code owns .git/config and the hooks: git runs inside the
+    // walls there, or not at all (the fix is the answer).
     let resolved = tokio::task::spawn_blocking(move || {
         let cwd = access.resolve(&path)?;
-        Ok::<_, String>(if cwd.is_file() { cwd.parent().map(|p| p.to_path_buf()).unwrap_or(cwd) } else { cwd })
+        let cwd = if cwd.is_file() { cwd.parent().map(|p| p.to_path_buf()).unwrap_or(cwd) } else { cwd };
+        crate::sandbox::walls::wrapper::tokio_command("git", &git_args, &cwd)
     });
-    let cwd = resolved.await.map_err(|e| e.to_string())??;
-    let mut command = tokio::process::Command::new("git");
+    let mut command = resolved.await.map_err(|e| e.to_string())??;
     command
-        .args(["-c", "core.quotepath=off", "--no-pager", &cmd])
-        .args(&argv)
-        .current_dir(&cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
@@ -160,6 +167,41 @@ mod tests {
         assert_eq!(refused("branch", &["--sort=-committerdate"]), "");
         assert_eq!(refused("branch", &["new-branch"]), "git branch new-branch would change the repo: only listing is allowed here");
         assert_eq!(refused("tag", &["-d", "v1"]), "git tag -d would change the repo: only listing is allowed here");
+    }
+
+    mod walls {
+        use crate::sandbox::walls::{fixtures::policy, level::Level, wrapper};
+        use std::path::Path;
+
+        fn git(args: &[&str]) -> Vec<String> {
+            let mut argv = vec!["git".to_string()];
+            argv.extend(super::super::git_argv("status", &args.iter().map(|a| a.to_string()).collect::<Vec<_>>()));
+            argv
+        }
+
+        #[test]
+        fn git_for_a_sandbox_folder_is_wrapped() {
+            let argv = git(&["--short"]);
+            let w = wrapper::wrapped_for(Path::new("ducky"), &argv, "chat-1", &Level::Native("test"), |_| Ok(policy())).unwrap().expect("wrapped");
+            assert_eq!(w.args[..2], ["sandbox-exec", "--"]);
+            assert_eq!(w.args[2..], argv[..]);
+        }
+
+        #[test]
+        fn git_for_a_project_folder_is_not() {
+            let argv = git(&[]);
+            assert_eq!(wrapper::wrapped_for(Path::new("ducky"), &argv, "", &Level::Native("test"), |_| Ok(policy())), Ok(None));
+            let cmd = wrapper::command("git", &argv[1..], &std::env::temp_dir()).unwrap();
+            assert_eq!(cmd.get_program(), "git");
+            assert_eq!(cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(), argv[1..]);
+        }
+
+        #[test]
+        fn with_no_walls_git_in_a_sandbox_folder_is_refused() {
+            let fix = "sandbox walls are not available: no namespaces. To fix: install Ducky's Linux VM";
+            let got = wrapper::wrapped_for(Path::new("ducky"), &git(&[]), "chat-1", &Level::Missing(fix.into()), |_| panic!("no rules without walls"));
+            assert_eq!(got, Err(fix.to_string()));
+        }
     }
 
     #[test]

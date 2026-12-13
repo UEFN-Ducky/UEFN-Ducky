@@ -166,12 +166,15 @@ fn detect(access: &Access, target: Option<&Path>) -> Value {
 enum Failed {
     Timeout,
     NotFound,
+    /// A sandbox folder with no walls: the fix.
+    Refused(String),
 }
 
 /// `subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout)`: (stdout, stderr).
+/// In a sandbox folder the compiler runs inside the walls (it reads the sandbox's config).
 fn run(argv: &[String], cwd: &Path, timeout_s: u64) -> Result<(String, String), Failed> {
-    let mut command = tokio::process::Command::new(&argv[0]);
-    command.args(&argv[1..]).current_dir(cwd).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let mut command = crate::sandbox::walls::wrapper::tokio_command(&argv[0], &argv[1..], cwd).map_err(Failed::Refused)?;
+    command.stdin(std::process::Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let ran = tokio::runtime::Handle::current().block_on(tokio::time::timeout(Duration::from_secs(timeout_s), command.output()));
@@ -235,6 +238,7 @@ fn run_typescript(root: &Path, file: Option<&Path>, out: &mut Ran) {
                 Ok((stdout, stderr)) => out.errors.extend(parse_tsc(&stdout, &stderr)),
                 Err(Failed::Timeout) => out.missing.push("tsc timed out".into()),
                 Err(Failed::NotFound) => out.missing.push("tsc/npx (not on PATH)".into()),
+                Err(Failed::Refused(why)) => out.missing.push(why),
             }
         }
     }
@@ -255,6 +259,7 @@ fn run_typescript(root: &Path, file: Option<&Path>, out: &mut Ran) {
         }
         Err(Failed::Timeout) => out.missing.push("eslint timed out".into()),
         Err(Failed::NotFound) => out.missing.push("eslint/npx (not on PATH)".into()),
+        Err(Failed::Refused(why)) => out.missing.push(why),
     }
 }
 
@@ -307,6 +312,10 @@ fn run_cpp(target: &Path, out: &mut Ran) {
             Ok((stdout, stderr)) => out.errors.extend(parse_clang(&format!("{stderr}\n{stdout}"))),
             Err(Failed::Timeout) => {
                 out.missing.push("clang timed out".into());
+                break;
+            }
+            Err(Failed::Refused(why)) => {
+                out.missing.push(why);
                 break;
             }
             Err(Failed::NotFound) => {
@@ -370,6 +379,7 @@ fn list_errors(access: &Access, path: &str, language: &str) -> Value {
                     Ok((stdout, _)) => out.errors.extend(parse_cargo_json(&stdout)),
                     Err(Failed::Timeout) => return json!({"ok": false, "error": "cargo check timed out", "ran": out.ran}),
                     Err(Failed::NotFound) => out.missing.push("cargo (not on PATH)".into()),
+                    Err(Failed::Refused(why)) => out.missing.push(why),
                 }
             }
         }
