@@ -105,6 +105,8 @@ pub struct Preview {
     /// Live checks that could not run (offline).
     pub pending: Vec<String>,
     pub services: Vec<ServicePlan>,
+    /// Unchanged services that lose a replaced or stopped dependency while it changes (S7.23).
+    pub outage: Vec<String>,
     /// `create <name>` or `retain <name>`.
     pub volumes: Vec<String>,
     /// `127.0.0.1:<port> -> <service>:<target>`.
@@ -483,13 +485,21 @@ pub fn preview(req: &Request, facts: &Facts, dir: &Path, now: u64) -> Preview {
         problems.push(problem("shortfall", None, None, None, format!("cpus: {need_cpus} needed, {} free", facts.free_cpus)));
     }
 
+    let mut outage: Vec<String> = plans.iter()
+        .filter(|p| p.action == "replace" || p.action == "stop")
+        .flat_map(|p| services::dependents(model, &p.name))
+        .filter(|d| plans.iter().any(|p| p.name == *d && p.action == "unchanged"))
+        .collect();
+    outage.sort();
+    outage.dedup();
+
     let volumes = model.get("volumes").and_then(Value::as_object).into_iter().flatten()
         .map(|(key, _)| format!("{} {key}", if facts.volumes.contains(key) { "retain" } else { "create" }))
         .collect();
 
     let mut preview = Preview {
         id: None, owner: req.owner.to_string(), project, expires_at: now + PREVIEW_SECONDS, ok: false,
-        problems, pending, services: plans, volumes, ports,
+        problems, pending, services: plans, outage, volumes, ports,
     };
     if !preview.problems.is_empty() {
         return preview;
@@ -680,6 +690,7 @@ volumes:
         assert_eq!(action(&p, "db"), "unchanged");
         assert_eq!(action(&p, "legacy"), "stop");
         assert_eq!(p.volumes, ["retain orders"]);
+        assert_eq!(p.outage, ["web"], "web waits on the replaced api");
         // A new image is a replacement too.
         f.local_images.insert("postgres:16".into(), "sha256:p2".into());
         assert_eq!(action(&run(&shop, &f, "chat-1"), "db"), "replace");
