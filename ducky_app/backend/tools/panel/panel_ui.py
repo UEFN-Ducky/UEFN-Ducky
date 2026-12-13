@@ -261,10 +261,12 @@ def ducky_ui_queue_file_pick(paths: list[str] | None = None, cancel: bool = Fals
     from frontend.settings import PANEL_LISTENER_PORT
 
     # The picker runs in the app window's process; this tool server is another one.
+    from backend.uefn_plugins.plugin_host.events import local_secret_headers
+
     url = f"http://127.0.0.1:{PANEL_LISTENER_PORT - 1}/__panel_api/queue_file_pick"
     data = json.dumps({"args": [list(paths or []), bool(cancel)]}).encode("utf-8")
     try:
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **local_secret_headers()})
         out = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8"))
     except Exception as exc:  # noqa: BLE001
         return tool_json({"ok": False, "error": f"Ducky's window did not answer: {exc}"}, pretty=pretty)

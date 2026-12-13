@@ -17,11 +17,12 @@ def _in_window(method: str, args: dict[str, Any], timeout_s: float = 90.0) -> di
         from frontend import self_health
 
         return self_health.snapshot(**args) if method == "ducky_health_snapshot" else self_health.self_care(**args)
+    from backend.uefn_plugins.plugin_host.events import local_secret_headers
     from frontend.settings import PANEL_LISTENER_PORT
 
     req = urllib.request.Request(f"http://127.0.0.1:{PANEL_LISTENER_PORT - 1}/__panel_api/{method}",
                                  data=json.dumps({"args": args}).encode("utf-8"),
-                                 headers={"Content-Type": "application/json"}, method="POST")
+                                 headers={"Content-Type": "application/json", **local_secret_headers()}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             payload = json.loads(resp.read().decode("utf-8"))

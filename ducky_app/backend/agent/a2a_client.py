@@ -12,12 +12,13 @@ def _call(operation: str, *args, **kwargs):
         from backend.agent import a2a_broker
 
         return getattr(a2a_broker, operation)(*args, **kwargs)
+    from backend.uefn_plugins.plugin_host.events import local_secret_headers
     from frontend.settings import PANEL_LISTENER_PORT
 
     request = urllib.request.Request(
         f"http://127.0.0.1:{PANEL_LISTENER_PORT - 1}/__panel_api/agent_broker_call",
         data=json.dumps({"args": {"operation": operation, "args": list(args), "kwargs": kwargs}}).encode(),
-        headers={"Content-Type": "application/json"}, method="POST",
+        headers={"Content-Type": "application/json", **local_secret_headers()}, method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=30) as response:

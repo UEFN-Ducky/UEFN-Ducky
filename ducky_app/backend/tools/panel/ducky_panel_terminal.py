@@ -16,10 +16,12 @@ class _PanelTerminalManager:
     def _call(self, method: str, args: dict, timeout: float = 30.0) -> dict:
         import urllib.request
 
+        from backend.uefn_plugins.plugin_host.events import local_secret_headers
+
         request = urllib.request.Request(
             f"http://127.0.0.1:{PANEL_LISTENER_PORT - 1}/__panel_api/{method}",
             data=json.dumps({"args": args}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **local_secret_headers()},
             method="POST",
         )
         try:

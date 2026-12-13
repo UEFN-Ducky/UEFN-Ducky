@@ -205,6 +205,7 @@ def try_handoff_to_running(
     """
     if sys.platform not in ("win32", "darwin") and not sys.platform.startswith("linux"):
         return False
+    from backend.uefn_plugins.plugin_host.events import local_secret_headers
     from frontend.ui_web.panel_httpd import panel_ui_http_url
 
     url = f"{panel_ui_http_url().rstrip('/')}/__panel_open_files"
@@ -215,7 +216,7 @@ def try_handoff_to_running(
             url,
             data=body,
             method="POST",
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **local_secret_headers()},
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:

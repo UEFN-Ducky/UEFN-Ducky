@@ -30,18 +30,30 @@ import sys
 import time
 import urllib.request
 import zlib
+from pathlib import Path
 from typing import Any, Callable
 
 
+def secret_headers(data_dir: str) -> dict[str, str]:
+    """The local secret of the Ducky whose data folder is ``data_dir`` (``run/local_secret``),
+    or nothing when not given or not written (an older Ducky)."""
+    try:
+        secret = (Path(data_dir) / "run" / "local_secret").read_text(encoding="utf-8").strip() if data_dir else ""
+    except OSError:
+        secret = ""
+    return {"X-Ducky-Local-Secret": secret} if secret else {}
+
+
 class App:
-    def __init__(self, name: str, port: int, plugin: str) -> None:
-        self.name, self.port, self.plugin = name, port, plugin
+    def __init__(self, name: str, port: int, plugin: str, data_dir: str = "") -> None:
+        self.name, self.port, self.plugin, self.data_dir = name, port, plugin, data_dir
         self.cursor = 0
 
     def call(self, method: str, *args: Any, timeout: float = 90) -> Any:
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/__panel_api/{method}",
-            data=json.dumps({"args": list(args)}).encode(), headers={"Content-Type": "application/json"})
+            data=json.dumps({"args": list(args)}).encode(),
+            headers={"Content-Type": "application/json", **secret_headers(self.data_dir)})
         out = json.load(urllib.request.urlopen(req, timeout=timeout))
         if not out.get("ok"):
             raise RuntimeError(f"{self.name} {method}: {out.get('error')}")
@@ -65,7 +77,8 @@ class App:
 
     def _events(self, since: int) -> dict[str, Any]:
         url = f"http://127.0.0.1:{self.port}/__panel_events?since={since}"
-        return json.load(urllib.request.urlopen(url, timeout=40))
+        req = urllib.request.Request(url, headers=secret_headers(self.data_dir))
+        return json.load(urllib.request.urlopen(req, timeout=40))
 
     def events(self) -> list[dict[str, Any]]:
         body = self._events(self.cursor)
@@ -534,11 +547,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--a", type=int, default=4199, help="app A's panel port")
     ap.add_argument("--b", type=int, default=4299, help="app B's panel port")
+    ap.add_argument("--a-data", default="", help="app A's data folder (its run/local_secret)")
+    ap.add_argument("--b-data", default="", help="app B's data folder (its run/local_secret)")
     ap.add_argument("--plugin", default="island-media-kit")
     ap.add_argument("--only", choices=("sync", "live", "imk", "stream"), default="")
     ap.add_argument("--timeout", type=float, default=120.0, help="seconds per waiting stage")
     args = ap.parse_args()
-    a, b = App("A", args.a, args.plugin), App("B", args.b, args.plugin)
+    a, b = App("A", args.a, args.plugin, args.a_data), App("B", args.b, args.plugin, args.b_data)
     try:
         why = same_team(a, b)
     except Exception as exc:

@@ -37,10 +37,12 @@ def _window(method: str, args: dict[str, Any] | None = None, timeout: float = 15
     """Run one PanelApi method in the Ducky window; raise RuntimeError with its error."""
     import urllib.request
 
+    from backend.uefn_plugins.plugin_host.events import local_secret_headers
+
     request = urllib.request.Request(
         f"http://127.0.0.1:{PANEL_LISTENER_PORT - 1}/__panel_api/{method}",
         data=json.dumps({"args": args or {}}).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **local_secret_headers()},
         method="POST",
     )
     try:

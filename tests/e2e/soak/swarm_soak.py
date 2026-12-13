@@ -633,14 +633,24 @@ def copy_plugin(box: Path, plugin_repo: str = "") -> None:
 class Panel:
     """POST /__panel_api/<method> on the sandbox's panel port; never the live ports."""
 
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, appdata: Path | None = None) -> None:
         if port in LIVE_PORTS:
             raise ValueError(f"port {port} is the person's own Ducky")
         self.base = f"http://127.0.0.1:{port}/__panel_api/"
+        self.appdata = appdata
+
+    def secret_headers(self) -> dict[str, str]:
+        """The sandbox Ducky's local secret (``run/local_secret`` in its data folder), read each
+        call: it writes a new one each start. Nothing when not written."""
+        try:
+            secret = (self.appdata / "run" / "local_secret").read_text(encoding="utf-8").strip() if self.appdata else ""
+        except OSError:
+            secret = ""
+        return {"X-Ducky-Local-Secret": secret} if secret else {}
 
     def call(self, method: str, timeout: float = 30.0, **args: Any) -> Any:
         req = urllib.request.Request(self.base + method, data=json.dumps({"args": args}).encode("utf-8"),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers={"Content-Type": "application/json", **self.secret_headers()}, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8") or "{}")
         if not body.get("ok", False):
@@ -1414,7 +1424,7 @@ def main() -> int:
     pinner = CorePinner(proc.pid, args.cores).start() if args.cores else None
     results: dict[str, Any] = {}
     try:
-        panel = Panel(PANEL_PORT - 1)
+        panel = Panel(PANEL_PORT - 1, box / "Local" / "UEFN-Ducky")
         panel.wait_ready(60.0)
         chats = seed(panel, box, launcher, args.agents)
         run = run_soak(panel, proc.pid, chats, args.minutes, stub_log,

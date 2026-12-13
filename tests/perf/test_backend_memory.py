@@ -40,11 +40,20 @@ def launcher_exe() -> Path | None:
 
 
 class _Backend:
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, appdata: Path | None = None) -> None:
         self.conn = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+        self.appdata = appdata
+
+    def headers(self) -> dict[str, str]:
+        """Content type and host, plus the local secret when this Ducky wrote one."""
+        try:
+            secret = (self.appdata / "run" / "local_secret").read_text(encoding="utf-8").strip() if self.appdata else ""
+        except OSError:
+            secret = ""
+        return {"content-type": "application/json", "host": "127.0.0.1", **({"x-ducky-local-secret": secret} if secret else {})}
 
     def post(self, path: str, body: object) -> object:
-        self.conn.request("POST", path, json.dumps(body), {"content-type": "application/json", "host": "127.0.0.1"})
+        self.conn.request("POST", path, json.dumps(body), self.headers())
         reply = self.conn.getresponse()
         return json.loads(reply.read() or b"null")
 
@@ -64,7 +73,7 @@ def test_backend_gives_memory_back_after_big_calls(tmp_path: Path) -> None:
     try:
         hello = json.loads(proc.stdout.readline() or b"{}")
         assert hello.get("port"), _tail(log)
-        backend = _Backend(int(hello["port"]))
+        backend = _Backend(int(hello["port"]), Path(env["LOCALAPPDATA"]) / "UEFN-Ducky" if env.get("LOCALAPPDATA") else None)
         # One chat whose full transcript is about ANSWER_MB in small pieces (a long agent turn's
         # tool calls): the heap blocks under 1 MB are the ones Windows kept on Dec 10.
         small = 2500

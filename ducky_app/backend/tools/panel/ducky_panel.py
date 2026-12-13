@@ -805,12 +805,13 @@ def ducky_memory_report(start_trace: bool = False, stop_trace: bool = False, col
         return tool_json(report(**args), pretty=pretty)
     import urllib.request
 
+    from backend.uefn_plugins.plugin_host.events import local_secret_headers
     from frontend.settings import PANEL_LISTENER_PORT
 
     # The app's memory is the window process's; this tool server is another process.
     request = urllib.request.Request(
         f"http://127.0.0.1:{PANEL_LISTENER_PORT - 1}/__panel_api/memory_report",
-        data=json.dumps({"args": args}).encode("utf-8"), headers={"Content-Type": "application/json"},
+        data=json.dumps({"args": args}).encode("utf-8"), headers={"Content-Type": "application/json", **local_secret_headers()},
     )
     try:
         out = json.loads(urllib.request.urlopen(request, timeout=120).read().decode("utf-8"))

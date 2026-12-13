@@ -490,7 +490,8 @@ def _show_in_group_chat(sender_conv_id: str, receiver_conv_id: str, body: str) -
 
                 url = f"http://127.0.0.1:{PANEL_LISTENER_PORT - 1}/__panel_api/post_team_message"
                 data = json.dumps({"args": [sender_conv_id, receiver_conv_id, body]}).encode("utf-8")
-                req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+                from backend.uefn_plugins.plugin_host.events import local_secret_headers
+                req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **local_secret_headers()})
                 urllib.request.urlopen(req, timeout=10).read()
                 return
             from frontend.ui_web.group_orchestrator import post_team_message

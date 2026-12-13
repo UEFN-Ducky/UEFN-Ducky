@@ -332,9 +332,12 @@ class RustBackend:
         self._http = urllib3.connection_from_url(self.origin, timeout=30, retries=False)
 
     def request(self, path: str, body: Any = None) -> Answer:
+        # The local secret of the Ducky under test (this run's isolated app data), when written.
+        from backend.uefn_plugins.plugin_host.events import local_secret_headers
+
         data = None if body is None else json.dumps(body).encode()
         resp = self._http.request("GET" if data is None else "POST", path, body=data,
-                                  headers={"Content-Type": "application/json"})
+                                  headers={"Content-Type": "application/json", **local_secret_headers()})
         if 200 <= resp.status < 300:
             return resp.status, json.loads(resp.data or b"null")
         try:

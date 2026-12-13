@@ -12,6 +12,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from .events import local_secret_headers
+
 ORIGIN_ENV = "DUCKY_BACKEND_ORIGIN"
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -28,7 +30,7 @@ def call(name: str, args: Any = None, *, at: str | None = None, timeout: float |
         raise RuntimeError(f"{name}: no Ducky-Backend ({ORIGIN_ENV} is not set)")
     body = json.dumps({"args": args if args is not None else []}).encode("utf-8")
     req = urllib.request.Request(
-        f"{base}/__panel_api/{name}", data=body, method="POST", headers={"Content-Type": "application/json"}
+        f"{base}/__panel_api/{name}", data=body, method="POST", headers={"Content-Type": "application/json", **local_secret_headers()}
     )
     try:
         with _OPENER.open(req, timeout=timeout) as resp:

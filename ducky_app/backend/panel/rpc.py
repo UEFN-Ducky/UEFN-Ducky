@@ -49,7 +49,9 @@ class _Unreachable(Exception):
 
 
 def _http(method: str, url: str, body: bytes | None, timeout: float) -> dict[str, Any]:
-    req = urllib.request.Request(url, data=body, method=method)
+    from backend.uefn_plugins.plugin_host.events import local_secret_headers
+
+    req = urllib.request.Request(url, data=body, method=method, headers=local_secret_headers())
     if body is not None:
         req.add_header("Content-Type", "application/json")
     try:

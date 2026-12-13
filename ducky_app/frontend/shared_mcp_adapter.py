@@ -315,12 +315,14 @@ def _ask_app_to_start() -> bool:
     """
     import urllib.request
 
+    from backend.uefn_plugins.plugin_host.events import local_secret_headers
+
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(
         f"http://127.0.0.1:{_panel_port()}/__panel_shared_mcp",
         data=b"{}",
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **local_secret_headers()},
     )
     try:
         with opener.open(req, timeout=10) as resp:

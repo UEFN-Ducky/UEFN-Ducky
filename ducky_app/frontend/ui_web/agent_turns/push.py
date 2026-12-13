@@ -54,6 +54,13 @@ def _panel_event_url() -> str:
     return f"http://127.0.0.1:{PANEL_LISTENER_PORT - 1}/__panel_event"
 
 
+def _secret_headers() -> dict[str, str]:
+    """The launcher's local secret header (``plugin_host.events.local_secret_headers``)."""
+    from backend.uefn_plugins.plugin_host.events import local_secret_headers
+
+    return local_secret_headers()
+
+
 def _forward_sender() -> None:
     url = _panel_event_url()
     while True:
@@ -66,7 +73,7 @@ def _forward_sender() -> None:
         try:
             data = json.dumps(batch, ensure_ascii=False).encode("utf-8")
             req = _urlreq.Request(
-                url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+                url, data=data, headers={"Content-Type": "application/json", **_secret_headers()}, method="POST"
             )
             _urlreq.urlopen(req, timeout=2.0).close()
         except Exception as _exc:
@@ -136,7 +143,7 @@ def _post_panel_run(payload: dict[str, Any], *, http_timeout: float | None) -> d
     try:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = _urlreq.Request(
-            url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+            url, data=data, headers={"Content-Type": "application/json", **_secret_headers()}, method="POST"
         )
         with _urlreq.urlopen(req, timeout=http_timeout) as resp:
             body = resp.read().decode("utf-8")

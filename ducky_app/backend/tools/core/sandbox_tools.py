@@ -39,9 +39,11 @@ def _forward(call: str, /, **args: Any) -> dict[str, Any]:
         return service.call(call, args)
     from frontend.settings import PANEL_LISTENER_PORT
 
+    from backend.uefn_plugins.plugin_host.events import local_secret_headers
+
     body = json.dumps({"args": {"name": call, "args": args}}).encode("utf-8")
     req = urllib.request.Request(f"http://127.0.0.1:{PANEL_LISTENER_PORT - 1}/__panel_api/sandbox_call", data=body,
-                                 headers={"Content-Type": "application/json"}, method="POST")
+                                 headers={"Content-Type": "application/json", **local_secret_headers()}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=_TIMEOUTS.get(call, 180.0)) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
