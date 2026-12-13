@@ -108,6 +108,9 @@ pub fn plugin_hosts(procs: &crate::proc::Table, me: i64, skip: &HashSet<i64>, cm
         .collect()
 }
 
+/// One look: (Ducky's own pids, watched sandbox pids, names, sockets by pid, plugin hosts).
+type Look = (Vec<i64>, HashSet<i64>, HashMap<i64, String>, HashMap<i64, usize>, HashSet<i64>);
+
 /// Start the watch (once per backend).
 pub fn start(api: Arc<Api>) {
     let api = Arc::downgrade(&api);
@@ -116,23 +119,22 @@ pub fn start(api: Arc<Api>) {
         loop {
             tokio::time::sleep(EVERY).await;
             let Some(api) = api.upgrade() else { break };
-            let Ok((ours, skip, names, counts, hosts)) = tokio::task::spawn_blocking(move || {
+            let looked = tokio::task::spawn_blocking(move || -> Look {
                 let procs = crate::proc::table();
                 let me = i64::from(std::process::id());
                 // The launcher's tree is the whole of this Ducky; alone, this backend's own.
                 let root = procs.get(&me).map(|p| p.ppid).filter(|ppid| procs.contains_key(ppid)).unwrap_or(me);
-                let ours = crate::proc::tree(&procs, root);
-                let skip = crate::sandbox::watchdog::watched_pids(&procs);
-                let names = procs.iter().map(|(pid, p)| (*pid, p.name.clone())).collect::<HashMap<_, _>>();
+                let ours: Vec<i64> = crate::proc::tree(&procs, root);
+                let skip: HashSet<i64> = crate::sandbox::watchdog::watched_pids(&procs);
+                let names: HashMap<i64, String> = procs.iter().map(|(pid, p)| (*pid, p.name.clone())).collect();
                 // This backend starts the plugin host (plugins/sidecar.rs); the Python backend is
                 // the launcher's, its sibling.
-                let hosts = plugin_hosts(&procs, me, &skip, |pid| crate::proc::cmdline(pid).0);
-                (ours, skip, names, crate::sandbox::programs::sockets_by_pid(), hosts)
+                let hosts: HashSet<i64> = plugin_hosts(&procs, me, &skip, |pid| crate::proc::cmdline(pid).0);
+                let counts: HashMap<i64, usize> = crate::sandbox::programs::sockets_by_pid();
+                (ours, skip, names, counts, hosts)
             })
-            .await
-            else {
-                continue;
-            };
+            .await;
+            let Ok((ours, skip, names, counts, hosts)) = looked else { continue };
             for (pid, name, held) in over_cap(&ours, &skip, &names, &counts, CAP) {
                 tracing::error!(pid, name = %name, held, cap = CAP, "socket_watch: a Ducky process holds too many sockets (a connection loop)");
                 if alerted.get(&pid).is_some_and(|at| at.elapsed() < ALERT_EVERY) {
