@@ -379,7 +379,7 @@ pub const NO_VM_BOX: &str = "Ducky's Linux VM can't start this sandbox's box yet
 pub fn connect() {
     wrapper::connect_rules(rules);
     super::programs::connect_walls(programs_walls);
-    super::mcp::mcp_session::connect_walls(mcp_walls);
+    super::vm::mcp_session::connect_walls(mcp_walls);
     super::relay::connect_walls(relay_walls);
     crate::terminals::manager::connect_walls(crate::terminals::manager::WallsLink {
         level: this_level,
@@ -406,16 +406,16 @@ fn programs_walls(cwd: &Path, argv: &[String], env_keep: &[String], pidfile: &Pa
 
 fn mcp_walls(
     workdir: &Path,
-    launch: super::mcp::mcp_session::Launch,
+    launch: super::vm::mcp_session::Launch,
     env_keep: &[String],
-) -> Option<Result<super::mcp::mcp_session::Launch, String>> {
+) -> Option<Result<super::vm::mcp_session::Launch, String>> {
     let wrapped = wrapper::for_launch(workdir, &launch.program, &launch.args, env_keep)?;
     Some(wrapped.map(|w| mcp_launch(launch, w)))
 }
 
 /// The wrapped launch, keeping the variables the session already added.
-fn mcp_launch(launch: super::mcp::mcp_session::Launch, w: Wrap) -> super::mcp::mcp_session::Launch {
-    super::mcp::mcp_session::Launch { program: w.program, args: w.args, env: launch.env.into_iter().chain(w.env).collect() }
+fn mcp_launch(launch: super::vm::mcp_session::Launch, w: Wrap) -> super::vm::mcp_session::Launch {
+    super::vm::mcp_session::Launch { program: w.program, args: w.args, env: launch.env.into_iter().chain(w.env).collect() }
 }
 
 fn terminal_wrap(workdir: &Path, argv: &[String], env_keep: &[String]) -> Result<Wrap, String> {
@@ -786,7 +786,7 @@ mod tests {
         assert_eq!(relay_walls_in(&level::Level::Missing("fix".into()), open), Err("fix".into()));
         assert!(relay_walls_in(&level::Level::Native("seatbelt"), || Err(wrapper::NO_RULES.into())).is_err());
 
-        let launch = super::super::mcp::mcp_session::Launch { program: "node".into(), args: vec!["s.js".into()], env: vec![("A".into(), "1".into())] };
+        let launch = super::super::vm::mcp_session::Launch { program: "node".into(), args: vec!["s.js".into()], env: vec![("A".into(), "1".into())] };
         let w = Wrap { program: "/ducky".into(), args: vec!["sandbox-exec".into(), "--".into(), "node".into(), "s.js".into()], env: vec![(wrapper::POLICY_ENV.into(), "{}".into())] };
         let got = mcp_launch(launch, w);
         assert_eq!(got.program, PathBuf::from("/ducky"));
