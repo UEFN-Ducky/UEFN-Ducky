@@ -223,17 +223,234 @@ fn exec(call: &SandboxCall) -> u8 {
     crate::sandbox::walls::helper::exec_main(&helper_args(call))
 }
 
-/// The handler each role runs in this build.
-/// ponytail: three roles answer [`EXIT_UNAVAILABLE`] until their owners land an entry:
-/// - `Check`: `sandbox::check::handle`, once `sandbox/mod.rs` declares `pub mod check;`.
-/// - `RemoveVm`: a `sandbox::vm::uninstall` entry that reads this PC's `Where` and `Blockers`
-///   (its refusal is the authorization check), once `vm.rs` declares `pub mod uninstall;`.
-/// - `Relay`: `sandbox::relay` keeps its forwards inside the app and picks the way from the
-///   recorded network outcome (`relay::way`); no process entry exists for this word.
+/// The handler each role runs in this build. `Relay` has none (exit [`EXIT_UNAVAILABLE`]):
+/// `sandbox::relay` keeps its forwards inside the app and picks the way from the recorded
+/// network outcome (`relay::way`); no process entry exists for this word.
 pub fn sandbox_handler(role: SandboxRole) -> Option<SandboxHandler> {
     match role {
         SandboxRole::Exec => Some(exec),
-        SandboxRole::Relay | SandboxRole::Check | SandboxRole::RemoveVm => None,
+        SandboxRole::Check => Some(crate::sandbox::check::handle),
+        SandboxRole::RemoveVm => Some(remove_vm),
+        SandboxRole::Relay => None,
+    }
+}
+
+// ---- `--remove-sandbox-vm` ----------------------------------------------------------------
+
+/// One of Ducky's VM machines as this process read it. `containers` and `volumes` are only
+/// read while it already runs: nothing is started to look.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmState {
+    pub name: String,
+    pub running: bool,
+    pub containers: usize,
+    /// Ducky's saved-data volumes (`ducky-vol-*`).
+    pub volumes: Vec<String>,
+}
+
+/// What a fresh process reads about this PC's sandbox VM. `Err` is a fact it couldn't read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmFacts {
+    pub os: crate::sandbox::vm::uninstall::Os,
+    pub tools_root: std::path::PathBuf,
+    pub app_data: std::path::PathBuf,
+    pub lima_home: std::path::PathBuf,
+    pub machine: Result<Option<VmState>, String>,
+    pub k8s_machine: Result<Option<VmState>, String>,
+}
+
+/// The removal's `Where` and `Blockers` from `facts`. Never guesses towards removing: an
+/// unread fact makes `identity_unsure`, a stopped machine's data counts as unrecovered (it
+/// isn't started to check), and with no recovery check connected in this process every
+/// `ducky-vol-*` volume is unrecovered (`engine::recovery_ok(None, …)`).
+pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, crate::sandbox::vm::uninstall::Blockers) {
+    use crate::sandbox::vm::uninstall::{Blockers, Where};
+    let mut blockers = Blockers::default();
+    let mut name_of = |fact: &Result<Option<VmState>, String>, holds_data: bool| -> Option<String> {
+        let vm = match fact {
+            Err(_) => {
+                blockers.identity_unsure = true;
+                return None;
+            }
+            Ok(None) => return None,
+            Ok(Some(vm)) => vm,
+        };
+        if vm.running {
+            if vm.containers > 0 {
+                blockers.live.push(format!("{} running in {}", vm.containers, vm.name));
+            }
+            blockers.unrecovered.extend(vm.volumes.iter().cloned());
+        } else if holds_data {
+            blockers.unrecovered.push(format!("data in the stopped {} (Ducky doesn't start it to check)", vm.name));
+        }
+        Some(vm.name.clone())
+    };
+    let machine = name_of(&facts.machine, true);
+    let k8s_machine = name_of(&facts.k8s_machine, false);
+    let w = Where {
+        os: facts.os,
+        tools_root: facts.tools_root.clone(),
+        app_data: facts.app_data.clone(),
+        lima_home: facts.lima_home.clone(),
+        machine,
+        k8s_machine,
+        // ponytail: S6.17's verified Linux IDs aren't kept where a fresh process can read
+        // them, so nothing is removed by ID here; read them once S6.17 persists them.
+        owned: Vec::new(),
+        // The store and the recovery archives (`sandbox::backup` writes under `vm/backups`).
+        keep: vec![facts.app_data.join("ducky.db"), facts.app_data.join("vm").join("backups")],
+    };
+    (w, blockers)
+}
+
+/// Run an engine program and answer its stdout; no window, no stdin.
+fn read_program(program: &std::path::Path, args: &[&str], env: &[(String, String)]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).envs(env.iter().cloned()).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().map_err(|e| format!("{}: {e}", program.display()))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!("{} {}: {}", program.display(), args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// A kept machine-name file: absent is no machine; unreadable or empty is an unread fact.
+fn kept_name(file: &std::path::Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(file) {
+        Ok(text) if !text.trim().is_empty() => Ok(Some(text.trim().to_string())),
+        Ok(_) => Err(format!("{} is empty", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
+
+/// Running containers in a `podman ps --format json` answer.
+fn running_containers(json: &str) -> Result<usize, String> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(json.trim()).map_err(|e| format!("podman ps: {e}"))?;
+    Ok(list.iter().filter(|c| c["State"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("running"))).count())
+}
+
+/// Ducky's saved-data volumes in a `podman volume ls --format json` answer.
+fn ducky_volumes(json: &str) -> Result<Vec<String>, String> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(json.trim()).map_err(|e| format!("podman volume ls: {e}"))?;
+    Ok(list.iter().filter_map(|v| v["Name"].as_str()).filter(|n| n.starts_with("ducky-vol-")).map(String::from).collect())
+}
+
+/// Whether a `podman machine inspect` answer says running.
+fn inspect_running(json: &str) -> Result<bool, String> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(json.trim()).map_err(|e| format!("podman machine inspect: {e}"))?;
+    let state = list.first().and_then(|m| m["State"].as_str()).ok_or("podman machine inspect: no State")?;
+    Ok(state.eq_ignore_ascii_case("running"))
+}
+
+/// A Podman machine (Windows): its state, and while it runs its containers and volumes.
+/// A kept name the engine doesn't know is an unread fact, not "gone".
+fn podman_vm(podman: &std::path::Path, env: &[(String, String)], name: Result<Option<String>, String>) -> Result<Option<VmState>, String> {
+    let Some(name) = name? else { return Ok(None) };
+    let running = inspect_running(&read_program(podman, &["machine", "inspect", &name], env)?)?;
+    let mut vm = VmState { name, running, containers: 0, volumes: Vec::new() };
+    if running {
+        vm.containers = running_containers(&read_program(podman, &["--connection", &vm.name, "ps", "--format", "json"], env)?)?;
+        vm.volumes = ducky_volumes(&read_program(podman, &["--connection", &vm.name, "volume", "ls", "--format", "json"], env)?)?;
+    }
+    Ok(Some(vm))
+}
+
+/// A Lima instance (macOS), when its folder is there.
+fn lima_vm(limactl: &std::path::Path, env: &[(String, String)], lima_home: &std::path::Path, name: &str) -> Result<Option<VmState>, String> {
+    if !lima_home.join(name).is_dir() {
+        return Ok(None);
+    }
+    let listed = read_program(limactl, &["list", "--json", name], env)?;
+    let row: serde_json::Value = serde_json::from_str(listed.lines().next().unwrap_or("").trim()).map_err(|e| format!("limactl list: {e}"))?;
+    let running = row["status"].as_str().ok_or("limactl list: no status")?.eq_ignore_ascii_case("running");
+    let mut vm = VmState { name: name.to_string(), running, containers: 0, volumes: Vec::new() };
+    if running {
+        vm.containers = running_containers(&read_program(limactl, &["shell", name, "podman", "ps", "--format", "json"], env)?)?;
+        vm.volumes = ducky_volumes(&read_program(limactl, &["shell", name, "podman", "volume", "ls", "--format", "json"], env)?)?;
+    }
+    Ok(Some(vm))
+}
+
+/// Read this PC's facts without starting anything.
+fn read_vm_facts() -> VmFacts {
+    use crate::sandbox::vm::uninstall::Os;
+    let app_data = crate::app_data_dir();
+    let tools_root = crate::sandbox::paths::tools_root();
+    // `vm::macos::lima_home`.
+    let lima_home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(".ducky-lima");
+    let os = if cfg!(windows) {
+        Os::Windows
+    } else if cfg!(target_os = "macos") {
+        Os::MacOs
+    } else {
+        Os::Linux
+    };
+    let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let (machine, k8s_machine) = match os {
+        Os::Windows => {
+            let podman = tools_root.join("podman").join("podman.exe");
+            // As `uninstall::plan` removes it.
+            let home = s(&app_data.join("podman"));
+            let env = vec![("XDG_CONFIG_HOME".to_string(), home.clone()), ("XDG_DATA_HOME".to_string(), home)];
+            let k8s = app_data.join("vm").join("k8s");
+            let k8s_env: Vec<(String, String)> =
+                [("USERPROFILE", "home"), ("HOME", "home"), ("XDG_DATA_HOME", "data"), ("APPDATA", "appdata")].iter().map(|(k, sub)| (k.to_string(), s(&k8s.join(sub)))).collect();
+            // The names `vm::windows::machine_name` / `vm::cluster::machine_name` keep; read, never
+            // made (those functions write a new name when none is kept).
+            let main = podman_vm(&podman, &env, kept_name(&app_data.join("vm").join("podman").join("machine-name")));
+            (main, podman_vm(&podman, &k8s_env, kept_name(&k8s.join("machine-name"))))
+        }
+        Os::MacOs => {
+            let limactl = tools_root.join("lima").join("bin").join("limactl");
+            let env = vec![("LIMA_HOME".to_string(), s(&lima_home))];
+            #[cfg(target_os = "macos")]
+            let name = crate::sandbox::vm::engine::machine_name(&app_data);
+            #[cfg(not(target_os = "macos"))]
+            let name = String::new();
+            (lima_vm(&limactl, &env, &lima_home, &name), lima_vm(&limactl, &env, &lima_home, "ducky-k8s"))
+        }
+        // No machine: the engine is the host's own Podman.
+        Os::Linux => (Ok(None), Ok(None)),
+    };
+    VmFacts { os, tools_root, app_data, lima_home, machine, k8s_machine }
+}
+
+/// `--remove-sandbox-vm`: remove Ducky's sandbox VM unless something stands in the way. Prints
+/// why it stayed or what went; exit 0 removed, 1 refused or partly failed.
+fn remove_vm(_call: &SandboxCall) -> u8 {
+    use crate::sandbox::vm::uninstall;
+    let facts = read_vm_facts();
+    for fact in [&facts.machine, &facts.k8s_machine] {
+        if let Err(why) = fact {
+            println!("Ducky couldn't read: {why}");
+        }
+    }
+    let (w, blockers) = vm_removal(&facts);
+    match uninstall::remove_everything(&w, &blockers, uninstall::run_program, |dir| std::fs::remove_dir_all(dir)) {
+        Err(why) => {
+            println!("The sandbox VM stayed: {why}");
+            1
+        }
+        Ok(removed) => {
+            for line in &removed.done {
+                println!("removed: {line}");
+            }
+            for line in &removed.failed {
+                println!("failed: {line}");
+            }
+            if removed.ok() {
+                0
+            } else {
+                1
+            }
+        }
     }
 }
 
@@ -476,14 +693,12 @@ mod tests {
 
     #[test]
     fn each_role_dispatches_to_its_handler_or_answers_unavailable() {
-        assert!(sandbox_handler(SandboxRole::Exec).is_some(), "the helper is attached");
-        // Unsupported relay and the roles whose entries aren't compiled yet: no handler, exit 69.
-        for role in [SandboxRole::Relay, SandboxRole::Check, SandboxRole::RemoveVm] {
-            assert!(sandbox_handler(role).is_none(), "{role:?}");
+        for role in [SandboxRole::Exec, SandboxRole::Check, SandboxRole::RemoveVm] {
+            assert!(sandbox_handler(role).is_some(), "{role:?} is attached");
         }
+        // Unsupported relay: no process entry, exit 69.
+        assert!(sandbox_handler(SandboxRole::Relay).is_none());
         assert_eq!(dispatch_sandbox(&words(&["sandbox-relay", "--spec", "r.json"]), sandbox_handler), EXIT_UNAVAILABLE);
-        assert_eq!(dispatch_sandbox(&words(&["sandbox-check"]), sandbox_handler), EXIT_UNAVAILABLE);
-        assert_eq!(dispatch_sandbox(&words(&[REMOVE_SANDBOX_VM]), sandbox_handler), EXIT_UNAVAILABLE, "denied: nothing removed without its owner's checks");
         // The table picks per role.
         fn exec_seen(call: &SandboxCall) -> u8 {
             if call.role == SandboxRole::Exec && call.program == ["git"] { 3 } else { 99 }
@@ -492,5 +707,108 @@ mod tests {
         assert_eq!(dispatch_sandbox(&words(&["sandbox-exec", "--", "git"]), table), 3);
         assert_eq!(dispatch_sandbox(&words(&["sandbox-check"]), table), EXIT_UNAVAILABLE);
         assert_eq!(dispatch_sandbox(&words(&["sandbox-check"]), |_| Some(ok_handler as SandboxHandler)), 7);
+    }
+
+    #[test]
+    fn check_dispatches_to_its_handler() {
+        let attached = sandbox_handler(SandboxRole::Check).map(|h| h as usize);
+        assert_eq!(attached, Some(crate::sandbox::check::handle as SandboxHandler as usize));
+        assert_eq!(sandbox_handler(SandboxRole::RemoveVm).map(|h| h as usize), Some(remove_vm as SandboxHandler as usize));
+    }
+
+    use crate::sandbox::vm::uninstall::{self, Os};
+    use std::path::PathBuf;
+
+    fn vm(name: &str, running: bool, containers: usize, volumes: &[&str]) -> Result<Option<VmState>, String> {
+        Ok(Some(VmState { name: name.into(), running, containers, volumes: words(volumes) }))
+    }
+
+    fn win_facts(machine: Result<Option<VmState>, String>, k8s_machine: Result<Option<VmState>, String>) -> VmFacts {
+        VmFacts {
+            os: Os::Windows,
+            tools_root: PathBuf::from("C:/D/tools/sandbox"),
+            app_data: PathBuf::from("C:/D"),
+            lima_home: PathBuf::from("C:/u/.ducky-lima"),
+            machine,
+            k8s_machine,
+        }
+    }
+
+    /// `remove_everything` with these facts: what it ran, or why it refused.
+    fn removal(facts: &VmFacts) -> (Result<uninstall::Removed, String>, Vec<String>) {
+        let (w, b) = vm_removal(facts);
+        let ran = std::cell::RefCell::new(Vec::new());
+        let got = uninstall::remove_everything(
+            &w,
+            &b,
+            |p, a, _| {
+                ran.borrow_mut().push(format!("{} {}", p.display(), a.join(" ")));
+                Ok(())
+            },
+            |d| {
+                ran.borrow_mut().push(format!("rm {}", d.display()));
+                Ok(())
+            },
+        );
+        (got, ran.into_inner())
+    }
+
+    #[test]
+    fn an_unreadable_fact_refuses_the_removal() {
+        for facts in [
+            win_facts(Err("C:/D/vm/podman/machine-name: access denied".into()), Ok(None)),
+            win_facts(Ok(None), Err("podman machine inspect: no such machine".into())),
+        ] {
+            let (_, b) = vm_removal(&facts);
+            assert!(b.identity_unsure, "{facts:?}");
+            let (got, ran) = removal(&facts);
+            assert!(got.is_err() && ran.is_empty(), "never guesses towards removing: {got:?} {ran:?}");
+        }
+        // A VM sandbox running: live work, so the VM stays and the reason says so.
+        let (got, ran) = removal(&win_facts(vm("ducky-0123456789ab", true, 2, &[]), Ok(None)));
+        assert!(got.unwrap_err().contains("Sandbox work is running (2 running in ducky-0123456789ab)") && ran.is_empty());
+        // Saved data with no recovery check in this process, or in a stopped VM it won't start.
+        let (_, b) = vm_removal(&win_facts(vm("ducky-0123456789ab", true, 0, &["ducky-vol-chat1.db"]), Ok(None)));
+        assert_eq!(b.unrecovered, words(&["ducky-vol-chat1.db"]));
+        let (got, ran) = removal(&win_facts(vm("ducky-0123456789ab", false, 0, &[]), Ok(None)));
+        assert!(got.unwrap_err().contains("stopped ducky-0123456789ab") && ran.is_empty());
+        // A running cluster is live; a stopped one holds no saved data.
+        assert_eq!(vm_removal(&win_facts(Ok(None), vm("uefn-ducky-1a2b3c4d-k8s", true, 1, &[]))).1.live, words(&["1 running in uefn-ducky-1a2b3c4d-k8s"]));
+        assert_eq!(vm_removal(&win_facts(Ok(None), vm("uefn-ducky-1a2b3c4d-k8s", false, 0, &[]))).1, uninstall::Blockers::default());
+    }
+
+    #[test]
+    fn remove_vm_builds_where_from_this_pc() {
+        let facts = win_facts(vm("ducky-0123456789ab", true, 0, &["other-volume"]), vm("uefn-ducky-1a2b3c4d-k8s", false, 0, &[]));
+        let (w, b) = vm_removal(&facts);
+        assert_eq!(b, uninstall::Blockers::default(), "running, idle, no Ducky volumes: nothing in the way");
+        assert_eq!((w.os, &w.tools_root, &w.app_data, &w.lima_home), (Os::Windows, &facts.tools_root, &facts.app_data, &facts.lima_home));
+        assert_eq!((w.machine.as_deref(), w.k8s_machine.as_deref()), (Some("ducky-0123456789ab"), Some("uefn-ducky-1a2b3c4d-k8s")));
+        assert!(w.owned.is_empty());
+        assert_eq!(w.keep, vec![PathBuf::from("C:/D/ducky.db"), PathBuf::from("C:/D/vm/backups")]);
+        let (got, ran) = removal(&facts);
+        assert!(got.unwrap().ok());
+        assert!(ran.iter().any(|r| r.ends_with("machine rm -f ducky-0123456789ab")) && ran.iter().any(|r| r.ends_with("machine rm -f uefn-ducky-1a2b3c4d-k8s")), "{ran:?}");
+        // Nothing made: no machine to remove, only Ducky's own engine folders.
+        let (w, b) = vm_removal(&win_facts(Ok(None), Ok(None)));
+        assert_eq!((w.machine, w.k8s_machine, b), (None, None, uninstall::Blockers::default()));
+    }
+
+    #[test]
+    fn engine_answers_are_read_strictly() {
+        assert_eq!(running_containers(r#"[{"State":"running"},{"State":"exited"},{}]"#), Ok(2));
+        assert!(running_containers("Error: not json").is_err());
+        assert_eq!(ducky_volumes(r#"[{"Name":"ducky-vol-a"},{"Name":"theirs"}]"#), Ok(words(&["ducky-vol-a"])));
+        assert_eq!(inspect_running(r#"[{"State":"running"}]"#), Ok(true));
+        assert_eq!(inspect_running(r#"[{"State":"stopped"}]"#), Ok(false));
+        assert!(inspect_running("[]").is_err(), "no state is an unread fact");
+        let dir = std::env::temp_dir().join(format!("ducky-cli-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(kept_name(&dir.join("absent")), Ok(None));
+        std::fs::write(dir.join("empty"), " \n").unwrap();
+        assert!(kept_name(&dir.join("empty")).is_err());
+        std::fs::write(dir.join("name"), "uefn-ducky-1a2b3c4d\n").unwrap();
+        assert_eq!(kept_name(&dir.join("name")), Ok(Some("uefn-ducky-1a2b3c4d".into())));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
