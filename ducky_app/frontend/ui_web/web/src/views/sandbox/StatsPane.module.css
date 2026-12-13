@@ -1,0 +1,84 @@
+.pane {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.totals,
+.note {
+  color: var(--muted, var(--fg));
+  font-size: 0.9em;
+}
+
+.sort {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  align-self: flex-end;
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 12px;
+}
+
+.pane > .list {
+  padding-left: 0;
+}
+
+.name {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.meter {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.85em;
+  color: var(--muted, var(--fg));
+}
+
+.meterText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bar {
+  display: block;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border, rgba(127, 127, 127, 0.25));
+  overflow: hidden;
+}
+
+.fill {
+  display: block;
+  height: 100%;
+}
+
+.ok {
+  background: var(--green);
+}
+
+.warn {
+  background: var(--amber);
+}
+
+.high {
+  background: var(--red);
+}
+
+.stats {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
