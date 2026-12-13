@@ -259,6 +259,12 @@ fn walls_off(_: &Path, _: &[String], _: &[String], _: &Path) -> Option<Result<Wr
     None
 }
 
+/// A VM PC's walls answer `IN_THE_VM` when the box lookup gave nothing: the chat's box is
+/// still starting or its start failed. Say that and what to do; any other fix as it is.
+fn box_not_ready_or(fix: String) -> String {
+    if fix == super::walls::wrapper::IN_THE_VM { vm_apps::BOX_NOT_READY.to_string() } else { fix }
+}
+
 /// The helper's pid file for a program logging to `log` (`logs/<log name>.pid`).
 fn pid_file(log: &Path) -> PathBuf {
     let mut name = log.as_os_str().to_owned();
@@ -465,7 +471,7 @@ fn start_with(walls: Walls, vm: VmFor, conv_id: &str, name: &str, argv: Vec<Stri
             wrapped = match walls(cwd, &argv, &env_keep, &pidfile) {
                 None => None,
                 Some(Ok(wrap)) => Some(wrap),
-                Some(Err(fix)) => return Err(fix),
+                Some(Err(fix)) => return Err(box_not_ready_or(fix)),
             };
             command_for(&argv, cwd, env, wrapped.as_ref())
         }
@@ -1155,6 +1161,36 @@ mod tests {
         // Parallel tests run apps named "app" in this chat too: any of them may take it.
         assert_eq!(set_caps_of("walls-test", "app", 1024, 0.0), Some(cfg!(windows)));
         assert_eq!(set_caps_of("walls-test", "nope", 1024, 0.0), None);
+        cleanup(&prog, &log, None);
+    }
+
+    fn vm_walls(_: &Path, _: &[String], _: &[String], _: &Path) -> Option<Result<Wrap, String>> {
+        Some(Err(super::super::walls::wrapper::IN_THE_VM.into()))
+    }
+
+    fn other_fix(_: &Path, _: &[String], _: &[String], _: &Path) -> Option<Result<Wrap, String>> {
+        Some(Err("Turn on virtualization.".into()))
+    }
+
+    #[test]
+    fn a_box_that_is_not_ready_says_so_and_starts_nothing() {
+        let dir = std::env::temp_dir();
+        let before = of("box-not-ready").len();
+        let refused = start_with(vm_walls, |_| None, "box-not-ready", "app", argv(&["python3"]), &dir, &BTreeMap::new(), dir.join("box-not-ready.log"), Map::new(), 0);
+        let said = refused.err().expect("refused");
+        assert_eq!(said, vm_apps::BOX_NOT_READY);
+        assert!(said.contains("sandbox_status") && said.contains("try again"), "it says what to do");
+        assert_ne!(said, super::super::walls::wrapper::IN_THE_VM);
+        assert_eq!(of("box-not-ready").len(), before, "nothing started outside the box");
+    }
+
+    #[test]
+    fn native_walls_keep_their_own_path() {
+        let dir = std::env::temp_dir();
+        let refused = start_with(other_fix, |_| None, "native-walls", "app", argv(&["python3"]), &dir, &BTreeMap::new(), dir.join("native-walls.log"), Map::new(), 0);
+        assert_eq!(refused.err().as_deref(), Some("Turn on virtualization."), "another fix is passed on as it is");
+        let (prog, log) = walled_program(&argv(&["app"]));
+        assert!(prog.alive() && prog.pidfile.is_some(), "native walls still start through the helper");
         cleanup(&prog, &log, None);
     }
 

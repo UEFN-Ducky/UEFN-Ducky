@@ -40,6 +40,10 @@ pub fn vm_for() -> VmFor {
     VM.get().copied().unwrap_or(no_vm)
 }
 
+/// A VM PC whose chat box isn't there (still starting, or its start failed): nothing runs
+/// outside the box, and the agent learns what to do.
+pub const BOX_NOT_READY: &str = "This sandbox's Linux box isn't ready yet: it is still starting, or its start failed. Try again in a moment; sandbox_status shows the box's state.";
+
 pub const LINUX_HINT: &str = "This sandbox is a Linux VM: start the app with a Linux program (node, python3, …).";
 
 /// `host` inside the box: the same place under `box_root`, `/`-separated.
