@@ -226,6 +226,8 @@ pub const SERVED: &[&str] = &[
     "sandbox_registry_revoke",
     "sandbox_container_create",
     "sandbox_compose_services",
+    "sandbox_compose_preview",
+    "sandbox_compose_apply",
     "sandbox_network_join",
     "sandbox_network_leave",
     "sandbox_processes",
@@ -286,8 +288,6 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_build_cancel", "no build cancel function (sandbox/builds.rs)"),
     ("sandbox_build_watch", "no build progress reader (sandbox/builds.rs)"),
     ("sandbox_kube_overview", "no cluster overview function (sandbox/vm/cluster.rs)"),
-    ("sandbox_compose_preview", "nothing builds compose_preview::Request and Facts (sandbox/compose_preview.rs)"),
-    ("sandbox_compose_apply", "connect_compose is not called; nothing rebuilds a preview's Request and Facts (sandbox/mod.rs, sandbox/compose_preview.rs)"),
     ("sandbox_service_publish", "no loopback publish for a running service's port (sandbox/local_servers.rs or sandbox/vm/networks.rs)"),
     ("sandbox_storage_usage", "no panel adapter over storage::inventory (sandbox/storage.rs)"),
     ("sandbox_storage_preview", "no panel adapter over storage.rs cleanup preview (sandbox/storage.rs)"),
@@ -449,18 +449,9 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 .await
                 .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
-            "sandbox_compose_apply" => {
-                let hooks = *COMPOSE_HOOKS.read().unwrap_or_else(|poison| poison.into_inner());
-                match hooks {
-                    // confirm reads and writes the revision file, start queues jobs: off the async threads.
-                    Some(hooks) => tokio::task::spawn_blocking(move || apply_answer(&hooks, &args)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
-                    None => {
-                        let mut out = unsupported(name);
-                        out["fix"] = "Applying a compose preview comes with a newer Ducky; nothing was started.".into();
-                        out
-                    }
-                }
-            }
+            // Both read and write revision files and run compose or queue jobs: off the async threads.
+            "sandbox_compose_preview" => tokio::task::spawn_blocking(move || compose_preview_live(&args)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
+            "sandbox_compose_apply" => tokio::task::spawn_blocking(move || compose_apply_live(&args)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
             "sandbox_service_publish" => {
                 // No function on main opens a running service's port on this PC's loopback.
                 let mut out = unsupported(name);
@@ -856,46 +847,208 @@ fn create_answer(args: &Fields) -> Value {
     }
 }
 
-// ── the Projects page: compose apply and the service list ─────────────────────────
+// ── the Projects page: compose preview, apply and the service list ────────────────
 
-/// What `sandbox_compose_apply` needs from the compose owner.
-#[derive(Clone, Copy)]
-pub struct ComposeHooks {
-    /// `compose_preview::confirm` for the preview `token` names, its `Request` and `Facts`
-    /// rebuilt for the asking chat: the checked spec, or why it is stale.
-    pub confirm: fn(&str, &Fields) -> Result<Value, String>,
-    /// Start the checked spec's jobs (through `project_services::submit`, as
-    /// `sandbox_service_action` does): the answer, or the failed service's `ApplyFailure`.
-    pub start: fn(Value, &Fields) -> Result<Value, Value>,
+use crate::sandbox::compose_preview;
+use crate::sandbox::project_services::{Change, Input, Verb};
+use crate::sandbox::vm::{Generation, OwnerKey};
+
+/// One preview's inputs, kept by its token so apply rebuilds the same `Request`.
+#[derive(Clone, Debug)]
+struct Kept {
+    chat: String,
+    project: String,
+    root: PathBuf,
+    files: Vec<PathBuf>,
+    profiles: Vec<String>,
+    /// (service, plan action) for each service the preview changes.
+    changed: Vec<(String, &'static str)>,
+    expires: u64,
 }
 
-static COMPOSE_HOOKS: RwLock<Option<ComposeHooks>> = RwLock::new(None);
+type KeptStore = std::sync::Mutex<Vec<(String, Kept)>>;
 
-/// Connects compose apply; until then `sandbox_compose_apply` answers `unsupported`.
-pub fn connect_compose(hooks: ComposeHooks) {
-    *COMPOSE_HOOKS.write().unwrap_or_else(|poison| poison.into_inner()) = Some(hooks);
+static KEPT: KeptStore = std::sync::Mutex::new(Vec::new());
+
+/// Previews kept per chat; a newer one drops the oldest.
+const KEPT_PER_CHAT: usize = 4;
+
+fn keep(store: &KeptStore, token: &str, kept: Kept, now: u64) {
+    let mut all = store.lock().unwrap_or_else(|poison| poison.into_inner());
+    all.retain(|(t, k)| k.expires >= now && t != token);
+    let chat = kept.chat.clone();
+    all.push((token.to_string(), kept));
+    while all.iter().filter(|(_, k)| k.chat == chat).count() > KEPT_PER_CHAT {
+        if let Some(i) = all.iter().position(|(_, k)| k.chat == chat) {
+            all.remove(i);
+        }
+    }
 }
 
-/// `sandbox_compose_apply(token)`: `ApplyResult`. Only a preview `confirm` accepts starts
-/// anything; an expired, unknown, used or changed one is `{stale: true}` with "Preview again."
-fn apply_answer(hooks: &ComposeHooks, args: &Fields) -> Value {
+/// The inputs kept for `token`, dropped on use; an expired one is gone.
+fn take(store: &KeptStore, token: &str, now: u64) -> Option<Kept> {
+    let mut all = store.lock().unwrap_or_else(|poison| poison.into_inner());
+    let i = all.iter().position(|(t, _)| t == token)?;
+    let (_, kept) = all.remove(i);
+    (kept.expires >= now).then_some(kept)
+}
+
+/// Where preview revisions live: Ducky's own stack state, outside every sandbox.
+fn compose_dir() -> PathBuf {
+    crate::sandbox::vm::stacks::default_root().join("previews")
+}
+
+/// The page's compose files as paths inside `root`. One outside it (another chat's
+/// sandbox, a `..` step) is refused before compose ever reads it.
+fn compose_files(root: &Path, names: &[String]) -> Result<Vec<PathBuf>, Value> {
+    use crate::sandbox::paths::norm;
+    if names.is_empty() {
+        return Err(refusal("invalid", "Pick a compose file; nothing was read.".into(), None));
+    }
+    let inside = norm(root);
+    names
+        .iter()
+        .map(|name| {
+            let path = Path::new(name);
+            let full = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+            if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) || !norm(&full).starts_with(&inside) {
+                return Err(refusal("forbidden", format!("{name} is outside this chat's sandbox; nothing was read."), None));
+            }
+            Ok(full)
+        })
+        .collect()
+}
+
+/// `sandbox_compose_preview(inputs)`: the files are checked to sit in `root`, resolved,
+/// then planned by `compose_preview::preview`. A clean preview's inputs are kept by its
+/// token (`token` in the answer) for apply.
+#[allow(clippy::too_many_arguments)]
+fn preview_with(chat: &str, root: &Path, inputs: &Value, dir: &Path, store: &KeptStore, now: u64, resolve: impl FnOnce(&Path, &str) -> Result<String, String>, facts: impl FnOnce(&str) -> compose_preview::Facts) -> Value {
+    let strings = |key: &str| -> Vec<String> { inputs.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() };
+    let files = match compose_files(root, &strings("files")) {
+        Ok(files) => files,
+        Err(refused) => return refused,
+    };
+    let profiles = strings("profiles");
+    let folder = files[0].parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // ponytail: compose resolves the base file; override files are read and fingerprinted by preview, not merged into the model.
+    let resolved: Value = match resolve(&files[0], &folder).and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string())) {
+        Ok(model) => model,
+        Err(error) => return refusal("invalid", error, None),
+    };
+    let project = resolved.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(&folder).to_string();
+    let facts = facts(&project);
+    let req = compose_preview::Request { owner: chat, root, files: &files, profiles: &profiles, env: &[], resolved: &resolved, joined: &[] };
+    let preview = compose_preview::preview(&req, &facts, dir, now);
+    let mut out = compose_preview::result(&preview);
+    if let Some(id) = &preview.id {
+        let changed = preview.services.iter().filter(|s| s.action != "unchanged").map(|s| (s.name.clone(), s.action)).collect();
+        keep(store, id, Kept { chat: chat.to_string(), project, root: root.to_path_buf(), files, profiles, changed, expires: preview.expires_at }, now);
+        out["token"] = id.clone().into();
+    }
+    out
+}
+
+/// `sandbox_compose_apply(token)`: `ApplyResult`. `compose_preview::confirm` rechecks the
+/// kept inputs; then each changed service goes through the checked path (`submit`). An
+/// unknown, expired, used or changed preview starts nothing: `{stale: true}`, "Preview again."
+fn apply_with(args: &Fields, dir: &Path, store: &KeptStore, now: u64, facts: impl FnOnce(&Kept) -> compose_preview::Facts, generation: impl Fn(&OwnerKey, &str) -> Result<Generation, String>, mut submit: impl FnMut(Change) -> Result<Value, String>) -> Value {
     let stale = |error: String| {
         let mut out = refusal("stale_generation", error, Some("Preview again."));
         out["stale"] = true.into();
         out
     };
     let token = pick(args, "token");
-    if token.trim().is_empty() {
-        return stale("No preview to apply; nothing was started.".into());
+    let Some(kept) = take(store, &token, now) else {
+        return stale("That preview is unknown or expired; nothing was started.".into());
+    };
+    let asking = asking_chat(args);
+    if !asking.is_empty() && asking != kept.chat {
+        return stale("That preview belongs to another chat; nothing was started.".into());
     }
-    let checked = match (hooks.confirm)(&token, args) {
+    let req = compose_preview::Request { owner: &kept.chat, root: &kept.root, files: &kept.files, profiles: &kept.profiles, env: &[], resolved: &Value::Null, joined: &[] };
+    let checked = match compose_preview::confirm(dir, &token, &req, &facts(&kept), now) {
         Ok(checked) => checked,
         Err(error) => return stale(error),
     };
-    match (hooks.start)(checked, args) {
-        Ok(out) => ok(out),
-        Err(failure) => json!({"ok": false, "stale": false, "failure": failure}),
+    let folder = kept.files[0].parent().map_or_else(|| kept.root.clone(), Path::to_path_buf);
+    let owner = OwnerKey::new(kept.chat.clone(), kept.project.clone());
+    let mut jobs = Vec::new();
+    for (service, action) in &kept.changed {
+        let verb = match *action {
+            "create" => Verb::Up,
+            "replace" => Verb::Update,
+            _ => Verb::Down,
+        };
+        let input = if verb == Verb::Down { Input::None } else { Input::Compose { model: checked.clone(), root: folder.clone(), joined: Vec::new() } };
+        // `confirm` just checked the running services, so the generation now is the one seen.
+        let started = generation(&owner, service).and_then(|seen| {
+            submit(Change { request: format!("{token}/{service}"), owner: owner.clone(), resource: service.clone(), seen, verb, args: Vec::new(), input, grant: None, last_good: None, temps: Vec::new() })
+        });
+        match started {
+            Ok(job) => jobs.push(job),
+            Err(message) => return json!({"ok": false, "stale": false, "failure": {"service": service, "message": message, "irreversible": []}, "jobs": jobs}),
+        }
     }
+    json!({"ok": true, "jobs": jobs})
+}
+
+/// The `Facts` a preview and its apply both read, built the same way both times: the
+/// inventory's cached services, the project's volumes from the one store, the VM's arch.
+fn live_facts(chat: &str, project: &str, root: &Path) -> compose_preview::Facts {
+    use crate::sandbox::{containers, inventory, vm::stacks::project_name};
+    let labels = [project.to_string(), project_name(chat, project)];
+    let current = inventory::services()
+        .into_iter()
+        .filter(|s| s.owner == chat && labels.contains(&s.project))
+        .map(|s| (s.service, compose_preview::Running { hash: s.revision, image_id: Some(s.image).filter(|i| !i.is_empty()), ports: s.ports }))
+        .collect();
+    let volumes = containers::with_live(chat, project, root, |ctx| ctx.volumes.list(chat).into_iter().filter(|v| v.key.project == project).map(|v| v.key.name).collect()).unwrap_or_default();
+    compose_preview::Facts {
+        arch: if std::env::consts::ARCH == "aarch64" { "arm64" } else { "amd64" }.into(),
+        current,
+        volumes,
+        // ponytail: free room isn't measured here; the containers budget and the watchdog hold the caps.
+        free_disk_mb: u64::MAX,
+        free_memory_mb: u64::MAX,
+        free_cpus: f64::MAX,
+        ..Default::default()
+    }
+}
+
+fn compose_preview_live(args: &Fields) -> Value {
+    use crate::sandbox::{paths, vm::stacks};
+    let chat = asking_chat(args);
+    if chat.is_empty() {
+        return refusal("invalid", "The Compose page didn't say which chat it is; nothing was read.".into(), None);
+    }
+    let root = match paths::sandbox_dir(&chat, false) {
+        Ok(dir) => dir,
+        Err(error) => return refusal("invalid", error, None),
+    };
+    // Reads state only: a sleeping VM stays asleep and the preview answers `disconnected`.
+    let runner = match stacks::live_runner(&chat) {
+        Ok(runner) => runner,
+        Err(error) => return refusal("disconnected", error, Some("Start Ducky's VM from the Sandbox tab, then preview again.")),
+    };
+    let inputs = args.get("inputs").cloned().unwrap_or_else(|| Value::Object(args.clone()));
+    let facts_root = root.clone();
+    preview_with(&chat, &root, &inputs, &compose_dir(), &KEPT, compose_preview::now_secs(), |file, project| stacks::Runner::resolve(&runner, file, project), |project| {
+        live_facts(&chat, project, &facts_root)
+    })
+}
+
+fn compose_apply_live(args: &Fields) -> Value {
+    use crate::sandbox::project_services;
+    apply_with(
+        args,
+        &compose_dir(),
+        &KEPT,
+        compose_preview::now_secs(),
+        |kept| live_facts(&kept.chat, &kept.project, &kept.root),
+        |owner, service| project_services::Checks::generation(project_services::checks(), owner, service),
+        |change| project_services::submit(project_services::operations(), project_services::checks(), change),
+    )
 }
 
 /// `sandbox_compose_services()`: `{services: ServiceState[]}` from the inventory's cache (no
@@ -2015,53 +2168,71 @@ mod tests {
 
     // ── the Projects page ──
 
-    static STARTED: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
-
-    /// Token `p1` is the one live preview (web changed, db unchanged); it is used once.
-    fn compose_hooks() -> ComposeHooks {
-        fn confirm(token: &str, _: &Fields) -> Result<Value, String> {
-            static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            match token {
-                "p1" if !USED.swap(true, std::sync::atomic::Ordering::SeqCst) => Ok(json!({"project": "shop", "recreate": ["web"]})),
-                "p1" => Err("this preview was already applied: preview again".into()),
-                "old" => Err("the preview expired: preview again".into()),
-                _ => Err(format!("not a revision id: {token}")),
-            }
-        }
-        fn start(checked: Value, _: &Fields) -> Result<Value, Value> {
-            STARTED.lock().unwrap().push(checked);
-            Ok(json!({"jobs": 1}))
-        }
-        ComposeHooks { confirm, start }
-    }
-
-    fn started() -> Vec<Value> {
-        STARTED.lock().unwrap().clone()
+    fn roomy() -> compose_preview::Facts {
+        compose_preview::Facts { arch: "amd64".into(), free_disk_mb: u64::MAX, free_memory_mb: u64::MAX, free_cpus: f64::MAX, ..Default::default() }
     }
 
     #[test]
-    fn an_apply_runs_only_the_confirmed_preview() {
-        let hooks = compose_hooks();
-        let out = apply_answer(&hooks, &fields(&[("token", json!("p1"))]));
-        assert_eq!(out["ok"], true, "{out}");
-        assert!(started().contains(&json!({"project": "shop", "recreate": ["web"]})), "only the checked spec runs");
-        let before = started().len();
-        let again = apply_answer(&hooks, &fields(&[("token", json!("p1"))]));
-        assert_eq!((again["ok"].clone(), again["stale"].clone(), again["fix"].clone()), (json!(false), json!(true), json!("Preview again.")), "{again}");
-        assert_eq!(started().len(), before, "a used token starts nothing");
+    fn a_preview_then_apply_starts_only_changed_services() {
+        let root = scratch("compose");
+        let dir = scratch("compose-revisions");
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        std::fs::write(root.join("work").join("compose.yaml"), "services:\n  web:\n    image: nginx:1.27\n  db:\n    image: postgres:16\n").unwrap();
+        let resolved = json!({"name": "work", "services": {"web": {"image": "nginx:1.27"}, "db": {"image": "postgres:16"}}}).to_string();
+        let inputs = json!({"files": ["work/compose.yaml"], "profiles": []});
+        let store = KeptStore::default();
+        // Nothing running: learn db's planned hash, then preview again with db running as planned.
+        let first = preview_with("chat-a", &root, &inputs, &dir, &store, 100, |_, _| Ok(resolved.clone()), |_| roomy());
+        let db = first["services"].as_array().and_then(|s| s.iter().find(|s| s["name"] == "db")).cloned().unwrap_or_else(|| panic!("{first}"));
+        let running = compose_preview::Facts {
+            current: [("db".to_string(), compose_preview::Running { hash: db["hash"].as_str().unwrap_or_default().into(), image_id: db["image_id"].as_str().map(String::from), ports: vec![] })].into(),
+            ..roomy()
+        };
+        let out = preview_with("chat-a", &root, &inputs, &dir, &store, 100, |_, _| Ok(resolved.clone()), |_| running.clone());
+        let token = out["token"].as_str().unwrap_or_else(|| panic!("{out}")).to_string();
+        let mut submitted = Vec::new();
+        let applied = apply_with(&fields(&[("token", json!(token))]), &dir, &store, 101, |_| running.clone(), |_, _| Ok(Generation(0)), |change| {
+            submitted.push((change.verb.word(), change.resource.clone(), matches!(change.input, Input::Compose { .. })));
+            Ok(json!({"job": change.resource}))
+        });
+        assert_eq!(applied["ok"], true, "{applied}");
+        assert_eq!(submitted, [("up", "web".to_string(), true)], "only the changed service starts");
+        let again = apply_with(&fields(&[("token", json!(token))]), &dir, &store, 102, |_| running.clone(), |_, _| Ok(Generation(0)), |_| panic!("a used token starts nothing"));
+        assert_eq!((again["stale"].clone(), again["fix"].clone()), (json!(true), json!("Preview again.")), "{again}");
+        // The production apply takes the one checked path.
+        assert!(include_str!("panel.rs").contains(&["|change| project_services::submit(project_services::operations(), ", "project_services::checks(), change)"].concat()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn an_expired_token_starts_nothing() {
-        fn never(_: Value, _: &Fields) -> Result<Value, Value> {
-            panic!("a stale preview starts nothing")
-        }
-        let hooks = ComposeHooks { start: never, ..compose_hooks() };
-        for token in ["old", "unknown", ""] {
-            let out = apply_answer(&hooks, &fields(&[("token", json!(token))]));
+    fn an_apply_with_an_unknown_token_is_stale() {
+        let dir = scratch("compose-stale");
+        let store = KeptStore::default();
+        let old = Kept { chat: "chat-a".into(), project: "shop".into(), root: dir.clone(), files: vec![dir.join("compose.yaml")], profiles: vec![], changed: vec![("web".into(), "create")], expires: 5 };
+        keep(&store, "old", old, 1);
+        for token in ["unknown", "", "old"] {
+            let out = apply_with(&fields(&[("token", json!(token))]), &dir, &store, 10, |_| roomy(), |_, _| Ok(Generation(0)), |_| panic!("a stale preview starts nothing"));
             assert_eq!(out["stale"], true, "{token}: {out}");
             assert_eq!(out["fix"], "Preview again.");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_preview_of_another_chats_file_is_refused() {
+        let base = scratch("compose-chats");
+        let (mine, theirs) = (base.join("chat-a"), base.join("chat-b"));
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("compose.yaml"), "services: {}\n").unwrap();
+        let store = KeptStore::default();
+        for file in [theirs.join("compose.yaml").to_string_lossy().into_owned(), "../chat-b/compose.yaml".to_string()] {
+            let out = preview_with("chat-a", &mine, &json!({"files": [file]}), &base, &store, 1, |_, _| panic!("compose never reads another chat's file"), |_| panic!("no facts for a refused file"));
+            assert_eq!(out["code"], "forbidden", "{file}: {out}");
+        }
+        assert!(store.lock().unwrap().is_empty(), "nothing is kept");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2092,7 +2263,7 @@ mod tests {
         }
         let mut services = Services::empty();
         services.set(Service::Compose, spy);
-        for name in ["sandbox_compose_apply", "sandbox_compose_services", "sandbox_service_publish"] {
+        for name in ["sandbox_compose_preview", "sandbox_compose_apply", "sandbox_compose_services", "sandbox_service_publish"] {
             let out = call_in(&services, api(), name, fields(&[("token", json!("p1"))]), Caller::Remote).await;
             assert_eq!(out["code"], "forbidden", "{name}: {out}");
         }
