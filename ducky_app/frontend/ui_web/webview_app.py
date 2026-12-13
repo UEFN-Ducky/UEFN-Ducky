@@ -542,6 +542,11 @@ def boot_panel_api():
     from frontend.ssl_boot import wait as wait_for_ssl_boot
 
     wait_for_ssl_boot()
+    # Before anything can call this app's own port: a self-call loop is cut off, never a PC
+    # out of ports (frontend/loop_guard.py).
+    from frontend import loop_guard
+
+    loop_guard.install(loop_guard.panel_ports)
     from frontend.ui_web.panel_api import shared_panel_api
 
     _boot_trace("import_panel_api", t_import_api)
