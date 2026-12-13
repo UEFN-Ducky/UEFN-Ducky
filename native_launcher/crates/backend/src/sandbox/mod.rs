@@ -20,6 +20,8 @@ pub mod policy;
 pub mod programs;
 pub mod runtimes;
 pub mod tools;
+pub mod vm;
+pub mod walls;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
