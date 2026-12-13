@@ -17,7 +17,9 @@ use crate::store::pyjson::{dumps, float, pystr, truthy};
 use crate::store::{kv, Result, Store};
 
 pub const KEY: &str = "ui_rpc:questions";
-pub const FREE_TEXT_NOTE: &str = "The person replied in their own words instead of picking an option.";
+pub const FREE_TEXT_NOTE: &str = "The person replied in their own words instead of picking an option. \
+Those words are their answer: if they asked something or changed the subject, answer that and end your turn; \
+do not ask the same question again.";
 const STOPPED: &str = "Stopped by the person.";
 const STALE: &str = "The chat moved past this question.";
 

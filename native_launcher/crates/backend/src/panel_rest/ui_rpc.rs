@@ -31,7 +31,7 @@ use crate::store::{kv, Store};
 pub const MAX_TTL: Duration = Duration::from_secs(15 * 60);
 /// Methods that show something on screen: only the active window answers them.
 pub const WINDOW_METHODS: [&str; 5] = ["show", "walkthrough_run", "tour_workflow", "navigate", "list_targets"];
-pub const FREE_TEXT_NOTE: &str = "The person replied in their own words instead of picking an option.";
+pub const FREE_TEXT_NOTE: &str = crate::agent::turn::questions::FREE_TEXT_NOTE;
 const QUESTIONS_KEY: &str = "ui_rpc:questions";
 const DELETED_CHAT: &str = "deleted_chat:";
 /// How long after its last leg a caller still counts as waiting (the gap between legs).

@@ -214,7 +214,11 @@ def wait(request_id: str, timeout: float) -> dict[str, Any] | None:
     return None
 
 
-FREE_TEXT_NOTE = "The person replied in their own words instead of picking an option."
+FREE_TEXT_NOTE = (
+    "The person replied in their own words instead of picking an option. Those words are their "
+    "answer: if they asked something or changed the subject, answer that and end your turn; "
+    "do not ask the same question again."
+)
 
 
 def _with_free_text(questions: list[dict[str, Any]], payload: dict[str, Any], text: str) -> dict[str, Any]:
