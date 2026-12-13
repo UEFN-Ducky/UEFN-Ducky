@@ -231,6 +231,25 @@ async fn open_sandbox(conv_id: &str) -> Result<Value, String> {
     Ok(out)
 }
 
+/// Where `sandbox_setup` installs a runtime for a sandbox at its level.
+#[derive(Debug, PartialEq, Eq)]
+enum SetupAt {
+    /// Inside its Linux box (`vm::setup_in_box`).
+    Box,
+    /// No walls for it: the fix, nothing downloaded.
+    Refused(String),
+    /// A portable runtime on the PC, as before.
+    Pc,
+}
+
+fn setup_at(level: &walls::level::Level) -> SetupAt {
+    match level {
+        walls::level::Level::Vm => SetupAt::Box,
+        walls::level::Level::Missing(fix) => SetupAt::Refused(fix.clone()),
+        _ => SetupAt::Pc,
+    }
+}
+
 /// What `open` does with a sandbox's box.
 #[derive(Debug, PartialEq, Eq)]
 enum BoxAtOpen {
@@ -1081,6 +1100,28 @@ async fn fetch_into(conv_id: &str, url: &str, name: &str, sha256: &str, max_mb: 
 
 /// A portable runtime made ready, noted in the sandbox that asked (`service._setup`).
 async fn setup(conv_id: &str, runtime: &str) -> Result<Value, String> {
+    let cid = conv_id.to_string();
+    match setup_at(&blocking(move || walls::level::level_for(&cid)).await?) {
+        // A sandbox that runs as a Linux box (OS19): its OS's packages inside the box, nothing
+        // downloaded to the PC. An Err is the person's sentence (USE_PIP, SETTING_UP...).
+        SetupAt::Box => {
+            let (cid, name) = (conv_id.to_string(), runtime.to_string());
+            return blocking(move || {
+                let dir = paths::sandbox_dir(&cid, true)?;
+                let out = match vm::setup_in_box(&cid, &dir, &name) {
+                    Ok(out) => out,
+                    Err(error) => return Ok(fail(error)),
+                };
+                if out["ok"] == true {
+                    paths::record(&dir, "setup", json!({"runtime": name, "in_box": true}));
+                }
+                Ok::<_, String>(out)
+            })
+            .await?;
+        }
+        SetupAt::Refused(fix) => return Ok(fail(fix)),
+        SetupAt::Pc => {}
+    }
     let out = runtimes::setup(runtime).await;
     if out["ok"] == true {
         let (cid, fields) = (conv_id.to_string(), json!({"runtime": runtime, "path": out["path"], "version": out.get("version").cloned().unwrap_or(Value::Null)}));
@@ -1618,6 +1659,30 @@ mod tests {
         assert!(!stop.contains("ensure_ready"), "{stop}");
         assert!(stop.find("return Ok(Status::Stopped)").unwrap() < stop.find("job(ctx, \"stop\"").unwrap());
         assert!(body_of("fn stop_container_row(").contains("out[\"note\"] = json!(ASLEEP_STOPPED)"));
+    }
+
+    #[test]
+    fn setup_for_a_sandbox_set_to_linux_installs_in_its_box() {
+        assert_eq!(setup_at(&walls::level::Level::Vm), SetupAt::Box);
+        let setup = body_of("async fn setup(conv_id: &str, runtime: &str)");
+        let in_box = setup.find("vm::setup_in_box(&cid, &dir, &name)").expect("installs in the box");
+        let download = setup.find("runtimes::setup(runtime)").unwrap();
+        assert!(setup.find("walls::level::level_for(&cid)").unwrap() < in_box && in_box < download, "the box path returns before any download");
+        assert!(setup.contains("Err(error) => return Ok(fail(error))"), "the box's refusal is the person's sentence, not a tool failure");
+        assert!(setup.contains("json!({\"runtime\": name, \"in_box\": true})"));
+    }
+
+    #[test]
+    fn setup_for_a_sandbox_with_no_choice_downloads_as_before() {
+        assert_eq!(setup_at(&walls::level::Level::Native("processcontainer")), SetupAt::Pc);
+        assert_eq!(setup_at(&walls::level::Level::Off), SetupAt::Pc);
+    }
+
+    #[test]
+    fn setup_for_a_linux_sandbox_without_a_vm_answers_the_fix() {
+        let missing = walls::level::Level::Missing("Turn on virtualization.".into());
+        assert_eq!(setup_at(&missing), SetupAt::Refused("Turn on virtualization.".into()));
+        assert!(body_of("async fn setup(conv_id: &str, runtime: &str)").contains("SetupAt::Refused(fix) => return Ok(fail(fix))"));
     }
 
     #[test]
