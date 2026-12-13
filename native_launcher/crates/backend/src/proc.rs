@@ -122,6 +122,19 @@ pub fn trim(pid: i64) -> bool {
     return { let _ = pid; false };
 }
 
+/// Let `pid` run only when nothing else wants the CPU (the S8.31 watchdog): Windows' idle
+/// class, elsewhere nice 19, which an unprivileged Ducky can't undo (it stays until the
+/// program restarts). Never this process: pid 0 or below is refused.
+pub fn set_low_priority(pid: i64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    return windows::set_low_priority(pid);
+    #[cfg(not(windows))]
+    return unix::set_low_priority(pid);
+}
+
 /// Stop `pid` if it is still the program called `name` (its pid may have gone to another).
 pub fn terminate(pid: i64, name: &str) -> bool {
     table().get(&pid).is_some_and(|proc| proc.name.eq_ignore_ascii_case(name)) && kill(pid)
@@ -152,6 +165,8 @@ mod windows {
     const PROCESS_COMMAND_LINE: u32 = 60;
     const PROCESS_TERMINATE: u32 = 0x0001;
     const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_SET_INFORMATION: u32 = 0x0200;
+    const IDLE_PRIORITY_CLASS: u32 = 0x0040;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
     #[repr(C)]
@@ -219,6 +234,7 @@ mod windows {
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn TerminateProcess(process: *mut c_void, code: u32) -> i32;
         fn SetProcessWorkingSetSize(process: *mut c_void, min: usize, max: usize) -> i32;
+        fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
         fn QueryFullProcessImageNameW(process: *mut c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
         fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
@@ -350,6 +366,11 @@ mod windows {
         open(pid, PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION).is_some_and(|process| unsafe { SetProcessWorkingSetSize(process.0, usize::MAX, usize::MAX) } != 0)
     }
 
+    pub fn set_low_priority(pid: i64) -> bool {
+        // SAFETY: the handle is ours until `Handle` drops.
+        open(pid, PROCESS_SET_INFORMATION).is_some_and(|process| unsafe { SetPriorityClass(process.0, IDLE_PRIORITY_CLASS) } != 0)
+    }
+
     pub fn kill(pid: i64) -> bool {
         // SAFETY: the handle is ours until `Handle` drops.
         open(pid, PROCESS_TERMINATE).is_some_and(|process| unsafe { TerminateProcess(process.0, 15) } != 0)
@@ -479,6 +500,18 @@ mod unix {
         (args, said("ps", &["-p", &pid, "-o", "comm="]).trim().to_string())
     }
 
+    unsafe extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+    /// `PRIO_PROCESS` on Linux and macOS.
+    const PRIO_PROCESS: i32 = 0;
+
+    pub fn set_low_priority(pid: i64) -> bool {
+        let Ok(who) = u32::try_from(pid) else { return false };
+        // SAFETY: no pointers; a pid that is gone or not ours answers -1.
+        unsafe { setpriority(PRIO_PROCESS, who, 19) == 0 }
+    }
+
     pub fn kill(pid: i64) -> bool {
         Command::new("kill").arg(pid.to_string()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
     }
@@ -529,6 +562,20 @@ mod tests {
         assert!(total > free && free > 0, "{total} {free}");
         // Another program's name never matches: nothing is stopped.
         assert!(!terminate(me, "not-this-program") && !terminate_tree(me, "not-this-program"));
+    }
+
+    #[test]
+    fn a_child_can_be_lowered_and_this_process_never_by_pid_zero() {
+        assert!(!set_low_priority(0) && !set_low_priority(-1));
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap()
+        } else {
+            std::process::Command::new("sleep").arg("30").spawn().unwrap()
+        };
+        let lowered = set_low_priority(i64::from(child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(lowered);
     }
 
     #[test]
