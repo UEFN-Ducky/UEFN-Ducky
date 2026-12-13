@@ -493,6 +493,13 @@ pub fn wrapper_on(sandbox: &Path, policy: Policy, held: Held, exe: PathBuf, cwd:
     let mut env = Vec::new();
     if let Some(letters) = held.letters() {
         env.extend(super::paths::sandbox_env_on(sandbox, extra, Some(letters)));
+        // Windows rewrites these three in the walled child: the helper sets them again inside.
+        let set: Vec<(String, String)> = env
+            .iter()
+            .filter(|(key, _)| REASSERT.contains(&key.as_str()))
+            .map(|(key, value)| (format!("{}{key}", helper::SET_PREFIX), value.clone()))
+            .collect();
+        env.extend(set);
         env.push((wrapper::CWD_ENV.to_string(), drives::spell(letters.sandbox, sandbox, cwd).display().to_string()));
     }
     wrapper::Wrapper { exe, policy, env, held: Leases(Some(std::sync::Arc::new(held))) }
@@ -1031,6 +1038,10 @@ mod tests {
             assert!(on_s(value), "{key}={value}");
         }
         assert_eq!(run.reassert().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), REASSERT, "set again in the child");
+        for key in REASSERT {
+            let handed = run.var(&format!("{}{key}", helper::SET_PREFIX)).expect("handed to the helper");
+            assert_eq!(Some(handed), run.var(key), "{key}");
+        }
         let rules = policy::from_json(&run.env[0].1).unwrap();
         assert!(rules.rw.iter().any(|p| on_s(&p.to_string_lossy())), "rules name the letter: {:?}", rules.rw);
         for listed in &rules.list {

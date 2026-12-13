@@ -15,8 +15,8 @@
 use super::environment::clean_env;
 use super::handles::only_stdio;
 use super::policy::{from_json, request, TELEMETRY_OFF};
-use super::wrapper::{CWD_ENV, POLICY_ENV};
-use super::{CommandSpec, Os, Policy};
+use super::wrapper::{CWD_ENV, HELPER, POLICY_ENV};
+use super::{CommandSpec, Os, Policy, REASSERT};
 use mxc_sdk::v1::{spawn_with_extended_options, SpawnExtendedOptions, SpawnStdio, WaitResult};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +28,14 @@ pub const EXIT_USAGE: u8 = 127;
 pub const EXIT_STOPPED: u8 = 130;
 
 const USAGE: &str = "usage: sandbox-exec -- <program> [args…]";
+
+/// Carries one of [`REASSERT`]'s values to the helper (`DUCKY_WALLS_SET_TEMP`, …): Windows
+/// rewrites the three names themselves in a walled child, never these.
+pub const SET_PREFIX: &str = "DUCKY_WALLS_SET_";
+/// The pid file the copy inside the walls writes for the real command.
+pub const PIDFILE_ENV: &str = "DUCKY_WALLS_PIDFILE";
+/// `sandbox-exec --reset -- <program> [args…]`: the helper's second run, inside the walls.
+pub const RESET: &str = "--reset";
 
 /// Set by console close, logoff, shutdown, SIGTERM or SIGHUP: stop the walled program, then exit.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -62,7 +70,10 @@ fn signal_action(sig: i32) -> CtrlAction {
 pub fn exec_main(args: &[String]) -> u8 {
     // First: nothing Ducky left inheritable may pass into the walls (S2.10).
     only_stdio();
-    exec(args)
+    match args.split_first() {
+        Some((first, rest)) if first == RESET => reset_main(rest),
+        _ => exec(args),
+    }
 }
 
 /// [`exec_main`] after the handle sweep (tests call this: the sweep would race other
@@ -84,12 +95,115 @@ fn exec(args: &[String]) -> u8 {
     // On Windows letters the wrapper names the folder on the sandbox's letter (S1.18).
     let cwd = std::env::var_os(CWD_ENV).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."));
     std::env::remove_var(CWD_ENV);
+    // Windows letters: the three values Windows rewrites, set again inside by a second run.
+    let values = match carried(std::env::vars()) {
+        Ok(values) => values,
+        Err(why) => return fail(EXIT_POLICY, &format!("sandbox-exec: {why}")),
+    };
     let cmd = command(program, rest, cwd, std::env::vars(), &policy);
+    let exe = if values.is_empty() { PathBuf::new() } else {
+        match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(e) => return fail(EXIT_WALLS, &format!("sandbox walls: Ducky could not find its own program: {e}")),
+        }
+    };
+    let (cmd, write_pid) = planned(cmd, &exe, &values, policy.pidfile.as_deref());
     #[cfg(target_os = "linux")]
     bundled_bwrap_first();
-    match run(os, &policy, cmd) {
+    match run(os, &policy, cmd, write_pid) {
         Ok(code) => code,
         Err(why) => fail(EXIT_WALLS, &format!("sandbox walls: {why}")),
+    }
+}
+
+/// The values handed over under [`SET_PREFIX`], by their own names. None (macOS, Linux, no
+/// letters) is `[]`. A value a variable can't hold refuses the start: nothing is started.
+fn carried(env: impl IntoIterator<Item = (String, String)>) -> Result<Vec<(String, String)>, String> {
+    let env: Vec<(String, String)> = env.into_iter().collect();
+    let mut out = Vec::new();
+    for key in REASSERT {
+        let name = format!("{SET_PREFIX}{key}");
+        let Some((_, value)) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case(&name)) else { continue };
+        if value.is_empty() || value.contains(['\0', '\r', '\n']) {
+            return Err(format!("{key} can't be set inside the sandbox walls (its value is empty or holds a line break), so the run was not started."));
+        }
+        out.push((key.to_string(), value.clone()));
+    }
+    Ok(out)
+}
+
+fn is_carrier(name: &str) -> bool {
+    name.get(..SET_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(SET_PREFIX)) || name.eq_ignore_ascii_case(PIDFILE_ENV)
+}
+
+/// What the walls start, and whether this run writes the pid file. With values, `exe sandbox-exec
+/// --reset -- program args…` starts inside first, sets them, and writes the real command's pid.
+/// Without, `cmd` as it is: no shell, nothing to quote.
+fn planned(cmd: CommandSpec, exe: &Path, values: &[(String, String)], pidfile: Option<&Path>) -> (CommandSpec, bool) {
+    if values.is_empty() {
+        return (cmd, true);
+    }
+    let mut args = vec![HELPER.to_string(), RESET.to_string(), "--".to_string(), cmd.program.display().to_string()];
+    args.extend(cmd.args);
+    let mut env: Vec<(String, String)> = cmd.env.into_iter().filter(|(k, _)| !is_carrier(k)).collect();
+    env.extend(values.iter().map(|(k, v)| (format!("{SET_PREFIX}{k}"), v.clone())));
+    if let Some(path) = pidfile {
+        env.push((PIDFILE_ENV.to_string(), path.display().to_string()));
+    }
+    (CommandSpec { program: exe.to_path_buf(), args, cwd: cmd.cwd, env }, false)
+}
+
+/// The second run, inside the walls: set the handed-over values under their own names, start
+/// the real command with this process's stdio, write its pid, wait, exit with its code.
+fn reset_main(args: &[String]) -> u8 {
+    let (program, rest) = match parse(args) {
+        Ok(found) => found,
+        Err(why) => return fail(EXIT_USAGE, &why),
+    };
+    let values = match carried(std::env::vars()) {
+        Ok(values) => values,
+        Err(why) => return fail(EXIT_POLICY, &format!("sandbox-exec: {why}")),
+    };
+    let pidfile = std::env::var_os(PIDFILE_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
+    on_stop_signals();
+    match reset_run(program, rest, &values, pidfile.as_deref()) {
+        Ok(code) => code,
+        Err(why) => fail(EXIT_WALLS, &format!("sandbox walls: {why}")),
+    }
+}
+
+/// The real command with the values set and the carriers gone.
+fn reset_command(program: &Path, args: &[String], values: &[(String, String)]) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).envs(values.iter().map(|(k, v)| (k, v)));
+    for key in REASSERT {
+        cmd.env_remove(format!("{SET_PREFIX}{key}"));
+    }
+    cmd.env_remove(PIDFILE_ENV);
+    cmd
+}
+
+fn reset_run(program: PathBuf, args: Vec<String>, values: &[(String, String)], pidfile: Option<&Path>) -> Result<u8, String> {
+    let mut child = reset_command(&program, &args, values).spawn().map_err(|e| format!("can't start {}: {e}", program.display()))?;
+    if let Some(path) = pidfile {
+        if let Err(e) = write_pidfile(path, child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("can't write the pid file {}: {e}", path.display()));
+        }
+    }
+    // ponytail: the same 25 ms polling as `run`, so a stop signal is seen.
+    loop {
+        if STOP.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(EXIT_STOPPED);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(exit_code(status.code().unwrap_or(-1))),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => return Err(e.to_string()),
+        }
     }
 }
 
@@ -131,14 +245,15 @@ fn command(
     CommandSpec { program, args, cwd, env }
 }
 
-/// Start `cmd` in the walls with this process's stdio, write the pid file, wait.
-fn run(os: Os, policy: &Policy, cmd: CommandSpec) -> Result<u8, String> {
+/// Start `cmd` in the walls with this process's stdio, write the pid file (unless the copy
+/// inside writes it), wait.
+fn run(os: Os, policy: &Policy, cmd: CommandSpec, write_pid: bool) -> Result<u8, String> {
     // Windows: `request` sets `Containment::ProcessContainer` (spike-mxc-pty).
     let req = request(os, policy, &cmd)?;
     // Before the spawn: an early Ctrl+C must not end the helper.
     on_stop_signals();
     let mut child = spawn_with_extended_options(req, spawn_options()).map_err(|e| e.to_string())?;
-    if let Some(path) = &policy.pidfile {
+    if let Some(path) = policy.pidfile.as_ref().filter(|_| write_pid) {
         if let Err(e) = write_pidfile(path, child.id()) {
             let _ = child.kill();
             let _ = child.wait();
@@ -330,6 +445,73 @@ mod tests {
             assert_eq!(signal_action(15), CtrlAction::KillAndExit);
             assert_eq!(signal_action(1), CtrlAction::KillAndExit);
         }
+    }
+
+    // ---- S1.18l: TEMP, TMP and LOCALAPPDATA set again inside the walls ----
+
+    fn handed_over(temp: &str) -> Vec<(String, String)> {
+        vec![
+            (format!("{SET_PREFIX}LOCALAPPDATA"), r"S:\appdata\Local".to_string()),
+            (format!("{SET_PREFIX}TEMP"), temp.to_string()),
+            (format!("{SET_PREFIX}TMP"), temp.to_string()),
+            ("PATH".to_string(), "/bin".to_string()),
+        ]
+    }
+
+    #[test]
+    fn the_walled_command_sees_the_three_values_on_its_letter() {
+        let env = handed_over(r"S:\temp");
+        let values = carried(env.clone()).unwrap();
+        assert_eq!(values.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), REASSERT);
+        let spec = command("git".into(), words(&["status"]), r"S:\work".into(), env, &rules());
+        let (spec, write_pid) = planned(spec, Path::new("ducky.exe"), &values, Some(Path::new(r"S:\logs\a.pid")));
+        assert!(!write_pid, "the copy inside writes the real command's pid");
+        assert_eq!(spec.program, PathBuf::from("ducky.exe"));
+        assert_eq!(spec.args, words(&[HELPER, RESET, "--", "git", "status"]));
+        assert_eq!(spec.cwd, PathBuf::from(r"S:\work"));
+        assert!(spec.env.contains(&(format!("{SET_PREFIX}TEMP"), r"S:\temp".to_string())));
+        assert!(spec.env.contains(&(PIDFILE_ENV.to_string(), r"S:\logs\a.pid".to_string())));
+
+        // Inside: the cli hands `--reset -- git status`; the real command gets the values by name.
+        assert_eq!(spec.args[1], RESET);
+        let (program, rest) = parse(&spec.args[2..]).unwrap();
+        let inner = reset_command(&program, &rest, &values);
+        assert_eq!(inner.get_program(), "git");
+        for (key, value) in &values {
+            assert!(inner.get_envs().any(|(k, v)| k == key.as_str() && v == Some(std::ffi::OsStr::new(value))), "{key}");
+        }
+        assert!(inner.get_envs().any(|(k, v)| k == PIDFILE_ENV && v.is_none()), "the carriers never reach the real command");
+    }
+
+    #[test]
+    fn the_exit_code_passes_through_the_reset() {
+        let values = carried(handed_over(r"S:\temp")).unwrap();
+        // Unix proves the value is seen too; on Windows `exit 7` keeps the line free of quotes.
+        let (program, args) = if cfg!(windows) { ("cmd", words(&["/C", "exit 7"])) } else { ("sh", words(&["-c", r#"test "$TEMP" = 'S:\temp' && exit 7; exit 3"#])) };
+        assert_eq!(reset_run(PathBuf::from(program), args, &values, None), Ok(7));
+        let missing = reset_run(PathBuf::from("ducky-no-such-program-here"), Vec::new(), &values, None);
+        assert!(missing.unwrap_err().contains("can't start"));
+    }
+
+    #[test]
+    fn without_values_the_helper_is_unchanged() {
+        let env = vec![("PATH".to_string(), "/bin".to_string())];
+        assert_eq!(carried(env.clone()), Ok(Vec::new()));
+        let spec = command("git".into(), words(&["status"]), "/w".into(), env.clone(), &rules());
+        let (same, write_pid) = planned(command("git".into(), words(&["status"]), "/w".into(), env, &rules()), Path::new("ducky"), &[], Some(Path::new("/w/a.pid")));
+        assert!(write_pid, "this run writes the pid file as before");
+        assert_eq!((same.program, same.args, same.cwd, same.env), (spec.program, spec.args, spec.cwd, spec.env));
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_quoted_starts_nothing() {
+        for bad in ["", "S:\\te\nmp", "S:\\te\0mp"] {
+            let why = carried(handed_over(bad)).unwrap_err();
+            assert!(why.contains("TEMP") && why.contains("not started"), "{why:?}");
+        }
+        let source = include_str!("helper.rs");
+        let exec_body = &source[source.find("fn exec(args").unwrap()..source.find("fn carried(").unwrap()];
+        assert!(exec_body.find("carried(std::env::vars())").unwrap() < exec_body.find("run(os, &policy").unwrap(), "refused before anything starts");
     }
 
     #[test]
