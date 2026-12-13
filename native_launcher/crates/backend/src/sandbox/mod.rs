@@ -246,6 +246,41 @@ async fn stop_leftovers(session_id: &str, mut result: Value) -> Value {
     result
 }
 
+/// `hint` added to an answer after any hint already there (a login hint stays first).
+fn add_hint(answer: &mut Value, hint: &str) {
+    let had = answer["hint"].as_str().unwrap_or_default().to_string();
+    answer["hint"] = json!(if had.is_empty() { hint.to_string() } else if had.contains(hint) { had } else { format!("{had} {hint}") });
+}
+
+/// The loopback hint (S3.13b) for a walled command's answer, from its output and error.
+/// Text only: it never switches local servers on and never raises an Allow card.
+fn loopback_hint(conv_id: &str, answer: &mut Value) {
+    loopback_hint_with(conv_id, answer, local_servers::hint);
+}
+
+fn loopback_hint_with(conv_id: &str, answer: &mut Value, hint: fn(&str, &str) -> Option<&'static str>) {
+    let text = format!("{}\n{}", crate::store::pyjson::pystr(&answer["output"]), crate::store::pyjson::pystr(&answer["error"]));
+    if let Some(found) = hint(conv_id, &text) {
+        add_hint(answer, found);
+    }
+}
+
+/// `local_servers::env_fixes()` for a walled command or launch on Windows native walls.
+fn env_fixes_for(conv_id: &str, given: &mut Map<String, Value>) {
+    if cfg!(windows) && matches!(relay::walls_of(conv_id), Ok(relay::Walls::Native { .. })) {
+        add_env_fixes(given, local_servers::env_fixes());
+    }
+}
+
+/// Each fix the caller didn't set itself (Windows names: case doesn't matter).
+fn add_env_fixes(given: &mut Map<String, Value>, fixes: &[(&str, &str)]) {
+    for (key, value) in fixes {
+        if !given.keys().any(|own| own.eq_ignore_ascii_case(key)) {
+            given.insert((*key).to_string(), json!(value));
+        }
+    }
+}
+
 /// `_took`.
 fn took(secs: f64) -> String {
     let secs = secs.round() as i64;
@@ -261,7 +296,9 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
     let (cid, cmd) = (conv_id.to_string(), command.to_string());
     let (sandbox, changed) = blocking(move || {
         let sandbox = paths::sandbox_dir(&cid, true)?;
-        let env = paths::sandbox_env(&sandbox, &Map::new());
+        let mut fixes = Map::new();
+        env_fixes_for(&cid, &mut fixes);
+        let env = paths::sandbox_env(&sandbox, &fixes);
         let changed: Vec<(String, String)> = env.into_iter().filter(|(key, value)| std::env::var(key).ok().as_deref() != Some(value.as_str())).collect();
         paths::record(&sandbox, "run", json!({"command": cmd}));
         Ok::<_, String>((sandbox, changed))
@@ -292,7 +329,9 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
             Value::Object(fields) => out.extend(fields),
             _ => return Ok(fail("no result")),
         }
-        Value::Object(out)
+        let mut out = Value::Object(out);
+        loopback_hint(conv_id, &mut out);
+        out
     };
     let cid = conv_id.to_string();
     let _ = blocking(move || {
@@ -324,7 +363,7 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
     let started = Instant::now();
     tokio::spawn(async move {
         let result = MANAGER.run_agent_command(&api, &sid, &cmd, "sandbox_run", &conv, false, true, 120.0, timeout, true, 0.0).await;
-        let result = if result.is_object() { stop_leftovers(&sid, result).await } else { fail("no result") };
+        let mut result = if result.is_object() { stop_leftovers(&sid, result).await } else { fail("no result") };
         // One line in the terminal and the sandbox's record, then the terminal closes: its
         // output is kept here.
         let code = result["exit_code"].clone();
@@ -338,7 +377,11 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
         let _ = blocking(move || paths::record(&sandbox, "run_done", json!({"command": cmd, "exit_code": code}))).await;
         let kept = live_output(&sid);
         MANAGER.kill(&api, &sid, true);
-        let body = background_notice(&cmd_for_notice, &sid, &line, &kept);
+        let mut body = background_notice(&cmd_for_notice, &sid, &line, &kept);
+        if let Some(hint) = local_servers::hint(&conv, &format!("{kept}\n{}", crate::store::pyjson::pystr(&result["error"]))) {
+            add_hint(&mut result, hint);
+            body.push_str(&format!("\nHint: {hint}"));
+        }
         {
             let mut runs = locked(&BACKGROUND);
             if let Some((_, run)) = runs.iter_mut().find(|(id, _)| *id == sid) {
@@ -467,6 +510,7 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
         for (key, port) in &port_map {
             given.insert(key.clone(), json!(port.to_string()));
         }
+        env_fixes_for(&cid, &mut given);
         let run_env: BTreeMap<String, String> = paths::sandbox_env(&box_dir, &given);
         for arg in argv.iter_mut().skip(1) {
             *arg = fill(arg, &given);
@@ -533,7 +577,11 @@ async fn look(api: &Arc<Api>, conv_id: &str, pid: u32, capture: bool, hwnd: i64,
         out.extend(row);
     }
     let (log, chars) = (prog.log.clone(), usize::try_from(tail_chars.clamp(500, 20_000)).unwrap_or(4000));
-    out.insert("output".into(), json!(blocking(move || programs::read_tail(&log, chars)).await.unwrap_or_default()));
+    let output = blocking(move || programs::read_tail(&log, chars)).await.unwrap_or_default();
+    if let Some(hint) = local_servers::hint(conv_id, &output) {
+        out.insert("hint".into(), json!(hint));
+    }
+    out.insert("output".into(), json!(output));
     let held = Arc::clone(&prog);
     let windows = blocking(move || capture::windows_of(&held.tree(&crate::proc::table()))).await.unwrap_or_default();
     out.insert("windows".into(), windows.iter().map(capture::Window::row).collect());
@@ -1103,6 +1151,57 @@ mod tests {
         let _ = clear(&api, &conv).await;
         assert!(!local_servers::allowed(&conv), "clearing the sandbox drops its Allow");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    // A walled Windows sandbox with loopback closed, as `local_servers::hint` decides it.
+    fn closed_walls(conv_id: &str, output: &str) -> Option<&'static str> {
+        (conv_id == "c-walled" && output.contains("failed to start")).then_some(local_servers::NEEDS_LOCAL_PORTS)
+    }
+
+    fn allowed_sandbox(_: &str, _: &str) -> Option<&'static str> {
+        None
+    }
+
+    #[test]
+    fn a_walled_cargo_failure_in_sandbox_run_gets_the_loopback_hint() {
+        let mut answer = json!({"ok": true, "exit_code": 101, "output": "error: failed to download\nCaused by: thread failed to start"});
+        loopback_hint_with("c-walled", &mut answer, closed_walls);
+        assert_eq!(answer["hint"], local_servers::NEEDS_LOCAL_PORTS);
+        assert_eq!(answer["exit_code"], 101, "the answer itself is unchanged");
+        // The error field counts too (a run that failed before any output).
+        let mut answer = json!({"ok": false, "error": "curl: thread failed to start"});
+        loopback_hint_with("c-walled", &mut answer, closed_walls);
+        assert_eq!(answer["hint"], local_servers::NEEDS_LOCAL_PORTS);
+    }
+
+    #[test]
+    fn an_allowed_sandbox_gets_no_loopback_hint() {
+        let mut answer = json!({"ok": true, "exit_code": 101, "output": "thread failed to start"});
+        loopback_hint_with("c-allowed", &mut answer, allowed_sandbox);
+        assert!(answer.get("hint").is_none(), "{answer}");
+    }
+
+    #[test]
+    fn the_callers_own_variable_wins_over_a_fix() {
+        let mut given = Map::from_iter([("Cargo_Http_Multiplexing".to_string(), json!("true"))]);
+        add_env_fixes(&mut given, &[("CARGO_HTTP_MULTIPLEXING", "false"), ("CARGO_NET_GIT_FETCH_WITH_CLI", "true")]);
+        assert_eq!(given["Cargo_Http_Multiplexing"], "true", "the caller's own value stays");
+        assert!(!given.contains_key("CARGO_HTTP_MULTIPLEXING"), "no second copy in other case");
+        assert_eq!(given["CARGO_NET_GIT_FETCH_WITH_CLI"], "true");
+        let mut none = Map::new();
+        add_env_fixes(&mut none, &[]);
+        assert!(none.is_empty(), "an empty list changes nothing");
+    }
+
+    #[test]
+    fn two_hints_are_both_kept() {
+        let mut answer = json!({"ok": true, "hint": "Sign in first: gh auth login.", "output": "thread failed to start"});
+        loopback_hint_with("c-walled", &mut answer, closed_walls);
+        let hint = answer["hint"].as_str().unwrap();
+        assert!(hint.starts_with("Sign in first: gh auth login."), "the login hint stays first: {hint}");
+        assert!(hint.ends_with(local_servers::NEEDS_LOCAL_PORTS), "{hint}");
+        add_hint(&mut answer, local_servers::NEEDS_LOCAL_PORTS);
+        assert_eq!(answer["hint"].as_str().unwrap().matches(local_servers::NEEDS_LOCAL_PORTS).count(), 1, "never twice");
     }
 
     #[test]
