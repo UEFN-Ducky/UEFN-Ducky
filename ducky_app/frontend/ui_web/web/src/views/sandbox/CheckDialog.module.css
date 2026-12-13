@@ -1,0 +1,80 @@
+.dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.3));
+  border-radius: 8px;
+  background: var(--bg-elev, transparent);
+  max-width: 560px;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.note {
+  margin: 0;
+  opacity: 0.8;
+}
+
+.lines {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ok {
+  color: var(--green, inherit);
+}
+
+.fail {
+  color: var(--red, inherit);
+}
+
+.fix {
+  display: block;
+  margin-left: 1.4em;
+  font-size: 0.9em;
+  opacity: 0.85;
+}
+
+.message {
+  margin: 0;
+  color: var(--amber, inherit);
+}
+
+.ceiling {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.3));
+}
+
+.line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 0;
+}
+
+.manual pre {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--bg-code, rgba(127, 127, 127, 0.12));
+}

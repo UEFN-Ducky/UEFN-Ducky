@@ -4,6 +4,7 @@
 // holds (no second request) and never starts the machine by itself.
 import { useState, type ReactNode } from "react";
 import type { SandboxOverview } from "../../types/panel";
+import { CheckDialog, type CheckApi, type WslCeilingProps } from "./CheckDialog";
 import styles from "./EngineBar.module.css";
 
 export type SandboxVmState = "running" | "starting" | "stopping" | "stopped" | "setting_up" | "unavailable";
@@ -66,6 +67,10 @@ export interface EngineBarProps {
   actions: EngineBarActions;
   /** From SandboxPageProps: call on opening a confirm, call the result on close. */
   captureFocus?: () => () => void;
+  /** sandbox_check / sandbox_check_result (S8.34): shows 'Check this PC'. */
+  checks?: CheckApi;
+  /** Windows: the ceiling block shown in the check dialog. */
+  wsl?: WslCeilingProps | null;
 }
 
 export function formatSize(mb: number): string {
@@ -142,8 +147,9 @@ export function ConfirmBox({ title, confirmLabel, children, onConfirm, onCancel 
 
 type Pending = "stop" | "remove" | "migrate" | null;
 
-export function EngineBar({ overview, actions, captureFocus }: EngineBarProps) {
+export function EngineBar({ overview, actions, captureFocus, checks, wsl }: EngineBarProps) {
   const [confirm, setConfirm] = useState<Pending>(null);
+  const [checking, setChecking] = useState(false);
   const [restore, setRestore] = useState<null | (() => void)>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -198,6 +204,17 @@ export function EngineBar({ overview, actions, captureFocus }: EngineBarProps) {
           </span>
         )}
         {totals && <span data-testid="sandbox-total">sandboxes {formatSize(totals.sandboxes_mb)}</span>}
+        {checks && (
+          <button
+            type="button"
+            onClick={() => {
+              setRestore(() => captureFocus?.() ?? null);
+              setChecking(true);
+            }}
+          >
+            Check this PC
+          </button>
+        )}
         {!linux && vm && (
           <span className={styles.buttons}>
             {vm.state === "stopped" && actions.start && (
@@ -283,6 +300,18 @@ export function EngineBar({ overview, actions, captureFocus }: EngineBarProps) {
         <p role="alert" className={styles.error}>
           {message}
         </p>
+      )}
+
+      {checking && checks && (
+        <CheckDialog
+          api={checks}
+          wsl={os === "windows" ? wsl : null}
+          onClose={() => {
+            setChecking(false);
+            restore?.();
+            setRestore(null);
+          }}
+        />
       )}
 
       {confirm === "stop" && (
