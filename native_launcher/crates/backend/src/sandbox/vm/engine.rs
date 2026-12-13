@@ -820,7 +820,11 @@ pub struct VmEngine {
     step: Mutex<String>,
     /// Why the engine client update waits or was rolled back; empty when none.
     update: Mutex<String>,
+    /// Where the shared inventory comes from; unset = `inventory::shared()`. Tests set it.
+    inventory_source: OnceLock<InventorySource>,
 }
+
+type InventorySource = Box<dyn Fn() -> Option<Arc<crate::sandbox::inventory::Inventory>> + Send + Sync>;
 
 impl VmEngine {
     pub fn new(os: Os, name: impl Into<String>, driver: Box<dyn Driver>, patience: Duration, idle_after: Duration) -> Arc<VmEngine> {
@@ -834,7 +838,31 @@ impl VmEngine {
             idle: Arc::new(Idle::new(idle_after)),
             step: Mutex::new(String::new()),
             update: Mutex::new(String::new()),
+            inventory_source: OnceLock::new(),
         })
+    }
+
+    /// The shared inventory when it exists (`inventory::shared()` is None without an engine).
+    fn inventory(&self) -> Option<Arc<crate::sandbox::inventory::Inventory>> {
+        match self.inventory_source.get() {
+            Some(source) => source(),
+            None => crate::sandbox::inventory::shared(),
+        }
+    }
+
+    /// The machine started again: listings still in flight from the old VM are dropped.
+    /// A short lock only; never probes.
+    fn inventory_restarted(&self) {
+        if let Some(inv) = self.inventory() {
+            inv.restart();
+        }
+    }
+
+    /// The machine stopped: the inventory shows its rows as saved. A short lock only.
+    fn inventory_sleeping(&self) {
+        if let Some(inv) = self.inventory() {
+            inv.set_engine(EngineState::Sleeping);
+        }
     }
 
     /// `engine_update` for the VM status: why a newly pinned engine client is not in use yet,
@@ -866,6 +894,10 @@ impl VmEngine {
         };
         if let Ok(mut u) = self.update.lock() {
             *u = note;
+        }
+        if touched {
+            // Stopped and started with another client: a new VM run.
+            self.inventory_restarted();
         }
         touched
     }
@@ -986,6 +1018,7 @@ impl VmEngine {
                     };
                     if out.is_ok() {
                         me.idle.touch(Instant::now());
+                        me.inventory_restarted();
                     }
                     let mut w = me.work.lock().unwrap_or_else(|p| p.into_inner());
                     me.finish(&mut w, out);
@@ -1039,6 +1072,7 @@ impl VmEngine {
         let out = self.driver.stop();
         if out.is_ok() {
             self.idle.mark_stopped();
+            self.inventory_sleeping();
         } else {
             // Try again one idle time later, not every look.
             self.idle.touch(Instant::now());
@@ -1445,6 +1479,55 @@ pub(crate) mod tests {
         assert_eq!(recorded(&dir), "5.4.0");
         assert!(e.engine_update().contains("no verified recovery copy"), "{}", e.engine_update());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_engine_tells_the_inventory_on_start_and_stop() {
+        let source = include_str!("engine.rs");
+        let code = &source[..source.find("\npub(crate) mod tests {").expect("the tests module")];
+        let between = |from: &str, to: &str| {
+            let at = code.find(from).unwrap_or_else(|| panic!("{from}"));
+            &code[at..at + code[at..].find(to).unwrap_or_else(|| panic!("{to} after {from}"))]
+        };
+        assert_eq!(code.matches("inv.restart()").count(), 1, "one restart call");
+        assert_eq!(code.matches("inv.set_engine(EngineState::Sleeping)").count(), 1, "one sleeping call");
+        // The start path: the ready worker, after a good set-up or start.
+        let ready = between("pub fn ensure_ready", "pub fn stop_if_idle");
+        let good = ready.find("if out.is_ok()").expect("a good start");
+        assert!(ready[good..].find("me.inventory_restarted()").is_some(), "restart after the machine started");
+        // Both stops go through stop_if, which marks the rows saved only after a real stop.
+        let stop_if = between("fn stop_if(", "impl Health for VmEngine");
+        let stopped = stop_if.find("let out = self.driver.stop();").expect("the stop");
+        assert!(stop_if.find("self.inventory_sleeping()").is_some_and(|at| at > stopped));
+        assert!(between("pub fn stop_if_idle", "pub fn check_left_running").contains("self.stop_if("));
+        assert!(between("pub fn stop_now", "fn stop_if(").contains("self.stop_if("));
+        // Never builds an engine or probes: only `shared()` and the two short calls.
+        assert!(between("fn inventory(&self)", "fn inventory_restarted").contains("inventory::shared()"));
+    }
+
+    #[test]
+    fn a_stop_marks_the_rows_saved() {
+        let (e, _fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        let (inv, _probe, _t) = crate::sandbox::inventory::tests::setup(EngineState::Ready, 2);
+        inv.set_engine(EngineState::Ready);
+        let shared = Arc::clone(&inv);
+        assert!(e.inventory_source.set(Box::new(move || Some(Arc::clone(&shared)))).is_ok());
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(inv.engine(), EngineState::Ready);
+        // The tab's stop (shutdown path).
+        assert!(e.stop_now());
+        assert_eq!(inv.engine(), EngineState::Sleeping, "rows show as saved");
+        // Started again, then the idle stop.
+        inv.set_engine(EngineState::Ready);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert!(e.stop_if_idle(later(601)));
+        assert_eq!(inv.engine(), EngineState::Sleeping);
+        // A stop that did not happen (still held) leaves the state alone.
+        inv.set_engine(EngineState::Ready);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        let _hold = e.hold();
+        assert!(!e.stop_if_idle(later(3600)));
+        assert_eq!(inv.engine(), EngineState::Ready);
     }
 
     fn later(secs: u64) -> Instant {
