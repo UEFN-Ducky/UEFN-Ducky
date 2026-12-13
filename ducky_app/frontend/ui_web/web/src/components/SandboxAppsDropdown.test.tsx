@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({
   sandbox_stop_program: vi.fn(async () => ({ ok: true })),
   sandbox_stop_container: vi.fn(async () => ({ ok: true })),
   walls_enable_wsl: vi.fn(async () => ({ ok: true, restart_needed: true })),
+  walls_allow_local: vi.fn(async () => ({ ok: true, local_servers: true, restart: [] as string[] })),
   sandbox_delete: vi.fn(async () => ({ ok: true })),
   plugin_call: vi.fn(),
   open_external_url: vi.fn(),
@@ -230,6 +231,37 @@ it("offers Turn on WSL when an app's sandbox needs it", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Turn on WSL" }));
   await waitFor(() => expect(api.walls_enable_wsl).toHaveBeenCalledTimes(1));
   expect(await screen.findByText("Restart Windows to finish.")).toBeTruthy();
+});
+
+it("an unreachable row offers the switch", async () => {
+  const windows = { walls: "native" as const, walls_backend: "processcontainer" };
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
+    { ...app({ name: "shut", running: true, pid: 2, ports: [5173] }), ...windows, open_ports: [] },
+    { ...app({ conv_id: "c2", name: "open", running: true, pid: 3, ports: [3000] }), ...windows, open_ports: [3000] },
+    { ...app({ conv_id: "c3", name: "mac", running: true, pid: 4, ports: [8000] }), walls: "native" as const, walls_backend: "seatbelt", open_ports: [] },
+  ] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  const toggles = screen.getAllByRole("switch", { name: "Allow local servers" });
+  expect(toggles).toHaveLength(1);
+  // The macOS row can't be reached either, but its walls have no such switch.
+  expect(screen.getAllByTitle("Its port can't be reached from this PC")).toHaveLength(2);
+  fireEvent.click(toggles[0]);
+  await waitFor(() => expect(api.walls_allow_local).toHaveBeenCalledWith("c1", true));
+  expect(confirm).toHaveBeenCalledTimes(1);
+});
+
+it("a refused allow from a row shows in the menu's alert line and stays off", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
+    { ...app({ name: "shut", running: true, pid: 2, ports: [5173] }), walls: "native", walls_backend: "processcontainer", open_ports: [] },
+  ] });
+  api.walls_allow_local.mockResolvedValueOnce({ ok: false, error: "Only you can allow local servers." } as never);
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  const toggle = screen.getByRole("switch", { name: "Allow local servers" });
+  fireEvent.click(toggle);
+  expect((await screen.findByRole("alert")).textContent).toBe("Only you can allow local servers.");
+  expect(toggle).toHaveProperty("checked", false);
 });
 
 it("opens a stack's project dashboard", async () => {

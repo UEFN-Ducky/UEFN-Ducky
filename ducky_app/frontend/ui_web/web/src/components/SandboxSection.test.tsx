@@ -6,9 +6,14 @@ const api = vi.hoisted(() => ({
   sandbox_status: vi.fn(),
   walls_enable_wsl: vi.fn(async () => ({ ok: true, restart_needed: true })),
   walls_allow_apparmor: vi.fn(async () => ({ ok: true })),
+  walls_allow_local: vi.fn(async (_conv: string, on: boolean) => ({ ok: true, local_servers: on, restart: [] as string[] })),
 }));
+const askFirst = vi.hoisted(() => vi.fn(async () => true));
 vi.mock("../hooks/usePanelApi", () => ({ getApi: () => api }));
-vi.mock("../contexts/ConfirmModalContext", () => ({ useConfirmModal: () => ({ confirm: vi.fn(async () => true) }) }));
+vi.mock("../contexts/ConfirmModalContext", () => ({
+  useConfirmModal: () => ({ confirm: vi.fn(async () => true) }),
+  confirmFromHost: askFirst,
+}));
 
 import { SandboxSection } from "./SandboxSection";
 
@@ -85,6 +90,69 @@ it("opens a program on its open ports when the backend sends them", async () => 
   fireEvent.click(await screen.findByText("Sandbox"));
   expect(screen.getByRole("button", { name: ":61001" }).getAttribute("title")).toBe("Open localhost:61001 in the Browser tab");
   expect(screen.queryByRole("button", { name: ":5173" })).toBeNull();
+});
+
+const WINDOWS = { walls: "native", walls_backend: "processcontainer" };
+
+it("the switch asks before it allows", async () => {
+  api.sandbox_status.mockResolvedValue(status(WINDOWS));
+  render(<SandboxSection convId="c1" />);
+  const toggle = await screen.findByRole("switch", { name: "Allow local servers" });
+  expect(toggle).toHaveProperty("checked", false);
+  askFirst.mockResolvedValueOnce(false);
+  fireEvent.click(toggle);
+  await waitFor(() => expect(askFirst).toHaveBeenCalledTimes(1));
+  expect((askFirst.mock.calls[0] as unknown[])[0]).toMatchObject({
+    message: "Programs in this sandbox will be able to reach every local port on this PC. Allow?",
+  });
+  expect(api.walls_allow_local).not.toHaveBeenCalled();
+  fireEvent.click(toggle);
+  await waitFor(() => expect(api.walls_allow_local).toHaveBeenCalledWith("c1", true));
+  await waitFor(() => expect(toggle).toHaveProperty("checked", true));
+});
+
+it("the badge says local ports are open", async () => {
+  const why = "Local ports open: programs in this sandbox can reach every local port on this PC.";
+  api.sandbox_status.mockResolvedValue(status({ ...WINDOWS, local_servers: true, walls_why: why }));
+  render(<SandboxSection convId="c1" />);
+  const badge = await screen.findByLabelText("Walls: local ports open");
+  expect(badge.getAttribute("title")).toBe(why);
+  expect(document.querySelector(".sandbox-walls--local.is-warning")).toBeTruthy();
+  expect(screen.queryByLabelText("Walled")).toBeNull();
+  // Turning it off asks nothing.
+  fireEvent.click(screen.getByRole("switch", { name: "Allow local servers" }));
+  await waitFor(() => expect(api.walls_allow_local).toHaveBeenCalledWith("c1", false));
+  expect(askFirst).not.toHaveBeenCalled();
+});
+
+it("restart names are listed", async () => {
+  api.sandbox_status.mockResolvedValue(status(WINDOWS));
+  api.walls_allow_local.mockResolvedValueOnce({ ok: true, local_servers: true, restart: ["vite", "api"] });
+  render(<SandboxSection convId="c1" />);
+  fireEvent.click(await screen.findByRole("switch", { name: "Allow local servers" }));
+  expect(await screen.findByText("Restart vite, api to use it")).toBeTruthy();
+});
+
+it("a refused allow leaves it off", async () => {
+  api.sandbox_status.mockResolvedValue(status(WINDOWS));
+  api.walls_allow_local.mockResolvedValueOnce({ ok: false, error: "The local secret guard could not start." } as never);
+  render(<SandboxSection convId="c1" />);
+  const toggle = await screen.findByRole("switch", { name: "Allow local servers" });
+  fireEvent.click(toggle);
+  expect((await screen.findByRole("alert")).textContent).toBe("The local secret guard could not start.");
+  expect(toggle).toHaveProperty("checked", false);
+  expect(screen.getByLabelText("Walled")).toBeTruthy();
+});
+
+it("has no local servers switch on macOS, Linux or VM sandboxes", async () => {
+  for (const walls of [{ walls: "native", walls_backend: "seatbelt" }, { walls: "native", walls_backend: "bubblewrap" }, { walls: "vm", walls_backend: "vm" }]) {
+    api.sandbox_status.mockResolvedValue(status(walls));
+    render(<SandboxSection convId="c1" />);
+    await screen.findByText("Sandbox");
+    await waitFor(() => expect(document.querySelector(".sandbox-walls")).toBeTruthy());
+    expect(screen.queryByRole("switch")).toBeNull();
+    cleanup();
+  }
 });
 
 it("shows no badge when the backend does not report walls yet", async () => {

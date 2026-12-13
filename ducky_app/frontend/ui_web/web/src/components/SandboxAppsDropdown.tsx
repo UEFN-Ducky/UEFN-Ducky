@@ -7,7 +7,7 @@ import { requestOpenSandboxTab } from "../navigation/openSandboxTab";
 import { popOrigin, useDropdownDismiss, useMenuPop } from "./DropdownPanel";
 import { Icons } from "../icons/Icons";
 import type { SandboxApp as PanelSandboxApp } from "../types/panel";
-import { WallsFixButton, wallsFix, type SandboxWallsInfo } from "./SandboxSection";
+import { LocalServersSwitch, WallsFixButton, canAllowLocal, wallsFix, type SandboxWallsInfo } from "./SandboxSection";
 
 /** What a row is (S8.7): an app a sandbox launched, or a container, compose stack, Kubernetes
  * pod file or cluster it runs. Rows without `kind` are apps. */
@@ -371,6 +371,10 @@ export function SandboxAppsDropdown() {
                   aria-label={`Open ${app.name} in your browser`} onClick={() => openOutside(port)}>
                   <Icons.Globe />
                 </button>
+              ) : null}
+              {app.running && app.open_ports?.length === 0 && canAllowLocal(app) ? (
+                <LocalServersSwitch convId={app.conv_id} on={!!app.local_servers} onDone={() => void refresh()}
+                  onError={setProblem} />
               ) : null}
               <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Logs"
                 aria-label={`Logs of ${app.name}`} onClick={() => openInTab(app, "logs")}>

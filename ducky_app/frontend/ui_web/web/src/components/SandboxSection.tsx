@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { setVisibleInterval } from "../utils/visibleInterval";
-import { useConfirmModal } from "../contexts/ConfirmModalContext";
+import { confirmFromHost, useConfirmModal } from "../contexts/ConfirmModalContext";
 import { getApi } from "../hooks/usePanelApi";
 import { Icons } from "../icons/Icons";
 import type { SandboxProgram, SandboxStatus } from "../types/panel";
@@ -15,11 +15,69 @@ export interface SandboxWallsInfo {
   walls?: SandboxWalls;
   walls_backend?: string;
   walls_why?: string;
+  /** S3.13: the person allowed this Windows sandbox to serve on local ports (weaker walls). */
+  local_servers?: boolean;
 }
-/** The person's own fixes for a 'Not walled' sandbox (S8.5, S5.4); never agent tools. */
+/** The person's own fixes for a 'Not walled' sandbox (S8.5, S5.4) and S3.13's local-servers
+ * switch; never agent tools. */
 interface WallsFixApi {
   walls_enable_wsl?(): Promise<{ ok: boolean; restart_needed?: boolean; error?: string }>;
   walls_allow_apparmor?(): Promise<{ ok: boolean; error?: string }>;
+  walls_allow_local?(conv_id: string, on: boolean): Promise<{
+    ok: boolean; local_servers?: boolean; restart?: string[]; error?: string;
+  }>;
+}
+
+/** Windows native walls keep local ports closed; only they get the 'Allow local servers' switch. */
+export const canAllowLocal = (w: SandboxWallsInfo) => w.walls === "native" && w.walls_backend === "processcontainer";
+const LOCAL_OPEN = "Walls: local ports open";
+const LOCAL_ASK = "Programs in this sandbox will be able to reach every local port on this PC. Allow?";
+
+/** The person's 'Allow local servers' switch for one Windows sandbox (S3.13). Turning it on asks
+ * first. A failure goes to `onError` (the caller's alert line) or its own, and the switch stays
+ * as it was. */
+export function LocalServersSwitch({ convId, on, onDone, onError }: {
+  convId: string; on: boolean; onDone: () => void; onError?: (error: string) => void;
+}) {
+  const [checked, setChecked] = useState(on);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => setChecked(on), [on]);
+  const fail = (text: string) => (onError ? onError(text) : setError(text));
+  const flip = async (next: boolean) => {
+    if (next && !(await confirmFromHost({
+      title: "Allow local servers?", message: LOCAL_ASK, confirmLabel: "Allow", danger: true,
+    }).catch(() => false))) return;
+    setBusy(true);
+    setNote("");
+    setError("");
+    try {
+      const got = await (getApi() as WallsFixApi | null | undefined)?.walls_allow_local?.(convId, next);
+      if (!got) fail("This Ducky can't switch local servers yet.");
+      else if (!got.ok) fail(got.error || "That didn't work.");
+      else {
+        setChecked(got.local_servers ?? next);
+        if (got.restart?.length) setNote(`Restart ${got.restart.join(", ")} to use it`);
+      }
+    } catch (e) {
+      fail(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+      onDone();
+    }
+  };
+  return (
+    <span className="sandbox-local-servers">
+      <label className="sandbox-local-servers-switch">
+        <input type="checkbox" role="switch" checked={checked} disabled={busy}
+          onChange={(e) => void flip(e.target.checked)} />
+        Allow local servers
+      </label>
+      {note ? <span className="sandbox-walls-note" role="status">{note}</span> : null}
+      {error ? <span className="sandbox-walls-note is-error" role="alert">{error}</span> : null}
+    </span>
+  );
 }
 
 const BADGE: Record<"native" | "vm" | "off" | "none", string> = {
@@ -68,19 +126,23 @@ export function WallsFixButton({ fix, onDone }: { fix: "wsl" | "apparmor"; onDon
 }
 
 /** One badge for the sandbox's walls, the reason under 'Not walled' and its fix button. */
-function WallsBadge({ status, onFixed }: { status: SandboxWallsInfo; onFixed: () => void }) {
+function WallsBadge({ convId, status, onFixed }: { convId: string; status: SandboxWallsInfo; onFixed: () => void }) {
   if (status.walls === undefined) return null;
-  const kind = status.walls === false ? "none" : status.walls;
-  const label = BADGE[kind];
+  const local = canAllowLocal(status) && status.local_servers === true;
+  const kind = local ? "local" : status.walls === false ? "none" : status.walls;
+  const label = kind === "local" ? LOCAL_OPEN : BADGE[kind];
+  const tip = kind === "local"
+    ? status.walls_why || "Programs in this sandbox can reach every local port on this PC."
+    : status.walls_backend ? `${label} (${status.walls_backend})` : label;
   const fix = kind === "none" ? wallsFix(status.walls_why) : null;
   return (
-    <div className={`sandbox-walls sandbox-walls--${kind}`}>
-      <span className="sandbox-walls-badge" aria-label={label}
-        title={status.walls_backend ? `${label} (${status.walls_backend})` : label}>
+    <div className={`sandbox-walls sandbox-walls--${kind}${kind === "local" ? " is-warning" : ""}`}>
+      <span className="sandbox-walls-badge" aria-label={label} title={tip}>
         <Icons.Shield /> {label}
       </span>
       {kind === "none" && status.walls_why ? <div className="sandbox-walls-why">{status.walls_why}</div> : null}
       {fix ? <WallsFixButton fix={fix} onDone={onFixed} /> : null}
+      {canAllowLocal(status) ? <LocalServersSwitch convId={convId} on={local} onDone={onFixed} /> : null}
     </div>
   );
 }
@@ -157,7 +219,7 @@ export function SandboxSection({ convId }: { convId: string }) {
           {status.size_mb ?? 0} MB
         </span>
       </button>
-      <WallsBadge status={status} onFixed={() => void refresh()} />
+      <WallsBadge convId={convId} status={status} onFixed={() => void refresh()} />
       {open ? (
         <div className="context-usage-panel-accordion-body sandbox-section-body">
           {status.size_warning ? (
