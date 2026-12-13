@@ -1,0 +1,199 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { VolumesPage, deleteBlockers, type VolumeInfo, type VolumeJob, type VolumesApi, type VolumesInventory } from "./VolumesPage";
+
+const NOW = 1_797_000_000;
+
+const vol = (over: Partial<VolumeInfo> = {}): VolumeInfo => ({
+  id: "v-shop",
+  name: "shop-db",
+  identity: "vol-1@1796990000",
+  owner: { person: "Sam", project: "Shop", conv_id: "chat-1", chat_exists: true },
+  mounts: [],
+  retained: false,
+  size_mb: 512,
+  latest_backup: { id: "b1", created: NOW - 7200, size_mb: 500, verified: true },
+  references: [],
+  ...over,
+});
+
+const inv = (over: Partial<VolumesInventory> = {}): VolumesInventory => ({
+  online: true,
+  at: NOW,
+  volumes: [vol()],
+  binds: [],
+  ...over,
+});
+
+const job = (over: Partial<VolumeJob> = {}): VolumeJob => ({ id: "j1", action: "restore", state: "running", started: NOW, ...over });
+
+function fakeApi(first: VolumesInventory): VolumesApi & Record<string, ReturnType<typeof vi.fn>> {
+  return {
+    inventory: vi.fn(async () => ({ ok: true as const, generation: 3, ...first })),
+    backup: vi.fn(async () => ({ ok: true as const, generation: 3, job: job({ action: "backup" }) })),
+    restore_copy: vi.fn(async () => ({ ok: true as const, generation: 3, job: job() })),
+    job: vi.fn(async () => ({ ok: true as const, generation: 3, job: job({ state: "done", integrity: "pass", copy_id: "v-copy" }) })),
+    cancel: vi.fn(async () => ({ ok: true as const, generation: 3 })),
+    cutover: vi.fn(async () => ({ ok: true as const, generation: 4 })),
+    remove: vi.fn(async () => ({ ok: true as const, generation: 4 })),
+  };
+}
+
+const show = (api: VolumesApi) => render(<VolumesPage api={api} pollMs={0} now={() => NOW} />);
+const card = (name: string) => screen.findByRole("article", { name: `Volume ${name}` });
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+it("lists owner, mounts, size, backup age and verification; bind files apart with their lifecycle", async () => {
+  const api = fakeApi(
+    inv({
+      volumes: [vol({ mounts: [{ row_id: "r1", name: "web", writing: false }] })],
+      binds: [{ id: "bn", host_label: "Shop/src", guest_path: "/app", row_name: "web", lifecycle: "yours" }],
+    }),
+  );
+  show(api);
+  const c = within(await card("shop-db"));
+  expect(c.getByText("Sam · Shop")).toBeTruthy();
+  expect(c.getByText("web")).toBeTruthy();
+  expect(c.getByText("512 MB")).toBeTruthy();
+  expect(c.getByText(/2 h ago · 500 MB · Verified/)).toBeTruthy();
+  const binds = within(screen.getByRole("region", { name: "Bind-mounted files" }));
+  expect(binds.getByText("Shop/src")).toBeTruthy();
+  expect(binds.getByText(/Ducky never deletes them/)).toBeTruthy();
+  expect(within(screen.getByRole("region", { name: "Data volumes" })).queryByText("Shop/src")).toBeNull();
+});
+
+it("keeps data whose chat is gone, listed under Kept data", async () => {
+  const api = fakeApi(inv({ volumes: [vol({ retained: true, owner: { person: "Sam", project: "Shop", conv_id: "gone", chat_exists: false } })] }));
+  show(api);
+  const kept = within(await screen.findByRole("region", { name: "Kept data" }));
+  expect(kept.getByText("shop-db")).toBeTruthy();
+  expect(kept.getByText(/chat removed: data kept/)).toBeTruthy();
+});
+
+it("blocks backup and cutover while a row is writing, naming the writer", async () => {
+  const api = fakeApi(inv({ volumes: [vol({ mounts: [{ row_id: "r1", name: "worker", writing: true }] })] }));
+  show(api);
+  const c = within(await card("shop-db"));
+  expect((c.getByRole("button", { name: "Back up" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(c.getByText(/Writing now: worker/)).toBeTruthy();
+  fireEvent.click(c.getByRole("button", { name: "Restore as copy" }));
+  expect(await c.findByRole("button", { name: "Switch to the copy" })).toHaveProperty("disabled", true);
+});
+
+it("restores a verified backup as a copy into a new project, then switches only when asked", async () => {
+  const api = fakeApi(inv({ volumes: [vol({ retained: true, owner: { person: "Sam", project: "Shop", chat_exists: false } })] }));
+  show(api);
+  const c = within(await card("shop-db"));
+  fireEvent.change(c.getByLabelText("Restore into project"), { target: { value: "Shop 2" } });
+  fireEvent.click(c.getByRole("button", { name: "Restore as copy" }));
+  await c.findByText(/Copy restored and verified/);
+  expect(api.restore_copy).toHaveBeenCalledWith("b1", "Shop 2", 3);
+  expect(api.cutover).not.toHaveBeenCalled();
+  fireEvent.click(c.getByRole("button", { name: "Switch to the copy" }));
+  await waitFor(() => expect(api.cutover).toHaveBeenCalledWith("v-shop", "v-copy", 3));
+});
+
+it("a failed restore or failed integrity check offers no cutover and says the original is untouched", async () => {
+  const api = fakeApi(inv());
+  api.job.mockResolvedValueOnce({ ok: true, generation: 3, job: job({ state: "failed", error: "disk full" }) });
+  show(api);
+  const c = within(await card("shop-db"));
+  fireEvent.click(c.getByRole("button", { name: "Restore as copy" }));
+  expect(await c.findByText(/Restore failed: disk full\. shop-db is untouched/)).toBeTruthy();
+  expect(c.queryByRole("button", { name: "Switch to the copy" })).toBeNull();
+
+  api.job.mockResolvedValueOnce({ ok: true, generation: 3, job: job({ state: "done", integrity: "fail", copy_id: "v-bad" }) });
+  fireEvent.click(c.getByRole("button", { name: "Restore as copy" }));
+  expect(await c.findByText(/failed its integrity check/)).toBeTruthy();
+  expect(c.queryByRole("button", { name: "Switch to the copy" })).toBeNull();
+});
+
+it("cancels a running restore", async () => {
+  const api = fakeApi(inv());
+  let release!: () => void;
+  api.job.mockImplementationOnce(
+    () => new Promise((r) => (release = () => r({ ok: true, generation: 3, job: job({ state: "cancelled" }) }))),
+  );
+  show(api);
+  const c = within(await card("shop-db"));
+  fireEvent.click(c.getByRole("button", { name: "Restore as copy" }));
+  fireEvent.click(await c.findByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(api.cancel).toHaveBeenCalledWith("j1"));
+  release();
+  expect(await c.findByText(/Cancelled\. shop-db is untouched/)).toBeTruthy();
+});
+
+it("offline inventory: shows the saved list, blocks backup, restore and delete", async () => {
+  const api = fakeApi(inv({ online: false }));
+  show(api);
+  expect(await screen.findByText(/Engine offline: showing the saved inventory/)).toBeTruthy();
+  const c = within(await card("shop-db"));
+  for (const name of ["Back up", "Restore as copy", "Delete volume"]) {
+    expect((c.getByRole("button", { name }) as HTMLButtonElement).disabled).toBe(true);
+  }
+  expect(c.getByText(/Can't delete: engine offline/)).toBeTruthy();
+});
+
+it("deletes only after typing the name, sending the exact identity", async () => {
+  const api = fakeApi(inv());
+  show(api);
+  const c = within(await card("shop-db"));
+  expect(c.getByText("vol-1@1796990000", { selector: "dd code" })).toBeTruthy();
+  const del = c.getByRole("button", { name: "Delete volume" }) as HTMLButtonElement;
+  expect(del.disabled).toBe(true);
+  fireEvent.change(c.getByLabelText("Type shop-db to confirm"), { target: { value: "shop-db" } });
+  expect(del.disabled).toBe(false);
+  fireEvent.click(del);
+  await waitFor(() => expect(api.remove).toHaveBeenCalledWith("v-shop", "vol-1@1796990000", 3));
+});
+
+it("a changed identity clears the typed confirmation", async () => {
+  const api = fakeApi(inv());
+  show(api);
+  const c = within(await card("shop-db"));
+  fireEvent.change(c.getByLabelText("Type shop-db to confirm"), { target: { value: "shop-db" } });
+  api.inventory.mockResolvedValueOnce({ ok: true, generation: 4, ...inv({ volumes: [vol({ identity: "vol-2@1797000000" })] }) });
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await c.findByText(/This volume changed since you looked/)).toBeTruthy();
+  expect((c.getByLabelText("Type shop-db to confirm") as HTMLInputElement).value).toBe("");
+  expect((c.getByRole("button", { name: "Delete volume" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(api.remove).not.toHaveBeenCalled();
+});
+
+it("a newly attached volume appears and can't be deleted while mounted", async () => {
+  const api = fakeApi(inv());
+  show(api);
+  await card("shop-db");
+  api.inventory.mockResolvedValueOnce({
+    ok: true,
+    generation: 4,
+    ...inv({ volumes: [vol(), vol({ id: "v-new", name: "cache-db", identity: "vol-9@1", mounts: [{ row_id: "r2", name: "api", writing: true }] })] }),
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  const c = within(await card("cache-db"));
+  expect(c.getByText(/Can't delete: mounted by api/)).toBeTruthy();
+  expect((c.getByLabelText("Type cache-db to confirm") as HTMLInputElement).disabled).toBe(true);
+});
+
+it("deleteBlockers names each reason: mounted, offline, unverified, referenced", () => {
+  expect(deleteBlockers(vol(), true)).toEqual([]);
+  expect(
+    deleteBlockers(
+      vol({ mounts: [{ row_id: "r", name: "web", writing: false }], latest_backup: { id: "b", created: 1, size_mb: 1, verified: null }, references: ["shop stack"] }),
+      false,
+    ),
+  ).toEqual(["mounted by web", "engine offline", "no verified backup", "referenced by shop stack"]);
+  expect(deleteBlockers(vol({ latest_backup: null }), true)).toEqual(["no verified backup"]);
+});
+
+it("shows a refusal with its fix instead of an empty list", async () => {
+  const api = fakeApi(inv());
+  api.inventory.mockResolvedValueOnce({ ok: false, code: "disconnected", error: "Ducky-Backend is not answering.", fix: "Restart Ducky." });
+  show(api);
+  expect((await screen.findByRole("alert")).textContent).toBe("Ducky-Backend is not answering. Restart Ducky.");
+});

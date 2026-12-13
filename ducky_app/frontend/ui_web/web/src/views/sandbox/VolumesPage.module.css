@@ -1,0 +1,18 @@
+.page { display: flex; flex-direction: column; gap: 12px; }
+.toolbar { display: flex; justify-content: flex-end; }
+.card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+.head { display: flex; align-items: center; gap: 8px; }
+.name { font-weight: 600; }
+.muted { color: var(--muted); }
+.warn { color: var(--amber); }
+.offline { color: var(--amber); }
+.badge { border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; margin-left: 6px; font-size: 0.85em; }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 8px 0; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.job { margin-top: 8px; display: flex; align-items: center; gap: 8px; }
+.danger { margin-top: 8px; }
+.danger summary { color: var(--red); cursor: pointer; }
+.binds { list-style: none; padding: 0; margin: 0; }
+.binds li { padding: 4px 0; }

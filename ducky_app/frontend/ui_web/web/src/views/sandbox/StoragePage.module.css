@@ -1,0 +1,6 @@
+.page { display: flex; flex-direction: column; gap: 16px; }
+.muted { color: var(--muted); }
+.warn { color: var(--amber); }
+.list { list-style: none; padding: 0; margin: 4px 0 8px; }
+.list li { padding: 2px 0; }
+.badge { border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; margin-left: 6px; font-size: 0.85em; }
