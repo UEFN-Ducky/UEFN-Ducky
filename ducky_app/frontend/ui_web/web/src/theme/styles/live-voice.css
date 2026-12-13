@@ -367,7 +367,7 @@
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--surface, var(--bg));
-  box-shadow: var(--shadow-lg, 0 12px 40px rgba(0, 0, 0, 0.5));
+  box-shadow: var(--shadow-lg);
 }
 
 .voice-settings-pop-head {
