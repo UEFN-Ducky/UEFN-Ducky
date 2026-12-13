@@ -239,6 +239,9 @@ pub const SERVED: &[&str] = &[
     "sandbox_build_history",
     "sandbox_build_watch",
     "sandbox_build_cancel",
+    "sandbox_backup",
+    "sandbox_backups",
+    "sandbox_restore_copy",
     "sandbox_jobs",
     "sandbox_job",
     "sandbox_job_cancel",
@@ -280,11 +283,8 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_stop_container", "no panel adapter over containers::stop with the chat (sandbox/containers.rs)"),
     ("sandbox_preview", "no row preview function (sandbox/rows.rs)"),
     ("sandbox_transfer", "no PC-to-container file copy: inspect.rs only copies out (sandbox/inspect.rs)"),
-    ("sandbox_backup", "no panel adapter over backup::export_volume as a job (sandbox/backup.rs)"),
-    ("sandbox_backups", "no panel adapter over backup.rs: nothing lists a volume's backups (sandbox/backup.rs)"),
     ("sandbox_restore", "no in-place restore in backup.rs (sandbox/backup.rs)"),
-    ("sandbox_restore_copy", "no panel adapter over backup::restore_copy as a job (sandbox/backup.rs)"),
-    ("sandbox_volume_cutover", "backup::cut_over has no panel adapter (sandbox/backup.rs)"),
+    ("sandbox_volume_cutover", "no function points a stopped service's mount at another volume: backup::cut_over's apply (sandbox/vm/stacks.rs or sandbox/containers.rs); panel.rs cutover_answer is ready"),
     ("sandbox_revisions", "no panel reader over saved revisions (sandbox/services.rs)"),
     ("sandbox_recovery", "no panel reader over the VM's recovery state (sandbox/vm.rs)"),
     ("sandbox_recover", "no panel adapter over the VM's recover (sandbox/vm.rs)"),
@@ -494,10 +494,16 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 out
             }
             "sandbox_volume_cutover" => {
-                // `sandbox/backup.rs` (its `cut_over`) is not compiled into this build yet.
+                // `cutover_answer` is ready; no function on main points a service's mount at another volume.
                 let mut out = unsupported(name);
                 out["fix"] = "Switching to a restored copy comes with a newer Ducky; the volume and its copy are unchanged.".into();
                 out
+            }
+            "sandbox_backup" | "sandbox_backups" | "sandbox_restore_copy" => {
+                let inv = inventory::shared();
+                tokio::task::spawn_blocking(move || backups_live(name, &args, inv.as_deref()))
+                    .await
+                    .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
             // The credential store, the registry and Podman block: off the async threads.
             "sandbox_registry_connect" | "sandbox_registry_revoke" | "sandbox_image_preview" | "sandbox_container_create" => tokio::task::spawn_blocking(move || {
@@ -1541,8 +1547,8 @@ fn volume_info(v: &Volume) -> Value {
         "mounts": v.mounts.iter().map(|m| json!({"row_id": m, "name": m, "writing": true})).collect::<Vec<_>>(),
         "retained": v.state == crate::sandbox::volumes::State::Retained,
         "size_mb": v.size.unwrap_or(0) / (1024 * 1024),
-        // ponytail: backups join here once `sandbox/backup.rs` is compiled and lists them.
-        "latest_backup": null,
+        // `verified` null: listing never re-hashes; `sandbox_backups` verifies each one.
+        "latest_backup": backups_of(&backups_dir(&v.key.chat), &v.engine).first().map(|(_, m)| json!({"id": backup_id(m), "created": m.created, "size_mb": m.archive_bytes / (1024 * 1024), "verified": null})),
         "references": v.dependents.iter().collect::<Vec<_>>(),
     })
 }
@@ -1601,6 +1607,190 @@ fn delete_row_volumes(store: &Volumes, engine: &dyn VolumeEngine, chats: &[Strin
         deleted.push(v.key.name.clone());
     }
     json!({"ok": true, "deleted": deleted})
+}
+
+// ── volume backups: make, list, restore to a copy, cutover ──
+
+use crate::sandbox::backup::{self, Manifest, Restored, VolumeIo};
+
+/// Ducky's own backups folder for `chat`, outside every sandbox.
+// ponytail: defined here; move to backup.rs or paths.rs when another caller needs it.
+fn backups_dir(chat: &str) -> PathBuf {
+    crate::app_data_dir().join("sandbox-backups").join(chat)
+}
+
+fn backup_id(m: &Manifest) -> String {
+    m.archive.strip_suffix(".tar").unwrap_or(&m.archive).to_string()
+}
+
+/// `engine`'s backups in `dir` (their manifests), newest first.
+fn backups_of(dir: &Path, engine: &str) -> Vec<(PathBuf, Manifest)> {
+    let mut out: Vec<(PathBuf, Manifest)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".manifest.json"))
+        .filter_map(|p| Some((p.clone(), serde_json::from_slice::<Manifest>(&std::fs::read(&p).ok()?).ok()?)))
+        .filter(|(_, m)| m.source.engine == engine)
+        .collect();
+    out.sort_by(|a, b| b.1.created.cmp(&a.1.created).then(b.0.cmp(&a.0)));
+    out
+}
+
+/// A settled job as `VolumeJob` reads it.
+fn settled(id: &str, action: &str, now: u64, result: Result<Value, String>) -> Value {
+    let mut job = json!({"id": id, "action": action, "started": now, "ended": now});
+    match result {
+        Ok(extra) => {
+            job["state"] = "done".into();
+            if let (Some(job), Some(extra)) = (job.as_object_mut(), extra.as_object()) {
+                job.extend(extra.clone());
+            }
+        }
+        Err(error) => {
+            job["state"] = "failed".into();
+            job["error"] = error.into();
+        }
+    }
+    json!({"ok": true, "job": job})
+}
+
+fn find_volume<'a>(vols: &'a [Volume], id: &str) -> Result<&'a Volume, Value> {
+    vols.iter().find(|v| v.engine == id).ok_or_else(|| refusal("not_found", format!("No volume '{id}' in the Sandbox tab."), None))
+}
+
+/// `sandbox_backup(row_id)`: `preflight` (writers must be stopped) then `export_volume` into
+/// the owner's backups folder, then `verify`. The owner is the volume's own, from the store.
+fn backup_answer(io: &dyn VolumeIo, vols: &[Volume], volume_id: &str, dir_of: &dyn Fn(&str) -> PathBuf, free_bytes: u64, forbidden: &[PathBuf], now: u64) -> Value {
+    use backup::{Consistency, Limits, Source};
+    let v = match find_volume(vols, volume_id) {
+        Ok(v) => v,
+        Err(refused) => return refused,
+    };
+    let id = format!("{}-{now}", v.key.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>());
+    let source = Source { chat: v.key.chat.clone(), project: v.key.project.clone(), name: v.key.name.clone(), engine: v.engine.clone() };
+    let dir = dir_of(&v.key.chat);
+    let made = backup::preflight(io, &source, v.size.unwrap_or(0), free_bytes, &dir, forbidden, Consistency::WritersStopped)
+        .and_then(|pf| backup::export_volume(io, &pf, &id, now, &Limits::default(), &mut |_| {}, &std::sync::atomic::AtomicBool::new(false)))
+        .and_then(|made| backup::verify(&made.manifest_path, &Limits::default()))
+        .map(|made| json!({"integrity": "pass", "backup": made.summary()}));
+    settled(&id, "backup", now, made)
+}
+
+/// `sandbox_backups(row_id, cursor)`: `SandboxPage<SandboxBackup>`, newest first, each one
+/// re-checked with `verify` (`verified` false names a damaged or missing archive).
+fn backups_answer(vols: &[Volume], volume_id: &str, cursor: &str, dir_of: &dyn Fn(&str) -> PathBuf) -> Value {
+    let v = match find_volume(vols, volume_id) {
+        Ok(v) => v,
+        Err(refused) => return refused,
+    };
+    let all = backups_of(&dir_of(&v.key.chat), &v.engine);
+    let from = cursor.parse::<usize>().unwrap_or(0).min(all.len());
+    let to = (from + 50).min(all.len());
+    let items: Vec<Value> = all[from..to]
+        .iter()
+        .map(|(path, m)| {
+            let check = backup::verify(path, &backup::Limits::default());
+            json!({"id": backup_id(m), "row_id": volume_id, "created": m.created, "size_mb": m.archive_bytes / (1024 * 1024), "label": null, "verified": check.is_ok(), "error": check.err()})
+        })
+        .collect();
+    json!({"ok": true, "items": items, "next_cursor": (to < all.len()).then(|| to.to_string())})
+}
+
+/// Restored copies this run made: `cut_over` takes only what `restore_copy` returned.
+static RESTORED: std::sync::Mutex<Vec<Restored>> = std::sync::Mutex::new(Vec::new());
+
+/// `sandbox_restore_copy(backup_id, target_project, generation)`: `restore_copy` into a NEW
+/// volume, read back and compared; the source and the backup are never written. The owner
+/// is the backup's source chat, from its manifest.
+#[allow(clippy::too_many_arguments)]
+fn restore_answer(io: &dyn VolumeIo, vols: &[Volume], args: &Fields, current: u64, dir_of: &dyn Fn(&str) -> PathBuf, kept: &std::sync::Mutex<Vec<Restored>>, now: u64) -> Value {
+    if args.get("generation").and_then(Value::as_u64) != Some(current) {
+        return stale_volumes();
+    }
+    let wanted = pick(args, "backup_id");
+    let mut chats: Vec<&str> = vols.iter().map(|v| v.key.chat.as_str()).collect();
+    chats.sort();
+    chats.dedup();
+    let found = chats.iter().find_map(|chat| {
+        let dir = dir_of(chat);
+        vols.iter().filter(|v| v.key.chat == *chat).flat_map(|v| backups_of(&dir, &v.engine)).find(|(_, m)| backup_id(m) == wanted)
+    });
+    let Some((manifest_path, manifest)) = found else {
+        return refusal("not_found", format!("No backup '{wanted}' in the Sandbox tab."), None);
+    };
+    let src = &manifest.source;
+    let project = Some(pick(args, "target_project")).filter(|p| !p.trim().is_empty()).unwrap_or_else(|| src.project.clone());
+    let copy = format!("{}-copy-{now}", src.engine);
+    let restored = backup::restore_copy(io, &manifest_path, &src.chat, &project, &copy, &backup::Limits::default(), &std::sync::atomic::AtomicBool::new(false));
+    let result = restored.map(|r| {
+        let mut list = kept.lock().unwrap_or_else(|p| p.into_inner());
+        list.push(r.clone());
+        let excess = list.len().saturating_sub(16);
+        list.drain(..excess);
+        json!({"integrity": "pass", "copy_id": r.engine, "entries": r.entries})
+    });
+    settled(&format!("restore-{wanted}"), "restore", now, result)
+}
+
+/// `sandbox_volume_cutover(volume_id, copy_id, generation)`: `cut_over` with the service
+/// stopped (no live container mounts the volume); the prior volume is kept for `undo`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn cutover_answer(vols: &[Volume], restored: &[Restored], args: &Fields, current: u64, apply: impl FnOnce(&str) -> Result<(), String>) -> Value {
+    if args.get("generation").and_then(Value::as_u64) != Some(current) {
+        return stale_volumes();
+    }
+    let v = match find_volume(vols, &pick(args, "volume_id")) {
+        Ok(v) => v,
+        Err(refused) => return refused,
+    };
+    let copy_id = pick(args, "copy_id");
+    let Some(copy) = restored.iter().find(|r| r.engine == copy_id) else {
+        return refusal("not_found", format!("No restored copy '{copy_id}' from this run."), Some("Restore the backup to a copy again, then switch."));
+    };
+    let service = v.dependents.iter().next().cloned().unwrap_or_else(|| v.key.name.clone());
+    let mut mappings = std::collections::BTreeMap::from([(service.clone(), v.engine.clone())]);
+    match backup::cut_over(&mut mappings, &service, copy, v.mounts.is_empty(), apply) {
+        Ok(cut) => json!({"ok": true, "cutover": {"service": cut.service, "prior": cut.prior, "restored": cut.restored}}),
+        Err(error) => refusal("conflict", error, None),
+    }
+}
+
+/// Podman in Ducky's VM as `backup::VolumeIo`; `None` when no engine runs (nothing woken).
+fn podman_io() -> Option<backup::PodmanIo> {
+    use crate::sandbox::vm::engine::{self, Paths};
+    let e = engine::started()?;
+    let (os, machine) = (e.os(), e.machine().to_string());
+    Some(backup::PodmanIo { podman: Box::new(move |args: &[&str]| engine::podman(os, &Paths::this_ducky(), &machine).command(args)) })
+}
+
+fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
+    use crate::sandbox::{containers, image_archive, paths};
+    let rows: Vec<Row> = inv.map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+    let chats = job_chats(args, &rows);
+    let Some(first) = chats.first().cloned() else { return refusal("not_found", "No sandbox volumes on this PC.".into(), None) };
+    let root = match paths::sandbox_dir(&first, false) {
+        Ok(dir) => dir,
+        Err(error) => return refusal("invalid", error, None),
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // The one store: the one `with_live` hands over.
+    let answer = containers::with_live(&first, &first, &root, |ctx| {
+        let vols = listed(ctx.volumes, &chats);
+        if name == "sandbox_backups" {
+            return backups_answer(&vols, &pick(args, "row_id"), &pick(args, "cursor"), &backups_dir);
+        }
+        let Some(io) = podman_io() else { return no_engine() };
+        if name == "sandbox_backup" {
+            let row = pick(args, "row_id");
+            let chat = vols.iter().find(|v| v.engine == row).map_or(first.clone(), |v| v.key.chat.clone());
+            let dir = backups_dir(&chat);
+            return backup_answer(&io, &vols, &row, &backups_dir, image_archive::disk_free(&dir), &[paths::root()], now);
+        }
+        restore_answer(&io, &vols, args, volumes_generation(&vols), &backups_dir, &RESTORED, now)
+    });
+    answer.unwrap_or_else(|error| refusal("disconnected", error, Some("Open the Sandbox tab's Linux setup.")))
 }
 
 /// Ducky's Podman, for a confirmed volume delete.
@@ -2553,6 +2743,130 @@ mod tests {
             Ok(())
         }));
         assert_eq!(ok["cancel_requested"], true, "{ok}");
+    }
+
+    /// Podman volumes in memory; every import is recorded by volume.
+    #[derive(Default)]
+    struct FakeIo {
+        data: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        imports: std::sync::Mutex<Vec<String>>,
+        writers: Vec<String>,
+    }
+
+    impl VolumeIo for FakeIo {
+        fn writers(&self, _: &str) -> Result<Vec<String>, String> {
+            Ok(self.writers.clone())
+        }
+        fn exists(&self, engine: &str) -> Result<bool, String> {
+            Ok(self.data.lock().unwrap().contains_key(engine))
+        }
+        fn export(&self, engine: &str, out: &mut dyn std::io::Write) -> Result<(), String> {
+            let bytes = self.data.lock().unwrap().get(engine).cloned().ok_or("no such volume")?;
+            out.write_all(&bytes).map_err(|e| e.to_string())
+        }
+        fn create(&self, engine: &str) -> Result<(), String> {
+            self.data.lock().unwrap().insert(engine.into(), Vec::new());
+            Ok(())
+        }
+        fn import(&self, engine: &str, input: &mut dyn std::io::Read) -> Result<(), String> {
+            let mut bytes = Vec::new();
+            input.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            self.imports.lock().unwrap().push(engine.into());
+            self.data.lock().unwrap().insert(engine.into(), bytes);
+            Ok(())
+        }
+        fn remove(&self, engine: &str) -> Result<(), String> {
+            self.data.lock().unwrap().remove(engine);
+            Ok(())
+        }
+    }
+
+    /// chat-a's `shop_db` volume (an empty tar) and a FakeIo holding it.
+    fn shop_db() -> (Volumes, FakeIo, String) {
+        use crate::sandbox::volumes::Kind;
+        let store = Volumes::in_memory();
+        store.declare("chat-a", "shop", Kind::Volume, &json!({"shop_db": null}), 1).unwrap();
+        let engine = store.list("chat-a")[0].engine.clone();
+        let io = FakeIo::default();
+        io.data.lock().unwrap().insert(engine.clone(), vec![0u8; 1024]);
+        (store, io, engine)
+    }
+
+    #[test]
+    fn a_backup_lists_after_it_is_made() {
+        let (store, io, engine) = shop_db();
+        let base = scratch("backups");
+        let dir_of = |chat: &str| base.join(chat);
+        let vols = store.list("chat-a");
+        let made = backup_answer(&io, &vols, &engine, &dir_of, u64::MAX, &[], 100);
+        assert_eq!(made["job"]["state"], "done", "{made}");
+        assert_eq!(made["job"]["integrity"], "pass");
+        let listed = backups_answer(&vols, &engine, "", &dir_of);
+        assert_eq!(listed["items"].as_array().map(Vec::len), Some(1), "{listed}");
+        assert_eq!(listed["items"][0]["verified"], true);
+        assert_eq!(listed["items"][0]["id"], made["job"]["id"]);
+        assert!(include_str!("panel.rs").contains(&["backup::export_volume(io, &pf, ", "&id"].concat()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_restore_never_writes_the_source_volume() {
+        let (store, io, engine) = shop_db();
+        let base = scratch("restore");
+        let dir_of = |chat: &str| base.join(chat);
+        let vols = store.list("chat-a");
+        let made = backup_answer(&io, &vols, &engine, &dir_of, u64::MAX, &[], 100);
+        let id = made["job"]["id"].as_str().unwrap().to_string();
+        let kept = std::sync::Mutex::new(Vec::new());
+        let current = volumes_generation(&vols);
+        let stale = restore_answer(&io, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop")), ("generation", json!(current + 1))]), current, &dir_of, &kept, 101);
+        assert_eq!(stale["code"], "stale_generation", "{stale}");
+        let out = restore_answer(&io, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop")), ("generation", json!(current))]), current, &dir_of, &kept, 101);
+        assert_eq!(out["job"]["state"], "done", "{out}");
+        let copy = out["job"]["copy_id"].as_str().unwrap();
+        assert_ne!(copy, engine);
+        assert_eq!(*io.imports.lock().unwrap(), [copy.to_string()], "only the new copy is written");
+        assert_eq!(io.data.lock().unwrap()[&engine], vec![0u8; 1024], "the source is untouched");
+        assert_eq!(kept.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_cutover_with_the_service_running_is_refused() {
+        let (store, io, engine) = shop_db();
+        let base = scratch("cutover");
+        let dir_of = |chat: &str| base.join(chat);
+        let made = backup_answer(&io, &store.list("chat-a"), &engine, &dir_of, u64::MAX, &[], 100);
+        let id = made["job"]["id"].as_str().unwrap().to_string();
+        let kept = std::sync::Mutex::new(Vec::new());
+        let vols = store.list("chat-a");
+        let current = volumes_generation(&vols);
+        let restored = restore_answer(&io, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop")), ("generation", json!(current))]), current, &dir_of, &kept, 101);
+        let copy = restored["job"]["copy_id"].as_str().unwrap_or_else(|| panic!("{restored}")).to_string();
+        store.mount("chat-a", "shop", "shop_db", "ducky-db", "shop", 102).unwrap();
+        let running = store.list("chat-a");
+        let gen = volumes_generation(&running);
+        let args = fields(&[("volume_id", json!(engine)), ("copy_id", json!(copy)), ("generation", json!(gen))]);
+        let out = cutover_answer(&running, &kept.lock().unwrap(), &args, gen, |_| panic!("a running service is never switched"));
+        assert_eq!(out["code"], "conflict", "{out}");
+        assert!(out["error"].as_str().unwrap_or_default().contains("stop"), "{out}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_cannot_back_up() {
+        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn spy(_: Arc<Api>, _: &'static str, _: Fields) -> Reply {
+            RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { json!({"ok": true}) })
+        }
+        let mut services = Services::empty();
+        services.set(Service::Backups, spy);
+        for name in ["sandbox_backup", "sandbox_backups", "sandbox_restore_copy", "sandbox_volume_cutover"] {
+            let out = call_in(&services, api(), name, fields(&[("row_id", json!("v")), ("generation", json!(1))]), Caller::Remote).await;
+            assert_eq!(out["code"], "forbidden", "{name}: {out}");
+        }
+        assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
