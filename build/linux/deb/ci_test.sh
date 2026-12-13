@@ -8,7 +8,7 @@ version=$1 tarball=$(readlink -f "$2")
 here=$(cd "$(dirname "$0")" && pwd)
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends dpkg-dev apt-utils gnupg xvfb xauth ca-certificates python3
+apt-get install -y --no-install-recommends dpkg-dev apt-utils gnupg xvfb xauth ca-certificates python3 apparmor
 
 work=$(mktemp -d)
 tar -C "$work" -xf "$tarball"
@@ -28,9 +28,10 @@ apt-get install -y uefn-ducky
 test -x /usr/bin/uefn-ducky
 test -f /usr/share/applications/uefn-ducky.desktop
 test -f /usr/share/icons/hicolor/256x256/apps/uefn-ducky.png
+apparmor_parser -QK /usr/share/uefn-ducky/apparmor/uefn-ducky-bwrap  # parses; no kernel load in CI
 xvfb-run -a uefn-ducky --runtime-smoke "$work/smoke.json"
 python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['ok'], r" "$work/smoke.json"
 
 apt-get remove -y --purge uefn-ducky
-test ! -e /opt/uefn-ducky && test ! -e /usr/bin/uefn-ducky
+test ! -e /opt/uefn-ducky && test ! -e /usr/bin/uefn-ducky && test ! -e /etc/apparmor.d/uefn-ducky-bwrap
 echo "deb: install, start and remove OK"

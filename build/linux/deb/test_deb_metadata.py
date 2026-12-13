@@ -29,6 +29,16 @@ def test_recommends_has_podman():
     assert "podman" not in _names(fields["Depends"])
 
 
+def test_the_apparmor_rule_ships_and_postinst_leaves_a_distro_profile_alone():
+    rule = (HERE.parent / "apparmor" / "uefn-ducky-bwrap").read_text(encoding="utf-8")
+    assert "profile uefn-ducky-bwrap /usr/bin/bwrap flags=(unconfined) {" in rule and "  userns," in rule
+    script = (HERE / "build_deb.sh").read_text(encoding="utf-8")
+    assert '"$here/../apparmor/uefn-ducky-bwrap" "$stage/usr/share/uefn-ducky/apparmor/uefn-ducky-bwrap"' in script
+    assert "aa-enabled --quiet" in script and 'apparmor_parser -r "$dst"' in script
+    assert "/usr/bin/bwrap([[:space:]{]|$)' /etc/apparmor.d/* | grep -qvx \"$dst\"" in script
+    assert 'apparmor_parser -R "$dst"' in script  # postrm unloads it
+
+
 def test_control_is_filled_in_by_build_deb():
     fields = _fields()
     assert fields["Package"] == "uefn-ducky"

@@ -32,9 +32,29 @@ cp -a uefn-ducky %{buildroot}/opt/uefn-ducky
 ln -s /opt/uefn-ducky/uefn-ducky %{buildroot}%{_bindir}/uefn-ducky
 install -Dm644 %{ducky_packaging}/uefn-ducky.desktop %{buildroot}%{_datadir}/applications/uefn-ducky.desktop
 cp -r %{ducky_packaging}/icons %{buildroot}%{_datadir}/icons
+install -Dm644 %{ducky_packaging}/../../build/linux/apparmor/uefn-ducky-bwrap %{buildroot}%{_datadir}/uefn-ducky/apparmor/uefn-ducky-bwrap
+
+# The AppArmor rule for /usr/bin/bwrap (openSUSE and other AppArmor systems): installed only
+# when AppArmor is on and no other profile already names /usr/bin/bwrap.
+%post
+dst=/etc/apparmor.d/uefn-ducky-bwrap
+if command -v aa-enabled >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null \
+  && ! grep -lsE '^[[:space:]]*(profile[[:space:]]+[^[:space:]]+[[:space:]]+)?/usr/bin/bwrap([[:space:]{]|$)' /etc/apparmor.d/* | grep -qvx "$dst"; then
+  install -m644 %{_datadir}/uefn-ducky/apparmor/uefn-ducky-bwrap "$dst"
+  apparmor_parser -r "$dst" || echo "uefn-ducky: could not load $dst" >&2
+fi
+exit 0
+
+%postun
+if [ "$1" = 0 ] && [ -f /etc/apparmor.d/uefn-ducky-bwrap ]; then
+  apparmor_parser -R /etc/apparmor.d/uefn-ducky-bwrap 2>/dev/null || true
+  rm -f /etc/apparmor.d/uefn-ducky-bwrap
+fi
+exit 0
 
 %files
 /opt/uefn-ducky
 %{_bindir}/uefn-ducky
 %{_datadir}/applications/uefn-ducky.desktop
 %{_datadir}/icons/hicolor/*/apps/uefn-ducky.png
+%{_datadir}/uefn-ducky/apparmor/uefn-ducky-bwrap
