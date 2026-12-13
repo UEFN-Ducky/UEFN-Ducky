@@ -36,6 +36,7 @@ pub mod paths;
 pub mod policy;
 pub mod programs;
 pub mod project_services;
+pub mod registry;
 pub mod relay;
 pub mod resource_control;
 pub mod resources;
@@ -49,6 +50,7 @@ pub mod stats;
 pub mod teardown;
 pub mod tools;
 pub mod vm;
+pub mod volumes;
 pub mod walls;
 pub mod watchdog;
 pub mod wsl;
@@ -190,12 +192,12 @@ async fn open_sandbox(conv_id: &str) -> Result<Value, String> {
         let size = size_of(&cid);
         let env = paths::sandbox_env(&sandbox, &Map::new());
         let profile: Map<String, Value> = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP"].iter().map(|key| (key.to_string(), json!(env[*key]))).collect();
-        Ok::<_, String>(json!({
+        Ok::<_, String>(with_images(json!({
             "ok": true, "path": sandbox.to_string_lossy(), "work": sandbox.join("work").to_string_lossy(),
             "downloads": sandbox.join("downloads").to_string_lossy(), "profile": profile, "size_mb": mb(size),
             "size_warning": size > paths::SIZE_WARN_BYTES, "runtimes": runtimes::installed(), "programs": [],
             "manifest": paths::summary(&sandbox, 10),
-        }))
+        })))
     })
     .await??;
     programs::reap().await;
@@ -391,22 +393,83 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
             add_hint(&mut result, hint);
             body.push_str(&format!("\nHint: {hint}"));
         }
-        {
-            let mut runs = locked(&BACKGROUND);
-            if let Some((_, run)) = runs.iter_mut().find(|(id, _)| *id == sid) {
-                run.output_full = kept;
-                run.result = Some(result);
-            }
-        }
-        // Wake the chat: an agent that ended its turn on this run (as told) slept until the
-        // person typed (Dec 13 2026). The same notice ducky_terminal_run's background jobs send.
-        if !conv.is_empty() {
-            if let Ok(mail) = crate::agent::teams::broker::shared(&api).await {
-                let _ = mail.notice(&format!("terminal:{sid}"), &conv, &body, crate::terminals::session::now()).await;
-            }
-        }
+        keep_result(&sid, kept, result);
+        wake_chat(&api, &conv, &sid, &body).await;
     });
     json!({"ok": true, "session_id": session, "running": true, "read_with": format!("sandbox_output(session_id=\"{session}\")")})
+}
+
+/// A background run's end, kept for `sandbox_output`.
+fn keep_result(id: &str, kept: String, result: Value) {
+    let mut runs = locked(&BACKGROUND);
+    if let Some((_, run)) = runs.iter_mut().find(|(run_id, _)| run_id == id) {
+        run.output_full = kept;
+        run.result = Some(result);
+    }
+}
+
+/// Wake the chat: an agent that ended its turn on a background run (as told) slept until the
+/// person typed (Dec 13 2026). The same notice ducky_terminal_run's background jobs send.
+async fn wake_chat(api: &Arc<Api>, conv: &str, id: &str, body: &str) {
+    if !conv.is_empty() {
+        if let Ok(mail) = crate::agent::teams::broker::shared(api).await {
+            let _ = mail.notice(&format!("terminal:{id}"), conv, body, crate::terminals::session::now()).await;
+        }
+    }
+}
+
+/// `images` and `images_why` on an open or status answer. Reads state only: never wakes the VM.
+fn with_images(mut out: Value) -> Value {
+    containers::add_images(&mut out, vm::production().as_deref());
+    out
+}
+
+/// `sandbox_run` with `image` (S7.1): the same refusal as a host command, then the image runner
+/// on a blocking thread. `background` keeps it in `BACKGROUND`, read with `sandbox_output`.
+async fn image_run(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value, String> {
+    let command = text(args, "command");
+    let why = policy::refusal(&command);
+    if !why.is_empty() {
+        return Ok(fail(why));
+    }
+    let (cid, given) = (conv_id.to_string(), args.clone());
+    if !crate::store::pyjson::truthy(args.get("background").unwrap_or(&Value::Null)) {
+        return blocking(move || image_run_now(&cid, &given)).await?;
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = format!("image-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    {
+        let mut runs = locked(&BACKGROUND);
+        runs.push((id.clone(), Background { conv_id: cid.clone(), started: Instant::now(), result: None, output_full: String::new() }));
+        while runs.len() > MAX_BACKGROUND_RUNS {
+            let Some(at) = runs.iter().position(|(_, run)| run.result.is_some()) else { break };
+            runs.remove(at);
+        }
+    }
+    let (api, sid) = (Arc::clone(api), id.clone());
+    let started = Instant::now();
+    tokio::spawn(async move {
+        let conv = cid.clone();
+        let result = blocking(move || image_run_now(&cid, &given)).await.and_then(|run| run).unwrap_or_else(|error| fail(error));
+        let code = result["exit_code"].clone();
+        let mut line = format!("sandbox run finished, exit {}, {}", if code.is_null() { "?".to_string() } else { code.to_string() }, took(started.elapsed().as_secs_f64()));
+        if code.is_null() && crate::store::pyjson::truthy(&result["error"]) {
+            line += &format!(" ({})", crate::store::pyjson::pystr(&result["error"]));
+        }
+        let kept = crate::store::pyjson::pystr(&result["output"]);
+        let body = background_notice(&command, &sid, &line, &kept);
+        keep_result(&sid, kept, result);
+        wake_chat(&api, &conv, &sid, &body).await;
+    });
+    Ok(json!({"ok": true, "session_id": id, "running": true, "read_with": format!("sandbox_output(session_id=\"{id}\")")}))
+}
+
+/// One image run, blocking: the chat's own work folder, capped by the containers budget.
+fn image_run_now(conv_id: &str, args: &Fields) -> Result<Value, String> {
+    let work = paths::sandbox_dir(conv_id, true)?.join("work");
+    let room = resource_control::budgets().containers;
+    let caps = vm::run_image::Caps { level: resource_control::caps_level(), memory_mb: room.memory_mb.min(containers::DEFAULT_MEMORY_MB), cpus: f64::from(room.cpus) };
+    Ok(containers::run(conv_id, &work, args, caps, vm::production().as_deref(), registry::shared()))
 }
 
 /// The note that wakes the chat when its background run ends: what ran, how, its last 20 lines.
@@ -719,7 +782,7 @@ async fn status(conv_id: &str) -> Result<Value, String> {
             "ok": true, "exists": true, "path": sandbox.to_string_lossy(), "size_mb": mb(size), "size_warning": size > paths::SIZE_WARN_BYTES,
             "programs": progs, "events": events, "pictures": pictures[from..],
         });
-        Ok(with_local_servers(out, local_servers::allowed(&cid)))
+        Ok(with_local_servers(with_images(out), local_servers::allowed(&cid)))
     })
     .await?
 }
@@ -982,7 +1045,10 @@ pub fn methods() -> HashMap<&'static str, Method> {
             HashMap::from([$((stringify!($name), Method { run: |api, args| Box::pin($name(api, args)), reach: Reach::ThisPc }),)*])
         };
     }
-    table! {
+    // The dashboard's methods (`panel::CATALOG`), then ours: a name in both keeps ours
+    // (`walls_allow_local`).
+    let mut all = panel::methods();
+    all.extend(table! {
         sandbox_apps,
         sandbox_call,
         sandbox_delete,
@@ -991,7 +1057,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
         sandbox_status,
         sandbox_stop_program,
         walls_allow_local,
-    }
+    });
+    all
 }
 
 static START_UP: std::sync::Once = std::sync::Once::new();
@@ -1014,6 +1081,8 @@ fn connect_hooks(api: &Arc<Api>) {
     resource_control::connect_monitor(Arc::clone(api));
     // The PC check's real steps.
     check::connect_production();
+    // The dashboard's last-healthy comparison (S8.52); else it answers `unsupported`.
+    panel::connect_changes(resource_control::change_hooks());
     // ponytail: `walls::level::connect_vm` waits for a production `fn() -> VmReq` (none on
     // main yet); until then the VM level never counts as ready, which refuses with the fix.
     // Off the caller's thread: start_up never waits on settings or the job journal.
@@ -1199,6 +1268,40 @@ mod tests {
         let source = include_str!("mod.rs");
         let start = source.find(head).unwrap_or_else(|| panic!("{head} not found"));
         &source[start..start + source[start..].find("\n}\n").expect("end of the fn")]
+    }
+
+    #[test]
+    fn the_dashboard_methods_are_in_the_method_table() {
+        let table = methods();
+        for name in panel::names() {
+            assert!(table.contains_key(name), "{name} has no handler");
+        }
+        for ours in ["sandbox_status", "sandbox_call", "walls_allow_local"] {
+            assert!(table.contains_key(ours), "{ours} was dropped");
+        }
+        // A name in both keeps ours: it is added after the dashboard's.
+        let body = body_of("pub fn methods()");
+        assert!(body.find("panel::methods()").unwrap() < body.find("walls_allow_local").unwrap(), "{body}");
+    }
+
+    #[test]
+    fn a_run_with_an_image_goes_to_the_image_runner() {
+        let route = include_str!("dispatch.rs");
+        let run = &route[route.find("fn run<'a>").unwrap()..];
+        let run = &run[..run.find("\n}\n").unwrap()];
+        assert!(run.find("super::image_run(").unwrap() < run.find("super::run_command(").unwrap(), "an image never reaches a host shell: {run}");
+        let image = body_of("async fn image_run(");
+        assert!(image.find("policy::refusal(").unwrap() < image.find("blocking(").unwrap(), "refused first: {image}");
+        assert!(image.contains("BACKGROUND"), "background keeps the BACKGROUND list");
+        assert!(body_of("fn image_run_now(").contains("containers::run(conv_id, &work, args, caps, vm::production().as_deref(), registry::shared())"));
+        for head in ["async fn open_sandbox(", "async fn status("] {
+            assert!(body_of(head).contains("with_images("), "{head} says whether images run");
+        }
+    }
+
+    #[test]
+    fn connect_hooks_connects_the_comparison() {
+        assert!(body_of("fn connect_hooks(").contains("panel::connect_changes(resource_control::change_hooks())"));
     }
 
     #[test]

@@ -134,6 +134,10 @@ fn clear<'a>(api: &'a Arc<Api>, conv_id: &'a str, _args: &'a Fields) -> Answer<'
 }
 
 fn run<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    // With `image` (S7.1) the command runs in that image, never in a host shell.
+    if !text(args, "image").trim().is_empty() {
+        return Box::pin(super::image_run(api, conv_id, args));
+    }
     Box::pin(async move { super::run_command(api, conv_id, &text(args, "command"), &or(text(args, "shell"), "bash"), number(args, "timeout_s", 600.0), truthy(args, "background")).await })
 }
 
