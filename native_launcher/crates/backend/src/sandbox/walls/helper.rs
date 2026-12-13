@@ -15,7 +15,7 @@
 use super::environment::clean_env;
 use super::handles::only_stdio;
 use super::policy::{from_json, request, TELEMETRY_OFF};
-use super::wrapper::POLICY_ENV;
+use super::wrapper::{CWD_ENV, POLICY_ENV};
 use super::{CommandSpec, Os, Policy};
 use mxc_sdk::v1::{spawn_with_extended_options, SpawnExtendedOptions, SpawnStdio, WaitResult};
 use std::path::{Path, PathBuf};
@@ -81,7 +81,9 @@ fn exec(args: &[String]) -> u8 {
     let Some(os) = Os::host() else {
         return fail(EXIT_WALLS, "sandbox walls: Ducky has no sandbox walls for this operating system");
     };
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // On Windows letters the wrapper names the folder on the sandbox's letter (S1.18).
+    let cwd = std::env::var_os(CWD_ENV).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."));
+    std::env::remove_var(CWD_ENV);
     let cmd = command(program, rest, cwd, std::env::vars(), &policy);
     #[cfg(target_os = "linux")]
     bundled_bwrap_first();
@@ -113,7 +115,8 @@ fn take_policy(value: Option<String>) -> Result<Policy, String> {
     from_json(&json).map_err(|why| format!("sandbox-exec: {why}"))
 }
 
-/// What MXC starts: the inherited environment without secrets (S2.7) and never the rules.
+/// What MXC starts: the inherited environment without secrets (S2.7), never the rules or the
+/// helper's folder variable.
 fn command(
     program: PathBuf,
     args: Vec<String>,
@@ -123,7 +126,7 @@ fn command(
 ) -> CommandSpec {
     let env = clean_env(env, &policy.env_keep)
         .into_iter()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case(POLICY_ENV))
+        .filter(|(name, _)| !name.eq_ignore_ascii_case(POLICY_ENV) && !name.eq_ignore_ascii_case(CWD_ENV))
         .collect();
     CommandSpec { program, args, cwd, env }
 }
@@ -282,6 +285,7 @@ mod tests {
         let env = vec![
             (POLICY_ENV.to_string(), "{}".to_string()),
             ("ducky_walls_policy".to_string(), "{}".to_string()),
+            (CWD_ENV.to_string(), r"S:\work".to_string()),
             ("API_TOKEN".to_string(), "kept".to_string()),
             ("GITHUB_TOKEN".to_string(), "secret".to_string()),
             ("PATH".to_string(), "/bin".to_string()),

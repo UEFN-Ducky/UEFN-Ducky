@@ -199,13 +199,61 @@ pub fn select(walls_on: bool, probe: &Probe) -> Level {
     }
 }
 
-/// The process to actually start: `program args…` with `env` added.
+/// The process to actually start: `program args…` with `env` added. Keep it (or what it was
+/// turned into) until the process exits: on Windows it holds the sandbox's drive letters.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WrapSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub held: Leases,
 }
+
+impl WrapSpec {
+    /// `key`'s value in `env` (the last one wins, as when it is started).
+    pub fn var(&self, key: &str) -> Option<&str> {
+        self.env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    /// The folder the walled program starts in when it isn't the caller's: on the sandbox's letter.
+    pub fn cwd(&self) -> Option<PathBuf> {
+        self.var(wrapper::CWD_ENV).map(PathBuf::from)
+    }
+
+    /// [`REASSERT`]'s values, to set again inside the walls (empty off Windows letters).
+    pub fn reassert(&self) -> Vec<(String, String)> {
+        if self.held.letters().is_none() {
+            return Vec::new();
+        }
+        REASSERT.iter().filter_map(|key| self.var(key).map(|value| (key.to_string(), value.to_string()))).collect()
+    }
+}
+
+/// The drive letters a walled start holds (Windows). Clones share them; the last one dropped
+/// gives them back.
+#[derive(Clone, Default)]
+pub struct Leases(Option<std::sync::Arc<Held>>);
+
+impl Leases {
+    pub fn letters(&self) -> Option<windows::Letters> {
+        self.0.as_ref().and_then(|held| held.letters())
+    }
+}
+
+impl std::fmt::Debug for Leases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Leases({:?})", self.letters())
+    }
+}
+
+/// Two starts are the same when they name the same letters.
+impl PartialEq for Leases {
+    fn eq(&self, other: &Self) -> bool {
+        self.letters() == other.letters()
+    }
+}
+
+impl Eq for Leases {}
 
 /// S2.9's name for the launch shape.
 pub type Wrap = WrapSpec;
@@ -269,7 +317,7 @@ impl Adapter for Native {
         let exe = std::env::current_exe().map_err(|e| format!("Ducky could not find its own program: {e}"))?;
         let mut argv = vec![cmd.program.display().to_string()];
         argv.extend(cmd.args.iter().cloned());
-        let wrapper = wrapper::Wrapper { exe, policy: policy.clone() };
+        let wrapper = wrapper::Wrapper::plain(exe, policy.clone());
         Ok(wrapper.wrap(&argv, &inherit.env_keep, inherit.pidfile.clone(), inherit.trace))
     }
 }
@@ -323,12 +371,17 @@ fn real_profile() -> Result<toolchains::Profile, String> {
     Ok(toolchains::Profile { home, appdata: var("APPDATA"), local_appdata: var("LOCALAPPDATA") })
 }
 
-/// `owner`'s rules on this host: what [`connect`] hands `wrapper::connect_rules`. Rebuilt on
-/// every call (a new worktree changes them); starts no process.
+/// `owner`'s rules on this host, without drive letters. Rebuilt on every call (a new worktree
+/// changes them); starts no process.
 pub fn rules(owner: &str) -> Result<Policy, String> {
+    rules_on(owner, None)
+}
+
+/// [`rules`] on `owner`'s leased `letters` when set: what [`connect`] hands `wrapper::connect_rules`.
+pub fn rules_on(owner: &str, letters: Option<windows::Letters>) -> Result<Policy, String> {
     let os = Os::host().ok_or_else(|| level::NO_WALLS_OS.to_string())?;
     let sandbox = super::paths::sandbox_dir(owner, false)?;
-    rules_at(os, owner, &sandbox, None)
+    rules_at(os, owner, &sandbox, letters)
 }
 
 /// `owner`'s rules for `sandbox`, on its leased drive letters when `letters` is set.
@@ -431,64 +484,55 @@ pub fn hold(os: Os, sandbox: &Path) -> Result<Held, String> {
     })
 }
 
-/// One walled start, ready to spawn: start `wrap.program wrap.args` in `cwd` with exactly `env`
-/// (plus `wrap.env`), and keep this value alive until the process exits: it holds the letters.
-pub struct WalledLaunch {
-    pub wrap: Wrap,
-    /// The working folder, on the sandbox's letter on Windows.
-    pub cwd: PathBuf,
-    pub env: std::collections::BTreeMap<String, String>,
-    /// [`REASSERT`]'s values, to set again inside the walls (empty off Windows letters).
-    pub reassert: Vec<(String, String)>,
-    held: Held,
-}
+type Extra = serde_json::Map<String, serde_json::Value>;
 
-impl WalledLaunch {
-    pub fn letters(&self) -> Option<windows::Letters> {
-        self.held.letters()
+/// The one way a walled start is assembled: `policy` built for `held`'s letters, and on Windows
+/// letters the sandbox's environment and the working folder (`wrapper::CWD_ENV`) spelled on
+/// them. Off letters it adds nothing: macOS and Linux start as before.
+pub fn wrapper_on(sandbox: &Path, policy: Policy, held: Held, exe: PathBuf, cwd: &Path, extra: &Extra) -> wrapper::Wrapper {
+    let mut env = Vec::new();
+    if let Some(letters) = held.letters() {
+        env.extend(super::paths::sandbox_env_on(sandbox, extra, Some(letters)));
+        env.push((wrapper::CWD_ENV.to_string(), drives::spell(letters.sandbox, sandbox, cwd).display().to_string()));
     }
+    wrapper::Wrapper { exe, policy, env, held: Leases(Some(std::sync::Arc::new(held))) }
 }
 
-/// The pure assembly of a [`WalledLaunch`] from rules built for `held`'s letters.
+/// The walls for a start in `cwd` inside `sandbox`: its letters leased by `hold` (Windows), then
+/// `rules` built on them, then [`wrapper_on`]. `NO_LETTER` and every other refusal come back
+/// before anything starts; letters already taken go back.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_on(
+pub fn start_on(
+    os: Os,
     sandbox: &Path,
-    policy: Policy,
-    held: Held,
-    exe: PathBuf,
-    argv: &[String],
+    owner: &str,
     cwd: &Path,
-    extra: &serde_json::Map<String, serde_json::Value>,
-    inherit: &Inherit,
-) -> WalledLaunch {
-    let letters = held.letters();
-    let cwd = letters.map_or_else(|| cwd.to_path_buf(), |l| drives::spell(l.sandbox, sandbox, cwd));
-    let env = super::paths::sandbox_env_on(sandbox, extra, letters);
-    let reassert = if letters.is_some() {
-        REASSERT.iter().filter_map(|key| env.get(*key).map(|value| (key.to_string(), value.clone()))).collect()
-    } else {
-        Vec::new()
-    };
-    let wrap = wrapper::Wrapper { exe, policy }.wrap(argv, &inherit.env_keep, inherit.pidfile.clone(), inherit.trace);
-    WalledLaunch { wrap, cwd, env, reassert, held }
+    extra: &Extra,
+    hold: impl FnOnce(Os, &Path) -> Result<Held, String>,
+    rules: impl FnOnce(&str, Option<windows::Letters>) -> Result<Policy, String>,
+) -> Result<wrapper::Wrapper, String> {
+    let held = hold(os, sandbox)?;
+    let policy = rules(owner, held.letters())?;
+    Ok(wrapper_on(sandbox, policy, held, wrapper::this_exe()?, cwd, extra))
 }
 
-/// `argv` started walled in `cwd` inside `owner`'s sandbox: the letters leased (Windows), the
-/// rules built on them, the folder and environment spelled on them. `NO_LETTER` and every other
-/// refusal come back before anything starts.
-pub fn launch(
+/// [`start_on`] for `owner`'s sandbox on this PC's letters.
+pub fn start(
     owner: &str,
-    argv: &[String],
     cwd: &Path,
-    extra: &serde_json::Map<String, serde_json::Value>,
-    inherit: &Inherit,
-) -> Result<WalledLaunch, String> {
+    extra: &Extra,
+    rules: impl FnOnce(&str, Option<windows::Letters>) -> Result<Policy, String>,
+) -> Result<wrapper::Wrapper, String> {
     let os = Os::host().ok_or_else(|| level::NO_WALLS_OS.to_string())?;
     let sandbox = super::paths::sandbox_dir(owner, false)?;
-    let held = hold(os, &sandbox)?;
-    let policy = rules_at(os, owner, &sandbox, held.letters())?;
-    let exe = std::env::current_exe().map_err(|e| format!("Ducky could not find its own program: {e}"))?;
-    Ok(launch_on(&sandbox, policy, held, exe, argv, cwd, extra, inherit))
+    start_on(os, &sandbox, owner, cwd, extra, hold, rules)
+}
+
+/// `argv` started walled in `cwd` inside `owner`'s sandbox ([`start`]). Keep the result with the
+/// child: it holds the letters.
+pub fn launch(owner: &str, argv: &[String], cwd: &Path, extra: &Extra, inherit: &Inherit) -> Result<Wrap, String> {
+    let w = start(owner, cwd, extra, rules_on)?;
+    Ok(w.wrap(argv, &inherit.env_keep, inherit.pidfile.clone(), inherit.trace))
 }
 
 /// A sandbox is going away: remove the `Packages\sandbox.*` folders Windows left in it.
@@ -510,7 +554,7 @@ pub const NO_VM_BOX: &str = "Ducky's Linux VM can't start this sandbox's box yet
 /// startup, before any sandbox call; a second call changes nothing. Starts nothing itself: a
 /// VM sandbox's box starts when its first terminal, git call, app or MCP server runs.
 pub fn connect() {
-    wrapper::connect_rules(rules);
+    wrapper::connect_rules(rules_on);
     super::programs::connect_walls(programs_walls);
     super::vm::mcp_session::connect_walls(mcp_walls);
     super::relay::connect_walls(relay_walls);
@@ -548,6 +592,9 @@ fn mcp_walls(
 
 /// The wrapped launch, keeping the variables the session already added.
 fn mcp_launch(launch: super::vm::mcp_session::Launch, w: Wrap) -> super::vm::mcp_session::Launch {
+    // ponytail: `Launch` can't carry the letters, so an MCP session keeps its sandbox's letter
+    // until Ducky closes (one letter per sandbox at most); give it back once `Launch` holds the Wrap.
+    std::mem::forget(w.held.clone());
     super::vm::mcp_session::Launch { program: w.program, args: w.args, env: launch.env.into_iter().chain(w.env).collect() }
 }
 
@@ -622,6 +669,38 @@ pub(crate) mod fixtures {
     pub fn vm_ready() -> VmReq {
         VmReq { virtualization: true, installed: true, image: true }
     }
+
+    /// Letters without `subst`: `used` are the PC's own, `maps` what was mapped.
+    #[derive(Default)]
+    pub struct FakeDos {
+        used: Vec<char>,
+        maps: std::collections::HashMap<char, PathBuf>,
+    }
+
+    impl drives::Dos for FakeDos {
+        fn used(&self) -> Vec<char> {
+            self.used.iter().copied().chain(self.maps.keys().copied()).collect()
+        }
+        fn target(&self, letter: char) -> Option<PathBuf> {
+            self.maps.get(&letter).cloned()
+        }
+        fn map(&mut self, letter: char, path: &Path) -> Result<(), String> {
+            self.maps.insert(letter, path.to_path_buf());
+            Ok(())
+        }
+        fn unmap(&mut self, letter: char) {
+            self.maps.remove(&letter);
+        }
+    }
+
+    /// `pc` are the PC's own letters, `free` the ones Ducky may map; never waits.
+    pub fn fake_drives(pc: &[char], free: &[char]) -> std::sync::Arc<drives::Drives> {
+        drives::Drives::new(Box::new(FakeDos { used: pc.to_vec(), ..Default::default() }), free.to_vec(), std::time::Duration::ZERO)
+    }
+
+    pub fn letter_sandbox(chat: &str) -> PathBuf {
+        super::super::paths::root().join(chat)
+    }
 }
 
 #[cfg(test)]
@@ -648,6 +727,7 @@ mod tests {
                 program: "ducky".into(),
                 args,
                 env: vec![("DUCKY_WALLS_POLICY".into(), serde_json::to_string(policy).unwrap())],
+                ..Default::default()
             })
         }
     }
@@ -878,7 +958,7 @@ mod tests {
         }
         assert!(rules("not a chat id!").is_err(), "a bad owner is refused, never walled with empty rules");
         let source = include_str!("walls.rs");
-        for hook in ["wrapper::connect_rules(rules)", "programs::connect_walls(", "mcp_session::connect_walls(", "relay::connect_walls(", "manager::connect_walls("] {
+        for hook in ["wrapper::connect_rules(rules_on)", "programs::connect_walls(", "mcp_session::connect_walls(", "relay::connect_walls(", "manager::connect_walls("] {
             assert!(source.contains(hook), "connect() misses {hook}");
         }
     }
@@ -920,7 +1000,7 @@ mod tests {
         assert!(relay_walls_in(&level::Level::Native("seatbelt"), || Err(wrapper::NO_RULES.into())).is_err());
 
         let launch = super::super::vm::mcp_session::Launch { program: "node".into(), args: vec!["s.js".into()], env: vec![("A".into(), "1".into())] };
-        let w = Wrap { program: "/ducky".into(), args: vec!["sandbox-exec".into(), "--".into(), "node".into(), "s.js".into()], env: vec![(wrapper::POLICY_ENV.into(), "{}".into())] };
+        let w = Wrap { program: "/ducky".into(), args: vec!["sandbox-exec".into(), "--".into(), "node".into(), "s.js".into()], env: vec![(wrapper::POLICY_ENV.into(), "{}".into())], ..Default::default() };
         let got = mcp_launch(launch, w);
         assert_eq!(got.program, PathBuf::from("/ducky"));
         assert_eq!(got.env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["A", wrapper::POLICY_ENV]);
@@ -928,42 +1008,11 @@ mod tests {
 
     // ---- S1.18f: a walled Windows launch on its drive letter ----
 
-    /// Letters without `subst`: `used` are the PC's own, `maps` what was mapped.
-    #[derive(Default)]
-    struct FakeDos {
-        used: Vec<char>,
-        maps: std::collections::HashMap<char, PathBuf>,
-    }
-
-    impl drives::Dos for FakeDos {
-        fn used(&self) -> Vec<char> {
-            self.used.iter().copied().chain(self.maps.keys().copied()).collect()
-        }
-        fn target(&self, letter: char) -> Option<PathBuf> {
-            self.maps.get(&letter).cloned()
-        }
-        fn map(&mut self, letter: char, path: &Path) -> Result<(), String> {
-            self.maps.insert(letter, path.to_path_buf());
-            Ok(())
-        }
-        fn unmap(&mut self, letter: char) {
-            self.maps.remove(&letter);
-        }
-    }
-
-    fn fake_drives(pc: &[char], free: &[char]) -> std::sync::Arc<drives::Drives> {
-        drives::Drives::new(Box::new(FakeDos { used: pc.to_vec(), ..Default::default() }), free.to_vec(), std::time::Duration::ZERO)
-    }
-
-    fn letter_sandbox(chat: &str) -> PathBuf {
-        super::super::paths::root().join(chat)
-    }
-
-    fn walled(sandbox: &Path, held: Held) -> WalledLaunch {
+    fn walled(sandbox: &Path, held: Held) -> Wrap {
         let home = PathBuf::from(r"C:\Users\p");
         let policy = rules_in(Os::Windows, sandbox, &home, &[], "walls-letter-chat", false, git::GitPaths::default(), held.letters()).unwrap();
         let argv = vec!["npm".to_string(), "ci".to_string()];
-        launch_on(sandbox, policy, held, "/ducky".into(), &argv, &sandbox.join("work"), &serde_json::Map::new(), &Inherit::default())
+        wrapper_on(sandbox, policy, held, "/ducky".into(), &sandbox.join("work"), &serde_json::Map::new()).wrap(&argv, &[], None, false)
     }
 
     #[test]
@@ -975,17 +1024,20 @@ mod tests {
         assert_eq!((letters.sandbox, letters.tools), ('S', 'T'));
         let run = walled(&sandbox, held);
         let on_s = |p: &str| p.to_ascii_uppercase().starts_with("S:");
-        assert!(on_s(&run.cwd.to_string_lossy()), "folder {:?}", run.cwd);
+        let cwd = run.cwd().expect("a spelled folder");
+        assert!(on_s(&cwd.to_string_lossy()), "folder {cwd:?}");
         for key in REASSERT {
-            assert!(on_s(&run.env[key]), "{key}={}", run.env[key]);
+            let value = run.var(key).expect(key);
+            assert!(on_s(value), "{key}={value}");
         }
-        assert_eq!(run.reassert.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), REASSERT, "set again in the child");
-        let rules = policy::from_json(&run.wrap.env[0].1).unwrap();
+        assert_eq!(run.reassert().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), REASSERT, "set again in the child");
+        let rules = policy::from_json(&run.env[0].1).unwrap();
         assert!(rules.rw.iter().any(|p| on_s(&p.to_string_lossy())), "rules name the letter: {:?}", rules.rw);
         for listed in &rules.list {
             assert!(listed == &sandbox || !sandbox.starts_with(listed), "{listed:?} is a parent of the sandbox");
         }
-        assert_eq!(run.wrap.args[..4], ["sandbox-exec", "--", "npm", "ci"]);
+        assert_eq!(run.args[..4], ["sandbox-exec", "--", "npm", "ci"]);
+        assert_eq!(run.held.letters(), Some(letters), "the launch holds its letters");
     }
 
     #[test]
@@ -1006,8 +1058,10 @@ mod tests {
         let (a, b) = (letter_sandbox("walls-lease-a"), letter_sandbox("walls-lease-b"));
         let take = |p: &Path, shared: bool| drives.lease(p, None, shared);
         let running = walled(&a, hold_with(Os::Windows, &a, take).unwrap());
-        assert!(hold_with(Os::Windows, &b, take).is_err(), "A's letter is held while A runs");
+        let copy = running.clone();
         drop(running);
+        assert!(hold_with(Os::Windows, &b, take).is_err(), "A's letter is held while any copy of its launch lives");
+        drop(copy);
         let next = hold_with(Os::Windows, &b, take).unwrap();
         assert_eq!(next.letters().map(|l| l.sandbox), Some('S'), "A's exit gave its letter back");
     }
@@ -1020,11 +1074,11 @@ mod tests {
             assert!(held.letters().is_none());
             let home = PathBuf::from("/home/p");
             let policy = rules_in(os, &sandbox, &home, &[], "walls-unix-chat", false, git::GitPaths::default(), None).unwrap();
-            let cwd = sandbox.join("work");
-            let run = launch_on(&sandbox, policy, held, "/ducky".into(), &["ls".to_string()], &cwd, &serde_json::Map::new(), &Inherit::default());
-            assert_eq!(run.cwd, cwd);
-            assert_eq!(run.env, super::super::paths::sandbox_env(&sandbox, &serde_json::Map::new()));
-            assert!(run.reassert.is_empty());
+            let run = wrapper_on(&sandbox, policy.clone(), held, "/ducky".into(), &sandbox.join("work"), &serde_json::Map::new())
+                .wrap(&["ls".to_string()], &[], None, false);
+            assert_eq!(run, wrapper::wrap(Path::new("/ducky"), &["ls".to_string()], &policy), "{os:?}: the plain wrap");
+            assert_eq!(run.cwd(), None);
+            assert!(run.reassert().is_empty());
         }
     }
 }

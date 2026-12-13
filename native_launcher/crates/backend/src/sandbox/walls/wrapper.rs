@@ -5,14 +5,22 @@
 //! `<this exe> sandbox-exec -- argv…` with its rules in `DUCKY_WALLS_POLICY` when the machine
 //! has native walls, refused with the fix when it has none, and left to the VM path
 //! (S6.5-S6.10) when the VM holds the walls. [`wrapped_for`] is the pure choice.
+//!
+//! On Windows every walled start is built by `walls::start` (S1.18): the sandbox's drive letters
+//! leased, the rules, folder and environment spelled on them. The [`Wrapper`], each [`Wrap`] it
+//! makes and the [`Walled`] command hold those letters until the last of them is dropped.
 
 use super::level::{level, Level};
-use super::{Policy, Wrap};
+use super::windows::Letters;
+use super::{Leases, Policy, Wrap};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// The variable that carries a walled child's rules.
 pub const POLICY_ENV: &str = "DUCKY_WALLS_POLICY";
+/// The variable that tells the helper the walled program's folder, on the sandbox's letter.
+pub const CWD_ENV: &str = "DUCKY_WALLS_CWD";
 /// The helper subcommand that starts a child inside the walls.
 pub const HELPER: &str = "sandbox-exec";
 /// Answered when the rules builder is not connected: fail closed, never start unwalled.
@@ -25,17 +33,27 @@ pub fn wrap(exe: &Path, argv: &[String], policy: &Policy) -> Wrap {
     let mut args = vec![HELPER.to_string(), "--".to_string()];
     args.extend(argv.iter().cloned());
     let json = serde_json::to_string(policy).unwrap_or_default();
-    Wrap { program: exe.to_path_buf(), args, env: vec![(POLICY_ENV.to_string(), json)] }
+    Wrap { program: exe.to_path_buf(), args, env: vec![(POLICY_ENV.to_string(), json)], ..Default::default() }
 }
 
-/// One sandbox's walls: the helper to start and that chat's rules.
+/// One sandbox's walls: the helper to start, that chat's rules, and on Windows the variables
+/// spelled on its letters and the letters themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wrapper {
     pub exe: PathBuf,
     pub policy: Policy,
+    /// Added to every launch after the rules (empty off Windows letters).
+    pub env: Vec<(String, String)>,
+    /// Shared with every [`Wrap`] it makes.
+    pub held: Leases,
 }
 
 impl Wrapper {
+    /// No letters, nothing added: the walls as macOS and Linux start them.
+    pub fn plain(exe: PathBuf, policy: Policy) -> Self {
+        Self { exe, policy, env: Vec::new(), held: Leases::default() }
+    }
+
     /// `argv` inside the walls, keeping `env_keep`, writing `pidfile` and recording denials
     /// when `trace`.
     pub fn wrap(&self, argv: &[String], env_keep: &[String], pidfile: Option<PathBuf>, trace: bool) -> Wrap {
@@ -47,27 +65,36 @@ impl Wrapper {
         }
         policy.pidfile = pidfile.or(policy.pidfile);
         policy.trace = trace || policy.trace;
-        wrap(&self.exe, argv, &policy)
+        let mut w = wrap(&self.exe, argv, &policy);
+        w.env.extend(self.env.iter().cloned());
+        w.held = self.held.clone();
+        w
     }
 }
 
-/// The pure choice behind [`for_path`]: `owner` is the chat whose sandbox holds the path
-/// (`""` = none), `rules` builds that chat's policy (called only when it is needed).
+/// The level decides; `make` builds the walls only for a native sandbox path. `owner` is the
+/// chat whose sandbox holds the path (`""` = none).
+fn choose<T>(owner: &str, level: &Level, make: impl FnOnce(&str) -> Result<T, String>) -> Result<Option<T>, String> {
+    if owner.is_empty() {
+        return Ok(None);
+    }
+    match level {
+        Level::Off => Ok(None),
+        Level::Native(_) => make(owner).map(Some),
+        Level::Vm => Err(IN_THE_VM.to_string()),
+        Level::Missing(why) => Err(why.clone()),
+    }
+}
+
+/// The pure choice behind [`for_path`], without letters: `rules` builds that chat's policy
+/// (called only when it is needed).
 pub fn wrapper_for(
     exe: &Path,
     owner: &str,
     level: &Level,
     rules: impl FnOnce(&str) -> Result<Policy, String>,
 ) -> Result<Option<Wrapper>, String> {
-    if owner.is_empty() {
-        return Ok(None);
-    }
-    match level {
-        Level::Off => Ok(None),
-        Level::Native(_) => Ok(Some(Wrapper { exe: exe.to_path_buf(), policy: rules(owner)? })),
-        Level::Vm => Err(IN_THE_VM.to_string()),
-        Level::Missing(why) => Err(why.clone()),
-    }
+    choose(owner, level, |owner| Ok(Wrapper::plain(exe.to_path_buf(), rules(owner)?)))
 }
 
 /// `argv` as it is started: `Ok(None)` = start it as is, `Ok(Some)` = start this wrapped
@@ -84,38 +111,35 @@ pub fn wrapped_for(
 
 // ---- this machine -------------------------------------------------------------------------
 
-/// Builds a chat's rules (`policy_for`, S3.1). Rebuilt on every call (a new worktree changes
-/// them); it must start no process.
-pub type Rules = fn(owner: &str) -> Result<Policy, String>;
+/// Builds a chat's rules on its leased letters (`walls::rules_on`). Rebuilt on every call (a new
+/// worktree changes them); it must start no process.
+pub type Rules = fn(owner: &str, letters: Option<Letters>) -> Result<Policy, String>;
 
 static RULES: OnceLock<Rules> = OnceLock::new();
 
-/// The rules owner connects `policy_for` here once at startup.
+/// The rules owner connects `rules_on` here once at startup.
 pub fn connect_rules(rules: Rules) {
     let _ = RULES.set(rules);
 }
 
-fn rules_for(owner: &str) -> Result<Policy, String> {
+fn rules_for(owner: &str, letters: Option<Letters>) -> Result<Policy, String> {
     match RULES.get() {
-        Some(rules) => rules(owner),
+        Some(rules) => rules(owner, letters),
         None => Err(NO_RULES.to_string()),
     }
 }
 
-fn this_exe() -> Result<PathBuf, String> {
+pub(super) fn this_exe() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("Ducky could not find its own program: {e}"))
 }
 
 /// The walls for something started in `path`. Outside every sandbox this answers at once;
-/// for a sandbox path the first call measures the machine ([`level`]), so async callers run
-/// it in `spawn_blocking`. Links are resolved: a link in a sandbox pointing outside is not a
-/// sandbox path.
+/// for a sandbox path the first call measures the machine ([`level`]) and on Windows may wait
+/// for a free drive letter, so async callers run it in `spawn_blocking`. Links are resolved: a
+/// link in a sandbox pointing outside is not a sandbox path. `NO_LETTER` is a refusal.
 pub fn for_path(path: &Path) -> Result<Option<Wrapper>, String> {
     let owner = crate::sandbox::paths::owner_of(path);
-    if owner.is_empty() {
-        return Ok(None);
-    }
-    wrapper_for(&this_exe()?, &owner, level(), rules_for)
+    choose(&owner, level(), |owner| super::start(owner, path, &serde_json::Map::new(), rules_for))
 }
 
 /// `program args…` wrapped for `path`, as MCP sessions and apps take it: `None` = start as is.
@@ -133,35 +157,64 @@ fn argv_of(program: &Path, args: &[String]) -> Vec<String> {
     argv
 }
 
+/// A command ready to start, its folder and environment already on the sandbox's letters. It
+/// holds those letters: keep it until the process exits.
+pub struct Walled<C> {
+    cmd: C,
+    held: Leases,
+}
+
+impl<C> Walled<C> {
+    pub fn map<D>(self, f: impl FnOnce(C) -> D) -> Walled<D> {
+        Walled { cmd: f(self.cmd), held: self.held }
+    }
+
+    pub fn letters(&self) -> Option<Letters> {
+        self.held.letters()
+    }
+}
+
+impl<C> Deref for Walled<C> {
+    type Target = C;
+    fn deref(&self) -> &C {
+        &self.cmd
+    }
+}
+
+impl<C> DerefMut for Walled<C> {
+    fn deref_mut(&mut self) -> &mut C {
+        &mut self.cmd
+    }
+}
+
 /// What [`command`] builds, without touching the machine: `wrapped` from [`wrapped_for`].
-pub fn command_from(program: &Path, args: &[String], cwd: &Path, wrapped: Option<Wrap>) -> std::process::Command {
-    let mut cmd = match wrapped {
+pub fn command_from(program: &Path, args: &[String], cwd: &Path, wrapped: Option<Wrap>) -> Walled<std::process::Command> {
+    match wrapped {
         Some(w) => {
             let mut cmd = std::process::Command::new(&w.program);
             cmd.args(&w.args).envs(w.env.iter().map(|(k, v)| (k, v)));
-            cmd
+            cmd.current_dir(w.cwd().unwrap_or_else(|| cwd.to_path_buf()));
+            Walled { cmd, held: w.held }
         }
         None => {
             let mut cmd = std::process::Command::new(program);
-            cmd.args(args);
-            cmd
+            cmd.args(args).current_dir(cwd);
+            Walled { cmd, held: Leases::default() }
         }
-    };
-    cmd.current_dir(cwd);
-    cmd
+    }
 }
 
 /// `program args…` started in `cwd`: wrapped with its rules when `cwd` is in a sandbox with
 /// walls, refused with the fix when it has none, else as is.
-pub fn command(program: impl AsRef<Path>, args: &[String], cwd: &Path) -> Result<std::process::Command, String> {
+pub fn command(program: impl AsRef<Path>, args: &[String], cwd: &Path) -> Result<Walled<std::process::Command>, String> {
     let program = program.as_ref();
     let wrapped = for_path(cwd)?.map(|w| w.wrap(&argv_of(program, args), &[], None, false));
     Ok(command_from(program, args, cwd, wrapped))
 }
 
 /// [`command`] for tokio.
-pub fn tokio_command(program: impl AsRef<Path>, args: &[String], cwd: &Path) -> Result<tokio::process::Command, String> {
-    command(program, args, cwd).map(tokio::process::Command::from)
+pub fn tokio_command(program: impl AsRef<Path>, args: &[String], cwd: &Path) -> Result<Walled<tokio::process::Command>, String> {
+    command(program, args, cwd).map(|cmd| cmd.map(tokio::process::Command::from))
 }
 
 #[cfg(test)]
@@ -192,7 +245,7 @@ mod tests {
         assert_eq!(w.env[0].0, "DUCKY_WALLS_POLICY");
         assert_eq!(serde_json::from_str::<Policy>(&w.env[0].1).unwrap(), policy());
 
-        let wrapper = Wrapper { exe: EXE.into(), policy: policy() };
+        let wrapper = Wrapper::plain(EXE.into(), policy());
         let w = wrapper.wrap(&argv(&["node", "server.js"]), &argv(&["NODE_OPTIONS"]), Some("/sbx/pid".into()), true);
         let carried: Policy = serde_json::from_str(&w.env[0].1).unwrap();
         assert!(carried.env_keep.contains(&"PATH".to_string()) && carried.env_keep.contains(&"NODE_OPTIONS".to_string()));
@@ -217,7 +270,7 @@ mod tests {
         // A rules failure is a refusal, never an unwalled start.
         let broken = wrapped_for(Path::new(EXE), &argv(&["git"]), "chat-1", &Level::Native("seatbelt"), |_| Err(NO_RULES.into()));
         assert_eq!(broken.unwrap_err(), NO_RULES);
-        assert_eq!(rules_for("chat-1").unwrap_err(), NO_RULES, "nothing connected: fail closed");
+        assert_eq!(rules_for("chat-1", None).unwrap_err(), NO_RULES, "nothing connected: fail closed");
     }
 
     #[test]
@@ -263,6 +316,77 @@ mod tests {
         assert_eq!(got.unwrap_err(), fix);
         let vm = wrapped_for(Path::new(EXE), &argv(&["git"]), "chat-1", &Level::Vm, never);
         assert_eq!(vm.unwrap_err(), IN_THE_VM, "the VM path starts it, never an unwalled host start");
+    }
+
+    // ---- S1.18k: every walled start on its leased drive letter ----
+
+    use super::super::fixtures::{fake_drives, letter_sandbox};
+    use super::super::{hold_with, start_on, Os};
+
+    type Take<'a> = &'a dyn Fn(&Path, bool) -> Result<super::super::drives::Lease, String>;
+
+    /// `git status` in `sandbox`/work as [`command`] builds it, its letters leased by `take`.
+    fn git_status(sandbox: &Path, take: Take) -> Result<Walled<std::process::Command>, String> {
+        let cwd = sandbox.join("work");
+        let w = start_on(Os::Windows, sandbox, "walls-wrap-chat", &cwd, &serde_json::Map::new(), |os, s| hold_with(os, s, take), |_, letters| {
+            assert!(letters.is_some(), "the rules are built on the letters");
+            Ok(policy())
+        })?;
+        let wrapped = choose("walls-wrap-chat", &Level::Native("processcontainer"), |_| Ok(w))?.map(|w| w.wrap(&argv(&["git", "status"]), &[], None, false));
+        Ok(command_from(Path::new("git"), &argv(&["status"]), &cwd, wrapped))
+    }
+
+    #[test]
+    fn a_wrapped_command_runs_on_its_letter() {
+        let drives = fake_drives(&['C'], &['S', 'T', 'U']);
+        let cmd = git_status(&letter_sandbox("walls-wrap-letter"), &|p, shared| drives.lease(p, None, shared)).unwrap();
+        let on_s = |p: &std::ffi::OsStr| p.to_string_lossy().to_ascii_uppercase().starts_with("S:");
+        assert!(on_s(cmd.get_current_dir().expect("a folder").as_os_str()), "{:?}", cmd.get_current_dir());
+        let var = |key: &str| cmd.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v).unwrap_or_else(|| panic!("{key} is set"));
+        assert!(on_s(var("TEMP")), "TEMP={:?}", var("TEMP"));
+        assert!(on_s(var(CWD_ENV)), "the helper starts the program on the letter");
+        assert_eq!(cmd.get_args().take(4).collect::<Vec<_>>(), ["sandbox-exec", "--", "git", "status"]);
+        assert_eq!(cmd.letters().map(|l| l.sandbox), Some('S'));
+    }
+
+    #[test]
+    fn the_letter_is_held_until_the_command_guard_drops() {
+        let drives = fake_drives(&[], &['S', 'T']);
+        let take = |p: &Path, shared: bool| drives.lease(p, None, shared);
+        let (a, b) = (letter_sandbox("walls-wrap-a"), letter_sandbox("walls-wrap-b"));
+        let running = git_status(&a, &take).unwrap();
+        assert!(hold_with(Os::Windows, &b, take).is_err(), "A's letter is held while its command lives");
+        drop(running);
+        assert_eq!(hold_with(Os::Windows, &b, take).unwrap().letters().map(|l| l.sandbox), Some('S'));
+    }
+
+    #[test]
+    fn no_letter_refuses_the_wrapper_start() {
+        let drives = fake_drives(&['S'], &['S']);
+        let cwd = letter_sandbox("walls-wrap-full").join("work");
+        let got = start_on(Os::Windows, &letter_sandbox("walls-wrap-full"), "walls-wrap-full", &cwd, &serde_json::Map::new(), |os, s| hold_with(os, s, |p, shared| drives.lease(p, None, shared)), |_, _| -> Result<Policy, String> {
+            panic!("no rules are built without a letter")
+        });
+        assert!(got.unwrap_err().starts_with(super::super::drives::NO_LETTER), "the refusal reaches the caller; nothing starts");
+    }
+
+    #[test]
+    fn macos_and_linux_wrappers_are_unchanged() {
+        let sandbox = letter_sandbox("walls-wrap-unix");
+        let cwd = sandbox.join("work");
+        for os in [Os::Mac, Os::Linux] {
+            let w = start_on(os, &sandbox, "walls-wrap-unix", &cwd, &serde_json::Map::new(), |os, s| hold_with(os, s, |_, _| panic!("no letter off Windows")), |_, letters| {
+                assert!(letters.is_none());
+                Ok(policy())
+            })
+            .unwrap();
+            assert!(w.env.is_empty() && w.held.letters().is_none(), "{os:?}");
+            let got = w.wrap(&argv(&["git", "status"]), &[], None, false);
+            assert_eq!(got, wrap(&this_exe().unwrap(), &argv(&["git", "status"]), &policy()), "{os:?}: the plain wrap");
+            let cmd = command_from(Path::new("git"), &argv(&["status"]), &cwd, Some(got));
+            assert_eq!(cmd.get_current_dir(), Some(cwd.as_path()));
+            assert_eq!(cmd.get_envs().map(|(k, _)| k.to_os_string()).collect::<Vec<_>>(), [POLICY_ENV]);
+        }
     }
 
     #[test]
