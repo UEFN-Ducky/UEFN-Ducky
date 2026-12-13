@@ -1,0 +1,358 @@
+//! One-off image runs (S7.1): `sandbox_run(command, image=…)` runs `sh -c <command>` in a
+//! throwaway container inside Ducky's Linux VM. Walled code never talks to Podman: the
+//! backend hands the engine one argv (never a shell string), with only the chat's `work`
+//! folder mounted, a memory cap, a pids cap and no new privileges.
+//!
+//! The image is resolved through [`Resolver`] (S7.18's registry port) before anything
+//! starts: a private image needs this project's grant, and an offline PC only runs what is
+//! already cached. A missing pull runs first and counts against the run's timeout.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use super::{Engine, EngineState, JobSpec, OperationKey, OwnerKey, VmError};
+
+pub const PIDS_LIMIT: &str = "2048";
+/// How long `podman rm -f` may take after a run timed out.
+pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const TIMED_OUT: &str = "command timed out";
+const MAX_NAME: usize = 255;
+
+/// `^[a-z0-9][a-z0-9._/:@-]{0,254}$`: a name never starts with `-`, so it can't be an option.
+pub fn image_ok(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let first_ok = chars.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._/:@-".contains(c));
+    if first_ok && rest_ok && name.len() <= MAX_NAME {
+        Ok(())
+    } else {
+        Err(format!("Not an image name: {name}"))
+    }
+}
+
+/// What the registry port (S7.18) found for an image this owner may use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resolved {
+    /// The immutable local image id (or pinned digest) that runs: never the tag.
+    pub id: String,
+    /// Already in the VM's image store: no pull needed.
+    pub cached: bool,
+}
+
+/// Why an image can't run for this owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unresolved {
+    /// Private image and no matching local grant for this project.
+    NoGrant { registry: String },
+    /// Not cached and Ducky is offline (or the policy says cache only).
+    NotCached,
+    Failed(String),
+}
+
+/// S7.18's registry port. Public by default; private pulls happen only on the backend with
+/// a grant, never with credentials inside a sandbox.
+pub trait Resolver {
+    fn resolve(&self, owner: &OwnerKey, image: &str) -> Result<Resolved, Unresolved>;
+    /// Pull `resolved` for `owner` within `timeout`.
+    fn pull(&self, owner: &OwnerKey, image: &str, resolved: &Resolved, timeout: Duration) -> Result<(), Unresolved>;
+}
+
+pub fn unresolved_message(image: &str, why: &Unresolved) -> String {
+    match why {
+        Unresolved::NoGrant { registry } => format!(
+            "{image} is private and this project has no access to {registry}. Reconnect {registry} in the Sandbox tab's Images page; \
+             Ducky never asks for a login inside a sandbox."
+        ),
+        Unresolved::NotCached => format!("{image} isn't on this PC and Ducky can't pull it now (offline). Pull it once online, or use an image that is."),
+        Unresolved::Failed(why) => format!("Could not get {image}: {why}"),
+    }
+}
+
+/// Whether images can run here, and why not (`images`, `images_why` in open_sandbox/status).
+/// Reads the state only: a sleeping VM stays asleep.
+pub fn availability(engine: Option<&dyn Engine>) -> (bool, String) {
+    let Some(engine) = engine else {
+        return (false, "Ducky's Linux VM is not set up on this PC yet, so images can't run.".into());
+    };
+    match engine.state() {
+        EngineState::Ready | EngineState::Starting | EngineState::Sleeping => (true, String::new()),
+        EngineState::Refused { reason, fix } => (false, format!("Images can't run here: {reason}. Fix: {fix}.")),
+        EngineState::Absent => (false, "Ducky's Linux VM is not installed: install it from Settings to run images.".into()),
+        EngineState::Stale => (false, "Ducky's Linux VM is out of date: update it in Settings to run images.".into()),
+        EngineState::Stopping => (false, "Ducky's Linux VM is stopping: try again in a moment.".into()),
+    }
+}
+
+/// The engine, ready to take a run (a sleeping one wakes on the run itself), or the fix.
+pub fn ensure_ready(engine: Option<&dyn Engine>) -> Result<&dyn Engine, String> {
+    match (engine, availability(engine)) {
+        (Some(engine), (true, _)) => Ok(engine),
+        (_, (_, why)) => Err(why),
+    }
+}
+
+static RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// `ducky-<ownerKey>-run-<n>`: the chat id cut to what a container name takes.
+pub fn container_name(owner: &OwnerKey, n: u64) -> String {
+    let key: String = owner.chat.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(36).collect::<String>().to_ascii_lowercase();
+    format!("ducky-{}-run-{n}", if key.is_empty() { "chat" } else { &key })
+}
+
+/// The `podman run` argv: one item per argument. Only `work` is mounted, Podman's default
+/// network, never `--privileged` or `--network host`.
+pub fn run_args(name: &str, chat: &str, memory_mb: u64, work: &Path, image_id: &str, command: &str) -> Vec<String> {
+    let (label, memory, mount) = (format!("ducky.chat={chat}"), format!("{memory_mb}m"), format!("{}:/work", work.display()));
+    [
+        "run", "--rm", "--name", name, "--label", label.as_str(), "--pull=never",
+        "--memory", memory.as_str(), "--pids-limit", PIDS_LIMIT, "--security-opt", "no-new-privileges",
+        "-v", mount.as_str(), "-w", "/work", image_id, "sh", "-c", command,
+    ]
+    .iter()
+    .map(|item| item.to_string())
+    .collect()
+}
+
+pub struct Request<'a> {
+    pub owner: &'a OwnerKey,
+    pub image: &'a str,
+    pub command: &'a str,
+    /// The chat's own sandbox `work` folder, the only mount.
+    pub work: &'a Path,
+    pub memory_mb: u64,
+    /// Covers the pull and the run together.
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub container: String,
+    pub image_id: String,
+    pub output: String,
+    /// None when the run timed out.
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+}
+
+/// Validate, refuse, resolve, pull if needed, run, and clean up on a timeout.
+pub fn run(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Request) -> Result<Outcome, String> {
+    image_ok(req.image)?;
+    let why = crate::sandbox::policy::refusal(req.command);
+    if !why.is_empty() {
+        return Err(why.into());
+    }
+    let engine = ensure_ready(engine)?;
+    let started = Instant::now();
+    let resolved = resolver.resolve(req.owner, req.image).map_err(|why| unresolved_message(req.image, &why))?;
+    if !resolved.cached {
+        resolver.pull(req.owner, req.image, &resolved, req.timeout).map_err(|why| unresolved_message(req.image, &why))?;
+    }
+    let left = req.timeout.saturating_sub(started.elapsed());
+    let name = container_name(req.owner, RUNS.fetch_add(1, Ordering::Relaxed) + 1);
+    let timed_out = |output: String| Outcome { container: name.clone(), image_id: resolved.id.clone(), output, exit_code: None, error: Some(TIMED_OUT.into()) };
+    if left.is_zero() {
+        return Ok(timed_out(format!("Pulling {} took the whole timeout; run it again to use the pulled image.", req.image)));
+    }
+    let job = JobSpec {
+        program: "podman".into(),
+        args: run_args(&name, &req.owner.chat, req.memory_mb, req.work, &resolved.id, req.command),
+        cwd: None,
+        env: Vec::new(),
+        timeout: left,
+    };
+    match engine.run(&OperationKey(format!("run-image-{name}")), req.owner, &job) {
+        Ok(out) => {
+            let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
+            output.push_str(&String::from_utf8_lossy(&out.stderr));
+            Ok(Outcome { container: name, image_id: resolved.id, output, exit_code: Some(out.exit_code), error: None })
+        }
+        Err(VmError::TimedOut { .. }) => {
+            remove(engine, req.owner, &name);
+            Ok(timed_out(String::new()))
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// `podman rm -f <name>`: a timed-out run's container never outlives it.
+pub fn remove(engine: &dyn Engine, owner: &OwnerKey, name: &str) {
+    let job = JobSpec { program: "podman".into(), args: vec!["rm".into(), "-f".into(), name.into()], cwd: None, env: Vec::new(), timeout: CLEANUP_TIMEOUT };
+    // ponytail: best effort; the inventory sweep (S6.17 reconcile) catches a container this misses.
+    let _ = engine.run(&OperationKey(format!("rm-{name}")), owner, &job);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::super::{Capacity, Commands, Health, Installer, JobResult, Recovery, Services, Storage, VmResult};
+    use super::*;
+    use std::sync::Mutex;
+
+    /// An engine that records every job and answers from a script.
+    pub struct Recorder {
+        pub state: EngineState,
+        pub jobs: Mutex<Vec<JobSpec>>,
+        pub time_out: bool,
+    }
+
+    impl Recorder {
+        pub fn new(state: EngineState) -> Self {
+            Self { state, jobs: Mutex::default(), time_out: false }
+        }
+        pub fn jobs(&self) -> Vec<JobSpec> {
+            self.jobs.lock().unwrap().clone()
+        }
+    }
+
+    impl Commands for Recorder {
+        fn run(&self, _op: &OperationKey, _owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+            job.validate()?;
+            self.jobs.lock().unwrap().push(job.clone());
+            if self.time_out && job.args[0] == "run" {
+                return Err(VmError::TimedOut { after: job.timeout });
+            }
+            Ok(JobResult { exit_code: 0, stdout: b"x86_64\n".to_vec(), stderr: Vec::new() })
+        }
+    }
+    impl Health for Recorder {
+        fn state(&self) -> EngineState {
+            self.state.clone()
+        }
+    }
+    impl Storage for Recorder {}
+    impl Capacity for Recorder {}
+    impl Services for Recorder {}
+    impl Recovery for Recorder {}
+    impl Installer for Recorder {}
+
+    /// S7.18 fixture: public images resolve; `private/…` needs a grant; `offline` serves the cache only.
+    pub struct Registry {
+        pub cached: Vec<&'static str>,
+        pub granted: bool,
+        pub offline: bool,
+        pub pulls: Mutex<u32>,
+    }
+
+    impl Registry {
+        pub fn public() -> Self {
+            Self { cached: Vec::new(), granted: false, offline: false, pulls: Mutex::new(0) }
+        }
+    }
+
+    impl Resolver for Registry {
+        fn resolve(&self, _owner: &OwnerKey, image: &str) -> Result<Resolved, Unresolved> {
+            if image.starts_with("private/") && !self.granted {
+                return Err(Unresolved::NoGrant { registry: "registry.example".into() });
+            }
+            let cached = self.cached.contains(&image);
+            if self.offline && !cached {
+                return Err(Unresolved::NotCached);
+            }
+            Ok(Resolved { id: format!("sha256:{}", image.len()), cached })
+        }
+        fn pull(&self, _owner: &OwnerKey, _image: &str, _resolved: &Resolved, _timeout: Duration) -> Result<(), Unresolved> {
+            *self.pulls.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    fn owner() -> OwnerKey {
+        OwnerKey::new("Chat-1_x", "box")
+    }
+
+    fn req<'a>(owner: &'a OwnerKey, image: &'a str, command: &'a str) -> Request<'a> {
+        Request { owner, image, command, work: Path::new("/sandboxes/chat-1/work"), memory_mb: 1024, timeout: Duration::from_secs(60) }
+    }
+
+    #[test]
+    fn image_names_follow_the_pattern() {
+        for good in ["alpine", "alpine:latest", "docker.io/library/alpine:3.20", "ghcr.io/a/b@sha256:abc", "0x/y_z.v-1"] {
+            assert!(image_ok(good).is_ok(), "{good}");
+        }
+        let long = "a".repeat(256);
+        for bad in ["", "-v", "--privileged", "Alpine", "a b", "a;rm", "a\0b", long.as_str()] {
+            assert_eq!(image_ok(bad), Err(format!("Not an image name: {bad}")));
+        }
+        assert!(image_ok(&"a".repeat(255)).is_ok());
+    }
+
+    #[test]
+    fn a_run_mounts_only_work_with_caps_and_separate_argv() {
+        let engine = Recorder::new(EngineState::Ready);
+        let out = run(Some(&engine), &Registry::public(), &req(&owner(), "alpine:latest", "uname -m; echo 'a b'")).unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.output, "x86_64\n");
+        let jobs = engine.jobs();
+        assert_eq!(jobs.len(), 1);
+        let args = &jobs[0].args;
+        assert_eq!(jobs[0].program, "podman");
+        assert_eq!(args.iter().filter(|a| *a == "-v").count(), 1);
+        let mount = &args[args.iter().position(|a| a == "-v").unwrap() + 1];
+        assert_eq!(mount, &format!("{}:/work", Path::new("/sandboxes/chat-1/work").display()));
+        for want in ["--rm", "--pull=never", "1024m", PIDS_LIMIT, "no-new-privileges", "ducky.chat=Chat-1_x"] {
+            assert!(args.iter().any(|a| a.contains(want)), "{want} in {args:?}");
+        }
+        assert!(!args.iter().any(|a| a == "--privileged" || a == "--network" || a.contains("host")));
+        assert_eq!(&args[args.len() - 3..], ["sh", "-c", "uname -m; echo 'a b'"]);
+        assert_eq!(args[args.len() - 4], "sha256:13", "the resolved id runs, not the tag");
+        assert!(out.container.starts_with("ducky-chat-1x-run-"), "{}", out.container);
+    }
+
+    #[test]
+    fn bad_images_and_refused_commands_never_reach_the_engine() {
+        let engine = Recorder::new(EngineState::Ready);
+        assert_eq!(run(Some(&engine), &Registry::public(), &req(&owner(), "-v", "ls")).unwrap_err(), "Not an image name: -v");
+        assert!(!run(Some(&engine), &Registry::public(), &req(&owner(), "alpine", "git push origin main")).unwrap_err().is_empty());
+        assert!(engine.jobs().is_empty());
+    }
+
+    #[test]
+    fn a_timed_out_run_removes_its_container() {
+        let mut engine = Recorder::new(EngineState::Ready);
+        engine.time_out = true;
+        let out = run(Some(&engine), &Registry::public(), &req(&owner(), "alpine", "sleep 999")).unwrap();
+        assert_eq!(out.exit_code, None);
+        assert_eq!(out.error.as_deref(), Some(TIMED_OUT));
+        let jobs = engine.jobs();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].args, ["rm", "-f", out.container.as_str()]);
+    }
+
+    #[test]
+    fn a_private_image_without_a_grant_asks_to_reconnect_and_pulls_nothing() {
+        let engine = Recorder::new(EngineState::Ready);
+        let registry = Registry::public();
+        let err = run(Some(&engine), &registry, &req(&owner(), "private/api:1", "ls")).unwrap_err();
+        assert!(err.contains("Reconnect registry.example"), "{err}");
+        assert_eq!(*registry.pulls.lock().unwrap(), 0);
+        assert!(engine.jobs().is_empty());
+        let granted = Registry { granted: true, ..Registry::public() };
+        assert!(run(Some(&engine), &granted, &req(&owner(), "private/api:1", "ls")).is_ok());
+    }
+
+    #[test]
+    fn offline_runs_from_the_cache_only() {
+        let engine = Recorder::new(EngineState::Ready);
+        let registry = Registry { offline: true, cached: vec!["alpine"], ..Registry::public() };
+        assert!(run(Some(&engine), &registry, &req(&owner(), "alpine", "ls")).is_ok());
+        assert_eq!(*registry.pulls.lock().unwrap(), 0, "a cache hit pulls nothing");
+        assert!(run(Some(&engine), &registry, &req(&owner(), "busybox", "ls")).unwrap_err().contains("offline"));
+        let online = Registry::public();
+        assert!(run(Some(&engine), &online, &req(&owner(), "busybox", "ls")).is_ok());
+        assert_eq!(*online.pulls.lock().unwrap(), 1, "an uncached image is pulled first");
+    }
+
+    #[test]
+    fn availability_names_why_and_never_wakes() {
+        assert!(!availability(None).0);
+        let sleeping = super::super::FakeEngine::sleeping();
+        assert_eq!(availability(Some(&sleeping)), (true, String::new()));
+        assert_eq!(sleeping.starts(), 0);
+        let refused = super::super::FakeEngine::refused();
+        let (ok, why) = availability(Some(&refused));
+        assert!(!ok && why.contains("virtualization"), "{why}");
+        let engine = Recorder::new(EngineState::Absent);
+        assert!(run(Some(&engine), &Registry::public(), &req(&owner(), "alpine", "ls")).unwrap_err().contains("not installed"));
+        assert!(engine.jobs().is_empty());
+    }
+}
