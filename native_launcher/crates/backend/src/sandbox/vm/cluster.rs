@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::super::runtimes::{self, Os, Target};
+use super::super::runtimes::{self, Arch, Os, Target};
 use super::super::wsl;
 use super::kind;
 
@@ -33,11 +33,14 @@ pub const LIMA_INSTANCE: &str = "ducky-k8s";
 const INIT_SECONDS: u64 = 900;
 
 pub const SMALL_PC: &str = "A real cluster needs 8 GB of memory.";
+pub const WINDOWS_ARM64: &str = "A real cluster isn't available on Windows ARM64 yet. Use sandbox_kube_apply.";
 pub const SETTING_UP: &str = "Ducky is setting up the cluster machine. Try again in a minute.";
 const SHOWN: &str = "ducky-drives-shown";
 const HIDDEN: &str = "ducky-drives-hidden";
 /// The kernel modules netavark's nftables bridge needs (S1.5: not autoloaded in WSL).
 const NFT_MODULES: &str = "nft_fib nft_fib_ipv4 nft_fib_inet";
+/// Root script: make and drop a bridge network the way kind does; prints `ducky-bridge-ok`.
+pub const BRIDGE_CHECK: &str = "podman network rm -f ducky-bridge-check >/dev/null 2>&1; podman network create ducky-bridge-check >/dev/null && podman network rm ducky-bridge-check >/dev/null && echo ducky-bridge-ok";
 
 /// The refusal for a PC that can't have a real cluster, in the words agents see.
 pub fn unavailable(reason: &str) -> String {
@@ -61,6 +64,9 @@ pub fn refusal(facts: &Facts) -> Option<String> {
     if facts.memory_bytes != 0 && facts.memory_bytes < MIN_PC_MEMORY_BYTES {
         return Some(SMALL_PC.into());
     }
+    if facts.target == Some(Target { os: Os::Windows, arch: Arch::Arm64 }) {
+        return Some(WINDOWS_ARM64.into());
+    }
     if let Some(reason) = kind::missing_build(facts.target) {
         return Some(unavailable(&reason));
     }
@@ -75,7 +81,7 @@ pub fn refusal(facts: &Facts) -> Option<String> {
         have => {
             let (a, b, c) = MIN_WSL_ROOTFUL;
             let seen = have.map_or("an unknown version".to_string(), |(x, y, z)| format!("{x}.{y}.{z}"));
-            Some(unavailable(&format!("its machine needs WSL {a}.{b}.{c} or newer and this PC has {seen}; run wsl --update")))
+            Some(format!("A real cluster needs WSL {a}.{b}.{c} or later (this PC has {seen}). Update WSL in the Sandbox tab, or use sandbox_kube_apply."))
         }
     }
 }
@@ -158,6 +164,12 @@ pub trait Host: Send + Sync {
     async fn create(&self) -> Result<(), String>;
     async fn start(&self) -> Result<(), String>;
     async fn stop(&self) -> Result<(), String>;
+    /// Delete the machine: one that failed a check is never kept.
+    async fn remove(&self) -> Result<(), String>;
+    /// Can kind's bridge network be made here? Err is why not (S1.5: nft_fib missing).
+    async fn bridge_check(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// A shell script in the machine (as root when `root`); Ok(stdout).
     async fn shell(&self, root: bool, script: &str) -> Result<String, String>;
     /// False where the machine is the person's own Linux (nothing to check: no mounts made).
@@ -241,10 +253,18 @@ impl<H: Host> ClusterMachine<H> {
         if let Err(error) = up {
             return json!({"ok": false, "error": format!("Setting up the cluster machine {name} failed: {error}")});
         }
-        if self.host.has_own_machine() && !drives_hidden(&self.host.shell(false, &drive_check_script()).await) {
+        let failed = if !self.host.has_own_machine() {
+            None
+        } else if !drives_hidden(&self.host.shell(false, &drive_check_script()).await) {
+            Some(format!("the cluster machine {name} can still see the PC's drives"))
+        } else {
+            self.host.bridge_check().await.err().map(|why| format!("the cluster machine {name} can't make kind's bridge network ({why})"))
+        };
+        if let Some(reason) = failed {
             let _ = self.host.stop().await;
+            let _ = self.host.remove().await;
             self.mark(false);
-            return json!({"ok": false, "refused": true, "error": unavailable(&format!("the cluster machine {name} can still see the PC's drives"))});
+            return json!({"ok": false, "refused": true, "error": unavailable(&reason)});
         }
         self.mark(true);
         json!({
@@ -500,6 +520,29 @@ impl Host for RealHost {
         }
     }
 
+    async fn remove(&self) -> Result<(), String> {
+        match self.driver()? {
+            Driver::Podman { .. } => {
+                let mut args = self.machine("rm");
+                args.push("-f".into());
+                self.podman(args, 300).await.map(|_| ())
+            }
+            Driver::Lima { .. } => self.limactl(vec!["delete".into(), "-f".into(), LIMA_INSTANCE.into()], 300).await.map(|_| ()),
+            Driver::Linux => Ok(()),
+        }
+    }
+
+    async fn bridge_check(&self) -> Result<(), String> {
+        match self.driver()? {
+            Driver::Podman { .. } => match self.shell(true, BRIDGE_CHECK).await {
+                Ok(said) if said.contains("ducky-bridge-ok") => Ok(()),
+                Ok(said) => Err(said.trim().chars().take(300).collect()),
+                Err(error) => Err(error),
+            },
+            _ => Ok(()),
+        }
+    }
+
     async fn shell(&self, root: bool, script: &str) -> Result<String, String> {
         let mut inner: Vec<String> = Vec::new();
         if root {
@@ -552,7 +595,6 @@ pub async fn shutdown() {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
-    use super::super::super::runtimes::Arch;
     use super::*;
     use std::sync::atomic::AtomicU32;
     use std::sync::Arc;
@@ -567,17 +609,31 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         small: bool,
+        old_wsl: bool,
+        arm: bool,
         shows_drives: bool,
+        no_bridge: bool,
         made: AtomicBool,
         creates: AtomicU32,
         starts: AtomicU32,
         stops: AtomicU32,
+        removes: AtomicU32,
         tool_calls: AtomicU32,
+    }
+
+    impl Fake {
+        fn touched(&self) -> u32 {
+            [&self.tool_calls, &self.creates, &self.starts, &self.stops, &self.removes].iter().map(|n| n.load(Ordering::SeqCst)).sum()
+        }
     }
 
     impl Host for Arc<Fake> {
         async fn facts(&self) -> Facts {
-            facts(Os::Windows, Arch::X64, if self.small { 4 } else { 16 })
+            let mut facts = facts(Os::Windows, if self.arm { Arch::Arm64 } else { Arch::X64 }, if self.small { 4 } else { 16 });
+            if self.old_wsl {
+                facts.wsl_version = Some((2, 5, 7));
+            }
+            facts
         }
         async fn prepare(&self) -> Result<(), String> {
             Ok(())
@@ -605,6 +661,18 @@ mod tests {
         async fn stop(&self) -> Result<(), String> {
             self.stops.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+        async fn remove(&self) -> Result<(), String> {
+            self.removes.fetch_add(1, Ordering::SeqCst);
+            self.made.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn bridge_check(&self) -> Result<(), String> {
+            if self.no_bridge {
+                Err("netavark: nftables: Could not process rule: No such file or directory".into())
+            } else {
+                Ok(())
+            }
         }
         async fn shell(&self, _root: bool, script: &str) -> Result<String, String> {
             assert_eq!(script, drive_check_script());
@@ -653,10 +721,55 @@ mod tests {
         assert!(error.ends_with("Use sandbox_kube_apply."));
         assert_eq!(fake.stops.load(Ordering::SeqCst), 1, "a machine that shows the drives is stopped");
         assert!(!machine.is_up());
-        // A WSL update turning automount back on is caught on the next start too.
+        // A WSL update turning automount back on is caught on the next setup too.
         let answer = machine.ensure().await;
         assert_eq!(answer["ok"], false);
-        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.creates.load(Ordering::SeqCst), 2, "the refused machine was removed, not kept");
+    }
+
+    #[tokio::test]
+    async fn a_cluster_machine_that_shows_drives_or_has_no_bridge_is_removed_and_refused() {
+        for (shows_drives, no_bridge, said) in [(true, false, "can still see the PC's drives"), (false, true, "can't make kind's bridge network (netavark")] {
+            let fake = Arc::new(Fake { shows_drives, no_bridge, ..Fake::default() });
+            let machine = ClusterMachine::new(fake.clone());
+            let answer = machine.ensure().await;
+            let error = answer["error"].as_str().unwrap();
+            assert_eq!(answer["ok"], false);
+            assert!(error.starts_with("A real cluster isn't available on this PC: ") && error.contains(said) && error.ends_with("Use sandbox_kube_apply."), "{error}");
+            assert_eq!(fake.removes.load(Ordering::SeqCst), 1);
+            assert!(!fake.made.load(Ordering::SeqCst) && !machine.is_up());
+        }
+        assert!(BRIDGE_CHECK.contains("podman network create") && BRIDGE_CHECK.ends_with("echo ducky-bridge-ok"));
+    }
+
+    #[tokio::test]
+    async fn an_old_wsl_is_refused_before_anything_is_made() {
+        let fake = Arc::new(Fake { old_wsl: true, ..Fake::default() });
+        let answer = ClusterMachine::new(fake.clone()).ensure().await;
+        assert_eq!(
+            answer["error"],
+            "A real cluster needs WSL 2.7.5 or later (this PC has 2.5.7). Update WSL in the Sandbox tab, or use sandbox_kube_apply."
+        );
+        assert_eq!(fake.touched(), 0, "nothing downloaded, made or started");
+    }
+
+    #[tokio::test]
+    async fn windows_arm64_is_refused() {
+        let fake = Arc::new(Fake { arm: true, ..Fake::default() });
+        let answer = ClusterMachine::new(fake.clone()).ensure().await;
+        assert_eq!(answer["error"], WINDOWS_ARM64);
+        assert_eq!(WINDOWS_ARM64, "A real cluster isn't available on Windows ARM64 yet. Use sandbox_kube_apply.");
+        assert_eq!(fake.touched(), 0);
+    }
+
+    #[test]
+    fn no_rootless_cluster_machine_on_windows() {
+        assert!(windows_init_args("uefn-ducky-1a2b3c4d-k8s").contains(&"--rootful".to_string()));
+        // The only `machine init` in this file is the rootful one: no rootless fallback.
+        let source = include_str!("cluster.rs");
+        let init = ["\"machine\", \"init\""].concat();
+        assert_eq!(source.matches(&init).count(), 2, "windows_init_args and its test only");
+        assert!(source.contains("windows_init_args(&self.name())"));
     }
 
     #[tokio::test]
@@ -667,12 +780,9 @@ mod tests {
         assert_eq!(refusal(&unknown), None, "unknown memory never refuses");
         unknown.memory_bytes = 7 * GB + 800 * 1024 * 1024;
         assert_eq!(refusal(&unknown), None, "an 8 GB PC's usable RAM passes");
-        let arm = refusal(&facts(Os::Windows, Arch::Arm64, 16)).unwrap();
-        assert_eq!(arm, "A real cluster isn't available on this PC: kind has no Windows on Arm build. Use sandbox_kube_apply.");
-        let mut old = facts(Os::Windows, Arch::X64, 16);
-        old.wsl_version = Some((2, 5, 7));
-        let said = refusal(&old).unwrap();
-        assert!(said.contains("WSL 2.7.5 or newer") && said.contains("this PC has 2.5.7") && said.contains("wsl --update"), "{said}");
+        let mut unknown_wsl = facts(Os::Windows, Arch::X64, 16);
+        unknown_wsl.wsl_version = None;
+        assert!(refusal(&unknown_wsl).unwrap().contains("(this PC has an unknown version)"));
         let mut no_wsl = facts(Os::Windows, Arch::X64, 16);
         no_wsl.wsl_reason = Some("Update WSL: run wsl --update.".into());
         assert!(refusal(&no_wsl).unwrap().starts_with("A real cluster isn't available on this PC: WSL isn't ready"));
