@@ -1,11 +1,28 @@
 ---
-description: "Sandbox projects: several services as a compose stack, shared networks between chats, Kubernetes files and a real cluster"
+description: "Sandbox projects: one saved server, a compose stack, shared networks, Kubernetes files and a real cluster; then find, change, fix and roll back a chat's own services"
 metadata:
   order: 5
   label: "Sandbox: stacks, networks, Kubernetes"
   default_enabled: false
-  load_condition: "Running several services together (web, API, database), a compose.yaml, joining another chat's stack, Kubernetes manifests, a Helm chart or an Ingress"
+  load_condition: "Running a server or several services together (web, API, database), a compose.yaml, joining another chat's stack, Kubernetes manifests, a Helm chart or an Ingress; a sandbox service that fails, is unhealthy or needs a change or a rollback"
 ---
+
+## Pick the smallest thing that works
+
+Use the chat's existing sandbox and services first (`sandbox_inventory()`); never start a
+second copy of something already there. Each step up costs more memory and time:
+
+| Task | Tool | Cost |
+|---|---|---|
+| One saved server from an image | `sandbox_project_preview(service, image)` then `sandbox_container_create(revision)` | one container |
+| Several services | `compose.yaml` + `sandbox_stack_up` (below) | one per service |
+| Check Kubernetes manifests | `sandbox_kube_apply(file)` | one per pod, no cluster |
+| Helm chart or Ingress | `sandbox_k8s_start()` | 1-2 GB, clusters budget |
+
+Agents may call every tool here; changes show the person an Allow card first. Only the person,
+in the Sandbox tab: signing in to a private registry, deleting a volume, backing a volume up or
+restoring it, and freeing disk. Never ask for a registry password or token in chat: say
+"sign in to <registry> in the Sandbox tab", then retry the pull.
 
 ## Stacks, networks and Kubernetes
 
@@ -48,3 +65,43 @@ volumes: {dbdata: {}}
 ```
 `sandbox_stack_up("compose.yaml", "shop")` answers each service's state and
 `web -> http://127.0.0.1:8080`; open that in the Browser tab.
+
+## Change, check and recover a service
+
+Every tool sees only this chat's services: another chat's name or job answers `not_found`.
+1. **Inventory:** `sandbox_inventory(kind="service")` lists names, `state` and `health`;
+   `stale: true` means not read for a minute. Pages: pass `next_cursor` back as `cursor`.
+2. **Preview:** `sandbox_project_preview(service="api", image="shop/api:2")` (or
+   `files=["api/Dockerfile"]`, never both) answers `revision` and `changes`, valid 10 minutes.
+3. **Apply:** new service `sandbox_container_create(revision="<revision>")`; existing one
+   `sandbox_service_action(name="api", action="rebuild", revision="<revision>")`. Only `api`
+   changes. A repeat gives back the same job; it never builds twice.
+4. **Job:** `sandbox_job_status(id="<job_id>")` until `phase` is `succeeded` or a failure;
+   `sandbox_job_cancel(id=<job_id>)` stops only your own job.
+5. **Ready and stats:** `sandbox_inspect_service(name="api")` gives `health`, `ports`,
+   `size_bytes` and the last 20 log lines; memory and CPU: `sandbox_stats()`.
+6. **Stop:** `sandbox_service_action(name="db", action="stop")` keeps the container and its
+   volumes; `start` brings it back as it was. Nothing an agent calls deletes data.
+
+**Actions:** `start`, `stop`, `restart`, `rebuild`, `recover`; anything else is `bad_action`.
+No free engine flags (`--privileged`, `-v`, `down -v`): an image is `name:tag` or
+`name@sha256:…`, files are paths inside the project.
+
+**Failure codes, what to do:** `not_ready` (services aren't running in this Ducky: say so,
+don't retry in a loop) · `preview_stale` (the service or a neighbour changed: preview again) ·
+`preview_expired` (preview again) · `needs_preview` (rebuild without a revision) ·
+`failed` (read `outcome.stderr` and `progress`, fix the cause) · `interrupted` (call the same
+action again; it runs once) · `uncertain` (check `sandbox_inventory` before anything else).
+
+**Investigate, then one targeted fix.** Read before you act:
+`sandbox_events(name="api")` and `sandbox_inspect_service(name="api")` first. Example: `api`
+shows `unhealthy`; events say `readiness failed`; the log ends with `connection refused
+db:5432`; `db` is `stopped`. The fix is `sandbox_service_action(name="db", action="start")`,
+not a rebuild of `api`. Confirm with `sandbox_inspect_service(name="api")` again.
+
+**Back to the previous version:** preview the old image,
+`sandbox_project_preview(service="api", image="shop/api:1")`, then rebuild with that revision.
+Rollback brings back the image, not data: a volume the new version changed stays changed, so
+ask the person to back the volume up in the Sandbox tab before a risky change. Before a big
+pull or build, check `size_bytes` with `sandbox_inspect_service` and tell the
+person what it costs; freeing disk is theirs.

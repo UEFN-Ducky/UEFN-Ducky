@@ -23,6 +23,10 @@ pub mod agent_actions;
 #[path = "operations.rs"]
 pub mod operations;
 use super::vm;
+// The skill's examples (sandbox_projects.md) checked against these tools' schemas (S8.48).
+#[cfg(test)]
+#[path = "projects_skill_tests.rs"]
+mod projects_skill_tests;
 
 use operations::Operations;
 use super::policy::refusal;
