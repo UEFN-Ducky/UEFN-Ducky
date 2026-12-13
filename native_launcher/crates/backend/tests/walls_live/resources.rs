@@ -16,6 +16,11 @@
 //!
 //! The connection-loop cases (S9.29) live in [`net`]: filter `sockets`
 //! (`cargo test -p backend --test walls_live -- --ignored sockets`).
+//!
+//! [`link`] connects both seams to the real backend: `Ducky-Backend --port 0` in the case's
+//! own root, the agents' `sandbox_*` tools over `/mcp` and the panel methods over
+//! `/__panel_api`. Each seam method makes the one call [`link::CALLS`] names; a call the
+//! product doesn't have (unknown tool, `unsupported`) fails the case as `Broken: <name>`.
 
 use super::support::{self, ChildGuard, DataRoot, ANY_HOST};
 use std::fs;
@@ -141,10 +146,9 @@ pub struct Observed {
 /// Opens the budgets for one data root (reopening = a new session, same history).
 pub type Open<'a> = &'a dyn Fn(&DataRoot) -> Result<Box<dyn Budgets>, String>;
 
-/// The product's budgets for `root`. ponytail: not connected until the budgets owners
-/// land their API; every live case fails here with the reason, never passes empty.
-pub fn product(_root: &DataRoot) -> Result<Box<dyn Budgets>, String> {
-    Err("budgets API not connected: the S6.13/S6.14/S8.31/S8.32 owners wire `caps::product` to it".into())
+/// The product's budgets for `root`: a real `Ducky-Backend` in it ([`link`]).
+pub fn product(root: &DataRoot) -> Result<Box<dyn Budgets>, String> {
+    link::budgets(root)
 }
 
 // ---------------------------------------------------------------- the spec helpers
@@ -795,12 +799,16 @@ pub mod net {
         fn wait(&mut self, d: Duration) {
             std::thread::sleep(d);
         }
+        /// Where program `id` really writes its progress, when not where the case asked
+        /// (a walled program writes inside its sandbox).
+        fn progress_file(&self, _id: Id) -> Option<PathBuf> {
+            None
+        }
     }
 
-    /// The product's guards. ponytail: not connected until the sandbox owners (S8.53,
-    /// S3.12) wire it; every live case fails here, never passes empty.
-    pub fn product(_root: &DataRoot) -> Result<Box<dyn Guards>, String> {
-        Err("loop guards not connected: the S8.53/S3.12 owners wire `caps::net::product` to the walled sandbox".into())
+    /// The product's guards for `root`: a real `Ducky-Backend` in it ([`super::link`]).
+    pub fn product(root: &DataRoot) -> Result<Box<dyn Guards>, String> {
+        super::link::guards(root)
     }
 
     // ------------------------------------------------------------ the bounded loop
@@ -941,7 +949,7 @@ pub mod net {
         let (cmd, file) = loop_cmd(root, "app", LOOP_MAX, LOOP_SECS, None);
         let id = g.start(Kind::App, cmd, root)?;
         ended_within(g, id, Duration::from_secs(10)).map_err(|why| format!("the looping app: {why}"))?;
-        not_at_bound(&file)?;
+        not_at_bound(&g.progress_file(id).unwrap_or(file))?;
         stopped_with_notice(g, id).map(drop)
     }
 
@@ -953,7 +961,7 @@ pub mod net {
         let (cmd, file) = loop_cmd(root, "terminal", LOOP_MAX, LOOP_SECS, None);
         let id = g.start(Kind::Terminal, cmd, root)?;
         ended_within(g, id, Duration::from_secs(10)).map_err(|why| format!("the looping command: {why}"))?;
-        not_at_bound(&file)?;
+        not_at_bound(&g.progress_file(id).unwrap_or(file))?;
         check(g.shell_alive(id), || "the guard ended the shell, not just the command".into())
     }
 
@@ -965,7 +973,7 @@ pub mod net {
         let (cmd, file) = loop_cmd(root, "mcp", LOOP_MAX, LOOP_SECS, None);
         let id = g.start(Kind::Mcp, cmd, root)?;
         ended_within(g, id, Duration::from_secs(10)).map_err(|why| format!("the looping MCP server: {why}"))?;
-        not_at_bound(&file)?;
+        not_at_bound(&g.progress_file(id).unwrap_or(file))?;
         let notice = stopped_with_notice(g, id)?;
         let sentence = notice.split(". ").next().unwrap_or(&notice).trim_start_matches("[Sandbox] ");
         let answer = g.mcp_call(id);
@@ -976,6 +984,7 @@ pub mod net {
         guarded(g)?;
         let (cmd, file) = loop_cmd(root, "calm", LOOP_RATE, 17, None);
         let id = g.start(Kind::App, cmd, root)?;
+        let file = g.progress_file(id).unwrap_or(file);
         g.wait(Duration::from_secs(15));
         check(g.alive(id), || format!("a program holding {} connections was stopped: {:?}", progress(&file).1, g.record(id)))?;
         check(!g.record(id).iter().any(|r| r == "stopped_sockets"), || "`stopped_sockets` recorded for a program under the cap".into())?;
@@ -1319,6 +1328,734 @@ pub mod net {
             assert!(SOCKET_CASES.iter().all(|(n, _)| n.starts_with("sockets_")));
             let loop_name = loop_cmd(&DataRoot::new("sockets-name").unwrap(), "n", 1, 1, None).0.get_args().nth(2).unwrap().to_string_lossy().into_owned();
             assert!(!loop_name.contains("sockets"), "the loop child must never match the `sockets` filter: {loop_name}");
+        }
+    }
+}
+
+/// Both seams on the real backend. One `Ducky-Backend --port 0` per session in the case's
+/// own root (`DUCKY_TESTS_ISOLATED_APPDATA=1`), one made-up chat whose id is kept in the
+/// root so a reopened session reads the same sandbox's history. The test binary is copied
+/// into the sandbox's work folder: a walled program can't run anything outside it.
+pub mod link {
+    use super::net::{self, Guards, Id, Kind};
+    use super::{Budgets, Cap, Event, Hold, JobId, JobSpec, Observed, Outcome, Pool};
+    use crate::services::{self as svc, Answer, Chat, Reply};
+    use crate::support::{ChildGuard, DataRoot};
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::path::{Path, PathBuf};
+    use std::process::{ChildStdin, Command, Stdio};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Each seam method and the one product call it makes. `panel:` = a Sandbox-tab panel
+    /// method (`/__panel_api`), `file:` = the sandbox's own record on disk (`paths::record`
+    /// writes `manifest.json`), `local:` = this PC read directly, `none:` = the product has no
+    /// such call: the method fails as `Broken` with that sentence.
+    pub const CALLS: &[(&str, &str)] = &[
+        ("Budgets::pc", "local:services::total_memory_gb + available_parallelism"),
+        ("Budgets::hold", "sandbox_limits"),
+        ("Budgets::cap", "sandbox_limits"),
+        ("Budgets::set", "panel:sandbox_set_budget"),
+        ("Budgets::start(apps)", "sandbox_launch"),
+        ("Budgets::start(containers)", "sandbox_run"),
+        ("Budgets::outcome(apps)", "sandbox_look"),
+        ("Budgets::outcome(containers)", "sandbox_output"),
+        ("Budgets::priority_lowered", "file:manifest.json"),
+        ("Budgets::stop(apps)", "sandbox_stop"),
+        ("Budgets::stop(containers)", "none:a background sandbox_run has no stop by session_id"),
+        ("Budgets::usage_by_service", "sandbox_stats"),
+        ("Budgets::shutdown", "sandbox_stop"),
+        ("Budgets::history", "file:manifest.json"),
+        ("Budgets::kill_outside", "local:backend::proc::terminate_tree"),
+        ("Budgets::observe", "none:no reading of podman starts, sampling ticks or the backend's own CPU time"),
+        ("Guards::version", "local:ducky_app/frontend/__init__.py __version__ (the build under test)"),
+        ("Guards::counts_sockets", "local:the watchdog's TCP table is Windows-only (watchdog.rs)"),
+        ("Guards::cap", "local:backend::sandbox::programs::SOCKET_CAP"),
+        ("Guards::has_vm", "local:always true; Box starts fail Broken instead of skipping"),
+        ("Guards::start(app)", "sandbox_launch"),
+        ("Guards::start(terminal)", "sandbox_run"),
+        ("Guards::start(mcp)", "sandbox_mcp"),
+        ("Guards::start(box)", "none:no tool starts a program in a named Vm-mode box"),
+        ("Guards::start(client)", "local:an unwalled child of this test"),
+        ("Guards::alive(app)", "sandbox_look"),
+        ("Guards::alive(terminal)", "sandbox_output"),
+        ("Guards::shell_alive", "sandbox_run"),
+        ("Guards::record", "file:manifest.json"),
+        ("Guards::notice", "sandbox_events"),
+        ("Guards::mcp_call", "sandbox_mcp"),
+        ("Guards::pc_sockets", "local:backend::sandbox::programs::sockets_by_pid"),
+        ("Guards::box_http", "none:no Vm-mode box to call (see Guards::start(box))"),
+        ("Guards::forward", "none:no tool hands out a relay port (relay::ensure is internal)"),
+        ("Guards::relay", "none:no reading of a forward's live connections (relay::count is internal)"),
+        ("Guards::hidden_copy", "local:WALLS_LIVE_HIDDEN_COPY, run in the root, sockets by backend::proc::tree"),
+        ("Guards::stop_all", "sandbox_stop"),
+    ];
+
+    /// The call `method` makes ([`CALLS`]).
+    pub fn call_of(method: &str) -> &'static str {
+        CALLS.iter().find(|(m, _)| *m == method).map(|(_, c)| *c).unwrap_or_else(|| panic!("Broken: {method} names no product call in link::CALLS"))
+    }
+
+    /// A reply the case can use: a call the product doesn't have panics `Broken: <name>`
+    /// (never a skip, never a refusal); a refusal comes back as `Err(reason)`.
+    pub fn usable(reply: Reply) -> Result<Reply, String> {
+        let unsupported = reply.value["code"] == "unsupported" || reply.text.to_ascii_lowercase().contains("unsupported");
+        if reply.answer == Answer::Broken || unsupported {
+            panic!("Broken: {}: {}", reply.tool, reply.text.chars().take(400).collect::<String>());
+        }
+        match reply.answer {
+            Answer::Refused => Err(reply.text.clone()),
+            _ => Ok(reply),
+        }
+    }
+
+    fn broken(method: &str) -> ! {
+        panic!("Broken: {method}: {}", call_of(method).trim_start_matches("none:"))
+    }
+
+    const CALL: Duration = Duration::from_secs(120);
+    /// The app version of the build under test: the backend is built from this tree.
+    const INIT_PY: &str = include_str!("../../../../../ducky_app/frontend/__init__.py");
+
+    pub fn app_version() -> String {
+        INIT_PY.split("__version__ = \"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or("0").to_string()
+    }
+
+    fn backend_exe() -> Option<PathBuf> {
+        std::env::var_os("WALLS_LIVE_BACKEND").map(PathBuf::from).or_else(|| option_env!("CARGO_BIN_EXE_Ducky-Backend").map(PathBuf::from)).filter(|p| p.is_file())
+    }
+
+    /// The backend, stopped when this drops (stdin closes, then the guard kills).
+    struct Backend {
+        stdin: Option<ChildStdin>,
+        guard: ChildGuard,
+        port: u16,
+    }
+
+    impl Backend {
+        fn start(root: &DataRoot) -> Result<Self, String> {
+            let exe = backend_exe().ok_or("no backend binary: run through `cargo test -p backend` or set WALLS_LIVE_BACKEND")?;
+            let mut cmd = root.command(&exe);
+            cmd.args(["--port", "0"]).env("DUCKY_MCP_PUBLISH", "off").env("DUCKY_WORKFLOW_SCHEDULER", "off");
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+            let mut guard = ChildGuard::spawn(&mut cmd).map_err(|e| format!("start {}: {e}", exe.display()))?;
+            let stdin = guard.0.stdin.take();
+            let stdout = guard.0.stdout.take().ok_or("no stdout")?;
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let _ = tx.send(line);
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let line = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_| "the backend said no hello within 60 s".to_string())?;
+                let Ok(hello) = serde_json::from_str::<Value>(&line) else { continue };
+                if hello["t"] == "hello" {
+                    let port = hello["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0).ok_or(format!("hello without a port: {line}"))?;
+                    return Ok(Self { stdin, guard, port });
+                }
+            }
+        }
+    }
+
+    impl Drop for Backend {
+        fn drop(&mut self) {
+            drop(self.stdin.take());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline && matches!(self.guard.0.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// A program as the sandbox tools take it: the test binary's copy inside the sandbox,
+    /// only the `WALLS_LIVE_*` variables (the case root's HOME and TMP stay out), and a
+    /// progress file moved into the work folder.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Program {
+        pub program: String,
+        pub args: Vec<String>,
+        pub env: BTreeMap<String, String>,
+        pub progress: Option<PathBuf>,
+    }
+
+    /// Rewrites `cmd` (made by [`JobSpec::command`] or [`net::loop_cmd`]) for the sandbox.
+    pub fn rewrite(cmd: &Command, exe_in_sandbox: &Path, work: &Path) -> Program {
+        let mut env = BTreeMap::new();
+        let mut progress = None;
+        for (k, v) in cmd.get_envs() {
+            let (k, Some(v)) = (k.to_string_lossy().into_owned(), v) else { continue };
+            if !k.starts_with("WALLS_LIVE_") {
+                continue;
+            }
+            let mut v = v.to_string_lossy().into_owned();
+            if k == "WALLS_LIVE_LOOP_PROGRESS" {
+                let moved = work.join("walls-live").join(Path::new(&v).file_name().unwrap_or_default());
+                v = moved.to_string_lossy().into_owned();
+                progress = Some(moved);
+            }
+            env.insert(k, v);
+        }
+        Program { program: exe_in_sandbox.to_string_lossy().into_owned(), args: cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect(), env, progress }
+    }
+
+    /// `p` as one bash line run from the work folder: `VAR='v' walls-live/<exe> 'arg' ...`.
+    pub fn bash_line(p: &Program, work: &Path) -> String {
+        let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+        let exe = Path::new(&p.program).strip_prefix(work).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.program.clone()).replace('\\', "/");
+        let env: Vec<String> = p.env.iter().map(|(k, v)| format!("{k}={}", q(&v.replace('\\', "/")))).collect();
+        let args: Vec<String> = p.args.iter().map(|a| q(a)).collect();
+        [env.join(" "), q(&exe), args.join(" ")].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ")
+    }
+
+    /// One chat's sandbox on a test backend.
+    pub struct Link {
+        backend: Backend,
+        chat: Chat,
+        pub work: PathBuf,
+        pub folder: PathBuf,
+        exe: PathBuf,
+        secret_file: PathBuf,
+    }
+
+    impl Link {
+        fn open(root: &DataRoot, label: &str) -> Result<Self, String> {
+            let backend = Backend::start(root)?;
+            let conv_file = root.path().join(format!("{label}.conv"));
+            let conv = fs::read_to_string(&conv_file).ok().filter(|c| !c.trim().is_empty()).unwrap_or_else(|| {
+                let conv = svc::unique(&format!("walls-{label}"));
+                let _ = fs::write(&conv_file, &conv);
+                conv
+            });
+            let chat = Chat::open(backend.port, conv.trim())?;
+            let open = usable(chat.call("sandbox_open", json!({}), CALL)).map_err(|why| format!("sandbox_open refused: {why}"))?;
+            let work = open.value["work"].as_str().map(PathBuf::from).ok_or_else(|| format!("sandbox_open named no work folder: {}", open.text))?;
+            let folder = open.value["path"].as_str().map(PathBuf::from).or_else(|| work.parent().map(Path::to_path_buf)).ok_or("no sandbox folder")?;
+            let me = std::env::current_exe().map_err(|e| e.to_string())?;
+            let exe = work.join("walls-live").join(me.file_name().unwrap_or_default());
+            fs::create_dir_all(exe.parent().unwrap()).map_err(|e| e.to_string())?;
+            if !exe.is_file() {
+                fs::copy(&me, &exe).map_err(|e| format!("copy the test binary into the sandbox: {e}"))?;
+            }
+            Ok(Self { backend, chat, work, folder, exe, secret_file: root.app_data().join("run").join("local_secret") })
+        }
+
+        /// The agents' tool `CALLS[method]` names.
+        fn call(&self, method: &str, args: Value) -> Result<Reply, String> {
+            let tool = call_of(method);
+            assert!(tool.starts_with("sandbox_"), "{method}: {tool} is not a tool");
+            usable(self.chat.call(tool, args, CALL))
+        }
+
+        /// The same tool without the Broken panic: for cleanup on the way out of a case.
+        fn quiet(&self, tool: &str, args: Value) -> Reply {
+            self.chat.call(tool, args, CALL)
+        }
+
+        /// The panel method `CALLS[method]` names, as the Sandbox tab calls it.
+        fn panel(&self, method: &str, args: Value) -> Result<Reply, String> {
+            let name = call_of(method).strip_prefix("panel:").unwrap_or_else(|| panic!("{method} is not a panel method"));
+            let mut headers = vec![("Content-Type", "application/json".to_string())];
+            if let Ok(secret) = fs::read_to_string(&self.secret_file) {
+                headers.push(("x-ducky-local-secret", secret.trim().to_string()));
+            }
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.backend.port));
+            let reply = match svc::http(addr, "POST", &format!("/__panel_api/{name}"), &headers, &json!({"args": args}).to_string(), CALL) {
+                Err(e) => Reply { tool: name.into(), answer: Answer::Broken, text: e.to_string(), value: Value::Null },
+                Ok(r) if r.status == 404 => Reply { tool: name.into(), answer: Answer::Broken, text: r.body, value: Value::Null },
+                Ok(r) => {
+                    let value: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+                    let answer = if value["ok"] == true && value["result"]["ok"] != false { Answer::Ok } else if r.status < 400 { Answer::Refused } else { Answer::Broken };
+                    Reply { tool: name.into(), answer, text: r.body, value }
+                }
+            };
+            usable(reply)
+        }
+
+        /// The sandbox's record (`manifest.json` `events`), oldest first.
+        fn events(&self) -> Vec<Value> {
+            let text = fs::read_to_string(self.folder.join("manifest.json")).unwrap_or_default();
+            serde_json::from_str::<Value>(&text).ok().and_then(|v| v["events"].as_array().cloned()).unwrap_or_default()
+        }
+
+        fn program(&self, cmd: &Command) -> Program {
+            rewrite(cmd, &self.exe, &self.work)
+        }
+
+        fn launch(&self, method: &str, name: &str, p: &Program, memory_mb: u64) -> Result<i64, String> {
+            let args = json!({"program": p.program, "args": p.args, "env": p.env, "name": name, "memory_mb": memory_mb.max(64)});
+            let r = self.call(method, args)?;
+            r.value["pid"].as_i64().ok_or_else(|| format!("Broken: {}: no pid in {}", r.tool, r.text))
+        }
+
+        fn background(&self, method: &str, line: String, image: &str) -> Result<String, String> {
+            let r = self.call(method, json!({"command": line, "background": true, "image": image}))?;
+            r.value["session_id"].as_str().map(String::from).ok_or_else(|| format!("Broken: {}: no session_id in {}", r.tool, r.text))
+        }
+
+        fn app_alive(&self, method: &str, pid: i64) -> (bool, String) {
+            match self.call(method, json!({"pid": pid})) {
+                Ok(r) => (r.value["alive"] == true || r.value["ok"] == true, r.text),
+                Err(why) => (false, why),
+            }
+        }
+
+        fn run_alive(&self, method: &str, session: &str) -> (bool, String) {
+            match self.call(method, json!({"session_id": session})) {
+                Ok(r) => (r.value["running"] == true, r.text),
+                Err(why) => (false, why),
+            }
+        }
+    }
+
+    impl Drop for Link {
+        fn drop(&mut self) {
+            let _ = self.quiet("sandbox_stop", json!({"pid": 0}));
+        }
+    }
+
+    fn named(events: &[Value], name: &str, pid: Option<i64>) -> Vec<Value> {
+        events.iter().filter(|e| e["name"].as_str() == Some(name) || (pid.is_some() && e["pid"].as_i64() == pid)).cloned().collect()
+    }
+
+    /// An event kind as the cases read it.
+    pub fn normal_kind(kind: &str) -> String {
+        let k = kind.to_ascii_lowercase();
+        if k.contains("lower") || k.contains("priority") {
+            "lowered".into()
+        } else if k.contains("stop") || k.contains("exit") || k.contains("kill") {
+            "stopped".into()
+        } else if k.contains("start") || k.contains("launch") {
+            "start".into()
+        } else {
+            k
+        }
+    }
+
+    fn reason_of(event: &Value) -> String {
+        ["reason", "why", "sentence", "message", "error"].iter().find_map(|k| event[*k].as_str().map(String::from)).unwrap_or_else(|| event.to_string())
+    }
+
+    // ------------------------------------------------------------ Budgets
+
+    enum Handle {
+        App(i64),
+        Run(String),
+        /// A job of an earlier session (history only).
+        Gone,
+    }
+
+    struct RJob {
+        name: String,
+        service: String,
+        handle: Handle,
+    }
+
+    struct RealBudgets {
+        link: Link,
+        jobs: Vec<RJob>,
+        jobs_file: PathBuf,
+    }
+
+    pub fn budgets(root: &DataRoot) -> Result<Box<dyn Budgets>, String> {
+        let link = Link::open(root, "caps")?;
+        let jobs_file = root.path().join("caps.jobs");
+        let jobs = fs::read_to_string(&jobs_file).unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(n, s)| RJob { name: n.into(), service: s.into(), handle: Handle::Gone }).collect();
+        Ok(Box::new(RealBudgets { link, jobs, jobs_file }))
+    }
+
+    /// The `sandbox_set_budget` fields of one row (`sandbox/settings.rs`).
+    pub fn budget_keys(pool: Pool) -> (&'static str, &'static str) {
+        match pool {
+            Pool::Containers => ("sandbox_memory_budget_gb", "sandbox_cpu_budget"),
+            Pool::Clusters => ("sandbox_cluster_memory_gb", "sandbox_cluster_cpu_budget"),
+            Pool::Apps => ("sandbox_apps_memory_gb", "sandbox_apps_cpu_budget"),
+        }
+    }
+
+    pub fn pool_key(pool: Pool) -> &'static str {
+        match pool {
+            Pool::Containers => "containers",
+            Pool::Clusters => "clusters",
+            Pool::Apps => "apps",
+        }
+    }
+
+    /// A container job's load in busybox: `threads - 1` busy loops and `load_mb` held by
+    /// `tail` (it keeps a line without a newline whole), for up to two minutes.
+    pub fn container_line(job: &JobSpec) -> String {
+        let spin = (1..job.threads.max(1)).map(|_| "yes >/dev/null & ").collect::<String>();
+        format!("sh -c '{spin}head -c {}m /dev/zero | timeout 120 tail; sleep 1'", job.load_mb)
+    }
+
+    impl RealBudgets {
+        fn limits(&self, method: &str) -> Value {
+            match self.link.call(method, json!({})) {
+                Ok(r) => r.value,
+                Err(why) => panic!("Broken: {}: refused a plain read: {why}", call_of(method)),
+            }
+        }
+        fn job(&self, id: JobId) -> &RJob {
+            &self.jobs[id as usize]
+        }
+    }
+
+    impl Budgets for RealBudgets {
+        fn pc(&self) -> (u64, u32) {
+            let gb = svc::total_memory_gb().unwrap_or_else(|| panic!("Broken: Budgets::pc: this PC's memory is unreadable"));
+            (gb * 1024, std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1))
+        }
+        fn hold(&self, _: Pool) -> Option<Hold> {
+            let v = self.limits("Budgets::hold");
+            match v["caps"].as_str() {
+                Some("total") => Some(Hold::Os),
+                Some(_) => Some(Hold::Watchdog),
+                None => panic!("Broken: sandbox_limits: no `caps` level in {v}"),
+            }
+        }
+        fn cap(&self, pool: Pool) -> Cap {
+            let v = self.limits("Budgets::cap");
+            let row = &v["budgets"][pool_key(pool)];
+            let memory_mb = row["memory_mb"].as_u64().unwrap_or_else(|| panic!("Broken: sandbox_limits: no budgets.{}.memory_mb in {v}", pool_key(pool)));
+            Cap { memory_mb, cores: row["cpus"].as_f64().map(|c| c.ceil() as u32).unwrap_or(0) }
+        }
+        fn set(&mut self, pool: Pool, cap: Cap) -> Result<(), String> {
+            let (mem, cpu) = budget_keys(pool);
+            self.link.panel("Budgets::set", json!({"patch": {mem: cap.memory_mb as f64 / 1024.0, cpu: cap.cores}})).map(drop)
+        }
+        fn start(&mut self, job: &JobSpec, root: &DataRoot) -> Result<JobId, String> {
+            let name = format!("{}-{}", job.service, self.jobs.len());
+            let handle = match job.pool {
+                Pool::Apps => Handle::App(self.link.launch("Budgets::start(apps)", &name, &self.link.program(&job.command(root)), job.want_mb)?),
+                _ => Handle::Run(self.link.background("Budgets::start(containers)", container_line(job), "busybox:1.36")?),
+            };
+            self.jobs.push(RJob { name: name.clone(), service: job.service.clone(), handle });
+            let lines: String = self.jobs.iter().map(|j| format!("{}\t{}\n", j.name, j.service)).collect();
+            let _ = fs::write(&self.jobs_file, lines);
+            Ok((self.jobs.len() - 1) as JobId)
+        }
+        fn outcome(&self, id: JobId) -> Outcome {
+            let j = self.job(id);
+            let (alive, text) = match &j.handle {
+                Handle::App(pid) => self.link.app_alive("Budgets::outcome(apps)", *pid),
+                Handle::Run(s) => self.link.run_alive("Budgets::outcome(containers)", s),
+                Handle::Gone => (false, "an earlier session's job".into()),
+            };
+            if alive {
+                return Outcome::Running;
+            }
+            let why: Vec<String> = named(&self.link.events(), &j.name, None).iter().map(reason_of).collect();
+            Outcome::Stopped(format!("{text} {}", why.join(" ")))
+        }
+        fn priority_lowered(&self, id: JobId) -> bool {
+            named(&self.link.events(), &self.job(id).name, None).iter().any(|e| normal_kind(e["kind"].as_str().unwrap_or_default()) == "lowered")
+        }
+        fn stop(&mut self, id: JobId) -> Result<(), String> {
+            match self.job(id).handle {
+                Handle::App(pid) => self.link.call("Budgets::stop(apps)", json!({"pid": pid})).map(drop),
+                _ => broken("Budgets::stop(containers)"),
+            }
+        }
+        fn usage_by_service(&self) -> Vec<(String, u64)> {
+            let stats = self.link.call("Budgets::usage_by_service", json!({})).unwrap_or_else(|why| panic!("Broken: sandbox_stats refused a plain read: {why}"));
+            let mut out = Vec::new();
+            for j in &self.jobs {
+                let mut rows = Vec::new();
+                svc::collect_rows(&stats.value, &j.name, &mut rows);
+                let mb = rows.iter().find_map(|r| ["memory_mb", "rss_mb", "mem_mb"].iter().find_map(|k| r[*k].as_f64())).unwrap_or(0.0);
+                if !rows.is_empty() {
+                    out.push((j.service.clone(), mb.round() as u64));
+                }
+            }
+            out
+        }
+        fn shutdown(&mut self) -> Vec<JobId> {
+            let running: Vec<JobId> = (0..self.jobs.len() as JobId)
+                .filter(|&id| match &self.jobs[id as usize].handle {
+                    Handle::App(pid) => self.link.quiet("sandbox_look", json!({"pid": pid})).value["ok"] == true,
+                    Handle::Run(s) => self.link.quiet("sandbox_output", json!({"session_id": s})).value["running"] == true,
+                    Handle::Gone => false,
+                })
+                .collect();
+            let _ = self.link.quiet(call_of("Budgets::shutdown"), json!({"pid": 0}));
+            running
+        }
+        fn history(&self) -> Vec<Event> {
+            let events = self.link.events();
+            let mut out = Vec::new();
+            for (id, j) in self.jobs.iter().enumerate() {
+                for e in named(&events, &j.name, None) {
+                    out.push(Event { job: id as JobId, service: j.service.clone(), kind: normal_kind(e["kind"].as_str().unwrap_or_default()), reason: reason_of(&e) });
+                }
+            }
+            out
+        }
+        fn kill_outside(&mut self, id: JobId) -> Result<(), String> {
+            match self.job(id).handle {
+                Handle::App(pid) => backend::proc::terminate_tree(pid, &self.job(id).name).then_some(()).ok_or_else(|| format!("could not end pid {pid}")),
+                _ => broken("Budgets::stop(containers)"),
+            }
+        }
+        fn deadline(&self) -> Duration {
+            // Two strikes of the watchdog's 5 s tick, its container look every 15 s, and margin.
+            Duration::from_secs(60)
+        }
+        fn tick(&mut self) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        fn observe(&mut self, _: Duration) -> Result<Observed, String> {
+            broken("Budgets::observe")
+        }
+    }
+
+    // ------------------------------------------------------------ Guards
+
+    enum GHandle {
+        App(i64, String),
+        Run(String),
+        Mcp(Arc<Mutex<Option<Reply>>>, String),
+        /// Held only so the client is killed when the session ends.
+        Client(#[allow(dead_code)] ChildGuard),
+    }
+
+    struct RealGuards {
+        link: Link,
+        progs: Vec<(GHandle, Option<PathBuf>)>,
+    }
+
+    pub fn guards(root: &DataRoot) -> Result<Box<dyn Guards>, String> {
+        Ok(Box::new(RealGuards { link: Link::open(root, "sockets")?, progs: Vec::new() }))
+    }
+
+    impl Guards for RealGuards {
+        fn version(&self) -> String {
+            app_version()
+        }
+        fn counts_sockets(&self) -> bool {
+            cfg!(windows)
+        }
+        fn cap(&self) -> usize {
+            backend::sandbox::programs::SOCKET_CAP
+        }
+        fn has_vm(&self) -> bool {
+            true
+        }
+        fn start(&mut self, kind: Kind, cmd: Command, _: &DataRoot) -> Result<Id, String> {
+            let p = self.link.program(&cmd);
+            let name = format!("loop-{}", self.progs.len());
+            let handle = match kind {
+                Kind::App => GHandle::App(self.link.launch("Guards::start(app)", &name, &p, 1024)?, name),
+                Kind::Terminal => GHandle::Run(self.link.background("Guards::start(terminal)", bash_line(&p, &self.link.work), "")?),
+                Kind::Mcp => {
+                    let answer = Arc::new(Mutex::new(None));
+                    let (chat, out, tool) = (self.link.chat.clone(), Arc::clone(&answer), call_of("Guards::start(mcp)"));
+                    let args = json!({"command": p.program, "args": p.args, "env": p.env, "list_tools": true});
+                    std::thread::spawn(move || *out.lock().unwrap() = Some(chat.call(tool, args, CALL)));
+                    GHandle::Mcp(answer, name)
+                }
+                Kind::Box(_) => broken("Guards::start(box)"),
+                Kind::Client => {
+                    let mut cmd = cmd;
+                    GHandle::Client(ChildGuard::spawn(cmd.stdout(Stdio::null()).stderr(Stdio::null())).map_err(|e| e.to_string())?)
+                }
+            };
+            self.progs.push((handle, p.progress.filter(|_| !matches!(kind, Kind::Client))));
+            Ok((self.progs.len() - 1) as Id)
+        }
+        fn alive(&self, id: Id) -> bool {
+            match &self.progs[id as usize].0 {
+                GHandle::App(pid, _) => self.link.app_alive("Guards::alive(app)", *pid).0,
+                GHandle::Run(s) => self.link.run_alive("Guards::alive(terminal)", s).0,
+                GHandle::Mcp(answer, _) => answer.lock().unwrap().is_none(),
+                GHandle::Client(_) => true,
+            }
+        }
+        fn shell_alive(&self, _: Id) -> bool {
+            self.link.call("Guards::shell_alive", json!({"command": "echo walls-live-shell"})).is_ok_and(|r| r.out().contains("walls-live-shell"))
+        }
+        fn record(&self, id: Id) -> Vec<String> {
+            let (name, pid) = match &self.progs[id as usize].0 {
+                GHandle::App(pid, name) => (name.clone(), Some(*pid)),
+                GHandle::Mcp(_, name) => (name.clone(), None),
+                _ => (String::new(), None),
+            };
+            let events = self.link.events();
+            let mine = if name.is_empty() { events } else { named(&events, &name, pid) };
+            mine.iter().filter_map(|e| e["kind"].as_str().map(String::from)).collect()
+        }
+        fn notice(&self, _: Id) -> Option<String> {
+            let r = self.link.call("Guards::notice", json!({})).ok()?;
+            let mut texts = Vec::new();
+            collect_strings(&r.value, &mut texts);
+            texts.into_iter().filter(|t| t.contains("network sockets")).last()
+        }
+        fn mcp_call(&mut self, id: Id) -> String {
+            match &self.progs[id as usize].0 {
+                GHandle::Mcp(answer, _) => answer.lock().unwrap().as_ref().map(|r| r.text.clone()).unwrap_or_default(),
+                _ => panic!("program {id} is not an MCP server"),
+            }
+        }
+        fn pc_sockets(&self) -> usize {
+            backend::sandbox::programs::sockets_by_pid().values().sum()
+        }
+        fn box_http(&mut self, _: &str) -> Result<(), String> {
+            broken("Guards::box_http")
+        }
+        fn forward(&mut self, _: &DataRoot) -> Result<String, String> {
+            broken("Guards::forward")
+        }
+        fn relay(&self) -> (usize, usize) {
+            broken("Guards::relay")
+        }
+        fn hidden_copy(&mut self, root: &DataRoot, for_: Duration) -> Result<(usize, String), String> {
+            let exe = std::env::var_os("WALLS_LIVE_HIDDEN_COPY").map(PathBuf::from).filter(|p| p.is_file());
+            let Some(exe) = exe else { panic!("Broken: Guards::hidden_copy: set WALLS_LIVE_HIDDEN_COPY to the hidden-copy build (S9.29 point 7)") };
+            let copy = ChildGuard::spawn(root.command(&exe).stdout(Stdio::null()).stderr(Stdio::null())).map_err(|e| e.to_string())?;
+            std::thread::sleep(for_);
+            let procs = backend::proc::table();
+            let counts = backend::sandbox::programs::sockets_by_pid();
+            let held = backend::sandbox::programs::tree_sockets(&backend::proc::tree(&procs, copy.id() as i64), &counts);
+            drop(copy);
+            let mut log = String::new();
+            collect_logs(&root.app_data(), 4, &mut log);
+            Ok((held, log))
+        }
+        fn stop_all(&mut self) {
+            let _ = self.link.quiet(call_of("Guards::stop_all"), json!({"pid": 0}));
+            self.progs.clear();
+        }
+        fn progress_file(&self, id: Id) -> Option<PathBuf> {
+            self.progs[id as usize].1.clone()
+        }
+    }
+
+    fn collect_strings(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(a) => a.iter().for_each(|x| collect_strings(x, out)),
+            Value::Object(m) => m.values().for_each(|x| collect_strings(x, out)),
+            _ => {}
+        }
+    }
+
+    /// Every `.log` under `dir` (a few levels), for the hidden copy's guard lines.
+    fn collect_logs(dir: &Path, depth: usize, out: &mut String) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() && depth > 0 {
+                collect_logs(&path, depth - 1, out);
+            } else if path.extension().is_some_and(|e| e == "log") {
+                out.push_str(&fs::read_to_string(&path).unwrap_or_default());
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ offline checks
+
+    mod checks {
+        use super::*;
+
+        /// Every method of both seams, as [`CALLS`] names them.
+        const SEAM: &[&str] = &[
+            "Budgets::pc", "Budgets::hold", "Budgets::cap", "Budgets::set", "Budgets::start", "Budgets::outcome", "Budgets::priority_lowered",
+            "Budgets::stop", "Budgets::usage_by_service", "Budgets::shutdown", "Budgets::history", "Budgets::kill_outside", "Budgets::observe",
+            "Guards::version", "Guards::counts_sockets", "Guards::cap", "Guards::has_vm", "Guards::start", "Guards::alive", "Guards::shell_alive",
+            "Guards::record", "Guards::notice", "Guards::mcp_call", "Guards::pc_sockets", "Guards::box_http", "Guards::forward", "Guards::relay",
+            "Guards::hidden_copy", "Guards::stop_all",
+        ];
+        const CONTRACT: &str = include_str!("../../../../../ducky_app/backend/tools/tool_contract.json");
+        const CATALOG: &str = include_str!("../../src/mcp/catalog.rs");
+        const PANEL: &str = include_str!("../../src/sandbox/panel.rs");
+
+        #[test]
+        fn each_seam_call_maps_to_one_named_product_call() {
+            for method in SEAM {
+                let rows: Vec<&(&str, &str)> = CALLS.iter().filter(|(m, _)| *m == *method || m.starts_with(&format!("{method}("))).collect();
+                assert!(!rows.is_empty(), "{method} makes no product call");
+                for (m, call) in rows {
+                    let known = if let Some(p) = call.strip_prefix("panel:") {
+                        PANEL.contains(&format!("\"{p}\" =>"))
+                    } else if call.starts_with("sandbox_") {
+                        CONTRACT.contains(&format!("\"{call}\"")) || CATALOG.contains(&format!("name: \"{call}\""))
+                    } else {
+                        ["file:", "local:", "none:"].iter().any(|k| call.starts_with(k) && call.len() > k.len() + 3)
+                    };
+                    assert!(known, "{m}: {call} is not a product call on main");
+                    assert!(!call.contains('|'), "{m}: one call per row");
+                }
+            }
+            for (m, _) in CALLS {
+                assert!(SEAM.iter().any(|s| m == s || m.starts_with(&format!("{s}("))), "{m} is no seam method");
+            }
+        }
+
+        #[test]
+        fn an_unknown_tool_reads_as_broken_never_a_refusal() {
+            let unknown = Reply::from_rpc("sandbox_limits", &json!({"result": {"content": [{"type": "text", "text": "Unknown tool: sandbox_limits"}], "isError": true}}));
+            let why = std::panic::catch_unwind(|| usable(unknown)).unwrap_err();
+            assert!(why.downcast_ref::<String>().is_some_and(|w| w.starts_with("Broken: sandbox_limits")), "{why:?}");
+            let unsupported = Reply::from_rpc("sandbox_limits", &json!({"result": {"content": [{"type": "text", "text": "{\"ok\": false, \"code\": \"unsupported\", \"error\": \"no LimitsHost\"}"}]}}));
+            assert!(std::panic::catch_unwind(|| usable(unsupported)).is_err(), "unsupported is Broken");
+            let refused = Reply::from_rpc("sandbox_run", &json!({"result": {"content": [{"type": "text", "text": "{\"ok\": false, \"error\": \"the containers budget is full\"}"}]}}));
+            assert_eq!(usable(refused).unwrap_err(), "{\"ok\": false, \"error\": \"the containers budget is full\"}");
+            let none = std::panic::catch_unwind(|| broken("Budgets::observe")).unwrap_err();
+            assert!(none.downcast_ref::<String>().is_some_and(|w| w.starts_with("Broken: Budgets::observe: no reading")), "{none:?}");
+            assert!(std::panic::catch_unwind(|| call_of("Budgets::nothing")).is_err());
+        }
+
+        #[test]
+        fn programs_reach_the_sandbox_without_the_roots_folders() {
+            let root = DataRoot::new("link-rewrite").unwrap();
+            let work = root.path().join("sandbox").join("work");
+            let exe = work.join("walls-live").join("walls_live.exe");
+            let (cmd, _) = net::loop_cmd(&root, "app", net::LOOP_MAX, net::LOOP_SECS, None);
+            let p = rewrite(&cmd, &exe, &work);
+            assert_eq!(p.program, exe.to_string_lossy());
+            assert!(p.env.keys().all(|k| k.starts_with("WALLS_LIVE_")), "{:?}", p.env);
+            assert_eq!(p.env["WALLS_LIVE_LOOP_MAX"], "4000");
+            assert_eq!(p.env["WALLS_LIVE_LOOP_SECS"], "20");
+            let progress = p.progress.clone().unwrap();
+            assert!(progress.starts_with(&work) && p.env["WALLS_LIVE_LOOP_PROGRESS"] == progress.to_string_lossy());
+            assert!(p.args.iter().any(|a| a.ends_with("::loop_child")));
+            let line = bash_line(&p, &work);
+            assert!(line.contains("'walls-live/walls_live.exe'") && line.contains("WALLS_LIVE_LOOP_MAX='4000'"), "{line}");
+            let hog = rewrite(&JobSpec::new(Pool::Apps, "web", 256, 64, 2).command(&root), &exe, &work);
+            assert_eq!((hog.env["WALLS_LIVE_HOG_MB"].as_str(), hog.progress), ("64", None));
+        }
+
+        #[test]
+        fn budgets_and_loads_use_the_products_names() {
+            assert_eq!(budget_keys(Pool::Containers), ("sandbox_memory_budget_gb", "sandbox_cpu_budget"));
+            for pool in [Pool::Containers, Pool::Clusters, Pool::Apps] {
+                let (mem, cpu) = budget_keys(pool);
+                assert!(PANEL.contains("sandbox_set_budget") && include_str!("../../src/sandbox/settings.rs").contains(mem) && include_str!("../../src/sandbox/settings.rs").contains(cpu));
+                assert!(include_str!("../../src/sandbox/vm/limits.rs").contains(&format!("\"{}\"", pool_key(pool))));
+            }
+            let line = container_line(&JobSpec::new(Pool::Containers, "c", 256, 512, 3));
+            assert_eq!(line.matches("yes >/dev/null &").count(), 2);
+            assert!(line.contains("head -c 512m") && line.contains("timeout 120"));
+            assert_eq!(normal_kind("stopped_sockets"), "stopped");
+            assert_eq!(normal_kind("lowered_priority"), "lowered");
+        }
+
+        #[test]
+        fn the_version_is_this_builds_and_the_old_build_rule_stays() {
+            let v = app_version();
+            assert!(v.split('.').count() >= 3 && v != "0", "{v}");
+            assert!(net::newer_than(&v, net::OLDEST_GUARDED), "this tree is {v}: the loop cases would refuse to run");
+            assert_eq!(net::loop_bound(Some(u32::MAX), Some(u64::MAX)), (4000, Duration::from_secs(20)));
+        }
+
+        #[test]
+        fn no_seam_answers_not_connected_any_more() {
+            let source = include_str!("resources.rs");
+            let needle = ["not", "connected:"].join(" ");
+            assert!(!source.contains(&needle), "a product() still answers {needle}");
         }
     }
 }
