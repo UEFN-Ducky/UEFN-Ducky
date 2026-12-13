@@ -620,13 +620,14 @@ fn service_change(name: &str, args: &Fields) -> Result<crate::sandbox::project_s
     use crate::sandbox::project_services::{Change, Input, Verb};
     use crate::sandbox::vm::{Generation, OwnerKey};
     let action = pick(args, "action");
+    let transfer = if name == "sandbox_image_transfer" { Some(transfer_job(args)?) } else { None };
     let (verb, resource) = match (name, action.as_str()) {
         ("sandbox_service_action", "start") => (Verb::Up, pick(args, "service")),
         ("sandbox_service_action", "stop") => (Verb::Down, pick(args, "service")),
         ("sandbox_service_action", "rebuild") => (Verb::Build, pick(args, "service")),
         ("sandbox_service_action", "update") => (Verb::Update, pick(args, "service")),
         ("sandbox_build_start", _) => (Verb::Build, pick(args, "service")),
-        ("sandbox_image_transfer", _) => (Verb::Transfer, pick(args, "name")),
+        ("sandbox_image_transfer", _) => (Verb::Transfer, transfer.as_ref().map(|(resource, _)| resource.clone()).unwrap_or_default()),
         ("sandbox_kube_action", "start") => (Verb::ClusterStart, pick(args, "name")),
         _ => return Err(refusal("unsupported", format!("'{action}' from {name} is not available in this Ducky yet; nothing ran."), None)),
     };
@@ -645,7 +646,9 @@ fn service_change(name: &str, args: &Fields) -> Result<crate::sandbox::project_s
         resource,
         seen: Generation(seen),
         verb,
-        args: Vec::new(),
+        // A transfer's arguments in the order `image_archive::run_transfer` reads them; the
+        // grant never goes here (it rides in the job's env).
+        args: transfer.map(|(_, job)| job).unwrap_or_default(),
         input: Input::None,
         grant: None,
         last_good: None,
@@ -973,6 +976,46 @@ fn volumes_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
         _ => delete_row_volumes(ctx.volumes, &PodmanVolumes, &chats, &picked, args.get("generation").and_then(Value::as_u64), now),
     });
     answer.unwrap_or_else(|error| refusal("disconnected", error, Some("Open the Sandbox tab's Linux setup.")))
+}
+
+/// The Images page's import or export (`ImageTransferRequest`: direction, ref, host_path) as
+/// `(service, args)` for `transfer <service> <args>`:
+/// `import <pc file> <image index>` or `export <image name> <pc file>`. A request without a
+/// direction or a PC file, or with a file that is relative or a folder, makes no job.
+fn transfer_job(args: &Fields) -> Result<(String, Vec<String>), Value> {
+    let bad = |error: &str| refusal("invalid", format!("{error}; no transfer job was made."), None);
+    let direction = pick(args, "direction");
+    match direction.as_str() {
+        "" => return Err(bad("The transfer needs a `direction` (import or export)")),
+        "import" | "export" => {}
+        // ponytail: a registry pull is not an archive transfer; it needs its own Pull job.
+        "pull" => return Err(refusal("unsupported", "Pulling from the Images page is not available in this Ducky yet; nothing ran.".into(), Some("Update Ducky; pulls come with a newer version."))),
+        other => return Err(bad(&format!("`direction` is import or export, not {other:?}"))),
+    }
+    let file = [pick(args, "host_path"), pick(args, "file")].into_iter().find(|f| !f.is_empty()).unwrap_or_default();
+    if file.trim().is_empty() {
+        return Err(bad("The transfer needs `host_path`, the file on this PC"));
+    }
+    let path = Path::new(&file);
+    if !path.is_absolute() {
+        return Err(bad(&format!("`host_path` must be the full path you picked, not {file:?}")));
+    }
+    if path.is_dir() {
+        return Err(bad(&format!("`host_path` {file:?} is a folder; pick a file")));
+    }
+    let named = pick(args, "name");
+    if direction == "import" {
+        let index = args.get("index").or_else(|| args.get("req").and_then(|r| r.get("index"))).and_then(Value::as_u64).unwrap_or(0);
+        let service = Some(named).filter(|n| !n.is_empty()).or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or_default();
+        return Ok((service, vec!["import".into(), file, index.to_string()]));
+    }
+    let image = pick(args, "ref");
+    if image.trim().is_empty() {
+        return Err(bad("An export needs `ref`, the image to save"));
+    }
+    // The service: the image's last path part without its tag (`ducky-1a2b/api:1` → `api`).
+    let service = Some(named).filter(|n| !n.is_empty()).unwrap_or_else(|| image.rsplit('/').next().unwrap_or(&image).split(':').next().unwrap_or_default().to_string());
+    Ok((service, vec!["export".into(), image, file]))
 }
 
 /// `submit`'s answer for the page: a stale preview is `stale_generation` ("preview again").
@@ -1535,6 +1578,59 @@ mod tests {
         assert_eq!(out["preview"]["source"], crate::sandbox::registry::Reference::parse("ghcr.io/team/api:1").source());
         assert_eq!(out["preview"]["cached"], false);
         assert_eq!(PULLS.load(std::sync::atomic::Ordering::SeqCst), before, "a preview never pulls");
+    }
+
+    // ── image import and export ──
+
+    /// A PC file the person picked: absolute on every OS (it need not exist yet).
+    fn picked(name: &str) -> String {
+        std::env::temp_dir().join(format!("ducky-transfer-{}", crate::api::uuid4())).join(name).to_string_lossy().into_owned()
+    }
+
+    fn transfer_req(req: Value) -> Fields {
+        fields(&[("req", req), ("chat_id", json!("chat-a")), ("generation", json!(3))])
+    }
+
+    #[test]
+    fn an_import_job_carries_the_file_then_the_index() {
+        let file = picked("api.tar");
+        let change = service_change("sandbox_image_transfer", &transfer_req(json!({"direction": "import", "ref": "", "project": "shop", "host_path": file, "overwrite": false}))).unwrap();
+        assert_eq!(change.resource, "api");
+        assert_eq!(change.args, vec!["import".to_string(), file.clone(), "0".to_string()]);
+        assert!(change.grant.is_none(), "no grant in the arguments");
+        let with_index = service_change("sandbox_image_transfer", &transfer_req(json!({"direction": "import", "host_path": file, "index": 2}))).unwrap();
+        assert_eq!(with_index.args[2], "2");
+    }
+
+    #[test]
+    fn an_export_job_carries_the_image_then_the_file() {
+        let file = picked("api.tar");
+        let change = service_change("sandbox_image_transfer", &transfer_req(json!({"direction": "export", "ref": "ducky-1a2b/api:1", "project": "shop", "host_path": file, "overwrite": false}))).unwrap();
+        assert_eq!(change.resource, "api");
+        assert_eq!(change.args, vec!["export".to_string(), "ducky-1a2b/api:1".to_string(), file]);
+        assert_eq!(change.seen.0, 3);
+    }
+
+    #[test]
+    fn a_transfer_without_a_file_makes_no_job() {
+        let cases = [
+            json!({"direction": "import", "host_path": ""}),
+            json!({"host_path": picked("api.tar")}),
+            json!({"direction": "export", "ref": "ducky-1a2b/api:1", "host_path": "api.tar"}),
+            json!({"direction": "import", "host_path": std::env::temp_dir().to_string_lossy()}),
+            json!({"direction": "export", "ref": "", "host_path": picked("api.tar")}),
+        ];
+        for req in cases {
+            let refused = service_change("sandbox_image_transfer", &transfer_req(req.clone())).err().unwrap_or_else(|| panic!("a job was made for {req}"));
+            assert_eq!(refused["code"], "invalid", "{req}: {refused}");
+            assert!(refused["error"].as_str().unwrap().contains("no transfer job was made"), "{refused}");
+        }
+        assert!(refused_names_field("host_path"));
+    }
+
+    fn refused_names_field(field: &str) -> bool {
+        let refused = service_change("sandbox_image_transfer", &transfer_req(json!({"direction": "import"}))).err().unwrap();
+        refused["error"].as_str().unwrap().contains(field)
     }
 
     // ── the Projects page ──
