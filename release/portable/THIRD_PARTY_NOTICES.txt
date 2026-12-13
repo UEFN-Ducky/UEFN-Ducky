@@ -24,13 +24,26 @@ together with its LICENSE.txt. It is used to extract frames and audio from chat 
 - UEFN-Ducky runs FFmpeg only as a separate process and does not link against it.
 - Source: https://ffmpeg.org and https://github.com/BtbN/FFmpeg-Builds
 
-Downloaded on first use (walled Windows sandboxes)
---------------------------------------------------
+Downloaded on first use (sandbox tools)
+---------------------------------------
 
-A walled Windows sandbox gets these pinned tools when it first asks for them, each checked
-by SHA-256 before it is unpacked or run, under %LOCALAPPDATA%\UEFN-Ducky\tools\sandbox\.
+A sandbox gets these pinned tools when it first asks for them, each checked by SHA-256
+before it is unpacked or run, under %LOCALAPPDATA%\UEFN-Ducky\tools\sandbox\.
 
-- busybox-w32 1.39.0 (FRP-6354-g5f09fb446), the sandbox's sh. License: GPL-2.0-only.
+- Node.js 24.21.0 (Windows x64). License: MIT; the LICENSE file in the download lists the
+  licences of the parts Node bundles.
+  Source: https://nodejs.org and https://github.com/nodejs/node/tree/v24.21.0
+  Downloaded on first use; not part of the installer.
+- uv 0.12.23 (Windows x64). License: MIT OR Apache-2.0.
+  Source: https://github.com/astral-sh/uv/tree/0.12.23
+  Downloaded on first use; not part of the installer.
+- Python (CPython 3.12, installed by the uv above with "uv python install 3.12"; Windows x64).
+  License: PSF-2.0; the install carries the licence files of the libraries it bundles. Not
+  the application's own Python runtime listed above.
+  Source: https://www.python.org and https://github.com/astral-sh/python-build-standalone
+  Downloaded on first use; not part of the installer.
+- busybox-w32 1.39.0 (FRP-6354-g5f09fb446), a walled Windows sandbox's sh (Windows x64 and
+  arm64). License: GPL-2.0-only.
   Source: https://frippery.org/files/busybox/busybox-w32-FRP-6354-g5f09fb446.tgz
   Downloaded on first use; not part of the installer.
 - MinGit (Git for Windows) 2.56.0.2. License: GPL-2.0-only; the archive carries the licences

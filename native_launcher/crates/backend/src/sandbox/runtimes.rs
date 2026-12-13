@@ -893,11 +893,20 @@ mod tests {
             include_str!("../../../../../THIRD_PARTY_NOTICES.md"),
             include_str!("../../../../../release/portable/THIRD_PARTY_NOTICES.txt"),
         ];
-        let git = PORTABLE.iter().find(|spec| spec.name == "git").unwrap();
+        let pin = |name: &str| PORTABLE.iter().find(|spec| spec.name == name).unwrap().version;
         for text in notices {
-            for (tool, version) in [("busybox-w32", SH[0].version), ("MinGit", git.version), ("rustup-init", RUSTUP_INIT[0].version)] {
+            let tools = [
+                ("busybox-w32", SH[0].version),
+                ("MinGit", pin("git")),
+                ("rustup-init", RUSTUP_INIT[0].version),
+                ("Node.js", pin("node")),
+                ("uv", pin("uv")),
+                ("CPython", PYTHON_VERSION),
+            ];
+            for (tool, version) in tools {
                 assert!(text.contains(tool) && text.contains(version), "{tool} {version}: bump the notices with the pin");
             }
+            assert!(text.contains(&format!("CPython {PYTHON_VERSION}")), "the Python version uv installs");
             assert!(text.contains(SH_SOURCE) && text.contains(SH_LICENSE));
         }
     }
