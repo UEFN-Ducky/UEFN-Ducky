@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Ducky desktop comparison session",
+  "description": "One measurement session of one engine (Ducky or the Docker Desktop reference) on one lab host. tests/perf/test_sandbox_desktop.py writes, validates and pairs these.",
+  "type": "object",
+  "required": ["schema_version", "engine", "session", "order", "seed", "environment", "samples"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"type": "integer", "enum": [1]},
+    "engine": {"type": "string", "enum": ["ducky", "reference"]},
+    "session": {"type": "integer", "minimum": 0},
+    "order": {"type": "string", "enum": ["first", "second"]},
+    "seed": {"type": "integer", "minimum": 0},
+    "environment": {
+      "type": "object",
+      "required": [
+        "app_version", "engine_version", "os_build", "cpu_arch", "host_ram_bytes", "virtualization",
+        "vm_budget_bytes", "vm_budget_cpus", "service_budget_bytes", "cache_state", "fixture_digest",
+        "image_digest", "measurement_window_s", "sample_interval_s", "power_mode"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "app_version": {"type": "string"},
+        "engine_version": {"type": "string"},
+        "os_build": {"type": "string"},
+        "cpu_arch": {"type": "string"},
+        "host_ram_bytes": {"type": "integer", "minimum": 1},
+        "virtualization": {"type": "string"},
+        "vm_budget_bytes": {"type": "integer", "minimum": 0},
+        "vm_budget_cpus": {"type": "integer", "minimum": 0},
+        "service_budget_bytes": {"type": "integer", "minimum": 0},
+        "cache_state": {"type": "string", "enum": ["cold", "warm"]},
+        "fixture_digest": {"type": "string", "pattern": "sha256:[0-9a-f]{64}"},
+        "image_digest": {"type": "string", "pattern": "sha256:[0-9a-f]{64}"},
+        "measurement_window_s": {"type": "number", "minimum": 0},
+        "sample_interval_s": {"type": "number", "minimum": 0},
+        "power_mode": {"type": "string"}
+      }
+    },
+    "samples": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["run", "case", "phase", "ok", "error", "metrics"],
+        "additionalProperties": false,
+        "properties": {
+          "run": {"type": "integer", "minimum": 0},
+          "case": {"type": "string", "enum": ["http_ready", "warm_rebuild", "recovery", "stop"]},
+          "phase": {"type": "string", "enum": ["download", "warm"]},
+          "ok": {"type": "boolean"},
+          "error": {"type": ["string", "null"]},
+          "metrics": {
+            "type": "object",
+            "required": [
+              "wall_s", "cpu_s", "overhead_cpu_s", "working_set_bytes", "peak_bytes",
+              "disk_growth_bytes", "idle_release_s", "host_delta_bytes", "overhead_bytes"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "wall_s": {"type": ["number", "null"], "minimum": 0},
+              "cpu_s": {"type": ["number", "null"], "minimum": 0},
+              "overhead_cpu_s": {"type": ["number", "null"], "minimum": 0},
+              "working_set_bytes": {"type": ["number", "null"], "minimum": 0},
+              "peak_bytes": {"type": ["number", "null"], "minimum": 0},
+              "disk_growth_bytes": {"type": ["number", "null"]},
+              "idle_release_s": {"type": ["number", "null"], "minimum": 0},
+              "host_delta_bytes": {"type": ["number", "null"]},
+              "overhead_bytes": {"type": ["number", "null"]}
+            }
+          }
+        }
+      }
+    }
+  }
+}
